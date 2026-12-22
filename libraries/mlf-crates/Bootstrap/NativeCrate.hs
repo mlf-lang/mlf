@@ -1881,7 +1881,7 @@ libraryWithDirect produce templates directProviders identity headers object = do
           case ABI.closeCrateTypes (physical c) checked of
             Left reason -> Right (Left reason)
             Right closed -> do
-              let strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered
+              let strictRows = CrateCodegen.closureStrictRows ordered
                   newtypeRows = CrateCodegen.closureNewtypeRows ordered
                   importKeys = IM.fromList (map (\(impSlot, (key, _)) -> (impSlot, key)) (indexed (contractImports c)))
                   localKeyIds = map (\(key, (n, _)) -> (key, X.nameId n)) (M.toList (A.fragmentBindings state))
@@ -2122,9 +2122,10 @@ emitMixed fused executable templates (A.EnvelopeKnownObjects ordered byName obje
                 checked <- Checked.check (XWithData (A.fragmentData linked) wrapped)
                 if null selected
                   then do
-                    let newtypeRows = CrateCodegen.closureNewtypeRows ordered
+                    let strictRows = CrateCodegen.closureStrictRows ordered
+                        newtypeRows = CrateCodegen.closureNewtypeRows ordered
                     T.checkExecutableType (Checked.typeOf checked)
-                    fused newtypeRows False checked
+                    fused strictRows newtypeRows False checked
                   else
                     let workerTable c = IM.fromList (map (\dw -> (Codegen.directExportSlot dw, (Codegen.directExportArity dw, Codegen.directExportStrictOrder dw))) (contractDirectWorkers c))
                         selectedWorkers =
@@ -2177,7 +2178,7 @@ emitMixed fused executable templates (A.EnvelopeKnownObjects ordered byName obje
                               (\acc c -> foldEither (\st use -> addFallback st c use) acc (contractDirectImports c))
                               (0, M.empty, [], M.empty)
                               selected
-                          let strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered
+                          let strictRows = CrateCodegen.closureStrictRows ordered
                               newtypeRows = CrateCodegen.closureNewtypeRows ordered
                               localKeyIds = map (\(key, (n, _)) -> (key, X.nameId n)) linkedBindings
                               bindingMap = A.fragmentBindings linked
@@ -2339,13 +2340,14 @@ emitProgramFromInterfacesWithDirect ::
   String ->
   Either String (Either [(String, String)] ([String], [(String, String, String)]))
 emitProgramFromInterfacesWithDirect =
-  programFromInterfacesWithDirect LLVM.emitCheckedChunksWithNewtypes ABI.emitCrateExecutableWithDirectWorkersAndFacts
+  programFromInterfacesWithDirect LLVM.emitCheckedChunksWithFacts ABI.emitCrateExecutableWithDirectWorkersAndFacts
 
 -- Selection can retry a checked implementation when linking a candidate
 -- fails. Lower only the selected plan, so backend failures never cause a
 -- provider retry or a change of code generator.
 prepareProgramFromInterfacesWithDirect =
-  let fused rows requireIO checked = mapEither LLVM.preparedNativeUnit (LLVM.prepareCheckedWithNewtypes rows requireIO checked)
+  let fused strictRows newtypeRows requireIO checked =
+        mapEither LLVM.preparedNativeUnit (LLVM.prepareCheckedWithFacts strictRows newtypeRows requireIO checked)
    in programFromInterfacesWithDirect fused ABI.prepareCrateExecutableWithDirectWorkersAndFacts
 
 programFromInterfacesWithDirect fused executable templates verify requests headers objects root = do

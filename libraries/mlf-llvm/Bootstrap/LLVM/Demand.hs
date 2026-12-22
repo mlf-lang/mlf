@@ -30,6 +30,7 @@ module Bootstrap.LLVM.Demand
     wdReturn,
     orderedDemandIn,
     orderedDemandInWithWrappers,
+    orderedDemandInWithFacts,
     orderedDemandCore,
     exportWorkerPrefix,
     analyzeWorkerDemands,
@@ -224,6 +225,44 @@ orderedDemandIn ::
 orderedDemandIn ctx staticWhnf families direct fs local expression =
   orderedDemandInWithWrappers IM.empty ctx staticWhnf families direct fs local expression
 
+whnfEntry :: A.EntryDemand
+whnfEntry = A.EntryDemand [] True
+
+barrierEntry :: A.EntryDemand
+barrierEntry = A.EntryDemand [] False
+
+bindDemandBarrier :: Map XName A.EntryDemand -> [Maybe XName] -> Map XName A.EntryDemand
+bindDemandBarrier acc remaining =
+  seq
+    acc
+    ( case remaining of
+        [] -> acc
+        fopt : restFields ->
+          let nextAcc =
+                case fopt of
+                  Just n -> M.insert IR.compareXName n barrierEntry acc
+                  Nothing -> acc
+           in bindDemandBarrier nextAcc restFields
+    )
+
+bindDemandDeclared :: Map XName A.EntryDemand -> [Bool] -> [Maybe XName] -> Map XName A.EntryDemand
+bindDemandDeclared acc bits remaining =
+  seq
+    acc
+    ( case remaining of
+        [] -> acc
+        fopt : restFields ->
+          case bits of
+            b : restBits ->
+              let nextAcc =
+                    case fopt of
+                      Just n ->
+                        M.insert IR.compareXName n (if b then whnfEntry else barrierEntry) acc
+                      Nothing -> acc
+               in bindDemandDeclared nextAcc restBits restFields
+            [] -> bindDemandBarrier acc remaining
+    )
+
 orderedDemandCore ::
   IntMap (String, [Bool]) ->
   EvalContext ->
@@ -246,9 +285,22 @@ orderedDemandInWithWrappers ::
   Map XName A.EntryDemand ->
   IR.CoreExpr ->
   A.EntryDemand
-orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local expr =
-  let pureEval = orderedDemandInWithWrappers wrappers PureValue staticWhnf families direct fs
-      sameEval = orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs
+orderedDemandInWithWrappers = orderedDemandInWithFacts CF.emptyFacts
+
+orderedDemandInWithFacts ::
+  CF.ConstructorFieldFacts ->
+  IntMap (String, [Bool]) ->
+  EvalContext ->
+  IntSet ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  Map XName A.WorkerFunction ->
+  Map XName A.EntryDemand ->
+  IR.CoreExpr ->
+  A.EntryDemand
+orderedDemandInWithFacts ctorFacts wrappers ctx staticWhnf families direct fs local expr =
+  let pureEval = orderedDemandInWithFacts ctorFacts wrappers PureValue staticWhnf families direct fs
+      sameEval = orderedDemandInWithFacts ctorFacts wrappers ctx staticWhnf families direct fs
       coreExhaustive alts =
         case alts of
           [] -> False
@@ -308,15 +360,15 @@ orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local exp
         IR.CLetRec bindings body ->
           let nextLocal =
                 L.foldlStrict
-                  (\acc (name, _, _) -> M.insert IR.compareXName name (A.EntryDemand [] False) acc)
+                  (\acc (name, _, _) -> M.insert IR.compareXName name barrierEntry acc)
                   local
                   bindings
            in sameEval nextLocal body
         IR.CJoin kind _ _ _ body ->
-          orderedDemandInWithWrappers wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body
+          orderedDemandInWithFacts ctorFacts wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body
         IR.CJoinRec kind _ body ->
-          orderedDemandInWithWrappers wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body
-        IR.CJump _ _ -> A.EntryDemand [] False
+          orderedDemandInWithFacts ctorFacts wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body
+        IR.CJump _ _ -> barrierEntry
         IR.CCase scrut mb _ alts ->
           case IR.isSeqCore expr of
             Just (first, second) ->
@@ -326,21 +378,17 @@ orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local exp
                   bindScrut m =
                     case mb of
                       Nothing -> m
-                      Just n -> M.insert IR.compareXName n (A.EntryDemand [] True) m
+                      Just n -> M.insert IR.compareXName n whnfEntry m
                   branchOf (IR.CoreAlt pat body) =
                     let base = bindScrut local
                         branchLocal =
                           case pat of
-                            XConstructorPattern _ fields ->
-                              L.foldlStrict
-                                ( \acc fopt ->
-                                    case fopt of
-                                      Just n -> M.insert IR.compareXName n (A.EntryDemand [] False) acc
-                                      Nothing -> acc
-                                )
-                                base
-                                fields
-                            XDefaultPattern (Just n) -> M.insert IR.compareXName n (A.EntryDemand [] True) base
+                            XConstructorPattern cname fields ->
+                              let declMap = CF.declaredFactMap ctorFacts
+                               in if M.null declMap
+                                    then bindDemandBarrier base fields
+                                    else bindDemandDeclared base (M.findWithDefault compareString [] cname declMap) fields
+                            XDefaultPattern (Just n) -> M.insert IR.compareXName n whnfEntry base
                             XDefaultPattern Nothing -> base
                      in sameEval branchLocal body
                in case alts of
@@ -356,27 +404,27 @@ orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local exp
             (IR.CPrim PSeq, [first, second]) ->
               A.appendDemand (pureEval local first) (sameEval local second)
             (IR.CPrim PRunST, [action]) ->
-              A.barrierAfter (orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs local action)
+              A.barrierAfter (orderedDemandInWithFacts ctorFacts wrappers ImmediateST staticWhnf families direct fs local action)
             (IR.CPrim PSTToIO, [action]) ->
               case ctx of
                 ImmediateIO ->
-                  A.barrierAfter (orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs local action)
-                PureValue -> A.EntryDemand [] False
-                ImmediateST -> A.EntryDemand [] False
+                  A.barrierAfter (orderedDemandInWithFacts ctorFacts wrappers ImmediateST staticWhnf families direct fs local action)
+                PureValue -> barrierEntry
+                ImmediateST -> barrierEntry
             (IR.CPrim PSTReturn, [_]) ->
               case ctx of
-                ImmediateST -> A.EntryDemand [] True
-                PureValue -> A.EntryDemand [] False
-                ImmediateIO -> A.EntryDemand [] False
+                ImmediateST -> whnfEntry
+                PureValue -> barrierEntry
+                ImmediateIO -> barrierEntry
             (IR.CPrim PIOReturn, [_]) ->
               case ctx of
-                ImmediateIO -> A.EntryDemand [] True
-                PureValue -> A.EntryDemand [] False
-                ImmediateST -> A.EntryDemand [] False
+                ImmediateIO -> whnfEntry
+                PureValue -> barrierEntry
+                ImmediateST -> barrierEntry
             (IR.CPrim PSTBind, [act, next]) ->
               case ctx of
                 ImmediateST ->
-                  let actDemand = orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs local act
+                  let actDemand = orderedDemandInWithFacts ctorFacts wrappers ImmediateST staticWhnf families direct fs local act
                    in case next of
                         IR.CLam n _ body ->
                           case body of
@@ -384,23 +432,24 @@ orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local exp
                             _ ->
                               A.appendDemand
                                 actDemand
-                                ( orderedDemandInWithWrappers
+                                ( orderedDemandInWithFacts
+                                    ctorFacts
                                     wrappers
                                     ImmediateST
                                     staticWhnf
                                     families
                                     direct
                                     fs
-                                    (M.insert IR.compareXName n (A.EntryDemand [] False) local)
+                                    (M.insert IR.compareXName n barrierEntry local)
                                     body
                                 )
                         _ -> A.barrierAfter actDemand
-                PureValue -> A.EntryDemand [] False
-                ImmediateIO -> A.EntryDemand [] False
+                PureValue -> barrierEntry
+                ImmediateIO -> barrierEntry
             (IR.CPrim PIOBind, [act, next]) ->
               case ctx of
                 ImmediateIO ->
-                  let actDemand = orderedDemandInWithWrappers wrappers ImmediateIO staticWhnf families direct fs local act
+                  let actDemand = orderedDemandInWithFacts ctorFacts wrappers ImmediateIO staticWhnf families direct fs local act
                    in case next of
                         IR.CLam n _ body ->
                           case body of
@@ -408,19 +457,20 @@ orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local exp
                             _ ->
                               A.appendDemand
                                 actDemand
-                                ( orderedDemandInWithWrappers
+                                ( orderedDemandInWithFacts
+                                    ctorFacts
                                     wrappers
                                     ImmediateIO
                                     staticWhnf
                                     families
                                     direct
                                     fs
-                                    (M.insert IR.compareXName n (A.EntryDemand [] False) local)
+                                    (M.insert IR.compareXName n barrierEntry local)
                                     body
                                 )
                         _ -> A.barrierAfter actDemand
-                PureValue -> A.EntryDemand [] False
-                ImmediateST -> A.EntryDemand [] False
+                PureValue -> barrierEntry
+                ImmediateST -> barrierEntry
             (IR.CPrim p, arguments) ->
               case immediatePrimitiveArgStrictness ctx p of
                 Just strictMask ->
@@ -844,7 +894,7 @@ inferProdFieldDemands wrappers ctx staticWhnf families direct fs ctorFacts ctor 
           (\m opt -> case opt of Nothing -> m; Just n -> IM.delete (IR.xNameId n) m)
           direct
           fields
-      armDemand = orderedDemandInWithWrappers wrappers ctx staticWhnf families direct' fs M.empty body
+      armDemand = orderedDemandInWithFacts ctorFacts wrappers ctx staticWhnf families direct' fs M.empty body
       rawOrder = leadingFieldOrder fieldIdxById (A.demandNames armDemand)
       strictByOrder = IS.fromList rawOrder
       classifyField (idx, opt) =
@@ -1229,7 +1279,7 @@ analyzeOneWorkerBase ctx staticWhnf constructors families direct ctorFacts wrapp
         else
           let direct' = L.foldlStrict (\m p -> IM.delete (IR.xNameId p) m) direct (A.parameters f)
               rawDemand =
-                orderedDemandInWithWrappers wrappers ctx staticWhnf families direct' fs M.empty body
+                orderedDemandInWithFacts ctorFacts wrappers ctx staticWhnf families direct' fs M.empty body
               restricted = A.restrictWorkerDemand f rawDemand
               prefix = A.demandNames restricted
               complete = A.demandComplete restricted

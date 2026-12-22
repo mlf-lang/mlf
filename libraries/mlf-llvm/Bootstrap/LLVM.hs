@@ -8,11 +8,12 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, emitCheckedChunksWithNewtypes, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedWithNewtypes, prepareCheckedProfiled, prepareCheckedWithNewtypesProfiled, emitPreparedChunks, preparedNativeUnit, demandNativeUnit, preparedKey, checkedInputKey, checkedInputKeyWithNewtypes, crateInputKey, crateInputKeyWithNewtypes, canonicalErasedKey) where
+module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, emitCheckedChunksWithNewtypes, emitCheckedChunksWithFacts, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedWithNewtypes, prepareCheckedWithFacts, prepareCheckedProfiled, prepareCheckedWithNewtypesProfiled, prepareCheckedWithFactsProfiled, emitPreparedChunks, preparedNativeUnit, demandNativeUnit, preparedKey, checkedInputKey, checkedInputKeyWithNewtypes, checkedInputKeyWithFacts, crateInputKey, crateInputKeyWithNewtypes, crateInputKeyWithFacts, canonicalErasedKey) where
 
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
@@ -74,12 +75,20 @@ emitEntryChunks requireIO term =
 -- Only an opaque successful check can enter this path. Raw xMLF entry points
 -- above always check, including terms deserialized from outside the compiler.
 emitCheckedChunks :: Bool -> Checked.CheckedTerm -> Either String [String]
-emitCheckedChunks = emitCheckedChunksWithNewtypes []
+emitCheckedChunks = emitCheckedChunksWithFacts [] []
 
 emitCheckedChunksWithNewtypes :: [(String, String, String)] -> Bool -> Checked.CheckedTerm -> Either String [String]
-emitCheckedChunksWithNewtypes newtypeRows requireIO checked =
+emitCheckedChunksWithNewtypes = emitCheckedChunksWithFacts []
+
+emitCheckedChunksWithFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  Bool ->
+  Checked.CheckedTerm ->
+  Either String [String]
+emitCheckedChunksWithFacts strictRows newtypeRows requireIO checked =
   do
-    prepared <- prepareCheckedWithNewtypes newtypeRows requireIO checked
+    prepared <- prepareCheckedWithFacts strictRows newtypeRows requireIO checked
     emitPreparedChunks prepared
 
 -- The constructor remains private: a cached emission query can only prepare
@@ -220,6 +229,7 @@ demandNativeFacts facts =
         seq arity (seq (demandList (\bit -> seq bit ()) bits) (demandList demandRep reps))
    in demandFields
         [ demandStringEntries info (IR.conTableInfos (CF.conTable constructors)),
+          demandStringEntries (demandList (\bit -> seq bit ())) (CF.declaredFactMap constructors),
           demandStringEntries demandWrapper (CF.wrapperMap constructors),
           demandList stringLength (Set.toList (CF.erasedNewtypeCtors constructors)),
           demandIntEntries demandWrapper (WW.cgfStrictWrappers facts),
@@ -275,14 +285,16 @@ demandNativeUnit (Native.PreparedNativeUnit (Native.NativeBody term constructors
 
 demandPrepared prepared = demandNativeUnit (preparedNativeUnit prepared)
 
-prepareCheckedProfiled = prepareCheckedWithNewtypesProfiled []
+prepareCheckedProfiled = prepareCheckedWithFactsProfiled [] []
 
-prepareCheckedWithNewtypesProfiled newtypeRows profile requireIO checked =
+prepareCheckedWithNewtypesProfiled = prepareCheckedWithFactsProfiled []
+
+prepareCheckedWithFactsProfiled strictRows newtypeRows profile requireIO checked =
   Host.phaseValue
     profile
     "optimize_ms"
     (Host.phaseEither demandPrepared)
-    (prepareCheckedWithNewtypes newtypeRows requireIO checked)
+    (prepareCheckedWithFacts strictRows newtypeRows requireIO checked)
 
 entryConstructors declarations =
   let -- Boundary v3 reserves tags 0..68 for the runtime constructors.
@@ -314,10 +326,18 @@ entryFamilies declarations =
         (L.append builtins users)
 
 prepareChecked :: Bool -> Checked.CheckedTerm -> Either String PreparedEntry
-prepareChecked = prepareCheckedWithNewtypes []
+prepareChecked = prepareCheckedWithFacts [] []
 
 prepareCheckedWithNewtypes :: [(String, String, String)] -> Bool -> Checked.CheckedTerm -> Either String PreparedEntry
-prepareCheckedWithNewtypes newtypeRows requireIO checked =
+prepareCheckedWithNewtypes = prepareCheckedWithFacts []
+
+prepareCheckedWithFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  Bool ->
+  Checked.CheckedTerm ->
+  Either String PreparedEntry
+prepareCheckedWithFacts strictRows newtypeRows requireIO checked =
   let term = Checked.term checked
    in let ty = Checked.typeOf checked
        in if (requireIO && L.not (ioType ty))
@@ -328,21 +348,35 @@ prepareCheckedWithNewtypes newtypeRows requireIO checked =
                       XWithData ds body -> ds
                       _ -> []
                in let constructors = entryConstructors declarations
-                      ctorFacts = CF.fromDeclarations declarations constructors [] newtypeRows
+                      rawCtorFacts = CF.fromDeclarations declarations constructors strictRows newtypeRows
                       rawErased = X.erase term
-                      erased = NE.eraseNewtypesSpine ctorFacts rawErased
+                      erased = NE.eraseNewtypesSpine rawCtorFacts rawErased
+                      (ctorFacts, rawWrappers) = CF.validateStrictSpine rawCtorFacts erased
                    in seq
                         declarations
                         ( seq
                             ctorFacts
                             ( seq
-                                (demandErased erased)
-                                ( let optimized = Optimize.optimizeChecked erased
-                                      codegenFacts = WW.CodegenFacts ctorFacts IM.empty IM.empty
-                                      lowered = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
-                                      families = entryFamilies declarations
-                                      body = Native.prepareBody lowered constructors families codegenFacts Native.emptyBindings
-                                   in Right (PreparedEntry (ioType ty) families body)
+                                rawWrappers
+                                ( seq
+                                    (demandErased erased)
+                                    ( let (optimized, remappedWrappers) =
+                                            if IM.null rawWrappers
+                                              then (Optimize.optimizeChecked erased, IM.empty)
+                                              else
+                                                let (opt, origins) =
+                                                      Optimize.optimizeCheckedWithTrackedOrigins (IM.keysSet rawWrappers) erased
+                                                    remapped = CF.remapWrapperIds origins rawWrappers
+                                                 in seq remapped (opt, remapped)
+                                          lowered = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
+                                          -- Re-verify surviving wrappers against `lowered` so unary `!` constructors
+                                          -- erased by Wrappers.optimizeOwned or dead wrappers are never specialized.
+                                          finalWrappers = CF.verifyStrictWrappersSpine remappedWrappers lowered
+                                          codegenFacts = WW.CodegenFacts ctorFacts finalWrappers IM.empty
+                                          families = entryFamilies declarations
+                                          body = Native.prepareBody lowered constructors families codegenFacts Native.emptyBindings
+                                       in seq finalWrappers (Right (PreparedEntry (ioType ty) families body))
+                                    )
                                 )
                             )
                         )
@@ -687,17 +721,161 @@ compareNewtypeRow (t1, c1, w1) (t2, c2, w2) =
 
 newtypeRowsKey :: [(String, String, String)] -> String
 newtypeRowsKey rows =
-  runtimePack
-    ( L.map
-        (\(ty, ctor, wrapper) -> runtimePack [ty, ctor, wrapper])
-        (L.sortBy compareNewtypeRow rows)
-    )
+  let uniqueSet =
+        L.foldlStrict
+          (\acc r -> let next = Set.insert compareNewtypeRow r acc in seq next next)
+          Set.empty
+          rows
+      packRows rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> runtimePackStrict (L.reverse rev)
+              (ty, ctor, wrapper) : rest ->
+                let item = runtimePack [ty, ctor, wrapper]
+                    nextRev = item : rev
+                 in seq item (seq nextRev (packRows nextRev rest))
+          )
+   in packRows [] (Set.toList uniqueSet)
+
+strictBitsTag :: [Bool] -> String
+strictBitsTag bits =
+  let go rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> L.concatStrings (L.reverse rev)
+              b : rest ->
+                let ch = if b then "1" else "0"
+                    nextRev = ch : rev
+                 in seq ch (seq nextRev (go nextRev rest))
+          )
+   in go [] bits
+
+compareBoolList :: [Bool] -> [Bool] -> Int
+compareBoolList xs ys =
+  case (xs, ys) of
+    ([], []) -> 0
+    ([], _ : _) -> 0 - 1
+    (_ : _, []) -> 1
+    (a : ar, b : br) ->
+      if a == b
+        then compareBoolList ar br
+        else if a then 1 else 0 - 1
+
+compareStrictRow :: (String, [Bool], String) -> (String, [Bool], String) -> Int
+compareStrictRow (c1, b1, w1) (c2, b2, w2) =
+  let cCtor = compareString c1 c2
+   in if cCtor /= 0
+        then cCtor
+        else
+          let cBits = compareBoolList b1 b2
+           in if cBits /= 0 then cBits else compareString w1 w2
+
+runtimePackStrict :: [String] -> String
+runtimePackStrict fields =
+  let go rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> L.concatStrings (L.reverse rev)
+              field : rest ->
+                let framed = showInt (stringLength field) ++ (":" ++ field)
+                    nextRev = framed : rev
+                 in seq framed (seq nextRev (go nextRev rest))
+          )
+   in go [] fields
+
+strictRowsKey :: [(String, [Bool], String)] -> String
+strictRowsKey rows =
+  let uniqueSet =
+        L.foldlStrict
+          (\acc r -> let next = Set.insert compareStrictRow r acc in seq next next)
+          Set.empty
+          rows
+      packRows rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> runtimePackStrict (L.reverse rev)
+              (ctor, bits, wrapper) : rest ->
+                let item = runtimePack [ctor, strictBitsTag bits, wrapper]
+                    nextRev = item : rev
+                 in seq item (seq nextRev (packRows nextRev rest))
+          )
+   in packRows [] (Set.toList uniqueSet)
+
+strictEffectivePairs :: CF.ConstructorFieldFacts -> [(String, [Bool])]
+strictEffectivePairs ctorFacts =
+  let hasStrict bs =
+        case bs of
+          [] -> False
+          b : rest -> if b then True else hasStrict rest
+      go rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> L.reverse rev
+              pair@(_, bits) : rest ->
+                let nextRev = if hasStrict bits then pair : rev else rev
+                 in seq nextRev (go nextRev rest)
+          )
+   in go [] (M.toList (CF.factMap ctorFacts))
+
+strictFactsKey :: CF.ConstructorFieldFacts -> String
+strictFactsKey ctorFacts =
+  let packCtorBits rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> runtimePackStrict (L.reverse rev)
+              (ctor, bits) : rest ->
+                let item = runtimePack [ctor, strictBitsTag bits]
+                    nextRev = item : rev
+                 in seq item (seq nextRev (packCtorBits nextRev rest))
+          )
+      packWrappers rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> runtimePackStrict (L.reverse rev)
+              (key, (ctor, bits)) : rest ->
+                let item = runtimePack [key, ctor, strictBitsTag bits]
+                    nextRev = item : rev
+                 in seq item (seq nextRev (packWrappers nextRev rest))
+          )
+      effective = packCtorBits [] (strictEffectivePairs ctorFacts)
+      decls = packCtorBits [] (M.toList (CF.declaredFactMap ctorFacts))
+      wrappers = packWrappers [] (M.toList (CF.wrapperMap ctorFacts))
+   in runtimePack [effective, decls, wrappers]
+
+resolvedWrappersKey :: IntMap (String, [Bool]) -> String
+resolvedWrappersKey wrappers =
+  let go rev remaining =
+        seq
+          rev
+          ( case remaining of
+              [] -> runtimePackStrict (L.reverse rev)
+              (nid, (ctor, bits)) : rest ->
+                let item = runtimePack [showInt nid, ctor, strictBitsTag bits]
+                    nextRev = item : rev
+                 in seq item (seq nextRev (go nextRev rest))
+          )
+   in go [] (IM.toList wrappers)
 
 checkedInputKey :: Bool -> Checked.CheckedTerm -> Either String String
-checkedInputKey = checkedInputKeyWithNewtypes []
+checkedInputKey = checkedInputKeyWithFacts [] []
 
 checkedInputKeyWithNewtypes :: [(String, String, String)] -> Bool -> Checked.CheckedTerm -> Either String String
-checkedInputKeyWithNewtypes newtypeRows requireIO checked =
+checkedInputKeyWithNewtypes = checkedInputKeyWithFacts []
+
+checkedInputKeyWithFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  Bool ->
+  Checked.CheckedTerm ->
+  Either String String
+checkedInputKeyWithFacts strictRows newtypeRows requireIO checked =
   if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else
@@ -707,29 +885,41 @@ checkedInputKeyWithNewtypes newtypeRows requireIO checked =
               XWithData ds _ -> ds
               _ -> []
           constructors = entryConstructors declarations
-          ctorFacts = CF.fromDeclarations declarations constructors [] newtypeRows
+          rawCtorFacts = CF.fromDeclarations declarations constructors strictRows newtypeRows
+          erased = NE.eraseNewtypesSpine rawCtorFacts (X.erase term)
+          (ctorFacts, rawWrappers) = CF.validateStrictSpine rawCtorFacts erased
           conTable = CF.conTable ctorFacts
-          erased = NE.eraseNewtypesSpine ctorFacts (X.erase term)
+          hasStrictInfo =
+            L.not (L.null strictRows)
+              || L.not (M.null (CF.declaredFactMap ctorFacts))
+              || L.not (IM.null rawWrappers)
           headerFields =
             ["MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1", runtimeAbi, runtimeBool (ioType (Checked.typeOf checked)), constructorKey constructors, runtimePack (L.map D.prettyDeclaration declarations)]
           baseFields =
             if L.null newtypeRows
               then headerFields
               else L.append headerFields [newtypeRowsKey newtypeRows]
-       in case Optimize.runFresh (Optimize.copy M.empty erased) 0 of
-            (normalized, _) ->
-              let canonHints = ScalarHint.collectCoreRepHints conTable normalized
-                  erasedKey = runtimeErased normalized
-               in if L.not (needsHintInputKey normalized canonHints)
-                    then Right (runtimePack (L.append baseFields [erasedKey]))
-                    else
-                      Right
-                        ( runtimePack
-                            ( L.append
-                                baseFields
-                                [erasedKey, scalarHintsKey canonHints, caseResultRepsKey normalized]
-                            )
-                        )
+          (normalized, canonWrappers) =
+            if IM.null rawWrappers
+              then (L.fst (Optimize.copyIntAt IM.empty erased 0), IM.empty)
+              else case Optimize.copyIntTracked False (IM.keysSet rawWrappers) IM.empty 0 IM.empty erased of
+                (norm, _, canonOrigins) -> (norm, CF.remapWrapperIds canonOrigins rawWrappers)
+          strictTail =
+            if hasStrictInfo
+              then [runtimePack ["strict-facts-v1", strictRowsKey strictRows, strictFactsKey ctorFacts, resolvedWrappersKey canonWrappers]]
+              else []
+          canonHints = ScalarHint.collectCoreRepHints conTable normalized
+          erasedKey = runtimeErased normalized
+       in if L.not (needsHintInputKey normalized canonHints)
+            then Right (runtimePack (L.append baseFields (erasedKey : strictTail)))
+            else
+              Right
+                ( runtimePack
+                    ( L.append
+                        baseFields
+                        (L.append [erasedKey, scalarHintsKey canonHints, caseResultRepsKey normalized] strictTail)
+                    )
+                )
 
 scalarHintTag :: ScalarHint.ScalarHint -> String
 scalarHintTag hint =
@@ -750,15 +940,31 @@ scalarHintsKey hints =
 
 preparedKey (PreparedEntry executeIO families (Native.NativeBody lowered constructors _ _ facts _)) =
   let hints = WW.cgfScalarHints facts
-      conTable = CF.conTable (WW.cgfConstructorFacts facts)
-   in case Optimize.copyIntTracked False (IM.keysSet hints) IM.empty 0 IM.empty lowered of
-        (normalized, _, canonOrigins) ->
-          let canonHints =
-                IM.union
-                  (ScalarHint.remapHints canonOrigins hints)
-                  (ScalarHint.collectCoreRepHints conTable normalized)
-           in runtimePack
-                ["MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1", runtimeAbi, runtimeBool executeIO, constructorKey constructors, runtimePack (L.map runtimePack families), scalarHintsKey canonHints, caseResultRepsKey normalized, runtimeErased normalized]
+      wrappers = WW.cgfStrictWrappers facts
+      ctorFacts = WW.cgfConstructorFacts facts
+      conTable = CF.conTable ctorFacts
+      tracked = IS.union (IM.keysSet hints) (IM.keysSet wrappers)
+      (normalized, canonOrigins) =
+        if IS.null tracked
+          then (L.fst (Optimize.copyIntAt IM.empty lowered 0), IM.empty)
+          else case Optimize.copyIntTracked False tracked IM.empty 0 IM.empty lowered of
+            (norm, _, origins) -> (norm, origins)
+      canonHints =
+        IM.union
+          (if IM.null hints then IM.empty else ScalarHint.remapHints canonOrigins hints)
+          (ScalarHint.collectCoreRepHints conTable normalized)
+      canonWrappers =
+        if IM.null wrappers then IM.empty else CF.remapWrapperIds canonOrigins wrappers
+      hasStrictInfo =
+        L.not (L.null (strictEffectivePairs ctorFacts))
+          || L.not (M.null (CF.declaredFactMap ctorFacts))
+          || L.not (M.null (CF.wrapperMap ctorFacts))
+          || L.not (IM.null canonWrappers)
+      baseFields =
+        ["MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1", runtimeAbi, runtimeBool executeIO, constructorKey constructors, runtimePack (L.map runtimePack families), scalarHintsKey canonHints, caseResultRepsKey normalized, runtimeErased normalized]
+   in if hasStrictInfo
+        then runtimePack (L.append baseFields [runtimePack ["prepared-strict-facts-v1", strictFactsKey ctorFacts, resolvedWrappersKey canonWrappers]])
+        else runtimePack baseFields
 
 -- A crate links all checked fragments, including declarations outside the
 -- entry's dependency closure. Their bodies are not inputs to its execution.
@@ -810,31 +1016,70 @@ entryGroup live group body =
         (n, r, value) -> IR.CLet n r value body
     EntryRec bindings -> IR.CLetRec (L.map (entryMask live) bindings) body
 
-entryRuntimeKeyWithConTable :: IR.ConTable -> IR.CoreExpr -> (String, Maybe String)
+entryRuntimeKeyWithConTableAndWrappers ::
+  IR.ConTable ->
+  IntMap (String, [Bool]) ->
+  IR.CoreExpr ->
+  (String, Maybe String, IntMap (String, [Bool]))
 -- Freshen identities before constructing the dependency map, independently
 -- of their original allocation, then normalize again after masking so
 -- binder allocations inside an irrelevant body cannot move live identities.
-entryRuntimeKeyWithConTable conTable expression =
-  case Optimize.runFresh (Optimize.copy M.empty expression) 0 of
-    (unique, _) ->
-      case entrySpine [] unique of
+entryRuntimeKeyWithConTableAndWrappers conTable rawWrappers expression =
+  let (unique, uniqueWrappers) =
+        if IM.null rawWrappers
+          then (L.fst (Optimize.copyIntAt IM.empty expression 0), IM.empty)
+          else case Optimize.copyIntTracked False (IM.keysSet rawWrappers) IM.empty 0 IM.empty expression of
+            (u, _, origins1) -> (u, CF.remapWrapperIds origins1 rawWrappers)
+   in case entrySpine [] unique of
         (groups, entry) ->
           let definitions = M.fromList Optimize.compareName (L.concatMap entryBindings groups)
               live = entryReach definitions Set.empty (Set.toList (Optimize.free entry))
-              masked = L.foldr (entryGroup live) entry groups
-           in case Optimize.runFresh (Optimize.copy M.empty masked) 0 of
-                (normalized, _) ->
-                  let canonHints = ScalarHint.collectCoreRepHints conTable normalized
-                      erasedKey = runtimeErased normalized
-                   in if needsHintInputKey normalized canonHints
-                        then (erasedKey, Just (runtimePack [scalarHintsKey canonHints, caseResultRepsKey normalized]))
-                        else (erasedKey, Nothing)
+              liveUniqueWrappers =
+                if IM.null uniqueWrappers
+                  then IM.empty
+                  else
+                    let liveIds =
+                          L.foldlStrict
+                            (\s n -> let next = IS.insert (IR.xNameId n) s in seq next next)
+                            IS.empty
+                            (Set.toList live)
+                     in L.foldlStrict
+                          ( \acc (nid, w) ->
+                              if IS.member nid liveIds
+                                then let next = IM.insert nid w acc in seq next next
+                                else acc
+                          )
+                          IM.empty
+                          (IM.toList uniqueWrappers)
+              masked =
+                L.foldlStrict
+                  (\acc grp -> let next = entryGroup live grp acc in seq next next)
+                  entry
+                  (L.reverse groups)
+              (normalized, canonWrappers) =
+                if IM.null liveUniqueWrappers
+                  then (L.fst (Optimize.copyIntAt IM.empty masked 0), IM.empty)
+                  else case Optimize.copyIntTracked False (IM.keysSet liveUniqueWrappers) IM.empty 0 IM.empty masked of
+                    (norm, _, origins2) -> (norm, CF.remapWrapperIds origins2 liveUniqueWrappers)
+              canonHints = ScalarHint.collectCoreRepHints conTable normalized
+              erasedKey = runtimeErased normalized
+           in if needsHintInputKey normalized canonHints
+                then (erasedKey, Just (runtimePack [scalarHintsKey canonHints, caseResultRepsKey normalized]), canonWrappers)
+                else (erasedKey, Nothing, canonWrappers)
 
 crateInputKey :: Bool -> Checked.CheckedTerm -> Either String String
-crateInputKey = crateInputKeyWithNewtypes []
+crateInputKey = crateInputKeyWithFacts [] []
 
 crateInputKeyWithNewtypes :: [(String, String, String)] -> Bool -> Checked.CheckedTerm -> Either String String
-crateInputKeyWithNewtypes newtypeRows requireIO checked =
+crateInputKeyWithNewtypes = crateInputKeyWithFacts []
+
+crateInputKeyWithFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  Bool ->
+  Checked.CheckedTerm ->
+  Either String String
+crateInputKeyWithFacts strictRows newtypeRows requireIO checked =
   if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else
@@ -844,18 +1089,28 @@ crateInputKeyWithNewtypes newtypeRows requireIO checked =
               XWithData ds _ -> ds
               _ -> []
           constructors = entryConstructors declarations
-          ctorFacts = CF.fromDeclarations declarations constructors [] newtypeRows
+          rawCtorFacts = CF.fromDeclarations declarations constructors strictRows newtypeRows
+          erased = NE.eraseNewtypesSpine rawCtorFacts (X.erase term)
+          (ctorFacts, rawWrappers) = CF.validateStrictSpine rawCtorFacts erased
           conTable = CF.conTable ctorFacts
-          keyPair = entryRuntimeKeyWithConTable conTable (NE.eraseNewtypesSpine ctorFacts (X.erase term))
+          (erasedKey, hintOpt, canonWrappers) = entryRuntimeKeyWithConTableAndWrappers conTable rawWrappers erased
+          hasStrictInfo =
+            L.not (L.null strictRows)
+              || L.not (M.null (CF.declaredFactMap ctorFacts))
+              || L.not (IM.null canonWrappers)
           headerFields =
-            ["MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1", runtimeAbi, runtimeBool (ioType (Checked.typeOf checked)), constructorKey constructors, runtimePack (L.map D.prettyDeclaration declarations), L.fst keyPair]
+            ["MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1", runtimeAbi, runtimeBool (ioType (Checked.typeOf checked)), constructorKey constructors, runtimePack (L.map D.prettyDeclaration declarations), erasedKey]
           baseFields =
             if L.null newtypeRows
               then headerFields
               else L.append headerFields [newtypeRowsKey newtypeRows]
-       in case L.snd keyPair of
-            Nothing -> Right (runtimePack baseFields)
-            Just hKey -> Right (runtimePack (L.append baseFields [hKey]))
+          strictTail =
+            if hasStrictInfo
+              then [runtimePack ["crate-strict-facts-v1", strictRowsKey strictRows, strictFactsKey ctorFacts, resolvedWrappersKey canonWrappers]]
+              else []
+       in case hintOpt of
+            Nothing -> Right (runtimePack (L.append baseFields strictTail))
+            Just hKey -> Right (runtimePack (L.append baseFields (hKey : strictTail)))
 
 -- One link symbol covers the complete value layout and primitive contract.
 -- Replace it whenever the boundary changes so old producers cannot link

@@ -31,6 +31,7 @@ import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.NewtypeErasure as NE
+import qualified Bootstrap.Native.Prepare as N
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.IntMap as IM
@@ -7095,8 +7096,490 @@ step3b1aNewtypeErasureChecks = do
       check "Step 3B-1a negative control: factory-projected root without newtypeRows retains wrapper apply" True
         ("@mlf_apply1(" `isInfixOf` bodies)
 
+prB3b1StrictDemandFusedChecks :: IO ()
+prB3b1StrictDemandFusedChecks = do
+  let tyInt = T.XCon "Int" []
+      tySPair = T.XCon "SPair" []
+      tySBox = T.XCon "SBox" []
+      sPairDecl = T.DataDecl "SPair" [] [T.ConstructorDecl "SPair" [T.Applied "Int" [], T.Applied "Int" []]]
+      sBoxDecl = T.DataDecl "SBox" [] [T.ConstructorDecl "SBox" [T.Applied "Int" []]]
+      named i s = T.XName i (H.literal s)
+      addE l r = T.XApp (T.XApp (T.XPrimitive T.PAddInt []) l) r
+      mulE l r = T.XApp (T.XApp (T.XPrimitive T.PMulInt []) l) r
+      seqE ty1 ty2 a b = T.XApp (T.XApp (T.XPrimitive T.PSeq [ty1, ty2]) a) b
+      wKeyPair = H.literal "Mod:$strict$SPair"
+      wKeyBox = H.literal "Mod:$strict$SBox"
+      rowsStrict0 = [("SPair", [True, False], wKeyPair)]
+      rowsStrict1 = [("SPair", [False, True], wKeyPair)]
+      rowsBox = [("SBox", [True], wKeyBox)]
+
+      -- Build checked program using canonical $strict$SPair wrapper and a non-trivial worker
+      -- `f pair y = case pair of SPair a _ -> addInt (mulInt a 3) y`.
+      mkSPairCheckedWithSeqIdx baseId wHint seqFirst =
+        let w = named baseId wHint
+            p0 = named (baseId + 1) "p0"
+            p1 = named (baseId + 2) "p1"
+            f = named (baseId + 3) "f"
+            pairArg = named (baseId + 4) "pair"
+            yArg = named (baseId + 5) "y"
+            aBind = named (baseId + 6) "a"
+            bBind = named (baseId + 7) "b"
+            forcedVar = if seqFirst then p0 else p1
+            wRhs =
+              T.XAbs p0 tyInt
+                ( T.XAbs p1 tyInt
+                    (seqE tyInt tySPair (T.XVarTerm forcedVar) (T.XApp (T.XApp (T.XConstructor "SPair" []) (T.XVarTerm p0)) (T.XVarTerm p1)))
+                )
+            fRhs =
+              T.XAbs pairArg tySPair
+                ( T.XAbs yArg tyInt
+                    ( T.XCase (T.XVarTerm pairArg) tyInt
+                        [ T.XAlternative
+                            (T.XConstructorPattern "SPair" [T.Just aBind, T.Just bBind])
+                            (addE (mulE (T.XVarTerm aBind) (T.XIntTerm 3)) (T.XVarTerm yArg))
+                        ]
+                    )
+                )
+            built = T.XApp (T.XApp (T.XVarTerm w) (T.XIntTerm 11)) (T.XIntTerm 99)
+            body = T.XApp (T.XApp (T.XVarTerm f) built) (T.XIntTerm 9)
+         in Checked.check (T.XWithData [sPairDecl] (T.XLet w wRhs (T.XLet f fRhs body)))
+      mkSPairChecked baseId wHint = mkSPairCheckedWithSeqIdx baseId wHint True
+
+      -- Unary `!` constructor erased by StrictWrappers.optimizeOwned (XTyVar pattern):
+      -- verifyStrictWrappersSpine must drop the erased wrapper cleanly without crashing.
+      mkUnaryBoxChecked baseId =
+        let w = named baseId "Mod:$strict$SBox"
+            p0 = named (baseId + 1) "p0"
+            u = named (baseId + 2) "u"
+            wRhs = T.XAbs p0 tyInt (seqE tyInt tySBox (T.XVarTerm p0) (T.XApp (T.XConstructor "SBox" []) (T.XVarTerm p0)))
+            body =
+              T.XCase (T.XApp (T.XVarTerm w) (T.XIntTerm 42)) tyInt
+                [T.XAlternative (T.XConstructorPattern "SBox" [T.Just u]) (T.XVarTerm u)]
+         in Checked.check (T.XWithData [sBoxDecl] (T.XLet w wRhs body))
+
+  T.Right chkA <- pure (mkSPairChecked 81000 "Mod:$strict$SPair")
+  T.Right chkB <- pure (mkSPairChecked 82000 "Mod:$strict$SPair")
+  T.Right chkFlip <- pure (mkSPairCheckedWithSeqIdx 82500 "Mod:$strict$SPair" False)
+  T.Right chkOrd <- pure (mkSPairChecked 83000 "ordinary")
+  T.Right chkBox <- pure (mkUnaryBoxChecked 84000)
+
+  -- 1. Unary `!` erased by StrictWrappers.optimizeOwned does not crash LLVM emission.
+  T.Right boxChunks <- pure (LLVM.emitCheckedChunksWithFacts rowsBox [] False chkBox)
+  check "B3b-1 P1-2: unary ! constructor erased by StrictWrappers emits valid LLVM without crash" True
+    (not (null boxChunks) && ("@mlf_entry" `isInfixOf` concatMap H.unpack boxChunks))
+
+  -- 1b. R2 P1-1a & R3 P1-1/P1-2: contradicted strictRow ([False, True] against w forcing slot 0),
+  --     misbound wrapper key ("f" / "fShell"), and homomorphic ordinary binding ("ordinary" with
+  --     identical RHS `seq p0 (SPair p0 p1)`) must ALL purge SPair completely from all 4 tables
+  --     (declaredStrictBits, effective strictBits, wrapperMap, cgfStrictWrappers), and a shell-only
+  --     observation with `panic` in slot 1 must NEVER emit `@mlf_prim1(i64 55,` in entry/worker IR,
+  --     whereas an explicit slot-1 evaluation positive control MUST emit `@mlf_prim1(i64 55,`.
+  T.Right prepContra <- pure (LLVM.prepareCheckedWithFacts rowsStrict1 [] False chkA)
+  let N.PreparedNativeUnit (N.NativeBody _ _ _ _ contraFacts _) _ = LLVM.preparedNativeUnit prepContra
+      contraCtorFacts = WW.cgfConstructorFacts contraFacts
+  check "B3b-1 R2 P1-1a: contradicted strictRow purges declared/effective/wrapper/cgfStrictWrappers" True
+    ( null (CF.declaredStrictBits contraCtorFacts "SPair")
+        && not (CF.hasStrictField contraCtorFacts "SPair")
+        && (case CF.lookupWrapper contraCtorFacts wKeyPair of T.Nothing -> True; _ -> False)
+        && IM.null (WW.cgfStrictWrappers contraFacts)
+    )
+  T.Right prepMisbound <- pure (LLVM.prepareCheckedWithFacts [("SPair", [True, False], H.literal "f")] [] False chkA)
+  let N.PreparedNativeUnit (N.NativeBody _ _ _ _ misFacts _) _ = LLVM.preparedNativeUnit prepMisbound
+      misCtorFacts = WW.cgfConstructorFacts misFacts
+  check "B3b-1 R2 P1-1a: misbound wrapper key purges declared/effective/wrapper/cgfStrictWrappers" True
+    ( null (CF.declaredStrictBits misCtorFacts "SPair")
+        && not (CF.hasStrictField misCtorFacts "SPair")
+        && (case CF.lookupWrapper misCtorFacts (H.literal "f") of T.Nothing -> True; _ -> False)
+        && IM.null (WW.cgfStrictWrappers misFacts)
+    )
+  T.Right prepHomOrd <- pure (LLVM.prepareCheckedWithFacts [("SPair", [True, False], H.literal "ordinary")] [] False chkOrd)
+  let N.PreparedNativeUnit (N.NativeBody _ _ _ _ homOrdFacts _) _ = LLVM.preparedNativeUnit prepHomOrd
+      homOrdCtorFacts = WW.cgfConstructorFacts homOrdFacts
+  check "B3b-1 R3 P1-1: homomorphic ordinary binding purges declared/effective/wrapper/cgfStrictWrappers" True
+    ( null (CF.declaredStrictBits homOrdCtorFacts "SPair")
+        && not (CF.hasStrictField homOrdCtorFacts "SPair")
+        && (case CF.lookupWrapper homOrdCtorFacts (H.literal "ordinary") of T.Nothing -> True; _ -> False)
+        && IM.null (WW.cgfStrictWrappers homOrdFacts)
+    )
+  let panicE msg = T.XApp (T.XPrimitive T.PPanic [tyInt]) (T.XStringTerm msg)
+      mkShellOrForceChecked baseId wHint forceSecond =
+        let w = named baseId wHint
+            p0 = named (baseId + 1) "p0"
+            p1 = named (baseId + 2) "p1"
+            fs = named (baseId + 3) "fShell"
+            sx = named (baseId + 4) "sx"
+            sy = named (baseId + 5) "sy"
+            sb = named (baseId + 6) "sb"
+            wRhs =
+              T.XAbs p0 tyInt
+                ( T.XAbs p1 tyInt
+                    (seqE tyInt tySPair (T.XVarTerm p0) (T.XApp (T.XApp (T.XConstructor "SPair" []) (T.XVarTerm p0)) (T.XVarTerm p1)))
+                )
+            altPat =
+              if forceSecond
+                then T.XConstructorPattern "SPair" [T.Nothing, T.Just sb]
+                else T.XConstructorPattern "SPair" [T.Nothing, T.Nothing]
+            altBody =
+              if forceSecond
+                then addE (T.XVarTerm sx) (T.XVarTerm sb)
+                else addE (T.XVarTerm sx) (T.XIntTerm 7)
+            fRhs =
+              T.XAbs sx tyInt
+                ( T.XAbs sy tyInt
+                    ( T.XCase (T.XApp (T.XApp (T.XVarTerm w) (T.XVarTerm sx)) (T.XVarTerm sy)) tyInt
+                        [T.XAlternative altPat altBody]
+                    )
+                )
+            body = T.XApp (T.XApp (T.XVarTerm fs) (T.XIntTerm 1)) (panicE "contra-slot1-must-stay-lazy")
+         in Checked.check (T.XWithData [sPairDecl] (T.XLet w wRhs (T.XLet fs fRhs body)))
+      -- Parse LLVM definitions and trace ONLY the root function from `@mlf_entry`
+      -- plus direct `call`/`tail call` worker targets (reusing entryBody "root"
+      -- style from line 6655). Function pointers passed as arguments to
+      -- `@mlf.thunk.inline` / `@mlf_thunk` / constructors are NEVER counted as
+      -- directly executed calls.
+      parseDefinedFns irText =
+        let extractHeaderSym hdr =
+              let beforeParen = takeWhile (/= '(') hdr
+               in case reverse (words beforeParen) of
+                    (sym : _) | "@" `isPrefixOf` sym -> Just sym
+                    _ -> Nothing
+            go [] = []
+            go (l : rest)
+              | "define " `isPrefixOf` l =
+                  case break (== "}") rest of
+                    (body, "}" : after) ->
+                      case extractHeaderSym l of
+                        Just sym -> (sym, unlines (l : body)) : go after
+                        Nothing -> go after
+                    _ -> []
+              | otherwise = go rest
+         in Map.fromList (go (lines irText))
+      directCallCallee ln =
+        case find ("call " `isPrefixOf`) (tails ln) of
+          Nothing -> Nothing
+          Just after ->
+            let beforeParen = takeWhile (/= '(') (drop 5 after)
+             in case reverse (words beforeParen) of
+                  (sym : _) | "@" `isPrefixOf` sym -> Just sym
+                  _ -> Nothing
+      isHelperRuntimeSym sym =
+        any
+          (`isPrefixOf` sym)
+          ["@mlf.thunk.", "@mlf.force", "@mlf.allocate.", "@mlf.construct.", "@mlf.apply.", "@mlf.closure.", "@mlf.wb.", "@mlf_"]
+      entryRootSymbol irText =
+        case Map.lookup "@mlf_entry" (parseDefinedFns irText) of
+          Nothing -> fail "missing @mlf_entry definition in LLVM IR"
+          Just adapter ->
+            case [takeWhile (/= '(') target | ln <- lines adapter, Just target <- [stripPrefix "  %root = call ptr " ln]] of
+              [sym] -> pure sym
+              _ -> fail "missing or ambiguous %root call target in @mlf_entry"
+      reachableDirectBodies irText = do
+        let defs = parseDefinedFns irText
+        rootSym <- entryRootSymbol irText
+        let bfs seen acc [] = pure (reverse acc)
+            bfs seen acc (sym : queue)
+              | Set.member sym seen = bfs seen acc queue
+              | otherwise =
+                  case Map.lookup sym defs of
+                    Nothing -> bfs (Set.insert sym seen) acc queue
+                    Just body ->
+                      let callees =
+                            [ c
+                              | ln <- lines body,
+                                Just c <- [directCallCallee ln],
+                                not (isHelperRuntimeSym c),
+                                Map.member c defs
+                            ]
+                       in bfs (Set.insert sym seen) ((sym, body) : acc) (queue ++ callees)
+        bfs Set.empty [] [rootSym]
+      isForceCallee sym =
+        "@mlf.force" `isPrefixOf` sym || sym == "@mlf_force"
+      lineHasPanic55 ln =
+        directCallCallee ln == Just "@mlf_prim1" && "@mlf_prim1(i64 55," `isInfixOf` ln
+      directlyExecutesPanic55 irText = do
+        bodies <- reachableDirectBodies irText
+        pure (any (\(_, body) -> any lineHasPanic55 (lines body)) bodies)
+      directlyCallsForce irText = do
+        bodies <- reachableDirectBodies irText
+        pure (any (\(_, body) -> any (\ln -> maybe False isForceCallee (directCallCallee ln)) (lines body)) bodies)
+      -- Self-tests for the direct-execution predicate itself (R4 P1):
+      -- (A) `@mlf.code.7` containing `@mlf_prim1(i64 55,` passed ONLY as a function pointer
+      --     to `@mlf.thunk.inline` must NOT be counted as directly executed (nor forced);
+      -- (B) forcing that thunk via `@mlf.force` IS flagged by `directlyCallsForce`;
+      -- (C) the same `@mlf.code.7` directly called from root or a directly-called worker MUST be counted.
+      mockThunkOnlyIR =
+        unlines
+          [ "define dso_local ptr @mlf_entry() {",
+            "  %root = call ptr @mlf.code.0(ptr null, ptr null)",
+            "  ret ptr %root",
+            "}",
+            "define private ptr @mlf.code.0(ptr %e, ptr %a) {",
+            "  %t = call ptr @mlf.thunk.inline(ptr @mlf.code.7, ptr null)",
+            "  ret ptr inttoptr (i64 17 to ptr)",
+            "}",
+            "define private ptr @mlf.code.7(ptr %e, ptr %a) {",
+            "  %p = call ptr @mlf_prim1(i64 55, ptr null)",
+            "  ret ptr %p",
+            "}"
+          ]
+      mockThunkForcedIR =
+        unlines
+          [ "define dso_local ptr @mlf_entry() {",
+            "  %root = call ptr @mlf.code.0(ptr null, ptr null)",
+            "  ret ptr %root",
+            "}",
+            "define private ptr @mlf.code.0(ptr %e, ptr %a) {",
+            "  %t = call ptr @mlf.thunk.inline(ptr @mlf.code.7, ptr null)",
+            "  %v = call ptr @mlf.force(ptr %t)",
+            "  ret ptr %v",
+            "}",
+            "define private ptr @mlf.code.7(ptr %e, ptr %a) {",
+            "  %p = call ptr @mlf_prim1(i64 55, ptr null)",
+            "  ret ptr %p",
+            "}"
+          ]
+      mockDirectRootIR =
+        unlines
+          [ "define dso_local ptr @mlf_entry() {",
+            "  %root = call ptr @mlf.code.0(ptr null, ptr null)",
+            "  ret ptr %root",
+            "}",
+            "define private ptr @mlf.code.0(ptr %e, ptr %a) {",
+            "  %r = call ptr @mlf.code.7(ptr null, ptr null)",
+            "  ret ptr %r",
+            "}",
+            "define private ptr @mlf.code.7(ptr %e, ptr %a) {",
+            "  %p = call ptr @mlf_prim1(i64 55, ptr null)",
+            "  ret ptr %p",
+            "}"
+          ]
+      mockDirectWorkerIR =
+        unlines
+          [ "define dso_local ptr @mlf_entry() {",
+            "  %root = call ptr @mlf.code.0(ptr null, ptr null)",
+            "  ret ptr %root",
+            "}",
+            "define private ptr @mlf.code.0(ptr %e, ptr %a) {",
+            "  %r = tail call fastcc ptr @mlf.worker.9(ptr inttoptr (i64 3 to ptr))",
+            "  ret ptr %r",
+            "}",
+            "define private fastcc ptr @mlf.worker.9(ptr %x) {",
+            "  %p = call ptr @mlf_prim1(i64 55, ptr null)",
+            "  ret ptr %p",
+            "}"
+          ]
+  mockLazyHit <- directlyExecutesPanic55 mockThunkOnlyIR
+  mockLazyForce <- directlyCallsForce mockThunkOnlyIR
+  mockForcedHit <- directlyExecutesPanic55 mockThunkForcedIR
+  mockForcedForce <- directlyCallsForce mockThunkForcedIR
+  mockRootHit <- directlyExecutesPanic55 mockDirectRootIR
+  mockWorkerHit <- directlyExecutesPanic55 mockDirectWorkerIR
+  check "B3b-1 R4 P1 self-test (neg): @mlf.code.7 passed only to @mlf.thunk.inline is NOT counted as direct panic or force"
+    (False, False) (mockLazyHit, mockLazyForce)
+  check "B3b-1 R4 P1 self-test (pos): @mlf.code.7 thunk forced via @mlf.force IS flagged as force"
+    (False, True) (mockForcedHit, mockForcedForce)
+  check "B3b-1 R4 P1 self-test (pos): @mlf.code.7 directly called by root IS counted as direct panic" True mockRootHit
+  check "B3b-1 R4 P1 self-test (pos): @mlf_prim1(55) inside directly-called worker IS counted as direct panic" True mockWorkerHit
+
+  T.Right chkShell <- pure (mkShellOrForceChecked 85000 "Mod:$strict$SPair" False)
+  T.Right chkShellOrd <- pure (mkShellOrForceChecked 85100 "ordinary" False)
+  T.Right chkForce1 <- pure (mkShellOrForceChecked 85200 "Mod:$strict$SPair" True)
+  T.Right shellContraChunks <- pure (LLVM.emitCheckedChunksWithFacts rowsStrict1 [] False chkShell)
+  T.Right shellMisChunks <- pure (LLVM.emitCheckedChunksWithFacts [("SPair", [True, False], H.literal "fShell")] [] False chkShell)
+  T.Right shellHomOrdChunks <- pure (LLVM.emitCheckedChunksWithFacts [("SPair", [True, False], H.literal "ordinary")] [] False chkShellOrd)
+  T.Right force1Chunks <- pure (LLVM.emitCheckedChunksWithFacts rowsStrict0 [] False chkForce1)
+  let irTextOf = concatMap H.unpack
+  contraPanic <- directlyExecutesPanic55 (irTextOf shellContraChunks)
+  contraForce <- directlyCallsForce (irTextOf shellContraChunks)
+  misPanic <- directlyExecutesPanic55 (irTextOf shellMisChunks)
+  misForce <- directlyCallsForce (irTextOf shellMisChunks)
+  homOrdPanic <- directlyExecutesPanic55 (irTextOf shellHomOrdChunks)
+  homOrdForce <- directlyCallsForce (irTextOf shellHomOrdChunks)
+  force1Panic <- directlyExecutesPanic55 (irTextOf force1Chunks)
+  check "B3b-1 R4 P1: LLVM contradicted shell-only observation has 0 direct @mlf_prim1(i64 55,) and 0 @mlf.force"
+    (False, False) (contraPanic, contraForce)
+  check "B3b-1 R4 P1: LLVM misbound shell-only observation has 0 direct @mlf_prim1(i64 55,) and 0 @mlf.force"
+    (False, False) (misPanic, misForce)
+  check "B3b-1 R4 P1: LLVM homomorphic ordinary shell-only observation has 0 direct @mlf_prim1(i64 55,) and 0 @mlf.force"
+    (False, False) (homOrdPanic, homOrdForce)
+  check "B3b-1 R4 P1 positive control: LLVM explicit slot-1 read directly executes @mlf_prim1(i64 55,)" True force1Panic
+
+  -- 2. All 3 cache keys: alpha-renaming invariance (chkA == chkB) + strictness/bit/wrapper differentiation.
+  T.Right kCheckA <- pure (LLVM.checkedInputKeyWithFacts rowsStrict0 [] False chkA)
+  T.Right kCheckB <- pure (LLVM.checkedInputKeyWithFacts rowsStrict0 [] False chkB)
+  T.Right kCheckEmpty <- pure (LLVM.checkedInputKeyWithFacts [] [] False chkA)
+  T.Right kCheckFlip <- pure (LLVM.checkedInputKeyWithFacts rowsStrict1 [] False chkFlip)
+  T.Right kCheckContra <- pure (LLVM.checkedInputKeyWithFacts rowsStrict1 [] False chkA)
+  T.Right kCheckOrd <- pure (LLVM.checkedInputKeyWithFacts rowsStrict0 [] False chkOrd)
+  check "B3b-1 P1-3: checkedInputKeyWithFacts is alpha-invariant across disjoint binder IDs" True (kCheckA == kCheckB)
+  check "B3b-1 P1-3: checkedInputKeyWithFacts distinguishes strict vs empty" True (kCheckA /= kCheckEmpty)
+  check "B3b-1 P1-3: checkedInputKeyWithFacts distinguishes [True,False] vs [False,True]" True (kCheckA /= kCheckFlip)
+  check "B3b-1 P1-3: checkedInputKeyWithFacts distinguishes proven vs contradicted" True (kCheckA /= kCheckContra)
+  check "B3b-1 P1-3: checkedInputKeyWithFacts distinguishes canonical wrapper hint vs ordinary hint" True (kCheckA /= kCheckOrd)
+
+  T.Right kCrateA <- pure (LLVM.crateInputKeyWithFacts rowsStrict0 [] False chkA)
+  T.Right kCrateB <- pure (LLVM.crateInputKeyWithFacts rowsStrict0 [] False chkB)
+  T.Right kCrateEmpty <- pure (LLVM.crateInputKeyWithFacts [] [] False chkA)
+  T.Right kCrateFlip <- pure (LLVM.crateInputKeyWithFacts rowsStrict1 [] False chkFlip)
+  T.Right kCrateOrd <- pure (LLVM.crateInputKeyWithFacts rowsStrict0 [] False chkOrd)
+  check "B3b-1 P1-3: crateInputKeyWithFacts is alpha-invariant across disjoint binder IDs" True (kCrateA == kCrateB)
+  check "B3b-1 P1-3: crateInputKeyWithFacts distinguishes strict vs empty" True (kCrateA /= kCrateEmpty)
+  check "B3b-1 P1-3: crateInputKeyWithFacts distinguishes [True,False] vs [False,True]" True (kCrateA /= kCrateFlip)
+  check "B3b-1 P1-3: crateInputKeyWithFacts distinguishes canonical wrapper hint vs ordinary hint" True (kCrateA /= kCrateOrd)
+
+  T.Right prepA <- pure (LLVM.prepareCheckedWithFacts rowsStrict0 [] False chkA)
+  T.Right prepB <- pure (LLVM.prepareCheckedWithFacts rowsStrict0 [] False chkB)
+  T.Right prepEmpty <- pure (LLVM.prepareCheckedWithFacts [] [] False chkA)
+  T.Right prepFlip <- pure (LLVM.prepareCheckedWithFacts rowsStrict1 [] False chkFlip)
+  check "B3b-1 P1-3: preparedKey is alpha-invariant across disjoint binder IDs" True (LLVM.preparedKey prepA == LLVM.preparedKey prepB)
+  check "B3b-1 P1-3: preparedKey distinguishes strict vs empty" True (LLVM.preparedKey prepA /= LLVM.preparedKey prepEmpty)
+  check "B3b-1 P1-3: preparedKey distinguishes [True,False] vs [False,True]" True (LLVM.preparedKey prepA /= LLVM.preparedKey prepFlip)
+  T.Right prepEmptyOrd <- pure (LLVM.prepareCheckedWithFacts [] [] False chkOrd)
+  check "B3b-1 R2 P1-1a: contradicted preparedKey matches empty (no half-facts leaked into preparedKey)" True (LLVM.preparedKey prepContra == LLVM.preparedKey prepEmpty)
+  check "B3b-1 R3 P1-1: homomorphic ordinary preparedKey matches empty (no half-facts leaked)" True (LLVM.preparedKey prepHomOrd == LLVM.preparedKey prepEmptyOrd)
+  check "B3b-1 R2 P2-1: 0-! preparedKey omits prepared-strict-facts-v1 trailer" False
+    ("prepared-strict-facts-v1" `isInfixOf` H.unpack (LLVM.preparedKey prepEmpty))
+
+  -- 3. Disk cache cold/warm round-trip & invalidation on BOTH emitCheckedWithFacts & emitCrateCheckedWithFacts.
+  let withTempDir tag action =
+        bracket
+          ( do
+              tmp <- getTemporaryDirectory
+              (path, h) <- openBinaryTempFile tmp ("mlf-b3b1-" ++ tag ++ "-")
+              hClose h
+              removeFile path
+              createDirectory path
+              pure path
+          )
+          ( \dir -> do
+              exists <- doesDirectoryExist dir
+              when exists (removeDirectoryRecursive dir)
+          )
+          action
+      emitters =
+        [ ("checked", CrateCodegen.emitCheckedWithFacts),
+          ("crate", CrateCodegen.emitCrateCheckedWithFacts)
+        ]
+  forM_ emitters $ \(kind, emit) -> do
+    withTempDir (kind ++ "-alpha") $ \dir -> do
+      T.Right cold <- emit rowsStrict0 [] (H.literal dir) False chkA
+      T.Right warm <- emit rowsStrict0 [] (H.literal dir) False chkB
+      check ("B3b-1 P1-3 " ++ kind ++ " alpha-renamed warm hit") True
+        (not (CrateCodegen.inputReused cold) && CrateCodegen.inputReused warm
+          && CrateCodegen.inputDigest cold == CrateCodegen.inputDigest warm)
+    withTempDir (kind ++ "-invalidate-1") $ \dir1 ->
+      withTempDir (kind ++ "-invalidate-2") $ \dir2 -> do
+        T.Right c0 <- emit rowsStrict0 [] (H.literal dir1) False chkA
+        T.Right c1 <- emit rowsStrict1 [] (H.literal dir2) False chkA
+        T.Right c1After0 <- emit rowsStrict1 [] (H.literal dir1) False chkA
+        T.Right c0After1 <- emit rowsStrict0 [] (H.literal dir2) False chkA
+        let ir = concatMap H.unpack . CrateCodegen.codeChunks
+        check ("B3b-1 P1-3 " ++ kind ++ " bit flip invalidates disk cache in both orders") True
+          (all (not . CrateCodegen.inputReused) [c0, c1, c1After0, c0After1]
+            && CrateCodegen.inputDigest c0 /= CrateCodegen.inputDigest c1
+            && ir c0 == ir c0After1 && ir c1 == ir c1After0)
+
+  -- 4. P1-1 & R3 P1-1: CrateCodegen.closureStrictRows validates structured canonical `$strict$`
+  --    wrapper identity per crate/module, poisons forged/misbound wrappers (e.g. ordinary fn),
+  --    deduplicates ONLY exact triples, and NEVER first-wins masks conflicting bitmasks.
+  let mkIfaceWithStrict cid rows loweredDecls =
+        Artifact.CrateInterface
+          (H.literal cid)
+          []
+          [H.literal "M"]
+          []
+          []
+          []
+          []
+          []
+          loweredDecls
+          []
+          (H.literal "")
+          (H.literal (replicate 64 'a'))
+          []
+          (Modules.FrontendMetadata [] [] [] [] [] rows)
+      defCrate cid ent = Artifact.definitionName (H.literal cid) ent
+      ctorSPairA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "SPair") (Modules.Constructor (H.literal "SPair")))
+      wrapSPairA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "$strict$SPair") Modules.Value)
+      ctorCleanA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "CleanCtor") (Modules.Constructor (H.literal "CleanCtor")))
+      wrapCleanA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "$strict$CleanCtor") Modules.Value)
+      ctorForgedA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "ForgedCtor") (Modules.Constructor (H.literal "ForgedCtor")))
+      wrapOrdinaryA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "ordinary") Modules.Value)
+      ifaceA =
+        mkIfaceWithStrict
+          "crate-a"
+          [ (ctorSPairA, [True, False], wrapSPairA),
+            (ctorCleanA, [True], wrapCleanA),
+            (ctorForgedA, [True], wrapOrdinaryA)
+          ]
+          [sBoxDecl]
+      ifaceB =
+        mkIfaceWithStrict
+          "crate-a"
+          [ (ctorSPairA, [False, True], wrapSPairA),
+            (ctorCleanA, [True], wrapCleanA)
+          ]
+          []
+      mergedRows = CrateCodegen.closureStrictRows [ifaceA, ifaceB]
+      csMap = M.fromList H.v_compareString [(ctorSPairA, (70, 2)), (ctorCleanA, (71, 1)), (ctorForgedA, (72, 1)), ("SBox", (73, 1))]
+      mergedFacts = CF.fromFrontendMetadata csMap mergedRows []
+  check "B3b-1 R3 P1-1: closureStrictRows keeps both conflicting SPair triples, dedups CleanCtor, rejects forged ordinary wrapper, and never guesses lowered SBox" 3 (length mergedRows)
+  check "B3b-1 P1-1: conflicting SPair across interfaces is poisoned (zero half-facts)" True
+    (not (CF.hasStrictField mergedFacts ctorSPairA) && null (CF.declaredStrictBits mergedFacts ctorSPairA)
+      && case CF.lookupWrapper mergedFacts wrapSPairA of T.Nothing -> True; _ -> False)
+  check "B3b-1 R3 P1-1: forged ordinary wrapper row is rejected at closureStrictRows (zero half-facts)" True
+    (not (CF.hasStrictField mergedFacts ctorForgedA) && null (CF.declaredStrictBits mergedFacts ctorForgedA)
+      && case CF.lookupWrapper mergedFacts wrapOrdinaryA of T.Nothing -> True; _ -> False)
+  check "B3b-1 P1-1: exact duplicate CleanCtor survives cleanly" [True] (CF.declaredStrictBits mergedFacts ctorCleanA)
+  check "B3b-1 P1-1: private lowered SBox absent from frontendStrictFields stays unknown" False (CF.hasStrictField mergedFacts "SBox")
+
+  -- 5. Interprocedural callee (Analysis.hs:777) -> caller (Demand.hs) propagation &
+  --    strict vs lazy field panic-order preservation:
+  --    - With SPair !Int Int, callee's strictness on `y` propagates through Analysis into caller's Demand;
+  --    - With LazyPair Int Int (empty facts), both callee and caller keep the barrier before `y`.
+  let mkInterprocCore ctorName =
+        let h = named 86000 "helper"
+            c = named 86001 "caller"
+            p = named 86002 "p"
+            y = named 86003 "y"
+            a = named 86004 "a"
+            b = named 86005 "b"
+            p2 = named 86006 "p2"
+            y2 = named 86007 "y2"
+            hRhs =
+              IR.CLam p IR.RepPtr
+                ( IR.CLam y IR.RepPtr
+                    ( IR.CCase (IR.CVar p) T.Nothing IR.RepPtr
+                        [ IR.CoreAlt
+                            (T.XConstructorPattern (H.literal ctorName) [T.Just a, T.Just b])
+                            (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar a)) (IR.CVar y))
+                        ]
+                    )
+                )
+            cRhs =
+              IR.CLam p2 IR.RepPtr
+                (IR.CLam y2 IR.RepPtr (IR.CApp (IR.CApp (IR.CVar h) (IR.CVar p2)) (IR.CVar y2)))
+         in (h, c, IR.CLet h IR.RepPtr hRhs (IR.CLet c IR.RepPtr cRhs (IR.CVar c)))
+      (_, callerStrict, progStrict) = mkInterprocCore "SPair"
+      (_, callerLazy, progLazy) = mkInterprocCore "LazyPair"
+      csInter = M.fromList H.v_compareString [("SPair", (70, 2)), ("LazyPair", (71, 2))]
+      famInter = Codegen.familyExhaustiveness [["SPair"], ["LazyPair"]]
+      strictFactsInter = CF.fromFrontendMetadata csInter rowsStrict0 []
+      fsStrictInter = A.analyzeWithDirectFacts strictFactsInter IS.empty IS.empty famInter IM.empty progStrict
+      fsLazyInter = A.analyzeWithDirectFacts strictFactsInter IS.empty IS.empty famInter IM.empty progLazy
+      dStrictInter = D.analyzeWorkerDemandsWithWrappers D.PureValue IS.empty csInter famInter IM.empty strictFactsInter IM.empty IM.empty fsStrictInter
+      dLazyInter = D.analyzeWorkerDemandsWithWrappers D.PureValue IS.empty csInter famInter IM.empty strictFactsInter IM.empty IM.empty fsLazyInter
+      wdCallerStrict = M.get O.compareName callerStrict dStrictInter
+      wdCallerLazy = M.get O.compareName callerLazy dLazyInter
+  check "B3b-1 interproc: SPair !Int Int propagates through Analysis -> caller Demand [p2, y2]"
+    [86006, 86007] (map O.nameId (D.wdOrderedPrefix wdCallerStrict))
+  check "B3b-1 interproc: SPair !Int Int caller Demand complete=True" True (D.wdComplete wdCallerStrict)
+  check "B3b-1 interproc: LazyPair Int Int keeps barrier in callee & caller [p2]"
+    [86006] (map O.nameId (D.wdOrderedPrefix wdCallerLazy))
+  check "B3b-1 interproc: LazyPair Int Int caller Demand complete=False" False (D.wdComplete wdCallerLazy)
+
 run :: IO ()
-run = step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

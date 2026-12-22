@@ -163,13 +163,14 @@ requireResult result = case result of
 compileCrateLLVMInSession session verifyAll file prefix emission = do
   compiled <- ioBind (CrateSession.compileInSession session verifyAll Prepared.installCompilerPrelude file prefix) requireResult
   let retained = CrateSession.sessionObjects session
+      strictRows = Prepared.compiledStrictFields compiled
       newtypeRows = Prepared.compiledNewtypes compiled
       link = ioBind (Prepared.linkCompiledCrateRetaining retained compiled) requireResult
   case emission of
     DirectLLVM -> do
       path <- getEnv "MLF_CRATE_PROFILE"
       if eqString path ""
-        then do checked <- link; printLLVM (emitExecutableWithNewtypes newtypeRows checked)
+        then do checked <- link; printLLVM (emitExecutableWithFacts strictRows newtypeRows checked)
         else do
           -- Query profiles cover compilation of the individual crates.
           -- Start this clock at the same final-link boundary as the disk path.
@@ -177,11 +178,11 @@ compileCrateLLVMInSession session verifyAll file prefix emission = do
           linked <- Host.phaseIO profile "other_ms" (Prepared.linkCompiledCrateRetainingProfiled profile retained compiled)
           case linked of
             Left message -> do Host.writePhaseProfile path profile; fatal message
-            Right checked -> emitProfiledCrate path profile newtypeRows checked
+            Right checked -> emitProfiledCrate path profile strictRows newtypeRows checked
     CachedLLVM cache report -> do
       checked <- link
       emitCachedCrateUsing
-        (CrateCodegen.emitCrateCheckedWithNewtypesUsing newtypeRows (ioReturn (CrateSession.compiledCompilerDigest compiled)))
+        (CrateCodegen.emitCrateCheckedWithFactsUsing strictRows newtypeRows (ioReturn (CrateSession.compiledCompilerDigest compiled)))
         cache
         (Just report)
         checked
@@ -257,7 +258,7 @@ buildCommand mode paths arguments = case arguments of
     PlanBuild.runDag contextPath invocation resultFile reportFile
   _ ->
     if L.elem eqString "--plan" arguments
-      then PlanBuild.run emitExecutableWithNewtypes arguments
+      then PlanBuild.run emitExecutableWithFacts arguments
       else NativeBuild.run mode paths arguments
 
 verifiedBuild arguments = case arguments of
@@ -410,11 +411,11 @@ checkSharedFiles files =
 -- All CLI crate routes use the same admitted Prelude and closed-program
 -- linking path, so retained and disk roots share exact codegen cache keys.
 cachedCrateUsing cache file report = do
-  linked <- Prepared.linkCrateFileWithNewtypes file
+  linked <- Prepared.linkCrateFileWithFacts file
   case linked of
     Left message -> fatal message
-    Right (checked, newtypeRows) ->
-      emitCachedCrateUsing (CrateCodegen.emitCrateCheckedWithNewtypes newtypeRows) cache report checked
+    Right (checked, strictRows, newtypeRows) ->
+      emitCachedCrateUsing (CrateCodegen.emitCrateCheckedWithFacts strictRows newtypeRows) cache report checked
 
 emitCachedCrate = emitCachedCrateUsing CrateCodegen.emitCrateChecked
 
@@ -452,10 +453,10 @@ newCrateProfile profilePath =
           "fragment_validate_ms"
         ]
 
-emitProfiledCrate profilePath profile newtypeRows checked = do
+emitProfiledCrate profilePath profile strictRows newtypeRows checked = do
   prepared <- case checkExecutable checked of
     Left message -> ioReturn (Left message)
-    Right () -> LLVM.prepareCheckedWithNewtypesProfiled newtypeRows profile False checked
+    Right () -> LLVM.prepareCheckedWithFactsProfiled strictRows newtypeRows profile False checked
   case prepared of
     Left message -> do Host.writePhaseProfile profilePath profile; fatal message
     Right entry -> do
@@ -465,15 +466,15 @@ emitProfiledCrate profilePath profile newtypeRows checked = do
 crateCommand command args file = do
   profilePath <- getEnv "MLF_CRATE_PROFILE"
   profile <- newCrateProfile profilePath
-  result <- Host.phaseIO profile "other_ms" (Prepared.linkCrateFileWithNewtypesProfiled profile file)
+  result <- Host.phaseIO profile "other_ms" (Prepared.linkCrateFileWithFactsProfiled profile file)
   case result of
     Left message -> do Host.writePhaseProfile profilePath profile; fatal message
-    Right (checked, newtypeRows) -> case command of
+    Right (checked, strictRows, newtypeRows) -> case command of
       PrintSource _ -> do
         putStrLn (Pretty.prettyTerm (Checked.term checked))
         Host.writePhaseProfile profilePath profile
       RunSource -> do Host.writePhaseProfile profilePath profile; runExecutable args checked
-      EmitSource -> emitProfiledCrate profilePath profile newtypeRows checked
+      EmitSource -> emitProfiledCrate profilePath profile strictRows newtypeRows checked
       _ -> fatal "invalid crate command"
 
 splitArguments :: [String] -> ([String], [String])
@@ -504,13 +505,13 @@ sourceCommand mode paths command args arguments = case parseSource True argument
           putStrLn ("-- type: " ++ Prepared.sourceType result)
           putStrLn (Pretty.prettyTerm (Prepared.compiledTerm result))
         RunSource -> runExecutable args (Prepared.checkedTerm result)
-        EmitSource -> printLLVM (emitExecutableWithNewtypes (Prepared.frontendNewtypes result) (Prepared.checkedTerm result))
+        EmitSource -> printLLVM (emitExecutableWithFacts (Prepared.frontendStrictFields result) (Prepared.frontendNewtypes result) (Prepared.checkedTerm result))
         EmitObject mTarget output -> do
           NativeCommand.protectObject output (L.map L.fst (Prepared.compiledInputs result))
           let checked = Prepared.checkedTerm result
               target = case mTarget of Nothing -> Target.defaultTarget; Just selected -> selected
           _ <- requireResult (checkExecutable checked)
-          bytes <- ioBind (CrateCodegen.emitCheckedObjectFor target (NCG.emitObjectFor target) (Prepared.frontendNewtypes result) checked) requireResult
+          bytes <- ioBind (CrateCodegen.emitCheckedObjectWithFactsFor target (NCG.emitObjectFor target) (Prepared.frontendStrictFields result) (Prepared.frontendNewtypes result) checked) requireResult
           NativeCommand.writeObject output bytes
         _ -> fatal "invalid source command"
 
@@ -625,12 +626,15 @@ checkExecutable :: Checked.CheckedTerm -> Either String ()
 checkExecutable checked = TargetType.checkExecutableType (Checked.typeOf checked)
 
 emitExecutable :: Checked.CheckedTerm -> Either String [String]
-emitExecutable = emitExecutableWithNewtypes []
+emitExecutable = emitExecutableWithFacts [] []
 
 emitExecutableWithNewtypes :: [(String, String, String)] -> Checked.CheckedTerm -> Either String [String]
-emitExecutableWithNewtypes newtypeRows checked = do
+emitExecutableWithNewtypes = emitExecutableWithFacts []
+
+emitExecutableWithFacts :: [(String, [Bool], String)] -> [(String, String, String)] -> Checked.CheckedTerm -> Either String [String]
+emitExecutableWithFacts strictRows newtypeRows checked = do
   checkExecutable checked
-  LLVM.emitCheckedChunksWithNewtypes newtypeRows False checked
+  LLVM.emitCheckedChunksWithFacts strictRows newtypeRows False checked
 
 runExecutable :: [String] -> Checked.CheckedTerm -> IO ()
 runExecutable args checked = do

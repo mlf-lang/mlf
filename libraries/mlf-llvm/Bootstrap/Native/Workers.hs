@@ -603,7 +603,7 @@ plan (PreparedNativeUnit (NativeBody term tags _ families facts bindings@(Native
       kernelIds kernels = IS.fromList (L.map IR.xNameId (S.toList kernels))
       protected = IS.union excluded (IS.union (kernelIds (K.kernelsExcluding base (A.collect term))) exportIds)
   core <- Core.optimizeProgramCore False protected term
-  let workers = A.analyzeWithDirect excluded whnf families directDemands core
+  let workers = A.analyzeWithDirectFacts (WW.cgfConstructorFacts facts) excluded whnf families directDemands core
       -- Private layout selection and tail-SCC demotion preserve wsDemand.
       -- Analyze the prefix only for actual exports, with the original
       -- captures, static facts and direct-call contracts still in scope.

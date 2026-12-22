@@ -21,6 +21,7 @@ module MLF.PreparedCompiler
     compiledTerm,
     compiledInputs,
     frontendNewtypes,
+    frontendStrictFields,
     sourceType,
     reused,
     dictionaryIdentities,
@@ -31,9 +32,13 @@ module MLF.PreparedCompiler
     linkCrateFile,
     linkCrateFileProfiled,
     linkCrateFileWithNewtypes,
+    linkCrateFileWithFacts,
     linkInterfacesWithNewtypes,
+    linkInterfacesWithFacts,
     linkCrateFileWithNewtypesProfiled,
+    linkCrateFileWithFactsProfiled,
     compiledNewtypes,
+    compiledStrictFields,
     linkCompiledCrate,
     linkCompiledCrateRetaining,
     linkCompiledCrateRetainingProfiled,
@@ -485,21 +490,23 @@ emitNativeSourceChunks mode paths file input = do
 
 -- A prepared root has no ordinary presolution graph for the linked library.
 -- Keep the checked result/source rendering in a distinct result wrapper.
-data Compilation = Compilation Checked.CheckedTerm String Bool (Map String String) [(String, String)] [(String, String, String)]
+data Compilation = Compilation Checked.CheckedTerm String Bool (Map String String) [(String, String)] [(String, String, String)] [(String, [Bool], String)]
 
-checkedTerm (Compilation checked _ _ _ _ _) = checked
+checkedTerm (Compilation checked _ _ _ _ _ _) = checked
 
 compiledTerm value = Checked.term (checkedTerm value)
 
-sourceType (Compilation _ rendered _ _ _ _) = rendered
+sourceType (Compilation _ rendered _ _ _ _ _) = rendered
 
-reused (Compilation _ _ value _ _ _) = value
+reused (Compilation _ _ value _ _ _ _) = value
 
-dictionaryIdentities (Compilation _ _ _ values _ _) = values
+dictionaryIdentities (Compilation _ _ _ values _ _ _) = values
 
-compiledInputs (Compilation _ _ _ _ inputs _) = inputs
+compiledInputs (Compilation _ _ _ _ inputs _ _) = inputs
 
-frontendNewtypes (Compilation _ _ _ _ _ newtypes) = newtypes
+frontendNewtypes (Compilation _ _ _ _ _ newtypes _) = newtypes
+
+frontendStrictFields (Compilation _ _ _ _ _ _ stricts) = stricts
 
 prepared = Context.checkCompilerPrelude Builtin.builtin
 
@@ -604,22 +611,40 @@ linkCrateFileProfiled profile = Artifact.linkCheckedFileUsing profile (admitLink
 
 linkCrateFileWithNewtypes = linkCrateFileWithNewtypesProfiled Nothing
 
+linkCrateFileWithFacts = linkCrateFileWithFactsProfiled Nothing
+
 linkCrateFileWithNewtypesProfiled profile path = do
+  result <- linkCrateFileWithFactsProfiled profile path
+  ioReturn (mapEither (\(checked, _, newtypes) -> (checked, newtypes)) result)
+
+linkCrateFileWithFactsProfiled profile path = do
   loaded <- Artifact.loadInterfacesProfiled profile [path]
   case loaded of
     Left message -> ioReturn (Left message)
-    Right interfaces -> linkInterfacesWithNewtypes profile interfaces
+    Right interfaces -> linkInterfacesWithFacts profile interfaces
 
 linkInterfacesWithNewtypes profile interfaces = do
-  let newtypes = CrateCodegen.closureNewtypeRows (map snd interfaces)
+  result <- linkInterfacesWithFacts profile interfaces
+  ioReturn (mapEither (\(checked, _, newtypes) -> (checked, newtypes)) result)
+
+linkInterfacesWithFacts profile interfaces = do
+  let ifaces = map snd interfaces
+      stricts = CrateCodegen.closureStrictRows ifaces
+      newtypes = CrateCodegen.closureNewtypeRows ifaces
   linked <- Artifact.linkCheckedClosure profile (admitLinkedPrelude profile) M.empty interfaces Nothing
-  ioReturn (mapEither (\checked -> (checked, newtypes)) linked)
+  ioReturn (mapEither (\checked -> (checked, stricts, newtypes)) linked)
 
 compiledNewtypes :: Session.CompiledCrate -> [(String, String, String)]
 compiledNewtypes compiled =
   let depIfaces = map snd (Session.compiledInterfaces compiled)
       rootIface = Artifact.objectInterface (Session.compiledObject compiled)
    in CrateCodegen.closureNewtypeRows (snoc depIfaces rootIface)
+
+compiledStrictFields :: Session.CompiledCrate -> [(String, [Bool], String)]
+compiledStrictFields compiled =
+  let depIfaces = map snd (Session.compiledInterfaces compiled)
+      rootIface = Artifact.objectInterface (Session.compiledObject compiled)
+   in CrateCodegen.closureStrictRows (snoc depIfaces rootIface)
 
 linkCompiledCrate = linkCompiledCrateRetaining M.empty
 
@@ -772,6 +797,9 @@ closeSourceRoot dependencies root = case dependencies of
          in if null (Artifact.crateDependencies iface)
               then SourceCrate.close [] root
               else do
+                let ifaces = [Context.interface witness, iface]
+                    stricts = CrateCodegen.closureStrictRows ifaces
+                    newtypes = CrateCodegen.closureNewtypeRows ifaces
                 checked <-
                   Core.atPhase
                     Verification
@@ -782,7 +810,7 @@ closeSourceRoot dependencies root = case dependencies of
                         [object]
                         (Artifact.crateId iface)
                     )
-                Right (SourceCrate.finish root checked)
+                Right (SourceCrate.finishWithFacts stricts newtypes root checked)
       )
 
 sourcePlan mode graph candidate =
@@ -1025,6 +1053,7 @@ compileSourceResult report result mode paths source =
                                 (SourceCrate.dictionaryIdentities closed)
                                 sourceInputs
                                 (SourceCrate.frontendNewtypes closed)
+                                (SourceCrate.frontendStrictFields closed)
                             decisions = dependencyModes graph compiled M.empty ""
                         Right (result value decisions, decisions)
                     )

@@ -8,6 +8,7 @@ import Bootstrap.Types (Either(..), Maybe(..))
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as Codegen
@@ -19,10 +20,12 @@ import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.NameEncoding as NameEncoding
 import qualified Bootstrap.Runtime as Runtime
 import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
 
@@ -100,29 +103,108 @@ constructorFactsChecks = do
         , ("NewInt", (71, 1))
         , ("LazyPair", (72, 2))
         , ("Unit", (73, 0))
+        , ("ConflictBits", (74, 2))
+        , ("CtorA", (75, 1))
+        , ("CtorB", (76, 1))
+        , ("CtorC", (77, 1))
+        , ("CtorD", (78, 1))
+        , ("CtorE", (79, 1))
+        , ("CtorF", (80, 1))
+        , (":", (3, 2))
+        , ("(,)", (4, 2))
+        , ("MLFStackFrame", (7, 2))
         ]
-      -- Duplicate rows for StrictPair meet conservatively: [True, True] && [True, False] = [True, False].
+      -- Identical duplicate rows are idempotent; any conflicting bitmask, wrapper key
+      -- collision, mismatched arity, non-strict row, C-runtime ctor, or erased-newtype
+      -- collision poisons the ENTIRE affected constructor and wrapper key (zero half-facts).
       strictRows =
-        [ ("StrictPair", [True, True], "$strict$StrictPair")
+        [ ("StrictPair", [True, False], "$strict$StrictPair")
         , ("StrictPair", [True, False], "$strict$StrictPair")
+        , ("ConflictBits", [True, True], "$strict$ConflictBits")
+        , ("ConflictBits", [True, False], "$strict$ConflictBits")
+        , ("CtorA", [True], "$strict$SharedWrapper")
+        , ("CtorB", [True], "$strict$SharedWrapper")
+        , ("CtorC", [True], "$strict$W1")
+        , ("CtorC", [True], "$strict$W2")
+        , ("CtorD", [True], "$strict$CtorD")
+        , ("CtorD", [True, False], "$strict$CtorD")
+        , ("CtorE", [True], "$strict$SharedWithBad")
+        , ("LazyPair", [True], "$strict$SharedWithBad")
+        , ("CtorF", [True], "$strict$CtorF")
+        , ("CtorF", [False], "$strict$CtorF")
+        , ("NewInt", [True], "$strict$NewInt")
         , ("UnknownCtor", [True], "$strict$UnknownCtor")
-        , ("LazyPair", [True], "$strict$BadArity")
         , ("Unit", [], "$strict$Unit")
+        , (":", [True, False], "$strict$Cons")
+        , ("(,)", [True, True], "$strict$Tuple2")
+        , ("MLFStackFrame", [True, False], "$strict$Frame")
         ]
       newtypeRows =
         [ ("NewIntTy", "NewInt", "$newtype$NewInt")
         , ("BadNt", "StrictPair", "$newtype$BadArity")
         ]
       facts = CF.fromFrontendMetadata cs strictRows newtypeRows
-  check "CF: StrictPair field 0 is strict" True (CF.isFieldStrict facts "StrictPair" 0)
-  check "CF: StrictPair field 1 meets conservatively to False" False (CF.isFieldStrict facts "StrictPair" 1)
+  check "CF: clean duplicate StrictPair field 0 is strict" True (CF.isFieldStrict facts "StrictPair" 0)
+  check "CF: clean duplicate StrictPair field 1 is lazy" False (CF.isFieldStrict facts "StrictPair" 1)
+  check "CF: clean duplicate StrictPair declaredStrictBits preserved" [True, False] (CF.declaredStrictBits facts "StrictPair")
+  check "CF: clean duplicate StrictPair wrapper retained" True
+    (case CF.lookupWrapper facts "$strict$StrictPair" of Just ("StrictPair", [True, False]) -> True; _ -> False)
+  check "CF P1-1: conflicting bits poison entire ctor & wrapper (zero half-facts)" True
+    (not (CF.hasStrictField facts "ConflictBits") && null (CF.declaredStrictBits facts "ConflictBits") && case CF.lookupWrapper facts "$strict$ConflictBits" of Nothing -> True; _ -> False)
+  check "CF P1-1: shared wrapper key poisons both ctors & wrapper" True
+    (not (CF.hasStrictField facts "CtorA") && not (CF.hasStrictField facts "CtorB") && case CF.lookupWrapper facts "$strict$SharedWrapper" of Nothing -> True; _ -> False)
+  check "CF P1-1: two different wrapper keys for same ctor poison ctor (effective & declared)" True
+    (not (CF.hasStrictField facts "CtorC") && null (CF.declaredStrictBits facts "CtorC"))
+  check "CF P1-1: two different wrapper keys for same ctor poison $strict$W1" True
+    (case CF.lookupWrapper facts "$strict$W1" of Nothing -> True; _ -> False)
+  check "CF P1-1: two different wrapper keys for same ctor poison $strict$W2" True
+    (case CF.lookupWrapper facts "$strict$W2" of Nothing -> True; _ -> False)
+  -- R2 P1-1b: colliding double newtype (TA, A, K) + (TB, B, K) must carry bad keys/ctors
+  -- into strict-row validation so (A, [True], W) cannot sneak into declared/effective/wrapper maps.
+  let csNtColl =
+        M.fromList H.v_compareString
+          [ ("NtA", (80, 1))
+          , ("NtB", (81, 1))
+          , ("GoodCtor", (82, 1))
+          ]
+      ntCollRows =
+        [ ("TyA", "NtA", "$newtype$SharedK")
+        , ("TyB", "NtB", "$newtype$SharedK")
+        ]
+      strictAfterNtColl =
+        [ ("NtA", [True], "$strict$NtAW")
+        , ("GoodCtor", [True], "$strict$GoodCtor")
+        ]
+      factsNtColl = CF.fromFrontendMetadata csNtColl strictAfterNtColl ntCollRows
+  check "CF R2 P1-1b: colliding double newtype poisons NtA/NtB from erasedNewtypeCtors" True
+    (not (CF.isNewtypeCtor factsNtColl "NtA") && not (CF.isNewtypeCtor factsNtColl "NtB"))
+  check "CF R2 P1-1b: colliding double newtype blocks NtA strict effective bits" False
+    (CF.hasStrictField factsNtColl "NtA")
+  check "CF R2 P1-1b: colliding double newtype blocks NtA declaredStrictBits" []
+    (CF.declaredStrictBits factsNtColl "NtA")
+  check "CF R2 P1-1b: colliding double newtype blocks NtA strict wrapper $strict$NtAW" True
+    (case CF.lookupWrapper factsNtColl "$strict$NtAW" of Nothing -> True; _ -> False)
+  check "CF R2 P1-1b: colliding double newtype leaves unrelated GoodCtor intact" [True]
+    (CF.declaredStrictBits factsNtColl "GoodCtor")
+  check "CF P1-1: good row then bad width poisons ctor & wrapper" True
+    (not (CF.hasStrictField facts "CtorD") && case CF.lookupWrapper facts "$strict$CtorD" of Nothing -> True; _ -> False)
+  check "CF P1-1: good wrapper then bad-arity row sharing wrapper poisons good ctor & wrapper" True
+    (not (CF.hasStrictField facts "CtorE") && case CF.lookupWrapper facts "$strict$SharedWithBad" of Nothing -> True; _ -> False)
+  check "CF P1-1: good row then all-False row poisons ctor & wrapper" True
+    (not (CF.hasStrictField facts "CtorF") && case CF.lookupWrapper facts "$strict$CtorF" of Nothing -> True; _ -> False)
   check "CF: NewInt is separated from strictBits into erasedNewtypeCtors" True
-    (not (CF.isFieldStrict facts "NewInt" 0) && CF.isNewtypeCtor facts "NewInt" && not (CF.isNewtypeCtor facts "StrictPair"))
+    (not (CF.isFieldStrict facts "NewInt" 0) && null (CF.declaredStrictBits facts "NewInt")
+      && case CF.lookupWrapper facts "$strict$NewInt" of Nothing -> True; _ -> False
+      && CF.isNewtypeCtor facts "NewInt" && not (CF.isNewtypeCtor facts "StrictPair"))
+  check "CF P1-4: C-runtime ctors (:), (,), MLFStackFrame rejected from strict/declared facts" True
+    (not (CF.hasStrictField facts ":") && not (CF.hasStrictField facts "(,)") && not (CF.hasStrictField facts "MLFStackFrame")
+      && null (CF.declaredStrictBits facts ":") && null (CF.declaredStrictBits facts "(,)") && null (CF.declaredStrictBits facts "MLFStackFrame"))
   check "CF: unknown constructor rejected" False (CF.hasStrictField facts "UnknownCtor")
   check "CF: mismatched arity rejected" False (CF.hasStrictField facts "LazyPair")
   check "CF: negative index returns False" False (CF.isFieldStrict facts "StrictPair" (-1))
   check "CF: out-of-range index returns False" False (CF.isFieldStrict facts "StrictPair" 5)
-  -- Closed-world merge combines frontend || StrictFields.infer per field.
+  -- Closed-world merge combines frontend || StrictFields.infer per field while
+  -- keeping declaredStrictBits strictly immutable (P1-4).
   let inferred = M.fromList H.v_compareString
         [ ("StrictPair", [False, True])
         , ("LazyPair", [False, True])
@@ -130,6 +212,8 @@ constructorFactsChecks = do
       merged = CF.mergeFacts cs facts inferred
   check "CF merge: StrictPair field 0 stays True" True (CF.isFieldStrict merged "StrictPair" 0)
   check "CF merge: StrictPair field 1 upgraded by closed-world proof" True (CF.isFieldStrict merged "StrictPair" 1)
+  check "CF merge P1-4: declaredStrictBits stays immutable [True, False] after mergeFacts" [True, False] (CF.declaredStrictBits merged "StrictPair")
+  check "CF merge P1-4: inferred-only LazyPair has empty declaredStrictBits" [] (CF.declaredStrictBits merged "LazyPair")
   check "CF merge: LazyPair field 1 accepted" True (CF.isFieldStrict merged "LazyPair" 1)
   check "CF merge: LazyPair field 0 stays False" False (CF.isFieldStrict merged "LazyPair" 0)
   let inter = CF.intersectFacts merged facts
@@ -1253,9 +1337,349 @@ isInfixOf needle haystack
     go [] = False
     go s@(_ : xs) = take nLen s == needle || go xs
 
+prB3b1DemandAndWrapperChecks :: IO ()
+prB3b1DemandAndWrapperChecks = do
+  let cs = M.fromList H.v_compareString
+        [ ("SPair", (70, 2))
+        , ("SJust", (71, 1))
+        , ("SNothing", (72, 0))
+        , ("Mix3", (73, 3))
+        , ("LazyPair", (74, 2))
+        , (":", (3, 2))
+        , ("[]", (2, 0))
+        ]
+      families = Codegen.familyExhaustiveness
+        [["SPair"], ["SJust", "SNothing"], ["Mix3"], ["LazyPair"], [":", "[]"]]
+      declFacts = CF.fromFrontendMetadata cs
+        [ ("SPair", [True, False], "M:$strict$SPair")
+        , ("SJust", [True], "M:$strict$SJust")
+        , ("Mix3", [False, True, False], "M:$strict$Mix3")
+        ]
+        []
+      inferredOnly = CF.mergeFacts cs CF.emptyFacts (M.singleton "LazyPair" [True, True])
+      analyzeWith ctx facts prog =
+        let fs = A.analyzeWithDirect IS.empty IS.empty families IM.empty prog
+        in D.analyzeWorkerDemands ctx IS.empty cs families IM.empty facts IM.empty fs
+      lookupDemand fn prog ctx facts = M.get O.compareName fn (analyzeWith ctx facts prog)
+      prefixIds d = map O.nameId (D.wdOrderedPrefix d)
+
+  let x = name 600 "x"; y = name 601 "y"; z = name 602 "z"; p = name 603 "p"
+      a = name 604 "a"; b = name 605 "b"; c = name 606 "c"; fn = name 610 "fn"
+
+  -- P1-4a: Declared-`!` field unlocks barrier in both single-ctor and multi-ctor sums,
+  -- while lazy sibling field keeps the barrier.
+  let sumStrict = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "SJust" [Just a]) (prim T.PSeq [IR.CVar a, IR.CVar p])
+          , IR.CoreAlt (T.XConstructorPattern "SNothing" []) (IR.CVar p)
+          ]))) (IR.CVar fn)
+      dSumStrict = lookupDemand fn sumStrict D.PureValue declFacts
+      dSumNoFacts = lookupDemand fn sumStrict D.PureValue CF.emptyFacts
+  check "B3b-1 P1-4a: SJust !a unlocks p in wdOrderedPrefix" [600, 603] (prefixIds dSumStrict)
+  check "B3b-1 P1-4a: SJust !a complete=True" True (D.wdComplete dSumStrict)
+  check "B3b-1 P1-4a: SJust without facts keeps barrier [x]" [600] (prefixIds dSumNoFacts)
+
+  let pairLazyField = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "SPair" [Just a, Just b]) (prim T.PSeq [IR.CVar b, IR.CVar p])
+          ]))) (IR.CVar fn)
+      dPairLazy = lookupDemand fn pairLazyField D.PureValue declFacts
+  check "B3b-1 P1-4a: SPair lazy field b keeps barrier" [600] (prefixIds dPairLazy)
+  check "B3b-1 P1-4a: SPair lazy field b complete=False" False (D.wdComplete dPairLazy)
+
+  -- P1-4b: Wildcard Nothing consumes a bit slot in Mix3 a !b c ([False, True, False]).
+  let mixStrict = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Mix3" [Nothing, Just y, Nothing]) (prim T.PSeq [IR.CVar y, IR.CVar p])
+          ]))) (IR.CVar fn)
+      mixLazy = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Mix3" [Nothing, Just y, Just z]) (prim T.PSeq [IR.CVar z, IR.CVar p])
+          ]))) (IR.CVar fn)
+      dMixStrict = lookupDemand fn mixStrict D.PureValue declFacts
+      dMixLazy = lookupDemand fn mixLazy D.PureValue declFacts
+  check "B3b-1 P1-4b: wildcard Nothing consumes slot 0 so slot 1 !b unlocks p" [600, 603] (prefixIds dMixStrict)
+  check "B3b-1 P1-4b: slot 2 lazy c still blocks p" [600] (prefixIds dMixLazy)
+
+  -- P1-4c: Pass-1 inferred-only strict field MUST STILL keep barrier!
+  let lazyInferredCase = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "LazyPair" [Just a, Just b]) (prim T.PSeq [IR.CVar a, IR.CVar p])
+          ]))) (IR.CVar fn)
+      dInferred = lookupDemand fn lazyInferredCase D.PureValue inferredOnly
+  check "B3b-1 P1-4c: Pass-1 inferred-only field is strict in ConTable" True (CF.isFieldStrict inferredOnly "LazyPair" 0)
+  check "B3b-1 P1-4c: Pass-1 inferred-only field still keeps Demand barrier" [600] (prefixIds dInferred)
+  check "B3b-1 P1-4c: Pass-1 inferred-only field complete=False" False (D.wdComplete dInferred)
+
+  -- P1-4d: ImmediateST/ImmediateIO action execution on declared-! field still hits barrier.
+  let stExecField = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "SJust" [Just a])
+              (prim T.PSTBind [IR.CVar a, lam z (prim T.PSeq [IR.CVar p, prim T.PSTReturn [IR.CInt 0]])])
+          , IR.CoreAlt (T.XConstructorPattern "SNothing" [])
+              (prim T.PSeq [IR.CVar p, prim T.PSTReturn [IR.CInt 0]])
+          ]))) (IR.CVar fn)
+      dStExec = lookupDemand fn stExecField D.ImmediateST declFacts
+  check "B3b-1 P1-4d: executing declared-! ST action keeps barrier before p" [600] (prefixIds dStExec)
+  check "B3b-1 P1-4d: executing declared-! ST action complete=False" False (D.wdComplete dStExec)
+
+  -- P1-4e: PMulInt is total (unlocks c), while PQuotInt & PShiftLInt remain barriers.
+  let mulProg = letPtr fn (lam a (lam b (lam c (prim T.PSeq [prim T.PMulInt [IR.CVar a, IR.CVar b], IR.CVar c])))) (IR.CVar fn)
+      quotProg = letPtr fn (lam a (lam b (lam c (prim T.PSeq [prim T.PQuotInt [IR.CVar a, IR.CVar b], IR.CVar c])))) (IR.CVar fn)
+      shlProg = letPtr fn (lam a (lam b (lam c (prim T.PSeq [prim T.PShiftLInt [IR.CVar a, IR.CVar b], IR.CVar c])))) (IR.CVar fn)
+      dMul = lookupDemand fn mulProg D.PureValue CF.emptyFacts
+      dQuot = lookupDemand fn quotProg D.PureValue CF.emptyFacts
+      dShl = lookupDemand fn shlProg D.PureValue CF.emptyFacts
+  check "B3b-1 P1-4e: PMulInt unlocks c in prefix" [604, 605, 606] (prefixIds dMul)
+  check "B3b-1 P1-4e: PMulInt complete=True" True (D.wdComplete dMul)
+  check "B3b-1 P1-4e: PQuotInt keeps barrier before c" [604, 605] (prefixIds dQuot)
+  check "B3b-1 P1-4e: PShiftLInt keeps barrier before c" [604, 605] (prefixIds dShl)
+
+  -- P1-2: Strict wrapper RHS verification & spine resolution (incl. duplicate hint/ID & erased unary !).
+  let p0 = name 700 "p0"; p1 = name 701 "p1"
+      goodPSeq = lam p0 (lam p1 (prim T.PSeq [IR.CVar p0, ctorApp "SPair" [IR.CVar p0, IR.CVar p1]]))
+      goodCaseSeq = lam p0 (lam p1 (IR.mkSeqCore IR.RepPtr (IR.CVar p0) (ctorApp "SPair" [IR.CVar p0, IR.CVar p1])))
+      badArgSwap = lam p0 (lam p1 (prim T.PSeq [IR.CVar p0, ctorApp "SPair" [IR.CVar p1, IR.CVar p0]]))
+      badSeqOrder = lam p0 (lam p1 (prim T.PSeq [IR.CVar p1, prim T.PSeq [IR.CVar p0, ctorApp "SPair" [IR.CVar p0, IR.CVar p1]]]))
+      erasedUnary = lam p0 (IR.mkSeqCore IR.RepPtr (IR.CVar p0) (IR.CVar p0))
+  check "B3b-1 P1-2: matchesStrictWrapperRhs accepts PSeq form" True (CF.matchesStrictWrapperRhs "SPair" [True, False] goodPSeq)
+  check "B3b-1 P1-2: matchesStrictWrapperRhs accepts isSeqCore form" True (CF.matchesStrictWrapperRhs "SPair" [True, False] goodCaseSeq)
+  check "B3b-1 P1-2: matchesStrictWrapperRhs rejects swapped args" False (CF.matchesStrictWrapperRhs "SPair" [True, False] badArgSwap)
+  check "B3b-1 P1-2: matchesStrictWrapperRhs rejects reversed seq order" False (CF.matchesStrictWrapperRhs "SPair" [True, True] badSeqOrder)
+  check "B3b-1 P1-2: matchesStrictWrapperRhs rejects erased unary wrapper" False (CF.matchesStrictWrapperRhs "SJust" [True] erasedUnary)
+
+  let wGood = name 710 "M:$strict$SPair"
+      wDup = name 711 "M:$strict$SPair"
+      wErased = name 712 "M:$strict$SJust"
+      spineGood = letPtr wGood goodPSeq (IR.CInt 0)
+      spineDupHint = letPtr wGood goodPSeq (letPtr wDup badArgSwap (IR.CInt 0))
+      spineDupId = letPtr wGood goodPSeq (letPtr wGood goodPSeq (IR.CInt 0))
+      spineAfterErase = letPtr wGood goodCaseSeq (letPtr wErased erasedUnary (IR.CInt 0))
+      resolvedGood = CF.resolveStrictWrappersSpine declFacts spineGood
+      resolvedDupHint = CF.resolveStrictWrappersSpine declFacts spineDupHint
+      resolvedDupId = CF.resolveStrictWrappersSpine declFacts spineDupId
+      verifiedAfterErase = CF.verifyStrictWrappersSpine (IM.fromList [(710, ("SPair", [True, False])), (712, ("SJust", [True]))]) spineAfterErase
+  check "B3b-1 P1-2: resolveStrictWrappersSpine resolves unique valid wrapper" 1 (IM.size resolvedGood)
+  check "B3b-1 P1-2: resolveStrictWrappersSpine drops duplicate outer hint" 0 (IM.size resolvedDupHint)
+  check "B3b-1 P1-2: resolveStrictWrappersSpine drops duplicate binder ID" 0 (IM.size resolvedDupId)
+  check "B3b-1 P1-2: verifyStrictWrappersSpine drops erased unary wrapper and keeps valid SPair" [710] (IM.keys verifiedAfterErase)
+
+  -- 2 MiB stack safety (N = 20,000): resolveStrictWrappersSpine, verifyStrictWrappersSpine,
+  -- and orderedDemandInWithFacts on 20,000-let spine + 20,000-field pattern.
+  let buildDeepSpine n acc
+        | n <= 0 = acc
+        | otherwise =
+            let next = letPtr (name (100000 + n) "s") (IR.CInt n) acc
+             in next `seq` buildDeepSpine (n - 1) next
+      deepSpine = letPtr wGood goodCaseSeq (buildDeepSpine 20000 (IR.CInt 0))
+      deepResolved = CF.resolveStrictWrappersSpine declFacts deepSpine
+      deepVerified = CF.verifyStrictWrappersSpine deepResolved deepSpine
+  check "B3b-1 2 MiB N=20,000: resolveStrictWrappersSpine O(1) stack" [710] (IM.keys deepResolved)
+  check "B3b-1 2 MiB N=20,000: verifyStrictWrappersSpine O(1) stack" [710] (IM.keys deepVerified)
+
+  -- R2 P1-1a: validateStrictSpine purges contradicted / misbound / duplicated / unproven constructors
+  -- completely from declaredStrictBits, effective strictBits, and wrapperMap while keeping valid siblings.
+  let (valGoodFacts, valGoodWrappers) = CF.validateStrictSpine declFacts spineGood
+      (valBadFacts, valBadWrappers) =
+        CF.validateStrictSpine
+          (CF.fromFrontendMetadata cs [("SPair", [False, True], "M:$strict$SPair"), ("SJust", [True], "M:$strict$SJust")] [])
+          (letPtr wGood goodPSeq (letPtr wErased (lam p0 (prim T.PSeq [IR.CVar p0, IR.CApp (IR.CCon "SJust") (IR.CVar p0)])) (IR.CInt 0)))
+      (valDupFacts, valDupWrappers) = CF.validateStrictSpine declFacts spineDupHint
+  check "B3b-1 R2 P1-1a: validateStrictSpine keeps proven SPair and drops unproven SJust"
+    ([True, False], [], [710])
+    (CF.declaredStrictBits valGoodFacts "SPair", CF.declaredStrictBits valGoodFacts "SJust", IM.keys valGoodWrappers)
+  check "B3b-1 R2 P1-1a: contradicted SPair RHS purges declared/effective/wrapper while keeping valid SJust"
+    ([], False, True, [True], [712])
+    ( CF.declaredStrictBits valBadFacts "SPair",
+      CF.hasStrictField valBadFacts "SPair",
+      case CF.lookupWrapper valBadFacts "M:$strict$SPair" of Nothing -> True; _ -> False,
+      CF.declaredStrictBits valBadFacts "SJust",
+      IM.keys valBadWrappers
+    )
+  check "B3b-1 R2 P1-1a: duplicate outer hint purges SPair from declared/effective/wrapper"
+    ([], False, True, 0)
+    ( CF.declaredStrictBits valDupFacts "SPair",
+      CF.hasStrictField valDupFacts "SPair",
+      case CF.lookupWrapper valDupFacts "M:$strict$SPair" of Nothing -> True; _ -> False,
+      IM.size valDupWrappers
+    )
+
+  -- R3 P1-1: homomorphic ordinary function `ordinary x y = seq x (SPair x y)` misbound in metadata
+  -- as `[("SPair", [True, False], "ordinary")]` must be rejected by structural `$strict$` wrapper-key
+  -- derivation and purge all four tables (declaredStrictBits, effective strictBits, wrapperMap, validWrappers).
+  let wOrdinary = name 725 "ordinary"
+      spineHomOrd = letPtr wOrdinary goodPSeq (IR.CInt 0)
+      (valHomOrdFacts, valHomOrdWrappers) =
+        CF.validateStrictSpine
+          (CF.fromFrontendMetadata cs [("SPair", [True, False], "ordinary")] [])
+          spineHomOrd
+  check "B3b-1 R3 P1-1: homomorphic ordinary binding fails canonical wrapper-key check and purges all 4 tables"
+    ([], False, True, 0)
+    ( CF.declaredStrictBits valHomOrdFacts "SPair",
+      CF.hasStrictField valHomOrdFacts "SPair",
+      case CF.lookupWrapper valHomOrdFacts "ordinary" of Nothing -> True; _ -> False,
+      IM.size valHomOrdWrappers
+    )
+
+  -- R2 P1-2: 2 MiB stack safety (N = 20,000) for:
+  -- (a) real wide wrapper RHS with `True : replicate 19999 False` (long False tail in filterStrict) pos & neg;
+  -- (b) 20,000 strict rows passed into BOTH checkedInputKeyWithFacts and crateInputKeyWithFacts (no Std.sortBy stack).
+  let wide20kFirst = name 180000 "wp0"
+      wide20kLast = name 199999 "wp19999"
+      wide20kParams = [name (180000 + i) ("wp" ++ show i) | i <- [0 :: H.Int .. 19999]]
+      wide20kBits = True : replicate 19999 False
+      wide20kApp = foldl (\acc p -> let next = IR.CApp acc (IR.CVar p) in next `seq` next) (IR.CCon "Wide20k") wide20kParams
+      wrapLams ps body = foldr (\p acc -> IR.CLam p IR.RepPtr acc) body ps
+      wide20kGoodRhs = wrapLams wide20kParams (prim T.PSeq [IR.CVar wide20kFirst, wide20kApp])
+      wide20kBadRhs = wrapLams wide20kParams (prim T.PSeq [IR.CVar wide20kLast, wide20kApp])
+      wide20kNoSeqRhs = wrapLams wide20kParams wide20kApp
+  check "B3b-1 R2 P1-2 2 MiB N=20,000: wide True:replicate 19999 False wrapper positive control" True
+    (CF.matchesStrictWrapperRhs "Wide20k" wide20kBits wide20kGoodRhs)
+  check "B3b-1 R2 P1-2 2 MiB N=20,000: wide True:replicate 19999 False wrong-seq negative control" False
+    (CF.matchesStrictWrapperRhs "Wide20k" wide20kBits wide20kBadRhs)
+  check "B3b-1 R2 P1-2 2 MiB N=20,000: wide True:replicate 19999 False missing-seq negative control" False
+    (CF.matchesStrictWrapperRhs "Wide20k" wide20kBits wide20kNoSeqRhs)
+
+  let rows20k =
+        [ (fromString ("Mod:Ctor_" ++ show i), [True, False], fromString ("Mod:$strict$Ctor_" ++ show i))
+        | i <- [19999, 19998 .. 0 :: H.Int]
+        ]
+      tinyDecl = T.DataDecl "Tiny20k" [] [T.ConstructorDecl "Tiny20k" [T.Applied "Int" []]]
+      Right tinyChecked = Checked.check (T.XWithData [tinyDecl] (T.XIntTerm 1))
+      Right keyChecked20k = LLVM.checkedInputKeyWithFacts rows20k [] False tinyChecked
+      Right keyCrate20k = LLVM.crateInputKeyWithFacts rows20k [] False tinyChecked
+  check "B3b-1 R2 P1-2 2 MiB N=20,000: checkedInputKeyWithFacts consumes 20k strict rows O(log N) stack" True
+    (H.v_stringLength keyChecked20k > 500000)
+  check "B3b-1 R2 P1-2 2 MiB N=20,000: crateInputKeyWithFacts consumes 20k strict rows O(log N) stack" True
+    (H.v_stringLength keyCrate20k > 500000)
+
+  let wideFields = [if i == 19999 then Just a else Nothing | i <- [0 :: H.Int .. 19999]]
+      wideBits = replicate 19999 False ++ [True]
+      wideCs = M.singleton "Wide20k" (90, 20000)
+      wideFacts = CF.fromFrontendMetadata wideCs [("Wide20k", wideBits, "M:$strict$Wide20k")] []
+      wideFamilies = Codegen.familyExhaustiveness [["Wide20k"]]
+      wideCase =
+        IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [IR.CoreAlt (T.XConstructorPattern "Wide20k" wideFields) (prim T.PSeq [IR.CVar a, IR.CVar p])]
+      deepLetBody =
+        let go k acc
+              | k <= 0 = acc
+              | otherwise =
+                  let next = letPtr (name (150000 + k) "dl") (IR.CInt k) acc
+                   in next `seq` go (k - 1) next
+         in go 20000 wideCase
+      wideDemand = D.orderedDemandInWithFacts wideFacts IM.empty D.PureValue IS.empty wideFamilies IM.empty M.empty M.empty deepLetBody
+  check "B3b-1 2 MiB N=20,000: orderedDemandInWithFacts wide 20k-field pattern + 20k-let chain O(1) stack"
+    [600, 603] (map O.nameId (A.demandNames wideDemand))
+  check "B3b-1 2 MiB N=20,000: wide 20k-field declared-! slot 19999 complete=True" True (A.demandComplete wideDemand)
+
+  -- Analysis.hs:777 parity (same P1-4 contract + interprocedural fixed-point propagation + 2 MiB N=20,000):
+  let helperFn = name 611 "helper"
+      callerFn = name 612 "caller"
+      interprocProg =
+        letPtr helperFn
+          ( lam x
+              ( lam p
+                  ( IR.CCase (IR.CVar x) Nothing IR.RepPtr
+                      [ IR.CoreAlt (T.XConstructorPattern "SJust" [Just a]) (prim T.PSeq [IR.CVar a, IR.CVar p])
+                      , IR.CoreAlt (T.XConstructorPattern "SNothing" []) (IR.CVar p)
+                      ]
+                  )
+              )
+          )
+          ( letPtr callerFn
+              (lam x (lam p (app (app (IR.CVar helperFn) (IR.CVar x)) (IR.CVar p))))
+              (IR.CVar callerFn)
+          )
+      fsNoFacts = A.analyzeWithDirectFacts CF.emptyFacts IS.empty IS.empty families IM.empty interprocProg
+      fsDecl = A.analyzeWithDirectFacts declFacts IS.empty IS.empty families IM.empty interprocProg
+      fsInferred = A.analyzeWithDirectFacts inferredOnly IS.empty IS.empty families IM.empty lazyInferredCase
+      callerOrderNoFacts = map O.nameId (A.entryOrder (M.get O.compareName callerFn fsNoFacts))
+      callerOrderDecl = map O.nameId (A.entryOrder (M.get O.compareName callerFn fsDecl))
+      inferredOrderA = map O.nameId (A.entryOrder (M.get O.compareName fn fsInferred))
+      wideDemandA = A.entryDemandUsingWithFacts wideFacts IS.empty wideFamilies IM.empty M.empty M.empty deepLetBody
+  check "B3b-1 Analysis parity: without facts caller stops at [x]" [600] callerOrderNoFacts
+  check "B3b-1 Analysis parity: declared-! SJust propagates interprocedurally to caller [x, p]" [600, 603] callerOrderDecl
+  check "B3b-1 Analysis parity: Pass-1 inferred-only LazyPair still keeps barrier in Analysis" [600] inferredOrderA
+  check "B3b-1 Analysis 2 MiB N=20,000: wide 20k-field pattern + 20k-let chain O(1) stack"
+    [600, 603] (map O.nameId (A.demandNames wideDemandA))
+  check "B3b-1 Analysis 2 MiB N=20,000: wide 20k-field declared-! slot 19999 complete=True" True (A.demandComplete wideDemandA)
+
+  -- Same-short-name cross-module canonical identity (ModA:Pair !Int Int vs ModB:Pair Int Int)
+  -- and recursive divergence termination/soundness in BOTH Analysis and Demand:
+  let pack4 a b c d =
+        let f s = H.v_showInt (H.v_stringLength s) `H.v_concatString` (":" `H.v_concatString` s)
+         in f a `H.v_concatString` (f b `H.v_concatString` (f c `H.v_concatString` f d))
+      canonStrict =
+        "Module_c1_crateA_" `H.v_concatString` NameEncoding.compactName (pack4 "ModA" "Pair" "constructor" "Pair")
+      canonStrictWrapper =
+        "module_c1_crateA_" `H.v_concatString` NameEncoding.compactName (pack4 "ModA" "$strict$Pair" "value" "")
+      canonOrdinaryWrapper =
+        "module_c1_crateA_" `H.v_concatString` NameEncoding.compactName (pack4 "ModA" "ordinary" "value" "")
+      canonLazy =
+        "Module_c1_crateB_" `H.v_concatString` NameEncoding.compactName (pack4 "ModB" "Pair" "constructor" "Pair")
+      csCross = M.fromList H.v_compareString [(canonStrict, (70, 2)), (canonLazy, (71, 2))]
+      famCross = Codegen.familyExhaustiveness [[canonStrict], [canonLazy]]
+      factsCross = CF.fromFrontendMetadata csCross [(canonStrict, [True, False], canonStrictWrapper)] []
+      factsCrossForged = CF.fromFrontendMetadata csCross [(canonStrict, [True, False], canonOrdinaryWrapper)] []
+      factsCrossSubstr = CF.fromFrontendMetadata csCross [(canonStrict, [True, False], "ModA:$strict$Pair")] []
+  check "B3b-1 R3 P1-1: canonical Module_c1_ ctor rejects forged ordinary wrapper in fromFrontendMetadata"
+    ([], False, True)
+    ( CF.declaredStrictBits factsCrossForged canonStrict,
+      CF.hasStrictField factsCrossForged canonStrict,
+      case CF.lookupWrapper factsCrossForged canonOrdinaryWrapper of Nothing -> True; _ -> False
+    )
+  check "B3b-1 R3 P1-1: canonical Module_c1_ ctor rejects non-canonical ModA:$strict$Pair spelling"
+    ([], False, True)
+    ( CF.declaredStrictBits factsCrossSubstr canonStrict,
+      CF.hasStrictField factsCrossSubstr canonStrict,
+      case CF.lookupWrapper factsCrossSubstr "ModA:$strict$Pair" of Nothing -> True; _ -> False
+    )
+  let progCross ctorNm =
+        letPtr fn
+          ( lam x
+              ( lam p
+                  ( IR.CCase (IR.CVar x) Nothing IR.RepPtr
+                      [IR.CoreAlt (T.XConstructorPattern ctorNm [Just a, Just b]) (prim T.PSeq [IR.CVar a, IR.CVar p])]
+                  )
+              )
+          )
+          (IR.CVar fn)
+      fsCrossStrict = A.analyzeWithDirectFacts factsCross IS.empty IS.empty famCross IM.empty (progCross canonStrict)
+      fsCrossLazy = A.analyzeWithDirectFacts factsCross IS.empty IS.empty famCross IM.empty (progCross canonLazy)
+  check "B3b-1 cross-module same short name: canonical ModA:Pair ! unlocks [x, p]"
+    [600, 603] (map O.nameId (A.entryOrder (M.get O.compareName fn fsCrossStrict)))
+  check "B3b-1 cross-module same short name: canonical ModB:Pair lazy keeps barrier [x]"
+    [600] (map O.nameId (A.entryOrder (M.get O.compareName fn fsCrossLazy)))
+
+  let recLoopFn = name 615 "recLoop"
+      recDivProg =
+        IR.CLetRec
+          [ ( recLoopFn,
+              IR.RepPtr,
+              lam x
+                ( lam p
+                    ( IR.CCase (IR.CVar x) Nothing IR.RepPtr
+                        [ IR.CoreAlt (T.XConstructorPattern "SPair" [Just a, Just b])
+                            (prim T.PSeq [IR.CVar a, app (app (IR.CVar recLoopFn) (IR.CVar x)) (IR.CVar p)])
+                        ]
+                    )
+                )
+            )
+          ]
+          (IR.CVar recLoopFn)
+      fsDiv = A.analyzeWithDirectFacts declFacts IS.empty IS.empty families IM.empty recDivProg
+      dDiv = D.analyzeWorkerDemandsWithWrappers D.PureValue IS.empty cs families IM.empty declFacts IM.empty IM.empty fsDiv
+      wdDiv = M.get O.compareName recLoopFn dDiv
+  check "B3b-1 recursive divergence: Analysis terminates and stops before non-forced p [x]"
+    [600] (map O.nameId (A.entryOrder (M.get O.compareName recLoopFn fsDiv)))
+  check "B3b-1 recursive divergence: Demand stops at [x] with complete=False"
+    ([600], False) (map O.nameId (D.wdOrderedPrefix wdDiv), D.wdComplete wdDiv)
+
 run :: IO ()
 run = do
   constructorFactsChecks
+  prB3b1DemandAndWrapperChecks
   scalarHintChecks
   demandCounterexampleChecks
   stackSafety184Checks

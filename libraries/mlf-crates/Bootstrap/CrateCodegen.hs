@@ -79,6 +79,128 @@ closureNewtypeRows interfaces =
              in seq seen' (seen', row : revRows)
    in reverse (snd (foldlStrict step (Set.empty, []) (concatMap interfaceNewtypeRows interfaces)))
 
+compareBoolList :: [Bool] -> [Bool] -> Int
+compareBoolList xs ys =
+  case (xs, ys) of
+    ([], []) -> 0
+    ([], _ : _) -> 0 - 1
+    (_ : _, []) -> 1
+    (a : ar, b : br) ->
+      if a == b
+        then compareBoolList ar br
+        else if a then 1 else 0 - 1
+
+compareStrictRow :: (String, [Bool], String) -> (String, [Bool], String) -> Int
+compareStrictRow (c1, b1, w1) (c2, b2, w2) =
+  let cCtor = compareString c1 c2
+   in if cCtor /= 0
+        then cCtor
+        else
+          let cBits = compareBoolList b1 b2
+           in if cBits /= 0 then cBits else compareString w1 w2
+
+-- Verify structurally that a CrateInterface's frontendStrictFields row names a
+-- constructor owned by this crate and that its wrapperKey equals the exact
+-- `$strict$` wrapper entity key independently derived per Module.hs:3683-3692
+-- (no substring matching). Also checks ownBindings when bindings are present.
+validInterfaceStrictRow ::
+  String ->
+  (Modules.Entity -> String) ->
+  Set String ->
+  Set String ->
+  Bool ->
+  String ->
+  Int ->
+  (String, [Bool], String) ->
+  Bool
+validInterfaceStrictRow encodedId definition owners ownBindings hasBindings tyPrefix prefixLen (ctorName, _, wrapperKey) =
+  let hasOwnedWrapper expectedWrapper =
+        eqString wrapperKey expectedWrapper
+          && (not hasBindings || Set.member compareString expectedWrapper ownBindings)
+   in if Artifact.startsWith tyPrefix ctorName
+        then case NameEncoding.decodeCompactName (stringSlice ctorName prefixLen (stringLength ctorName - prefixLen)) of
+          Nothing -> False
+          Just packed ->
+            case Separate.decodeEntity packed of
+              Right entity@(Modules.Entity owner rawCtor (Modules.Constructor _)) ->
+                let expectedWrapper = definition (Modules.Entity owner ("$strict$" ++ rawCtor) Modules.Value)
+                 in Set.member compareString owner owners
+                      && eqString (definition entity) ctorName
+                      && hasOwnedWrapper expectedWrapper
+              _ -> False
+        else
+          if Set.member compareString "Prelude" owners
+            then
+              let encPrelude = Separate.encoded "Prelude"
+                  preludePrefix = "Module_" ++ encPrelude ++ "z_"
+                  preludePrefixLen = stringLength preludePrefix
+               in if Artifact.startsWith preludePrefix ctorName
+                    then
+                      let expectedWrapper =
+                            "module_"
+                              ++ encPrelude
+                              ++ "z_"
+                              ++ Separate.encoded "$strict$"
+                              ++ stringSlice ctorName preludePrefixLen (stringLength ctorName - preludePrefixLen)
+                       in stringLength ctorName > preludePrefixLen && hasOwnedWrapper expectedWrapper
+                    else
+                      let expectedWrapper = definition (Modules.Entity "Prelude" ("$strict$" ++ ctorName) Modules.Value)
+                       in stringLength ctorName > 0 && hasOwnedWrapper expectedWrapper
+            else False
+
+-- Collect declared strict-field rows across the crate closure strictly from
+-- authenticated frontendStrictFields metadata (never guessing private `!` from
+-- lowered DataDecls). Every row is structurally verified against its owning
+-- crate/module and independently derived canonical `$strict$` wrapper key;
+-- any malformed/misbound row poisons its constructor and wrapper key across
+-- the closure, while valid rows deduplicate ONLY exact-identical triples so
+-- cross-crate conflicts reach ConstructorFacts without first-wins masking.
+closureStrictRows :: [Artifact.CrateInterface] -> [(String, [Bool], String)]
+closureStrictRows interfaces =
+  let insertNonEmpty s set = if eqString s "" then set else Set.insert compareString s set
+      stepIface acc iface =
+        let rows = Modules.frontendStrictFields (Artifact.crateFrontend iface)
+         in if null rows
+              then acc
+              else
+                let encodedId = Separate.compactName (Artifact.crateId iface)
+                    definition = Artifact.definitionNameEncoded encodedId
+                    owners = Set.fromList compareString (Artifact.crateModules iface)
+                    rawBindings = Artifact.crateBindings iface
+                    hasBindings = not (null rawBindings)
+                    ownBindings =
+                      if hasBindings
+                        then Set.fromList compareString (map fst rawBindings)
+                        else Set.empty
+                    tyPrefix = "Module_c1_" ++ encodedId ++ "_"
+                    prefixLen = stringLength tyPrefix
+                    stepRow (seen, revRows, badCtors, badWrappers) row@(ctorName, _, wrapperKey) =
+                      if validInterfaceStrictRow encodedId definition owners ownBindings hasBindings tyPrefix prefixLen row
+                        then
+                          if Set.member compareString ctorName badCtors || Set.member compareString wrapperKey badWrappers
+                            then (seen, revRows, badCtors, badWrappers)
+                            else
+                              if Set.member compareStrictRow row seen
+                                then (seen, revRows, badCtors, badWrappers)
+                                else
+                                  let seen' = Set.insert compareStrictRow row seen
+                                      revRows' = row : revRows
+                                   in seq seen' (seq revRows' (seen', revRows', badCtors, badWrappers))
+                        else
+                          let badCtors' = insertNonEmpty ctorName badCtors
+                              badWrappers' = insertNonEmpty wrapperKey badWrappers
+                           in seq badCtors' (seq badWrappers' (seen, revRows, badCtors', badWrappers'))
+                 in foldlStrict stepRow acc rows
+      (_, rawRevRows, badCtors, badWrappers) =
+        foldlStrict stepIface (Set.empty, [], Set.empty, Set.empty) interfaces
+      filterClean acc row@(ctorName, _, wrapperKey) =
+        if Set.member compareString ctorName badCtors || Set.member compareString wrapperKey badWrappers
+          then acc
+          else let next = row : acc in seq next next
+   in if Set.null badCtors && Set.null badWrappers
+        then reverse rawRevRows
+        else foldlStrict filterClean [] rawRevRows
+
 -- The producer checks its own implementation. Foreign factory arguments
 -- and their data layouts need only the authenticated dependency interfaces.
 loadNativeFile :: String -> IO (Either String ([(String, Artifact.CrateInterface)], Artifact.CrateObject))
@@ -244,7 +366,7 @@ saveReport path result =
     saved <- Query.writeCache path (reportJSON result)
     ioReturn (mapEither (\_ -> result) saved)
 
-emitLocked newtypeRows directory compiler requireIO checked inputKey =
+emitLocked strictRows newtypeRows directory compiler requireIO checked inputKey =
   do
     let input = saltedKey compiler inputKey
     inputId <- digestKey directory input
@@ -254,7 +376,7 @@ emitLocked newtypeRows directory compiler requireIO checked inputKey =
       Right (chunks, _, optimizedId) ->
         ioReturn (Right (CodegenResult chunks True False inputId optimizedId compiler))
       Left _ ->
-        case LLVM.prepareCheckedWithNewtypes newtypeRows requireIO checked of
+        case LLVM.prepareCheckedWithFacts strictRows newtypeRows requireIO checked of
           Left error -> ioReturn (Left error)
           Right prepared ->
             do
@@ -306,23 +428,45 @@ emitLocked newtypeRows directory compiler requireIO checked inputKey =
                           (Right (CodegenResult chunks False hit inputId optimizedId compiler))
 
 emitChecked :: String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
-emitChecked = emitCheckedWithNewtypes []
+emitChecked = emitCheckedWithFacts [] []
 
 emitCheckedWithNewtypes :: [(String, String, String)] -> String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
-emitCheckedWithNewtypes newtypeRows directory requireIO checked =
-  emitWithFacts newtypeRows (ioBind getExecutablePath fileDigest) directory requireIO checked (LLVM.checkedInputKeyWithNewtypes newtypeRows requireIO checked)
+emitCheckedWithNewtypes = emitCheckedWithFacts []
+
+emitCheckedWithFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  String ->
+  Bool ->
+  Checked.CheckedTerm ->
+  IO (Either String CodegenResult)
+emitCheckedWithFacts strictRows newtypeRows directory requireIO checked =
+  emitWithFacts strictRows newtypeRows (ioBind getExecutablePath fileDigest) directory requireIO checked (LLVM.checkedInputKeyWithFacts strictRows newtypeRows requireIO checked)
 
 emitCrateChecked :: String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
-emitCrateChecked = emitCrateCheckedWithNewtypes []
+emitCrateChecked = emitCrateCheckedWithFacts [] []
 
 emitCrateCheckedWithNewtypes :: [(String, String, String)] -> String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
-emitCrateCheckedWithNewtypes newtypeRows = emitCrateCheckedWithNewtypesUsing newtypeRows (ioBind getExecutablePath fileDigest)
+emitCrateCheckedWithNewtypes = emitCrateCheckedWithFacts []
+
+emitCrateCheckedWithFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  String ->
+  Bool ->
+  Checked.CheckedTerm ->
+  IO (Either String CodegenResult)
+emitCrateCheckedWithFacts strictRows newtypeRows =
+  emitCrateCheckedWithFactsUsing strictRows newtypeRows (ioBind getExecutablePath fileDigest)
 
 emitCrateCheckedUsing compiler directory requireIO checked =
-  emitCrateCheckedWithNewtypesUsing [] compiler directory requireIO checked
+  emitCrateCheckedWithFactsUsing [] [] compiler directory requireIO checked
 
-emitCrateCheckedWithNewtypesUsing newtypeRows compiler directory requireIO checked =
-  emitWithFacts newtypeRows compiler directory requireIO checked (LLVM.crateInputKeyWithNewtypes newtypeRows requireIO checked)
+emitCrateCheckedWithNewtypesUsing newtypeRows =
+  emitCrateCheckedWithFactsUsing [] newtypeRows
+
+emitCrateCheckedWithFactsUsing strictRows newtypeRows compiler directory requireIO checked =
+  emitWithFacts strictRows newtypeRows compiler directory requireIO checked (LLVM.crateInputKeyWithFacts strictRows newtypeRows requireIO checked)
 
 emitWithKey ::
   String ->
@@ -333,9 +477,9 @@ emitWithKey ::
 emitWithKey = emitWithKeyUsing (ioBind getExecutablePath fileDigest)
 
 emitWithKeyUsing readCompiler directory requireIO checked key =
-  emitWithFacts [] readCompiler directory requireIO checked key
+  emitWithFacts [] [] readCompiler directory requireIO checked key
 
-emitWithFacts newtypeRows readCompiler directory requireIO checked key =
+emitWithFacts strictRows newtypeRows readCompiler directory requireIO checked key =
   case key of
     Left error -> ioReturn (Left error)
     Right inputKey ->
@@ -352,7 +496,7 @@ emitWithFacts newtypeRows readCompiler directory requireIO checked key =
             else do
               compiler <- readCompiler
               lock <- acquireFileLock (cache ++ "/.lock")
-              result <- emitLocked newtypeRows cache compiler requireIO checked inputKey
+              result <- emitLocked strictRows newtypeRows cache compiler requireIO checked inputKey
               releaseFileLock lock
               ioReturn result
 
@@ -370,12 +514,14 @@ emitFileResult directory requireIO path =
     case loaded of
       Left error -> ioReturn (Left error)
       Right interfaces -> do
-        let newtypeRows = closureNewtypeRows (map snd interfaces)
+        let ifaces = map snd interfaces
+            strictRows = closureStrictRows ifaces
+            newtypeRows = closureNewtypeRows ifaces
         checked <- Artifact.linkCheckedClosure Nothing (\_ _ -> ioReturn Nothing) M.empty interfaces Nothing
         case checked of
           Left error -> ioReturn (Left error)
           Right term ->
-            emitCrateCheckedWithNewtypes newtypeRows directory requireIO term
+            emitCrateCheckedWithFacts strictRows newtypeRows directory requireIO term
 
 emitFile directory requireIO path =
   do
@@ -651,13 +797,18 @@ nativePhase label demand action = do
       ioReturn result
     else action
 
-emitCheckedObjectFor target lower newtypes checked = do
-  let prepare = LLVM.prepareCheckedWithNewtypes newtypes False checked
+emitCheckedObjectWithFactsFor target lower strictRows newtypes checked = do
+  let prepare = LLVM.prepareCheckedWithFacts strictRows newtypes False checked
       demand entry = LLVM.demandNativeUnit (LLVM.preparedNativeUnit entry)
   result <- nativePhase "prepare_ms" (Host.phaseEither demand) (ioReturn prepare)
   case result of
     Left message -> ioReturn (Left message)
     Right prepared -> lowerRootObjectFor target lower (LLVM.preparedNativeUnit prepared)
+
+emitCheckedObjectWithFacts = emitCheckedObjectWithFactsFor Target.defaultTarget
+
+emitCheckedObjectFor target lower newtypes checked =
+  emitCheckedObjectWithFactsFor target lower [] newtypes checked
 
 emitCheckedObject = emitCheckedObjectFor Target.defaultTarget
 
@@ -742,10 +893,10 @@ publishPreparedObject cache identity bytes = do
       indexed <- Query.writeCache (objectIndex cache identity) (encodeCached identity digest identity)
       ioReturn (mapEither (\_ -> (bytes, digest)) indexed)
 
-emitObjectLockedFor target lower newtypes cache compiler context checked key = do
+emitObjectLockedWithFactsFor target lower strictRows newtypes cache compiler context checked key = do
   input <- objectCacheKeyFor target compiler context "input" key
   let index = cache ++ "/inputs/" ++ input ++ ".mlfcgo"
-      prepare = case LLVM.prepareCheckedWithNewtypes newtypes False checked of
+      prepare = case LLVM.prepareCheckedWithFacts strictRows newtypes False checked of
         Left message -> ioReturn (Left message)
         Right prepared -> do
           optimized <- objectCacheKeyFor target compiler context "prepared" (LLVM.preparedKey prepared)
@@ -771,10 +922,12 @@ emitObjectLockedFor target lower newtypes cache compiler context checked key = d
         Left _ -> prepare
         Right (bytes, _) -> ioReturn (Right (ObjectResult bytes digest True False input optimized compiler))
 
+emitObjectLockedFor target lower newtypes = emitObjectLockedWithFactsFor target lower [] newtypes
+
 emitObjectLocked = emitObjectLockedFor Target.defaultTarget
 
-emitCachedObjectFor target lower newtypes compiler context directory checked =
-  case LLVM.checkedInputKeyWithNewtypes newtypes False checked of
+emitCachedObjectWithFactsFor target lower strictRows newtypes compiler context directory checked =
+  case LLVM.checkedInputKeyWithFacts strictRows newtypes False checked of
     Left message -> ioReturn (Left message)
     Right key ->
       if eqString directory "" || not (validDigest compiler)
@@ -786,8 +939,12 @@ emitCachedObjectFor target lower newtypes compiler context directory checked =
             then ioReturn (Left "cannot create native object cache")
             else do
               lock <- acquireFileLock (cache ++ "/.lock")
-              result <- emitObjectLockedFor target lower newtypes cache compiler context checked key
+              result <- emitObjectLockedWithFactsFor target lower strictRows newtypes cache compiler context checked key
               releaseFileLock lock
               ioReturn result
+
+emitCachedObjectWithFacts = emitCachedObjectWithFactsFor Target.defaultTarget
+
+emitCachedObjectFor target lower newtypes = emitCachedObjectWithFactsFor target lower [] newtypes
 
 emitCachedObject = emitCachedObjectFor Target.defaultTarget
