@@ -22,7 +22,11 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
     probe_src = HERE / "VerifyStackProbe.hs"
     probe_obj = probe_dir / "probe.o"
     emit_cmd = [args.emlf.resolve(), "--no-prelude"]
-    for p in paths:
+    probe_paths = list(paths)
+    lang_core = ROOT / "libraries/mlf-language-core"
+    if lang_core not in probe_paths:
+        probe_paths.append(lang_core)
+    for p in probe_paths:
         emit_cmd.extend(["-i", p])
     emit_cmd.append("--emit-object")
     if target_args:
@@ -67,7 +71,7 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
             check=True,
             timeout=60,
         )
-    expected = f"{n + 16}\n"
+    expected = f"{n + 17}\n"
     if res.stdout != expected or res.stderr:
         raise SystemExit(f"VerifyStackProbe mismatch: stdout={res.stdout!r}, stderr={res.stderr!r}")
 
