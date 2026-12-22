@@ -31,12 +31,17 @@
 #include "mlf_windows_path.h"
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #endif
 #define MLF_PS_MAX_SLOTS 100000U
@@ -46,19 +51,34 @@ static void *mlf_ps_checked_alloc(size_t count,size_t size) {
     if(size && count>SIZE_MAX/size) return NULL;
     return calloc(count,size);
 }
+#ifndef _WIN32
+struct mlf_ps_child_result { int is_handshake,timed_out,code,launch_error,cleanup_error; uint64_t pid,rss; double cpu; };
+#endif
 struct mlf_ps_process {
     struct mlf_ps_process *next;
     uint64_t pid,rss;
     double cpu;
-    int exit_code,launch_error,cleanup_error;
+    int exit_code,launch_error,cleanup_error,timed_out;
 #ifdef _WIN32
     HANDLE process,job;
 #else
     pid_t guard;
     int control,result;
+    int handshake_done,has_final_record;
+    struct mlf_ps_child_result final_record;
+    unsigned char result_buf[sizeof(struct mlf_ps_child_result)];
+    size_t result_got;
 #endif
 };
 static struct mlf_ps_process *mlf_ps_active;
+#ifdef MLF_PROCESS_SUPERVISOR_TEST_HOOKS
+void (*mlf_ps_test_after_copy_spec_hook)(void);
+#ifndef _WIN32
+int (*mlf_ps_test_kill_hook)(pid_t,int);
+void (*mlf_ps_test_before_ready_hook)(void);
+void (*mlf_ps_test_guard_after_ready_hook)(void);
+#endif
+#endif
 #ifdef _WIN32
 static wchar_t *mlf_ps_wide(const char *s) {
     int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s,-1,NULL,0);
@@ -66,7 +86,13 @@ static wchar_t *mlf_ps_wide(const char *s) {
     if(out && !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s,-1,out,n)) { free(out); out=NULL; }
     return out;
 }
-double mlf_process_monotonic_seconds(void) { return (double)GetTickCount64()/1000.0; }
+double mlf_process_monotonic_seconds(void) {
+    LARGE_INTEGER freq,now;
+    if(QueryPerformanceFrequency(&freq) && freq.QuadPart>0 && QueryPerformanceCounter(&now)) {
+        return (double)(now.QuadPart/freq.QuadPart)+(double)(now.QuadPart%freq.QuadPart)/(double)freq.QuadPart;
+    }
+    return (double)GetTickCount64()/1000.0;
+}
 static void mlf_ps_pause_loop(void) { Sleep(5); }
 #else
 double mlf_process_monotonic_seconds(void) {
@@ -80,7 +106,6 @@ static void mlf_ps_on_signal(int sig) { mlf_ps_interrupted=sig; }
 #endif
 #ifndef _WIN32
 #include "mlf_process_supervisor_posix.h"
-struct mlf_ps_child_result { int code,launch_error,cleanup_error; uint64_t pid,rss; double cpu; };
 static int mlf_ps_pipe_cloexec(int fds[2]) {
     if(pipe(fds)) return 0;
     /* Closed stdin/stdout/stderr must not let a private ownership/error pipe
@@ -137,7 +162,14 @@ static void mlf_ps_exec(const mlf_process_spec *spec,int error_fd,char **env,int
     }
     mlf_ps_child_fail(error_fd,denied ? EACCES : ENOENT);
 }
-static void mlf_ps_guard_task(const mlf_process_spec *spec,int control,int result,int legacy) {
+static int mlf_ps_guard_cancelled(int control) {
+    if(mlf_ps_interrupted) return 1;
+    char cbyte=0;
+    ssize_t cn;
+    do { cn=read(control,&cbyte,1); } while(cn<0 && errno==EINTR);
+    return mlf_ps_interrupted || cn==0 || cn>0 || (cn<0 && errno!=EAGAIN && errno!=EWOULDBLOCK);
+}
+static void mlf_ps_guard_task(const mlf_process_spec *spec,int control,int result,int legacy,double handshake_deadline_mono) {
     /* Only the coordinator owns write ends. Close every other scope's ends,
      * including running processes in separately created dynamic scopes. */
     if(setpgid(0,0) && getpgrp()!=getpid()) _exit(126);
@@ -152,14 +184,32 @@ static void mlf_ps_guard_task(const mlf_process_spec *spec,int control,int resul
     if(prctl(PR_SET_CHILD_SUBREAPER,1)) _exit(126);
 #endif
     if(fcntl(control,F_SETFL,O_NONBLOCK)) _exit(126);
-    int exec_error[2];
+    int exec_error[2],child_ready[2],guard_go[2];
     if(!mlf_ps_pipe_cloexec(exec_error)) _exit(126);
+    if(!mlf_ps_pipe_cloexec(child_ready)) { close(exec_error[0]); close(exec_error[1]); _exit(126); }
+    if(!mlf_ps_pipe_cloexec(guard_go)) { close(exec_error[0]); close(exec_error[1]); close(child_ready[0]); close(child_ready[1]); _exit(126); }
+    if(fcntl(child_ready[0],F_SETFL,O_NONBLOCK)) _exit(126);
     fflush(NULL); pid_t child=fork();
     if(child<0) _exit(126);
     if(!child) {
         close(control); close(result); close(exec_error[0]);
-        signal(SIGINT,SIG_DFL); signal(SIGTERM,SIG_DFL); signal(SIGHUP,SIG_DFL); signal(SIGPIPE,SIG_DFL);
+        close(child_ready[0]); close(guard_go[1]);
+#ifdef MLF_PROCESS_SUPERVISOR_TEST_HOOKS
+        if(mlf_ps_test_before_ready_hook) mlf_ps_test_before_ready_hook();
+#endif
+        /* Establish the new session BEFORE notifying the guard, then wait for
+         * the guard's explicit survival permit before touching files or exec.
+         * If the guard dies or cancels before issuing 'G', abort immediately. */
         if(setsid()<0) mlf_ps_child_fail(exec_error[1],errno);
+        char ready_byte='R'; ssize_t rw;
+        do { rw=write(child_ready[1],&ready_byte,1); } while(rw<0 && errno==EINTR);
+        close(child_ready[1]);
+        if(rw!=1) _exit(126);
+        char permit=0; ssize_t pr;
+        do { pr=read(guard_go[0],&permit,1); } while(pr<0 && errno==EINTR);
+        close(guard_go[0]);
+        if(pr!=1 || permit!='G') _exit(126);
+        signal(SIGINT,SIG_DFL); signal(SIGTERM,SIG_DFL); signal(SIGHUP,SIG_DFL); signal(SIGPIPE,SIG_DFL);
         char scope[64]; snprintf(scope,sizeof(scope),"MLF_BUILD_SCOPE=%ld",(long)getpid());
         char **environment;
         if(spec->environment==MLF_PROCESS_ENV_REPLACE) {
@@ -189,29 +239,199 @@ static void mlf_ps_guard_task(const mlf_process_spec *spec,int control,int resul
         mlf_ps_exec(spec,exec_error[1],environment,legacy);
         _exit(126);
     }
-    close(exec_error[1]);
-    struct mlf_ps_child_result record={0}; record.pid=(uint64_t)child;
-    /* Handshake establishes ownership before the caller returns from launch. */
-    if(write(result,&record,sizeof(record))!=(ssize_t)sizeof(record)) {
-        mlf_ps_kill_scope(child); (void)mlf_ps_stop_session(child); _exit(126);
-    }
-    struct rusage usage={0}; int status=0,cancelled=0;
+    close(exec_error[1]); close(child_ready[1]); close(guard_go[0]);
+    /* Wait until child proves setsid() succeeded ('R') with bounded poll
+     * servicing both the action's monotonic deadline and control cancellation. */
+    int child_session_ready=0,handshake_cancelled=0,handshake_timed_out=0;
+    int has_handshake_deadline=handshake_deadline_mono>0.0;
     for(;;) {
-        pid_t done=wait4(child,&status,WNOHANG,&usage);
-        if(done==child) break;
-        if(done<0 && errno!=EINTR) { record.cleanup_error=errno; cancelled=126; break; }
+        if(mlf_ps_guard_cancelled(control)) { handshake_cancelled=1; break; }
+        if(has_handshake_deadline && mlf_process_monotonic_seconds()>=handshake_deadline_mono) {
+            handshake_timed_out=1; break;
+        }
+        char ready_byte=0;
+        ssize_t rn;
+        do { rn=read(child_ready[0],&ready_byte,1); } while(rn<0 && errno==EINTR);
+        if(rn==1 && ready_byte=='R') { child_session_ready=1; break; }
+        if(rn==0 || (rn<0 && errno!=EAGAIN && errno!=EWOULDBLOCK)) break;
+        int poll_ms=50;
+        if(has_handshake_deadline) {
+            double rem=handshake_deadline_mono-mlf_process_monotonic_seconds();
+            if(rem<=0.0) { handshake_timed_out=1; break; }
+            double raw_ms=rem*1000.0;
+            if(raw_ms<=1.0) poll_ms=1;
+            else if(raw_ms<50.0) {
+                poll_ms=(int)raw_ms;
+                if((double)poll_ms<raw_ms) ++poll_ms;
+            }
+        }
+        struct pollfd hpfd[2]={{child_ready[0],POLLIN,0},{control,POLLIN,0}};
+        int hrc=poll(hpfd,2,poll_ms);
+        if(hrc<0 && errno!=EINTR) mlf_ps_pause_loop();
+    }
+    close(child_ready[0]);
+    /* Mandatory post-'R', pre-'G' recheck: never grant 'G' if control closed,
+     * a signal arrived, or the original monotonic deadline already elapsed. */
+    if(child_session_ready) {
+#ifdef MLF_PROCESS_SUPERVISOR_TEST_HOOKS
+        if(mlf_ps_test_guard_after_ready_hook) mlf_ps_test_guard_after_ready_hook();
+#endif
+        if(mlf_ps_guard_cancelled(control)) {
+            handshake_cancelled=1; child_session_ready=0;
+        } else if(has_handshake_deadline && mlf_process_monotonic_seconds()>=handshake_deadline_mono) {
+            handshake_timed_out=1; child_session_ready=0;
+        }
+    }
+    struct mlf_ps_child_result record={0};
+    if(!child_session_ready) {
+    handshake_abort:
+        close(guard_go[1]);
+        /* child is our direct unreaped child, so its PID is pinned until wait4. */
+        mlf_ps_kill_scope(child);
+        siginfo_t si;
+        memset(&si,0,sizeof(si));
+        while(waitid(P_PID,(id_t)child,&si,WEXITED|WNOWAIT)<0 && errno==EINTR) {}
+        (void)mlf_ps_stop_session_except(child,child);
+        while(wait4(child,NULL,0,NULL)<0 && errno==EINTR) {}
+#ifdef __linux__
+        while(waitpid(-1,NULL,0)>=0 || errno==EINTR) {}
+#endif
+        int err=0; ssize_t got;
+        do { got=read(exec_error[0],&err,sizeof(err)); } while(got<0 && errno==EINTR);
+        close(exec_error[0]);
+        record.is_handshake=0;
+        if(got==(ssize_t)sizeof(err) && err) {
+            record.launch_error=err;
+            record.code=err==ENOENT ? 127 : 126;
+        } else if(handshake_timed_out) {
+            record.timed_out=1;
+            record.code=124;
+        } else if(handshake_cancelled) {
+            record.code=125;
+        } else {
+            record.launch_error=EIO;
+            record.code=126;
+        }
+        ssize_t w=write(result,&record,sizeof(record));
+        (void)w;
+        close(result); close(control); _exit(0);
+    }
+    struct mlf_ps_child_result hs={0};
+    hs.is_handshake=1; hs.pid=(uint64_t)child;
+    /* Announce confirmed session leader to coordinator BEFORE releasing child
+     * to exec. If reporting fails, closing guard_go[1] aborts child pre-exec. */
+    if(write(result,&hs,sizeof(hs))!=(ssize_t)sizeof(hs)) {
+        close(guard_go[1]);
+        mlf_ps_kill_scope(child);
+        siginfo_t si;
+        memset(&si,0,sizeof(si));
+        while(waitid(P_PID,(id_t)child,&si,WEXITED|WNOWAIT)<0 && errno==EINTR) {}
+        (void)mlf_ps_stop_session_except(child,child);
+        while(wait4(child,NULL,0,NULL)<0 && errno==EINTR) {}
+#ifdef __linux__
+        while(waitpid(-1,NULL,0)>=0 || errno==EINTR) {}
+#endif
+        close(exec_error[0]); close(result); close(control); _exit(126);
+    }
+    if(mlf_ps_guard_cancelled(control)) { handshake_cancelled=1; goto handshake_abort; }
+    if(has_handshake_deadline && mlf_process_monotonic_seconds()>=handshake_deadline_mono) {
+        handshake_timed_out=1; goto handshake_abort;
+    }
+    record.pid=(uint64_t)child;
+    char go_byte='G'; ssize_t gw;
+    do { gw=write(guard_go[1],&go_byte,1); } while(gw<0 && errno==EINTR);
+    close(guard_go[1]);
+    (void)gw;
+    struct rusage usage={0}; int status=0,cancelled=0;
+    /* Wakeup sources only shorten idle waits; waitid(WNOWAIT) and read(control)
+     * remain sole authorities. Registration/wait errors degrade cleanly to polling. */
+#ifdef __APPLE__
+    int wake_kq=-1;
+    {
+        struct sigaction child_action;
+        if(!sigaction(SIGCHLD,NULL,&child_action) &&
+           child_action.sa_handler==SIG_DFL && !(child_action.sa_flags&SA_NOCLDWAIT)) {
+            wake_kq=kqueue();
+            if(wake_kq>=0) {
+                struct kevent changes[2];
+                EV_SET(&changes[0],(uintptr_t)child,EVFILT_PROC,EV_ADD|EV_ONESHOT,NOTE_EXIT,0,NULL);
+                EV_SET(&changes[1],(uintptr_t)control,EVFILT_READ,EV_ADD,0,0,NULL);
+                if(fcntl(wake_kq,F_SETFD,FD_CLOEXEC)<0 ||
+                   kevent(wake_kq,changes,2,NULL,0,NULL)<0) {
+                    close(wake_kq); wake_kq=-1;
+                }
+            }
+        }
+    }
+#elif defined(__linux__) && defined(SYS_pidfd_open)
+    int wake_pidfd=-1;
+    {
+        struct sigaction child_action;
+        if(!sigaction(SIGCHLD,NULL,&child_action) &&
+           child_action.sa_handler==SIG_DFL && !(child_action.sa_flags&SA_NOCLDWAIT)) {
+            wake_pidfd=(int)syscall(SYS_pidfd_open,(long)child,0L);
+            if(wake_pidfd>=0 && fcntl(wake_pidfd,F_SETFD,FD_CLOEXEC)<0) {
+                close(wake_pidfd); wake_pidfd=-1;
+            }
+        }
+    }
+#endif
+    for(;;) {
+        siginfo_t si;
+        memset(&si,0,sizeof(si));
+        int wr=waitid(P_PID,(id_t)child,&si,WEXITED|WNOHANG|WNOWAIT);
+        if(wr==0 && si.si_pid==child) break;
+        if(wr<0 && errno!=EINTR) { record.cleanup_error=errno; cancelled=126; break; }
         char byte; ssize_t n=read(control,&byte,1);
         if(mlf_ps_interrupted || n==0 || n>0 || (n<0 && errno!=EAGAIN && errno!=EINTR)) {
             cancelled=125; mlf_ps_kill_scope(child);
-            while(wait4(child,&status,0,&usage)<0) {
+            memset(&si,0,sizeof(si));
+            while(waitid(P_PID,(id_t)child,&si,WEXITED|WNOWAIT)<0) {
                 if(errno!=EINTR) { record.cleanup_error=errno; break; }
             }
             break;
         }
-        mlf_ps_pause_loop();
+#ifdef __APPLE__
+        if(wake_kq>=0) {
+            struct kevent event; struct timespec cap={0,50000000};
+            int ready=kevent(wake_kq,NULL,0,&event,1,&cap);
+            if(ready<0 && errno==EINTR) continue;
+            if(ready>=0 && (ready==0 || !(event.flags&EV_ERROR))) continue;
+            close(wake_kq); wake_kq=-1;
+        }
+#elif defined(__linux__) && defined(SYS_pidfd_open)
+        if(wake_pidfd>=0) {
+            struct pollfd pfds[2]={{wake_pidfd,POLLIN,0},{control,POLLIN,0}};
+            int ready=poll(pfds,2,50);
+            if(ready<0 && errno==EINTR) continue;
+            if(ready>=0 && !((pfds[0].revents&(POLLERR|POLLNVAL)) || (pfds[1].revents&(POLLERR|POLLNVAL)))) continue;
+            close(wake_pidfd); wake_pidfd=-1;
+        }
+#endif
+        {
+            struct pollfd ctl_pfd={control,POLLIN,0};
+            int ready=poll(&ctl_pfd,1,5);
+            if(ready<0 && errno!=EINTR) mlf_ps_pause_loop();
+            else if(ready>0 && (ctl_pfd.revents&(POLLERR|POLLNVAL))) mlf_ps_pause_loop();
+        }
     }
-    mlf_ps_kill_scope(child);
-    if(!mlf_ps_stop_session(child)) record.cleanup_error=errno ? errno : EIO;
+#ifdef __APPLE__
+    if(wake_kq>=0) close(wake_kq);
+#elif defined(__linux__) && defined(SYS_pidfd_open)
+    if(wake_pidfd>=0) close(wake_pidfd);
+#endif
+    /* child is terminated yet still unreaped, pinning PID/SID child in the
+     * kernel so SID child cannot be recycled while stopping descendants. */
+    if(!mlf_ps_stop_session_except(child,child)) record.cleanup_error=errno ? errno : EIO;
+    /* Now reap child and collect exit status + rusage; never signal bare child
+     * PID after wait4. */
+    while(wait4(child,&status,0,&usage)<0) {
+        if(errno!=EINTR) {
+            if(!record.cleanup_error) record.cleanup_error=errno;
+            if(!cancelled) cancelled=126;
+            break;
+        }
+    }
 #ifdef __linux__
     while(waitpid(-1,NULL,0)>=0 || errno==EINTR) {}
 #endif
@@ -231,37 +451,68 @@ static void mlf_ps_guard_task(const mlf_process_spec *spec,int control,int resul
     ssize_t written=write(result,&record,sizeof(record));
     (void)written; close(result); close(control); _exit(0);
 }
-static int mlf_ps_platform_launch(const mlf_process_spec *spec,struct mlf_ps_process *t,int legacy) {
+static void mlf_ps_platform_drain_result(struct mlf_ps_process *t) {
+    while(t->result>=0) {
+        ssize_t n=read(t->result,t->result_buf+t->result_got,sizeof(struct mlf_ps_child_result)-t->result_got);
+        if(n<0) {
+            if(errno==EINTR) continue;
+            break;
+        }
+        if(n==0) break;
+        t->result_got+=(size_t)n;
+        if(t->result_got==sizeof(struct mlf_ps_child_result)) {
+            struct mlf_ps_child_result msg;
+            memcpy(&msg,t->result_buf,sizeof(msg));
+            t->result_got=0;
+            if(msg.is_handshake) {
+                t->pid=msg.pid;
+                t->handshake_done=1;
+            } else {
+                t->final_record=msg;
+                t->has_final_record=1;
+            }
+        }
+    }
+}
+static int mlf_ps_platform_launch(const mlf_process_spec *spec,struct mlf_ps_process *t,int legacy,double handshake_deadline_mono) {
     int control[2],result[2];
     if(!mlf_ps_pipe_cloexec(control)) { t->launch_error=errno; return 126; }
     if(!mlf_ps_pipe_cloexec(result)) { t->launch_error=errno; close(control[0]); close(control[1]); return 126; }
-    fflush(NULL); pid_t guard=fork();
-    if(!guard) { close(control[1]); close(result[0]); mlf_ps_guard_task(spec,control[0],result[1],legacy); }
-    int saved=errno; close(control[0]); close(result[1]);
-    if(guard<0) { t->launch_error=saved; close(control[1]); close(result[0]); return 126; }
-    struct mlf_ps_child_result started={0}; ssize_t received;
-    do { received=read(result[0],&started,sizeof(started)); } while(received<0 && errno==EINTR);
-    if(received!=(ssize_t)sizeof(started) || !started.pid) {
-        t->launch_error=EIO; close(control[1]); close(result[0]);
-        while(waitpid(guard,NULL,0)<0 && errno==EINTR) {}
+    if(fcntl(result[0],F_SETFL,O_NONBLOCK)) {
+        t->launch_error=errno;
+        close(control[0]); close(control[1]); close(result[0]); close(result[1]);
         return 126;
     }
-    t->pid=started.pid; t->guard=guard; t->control=control[1]; t->result=result[0]; return 0;
+    fflush(NULL); pid_t guard=fork();
+    if(!guard) { close(control[1]); close(result[0]); mlf_ps_guard_task(spec,control[0],result[1],legacy,handshake_deadline_mono); }
+    int saved=errno; close(control[0]); close(result[1]);
+    if(guard<0) { t->launch_error=saved; close(control[1]); close(result[0]); return 126; }
+    /* Return immediately without blocking on the 'R' handshake pipe: t->result
+     * is non-blocking and serviced by mlf_ps_wait_ready/mlf_ps_platform_poll so
+     * a stalled child before 'R' can never freeze other scopes or deadlines. */
+    t->pid=0; t->guard=guard; t->control=control[1]; t->result=result[0];
+    t->handshake_done=0; t->has_final_record=0; t->result_got=0;
+    return 0;
 }
 static int mlf_ps_platform_poll(struct mlf_ps_process *t) {
+    mlf_ps_platform_drain_result(t);
     int status=0; pid_t done=waitpid(t->guard,&status,WNOHANG);
     if(!done || (done<0 && errno==EINTR)) return 0;
-    struct mlf_ps_child_result result={0}; ssize_t n;
-    do { n=read(t->result,&result,sizeof(result)); } while(n<0 && errno==EINTR);
+    mlf_ps_platform_drain_result(t);
     close(t->result); t->result=-1;
     if(t->control>=0) close(t->control);
     t->control=-1;
-    if(done<0 || !WIFEXITED(status) || WEXITSTATUS(status) || n!=(ssize_t)sizeof(result)) {
-        mlf_ps_kill_scope((pid_t)t->pid); (void)mlf_ps_stop_session((pid_t)t->pid);
+    t->guard=0;
+    if(done<0 || !WIFEXITED(status) || WEXITSTATUS(status) || !t->has_final_record) {
+        if(t->pid>0) (void)mlf_ps_stop_session((pid_t)t->pid);
         t->exit_code=126; t->cleanup_error=EIO;
     } else {
-        t->exit_code=result.code; t->launch_error=result.launch_error; t->cleanup_error=result.cleanup_error;
-        t->pid=result.pid; t->rss=result.rss; t->cpu=result.cpu;
+        t->exit_code=t->final_record.code;
+        t->launch_error=t->final_record.launch_error;
+        t->cleanup_error=t->final_record.cleanup_error;
+        t->timed_out=t->final_record.timed_out;
+        if(t->final_record.pid) t->pid=t->final_record.pid;
+        t->rss=t->final_record.rss; t->cpu=t->final_record.cpu;
     }
     return 1;
 }
@@ -363,7 +614,8 @@ static int mlf_ps_memory_info(HANDLE process,PROCESS_MEMORY_COUNTERS *info) {
     query_fn query=(query_fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo");
     return query && query(process,info,(DWORD)sizeof(*info));
 }
-static int mlf_ps_platform_launch(const mlf_process_spec *spec,struct mlf_ps_process *t,int legacy) {
+static int mlf_ps_platform_launch(const mlf_process_spec *spec,struct mlf_ps_process *t,int legacy,double handshake_deadline_mono) {
+    (void)handshake_deadline_mono;
     wchar_t *line=mlf_ps_command_line(spec->argv),*cwd=*spec->cwd ? mlf_ps_wide(spec->cwd) : NULL;
     wchar_t *application=NULL,*environment=spec->environment==MLF_PROCESS_ENV_REPLACE ? mlf_ps_environment_block(spec->env) : NULL;
     HANDLE streams[3]={INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE};
@@ -454,18 +706,21 @@ static HANDLE mlf_ps_owner_handle(void) {
 #endif
 /* The static v1 runner and the dynamic registry share these exact launch,
  * cancellation and reap paths. There is no runner invocation in this API. */
-static int mlf_ps_launch_policy(const mlf_process_spec *spec,struct mlf_ps_process *process,int legacy) {
+static int mlf_ps_launch_until(const mlf_process_spec *spec,struct mlf_ps_process *process,int legacy,double handshake_deadline_mono) {
     memset(process,0,sizeof(*process));
 #ifndef _WIN32
     process->control=process->result=-1;
 #endif
-    int code=mlf_ps_platform_launch(spec,process,legacy);
+    int code=mlf_ps_platform_launch(spec,process,legacy,handshake_deadline_mono);
     if(!code) { process->next=mlf_ps_active; mlf_ps_active=process; }
     return code;
 }
-static int mlf_ps_launch(const mlf_process_spec *spec,struct mlf_ps_process *process) {
-    return mlf_ps_launch_policy(spec,process,0);
+#ifdef MLF_PROCESS_STATIC_ADAPTER
+static int mlf_ps_launch_policy(const mlf_process_spec *spec,struct mlf_ps_process *process,int legacy) {
+    double dl=spec->running_timeout_seconds>0.0 ? mlf_process_monotonic_seconds()+spec->running_timeout_seconds : 0.0;
+    return mlf_ps_launch_until(spec,process,legacy,dl);
 }
+#endif
 static int mlf_ps_poll_task(struct mlf_ps_process *process) {
     if(!mlf_ps_platform_poll(process)) return 0;
     struct mlf_ps_process **link=&mlf_ps_active;
@@ -476,35 +731,52 @@ static int mlf_ps_poll_task(struct mlf_ps_process *process) {
 }
 static void mlf_ps_cancel_task(struct mlf_ps_process *process) { mlf_ps_platform_cancel(process); }
 
-/* Static adapter telemetry. Measurement does not participate in admission. */
-#ifdef MLF_PROCESS_STATIC_ADAPTER
-static uint64_t mlf_ps_process_memory(struct mlf_ps_process *process) {
-    uint64_t current=0;
+/* Telemetry-only simultaneous RSS sampling across live process trees.
+ * Measurement does not participate in admission and never feeds kill(). */
+static void mlf_ps_sample_processes(struct mlf_ps_process *const *procs,size_t count,uint64_t *rss_out) {
+    for(size_t i=0;i<count;++i) rss_out[i]=0;
+    if(!count) return;
 #ifdef _WIN32
-    SIZE_T capacity=64;
-    JOBOBJECT_BASIC_PROCESS_ID_LIST *list=NULL;
-    for(;;) {
-        size_t bytes=sizeof(*list)+(capacity-1)*sizeof(ULONG_PTR);
-        free(list); list=malloc(bytes);
-        if(!list) break;
-        if(QueryInformationJobObject(process->job,JobObjectBasicProcessIdList,list,(DWORD)bytes,NULL)) break;
-        if(GetLastError()!=ERROR_MORE_DATA || capacity>MLF_PS_MAX_SLOTS) { free(list); list=NULL; break; }
-        capacity*=2;
+    for(size_t i=0;i<count;++i) {
+        struct mlf_ps_process *process=procs[i];
+        if(!process || !process->job) continue;
+        uint64_t current=0;
+        SIZE_T capacity=64;
+        JOBOBJECT_BASIC_PROCESS_ID_LIST *list=NULL;
+        for(;;) {
+            size_t bytes=sizeof(*list)+(capacity-1)*sizeof(ULONG_PTR);
+            free(list); list=malloc(bytes);
+            if(!list) break;
+            if(QueryInformationJobObject(process->job,JobObjectBasicProcessIdList,list,(DWORD)bytes,NULL)) break;
+            if(GetLastError()!=ERROR_MORE_DATA || capacity>MLF_PS_MAX_SLOTS) { free(list); list=NULL; break; }
+            capacity*=2;
+        }
+        if(list) for(DWORD j=0;j<list->NumberOfProcessIdsInList;++j) {
+            HANDLE p=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,FALSE,(DWORD)list->ProcessIdList[j]);
+            if(p) {
+                PROCESS_MEMORY_COUNTERS info={0}; info.cb=sizeof(info);
+                if(mlf_ps_memory_info(p,&info)) {
+                    uint64_t ws=(uint64_t)info.WorkingSetSize;
+                    if(ws>UINT64_MAX-current) current=UINT64_MAX; else current+=ws;
+                }
+                CloseHandle(p);
+            }
+        }
+        free(list);
+        rss_out[i]=current;
     }
-    if(list) for(DWORD j=0;j<list->NumberOfProcessIdsInList;++j) {
-        HANDLE p=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,FALSE,(DWORD)list->ProcessIdList[j]);
-        if(p) { PROCESS_MEMORY_COUNTERS info={0}; info.cb=sizeof(info); if(mlf_ps_memory_info(p,&info)) current+=info.WorkingSetSize; CloseHandle(p); }
-    }
-    free(list);
 #else
-    size_t count; struct mlf_ps_process_sample *samples=mlf_ps_process_samples(&count,1);
-    if(!samples) return 0;
-    for(size_t j=0;j<count;++j) if((uint64_t)samples[j].session==process->pid) current+=samples[j].rss;
-    free(samples);
+    pid_t stack_sessions[64];
+    pid_t *sessions=count<=64 ? stack_sessions : mlf_ps_checked_alloc(count,sizeof(*sessions));
+    if(!sessions) return;
+    for(size_t i=0;i<count;++i) {
+        if(procs[i]) mlf_ps_platform_drain_result(procs[i]);
+        sessions[i]=procs[i] ? (pid_t)procs[i]->pid : 0;
+    }
+    (void)mlf_ps_sample_sessions_rss(sessions,count,rss_out);
+    if(sessions!=stack_sessions) free(sessions);
 #endif
-    return current;
 }
-#endif
 
 enum mlf_ps_state { MLF_PS_QUEUED, MLF_PS_RUNNING, MLF_PS_STOPPING, MLF_PS_FINISHED };
 struct mlf_ps_entry {
@@ -513,15 +785,39 @@ struct mlf_ps_entry {
     struct mlf_ps_process native;
     mlf_process_outcome outcome;
     uint64_t generation;
+    uint64_t aggregate_rss;
+    double absolute_deadline_seconds;
     size_t spec_bytes;
     uint32_t next_event;
 };
+static double mlf_ps_earliest_deadline(double a,double b) {
+    if(a<=0.0) return b>0.0 ? b : 0.0;
+    if(b<=0.0) return a;
+    return a<b ? a : b;
+}
+static double mlf_ps_entry_total_deadline(const struct mlf_ps_entry *entry) {
+    double total_dl=entry->spec.total_timeout_seconds>0.0
+        ? entry->outcome.submitted_seconds+entry->spec.total_timeout_seconds
+        : 0.0;
+    return mlf_ps_earliest_deadline(entry->absolute_deadline_seconds,total_dl);
+}
+static double mlf_ps_entry_launch_deadline(const struct mlf_ps_entry *entry,double start_now) {
+    double run_dl=entry->spec.running_timeout_seconds>0.0
+        ? start_now+entry->spec.running_timeout_seconds
+        : 0.0;
+    return mlf_ps_earliest_deadline(mlf_ps_entry_total_deadline(entry),run_dl);
+}
+static double mlf_ps_entry_active_deadline(const struct mlf_ps_entry *entry) {
+    if(entry->state==MLF_PS_RUNNING) return mlf_ps_entry_launch_deadline(entry,entry->outcome.started_seconds);
+    return mlf_ps_entry_total_deadline(entry);
+}
 struct mlf_ps_scope {
     struct mlf_ps_scope *next;
     mlf_process_scope id;
     mlf_process_options options;
     struct mlf_ps_entry *entries;
     uint32_t used,running,pending,unfinished,event_head,event_tail;
+    uint64_t aggregate_peak_rss_bytes;
     size_t spec_bytes;
     int accepting;
 };
@@ -615,6 +911,7 @@ static void mlf_ps_commit(struct mlf_ps_scope *scope,uint32_t slot) {
     --scope->unfinished;
     entry->outcome.pid=entry->native.pid;
     entry->outcome.peak_rss_bytes=entry->native.rss;
+    entry->outcome.aggregate_peak_rss_bytes=entry->aggregate_rss;
     entry->outcome.cpu_seconds=entry->native.cpu;
     entry->outcome.launch_error=entry->native.launch_error;
     entry->outcome.cleanup_error=entry->native.cleanup_error;
@@ -635,7 +932,8 @@ static void mlf_ps_request_cancel(struct mlf_ps_scope *scope,uint32_t slot,mlf_p
     if(entry->state==MLF_PS_QUEUED) mlf_ps_commit(scope,slot);
     else { entry->state=MLF_PS_STOPPING; mlf_ps_cancel_task(&entry->native); }
 }
-static void mlf_ps_pump(struct mlf_ps_scope *scope) {
+static int mlf_ps_pump(struct mlf_ps_scope *scope) {
+    int progress=0;
     /* Commit observed completion before admitting any later work. Once a
      * cancellation was accepted its outcome cannot become a successful exit. */
     for(uint32_t i=0;i<scope->used;++i) {
@@ -643,38 +941,122 @@ static void mlf_ps_pump(struct mlf_ps_scope *scope) {
         if(entry->state!=MLF_PS_RUNNING && entry->state!=MLF_PS_STOPPING) continue;
         if(mlf_ps_poll_task(&entry->native)) {
             if(entry->state!=MLF_PS_STOPPING) {
-                entry->outcome.kind=entry->native.launch_error ? MLF_PROCESS_LAUNCH_FAILED : MLF_PROCESS_EXITED;
+                entry->outcome.kind=entry->native.launch_error ? MLF_PROCESS_LAUNCH_FAILED
+                    : entry->native.timed_out ? MLF_PROCESS_TIMED_OUT
+                    : MLF_PROCESS_EXITED;
                 entry->outcome.exit_code=entry->native.exit_code;
             }
             mlf_ps_commit(scope,i);
+            ++progress;
         }
     }
     double now=mlf_process_monotonic_seconds();
     for(uint32_t i=0;i<scope->used;++i) {
         struct mlf_ps_entry *entry=&scope->entries[i];
         if(entry->state==MLF_PS_FINISHED || entry->state==MLF_PS_STOPPING) continue;
-        if((entry->spec.total_timeout_seconds>0 && now-entry->outcome.submitted_seconds>=entry->spec.total_timeout_seconds) ||
-           (entry->state==MLF_PS_RUNNING && entry->spec.running_timeout_seconds>0 && now-entry->outcome.started_seconds>=entry->spec.running_timeout_seconds))
+        double dl=mlf_ps_entry_active_deadline(entry);
+        if(dl>0.0 && now>=dl) {
             mlf_ps_request_cancel(scope,i,MLF_PROCESS_TIMED_OUT,0);
+            ++progress;
+        }
     }
     for(uint32_t i=0;i<scope->used && scope->running<scope->options.jobs;++i) {
         struct mlf_ps_entry *entry=&scope->entries[i];
         if(entry->state!=MLF_PS_QUEUED) continue;
-        /* Recheck a queued total deadline immediately before admission. */
+        /* Recheck queued absolute/total deadline immediately before admission. */
         now=mlf_process_monotonic_seconds();
-        if(entry->spec.total_timeout_seconds>0 && now-entry->outcome.submitted_seconds>=entry->spec.total_timeout_seconds) {
-            mlf_ps_request_cancel(scope,i,MLF_PROCESS_TIMED_OUT,0); continue;
+        double qdl=mlf_ps_entry_total_deadline(entry);
+        if(qdl>0.0 && now>=qdl) {
+            mlf_ps_request_cancel(scope,i,MLF_PROCESS_TIMED_OUT,0); ++progress; continue;
         }
         entry->outcome.started_seconds=now;
-        int code=mlf_ps_launch(&entry->spec,&entry->native);
+        double launch_dl=mlf_ps_entry_launch_deadline(entry,now);
+        int code=mlf_ps_launch_until(&entry->spec,&entry->native,0,launch_dl);
         if(code) {
             entry->outcome.kind=MLF_PROCESS_LAUNCH_FAILED; entry->outcome.exit_code=code;
             mlf_ps_commit(scope,i);
         } else { entry->state=MLF_PS_RUNNING; --scope->pending; ++scope->running; }
+        ++progress;
     }
+    return progress;
 }
-static void mlf_ps_pump_all(void) {
-    for(struct mlf_ps_scope *scope=mlf_ps_scopes;scope;scope=scope->next) mlf_ps_pump(scope);
+static int mlf_ps_pump_all(void) {
+    int progress=0;
+    for(struct mlf_ps_scope *scope=mlf_ps_scopes;scope;scope=scope->next) progress+=mlf_ps_pump(scope);
+    return progress;
+}
+/* Readiness-only coordinator wait servicing all active result descriptors
+ * across every live scope. waitpid remains the sole completion authority.
+ * Returns 1 if poll signaled readiness, 0 on timeout/EINTR/fallback sleep. */
+static int mlf_ps_wait_ready(double deadline_seconds,int prev_poll_no_progress) {
+#ifdef _WIN32
+    (void)deadline_seconds; (void)prev_poll_no_progress;
+    mlf_ps_pause_loop();
+    return 0;
+#else
+    if(prev_poll_no_progress) {
+        struct timespec brief={0,1000000};
+        nanosleep(&brief,NULL);
+        return 0;
+    }
+    double now=mlf_process_monotonic_seconds();
+    double wait_s=0.05;
+    if(deadline_seconds>=0.0) {
+        double rem=deadline_seconds-now;
+        if(rem<=0.0) return 0;
+        if(rem<wait_s) wait_s=rem;
+    }
+    for(struct mlf_ps_scope *scope=mlf_ps_scopes;scope;scope=scope->next) {
+        for(uint32_t i=0;i<scope->used;++i) {
+            struct mlf_ps_entry *entry=&scope->entries[i];
+            if(entry->state!=MLF_PS_QUEUED && entry->state!=MLF_PS_RUNNING) continue;
+            double dl=mlf_ps_entry_active_deadline(entry);
+            if(dl>0.0) {
+                double rem=dl-now;
+                if(rem<=0.0) return 0;
+                if(rem<wait_s) wait_s=rem;
+            }
+        }
+    }
+    size_t nfds=0;
+    for(struct mlf_ps_process *p=mlf_ps_active;p;p=p->next) if(p->result>=0) ++nfds;
+    if(!nfds) {
+        double sleep_s=wait_s<0.005 ? wait_s : 0.005;
+        long ns=(long)(sleep_s*1e9);
+        if(ns<100000) ns=100000;
+        struct timespec t={0,ns};
+        nanosleep(&t,NULL);
+        return 0;
+    }
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds=nfds<=64 ? stack_pfds : mlf_ps_checked_alloc(nfds,sizeof(*pfds));
+    if(!pfds) { mlf_ps_pause_loop(); return 0; }
+    size_t idx=0;
+    for(struct mlf_ps_process *p=mlf_ps_active;p && idx<nfds;p=p->next) {
+        if(p->result>=0) { pfds[idx].fd=p->result; pfds[idx].events=POLLIN; pfds[idx].revents=0; ++idx; }
+    }
+    double raw_ms=wait_s*1000.0;
+    int timeout_ms=50;
+    if(raw_ms<=1.0) timeout_ms=1;
+    else if(raw_ms<50.0) {
+        timeout_ms=(int)raw_ms;
+        if((double)timeout_ms<raw_ms) ++timeout_ms;
+    }
+    int rc=poll(pfds,(nfds_t)idx,timeout_ms);
+    int woke=0;
+    if(rc<0) {
+        if(errno!=EINTR) mlf_ps_pause_loop();
+    } else if(rc>0) {
+        int valid_event=0;
+        for(size_t i=0;i<idx;++i) {
+            if(pfds[i].revents && !(pfds[i].revents&POLLNVAL)) valid_event=1;
+        }
+        if(valid_event) woke=1;
+        else mlf_ps_pause_loop();
+    }
+    if(pfds!=stack_pfds) free(pfds);
+    return woke;
+#endif
 }
 static mlf_process_status mlf_ps_event(struct mlf_ps_scope *scope,mlf_process_event *event) {
     if(scope->event_head==UINT32_MAX) return scope->unfinished ? MLF_PROCESS_WOULD_BLOCK : MLF_PROCESS_EMPTY;
@@ -716,11 +1098,66 @@ mlf_process_status mlf_process_submit(mlf_process_scope id,const mlf_process_spe
     if(copied!=MLF_PROCESS_OK) return copied;
     if(entry->spec_bytes>MLF_PS_MAX_SPEC_BYTES-scope->spec_bytes) { mlf_ps_free_spec(entry); return MLF_PROCESS_QUEUE_FULL; }
     entry->generation=mlf_ps_next_generation++; entry->state=MLF_PS_QUEUED;
+    entry->absolute_deadline_seconds=0.0;
     entry->outcome.submitted_seconds=mlf_process_monotonic_seconds();
     scope->spec_bytes+=entry->spec_bytes; ++scope->pending; ++scope->unfinished;
     *out=mlf_ps_handle(scope,scope->used++);
     mlf_ps_pump_all();
     return MLF_PROCESS_OK;
+}
+mlf_process_status mlf_process_submit_if_clean_until(mlf_process_scope id,const mlf_process_spec *spec,double deadline_monotonic_seconds,mlf_process_handle *out) {
+    struct mlf_ps_scope *scope=mlf_ps_find_scope(id);
+    if(!scope) return MLF_PROCESS_INVALID_SCOPE;
+    if(!out || !isfinite(deadline_monotonic_seconds)) return MLF_PROCESS_INVALID_ARGUMENT;
+    if(!scope->accepting) return MLF_PROCESS_SCOPE_CLOSED;
+    /* Pump completions/timeouts once. Refuse without launching if this scope
+     * already has unread events or any child currently stopping/timing out. */
+    mlf_ps_pump_all();
+    if(scope->event_head!=UINT32_MAX) return MLF_PROCESS_WOULD_BLOCK;
+    for(uint32_t i=0;i<scope->used;++i) {
+        if(scope->entries[i].state==MLF_PS_STOPPING) return MLF_PROCESS_WOULD_BLOCK;
+    }
+    if(deadline_monotonic_seconds>0.0 && mlf_process_monotonic_seconds()>=deadline_monotonic_seconds)
+        return MLF_PROCESS_WAIT_TIMEOUT;
+    if(scope->used==scope->options.max_retained) return MLF_PROCESS_RETENTION_FULL;
+    if(scope->running>=scope->options.jobs && scope->pending>=scope->options.max_pending) return MLF_PROCESS_QUEUE_FULL;
+    if(!mlf_ps_next_generation) return MLF_PROCESS_SYSTEM_ERROR;
+    struct mlf_ps_entry *entry=&scope->entries[scope->used];
+    mlf_process_status copied=mlf_ps_copy_spec(spec,entry);
+    if(copied!=MLF_PROCESS_OK) return copied;
+    if(entry->spec_bytes>MLF_PS_MAX_SPEC_BYTES-scope->spec_bytes) { mlf_ps_free_spec(entry); return MLF_PROCESS_QUEUE_FULL; }
+#ifdef MLF_PROCESS_SUPERVISOR_TEST_HOOKS
+    if(mlf_ps_test_after_copy_spec_hook) mlf_ps_test_after_copy_spec_hook();
+#endif
+    /* Recheck the original absolute monotonic deadline AFTER spec copying right
+     * before admission and pass that exact monotonic deadline through to launch
+     * without re-anchoring relative durations. */
+    double now=mlf_process_monotonic_seconds();
+    if(deadline_monotonic_seconds>0.0 && now>=deadline_monotonic_seconds) {
+        mlf_ps_free_spec(entry);
+        return MLF_PROCESS_WAIT_TIMEOUT;
+    }
+    uint32_t slot=scope->used;
+    entry->generation=mlf_ps_next_generation++; entry->state=MLF_PS_QUEUED;
+    entry->absolute_deadline_seconds=deadline_monotonic_seconds>0.0 ? deadline_monotonic_seconds : 0.0;
+    entry->outcome.submitted_seconds=now;
+    scope->spec_bytes+=entry->spec_bytes; ++scope->pending; ++scope->unfinished;
+    ++scope->used;
+    *out=mlf_ps_handle(scope,slot);
+    /* Launch directly if a slot is open without re-pumping ahead of coordinator inspection. */
+    if(scope->running<scope->options.jobs) {
+        entry->outcome.started_seconds=now;
+        double launch_dl=mlf_ps_entry_launch_deadline(entry,now);
+        int code=mlf_ps_launch_until(&entry->spec,&entry->native,0,launch_dl);
+        if(code) {
+            entry->outcome.kind=MLF_PROCESS_LAUNCH_FAILED; entry->outcome.exit_code=code;
+            mlf_ps_commit(scope,slot);
+        } else { entry->state=MLF_PS_RUNNING; --scope->pending; ++scope->running; }
+    }
+    return MLF_PROCESS_OK;
+}
+mlf_process_status mlf_process_submit_if_clean(mlf_process_scope id,const mlf_process_spec *spec,mlf_process_handle *out) {
+    return mlf_process_submit_if_clean_until(id,spec,0.0,out);
 }
 mlf_process_status mlf_process_poll(mlf_process_scope id,mlf_process_event *event) {
     struct mlf_ps_scope *scope=mlf_ps_find_scope(id);
@@ -733,12 +1170,14 @@ mlf_process_status mlf_process_wait_next(mlf_process_scope id,double wait_second
     if(!scope) return MLF_PROCESS_INVALID_SCOPE;
     if(!event || !isfinite(wait_seconds)) return MLF_PROCESS_INVALID_ARGUMENT;
     double start=mlf_process_monotonic_seconds();
+    double deadline=wait_seconds>0.0 ? start+wait_seconds : -1.0;
+    int woke=0;
     for(;;) {
-        mlf_ps_pump_all(); mlf_process_status status=mlf_ps_event(scope,event);
+        int progress=mlf_ps_pump_all(); mlf_process_status status=mlf_ps_event(scope,event);
         if(status!=MLF_PROCESS_WOULD_BLOCK) return status;
         if(wait_seconds==0) return MLF_PROCESS_WOULD_BLOCK;
         if(wait_seconds>0 && mlf_process_monotonic_seconds()-start>=wait_seconds) return MLF_PROCESS_WAIT_TIMEOUT;
-        mlf_ps_pause_loop();
+        woke=mlf_ps_wait_ready(deadline,woke && !progress);
     }
 }
 mlf_process_status mlf_process_await(mlf_process_scope id,mlf_process_handle handle,double wait_seconds,mlf_process_outcome *outcome) {
@@ -748,12 +1187,14 @@ mlf_process_status mlf_process_await(mlf_process_scope id,mlf_process_handle han
     struct mlf_ps_entry *entry=mlf_ps_find_entry(scope,handle);
     if(!entry) return MLF_PROCESS_INVALID_HANDLE;
     double start=mlf_process_monotonic_seconds();
+    double deadline=wait_seconds>0.0 ? start+wait_seconds : -1.0;
+    int woke=0;
     for(;;) {
-        mlf_ps_pump_all();
+        int progress=mlf_ps_pump_all();
         if(entry->state==MLF_PS_FINISHED) { *outcome=entry->outcome; return MLF_PROCESS_OK; }
         if(wait_seconds==0) return MLF_PROCESS_WOULD_BLOCK;
         if(wait_seconds>0 && mlf_process_monotonic_seconds()-start>=wait_seconds) return MLF_PROCESS_WAIT_TIMEOUT;
-        mlf_ps_pause_loop();
+        woke=mlf_ps_wait_ready(deadline,woke && !progress);
     }
 }
 mlf_process_status mlf_process_request_cancel(mlf_process_scope id,mlf_process_handle handle,int reason) {
@@ -769,7 +1210,11 @@ mlf_process_status mlf_process_cancel(mlf_process_scope id,mlf_process_handle ha
     if(requested!=MLF_PROCESS_OK) return requested;
     struct mlf_ps_scope *scope=mlf_ps_find_scope(id);
     struct mlf_ps_entry *entry=mlf_ps_find_entry(scope,handle);
-    while(entry->state!=MLF_PS_FINISHED) { mlf_ps_pump_all(); if(entry->state!=MLF_PS_FINISHED) mlf_ps_pause_loop(); }
+    int woke=0;
+    while(entry->state!=MLF_PS_FINISHED) {
+        int progress=mlf_ps_pump_all();
+        if(entry->state!=MLF_PS_FINISHED) woke=mlf_ps_wait_ready(-1.0,woke && !progress);
+    }
     return entry->outcome.cleanup_error ? MLF_PROCESS_SYSTEM_ERROR : MLF_PROCESS_OK;
 }
 mlf_process_status mlf_process_cancel_scope(mlf_process_scope id,int reason) {
@@ -777,8 +1222,60 @@ mlf_process_status mlf_process_cancel_scope(mlf_process_scope id,int reason) {
     if(!scope) return MLF_PROCESS_INVALID_SCOPE;
     scope->accepting=0;
     for(uint32_t i=0;i<scope->used;++i) mlf_ps_request_cancel(scope,i,MLF_PROCESS_CANCELLED,reason);
-    while(scope->unfinished) { mlf_ps_pump_all(); if(scope->unfinished) mlf_ps_pause_loop(); }
+    int woke=0;
+    while(scope->unfinished) {
+        int progress=mlf_ps_pump_all();
+        if(scope->unfinished) woke=mlf_ps_wait_ready(-1.0,woke && !progress);
+    }
     for(uint32_t i=0;i<scope->used;++i) if(scope->entries[i].outcome.cleanup_error) return MLF_PROCESS_SYSTEM_ERROR;
+    return MLF_PROCESS_OK;
+}
+mlf_process_status mlf_process_scope_sample_memory(mlf_process_scope id,uint64_t *current_total_rss_out,uint64_t *scope_peak_rss_out) {
+    struct mlf_ps_scope *scope=mlf_ps_find_scope(id);
+    if(!scope) return MLF_PROCESS_INVALID_SCOPE;
+    size_t count=0;
+    for(uint32_t i=0;i<scope->used;++i) if(scope->entries[i].state==MLF_PS_RUNNING) ++count;
+    uint64_t total=0;
+    if(count) {
+        struct mlf_ps_process *stack_procs[64];
+        uint32_t stack_slots[64];
+        uint64_t stack_rss[64];
+        struct mlf_ps_process **procs=count<=64 ? stack_procs : mlf_ps_checked_alloc(count,sizeof(*procs));
+        uint32_t *slots=count<=64 ? stack_slots : mlf_ps_checked_alloc(count,sizeof(*slots));
+        uint64_t *rss=count<=64 ? stack_rss : mlf_ps_checked_alloc(count,sizeof(*rss));
+        if(!procs || !slots || !rss) {
+            if(procs!=stack_procs) free(procs);
+            if(slots!=stack_slots) free(slots);
+            if(rss!=stack_rss) free(rss);
+            return MLF_PROCESS_NO_MEMORY;
+        }
+        size_t k=0;
+        for(uint32_t i=0;i<scope->used && k<count;++i) {
+            if(scope->entries[i].state==MLF_PS_RUNNING) {
+                procs[k]=&scope->entries[i].native;
+                slots[k]=i;
+                ++k;
+            }
+        }
+        mlf_ps_sample_processes(procs,k,rss);
+        for(size_t j=0;j<k;++j) {
+            struct mlf_ps_entry *entry=&scope->entries[slots[j]];
+            if(rss[j]>entry->aggregate_rss) entry->aggregate_rss=rss[j];
+            if(rss[j]>UINT64_MAX-total) total=UINT64_MAX; else total+=rss[j];
+        }
+        if(total>scope->aggregate_peak_rss_bytes) scope->aggregate_peak_rss_bytes=total;
+        if(procs!=stack_procs) free(procs);
+        if(slots!=stack_slots) free(slots);
+        if(rss!=stack_rss) free(rss);
+    }
+    if(current_total_rss_out) *current_total_rss_out=total;
+    if(scope_peak_rss_out) *scope_peak_rss_out=scope->aggregate_peak_rss_bytes;
+    return MLF_PROCESS_OK;
+}
+mlf_process_status mlf_process_scope_memory_peak(mlf_process_scope id,uint64_t *scope_peak_rss_out) {
+    struct mlf_ps_scope *scope=mlf_ps_find_scope(id);
+    if(!scope) return MLF_PROCESS_INVALID_SCOPE;
+    if(scope_peak_rss_out) *scope_peak_rss_out=scope->aggregate_peak_rss_bytes;
     return MLF_PROCESS_OK;
 }
 mlf_process_status mlf_process_scope_close(mlf_process_scope id,mlf_process_close_mode mode) {
@@ -787,7 +1284,11 @@ mlf_process_status mlf_process_scope_close(mlf_process_scope id,mlf_process_clos
     if(mode!=MLF_PROCESS_CLOSE_JOIN && mode!=MLF_PROCESS_CLOSE_CANCEL) return MLF_PROCESS_INVALID_ARGUMENT;
     scope->accepting=0;
     if(mode==MLF_PROCESS_CLOSE_CANCEL) (void)mlf_process_cancel_scope(id,0);
-    while(scope->unfinished) { mlf_ps_pump_all(); if(scope->unfinished) mlf_ps_pause_loop(); }
+    int woke=0;
+    while(scope->unfinished) {
+        int progress=mlf_ps_pump_all();
+        if(scope->unfinished) woke=mlf_ps_wait_ready(-1.0,woke && !progress);
+    }
     mlf_process_status status=MLF_PROCESS_OK;
     for(uint32_t i=0;i<scope->used;++i) if(scope->entries[i].outcome.cleanup_error) status=MLF_PROCESS_SYSTEM_ERROR;
     struct mlf_ps_scope **link=&mlf_ps_scopes;

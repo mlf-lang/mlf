@@ -454,48 +454,57 @@ isCompileJob selected = S.elem eqString (J.getText "kind" "" selected) ["library
 
 jobPackage graph selected = M.packageAt graph (M.packageId graph (J.getText "package" "" selected))
 
-runCompileJob :: B.Builder -> J.Json -> [String] -> IO J.Json
-runCompileJob b selected dependencies = do
+runCompileJobStep :: B.Builder -> J.Json -> [String] -> B.BuildStep J.Json
+runCompileJobStep b selected dependencies =
   let graph = B.graph b
       kind = J.getText "kind" "" selected
       noPrelude = J.getBool "no-prelude" False selected
       closed = J.getBool "closed-llvm" False selected
       ir = eqString (J.getText "link-mode" "" selected) "ir"
       profile = J.getObject "profile" selected
-  if eqString kind "library"
-    then B.libraryResultUsing (S.not (closed || ir)) b (jobPackage graph selected) dependencies noPrelude
-    else
-      if eqString kind "target"
-        then
-          let compile =
-                if closed || ir
-                  then B.compileTargetCrateResult
-                  else \builder pkg kind identity entry modules deps mode ->
-                    B.compilePackageTarget builder pkg kind identity entry modules deps mode profile
-           in compile
-                b
-                (M.rootPackage graph)
-                ("target-" ++ J.getText "name" "" selected)
-                (J.getText "codegen-identity" "" selected)
-                (J.getText "entry" "" selected)
-                (S.map moduleFrom (J.values (J.get "modules" selected)))
-                dependencies
-                noPrelude
-        else case dependencies of
-          [crate] -> do
-            O.require
-              (S.eqList eqString (J.getStrings "dependencies" selected) [J.getText "crate" "" selected])
-              "LLVM emission requires its declared target crate"
-            metadata <- B.cachedFileDigest b (crate ++ "/unit.mlfci")
-            object <- B.cachedFileDigest b (crate ++ "/unit.mlfco")
-            let identity = J.getText "identity" "" selected
-            if closed
-              then B.emitCrateResult b identity crate metadata object
-              else
-                if ir
-                  then B.emitCrateResultUsing b identity crate metadata object (Just [])
-                  else B.emitPackageCrate b identity crate metadata object profile
-          _ -> O.fatal "LLVM emission requires exactly one target crate"
+   in if eqString kind "library"
+        then B.libraryResultUsingStep (S.not (closed || ir)) b (jobPackage graph selected) dependencies noPrelude
+        else
+          if eqString kind "target"
+            then
+              let compile =
+                    if closed || ir
+                      then B.compileTargetCrateResultStep
+                      else \builder pkg targetKind identity entry modules deps mode ->
+                        B.compilePackageTargetStep builder pkg targetKind identity entry modules deps mode profile
+               in compile
+                    b
+                    (M.rootPackage graph)
+                    ("target-" ++ J.getText "name" "" selected)
+                    (J.getText "codegen-identity" "" selected)
+                    (J.getText "entry" "" selected)
+                    (S.map moduleFrom (J.values (J.get "modules" selected)))
+                    dependencies
+                    noPrelude
+            else case dependencies of
+              [crate] ->
+                B.StepIO
+                  ( do
+                      O.require
+                        (S.eqList eqString (J.getStrings "dependencies" selected) [J.getText "crate" "" selected])
+                        "LLVM emission requires its declared target crate"
+                      metadata <- B.cachedFileDigest b (crate ++ "/unit.mlfci")
+                      object <- B.cachedFileDigest b (crate ++ "/unit.mlfco")
+                      let identity = J.getText "identity" "" selected
+                      ioReturn
+                        ( if closed
+                            then B.emitCrateResultStep b identity crate metadata object
+                            else
+                              if ir
+                                then B.emitCrateResultUsingStep b identity crate metadata object (Just [])
+                                else B.emitPackageCrateStep b identity crate metadata object profile
+                        )
+                  )
+              _ -> B.StepIO (O.fatal "LLVM emission requires exactly one target crate")
+
+runCompileJob :: B.Builder -> J.Json -> [String] -> IO J.Json
+runCompileJob b selected dependencies =
+  B.runBuildStepSerial b (runCompileJobStep b selected dependencies)
 
 -- A client supplying its own runtime consumes the same target plan through
 -- LLVM emission, with library and root results kept in the current session.
@@ -540,47 +549,59 @@ executeLLVMPlan b jobs =
 
 -- The package supervisor and direct emlf builds run the same actions. They
 -- differ only in where their verified predecessor receipts come from.
-executeAction b dependency selected = do
-  let p = M.rootPackage (B.graph b); profile = J.getObject "profile" selected
-  dependencies <- S.mapM dependency (J.getStrings "dependencies" selected)
-  let kind = J.getText "kind" "" selected
-  if eqString kind "build-plan"
-    then runPlanJob b selected
-    else
-      if isCompileJob selected
-        then runCompileJob b selected dependencies
-        else
-          if eqString kind "runtime"
-            then B.runtimeObjectWithPgoResult b profile
-            else
-              if eqString kind "object"
-                then do
-                  emitted <- dependency (J.getText "emitted" "" selected)
-                  B.nativeLLVMObjectWithPgoResult b emitted profile
-                else
-                  if eqString kind "link"
-                    then do
-                      llvm <- dependency (J.getText "llvm" "" selected)
-                      runtime <- dependency (J.getText "runtime" "" selected)
-                      emitted <- dependency (J.getText "emitted" "" selected)
-                      B.linkPackageResult b llvm runtime emitted profile
-                    else
-                      if eqString kind "assemble"
-                        then do
-                          crate <- dependency (J.getText "crate" "" selected)
-                          emitted <- dependency (J.getText "emitted" "" selected)
-                          linked <- dependency (J.getText "linked" "" selected)
-                          let request = J.get "selection" selected
-                          B.assembleTargetResult
-                            b
-                            p
-                            (J.getText "name" "" request)
-                            (J.get "target" request)
-                            crate
-                            emitted
-                            linked
-                            profile
-                        else O.fatal "unsupported build action"
+executeActionStep :: B.Builder -> (String -> IO String) -> J.Json -> B.BuildStep J.Json
+executeActionStep b dependency selected =
+  B.StepIO
+    ( do
+        let p = M.rootPackage (B.graph b)
+            profile = J.getObject "profile" selected
+        dependencies <- S.mapM dependency (J.getStrings "dependencies" selected)
+        let kind = J.getText "kind" "" selected
+        if eqString kind "build-plan"
+          then do
+            res <- runPlanJob b selected
+            ioReturn (B.StepDone res)
+          else
+            if isCompileJob selected
+              then ioReturn (runCompileJobStep b selected dependencies)
+              else
+                if eqString kind "runtime"
+                  then ioReturn (B.runtimeObjectWithPgoResultStep b profile)
+                  else
+                    if eqString kind "object"
+                      then do
+                        emitted <- dependency (J.getText "emitted" "" selected)
+                        ioReturn (B.nativeLLVMObjectWithPgoResultStep b emitted profile)
+                      else
+                        if eqString kind "link"
+                          then do
+                            llvm <- dependency (J.getText "llvm" "" selected)
+                            runtime <- dependency (J.getText "runtime" "" selected)
+                            emitted <- dependency (J.getText "emitted" "" selected)
+                            ioReturn (B.linkPackageResultStep b llvm runtime emitted profile)
+                          else
+                            if eqString kind "assemble"
+                              then do
+                                crate <- dependency (J.getText "crate" "" selected)
+                                emitted <- dependency (J.getText "emitted" "" selected)
+                                linked <- dependency (J.getText "linked" "" selected)
+                                let req = J.get "selection" selected
+                                ioReturn
+                                  ( B.assembleTargetResultStep
+                                      b
+                                      p
+                                      (J.getText "name" "" req)
+                                      (J.get "target" req)
+                                      crate
+                                      emitted
+                                      linked
+                                      profile
+                                  )
+                              else O.fatal "unsupported build action"
+    )
+
+executeAction b dependency selected =
+  B.runBuildStepSerial b (executeActionStep b dependency selected)
 
 splitJobs link jobs =
   S.map
@@ -717,10 +738,2177 @@ secondsJson ms =
       pad = if frac < 10 then "00" else if frac < 100 then "0" else ""
    in J.Number (showInt whole ++ ("." ++ (pad ++ showInt frac)))
 
+microSecondsJson :: Int -> J.Json
+microSecondsJson us =
+  let clamped = S.max 0 us
+      whole = quotInt clamped 1000000
+      frac = remInt clamped 1000000
+      raw = showInt frac
+      pad = padZeros (6 - stringLength raw) ""
+   in J.Number (showInt whole ++ ("." ++ (pad ++ raw)))
+
+padZeros :: Int -> String -> String
+padZeros n acc =
+  if n <= 0 then acc else padZeros (n - 1) ("0" ++ acc)
+
+taskJsonStats :: String -> String -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> J.Json
+taskJsonStats identity state exitCode pid startedMs finishedMs cpuUs peakRss aggRss =
+  B.info
+    [ ("id", J.str identity),
+      ("state", J.str state),
+      ("exit_code", J.num exitCode),
+      ("pid", J.num pid),
+      ("started_seconds", secondsJson startedMs),
+      ("finished_seconds", secondsJson finishedMs),
+      ("wall_seconds", secondsJson (S.max 0 (finishedMs - startedMs))),
+      ("cpu_seconds", microSecondsJson cpuUs),
+      ("peak_rss_bytes", J.num peakRss),
+      ("aggregate_peak_rss_bytes", J.num aggRss)
+    ]
+
 taskJson :: String -> String -> Int -> Int -> Int -> J.Json
 taskJson identity state exitCode startedMs finishedMs =
-  B.info
-    [("id", J.str identity), ("state", J.str state), ("exit_code", J.num exitCode), ("pid", J.num 0), ("started_seconds", secondsJson startedMs), ("finished_seconds", secondsJson finishedMs), ("wall_seconds", secondsJson (S.max 0 (finishedMs - startedMs))), ("cpu_seconds", secondsJson 0), ("peak_rss_bytes", J.num 0), ("aggregate_peak_rss_bytes", J.num 0)]
+  taskJsonStats identity state exitCode 0 startedMs finishedMs 0 0 0
+
+-- Private MLF-PROCESS-1 transport client for the in-process concurrent
+-- scheduler. Uses independent stats/memory/lock ops without touching the
+-- legacy 5-field Async.Process protocol.
+data ProcHandle
+  = ProcHandle String String String
+
+procHandleKey :: ProcHandle -> String
+procHandleKey (ProcHandle scope gen slot) = scope ++ (":" ++ (gen ++ (":" ++ slot)))
+
+data ProcStats
+  = ProcStats Int Int Int Int Int Int Int Int Int
+
+hasNulChar :: String -> Int -> Bool
+hasNulChar text i =
+  if i >= stringLength text
+    then False
+    else if stringCodeAt text i == 0 then True else hasNulChar text (i + 1)
+
+unpackFieldsAt :: String -> Int -> Int -> [String] -> [String]
+unpackFieldsAt text start at acc =
+  if at >= stringLength text
+    then S.reverse acc
+    else
+      if stringCodeAt text at == 0
+        then unpackFieldsAt text (at + 1) (at + 1) (stringSlice text start (at - start) : acc)
+        else unpackFieldsAt text start (at + 1) acc
+
+unpackFields :: String -> [String]
+unpackFields text = unpackFieldsAt text 0 0 []
+
+-- Strict O(1)-stack helpers and amortized O(1) FIFO queue for the concurrent
+-- scheduler so graphs up to the admission limit run safely within an 8 MiB stack.
+data StrictQueue a
+  = StrictQueue [a] [a]
+
+qEmpty :: forall a. StrictQueue a
+qEmpty = StrictQueue [] []
+
+qFromList :: forall a. [a] -> StrictQueue a
+qFromList xs = StrictQueue xs []
+
+qNull :: forall a. StrictQueue a -> Bool
+qNull (StrictQueue f b) = S.null f && S.null b
+
+qPush :: forall a. a -> StrictQueue a -> StrictQueue a
+qPush x (StrictQueue f b) = StrictQueue f (x : b)
+
+qPushList :: forall a. [a] -> StrictQueue a -> StrictQueue a
+qPushList xs q = S.foldlStrict (\acc x -> qPush x acc) q xs
+
+qPop :: forall a. StrictQueue a -> Maybe (a, StrictQueue a)
+qPop (StrictQueue f b) =
+  case f of
+    x : xs -> Just (x, StrictQueue xs b)
+    [] ->
+      case S.reverse b of
+        [] -> Nothing
+        x : xs -> Just (x, StrictQueue xs [])
+
+qToListLoop :: forall a. [a] -> [a] -> [a]
+qToListLoop xs acc =
+  case xs of
+    [] -> acc
+    x : rest -> qToListLoop rest (x : acc)
+
+qToList :: forall a. StrictQueue a -> [a]
+qToList (StrictQueue f b) = qToListLoop (S.reverse f) (S.reverse b)
+
+mapStrictLoop :: forall a b. (a -> b) -> [a] -> [b] -> [b]
+mapStrictLoop f xs acc =
+  case xs of
+    [] -> S.reverse acc
+    x : rest ->
+      let y = f x
+       in seq y (mapStrictLoop f rest (y : acc))
+
+mapStrict :: forall a b. (a -> b) -> [a] -> [b]
+mapStrict f xs = mapStrictLoop f xs []
+
+filterStrictLoop :: forall a. (a -> Bool) -> [a] -> [a] -> [a]
+filterStrictLoop p xs acc =
+  case xs of
+    [] -> S.reverse acc
+    x : rest ->
+      if p x then filterStrictLoop p rest (x : acc) else filterStrictLoop p rest acc
+
+filterStrict :: forall a. (a -> Bool) -> [a] -> [a]
+filterStrict p xs = filterStrictLoop p xs []
+
+mapMaybeStrictLoop :: forall a b. (a -> Maybe b) -> [a] -> [b] -> [b]
+mapMaybeStrictLoop f xs acc =
+  case xs of
+    [] -> S.reverse acc
+    x : rest ->
+      case f x of
+        Nothing -> mapMaybeStrictLoop f rest acc
+        Just y -> seq y (mapMaybeStrictLoop f rest (y : acc))
+
+mapMaybeStrict :: forall a b. (a -> Maybe b) -> [a] -> [b]
+mapMaybeStrict f xs = mapMaybeStrictLoop f xs []
+
+allStrict :: forall a. (a -> Bool) -> [a] -> Bool
+allStrict p xs =
+  case xs of
+    [] -> True
+    x : rest -> if p x then allStrict p rest else False
+
+mapMStrictLoop :: forall a b. (a -> IO b) -> [a] -> [b] -> IO [b]
+mapMStrictLoop f xs acc =
+  case xs of
+    [] -> ioReturn (S.reverse acc)
+    x : rest -> do
+      y <- f x
+      seq y (mapMStrictLoop f rest (y : acc))
+
+mapMStrict :: forall a b. (a -> IO b) -> [a] -> IO [b]
+mapMStrict f xs = mapMStrictLoop f xs []
+
+mapM_Strict :: forall a. (a -> IO ()) -> [a] -> IO ()
+mapM_Strict f xs =
+  case xs of
+    [] -> ioReturn ()
+    x : rest -> do
+      f x
+      mapM_Strict f rest
+
+utf8BytesLoop :: String -> Int -> Int -> Int -> Int
+utf8BytesLoop text len i acc =
+  seq
+    acc
+    ( if i >= len
+        then acc
+        else
+          let c = stringCodeAt text i
+              w =
+                if c < 128
+                  then 1
+                  else if c < 2048 then 2 else if c < 65536 then 3 else 4
+           in utf8BytesLoop text len (i + 1) (acc + w)
+    )
+
+utf8ByteLength :: String -> Int
+utf8ByteLength text = utf8BytesLoop text (stringLength text) 0 0
+
+buildJobAnchorsLoop :: String -> [J.Json] -> [B.JobAnchor] -> IO [B.JobAnchor]
+buildJobAnchorsLoop directory remaining acc =
+  case remaining of
+    [] -> ioReturn (S.reverse acc)
+    row : rest -> do
+      let identity = jobId row
+          jDir = jobDirectory directory identity
+          resPath = jDir ++ "/result.json"
+          repPath = jDir ++ "/build-report.json"
+      resDigest <- fileDigest resPath
+      repDigest <- fileDigest repPath
+      saved <- J.read resPath
+      let anchor = B.JobAnchor identity resDigest repDigest (J.get "result" saved)
+      seq anchor (buildJobAnchorsLoop directory rest (anchor : acc))
+
+recordInvocationAnchor :: B.Builder -> J.Json -> String -> String -> String -> String -> String -> J.Json -> [J.Json] -> IO ()
+recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs = do
+  rrDigest <- fileDigest resultFile
+  jobAnchors <- buildJobAnchorsLoop directory jobs []
+  B.recordSchedulerAnchor
+    b
+    (B.SchedulerAnchor directory invocation planPath digest resultFile rrDigest schedRow outcome jobAnchors)
+
+supervisorCall :: [String] -> IO (Either (Int, String) [String])
+supervisorCall fields =
+  let allFields = "MLF-PROCESS-1" : fields
+   in if S.length allFields > 4096
+        then ioReturn (Left (1, "process supervisor request exceeds field limit"))
+        else
+          if S.any (\f -> hasNulChar f 0) fields
+            then ioReturn (Left (1, "process supervisor field contains NUL"))
+            else
+              let packed = O.pack allFields
+               in if utf8ByteLength packed > 1048576
+                    then ioReturn (Left (1, "process supervisor request exceeds 1 MiB limit"))
+                    else do
+                      reply <- processSupervisor packed
+                      case unpackFields reply of
+                        code : rest ->
+                          if eqString code "0"
+                            then ioReturn (Right rest)
+                            else case rest of
+                              [msg] -> ioReturn (Left (readInt code, msg))
+                              _ -> ioReturn (Left (12, "invalid process supervisor response"))
+                        [] -> ioReturn (Left (12, "invalid process supervisor response"))
+
+supervisorClockMs :: IO Int
+supervisorClockMs = do
+  res <- supervisorCall ["clock"]
+  case res of
+    Right [msText] -> ioReturn (readInt msText)
+    _ -> O.fatal "failed to read monotonic supervisor clock"
+
+probeConcurrentCapabilities :: IO Bool
+probeConcurrentCapabilities = do
+  res <- supervisorCall ["capabilities"]
+  case res of
+    Right [caps] ->
+      let wordsList = O.words caps
+       in ioReturn
+            ( S.elem eqString "try-file-lock" wordsList
+                && ( S.elem eqString "stats-v1" wordsList
+                       && ( S.elem eqString "sample-memory-v1" wordsList
+                              && ( S.elem eqString "submit-if-clean" wordsList
+                                     && ( S.elem eqString "submit-if-clean-until" wordsList
+                                            && S.elem eqString "native-fs-v1" wordsList
+                                        )
+                                 )
+                          )
+                   )
+            )
+    _ -> ioReturn False
+
+tryAcquireLockNonBlocking :: String -> IO (Either Int Int)
+tryAcquireLockNonBlocking path = do
+  res <- supervisorCall ["try-acquire-file-lock", path]
+  case res of
+    Right [fdText] -> ioReturn (Right (readInt fdText))
+    Left (8, _) -> ioReturn (Left 8)
+    Left (code, msg) -> O.fatal ("non-blocking cache lock failed (" ++ (showInt code ++ ("): " ++ msg)))
+    Right _ -> O.fatal "invalid try-acquire-file-lock response"
+
+parseStatsFields :: [String] -> Either (Int, String) (ProcHandle, ProcStats)
+parseStatsFields fields =
+  case fields of
+    [sc, gen, slot, kind, code, launch, cleanup, reason, pid, rss, aggRss, cpuUs] ->
+      Right
+        ( ProcHandle sc gen slot,
+          ProcStats
+            (readInt kind)
+            (readInt code)
+            (readInt launch)
+            (readInt cleanup)
+            (readInt reason)
+            (readInt pid)
+            (readInt rss)
+            (readInt aggRss)
+            (readInt cpuUs)
+        )
+    _ -> Left (12, "invalid process supervisor stats response")
+
+pollStats :: String -> IO (Either (Int, String) (Maybe (ProcHandle, ProcStats)))
+pollStats scopeId = do
+  res <- supervisorCall ["poll-stats", scopeId]
+  case res of
+    Left (code, msg) ->
+      if (code == 8) || ((code == 9) || (code == 10))
+        then ioReturn (Right Nothing)
+        else ioReturn (Left (code, msg))
+    Right fields ->
+      case parseStatsFields fields of
+        Left err -> ioReturn (Left err)
+        Right item -> ioReturn (Right (Just item))
+
+waitStats :: String -> Int -> IO (Either (Int, String) (Maybe (ProcHandle, ProcStats)))
+waitStats scopeId waitMs = do
+  let clamped = S.max 0 (S.min 4294967295 waitMs)
+  res <- supervisorCall ["wait-stats", scopeId, showInt clamped]
+  case res of
+    Left (code, msg) ->
+      if (code == 8) || ((code == 9) || (code == 10))
+        then ioReturn (Right Nothing)
+        else ioReturn (Left (code, msg))
+    Right fields ->
+      case parseStatsFields fields of
+        Left err -> ioReturn (Left err)
+        Right item -> ioReturn (Right (Just item))
+
+sampleScopeMemory :: String -> IO (Either (Int, String) (Int, Int))
+sampleScopeMemory scopeId = do
+  res <- supervisorCall ["sample-memory", scopeId]
+  case res of
+    Right [cur, peak] -> ioReturn (Right (readInt cur, readInt peak))
+    Left err -> ioReturn (Left err)
+    Right _ -> ioReturn (Left (12, "invalid sample-memory response"))
+
+scopeMemoryPeak :: String -> IO (Either (Int, String) Int)
+scopeMemoryPeak scopeId = do
+  res <- supervisorCall ["scope-memory-peak", scopeId]
+  case res of
+    Right [peak] -> ioReturn (Right (readInt peak))
+    Left err -> ioReturn (Left err)
+    Right _ -> ioReturn (Left (12, "invalid scope-memory-peak response"))
+
+cancelSupervisorScope :: String -> Int -> IO (Either (Int, String) ())
+cancelSupervisorScope scopeId reason = do
+  res <- supervisorCall ["cancelScope", scopeId, showInt reason]
+  case res of
+    Right [] -> ioReturn (Right ())
+    Left err -> ioReturn (Left err)
+    Right _ -> ioReturn (Left (12, "invalid cancelScope response"))
+
+closeSupervisorScope :: String -> Bool -> IO (Either (Int, String) ())
+closeSupervisorScope scopeId cancelFirst = do
+  res <- supervisorCall ["close", scopeId, if cancelFirst then "1" else "0"]
+  case res of
+    Right [] -> ioReturn (Right ())
+    Left err -> ioReturn (Left err)
+    Right _ -> ioReturn (Left (12, "invalid close response"))
+
+submitSupervisedUntil ::
+  String ->
+  String ->
+  [String] ->
+  String ->
+  String ->
+  String ->
+  Int ->
+  IO (Either (Int, String) ProcHandle)
+submitSupervisedUntil scopeId cwd argv input output errors deadlineMs =
+  if S.null argv
+    then ioReturn (Left (1, "empty command argv"))
+    else
+      if deadlineMs <= 0
+        then ioReturn (Left (10, "build action deadline exceeded"))
+        else
+          if S.any (\arg -> hasNulChar arg 0) argv
+            then ioReturn (Left (1, "NUL in process argument"))
+            else do
+              timed <- O.timedArguments argv
+              command <- O.hostArguments timed
+              case command of
+                [] -> ioReturn (Left (1, "empty host command argv"))
+                exe : _ -> do
+                  previous <- getEnv "MLF_INTERNAL_CATCH_FATAL"
+                  if eqString previous "" then ioReturn () else unsetEnv "MLF_INTERNAL_CATCH_FATAL"
+                  supervised <- getEnv "MLF_RUNNER_TASK_SUPERVISED"
+                  if eqString supervised "" then ioReturn () else unsetEnv "MLF_RUNNER_TASK_SUPERVISED"
+                  let restoreEnv = do
+                        O.restoreCatchFatal previous
+                        if eqString supervised "" then ioReturn () else setEnv "MLF_RUNNER_TASK_SUPERVISED" supervised
+                  let fields =
+                        "submit-if-clean-until"
+                          : scopeId
+                          : exe
+                          : cwd
+                          : input
+                          : output
+                          : errors
+                          : "0"
+                          : showInt deadlineMs
+                          : showInt (S.length command)
+                          : S.append command ["0"]
+                  res <-
+                    catchIOError
+                      (supervisorCall fields)
+                      ( \err -> do
+                          restoreEnv
+                          ioError err
+                      )
+                  restoreEnv
+                  case res of
+                    Left err -> ioReturn (Left err)
+                    Right [sc, gen, slot] -> ioReturn (Right (ProcHandle sc gen slot))
+                    Right _ -> ioReturn (Left (12, "invalid submit response"))
+
+-- Pre-schedule graph validation (mirroring mlf_build_runner.c:123-181) plus
+-- iterative Kahn topological order and static bottom-level CP/LPT priorities.
+data GraphPlan
+  = GraphPlan
+      (Map String J.Json)
+      (Map String Int)
+      (Map String [String])
+      (Map String Int)
+      (Map String Int)
+      Int
+
+jobCommandBudget :: J.Json -> Int
+jobCommandBudget row =
+  let kind = J.getText "kind" "" row
+   in if eqString kind "library"
+        then 3
+        else
+          if eqString kind "assemble"
+            then 0
+            else 1
+
+jobBaseWeight :: B.Builder -> J.Json -> Int
+jobBaseWeight b row =
+  let kind = J.getText "kind" "" row
+   in if eqString kind "library"
+        then 10 + (S.length (M.packageModules (jobPackage (B.graph b) row)) * 2)
+        else
+          if eqString kind "target"
+            then 20 + (S.length (J.values (J.getOr "modules" (J.Array []) row)) * 2)
+            else
+              if eqString kind "runtime"
+                then 15
+                else
+                  if eqString kind "emit"
+                    then 10
+                    else
+                      if eqString kind "object"
+                        then 10
+                        else if eqString kind "link" then 5 else 1
+
+kahnLoop ::
+  Map String [String] ->
+  Map String Int ->
+  StrictQueue String ->
+  [String] ->
+  Int ->
+  ([String], Int)
+kahnLoop depOf inDeg queue revTopo visited =
+  seq
+    inDeg
+    ( seq
+        visited
+        ( case qPop queue of
+            Nothing -> (revTopo, visited)
+            Just (u, restQueue) ->
+              let children = Map.findWithDefault compareString [] u depOf
+                  (nextDeg, pushed) =
+                    S.foldlStrict
+                      ( \(degMap, accReady) v ->
+                          let d = Map.findWithDefault compareString 0 v degMap - 1
+                              degMap2 = Map.insert compareString v d degMap
+                           in if d == 0
+                                then seq degMap2 (degMap2, v : accReady)
+                                else seq degMap2 (degMap2, accReady)
+                      )
+                      (inDeg, [])
+                      children
+                  nextQueue = qPushList (S.reverse pushed) restQueue
+               in seq nextQueue (kahnLoop depOf nextDeg nextQueue (u : revTopo) (visited + 1))
+        )
+    )
+
+validateAndPlanGraph :: B.Builder -> Int -> [J.Json] -> Either String GraphPlan
+validateAndPlanGraph b jobsLimit jobs =
+  let count = S.length jobs
+   in if (jobsLimit < 1) || ((jobsLimit > 100000) || (count > 100000))
+        then Left "build plan exceeds scheduler job or task limits"
+        else
+          let indexResult =
+                S.foldlStrict
+                  ( \acc row ->
+                      case acc of
+                        Left err -> Left err
+                        Right (idx, byId, idxMap, budget) ->
+                          let identity = jobId row
+                           in if eqString identity "" || Map.member compareString identity byId
+                                then Left ("empty or duplicate build task ID: " ++ identity)
+                                else
+                                  let nextById = Map.insert compareString identity row byId
+                                      nextIdx = Map.insert compareString identity idx idxMap
+                                      nextBudget = budget + jobCommandBudget row
+                                   in seq
+                                        nextById
+                                        ( seq
+                                            nextIdx
+                                            (seq nextBudget (Right (idx + 1, nextById, nextIdx, nextBudget)))
+                                        )
+                  )
+                  (Right (0, Map.empty, Map.empty, 0))
+                  jobs
+           in case indexResult of
+                Left err -> Left err
+                Right (_, byId, idxMap, budget) ->
+                  let edgesResult =
+                        S.foldlStrict
+                          ( \acc row ->
+                              case acc of
+                                Left err -> Left err
+                                Right (depOf, inDeg) ->
+                                  let identity = jobId row
+                                      deps = J.getStrings "dependencies" row
+                                      checked =
+                                        S.foldlStrict
+                                          ( \dAcc dep ->
+                                              case dAcc of
+                                                Left err -> Left err
+                                                Right (seen, dm) ->
+                                                  if S.not (Map.member compareString dep byId)
+                                                    || (eqString dep identity || Set.member compareString dep seen)
+                                                    then Left ("invalid build dependency " ++ (dep ++ (" for " ++ identity)))
+                                                    else
+                                                      let prev = Map.findWithDefault compareString [] dep dm
+                                                          nextDm = Map.insert compareString dep (identity : prev) dm
+                                                          nextSeen = Set.insert compareString dep seen
+                                                       in seq nextDm (seq nextSeen (Right (nextSeen, nextDm)))
+                                          )
+                                          (Right (Set.empty, depOf))
+                                          deps
+                                   in case checked of
+                                        Left err -> Left err
+                                        Right (_, nextDepOf) ->
+                                          let nextInDeg = Map.insert compareString identity (S.length deps) inDeg
+                                           in seq nextInDeg (Right (nextDepOf, nextInDeg))
+                          )
+                          (Right (Map.empty, Map.empty))
+                          jobs
+                   in case edgesResult of
+                        Left err -> Left err
+                        Right (depOfRev, inDeg) ->
+                          let depOf =
+                                S.foldlStrict
+                                  ( \m (k, vs) ->
+                                      let ordered = S.reverse vs
+                                       in seq ordered (Map.insert compareString k ordered m)
+                                  )
+                                  Map.empty
+                                  (Map.toList depOfRev)
+                              initialReady =
+                                mapStrict
+                                  jobId
+                                  (filterStrict (\row -> Map.findWithDefault compareString 0 (jobId row) inDeg == 0) jobs)
+                              (revTopo, visited) = kahnLoop depOf inDeg (qFromList initialReady) [] 0
+                           in if visited /= count
+                                then Left "cyclic build plan dependency"
+                                else
+                                  let priorities =
+                                        S.foldlStrict
+                                          ( \pm identity ->
+                                              let row = Map.get compareString identity byId
+                                                  base = jobBaseWeight b row
+                                                  children = Map.findWithDefault compareString [] identity depOf
+                                                  maxChild =
+                                                    S.foldlStrict
+                                                      (\best c -> S.max best (Map.findWithDefault compareString 0 c pm))
+                                                      0
+                                                      children
+                                                  weight = base + maxChild
+                                               in seq weight (Map.insert compareString identity weight pm)
+                                          )
+                                          Map.empty
+                                          revTopo
+                                      requiredRetained = S.max 1 budget
+                                   in if requiredRetained > 100000
+                                        then Left "build plan command budget exceeds supervisor slot limit"
+                                        else Right (GraphPlan byId idxMap depOf inDeg priorities requiredRetained)
+
+-- Iterative transitive blocked/cancelled propagation: O((V + E) log V) comparisons (8 MiB stack safe).
+propagateBlockedBfs ::
+  Map String [String] ->
+  StrictQueue String ->
+  Set String ->
+  Map String J.Json ->
+  Map String J.Json
+propagateBlockedBfs depOf queue blockedSet taskStates =
+  seq
+    blockedSet
+    ( seq
+        taskStates
+        ( case qPop queue of
+            Nothing -> taskStates
+            Just (u, restQueue) ->
+              let children = Map.findWithDefault compareString [] u depOf
+                  (nextBlocked, nextTasks, pushed) =
+                    S.foldlStrict
+                      ( \(bSet, tMap, accPush) v ->
+                          if Map.member compareString v tMap || Set.member compareString v bSet
+                            then (bSet, tMap, accPush)
+                            else
+                              let bSet2 = Set.insert compareString v bSet
+                                  tMap2 = Map.insert compareString v (taskJson v "blocked" 125 0 0) tMap
+                               in seq bSet2 (seq tMap2 (bSet2, tMap2, v : accPush))
+                      )
+                      (blockedSet, taskStates, [])
+                      children
+                  nextQueue = qPushList (S.reverse pushed) restQueue
+               in seq nextQueue (propagateBlockedBfs depOf nextQueue nextBlocked nextTasks)
+        )
+    )
+
+propagateBlockedGraph ::
+  [J.Json] ->
+  Map String [String] ->
+  Map String J.Json ->
+  Map String J.Json
+propagateBlockedGraph jobs depOf taskStates =
+  let seeds =
+        mapMaybeStrict
+          ( \row ->
+              let identity = jobId row
+               in case Map.lookup compareString identity taskStates of
+                    Just entry ->
+                      let st = J.getText "state" "" entry
+                       in if eqString st "failed" || (eqString st "cancelled" || eqString st "blocked")
+                            then Just identity
+                            else Nothing
+                    Nothing -> Nothing
+          )
+          jobs
+      seedSet = Set.fromList compareString seeds
+      withBlocked = propagateBlockedBfs depOf (qFromList seeds) seedSet taskStates
+   in S.foldlStrict
+        ( \tMap row ->
+            let identity = jobId row
+             in if Map.member compareString identity tMap
+                  then tMap
+                  else Map.insert compareString identity (taskJson identity "cancelled" 125 0 0) tMap
+        )
+        withBlocked
+        jobs
+
+data ActiveJob
+  = ActiveJob
+      String
+      B.Builder
+      Int
+      Int
+      [(String, Int)]
+      [String]
+      Int
+      Int
+      Int
+      Int
+      Int
+
+activeJobId :: ActiveJob -> String
+activeJobId (ActiveJob identity _ _ _ _ _ _ _ _ _ _) = identity
+
+data WaitLocalLock
+  = WaitLocalLock String String String (IO (B.BuildStep J.Json))
+
+data WaitExtLock
+  = WaitExtLock String String String (IO (B.BuildStep J.Json)) Int Int
+
+data RunningCmd
+  = RunningCmd String ProcHandle (B.CommandOutcome -> IO (B.BuildStep J.Json))
+
+data ConcEnv
+  = ConcEnv
+      B.Builder
+      String
+      String
+      String
+      Int
+      Int
+      Int
+      Int
+      GraphPlan
+
+data ConcState
+  = ConcState
+      (Map String Int)
+      [String]
+      (Map String ActiveJob)
+      (StrictQueue (String, B.BuildStep J.Json))
+      (StrictQueue (String, B.BuildStep J.Json))
+      (Map String (String, Int, StrictQueue WaitLocalLock))
+      [WaitExtLock]
+      (Map String RunningCmd)
+      (Map String J.Json)
+      (Map String J.Json)
+      (Map String J.Json)
+      (Map String Int)
+      Int
+      Int
+      Int
+      Int
+      Int
+      Bool
+      Bool
+
+forceConcState :: ConcState -> ()
+forceConcState (ConcState a b aJobs c c2 d e f g h i j k l m n o p q) =
+  seq
+    a
+    ( seq
+        b
+        ( seq
+            aJobs
+            ( seq
+                c
+                ( seq
+                    c2
+                    ( seq
+                        d
+                        ( seq
+                            e
+                            ( seq
+                                f
+                                ( seq
+                                    g
+                                    ( seq
+                                        h
+                                        ( seq
+                                            i
+                                            ( seq
+                                                j
+                                                (seq k (seq l (seq m (seq n (seq o (seq p (seq q ())))))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+pickBestReady ::
+  Map String Int ->
+  Map String Int ->
+  [String] ->
+  Maybe (String, [String])
+pickBestReady priorities planIndex ready =
+  case ready of
+    [] -> Nothing
+    first : rest ->
+      let better candidate incumbent =
+            let cp = Map.findWithDefault compareString 0 candidate priorities
+                ip = Map.findWithDefault compareString 0 incumbent priorities
+             in if cp /= ip
+                  then cp > ip
+                  else
+                    Map.findWithDefault compareString 0 candidate planIndex
+                      < Map.findWithDefault compareString 0 incumbent planIndex
+          best = S.foldlStrict (\acc x -> if better x acc then x else acc) first rest
+          remaining = filterStrict (\x -> S.not (eqString x best)) ready
+       in Just (best, remaining)
+
+cleanupActiveJobResources ::
+  ActiveJob ->
+  Map String (String, Int, StrictQueue WaitLocalLock) ->
+  Bool ->
+  IO (Map String (String, Int, StrictQueue WaitLocalLock), [(String, B.BuildStep J.Json)], Bool)
+cleanupActiveJobResources (ActiveJob _ w _ _ heldLocks dirs _ _ _ _ _) localLocks wakeWaiters = do
+  dirClean <- O.catchAnyFatal (B.cleanupDirsSerial w dirs)
+  let dirErr = case dirClean of Left _ -> True; Right () -> False
+  (nextLocks, woken, lockErr) <- releaseJobLocks heldLocks localLocks wakeWaiters [] False
+  ioReturn (nextLocks, woken, dirErr || lockErr)
+
+releaseJobLocks ::
+  [(String, Int)] ->
+  Map String (String, Int, StrictQueue WaitLocalLock) ->
+  Bool ->
+  [(String, B.BuildStep J.Json)] ->
+  Bool ->
+  IO (Map String (String, Int, StrictQueue WaitLocalLock), [(String, B.BuildStep J.Json)], Bool)
+releaseJobLocks held localLocks wakeWaiters accWoken hadErr =
+  case held of
+    [] -> ioReturn (localLocks, S.reverse accWoken, hadErr)
+    (lockPath, fd) : rest -> do
+      rel <- O.catchAnyFatal (releaseFileLock fd)
+      let errNow = hadErr || case rel of Left _ -> True; Right () -> False
+      let (nextMap, pushed) =
+            case Map.lookup compareString lockPath localLocks of
+              Nothing -> (localLocks, accWoken)
+              Just (_, _, waitersQ) ->
+                let pruned = Map.delete compareString lockPath localLocks
+                    resumed =
+                      if wakeWaiters
+                        then
+                          S.foldlStrict
+                            ( \acc (WaitLocalLock wId wLock wDest wCont) ->
+                                (wId, B.StepLock wLock wDest wCont) : acc
+                            )
+                            accWoken
+                            (qToList waitersQ)
+                        else accWoken
+                 in (pruned, resumed)
+      releaseJobLocks rest nextMap wakeWaiters pushed errNow
+
+errorMessageText :: O.CaughtError -> String
+errorMessageText caught =
+  case caught of
+    O.FatalError message -> ("mlfpkg: " ++ (message ++ "\n"))
+    O.RawIOError err -> (textFromChars (ioeGetErrorString err) ++ "\n")
+
+effectiveStatsExit :: ProcStats -> Int
+effectiveStatsExit (ProcStats kind code _ cleanup _ _ _ _ _) =
+  if kind == 3
+    then 124
+    else
+      if kind == 2
+        then 125
+        else
+          if kind == 1
+            then if code == 127 then 127 else 126
+            else if cleanup /= 0 && code == 0 then 126 else code
+
+cancelScopeIfNeeded :: String -> Bool -> Map String RunningCmd -> IO (Bool, Bool)
+cancelScopeIfNeeded scopeId alreadyCancelled inFlight =
+  if S.not alreadyCancelled && (Map.size inFlight > 0)
+    then do
+      res <- cancelSupervisorScope scopeId 125
+      case res of
+        Right () -> ioReturn (True, False)
+        Left _ -> ioReturn (True, True)
+    else ioReturn (alreadyCancelled, False)
+
+recordFailedActiveJob ::
+  ConcEnv ->
+  ActiveJob ->
+  Int ->
+  String ->
+  ConcState ->
+  IO ConcState
+recordFailedActiveJob (ConcEnv _ directory _ scopeId _ t0 _ _ _) job@(ActiveJob identity w startedMs _ _ _ pid cpuUs peakRss aggRss _) exitCode errMsg (ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled) = do
+  -- P1-1: Cancel sibling subprocesses BEFORE flushing reports, writing stderr,
+  -- or cleaning work directories so failure propagation is immediate.
+  (nextCancelled, cancelErr) <-
+    if firstFail == 0
+      then cancelScopeIfNeeded scopeId scopeCancelled inFlight
+      else ioReturn (scopeCancelled, False)
+  e0 <- supervisorClockMs
+  let finishedMs = S.max startedMs (e0 - t0)
+  repRes <- O.catchAnyFatal (B.flushAndReadReport w)
+  let nextDoneRep =
+        case repRes of
+          Right rep -> Map.insert compareString identity rep doneRep
+          Left _ -> doneRep
+  _ <- O.catchAnyFatal (O.writeAtomic (jobDirectory directory identity ++ "/worker.stderr") errMsg)
+  (nextLocks, _, cleanErr) <- cleanupActiveJobResources job localLocks False
+  let taskRow = taskJsonStats identity "failed" exitCode pid startedMs finishedMs cpuUs peakRss aggRss
+      nextTasks = Map.insert compareString identity taskRow tasks
+      nextActive = Map.delete compareString identity activeJobs
+      nextFail = if firstFail == 0 then exitCode else firstFail
+      nextEnd = S.max lastEnd finishedMs
+      nextCleanFail = cleanFail || (cleanErr || cancelErr)
+  ioReturn
+    ( ConcState
+        remDeps
+        ready
+        nextActive
+        resumable
+        deferred
+        nextLocks
+        extWaiters
+        inFlight
+        doneRes
+        nextDoneRep
+        nextTasks
+        finMs
+        maxPar
+        lastSample
+        peakRssScope
+        nextFail
+        nextEnd
+        nextCleanFail
+        nextCancelled
+    )
+
+applyCompletedCommand ::
+  ConcEnv ->
+  ProcHandle ->
+  ProcStats ->
+  ConcState ->
+  IO ConcState
+applyCompletedCommand env@(ConcEnv _ _ _ scopeId _ _ _ _ _) handle stats@(ProcStats kind _ _ cleanup _ statsPid statsRss statsAggRss statsCpuUs) st@(ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled) =
+  let key = procHandleKey handle
+   in case Map.lookup compareString key inFlight of
+        Nothing -> ioReturn st
+        Just (RunningCmd identity _ onDone) ->
+          case Map.lookup compareString identity activeJobs of
+            Nothing ->
+              ioReturn
+                ( ConcState
+                    remDeps
+                    ready
+                    activeJobs
+                    resumable
+                    deferred
+                    localLocks
+                    extWaiters
+                    (Map.delete compareString key inFlight)
+                    doneRes
+                    doneRep
+                    tasks
+                    finMs
+                    maxPar
+                    lastSample
+                    peakRssScope
+                    firstFail
+                    lastEnd
+                    (cleanFail || cleanup /= 0)
+                    scopeCancelled
+                )
+            Just (ActiveJob _ w startedMs deadlineMs held dirs pid cpuUs peakRss aggRss _) ->
+              let nextInFlight = Map.delete compareString key inFlight
+                  nextPid = if pid == 0 && statsPid > 0 then statsPid else pid
+                  nextCpu = cpuUs + statsCpuUs
+                  nextPeakRss = S.max peakRss statsRss
+                  nextAggRss = S.max aggRss statsAggRss
+                  effExit = effectiveStatsExit stats
+                  hadCleanupErr = cleanup /= 0
+                  updatedJob =
+                    ActiveJob identity w startedMs deadlineMs held dirs nextPid nextCpu nextPeakRss nextAggRss effExit
+                  nextActive = Map.insert compareString identity updatedJob activeJobs
+                  unblockedResumable = qPushList (qToList deferred) resumable
+               in if effExit == 0
+                    then
+                      ioReturn
+                        ( ConcState
+                            remDeps
+                            ready
+                            nextActive
+                            (qPush (identity, B.StepIO (onDone (B.CommandOutcome 0))) unblockedResumable)
+                            qEmpty
+                            localLocks
+                            extWaiters
+                            nextInFlight
+                            doneRes
+                            doneRep
+                            tasks
+                            finMs
+                            maxPar
+                            lastSample
+                            peakRssScope
+                            firstFail
+                            lastEnd
+                            (cleanFail || hadCleanupErr)
+                            scopeCancelled
+                        )
+                    else
+                      if kind == 2
+                        then do
+                          -- P1-1: Cancelled command (MLF_PROCESS_CANCELLED) must
+                          -- be recorded as cancelled (125), never failed.
+                          e0 <- supervisorClockMs
+                          let ConcEnv _ _ _ _ _ t0 _ _ _ = env
+                              finishedMs = S.max startedMs (e0 - t0)
+                          (nextLocks, _, cleanErr) <- cleanupActiveJobResources updatedJob localLocks False
+                          let taskRow = taskJsonStats identity "cancelled" 125 nextPid startedMs finishedMs nextCpu nextPeakRss nextAggRss
+                              nextFail = if firstFail == 0 then 125 else firstFail
+                          ioReturn
+                            ( ConcState
+                                remDeps
+                                ready
+                                (Map.delete compareString identity activeJobs)
+                                unblockedResumable
+                                qEmpty
+                                nextLocks
+                                extWaiters
+                                nextInFlight
+                                doneRes
+                                doneRep
+                                (Map.insert compareString identity taskRow tasks)
+                                finMs
+                                maxPar
+                                lastSample
+                                peakRssScope
+                                nextFail
+                                (S.max lastEnd finishedMs)
+                                (cleanFail || (hadCleanupErr || cleanErr))
+                                True
+                            )
+                        else do
+                          -- P1-1: Cancel remaining in-flight children BEFORE running onDone
+                          -- logging/flushing or cleanup.
+                          (nextCancelled, cancelErr) <-
+                            if firstFail == 0
+                              then cancelScopeIfNeeded scopeId scopeCancelled nextInFlight
+                              else ioReturn (scopeCancelled, False)
+                          let baseState =
+                                ConcState
+                                  remDeps
+                                  ready
+                                  nextActive
+                                  unblockedResumable
+                                  qEmpty
+                                  localLocks
+                                  extWaiters
+                                  nextInFlight
+                                  doneRes
+                                  doneRep
+                                  tasks
+                                  finMs
+                                  maxPar
+                                  lastSample
+                                  peakRssScope
+                                  firstFail
+                                  lastEnd
+                                  (cleanFail || (hadCleanupErr || cancelErr))
+                                  nextCancelled
+                          -- Run onDone on nonzero exit so captureStep records the
+                          -- failing command row and durable stdout/stderr logs.
+                          logged <- O.catchAnyFatal (onDone (B.CommandOutcome effExit))
+                          let errMsg =
+                                case logged of
+                                  Left caught -> errorMessageText caught
+                                  Right _ ->
+                                    if kind == 3
+                                      then "mlfpkg: build action timed out (124)\n"
+                                      else
+                                        if hadCleanupErr
+                                          then "mlfpkg: process cleanup failed (126)\n"
+                                          else "mlfpkg: build command failed (" ++ (showInt effExit ++ ")\n")
+                          recordFailedActiveJob env updatedJob effExit errMsg baseState
+
+drainCompletedEvents :: ConcEnv -> ConcState -> IO ConcState
+drainCompletedEvents env@(ConcEnv _ _ _ scopeId _ _ _ _ _) st =
+  let ConcState _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ firstFail _ _ scopeCancelled = st
+   in if (firstFail /= 0) || scopeCancelled
+        then drainCancelledEvents env st
+        else do
+          polled <- pollStats scopeId
+          case polled of
+            Right Nothing -> ioReturn st
+            Right (Just (handle, stats)) -> do
+              nextSt <- applyCompletedCommand env handle stats st
+              case forceConcState nextSt of
+                () -> drainCompletedEvents env nextSt
+            Left (code, msg) -> do
+              let ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope _ lastEnd _ _ = st
+                  nextFail = 126
+              putErr ("mlfpkg: process supervisor poll error (" ++ (showInt code ++ ("): " ++ (msg ++ "\n"))))
+              ioReturn
+                ( ConcState
+                    remDeps
+                    ready
+                    activeJobs
+                    resumable
+                    deferred
+                    localLocks
+                    extWaiters
+                    inFlight
+                    doneRes
+                    doneRep
+                    tasks
+                    finMs
+                    maxPar
+                    lastSample
+                    peakRssScope
+                    nextFail
+                    lastEnd
+                    True
+                    scopeCancelled
+                )
+
+-- Independent P0-1 triple verification of a succeeded job BEFORE unlocking its
+-- dependents: verify in-memory result == result.json.result, in-memory report
+-- == result.json.report == disk build-report.json, and checkedArtifactWith.
+publishAndVerifyJob ::
+  B.Builder ->
+  String ->
+  String ->
+  String ->
+  B.Builder ->
+  J.Json ->
+  IO (J.Json, J.Json)
+publishAndVerifyJob b directory invocation identity w result = do
+  report <- B.flushAndReadReport w
+  J.write
+    (resultPath directory identity)
+    ( B.info
+        [ ("complete", J.Boolean True),
+          ("id", J.str identity),
+          ("invocation_id", J.str invocation),
+          ("result", result),
+          ("report", report)
+        ]
+    )
+  (diskRes, embeddedRep) <- readVerifiedJobReceipt directory invocation identity
+  let diskReportPath = jobDirectory directory identity ++ "/build-report.json"
+  diskPresent <- fileExists diskReportPath
+  O.require diskPresent ("missing worker build-report: " ++ identity)
+  diskRep <- J.read diskReportPath
+  O.require
+    (J.equal result diskRes && (J.equal report embeddedRep && J.equal diskRep embeddedRep))
+    ("worker build-report mismatch: " ++ identity)
+  _ <- checkedArtifactWith b identity diskRes
+  ioReturn (diskRes, embeddedRep)
+
+stepJobUntilYield ::
+  ConcEnv ->
+  ActiveJob ->
+  B.BuildStep J.Json ->
+  ConcState ->
+  IO ConcState
+stepJobUntilYield env@(ConcEnv b directory invocation scopeId jobsLimit t0 _ totalDeadlineMs (GraphPlan _ _ depOf _ _ _)) job@(ActiveJob identity w startedMs deadlineMs held dirs pid cpuUs peakRss aggRss lastExit) step st@(ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled) =
+  -- P1-2: Always register or pop temporary cleanup directories BEFORE checking
+  -- the deadline so a newly created work directory can never leak on timeout.
+  case step of
+    B.StepPushCleanup dir next -> do
+      let updatedJob = ActiveJob identity w startedMs deadlineMs held (dir : dirs) pid cpuUs peakRss aggRss lastExit
+          nextActive = Map.insert compareString identity updatedJob activeJobs
+          stReg =
+            ConcState remDeps ready nextActive resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled
+      nowMs <- supervisorClockMs
+      if (nowMs >= deadlineMs) || (nowMs >= totalDeadlineMs)
+        then recordFailedActiveJob env updatedJob 124 "mlfpkg: build action deadline exceeded (124)\n" stReg
+        else do
+          outcome <- O.catchAnyFatal next
+          case outcome of
+            Right nextStep ->
+              case forceConcState stReg of
+                () -> stepJobUntilYield env updatedJob nextStep stReg
+            Left caught -> do
+              let failCode = if lastExit /= 0 then lastExit else 1
+              recordFailedActiveJob env updatedJob failCode (errorMessageText caught) stReg
+    B.StepPopCleanup dir next -> do
+      let nextDirs = filterStrict (\d -> S.not (eqString d dir)) dirs
+          updatedJob = ActiveJob identity w startedMs deadlineMs held nextDirs pid cpuUs peakRss aggRss lastExit
+          nextActive = Map.insert compareString identity updatedJob activeJobs
+          stPop =
+            ConcState remDeps ready nextActive resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled
+      nowMs <- supervisorClockMs
+      if (nowMs >= deadlineMs) || (nowMs >= totalDeadlineMs)
+        then recordFailedActiveJob env updatedJob 124 "mlfpkg: build action deadline exceeded (124)\n" stPop
+        else do
+          outcome <- O.catchAnyFatal next
+          case outcome of
+            Right nextStep ->
+              case forceConcState stPop of
+                () -> stepJobUntilYield env updatedJob nextStep stPop
+            Left caught -> do
+              let failCode = if lastExit /= 0 then lastExit else 1
+              recordFailedActiveJob env updatedJob failCode (errorMessageText caught) stPop
+    _ -> do
+      nowMs <- supervisorClockMs
+      let remMs = S.min (deadlineMs - nowMs) (totalDeadlineMs - nowMs)
+      if remMs <= 0
+        then recordFailedActiveJob env job 124 "mlfpkg: build action deadline exceeded (124)\n" st
+        else case step of
+          B.StepPushCleanup _ _ -> ioReturn st
+          B.StepPopCleanup _ _ -> ioReturn st
+          B.StepDone result -> do
+            verified <- O.catchAnyFatal (publishAndVerifyJob b directory invocation identity w result)
+            case verified of
+              Left caught -> do
+                let failCode = if lastExit /= 0 then lastExit else 1
+                recordFailedActiveJob env job failCode (errorMessageText caught) st
+              Right (verifiedRes, verifiedRep) -> do
+                e0 <- supervisorClockMs
+                -- P1-2: Recheck monotonic deadline BEFORE committing success or
+                -- releasing downstream dependents.
+                if (e0 >= deadlineMs) || (e0 >= totalDeadlineMs)
+                  then recordFailedActiveJob env job 124 "mlfpkg: build action deadline exceeded (124)\n" st
+                  else do
+                    let finishedMs = S.max startedMs (e0 - t0)
+                    (nextLocks, woken, cleanErr) <- cleanupActiveJobResources job localLocks True
+                    if cleanErr
+                      then
+                        recordFailedActiveJob
+                          env
+                          (ActiveJob identity w startedMs deadlineMs [] [] pid cpuUs peakRss aggRss 126)
+                          126
+                          "mlfpkg: cleanup failed after action completion\n"
+                          ( ConcState
+                              remDeps
+                              ready
+                              activeJobs
+                              resumable
+                              deferred
+                              nextLocks
+                              extWaiters
+                              inFlight
+                              doneRes
+                              doneRep
+                              tasks
+                              finMs
+                              maxPar
+                              lastSample
+                              peakRssScope
+                              firstFail
+                              lastEnd
+                              True
+                              scopeCancelled
+                          )
+                      else
+                        let children = Map.findWithDefault compareString [] identity depOf
+                            (nextRemDeps, newlyReady) =
+                              S.foldlStrict
+                                ( \(dm, rq) child ->
+                                    let d = Map.findWithDefault compareString 0 child dm - 1
+                                        dm2 = Map.insert compareString child d dm
+                                     in if d == 0
+                                          then seq dm2 (dm2, child : rq)
+                                          else seq dm2 (dm2, rq)
+                                )
+                                (remDeps, ready)
+                                children
+                            taskRow = taskJsonStats identity "succeeded" 0 pid startedMs finishedMs cpuUs peakRss aggRss
+                            nextActive = Map.delete compareString identity activeJobs
+                            nextMaxPar = S.min jobsLimit (S.max maxPar (S.max 1 (Map.size activeJobs)))
+                         in ioReturn
+                              ( ConcState
+                                  nextRemDeps
+                                  newlyReady
+                                  nextActive
+                                  (qPushList woken resumable)
+                                  deferred
+                                  nextLocks
+                                  extWaiters
+                                  inFlight
+                                  (Map.insert compareString identity verifiedRes doneRes)
+                                  (Map.insert compareString identity verifiedRep doneRep)
+                                  (Map.insert compareString identity taskRow tasks)
+                                  (Map.insert compareString identity finishedMs finMs)
+                                  nextMaxPar
+                                  lastSample
+                                  peakRssScope
+                                  firstFail
+                                  (S.max lastEnd finishedMs)
+                                  cleanFail
+                                  scopeCancelled
+                              )
+          B.StepIO action -> do
+            outcome <- O.catchAnyFatal action
+            case outcome of
+              Right nextStep ->
+                case forceConcState st of
+                  () -> stepJobUntilYield env job nextStep st
+              Left caught -> do
+                let failCode = if lastExit /= 0 then lastExit else 1
+                recordFailedActiveJob env job failCode (errorMessageText caught) st
+          B.StepLock lockPath cacheDest next ->
+            case Map.lookup compareString lockPath localLocks of
+              Just (ownerId, ownerFd, waitersQ) ->
+                -- Coalesce local waiters by canonical lock key; activeJobs
+                -- retains the waiter independently so failure never drops it.
+                let nextLocks =
+                      Map.insert
+                        compareString
+                        lockPath
+                        (ownerId, ownerFd, qPush (WaitLocalLock identity lockPath cacheDest next) waitersQ)
+                        localLocks
+                 in ioReturn
+                      ( ConcState
+                          remDeps
+                          ready
+                          activeJobs
+                          resumable
+                          deferred
+                          nextLocks
+                          extWaiters
+                          inFlight
+                          doneRes
+                          doneRep
+                          tasks
+                          finMs
+                          maxPar
+                          lastSample
+                          peakRssScope
+                          firstFail
+                          lastEnd
+                          cleanFail
+                          scopeCancelled
+                      )
+              Nothing -> do
+                locked <- O.catchAnyFatal (tryAcquireLockNonBlocking lockPath)
+                case locked of
+                  Left caught -> recordFailedActiveJob env job 126 (errorMessageText caught) st
+                  Right (Left _) ->
+                    -- External process holds the lock; back off without blocking
+                    -- reaping of active subprocesses.
+                    let waiter = WaitExtLock identity lockPath cacheDest next (nowMs + 5) 5
+                     in ioReturn
+                          ( ConcState
+                              remDeps
+                              ready
+                              activeJobs
+                              resumable
+                              deferred
+                              localLocks
+                              (waiter : extWaiters)
+                              inFlight
+                              doneRes
+                              doneRep
+                              tasks
+                              finMs
+                              maxPar
+                              lastSample
+                              peakRssScope
+                              firstFail
+                              lastEnd
+                              cleanFail
+                              scopeCancelled
+                          )
+                  Right (Right fd) -> do
+                    let nextLocks = Map.insert compareString lockPath (identity, fd, qEmpty) localLocks
+                        updatedJob = ActiveJob identity w startedMs deadlineMs ((lockPath, fd) : held) dirs pid cpuUs peakRss aggRss lastExit
+                        nextActive = Map.insert compareString identity updatedJob activeJobs
+                        nextSt =
+                          ConcState
+                            remDeps
+                            ready
+                            nextActive
+                            resumable
+                            deferred
+                            nextLocks
+                            extWaiters
+                            inFlight
+                            doneRes
+                            doneRep
+                            tasks
+                            finMs
+                            maxPar
+                            lastSample
+                            peakRssScope
+                            firstFail
+                            lastEnd
+                            cleanFail
+                            scopeCancelled
+                    -- P0-2: Evict cached proofs for cacheDest on EVERY OS lock
+                    -- acquisition (first-try AND retry) so external updates
+                    -- between unlocks never match stale cache entries.
+                    evictOutcome <-
+                      O.catchAnyFatal
+                        (if eqString cacheDest "" then ioReturn () else B.evictCachePrefix w cacheDest)
+                    case evictOutcome of
+                      Left caught -> recordFailedActiveJob env updatedJob 126 (errorMessageText caught) nextSt
+                      Right () -> do
+                        outcome <- O.catchAnyFatal next
+                        case outcome of
+                          Right nextStep ->
+                            case forceConcState nextSt of
+                              () -> stepJobUntilYield env updatedJob nextStep nextSt
+                          Left caught -> do
+                            let failCode = if lastExit /= 0 then lastExit else 1
+                            recordFailedActiveJob env updatedJob failCode (errorMessageText caught) nextSt
+          B.StepUnlock lockPath next ->
+            case B.popLockEntry lockPath held of
+              Nothing ->
+                recordFailedActiveJob env job 126 ("mlfpkg: unbalanced cache lock release: " ++ (lockPath ++ "\n")) st
+              Just (fd, restHeld) -> do
+                rel <- O.catchAnyFatal (releaseFileLock fd)
+                case rel of
+                  Left caught ->
+                    let updatedJob = ActiveJob identity w startedMs deadlineMs restHeld dirs pid cpuUs peakRss aggRss 126
+                     in recordFailedActiveJob
+                          env
+                          updatedJob
+                          126
+                          (errorMessageText caught)
+                          ( ConcState
+                              remDeps
+                              ready
+                              (Map.insert compareString identity updatedJob activeJobs)
+                              resumable
+                              deferred
+                              (Map.delete compareString lockPath localLocks)
+                              extWaiters
+                              inFlight
+                              doneRes
+                              doneRep
+                              tasks
+                              finMs
+                              maxPar
+                              lastSample
+                              peakRssScope
+                              firstFail
+                              lastEnd
+                              True
+                              scopeCancelled
+                          )
+                  Right () -> do
+                    let (nextLocks, woken) =
+                          case Map.lookup compareString lockPath localLocks of
+                            Nothing -> (localLocks, [])
+                            Just (_, _, waitersQ) ->
+                              ( Map.delete compareString lockPath localLocks,
+                                mapStrict (\(WaitLocalLock wId wLock wDest wCont) -> (wId, B.StepLock wLock wDest wCont)) (qToList waitersQ)
+                              )
+                        updatedJob = ActiveJob identity w startedMs deadlineMs restHeld dirs pid cpuUs peakRss aggRss lastExit
+                        nextActive = Map.insert compareString identity updatedJob activeJobs
+                        nextSt =
+                          ConcState
+                            remDeps
+                            ready
+                            nextActive
+                            (qPushList woken resumable)
+                            deferred
+                            nextLocks
+                            extWaiters
+                            inFlight
+                            doneRes
+                            doneRep
+                            tasks
+                            finMs
+                            maxPar
+                            lastSample
+                            peakRssScope
+                            firstFail
+                            lastEnd
+                            cleanFail
+                            scopeCancelled
+                    outcome <- O.catchAnyFatal next
+                    case outcome of
+                      Right nextStep ->
+                        case forceConcState nextSt of
+                          () -> stepJobUntilYield env updatedJob nextStep nextSt
+                      Left caught -> do
+                        let failCode = if lastExit /= 0 then lastExit else 1
+                        recordFailedActiveJob env updatedJob failCode (errorMessageText caught) nextSt
+          B.StepCommand (B.CommandSpec cwd argv input output errors) onDone -> do
+            -- Drain any completion observed immediately prior to submission, and
+            -- submit via atomic submit-if-clean so an intervening failure/timeout
+            -- refuses admission without launching the new command.
+            prePoll <- pollStats scopeId
+            case prePoll of
+              Right (Just (handle, stats)) -> do
+                afterEvent <- applyCompletedCommand env handle stats st
+                let ConcState rd rq aj rs df ll ew inf dr dp ts fm mp ls pr ff le cf sc = afterEvent
+                ioReturn (ConcState rd rq aj (qPush (identity, step) rs) df ll ew inf dr dp ts fm mp ls pr ff le cf sc)
+              Left (code, msg) ->
+                recordFailedActiveJob env job 126 ("mlfpkg: supervisor poll failed (" ++ (showInt code ++ ("): " ++ (msg ++ "\n")))) st
+              Right Nothing -> do
+                let effDeadlineMs = S.min deadlineMs totalDeadlineMs
+                submitted <- O.catchAnyFatal (submitSupervisedUntil scopeId cwd argv input output errors effDeadlineMs)
+                case submitted of
+                  Left caught ->
+                    recordFailedActiveJob env job 126 (errorMessageText caught) st
+                  Right (Left (10, _)) ->
+                    -- P1-3: Absolute monotonic deadline elapsed before or during
+                    -- argument/FFI packaging or spec copy; supervisor refused launch.
+                    recordFailedActiveJob env job 124 "mlfpkg: build action deadline exceeded (124)\n" st
+                  Right (Left (8, _)) ->
+                    -- Atomic submit-if-clean-until saw an unread event or stopping
+                    -- child during its pump and refused to launch; requeue
+                    -- and let concurrentLoop drain events before deciding.
+                    ioReturn
+                      ( ConcState
+                          remDeps
+                          ready
+                          activeJobs
+                          (qPush (identity, step) resumable)
+                          deferred
+                          localLocks
+                          extWaiters
+                          inFlight
+                          doneRes
+                          doneRep
+                          tasks
+                          finMs
+                          maxPar
+                          lastSample
+                          peakRssScope
+                          firstFail
+                          lastEnd
+                          cleanFail
+                          scopeCancelled
+                      )
+                  Right (Left (6, _)) ->
+                    -- 16 MiB spec budget temporarily full; defer until an in-flight
+                    -- command finishes and frees spec memory.
+                    if Map.size inFlight > 0
+                      then
+                        ioReturn
+                          ( ConcState
+                              remDeps
+                              ready
+                              activeJobs
+                              resumable
+                              (qPush (identity, step) deferred)
+                              localLocks
+                              extWaiters
+                              inFlight
+                              doneRes
+                              doneRep
+                              tasks
+                              finMs
+                              maxPar
+                              lastSample
+                              peakRssScope
+                              firstFail
+                              lastEnd
+                              cleanFail
+                              scopeCancelled
+                          )
+                      else
+                        recordFailedActiveJob env job 126 "mlfpkg: process specification exceeds supervisor memory budget\n" st
+                  Right (Left (code, msg)) ->
+                    recordFailedActiveJob
+                      env
+                      job
+                      126
+                      ("mlfpkg: process submission failed (" ++ (showInt code ++ ("): " ++ (msg ++ "\n"))))
+                      st
+                  Right (Right handle) -> do
+                    nowSample <- supervisorClockMs
+                    let nextInFlight = Map.insert compareString (procHandleKey handle) (RunningCmd identity handle onDone) inFlight
+                        nextMaxPar = S.min jobsLimit (S.max maxPar (Map.size activeJobs))
+                    (nextSampleClock, nextPeakScope) <-
+                      if nowSample - lastSample >= 50
+                        then do
+                          sampled <- sampleScopeMemory scopeId
+                          case sampled of
+                            Right (_, peak) -> ioReturn (nowSample, S.max peakRssScope peak)
+                            Left _ -> ioReturn (nowSample, peakRssScope)
+                        else ioReturn (lastSample, peakRssScope)
+                    ioReturn
+                      ( ConcState
+                          remDeps
+                          ready
+                          activeJobs
+                          resumable
+                          deferred
+                          localLocks
+                          extWaiters
+                          nextInFlight
+                          doneRes
+                          doneRep
+                          tasks
+                          finMs
+                          nextMaxPar
+                          nextSampleClock
+                          nextPeakScope
+                          firstFail
+                          lastEnd
+                          cleanFail
+                          scopeCancelled
+                      )
+
+retryExternalLocks ::
+  ConcEnv ->
+  Int ->
+  [WaitExtLock] ->
+  [WaitExtLock] ->
+  ConcState ->
+  IO ConcState
+retryExternalLocks env@(ConcEnv _ _ _ _ _ _ _ totalDeadlineMs _) nowMs pending kept st =
+  case pending of
+    [] ->
+      let ConcState rd rq aj rs df ll _ inf dr dp ts fm mp ls pr ff le cf sc = st
+       in ioReturn (ConcState rd rq aj rs df ll (S.reverse kept) inf dr dp ts fm mp ls pr ff le cf sc)
+    waiter@(WaitExtLock identity lockPath cacheDest cont nextTry backoff) : rest ->
+      let ConcState rd rq aj rs df ll _ inf dr dp ts fm mp ls pr ff le cf sc = st
+       in case Map.lookup compareString identity aj of
+            Nothing -> retryExternalLocks env nowMs rest kept st
+            Just job@(ActiveJob _ w startedMs deadlineMs held dirs pid cpuUs peakRss aggRss lastExit) ->
+              if (nowMs >= deadlineMs) || (nowMs >= totalDeadlineMs)
+                then do
+                  failedSt <-
+                    recordFailedActiveJob
+                      env
+                      job
+                      124
+                      "mlfpkg: build action timed out waiting for cache lock (124)\n"
+                      st
+                  let ConcState rd2 rq2 aj2 rs2 df2 ll2 _ inf2 dr2 dp2 ts2 fm2 mp2 ls2 pr2 ff2 le2 cf2 sc2 = failedSt
+                  ioReturn (ConcState rd2 rq2 aj2 rs2 df2 ll2 (S.append (S.reverse kept) rest) inf2 dr2 dp2 ts2 fm2 mp2 ls2 pr2 ff2 le2 cf2 sc2)
+                else
+                  if nowMs < nextTry
+                    then retryExternalLocks env nowMs rest (waiter : kept) st
+                    else case Map.lookup compareString lockPath ll of
+                      Just (ownerId, ownerFd, lWaitersQ) ->
+                        let nextLocks =
+                              Map.insert
+                                compareString
+                                lockPath
+                                (ownerId, ownerFd, qPush (WaitLocalLock identity lockPath cacheDest cont) lWaitersQ)
+                                ll
+                         in retryExternalLocks
+                              env
+                              nowMs
+                              rest
+                              kept
+                              (ConcState rd rq aj rs df nextLocks [] inf dr dp ts fm mp ls pr ff le cf sc)
+                      Nothing -> do
+                        locked <- O.catchAnyFatal (tryAcquireLockNonBlocking lockPath)
+                        case locked of
+                          Left caught -> do
+                            failedSt <- recordFailedActiveJob env job 126 (errorMessageText caught) st
+                            let ConcState rd2 rq2 aj2 rs2 df2 ll2 _ inf2 dr2 dp2 ts2 fm2 mp2 ls2 pr2 ff2 le2 cf2 sc2 = failedSt
+                            ioReturn (ConcState rd2 rq2 aj2 rs2 df2 ll2 (S.append (S.reverse kept) rest) inf2 dr2 dp2 ts2 fm2 mp2 ls2 pr2 ff2 le2 cf2 sc2)
+                          Right (Left _) ->
+                            let nextBackoff = S.min 50 (backoff * 2)
+                                updated = WaitExtLock identity lockPath cacheDest cont (nowMs + nextBackoff) nextBackoff
+                             in retryExternalLocks env nowMs rest (updated : kept) st
+                          Right (Right fd) -> do
+                            let nextLocks = Map.insert compareString lockPath (identity, fd, qEmpty) ll
+                                updatedJob = ActiveJob identity w startedMs deadlineMs ((lockPath, fd) : held) dirs pid cpuUs peakRss aggRss lastExit
+                                nextActive = Map.insert compareString identity updatedJob aj
+                                stLocked = ConcState rd rq nextActive rs df nextLocks [] inf dr dp ts fm mp ls pr ff le cf sc
+                            -- External process released the lock and may have updated
+                            -- destination on disk; evict stale cache entries before re-checking.
+                            evictOutcome <-
+                              O.catchAnyFatal
+                                (if eqString cacheDest "" then ioReturn () else B.evictCachePrefix w cacheDest)
+                            case evictOutcome of
+                              Left caught -> do
+                                failedSt <- recordFailedActiveJob env updatedJob 126 (errorMessageText caught) stLocked
+                                let ConcState rd2 rq2 aj2 rs2 df2 ll2 _ inf2 dr2 dp2 ts2 fm2 mp2 ls2 pr2 ff2 le2 cf2 sc2 = failedSt
+                                ioReturn (ConcState rd2 rq2 aj2 rs2 df2 ll2 (S.append (S.reverse kept) rest) inf2 dr2 dp2 ts2 fm2 mp2 ls2 pr2 ff2 le2 cf2 sc2)
+                              Right () ->
+                                let nextSt = ConcState rd rq nextActive (qPush (identity, B.StepIO cont) rs) df nextLocks [] inf dr dp ts fm mp ls pr ff le cf sc
+                                 in retryExternalLocks env nowMs rest kept nextSt
+
+-- Sweep ALL non-in-flight started jobs (local lock waiters, external lock
+-- waiters, deferred, resumable) for action deadline expiry on every tick, even
+-- when all execution slots are occupied.
+findExpiredNonRunning :: Int -> Map String ActiveJob -> Map String RunningCmd -> Maybe ActiveJob
+findExpiredNonRunning nowMs activeJobs inFlight =
+  let runningIds =
+        S.foldlStrict
+          (\acc (_, RunningCmd jobIdVal _ _) -> Set.insert compareString jobIdVal acc)
+          Set.empty
+          (Map.toList inFlight)
+      scan xs =
+        case xs of
+          [] -> Nothing
+          (identity, job@(ActiveJob _ _ _ dMs _ _ _ _ _ _ _)) : rest ->
+            if S.not (Set.member compareString identity runningIds) && (nowMs >= dMs)
+              then Just job
+              else scan rest
+   in scan (Map.toList activeJobs)
+
+drainCancelledEvents :: ConcEnv -> ConcState -> IO ConcState
+drainCancelledEvents env@(ConcEnv _ directory _ scopeId _ t0 _ _ _) st@(ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled) = do
+  polled <- pollStats scopeId
+  case polled of
+    Right Nothing -> ioReturn st
+    Right (Just (handle, stats@(ProcStats kind code _ cleanup _ statsPid statsRss statsAggRss statsCpuUs))) ->
+      let key = procHandleKey handle
+       in case Map.lookup compareString key inFlight of
+            Nothing -> drainCancelledEvents env st
+            Just (RunningCmd identity _ onDone) ->
+              case Map.lookup compareString identity activeJobs of
+                Nothing ->
+                  let nextSt =
+                        ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters (Map.delete compareString key inFlight) doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd (cleanFail || cleanup /= 0) scopeCancelled
+                   in case forceConcState nextSt of
+                        () -> drainCancelledEvents env nextSt
+                Just job@(ActiveJob _ w startedMs _ _ _ pid cpuUs peakRss aggRss _) -> do
+                  e0 <- supervisorClockMs
+                  let finishedMs = S.max startedMs (e0 - t0)
+                      nextInFlight = Map.delete compareString key inFlight
+                      nextActive = Map.delete compareString identity activeJobs
+                      nextPid = if pid == 0 && statsPid > 0 then statsPid else pid
+                      nextCpu = cpuUs + statsCpuUs
+                      nextPeakRss = S.max peakRss statsRss
+                      nextAggRss = S.max aggRss statsAggRss
+                      effExit = effectiveStatsExit stats
+                      -- P1-1: Single authoritative terminal state mapping under
+                      -- cancellation: cancelled (kind==2) and interrupted 0-exit
+                      -- mid-action sub-commands become cancelled/125; genuine
+                      -- committed timeouts, launch errors, and non-zero exits
+                      -- retain failed with their real exit code and logs.
+                      realFailure =
+                        (kind == 3)
+                          || ( (kind == 1)
+                                 || ((kind == 0) && ((code /= 0) || (cleanup /= 0)))
+                             )
+                      taskState = if realFailure then "failed" else "cancelled"
+                      taskExit = if realFailure then effExit else 125
+                  nextDoneRep <-
+                    if realFailure
+                      then do
+                        logged <- O.catchAnyFatal (onDone (B.CommandOutcome effExit))
+                        let errMsg =
+                              case logged of
+                                Left caught -> errorMessageText caught
+                                Right _ ->
+                                  if kind == 3
+                                    then "mlfpkg: build action timed out (124)\n"
+                                    else "mlfpkg: build command failed (" ++ (showInt effExit ++ ")\n")
+                        repRes <- O.catchAnyFatal (B.flushAndReadReport w)
+                        _ <- O.catchAnyFatal (O.writeAtomic (jobDirectory directory identity ++ "/worker.stderr") errMsg)
+                        case repRes of
+                          Right rep -> ioReturn (Map.insert compareString identity rep doneRep)
+                          Left _ -> ioReturn doneRep
+                      else ioReturn doneRep
+                  (nextLocks, _, cleanErr) <- cleanupActiveJobResources job localLocks False
+                  let taskRow = taskJsonStats identity taskState taskExit nextPid startedMs finishedMs nextCpu nextPeakRss nextAggRss
+                      nextSt =
+                        ConcState
+                          remDeps
+                          ready
+                          nextActive
+                          resumable
+                          deferred
+                          nextLocks
+                          extWaiters
+                          nextInFlight
+                          doneRes
+                          nextDoneRep
+                          (Map.insert compareString identity taskRow tasks)
+                          finMs
+                          maxPar
+                          lastSample
+                          peakRssScope
+                          firstFail
+                          (S.max lastEnd finishedMs)
+                          (cleanFail || (cleanErr || cleanup /= 0))
+                          scopeCancelled
+                  case forceConcState nextSt of
+                    () -> drainCancelledEvents env nextSt
+    Left _ ->
+      ioReturn
+        ( ConcState
+            remDeps
+            ready
+            activeJobs
+            resumable
+            deferred
+            localLocks
+            extWaiters
+            inFlight
+            doneRes
+            doneRep
+            tasks
+            finMs
+            maxPar
+            lastSample
+            peakRssScope
+            firstFail
+            lastEnd
+            True
+            scopeCancelled
+        )
+
+cleanupJobsList ::
+  [ActiveJob] ->
+  Map String (String, Int, StrictQueue WaitLocalLock) ->
+  Bool ->
+  IO (Map String (String, Int, StrictQueue WaitLocalLock), Bool)
+cleanupJobsList pendingJobs localLocks hadErr =
+  case pendingJobs of
+    [] -> ioReturn (localLocks, hadErr)
+    job : rest -> do
+      (nextLocks, _, err) <- cleanupActiveJobResources job localLocks False
+      cleanupJobsList rest nextLocks (hadErr || err)
+
+releaseRemainingLocks :: [(String, (String, Int, StrictQueue WaitLocalLock))] -> Bool -> IO Bool
+releaseRemainingLocks entries hadErr =
+  case entries of
+    [] -> ioReturn hadErr
+    (_, (_, fd, _)) : rest -> do
+      rel <- O.catchAnyFatal (releaseFileLock fd)
+      let err = hadErr || case rel of Left _ -> True; Right () -> False
+      releaseRemainingLocks rest err
+
+shutdownOnFailure :: ConcEnv -> [J.Json] -> ConcState -> IO ConcState
+shutdownOnFailure env@(ConcEnv _ _ _ scopeId _ t0 _ _ (GraphPlan _ _ depOf _ _ _)) jobs st = do
+  let ConcState _ _ _ _ _ _ _ inFlight0 _ _ _ _ _ _ _ _ _ _ scopeCancelled0 = st
+  (nextCancelled, cancelErr) <- cancelScopeIfNeeded scopeId scopeCancelled0 inFlight0
+  let stCanc =
+        let ConcState a b aj c c2 d e f g h i j k l m n o p _ = st
+         in ConcState a b aj c c2 d e f g h i j k l m n o (p || cancelErr) nextCancelled
+  st1 <- drainCancelledEvents env stCanc
+  nowMs <- supervisorClockMs
+  -- P1-3: activeJobs is authoritative across ALL started jobs (including local
+  -- lock waiters whose holder already failed and removed its lock entry).
+  let ConcState remDeps ready activeJobs1 _ _ localLocks _ _ doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail sc1 = st1
+      remainingActive = mapStrict S.snd (Map.toList activeJobs1)
+      (tasksWithCancelled, endAfterCancel) =
+        S.foldlStrict
+          ( \(tMap, endAcc) (ActiveJob identity _ startedMs _ _ _ pid cpuUs peakRss aggRss _) ->
+              if Map.member compareString identity tMap
+                then (tMap, endAcc)
+                else
+                  let fin = S.max startedMs (nowMs - t0)
+                      row = taskJsonStats identity "cancelled" 125 pid startedMs fin cpuUs peakRss aggRss
+                   in (Map.insert compareString identity row tMap, S.max endAcc fin)
+          )
+          (tasks, lastEnd)
+          remainingActive
+  (leftoverLocks, cleanErr1) <- cleanupJobsList remainingActive localLocks cleanFail
+  cleanErr2 <- releaseRemainingLocks (Map.toList leftoverLocks) cleanErr1
+  let finalTasks = propagateBlockedGraph jobs depOf tasksWithCancelled
+      finalFail = if firstFail /= 0 then firstFail else if cleanErr2 then 126 else 1
+  ioReturn
+    ( ConcState
+        remDeps
+        ready
+        Map.empty
+        qEmpty
+        qEmpty
+        Map.empty
+        []
+        Map.empty
+        doneRes
+        doneRep
+        finalTasks
+        finMs
+        maxPar
+        lastSample
+        peakRssScope
+        finalFail
+        endAfterCancel
+        cleanErr2
+        sc1
+    )
+
+computeWaitMs :: Int -> Int -> Int -> Map String ActiveJob -> Map String RunningCmd -> [WaitExtLock] -> Int
+computeWaitMs nowMs totalDeadlineMs lastSample activeJobs inFlight extWaiters =
+  let base = S.min 50 (S.max 1 (totalDeadlineMs - nowMs))
+      withSample =
+        if Map.size inFlight > 0
+          then S.min base (S.max 1 (50 - (nowMs - lastSample)))
+          else base
+      withActive =
+        S.foldlStrict
+          ( \acc (_, ActiveJob _ _ _ dMs _ _ _ _ _ _ _) ->
+              S.min acc (S.max 1 (dMs - nowMs))
+          )
+          withSample
+          (Map.toList activeJobs)
+   in S.foldlStrict
+        ( \acc (WaitExtLock _ _ _ _ nextTry _) ->
+            S.min acc (S.max 1 (nextTry - nowMs))
+        )
+        withActive
+        extWaiters
+
+concurrentLoop :: ConcEnv -> [J.Json] -> ConcState -> IO ConcState
+concurrentLoop env@(ConcEnv b directory _ scopeId jobsLimit t0 actionTimeoutMs totalDeadlineMs (GraphPlan jobById planIndex _ _ priorities _)) jobs state0 = do
+  stDrained <- drainCompletedEvents env state0
+  let ConcState remDeps ready activeJobs resumable deferred localLocks extWaiters inFlight doneRes doneRep tasks finMs maxPar lastSample peakRssScope firstFail lastEnd cleanFail scopeCancelled = stDrained
+  if firstFail /= 0
+    then shutdownOnFailure env jobs stDrained
+    else
+      if Map.size tasks == S.length jobs
+        then ioReturn stDrained
+        else do
+          nowMs <- supervisorClockMs
+          if nowMs >= totalDeadlineMs
+            then
+              shutdownOnFailure
+                env
+                jobs
+                ( ConcState
+                    remDeps
+                    ready
+                    activeJobs
+                    resumable
+                    deferred
+                    localLocks
+                    extWaiters
+                    inFlight
+                    doneRes
+                    doneRep
+                    tasks
+                    finMs
+                    maxPar
+                    lastSample
+                    peakRssScope
+                    124
+                    lastEnd
+                    cleanFail
+                    scopeCancelled
+                )
+            else do
+              -- P2-2: Keep 50 ms periodic simultaneous RSS sampling active
+              -- during hot-hit bursts whenever at least one child is in flight.
+              (lsSampled, prSampled) <-
+                if (Map.size inFlight > 0) && (nowMs - lastSample >= 50)
+                  then do
+                    sampled <- sampleScopeMemory scopeId
+                    case sampled of
+                      Right (_, peak) -> ioReturn (nowMs, S.max peakRssScope peak)
+                      Left _ -> ioReturn (nowMs, peakRssScope)
+                  else ioReturn (lastSample, peakRssScope)
+              let stSampled =
+                    ConcState
+                      remDeps
+                      ready
+                      activeJobs
+                      resumable
+                      deferred
+                      localLocks
+                      extWaiters
+                      inFlight
+                      doneRes
+                      doneRep
+                      tasks
+                      finMs
+                      maxPar
+                      lsSampled
+                      prSampled
+                      firstFail
+                      lastEnd
+                      cleanFail
+                      scopeCancelled
+              -- P1-2: Check deadlines across ALL started non-running actions
+              -- (local/external lock waiters, deferred, resumable) on every tick.
+              case findExpiredNonRunning nowMs activeJobs inFlight of
+                Just expiredJob -> do
+                  stExpired <-
+                    recordFailedActiveJob
+                      env
+                      expiredJob
+                      124
+                      "mlfpkg: build action deadline exceeded (124)\n"
+                      stSampled
+                  shutdownOnFailure env jobs stExpired
+                Nothing -> do
+                  stAfterExt <-
+                    if S.not (S.null extWaiters)
+                      then retryExternalLocks env nowMs extWaiters [] stSampled
+                      else ioReturn stSampled
+                  let ConcState rd1 rq1 aj1 rs1 df1 ll1 ew1 inf1 dr1 dp1 ts1 fm1 mp1 ls1 pr1 ff1 le1 cf1 sc1 = stAfterExt
+                  if ff1 /= 0
+                    then shutdownOnFailure env jobs stAfterExt
+                    else case qPop rs1 of
+                      Just ((jobIdVal, nextStep), restRes) ->
+                        let stPopped = ConcState rd1 rq1 aj1 restRes df1 ll1 ew1 inf1 dr1 dp1 ts1 fm1 mp1 ls1 pr1 ff1 le1 cf1 sc1
+                         in case Map.lookup compareString jobIdVal aj1 of
+                              Nothing ->
+                                case forceConcState stPopped of
+                                  () -> concurrentLoop env jobs stPopped
+                              Just job -> do
+                                nextSt <- stepJobUntilYield env job nextStep stPopped
+                                case forceConcState nextSt of
+                                  () -> concurrentLoop env jobs nextSt
+                      Nothing ->
+                        -- P1-2: Cap total concurrent started actions across ALL
+                        -- states (running + waiting + deferred) at jobsLimit.
+                        if (Map.size aj1 < jobsLimit) && (qNull df1 && S.not (S.null rq1))
+                          then case pickBestReady priorities planIndex rq1 of
+                            Nothing ->
+                              case forceConcState stAfterExt of
+                                () -> concurrentLoop env jobs stAfterExt
+                            Just (identity, restReady) -> do
+                              let selected = Map.get compareString identity jobById
+                                  private = jobDirectory directory identity
+                              s0 <- supervisorClockMs
+                              let deps = J.getStrings "dependencies" selected
+                                  maxDepFin =
+                                    S.foldlStrict
+                                      (\acc d -> S.max acc (Map.findWithDefault compareString 0 d fm1))
+                                      0
+                                      deps
+                                  startedMs = S.max maxDepFin (s0 - t0)
+                                  deadlineMs = s0 + actionTimeoutMs
+                              w <- B.isolateWithCache b private
+                              let dependency key =
+                                    case Map.lookup compareString key dr1 of
+                                      Just prev -> checkedArtifactWith w key prev
+                                      Nothing -> O.fatal ("missing target prerequisite: " ++ key)
+                                  activeJob = ActiveJob identity w startedMs deadlineMs [] [] 0 0 0 0 0
+                                  nextActive = Map.insert compareString identity activeJob aj1
+                                  nextMaxPar = S.min jobsLimit (S.max mp1 (Map.size nextActive))
+                                  initialStep = executeActionStep w dependency selected
+                              nextSt <-
+                                stepJobUntilYield
+                                  env
+                                  activeJob
+                                  initialStep
+                                  (ConcState rd1 restReady nextActive rs1 df1 ll1 ew1 inf1 dr1 dp1 ts1 fm1 nextMaxPar ls1 pr1 ff1 le1 cf1 sc1)
+                              case forceConcState nextSt of
+                                () -> concurrentLoop env jobs nextSt
+                          else do
+                            let waitMs = computeWaitMs nowMs totalDeadlineMs ls1 aj1 inf1 ew1
+                            if Map.size inf1 > 0
+                              then do
+                                waited <- waitStats scopeId waitMs
+                                case waited of
+                                  Right (Just (handle, stats)) -> do
+                                    afterEvent <- applyCompletedCommand env handle stats stAfterExt
+                                    case forceConcState afterEvent of
+                                      () -> concurrentLoop env jobs afterEvent
+                                  Right Nothing ->
+                                    case forceConcState stAfterExt of
+                                      () -> concurrentLoop env jobs stAfterExt
+                                  Left (code, msg) -> do
+                                    putErr ("mlfpkg: process supervisor wait error (" ++ (showInt code ++ ("): " ++ (msg ++ "\n"))))
+                                    shutdownOnFailure
+                                      env
+                                      jobs
+                                      (ConcState rd1 rq1 aj1 rs1 df1 ll1 ew1 inf1 dr1 dp1 ts1 fm1 mp1 ls1 pr1 126 le1 True sc1)
+                              else
+                                if S.not (S.null ew1)
+                                  then do
+                                    _ <- supervisorCall ["pause", showInt (S.min 50 (S.max 1 waitMs))]
+                                    case forceConcState stAfterExt of
+                                      () -> concurrentLoop env jobs stAfterExt
+                                  else
+                                    shutdownOnFailure
+                                      env
+                                      jobs
+                                      (ConcState rd1 rq1 aj1 rs1 df1 ll1 ew1 inf1 dr1 dp1 ts1 fm1 mp1 ls1 pr1 126 le1 True sc1)
+
+executeConcurrentInProcess ::
+  B.Builder ->
+  J.Json ->
+  String ->
+  String ->
+  String ->
+  String ->
+  String ->
+  Int ->
+  Int ->
+  GraphPlan ->
+  [J.Json] ->
+  [J.Json] ->
+  IO [(String, String)]
+executeConcurrentInProcess b schedRow directory invocation planPath digest resultFile jobsLimit timeoutSec plan@(GraphPlan _ _ _ initInDeg _ requiredRetained) jobs requests = do
+  let helper = J.get "helper" schedRow
+  created <- supervisorCall ["create", showInt jobsLimit, "0", showInt requiredRetained]
+  scopeId <-
+    case created of
+      Right [sid] -> ioReturn sid
+      Left (code, msg) -> O.fatal ("failed to create process supervisor scope (" ++ (showInt code ++ ("): " ++ msg)))
+      Right _ -> O.fatal "invalid process supervisor scope creation response"
+  t0 <- supervisorClockMs
+  let actionTimeoutMs = timeoutSec * 1000
+      totalTimeoutSec = S.min 4294967 ((timeoutSec * S.max 1 (S.length jobs)) + 60)
+      totalDeadlineMs = t0 + (totalTimeoutSec * 1000)
+      env = ConcEnv b directory invocation scopeId jobsLimit t0 actionTimeoutMs totalDeadlineMs plan
+      initialReady =
+        mapStrict
+          jobId
+          (filterStrict (\row -> Map.findWithDefault compareString 0 (jobId row) initInDeg == 0) jobs)
+      initialState =
+        ConcState
+          initInDeg
+          initialReady
+          Map.empty
+          qEmpty
+          qEmpty
+          Map.empty
+          []
+          Map.empty
+          Map.empty
+          Map.empty
+          Map.empty
+          Map.empty
+          0
+          (t0 - 1000)
+          0
+          0
+          0
+          False
+          False
+  loopOutcome <- O.catchAnyFatal (concurrentLoop env jobs initialState)
+  finalState <-
+    case loopOutcome of
+      Right st -> ioReturn st
+      Left caught -> do
+        _ <- cancelSupervisorScope scopeId 125
+        _ <- closeSupervisorScope scopeId True
+        case caught of
+          O.FatalError message -> O.fatal message
+          O.RawIOError err -> ioError err
+  let ConcState _ _ _ _ _ _ _ _ doneResults doneReports finalTasks _ maxPar _ peakRssScope firstFail lastEnd cleanFail _ = finalState
+  finalPeakRes <- scopeMemoryPeak scopeId
+  let finalPeakRss =
+        case finalPeakRes of
+          Right peak -> S.max peakRssScope peak
+          Left _ -> peakRssScope
+  closeRes <- closeSupervisorScope scopeId (firstFail /= 0 || cleanFail)
+  let closeFailed = case closeRes of Right () -> False; Left _ -> True
+      anyCleanupFail = cleanFail || closeFailed
+      exitCode =
+        if firstFail /= 0
+          then firstFail
+          else if anyCleanupFail then 126 else 0
+      failed = exitCode /= 0
+  tEnd <- supervisorClockMs
+  let totalWall = S.max lastEnd (tEnd - t0)
+      effectiveMaxPar =
+        if S.null jobs
+          then 0
+          else S.min jobsLimit (S.max 1 maxPar)
+      orderedTasks =
+        mapStrict
+          ( \row ->
+              let identity = jobId row
+               in Map.findWithDefault compareString (taskJson identity "cancelled" 125 0 0) identity finalTasks
+          )
+          jobs
+      outcome =
+        B.info
+          [ ("protocol_version", J.num 1),
+            ("invocation_id", J.str invocation),
+            ("plan_digest", J.str digest),
+            ("complete", J.Boolean True),
+            ("exit_code", J.num exitCode),
+            ("jobs", J.num jobsLimit),
+            ("maximum_parallel_jobs", J.num effectiveMaxPar),
+            ("wall_seconds", secondsJson totalWall),
+            ("aggregate_peak_rss_bytes", J.num finalPeakRss),
+            ("memory_sample_interval_seconds", J.Number "0.05"),
+            ("tasks", J.Array orderedTasks)
+          ]
+  J.write resultFile outcome
+  B.record b "scheduler_results" outcome
+  if failed
+    then do
+      mapM_Strict
+        ( \row ->
+            case Map.lookup compareString (jobId row) doneReports of
+              Just report -> mergeReportWith False b (jobId row) report
+              Nothing -> ioReturn ()
+        )
+        jobs
+      failures <-
+        mapMStrict
+          ( \row ->
+              if eqString (J.getText "state" "" row) "failed"
+                then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
+                else ioReturn ""
+          )
+          orderedTasks
+      let cleanupNote = if anyCleanupFail then "process supervisor cleanup failed\n" else ""
+      O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ (cleanupNote ++ S.concatStrings failures))))
+    else do
+      actualHelper <- fileDigest (J.getText "path" "" helper)
+      O.require
+        (eqString actualHelper (J.getText "sha256" "" helper))
+        "build runner changed during invocation"
+      O.require
+        ( (S.length orderedTasks == S.length jobs)
+            && J.equal (J.stringArray (mapStrict jobId orderedTasks)) (J.stringArray (mapStrict jobId jobs))
+            && allStrict
+              ( \row ->
+                  eqString (J.getText "state" "" row) "succeeded"
+                    && J.equal (J.get "exit_code" row) (J.num 0)
+              )
+              orderedTasks
+        )
+        "incomplete or invalid concurrent scheduler result"
+      mapM_Strict
+        ( \row -> do
+            let identity = jobId row
+                diskReportPath = jobDirectory directory identity ++ "/build-report.json"
+            memRes <-
+              case Map.lookup compareString identity doneResults of
+                Just value -> ioReturn value
+                Nothing -> O.fatal ("invalid worker result: " ++ identity)
+            memRep <-
+              case Map.lookup compareString identity doneReports of
+                Just value -> ioReturn value
+                Nothing -> O.fatal ("missing worker report: " ++ identity)
+            (diskRes, embeddedRep) <- readVerifiedJobReceipt directory invocation identity
+            diskPresent <- fileExists diskReportPath
+            O.require diskPresent ("missing worker build-report: " ++ identity)
+            diskRep <- J.read diskReportPath
+            O.require
+              (J.equal memRes diskRes && (J.equal memRep embeddedRep && J.equal diskRep embeddedRep))
+              ("worker build-report mismatch: " ++ identity)
+            _ <- checkedArtifactWith b identity diskRes
+            mergeReportWith False b identity embeddedRep
+        )
+        jobs
+      recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs
+      mapMStrict
+        ( \selected -> do
+            let name = J.getText "name" "" selected
+                assemblyId = ("assemble-" ++ requestKey selected)
+            artifact <- artifactOfWith b directory invocation assemblyId
+            if J.getBool "publish" False selected
+              then B.queuePublicationFor b name assemblyId artifact
+              else ioReturn ()
+            ioReturn (requestKey selected, artifact)
+        )
+        requests
 
 propagateBlocked :: [J.Json] -> Set String -> Map String J.Json -> Map String J.Json
 propagateBlocked jobs blockedSet taskStates =
@@ -854,11 +3042,13 @@ executeInProcess ::
   String ->
   String ->
   String ->
+  String ->
   [J.Json] ->
   [J.Json] ->
   IO [(String, String)]
-executeInProcess b helper directory invocation digest resultFile jobs requests =
+executeInProcess b schedRow directory invocation planPath digest resultFile jobs requests =
   do
+    let helper = J.get "helper" schedRow
     t0 <- Host.phaseClock
     InProcessState doneResults doneReports finalTasks _ lastEnd failed <-
       runInProcessLoop
@@ -912,6 +3102,7 @@ executeInProcess b helper directory invocation digest resultFile jobs requests =
                   Nothing -> O.fatal ("invalid worker result: " ++ identity)
           )
           jobs
+        recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs
         S.mapM
           ( \selected ->
               do
@@ -922,7 +3113,7 @@ executeInProcess b helper directory invocation digest resultFile jobs requests =
                     Just res -> checkedArtifactWith b assemblyId res
                     Nothing -> artifactOfWith b directory invocation assemblyId
                 if J.getBool "publish" False selected
-                  then B.queuePublication b name artifact
+                  then B.queuePublicationFor b name assemblyId artifact
                   else ioReturn ()
                 ioReturn (requestKey selected, artifact)
           )
@@ -1019,11 +3210,13 @@ executeFusedInCompiler ::
   String ->
   String ->
   String ->
+  String ->
   [J.Json] ->
   [J.Json] ->
   IO [(String, String)]
-executeFusedInCompiler b helper directory contextPath invocation digest resultFile timeout jobs requests = do
-  let reportFile = directory ++ "/dag-reports.json"
+executeFusedInCompiler b schedRow directory contextPath invocation planPath digest resultFile timeout jobs requests = do
+  let helper = J.get "helper" schedRow
+      reportFile = directory ++ "/dag-reports.json"
       perJob = S.max 1 (S.min 2147483647 (readInt timeout))
       totalTimeout = S.min 2147483647 ((perJob * S.max 1 (S.length jobs)) + 60)
   code <-
@@ -1106,12 +3299,14 @@ executeFusedInCompiler b helper directory contextPath invocation digest resultFi
             mergeReport b identity rep
         )
         jobs
+      recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs
       S.mapM
         ( \selected -> do
             let name = J.getText "name" "" selected
-            artifact <- artifactOfWith b directory invocation ("assemble-" ++ requestKey selected)
+                assemblyId = ("assemble-" ++ requestKey selected)
+            artifact <- artifactOfWith b directory invocation assemblyId
             if J.getBool "publish" False selected
-              then B.queuePublication b name artifact
+              then B.queuePublicationFor b name assemblyId artifact
               else ioReturn ()
             ioReturn (requestKey selected, artifact)
         )
@@ -1129,6 +3324,9 @@ execute b buildExecutables libraryOnly requests =
             let timeout = J.getText "timeout" "1800" (B.config b)
             O.require (positive limit) "--jobs must be a positive integer"
             O.require (positive timeout) "--timeout must be a positive integer"
+            -- Capture whether the caller explicitly supplied MLF_BUILD_RUNNER
+            -- BEFORE setEnv overwrites it with the resolved helper path.
+            explicitRunnerEnv <- O.envDefault "MLF_BUILD_RUNNER" ""
             helper <- runner b
             setEnv "MLF_BUILD_RUNNER" (J.getText "path" "" helper)
             let strategy = hasStrategy (B.config b)
@@ -1222,99 +3420,179 @@ execute b buildExecutables libraryOnly requests =
                     )
             let planPath = (directory ++ "/plan.bin")
             let resultFile = (directory ++ "/runner-result.json")
+            O.require
+              (utf8ByteLength transport <= 268435456)
+              "build plan exceeds 256 MiB raw plan limit"
             writeFile planPath transport
             digest <- fileDigest planPath
-            B.record
-              b
-              "scheduler"
-              ( J.set
-                  "invocation_id"
-                  (J.str invocation)
-                  ( B.info
-                      [("helper", helper), ("plan", J.str planPath), ("plan_digest", J.str digest), ("jobs", J.Array jobs)]
-                  )
-              )
+            let recordScheduler executionMode =
+                  let entry =
+                        J.set
+                          "invocation_id"
+                          (J.str invocation)
+                          ( B.info
+                              [ ("helper", helper),
+                                ("plan", J.str planPath),
+                                ("plan_digest", J.str digest),
+                                ("requested_schedule", J.str (buildSchedule config)),
+                                ("execution", J.str executionMode),
+                                ("jobs", J.Array jobs)
+                              ]
+                          )
+                   in do
+                        B.record b "scheduler" entry
+                        ioReturn entry
             -- An explicit split keeps its command timeouts. Omitted and fused
             -- schedules keep runner supervision for an explicit action deadline.
             let supervisedTimeout = J.has "timeout" config && (S.not (J.has "schedule" config) || fusedSchedule)
-            if (readInt limit == 1) && (S.not delegated && S.not supervisedTimeout)
+                jobsLimit = readInt limit
+                timeoutSec = readInt timeout
+                runExternalRunner = do
+                  schedRow <- recordScheduler "external-runner"
+                  code <-
+                    O.exec
+                      directory
+                      [J.getText "path" "" helper, planPath, resultFile]
+                      ""
+                      (directory ++ "/runner.stdout")
+                      (directory ++ "/runner.stderr")
+                      (S.min 2147483647 ((timeoutSec * S.max 1 (S.length jobs)) + 60))
+                  present <- fileExists resultFile
+                  O.require present ("build runner did not produce a result; see " ++ directory)
+                  outcome <- J.read resultFile
+                  O.require
+                    ( J.equal (J.get "protocol_version" outcome) (J.num 1)
+                        && ( J.getBool "complete" False outcome
+                               && ( eqString (J.getText "invocation_id" "" outcome) invocation
+                                      && ( eqString (J.getText "plan_digest" "" outcome) digest
+                                             && J.equal (J.get "jobs" outcome) (J.num jobsLimit)
+                                         )
+                                  )
+                           )
+                    )
+                    "invalid or stale build runner result"
+                  let states = J.values (J.get "tasks" outcome)
+                  O.require
+                    ( (S.length states == S.length jobs)
+                        && J.equal (J.stringArray (S.map jobId states)) (J.stringArray (S.map jobId jobs))
+                    )
+                    "incomplete or reordered build runner result"
+                  B.record b "scheduler_results" outcome
+                  let allSucceeded =
+                        (code == 0)
+                          && ( J.equal (J.get "exit_code" outcome) (J.num 0)
+                                 && S.all
+                                   ( \row ->
+                                       ( eqString (J.getText "state" "" row) "succeeded"
+                                           && J.equal (J.get "exit_code" row) (J.num 0)
+                                       )
+                                   )
+                                   states
+                             )
+                  if S.not allSucceeded
+                    then do
+                      mergeFailedTaskReports b directory invocation states
+                      failures <-
+                        S.mapM
+                          ( \row ->
+                              if eqString (J.getText "state" "" row) "failed"
+                                then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
+                                else ioReturn ""
+                          )
+                          states
+                      O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
+                    else do
+                      actualHelper <- fileDigest (J.getText "path" "" helper)
+                      O.require
+                        (eqString actualHelper (J.getText "sha256" "" helper))
+                        "build runner changed during invocation"
+                      S.mapM_ (verifyAndMergeRunnerJob b directory invocation) jobs
+                      recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs
+                      S.mapM
+                        ( \selected ->
+                            do
+                              let name = J.getText "name" "" selected
+                                  assemblyId = ("assemble-" ++ requestKey selected)
+                              artifact <- artifactOfWith b directory invocation assemblyId
+                              if J.getBool "publish" False selected
+                                then B.queuePublicationFor b name assemblyId artifact
+                                else ioReturn ()
+                              ioReturn (requestKey selected, artifact)
+                        )
+                        requests
+            if (jobsLimit == 1) && (S.not delegated && S.not supervisedTimeout)
               then do
                 useFusedSession <-
                   if fusedSchedule && (S.not libraryOnly && B.supportsUnifiedDagSession b)
                     then B.compilerMatchesExecutable b directory
                     else ioReturn False
                 if useFusedSession
-                  then executeFusedInCompiler b helper directory contextPath invocation digest resultFile timeout jobs requests
-                  else executeInProcess b helper directory invocation digest resultFile jobs requests
-              else do
-                code <-
-                  O.exec
-                    directory
-                    [J.getText "path" "" helper, planPath, resultFile]
-                    ""
-                    (directory ++ "/runner.stdout")
-                    (directory ++ "/runner.stderr")
-                    (S.min 2147483647 ((readInt timeout * S.max 1 (S.length jobs)) + 60))
-                present <- fileExists resultFile
-                O.require present ("build runner did not produce a result; see " ++ directory)
-                outcome <- J.read resultFile
-                O.require
-                  ( J.equal (J.get "protocol_version" outcome) (J.num 1)
-                      && ( J.getBool "complete" False outcome
-                             && ( eqString (J.getText "invocation_id" "" outcome) invocation
-                                    && ( eqString (J.getText "plan_digest" "" outcome) digest
-                                           && J.equal (J.get "jobs" outcome) (J.num (readInt limit))
-                                       )
-                                )
-                         )
-                  )
-                  "invalid or stale build runner result"
-                let states = J.values (J.get "tasks" outcome)
-                O.require
-                  ( (S.length states == S.length jobs)
-                      && J.equal (J.stringArray (S.map jobId states)) (J.stringArray (S.map jobId jobs))
-                  )
-                  "incomplete or reordered build runner result"
-                B.record b "scheduler_results" outcome
-                let allSucceeded =
-                      (code == 0)
-                        && ( J.equal (J.get "exit_code" outcome) (J.num 0)
-                               && S.all
-                                 ( \row ->
-                                     ( eqString (J.getText "state" "" row) "succeeded"
-                                         && J.equal (J.get "exit_code" row) (J.num 0)
-                                     )
-                                 )
-                                 states
-                           )
-                if S.not allSucceeded
                   then do
-                    mergeFailedTaskReports b directory invocation states
-                    failures <-
-                      S.mapM
-                        ( \row ->
-                            if eqString (J.getText "state" "" row) "failed"
-                              then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
-                              else ioReturn ""
-                        )
-                        states
-                    O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
+                    schedRow <- recordScheduler "fused-in-compiler"
+                    executeFusedInCompiler b schedRow directory contextPath invocation planPath digest resultFile timeout jobs requests
                   else do
-                    actualHelper <- fileDigest (J.getText "path" "" helper)
-                    O.require
-                      (eqString actualHelper (J.getText "sha256" "" helper))
-                      "build runner changed during invocation"
-                    S.mapM_ (verifyAndMergeRunnerJob b directory invocation) jobs
-                    S.mapM
-                      ( \selected ->
-                          do
-                            let name = J.getText "name" "" selected
-                            artifact <- artifactOfWith b directory invocation ("assemble-" ++ requestKey selected)
-                            if J.getBool "publish" False selected
-                              then B.queuePublication b name artifact
-                              else ioReturn ()
-                            ioReturn (requestKey selected, artifact)
-                      )
-                      requests
+                    schedRow <- recordScheduler "in-process-serial"
+                    executeInProcess b schedRow directory invocation planPath digest resultFile jobs requests
+              else do
+                let hasReleaseJob =
+                      S.any
+                        ( \row ->
+                            eqString (J.getText "kind" "" row) "library"
+                              && M.isRelease (jobPackage (B.graph b) row)
+                        )
+                        jobs
+                    hasUnprofiledRuntime =
+                      S.any
+                        ( \row ->
+                            eqString (J.getText "kind" "" row) "runtime"
+                              && S.null (J.items (J.getObject "profile" row))
+                        )
+                        jobs
+                    totalTimeoutSec = (timeoutSec * S.max 1 (S.length jobs)) + 60
+                    concurrentEligible =
+                      (jobsLimit > 1)
+                        && ( S.not delegated
+                               && ( S.not (J.has "timeout" config)
+                                      && ( eqString explicitRunnerEnv ""
+                                             && ( S.not hasReleaseJob
+                                                    && ( (timeoutSec <= 4294967)
+                                                           && ( (totalTimeoutSec <= 4294967)
+                                                                  && (S.length (M.packages (B.graph b)) <= 2000)
+                                                              )
+                                                       )
+                                                )
+                                         )
+                                  )
+                           )
+                if S.not concurrentEligible
+                  then runExternalRunner
+                  else do
+                    syncRuntimeLibs <-
+                      if hasUnprofiledRuntime
+                        then B.hasRuntimeLibsActive b
+                        else ioReturn False
+                    if syncRuntimeLibs
+                      then runExternalRunner
+                      else do
+                        capable <- probeConcurrentCapabilities
+                        if S.not capable
+                          then runExternalRunner
+                          else case validateAndPlanGraph b jobsLimit jobs of
+                            Left _ -> runExternalRunner
+                            Right graphPlan -> do
+                              schedRow <- recordScheduler "in-process-concurrent"
+                              executeConcurrentInProcess
+                                b
+                                schedRow
+                                directory
+                                invocation
+                                planPath
+                                digest
+                                resultFile
+                                jobsLimit
+                                timeoutSec
+                                graphPlan
+                                jobs
+                                requests
         )
     )

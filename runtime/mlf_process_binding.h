@@ -17,7 +17,7 @@
 #define MLF_PS_FIELD_LIMIT 4096u
 #define MLF_PS_RENAME_BATCH_LIMIT 64u
 
-typedef struct { char bytes[512]; size_t length; } MlfProcessReply;
+typedef struct { char bytes[4608]; size_t length; } MlfProcessReply;
 /* Per-interpreter-entry checkpoints preserve outer native/interpreted scopes.
  * Only integer metadata is retained here; there are no MLF callbacks/values. */
 typedef struct MlfProcessScopeRecord {
@@ -83,6 +83,17 @@ static void mlf_ps_reply_outcome(MlfProcessReply *r, const mlf_process_outcome *
     mlf_ps_reply_int(r,o->kind); mlf_ps_reply_int(r,o->exit_code);
     mlf_ps_reply_int(r,o->launch_error); mlf_ps_reply_int(r,o->cleanup_error);
     mlf_ps_reply_int(r,o->cancel_reason);
+}
+static void mlf_ps_reply_outcome_stats(MlfProcessReply *r, const mlf_process_outcome *o) {
+    mlf_ps_reply_outcome(r,o);
+    mlf_ps_reply_uint(r,o->pid);
+    mlf_ps_reply_uint(r,o->peak_rss_bytes);
+    mlf_ps_reply_uint(r,o->aggregate_peak_rss_bytes);
+    uint64_t cpu_us = 0;
+    if (o->cpu_seconds > 0.0 && o->cpu_seconds < 1e12) {
+        cpu_us = (uint64_t)(o->cpu_seconds * 1e6 + 0.5);
+    }
+    mlf_ps_reply_uint(r,cpu_us);
 }
 static int mlf_ps_is_abs(const char *path) {
 #if defined(_WIN32)
@@ -205,6 +216,210 @@ static int mlf_ps_rename_one(const char *src, const char *dst, int *out_exdev) {
     return -1;
 #endif
 }
+static uint64_t mlf_ps_tmp_seq = 0;
+static uint64_t mlf_ps_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static int mlf_ps_mkdtemp_one(const char *prefix, char *out, size_t out_cap) {
+    if (!prefix || !*prefix) return -1;
+    size_t plen = strlen(prefix);
+    if (plen + 24 >= out_cap) return -1;
+    uint64_t pid_v =
+#if defined(_WIN32)
+        (uint64_t)GetCurrentProcessId();
+#else
+        (uint64_t)getpid();
+#endif
+    uint64_t now_v = (uint64_t)(mlf_process_monotonic_seconds() * 1e9);
+    for (unsigned attempt = 0; attempt < 256; ++attempt) {
+        uint64_t seq = ++mlf_ps_tmp_seq;
+        uint64_t token = mlf_ps_mix64(now_v ^ (pid_v << 32) ^ (seq * 0x100000001b3ULL) ^ (uint64_t)attempt);
+        int written = snprintf(out, out_cap, "%s%012llx", prefix, (unsigned long long)(token & 0xffffffffffffULL));
+        if (written < 0 || (size_t)written >= out_cap) return -1;
+#if defined(_WIN32)
+        wchar_t *w = mlf_wide(out);
+        if (!w) return -1;
+        BOOL ok = CreateDirectoryW(w, NULL);
+        DWORD err = ok ? 0 : GetLastError();
+        free(w);
+        if (ok) return 0;
+        if (err != ERROR_ALREADY_EXISTS) return -1;
+#else
+        if (mkdir(out, 0700) == 0) return 0;
+        if (errno != EEXIST) return -1;
+#endif
+    }
+    return -1;
+}
+#if defined(_WIN32)
+static int mlf_ps_safe_remove_wide(const wchar_t *path) {
+    wchar_t volume[32768];
+    size_t n = wcslen(path);
+    if (n < 5 || !wcsncmp(path, L"\\\\.\\", 4) || !GetVolumePathNameW(path, volume, 32768)) return 0;
+    size_t root = wcslen(volume);
+    while (n && path[n - 1] == L'\\') --n;
+    while (root && volume[root - 1] == L'\\') --root;
+    if (!_wcsnicmp(path, L"\\\\?\\UNC\\", 8)) n -= 6;
+    else if (!wcsncmp(path, L"\\\\?\\", 4)) n -= 4;
+    if (!_wcsnicmp(volume, L"\\\\?\\UNC\\", 8)) root -= 6;
+    else if (!wcsncmp(volume, L"\\\\?\\", 4)) root -= 4;
+    return n > root;
+}
+static int mlf_ps_remove_tree_wide(const wchar_t *path, int depth) {
+    if (depth > 256) return -1;
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY);
+        if (DeleteFileW(path)) return 0;
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        size_t len = wcslen(path);
+        wchar_t *pattern = malloc((len + 3) * sizeof(wchar_t));
+        if (!pattern) return -1;
+        memcpy(pattern, path, len * sizeof(wchar_t));
+        pattern[len] = L'\\'; pattern[len + 1] = L'*'; pattern[len + 2] = L'\0';
+        WIN32_FIND_DATAW entry;
+        HANDLE search = FindFirstFileW(pattern, &entry);
+        free(pattern);
+        if (search == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return -1;
+        } else {
+            do {
+                if (!wcscmp(entry.cFileName, L".") || !wcscmp(entry.cFileName, L"..")) continue;
+                size_t clen = wcslen(entry.cFileName);
+                wchar_t *child = malloc((len + clen + 2) * sizeof(wchar_t));
+                if (!child) { FindClose(search); return -1; }
+                memcpy(child, path, len * sizeof(wchar_t));
+                child[len] = L'\\';
+                memcpy(child + len + 1, entry.cFileName, (clen + 1) * sizeof(wchar_t));
+                int rc = mlf_ps_remove_tree_wide(child, depth + 1);
+                free(child);
+                if (rc != 0) { FindClose(search); return -1; }
+            } while (FindNextFileW(search, &entry));
+            DWORD err = GetLastError();
+            FindClose(search);
+            if (err != ERROR_NO_MORE_FILES) return -1;
+        }
+    }
+    if (RemoveDirectoryW(path)) return 0;
+    DWORD err = GetLastError();
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+}
+#else
+static int mlf_ps_remove_tree_posix(const char *path, int depth) {
+    if (depth > 256) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(path) == 0 || errno == ENOENT) return 0;
+        return -1;
+    }
+    DIR *dir = opendir(path);
+    if (!dir) return errno == ENOENT ? 0 : -1;
+    size_t plen = strlen(path);
+    struct dirent *entry;
+    int rc = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        size_t nlen = strlen(entry->d_name);
+        char *child = malloc(plen + nlen + 2);
+        if (!child) { rc = -1; break; }
+        memcpy(child, path, plen);
+        child[plen] = '/';
+        memcpy(child + plen + 1, entry->d_name, nlen + 1);
+        rc = mlf_ps_remove_tree_posix(child, depth + 1);
+        free(child);
+        if (rc != 0) break;
+    }
+    if (closedir(dir) != 0 && rc == 0) rc = -1;
+    if (rc != 0) return -1;
+    if (rmdir(path) == 0 || errno == ENOENT) return 0;
+    return -1;
+}
+#endif
+static int mlf_ps_remove_tree_one(const char *path) {
+    if (!path || !mlf_ps_is_abs(path)) return -1;
+    size_t len = strlen(path);
+    while (len > 1 && (path[len - 1] == '/' || path[len - 1] == '\\')) --len;
+    if (len <= 5) return -1;
+    if (len == 4 && !strncmp(path, "/tmp", 4)) return -1;
+#if defined(_WIN32)
+    wchar_t *w = mlf_wide(path);
+    if (!w) return -1;
+    for (wchar_t *c = w; *c; ++c) if (*c == L'/') *c = L'\\';
+    DWORD n = GetFullPathNameW(w, 0, NULL, NULL);
+    wchar_t *full = n ? malloc(((size_t)n + 1) * sizeof(wchar_t)) : NULL;
+    int ok = full && GetFullPathNameW(w, n + 1, full, NULL) != 0;
+    free(w);
+    if (!ok) { free(full); return -1; }
+    for (wchar_t *c = full; *c; ++c) if (*c == L'/') *c = L'\\';
+    int rc = mlf_ps_safe_remove_wide(full) ? mlf_ps_remove_tree_wide(full, 0) : -1;
+    free(full);
+    return rc;
+#else
+    return mlf_ps_remove_tree_posix(path, 0);
+#endif
+}
+static int mlf_ps_copy_file_one(const char *src, const char *dst) {
+    if (!src || !*src || !dst || !*dst) return -1;
+#if defined(_WIN32)
+    wchar_t *wsrc = mlf_wide(src), *wdst = wsrc ? mlf_wide(dst) : NULL;
+    if (!wsrc || !wdst) { free(wsrc); free(wdst); return -1; }
+    DWORD attr = GetFileAttributesW(wsrc);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(wsrc); free(wdst); return -1;
+    }
+    BOOL ok = CopyFileW(wsrc, wdst, FALSE);
+    free(wsrc); free(wdst);
+    return ok ? 0 : -1;
+#else
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return -1;
+    struct stat st;
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(in_fd); return -1; }
+    mode_t mode = st.st_mode & 0777;
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode ? mode : 0644);
+    if (out_fd < 0 && errno == EACCES) {
+        (void)unlink(dst);
+        out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode ? mode : 0644);
+    }
+    if (out_fd < 0) { close(in_fd); return -1; }
+    size_t buf_size = 65536;
+    char *buf = malloc(buf_size);
+    if (!buf) { close(out_fd); close(in_fd); (void)unlink(dst); return -1; }
+    int rc = 0;
+    for (;;) {
+        ssize_t got;
+        do { got = read(in_fd, buf, buf_size); } while (got < 0 && errno == EINTR);
+        if (got < 0) { rc = -1; break; }
+        if (got == 0) break;
+        size_t off = 0;
+        while (off < (size_t)got) {
+            ssize_t put;
+            do { put = write(out_fd, buf + off, (size_t)got - off); } while (put < 0 && errno == EINTR);
+            if (put <= 0) { rc = -1; break; }
+            off += (size_t)put;
+        }
+        if (rc != 0) break;
+    }
+    free(buf);
+    if (rc == 0 && fchmod(out_fd, mode) != 0) rc = -1;
+    if (close(out_fd) != 0) rc = -1;
+    (void)close(in_fd);
+    if (rc != 0) (void)unlink(dst);
+    return rc;
+#endif
+}
 static MLF_NOINLINE MlfValue *mlf_process_request(MlfValue *request) {
     MlfObj *text = expect(request,STRING);
     MlfProcessReply reply = {{0},0};
@@ -225,10 +440,36 @@ static MLF_NOINLINE MlfValue *mlf_process_request(MlfValue *request) {
     const char *op = fields[1];
     if (!strcmp(op,"version") && count==2) {
         status=MLF_PROCESS_OK; mlf_ps_reply_int(&reply,status); mlf_ps_reply_int(&reply,1);
+    } else if (!strcmp(op,"capabilities") && count==2) {
+        status=MLF_PROCESS_OK; mlf_ps_reply_int(&reply,status);
+        mlf_ps_reply_field(&reply,"try-file-lock stats-v1 sample-memory-v1 submit-if-clean submit-if-clean-until native-fs-v1");
+    } else if (!strcmp(op,"mkdtemp") && count==3) {
+        if (!*fields[2]) goto finished;
+        char created[4096];
+        if (mlf_ps_mkdtemp_one(fields[2], created, sizeof(created)) == 0) {
+            status = MLF_PROCESS_OK;
+            mlf_ps_reply_int(&reply, status);
+            mlf_ps_reply_field(&reply, created);
+        } else {
+            status = MLF_PROCESS_SYSTEM_ERROR;
+        }
+    } else if (!strcmp(op,"remove-tree") && count==3) {
+        if (!*fields[2]) goto finished;
+        status = mlf_ps_remove_tree_one(fields[2]) == 0 ? MLF_PROCESS_OK : MLF_PROCESS_SYSTEM_ERROR;
+    } else if (!strcmp(op,"copy-file") && count==4) {
+        if (!*fields[2] || !*fields[3]) goto finished;
+        status = mlf_ps_copy_file_one(fields[2], fields[3]) == 0 ? MLF_PROCESS_OK : MLF_PROCESS_SYSTEM_ERROR;
     } else if (!strcmp(op,"acquire-file-lock") && count==3) {
         intptr_t handle=os_file_lock(fields[2]);
         status=handle < 0 ? MLF_PROCESS_SYSTEM_ERROR : MLF_PROCESS_OK;
         if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_int(&reply,handle); }
+    } else if (!strcmp(op,"try-acquire-file-lock") && count==3) {
+        intptr_t handle=os_try_file_lock(fields[2]);
+        if (handle >= 0) {
+            status=MLF_PROCESS_OK; mlf_ps_reply_int(&reply,status); mlf_ps_reply_int(&reply,handle);
+        } else {
+            status=handle == -2 ? MLF_PROCESS_WOULD_BLOCK : MLF_PROCESS_SYSTEM_ERROR;
+        }
     } else if (!strcmp(op,"mkdir-p") && count>=3) {
         for (size_t i = 2; i < count; ++i) {
             if (!*fields[i]) goto finished;
@@ -322,20 +563,37 @@ static MLF_NOINLINE MlfValue *mlf_process_request(MlfValue *request) {
             if (count==4 && !mlf_ps_parse_wait(fields[3],&wait)) goto finished;
             status=mlf_process_wait_next(scope,wait,&event);
             if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_handle(&reply,event.handle); mlf_ps_reply_outcome(&reply,&event.outcome); }
-        } else if ((!strcmp(op,"await") || !strcmp(op,"cancel") || !strcmp(op,"request-cancel")) && count==7) {
+        } else if ((!strcmp(op,"poll-stats") && count==3) || (!strcmp(op,"wait-stats") && count==4)) {
+            double wait=0; mlf_process_event event;
+            if (count==4 && !mlf_ps_parse_wait(fields[3],&wait)) goto finished;
+            status=mlf_process_wait_next(scope,wait,&event);
+            if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_handle(&reply,event.handle); mlf_ps_reply_outcome_stats(&reply,&event.outcome); }
+        } else if (!strcmp(op,"sample-memory") && count==3) {
+            uint64_t current_total=0, scope_peak=0;
+            status=mlf_process_scope_sample_memory(scope,&current_total,&scope_peak);
+            if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_uint(&reply,current_total); mlf_ps_reply_uint(&reply,scope_peak); }
+        } else if (!strcmp(op,"scope-memory-peak") && count==3) {
+            uint64_t scope_peak=0;
+            status=mlf_process_scope_memory_peak(scope,&scope_peak);
+            if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_uint(&reply,scope_peak); }
+        } else if ((!strcmp(op,"await") || !strcmp(op,"await-stats") || !strcmp(op,"cancel") || !strcmp(op,"request-cancel")) && count==7) {
             mlf_process_handle handle;
             if (!mlf_ps_parse_handle(fields+3,&handle)) goto finished;
-            if (!strcmp(op,"await")) {
+            if (!strcmp(op,"await") || !strcmp(op,"await-stats")) {
                 double wait; mlf_process_outcome outcome;
                 if (!mlf_ps_parse_wait(fields[6],&wait)) goto finished;
                 status=mlf_process_await(scope,handle,wait,&outcome);
-                if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_outcome(&reply,&outcome); }
+                if (!status) {
+                    mlf_ps_reply_int(&reply,status);
+                    if (!strcmp(op,"await-stats")) mlf_ps_reply_outcome_stats(&reply,&outcome);
+                    else mlf_ps_reply_outcome(&reply,&outcome);
+                }
             } else {
                 uint64_t reason;
                 if (!mlf_ps_parse_uint(fields[6],INT_MAX,&reason)) goto finished;
                 status=!strcmp(op,"request-cancel") ? mlf_process_request_cancel(scope,handle,(int)reason) : mlf_process_cancel(scope,handle,(int)reason);
             }
-        } else if (!strcmp(op,"submit") && count>=14) {
+        } else if ((!strcmp(op,"submit") || !strcmp(op,"submit-if-clean")) && count>=14) {
             uint64_t environment,running,total,argc,envc;
             if (!mlf_ps_parse_uint(fields[8],1,&environment) ||
                 !mlf_ps_parse_uint(fields[9],UINT32_MAX,&running) ||
@@ -349,7 +607,23 @@ static MLF_NOINLINE MlfValue *mlf_process_request(MlfValue *request) {
             mlf_process_spec spec={fields[3],(const char *const *)argv,fields[4],fields[5],fields[6],fields[7],
                 (mlf_process_environment)environment,environment ? (const char *const *)env : NULL,(double)running/1000.,(double)total/1000.};
             mlf_process_handle handle;
-            status=mlf_process_submit(scope,&spec,&handle);
+            status=!strcmp(op,"submit-if-clean") ? mlf_process_submit_if_clean(scope,&spec,&handle) : mlf_process_submit(scope,&spec,&handle);
+            free(argv); free(env);
+            if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_handle(&reply,handle); }
+        } else if (!strcmp(op,"submit-if-clean-until") && count>=13) {
+            uint64_t environment,deadline_ms,argc,envc;
+            if (!mlf_ps_parse_uint(fields[8],1,&environment) ||
+                !mlf_ps_parse_uint(fields[9],UINT64_MAX,&deadline_ms) || !deadline_ms ||
+                !mlf_ps_parse_uint(fields[10],MLF_PS_FIELD_LIMIT,&argc) || !argc ||
+                11+argc>=count || !mlf_ps_parse_uint(fields[11+argc],MLF_PS_FIELD_LIMIT,&envc) ||
+                12+argc+envc!=count || (!environment && envc)) goto finished;
+            char **argv=allocate((argc+1)*sizeof(*argv)), **env=allocate((envc+1)*sizeof(*env));
+            for (size_t i=0;i<argc;++i) argv[i]=fields[11+i];
+            for (size_t i=0;i<envc;++i) env[i]=fields[12+argc+i];
+            mlf_process_spec spec={fields[3],(const char *const *)argv,fields[4],fields[5],fields[6],fields[7],
+                (mlf_process_environment)environment,environment ? (const char *const *)env : NULL,0.0,0.0};
+            mlf_process_handle handle;
+            status=mlf_process_submit_if_clean_until(scope,&spec,(double)deadline_ms/1000.0,&handle);
             free(argv); free(env);
             if (!status) { mlf_ps_reply_int(&reply,status); mlf_ps_reply_handle(&reply,handle); }
         }
