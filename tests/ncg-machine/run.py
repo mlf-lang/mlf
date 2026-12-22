@@ -6,12 +6,70 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+
+def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
+    """Compile VerifyStackProbe.hs natively via emlf --emit-object and run under a 2 MiB C stack."""
+    probe_dir = out / "verify-stack-probe"
+    probe_dir.mkdir()
+    probe_src = HERE / "VerifyStackProbe.hs"
+    probe_obj = probe_dir / "probe.o"
+    emit_cmd = [args.emlf.resolve(), "--no-prelude"]
+    for p in paths:
+        emit_cmd.extend(["-i", p])
+    emit_cmd.append("--emit-object")
+    if target_args:
+        emit_cmd.extend(["--target", target_args[0]])
+    emit_cmd.extend(["--object", probe_obj, probe_src])
+    subprocess.run(
+        emit_cmd,
+        cwd=probe_dir,
+        env=dict(os.environ, PATH=str(out / "no-tools")),
+        check=True,
+        timeout=120,
+    )
+    runtime_dir = ROOT / "runtime"
+    rt_obj = probe_dir / "mlf_runtime.o"
+    cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "gmp"], text=True))
+    libs = shlex.split(subprocess.check_output(["pkg-config", "--libs", "gmp"], text=True))
+    subprocess.run(
+        [clang, "-O2", "-I", runtime_dir, *cflags, "-c", runtime_dir / "mlf_runtime.c", "-o", rt_obj],
+        check=True,
+        timeout=120,
+    )
+    is_windows = sys_name == "Windows"
+    probe_exe = probe_dir / ("probe.exe" if is_windows else "probe")
+    extra_libs = (
+        ["-lm"]
+        if sys_name == "Linux"
+        else (["-lm", "-lshell32", "-Wl,--stack,2097152"] if is_windows else [])
+    )
+    subprocess.run(
+        [clang, "-O2", probe_obj, rt_obj, *libs, *extra_libs, "-o", probe_exe],
+        check=True,
+        timeout=120,
+    )
+    n = 35000
+    if is_windows:
+        res = subprocess.run([probe_exe, str(n)], capture_output=True, text=True, check=True, timeout=60)
+    else:
+        res = subprocess.run(
+            ["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" "$2"', "verify-stack-probe", probe_exe, str(n)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+    expected = f"{n + 8}\n"
+    if res.stdout != expected or res.stderr:
+        raise SystemExit(f"VerifyStackProbe mismatch: stdout={res.stdout!r}, stderr={res.stderr!r}")
 
 
 def run(args, out):
@@ -74,6 +132,7 @@ def run(args, out):
     subprocess.run([clang, "-Wall", "-Wextra", "-Werror", "-O2",
                     HERE / "caller.c", HERE / "integer.c", out / "seed/generated.o", *extra_libs, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    verify_stack_probe(args, out, paths, target_args, clang, sys_name)
     print(f"{len(artifacts[0])} bytes, SHA256 {hashlib.sha256(artifacts[0]).hexdigest()}")
 
 

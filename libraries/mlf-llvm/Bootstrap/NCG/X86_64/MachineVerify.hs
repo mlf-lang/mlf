@@ -938,22 +938,169 @@ data SavedAudit = NoSavedAudit | NormalSavedAudit !Int | DeferredSavedAudit
 eqIntList :: [Int] -> [Int] -> Bool
 eqIntList a b = case (a, b) of
   ([], []) -> True
-  (x : xs, y : ys) -> x == y && eqIntList xs ys
+  (x : xs, y : ys) -> if x == y then eqIntList xs ys else False
   _ -> False
 
+checkPrologueErr :: CallingConv -> SavedAudit -> Bool -> Int -> Maybe String
+checkPrologueErr cc auditMode inPrologue mask =
+  if inPrologue
+    then case auditMode of
+      NormalSavedAudit required ->
+        let actual = case cc of
+              ABISysV64 -> mask
+              ABIWin64 -> without mask (bit 5)
+         in if actual == required
+              then Nothing
+              else
+                if andInt actual required /= required
+                  then Just "prologue missing required callee-saved register push"
+                  else Just "prologue pushed unexpected callee-saved register"
+      _ -> Nothing
+    else Nothing
+
 checkPrologueEnd :: CallingConv -> SavedAudit -> Int -> Either String ()
-checkPrologueEnd cc auditMode mask = case auditMode of
-  NormalSavedAudit required ->
-    let actual = case cc of
-          ABISysV64 -> mask
-          ABIWin64 -> without mask (bit 5)
-     in if actual == required
-          then Right ()
-          else
-            if andInt actual required /= required
-              then Left "prologue missing required callee-saved register push"
-              else Left "prologue pushed unexpected callee-saved register"
-  _ -> Right ()
+checkPrologueEnd cc auditMode mask = case checkPrologueErr cc auditMode True mask of
+  Just err -> Left err
+  Nothing -> Right ()
+
+isRegR :: Int -> X64Reg -> Bool
+isRegR target r = case r of
+  R n -> n == target
+  _ -> False
+
+endsPrologue :: CallingConv -> [Int] -> X64Inst -> Bool
+endsPrologue cc pushed i = case i of
+  XPush _ -> False
+  XMov d s ->
+    if isRegR 5 d
+      then
+        if isRegR 4 s
+          then case cc of
+            ABIWin64 -> L.not (eqIntList pushed [5])
+            ABISysV64 -> True
+          else True
+      else L.not (isRSPReg d)
+  XPop _ -> True
+  XSubI d _ -> if isRegR 4 d then True else L.not (isRSPReg d)
+  XAddI d _ -> if isRegR 4 d then True else L.not (isRSPReg d)
+  _ -> L.not (writesRSP i)
+
+-- Pure non-recursive pre-instruction checks. Keeping these checks in one
+-- top-level `Maybe String` validator prevents both lazy-continuation stack
+-- growth and case-of-case duplication inside `depthAt`, so every recursive
+-- transition in `depthAt` compiles to a direct local tail jump (O(1) stack).
+checkInstPre :: CallingConv -> SavedAudit -> Bool -> Bool -> Int -> Int -> Int -> [Int] -> X64Inst -> Maybe String
+checkInstPre cc auditMode epiloguePopping inPrologue entryPrologueMask pushedMask probed pushed i =
+  let epilogueOk =
+        if epiloguePopping
+          then case i of
+            XPop _ -> True
+            XRet -> True
+            XJmpSym _ -> True
+            XJmpReg _ -> True
+            _ -> False
+          else True
+   in if L.not epilogueOk
+        then Just "unexpected instruction after callee-saved register pop in epilogue"
+        else
+          let gpErr = case auditMode of
+                NoSavedAudit -> Nothing
+                DeferredSavedAudit ->
+                  let nonVolMask = case cc of
+                        ABISysV64 -> preserved ABISysV64
+                        ABIWin64 -> orInt (bit 5) (preserved ABIWin64)
+                   in if andInt (writtenGPMask i) nonVolMask /= 0
+                        then Just "deferred function writes non-volatile GP register"
+                        else Nothing
+                NormalSavedAudit _ ->
+                  let nonVolMask = case cc of
+                        ABISysV64 -> preserved ABISysV64
+                        ABIWin64 -> orInt (bit 5) (preserved ABIWin64)
+                      nonVolWritten = andInt (writtenGPMask i) nonVolMask
+                   in if andInt nonVolWritten pushedMask /= nonVolWritten
+                        then Just "instruction writes unsaved non-volatile GP register"
+                        else Nothing
+           in case gpErr of
+                Just err -> Just err
+                Nothing ->
+                  let xmmBad = case cc of
+                        ABIWin64 -> writesWin64NonVolXMM i
+                        ABISysV64 -> False
+                   in if xmmBad
+                        then Just "Win64 physical instruction writes non-volatile XMM6..XMM15"
+                        else
+                          let probeOk =
+                                if probed > 0
+                                  then case i of
+                                    XSubI d n -> if isRegR 4 d then n == probed else False
+                                    _ -> False
+                                  else True
+                           in if L.not probeOk
+                                then Just "Win64 ___chkstk_ms probe must be immediately followed by matching sub rsp"
+                                else
+                                  if inPrologue
+                                    then
+                                      if endsPrologue cc pushed i
+                                        then checkPrologueErr cc auditMode True entryPrologueMask
+                                        else Nothing
+                                    else Nothing
+
+checkPushRegErr :: CallingConv -> SavedAudit -> Int -> Bool -> Int -> Int -> Maybe String
+checkPushRegErr cc auditMode entryDepth inPrologue pushedMask n =
+  if n < 0 || n >= 16 || n == 4
+    then Just "invalid push register"
+    else
+      if andInt pushedMask (bit n) /= 0
+        then Just "duplicate register push"
+        else case auditMode of
+          NoSavedAudit -> Nothing
+          NormalSavedAudit _ ->
+            if L.not inPrologue
+              then Just "unexpected push outside prologue in non-deferred function"
+              else
+                let allowed = case cc of
+                      ABISysV64 -> preserved ABISysV64
+                      ABIWin64 -> orInt (bit 5) (preserved ABIWin64)
+                 in if andInt (bit n) allowed /= 0
+                      then Nothing
+                      else Just "prologue pushed non-callee-saved register"
+          DeferredSavedAudit ->
+            if entryDepth < 0
+              then Just "deferred function cannot push in entry prologue"
+              else
+                if andInt (bit n) (without (general cc) (preserved cc)) == 0
+                  then Just "deferred transient frame pushed non-volatile register"
+                  else Nothing
+
+checkBranchErr :: Maybe F.Positioned -> Int -> Int -> Int -> Int -> Int -> Int -> [Int] -> [Int] -> Int -> Maybe String
+checkBranchErr positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub pushed entryPushed label =
+  if entryDepth >= 0 && (depth /= entryDepth || subDepth /= entrySub || unprobedSub /= entryUnprobed || L.not (eqIntList pushed entryPushed))
+    then Just "branch with unbalanced stack"
+    else case positions of
+      Nothing -> Nothing
+      Just ready -> case IM.lookup label (F.labelTable ready) of
+        Nothing -> Just ("unbound machine label " ++ showInt label)
+        Just pc ->
+          if pc >= F.codeSize ready
+            then Just "branch beyond function"
+            else Nothing
+
+checkCallErr :: CallingConv -> Int -> Int -> Maybe String
+checkCallErr cc depth subDepth =
+  if remInt (depth + 8) 16 /= 0
+    then Just "call with misaligned RSP (need (8 + depth) === 0 mod 16)"
+    else case cc of
+      ABIWin64 ->
+        if subDepth < 32
+          then Just "Win64 call missing 32-byte shadow space"
+          else Nothing
+      ABISysV64 -> Nothing
+
+checkExitErr :: Int -> Int -> [Int] -> Maybe String
+checkExitErr depth subDepth pushed =
+  if depth /= 0 || subDepth /= 0 || L.not (L.null pushed)
+    then Just "return or tail jump with unbalanced stack"
+    else Nothing
 
 depthAt :: CallingConv -> SavedAudit -> Maybe F.Positioned -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Bool -> Bool -> Bool -> Int -> [Int] -> Int -> [Int] -> Int -> [X64Inst] -> Either String ()
 depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub pendingRax probed terminated epiloguePopping inPrologue entryPrologueMask pushed pushedMask entryPushed entryPushedMask code =
@@ -962,258 +1109,198 @@ depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed 
     ( seq
         subDepth
         ( seq
-            entryUnprobed
+            entryDepth
             ( seq
-                unprobedSub
+                entrySub
                 ( seq
-                    pendingRax
+                    entryUnprobed
                     ( seq
-                        probed
+                        unprobedSub
                         ( seq
-                            entryPrologueMask
+                            pendingRax
                             ( seq
-                                pushedMask
+                                probed
                                 ( seq
-                                    entryPushedMask
-                                    ( let finishPrologue body =
-                                            if inPrologue
-                                              then case checkPrologueEnd cc auditMode entryPrologueMask of
-                                                Left err -> Left err
-                                                Right () -> body
-                                              else body
-                                       in case code of
-                                            [] ->
-                                              finishPrologue
-                                                ( if probed > 0
-                                                    then Left "Win64 ___chkstk_ms probe was not consumed by matching sub rsp"
-                                                    else
-                                                      if terminated
-                                                        then
-                                                          if L.null pushed || (entryDepth >= 0 && eqIntList pushed entryPushed)
-                                                            then Right ()
-                                                            else Left "unpopped register pushes at end of function"
-                                                        else Left "physical function falls through"
-                                                )
-                                            i : rest ->
-                                              let checkEpiloguePop body =
-                                                    if epiloguePopping
-                                                      then case i of
-                                                        XPop _ -> body
-                                                        XRet -> body
-                                                        XJmpSym _ -> body
-                                                        XJmpReg _ -> body
-                                                        _ -> Left "unexpected instruction after callee-saved register pop in epilogue"
-                                                      else body
-                                                  checkNonVolGP body =
-                                                    let nonVolMask = case cc of
-                                                          ABISysV64 -> preserved ABISysV64
-                                                          ABIWin64 -> orInt (bit 5) (preserved ABIWin64)
-                                                        nonVolWritten = andInt (writtenGPMask i) nonVolMask
-                                                     in case auditMode of
-                                                          NoSavedAudit -> body
-                                                          DeferredSavedAudit ->
-                                                            if nonVolWritten /= 0
-                                                              then Left "deferred function writes non-volatile GP register"
-                                                              else body
-                                                          NormalSavedAudit _ ->
-                                                            if andInt nonVolWritten pushedMask /= nonVolWritten
-                                                              then Left "instruction writes unsaved non-volatile GP register"
-                                                              else body
-                                                  checkNonVol body = case cc of
-                                                    ABIWin64 ->
-                                                      if writesWin64NonVolXMM i
-                                                        then Left "Win64 physical instruction writes non-volatile XMM6..XMM15"
-                                                        else body
-                                                    ABISysV64 -> body
-                                                  checkConsumed body =
-                                                    if probed > 0
-                                                      then case i of
-                                                        XSubI (R 4) n ->
-                                                          if n == probed
-                                                            then body
-                                                            else Left "Win64 ___chkstk_ms probe must be immediately followed by matching sub rsp"
-                                                        _ -> Left "Win64 ___chkstk_ms probe must be immediately followed by matching sub rsp"
-                                                      else body
-                                                  jump label end =
-                                                    finishPrologue
-                                                      ( if entryDepth >= 0 && (depth /= entryDepth || subDepth /= entrySub || unprobedSub /= entryUnprobed || L.not (eqIntList pushed entryPushed))
-                                                          then Left "branch with unbalanced stack"
-                                                          else case positions of
-                                                            Nothing -> depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 end False False entryPrologueMask pushed pushedMask pushed pushedMask rest
-                                                            Just ready -> case IM.lookup label (F.labelTable ready) of
-                                                              Nothing -> Left ("unbound machine label " ++ showInt label)
-                                                              Just pc ->
-                                                                if pc >= F.codeSize ready
-                                                                  then Left "branch beyond function"
-                                                                  else depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 end False False entryPrologueMask pushed pushedMask pushed pushedMask rest
-                                                      )
-                                                  callCheck =
-                                                    finishPrologue
-                                                      ( if remInt (depth + 8) 16 /= 0
-                                                          then Left "call with misaligned RSP (need (8 + depth) === 0 mod 16)"
-                                                          else case cc of
-                                                            ABIWin64 ->
-                                                              if subDepth < 32
-                                                                then Left "Win64 call missing 32-byte shadow space"
-                                                                else depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                            ABISysV64 -> depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                      )
-                                                  exit =
-                                                    finishPrologue
-                                                      ( if depth /= 0 || subDepth /= 0 || L.not (L.null pushed)
-                                                          then Left "return or tail jump with unbalanced stack"
-                                                          else depthAt cc auditMode positions 0 0 entryDepth entrySub entryUnprobed 0 0 0 True False False entryPrologueMask [] 0 entryPushed entryPushedMask rest
-                                                      )
-                                                  ordinary =
-                                                    finishPrologue
-                                                      (depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest)
-                                               in checkEpiloguePop
-                                                    ( checkNonVolGP
-                                                        ( checkNonVol
-                                                            ( checkConsumed
-                                                                ( case i of
-                                                                    XLabel _ ->
-                                                                      finishPrologue
-                                                                        ( if entryDepth < 0
-                                                                            then case auditMode of
-                                                                              DeferredSavedAudit ->
-                                                                                if L.not (L.null pushed)
-                                                                                  then Left "deferred function cannot push in entry prologue"
-                                                                                  else depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask pushed pushedMask rest
-                                                                              _ -> depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask pushed pushedMask rest
-                                                                            else
-                                                                              if terminated
-                                                                                then depthAt cc auditMode positions entryDepth entrySub entryDepth entrySub entryUnprobed entryUnprobed 0 0 False False False entryPrologueMask entryPushed entryPushedMask entryPushed entryPushedMask rest
-                                                                                else
-                                                                                  if depth == entryDepth && subDepth == entrySub && unprobedSub == entryUnprobed && eqIntList pushed entryPushed
-                                                                                    then depthAt cc auditMode positions entryDepth entrySub entryDepth entrySub entryUnprobed entryUnprobed 0 0 False False False entryPrologueMask entryPushed entryPushedMask entryPushed entryPushedMask rest
-                                                                                    else Left "block entered at inconsistent stack depth"
-                                                                        )
-                                                                    XPush r ->
-                                                                      if subDepth /= 0
-                                                                        then Left "push after sub rsp"
-                                                                        else case r of
-                                                                          R n ->
-                                                                            if n < 0 || n >= 16 || n == 4
-                                                                              then Left "invalid push register"
-                                                                              else
-                                                                                if andInt pushedMask (bit n) /= 0
-                                                                                  then Left "duplicate register push"
-                                                                                  else
-                                                                                    let pushOk = case auditMode of
-                                                                                          NoSavedAudit -> Right ()
-                                                                                          NormalSavedAudit _ ->
-                                                                                            if L.not inPrologue
-                                                                                              then Left "unexpected push outside prologue in non-deferred function"
-                                                                                              else
-                                                                                                let allowed = case cc of
-                                                                                                      ABISysV64 -> preserved ABISysV64
-                                                                                                      ABIWin64 -> orInt (bit 5) (preserved ABIWin64)
-                                                                                                 in if andInt (bit n) allowed /= 0
-                                                                                                      then Right ()
-                                                                                                      else Left "prologue pushed non-callee-saved register"
-                                                                                          DeferredSavedAudit ->
-                                                                                            if entryDepth < 0
-                                                                                              then Left "deferred function cannot push in entry prologue"
-                                                                                              else
-                                                                                                if andInt (bit n) (without (general cc) (preserved cc)) == 0
-                                                                                                  then Left "deferred transient frame pushed non-volatile register"
-                                                                                                  else Right ()
-                                                                                     in case pushOk of
-                                                                                          Left err -> Left err
-                                                                                          Right () ->
-                                                                                            let nextMask = orInt pushedMask (bit n)
-                                                                                                nextPrologueMask = if inPrologue then orInt entryPrologueMask (bit n) else entryPrologueMask
-                                                                                                nextPushed = n : pushed
-                                                                                             in seq nextMask (seq nextPrologueMask (seq nextPushed (depthAt cc auditMode positions (depth + 8) 0 entryDepth entrySub entryUnprobed 0 0 0 False False inPrologue nextPrologueMask nextPushed nextMask entryPushed entryPushedMask rest)))
-                                                                          _ -> Left "PUSH requires 64-bit general register"
-                                                                    XPop r ->
-                                                                      finishPrologue
-                                                                        ( if isRSPReg r
-                                                                            then Left "unexpected write to RSP"
-                                                                            else
-                                                                              if subDepth /= 0 || depth < 8
-                                                                                then Left "invalid pop stack state"
-                                                                                else case r of
-                                                                                  R n -> case pushed of
-                                                                                    top : more ->
-                                                                                      if top == n
-                                                                                        then
-                                                                                          let nextMask = without pushedMask (bit n)
-                                                                                              nextEpiloguePop = case auditMode of
-                                                                                                NormalSavedAudit _ -> True
-                                                                                                _ -> False
-                                                                                           in seq nextMask (depthAt cc auditMode positions (depth - 8) 0 entryDepth entrySub entryUnprobed 0 0 0 False nextEpiloguePop False entryPrologueMask more nextMask entryPushed entryPushedMask rest)
-                                                                                        else Left "pop register does not match pushed register order"
-                                                                                    [] -> Left "pop without matching push"
-                                                                                  _ -> Left "POP requires 64-bit general register"
-                                                                        )
-                                                                    XMov (R 5) (R 4) ->
-                                                                      let keepPrologue =
-                                                                            inPrologue && case cc of
+                                    entryPrologueMask
+                                    ( seq
+                                        pushedMask
+                                        ( seq
+                                            entryPushedMask
+                                            ( case code of
+                                                [] ->
+                                                  case checkPrologueErr cc auditMode inPrologue entryPrologueMask of
+                                                    Just err -> Left err
+                                                    Nothing ->
+                                                      if probed > 0
+                                                        then Left "Win64 ___chkstk_ms probe was not consumed by matching sub rsp"
+                                                        else
+                                                          if terminated
+                                                            then
+                                                              if L.null pushed || (entryDepth >= 0 && eqIntList pushed entryPushed)
+                                                                then Right ()
+                                                                else Left "unpopped register pushes at end of function"
+                                                            else Left "physical function falls through"
+                                                i : rest ->
+                                                  case checkInstPre cc auditMode epiloguePopping inPrologue entryPrologueMask pushedMask probed pushed i of
+                                                    Just err -> Left err
+                                                    Nothing -> case i of
+                                                      XLabel _ ->
+                                                        if entryDepth < 0
+                                                          then case auditMode of
+                                                            DeferredSavedAudit ->
+                                                              if L.not (L.null pushed)
+                                                                then Left "deferred function cannot push in entry prologue"
+                                                                else depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask pushed pushedMask rest
+                                                            _ -> depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask pushed pushedMask rest
+                                                          else
+                                                            if terminated
+                                                              then depthAt cc auditMode positions entryDepth entrySub entryDepth entrySub entryUnprobed entryUnprobed 0 0 False False False entryPrologueMask entryPushed entryPushedMask entryPushed entryPushedMask rest
+                                                              else
+                                                                if depth == entryDepth && subDepth == entrySub && unprobedSub == entryUnprobed && eqIntList pushed entryPushed
+                                                                  then depthAt cc auditMode positions entryDepth entrySub entryDepth entrySub entryUnprobed entryUnprobed 0 0 False False False entryPrologueMask entryPushed entryPushedMask entryPushed entryPushedMask rest
+                                                                  else Left "block entered at inconsistent stack depth"
+                                                      XPush r ->
+                                                        if subDepth /= 0
+                                                          then Left "push after sub rsp"
+                                                          else case r of
+                                                            R n -> case checkPushRegErr cc auditMode entryDepth inPrologue pushedMask n of
+                                                              Just err -> Left err
+                                                              Nothing ->
+                                                                let nextDepth = depth + 8
+                                                                    nextMask = orInt pushedMask (bit n)
+                                                                    nextPrologueMask = if inPrologue then orInt entryPrologueMask (bit n) else entryPrologueMask
+                                                                    nextPushed = n : pushed
+                                                                 in seq nextDepth (seq nextMask (seq nextPrologueMask (seq nextPushed (depthAt cc auditMode positions nextDepth 0 entryDepth entrySub entryUnprobed 0 0 0 False False inPrologue nextPrologueMask nextPushed nextMask entryPushed entryPushedMask rest))))
+                                                            _ -> Left "PUSH requires 64-bit general register"
+                                                      XPop r ->
+                                                        if isRSPReg r
+                                                          then Left "unexpected write to RSP"
+                                                          else
+                                                            if subDepth /= 0 || depth < 8
+                                                              then Left "invalid pop stack state"
+                                                              else case r of
+                                                                R n -> case pushed of
+                                                                  top : more ->
+                                                                    if top == n
+                                                                      then
+                                                                        let nextDepth = depth - 8
+                                                                            nextMask = without pushedMask (bit n)
+                                                                            nextEpiloguePop = case auditMode of
+                                                                              NormalSavedAudit _ -> True
+                                                                              _ -> False
+                                                                         in seq nextDepth (seq nextMask (depthAt cc auditMode positions nextDepth 0 entryDepth entrySub entryUnprobed 0 0 0 False nextEpiloguePop False entryPrologueMask more nextMask entryPushed entryPushedMask rest))
+                                                                      else Left "pop register does not match pushed register order"
+                                                                  [] -> Left "pop without matching push"
+                                                                _ -> Left "POP requires 64-bit general register"
+                                                      XMov d s ->
+                                                        if isRSPReg d
+                                                          then Left "unexpected write to RSP"
+                                                          else
+                                                            let keepPrologue =
+                                                                  if inPrologue
+                                                                    then
+                                                                      if isRegR 5 d
+                                                                        then
+                                                                          if isRegR 4 s
+                                                                            then case cc of
                                                                               ABIWin64 -> eqIntList pushed [5]
                                                                               ABISysV64 -> False
-                                                                       in if keepPrologue
-                                                                            then depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False False True entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                            else ordinary
-                                                                    XMovImm32 (R 0) n ->
-                                                                      finishPrologue
-                                                                        ( let nextPending = case cc of
-                                                                                ABIWin64 -> if subDepth == 0 && n >= 4096 then n else 0
-                                                                                ABISysV64 -> 0
-                                                                           in depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub nextPending 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                        )
-                                                                    XSubI (R 4) n ->
-                                                                      finishPrologue
-                                                                        ( if n < 0
-                                                                            then Left "negative sub rsp amount"
-                                                                            else case cc of
-                                                                              ABIWin64 ->
-                                                                                if probed > 0
-                                                                                  then depthAt cc auditMode positions (depth + n) (subDepth + n) entryDepth entrySub entryUnprobed 0 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                                  else
-                                                                                    if n >= 4096 || unprobedSub + n >= 4096
-                                                                                      then Left "Win64 sub rsp >= 4096 without matching ___chkstk_ms probe"
-                                                                                      else depthAt cc auditMode positions (depth + n) (subDepth + n) entryDepth entrySub entryUnprobed (unprobedSub + n) 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                              ABISysV64 ->
-                                                                                depthAt cc auditMode positions (depth + n) (subDepth + n) entryDepth entrySub entryUnprobed 0 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                        )
-                                                                    XAddI (R 4) n ->
-                                                                      finishPrologue
-                                                                        ( if n < 0 || n > subDepth || n > depth
-                                                                            then Left "invalid add rsp amount"
-                                                                            else
-                                                                              let nextUnprobed = if n >= unprobedSub then 0 else unprobedSub - n
-                                                                               in depthAt cc auditMode positions (depth - n) (subDepth - n) entryDepth entrySub entryUnprobed nextUnprobed 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                        )
-                                                                    XCallSym target ->
-                                                                      if eqString target "___chkstk_ms"
-                                                                        then
-                                                                          finishPrologue
-                                                                            ( case cc of
-                                                                                ABISysV64 -> Left "___chkstk_ms probe is only valid under ABIWin64"
-                                                                                ABIWin64 ->
-                                                                                  if subDepth == 0 && pendingRax >= 4096
-                                                                                    then depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed 0 0 pendingRax False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
-                                                                                    else Left "invalid Win64 ___chkstk_ms probe placement or size"
-                                                                            )
-                                                                        else callCheck
-                                                                    XCallReg _ -> callCheck
-                                                                    XRet -> exit
-                                                                    XJmpSym _ -> exit
-                                                                    XJmpReg _ -> exit
-                                                                    XUd2 -> finishPrologue (depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed 0 0 0 True False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest)
-                                                                    _ ->
-                                                                      if writesRSP i
-                                                                        then Left "unexpected write to RSP"
-                                                                        else case Layout.branch i of
-                                                                          Layout.Unconditional label -> jump label True
-                                                                          Layout.Conditional label _ -> jump label False
-                                                                          Layout.Ordinary -> ordinary
-                                                                )
-                                                            )
-                                                        )
-                                                    )
+                                                                            else False
+                                                                        else False
+                                                                    else False
+                                                             in if keepPrologue
+                                                                  then depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False False True entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                                  else depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      XMovImm32 d n ->
+                                                        if isRSPReg d
+                                                          then Left "unexpected write to RSP"
+                                                          else
+                                                            if isRegR 0 d
+                                                              then
+                                                                let nextPending = case cc of
+                                                                      ABIWin64 -> if subDepth == 0 && n >= 4096 then n else 0
+                                                                      ABISysV64 -> 0
+                                                                 in seq nextPending (depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub nextPending 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest)
+                                                              else depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      XSubI d n ->
+                                                        if isRegR 4 d
+                                                          then
+                                                            if n < 0
+                                                              then Left "negative sub rsp amount"
+                                                              else case cc of
+                                                                ABIWin64 ->
+                                                                  if probed > 0
+                                                                    then
+                                                                      let nextDepth = depth + n
+                                                                          nextSub = subDepth + n
+                                                                       in seq nextDepth (seq nextSub (depthAt cc auditMode positions nextDepth nextSub entryDepth entrySub entryUnprobed 0 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest))
+                                                                    else
+                                                                      if n >= 4096 || unprobedSub + n >= 4096
+                                                                        then Left "Win64 sub rsp >= 4096 without matching ___chkstk_ms probe"
+                                                                        else
+                                                                          let nextDepth = depth + n
+                                                                              nextSub = subDepth + n
+                                                                              nextUnprobed = unprobedSub + n
+                                                                           in seq nextDepth (seq nextSub (seq nextUnprobed (depthAt cc auditMode positions nextDepth nextSub entryDepth entrySub entryUnprobed nextUnprobed 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest)))
+                                                                ABISysV64 ->
+                                                                  let nextDepth = depth + n
+                                                                      nextSub = subDepth + n
+                                                                   in seq nextDepth (seq nextSub (depthAt cc auditMode positions nextDepth nextSub entryDepth entrySub entryUnprobed 0 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest))
+                                                          else
+                                                            if isRSPReg d
+                                                              then Left "unexpected write to RSP"
+                                                              else depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      XAddI d n ->
+                                                        if isRegR 4 d
+                                                          then
+                                                            if n < 0 || n > subDepth || n > depth
+                                                              then Left "invalid add rsp amount"
+                                                              else
+                                                                let nextDepth = depth - n
+                                                                    nextSub = subDepth - n
+                                                                    nextUnprobed = if n >= unprobedSub then 0 else unprobedSub - n
+                                                                 in seq nextDepth (seq nextSub (seq nextUnprobed (depthAt cc auditMode positions nextDepth nextSub entryDepth entrySub entryUnprobed nextUnprobed 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest)))
+                                                          else
+                                                            if isRSPReg d
+                                                              then Left "unexpected write to RSP"
+                                                              else depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      XCallSym target ->
+                                                        if eqString target "___chkstk_ms"
+                                                          then case cc of
+                                                            ABISysV64 -> Left "___chkstk_ms probe is only valid under ABIWin64"
+                                                            ABIWin64 ->
+                                                              if subDepth == 0 && pendingRax >= 4096
+                                                                then depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed 0 0 pendingRax False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                                else Left "invalid Win64 ___chkstk_ms probe placement or size"
+                                                          else case checkCallErr cc depth subDepth of
+                                                            Just err -> Left err
+                                                            Nothing -> depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      XCallReg _ -> case checkCallErr cc depth subDepth of
+                                                        Just err -> Left err
+                                                        Nothing -> depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      XRet -> case checkExitErr depth subDepth pushed of
+                                                        Just err -> Left err
+                                                        Nothing -> depthAt cc auditMode positions 0 0 entryDepth entrySub entryUnprobed 0 0 0 True False False entryPrologueMask [] 0 entryPushed entryPushedMask rest
+                                                      XJmpSym _ -> case checkExitErr depth subDepth pushed of
+                                                        Just err -> Left err
+                                                        Nothing -> depthAt cc auditMode positions 0 0 entryDepth entrySub entryUnprobed 0 0 0 True False False entryPrologueMask [] 0 entryPushed entryPushedMask rest
+                                                      XJmpReg _ -> case checkExitErr depth subDepth pushed of
+                                                        Just err -> Left err
+                                                        Nothing -> depthAt cc auditMode positions 0 0 entryDepth entrySub entryUnprobed 0 0 0 True False False entryPrologueMask [] 0 entryPushed entryPushedMask rest
+                                                      XUd2 -> depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed 0 0 0 True False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                                      _ ->
+                                                        if writesRSP i
+                                                          then Left "unexpected write to RSP"
+                                                          else case Layout.branch i of
+                                                            Layout.Unconditional label -> case checkBranchErr positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub pushed entryPushed label of
+                                                              Just err -> Left err
+                                                              Nothing -> depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 True False False entryPrologueMask pushed pushedMask pushed pushedMask rest
+                                                            Layout.Conditional label _ -> case checkBranchErr positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub pushed entryPushed label of
+                                                              Just err -> Left err
+                                                              Nothing -> depthAt cc auditMode positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 False False False entryPrologueMask pushed pushedMask pushed pushedMask rest
+                                                            Layout.Ordinary -> depthAt cc auditMode positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated False False entryPrologueMask pushed pushedMask entryPushed entryPushedMask rest
+                                            )
+                                        )
                                     )
                                 )
                             )

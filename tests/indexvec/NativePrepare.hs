@@ -3304,6 +3304,21 @@ checkWaveB2bShrinkWrap = do
         && eSysNormFP1 == "invalid fixed frame pointer flag for calling convention"
         && eSysTransFP == "invalid transient frame layout"
         && eSysTransRbp == "invalid saved GP register in transient frame"
+    -- O(1) stack regression for X86_64.MachineVerify.depthAt on 35,000-inst functions.
+    let mkNops k acc =
+          if k <= (0 :: Int)
+            then acc
+            else
+              let next = X64Phys.XNop : acc
+               in seq next (mkNops (k - 1) next)
+        longNops = mkNops 35000
+    checked (X64Verify.verifyStackSaved X64Phys.ABISysV64 0 False (X64Phys.XLabel 0 : longNops [X64Phys.XRet]))
+    checked (X64Verify.verifyStackSaved X64Phys.ABISysV64 (X64Alloc.bit 5) False (X64Phys.XPush X64Phys.rbp : X64Phys.XLabel 0 : longNops [X64Phys.XPop X64Phys.rbp, X64Phys.XRet]))
+    checked (X64Verify.verifyStackSaved X64Phys.ABISysV64 0 True (X64Phys.XLabel 0 : longNops [X64Phys.XRet]))
+    checked (X64Verify.verifyStackSaved X64Phys.ABIWin64 0 False (X64Phys.XLabel 0 : longNops [X64Phys.XRet]))
+    checked (X64Verify.verifyStackSaved X64Phys.ABIWin64 (X64Alloc.bit 3) False (X64Phys.XPush X64Phys.rbp : X64Phys.XMov X64Phys.rbp X64Phys.rsp : X64Phys.XPush X64Phys.rbx : X64Phys.XLabel 0 : longNops [X64Phys.XPop X64Phys.rbx, X64Phys.XPop X64Phys.rbp, X64Phys.XRet]))
+    eLongLate <- expectError (X64Verify.verifyStackSaved X64Phys.ABISysV64 0 False (X64Phys.XLabel 0 : longNops [X64Phys.XMov X64Phys.rbp X64Phys.rax, X64Phys.XRet]))
+    assert "X86_64.MachineVerify.depthAt detects late unsaved write on 35k-inst stream" (eLongLate == "instruction writes unsaved non-volatile GP register")
     pure ()
 
   -- 2. Call count boundaries: 0 (leaf) / 1 (Rule A) / 24 (Rule B max) / 25 (rejected).
