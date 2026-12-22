@@ -138,6 +138,30 @@
 #endif
 #endif
 
+/* Capture unmangled x86_64 RBP before setjmp: Linux glibc setjmp applies
+ * PTR_MANGLE to RBP in jmp_buf, which would hide live heap pointers held in
+ * RBP when generated code uses RBP as a callee-saved GP register (PR-B3d).
+ * SysV ABI boundary: if %rbp is unmodified on entry to the GC helper, movq %rbp
+ * captures it; if an intervening prologue saves and overwrites %rbp, the saved
+ * slot lies above the stack scan start and is visited by the stack scan (except
+ * when stack_top falls outside [old_stack_low, old_stack_bottom), e.g., an ASan
+ * UAR fake stack, where old_scan_c_stack falls back to real-stack &regs).
+ * Restricted to non-Windows LP64 x86_64; Arm64 and Win64 use a no-op macro. */
+#ifndef MLF_CAPTURE_X86_64_RBP
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define MLF_CAPTURE_X86_64_RBP(dst) __asm__ volatile("movq %%rbp, %0" : "=r"(dst))
+#else
+#define MLF_CAPTURE_X86_64_RBP(dst) ((void)(dst))
+#endif
+#endif
+
+#if defined(MLF_OLDGEN_TEST_HOOKS)
+static uintptr_t old_test_rbp_masked;
+static uintptr_t old_test_rbp_mask;
+static int old_test_rbp_override;
+#endif
+
 /* ============================================================================
  * Bit & Raw Allocator Helpers (explicit libc calls; never GC-macro-redirected)
  * ============================================================================ */
@@ -1090,7 +1114,7 @@ static OldSpanMeta *old_acquire_free_span(OldSpanKind kind, uint8_t size_class) 
 }
 
 /* Forward declaration for watermark trigger inside refill */
-static void old_collect_internal(void);
+static MLF_NOINLINE void old_collect_internal(void);
 
 static int old_activate_recycled_span(OldSizePool *pool, OldSpanMeta *sp) {
     OldChunkHeader *ch = old_span_chunk(sp);
@@ -1756,7 +1780,7 @@ static void old_mark_conservative_word(uintptr_t w) {
     }
 }
 
-static MLF_NOINLINE MLF_NO_ASAN void old_scan_c_stack(uintptr_t stack_top) {
+static MLF_NOINLINE MLF_NO_ASAN void old_scan_c_stack(uintptr_t stack_top, uintptr_t caller_rbp, uintptr_t caller_rbp_mask) {
     jmp_buf regs;
     memset(&regs, 0, sizeof regs);
     (void)setjmp(regs);
@@ -1768,24 +1792,25 @@ static MLF_NOINLINE MLF_NO_ASAN void old_scan_c_stack(uintptr_t stack_top) {
         memcpy(&w, (const char *)&regs + i * sizeof(uintptr_t), sizeof w);
         old_mark_conservative_word(w);
     }
-    if (!old_stack_bottom) return;
-
-    /* Scan from caller frame (stack_top) to old_stack_bottom so GC-internal
-     * callees (old_flush_all_active_pools, old_scan_c_stack) never self-pin dead spans!
-     * Validate stack_top against [old_stack_low, old_stack_bottom) so ASan fake-stack
-     * addresses safely fall back to real C stack &regs. */
-    uintptr_t sb = old_stack_bottom;
-    uintptr_t sp = stack_top;
-    if (!sp || (old_stack_low && (sp < old_stack_low || sp >= sb))) {
-        sp = (uintptr_t)&regs;
+    if (old_stack_bottom) {
+        /* Scan from caller frame (stack_top) to old_stack_bottom so GC-internal
+         * callees (old_flush_all_active_pools, old_scan_c_stack) never self-pin dead spans!
+         * Validate stack_top against [old_stack_low, old_stack_bottom) so ASan fake-stack
+         * addresses safely fall back to real C stack &regs. */
+        uintptr_t sb = old_stack_bottom;
+        uintptr_t sp = stack_top;
+        if (!sp || (old_stack_low && (sp < old_stack_low || sp >= sb))) {
+            sp = (uintptr_t)&regs;
+        }
+        uintptr_t lo = (sp < sb ? sp : sb) & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
+        uintptr_t hi = (sp < sb ? sb : sp) & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
+        for (uintptr_t cur = lo; cur < hi; cur += sizeof(uintptr_t)) {
+            uintptr_t w = 0;
+            memcpy(&w, (const void *)cur, sizeof w);
+            old_mark_conservative_word(w);
+        }
     }
-    uintptr_t lo = (sp < sb ? sp : sb) & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
-    uintptr_t hi = (sp < sb ? sb : sp) & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
-    for (uintptr_t cur = lo; cur < hi; cur += sizeof(uintptr_t)) {
-        uintptr_t w = 0;
-        memcpy(&w, (const void *)cur, sizeof w);
-        old_mark_conservative_word(w);
-    }
+    if (caller_rbp) old_mark_conservative_word(caller_rbp ^ caller_rbp_mask);
 }
 
 /* ============================================================================
@@ -2046,7 +2071,7 @@ static size_t old_growth_after_sweep(size_t live_bytes, size_t mapped_bytes, siz
     return thresh;
 }
 
-static void old_collect_internal(void) {
+static MLF_NOINLINE void old_collect_internal(void) {
     if (old_in_gc || old_in_nursery_gc) return;
     old_in_gc = 1;
     old_major_gc_pending = 0;
@@ -2062,7 +2087,18 @@ static void old_collect_internal(void) {
     /* 2. Root marking: conservative C stack + exact runtime/nursery roots. */
     old_mark_top = 0u;
     old_mark_overflow = 0;
-    old_scan_c_stack((uintptr_t)&t_start);
+    uintptr_t caller_rbp = 0u;
+    uintptr_t caller_rbp_mask = 0u;
+#if defined(MLF_OLDGEN_TEST_HOOKS)
+    if (MLF_UNLIKELY(old_test_rbp_override)) {
+        caller_rbp = old_test_rbp_masked;
+        caller_rbp_mask = old_test_rbp_mask;
+    } else
+#endif
+    {
+        MLF_CAPTURE_X86_64_RBP(caller_rbp);
+    }
+    old_scan_c_stack((uintptr_t)&t_start, caller_rbp, caller_rbp_mask);
     if (old_hooks.trace_roots) old_hooks.trace_roots();
     old_drain_mark_stack();
 
