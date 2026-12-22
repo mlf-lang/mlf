@@ -62,22 +62,31 @@ same a b = case a of
     Register y -> regKey x == regKey y
     _ -> False
 
--- Materialize a 64-bit/32-bit/F64 constant without modifying RFLAGS.
--- Uses R10 as scratch when materializing a non-zero F64 bit pattern.
+-- Materialize a 64-bit/32-bit/F64 constant. Modifies RFLAGS when
+-- materializing 0 into a GP register via `xor e, e` (which also zero-extends
+-- the upper 32 bits of the corresponding 64-bit register); callers must NEVER
+-- invoke `constant` across a live RFLAGS window. Uses R10 as scratch when
+-- materializing a non-zero F64 bit pattern.
 constant :: X64Reg -> Int -> [X64Inst]
 constant r n = case r of
   XMM _ ->
     if n == 0
       then [XXorPD r r]
       else L.append (constant r10 n) [XMovqToXmm r r10]
-  E _ -> [XMovImm32 r (andInt n 4294967295)]
+  E d ->
+    if n == 0
+      then [XXor (E d) (E d)]
+      else [XMovImm32 r (andInt n 4294967295)]
   R d ->
-    if n >= 0 && n <= 4294967295
-      then [XMovImm32 (E d) n]
+    if n == 0
+      then [XXor (E d) (E d)]
       else
-        if fitsImm32 n
-          then [XMovImm32 r n]
-          else [XMovAbs r n]
+        if n >= 0 && n <= 4294967295
+          then [XMovImm32 (E d) n]
+          else
+            if fitsImm32 n
+              then [XMovImm32 r n]
+              else [XMovAbs r n]
   _ -> []
 
 registerCopy :: X64Reg -> X64Reg -> [X64Inst]

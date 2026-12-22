@@ -63,6 +63,7 @@ data MachineInst
   | ShiftVar ShiftOp X64Reg X64Reg X64Reg
   | DivRem DivOp X64Reg X64Reg X64Reg
   | Overflow OverflowOp X64Reg X64Reg X64Reg X64Reg
+  | OverflowImm OverflowOp X64Reg X64Reg X64Reg Int
   | FAlu FAluOp X64Reg X64Reg X64Reg
   | Unary UnaryOp X64Reg X64Reg
   | ICmp Cond X64Reg X64Reg X64Reg
@@ -75,6 +76,8 @@ data MachineInst
   | Store Int X64Reg X64Reg Int
   | StoreImm Int X64Reg Int Int
   | BranchNZ X64Reg Int Int
+  | BranchOverflow OverflowOp X64Reg X64Reg X64Reg Int Int
+  | BranchOverflowImm OverflowOp X64Reg X64Reg Int Int Int
   | BranchCmp Cond X64Reg X64Reg Int Int
   | BranchCmpImm Cond X64Reg Int Int Int
   | BranchTestImm Cond X64Reg Int Int Int
@@ -177,6 +180,7 @@ operands inst = case inst of
   ShiftVar _ d a b -> ([a, b], [d])
   DivRem _ d a b -> ([a, b], [d])
   Overflow _ d f a b -> ([a, b], [d, f])
+  OverflowImm _ d f a _ -> ([a], [d, f])
   FAlu _ d a b -> ([a, b], [d])
   Unary _ d a -> ([a], [d])
   ICmp _ d a b -> ([a, b], [d])
@@ -187,6 +191,8 @@ operands inst = case inst of
   Store _ val base _ -> ([val, base], [])
   StoreImm _ base _ _ -> ([base], [])
   BranchNZ p _ _ -> ([p], [])
+  BranchOverflow _ d a b _ _ -> ([a, b], [d])
+  BranchOverflowImm _ d a _ _ _ -> ([a], [d])
   BranchCmp _ a b _ _ -> ([a, b], [])
   BranchCmpImm _ a _ _ _ -> ([a], [])
   BranchTestImm _ a _ _ _ -> ([a], [])

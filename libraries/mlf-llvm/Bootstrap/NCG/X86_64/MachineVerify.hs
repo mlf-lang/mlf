@@ -216,6 +216,12 @@ instruction policy returns (State ended inSwitch pendingTmp switchDefs targets) 
                   then next
                   else Invalid "invalid Overflow operands"
               )
+          OverflowImm _ d f a imm ->
+            checkNotSwitch
+              ( if isVInt d && isVE f && isVInt a && fitsImm32 imm && unique [d, f]
+                  then next
+                  else Invalid "invalid OverflowImm operands"
+              )
           FAlu _ d a b -> checkNotSwitch (if isVFP d && isVFP a && isVFP b then next else Invalid "invalid FAlu operands")
           Unary op d a ->
             checkNotSwitch
@@ -269,6 +275,18 @@ instruction policy returns (State ended inSwitch pendingTmp switchDefs targets) 
                   else Invalid "invalid StoreImm"
               )
           BranchNZ p yes no -> checkNotSwitch (if isVGP p then twoEdges yes no else Invalid "invalid BranchNZ")
+          BranchOverflow _ d a b yes no ->
+            checkNotSwitch
+              ( if isVInt d && isVInt a && isVInt b
+                  then twoEdges yes no
+                  else Invalid "invalid BranchOverflow operands"
+              )
+          BranchOverflowImm _ d a imm yes no ->
+            checkNotSwitch
+              ( if isVInt d && isVInt a && fitsImm32 imm
+                  then twoEdges yes no
+                  else Invalid "invalid BranchOverflowImm operands"
+              )
           BranchCmp _ a b yes no -> checkNotSwitch (if sameVGP a b then twoEdges yes no else Invalid "invalid BranchCmp")
           BranchCmpImm _ a imm yes no ->
             checkNotSwitch

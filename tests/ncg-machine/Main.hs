@@ -30,14 +30,19 @@ import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
+import qualified Bootstrap.NCG.X86_64.AllocDense as X86Dense
+import qualified Bootstrap.NCG.X86_64.Encode as X86Encode
+import qualified Bootstrap.NCG.X86_64.Fixup as X86Fixup
 import qualified Bootstrap.NCG.X86_64.Frame as X86Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X86Lower
+import qualified Bootstrap.NCG.X86_64.LowerMoves as X86Moves
 import qualified Bootstrap.NCG.X86_64.Machine as X86Machine
 import qualified Bootstrap.NCG.X86_64.MachineVerify as X86Verify
 import qualified Bootstrap.NCG.X86_64.Physical as X64
 import qualified Bootstrap.NCG.X86_64.Profile as X86Profile
 import qualified Bootstrap.NCG.X86_64.Select as X86Select
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Verify as NativeVerify
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import qualified IntegerMatrix
@@ -1045,6 +1050,426 @@ win64BigFrame =
         (LRet [LReg 13])
     ]
 
+prB3d2ZeroConst :: LowFunction
+prB3d2ZeroConst =
+  LowFunction
+    "prB3d2ZeroConst"
+    True
+    [(0, LI64), (1, LF64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI64 LAdd (LReg 0) (LImm 0),
+          LCmp 3 LI64 LEq (LReg 2) (LImm 0),
+          LSelect 4 LI64 (LReg 3) (LImm 0) (LReg 0),
+          LSelect 5 LF64 (LReg 3) (LBits 0) (LReg 1),
+          LUnary 6 LI64 (LBitcast LF64) (LReg 5),
+          LBin 7 LI64 LAdd (LReg 4) (LReg 6)
+        ]
+        (LRet [LReg 7])
+    ]
+
+prB3d2BranchOverflowSubMin :: LowFunction
+prB3d2BranchOverflowSubMin =
+  LowFunction
+    "prB3d2BranchOverflowSubMin"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LSub (LReg 0) (LImm (0 - 2147483648))] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+      LowBlock 2 [] [] (LRet [LReg 1])
+    ]
+
+prB3d2BranchOverflowMulUnfused :: LowFunction
+prB3d2BranchOverflowMulUnfused =
+  LowFunction
+    "prB3d2BranchOverflowMulUnfused"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 2 3 LMul (LReg 0) (LReg 1),
+          LBin 4 LI64 LOr (LReg 2) (LImm 1)
+        ]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 7)]),
+      LowBlock 2 [] [] (LRet [LReg 4])
+    ]
+
+prB3d2SelectAliases :: LowFunction
+prB3d2SelectAliases =
+  LowFunction
+    "prB3d2SelectAliases"
+    True
+    [(0, LI64), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 3 LI64 LSLt (LReg 0) (LReg 1),
+          LSelect 4 LI64 (LReg 3) (LReg 0) (LReg 1),
+          LSelect 5 LI64 (LReg 3) (LReg 1) (LReg 4),
+          LSelect 6 LI64 (LReg 3) (LReg 4) (LReg 4),
+          LSelect 7 LI64 (LReg 3) (LReg 2) (LReg 5),
+          LBin 8 LI64 LAdd (LReg 6) (LReg 7)
+        ]
+        (LRet [LReg 8])
+    ]
+
+prB3d2DeferredNoRedirect :: LowFunction
+prB3d2DeferredNoRedirect =
+  LowFunction
+    "prB3d2DeferredNoRedirect"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 2 LI64 LEq (LReg 0) (LImm 0)
+        ]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        []
+        (LRet [LReg 1]),
+      LowBlock
+        2
+        []
+        [ LCall [(3, LI64)] (LSymbol "hostUnary") [(LI64, LReg 0)]
+        ]
+        (LJump (LowEdge 3 [LReg 3])),
+      LowBlock
+        3
+        [(4, LI64)]
+        [ LBin 5 LI64 LAdd (LReg 4) (LReg 1)
+        ]
+        (LRet [LReg 5])
+    ]
+
+prB3d2SelectPredAlias :: LowFunction
+prB3d2SelectPredAlias =
+  LowFunction
+    "prB3d2SelectPredAlias"
+    True
+    [(0, LI64), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 3 LI64 LNe (LReg 0) (LImm 0),
+          LSelect 4 LI64 (LReg 3) (LReg 1) (LReg 2)
+        ]
+        (LRet [LReg 4])
+    ]
+
+prB3d2AllocaEdgeDense :: LowFunction
+prB3d2AllocaEdgeDense =
+  LowFunction
+    "prB3d2AllocaEdgeDense"
+    True
+    []
+    [LI64]
+    [ LowBlock 0 [] [LAlloca 0 8 8] (LJump (LowEdge 1 [LReg 0])),
+      LowBlock 1 [(1, LPtr)] [LStore LI64 (LImm 7) (LReg 1) 0, LLoad 2 LI64 (LReg 1) 0] (LRet [LReg 2])
+    ]
+
+prB3d2AllocaEdgeSparse :: LowFunction
+prB3d2AllocaEdgeSparse =
+  LowFunction
+    "prB3d2AllocaEdgeSparse"
+    True
+    []
+    [LI64]
+    [ LowBlock 0 [] [LAlloca 0 8 8] (LJump (LowEdge 1 [LReg 0])),
+      LowBlock 1 [(1000000, LPtr)] [LStore LI64 (LImm 7) (LReg 1000000) 0, LLoad 1000001 LI64 (LReg 1000000) 0] (LRet [LReg 1000001])
+    ]
+
+prB3d2OverflowFlagSecondUse :: LowFunction
+prB3d2OverflowFlagSecondUse =
+  LowFunction
+    "prB3d2OverflowFlagSecondUse"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LAdd (LReg 0) (LImm 7)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [LUnary 3 LI64 (LZExt LI1) (LReg 2)] (LRet [LReg 3]),
+      LowBlock 2 [] [LUnary 4 LI64 (LZExt LI1) (LReg 2), LBin 5 LI64 LAdd (LReg 1) (LReg 4)] (LRet [LReg 5])
+    ]
+
+prB3d2Checks :: Bool
+prB3d2Checks =
+  let noPriv _ = Nothing
+      strictPol = X86Verify.StrictReturns noPriv
+      isLeft r = case r of
+        Left _ -> True
+        Right _ -> False
+      isNothing m = case m of
+        Nothing -> True
+        Just _ -> False
+      hasSubImm n xs =
+        L.any
+          ( \i -> case i of
+              X64.XSubI _ m -> m == n
+              _ -> False
+          )
+          xs
+      hasAddImm xs =
+        L.any
+          ( \i -> case i of
+              X64.XAddI _ _ -> True
+              _ -> False
+          )
+          xs
+      hasLea xs =
+        L.any
+          ( \i -> case i of
+              X64.XLea _ _ _ -> True
+              _ -> False
+          )
+          xs
+      hasJccO xs =
+        L.any
+          ( \i -> case i of
+              X64.XJcc X64.CO _ -> True
+              X64.XJcc X64.CNO _ -> True
+              _ -> False
+          )
+          xs
+      hasSetO xs =
+        L.any
+          ( \i -> case i of
+              X64.XSetCC X64.CO _ -> True
+              _ -> False
+          )
+          xs
+      hasTestI xs =
+        L.any
+          ( \i -> case i of
+              X64.XTestI _ _ -> True
+              _ -> False
+          )
+          xs
+      hasXorZero d xs =
+        L.any
+          ( \i -> case i of
+              X64.XXor (X64.E a) (X64.E b) -> a == d && b == d
+              _ -> False
+          )
+          xs
+      hasCallArg want blocks =
+        L.any
+          ( \(X86Machine.MachineBlock _ body _) ->
+              L.any
+                ( \i -> case i of
+                    X86Machine.Call _ _ [(_, X86Machine.Reg (X64.VInt a))] -> a == want
+                    _ -> False
+                )
+                body
+          )
+          blocks
+      isR10Move i = case i of
+        X64.XMov (X64.R 10) _ -> True
+        X64.XMov (X64.E 10) _ -> True
+        X64.XMov _ (X64.R 10) -> True
+        X64.XMov _ (X64.E 10) -> True
+        X64.XSetCC _ (X64.E 10) -> True
+        X64.XMovZX8 (X64.E 10) _ -> True
+        _ -> False
+      isR11Move i = case i of
+        X64.XMov (X64.R 11) _ -> True
+        X64.XMov (X64.E 11) _ -> True
+        X64.XMov _ (X64.R 11) -> True
+        X64.XMov _ (X64.E 11) -> True
+        _ -> False
+      mkEnv cc slots entries =
+        let alloc = X86Alloc.Allocation (X86Alloc.Sparse (IM.fromList entries)) slots 0
+            bytes = slots * 8 + (if remInt (slots * 8) 16 == 0 then 0 else 8)
+            frame = X86Frame.Frame cc [] bytes 0 IM.empty 0 False
+         in (frame, X86Moves.Env cc alloc frame Nothing)
+      validPos cc fn = case X86Select.selectFunction fn of
+        Left _ -> False
+        Right m -> case X86Lower.assignMachineWith cc strictPol m of
+          Left _ -> False
+          Right assigned@(X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ _ saved) _ _ transient)) ->
+            case X86Lower.emitAssigned m assigned of
+              Left _ -> False
+              Right pos -> L.not (isLeft (X86Verify.verifyPositionedSaved cc saved (L.not (IM.null transient)) pos))
+      checkCC cc =
+        let (f0, e0) = mkEnv cc 0 [(0, X86Alloc.GP 0), (1, X86Alloc.GP 1), (2, X86Alloc.GP 2)]
+            (fS, eS) = mkEnv cc 2 [(0, X86Alloc.GP 0), (1, X86Alloc.GP 1), (2, X86Alloc.Spill 0), (3, X86Alloc.Spill 1)]
+            validPhys frame xs = L.not (isLeft (X86Verify.verifyPhysical cc (L.concat [X86Frame.prologue frame, xs, X86Frame.epilogue frame, [X64.XRet]])))
+            zeroOk =
+              let sameBytes xs ys = case (xs, ys) of
+                    ([], []) -> True
+                    (x : xt, y : yt) -> x == y && sameBytes xt yt
+                    _ -> False
+                  encBytes inst want = case X86Encode.encode inst 0 of
+                    Right enc -> sameBytes (X86Encode.encodedToBytes enc) want
+                    Left _ -> False
+               in hasXorZero 0 (X86Moves.constant X64.rax 0)
+                    && hasXorZero 8 (X86Moves.constant (X64.R 8) 0)
+                    && hasXorZero 15 (X86Moves.constant (X64.R 15) 0)
+                    && encBytes (X64.XXor (X64.E 8) (X64.E 8)) [0x45, 0x31, 0xc0]
+                    && encBytes (X64.XXor (X64.E 15) (X64.E 15)) [0x45, 0x31, 0xff]
+                    && ( case X86Moves.constant (X64.XMM 0) 0 of
+                           [X64.XXorPD (X64.XMM 0) (X64.XMM 0)] -> True
+                           _ -> False
+                       )
+            cmpOk = case (X86Lower.lowerInst e0 (X86Machine.ICmp X64.CE (X64.VE 0) (X64.VInt 1) (X64.VInt 2)), X86Lower.lowerInst e0 (X86Machine.ICmpImm X64.CL (X64.VE 0) (X64.VInt 1) 7)) of
+              (Right i1, Right i2) -> L.not (L.any isR10Move i1) && L.not (L.any isR10Move i2) && validPhys f0 i1 && validPhys f0 i2
+              _ -> False
+            selOk = case ( X86Lower.lowerInst e0 (X86Machine.SelectVal (X64.VInt 0) (X64.VE 2) (X64.VInt 0) (X64.VInt 1)),
+                           X86Lower.lowerInst e0 (X86Machine.SelectVal (X64.VInt 0) (X64.VE 2) (X64.VInt 1) (X64.VInt 0)),
+                           X86Lower.lowerInst e0 (X86Machine.SelectVal (X64.VInt 0) (X64.VE 0) (X64.VInt 1) (X64.VInt 2)),
+                           X86Lower.lowerInst eS (X86Machine.SelectVal (X64.VInt 0) (X64.VE 1) (X64.VInt 2) (X64.VInt 3))
+                         ) of
+              (Right s1, Right s2, Right s3, Right s4) ->
+                ( case s1 of
+                    [X64.XTest (X64.E 2) (X64.E 2), X64.XCmov X64.CE (X64.R 0) (X64.R 1)] -> True
+                    _ -> False
+                )
+                  && ( case s2 of
+                         [X64.XTest (X64.E 2) (X64.E 2), X64.XCmov X64.CNE (X64.R 0) (X64.R 1)] -> True
+                         _ -> False
+                     )
+                  && ( case s3 of
+                         [X64.XTest (X64.E 0) (X64.E 0), X64.XMov (X64.R 0) (X64.R 1), X64.XCmov X64.CE (X64.R 0) (X64.R 2)] -> True
+                         _ -> False
+                     )
+                  && L.all (\xs -> L.not (L.any isR10Move xs) && L.not (L.any isR11Move xs)) [s1, s2, s3, s4]
+                  && validPhys f0 s1
+                  && validPhys f0 s2
+                  && validPhys f0 s3
+                  && validPhys fS s4
+              _ -> False
+            mkBrOvf name op rhs =
+              LowFunction
+                name
+                True
+                [(0, LI64), (1, LI64)]
+                [LI64]
+                [ LowBlock 0 [] [LOverflow 2 3 op (LReg 0) rhs] (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+                  LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+                  LowBlock 2 [] [] (LRet [LReg 2])
+                ]
+            ovfOk = case ( X86Lower.lowerFunction cc noPriv (mkBrOvf "badd" LAdd (LReg 1)),
+                           X86Lower.lowerFunction cc noPriv (mkBrOvf "bsub" LSub (LReg 1)),
+                           X86Lower.lowerFunction cc noPriv (mkBrOvf "bmul" LMul (LReg 1)),
+                           X86Lower.lowerFunction cc noPriv prB3d2BranchOverflowSubMin,
+                           X86Lower.lowerFunction cc noPriv prB3d2BranchOverflowMulUnfused
+                         ) of
+              (Right iA, Right iS, Right iM, Right iMin, Right iU) ->
+                hasJccO iA
+                  && L.not (hasSetO iA)
+                  && hasJccO iS
+                  && L.not (hasSetO iS)
+                  && hasJccO iM
+                  && L.not (hasSetO iM)
+                  && hasSubImm (0 - 2147483648) iMin
+                  && L.not (hasAddImm iMin)
+                  && L.not (hasLea iMin)
+                  && hasJccO iMin
+                  && L.not (hasSetO iMin)
+                  && hasSetO iU
+              _ -> False
+            diamondOk = case ( X86Select.selectFunction (guardOne "guardOriginal" 1),
+                               X86Lower.lowerFunction cc noPriv (guardOne "guardOriginal" 1),
+                               X86Select.selectFunction (guardOne "guardShared" 2)
+                             ) of
+              (Right (X86Machine.MachineFunction _ _ _ _ uBs), Right uIs, Right (X86Machine.MachineFunction _ _ _ _ sBs)) ->
+                L.all (\(X86Machine.MachineBlock l _ _) -> l >= 0) uBs
+                  && hasCallArg 5 uBs
+                  && hasTestI uIs
+                  && L.any (\(X86Machine.MachineBlock l _ _) -> l < 0) sBs
+                  && hasCallArg 0 sBs
+              _ -> False
+            posOk =
+              L.all
+                (validPos cc)
+                [ prB3d2ZeroConst,
+                  prB3d2BranchOverflowSubMin,
+                  prB3d2BranchOverflowMulUnfused,
+                  prB3d2OverflowFlagSecondUse,
+                  prB3d2SelectAliases,
+                  prB3d2SelectPredAlias,
+                  prB3d2DeferredNoRedirect,
+                  prB3d2AllocaEdgeDense,
+                  prB3d2AllocaEdgeSparse
+                ]
+            allocaEdgeOk dstId expectDense fn = case NativeVerify.verifyLowWithPolicy True (\_ -> Nothing) fn of
+              Left _ -> False
+              Right () -> case X86Select.selectFunction fn of
+                Left _ -> False
+                Right mfn@(X86Machine.MachineFunction _ _ _ _ (X86Machine.MachineBlock _ body0 _ : _)) ->
+                  (isNothing (X86Dense.prepare cc strictPol mfn) == L.not expectDense)
+                    && case X86Lower.assignMachineWith cc strictPol mfn of
+                      Left _ -> False
+                      Right assigned@(X86Lower.Assigned live (X86Lower.Plan _ (X86Frame.Frame _ _ _ _ offsets _ _) _ _)) ->
+                        IM.member 0 offsets
+                          && L.not (IM.member dstId offsets)
+                          && ( case X86Lower.foldTests live False body0 of
+                                 X86Machine.FrameIndex (X64.VInt 0) 8 8 : X86Machine.Parallel [(X64.VInt d, X86Machine.Reg (X64.VInt 0))] : _ -> d == dstId
+                                 _ -> False
+                             )
+                          && L.not (isLeft (X86Lower.emitAssigned mfn assigned))
+                Right _ -> False
+            allocaOk =
+              allocaEdgeOk 1 True prB3d2AllocaEdgeDense
+                && allocaEdgeOk 1000000 False prB3d2AllocaEdgeSparse
+         in zeroOk && cmpOk && selOk && ovfOk && diamondOk && posOk && allocaOk
+      soleLive = X86Alloc.Ranges (X86Alloc.Sparse (IM.fromList [(1, X86Alloc.Interval 0 4 False 1 0)])) X86Alloc.emptyCrossings
+      callCopy = [X86Machine.Call [(1, LI64)] (X86Machine.Symbol "hostUnary") [], X86Machine.Parallel [(X64.VInt 2, X86Machine.Reg (X64.VInt 1))]]
+      frameCopy = [X86Machine.FrameIndex (X64.VInt 1) 8 8, X86Machine.Parallel [(X64.VInt 2, X86Machine.Reg (X64.VInt 1))]]
+      deferredOk = case X86Lower.foldTests soleLive True callCopy of
+        [X86Machine.Call [(1, LI64)] (X86Machine.Symbol s) [], X86Machine.Parallel [(X64.VInt 2, X86Machine.Reg (X64.VInt 1))]] -> eqString s "hostUnary"
+        _ -> False
+      directCallOk = case X86Lower.foldTests soleLive False callCopy of
+        [X86Machine.Call [(2, LI64)] (X86Machine.Symbol s) []] -> eqString s "hostUnary"
+        _ -> False
+      frameNoRedirectOk = case X86Lower.foldTests soleLive False frameCopy of
+        [X86Machine.FrameIndex (X64.VInt 1) 8 8, X86Machine.Parallel [(X64.VInt 2, X86Machine.Reg (X64.VInt 1))]] -> True
+        _ -> False
+      deferredPlanOk = case X86Select.selectFunction prB3d2DeferredNoRedirect of
+        Left _ -> False
+        Right mfn ->
+          let sysvPlan = case X86Lower.assignMachineWith X64.ABISysV64 strictPol mfn of
+                Left _ -> False
+                Right assigned@(X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation homes _ _) _ _ tMap)) ->
+                  case (IM.lookup 2 tMap, X86Alloc.lookupReg 3 homes, X86Lower.emitAssigned mfn assigned) of
+                    (Just [X86Frame.Frame _ savedRegs _ _ _ _ _], Just (X86Alloc.GP resReg), Right pos) ->
+                      let resSafe = L.not (L.any (\sr -> X86Moves.regKey sr == resReg) savedRegs)
+                          afterCall xs = case xs of
+                            [] -> False
+                            X64.XCallSym s : rest -> if eqString s "hostUnary" then checkRestore (resReg == 0) rest else afterCall rest
+                            _ : rest -> afterCall rest
+                          checkRestore moved xs = case xs of
+                            [] -> moved
+                            X64.XMov (X64.R d) (X64.R 0) : rest -> checkRestore (moved || d == resReg) rest
+                            X64.XPop (X64.R r) : rest ->
+                              if r == resReg || (r == 0 && L.not moved)
+                                then False
+                                else checkRestore moved rest
+                            X64.XLabel _ : _ -> moved
+                            X64.XRet : _ -> moved
+                            X64.XJmp _ : _ -> moved
+                            _ : rest -> checkRestore moved rest
+                       in L.not (IM.null tMap) && resSafe && afterCall (X86Fixup.stream pos)
+                    _ -> False
+              winPlan = case X86Lower.assignMachineWith X64.ABIWin64 strictPol mfn of
+                Left _ -> False
+                Right assigned@(X86Lower.Assigned _ (X86Lower.Plan _ _ _ tMap)) ->
+                  IM.null tMap && L.not (isLeft (X86Lower.emitAssigned mfn assigned))
+           in sysvPlan && winPlan
+      badOvf = X86Machine.MachineFunction "bad_ovf" True [(0, LI64)] [LI64] [X86Machine.MachineBlock 0 [X86Machine.OverflowImm X86Machine.MOAdd (X64.VInt 1) (X64.VE 2) (X64.VInt 0) 2147483648, X86Machine.Return [(LI64, X86Machine.Reg (X64.VInt 1))]] []]
+      badOvfOk = isLeft (X86Verify.verifyMachine X64.ABISysV64 strictPol badOvf) && isNothing (X86Dense.prepare X64.ABISysV64 strictPol badOvf)
+   in checkCC X64.ABISysV64 && checkCC X64.ABIWin64 && deferredOk && directCallOk && frameNoRedirectOk && deferredPlanOk && badOvfOk
+
 commonFixture :: [LowFunction]
 commonFixture =
   [ reverseEdge,
@@ -1052,6 +1477,15 @@ commonFixture =
     multiSiteCold,
     cyclicColdLoop,
     volatileLeafX64,
+    prB3d2ZeroConst,
+    prB3d2BranchOverflowSubMin,
+    prB3d2BranchOverflowMulUnfused,
+    prB3d2OverflowFlagSecondUse,
+    prB3d2SelectAliases,
+    prB3d2SelectPredAlias,
+    prB3d2DeferredNoRedirect,
+    prB3d2AllocaEdgeDense,
+    prB3d2AllocaEdgeSparse,
     guarded,
     terminal True,
     terminal False,
@@ -1659,7 +2093,7 @@ main :: IO ()
 main = do
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
-  if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
+  if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && prB3d2Checks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
     then ioReturn ()
     else panic "machine validation or branch layout"
   checkProfile
