@@ -210,49 +210,6 @@ outline cc policy returns (Outline (Bounds pos low high) rev) (MachineBlock labe
        in seq nextRev (Right (Outline bounds nextRev))
     Nothing -> Left "unsupported control flow"
 
-data Table s = Table !Int !Int (STArray s Interval)
-
-data Event = Event !Int !Int [Int]
-
-data Live = Small !Int | Wide !IntSet
-
-emptyLive :: Int -> Int -> Live
-emptyLive low high = if high - low <= 62 then Small 0 else Wide IS.empty
-
-members :: Int -> Live -> IntSet
-members low set = case set of
-  Wide x -> x
-  Small x ->
-    let add mask acc =
-          if mask == 0
-            then acc
-            else
-              let v = low + countTrailingZerosInt mask
-                  next = IS.insert v acc
-               in seq next (add (andInt mask (mask - 1)) next)
-     in add x IS.empty
-
-merge :: Int -> Live -> Live -> Live
-merge low x y = case (x, y) of
-  (Small a, Small b) -> Small (orInt a b)
-  _ ->
-    let u = IS.union (members low x) (members low y)
-     in seq u (Wide u)
-
-insertLive :: Int -> Int -> Live -> Live
-insertLive low v set = case set of
-  Small n -> Small (orInt n (bit (v - low)))
-  Wide s ->
-    let next = IS.insert v s
-     in seq next (Wide next)
-
-deleteLive :: Int -> Int -> Live -> Live
-deleteLive low v set = case set of
-  Small n -> Small (without n (bit (v - low)))
-  Wide s ->
-    let next = IS.delete v s
-     in seq next (Wide next)
-
 data DenseCross = DenseCross !Live !Live !Live
 
 emptyDenseCross :: Int -> Int -> DenseCross
@@ -264,24 +221,6 @@ toCrossings :: Int -> DenseCross -> Crossings
 toCrossings low (DenseCross c d r) = Crossings (members low c) (members low d) (members low r)
 
 data Walk = Walk !Int !Live !DenseCross [Event]
-
-touchReg :: forall s. Table s -> Int -> Int -> Int -> Int -> X64Reg -> ST s Bool
-touchReg (Table low high cells) pos use preferred v reg =
-  if v < low || v >= high
-    then stReturn False
-    else
-      let index = v - low
-          put item = seq item (stBind (writeSTArray cells index item) (\_ -> stReturn True))
-       in stBind
-            (readSTArray cells index)
-            ( \(Interval _ end fp n mask) ->
-                if end < 0
-                  then put (Interval pos pos (floating reg) use preferred)
-                  else
-                    if fp /= floating reg
-                      then stReturn False
-                      else put (Interval pos end fp (n + use) (orInt mask preferred))
-            )
 
 touchParams :: forall s. CallingConv -> Table s -> Int -> Int -> Int -> [(Int, LowType)] -> ST s Bool
 touchParams cc table pos g f values =
@@ -297,7 +236,7 @@ touchParams cc table pos g f values =
                     ABISysV64 -> if fp then argFPReg cc f else argGPReg cc g
                     ABIWin64 -> if fp then argFPReg cc g else argGPReg cc g
                in stBind
-                    (touchReg table pos 0 (preferBit phys) v (binding value))
+                    (touchTable table pos 0 (preferBit phys) v (floating (binding value)))
                     ( \ok ->
                         if L.not ok
                           then stReturn False
@@ -310,12 +249,6 @@ touchParams cc table pos g f values =
                     )
         )
     )
-
-addEvent :: Int -> Int -> [Event] -> [Event]
-addEvent pos reg events = case events of
-  [] -> [Event pos reg []]
-  Event start r rs : more ->
-    if start == pos then Event start reg (r : rs) : more else Event pos reg [] : events
 
 walk :: forall s. Table s -> Walk -> Ops -> ST s (Maybe Walk)
 walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
@@ -337,7 +270,7 @@ walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
           Nothing -> stReturn Nothing
           Just v ->
             stBind
-              (touchReg table pos 1 hint v reg)
+              (touchTable table pos 1 hint v (floating reg))
               ( \ok ->
                   if ok
                     then
@@ -349,7 +282,7 @@ walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
           Nothing -> stReturn Nothing
           Just v ->
             stBind
-              (touchReg table pos 0 hint v reg)
+              (touchTable table pos 0 hint v (floating reg))
               ( \ok ->
                   if ok
                     then
@@ -360,95 +293,13 @@ walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
               )
    in go inputs crossed prior ops
 
--- Collect same-start entries into an IntMap keyed by virtual register id
--- (O(log n <= 64) trie depth, no non-tail sortBy/splitAt) and fold strictly
--- so final order after L.reverse stays descending by id.
-group :: forall s. Table s -> Int -> [Int] -> IntMap Entry -> ST s (IntMap Entry)
-group table@(Table low _ cells) pos regs acc =
-  seq
-    acc
-    ( case regs of
-        [] -> stReturn acc
-        v : more ->
-          stBind
-            (readSTArray cells (v - low))
-            ( \interval@(Interval start _ _ _ _) ->
-                if pos == start
-                  then
-                    let item = Entry v interval
-                        next = seq item (IM.insert v item acc)
-                     in group table pos more next
-                  else group table pos more acc
-            )
-    )
-
-collect :: forall s. IntMap [Int] -> Table s -> Crossings -> [Entry] -> [Event] -> ST s (Maybe Dense)
-collect preds table@(Table low high cells) crossings groups events =
-  seq
-    groups
-    ( case events of
-        [] ->
-          stBind
-            (freezeSTArray cells)
-            ( \read ->
-                let get k = case read k of
-                      item@(Interval _ end _ _ _) -> if end < 0 then Nothing else Just item
-                 in stReturn (Just (Dense (Ranges (Indexed low high get) crossings) (Ordered low high (L.reverse groups)) preds))
-            )
-        Event pos v [] : more ->
-          stBind
-            (readSTArray cells (v - low))
-            ( \interval@(Interval start _ _ _ _) ->
-                let next = if start == pos then Entry v interval : groups else groups
-                 in seq next (collect preds table crossings next more)
-            )
-        Event pos r rs : more ->
-          stBind
-            (group table pos (r : rs) IM.empty)
-            ( \byId ->
-                let desc = IM.foldl (\acc item -> let next = item : acc in seq next next) [] byId
-                    next = L.foldlStrict (\acc item -> item : acc) groups desc
-                 in seq next (collect preds table crossings next more)
-            )
-    )
-
-outgoing :: Int -> IntMap Live -> Live -> [Int] -> Maybe Live
-outgoing low known acc succs =
-  seq
-    acc
-    ( case succs of
-        [] -> Just acc
-        n : more -> case IM.lookup n known of
-          Nothing -> Nothing
-          Just live ->
-            let next = merge low acc live
-             in seq next (outgoing low known next more)
-    )
-
-data Backedge = Backedge !Int !Int !Int
+collect :: forall s. IntMap [Int] -> Table s -> Crossings -> [Event] -> ST s (Maybe Dense)
+collect preds table crossings events =
+  stBind
+    (collectDense table [] events)
+    (\(regs, ord) -> stReturn (Just (Dense (Ranges regs crossings) ord preds)))
 
 data Traversal = Traversal CallingConv MachineFunction !Int [Block]
-
-extend :: forall s. Table s -> Int -> [Int] -> ST s ()
-extend table@(Table low _ cells) pos ids = case ids of
-  [] -> stReturn ()
-  v : more ->
-    stBind
-      (readSTArray cells (v - low))
-      ( \(Interval start end fp count mask) ->
-          if end >= pos
-            then extend table pos more
-            else
-              let next = Interval start pos fp count mask
-               in seq next (stBind (writeSTArray cells (v - low) next) (\_ -> extend table pos more))
-      )
-
-stretchEdges :: forall s. Table s -> IntMap IntSet -> [(Int, Int)] -> ST s ()
-stretchEdges table known edges = case edges of
-  [] -> stReturn ()
-  (label, pos) : more ->
-    let live = IM.findWithDefault IS.empty label known
-     in stBind (extend table pos (IS.toList live)) (\_ -> stretchEdges table known more)
 
 data Delta = Delta !Int !IntSet !Crossings
 
@@ -534,7 +385,7 @@ finishLoops table (Traversal _ (MachineFunction _ _ _ _ body) budget rev) known 
                 else
                   stBind
                     (stretchEdges table live (IM.toList ends))
-                    (\_ -> collect preds table crossed [] events)
+                    (\_ -> collect preds table crossed events)
 
 blocks :: forall s. Table s -> Traversal -> IntMap Live -> IntSet -> [Backedge] -> Walk -> [Block] -> ST s (Maybe Dense)
 blocks table@(Table low high _) fn known reached omitted current pending =
@@ -559,7 +410,7 @@ blocks table@(Table low high _) fn known reached omitted current pending =
                             ( \valid ->
                                 if valid
                                   then case omitted of
-                                    [] -> collect IM.empty table (toCrossings low crossed) [] allEvents
+                                    [] -> collect IM.empty table (toCrossings low crossed) allEvents
                                     _ -> finishLoops table fn (IM.map (members low) known) inputs omitted (toCrossings low crossed) allEvents
                                   else stReturn Nothing
                             )

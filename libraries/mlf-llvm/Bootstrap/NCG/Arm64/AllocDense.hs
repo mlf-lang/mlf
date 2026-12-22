@@ -126,61 +126,12 @@ inspect policy returns bounds state rev code = case code of
 outline :: V.ReturnPolicy -> [LowType] -> Outline -> MachineBlock -> Either String Outline
 outline policy returns (Outline (Bounds pos low high) rev) (MachineBlock label code succs) =
   case inspect policy returns (Bounds (pos + 1) low high) (V.State False False succs) Done code of
-    Just (bounds, ops) -> Right (Outline bounds (Block label pos ops succs : rev))
+    Just (bounds, ops) ->
+      let nextRev = Block label pos ops succs : rev
+       in seq nextRev (Right (Outline bounds nextRev))
     Nothing -> Left "unsupported control flow"
 
-data Table s = Table !Int !Int (STArray s Interval)
-
-data Event = Event !Int !Int [Int]
-
--- Functions with at most 62 consecutive register ids can keep every
--- live set in a single tagged Int until the graph or entry check.
--- Every shift follows a checked touch using the same table bounds.
--- Bit 61 is the highest bit available in a nonnegative tagged Int.
-data Live = Small !Int | Wide !IntSet
-
-emptyLive :: Int -> Int -> Live
-emptyLive low high = if high - low <= 62 then Small 0 else Wide IS.empty
-
-members :: Int -> Live -> IntSet
-members low set = case set of
-  Wide x -> x
-  Small x ->
-    let add mask acc =
-          if mask == 0
-            then acc
-            else
-              let v = low + countTrailingZerosInt mask
-                  next = IS.insert v acc
-               in seq next (add (andInt mask (mask - 1)) next)
-     in add x IS.empty
-
-merge :: Int -> Live -> Live -> Live
-merge low x y = case (x, y) of
-  (Small a, Small b) -> Small (orInt a b)
-  _ -> Wide (IS.union (members low x) (members low y))
-
 data Walk = Walk !Int !Live !Live [Event]
-
--- Negative selector temporaries and nonnegative frontend ids have
--- separate regions. Compare against both bounds before adding the bias.
-touchReg :: forall s. Table s -> Int -> Int -> Int -> Int -> A64Reg -> ST s Bool
-touchReg (Table low high cells) pos use preferred v reg =
-  if v < low || v >= high
-    then stReturn False
-    else
-      let index = v - low
-          put item = seq item (stBind (writeSTArray cells index item) (\_ -> stReturn True))
-       in stBind
-            (readSTArray cells index)
-            ( \(Interval _ end fp n mask) ->
-                if end < 0
-                  then put (Interval pos pos (floating reg) use preferred)
-                  else
-                    if fp /= floating reg
-                      then stReturn False
-                      else put (Interval pos end fp (n + use) (orInt mask preferred))
-            )
 
 touchResults :: forall s. Table s -> Int -> Int -> Int -> [(Int, LowType)] -> ST s Bool
 touchResults table pos g f values = case values of
@@ -188,16 +139,10 @@ touchResults table pos g f values = case values of
   value@(v, t) : more ->
     let fp = isDouble t
      in stBind
-          (touchReg table pos 0 (preferMask (if fp then f else g)) v (binding value))
+          (touchTable table pos 0 (preferMask (if fp then f else g)) v (floating (binding value)))
           ( \ok ->
               if L.not ok then stReturn False else if fp then touchResults table pos g (f + 1) more else touchResults table pos (g + 1) f more
           )
-
-addEvent :: Int -> Int -> [Event] -> [Event]
-addEvent pos reg events = case events of
-  [] -> [Event pos reg []]
-  Event start r rs : more ->
-    if start == pos then Event start reg (r : rs) : more else Event pos reg [] : events
 
 walk :: forall s. Table s -> Walk -> Ops -> ST s (Maybe Walk)
 walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
@@ -213,13 +158,11 @@ walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
             _ -> stReturn Nothing
           Just v ->
             stBind
-              (touchReg table pos 1 hint v reg)
+              (touchTable table pos 1 hint v (floating reg))
               ( \ok ->
                   if ok
                     then
-                      let next = case live of
-                            Small n -> Small (orInt n (bit (v - low)))
-                            Wide set -> Wide (IS.insert v set)
+                      let next = insertLive low v live
                        in seq next (go next across events more)
                     else stReturn Nothing
               )
@@ -227,91 +170,24 @@ walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
           Nothing -> stReturn Nothing
           Just v ->
             stBind
-              (touchReg table pos 0 hint v reg)
+              (touchTable table pos 0 hint v (floating reg))
               ( \ok ->
                   if ok
                     then
-                      let next = case live of
-                            Small n -> Small (without n (bit (v - low)))
-                            Wide set -> Wide (IS.delete v set)
+                      let next = deleteLive low v live
                           earlier = addEvent pos v events
                        in seq next (seq earlier (go next across earlier more))
                     else stReturn Nothing
               )
    in go inputs crossed prior ops
 
--- For equal starts choose descending ids, matching the general allocator.
-group :: forall s. Table s -> Int -> [Int] -> [Entry] -> ST s [Entry]
-group table@(Table low _ cells) pos regs acc = case regs of
-  [] -> stReturn acc
-  v : more ->
-    stBind
-      (readSTArray cells (v - low))
-      ( \interval@(Interval start _ _ _ _) ->
-          group table pos more (if pos == start then Entry v interval : acc else acc)
-      )
-
-collect :: forall s. IntMap [Int] -> Table s -> IntSet -> [Entry] -> [Event] -> ST s (Maybe Dense)
-collect preds table@(Table low high cells) across groups events = case events of
-  [] ->
-    stBind
-      (freezeSTArray cells)
-      ( \read ->
-          let get k = case read k of
-                item@(Interval _ end _ _ _) -> if end < 0 then Nothing else Just item
-           in stReturn (Just (Dense (Ranges (Indexed low high get) across) (Ordered low high (L.reverse groups)) preds))
-      )
-  Event pos v [] : more ->
-    stBind
-      (readSTArray cells (v - low))
-      ( \interval@(Interval start _ _ _ _) ->
-          let next = if start == pos then Entry v interval : groups else groups
-           in seq next (collect preds table across next more)
-      )
-  Event pos r rs : more ->
-    stBind
-      (group table pos (r : rs) [])
-      ( \entries ->
-          let sorted = L.sortBy (\(Entry a _) (Entry b _) -> if a > b then 0 - 1 else if a == b then 0 else 1) entries
-              next = L.foldlStrict (\acc item -> item : acc) groups sorted
-           in collect preds table across next more
-      )
-
-outgoing :: Int -> IntMap Live -> Live -> [Int] -> Maybe Live
-outgoing low known acc succs = case succs of
-  [] -> Just acc
-  n : more -> case IM.lookup n known of
-    Nothing -> Nothing
-    Just live -> outgoing low known (merge low acc live) more
-
--- A backedge can make a value used earlier in the text live through
--- the end of its source block. The forward-only graph must still reach
--- each header, so every live-in has an earlier definition. Only its
--- end needs stretching, through the latest jump back to the header.
-data Backedge = Backedge !Int !Int !Int
+collect :: forall s. IntMap [Int] -> Table s -> IntSet -> [Event] -> ST s (Maybe Dense)
+collect preds table across events =
+  stBind
+    (collectDense table [] events)
+    (\(regs, ord) -> stReturn (Just (Dense (Ranges regs across) ord preds)))
 
 data Traversal = Traversal MachineFunction !Int [Block]
-
-extend :: forall s. Table s -> Int -> [Int] -> ST s ()
-extend table@(Table low _ cells) pos ids = case ids of
-  [] -> stReturn ()
-  v : more ->
-    stBind
-      (readSTArray cells (v - low))
-      ( \(Interval start end fp count mask) ->
-          if end >= pos
-            then extend table pos more
-            else
-              let next = Interval start pos fp count mask
-               in seq next (stBind (writeSTArray cells (v - low) next) (\_ -> extend table pos more))
-      )
-
-stretchEdges :: forall s. Table s -> IntMap IntSet -> [(Int, Int)] -> ST s ()
-stretchEdges table known edges = case edges of
-  [] -> stReturn ()
-  (label, pos) : more ->
-    let live = IM.findWithDefault IS.empty label known
-     in stBind (extend table pos (IS.toList live)) (\_ -> stretchEdges table known more)
 
 -- The first sweep already accounts for all local uses. Propagate only
 -- the extra demand on the omitted edges. A parallel copy on a self
@@ -385,49 +261,61 @@ finishLoops table (Traversal (MachineFunction _ _ _ body) budget rev) known inpu
                 else
                   stBind
                     (stretchEdges table live (IM.toList ends))
-                    (\_ -> collect preds table crossed [] events)
+                    (\_ -> collect preds table crossed events)
 
 blocks :: forall s. Table s -> Traversal -> IntMap Live -> IntSet -> [Backedge] -> Walk -> [Block] -> ST s (Maybe Dense)
-blocks table@(Table low high _) fn known reached omitted current pending = case current of
-  Walk end entry across events -> case pending of
-    [] -> case fn of
-      Traversal (MachineFunction _ params _ _) _ _ ->
-        let regs = L.map L.fst params
-            inputs = IS.fromList regs
-            allEvents = case regs of
-              [] -> events
-              r : more -> Event 0 r more : events
-         in if IS.size reached + 1 /= IM.size known || IS.size inputs /= L.length params || L.not (IS.null (IS.difference (members low entry) inputs))
-              then stReturn Nothing
-              else -- Keep the final ST calls saturated in the continuation.
-              -- A lazy action binding here hides the whole collection loop
-              -- from the native ST worker pass.
+blocks table@(Table low high _) fn known reached omitted current pending =
+  seq
+    known
+    ( seq
+        reached
+        ( case current of
+            Walk end entry across events -> case pending of
+              [] -> case fn of
+                Traversal (MachineFunction _ params _ _) _ _ ->
+                  let regs = L.map L.fst params
+                      inputs = IS.fromList regs
+                      allEvents = case regs of
+                        [] -> events
+                        r : more -> Event 0 r more : events
+                   in if IS.size reached + 1 /= IM.size known || IS.size inputs /= L.length params || L.not (IS.null (IS.difference (members low entry) inputs))
+                        then stReturn Nothing
+                        else -- Keep the final ST calls saturated in the continuation.
+                        -- A lazy action binding here hides the whole collection loop
+                        -- from the native ST worker pass.
 
-                stBind
-                  (touchResults table 0 0 0 params)
-                  ( \valid ->
-                      if valid
-                        then case omitted of
-                          [] -> collect IM.empty table (members low across) [] allEvents
-                          _ -> finishLoops table fn (IM.map (members low) known) inputs omitted (members low across) allEvents
-                        else stReturn Nothing
-                  )
-    Block label start body successors : more ->
-      let scan live labels delayed =
-            stBind
-              (walk table (Walk start live across events) body)
-              ( \result -> case result of
-                  Nothing -> stReturn Nothing
-                  Just next@(Walk _ before _ _) ->
-                    blocks table fn (IM.insert label before known) labels delayed next more
-              )
-       in if IM.member label known
-            then stReturn Nothing
-            else case outgoing low known (emptyLive low high) successors of
-              Just live -> scan live (L.foldlStrict (\s n -> IS.insert n s) reached successors) omitted
-              Nothing -> case successors of
-                [target] -> scan (emptyLive low high) reached (Backedge label target end : omitted)
-                _ -> stReturn Nothing
+                          stBind
+                            (touchResults table 0 0 0 params)
+                            ( \valid ->
+                                if valid
+                                  then case omitted of
+                                    [] -> collect IM.empty table (members low across) allEvents
+                                    _ -> finishLoops table fn (IM.map (members low) known) inputs omitted (members low across) allEvents
+                                  else stReturn Nothing
+                            )
+              Block label start body successors : more ->
+                let scan live labels delayed =
+                      stBind
+                        (walk table (Walk start live across events) body)
+                        ( \result -> case result of
+                            Nothing -> stReturn Nothing
+                            Just next@(Walk _ before _ _) ->
+                              let nextKnown = IM.insert label before known
+                               in seq nextKnown (blocks table fn nextKnown labels delayed next more)
+                        )
+                 in if IM.member label known
+                      then stReturn Nothing
+                      else case outgoing low known (emptyLive low high) successors of
+                        Just live ->
+                          let nextReached = L.foldlStrict (\s n -> IS.insert n s) reached successors
+                           in seq nextReached (scan live nextReached omitted)
+                        Nothing -> case successors of
+                          [target] ->
+                            let nextOmitted = Backedge label target end : omitted
+                             in seq nextOmitted (scan (emptyLive low high) reached nextOmitted)
+                          _ -> stReturn Nothing
+        )
+    )
 
 -- The bounds are fast-path limits, not limits on valid machine code.
 -- Gate both signed extrema separately before subtracting them. A sparse

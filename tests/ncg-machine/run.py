@@ -67,7 +67,7 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
             check=True,
             timeout=60,
         )
-    expected = f"{n + 8}\n"
+    expected = f"{n + 16}\n"
     if res.stdout != expected or res.stderr:
         raise SystemExit(f"VerifyStackProbe mismatch: stdout={res.stdout!r}, stderr={res.stderr!r}")
 

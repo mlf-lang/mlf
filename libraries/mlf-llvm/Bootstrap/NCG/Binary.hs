@@ -109,6 +109,101 @@ dataRelocationCount count refs =
         DataFixup _ _ _ rest -> dataRelocationCount (count + 1) rest
     )
 
+-- Place one static data definition into section 2 (ReadOnly) or section 3
+-- (Writable), enforcing alignment, non-empty payload, and unique symbol
+-- definition. When `overflowPrefix` is Just p (COFF64), checks offset bounds
+-- before `define` with exact prefix p; when Nothing (ELF/Mach-O), runs
+-- `define` first and lets `fields` report section overflow.
+placeStatic :: Maybe String -> Static -> Map String Symbol -> Blob -> Blob -> Either String (Map String Symbol, Blob, Blob)
+placeStatic overflowPrefix (Static name visibility section alignment payload) table constants globals =
+  let place index (Blob size boundary chunks refs) =
+        let offset = alignTo size alignment
+            newBoundary = if boundary < alignment then alignment else boundary
+            finish = case define name (Defined visibility index offset) table of
+              Left err -> Left err
+              Right next -> case fields offset newBoundary chunks refs payload of
+                Left err -> Left ("static " ++ name ++ " " ++ err)
+                Right blob -> case blob of
+                  Blob total _ _ _ ->
+                    if total == offset
+                      then Left ("empty static definition " ++ name)
+                      else
+                        if index == 2
+                          then Right (next, blob, globals)
+                          else Right (next, constants, blob)
+         in case overflowPrefix of
+              Just prefix ->
+                if offset < 0 || offset > maxOffset
+                  then Left (prefix ++ name)
+                  else finish
+              Nothing -> finish
+   in if alignment < 1 || alignment > 16 || andInt alignment (alignment - 1) /= 0
+        then Left ("invalid static alignment for " ++ name)
+        else case section of
+          ReadOnly -> place 2 constants
+          Writable -> place 3 globals
+
+data SymbolGroups = SymbolGroups !Int !Int [(String, Symbol)]
+
+-- Partition sorted symbol entries into Local ++ Exported ++ Undefined in one
+-- strict tail-recursive pass (O(1) stack, avoiding non-tail L.filter/L.append).
+groupSymbols :: [(String, Symbol)] -> SymbolGroups
+groupSymbols = go 0 0 [] [] []
+  where
+    appendRev acc xs = L.foldlStrict (\ys y -> y : ys) acc xs
+    go nloc npub revLoc revPub revImp entries =
+      seq
+        nloc
+        ( seq
+            npub
+            ( seq
+                revLoc
+                ( seq
+                    revPub
+                    ( seq
+                        revImp
+                        ( case entries of
+                            [] ->
+                              let imp = L.reverse revImp
+                                  pubImp = appendRev imp revPub
+                                  allEntries = appendRev pubImp revLoc
+                               in seq imp (seq pubImp (seq allEntries (SymbolGroups nloc npub allEntries)))
+                            entry@(_, sym) : rest -> case sym of
+                              Defined Local _ _ -> go (nloc + 1) npub (entry : revLoc) revPub revImp rest
+                              Defined Exported _ _ -> go nloc (npub + 1) revLoc (entry : revPub) revImp rest
+                              Undefined -> go nloc npub revLoc revPub (entry : revImp) rest
+                        )
+                    )
+                )
+            )
+        )
+
+-- Assign monotonically increasing symbol indices per (Local, Exported, Undefined)
+-- group while preserving the ascending key order of `entries` so the caller can
+-- build a Map via M.fromDistinctAscList. Strictly tail-recursive for O(1) stack.
+assignSymbolNumbers :: Int -> Int -> Int -> [(String, Symbol)] -> [(String, Int)]
+assignSymbolNumbers initLocal initPublic initImported = go initLocal initPublic initImported []
+  where
+    go local public imported acc entries =
+      seq
+        local
+        ( seq
+            public
+            ( seq
+                imported
+                ( seq
+                    acc
+                    ( case entries of
+                        [] -> L.reverse acc
+                        (name, symbol) : rest -> case symbol of
+                          Defined Local _ _ -> go (local + 1) public imported ((name, local) : acc) rest
+                          Defined Exported _ _ -> go local (public + 1) imported ((name, public) : acc) rest
+                          Undefined -> go local public (imported + 1) ((name, imported) : acc) rest
+                    )
+                )
+            )
+        )
+
 -- Keep adjacent primitive writes and their return in one IO action. On
 -- the native host this avoids allocating an action per partial word.
 putHalf :: ByteArray -> Int -> Int -> IO ()

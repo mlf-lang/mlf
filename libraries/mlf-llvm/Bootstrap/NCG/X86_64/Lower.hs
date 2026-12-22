@@ -8,10 +8,69 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.NCG.X86_64.Lower where
+module Bootstrap.NCG.X86_64.Lower
+  ( module Bootstrap.NCG.Defer,
+    view,
+    scratchGP,
+    Reload (..),
+    reloadGP,
+    storeGP,
+    storeFP,
+    lowerAlu,
+    lowerAluImm,
+    lowerShiftImm,
+    lowerShiftVar,
+    lowerDivRem,
+    emitOverflowArith,
+    emitOverflowImmArith,
+    extractOverflowFlag,
+    lowerOverflow,
+    lowerOverflowImm,
+    lowerBranchOverflow,
+    lowerBranchOverflowImm,
+    lowerFAlu,
+    lowerUnary,
+    lowerICmp,
+    lowerICmpImm,
+    lowerFCmp,
+    lowerSelect,
+    lowerLoad,
+    lowerStore,
+    lowerBump,
+    lowerInst,
+    emitInst,
+    sole,
+    zeroCond,
+    redirect,
+    foldTests,
+    emitOps,
+    EmitState (..),
+    emitBlock,
+    emit,
+    deferKind,
+    canDefer,
+    Plan (..),
+    BuildBlockFrames (..),
+    BuildPlanAcc (..),
+    emptySiteLives,
+    planFunctionWithSites,
+    planFunction,
+    Assigned (..),
+    assignMachineWith,
+    emitAssigned,
+    positionMachineWith,
+    lowerPositionedWith,
+    lowerPositioned,
+    lowerMachine,
+    lowerFunction,
+    lowerPositionedOptInPair,
+    lowerFunctionOptInPair,
+  )
+where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import Bootstrap.NCG.Defer
 import Bootstrap.NCG.X86_64.Alloc
 import qualified Bootstrap.NCG.X86_64.AllocDense as Dense
 import qualified Bootstrap.NCG.X86_64.Fixup as F
@@ -23,7 +82,6 @@ import qualified Bootstrap.NCG.X86_64.MachineVerify as Verify
 import Bootstrap.NCG.X86_64.Physical
 import qualified Bootstrap.NCG.X86_64.Select as Select
 import Bootstrap.Native.LowIR
-import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -877,219 +935,135 @@ emit live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) fra
               Left err -> Left err
               Right code -> L.mapEither (\_ -> code) (Verify.verifyPositionedSaved cc saved hasDeferred code)
 
--- Closed sets of cold slow-path runtime helpers eligible for multi-site or
--- cyclic shrink-wrapping. Bump fallback allocation helpers are only admitted
--- inside blocks whose incoming edges are exclusively Bump failure edges.
-coldRuntimeCallees :: Set String
-coldRuntimeCallees =
-  S.fromList
-    compareString
-    [ "mlf.force.deferred",
-      "mlf_force",
-      "mlf_add_int",
-      "mlf_sub_int",
-      "mlf_eq_int",
-      "mlf_lt_int",
-      "mlf_prim2",
-      "mlf_tag",
-      "mlf_field",
-      "mlf_wb_slot_slow",
-      "mlf_match_failure",
-      "mlf_bounds_failure",
-      "mlf.env.check",
-      "mlf_env_set"
-    ]
-
-bumpFallbackCallees :: Set String
-bumpFallbackCallees =
-  S.fromList
-    compareString
-    [ "mlf.construct.1",
-      "mlf.construct.2",
-      "mlf.construct.3",
-      "mlf.construct.4",
-      "mlf.construct.5",
-      "mlf.construct.6",
-      "mlf.construct.7",
-      "mlf.construct.wide",
-      "mlf_constructor_new",
-      "mlf.thunk.inline",
-      "mlf.application.inline",
-      "mlf.closure.inline",
-      "mlf.closure.multi.inline",
-      "mlf.allocate.thunk",
-      "mlf.allocate.closure",
-      "mlf.allocate.thunk.fill.1",
-      "mlf.allocate.thunk.fill.2",
-      "mlf.allocate.thunk.fill.3",
-      "mlf.allocate.thunk.fill.4",
-      "mlf.allocate.thunk.fill.5",
-      "mlf.allocate.thunk.fill.6",
-      "mlf.allocate.thunk.fill.7",
-      "mlf.closure.capture.1",
-      "mlf.closure.capture.2",
-      "mlf.closure.capture.3",
-      "mlf.closure.capture.4",
-      "mlf.closure.capture.5",
-      "mlf.closure.capture.6",
-      "mlf.closure.capture.7"
-    ]
-
-data DedupSuccs = DedupSuccs [Int] !Int
-
-dedupSuccs :: [Int] -> DedupSuccs
-dedupSuccs succs = case succs of
-  [] -> DedupSuccs [] 0
-  [a] -> DedupSuccs [a] 1
-  [a, b] -> if a == b then DedupSuccs [a] 1 else DedupSuccs [a, b] 2
-  _ ->
-    let step (seen, rev, count) s =
-          if IS.member s seen
-            then (seen, rev, count)
-            else
-              let nextSeen = IS.insert s seen
-                  nextRev = s : rev
-                  nextCount = count + 1
-               in seq nextSeen (seq nextRev (seq nextCount (nextSeen, nextRev, nextCount)))
-     in case L.foldlStrict step (IS.empty, [], 0) succs of
-          (_, rev, count) -> DedupSuccs (L.reverse rev) count
-
-data DeferBlockScan = DeferBlockScan !Int !Bool !Bool !(Maybe (Int, Int)) !Bool
-
-data DeferCfg
-  = DeferCfg
-      !Int
-      !(IntMap [Int])
-      !(IntMap Int)
-      !(IntMap [Int])
-      !IntSet
-      !IntSet
-      !IntSet
-      !IntSet
-      !Int
-      !Int
-      !Bool
-
-data TarjanFrame = TarjanFrame !Int !Int [Int]
-
-data TarjanState = TarjanState !Int !(IntMap Int) !(IntMap Int) !IntSet [Int] !IntSet
-
-data TarjanResult = TarjanResult !Int !IntSet
-
-tarjanCyclic :: Int -> IntMap [Int] -> TarjanResult
-tarjanCyclic first succMap =
-  let popScc root members count onStack sccStack cyclic =
-        seq
-          count
-          ( case sccStack of
-              [] -> (onStack, [], cyclic)
-              x : xs ->
-                let nextOn = IS.delete x onStack
-                    nextMembers = x : members
-                    nextCount = count + 1
-                 in seq
-                      nextOn
-                      ( seq
-                          nextMembers
-                          ( if x == root
-                              then
-                                let nextCyclic =
-                                      if nextCount >= 2
-                                        then L.foldlStrict (\s m -> let s' = IS.insert m s in seq s' s') cyclic nextMembers
-                                        else cyclic
-                                 in seq nextCyclic (nextOn, xs, nextCyclic)
-                              else popScc root nextMembers nextCount nextOn xs cyclic
-                          )
-                      )
-          )
-      go state@(TarjanState nextIdx idxMap lowMap onStack sccStack cyclic) stack = case stack of
-        [] -> TarjanResult (IM.size idxMap) cyclic
-        TarjanFrame v idxV rem : above -> case rem of
-          [] ->
-            let lowV = IM.findWithDefault idxV v lowMap
-                (on1, scc1, cyc1) =
-                  if lowV == idxV
-                    then popScc v [] 0 onStack sccStack cyclic
-                    else (onStack, sccStack, cyclic)
-                low1 = case above of
-                  [] -> lowMap
-                  TarjanFrame p idxP _ : _ ->
-                    let lowP = IM.findWithDefault idxP p lowMap
-                        best = L.min lowP lowV
-                     in seq best (IM.insert p best lowMap)
-             in seq low1 (seq on1 (seq scc1 (seq cyc1 (go (TarjanState nextIdx idxMap low1 on1 scc1 cyc1) above))))
-          w : more ->
-            let stay = TarjanFrame v idxV more : above
-             in if w == v
-                  then
-                    let cyc1 = IS.insert v cyclic
-                     in seq cyc1 (go (TarjanState nextIdx idxMap lowMap onStack sccStack cyc1) stay)
-                  else case IM.lookup w idxMap of
-                    Nothing ->
-                      let idxW = nextIdx
-                          next1 = nextIdx + 1
-                          idxMap1 = seq idxW (IM.insert w idxW idxMap)
-                          lowMap1 = seq idxW (IM.insert w idxW lowMap)
-                          on1 = IS.insert w onStack
-                          scc1 = w : sccStack
-                          wSuccs = IM.findWithDefault [] w succMap
-                          pushed = TarjanFrame w idxW wSuccs : stay
-                       in seq
-                            idxMap1
-                            ( seq
-                                lowMap1
-                                ( seq
-                                    on1
-                                    ( seq
-                                        scc1
-                                        (go (TarjanState next1 idxMap1 lowMap1 on1 scc1 cyclic) pushed)
-                                    )
-                                )
-                            )
-                    Just idxW ->
-                      if IS.member w onStack
-                        then
-                          let lowV = IM.findWithDefault idxV v lowMap
-                              best = L.min lowV idxW
-                              lowMap1 = seq best (IM.insert v best lowMap)
-                           in seq lowMap1 (go (TarjanState nextIdx idxMap lowMap1 onStack sccStack cyclic) stay)
-                        else go state stay
-      initIdx = IM.singleton first 0
-      initLow = IM.singleton first 0
-      initOn = IS.singleton first
-      initStack = [TarjanFrame first 0 (IM.findWithDefault [] first succMap)]
-   in go (TarjanState 1 initIdx initLow initOn [first] IS.empty) initStack
-
-hasHotExit :: Int -> IntMap [Int] -> IntSet -> IntSet -> Bool
-hasHotExit first succMap callBlocks exitBlocks =
-  let go seen todo = case todo of
-        [] -> False
-        b : rest ->
-          if IS.member b seen
-            then go seen rest
-            else
-              let nextSeen = IS.insert b seen
-               in seq
-                    nextSeen
-                    ( if IS.member b callBlocks
-                        then go nextSeen rest
-                        else
-                          if IS.member b exitBlocks
-                            then True
-                            else
-                              let nextTodo = L.foldlStrict (\xs s -> s : xs) rest (IM.findWithDefault [] b succMap)
-                               in seq nextTodo (go nextSeen nextTodo)
-                    )
-   in go IS.empty [first]
-
-data DeferKind = NoDefer | DeferSingle !Int | DeferMulti
-
 data DeferPre = DeferPre !Int !Int !Bool !Bool !Bool
+
+-- Direct strict scalar summary over one block's instructions: zero foldlStrict,
+-- zero per-instruction closure/state allocation; allocates one DeferBlock at block end.
+summarizeDeferBlock :: MachineBlock -> DeferBlock
+summarizeDeferBlock (MachineBlock label body succs) = go 0 False True True False 0 0 body
+  where
+    go calls hasExit allCold allColdOrBump endsWithBump by bn insts =
+      seq
+        calls
+        ( seq
+            by
+            ( seq
+                bn
+                ( case insts of
+                    [] -> DeferBlock label calls hasExit allCold allColdOrBump endsWithBump by bn succs
+                    inst : rest -> case inst of
+                      Call _ target _ ->
+                        let cold = case target of
+                              Symbol name -> isColdRuntimeCallee name
+                              _ -> False
+                            coldOrBump =
+                              cold
+                                || ( case target of
+                                       Symbol name -> isBumpFallbackCallee name
+                                       _ -> False
+                                   )
+                            c1 = calls + 1
+                            ac1 = allCold && cold
+                            acb1 = allColdOrBump && coldOrBump
+                         in seq c1 (seq ac1 (seq acb1 (go c1 hasExit ac1 acb1 False 0 0 rest)))
+                      Tail _ _ -> go calls True allCold allColdOrBump False 0 0 rest
+                      Return _ -> go calls True allCold allColdOrBump False 0 0 rest
+                      Bump _ _ _ yes no -> go calls hasExit allCold allColdOrBump True yes no rest
+                      _ -> go calls hasExit allCold allColdOrBump False 0 0 rest
+                )
+            )
+        )
+
+buildDeferEdges :: [MachineBlock] -> [DeferEdge]
+buildDeferEdges = go []
+  where
+    go rev rem =
+      seq
+        rev
+        ( case rem of
+            [] -> L.reverse rev
+            MachineBlock label _ succs : more ->
+              let edge = DeferEdge label succs
+               in seq edge (go (edge : rev) more)
+        )
+
+buildDeferBlocks :: [MachineBlock] -> [DeferBlock]
+buildDeferBlocks = go []
+  where
+    go rev rem =
+      seq
+        rev
+        ( case rem of
+            [] -> L.reverse rev
+            b : more ->
+              let db = summarizeDeferBlock b
+               in seq db (go (db : rev) more)
+        )
+
+preFirstBody :: Frame -> [MachineInst] -> Bool
+preFirstBody empty insts = case insts of
+  [] -> False
+  inst : rest -> case inst of
+    FrameIndex _ _ _ -> True
+    Call _ _ _ -> True
+    Tail _ args -> if canTail empty args then preFirstBody empty rest else True
+    _ -> preFirstBody empty rest
+
+preScanBlocks :: Frame -> Int -> Int -> Bool -> Bool -> [MachineBlock] -> DeferPre
+preScanBlocks empty calls singleLbl allCold allColdOrBump remaining =
+  seq
+    calls
+    ( seq
+        singleLbl
+        ( case remaining of
+            [] -> DeferPre calls singleLbl allCold allColdOrBump False
+            MachineBlock label body _ : more ->
+              preScanInsts empty label calls singleLbl allCold allColdOrBump body more
+        )
+    )
+
+preScanInsts :: Frame -> Int -> Int -> Int -> Bool -> Bool -> [MachineInst] -> [MachineBlock] -> DeferPre
+preScanInsts empty label calls singleLbl allCold allColdOrBump insts moreBlocks =
+  seq
+    calls
+    ( seq
+        singleLbl
+        ( case insts of
+            [] -> preScanBlocks empty calls singleLbl allCold allColdOrBump moreBlocks
+            inst : rest -> case inst of
+              FrameIndex _ _ _ -> DeferPre calls singleLbl allCold allColdOrBump True
+              Call _ target args ->
+                let nextCalls = calls + 1
+                    nextSingle = if calls == 0 then label else singleLbl
+                 in if nextCalls > 24 || argumentBytes ABISysV64 args > maxDeferredOutgoingBytes
+                      then DeferPre nextCalls nextSingle allCold allColdOrBump True
+                      else
+                        let coldHit = case target of
+                              Symbol name -> isColdRuntimeCallee name
+                              _ -> False
+                            nextCold = allCold && coldHit
+                            nextColdOrBump =
+                              allColdOrBump
+                                && ( coldHit
+                                       || ( case target of
+                                              Symbol name -> isBumpFallbackCallee name
+                                              _ -> False
+                                          )
+                                   )
+                         in seq nextCalls (seq nextSingle (seq nextCold (seq nextColdOrBump (preScanInsts empty label nextCalls nextSingle nextCold nextColdOrBump rest moreBlocks))))
+              Tail _ args ->
+                if canTail empty args
+                  then preScanInsts empty label calls singleLbl allCold allColdOrBump rest moreBlocks
+                  else DeferPre calls singleLbl allCold allColdOrBump True
+              _ -> preScanInsts empty label calls singleLbl allCold allColdOrBump rest moreBlocks
+        )
+    )
 
 -- Keep ABIWin64 production functions on normal entry frames (COFF64 currently
 -- has no .pdata/.xdata unwind descriptors for interior transient frames).
--- Runs a zero-allocation linear pre-filter and a single-pass forward-DAG fast
--- path before falling back to full DeferCfg + Tarjan for cyclic/out-of-order CFGs.
+-- Runs a zero-allocation direct scalar pre-filter over post-Select blocks;
+-- single-call forward-DAG candidates inspect only block labels/successors, and
+-- multi-call/cyclic candidates build DeferBlock summaries via direct scalar recursion.
 deferKind :: CallingConv -> MachineFunction -> DeferKind
 deferKind cc (MachineFunction _ _ params _ blocks) = case cc of
   ABIWin64 -> NoDefer
@@ -1098,240 +1072,18 @@ deferKind cc (MachineFunction _ _ params _ blocks) = case cc of
     [_] -> NoDefer
     MachineBlock first firstBody _ : restBlocks ->
       let empty = emptyFrame ABISysV64 params
-          isCold target = case target of
-            Symbol name -> S.member compareString name coldRuntimeCallees
-            _ -> False
-          isBumpFallback target = case target of
-            Symbol name -> S.member compareString name bumpFallbackCallees
-            _ -> False
-          preFirst bad inst =
-            if bad
-              then True
-              else case inst of
-                FrameIndex _ _ _ -> True
-                Call _ _ _ -> True
-                Tail _ args -> L.not (canTail empty args)
-                _ -> False
-          preInst label state@(DeferPre calls singleLbl allCold allColdOrBump bad) inst =
-            if bad
-              then state
-              else case inst of
-                FrameIndex _ _ _ -> DeferPre calls singleLbl allCold allColdOrBump True
-                Call _ target args ->
-                  let nextCalls = calls + 1
-                      nextSingle = if calls == 0 then label else singleLbl
-                      over = nextCalls > 24 || argumentBytes ABISysV64 args > maxDeferredOutgoingBytes
-                      coldHit = isCold target
-                      nextCold = allCold && coldHit
-                      nextColdOrBump = allColdOrBump && (coldHit || isBumpFallback target)
-                   in DeferPre nextCalls nextSingle nextCold nextColdOrBump over
-                Tail _ args ->
-                  if canTail empty args then state else DeferPre calls singleLbl allCold allColdOrBump True
-                _ -> state
-          preBlock state@(DeferPre _ _ _ _ bad) (MachineBlock label body _) =
-            if bad then state else L.foldlStrict (preInst label) state body
-       in if L.foldlStrict preFirst False firstBody
+       in if preFirstBody empty firstBody
             then NoDefer
-            else case L.foldlStrict preBlock (DeferPre 0 first True True False) restBlocks of
+            else case preScanBlocks empty 0 first True True restBlocks of
               DeferPre preCalls preSingle preAllCold preAllColdOrBump preBad ->
                 if preBad || preCalls < 1 || preCalls > 24 || (preCalls >= 2 && L.not preAllColdOrBump)
                   then NoDefer
                   else
-                    let slowFallback =
-                          let scanInst (DeferBlockScan calls hasExit bad bumpEdge _) inst = case inst of
-                                FrameIndex _ _ _ -> DeferBlockScan calls hasExit True bumpEdge False
-                                Call _ _ args ->
-                                  let over = argumentBytes ABISysV64 args > maxDeferredOutgoingBytes
-                                   in DeferBlockScan (calls + 1) hasExit (bad || over) bumpEdge False
-                                Tail _ args ->
-                                  let ok = canTail empty args
-                                   in DeferBlockScan calls (hasExit || ok) (bad || L.not ok) bumpEdge False
-                                Return _ -> DeferBlockScan calls True bad bumpEdge False
-                                Bump _ _ _ yes no -> DeferBlockScan calls hasExit bad (Just (yes, no)) True
-                                _ -> DeferBlockScan calls hasExit bad bumpEdge False
-                              scanBlock cfg@(DeferCfg count succMap distMap preds callBlocks exitBlocks bumpNo nonBumpNo totalCalls singleSite invalid) (MachineBlock label body succs) =
-                                if invalid
-                                  then cfg
-                                  else case L.foldlStrict scanInst (DeferBlockScan 0 False False Nothing False) body of
-                                    DeferBlockScan bCalls hasExit bBad bumpEdge endsWithBump ->
-                                      let nextCalls = totalCalls + bCalls
-                                          nextInvalid = bBad || nextCalls > 24 || IM.member label succMap
-                                       in if nextInvalid
-                                            then DeferCfg (count + 1) succMap distMap preds callBlocks exitBlocks bumpNo nonBumpNo nextCalls singleSite True
-                                            else case dedupSuccs succs of
-                                              DedupSuccs uniqSuccs distCnt ->
-                                                let succMap1 = seq uniqSuccs (IM.insert label uniqSuccs succMap)
-                                                    distMap1 = seq distCnt (IM.insert label distCnt distMap)
-                                                    addPred m t =
-                                                      let prev = IM.findWithDefault [] t m
-                                                          ps = label : prev
-                                                       in seq prev (seq ps (IM.insert t ps m))
-                                                    preds1 = L.foldlStrict addPred preds uniqSuccs
-                                                    callBlocks1 = if bCalls > 0 then IS.insert label callBlocks else callBlocks
-                                                    exitBlocks1 = if hasExit then IS.insert label exitBlocks else exitBlocks
-                                                    nextSingle = if bCalls > 0 && totalCalls == 0 then label else singleSite
-                                                    (bumpNo1, nonBumpNo1) = case (endsWithBump, bumpEdge, succs) of
-                                                      (True, Just (y, n), [a, b]) ->
-                                                        if y == a && n == b && y /= n
-                                                          then (IS.insert n bumpNo, IS.insert y nonBumpNo)
-                                                          else (bumpNo, L.foldlStrict (\s t -> IS.insert t s) nonBumpNo uniqSuccs)
-                                                      _ -> (bumpNo, L.foldlStrict (\s t -> IS.insert t s) nonBumpNo uniqSuccs)
-                                                 in seq
-                                                      succMap1
-                                                      ( seq
-                                                          distMap1
-                                                          ( seq
-                                                              preds1
-                                                              ( seq
-                                                                  callBlocks1
-                                                                  ( seq
-                                                                      exitBlocks1
-                                                                      ( seq
-                                                                          bumpNo1
-                                                                          ( seq
-                                                                              nonBumpNo1
-                                                                              (DeferCfg (count + 1) succMap1 distMap1 preds1 callBlocks1 exitBlocks1 bumpNo1 nonBumpNo1 nextCalls nextSingle False)
-                                                                          )
-                                                                      )
-                                                                  )
-                                                              )
-                                                          )
-                                                      )
-                              initCfg = DeferCfg 0 IM.empty IM.empty IM.empty IS.empty IS.empty IS.empty (IS.singleton first) 0 first False
-                           in case L.foldlStrict scanBlock initCfg blocks of
-                                DeferCfg blockCount succMap distMap preds callBlocks exitBlocks bumpNo nonBumpNo totalCalls singleSite invalid ->
-                                  if invalid || totalCalls < 1 || totalCalls > 24 || IS.member first callBlocks
-                                    then NoDefer
-                                    else case tarjanCyclic first succMap of
-                                      TarjanResult reachableCount cyclicBlocks ->
-                                        if reachableCount /= blockCount
-                                          then NoDefer
-                                          else
-                                            if totalCalls == 1 && L.not (IS.member singleSite cyclicBlocks)
-                                              then DeferSingle singleSite
-                                              else
-                                                if L.not (hasHotExit first succMap callBlocks exitBlocks)
-                                                  then NoDefer
-                                                  else
-                                                    let pureBumpNo = IS.difference bumpNo nonBumpNo
-                                                        coldCallee label target = case target of
-                                                          Symbol name ->
-                                                            S.member compareString name coldRuntimeCallees
-                                                              || (IS.member label pureBumpNo && S.member compareString name bumpFallbackCallees)
-                                                          _ -> False
-                                                        blockCallsCold label body =
-                                                          L.all
-                                                            ( \inst -> case inst of
-                                                                Call _ target _ -> coldCallee label target
-                                                                _ -> True
-                                                            )
-                                                            body
-                                                        predBranches p = IM.findWithDefault 0 p distMap >= 2
-                                                        checkCallBlock (MachineBlock label body _) =
-                                                          if L.not (IS.member label callBlocks)
-                                                            then True
-                                                            else
-                                                              label
-                                                                /= first
-                                                                && blockCallsCold label body
-                                                                && (L.not (IS.member label cyclicBlocks) || L.all predBranches (IM.findWithDefault [] label preds))
-                                                     in if L.all checkCallBlock blocks
-                                                          then if totalCalls == 1 then DeferSingle singleSite else DeferMulti
-                                                          else NoDefer
-                        addSuccs seen1 label reach succs = case succs of
-                          [] -> Just reach
-                          s : more ->
-                            if s == label || IS.member s seen1
-                              then Nothing
-                              else
-                                let reach1 = IS.insert s reach
-                                 in seq reach1 (addSuccs seen1 label reach1 more)
-                        insertAll set xs = case xs of
-                          [] -> set
-                          x : more ->
-                            let set1 = IS.insert x set
-                             in seq set1 (insertAll set1 more)
-                        goDagSingle seen reach rem = case rem of
-                          [] ->
-                            if IS.size seen == IS.size reach
-                              then DeferSingle preSingle
-                              else slowFallback
-                          MachineBlock label _ succs : more ->
-                            if IS.member label seen || L.not (IS.member label reach)
-                              then slowFallback
-                              else
-                                let seen1 = IS.insert label seen
-                                 in seq
-                                      seen1
-                                      ( case addSuccs seen1 label reach succs of
-                                          Nothing -> slowFallback
-                                          Just reach1 -> goDagSingle seen1 reach1 more
-                                      )
-                        goDagMulti seen reach hotReach bumpNo nonBumpNo bumpCalls foundExit rem = case rem of
-                          [] ->
-                            if IS.size seen /= IS.size reach
-                              then slowFallback
-                              else
-                                if L.not foundExit
-                                  then NoDefer
-                                  else
-                                    if preAllCold || IS.isSubsetOf bumpCalls (IS.difference bumpNo nonBumpNo)
-                                      then DeferMulti
-                                      else NoDefer
-                          MachineBlock label body succs : more ->
-                            if IS.member label seen || L.not (IS.member label reach)
-                              then slowFallback
-                              else
-                                let seen1 = IS.insert label seen
-                                 in seq
-                                      seen1
-                                      ( case addSuccs seen1 label reach succs of
-                                          Nothing -> slowFallback
-                                          Just reach1 ->
-                                            let walkBody hasCall hasExit needBump isBump by bn insts = case insts of
-                                                  [] ->
-                                                    let isHot = IS.member label hotReach && L.not hasCall
-                                                        foundExit1 = foundExit || (isHot && hasExit)
-                                                        hotReach1 = if isHot && L.not foundExit1 then insertAll hotReach succs else hotReach
-                                                        bumpCalls1 = if needBump then IS.insert label bumpCalls else bumpCalls
-                                                     in seq
-                                                          foundExit1
-                                                          ( seq
-                                                              hotReach1
-                                                              ( seq
-                                                                  bumpCalls1
-                                                                  ( if preAllCold
-                                                                      then goDagMulti seen1 reach1 hotReach1 bumpNo nonBumpNo bumpCalls1 foundExit1 more
-                                                                      else case (isBump, succs) of
-                                                                        (True, [a, b]) ->
-                                                                          if by == a && bn == b && by /= bn
-                                                                            then
-                                                                              let b1 = IS.insert bn bumpNo
-                                                                                  nb1 = IS.insert by nonBumpNo
-                                                                               in seq b1 (seq nb1 (goDagMulti seen1 reach1 hotReach1 b1 nb1 bumpCalls1 foundExit1 more))
-                                                                            else
-                                                                              let nb1 = insertAll nonBumpNo succs
-                                                                               in seq nb1 (goDagMulti seen1 reach1 hotReach1 bumpNo nb1 bumpCalls1 foundExit1 more)
-                                                                        _ ->
-                                                                          let nb1 = insertAll nonBumpNo succs
-                                                                           in seq nb1 (goDagMulti seen1 reach1 hotReach1 bumpNo nb1 bumpCalls1 foundExit1 more)
-                                                                  )
-                                                              )
-                                                          )
-                                                  inst : rest -> case inst of
-                                                    Call _ target _ ->
-                                                      let nb = needBump || L.not (isCold target)
-                                                       in seq nb (walkBody True hasExit nb False 0 0 rest)
-                                                    Tail _ _ -> walkBody hasCall True needBump False 0 0 rest
-                                                    Return _ -> walkBody hasCall True needBump False 0 0 rest
-                                                    Bump _ _ _ yes no -> walkBody hasCall hasExit needBump True yes no rest
-                                                    _ -> walkBody hasCall hasExit needBump False 0 0 rest
-                                             in walkBody False False False False 0 0 body
-                                      )
-                        initSingle = IS.singleton first
-                     in if preCalls == 1
-                          then goDagSingle IS.empty initSingle blocks
-                          else goDagMulti IS.empty initSingle initSingle IS.empty initSingle IS.empty False blocks
+                    if preCalls == 1
+                      then case analyzeDeferSingleDag first preSingle (buildDeferEdges blocks) of
+                        Just kind -> kind
+                        Nothing -> analyzeDeferSlow first (buildDeferBlocks blocks)
+                      else analyzeDeferMulti first preAllCold (buildDeferBlocks blocks)
 
 canDefer :: CallingConv -> Calls -> MachineFunction -> IntMap [Int] -> Bool
 canDefer cc _ fn _ = case deferKind cc fn of
