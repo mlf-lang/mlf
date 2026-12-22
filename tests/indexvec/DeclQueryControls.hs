@@ -40,6 +40,7 @@ import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.X.Type as XT
 import qualified Bootstrap.Runtime as Runtime
 import qualified Bootstrap.Desugar as Desugar
+import qualified Bootstrap.EvidenceBoundary as Boundary
 import qualified Bootstrap.Data as Datatypes
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Set as Set
@@ -5153,4 +5154,581 @@ p0AuditRegressions directory = do
               _ -> False
       check "Slice A20 packedFileOrigin local streaming matches canonicalExpressionIn across derived, sites, shadowing and fallback"
         (packMatch20 False && packMatch20 True)
-  putStrLn "PASS P0-1/2/3 mixed-scope Prepared keys, lossless internal wire tags and local evidence barriers (incl. Slice A2+A3+A4+A5+A6+A7+A8+A9+A10+A11+A12+A13+A14+A15+A16+A17+A18+A19+A20)"
+      -- Slice B2b: TAG=426 UTF-8 SHA-256 EvidenceReadsDigest (3-way compat, EmptyScope,
+      -- cross-owner reuse vs scope change, framing-limit fallback, shrunk payload crossing
+      -- 65536 memo admission) and SourcePlan groupRegistry metadata hoisting parity.
+      let goalB2b = T.XCon "EqDict" [T.XCon "Int" []]
+          eqDictDecl = T.DataDecl "EqDict" ["a"] [T.ConstructorDecl "MkEqDict" [T.Parameter "a"]]
+          dictNameA = T.XName 42 "dictInt"
+          dictNameB = T.XName 99 "dictInt"
+          candA = Boundary.Candidate T.InstanceEvidence dictNameA goalB2b
+          candB = Boundary.Candidate T.InstanceEvidence dictNameB goalB2b
+          proofA = T.XVarTerm dictNameA
+          proofB = T.XVarTerm dictNameB
+          aliasesA = [(dictNameA, T.XName (0 - 1) "stable:dictInt")]
+          aliasesB = [(dictNameB, T.XName (0 - 1) "stable:dictInt")]
+          sha1B2b = "1111111111111111111111111111111111111111111111111111111111111111"
+          sha2B2b = "2222222222222222222222222222222222222222222222222222222222222222"
+          sha3B2b = "3333333333333333333333333333333333333333333333333333333333333333"
+          dataEdges2 =
+            [ (G.inputKey (CG.datatypeKey "EqDict"), sha2B2b),
+              (G.inputKey (CG.datatypeKey "Int"), sha3B2b)
+            ]
+          depsOwnerA = (G.key "Scope" "ownerA", sha1B2b) : dataEdges2
+          depsOwnerB = (G.key "Scope" "ownerB", sha1B2b) : dataEdges2
+          depsChangedScope = (G.key "Scope" "ownerB", sha2B2b) : dataEdges2
+          depsEmptyScope = (CG.emptyScopeKey, sha1B2b) : dataEdges2
+          depsReordered = (G.key "Scope" "ownerA", sha1B2b) : reverse dataEdges2
+          depsDropped = [(G.key "Scope" "ownerA", sha1B2b), head dataEdges2]
+          depsAdded = depsOwnerA ++ [(G.inputKey (CG.datatypeKey "ExtraDict"), sha3B2b)]
+          depsDuplicated = depsOwnerA ++ [head dataEdges2]
+          depsValChanged = (G.key "Scope" "ownerA", sha1B2b) : [(G.inputKey (CG.datatypeKey "EqDict"), sha3B2b), (G.inputKey (CG.datatypeKey "Int"), sha3B2b)]
+          depsKeyChanged = (G.key "Scope" "ownerA", sha1B2b) : [(G.inputKey (CG.datatypeKey "OtherDict"), sha2B2b), (G.inputKey (CG.datatypeKey "Int"), sha3B2b)]
+          encodeGraphB2b val = do
+            bs <- reqIO "encode B2b evidence" (Wire.encode Wire.defaultLimits 6 [val])
+            reqIO "decodeGraph B2b evidence" (Wire.decodeGraph Wire.defaultLimits 6 bs)
+          expectDigestMode label act = do
+            m <- reqIO label act
+            case m of
+              CG.EvidenceReadsDigest d -> pure (m, [(CG.evidenceReadsDigestKey, d)])
+              CG.EvidenceReadsLegacy -> fail (label ++ ": unexpected legacy fallback")
+          isLegacyMode m = case m of { CG.EvidenceReadsLegacy -> True; _ -> False }
+      envB2b <- expect (Open.environment [eqDictDecl])
+      (modeOwnerA, digOwnerA) <- expectDigestMode "hash depsOwnerA" (CG.hashEvidenceReads (CG.evidencePayloadReads depsOwnerA))
+      (modeOwnerB, digOwnerB) <- expectDigestMode "hash depsOwnerB" (CG.hashEvidenceReads (CG.evidencePayloadReads depsOwnerB))
+      (modeChangedScope, digChangedScope) <- expectDigestMode "hash depsChangedScope" (CG.hashEvidenceReads (CG.evidencePayloadReads depsChangedScope))
+      (modeEmptyScope, digEmptyScope) <- expectDigestMode "hash depsEmptyScope" (CG.hashEvidenceReads (CG.evidencePayloadReads depsEmptyScope))
+      (modeReordered, digReordered) <- expectDigestMode "hash depsReordered" (CG.hashEvidenceReads (CG.evidencePayloadReads depsReordered))
+      (modeDropped, digDropped) <- expectDigestMode "hash depsDropped" (CG.hashEvidenceReads (CG.evidencePayloadReads depsDropped))
+      (modeAdded, digAdded) <- expectDigestMode "hash depsAdded" (CG.hashEvidenceReads (CG.evidencePayloadReads depsAdded))
+      (modeDuplicated, digDuplicated) <- expectDigestMode "hash depsDuplicated" (CG.hashEvidenceReads (CG.evidencePayloadReads depsDuplicated))
+      (modeValChanged, digValChanged) <- expectDigestMode "hash depsValChanged" (CG.hashEvidenceReads (CG.evidencePayloadReads depsValChanged))
+      (modeKeyChanged, digKeyChanged) <- expectDigestMode "hash depsKeyChanged" (CG.hashEvidenceReads (CG.evidencePayloadReads depsKeyChanged))
+      gLegacyRaw <- encodeGraphB2b (CG.evidenceValue goalB2b depsOwnerA aliasesA (T.Just proofA))
+      gLegacyScope <- encodeGraphB2b (CG.evidenceValue goalB2b (CG.evidencePayloadReads depsOwnerA) aliasesA (T.Just proofA))
+      gDigestA <- encodeGraphB2b (CG.evidenceValue goalB2b digOwnerA aliasesA (T.Just proofA))
+      gDigestEmpty <- encodeGraphB2b (CG.evidenceValue goalB2b digEmptyScope aliasesA (T.Just proofA))
+      gForged <- encodeGraphB2b (CG.evidenceValue goalB2b [(CG.evidenceReadsDigestKey, sha3B2b)] aliasesA (T.Just proofA))
+      gLegacyRawNone <- encodeGraphB2b (CG.evidenceValue goalB2b depsOwnerA aliasesA T.Nothing)
+      gLegacyScopeNone <- encodeGraphB2b (CG.evidenceValue goalB2b (CG.evidencePayloadReads depsOwnerA) aliasesA T.Nothing)
+      gDigestNone <- encodeGraphB2b (CG.evidenceValue goalB2b digOwnerA aliasesA T.Nothing)
+      let upperSha = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          shortSha = "1111"
+          digPairA = head digOwnerA
+      gUpperMarker <- encodeGraphB2b (CG.evidenceValue goalB2b [(CG.evidenceReadsDigestKey, upperSha)] aliasesA (T.Just proofA))
+      gShortMarker <- encodeGraphB2b (CG.evidenceValue goalB2b [(CG.evidenceReadsDigestKey, shortSha)] aliasesA (T.Just proofA))
+      gExtraMarker <- encodeGraphB2b (CG.evidenceValue goalB2b [digPairA, head dataEdges2] aliasesA (T.Just proofA))
+      gSecondMarker <- encodeGraphB2b (CG.evidenceValue goalB2b [head dataEdges2, digPairA] aliasesA (T.Just proofA))
+      gDupMarker <- encodeGraphB2b (CG.evidenceValue goalB2b [digPairA, digPairA] aliasesA (T.Just proofA))
+      gBadRoot <- encodeGraphB2b (Wire.VNode 425 [Wire.VText "not-evidence"])
+      gBadRefs <- encodeGraphB2b (Wire.VNode 426 [Structure.toXType (Separate.normalType goalB2b), Wire.VText "bad-refs", Structure.toMaybe Structure.toXTerm T.Nothing])
+      gBadProof <- encodeGraphB2b (Wire.VNode 426 [Structure.toXType (Separate.normalType goalB2b), Structure.toList (Structure.toPair Structure.toText Structure.toText) digOwnerA, Wire.VText "bad-proof"])
+      gEmptyEnv <- encodeGraphB2b (CG.evidenceValue goalB2b [] aliasesA (T.Just proofA))
+      (modeEmptyEnv, digEmptyEnv) <- expectDigestMode "hash empty env" (CG.hashEvidenceReads [])
+      gDigestEmptyEnv <- encodeGraphB2b (CG.evidenceValue goalB2b digEmptyEnv aliasesA (T.Just proofA))
+      let eqXTerm a b = case (a, b) of { (T.XVarTerm x, T.XVarTerm y) -> X.equalName x y && P.eqString (X.nameHint x) (X.nameHint y); _ -> False }
+          decOk res expected = case res of { T.Right (T.Just t) -> eqXTerm t expected; _ -> False }
+          decNothing res = case res of { T.Right T.Nothing -> True; _ -> False }
+          decErr res = case res of { T.Left msg -> msg == "evidence environment changed"; _ -> False }
+          decAnyErr res = case res of { T.Left _ -> True; _ -> False }
+          badGoalB2b = T.XCon "EqDict" [T.XCon "Bool" []]
+      -- Special-character framing boundary & order assertions (empty, colon, NUL, multibyte UTF-8).
+      let rawFieldsOracle refs = "MLF-EvidenceReads-v1" : concatMap (\(k, v) -> [k, v]) refs
+          exactFramingLen refs =
+            sum [fromIntegral (length (show (P.stringLength f))) + 1 + P.stringLength f | f <- rawFieldsOracle refs]
+          specColonA = [("a:", "b")]
+          specColonB = [("a", ":b")]
+          specNulA = [("a\0b", "c")]
+          specNulB = [("a", "b\0c")]
+          specEmptyHead = [("", ""), ("a", "b")]
+          specEmptyNone = [("a", "b")]
+          specEmptyTail = [("a", "b"), ("", "")]
+          specMultiA = [("λ:😀\0", "v1"), ("k2", "λ:😀\0")]
+          specMultiSwap = [("k2", "λ:😀\0"), ("λ:😀\0", "v1")]
+          specMultiShift = [("λ:😀", "\0v1"), ("k2", "λ:😀\0")]
+          exactMultiLen = exactFramingLen specMultiA
+      (_, digColonA) <- expectDigestMode "hash specColonA" (CG.hashEvidenceReads specColonA)
+      (_, digColonB) <- expectDigestMode "hash specColonB" (CG.hashEvidenceReads specColonB)
+      (_, digNulA) <- expectDigestMode "hash specNulA" (CG.hashEvidenceReads specNulA)
+      (_, digNulB) <- expectDigestMode "hash specNulB" (CG.hashEvidenceReads specNulB)
+      (_, digEmptyHead) <- expectDigestMode "hash specEmptyHead" (CG.hashEvidenceReads specEmptyHead)
+      (_, digEmptyNone) <- expectDigestMode "hash specEmptyNone" (CG.hashEvidenceReads specEmptyNone)
+      (_, digEmptyTail) <- expectDigestMode "hash specEmptyTail" (CG.hashEvidenceReads specEmptyTail)
+      (modeMultiA, digMultiA) <- expectDigestMode "hash specMultiA" (CG.hashEvidenceReads specMultiA)
+      (_, digMultiSwap) <- expectDigestMode "hash specMultiSwap" (CG.hashEvidenceReads specMultiSwap)
+      (_, digMultiShift) <- expectDigestMode "hash specMultiShift" (CG.hashEvidenceReads specMultiShift)
+      multiOracleSha <- Q.sourceInputHash (Separate.pack (rawFieldsOracle specMultiA))
+      modeMultiExact <- reqIO "hash specMultiA exact" (CG.hashEvidenceReadsWith exactMultiLen specMultiA)
+      modeMultiMinus1 <- reqIO "hash specMultiA exact-1" (CG.hashEvidenceReadsWith (exactMultiLen - 1) specMultiA)
+      check "Slice B2b TAG=426 SHA-256 digest supports 3-way compatibility (Just/Nothing/empty), EmptyScope separation, cross-owner reuse, special-char framing, and strict marker/mutation rejection"
+        (digOwnerA == digOwnerB &&
+         digOwnerA /= digChangedScope &&
+         digOwnerA /= digEmptyScope &&
+         digOwnerA /= digEmptyEnv &&
+         digOwnerA /= digReordered &&
+         digOwnerA /= digDropped &&
+         digOwnerA /= digAdded &&
+         digOwnerA /= digDuplicated &&
+         digOwnerA /= digValChanged &&
+         digOwnerA /= digKeyChanged &&
+         digColonA /= digColonB &&
+         digNulA /= digNulB &&
+         digEmptyHead /= digEmptyNone &&
+         digEmptyHead /= digEmptyTail &&
+         digEmptyNone /= digEmptyTail &&
+         digMultiA /= digMultiSwap &&
+         digMultiA /= digMultiShift &&
+         digMultiSwap /= digMultiShift &&
+         CG.sameEvidenceReadsMode modeMultiA (CG.EvidenceReadsDigest multiOracleSha) &&
+         CG.sameEvidenceReadsMode modeMultiExact modeMultiA &&
+         isLegacyMode modeMultiMinus1 &&
+         decOk (CG.decodeEvidenceWith modeOwnerA gLegacyRaw goalB2b depsOwnerA aliasesA) proofA &&
+         decOk (CG.decodeEvidenceWith modeOwnerA gLegacyScope goalB2b depsOwnerA aliasesA) proofA &&
+         decOk (CG.decodeEvidenceWith modeOwnerB gLegacyScope goalB2b depsOwnerB aliasesB) proofB &&
+         decErr (CG.decodeEvidenceWith modeOwnerB gLegacyRaw goalB2b depsOwnerB aliasesB) &&
+         decOk (CG.decodeEvidenceWith modeOwnerA gDigestA goalB2b depsOwnerA aliasesA) proofA &&
+         decOk (CG.decodeEvidenceWith modeOwnerB gDigestA goalB2b depsOwnerB aliasesB) proofB &&
+         decOk (CG.decodeEvidenceWith modeEmptyScope gDigestEmpty goalB2b depsEmptyScope aliasesA) proofA &&
+         decOk (CG.decodeEvidenceWith modeEmptyEnv gDigestEmptyEnv goalB2b [] aliasesA) proofA &&
+         decOk (CG.decodeEvidenceWith modeEmptyEnv gEmptyEnv goalB2b [] aliasesA) proofA &&
+         decNothing (CG.decodeEvidenceWith modeOwnerA gLegacyRawNone goalB2b depsOwnerA aliasesA) &&
+         decNothing (CG.decodeEvidenceWith modeOwnerA gLegacyScopeNone goalB2b depsOwnerA aliasesA) &&
+         decNothing (CG.decodeEvidenceWith modeOwnerA gDigestNone goalB2b depsOwnerA aliasesA) &&
+         decOk (CG.decodeEvidenceWith CG.EvidenceReadsLegacy gLegacyRaw goalB2b depsOwnerA aliasesA) proofA &&
+         decOk (CG.decodeEvidenceWith CG.EvidenceReadsLegacy gLegacyScope goalB2b depsOwnerB aliasesB) proofB &&
+         decNothing (CG.decodeEvidenceWith CG.EvidenceReadsLegacy gLegacyRawNone goalB2b depsOwnerA aliasesA) &&
+         decNothing (CG.decodeEvidenceWith CG.EvidenceReadsLegacy gLegacyScopeNone goalB2b depsOwnerA aliasesA) &&
+         decErr (CG.decodeEvidence gDigestA goalB2b depsOwnerA aliasesA) &&
+         decErr (CG.decodeEvidenceWith CG.EvidenceReadsLegacy gDigestNone goalB2b depsOwnerA aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeChangedScope gDigestA goalB2b depsChangedScope aliasesB) &&
+         decErr (CG.decodeEvidenceWith modeEmptyScope gDigestA goalB2b depsEmptyScope aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeOwnerA gDigestEmpty goalB2b depsOwnerA aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeOwnerA gDigestEmptyEnv goalB2b depsOwnerA aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeReordered gDigestA goalB2b depsReordered aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeDropped gDigestA goalB2b depsDropped aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeAdded gDigestA goalB2b depsAdded aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeDuplicated gDigestA goalB2b depsDuplicated aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeValChanged gDigestA goalB2b depsValChanged aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeKeyChanged gDigestA goalB2b depsKeyChanged aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeAdded gLegacyRaw goalB2b depsAdded aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeAdded gLegacyScope goalB2b depsAdded aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeOwnerA gForged goalB2b depsOwnerA aliasesA) &&
+         decErr (CG.decodeEvidenceWith (CG.EvidenceReadsDigest upperSha) gUpperMarker goalB2b [(CG.evidenceReadsDigestKey, upperSha)] aliasesA) &&
+         decErr (CG.decodeEvidenceWith (CG.EvidenceReadsDigest shortSha) gShortMarker goalB2b [(CG.evidenceReadsDigestKey, shortSha)] aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeOwnerA gExtraMarker goalB2b [digPairA, head dataEdges2] aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeOwnerA gSecondMarker goalB2b [head dataEdges2, digPairA] aliasesA) &&
+         decErr (CG.decodeEvidenceWith modeOwnerA gDupMarker goalB2b [digPairA, digPairA] aliasesA) &&
+         decAnyErr (CG.decodeEvidenceWith modeOwnerA gBadRoot goalB2b depsOwnerA aliasesA) &&
+         decAnyErr (CG.decodeEvidenceWith modeOwnerA gBadRefs goalB2b depsOwnerA aliasesA) &&
+         decAnyErr (CG.decodeEvidenceWith modeOwnerA gBadProof goalB2b depsOwnerA aliasesA) &&
+         decAnyErr (CG.decodeEvidenceWith modeOwnerA gDigestA badGoalB2b depsOwnerA aliasesA) &&
+         decAnyErr (CG.decodeEvidenceWith modeOwnerA gLegacyRaw badGoalB2b depsOwnerA aliasesA) &&
+         decAnyErr (CG.decodeEvidenceWith modeOwnerA gLegacyScope badGoalB2b depsOwnerA aliasesA))
+      -- Shrunk payload crossing the 65536-byte EvidenceMemo admission boundary.
+      let syms700 = D.symbolsWithKeys
+            [ ("ownerA", "stable:ownerA", False),
+              ("ownerB", "stable:ownerB", False),
+              ("dictInt", "stable:dictInt", False)
+            ]
+          scope700 = Source.declarationScope syms700 (V.indices (D.symbolNodes syms700)) [] []
+          idOwnerA = V.fromInt 0
+          idOwnerB = V.fromInt 1
+          idDict = V.fromInt 2
+          slots700A = Source.GroupSlots scope700 [idOwnerA] [] [idDict]
+          slots700B = Source.GroupSlots scope700 [idOwnerB] [] [idDict]
+          mkSha700 k =
+            let s = show k
+             in fromString (replicate (64 - length s) 'a' ++ s)
+          dataEdges700 =
+            [ (G.inputKey (CG.datatypeKey ("B2b.DataTypeLongNameModule.Type" `P.concatString` P.showInt k)), mkSha700 k)
+            | k <- [0 .. 699 :: P.Int]
+            ]
+          deps700A = (CG.groupKey CG.ScopeQuery slots700A, sha1B2b) : dataEdges700
+          deps700B = (CG.groupKey CG.ScopeQuery slots700B, sha1B2b) : dataEdges700
+          deps700Mut =
+            (CG.groupKey CG.ScopeQuery slots700B, sha1B2b)
+              : (G.inputKey (CG.datatypeKey "B2b.DataTypeLongNameModule.Type0"), sha3B2b)
+              : tail dataEdges700
+          deps700ScopeMut = (CG.groupKey CG.ScopeQuery slots700B, sha2B2b) : dataEdges700
+          batch700A = Boundary.RequestBatch [candA] [(0, goalB2b)]
+          batch700B = Boundary.RequestBatch [candB] [(0, goalB2b)]
+          b2bCacheDir = fromString (directory ++ "/slice-b2b-ev-memo")
+      (_, oldBytes700) <- reqIO "encode full 700-edge evidence" (G.encodeHashed (CG.evidenceValue goalB2b (CG.evidencePayloadReads deps700A) aliasesA (T.Just proofA)))
+      oldLen700 <- P.lengthByteArray oldBytes700
+      let seedInputs deps s0 = foldl (\s (k, h) -> snd (G.recordDigest k [] T.Nothing h T.Nothing s)) s0 deps
+      sess700_raw <- reqIO "begin b2b session" (G.begin b2bCacheDir "b2b-memo-config")
+      let sess700_0 = seedInputs (deps700A ++ [head deps700B]) sess700_raw
+      (ansA, edgesA, sess700_1, memo1) <- reqIO "resolve 700A" (CG.resolveRequestsBatch T.Nothing False envB2b slots700A deps700A batch700A sess700_0)
+      (ansB, edgesB, sess700_2, _) <- reqIO "resolve 700B memo hit" (CG.resolveRequestsBatch memo1 False envB2b slots700B deps700B batch700B sess700_1)
+      (ansMut, edgesMut, sess700_3, _) <- reqIO "resolve 700Mut miss" (CG.resolveRequestsBatch memo1 False envB2b slots700B deps700Mut batch700B sess700_2)
+      (_, edgesScopeMut, _, _) <- reqIO "resolve 700ScopeMut miss" (CG.resolveRequestsBatch memo1 False envB2b slots700B deps700ScopeMut batch700B sess700_2)
+      _ <- reqIO "publish b2b session" (G.publish sess700_1)
+      warmSess700_raw <- reqIO "reopen b2b session" (G.begin b2bCacheDir "b2b-memo-config")
+      let warmSess700 = seedInputs (deps700A ++ [head deps700B]) warmSess700_raw
+          evKeyA = CG.evidenceKey (CG.EvidenceQuery slots700A 0 goalB2b)
+          evKeyB = CG.evidenceKey (CG.EvidenceQuery slots700B 0 goalB2b)
+          valSameOwner = fst (G.validateExpected evKeyA deps700A warmSess700)
+          valDiffOwnerKey = fst (G.validateExpected evKeyA deps700B warmSess700)
+      (ansWarmA, edgesWarmA, _, _) <- reqIO "warm disk decode 700A" (CG.resolveRequestsBatch T.Nothing False envB2b slots700A deps700A batch700A warmSess700)
+      let node700A = M.lookup P.compareString evKeyA (G.currentNodes sess700_1)
+          node700B = M.lookup P.compareString evKeyB (G.currentNodes sess700_2)
+          evPayloadPath = case node700A of
+            T.Just n -> case G.nodePayload n of
+              T.Just d -> b2bCacheDir `P.concatString` "/results/" `P.concatString` d `P.concatString` ".mlfqr"
+              T.Nothing -> ""
+            T.Nothing -> ""
+      evFilePresentBefore <- P.fileExists evPayloadPath
+      _ <- Q.cacheCommand ["/bin/rm", "-f", evPayloadPath]
+      evFileGone <- fmap not (P.fileExists evPayloadPath)
+      repairSess700_raw <- reqIO "reopen after unlink b2b" (G.begin b2bCacheDir "b2b-memo-config")
+      let repairSess700 = seedInputs deps700A repairSess700_raw
+      (ansRepairA, edgesRepairA, repairSess700_1, _) <- reqIO "repair unlinked 700A" (CG.resolveRequestsBatch T.Nothing False envB2b slots700A deps700A batch700A repairSess700)
+      _ <- reqIO "republish repaired b2b" (G.publish repairSess700_1)
+      evFileRestored <- P.fileExists evPayloadPath
+      let newLen700 = case memo1 of
+            T.Just (CG.EvidenceMemo _ _ _ _ (CG.StoredEvidence _ _ _ bs)) -> P.lengthByteArray bs
+            T.Nothing -> pure 999999
+          ansMatches ans expected = case ans of
+            [(0, T.Just t)] -> eqXTerm t expected
+            _ -> False
+      shrunkLen700 <- newLen700
+      let shaA700 = case edgesA of { [(_, h)] -> h; _ -> "" }
+          shaB700 = case edgesB of { [(_, h)] -> h; _ -> "" }
+          shaMut700 = case edgesMut of { [(_, h)] -> h; _ -> "" }
+          shaScopeMut700 = case edgesScopeMut of { [(_, h)] -> h; _ -> "" }
+          shaWarmA700 = case edgesWarmA of { [(_, h)] -> h; _ -> "" }
+          shaRepairA700 = case edgesRepairA of { [(_, h)] -> h; _ -> "" }
+          readsPreserved node expected = case node of
+            T.Just n -> CG.sameEvidenceReads (G.nodeReads n) expected
+            T.Nothing -> False
+          isJustV v = case v of { T.Just _ -> True; T.Nothing -> False }
+      -- Direct EvidenceMemo hit/miss (role, type, mode, reads) and trial=True non-install / non-read proof.
+      (mode700B, _) <- expectDigestMode "hash deps700B" (CG.hashEvidenceReads (CG.evidencePayloadReads deps700B))
+      let refs700B = CG.evidencePayloadReads deps700B
+          candRoleDiff = Boundary.Candidate T.GivenEvidence dictNameB goalB2b
+          candTypeDiff = Boundary.Candidate T.InstanceEvidence dictNameB badGoalB2b
+          directHit700B = CG.evidenceForBatch mode700B memo1 refs700B [candB] aliasesB
+          directMissRole = CG.evidenceForBatch mode700B memo1 refs700B [candRoleDiff] aliasesB
+          directMissType = CG.evidenceForBatch mode700B memo1 refs700B [candTypeDiff] aliasesB
+          directMissMode = CG.evidenceForBatch CG.EvidenceReadsLegacy memo1 refs700B [candB] aliasesB
+          directMissReads = CG.evidenceForBatch mode700B memo1 (CG.evidencePayloadReads deps700Mut) [candB] aliasesB
+          poisonName = T.XName 777 "poison"
+          poisonProof = T.XVarTerm poisonName
+      (poisonDig, poisonBytes) <- reqIO "encode poisoned evidence"
+        (G.encodeHashed (CG.evidenceValue goalB2b (CG.evidencePayloadRefs mode700B refs700B) aliasesB (T.Just poisonProof)))
+      let poisonMemo = T.Just (CG.persistEvidenceMemo mode700B refs700B [candB] aliasesB
+            (CG.StoredEvidence (Structure.toXType (Separate.normalType goalB2b)) poisonProof poisonDig poisonBytes))
+      (ansPoisonUsed, _, _, _) <- reqIO "non-trial reads poisonMemo"
+        (CG.resolveRequestsBatch poisonMemo False envB2b slots700B deps700B batch700B sess700_0)
+      (ansTrialNoInstall, _, _, memoTrialNoInstall) <- reqIO "trial non-install on solvable goal"
+        (CG.resolveRequestsBatch T.Nothing True envB2b slots700B deps700B batch700B sess700_0)
+      (ansTrialNoRead, edgesTrialNoRead, _, memoTrialNoRead) <- reqIO "trial non-read on poisoned memo"
+        (CG.resolveRequestsBatch poisonMemo True envB2b slots700B deps700B batch700B sess700_0)
+      let shaTrialNoRead = case edgesTrialNoRead of { [(_, h)] -> h; _ -> "" }
+          trialPoisonPreserved = case memoTrialNoRead of
+            T.Just (CG.EvidenceMemo _ _ _ _ (CG.StoredEvidence _ _ d _)) -> d == poisonDig
+            T.Nothing -> False
+          directHitOk = case directHit700B of
+            T.Just (CG.StoredEvidence _ p d _) -> eqXTerm p proofB && d == shaA700
+            T.Nothing -> False
+      check "Slice B2b shrunk TAG=426 crosses 65536 EvidenceMemo boundary safely with direct hit/miss, trial non-install/non-read, full QueryGraph edges, owner-key validateExpected separation, and .mlfqr unlink repair"
+        (oldLen700 > 65536 &&
+         shrunkLen700 <= 65536 &&
+         isJustV valSameOwner &&
+         not (isJustV valDiffOwnerKey) &&
+         evFilePresentBefore &&
+         evFileGone &&
+         evFileRestored &&
+         ansMatches ansA proofA &&
+         ansMatches ansB proofB &&
+         ansMatches ansMut proofB &&
+         ansMatches ansWarmA proofA &&
+         ansMatches ansRepairA proofA &&
+         shaA700 == shaB700 &&
+         shaA700 == shaWarmA700 &&
+         shaA700 == shaRepairA700 &&
+         shaA700 /= shaMut700 &&
+         shaA700 /= shaScopeMut700 &&
+         readsPreserved node700A deps700A &&
+         readsPreserved node700B deps700B &&
+         directHitOk &&
+         not (isJustV directMissRole) &&
+         not (isJustV directMissType) &&
+         not (isJustV directMissMode) &&
+         not (isJustV directMissReads) &&
+         ansMatches ansPoisonUsed poisonProof &&
+         ansMatches ansTrialNoInstall proofB &&
+         not (isJustV memoTrialNoInstall) &&
+         ansMatches ansTrialNoRead proofB &&
+         shaTrialNoRead == shaA700 &&
+         shaTrialNoRead /= poisonDig &&
+         trialPoisonPreserved)
+      -- Parameterized framing-limit boundary (exact, exact+1, exact-1, 0): fallback to legacy
+      -- canonical encoding/decoding, legacy raw/canonical/new-digest reuse vs rewrite, empty batch,
+      -- alias error precedence, trial, Just/Nothing replay, cross-mode memo isolation, and hard
+      -- propagation when legacy G.encodeHashed itself exceeds W.defaultLimits.
+      let depsSmallA = (CG.groupKey CG.ScopeQuery slots700A, sha1B2b) : dataEdges2
+          refsSmallA = CG.evidencePayloadReads depsSmallA
+          exactSmallA = exactFramingLen refsSmallA
+          batchSmallBoth = Boundary.RequestBatch [candA] [(0, goalB2b), (1, badGoalB2b)]
+          wrongNameCand = Boundary.Candidate T.InstanceEvidence (T.XName 42 "wrongName") goalB2b
+          sessionPendingEmpty (G.Session _ _ _ _ _ pending) = M.null pending
+          b2bFbDir = fromString (directory ++ "/slice-b2b-framing-fallback")
+      (modeSmallFull, _) <- expectDigestMode "hash small full" (CG.hashEvidenceReads refsSmallA)
+      modeSmallExact <- reqIO "hash small exact" (CG.hashEvidenceReadsWith exactSmallA refsSmallA)
+      modeSmallPlus1 <- reqIO "hash small exact+1" (CG.hashEvidenceReadsWith (exactSmallA + 1) refsSmallA)
+      modeSmallMinus1 <- reqIO "hash small exact-1" (CG.hashEvidenceReadsWith (exactSmallA - 1) refsSmallA)
+      modeSmallZero <- reqIO "hash small 0" (CG.hashEvidenceReadsWith 0 refsSmallA)
+      (canonDigJust, canonBytesJust) <- reqIO "encode canonical Just"
+        (G.encodeHashed (CG.evidenceValue goalB2b refsSmallA aliasesA (T.Just proofA)))
+      (canonDigNone, canonBytesNone) <- reqIO "encode canonical Nothing"
+        (G.encodeHashed (CG.evidenceValue badGoalB2b refsSmallA aliasesA T.Nothing))
+      (rawDigJust, rawBytesJust) <- reqIO "encode raw Just"
+        (G.encodeHashed (CG.evidenceValue goalB2b depsSmallA aliasesA (T.Just proofA)))
+      (rawDigNone, rawBytesNone) <- reqIO "encode raw Nothing"
+        (G.encodeHashed (CG.evidenceValue badGoalB2b depsSmallA aliasesA T.Nothing))
+      -- 1) Pre-seeded legacy raw & legacy canonical records on disk hit cleanly in BOTH fallback (exact-1) and digest (exact) modes
+      --    with zero pending rewrites (sessionPendingEmpty == True).
+      let evSmallKey0 = CG.evidenceKey (CG.EvidenceQuery slots700A 0 goalB2b)
+          evSmallKey1 = CG.evidenceKey (CG.EvidenceQuery slots700A 1 badGoalB2b)
+          prepareLegacyDisk sub (d0, b0) (d1, b1) = do
+            let dir = fromString (directory ++ sub)
+            s0 <- reqIO ("begin " ++ sub) (G.begin dir "fb-cfg")
+            let s1 = seedInputs depsSmallA s0
+                s2 = snd (G.recordDigest evSmallKey0 depsSmallA (T.Just d0) d0 (T.Just b0) s1)
+                s3 = snd (G.recordDigest evSmallKey1 depsSmallA (T.Just d1) d1 (T.Just b1) s2)
+            _ <- reqIO ("publish " ++ sub) (G.publish s3)
+            sWarm <- reqIO ("reopen " ++ sub) (G.begin dir "fb-cfg")
+            pure (seedInputs depsSmallA sWarm)
+          ansBothOk ans = case ans of
+            [(0, T.Just t), (1, T.Nothing)] -> eqXTerm t proofA
+            _ -> False
+      diskRawSess <- prepareLegacyDisk "/slice-b2b-legacy-raw" (rawDigJust, rawBytesJust) (rawDigNone, rawBytesNone)
+      diskCanonSess <- prepareLegacyDisk "/slice-b2b-legacy-canon" (canonDigJust, canonBytesJust) (canonDigNone, canonBytesNone)
+      (ansRawFb, edgesRawFb, sessRawFb, _) <- reqIO "legacy raw in fallback"
+        (CG.resolveRequestsBatchWith (exactSmallA - 1) T.Nothing False envB2b slots700A depsSmallA batchSmallBoth diskRawSess)
+      (ansRawDig, edgesRawDig, sessRawDig, _) <- reqIO "legacy raw in digest"
+        (CG.resolveRequestsBatchWith exactSmallA T.Nothing False envB2b slots700A depsSmallA batchSmallBoth diskRawSess)
+      (ansCanonFb, edgesCanonFb, sessCanonFb, _) <- reqIO "legacy canon in fallback"
+        (CG.resolveRequestsBatchWith (exactSmallA - 1) T.Nothing False envB2b slots700A depsSmallA batchSmallBoth diskCanonSess)
+      (ansCanonDig, edgesCanonDig, sessCanonDig, _) <- reqIO "legacy canon in digest"
+        (CG.resolveRequestsBatchWith exactSmallA T.Nothing False envB2b slots700A depsSmallA batchSmallBoth diskCanonSess)
+      -- 2) Disk lifecycle: cold digest write (exact), warm digest hit, fallback (exact-1) rejects digest
+      --    and rewrites canonical Just+Nothing, publish, then warm fallback replay hits with zero pending writes.
+      fbSessRaw0 <- reqIO "begin fb disk session" (G.begin b2bFbDir "b2b-fb-config")
+      let fbSess0 = seedInputs depsSmallA fbSessRaw0
+      (ansDigCold, edgesDigCold, fbSessDig1, memoSmallDig) <- reqIO "cold digest exact"
+        (CG.resolveRequestsBatchWith exactSmallA T.Nothing False envB2b slots700A depsSmallA batchSmallBoth fbSess0)
+      _ <- reqIO "publish cold digest" (G.publish fbSessDig1)
+      fbSessWarmDigRaw <- reqIO "reopen warm digest" (G.begin b2bFbDir "b2b-fb-config")
+      let fbSessWarmDig = seedInputs depsSmallA fbSessWarmDigRaw
+      (ansDigWarm, edgesDigWarm, fbSessWarmDig1, _) <- reqIO "warm digest exact"
+        (CG.resolveRequestsBatchWith exactSmallA T.Nothing False envB2b slots700A depsSmallA batchSmallBoth fbSessWarmDig)
+      -- Fallback mode sees digest payload on disk -> rejects digest marker, recomputes & writes canonical.
+      -- Passing memoSmallDig also proves cross-mode memo isolation (digest memo is NOT reused in legacy mode).
+      (ansFbRewrite, edgesFbRewrite, fbSessFb1, memoSmallFb) <- reqIO "fallback rejects digest and rewrites canonical"
+        (CG.resolveRequestsBatchWith (exactSmallA - 1) memoSmallDig False envB2b slots700A depsSmallA batchSmallBoth fbSessWarmDig)
+      _ <- reqIO "publish fallback canonical" (G.publish fbSessFb1)
+      fbSessWarmFbRaw <- reqIO "reopen warm fallback" (G.begin b2bFbDir "b2b-fb-config")
+      let fbSessWarmFb = seedInputs depsSmallA fbSessWarmFbRaw
+      (ansFbWarm, edgesFbWarm, fbSessWarmFb1, _) <- reqIO "warm fallback replay"
+        (CG.resolveRequestsBatchWith (exactSmallA - 1) T.Nothing False envB2b slots700A depsSmallA batchSmallBoth fbSessWarmFb)
+      -- 3) Empty batch & alias error precedence at limit=0; trial=True non-install/non-read in fallback mode.
+      (ansEmpty0, edgesEmpty0, _, memoEmpty0) <- reqIO "empty batch at limit 0"
+        (CG.resolveRequestsBatchWith 0 memoSmallFb False envB2b slots700A depsSmallA (Boundary.RequestBatch [wrongNameCand] []) fbSess0)
+      aliasErr0 <- CG.resolveRequestsBatchWith 0 T.Nothing False envB2b slots700A depsSmallA (Boundary.RequestBatch [wrongNameCand] [(0, goalB2b)]) fbSess0
+      (poisonFbDig, poisonFbBytes) <- reqIO "encode fallback poison"
+        (G.encodeHashed (CG.evidenceValue goalB2b refsSmallA aliasesA (T.Just poisonProof)))
+      let poisonFbMemo = T.Just (CG.persistEvidenceMemo CG.EvidenceReadsLegacy refsSmallA [candA] aliasesA
+            (CG.StoredEvidence (Structure.toXType (Separate.normalType goalB2b)) poisonProof poisonFbDig poisonFbBytes))
+      (ansTrialFb0, _, _, memoTrialFb0) <- reqIO "fallback trial non-install"
+        (CG.resolveRequestsBatchWith (exactSmallA - 1) T.Nothing True envB2b slots700A depsSmallA batchSmallBoth fbSess0)
+      (ansTrialFbPoison, edgesTrialFbPoison, _, memoTrialFbPoison) <- reqIO "fallback trial non-read"
+        (CG.resolveRequestsBatchWith (exactSmallA - 1) poisonFbMemo True envB2b slots700A depsSmallA batchSmallBoth fbSess0)
+      -- 4) Legacy G.encodeHashed itself exceeding W.defaultLimits (shared 1KB key x 70000 -> ~2MB RAM, >67M expanded work).
+      let sharedBigKey = G.inputKey (CG.datatypeKey (fromString (replicate 1000 'x')))
+          depsLegacyOverflow = (CG.groupKey CG.ScopeQuery slots700A, sha1B2b) : replicate 70000 (sharedBigKey, sha1B2b)
+      memOvSess <- reqIO "begin memory overflow session" (G.beginMemory "b2b-ov-cfg")
+      legacyOvMode <- reqIO "hash overflow falls back to legacy" (CG.hashEvidenceReads (CG.evidencePayloadReads depsLegacyOverflow))
+      legacyOvRes <- CG.resolveRequestsBatch T.Nothing False envB2b slots700A depsLegacyOverflow (Boundary.RequestBatch [candA] [(0, goalB2b)]) memOvSess
+      let edgeShas es = map snd es
+          fbMemoIsLegacy = case memoSmallFb of
+            T.Just (CG.EvidenceMemo m _ _ _ (CG.StoredEvidence _ _ d _)) -> isLegacyMode m && d == canonDigJust
+            T.Nothing -> False
+          trialFbPoisonPreserved = case memoTrialFbPoison of
+            T.Just (CG.EvidenceMemo _ _ _ _ (CG.StoredEvidence _ _ d _)) -> d == poisonFbDig
+            T.Nothing -> False
+          aliasErrMatches = case aliasErr0 of
+            T.Left msg -> msg == "evidence candidate declaration mismatch"
+            _ -> False
+          legacyOvFailed = case legacyOvRes of
+            T.Left msg -> isInfixOf "limit exceeded" (HostText.unpack msg)
+            _ -> False
+      check "Slice B2b framing-limit fallback handles exact/+-1/0, legacy raw/canonical/new-digest, empty batch, alias precedence, trial, Just/Nothing replay, cross-mode memo isolation, and legacy encode overflow"
+        (CG.sameEvidenceReadsMode modeSmallExact modeSmallFull &&
+         CG.sameEvidenceReadsMode modeSmallPlus1 modeSmallFull &&
+         isLegacyMode modeSmallMinus1 &&
+         isLegacyMode modeSmallZero &&
+         CG.evidencePayloadRefs modeSmallFull refsSmallA /= refsSmallA &&
+         CG.evidencePayloadRefs CG.EvidenceReadsLegacy refsSmallA == refsSmallA &&
+         ansBothOk ansRawFb && edgeShas edgesRawFb == [rawDigJust, rawDigNone] && sessionPendingEmpty sessRawFb &&
+         ansBothOk ansRawDig && edgeShas edgesRawDig == [rawDigJust, rawDigNone] && sessionPendingEmpty sessRawDig &&
+         ansBothOk ansCanonFb && edgeShas edgesCanonFb == [canonDigJust, canonDigNone] && sessionPendingEmpty sessCanonFb &&
+         ansBothOk ansCanonDig && edgeShas edgesCanonDig == [canonDigJust, canonDigNone] && sessionPendingEmpty sessCanonDig &&
+         ansBothOk ansDigCold && edgeShas edgesDigCold /= [canonDigJust, canonDigNone] &&
+         ansBothOk ansDigWarm && edgeShas edgesDigWarm == edgeShas edgesDigCold && sessionPendingEmpty fbSessWarmDig1 &&
+         ansBothOk ansFbRewrite && edgeShas edgesFbRewrite == [canonDigJust, canonDigNone] && not (sessionPendingEmpty fbSessFb1) && fbMemoIsLegacy &&
+         ansBothOk ansFbWarm && edgeShas edgesFbWarm == [canonDigJust, canonDigNone] && sessionPendingEmpty fbSessWarmFb1 &&
+         null ansEmpty0 && null edgesEmpty0 && isJustV memoEmpty0 &&
+         aliasErrMatches &&
+         ansBothOk ansTrialFb0 && not (isJustV memoTrialFb0) &&
+         ansBothOk ansTrialFbPoison && edgeShas edgesTrialFbPoison == [canonDigJust, canonDigNone] && trialFbPoisonPreserved &&
+         isLegacyMode legacyOvMode &&
+         legacyOvFailed)
+      -- B2b-2a: groupRegistry metadata hoist parity, independent handwritten wire oracle,
+      -- & external PreparedGroup sensitivity.
+      let regA = M.fromList P.compareString [("Eq", "EqDict"), ("Ord", "OrdDict"), ("Show", "ShowDict")]
+          regB = M.fromList P.compareString [("Eq", "EqDict"), ("Ord", "OrdDictV2"), ("Show", "ShowDict")]
+          prepWithReg reg = Source.PreparedGroup [("ownerA", T.Nothing, T.SIntLit 1)] [("ownerA", T.Nothing, T.SIntLit 1)] [] reg [] T.Nothing []
+          pRegA = prepWithReg regA
+          pRegB = prepWithReg regB
+          candEnc _ _ = "c"
+          regAOracle = "31:16:class-dictionary2:Eq6:EqDict33:16:class-dictionary3:Ord7:OrdDict35:16:class-dictionary4:Show8:ShowDict"
+          metaHandwritten = [regAOracle, "", "27:unchanged-source-or-support", ""]
+          metaDirect = Q.sourceGroupMetadataWith id candEnc pRegA
+          metaHoisted = Q.sourceGroupMetadataWithRegistry (Q.encodeRegistryMetadata regA) id candEnc pRegA
+          slotsReg = Source.GroupSlots scope700 [idOwnerA] [] []
+      hRegA <- reqIO "prepared regA" (fst (CG.preparedReading True (Q.referenceTableReading (D.fileLastValueOccurrences True)) CG.hashPrepared T.Nothing slotsReg pRegA))
+      hRegB <- reqIO "prepared regB" (fst (CG.preparedReading True (Q.referenceTableReading (D.fileLastValueOccurrences True)) CG.hashPrepared T.Nothing slotsReg pRegB))
+      hRegHoist <- reqIO "prepared hoisted regA" (fst (CG.preparedReadingWithRegistry (T.Just (Q.encodeRegistryMetadata regA)) True (Q.referenceTableReading (D.fileLastValueOccurrences True)) CG.hashPrepared T.Nothing slotsReg pRegA))
+      check "Slice B2b groupRegistry hoist matches handwritten wire oracle and sourceGroupMetadataWith, and external preparedReading stays per-group sensitive"
+        (Q.encodeRegistryMetadata regA == regAOracle &&
+         metaDirect == metaHandwritten &&
+         metaDirect == metaHoisted &&
+         hRegA == hRegHoist &&
+         hRegA /= hRegB)
+      -- Bad alias rejection, MemoryStore Evidence-key authority guard (:2070-2090 style), and trial=True fallback.
+      let badAliasCount = CG.evidenceNames slots700A [candA, candA]
+          badAliasName = CG.evidenceNames slots700A [wrongNameCand]
+          memSharedScope = G.QueryNode CG.emptyScopeKey sha1B2b [] T.Nothing
+          memScopeA = G.QueryNode (G.key "Scope" "ownerA") sha1B2b [] T.Nothing
+          memScopeB = G.QueryNode (G.key "Scope" "ownerB") sha1B2b [] T.Nothing
+          memData0 = G.QueryNode (G.inputKey (CG.datatypeKey "EqDict")) sha2B2b [] T.Nothing
+          memEvKey = CG.evidenceKey (CG.EvidenceQuery slots700A 0 goalB2b)
+          memOldReads = [G.edge memScopeA, G.edge memData0]
+          memOldNode = G.QueryNode memEvKey sha3B2b memOldReads (T.Just sha3B2b)
+          memCur = M.fromList P.compareString [(G.nodeKey n, n) | n <- [memSharedScope, memScopeA, memScopeB, memData0]]
+          memSess = G.Session G.MemoryStore "cfg" "" (M.fromList P.compareString [(memEvKey, memOldNode)]) memCur M.empty
+          memHit res = isJustV (fst res)
+      (trialAns, _, _, trialMemo) <- reqIO "trial resolveRequestsBatch"
+        (CG.resolveRequestsBatch memo1 True envB2b slots700B deps700B (Boundary.RequestBatch [candB] [(0, badGoalB2b)]) sess700_2)
+      check "Slice B2b bad alias rejection, old-authority-green Evidence validateExpected guard, and trial=True fallback"
+        (decAnyErr badAliasCount &&
+         decAnyErr badAliasName &&
+         memHit (G.validate memEvKey memSess) &&
+         memHit (G.validateExpected memEvKey memOldReads memSess) &&
+         not (memHit (G.validateExpected memEvKey [G.edge memScopeB, G.edge memData0] memSess)) &&
+         not (memHit (G.validateExpected memEvKey [G.edge memSharedScope, G.edge memData0] memSess)) &&
+         not (memHit (G.validateExpected memEvKey (reverse memOldReads) memSess)) &&
+         (case trialAns of { [(0, T.Nothing)] -> True; _ -> False }) &&
+         isJustV trialMemo)
+      -- End-to-end compileFile class+instance Evidence positive presence, delete/corrupt repair (inferred==0),
+      -- exact repaired SHA + CURRENT + zero re-repair pending map, and same-syntax changed-registry invalidation.
+      let b2bInt = T.SCon "Int" []
+          b2bFn = T.Just (T.SAnnotation [] (T.SArrow b2bInt b2bInt))
+          b2bCls = T.SClassDecl "B2bCls" [("a", T.Star)] [] [("b2bMeth", T.SArrow (T.STVar "a") b2bInt)]
+          b2bExtraCls = T.SClassDecl "B2bExtra" [("a", T.Star)] [] []
+          b2bInst = ("dictB2b", T.SInstanceDecl [] [] "B2bCls" [b2bInt] [("b2bMeth", T.SLam "v" T.Nothing (T.SApp (T.SApp (T.SPrimitive T.PAddInt) (T.SVar "v")) (T.SIntLit 1)))])
+          b2bTbl = D.symbols [("b2bMeth", True), ("user1", False), ("user2", False), ("plain", False)]
+          [b2bSel, b2bU1, b2bU2, b2bPlain] = V.indices (D.symbolNodes b2bTbl)
+          b2bX = fixtureBinder 0 "x"
+          b2bCall = R.Lam b2bX T.Nothing (R.App (R.Global b2bSel) (R.App (R.App (R.Prim T.PAddInt) (R.Local b2bX)) (R.IntLit 0)))
+          b2bVals = D.BoundValues b2bTbl
+            [ D.Bound b2bU1 T.Nothing b2bCall,
+              D.Bound b2bU2 T.Nothing b2bCall,
+              D.Bound b2bPlain T.Nothing (R.IntLit 11)
+            ]
+          b2bVis = IS.fromList [0]
+          b2bScopes = D.indexedScopes b2bTbl [(b2bU1, b2bVis), (b2bU2, b2bVis), (b2bPlain, IS.empty)]
+          makeB2bPlan extra = do
+            let layouts = if extra then [b2bCls, b2bExtraCls] else [b2bCls]
+            (choice, _) <- expect (Source.sourcePlanWith (Source.ResolvedInput b2bVals) M.empty [] layouts [b2bInst] [b2bInst] b2bScopes [b2bVis])
+            case choice of { Source.SourceRoute p -> pure p; _ -> fail "B2b class plan did not use SourceRoute" }
+          b2bE2eDir = fromString (directory ++ "/slice-b2b-e2e")
+          b2bCurrentFile = directory ++ "/slice-b2b-e2e/query-graph-v3/CURRENT"
+          runB2bPlan p = CG.compileFile True "b2b-e2e" "b2b-e2e-compiler" b2bE2eDir [] M.empty p >>= expect
+          evalB2b p st entry = do
+            let (fs, _, cs, _) = CG.checkedResult st
+            evaluateMixed (Source.planData p) cs fs entry
+      planB2bBase <- makeB2bPlan False
+      planB2bExtra <- makeB2bPlan True
+      stColdB2b <- runB2bPlan planB2bBase
+      let (_, repColdB2b, _, sessColdB2b) = CG.checkedResult stColdB2b
+      _ <- G.publish sessColdB2b >>= expect
+      u1Cold <- evalB2b planB2bBase stColdB2b "user1"
+      u2Cold <- evalB2b planB2bBase stColdB2b "user2"
+      let evPayloadsB2b =
+            [ b2bE2eDir `P.concatString` "/query-graph-v3/results/" `P.concatString` d `P.concatString` ".mlfqr"
+            | (k, n) <- M.toList (G.currentNodes sessColdB2b),
+              isInfixOf "Evidence" (HostText.unpack k),
+              T.Just d <- [G.nodePayload n]
+            ]
+          plainPrepHash sess =
+            [ G.nodeHash n
+            | (k, n) <- M.toList (G.currentNodes sess),
+              isInfixOf "Prepared" (HostText.unpack k),
+              isInfixOf "plain" (HostText.unpack k)
+            ]
+      evFilesExistB2b <- fmap and (mapM P.fileExists evPayloadsB2b)
+      stWarmB2b <- runB2bPlan planB2bBase
+      let (_, repWarmB2b, _, sessWarmB2b) = CG.checkedResult stWarmB2b
+      -- Delete first Evidence .mlfqr and repair: must keep inferred == 0 and restore exact SHA + CURRENT.
+      let targetEvFile = head evPayloadsB2b
+      origEvSha <- P.fileDigest targetEvFile
+      origCurrentB2b <- Bytes.readFile b2bCurrentFile
+      _ <- Q.cacheCommand ["/bin/rm", "-f", targetEvFile]
+      evDeletedB2b <- fmap not (P.fileExists targetEvFile)
+      stRepDelB2b <- runB2bPlan planB2bBase
+      let (_, repDelB2b, _, sessRepDelB2b) = CG.checkedResult stRepDelB2b
+      _ <- G.publish sessRepDelB2b >>= expect
+      evRestoredDel <- P.fileExists targetEvFile
+      delEvSha <- P.fileDigest targetEvFile
+      delCurrentB2b <- Bytes.readFile b2bCurrentFile
+      -- Corrupt first Evidence .mlfqr (unlink read-only file first, then write corrupt bytes) and repair:
+      -- must keep inferred == 0, restore exact SHA + CURRENT, and subsequent warm run must have empty pending map.
+      _ <- Q.cacheCommand ["/bin/rm", "-f", targetEvFile]
+      Host.v_writeFile targetEvFile "corrupted-evidence-bytes"
+      stRepCorB2b <- runB2bPlan planB2bBase
+      let (_, repCorB2b, _, sessRepCorB2b) = CG.checkedResult stRepCorB2b
+      _ <- G.publish sessRepCorB2b >>= expect
+      corEvSha <- P.fileDigest targetEvFile
+      corCurrentB2b <- Bytes.readFile b2bCurrentFile
+      stPostRepWarm <- runB2bPlan planB2bBase
+      let (_, repPostWarm, _, sessPostWarm) = CG.checkedResult stPostRepWarm
+      u1Post <- evalB2b planB2bBase stPostRepWarm "user1"
+      u2Post <- evalB2b planB2bBase stPostRepWarm "user2"
+      -- Same syntax, different class registry -> Prepared hash of plain MUST change and re-infer.
+      stExtraReg <- runB2bPlan planB2bExtra
+      let (_, repExtraReg, _, sessExtraReg) = CG.checkedResult stExtraReg
+      check "Slice B2b compileFile Evidence positive presence, delete/corrupt repair (exact SHA, CURRENT, zero re-repair), site rebinding and changed-registry invalidation"
+        (not (null evPayloadsB2b) &&
+         evFilesExistB2b &&
+         G.validHash origEvSha &&
+         evDeletedB2b &&
+         evRestoredDel &&
+         delEvSha == origEvSha &&
+         delCurrentB2b == origCurrentB2b &&
+         corEvSha == origEvSha &&
+         corCurrentB2b == origCurrentB2b &&
+         sessionPendingEmpty sessWarmB2b &&
+         sessionPendingEmpty sessPostWarm &&
+         u1Cold == 3 && u2Cold == 3 && u1Post == 3 && u2Post == 3 &&
+         Q.inferredCount repColdB2b > 0 &&
+         Q.inferredCount repWarmB2b == 0 && Q.reusedCount repWarmB2b == Q.inferredCount repColdB2b &&
+         Q.inferredCount repDelB2b == 0 && Q.reusedCount repDelB2b == Q.inferredCount repColdB2b &&
+         Q.inferredCount repCorB2b == 0 && Q.reusedCount repCorB2b == Q.inferredCount repColdB2b &&
+         Q.inferredCount repPostWarm == 0 && Q.reusedCount repPostWarm == Q.inferredCount repColdB2b &&
+         Q.inferredCount repExtraReg > 0 &&
+         not (null (plainPrepHash sessColdB2b)) &&
+         plainPrepHash sessColdB2b /= plainPrepHash sessExtraReg)
+  putStrLn "PASS P0-1/2/3 mixed-scope Prepared keys, lossless internal wire tags and local evidence barriers (incl. Slice A2+A3+A4+A5+A6+A7+A8+A9+A10+A11+A12+A13+A14+A15+A16+A17+A18+A19+A20+B2b)"

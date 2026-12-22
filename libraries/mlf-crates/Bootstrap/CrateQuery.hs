@@ -2938,10 +2938,21 @@ cachedTypedCandidate encodings protectedCandidates (role, name, ty) =
 
 sourceGroupMetadataUsing = sourceGroupMetadataWith (\n -> n)
 
+encodeRegistryMetadata :: Map String String -> String
+encodeRegistryMetadata registry =
+  list
+    (\(name, dictionary) -> node "class-dictionary" [name, dictionary])
+    (M.toList registry)
+
 sourceGroupMetadataWith token candidateEncoding prepared =
-  [ list
-      (\(name, dictionary) -> node "class-dictionary" [name, dictionary])
-      (M.toList (Source.groupRegistry prepared)),
+  sourceGroupMetadataWithRegistry
+    (encodeRegistryMetadata (Source.groupRegistry prepared))
+    token
+    candidateEncoding
+    prepared
+
+sourceGroupMetadataWithRegistry registryMetadata token candidateEncoding prepared =
+  [ registryMetadata,
     list
       ( \(name, classes, protected) ->
           node
