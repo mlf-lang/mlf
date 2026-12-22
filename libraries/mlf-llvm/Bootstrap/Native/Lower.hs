@@ -2477,6 +2477,94 @@ collectAdapterRefsFromStatics candidates statics seen0 =
       addStatic acc (Obj.Static _ _ _ _ ds) = L.foldlStrict addDatum acc ds
    in L.foldlStrict addStatic seen0 statics
 
+mapStrict :: forall a b. (a -> b) -> [a] -> [b]
+mapStrict f xs =
+  L.reverse (L.foldlStrict (\acc x -> let y = f x in seq y (y : acc)) [] xs)
+
+-- Identify pure 0-force forwarding export wrappers (`_w_<slot>` -> `mlf.worker.<id>`)
+-- so the first eligible slot promotes `mlf.worker.<id>` directly to its public
+-- symbol (matching LLVM/Codegen.hs:681-768) while alias slots stay 0-force
+-- trampolines retargeted to the promoted symbol.
+extractPromotedWrappers :: [LowFunction] -> (Map String String, [LowFunction])
+extractPromotedWrappers wrappers =
+  let matchesParams ps as = case (ps, as) of
+        ([], []) -> True
+        ((r, LGc) : pr, (LGc, LReg ar) : arRest) -> r == ar && matchesParams pr arRest
+        _ -> False
+      isPureForward fn = case fn of
+        LowFunction pubSym True params [LGc] [LowBlock _ [] [] (LTail (LSymbol targetSym) args)] ->
+          if L.not (L.null params) && matchesParams params args && L.not (eqString pubSym targetSym)
+            then Just (targetSym, pubSym)
+            else Nothing
+        _ -> Nothing
+      step (promoted, revKept) fn = case isPureForward fn of
+        Just (targetSym, pubSym) ->
+          if M.member compareString targetSym promoted
+            then (promoted, fn : revKept)
+            else
+              let next = M.insert compareString targetSym pubSym promoted
+               in seq next (next, revKept)
+        Nothing -> (promoted, fn : revKept)
+   in if L.null wrappers
+        then (M.empty, wrappers)
+        else case L.foldlStrict step (M.empty, []) wrappers of
+          (promoted, revKept) -> (promoted, L.reverse revKept)
+
+renamePromotedFn :: Map String String -> LowFunction -> LowFunction
+renamePromotedFn promoted fn@(LowFunction name exported params rets blocks) =
+  if M.null promoted
+    then fn
+    else
+      let mapSym s = M.findWithDefault compareString s s promoted
+          mapVal v = case v of
+            LSymbol s -> LSymbol (mapSym s)
+            _ -> v
+          mapEdge (LowEdge l vs) = LowEdge l (mapStrict mapVal vs)
+          mapInst inst = case inst of
+            LCopy r t a -> LCopy r t (mapVal a)
+            LBin r t op a b -> LBin r t op (mapVal a) (mapVal b)
+            LCmp r t op a b -> LCmp r t op (mapVal a) (mapVal b)
+            LSelect r t a b c -> LSelect r t (mapVal a) (mapVal b) (mapVal c)
+            LUnary r t op a -> LUnary r t op (mapVal a)
+            LOverflow r t op a b -> LOverflow r t op (mapVal a) (mapVal b)
+            LLoad r t a off -> LLoad r t (mapVal a) off
+            LStore t a b off -> LStore t (mapVal a) (mapVal b) off
+            LAlloca _ _ _ -> inst
+            LCall rs target args -> LCall rs (mapVal target) (mapStrict (\(t, a) -> (t, mapVal a)) args)
+          mapTerm term = case term of
+            LRet vs -> LRet (mapStrict mapVal vs)
+            LJump e -> LJump (mapEdge e)
+            LBranch c y n -> LBranch (mapVal c) (mapEdge y) (mapEdge n)
+            LTryBump _ _ _ _ -> term
+            LSwitch t v arms def -> LSwitch t (mapVal v) (mapStrict (\(k, e) -> (k, mapEdge e)) arms) (mapEdge def)
+            LTail target args -> LTail (mapVal target) (mapStrict (\(t, a) -> (t, mapVal a)) args)
+            LTrap -> LTrap
+          mapBlock (LowBlock l ps ops term) = LowBlock l ps (mapStrict mapInst ops) (mapTerm term)
+          (name', exported') = case M.lookup compareString name promoted of
+            Just pubSym -> (pubSym, True)
+            Nothing -> (name, exported)
+       in LowFunction name' exported' params rets (mapStrict mapBlock blocks)
+
+renamePromotedStatic :: Map String String -> Obj.Static -> Obj.Static
+renamePromotedStatic promoted st@(Obj.Static name pub rw align ds) =
+  if M.null promoted
+    then st
+    else
+      let mapDatum d = case d of
+            Obj.Pointer s off -> Obj.Pointer (M.findWithDefault compareString s s promoted) off
+            _ -> d
+       in Obj.Static name pub rw align (mapStrict mapDatum ds)
+
+renamePromotedSigs :: Map String String -> Map String R.Signature -> Map String R.Signature
+renamePromotedSigs promoted sigs =
+  if M.null promoted
+    then sigs
+    else
+      M.foldlWithKeyStrict
+        (\acc k v -> M.insert compareString (M.findWithDefault compareString k k promoted) v acc)
+        M.empty
+        sigs
+
 streamNative :: PreparedNativeUnit -> Either String NativeStream
 streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts bindings@(NativeBindings _ factories direct _)) entry) = do
   prepared <- W.plan unit
@@ -2491,8 +2579,11 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
             WW.CodegenFacts (WW.cgfConstructorFacts facts) (WW.cgfStrictWrappers facts) refinedHints
           info = UnitInfo roots analyze layouts entries (ioPlan fs) readFacts
           ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry factsWithHints info
-          other = L.append wrappers adapters
-          signatures = declarations ctx other
+          (promotedMap, keptWrappers) = extractPromotedWrappers wrappers
+          emitFn = renamePromotedFn promotedMap
+          allOther = L.append wrappers adapters
+          keptOther = L.append keptWrappers adapters
+          signatures = renamePromotedSigs promotedMap (declarations ctx allOther)
           adapterCandidates =
             M.foldlWithKeyStrict
               ( \acc n _ -> case IM.lookup (nameId n) entries of
@@ -2505,14 +2596,19 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
               S.empty
               fs
           staticRefs0 = collectAdapterRefsFromStatics adapterCandidates (Entry.statics entry) S.empty
-          otherRefs0 = L.foldlStrict (\s fn -> collectAdapterRefsFromFn adapterCandidates fn s) staticRefs0 other
+          -- Scan original wrappers before promotion drop so promoted WW/CPR
+          -- boxedAdapters stay live and are emitted as public @_w_<slot>.
+          otherRefs0 = L.foldlStrict (\s fn -> collectAdapterRefsFromFn adapterCandidates fn s) staticRefs0 allOther
           body = Job Entry.bodySymbol [] (\_ -> do registerGlobals roots; lower ctx emptyScope Return term)
           emitAdapterJobs supply used pendingAdapters = case pendingAdapters of
             [] -> case supply of
               Supply _ _ static _ _ refs ->
-                let definitions = L.append (Entry.statics entry) (L.reverse static)
+                let definitions = mapStrict (renamePromotedStatic promotedMap) (L.append (Entry.statics entry) (L.reverse static))
                     end = Right (Complete definitions exports (M.toList refs))
-                 in L.foldr (\fn tail -> Right (Emit fn tail)) end other
+                    drainOther fns = case fns of
+                      [] -> end
+                      fn : restOther -> Right (Emit (emitFn fn) (drainOther restOther))
+                 in drainOther keptOther
             (sym, Job jName jTypes jBuild) : more ->
               if S.member compareString sym used
                 then case entryFunction jName False jTypes [LGc] jBuild supply of
@@ -2520,14 +2616,14 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
                   Right (fn, after) ->
                     -- An adapter never calls another worker adapter, only its own primary
                     -- private entry and runtime helpers; drain any helper jobs if queued.
-                    Right (Emit fn (drainAdapterHelpers after used more))
+                    Right (Emit (emitFn fn) (drainAdapterHelpers after used more))
                 else emitAdapterJobs supply used more
           drainAdapterHelpers supply used more = case supply of
             Supply serial jobs static pool seen refs -> case jobs of
               Job jName jTypes jBuild : pending ->
                 case entryFunction jName False jTypes [LGc] jBuild (Supply serial pending static pool seen refs) of
                   Left msg -> Left msg
-                  Right (fn, after) -> Right (Emit fn (drainAdapterHelpers after used more))
+                  Right (fn, after) -> Right (Emit (emitFn fn) (drainAdapterHelpers after used more))
               [] -> emitAdapterJobs supply used more
           next supply used deferredAdapters rest =
             seq
@@ -2552,7 +2648,7 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
                            in do
                                 (fn, after) <- entryFunction (W.peSymbol priv) False (W.peArgTypes priv) (W.peRetTypes priv) enterPrivate supply
                                 let used' = collectAdapterRefsFromFn adapterCandidates fn used
-                                seq used' (seq nextDeferred (Right (Emit fn (next after used' nextDeferred more))))
+                                seq used' (seq nextDeferred (Right (Emit (emitFn fn) (next after used' nextDeferred more))))
                       [] ->
                         let usedFinal = collectAdapterRefsFromStatics adapterCandidates static used
                          in seq usedFinal (emitAdapterJobs supply usedFinal (L.reverse deferredAdapters))
@@ -2562,7 +2658,7 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
             case pair of
               (fn, after) ->
                 let used' = collectAdapterRefsFromFn adapterCandidates fn used
-                 in seq used' (Right (Emit fn (next after used' deferredAdapters rest)))
+                 in seq used' (Right (Emit (emitFn fn) (next after used' deferredAdapters rest)))
       return (NativeStream signatures (generate initial otherRefs0 [] (M.toList fs) body))
 
 foldNative :: forall a. (Map String R.Signature -> a -> LowFunction -> Either String a) -> a -> PreparedNativeUnit -> Either String (Lowered a)
