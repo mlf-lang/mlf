@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -230,15 +231,16 @@ class PackageControlsTests(unittest.TestCase):
                 shutil.copy2(ROOT / "tools/release" / name, repo / "tools/release" / name)
             (repo / "tools/release/check.sh").write_text("#!/bin/sh\nexit 0\n")
             (repo / "tools/release/check.sh").chmod(0o755)
-            (repo / "tools/release/verify-unit-evidence.sh").write_text("#!/bin/sh\nexit 0\n")
+            (repo / "tools/release/verify-unit-evidence.sh").write_text("#!/bin/sh\nprintf 'UNIT_EVIDENCE_OK\\n'\nexit 0\n")
             (repo / "tools/release/verify-unit-evidence.sh").chmod(0o755)
             (repo / "VERSION").write_text("0.3.0\n")
             (repo / "LICENSE").write_text("BSD\n")
             (repo / "CHANGELOG.md").write_text("## 0.3.0 test\n")
             (repo / "mlfpkg").write_text("stub\n")
             (repo / "mlf-package.json").write_text("{}\n")
-            (repo / "tests/golden").mkdir(parents=True)
+            (repo / "tests/golden/parity").mkdir(parents=True)
             (repo / "tests/golden/unit-inventory.json").write_text("{}\n")
+            (repo / "tests/golden/parity/manifest.jsonl").write_text('{"id":"sample"}\n')
             shutil.copy2(ROOT / "tests/test-catalog.json", repo / "tests/test-catalog.json")
             (repo / "runtime").mkdir()
             (repo / "runtime/khash.h").write_text("k\n")
@@ -513,7 +515,7 @@ class PackageControlsTests(unittest.TestCase):
                         "coverage_report_sha256": sha_file(cov_p),
                     }
                 vp.write_text(json.dumps(vd))
-            # Match sources set expected by package.sh.
+            # Match sources set expected by CompilerTests.hs and package.sh.
             src_files = subprocess.check_output(
                 ["git", "ls-files"], cwd=repo, text=True
             ).splitlines()
@@ -521,9 +523,11 @@ class PackageControlsTests(unittest.TestCase):
                 f: sha_file(repo / f)
                 for f in src_files
                 if f in ("mlfpkg", "mlf-package.json")
+                or f.startswith("benchmarks/")
                 or (f.split("/")[0] in ("scripts", "runtime", "bootstrap", "package", "libraries", "examples", "benchmarks", "tests", "testing")
-                    and f.endswith((".hs", ".emlf", ".c", ".h", ".ps1", ".sh", ".expected", ".json", ".gz")))
+                    and f.endswith((".hs", ".emlf", ".c", ".h", ".ps1", ".sh", ".expected", ".json", ".jsonl", ".gz")))
             }
+            self.assertIn("tests/golden/parity/manifest.jsonl", expected_sources)
             for part in ("unit", "packages", "self-host", "parity", "backends", "port"):
                 vp = legacy_pass / f"native-{platform}-{part}/compiler-tests/{part}/verification.json"
                 vd = json.loads(vp.read_text())
@@ -597,6 +601,11 @@ class PackageControlsTests(unittest.TestCase):
                 shutil.copyfile(src_s / "matrix-compact-gc/rows.jsonl", dst_s / "matrix-compact-gc/rows.jsonl")
                 (dst_s / "verification.json").write_text(json.dumps(new_v))
             shutil.rmtree(ncg_ok / "tmp-sharded")
+            # Snapshot the clean 9-artifact fixture BEFORE ok_ncg creates ncg_ok/assembled/.
+            ncg_missing_jsonl = base / "ncg-missing-jsonl"
+            shutil.copytree(ncg_ok, ncg_missing_jsonl)
+            self.assertEqual(len(list(ncg_missing_jsonl.iterdir())), 9)
+            self.assertFalse((ncg_missing_jsonl / "assembled").exists())
             ok_ncg = subprocess.run(
                 ["bash", str(repo / "tools/release/package.sh"), "--backend=mlf-ncg",
                  str(ncg_ok), str(base / "out-ncg-ok")],
@@ -604,6 +613,100 @@ class PackageControlsTests(unittest.TestCase):
             )
             self.assertEqual(ok_ncg.returncode, 0, ok_ncg.stderr)
             self.assertIn("--backend=mlf-ncg", smoke_log.read_text(encoding="utf-8"))
+
+            # Reject verification.json whose .sources omits a checked-in .jsonl input,
+            # verifying the failure happens specifically at the .sources cmp gate (not earlier).
+            sources_no_jsonl = {k: v for k, v in expected_sources.items() if k != "tests/golden/parity/manifest.jsonl"}
+            for part in ("unit", "packages", "self-host", "parity", "backends-shard-1", "backends-shard-2", "backends-shard-3", "backends-shard-4", "port"):
+                vp = ncg_missing_jsonl / f"native-{platform}-{part}/compiler-tests/{part}/verification.json"
+                vd = json.loads(vp.read_text())
+                vd["sources"] = sources_no_jsonl
+                vp.write_text(json.dumps(vd))
+            rej_missing_jsonl = subprocess.run(
+                ["bash", str(repo / "tools/release/package.sh"), "--backend=mlf-ncg",
+                 str(ncg_missing_jsonl), str(base / "out-missing-jsonl")],
+                cwd=repo, env=clean_env(), capture_output=True, text=True,
+            )
+            self.assertNotEqual(rej_missing_jsonl.returncode, 0)
+            self.assertTrue((ncg_missing_jsonl / "assembled").is_dir())
+            self.assertIn("UNIT_EVIDENCE_OK", rej_missing_jsonl.stdout)
+            self.assertRegex(
+                rej_missing_jsonl.stdout + rej_missing_jsonl.stderr,
+                r"/dev/fd/\d+ /dev/fd/\d+ differ:|cmp: EOF on /dev/fd/\d+",
+            )
+            self.assertFalse((base / "out-missing-jsonl").exists())
+
+    def test_package_sh_sources_match_compiler_tests(self):
+        compiler_tests = (ROOT / "tests/Tests/CompilerTests.hs").read_text(encoding="utf-8")
+        package_sh = PACKAGE_SH.read_text(encoding="utf-8")
+
+        m_ct_prune = re.search(
+            r"walk\s*::.*?O\.words\s+\"([^\"]+)\"",
+            compiler_tests,
+            re.S,
+        )
+        self.assertIsNotNone(m_ct_prune)
+        ct_pruned = set(m_ct_prune.group(1).split())
+
+        m_ct_src = re.search(
+            r"sources\s*::.*?O\.words\s+\"([^\"]+)\".*?O\.starts\s+\(r\s+\+\+\s+\"/benchmarks/\"\).*?O\.words\s+\"([^\"]+)\".*?B\.hashFiles\s+\(S\.append\s+paths\s+\[([^\]]+)\]\)",
+            compiler_tests,
+            re.S,
+        )
+        self.assertIsNotNone(m_ct_src)
+        ct_dirs = m_ct_src.group(1).split()
+        ct_suffixes = set(m_ct_src.group(2).split())
+        ct_extras = set(re.findall(r'r\s*\+\+\s*"/([^"]+)"', m_ct_src.group(3)))
+
+        m_pkg = re.search(
+            r"cmp <\(jq -r '\.sources \| keys\[\]' \"\$base\" \| LC_ALL=C sort\) <\(\n"
+            r"  \{ find ([^\n\\]+)\\\n"
+            r"    -type d \\\( ([^)]+) \\\) -prune -o \\\n"
+            r"    -type f \\\( ([^)]+) \\\) -print\n"
+            r"    printf '%s\\n' ([^;]+); \} \| LC_ALL=C sort\n"
+            r"\)",
+            package_sh,
+        )
+        self.assertIsNotNone(m_pkg, "could not locate package.sh .sources cmp block")
+        pkg_dirs = m_pkg.group(1).strip().split()
+        pkg_pruned = set(re.findall(r"-name\s+([^\s)]+)", m_pkg.group(2)))
+        pkg_pred = m_pkg.group(3)
+        self.assertIn("-path 'benchmarks/*'", pkg_pred)
+        pkg_suffixes = {s[1:] for s in re.findall(r"-name\s+'(\*[^']+)'", pkg_pred)}
+        pkg_extras = set(m_pkg.group(4).strip().split())
+
+        self.assertEqual(pkg_dirs, ct_dirs)
+        self.assertEqual(pkg_pruned, ct_pruned)
+        self.assertEqual(pkg_suffixes, ct_suffixes)
+        self.assertIn(".jsonl", pkg_suffixes)
+        self.assertEqual(pkg_extras, ct_extras)
+
+        # Run the exact package.sh find command on ROOT and compare byte-for-byte
+        # against an independent Python walk matching CompilerTests.hs:sources.
+        pkg_cmd = (
+            f"{{ find {' '.join(pkg_dirs)} "
+            f"-type d \\( {m_pkg.group(2)} \\) -prune -o "
+            f"-type f \\( {pkg_pred} \\) -print; "
+            f"printf '%s\\n' {' '.join(sorted(pkg_extras))}; }} | LC_ALL=C sort"
+        )
+        pkg_out = subprocess.check_output(
+            ["bash", "-c", pkg_cmd], cwd=ROOT, env=clean_env(LC_ALL="C"),
+        )
+        ct_paths = []
+        for root_dir in ct_dirs:
+            for dirpath, dirnames, filenames in os.walk(ROOT / root_dir, followlinks=False):
+                dirnames[:] = [d for d in dirnames if d not in ct_pruned]
+                for fname in filenames:
+                    full = Path(dirpath) / fname
+                    if full.is_symlink():
+                        continue
+                    rel = full.relative_to(ROOT).as_posix()
+                    if rel.startswith("benchmarks/") or any(rel.endswith(s) for s in ct_suffixes):
+                        ct_paths.append(rel)
+        ct_paths.extend(ct_extras)
+        ct_out = ("\n".join(sorted(ct_paths)) + "\n").encode("utf-8")
+        self.assertEqual(pkg_out, ct_out)
+        self.assertIn(b"tests/golden/parity/manifest.jsonl\n", pkg_out)
 
     def test_shared_port_other_ncg_export_import_and_override_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
