@@ -1577,7 +1577,10 @@ compareText name equality =
                   LLoad 26 LPtr (LReg 1) 8
                 ]
                 (LJump (LowEdge 8 [LReg 25, LReg 26, LReg 21])),
-              LowBlock 8 [(27, LPtr), (28, LPtr), (29, LI64)] [LCmp 30 LI64 LULt (LReg 29) (LImm 16)] (branch 30 10 9),
+              -- Test rem < 8 first so short (< 8) strings skip straight to 4B/1B,
+              -- while >= 16 strings still use the 16B XOR+OR loop.
+              LowBlock 8 [(27, LPtr), (28, LPtr), (29, LI64)] [LCmp 30 LI64 LULt (LReg 29) (LImm 8)] (branch 30 25 10),
+              block 10 [LCmp 42 LI64 LULt (LReg 29) (LImm 16)] (branch 42 11 9),
               block
                 9
                 [ LLoad 31 LI64 (LReg 27) 0,
@@ -1598,7 +1601,6 @@ compareText name equality =
                   LBin 41 LI64 LSub (LReg 29) (LImm 16)
                 ]
                 (LJump (LowEdge 8 [LReg 39, LReg 40, LReg 41])),
-              block 10 [LCmp 42 LI64 LULt (LReg 29) (LImm 8)] (branch 42 25 11),
               block
                 11
                 [ LLoad 43 LI64 (LReg 27) 0,
@@ -1647,7 +1649,10 @@ compareText name equality =
                 (LJump (LowEdge 14 [LReg 66, LReg 67, LReg 68]))
             ]
           else
-            [ block
+            [ -- Single linear pipeline (8B-first -> 16B unrolled -> 4B -> 1B) with
+              -- zero cross-loop block-parameter edges and no redundant byte-0 pre-read.
+              -- Keeps <= 7 simultaneous GP registers on SysV64 (0 frame, 0 spill).
+              block
                 5
                 [ LLoad 21 LI64 (LReg 0) 0,
                   LLoad 22 LI64 (LReg 1) 0,
@@ -1662,31 +1667,11 @@ compareText name equality =
               block
                 6
                 [ LLoad 29 LPtr (LReg 0) 8,
-                  LLoad 30 LPtr (LReg 1) 8,
-                  LLoad 31 LI8 (LReg 29) 0,
-                  LUnary 32 LI64 (LZExt LI8) (LReg 31),
-                  LLoad 33 LI8 (LReg 30) 0,
-                  LUnary 34 LI64 (LZExt LI8) (LReg 33),
-                  LBin 35 LI64 LSub (LReg 32) (LReg 34),
-                  LCmp 36 LI64 LEq (LReg 35) (LImm 0)
+                  LLoad 30 LPtr (LReg 1) 8
                 ]
-                (branch 36 7 17),
-              block
-                17
-                [ LCmp 75 LI64 LSLt (LReg 35) (LImm 0),
-                  LSelect 76 LGc (LReg 75) (LImm (0 - 1)) (LImm 3)
-                ]
-                (ret 76),
-              block 7 [LCmp 37 LI64 LEq (LReg 24) (LImm 1)] (branch 37 18 8),
-              block
-                8
-                [ LCmp 38 LI64 LULt (LReg 24) (LImm 8),
-                  LUnary 39 LI64 (LZExt LI1) (LReg 38),
-                  LBin 40 LPtr LAdd (LReg 29) (LReg 39),
-                  LBin 41 LPtr LAdd (LReg 30) (LReg 39),
-                  LBin 42 LI64 LSub (LReg 24) (LReg 39)
-                ]
-                (LJump (LowEdge 10 [LReg 40, LReg 41, LReg 42])),
+                (LJump (LowEdge 10 [LReg 29, LReg 30, LReg 24])),
+              -- 8B-first with 16B unroll: first check rem >= 8 so 8..15B strings
+              -- never pay a second length check before comparing their first 8B.
               LowBlock 10 [(43, LPtr), (44, LPtr), (45, LI64)] [LCmp 46 LI64 LULt (LReg 45) (LImm 8)] (branch 46 21 11),
               block
                 11
@@ -1708,29 +1693,75 @@ compareText name equality =
                   LSelect 61 LGc (LReg 60) (LImm 3) (LImm (0 - 1))
                 ]
                 (ret 61),
+              block 12 [LCmp 79 LI64 LULt (LReg 45) (LImm 16)] (branch 79 23 24),
               block
-                12
+                24
+                [ LLoad 80 LI64 (LReg 43) 8,
+                  LLoad 81 LI64 (LReg 44) 8,
+                  LCmp 82 LI64 LEq (LReg 80) (LReg 81)
+                ]
+                (branch 82 25 26),
+              block
+                26
+                [ LBin 83 LI64 LXor (LReg 80) (LReg 81),
+                  LUnary 84 LI64 LCtz (LReg 83),
+                  LBin 85 LI64 LAnd (LReg 84) (LImm (0 - 8)),
+                  LBin 86 LI64 LLShr (LReg 80) (LReg 85),
+                  LBin 87 LI64 LLShr (LReg 81) (LReg 85),
+                  LBin 88 LI64 LAnd (LReg 86) (LImm 255),
+                  LBin 89 LI64 LAnd (LReg 87) (LImm 255),
+                  LCmp 90 LI64 LUGt (LReg 88) (LReg 89),
+                  LSelect 91 LGc (LReg 90) (LImm 3) (LImm (0 - 1))
+                ]
+                (ret 91),
+              block
+                25
+                [ LBin 92 LPtr LAdd (LReg 43) (LImm 16),
+                  LBin 93 LPtr LAdd (LReg 44) (LImm 16),
+                  LBin 94 LI64 LSub (LReg 45) (LImm 16)
+                ]
+                (LJump (LowEdge 10 [LReg 92, LReg 93, LReg 94])),
+              block
+                23
                 [ LBin 50 LPtr LAdd (LReg 43) (LImm 8),
                   LBin 51 LPtr LAdd (LReg 44) (LImm 8),
                   LBin 52 LI64 LSub (LReg 45) (LImm 8)
                 ]
-                (LJump (LowEdge 10 [LReg 50, LReg 51, LReg 52])),
-              block 21 [] (LJump (LowEdge 14 [LReg 43, LReg 44, LReg 45])),
+                (LJump (LowEdge 27 [LReg 50, LReg 51, LReg 52])),
+              block 21 [] (LJump (LowEdge 27 [LReg 43, LReg 44, LReg 45])),
+              -- 4-byte tail (unaligned 32-bit zero-extended load): equal skips
+              -- 4 bytes straight to the 1B tail; mismatch reuses the 1B tail
+              -- (<= 4 iterations) with zero extra RCX-clobbering variable shifts.
+              LowBlock 27 [(95, LPtr), (96, LPtr), (97, LI64)] [LCmp 98 LI64 LULt (LReg 97) (LImm 4)] (branch 98 31 28),
+              block
+                28
+                [ LLoad 99 LI32 (LReg 95) 0,
+                  LLoad 100 LI32 (LReg 96) 0,
+                  LCmp 101 LI32 LEq (LReg 99) (LReg 100)
+                ]
+                (branch 101 29 31),
+              block
+                29
+                [ LBin 113 LPtr LAdd (LReg 95) (LImm 4),
+                  LBin 114 LPtr LAdd (LReg 96) (LImm 4),
+                  LBin 115 LI64 LSub (LReg 97) (LImm 4)
+                ]
+                (LJump (LowEdge 14 [LReg 113, LReg 114, LReg 115])),
+              block 31 [] (LJump (LowEdge 14 [LReg 95, LReg 96, LReg 97])),
               LowBlock 14 [(62, LPtr), (63, LPtr), (64, LI64)] [LCmp 65 LI64 LEq (LReg 64) (LImm 0)] (branch 65 18 15),
               block
                 15
                 [ LLoad 66 LI8 (LReg 62) 0,
-                  LUnary 67 LI64 (LZExt LI8) (LReg 66),
                   LLoad 68 LI8 (LReg 63) 0,
-                  LUnary 69 LI64 (LZExt LI8) (LReg 68),
-                  LBin 70 LI64 LSub (LReg 67) (LReg 69),
-                  LCmp 71 LI64 LEq (LReg 70) (LImm 0)
+                  LCmp 71 LI8 LEq (LReg 66) (LReg 68)
                 ]
                 (branch 71 16 22),
               block
                 22
-                [ LCmp 77 LI64 LSLt (LReg 70) (LImm 0),
-                  LSelect 78 LGc (LReg 77) (LImm (0 - 1)) (LImm 3)
+                [ LUnary 67 LI64 (LZExt LI8) (LReg 66),
+                  LUnary 69 LI64 (LZExt LI8) (LReg 68),
+                  LCmp 77 LI64 LUGt (LReg 67) (LReg 69),
+                  LSelect 78 LGc (LReg 77) (LImm 3) (LImm (0 - 1))
                 ]
                 (ret 78),
               block

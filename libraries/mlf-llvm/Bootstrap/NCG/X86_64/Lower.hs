@@ -46,6 +46,7 @@ module Bootstrap.NCG.X86_64.Lower
     emitOps,
     EmitState (..),
     emitBlock,
+    summarizeLayoutBlock,
     emit,
     deferKind,
     canDefer,
@@ -921,12 +922,235 @@ emitBlock live env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) 
                   finished = Layout.finishBlock hops rev
                in seq nextCount (seq finished (Right (EmitState finished nextCount)))
 
+-- Direct post-Alloc block summary for hot/cold layout ordering.
+-- Only recognizes proven runtime guard-failure edges (Bump.no, readyTest /
+-- SmallInt / WHNF / header-tag / constructor-tag / signed overflow).
+x64OverflowDef :: Int -> [MachineInst] -> Bool
+x64OverflowDef flag rev = go 2 rev
+  where
+    go skips rem = case rem of
+      Overflow _ (VInt d) (VE f) (VInt _) (VInt _) : _ -> f == flag && d /= f
+      OverflowImm _ (VInt d) (VE f) (VInt _) _ : _ -> f == flag && d /= f
+      inst@(AluImm MOr _ _ 1) : more ->
+        if skips > 0 && L.not (IS.member flag (x64AddDefs IS.empty inst)) then go (skips - 1) more else False
+      inst@(Native (XMov _ _)) : more ->
+        if skips > 0 && L.not (IS.member flag (x64AddDefs IS.empty inst)) then go (skips - 1) more else False
+      _ -> False
+
+x64IsControlInst :: MachineInst -> Bool
+x64IsControlInst inst = case inst of
+  Native i -> case i of
+    XJmp _ -> True
+    XJcc _ _ -> True
+    XUd2 -> True
+    _ -> False
+  BranchNZ _ _ _ -> True
+  BranchOverflow _ _ _ _ _ _ -> True
+  BranchOverflowImm _ _ _ _ _ _ -> True
+  BranchCmp _ _ _ _ _ -> True
+  BranchCmpImm _ _ _ _ _ -> True
+  BranchTestImm _ _ _ _ _ -> True
+  JumpIfEq _ _ _ -> True
+  JumpIfEqImm _ _ _ -> True
+  Bump _ _ _ _ _ -> True
+  Tail _ _ -> True
+  Return _ -> True
+  _ -> False
+
+x64AddDefs :: IntSet -> MachineInst -> IntSet
+x64AddDefs acc inst = case operands inst of
+  (_, defs) ->
+    L.foldlStrict
+      ( \s r -> case virtualId r of
+          Just v -> let s1 = IS.insert v s in seq s1 s1
+          Nothing -> s
+      )
+      acc
+      defs
+
+x64TraceSource :: Int -> IntSet -> [MachineInst] -> [Int]
+x64TraceSource reg clob0 rev =
+  let initRes = if reg >= 0 && L.not (IS.member reg clob0) then [reg] else []
+      go steps clob rem = case rem of
+        [] -> initRes
+        inst : more -> case inst of
+          Native (XMov (VInt d) (VInt s)) ->
+            if d == reg
+              then
+                if s >= 0 && L.not (IS.member s clob)
+                  then if L.any (\x -> x == s) initRes then initRes else s : initRes
+                  else initRes
+              else
+                if steps > 0
+                  then go (steps - 1) (x64AddDefs clob inst) more
+                  else initRes
+          _ ->
+            let clob1 = x64AddDefs clob inst
+             in if IS.member reg clob1
+                  then initRes
+                  else
+                    if steps > 0
+                      then go (steps - 1) clob1 more
+                      else initRes
+   in go 2 clob0 rev
+
+x64SmallIntSources :: Int -> IntSet -> [MachineInst] -> [Int]
+x64SmallIntSources src clob0 rev =
+  let dedup xs =
+        L.foldlStrict (\acc x -> if L.any (\y -> y == x) acc then acc else x : acc) [] xs
+   in case rev of
+        Alu MAnd (VInt d) (VInt a) (VInt b) : rest ->
+          if d == src
+            then
+              if a < 0 || b < 0
+                then []
+                else
+                  let clob1 = IS.insert d clob0
+                   in dedup (L.append (x64TraceSource a clob1 rest) (x64TraceSource b clob1 rest))
+            else x64TraceSource src clob0 rev
+        _ -> x64TraceSource src clob0 rev
+
+x64GuardFail :: [Int] -> Int -> [MachineInst] -> Maybe GuardEdge
+x64GuardFail succs ctrlCount body =
+  let mkGuard target kind regs =
+        if L.null regs then Nothing else Just (GuardEdge target kind False regs)
+   in if ctrlCount /= 1
+        then Nothing
+        else case succs of
+          [s1, s2] ->
+            if s1 == s2
+              then Nothing
+              else case L.reverse body of
+                BranchNZ (VE f) fast slow : ICmpImm CNE (VE f') (VInt d) 0 : AluImm MAnd (VInt d') (VInt src) mask : restRev ->
+                  if f == f' && d == d' && fast == s1 && slow == s2
+                    then
+                      let clob0 = IS.insert d (IS.singleton f)
+                       in if mask == 15
+                            then mkGuard slow coldKindForce (x64TraceSource src clob0 restRev)
+                            else
+                              if mask == 1
+                                then mkGuard slow (coldKindInt + coldKindString) (x64SmallIntSources src clob0 restRev)
+                                else Nothing
+                    else Nothing
+                BranchNZ (VE f) ok failLbl : ICmpImm CE (VE f') (VInt d) 8 : AluImm MAnd (VInt d') (VInt src) 15 : restRev ->
+                  if f == f' && d == d' && ok == s1 && failLbl == s2
+                    then
+                      let clob0 = IS.insert d (IS.singleton f)
+                       in mkGuard failLbl (coldKindInt + coldKindString + coldKindTagField) (x64TraceSource src clob0 restRev)
+                    else Nothing
+                BranchNZ (VE f) ok failLbl : ICmpImm CE (VE f') (VE t) tag : Load 8 (VE t') (VInt base) off : restRev ->
+                  if f == f' && t == t' && ok == s1 && failLbl == s2 && off == 0 - 8
+                    then
+                      let clob0 = IS.insert t (IS.singleton f)
+                          regs = x64TraceSource base clob0 restRev
+                       in if tag == 6
+                            then mkGuard failLbl coldKindInt regs
+                            else if tag == 8 then mkGuard failLbl coldKindString regs else Nothing
+                    else Nothing
+                BranchNZ (VE f) ok failLbl : shiftInst@(ShiftImm MShr _ _ 16) : ICmpImm CE (VE f') (VInt d) 12 : AluImm MAnd (VInt d') (VInt h) 239 : Load 64 (VInt h') (VInt base) off : restRev ->
+                  if f == f' && d == d' && h == h' && ok == s1 && failLbl == s2 && off == 0 - 8 && L.not (IS.member f (x64AddDefs IS.empty shiftInst))
+                    then
+                      let clob0 = x64AddDefs (IS.insert h (IS.insert d (IS.singleton f))) shiftInst
+                       in mkGuard failLbl coldKindTagField (x64TraceSource base clob0 restRev)
+                    else Nothing
+                BranchNZ (VE f) failLbl ok : restRev ->
+                  if failLbl == s1 && ok == s2 && x64OverflowDef f restRev
+                    then Just (GuardEdge failLbl coldKindInt True [])
+                    else Nothing
+                _ -> Nothing
+          _ -> Nothing
+
+summarizeLayoutBlock :: MachineBlock -> LayoutBlock
+summarizeLayoutBlock (MachineBlock label body succs) = go 0 0 True True False False Nothing 0 [] IS.empty body
+  where
+    firstArgLit args = case args of
+      (_, Literal c) : _ -> Just c
+      _ -> Nothing
+    appendArgRegs defs acc args =
+      L.foldlStrict
+        ( \xs (_, op) -> case op of
+            Reg r -> case virtualId r of
+              Just v -> if v >= 0 && L.not (IS.member v defs) then v : xs else xs
+              Nothing -> xs
+            _ -> xs
+        )
+        acc
+        args
+    go calls ctrlCount allCold allColdBump hasHotExit isTrap bumpFail coldKinds coldArgs defSet insts =
+      seq
+        calls
+        ( seq
+            ctrlCount
+            ( case insts of
+                [] ->
+                  let guardFail = case bumpFail of
+                        Just _ -> Nothing
+                        Nothing -> x64GuardFail succs ctrlCount body
+                   in LayoutBlock label (isTrap && L.null succs) calls allCold allColdBump hasHotExit bumpFail guardFail coldKinds coldArgs defSet succs
+                inst : rest ->
+                  let def1 = x64AddDefs defSet inst
+                      ctrl1 = if x64IsControlInst inst then ctrlCount + 1 else ctrlCount
+                   in seq
+                        def1
+                        ( seq
+                            ctrl1
+                            ( case inst of
+                                Call _ target args ->
+                                  let ck = case target of
+                                        Symbol name -> layoutColdCalleeKind name (firstArgLit args)
+                                        _ -> 0
+                                      cold = ck /= 0
+                                      coldBump =
+                                        cold
+                                          || ( case target of
+                                                 Symbol name -> isLayoutBumpCallee name
+                                                 _ -> False
+                                             )
+                                      c1 = calls + 1
+                                      ac1 = allCold && cold
+                                      acb1 = allColdBump && coldBump
+                                      ck1 = if cold then orInt coldKinds ck else coldKinds
+                                      ca1 = if cold then appendArgRegs defSet coldArgs args else coldArgs
+                                   in seq c1 (seq ac1 (seq acb1 (seq ck1 (go c1 ctrl1 ac1 acb1 hasHotExit False Nothing ck1 ca1 def1 rest))))
+                                Tail target args -> case target of
+                                  Symbol name ->
+                                    let ck = layoutColdCalleeKind name (firstArgLit args)
+                                     in if ck /= 0
+                                          then
+                                            let c1 = calls + 1
+                                                ck1 = orInt coldKinds ck
+                                                ca1 = appendArgRegs defSet coldArgs args
+                                             in seq c1 (seq ck1 (go c1 ctrl1 allCold allColdBump hasHotExit False Nothing ck1 ca1 def1 rest))
+                                          else
+                                            if isLayoutBumpCallee name
+                                              then
+                                                let c1 = calls + 1
+                                                 in seq c1 (go c1 ctrl1 False allColdBump hasHotExit False Nothing coldKinds coldArgs def1 rest)
+                                              else go calls ctrl1 False False True False Nothing coldKinds coldArgs def1 rest
+                                  _ -> go calls ctrl1 False False True False Nothing coldKinds coldArgs def1 rest
+                                Return _ -> go calls ctrl1 allCold allColdBump True False Nothing coldKinds coldArgs def1 rest
+                                Bump _ _ _ yes no ->
+                                  let bf =
+                                        if ctrlCount == 0 && L.null rest && yes /= no
+                                          then case succs of
+                                            [s1, s2] -> if s1 == yes && s2 == no then Just no else Nothing
+                                            _ -> Nothing
+                                          else Nothing
+                                   in go calls ctrl1 allCold allColdBump hasHotExit False bf coldKinds coldArgs def1 rest
+                                Native XUd2 -> go calls ctrl1 allCold allColdBump hasHotExit True Nothing coldKinds coldArgs def1 rest
+                                _ -> go calls ctrl1 allCold allColdBump hasHotExit False Nothing coldKinds coldArgs def1 rest
+                            )
+                        )
+            )
+        )
+
 emit :: Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
 emit live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ _ _ _ _) transientMap =
   let hasDeferred = L.not (IM.null transientMap)
       env = Env cc alloc frame Nothing
       start = L.reverse (L.append (prologue frame) (receiveParams env params))
-   in case L.foldEither (emitBlock live env hasDeferred transientMap) (EmitState (Layout.Blocks IM.empty start) 0) blocks of
+      ordered = orderHotCold summarizeLayoutBlock blocks
+   in case L.foldEither (emitBlock live env hasDeferred transientMap) (EmitState (Layout.Blocks IM.empty start) 0) ordered of
         Left err -> Left err
         Right (EmitState rev callBlocks) ->
           if hasDeferred && callBlocks /= IM.size transientMap

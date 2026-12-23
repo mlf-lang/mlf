@@ -19,6 +19,7 @@ import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.Object as Obj
 import Bootstrap.Native.Builder
+import qualified Bootstrap.Native.Case as Case
 import qualified Bootstrap.Native.Entry as Entry
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
@@ -87,14 +88,25 @@ data Job = Job String [LowType] ([LowValue] -> Build Supply ())
 -- shared terminals and IO workers, state workers, and callback bodies.
 data EntryTable = EntryTable (IntMap String) (Set String) IntSet (Map [Int] String)
 
--- Text and constructor symbols live for the unit. The register table only
--- describes this job's SSA definitions and must be cleared at each entry.
-data Constants = Constants (Map String String) (Map String String) (IntMap String)
+-- Text, constructor symbols and closed-family case plans live for the unit.
+-- The register table only describes this job's SSA definitions and must be
+-- cleared at each entry. Keep Supply's six-argument constructor unchanged.
+data Constants = Constants (Map String String) (Map String String) (IntMap String) Case.CasePlans
 
 data Supply = Supply Int [Job] [Obj.Static] Constants EntryTable (Map String Int)
 
+initialWithPlans :: Case.CasePlans -> Supply
+initialWithPlans plans =
+  Supply 0 [] [] (Constants M.empty M.empty IM.empty plans) (EntryTable IM.empty S.empty IS.empty M.empty) M.empty
+
 initial :: Supply
-initial = Supply 0 [] [] (Constants M.empty M.empty IM.empty) (EntryTable IM.empty S.empty IS.empty M.empty) M.empty
+initial = initialWithPlans Case.emptyPlans
+
+casePlans :: Build Supply Case.CasePlans
+casePlans = do
+  supply <- state
+  case supply of
+    Supply _ _ _ (Constants _ _ _ plans) _ _ -> result plans
 
 -- Every function receives a fresh SSA namespace, including private
 -- result workers. Only the unit-wide entries survive this transition.
@@ -103,8 +115,8 @@ entryFunction name public args returns build supply =
   function name public args returns build (startFunction supply)
 
 startFunction :: Supply -> Supply
-startFunction (Supply serial jobs defs (Constants texts ctors _) curries refs) =
-  Supply serial jobs defs (Constants texts ctors IM.empty) curries refs
+startFunction (Supply serial jobs defs (Constants texts ctors _ plans) curries refs) =
+  Supply serial jobs defs (Constants texts ctors IM.empty plans) curries refs
 
 emptyScope :: Scope
 emptyScope = Scope IM.empty IM.empty
@@ -188,23 +200,23 @@ handle name = do
   L.mapM_ emit (Static.staticHandle r name)
   supply <- state
   case supply of
-    Supply serial jobs defs (Constants texts ctors regs) curries refs -> do
+    Supply serial jobs defs (Constants texts ctors regs plans) curries refs -> do
       let known = IM.insert r name regs
-      seq known (set (Supply serial jobs defs (Constants texts ctors known) curries refs))
+      seq known (set (Supply serial jobs defs (Constants texts ctors known plans) curries refs))
   result (LReg r)
 
 stringValue :: String -> Build Supply LowValue
 stringValue text = do
   supply <- state
   case supply of
-    Supply serial jobs defs (Constants pool ctors regs) curries refs ->
+    Supply serial jobs defs (Constants pool ctors regs plans) curries refs ->
       case M.lookup compareString text pool of
         Just name -> handle name
         Nothing -> do
           let name = "mlf.text." ++ showInt serial
               after = M.insert compareString text name pool
               next = serial + 1
-          seq after (seq next (set (Supply next jobs defs (Constants after ctors regs) curries refs)))
+          seq after (seq next (set (Supply next jobs defs (Constants after ctors regs plans) curries refs)))
           staticData (Static.staticString name text)
           handle name
 
@@ -220,14 +232,14 @@ primitiveFunction p =
           key = packStringFields ["primitive", code]
       supply <- state
       case supply of
-        Supply serial jobs defs (Constants texts ctors regs) curries refs ->
+        Supply serial jobs defs (Constants texts ctors regs plans) curries refs ->
           case M.lookup compareString key ctors of
             Just name -> handle name
             Nothing -> do
               let name = "mlf.primitive.const." ++ code
                   after = M.insert compareString key name ctors
               def <- checked (Static.staticPrimitive name p)
-              seq after (set (Supply serial jobs (def : defs) (Constants texts after regs) curries refs))
+              seq after (set (Supply serial jobs (def : defs) (Constants texts after regs plans) curries refs))
               handle name
     else define (\r -> P.primitiveValue r p)
 
@@ -239,7 +251,7 @@ constantFields :: [LowValue] -> Build Supply (Maybe [ConstantField])
 constantFields fields = do
   supply <- state
   case supply of
-    Supply _ _ _ (Constants _ _ regs) _ _ ->
+    Supply _ _ _ (Constants _ _ regs _) _ _ ->
       let field value = case value of
             LImm n ->
               if andInt n 1 == 1 || andInt n 7 == 4 || n == 2 || n == 6 then Just (Immediate n) else Nothing
@@ -253,7 +265,7 @@ constantConstructor :: Int -> [ConstantField] -> Build Supply String
 constantConstructor tag fields = do
   supply <- state
   case supply of
-    Supply serial jobs defs (Constants texts ctors regs) curries refs ->
+    Supply serial jobs defs (Constants texts ctors regs plans) curries refs ->
       let keyPart field = case field of
             Immediate n -> showInt n
             StaticValue name -> "@" ++ name
@@ -268,7 +280,7 @@ constantConstructor tag fields = do
                   after = M.insert compareString key name ctors
                   next = serial + 1
               def <- checked (Static.staticConstructor name tag (L.map datum fields))
-              seq after (seq next (set (Supply next jobs (def : defs) (Constants texts after regs) curries refs)))
+              seq after (seq next (set (Supply next jobs (def : defs) (Constants texts after regs plans) curries refs)))
               result name
 
 -- Match the bounded static textToChars representation of the LLVM path.

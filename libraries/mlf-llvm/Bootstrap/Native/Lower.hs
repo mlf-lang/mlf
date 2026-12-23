@@ -1208,8 +1208,9 @@ caseOf ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope dest value
           ([], def) -> fallback def
           (arms, def) -> do
             other <- label
+            plans <- casePlans
             let ordered = L.reverse arms
-            needsDefault <- Case.dispatch layouts value (L.isJust def) other (L.map branchFor ordered)
+            needsDefault <- Case.dispatchPlanned plans layouts value (L.isJust def) other (L.map branchFor ordered)
             L.mapM_ generate ordered
             if needsDefault then do begin other []; fallback def else result ()
 
@@ -2659,7 +2660,8 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
               (fn, after) ->
                 let used' = collectAdapterRefsFromFn adapterCandidates fn used
                  in seq used' (Right (Emit (emitFn fn) (next after used' deferredAdapters rest)))
-      return (NativeStream signatures (generate initial otherRefs0 [] (M.toList fs) body))
+      let startSupply = initialWithPlans (Case.buildCasePlans tags families)
+      return (NativeStream signatures (generate startSupply otherRefs0 [] (M.toList fs) body))
 
 foldNative :: forall a. (Map String R.Signature -> a -> LowFunction -> Either String a) -> a -> PreparedNativeUnit -> Either String (Lowered a)
 foldNative makeConsumer start unit = do
