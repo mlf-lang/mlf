@@ -1322,6 +1322,30 @@ preparedScopeFingerprintChecks = do
   a <- chunked "a"
   b <- chunked "b"
   unless (a /= b) (fail "chunked Prepared field lost its final scalar")
+  -- PR-TC-B2c stack-safety & repeated-scope anti-quadratic controls:
+  -- deep left spine, deep right spine, wide list, repeated large KeyScope, and forced F6 spill.
+  let buildLeft 0 acc = acc
+      buildLeft n acc = let next = CQ.KeyFields [CQ.KeyText "apply", acc, CQ.KeyText "x"] in next `seq` buildLeft (n - 1) next
+      buildRight 0 acc = acc
+      buildRight n acc = let next = CQ.KeyFields [CQ.KeyText "apply", CQ.KeyText "x", acc] in next `seq` buildRight (n - 1) next
+      deepLeft = buildLeft (5000 :: Int) (CQ.KeyText "0")
+      deepRight = buildRight (5000 :: Int) (CQ.KeyText "0")
+      wideList = CQ.KeyFields [CQ.KeyText (H.literal (show i)) | i <- [1 .. 5000 :: Int]]
+      bigCand = [(T.InstanceEvidence, H.literal ("cand:" ++ show i)) | i <- [1 .. 64 :: Int]]
+      repScope = CQ.KeyFields (replicate 200 (CQ.KeyScope bigCand))
+  forM_ [("deepLeft", deepLeft), ("deepRight", deepRight), ("wideList", wideList)] $ \(lbl, k) -> do
+    let r = CQ.renderKey M.empty k
+        bLen = H.v_stringUtf8Length r
+        expectedF6 = H.v_concatString "F6" (Separate.pack [r, ""])
+    check ("B2c stack-safe admitted " ++ lbl) (H.unpack r) (H.unpack (CQ.preparedKeyField bLen k))
+    check ("B2c stack-safe spilled F6 exact " ++ lbl) (H.unpack expectedF6) (H.unpack (CQ.preparedKeyField (bLen - 1) k))
+  let repRow = Separate.pack (map CQ.encodeCandidate bigCand)
+      repInline = Separate.pack (replicate 200 repRow)
+      repBytes = H.v_stringUtf8Length repInline
+      repExpectedF6 = H.v_concatString "F6" (Separate.pack [Separate.pack (replicate 200 "0"), Separate.pack [repRow]])
+  check "B2c repeated large KeyScope admitted exact" (H.unpack repInline) (H.unpack (CQ.preparedKeyField repBytes repScope))
+  check "B2c repeated large KeyScope spilled F6 exact" (H.unpack repExpectedF6) (H.unpack (CQ.preparedKeyField (repBytes - 1) repScope))
+  check "B2c pooledSourceKey on deep left spine" True (H.v_stringLength (CQ.pooledSourceKey [deepLeft, repScope]) > 0)
 
 
 queryChecks = do

@@ -453,24 +453,65 @@ data LoweredSyntax = LoweredSyntax [(String, Maybe SAnnotation, SExpr)] String
 
 samePreparedMembers = eqList (E.eqTriple eqString (eqMaybe E.eqSAnnotation) E.eqPreparedSExprBits)
 
-boundedPreparedKey depth nodes scalars key =
+boundedPreparedKey :: Int -> Int -> Int -> Q.SourceKey -> Maybe (Int, Int)
+boundedPreparedKey = boundedPreparedKeyWith False
+
+boundedPreparedKeyWith :: Bool -> Int -> Int -> Int -> Q.SourceKey -> Maybe (Int, Int)
+boundedPreparedKeyWith inlineScope depth nodes scalars key =
   if depth > 32 || nodes <= 0
     then Nothing
     else case key of
       Q.KeyText text ->
         let size = stringLength text
-         in if size > scalars then Nothing else Just (nodes - 1, scalars - size)
-      Q.KeyFields fields -> boundedPreparedFields (depth + 1) (nodes - 1) scalars fields
+         in if size > scalars
+              then Nothing
+              else
+                let n1 = nodes - 1
+                    s1 = scalars - size
+                 in seq n1 (seq s1 (Just (n1, s1)))
+      Q.KeyFields fields ->
+        let n1 = nodes - 1
+         in seq n1 (boundedPreparedFieldsWith inlineScope (depth + 1) n1 scalars fields)
       Q.KeyOwnedScope _ _ _ -> Nothing
-      Q.KeyScope _ -> Nothing
+      Q.KeyScope candidates ->
+        if inlineScope
+          then
+            let n1 = nodes - 1
+             in seq n1 (boundedInlineScope (depth + 1) n1 scalars candidates)
+          else Nothing
 
-boundedPreparedFields depth nodes scalars fields = case fields of
+boundedPreparedFields :: Int -> Int -> Int -> [Q.SourceKey] -> Maybe (Int, Int)
+boundedPreparedFields = boundedPreparedFieldsWith False
+
+boundedPreparedFieldsWith :: Bool -> Int -> Int -> Int -> [Q.SourceKey] -> Maybe (Int, Int)
+boundedPreparedFieldsWith inlineScope depth nodes scalars fields = case fields of
   [] -> Just (nodes, scalars)
-  field : rest -> case boundedPreparedKey depth nodes scalars field of
+  field : rest -> case boundedPreparedKeyWith inlineScope depth nodes scalars field of
     Nothing -> Nothing
-    Just (more, remaining) -> boundedPreparedFields depth more remaining rest
+    Just (more, remaining) -> boundedPreparedFieldsWith inlineScope depth more remaining rest
 
+boundedInlineScope :: Int -> Int -> Int -> [(EvidenceRole, String)] -> Maybe (Int, Int)
+boundedInlineScope depth nodes scalars candidates = case candidates of
+  [] -> Just (nodes, scalars)
+  row : rest ->
+    if depth > 32 || nodes <= 0
+      then Nothing
+      else
+        let size = stringLength (Q.encodeCandidate row)
+         in if size > scalars
+              then Nothing
+              else
+                let n1 = nodes - 1
+                    s1 = scalars - size
+                 in seq n1 (seq s1 (boundedInlineScope depth n1 s1 rest))
+
+smallPreparedKey :: Q.SourceKey -> Bool
 smallPreparedKey key = case boundedPreparedKey 1 256 16384 key of
+  Nothing -> False
+  Just _ -> True
+
+smallInlinePreparedKey :: Q.SourceKey -> Bool
+smallInlinePreparedKey key = case boundedPreparedKeyWith True 1 256 16384 key of
   Nothing -> False
   Just _ -> True
 
@@ -580,17 +621,14 @@ fitsPreparedFields slots budget fields = case remainingPreparedBytes slots budge
 preparedSyntax = preparedSyntaxReading False
 
 preparedSyntaxReading projected previous original lowered =
-  let members = Q.keyList (Q.memberKeyWith projected Q.inlineScopeKey)
-      field values = Q.preparedKeyField preparedFieldLimit (Q.keyList (Q.memberKeyWith projected Q.KeyScope) values)
-      firstKey = members original
-      first = if smallPreparedKey firstKey then Q.renderKey M.empty firstKey else field original
+  let first = Q.preparedKeyField preparedFieldLimit (Q.keyList (Q.memberKeyWith projected Q.KeyScope) original)
       fresh =
-        let key = members lowered
-            small = smallPreparedKey key
-            second = if small then Q.renderKey M.empty key else field lowered
+        let key = Q.keyList (Q.memberKeyWith projected Q.KeyScope) lowered
+            small = smallInlinePreparedKey key
+            second = Q.preparedKeyField preparedFieldLimit key
             cached =
               if small && stringLength second <= 65536
-                then Just (LoweredSyntax lowered second)
+                then seq second (Just (LoweredSyntax lowered second))
                 else Nothing
          in (first, second, cached)
    in case previous of
@@ -1640,21 +1678,27 @@ preparedInputForWithRegistry registryMetadata owned readTable previous slots pre
   case preparedReadingWithRegistry registryMetadata owned readTable hashPrepared previous slots prepared of
     (action, cached) -> do
       answer <- action
-      ioReturn
-        ( mapEither
-            ( \digest ->
-                ( G.recordDigest
-                    (G.inputKey (groupKey PreparedQuery slots))
-                    []
-                    Nothing
-                    digest
-                    Nothing
-                    session,
-                  cached
+      case answer of
+        Left e -> ioReturn (Left e)
+        Right digest ->
+          let readyCache = case cached of
+                Nothing -> Nothing
+                Just (LoweredSyntax _ text) -> seq text cached
+           in seq
+                readyCache
+                ( ioReturn
+                    ( Right
+                        ( G.recordDigest
+                            (G.inputKey (groupKey PreparedQuery slots))
+                            []
+                            Nothing
+                            digest
+                            Nothing
+                            session,
+                          readyCache
+                        )
+                    )
                 )
-            )
-            answer
-        )
 
 scopeInventory prepared = case Source.groupEvidenceCandidates prepared of
   (candidates, protected) -> W.VNode 422 (map (\candidate -> W.VText (candidateMetadata protected candidate)) candidates)
