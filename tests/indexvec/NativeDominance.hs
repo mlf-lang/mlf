@@ -26,6 +26,7 @@ import qualified Bootstrap.NCG.X86_64.MachineVerify as XVerify
 import qualified Bootstrap.NCG.X86_64.Physical as X64
 import qualified Bootstrap.NCG.X86_64.Select as XSelect
 import qualified Bootstrap.Native.Builder as Build
+import qualified Bootstrap.Native.Case as Case
 import qualified Bootstrap.Native.Closure as Closure
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
@@ -307,14 +308,14 @@ prB3c1FastPathChecks = do
   -- across stringCodeAtCall, unaryCall constant-fold, and binary integerCall).
   let mkLongOps total build =
         let go i acc =
-              seq i $
-                seq acc $
-                  if i < 0
-                    then acc
-                    else
-                      let inst = build i
-                          acc' = inst : acc
-                       in seq inst (seq acc' (go (i - 1) acc'))
+              seq i
+                $ seq acc
+                $ if i < 0
+                  then acc
+                  else
+                    let inst = build i
+                        acc' = inst : acc
+                     in seq inst (seq acc' (go (i - 1) acc'))
          in go (total - 1) []
       countFnOps (LowFunction _ _ _ _ blks) =
         let go acc remaining =
@@ -373,6 +374,9 @@ prB3c1FastPathChecks = do
   -- PR-B3e-2: DirectWorkerExport remaining-only wrappers, streamNative direct promotion,
   -- alias trampolines, WW adapter retention, 4-format object emission & 20k stack safety:
   prB3e2DirectExportChecks
+  -- PR-B3e-3: P1 helper ABI floor & 4B tail, P2 closed-family collision-free shift,
+  -- Mixed bit-2 split, negative fallbacks, O(log N) binary tree & 256-arm 2 MiB stack check:
+  prB3e3CaseAndHelperChecks
   pure ()
 
 -- PR-B3c-2 (structural cleanup): verify:
@@ -548,13 +552,13 @@ prB3c2StructuralChecks = do
             IR.CLetRec
               [ ( go,
                   IR.RepPtr,
-                  IR.CLam i IR.RepInt $
-                    IR.CLam acc IR.RepInt $
-                      prim3
-                        T.PIfThenElse
-                        (prim2 T.PLtInt (IR.CVar i) (IR.CVar n))
-                        (app2 (IR.CVar go) (prim2 T.PAddInt (IR.CVar i) (IR.CInt 1)) (prim2 T.PAddInt (IR.CVar acc) (IR.CVar i)))
-                        (prim1 T.PIOReturn (IR.CVar acc))
+                  IR.CLam i IR.RepInt
+                    $ IR.CLam acc IR.RepInt
+                    $ prim3
+                      T.PIfThenElse
+                      (prim2 T.PLtInt (IR.CVar i) (IR.CVar n))
+                      (app2 (IR.CVar go) (prim2 T.PAddInt (IR.CVar i) (IR.CInt 1)) (prim2 T.PAddInt (IR.CVar acc) (IR.CVar i)))
+                      (prim1 T.PIOReturn (IR.CVar acc))
                 )
               ]
               (app2 (IR.CVar go) (IR.CInt 0) (IR.CInt 0))
@@ -578,19 +582,19 @@ prB3c2StructuralChecks = do
         kworkDef =
           ( kwork,
             IR.RepPtr,
-            IR.CLam kn IR.RepInt $
-              IR.CLam ki IR.RepInt $
-                IR.CLam kd IR.RepDouble $
-                  prim3
+            IR.CLam kn IR.RepInt
+              $ IR.CLam ki IR.RepInt
+              $ IR.CLam kd IR.RepDouble
+              $ prim3
+                T.PIfThenElse
+                (prim2 T.PLtDouble (IR.CVar kd) (IR.CDouble 0.0))
+                (prim1 T.PIOReturn (IR.CVar kd))
+                ( prim3
                     T.PIfThenElse
-                    (prim2 T.PLtDouble (IR.CVar kd) (IR.CDouble 0.0))
+                    (prim2 T.PLtInt (IR.CVar ki) (IR.CVar kn))
+                    (app3 (IR.CVar kwork) (IR.CVar kn) (prim2 T.PAddInt (IR.CVar ki) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar kd) (IR.CDouble 1.0)))
                     (prim1 T.PIOReturn (IR.CVar kd))
-                    ( prim3
-                        T.PIfThenElse
-                        (prim2 T.PLtInt (IR.CVar ki) (IR.CVar kn))
-                        (app3 (IR.CVar kwork) (IR.CVar kn) (prim2 T.PAddInt (IR.CVar ki) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar kd) (IR.CDouble 1.0)))
-                        (prim1 T.PIOReturn (IR.CVar kd))
-                    )
+                )
           )
         nonContifiedKernel =
           IR.CLetRec
@@ -837,8 +841,8 @@ prB3e1Checks = do
           tailTargetsIn fn = [HBase.unpack s | LTail (LSymbol s) _ <- allTerms fn, HBase.unpack s == priv]
           callers =
             [ (HBase.unpack n, length (tailTargetsIn fn), length (concatMap instRefs (allInsts fn)) + length (concatMap nonTailTermRefs (allTerms fn)))
-              | fn@(LowFunction n _ _ _ _) <- H.helperDefinitions,
-                not (null (tailTargetsIn fn)) || not (null (concatMap instRefs (allInsts fn))) || not (null (concatMap nonTailTermRefs (allTerms fn)))
+            | fn@(LowFunction n _ _ _ _) <- H.helperDefinitions,
+              not (null (tailTargetsIn fn)) || not (null (concatMap instRefs (allInsts fn))) || not (null (concatMap nonTailTermRefs (allTerms fn)))
             ]
       checkCond (priv ++ " unique incoming edge is single LTail from mlf.apply.2") (callers == [("mlf.apply.2", 1, 0)])
 
@@ -1069,8 +1073,8 @@ prB3e1Checks = do
         countSharedCalls fn =
           length
             [ ()
-              | LCall _ (LSymbol s) _ <- allInsts fn,
-                take 12 (HBase.unpack s) == "mlf.integer." || take 10 (HBase.unpack s) == "mlf.unary."
+            | LCall _ (LSymbol s) _ <- allInsts fn,
+              take 12 (HBase.unpack s) == "mlf.integer." || take 10 (HBase.unpack s) == "mlf.unary."
             ]
     forM_ [(0, 4), (1, 3), (2, 2), (3, 1), (4, 0)] $ \(fuel, expShared) -> do
       let out = Spec.specializeWithBudget (Spec.Budget 0 fuel 0) fourSmallChain
@@ -1131,14 +1135,14 @@ prB3e1Checks = do
     -- 41,000 consecutive knownSmall inline+fallback ops (O(1) stack + strict cursor)
     let mkSmall41k =
           let go i acc =
-                seq i $
-                  seq acc $
-                    if i < 0
-                      then acc
-                      else
-                        let inst = prim2Call (i + 3) T.POrInt (LReg (i + 2)) (LImm 5)
-                            acc' = inst : acc
-                         in seq inst (seq acc' (go (i - 1) acc'))
+                seq i
+                  $ seq acc
+                  $ if i < 0
+                    then acc
+                    else
+                      let inst = prim2Call (i + 3) T.POrInt (LReg (i + 2)) (LImm 5)
+                          acc' = inst : acc
+                       in seq inst (seq acc' (go (i - 1) acc'))
            in H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1] : go (41000 - 1) []
         small41kFn =
           Spec.specialize
@@ -1305,13 +1309,13 @@ prB3e2DirectExportChecks = do
           IR.CLetRec
             [ ( ww,
                 IR.RepPtr,
-                IR.CLam ki IR.RepInt $
-                  IR.CLam kd IR.RepDouble $
-                    prim3
-                      T.PIfThenElse
-                      (prim2 T.PLtInt (IR.CVar ki) (IR.CInt 1))
-                      (IR.CVar kd)
-                      (app2 (IR.CVar ww) (prim2 T.PSubInt (IR.CVar ki) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar kd) (IR.CDouble 1.0)))
+                IR.CLam ki IR.RepInt
+                  $ IR.CLam kd IR.RepDouble
+                  $ prim3
+                    T.PIfThenElse
+                    (prim2 T.PLtInt (IR.CVar ki) (IR.CInt 1))
+                    (IR.CVar kd)
+                    (app2 (IR.CVar ww) (prim2 T.PSubInt (IR.CVar ki) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar kd) (IR.CDouble 1.0)))
               )
             ]
             (app2 (IR.CVar ww) (IR.CInt 4) (IR.CDouble 0.0))
@@ -1357,18 +1361,304 @@ prB3e2DirectExportChecks = do
   do
     let nOps = 20000 :: Int64
         buildOps i acc =
-          seq i $
-            seq acc $
-              if i < 0
-                then acc
-                else
-                  let op = LCopy (i + 1) LPtr (LSymbol "mlf.worker.99")
-                      acc' = op : acc
-                   in seq op (seq acc' (buildOps (i - 1) acc'))
+          seq i
+            $ seq acc
+            $ if i < 0
+              then acc
+              else
+                let op = LCopy (i + 1) LPtr (LSymbol "mlf.worker.99")
+                    acc' = op : acc
+                 in seq op (seq acc' (buildOps (i - 1) acc'))
         bigFn = LowFunction "mlf.worker.99" False [] [LPtr] [LowBlock 0 [] (buildOps (nOps - 1) []) (LRet [LReg nOps])]
         promoted = BM.singleton "mlf.worker.99" "test_stress_w_0"
         renamed = Lower.renamePromotedFn promoted bigFn
         countNew = length [() | LCopy _ LPtr (LSymbol s) <- allInsts renamed, HBase.unpack s == "test_stress_w_0"]
     checkCond "renamePromotedFn 20k renamed function name & public=True" (fnName renamed == "test_stress_w_0" && fnPublic renamed)
     checkCond "renamePromotedFn 20k renamed all 20,000 LSymbol refs" (countNew == 20000)
+    pure ()
+
+prB3e3CaseAndHelperChecks :: IO ()
+prB3e3CaseAndHelperChecks = do
+  let checkCond label ok = unless ok (fail ("PR-B3e-3 check failed: " ++ label))
+      expectRight label res = case res of
+        T.Right v -> pure v
+        T.Left err -> fail ("PR-B3e-3 " ++ label ++ ": " ++ HBase.unpack err)
+      lookupSig name = case R.runtimeSignature name of
+        T.Nothing -> H.helperSignature name
+        known -> known
+      allInsts (LowFunction _ _ _ _ blks) = [op | LowBlock _ _ ops _ <- blks, op <- ops]
+      hasCallSym sym fn =
+        any (\op -> case op of LCall _ (LSymbol s) _ -> HBase.unpack s == sym; _ -> False) (allInsts fn)
+      hasLoad32 fn =
+        any (\op -> case op of LLoad _ LI32 _ _ -> True; _ -> False) (allInsts fn)
+      hasULt fn =
+        any (\op -> case op of LCmp _ LI64 LULt _ _ -> True; _ -> False) (allInsts fn)
+      hasHeapHdrLoad fn =
+        any (\op -> case op of LLoad _ LI64 _ (-8) -> True; _ -> False) (allInsts fn)
+      verifyAndLowerAll4 label fn = do
+        _ <- expectRight (label ++ " verifyLow") (V.verifyLow lookupSig fn)
+        _ <- expectRight (label ++ " DarwinArm64") (Arm64.lowerFunction fn)
+        _ <- expectRight (label ++ " LinuxAAPCS64") (Arm64.lowerFunctionFor AFrame.LinuxAAPCS64 fn)
+        _ <- expectRight (label ++ " SysV64") (X86.lowerPositioned X64.ABISysV64 (const T.Nothing) fn)
+        _ <- expectRight (label ++ " Win64") (X86.lowerPositioned X64.ABIWin64 (const T.Nothing) fn)
+        pure ()
+      buildDispatchFn fnName plans hasDefault armTags =
+        let build [scrut] = do
+              defLbl <- Build.label
+              armPairs <-
+                mapM
+                  ( \(idx, tag) -> do
+                      l <- Build.label
+                      Build.result (idx, tag, l)
+                  )
+                  (zip [1 :: Int64 ..] armTags)
+              needDef <- Case.dispatchPlanned plans BM.empty scrut hasDefault defLbl [(t, l) | (_, t, l) <- armPairs]
+              mapM_
+                ( \(idx, _, l) -> do
+                    Build.begin l []
+                    Build.close (LRet [LImm (2 * idx + 1)])
+                )
+                armPairs
+              if needDef
+                then do
+                  Build.begin defLbl []
+                  Build.close (LRet [LImm 1])
+                else Build.result ()
+            build _ = Build.failure "expected 1 scrutinee"
+         in case Build.function fnName False [LGc] [LGc] build () of
+              T.Left err -> error ("buildDispatchFn " ++ HBase.unpack fnName ++ ": " ++ HBase.unpack err)
+              T.Right (fn, ()) -> fn
+
+  -- 1. P1 Win64 exact allocation floor & 4B LI32 tail presence on mlf.compare.string:
+  do
+    let findHelper name = case [fn | fn@(LowFunction n _ _ _ _) <- H.helperDefinitions, HBase.unpack n == name] of
+          fn : _ -> fn
+          [] -> error ("missing helper " ++ name)
+        cmpFn = findHelper "mlf.compare.string"
+        eqFn = findHelper "mlf.eq.string"
+    checkCond "mlf.compare.string emits LI32 4B tail load" (hasLoad32 cmpFn)
+    forM_ [("mlf.compare.string", cmpFn, 72 :: Int64, 24 :: Int64), ("mlf.eq.string", eqFn, 8, 8)] $ \(nm, fn, expSaved, expFrame) -> do
+      xm <- expectRight (nm ++ " Win64 select") (XSelect.selectFunction fn)
+      X86.Assigned _ (X86.Plan (XAlloc.Allocation _ wSlots wSaved) wFrame _ wTrans) <-
+        expectRight (nm ++ " Win64 assign") (X86.assignMachineWith X64.ABIWin64 (XVerify.StrictReturns (const T.Nothing)) xm)
+      checkCond (nm ++ " Win64 0 spill slots") (wSlots == 0)
+      checkCond (nm ++ " Win64 exact baseline savedMask") (wSaved == expSaved)
+      checkCond (nm ++ " Win64 exact baseline frameSize") (XFrame.frameSize wFrame == expFrame)
+      checkCond (nm ++ " Win64 no deferred frames") (M.null wTrans)
+
+  -- 2. P2 Closed-family collision-free shift: [1, 4097, 8194] with omitted middle arm 4097!
+  --    Shift s=0 collides (1 & 4095 == 4097 & 4095 == 1) and MUST be rejected in favor of s > 0.
+  do
+    let tags = BM.fromList HBase.v_compareString [("C0", (1, 1)), ("C1", (4097, 1)), ("C2", (8194, 1))]
+        fams = BM.fromList HBase.v_compareString [("C0", (10, 3)), ("C1", (10, 3)), ("C2", (10, 3))]
+        plans@(Case.CasePlans pm) = Case.buildCasePlans tags fams
+    case M.lookup 1 pm of
+      T.Just (Case.FamilyPlan 10 3 (Case.PlanHeap (Case.ShiftMask s))) ->
+        checkCond "collision [1,4097,8194] rejects s=0 and picks s>0" (s > 0 && s <= 36)
+      _ -> fail "PR-B3e-3 expected PlanHeap (ShiftMask s>0) for [1,4097,8194]"
+    -- Omitted arm 4097 goes to default (hasDefault=True, arms=[1, 8194]): 0 mlf_tag, all 4 ABIs!
+    let fn = buildDispatchFn "case_collide_shift" plans True [1, 8194]
+    verifyAndLowerAll4 "case_collide_shift" fn
+    checkCond "case_collide_shift elides mlf_tag" (not (hasCallSym "mlf_tag" fn))
+    checkCond "case_collide_shift reads heap header [-8]" (hasHeapHdrLoad fn)
+
+    -- Nullary collision shift: [1, 4097, 8194] with arity=0 MUST reject s=0 and pick s>0,
+    -- eliding mlf_tag with wildcard default arm and zero heap header load.
+    let nTags = BM.fromList HBase.v_compareString [("N0", (1, 0)), ("N1", (4097, 0)), ("N2", (8194, 0))]
+        nFams = BM.fromList HBase.v_compareString [("N0", (18, 3)), ("N1", (18, 3)), ("N2", (18, 3))]
+        nPlans@(Case.CasePlans npm) = Case.buildCasePlans nTags nFams
+    case M.lookup 1 npm of
+      T.Just (Case.FamilyPlan 18 3 (Case.PlanImmediate (Case.ShiftMask s))) ->
+        checkCond "nullary collision [1,4097,8194] rejects s=0 and picks s>0" (s > 0 && s <= 36)
+      _ -> fail "PR-B3e-3 expected PlanImmediate (ShiftMask s>0) for nullary [1,4097,8194]"
+    let fnNullShift = buildDispatchFn "case_null_collide_shift" nPlans True [1, 8194]
+    verifyAndLowerAll4 "case_null_collide_shift" fnNullShift
+    checkCond "case_null_collide_shift elides mlf_tag" (not (hasCallSym "mlf_tag" fnNullShift))
+    checkCond "case_null_collide_shift has no heap header load" (not (hasHeapHdrLoad fnNullShift))
+
+    -- Unresolvable 12-bit collision across all shifts s in [0..36]: [0, 1, 4096]
+    -- (0 vs 4096 collides at s=0; 0 vs 1 collides at every s in [1..36]) MUST fall back
+    -- to ShiftFull while still eliding mlf_tag on wildcard default arm!
+    let sfTags = BM.fromList HBase.v_compareString [("SF0", (0, 1)), ("SF1", (1, 1)), ("SF2", (4096, 1))]
+        sfFams = BM.fromList HBase.v_compareString [("SF0", (19, 3)), ("SF1", (19, 3)), ("SF2", (19, 3))]
+        sfPlans@(Case.CasePlans sfpm) = Case.buildCasePlans sfTags sfFams
+    case M.lookup 0 sfpm of
+      T.Just (Case.FamilyPlan 19 3 (Case.PlanHeap Case.ShiftFull)) -> pure ()
+      _ -> fail "PR-B3e-3 expected PlanHeap ShiftFull for unresolvable [0,1,4096]"
+    let fnShiftFull = buildDispatchFn "case_shift_full_fallback" sfPlans True [0, 4096]
+    verifyAndLowerAll4 "case_shift_full_fallback" fnShiftFull
+    checkCond "case_shift_full_fallback elides mlf_tag" (not (hasCallSym "mlf_tag" fnShiftFull))
+    checkCond "case_shift_full_fallback reads heap header [-8]" (hasHeapHdrLoad fnShiftFull)
+
+  -- 3. P2 Negative fallbacks: incomplete family, globally duplicate tag, unknown family,
+  --    cross-family mixed arms, and complete == hasDefault MUST keep mlf_tag.
+  do
+    let incTags = BM.fromList HBase.v_compareString [("I0", (100, 1)), ("I1", (101, 1))]
+        incFams = BM.fromList HBase.v_compareString [("I0", (11, 3)), ("I1", (11, 3))]
+        incPlans@(Case.CasePlans incM) = Case.buildCasePlans incTags incFams
+    checkCond "incomplete family (2 of 3) yields no plan" (M.null incM)
+    let fnInc = buildDispatchFn "case_incomplete" incPlans True [100, 101]
+    verifyAndLowerAll4 "case_incomplete" fnInc
+    checkCond "incomplete family retains mlf_tag" (hasCallSym "mlf_tag" fnInc)
+
+    let dupTags = BM.fromList HBase.v_compareString [("D0", (200, 1)), ("D1", (201, 1)), ("Other", (200, 0))]
+        dupFams = BM.fromList HBase.v_compareString [("D0", (12, 2)), ("D1", (12, 2)), ("Other", (13, 1))]
+        dupPlans@(Case.CasePlans dupM) = Case.buildCasePlans dupTags dupFams
+    checkCond "globally ambiguous duplicate tag 200 rejected" (M.null dupM)
+    let fnDup = buildDispatchFn "case_dup_tag" dupPlans False [200, 201]
+    verifyAndLowerAll4 "case_dup_tag" fnDup
+    checkCond "duplicate tag retains mlf_tag" (hasCallSym "mlf_tag" fnDup)
+
+    let closedTags = BM.fromList HBase.v_compareString [("A", (300, 1)), ("B", (301, 1)), ("C", (302, 1)), ("D", (303, 1))]
+        closedFams = BM.fromList HBase.v_compareString [("A", (14, 2)), ("B", (14, 2)), ("C", (15, 2)), ("D", (15, 2))]
+        closedPlans = Case.buildCasePlans closedTags closedFams
+        fnPartialNoDef = buildDispatchFn "case_partial_nodef" closedPlans False [300]
+        fnCompleteWithDef = buildDispatchFn "case_complete_withdef" closedPlans True [300, 301]
+        fnCrossFamily = buildDispatchFn "case_cross_family" closedPlans True [300, 302]
+        fnUnknown = buildDispatchFn "case_unknown" Case.emptyPlans True [999]
+    forM_
+      [ ("partial_nodef", fnPartialNoDef),
+        ("complete_withdef", fnCompleteWithDef),
+        ("cross_family", fnCrossFamily),
+        ("unknown", fnUnknown)
+      ]
+      $ \(lbl, fn) -> do
+        verifyAndLowerAll4 lbl fn
+        checkCond (lbl ++ " retains mlf_tag") (hasCallSym "mlf_tag" fn)
+
+  -- 4. P2 All 6 FamilyKind shapes (including PACKED 255 / WIDE 256, non-exhaustive single arm,
+  --    and PlanMixed bit-2 split BEFORE heap header load + empty side fallback):
+  do
+    let tags6 =
+          BM.fromList
+            HBase.v_compareString
+            [ ("S0", (400, 1)),
+              ("Imm0", (410, 0)),
+              ("Imm1", (411, 0)),
+              ("Imm2", (412, 0)),
+              ("H255", (420, 255)),
+              ("H256", (421, 256)),
+              ("H2", (422, 2)),
+              ("BinN", (430, 0)),
+              ("BinH", (431, 1)),
+              ("NH0", (440, 0)),
+              ("NH1", (441, 1)),
+              ("NH2", (442, 2)),
+              ("MixN0", (450, 0)),
+              ("MixN1", (451, 0)),
+              ("MixH0", (452, 1)),
+              ("MixH1", (453, 256))
+            ]
+        fams6 =
+          BM.fromList
+            HBase.v_compareString
+            [ ("S0", (20, 1)),
+              ("Imm0", (21, 3)),
+              ("Imm1", (21, 3)),
+              ("Imm2", (21, 3)),
+              ("H255", (22, 3)),
+              ("H256", (22, 3)),
+              ("H2", (22, 3)),
+              ("BinN", (23, 2)),
+              ("BinH", (23, 2)),
+              ("NH0", (24, 3)),
+              ("NH1", (24, 3)),
+              ("NH2", (24, 3)),
+              ("MixN0", (25, 4)),
+              ("MixN1", (25, 4)),
+              ("MixH0", (25, 4)),
+              ("MixH1", (25, 4))
+            ]
+        plans6 = Case.buildCasePlans tags6 fams6
+        cases6 =
+          [ ("plan_single", False, [400], False),
+            ("plan_imm", False, [410, 411, 412], False),
+            ("plan_heap_wide", False, [420, 421, 422], True),
+            ("plan_binary", False, [430, 431], False),
+            ("plan_nh", False, [440, 441, 442], True),
+            ("plan_mixed_full", False, [450, 451, 452, 453], True),
+            ("plan_mixed_null_only", True, [450, 451], False),
+            ("plan_mixed_heap_only", True, [452, 453], True),
+            ("plan_imm_single_with_def", True, [410], False)
+          ]
+    forM_ cases6 $ \(lbl, hd, arms, expHdr) -> do
+      let fn = buildDispatchFn (HBase.literal lbl) plans6 hd arms
+      verifyAndLowerAll4 lbl fn
+      checkCond (lbl ++ " elides mlf_tag") (not (hasCallSym "mlf_tag" fn))
+      checkCond (lbl ++ " heap header load matches expectation") (hasHeapHdrLoad fn == expHdr)
+    -- PlanMixed entry block MUST check bit-2 (LAnd 4) before any heap load [-8]!
+    let mixFn@(LowFunction _ _ _ _ mixBlks) = buildDispatchFn "plan_mixed_order" plans6 False [450, 451, 452, 453]
+    case mixBlks of
+      LowBlock _ _ entryOps _ : _ -> do
+        checkCond "PlanMixed entry tests bit-2 (LAnd 4)" (any (\op -> case op of LBin _ LI64 LAnd _ (LImm 4) -> True; _ -> False) entryOps)
+        checkCond "PlanMixed entry does NOT load heap header before bit-2 split" (not (any (\op -> case op of LLoad _ LI64 _ (-8) -> True; _ -> False) entryOps))
+      [] -> fail "PlanMixed empty blocks"
+    verifyAndLowerAll4 "plan_mixed_order" mixFn
+
+  -- 5. P2 >= 6 arms O(log N) unsigned binary tree (complete + wildcard default arm
+  --    closed heap & Mixed families) + 256-arm O(1) native stack stress test under 2 MiB stack.
+  do
+    let tags16 =
+          BM.fromList
+            HBase.v_compareString
+            [(HBase.literal ("T16_" ++ show i), (50000 + i * 7, 1)) | i <- [0 .. 15 :: Int64]]
+        fams16 =
+          BM.fromList
+            HBase.v_compareString
+            [(HBase.literal ("T16_" ++ show i), (30, 16)) | i <- [0 .. 15 :: Int64]]
+        plans16 = Case.buildCasePlans tags16 fams16
+        unsorted16 = [50000 + ((i * 11 + 5) `mod` 16) * 7 | i <- [0 .. 15 :: Int64]]
+        fn16 = buildDispatchFn "case_tree_16" plans16 False unsorted16
+    verifyAndLowerAll4 "case_tree_16" fn16
+    checkCond "case_tree_16 elides mlf_tag" (not (hasCallSym "mlf_tag" fn16))
+    checkCond "case_tree_16 emits LULt binary decision tree" (hasULt fn16)
+
+    -- Closed-family wildcard default arm (10 of 16 listed unsorted + _ -> default) with binary tree:
+    let fn16Def = buildDispatchFn "case_tree_16_wildcard" plans16 True (take 10 unsorted16)
+    verifyAndLowerAll4 "case_tree_16_wildcard" fn16Def
+    checkCond "case_tree_16_wildcard elides mlf_tag" (not (hasCallSym "mlf_tag" fn16Def))
+    checkCond "case_tree_16_wildcard emits LULt binary decision tree" (hasULt fn16Def)
+
+    -- Mixed-family wildcard default arm with binary trees on BOTH nullary & heap sides
+    -- (8 nullary + 8 heap total; 6 nullary + 6 heap listed unsorted + _ -> default):
+    let mix16Tags =
+          BM.fromList
+            HBase.v_compareString
+            ( [(HBase.literal ("MN_" ++ show i), (60000 + i * 5, 0)) | i <- [0 .. 7 :: Int64]]
+                ++ [(HBase.literal ("MH_" ++ show i), (70000 + i * 9, 2)) | i <- [0 .. 7 :: Int64]]
+            )
+        mix16Fams =
+          BM.fromList
+            HBase.v_compareString
+            ( [(HBase.literal ("MN_" ++ show i), (32, 16)) | i <- [0 .. 7 :: Int64]]
+                ++ [(HBase.literal ("MH_" ++ show i), (32, 16)) | i <- [0 .. 7 :: Int64]]
+            )
+        mix16Plans = Case.buildCasePlans mix16Tags mix16Fams
+        mix16Listed =
+          [60000 + ((i * 3 + 1) `mod` 8) * 5 | i <- [0 .. 5 :: Int64]]
+            ++ [70000 + ((i * 5 + 2) `mod` 8) * 9 | i <- [0 .. 5 :: Int64]]
+        fnMix16@(LowFunction _ _ _ _ mix16Blks) = buildDispatchFn "case_mixed_tree_wildcard" mix16Plans True mix16Listed
+    verifyAndLowerAll4 "case_mixed_tree_wildcard" fnMix16
+    checkCond "case_mixed_tree_wildcard elides mlf_tag" (not (hasCallSym "mlf_tag" fnMix16))
+    checkCond "case_mixed_tree_wildcard emits LULt binary tree" (hasULt fnMix16)
+    case mix16Blks of
+      LowBlock _ _ entryOps _ : _ -> do
+        checkCond "case_mixed_tree_wildcard entry tests bit-2 (LAnd 4)" (any (\op -> case op of LBin _ LI64 LAnd _ (LImm 4) -> True; _ -> False) entryOps)
+        checkCond "case_mixed_tree_wildcard entry avoids [-8] before bit-2 split" (not (any (\op -> case op of LLoad _ LI64 _ (-8) -> True; _ -> False) entryOps))
+      [] -> fail "case_mixed_tree_wildcard empty blocks"
+
+    let tags256 =
+          BM.fromList
+            HBase.v_compareString
+            [(HBase.literal ("T256_" ++ show i), (80000 + i * 3, 1)) | i <- [0 .. 255 :: Int64]]
+        fams256 =
+          BM.fromList
+            HBase.v_compareString
+            [(HBase.literal ("T256_" ++ show i), (31, 256)) | i <- [0 .. 255 :: Int64]]
+        plans256 = Case.buildCasePlans tags256 fams256
+        unsorted256 = [80000 + ((i * 37 + 13) `mod` 256) * 3 | i <- [0 .. 255 :: Int64]]
+        fn256 = buildDispatchFn "case_tree_256" plans256 False unsorted256
+    _ <- expectRight "case_tree_256 verifyLow" (V.verifyLow lookupSig fn256)
+    checkCond "case_tree_256 elides mlf_tag" (not (hasCallSym "mlf_tag" fn256))
+    checkCond "case_tree_256 emits LULt binary tree" (hasULt fn256)
     pure ()

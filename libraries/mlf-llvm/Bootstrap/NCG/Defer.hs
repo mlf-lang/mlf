@@ -25,6 +25,17 @@ module Bootstrap.NCG.Defer
     analyzeDeferSlow,
     analyzeDeferMulti,
     analyzeDefer,
+    coldKindForce,
+    coldKindInt,
+    coldKindString,
+    coldKindTagField,
+    coldKindOther,
+    layoutColdCalleeKind,
+    layoutBumpCallees,
+    isLayoutBumpCallee,
+    GuardEdge (..),
+    LayoutBlock (..),
+    orderHotCold,
   )
 where
 
@@ -478,3 +489,545 @@ analyzeDefer first preCalls preSingle preAllCold blocks =
                         )
        in goSingle IS.empty (IS.singleton first) blocks
     else analyzeDeferMulti first preAllCold blocks
+
+-- Post-Alloc whole-block hot/cold layout classification. Completely separate
+-- from pre-Alloc coldRuntimeCallees / bumpFallbackCallees above so pre-Alloc
+-- shrink-wrapping behavior is never altered.
+-- Cold runtime fallback families (bitmask) for guard-to-seed matching:
+--   1 = Force, 2 = IntOp, 4 = StringOp, 8 = TagField, 16 = Other.
+coldKindForce :: Int
+coldKindForce = 1
+
+coldKindInt :: Int
+coldKindInt = 2
+
+coldKindString :: Int
+coldKindString = 4
+
+coldKindTagField :: Int
+coldKindTagField = 8
+
+coldKindOther :: Int
+coldKindOther = 16
+
+layoutForceCallees :: Set String
+layoutForceCallees = S.fromList compareString ["mlf.force.deferred", "mlf_force"]
+
+layoutIntCallees :: Set String
+layoutIntCallees =
+  S.fromList
+    compareString
+    [ "mlf_add_int",
+      "mlf_sub_int",
+      "mlf_mul_int",
+      "mlf_quot_int",
+      "mlf_rem_int",
+      "mlf_eq_int",
+      "mlf_lt_int"
+    ]
+
+layoutStringCallees :: Set String
+layoutStringCallees =
+  S.fromList
+    compareString
+    [ "mlf_string_code_at",
+      "mlf_string_length",
+      "mlf_string_utf8_length"
+    ]
+
+layoutTagFieldCallees :: Set String
+layoutTagFieldCallees = S.fromList compareString ["mlf_tag", "mlf_field"]
+
+layoutOtherColdCallees :: Set String
+layoutOtherColdCallees =
+  S.fromList
+    compareString
+    [ "mlf_wb_slot_slow",
+      "mlf_match_failure",
+      "mlf_bounds_failure",
+      "mlf.env.check",
+      "mlf_env_set"
+    ]
+
+-- Only specialized unary/binary primitive opcodes (with inline fast paths in
+-- Specialize / Helpers) count as cold guard fallbacks. Non-specialized calls
+-- such as mlf_prim2(6, ...) (PConcatString) return 0 and are never sunk.
+isColdPrim1Code :: Int -> Bool
+isColdPrim1Code code =
+  code == 97 || code == 98 || code == 113 || code == 114 || code == 115
+
+coldPrim2Kind :: Int -> Int
+coldPrim2Kind code =
+  if code
+    == 8
+    || code
+    == 9
+    || code
+    == 10
+    || code
+    == 11
+    || code
+    == 14
+    || code
+    == 15
+    || code
+    == 16
+    || code
+    == 45
+    || code
+    == 108
+    || code
+    == 109
+    || code
+    == 110
+    || code
+    == 111
+    || code
+    == 112
+    || code
+    == 128
+    then coldKindInt
+    else if code == 12 || code == 50 then coldKindString else 0
+
+layoutColdCalleeKind :: String -> Maybe Int -> Int
+layoutColdCalleeKind name firstLit =
+  if eqString name "mlf_prim1"
+    then case firstLit of
+      Just c -> if isColdPrim1Code c then coldKindInt else 0
+      Nothing -> 0
+    else
+      if eqString name "mlf_prim2"
+        then case firstLit of
+          Just c -> coldPrim2Kind c
+          Nothing -> 0
+        else
+          if S.member compareString name layoutForceCallees
+            then coldKindForce
+            else
+              if S.member compareString name layoutIntCallees
+                then coldKindInt
+                else
+                  if S.member compareString name layoutStringCallees
+                    then coldKindString
+                    else
+                      if S.member compareString name layoutTagFieldCallees
+                        then coldKindTagField
+                        else if S.member compareString name layoutOtherColdCallees then coldKindOther else 0
+
+layoutBumpCallees :: Set String
+layoutBumpCallees =
+  S.fromList
+    compareString
+    [ "mlf.construct.1",
+      "mlf.construct.2",
+      "mlf.construct.3",
+      "mlf.construct.4",
+      "mlf.construct.5",
+      "mlf.construct.6",
+      "mlf.construct.7",
+      "mlf.construct.wide",
+      "mlf_constructor_new",
+      "mlf_constructor1",
+      "mlf_constructor2",
+      "mlf.thunk.inline",
+      "mlf.application.inline",
+      "mlf.closure.inline",
+      "mlf.closure.multi.inline",
+      "mlf.allocate.thunk",
+      "mlf.allocate.closure",
+      "mlf.allocate.thunk.fill.1",
+      "mlf.allocate.thunk.fill.2",
+      "mlf.allocate.thunk.fill.3",
+      "mlf.allocate.thunk.fill.4",
+      "mlf.allocate.thunk.fill.5",
+      "mlf.allocate.thunk.fill.6",
+      "mlf.allocate.thunk.fill.7",
+      "mlf.closure.capture.1",
+      "mlf.closure.capture.2",
+      "mlf.closure.capture.3",
+      "mlf.closure.capture.4",
+      "mlf.closure.capture.5",
+      "mlf.closure.capture.6",
+      "mlf.closure.capture.7"
+    ]
+
+isLayoutBumpCallee :: String -> Bool
+isLayoutBumpCallee name = S.member compareString name layoutBumpCallees
+
+-- Proven runtime guard-failure edge emitted by Specialize / Helpers:
+--   GuardEdge targetLabel allowedColdKinds isOverflow testedRegs
+-- When isOverflow is True (compiler-only LOverflow guards), operand provenance
+-- is exempted (allowedColdKinds still must match). Otherwise testedRegs must be
+-- non-empty and every entry is a non-negative LowIR virtual register ID whose
+-- tested value survives unchanged to the block exit; a target cold seed must
+-- match allowedColdKinds AND consume at least one surviving testedReg before
+-- any local redefinition.
+data GuardEdge = GuardEdge !Int !Int !Bool ![Int]
+
+-- Per-block post-Alloc layout summary built by each ISA backend.
+-- Fields: label, isTrap, callCount, allCold, allColdOrBump, hasHotExit,
+--         bumpFail, guardFail, coldKindMask, coldCallArgs, definedRegs,
+--         successors.
+data LayoutBlock
+  = LayoutBlock !Int !Bool !Int !Bool !Bool !Bool !(Maybe Int) !(Maybe GuardEdge) !Int ![Int] !IntSet [Int]
+
+data LayoutCfg
+  = LayoutCfg
+      !(IntMap LayoutBlock)
+      !(IntMap [Int])
+      !(IntMap [Int])
+      !(IntMap Int)
+      !(IntMap Int)
+      !Bool
+
+-- Stable whole-block hot/cold reordering run strictly AFTER Alloc, Frame,
+-- Defer and MachineVerify, directly before block emission.
+-- Keeps the entry block first, preserves relative order within hot and cold
+-- partitions, and only sinks provably cold acyclic seeds (traps, pure Bump.no
+-- fallbacks, pure guard-failure cold runtime calls with matching callee kind
+-- and surviving operand provenance) plus bounded acyclic strictly-failure-entered
+-- cold islands (with surviving-value provenance through the island and full
+-- island + reached-seed acyclicity) whose external exits are a subset of the
+-- reached seeds' exits.
+orderHotCold :: forall a. (a -> LayoutBlock) -> [a] -> [a]
+orderHotCold summarize blocks = case blocks of
+  [] -> blocks
+  [_] -> blocks
+  [_, _] -> blocks
+  entryItem : restItems ->
+    let entryBlk@(LayoutBlock entryLbl _ _ _ _ _ _ _ _ _ _ _) = summarize entryItem
+        restSummaries = L.reverse (L.foldlStrict (\acc item -> let b = summarize item in seq b (b : acc)) [] restItems)
+        allSummaries = entryBlk : restSummaries
+        hasMember t xs = L.any (\x -> x == t) xs
+        hasTwoRawSuccs rs t = case rs of
+          [a, b] -> a /= b && (a == t || b == t)
+          _ -> False
+        addPred m p t =
+          let prev = IM.findWithDefault [] t m
+              ps = p : prev
+           in seq prev (seq ps (IM.insert t ps m))
+        incCount m t =
+          let next = IM.findWithDefault 0 t m + 1
+           in seq next (IM.insert t next m)
+        scanBlock cfg@(LayoutCfg bMap sMap pMap pCnt bCnt invalid) blk@(LayoutBlock lbl _ _ _ _ _ bumpFail _ _ _ _ rawSuccs) =
+          if invalid || IM.member lbl bMap
+            then LayoutCfg bMap sMap pMap pCnt bCnt True
+            else case dedupSuccs rawSuccs of
+              DedupSuccs uniqSuccs _ ->
+                let bMap1 = IM.insert lbl blk bMap
+                    sMap1 = seq uniqSuccs (IM.insert lbl uniqSuccs sMap)
+                    pMap1 = L.foldlStrict (\m t -> addPred m lbl t) pMap uniqSuccs
+                    pCnt1 = L.foldlStrict incCount pCnt uniqSuccs
+                    bCnt1 = case bumpFail of
+                      Just t -> if hasTwoRawSuccs rawSuccs t then incCount bCnt t else bCnt
+                      Nothing -> bCnt
+                 in seq bMap1 (seq sMap1 (seq pMap1 (seq pCnt1 (seq bCnt1 (LayoutCfg bMap1 sMap1 pMap1 pCnt1 bCnt1 False)))))
+     in case L.foldlStrict scanBlock (LayoutCfg IM.empty IM.empty IM.empty IM.empty IM.empty False) allSummaries of
+          LayoutCfg bMap sMap pMap pCnt bCnt invalid ->
+            if invalid
+              then blocks
+              else
+                let seedMatchesKind allowed (LayoutBlock _ _ calls allCold _ _ _ _ sdKinds _ _ _) =
+                      calls
+                        > 0
+                        && allCold
+                        && sdKinds
+                        /= 0
+                        && andInt sdKinds allowed
+                        == sdKinds
+                    guardMatchesSeed allowed isOverflow testedRegs sd@(LayoutBlock _ _ _ _ _ _ _ _ _ sdArgs _ _) =
+                      seedMatchesKind allowed sd
+                        && ( isOverflow
+                               || L.any (\r -> r >= 0 && hasMember r sdArgs) testedRegs
+                           )
+                    isBumpEdge p t = case IM.lookup p bMap of
+                      Nothing -> False
+                      Just (LayoutBlock _ _ _ _ _ _ bf _ _ _ _ rawSuccs) ->
+                        hasTwoRawSuccs rawSuccs t && (case bf of Just x -> x == t; Nothing -> False)
+                    isAnyFailEdge p t = case IM.lookup p bMap of
+                      Nothing -> False
+                      Just (LayoutBlock _ _ _ _ _ _ bf gf _ _ _ rawSuccs) ->
+                        hasTwoRawSuccs rawSuccs t
+                          && ( (case bf of Just x -> x == t; Nothing -> False)
+                                 || (case gf of Just (GuardEdge gt _ _ _) -> gt == t; Nothing -> False)
+                             )
+                    isMatchingFailEdgeForSeed p t sd = case IM.lookup p bMap of
+                      Nothing -> False
+                      Just (LayoutBlock _ _ _ _ _ _ bf gf _ _ _ rawSuccs) ->
+                        hasTwoRawSuccs rawSuccs t
+                          && ( (case bf of Just x -> x == t; Nothing -> False)
+                                 || ( case gf of
+                                        Just (GuardEdge gt allowed isOverflow testedRegs) ->
+                                          gt == t && guardMatchesSeed allowed isOverflow testedRegs sd
+                                        Nothing -> False
+                                    )
+                             )
+                    allIncomingBump lbl =
+                      let pc = IM.findWithDefault 0 lbl pCnt
+                       in pc > 0 && IM.findWithDefault 0 lbl bCnt == pc
+                    allIncomingMatchingFail blk@(LayoutBlock lbl _ _ _ _ _ _ _ _ _ _ _) =
+                      let ps = IM.findWithDefault [] lbl pMap
+                       in L.not (L.null ps)
+                            && L.all (\p -> p /= lbl && isMatchingFailEdgeForSeed p lbl blk) ps
+                    addSeed acc blk@(LayoutBlock lbl isTrap calls allCold allColdBump hasHotExit _ _ coldKinds _ _ _) =
+                      let succs = IM.findWithDefault [] lbl sMap
+                          trapSeed = isTrap && L.null succs && allCold && L.not hasHotExit
+                          bumpSeed = calls > 0 && allColdBump && L.not hasHotExit && allIncomingBump lbl
+                          guardSeed = calls > 0 && allCold && coldKinds /= 0 && L.not hasHotExit && allIncomingMatchingFail blk
+                       in if trapSeed || bumpSeed || guardSeed
+                            then let next = IS.insert lbl acc in seq next next
+                            else acc
+                    rawSeeds = L.foldlStrict addSeed IS.empty restSummaries
+                    -- Reject seed-only cycles (e.g. mutually-guarding cold seeds)
+                    -- via Tarjan SCC on the seed-induced subgraph while retaining
+                    -- all independent acyclic seeds.
+                    seeds =
+                      if IS.null rawSeeds
+                        then IS.empty
+                        else
+                          let seedList = IS.toList rawSeeds
+                           in case seedList of
+                                [sd] ->
+                                  if hasMember sd (IM.findWithDefault [] sd sMap)
+                                    then IS.empty
+                                    else rawSeeds
+                                _ ->
+                                  let minSeed = L.foldlStrict L.min 0 seedList
+                                      superRoot = minSeed - 1
+                                      addSeedSucc m sd =
+                                        let filtered = L.filter (\t -> IS.member t rawSeeds) (IM.findWithDefault [] sd sMap)
+                                         in seq filtered (IM.insert sd filtered m)
+                                      seedSuccMap = IM.insert superRoot seedList (L.foldlStrict addSeedSucc IM.empty seedList)
+                                   in case tarjanCyclic superRoot seedSuccMap of
+                                        TarjanResult _ cyclicSeeds ->
+                                          if IS.null cyclicSeeds
+                                            then rawSeeds
+                                            else
+                                              L.foldlStrict
+                                                (\acc sd -> if IS.member sd cyclicSeeds then acc else let next = IS.insert sd acc in seq next next)
+                                                IS.empty
+                                                seedList
+                 in if IS.null seeds
+                      then blocks
+                      else
+                        let -- Verify full candidate island (non-seed region U reached seeds)
+                            -- has no internal cycle via Kahn in-degree peeling.
+                            isAcyclic region =
+                              let members = IS.toList region
+                                  initDeg m v =
+                                    let d = L.foldlStrict (\c p -> if IS.member p region then c + 1 else c) 0 (IM.findWithDefault [] v pMap)
+                                     in seq d (IM.insert v d m)
+                                  degMap0 = L.foldlStrict initDeg IM.empty members
+                                  initQueue = L.foldlStrict (\q v -> if IM.findWithDefault 0 v degMap0 == 0 then v : q else q) [] members
+                                  peel degMap popped queue =
+                                    seq
+                                      popped
+                                      ( case queue of
+                                          [] -> popped == IS.size region
+                                          v : restQ ->
+                                            let stepSucc (dm, q) s =
+                                                  if IS.member s region
+                                                    then
+                                                      let d1 = IM.findWithDefault 0 s dm - 1
+                                                          dm1 = seq d1 (IM.insert s d1 dm)
+                                                          q1 = if d1 == 0 then s : q else q
+                                                       in seq dm1 (seq q1 (dm1, q1))
+                                                    else (dm, q)
+                                             in case L.foldlStrict stepSucc (degMap, restQ) (IM.findWithDefault [] v sMap) of
+                                                  (dm1, q1) -> peel dm1 (popped + 1) q1
+                                      )
+                               in peel degMap0 0 initQueue
+                            canJoin region u =
+                              if u == entryLbl || IS.member u seeds || IS.member u region || IS.size region >= 12
+                                then False
+                                else case IM.lookup u bMap of
+                                  Nothing -> False
+                                  Just (LayoutBlock _ isTrap calls _ _ hasHotExit _ _ _ _ _ _) ->
+                                    if calls /= 0 || hasHotExit || isTrap
+                                      then False
+                                      else
+                                        let ps = IM.findWithDefault [] u pMap
+                                         in L.not (L.null ps)
+                                              && L.all (\p -> IS.member p region || (L.not (IS.member p seeds) && isAnyFailEdge p u)) ps
+                            growRegion rounds region =
+                              seq
+                                rounds
+                                ( if rounds <= 0 || IS.size region >= 12
+                                    then region
+                                    else
+                                      let addFrom acc v =
+                                            L.foldlStrict
+                                              (\r s -> if canJoin r s then let r1 = IS.insert s r in seq r1 r1 else r)
+                                              acc
+                                              (IM.findWithDefault [] v sMap)
+                                          next = L.foldlStrict addFrom region (IS.toList region)
+                                       in if IS.size next == IS.size region
+                                            then region
+                                            else growRegion (rounds - 1) next
+                                )
+                            closeSeeds seen queue = case queue of
+                              [] -> seen
+                              sd : restQ ->
+                                let step (sSet, q) t =
+                                      if IS.member t seeds && L.not (IS.member t sSet)
+                                        then let s1 = IS.insert t sSet in seq s1 (s1, t : q)
+                                        else (sSet, q)
+                                 in case L.foldlStrict step (seen, restQ) (IM.findWithDefault [] sd sMap) of
+                                      (s1, q1) -> closeSeeds s1 q1
+                            validRegion region =
+                              let members = IS.toList region
+                                  collect (rSeeds, eExits) v =
+                                    L.foldlStrict
+                                      ( \(rs, ee) s ->
+                                          if IS.member s region
+                                            then (rs, ee)
+                                            else
+                                              if IS.member s seeds
+                                                then let rs1 = IS.insert s rs in seq rs1 (rs1, ee)
+                                                else let ee1 = IS.insert s ee in seq ee1 (rs, ee1)
+                                      )
+                                      (rSeeds, eExits)
+                                      (IM.findWithDefault [] v sMap)
+                                  (reachedSeeds, extExits) = L.foldlStrict collect (IS.empty, IS.empty) members
+                                  fullSeeds = closeSeeds reachedSeeds (IS.toList reachedSeeds)
+                                  fullIsland = IS.union region fullSeeds
+                                  (seedReenters, seedExits) =
+                                    L.foldlStrict
+                                      ( \(re, acc) sd ->
+                                          L.foldlStrict
+                                            ( \(re1, s) t ->
+                                                if IS.member t region
+                                                  then (True, s)
+                                                  else
+                                                    if IS.member t fullSeeds
+                                                      then (re1, s)
+                                                      else let s1 = IS.insert t s in seq s1 (re1, s1)
+                                            )
+                                            (re, acc)
+                                            (IM.findWithDefault [] sd sMap)
+                                      )
+                                      (False, IS.empty)
+                                      (IS.toList fullSeeds)
+                                  reachesSeedForReg start allowed reg =
+                                    let go seen queue = case queue of
+                                          [] -> False
+                                          w : restQ ->
+                                            if IS.member w seen
+                                              then go seen restQ
+                                              else
+                                                let seen1 = IS.insert w seen
+                                                 in seq
+                                                      seen1
+                                                      ( case IM.lookup w bMap of
+                                                          Nothing -> go seen1 restQ
+                                                          Just (LayoutBlock _ _ _ _ _ _ _ _ _ _ wDefs _) ->
+                                                            if IS.member reg wDefs
+                                                              then go seen1 restQ
+                                                              else
+                                                                let succs = IM.findWithDefault [] w sMap
+                                                                    hitSeed s =
+                                                                      IS.member s reachedSeeds
+                                                                        && ( case IM.lookup s bMap of
+                                                                               Just sb@(LayoutBlock _ _ _ _ _ _ _ _ _ sdArgs _ _) ->
+                                                                                 seedMatchesKind allowed sb && hasMember reg sdArgs
+                                                                               Nothing -> False
+                                                                           )
+                                                                 in if L.any hitSeed succs
+                                                                      then True
+                                                                      else
+                                                                        let nextQ =
+                                                                              L.foldlStrict
+                                                                                (\q s -> if IS.member s region && L.not (IS.member s seen1) then s : q else q)
+                                                                                restQ
+                                                                                succs
+                                                                         in go seen1 nextQ
+                                                      )
+                                     in reg >= 0 && go IS.empty [start]
+                                  reachesSeedOverflow start allowed =
+                                    let go seen queue = case queue of
+                                          [] -> False
+                                          w : restQ ->
+                                            if IS.member w seen
+                                              then go seen restQ
+                                              else
+                                                let seen1 = IS.insert w seen
+                                                    succs = IM.findWithDefault [] w sMap
+                                                    hitSeed s =
+                                                      IS.member s reachedSeeds
+                                                        && ( case IM.lookup s bMap of
+                                                               Just sb -> seedMatchesKind allowed sb
+                                                               Nothing -> False
+                                                           )
+                                                 in seq
+                                                      seen1
+                                                      ( if L.any hitSeed succs
+                                                          then True
+                                                          else
+                                                            let nextQ =
+                                                                  L.foldlStrict
+                                                                    (\q s -> if IS.member s region && L.not (IS.member s seen1) then s : q else q)
+                                                                    restQ
+                                                                    succs
+                                                             in go seen1 nextQ
+                                                      )
+                                     in go IS.empty [start]
+                                  extGuardProven p u = case IM.lookup p bMap of
+                                    Just (LayoutBlock _ _ _ _ _ _ _ (Just (GuardEdge gt allowed isOverflow testedRegs)) _ _ _ rawSuccs) ->
+                                      gt
+                                        == u
+                                        && hasTwoRawSuccs rawSuccs u
+                                        && ( if isOverflow
+                                               then reachesSeedOverflow u allowed
+                                               else L.any (\r -> reachesSeedForReg u allowed r) testedRegs
+                                           )
+                                    _ -> False
+                                  extPredsProven =
+                                    L.all
+                                      ( \u ->
+                                          L.all
+                                            ( \p ->
+                                                IS.member p region
+                                                  || ( L.not (IS.member p seeds)
+                                                         && (isBumpEdge p u || extGuardProven p u)
+                                                     )
+                                            )
+                                            (IM.findWithDefault [] u pMap)
+                                      )
+                                      members
+                               in L.not (IS.null reachedSeeds)
+                                    && L.not seedReenters
+                                    && extPredsProven
+                                    && IS.size extExits
+                                    <= 2
+                                    && IS.isSubsetOf extExits seedExits
+                                    && isAcyclic fullIsland
+                            expandRoot coldAcc (LayoutBlock lbl isTrap calls _ _ hasHotExit _ _ _ _ _ _) =
+                              if IS.member lbl coldAcc || calls /= 0 || hasHotExit || isTrap
+                                then coldAcc
+                                else
+                                  let ps = IM.findWithDefault [] lbl pMap
+                                      entryOk = L.not (L.null ps) && L.all (\p -> L.not (IS.member p seeds) && isAnyFailEdge p lbl) ps
+                                   in if L.not entryOk
+                                        then coldAcc
+                                        else
+                                          let region = growRegion 6 (IS.singleton lbl)
+                                           in if validRegion region
+                                                then let merged = IS.union coldAcc region in seq merged merged
+                                                else coldAcc
+                            coldSet = L.foldlStrict expandRoot seeds restSummaries
+                            partition revHot revCold items sums =
+                              seq
+                                revHot
+                                ( seq
+                                    revCold
+                                    ( case (items, sums) of
+                                        (item : moreItems, LayoutBlock lbl _ _ _ _ _ _ _ _ _ _ _ : moreSums) ->
+                                          if IS.member lbl coldSet
+                                            then partition revHot (item : revCold) moreItems moreSums
+                                            else partition (item : revHot) revCold moreItems moreSums
+                                        _ -> entryItem : L.append (L.reverse revHot) (L.reverse revCold)
+                                    )
+                                )
+                         in if IS.null coldSet
+                              then blocks
+                              else partition [] [] restItems restSummaries

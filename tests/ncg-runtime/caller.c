@@ -303,9 +303,13 @@ static void compare_bytes(void) {
     V *ta32 = mlf_string(trap32_a, 32), *tb32 = mlf_string(trap32_b, 32);
     assert(!mlf_truth(eq_string(ta32, tb32)) && cmp_string(ta32, tb32) == small(-1));
 
-    /* Lengths spanning 0..65, every differing byte position, embedded NUL,
-     * and unsigned 0x00/0x7f/0x80/0xff across all 8 byte lanes. */
-    static const size_t lens[] = {0,1,2,3,4,5,6,7,8,9,15,16,17,23,24,25,31,32,33,48,63,64,65};
+    /* Lengths spanning 0..65 including every 16B/8B/4B/1B boundary, every
+     * differing byte position, embedded NUL, and unsigned 0x00/0x7f/0x80/0xff
+     * across all byte lanes, cross-checked against C mlf_prim2 oracle. */
+    static const size_t lens[] = {
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,
+        19,20,21,22,23,24,25,27,28,29,30,31,32,33,36,40,44,47,48,52,63,64,65
+    };
     for (size_t li = 0; li < sizeof lens / sizeof lens[0]; ++li) {
         size_t len = lens[li];
         char buf1[66], buf2[66];
@@ -313,9 +317,14 @@ static void compare_bytes(void) {
         memcpy(buf2, buf1, len);
         V *s1 = mlf_string(buf1, len), *s2 = mlf_string(buf2, len);
         assert(mlf_truth(eq_string(s1, s2)) && cmp_string(s1, s2) == small(0));
+        assert(eq_string(s1, s2) == mlf_prim2(12, s1, s2));
+        assert(cmp_string(s1, s2) == mlf_prim2(50, s1, s2));
         if (len > 0) {
             V *pref = mlf_string(buf1, len - 1);
             assert(!mlf_truth(eq_string(pref, s1)) && cmp_string(pref, s1) == small(-1) && cmp_string(s1, pref) == small(1));
+            assert(eq_string(pref, s1) == mlf_prim2(12, pref, s1));
+            assert(cmp_string(pref, s1) == mlf_prim2(50, pref, s1));
+            assert(cmp_string(s1, pref) == mlf_prim2(50, s1, pref));
         }
         for (size_t pos = 0; pos < len; ++pos) {
             static const unsigned char pairs[][2] = {{0x00, 0x01}, {0x7f, 0x80}, {0x00, 0xff}, {0x80, 0xff}};
@@ -325,15 +334,19 @@ static void compare_bytes(void) {
                 buf2[pos] = (char)pairs[pi][1];
                 V *u1 = mlf_string(buf1, len), *u2 = mlf_string(buf2, len);
                 assert(!mlf_truth(eq_string(u1, u2)));
+                assert(eq_string(u1, u2) == mlf_prim2(12, u1, u2));
                 assert(cmp_string(u1, u2) == small(-1) && cmp_string(u2, u1) == small(1));
+                assert(cmp_string(u1, u2) == mlf_prim2(50, u1, u2));
+                assert(cmp_string(u2, u1) == mlf_prim2(50, u2, u1));
             }
             buf1[pos] = (char)(pos & 3 ? ('a' + (pos % 23)) : 0);
         }
     }
 
 #ifndef _WIN32
-    /* Hardware guard-page end test: zero over-read past bytes + len and
-     * zero payload dereference on empty strings across unaligned offsets 0..7. */
+    /* Hardware guard-page end test: zero over-read past bytes + len (across
+     * 16B/8B/4B/1B loops and unaligned offsets 0..7) and zero payload
+     * dereference on empty strings pointing directly at PROT_NONE. */
     {
         long ps = sysconf(_SC_PAGESIZE);
         assert(ps > 0);
@@ -348,20 +361,36 @@ static void compare_bytes(void) {
             void *indices;
         } sa = {8, 0, region + psz, NULL}, sb = {8, 0, region + psz, NULL};
         V *va = (V *)((char *)&sa + 8), *vb = (V *)((char *)&sb + 8);
-        /* Empty string pointing directly at PROT_NONE page must not fault. */
+        /* Empty string pointing directly at PROT_NONE page must not fault (both equal and unequal lengths). */
         assert(mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(0));
-        static const size_t glens[] = {1,2,3,4,5,6,7,8,9,15,16,17,24,31,32,33};
-        for (size_t gi = 0; gi < sizeof glens / sizeof glens[0]; ++gi) {
-            size_t len = glens[gi];
-            char *pa = region + psz - len;
-            char *pb = region + psz - len - 64 + (gi & 7);
-            for (size_t k = 0; k < len; ++k) { pa[k] = (char)(0x41 + (k % 26)); pb[k] = pa[k]; }
-            sa.len = len; sa.bytes = pa;
-            sb.len = len; sb.bytes = pb;
-            assert(mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(0));
-            pb[len - 1] = (char)(pa[len - 1] + 1);
+        {
+            char *p1 = region + psz - 1;
+            p1[0] = 'Z';
+            sb.len = 1; sb.bytes = p1;
             assert(!mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(-1) && cmp_string(vb, va) == small(1));
-            /* Unequal-length prefix ending right at guard page (no over-read). */
+            assert(eq_string(va, vb) == mlf_prim2(12, va, vb));
+            assert(cmp_string(va, vb) == mlf_prim2(50, va, vb));
+            assert(cmp_string(vb, va) == mlf_prim2(50, vb, va));
+            sb.len = 0; sb.bytes = region + psz;
+        }
+        for (size_t len = 1; len <= 33; ++len) {
+            for (size_t skew = 0; skew < 8; ++skew) {
+                char *pa = region + psz - len;
+                char *pb = region + psz - len - 64 + skew;
+                for (size_t k = 0; k < len; ++k) { pa[k] = (char)(0x41 + (k % 26)); pb[k] = pa[k]; }
+                sa.len = len; sa.bytes = pa;
+                sb.len = len; sb.bytes = pb;
+                assert(mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(0));
+                /* Check diffs across last up to 8 bytes (covers 4B chunk + 1B tail). */
+                size_t start = len > 8 ? len - 8 : 0;
+                for (size_t dp = start; dp < len; ++dp) {
+                    char orig = pb[dp];
+                    pb[dp] = (char)((unsigned char)orig + 1);
+                    assert(!mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(-1) && cmp_string(vb, va) == small(1));
+                    pb[dp] = orig;
+                }
+            }
+            /* Unequal-length prefix ending flush at guard page (no over-read, both left/right). */
             if (len > 1) {
                 char *pa2 = region + psz - len - 64;
                 char *pb2 = region + psz - (len - 1);
@@ -370,11 +399,41 @@ static void compare_bytes(void) {
                 sa.len = len; sa.bytes = pa2;
                 sb.len = len - 1; sb.bytes = pb2;
                 assert(!mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(1) && cmp_string(vb, va) == small(-1));
+                assert(!mlf_truth(eq_string(vb, va)));
             }
         }
         assert(munmap(region, 2 * psz) == 0);
     }
 #endif
+    /* Multi-byte UTF-8 boundary cases spanning 8B/16B/4B/1B paths + C oracle differential. */
+    {
+        static const struct { const char *a; size_t na; const char *b; size_t nb; } utf8_cases[] = {
+            /* 9B: diff in 1B tail after 8B equal UTF-8 prefix */
+            {"\xce\xbb\xe9\x9b\xaa\xe6\xb5\xb7\x80", 9, "\xce\xbb\xe9\x9b\xaa\xe6\xb5\xb7\x81", 9},
+            /* 12B: diff in 4B tail after 8B equal prefix */
+            {"\xe9\x9b\xaa\xe9\x9b\xaa\xce\xbb\xf0\x9f\x98\x80", 12, "\xe9\x9b\xaa\xe9\x9b\xaa\xce\xbb\xf0\x9f\x98\x81", 12},
+            /* 16B: diff in second 8B word of 16B unrolled loop */
+            {"\xe6\xb5\xb7\xe6\xb5\xb7\xce\xbb\xe9\x9b\xaa\xe9\x9b\xaa\xce\xbb", 16, "\xe6\xb5\xb7\xe6\xb5\xb7\xce\xbb\xe9\x9b\xaa\xe9\x9b\xaa\xce\xbc", 16},
+            /* 21B: 16B loop + 4B tail + 1B tail with high UTF-8 bytes */
+            {"\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa", 21, "\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xaa\xe9\x9b\xab", 21},
+            /* 20B vs 17B prefix with high bytes */
+            {"\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80", 20, "\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80\xf0\x9f\x9a\x80\xf0", 17}
+        };
+        for (size_t ui = 0; ui < sizeof utf8_cases / sizeof utf8_cases[0]; ++ui) {
+            V *ua = mlf_string(utf8_cases[ui].a, utf8_cases[ui].na);
+            V *ub = mlf_string(utf8_cases[ui].b, utf8_cases[ui].nb);
+            assert(eq_string(ua, ub) == mlf_prim2(12, ua, ub));
+            assert(eq_string(ub, ua) == mlf_prim2(12, ub, ua));
+            assert(cmp_string(ua, ub) == mlf_prim2(50, ua, ub));
+            assert(cmp_string(ub, ua) == mlf_prim2(50, ub, ua));
+        }
+        /* Thunk vs direct string on left and right operands (exercises non-string fallback). */
+        V *direct_hi = mlf_string("hi", 2);
+        V *th_l = thunk(suspended_text, NULL);
+        V *th_r = thunk(suspended_text, NULL);
+        assert(eq_string(th_l, direct_hi) == mlf_prim2(12, th_l, direct_hi));
+        assert(cmp_string(direct_hi, th_r) == mlf_prim2(50, direct_hi, th_r));
+    }
     /* Explicit length-9 diff at offset 8 (catches double +1 transition bug from loop8 -> loop1). */
     {
         V *a9 = mlf_string("01234567A", 9), *b9 = mlf_string("01234567B", 9);

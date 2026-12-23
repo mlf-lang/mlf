@@ -1846,6 +1846,749 @@ positionChecks =
         && rejects (F.encodeFunction F.emptyCode [])
         && limit
 
+-- PR-B3e-3: post-Alloc whole-block hot/cold ordering soundness, anti-diamond,
+-- allocFuel/prim2/parity-provenance/neg-temp/redef-clobber/cycle/seed-cycle
+-- rejections, cold-island sinking, deferred prologue & bidirectional Arm64 TBZ
+-- (+/-32 KiB) / b.cond (+/-1 MiB) / X86_64 >32 KiB rel32 encode checks.
+checkPrB3e3HotCold :: IO ()
+checkPrB3e3HotCold =
+  let require msg ok = if ok then ioReturn () else panic ("PR-B3e-3 hot/cold check failed: " ++ msg)
+      blkLabel (LayoutBlock l _ _ _ _ _ _ _ _ _ _ _) = l
+      orderedLabels bs = L.map blkLabel (orderHotCold (\b -> b) bs)
+      posOf target xs = go 0 xs
+        where
+          go i rem =
+            seq
+              i
+              ( case rem of
+                  [] -> 0 - 1
+                  x : more -> if x == target then i else go (i + 1) more
+              )
+      guardInt lbl r = Just (GuardEdge lbl coldKindInt False [r])
+      -- 1. Anti-diamond: hot header H (lbl 1, entered by normal edge from entry 0)
+      --    branches to cold seed 2 and hot join 3. Only seed 2 may sink; H stays hot!
+      antiDiamond =
+        [ LayoutBlock 0 False 0 True True False Nothing Nothing 0 [] IS.empty [1, 3],
+          LayoutBlock 1 False 0 True True False Nothing (guardInt 2 0) 0 [] IS.empty [2, 3],
+          LayoutBlock 2 False 1 True True False Nothing Nothing coldKindInt [0] IS.empty [3],
+          LayoutBlock 3 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 2. allocFuel-exhausted hot construct (non-Bump.no edge -> allCold=False, allColdBump=True,
+      --    entered by normal edge) MUST NOT sink.
+      hotConstruct =
+        [ LayoutBlock 0 False 0 True True False Nothing Nothing 0 [] IS.empty [1, 2],
+          LayoutBlock 1 False 1 False True False Nothing Nothing 0 [] IS.empty [2],
+          LayoutBlock 2 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 3. Unconditional mlf_prim2 (allCold=True, NOT entered by proven guard fail) MUST NOT sink.
+      uncondCold =
+        [ LayoutBlock 0 False 0 True True False Nothing Nothing 0 [] IS.empty [1],
+          LayoutBlock 1 False 1 True True False Nothing Nothing coldKindInt [0] IS.empty [2],
+          LayoutBlock 2 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 4. Cyclic non-seed region {1,2} entered solely by guard-fail edges MUST NOT sink (Kahn rejection);
+      --    only trap seed 3 sinks.
+      cyclicIsland =
+        [ LayoutBlock 0 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [1, 4],
+          LayoutBlock 1 False 0 True True False Nothing Nothing 0 [] IS.empty [2, 3],
+          LayoutBlock 2 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [1, 3],
+          LayoutBlock 3 True 0 True True False Nothing Nothing 0 [] IS.empty [],
+          LayoutBlock 4 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 4b. Seed re-entry cycle (P1-03): 0 -> (3, 1), 1 -> (3, 2), 2 (cold seed + guard -> 1) -> (3, 1), 3 (ret).
+      --     1 -> 2 -> 1 closes a cycle through reached seed 2, so 1 MUST stay hot (never [0, 3, 1, 2])!
+      seedReentryCycle =
+        [ LayoutBlock 0 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [3, 1],
+          LayoutBlock 1 False 0 True True False Nothing (guardInt 2 0) 0 [] IS.empty [3, 2],
+          LayoutBlock 2 False 1 True True False Nothing (guardInt 1 0) coldKindInt [0] IS.empty [3, 1],
+          LayoutBlock 3 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 4c. Two-seed mutual cycle (R2 P1-03): 0 -> (3, 1), 1 (cold seed + guard -> 2) -> (3, 2),
+      --     2 (cold seed + guard -> 1) -> (3, 1), 3 (ret). Both 1 and 2 belong to a seed-only cycle
+      --     so neither may sink (exact [0, 1, 2, 3])!
+      twoSeedCycle =
+        [ LayoutBlock 0 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [3, 1],
+          LayoutBlock 1 False 1 True True False Nothing (guardInt 2 0) coldKindInt [0] IS.empty [3, 2],
+          LayoutBlock 2 False 1 True True False Nothing (guardInt 1 0) coldKindInt [0] IS.empty [3, 1],
+          LayoutBlock 3 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 4d. Two-seed cycle with independent acyclic trap seed 4: cyclic {1, 2} rejected, trap 4 retained!
+      twoSeedCyclePlusTrap =
+        [ LayoutBlock 0 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [3, 1],
+          LayoutBlock 1 False 1 True True False Nothing (guardInt 2 0) coldKindInt [0] IS.empty [3, 2],
+          LayoutBlock 2 False 1 True True False Nothing (guardInt 1 0) coldKindInt [0] IS.empty [3, 1],
+          LayoutBlock 3 False 0 True True False Nothing Nothing 0 [] IS.empty [4, 5],
+          LayoutBlock 4 True 0 True True False Nothing Nothing 0 [] IS.empty [],
+          LayoutBlock 5 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 5. Positive multi-block acyclic emitBoxedBinary cold island (1 -> 2 -> seed 3 -> join 4):
+      boxedIsland =
+        [ LayoutBlock 0 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [4, 1],
+          LayoutBlock 1 False 0 True True False Nothing Nothing 0 [] IS.empty [2],
+          LayoutBlock 2 False 0 True True False Nothing (guardInt 3 0) 0 [] IS.empty [4, 3],
+          LayoutBlock 3 False 1 True True False Nothing Nothing coldKindInt [0] IS.empty [4],
+          LayoutBlock 4 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 6. Real LowIR function exercising proven readyTest->mlf.force.deferred + LTrap
+      --    lowered across all 4 ABIs (DarwinArm64, LinuxAAPCS64, SysV64, Win64) with
+      --    deferred-prologue + verifyPositioned + verifyPositionedSaved validation!
+      realHotColdFn =
+        LowFunction
+          "hotColdVerify"
+          False
+          [(0, LGc), (1, LI1)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 2 LI64 (LBitcast LGc) (LReg 0),
+                LBin 3 LI64 LAnd (LReg 2) (LImm 15),
+                LCmp 4 LI64 LNe (LReg 3) (LImm 0)
+              ]
+              (LBranch (LReg 4) (LowEdge 2 [LReg 0]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(5, LGc)] (LSymbol "mlf.force.deferred") [(LGc, LReg 0)]]
+              (LJump (LowEdge 2 [LReg 5])),
+            LowBlock
+              2
+              [(6, LGc)]
+              []
+              (LBranch (LReg 1) (LowEdge 3 []) (LowEdge 4 [])),
+            LowBlock 3 [] [] LTrap,
+            LowBlock 4 [] [] (LRet [LReg 6])
+          ]
+      sunkOrderOk labels =
+        let p0 = posOf 0 labels
+            p1 = posOf 1 labels
+            p2 = posOf 2 labels
+            p3 = posOf 3 labels
+            p4 = posOf 4 labels
+         in p0 == 0 && p2 > 0 && p4 > p2 && p1 > p4 && p3 > p1
+      arm64SunkOk = case Select.selectFunction realHotColdFn of
+        Right (M.MachineFunction _ _ _ bs) ->
+          sunkOrderOk (L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs))
+        Left _ -> False
+      x64SunkOk = case X86Select.selectFunction realHotColdFn of
+        Right (X86Machine.MachineFunction _ _ _ _ bs) ->
+          sunkOrderOk (L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs))
+        Left _ -> False
+      lowerAll4Ok fn =
+        let a1 = case lowerPositionedFor Frame.DarwinArm64ABI fn of Right _ -> True; Left _ -> False
+            a2 = case lowerPositionedFor Frame.LinuxAAPCS64 fn of Right _ -> True; Left _ -> False
+            x1 = case X86Lower.lowerPositioned X64.ABISysV64 (\_ -> Nothing) fn of Right _ -> True; Left _ -> False
+            x2 = case X86Lower.lowerPositioned X64.ABIWin64 (\_ -> Nothing) fn of Right _ -> True; Left _ -> False
+         in a1 && a2 && x1 && x2
+      -- 6b. Real LowIR LTryBump -> mlf.construct.1 cold bump fallback MUST sink after hot join/ret,
+      --     while unconditional mlf_prim2 MUST stay hot (never sink) across both Arm64 & x86_64 + 4 ABIs!
+      realBumpColdFn =
+        LowFunction
+          "bumpColdVerify"
+          False
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LTryBump 16 1 1 2),
+            LowBlock
+              1
+              [(2, LPtr)]
+              [LStore LI64 (LImm 268) (LReg 2) 0, LStore LGc (LReg 0) (LReg 2) 8, LUnary 3 LGc (LBitcast LPtr) (LReg 2)]
+              (LJump (LowEdge 3 [LReg 3])),
+            LowBlock
+              2
+              []
+              [LCall [(4, LGc)] (LSymbol "mlf.construct.1") [(LI64, LImm 7), (LGc, LReg 0)]]
+              (LJump (LowEdge 3 [LReg 4])),
+            LowBlock 3 [(5, LGc)] [] (LRet [LReg 5])
+          ]
+      bumpOrderOk labels =
+        let p0 = posOf 0 labels
+            p1 = posOf 1 labels
+            p2 = posOf 2 labels
+            p3 = posOf 3 labels
+         in p0 == 0 && p1 > 0 && p3 > p1 && p2 > p3
+      arm64BumpOk = case Select.selectFunction realBumpColdFn of
+        Right (M.MachineFunction _ _ _ bs) ->
+          bumpOrderOk (L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs))
+        Left _ -> False
+      x64BumpOk = case X86Select.selectFunction realBumpColdFn of
+        Right (X86Machine.MachineFunction _ _ _ _ bs) ->
+          bumpOrderOk (L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs))
+        Left _ -> False
+      realUncondPrim2Fn =
+        LowFunction
+          "uncondPrim2HotVerify"
+          False
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LJump (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(2, LGc)] (LSymbol "mlf_prim2") [(LI64, LImm 12), (LGc, LReg 0), (LGc, LReg 1)]]
+              (LJump (LowEdge 2 [LReg 2])),
+            LowBlock 2 [(3, LGc)] [] (LRet [LReg 3])
+          ]
+      arm64UncondOk = case Select.selectFunction realUncondPrim2Fn of
+        Right (M.MachineFunction _ _ _ bs) ->
+          L.eqList (==) (L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs)) [0, 1, 2]
+        Left _ -> False
+      x64UncondOk = case X86Select.selectFunction realUncondPrim2Fn of
+        Right (X86Machine.MachineFunction _ _ _ _ bs) ->
+          L.eqList (==) (L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs)) [0, 1, 2]
+        Left _ -> False
+      -- 6c. P1-02 / P1-02a / P1-02b negative & positive tests on BOTH Arm64 and x86_64:
+      --     (1) Ordinary LI64 parity branch (n & 1) != 0 calling mlf_prim2(6, a, b) (PConcatString)
+      --     (1b) Same-operand mask-1 branch (x & 1) != 0 calling mlf_prim2(6, x, y) (isolates whitelist)
+      --     (2) Ordinary LI64 parity branch (n & 1) != 0 calling mlf_add_int(a, b) on unrelated operands
+      --     (3) Mask-1 branch (x & 1) != 0 calling mlf.force.deferred(x) (wrong callee kind)
+      --     (3b) R2 P1-02a: t = 3 & n; u = t & 1; if u != 0 then join else fallback (negative temp!)
+      --     (4) Positive control: proven ((x & y) & 1) != 0 -> mlf_add_int(x, y) MUST sink block 1!
+      block1StaysHotArm64 fn = case Select.selectFunction fn of
+        Right (M.MachineFunction _ _ _ bs) ->
+          let labels = L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs)
+              p0 = posOf 0 labels
+              p1 = posOf 1 labels
+              p2 = posOf 2 labels
+           in p0 == 0 && p1 > 0 && p2 > p1
+        Left _ -> False
+      block1StaysHotX64 fn = case X86Select.selectFunction fn of
+        Right (X86Machine.MachineFunction _ _ _ _ bs) ->
+          let labels = L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs)
+              p0 = posOf 0 labels
+              p1 = posOf 1 labels
+              p2 = posOf 2 labels
+           in p0 == 0 && p1 > 0 && p2 > p1
+        Left _ -> False
+      parityConcatFn =
+        LowFunction
+          "parityConcatHot"
+          False
+          [(0, LI64), (1, LGc), (2, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LBin 3 LI64 LAnd (LReg 0) (LImm 1),
+                LCmp 4 LI64 LNe (LReg 3) (LImm 0)
+              ]
+              (LBranch (LReg 4) (LowEdge 2 [LReg 1]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(5, LGc)] (LSymbol "mlf_prim2") [(LI64, LImm 6), (LGc, LReg 1), (LGc, LReg 2)]]
+              (LJump (LowEdge 2 [LReg 5])),
+            LowBlock 2 [(6, LGc)] [] (LRet [LReg 6])
+          ]
+      parityConcatSameArgFn =
+        LowFunction
+          "parityConcatSameArgHot"
+          False
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 2 LI64 (LBitcast LGc) (LReg 0),
+                LBin 3 LI64 LAnd (LReg 2) (LImm 1),
+                LCmp 4 LI64 LNe (LReg 3) (LImm 0)
+              ]
+              (LBranch (LReg 4) (LowEdge 2 [LReg 0]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(5, LGc)] (LSymbol "mlf_prim2") [(LI64, LImm 6), (LGc, LReg 0), (LGc, LReg 1)]]
+              (LJump (LowEdge 2 [LReg 5])),
+            LowBlock 2 [(6, LGc)] [] (LRet [LReg 6])
+          ]
+      parityUnrelatedIntFn =
+        LowFunction
+          "parityUnrelatedIntHot"
+          False
+          [(0, LI64), (1, LGc), (2, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LBin 3 LI64 LAnd (LReg 0) (LImm 1),
+                LCmp 4 LI64 LNe (LReg 3) (LImm 0)
+              ]
+              (LBranch (LReg 4) (LowEdge 2 [LReg 1]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(5, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 1), (LGc, LReg 2)]]
+              (LJump (LowEdge 2 [LReg 5])),
+            LowBlock 2 [(6, LGc)] [] (LRet [LReg 6])
+          ]
+      parityWrongKindForceFn =
+        LowFunction
+          "parityWrongKindForceHot"
+          False
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 2 LI64 (LBitcast LGc) (LReg 0),
+                LBin 3 LI64 LAnd (LReg 2) (LImm 1),
+                LCmp 4 LI64 LNe (LReg 3) (LImm 0)
+              ]
+              (LBranch (LReg 4) (LowEdge 2 [LReg 0]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(5, LGc)] (LSymbol "mlf.force.deferred") [(LGc, LReg 0)]]
+              (LJump (LowEdge 2 [LReg 5])),
+            LowBlock 2 [(6, LGc)] [] (LRet [LReg 6])
+          ]
+      negTempAndFn =
+        LowFunction
+          "negTempAndHot"
+          False
+          [(0, LI64), (1, LGc), (2, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LBin 3 LI64 LAnd (LImm 3) (LReg 0),
+                LBin 4 LI64 LAnd (LReg 3) (LImm 1),
+                LCmp 5 LI64 LNe (LReg 4) (LImm 0)
+              ]
+              (LBranch (LReg 5) (LowEdge 2 [LReg 1]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(6, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 1), (LGc, LReg 2)]]
+              (LJump (LowEdge 2 [LReg 6])),
+            LowBlock 2 [(7, LGc)] [] (LRet [LReg 7])
+          ]
+      realSmallIntColdFn =
+        LowFunction
+          "smallIntProvenCold"
+          False
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 2 LI64 (LBitcast LGc) (LReg 0),
+                LUnary 3 LI64 (LBitcast LGc) (LReg 1),
+                LBin 4 LI64 LAnd (LReg 2) (LReg 3),
+                LBin 5 LI64 LAnd (LReg 4) (LImm 1),
+                LCmp 6 LI64 LNe (LReg 5) (LImm 0)
+              ]
+              (LBranch (LReg 6) (LowEdge 2 [LReg 0]) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(7, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 0), (LGc, LReg 1)]]
+              (LJump (LowEdge 2 [LReg 7])),
+            LowBlock 2 [(8, LGc)] [] (LRet [LReg 8])
+          ]
+      smallIntSunkArm64 = case Select.selectFunction realSmallIntColdFn of
+        Right (M.MachineFunction _ _ _ bs) ->
+          let labels = L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs)
+           in posOf 0 labels == 0 && posOf 2 labels > 0 && posOf 1 labels > posOf 2 labels
+        Left _ -> False
+      smallIntSunkX64 = case X86Select.selectFunction realSmallIntColdFn of
+        Right (X86Machine.MachineFunction _ _ _ _ bs) ->
+          let labels = L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs)
+           in posOf 0 labels == 0 && posOf 2 labels > 0 && posOf 1 labels > posOf 2 labels
+        Left _ -> False
+      -- 6d. R2 P1-02b direct clobber (mov t, x; mov x, y; test (t & 1) != 0; fallback: mlf_add_int(x, b))
+      --     and loop-header Parallel overwrite regressions on BOTH Arm64 and x86_64 MachineBlocks!
+      arm64DirectClobber =
+        [ M.MachineBlock
+            0
+            [ M.Native (AMov (VInt 10) (VInt 0)),
+              M.Native (AMov (VInt 0) (VInt 1)),
+              M.Native (AAndI (VInt 11) (VInt 10) 1),
+              M.Native (ACmpI (VInt 11) 0),
+              M.Native (ACSet (VW 12) CNE),
+              M.Native (ACBNZ (VW 12) 2),
+              M.Native (AB 1)
+            ]
+            [2, 1],
+          M.MachineBlock
+            1
+            [ M.Call [(13, LGc)] (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 0)), (LGc, M.Reg (VInt 2))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 0))]] []
+        ]
+      x64DirectClobber =
+        [ X86Machine.MachineBlock
+            0
+            [ X86Machine.Native (X64.XMov (X64.VInt 10) (X64.VInt 0)),
+              X86Machine.Native (X64.XMov (X64.VInt 0) (X64.VInt 1)),
+              X86Machine.AluImm X86Machine.MAnd (X64.VInt 11) (X64.VInt 10) 1,
+              X86Machine.ICmpImm X64.CNE (X64.VE 12) (X64.VInt 11) 0,
+              X86Machine.BranchNZ (X64.VE 12) 2 1
+            ]
+            [2, 1],
+          X86Machine.MachineBlock
+            1
+            [ X86Machine.Call [(13, LGc)] (X86Machine.Symbol "mlf_add_int") [(LGc, X86Machine.Reg (X64.VInt 0)), (LGc, X86Machine.Reg (X64.VInt 2))],
+              X86Machine.Native (X64.XJmp 2)
+            ]
+            [2],
+          X86Machine.MachineBlock 2 [X86Machine.Return [(LGc, X86Machine.Reg (X64.VInt 0))]] []
+        ]
+      -- Loop-header Parallel overwrite: block 0 tests v=0; block 1 overwrites v=0 via
+      -- Parallel [(0, 1)] and tests new v=0 -> block 2 (mlf.force.deferred(0)).
+      -- Seed 2 sinks, while block 1 MUST stay hot (exact [0, 1, 3, 2], never [0, 3, 1, 2])!
+      arm64ParallelOverwrite =
+        [ M.MachineBlock
+            0
+            [ M.Native (AAndI (VInt 10) (VInt 0) 15),
+              M.Native (ACmpI (VInt 10) 0),
+              M.Native (ACSet (VW 11) CNE),
+              M.Native (ACBNZ (VW 11) 3),
+              M.Native (AB 1)
+            ]
+            [3, 1],
+          M.MachineBlock
+            1
+            [ M.Parallel [(VInt 0, M.Reg (VInt 1))],
+              M.Native (AAndI (VInt 12) (VInt 0) 15),
+              M.Native (ACmpI (VInt 12) 0),
+              M.Native (ACSet (VW 13) CNE),
+              M.Native (ACBNZ (VW 13) 3),
+              M.Native (AB 2)
+            ]
+            [3, 2],
+          M.MachineBlock
+            2
+            [ M.Call [(14, LGc)] (M.Symbol "mlf.force.deferred") [(LGc, M.Reg (VInt 0))],
+              M.Parallel [(VInt 0, M.Reg (VInt 14))],
+              M.Native (AB 3)
+            ]
+            [3],
+          M.MachineBlock 3 [M.Return [(LGc, M.Reg (VInt 0))]] []
+        ]
+      x64ParallelOverwrite =
+        [ X86Machine.MachineBlock
+            0
+            [ X86Machine.AluImm X86Machine.MAnd (X64.VInt 10) (X64.VInt 0) 15,
+              X86Machine.ICmpImm X64.CNE (X64.VE 11) (X64.VInt 10) 0,
+              X86Machine.BranchNZ (X64.VE 11) 3 1
+            ]
+            [3, 1],
+          X86Machine.MachineBlock
+            1
+            [ X86Machine.Parallel [(X64.VInt 0, X86Machine.Reg (X64.VInt 1))],
+              X86Machine.AluImm X86Machine.MAnd (X64.VInt 12) (X64.VInt 0) 15,
+              X86Machine.ICmpImm X64.CNE (X64.VE 13) (X64.VInt 12) 0,
+              X86Machine.BranchNZ (X64.VE 13) 3 2
+            ]
+            [3, 2],
+          X86Machine.MachineBlock
+            2
+            [ X86Machine.Call [(14, LGc)] (X86Machine.Symbol "mlf.force.deferred") [(LGc, X86Machine.Reg (X64.VInt 0))],
+              X86Machine.Parallel [(X64.VInt 0, X86Machine.Reg (X64.VInt 14))],
+              X86Machine.Native (X64.XJmp 3)
+            ]
+            [3],
+          X86Machine.MachineBlock 3 [X86Machine.Return [(LGc, X86Machine.Reg (X64.VInt 0))]] []
+        ]
+      -- Seed-local Parallel clobber before call: block 1 overwrites v=0 before calling mlf.force.deferred(0),
+      -- so block 1 MUST stay hot (exact [0, 1, 2]) on both Arm64 and x86_64!
+      arm64SeedClobber =
+        [ M.MachineBlock
+            0
+            [ M.Native (AAndI (VInt 10) (VInt 0) 15),
+              M.Native (ACmpI (VInt 10) 0),
+              M.Native (ACSet (VW 11) CNE),
+              M.Native (ACBNZ (VW 11) 2),
+              M.Native (AB 1)
+            ]
+            [2, 1],
+          M.MachineBlock
+            1
+            [ M.Parallel [(VInt 0, M.Reg (VInt 1))],
+              M.Call [(12, LGc)] (M.Symbol "mlf.force.deferred") [(LGc, M.Reg (VInt 0))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 0))]] []
+        ]
+      x64SeedClobber =
+        [ X86Machine.MachineBlock
+            0
+            [ X86Machine.AluImm X86Machine.MAnd (X64.VInt 10) (X64.VInt 0) 15,
+              X86Machine.ICmpImm X64.CNE (X64.VE 11) (X64.VInt 10) 0,
+              X86Machine.BranchNZ (X64.VE 11) 2 1
+            ]
+            [2, 1],
+          X86Machine.MachineBlock
+            1
+            [ X86Machine.Parallel [(X64.VInt 0, X86Machine.Reg (X64.VInt 1))],
+              X86Machine.Call [(12, LGc)] (X86Machine.Symbol "mlf.force.deferred") [(LGc, X86Machine.Reg (X64.VInt 0))],
+              X86Machine.Native (X64.XJmp 2)
+            ]
+            [2],
+          X86Machine.MachineBlock 2 [X86Machine.Return [(LGc, X86Machine.Reg (X64.VInt 0))]] []
+        ]
+      arm64Labels bs = L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs)
+      x64Labels bs = L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs)
+      -- Real LowIR loop-header overwrite exercising Select.guardedCopies:
+      -- Block 1 tests loop-header param v=10; Block 2 runs an inner readyTest on unrelated y=1
+      -- whose join is Block 1 (guardedCopies emits Parallel [(10, 1)] in Block 2 and passes 10 to
+      -- mlf.force.deferred in Block 3). Seed 3 sinks after Block 4, while Block 2 MUST stay hot!
+      realLoopHeaderOverwriteFn =
+        LowFunction
+          "loopHeaderOverwriteHot"
+          False
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0])),
+            LowBlock
+              1
+              [(10, LGc)]
+              [ LUnary 11 LI64 (LBitcast LGc) (LReg 10),
+                LBin 12 LI64 LAnd (LReg 11) (LImm 15),
+                LCmp 13 LI64 LNe (LReg 12) (LImm 0)
+              ]
+              (LBranch (LReg 13) (LowEdge 4 [LReg 10]) (LowEdge 2 [])),
+            LowBlock
+              2
+              []
+              [ LUnary 20 LI64 (LBitcast LGc) (LReg 1),
+                LBin 21 LI64 LAnd (LReg 20) (LImm 15),
+                LCmp 22 LI64 LNe (LReg 21) (LImm 0)
+              ]
+              (LBranch (LReg 22) (LowEdge 1 [LReg 1]) (LowEdge 3 [])),
+            LowBlock
+              3
+              []
+              [LCall [(23, LGc)] (LSymbol "mlf.force.deferred") [(LGc, LReg 1)]]
+              (LJump (LowEdge 1 [LReg 23])),
+            LowBlock 4 [(24, LGc)] [] (LRet [LReg 24])
+          ]
+      loopOverwriteOrderOk labels =
+        let p0 = posOf 0 labels
+            p1 = posOf 1 labels
+            p2 = posOf 2 labels
+            p3 = posOf 3 labels
+            p4 = posOf 4 labels
+         in p0 == 0 && p1 > 0 && p2 > p1 && p4 > p2 && p3 > p4
+      realLoopOverwriteArm64 = case Select.selectFunction realLoopHeaderOverwriteFn of
+        Right (M.MachineFunction _ _ _ bs) -> loopOverwriteOrderOk (arm64Labels bs)
+        Left _ -> False
+      realLoopOverwriteX64 = case X86Select.selectFunction realLoopHeaderOverwriteFn of
+        Right (X86Machine.MachineFunction _ _ _ _ bs) -> loopOverwriteOrderOk (x64Labels bs)
+        Left _ -> False
+      -- 6e. R3 P1-02b.1 (Arm64 multiply-overflow operand/clobber soundness) and
+      --     P1-02b.2 (earlier conditional edge / 3 raw successors [1,2,1] on Arm64, x86_64 & LayoutBlock).
+      arm64MulOverflowClobber =
+        [ M.MachineBlock
+            0
+            [ M.Native (ASMulH (VInt 10) (VInt 0) (VInt 1)),
+              M.Native (AMul (VInt 10) (VInt 0) (VInt 1)),
+              M.Native (AASRI (VInt 11) (VInt 10) 63),
+              M.Native (ACmp (VInt 10) (VInt 11)),
+              M.Native (ACSet (VW 12) CNE),
+              M.Native (ACBNZ (VW 12) 1),
+              M.Native (AB 2)
+            ]
+            [1, 2],
+          M.MachineBlock
+            1
+            [ M.Call [(13, LGc)] (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 2)), (LGc, M.Reg (VInt 3))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 2))]] []
+        ]
+      arm64MulOverflowAliasSrc =
+        [ M.MachineBlock
+            0
+            [ M.Native (ASMulH (VInt 0) (VInt 0) (VInt 1)),
+              M.Native (AMul (VInt 10) (VInt 0) (VInt 1)),
+              M.Native (AASRI (VInt 11) (VInt 10) 63),
+              M.Native (ACmp (VInt 0) (VInt 11)),
+              M.Native (ACSet (VW 12) CNE),
+              M.Native (ACBNZ (VW 12) 1),
+              M.Native (AB 2)
+            ]
+            [1, 2],
+          M.MachineBlock
+            1
+            [ M.Call [(13, LGc)] (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 2)), (LGc, M.Reg (VInt 3))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 2))]] []
+        ]
+      arm64MulOverflowValid =
+        [ M.MachineBlock
+            0
+            [ M.Native (ASMulH (VInt 10) (VInt 0) (VInt 1)),
+              M.Native (AMul (VInt 11) (VInt 0) (VInt 1)),
+              M.Native (AASRI (VInt 12) (VInt 11) 63),
+              M.Native (ACmp (VInt 10) (VInt 12)),
+              M.Native (ACSet (VW 13) CNE),
+              M.Native (ACBNZ (VW 13) 1),
+              M.Native (AB 2)
+            ]
+            [1, 2],
+          M.MachineBlock
+            1
+            [ M.Call [(14, LGc)] (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 2)), (LGc, M.Reg (VInt 3))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 2))]] []
+        ]
+      arm64CmpCvsNonOverflow =
+        [ M.MachineBlock
+            0
+            [ M.Native (ACmp (VInt 0) (VInt 1)),
+              M.Native (ACSet (VW 10) CVS),
+              M.Native (ACBNZ (VW 10) 1),
+              M.Native (AB 2)
+            ]
+            [1, 2],
+          M.MachineBlock
+            1
+            [ M.Call [(11, LGc)] (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 2)), (LGc, M.Reg (VInt 3))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 2))]] []
+        ]
+      arm64EarlyBranchBypass =
+        [ M.MachineBlock
+            0
+            [ M.Native (ACBNZ (VW 3) 1),
+              M.Native (AAndI (VInt 10) (VInt 0) 1),
+              M.Native (ACmpI (VInt 10) 0),
+              M.Native (ACSet (VW 11) CNE),
+              M.Native (ACBNZ (VW 11) 2),
+              M.Native (AB 1)
+            ]
+            [1, 2, 1],
+          M.MachineBlock
+            1
+            [ M.Call [(12, LGc)] (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 0)), (LGc, M.Reg (VInt 1))],
+              M.Native (AB 2)
+            ]
+            [2],
+          M.MachineBlock 2 [M.Return [(LGc, M.Reg (VInt 0))]] []
+        ]
+      x64EarlyBranchBypass =
+        [ X86Machine.MachineBlock
+            0
+            [ X86Machine.JumpIfEqImm (X64.VInt 3) 0 1,
+              X86Machine.AluImm X86Machine.MAnd (X64.VInt 10) (X64.VInt 0) 1,
+              X86Machine.ICmpImm X64.CNE (X64.VE 11) (X64.VInt 10) 0,
+              X86Machine.BranchNZ (X64.VE 11) 2 1
+            ]
+            [1, 2, 1],
+          X86Machine.MachineBlock
+            1
+            [ X86Machine.Call [(12, LGc)] (X86Machine.Symbol "mlf_add_int") [(LGc, X86Machine.Reg (X64.VInt 0)), (LGc, X86Machine.Reg (X64.VInt 1))],
+              X86Machine.Native (X64.XJmp 2)
+            ]
+            [2],
+          X86Machine.MachineBlock 2 [X86Machine.Return [(LGc, X86Machine.Reg (X64.VInt 0))]] []
+        ]
+      rawThreeEdgeLayout =
+        [ LayoutBlock 0 False 0 True True False Nothing (guardInt 1 0) 0 [] IS.empty [1, 2, 1],
+          LayoutBlock 1 False 1 True True False Nothing Nothing coldKindInt [0] IS.empty [2],
+          LayoutBlock 2 False 0 True True True Nothing Nothing 0 [] IS.empty []
+        ]
+      -- 7. Bidirectional Arm64 TBZ (+/-32 KiB) & ACond (+/-1 MiB) relaxation + verifyPositioned + encode!
+      fwdTbz = ALabel 0 : ATBZ (X 0) 3 1 : L.append (L.replicate 4100 (AAddress (X 1) "external")) [ALabel 1, ARet]
+      bwdTbz = ALabel 1 : L.append (L.replicate 4100 (AAddress (X 1) "external")) [ALabel 0, ATBZ (X 0) 3 1, ARet]
+      fwdCond = ALabel 0 : ACond CEQ 1 : L.append (L.replicate 131080 (AAddress (X 1) "external")) [ALabel 1, ARet]
+      bwdCond = ALabel 1 : L.append (L.replicate 131080 (AAddress (X 1) "external")) [ALabel 0, ACond CEQ 1, ARet]
+      checkArm64Relax stream = case Layout.positionBranches stream of
+        Left _ -> False
+        Right ready -> case V.verifyPositioned ready of
+          Left _ -> False
+          Right () -> case F.encodePositioned F.emptyCode ready of
+            Right _ -> True
+            Left _ -> False
+      -- 8. X86_64 rel32 across >32 KiB hot/cold split on SysV64 and Win64 + final encodePositioned
+      --    (5000 x 7-byte XAddI imm32 = 35,000 B > 32,768 B, verified by codeSize):
+      x64Wide =
+        X64.XLabel 0
+          : X64.XTest (X64.R 0) (X64.R 0)
+          : X64.XJcc X64.CE 1
+          : L.append (L.replicate 5000 (X64.XAddI (X64.R 0) 1000)) [X64.XRet, X64.XLabel 1, X64.XUd2]
+      x64WideOk = case X86Fixup.position x64Wide of
+        Left _ -> False
+        Right ready ->
+          if X86Fixup.codeSize ready <= 32768
+            then False
+            else case X86Verify.verifyPositionedSaved X64.ABISysV64 0 False ready of
+              Left _ -> False
+              Right () -> case X86Verify.verifyPositionedSaved X64.ABIWin64 0 False ready of
+                Left _ -> False
+                Right () -> case X86Fixup.encodePositioned X86Fixup.emptyCode ready of
+                  Left _ -> False
+                  Right _ -> True
+   in do
+        require "antiDiamond" (L.eqList (==) (orderedLabels antiDiamond) [0, 1, 3, 2])
+        require "hotConstruct" (L.eqList (==) (orderedLabels hotConstruct) [0, 1, 2])
+        require "uncondCold" (L.eqList (==) (orderedLabels uncondCold) [0, 1, 2])
+        require "cyclicIsland" (L.eqList (==) (orderedLabels cyclicIsland) [0, 1, 2, 4, 3])
+        require "seedReentryCycle" (L.eqList (==) (orderedLabels seedReentryCycle) [0, 1, 3, 2])
+        require "twoSeedCycle" (L.eqList (==) (orderedLabels twoSeedCycle) [0, 1, 2, 3])
+        require "twoSeedCyclePlusTrap" (L.eqList (==) (orderedLabels twoSeedCyclePlusTrap) [0, 1, 2, 3, 5, 4])
+        require "boxedIsland" (L.eqList (==) (orderedLabels boxedIsland) [0, 4, 1, 2, 3])
+        require "arm64SunkOk" arm64SunkOk
+        require "x64SunkOk" x64SunkOk
+        require "lowerAll4Ok" (lowerAll4Ok realHotColdFn)
+        require "arm64BumpOk" arm64BumpOk
+        require "x64BumpOk" x64BumpOk
+        require "lowerBumpAll4Ok" (lowerAll4Ok realBumpColdFn)
+        require "arm64UncondOk" arm64UncondOk
+        require "x64UncondOk" x64UncondOk
+        require "lowerUncondAll4Ok" (lowerAll4Ok realUncondPrim2Fn)
+        require "parityConcatArm64" (block1StaysHotArm64 parityConcatFn)
+        require "parityConcatX64" (block1StaysHotX64 parityConcatFn)
+        require "lowerParityConcatAll4" (lowerAll4Ok parityConcatFn)
+        require "parityConcatSameArgArm64" (block1StaysHotArm64 parityConcatSameArgFn)
+        require "parityConcatSameArgX64" (block1StaysHotX64 parityConcatSameArgFn)
+        require "lowerParityConcatSameArgAll4" (lowerAll4Ok parityConcatSameArgFn)
+        require "parityUnrelatedIntArm64" (block1StaysHotArm64 parityUnrelatedIntFn)
+        require "parityUnrelatedIntX64" (block1StaysHotX64 parityUnrelatedIntFn)
+        require "lowerParityUnrelatedAll4" (lowerAll4Ok parityUnrelatedIntFn)
+        require "parityWrongKindForceArm64" (block1StaysHotArm64 parityWrongKindForceFn)
+        require "parityWrongKindForceX64" (block1StaysHotX64 parityWrongKindForceFn)
+        require "lowerParityWrongKindAll4" (lowerAll4Ok parityWrongKindForceFn)
+        require "negTempAndArm64" (block1StaysHotArm64 negTempAndFn)
+        require "negTempAndX64" (block1StaysHotX64 negTempAndFn)
+        require "lowerNegTempAndAll4" (lowerAll4Ok negTempAndFn)
+        require "smallIntSunkArm64" smallIntSunkArm64
+        require "smallIntSunkX64" smallIntSunkX64
+        require "lowerSmallIntAll4" (lowerAll4Ok realSmallIntColdFn)
+        require "arm64DirectClobber" (L.eqList (==) (arm64Labels arm64DirectClobber) [0, 1, 2])
+        require "x64DirectClobber" (L.eqList (==) (x64Labels x64DirectClobber) [0, 1, 2])
+        require "arm64ParallelOverwrite" (L.eqList (==) (arm64Labels arm64ParallelOverwrite) [0, 1, 3, 2])
+        require "x64ParallelOverwrite" (L.eqList (==) (x64Labels x64ParallelOverwrite) [0, 1, 3, 2])
+        require "arm64SeedClobber" (L.eqList (==) (arm64Labels arm64SeedClobber) [0, 1, 2])
+        require "x64SeedClobber" (L.eqList (==) (x64Labels x64SeedClobber) [0, 1, 2])
+        require "realLoopOverwriteArm64" realLoopOverwriteArm64
+        require "realLoopOverwriteX64" realLoopOverwriteX64
+        require "lowerRealLoopOverwriteAll4" (lowerAll4Ok realLoopHeaderOverwriteFn)
+        require "arm64MulOverflowClobber" (L.eqList (==) (arm64Labels arm64MulOverflowClobber) [0, 1, 2])
+        require "arm64MulOverflowAliasSrc" (L.eqList (==) (arm64Labels arm64MulOverflowAliasSrc) [0, 1, 2])
+        require "arm64MulOverflowValid" (L.eqList (==) (arm64Labels arm64MulOverflowValid) [0, 2, 1])
+        require "arm64CmpCvsNonOverflow" (L.eqList (==) (arm64Labels arm64CmpCvsNonOverflow) [0, 1, 2])
+        require "arm64EarlyBranchBypass" (L.eqList (==) (arm64Labels arm64EarlyBranchBypass) [0, 1, 2])
+        require "x64EarlyBranchBypass" (L.eqList (==) (x64Labels x64EarlyBranchBypass) [0, 1, 2])
+        require "rawThreeEdgeLayout" (L.eqList (==) (orderedLabels rawThreeEdgeLayout) [0, 1, 2])
+        require "fwdTbz" (checkArm64Relax fwdTbz)
+        require "bwdTbz" (checkArm64Relax bwdTbz)
+        require "fwdCond" (checkArm64Relax fwdCond)
+        require "bwdCond" (checkArm64Relax bwdCond)
+        require "x64WideOk" x64WideOk
+
 longBranch :: Bool
 longBranch =
   let body = ALabel 0 : ATBZ (X 0) 5 1 : L.append (L.replicate 8192 ANop) [ALabel 1, ARet]
@@ -2096,6 +2839,7 @@ main = do
   if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && prB3d2Checks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
     then ioReturn ()
     else panic "machine validation or branch layout"
+  checkPrB3e3HotCold
   checkProfile
   checkDense
   let funcs = L.append fixture IntegerMatrix.integerMatrix
