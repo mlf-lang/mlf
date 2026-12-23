@@ -226,7 +226,7 @@ jq -r '.sources | to_entries[] | "\(.value)  \(.key)"' "$base" | sha256 -c - >/d
 cmp <(jq -r '.sources | keys[]' "$base" | LC_ALL=C sort) <(
   { find scripts runtime bootstrap package libraries examples benchmarks tests testing \
     -type d \( -name .mlf-build -o -name .git -o -name dist-newstyle -o -name __pycache__ \) -prune -o \
-    -type f \( -path 'benchmarks/*' -o -name '*.hs' -o -name '*.emlf' -o -name '*.c' -o -name '*.h' -o -name '*.ps1' -o -name '*.sh' -o -name '*.expected' -o -name '*.json' -o -name '*.gz' \) -print
+    -type f \( -path 'benchmarks/*' -o -name '*.hs' -o -name '*.emlf' -o -name '*.c' -o -name '*.h' -o -name '*.ps1' -o -name '*.sh' -o -name '*.expected' -o -name '*.json' -o -name '*.jsonl' -o -name '*.gz' \) -print
     printf '%s\n' mlfpkg mlf-package.json; } | LC_ALL=C sort
 )
 jq -e --arg hash "$compiler_hash" --arg backend "$backend" '
