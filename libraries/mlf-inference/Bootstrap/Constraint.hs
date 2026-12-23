@@ -8,7 +8,173 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.Constraint where
+module Bootstrap.Constraint
+  ( Generation (..),
+    CandidateMemo (..),
+    candidateTable,
+    replaceCandidateTable,
+    FlushCache (..),
+    GraphSolver (..),
+    rawGeneratedSolver,
+    rawFileSolver,
+    prettyGeneratedSolver,
+    prettyFileSolver,
+    Generate (..),
+    runWithSolver,
+    runWithCandidates,
+    runGeneration,
+    startGeneration,
+    startGenerationWithCache,
+    startGenerationWithCacheUsing,
+    runUsing,
+    runGenerate,
+    generatePure,
+    generateBind,
+    withDeclarationScope,
+    failGenerate,
+    liftResult,
+    getGraph,
+    strictGraph,
+    setGraph,
+    setGraphPreserving,
+    setGraphPreservingFrom,
+    setGraphWithExports,
+    newNode,
+    setNode,
+    targetHintTail,
+    encodedHintTail,
+    targetNameHint,
+    freshName,
+    reserveIdentity,
+    flushGeneration,
+    equality,
+    edge,
+    projectCase,
+    evaluateStep,
+    evaluateSteps,
+    evaluatePreparedStep,
+    evaluatePreparedSteps,
+    generalization,
+    rawForm,
+    form,
+    stripGivenScope,
+    fromGen,
+    toNode,
+    initialGraph,
+    skeleton,
+    equalities,
+    solveSteps,
+    instances,
+    sameFlag,
+    sameType,
+    sameTypes,
+    samePredicates,
+    recursiveRHS,
+    desugar,
+    generate,
+    generateProgram,
+    generateProgramPretty,
+    generateFileProgram,
+    generateProgramWith,
+    generateProgramWithUsing,
+    generateAndSolveFileProgram,
+    generateAndSolveFileProgramPretty,
+    generateAndSolveFileProgramUsing,
+    generateUncheckedProgramWith,
+    generateUncheckedProgramWithUsing,
+    generateUncheckedProgramWithCache,
+    generateUncheckedProgramWithCacheUsing,
+    BindingEnv (..),
+    compareRefSlot,
+    lookupTerm,
+    bindTerm,
+    lookupLocal,
+    bindLocal,
+    bindTerms,
+    isDeclarationRef,
+    withBoundRef,
+    evidenceBinding,
+    evidenceBindingIn,
+    resolveCandidateEnvironment,
+    resolveCandidateEnvironmentIn,
+    build,
+    buildIn,
+    buildInWithEvidence,
+    ImportedDeclaration (..),
+    startImportedGenerationWithCacheUsing,
+    generalize,
+    withBindingRoot,
+    buildUnder,
+    buildCore,
+    buildCoreUnder,
+    buildDictionaryPrefix,
+    flatArrowSpine,
+    checkedRecursive,
+    recursiveRefs,
+    recursiveGroups,
+    recursiveAnchor,
+    buildRecursive,
+    buildRecursiveUnder,
+    inferRecursiveGroups,
+    recursiveDeclarations,
+    recursiveMentioned,
+    recursiveDeclarationReads,
+    independentRecursiveBatches,
+    closedRecursiveBatch,
+    closedRecursiveBatchIn,
+    hasLambdaPrefix,
+    closedDictionaryLambdas,
+    closedDictionaryLambdasWithDomain,
+    buildRecursiveGroup,
+    buildRecursiveGroupUnder,
+    PendingRecursive (..),
+    planRecursiveGroup,
+    finishRecursiveGroups,
+    finishRecursiveGroupsUsing,
+    finishRecursiveGroupsWithExports,
+    declareRecursive,
+    outermost,
+    leadingVariables,
+    directed,
+    freshOptional,
+    patternBindings,
+    PreparedBranch (..),
+    preparedProjections,
+    prepareBranch,
+    patternProjection,
+    buildPreparedBranch,
+    buildPreparedBranchUnder,
+    patternField,
+    embedDeclaredField,
+    sourceField,
+    patternShape,
+    validateAnnotations,
+    validateAnnotation,
+    validateBinders,
+    validateLambda,
+    validateIn,
+    validateRecursiveMode,
+    attach,
+    embed,
+    pruneEmbedding,
+    pruneFreshNodes,
+    isScoped,
+    attachUnscoped,
+    embedType,
+    embedApplication,
+    solve,
+    solvePrepared,
+    solvePreparedPretty,
+    solveFileConstraints,
+    solveFileConstraintsWithCache,
+    solveFileConstraintsWithCachePretty,
+    solveFileConstraintsWithCacheUsing,
+    solveConstraintsUsing,
+    eraseEvidence,
+    eraseSource,
+    eraseSourceWith,
+  )
+where
 
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Dependency as Dependency
@@ -632,19 +798,78 @@ buildIn :: DataEnv -> Map String Int -> Maybe Int -> BindingEnv -> Core -> Gener
 buildIn = buildInWithEvidence M.empty
 
 -- Checked file imports that occur only in wanted inventories belong to the
--- evidence namespace. All public builders begin with an empty inventory.
-data WantedRoot a = WantedRoot Int Int Bool a
+-- evidence namespace. Frozen sources are strictly internal Poly bindings proven
+-- immutable until solving (closed ImportedRoot schemes and post-flush
+-- materialized exports), indexed by the exact TermRef under which they were
+-- bound so caller-supplied or shadowed bindings never have their source ID
+-- demanded prematurely. All public builders begin with emptyFrozenSources.
+data FrozenSources
+  = FrozenSources
+      (Maybe (Map String (XName, Int)))
+      (Maybe (Map (V.Index Declaration) (XName, Int)))
+      (Maybe (IntMap (XName, Int)))
 
-wantedRootOuter (WantedRoot outer _ _ _) = outer
+emptyFrozenSources :: FrozenSources
+emptyFrozenSources = FrozenSources Nothing Nothing Nothing
 
-wantedRootGen (WantedRoot _ local _ _) = local
+lookupFrozenSource :: TermRef -> FrozenSources -> Maybe (XName, Int)
+lookupFrozenSource ref (FrozenSources lexM declM localM) = case ref of
+  LexicalRef name -> case lexM of
+    Nothing -> Nothing
+    Just m -> M.lookup compareString name m
+  DeclRef i _ -> case declM of
+    Nothing -> Nothing
+    Just m -> M.lookup compareRefSlot i m
+  LocalRef binder -> case localM of
+    Nothing -> Nothing
+    Just m -> case binder of Binder i _ -> IM.lookup (V.toInt i) m
 
-wantedRootImported (WantedRoot _ _ _ m) = m
+insertFrozenSource :: FrozenSources -> (TermRef, (XName, Int)) -> FrozenSources
+insertFrozenSource (FrozenSources lexM declM localM) (ref, entry) = case ref of
+  LexicalRef name ->
+    FrozenSources (Just (M.insert compareString name entry (fromMaybe M.empty lexM))) declM localM
+  DeclRef i _ ->
+    FrozenSources lexM (Just (M.insert compareRefSlot i entry (fromMaybe M.empty declM))) localM
+  LocalRef binder ->
+    FrozenSources lexM declM (Just (case binder of Binder i _ -> IM.insert (V.toInt i) entry (fromMaybe IM.empty localM)))
 
-withCheckedRoot (WantedRoot outer _ _ m) = WantedRoot outer outer True m
+deleteFrozenSource :: FrozenSources -> TermRef -> FrozenSources
+deleteFrozenSource frozen@(FrozenSources lexM declM localM) ref = case ref of
+  LexicalRef name -> case lexM of
+    Nothing -> frozen
+    Just m -> FrozenSources (Just (M.delete compareString name m)) declM localM
+  DeclRef i _ -> case declM of
+    Nothing -> frozen
+    Just m -> FrozenSources lexM (Just (M.delete compareRefSlot i m)) localM
+  LocalRef binder -> case localM of
+    Nothing -> frozen
+    Just m -> FrozenSources lexM declM (Just (case binder of Binder i _ -> IM.delete (V.toInt i) m))
 
-withLocalRoot next (WantedRoot outer _ checked m) =
-  if checked then WantedRoot outer outer True m else WantedRoot outer next False m
+data WantedRoot a = WantedRoot Int Int Bool a FrozenSources
+
+wantedRootOuter (WantedRoot outer _ _ _ _) = outer
+
+wantedRootGen (WantedRoot _ local _ _ _) = local
+
+wantedRootImported (WantedRoot _ _ _ m _) = m
+
+wantedRootFrozen (WantedRoot _ _ _ _ f) = f
+
+withCheckedRoot (WantedRoot outer _ _ m f) = WantedRoot outer outer True m f
+
+withLocalRoot next (WantedRoot outer _ checked m f) =
+  if checked then WantedRoot outer outer True m f else WantedRoot outer next False m f
+
+withFrozenSources extra (WantedRoot outer local checked m f) =
+  WantedRoot outer local checked m (foldlStrict insertFrozenSource f extra)
+
+withHiddenFrozen ref root@(WantedRoot outer local checked m f) = case f of
+  FrozenSources Nothing Nothing Nothing -> root
+  _ -> WantedRoot outer local checked m (deleteFrozenSource f ref)
+
+withHiddenFrozens refs root@(WantedRoot outer local checked m f) = case f of
+  FrozenSources Nothing Nothing Nothing -> root
+  _ -> WantedRoot outer local checked m (foldlStrict deleteFrozenSource f refs)
 
 buildInWithEvidence imported datatypes typeScope parent env core =
   generalize
@@ -653,8 +878,122 @@ buildInWithEvidence imported datatypes typeScope parent env core =
         withBindingRoot
           gen
           ( \scopeRoot ->
-              buildCoreUnderIn (WantedRoot scopeRoot scopeRoot False imported) datatypes typeScope env gen root core
+              buildCoreUnderIn True (WantedRoot scopeRoot scopeRoot False imported emptyFrozenSources) datatypes typeScope env gen root core
           )
+    )
+
+data ImportedDeclaration = ImportedGraph String XName Int | ImportedEvidence String XName XType
+
+-- Sealed atomic runner for authenticated closed imports (exclusively used by
+-- Bootstrap.ImportedRoot). Starts from emptyGraph with zero pending equalities
+-- or steps, allocates only closed CheckRecursive (SAnnotation [] _) imports
+-- (or pure evidence templates with non-negative width), grants frozen-source
+-- permission exclusively to the freshly allocated ImportedGraph Gen IDs under
+-- (True, BatchedEnvironments _), builds the continuation, and seals the
+-- Generate monad before returning. No bare IntSet or WantedRoot crosses out.
+startImportedGenerationWithCacheUsing ::
+  Bool ->
+  CandidateMemo ->
+  DataEnv ->
+  Maybe [V.Index Declaration] ->
+  (Int -> (String, RecursiveMode, Core) -> Maybe (XType, Int, [(String, Kind)])) ->
+  [(String, RecursiveMode, Core)] ->
+  Core ->
+  Either String ((Typed, [ImportedDeclaration], [(String, Kind)]), Generation, FlushCache)
+startImportedGenerationWithCacheUsing pretty memo datatypes ids tryEvidence definitions inner =
+  startGenerationWithCacheUsing
+    pretty
+    memo
+    ( do
+        gen <- newNode (GGen (-1)) Nothing Flexible
+        root <- newNode GBot (Just gen) Flexible
+        setNode gen (Node (GGen root) Nothing Flexible)
+        let allocate d@(key, mode, _) = case mode of
+              CheckRecursive (SAnnotation [] _) -> do
+                graph <- getGraph
+                let first = advanceIdentity (G.nextId graph) 2
+                case tryEvidence first d of
+                  Just (rebuilt, width, kinds) ->
+                    if width >= 0
+                      then do
+                        name <- freshName key
+                        setGraph (G.mkGraph (G.nodes graph) (G.links graph) (advanceIdentity first width))
+                        return (ImportedEvidence key name rebuilt, kinds)
+                      else do
+                        (n, binder, source, _) <- declareRecursive datatypes gen d
+                        return (ImportedGraph n binder source, [])
+                  Nothing -> do
+                    (n, binder, source, _) <- declareRecursive datatypes gen d
+                    return (ImportedGraph n binder source, [])
+              _ -> failGenerate "imported declaration requires closed annotation"
+        rows <- mapM allocate definitions
+        let imports = map fst rows
+            kinds = concatMap snd rows
+            graphBinding imported = case imported of
+              ImportedGraph key name source -> Just (key, Poly name source)
+              _ -> Nothing
+            evidenceBinding imported = case imported of
+              ImportedEvidence _ name ty -> Just (name, ty)
+              _ -> Nothing
+            indexed slots project =
+              M.fromList
+                compareRefSlot
+                ( mapMaybe
+                    (\(i, row) -> mapOptional (\value -> (i, value)) (project row))
+                    (zip slots imports)
+                )
+            scope = case ids of
+              Nothing -> BindingEnv (M.fromList compareString (mapMaybe graphBinding imports)) M.empty
+              Just slots -> BindingEnv M.empty (indexed slots (\row -> mapOptional snd (graphBinding row)))
+            evidence = case ids of
+              Nothing -> M.empty
+              Just slots -> indexed slots evidenceBinding
+            frozenEntry imported = case imported of
+              ImportedGraph key name source -> Just (key, (name, source))
+              _ -> Nothing
+            frozen = case ids of
+              Nothing ->
+                let lexFrozen = M.fromList compareString (mapMaybe frozenEntry imports)
+                 in if M.null lexFrozen then emptyFrozenSources else FrozenSources (Just lexFrozen) Nothing Nothing
+              Just slots ->
+                let declFrozen = indexed slots (\row -> mapOptional snd (frozenEntry row))
+                 in if M.null declFrozen then emptyFrozenSources else FrozenSources Nothing (Just declFrozen) Nothing
+        continuation <-
+          WithCandidates
+            ( \incremental solveGraph activeMemo cache state ->
+                let admitted = case (incremental, activeMemo) of
+                      (True, BatchedEnvironments _) -> frozen
+                      _ -> emptyFrozenSources
+                 in seq
+                      admitted
+                      ( runWithSolver
+                          incremental
+                          solveGraph
+                          activeMemo
+                          cache
+                          ( generalize
+                              (Just gen)
+                              ( \cGen cRoot ->
+                                  withBindingRoot
+                                    cGen
+                                    ( \scopeRoot ->
+                                        buildCoreUnderIn
+                                          True
+                                          (WantedRoot scopeRoot scopeRoot False evidence admitted)
+                                          datatypes
+                                          M.empty
+                                          scope
+                                          cGen
+                                          cRoot
+                                          inner
+                                    )
+                              )
+                          )
+                          state
+                      )
+            )
+        proof <- edge (generalization continuation) root
+        return (Typed gen (FRecursive [] continuation proof), imports, kinds)
     )
 
 generalize :: Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed
@@ -674,10 +1013,10 @@ withBindingRoot gen action = do
   action (outermost graph gen)
 
 buildUnder :: Int -> DataEnv -> Map String Int -> Int -> BindingEnv -> Core -> Generate Typed
-buildUnder root = buildUnderIn (WantedRoot root root False M.empty)
+buildUnder root = buildUnderIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildUnderIn scopeRoot datatypes typeScope parent env core =
-  generalize (Just parent) (\gen root -> buildCoreUnderIn scopeRoot datatypes typeScope env gen root core)
+  generalize (Just parent) (\gen root -> buildCoreUnderIn True scopeRoot datatypes typeScope env gen root core)
 
 buildCore ::
   DataEnv ->
@@ -909,14 +1248,444 @@ fileApplication specialized ordinary =
           state
     )
 
+incrementalFileApplication specialized ordinary =
+  WithCandidates
+    ( \incremental solveGraph memo cache state ->
+        runWithSolver
+          incremental
+          solveGraph
+          memo
+          cache
+          ( case (incremental, memo) of
+              (True, BatchedEnvironments _) -> specialized
+              _ -> ordinary
+          )
+          state
+    )
+
+-- Three-state bounded ownership check for frozen Poly spines. Only KnownExternal
+-- may truncate traversal; Unknown (budget exhausted, cycle, missing node, broken
+-- link, or structural Gen) fails closed and rejects specialization.
+data SpineOwnership = KnownOwned | KnownExternal | Unknown
+
+safeResolveBounded :: Graph -> Int -> Int -> Maybe Int
+safeResolveBounded graph fuel n =
+  if fuel <= 0
+    then Nothing
+    else case IM.lookup n (G.links graph) of
+      Nothing -> if IM.member n (G.nodes graph) then Just n else Nothing
+      Just next -> if next == n then Nothing else safeResolveBounded graph (fuel - 1) next
+
+ownedInBounded :: Graph -> Int -> Int -> Int -> SpineOwnership
+ownedInBounded graph s fuel n =
+  if fuel <= 0
+    then Unknown
+    else case IM.lookup n (G.nodes graph) of
+      Nothing -> Unknown
+      Just nd ->
+        if G.isGen (G.tag nd)
+          then Unknown
+          else case G.binder nd of
+            Nothing -> Unknown
+            Just rawP -> case safeResolveBounded graph 128 rawP of
+              Nothing -> Unknown
+              Just p ->
+                if p == s
+                  then KnownOwned
+                  else case IM.lookup p (G.nodes graph) of
+                    Nothing -> Unknown
+                    Just pNode ->
+                      if G.isGen (G.tag pNode)
+                        then KnownExternal
+                        else ownedInBounded graph s (fuel - 1) p
+
+-- Check that a frozen Poly source Gen has a k-step owned right-nested arrow spine
+-- where the owned subgraph reachable from r0 is acyclic (three-color Gray/Black
+-- bounded DFS rejecting active-path back-edges while permitting legitimate DAG
+-- sharing), every intermediate arrow r_1..r_{k-1} has exact per-slot structural
+-- in-degree 1, and no intermediate arrow binds a Flexible or bottom child (neither
+-- a Rigid rank-2 return scheme nor a Flexible bounded polymorphic return scheme).
+-- Charges 1 per structural slot (budget 256).
+flatArrowSpine :: Graph -> Int -> Int -> Bool
+flatArrowSpine graph source k =
+  if k < 1 || k > 64
+    then False
+    else case safeResolveBounded graph 128 source of
+      Nothing -> False
+      Just s -> case IM.lookup s (G.nodes graph) of
+        Just (Node (GGen rawR0) _ _) -> case safeResolveBounded graph 128 rawR0 of
+          Nothing -> False
+          Just r0 ->
+            let walk remN cur spineSeen inters =
+                  if remN <= 0
+                    then
+                      if IS.member cur spineSeen
+                        then Nothing
+                        else Just inters
+                    else
+                      if IS.member cur spineSeen
+                        then Nothing
+                        else case ownedInBounded graph s 128 cur of
+                          KnownOwned -> case IM.lookup cur (G.nodes graph) of
+                            Just nd -> case G.tag nd of
+                              GArr rawDom rawTail -> case safeResolveBounded graph 128 rawDom of
+                                Nothing -> Nothing
+                                Just _ -> case safeResolveBounded graph 128 rawTail of
+                                  Nothing -> Nothing
+                                  Just tail ->
+                                    let spineSeen' = IS.insert cur spineSeen
+                                        inters' = if cur /= r0 then IS.insert cur inters else inters
+                                     in walk (remN - 1) tail spineSeen' inters'
+                              _ -> Nothing
+                            Nothing -> Nothing
+                          _ -> Nothing
+             in case walk k r0 IS.empty IS.empty of
+                  Nothing -> False
+                  Just inters ->
+                    case IM.lookup r0 (G.nodes graph) of
+                      Nothing -> False
+                      Just r0Node ->
+                        let dfs fuel active done counts frames = case frames of
+                              [] -> all (\r -> IM.findWithDefault 0 r counts == 1) (IS.toList inters)
+                              (u, []) : rest ->
+                                dfs fuel (IS.delete u active) (IS.insert u done) counts rest
+                              (u, rawCh : more) : rest ->
+                                if fuel <= 0
+                                  then False
+                                  else case safeResolveBounded graph 128 rawCh of
+                                    Nothing -> False
+                                    Just ch ->
+                                      let fuel1 = fuel - 1
+                                          nextCount =
+                                            if IS.member ch inters
+                                              then IM.findWithDefault 0 ch counts + 1
+                                              else 0
+                                       in if nextCount > 1
+                                            then False
+                                            else
+                                              let counts1 =
+                                                    if nextCount == 1
+                                                      then IM.insert ch 1 counts
+                                                      else counts
+                                               in if IS.member ch active
+                                                    then False
+                                                    else
+                                                      if IS.member ch done
+                                                        then dfs fuel1 active done counts1 ((u, more) : rest)
+                                                        else case ownedInBounded graph s 128 ch of
+                                                          KnownExternal ->
+                                                            dfs fuel1 active (IS.insert ch done) counts1 ((u, more) : rest)
+                                                          KnownOwned -> case IM.lookup ch (G.nodes graph) of
+                                                            Nothing -> False
+                                                            Just nd -> case G.binder nd of
+                                                              Nothing -> False
+                                                              Just rawB -> case safeResolveBounded graph 128 rawB of
+                                                                Nothing -> False
+                                                                Just b ->
+                                                                  if IS.member b inters && (G.isBottom (G.tag nd) || G.equalFlag (G.flag nd) Flexible)
+                                                                    then False
+                                                                    else dfs fuel1 (IS.insert ch active) done counts1 ((ch, G.children (G.tag nd)) : (u, more) : rest)
+                                                          Unknown -> False
+                         in dfs 256 (IS.singleton r0) IS.empty IM.empty [(r0, G.children (G.tag r0Node))]
+        _ -> False
+
+data ScanScope = ScanScope (Map String ()) IntSet
+
+data ScanWork
+  = ScanArgs [Core]
+  | ScanCore ScanScope Core
+  | ScanCaseAlts ScanScope (Maybe DataDecl) [(SPattern, Core)]
+
+emptyScanScope :: ScanScope
+emptyScanScope = ScanScope M.empty IS.empty
+
+addScanLex :: String -> ScanScope -> ScanScope
+addScanLex name (ScanScope lex locals) = ScanScope (M.insert compareString name () lex) locals
+
+addScanLocal :: Binder -> ScanScope -> ScanScope
+addScanLocal binder (ScanScope lex locals) =
+  ScanScope lex (case binder of Binder i _ -> IS.insert (V.toInt i) locals)
+
+validEmbeddedType :: Map String () -> SType -> Bool
+validEmbeddedType scope0 ty0 =
+  let go work = case work of
+        [] -> True
+        (scope, ty) : rest -> case ty of
+          STVar name -> M.member compareString name scope && go rest
+          SBottom -> go rest
+          SBottomKind _ -> go rest
+          SArrow a b -> go ((scope, a) : (scope, b) : rest)
+          SCon _ args -> go (append (map (\a -> (scope, a)) args) rest)
+          STypeApp f a -> go ((scope, f) : (scope, a) : rest)
+          SForall _ name bound body ->
+            go ((scope, bound) : (M.insert compareString name () scope, body) : rest)
+          SQualified _ _ -> False
+   in go [(scope0, ty0)]
+
+constructorFieldsValid :: DataDecl -> ConstructorDecl -> Bool
+constructorFieldsValid d ctor =
+  let scope =
+        foldlStrict
+          (\acc (name, _) -> M.insert compareString name () acc)
+          M.empty
+          (zip (D.datatypeParameters d) (D.datatypeBinders d))
+   in case mapM sourceField (D.constructorFields ctor) of
+        Left _ -> False
+        Right fields -> all (validEmbeddedType scope) fields
+
+validDeclaredField :: Map String () -> Field -> Bool
+validDeclaredField scope0 field0 =
+  let go work = case work of
+        [] -> True
+        (scope, field) : rest -> case field of
+          Parameter name -> M.member compareString name scope && go rest
+          Function a b -> go ((scope, a) : (scope, b) : rest)
+          Applied _ args -> go (append (map (\a -> (scope, a)) args) rest)
+          Application f a -> go ((scope, f) : (scope, a) : rest)
+          Quantified name _ body ->
+            go ((M.insert compareString name () scope, body) : rest)
+   in go [(scope0, field0)]
+
+patternFieldsValid :: DataDecl -> ConstructorDecl -> Bool
+patternFieldsValid d ctor =
+  let scope =
+        foldlStrict
+          (\acc name -> M.insert compareString name () acc)
+          M.empty
+          (D.datatypeParameters d)
+      validField field = case field of
+        Parameter name -> M.member compareString name scope
+        Quantified _ _ _ -> validDeclaredField scope field
+        _ -> case sourceField field of
+          Left _ -> False
+          Right ty -> validEmbeddedType scope ty
+   in all validField (D.constructorFields ctor)
+
+-- Strictly bounded, zero-premature-bottom pre-scan over all 26 Core constructors.
+-- Verifies operands cannot flush, checks early generation errors before touching
+-- subsequent arguments or bodies, and falls back to ordinary binary FApply on
+-- declaration-scope / wanted-scope forms (CDeclScope, CWantedScope,
+-- CApplyScopedDictionaries, CWanted, CWantedRefs, CCoerce, CRec, CChecked).
+flushFreeOperands ::
+  DataEnv ->
+  BindingEnv ->
+  Int ->
+  [Core] ->
+  Bool
+flushFreeOperands datatypes env budget0 args0 =
+  let hasLex (ScanScope lex _) x =
+        M.member compareString x lex
+          || ( case lookupTerm env (LexicalRef x) of
+                 Just _ -> True
+                 Nothing -> case P.lookupPrimitive x of Just _ -> True; Nothing -> False
+             )
+      hasLocal (ScanScope _ locals) binder@(Binder i _) =
+        IS.member (V.toInt i) locals
+          || (case lookupLocal binder env of Just _ -> True; Nothing -> False)
+      hasDecl i = case lookupTerm env (DeclRef i "") of
+        Just _ -> True
+        Nothing -> False
+      hasRef scope ref = case ref of
+        LocalRef b -> hasLocal scope b
+        LexicalRef x -> hasLex scope x
+        DeclRef i _ -> hasDecl i
+      validGivenLex (ScanScope lex _) x =
+        M.member compareString x lex
+          || ( case lookupTerm env (LexicalRef x) of
+                 Just (Mono _ _) -> True
+                 Just (Poly _ _) -> True
+                 Just (DeclaredPoly _ _ _) -> True
+                 _ -> False
+             )
+      checkBoundedList f b xs = case xs of
+        [] -> Just b
+        x : more ->
+          if b <= 0
+            then Nothing
+            else if f x then checkBoundedList f (b - 1) more else Nothing
+      bindLexNames b scope xs = case xs of
+        [] -> Just (b, scope)
+        x : more ->
+          if b <= 0
+            then Nothing
+            else bindLexNames (b - 1) (addScanLex x scope) more
+      checkExactArity b expected xs = case xs of
+        [] -> if expected == 0 then Just b else Nothing
+        _ : more ->
+          if b <= 0 || expected <= 0
+            then Nothing
+            else checkExactArity (b - 1) (expected - 1) more
+      -- Match Data.checkAlternatives exact evaluation order:
+      -- Phase 1: non-empty, distinct constructor names, unique trailing default
+      -- (never touches pattern field lists before checking tags/defaults).
+      -- Phase 2: per alternative, lookupConstructor BEFORE inspecting fields,
+      -- then verify same datatype owner and exact arity.
+      -- Phase 3: exhaustiveness when no default alternative is present.
+      checkCaseAlternatives b alts =
+        if null alts
+          then Nothing
+          else
+            let phase1 remB seenNames hasDef remaining = case remaining of
+                  [] -> Just (remB, seenNames, hasDef)
+                  (pat, _) : more ->
+                    if remB <= 0
+                      then Nothing
+                      else case pat of
+                        SConstructorPattern c _ ->
+                          if M.member compareString c seenNames
+                            then Nothing
+                            else phase1 (remB - 1) (M.insert compareString c () seenNames) hasDef more
+                        SLocalConstructorPattern c _ ->
+                          if M.member compareString c seenNames
+                            then Nothing
+                            else phase1 (remB - 1) (M.insert compareString c () seenNames) hasDef more
+                        SDefaultPattern _ ->
+                          if hasDef || not (null more)
+                            then Nothing
+                            else phase1 (remB - 1) seenNames True more
+                        SLocalVariablePattern _ ->
+                          if hasDef || not (null more)
+                            then Nothing
+                            else phase1 (remB - 1) seenNames True more
+                        _ -> Nothing
+                phase2 remB revOwners remaining = case remaining of
+                  [] -> Just (remB, reverse revOwners)
+                  (pat, _) : more -> case pat of
+                    SConstructorPattern c names -> case D.lookupConstructor datatypes c of
+                      Left _ -> Nothing
+                      Right (d, ctor) -> case checkExactArity remB (length (D.constructorFields ctor)) names of
+                        Nothing -> Nothing
+                        Just nextB -> phase2 nextB (d : revOwners) more
+                    SLocalConstructorPattern c fields -> case D.lookupConstructor datatypes c of
+                      Left _ -> Nothing
+                      Right (d, ctor) -> case checkExactArity remB (length (D.constructorFields ctor)) fields of
+                        Nothing -> Nothing
+                        Just nextB -> phase2 nextB (d : revOwners) more
+                    _ -> phase2 remB revOwners more
+             in case phase1 b M.empty False alts of
+                  Nothing -> Nothing
+                  Just (b1, seenNames, hasDef) -> case phase2 b1 [] alts of
+                    Nothing -> Nothing
+                    Just (b2, owners) -> case owners of
+                      [] -> Just (b2, Nothing)
+                      d : rest ->
+                        if all (\other -> eqString (D.datatypeName d) (D.datatypeName other)) rest
+                          && (hasDef || all (\c -> M.member compareString (D.constructorName c) seenNames) (D.datatypeConstructors d))
+                          then Just (b2, Just d)
+                          else Nothing
+      prepareAltScope owner scope pat = case pat of
+        SDefaultPattern Nothing -> Just scope
+        SDefaultPattern (Just name) -> Just (addScanLex name scope)
+        SLocalVariablePattern binder -> Just (addScanLocal binder scope)
+        SConstructorPattern c names ->
+          let step seen sc remaining = case remaining of
+                [] -> Just sc
+                Nothing : more -> step seen sc more
+                Just n : more ->
+                  if M.member compareString n seen
+                    then Nothing
+                    else step (M.insert compareString n () seen) (addScanLex n sc) more
+           in case D.lookupConstructor datatypes c of
+                Right (_, ctor) ->
+                  if case owner of Just ownerD -> patternFieldsValid ownerD ctor; Nothing -> False
+                    then step M.empty scope names
+                    else Nothing
+                Left _ -> Nothing
+        SLocalConstructorPattern c fields ->
+          let checkHints seenHints remaining = case remaining of
+                [] -> True
+                Nothing : more -> checkHints seenHints more
+                Just binder : more ->
+                  let hint = binderSpelling binder
+                   in if M.member compareString hint seenHints
+                        then False
+                        else checkHints (M.insert compareString hint () seenHints) more
+              checkSlots seenSlots sc remaining = case remaining of
+                [] -> Just sc
+                Nothing : more -> checkSlots seenSlots sc more
+                Just binder@(Binder i _) : more ->
+                  let slot = V.toInt i
+                   in if IS.member slot seenSlots
+                        then Nothing
+                        else checkSlots (IS.insert slot seenSlots) (addScanLocal binder sc) more
+           in case D.lookupConstructor datatypes c of
+                Right (_, ctor) ->
+                  if (case owner of Just ownerD -> patternFieldsValid ownerD ctor; Nothing -> False)
+                    && checkHints M.empty fields
+                    then checkSlots IS.empty scope fields
+                    else Nothing
+                Left _ -> Nothing
+        _ -> Nothing
+      prepareAlts owner scope acc alts = case alts of
+        [] -> Just (reverse acc)
+        (pat, body) : more -> case prepareAltScope owner scope pat of
+          Nothing -> Nothing
+          Just nextScope -> prepareAlts owner scope (ScanCore nextScope body : acc) more
+      go b stack = case stack of
+        [] -> True
+        ScanArgs remaining : rest -> case remaining of
+          [] -> go b rest
+          arg : more -> go b (ScanCore emptyScanScope arg : ScanArgs more : rest)
+        ScanCaseAlts scope owner alts : rest -> case prepareAlts owner scope [] alts of
+          Nothing -> False
+          Just branchWork -> go b (append branchWork rest)
+        ScanCore scope expr : rest ->
+          if b <= 0
+            then False
+            else
+              let b1 = b - 1
+               in case expr of
+                    CGlobal i _ -> hasDecl i && go b1 rest
+                    CDeclScope _ _ -> False
+                    CWantedRefs _ _ -> False
+                    CWantedScope _ _ -> False
+                    CGivenScope names body -> case checkBoundedList (validGivenLex scope) b1 names of
+                      Nothing -> False
+                      Just bNext -> go bNext (ScanCore scope body : rest)
+                    CLocalLambda binder body -> go b1 (ScanCore (addScanLocal binder scope) body : rest)
+                    CLocalLet binder a body -> go b1 (ScanCore scope a : ScanCore (addScanLocal binder scope) body : rest)
+                    CLocalUse binder -> hasLocal scope binder && go b1 rest
+                    CVar x -> hasLex scope x && go b1 rest
+                    CLam x body -> go b1 (ScanCore (addScanLex x scope) body : rest)
+                    CBindDictionaries names body ->
+                      if null names
+                        then False
+                        else case bindLexNames b1 scope names of
+                          Nothing -> False
+                          Just (bNext, nextScope) -> go bNext (ScanCore nextScope body : rest)
+                    CApp f x -> go b1 (ScanCore scope f : ScanCore scope x : rest)
+                    CApplyDictionaries fn arguments ->
+                      if not (hasRef scope fn)
+                        then False
+                        else case checkBoundedList (hasLex scope) b1 arguments of
+                          Nothing -> False
+                          Just bNext -> go bNext rest
+                    CApplyScopedDictionaries _ _ -> False
+                    CLet x a body -> go b1 (ScanCore scope a : ScanCore (addScanLex x scope) body : rest)
+                    CCoerce _ -> False
+                    CInt _ -> go b1 rest
+                    CDouble _ -> go b1 rest
+                    CBool _ -> go b1 rest
+                    CString _ -> go b1 rest
+                    CPrimitive _ -> go b1 rest
+                    CConstructor c -> case D.lookupConstructor datatypes c of
+                      Right (d, ctor) -> constructorFieldsValid d ctor && go b1 rest
+                      Left _ -> False
+                    CCase scrut alts -> case checkCaseAlternatives b1 alts of
+                      Nothing -> False
+                      Just (bAfterAlts, owner) -> go bAfterAlts (ScanCore scope scrut : ScanCaseAlts scope owner alts : rest)
+                    CRec _ _ -> False
+                    CWanted _ _ -> False
+                    CChecked _ _ -> False
+   in go budget0 [ScanArgs args0]
+
 -- A complete first-order producer can prove that all of these distinct
 -- binders have one closed nominal predicate. Only their type is shared.
-buildDictionaryPrefix common root = buildDictionaryPrefixIn common (WantedRoot root root False M.empty)
+buildDictionaryPrefix common root = buildDictionaryPrefixIn common (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildDictionaryPrefixIn common scopeRoot datatypes typeScope env gen root names body =
   let bottom = newNode GBot (Just gen) Flexible
       setTag tag = setNode root (Node tag (Just gen) Flexible)
-      child = buildUnderIn scopeRoot datatypes typeScope gen
    in do
         shared <- case common of
           Nothing -> return Nothing
@@ -944,14 +1713,17 @@ buildDictionaryPrefixIn common scopeRoot datatypes typeScope env gen root names 
           _ -> failGenerate "missing inferred dictionary binders"
         let bindings = map (\(ref, name, domain) -> (ref, Mono name domain)) parameters
         let scope = bindTerms env bindings
-        value <- child (case common of Just _ -> ClosedPrimitiveScope scope; _ -> scope) body
+        let bodyRoot = case wantedRootFrozen scopeRoot of
+              FrozenSources Nothing _ _ -> scopeRoot
+              _ -> withHiddenFrozens (map fst bindings) scopeRoot
+        value <- buildUnderIn bodyRoot datatypes typeScope gen (case common of Just _ -> ClosedPrimitiveScope scope; _ -> scope) body
         proof <- edge (generalization value) result
         return (FBindDictionaries (map (\(_, name, domain) -> (name, domain)) parameters) value proof)
 
 buildCoreUnder :: Int -> DataEnv -> Map String Int -> BindingEnv -> Int -> Int -> Core -> Generate Form
-buildCoreUnder root = buildCoreUnderIn (WantedRoot root root False M.empty)
+buildCoreUnder root = buildCoreUnderIn False (WantedRoot root root False M.empty emptyFrozenSources)
 
-buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
+buildCoreUnderIn freshRoot scopeRoot datatypes typeScope env gen root core =
   let child = buildUnderIn scopeRoot datatypes typeScope gen
    in let bottom = newNode GBot (Just gen) Flexible
        in let setTag = \tag -> setNode root (Node tag (Just gen) Flexible)
@@ -965,7 +1737,7 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                       ( case ref of
                           LocalRef b -> failGenerate ("unbound variable: " ++ binderSpelling b)
                           LexicalRef x -> case P.lookupPrimitive x of
-                            Just primitive -> buildCoreUnderIn scopeRoot datatypes typeScope env gen root (CPrimitive primitive)
+                            Just primitive -> buildCoreUnderIn freshRoot scopeRoot datatypes typeScope env gen root (CPrimitive primitive)
                             Nothing -> failGenerate ("unbound variable: " ++ x)
                           DeclRef _ hint -> failGenerate ("unbound variable: " ++ hint)
                       )
@@ -985,18 +1757,18 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                         return (FDeclaredVariable name declared e)
                     Just (RecursiveMono name shared export) -> recursiveVariable name shared export
                     Just (RecursiveDictionaryMono name shared export _) -> recursiveVariable name shared export
-                  lambda ref = lambdaWith (termRefName ref) (bindTerm env ref) (withBoundRef ref)
-                  lambdaWith hint extend within body =
+                  lambda ref = lambdaWith (termRefName ref) (bindTerm env ref) (withHiddenFrozen ref scopeRoot) (withBoundRef ref)
+                  lambdaWith hint extend bodyRoot within body =
                     do
                       name <- freshName hint
                       domain <- bottom
                       result <- bottom
                       setTag (GArr domain result)
-                      body' <- within (child (extend (Mono name domain)) body)
+                      body' <- within (buildUnderIn bodyRoot datatypes typeScope gen (extend (Mono name domain)) body)
                       e <- edge (generalization body') result
                       return (FLambda name domain body' e)
-                  binding isLocal ref = bindingWith isLocal (termRefName ref) (bindTerm env ref) (withBoundRef ref)
-                  bindingWith isLocal hint extend within a b =
+                  binding isLocal ref = bindingWith isLocal (termRefName ref) (bindTerm env ref) (withHiddenFrozen ref scopeRoot) (withBoundRef ref)
+                  bindingWith isLocal hint extend bodyRoot within a b =
                     do
                       name <- freshName hint
                       a' <-
@@ -1005,10 +1777,10 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                             generalize
                               (Just gen)
                               ( \aGen aRoot ->
-                                  buildCoreUnderIn (withLocalRoot aGen scopeRoot) datatypes typeScope env aGen aRoot a
+                                  buildCoreUnderIn True (withLocalRoot aGen scopeRoot) datatypes typeScope env aGen aRoot a
                               )
                           else child env a
-                      b' <- within (child (extend (Poly name (generalization a'))) b)
+                      b' <- within (buildUnderIn bodyRoot datatypes typeScope gen (extend (Poly name (generalization a'))) b)
                       e <- edge (generalization b') root
                       return (FBinding name a' b' e)
                   application a b = do
@@ -1052,11 +1824,82 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                                     use <- edge source arrow
                                     argument <- child env operand
                                     proof <- edge (generalization argument) domain
-                                    return (FApplyVariable name use argument proof)
+                                    return (FApplySpine (SpineVariable name use) [(argument, proof)])
                                   _ -> ordinary
                           _ -> ordinary
                       )
                       ordinary
+                  spineApplication fnExpr lastArg fallback =
+                    let collect remN e count acc =
+                          if remN <= 0
+                            then Nothing
+                            else case e of
+                              CApp inner arg -> collect (remN - 1) inner (count + 1) (arg : acc)
+                              _ -> Just (e, count, acc)
+                        emitOperands args domains =
+                          mapM
+                            ( \(arg, dom) -> do
+                                argument <- child env arg
+                                proof <- edge (generalization argument) dom
+                                return (argument, proof)
+                            )
+                            (zip args domains)
+                        polySpine ref k args = case lookupFrozenSource ref (wantedRootFrozen scopeRoot) of
+                          Nothing -> fallback
+                          Just (name, source) -> case lookupTerm env ref of
+                            Just (Poly _ _) ->
+                              if not (flushFreeOperands datatypes env 64 args)
+                                then fallback
+                                else do
+                                  graph <- getGraph
+                                  if not (flatArrowSpine graph source k)
+                                    then fallback
+                                    else do
+                                      domains <- mapM (\_ -> bottom) args
+                                      arrow <- foldM (\res dom -> newNode (GArr dom res) (Just gen) Flexible) root (reverse domains)
+                                      use <- edge source arrow
+                                      operands <- emitOperands args domains
+                                      return (FApplySpine (SpineVariable name use) operands)
+                            _ -> fallback
+                        constructorSpine constructor k args =
+                          case D.lookupConstructor datatypes constructor of
+                            Left _ -> fallback
+                            Right (d, ctor) ->
+                              if k
+                                > length (D.constructorFields ctor)
+                                || not (constructorFieldsValid d ctor)
+                                || not (flushFreeOperands datatypes env 64 args)
+                                then fallback
+                                else do
+                                  identities <-
+                                    mapM
+                                      (\parameter -> newNode (G.bottomTag (snd parameter)) (Just gen) Flexible)
+                                      (D.datatypeBinders d)
+                                  let variables = M.fromList compareString (zip (D.datatypeParameters d) identities)
+                                  let result = SCon (D.datatypeName d) (map STVar (D.datatypeParameters d))
+                                  fields <- liftResult (mapM sourceField (D.constructorFields ctor))
+                                  let (supplied, remaining) = splitAt k fields
+                                  domains <-
+                                    mapM
+                                      ( \field -> do
+                                          dom <- embed datatypes variables field
+                                          attachUnscoped gen variables dom
+                                          return dom
+                                      )
+                                      supplied
+                                  resNode <- embed datatypes variables (foldr SArrow result remaining)
+                                  attach gen Rigid resNode
+                                  equality root resNode
+                                  operands <- emitOperands args domains
+                                  return (FApplySpine (SpineConstructor constructor identities) operands)
+                     in case collect 64 fnExpr 1 [lastArg] of
+                          Nothing -> fallback
+                          Just (headExpr, k, args) -> case headExpr of
+                            CLocalUse binder -> polySpine (LocalRef binder) k args
+                            CVar name -> polySpine (LexicalRef name) k args
+                            CGlobal i hint -> polySpine (DeclRef i hint) k args
+                            CConstructor constructor -> constructorSpine constructor k args
+                            _ -> fallback
                   verifiedCall source ref count alreadyGround =
                     WithCandidates
                       ( \incremental solveGraph memo cache state ->
@@ -1105,7 +1948,7 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                                 Node (GCon required []) (Just owner) Flexible ->
                                   if owner == gen && G.resolve graph target == target && eqString output required
                                     then
-                                      fmap ClosedPrimitiveForm (buildCoreUnderIn scopeRoot datatypes typeScope env gen target expression)
+                                      fmap ClosedPrimitiveForm (buildCoreUnderIn False scopeRoot datatypes typeScope env gen target expression)
                                     else ordinary expression target
                                 _ -> ordinary expression target
                             _ -> ordinary expression target
@@ -1254,13 +2097,13 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                       equality root embedded
                       return resolved
                in case core of
-                    CLocalLambda binder body -> lambdaWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) body
-                    CLocalLet binder a b -> bindingWith True (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) a b
+                    CLocalLambda binder body -> lambdaWith (binderSpelling binder) (\value -> bindLocal binder value env) (withHiddenFrozen (LocalRef binder) scopeRoot) (\work -> work) body
+                    CLocalLet binder a b -> bindingWith True (binderSpelling binder) (\value -> bindLocal binder value env) (withHiddenFrozen (LocalRef binder) scopeRoot) (\work -> work) a b
                     CLocalUse binder -> readBinding (lookupLocal binder env) (failGenerate ("unbound variable: " ++ binderSpelling binder))
                     CVar x -> variable (LexicalRef x)
                     CGivenScope names body -> do
                       givens <- liftResult (traverseEither (\name -> evidenceBinding env (GivenEvidence, LexicalRef name)) names)
-                      enclosed <- buildCoreUnderIn scopeRoot datatypes typeScope env gen root body
+                      enclosed <- buildCoreUnderIn freshRoot scopeRoot datatypes typeScope env gen root body
                       return (FWithGivens givens enclosed)
                     CGlobal i hint -> variable (DeclRef i hint)
                     CLam x body -> lambda (LexicalRef x) body
@@ -1323,13 +2166,19 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                             CPrimitive primitive -> convertedPrimitive primitive b (closedPrimitive primitive [b] ordinary)
                             CApp (CPrimitive primitive) x -> closedPrimitive primitive [x, b] ordinary
                             CApp (CApp (CPrimitive primitive) x) y -> closedPrimitive primitive [x, y, b] ordinary
-                            CLocalUse binder -> variableApplication (lookupLocal binder env) b ordinary
-                            CVar name -> variableApplication (lookupTerm env (LexicalRef name)) b ordinary
-                            CGlobal i hint -> variableApplication (lookupTerm env (DeclRef i hint)) b ordinary
-                            _ -> ordinary
+                            _ ->
+                              let legacy = case a of
+                                    CLocalUse binder -> variableApplication (lookupLocal binder env) b ordinary
+                                    CVar name -> variableApplication (lookupTerm env (LexicalRef name)) b ordinary
+                                    CGlobal i hint -> variableApplication (lookupTerm env (DeclRef i hint)) b ordinary
+                                    _ -> ordinary
+                               in if not freshRoot
+                                    then legacy
+                                    else incrementalFileApplication (spineApplication a b legacy) legacy
                     CApplyScopedDictionaries function arguments ->
                       let ordinary =
                             buildCoreUnderIn
+                              freshRoot
                               scopeRoot
                               datatypes
                               typeScope
@@ -1411,7 +2260,7 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                                                 )
                                                 state
                                           )
-                                      return (FApplyGroundDictionaries name proof operands)
+                                      return (FApplySpine (SpineVariable name proof) operands)
                                 _ -> ordinary
                             )
                             ordinary
@@ -1427,6 +2276,7 @@ buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
                               (reverse parameters)
                           ordinary =
                             buildCoreUnderIn
+                              freshRoot
                               scopeRoot
                               datatypes
                               typeScope
@@ -1707,7 +2557,7 @@ buildRecursive datatypes typeScope env gen root definitions body =
     gen
     (\scopeRoot -> buildRecursiveUnder scopeRoot datatypes typeScope env gen root definitions body)
 
-buildRecursiveUnder root = buildRecursiveUnderIn (WantedRoot root root False M.empty)
+buildRecursiveUnder root = buildRecursiveUnderIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root definitions body =
   do
@@ -1721,17 +2571,18 @@ buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root definitions bod
         signed
     let signedScope =
           bindTerms env (map (\(ref, name, source, _) -> (ref, Poly name source)) declarations)
+    let signedRoot = withHiddenFrozens (map (\(ref, _, _, _) -> ref) declarations) scopeRoot
     let unsigned = filter (\definition -> not (checkedRecursive definition)) definitions
     let groups = recursiveGroups unsigned
-    inferred <- inferRecursiveGroupsIn scopeRoot datatypes typeScope gen signedScope groups
+    inferred <- inferRecursiveGroupsTracking signedRoot datatypes typeScope gen signedScope groups
     case inferred of
-      (scope, inferredDefinitions) ->
+      (afterRoot, scope, inferredDefinitions) ->
         do
           checkedDefinitions <-
             mapM
               ( \((n, name, source, target), (_, _, rhs)) ->
                   do
-                    value <- buildUnderIn scopeRoot datatypes typeScope gen scope rhs
+                    value <- buildUnderIn afterRoot datatypes typeScope gen scope rhs
                     proof <- edge (generalization value) target
                     return (n, RecursiveDefinition name source value proof Nothing)
               )
@@ -1744,42 +2595,47 @@ buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root definitions bod
                   Just value -> return value
               )
               definitions
-          continuation <- buildUnderIn scopeRoot datatypes typeScope gen scope body
+          continuation <- buildUnderIn afterRoot datatypes typeScope gen scope body
           proof <- edge (generalization continuation) root
           return (FRecursive ordered continuation proof)
 
 -- A batch contains only declaration SCCs with no dependency between
 -- members of distinct SCCs. Their pre-existing references must be closed
 -- declarations. Scope and type errors use the established per-SCC order.
-inferRecursiveGroups root = inferRecursiveGroupsIn (WantedRoot root root False M.empty)
+inferRecursiveGroups root = inferRecursiveGroupsIn (WantedRoot root root False M.empty emptyFrozenSources)
 
-inferRecursiveGroupsIn scopeRoot datatypes typeScope parent signedScope groups =
-  let build scope group = buildRecursiveGroupUnderIn scopeRoot datatypes typeScope scope parent group
-      plan scope group = planRecursiveGroupIn scopeRoot datatypes typeScope scope parent group
+inferRecursiveGroupsIn scopeRoot datatypes typeScope parent signedScope groups = do
+  (_, scope, definitions) <- inferRecursiveGroupsTracking scopeRoot datatypes typeScope parent signedScope groups
+  return (scope, definitions)
+
+inferRecursiveGroupsTracking scopeRoot datatypes typeScope parent signedScope groups =
+  let build curRoot scope group = buildRecursiveGroupTracking curRoot datatypes typeScope scope parent group
+      plan curRoot scope group = planRecursiveGroupIn curRoot datatypes typeScope scope parent group
       scoped group action =
         if any (\(ref, _, _) -> isDeclarationRef ref) group
           then withDeclarationScope action
           else action
-      single scope group = scoped group (build scope group)
-      step run (scope, done) members = do
-        (next, additions) <- run scope members
-        return (next, append done additions)
-      ordinary = foldM (step single) (signedScope, []) groups
+      single curRoot scope group = scoped group (build curRoot scope group)
+      step run (curRoot, scope, done) members = do
+        (nextRoot, next, additions) <- run curRoot scope members
+        return (nextRoot, next, append done additions)
+      ordinary = foldM (step single) (scopeRoot, signedScope, []) groups
       -- The memo owns the parsed declaration environment. An artificial
       -- standalone Core environment keeps the original staging.
-      candidate = foldM (step runBatch) (signedScope, []) (independentRecursiveBatches groups)
-      runBatch scope batch =
-        let sequential = foldM (step single) (scope, []) batch
+      candidate = foldM (step runBatch) (scopeRoot, signedScope, []) (independentRecursiveBatches groups)
+      runBatch curRoot scope batch =
+        let sequential = foldM (step single) (curRoot, scope, []) batch
             together = do
-              pending <- mapM (\group -> scoped group (plan scope group)) batch
+              pending <- mapM (\group -> scoped group (plan curRoot scope group)) batch
               flushGeneration
-              finishRecursiveGroupsUsing G.materializeSolvedExportBatch scope parent pending
+              (nextScope, results, exportEntries) <- finishRecursiveGroupsWithExports G.materializeSolvedExportBatch scope parent pending
+              return (withFrozenSources exportEntries curRoot, nextScope, results)
          in case batch of
               _ : _ : _ ->
                 WithCandidates
                   ( \incremental solveGraph memo cache state -> case state of
                       Generation graph [] [] ->
-                        if not (closedRecursiveBatchIn (wantedRootImported scopeRoot) graph scope batch)
+                        if not (closedRecursiveBatchIn (wantedRootImported curRoot) graph scope batch)
                           then runWithSolver incremental solveGraph memo cache sequential state
                           else runWithSolver incremental solveGraph memo cache together state
                       _ -> runWithSolver incremental solveGraph memo cache sequential state
@@ -2013,16 +2869,21 @@ buildRecursiveGroup datatypes typeScope env parent definitions =
     parent
     (\scopeRoot -> buildRecursiveGroupUnder scopeRoot datatypes typeScope env parent definitions)
 
-buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn (WantedRoot root root False M.empty)
+buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildRecursiveGroupUnderIn scopeRoot datatypes typeScope env parent definitions = do
+  (_, scope, results) <- buildRecursiveGroupTracking scopeRoot datatypes typeScope env parent definitions
+  return (scope, results)
+
+buildRecursiveGroupTracking scopeRoot datatypes typeScope env parent definitions = do
   pending <- planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions
   flushGeneration
-  finishRecursiveGroupsUsing G.materializeSolvedExportBatch env parent [pending]
+  (scope, results, exportEntries) <- finishRecursiveGroupsWithExports G.materializeSolvedExportBatch env parent [pending]
+  return (withFrozenSources exportEntries scopeRoot, scope, results)
 
 data PendingRecursive = PendingRecursive Int [(TermRef, XName, Int, Int)] [(Typed, Edge)]
 
-planRecursiveGroup root = planRecursiveGroupIn (WantedRoot root root False M.empty)
+planRecursiveGroup root = planRecursiveGroupIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions =
   do
@@ -2048,10 +2909,11 @@ planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions =
               _ -> RecursiveMono name shared export
           )
         scope = bindTerms env (zipWith assumption declarations definitions)
+        planRoot = withHiddenFrozens (map (\(n, _, _, _) -> n) declarations) scopeRoot
     bodies <-
       mapM
         ( \((declaration, _, shared, _), (_, _, rhs)) -> do
-            let rhsRoot = case declaration of DeclRef _ _ -> scopeRoot; _ -> withLocalRoot group scopeRoot
+            let rhsRoot = case declaration of DeclRef _ _ -> planRoot; _ -> withLocalRoot group planRoot
                 buildBody = buildUnderIn rhsRoot datatypes typeScope group scope
                 ordinary = buildBody rhs
             value <- case declaration of
@@ -2081,7 +2943,7 @@ planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions =
                                                     generalize
                                                       (Just group)
                                                       ( \gen root ->
-                                                          buildDictionaryPrefixIn common scopeRoot datatypes typeScope scope gen root names body
+                                                          buildDictionaryPrefixIn common planRoot datatypes typeScope scope gen root names body
                                                       )
                                                   _ -> buildBody compact
                                               )
@@ -2099,6 +2961,10 @@ planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions =
 finishRecursiveGroups = finishRecursiveGroupsUsing G.materializeCheckedExportBatch
 
 finishRecursiveGroupsUsing materialize env parent pending = do
+  (exportedScope, results, _) <- finishRecursiveGroupsWithExports materialize env parent pending
+  return (exportedScope, results)
+
+finishRecursiveGroupsWithExports materialize env parent pending = do
   graph <- getGraph
   let items (PendingRecursive group declarations bodies) =
         map
@@ -2108,10 +2974,12 @@ finishRecursiveGroupsUsing materialize env parent pending = do
       request (group, (_, _, shared, export), _) = (group, shared, export)
       freeze (group, (n, name, _, export), (value, proof)) (_, copies) =
         (n, RecursiveDefinition name export value proof (Just (RecursiveClosure group copies)))
-      exportedScope = bindTerms env (map (\(_, (n, name, _, export), _) -> (n, Poly name export)) members)
+      exportEntries = map (\(_, (n, name, _, export), _) -> (n, (name, export))) members
+      exportIds = map (\(_, (_, export)) -> export) exportEntries
+      exportedScope = bindTerms env (map (\(n, (name, export)) -> (n, Poly name export)) exportEntries)
   (completed, next) <- liftResult (materialize parent (map request members) graph)
-  setGraphWithExports (map (\(_, (_, _, _, export), _) -> export) members) next
-  return (exportedScope, zipWith freeze members completed)
+  setGraphWithExports exportIds next
+  return (exportedScope, zipWith freeze members completed, exportEntries)
 
 declareRecursive ::
   DataEnv ->
@@ -2253,14 +3121,20 @@ buildPreparedBranch datatypes typeScope env gen root prepared =
     gen
     (\scopeRoot -> buildPreparedBranchUnder scopeRoot datatypes typeScope env gen root prepared)
 
-buildPreparedBranchUnder root = buildPreparedBranchUnderIn (WantedRoot root root False M.empty)
+buildPreparedBranchUnder root = buildPreparedBranchUnderIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildPreparedBranchUnderIn scopeRoot datatypes typeScope env gen root prepared =
   case prepared of
     PreparedBranch pattern bindings body _ -> do
+      let branchRoot = case wantedRootFrozen scopeRoot of
+            FrozenSources Nothing _ Nothing -> scopeRoot
+            _ ->
+              withHiddenFrozens
+                (map (\(ref, _) -> case ref of Left name -> LexicalRef name; Right binder -> LocalRef binder) bindings)
+                scopeRoot
       body' <-
         buildUnderIn
-          scopeRoot
+          branchRoot
           datatypes
           typeScope
           gen
@@ -2679,10 +3553,12 @@ eraseSourceWith evidence typed =
         FBindDictionaries args body _ ->
           foldr (\(n, _) acc -> IR.CLam n IR.RepPtr acc) (eraseSourceWith evidence body) args
         FApply a b _ _ -> IR.mkErasedApp (eraseSourceWith evidence a) (eraseSourceWith evidence b)
-        FApplyVariable f _ argument _ -> IR.mkErasedApp (IR.CVar f) (eraseSourceWith evidence argument)
+        FApplySpine head arguments ->
+          let fn = case head of
+                SpineVariable f _ -> IR.CVar f
+                SpineConstructor c _ -> IR.CCon c
+           in foldlStrict (\acc (argument, _) -> IR.mkErasedApp acc (eraseSourceWith evidence argument)) fn arguments
         FApplyDictionaries f _ arguments -> IR.mkApp (IR.CVar f) (map IR.CVar arguments)
-        FApplyGroundDictionaries f _ arguments ->
-          IR.mkApp (IR.CVar f) (map (\(argument, _) -> eraseSourceWith evidence argument) arguments)
         FApplyPrimitive primitive _ arguments ->
           foldl
             ( \function operand ->

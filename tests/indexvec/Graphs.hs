@@ -43,10 +43,12 @@ import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Parsec as Parsec
 import qualified Bootstrap.Resolved as R
 import qualified Bootstrap.SourceEquality as Equality
+import qualified Bootstrap.Standalone as Standalone
 import qualified Bootstrap.SourceInference as Source
 import qualified Bootstrap.Surface as Surface
 import qualified Bootstrap.QueryGraph as Q
 import qualified Bootstrap.InferenceUnit as Inference
+import qualified Bootstrap.ImportParameters as Parameters
 import qualified Bootstrap.ImportedRoot as ImportedRoot
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Separate as Separate
@@ -586,7 +588,7 @@ variableApplicationChecks = do
       route generate body = case generate (T.SProgram [] body) of
         T.Right constraints -> case C.form (C.skeleton constraints) of
           T.FBinding _ _ use _ -> case C.form use of
-            T.FApplyVariable _ _ _ _ -> pure True
+            T.FApplySpine (T.SpineVariable _ _) [_] -> pure True
             T.FApply _ _ _ _ -> pure False
             _ -> fail "unexpected variable application form"
           _ -> fail "missing application binding"
@@ -1120,7 +1122,7 @@ candidateSkeletonChecks = do
           T.PrimitiveUse argument _ -> wanted active argument
           T.ClosedPrimitiveForm nested -> walk active nested) arguments
         T.FPrimitiveStringConversion _ _ _ argument _ _ -> wanted active argument
-        T.FApplyVariable _ _ argument _ -> wanted active argument
+        T.FApplySpine _ arguments -> concatMap (wanted active . fst) arguments
         _ -> []
       file = C.SharedEnvironments T.emptyScopeOwnerTable
       rep = replicate 64 request
@@ -5339,6 +5341,7 @@ main = do
   intSetStrictInsertChecks
   sourceContractAndReserveChecks
   denseLoadValidationTreeStrictnessChecks
+  applySpineChecks
   identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
@@ -6198,3 +6201,1180 @@ bitstreamMutablePlannerChecks = do
     check ("4MiB boundary maxBytes=" ++ show (targetTotal - 1) ++ " fails")
       (Left "binary file byte limit exceeded")
       (case tightRes of T.Left why -> Left (H.unpack why); T.Right _ -> Right ())
+
+spineEqRep r1 r2 = case (r1, r2) of
+  (IR.RepPtr, IR.RepPtr) -> True
+  (IR.RepInt, IR.RepInt) -> True
+  (IR.RepDouble, IR.RepDouble) -> True
+  (IR.RepBool, IR.RepBool) -> True
+  _ -> False
+
+spineAlphaEqIR :: Map.Map H.Int H.Int -> Map.Map H.Int H.Int -> IR.CoreExpr -> IR.CoreExpr -> Bool
+spineAlphaEqIR l2r r2l a b = case (a, b) of
+  (IR.CVar (T.XName i s1), IR.CVar (T.XName j s2)) ->
+    case (Map.lookup i l2r, Map.lookup j r2l) of
+      (Just j', Just i') -> j' == j && i' == i
+      (Nothing, Nothing) -> i == j && H.unpack s1 == H.unpack s2
+      _ -> False
+  (IR.CCon c1, IR.CCon c2) -> H.unpack c1 == H.unpack c2
+  (IR.CPrim p1, IR.CPrim p2) -> H.unpack (Primitives.primitiveName p1) == H.unpack (Primitives.primitiveName p2)
+  (IR.CInt n1, IR.CInt n2) -> n1 == n2
+  (IR.CDouble d1, IR.CDouble d2) -> d1 == d2
+  (IR.CBool b1, IR.CBool b2) -> b1 == b2
+  (IR.CString s1, IR.CString s2) -> H.unpack s1 == H.unpack s2
+  (IR.CApp f1 x1, IR.CApp f2 x2) -> spineAlphaEqIR l2r r2l f1 f2 && spineAlphaEqIR l2r r2l x1 x2
+  (IR.CLam (T.XName i _) rep1 e1, IR.CLam (T.XName j _) rep2 e2) ->
+    spineEqRep rep1 rep2 && spineAlphaEqIR (Map.insert i j l2r) (Map.insert j i r2l) e1 e2
+  (IR.CLet (T.XName i _) rep1 rhs1 e1, IR.CLet (T.XName j _) rep2 rhs2 e2) ->
+    spineEqRep rep1 rep2 && spineAlphaEqIR l2r r2l rhs1 rhs2 && spineAlphaEqIR (Map.insert i j l2r) (Map.insert j i r2l) e1 e2
+  (IR.CLetRec bs1 e1, IR.CLetRec bs2 e2) ->
+    length bs1 == length bs2
+      && let l2r' = Std.foldlStrict (\m ((T.XName i _, _, _), (T.XName j _, _, _)) -> Map.insert i j m) l2r (zip bs1 bs2)
+             r2l' = Std.foldlStrict (\m ((T.XName i _, _, _), (T.XName j _, _, _)) -> Map.insert j i m) r2l (zip bs1 bs2)
+          in all (\((_, rep1, r1), (_, rep2, r2)) -> spineEqRep rep1 rep2 && spineAlphaEqIR l2r' r2l' r1 r2) (zip bs1 bs2)
+               && spineAlphaEqIR l2r' r2l' e1 e2
+  (IR.CCase s1 mb1 rep1 alts1, IR.CCase s2 mb2 rep2 alts2) ->
+    spineEqRep rep1 rep2 && spineAlphaEqIR l2r r2l s1 s2 && length alts1 == length alts2
+      && let bindMb = case (mb1, mb2) of
+               (T.Nothing, T.Nothing) -> Just (l2r, r2l)
+               (T.Just (T.XName i _), T.Just (T.XName j _)) -> Just (Map.insert i j l2r, Map.insert j i r2l)
+               _ -> Nothing
+          in case bindMb of
+               Just (l2r', r2l') -> all (uncurry (spineAlphaEqAlt l2r' r2l')) (zip alts1 alts2)
+               Nothing -> False
+  (IR.CHole i, IR.CHole j) -> i == j
+  _ -> False
+
+spineAlphaEqAlt :: Map.Map H.Int H.Int -> Map.Map H.Int H.Int -> IR.CoreAlt -> IR.CoreAlt -> Bool
+spineAlphaEqAlt l2r r2l (IR.CoreAlt p1 e1) (IR.CoreAlt p2 e2) = case (p1, p2) of
+  (T.XConstructorPattern c1 bs1, T.XConstructorPattern c2 bs2) ->
+    H.unpack c1 == H.unpack c2 && length bs1 == length bs2
+      && let bindOpt (m1, m2) (mb1, mb2) = case (mb1, mb2) of
+               (T.Nothing, T.Nothing) -> Just (m1, m2)
+               (T.Just (T.XName i _), T.Just (T.XName j _)) -> Just (Map.insert i j m1, Map.insert j i m2)
+               _ -> Nothing
+          in case Std.foldlStrict (\acc pair -> acc >>= \st -> bindOpt st pair) (Just (l2r, r2l)) (zip bs1 bs2) of
+               Just (l2r', r2l') -> spineAlphaEqIR l2r' r2l' e1 e2
+               Nothing -> False
+  (T.XDefaultPattern T.Nothing, T.XDefaultPattern T.Nothing) -> spineAlphaEqIR l2r r2l e1 e2
+  (T.XDefaultPattern (T.Just (T.XName i _)), T.XDefaultPattern (T.Just (T.XName j _))) ->
+    spineAlphaEqIR (Map.insert i j l2r) (Map.insert j i r2l) e1 e2
+  _ -> False
+
+spineCollectSpines :: T.Typed -> [(T.SpineHead, Int)]
+spineCollectSpines (T.Typed _ form) = go form
+  where
+    go f = case f of
+      T.FWithGivens _ inner -> go inner
+      T.FLambda _ _ b _ -> spineCollectSpines b
+      T.FBindDictionaries _ b _ -> spineCollectSpines b
+      T.FApply a b _ _ -> spineCollectSpines a ++ spineCollectSpines b
+      T.FApplySpine hd args -> (hd, length args) : concatMap (spineCollectSpines . fst) args
+      T.FApplyPrimitive _ _ ops -> concatMap (\op -> case op of T.PrimitiveUse t _ -> spineCollectSpines t; T.ClosedPrimitiveForm c -> go c) ops
+      T.FPrimitiveStringConversion _ _ _ d _ _ -> spineCollectSpines d
+      T.FIntStringCalls _ w v _ _ arms fb _ -> spineCollectSpines w ++ spineCollectSpines v ++ concatMap (\(T.StringCallArm _ _ t _ _) -> spineCollectSpines t) arms ++ spineCollectSpines fb
+      T.FBinding _ a b _ -> spineCollectSpines a ++ spineCollectSpines b
+      T.FMatch s _ bs -> spineCollectSpines s ++ concatMap (\(T.Branch _ b _) -> spineCollectSpines b) bs
+      T.FRecursive defs b _ -> concatMap (\(T.RecursiveDefinition _ _ rhs _ _) -> spineCollectSpines rhs) defs ++ spineCollectSpines b
+      T.FChecked _ b _ -> spineCollectSpines b
+      _ -> []
+
+spineIsVar :: (T.SpineHead, Int) -> Bool
+spineIsVar (T.SpineVariable _ _, _) = True
+spineIsVar _ = False
+
+spineIsCtor :: String -> (T.SpineHead, Int) -> Bool
+spineIsCtor nm (T.SpineConstructor c _, _) = H.unpack c == nm
+spineIsCtor _ _ = False
+
+-- O(1)-stack strict traversal to force an entire erased CoreExpr under 8 MiB stack.
+spineCountCoreNodes :: IR.CoreExpr -> Int
+spineCountCoreNodes root = go 0 [root]
+  where
+    go acc [] = acc
+    go acc (e : rest) =
+      let acc1 = acc + 1
+       in seq acc1 $ case e of
+            IR.CApp f x -> go acc1 (f : x : rest)
+            IR.CLam _ _ body -> go acc1 (body : rest)
+            IR.CLet _ _ rhs body -> go acc1 (rhs : body : rest)
+            IR.CLetRec bs body -> go acc1 (map (\(_, _, rhs) -> rhs) bs ++ (body : rest))
+            IR.CCase s _ _ alts -> go acc1 (s : map (\(IR.CoreAlt _ body) -> body) alts ++ rest)
+            _ -> go acc1 rest
+
+spineSolveAndElaborate :: String -> C.FlushCache -> C.Generation -> T.Typed -> IO (T.XType, IR.CoreExpr, Int)
+spineSolveAndElaborate label cache (C.Generation g eqs steps) typed = do
+  let cs = T.Constraints g typed (reverse eqs) (reverse steps)
+  s <- case C.solveFileConstraintsWithCacheUsing False cache cs of
+    T.Left e -> fail (label ++ ": solve failed: " ++ H.unpack e)
+    T.Right v -> pure v
+  n <- case Solver.finishNormalized s of
+    T.Left e -> fail (label ++ ": finishNormalized failed: " ++ H.unpack e)
+    T.Right v -> pure v
+  let ctx = Elaborate.prepareValidatedSolvedTypes n
+  term <- case Elaborate.elaboratePreparedIn ctx n IntMap.empty typed of
+    T.Left e -> fail (label ++ ": elaborate failed: " ++ H.unpack e)
+    T.Right v -> pure v
+  let ty = Elaborate.schemeTypeIn ctx (C.generalization typed)
+      erased = X.erase term
+  cnt <- evaluate (spineCountCoreNodes erased)
+  pure (ty, erased, cnt)
+
+applySpineChecks :: IO ()
+applySpineChecks = do
+  let node tag parent flag = T.Node tag parent flag
+      genNode r parent = node (T.GGen r) parent T.Flexible
+      sharedMemo = C.SharedEnvironments T.emptyScopeOwnerTable
+      batchedMemo = C.BatchedEnvironments T.emptyScopeOwnerTable
+      -- Helper: parse class-free program and run BOTH file (generateAndSolveFileProgramPretty)
+      -- and reference SeparateEnvironments (finishCompilation), verifying alphaEq types and
+      -- capture-safe alpha-equivalent erased CoreExpr.
+      parseProg src = case Parser.parseProgram "spine-test.emlf" (H.literal src) of
+        T.Left err -> fail ("parse failed: " ++ H.unpack err ++ "\nsource:\n" ++ src)
+        T.Right raw -> case Standalone.normalizeDemanded T.ImplicitPrelude raw of
+          T.Left err -> fail ("normalizeDemanded failed: " ++ H.unpack err ++ "\nsource:\n" ++ src)
+          T.Right norm ->
+            let (imports, prog) = case norm of
+                  T.Nothing -> (S.empty, raw)
+                  T.Just (imps, p, _) -> (imps, p)
+             in case Classes.canonicalSourceProgram imports prog of
+                  T.Left err -> fail ("canonicalSourceProgram failed: " ++ H.unpack err ++ "\nsource:\n" ++ src)
+                  T.Right canon -> case Classes.lowerClassesWithImports imports canon of
+                    T.Left err -> fail ("lowerClasses failed: " ++ H.unpack err ++ "\nsource:\n" ++ src)
+                    T.Right lowered -> pure lowered
+      generateAndSolveSeparateRaw program = case C.generateProgram program of
+        T.Left e -> T.Left e
+        T.Right cs -> case C.solvePrepared cs of
+          T.Left e -> T.Left e
+          T.Right s -> T.Right (cs, s)
+      generateAndSolveBatched pretty program = case C.generateUncheckedProgramWithCacheUsing pretty batchedMemo program of
+        T.Left e -> T.Left e
+        T.Right (cs, cache) -> case C.solveFileConstraintsWithCacheUsing pretty cache cs of
+          T.Left e -> T.Left e
+          T.Right s -> T.Right (cs, s)
+      compareFileAndRef label src = do
+        (prog, names) <- parseProg src
+        let refRes = CompilerCore.finishCompilation (prog, names)
+            fileRes = CompilerCore.finishFileCompilation (prog, names)
+            batchedRes = CompilerCore.finishCompilationUsing (generateAndSolveBatched True) (prog, names)
+            rawRefRes = CompilerCore.finishCompilationUsing generateAndSolveSeparateRaw (prog, names)
+            rawSharedRes = CompilerCore.finishCompilationUsing (C.generateAndSolveFileProgramUsing False) (prog, names)
+            rawBatchedRes = CompilerCore.finishCompilationUsing (generateAndSolveBatched False) (prog, names)
+        case (refRes, fileRes, batchedRes, rawRefRes, rawSharedRes, rawBatchedRes) of
+          (T.Right r, T.Right f, T.Right b, T.Right rr, T.Right rf, T.Right rb) -> do
+            check (label ++ ": pretty shared file alphaEq ref") True (XT.alphaEq (CompilerCore.inferredType r) (CompilerCore.inferredType f))
+            check (label ++ ": pretty batched alphaEq ref") True (XT.alphaEq (CompilerCore.inferredType r) (CompilerCore.inferredType b))
+            check (label ++ ": raw ref alphaEq pretty ref") True (XT.alphaEq (CompilerCore.inferredType r) (CompilerCore.inferredType rr))
+            check (label ++ ": raw shared alphaEq raw ref") True (XT.alphaEq (CompilerCore.inferredType rr) (CompilerCore.inferredType rf))
+            check (label ++ ": raw batched alphaEq raw ref") True (XT.alphaEq (CompilerCore.inferredType rr) (CompilerCore.inferredType rb))
+            check (label ++ ": capture-safe alpha-bijection erased IR (batched vs ref)") True
+              (spineAlphaEqIR Map.empty Map.empty (X.erase (CompilerCore.compiledTerm r)) (X.erase (CompilerCore.compiledTerm b)))
+            pure (Right (r, b))
+          (T.Left re, T.Left fe, T.Left be, T.Left rre, T.Left rfe, T.Left rbe) -> do
+            let ph = H.unpack . CompilerCore.prettyPhase . CompilerCore.phase
+                diag = H.unpack . CompilerCore.diagnostic
+            check (label ++ ": shared error phase matches ref") (ph re) (ph fe)
+            check (label ++ ": batched error phase matches ref") (ph re) (ph be)
+            check (label ++ ": pretty shared error text matches ref") (diag re) (diag fe)
+            check (label ++ ": pretty batched error text matches ref") (diag re) (diag be)
+            check (label ++ ": raw shared error phase matches raw ref") (ph rre) (ph rfe)
+            check (label ++ ": raw shared error text matches raw ref") (diag rre) (diag rfe)
+            check (label ++ ": raw batched error phase matches raw ref") (ph rre) (ph rbe)
+            check (label ++ ": raw batched error text matches raw ref") (diag rre) (diag rbe)
+            pure (Left (ph be, diag be))
+          _ -> fail (label ++ ": ref/shared/batched/raw divergence")
+      collectSpines = spineCollectSpines
+      isVarSpine = spineIsVar
+      isCtorSpine = spineIsCtor
+
+  -- === 1. P0-2 Source Stability Counterexamples (ALL 5 variants) ===
+  let p02Graph57 = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node T.GBot (T.Just 0) T.Flexible)
+        , (2, genNode 3 (T.Just 0))
+        , (3, node (T.GArr 4 5) (T.Just 2) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (5, node (T.GArr 6 9) (T.Just 2) T.Flexible)
+        , (6, node T.GBot (T.Just 5) T.Flexible)
+        , (9, node (T.GCon "Int" []) (T.Just 5) T.Rigid)
+        , (7, node (T.GArr 8 10) (T.Just 2) T.Rigid)
+        , (8, node T.GBot (T.Just 7) T.Flexible)
+        , (10, node (T.GCon "Int" []) (T.Just 7) T.Rigid)
+        ]) IntMap.empty 11
+      p02SameRet = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node T.GBot (T.Just 0) T.Flexible)
+        , (2, genNode 3 (T.Just 0))
+        , (3, node (T.GArr 4 5) (T.Just 2) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (5, node (T.GArr 6 6) (T.Just 2) T.Flexible)
+        , (6, node T.GBot (T.Just 5) T.Flexible)
+        , (7, node (T.GArr 8 8) (T.Just 2) T.Rigid)
+        , (8, node T.GBot (T.Just 7) T.Flexible)
+        ]) IntMap.empty 9
+      p02EarlierInst = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node T.GBot (T.Just 0) T.Flexible)
+        , (2, genNode 3 (T.Just 0))
+        , (3, node (T.GArr 4 5) (T.Just 2) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (5, node (T.GArr 6 9) (T.Just 2) T.Flexible)
+        , (6, node T.GBot (T.Just 5) T.Flexible)
+        , (9, node (T.GCon "Int" []) (T.Just 5) T.Rigid)
+        , (7, genNode 8 (T.Just 0))
+        , (8, node (T.GArr 10 11) (T.Just 7) T.Rigid)
+        , (10, node T.GBot (T.Just 8) T.Flexible)
+        , (11, node (T.GCon "Int" []) (T.Just 8) T.Rigid)
+        ]) IntMap.empty 12
+      fEnv = C.BindingEnv (M.fromList H.v_compareString [("f", T.Poly (T.XName 100 "f") 2)]) M.empty
+      appF12 = T.CApp (T.CApp (T.CVar "f") (T.CInt 1)) (T.CInt 2)
+      appFTrue2 = T.CApp (T.CApp (T.CVar "f") (T.CBool True)) (T.CInt 2)
+      solveManual memo initState term = case C.runWithCandidates memo (C.buildIn Data.emptyDataEnv M.empty (T.Just 0) fEnv term) initState of
+        T.Left e -> Left ("gen:" ++ H.unpack e)
+        T.Right (typed, C.Generation g eqs steps, _) ->
+          let outerIsBinary = case C.form typed of T.FApply _ _ _ _ -> True; _ -> False
+           in case Solver.solveGenerated g (reverse eqs) (reverse steps) of
+                T.Left e -> Left ("solve:" ++ H.unpack e)
+                T.Right s -> case Solver.finishNormalized s of
+                  T.Left e -> Left ("finish:" ++ H.unpack e)
+                  T.Right _ -> Right outerIsBinary
+  -- (a) Original 5~7 initial equality
+  check "P0-2a: manual 5~7 keeps binary outer FApply and solves" (Right True)
+    (solveManual sharedMemo (C.Generation p02Graph57 [(5, 7)] []) appF12)
+  check "P0-2a: batched manual 5~7 keeps binary outer FApply and solves" (Right True)
+    (solveManual batchedMemo (C.Generation p02Graph57 [(5, 7)] []) appF12)
+  -- (b) First arg True -> must report Bool/Int mismatch, NOT protected raise
+  case (solveManual C.SeparateEnvironments (C.Generation p02Graph57 [(5, 7)] []) appFTrue2,
+        solveManual sharedMemo (C.Generation p02Graph57 [(5, 7)] []) appFTrue2) of
+    (Left eRef, Left eFile) -> do
+      check "P0-2b: first arg True matches Separate error" eRef eFile
+      check "P0-2b: does not fail with protected raise" False ("protected" `isInfixOf` eFile)
+    other -> fail ("P0-2b unexpected: " ++ show other)
+  -- (c) Same-return variant 5=Arr 6 6, 7=Arr 8 8
+  check "P0-2c: same-return 5~7 keeps binary outer FApply and solves" (Right True)
+    (solveManual sharedMemo (C.Generation p02SameRet [(5, 7)] []) appF12)
+  -- (d) Earlier Instantiate constraining 5 before use
+  check "P0-2d: earlier Instantiate constraining source solves cleanly" (Right True)
+    (solveManual sharedMemo (C.Generation p02EarlierInst [] [T.Instantiate (T.Edge 7 5)]) appF12)
+  -- (e) R2 post-append equality 5 7 under startGeneration (both sharedMemo and batchedMemo) + appFTrue2 first error
+  let runPostAppend memo term = case C.startGeneration memo (do
+        C.setGraph p02Graph57
+        t <- C.buildIn Data.emptyDataEnv M.empty (T.Just 0) fEnv term
+        C.equality 5 7
+        pure t) of
+        T.Left e -> Left ("gen:" ++ H.unpack e)
+        T.Right (typed, C.Generation g eqs steps) ->
+          let outerIsBinary = case C.form typed of T.FApply _ _ _ _ -> True; _ -> False
+              solveFn = case memo of C.SeparateEnvironments -> Solver.solveGenerated; _ -> Solver.solveFileGraph
+           in case solveFn g (reverse eqs) (reverse steps) of
+                T.Left e -> Left ("solve:" ++ H.unpack e)
+                T.Right s -> case Solver.finishNormalized s of
+                  T.Left e -> Left ("finish:" ++ H.unpack e)
+                  T.Right _ -> Right outerIsBinary
+  check "P0-2e: startGeneration shared + buildIn + post-append equality 5 7 stays binary and solves" (Right True)
+    (runPostAppend sharedMemo appF12)
+  check "P0-2e: startGeneration batched + buildIn + post-append equality 5 7 stays binary and solves" (Right True)
+    (runPostAppend batchedMemo appF12)
+  case (runPostAppend C.SeparateEnvironments appFTrue2, runPostAppend batchedMemo appFTrue2) of
+    (Left eRef, Left eBatched) -> do
+      check "P0-2e: startGeneration batched post-append appFTrue2 matches Separate error" eRef eBatched
+      check "P0-2e: startGeneration batched post-append appFTrue2 avoids protected raise" False ("protected" `isInfixOf` eBatched)
+    other -> fail ("P0-2e batched appFTrue2 unexpected: " ++ show other)
+
+  -- === 2. P1-1 Three-state ownedIn, per-slot in-degree, cycle safety, budget 256 ===
+  -- (a) True Rank-2 Rigid return: Int -> (forall b. b -> b)
+  let rank2Graph = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node (T.GCon "Int" []) (T.Just 1) T.Rigid)
+        , (3, node (T.GArr 4 4) (T.Just 1) T.Rigid)
+        , (4, node T.GBot (T.Just 3) T.Flexible)
+        ]) IntMap.empty 5
+  check "P1-1: rank-2 Rigid return admitted for k=1" True (C.flatArrowSpine rank2Graph 0 1)
+  check "P1-1: rank-2 Rigid return rejected for k=2" False (C.flatArrowSpine rank2Graph 0 2)
+  -- (b) Double-slot GArr r r (same parent pointing twice to intermediate r1)
+  let dblSlotGraph = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node (T.GArr 3 3) (T.Just 1) T.Rigid)
+        , (3, node (T.GArr 4 5) (T.Just 1) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (5, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        ]) IntMap.empty 6
+  check "P1-1: GArr r r double-slot rejected for k=2" False (C.flatArrowSpine dblSlotGraph 0 2)
+  -- (c) Two distinct links resolving to same intermediate representative r1
+  let aliasedTailGraph = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 6 3) (T.Just 0) T.Flexible)
+        , (3, node (T.GArr 4 5) (T.Just 1) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (5, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        ]) (IntMap.fromList [(6, 3)]) 7
+  check "P1-1: aliased link to intermediate arrow rejected" False (C.flatArrowSpine aliasedTailGraph 0 2)
+  -- (d) Cyclic links, missing nodes, structural Gen, binder cycle -> Unknown -> False (no loop/panic!)
+  let cycLinks = Graph.mkGraph (IntMap.fromList [(0, genNode 1 T.Nothing), (1, node (T.GArr 2 3) (T.Just 0) T.Flexible), (2, node T.GBot (T.Just 1) T.Flexible), (3, node (T.GArr 4 5) (T.Just 1) T.Flexible)])
+        (IntMap.fromList [(4, 5), (5, 4)]) 6
+      binderCyc = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node T.GBot (T.Just 4) T.Flexible)
+        , (4, node T.GBot (T.Just 2) T.Flexible)
+        , (3, node (T.GArr 5 5) (T.Just 1) T.Flexible)
+        , (5, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        ]) IntMap.empty 6
+      genChild = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 6 3) (T.Just 0) T.Flexible)
+        , (3, node (T.GArr 4 5) (T.Just 1) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (5, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (6, genNode 5 (T.Just 0))
+        ]) IntMap.empty 7
+  check "P1-1: cyclic links fail closed" False (C.flatArrowSpine cycLinks 0 2)
+  check "P1-1: binder cycle Unknown fails closed" False (C.flatArrowSpine binderCyc 0 2)
+  check "P1-1: structural Gen child Unknown fails closed" False (C.flatArrowSpine genChild 0 2)
+  -- (d2) P1-2 Structural cycles vs legitimate DAG sharing in flatArrowSpine
+  let k1TailSelfLoop = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 1) (T.Just 0) T.Flexible)
+        , (2, node (T.GCon "Int" []) (T.Just 1) T.Rigid)
+        ]) IntMap.empty 3
+      k1DomSelfLoop = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 1 2) (T.Just 0) T.Flexible)
+        , (2, node (T.GCon "Int" []) (T.Just 1) T.Rigid)
+        ]) IntMap.empty 3
+      k2BackEdge131 = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node (T.GCon "Int" []) (T.Just 1) T.Rigid)
+        , (3, node (T.GArr 4 1) (T.Just 0) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        ]) IntMap.empty 5
+      k2HiddenOwnedCycle = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node (T.GCon "Box" [5]) (T.Just 1) T.Rigid)
+        , (5, node (T.GCon "Box" [2]) (T.Just 1) T.Rigid)
+        , (3, node (T.GArr 4 6) (T.Just 0) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        , (6, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        ]) IntMap.empty 7
+      k2DagSharing = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node T.GBot (T.Just 0) T.Flexible)
+        , (3, node (T.GArr 2 4) (T.Just 0) T.Flexible)
+        , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+        ]) IntMap.empty 5
+      k2FlexBoundedPolyRet = Graph.mkGraph (IntMap.fromList
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+        , (2, node (T.GCon "Int" []) (T.Just 1) T.Rigid)
+        , (3, node (T.GArr 4 4) (T.Just 1) T.Flexible)
+        , (4, node T.GBot (T.Just 3) T.Flexible)
+        ]) IntMap.empty 5
+  check "P1-2: k=1 tail self-loop rejected" False (C.flatArrowSpine k1TailSelfLoop 0 1)
+  check "P1-2: k=1 domain self-loop rejected" False (C.flatArrowSpine k1DomSelfLoop 0 1)
+  check "P1-2: k=2 back-edge 1->3->1 rejected" False (C.flatArrowSpine k2BackEdge131 0 2)
+  check "P1-2: k=2 hidden owned non-spine cycle rejected" False (C.flatArrowSpine k2HiddenOwnedCycle 0 2)
+  check "P1-2: k=2 flexible bounded polymorphic return (b >= forall a. a -> a) rejected" False (C.flatArrowSpine k2FlexBoundedPolyRet 0 2)
+  check "P1-2: k=2 legitimate DAG sharing (forall a. a -> a -> Int) admitted" True (C.flatArrowSpine k2DagSharing 0 2)
+  -- (e) External frontier chain (>300 nodes under outer Gen) truncates at KnownExternal!
+  let extChainNodes =
+        [ (0, genNode 1 T.Nothing)
+        , (1, node (T.GCon "Outer" []) (T.Just 0) T.Rigid)
+        , (2, genNode 3 (T.Just 0))
+        , (3, node (T.GArr 10 4) (T.Just 2) T.Flexible)
+        , (4, node (T.GArr 5 6) (T.Just 2) T.Rigid)
+        , (5, node (T.GCon "Int" []) (T.Just 4) T.Rigid)
+        , (6, node (T.GCon "Int" []) (T.Just 4) T.Rigid)
+        ] ++ [(i, node (T.GArr (i + 1) (i + 1)) (T.Just (if i == 10 then 0 else i - 1)) T.Rigid) | i <- [10..320]]
+          ++ [(321, node (T.GCon "Int" []) (T.Just 320) T.Rigid)]
+      extChainGraph = Graph.mkGraph (IntMap.fromList extChainNodes) IntMap.empty 322
+  check "P1-1: KnownExternal frontier truncates >300-node external chain" True (C.flatArrowSpine extChainGraph 2 2)
+  -- (f) 64-arg Int -> ... -> Int (128 structural slots <= 256) passes; wide >256-slot node fails cleanly
+  let mkIntSpine n =
+        let arrId i = 1 + 2 * i
+            domId i = 2 + 2 * i
+            retId = 1 + 2 * n
+            rows = (0, genNode (arrId 0) T.Nothing)
+              : (retId, node (T.GCon "Int" []) (T.Just (arrId (n - 1))) T.Rigid)
+              : concat [[ (arrId i, node (T.GArr (domId i) (if i == n - 1 then retId else arrId (i + 1))) (T.Just (if i == 0 then 0 else arrId (i - 1))) (if i == 0 then T.Flexible else T.Rigid))
+                        , (domId i, node (T.GCon "Int" []) (T.Just (arrId i)) T.Rigid)
+                        ] | i <- [0..n - 1]]
+         in Graph.mkGraph (IntMap.fromList rows) IntMap.empty (retId + 1)
+      wideGraph = Graph.mkGraph (IntMap.fromList
+        ([ (0, genNode 1 T.Nothing)
+         , (1, node (T.GArr 2 3) (T.Just 0) T.Flexible)
+         , (2, node (T.GCon "Wide" [10..270]) (T.Just 1) T.Rigid)
+         , (3, node (T.GArr 4 5) (T.Just 1) T.Rigid)
+         , (4, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+         , (5, node (T.GCon "Int" []) (T.Just 3) T.Rigid)
+         ] ++ [(i, node (T.GCon "Int" []) (T.Just 2) T.Rigid) | i <- [10..270]])) IntMap.empty 271
+  check "P1-1: 64-arg Int spine (128 slots <= 256) admitted" True (C.flatArrowSpine (mkIntSpine 64) 0 64)
+  check "P1-1: 65-arg spine rejected by k<=64 cap" False (C.flatArrowSpine (mkIntSpine 65) 0 65)
+  check "P1-1: wide >256-slot node rejected by slot budget" False (C.flatArrowSpine wideGraph 0 2)
+
+  -- === 3. P1-2 Zero Premature-Bottom Pre-Scan & All 26 Core Constructors ===
+  let T.Right kDs = Data.validateDeclarations
+        [ T.DataDecl "F" [] [T.ConstructorDecl "K" [T.Applied "Int" []]]
+        , T.DataDecl "Pair2" [] [T.ConstructorDecl "P2" [T.Applied "Int" [], T.Applied "Int" []]]
+        , T.DataDecl "Trip3" [] [T.ConstructorDecl "T3" [T.Applied "Int" [], T.Applied "Int" [], T.Applied "Int" []]]
+        , T.DataDecl "Two" [] [T.ConstructorDecl "A1" [T.Applied "Int" [], T.Applied "Int" []], T.ConstructorDecl "B1" [T.Applied "Int" [], T.Applied "Int" []]]
+        ]
+      runStartCore memo term = do
+        res <- try (evaluate (case C.startGeneration memo (C.build kDs M.empty T.Nothing M.empty term) of
+          T.Left e -> Left (H.unpack e)
+          T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+        case res of
+          Left err -> fail ("premature bottom forced: " ++ displayException err)
+          Right r -> pure r
+      expectGenErr label sub term =
+        forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+          r <- runStartCore memo term
+          case r of
+            Left msg | sub `isInfixOf` msg -> pure ()
+            other -> fail (label ++ " (" ++ mName ++ "): expected error containing " ++ show sub ++ ", got " ++ show other)
+  expectGenErr "P1-2: empty CCase does not force scrut" "case has no alternatives"
+    (T.CApp (T.CConstructor "K") (T.CCase (error "forced scrut") []))
+  expectGenErr "P1-2: wrong-arity CCase does not force scrut" "constructor pattern arity mismatch"
+    (T.CApp (T.CConstructor "K") (T.CCase (error "forced scrut") [(T.SConstructorPattern "K" [], T.CInt 1)]))
+  expectGenErr "P1-2: duplicate pattern binder in alt 2 does not force alt 1 body" "duplicate pattern variable"
+    (T.CApp (T.CConstructor "K") (T.CCase (T.CInt 1)
+      [ (T.SConstructorPattern "A1" [T.Just "a", T.Just "b"], error "forced body1")
+      , (T.SConstructorPattern "B1" [T.Just "x", T.Just "x"], T.CInt 2)
+      ]))
+  expectGenErr "P1-2: CGivenScope missing does not force body" "dictionary candidate is out of scope: missing"
+    (T.CApp (T.CConstructor "K") (T.CGivenScope ["missing"] (error "forced body")))
+  expectGenErr "P1-2: CBindDictionaries [] does not force body" "missing inferred dictionary binders"
+    (T.CApp (T.CConstructor "K") (T.CBindDictionaries [] (error "forced body")))
+  expectGenErr "P1-2: CWanted Missing does not force later arg" "unknown data type: Missing"
+    (T.CApp (T.CApp (T.CConstructor "P2") (T.CWanted "Missing" [])) (error "later"))
+  expectGenErr "P1-2: CWantedRefs invalid candidate does not force later arg" "dictionary candidate is out of scope"
+    (T.CApp (T.CApp (T.CConstructor "P2") (T.CWantedRefs "F" [(T.GivenEvidence, T.LexicalRef "nope")])) (error "later"))
+  expectGenErr "P1-2: CWantedScope lexical ref does not force later arg" "lexical binding in module evidence environment"
+    (T.CApp (T.CApp (T.CConstructor "P2") (T.CWantedScope "F" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) [(T.InstanceEvidence, T.LexicalRef "bad")]))) (error "later"))
+  expectGenErr "P1-2: invalid CDeclScope does not force later arg" "declaration scope requires a matching top-level binder"
+    (T.CApp (T.CApp (T.CConstructor "P2") (T.CDeclScope [] (T.CInt 1))) (error "later"))
+  expectGenErr "P1-2: CLam scope restores on exit before later arg" "unbound variable: x"
+    (T.CApp (T.CApp (T.CApp (T.CConstructor "T3") (T.CLam "x" (T.CVar "x"))) (T.CVar "x")) (error "later"))
+  expectGenErr "P1-2: CChecked does not force inner SExpr" "unbound variable: nope"
+    (T.CApp (T.CApp (T.CConstructor "P2") (T.CVar "nope")) (T.CChecked (T.SCon "Int" []) (error "forced sexpr")))
+  -- P1-1: preserve original Left validation order before touching lazy pattern fields / dict name
+  expectGenErr "P1-1: CCase missing ctor does not force lazy SConstructorPattern fields" "unknown data constructor: Missing"
+    (T.CApp (T.CConstructor "K") (T.CCase (T.CInt 0) [(T.SConstructorPattern "Missing" (error "fields"), T.CInt 1)]))
+  expectGenErr "P1-1: CCase missing ctor does not force lazy SLocalConstructorPattern fields" "unknown data constructor: Missing"
+    (T.CApp (T.CConstructor "K") (T.CCase (T.CInt 0) [(T.SLocalConstructorPattern "Missing" (error "fields"), T.CInt 1)]))
+  expectGenErr "P1-1: CCase duplicate ctor does not force lazy fields" "duplicate constructor alternative"
+    (T.CApp (T.CConstructor "K") (T.CCase (T.CInt 0) [(T.SConstructorPattern "K" (error "fields"), T.CInt 1), (T.SConstructorPattern "K" [], T.CInt 2)]))
+  expectGenErr "P1-1: CWantedScope lexical ref does not force lazy dict name" "lexical binding in module evidence environment"
+    (T.CApp (T.CConstructor "K") (T.CWantedScope (error "dict") (T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) [(T.InstanceEvidence, T.LexicalRef "bad")])))
+  -- R3 P1-1a: CWantedScope validates all ref forms before touching first DeclRef slot
+  expectGenErr "R3 P1-1a: CWantedScope checks all isDeclarationRef before first DeclRef slot" "lexical binding in module evidence environment"
+    (T.CApp (T.CConstructor "K")
+      (T.CDeclScope [V.fromInt 0]
+        (T.CLam "x"
+          (T.CWantedScope "F"
+            (T.CandidateEnvironment T.GlobalScope
+              [ (T.InstanceEvidence, T.DeclRef (error "slot") "x")
+              , (T.InstanceEvidence, T.LexicalRef "bad")
+              ])))))
+  -- R3 P1-1b: SLocalConstructorPattern validates all hints before touching any slot
+  expectGenErr "R3 P1-1b: SLocalConstructorPattern checks all hints before first slot" "duplicate pattern variable"
+    (T.CApp (T.CConstructor "K")
+      (T.CCase (T.CInt 0)
+        [ ( T.SLocalConstructorPattern "T3"
+              [ T.Just (T.Binder (error "slot") "a")
+              , T.Just (T.Binder (V.fromInt 1) "b")
+              , T.Just (T.Binder (V.fromInt 2) "b")
+              ]
+          , T.CInt 1
+          )
+        ]))
+  -- R3 P1-1c: current BindingEnv RecursiveMono takes precedence over imported evidence table
+  forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+    let impEv = M.fromList C.compareRefSlot [(V.fromInt 0, (T.XName 777 "imp", T.XCon "F" []))]
+        recEnv = C.BindingEnv M.empty (M.fromList C.compareRefSlot [(V.fromInt 0, T.RecursiveMono (T.XName 778 "rec") 0 0)])
+        term = T.CApp
+          (T.CApp (T.CConstructor "P2")
+            (T.CWantedScope "F" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) [(T.InstanceEvidence, T.DeclRef (V.fromInt 0) "d")])))
+          (error "later")
+    res <- try (evaluate (case C.startGeneration memo (C.buildInWithEvidence impEv kDs M.empty T.Nothing recEnv term) of
+      T.Left e -> Left (H.unpack e)
+      T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+    case res of
+      Left err -> fail ("R3 P1-1c (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+      Right (Left msg) | "recursive dictionary interfaces require an explicit signature" `isInfixOf` msg -> pure ()
+      other -> fail ("R3 P1-1c (" ++ mName ++ "): expected RecursiveMono error, got " ++ show other)
+  -- R4 P1-1d/e/f: CDeclScope / CWantedScope immediate fallback + lazy addScanLocal (all 3 R3 counterexamples + bonus)
+  expectGenErr "R4 P1-1d: CDeclScope [error slot] with missing wanted falls back without forcing slot" "unknown data type: Missing"
+    (T.CApp (T.CConstructor "K")
+      (T.CDeclScope [error "slot"]
+        (T.CLam "x" (T.CWantedScope "Missing" (T.CandidateEnvironment T.GlobalScope [])))))
+  expectGenErr "R4 P1-1e: CLocalLambda (error binder) with invalid CWantedScope falls back without forcing binder" "lexical binding in module evidence environment"
+    (T.CApp (T.CConstructor "K")
+      (T.CLocalLambda (error "binder")
+        (T.CWantedScope "F" (T.CandidateEnvironment T.GlobalScope [(T.InstanceEvidence, T.LexicalRef "bad")]))))
+  expectGenErr "R4 P1-1f: CLocalLambda (error binder) with unknown constructor does not force binder" "unknown data constructor: Missing"
+    (T.CApp (T.CConstructor "K")
+      (T.CLocalLambda (error "binder") (T.CConstructor "Missing")))
+  let i0 = V.fromInt 0
+      w d i = T.CWantedScope d (T.CandidateEnvironment T.GlobalScope
+                [(T.InstanceEvidence, T.DeclRef i "x")])
+  expectGenErr "R4 P1-1g: owner filled by preceding operand" "unknown data type: Missing"
+    (T.CDeclScope [i0] (T.CLam "x"
+      (T.CApp (T.CApp (T.CConstructor "P2") (w "F" i0))
+              (w "Missing" (error "cached slot")))))
+  -- R5 P1: non-frozen caller-supplied Poly source stays lazy in both empty and non-empty frozen scopes
+  forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+    let badPolyLocals = M.fromList H.v_compareString [("f", T.Poly (T.XName 901 "f") (error "source"))]
+        runBadPoly term = try (evaluate (case C.startGeneration memo (C.build kDs M.empty T.Nothing badPolyLocals term) of
+          T.Left e -> Left (H.unpack e)
+          T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+    -- (a) Exact R4 audit counterexample (empty frozen inventory)
+    resEmpty <- runBadPoly (T.CApp (T.CVar "f") (T.CCase (T.CInt 0) []))
+    case resEmpty of
+      Left err -> fail ("R5 P1-a (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+      Right (Left msg) | "case has no alternatives" `isInfixOf` msg -> pure ()
+      other -> fail ("R5 P1-a (" ++ mName ++ "): expected empty-case error, got " ++ show other)
+    -- (b) Non-empty frozen inventory (via preceding CRec) + failing CCase operand
+    resNonEmptyFail <- runBadPoly
+      (T.CRec [(T.LexicalRef "g", T.InferRecursive, T.CLam "x" (T.CVar "x"))]
+        (T.CApp (T.CVar "f") (T.CCase (T.CInt 0) [])))
+    case resNonEmptyFail of
+      Left err -> fail ("R5 P1-b (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+      Right (Left msg) | "case has no alternatives" `isInfixOf` msg -> pure ()
+      other -> fail ("R5 P1-b (" ++ mName ++ "): expected empty-case error, got " ++ show other)
+    -- (c) Non-empty frozen inventory (via preceding CRec) + flush-free non-simpleOperand CLam arg
+    resNonEmptyOk <- runBadPoly
+      (T.CRec [(T.LexicalRef "g", T.InferRecursive, T.CLam "x" (T.CVar "x"))]
+        (T.CApp (T.CVar "f") (T.CLam "y" (T.CInt 0))))
+    case resNonEmptyOk of
+      Left err -> fail ("R5 P1-c (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+      Right (Right ()) -> pure ()
+      other -> fail ("R5 P1-c (" ++ mName ++ "): expected Right without forcing source, got " ++ show other)
+  -- (d) Shadowing a frozen CRec binding (by CLam / CLet / CCase) must clear its frozen entry
+  forM_
+    [ ("CLam", T.CLam "g" (T.CApp (T.CApp (T.CVar "g") (T.CBool H.True)) (T.CBool H.False)))
+    , ("CLet", T.CLet "g" (T.CLam "x" (T.CLam "y" (T.CVar "x")))
+        (T.CApp (T.CApp (T.CVar "g") (T.CBool H.True)) (T.CBool H.False)))
+    , ("CCase", T.CCase (T.CLam "x" (T.CLam "y" (T.CVar "x")))
+        [(T.SDefaultPattern (T.Just "g"), T.CApp (T.CApp (T.CVar "g") (T.CBool H.True)) (T.CBool H.False))])
+    ] $ \(shName, shBody) -> do
+      let shadowTerm =
+            T.CRec
+              [(T.LexicalRef "g", T.InferRecursive, T.CLam "a" (T.CLam "b" (T.CApp (T.CApp (T.CPrimitive T.PAddInt) (T.CVar "a")) (T.CVar "b"))))]
+              shBody
+      case ( C.startGenerationWithCache batchedMemo (C.build Data.emptyDataEnv M.empty T.Nothing M.empty shadowTerm)
+           , C.startGenerationWithCache sharedMemo (C.build Data.emptyDataEnv M.empty T.Nothing M.empty shadowTerm)
+           ) of
+        (T.Right (tB, genB, cacheB), T.Right (tS, genS, cacheS)) -> do
+          check ("R5 P1-d (" ++ shName ++ "): shadowed frozen CRec g does not fire k>=2 SpineVariable") True
+            (null [() | (T.SpineVariable _ _, n) <- spineCollectSpines tB, n >= 2])
+          (_, irB, _) <- spineSolveAndElaborate ("R5 P1-d (" ++ shName ++ ", batched)") cacheB genB tB
+          (_, irS, _) <- spineSolveAndElaborate ("R5 P1-d (" ++ shName ++ ", shared)") cacheS genS tS
+          check ("R5 P1-d (" ++ shName ++ "): Batched vs Shared alpha-equivalent erased IR") True
+            (spineAlphaEqIR Map.empty Map.empty irB irS)
+        (bRes, sRes) -> fail ("R5 P1-d (" ++ shName ++ "): generation failed: batched=" ++ show (case bRes of T.Left e -> Left (H.unpack e); T.Right _ -> Right ()) ++ ", shared=" ++ show (case sRes of T.Left e -> Left (H.unpack e); T.Right _ -> Right ()))
+  -- R6 P1-1: Frozen insertion stays namespace-lazy (never forces unrelated shadowed lexical name)
+  forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+    let p11Term =
+          T.CRec [(T.LexicalRef "g", T.InferRecursive, T.CInt 0)]
+            (T.CLam (error "name")
+              (T.CRec [(T.LexicalRef "h", T.InferRecursive, T.CInt 0)]
+                (T.CApp (T.CGlobal (V.fromInt 0) "missing") (T.CInt 0))))
+    res11 <- try (evaluate (case C.startGeneration memo (C.build Data.emptyDataEnv M.empty T.Nothing M.empty p11Term) of
+      T.Left e -> Left (H.unpack e)
+      T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+    case res11 of
+      Left err -> fail ("R6 P1-1 (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+      Right (Left msg) | "unbound variable: missing" `isInfixOf` msg -> pure ()
+      other -> fail ("R6 P1-1 (" ++ mName ++ "): expected unbound variable missing, got " ++ show other)
+  -- R6 P1-2: Frozen polySpine hit preserves original BindingEnv lookup demand (bindLocal bottom)
+  forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+    let p12Term =
+          T.CRec [(T.LexicalRef "g", T.InferRecursive, T.CLam "x" (T.CVar "x"))]
+            (T.CLocalLambda (error "binder")
+              (T.CApp (T.CVar "g") (T.CInt 0)))
+    res12 <- try (evaluate (case C.startGeneration memo (C.build Data.emptyDataEnv M.empty T.Nothing M.empty p12Term) of
+      T.Left e -> Left (H.unpack e)
+      T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+    case res12 of
+      Left err | "binder" `isInfixOf` displayException err -> pure ()
+      other -> fail ("R6 P1-2 (" ++ mName ++ "): expected binder error matching base, got " ++ show other)
+  -- R6 P1-3: Unvalidated DataEnv constructor fields validated before flushFreeOperands scans later args
+  do
+    let badDecls =
+          [ T.DataDecl "BadT" [] [T.ConstructorDecl "BadK" [T.Parameter "a"]]
+          , T.DataDecl "BadT2" [] [T.ConstructorDecl "BadK2" [T.Parameter "a", error "later field"]]
+          , T.DataDecl "BadTQ" [] [T.ConstructorDecl "BadKQ" [T.Quantified "b" T.Star (T.Parameter "a"), error "later field"]]
+          , T.DataDecl "GoodP" ["x", "y"] [T.ConstructorDecl "GoodP2" [T.Parameter "x", T.Parameter "y"]]
+          ]
+        badDs =
+          T.DataEnv
+            (Data.extendDatatypes Data.builtinDatatypes badDecls)
+            (Data.extendConstructors Data.builtinConstructors badDecls)
+            Data.primitiveKinds
+        checkBadCtor lbl expected term =
+          forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+            res <- try (evaluate (case C.startGeneration memo (C.build badDs M.empty T.Nothing M.empty term) of
+              T.Left e -> Left (H.unpack e)
+              T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+            case res of
+              Left err -> fail (lbl ++ " (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+              Right (Left msg) | expected `isInfixOf` msg -> pure ()
+              other -> fail (lbl ++ " (" ++ mName ++ "): expected " ++ show expected ++ ", got " ++ show other)
+    checkBadCtor "R6 P1-3a: head CConstructor field error before later arg" "unbound annotation type variable: a"
+      (T.CApp (T.CConstructor "BadK") (error "later"))
+    checkBadCtor "R6 P1-3b: embedded CConstructor arg field error before later arg" "unbound annotation type variable: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2") (T.CConstructor "BadK")) (error "later"))
+    checkBadCtor "R6 P1-3c: embedded CCase constructor field error before later arg" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0) [(T.SConstructorPattern "BadK" [T.Just "x"], T.CInt 1)]))
+        (error "later"))
+    -- R7 P1: CCase constructor-pattern pre-scan validates fields sequentially (matches patternField)
+    checkBadCtor "R7 P1-a: SConstructorPattern Parameter field 1 error before field 2 bottom" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0) [(T.SConstructorPattern "BadK2" [T.Just "x", T.Just "y"], T.CInt 1)]))
+        (T.CInt 0))
+    checkBadCtor "R7 P1-b: SLocalConstructorPattern Parameter field 1 error before field 2 bottom" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0)
+          [(T.SLocalConstructorPattern "BadK2"
+              [T.Just (T.Binder (V.fromInt 0) "x"), T.Just (T.Binder (V.fromInt 1) "y")],
+            T.CInt 1)]))
+        (T.CInt 0))
+    checkBadCtor "R7 P1-c: SConstructorPattern Quantified field 1 error before field 2 bottom" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0) [(T.SConstructorPattern "BadKQ" [T.Just "x", T.Just "y"], T.CInt 1)]))
+        (T.CInt 0))
+    checkBadCtor "R7 P1-d: SLocalConstructorPattern Quantified field 1 error before field 2 bottom" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0)
+          [(T.SLocalConstructorPattern "BadKQ"
+              [T.Just (T.Binder (V.fromInt 0) "x"), T.Just (T.Binder (V.fromInt 1) "y")],
+            T.CInt 1)]))
+        (T.CInt 0))
+    -- R8 P1: CCase shares first owner's parameter scope across conflicting unvalidated DataDecls
+    let conflictDecls =
+          [ T.DataDecl "BadT" [] [T.ConstructorDecl "K1" []]
+          , T.DataDecl "BadT" ["a"] [T.ConstructorDecl "K2" [T.Parameter "a", error "later field"]]
+          , T.DataDecl "GoodP" ["x", "y"] [T.ConstructorDecl "GoodP2" [T.Parameter "x", T.Parameter "y"]]
+          ]
+        conflictDs =
+          T.DataEnv
+            (Data.extendDatatypes Data.builtinDatatypes conflictDecls)
+            (Data.extendConstructors Data.builtinConstructors conflictDecls)
+            Data.primitiveKinds
+        checkConflict lbl expected term =
+          forM_ [("batched", batchedMemo), ("shared", sharedMemo)] $ \(mName, memo) -> do
+            res <- try (evaluate (case C.startGeneration memo (C.build conflictDs M.empty T.Nothing M.empty term) of
+              T.Left e -> Left (H.unpack e)
+              T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+            case res of
+              Left err -> fail (lbl ++ " (" ++ mName ++ "): premature bottom forced: " ++ displayException err)
+              Right (Left msg) | expected `isInfixOf` msg -> pure ()
+              other -> fail (lbl ++ " (" ++ mName ++ "): expected " ++ show expected ++ ", got " ++ show other)
+    checkConflict "R8 P1-a: SConstructorPattern uses shared first owner scope before field 2 bottom" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0)
+          [ (T.SConstructorPattern "K1" [], T.CInt 1)
+          , (T.SConstructorPattern "K2" [T.Just "x", T.Just "y"], T.CInt 2)
+          ]))
+        (T.CInt 0))
+    checkConflict "R8 P1-b: SLocalConstructorPattern uses shared first owner scope before field 2 bottom" "unbound data type parameter: a"
+      (T.CApp (T.CApp (T.CConstructor "GoodP2")
+        (T.CCase (T.CInt 0)
+          [ (T.SLocalConstructorPattern "K1" [], T.CInt 1)
+          , (T.SLocalConstructorPattern "K2"
+              [T.Just (T.Binder (V.fromInt 0) "x"), T.Just (T.Binder (V.fromInt 1) "y")],
+            T.CInt 2)
+          ]))
+        (T.CInt 0))
+  -- Exact 63 / 64 / 65 atomic-arg boundary on a 65-field constructor (plus poison arg 65!)
+  let T.Right bigDs = Data.validateDeclarations
+        [T.DataDecl "Big65" [] [T.ConstructorDecl "MkBig65" (replicate 65 (T.Applied "Int" []))]]
+      mkBigCall n = Std.foldlStrict T.CApp (T.CConstructor "MkBig65") (replicate n (T.CInt 1))
+      checkBigSpine n expectSpine = case C.startGeneration batchedMemo (C.build bigDs M.empty T.Nothing M.empty (mkBigCall n)) of
+        T.Left e -> fail ("big65(" ++ show n ++ ") failed: " ++ H.unpack e)
+        T.Right (typed, _) ->
+          let hit = case C.form typed of T.FApplySpine (T.SpineConstructor _ _) args -> length args == n; _ -> False
+           in check ("P1-2: exact atomic-arg boundary (batched) n=" ++ show n) expectSpine hit
+  checkBigSpine 63 True
+  checkBigSpine 64 True
+  checkBigSpine 65 False
+  -- SharedEnvironments (error-replay fallback) stays on exact legacy binary FApply for CConstructor
+  case C.startGeneration sharedMemo (C.build bigDs M.empty T.Nothing M.empty (mkBigCall 3)) of
+    T.Left e -> fail ("shared big65(3) failed: " ++ H.unpack e)
+    T.Right (typed, _) ->
+      check "P1-3: SharedEnvironments replay keeps binary FApply for CConstructor" True
+        (case C.form typed of T.FApply _ _ _ _ -> True; _ -> False)
+  -- Poison arg 65 must not be forced when arg 1 is unbound (early error) or budget exceeded at 65
+  do
+    res <- try (evaluate (case C.startGeneration batchedMemo (C.build bigDs M.empty T.Nothing M.empty
+      (Std.foldlStrict T.CApp (T.CConstructor "MkBig65") (T.CVar "miss" : replicate 63 (T.CInt 1) ++ [error "forced arg65"]))) of
+        T.Left e -> Left (H.unpack e)
+        T.Right _ -> Right ())) :: IO (Either ErrorCall (Either String ()))
+    case res of
+      Left err -> fail ("premature bottom forced on arg65: " ++ displayException err)
+      Right (Left msg) | "unbound variable: miss" `isInfixOf` msg -> pure ()
+      other -> fail ("P1-2: 65-arg overflow unexpected: " ++ show other)
+
+  -- === 4. P1-3 Legacy k=1, ProjectCase P0-SPINE-ORDER, Frozen Flexible Multi-Arg, First Error ===
+  -- Legacy k=1 manual runGeneration Shared still produces FApplySpine (SpineVariable _ _) [_]
+  let T.Right (legacyTyped, _) = C.runGeneration sharedMemo
+        (C.build Data.emptyDataEnv M.empty T.Nothing M.empty (T.CLet "f" (T.CLam "x" (T.CVar "x")) (T.CApp (T.CVar "f") (T.CInt 3))))
+        (C.Generation Graph.emptyGraph [] [])
+      legacyHit = case C.form legacyTyped of
+        T.FBinding _ _ (T.Typed _ (T.FApplySpine (T.SpineVariable _ _) [_])) _ -> True
+        _ -> False
+  check "P1-3: legacy k=1 manual runGeneration Shared emits unary FApplySpine" True legacyHit
+  -- Corrected P0-SPINE-ORDER positive & negative controls (incl. preceding recursive flush -> ContinueFileGraph!)
+  let p0OrderPos = unlines
+        [ "data Foo a = MkFoo a"
+        , "pre x = x"
+        , "f :: Foo (forall a. a -> a) -> Int -> Int"
+        , "f _ n = n"
+        , "\\x -> f x (case x of { MkFoo h -> let n = h 1 in if h True then n else 0 })"
+        ]
+      p0OrderNeg = unlines
+        [ "data Foo a = MkFoo a"
+        , "pre x = x"
+        , "fSwapped :: Int -> Foo (forall a. a -> a) -> Int"
+        , "fSwapped n _ = n"
+        , "\\x -> fSwapped (case x of { MkFoo h -> let n = h 1 in if h True then n else 0 }) x"
+        ]
+  _ <- compareFileAndRef "P1-3: P0-SPINE-ORDER positive (ContinueFileGraph)" p0OrderPos >>= \r -> case r of
+    Right _ -> pure ()
+    Left err -> fail ("P0-SPINE-ORDER positive should succeed, got: " ++ show err)
+  _ <- compareFileAndRef "P1-3: P0-SPINE-ORDER swapped negative" p0OrderNeg >>= \r -> case r of
+    Left _ -> pure ()
+    Right _ -> fail "P0-SPINE-ORDER swapped negative should fail"
+  -- Real frozen-head ContinueFileGraph test: preceding recursive group yields FlushedSolver
+  -- with >=256 prior nodes, trailing frozen k=2 call adds <=1/4 nodes, prepareContinuation succeeds,
+  -- and continueFileGraph matches SeparateEnvironments!
+  let continueSrc = unlines
+        ( ["h" ++ show i ++ " x = if eqInt x 0 then " ++ show i ++ " else h" ++ show i ++ " (subInt x 1)" | i <- [1..35 :: Int]]
+          ++ [ "f2 x y = if eqInt x 0 then y else f2 (subInt x 1) (addInt y 1)"
+             , "f2 0 7"
+             ]
+        )
+  (contProg, _) <- parseProg continueSrc
+  _ <- compareFileAndRef "P1-3: real frozen-head ContinueFileGraph" continueSrc >>= \r -> case r of
+    Right _ -> pure ()
+    Left err -> fail ("continueSrc failed: " ++ show err)
+  case C.generateUncheckedProgramWithCacheUsing False batchedMemo contProg of
+    T.Left e -> fail ("continueSrc gen failed: " ++ H.unpack e)
+    T.Right (csCont, cacheCont) -> do
+      check "P1-3 ContinueFileGraph: frozen f2 0 7 emits FApplySpine k=2" True
+        (any (\x -> isVarSpine x && snd x == 2) (collectSpines (C.skeleton csCont)))
+      case cacheCont of
+        C.FlushedSolver prev _ exps -> do
+          let prevCount = IntMap.size (Graph.nodes (Solver.solverGraph prev))
+              addedCount = IntMap.size (Graph.nodes (C.initialGraph csCont)) - prevCount
+          check "P1-3 ContinueFileGraph: FlushedSolver prior node count >= 256" True (prevCount >= 256)
+          check "P1-3 ContinueFileGraph: added nodes >= 0 and <= prior / 4" True (addedCount >= 0 && addedCount * 4 <= prevCount)
+          case Solver.prepareContinuation prev exps (C.initialGraph csCont) of
+            T.Left e -> fail ("P1-3 ContinueFileGraph: prepareContinuation failed: " ++ H.unpack e)
+            T.Right _ -> pure ()
+          case Solver.continueFileGraph prev exps (C.initialGraph csCont) (C.equalities csCont) (C.solveSteps csCont) of
+            T.Left e -> fail ("P1-3 ContinueFileGraph: continueFileGraph failed: " ++ H.unpack e)
+            T.Right s -> case Solver.finishNormalized s of
+              T.Left e -> fail ("P1-3 ContinueFileGraph: finishNormalized failed: " ++ H.unpack e)
+              T.Right _ -> pure ()
+        C.NoFlushCache -> fail "P1-3 ContinueFileGraph: expected non-empty FlushedSolver cache"
+  -- Real frozen multi-arg Flexible curried positive control (post-flush recursive EXPORT!) + ContinueFileGraph
+  let flexCurriedSrc = unlines
+        [ "data Tag = TagA"
+        , "data Triple a b c = MkTriple a b c"
+        , "g n x y z = if eqInt n 0 then MkTriple x y z else g (subInt n 1) x y z"
+        , "part = g 0 1 True"
+        , "full = g 0 1 True TagA"
+        , "full"
+        ]
+  (flexProg, _) <- parseProg flexCurriedSrc
+  _ <- compareFileAndRef "Acceptance-1: frozen post-flush Flexible curried spine" flexCurriedSrc >>= \r -> case r of
+    Right _ -> pure ()
+    Left err -> fail ("flexCurriedSrc failed: " ++ show err)
+  case C.generateProgramWith batchedMemo flexProg of
+    T.Left e -> fail (H.unpack e)
+    T.Right cs -> do
+      let sp = collectSpines (C.skeleton cs)
+      check "Acceptance-1: frozen EXPORT curried 4-arg call hits FApplySpine k=4 (batched)" True
+        (any (\x -> isVarSpine x && snd x == 4) sp)
+      check "Acceptance-1: frozen EXPORT curried 3-arg partial call hits FApplySpine k=3 (batched)" True
+        (any (\x -> isVarSpine x && snd x == 3) sp)
+      check "Acceptance-1: saturated MkTriple 3-arg hits SpineConstructor k=3 (batched)" True
+        (any (\x -> isCtorSpine "MkTriple" x && snd x == 3) sp)
+  -- SharedEnvironments error-replay path keeps exact original binary FApply (zero k>=2)
+  case C.generateFileProgram flexProg of
+    T.Left e -> fail (H.unpack e)
+    T.Right cs ->
+      check "P1-3: SharedEnvironments replay keeps zero k>=2 FApplySpine" False
+        (any (\x -> snd x >= 2) (collectSpines (C.skeleton cs)))
+  -- Non-recursive local let (LOCAL_LET) must NOT be promoted to frozen k>=2 even under batchedMemo
+  let localLetSrc = unlines
+        [ "data Triple a b c = MkTriple a b c"
+        , "let g = \\x -> \\y -> \\z -> MkTriple x y z in g 1 2 3"
+        ]
+  (localProg, _) <- parseProg localLetSrc
+  _ <- compareFileAndRef "P0-2: LOCAL_LET stays non-frozen" localLetSrc
+  case C.generateProgramWith batchedMemo localProg of
+    T.Left e -> fail (H.unpack e)
+    T.Right cs ->
+      check "P0-2: LOCAL_LET does not fire FApplySpine k>=2" False
+        (any (\x -> isVarSpine x && snd x >= 2) (collectSpines (C.skeleton cs)))
+  -- Frozen 8-nested in-budget positive control vs >64-node overflow negative control (recursive EXPORT!)
+  let frozenNestSrc n = unlines
+        [ "idF x = if eqInt 1 1 then x else idF x"
+        , iterate (\s -> "idF (" ++ s ++ ")") "3" !! n
+        ]
+  forM_ [(8, True), (70, False)] $ \(depth, expectHit) -> do
+    (p, _) <- parseProg (frozenNestSrc depth)
+    _ <- compareFileAndRef ("Acceptance-1: frozen nest depth=" ++ show depth) (frozenNestSrc depth)
+    case C.generateProgramWith batchedMemo p of
+      T.Left e -> fail (H.unpack e)
+      T.Right cs -> do
+        let outermostMain (T.Typed _ form) = case form of
+              T.FRecursive _ body _ -> outermostMain body
+              T.FBinding _ _ body _ -> outermostMain body
+              other -> other
+            hit = case outermostMain (C.skeleton cs) of
+              T.FApplySpine (T.SpineVariable _ _) [_] -> True
+              _ -> False
+        check ("Acceptance-1: frozen nest outer call depth=" ++ show depth) expectHit hit
+  -- True rank-2 Rigid return end-to-end program (must typecheck and match ref)
+  let rank2ProgSrc = unlines
+        [ "f :: Int -> (forall b. b -> b)"
+        , "f _ = \\x -> x"
+        , "f 1 2"
+        ]
+  _ <- compareFileAndRef "P1-1: rank-2 Rigid return end-to-end" rank2ProgSrc >>= \r -> case r of
+    Right _ -> pure ()
+    Left err -> fail ("rank2ProgSrc failed: " ++ show err)
+  -- First-error parity across file pretty, file raw, and Separate reference
+  forM_
+    [ ("first-error arg1 mismatch", "data Box a = MkBox a\nf :: Int -> Int -> Int\nf x y = addInt x y\nf True (addInt 1 (MkBox 1))")
+    , ("first-error arg1 nested mismatch", "data Box a = MkBox a\nf :: Int -> Int -> Int\nf x y = addInt x y\nf (addInt 1 (MkBox 1)) True")
+    , ("first-error over-applied", "data Box a = MkBox a\nf :: Int -> Int\nf x = x\nf (addInt 1 (MkBox 1)) True")
+    , ("first-error arg1 nested case mismatch", "data Box a = MkBox a\nf :: Int -> Int -> Int\nf x y = addInt x y\nf (case MkBox 1 of { MkBox n -> addInt n (MkBox 2) }) True")
+    ] $ \(lbl, src) -> do
+      res <- compareFileAndRef ("P1-3: " ++ lbl) src
+      case res of
+        Left _ -> pure ()
+        Right _ -> fail (lbl ++ " should fail")
+
+  -- === 5. P1-2 & P1-4 Constructor Matrix (Pre-Normalization Rigid Flag + Rank-2 Fields) ===
+  -- (a) data F = K Int Int: partial K 1 and saturated K 1 2 MUST have Rigid root BEFORE normalization!
+  forM_ [("partial K 1", "data F = K Int Int\nK 1", 1), ("saturated K 1 2", "data F = K Int Int\nK 1 2", 2)] $ \(lbl, src, k) -> do
+    (prog, _) <- parseProg src
+    _ <- compareFileAndRef ("P1-2: " ++ lbl) src
+    T.Right (csFile, cache) <- pure (C.generateUncheckedProgramWithCacheUsing False batchedMemo prog)
+    T.Right csRef <- pure (C.generateProgram prog)
+    check ("P1-2: " ++ lbl ++ " hits SpineConstructor k=" ++ show k) True
+      (any (\x -> isCtorSpine "K" x && snd x == k) (collectSpines (C.skeleton csFile)))
+    -- Solve WITHOUT calling finishNormalized to inspect pre-normalization root flag!
+    let solveRaw cacheIn cs = case cacheIn of
+          C.NoFlushCache -> Solver.solveFileGraph (C.initialGraph cs) (C.equalities cs) (C.solveSteps cs)
+          C.FlushedSolver prev _ exps -> Solver.continueFileGraph prev exps (C.initialGraph cs) (C.equalities cs) (C.solveSteps cs)
+    T.Right sFile <- pure (solveRaw cache csFile)
+    T.Right sRef <- pure (Solver.solveGenerated (C.initialGraph csRef) (C.equalities csRef) (C.solveSteps csRef))
+    let rootFlag s cs =
+          let g = Solver.solverGraph s
+              r = Graph.resolve g (Graph.genRoot g (Graph.resolve g (C.generalization (C.skeleton cs))))
+           in Graph.flag (Graph.nodeAt g r)
+    check ("P1-2: " ++ lbl ++ " pre-normalization root flag is Rigid") True (Graph.equalFlag T.Rigid (rootFlag sFile csFile))
+    check ("P1-2: " ++ lbl ++ " pre-normalization root flag matches ref") True (Graph.equalFlag (rootFlag sRef csRef) (rootFlag sFile csFile))
+  -- (b) Full constructor field matrix (supplied & remaining positions)
+  forM_
+    [ ("PolyBox pos", "data PolyBox = MkPolyBox (forall a. a -> a)\nMkPolyBox (\\x -> x)", Just True)
+    , ("PolyBox neg", "data PolyBox = MkPolyBox (forall a. a -> a)\nMkPolyBox (\\x -> addInt x 1)", Just False)
+    , ("PolyBox partial pos", "data Poly2 = MkPoly2 Int (forall a. a -> a)\n(MkPoly2 1) (\\x -> x)", Just True)
+    , ("PolyBox partial neg", "data Poly2 = MkPoly2 Int (forall a. a -> a)\n(MkPoly2 1) (\\x -> addInt x 1)", Just False)
+    , ("Pair a a shared pos", "data Same a = MkSame a a\nMkSame 1 2", Just True)
+    , ("Pair a a shared neg", "data Same a = MkSame a a\nMkSame 1 True", Just False)
+    , ("quantifier shadowing", "data Shad a = MkShad (forall a. a -> a) a\nMkShad (\\x -> x) 42", Just True)
+    , ("swapped forall supplied (must match ref rejection, no extra admission)", "data Swap = MkSwap (forall a b. b -> a -> b) Int\nMkSwap (\\x y -> x) 1", Just False)
+    , ("swapped forall remaining (must match ref)", "data Swap2 = MkSwap2 Int (forall a b. b -> a -> b)\n(MkSwap2 1) (\\x y -> x)", Just False)
+    , ("vacuous forall supplied (must match ref)", "data Vac = MkVac (forall a. Int) Int\nMkVac 1 2", Nothing)
+    , ("vacuous forall remaining (must match ref)", "data Vac2 = MkVac2 Int (forall a. Int)\n(MkVac2 1) 2", Nothing)
+    , ("forall a. a partial (must match ref)", "data EmptyF = MkEmptyF Int (forall a. a)\nMkEmptyF 1", Nothing)
+    , ("higher-kind Wrap supplied (must match ref)", "data Wrap (f :: * -> *) = MkWrap (forall a. f a -> f a) Int\ndata Box a = MkBox a\nMkWrap (\\x -> x) 1", Nothing)
+    , ("higher-kind Wrap remaining (must match ref)", "data Wrap2 (f :: * -> *) = MkWrap2 Int (forall a. f a -> f a)\ndata Box a = MkBox a\n(MkWrap2 1) (\\x -> x)", Nothing)
+    ] $ \(lbl, src, expectOk) -> do
+      res <- compareFileAndRef ("P1-2: " ++ lbl) src
+      case (expectOk, res) of
+        (Nothing, _) -> pure ()
+        (Just True, Right _) -> pure ()
+        (Just False, Left (_, msg)) ->
+          if lbl == "PolyBox neg" || lbl == "PolyBox partial neg"
+            then check (lbl ++ " reports rigid/protected") True ("rigid or protected" `isInfixOf` msg)
+            else pure ()
+        (Just True, Left err) -> fail ("P1-2 " ++ lbl ++ " expected success, got: " ++ show err)
+        (Just False, Right _) -> fail ("P1-2 " ++ lbl ++ " expected failure, got success")
+
+  -- === 6. P1-4 Elaborate evidenceRequests first-request laziness ===
+  let dummyGraph = Graph.mkGraph (IntMap.fromList [(0, genNode 1 T.Nothing), (1, node T.GBot (T.Just 0) T.Flexible)]) IntMap.empty 2
+      dummyCtx = Elaborate.prepareTypes dummyGraph
+      firstReq = T.Typed 0 (T.FEvidence [])
+      poisonTail = error "forced tail after first evidence request" :: (T.Typed, T.Edge)
+      spineLazy = T.Typed 0 (T.FApplySpine (T.SpineConstructor "Lazy" []) ((firstReq, T.Edge 0 1) : poisonTail : []))
+      reqs = Elaborate.evidenceRequests dummyCtx M.empty [] spineLazy []
+  check "P1-4: evidenceRequests on FApplySpine preserves first-request laziness" 1 (length (take 1 reqs))
+  applySpineR2ExtendedChecks
+
+applySpineR2ExtendedChecks :: IO ()
+applySpineR2ExtendedChecks = do
+  let node tag parent flag = T.Node tag parent flag
+      genNode r parent = node (T.GGen r) parent T.Flexible
+      batchedMemo = C.BatchedEnvironments T.emptyScopeOwnerTable
+      sharedMemo = C.SharedEnvironments T.emptyScopeOwnerTable
+      slot n = V.fromInt n
+      checked (T.Left message) = fail (H.unpack message)
+      checked (T.Right value) = pure value
+
+  -- === 7. P0-1 & P1-3 Sealed startImportedGenerationWithCacheUsing Frozen-Head CWantedScope + FWithGivens ===
+  -- Exercises the sealed atomic imported-root runner directly (zero bare IntSet or WantedRoot channel),
+  -- asserting actual FApplySpine, distinct proof targets per arg, candidate token reuse/shadow/restore,
+  -- FWithGivens enter + [] clear, 64-arg boundary + full elaboration, and rejection of non-closed imports.
+  dictDs <- checked (Data.validateDeclarations [T.DataDecl "Dict" [] [T.ConstructorDecl "DictValue" []]])
+  let global i = (T.InstanceEvidence, T.DeclRef (slot i) "candidate")
+      baseEnv owner is = T.CandidateEnvironment (T.ModuleScope (slot owner)) (map global is)
+      hole owner is = T.CWantedScope "Dict" (baseEnv owner is)
+      request = hole 0 [0]
+      localArg = T.CLam "d" (T.CGivenScope ["d"] (T.CApp request (T.CGivenScope [] request)))
+      shadowArg = T.CDeclScope [slot 0] (T.CLet "candidate" (T.CInt 8) request)
+      bindingName (T.EvidenceBinding _ (T.XName i _) _ _) = i
+      bindingName (T.DeclaredEvidenceBinding _ (T.XName i _) _) = i
+      wanted active (T.Typed _ form) = walk active form
+      walk active form = case form of
+        T.FWithGivens bindings body -> walk (map bindingName bindings) body
+        T.FScopedEvidence (T.ResolvedCandidateEnvironment token rows) -> [(token, map bindingName rows, active)]
+        T.FBinding _ a b _ -> wanted active a ++ wanted active b
+        T.FLambda _ _ b _ -> wanted active b
+        T.FApply a b _ _ -> wanted active a ++ wanted active b
+        T.FApplySpine _ arguments -> concatMap (wanted active . fst) arguments
+        T.FRecursive _ b _ -> wanted active b
+        _ -> []
+      fnSType n = foldr (\_ acc -> T.SArrow (T.SCon "Int" []) acc) (T.SCon "Int" []) [1..n]
+      runFrozenWantedWith memo n args =
+        let defs =
+              [ ("fn", T.CheckRecursive (T.SAnnotation [] (fnSType n)), T.CInt 0)
+              , ("import0", T.CheckRecursive (T.SAnnotation [] (T.SCon "Dict" [])), T.CInt 0)
+              , ("import1", T.CheckRecursive (T.SAnnotation [] (T.SCon "Dict" [])), T.CInt 0)
+              ]
+            ids = T.Just [slot 900, slot 0, slot 1]
+            call = Std.foldlStrict T.CApp (T.CGlobal (slot 900) "fn") args
+         in C.startImportedGenerationWithCacheUsing True memo dictDs ids (\_ _ -> T.Nothing) defs call
+      unwrapImportTop top = case C.form top of
+        T.FRecursive [] inner _ -> inner
+        _ -> error "P0-1: expected FRecursive [] wrapper from startImportedGenerationWithCacheUsing"
+      importNameId (C.ImportedGraph _ (T.XName i _) _) = i
+      importNameId (C.ImportedEvidence _ (T.XName i _) _) = i
+  -- Negative guards on sealed runner: reject InferRecursive and open SAnnotation
+  case C.startImportedGenerationWithCacheUsing True batchedMemo dictDs (T.Just [slot 900]) (\_ _ -> T.Nothing)
+        [("bad", T.InferRecursive, T.CInt 0)] (T.CInt 0) of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "P0-1: startImportedGenerationWithCacheUsing must reject InferRecursive"
+  case C.startImportedGenerationWithCacheUsing True batchedMemo dictDs (T.Just [slot 900]) (\_ _ -> T.Nothing)
+        [("bad", T.CheckRecursive (T.SAnnotation ["a"] (T.SCon "Int" [])), T.CInt 0)] (T.CInt 0) of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "P0-1: startImportedGenerationWithCacheUsing must reject open SAnnotation"
+  -- Case A: 24-arg frozen Poly containing CWantedScope + FWithGivens + CDeclScope shadow + restore
+  -- safely falls back to binary FApply while preserving exact candidate token sharing & FWithGivens reset
+  let inBudgetArgs = replicate 20 request ++ [localArg, shadowArg, request, hole 1 [1, 0]]
+  ((topIn, importsIn, _), _, _) <- checked (runFrozenWantedWith batchedMemo 24 inBudgetArgs)
+  let tIn = unwrapImportTop topIn
+      [_, imp0In, imp1In] = importsIn
+      imp0Id = importNameId imp0In
+      imp1Id = importNameId imp1In
+  check "P1-3: CWantedScope/CDeclScope operands safely fall back to binary FApply" True
+    (case C.form tIn of T.FApply _ _ _ _ -> True; _ -> False)
+  let rowsIn = wanted [] tIn
+      toksIn = [tk | (tk, _, _) <- rowsIn]
+      idsIn = [ns | (_, ns, _) <- rowsIn]
+      givsIn = [gv | (_, _, gv) <- rowsIn]
+      outerTok = head toksIn
+  check "P1-3: 22 outer+local CWantedScope entries share one token on safe fallback" (replicate 22 outerTok) (take 22 toksIn)
+  check "P1-3: shadowed CDeclScope gets separate token on safe fallback" True (toksIn !! 22 /= outerTok)
+  check "P1-3: sibling after shadowed CDeclScope restores outer token on safe fallback" outerTok (toksIn !! 23)
+  check "P1-3: distinct defining module has independent inventory on safe fallback" [imp1Id, imp0Id] (last idsIn)
+  check "P1-3: FWithGivens enters on CGivenScope [d] and clears on CGivenScope [] on safe fallback"
+    (1, []) (length (givsIn !! 20), givsIn !! 21)
+  -- Case A2: Clean 24-arg frozen Poly (no CWantedScope/CDeclScope) hits actual FApplySpine k=24 with 24 distinct proof targets
+  let clean24Args = replicate 20 (T.CInt 1) ++ [T.CLet "a" (T.CInt 2) (T.CVar "a"), T.CApp (T.CLam "d" (T.CGivenScope ["d"] (T.CInt 3))) (T.CInt 0), T.CInt 4, T.CInt 5]
+  ((topClean24, _, _), _, _) <- checked (runFrozenWantedWith batchedMemo 24 clean24Args)
+  let tClean24 = unwrapImportTop topClean24
+  case C.form tClean24 of
+    T.FApplySpine (T.SpineVariable _ _) spArgs -> do
+      check "P1-3: sealed imported runner emits actual FApplySpine k=24 on flush-free args" 24 (length spArgs)
+      let proofTargets = map (\(_, T.Edge _ tgt) -> tgt) spArgs
+      check "P1-3: each of 24 spine arguments has a distinct proof target" 24 (IntSet.size (IntSet.fromList proofTargets))
+    _ -> fail "P1-3: expected actual FApplySpine on clean 24-arg frozen Poly call"
+  -- Case B: 64-item CWantedScope + [local, shadow, request, hole] (68 args, exceeds k<=64 / budget 64)
+  -- cleanly falls back to binary FApply while preserving identical candidate tokens & FWithGivens reset
+  let overArgs = replicate 64 request ++ [localArg, shadowArg, request, hole 1 [1, 0]]
+  ((topOver, _, _), _, _) <- checked (runFrozenWantedWith batchedMemo 64 overArgs)
+  let tOver = unwrapImportTop topOver
+  check "P1-3: 68-arg CWantedScope falls back cleanly to binary FApply" True
+    (case C.form tOver of T.FApply _ _ _ _ -> True; _ -> False)
+  let rowsOver = wanted [] tOver
+      toksOver = [tk | (tk, _, _) <- rowsOver]
+      givsOver = [gv | (_, _, gv) <- rowsOver]
+  check "P1-3: 68-arg fallback preserves 66-item outer token sharing" (replicate 66 (head toksOver)) (take 66 toksOver)
+  check "P1-3: 68-arg fallback preserves shadow/restore & FWithGivens clear"
+    (True, head toksOver, 1, []) (toksOver !! 66 /= head toksOver, toksOver !! 67, length (givsOver !! 64), givsOver !! 65)
+  -- Case C: Full 64-arg frozen Poly FApplySpine with 64 atomic args, 64 distinct proof targets,
+  -- AND full solve + finishNormalized + elaboratePreparedIn + X.erase under 8 MiB stack!
+  ((top64, _, _), gen64, cache64) <- checked (runFrozenWantedWith batchedMemo 64 (replicate 64 (T.CInt 1)))
+  let t64 = unwrapImportTop top64
+  case C.form t64 of
+    T.FApplySpine (T.SpineVariable _ _) spArgs -> do
+      check "P1-3: 64-arg frozen Poly emits FApplySpine k=64" 64 (length spArgs)
+      check "P1-3: 64-arg frozen Poly has 64 distinct proof targets" 64 (IntSet.size (IntSet.fromList (map (\(_, T.Edge _ tgt) -> tgt) spArgs)))
+    _ -> fail "P1-3: expected FApplySpine k=64 on 64-arg frozen Poly"
+  (_, _, cnt64) <- spineSolveAndElaborate "P1-4 stack: 64-arg frozen Poly full elaboration" cache64 gen64 top64
+  check "P1-4 stack: 64-arg frozen Poly elaborated & erased non-empty" True (cnt64 >= 65)
+
+  -- === 8. P1-3 Same-Input ImportedRoot Multi-Arg Frozen Hit + Shared Replay + Unused Contract ===
+  let intTy = T.XCon "Int" []
+      boolTy = T.XCon "Bool" []
+      f2Ty = T.XArrow intTy (T.XArrow intTy intTy)
+      imp2 = [(slot 9, "f2", f2Ty), (slot 4, "spare", boolTy)]
+      okMembers = [(slot 30, ("entry", T.Nothing, T.SApp (T.SApp (T.SGlobal (slot 9) "f2") (T.SIntLit 1)) (T.SIntLit 2)))]
+      badMembers = [(slot 30, ("entry", T.Nothing, T.SApp (T.SApp (T.SGlobal (slot 9) "f2") (T.SBoolLit True)) (T.SIntLit 2)))]
+  (_, okLowered) <- checked (Inference.prepareIndexedGroup imp2 [] okMembers)
+  okSel <- checked (ImportedRoot.fileImports imp2 okLowered)
+  (_, okParams, _) <- checked (ImportedRoot.finishFileImports okSel okLowered)
+  check "P1-3: ImportedRoot multi-arg frozen call preserves unused spare import" 2 (length okParams)
+  -- On the EXACT SAME okLowered input consumed by finishFileImports:
+  -- BatchedEnvironments emits FApplySpine k=2 while SharedEnvironments replay keeps binary FApply!
+  (okIds, okDefs, okInner, okDs) <- case fst okLowered of
+    T.SProgram decls expr -> do
+      ds <- checked (Data.validateDeclarations decls)
+      lw <- checked (Surface.lowerExpression expr)
+      case Parameters.prefix lw of
+        T.Just (ids, ps, inner) ->
+          pure (ids, map (\(nm, mode, rhs) -> (nm, mode, C.desugar rhs)) ps, C.desugar inner, ds)
+        T.Nothing -> fail "P1-3: okLowered missing direct import prefix"
+    _ -> fail "P1-3: okLowered unexpected program form"
+  ((topSameB, _, _), genSameB, cacheSameB) <-
+    checked (C.startImportedGenerationWithCacheUsing True batchedMemo okDs okIds (\_ _ -> T.Nothing) okDefs okInner)
+  ((topSameS, _, _), genSameS, cacheSameS) <-
+    checked (C.startImportedGenerationWithCacheUsing True sharedMemo okDs okIds (\_ _ -> T.Nothing) okDefs okInner)
+  check "P1-3: same okLowered BatchedEnvironments emits FApplySpine k=2" True
+    (any (\x -> spineIsVar x && snd x == 2) (spineCollectSpines topSameB))
+  check "P1-3: same okLowered SharedEnvironments error-replay keeps binary FApply (zero k>=2)" False
+    (any (\x -> snd x >= 2) (spineCollectSpines topSameS))
+  (tySameB, irSameB, _) <- spineSolveAndElaborate "P1-3 same okLowered batched" cacheSameB genSameB topSameB
+  (tySameS, irSameS, _) <- spineSolveAndElaborate "P1-3 same okLowered shared" cacheSameS genSameS topSameS
+  check "P1-3: same okLowered Batched vs Shared inferred types alphaEq" True (XT.alphaEq tySameB tySameS)
+  check "P1-3: same okLowered Batched vs Shared erased IR alpha-bijection" True
+    (spineAlphaEqIR Map.empty Map.empty irSameB irSameS)
+  -- Verify error replay parity on mismatched ImportedRoot multi-arg call
+  (_, badLowered) <- checked (Inference.prepareIndexedGroup imp2 [] badMembers)
+  badSel <- checked (ImportedRoot.fileImports imp2 badLowered)
+  case (ImportedRoot.finishFileImports badSel badLowered,
+        CompilerCore.finishCompilation badLowered) of
+    (T.Left fileErr, T.Left sepErr) ->
+      check "P1-3: ImportedRoot error replay matches SeparateEnvironments diagnostic" (H.unpack fileErr) (H.unpack (CompilerCore.prettyError sepErr))
+    _ -> fail "P1-3: mismatched ImportedRoot multi-arg call must fail on both routes"
+
+  -- === 9. P1-3 CDeclScope Declaration Shell Safe Fallback & Semantics Preservation ===
+  let T.Right pairDs = Data.validateDeclarations [T.DataDecl "P" [] [T.ConstructorDecl "MkP" [T.Applied "Int" [], T.Applied "Int" []]]]
+      declShellCore =
+        T.CApp
+          (T.CApp (T.CConstructor "MkP")
+            (T.CDeclScope [slot 0] (T.CLet "v" (T.CInt 10) (T.CGlobal (slot 0) "v"))))
+          (T.CApp (T.CDeclScope [slot 1] (T.CLam "y" (T.CGlobal (slot 1) "y"))) (T.CInt 20))
+  (tDecl, genDecl, cacheDecl) <- checked (C.startGenerationWithCacheUsing False batchedMemo (C.build pairDs M.empty T.Nothing M.empty declShellCore))
+  _ <- spineSolveAndElaborate "P1-3 CDeclScope shell" cacheDecl genDecl tDecl
+  check "P1-3: CDeclScope operands safely fall back to binary FApply and elaborate cleanly" True
+    (case C.form tDecl of T.FApply _ _ _ _ -> True; _ -> False)
+
+  -- === 10. P1-4 8 MiB Stack Stress Suite (All 7+1 Shapes, Full End-to-End Elaboration) ===
+  let dummyGraph = Graph.mkGraph (IntMap.fromList [(0, genNode 1 T.Nothing), (1, node T.GBot (T.Just 0) T.Flexible)]) IntMap.empty 2
+      dummyCtx = Elaborate.prepareTypes dummyGraph
+      noEvLeaf = T.Typed 0 (T.FIntegerLiteral 1)
+      evLeaf = T.Typed 0 (T.FEvidence [])
+  -- (a) Long no-request prefix (1500 nested FApply of FApplySpine leaves, trailing evidence at end)
+  let longNoReq = Std.foldlStrict (\acc _ -> T.Typed 0 (T.FApply acc (T.Typed 0 (T.FApplySpine (T.SpineConstructor "P" []) (replicate 8 (noEvLeaf, T.Edge 0 1)))) (T.Edge 0 1) (T.Edge 0 1)))
+        (T.Typed 0 (T.FApplySpine (T.SpineConstructor "P" []) (replicate 63 (noEvLeaf, T.Edge 0 1) ++ [(evLeaf, T.Edge 0 1)])))
+        [1..1500 :: Int]
+  check "P1-4 stack: long no-request prefix finds trailing evidence under 8 MiB stack" 1
+    (length (Elaborate.evidenceRequests dummyCtx M.empty [] longNoReq []))
+  -- (b) Long dictionary call (1000-arg SpineVariable ground-dictionary spine: both evidenceRequests AND full Elaborate.applyAll + X.erase under 8 MiB stack)
+  let longDictSpine = T.Typed 0 (T.FApplySpine (T.SpineVariable (T.XName 1 "d") (T.Edge 0 1)) (replicate 1000 (noEvLeaf, T.Edge 0 1)))
+  check "P1-4 stack: 1000-arg SpineVariable ground-dict scans cleanly under 8 MiB stack" 0
+    (length (Elaborate.evidenceRequests dummyCtx M.empty [] longDictSpine []))
+  dict1Ds <- checked (Data.validateDeclarations [T.DataDecl "Dict1" ["a"] [T.ConstructorDecl "Dict1Val" []]])
+  let dict1Int = T.SCon "Dict1" [T.SCon "Int" []]
+      fn1000Ty = foldr (\_ acc -> T.SArrow dict1Int acc) (T.SCon "Int" []) [1..1000 :: Int]
+      defs1000 =
+        [ ("fn1000", T.CheckRecursive (T.SAnnotation [] fn1000Ty), T.CInt 0)
+        , ("dictInt", T.CheckRecursive (T.SAnnotation [] dict1Int), T.CInt 0)
+        ]
+      ids1000 = T.Just [slot 900, slot 0]
+      call1000 = T.CApplyScopedDictionaries (T.DeclRef (slot 900) "fn1000")
+        (replicate 1000 ("Dict1", T.CandidateEnvironment (T.ModuleScope (slot 0)) [(T.InstanceEvidence, T.DeclRef (slot 0) "dictInt")]))
+  ((top1000, imps1000, _), C.Generation g1000 eq1000 st1000, cache1000) <-
+    checked (C.startImportedGenerationWithCacheUsing True batchedMemo dict1Ds ids1000 (\_ _ -> T.Nothing) defs1000 call1000)
+  let inner1000 = unwrapImportTop top1000
+      dictIntName = case imps1000 of
+        [_, C.ImportedGraph _ nm _] -> nm
+        [_, C.ImportedEvidence _ nm _] -> nm
+        _ -> error "P2: expected dictInt import"
+  check "P2 stack: 1000-arg CApplyScopedDictionaries emits FApplySpine k=1000" True
+    (case C.form inner1000 of T.FApplySpine (T.SpineVariable _ _) as -> length as == 1000; _ -> False)
+  s1000 <- checked (C.solveFileConstraintsWithCacheUsing False cache1000 (T.Constraints g1000 top1000 (reverse eq1000) (reverse st1000)))
+  n1000 <- checked (Solver.finishNormalized s1000)
+  let ctx1000 = Elaborate.prepareValidatedSolvedTypes n1000
+      reqs1000 = Elaborate.evidenceRequests ctx1000 M.empty [] top1000 []
+      evMap1000 = IntMap.fromList [(g, T.XVarTerm dictIntName) | (g, _, _) <- reqs1000]
+  term1000 <- checked (Elaborate.elaboratePreparedIn ctx1000 n1000 evMap1000 top1000)
+  cnt1000 <- evaluate (spineCountCoreNodes (X.erase term1000))
+  check "P2 stack: 1000-arg SpineVariable ground-dict full Elaborate.applyAll + erase under 8 MiB stack" True (cnt1000 >= 2000)
+  -- (c) Deep narrow tree (1500-deep nested S (S (... Z))) with full solve + elaborate + erase
+  natDs <- checked (Data.validateDeclarations [T.DataDecl "Nat" [] [T.ConstructorDecl "Z" [], T.ConstructorDecl "S" [T.Applied "Nat" []]]])
+  let deepNarrow = foldr (\_ acc -> T.CApp (T.CConstructor "S") acc) (T.CConstructor "Z") [1..1500 :: Int]
+  (tDeep, genDeep, cacheDeep) <- checked (C.startGenerationWithCacheUsing False batchedMemo (C.build natDs M.empty T.Nothing M.empty deepNarrow))
+  (_, _, cntDeep) <- spineSolveAndElaborate "P1-4 stack: 1500-deep narrow constructor tree" cacheDeep genDeep tDeep
+  check "P1-4 stack: 1500-deep narrow tree elaborated & erased cleanly" True (cntDeep >= 1500)
+  -- (d) Wide shallow tree (300 chained CLet of 64-arg constructor calls) with full solve + elaborate + erase
+  big64Ds <- checked (Data.validateDeclarations [T.DataDecl "W64" [] [T.ConstructorDecl "MkW64" (replicate 64 (T.Applied "Int" []))]])
+  let oneW64 = Std.foldlStrict T.CApp (T.CConstructor "MkW64") (replicate 64 (T.CInt 1))
+      wideShallow = foldr (\i acc -> T.CLet (H.literal ("w" ++ show i)) oneW64 acc) (T.CInt 0) [1..300 :: Int]
+  (tWide, genWide, cacheWide) <- checked (C.startGenerationWithCacheUsing False batchedMemo (C.build big64Ds M.empty T.Nothing M.empty wideShallow))
+  (_, _, cntWide) <- spineSolveAndElaborate "P1-4 stack: 300x64-arg wide shallow tree" cacheWide genWide tWide
+  check "P1-4 stack: 300x64-arg wide shallow tree elaborated & erased cleanly" True (cntWide >= 300 * 64)
+  -- (e) Consecutive rejected prefix (500 chained apps on over-arity 1-arg constructor)
+  k1Ds <- checked (Data.validateDeclarations [T.DataDecl "K1T" [] [T.ConstructorDecl "K1" [T.Applied "Int" []]]])
+  let rejChain = Std.foldlStrict T.CApp (T.CConstructor "K1") (replicate 500 (T.CInt 1))
+  (_, C.Generation gRej eqRej stRej, cacheRej) <-
+    checked (C.startGenerationWithCacheUsing False batchedMemo (C.build k1Ds M.empty T.Nothing M.empty rejChain))
+  case C.solveFileConstraintsWithCacheUsing False cacheRej (T.Constraints gRej (T.Typed 0 (T.FIntegerLiteral 0)) (reverse eqRej) (reverse stRej)) of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "P1-4 stack: 500-chain over-arity K1 must fail solving"
+  -- (f) Long remaining constructor fields (120-field constructor partially applied to 1 arg and 64 args), full solve + elaborate + erase
+  big120Ds <- checked (Data.validateDeclarations [T.DataDecl "W120" [] [T.ConstructorDecl "MkW120" (replicate 120 (T.Applied "Int" []))]])
+  forM_ [1, 64] $ \supplied -> do
+    (tRem, genRem, cacheRem) <- checked
+      (C.startGenerationWithCacheUsing False batchedMemo (C.build big120Ds M.empty T.Nothing M.empty (Std.foldlStrict T.CApp (T.CConstructor "MkW120") (replicate supplied (T.CInt 1)))))
+    (_, _, cntRem) <- spineSolveAndElaborate ("P1-4 stack: 120-field ctor partial k=" ++ show supplied) cacheRem genRem tRem
+    check ("P1-4 stack: 120-field ctor partial k=" ++ show supplied ++ " emits SpineConstructor") True
+      (case C.form tRem of T.FApplySpine (T.SpineConstructor _ _) as -> length as == supplied; _ -> False)
+    check ("P1-4 stack: 120-field ctor partial k=" ++ show supplied ++ " elaborated & erased") True (cntRem >= supplied)
+  -- (g) Multi-SCC first frozen lookup (300 chained CRec SCCs, calling first SCC's 2-arg function), full solve + elaborate + erase
+  let firstScc = T.CRec [(T.LexicalRef "f0", T.InferRecursive, T.CLam "a" (T.CLam "b" (T.CApp (T.CApp (T.CPrimitive T.PAddInt) (T.CVar "a")) (T.CVar "b"))))]
+      chainSccs = foldr (\i acc -> T.CRec [(T.LexicalRef (H.literal ("g" ++ show i)), T.InferRecursive, T.CLam "x" (T.CVar "x"))] acc)
+        (T.CApp (T.CApp (T.CVar "f0") (T.CInt 1)) (T.CInt 2))
+        [1..300 :: Int]
+  (tScc, genScc, cacheScc) <- checked (C.startGenerationWithCacheUsing False batchedMemo (C.build Data.emptyDataEnv M.empty T.Nothing M.empty (firstScc chainSccs)))
+  let deepestBody (T.Typed _ form) = case form of
+        T.FRecursive _ body _ -> deepestBody body
+        other -> other
+  check "P1-4 stack: 300-SCC chain looks up first frozen SCC and emits FApplySpine k=2" True
+    (case deepestBody tScc of T.FApplySpine (T.SpineVariable _ _) [_, _] -> True; _ -> False)
+  (_, _, cntScc) <- spineSolveAndElaborate "P1-4 stack: 300-SCC chain full elaboration" cacheScc genScc tScc
+  check "P1-4 stack: 300-SCC chain elaborated & erased cleanly" True (cntScc >= 300)

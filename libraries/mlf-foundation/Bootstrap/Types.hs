@@ -391,15 +391,15 @@ module Bootstrap.Types where {
   data SolveStep = Instantiate Edge | ProjectCase [(Int, Int)];
   data Typed = Typed Int Form;
   data PrimitiveOperand = PrimitiveUse Typed Edge | ClosedPrimitiveForm Form;
+  data SpineHead = SpineVariable XName Edge | SpineConstructor String [Int];
   data Form =
     FVariable XName (Maybe Edge) |
     FDeclaredVariable XName XType Edge |
     FLambda XName Int Typed Edge |
     FBindDictionaries [(XName, Int)] Typed Edge |
     FApply Typed Typed Edge Edge |
-    FApplyVariable XName Edge Typed Edge |
+    FApplySpine SpineHead [(Typed, Edge)] |
     FApplyDictionaries XName Edge [XName] |
-    FApplyGroundDictionaries XName Edge [(Typed, Edge)] |
     FApplyPrimitive Primitive [Int] [PrimitiveOperand] |
     FPrimitiveStringConversion Primitive XName XType Typed Edge String |
     FIntStringCalls XName Typed Typed Edge Int [StringCallArm] Typed Edge |
