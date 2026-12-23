@@ -339,7 +339,7 @@ declaration ::= data-declaration | newtype-declaration | type-declaration
               | value-declaration
 value-declaration ::= [x ("," x)* "::" annotation ";"] x pattern-atom ... rhs
 rhs ::= = e | ("|" guard-qualifier ("," guard-qualifier)* = e)+
-guard-qualifier ::= e | Constructor x <- e
+guard-qualifier ::= e | pattern <- e
 binding-block ::= value-declaration | { value-declaration; ... }
 
 e ::= x | integer | double | string | True | False | ()
@@ -677,7 +677,7 @@ Use parentheses to pass a conditional as a function argument.
 
 In `mlf-haskell-v1`, a function equation or `case` alternative can guard its
 right-hand side with one or more comma-separated qualifiers: Boolean tests and
-refutable unary data-constructor pattern guards (`Ctor x <- e`).
+pattern guards (`pattern <- e`).
 
 ```haskell
 digit x | x > 0, x < 10 = 1
@@ -689,8 +689,8 @@ classify x = case x of
   _ -> 0
 
 extract x
-  | Just y <- x, y > 10 = y
-  | Just y <- x = y + 30
+  | Just (a, _) <- x, a > 10 = a
+  | Just (a, b) <- x = a + b
   | otherwise = 0
 ```
 
@@ -698,23 +698,34 @@ Each `|` starts a branch; function guards use `=` and need no semicolons
 between branches, and work on top-level bindings, local `let` bindings,
 `do`-local bindings, and instance methods (including bindings without
 parameters). Qualifiers run from left to right. A `False` Boolean test or a
-non-matching constructor pattern guard skips the remaining qualifiers and result
+non-matching refutable pattern guard skips the remaining qualifiers and result
 and tries the next `|` on the same row. If no guard branch succeeds, matching
 falls through to the next equation or `case` alternative.
 
 Boolean tests must typecheck as `Bool` (including skipped ones), and comma
 sequencing works independently of any local definition of `&&`. Pattern guards
-are restricted to bare unary constructors of multi-constructor `data` types
-(`Just y <- x`); irrefutable single-constructor `data` types, `newtype`
-constructors, nested/wrapped patterns, and `let` guard qualifiers are rejected.
-Pattern-guard binders scope only over later qualifiers and the result of that
-same guard branch.
+accept any source pattern (variables, wildcards, literals, constructors,
+records, tuples, lists, `:` chains, `@`, `~`, and type-annotated variable
+patterns); `let` guard qualifiers are not yet supported. Irrefutable pattern
+guards never fall through: `newtype` constructors and `~pat` remain lazy (forcing
+only demanded projections, with failed `~pat` projections panicking rather than
+falling through), while single-constructor `data` types and tuples force their
+outer constructor when the qualifier is reached. Pattern-guard binders scope
+only over later qualifiers and the result of that same guard branch and may
+shadow outer bindings without affecting later branches. Unused pattern-guard
+sources still retain their typeclass obligations. In a non-flat `case`
+expression with two or more non-wildcard alternatives (bare `_` does not count),
+the scrutinee is shared once across all alternatives as a monomorphic match
+value (preserving impredicative fields inside `data`/`newtype` containers while
+preventing cross-branch dictionary splitting; bare top-level `forall` values are
+instantiated across multiple named alternatives).
 
 An equation's `where` bindings scope over all its tests and results. In
 equation and `case` guards, `otherwise` follows ordinary name resolution and
-can be shadowed by local bindings or parameters. For static exhaustiveness, a
-branch counts as unconditional only when every qualifier is a literal `True` or
-resolves to `MLF.Primitive.otherwise` (a refutable pattern guard is never
+can be shadowed by local bindings, parameters, or earlier pattern-guard
+binders. For static exhaustiveness, a branch counts as unconditional only when
+every qualifier is a literal `True`, resolves to `MLF.Primitive.otherwise`, or
+is an irrefutable pattern guard (a refutable pattern guard is never
 unconditional). The compiler statically rejects incomplete matches and
 unreachable branches/equations.
 

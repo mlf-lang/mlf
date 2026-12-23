@@ -4592,10 +4592,10 @@ module MLF.Tests.SharedFrontend where {
     expectFail "total guard list makes the next equation unreachable"
       ImplicitPrelude "f x | True, otherwise = x\nf _ = 0\nf 1" Inference "unreachable pattern or function equation";
 
-    check "commas require Boolean expressions in equation and case guards"
+    check "malformed comma guards and unsupported let/if-comma guards remain rejected"
       (all (\s -> isLeft (mlfParse s)) [
         "f x | x, = 1", "case 0 of { n | True, -> n }", "f x | True, , x = 1",
-        "f x | True, y <- x = y", "case 1 of { n | True, let { x = n }, x > 0 -> x }",
+        "case 1 of { n | True, let { x = n }, x > 0 -> x }",
         "if { | True, False -> 0; | otherwise -> 1 }"]);
     check "comma guards stay out of shared and retired legacy marker"
       (reject "f x | x, True = 1 | otherwise = 0" &&
@@ -4655,20 +4655,25 @@ module MLF.Tests.SharedFrontend where {
       ImplicitPrelude
       "data Maybe a = Nothing | Just a\nf x | True, Just y <- x = y\nf (Just 1)"
       Inference "non-exhaustive patterns";
-    expectFail "irrefutable single-constructor data rejected in pattern guard"
+    mlfScriptInt
+      "data Box a = Box a\nf x | Box y <- x = y\nf (Box 42)" 42;
+    mlfScriptInt
+      "newtype Wrap a = Wrap a\nf x | Wrap y <- x = y\nf (Wrap 42)" 42;
+    expectFail "irrefutable single-constructor data pattern guard makes next equation unreachable"
       ImplicitPrelude
       "data Box a = Box a\nf x | Box y <- x = y\nf _ = 0\nf (Box 1)"
-      Inference "pattern guard requires a refutable data constructor: Box";
-    expectFail "newtype constructor rejected in pattern guard"
+      Inference "unreachable pattern or function equation";
+    expectFail "irrefutable newtype pattern guard makes next equation unreachable"
       ImplicitPrelude
       "newtype Wrap a = Wrap a\nf x | Wrap y <- x = y\nf _ = 0\nf (Wrap 1)"
-      Inference "pattern guard requires a refutable data constructor: Wrap";
+      Inference "unreachable pattern or function equation";
     expectFail "pattern guard binder does not leak to subsequent guard branch"
       ImplicitPrelude
       "data Maybe a = Nothing | Just a\nf x | Just y <- x, False = y | otherwise = y\nf (Just 1)"
       ModuleResolution "";
-    check "non-unary or wrapped constructor patterns remain rejected in pattern guards"
-      (all (\s -> isLeft (mlfParse s)) [
+    check "general constructor patterns parse in mlf-haskell-v1 pattern guards"
+      (all (\s -> isRight (mlfParse s)) [
+        "f x | True, y <- x = y",
         "f x | (Just y) <- x = y",
         "f x | Nothing <- x = 0",
         "f x | Pair a b <- x = a",
@@ -4683,6 +4688,1227 @@ module MLF.Tests.SharedFrontend where {
     check "shared syntax still rejects guarded equations and retired legacy marker fails"
       (reject "f x | x > 0 = 1 | otherwise = 2\nmain = f 1" &&
        isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nchoose x | x > 0 = x\nmain = choose 1\n"))
+  };
+  mlfWaveF4aPatternGuardChecks :: IO ();
+  mlfWaveF4aPatternGuardChecks = let {
+    compileWith mode mods text = C.compileModulesWithPrelude mode mods "Main.emlf" (mlfHeader ++ text);
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    showPhase p = case p of {
+      Parsing -> "Parsing";
+      ModuleResolution -> "ModuleResolution";
+      Inference -> "Inference";
+      Resolution -> "Resolution";
+      _ -> "Other"
+    };
+    expectPhase label mode mods text wantPhase needle = do {
+      result <- compileWith mode mods text;
+      case result of {
+        Left (CompileError p message) ->
+          check (label ++ " (" ++ message ++ ")")
+            (eqString (showPhase p) (showPhase wantPhase) &&
+             (eqString needle "" || containsText needle message));
+        Right _ -> check (label ++ " unexpectedly succeeded") False
+      }
+    };
+    expectMissingInstance label text = do {
+      result <- C.compileWithPrelude ImplicitPrelude "Main.emlf"
+        (mlfHeader ++ "module Main where\nimport MLF.Primitive\n" ++ text);
+      case result of {
+        Left err ->
+          let { message = C.prettyError err } in
+          check (label ++ " / " ++ message)
+            ((recursiveStartsWith "Resolution: Main.emlf:" message ||
+              recursiveStartsWith "Verification: Resolution: " message) &&
+             containsText "no instance or given constraint for " message);
+        Right _ -> check ("missing instance accepted for " ++ label) False
+      }
+    };
+    expectTermPanic label term needle = do {
+      state <- recursiveRight (label ++ " runtime data") (Runtime.prepare False term);
+      case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase term) of {
+        Left msg -> check (label ++ " (got: " ++ msg ++ ")") (eqString needle "" || containsText needle msg);
+        Right _ -> check (label ++ " unexpectedly succeeded instead of panicking") False
+      }
+    };
+    mlfPanic label text needle = do {
+      result <- compileWith ImplicitPrelude M.empty text;
+      case result of {
+        Left err -> check (label ++ " failed to compile: " ++ C.prettyError err) False;
+        Right compiled -> expectTermPanic label (C.compiledTerm compiled) needle
+      }
+    };
+    mlfModInt mods text expected = do {
+      result <- compileWith ImplicitPrelude mods text;
+      case result of {
+        Left err -> check ("module pattern guard failed: " ++ C.prettyError err) False;
+        Right compiled -> do {
+          state <- recursiveRight "module pattern guard runtime" (Runtime.prepare False (C.compiledTerm compiled));
+          case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase (C.compiledTerm compiled)) of {
+            Right (Runtime.RInteger n) -> check ("module pattern guard value == " ++ showInt expected) (n == expected);
+            Right _ -> check "module pattern guard did not evaluate to Int" False;
+            Left msg -> check ("module pattern guard runtime failure: " ++ msg) False
+          }
+        }
+      }
+    };
+    qualifiedHelper = M.fromList compareString [
+      ("Helpers", ("Helpers.emlf", mlfHeader ++ concatStrings [
+        "module Helpers (Opt(..), Rec(..)) where\n",
+        "import MLF.Primitive\n",
+        "data Opt a = None | Some a\n",
+        "data Rec = Rec { rA :: Int, rB :: Int }\n"
+      ]))
+    ];
+    classDecl = "class C a where { f :: a -> Int }\n";
+    classMaybeDecl = "data Maybe a = Nothing | Just a\nclass C a where { g :: a -> Maybe Int }\n"
+  } in do {
+    -- 1. General patternP coverage: nullary, multi-ary, nested, unit, tuples,
+    --    lists, cons (:), literals, @, ~, _, var, annotated, records, qualified.
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "data Pair a b = Pair a b\n",
+        "run x\n",
+        "  | Nothing <- x = 10\n",
+        "  | (Just (Just y)) <- x = y\n",
+        "  | Just _ <- x = 2\n",
+        "  | otherwise = 0\n",
+        "pairSum p | Pair a b <- p = a + b\n",
+        "run Nothing + run (Just (Just 20)) + run (Just Nothing) + pairSum (Pair 4 6)"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "f t xs s b u\n",
+        "  | (a, (c, d)) <- t, [p, q] <- xs, h : _ <- xs, \"ok\" <- s, True <- b, () <- u, (-1) <- (0 - 1) = a + c + d + p + q + h\n",
+        "  | otherwise = 0\n",
+        "f (10, (5, 7)) [8, 4] (\"ok\" :: String) True ()"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "pick x = case x of\n",
+        "  v | [] <- v -> 40\n",
+        "    | 0 : _ <- v -> 1\n",
+        "    | (-1) : n : _ <- v -> n\n",
+        "    | otherwise -> 0\n",
+        "pick [] + pick [0, 9] + pick [-1, 1]"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "f x\n",
+        "  | p@(a, b) <- x, (y :: Int) <- a + b = case p of { (u, _) -> u + y }\n",
+        "f (12, 18)"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Rec = Rec { rA :: Int, rB :: Int }\n",
+        "newtype NRec = NRec { unNRec :: Int }\n",
+        "f r n\n",
+        "  | Rec { rA = a } <- r, Rec {} <- r, NRec {} <- n = a + 2\n",
+        "f (Rec { rA = 40, rB = 0 }) (panic \"lazy newtype record\")"
+      ])
+      42;
+    mlfModInt qualifiedHelper
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "import qualified Helpers as H\n",
+        "pick opt rec\n",
+        "  | H.Some n <- opt, H.Rec { H.rA = a } <- rec = n + a\n",
+        "  | H.None <- opt = 0\n",
+        "  | otherwise = 0\n",
+        "main = pick (H.Some 40) (H.Rec { H.rA = 2, H.rB = 9 })\n"
+      ])
+      42;
+
+    -- Backtracking boundaries: Boolean expressions that resemble pattern prefixes
+    -- must backtrack cleanly to expr when no <- follows.
+    mlfScriptInt
+      (concatStrings [
+        "data Tag = A Int | B\n",
+        "eqTag (A x) (A y) = x == y\n",
+        "eqTag B B = True\n",
+        "eqTag _ _ = False\n",
+        "data Rec = Rec { rv :: Int }\n",
+        "f n x\n",
+        "  | eqTag (A n) (A 1), -1 == (0 - 1), -n == (0 - 1), (True :: Bool), rv (Rec { rv = 5 }) == 5 = x\n",
+        "  | otherwise = 0\n",
+        "f 1 42"
+      ])
+      42;
+
+    -- 2. P0-1: Unused wildcard/var/as/lazy/annotated pattern guards must retain
+    --    class dictionary obligations while staying lazy on bottoms, and must not
+    --    duplicate instantiation for used overloaded bindings.
+    expectMissingInstance "bare wildcard pattern guard missing C ()"
+      (classDecl ++ "main | _ <- f () = 7\n");
+    expectMissingInstance "lazy wildcard pattern guard missing C ()"
+      (classDecl ++ "main | ~_ <- f () = 7\n");
+    expectMissingInstance "unused variable pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = 7\n");
+    expectMissingInstance "unused as-wildcard pattern guard missing C ()"
+      (classDecl ++ "main | x@_ <- f () = 7\n");
+    expectMissingInstance "unused annotated pattern guard missing C ()"
+      (classDecl ++ "main | (x :: Int) <- f () = 7\n");
+    expectMissingInstance "unused lazy constructor pattern guard missing C ()"
+      (classMaybeDecl ++ "main | ~(Just _) <- g () = 7\n");
+    expectMissingInstance "shadowed unused outer variable pattern guard missing C ()"
+      (classDecl ++ "main | x <- f (), x <- 7 = x\n");
+    -- R2 P0: dead local let RHSs (alias, two-hop alias, lambda, recursive group,
+    -- shadowed alias, and local pattern let) must not mask missing C () obligations.
+    expectMissingInstance "dead local let alias in pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = let { dead = x } in 7\n");
+    expectMissingInstance "two-hop dead local let alias in pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = let { a = x; b = a } in 7\n");
+    expectMissingInstance "dead local lambda binding in pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = let { dead z = x } in 7\n");
+    expectMissingInstance "dead recursive local let group in pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = let { a = b; b = x } in 7\n");
+    expectMissingInstance "shadowed inner let binder does not satisfy outer guard witness"
+      (classDecl ++ "main | x <- f () = let { x = 1; a = x } in a\n");
+    expectMissingInstance "local pattern binding referencing guard binder still demands C ()"
+      (classDecl ++ "main | x <- f () = let { (a, b) = (x, 1) } in 7\n");
+    expectMissingInstance "dead wildcard case on guard binder still demands C ()"
+      (classDecl ++ "main | x <- f () = case x of { _ -> 7 }\n");
+    expectMissingInstance "nested dead local let referencing guard binder still demands C ()"
+      (classDecl ++ "main | x <- f () = let { dead = let { inner = x } in inner } in 7\n");
+    expectMissingInstance "chained dead local let across irrefutable pattern guards still demands C ()"
+      (classDecl ++ "main | x <- f (), y <- x = let { dead = y } in 7\n");
+    expectMissingInstance "unused newtype wildcard pattern guard still demands C ()"
+      ("newtype Box a = Box a\nclass C a where { f :: a -> Box Int }\nmain | Box _ <- f () = 7\n");
+    expectMissingInstance "unused lazy tuple wildcard pattern guard still demands C ()"
+      ("class C a where { f :: a -> (Int, Int) }\nmain | ~(_, _) <- f () = 7\n");
+    expectMissingInstance "live two-hop alias in pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = let { a = x; b = a } in b\n");
+    expectMissingInstance "live local lambda binding in pattern guard missing C ()"
+      (classDecl ++ "main | x <- f () = let { live z = x } in live 0\n");
+    expectPhase "standalone/indexed script dead local let alias rejects missing C ()"
+      ImplicitPrelude M.empty
+      (classDecl ++ "main | x <- f () = let { dead = x } in 7\nmain")
+      Resolution "no instance or given constraint for ";
+    mlfScriptInt
+      (concatStrings [
+        classDecl,
+        "instance C () where { f u = 3 }\n",
+        "main | x <- f () = let { a = x; b = a; dead z = x } in 42\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      "main | x <- (panic \"dead let lazy\" :: Int) = let { a = x; b = a; dead z = x } in 42\nmain"
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "f a b\n",
+        "  | eqf <- (\\u v -> u == v)\n",
+        "  = let { h = eqf } in if h a b then 42 else 0\n",
+        "f 1 1"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "extract x\n",
+        "  | Just (a, _) <- x, a > 10 = a\n",
+        "  | Just (a, b) <- x = a + b\n",
+        "  | otherwise = 0\n",
+        "extract (Just (12, 0)) + extract (Just (10, 20)) + extract Nothing"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "use :: (forall a. a -> a) -> Int\n",
+        "use g = if g True then g 42 else 0\n",
+        "pickEq :: Bool -> (forall a. a -> a)\n",
+        "pickEq flag | Just f <- Just (\\z -> z), flag = f\n",
+        "pickEq _ = (\\z -> z)\n",
+        "use (pickEq True) + use (pickEq False) - 42"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "f x | Just y <- x, y > 0 = y | otherwise = panic \"unselected fallback\"\n",
+        "f (Just 42)"
+      ])
+      42;
+    mlfPanic "failing condition panics before unselected fallback"
+      "data Maybe a = Nothing | Just a\nf x | Just y <- x, panic \"cond-first\" = y | otherwise = panic \"fallback-second\"\nf (Just 1)"
+      "cond-first";
+    mlfScriptInt
+      (concatStrings [
+        concatStrings (map (\i -> "g \"s" ++ showInt i ++ "\" q | y <- q, y = " ++ showInt i ++ "\n") (range 1 25)),
+        "g _ _ = 42\n",
+        "g (\"none\" :: String) True"
+      ])
+      42;
+    -- P2: same overloaded string hits first row whose guard fails, falling
+    -- through to a Rank-2 polymorphic second row without evaluating panics.
+    mlfScriptInt
+      (concatStrings [
+        "use :: (forall a. a -> a) -> Int\n",
+        "use h = if h True then h 42 else 0\n",
+        "pick :: String -> Bool -> (forall a. a -> a)\n",
+        "pick \"hit\" flag | y <- flag, y = panic \"first-row-unselected\"\n",
+        "pick \"hit\" _ = (\\z -> z)\n",
+        "pick _ _ = panic \"later-row-unselected\"\n",
+        "use (pick (\"hit\" :: String) False)"
+      ])
+      42;
+    -- R3 P0-A: single-instantiation parity across variable, as, lazy-as, lazy
+    -- destructuring, and newtype pattern guards with polymorphic C uses.
+    let {
+      polyClassMod body = concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "newtype Wrap a = Wrap a\n",
+        "newtype Box a = Box a\n",
+        "data Single a = Single a\n",
+        "class C a where { f :: a -> Int }\n",
+        "instance C () where { f u = 40 }\n",
+        "instance C Int where { f u = 2 }\n",
+        body
+      ];
+      polyClassScript body = concatStrings [
+        "newtype Wrap a = Wrap a\n",
+        "newtype Box a = Box a\n",
+        "data Single a = Single a\n",
+        "class C a where { f :: a -> Int }\n",
+        "instance C () where { f u = 40 }\n",
+        "instance C Int where { f u = 2 }\n",
+        body,
+        "\nmain"
+      ];
+      expectResolutionExact label text needles = do {
+        result <- C.compileWithPrelude ImplicitPrelude "Main.emlf"
+          (mlfHeader ++ "module Main where\nimport MLF.Primitive\n" ++ text);
+        case result of {
+          Left err ->
+            let { message = C.prettyError err } in
+            check (label ++ " / " ++ message)
+              ((recursiveStartsWith "Resolution: Main.emlf:" message ||
+                recursiveStartsWith "Verification: Resolution: " message) &&
+               all (\needle -> containsText needle message) needles);
+          Right _ -> check ("expected Resolution error for " ++ label) False
+        }
+      };
+      buildEnSigned n leaf =
+        foldlStrict
+          (\acc i -> "(let { u" ++ showInt i ++ " = (let { h" ++ showInt i ++ " :: Int; h" ++ showInt i ++ " = " ++ acc ++ " } in 0) } in u" ++ showInt i ++ ")")
+          leaf
+          (range 1 n);
+      buildEnUnsigned n leaf =
+        foldlStrict
+          (\acc i -> "(let { u" ++ showInt i ++ " = " ++ acc ++ " } in u" ++ showInt i ++ ")")
+          leaf
+          (range 1 n)
+    };
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k@_ <- (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~k <- (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(k@_) <- (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | ~(k@_) <- (\\z -> f z) = k () + k 1") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(a@(b@_)) <- (\\z -> f z) = a () + a 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(a, b) <- ((\\z -> f z), 1) = a () + a 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | Box k <- Box (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | Box k <- Box (\\z -> f z) = k () + k 1") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | Box (Wrap k) <- Box (Wrap (\\z -> f z)) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(Box k) <- Box (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box _) <- Box (\\z -> f z) = case p of { Box g -> g () + g 1 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(~(a, _)) <- ((\\z -> f z), 1) = (case p of { (g, _) -> g () }) + (case p of { (g, _) -> g 1 })\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | Box (~(k@_)) <- Box (\\z -> f z) = k () + k 1\n") 42;
+    -- R4 P0-A: monomorphic scrutinee sharing inside lazy patterns (~(p@(Box k)),
+    -- ~(p@(a,b)), ~(p@(Single k)), double newtype) and shared outer-@ hook pair.
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = k () + k 1") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = case p of { Box g -> g () + g 1 }\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = case p of { Box g -> g () + g 1 }") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = (case p of { Box g -> g () }) + k 1\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = (case p of { Box g -> g () }) + k 1") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = let { h :: Box (() -> Int) -> Int; h (Box g) = g () } in let { _ = h p } in k 1 + 40\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box k)) <- Box (\\z -> f z) = let { h :: Int; h = case p of { Box g -> g () } } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(a, b)) <- ((\\z -> f z), 2) = a () + a 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(a, b)) <- ((\\z -> f z), 2) = (case p of { (g, _) -> g () }) + (case p of { (g, _) -> g 1 })\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(a, b)) <- ((\\z -> f z), 2) = (case p of { (g, _) -> g () }) + a 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Single k)) <- Single (\\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Single k)) <- Single (\\z -> f z) = (case p of { Single g -> g () }) + (case p of { Single g -> g 1 })\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Single k)) <- Single (\\z -> f z) = (case p of { Single g -> g () }) + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box (q@(Wrap k)))) <- Box (Wrap (\\z -> f z)) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box (q@(Wrap k)))) <- Box (Wrap (\\z -> f z)) = case q of { Wrap g -> g () + g 1 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@(Box (q@(Wrap k)))) <- Box (Wrap (\\z -> f z)) = (case p of { Box (Wrap g) -> g () }) + (case q of { Wrap g -> g 1 })\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | a@(~(b@(Box k))) <- Box (\\z -> f z) = (case a of { Box g -> g () }) + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain = case Box (\\z -> f z) of { ~(p@(Box k)) -> k () + k 1 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(~(\"ok\", _)) <- ((\"ok\" :: String), (\\z -> f z)) = case p of { (_, g) -> g () + 2 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(~(\"ok\", _)) <- ((\"ok\" :: String), (\\z -> f z)) = (case p of { (_, g) -> g () }) + (case p of { (_, g) -> g 1 })\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | p@(~(\"ok\", _)) <- ((\"ok\" :: String), (\\z -> f z)) = (case p of { (_, g) -> g () }) + (case p of { (_, g) -> g 1 })") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(~(\"ok\", x)) <- ((\"ok\" :: String), (\\z -> f z)) = let { dead = x } in (case p of { (_, g) -> g () }) + (case p of { (_, g) -> g 1 })\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box (~(\"ok\", _))) <- Box ((\"ok\" :: String), (\\z -> f z)) = (case p of { Box (_, g) -> g () }) + (case p of { Box (_, g) -> g 1 })\n") 42;
+    -- R5 P0: unified single-instantiation scrutinee sharing across strict @
+    -- patterns (Single, tuple, Maybe with fallback, nested @, newtype-over-strict,
+    -- @ with inner ::, ordinary case) plus anti-double-dictionary rejections.
+    let {
+      pickClassMod body = concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "newtype Box a = Box a\n",
+        "data Single a = Single a\n",
+        "data Opt a = None | Some a\n",
+        "class Pick a where { pick :: () -> a }\n",
+        "instance Pick Bool where { pick u = True }\n",
+        "instance Pick Int where { pick u = 40 }\n",
+        body
+      ];
+      pickClassScript body = concatStrings [
+        "newtype Box a = Box a\n",
+        "data Single a = Single a\n",
+        "data Opt a = None | Some a\n",
+        "class Pick a where { pick :: () -> a }\n",
+        "instance Pick Bool where { pick u = True }\n",
+        "instance Pick Int where { pick u = 40 }\n",
+        body,
+        "\nmain"
+      ];
+      expectInferenceMod label text = do {
+        result <- C.compileWithPrelude ImplicitPrelude "Main.emlf" (mlfHeader ++ text);
+        case result of {
+          Left (CompileError p message) ->
+            check (label ++ " (" ++ showPhase p ++ ": " ++ message ++ ")")
+              (eqString (showPhase p) (showPhase Inference));
+          Right _ -> check ("expected Inference rejection for " ++ label) False
+        }
+      }
+    };
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Single _) <- Single (\\z -> f z) = case p of { Single g -> g () + 2 }\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | p@(Single _) <- Single (\\z -> f z) = case p of { Single g -> g () + 2 }") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Single k) <- Single (\\z -> f z) = k () + 2\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Single k) <- Single (\\z -> f z) = (case p of { Single g -> g () }) + (k () - 38)\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain = case Single (\\z -> f z) of { p@(Single _) -> case p of { Single g -> g () + 2 } }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(_, _) <- ((\\z -> f z), 2) = case p of { (g, n) -> g () + n }\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | p@(a, b) <- ((\\z -> f z), 2) = (case p of { (g, n) -> g () + n }) + (a () - 40)") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(a, b) <- ((\\z -> f z), 2) = a () + b\n") 42;
+    mlfScriptInt (polyClassMod "data Opt a = None | Some a\nmain :: Int\nmain | p@(Some _) <- Some (\\z -> f z) = case p of { Some g -> g () + 2; None -> 0 }\n     | otherwise = 0\n") 42;
+    mlfScriptInt (polyClassScript "data Opt a = None | Some a\nmain :: Int\nmain | p@(Some k) <- Some (\\z -> f z) = (case p of { Some g -> g (); None -> 0 }) + (k () - 38)\n     | otherwise = 0") 42;
+    mlfScriptInt (polyClassMod "data Opt a = None | Some a\nmain :: Int\nmain | p@(Some k) <- (None :: Opt (() -> Int)) = k () + 2\n     | otherwise = 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | a@(Single (b@(Single _))) <- Single (Single (\\z -> f z)) = case a of { Single (Single g) -> g () + 2 }\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | a@(Single (b@(Single k))) <- Single (Single (\\z -> f z)) = (case b of { Single g -> g () }) + (k () - 38)") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box (Single _)) <- Box (Single (\\z -> f z)) = case p of { Box (Single g) -> g () + 2 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | Single (p@(Box _)) <- Single (Box (\\z -> f z)) = case p of { Box g -> g () + 2 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(\"ok\", _) <- ((\"ok\" :: String), (\\z -> f z)) = case p of { (_, g) -> g () + 2 }\n     | otherwise = 0\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box k) <- Box (\\z -> f z) = (case p of { Box g -> g () }) + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box (~(a, _))) <- Box ((\\z -> f z), 1) = (case p of { Box (g, _) -> g () }) + a 1\n") 42;
+    expectInferenceMod "strict p@(Single True) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | p@(Single True) <- Single (pick ()) = case p of { Single n -> n + 2 }\n     | otherwise = 0\n");
+    expectPhase "indexed strict p@(Single True) rejects cross-dictionary Bool vs Int via p"
+      ImplicitPrelude M.empty
+      (pickClassScript "main :: Int\nmain | p@(Single True) <- Single (pick ()) = case p of { Single n -> n + 2 }\n     | otherwise = 0")
+      Inference "";
+    expectInferenceMod "strict p@(Single k) rejects conflicting types across p and k"
+      (polyClassMod "main :: Int\nmain | p@(Single k) <- Single (\\z -> f z) = (case p of { Single g -> g () }) + k 1\n");
+    expectInferenceMod "strict p@(Box True) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | p@(Box True) <- Box (pick ()) = case p of { Box n -> n + 2 }\n     | otherwise = 0\n");
+    expectInferenceMod "outer as p@(~(Single True)) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | p@(~(Single True)) <- Single (pick ()) = case p of { Single n -> n + 2 }\n");
+    expectInferenceMod "outer as p@(Box (~(Single True))) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | p@(Box (~(Single True))) <- Box (Single (pick ())) = case p of { Box (Single n) -> n + 2 }\n");
+    expectInferenceMod "strict p@(True, _) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | p@(True, _) <- (pick (), 2) = case p of { (n, m) -> n + m }\n     | otherwise = 0\n");
+    expectInferenceMod "strict p@(Some True) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | p@(Some True) <- Some (pick ()) = case p of { Some n -> n + 2; None -> 0 }\n     | otherwise = 0\n");
+    expectInferenceMod "nested strict a@(Single (b@(Single True))) rejects cross-dictionary Bool vs Int via a"
+      (pickClassMod "main :: Int\nmain | a@(Single (b@(Single True))) <- Single (Single (pick ())) = case a of { Single (Single n) -> n + 2 }\n     | otherwise = 0\n");
+    expectInferenceMod "as over annotated var p@(k :: Bool) constrains p to Bool"
+      (pickClassMod "main :: Int\nmain | p@(k :: Bool) <- pick () = p + 2\n");
+    expectInferenceMod "lazy as over annotated var ~(p@(k :: Bool)) constrains p to Bool"
+      (pickClassMod "main :: Int\nmain | ~(p@(k :: Bool)) <- pick () = p + 2\n");
+    expectInferenceMod "ordinary case p@(Single True) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain = case Single (pick ()) of { p@(Single True) -> case p of { Single n -> n + 2 }; _ -> 0 }\n");
+    expectMissingInstance "dead strict p@(Single _) still demands C ()"
+      ("data Single a = Single a\n" ++ classDecl ++ "main | p@(Single _) <- Single (f ()) = 42\n");
+    expectMissingInstance "dead strict p@(_, _) still demands C ()"
+      (classDecl ++ "main | p@(_, _) <- (f (), 2) = 42\n");
+    expectMissingInstance "dead strict p@(Some _) still demands C ()"
+      ("data Opt a = None | Some a\n" ++ classDecl ++ "main | p@(Some _) <- Some (f ()) = 42\n     | otherwise = 0\n");
+    expectMissingInstance "dead nested strict a@(Single (b@(Single _))) still demands C ()"
+      ("data Single a = Single a\n" ++ classDecl ++ "main | a@(Single (b@(Single _))) <- Single (Single (f ())) = 42\n");
+    expectMissingInstance "dead strict p@(Single _) with polymorphic source rejects unconstrained C bot"
+      ("data Single a = Single a\n" ++ classDecl ++ "instance C () where { f u = 40 }\nmain :: Int\nmain | p@(Single _) <- Single (\\z -> f z) = 42\n");
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box _) <- Box (\\z -> f z) = case p of { Box g -> g () + 2 }\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box (Box _)) <- Box (Box (\\z -> f z)) = case p of { Box (Box g) -> g () + 2 }\n") 42;
+    expectInferenceMod "as over newtype wrapping annotated var p@(Box (k :: Bool)) constrains p to Box Bool"
+      (pickClassMod "main :: Int\nmain | p@(Box (k :: Bool)) <- Box (pick ()) = case p of { Box n -> n + 2 }\n");
+    expectInferenceMod "nested strict as a@(Single (b@(Single _))) shares one monomorphic type across a and b"
+      (polyClassMod "main :: Int\nmain | a@(Single (b@(Single _))) <- Single (Single (\\z -> f z)) = (case a of { Single (Single g) -> g () }) + (case b of { Single h -> h 1 })\n");
+    mlfScriptInt (polyClassMod "main :: Int\nmain | Single (p@(Single _)) <- Single (Single (\\z -> f z)) = case p of { Single g -> g () + 2 }\n") 42;
+    expectInferenceMod "inner strict as Single (p@(Single True)) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | Single (p@(Single True)) <- Single (Single (pick ())) = case p of { Single n -> n + 2 }\n     | otherwise = 0\n");
+    expectInferenceMod "newtype wrapping lazy-as Box (p@(~(Single True))) rejects cross-dictionary Bool vs Int via p"
+      (pickClassMod "main :: Int\nmain | Box (p@(~(Single True))) <- Box (Single (pick ())) = case p of { Single n -> n + 2 }\n");
+    mlfScriptInt
+      (concatStrings [
+        "data Box a = Box a\n",
+        "use :: Box (Box (forall a. a -> a)) -> Int\n",
+        "use outer | Box (Box f) <- outer = if f True then f 42 else 0\n",
+        "use (Box (Box (\\z -> z)))"
+      ])
+      42;
+    -- R6 P0: strict whole-value as-patterns bind via single-default SCase so
+    -- known impredicative scrutinee interfaces remain visible before ProjectCase
+    -- while preserving single-instantiation dictionary sharing and bottom safety.
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Box a = Box a\n",
+        "main :: Int\n",
+        "main = if (case (Box (\\x -> x) :: Box (forall a. a -> a)) of { p@(Box f) -> let { n = f 1 } in f True }) then 42 else 0\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Box a = Box a\n",
+        "if (case (Box (\\x -> x) :: Box (forall a. a -> a)) of { p@(Box f) -> let { n = f 1 } in f True }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Box a = Box a\n",
+        "main :: Int\n",
+        "main = if (case (Box (\\x -> x) :: Box (forall a. a -> a)) of { p@(Box f) -> case p of { Box _ -> let { n = f 1 } in f True } }) then 42 else 0\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Box a = Box a\n",
+        "if (case (Box (\\x -> x) :: Box (forall a. a -> a)) of { p@(Box f) -> case p of { Box _ -> let { n = f 1 } in f True } }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Choice a = L a | R a\n",
+        "main :: Int\n",
+        "main = if (case (L (\\x -> x) :: Choice (forall a. a -> a)) of { L f -> let { n = f 1 } in f True; p@(R _) -> False }) then 42 else 0\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Choice a = L a | R a\n",
+        "if (case (L (\\x -> x) :: Choice (forall a. a -> a)) of { L f -> let { n = f 1 } in f True; p@(R _) -> False }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Choice a = L a | R a\n",
+        "main :: Int\n",
+        "main = if (case (L (\\x -> x) :: Choice (forall a. a -> a)) of { p@(R _) -> False; L f -> let { n = f 1 } in f True }) then 42 else 0\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Choice a = L a | R a\n",
+        "if (case (L (\\x -> x) :: Choice (forall a. a -> a)) of { L f -> let { loop x = loop x } in let { n = f 1 } in f True; p@(R g) -> let { n = g 2 } in g False }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Choice a = L a | R a\n",
+        "if (case (L (\\x -> x) :: Choice (forall a. a -> a)) of { p@(R g) -> let { loop x = loop x } in let { n = g 2 } in g False; L f -> let { n = f 1 } in f True }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Box a = Box a\n",
+        "use :: Box (Box (forall a. a -> a)) -> Int\n",
+        "use outer | p@(Box (Box f)) <- outer = if f True then f 42 else 0\n",
+        "main :: Int\n",
+        "main = use (Box (Box (\\z -> z)))\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Box a = Box a\n",
+        "use :: Box (Box (forall a. a -> a)) -> Int\n",
+        "use outer | p@(Box (Box f)) <- outer = if f True then f 42 else 0\n",
+        "use (Box (Box (\\z -> z)))"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Box a = Box a\n",
+        "main :: Int\n",
+        "main = if (case (Box (Box (\\x -> x)) :: Box (Box (forall a. a -> a))) of { p@(Box (Box f)) -> let { n = f 1 } in f True }) then 42 else 0\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "data Choice a = L a | R a\n",
+        "use :: Choice (forall a. a -> a) -> Int\n",
+        "use c | p@(L f) <- c = if f True then f 42 else 0\n",
+        "      | otherwise = 0\n",
+        "main :: Int\n",
+        "main = use (L (\\z -> z))\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Choice a = L a | R a\n",
+        "use :: Choice (forall a. a -> a) -> Int\n",
+        "use c | p@(L f) <- c = if f True then f 42 else 0\n",
+        "      | otherwise = 0\n",
+        "use (L (\\z -> z))"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Choice a = L a | R a\n",
+        "if (case (L (\\x -> x) :: Choice (forall a. a -> a)) of { _ | False -> False; p@(L f) -> let { n = f 1 } in f True; R _ -> False }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Opt a = None | Some a\n",
+        "let { cond = True } in case (panic \"lazy-leading-case\" :: Opt Int) of { _ | cond -> 42; p@(Some _) -> 0; None -> 0 }"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype NBox a = NBox a\n",
+        "main | p@(NBox (k :: Bool)) <- (panic \"lazy-newtype-ann\" :: NBox Bool) = 42\n",
+        "main"
+      ])
+      42;
+    expectInferenceMod "deferred lazy-leading case still rejects cross-dictionary Bool vs Int in strict as fallback"
+      (pickClassMod "main :: Int\nmain = case Single (pick ()) of { _ | False -> 0; p@(Single True) -> case p of { Single n -> n + 2 }; _ -> 0 }\n");
+    expectInferenceMod "unannotated Box with strict as still keeps unknown field monomorphic"
+      "module Main where\nimport MLF.Primitive\ndata Box a = Box a\nmain :: Bool\nmain = case Box (\\x -> x) of { p@(Box f) -> let { n = f 1 } in f True }\n";
+    expectInferenceMod "later annotated argument through unannotated lambda with strict as cannot reopen projection"
+      "module Main where\nimport MLF.Primitive\ndata Box a = Box a\nmain :: Bool\nmain = (\\box -> case box of { p@(Box f) -> let { n = f 1 } in f True }) (Box (\\x -> x) :: Box (forall a. a -> a))\n";
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(~((x :: Int), k)) <- (1, \\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | ~(p@((x :: Int), k)) <- (1, \\z -> f z) = k () + k 1\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | p@(~((x :: Int), k)) <- (1, \\z -> f z) = k () + k 1") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | p@(Box (~((x :: Int), k))) <- Box (1, \\z -> f z) = k () + k 1\n") 42;
+    expectInferenceMod "as over lazy tuple with annotated Bool field p@(~((x :: Bool), _)) constrains p"
+      (pickClassMod "main :: Int\nmain | p@(~((x :: Bool), _)) <- (pick (), 1) = case p of { (n, _) -> n + 2 }\n");
+    expectInferenceMod "as over newtype lazy tuple with annotated Bool field p@(Box (~((x :: Bool), _))) constrains p"
+      (pickClassMod "main :: Int\nmain | p@(Box (~((x :: Bool), _))) <- Box (pick (), 1) = case p of { Box (n, _) -> n + 2 }\n");
+    mlfScriptInt
+      (concatStrings [
+        "data Single a = Single a\n",
+        "main | ",
+        concatStrings (map (\i -> "a" ++ showInt i ++ "@") (range 1 60)),
+        "(Single x) <- Single 42 = x\n",
+        "main"
+      ])
+      42;
+    -- R7 Clauses A/B/C/D: bindMonoScrutinee (WHNF-lazy 2-tuple wrapper),
+    -- narrowed S2 (>=2 non-wild arms or patNeedsShare), N (Choice (forall ...)),
+    -- --no-prelude, independent intermediate @-aliases over lazy inner patterns,
+    -- dead-witness scoping for annotated newtype leaves, and deep interleaved spines.
+    expectInferenceMod "Clause A: two named case arms reject cross-dictionary Pick Bool vs Pick Int"
+      (pickClassMod "main :: Int\nmain = case pick () of { x | x -> 0; y -> y + 2 }\n");
+    expectPhase "Clause A indexed: two named case arms reject cross-dictionary Pick Bool vs Pick Int"
+      ImplicitPrelude M.empty
+      (pickClassScript "main :: Int\nmain = case pick () of { x | x -> 0; y -> y + 2 }")
+      Inference "";
+    expectInferenceMod "R6 P0-A: named guard row plus strict as fallback rejects Pick Bool vs Pick Int"
+      (pickClassMod "main :: Int\nmain = case pick () of { x | (if x then False else True) -> 0; p@40 -> p + 2; _ -> 0 }\n");
+    expectPhase "R6 P0-A indexed: named guard row plus strict as fallback rejects Pick Bool vs Pick Int"
+      ImplicitPrelude M.empty
+      (pickClassScript "main :: Int\nmain = case pick () of { x | (if x then False else True) -> 0; p@40 -> p + 2; _ -> 0 }")
+      Inference "";
+    expectInferenceMod "R6 P0-A: named Single row plus strict as Single True rejects Pick Bool vs Pick Int"
+      (pickClassMod "main :: Int\nmain = case Single (pick ()) of { x | Single n <- x, n > 40 -> 0; p@(Single True) -> 42; _ -> 0 }\n");
+    expectPhase "R6 P0-A indexed: named Single row plus strict as Single True rejects Pick Bool vs Pick Int"
+      ImplicitPrelude M.empty
+      (pickClassScript "main :: Int\nmain = case Single (pick ()) of { x | Single n <- x, n > 40 -> 0; p@(Single True) -> 42; _ -> 0 }")
+      Inference "";
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "main :: Int\n",
+        "main = case ((\\x -> x) :: forall a. a -> a) of { _ | False -> 0; g -> if g True then g 42 else 0 }\n"
+      ])
+      42;
+    mlfScriptInt
+      "case ((\\x -> x) :: forall a. a -> a) of { _ | False -> 0; g -> if g True then g 42 else 0 }"
+      42;
+    expectInferenceMod "Clause A: two named arms on bare top-level forall instantiate shared scrutinee"
+      "module Main where\nimport MLF.Primitive\nmain :: Int\nmain = case ((\\x -> x) :: forall a. a -> a) of { f | False -> 0; g -> if g True then g 42 else 0 }\n";
+    expectPhase "Clause A indexed: two named arms on bare top-level forall instantiate shared scrutinee"
+      ImplicitPrelude M.empty
+      "case ((\\x -> x) :: forall a. a -> a) of { f | False -> 0; g -> if g True then g 42 else 0 }"
+      Inference "";
+    mlfScriptInt (polyClassMod "main :: Int\nmain = case Box (\\z -> f z) of { _ | False -> 0; Box k -> k () + k 1 }\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain = case Box (\\z -> f z) of { _ | False -> 0; Box k -> k () + k 1 }") 42;
+    mlfScriptInt "let { cond = True } in case (panic \"lazy-two-named\" :: Int) of { x | cond -> 42; y -> y + 1 }" 42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "newtype N a = N a\n",
+        "data Choice a = L a | R a\n",
+        "main :: Int\n",
+        "main = if (case (N (L (\\z -> z)) :: N (Choice (forall a. a -> a))) of { N _ | False -> False; N (L g) -> let { n = g 1 } in g True; p@(N (R _)) -> False }) then 42 else 0\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "data Choice a = L a | R a\n",
+        "if (case (N (L (\\z -> z)) :: N (Choice (forall a. a -> a))) of { _ | False -> False; N _ | False -> False; N (L g) -> let { n = g 1 } in g True; p@(N (R _)) -> False }) then 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "newtype N a = N a\n",
+        "main :: Int\n",
+        "main = case (N (\\z -> z) :: N (forall a. a -> a)) of { N _ | False -> 0; p@(N g) -> if g True then g 42 else 0 }\n"
+      ])
+      42;
+    do {
+      noPreludeRes <- C.compileWithPrelude NoImplicitPrelude "Main.emlf"
+        (concatStrings [
+          mlfHeader,
+          "module Main where\n",
+          "import MLF.Primitive\n",
+          "data Choice a = L a | R a\n",
+          "use :: Choice (forall a. a -> a) -> Int\n",
+          "use c = case c of { _ | False -> 0; p@(L g) -> if g True then g 42 else 0; R _ -> 0 }\n",
+          "main :: Int\n",
+          "main = use (L (\\x -> x))\n"
+        ]);
+      case noPreludeRes of {
+        Left err -> check ("Clause B NoPrelude bindMonoScrutinee failed: " ++ C.prettyError err) False;
+        Right compiled -> do {
+          state <- recursiveRight "Clause B NoPrelude runtime prep" (Runtime.prepare False (C.compiledTerm compiled));
+          check "Clause B NoPrelude bindMonoScrutinee evaluates to 42"
+            (case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase (C.compiledTerm compiled)) of {
+              Right (Runtime.RInteger 42) -> True;
+              _ -> False
+            })
+        }
+      }
+    };
+    -- Clause C: intermediate @-aliases independent of lazyInner failure + N (pick ()) + dead-witness scoping.
+    mlfScriptInt
+      (concatStrings [
+        "module Main where\n",
+        "import MLF.Primitive\n",
+        "newtype N a = N a\n",
+        "data Maybe a = Nothing | Just a\n",
+        "main :: Int\n",
+        "main | p@(N (q@(N (~(Just x))))) <- N (N (Nothing :: Maybe Int)) = case q of { N Nothing -> 42; _ -> 0 }\n"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "data Maybe a = Nothing | Just a\n",
+        "main | p@(N (q@(N (~(Just x))))) <- N (N (Nothing :: Maybe Int)) = case q of { N Nothing -> 42; _ -> 0 }\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "data Maybe a = Nothing | Just a\n",
+        "main | p@(N (q@(N (~(Just x))))) <- N (N (Nothing :: Maybe Int)) = case p of { N (N Nothing) -> 42; _ -> 0 }\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "data Maybe a = Nothing | Just a\n",
+        "main | p@(N (q@(N (~(Just x))))) <- N (N (Just 42)) = x\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "data Maybe a = Nothing | Just a\n",
+        "main | p@(N (q@(N (~(Just x))))) <- (panic \"boom\" :: N (N (Maybe Int))) = 42\n",
+        "main"
+      ])
+      42;
+    mlfPanic "Clause C: demanding x in p@(N (q@(N (~(Just x))))) on Nothing panics"
+      "newtype N a = N a\ndata Maybe a = Nothing | Just a\nmain | p@(N (q@(N (~(Just x))))) <- N (N (Nothing :: Maybe Int)) = x\nmain"
+      "Irrefutable pattern failed";
+    mlfPanic "Clause C: guard panic runs before source panic in lazy newtype spine"
+      "newtype N a = N a\ndata Maybe a = Nothing | Just a\nmain | p@(N (q@(N (~(Just x))))) <- (panic \"src-boom\" :: N (N (Maybe Int))), panic \"guard-boom\" = 1\n     | otherwise = 0\nmain"
+      "guard-boom";
+    mlfPanic "Clause C: N (Single _) forces outer Single"
+      "newtype N a = N a\ndata Single a = Single a\nmain | N (Single _) <- N (panic \"single-boom\" :: Single Int) = 42\nmain"
+      "single-boom";
+    expectInferenceMod "Clause C: N (pick ()) cross-row rejects Pick Bool vs Pick Int"
+      (pickClassMod "main :: Int\nmain = case Box (pick ()) of { Box x | x -> 0; Box y -> y + 2 }\n");
+    expectResolutionExact "Clause C: mid alias over nested newtype lazy string hook still rejects Eq StrNoEq"
+      "newtype N a = N a\ndata StrNoEq = StrNoEq\ninstance IsString StrNoEq where { fromString _ = StrNoEq }\nmain | p@(N (q@(N (~(\"ok\", _))))) <- N (N (StrNoEq, 42)) = case q of { N (_, n) -> n }\n"
+      ["no instance or given constraint for ", "Eq", "StrNoEq"];
+    mlfScriptInt (pickClassMod "main :: Int\nmain | Box (k :: Bool) <- Box (pick ()) = 42\n") 42;
+    mlfScriptInt (pickClassScript "main :: Int\nmain | Box (k :: Bool) <- Box (pick ()) = 42") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain | Box (Box (k :: Bool)) <- Box (Box (pick ())) = 42\n") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain | Box (~(k :: Bool)) <- Box (pick ()) = 42\n") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain | ~(Box (k :: Bool)) <- Box (pick ()) = 42\n") 42;
+    mlfScriptInt (pickClassMod "data Maybe a = Nothing | Just a\nmain :: Int\nmain | Box (~(Just (k :: Bool))) <- Box (Just (pick ())) = 42\n") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain | p@(Box (k :: Bool)) <- Box (pick ()) = 42\n") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain = case Box (Box (pick ())) of { Box (Box (k :: Bool)) -> 42 }\n") 42;
+    mlfScriptInt "newtype Box a = Box a\nmain | Box (k :: Bool) <- (panic \"boom\" :: Box Bool) = 42\nmain" 42;
+    expectResolutionExact "Clause C: dead N (k :: Bool) missing Pick Bool reports Pick Bool (not Pick bot)"
+      "newtype N a = N a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain | N (k :: Bool) <- N (pick ()) = 42\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectResolutionExact "Clause C: dead N (N (k :: Bool)) missing Pick Bool reports Pick Bool"
+      "newtype N a = N a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain | N (N (k :: Bool)) <- N (N (pick ())) = 42\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectResolutionExact "Clause C: dead N (~(k :: Bool)) missing Pick Bool reports Pick Bool"
+      "newtype N a = N a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain | N (~(k :: Bool)) <- N (pick ()) = 42\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectResolutionExact "Clause C: dead N (~(Just (k :: Bool))) missing Pick Bool reports Pick Bool"
+      "newtype N a = N a\ndata Maybe a = Nothing | Just a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain | N (~(Just (k :: Bool))) <- N (Just (pick ())) = 42\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    -- R8 P0: multi-row peelCommonNewtypePrefix witnesses annotated terminal
+    -- binder inside its own arm scope (keeping fallback outside and preserving
+    -- narrowed S2 + single lazy witness across False/runtime guards, double Box,
+    -- Box (~(k :: Bool)), indexed scripts, and panic laziness).
+    mlfScriptInt (pickClassMod "main :: Int\nmain = case Box (pick ()) of { Box (k :: Bool) | False -> 0; _ -> 42 }\n") 42;
+    mlfScriptInt (pickClassScript "main :: Int\nmain = case Box (pick ()) of { Box (k :: Bool) | False -> 0; _ -> 42 }") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain = let { cond = False } in case Box (pick ()) of { Box (k :: Bool) | cond -> 0; _ -> 42 }\n") 42;
+    mlfScriptInt (pickClassScript "main :: Int\nmain = let { cond = False } in case Box (pick ()) of { Box (k :: Bool) | cond -> 0; _ -> 42 }") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain = let { cond = True } in case Box (pick ()) of { Box (k :: Bool) | cond -> 42; _ -> 0 }\n") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain = let { cond = False } in case Box (Box (pick ())) of { Box (Box (k :: Bool)) | cond -> 0; _ -> 42 }\n") 42;
+    mlfScriptInt (pickClassScript "main :: Int\nmain = let { cond = False } in case Box (Box (pick ())) of { Box (Box (k :: Bool)) | cond -> 0; _ -> 42 }") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain = let { cond = False } in case Box (pick ()) of { Box (~(k :: Bool)) | cond -> 0; _ -> 42 }\n") 42;
+    mlfScriptInt (pickClassScript "main :: Int\nmain = let { cond = False } in case Box (pick ()) of { Box (~(k :: Bool)) | cond -> 0; _ -> 42 }") 42;
+    mlfScriptInt (pickClassMod "main :: Int\nmain = case Box (pick ()) of { Box (k :: Bool) | False -> let { dead = k } in 0; _ -> 42 }\n") 42;
+    mlfScriptInt "newtype Box a = Box a\nlet { cond = False } in case (panic \"boom\" :: Box Bool) of { Box (k :: Bool) | cond -> 0; _ -> 42 }" 42;
+    mlfScriptInt "newtype Box a = Box a\nlet { cond = False } in case (panic \"boom\" :: Box (Box Bool)) of { Box (Box (k :: Bool)) | cond -> 0; _ -> 42 }" 42;
+    mlfScriptInt "newtype Box a = Box a\nlet { cond = False } in case (panic \"boom\" :: Box Bool) of { Box (~(k :: Bool)) | cond -> 0; _ -> 42 }" 42;
+    expectResolutionExact "R8 P0: multi-row Box (k :: Bool) | False missing Pick Bool reports Pick Bool"
+      "newtype Box a = Box a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain = case Box (pick ()) of { Box (k :: Bool) | False -> 0; _ -> 42 }\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectPhase "R8 P0 indexed: multi-row Box (k :: Bool) | False missing Pick Bool reports Pick Bool"
+      ImplicitPrelude M.empty
+      "newtype Box a = Box a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain = case Box (pick ()) of { Box (k :: Bool) | False -> 0; _ -> 42 }\nmain"
+      Resolution "Pick Bool";
+    expectResolutionExact "R8 P0: multi-row Box (k :: Bool) | cond missing Pick Bool reports Pick Bool"
+      "newtype Box a = Box a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain = let { cond = False } in case Box (pick ()) of { Box (k :: Bool) | cond -> 0; _ -> 42 }\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectResolutionExact "R8 P0: multi-row double Box (Box (k :: Bool)) | cond missing Pick Bool reports Pick Bool"
+      "newtype Box a = Box a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain = let { cond = False } in case Box (Box (pick ())) of { Box (Box (k :: Bool)) | cond -> 0; _ -> 42 }\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectResolutionExact "R8 P0: multi-row Box (~(k :: Bool)) | cond missing Pick Bool reports Pick Bool"
+      "newtype Box a = Box a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain = let { cond = False } in case Box (pick ()) of { Box (~(k :: Bool)) | cond -> 0; _ -> 42 }\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    expectResolutionExact "R8 P0: multi-row Box (k :: Bool) | False dead local let missing Pick Bool reports Pick Bool"
+      "newtype Box a = Box a\nclass Pick a where { pick :: () -> a }\ninstance Pick Int where { pick _ = 1 }\nmain :: Int\nmain = case Box (pick ()) of { Box (k :: Bool) | False -> let { dead = k } in 0; _ -> 42 }\n"
+      ["no instance or given constraint for Main.Pick Bool"];
+    -- R8 pure-Bool case fast path preserves XLet lowering for unguarded True/False
+    -- while still rejecting Bool + named fallback dictionary splitting.
+    mlfScriptInt (pickClassMod "main :: Int\nmain = case pick () of { True -> 42; False -> 0 }\n") 42;
+    expectInferenceMod "R8: Bool pattern plus named fallback rejects Pick Bool vs Pick Int"
+      (pickClassMod "main :: Int\nmain = case pick () of { True -> 0; y -> y + 2 }\n");
+    expectInferenceMod "R8: guarded Bool pattern plus False rejects Pick Bool vs Pick Int"
+      (pickClassMod "main :: Int\nmain = case pick () of { True | False -> 0; y -> y + 2 }\n");
+    -- Clause D: deep interleaved @/N and N (~^40 k) chains.
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "main | ",
+        concatStrings (map (\i -> "a" ++ showInt i ++ "@(N (") (range 1 60)),
+        "x",
+        concatStrings (map (\_ -> "))") (range 1 60)),
+        " <- ",
+        concatStrings (map (\_ -> "N (") (range 1 60)),
+        "42",
+        concatStrings (map (\_ -> ")") (range 1 60)),
+        " = case a30 of { N _ -> x }\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "newtype N a = N a\n",
+        "main | N (",
+        concatStrings (map (\_ -> "~(") (range 1 40)),
+        "k",
+        concatStrings (map (\_ -> ")") (range 1 40)),
+        ") <- N 42 = k\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt "main | p@(~(\"ok\", _)) <- ((panic \"lazy-hook\" :: String), 42) = case p of { (_, n) -> n }\nmain" 42;
+    mlfScriptInt "main | p@(~(\"ok\", _)) <- ((\"no\" :: String), 42) = case p of { (_, n) -> n }\nmain" 42;
+    mlfScriptInt "newtype Box a = Box a\nmain | ~(p@(Box k)) <- Box (panic \"lazy-box-as\" :: Int) = case p of { Box _ -> 42 }\nmain" 42;
+    mlfScriptInt "main | ~(k@_) <- (panic \"lazy-tilde-as\" :: Int) = 42\nmain" 42;
+    expectMissingInstance "unused ~(k@_) pattern guard still demands C ()"
+      (classDecl ++ "main | ~(k@_) <- f () = 7\n");
+    expectMissingInstance "unused ~(a@(b@_)) pattern guard still demands C ()"
+      (classDecl ++ "main | ~(a@(b@_)) <- f () = 7\n");
+    expectMissingInstance "all-dead ~(p@(Box k)) still demands C ()"
+      ("newtype Box a = Box a\n" ++ classDecl ++ "main | ~(p@(Box k)) <- Box (f ()) = 42\n");
+    expectMissingInstance "all-dead ~(p@(a, b)) still demands C ()"
+      (classDecl ++ "main | ~(p@(a, b)) <- (f (), 2) = 42\n");
+    expectMissingInstance "all-dead ~(p@(Single k)) still demands C ()"
+      ("data Single a = Single a\n" ++ classDecl ++ "main | ~(p@(Single k)) <- Single (f ()) = 42\n");
+    expectMissingInstance "all-dead ~(p@(Box (q@(Wrap k)))) still demands C ()"
+      ("newtype Box a = Box a\nnewtype Wrap a = Wrap a\n" ++ classDecl ++ "main | ~(p@(Box (q@(Wrap k)))) <- Box (Wrap (f ())) = 42\n");
+    expectMissingInstance "dead local let on ~(a, b) projection still demands C ()"
+      (classDecl ++ "main | ~(a, b) <- (f (), 1) = let { dead = a } in 7\n");
+    expectMissingInstance "dead local let on Box k payload still demands C ()"
+      ("newtype Box a = Box a\n" ++ classDecl ++ "main | Box k <- Box (f ()) = let { dead = k } in 7\n");
+    expectMissingInstance "unused nested newtype Box (Wrap _) still demands C ()"
+      ("newtype Wrap a = Wrap a\nnewtype Box a = Box (Wrap a)\nclass C a where { f :: a -> Box Int }\nmain | Box (Wrap _) <- f () = 7\n");
+    expectMissingInstance "dead local let on outer as of newtype still demands C ()"
+      ("newtype Box a = Box a\n" ++ classDecl ++ "main | p@(Box _) <- Box (f ()) = let { dead = p } in 7\n");
+    expectResolutionExact "live outer as over lazy string hook with IsString-only type rejects Eq StrNoEq"
+      "data StrNoEq = StrNoEq\ninstance IsString StrNoEq where { fromString _ = StrNoEq }\nmain | p@(~(\"ok\", _)) <- (StrNoEq, 42) = case p of { (_, n) -> n }\n"
+      ["no instance or given constraint for ", "Eq", "StrNoEq"];
+    expectResolutionExact "dead outer as over lazy string hook with IsString-only type rejects Eq StrNoEq"
+      "data StrNoEq = StrNoEq\ninstance IsString StrNoEq where { fromString _ = StrNoEq }\nmain | p@(~(\"ok\", _)) <- (StrNoEq, 42) = 42\n"
+      ["no instance or given constraint for ", "Eq", "StrNoEq"];
+    expectResolutionExact "live outer as over Box lazy string hook with IsString-only type rejects Eq StrNoEq"
+      "newtype Box a = Box a\ndata StrNoEq = StrNoEq\ninstance IsString StrNoEq where { fromString _ = StrNoEq }\nmain | p@(Box (~(\"ok\", _))) <- Box (StrNoEq, 42) = case p of { Box (_, n) -> n }\n"
+      ["no instance or given constraint for ", "Eq", "StrNoEq"];
+    -- R3/R4 P0-B: signed local let/recursive bindings and qualified SAnn are
+    -- self-closing demand roots, while unsigned dead local lets and true dead
+    -- mutual SCCs stay dormant; signed shadowing does not satisfy outer guards.
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { h :: () -> Int; h = k } in 42\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | k <- (\\z -> f z) = let { h :: () -> Int; h = k } in 42") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { h :: () -> Int; h = k } in h () + 2\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { h1 :: () -> Int; h1 = k; h2 :: Int -> Int; h2 = k } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { h :: forall a. C a => a -> Int; h = k } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { t = k; h1 :: () -> Int; h1 = t; h2 :: Int -> Int; h2 = t } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { h :: Bool -> Int; h b = if b then k () else h True } in 42\n") 42;
+    mlfScriptInt (polyClassScript "main :: Int\nmain | k <- (\\z -> f z) = let { h :: Bool -> Int; h b = if b then k () else h True } in 42") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { dead = let { h1 :: () -> Int; h1 = k; h2 :: Int -> Int; h2 = k } in 1 } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { dead = let { t = k; h1 :: () -> Int; h1 = t; h2 :: Int -> Int; h2 = t } in 1 } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { dead = (k :: forall a. C a => a -> Int) } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = let { dead = (k :: forall a. C a => a -> Int) () } in 42\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | k <- (\\z -> f z) = (k :: forall a. C a => a -> Int) () + (k :: forall a. C a => a -> Int) 1\n") 42;
+    mlfScriptInt (polyClassMod "main :: Int\nmain | Box k <- Box (\\z -> f z) = let { h1 :: () -> Int; h1 = k; h2 :: Int -> Int; h2 = k } in 42\n") 42;
+    expectMissingInstance "signed local let shadowing outer missing guard variable still demands outer C ()"
+      (classDecl ++ "main | k <- f () = let { k :: Int; k = 1 } in k\n");
+    expectMissingInstance "signed local let missing C () still fails in Resolution"
+      (classDecl ++ "main | k <- (\\z -> f z) = let { h :: () -> Int; h = k } in 42\n");
+    expectMissingInstance "unrelated inner signature inside dead unsigned let still demands guard C ()"
+      (classDecl ++ "main | x <- f () = let { dead = let { h :: Int; h = 1 } in x } in 42\n");
+    -- R4 P1: single-pass demand graph stays linear on deeply nested signed/unsigned
+    -- lets (depth 25 would exceed 2^25 visits under dual-mode re-scanning).
+    mlfScriptInt
+      ("module Main where\nimport MLF.Primitive\nmain :: Int\nmain | k <- (1 :: Int) = addInt 0 " ++ buildEnSigned 25 "42" ++ "\n")
+      0;
+    mlfScriptInt
+      ("module Main where\nimport MLF.Primitive\nmain :: Int\nmain | k <- (1 :: Int) = addInt 0 " ++ buildEnUnsigned 25 "42" ++ "\n")
+      42;
+    mlfScriptInt
+      ("module Main where\nimport MLF.Primitive\nmain :: Int\nmain | k <- (1 :: Int) = let { dead = " ++ buildEnSigned 25 "42" ++ " } in addInt 42 0\n")
+      42;
+    expectResolutionExact "deeply nested E_25 reaching guard var at end leaf still rejects missing C ()"
+      (classDecl ++ "main | k <- f () = addInt 0 " ++ buildEnSigned 25 "k" ++ "\n")
+      ["no instance or given constraint for Main.C ()"];
+    -- R4 P2: multi-error compile first-error contrast locking stage, location, and order.
+    expectResolutionExact "multi-error guard branches report first branch error at line 7 col 12"
+      (concatStrings [
+        "class C a where { fc :: a -> Int }\n",
+        "class D a where { fd :: a -> Int }\n",
+        "answer :: Bool -> Int\n",
+        "answer b | b, _ <- fc () = 1\n",
+        "         | _ <- fd (1 :: Int) = 2\n",
+        "main = answer True\n"
+      ])
+      ["Main.emlf:7:12:", "no instance or given constraint for Main.C ()"];
+    expectResolutionExact "swapped multi-error guard branches report swapped first branch error at line 7 col 12"
+      (concatStrings [
+        "class C a where { fc :: a -> Int }\n",
+        "class D a where { fd :: a -> Int }\n",
+        "answer :: Bool -> Int\n",
+        "answer b | b, _ <- fd (1 :: Int) = 1\n",
+        "         | _ <- fc () = 2\n",
+        "main = answer True\n"
+      ])
+      ["Main.emlf:7:12:", "no instance or given constraint for Main.D Int"];
+    -- P2: true mutual-recursive SCCs (dead vs live, missing instance vs lazy positive)
+    expectMissingInstance "dead true mutual-recursive SCC still demands guard C ()"
+      (classDecl ++ "main | x <- f () = let { a z = if z then x else b True; b z = a z } in 7\n");
+    expectMissingInstance "live true mutual-recursive SCC demands guard C ()"
+      (classDecl ++ "main | x <- f () = let { a z = if z then x else b True; b z = a z } in a True\n");
+    mlfScriptInt
+      (concatStrings [
+        classDecl,
+        "instance C () where { f u = 42 }\n",
+        "main | x <- f () = let { a z = if z then x else b True; b z = a z } in a True\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      "main | x <- (panic \"lazy-scc\" :: Int) = let { a z = if z then x else b True; b z = a z } in 42\nmain"
+      42;
+    mlfScriptInt
+      (classDecl ++ "instance C () where { f u = 3 }\nmain | _ <- f (), ~_ <- f (), x <- f (), y@_ <- f (), (z :: Int) <- f () = 42\nmain")
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "main\n",
+        "  | _ <- (panic \"unused wild\" :: Int)\n",
+        "  , ~_ <- (panic \"unused lazy wild\" :: Int)\n",
+        "  , x <- (panic \"unused var\" :: Int)\n",
+        "  , y@_ <- (panic \"unused as\" :: Int)\n",
+        "  , (z :: Int) <- (panic \"unused ann\" :: Int)\n",
+        "  = 42\n",
+        "main"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "f a b\n",
+        "  | eqf <- (\\u v -> u == v)\n",
+        "  , eqf a b\n",
+        "  = 42\n",
+        "  | otherwise = 0\n",
+        "f 1 1"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "main\n",
+        "  | id' <- (\\z -> z)\n",
+        "  , id' True\n",
+        "  = id' 42\n",
+        "  | otherwise = 0\n",
+        "main"
+      ])
+      42;
+    mlfTypeError "main | (x :: Bool) <- (1 :: Int) = 7\nmain";
+
+    -- 3. P0-2: Coverage vs strictness separation (newtype/~pat laziness vs
+    --    single-ctor data/tuple/unit strictness, order, and [String] ground dispatch).
+    mlfScriptInt "newtype Box a = Box a\nf x | Box _ <- x = 42\nf (panic \"b\")" 42;
+    mlfScriptInt "newtype Box a = Box a\nf x | Box y <- x, False = y | otherwise = 42\nf (panic \"b\")" 42;
+    mlfScriptInt "newtype Wrap a = Wrap a\nnewtype Box a = Box (Wrap a)\nf x | Box (Wrap _) <- x = 42\nf (panic \"b\")" 42;
+    mlfScriptInt "data Single a = Single a\nnewtype Box a = Box a\nf x | Single (Box _) <- x = 42\nf (Single (panic \"b\"))" 42;
+    mlfScriptInt "data Maybe a = Nothing | Just a\nf x | ~(Just y) <- x = 42\nf Nothing" 42;
+    mlfPanic "demanding failed ~pat in guard panics with Irrefutable pattern failed"
+      "data Maybe a = Nothing | Just a\nf x | ~(Just y) <- x = y\nf Nothing"
+      "Irrefutable pattern failed";
+    expectPhase "lazy refutable pattern guard is irrefutable so next branch is unreachable"
+      ImplicitPrelude M.empty
+      "data Maybe a = Nothing | Just a\nf x | ~(Just y) <- x = y | otherwise = 42\nf Nothing"
+      Inference "unreachable guard branch";
+    mlfPanic "single-constructor data pattern guard forces outer constructor"
+      "data Single a = Single a\nf x | Single _ <- x = 42\nf (panic \"strict-single\")"
+      "strict-single";
+    mlfPanic "tuple pattern guard forces outer pair"
+      "f x | (_, _) <- x = 42\nf (panic \"strict-tuple\")"
+      "strict-tuple";
+    mlfPanic "unit pattern guard forces unit"
+      "f x | () <- x = 42\nf (panic \"strict-unit\")"
+      "strict-unit";
+    mlfPanic "newtype wrapping single-constructor data forces inner data"
+      "data Single a = Single a\nnewtype Box a = Box (Single a)\nf x | Box (Single _) <- x = 42\nf (panic \"strict-box-single\")"
+      "strict-box-single";
+    mlfPanic "newtype wrapping refutable data forces inner data"
+      "data Maybe a = Nothing | Just a\nnewtype Box a = Box (Maybe a)\nf x | Box (Just y) <- x = y | otherwise = 42\nf (panic \"strict-box-maybe\")"
+      "strict-box-maybe";
+    mlfScriptInt
+      "data Single a = Single a\nf x | False, Single _ <- x = 1 | otherwise = 42\nf (panic \"skipped-single\")"
+      42;
+    mlfPanic "Single _ before False still forces before False skips"
+      "data Single a = Single a\nf x | Single _ <- x, False = 1 | otherwise = 42\nf (panic \"forced-before-false\")"
+      "forced-before-false";
+    mlfScriptInt
+      (concatStrings [
+        "newtype Box a = Box a\n",
+        "g :: [String] -> Int\n",
+        "g xs = case xs of\n",
+        "  [\"a\"] | Box _ <- panic \"lazy-ground-newtype\" -> 42\n",
+        "  _ -> 0\n",
+        "g [\"a\"]"
+      ])
+      42;
+    mlfPanic "ground [String] dispatch still forces single-constructor data guard"
+      (concatStrings [
+        "data Single a = Single a\n",
+        "g :: [String] -> Int\n",
+        "g xs = case xs of\n",
+        "  [\"a\"] | Single _ <- panic \"strict-ground-single\" -> 42\n",
+        "  _ -> 0\n",
+        "g [\"a\"]"
+      ])
+      "strict-ground-single";
+
+    -- 4. P1: Arity first-error, duplicate pattern variables, shadowing, hygiene,
+    --    exhaustiveness/unreachability, overloaded strings, rank-2, instance methods.
+    expectPhase "arity mismatch beats non-exhaustive in pattern guard"
+      ImplicitPrelude M.empty
+      "data T = C Int Int | N\nf t | C y <- t = y\nf N"
+      Inference "constructor pattern arity mismatch: C";
+    expectPhase "nested arity mismatch reported in pattern guard"
+      ImplicitPrelude M.empty
+      "data Maybe a = Nothing | Just a\ndata T = C Int Int | N\nf t | Just (C y) <- t = y | otherwise = 0\nf Nothing"
+      Inference "constructor pattern arity mismatch: C";
+    expectPhase "as/lazy inner arity mismatch reported in pattern guard"
+      ImplicitPrelude M.empty
+      "data T = C Int Int | N\nf t | ~(p@(C y)) <- t = y\nf N"
+      Inference "constructor pattern arity mismatch: C";
+    expectPhase "zero-arg binding arity mismatch reported in pattern guard"
+      ImplicitPrelude M.empty
+      "data T = C Int Int | N\nmain | C y <- N = y | otherwise = 0\nmain"
+      Inference "constructor pattern arity mismatch: C";
+    expectPhase "newtype arity mismatch reported in pattern guard"
+      ImplicitPrelude M.empty
+      "newtype Box a = Box a\nf x | Box a b <- x = a\nf (Box 1)"
+      Inference "constructor pattern arity mismatch: Box";
+    expectPhase "duplicate variable in tuple pattern guard rejected"
+      ImplicitPrelude M.empty
+      "f x | (y, y) <- x = y\nf (1, 2)"
+      Inference "duplicate pattern variable";
+    expectPhase "duplicate variable in as-pattern guard rejected"
+      ImplicitPrelude M.empty
+      "f x | y@(y, _) <- x = 1\nf (1, 2)"
+      Inference "duplicate pattern variable";
+    expectPhase "duplicate variable in lazy pattern guard rejected"
+      ImplicitPrelude M.empty
+      "f x | ~(y, y) <- x = y\nf (1, 2)"
+      Inference "duplicate pattern variable";
+    expectPhase "duplicate variable in record pattern guard rejected"
+      ImplicitPrelude M.empty
+      "data Rec = Rec { rA :: Int, rB :: Int }\nf x | Rec { rA = y, rB = y } <- x = y\nf (Rec { rA = 1, rB = 2 })"
+      Inference "duplicate pattern variable";
+
+    -- Same-branch shadowing, double shadowing, compiler-prefix collision, local otherwise.
+    mlfScriptInt
+      "data Maybe a = Nothing | Just a\nf x | Just x <- Just 1, False = x | otherwise = x\nf 42"
+      42;
+    mlfScriptInt
+      "data Maybe a = Nothing | Just a\nf x | y <- x + 1, Just y <- Just (y + 1), y > 40 = y | otherwise = 0\nf 40"
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "f guardNext0 guardValue1\n",
+        "  | Just z <- guardValue1, z > 100 = z\n",
+        "  | otherwise = guardNext0\n",
+        "f 42 (Just 1)"
+      ])
+      42;
+    mlfScriptInt
+      "f x | otherwise <- False, otherwise = 1 | otherwise = x\nf 42"
+      42;
+    expectPhase "shadowing otherwise by pattern guard removes exhaustiveness"
+      ImplicitPrelude M.empty
+      "f x | otherwise <- False, otherwise = 1\nf 42"
+      Inference "non-exhaustive patterns";
+    expectPhase "True then irrefutable then False can still fail"
+      ImplicitPrelude M.empty
+      "f x | True, y <- x, False = y\nf 1"
+      Inference "non-exhaustive patterns";
+    expectPhase "irrefutable then unshadowed otherwise makes next branch unreachable"
+      ImplicitPrelude M.empty
+      "f x | y <- x, otherwise = y | otherwise = 0\nf 1"
+      Inference "unreachable guard branch";
+    expectPhase "newtype wrapping refutable constructor can fail"
+      ImplicitPrelude M.empty
+      "data Maybe a = Nothing | Just a\nnewtype Box a = Box (Maybe a)\nf x | Box (Just y) <- x = y\nf (Box Nothing)"
+      Inference "non-exhaustive patterns";
+    expectPhase "zero-arg binding with refutable guard requires fallback"
+      ImplicitPrelude M.empty
+      "data Maybe a = Nothing | Just a\nmain | Just y <- Nothing = y\nmain"
+      Inference "non-exhaustive patterns";
+    expectPhase "zero-arg binding with irrefutable guard rejects unreachable branch"
+      ImplicitPrelude M.empty
+      "newtype Box a = Box a\nmain | Box y <- Box 42 = y | otherwise = 0\nmain"
+      Inference "unreachable guard branch";
+
+    -- Overloaded strings (direct and non-direct), rank-2, instance methods, where.
+    mlfInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "g :: String -> Maybe Int -> (String, String) -> Int\n",
+        "g \"a\" (Just n) p | (\"x\", \"y\") <- p, n > 0 = n + 40\n",
+        "g _ _ _ = 1\n",
+        "g \"a\" (Just 2) (\"x\", \"y\") + g \"a\" (Just 2) (\"x\", \"z\") - 1"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "pick flag\n",
+        "  | Just f <- Just (\\z -> z), flag = f\n",
+        "  | otherwise = (\\z -> z)\n",
+        "if pick True True then pick False 42 else 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "use :: (forall a. a -> a) -> Int\n",
+        "use g = if g True then g 42 else 0\n",
+        "pick :: Bool -> (forall a. a -> a)\n",
+        "pick flag\n",
+        "  | Just f <- Just (\\z -> z), flag = f\n",
+        "  | otherwise = (\\z -> z)\n",
+        "use (pick True) + use (pick False) - 42"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "many x\n",
+        concatStrings (map (\i -> "  | Just y <- x, y == " ++ showInt i ++ " = " ++ showInt i ++ "\n") (range 1 25)),
+        "  | otherwise = 42\n",
+        "many (Just 999)"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "apply (f :: forall a. a -> a) x\n",
+        "  | Just y <- f (Just x), y > 0 = f y\n",
+        "  | otherwise = f 0\n",
+        "apply (\\z -> z) 42"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "class Run a where { run :: a -> Int }\n",
+        "instance Run (Maybe (Int, Int)) where\n",
+        "  run m\n",
+        "    | Just (a, b) <- m, a > 0 = a + b + bonus\n",
+        "    | otherwise = bonus\n",
+        "    where bonus = 2\n",
+        "run (Just (10, 30))"
+      ])
+      42;
+    check "shared-haskell-v1 continues to reject general pattern guards"
+      (reject "f x | y <- x = y" && reject "f x | (a, b) <- x = a")
   };
   mlfWaveF2Pr2Checks :: IO ();
   mlfWaveF2Pr2Checks = let {
@@ -6577,6 +7803,7 @@ module MLF.Tests.SharedFrontend where {
       mlfOperatorInterfaceChecks;
       mlfWaveF1aChecks;
       mlfWaveF1bGuardChecks;
+      mlfWaveF4aPatternGuardChecks;
       mlfWaveF2Pr1Checks;
       mlfWaveF2Pr2Checks;
       mlfWaveF2Pr3Checks;
