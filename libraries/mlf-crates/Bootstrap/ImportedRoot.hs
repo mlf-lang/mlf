@@ -170,8 +170,6 @@ parameter (name, mode, rhs) = case (mode, rhs) of
     Right (name, mode, C.desugar rhs)
   _ -> Left "direct import parameter is not an authenticated placeholder"
 
-data ImportedDeclaration = ImportedGraph String XName Int | ImportedEvidence String XName XType
-
 -- Only prenex bottom-bound schemes with a compound body and all binders
 -- present in the canonical traversal order have this direct embedding.
 evidenceTemplate datatypes first scheme =
@@ -233,30 +231,13 @@ evidenceTemplate datatypes first scheme =
                   Just (foldl (\ty (v, b) -> XForall v b ty) body bound, ordinal + n, kinds)
    in prefix 0 IM.empty [] [] scheme
 
-declareImported admitted datatypes definitions = do
-  gen <- C.newNode (GGen (-1)) Nothing Flexible
-  root <- C.newNode GBot (Just gen) Flexible
-  C.setNode gen (Node (GGen root) Nothing Flexible)
-  let allocate d@(key, mode, _) =
-        let ordinary = do
-              (n, binder, source, _) <- C.declareRecursive datatypes gen d
-              return (ImportedGraph n binder source, [])
-         in case (M.lookup compareString key admitted, mode) of
-              (Just checked, CheckRecursive (SAnnotation [] written)) ->
-                if not (C.sameType written (Separate.sourceSchemeIn M.empty False checked))
-                  then ordinary
-                  else do
-                    graph <- C.getGraph
-                    let first = advanceIdentity (G.nextId graph) 2
-                    case evidenceTemplate datatypes first checked of
-                      Nothing -> ordinary
-                      Just (rebuilt, width, kinds) -> do
-                        name <- C.freshName key
-                        C.setGraph (G.mkGraph (G.nodes graph) (G.links graph) (advanceIdentity first width))
-                        return (ImportedEvidence key name rebuilt, kinds)
-              _ -> ordinary
-  rows <- mapM allocate definitions
-  return (gen, root, map fst rows, concatMap snd rows)
+tryEvidenceImport admitted datatypes first (key, mode, _) =
+  case (M.lookup compareString key admitted, mode) of
+    (Just checked, CheckRecursive (SAnnotation [] written)) ->
+      if not (C.sameType written (Separate.sourceSchemeIn M.empty False checked))
+        then Nothing
+        else evidenceTemplate datatypes first checked
+    _ -> Nothing
 
 evidenceOnly slots signatures inner =
   let declared refs = IS.fromList (map V.toInt (Dependency.occurrenceGlobalIds (\_ -> refs) inner))
@@ -283,31 +264,6 @@ evidenceOnly slots signatures inner =
             )
             (zip slots signatures)
         )
-
-buildImported admitted datatypes ids definitions inner = do
-  (gen, root, imports, kinds) <- declareImported admitted datatypes definitions
-  let graphBinding imported = case imported of
-        ImportedGraph key name source -> Just (key, Poly name source)
-        _ -> Nothing
-      evidenceBinding imported = case imported of
-        ImportedEvidence _ name ty -> Just (name, ty)
-        _ -> Nothing
-      indexed slots project =
-        M.fromList
-          C.compareRefSlot
-          ( mapMaybe
-              ( \(i, row) ->
-                  mapOptional (i,) (project row)
-              )
-              (zip slots imports)
-          )
-      scope = case ids of
-        Nothing -> C.BindingEnv (M.fromList compareString (mapMaybe graphBinding imports)) M.empty
-        Just slots -> C.BindingEnv M.empty (indexed slots (\row -> mapOptional snd (graphBinding row)))
-      evidence = case ids of Nothing -> M.empty; Just slots -> indexed slots evidenceBinding
-  continuation <- C.buildInWithEvidence evidence datatypes M.empty (Just gen) scope (C.desugar inner)
-  proof <- C.edge (C.generalization continuation) root
-  return (Typed gen (FRecursive [] continuation proof), imports, kinds)
 
 generate selected =
   generateWith
@@ -360,7 +316,7 @@ generateUsingWithCache compact known memo validateInput slots signatures program
                   signatures
                 definitions <- traverseEither parameter parameters
                 let admitted = case (compact, ids) of (True, Just actual) -> evidenceOnly actual signatures inner; _ -> M.empty
-                result <- C.startGenerationWithCacheUsing True memo (buildImported admitted datatypes ids definitions inner)
+                result <- C.startImportedGenerationWithCacheUsing True memo datatypes ids (tryEvidenceImport admitted datatypes) definitions (C.desugar inner)
                 case result of
                   ((typed, imports, allocated), C.Generation graph equalities steps, cache) -> do
                     validate graph
@@ -381,8 +337,8 @@ verifyImportedParameter types (imported, (stable, expected)) =
         ensure (T.alphaEq actual expected) ("direct import declaration changed its contract: " ++ key)
         Right (name, expected)
    in case imported of
-        ImportedGraph key name source -> verify key name (E.schemeTypeIn types source)
-        ImportedEvidence key name actual -> verify key name actual
+        C.ImportedGraph key name source -> verify key name (E.schemeTypeIn types source)
+        C.ImportedEvidence key name actual -> verify key name actual
 
 finishUsing = finishUsingChecked Checked.check
 

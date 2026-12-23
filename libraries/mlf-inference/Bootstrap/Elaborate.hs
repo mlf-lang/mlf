@@ -795,9 +795,8 @@ evidenceRequests context outer locals typed rest =
               FLambda _ _ body _ -> child body rest
               FBindDictionaries _ body _ -> child body rest
               FApply a b _ _ -> child a (child b rest)
-              FApplyVariable _ _ argument _ -> child argument rest
+              FApplySpine _ arguments -> foldr (\(argument, _) tail -> child argument tail) rest arguments
               FApplyDictionaries _ _ _ -> rest
-              FApplyGroundDictionaries _ _ arguments -> foldr (\(argument, _) tail -> child argument tail) rest arguments
               FApplyPrimitive _ _ arguments ->
                 foldr
                   ( \operand tail -> case operand of
@@ -965,17 +964,22 @@ elaborateWithinScoped context datatypes evidence solver outer typed =
               a' <- childEdge a ea
               b' <- childEdge b eb
               Right (XApp a' b')
-          FApplyVariable name use argument proof -> do
-            function <- instantiateEdgeScoped context datatypes solver scope (XVarTerm name) use
-            operand <- childEdge argument proof
-            Right (XApp function operand)
+          FApplySpine head arguments ->
+            let applyAll acc remaining = case remaining of
+                  [] -> Right acc
+                  (argument, proof) : rest -> case childEdge argument proof of
+                    Left message -> Left message
+                    Right operand ->
+                      let next = XApp acc operand
+                       in seq next (applyAll next rest)
+             in do
+                  function <- case head of
+                    SpineVariable name proof -> instantiateEdgeScoped context datatypes solver scope (XVarTerm name) proof
+                    SpineConstructor ctor ids -> Right (XConstructor ctor (map (referenceIn context) ids))
+                  applyAll function arguments
           FApplyDictionaries f proof arguments -> do
             function <- instantiateEdgeScoped context datatypes solver scope (XVarTerm f) proof
             Right (foldl (\value name -> XApp value (XVarTerm name)) function arguments)
-          FApplyGroundDictionaries f proof arguments -> do
-            function <- instantiateEdgeScoped context datatypes solver scope (XVarTerm f) proof
-            operands <- mapM (\(argument, edge) -> childEdge argument edge) arguments
-            Right (foldl XApp function operands)
           FApplyPrimitive primitive types arguments -> do
             operands <-
               mapM
