@@ -1407,24 +1407,27 @@ guarded rows =
     (Just condition, body) : rest ->
       mapEither (conditional condition body) (guarded rest)
 
--- Match the surface tokens before pattern normalization. In particular,
--- C x without an arrow is still an expression, and (C x) is not a head.
-mlfGuardPattern :: Parser SPattern
-mlfGuardPattern = do
-  con <- upperIdentifier
-  name <- lowerIdentifier
-  pToken "<-"
-  pPure (constructorPattern (sharedSourceName con) [SDefaultPattern (Just name)])
+data GuardQualifier
+  = GuardPattern SPattern SExpr
+  | GuardCondition SExpr
 
-mlfGuardQualifier :: Parser (SExpr -> SExpr -> SExpr)
+applyGuardQualifier :: GuardQualifier -> SExpr -> SExpr -> SExpr
+applyGuardQualifier qualifier continuation fallback = case qualifier of
+  GuardPattern pat source ->
+    SGuard (SBoolLit True) (Surface.guardMatch source pat continuation) fallback
+  GuardCondition cond -> SGuard cond continuation fallback
+
+-- Match a full pattern only when followed by <-. Expressions without <-
+-- (including C x == y, -1 == n, (x :: Bool), or records) backtrack to expr.
+mlfGuardQualifier :: Parser GuardQualifier
 mlfGuardQualifier =
   pChoice
     ( do
-        pat <- pTry mlfGuardPattern
+        pat <- pTry (pBefore patternP (pToken "<-"))
         source <- pExpecting "expression after <- in pattern guard" expr
-        pPure (\body -> SGuard (SBoolLit True) (Surface.guardMatch source pat body))
+        pPure (GuardPattern pat source)
     )
-    (pMap SGuard expr)
+    (pMap GuardCondition expr)
 
 -- Commas extend only the success path. The first qualifier owns the
 -- next branch, outside all the bindings introduced by this branch.
@@ -1436,12 +1439,13 @@ mlfGuardBranch delimiter =
     more <- pMany (pThen (pToken ",") (pExpecting "guard qualifier after comma" mlfGuardQualifier))
     pSatisfy (eqString delimiter) (delimiter ++ " after guard condition")
     body <- pExpecting ("expression after " ++ delimiter ++ " in guarded branch") expr
-    pPure (first (foldr (\qualifier rest -> qualifier rest SGuardFail) body more))
+    let tailExpr = foldlStrict (\rest qualifier -> applyGuardQualifier qualifier rest SGuardFail) body (reverse more)
+    seq tailExpr (pPure (\next -> applyGuardQualifier first tailExpr next))
 
 mlfGuardedBranches :: String -> Parser SExpr
 mlfGuardedBranches delimiter =
   pMap
-    (foldr (\branch rest -> branch rest) SGuardFail)
+    (\branches -> foldlStrict (\rest branch -> branch rest) SGuardFail (reverse branches))
     (pSome (mlfGuardBranch delimiter))
 
 letExpr :: Parser SExpr

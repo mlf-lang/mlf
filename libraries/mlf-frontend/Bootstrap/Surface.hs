@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Surface where
 
@@ -16,6 +16,7 @@ import qualified Bootstrap.Dependency as Dependency
 import qualified Bootstrap.Desugar as Desugar
 import Bootstrap.Fresh
 import qualified Bootstrap.IndexVec as V
+import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Resolved as R
@@ -94,11 +95,60 @@ closeSourceInstances values instances =
           )
    in mapM (closeSourceInstance values valueMap) instances
 
+-- Collect every binder in a pattern in source order in O(N) time and O(1)
+-- stack, avoiding Desugar.hs's per-node concatMap list copies on deep spines.
+patternBindersInOrder :: SPattern -> [Either String Binder]
+patternBindersInOrder root =
+  let addMaybes wrap revAcc items =
+        foldlStrict
+          (\acc m -> case m of Nothing -> acc; Just x -> let next = wrap x : acc in seq next next)
+          revAcc
+          items
+      go revAcc pending = case pending of
+        [] -> reverse revAcc
+        pat : rest -> case pat of
+          SLocalAsPattern binder inner -> go (Right binder : revAcc) (inner : rest)
+          SAsPattern name inner -> go (Left name : revAcc) (inner : rest)
+          SLazyPattern inner -> go revAcc (inner : rest)
+          SDefaultPattern (Just n) -> go (Left n : revAcc) rest
+          SLocalVariablePattern binder -> go (Right binder : revAcc) rest
+          SAnnotatedPattern n _ -> go (Left n : revAcc) rest
+          SLocalAnnotatedPattern binder _ -> go (Right binder : revAcc) rest
+          SConstructorPattern _ fields ->
+            let next = addMaybes Left revAcc fields
+             in seq next (go next rest)
+          SLocalConstructorPattern _ fields ->
+            let next = addMaybes Right revAcc fields
+             in seq next (go next rest)
+          SNestedPattern _ fields -> go revAcc (append fields rest)
+          SInfixPatternChain first items -> go revAcc (first : append (map snd items) rest)
+          SRecordPattern _ fields -> go revAcc (append (map snd fields) rest)
+          _ -> go revAcc rest
+   in go [] [root]
+
 patternVariables :: SPattern -> [String]
-patternVariables = Desugar.patternVariables
+patternVariables pattern =
+  map
+    (\v -> case v of Left n -> n; Right (Binder _ spelling) -> spelling)
+    (patternBindersInOrder pattern)
 
 lexicalPatternVariables :: SPattern -> [String]
-lexicalPatternVariables = Desugar.lexicalPatternVariables
+lexicalPatternVariables pattern =
+  reverse
+    ( foldlStrict
+        (\acc v -> case v of Left n -> n : acc; Right _ -> acc)
+        []
+        (patternBindersInOrder pattern)
+    )
+
+patternLocalBinders :: SPattern -> [Binder]
+patternLocalBinders pattern =
+  reverse
+    ( foldlStrict
+        (\acc v -> case v of Left _ -> acc; Right b -> b : acc)
+        []
+        (patternBindersInOrder pattern)
+    )
 
 patternTermRefs :: SPattern -> [TermRef]
 patternTermRefs = Desugar.patternTermRefs
@@ -281,10 +331,9 @@ bindValues values body =
         then Left "duplicate value declaration"
         else
           if any hasLocal edges
-            then
-              wrapIndexed table (M.fromDistinctAscList edges) (Dependency.components edges) body
-            -- In the absence of local edges, lexical DFS closes each root immediately.
-            else Right (foldr bindSingle body ordered)
+            then wrapIndexed table (M.fromDistinctAscList edges) (Dependency.components edges) body
+            else -- In the absence of local edges, lexical DFS closes each root immediately.
+              Right (foldr bindSingle body ordered)
 
 -- Independently lowered source and generated rows may introduce or remove
 -- dependencies. Only references to IDs in this group can close its SCC.
@@ -713,7 +762,7 @@ lowerWithNewtypes newtypes env expression =
         SRecordUpdate _ _ -> freshFail "record update escaped frontend lowering"
         SGuard _ _ _ -> do
           lowered <- lowerGuardRhsWithNewtypes newtypes env expression
-          resolveGuardRhs Nothing lowered
+          resolveGuardRhs Nothing newtypes env Nothing lowered
         SGuardFail -> freshFail "non-exhaustive patterns"
         SFixityScope _ _ -> freshFail "local fixity scope escaped frontend lowering"
         SLocalLambda binder a body -> fmap (SLocalLambda binder a) (go body)
@@ -741,7 +790,7 @@ lowerWithNewtypes newtypes env expression =
             value <- go a
             freshPure (SSignature value ty)
         SLocalRec defs body -> do
-          ds <- mapM (\(b, mode, rhs) -> fmap (b, mode,) (go rhs)) defs
+          ds <- mapM (\(b, mode, rhs) -> fmap (b,mode,) (go rhs)) defs
           fmap (SLocalRec ds) (go body)
         SLetRec definitions body ->
           do
@@ -799,6 +848,14 @@ lowerWithNewtypes newtypes env expression =
                 freshPure (SCase value lowered)
               else do
                 name <- freshName "matchValue"
+                let isPureBoolCase =
+                      not (null branches)
+                        && all (\(SAlternative p b) -> isBool p && not (hasGuardedRhs b)) branches
+                    needsMono =
+                      not isPureBoolCase
+                        && ( atLeastTwoNonWild branches
+                               || any (\(SAlternative p _) -> patNeedsShare (classifyPattern newtypes p)) branches
+                           )
                 body <-
                   matchingForWithNewtypes
                     Nothing
@@ -806,7 +863,9 @@ lowerWithNewtypes newtypes env expression =
                     env
                     [SVar name]
                     (map (\(SAlternative p b) -> ([p], b)) branches)
-                freshPure (SLet name value body)
+                if needsMono
+                  then freshPure (bindMonoScrutinee name value body)
+                  else freshPure (SLet name value body)
         SDo _ _ -> go (Desugar.desugarDo expression)
         _ -> freshPure expression
 
@@ -836,7 +895,7 @@ lowerSingleEquation = lowerSingleEquationWithNewtypes Set.empty
 lowerSingleEquationWithNewtypes :: Set String -> DataEnv -> [SPattern] -> SExpr -> Fresh SExpr
 lowerSingleEquationWithNewtypes newtypes env patterns rhs =
   let names = concatMap patternVariables patterns
-      slots = map (\(Binder i _) -> V.toInt i) (concatMap Desugar.equationBinders patterns)
+      slots = map (\(Binder i _) -> V.toInt i) (concatMap patternLocalBinders patterns)
    in if ( length names
              /= Set.size (Set.fromList compareString names)
              || length slots
@@ -986,7 +1045,7 @@ matchingForWithNewtypes mode newtypes env values equations =
   if any
     ( \(patterns, _) ->
         let names = concatMap patternVariables patterns
-            slots = map (\(Binder i _) -> V.toInt i) (concatMap Desugar.equationBinders patterns)
+            slots = map (\(Binder i _) -> V.toInt i) (concatMap patternLocalBinders patterns)
          in ( length names
                 /= Set.size (Set.fromList compareString names)
                 || length slots
@@ -1048,14 +1107,39 @@ replace column fields values =
 rowPatterns :: MatchRow -> [SPattern]
 rowPatterns (MatchRow ps _ _) = ps
 
+data MatrixHint
+  = MatrixOrdinary
+  | MatrixGuardResolved !(Set String) !IntSet !Bool
+
+hintResolvedLeaves :: MatrixHint -> Bool
+hintResolvedLeaves hint = case hint of
+  MatrixOrdinary -> False
+  MatrixGuardResolved _ _ _ -> True
+
+clearOuterCovered :: MatrixHint -> MatrixHint
+clearOuterCovered hint = case hint of
+  MatrixOrdinary -> MatrixOrdinary
+  MatrixGuardResolved usedLex usedSlots _ -> MatrixGuardResolved usedLex usedSlots False
+
 matrix :: Maybe SType -> DataEnv -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
 matrix mode = matrixWithNewtypes mode Set.empty
 
 matrixWithNewtypes :: Maybe SType -> Set String -> DataEnv -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
-matrixWithNewtypes mode newtypes env values rows =
-  let ordinary = do
-        normalized <- mapM (normalizeRowWithNewtypes newtypes env values) rows
-        matrixReadyWithNewtypes mode newtypes env values normalized
+matrixWithNewtypes = matrixWithNewtypesMode MatrixOrdinary
+
+matrixWithNewtypesMode :: MatrixHint -> Maybe SType -> Set String -> DataEnv -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
+matrixWithNewtypesMode hint mode newtypes env values rows =
+  let ordinary = case (values, rows) of
+        ([value], [MatchRow [pattern] body rowIndex]) ->
+          case peelNewtypeSpine newtypes pattern of
+            NewtypeSpine steps@(_ : _) tailAs leaf ->
+              lowerSingleNewtypeSpine hint mode newtypes env value steps tailAs leaf body rowIndex
+            _ -> do
+              (normPat, normBody, nextHint) <- normalizePatternWithNewtypesMode hint newtypes env value pattern body
+              matrixReadyWithNewtypesMode nextHint mode newtypes env values [MatchRow [normPat] normBody rowIndex]
+        _ -> do
+          normalized <- mapM (normalizeRowWithNewtypesMode hint newtypes env values) rows
+          matrixReadyWithNewtypesMode (clearOuterCovered hint) mode newtypes env values normalized
       bareTail (MatchRow patterns body index) = case patterns of
         SDefaultPattern Nothing : rest -> Just (MatchRow rest body index)
         _ -> Nothing
@@ -1063,7 +1147,7 @@ matrixWithNewtypes mode newtypes env values rows =
         (_ : rest, _ : _) -> case mapM bareTail rows of
           -- Every row ignores this column. Source binders, generated constructor
           -- fields, row order and fresh names remain owned by their original arms.
-          Just shorter -> matrixWithNewtypes mode newtypes env rest shorter
+          Just shorter -> matrixWithNewtypesMode (clearOuterCovered hint) mode newtypes env rest shorter
           Nothing -> ordinary
         _ -> ordinary
 
@@ -1071,42 +1155,512 @@ normalizeRow :: DataEnv -> [SExpr] -> MatchRow -> Fresh MatchRow
 normalizeRow = normalizeRowWithNewtypes Set.empty
 
 normalizeRowWithNewtypes :: Set String -> DataEnv -> [SExpr] -> MatchRow -> Fresh MatchRow
-normalizeRowWithNewtypes newtypes env values (MatchRow patterns body rowIndex) = do
+normalizeRowWithNewtypes = normalizeRowWithNewtypesMode MatrixOrdinary
+
+normalizeRowWithNewtypesMode :: MatrixHint -> Set String -> DataEnv -> [SExpr] -> MatchRow -> Fresh MatchRow
+normalizeRowWithNewtypesMode hint newtypes env values (MatchRow patterns body rowIndex) = do
   result <-
     foldM
       ( \(done, b) (value, pattern) -> do
-          normalized <- normalizePatternWithNewtypes newtypes env value pattern b
-          case normalized of { (p, rhs) -> freshPure (p : done, rhs) }
+          (p, rhs, _) <- normalizePatternWithNewtypesMode (clearOuterCovered hint) newtypes env value pattern b
+          freshPure (p : done, rhs)
       )
       ([], body)
       (zip values patterns)
-  case result of { (ps, b) -> freshPure (MatchRow (reverse ps) b rowIndex) }
+  case result of (ps, b) -> freshPure (MatchRow (reverse ps) b rowIndex)
 
 normalizePattern :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh (SPattern, SExpr)
 normalizePattern = normalizePatternWithNewtypes Set.empty
 
 normalizePatternWithNewtypes :: Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh (SPattern, SExpr)
-normalizePatternWithNewtypes newtypes env value pattern body = case pattern of
-  SLocalAsPattern binder inner -> normalizePatternWithNewtypes newtypes env value inner (SLocalLet binder value body)
-  SAsPattern name inner -> normalizePatternWithNewtypes newtypes env value inner (SLet name value body)
-  SLazyPattern inner -> do b <- lazyPatternBindingsWithNewtypes newtypes env value inner body; freshPure (wild, b)
-  _ -> freshPure (pattern, body)
+normalizePatternWithNewtypes newtypes env value pattern body = do
+  (p, rhs, _) <- normalizePatternWithNewtypesMode MatrixOrdinary newtypes env value pattern body
+  freshPure (p, rhs)
+
+peelOuterAs :: SPattern -> ([Either String Binder], SPattern)
+peelOuterAs pat =
+  let go acc p = case p of
+        SAsPattern n inner -> go (Left n : acc) inner
+        SLocalAsPattern b inner -> go (Right b : acc) inner
+        _ -> (reverse acc, p)
+   in go [] pat
+
+bindOuterAs :: SExpr -> [Either String Binder] -> SExpr -> SExpr
+bindOuterAs val binders body =
+  foldlStrict
+    (\acc b -> case b of Left n -> SLet n val acc; Right binder -> SLocalLet binder val acc)
+    body
+    (reverse binders)
+
+-- Bind a shared scrutinee via a lazy 2-tuple wrapper so it stays WHNF-lazy
+-- (never forcing bottoms before matching), enters the branch as a single
+-- QualifiedKnown binding (Classes.hs:3485-3505), and projects outer datatype /
+-- newtype interfaces before body ProjectCase barriers via the bare Parameter
+-- DeclaredPoly outer root proxy (Constraint.hs:2177-2183,2206-2240).
+bindMonoScrutinee :: String -> SExpr -> SExpr -> SExpr
+bindMonoScrutinee tmp source body =
+  SCase
+    (SApp (SApp (SConstructor "(,)") source) (SConstructor "()"))
+    [SAlternative (SConstructorPattern "(,)" [Just tmp, Nothing]) body]
+
+-- True iff at least two alternatives have patterns other than a bare wildcard
+-- (SDefaultPattern Nothing). Counts up to 2 without inspecting RHSs or guards.
+atLeastTwoNonWild :: [SAlternative] -> Bool
+atLeastTwoNonWild =
+  let go seen alts = case alts of
+        [] -> False
+        SAlternative (SDefaultPattern Nothing) _ : rest -> go seen rest
+        _ : rest ->
+          if seen >= (1 :: Int)
+            then True
+            else let next = seen + 1 in seq next (go next rest)
+   in go 0
+
+data SpineFrame
+  = SpineAs
+  | SpineLazy
+  | SpineNewtype
+
+-- Single-pass structural summary along the unary @ / ~ / newtype spine:
+--   exposedAnn: an inner :: annotation not isolated by a non-var-like ~pat
+--   varLike:    only variables, wildcards, @, ::, and ~
+--   asWithAnn:  var-like pattern containing @ over ::
+--   pureLazy:   no strict discrimination outside ~ and no @ over exposed ::
+--   needsShare: combines @ with strict discrimination or exposed :: at this
+--               scrutinee (directly or through pure newtype unwraps)
+data PatternInfo = PatternInfo !Bool !Bool !Bool !Bool !Bool
+
+patNeedsShare :: PatternInfo -> Bool
+patNeedsShare (PatternInfo _ _ _ _ needsShare) = needsShare
+
+classifyPattern :: Set String -> SPattern -> PatternInfo
+classifyPattern newtypes root =
+  let step (PatternInfo exposedAnn varLike asWithAnn pureLazy needsShare) frame = case frame of
+        SpineAs ->
+          let nextPure = not exposedAnn && pureLazy
+           in PatternInfo exposedAnn varLike exposedAnn nextPure (not nextPure)
+        SpineLazy ->
+          if varLike
+            then PatternInfo exposedAnn True asWithAnn (not asWithAnn) asWithAnn
+            else PatternInfo False False False True False
+        SpineNewtype ->
+          PatternInfo exposedAnn False False pureLazy needsShare
+      descend frames pat = case pat of
+        SAsPattern _ inner -> descend (SpineAs : frames) inner
+        SLocalAsPattern _ inner -> descend (SpineAs : frames) inner
+        SLazyPattern inner -> descend (SpineLazy : frames) inner
+        SNestedPattern ctor [sub] ->
+          if Set.member compareString ctor newtypes
+            then descend (SpineNewtype : frames) sub
+            else foldlStrict step (PatternInfo False False False False False) frames
+        SDefaultPattern _ ->
+          foldlStrict step (PatternInfo False True False True False) frames
+        SLocalVariablePattern _ ->
+          foldlStrict step (PatternInfo False True False True False) frames
+        SAnnotatedPattern _ _ ->
+          foldlStrict step (PatternInfo True True False True False) frames
+        SLocalAnnotatedPattern _ _ ->
+          foldlStrict step (PatternInfo True True False True False) frames
+        SConstructorPattern ctor [_] ->
+          let isNewtype = Set.member compareString ctor newtypes
+           in foldlStrict step (PatternInfo False False False isNewtype False) frames
+        SLocalConstructorPattern ctor [_] ->
+          let isNewtype = Set.member compareString ctor newtypes
+           in foldlStrict step (PatternInfo False False False isNewtype False) frames
+        _ ->
+          foldlStrict step (PatternInfo False False False False False) frames
+   in descend [] root
+
+data NewtypeStep = NewtypeStep ![Either String Binder] !String
+
+data NewtypeSpine = NewtypeSpine ![NewtypeStep] ![Either String Binder] !SPattern
+
+peelNewtypeSpine :: Set String -> SPattern -> NewtypeSpine
+peelNewtypeSpine newtypes root =
+  let go revSteps curAs pat = case pat of
+        SAsPattern n inner -> go revSteps (Left n : curAs) inner
+        SLocalAsPattern b inner -> go revSteps (Right b : curAs) inner
+        SNestedPattern ctor [sub] ->
+          if Set.member compareString ctor newtypes
+            then go (NewtypeStep (reverse curAs) ctor : revSteps) [] sub
+            else NewtypeSpine (reverse revSteps) (reverse curAs) pat
+        SConstructorPattern ctor [field] ->
+          if Set.member compareString ctor newtypes
+            then NewtypeSpine (reverse (NewtypeStep (reverse curAs) ctor : revSteps)) [] (SDefaultPattern field)
+            else NewtypeSpine (reverse revSteps) (reverse curAs) pat
+        SLocalConstructorPattern ctor [field] ->
+          if Set.member compareString ctor newtypes
+            then NewtypeSpine (reverse (NewtypeStep (reverse curAs) ctor : revSteps)) [] (maybe wild SLocalVariablePattern field)
+            else NewtypeSpine (reverse revSteps) (reverse curAs) pat
+        _ -> NewtypeSpine (reverse revSteps) (reverse curAs) pat
+   in go [] [] root
+
+spineHasAnyAs :: [NewtypeStep] -> [Either String Binder] -> Bool
+spineHasAnyAs steps tailAs =
+  not (null tailAs) || any (\(NewtypeStep stepAs _) -> not (null stepAs)) steps
+
+unwrapNewtypeSpine ::
+  SExpr ->
+  [NewtypeStep] ->
+  [Either String Binder] ->
+  Fresh (String, [(String, SExpr)], [(Either String Binder, SExpr)])
+unwrapNewtypeSpine startVal steps tailAs =
+  let addAliases val revAcc binders =
+        foldlStrict (\acc b -> (b, val) : acc) revAcc binders
+      go curVal revUnwraps revAliases remaining = case remaining of
+        [] -> case revUnwraps of
+          (lastName, _) : _ ->
+            freshPure (lastName, revUnwraps, reverse (addAliases curVal revAliases tailAs))
+          [] -> freshFail "empty newtype spine"
+        NewtypeStep stepAs ctor : rest -> do
+          unwrapped <- freshName "newtypeValue"
+          payload <- freshName "newtypeField"
+          let unwrapExpr = SCase curVal [SAlternative (SConstructorPattern ctor [Just payload]) (SVar payload)]
+              nextAliases = addAliases curVal revAliases stepAs
+          go (SVar unwrapped) ((unwrapped, unwrapExpr) : revUnwraps) nextAliases rest
+   in go startVal [] [] steps
+
+lowerLazyNewtypeSpineWithAliases ::
+  MatrixHint ->
+  Set String ->
+  DataEnv ->
+  SExpr ->
+  [NewtypeStep] ->
+  [Either String Binder] ->
+  SPattern ->
+  SExpr ->
+  Fresh SExpr
+lowerLazyNewtypeSpineWithAliases hint newtypes env value steps tailAs lazyInner body = do
+  scrut <- freshName "lazyScrutinee"
+  name <- freshName "lazyPatternMatch"
+  (innermost, revUnwraps, aliasEntries) <- unwrapNewtypeSpine (SVar scrut) steps tailAs
+  let innerVars = lazyVariables lazyInner
+      innerTree = buildLazyTree innerVars
+      packedInner = packLazyTree innerTree
+      aliasTree = buildLazyTree aliasEntries
+      packedAliases = packLazyExprTree aliasTree
+      aliasBinders = map fst aliasEntries
+  cannotFail <- case Desugar.patternCannotFail env lazyInner of Left e -> freshFail e; Right result -> freshPure result
+  let fallback =
+        if cannotFail
+          then []
+          else [SAlternative wild (SApp (SPrimitive PPanic) (SStringLit "Irrefutable pattern failed"))]
+  innerMatched <- lowerWithNewtypes newtypes env (SCase (SVar innermost) (SAlternative lazyInner packedInner : fallback))
+  innerMatchName <- freshName "lazyInnerMatch"
+  let pairCore =
+        SLet
+          innerMatchName
+          innerMatched
+          (SApp (SApp (SConstructor "(,)") packedAliases) (SVar innerMatchName))
+      pairBody = foldlStrict (\acc (u, e) -> SLet u e acc) pairCore revUnwraps
+      pairRhs = SApp (SLam scrut Nothing pairBody) value
+  projHead <- freshName "lazyPatternHead"
+  projTail <- freshName "lazyPatternTail"
+  let aliasRoot =
+        SCase
+          (SVar name)
+          [SAlternative (SConstructorPattern "(,)" [Just projHead, Nothing]) (SVar projHead)]
+      innerRoot =
+        SCase
+          (SVar name)
+          [SAlternative (SConstructorPattern "(,)" [Nothing, Just projTail]) (SVar projTail)]
+  aliasBindings <- lazyTreeBindings aliasRoot (mapLazyTree fst aliasTree)
+  innerBindings <- lazyTreeBindings innerRoot innerTree
+  let bindingsBody = bindLazyBindings aliasBindings (bindLazyBindings innerBindings body)
+      demanded = case hint of
+        MatrixGuardResolved usedLex usedSlots outerCovered ->
+          outerCovered
+            || lazyVarsDemanded aliasBinders usedLex usedSlots
+            || lazyVarsDemanded innerVars usedLex usedSlots
+        MatrixOrdinary ->
+          exprDemandsVars (append aliasBinders innerVars) body
+  if demanded
+    then freshPure (SLet name pairRhs bindingsBody)
+    else do
+      witness <- freshName "lazyPatternWitness"
+      freshPure (SLet name pairRhs (SApp (SLam witness Nothing bindingsBody) (SVar name)))
+
+lowerSingleNewtypeSpine ::
+  MatrixHint ->
+  Maybe SType ->
+  Set String ->
+  DataEnv ->
+  SExpr ->
+  [NewtypeStep] ->
+  [Either String Binder] ->
+  SPattern ->
+  SExpr ->
+  Int ->
+  Fresh (SExpr, [Int])
+lowerSingleNewtypeSpine hint mode newtypes env value steps tailAs leaf body rowIndex =
+  let bindAliasPairs pairs target =
+        foldlStrict
+          (\acc (b, expr) -> case b of Left n -> SLet n expr acc; Right binder -> SLocalLet binder expr acc)
+          target
+          (reverse pairs)
+   in case leaf of
+        SLazyPattern lazyInner ->
+          if isVarLikePattern lazyInner
+            then lowerSingleVarLikeNewtypeSpine hint mode newtypes env value steps tailAs leaf body rowIndex
+            else
+              if spineHasAnyAs steps tailAs
+                then do
+                  lowered <- lowerLazyNewtypeSpineWithAliases hint newtypes env value steps tailAs lazyInner body
+                  if hintResolvedLeaves hint
+                    then freshPure (lowered, [rowIndex])
+                    else matrixReadyWithNewtypesMode MatrixOrdinary mode newtypes env [value] [MatchRow [wild] lowered rowIndex]
+                else do
+                  (innermost, revUnwraps, _) <- unwrapNewtypeSpine value steps []
+                  lowered <- lazyPatternBindingsWithNewtypesMode (clearOuterCovered hint) [] newtypes env (SVar innermost) lazyInner body
+                  let wrapped = foldlStrict (\acc (u, e) -> SLet u e acc) lowered revUnwraps
+                  if hintResolvedLeaves hint
+                    then freshPure (wrapped, [rowIndex])
+                    else matrixReadyWithNewtypesMode MatrixOrdinary mode newtypes env [value] [MatchRow [wild] wrapped rowIndex]
+        _ ->
+          if isVarLikePattern leaf
+            then lowerSingleVarLikeNewtypeSpine hint mode newtypes env value steps tailAs leaf body rowIndex
+            else do
+              (innermost, revUnwraps, aliasEntries) <- unwrapNewtypeSpine value steps tailAs
+              let bodyWithAliases = bindAliasPairs aliasEntries body
+              (matched, used) <-
+                matrixWithNewtypesMode
+                  (clearOuterCovered hint)
+                  mode
+                  newtypes
+                  env
+                  [SVar innermost]
+                  [MatchRow [leaf] bodyWithAliases rowIndex]
+              freshPure (foldlStrict (\acc (u, e) -> SLet u e acc) matched revUnwraps, used)
+
+lowerSingleVarLikeNewtypeSpine ::
+  MatrixHint ->
+  Maybe SType ->
+  Set String ->
+  DataEnv ->
+  SExpr ->
+  [NewtypeStep] ->
+  [Either String Binder] ->
+  SPattern ->
+  SExpr ->
+  Int ->
+  Fresh (SExpr, [Int])
+lowerSingleVarLikeNewtypeSpine hint mode newtypes env value steps tailAs leaf body rowIndex = do
+  (innermost, revUnwraps, aliasEntries) <- unwrapNewtypeSpine value steps tailAs
+  resolvedBody <-
+    if hintResolvedLeaves hint
+      then freshPure body
+      else do
+        canFail <- freshLift (guardCanFailWith env body)
+        if canFail
+          then freshFail "non-exhaustive patterns"
+          else
+            if hasGuardedRhs body
+              then resolveGuardRhs mode newtypes env Nothing body
+              else freshPure body
+  let aliasBinders = map fst aliasEntries
+      demanded = case hint of
+        MatrixGuardResolved usedLex usedSlots outerCovered ->
+          outerCovered
+            || lazyVarsDemanded aliasBinders usedLex usedSlots
+            || irrefPatternDemandsScrut usedLex usedSlots leaf
+        MatrixOrdinary ->
+          exprDemandsVars (append aliasBinders (lazyVariables leaf)) resolvedBody
+            || exprDemandsValue value resolvedBody
+  leafBody <-
+    if demanded
+      then freshPure (bindVarLikePattern (SVar innermost) leaf resolvedBody)
+      else do
+        witness <- freshName "newtypeWitness"
+        freshPure
+          ( bindVarLikePattern
+              (SVar innermost)
+              leaf
+              (SApp (SLam witness Nothing resolvedBody) (preferredGuardWitness innermost leaf))
+          )
+  let withAliases =
+        foldlStrict
+          (\acc (b, expr) -> case b of Left n -> SLet n expr acc; Right binder -> SLocalLet binder expr acc)
+          leafBody
+          (reverse aliasEntries)
+      wrapped = foldlStrict (\acc (u, e) -> SLet u e acc) withAliases revUnwraps
+  freshPure (wrapped, [rowIndex])
+
+normalizePatternWithNewtypesMode :: MatrixHint -> Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh (SPattern, SExpr, MatrixHint)
+normalizePatternWithNewtypesMode hint newtypes env value pattern body =
+  case peelNewtypeSpine newtypes pattern of
+    NewtypeSpine [] outerAs inner ->
+      let outerUsed = case hint of
+            MatrixOrdinary -> False
+            MatrixGuardResolved usedLex usedSlots covered ->
+              covered || lazyVarsDemanded outerAs usedLex usedSlots
+          nextHint = case hint of
+            MatrixOrdinary -> MatrixOrdinary
+            MatrixGuardResolved usedLex usedSlots _ ->
+              MatrixGuardResolved usedLex usedSlots outerUsed
+       in case inner of
+            SLazyPattern lazyInner -> do
+              b <- lazyPatternBindingsWithNewtypesMode hint outerAs newtypes env value lazyInner body
+              freshPure (wild, b, clearOuterCovered hint)
+            _ -> freshPure (inner, bindOuterAs value outerAs body, nextHint)
+    NewtypeSpine steps tailAs leaf ->
+      case leaf of
+        SLazyPattern lazyInner ->
+          if not (isVarLikePattern lazyInner) && spineHasAnyAs steps tailAs
+            then do
+              lowered <- lowerLazyNewtypeSpineWithAliases hint newtypes env value steps tailAs lazyInner body
+              freshPure (wild, lowered, clearOuterCovered hint)
+            else
+              let (outerAs, inner) = peelOuterAs pattern
+               in freshPure (inner, bindOuterAs value outerAs body, clearOuterCovered hint)
+        _ ->
+          let (outerAs, inner) = peelOuterAs pattern
+           in freshPure (inner, bindOuterAs value outerAs body, clearOuterCovered hint)
+
+patternHasStringHook :: SPattern -> Bool
+patternHasStringHook root =
+  let go pending = case pending of
+        [] -> False
+        pat : rest -> case pat of
+          SOverloadedStringPattern _ _ _ -> True
+          SIndexedStringPattern _ _ _ -> True
+          SAsPattern _ inner -> go (inner : rest)
+          SLocalAsPattern _ inner -> go (inner : rest)
+          SLazyPattern inner -> go (inner : rest)
+          SNestedPattern _ ps -> go (append ps rest)
+          SInfixPatternChain first items -> go (first : append (map snd items) rest)
+          SRecordPattern _ fields -> go (append (map snd fields) rest)
+          _ -> go rest
+   in go [root]
+
+bindVarLikePattern :: SExpr -> SPattern -> SExpr -> SExpr
+bindVarLikePattern value root body =
+  let collect wrappers pat = case pat of
+        SDefaultPattern Nothing -> wrappers
+        SDefaultPattern (Just n) -> (\b -> SLet n value b) : wrappers
+        SLocalVariablePattern binder -> (\b -> SLocalLet binder value b) : wrappers
+        SAnnotatedPattern n ann -> (\b -> SLet n (SAnn value ann) b) : wrappers
+        SLocalAnnotatedPattern binder ann -> (\b -> SLocalLet binder (SAnn value ann) b) : wrappers
+        SAsPattern n inner -> collect ((\b -> SLet n value b) : wrappers) inner
+        SLocalAsPattern binder inner -> collect ((\b -> SLocalLet binder value b) : wrappers) inner
+        SLazyPattern inner -> collect wrappers inner
+        _ -> wrappers
+   in foldlStrict (\acc wrap -> wrap acc) body (collect [] root)
+
+lazyVarsDemanded :: [Either String Binder] -> Set String -> IntSet -> Bool
+lazyVarsDemanded vars usedLex usedSlots =
+  any
+    ( \v -> case v of
+        Left n -> Set.member compareString n usedLex
+        Right (Binder i _) -> IS.member (V.toInt i) usedSlots
+    )
+    vars
+
+irrefPatternDemandsScrut :: Set String -> IntSet -> SPattern -> Bool
+irrefPatternDemandsScrut usedLex usedSlots root =
+  let go demanded pat = case pat of
+        SDefaultPattern Nothing -> demanded
+        SDefaultPattern (Just n) -> demanded || Set.member compareString n usedLex
+        SLocalVariablePattern (Binder i _) -> demanded || IS.member (V.toInt i) usedSlots
+        SAnnotatedPattern n _ -> demanded || Set.member compareString n usedLex
+        SLocalAnnotatedPattern (Binder i _) _ -> demanded || IS.member (V.toInt i) usedSlots
+        SAsPattern n inner ->
+          let next = demanded || Set.member compareString n usedLex
+           in seq next (go next inner)
+        SLocalAsPattern (Binder i _) inner ->
+          let next = demanded || IS.member (V.toInt i) usedSlots
+           in seq next (go next inner)
+        SLazyPattern inner -> go demanded inner
+        _ -> True
+   in go False root
 
 -- Keep the binding for each delayed projection paired with the reference
 -- packed by the successful match, in pattern order.
 lazyVariables :: SPattern -> [Either String Binder]
-lazyVariables pattern = case pattern of
-  SLocalVariablePattern binder -> [Right binder]
-  SLocalAnnotatedPattern binder _ -> [Right binder]
-  SLocalConstructorPattern _ fields -> map Right (catMaybes fields)
-  SLocalAsPattern binder inner -> Right binder : lazyVariables inner
-  SAsPattern name inner -> Left name : lazyVariables inner
-  SNestedPattern _ fields -> concatMap lazyVariables fields
-  SLazyPattern inner -> lazyVariables inner
-  SInfixPatternChain first items ->
-    append (lazyVariables first) (concatMap (\(_, p) -> lazyVariables p) items)
-  SRecordPattern _ fields -> concatMap (\(_, p) -> lazyVariables p) fields
-  _ -> map Left (patternVariables pattern)
+lazyVariables = patternBindersInOrder
+
+data LazyTree a
+  = LazyEmpty
+  | LazyLeaf a
+  | LazyBranch !(LazyTree a) !(LazyTree a)
+
+splitAtStrict :: forall a. Int -> [a] -> ([a], [a])
+splitAtStrict n xs =
+  let go k revL rest =
+        if k <= 0
+          then (reverse revL, rest)
+          else case rest of
+            [] -> (reverse revL, [])
+            y : ys -> go (k - 1) (y : revL) ys
+   in go n [] xs
+
+buildLazyTree :: forall a. [a] -> LazyTree a
+buildLazyTree xs =
+  let go n ys = case ys of
+        [] -> LazyEmpty
+        [x] -> LazyLeaf x
+        _ ->
+          let half = quotInt n 2
+           in case splitAtStrict half ys of
+                (left, right) ->
+                  let l = go half left
+                      r = go (n - half) right
+                   in seq l (seq r (LazyBranch l r))
+   in go (length xs) xs
+
+packLazyTree :: LazyTree (Either String Binder) -> SExpr
+packLazyTree tree = case tree of
+  LazyEmpty -> SConstructor "()"
+  LazyLeaf v -> case v of Left n -> SVar n; Right binder -> SLocalUse binder
+  LazyBranch l r -> SApp (SApp (SConstructor "(,)") (packLazyTree l)) (packLazyTree r)
+
+packLazyExprTree :: LazyTree (Either String Binder, SExpr) -> SExpr
+packLazyExprTree tree = case tree of
+  LazyEmpty -> SConstructor "()"
+  LazyLeaf (_, expr) -> expr
+  LazyBranch l r -> SApp (SApp (SConstructor "(,)") (packLazyExprTree l)) (packLazyExprTree r)
+
+mapLazyTree :: forall a b. (a -> b) -> LazyTree a -> LazyTree b
+mapLazyTree f tree = case tree of
+  LazyEmpty -> LazyEmpty
+  LazyLeaf x -> LazyLeaf (f x)
+  LazyBranch l r ->
+    let l1 = mapLazyTree f l
+        r1 = mapLazyTree f r
+     in seq l1 (seq r1 (LazyBranch l1 r1))
+
+lazyTreePaths :: forall a. LazyTree a -> [(a, [Bool])]
+lazyTreePaths tree =
+  let go revPath acc t = case t of
+        LazyEmpty -> acc
+        LazyLeaf x -> (x, reverse revPath) : acc
+        LazyBranch l r -> go (False : revPath) (go (True : revPath) acc r) l
+   in go [] [] tree
+
+projectLazyPath :: [Bool] -> SExpr -> Fresh SExpr
+projectLazyPath path root = case path of
+  [] -> freshPure root
+  goRight : rest -> do
+    field <- freshName (if goRight then "lazyPatternTail" else "lazyPatternHead")
+    selected <- projectLazyPath rest (SVar field)
+    let pat =
+          if goRight
+            then SConstructorPattern "(,)" [Nothing, Just field]
+            else SConstructorPattern "(,)" [Just field, Nothing]
+    freshPure (SCase root [SAlternative pat selected])
+
+lazyTreeBindings :: SExpr -> LazyTree (Either String Binder) -> Fresh [(Either String Binder, SExpr)]
+lazyTreeBindings root tree =
+  mapM
+    ( \(v, path) -> do
+        projection <- projectLazyPath path root
+        freshPure (v, projection)
+    )
+    (lazyTreePaths tree)
+
+bindLazyBindings :: [(Either String Binder, SExpr)] -> SExpr -> SExpr
+bindLazyBindings bindings body =
+  let bind v = case v of Left n -> SLet n; Right binder -> SLocalLet binder
+   in foldlStrict (\b (v, p) -> bind v p b) body (reverse bindings)
 
 packPatternVariables :: [String] -> SExpr
 packPatternVariables variables =
@@ -1116,44 +1670,77 @@ packPatternVariables variables =
     variables
 
 lazyPatternBindingsWithNewtypes :: Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr
-lazyPatternBindingsWithNewtypes newtypes env value pattern body =
-  if isVariable pattern
-    then freshPure (bindPattern value pattern body)
-    -- Even a lazy pattern with no bindings constrains the scrutinee type and
-    -- required dictionaries. Retain let-polymorphism for projected payloads,
-    -- but instantiate the match in an undemanded witness use so its ordinary
-    -- class obligations cannot disappear when all pattern binders are unused.
-    else do
+lazyPatternBindingsWithNewtypes = lazyPatternBindingsWithNewtypesMode MatrixOrdinary []
+
+lazyPatternBindingsWithNewtypesMode :: MatrixHint -> [Either String Binder] -> Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr
+lazyPatternBindingsWithNewtypesMode hint outerAs newtypes env value pattern body =
+  if isVarLikePattern pattern
+    then freshPure (bindOuterAs value outerAs (bindVarLikePattern value pattern body))
+    else -- Share the scrutinee through a single monomorphic lambda parameter inside
+    -- the let-polymorphic lazy match so inner @-aliases and fields share one
+    -- instantiation of value. Pack variables in a balanced pair tree so wide
+    -- lazy patterns have O(k log k) projection size and O(log k) depth.
+    do
+      scrut <- freshName "lazyScrutinee"
       name <- freshName "lazyPatternMatch"
       let variables = lazyVariables pattern
-          reference v = case v of Left n -> SVar n; Right binder -> SLocalUse binder
-          bind v = case v of Left n -> SLet n; Right binder -> SLocalLet binder
-          packed =
-            foldr
-              (\v rest -> SApp (SApp (SConstructor "(,)") (reference v)) rest)
-              (SConstructor "()")
-              variables
+          tree = buildLazyTree variables
+          packed = packLazyTree tree
       cannotFail <- case Desugar.patternCannotFail env pattern of Left e -> freshFail e; Right result -> freshPure result
       let fallback =
             if cannotFail
               then []
-              else
-                [SAlternative wild (SApp (SPrimitive PPanic) (SStringLit "Irrefutable pattern failed"))]
-      matched <- lowerWithNewtypes newtypes env (SCase value (SAlternative pattern packed : fallback))
-      bindings <-
-        mapM
-          ( \(i, n) -> do
-              projection <- lazyProjection i (SVar name)
-              freshPure (n, projection)
-          )
-          (zip (range 0 (length variables - 1)) variables)
-      witness <- freshName "lazyPatternWitness"
-      freshPure
-        ( SLet
-            name
-            matched
-            (SApp (SLam witness Nothing (foldr (\(v, p) b -> bind v p b) body bindings)) (SVar name))
-        )
+              else [SAlternative wild (SApp (SPrimitive PPanic) (SStringLit "Irrefutable pattern failed"))]
+      matchedBody <- lowerWithNewtypes newtypes env (SCase (SVar scrut) (SAlternative pattern packed : fallback))
+      let hasHook = patternHasStringHook pattern
+          (innerDemanded, outerDemanded) = case hint of
+            MatrixGuardResolved usedLex usedSlots outerCovered ->
+              ( lazyVarsDemanded variables usedLex usedSlots,
+                outerCovered || lazyVarsDemanded outerAs usedLex usedSlots
+              )
+            _ ->
+              let innerLive = exprDemandsVars variables body
+                  outerLive =
+                    if not (null outerAs)
+                      then exprDemandsVars outerAs body
+                      else not hasHook && exprDemandsValue value body
+               in (innerLive, outerLive)
+      if not (null outerAs)
+        then do
+          -- Share the scrutinee once between every outer @-alias and the lazy
+          -- match body by packing (scrut, match) under one monomorphic lambda
+          -- inside the let-polymorphic lazyPatternMatch. Outer aliases stay
+          -- lazy and polymorphic while sharing inner type and class obligations.
+          let pairRhs =
+                SApp
+                  (SLam scrut Nothing (SApp (SApp (SConstructor "(,)") (SVar scrut)) matchedBody))
+                  value
+          projHead <- freshName "lazyPatternHead"
+          projTail <- freshName "lazyPatternTail"
+          let outerProj =
+                SCase
+                  (SVar name)
+                  [SAlternative (SConstructorPattern "(,)" [Just projHead, Nothing]) (SVar projHead)]
+              innerRoot =
+                SCase
+                  (SVar name)
+                  [SAlternative (SConstructorPattern "(,)" [Nothing, Just projTail]) (SVar projTail)]
+          bindings <- lazyTreeBindings innerRoot tree
+          let bindingsBody = bindOuterAs outerProj outerAs (bindLazyBindings bindings body)
+          if innerDemanded || outerDemanded
+            then freshPure (SLet name pairRhs bindingsBody)
+            else do
+              witness <- freshName "lazyPatternWitness"
+              freshPure (SLet name pairRhs (SApp (SLam witness Nothing bindingsBody) (SVar name)))
+        else do
+          bindings <- lazyTreeBindings (SVar name) tree
+          let matched = SApp (SLam scrut Nothing matchedBody) value
+              bindingsBody = bindLazyBindings bindings body
+          if innerDemanded || (outerDemanded && not hasHook)
+            then freshPure (SLet name matched bindingsBody)
+            else do
+              witness <- freshName "lazyPatternWitness"
+              freshPure (SLet name matched (SApp (SLam witness Nothing bindingsBody) (SVar name)))
 
 lazyProjection :: Int -> SExpr -> Fresh SExpr
 lazyProjection i value = do
@@ -1182,16 +1769,65 @@ guardMatch source pat body =
 guardMatchParts :: SExpr -> Maybe (SExpr, SPattern, SExpr)
 guardMatchParts expression = case expression of
   SCase source [SAlternative pat body, SAlternative (SDefaultPattern Nothing) SGuardFail] ->
-    case pat of
-      SConstructorPattern _ [Just _] -> Just (source, pat, body)
-      SLocalConstructorPattern _ [Just _] -> Just (source, pat, body)
-      _ -> Nothing
+    Just (source, pat, body)
   _ -> Nothing
+
+data GuardWrapper
+  = WrapLet String SExpr
+  | WrapLocalLet Binder SExpr
+  | WrapLetRec [(String, RecursiveMode, SExpr)]
+  | WrapLocalRec [(Binder, RecursiveMode, SExpr)]
+  | WrapDeclScope [V.Index Declaration]
+  | WrapGivenScope [String]
+  | WrapBindDictionaries [String]
+  | WrapSourceDefinition
+  | WrapCallSite String SourceSpan
+  | WrapLamApp String SExpr
+  | WrapLocalLamApp Binder SExpr
+
+applyGuardWrapper :: GuardWrapper -> SExpr -> SExpr
+applyGuardWrapper wrapper body = case wrapper of
+  WrapLet n rhs -> SLet n rhs body
+  WrapLocalLet b rhs -> SLocalLet b rhs body
+  WrapLetRec ds -> SLetRec ds body
+  WrapLocalRec ds -> SLocalRec ds body
+  WrapDeclScope ids -> SDeclScope ids body
+  WrapGivenScope ns -> SGivenScope ns body
+  WrapBindDictionaries ns -> SBindDictionaries ns body
+  WrapSourceDefinition -> SSourceDefinition body
+  WrapCallSite n loc -> SCallSite n loc body
+  WrapLamApp w arg -> SApp (SLam w Nothing body) arg
+  WrapLocalLamApp w arg -> SApp (SLocalLambda w Nothing body) arg
+
+-- Peel scoped wrappers only when they enclose a genuine guard node.
+-- Returns wrappers in inner-to-outer order for strict foldlStrict rewrapping.
+peelGuardWrappers :: SExpr -> ([GuardWrapper], SExpr)
+peelGuardWrappers original =
+  let go acc expr = case expr of
+        SGuard _ _ _ -> Just (acc, expr)
+        SGuardFail -> Just (acc, expr)
+        SCase _ [SAlternative _ _, SAlternative (SDefaultPattern Nothing) SGuardFail] -> Just (acc, expr)
+        SLet n rhs body -> go (WrapLet n rhs : acc) body
+        SLocalLet b rhs body -> go (WrapLocalLet b rhs : acc) body
+        SLetRec ds body -> go (WrapLetRec ds : acc) body
+        SLocalRec ds body -> go (WrapLocalRec ds : acc) body
+        SDeclScope ids body -> go (WrapDeclScope ids : acc) body
+        SGivenScope ns body -> go (WrapGivenScope ns : acc) body
+        SBindDictionaries ns body -> go (WrapBindDictionaries ns : acc) body
+        SSourceDefinition body -> go (WrapSourceDefinition : acc) body
+        SCallSite n loc body -> go (WrapCallSite n loc : acc) body
+        SApp (SLam w Nothing body) arg -> go (WrapLamApp w arg : acc) body
+        SApp (SLocalLambda w Nothing body) arg -> go (WrapLocalLamApp w arg : acc) body
+        _ -> Nothing
+   in case go [] original of
+        Just result -> result
+        Nothing -> ([], original)
 
 hasGuardedRhs :: SExpr -> Bool
 hasGuardedRhs expression = case expression of
   SGuard _ _ _ -> True
   SGuardFail -> True
+  SCase _ [SAlternative _ _, SAlternative (SDefaultPattern Nothing) SGuardFail] -> True
   SLet _ _ body -> hasGuardedRhs body
   SLocalLet _ _ body -> hasGuardedRhs body
   SLetRec _ body -> hasGuardedRhs body
@@ -1205,163 +1841,1003 @@ hasGuardedRhs expression = case expression of
   SApp (SLocalLambda _ Nothing body) _ -> hasGuardedRhs body
   _ -> False
 
-guardCanFail :: SExpr -> Bool
-guardCanFail expression = case expression of
-  SGuard cond body fallback ->
-    if isJust (guardMatchParts body) || not (isAlwaysTrueGuard cond)
-      then guardCanFail fallback
-      else False
-  SGuardFail -> True
-  SLet _ _ body -> guardCanFail body
-  SLocalLet _ _ body -> guardCanFail body
-  SLetRec _ body -> guardCanFail body
-  SLocalRec _ body -> guardCanFail body
-  SDeclScope _ body -> guardCanFail body
-  SGivenScope _ body -> guardCanFail body
-  SBindDictionaries _ body -> guardCanFail body
-  SSourceDefinition body -> guardCanFail body
-  SCallSite _ _ body -> guardCanFail body
-  SApp (SLam _ Nothing body) _ -> guardCanFail body
-  SApp (SLocalLambda _ Nothing body) _ -> guardCanFail body
+hasDuplicatePatternVariables :: SPattern -> Bool
+hasDuplicatePatternVariables pattern =
+  let names = patternVariables pattern
+      slots = map (\(Binder i _) -> V.toInt i) (patternLocalBinders pattern)
+   in length names
+        /= Set.size (Set.fromList compareString names)
+        || length slots
+        /= IS.size (IS.fromList slots)
+
+validateGuardPattern :: DataEnv -> SPattern -> Either String ()
+validateGuardPattern env pattern =
+  if hasDuplicatePatternVariables pattern
+    then Left "duplicate pattern variable"
+    else validateGuardPatternArity env pattern
+
+validateGuardPatternArity :: DataEnv -> SPattern -> Either String ()
+validateGuardPatternArity env root =
+  let go pending = case pending of
+        [] -> Right ()
+        pat : rest -> case pat of
+          SConstructorPattern name fields -> do
+            _ <- D.alternativeOwners env [(Just name, length fields)]
+            go rest
+          SLocalConstructorPattern name fields -> do
+            _ <- D.alternativeOwners env [(Just name, length fields)]
+            go rest
+          SNestedPattern name patterns -> do
+            _ <- D.alternativeOwners env [(Just name, length patterns)]
+            go (append patterns rest)
+          SAsPattern _ inner -> go (inner : rest)
+          SLocalAsPattern _ inner -> go (inner : rest)
+          SLazyPattern inner -> go (inner : rest)
+          _ -> go rest
+   in go [root]
+
+guardCanFailWith :: DataEnv -> SExpr -> Either String Bool
+guardCanFailWith env expression =
+  let (_, core) = peelGuardWrappers expression
+      branchCanFail expr =
+        let (_, inner) = peelGuardWrappers expr
+         in case inner of
+              SGuard cond body SGuardFail ->
+                if not (isAlwaysTrueGuard cond)
+                  then Right True
+                  else branchCanFail body
+              SGuard cond body fallback -> do
+                failBody <- branchCanFail body
+                if isAlwaysTrueGuard cond && not failBody
+                  then Right False
+                  else guardCanFailWith env fallback
+              SGuardFail -> Right True
+              _ -> case guardMatchParts inner of
+                Just (_, pat, success) -> do
+                  irref <- Desugar.patternCannotFail env pat
+                  if not irref
+                    then Right True
+                    else branchCanFail success
+                Nothing -> Right False
+   in case core of
+        SGuard cond body fallback ->
+          if not (isAlwaysTrueGuard cond)
+            then guardCanFailWith env fallback
+            else do
+              failBody <- branchCanFail body
+              if failBody
+                then guardCanFailWith env fallback
+                else Right False
+        SGuardFail -> Right True
+        _ -> case guardMatchParts core of
+          Just (_, pat, success) -> do
+            irref <- Desugar.patternCannotFail env pat
+            if not irref
+              then Right True
+              else branchCanFail success
+          Nothing -> Right False
+
+isVarLikePattern :: SPattern -> Bool
+isVarLikePattern pattern = case pattern of
+  SDefaultPattern _ -> True
+  SLocalVariablePattern _ -> True
+  SAnnotatedPattern _ _ -> True
+  SLocalAnnotatedPattern _ _ -> True
+  SAsPattern _ inner -> isVarLikePattern inner
+  SLocalAsPattern _ inner -> isVarLikePattern inner
+  SLazyPattern inner -> isVarLikePattern inner
   _ -> False
+
+preferredGuardWitness :: String -> SPattern -> SExpr
+preferredGuardWitness tmp pattern =
+  let findAnnotated pat = case pat of
+        SAnnotatedPattern n _ -> Just (SVar n)
+        SLocalAnnotatedPattern b _ -> Just (SLocalUse b)
+        SAsPattern _ inner -> findAnnotated inner
+        SLocalAsPattern _ inner -> findAnnotated inner
+        SLazyPattern inner -> findAnnotated inner
+        _ -> Nothing
+      findFirstBinder best pat = case pat of
+        SDefaultPattern (Just n) -> Just (SVar n)
+        SLocalVariablePattern b -> Just (SLocalUse b)
+        SAsPattern n inner -> findFirstBinder (Just (SVar n)) inner
+        SLocalAsPattern b inner -> findFirstBinder (Just (SLocalUse b)) inner
+        SLazyPattern inner -> findFirstBinder best inner
+        _ -> best
+   in case findAnnotated pattern of
+        Just expr -> expr
+        Nothing -> case findFirstBinder Nothing pattern of
+          Just expr -> expr
+          Nothing -> SVar tmp
+
+deleteLexNames :: [String] -> Set String -> Set String
+deleteLexNames names s = foldlStrict (\m n -> Set.delete compareString n m) s names
+
+deleteLocalSlots :: [Binder] -> IntSet -> IntSet
+deleteLocalSlots binders s = foldlStrict (\m (Binder i _) -> IS.delete (V.toInt i) m) s binders
+
+addPatternCandidates :: SPattern -> (Set String, IntSet) -> (Set String, IntSet)
+addPatternCandidates pat (lexSet, slotSet) =
+  let lex1 = foldlStrict (\s n -> Set.insert compareString n s) lexSet (lexicalPatternVariables pat)
+      slot1 = foldlStrict (\s (Binder i _) -> IS.insert (V.toInt i) s) slotSet (patternLocalBinders pat)
+   in seq lex1 (seq slot1 (lex1, slot1))
+
+addWrapperCandidates :: GuardWrapper -> (Set String, IntSet) -> (Set String, IntSet)
+addWrapperCandidates wrapper (lexSet, slotSet) = case wrapper of
+  WrapLet n _ ->
+    let lex1 = Set.insert compareString n lexSet
+     in seq lex1 (lex1, slotSet)
+  WrapLocalLet (Binder i _) _ ->
+    let slot1 = IS.insert (V.toInt i) slotSet
+     in seq slot1 (lexSet, slot1)
+  WrapLetRec ds ->
+    let lex1 = foldlStrict (\s (n, _, _) -> Set.insert compareString n s) lexSet ds
+     in seq lex1 (lex1, slotSet)
+  WrapLocalRec ds ->
+    let slot1 = foldlStrict (\s (Binder i _, _, _) -> IS.insert (V.toInt i) s) slotSet ds
+     in seq slot1 (lexSet, slot1)
+  _ -> (lexSet, slotSet)
+
+data BindingState
+  = BoundOpaque
+  | BoundLet !Int
+
+data NodeEdges
+  = NodeEdges ![Int] ![String] ![Int]
+
+data GraphWork
+  = GraphExpr !Int !(Map String BindingState) !(IntMap BindingState) SExpr
+  | GraphPat !Int !(Map String BindingState) !(IntMap BindingState) SPattern
+
+-- Match Classes.hs:332-340,2923-2925 exactly: inspect only the first
+-- SQualified after leading SForall binders.
+hasQualifiedClasses :: SType -> Bool
+hasQualifiedClasses ty = case ty of
+  SForall _ _ _ body -> hasQualifiedClasses body
+  SQualified preds _ -> not (null preds)
+  _ -> False
+
+isClosedSignatureExpr :: SExpr -> Maybe SExpr
+isClosedSignatureExpr expr = case expr of
+  SSignature inner (SAnnotation [] _) -> Just inner
+  _ -> Nothing
+
+-- Two-phase demand-reachability search over fixed candidate sets:
+-- Phase 1 visits every AST node at most once on an explicit tail-recursive
+-- stack, assigning each unsigned local let/rec binding a unique bid (>= 1)
+-- and recording edges under its owning bid (0 = live root or self-closing
+-- signed boundary).
+-- Phase 2 propagates reachability from live seed roots in O(V + E) time
+-- with strict IntMap/IntSet/Set updates and O(1) call stack.
+collectUsedGraph ::
+  Set String ->
+  IntSet ->
+  Int ->
+  [Int] ->
+  [GraphWork] ->
+  (Set String, IntSet) ->
+  (Set String, IntSet)
+collectUsedGraph candLex candSlots initialBid seedRoots initialWork initialFound =
+  let candLexCount = Set.size candLex
+      candSlotCount = IS.size candSlots
+      insertOpaqueLex m n =
+        let m1 = M.insert compareString n BoundOpaque m
+         in seq m1 m1
+      insertOpaqueSlot m (Binder i _) =
+        let m1 = IM.insert (V.toInt i) BoundOpaque m
+         in seq m1 m1
+      bindOpaqueLex names env = foldlStrict insertOpaqueLex env names
+      bindOpaqueSlots binders env = foldlStrict insertOpaqueSlot env binders
+      addBidEdge owner dep graph =
+        if owner == dep
+          then graph
+          else case IM.lookup owner graph of
+            Nothing ->
+              let e = NodeEdges [dep] [] []
+                  g1 = IM.insert owner e graph
+               in seq e (seq g1 g1)
+            Just (NodeEdges ds ls ss) -> case ds of
+              d : _ ->
+                if d == dep
+                  then graph
+                  else
+                    let e = NodeEdges (dep : ds) ls ss
+                        g1 = IM.insert owner e graph
+                     in seq e (seq g1 g1)
+              [] ->
+                let e = NodeEdges [dep] ls ss
+                    g1 = IM.insert owner e graph
+                 in seq e (seq g1 g1)
+      addLexEdge owner key graph = case IM.lookup owner graph of
+        Nothing ->
+          let e = NodeEdges [] [key] []
+              g1 = IM.insert owner e graph
+           in seq e (seq g1 g1)
+        Just (NodeEdges ds ls ss) -> case ls of
+          l : _ ->
+            if eqString l key
+              then graph
+              else
+                let e = NodeEdges ds (key : ls) ss
+                    g1 = IM.insert owner e graph
+                 in seq e (seq g1 g1)
+          [] ->
+            let e = NodeEdges ds [key] ss
+                g1 = IM.insert owner e graph
+             in seq e (seq g1 g1)
+      addSlotEdge owner key graph = case IM.lookup owner graph of
+        Nothing ->
+          let e = NodeEdges [] [] [key]
+              g1 = IM.insert owner e graph
+           in seq e (seq g1 g1)
+        Just (NodeEdges ds ls ss) -> case ss of
+          s : _ ->
+            if s == key
+              then graph
+              else
+                let e = NodeEdges ds ls (key : ss)
+                    g1 = IM.insert owner e graph
+                 in seq e (seq g1 g1)
+          [] ->
+            let e = NodeEdges ds ls [key]
+                g1 = IM.insert owner e graph
+             in seq e (seq g1 g1)
+      recordLexKey owner lexEnv key graph found@(foundLex, foundSlots) =
+        case M.lookup compareString key lexEnv of
+          Just BoundOpaque -> (graph, found)
+          Just (BoundLet dep) ->
+            let g1 = addBidEdge owner dep graph
+             in seq g1 (g1, found)
+          Nothing ->
+            if Set.member compareString key candLex && not (Set.member compareString key foundLex)
+              then
+                if owner == 0
+                  then
+                    let next = Set.insert compareString key foundLex
+                     in seq next (graph, (next, foundSlots))
+                  else
+                    let g1 = addLexEdge owner key graph
+                     in seq g1 (g1, found)
+              else (graph, found)
+      recordLex owner lexEnv name graph found =
+        recordLexKey owner lexEnv (Dependency.lexicalValueName name) graph found
+      recordSlot owner slotEnv (Binder i _) graph found@(foundLex, foundSlots) =
+        let key = V.toInt i
+         in case IM.lookup key slotEnv of
+              Just BoundOpaque -> (graph, found)
+              Just (BoundLet dep) ->
+                let g1 = addBidEdge owner dep graph
+                 in seq g1 (g1, found)
+              Nothing ->
+                if IS.member key candSlots && not (IS.member key foundSlots)
+                  then
+                    if owner == 0
+                      then
+                        let next = IS.insert key foundSlots
+                         in seq next (graph, (foundLex, next))
+                      else
+                        let g1 = addSlotEdge owner key graph
+                         in seq g1 (g1, found)
+                  else (graph, found)
+      recordRef owner lexEnv slotEnv ref graph found = case ref of
+        LexicalRef n -> recordLex owner lexEnv n graph found
+        LocalRef b -> recordSlot owner slotEnv b graph found
+        DeclRef _ _ -> (graph, found)
+      pushExprs owner lexEnv slotEnv exprs rest =
+        foldlStrict (\w e -> GraphExpr owner lexEnv slotEnv e : w) rest exprs
+      pushPats owner lexEnv slotEnv pats rest =
+        foldlStrict (\w p -> GraphPat owner lexEnv slotEnv p : w) rest pats
+      build nextBid graph work found@(foundLex, foundSlots) =
+        if Set.size foundLex == candLexCount && IS.size foundSlots == candSlotCount
+          then (graph, found)
+          else case work of
+            [] -> (graph, found)
+            item : rest -> case item of
+              GraphPat owner lexEnv slotEnv pat -> case pat of
+                SOverloadedStringPattern _ eq conv ->
+                  case recordLex owner lexEnv eq graph found of
+                    (g1, f1) -> case recordLex owner lexEnv conv g1 f1 of
+                      (g2, f2) -> seq g2 (seq f2 (build nextBid g2 rest f2))
+                SIndexedStringPattern _ eq conv ->
+                  case recordRef owner lexEnv slotEnv eq graph found of
+                    (g1, f1) -> case recordRef owner lexEnv slotEnv conv g1 f1 of
+                      (g2, f2) -> seq g2 (seq f2 (build nextBid g2 rest f2))
+                SAsPattern _ inner -> build nextBid graph (GraphPat owner lexEnv slotEnv inner : rest) found
+                SLocalAsPattern _ inner -> build nextBid graph (GraphPat owner lexEnv slotEnv inner : rest) found
+                SLazyPattern inner -> build nextBid graph (GraphPat owner lexEnv slotEnv inner : rest) found
+                SNestedPattern _ ps -> build nextBid graph (pushPats owner lexEnv slotEnv ps rest) found
+                SInfixPatternChain first items ->
+                  build nextBid graph (GraphPat owner lexEnv slotEnv first : pushPats owner lexEnv slotEnv (map snd items) rest) found
+                SRecordPattern _ fields ->
+                  build nextBid graph (pushPats owner lexEnv slotEnv (map snd fields) rest) found
+                _ -> build nextBid graph rest found
+              GraphExpr owner lexEnv slotEnv term -> case term of
+                SVar n ->
+                  case recordLex owner lexEnv n graph found of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 rest f1))
+                SLocalUse b ->
+                  case recordSlot owner slotEnv b graph found of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 rest f1))
+                SApplyDictionaries f names ->
+                  case recordRef owner lexEnv slotEnv f graph found of
+                    (g1, f1) ->
+                      case foldlStrict
+                        (\(gAcc, fAcc) n -> recordLexKey owner lexEnv n gAcc fAcc)
+                        (g1, f1)
+                        names of
+                        (g2, f2) -> seq g2 (seq f2 (build nextBid g2 rest f2))
+                SWantedScope _ env ->
+                  case foldlStrict
+                    (\(gAcc, fAcc) (_, ref) -> recordRef owner lexEnv slotEnv ref gAcc fAcc)
+                    (graph, found)
+                    (wantedScopeRefs [] env) of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 rest f1))
+                SWantedRefs _ candidates ->
+                  case foldlStrict
+                    (\(gAcc, fAcc) (_, ref) -> recordRef owner lexEnv slotEnv ref gAcc fAcc)
+                    (graph, found)
+                    candidates of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 rest f1))
+                SWanted _ candidates ->
+                  case foldlStrict
+                    (\(gAcc, fAcc) (_, n) -> recordLex owner lexEnv n gAcc fAcc)
+                    (graph, found)
+                    candidates of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 rest f1))
+                SGivenScope names body ->
+                  case foldlStrict
+                    (\(gAcc, fAcc) n -> recordLex owner lexEnv n gAcc fAcc)
+                    (graph, found)
+                    names of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 (GraphExpr owner lexEnv slotEnv body : rest) f1))
+                SBindDictionaries names body ->
+                  let innerLex = bindOpaqueLex names lexEnv
+                   in seq innerLex (build nextBid graph (GraphExpr owner innerLex slotEnv body : rest) found)
+                SSignature inner (SAnnotation [] _) ->
+                  build nextBid graph (GraphExpr 0 lexEnv slotEnv inner : rest) found
+                SSignature inner _ ->
+                  build nextBid graph (GraphExpr owner lexEnv slotEnv inner : rest) found
+                SAnn inner (SAnnotation [] ty) ->
+                  let nextOwner = if hasQualifiedClasses ty then 0 else owner
+                   in seq nextOwner (build nextBid graph (GraphExpr nextOwner lexEnv slotEnv inner : rest) found)
+                SAnn inner _ ->
+                  build nextBid graph (GraphExpr owner lexEnv slotEnv inner : rest) found
+                SSourceDefinition body -> build nextBid graph (GraphExpr owner lexEnv slotEnv body : rest) found
+                SCallSite _ _ body -> build nextBid graph (GraphExpr owner lexEnv slotEnv body : rest) found
+                SDeclScope _ body -> build nextBid graph (GraphExpr owner lexEnv slotEnv body : rest) found
+                SChecked _ body -> build nextBid graph (GraphExpr owner lexEnv slotEnv body : rest) found
+                SFixityScope _ body -> build nextBid graph (GraphExpr owner lexEnv slotEnv body : rest) found
+                SUnaryNeg body -> build nextBid graph (GraphExpr owner lexEnv slotEnv body : rest) found
+                SApp f x ->
+                  build nextBid graph (GraphExpr owner lexEnv slotEnv f : GraphExpr owner lexEnv slotEnv x : rest) found
+                SLam n _ body ->
+                  let innerLex = M.insert compareString n BoundOpaque lexEnv
+                   in seq innerLex (build nextBid graph (GraphExpr owner innerLex slotEnv body : rest) found)
+                SLocalLambda (Binder i _) _ body ->
+                  let innerSlots = IM.insert (V.toInt i) BoundOpaque slotEnv
+                   in seq innerSlots (build nextBid graph (GraphExpr owner lexEnv innerSlots body : rest) found)
+                SLet n rhs body ->
+                  case isClosedSignatureExpr rhs of
+                    Just inner ->
+                      let innerLex = M.insert compareString n BoundOpaque lexEnv
+                       in seq innerLex (build nextBid graph (GraphExpr owner innerLex slotEnv body : GraphExpr 0 lexEnv slotEnv inner : rest) found)
+                    Nothing ->
+                      let bid = nextBid
+                          nextBid1 = bid + 1
+                          innerLex = M.insert compareString n (BoundLet bid) lexEnv
+                       in seq nextBid1 (seq innerLex (build nextBid1 graph (GraphExpr owner innerLex slotEnv body : GraphExpr bid lexEnv slotEnv rhs : rest) found))
+                SLocalLet (Binder i _) rhs body ->
+                  case isClosedSignatureExpr rhs of
+                    Just inner ->
+                      let innerSlots = IM.insert (V.toInt i) BoundOpaque slotEnv
+                       in seq innerSlots (build nextBid graph (GraphExpr owner lexEnv innerSlots body : GraphExpr 0 lexEnv slotEnv inner : rest) found)
+                    Nothing ->
+                      let bid = nextBid
+                          nextBid1 = bid + 1
+                          innerSlots = IM.insert (V.toInt i) (BoundLet bid) slotEnv
+                       in seq nextBid1 (seq innerSlots (build nextBid1 graph (GraphExpr owner lexEnv innerSlots body : GraphExpr bid lexEnv slotEnv rhs : rest) found))
+                SLetRec defs body ->
+                  let assign (bid, envAcc, revUnsigned, revSigned) (n, mode, rhs) =
+                        case mode of
+                          CheckRecursive (SAnnotation [] _) ->
+                            let env1 = M.insert compareString n BoundOpaque envAcc
+                             in seq env1 (bid, env1, revUnsigned, rhs : revSigned)
+                          _ ->
+                            let bid1 = bid + 1
+                                env1 = M.insert compareString n (BoundLet bid) envAcc
+                             in seq bid1 (seq env1 (bid1, env1, (bid, rhs) : revUnsigned, revSigned))
+                      (nextBid1, innerLex, revUnsigned, revSigned) = foldlStrict assign (nextBid, lexEnv, [], []) defs
+                      withUnsigned = foldlStrict (\w (bid, rhs) -> GraphExpr bid innerLex slotEnv rhs : w) rest revUnsigned
+                      withSigned = foldlStrict (\w rhs -> GraphExpr 0 innerLex slotEnv rhs : w) withUnsigned revSigned
+                   in seq nextBid1 (seq innerLex (build nextBid1 graph (GraphExpr owner innerLex slotEnv body : withSigned) found))
+                SLocalRec defs body ->
+                  let assign (bid, envAcc, revUnsigned, revSigned) (Binder i _, mode, rhs) =
+                        case mode of
+                          CheckRecursive (SAnnotation [] _) ->
+                            let env1 = IM.insert (V.toInt i) BoundOpaque envAcc
+                             in seq env1 (bid, env1, revUnsigned, rhs : revSigned)
+                          _ ->
+                            let bid1 = bid + 1
+                                env1 = IM.insert (V.toInt i) (BoundLet bid) envAcc
+                             in seq bid1 (seq env1 (bid1, env1, (bid, rhs) : revUnsigned, revSigned))
+                      (nextBid1, innerSlots, revUnsigned, revSigned) = foldlStrict assign (nextBid, slotEnv, [], []) defs
+                      withUnsigned = foldlStrict (\w (bid, rhs) -> GraphExpr bid lexEnv innerSlots rhs : w) rest revUnsigned
+                      withSigned = foldlStrict (\w rhs -> GraphExpr 0 lexEnv innerSlots rhs : w) withUnsigned revSigned
+                   in seq nextBid1 (seq innerSlots (build nextBid1 graph (GraphExpr owner lexEnv innerSlots body : withSigned) found))
+                SCase scrut arms ->
+                  let armWork =
+                        foldlStrict
+                          ( \w (SAlternative p b) ->
+                              let innerLex = bindOpaqueLex (lexicalPatternVariables p) lexEnv
+                                  innerSlots = bindOpaqueSlots (patternLocalBinders p) slotEnv
+                               in seq innerLex (seq innerSlots (GraphPat owner lexEnv slotEnv p : GraphExpr owner innerLex innerSlots b : w))
+                          )
+                          rest
+                          arms
+                   in build nextBid graph (GraphExpr owner lexEnv slotEnv scrut : armWork) found
+                SEquations rows ->
+                  let rowWork =
+                        foldlStrict
+                          ( \w (ps, b) ->
+                              let innerLex = bindOpaqueLex (concatMap lexicalPatternVariables ps) lexEnv
+                                  innerSlots = bindOpaqueSlots (concatMap patternLocalBinders ps) slotEnv
+                               in seq innerLex (seq innerSlots (pushPats owner lexEnv slotEnv ps (GraphExpr owner innerLex innerSlots b : w)))
+                          )
+                          rest
+                          rows
+                   in build nextBid graph rowWork found
+                SSharedBind p action body binding failure ->
+                  let innerLex = bindOpaqueLex (lexicalPatternVariables p) lexEnv
+                      innerSlots = bindOpaqueSlots (patternLocalBinders p) slotEnv
+                   in seq
+                        innerLex
+                        ( seq
+                            innerSlots
+                            ( build
+                                nextBid
+                                graph
+                                ( GraphPat owner lexEnv slotEnv p
+                                    : GraphExpr owner lexEnv slotEnv action
+                                    : GraphExpr owner lexEnv slotEnv binding
+                                    : GraphExpr owner lexEnv slotEnv failure
+                                    : GraphExpr owner innerLex innerSlots body
+                                    : rest
+                                )
+                                found
+                            )
+                        )
+                SDo _ _ -> build nextBid graph (GraphExpr owner lexEnv slotEnv (Desugar.desugarDo term) : rest) found
+                SInfixChain first items ->
+                  case foldlStrict
+                    ( \(gAcc, fAcc) (SInfixItem op isCon _, _) ->
+                        if isCon then (gAcc, fAcc) else recordLex owner lexEnv op gAcc fAcc
+                    )
+                    (graph, found)
+                    items of
+                    (g1, f1) -> seq g1 (seq f1 (build nextBid g1 (GraphExpr owner lexEnv slotEnv first : pushExprs owner lexEnv slotEnv (map snd items) rest) f1))
+                SLeftSection a (SInfixItem op isCon _) ->
+                  let nextW = GraphExpr owner lexEnv slotEnv a : rest
+                   in if isCon
+                        then build nextBid graph nextW found
+                        else case recordLex owner lexEnv op graph found of
+                          (g1, f1) -> seq g1 (seq f1 (build nextBid g1 nextW f1))
+                SRightSection (SInfixItem op isCon _) a ->
+                  let nextW = GraphExpr owner lexEnv slotEnv a : rest
+                   in if isCon
+                        then build nextBid graph nextW found
+                        else case recordLex owner lexEnv op graph found of
+                          (g1, f1) -> seq g1 (seq f1 (build nextBid g1 nextW f1))
+                SRecordConstruct _ fields ->
+                  build nextBid graph (pushExprs owner lexEnv slotEnv (map snd fields) rest) found
+                SRecordUpdate base fields ->
+                  build nextBid graph (GraphExpr owner lexEnv slotEnv base : pushExprs owner lexEnv slotEnv (map snd fields) rest) found
+                SGuard c b f ->
+                  build
+                    nextBid
+                    graph
+                    ( GraphExpr owner lexEnv slotEnv c
+                        : GraphExpr owner lexEnv slotEnv b
+                        : GraphExpr owner lexEnv slotEnv f
+                        : rest
+                    )
+                    found
+                _ -> build nextBid graph rest found
+      propagate graph stack visited found@(foundLex, foundSlots) =
+        if Set.size foundLex == candLexCount && IS.size foundSlots == candSlotCount
+          then found
+          else case stack of
+            [] -> found
+            bid : rest -> case IM.lookup bid graph of
+              Nothing -> propagate graph rest visited found
+              Just (NodeEdges deps lexes slots) ->
+                let foundLex1 =
+                      foldlStrict
+                        (\s n -> let s1 = Set.insert compareString n s in seq s1 s1)
+                        foundLex
+                        lexes
+                    foundSlots1 =
+                      foldlStrict
+                        (\s i -> let s1 = IS.insert i s in seq s1 s1)
+                        foundSlots
+                        slots
+                    (stack1, visited1) =
+                      foldlStrict
+                        ( \(st, vis) dep ->
+                            if IS.member dep vis
+                              then (st, vis)
+                              else let vis1 = IS.insert dep vis in seq vis1 (dep : st, vis1)
+                        )
+                        (rest, visited)
+                        deps
+                 in seq foundLex1 (seq foundSlots1 (seq visited1 (propagate graph stack1 visited1 (foundLex1, foundSlots1))))
+      (graph0, found0@(foundLex0, foundSlots0)) = build initialBid IM.empty initialWork initialFound
+   in if IM.null graph0
+        || (Set.size foundLex0 == candLexCount && IS.size foundSlots0 == candSlotCount)
+        then found0
+        else
+          let initVisited = foldlStrict (\s b -> let s1 = IS.insert b s in seq s1 s1) IS.empty seedRoots
+           in seq initVisited (propagate graph0 seedRoots initVisited found0)
+
+collectUsedCand :: Set String -> IntSet -> SExpr -> (Set String, IntSet) -> (Set String, IntSet)
+collectUsedCand candLex candSlots expr found@(foundLex, foundSlots) =
+  if (Set.null candLex && IS.null candSlots)
+    || (Set.size foundLex == Set.size candLex && IS.size foundSlots == IS.size candSlots)
+    then found
+    else collectUsedGraph candLex candSlots 1 [0] [GraphExpr 0 M.empty IM.empty expr] found
+
+exprDemandsVars :: [Either String Binder] -> SExpr -> Bool
+exprDemandsVars vars body =
+  if null vars
+    then False
+    else
+      let (candLex, candSlots) =
+            foldlStrict
+              ( \(ls, ss) v -> case v of
+                  Left n ->
+                    let ls1 = Set.insert compareString (Dependency.lexicalValueName n) ls
+                     in seq ls1 (ls1, ss)
+                  Right (Binder i _) ->
+                    let ss1 = IS.insert (V.toInt i) ss
+                     in seq ss1 (ls, ss1)
+              )
+              (Set.empty, IS.empty)
+              vars
+          (foundLex, foundSlots) = collectUsedCand candLex candSlots body (Set.empty, IS.empty)
+       in not (Set.null foundLex) || not (IS.null foundSlots)
+
+exprDemandsValue :: SExpr -> SExpr -> Bool
+exprDemandsValue value body = case value of
+  SVar v -> exprDemandsVars [Left v] body
+  SLocalUse b -> exprDemandsVars [Right b] body
+  _ -> False
+
+exprDemandsMatchTargets :: [String] -> SExpr -> Bool -> SExpr -> Bool
+exprDemandsMatchTargets matchNames value hasHook body =
+  let baseLex =
+        foldlStrict
+          (\s n -> let s1 = Set.insert compareString n s in seq s1 s1)
+          Set.empty
+          matchNames
+      (candLex, candSlots) =
+        if hasHook
+          then (baseLex, IS.empty)
+          else case value of
+            SVar v -> (Set.insert compareString (Dependency.lexicalValueName v) baseLex, IS.empty)
+            SLocalUse (Binder i _) -> (baseLex, IS.singleton (V.toInt i))
+            _ -> (baseLex, IS.empty)
+      (foundLex, foundSlots) = collectUsedCand candLex candSlots body (Set.empty, IS.empty)
+   in not (Set.null foundLex) || not (IS.null foundSlots)
+
+collectUsedCandPat :: Set String -> IntSet -> SPattern -> (Set String, IntSet) -> (Set String, IntSet)
+collectUsedCandPat candLex candSlots pat found@(foundLex, foundSlots) =
+  if (Set.null candLex && IS.null candSlots)
+    || (Set.size foundLex == Set.size candLex && IS.size foundSlots == IS.size candSlots)
+    then found
+    else collectUsedGraph candLex candSlots 1 [0] [GraphPat 0 M.empty IM.empty pat] found
+
+patUsesLiveBinders :: SPattern -> (Set String, IntSet) -> Bool
+patUsesLiveBinders pattern (usedLex, usedSlots) =
+  any (\n -> Set.member compareString n usedLex) (lexicalPatternVariables pattern)
+    || any (\(Binder i _) -> IS.member (V.toInt i) usedSlots) (patternLocalBinders pattern)
+
+wrapperUpdateUsed :: Set String -> IntSet -> GuardWrapper -> (Set String, IntSet) -> (Set String, IntSet)
+wrapperUpdateUsed candLex candSlots wrapper used@(usedLex, usedSlots) =
+  if Set.null candLex && IS.null candSlots
+    then used
+    else case wrapper of
+      WrapLet n rhs ->
+        case isClosedSignatureExpr rhs of
+          Just inner -> collectUsedCand candLex candSlots inner (Set.delete compareString n usedLex, usedSlots)
+          Nothing ->
+            if Set.member compareString n usedLex
+              then collectUsedCand candLex candSlots rhs (Set.delete compareString n usedLex, usedSlots)
+              else collectUsedGraph candLex candSlots 2 [0] [GraphExpr 1 M.empty IM.empty rhs] used
+      WrapLocalLet (Binder i _) rhs ->
+        let key = V.toInt i
+         in case isClosedSignatureExpr rhs of
+              Just inner -> collectUsedCand candLex candSlots inner (usedLex, IS.delete key usedSlots)
+              Nothing ->
+                if IS.member key usedSlots
+                  then collectUsedCand candLex candSlots rhs (usedLex, IS.delete key usedSlots)
+                  else collectUsedGraph candLex candSlots 2 [0] [GraphExpr 1 M.empty IM.empty rhs] used
+      WrapLetRec ds ->
+        let assign (bid, envAcc, revUnsigned, revSigned) (n, mode, rhs) =
+              case mode of
+                CheckRecursive (SAnnotation [] _) ->
+                  let env1 = M.insert compareString n BoundOpaque envAcc
+                   in seq env1 (bid, env1, revUnsigned, rhs : revSigned)
+                _ ->
+                  let bid1 = bid + 1
+                      env1 = M.insert compareString n (BoundLet bid) envAcc
+                   in seq bid1 (seq env1 (bid1, env1, (bid, n, rhs) : revUnsigned, revSigned))
+            (nextBid, innerLex, revUnsigned, revSigned) = foldlStrict assign (1, M.empty, [], []) ds
+            signedWork = foldlStrict (\w rhs -> GraphExpr 0 innerLex IM.empty rhs : w) [] revSigned
+            (seedWork, seedRoots) =
+              foldlStrict
+                ( \(wAcc, rAcc) (bid, n, rhs) ->
+                    let rAcc1 = if Set.member compareString n usedLex then bid : rAcc else rAcc
+                     in (GraphExpr bid innerLex IM.empty rhs : wAcc, rAcc1)
+                )
+                (signedWork, [0])
+                revUnsigned
+            names = map (\(n, _, _) -> n) ds
+            base = (deleteLexNames names usedLex, usedSlots)
+         in if null seedWork
+              then base
+              else seq innerLex (collectUsedGraph candLex candSlots nextBid seedRoots seedWork base)
+      WrapLocalRec ds ->
+        let assign (bid, envAcc, revUnsigned, revSigned) (Binder i _, mode, rhs) =
+              case mode of
+                CheckRecursive (SAnnotation [] _) ->
+                  let env1 = IM.insert (V.toInt i) BoundOpaque envAcc
+                   in seq env1 (bid, env1, revUnsigned, rhs : revSigned)
+                _ ->
+                  let bid1 = bid + 1
+                      env1 = IM.insert (V.toInt i) (BoundLet bid) envAcc
+                   in seq bid1 (seq env1 (bid1, env1, (bid, V.toInt i, rhs) : revUnsigned, revSigned))
+            (nextBid, innerSlots, revUnsigned, revSigned) = foldlStrict assign (1, IM.empty, [], []) ds
+            signedWork = foldlStrict (\w rhs -> GraphExpr 0 M.empty innerSlots rhs : w) [] revSigned
+            (seedWork, seedRoots) =
+              foldlStrict
+                ( \(wAcc, rAcc) (bid, key, rhs) ->
+                    let rAcc1 = if IS.member key usedSlots then bid : rAcc else rAcc
+                     in (GraphExpr bid M.empty innerSlots rhs : wAcc, rAcc1)
+                )
+                (signedWork, [0])
+                revUnsigned
+            binders = map (\(b, _, _) -> b) ds
+            base = (usedLex, deleteLocalSlots binders usedSlots)
+         in if null seedWork
+              then base
+              else seq innerSlots (collectUsedGraph candLex candSlots nextBid seedRoots seedWork base)
+      WrapBindDictionaries ns -> (deleteLexNames ns usedLex, usedSlots)
+      WrapGivenScope ns ->
+        foldlStrict
+          ( \(fl, fs) n ->
+              let key = Dependency.lexicalValueName n
+               in if Set.member compareString key candLex
+                    then let fl1 = Set.insert compareString key fl in seq fl1 (fl1, fs)
+                    else (fl, fs)
+          )
+          used
+          ns
+      WrapLamApp w arg ->
+        collectUsedCand candLex candSlots arg (Set.delete compareString w usedLex, usedSlots)
+      WrapLocalLamApp (Binder i _) arg ->
+        collectUsedCand candLex candSlots arg (usedLex, IS.delete (V.toInt i) usedSlots)
+      _ -> used
+
+attachUnusedGuardWitness :: String -> SPattern -> (Set String, IntSet) -> SExpr -> Fresh SExpr
+attachUnusedGuardWitness tmp pat used hit =
+  if isVarLikePattern pat && not (patUsesLiveBinders pat used)
+    then do
+      witness <- freshName "guardWitness"
+      freshPure (SApp (SLam witness Nothing hit) (preferredGuardWitness tmp pat))
+    else freshPure hit
+
+lowerGuardWrapperWithNewtypes :: Set String -> DataEnv -> GuardWrapper -> Fresh GuardWrapper
+lowerGuardWrapperWithNewtypes newtypes env wrapper =
+  let go = lowerWithNewtypes newtypes env
+   in case wrapper of
+        WrapLet n rhs -> fmap (WrapLet n) (go rhs)
+        WrapLocalLet b rhs -> fmap (WrapLocalLet b) (go rhs)
+        WrapLetRec ds -> fmap WrapLetRec (mapM (\(n, mode, a) -> fmap (n,mode,) (go a)) ds)
+        WrapLocalRec ds -> fmap WrapLocalRec (mapM (\(b, mode, a) -> fmap (b,mode,) (go a)) ds)
+        WrapLamApp w arg -> fmap (WrapLamApp w) (go arg)
+        WrapLocalLamApp w arg -> fmap (WrapLocalLamApp w) (go arg)
+        _ -> freshPure wrapper
+
+lowerGuardWrappersWithNewtypes :: Set String -> DataEnv -> [GuardWrapper] -> Fresh [GuardWrapper]
+lowerGuardWrappersWithNewtypes newtypes env wrappers =
+  let go acc remaining = case remaining of
+        [] -> freshPure (reverse acc)
+        w : rest -> do
+          w' <- lowerGuardWrapperWithNewtypes newtypes env w
+          seq w' (go (w' : acc) rest)
+   in go [] wrappers
+
+data LoweredGuardStep
+  = LoweredBool SExpr
+  | LoweredMatch SExpr SPattern
+  | LoweredWrapper GuardWrapper
 
 lowerGuardRhsWithNewtypes :: Set String -> DataEnv -> SExpr -> Fresh SExpr
 lowerGuardRhsWithNewtypes newtypes env expression =
   let go = lowerWithNewtypes newtypes env
-      goGuard = lowerGuardRhsWithNewtypes newtypes env
-      -- Fold adjacent Boolean tests up to the next match. A match starts
-      -- a new scope for the remaining qualifiers and the result.
-      -- Only a known True can be dropped. False must still typecheck its tail.
-      goBranch cond body = do
+      -- Fold adjacent Boolean tests up to the next match or wrapper.
+      -- Only a known True can be dropped; False must still typecheck its tail.
+      combineBools revBools = case revBools of
+        [] -> SBoolLit True
+        lastBool : earlier ->
+          foldlStrict
+            ( \rest cond ->
+                if isAlwaysTrueGuard cond
+                  then rest
+                  else if isAlwaysTrueGuard rest then cond else choose cond rest (SBoolLit False)
+            )
+            lastBool
+            earlier
+      flushBools revBools revSteps = case revBools of
+        [] -> revSteps
+        _ -> LoweredBool (combineBools revBools) : revSteps
+      lowerBranchSteps revBools revSteps term =
+        let (wrappers, inner) = peelGuardWrappers term
+         in case wrappers of
+              _ : _ -> do
+                let steps1 = flushBools revBools revSteps
+                loweredWs <- lowerGuardWrappersWithNewtypes newtypes env wrappers
+                let steps2 = foldlStrict (\acc w -> LoweredWrapper w : acc) steps1 (reverse loweredWs)
+                seq steps2 (lowerBranchSteps [] steps2 inner)
+              [] -> case inner of
+                SGuard cond body SGuardFail -> do
+                  c <- go cond
+                  seq c (lowerBranchSteps (c : revBools) revSteps body)
+                SGuard _ _ _ -> do
+                  nested <- lowerGuardRhsWithNewtypes newtypes env inner
+                  freshPure (flushBools revBools revSteps, nested)
+                SGuardFail ->
+                  freshPure (flushBools revBools revSteps, SGuardFail)
+                _ -> case guardMatchParts inner of
+                  Just (source, pat, success) -> do
+                    freshLift (validateGuardPattern env pat)
+                    value <- go source
+                    let steps1 = LoweredMatch value pat : flushBools revBools revSteps
+                    seq steps1 (lowerBranchSteps [] steps1 success)
+                  Nothing -> do
+                    leaf <- go inner
+                    freshPure (flushBools revBools revSteps, leaf)
+      rebuildBranchSteps leaf revSteps =
+        let goStep acc remaining = case remaining of
+              [] -> acc
+              step : rest ->
+                let next = case step of
+                      LoweredWrapper w -> applyGuardWrapper w acc
+                      LoweredMatch source pat -> SGuard (SBoolLit True) (guardMatch source pat acc) SGuardFail
+                      LoweredBool cond -> SGuard cond acc SGuardFail
+                 in seq next (goStep next rest)
+         in goStep leaf revSteps
+      lowerBranch cond body = do
         c <- go cond
-        case body of
-          SGuard next rhs SGuardFail -> do
-            (rest, result) <- goBranch next rhs
-            freshPure (if isAlwaysTrueGuard c then rest else choose c rest (SBoolLit False), result)
-          _ -> case guardMatchParts body of
-            Nothing -> fmap (c,) (go body)
-            Just (source, pat, success) -> do
-              -- This subset requires a refutable one-field constructor.
-              -- Consult the resolved declaration before creating a strict case.
-              case constructor pat of
-                Just (name, _) -> do
-                  owners <- freshLift (D.alternativeOwners env [(Just name, 1)])
-                  when
-                    ( isNewtypePattern newtypes pat
-                        || any (\d -> length (D.datatypeConstructors d) < 2) owners
-                    )
-                    (freshFail ("pattern guard requires a refutable data constructor: " ++ name))
-                Nothing -> freshFail "invalid constructor in pattern guard"
-              value <- go source
-              k <- goGuard success
-              freshPure (c, guardMatch value pat k)
-   in case expression of
+        (revSteps, leaf) <- lowerBranchSteps [c] [] body
+        -- Reconstruct preserving outer SGuard (head cond) (tail) for the enclosing fallback.
+        case reverse revSteps of
+          LoweredBool firstCond : restSteps ->
+            let tailExpr = rebuildBranchSteps leaf (reverse restSteps)
+             in seq tailExpr (freshPure (firstCond, tailExpr))
+          _ ->
+            let tailExpr = rebuildBranchSteps leaf revSteps
+             in seq tailExpr (freshPure (SBoolLit True, tailExpr))
+      lowerBranches revAcc term = case term of
         SGuard cond body fallback -> do
-          (c, b) <- goBranch cond body
-          f <- goGuard fallback
-          freshPure (SGuard c b f)
-        SGuardFail -> freshPure SGuardFail
-        SLet n rhs body -> do
-          value <- go rhs
-          fmap (SLet n value) (goGuard body)
-        SLocalLet binder rhs body -> do
-          value <- go rhs
-          fmap (SLocalLet binder value) (goGuard body)
-        SLetRec definitions body -> do
-          ds <- mapM (\(n, mode, a) -> fmap (n, mode,) (go a)) definitions
-          fmap (SLetRec ds) (goGuard body)
-        SLocalRec definitions body -> do
-          ds <- mapM (\(b, mode, a) -> fmap (b, mode,) (go a)) definitions
-          fmap (SLocalRec ds) (goGuard body)
-        SDeclScope ids body -> fmap (SDeclScope ids) (goGuard body)
-        SGivenScope names body -> fmap (SGivenScope names) (goGuard body)
-        SBindDictionaries names body -> fmap (SBindDictionaries names) (goGuard body)
-        SSourceDefinition body -> fmap SSourceDefinition (goGuard body)
-        SCallSite n location body -> fmap (SCallSite n location) (goGuard body)
-        SApp (SLam witness Nothing body) arg ->
-          if hasGuardedRhs body
-            then do
-              a <- go arg
-              b <- goGuard body
-              freshPure (SApp (SLam witness Nothing b) a)
-            else go expression
-        SApp (SLocalLambda witness Nothing body) arg ->
-          if hasGuardedRhs body
-            then do
-              a <- go arg
-              b <- goGuard body
-              freshPure (SApp (SLocalLambda witness Nothing b) a)
-            else go expression
-        _ -> go expression
+          pair <- lowerBranch cond body
+          seq pair (lowerBranches (pair : revAcc) fallback)
+        SGuardFail -> freshPure (revAcc, SGuardFail)
+        _ -> case guardMatchParts term of
+          Just _ -> do
+            pair <- lowerBranch (SBoolLit True) term
+            seq pair (freshPure (pair : revAcc, SGuardFail))
+          Nothing -> do
+            leaf <- go term
+            freshPure (revAcc, leaf)
+      (outerWrappers, core) = peelGuardWrappers expression
+   in do
+        loweredOuter <- lowerGuardWrappersWithNewtypes newtypes env outerWrappers
+        (revBranches, tailExpr) <- lowerBranches [] core
+        let rebuilt =
+              foldlStrict
+                (\rest (c, b) -> SGuard c b rest)
+                tailExpr
+                revBranches
+        freshPure (foldlStrict (\body w -> applyGuardWrapper w body) rebuilt loweredOuter)
 
-resolveGuardRhs :: Maybe SExpr -> SExpr -> Fresh SExpr
-resolveGuardRhs fallbackExpr expression = case expression of
-  SGuard cond body next -> case guardMatchParts body of
-    Just (source, pat, success) -> do
-      -- Bind the next branch once outside the pattern. Even a True
-      -- prefix cannot make the match exhaustive.
-      rest <- resolveGuardRhs fallbackExpr next
-      name <- freshName "guardNext"
-      let miss = SVar name
-      hit <- resolveGuardRhs (Just miss) success
-      let matched = SCase source [SAlternative pat hit, SAlternative wild miss]
-      freshPure (SLet name rest (if isAlwaysTrueGuard cond then matched else choose cond matched miss))
-    Nothing ->
-      if isAlwaysTrueGuard cond
-        then case next of
-          SGuardFail -> freshPure body
-          _ -> freshFail "unreachable guard branch"
-        else do
-          rest <- resolveGuardRhs fallbackExpr next
-          freshPure (choose cond body rest)
-  SGuardFail ->
-    case fallbackExpr of
-      Just failRef -> freshPure failRef
-      Nothing -> freshFail "non-exhaustive patterns"
-  SLet n rhs body -> fmap (SLet n rhs) (resolveGuardRhs fallbackExpr body)
-  SLocalLet binder rhs body -> fmap (SLocalLet binder rhs) (resolveGuardRhs fallbackExpr body)
-  SLetRec definitions body -> fmap (SLetRec definitions) (resolveGuardRhs fallbackExpr body)
-  SLocalRec definitions body -> fmap (SLocalRec definitions) (resolveGuardRhs fallbackExpr body)
-  SDeclScope ids body -> fmap (SDeclScope ids) (resolveGuardRhs fallbackExpr body)
-  SGivenScope names body -> fmap (SGivenScope names) (resolveGuardRhs fallbackExpr body)
-  SBindDictionaries names body -> fmap (SBindDictionaries names) (resolveGuardRhs fallbackExpr body)
-  SSourceDefinition body -> fmap SSourceDefinition (resolveGuardRhs fallbackExpr body)
-  SCallSite n location body -> fmap (SCallSite n location) (resolveGuardRhs fallbackExpr body)
-  SApp (SLam witness Nothing body) arg ->
-    if hasGuardedRhs body
-      then fmap (\b -> SApp (SLam witness Nothing b) arg) (resolveGuardRhs fallbackExpr body)
-      else freshPure expression
-  SApp (SLocalLambda witness Nothing body) arg ->
-    if hasGuardedRhs body
-      then fmap (\b -> SApp (SLocalLambda witness Nothing b) arg) (resolveGuardRhs fallbackExpr body)
-      else freshPure expression
-  _ -> freshPure expression
+data GuardStep
+  = GuardStepBool SExpr
+  | GuardStepMatch SExpr SPattern Bool
+  | GuardStepWrapper GuardWrapper
+  | GuardStepNested SExpr
+
+data CollectedBranch
+  = CollectedBranch [GuardStep] Bool SExpr (Set String) IntSet
+
+collectBranchSteps :: DataEnv -> SExpr -> SExpr -> Either String CollectedBranch
+collectBranchSteps env firstCond firstBody =
+  let go revSteps canFail cands expr =
+        let (wrappers, inner) = peelGuardWrappers expr
+            revWrappers = reverse wrappers
+            revSteps1 = foldlStrict (\acc w -> GuardStepWrapper w : acc) revSteps revWrappers
+            cands1 = foldlStrict (\acc w -> addWrapperCandidates w acc) cands revWrappers
+         in seq
+              cands1
+              ( case inner of
+                  SGuard cond body SGuardFail ->
+                    if isAlwaysTrueGuard cond
+                      then go revSteps1 canFail cands1 body
+                      else go (GuardStepBool cond : revSteps1) True cands1 body
+                  SGuard _ _ _ -> do
+                    nestedFail <- guardCanFailWith env inner
+                    case cands1 of
+                      (candLex, candSlots) ->
+                        Right (CollectedBranch (GuardStepNested inner : revSteps1) (canFail || nestedFail) inner candLex candSlots)
+                  SGuardFail -> case cands1 of
+                    (candLex, candSlots) -> Right (CollectedBranch revSteps1 True SGuardFail candLex candSlots)
+                  _ -> case guardMatchParts inner of
+                    Just (source, pat, success) -> do
+                      irref <- Desugar.patternCannotFail env pat
+                      let nextFail = canFail || not irref
+                          nextCands =
+                            if irref
+                              then addPatternCandidates pat cands1
+                              else cands1
+                      seq nextFail (seq nextCands (go (GuardStepMatch source pat irref : revSteps1) nextFail nextCands success))
+                    Nothing -> case cands1 of
+                      (candLex, candSlots) -> Right (CollectedBranch revSteps1 canFail inner candLex candSlots)
+              )
+      emptyCands = (Set.empty, IS.empty)
+   in if isAlwaysTrueGuard firstCond
+        then go [] False emptyCands firstBody
+        else go [GuardStepBool firstCond] True emptyCands firstBody
+
+resolveGuardRhs :: Maybe SType -> Set String -> DataEnv -> Maybe SExpr -> SExpr -> Fresh SExpr
+resolveGuardRhs mode newtypes env fallbackExpr expression =
+  let (outerWrappers, core) = peelGuardWrappers expression
+      assembleSteps candLex candSlots missRef acc used steps = case steps of
+        [] -> freshPure acc
+        step : rest -> do
+          (next, nextUsed) <- case step of
+            GuardStepWrapper wrapper ->
+              let u1 = wrapperUpdateUsed candLex candSlots wrapper used
+               in seq u1 (freshPure (applyGuardWrapper wrapper acc, u1))
+            GuardStepNested nestedExpr -> do
+              resolved <- resolveGuardRhs mode newtypes env missRef nestedExpr
+              freshPure (resolved, used)
+            GuardStepBool cond ->
+              let u1 = collectUsedCand candLex candSlots cond used
+               in seq
+                    u1
+                    ( if isAlwaysTrueGuard cond
+                        then freshPure (acc, u1)
+                        else case missRef of
+                          Just miss -> freshPure (choose cond acc miss, u1)
+                          Nothing -> freshFail "non-exhaustive patterns"
+                    )
+            GuardStepMatch source pat irref -> do
+              tmp <- freshName "guardValue"
+              let (usedLex, usedSlots) = used
+                  afterBind =
+                    ( deleteLexNames (lexicalPatternVariables pat) usedLex,
+                      deleteLocalSlots (patternLocalBinders pat) usedSlots
+                    )
+                  u1 = collectUsedCand candLex candSlots source (collectUsedCandPat candLex candSlots pat afterBind)
+                  patInfo = classifyPattern newtypes pat
+                  bindScrut matched =
+                    if patNeedsShare patInfo
+                      then bindMonoScrutinee tmp source matched
+                      else SLet tmp source matched
+              if irref
+                then do
+                  hit <- attachUnusedGuardWitness tmp pat used acc
+                  (matched, _) <-
+                    matrixWithNewtypesMode
+                      (MatrixGuardResolved usedLex usedSlots False)
+                      mode
+                      newtypes
+                      env
+                      [SVar tmp]
+                      [MatchRow [pat] hit 0]
+                  seq u1 (freshPure (bindScrut matched, u1))
+                else case missRef of
+                  Nothing -> freshFail "non-exhaustive patterns"
+                  Just miss -> do
+                    (matched, _) <-
+                      matrixWithNewtypesMode
+                        (MatrixGuardResolved usedLex usedSlots False)
+                        mode
+                        newtypes
+                        env
+                        [SVar tmp]
+                        [MatchRow [pat] acc 0, MatchRow [wild] miss (-1)]
+                    seq u1 (freshPure (bindScrut matched, u1))
+          seq next (seq nextUsed (assembleSteps candLex candSlots missRef next nextUsed rest))
+      runBranchSteps missRef (CollectedBranch revSteps _ leaf candLex candSlots) =
+        let initAcc = case (leaf, missRef) of
+              (SGuardFail, Just miss) -> miss
+              _ -> leaf
+            initUsed = collectUsedCand candLex candSlots initAcc (Set.empty, IS.empty)
+         in seq initUsed (assembleSteps candLex candSlots missRef initAcc initUsed revSteps)
+      collectBranches revBranches term = case term of
+        SGuard cond body next -> do
+          collected@(CollectedBranch _ canFail _ _ _) <- freshLift (collectBranchSteps env cond body)
+          if not canFail
+            then case next of
+              SGuardFail -> freshPure (collected : revBranches, Nothing)
+              _ -> freshFail "unreachable guard branch"
+            else collectBranches (collected : revBranches) next
+        SGuardFail ->
+          case fallbackExpr of
+            Just failRef -> freshPure (revBranches, Just failRef)
+            Nothing -> freshFail "non-exhaustive patterns"
+        _ -> case guardMatchParts term of
+          Just _ -> collectBranches revBranches (SGuard (SBoolLit True) term SGuardFail)
+          Nothing -> freshPure (revBranches, Just term)
+      sameFallbackVar expr = case (fallbackExpr, expr) of
+        (Just (SVar fName), SVar rName) -> eqString fName rName
+        _ -> False
+      assembleBranches restExpr branches = case branches of
+        [] -> freshPure restExpr
+        branch@(CollectedBranch revSteps canFail leaf _ _) : more -> do
+          nextExpr <-
+            if not canFail
+              then runBranchSteps Nothing branch
+              else case revSteps of
+                [GuardStepBool cond] ->
+                  case leaf of
+                    SGuardFail -> freshPure (choose cond restExpr restExpr)
+                    _ -> freshPure (choose cond leaf restExpr)
+                _ ->
+                  if sameFallbackVar restExpr
+                    then runBranchSteps (Just restExpr) branch
+                    else do
+                      name <- freshName "guardNext"
+                      let miss = SVar name
+                      branchExpr <- runBranchSteps (Just miss) branch
+                      freshPure (SApp (SLam name Nothing branchExpr) restExpr)
+          seq nextExpr (assembleBranches nextExpr more)
+   in do
+        (revBranches, terminal) <- collectBranches [] core
+        assembled <- case revBranches of
+          [] -> case terminal of
+            Just expr -> freshPure expr
+            Nothing -> freshFail "non-exhaustive patterns"
+          lastBranch@(CollectedBranch _ lastCanFail _ _ _) : earlier ->
+            if not lastCanFail
+              then do
+                base <- runBranchSteps Nothing lastBranch
+                seq base (assembleBranches base earlier)
+              else case terminal of
+                Nothing -> freshFail "non-exhaustive patterns"
+                Just termExpr -> assembleBranches termExpr revBranches
+        freshPure (foldlStrict (\body wrapper -> applyGuardWrapper wrapper body) assembled outerWrappers)
 
 mapGuardLeaves :: (SExpr -> SExpr) -> SExpr -> SExpr
-mapGuardLeaves f expression = case expression of
-  SGuard cond body fallback ->
-    let hit = case guardMatchParts body of
-          Just (source, pat, success) -> guardMatch source pat (mapGuardLeaves f success)
-          Nothing -> f body
-     in SGuard cond hit (mapGuardLeaves f fallback)
-  SGuardFail -> SGuardFail
-  SLet n rhs body -> SLet n rhs (mapGuardLeaves f body)
-  SLocalLet binder rhs body -> SLocalLet binder rhs (mapGuardLeaves f body)
-  SLetRec definitions body -> SLetRec definitions (mapGuardLeaves f body)
-  SLocalRec definitions body -> SLocalRec definitions (mapGuardLeaves f body)
-  SDeclScope ids body -> SDeclScope ids (mapGuardLeaves f body)
-  SGivenScope names body -> SGivenScope names (mapGuardLeaves f body)
-  SBindDictionaries names body -> SBindDictionaries names (mapGuardLeaves f body)
-  SSourceDefinition body -> SSourceDefinition (mapGuardLeaves f body)
-  SCallSite n location body -> SCallSite n location (mapGuardLeaves f body)
-  SApp (SLam witness Nothing body) arg ->
-    if hasGuardedRhs body then SApp (SLam witness Nothing (mapGuardLeaves f body)) arg else f expression
-  SApp (SLocalLambda witness Nothing body) arg ->
-    if hasGuardedRhs body then SApp (SLocalLambda witness Nothing (mapGuardLeaves f body)) arg else f expression
-  _ -> f expression
+mapGuardLeaves f expression =
+  let (wrappers, core) = peelGuardWrappers expression
+      mappedCore = case core of
+        SGuard cond body fallback ->
+          let hit = if hasGuardedRhs body then mapGuardLeaves f body else f body
+           in SGuard cond hit (mapGuardLeaves f fallback)
+        SGuardFail -> SGuardFail
+        _ -> case guardMatchParts core of
+          Just (source, pat, success) ->
+            let hit = if hasGuardedRhs success then mapGuardLeaves f success else f success
+             in guardMatch source pat hit
+          Nothing -> f core
+   in foldlStrict (\body wrapper -> applyGuardWrapper wrapper body) mappedCore wrappers
 
 matrixReadyWithNewtypes :: Maybe SType -> Set String -> DataEnv -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
-matrixReadyWithNewtypes mode newtypes env values rows =
+matrixReadyWithNewtypes = matrixReadyWithNewtypesMode MatrixOrdinary
+
+matrixReadyWithNewtypesMode :: MatrixHint -> Maybe SType -> Set String -> DataEnv -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
+matrixReadyWithNewtypesMode hint mode newtypes env values rows =
   case rows of
     [] -> freshFail "non-exhaustive patterns"
     MatchRow firstPatterns firstBody firstIndex : restRows ->
@@ -1370,33 +2846,31 @@ matrixReadyWithNewtypes mode newtypes env values rows =
         else
           if all isVariable firstPatterns
             then
-              if guardCanFail firstBody
-                then case restRows of
-                  [] -> freshFail "non-exhaustive patterns"
-                  _ -> do
-                    boundFallback <- matrixWithNewtypes mode newtypes env values restRows
-                    case boundFallback of
-                      (fallbackExpr, usedRest) -> do
-                        failName <- freshName "guardFallback"
-                        guardedBody <- resolveGuardRhs (Just (SVar failName)) firstBody
-                        let bound =
-                              foldr
-                                (\(value, pattern) b -> bindPattern value pattern b)
-                                guardedBody
-                                (zip values firstPatterns)
-                        freshPure (SLet failName fallbackExpr bound, firstIndex : usedRest)
-                else do
-                  resolvedBody <-
-                    if hasGuardedRhs firstBody
-                      then resolveGuardRhs Nothing firstBody
-                      else freshPure firstBody
-                  freshPure
-                    ( foldr
-                        (\(value, pattern) b -> bindPattern value pattern b)
-                        resolvedBody
-                        (zip values firstPatterns),
-                      [firstIndex]
-                    )
+              let bindVars body =
+                    foldlStrict
+                      (\b (value, pattern) -> bindPattern value pattern b)
+                      body
+                      (reverse (zip values firstPatterns))
+               in if hintResolvedLeaves hint
+                    then freshPure (bindVars firstBody, [firstIndex])
+                    else do
+                      canFail <- freshLift (guardCanFailWith env firstBody)
+                      if canFail
+                        then case restRows of
+                          [] -> freshFail "non-exhaustive patterns"
+                          _ -> do
+                            boundFallback <- matrixWithNewtypesMode MatrixOrdinary mode newtypes env values restRows
+                            case boundFallback of
+                              (fallbackExpr, usedRest) -> do
+                                failName <- freshName "guardFallback"
+                                guardedBody <- resolveGuardRhs mode newtypes env (Just (SVar failName)) firstBody
+                                freshPure (SApp (SLam failName Nothing (bindVars guardedBody)) fallbackExpr, firstIndex : usedRest)
+                        else do
+                          resolvedBody <-
+                            if hasGuardedRhs firstBody
+                              then resolveGuardRhs mode newtypes env Nothing firstBody
+                              else freshPure firstBody
+                          freshPure (bindVars resolvedBody, [firstIndex])
             else
               let column = length (takeWhile isVariable firstPatterns)
                in let value = index values column
@@ -1415,29 +2889,30 @@ matrixReadyWithNewtypes mode newtypes env values rows =
                                   rows
                            in case head patterns of
                                 SLocalConstructorPattern _ _ ->
-                                  constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults
+                                  constructorsMatrixWithNewtypesMode hint mode newtypes env column value values rows patterns defaults
                                 SConstructorPattern _ _ ->
-                                  constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults
+                                  constructorsMatrixWithNewtypesMode hint mode newtypes env column value values rows patterns defaults
                                 SNestedPattern _ _ ->
-                                  constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults
+                                  constructorsMatrixWithNewtypesMode hint mode newtypes env column value values rows patterns defaults
                                 SBoolPattern _ ->
                                   if not (all isBool patterns)
                                     then freshFail "mixed literal pattern types"
                                     else do
                                       boundValueShared3 <-
-                                        literalBranchWithNewtypes mode newtypes env column values rows (SBoolPattern True)
+                                        literalBranchWithNewtypesMode (clearOuterCovered hint) mode newtypes env column values rows (SBoolPattern True)
                                       case boundValueShared3 of
                                         (yes, usedYes) ->
                                           do
                                             boundValueShared2 <-
-                                              literalBranchWithNewtypes mode newtypes env column values rows (SBoolPattern False)
+                                              literalBranchWithNewtypesMode (clearOuterCovered hint) mode newtypes env column values rows (SBoolPattern False)
                                             case boundValueShared2 of
                                               (no, usedNo) ->
                                                 do
                                                   freshPure
                                                     (choose value yes no, append usedYes usedNo)
                                 SIntPattern _ ->
-                                  literalMatrixWithNewtypes
+                                  literalMatrixWithNewtypesMode
+                                    (clearOuterCovered hint)
                                     mode
                                     newtypes
                                     env
@@ -1453,11 +2928,12 @@ matrixReadyWithNewtypes mode newtypes env values rows =
                                           SIntPattern n -> SIntLit n
                                           _ -> value
                                     )
-                                SIndexedStringPattern _ _ _ -> overloadedStringMatrixWithNewtypes mode newtypes env column values rows
+                                SIndexedStringPattern _ _ _ -> overloadedStringMatrixWithNewtypesMode (clearOuterCovered hint) mode newtypes env column values rows
                                 SOverloadedStringPattern _ _ _ ->
-                                  overloadedStringMatrixWithNewtypes mode newtypes env column values rows
+                                  overloadedStringMatrixWithNewtypesMode (clearOuterCovered hint) mode newtypes env column values rows
                                 SStringPattern _ ->
-                                  literalMatrixWithNewtypes
+                                  literalMatrixWithNewtypesMode
+                                    (clearOuterCovered hint)
                                     mode
                                     newtypes
                                     env
@@ -1500,7 +2976,21 @@ constructorsMatrixWithNewtypes ::
   [SPattern] ->
   [MatchRow] ->
   Fresh (SExpr, [Int])
-constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults =
+constructorsMatrixWithNewtypes = constructorsMatrixWithNewtypesMode MatrixOrdinary
+
+constructorsMatrixWithNewtypesMode ::
+  MatrixHint ->
+  Maybe SType ->
+  Set String ->
+  DataEnv ->
+  Int ->
+  SExpr ->
+  [SExpr] ->
+  [MatchRow] ->
+  [SPattern] ->
+  [MatchRow] ->
+  Fresh (SExpr, [Int])
+constructorsMatrixWithNewtypesMode hint mode newtypes env column value values rows patterns defaults =
   if not
     ( all
         ( \p ->
@@ -1526,31 +3016,197 @@ constructorsMatrixWithNewtypes mode newtypes env column value values rows patter
       case names of
         [ctor] ->
           if Set.member compareString ctor newtypes
-            then
-              let arities =
-                    concatMap
-                      ( \p ->
-                          case constructor p of
-                            Just (n, ps) -> if eqString ctor n then [length ps] else []
-                            Nothing -> []
-                      )
-                      patterns
-               in if not (all (eqInt 1) arities)
-                    then freshFail ("constructor pattern arity mismatch: " ++ ctor)
-                    else do
-                      unwrapped <- freshName "newtypeValue"
-                      payload <- freshName "newtypeField"
-                      witness <- freshName "newtypeWitness"
-                      let specialized = concatMap (specializeRow column value ctor 1) rows
-                      matched <- matrixWithNewtypes mode newtypes env (replace column [SVar unwrapped] values) specialized
-                      case matched of
-                        (body, used) ->
-                          let unwrapExpr = SCase value [SAlternative (SConstructorPattern ctor [Just payload]) (SVar payload)]
-                           in freshPure (SLet unwrapped unwrapExpr (SApp (SLam witness Nothing body) (SVar unwrapped)), used)
-            else constructorsMatrixOrdinary mode newtypes env column value values rows patterns defaults names
-        _ -> constructorsMatrixOrdinary mode newtypes env column value values rows patterns defaults names
+            then peelCommonNewtypePrefix hint mode newtypes env column value values rows
+            else constructorsMatrixOrdinaryMode (clearOuterCovered hint) mode newtypes env column value values rows patterns defaults names
+        _ -> constructorsMatrixOrdinaryMode (clearOuterCovered hint) mode newtypes env column value values rows patterns defaults names
 
-constructorsMatrixOrdinary ::
+data LayerRowKind
+  = LayerVar ![Either String Binder] SPattern
+  | LayerCtor ![Either String Binder] !String [SPattern]
+
+peelCommonNewtypePrefix ::
+  MatrixHint ->
+  Maybe SType ->
+  Set String ->
+  DataEnv ->
+  Int ->
+  SExpr ->
+  [SExpr] ->
+  [MatchRow] ->
+  Fresh (SExpr, [Int])
+peelCommonNewtypePrefix hint mode newtypes env column value values rows =
+  let classifyRows revAcc seenCtor badArity remaining = case remaining of
+        [] -> case seenCtor of
+          Nothing -> Right Nothing
+          Just ctor ->
+            if badArity
+              then Left ("constructor pattern arity mismatch: " ++ ctor)
+              else Right (Just (ctor, reverse revAcc))
+        row@(MatchRow ps _ _) : rest ->
+          let (outerAs, core) = peelOuterAs (index ps column)
+           in if isVariable core
+                then classifyRows ((row, LayerVar outerAs core) : revAcc) seenCtor badArity rest
+                else case constructor core of
+                  Just (c, fields) ->
+                    if not (Set.member compareString c newtypes)
+                      then Right Nothing
+                      else case seenCtor of
+                        Nothing ->
+                          let bad = not (eqInt 1 (length fields))
+                           in classifyRows ((row, LayerCtor outerAs c fields) : revAcc) (Just c) (badArity || bad) rest
+                        Just firstCtor ->
+                          if eqString firstCtor c
+                            then
+                              let bad = not (eqInt 1 (length fields))
+                               in classifyRows ((row, LayerCtor outerAs c fields) : revAcc) seenCtor (badArity || bad) rest
+                            else Right Nothing
+                  Nothing -> Right Nothing
+      specializeLayer curVal pairs =
+        let go revOut items = case items of
+              [] -> reverse revOut
+              (MatchRow ps b i, kind) : rest ->
+                let nextRow = case kind of
+                      LayerVar outerAs core ->
+                        MatchRow (replace column [wild] ps) (bindPattern curVal core (bindOuterAs curVal outerAs b)) i
+                      LayerCtor outerAs _ fields ->
+                        let sub = case fields of
+                              [s] -> s
+                              _ -> wild
+                         in MatchRow (replace column [sub] ps) (bindOuterAs curVal outerAs b) i
+                 in seq nextRow (go (nextRow : revOut) rest)
+         in go [] pairs
+      peelLayers curVal curRows revUnwraps revNames = do
+        classified <- freshLift (classifyRows [] Nothing False curRows)
+        case classified of
+          Just (ctor, pairs) -> do
+            unwrapped <- freshName "newtypeValue"
+            payload <- freshName "newtypeField"
+            let unwrapExpr = SCase curVal [SAlternative (SConstructorPattern ctor [Just payload]) (SVar payload)]
+                nextRows = specializeLayer curVal pairs
+            peelLayers (SVar unwrapped) nextRows ((unwrapped, unwrapExpr) : revUnwraps) (unwrapped : revNames)
+          Nothing -> case revNames of
+            [] -> freshFail "empty common newtype prefix"
+            innermost : _ -> do
+              let (subHint, singleGuardDemanded) = case (hint, curRows) of
+                    (MatrixGuardResolved usedLex usedSlots outerCovered, [MatchRow [subPat] _ _]) ->
+                      let outerOk = outerCovered && not (patternHasStringHook subPat)
+                       in ( MatrixGuardResolved usedLex usedSlots outerOk,
+                            Just (outerOk || irrefPatternDemandsScrut usedLex usedSlots subPat)
+                          )
+                    (MatrixGuardResolved usedLex usedSlots _, _) ->
+                      (MatrixGuardResolved usedLex usedSlots False, Just True)
+                    (MatrixOrdinary, _) -> (MatrixOrdinary, Nothing)
+              matched <- matrixWithNewtypesMode subHint mode newtypes env (replace column [SVar innermost] values) curRows
+              case matched of
+                (body, used) ->
+                  let demanded = case singleGuardDemanded of
+                        Just known -> known
+                        Nothing ->
+                          let hasHook = any (\(MatchRow ps _ _) -> any patternHasStringHook ps) curRows
+                           in exprDemandsMatchTargets revNames value hasHook body
+                   in if demanded
+                        then freshPure (foldlStrict (\acc (u, e) -> SLet u e acc) body revUnwraps, used)
+                        else do
+                          witness <- freshName "newtypeWitness"
+                          let witnessed = case injectAnnotatedNewtypeWitness innermost witness body of
+                                Just scoped -> scoped
+                                Nothing -> SApp (SLam witness Nothing body) (SVar innermost)
+                          freshPure (foldlStrict (\acc (u, e) -> SLet u e acc) witnessed revUnwraps, used)
+   in peelLayers value rows [] []
+
+data WitnessFrame
+  = WfAppL SExpr
+  | WfAppR SExpr
+  | WfLam String (Maybe SAnnotation)
+  | WfLocalLam Binder (Maybe SAnnotation)
+  | WfLet String SExpr
+  | WfLocalLet Binder SExpr
+  | WfLetRec [(String, RecursiveMode, SExpr)]
+  | WfLocalRec [(Binder, RecursiveMode, SExpr)]
+  | WfCaseScrut [SAlternative]
+  | WfCaseAlt SExpr [SAlternative] SPattern [SAlternative]
+  | WfSig SAnnotation
+  | WfAnn SAnnotation
+  | WfCallSite String SourceSpan
+  | WfDeclScope [V.Index Declaration]
+  | WfGivenScope [String]
+  | WfBindDicts [String]
+  | WfSourceDef
+  | WfChecked SType
+  | WfFixityScope [FixityDecl]
+
+-- Place the single lazy newtype witness inside the scope of an annotated
+-- terminal binder (let k = (innermost :: T) in (\witness -> ...) k) when one
+-- exists in the lowered body, so unused annotated leaves resolve against T
+-- instead of creating an unconstrained witness on innermost. Tail-recursive
+-- zipper keeps O(1) call stack and visits each node at most once.
+injectAnnotatedNewtypeWitness :: String -> String -> SExpr -> Maybe SExpr
+injectAnnotatedNewtypeWitness innermost witness root =
+  let isAnnOfInnermost rhs = case rhs of
+        SAnn (SVar u) _ -> eqString u innermost
+        _ -> False
+      applyFrame expr frame = case frame of
+        WfAppL r -> SApp expr r
+        WfAppR l -> SApp l expr
+        WfLam n ann -> SLam n ann expr
+        WfLocalLam b ann -> SLocalLambda b ann expr
+        WfLet n rhs -> SLet n rhs expr
+        WfLocalLet b rhs -> SLocalLet b rhs expr
+        WfLetRec ds -> SLetRec ds expr
+        WfLocalRec ds -> SLocalRec ds expr
+        WfCaseScrut alts -> SCase expr alts
+        WfCaseAlt scrut revDone pat restAlts ->
+          SCase scrut (append (reverse revDone) (SAlternative pat expr : restAlts))
+        WfSig ann -> SSignature expr ann
+        WfAnn ann -> SAnn expr ann
+        WfCallSite n loc -> SCallSite n loc expr
+        WfDeclScope ids -> SDeclScope ids expr
+        WfGivenScope ns -> SGivenScope ns expr
+        WfBindDicts ns -> SBindDictionaries ns expr
+        WfSourceDef -> SSourceDefinition expr
+        WfChecked ty -> SChecked ty expr
+        WfFixityScope fx -> SFixityScope fx expr
+      rebuild frames expr = foldlStrict applyFrame expr frames
+      backtrack frames expr = case frames of
+        [] -> Nothing
+        WfAppL r : rest -> descend (WfAppR expr : rest) r
+        WfCaseScrut alts : rest -> case alts of
+          [] -> backtrack rest (SCase expr [])
+          SAlternative p b : more -> descend (WfCaseAlt expr [] p more : rest) b
+        WfCaseAlt scrut revDone p more : rest -> case more of
+          [] -> backtrack rest (SCase scrut (reverse (SAlternative p expr : revDone)))
+          SAlternative p2 b2 : more2 ->
+            descend (WfCaseAlt scrut (SAlternative p expr : revDone) p2 more2 : rest) b2
+        frame : rest -> backtrack rest (applyFrame expr frame)
+      descend frames expr = case expr of
+        SLet n rhs inner ->
+          if isAnnOfInnermost rhs
+            then Just (rebuild frames (SLet n rhs (SApp (SLam witness Nothing inner) (SVar n))))
+            else descend (WfLet n rhs : frames) inner
+        SLocalLet b rhs inner ->
+          if isAnnOfInnermost rhs
+            then Just (rebuild frames (SLocalLet b rhs (SApp (SLam witness Nothing inner) (SLocalUse b))))
+            else descend (WfLocalLet b rhs : frames) inner
+        SApp l r -> descend (WfAppL r : frames) l
+        SLam n ann b -> descend (WfLam n ann : frames) b
+        SLocalLambda b ann body -> descend (WfLocalLam b ann : frames) body
+        SLetRec ds b -> descend (WfLetRec ds : frames) b
+        SLocalRec ds b -> descend (WfLocalRec ds : frames) b
+        SCase s alts -> descend (WfCaseScrut alts : frames) s
+        SSignature inner ann -> descend (WfSig ann : frames) inner
+        SAnn inner ann -> descend (WfAnn ann : frames) inner
+        SCallSite n loc inner -> descend (WfCallSite n loc : frames) inner
+        SDeclScope ids inner -> descend (WfDeclScope ids : frames) inner
+        SGivenScope ns inner -> descend (WfGivenScope ns : frames) inner
+        SBindDictionaries ns inner -> descend (WfBindDicts ns : frames) inner
+        SSourceDefinition inner -> descend (WfSourceDef : frames) inner
+        SChecked ty inner -> descend (WfChecked ty : frames) inner
+        SFixityScope fx inner -> descend (WfFixityScope fx : frames) inner
+        _ -> backtrack frames expr
+   in descend [] root
+
+constructorsMatrixOrdinaryMode ::
+  MatrixHint ->
   Maybe SType ->
   Set String ->
   DataEnv ->
@@ -1562,14 +3218,14 @@ constructorsMatrixOrdinary ::
   [MatchRow] ->
   [String] ->
   Fresh (SExpr, [Int])
-constructorsMatrixOrdinary mode newtypes env column value values rows patterns defaults names =
+constructorsMatrixOrdinaryMode hint mode newtypes env column value values rows patterns defaults names =
   do
-    branches <- mapM (constructorBranchWithNewtypes mode newtypes env column value values rows patterns) names
+    branches <- mapM (constructorBranchWithNewtypesMode hint mode newtypes env column value values rows patterns) names
     fallback <-
       if (null defaults || completeConstructorFamily env names)
         then freshPure []
         else do
-          boundValueShared4 <- matrixWithNewtypes mode newtypes env (replace column [] values) defaults
+          boundValueShared4 <- matrixWithNewtypesMode hint mode newtypes env (replace column [] values) defaults
           case boundValueShared4 of
             (body, used) ->
               do
@@ -1578,7 +3234,8 @@ constructorsMatrixOrdinary mode newtypes env column value values rows patterns d
     let alternatives = append branches fallback
     freshPure (SCase value (map fst alternatives), concatMap snd alternatives)
 
-constructorBranchWithNewtypes ::
+constructorBranchWithNewtypesMode ::
+  MatrixHint ->
   Maybe SType ->
   Set String ->
   DataEnv ->
@@ -1589,7 +3246,7 @@ constructorBranchWithNewtypes ::
   [SPattern] ->
   String ->
   Fresh (SAlternative, [Int])
-constructorBranchWithNewtypes mode newtypes env column value values rows patterns name =
+constructorBranchWithNewtypesMode hint mode newtypes env column value values rows patterns name =
   let arities =
         concatMap
           ( \p ->
@@ -1606,7 +3263,7 @@ constructorBranchWithNewtypes mode newtypes env column value values rows pattern
             else do
               names <- freshNames arity "matchValue"
               let specialized = concatMap (specializeRow column value name arity) rows
-              boundValueShared5 <- matrixWithNewtypes mode newtypes env (replace column (map SVar names) values) specialized
+              boundValueShared5 <- matrixWithNewtypesMode hint mode newtypes env (replace column (map SVar names) values) specialized
               case boundValueShared5 of
                 (body, used) ->
                   do
@@ -1668,16 +3325,21 @@ eqSourceString a b = case a of
   CharString x -> case b of CharString y -> eqList eqInt x y; _ -> False
 
 overloadedStringMatrixWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
-overloadedStringMatrixWithNewtypes mode newtypes env column values rows =
+overloadedStringMatrixWithNewtypes = overloadedStringMatrixWithNewtypesMode MatrixOrdinary
+
+overloadedStringMatrixWithNewtypesMode :: MatrixHint -> Maybe SType -> Set String -> DataEnv -> Int -> [SExpr] -> [MatchRow] -> Fresh (SExpr, [Int])
+overloadedStringMatrixWithNewtypesMode hint mode newtypes env column values rows =
   case rows of
     [] -> freshFail "non-exhaustive patterns"
     MatchRow patterns body rowIndex : rest ->
-      let compareLiteral text equality conversion = do
-            fallbackResult <- matrixWithNewtypes mode newtypes env values rest
+      let resolvedLeaves = hintResolvedLeaves hint
+          compareLiteral text equality conversion = do
+            fallbackResult <- matrixWithNewtypesMode hint mode newtypes env values rest
             case fallbackResult of
               (fallback, usedRest) -> do
                 let check yes no =
-                      matrixWithNewtypes
+                      matrixWithNewtypesMode
+                        hint
                         mode
                         newtypes
                         env
@@ -1689,7 +3351,7 @@ overloadedStringMatrixWithNewtypes mode newtypes env column values rows =
                         (SApp (referenceExpr conversion) (sourceStringExpression text))
                     used items = append (filter (\i -> i /= (-1)) items) usedRest
                     empty = SConstructor "[]"
-                    single = mapGuardLeaves (\leaf -> SApp (SApp (SConstructor ":") leaf) empty) body
+                    single = if resolvedLeaves then SApp (SApp (SConstructor ":") body) empty else mapGuardLeaves (\leaf -> SApp (SApp (SConstructor ":") leaf) empty) body
                     remaining = replace column [wild] patterns
                     -- Synthetic rows already carry the cheap miss marker.
                     direct =
@@ -1697,14 +3359,15 @@ overloadedStringMatrixWithNewtypes mode newtypes env column values rows =
                         [MatchRow _ _ i] -> i < 0
                         _ -> False
                  in if direct
-                      then
-                        if guardCanFail body
+                      then do
+                        canFail <- if resolvedLeaves then freshPure False else freshLift (guardCanFailWith env body)
+                        if canFail
                           then do
                             failName <- freshName "stringMatchFallback"
                             result <- check body (SVar failName)
                             case result of
                               (matched, seen) ->
-                                freshPure (SLet failName fallback (choose condition matched (SVar failName)), used seen)
+                                freshPure (SApp (SLam failName Nothing (choose condition matched (SVar failName))) fallback, used seen)
                           else do
                             result <- check body fallback
                             case result of
@@ -1780,10 +3443,11 @@ eqLiteral p q =
         _ -> False
     _ -> False
 
-literalBranchWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int -> [SExpr] -> [MatchRow] -> SPattern -> Fresh (SExpr, [Int])
-literalBranchWithNewtypes mode newtypes env column values rows literal =
+literalBranchWithNewtypesMode :: MatrixHint -> Maybe SType -> Set String -> DataEnv -> Int -> [SExpr] -> [MatchRow] -> SPattern -> Fresh (SExpr, [Int])
+literalBranchWithNewtypesMode hint mode newtypes env column values rows literal =
   let value = index values column
-   in matrixWithNewtypes
+   in matrixWithNewtypesMode
+        hint
         mode
         newtypes
         env
@@ -1798,7 +3462,8 @@ literalBranchWithNewtypes mode newtypes env column values rows literal =
             rows
         )
 
-literalMatrixWithNewtypes ::
+literalMatrixWithNewtypesMode ::
+  MatrixHint ->
   Maybe SType ->
   Set String ->
   DataEnv ->
@@ -1811,15 +3476,15 @@ literalMatrixWithNewtypes ::
   SExpr ->
   (SPattern -> SExpr) ->
   Fresh (SExpr, [Int])
-literalMatrixWithNewtypes mode newtypes env column values rows defaults patterns predicate equality literalValue =
+literalMatrixWithNewtypesMode hint mode newtypes env column values rows defaults patterns predicate equality literalValue =
   if not (all predicate patterns)
     then freshFail "mixed literal pattern types"
     else do
-      fallback <- matrixWithNewtypes mode newtypes env (replace column [] values) defaults
+      fallback <- matrixWithNewtypesMode hint mode newtypes env (replace column [] values) defaults
       foldM
         ( \(rest, used) pattern ->
             do
-              boundValueShared6 <- literalBranchWithNewtypes mode newtypes env column values rows pattern
+              boundValueShared6 <- literalBranchWithNewtypesMode hint mode newtypes env column values rows pattern
               case boundValueShared6 of
                 (body, nextUsed) ->
                   do
