@@ -6,7 +6,7 @@ import Data.List (nub, sort)
 import qualified Package.Json as Json
 import Control.Monad (foldM, forM_, unless)
 import System.Environment (getArgs)
-import System.Directory (createDirectoryIfMissing, makeAbsolute)
+import System.Directory (createDirectoryIfMissing, listDirectory, makeAbsolute)
 import Data.List (isInfixOf)
 import Data.String (fromString)
 import qualified MLF.Host.Base as HostText
@@ -5731,4 +5731,87 @@ p0AuditRegressions directory = do
          Q.inferredCount repExtraReg > 0 &&
          not (null (plainPrepHash sessColdB2b)) &&
          plainPrepHash sessColdB2b /= plainPrepHash sessExtraReg)
-  putStrLn "PASS P0-1/2/3 mixed-scope Prepared keys, lossless internal wire tags and local evidence barriers (incl. Slice A2+A3+A4+A5+A6+A7+A8+A9+A10+A11+A12+A13+A14+A15+A16+A17+A18+A19+A20+B2b)"
+      -- Slice B2c: ScopeOwner (Module/Instance/Global) + distinct ordered givens isolation
+      -- under both admitted and F6 spill limits, plus fixed-config .mlfqg byte parity & warm reuse.
+      let b2cOwners = [T.ModuleScope (V.fromInt 3), T.InstanceScope (V.fromInt 5), T.GlobalScope]
+          b2cRefs = [r19 0 "first", r19 1 "second"]
+          b2cGivensCases = [[], ["g"], ["g", "h"], ["h", "g"]]
+          mkB2cOwned own gs = T.SGivenScope gs (T.SWantedScope "BoxD" (T.CandidateEnvironment own b2cRefs))
+          mkB2cRaw gs = T.SWantedRefs "BoxD" (map (\g -> (T.GivenEvidence, T.LexicalRef g)) gs ++ b2cRefs)
+          b2cCanon proj e = Q.expressionKeyWith proj Q.KeyScope (Q.canonicalExpressionReading proj [] id M.empty 0 M.empty 0 e)
+      forM_ b2cOwners $ \own -> do
+        let combinedOwned = T.SApp (T.SApp (mkB2cOwned own []) (mkB2cOwned own ["g"])) (T.SApp (mkB2cOwned own ["g", "h"]) (mkB2cOwned own ["h", "g"]))
+            combinedRaw = T.SApp (T.SApp (mkB2cRaw []) (mkB2cRaw ["g"])) (T.SApp (mkB2cRaw ["g", "h"]) (mkB2cRaw ["h", "g"]))
+            kOwned = b2cCanon True combinedOwned
+            kRaw = b2cCanon False combinedRaw
+            admittedOwned = Q.preparedKeyField 1048576 kOwned
+            admittedRaw = Q.preparedKeyField 1048576 kRaw
+            admittedBytes = P.stringUtf8Length admittedOwned
+            spilledOwned = Q.preparedKeyField (admittedBytes - 1) kOwned
+            spilledRaw = Q.preparedKeyField (admittedBytes - 1) kRaw
+            zeroOwned = Q.preparedKeyField 0 kOwned
+            zeroRaw = Q.preparedKeyField 0 kRaw
+        check "Slice B2c ScopeOwner distinct givens match unprojected on admitted, bytes-1 spill and zero-limit spill"
+          (admittedOwned == admittedRaw &&
+           spilledOwned == spilledRaw &&
+           zeroOwned == zeroRaw &&
+           take 2 (HostText.unpack spilledOwned) == "F6" &&
+           length (nub [Q.preparedKeyField 1048576 (b2cCanon True (mkB2cOwned own gs)) | gs <- b2cGivensCases]) == length b2cGivensCases)
+      -- Mixed ScopeOwners with identical givens and distinct candidate contents under forced F6 spill:
+      let mixRefsA = [r19 0 "alpha"]
+          mixRefsB = [r19 1 "beta"]
+          mixRefsC = [r19 2 "gamma"]
+          mkMixOwned own refs = T.SGivenScope ["g"] (T.SWantedScope "BoxD" (T.CandidateEnvironment own refs))
+          mkMixRaw refs = T.SWantedRefs "BoxD" ((T.GivenEvidence, T.LexicalRef "g") : refs)
+          mixExprOwned =
+            T.SApp
+              (T.SApp (mkMixOwned (T.ModuleScope (V.fromInt 3)) mixRefsA) (mkMixOwned (T.InstanceScope (V.fromInt 3)) mixRefsB))
+              (T.SApp (mkMixOwned T.GlobalScope mixRefsC) (mkMixOwned (T.ModuleScope (V.fromInt 3)) mixRefsA))
+          mixExprRaw =
+            T.SApp
+              (T.SApp (mkMixRaw mixRefsA) (mkMixRaw mixRefsB))
+              (T.SApp (mkMixRaw mixRefsC) (mkMixRaw mixRefsA))
+          kMixOwned = b2cCanon True mixExprOwned
+          kMixRaw = b2cCanon False mixExprRaw
+          mixAdmittedOwned = Q.preparedKeyField 1048576 kMixOwned
+          mixAdmittedRaw = Q.preparedKeyField 1048576 kMixRaw
+          mixBytes = P.stringUtf8Length mixAdmittedOwned
+          mixSpilledOwned = Q.preparedKeyField (mixBytes - 1) kMixOwned
+          mixSpilledRaw = Q.preparedKeyField (mixBytes - 1) kMixRaw
+          mixZeroOwned = Q.preparedKeyField 0 kMixOwned
+          mixZeroRaw = Q.preparedKeyField 0 kMixRaw
+      check "Slice B2c mixed ScopeOwners with identical givens stay isolated under admitted and forced F6 spill"
+        (mixAdmittedOwned == mixAdmittedRaw &&
+         mixSpilledOwned == mixSpilledRaw &&
+         mixZeroOwned == mixZeroRaw &&
+         take 2 (HostText.unpack mixSpilledOwned) == "F6" &&
+         mixSpilledOwned /= Q.preparedKeyField 0 (b2cCanon True (T.SApp (T.SApp (mkMixOwned (T.ModuleScope (V.fromInt 3)) mixRefsA) (mkMixOwned (T.ModuleScope (V.fromInt 3)) mixRefsA)) (T.SApp (mkMixOwned (T.ModuleScope (V.fromInt 3)) mixRefsA) (mkMixOwned (T.ModuleScope (V.fromInt 3)) mixRefsA)))))
+      -- Fixed-config isolated .mlfqg byte-identity and warm reuse check (revised INV-B2c-5):
+      let b2cDir = fromString (directory ++ "/slice-b2c-mlfqg")
+          b2cRun = CG.compileFile True "b2c-e2e" "b2c-fixed-compiler-v1" b2cDir [] M.empty planB2bBase >>= expect
+          b2cGenDir = directory ++ "/slice-b2c-mlfqg/query-graph-v3/generations"
+      stB2cCold <- b2cRun
+      let (_, repB2cCold, _, sessB2cCold) = CG.checkedResult stB2cCold
+      _ <- G.publish sessB2cCold >>= expect
+      curB2cCold <- Bytes.readFile (directory ++ "/slice-b2c-mlfqg/query-graph-v3/CURRENT")
+      genFilesCold <- fmap sort (listDirectory b2cGenDir)
+      mlfqgBytesCold <- case genFilesCold of
+        [f] -> Bytes.readFile (b2cGenDir ++ "/" ++ f)
+        _ -> fail ("expected 1 .mlfqg after cold, got " ++ show genFilesCold)
+      stB2cWarm <- b2cRun
+      let (_, repB2cWarm, _, sessB2cWarm) = CG.checkedResult stB2cWarm
+      _ <- G.publish sessB2cWarm >>= expect
+      curB2cWarm <- Bytes.readFile (directory ++ "/slice-b2c-mlfqg/query-graph-v3/CURRENT")
+      genFilesWarm <- fmap sort (listDirectory b2cGenDir)
+      mlfqgBytesWarm <- case genFilesWarm of
+        [f] -> Bytes.readFile (b2cGenDir ++ "/" ++ f)
+        _ -> fail ("expected 1 .mlfqg after warm, got " ++ show genFilesWarm)
+      check "Slice B2c fixed-config .mlfqg byte-identical and warm reuse 0 inferred"
+        (Q.inferredCount repB2cCold > 0 &&
+         Q.inferredCount repB2cWarm == 0 &&
+         Q.reusedCount repB2cWarm == Q.inferredCount repB2cCold &&
+         genFilesCold == genFilesWarm &&
+         curB2cCold == curB2cWarm &&
+         mlfqgBytesCold == mlfqgBytesWarm &&
+         sessionPendingEmpty sessB2cWarm)
+  putStrLn "PASS P0-1/2/3 mixed-scope Prepared keys, lossless internal wire tags and local evidence barriers (incl. Slice A2+A3+A4+A5+A6+A7+A8+A9+A10+A11+A12+A13+A14+A15+A16+A17+A18+A19+A20+B2b+B2c)"

@@ -9,9 +9,11 @@ import qualified Bootstrap.CrateQuery as Q
 import qualified Bootstrap.Dependency as D
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.QueryGraph as QG
+import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.SourceInference as S
 import qualified Bootstrap.Types as T
-import Control.Exception (SomeException, displayException, try)
+import Control.Exception (SomeException, displayException, evaluate, try)
 import Control.Monad (forM_, unless)
 import qualified MLF.Host.Base as B
 import qualified MLF.Primitive as P
@@ -237,10 +239,179 @@ hashChecks = do
   wireError <- answer (G.hashRebuiltValue (fields names original "" []))
   check "Prepared input error precedence" (typedError == "bad prepared name" && typedError == wireError)
 
+-- PR-TC-B2c exact retention boundaries, projection symmetry, bottom-order laziness,
+-- prefix/UTF-8/F6 first-use isolation, and 3-way hash dispatch controls.
+b2cRetentionAndFramingChecks = do
+  let seed = member (T.SIntLit 99)
+      -- 1. Three hand-calculated exact boundary pairs for PreparedCache.member:
+      --    (a) 28 vs 29 layers of SSourceDefinition -> depth 32 vs 33
+      wrapDef n = foldr (\_ acc -> T.SSourceDefinition acc) (T.SIntLit 0) [1 .. n :: Int]
+      (d32a, d32b, d32c) = G.preparedSyntax T.Nothing seed (member (wrapDef 28))
+      (d33a, d33b, d33c) = G.preparedSyntax T.Nothing seed (member (wrapDef 29))
+  check "exact depth 32 retained" (d32a == encoded seed && d32b == encoded (member (wrapDef 28)) && present d32c)
+  check "exact depth 33 rejected" (d33a == encoded seed && d33b == encoded (member (wrapDef 29)) && not (present d33c))
+  --    (b) SWanted "D" with 247 vs 248 candidates -> 256 vs 257 nodes (both projected=False and projected=True)
+  let mkWanted n = member (T.SWanted "D" (replicate n (T.GivenEvidence, "g")))
+      (n256a, n256b, n256c) = G.preparedSyntax T.Nothing seed (mkWanted 247)
+      (n257a, n257b, n257c) = G.preparedSyntax T.Nothing seed (mkWanted 248)
+      (_, _, n256p) = G.preparedSyntaxReading True T.Nothing seed (mkWanted 247)
+      (_, _, n257p) = G.preparedSyntaxReading True T.Nothing seed (mkWanted 248)
+  check "exact 256 nodes with SWanted retained" (n256a == encoded seed && n256b == encoded (mkWanted 247) && present n256c && present n256p)
+  check "exact 257 nodes with SWanted rejected" (n257a == encoded seed && n257b == encoded (mkWanted 248) && not (present n257c) && not (present n257p))
+  --    (c) SStringLit with 16360 vs 16361 scalars -> 16384 vs 16385 total scalars (ASCII and 4-byte UTF-8)
+  forM_ [('x', "ascii"), ('😀', "utf8")] $ \(ch, tag) -> do
+    let sOk = member (T.SStringLit (B.literal (replicate 16360 ch)))
+        sBad = member (T.SStringLit (B.literal (replicate 16361 ch)))
+        (a1, b1, c1) = G.preparedSyntax T.Nothing seed sOk
+        (a2, b2, c2) = G.preparedSyntax T.Nothing seed sBad
+    check ("exact 16384 scalars retained (" ++ tag ++ ")") (a1 == encoded seed && b1 == encoded sOk && present c1)
+    check ("exact 16385 scalars rejected (" ++ tag ++ ")") (a2 == encoded seed && b2 == encoded sBad && not (present c2))
+  -- 2. Projection two-way semantics & public smallPreparedKey contract:
+  let validEnv = T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) [(T.InstanceEvidence, T.DeclRef (V.fromInt 0) "d0")]
+      scopedExpr = member (T.SWantedScope "D" validEnv)
+      refsExpr = member (T.SWantedRefs "D" [(T.InstanceEvidence, T.DeclRef (V.fromInt 0) "d0")])
+      (_, _, scopedUnproj) = G.preparedSyntaxReading False T.Nothing seed scopedExpr
+      (_, _, scopedProj) = G.preparedSyntaxReading True T.Nothing seed scopedExpr
+      (_, _, refsUnproj) = G.preparedSyntaxReading False T.Nothing seed refsExpr
+      (_, _, refsProj) = G.preparedSyntaxReading True T.Nothing seed refsExpr
+  check "valid SWantedScope retained unprojected and rejected projected" (present scopedUnproj && not (present scopedProj))
+  check "ordinary SWantedRefs retained both unprojected and projected" (present refsUnproj && present refsProj)
+  check "public smallPreparedKey rejects both KeyScope and KeyOwnedScope"
+    (not (G.smallPreparedKey (Q.KeyScope [])) && not (G.smallPreparedKey (Q.KeyOwnedScope (T.ModuleScope (V.fromInt 0)) [] [])))
+  -- Empty KeyFields at exact depth 32 is valid; at depth 33 is invalid.
+  let emptyAtDepth d = foldr (\_ acc -> Q.KeyFields [acc]) (Q.KeyFields []) [1 .. d - 1 :: Int]
+  check "empty KeyFields at depth 32/33" (G.smallPreparedKey (emptyAtDepth 32) && not (G.smallPreparedKey (emptyAtDepth 33)))
+  -- 3. Bottom-order laziness: demanding only 3rd cache component stops immediately on overflow without touching orig or rhs!
+  let (_, _, lazyOver) =
+        G.preparedSyntax
+          T.Nothing
+          (errorWithoutStackTrace "orig-must-not-force")
+          (member (T.SApp (T.SStringLit (B.literal (replicate 16361 'x'))) (errorWithoutStackTrace "rhs-must-not-force")))
+      (_, _, lazyOwned) =
+        G.preparedSyntaxReading
+          True
+          T.Nothing
+          (errorWithoutStackTrace "orig-must-not-force")
+          (member (T.SApp (T.SWantedScope "D" validEnv) (errorWithoutStackTrace "rhs-must-not-force")))
+  check "cache projection short-circuits on scalar overflow without forcing orig/rhs" (not (present lazyOver))
+  check "cache projection short-circuits on KeyOwnedScope without forcing orig/rhs" (not (present lazyOwned))
+  -- compactOrigin laziness: does not force lowered when original is small; does not force fallback when compact succeeds.
+  let compactNoLower = G.compactOrigin seed "fallback-small" (errorWithoutStackTrace "lowered-must-not-force") [] []
+      loc = T.SourceSpan "pkg" "m" "a.hs" 1 2 3 4
+      bigOrigin = member (foldr (\_ acc -> T.SApp (T.SCallSite "f" loc (T.SVar "x")) acc) (T.SIntLit 1) [1 .. 150 :: Int])
+      compactNoFallback = G.compactOrigin bigOrigin (errorWithoutStackTrace "fallback-must-not-force") "" [] []
+  check "compactOrigin small fallback ignores lowered" (compactNoLower == "fallback-small")
+  check "compactOrigin hit ignores ordinary fallback" (P.stringLength compactNoFallback > 0 && compactNoFallback /= "fallback-small")
+  -- 4. Prefix width table boundaries (0, 9, 10, 99, 100, 999, 1000, 2047, 2048), NUL, negative & maxBound limits:
+  forM_ [0, 1, 9, 10, 99, 100, 999, 1000, 2047, 2048, 3000 :: Int] $ \n -> do
+    let s = B.literal (if n == 0 then "" else '\0' : replicate (n - 1) 'a')
+        k = Q.KeyFields [Q.KeyText s]
+        expected = Separate.pack [s]
+        bytes = P.stringUtf8Length expected
+    check ("framed prefix boundary n=" ++ show n) (Q.renderKey M.empty k == expected && Q.preparedKeyField bytes k == expected)
+    let spilled = Q.preparedKeyField (bytes - 1) k
+        expectedF6 = P.concatString "F6" (Separate.pack [expected, ""])
+    check ("zero-scope overflow F6 format n=" ++ show n) (spilled == expectedF6)
+  -- Negative limit (-1 and minBound) and maxBound limit:
+  let sampleKey = Q.KeyFields [Q.KeyText "hello", Q.KeyText "界\0😀"]
+      sampleInline = Separate.pack ["hello", "界\0😀"]
+      sampleF6 = P.concatString "F6" (Separate.pack [sampleInline, ""])
+  check "negative and minBound limits spill to F6"
+    (Q.preparedKeyField (-1) sampleKey == sampleF6 && Q.preparedKeyField minBound sampleKey == sampleF6)
+  check "frameKeyFast rejects negative limits directly even on empty KeyFields"
+    (not (present (Q.frameKeyFast (-1) (Q.KeyFields []))) && not (present (Q.frameKeyFast minBound (Q.KeyFields []))) && present (Q.frameKeyFast 0 (Q.KeyFields [])))
+  check "maxBound limit admits normally without overflow"
+    (Q.preparedKeyField maxBound sampleKey == sampleInline && Q.preparedKeyField (maxBound - 1) sampleKey == sampleInline)
+  -- 4b. P1 regression: F6 spill preserves exact first-error precedence for KeyScope and KeyOwnedScope
+  -- across negative (-1), zero (0), and exhausted-budget (3) limits.
+  let firstErrorOf value = do
+        r <- try (evaluate value) :: IO (Either SomeException B.String)
+        pure (case r of Left e -> displayException e; Right _ -> "success")
+      badScopeKey =
+        Q.KeyFields
+          [ Q.KeyText "x",
+            Q.KeyText "",
+            Q.KeyScope [(T.GivenEvidence, errorWithoutStackTrace "scope")],
+            errorWithoutStackTrace "tail"
+          ]
+      badOwnedScopeKey =
+        Q.KeyFields
+          [ Q.KeyText "x",
+            Q.KeyText "",
+            Q.KeyOwnedScope (T.ModuleScope (V.fromInt 0)) [] [(T.GivenEvidence, errorWithoutStackTrace "scope")],
+            errorWithoutStackTrace "tail"
+          ]
+      badOwnedGivensKey =
+        Q.KeyFields
+          [ Q.KeyText "x",
+            Q.KeyText "",
+            Q.KeyOwnedScope (T.ModuleScope (V.fromInt 0)) [errorWithoutStackTrace "scope"] [],
+            errorWithoutStackTrace "tail"
+          ]
+  forM_ [(-1 :: P.Int), 0, 3] $ \lim -> do
+    eScope <- firstErrorOf (Q.preparedKeyField lim badScopeKey)
+    eOwnedBase <- firstErrorOf (Q.preparedKeyField lim badOwnedScopeKey)
+    eOwnedGivens <- firstErrorOf (Q.preparedKeyField lim badOwnedGivensKey)
+    check ("F6 spill KeyScope first-error precedence limit=" ++ show lim) (eScope == "scope")
+    check ("F6 spill KeyOwnedScope base first-error precedence limit=" ++ show lim) (eOwnedBase == "scope")
+    check ("F6 spill KeyOwnedScope givens first-error precedence limit=" ++ show lim) (eOwnedGivens == "scope")
+  -- 5. F6 first-use scope numbering vs pooledSourceKey sorted numbering (reverse of sorted order!):
+  let scopeHi = [(T.InstanceEvidence, "z")]
+      scopeLo = [(T.GivenEvidence, "a")]
+      revKey = Q.KeyFields [Q.KeyScope scopeHi, Q.KeyScope scopeLo, Q.KeyScope scopeHi]
+      rowHi = Separate.pack [Q.encodeCandidate (T.InstanceEvidence, "z")]
+      rowLo = Separate.pack [Q.encodeCandidate (T.GivenEvidence, "a")]
+      expectedF6Rev = P.concatString "F6" (Separate.pack [Separate.pack ["0", "1", "0"], Separate.pack [rowHi, rowLo]])
+      expectedSorted = Separate.pack [Separate.pack ["1", "0", "1"], Separate.pack [rowLo, rowHi]]
+  check "F6 preserves strict first-use scope numbering" (Q.preparedKeyField 0 revKey == expectedF6Rev)
+  check "pooledSourceKey preserves sorted scope numbering" (Q.pooledSourceKey [revKey] == expectedSorted)
+  -- 6. Real production entry preparedInputForWithRegistry vs independent hashRebuiltValue across small and >253-member groups:
+  let bigNames = [B.literal ("m" ++ show i) | i <- [0 .. 259 :: Int]]
+      bigSymbols = D.symbolsWithKeys [(nm, P.concatString "k:" nm, False) | nm <- bigNames]
+      bigIds = [V.fromInt i | i <- [0 .. 259 :: P.Int]]
+      smallSymbols = D.symbolsWithKeys [("entry", "k:entry", False)]
+      mkSlots syms ids = S.GroupSlots (S.declarationScope syms ids [] []) ids [] []
+      readTbl = Q.referenceTableReading (D.fileLastValueOccurrences True)
+      mkPrep nms expr =
+        let mems = [(nm, T.Nothing, expr) | nm <- nms]
+            metas = [(nm, [], False) | nm <- nms]
+         in S.PreparedGroup mems mems [] M.empty metas T.Nothing []
+      sess0 = QG.Session QG.MemoryStore "cfg" "" M.empty M.empty M.empty
+      wireTree ns o l ms =
+        W.VNode 421 [W.VText "prepared-declarations-1", A.toList W.VText ns, W.VText o, W.VText l, A.toList W.VText ms]
+  forM_ [(smallSymbols, [V.fromInt 0], ["entry"], "small"), (bigSymbols, bigIds, bigNames, "rebuilt-260members")] $ \(syms, ids, nms, label) -> do
+    let slots = mkSlots syms ids
+        p = mkPrep nms (T.SApp (T.SVar "f") (T.SIntLit 7))
+    resProd <- G.preparedInputForWithRegistry T.Nothing True readTbl T.Nothing slots p sess0
+    resRef <- fst (G.preparedReadingWithRegistry T.Nothing True readTbl (\ns o l ms -> G.hashRebuiltValue (wireTree ns o l ms)) T.Nothing slots p)
+    case (resProd, resRef) of
+      (T.Right ((node, _), _), T.Right refDigest) ->
+        check ("production preparedInputForWithRegistry matches independent hashRebuiltValue (" ++ label ++ ")") (QG.nodeHash node == refDigest)
+      _ -> error ("prod/ref hash failed on " ++ label)
+  -- 7. Oversized chunked boundary: requires BOTH > 4,194,304 scalars AND > 16,777,216 bytes!
+  let asciiBlock = B.literal (replicate 4096 'a')
+      ascii4MPlus1 = P.concatString (P.concatStringList (replicate 1024 asciiBlock)) "a" -- 4,194,305 scalars, 4,194,305 bytes (<= 16 MiB)
+      utf8Block = B.literal (replicate 4096 '😀')
+      utf8_4M = P.concatStringList (replicate 1024 utf8Block) -- 4,194,304 scalars, 16,777,216 bytes (exact boundary!)
+      utf8_4MPlus1 = P.concatString utf8_4M "😀" -- 4,194,305 scalars AND 16,777,220 bytes (> 16 MiB -> chunked!)
+  hAsciiDirect <- G.hashPrepared ["entry"] "" ascii4MPlus1 []
+  hAsciiRebuilt <- G.hashRebuiltValue (G.preparedTree ["entry"] "" ascii4MPlus1 [])
+  check ">4M scalars but <=16MiB bytes uses hashRebuiltValue"
+    (case (hAsciiDirect, hAsciiRebuilt) of (T.Right x, T.Right y) -> x == y; _ -> False)
+  hUtf8Exact <- G.hashPrepared ["entry"] "" utf8_4M []
+  hUtf8ExactRebuilt <- G.hashRebuiltValue (G.preparedTree ["entry"] "" utf8_4M [])
+  check "exact 4,194,304 scalars & 16,777,216 bytes uses hashRebuiltValue"
+    (case (hUtf8Exact, hUtf8ExactRebuilt) of (T.Right x, T.Right y) -> x == y; _ -> False)
+  hUtf8Chunked <- G.hashPrepared ["entry"] "" utf8_4MPlus1 []
+  hUtf8Chunked2 <- G.hashPrepared ["entry"] "" (P.concatString utf8_4M "λ") []
+  check ">4,194,304 scalars AND >16,777,216 bytes uses chunked path and distinguishes tail"
+    (case (hUtf8Chunked, hUtf8Chunked2) of (T.Right x, T.Right y) -> x /= y; _ -> False)
+
 main = do
   transitions
   nestedFloats
   metadataChecks
   relativeChecks
   hashChecks
+  b2cRetentionAndFramingChecks
   putStrLn "prepared cache checks passed"
