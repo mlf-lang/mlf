@@ -89,6 +89,7 @@ run = bracket temporary cleanup $ \path -> do
   parameterInventoryChecks
   openInventoryChecks
   columnChecks
+  pendingTaskChecks
   deepPlanChecks
   jsonChecks
   slotChecks
@@ -420,6 +421,29 @@ columnChecks = do
   case encode (charged + 2) (long ++ [Wire.VNode (-1) (error "forced late invalid tag's children")]) of
     T.Left message -> need "dense column tag diagnostic changed" (H.unpack message == "binary constructor tag out of range")
     T.Right _ -> fail "dense column admitted an invalid tag"
+
+-- Traverse both sides of the small-tag boundary. The outer node visits
+-- eight values and stores five edges. Its pair contributes two edges.
+-- Repeated roots consume another five visits with both tables already full.
+pendingTaskChecks :: IO ()
+pendingTaskChecks = do
+  let small = Wire.VNode 127 []
+      large = Wire.VNode 128 []
+      pair = Wire.VNode 42 [small,large]
+      outer = Wire.VNode 7 [small,large,pair,small,large]
+      roots = [outer,small,large,pair]
+      limits = Wire.Limits 1024 0 0 0 4 7 3 8
+      plan = Wire.planRootBounded limits
+  case plan 13 roots of
+    T.Right (Wire.Tables [] [Wire.ENode 127 [], Wire.ENode 128 [], Wire.ENode 42 [0,1],
+                             Wire.ENode 7 [0,1,2,0,1]] [3,0,1,2] 0 4 4 7, 13) -> pure ()
+    T.Left message -> fail (H.unpack message)
+    _ -> fail "pending tasks changed node order, physical counts or work"
+  forM_ [126,129] $ \tag ->
+    case plan 15 (roots ++ [Wire.VNode tag [], error "forced root after failed nullary close"]) of
+      T.Left message -> need "nullary miss changed first failure"
+        (H.unpack message == "binary node count limit exceeded")
+      T.Right _ -> fail "nullary miss bypassed node limit"
 
 -- Alternate unary and binary closes down to the actual codec depth
 -- boundary. Only one integer and one constructor per level are distinct.

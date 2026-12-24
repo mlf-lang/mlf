@@ -4416,7 +4416,11 @@ applicationPatternChecks = do
       unaryChild = W.VNode 11 [W.VInt 4]
       atomChild = W.VNode 82 [W.VText "A",emptyChild]
       branchChild = W.VNode 72 [atomChild,unaryChild]
-      testRoots = [W.VNode 13 [branchChild,unaryChild,emptyChild,atomChild,branchChild],branchChild,emptyChild]
+      firstRoot = W.VNode 13 [branchChild,unaryChild,emptyChild,atomChild,branchChild]
+      testRoots = [firstRoot,branchChild,emptyChild]
+      projected = W.encodeMappedRootsWithAtoms
+        (maybe firstRoot id) Structure.termAtomShapes W.defaultLimits
+      sourceRows = [Nothing,Just branchChild,Just emptyChild]
       expectedTables = W.Tables [W.Symbol "A" 1]
         [W.EText 0,W.ENode 1 [],W.ENode 82 [0,1],W.EInt 4,W.ENode 11 [3],
          W.ENode 72 [2,4],W.ENode 13 [5,4,1,2,5]] [6,5,1] 1 7 3 10
@@ -4486,13 +4490,24 @@ applicationPatternChecks = do
     check ("malformed encodeTables rejects safely: " ++ label)
       (Left "binary encoder internal measured-size mismatch") res
   forM_ [W.encode W.defaultLimits 8 testRoots,
-         W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 30 8 testRoots] $ \action -> do
+         W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 30 8 testRoots,
+         projected 30 8 sourceRows] $ \action -> do
     bytes <- encoded action
     check "binary children retain left-to-right IDs across unary, wide and repeated atom parents"
       expectedWire bytes
   tooSmall <- encoded (W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 29 8 testRoots)
   check "repeated atoms and root references consume exact expanded work"
     (Left "binary expanded-work limit exceeded") tooSmall
+  projectedSmall <- encoded (projected 29 8 sourceRows)
+  check "projected roots charge all repeated atoms" tooSmall projectedSmall
+  let laterRow = error "unplanned root projected"
+  counted <- encoded (projected 1 8 [laterRow,laterRow])
+  check "root count precedes projection" (Left "binary list count limit exceeded") counted
+  early <- encoded (projected 21 8 [Nothing,laterRow])
+  check "failure in the first projected root leaves later rows lazy"
+    (Left "binary expanded-work limit exceeded") early
+  invalid <- encoded (projected 1 (-1) (error "invalid schema demanded rows"))
+  check "schema is checked before counting mapped roots" (Left "binary schema ID out of range") invalid
   let indexedLimits = W.IndexedText (W.Limits 1024 8 32 64 12 12 8 5)
       shortIndexedLimits = W.IndexedText (W.Limits 1024 8 32 64 12 12 8 4)
       smallSymbolLimits = W.IndexedText (W.Limits 1024 8 5 64 12 12 8 5)

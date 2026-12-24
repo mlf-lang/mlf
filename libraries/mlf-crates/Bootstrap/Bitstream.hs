@@ -48,6 +48,7 @@ module Bootstrap.Bitstream
     AtomShapes (..),
     encodeAtoms,
     encodeRootsWithAtoms,
+    encodeMappedRootsWithAtoms,
     Limits (..),
     Entry (..),
     Symbol (..),
@@ -603,13 +604,17 @@ data PlanState = PlanState !SymbolState !NodeState !Int
 
 data Tables = Tables [Symbol] [Entry] [Int] Int Int Int Int
 
+-- Link pending tasks directly. Tags, depths, arities and completed IDs have
+-- already been checked by the planner, so storing them needs no new force.
+-- Pending values and the continuation stay lazy until their turn.
 data EncodeTask
-  = EncodeValues !Int [Value]
-  | EncodeClose !Int !Int
-  | EncodeRemember !Int [Value]
-  | EncodeRight !Int !Int Value
-  | EncodePair !Int !Int
-  | EncodeComposition [Value]
+  = EncodeDone
+  | EncodeValues Int [Value] EncodeTask
+  | EncodeClose Int Int EncodeTask
+  | EncodeRemember Int [Value] EncodeTask
+  | EncodeRight Int Int Value EncodeTask
+  | EncodePair Int Int EncodeTask
+  | EncodeComposition [Value] EncodeTask
 
 charge :: Limits -> Int -> PlanState -> Either String PlanState
 charge limits amount (PlanState symbols nodes work) =
@@ -2244,13 +2249,13 @@ planLayoutWith initial limits roots = do
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
-                        (planLoopST pl ss ns 0 0 dummyValue [EncodeValues 1 roots] [] 0 initial)
+                        (planLoopST pl ss ns 0 0 dummyValue (EncodeValues 1 roots EncodeDone) [] 0 initial)
                         (\planned -> planLayoutDoneST limits rootCount planned)
                 )
             )
 
-planLayoutRootsWith :: AtomIds -> Limits -> Int -> [Value] -> Either String PlannedTables
-planLayoutRootsWith initial limits aggregate roots = do
+planLayoutRootsWith :: forall a. (a -> Value) -> AtomIds -> Limits -> Int -> [a] -> Either String PlannedTables
+planLayoutRootsWith project initial limits aggregate roots = do
   ensure (validLimits limits) "invalid binary codec limits"
   ensure (validRootBudget aggregate) "invalid binary root-work budget"
   rootCount <- boundedLength (min (maxEdges limits) aggregate) roots
@@ -2266,7 +2271,7 @@ planLayoutRootsWith initial limits aggregate roots = do
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
-                        (planRootsST pl aggregate roots [] initial ss ns)
+                        (planRootsST project pl aggregate roots [] initial ss ns)
                         (\planned -> planLayoutDoneST limits rootCount planned)
                 )
             )
@@ -2318,7 +2323,7 @@ planWith initial limits roots = do
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
-                        (planLoopST pl ss ns 0 0 dummyValue [EncodeValues 1 roots] [] 0 initial)
+                        (planLoopST pl ss ns 0 0 dummyValue (EncodeValues 1 roots EncodeDone) [] 0 initial)
                         ( \planned -> case planned of
                             PlanErr message -> stReturn (Left message)
                             PlanOk stack _ _ ss1 ns1 ->
@@ -2349,7 +2354,7 @@ planRootsWith initial limits aggregate roots = do
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
-                        (planRootsST pl aggregate roots [] initial ss ns)
+                        (planRootsST (\root -> root) pl aggregate roots [] initial ss ns)
                         ( \planned -> case planned of
                             PlanErr message -> stReturn (Left message)
                             PlanOk stack remaining _ ss1 ns1 ->
@@ -2365,16 +2370,17 @@ data PlanLoopRes s
   | PlanOk [Int] !Int AtomIds !(SymStore s) !(NodeStore s)
 
 planRootsST ::
-  forall s.
+  forall a s.
+  (a -> Value) ->
   PlanLimits ->
   Int ->
-  [Value] ->
+  [a] ->
   [Int] ->
   AtomIds ->
   SymStore s ->
   NodeStore s ->
   ST s (PlanLoopRes s)
-planRootsST pl remaining roots stack atoms ss ns =
+planRootsST project pl remaining roots stack atoms ss ns =
   stBind
     (stReturn ())
     ( \_ -> case pl of
@@ -2383,12 +2389,12 @@ planRootsST pl remaining roots stack atoms ss ns =
           root : rest ->
             let rootPl = withPlanWork pl (min mWork remaining)
              in stBind
-                  (planLoopST rootPl ss ns 1 1 root [] stack 0 atoms)
+                  (planLoopST rootPl ss ns 1 1 (project root) EncodeDone stack 0 atoms)
                   ( \planned -> case planned of
                       PlanErr message -> stReturn (PlanErr message)
                       PlanOk nextStack used nextAtoms ss1 ns1 ->
                         case StrictInt (remaining - used) of
-                          StrictInt nextRemaining -> planRootsST pl nextRemaining rest nextStack nextAtoms ss1 ns1
+                          StrictInt nextRemaining -> planRootsST project pl nextRemaining rest nextStack nextAtoms ss1 ns1
                   )
     )
 
@@ -2596,9 +2602,9 @@ atomCandidateTag tag saved = case saved of
 data AtomDecision
   = AtomFail String
   | AtomReuse !Int !Int AtomIds
-  | AtomDescend [EncodeTask]
+  | AtomDescend EncodeTask
 
-tryAtomDecision :: PlanLimits -> Int -> Int -> [Value] -> [EncodeTask] -> Int -> Int -> Int -> AtomIds -> AtomDecision
+tryAtomDecision :: PlanLimits -> Int -> Int -> [Value] -> EncodeTask -> Int -> Int -> Int -> AtomIds -> AtomDecision
 tryAtomDecision (PlanLimits _ _ _ mNodes mEdges mDepth mWork isIdx) depth tag children rest count edges work saved = case saved of
   NoAtomIds -> AtomDescend rest
   AtomIds nameTag namePair primitiveTag opcodeTag emptyTag primitive names named proofs ->
@@ -2618,7 +2624,7 @@ tryAtomDecision (PlanLimits _ _ _ mNodes mEdges mDepth mWork isIdx) depth tag ch
             && mEdges
             - edges
             >= 3
-        remember = AtomDescend (EncodeRemember tag children : rest)
+        remember = AtomDescend (EncodeRemember tag children rest)
         reuseWith amount index nextAtoms =
           if amount < 0 || amount > available
             then AtomFail "binary expanded-work limit exceeded"
@@ -2658,7 +2664,7 @@ tryAtomDecision (PlanLimits _ _ _ mNodes mEdges mDepth mWork isIdx) depth tag ch
               if firstTag /= tag
                 then AtomDescend rest
                 else
-                  let record = AtomDescend (EncodeComposition children : rest)
+                  let record = AtomDescend (EncodeComposition children rest)
                    in case cache of
                         LastProof key height size cost identity last ->
                           let proofWork = if isIdx then size else cost
@@ -2763,7 +2769,7 @@ planLoopST ::
   Int ->
   Int ->
   Value ->
-  [EncodeTask] ->
+  EncodeTask ->
   [Int] ->
   Int ->
   AtomIds ->
@@ -2776,124 +2782,123 @@ planLoopST pl ss ns mode depthOrId val tasks stack work atoms =
           Strict2 depthOrId work ->
             if mode == 0
               then case tasks of
-                [] -> stReturn (PlanOk stack work atoms ss ns)
-                task : rest -> case task of
-                  EncodeComposition children -> case stack of
-                    index : _ -> case StrictAtom (rememberComposition children index atoms) of
-                      StrictAtom nextAtoms -> planLoopST pl ss ns 0 0 dummyValue rest stack work nextAtoms
-                    [] -> stReturn (PlanErr "binary reference stack underflow")
-                  EncodeRemember tag children -> case stack of
-                    index : _ -> case StrictAtom (rememberAtom tag children index atoms) of
-                      StrictAtom nextAtoms -> planLoopST pl ss ns 0 0 dummyValue rest stack work nextAtoms
-                    [] -> stReturn (PlanErr "binary reference stack underflow")
-                  EncodeValues depth values -> case values of
-                    [] -> planLoopST pl ss ns 0 0 dummyValue rest stack work atoms
-                    value : more -> case rest of
-                      EncodeClose _ n : _ ->
-                        if n >= 32 && mDepth - depth >= 1 && work <= mWork - 2
-                          then case value of
-                            VInt _ ->
-                              stBind
-                                (planColumnST pl (mDepth - depth) work values stack work ns)
-                                ( \col -> case col of
-                                    ColDone acc used -> planLoopST pl ss ns 0 0 dummyValue rest acc used atoms
-                                    ColMiss missVal rem acc used ->
-                                      planLoopST pl ss ns 1 depth missVal (EncodeValues depth rem : rest) acc used atoms
-                                )
-                            VNode ctag cchildren ->
-                              let tryCol =
-                                    ctag
-                                      >= 0
-                                      && ctag
-                                      < 65536
-                                      && case cchildren of
-                                        [] -> True
-                                        child : moreChildren -> case child of
-                                          VInt _ -> case moreChildren of
-                                            [] -> True
-                                            _ -> False
+                EncodeDone -> stReturn (PlanOk stack work atoms ss ns)
+                EncodeComposition children rest -> case stack of
+                  index : _ -> case StrictAtom (rememberComposition children index atoms) of
+                    StrictAtom nextAtoms -> planLoopST pl ss ns 0 0 dummyValue rest stack work nextAtoms
+                  [] -> stReturn (PlanErr "binary reference stack underflow")
+                EncodeRemember tag children rest -> case stack of
+                  index : _ -> case StrictAtom (rememberAtom tag children index atoms) of
+                    StrictAtom nextAtoms -> planLoopST pl ss ns 0 0 dummyValue rest stack work nextAtoms
+                  [] -> stReturn (PlanErr "binary reference stack underflow")
+                EncodeValues depth values rest -> case values of
+                  [] -> planLoopST pl ss ns 0 0 dummyValue rest stack work atoms
+                  value : more -> case rest of
+                    EncodeClose _ n _ ->
+                      if n >= 32 && mDepth - depth >= 1 && work <= mWork - 2
+                        then case value of
+                          VInt _ ->
+                            stBind
+                              (planColumnST pl (mDepth - depth) work values stack work ns)
+                              ( \col -> case col of
+                                  ColDone acc used -> planLoopST pl ss ns 0 0 dummyValue rest acc used atoms
+                                  ColMiss missVal rem acc used ->
+                                    planLoopST pl ss ns 1 depth missVal (EncodeValues depth rem rest) acc used atoms
+                              )
+                          VNode ctag cchildren ->
+                            let tryCol =
+                                  ctag
+                                    >= 0
+                                    && ctag
+                                    < 65536
+                                    && case cchildren of
+                                      [] -> True
+                                      child : moreChildren -> case child of
+                                        VInt _ -> case moreChildren of
+                                          [] -> True
                                           _ -> False
-                               in if tryCol
-                                    then
-                                      stBind
-                                        (planColumnST pl (mDepth - depth) work values stack work ns)
-                                        ( \col -> case col of
-                                            ColDone acc used -> planLoopST pl ss ns 0 0 dummyValue rest acc used atoms
-                                            ColMiss missVal rem acc used ->
-                                              planLoopST pl ss ns 1 depth missVal (EncodeValues depth rem : rest) acc used atoms
-                                        )
-                                    else planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
-                            _ -> planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
-                          else planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
-                      _ -> planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
-                  EncodeClose tag 0 ->
+                                        _ -> False
+                             in if tryCol
+                                  then
+                                    stBind
+                                      (planColumnST pl (mDepth - depth) work values stack work ns)
+                                      ( \col -> case col of
+                                          ColDone acc used -> planLoopST pl ss ns 0 0 dummyValue rest acc used atoms
+                                          ColMiss missVal rem acc used ->
+                                            planLoopST pl ss ns 1 depth missVal (EncodeValues depth rem rest) acc used atoms
+                                      )
+                                  else planLoopST pl ss ns 1 depth value (EncodeValues depth more rest) stack work atoms
+                          _ -> planLoopST pl ss ns 1 depth value (EncodeValues depth more rest) stack work atoms
+                        else planLoopST pl ss ns 1 depth value (EncodeValues depth more rest) stack work atoms
+                    _ -> planLoopST pl ss ns 1 depth value (EncodeValues depth more rest) stack work atoms
+                EncodeClose tag 0 rest ->
+                  stBind
+                    (internNode0ST pl tag ns)
+                    ( \step -> case step of
+                        NodeStep idx ns1 ->
+                          if idx < 0
+                            then stReturn (PlanErr (planErrorText idx))
+                            else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                    )
+                EncodeClose tag 1 rest -> case stack of
+                  child : restStack ->
                     stBind
-                      (internNode0ST pl tag ns)
+                      (internFlatNodeST pl tag 1 child (FNode1 tag child) ns)
                       ( \step -> case step of
                           NodeStep idx ns1 ->
                             if idx < 0
                               then stReturn (PlanErr (planErrorText idx))
-                              else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                              else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
                       )
-                  EncodeClose tag 1 -> case stack of
-                    child : restStack ->
-                      stBind
-                        (internFlatNodeST pl tag 1 child (FNode1 tag child) ns)
-                        ( \step -> case step of
-                            NodeStep idx ns1 ->
-                              if idx < 0
-                                then stReturn (PlanErr (planErrorText idx))
-                                else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
-                        )
-                    [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
-                  EncodeClose tag 2 -> case stack of
-                    right : left : restStack ->
-                      let newest = if left > right then left else right
-                       in stBind
-                            (internFlatNodeST pl tag 2 newest (FNode2 tag left right) ns)
-                            ( \step -> case step of
-                                NodeStep idx ns1 ->
-                                  if idx < 0
-                                    then stReturn (PlanErr (planErrorText idx))
-                                    else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
-                            )
-                    _ -> stReturn (PlanErr "binary encoder internal reference stack underflow")
-                  EncodeClose tag 3 -> case stack of
-                    c : b : a : restStack ->
-                      let newest = max a (max b c)
-                       in stBind
-                            (internFlatNodeST pl tag 3 newest (FNode3 tag a b c) ns)
-                            ( \step -> case step of
-                                NodeStep idx ns1 ->
-                                  if idx < 0
-                                    then stReturn (PlanErr (planErrorText idx))
-                                    else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
-                            )
-                    _ -> stReturn (PlanErr "binary encoder internal reference stack underflow")
-                  EncodeClose tag arity -> case takeIds arity stack [] of
-                    Left message -> stReturn (PlanErr message)
-                    Right (children, remaining) ->
-                      let newest = case children of [] -> 0 - 1; x : xs -> maxIds x xs
-                       in stBind
-                            (internFlatNodeST pl tag arity newest (FNodeN tag arity children) ns)
-                            ( \step -> case step of
-                                NodeStep idx ns1 ->
-                                  if idx < 0
-                                    then stReturn (PlanErr (planErrorText idx))
-                                    else planLoopST pl ss ns1 2 idx dummyValue rest remaining work atoms
-                            )
-                  EncodeRight _ _ _ -> case stack of
-                    index : remaining -> planLoopST pl ss ns 2 index dummyValue tasks remaining work atoms
-                    [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
-                  EncodePair _ _ -> case stack of
-                    index : remaining -> planLoopST pl ss ns 2 index dummyValue tasks remaining work atoms
-                    [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                  [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                EncodeClose tag 2 rest -> case stack of
+                  right : left : restStack ->
+                    let newest = if left > right then left else right
+                     in stBind
+                          (internFlatNodeST pl tag 2 newest (FNode2 tag left right) ns)
+                          ( \step -> case step of
+                              NodeStep idx ns1 ->
+                                if idx < 0
+                                  then stReturn (PlanErr (planErrorText idx))
+                                  else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
+                          )
+                  _ -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                EncodeClose tag 3 rest -> case stack of
+                  c : b : a : restStack ->
+                    let newest = max a (max b c)
+                     in stBind
+                          (internFlatNodeST pl tag 3 newest (FNode3 tag a b c) ns)
+                          ( \step -> case step of
+                              NodeStep idx ns1 ->
+                                if idx < 0
+                                  then stReturn (PlanErr (planErrorText idx))
+                                  else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
+                          )
+                  _ -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                EncodeClose tag arity rest -> case takeIds arity stack [] of
+                  Left message -> stReturn (PlanErr message)
+                  Right (children, remaining) ->
+                    let newest = case children of [] -> 0 - 1; x : xs -> maxIds x xs
+                     in stBind
+                          (internFlatNodeST pl tag arity newest (FNodeN tag arity children) ns)
+                          ( \step -> case step of
+                              NodeStep idx ns1 ->
+                                if idx < 0
+                                  then stReturn (PlanErr (planErrorText idx))
+                                  else planLoopST pl ss ns1 2 idx dummyValue rest remaining work atoms
+                          )
+                EncodeRight _ _ _ _ -> case stack of
+                  index : remaining -> planLoopST pl ss ns 2 index dummyValue tasks remaining work atoms
+                  [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                EncodePair _ _ _ -> case stack of
+                  index : remaining -> planLoopST pl ss ns 2 index dummyValue tasks remaining work atoms
+                  [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
               else
                 if mode == 2
                   then case tasks of
-                    EncodeRight depth tag right : rest ->
-                      planLoopST pl ss ns 1 depth right (EncodePair tag depthOrId : rest) stack work atoms
-                    EncodePair tag left : rest -> case ns of
+                    EncodeRight depth tag right rest ->
+                      planLoopST pl ss ns 1 depth right (EncodePair tag depthOrId rest) stack work atoms
+                    EncodePair tag left rest -> case ns of
                       NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals _ _ _ _ _ _ _) ->
                         case StrictInt ((if left > depthOrId then left else depthOrId) + 1) of
                           StrictInt ordinal ->
@@ -2935,7 +2940,7 @@ planLoopST pl ss ns mode depthOrId val tasks stack work atoms =
                                                         else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
                                                 )
                                   )
-                    EncodeClose tag 1 : rest -> case ns of
+                    EncodeClose tag 1 rest -> case ns of
                       NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals _ _ _ _ _ _ _) ->
                         case StrictInt (depthOrId + 1) of
                           StrictInt ordinal ->
@@ -2998,8 +3003,10 @@ planLoopST pl ss ns mode depthOrId val tasks stack work atoms =
                                                     then case boundedLength cap children of
                                                       Left message -> stReturn (PlanErr message)
                                                       Right arity ->
-                                                        planLoopST pl ss ns 0 0 dummyValue (EncodeValues childDepth children : EncodeClose tag arity : following) stack nextWork atoms
+                                                        planLoopST pl ss ns 0 0 dummyValue (EncodeValues childDepth children (EncodeClose tag arity following)) stack nextWork atoms
                                                     else case children of
+                                                      -- A cold nullary close uses the same intern path as a
+                                                      -- bounded list. Keep that action out of every descent.
                                                       [] ->
                                                         if tag < 128
                                                           then case ns of
@@ -3009,36 +3016,20 @@ planLoopST pl ss ns mode depthOrId val tasks stack work atoms =
                                                                 ( \found ->
                                                                     if found >= 0
                                                                       then planLoopST pl ss ns 2 found dummyValue following stack nextWork atoms
-                                                                      else
-                                                                        stBind
-                                                                          (internNode0ST pl tag ns)
-                                                                          ( \step -> case step of
-                                                                              NodeStep idx ns1 ->
-                                                                                if idx < 0
-                                                                                  then stReturn (PlanErr (planErrorText idx))
-                                                                                  else planLoopST pl ss ns1 2 idx dummyValue following stack nextWork atoms
-                                                                          )
+                                                                      else planLoopST pl ss ns 0 0 dummyValue (EncodeClose tag 0 following) stack nextWork atoms
                                                                 )
-                                                          else
-                                                            stBind
-                                                              (internNode0ST pl tag ns)
-                                                              ( \step -> case step of
-                                                                  NodeStep idx ns1 ->
-                                                                    if idx < 0
-                                                                      then stReturn (PlanErr (planErrorText idx))
-                                                                      else planLoopST pl ss ns1 2 idx dummyValue following stack nextWork atoms
-                                                              )
+                                                          else planLoopST pl ss ns 0 0 dummyValue (EncodeClose tag 0 following) stack nextWork atoms
                                                       [a] ->
-                                                        planLoopST pl ss ns 1 childDepth a (EncodeClose tag 1 : following) stack nextWork atoms
+                                                        planLoopST pl ss ns 1 childDepth a (EncodeClose tag 1 following) stack nextWork atoms
                                                       [a, b] ->
-                                                        planLoopST pl ss ns 1 childDepth a (EncodeRight childDepth tag b : following) stack nextWork atoms
+                                                        planLoopST pl ss ns 1 childDepth a (EncodeRight childDepth tag b following) stack nextWork atoms
                                                       _ : _ : _ : more ->
                                                         if cap == 2
                                                           then stReturn (PlanErr "binary list count limit exceeded")
                                                           else case boundedLengthAt cap 3 more of
                                                             Left message -> stReturn (PlanErr message)
                                                             Right arity ->
-                                                              planLoopST pl ss ns 0 0 dummyValue (EncodeValues childDepth children : EncodeClose tag arity : following) stack nextWork atoms
+                                                              planLoopST pl ss ns 0 0 dummyValue (EncodeValues childDepth children (EncodeClose tag arity following)) stack nextWork atoms
                                      in if atomCandidateTag tag atoms
                                           then case ns of
                                             NodeStore count edges _ _ _ -> case tryAtomDecision pl depthOrId tag children tasks count edges nextWork atoms of
@@ -3399,22 +3390,27 @@ encodeUsing initial limits schema roots =
     (\error -> ioReturn (Left ("binary encode IO failure: " ++ textFromChars (ioeGetErrorString error))))
 
 encodeRootBounded :: Limits -> Int -> Int -> [Value] -> IO (Either String ByteArray)
-encodeRootBounded = encodeRootsUsing NoAtomIds
+encodeRootBounded = encodeRootsUsing (\root -> root) NoAtomIds
 
-encodeRootsWithAtoms shapes = encodeRootsUsing (emptyAtomIds shapes)
+encodeRootsWithAtoms shapes = encodeMappedRootsWithAtoms (\root -> root) shapes
 
-encodeRootsUsing initial limits aggregate schema roots =
+-- Count the source rows before touching any root. Project a row only while
+-- planning it, so retaining the input spine does not retain every wire tree.
+encodeMappedRootsWithAtoms :: forall a. (a -> Value) -> AtomShapes -> Limits -> Int -> Int -> [a] -> IO (Either String ByteArray)
+encodeMappedRootsWithAtoms project shapes = encodeRootsUsing project (emptyAtomIds shapes)
+
+encodeRootsUsing project initial limits aggregate schema roots =
   catchIOError
-    (encodeRootCheckedWith initial limits aggregate schema roots)
+    (encodeRootCheckedWith project initial limits aggregate schema roots)
     (\error -> ioReturn (Left ("binary encode IO failure: " ++ textFromChars (ioeGetErrorString error))))
 
 encodeRootBoundedChecked :: Limits -> Int -> Int -> [Value] -> IO (Either String ByteArray)
-encodeRootBoundedChecked = encodeRootCheckedWith NoAtomIds
+encodeRootBoundedChecked = encodeRootCheckedWith (\root -> root) NoAtomIds
 
-encodeRootCheckedWith initial limits aggregate schema roots =
+encodeRootCheckedWith project initial limits aggregate schema roots =
   if schema < 0 || schema > 2147483647
     then ioReturn (Left "binary schema ID out of range")
-    else case planLayoutRootsWith initial limits aggregate roots of
+    else case planLayoutRootsWith project initial limits aggregate roots of
       Left message -> ioReturn (Left message)
       Right (PlannedTables geometry tables) -> encodeTablesOwned schema geometry tables
 
