@@ -1068,7 +1068,7 @@ x64GuardFail succs ctrlCount body =
           _ -> Nothing
 
 summarizeLayoutBlock :: MachineBlock -> LayoutBlock
-summarizeLayoutBlock (MachineBlock label body succs) = go 0 0 True True False False Nothing 0 [] IS.empty body
+summarizeLayoutBlock (MachineBlock label body succs) = go (LayoutScan 0 0 True True False False Nothing 0 [] IS.empty) body
   where
     firstArgLit args = case args of
       (_, Literal c) : _ -> Just c
@@ -1083,7 +1083,7 @@ summarizeLayoutBlock (MachineBlock label body succs) = go 0 0 True True False Fa
         )
         acc
         args
-    go calls ctrlCount allCold allColdBump hasHotExit isTrap bumpFail coldKinds coldArgs defSet insts =
+    go (LayoutScan calls ctrlCount allCold allColdBump hasHotExit isTrap bumpFail coldKinds coldArgs defSet) insts =
       seq
         calls
         ( seq
@@ -1118,7 +1118,7 @@ summarizeLayoutBlock (MachineBlock label body succs) = go 0 0 True True False Fa
                                       acb1 = allColdBump && coldBump
                                       ck1 = if cold then orInt coldKinds ck else coldKinds
                                       ca1 = if cold then appendArgRegs defSet coldArgs args else coldArgs
-                                   in seq c1 (seq ac1 (seq acb1 (seq ck1 (go c1 ctrl1 ac1 acb1 hasHotExit False Nothing ck1 ca1 def1 rest))))
+                                   in seq c1 (seq ac1 (seq acb1 (seq ck1 (go (LayoutScan c1 ctrl1 ac1 acb1 hasHotExit False Nothing ck1 ca1 def1) rest))))
                                 Tail target args -> case target of
                                   Symbol name ->
                                     let ck = layoutColdCalleeKind name (firstArgLit args)
@@ -1127,15 +1127,15 @@ summarizeLayoutBlock (MachineBlock label body succs) = go 0 0 True True False Fa
                                             let c1 = calls + 1
                                                 ck1 = orInt coldKinds ck
                                                 ca1 = appendArgRegs defSet coldArgs args
-                                             in seq c1 (seq ck1 (go c1 ctrl1 allCold allColdBump hasHotExit False Nothing ck1 ca1 def1 rest))
+                                             in seq c1 (seq ck1 (go (LayoutScan c1 ctrl1 allCold allColdBump hasHotExit False Nothing ck1 ca1 def1) rest))
                                           else
                                             if isLayoutBumpCallee name
                                               then
                                                 let c1 = calls + 1
-                                                 in seq c1 (go c1 ctrl1 False allColdBump hasHotExit False Nothing coldKinds coldArgs def1 rest)
-                                              else go calls ctrl1 False False True False Nothing coldKinds coldArgs def1 rest
-                                  _ -> go calls ctrl1 False False True False Nothing coldKinds coldArgs def1 rest
-                                Return _ -> go calls ctrl1 allCold allColdBump True False Nothing coldKinds coldArgs def1 rest
+                                                 in seq c1 (go (LayoutScan c1 ctrl1 False allColdBump hasHotExit False Nothing coldKinds coldArgs def1) rest)
+                                              else go (LayoutScan calls ctrl1 False False True False Nothing coldKinds coldArgs def1) rest
+                                  _ -> go (LayoutScan calls ctrl1 False False True False Nothing coldKinds coldArgs def1) rest
+                                Return _ -> go (LayoutScan calls ctrl1 allCold allColdBump True False Nothing coldKinds coldArgs def1) rest
                                 Bump _ _ _ yes no ->
                                   let bf =
                                         if ctrlCount == 0 && L.null rest && yes /= no
@@ -1143,9 +1143,9 @@ summarizeLayoutBlock (MachineBlock label body succs) = go 0 0 True True False Fa
                                             [s1, s2] -> if s1 == yes && s2 == no then Just no else Nothing
                                             _ -> Nothing
                                           else Nothing
-                                   in go calls ctrl1 allCold allColdBump hasHotExit False bf coldKinds coldArgs def1 rest
-                                Native XUd2 -> go calls ctrl1 allCold allColdBump hasHotExit True Nothing coldKinds coldArgs def1 rest
-                                _ -> go calls ctrl1 allCold allColdBump hasHotExit False Nothing coldKinds coldArgs def1 rest
+                                   in go (LayoutScan calls ctrl1 allCold allColdBump hasHotExit False bf coldKinds coldArgs def1) rest
+                                Native XUd2 -> go (LayoutScan calls ctrl1 allCold allColdBump hasHotExit True Nothing coldKinds coldArgs def1) rest
+                                _ -> go (LayoutScan calls ctrl1 allCold allColdBump hasHotExit False Nothing coldKinds coldArgs def1) rest
                             )
                         )
             )

@@ -2344,6 +2344,34 @@ checkPrB3e3HotCold =
             [2],
           X86Machine.MachineBlock 2 [X86Machine.Return [(LGc, X86Machine.Reg (X64.VInt 0))]] []
         ]
+      -- Call operands are read before the result is written. The intervening
+      -- copy defines v1, so only v2 reaches the cold tail from outside.
+      mixedCallsOk summary = case summary of
+        LayoutBlock 8 False 2 True True False Nothing Nothing kinds args defs [] ->
+          kinds == orInt coldKindForce coldKindInt
+            && L.eqList (==) args [2, 0]
+            && IS.member 0 defs && IS.member 1 defs && L.not (IS.member 2 defs)
+        _ -> False
+      arm64MixedCalls =
+        summarizeLayoutBlock
+          ( M.MachineBlock
+              8
+              [ M.Call [(0, LGc)] (M.Symbol "mlf.force.deferred") [(LGc, M.Reg (VInt 0))],
+                M.Parallel [(VInt 1, M.Reg (VInt 0))],
+                M.Tail (M.Symbol "mlf_add_int") [(LGc, M.Reg (VInt 1)), (LGc, M.Reg (VInt 2))]
+              ]
+              []
+          )
+      x64MixedCalls =
+        X86Lower.summarizeLayoutBlock
+          ( X86Machine.MachineBlock
+              8
+              [ X86Machine.Call [(0, LGc)] (X86Machine.Symbol "mlf.force.deferred") [(LGc, X86Machine.Reg (X64.VInt 0))],
+                X86Machine.Parallel [(X64.VInt 1, X86Machine.Reg (X64.VInt 0))],
+                X86Machine.Tail (X86Machine.Symbol "mlf_add_int") [(LGc, X86Machine.Reg (X64.VInt 1)), (LGc, X86Machine.Reg (X64.VInt 2))]
+              ]
+              []
+          )
       arm64Labels bs = L.map (\(M.MachineBlock l _ _) -> l) (orderHotCold summarizeLayoutBlock bs)
       x64Labels bs = L.map (\(X86Machine.MachineBlock l _ _) -> l) (orderHotCold X86Lower.summarizeLayoutBlock bs)
       -- Real LowIR loop-header overwrite exercising Select.guardedCopies:
@@ -2584,6 +2612,8 @@ checkPrB3e3HotCold =
         require "smallIntSunkArm64" smallIntSunkArm64
         require "smallIntSunkX64" smallIntSunkX64
         require "lowerSmallIntAll4" (lowerAll4Ok realSmallIntColdFn)
+        require "arm64MixedCalls" (mixedCallsOk arm64MixedCalls)
+        require "x64MixedCalls" (mixedCallsOk x64MixedCalls)
         require "arm64DirectClobber" (L.eqList (==) (arm64Labels arm64DirectClobber) [0, 1, 2])
         require "x64DirectClobber" (L.eqList (==) (x64Labels x64DirectClobber) [0, 1, 2])
         require "arm64ParallelOverwrite" (L.eqList (==) (arm64Labels arm64ParallelOverwrite) [0, 1, 3, 2])

@@ -1465,6 +1465,16 @@ work tree = case tree of {{
             bindings.append(f'v{i} = if ltInt {prior} 0 then subInt 0 {prior} '
                             f'else subInt 0 (addInt {prior} {i})')
         expression = 'let { ' + ';\n  '.join(bindings) + f' }} in v{n}'
+    elif family == 'guarded_modular_sums':
+        # Each arm has its own checked arithmetic and fallback edge.
+        declarations = ''
+        bindings = ['r0 = andInt x 4095']
+        for i in range(1, n+1):
+            add = i % 4096
+            bindings.append(f'r{i} = if ltInt r0 {4096-add} then addInt r0 {add} '
+                            f'else subInt r0 {4096-add}')
+        total = balanced([f'r{i}' for i in range(1, n+1)], lambda a, b: f'(addInt {a} {b})') if n else '0'
+        expression = 'let { ' + ';\n  '.join(bindings) + ' } in ' + total
     elif family == 'quotient_let_chain':
         declarations = ''
         expression = 'addInt x q' + str(n)
@@ -2385,6 +2395,8 @@ def expected(family, n, x):
         # restore its sign, so each pair adds one more term of a square.
         magnitude = (x & 65535) + ((n+1)//2)**2
         return -magnitude if n % 2 else magnitude
+    if family == 'guarded_modular_sums':
+        return sum((x + i) % 4096 for i in range(1, n+1))
     if family == 'quotient_let_chain':
         return x + 1
     if family == 'utf8_word_order':
