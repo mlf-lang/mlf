@@ -82,6 +82,10 @@ def program(family, n):
         declarations, expression = '{- source comment -}\n' * n, 'x'
     elif family == 'imported_closed_functions':
         return HEADER + 'import ImportedSteps;\nentry :: Int -> Int;\nentry x = runSteps x;\n' + MAIN
+    elif family == 'imported_instruction_index':
+        return HEADER + ('import qualified InstructionIndex as I;\n'
+                         'entry :: Int -> Int;\n'
+                         'entry x = I.fetch (I.Cell 17 (I.Cell 43 (I.Cell 97 I.Stop))) x;\n') + MAIN
     elif family == 'imported_predicates':
         return HEADER + 'import Searches;\nentry :: Int -> Int;\nentry x = hits x;\n' + MAIN
     elif family == 'imported_primitive_functions':
@@ -344,6 +348,20 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                       'width = addInt (stringLength left) (stringLength right) } in '
                       'addInt (mulInt width 257) (addInt (stringCodeAt suffix 0) '
                       f'(addInt (stringCodeAt left {last}) (stringCodeAt right {last})))')
+    elif family == 'reversed_string_slices':
+        declarations = (
+            'restore :: [String] -> [String] -> [String];\n'
+            'restore xs acc = case xs of { [] -> acc; piece : rest -> restore rest (piece : acc) };\n'
+            'gather :: String -> Int -> Int -> [String] -> String;\n'
+            'gather source i limit pieces = if ltInt i limit then '
+            'gather source (addInt i 1) limit ("!" : stringSlice source i 1 : pieces) '
+            'else concatStringList (restore pieces ["$"]);\n')
+        greek = ('αβ' * ((n + 1) // 2))[:n]
+        ascii_text = ('AB' * ((n + 1) // 2))[:n]
+        expression = (f'let {{ source = if ltInt x 0 then "{greek}" else "{ascii_text}"; '
+                      f'message = gather source 0 {n} []; size = stringLength message; '
+                      'at = if ltInt x 0 then 0 else remInt x size } in '
+                      'addInt (mulInt size 257) (stringCodeAt message at)')
     elif family == 'module_string_literals' and n:
         common = ['coerce', 'Prelude', 'Bool', 'Dict_' + 'x' * 64]
         def select(start, stop):
@@ -1865,6 +1883,9 @@ def expected(family, n, x):
         return x
     if family == 'imported_closed_functions':
         return n * (x + 512 * (x - 2))
+    if family == 'imported_instruction_index':
+        # Only the requested program counter is observable, independent of the other exported operations.
+        return {0: 17, 1: 43, 2: 97}.get(x, -1)
     if family == 'imported_predicates':
         return sum(i < x <= 2048 + i for i in range(n))
     if family == 'imported_primitive_functions':
@@ -1931,6 +1952,16 @@ def expected(family, n, x):
         first = ord(str(x)[0])
         marks = 65 + 30028 if n else first * 2
         return (260 + len(str(x)) + n) * 514 + first + marks
+    if family == 'reversed_string_slices':
+        # There are two scalar positions per slice and a final dollar sign.
+        at = 0 if x < 0 else x % (2*n + 1)
+        if at == 2*n:
+            code = ord('$')
+        elif at % 2:
+            code = ord('!')
+        else:
+            code = ord(('αβ' if x < 0 else 'AB')[at // 2 % 2])
+        return (2*n + 1) * 257 + code
     if family == 'module_string_literals':
         if not n:
             return x
@@ -2381,6 +2412,10 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = list(dict.fromkeys([-1, 0, n // 2, n - 1, n, n + 1, 2 * n, 2 * n + 1]))
         elif family == 'overloaded_literal_chunks':
             inputs = list(dict.fromkeys([-1, 0, 25, 26, n - 1, n, n + 1]))
+        elif source_family == 'imported_instruction_index':
+            inputs = [-1, 0, 1, 2, 3, 7]
+        elif family == 'reversed_string_slices':
+            inputs = list(dict.fromkeys([-1, 0, 1, 2, 2*n-2, 2*n-1, 2*n, 2*n+1]))
         elif family == 'module_string_literals':
             inputs = list(dict.fromkeys([-1, 0, 1, 2, 3, 4, n//2, n-1, n+1]))
         elif family == 'recursive_checker_alternatives':
@@ -2479,6 +2514,19 @@ def generate_cells(out, cells, baseline_family=None):
             libraries = [('Increase', up, []), ('Decrease', down, []),
                          ('ImportedSteps', steps, ['Increase', 'Decrease'])]
             case['route'] = 'A consumer calls distinct qualified providers and drops an unevaluated argument'
+        elif source_family == 'imported_instruction_index':
+            # The consumer needs one projection from a library with a growing public interface.
+            index = HEADER.replace('module Main (main)', 'module InstructionIndex')
+            index += ('data Code = Stop | Cell Int Code;\n'
+                      'fetch :: Code -> Int -> Int;\n'
+                      'fetch code pc = case code of { Stop -> subInt 0 1; Cell word rest -> '
+                      'if eqInt pc 0 then word else fetch rest (subInt pc 1) };\n')
+            for i in range(n):
+                index += (f'patch{i} :: Code -> Code;\n'
+                          f'patch{i} code = case code of {{ Stop -> Stop; Cell word rest -> '
+                          f'Cell (addInt word {i+1}) rest }};\n')
+            libraries = [('InstructionIndex', index + '}\n', [])]
+            case['route'] = 'One instruction lookup from a cold provider with n other public operations'
         elif source_family == 'imported_predicates':
             search = HEADER.replace('module Main (main)', 'module Search')
             search += ('exists :: (Int -> Bool) -> Int -> Bool;\n'

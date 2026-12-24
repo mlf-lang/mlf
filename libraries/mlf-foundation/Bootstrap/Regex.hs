@@ -6,8 +6,6 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
-  import qualified Bootstrap.IntMap as M;
-  import qualified Bootstrap.IntSet as Set;
   -- Ordered Thompson NFA. Consuming states are deduplicated at each input
   -- position; nullable loops terminate without recursive backtracking.
   -- Offsets and character classes use Unicode scalar values, like String itself.
@@ -29,10 +27,11 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   data SearchPlan = GeneralPlan | FixedPlan Int String |
     SkipPlan Int String String String | SpanPlan String [Span];
   data Span = Single CharacterSet | Delimited CharacterSet Int CharacterSet String CharacterSet String;
-  data Regex = Regex Int (IntMap Instruction) SearchPlan;
+  data Instructions a = Instructions (Int -> a);
+  data Regex = Regex Int (Instructions Instruction) SearchPlan;
   data Parsed = Parsed Pattern Int | ParseError String;
   data ClassAtom = ClassAtom CharacterSet (Maybe Int) Int;
-  data Build = Build Int (IntMap Instruction);
+  data Build = Build Int [(Int, Instruction)];
   data Thread = Thread Int Int;
   at :: String -> Int -> Int;
   at text offset = if (offset < stringLength text) then stringCodeAt text offset else (-1);
@@ -226,9 +225,26 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                Parsed right after -> Parsed (Alternative left right) after
              }
     };
+  -- Assembly reserves consecutive slots, including the back edge of each
+  -- repetition. It fills each reservation exactly once. The table accepts
+  -- pairs in any order and freezes the cells once, shared by all lookups.
+  fillInstructions :: forall s a. STArray s a -> [(Int, a)] -> ST s ();
+  fillInstructions slots entries =
+    case entries of {
+      [] -> stReturn ();
+      (index, value) : rest ->
+        stBind (writeSTArray slots index value) (\_ -> fillInstructions slots rest)
+    };
+  instructionTable :: forall a. Int -> [(Int, a)] -> Instructions a;
+  instructionTable size entries =
+    runST (stBind (newSTArray size (panic "unfilled regular-expression instruction"))
+      (\slots -> stBind (fillInstructions slots entries)
+        (\_ -> stBind (freezeSTArray slots) (\read -> stReturn (Instructions read)))));
+  instructionAt :: forall a. Instructions a -> Int -> a;
+  instructionAt (Instructions read) index = read index;
   emit :: Instruction -> Build -> (Int, Build);
   emit instruction (Build next code) =
-    (next, Build (next + 1) (M.insert next instruction code));
+    let { after = next + 1 } in seq after (next, Build after ((next, instruction) : code));
   assemble :: Pattern -> Int -> Build -> (Int, Build);
   assemble pattern continuation state =
     case pattern of {
@@ -269,7 +285,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                    Build loop code ->
                      case assemble body loop (Build (loop + 1) code) of {
                        (first, Build next final) ->
-                         (loop, Build next (M.insert loop (Loop first continuation) final))
+                         (loop, Build next ((loop, Loop first continuation) : final))
                      }
                  }
              }
@@ -283,8 +299,8 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         then Left ("unexpected closing group at character " ++ showInt end)
         else if (patternSize pattern >= 10000)
              then Left "regular expression exceeds compilation budget"
-             else case assemble pattern 0 (Build 1 (M.singleton 0 Accept)) of {
-                    (start, Build size code) -> Right (Regex start code (searchPlan pattern))
+             else case assemble pattern 0 (Build 1 [(0, Accept)]) of {
+                    (start, Build size code) -> Right (Regex start (instructionTable size code) (searchPlan pattern))
                   }
     };
   -- This bounds construction work as well as emitted states: an empty body costs
@@ -319,12 +335,16 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- Equal-width alternatives have no competing end positions: the first
   -- accepting DFA transition is precisely the ordered NFA's leftmost match.
   -- Other expressions retain the ordered Thompson machine below.
+  -- Force a compiled lookup table before storing it in the plan. The hot
+  -- scanners can then read the same string directly on every iteration.
   searchPlan :: Pattern -> SearchPlan;
   searchPlan pattern =
     case fixedPlan pattern of {
       Just plan -> plan;
       Nothing -> case spanAlternatives pattern of {
-        Just spans -> if safeSpans spans then SpanPlan (spanDispatch spans) spans else GeneralPlan;
+        Just spans -> if safeSpans spans then let {
+          table = spanDispatch spans
+        } in seq table (SpanPlan table spans) else GeneralPlan;
         Nothing -> GeneralPlan
       }
     };
@@ -358,20 +378,39 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     Union parts -> S.concatMap boundaries parts;
     Complement inner -> boundaries inner
   };
+  -- Preserve signed ascending order for both scalar interval boundaries
+  -- and DFA states, where -1 means acceptance. Equal states must have the
+  -- same list representation regardless of the order of their transitions.
+  distinctSorted :: [Int] -> [Int];
+  distinctSorted values = case values of {
+    [] -> [];
+    first : rest -> first : distinctSorted (S.dropWhile (eqInt first) rest)
+  };
+  orderedValues :: [Int] -> [Int];
+  orderedValues values = distinctSorted (S.sortBy S.compareInt values);
   partitionPoints :: [CharacterSet] -> [Int];
-  partitionPoints sets = Set.toList (Set.fromList (S.append [0,1114112] (S.concatMap boundaries sets)));
+  partitionPoints sets = orderedValues (S.append [0,1114112] (S.concatMap boundaries sets));
+  -- Check 128 once, then one representative of each remaining non-ASCII
+  -- interval. Testing every duplicate can rescan an entire character class
+  -- for each occurrence of its last ASCII member.
   asciiSet :: CharacterSet -> Bool;
-  asciiSet set = S.all (\code -> code < 128 || code >= 1114112 || S.not (contains set code))
-    (Set.toList (Set.fromList (S.append [128] (boundaries set))));
+  asciiSet set = let {
+    later = S.filter (\code -> code > 128 && code < 1114112) (boundaries set)
+  } in S.all (\code -> S.not (contains set code)) (128 : orderedValues later);
   disjointSets :: CharacterSet -> CharacterSet -> Bool;
   disjointSets first second = S.all
     (\code -> code >= 1114112 || S.not (contains first code && contains second code))
     (partitionPoints [first,second]);
-  fixedInstructions :: [[CharacterSet]] -> IntMap (CharacterSet, Int);
-  fixedInstructions words = M.fromList (S.concatMap
-    (\(base, word) -> S.zipWith (\index set -> (index, (set, if index + 1 == base + S.length word then (-1) else index + 1)))
-      (S.range base (base + S.length word - 1)) word)
-    (S.zip (S.map (\n -> n * S.length (S.head words)) (S.range 0 (S.length words - 1))) words));
+  -- fixedPlan has checked a common positive width and at most 256 slots.
+  -- The accepting sentinel is a transition result, never a table index.
+  fixedInstructions :: [[CharacterSet]] -> Instructions (CharacterSet, Int);
+  fixedInstructions words = let {
+    width = S.length (S.head words);
+    count = S.length words;
+    row n word = let { base = n * width } in
+      S.zipWith (\index set -> (index, (set, if index + 1 == base + width then (-1) else index + 1)))
+        (S.range base (base + width - 1)) word
+  } in instructionTable (count * width) (S.concat (S.zipWith row (S.range 0 (count - 1)) words));
   intervalIndex :: [Int] -> Int -> Int -> Int;
   intervalIndex points code index = case points of {
     [] -> index;
@@ -382,12 +421,12 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     [] -> Nothing;
     first : rest -> if S.eqList eqInt state first then Just index else stateIndex state rest (index + 1)
   };
-  fixedStep :: IntMap (CharacterSet, Int) -> [Int] -> Int -> [Int];
-  fixedStep instructions active code = Set.toList (Set.fromList (S.concatMap
-    (\index -> case M.get index instructions of {
+  fixedStep :: Instructions (CharacterSet, Int) -> [Int] -> Int -> [Int];
+  fixedStep instructions active code = orderedValues (S.concatMap
+    (\index -> case instructionAt instructions index of {
       (set, next) -> if contains set code then [next] else []
-    }) active));
-  fixedRow :: IntMap (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> [[Int]] ->
+    }) active);
+  fixedRow :: Instructions (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> [[Int]] ->
               [Int] -> Maybe ([[Int]], [Int]);
   fixedRow instructions starts state alphabet known row = case alphabet of {
     [] -> Just (known, S.reverse row);
@@ -403,10 +442,11 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
           else fixedRow instructions starts state rest (S.snoc known next) (S.length known + 1 : row)
       }
   };
-  fixedRows :: IntMap (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> Int -> [[Int]] ->
+  fixedRows :: Instructions (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> Int -> [[Int]] ->
                [String] -> Maybe String;
   fixedRows instructions starts alphabet columns index known rows =
-    if index == S.length known then Just (S.concatStrings (S.reverse rows))
+    if index == S.length known
+    then let { table = S.concatStrings (S.reverse rows) } in seq table (Just table)
     else case fixedRow instructions starts (S.index known index) alphabet known [] of {
       Nothing -> Nothing;
       -- Determinize one representative per character interval, then expand its
@@ -427,8 +467,8 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       S.not (S.all (\word -> S.length word == width) words) || S.not (S.all asciiSet sets)
       then Nothing
       else let {
-        points = Set.toList (Set.fromList (S.append [0] (S.filter (\n -> n > 0 && n < 128)
-          (S.concatMap boundaries sets))));
+        points = orderedValues (S.append [0] (S.filter (\n -> n > 0 && n < 128)
+          (S.concatMap boundaries sets)));
         columns = S.map (\code -> intervalIndex (S.tail points) code 0) (S.range 0 127);
         starts = S.map (\n -> n * width) (S.range 0 (S.length words - 1))
       } in case fixedRows (fixedInstructions words) starts points columns 0 [[]] [] of {
@@ -437,8 +477,9 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
           if width < 2 then Just (FixedPlan width table)
           else case fixedRows (fixedInstructions (S.map S.reverse words)) [] points columns 0 [[],starts] [] of {
             Nothing -> Just (FixedPlan width table);
-            Just backward -> Just (SkipPlan width table backward
-              (S.concatMapString (\code -> stringFromCode (fixedShift words width code)) (S.range 0 127)))
+            Just backward -> let {
+              shifts = S.concatMapString (\code -> stringFromCode (fixedShift words width code)) (S.range 0 127)
+            } in seq shifts (Just (SkipPlan width table backward shifts))
           }
       }
   };
@@ -612,58 +653,91 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
             if code < 128 then stringCodeAt suffixMembership code /= 0 else contains suffix code)
         then Just (offset, end + 1) else scanSpans dispatch spans subject size end
     };
-  closure :: IntMap Instruction ->
+  -- Each closure visits a sparse subset of nonnegative instruction IDs.
+  -- Keep a single 64-bit word until two distinct blocks are reached. A
+  -- split tests one bit where those blocks differ. Each side agrees
+  -- on that bit, so it cannot be tested again on this path. At most eight
+  -- bits distinguish all blocks within the compilation budget.
+  data Visits = Unvisited | VisitWord !Int !Int | VisitSplit !Int !Visits !Visits;
+  -- A successful insertion always has at least one bit. The empty result
+  -- signals a duplicate so a repeated Loop can take its continuation at
+  -- the current priority without allocating a wrapper on every branch.
+  markBlock :: Int -> Int -> Visits -> Visits;
+  markBlock block bit seen =
+    case seen of {
+      Unvisited -> VisitWord block bit;
+      VisitWord previous bits ->
+        if block == previous
+        then if andInt bits bit /= 0
+             then Unvisited
+             else VisitWord block (orInt bits bit)
+        else let {
+               different = xorInt block previous;
+               mask = andInt different (0 - different);
+               added = VisitWord block bit
+             } in if andInt block mask == 0
+                  then VisitSplit mask added seen
+                  else VisitSplit mask seen added;
+      VisitSplit mask low high ->
+        if andInt block mask == 0
+        then case markBlock block bit low of {
+               Unvisited -> Unvisited;
+               marked -> VisitSplit mask marked high
+             }
+        else case markBlock block bit high of {
+               Unvisited -> Unvisited;
+               marked -> VisitSplit mask low marked
+             }
+    };
+  closure :: Instructions Instruction ->
              Int ->
              Int ->
              [Thread] ->
-             IntSet -> [Thread] -> ([Thread], IntSet, Maybe (Int, Int));
+             Visits -> [Thread] -> ([Thread], Visits, Maybe (Int, Int));
   -- Returning to a repetition without consuming a character terminates that
   -- iteration at its current priority, before alternatives still on the stack.
   closure code size offset pending seen ready =
     case pending of {
       [] -> (S.reverse ready, seen, Nothing);
       Thread instruction start : rest ->
-        if Set.member instruction seen
-        then case M.get instruction code of {
-               Loop body next ->
-                 closure code size offset (Thread next start : rest) seen ready;
-               _ -> closure code size offset rest seen ready
-             }
-        else let {
-               visited = Set.insert instruction seen
-             } in
-             case M.get instruction code of {
-               Accept -> (S.reverse ready, visited, Just (start, offset));
-               Consume set next ->
-                 closure code size offset rest visited (Thread instruction start : ready);
-               Fork first second ->
-                 closure code size offset
-                   (Thread first start : Thread second start : rest)
-                   visited
-                   ready;
-               Loop first second ->
-                 closure code size offset
-                   (Thread first start : Thread second start : rest)
-                   visited
-                   ready;
-               AtBegin next ->
-                 closure code size offset
-                   (if (offset == 0) then Thread next start : rest else rest)
-                   visited
-                   ready;
-               AtEnd next ->
-                 closure code size offset
-                   (if (offset == size) then Thread next start : rest else rest)
-                   visited
-                   ready
-             }
+        case markBlock (unsignedShiftRInt instruction 6) (shiftLInt 1 (andInt instruction 63)) seen of {
+          Unvisited -> case instructionAt code instruction of {
+            Loop body next -> closure code size offset (Thread next start : rest) seen ready;
+            _ -> closure code size offset rest seen ready
+          };
+          visited -> case instructionAt code instruction of {
+            Accept -> (S.reverse ready, visited, Just (start, offset));
+            Consume set next ->
+              closure code size offset rest visited (Thread instruction start : ready);
+            Fork first second ->
+              closure code size offset
+                (Thread first start : Thread second start : rest)
+                visited
+                ready;
+            Loop first second ->
+              closure code size offset
+                (Thread first start : Thread second start : rest)
+                visited
+                ready;
+            AtBegin next ->
+              closure code size offset
+                (if (offset == 0) then Thread next start : rest else rest)
+                visited
+                ready;
+            AtEnd next ->
+              closure code size offset
+                (if (offset == size) then Thread next start : rest else rest)
+                visited
+                ready
+          }
+        }
     };
-  advance :: IntMap Instruction -> Int -> [Thread] -> [Thread];
+  advance :: Instructions Instruction -> Int -> [Thread] -> [Thread];
   advance code character threads =
     case threads of {
       [] -> [];
       Thread instruction start : rest ->
-        case M.get instruction code of {
+        case instructionAt code instruction of {
           Consume set next ->
             if contains set character
             then Thread next start : advance code character rest
@@ -683,7 +757,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
               Just result -> pending
             }
         } in
-        case closure code size offset candidates Set.empty [] of {
+        case closure code size offset candidates Unvisited [] of {
           (ready, visited, accepted) ->
             let {
               best =
@@ -737,26 +811,52 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         countSkip width forward backward shifts subject size (width - 1) (2 * width) 0;
       _ -> countFrom regex subject 0 0
     });
-  replaceFrom :: Regex -> String -> String -> Int -> Int -> [String] -> String;
-  replaceFrom regex replacement subject offset copied pieces =
+  -- For dense short replacements, retaining each prefix until the last
+  -- match keeps its slice thunk live across collections. Evaluate each
+  -- slice and flush at most two pieces per match into bounded blocks.
+  replacementBlockSize :: Int;
+  replacementBlockSize = 512;
+  finishBlocks :: [String] -> [String] -> String;
+  finishBlocks pieces blocks = let { block = S.concatStrings (S.reverse pieces) } in
+    case blocks of {
+      [] -> block;
+      _ -> S.concatStrings (S.reverse (block : blocks))
+    };
+  replaceFrom :: Regex -> String -> String -> Int -> Int -> Int -> [String] -> [String] -> String;
+  replaceFrom regex replacement subject offset copied remaining pieces blocks =
     case find regex subject offset of {
       Nothing ->
-        S.concatStrings
-          (S.reverse (if copied == stringLength subject then pieces
-            else stringSlice subject copied (stringLength subject - copied) : pieces));
+        finishBlocks (if copied == stringLength subject then pieces
+          else stringSlice subject copied (stringLength subject - copied) : pieces) blocks;
       Just (start, end) ->
         let {
-          -- Skip structurally empty pieces before concatenating the result.
-          -- Inspect replacement only after a match, so an
-          -- unused replacement retains the public API's existing laziness.
-          prefix = if start == copied then pieces else stringSlice subject copied (start - copied) : pieces;
+          -- Preserve the scalar skipped after a zero-width match. Only the
+          -- search offset advances past that scalar, never the copy cursor.
+          searchFrom = if start == end then end + 1 else end;
+          prefix = if start == copied then pieces else let {
+            slice = stringSlice subject copied (start - copied)
+          } in seq slice (slice : pieces);
+          -- Keep unused replacements lazy, including for empty subjects.
           next = if stringLength replacement == 0 then prefix else replacement : prefix
         } in
-        if ((start == end) && (end == stringLength subject))
-        then S.concatStrings (S.reverse next)
-        else replaceFrom regex replacement subject (if (start == end) then (end + 1) else end) end
-               next
+        seq prefix (seq next (
+          if start == end && end == stringLength subject
+          then finishBlocks next blocks
+          else if remaining == 1 then let {
+            block = S.concatStrings (S.reverse next)
+          } in seq block (replaceFrom regex replacement subject searchFrom end
+               replacementBlockSize [] (block : blocks))
+          else replaceFrom regex replacement subject searchFrom end (remaining - 1) next blocks))
     };
   replaceAll :: Regex -> String -> String -> String;
-  replaceAll regex replacement subject = replaceFrom regex replacement subject 0 0 []
+  replaceAll regex replacement subject =
+    -- At 128 UTF-8 bytes or more, sharing the replacement through the final
+    -- join costs less space than copying it into every intermediate block.
+    -- Each nonterminal match advances the search by at least one scalar.
+    -- Do not demand the counter until the first match.
+    let {
+      limit = if stringUtf8Length replacement >= 128
+        then stringLength subject + 1 else replacementBlockSize
+    } in
+    replaceFrom regex replacement subject 0 0 limit [] []
 }
