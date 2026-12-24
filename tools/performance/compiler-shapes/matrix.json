@@ -53,6 +53,8 @@
     "inferred_selector_arguments": {"label": "Inferred selector arguments", "default": false, "work": "n unsigned workers pass a polymorphic field selector to a higher-order function with a closed domain"},
     "inferred_constructor_applications": {"label": "Inferred constructor applications", "default": false, "work": "n unsigned functions each instantiate a higher-kinded identity at a concrete constructor and element type"},
     "local_recursive_pairs": {"label": "Local recursive pairs", "default": false, "work": "n inferred workers use local, mutually recursive functions that share an outer parameter and stop at alternating depths"},
+    "ascending_constructor_index": {"label": "Constructors in key order", "default": false, "matched_zero": true, "work": "one datatype has a base constructor and n more in ascending name order, each used with a runtime integer"},
+    "independent_fragment_roots": {"label": "Independent declaration roots", "default": false, "matched_zero": true, "work": "n independent typed declarations with the same application shape and distinct constants feed a balanced sum"},
     "postorder_spines": {"label": "Postorder work stack", "default": false, "matched_zero": true, "work": "n nested unary and binary terms with a postorder traversal retaining pending right children and previous left indices"},
     "mixed_closed_components": {"label": "Closed components in mixed recursion", "default": false, "work": "one signed loop closes a chain of n inferred workers, each dependent on the next"},
     "mixed_self_recursion": {"label": "Mixed self recursion", "default": false, "work": "n unsigned self-recursive workers each in a loop with a signed caller"},

@@ -339,7 +339,55 @@ module Bootstrap.Map where {
     } in
     seq result (Set result);
   fromList :: forall k v. (k -> k -> Int) -> [(k, v)] -> Map k v;
-  fromList cmp entries = fromDistinctAscList (fromListMergeRuns cmp (fromListRuns cmp entries));
+  -- Keep just the latest representative of each key in a monotone run.
+  -- Holding a slice of the input instead would retain discarded duplicates.
+  -- The run is stored backwards. For increasing input, consume the right
+  -- subtree first to place the same upper median as buildAsc at every node.
+  fromList cmp entries = let {
+    buildDescending n rows = if n <= 0 then (MapEmpty, rows)
+      else let { half = quotInt n 2 } in case buildDescending (n - half - 1) rows of {
+        (right, rest) -> case rest of {
+          [] -> (right, []);
+          (k, v) : tail -> case buildDescending half tail of {
+            (left, after) -> let { tree = node n k v left right } in seq tree (tree, after)
+          }
+        }
+      }
+  } in case entries of {
+    [] -> empty;
+    (key, value) : rest -> seq key (case rest of {
+      [] -> singleton key value;
+      (nextKey, nextValue) : tail -> let { order = cmp nextKey key } in
+        -- Compare before inspecting the remaining spine, even for a pair.
+        seq order (seq nextKey (case tail of {
+          [] -> if order == 0 then singleton nextKey nextValue
+            else if order > 0 then node 2 nextKey nextValue (singleton key value) empty
+            else node 2 key value (singleton nextKey nextValue) empty;
+          _ -> let {
+            finish runs = fromDistinctAscList (fromListMergeRuns cmp runs);
+            -- A zero direction means the run still has only one distinct key.
+            -- Restore input order before merging runs so later entries win.
+            orderRun direction rows = if direction > 0 then S.reverse rows else rows;
+            scan direction count current reversed runs pending = case pending of {
+              [] -> let { rows = current : reversed } in case runs of {
+                [] -> if direction > 0 then S.fst (buildDescending count rows) else S.fst (buildAsc count rows);
+                _ -> finish (S.reverse (orderRun direction rows : runs))
+              };
+              row : more -> case row of {
+                (k, v) -> let { c = cmp k (S.fst current) } in
+                  seq c (seq k (if c == 0 then scan direction count row reversed runs more
+                    else if (direction > 0 && c < 0) || (direction < 0 && c > 0) then
+                      let { prior = orderRun direction (current : reversed) : runs } in
+                        seq prior (scan 0 1 row [] prior more)
+                    else let { n = count + 1; acc = current : reversed } in
+                      seq n (seq acc (scan c n row acc runs more))))
+              }
+            }
+          } in if order == 0 then scan 0 1 (nextKey, nextValue) [] [] tail
+            else scan order 2 (nextKey, nextValue) [(key, value)] [] tail
+        }))
+    })
+  };
   -- Merge already ordered lists before allocating the final balanced map.
   -- Equal keys keep the later run's key and lazy value. fromListWith remains
   -- separate because arbitrary value combinations need not be associative.

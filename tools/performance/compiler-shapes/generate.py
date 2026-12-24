@@ -1574,6 +1574,22 @@ build count base = if ltInt count 1 then End else
             f'in first {i % 6};\n'
             for i in range(n))
         expression = balanced([f'step{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
+    elif family == 'ascending_constructor_index':
+        # One increasing constructor run, including decimal width boundaries.
+        width = len(str(n))
+        names = [f'Slot{i:0{width}d}' for i in range(n + 1)]
+        rows = ' | '.join(f'{name} Int' for name in names)
+        arms = '; '.join(f'{name} v -> addInt v {i}' for i, name in enumerate(names))
+        declarations = (f'data Slot = {rows};\nreadSlot :: Slot -> Int;\n'
+                        f'readSlot s = case s of {{ {arms} }};\n')
+        terms = [f'readSlot ({name} x)' for name in names]
+        expression = balanced(terms, lambda a, b: f'addInt ({a}) ({b})')
+    elif family == 'independent_fragment_roots':
+        declarations = ''.join(
+            f'part{i} :: Int -> Int;\npart{i} x = mulInt (addInt x {i}) {i};\n'
+            for i in range(1, n+1))
+        terms = ['x'] + [f'part{i} x' for i in range(1, n+1)]
+        expression = balanced(terms, lambda a, b: f'addInt ({a}) ({b})')
     elif family == 'postorder_spines':
         declarations = (
             'data Term = Atom Int | Unary Term | Fork Term Term;\n'
@@ -2405,6 +2421,13 @@ def expected(family, n, x):
         # Each odd depth terminates in second, contributing 2, 4, ..., 2*floor(n/2).
         pairs = n // 2
         return (n*x + pairs*(pairs+1) + 2**63) % 2**64 - 2**63
+    if family == 'ascending_constructor_index':
+        total = (n + 1) * x + n * (n + 1) // 2
+        return (total + 2**63) % 2**64 - 2**63
+    if family == 'independent_fragment_roots':
+        # The linear coefficient sums the ordinals. The offset is the sum of squares.
+        total = x * (1 + n*(n+1)//2) + n*(n+1)*(2*n+1)//6
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'postorder_spines':
         # Each fork increments its left result and adds thrice its right ordinal.
         return ((3*n+1)*x + n + 3*n*(n+1)//2 + 2**63) % 2**64 - 2**63
