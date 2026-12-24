@@ -1910,6 +1910,28 @@ class ImportedInstructionTests(unittest.TestCase):
                 self.assertEqual(case['expected_stdout'], [str(y) + '\n' for y in expected])
 
 
+class NullableLoopExitTests(unittest.TestCase):
+    def test_first_match_and_queued_exit_work(self):
+        family = 'nullable_loop_exits'
+        for n in (0, 1, 2, 63, 64, 256):
+            self.assertIn('pc : exit : rest', generate.program(family, n))
+            for x in (-1, 0, 1, n//2, n - 1, n, n + 1):
+                pending, seen, ticks, misses = [n], set(), 0, x
+                while pending:
+                    pc = pending.pop()
+                    ticks += 1
+                    if pc == 0:
+                        if misses == 0:
+                            break
+                        misses -= 1
+                    else:
+                        pending.append(pc - 1)
+                        if pc not in seen:
+                            seen.add(pc)
+                            pending.append(pc)
+                self.assertEqual(generate.expected(family, n, x), ticks)
+
+
 class ReversedSliceTests(unittest.TestCase):
     def test_delayed_slices_and_join(self):
         family = 'reversed_string_slices'

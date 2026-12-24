@@ -225,8 +225,8 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                Parsed right after -> Parsed (Alternative left right) after
              }
     };
-  -- Assembly reserves consecutive slots, including the back edge of each
-  -- repetition. It fills each reservation exactly once. The table accepts
+  -- Assembly keeps consecutive slots, including the back edge of each
+  -- retained repetition. It fills each slot exactly once. The table accepts
   -- pairs in any order and freezes the cells once, shared by all lookups.
   fillInstructions :: forall s a. STArray s a -> [(Int, a)] -> ST s ();
   fillInstructions slots entries =
@@ -285,7 +285,13 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                    Build loop code ->
                      case assemble body loop (Build (loop + 1) code) of {
                        (first, Build next final) ->
-                         (loop, Build next ((loop, Loop first continuation) : final))
+                         -- With no body instructions, the loop only re-enters
+                         -- itself and takes the same exit twice. Drop its slot.
+                         -- Even a zero-width assertion must keep its instruction.
+                         -- The budget already charged the original pattern.
+                         if first == loop && next == loop + 1
+                         then (continuation, state)
+                         else (loop, Build next ((loop, Loop first continuation) : final))
                      }
                  }
              }
