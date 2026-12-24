@@ -80,8 +80,33 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     else if (at text offset == (-1))
          then Left "unterminated character class"
          else Right (ClassAtom (literal (at text offset)) (Just (at text offset)) (offset + 1));
-  parseClass :: String -> Int -> Bool -> [CharacterSet] -> Parsed;
-  parseClass text offset inverted parts =
+  -- A union of touching ordinary ranges has no gap. Coalesce only
+  -- consecutive members, without sorting or reordering the class.
+  mergeClassPart :: CharacterSet -> [CharacterSet] -> [CharacterSet];
+  mergeClassPart part parts =
+    case (part, parts) of {
+      (Ranges False [(low, high)], Ranges False [(a, b)] : rest) ->
+        if low >= a && high <= b
+        then parts
+        else if low > b + 1 || high + 1 < a
+             then part : parts
+             else let { first = S.min low a; last = S.max high b } in
+               seq first (seq last (Ranges False [(first, last)] : rest));
+      _ -> part : parts
+    };
+  parseClass :: String -> Int -> Bool -> Bool -> [CharacterSet] -> Parsed;
+  parseClass text offset inverted previousPlain parts =
+    let {
+      -- Plain literals and ranges consume one and three scalars.
+      -- Escaping either endpoint adds a backslash, even when its set
+      -- could otherwise have the same representation as an ordinary range.
+      add part end width =
+        if inverted || end /= offset + width
+        then parseClass text end inverted False (part : parts)
+        else let {
+          updated = if previousPlain then mergeClassPart part parts else part : parts
+        } in seq updated (parseClass text end False True updated)
+    } in
     if (at text offset == (-1))
     then failure offset "unterminated character class"
     else if (at text offset == 93)
@@ -111,12 +136,11 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                                  Just high ->
                                    if (low > high)
                                    then failure next "descending character-class range"
-                                   else parseClass text after inverted
-                                          (Ranges False [(low, high)] : parts)
+                                   else add (Ranges False [(low, high)]) after 3
                                }
                            }
                        }
-                  else parseClass text next inverted (first : parts)
+                  else add first next 1
               };
   parseAtom :: String -> Int -> Parsed;
   parseAtom text offset =
@@ -135,7 +159,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
          then let {
                 inverted = (at text (offset + 1) == 94)
               } in
-              parseClass text (offset + (if inverted then 2 else 1)) inverted []
+              parseClass text (offset + (if inverted then 2 else 1)) inverted False []
          else if (code == 92)
               then case escaped text (offset + 1) of {
                      Left message -> ParseError message;

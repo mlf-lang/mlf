@@ -77,6 +77,24 @@ main = do
   let repeatedDel = repeatText 4096 del
   absent ("[" ++ repeatedDel ++ "]") (stringFromCode 128) 0
   match ("[" ++ repeatedDel ++ "α]") "α" 0 0 1
+  -- Repeated and touching ordinary intervals can share boundaries.
+  -- A true gap, an inverted class, and an escape must keep their meanings.
+  let tildes = repeatText 8192 "~"
+  count ("[" ++ tildes ++ "]") ("~" ++ del ++ "~") 2
+  count "[a-cb-d]" "abcdeA" 4
+  count "[d-fa-c]" "abcdefg" 6
+  count "[a-cx-z]" "adxyz" 4
+  count "[β-δα-γ]" "αβγδε" 4
+  count "[^a-cd-f]" "azα" 2
+  count "[\\d0-8]" "09αz" 2
+  count "[\\D0-8]" "09αz" 3
+  count "[\\n-\\ra]" "\na\rb" 3
+  assert (case R.compile "[a-aa-zZ-A]" of
+    Left message -> eqString message "descending character-class range at character 8"
+    Right value -> False) "descending range after repeated members"
+  assert (case R.compile "[aa\\d-a]" of
+    Left message -> eqString message "character-class range requires literal endpoints at character 5"
+    Right value -> False) "escape is not a literal range endpoint"
   let edgePattern = del ++ "x|a" ++ nul
   let edgeSubject = "α" ++ del ++ "xa" ++ nul
   match edgePattern edgeSubject 0 1 3
