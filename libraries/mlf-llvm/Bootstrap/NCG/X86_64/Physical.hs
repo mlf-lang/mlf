@@ -115,8 +115,8 @@ data Cond
   | CLE
   | CG
 
--- Physical x86-64-v2 instructions. All branch targets are encoded as
--- 32-bit PC-relative displacements (rel32) to keep encoding linear time.
+-- Physical x86-64-v2 instructions. Local branches use rel32 during
+-- initial layout. The final positioning pass may select rel8.
 -- Memory displacements are signed byte offsets.
 data X64Inst
   = XLabel Int
@@ -217,6 +217,12 @@ isReg64 r = case r of
 
 fitsImm8 :: Int -> Bool
 fitsImm8 n = n >= (0 - 128) && n <= 127
+
+-- TEST only sets flags. Narrowing is safe when all discarded result
+-- bits and the new sign bit must be zero. In particular an imm8 with
+-- bit 7 set would change SF and cannot use the byte form.
+byteTestMask :: Int -> Bool
+byteTestMask n = n >= 0 && n <= 127
 
 fitsImm32 :: Int -> Bool
 fitsImm32 n = n >= (0 - 2147483648) && n <= 2147483647
@@ -359,7 +365,12 @@ instSize inst =
         XOrI d imm -> aluRI d imm
         XXorI d imm -> aluRI d imm
         XCmpI a imm -> aluRI a imm
-        XTestI a _ -> rexBytes (isReg64 a) 0 0 (regIndex a) False + 6
+        XTestI a imm ->
+          let n = regIndex a
+              wide = isReg64 a && imm < 0
+           in if byteTestMask imm
+                then if n == 0 then 2 else rexBytes False 0 0 n (byteForce a) + 3
+                else rexBytes wide 0 0 n False + (if n == 0 then 5 else 6)
         XImul d s -> op0F d s
         XImulI d s imm ->
           rexBytes (isReg64 d) (regIndex d) 0 (regIndex s) False

@@ -357,6 +357,7 @@ program in a short selection.
 | `polymorphic_fanout` (opt-in) | One inferred binding uses a polymorphic helper twice at each of `n` sites. Each site shares the same callback and value. The entry uses the binding at `Int` and `Bool`. |
 | `polymorphic_tree_fold` (opt-in) | One inferred binding makes `n` calls to a polymorphic two-leaf wrapper around a recursive tree fold. |
 | `signed_constructor_cases` (opt-in) | A chain of `n` explicitly quantified functions checks constructor patterns and passes a selected field to its predecessor. |
+| `masked_int_chains` (opt-in) | Each of `n` workers multiplies a runtime input by a distinct constant, applies XOR, and keeps 60 to 62 low bits. Inputs straddle the tagged and signed 64-bit limits. |
 
 The generator records each case's runtime inputs and independently computed
 expected output in the plan. Both executables must produce the expected value
@@ -364,6 +365,13 @@ for every input.
 
 Use `--family polymorphic_fanout --size 8,32,128 --endpoint crate-bootstrap-v1`
 to measure the source-to-checked stage separately from LLVM emission and linking.
+
+Use `--family masked_int_chains --size 1,8,32` for the arithmetic shape from
+the bitstream symbol hash. The oracle computes each term modulo the retained
+width before signed summation. The default endpoint times LLVM compilation.
+To check native lowering, also compile the generated `Main.hs` with
+`emlf --no-prelude --emit-object --object main.o Main.hs`, link with the
+matching runtime, and check every recorded input against `expected_stdout`.
 
 ## Measurement contract
 

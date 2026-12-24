@@ -85,7 +85,11 @@ def exercise(emlf, runtime, work):
              (202, b'', b'Runtime: second-field\n'), (203, b'210\n', b''),
              (300, b'1\n', b''), (301, b'', b'Runtime: first-seq\n'),
              (302, b'', b'Runtime: second-seq\n'), (303, b'312\n', b''),
-             (304, b'', b'Runtime: unrelated-seq\n')]
+             (304, b'', b'Runtime: unrelated-seq\n'),
+             (400, b'', b'Runtime: first-step\n'), (401, b'', b'Runtime: second-step\n'),
+             (402, b'7\n', b''),
+             (500, b'', b'Runtime: cursor-first\n'), (501, b'', b'Runtime: cursor-second\n'),
+             (502, b'510\n', b'')]
     for n, stdout, error in cases:
         ref = subprocess.run([*driver, '--run', ordered, '--', str(n)], cwd=work,
                              capture_output=True, timeout=60)
@@ -103,11 +107,14 @@ def exercise(emlf, runtime, work):
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     if b'mlf.st.worker.' not in obj.read_bytes():
         raise ValueError('missing ST worker for nested bind')
+    if b'mlf.st.parts.' not in obj.read_bytes():
+        raise ValueError('missing ST product return for immediately matched sample')
     subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], check=True, cwd=work)
-    for n in (-2, -1, 0, 2, 511, 512, 513, 1000, 30000):
-        expected = b'168\n' if n == 1000 else (f'{n+44}\n'.encode() if n >= 0 else b'')
-        error = b'Runtime: array index out of bounds\n' if n < 0 else b''
-        if n < 10 or n == 1000:
+    # Both runners use the same (input, stdout, stderr) oracle.
+    state_cases = json.loads(state.with_suffix('.json').read_text(encoding='utf-8'))
+    for n, stdout, stderr in state_cases:
+        expected, error = stdout.encode(), stderr.encode()
+        if n not in (511, 512, 513, 30000):
             ref = subprocess.run([*driver, '--run', state, '--', str(n)], cwd=work,
                                  capture_output=True, timeout=60)
             if ref.returncode != int(bool(error)) or ref.stdout != expected or not ref.stderr.endswith(error):

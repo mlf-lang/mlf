@@ -456,32 +456,30 @@ verifyAnalysis cc policy fn = case fn of
 -- clobber avoidance (RAX:RDX for DivRem, RCX for ShiftVar/Bump).
 allocationKey :: CallingConv -> Int -> Allocation -> Crossings -> Int -> Bool -> Either String Int
 allocationKey cc savedAtCall (Allocation homes slots saved) (Crossings acrossCall acrossDiv acrossRcx) v fp =
-  let crossCall = IS.member v acrossCall
-      crossDiv = IS.member v acrossDiv
-      crossRcx = IS.member v acrossRcx
-      pres = preserved cc
-      valid n mask = n >= 0 && n < 16 && andInt (bit n) mask /= 0
+  let regBit n = if n >= 0 && n < 16 then bit n else 0
    in case lookupReg v homes of
         Nothing -> Left "missing register assignment"
         Just (Spill n) -> if n >= 0 && n < slots then Right (32 + n) else Left "spill slot outside frame"
         Just (GP n) ->
-          if fp || L.not (valid n (general cc))
-            then Left "invalid general register assignment"
-            else
-              if crossCall && L.not (valid n pres) && L.not (valid n savedAtCall)
-                then Left "call would destroy a live value"
+          let mask = regBit n
+              calleeSaved = andInt mask (preserved cc) /= 0
+           in if fp || andInt mask (general cc) == 0
+                then Left "invalid general register assignment"
                 else
-                  if valid n pres && L.not (valid n saved)
-                    then Left "missing callee save"
+                  if L.not calleeSaved && andInt mask savedAtCall == 0 && IS.member v acrossCall
+                    then Left "call would destroy a live value"
                     else
-                      if crossDiv && (n == 0 || n == 2)
-                        then Left "div/rem would clobber RAX or RDX"
+                      if calleeSaved && andInt mask saved == 0
+                        then Left "missing callee save"
                         else
-                          if crossRcx && n == 1
-                            then Left "shift/bump would clobber RCX"
-                            else Right n
+                          if (n == 0 || n == 2) && IS.member v acrossDiv
+                            then Left "div/rem would clobber RAX or RDX"
+                            else
+                              if n == 1 && IS.member v acrossRcx
+                                then Left "shift/bump would clobber RCX"
+                                else Right n
         Just (FP n) ->
-          if fp && valid n (simd cc) && L.not crossCall
+          if fp && andInt (regBit n) (simd cc) /= 0 && L.not (IS.member v acrossCall)
             then Right (16 + n)
             else Left "invalid SIMD register assignment"
 
@@ -545,7 +543,7 @@ verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives (Rang
       if L.not (IM.null siteLives)
         then Left "unexpected call-site liveness for non-deferred function"
         else
-          if requiresEntryCallFrame normalFrame blocks && L.not (hasEntryCallFrame cc normalFrame)
+          if L.not (hasEntryCallFrame cc normalFrame) && requiresEntryCallFrame normalFrame blocks
             then Left "non-deferred call requires an entry call frame"
             else case normalSavedMask cc normalFrame of
               Left err -> Left err

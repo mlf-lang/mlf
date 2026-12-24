@@ -2370,8 +2370,8 @@ freshenCore seed ren expr =
                         (s3, alts') -> (s3, CCase scrut' mb' resRep alts')
 
 -- Known constructor selection on CoreAlt list.
-selectKnownCore :: CoreExpr -> Maybe XName -> [CoreAlt] -> Maybe CoreExpr
-selectKnownCore scrut mb alts =
+selectKnownCore :: CoreExpr -> Maybe XName -> RuntimeRep -> [CoreAlt] -> Maybe CoreExpr
+selectKnownCore scrut mb resRep alts =
   let bindOpt opt val body =
         case opt of Nothing -> body; Just n -> CLet n RepPtr val body
       wrapMb body = bindOpt mb scrut body
@@ -2392,6 +2392,36 @@ selectKnownCore scrut mb alts =
           case applications scrut of
             (CCon c, args) -> matchCtor c args alts
             _ -> Nothing
+        CLet _ _ _ _ -> case (mb, alts) of
+          (Nothing, [CoreAlt pat@(XConstructorPattern _ fields) body]) ->
+            -- Inlining a strict constructor yields let x = rhs in seq x ...
+            -- ending in C x y. Keep every let and force, including discarded
+            -- fields. Only the constructor itself disappears. Moving the arm
+            -- under these lets must not capture its free names or field aliases.
+            let sameVar a b = case (a, b) of
+                  (CVar x, CVar y) -> eqXName x y
+                  _ -> False
+                walk seen forced remaining value = case remaining of
+                  [] -> case applications value of
+                    (CCon c, args) ->
+                      if L.eqList sameVar (L.reverse forced) args
+                        && L.not (L.any (\n -> IS.member (X.nameId n) seen) (X.patternNames pat))
+                        && L.not (mentionsFree True seen body)
+                        then matchCtor c args alts
+                        else Nothing
+                    _ -> Nothing
+                  _ : rest -> case value of
+                    CLet n rep rhs next -> case isSeqCore next of
+                      Just (CVar v, tail) ->
+                        if eqXName n v && L.not (IS.member (X.nameId n) seen)
+                          then do
+                            inner <- walk (IS.insert (X.nameId n) seen) (CVar v : forced) rest tail
+                            Just (CLet n rep rhs (mkSeqCore resRep (CVar v) inner))
+                          else Nothing
+                      _ -> Nothing
+                    _ -> Nothing
+             in walk IS.empty [] fields scrut
+          _ -> Nothing
         _ -> Nothing
 
 -- Count jump occurrences to a specific join id inside a CoreExpr.
@@ -2984,7 +3014,7 @@ simplifyCoreWith strictReps kind seed expr =
                         -- Rule 1: Abortive jump absorbs enclosing case
                         CJump j args -> (L.advanceIdentity s2 1, CJump j args)
                         _ ->
-                          case selectKnownCore scrut' mb alts' of
+                          case selectKnownCore scrut' mb resRep alts' of
                             Just reduced -> recur kind (L.advanceIdentity s2 1) reduced
                             Nothing ->
                               if canCaseOfCase scrut' alts'

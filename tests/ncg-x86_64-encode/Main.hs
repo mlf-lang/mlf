@@ -10,6 +10,7 @@
 
 module Main where
 
+import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
@@ -181,6 +182,19 @@ cases =
         XCmpI r13 (0 - 129),
         XCmpI (E 7) 127,
         XTestI rax 7,
+        XTestI (E 0) 0,
+        XTestI rcx 1,
+        XTestI rsp 2,
+        XTestI (E 5) 4,
+        XTestI rsi 8,
+        XTestI (E 7) 16,
+        XTestI r8 64,
+        XTestI (E 15) 127,
+        XTestI rax 128,
+        XTestI rdi 255,
+        XTestI r13 2147483647,
+        XTestI rax (0 - 1),
+        XTestI (E 0) 0x80000000,
         XTestI r9 (0 - 2147483648),
         XTestI (E 12) 0xdeadbeef,
         XRet
@@ -393,6 +407,12 @@ cases =
     )
   ]
 
+threadBlocks :: [[X64Inst]] -> [X64Inst]
+threadBlocks blocks =
+  let append (Layout.Blocks hops rev) block =
+        Layout.finishBlock hops (L.foldlStrict (\xs i -> i : xs) rev block)
+   in Layout.threadJumps (L.foldlStrict append (Layout.Blocks IM.empty []) blocks)
+
 -- Verify Layout.fallthrough and Layout.threadJumps transformations.
 checkLayout :: Bool
 checkLayout =
@@ -424,22 +444,84 @@ checkLayout =
           ] -> True
         _ -> False
       -- Test jump threading on an empty forwarding block (label 10 -> label 20).
-      b0 = Layout.finishBlock (case Layout.Blocks (case F.position [XLabel 0, XRet] of Right p -> F.labelTable p; Left _ -> panic "impossible") [] of Layout.Blocks _ _ -> emptyMap) []
-      threaded =
-        let rev0 = [XJmp 10, XLabel 0]
-            Layout.Blocks h1 r1 = Layout.finishBlock emptyMap rev0
-            rev1 = XJmp 20 : XLabel 10 : r1
-            Layout.Blocks h2 r2 = Layout.finishBlock h1 rev1
-            rev2 = XRet : XLabel 20 : r2
-         in Layout.threadJumps (Layout.Blocks h2 rev2)
+      threaded = threadBlocks [[XLabel 0, XJmp 10], [XLabel 10, XJmp 20], [XLabel 20, XRet]]
       threadOK = case threaded of
         [XLabel 0, XJmp 20, XLabel 20, XRet] -> True
         _ -> False
-   in seq b0 (matches && threadOK)
-  where
-    emptyMap = case F.position [XNop] of
-      Right p -> F.labelTable p
-      Left _ -> panic "emptyMap"
+      wideLimit = case F.layout 2147483642 IM.empty [XJmp 1] of
+        Right (size, _) -> size == 2147483647 && isLeft (F.layout 2147483642 IM.empty [XJcc CE 1])
+        Left _ -> False
+   in matches && threadOK && wideLimit
+
+-- Two full-word loads at distinct offsets followed by the same copy and
+-- back edge. The slow comparison falls through to the original arms.
+checkFieldChoice :: Bool
+checkFieldChoice =
+  let choose c a b = [XLabel 0, XCmp rdi rdx, XJcc c a, XJmp b]
+      slow = [XLabel 3, XCmp rax rcx, XJcc CB 2, XJmp 1]
+      arm label base tmp off k = [XLabel label, XLoad 64 tmp base off, XMov base tmp, XJmp k]
+      left = arm 2 rsi rax 16 0
+      right = arm 1 rsi rax 24 0
+      hot = choose CB 2 1
+      result = Layout.fallthrough (threadBlocks [hot, slow, right, left])
+      selected = case result of
+        [ XLabel 0,
+          XCmp (R 7) (R 2),
+          XLea (R 0) (R 6) delta,
+          XCmov CB (R 6) (R 0),
+          XLoad 64 (R 0) (R 6) 24,
+          XMov (R 6) (R 0),
+          XJmp 0,
+          XLabel 3,
+          XCmp (R 0) (R 1),
+          XJcc CB 2,
+          XLabel 1,
+          XLoad 64 (R 0) (R 6) 24,
+          XMov (R 6) (R 0),
+          XJmp 0,
+          XLabel 2,
+          XLoad 64 (R 0) (R 6) 16,
+          XMov (R 6) (R 0),
+          XJmp 0
+          ] -> delta == (0 - 8)
+        _ -> False
+      reverseOrder = case threadBlocks [choose CGE 1 2, slow, arm 2 r12 r9 0 0, arm 1 r12 r9 2147483647 0] of
+        XLabel 0 : XCmp _ _ : XLea (R 9) (R 12) 2147483647 : XCmov CGE (R 12) (R 9) : XLoad 64 (R 9) (R 12) 0 : _ -> True
+        _ -> False
+      kept blocks = case threadBlocks blocks of
+        XLabel 0 : XCmp _ _ : XJcc CB 2 : XJmp 1 : _ -> True
+        _ -> False
+      unsafe base tmp = kept [hot, slow, arm 1 base tmp 24 0, arm 2 base tmp 16 0]
+      mismatch block = kept [hot, slow, right, block]
+      missing = threadBlocks [hot, slow, arm 1 rsi rax 24 9, arm 2 rsi rax 16 9]
+      forwarded = case threadBlocks [[XLabel 0, XJmp 4], [XLabel 4, XJmp 1], right] of
+        [XLabel 0, XJmp 1, XLabel 1, XLoad 64 _ _ 24, XMov _ _, XJmp 0] -> True
+        _ -> False
+   in selected
+        && reverseOrder
+        && forwarded
+        && isLeft (Layout.positionBranches missing)
+        && kept [hot, right, left]
+        && kept [hot, slow, arm 1 rsi rax (0 - 1) 0, arm 2 rsi rax 2147483647 0]
+        && unsafe rsp rax
+        && unsafe rsi rsp
+        && unsafe rsi rsi
+        && unsafe rsi (R 16)
+        && L.all
+          mismatch
+          [ arm 2 rsi rax 24 0,
+            arm 2 rsi rax 16 3,
+            arm 2 rsi rdx 16 0,
+            arm 2 rdi rax 16 0,
+            arm 2 rsi rax 2147483648 0,
+            arm 2 rsi rax (0 - 2147483648) 0,
+            [XLabel 2, XLoad 32 eax rsi 16, XMov rsi rax, XJmp 0],
+            [XLabel 2, XLoad 64 rax rsi 16, XMov (E 6) eax, XJmp 0],
+            [XLabel 2, XLoad 64 rdx rsi 16, XMov rsi rax, XJmp 0],
+            [XLabel 2, XLoad 64 rax rsi 16, XMov rsi rax, XStore 64 rax rdi 8, XJmp 0],
+            [XLabel 2, XPush rax, XLoad 64 rax rsi 16, XMov rsi rax, XJmp 0],
+            [XLabel 2, XLoad 64 rax rsi 16, XTest rax rax, XMov rsi rax, XJmp 0]
+          ]
 
 isLeft :: forall a b. Either a b -> Bool
 isLeft x = case x of
@@ -473,6 +555,9 @@ checkRejects =
       E.encode (XMovImm32 rax (0 - 2147483649)) 0,
       E.encode (XAddI rax 2147483648) 0,
       E.encode (XTestI rax 2147483648) 0,
+      E.encode (XTestI (R 16) 1) 0,
+      E.encode (XTestI (XMM 0) 7) 0,
+      E.encode (XTestI (VInt 0) 0) 0,
       E.encode (XShlI (E 0) 32) 0,
       E.encode (XShlI rax 64) 0,
       E.encode (XShrI rax (0 - 1)) 0,
@@ -493,7 +578,10 @@ checkRejects =
       E.encode (XMovqFromXmm (XMM 0) rax) 0,
       E.encode (XJmp 0) 2147483648,
       E.encode (XJmp 0) (0 - 2147483649),
-      E.encode (XJcc CE 0) 2147483648
+      E.encode (XJcc CE 0) 2147483648,
+      E.encodeShort (XJmp 0) (0 - 129),
+      E.encodeShort (XJcc CNE 0) 128,
+      E.encodeShort (XJmpSym "outside") 0
     ]
     && L.all
       isLeft
@@ -502,6 +590,18 @@ checkRejects =
         F.encodeFunction F.emptyCode [XJmp 99, XRet],
         F.encodeFunction F.emptyCode [XJmp 1, XLabel 1]
       ]
+    && rejected "duplicate label 1" [XLabel 1, XLabel 1, XRet]
+    && rejected "unbound machine label 99" [XJcc CE 99, XRet]
+    && rejected "branch beyond function" [XJmp 1, XLabel 1]
+    -- Complete wide layout before demanding targets, then report the
+    -- first invalid branch even if a later target is itself undefined.
+    && rejected "duplicate label 1" [XJmp (panic "premature target"), XLabel 1, XLabel 1, XRet]
+    && rejected "unbound machine label 99" [XJcc CE 99, XJmp (panic "later target"), XRet]
+    && rejected "branch beyond function" [XJmp 1, XJcc CE 99, XLabel 1]
+  where
+    rejected message insts = case Layout.positionBranches insts of
+      Left err -> eqString message err
+      Right _ -> False
 
 hexDigit :: Int -> String
 hexDigit d = stringSlice "0123456789abcdef" d 1
@@ -511,6 +611,39 @@ hexByte b = hexDigit (andInt (unsignedShiftRInt b 4) 15) ++ hexDigit (andInt b 1
 
 bytesToHex :: [Int] -> String
 bytesToHex bs = concatStringList (L.map hexByte bs)
+
+-- Independent signed-byte limits. Padding is made of single-byte NOPs.
+-- A backward branch with 127 NOPs needs a displacement of -132 (JMP)
+-- or -133 (Jcc) once it has fallen back to its near encoding.
+checkShortBranches :: Bool
+checkShortBranches =
+  let encode insts = case Layout.positionBranches insts of
+        Left err -> panic err
+        Right ready -> case F.encodePositioned F.emptyCode ready of
+          Left err -> panic err
+          Right output -> output
+      forward inst n width =
+        bytesToHex (L.take width (F.codeToBytes (encode (inst : L.append (L.replicate n XNop) [XLabel 1, XRet]))))
+      backward inst n =
+        bytesToHex (L.drop n (F.codeToBytes (encode (XLabel 1 : L.append (L.replicate n XNop) [inst]))))
+      -- The outer jump spans 128 bytes in the wide layout. Its final
+      -- displacement of 124 still uses rel32 after the inner Jcc shrinks.
+      nested = encode (XJmp 9 : XJcc CE (0 - 1) : XLabel (0 - 1) : L.append (L.replicate 122 XNop) [XLabel 9, XRet])
+      mixed = encode [XLabel 0, XJcc CNE 2, XCallSym "via", XJmp 0, XLabel 1, XLabel 2, XJmpSym "end"]
+      relocations = case mixed of
+        F.Code 14 _ (F.Fixup 10 tailName F.RelPC32 (F.Fixup 3 callName F.RelPC32 F.NoFixups)) -> eqString tailName "end" && eqString callName "via"
+        _ -> False
+   in eqString (forward (XJmp 1) 127 2) "eb7f"
+        && eqString (forward (XJmp 1) 128 5) "e980000000"
+        && eqString (forward (XJcc CNE 1) 127 2) "757f"
+        && eqString (forward (XJcc CNE 1) 128 6) "0f8580000000"
+        && eqString (backward (XJmp 1) 126) "eb80"
+        && eqString (backward (XJmp 1) 127) "e97cffffff"
+        && eqString (backward (XJcc CE 1) 126) "7480"
+        && eqString (backward (XJcc CE 1) 127) "0f847bffffff"
+        && eqString (bytesToHex (L.take 7 (F.codeToBytes nested))) "e97c0000007400"
+        && eqString (bytesToHex (F.codeToBytes mixed)) "7507e800000000ebf7e900000000"
+        && relocations
 
 relocName :: F.Relocation -> String
 relocName r = case r of
@@ -840,7 +973,7 @@ emitRealCoff =
 
 main :: IO ()
 main =
-  if L.not checkLayout
+  if L.not (checkLayout && checkFieldChoice && checkShortBranches)
     then panic "Layout self-check failed"
     else
       if L.not checkRejects

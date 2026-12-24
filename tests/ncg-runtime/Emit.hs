@@ -489,7 +489,25 @@ smallIntClients =
   let prim2Call dest p a b = R.requireCall (NP.primitiveCall dest p [a, b])
       prim1Call dest code x = LCall [(dest, LGc)] (LSymbol "mlf_prim1") [(LI64, LImm code), (LGc, x)]
       minSmallTag = (0 - 9223372036854775807) -- (-2^62 << 1) | 1
-   in [ LowFunction
+      masked name factor mask =
+        LowFunction
+          name
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ prim2Call 2 PMulInt (LReg 0) (LImm factor),
+                prim2Call 3 PXorInt (LReg 2) (LReg 1),
+                prim2Call 4 PAndInt (LReg 3) (LImm mask)
+              ]
+              (LRet [LReg 4])
+          ]
+   in [ masked "fixture_masked" 2199023256423 9223372036854775807,
+        masked "fixture_masked_sparse" (0 - 913) 2199023255559,
+        masked "fixture_masked_zero" minSmallTag 1,
+        LowFunction
           "fixture_small_cmp_lt"
           True
           [(0, LGc), (1, LGc)]

@@ -97,6 +97,36 @@ def edit(folder, mutate):
 
 
 class BindingShapeTests(unittest.TestCase):
+    def test_masked_int_chains_cover_tagged_and_full_width_inputs(self):
+        family = 'masked_int_chains'
+        with tempfile.TemporaryDirectory() as directory:
+            cases = generate.generate(Path(directory)/'cases', sizes=[1, 8], families=[family])
+            for case in cases:
+                source = Path(case['source']).read_text()
+                constants = re.findall(r'andInt \(xorInt \(mulInt h (\d+)\) w\) (\d+)', source)
+                self.assertEqual(len(constants), case['size'])
+                self.assertEqual(constants[0], ('1099511628211', '4611686018427387903'))
+                self.assertEqual(case['inputs'], [-2**63, -2**62-1, -2**62, -1, 0, 1, 2**62-1, 2**62, 2**63-1])
+                for x, stdout in zip(case['inputs'], case['expected_stdout'], strict=True):
+                    total = sum(((x * int(k)) ^ (x + i + 1)) & int(mask)
+                                for i, (k, mask) in enumerate(constants))
+                    self.assertEqual(stdout, f'{(total + 2**63) % 2**64 - 2**63}\n')
+
+    def test_call_live_workers_keep_operands_and_cover_both_arms(self):
+        family = 'call_live_workers'
+        for n in (0, 1, 8):
+            source = generate.program(family, n)
+            self.assertEqual(source.count('remInt (walk k a) 13'), n)
+            self.assertEqual(source.count('shiftLInt b (andInt k 3)'), n)
+            for x in range(-34, 35):
+                k = x - int(x / 17) * 17
+                a, b, *others = range(k + 1, k + 9)
+                for _ in range(k):
+                    a += 3
+                total = sum(a - i if k < 0 else a % 13 + (b << (k & 3)) + sum(others) + i
+                            for i in range(n))
+                self.assertEqual(generate.expected(family, n, x), total)
+
     def test_constructor_alias_spine_uses_every_declaration(self):
         family = 'constructor_alias_spine'
         for n in (0, 7, 32, 128):
@@ -1163,6 +1193,43 @@ class ScheduleTests(unittest.TestCase):
                     expected.append(f'{total}\n')
                 self.assertEqual(case['expected_stdout'], expected)
 
+    def test_conditional_loads_follow_distinct_children_at_every_level(self):
+        family = 'conditional_field_loads'
+        with tempfile.TemporaryDirectory() as directory:
+            for case in generate.generate(Path(directory)/'trees', [1, 4, 65], [family]):
+                n = case['size']
+                source = Path(case['source']).read_text()
+                self.assertEqual(source.count('Fork _ pivot left right ->'), n)
+                self.assertEqual(source.count('unsignedLtInt key pivot'), n)
+                self.assertIn(31, case['inputs'])
+                self.assertIn(32, case['inputs'])
+                for x, result in zip(case['inputs'], case['expected_stdout']):
+                    total = 0
+                    for i in range(n):
+                        key = (x + i*17) & 63
+                        lo, hi = 0, 64
+                        while hi - lo > 1:
+                            mid = (lo + hi)//2
+                            if key < mid:
+                                hi = mid
+                            else:
+                                lo = mid
+                        total += 3*lo + 1
+                    self.assertEqual(result, f'{total}\n')
+
+    def test_tagged_lookups_cover_empty_leaf_and_fork(self):
+        family = 'tagged_lookup_workers'
+        table = {2: 17, 5: 41, 8: 73}
+        with tempfile.TemporaryDirectory() as directory:
+            for case in generate.generate(Path(directory)/'cases', [1, 8, 32], [family]):
+                n = case['size']
+                source = Path(case['source']).read_text()
+                for arm in ('Empty ->', 'Leaf key value ->', 'Fork key l r ->'):
+                    self.assertEqual(source.count(arm), n)
+                self.assertIn(-n, case['inputs'])
+                for x, actual in zip(case['inputs'], case['expected_stdout']):
+                    self.assertEqual(actual, f'{sum(table.get(x + i, 0) for i in range(n))}\n')
+
     def test_recursive_lookup_workers_visit_every_binding_and_report_lookup_hits(self):
         family = 'recursive_lookup_workers'
         table = {2: 17, 5: 41, 8: 73}
@@ -1548,6 +1615,16 @@ class ScheduleTests(unittest.TestCase):
         starts = [runner.lanes_for(index, 3)[0] for index in range(6)]
         self.assertEqual(starts.count('ghc'), starts.count('mlf'))
 
+    def test_joined_integer_tests(self):
+        family = 'joined_integer_tests'
+        for n in [1, 2, 7, 16]:
+            self.assertEqual(generate.program(family, n).count('if ltInt '), n)
+            for x in [-2**63, -1, 0, 5, 2**63-1]:
+                value = x % 65536
+                for i in range(1, n+1):
+                    value = -value if value < 0 else -value-i
+                self.assertEqual(generate.expected(family, n, x), value)
+
     def test_default_matrix_shape(self):
         matrix, families, sizes, baseline = bench.resolve('default', None, None)
         self.assertEqual(set(bench.registry()['matrices']), {'default'})
@@ -1596,6 +1673,15 @@ class ScheduleTests(unittest.TestCase):
         endpoint=bench.measured_endpoint('crate-plan-v1')
         self.assertIn('build --emit llvm --steps', endpoint['driver'])
         self.assertEqual(worker.mlf_stage_names('crate-plan-v1'), ['source-to-llvm','llvm-to-executable'])
+
+    def test_guarded_boxed_results(self):
+        family = 'guarded_boxed_results'
+        for n in [1, 7, 16]:
+            source = generate.program(family, n)
+            self.assertEqual(source.count(' :: Int -> Part;'), n)
+            for x in [-3, 0, n//2, n-1, n, 2**63-1]:
+                total = sum(x-i if x < i else x+i for i in range(n))
+                self.assertEqual(generate.expected(family, n, x), (total + 2**63) % 2**64 - 2**63)
 
     def test_three_stage_curried_shape_has_separate_inputs_and_oracle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1747,7 +1833,8 @@ class ScheduleTests(unittest.TestCase):
 
 
 class LanguageFeatureShapeTests(unittest.TestCase):
-    families = ('wide_case', 'class_instances', 'dependency_diamonds', 'state_updates')
+    families = ('wide_case', 'class_instances', 'dependency_diamonds', 'state_updates',
+                'strict_product_steps')
 
     def test_explicit_generation_preserves_source_and_oracle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1771,6 +1858,16 @@ class LanguageFeatureShapeTests(unittest.TestCase):
             return x + 2 * arm + 1
         if family == 'class_instances':
             return sum((i + 1) * (x + i) for i in range(size))
+        if family == 'strict_product_steps':
+            # Simulate the walk independently of the closed-form oracle.
+            total = 0
+            for stride in range(1, size + 1):
+                slot = count = 0
+                while count < x:
+                    slot = (slot + stride) % 16
+                    count += 1
+                total += 31 * slot + count
+            return total
         result = x
         for i in range(size):
             if family == 'state_updates':
@@ -1788,6 +1885,43 @@ class LanguageFeatureShapeTests(unittest.TestCase):
                     with self.subTest(family=family, size=size, x=x):
                         self.assertEqual(generate.expected(family, size, x),
                                          self.reference(family, size, x))
+
+    def test_state_product_returns_retry_probe_before_unpacking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case, = generate.generate(Path(directory) / 'returns', sizes=[4], families=['state_product_returns'])
+            source = Path(case['source']).read_text()
+        self.assertEqual(case['inputs'], [-1, 0, 1, 15, 16, 17, 513])
+        self.assertIn('data Step = Step !Int !Int', source)
+        for i in range(4):
+            self.assertIn(f'fetch{i} table (addInt probe 1) slot count', source)
+            self.assertIn(f'stBind (fetch{i} table slot slot count)', source)
+            self.assertIn(f'Step next ticks -> walk{i} table limit next ticks', source)
+        table = [-1] + [1]*15
+        for x, output in zip(case['inputs'], case['expected_stdout']):
+            total = 0
+            for stride in (1, 2, 3, 4):
+                slot = count = 0
+                while count < x:
+                    probe = slot
+                    while table[probe] < 0:
+                        probe += 1
+                    count += table[probe]
+                    slot = (slot + stride) % len(table)
+                total += 17*count + slot
+            self.assertEqual(output, f'{total}\n')
+
+    def test_strict_product_steps_force_both_fields_before_the_tail_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case, = generate.generate(Path(directory) / 'walk', sizes=[4], families=['strict_product_steps'])
+            source = Path(case['source']).read_text()
+        self.assertEqual(case['inputs'], [-1, 0, 1, 15, 16, 17, 257])
+        self.assertIn('data Step = Step !Int !Int', source)
+        self.assertEqual(source.count('stBind (readSTArray table slot)'), 4)
+        for i in range(4):
+            body = source.partition(f'walk{i} table limit slot count = ')[2].partition(';')[0]
+            self.assertIn(f'case Step (andInt (addInt slot {i + 1}) 15) (addInt count 1) of', body)
+            self.assertIn(f'Step nextSlot nextCount -> walk{i} table limit nextSlot nextCount', body)
+            self.assertIn(f'walk{i} table x 0 0', source)
 
     def test_every_diamond_forks_and_rejoins_the_previous_stage(self):
         size = 5
@@ -1808,6 +1942,24 @@ class LanguageFeatureShapeTests(unittest.TestCase):
             stage = predecessor
         self.assertNotIn(stage, visited)
         self.assertEqual(calls(stage), [])
+
+    def test_strict_product_arguments_rebuild_the_cursor_at_each_tail_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case, = generate.generate(Path(directory) / 'cursor', sizes=[4], families=['strict_product_arguments'])
+            source = Path(case['source']).read_text()
+        self.assertEqual(case['inputs'], [-1, 0, 1, 15, 16, 17, 257])
+        self.assertIn('data Cursor = Cursor !Int !Int', source)
+        for i in range(4):
+            self.assertIn(f'walk{i} limit (Cursor (andInt (addInt slot {i + 1}) 15) (addInt count 1))', source)
+        for x, output in zip(case['inputs'], case['expected_stdout']):
+            total = 0
+            for stride in (1, 2, 3, 4):
+                slot = count = 0
+                while count < x:
+                    slot = (slot + stride) % 16
+                    count += 1
+                total += 31*slot + count
+            self.assertEqual(output, f'{total}\n')
 
     def test_wide_case_constructs_and_matches_each_tag(self):
         for size in (1, 5, 8):

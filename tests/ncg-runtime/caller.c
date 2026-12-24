@@ -62,6 +62,7 @@ extern V *fixture_unary_fold_113_neg1(void), *fixture_unary_fold_115_neg1(void),
 extern V *fixture_lsr_imm1(V *), *fixture_lsr_imm2(V *);
 extern V *fixture_str_code_reg(V *, V *), *fixture_str_code_imm0(V *), *fixture_str_code_imm2(V *);
 extern V *fixture_small_cmp_lt(V *, V *), *fixture_small_cmp_gt(V *, V *);
+extern V *fixture_masked(V *, V *), *fixture_masked_sparse(V *, V *), *fixture_masked_zero(V *, V *);
 extern V *fixture_small_code_ops(V *, V *);
 extern V *fixture_small_lsr_k0(V *, V *), *fixture_small_lsr_k1(V *, V *);
 extern V *fixture_small_lsr_k2(V *, V *), *fixture_small_lsr_k63(V *, V *);
@@ -797,6 +798,28 @@ static void integers(void) {
         1, 2, 31, 32, 61, 62, 63, 64, 65, 3037000500, bound-2, bound-1, bound, INT64_MAX
     };
     const size_t count = sizeof values / sizeof values[0];
+    /* Use unsigned arithmetic to check wrapped products independently.
+     * Both tagged and boxed arguments must produce the same tagged result. */
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = 0; j < count; j++) {
+            V *x = mlf_box_int64(values[i]), *w = mlf_box_int64(values[j]);
+            uint64_t a = (uint64_t)values[i], b = (uint64_t)values[j];
+            uint64_t full = ((a * UINT64_C(1099511628211)) ^ b) & UINT64_C(0x3fffffffffffffff);
+            uint64_t sparse = ((a * (uint64_t)-457) ^ b) & UINT64_C(0x10000000003);
+            assert(fixture_masked(x, w) == small((int64_t)full));
+            assert(fixture_masked_sparse(x, w) == small((int64_t)sparse));
+            assert(fixture_masked_zero(x, w) == small(0));
+        }
+    }
+    force_order = 0;
+    V *first = thunk(left_int, NULL), *second = thunk(right_int, NULL);
+    uint64_t mixed = ((9 * UINT64_C(1099511628211)) ^ (uint64_t)-7) & UINT64_C(0x3fffffffffffffff);
+    assert(fixture_masked(first, second) == small((int64_t)mixed));
+    assert(force_order == 12);
+    /* Even an identically zero result must demand both inputs in order. */
+    force_order = 0;
+    assert(fixture_masked_zero(thunk(left_int, NULL), thunk(right_int, NULL)) == small(0));
+    assert(force_order == 12);
     for (size_t k = 0; k < sizeof integer_ops / sizeof integer_ops[0]; k++) {
         int op = integer_ops[k].code;
         int shift = op >= 110 && op <= 112;
@@ -1091,6 +1114,13 @@ static void invalid(const char *name, int direct) {
     } else if (!strcmp(name, "small-eq-same-bool")) {
         V *b = mlf_boolean(1);
         if (direct) fixture_small_eq_same_unknown(b); else mlf_eq_int(b, b);
+    } else if (!strcmp(name, "masked-left-error")) {
+        /* The type error on the left must precede any force of this thunk. */
+        V *x = mlf_boolean(0), *w = thunk(busy_again, NULL);
+        if (direct) fixture_masked(x, w); else mlf_prim2(14, x, small(INT64_C(1099511628211)));
+    } else if (!strcmp(name, "masked-right-error")) {
+        V *x = small(1), *w = mlf_boolean(0);
+        if (direct) fixture_masked(x, w); else mlf_prim2(109, small(INT64_C(1099511628211)), w);
     } else if (!strcmp(name, "unary-char-neg")) {
         if (direct) fixture_unary_98(small(-1)); else mlf_prim1(98, small(-1));
     } else if (!strcmp(name, "unary-char-high")) {
