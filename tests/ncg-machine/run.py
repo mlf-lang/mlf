@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -49,31 +50,73 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
         timeout=120,
     )
     is_windows = sys_name == "Windows"
-    probe_exe = probe_dir / ("probe.exe" if is_windows else "probe")
     extra_libs = (
         ["-lm"]
         if sys_name == "Linux"
         else (["-lm", "-lshell32", "-Wl,--stack,2097152"] if is_windows else [])
     )
-    subprocess.run(
-        [clang, "-O2", probe_obj, rt_obj, *libs, *extra_libs, "-o", probe_exe],
+
+    def link_and_run(obj, name):
+        exe = probe_dir / (name + ".exe" if is_windows else name)
+        subprocess.run(
+            [clang, "-O2", "-Wno-override-module", obj, rt_obj, *libs, *extra_libs, "-o", exe],
+            check=True,
+            timeout=120,
+        )
+        n = 35000
+        cmd = [exe, str(n)]
+        if not is_windows:
+            cmd = ["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" "$2"', "verify-stack-probe", *cmd]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+        if res.stdout != f"{n + 19}\n" or res.stderr:
+            raise SystemExit(f"VerifyStackProbe {name}: stdout={res.stdout!r}, stderr={res.stderr!r}")
+
+    link_and_run(probe_obj, "probe")
+
+    # Check both depthAt loops (the original lazy wrappers and the rewritten
+    # verifier). LLVM closures use @mlf.code.*, native callbacks use mlf.callback.*.
+    llvm_cmd = [args.emlf.resolve(), "--no-prelude"]
+    for p in probe_paths:
+        llvm_cmd.extend(["-i", p])
+    llvm_cmd.extend(["--emit-llvm", probe_src])
+    ll_res = subprocess.run(
+        llvm_cmd,
+        cwd=probe_dir,
+        env=dict(os.environ, PATH=str(out / "no-tools")),
+        capture_output=True,
+        text=True,
         check=True,
         timeout=120,
     )
-    n = 35000
-    if is_windows:
-        res = subprocess.run([probe_exe, str(n)], capture_output=True, text=True, check=True, timeout=60)
-    else:
-        res = subprocess.run(
-            ["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" "$2"', "verify-stack-probe", probe_exe, str(n)],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=60,
-        )
-    expected = f"{n + 17}\n"
-    if res.stdout != expected or res.stderr:
-        raise SystemExit(f"VerifyStackProbe mismatch: stdout={res.stdout!r}, stderr={res.stderr!r}")
+    llvm_path = probe_dir / "probe.ll"
+    llvm_path.write_text(ll_res.stdout, encoding="utf-8")
+    check_loop_ir(ll_res.stdout)
+    link_and_run(llvm_path, "probe-llvm")
+
+
+def check_loop_ir(ir):
+    workers = []
+    callbacks = []
+    for sym, params, body in re.findall(
+        r"define private ptr (@mlf\.(?:worker|code)\.\d+)\(([^)]*)\)[^{]*\{(.*?)\n\}", ir, re.S
+    ):
+        if sym.startswith("@mlf.code."):
+            callbacks.append((sym, body))
+        elif params.count("ptr ") == 20:
+            workers.append((sym, body))
+    if len(workers) < 2 or not callbacks:
+        raise SystemExit(f"VerifyStackProbe LLVM IR: found {len(workers)} loop workers, {len(callbacks)} callbacks")
+    for sym, body in workers:
+        target = re.escape(sym) + r"\("
+        musttail = len(re.findall(r"musttail call ptr " + target, body))
+        nontail = len(re.findall(r"(?<!musttail )call ptr " + target, body))
+        deferred = body.count("@mlf.force.deferred(")
+        callers = [name for name, code in callbacks if re.search(target, code)]
+        if musttail < 20 or nontail or deferred or callers:
+            raise SystemExit(
+                f"VerifyStackProbe LLVM IR regression for {sym}: musttail={musttail}, nontail={nontail}, "
+                f"force_deferred={deferred}, cb_callers={callers!r}"
+            )
 
 
 def run(args, out):
