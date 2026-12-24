@@ -119,6 +119,7 @@
     "polymorphic_tree_fold": {"label": "Inferred polymorphic tree folds", "default": false, "work": "one inferred binding with n calls to a polymorphic recursive tree fold through a two-leaf wrapper"},
     "deferred_constructor_spine": {"label": "Deferred constructor spine", "default": false, "work": "n nested constructor demands on a chain built lazily from runtime input, including a one-node-short branch"},
     "recursive_choice_chain": {"label": "Local choices in an inferred recursive worker", "default": false, "work": "an unsigned recursive worker clips a runtime index and selects between two parameters through n sequential lets before arithmetic fixes their common type"},
+    "word_rotation_pipeline": {"label": "Sixteen-bit word rotations", "default": false, "work": "n rotations use both halves of each previous word to generate a straight-line sequence of shifts and masks"},
     "joined_integer_tests": {"label": "Sequential integer branches and joins", "default": false, "work": "each of n integer tests chooses a signed result that flows into both arms of the next test"},
     "quotient_let_chain": {"label": "Ordered quotient let demands", "default": false, "work": "n sequential lets each divide the preceding value by itself, ending in a runtime sum"},
     "wide_equation_rows": {"label": "Wide equation rows", "default": false, "work": "two n-argument pattern rows discriminate on the final boolean and return opposite ends"},

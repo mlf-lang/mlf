@@ -1449,6 +1449,14 @@ work tree = case tree of {{
         declarations = ('choose x left right = if ltInt x 0 then choose 0 left right else ' +
                         chain + f'addInt {previous} x;\n')
         expression = 'choose x (addInt x 1) (subInt x 1)'
+    elif family == 'word_rotation_pipeline':
+        declarations = ''
+        bindings = ['r0 = andInt x 65535']
+        for i in range(1, n+1):
+            prev = f'r{i-1}'
+            bindings.append(f'r{i} = orInt (andInt (shiftLInt {prev} 5) 65535) '
+                            f'(unsignedShiftRInt {prev} 11)')
+        expression = 'let { ' + ';\n  '.join(bindings) + f' }} in r{n}'
     elif family == 'joined_integer_tests':
         declarations = ''
         bindings = ['v0 = andInt x 65535']
@@ -2351,6 +2359,11 @@ def expected(family, n, x):
         index = max(0, x)
         total = x + index + (1 if min(n, index) % 2 == 0 else -1)
         return (total + 2**63) % 2**64 - 2**63
+    if family == 'word_rotation_pipeline':
+        # Rotation multiplies by two modulo 2^16 - 1 for each bit moved.
+        # Preserve the all-ones word, the second representation of zero.
+        word = x % 65536
+        return word if word == 65535 else word * pow(2, 5*n, 65535) % 65535
     if family == 'joined_integer_tests':
         # Odd steps add the next odd number to the magnitude. Even steps
         # restore its sign, so each pair adds one more term of a square.
