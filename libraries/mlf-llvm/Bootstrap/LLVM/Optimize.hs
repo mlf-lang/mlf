@@ -661,6 +661,262 @@ composeOrigins (IntMap outerTree) innerMap =
           )
    in walk IM.empty outerTree
 
+-- Declaration-level tail-wrapper inline budget and monotonic blocked binder IDs.
+-- A zero budget disables tail-wrapper inlining while still enforcing blockedIds.
+-- Carry the current declaration round's existing constructor facts. A wrapper
+-- capturing such a binding would block ordinary projection at all other uses.
+data TailState = TailState !Int !IntSet !(IntMap ConstructorFact)
+
+emptyTailState :: TailState
+emptyTailState = TailState 0 IS.empty IM.empty
+
+tailBudget :: TailState -> Int
+tailBudget (TailState budget _ _) = budget
+
+tailBlocked :: TailState -> IntSet
+tailBlocked (TailState _ blocked _) = blocked
+
+withTailBlocked :: IntSet -> TailState -> TailState
+withTailBlocked blocked (TailState budget _ facts) = seq blocked (TailState budget blocked facts)
+
+withTailBudget :: Int -> TailState -> TailState
+withTailBudget budget (TailState _ blocked facts) = TailState budget blocked facts
+
+-- True if any free variable or bound identity inside expr is in blocked.
+mentionsBlockedCore :: IntSet -> CoreExpr -> Bool
+mentionsBlockedCore blocked expression =
+  if IS.null blocked
+    then False
+    else
+      let hasName n = IS.member (nameId n) blocked
+          hasOpt opt = case opt of Nothing -> False; Just n -> hasName n
+          hasPat pat = L.any hasName (X.patternNames pat)
+          go expr = case expr of
+            CVar n -> hasName n
+            CLam n _ body -> hasName n || go body
+            CApp fn arg -> go fn || go arg
+            CLet n _ rhs body -> hasName n || go rhs || go body
+            CLetRec defs body ->
+              L.any (\(n, _, rhs) -> hasName n || go rhs) defs || go body
+            CJoin _ j ps rhs body ->
+              hasName j || L.any (\(_, p) -> hasName p) ps || go rhs || go body
+            CJoinRec _ defs body ->
+              L.any (\(j, ps, rhs) -> hasName j || L.any (\(_, p) -> hasName p) ps || go rhs) defs || go body
+            CJump j args -> hasName j || L.any go args
+            CCase scrut mb _ alts ->
+              go scrut || hasOpt mb || L.any (\(CoreAlt pat arm) -> hasPat pat || go arm) alts
+            _ -> False
+       in go expression
+
+-- Clone identical to copyIntAt, propagating membership in `blocked` across
+-- every alpha-renamed binder (CLam, CLet, CLetRec, CJoin, CJoinRec, CCase,
+-- and pattern binders). When `blocked` is empty, delegates directly to copyIntAt.
+copyIntBlockedAt :: IntSet -> IntMap CoreExpr -> CoreExpr -> Int -> (CoreExpr, Int, IntSet)
+copyIntBlockedAt blocked0 env expression seed0 =
+  if IS.null blocked0
+    then case copyIntAt env expression seed0 of
+      (res, end) -> (res, end, blocked0)
+    else
+      let recordBlocked s oldId blk =
+            if IS.member oldId blk
+              then let next = IS.insert s blk in seq next next
+              else blk
+          goList curEnv s blk rev items =
+            case items of
+              [] -> (L.reverse rev, s, blk)
+              item : rest ->
+                case go curEnv s blk item of
+                  (copied, s1, blk1) -> goList curEnv s1 blk1 (copied : rev) rest
+          allocJoinParams baseEnv s blk rev ps =
+            case ps of
+              [] -> (L.reverse rev, baseEnv, s, blk)
+              (rep, old) : rest ->
+                let renamed = XName s "native"
+                    s1 = L.advanceIdentity s 1
+                    blk1 = recordBlocked s (nameId old) blk
+                    nextEnv = IM.insert (nameId old) (CVar renamed) baseEnv
+                 in seq s1 (seq blk1 (allocJoinParams nextEnv s1 blk1 ((rep, renamed) : rev) rest))
+          go curEnv s blk expr =
+            seq
+              s
+              ( seq
+                  blk
+                  ( case expr of
+                      CVar n -> case IM.lookup (nameId n) curEnv of
+                        Nothing -> (expr, s, blk)
+                        Just replacement -> (replacement, s, blk)
+                      CLam n rep b ->
+                        let renamed = XName s "native"
+                            s1 = L.advanceIdentity s 1
+                            blk1 = recordBlocked s (nameId n) blk
+                         in seq
+                              s1
+                              ( seq
+                                  blk1
+                                  ( case go (IM.insert (nameId n) (CVar renamed) curEnv) s1 blk1 b of
+                                      (body, s2, blk2) -> (CLam renamed rep body, s2, blk2)
+                                  )
+                              )
+                      CApp f a ->
+                        case go curEnv s blk f of
+                          (fn, s1, blk1) ->
+                            case go curEnv s1 blk1 a of
+                              (arg, s2, blk2) -> (CApp fn arg, s2, blk2)
+                      CLet n rep a b ->
+                        let renamed = XName s "native"
+                            s1 = L.advanceIdentity s 1
+                            blk1 = recordBlocked s (nameId n) blk
+                         in seq
+                              s1
+                              ( seq
+                                  blk1
+                                  ( case go curEnv s1 blk1 a of
+                                      (value, s2, blk2) ->
+                                        case go (IM.insert (nameId n) (CVar renamed) curEnv) s2 blk2 b of
+                                          (body, s3, blk3) -> (CLet renamed rep value body, s3, blk3)
+                                  )
+                              )
+                      CLetRec ds b ->
+                        let allocRec e sc bk rev xs =
+                              case xs of
+                                [] -> (L.reverse rev, e, sc, bk)
+                                (old, rep, rhs) : rest ->
+                                  let renamed = XName sc "native"
+                                      sc1 = L.advanceIdentity sc 1
+                                      bk1 = recordBlocked sc (nameId old) bk
+                                      nextEnv = IM.insert (nameId old) (CVar renamed) e
+                                   in seq sc1 (seq bk1 (allocRec nextEnv sc1 bk1 ((renamed, rep, rhs) : rev) rest))
+                            copyDefs local sc bk rev xs =
+                              case xs of
+                                [] -> (L.reverse rev, sc, bk)
+                                (renamed, rep, rhs) : rest ->
+                                  case go local sc bk rhs of
+                                    (rhs', sc1, bk1) -> copyDefs local sc1 bk1 ((renamed, rep, rhs') : rev) rest
+                         in case allocRec curEnv s blk [] ds of
+                              (allocated, local, s1, blk1) ->
+                                case copyDefs local s1 blk1 [] allocated of
+                                  (bindings, s2, blk2) ->
+                                    case go local s2 blk2 b of
+                                      (body, s3, blk3) -> (CLetRec bindings body, s3, blk3)
+                      CJoin kind j ps rhs body ->
+                        let j' = XName s "native"
+                            s1 = L.advanceIdentity s 1
+                            blk1 = recordBlocked s (nameId j) blk
+                         in seq
+                              s1
+                              ( seq
+                                  blk1
+                                  ( case allocJoinParams curEnv s1 blk1 [] ps of
+                                      (ps', rhsEnv, s2, blk2) ->
+                                        case go rhsEnv s2 blk2 rhs of
+                                          (rhs', s3, blk3) ->
+                                            case go (IM.insert (nameId j) (CVar j') curEnv) s3 blk3 body of
+                                              (body', s4, blk4) -> (CJoin kind j' ps' rhs' body', s4, blk4)
+                                  )
+                              )
+                      CJoinRec kind ds body ->
+                        let allocJoins e sc bk rev xs =
+                              case xs of
+                                [] -> (L.reverse rev, e, sc, bk)
+                                (old, ps, rhs) : rest ->
+                                  let renamed = XName sc "native"
+                                      sc1 = L.advanceIdentity sc 1
+                                      bk1 = recordBlocked sc (nameId old) bk
+                                      nextEnv = IM.insert (nameId old) (CVar renamed) e
+                                   in seq sc1 (seq bk1 (allocJoins nextEnv sc1 bk1 ((renamed, ps, rhs) : rev) rest))
+                            copyJDefs jEnv sc bk rev xs =
+                              case xs of
+                                [] -> (L.reverse rev, sc, bk)
+                                (j', ps, rhs) : rest ->
+                                  case allocJoinParams jEnv sc bk [] ps of
+                                    (ps', rhsEnv, sc1, bk1) ->
+                                      case go rhsEnv sc1 bk1 rhs of
+                                        (rhs', sc2, bk2) -> copyJDefs jEnv sc2 bk2 ((j', ps', rhs') : rev) rest
+                         in case allocJoins curEnv s blk [] ds of
+                              (allocated, joinEnv, s1, blk1) ->
+                                case copyJDefs joinEnv s1 blk1 [] allocated of
+                                  (defs', s2, blk2) ->
+                                    case go joinEnv s2 blk2 body of
+                                      (body', s3, blk3) -> (CJoinRec kind defs' body', s3, blk3)
+                      CJump j args ->
+                        let j' = case IM.lookup (nameId j) curEnv of
+                              Just (CVar renamed) -> renamed
+                              _ -> j
+                         in case goList curEnv s blk [] args of
+                              (args', s1, blk1) -> (CJump j' args', s1, blk1)
+                      CCase a mb rep branches ->
+                        let allocPatNames ren e sc bk xs =
+                              case xs of
+                                [] -> (ren, e, sc, bk)
+                                old : rest ->
+                                  let renamed = XName sc "native"
+                                      sc1 = L.advanceIdentity sc 1
+                                      bk1 = recordBlocked sc (nameId old) bk
+                                      nextRen = IM.insert (nameId old) renamed ren
+                                      nextEnv = IM.insert (nameId old) (CVar renamed) e
+                                   in seq sc1 (seq bk1 (allocPatNames nextRen nextEnv sc1 bk1 rest))
+                            copyAlts baseEnv sc bk rev alts =
+                              case alts of
+                                [] -> (L.reverse rev, sc, bk)
+                                CoreAlt pat body : rest ->
+                                  case allocPatNames IM.empty baseEnv sc bk (X.patternNames pat) of
+                                    (ren, local, sc1, bk1) ->
+                                      let patNext = case pat of
+                                            XDefaultPattern opt -> XDefaultPattern (renameMaybeInt ren opt)
+                                            XConstructorPattern c fields ->
+                                              XConstructorPattern c (L.map (renameMaybeInt ren) fields)
+                                       in case go local sc1 bk1 body of
+                                            (body', sc2, bk2) -> copyAlts baseEnv sc2 bk2 (CoreAlt patNext body' : rev) rest
+                         in case go curEnv s blk a of
+                              (subject, s1, blk1) ->
+                                case mb of
+                                  Nothing ->
+                                    case copyAlts curEnv s1 blk1 [] branches of
+                                      (alternatives, s2, blk2) -> (CCase subject Nothing rep alternatives, s2, blk2)
+                                  Just scrutName ->
+                                    let mb' = XName s1 "native"
+                                        s2 = L.advanceIdentity s1 1
+                                        blk2 = recordBlocked s1 (nameId scrutName) blk1
+                                        altEnv = IM.insert (nameId scrutName) (CVar mb') curEnv
+                                     in seq
+                                          s2
+                                          ( seq
+                                              blk2
+                                              ( case copyAlts altEnv s2 blk2 [] branches of
+                                                  (alternatives, s3, blk3) -> (CCase subject (Just mb') rep alternatives, s3, blk3)
+                                              )
+                                          )
+                      _ -> (expr, s, blk)
+                  )
+              )
+       in go env seed0 blocked0 expression
+
+copyIntBlocked :: IntSet -> IntMap CoreExpr -> CoreExpr -> Fresh (CoreExpr, IntSet)
+copyIntBlocked blocked env expression =
+  Fresh (\seed -> case copyIntBlockedAt blocked env expression seed of (res, end, blk) -> ((res, blk), end))
+
+copyIntBlockedMany :: IntSet -> CoreExpr -> Int -> Fresh ([UseTree], IntSet)
+copyIntBlockedMany blocked term count =
+  if IS.null blocked
+    then do
+      copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 count)
+      freshPure (L.map indexUses copies, blocked)
+    else
+      let go remCount blk revAcc =
+            seq
+              remCount
+              ( seq
+                  blk
+                  ( if remCount <= 0
+                      then freshPure (L.reverse revAcc, blk)
+                      else do
+                        (copied, blk1) <- copyIntBlocked blk IM.empty term
+                        let indexed = indexUses copied
+                         in seq indexed (go (remCount - 1) blk1 (indexed : revAcc))
+                  )
+              )
+       in go count blocked []
+
 renameMaybeInt :: IntMap XName -> Maybe XName -> Maybe XName
 renameMaybeInt renaming optional =
   case optional of
@@ -1448,6 +1704,30 @@ liftConstructorFieldsFor checked arities expression =
 data ConstructorFact
   = SmallConstructor String [CoreExpr]
   | CallableFields String [Maybe CoreExpr]
+  | FieldSelector
+
+-- A selector may return a field or apply it immediately. Blocking it at
+-- one dynamic call prevents specialization of independent static uses.
+-- These facts only rule out a wrapper expansion. They authorize no copy.
+returnsField :: [CoreAlt] -> Bool
+returnsField alts =
+  let selected (CoreAlt pat rhs) = case pat of
+        XConstructorPattern _ slots -> case L.fst (applications rhs) of
+          CVar result -> L.elem (L.eqMaybe eqName) (Just result) slots
+          _ -> False
+        _ -> False
+   in L.any selected alts
+
+selectorFact :: CoreExpr -> Bool
+selectorFact rhs =
+  let inspect term = case term of
+        CLam _ _ body -> inspect body
+        CApp fn _ -> inspect fn
+        CCase _ _ _ alts -> returnsField alts
+        _ -> False
+   in case rhs of
+        CLam _ _ body -> inspect body
+        _ -> False
 
 callableField :: CoreExpr -> Maybe CoreExpr
 callableField field = case field of
@@ -1481,8 +1761,23 @@ collectConstructorFactsInt ::
   IntMap ConstructorFact ->
   CoreExpr ->
   IntMap ConstructorFact
-collectConstructorFactsInt allowCallableFields arities known expression =
-  let go current term =
+collectConstructorFactsInt = collectConstructorFactsForTail False
+
+-- Add selector markers only during active tail-wrapper rounds. All other
+-- passes retain their original facts and empty-map projection fast path.
+collectConstructorFactsForTail ::
+  Bool ->
+  Bool ->
+  Map String (Maybe Int) ->
+  IntMap ConstructorFact ->
+  CoreExpr ->
+  IntMap ConstructorFact
+collectConstructorFactsForTail protect allowCallableFields arities known expression =
+  let record current name rhs =
+        if protect && selectorFact rhs
+          then IM.insert (nameId name) FieldSelector current
+          else constructorFactInt allowCallableFields arities current (name, rhs)
+      go current term =
         seq
           current
           ( case term of
@@ -1491,11 +1786,11 @@ collectConstructorFactsInt allowCallableFields arities known expression =
                 let afterFn = go current fn
                  in seq afterFn (go afterFn arg)
               CLet name _ rhs body ->
-                let after = constructorFactInt allowCallableFields arities current (name, rhs)
+                let after = record current name rhs
                     afterRhs = seq after (go after rhs)
                  in seq afterRhs (go afterRhs body)
               CLetRec ds body ->
-                let after = L.foldlStrict (\acc (name, _, rhs) -> constructorFactInt allowCallableFields arities acc (name, rhs)) current ds
+                let after = L.foldlStrict (\acc (name, _, rhs) -> record acc name rhs) current ds
                     afterDefs = seq after (L.foldlStrict (\acc (_, _, rhs) -> go acc rhs) after ds)
                  in seq afterDefs (go afterDefs body)
               CJoin _ _ _ rhs body ->
@@ -1570,42 +1865,55 @@ projectList visit values seed = case values of
   [] -> NoProjection
   a : rest -> projectPair (:) a (visit a seed) rest (projectList visit) seed
 
+-- Blocked identities are read-only during projection. A selection is
+-- rejected if any of its free or bound names is blocked. An accepted copy
+-- therefore cannot introduce a fresh blocked name. Share the sparse walk
+-- across both cases and allocate only along paths to actual projections.
+data ProjectionEnv = ProjectionEnv IntSet (IntMap ConstructorFact)
+
 -- Both ordinary recursive bindings and join definitions carry the
 -- expression in the third slot.
 projectBinding ::
   forall a b.
-  IntMap ConstructorFact -> (a, b, CoreExpr) -> Int -> Projection (a, b, CoreExpr)
+  ProjectionEnv ->
+  (a, b, CoreExpr) ->
+  Int ->
+  Projection (a, b, CoreExpr)
 projectBinding facts (name, info, value) seed = case projectChanges facts value seed of
   NoProjection -> NoProjection
   Projected result end -> Projected (name, info, result) end
 
-projectAlternative :: IntMap ConstructorFact -> CoreAlt -> Int -> Projection CoreAlt
+projectAlternative :: ProjectionEnv -> CoreAlt -> Int -> Projection CoreAlt
 projectAlternative facts (CoreAlt pat body) seed = case projectChanges facts body seed of
   NoProjection -> NoProjection
   Projected result end -> Projected (CoreAlt pat result) end
 
 -- Project after visiting the whole case. Rewriting the subject can expose
 -- a constructor variable, and even discarded arms can consume fresh names.
-projectCase :: IntMap ConstructorFact -> CoreExpr -> Projection CoreExpr -> Int -> Projection CoreExpr
-projectCase facts term changed seed =
-  let copied value = case copyIntAt IM.empty value seed of
-        (result, end) -> Projected result end
+projectCase :: ProjectionEnv -> CoreExpr -> Projection CoreExpr -> Int -> Projection CoreExpr
+projectCase (ProjectionEnv blocked facts) term changed seed =
+  let copied name value =
+        if IS.member (nameId name) blocked || mentionsBlockedCore blocked value
+          then changed
+          else case copyIntAt IM.empty value seed of
+            (result, end) -> Projected result end
    in case term of
         CCase (CVar name) mb _ branches -> case IR.isSeqCore term of
           Just _ -> changed
           Nothing -> case IM.lookup (nameId name) facts of
             Just (CallableFields c slots) -> case mb of
               Nothing -> case selectedField c slots branches of
-                Just (Just field) -> copied field
+                Just (Just field) -> copied name field
                 _ -> changed
               Just _ -> changed
             Just (SmallConstructor c args) -> case selectConstructorWithMb mb c args branches of
-              Just selected -> copied selected
+              Just selected -> copied name selected
               Nothing -> changed
+            Just FieldSelector -> changed
             Nothing -> changed
         _ -> changed
 
-projectChanges :: IntMap ConstructorFact -> CoreExpr -> Int -> Projection CoreExpr
+projectChanges :: ProjectionEnv -> CoreExpr -> Int -> Projection CoreExpr
 projectChanges facts term seed = case term of
   CLam n rep b -> case projectChanges facts b seed of
     NoProjection -> NoProjection
@@ -1625,11 +1933,21 @@ projectChanges facts term seed = case term of
           changed@(Projected result end) -> projectCase facts result changed end
   _ -> NoProjection
 
+projectWithEnv :: ProjectionEnv -> CoreExpr -> Fresh CoreExpr
+projectWithEnv env expression =
+  Fresh
+    ( \seed -> case projectChanges env expression seed of
+        NoProjection -> (expression, seed)
+        Projected result end -> (result, end)
+    )
+
 projectConstructorsInt :: IntMap ConstructorFact -> CoreExpr -> Fresh CoreExpr
-projectConstructorsInt facts expression =
-  Fresh (\seed -> case projectChanges facts expression seed of
-    NoProjection -> (expression, seed)
-    Projected result end -> (result, end))
+projectConstructorsInt facts = projectWithEnv (ProjectionEnv IS.empty facts)
+
+projectConstructorsWithBlocked :: IntSet -> IntMap ConstructorFact -> CoreExpr -> Fresh (CoreExpr, IntSet)
+projectConstructorsWithBlocked blocked facts expression = do
+  res <- projectWithEnv (ProjectionEnv blocked facts) expression
+  freshPure (res, blocked)
 
 projectConstructors :: Map XName ConstructorFact -> CoreExpr -> Fresh CoreExpr
 projectConstructors facts expression = projectConstructorsInt (nameMapToIntMap facts) expression
@@ -1775,12 +2093,14 @@ mergeCountIndex left right =
                     else IM.link k tip j tree
                 IntMapBin _ p l r ->
                   if Radix.left k p
-                    then if Radix.unsignedLess k (Radix.smallest p)
-                      then IM.link k tip p tree
-                      else leftChanged p (add tip k v l) r
-                    else if Radix.unsignedLess (Radix.greatest p) k
-                      then IM.link k tip p tree
-                      else rightChanged p l (add tip k v r)
+                    then
+                      if Radix.unsignedLess k (Radix.smallest p)
+                        then IM.link k tip p tree
+                        else leftChanged p (add tip k v l) r
+                    else
+                      if Radix.unsignedLess (Radix.greatest p) k
+                        then IM.link k tip p tree
+                        else rightChanged p l (add tip k v r)
               combine a b = case a of
                 IntMapNil -> IntMapNil
                 IntMapTip k v -> add a k v b
@@ -2164,6 +2484,114 @@ substituteUsedBindings body bindings =
       do
         result <- substituteUsed name (useTerm value) body
         substituteUsedBindings result rest
+
+substituteUsedWithBlocked :: IntSet -> XName -> CoreExpr -> UseTree -> Fresh (UseTree, IntSet)
+substituteUsedWithBlocked blocked0 name value tree0 =
+  if IS.null blocked0
+    then do
+      res <- substituteUsed name value tree0
+      freshPure (res, blocked0)
+    else
+      let go blk tree =
+            if L.not (usesName name tree)
+              then freshPure (tree, blk)
+              else case useChildren tree of
+                UseLeaf ->
+                  case useTerm tree of
+                    CVar actual ->
+                      if eqName name actual
+                        then do
+                          (copied, blk1) <- copyIntBlocked blk IM.empty value
+                          freshPure (indexUses copied, blk1)
+                        else freshPure (tree, blk)
+                    _ -> freshPure (tree, blk)
+                UseAbs bound rep body ->
+                  if eqName name bound
+                    then freshPure (tree, blk)
+                    else do
+                      (b, blk1) <- go blk body
+                      freshPure (useAbsRep bound rep b, blk1)
+                UseApp function argument -> do
+                  (a, blk1) <- go blk function
+                  (b, blk2) <- go blk1 argument
+                  freshPure (useApp a b, blk2)
+                UseLet bound rep rhs body -> do
+                  (r, blk1) <- go blk rhs
+                  (b, blk2) <- if eqName name bound then freshPure (body, blk1) else go blk1 body
+                  freshPure (useLetRep bound rep r b, blk2)
+                UseRec bindings body ->
+                  if L.any (\(n, _, _) -> eqName name n) bindings
+                    then freshPure (tree, blk)
+                    else
+                      let goRec bk rev xs = case xs of
+                            [] -> freshPure (L.reverse rev, bk)
+                            (n, rep, rhs) : rest -> do
+                              (r, bk1) <- go bk rhs
+                              goRec bk1 ((n, rep, r) : rev) rest
+                       in do
+                            (values, blk1) <- goRec blk [] bindings
+                            (b, blk2) <- go blk1 body
+                            freshPure (useRecRep values b, blk2)
+                UseCase subject mb rep alternatives -> do
+                  (s, blk1) <- go blk subject
+                  let mbShadows = case mb of Nothing -> False; Just n -> eqName name n
+                      goAlts bk rev xs = case xs of
+                        [] -> freshPure (L.reverse rev, bk)
+                        (pat, body) : rest ->
+                          if L.any (eqName name) (X.patternNames pat)
+                            then goAlts bk ((pat, body) : rev) rest
+                            else do
+                              (b, bk1) <- go bk body
+                              goAlts bk1 ((pat, b) : rev) rest
+                  (branches, blk2) <- if mbShadows then freshPure (alternatives, blk1) else goAlts blk1 [] alternatives
+                  freshPure (useCaseFull s mb rep branches, blk2)
+                UseJoin kind j params rhs body -> do
+                  (r, blk1) <-
+                    if L.any (\(_, p) -> eqName name p) params
+                      then freshPure (rhs, blk)
+                      else go blk rhs
+                  (b, blk2) <- if eqName name j then freshPure (body, blk1) else go blk1 body
+                  freshPure (useJoin kind j params r b, blk2)
+                UseJoinRec kind defs body ->
+                  if L.any (\(j, _, _) -> eqName name j) defs
+                    then freshPure (tree, blk)
+                    else
+                      let goDefs bk rev xs = case xs of
+                            [] -> freshPure (L.reverse rev, bk)
+                            (j, ps, rhs) : rest ->
+                              if L.any (\(_, p) -> eqName name p) ps
+                                then goDefs bk ((j, ps, rhs) : rev) rest
+                                else do
+                                  (r, bk1) <- go bk rhs
+                                  goDefs bk1 ((j, ps, r) : rev) rest
+                       in do
+                            (ds, blk1) <- goDefs blk [] defs
+                            (b, blk2) <- go blk1 body
+                            freshPure (useJoinRec kind ds b, blk2)
+                UseJump j args ->
+                  let goArgs bk rev xs = case xs of
+                        [] -> freshPure (L.reverse rev, bk)
+                        a : rest -> do
+                          (a', bk1) <- go bk a
+                          goArgs bk1 (a' : rev) rest
+                   in do
+                        (as, blk1) <- goArgs blk [] args
+                        freshPure (useJump j as, blk1)
+       in go blocked0 tree0
+
+substituteUsedBindingsWithBlocked :: IntSet -> UseTree -> [(XName, RuntimeRep, UseTree)] -> Fresh (UseTree, IntSet)
+substituteUsedBindingsWithBlocked blocked body bindings =
+  case bindings of
+    [] -> freshPure (body, blocked)
+    (name, _, value) : rest -> do
+      let blk1 =
+            if IS.member (nameId name) blocked
+              then case useTerm value of
+                CVar target -> IS.insert (nameId target) blocked
+                _ -> blocked
+              else blocked
+      (result, blk2) <- substituteUsedWithBlocked blk1 name (useTerm value) body
+      substituteUsedBindingsWithBlocked blk2 result rest
 
 -- Expose a single lazy action use to the IO kernel recognizer.  Ordinary
 -- lambda/recursive/call contexts remain sharing boundaries.  The one lambda
@@ -2766,35 +3194,88 @@ combineIntSummands left right = addIntSummands affineIntTerm (intSummand left) (
 -- frame accumulation + rebuildSpineFrames (O(1) C stack) and immediately
 -- contract any exposed lambda (or PAddInt summand) in one pass.
 applyCheckedApp :: UseTree -> UseTree -> UseTree
-applyCheckedApp function argument =
-  let peel revFrames fn =
+applyCheckedApp function argument = L.fst (applyCheckedAppWithBinder function argument)
+
+-- Report the actual beta binder, including lambdas exposed by floating a
+-- let or a recursive group. A shadowing frame may prevent the contraction.
+applyCheckedAppWithBinder :: UseTree -> UseTree -> (UseTree, Maybe XName)
+applyCheckedAppWithBinder function argument =
+  let finish revFrames result = (rebuildSpineFrames result revFrames, Nothing)
+      peel revFrames fn =
         seq
           revFrames
           ( case useChildren fn of
               UseLet name rep value body ->
                 if L.not (usesName name argument)
                   then peel (FrameLet name rep value : revFrames) body
-                  else rebuildSpineFrames (useApp fn argument) revFrames
+                  else finish revFrames (useApp fn argument)
               UseRec bindings body ->
                 if L.all (\(name, _, _) -> L.not (usesName name argument)) bindings
                   then peel (FrameRec bindings : revFrames) body
-                  else rebuildSpineFrames (useApp fn argument) revFrames
+                  else finish revFrames (useApp fn argument)
               UseAbs name rep body ->
-                rebuildSpineFrames (useLetRep name rep argument body) revFrames
+                (rebuildSpineFrames (useLetRep name rep argument body) revFrames, Just name)
               UseApp operator left ->
                 case useTerm operator of
                   CPrim PAddInt ->
                     case combineIntSummands (useTerm left) (useTerm argument) of
-                      Just reduced -> rebuildSpineFrames (indexUses reduced) revFrames
-                      Nothing -> rebuildSpineFrames (useApp fn argument) revFrames
+                      Just reduced -> finish revFrames (indexUses reduced)
+                      Nothing -> finish revFrames (useApp fn argument)
                   CPrim PSeq ->
                     if isStaticWhnfExpr (useTerm left)
-                      then rebuildSpineFrames argument revFrames
-                      else rebuildSpineFrames (useApp fn argument) revFrames
-                  _ -> rebuildSpineFrames (useApp fn argument) revFrames
-              _ -> rebuildSpineFrames (useApp fn argument) revFrames
+                      then finish revFrames argument
+                      else finish revFrames (useApp fn argument)
+                  _ -> finish revFrames (useApp fn argument)
+              _ -> finish revFrames (useApp fn argument)
           )
    in peel [] function
+
+-- A delayed beta redex may expose its argument only after eliminating a
+-- case or a let. Mark a lambda when its body spends budget. Captured
+-- variables alone cannot carry this marker through atom substitution.
+markChargedLambda :: XName -> TailState -> TailState
+markChargedLambda name st = withTailBlocked (IS.insert (nameId name) (tailBlocked st)) st
+
+blockedResultLambda :: IntSet -> UseTree -> Bool
+blockedResultLambda blocked value = case useChildren value of
+  UseAbs name _ _ -> IS.member (nameId name) blocked
+  UseLet _ _ _ body -> blockedResultLambda blocked body
+  UseRec _ body -> blockedResultLambda blocked body
+  _ -> False
+
+chargedArgument :: TailState -> TailState -> UseTree -> Bool
+chargedArgument before after argument =
+  tailBudget after
+    < tailBudget before
+    || (L.not (IS.null (tailBlocked after)) && blockedResultLambda (tailBlocked after) argument)
+
+-- A case arm can expose a charged lambda even after its enclosing beta
+-- redex has already become a let. Check the value again at the copy site.
+blockedBinding :: IntSet -> XName -> UseTree -> Bool
+blockedBinding blocked name value =
+  IS.member (nameId name) blocked
+    || case useChildren value of
+      UseAbs param _ _ -> IS.member (nameId param) blocked
+      _ -> False
+
+-- A beta contraction creates a let after the ordinary RHS traversal.
+-- Protect its actual binder just like a source let.
+rewriteChargedApplication :: TailState -> UseTree -> UseTree -> (UseTree, TailState)
+rewriteChargedApplication after function argument =
+  let contract = case applyCheckedAppWithBinder function argument of
+        (result, Nothing) -> (result, after)
+        (result, Just name) -> (result, withTailBlocked (IS.insert (nameId name) (tailBlocked after)) after)
+   in case useChildren function of
+        UseAbs _ _ _ -> contract
+        UseLet _ _ _ _ -> contract
+        UseRec _ _ -> contract
+        _ -> (rewriteApplicationFor True (useApp function argument) function argument, after)
+
+rewriteCheckedApplication :: TailState -> TailState -> UseTree -> UseTree -> (UseTree, TailState)
+rewriteCheckedApplication before after function argument =
+  if chargedArgument before after argument
+    then rewriteChargedApplication after function argument
+    else (rewriteApplicationFor True (useApp function argument) function argument, after)
 
 rewriteUsed :: UseTree -> Fresh UseTree
 rewriteUsed = rewriteUsedFor False
@@ -2827,6 +3308,42 @@ rewriteApplicationFor checked tree function argument =
           Just folded -> indexUses folded
           Nothing -> tree
         else tree
+
+-- Case selection consumes no fresh identities. The checked traversal
+-- protects potential binders as soon as the subject spends budget.
+rewriteCaseFor :: Bool -> UseTree -> UseTree -> Maybe XName -> [(XPattern, UseTree)] -> UseTree
+rewriteCaseFor checked tree subject mb branches =
+  case IR.isSeqCore (useTerm tree) of
+    Just _ ->
+      if checked && isStaticWhnfExpr (useTerm subject)
+        then case branches of [(_, body)] -> body; _ -> tree
+        else tree
+    Nothing ->
+      case selectKnownConstructorWithMb subject mb branches of
+        Just selected -> selected
+        Nothing -> tree
+
+-- An unresolved case may turn into lets on a later pass. Mark all names
+-- it could bind, before any alternative can spend a separate charge.
+markCaseBinders :: TailState -> Maybe XName -> [CoreAlt] -> TailState
+markCaseBinders st mb alternatives =
+  let base = case mb of
+        Nothing -> tailBlocked st
+        Just name -> IS.insert (nameId name) (tailBlocked st)
+      add ids (CoreAlt pat _) = blockCallNames (X.patternNames pat) ids
+   in withTailBlocked (L.foldlStrict add base alternatives) st
+
+-- Binding both the whole subject and any of its fields (or a default
+-- binder) would copy the expanded value immediately, before let guards.
+rewriteCaseWithBlocked :: IntSet -> Bool -> UseTree -> UseTree -> Maybe XName -> [(XPattern, UseTree)] -> UseTree
+rewriteCaseWithBlocked blocked checked tree subject mb branches =
+  let select = rewriteCaseFor checked tree subject mb branches
+   in case mb of
+        Nothing -> select
+        Just name ->
+          if IS.member (nameId name) blocked && L.any (\(pat, _) -> L.not (L.null (X.patternNames pat))) branches
+            then tree
+            else select
 
 rewriteUsedFor :: Bool -> UseTree -> Fresh UseTree
 rewriteUsedFor checked tree =
@@ -2863,16 +3380,155 @@ rewriteUsedFor checked tree =
                       keep = L.filter (\(name, _, _) -> IS.notMember (nameId name) names) bindings
                    in substituteUsedBindings (if L.null keep then body else useRecRep keep body) expandable
     UseCase subject mb _ branches ->
-      case IR.isSeqCore (useTerm tree) of
-        Just _ ->
-          if checked && isStaticWhnfExpr (useTerm subject)
-            then case branches of [(_, body)] -> freshPure body; _ -> freshPure tree
-            else freshPure tree
-        Nothing ->
-          case selectKnownConstructorWithMb subject mb branches of
-            Just selected -> freshPure selected
-            Nothing -> freshPure tree
+      freshPure (rewriteCaseFor checked tree subject mb branches)
     _ -> freshPure tree
+
+specializeCommonParametersWithBlocked :: IntSet -> UseTree -> [XName] -> Fresh (UseTree, IntSet)
+specializeCommonParametersWithBlocked blocked value arguments = case arguments of
+  [] -> freshPure (value, blocked)
+  argument : rest -> case useChildren value of
+    UseAbs parameter _ body -> do
+      let blk1 = if IS.member (nameId parameter) blocked then IS.insert (nameId argument) blocked else blocked
+      (replaced, blk2) <- substituteUsedWithBlocked blk1 parameter (CVar argument) body
+      specializeCommonParametersWithBlocked blk2 replaced rest
+    _ -> freshPure (value, blocked)
+
+specializeSatParametersWithBlocked :: IntSet -> UseTree -> [CoreExpr] -> Fresh (Maybe (UseTree, IntSet))
+specializeSatParametersWithBlocked blocked value arguments = case arguments of
+  [] -> freshPure (Just (value, blocked))
+  argument : rest -> case useChildren value of
+    UseAbs parameter _ body ->
+      if IS.member (nameId parameter) blocked && L.not (atom argument)
+        then freshPure Nothing
+        else do
+          let blk1 =
+                if IS.member (nameId parameter) blocked
+                  then case argument of CVar target -> IS.insert (nameId target) blocked; _ -> blocked
+                  else blocked
+          (replaced, blk2) <- substituteUsedWithBlocked blk1 parameter argument body
+          specializeSatParametersWithBlocked blk2 replaced rest
+    _ -> freshPure (Just (value, blocked))
+
+specializeSharedValueRepWithBlocked :: IntSet -> XName -> RuntimeRep -> UseTree -> UseTree -> Fresh (Maybe (UseTree, IntSet))
+specializeSharedValueRepWithBlocked blocked name rep value body =
+  if IS.null blocked
+    then do
+      shared <- specializeSharedValueRep name rep value body
+      freshPure (case shared of Nothing -> Nothing; Just res -> Just (res, blocked))
+    else
+      if blockedBinding blocked name value
+        then freshPure Nothing
+        else case lambdas (useTerm value) of
+          ([], _) -> freshPure Nothing
+          (parameters, inner) ->
+            if useCount name body < 1
+              then freshPure Nothing
+              else
+                if isSatRecursiveBody inner
+                  then case commonSatCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of
+                    CommonSatCalls arguments -> do
+                      specOpt <- specializeSatParametersWithBlocked blocked value arguments
+                      case specOpt of
+                        Nothing -> freshPure Nothing
+                        Just (specialized, blk1) -> do
+                          result <- contractSatCommonCalls name (L.length parameters) body
+                          freshPure (Just (useLetRep name rep specialized result, blk1))
+                    _ -> freshPure Nothing
+                  else case commonCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of
+                    CommonCalls arguments -> do
+                      result <- contractCommonCalls name body
+                      (specialized, blk1) <- specializeCommonParametersWithBlocked blocked value arguments
+                      freshPure (Just (useLetRep name rep specialized result, blk1))
+                    _ -> freshPure Nothing
+
+rewriteOrdinaryLetWithBlocked :: IntSet -> Bool -> UseTree -> XName -> RuntimeRep -> UseTree -> UseTree -> Fresh (UseTree, IntSet)
+rewriteOrdinaryLetWithBlocked blocked checked tree name rep value body =
+  let uses = useCount name body
+      term = useTerm value
+      blockedSelf = blockedBinding blocked name value
+   in if uses == 0
+        then freshPure (body, blocked)
+        else
+          if blockedSelf && L.not (atom term)
+            then freshPure (tree, blocked)
+            else
+              let blk0 =
+                    if blockedSelf
+                      then case term of CVar target -> IS.insert (nameId target) blocked; _ -> blocked
+                      else blocked
+               in if smallValue term
+                    then substituteUsedWithBlocked blk0 name term body
+                    else
+                      if uses
+                        == 1
+                        && (singleUseIOPath name False body || singleUseBranchPath name False body)
+                        then substituteUsedWithBlocked blk0 name term body
+                        else case useChildren value of
+                          UseAbs _ _ _ ->
+                            if uses == 1
+                              then substituteUsedWithBlocked blk0 name term body
+                              else freshPure (tree, blk0)
+                          UseLet inner innerRep a b ->
+                            if checked
+                              then freshPure (unwindCheckedLetRhs name rep body value, blk0)
+                              else freshPure (useLetRep inner innerRep a (useLetRep name rep b body), blk0)
+                          UseRec [(r, _, rhs)] result ->
+                            case useTerm result of
+                              CVar other ->
+                                if eqName r other
+                                  then do
+                                    let blk1 = if IS.member (nameId r) blk0 then IS.insert (nameId name) blk0 else blk0
+                                    (replaced, blk2) <- copyIntBlocked blk1 (IM.singleton (nameId r) (CVar name)) (useTerm rhs)
+                                    freshPure (useRecRep [(name, rep, indexUses replaced)] body, blk2)
+                                  else freshPure (tree, blk0)
+                              _ -> freshPure (tree, blk0)
+                          _ -> freshPure (tree, blk0)
+
+rewriteUsedForWithBlocked :: IntSet -> Bool -> UseTree -> Fresh (UseTree, IntSet)
+rewriteUsedForWithBlocked blocked checked tree =
+  if IS.null blocked
+    then do
+      res <- rewriteUsedFor checked tree
+      freshPure (res, blocked)
+    else case useChildren tree of
+      UseApp function argument -> freshPure (rewriteApplicationFor checked tree function argument, blocked)
+      UseLet name rep value body ->
+        if blockedBinding blocked name value && L.not (atom (useTerm value))
+          then freshPure (tree, blocked)
+          else do
+            shared <- specializeSharedValueRepWithBlocked blocked name rep value body
+            case shared of
+              Just result -> freshPure result
+              Nothing -> rewriteOrdinaryLetWithBlocked blocked checked tree name rep value body
+      UseRec bindings body ->
+        let group = L.foldlStrict (\acc (name, _, _) -> IS.insert (nameId name) acc) IS.empty bindings
+            counts = bindingCountIndex bindings body
+            freeOfGroup value = IM.allWithKey (\k _ -> IS.notMember k group) (countIndex value)
+            expandable =
+              L.filter
+                ( \(name, _, value) ->
+                    ( smallValue (useTerm value)
+                        && (atom (useTerm value) || L.not (blockedBinding blocked name value))
+                        && ( L.not checked
+                               || L.not (branchesToFreeValues value)
+                               || (case IM.lookup (nameId name) counts of Just (UseCount _ n) -> n < 2; Nothing -> True)
+                           )
+                        && freeOfGroup value
+                    )
+                )
+                bindings
+         in if L.null bindings
+              then freshPure (body, blocked)
+              else
+                if L.null expandable
+                  then freshPure (tree, blocked)
+                  else
+                    let names = L.foldlStrict (\acc (name, _, _) -> IS.insert (nameId name) acc) IS.empty expandable
+                        keep = L.filter (\(name, _, _) -> IS.notMember (nameId name) names) bindings
+                     in substituteUsedBindingsWithBlocked blocked (if L.null keep then body else useRecRep keep body) expandable
+      UseCase subject mb _ branches ->
+        freshPure (rewriteCaseWithBlocked blocked checked tree subject mb branches, blocked)
+      _ -> freshPure (tree, blocked)
 
 passUsed :: UseTree -> Fresh UseTree
 passUsed tree =
@@ -3965,12 +4621,18 @@ materializeAltsToTerm replacements entries =
           )
    in go replacements entries []
 
-data CheckedSpine = CheckedSpine UseTree [SpineFrame] (IntMap SpineReplacement) CheckedStats Bool
+data CheckedSpine = CheckedSpine UseTree [SpineFrame] (IntMap SpineReplacement) CheckedStats Bool !TailState
 
 data BuiltTermFrame = BuiltTermLet XName RuntimeRep CoreExpr | BuiltTermRec [(XName, RuntimeRep, CoreExpr)]
 
+beginSpineWith :: TailState -> UseTree -> CheckedSpine
+beginSpineWith st body = CheckedSpine body [] IM.empty (beginStats body) False st
+
 beginSpine :: UseTree -> CheckedSpine
-beginSpine body = CheckedSpine body [] IM.empty (beginStats body) False
+beginSpine body = beginSpineWith emptyTailState body
+
+spineTailState :: CheckedSpine -> TailState
+spineTailState (CheckedSpine _ _ _ _ _ st) = st
 
 rebuildSpineFrames :: UseTree -> [SpineFrame] -> UseTree
 rebuildSpineFrames body revFrames =
@@ -4004,7 +4666,7 @@ materializeFrames replacements frames base =
    in go replacements frames []
 
 materializeSpine :: CheckedSpine -> UseTree
-materializeSpine (CheckedSpine base frames replacements _ _) =
+materializeSpine (CheckedSpine base frames replacements _ _ _) =
   if IM.null replacements
     then rebuildSpineFrames base (L.reverse frames)
     else L.fst (materializeFrames replacements frames base)
@@ -4039,7 +4701,7 @@ materializeFramesTerm replacements frames base =
    in go replacements frames []
 
 materializeSpineTerm :: CheckedSpine -> CoreExpr
-materializeSpineTerm (CheckedSpine base frames replacements _ _) =
+materializeSpineTerm (CheckedSpine base frames replacements _ _ _) =
   if IM.null replacements
     then
       L.foldlStrict
@@ -4053,7 +4715,7 @@ materializeSpineTerm (CheckedSpine base frames replacements _ _) =
     else L.fst (materializeFramesTerm replacements frames base)
 
 spineCannotSinkSingleUse :: XName -> CheckedSpine -> Bool
-spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _) =
+spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _ _) =
   let walk remaining =
         case remaining of
           [] ->
@@ -4070,33 +4732,302 @@ spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _) =
                   else walk rest
    in walk frames
 
+-- Do not clone nested lambdas or recursive groups. An earlier pass can
+-- also expose a selector case before its constructor is known. Allow
+-- ordinary projection to resolve it before considering the wrapper again.
+hasForbiddenTailForm :: CoreExpr -> Bool
+hasForbiddenTailForm expression = case expression of
+  CLam _ _ _ -> True
+  CLetRec _ _ -> True
+  CJoinRec _ _ _ -> True
+  CApp fn arg -> hasForbiddenTailForm fn || hasForbiddenTailForm arg
+  CLet _ _ rhs body -> hasForbiddenTailForm rhs || hasForbiddenTailForm body
+  CJoin _ _ _ rhs body -> hasForbiddenTailForm rhs || hasForbiddenTailForm body
+  CJump _ args -> L.any hasForbiddenTailForm args
+  CCase scrut _ _ alts ->
+    returnsField alts || hasForbiddenTailForm scrut || L.any (\(CoreAlt _ arm) -> hasForbiddenTailForm arm) alts
+  _ -> False
+
+-- True iff the wrapper body passes through at least one control-flow branch
+-- (PIfThenElse or non-seq CCase) and directly returns a parameter in tail position.
+hasTailForwardedParam :: IntSet -> CoreExpr -> Bool
+hasTailForwardedParam paramIds0 expression =
+  let go branched active expr =
+        if IS.null active
+          then False
+          else case expr of
+            CVar p -> branched && IS.member (nameId p) active
+            CLet n _ _ body -> go branched (IS.delete (nameId n) active) body
+            CJoin _ j _ _ body -> go branched (IS.delete (nameId j) active) body
+            CCase _ mb _ alts ->
+              case IR.isSeqCore expr of
+                Just (_, second) -> go branched active second
+                Nothing ->
+                  let baseActive = case mb of
+                        Nothing -> active
+                        Just n -> IS.delete (nameId n) active
+                   in L.any
+                        ( \(CoreAlt pat arm) ->
+                            let armActive =
+                                  L.foldlStrict (\s n -> IS.delete (nameId n) s) baseActive (X.patternNames pat)
+                             in go True armActive arm
+                        )
+                        alts
+            CApp _ _ -> case applications expr of
+              (CPrim PIfThenElse, [_, yes, no]) ->
+                go True active yes || go True active no
+              (CPrim PSeq, [_, second]) ->
+                go branched active second
+              _ -> False
+            _ -> False
+   in go False paramIds0 expression
+
+-- Count saturated direct calls (>= arity args) to target in a UseTree.
+-- Returns Nothing immediately on any bare/escaped/unsaturated/jump occurrence.
+-- Shadowing rules match exactUseCount identically.
+countSaturatedUses :: XName -> Int -> UseTree -> Maybe Int
+countSaturatedUses target arity tree0 =
+  let addMaybe a mb = case mb of
+        Nothing -> Nothing
+        Just b -> let s = a + b in seq s (Just s)
+      addList acc xs = case (acc, xs) of
+        (Nothing, _) -> Nothing
+        (Just n, []) -> Just n
+        (Just n, a : rest) -> addList (addMaybe n (go a)) rest
+      go tree =
+        if useCount target tree == 0
+          then Just 0
+          else case useChildren tree of
+            UseLeaf -> Nothing
+            UseAbs bound _ body ->
+              if eqName target bound then Just 0 else go body
+            UseApp _ _ ->
+              case useApplications [] tree of
+                (fn, args) ->
+                  case useTerm fn of
+                    CVar actual ->
+                      if eqName target actual
+                        then
+                          if L.length args < arity
+                            then Nothing
+                            else addList (Just 1) args
+                        else addList (Just 0) args
+                    _ ->
+                      case go fn of
+                        Nothing -> Nothing
+                        Just nFn -> addList (Just nFn) args
+            UseLet bound _ value body ->
+              case go value of
+                Nothing -> Nothing
+                Just nVal ->
+                  if eqName target bound
+                    then Just nVal
+                    else addMaybe nVal (go body)
+            UseRec bindings body ->
+              if L.any (\(n, _, _) -> eqName target n) bindings
+                then Just 0
+                else case go body of
+                  Nothing -> Nothing
+                  Just nBody ->
+                    L.foldlStrict
+                      ( \acc (_, _, v) -> case acc of
+                          Nothing -> Nothing
+                          Just n -> addMaybe n (go v)
+                      )
+                      (Just nBody)
+                      bindings
+            UseCase subject mb _ alts ->
+              case go subject of
+                Nothing -> Nothing
+                Just nSubj ->
+                  if case mb of Just n -> eqName target n; Nothing -> False
+                    then Just nSubj
+                    else
+                      L.foldlStrict
+                        ( \acc (pat, b) -> case acc of
+                            Nothing -> Nothing
+                            Just n ->
+                              if L.any (eqName target) (X.patternNames pat)
+                                then Just n
+                                else addMaybe n (go b)
+                        )
+                        (Just nSubj)
+                        alts
+            UseJoin _ j ps rhs body ->
+              let rhsRes =
+                    if L.any (\(_, p) -> eqName target p) ps
+                      then Just 0
+                      else go rhs
+               in case rhsRes of
+                    Nothing -> Nothing
+                    Just nRhs ->
+                      if eqName target j then Just nRhs else addMaybe nRhs (go body)
+            UseJoinRec _ defs body ->
+              if L.any (\(j, _, _) -> eqName target j) defs
+                then Just 0
+                else case go body of
+                  Nothing -> Nothing
+                  Just nBody ->
+                    L.foldlStrict
+                      ( \acc (_, ps, rhs) -> case acc of
+                          Nothing -> Nothing
+                          Just n ->
+                            if L.any (\(_, p) -> eqName target p) ps
+                              then Just n
+                              else addMaybe n (go rhs)
+                      )
+                      (Just nBody)
+                      defs
+            UseJump j args ->
+              if eqName target j then Nothing else addList (Just 0) args
+   in go tree0
+
+-- Scan the complete effective CheckedStats environment (base + all retained
+-- frames and queued replacement representative trees with multiplicities).
+statsSaturatedCount :: CheckedStats -> XName -> Int -> Maybe Int
+statsSaturatedCount (CheckedStats base removed added) target arity =
+  let tid = nameId target
+      baseRes = if IS.member tid removed then Just 0 else countSaturatedUses target arity base
+      walk total entries = case entries of
+        [] -> Just total
+        (multiplicity, tree) : rest ->
+          if multiplicity <= 0
+            then walk total rest
+            else case IM.lookup tid (countIndex tree) of
+              Nothing -> walk total rest
+              Just _ -> case countSaturatedUses target arity tree of
+                Nothing -> Nothing
+                Just c ->
+                  let next = total + (multiplicity * c)
+                   in seq next (walk next rest)
+   in case baseRes of
+        Nothing -> Nothing
+        Just bCount -> case IM.lookup tid added of
+          Nothing -> Just bCount
+          Just entries -> walk bCount entries
+
+-- Follow only tail positions. In particular neither an application
+-- argument nor a let RHS is a tail position of the surrounding expression.
+-- A named local function has its own tail positions, even inside a let.
+tailCallWhere :: Bool -> (UseTree -> Bool) -> (XName -> [UseTree] -> Bool) -> UseTree -> Bool
+tailCallWhere localFunctions relevant accept tree =
+  let go = tailCallWhere localFunctions relevant accept
+      worker rhs = case useChildren rhs of
+        UseAbs _ _ body -> go body
+        _ -> False
+   in relevant tree && case useChildren tree of
+        UseAbs _ _ body -> localFunctions && go body
+        UseLet _ _ rhs body -> go body || (localFunctions && worker rhs)
+        UseRec defs body -> go body || (localFunctions && L.any (\(_, _, rhs) -> worker rhs) defs)
+        UseJoin _ _ _ rhs body -> go body || (localFunctions && go rhs)
+        UseJoinRec _ defs body -> go body || (localFunctions && L.any (\(_, _, rhs) -> go rhs) defs)
+        UseCase _ _ _ alts -> L.any (\(_, arm) -> go arm) alts
+        UseApp _ _ -> case useApplications [] tree of
+          (operator, args) -> case (useTerm operator, args) of
+            (CVar callee, _) -> accept callee args
+            (CPrim PIfThenElse, [_, yes, no]) -> go yes || go no
+            (CPrim PSeq, [_, second]) -> go second
+            _ -> False
+        _ -> False
+
+-- An exactly saturated call must forward a real call to tail position.
+-- Queued substitutions and retained RHSs still count towards the cost and
+-- escape checks, but cannot establish a tail position in the caller.
+exposesTailCall :: CheckedStats -> XName -> [XName] -> UseTree -> Bool
+exposesTailCall (CheckedStats base removed _) name params value =
+  let peel tree = case useChildren tree of
+        UseAbs _ _ body -> peel body
+        _ -> tree
+      body = peel value
+      -- A non-tail occurrence keeps the argument live as a thunk. The
+      -- branch-path predicate checks all uses, even in different arms.
+      forwarded (param, argument) =
+        usesName param body
+          && singleUseBranchPath param False body
+          && tailCallWhere False (\_ -> True) (\callee _ -> L.not (eqName callee name)) argument
+      witness callee args =
+        eqName callee name && L.length args == L.length params && L.any forwarded (L.zip params args)
+   in IS.notMember (nameId name) removed && tailCallWhere True (usesName name) witness base
+
+-- Independent eligibility gate for local bounded tail-preserving wrappers.
+-- Covers both (<= 24 nodes with branchesToFreeValues) and (25..32 nodes)
+-- without altering global smallValue.
+eligibleTailWrapper :: TailState -> Bool -> Bool -> XName -> UseTree -> CheckedStats -> Maybe (Int, Int, IntSet)
+eligibleTailWrapper (TailState budget blocked facts) noShadow isSat name value stats =
+  if budget <= 0 || L.not noShadow || isSat || IS.member (nameId name) blocked
+    then Nothing
+    else
+      let term = useTerm value
+          (params, lamBody) = lambdas term
+          arity = L.length params
+          remSize = remainingSize 32 term
+       in if arity < 1 || arity > 4 || remSize < 0
+            then Nothing
+            else
+              let wSize = 32 - remSize
+                  maxUses = if wSize <= 24 then 16 else 8
+                  maxProd = if wSize <= 24 then 320 else 256
+                  exactUses = statsExactCount stats name
+                  cost = wSize * exactUses
+               in if exactUses
+                    < 2
+                    || exactUses
+                    > maxUses
+                    || cost
+                    > maxProd
+                    || cost
+                    > budget
+                    || hasForbiddenTailForm lamBody
+                    || L.not (hasTailForwardedParam (IS.fromList (L.map nameId params)) lamBody)
+                    then Nothing
+                    else case statsSaturatedCount stats name arity of
+                      Just verified ->
+                        if verified
+                          == exactUses
+                          && exposesTailCall stats name params value
+                          && L.not (IM.foldrWithKey (\k _ rest -> IM.member k facts || rest) False (countIndex value))
+                          then Just (exactUses, cost, IS.union blocked (IM.keysSet (countIndex value)))
+                          else Nothing
+                      Nothing -> Nothing
+
 delayCheckedSpine :: XName -> RuntimeRep -> UseTree -> CheckedSpine -> Fresh CheckedSpine
 delayCheckedSpine = delayCheckedSpineWith statsCount
 
 delayCheckedSpineWith :: (CheckedStats -> XName -> Int) -> XName -> RuntimeRep -> UseTree -> CheckedSpine -> Fresh CheckedSpine
-delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames replacements stats legacy) =
+delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames replacements stats legacy tailState) =
   let term = useTerm value
       nid = nameId name
+      blocked = tailBlocked tailState
+      blockedSelf = blockedBinding blocked name value
+      tailState0 =
+        if blockedSelf
+          then case term of
+            CVar target -> withTailBlocked (IS.insert (nameId target) blocked) tailState
+            _ -> tailState
+          else tailState
+      spine0 = CheckedSpine base frames replacements stats legacy tailState0
       noShadowFor curRep curStats =
         IS.notMember nid (statsRemoved curStats)
           && L.not (usesName name value)
           && intMapDisjoint curRep (countIndex value)
       noShadow = noShadowFor replacements stats
       uses = if IM.null replacements && L.null frames then useCount name base else classify stats name
-      queueEntryOn curBase curFrames curRep curStats entry count repTree nextLegacy =
+      queueEntryOn curBase curFrames curRep curStats curSt entry count repTree nextLegacy =
         let nextReplacements = IM.insert nid entry curRep
             nextStats = updateStats nid count repTree curStats
-         in seq nextReplacements (seq nextStats (CheckedSpine curBase curFrames nextReplacements nextStats nextLegacy))
+         in seq nextReplacements (seq nextStats (CheckedSpine curBase curFrames nextReplacements nextStats nextLegacy curSt))
+      queueEntryWith curSt entry count repTree nextLegacy =
+        queueEntryOn base frames replacements stats curSt entry count repTree nextLegacy
       queueEntry entry count repTree nextLegacy =
-        queueEntryOn base frames replacements stats entry count repTree nextLegacy
-      retainFrameOn curBase curFrames curRep curStats curLegacy =
+        queueEntryWith tailState0 entry count repTree nextLegacy
+      retainFrameOn curBase curFrames curRep curStats curLegacy curSt =
         let nextStats = updateStats nid 1 value curStats
-         in seq nextStats (CheckedSpine curBase (FrameLet name rep value : curFrames) curRep nextStats curLegacy)
-      retainFrame = retainFrameOn base frames replacements stats legacy
+         in seq nextStats (CheckedSpine curBase (FrameLet name rep value : curFrames) curRep nextStats curLegacy curSt)
+      retainFrame = retainFrameOn base frames replacements stats legacy tailState0
       -- Peel a full contiguous UseLet prefix out of a binding's RHS via strict
       -- tail recursion and feed every floated binding straight through
       -- foldSpineSteps (O(1) C stack, no non-tail recursion or thunk chain).
-      floatLetSpineOn curSpine@(CheckedSpine _ _ _ curStats _) val =
+      floatLetSpineOn curSpine@(CheckedSpine _ _ _ curStats _ _) val =
         let peel revSteps cur =
               seq
                 revSteps
@@ -4117,17 +5048,17 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                       case runFresh (delayCheckedSpineWith classify name rep leaf curSpine) seed of
                         (afterLeaf, seed1) -> foldSpineStepsWith classify revSteps afterLeaf seed1
                   )
-      fallbackOn curSpine = do
+      fallbackOn curSpine@(CheckedSpine _ _ _ _ _ curSt) = do
         let materialized = materializeSpine curSpine
-        result <- rewriteUsedFor True (useLetRep name rep value materialized)
-        freshPure (beginSpine result)
-      fallback = fallbackOn spine
+        (result, blk1) <- rewriteUsedForWithBlocked (tailBlocked curSt) True (useLetRep name rep value materialized)
+        freshPure (beginSpineWith (withTailBlocked blk1 curSt) result)
+      fallback = fallbackOn spine0
       isSmall = smallValue term
       isSat = isSatRecursiveValue term
       constructorValue = case term of
         CApp _ _ -> isSmall
         _ -> False
-      afterMoveNothing curSpine@(CheckedSpine curBase curFrames curRep curStats curLegacy) =
+      afterMoveNothing curSpine@(CheckedSpine curBase curFrames curRep curStats curLegacy curSt) =
         let curNoShadow = noShadowFor curRep curStats
          in if isSmall
               then
@@ -4136,7 +5067,7 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                     CLam _ _ _ ->
                       if L.not isSat && statsWitness curStats name
                         then do
-                          copied <- copyInt IM.empty term
+                          (copied, blk1) <- copyIntBlocked (tailBlocked curSt) IM.empty term
                           let indexed = indexUses copied
                           freshPure
                             ( queueEntryOn
@@ -4144,6 +5075,7 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                                 curFrames
                                 curRep
                                 curStats
+                                (withTailBlocked blk1 curSt)
                                 (QueuedReplacements [indexed])
                                 1
                                 indexed
@@ -4157,6 +5089,7 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                             curFrames
                             curRep
                             curStats
+                            curSt
                             (RepeatReplacement value)
                             1
                             value
@@ -4167,7 +5100,7 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                 CLam _ _ _ ->
                   if L.not isSat && curNoShadow && statsWitness curStats name
                     then do
-                      copied <- copyInt IM.empty term
+                      (copied, blk1) <- copyIntBlocked (tailBlocked curSt) IM.empty term
                       let indexed = indexUses copied
                       freshPure
                         ( queueEntryOn
@@ -4175,6 +5108,7 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                             curFrames
                             curRep
                             curStats
+                            (withTailBlocked blk1 curSt)
                             (QueuedReplacements [indexed])
                             1
                             indexed
@@ -4192,98 +5126,109 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                           then floatLetSpineOn curSpine value
                           else fallbackOn curSpine
                       UseRec [_] _ -> fallbackOn curSpine
-                      _ -> freshPure (retainFrameOn curBase curFrames curRep curStats curLegacy)
+                      _ -> freshPure (retainFrameOn curBase curFrames curRep curStats curLegacy curSt)
                     else fallbackOn curSpine
    in if uses == 0
         then freshPure spine
         else
-          if uses == 1 && constructorValue
+          if blockedSelf && L.not (atom term)
             then
               if noShadow
-                then freshPure (queueEntry (RepeatReplacement value) 1 value True)
-                else fallback
+                then freshPure (retainFrameOn base frames replacements stats legacy tailState)
+                else freshPure (beginSpineWith tailState (useLetRep name rep value (materializeSpine spine)))
             else
-              if uses == 1 && L.not legacy && L.null frames
+              if uses == 1 && constructorValue
                 then
-                  if IM.null replacements
-                    then case moveSingleUse name value base of
-                      Just result -> freshPure (beginSpine result)
-                      Nothing -> afterMoveNothing spine
-                    else
-                      let materialized = materializeSpine spine
-                       in case moveSingleUse name value materialized of
-                            Just result -> freshPure (beginSpine result)
-                            Nothing -> afterMoveNothing (beginSpine materialized)
+                  if noShadow
+                    then freshPure (queueEntry (RepeatReplacement value) 1 value True)
+                    else fallback
                 else
-                  if isSmall && (uses < 2 || L.not (branchesToFreeValues value))
+                  if uses == 1 && L.not legacy && L.null frames
                     then
-                      if noShadow
-                        then case term of
-                          CLam _ _ _ ->
-                            if L.not isSat && statsWitness stats name
-                              then do
-                                let exactUses = statsExactCount stats name
-                                copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 exactUses)
-                                let indexed = L.map indexUses copies
-                                freshPure (queueEntry (QueuedReplacements indexed) exactUses (L.head indexed) (exactUses < 4))
-                              else fallback
-                          _ ->
-                            let exactUses = statsExactCount stats name
-                             in seq exactUses (freshPure (queueEntry (RepeatReplacement value) exactUses value False))
-                        else fallback
+                      if IM.null replacements
+                        then case moveSingleUse name value base of
+                          Just result -> freshPure (beginSpineWith tailState0 result)
+                          Nothing -> afterMoveNothing spine0
+                        else
+                          let materialized = materializeSpine spine0
+                           in case moveSingleUse name value materialized of
+                                Just result -> freshPure (beginSpineWith tailState0 result)
+                                Nothing -> afterMoveNothing (beginSpineWith tailState0 materialized)
                     else
-                      if uses == 1
-                        then case term of
-                          CLam _ _ _ ->
-                            if L.not isSat && noShadow && statsWitness stats name
-                              then do
-                                copied <- copyInt IM.empty term
-                                let indexed = indexUses copied
-                                freshPure (queueEntry (QueuedReplacements [indexed]) 1 indexed True)
-                              else fallback
-                          _ ->
-                            if noShadow && spineCannotSinkSingleUse name spine
-                              then case useChildren value of
+                      if isSmall && (uses < 2 || L.not (branchesToFreeValues value))
+                        then
+                          if noShadow
+                            then case term of
+                              CLam _ _ _ ->
+                                if L.not isSat && statsWitness stats name
+                                  then do
+                                    let exactUses = statsExactCount stats name
+                                    (indexed, blk1) <- copyIntBlockedMany (tailBlocked tailState0) term exactUses
+                                    freshPure (queueEntryWith (withTailBlocked blk1 tailState0) (QueuedReplacements indexed) exactUses (L.head indexed) (exactUses < 4))
+                                  else fallback
+                              _ ->
+                                let exactUses = statsExactCount stats name
+                                 in seq exactUses (freshPure (queueEntry (RepeatReplacement value) exactUses value False))
+                            else fallback
+                        else
+                          if uses == 1
+                            then case term of
+                              CLam _ _ _ ->
+                                if L.not isSat && noShadow && statsWitness stats name
+                                  then do
+                                    (copied, blk1) <- copyIntBlocked (tailBlocked tailState0) IM.empty term
+                                    let indexed = indexUses copied
+                                    freshPure (queueEntryWith (withTailBlocked blk1 tailState0) (QueuedReplacements [indexed]) 1 indexed True)
+                                  else fallback
+                              _ ->
+                                if noShadow && spineCannotSinkSingleUse name spine0
+                                  then case useChildren value of
+                                    UseLet inner _ _ _ ->
+                                      if IS.notMember (nameId inner) (statsRemoved stats)
+                                        && classify stats inner
+                                        == 0
+                                        && L.not (eqName inner name)
+                                        then floatLetSpineOn spine0 value
+                                        else fallback
+                                    UseRec [_] _ -> fallback
+                                    _ -> freshPure retainFrame
+                                  else fallback
+                            else
+                              -- uses >= 2 and not smallValue (or branchesToFreeValues)
+                              case useChildren value of
+                                UseAbs _ _ _ ->
+                                  case eligibleTailWrapper tailState0 noShadow isSat name value stats of
+                                    Just (exactUses, cost, blkWithFree) -> do
+                                      (indexed, blk1) <- copyIntBlockedMany blkWithFree term exactUses
+                                      let nextSt = withTailBlocked blk1 (withTailBudget (tailBudget tailState0 - cost) tailState0)
+                                       in seq nextSt (freshPure (queueEntryWith nextSt (QueuedReplacements indexed) exactUses (L.head indexed) (exactUses < 4)))
+                                    Nothing ->
+                                      if L.not isSat && statsWitness stats name
+                                        then
+                                          if noShadow
+                                            then freshPure retainFrame
+                                            else freshPure (beginSpineWith tailState0 (useLetRep name rep value (materializeSpine spine0)))
+                                        else do
+                                          let materialized = materializeSpine spine0
+                                          shared <- specializeSharedValueRepWithBlocked (tailBlocked tailState0) name rep value materialized
+                                          freshPure
+                                            ( case shared of
+                                                Just (result, blk1) -> beginSpineWith (withTailBlocked blk1 tailState0) result
+                                                Nothing -> beginSpineWith tailState0 (useLetRep name rep value materialized)
+                                            )
                                 UseLet inner _ _ _ ->
-                                  if IS.notMember (nameId inner) (statsRemoved stats)
+                                  if noShadow
+                                    && IS.notMember (nameId inner) (statsRemoved stats)
                                     && classify stats inner
                                     == 0
                                     && L.not (eqName inner name)
-                                    then floatLetSpineOn spine value
+                                    then floatLetSpineOn spine0 value
                                     else fallback
                                 UseRec [_] _ -> fallback
-                                _ -> freshPure retainFrame
-                              else fallback
-                        else
-                          -- uses >= 2 and not smallValue (or branchesToFreeValues)
-                          case useChildren value of
-                            UseAbs _ _ _ ->
-                              if L.not isSat && statsWitness stats name
-                                then
+                                _ ->
                                   if noShadow
                                     then freshPure retainFrame
-                                    else freshPure (beginSpine (useLetRep name rep value (materializeSpine spine)))
-                                else do
-                                  let materialized = materializeSpine spine
-                                  shared <- specializeSharedValueRep name rep value materialized
-                                  freshPure
-                                    ( case shared of
-                                        Just result -> beginSpine result
-                                        Nothing -> beginSpine (useLetRep name rep value materialized)
-                                    )
-                            UseLet inner _ _ _ ->
-                              if noShadow
-                                && IS.notMember (nameId inner) (statsRemoved stats)
-                                && classify stats inner
-                                == 0
-                                && L.not (eqName inner name)
-                                then floatLetSpineOn spine value
-                                else fallback
-                            UseRec [_] _ -> fallback
-                            _ ->
-                              if noShadow
-                                then freshPure retainFrame
-                                else fallback
+                                    else fallback
 
 queueExpandableBindings :: [(XName, RuntimeRep, UseTree)] -> CheckedSpine -> Fresh CheckedSpine
 queueExpandableBindings items spine =
@@ -4291,25 +5236,32 @@ queueExpandableBindings items spine =
     [] -> freshPure spine
     (name, _, value) : rest ->
       case spine of
-        CheckedSpine base frames replacements stats legacy ->
+        CheckedSpine base frames replacements stats legacy tailState ->
           let nid = nameId name
               term = useTerm value
               exactUses = statsExactCount stats name
+              blocked = tailBlocked tailState
+              tailState0 =
+                if IS.member nid blocked
+                  then case term of
+                    CVar target -> withTailBlocked (IS.insert (nameId target) blocked) tailState
+                    _ -> tailState
+                  else tailState
            in if exactUses == 0
                 then
                   let nextStats = maskStats nid stats
-                   in seq nextStats (queueExpandableBindings rest (CheckedSpine base frames replacements nextStats legacy))
+                   in seq nextStats (queueExpandableBindings rest (CheckedSpine base frames replacements nextStats legacy tailState0))
                 else case term of
                   CLam _ _ _ -> do
-                    copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 exactUses)
-                    let indexed = L.map indexUses copies
-                        nextReplacements = IM.insert nid (QueuedReplacements indexed) replacements
+                    (indexed, blk1) <- copyIntBlockedMany (tailBlocked tailState0) term exactUses
+                    let nextReplacements = IM.insert nid (QueuedReplacements indexed) replacements
                         nextStats = updateStats nid exactUses (L.head indexed) stats
+                        nextSt = withTailBlocked blk1 tailState0
                     seq
                       nextReplacements
                       ( seq
                           nextStats
-                          (queueExpandableBindings rest (CheckedSpine base frames nextReplacements nextStats legacy))
+                          (queueExpandableBindings rest (CheckedSpine base frames nextReplacements nextStats legacy nextSt))
                       )
                   _ ->
                     let nextReplacements = IM.insert nid (RepeatReplacement value) replacements
@@ -4318,18 +5270,19 @@ queueExpandableBindings items spine =
                           nextReplacements
                           ( seq
                               nextStats
-                              (queueExpandableBindings rest (CheckedSpine base frames nextReplacements nextStats legacy))
+                              (queueExpandableBindings rest (CheckedSpine base frames nextReplacements nextStats legacy tailState0))
                           )
 
 delayCheckedRecSpine :: [(XName, RuntimeRep, UseTree)] -> CheckedSpine -> Fresh CheckedSpine
 delayCheckedRecSpine = delayCheckedRecSpineWith statsCount
 
 delayCheckedRecSpineWith :: (CheckedStats -> XName -> Int) -> [(XName, RuntimeRep, UseTree)] -> CheckedSpine -> Fresh CheckedSpine
-delayCheckedRecSpineWith classify bindings spine@(CheckedSpine base frames replacements stats legacy) =
+delayCheckedRecSpineWith classify bindings spine@(CheckedSpine base frames replacements stats legacy tailState) =
   if L.null bindings
     then freshPure spine
     else
       let removed = statsRemoved stats
+          blocked = tailBlocked tailState
           shadowed =
             L.any
               ( \(name, _, value) ->
@@ -4341,28 +5294,36 @@ delayCheckedRecSpineWith classify bindings spine@(CheckedSpine base frames repla
           bindingUses name = L.foldlStrict (\acc (_, _, v) -> acc + useCount name v) 0 bindings
           isExpandable (name, _, value) =
             smallValue (useTerm value)
+              && (atom (useTerm value) || L.not (blockedBinding blocked name value))
               && (L.not (branchesToFreeValues value) || (classify stats name + bindingUses name < 2))
               && freeOfGroup value
           expandable = L.filter isExpandable bindings
+          hasBlockedNonAtom =
+            L.any
+              (\(name, _, value) -> blockedBinding blocked name value && L.not (atom (useTerm value)))
+              bindings
        in if shadowed
-            then do
-              let materialized = materializeSpine spine
-              result <- rewriteUsedFor True (useRecRep bindings materialized)
-              freshPure (beginSpine result)
+            then
+              if hasBlockedNonAtom
+                then freshPure (beginSpineWith tailState (useRecRep bindings (materializeSpine spine)))
+                else do
+                  let materialized = materializeSpine spine
+                  (result, blk1) <- rewriteUsedForWithBlocked blocked True (useRecRep bindings materialized)
+                  freshPure (beginSpineWith (withTailBlocked blk1 tailState) result)
             else
               if L.null expandable
                 then
                   let nextStats = updateStatsRec bindings stats
-                   in seq nextStats (freshPure (CheckedSpine base (FrameRec bindings : frames) replacements nextStats legacy))
+                   in seq nextStats (freshPure (CheckedSpine base (FrameRec bindings : frames) replacements nextStats legacy tailState))
                 else
                   let names = L.foldlStrict (\acc (name, _, _) -> IS.insert (nameId name) acc) IS.empty expandable
                       keep = L.filter (\(name, _, _) -> IS.notMember (nameId name) names) bindings
                       withKeep =
                         if L.null keep
-                          then CheckedSpine base frames replacements stats False
+                          then CheckedSpine base frames replacements stats False tailState
                           else
                             let nextStats = updateStatsRec keep stats
-                             in seq nextStats (CheckedSpine base (FrameRec keep : frames) replacements nextStats legacy)
+                             in seq nextStats (CheckedSpine base (FrameRec keep : frames) replacements nextStats legacy tailState)
                    in queueExpandableBindings expandable withKeep
 
 -- Preserve a shared binding without forcing the substitutions queued for
@@ -4663,43 +5624,143 @@ foldSpineStepsWith classify steps spine seed =
         )
     )
 
+collectSpineCheckedWithTail :: (CheckedStats -> XName -> Int) -> TailState -> CoreExpr -> [SpineFrame] -> Int -> (CheckedSpine, Int)
+collectSpineCheckedWithTail classify st expression revSteps seed =
+  seq
+    st
+    ( seq
+        seed
+        ( case expression of
+            CLet name rep value body ->
+              case passCheckedStep (seed, st) value of
+                (normalized, (seed1, st1)) ->
+                  let st2 =
+                        if tailBudget st1 < tailBudget st
+                          then withTailBlocked (IS.insert (nameId name) (tailBlocked st1)) st1
+                          else st1
+                   in case useChildren normalized of
+                        UseAbs _ _ _ ->
+                          case runFresh (shareLocalConditional name body) seed1 of
+                            (following, seed2) ->
+                              collectSpineCheckedWithTail classify st2 following (FrameLet name rep normalized : revSteps) seed2
+                        _ ->
+                          collectSpineCheckedWithTail classify st2 body (FrameLet name rep normalized : revSteps) seed1
+            CLetRec bindings body ->
+              let goDefs curSt s rev xs = case xs of
+                    [] -> (L.reverse rev, s, curSt)
+                    (name, rep, value) : rest ->
+                      case passCheckedStep (s, curSt) value of
+                        (result, (s1, st1)) ->
+                          let st2 =
+                                if tailBudget st1 < tailBudget curSt
+                                  then withTailBlocked (IS.insert (nameId name) (tailBlocked st1)) st1
+                                  else st1
+                           in goDefs st2 s1 ((name, rep, result) : rev) rest
+               in case goDefs st seed [] bindings of
+                    (values, seed1, st1) ->
+                      collectSpineCheckedWithTail classify st1 body (FrameRec values : revSteps) seed1
+            _ ->
+              case passCheckedStep (seed, st) expression of
+                (result, (seed1, st1)) -> foldSpineStepsWith classify revSteps (beginSpineWith st1 result) seed1
+        )
+    )
+
 collectSpineChecked :: CoreExpr -> [SpineFrame] -> Int -> (CheckedSpine, Int)
 collectSpineChecked = collectSpineCheckedWith statsCount
 
 collectSpineCheckedWith :: (CheckedStats -> XName -> Int) -> CoreExpr -> [SpineFrame] -> Int -> (CheckedSpine, Int)
 collectSpineCheckedWith classify expression revSteps seed =
-  seq
-    seed
-    ( case expression of
-        CLet name rep value body ->
-          case runFresh (passOwnedFor True value) seed of
-            (normalized, seed1) ->
-              case useChildren normalized of
-                UseAbs _ _ _ ->
-                  case runFresh (shareLocalConditional name body) seed1 of
-                    (following, seed2) ->
-                      collectSpineCheckedWith classify following (FrameLet name rep normalized : revSteps) seed2
-                _ ->
-                  collectSpineCheckedWith classify body (FrameLet name rep normalized : revSteps) seed1
-        CLetRec bindings body ->
-          case runFresh
-            ( traverseFresh
-                ( \(name, rep, value) -> do
-                    result <- passOwnedFor True value
-                    freshPure (name, rep, result)
-                )
-                bindings
-            )
-            seed of
-            (values, seed1) ->
-              collectSpineCheckedWith classify body (FrameRec values : revSteps) seed1
-        _ ->
-          case runFresh (passOwnedFor True expression) seed of
-            (result, seed1) -> foldSpineStepsWith classify revSteps (beginSpine result) seed1
-    )
+  collectSpineCheckedWithTail classify emptyTailState expression revSteps seed
+
+passSpineCheckedWith :: TailState -> CoreExpr -> Fresh CheckedSpine
+passSpineCheckedWith st expression =
+  Fresh (\seed -> collectSpineCheckedWithTail indexedSpineUseClass st expression [] seed)
 
 passSpineChecked :: CoreExpr -> Fresh CheckedSpine
-passSpineChecked expression = Fresh (\seed -> collectSpineCheckedWith indexedSpineUseClass expression [] seed)
+passSpineChecked = passSpineCheckedWith emptyTailState
+
+passCheckedWith :: TailState -> CoreExpr -> Fresh (UseTree, TailState)
+passCheckedWith st expression =
+  Fresh (\seed -> case passCheckedStep (seed, st) expression of (res, (end, st1)) -> ((res, st1), end))
+
+passCheckedAt :: TailState -> CoreExpr -> Int -> (UseTree, Int, TailState)
+passCheckedAt st expression seed =
+  case passCheckedStep (seed, st) expression of
+    (term, (end, st1)) -> (term, end, st1)
+
+-- The native worker can return a pair in registers. Share the incoming
+-- supply until a binding changes it, instead of allocating a triple at
+-- every Core node.
+passCheckedStep :: (Int, TailState) -> CoreExpr -> (UseTree, (Int, TailState))
+passCheckedStep supply@(seed, st) expression =
+  seq
+    st
+    ( case expression of
+        CLet _ _ _ _ ->
+          case collectSpineCheckedWithTail indexedSpineUseClass st expression [] seed of
+            (spine, end) -> (materializeSpine spine, (end, spineTailState spine))
+        CLetRec _ _ ->
+          case collectSpineCheckedWithTail indexedSpineUseClass st expression [] seed of
+            (spine, end) -> (materializeSpine spine, (end, spineTailState spine))
+        CLam name rep body ->
+          case passCheckedStep supply body of
+            (result, end@(seed1, st1)) ->
+              let guarded =
+                    if tailBudget st1 < tailBudget st
+                      then (seed1, markChargedLambda name st1)
+                      else end
+               in (useAbsRep name rep result, guarded)
+        CApp function argument ->
+          case passCheckedStep supply function of
+            (a, next@(_, st1)) ->
+              case passCheckedStep next argument of
+                (b, end@(seed2, st2)) ->
+                  if chargedArgument st1 st2 b
+                    then case rewriteChargedApplication st2 a b of
+                      (term, st3) -> seq term (term, (seed2, st3))
+                    else
+                      let term = rewriteApplicationFor True (useApp a b) a b
+                       in seq term (term, end)
+        CJoin kind j params rhs body ->
+          case passCheckedStep supply rhs of
+            (r, next) ->
+              case passCheckedStep next body of
+                (b, end) -> (useJoin kind j params r b, end)
+        CJoinRec kind defs body ->
+          let goDefs current rev xs = case xs of
+                [] -> (L.reverse rev, current)
+                (j, ps, rhs) : rest ->
+                  case passCheckedStep current rhs of
+                    (r, next) -> goDefs next ((j, ps, r) : rev) rest
+           in case goDefs supply [] defs of
+                (ds, next) ->
+                  case passCheckedStep next body of
+                    (b, end) -> (useJoinRec kind ds b, end)
+        CJump j args ->
+          let goArgs current rev xs = case xs of
+                [] -> (L.reverse rev, current)
+                a : rest ->
+                  case passCheckedStep current a of
+                    (a', next) -> goArgs next (a' : rev) rest
+           in case goArgs supply [] args of
+                (as, end) -> (useJump j as, end)
+        CCase subject mb rep alternatives ->
+          let goAlts current rev xs = case xs of
+                [] -> (L.reverse rev, current)
+                CoreAlt pattern body : rest ->
+                  case passCheckedStep current body of
+                    (result, next) -> goAlts next ((pattern, result) : rev) rest
+           in case passCheckedStep supply subject of
+                (value, next@(seed1, st1)) ->
+                  let guarded =
+                        if tailBudget st1 < tailBudget st
+                          then (seed1, markCaseBinders st1 mb alternatives)
+                          else next
+                   in case goAlts guarded [] alternatives of
+                        (branches, end@(_, st2)) ->
+                          (rewriteCaseWithBlocked (tailBlocked st2) True (useCaseFull value mb rep branches) value mb branches, end)
+        _ -> let leaf = indexUses expression in seq leaf (leaf, supply)
+    )
 
 passOwnedRaw :: CoreExpr -> Fresh UseTree
 passOwnedRaw = passOwnedFor False
@@ -4709,19 +5770,17 @@ passOwnedFor checked expression = Fresh (\seed -> passOwnedAt checked expression
 
 -- Traverse children in source order and pass the updated supply directly
 -- between siblings. Only bindings and case reductions need a Fresh action.
+-- Legacy checked entry delegates fail-closed to emptyTailState (zero budget).
 passOwnedAt :: Bool -> CoreExpr -> Int -> (UseTree, Int)
-passOwnedAt checked expression seed = case expression of
-  CLet _ _ _ _ ->
-    if checked
-      then case runFresh (passSpineChecked expression) seed of
-        (spine, end) -> (materializeSpine spine, end)
-      else case runFresh (passPendingFor False expression) seed of
-        (pending, end) -> (materializePendingWith False pending, end)
-  CLetRec bindings body ->
-    if checked
-      then case runFresh (passSpineChecked expression) seed of
-        (spine, end) -> (materializeSpine spine, end)
-      else
+passOwnedAt checked expression seed =
+  if checked
+    then case passCheckedAt emptyTailState expression seed of
+      (res, end, _) -> (res, end)
+    else case expression of
+      CLet _ _ _ _ ->
+        case runFresh (passPendingFor False expression) seed of
+          (pending, end) -> (materializePendingWith False pending, end)
+      CLetRec bindings body ->
         let binding (name, rep, value) = do
               result <- passOwnedFor False value
               freshPure (name, rep, result)
@@ -4729,34 +5788,34 @@ passOwnedAt checked expression seed = case expression of
               (values, next) -> case passOwnedAt False body next of
                 (result, after) -> case runFresh (rewriteUsedFor False (useRecRep values result)) after of
                   (term, end) -> (term, end)
-  CLam name rep body -> case passOwnedAt checked body seed of
-    (result, end) -> (useAbsRep name rep result, end)
-  CApp function argument -> case passOwnedAt checked function seed of
-    (a, next) -> case passOwnedAt checked argument next of
-      (b, end) ->
-        let term = rewriteApplicationFor checked (useApp a b) a b
-         in seq term (term, end)
-  CJoin kind j params rhs body -> case passOwnedAt checked rhs seed of
-    (r, next) -> case passOwnedAt checked body next of
-      (b, end) -> (useJoin kind j params r b, end)
-  CJoinRec kind defs body ->
-    let binding (j, ps, rhs) = do
-          r <- passOwnedFor checked rhs
-          freshPure (j, ps, r)
-     in case runFresh (traverseFresh binding defs) seed of
-          (ds, next) -> case passOwnedAt checked body next of
-            (b, end) -> (useJoinRec kind ds b, end)
-  CJump j args -> case runFresh (traverseFresh (passOwnedFor checked) args) seed of
-    (as, end) -> (useJump j as, end)
-  CCase subject mb rep alternatives ->
-    let branch (CoreAlt pattern body) = do
-          result <- passOwnedFor checked body
-          freshPure (pattern, result)
-     in case passOwnedAt checked subject seed of
-          (value, next) -> case runFresh (traverseFresh branch alternatives) next of
-            (branches, after) -> case runFresh (rewriteUsedFor checked (useCaseFull value mb rep branches)) after of
-              (term, end) -> (term, end)
-  _ -> let leaf = indexUses expression in seq leaf (leaf, seed)
+      CLam name rep body -> case passOwnedAt False body seed of
+        (result, end) -> (useAbsRep name rep result, end)
+      CApp function argument -> case passOwnedAt False function seed of
+        (a, next) -> case passOwnedAt False argument next of
+          (b, end) ->
+            let term = rewriteApplicationFor False (useApp a b) a b
+             in seq term (term, end)
+      CJoin kind j params rhs body -> case passOwnedAt False rhs seed of
+        (r, next) -> case passOwnedAt False body next of
+          (b, end) -> (useJoin kind j params r b, end)
+      CJoinRec kind defs body ->
+        let binding (j, ps, rhs) = do
+              r <- passOwnedFor False rhs
+              freshPure (j, ps, r)
+         in case runFresh (traverseFresh binding defs) seed of
+              (ds, next) -> case passOwnedAt False body next of
+                (b, end) -> (useJoinRec kind ds b, end)
+      CJump j args -> case runFresh (traverseFresh (passOwnedFor False) args) seed of
+        (as, end) -> (useJump j as, end)
+      CCase subject mb rep alternatives ->
+        let branch (CoreAlt pattern body) = do
+              result <- passOwnedFor False body
+              freshPure (pattern, result)
+         in case passOwnedAt False subject seed of
+              (value, next) -> case runFresh (traverseFresh branch alternatives) next of
+                (branches, after) -> case runFresh (rewriteUsedFor False (useCaseFull value mb rep branches)) after of
+                  (term, end) -> (term, end)
+      _ -> let leaf = indexUses expression in seq leaf (leaf, seed)
 
 passOwned :: CoreExpr -> Fresh CoreExpr
 passOwned = passOwnedUsing False
@@ -4994,8 +6053,13 @@ exposeWorkerAlias definitions original name value body =
         (CVar target, args) -> case IM.lookup (nameId target) definitions of
           Just rhs ->
             let remaining = L.drop (L.length args) (L.fst (IR.lambdasWithRep rhs))
-             in if L.not (L.null remaining) && L.all pointer remaining && L.all variable args
-                  && remainingSize 7 value >= 0 && remainingSize 512 body >= 0
+             in if L.not (L.null remaining)
+                  && L.all pointer remaining
+                  && L.all variable args
+                  && remainingSize 7 value
+                  >= 0
+                  && remainingSize 512 body
+                  >= 0
                   then
                     let result = expose (L.length remaining) body
                      in if occurrences 1 name result == 0 then result else CLet name RepPtr value result
@@ -5042,6 +6106,142 @@ specializeOther original specialized key arity callback expression =
   case expression of
     CVar name -> if eqName name key then copyInt IM.empty callback else freshPure expression
     _ -> children (specializeBody original specialized key arity callback) expression
+
+childrenWithBlocked :: (IntSet -> CoreExpr -> Fresh (CoreExpr, IntSet)) -> IntSet -> CoreExpr -> Fresh (CoreExpr, IntSet)
+childrenWithBlocked visit blk expression =
+  let goList b rev xs = case xs of
+        [] -> freshPure (L.reverse rev, b)
+        x : rest -> do
+          (x', b1) <- visit b x
+          goList b1 (x' : rev) rest
+      goDefs b rev xs = case xs of
+        [] -> freshPure (L.reverse rev, b)
+        (n, rep, rhs) : rest -> do
+          (rhs', b1) <- visit b rhs
+          goDefs b1 ((n, rep, rhs') : rev) rest
+      goJoinDefs b rev xs = case xs of
+        [] -> freshPure (L.reverse rev, b)
+        (j, ps, rhs) : rest -> do
+          (rhs', b1) <- visit b rhs
+          goJoinDefs b1 ((j, ps, rhs') : rev) rest
+      goAlts b rev xs = case xs of
+        [] -> freshPure (L.reverse rev, b)
+        CoreAlt pat arm : rest -> do
+          (arm', b1) <- visit b arm
+          goAlts b1 (CoreAlt pat arm' : rev) rest
+   in case expression of
+        CLam n rep body -> do
+          (body', b1) <- visit blk body
+          freshPure (CLam n rep body', b1)
+        CApp fn arg -> do
+          (fn', b1) <- visit blk fn
+          (arg', b2) <- visit b1 arg
+          freshPure (CApp fn' arg', b2)
+        CLet n rep rhs body -> do
+          (rhs', b1) <- visit blk rhs
+          (body', b2) <- visit b1 body
+          freshPure (CLet n rep rhs' body', b2)
+        CLetRec ds body -> do
+          (ds', b1) <- goDefs blk [] ds
+          (body', b2) <- visit b1 body
+          freshPure (CLetRec ds' body', b2)
+        CJoin kind j ps rhs body -> do
+          (rhs', b1) <- visit blk rhs
+          (body', b2) <- visit b1 body
+          freshPure (CJoin kind j ps rhs' body', b2)
+        CJoinRec kind ds body -> do
+          (ds', b1) <- goJoinDefs blk [] ds
+          (body', b2) <- visit b1 body
+          freshPure (CJoinRec kind ds' body', b2)
+        CJump j args -> do
+          (args', b1) <- goList blk [] args
+          freshPure (CJump j args', b1)
+        CCase scrut mb rep alts -> do
+          (scrut', b1) <- visit blk scrut
+          (alts', b2) <- goAlts b1 [] alts
+          freshPure (CCase scrut' mb rep alts', b2)
+        _ -> freshPure (expression, blk)
+
+specializeBodyWithBlocked :: IntSet -> XName -> XName -> XName -> Int -> CoreExpr -> CoreExpr -> Fresh (CoreExpr, IntSet)
+specializeBodyWithBlocked blk original specialized key arity callback expression =
+  case applications expression of
+    (CVar self, CVar argument : remaining) ->
+      if eqName self original && eqName argument key && L.length remaining == arity
+        then
+          let goArgs b rev xs = case xs of
+                [] -> freshPure (L.reverse rev, b)
+                a : rest -> do
+                  (a', b1) <- specializeBodyWithBlocked b original specialized key arity callback a
+                  goArgs b1 (a' : rev) rest
+           in do
+                (args', blk1) <- goArgs blk [] remaining
+                freshPure (IR.mkApp (CVar specialized) args', blk1)
+        else specializeOtherWithBlocked blk original specialized key arity callback expression
+    _ -> specializeOtherWithBlocked blk original specialized key arity callback expression
+
+specializeOtherWithBlocked :: IntSet -> XName -> XName -> XName -> Int -> CoreExpr -> CoreExpr -> Fresh (CoreExpr, IntSet)
+specializeOtherWithBlocked blk original specialized key arity callback expression =
+  case expression of
+    CVar name -> if eqName name key then copyIntBlocked blk IM.empty callback else freshPure (expression, blk)
+    _ -> childrenWithBlocked (\b -> specializeBodyWithBlocked b original specialized key arity callback) blk expression
+
+specializeCallWithBlocked :: IntSet -> XName -> CoreExpr -> CoreExpr -> [CoreExpr] -> Fresh (CoreExpr, IntSet)
+specializeCallWithBlocked blk name rhs callback arguments = do
+  specialized <- freshName
+  (copied, blk1) <- copyIntBlocked blk IM.empty rhs
+  case IR.lambdasWithRep copied of
+    ((key, _) : parameters, body) -> do
+      (replaced, blk2) <- specializeBodyWithBlocked blk1 name specialized key (L.length parameters) callback body
+      freshPure
+        ( CLetRec
+            [(specialized, RepPtr, IR.mkLam parameters replaced)]
+            (IR.mkApp (CVar specialized) arguments),
+          blk2
+        )
+    _ -> freshPure (IR.mkApp (CVar name) (callback : arguments), blk1)
+
+-- Blocked-aware higher-order specialization: propagates blockedIds across
+-- specializeCall clones and guards exposeWorkerAlias against duplicating
+-- blocked bindings or values referencing blocked identities.
+specializeHigherOrderWithBlocked :: IntSet -> CoreExpr -> Fresh (CoreExpr, IntSet)
+specializeHigherOrderWithBlocked blocked0 expression =
+  if IS.null blocked0
+    then do
+      res <- specializeHigherOrder expression
+      freshPure (res, blocked0)
+    else do
+      seed <- freshSeed
+      let limit = L.advanceIdentity seed 16384
+          definitions = collectSpecializationDefinitions IM.empty expression
+          visit blk expr = do
+            (normalized, blk1) <- childrenWithBlocked visit blk expr
+            used <- freshSeed
+            case applications normalized of
+              (CVar name, callback : args) ->
+                if used >= limit || IS.member (nameId name) blk1
+                  then freshPure (normalized, blk1)
+                  else case IM.lookup (nameId name) definitions of
+                    Nothing -> freshPure (normalized, blk1)
+                    Just rhs ->
+                      case lambdas rhs of
+                        (first : _ : rest, body) ->
+                          if ( (L.length args == (1 + L.length rest))
+                                 && ( (remainingSize 128 rhs >= 0)
+                                        && ( staticParameterUseInt definitions first callback body
+                                               && (occurrences 1 name body /= 0)
+                                           )
+                                    )
+                             )
+                            then specializeCallWithBlocked blk1 name rhs callback args
+                            else freshPure (normalized, blk1)
+                        _ -> freshPure (normalized, blk1)
+              (CLet name RepPtr value@(CApp _ _) body, []) ->
+                if IS.member (nameId name) blk1
+                  || L.not (IS.null (IS.intersection blk1 (freeIds IS.empty IS.empty value)))
+                  then freshPure (normalized, blk1)
+                  else freshPure (exposeWorkerAlias definitions normalized name value body, blk1)
+              _ -> freshPure (normalized, blk1)
+       in visit blocked0 expression
 
 iterationsOwned :: Map String (Maybe Int) -> Int -> CoreExpr -> Fresh CoreExpr
 iterationsOwned = iterationsOwnedFor False
@@ -5134,6 +6334,22 @@ longDeclarationFunction expression =
         _ -> enough 16 term
    in case expression of CLam _ _ body -> afterArguments body; _ -> False
 
+cachedFunctionBodyWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (UseTree, IntMap StableRhs, TailState)
+cachedFunctionBodyWithTail classify allowTailRound st previous current expression = case expression of
+  CLam name rep body -> do
+    (normalized, cache, st1) <- cachedFunctionBodyWithTail classify allowTailRound st previous current body
+    (result, blk1) <- rewriteUsedForWithBlocked (tailBlocked st1) True (useAbsRep name rep normalized)
+    let end = withTailBlocked blk1 st1
+    freshPure (result, cache, if tailBudget st1 < tailBudget st then markChargedLambda name end else end)
+  _ -> cachedDeclarationPassWithTail classify allowTailRound True st previous current expression
+
 -- Follow the normal postorder and rewrite of each lambda. The cache only
 -- records complete RHS results for which the fresh counter did not advance.
 cachedFunctionBody ::
@@ -5149,12 +6365,56 @@ cachedFunctionBodyWithUse ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (UseTree, IntMap StableRhs)
-cachedFunctionBodyWithUse classify previous current expression = case expression of
-  CLam name rep body -> do
-    (normalized, cache) <- cachedFunctionBodyWithUse classify previous current body
-    result <- rewriteUsedFor True (useAbsRep name rep normalized)
-    freshPure (result, cache)
-  _ -> cachedDeclarationPassWithUse classify previous current expression
+cachedFunctionBodyWithUse classify previous current expression = do
+  (res, cache, _) <- cachedFunctionBodyWithTail classify False emptyTailState previous current expression
+  freshPure (res, cache)
+
+normalizeStableRhsWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  XName ->
+  CoreExpr ->
+  Fresh (UseTree, IntMap StableRhs, TailState)
+normalizeStableRhsWithTail classify allowTailRound inFunction st previous current name value =
+  let identity = nameId name
+      entrySt =
+        if inFunction
+          then st
+          else withTailBudget (if allowTailRound then 384 else 0) st
+      finishSt rawSt =
+        let blk0 = tailBlocked rawSt
+            blk1 = if tailBudget rawSt < tailBudget entrySt then IS.insert identity blk0 else blk0
+         in if inFunction
+              then withTailBlocked blk1 rawSt
+              else withTailBlocked blk1 (withTailBudget 0 rawSt)
+      save normalized entry outSt =
+        let indexed = IM.insert identity entry current
+         in seq indexed (freshPure (normalized, indexed, outSt))
+      normalize = do
+        before <- freshSeed
+        (normalized, rawSt) <- passCheckedWith entrySt value
+        after <- freshSeed
+        let outSt = finishSt rawSt
+        if before == after && remainingSize 31 value < 0 && L.not (IS.member identity (tailBlocked outSt))
+          then save normalized (StableRhs value normalized) outSt
+          else freshPure (normalized, current, outSt)
+   in if longDeclarationFunction value
+        then do
+          (normalized, cache, rawSt) <- cachedFunctionBodyWithTail classify allowTailRound entrySt previous current value
+          freshPure (normalized, cache, finishSt rawSt)
+        else
+          if IS.member identity (tailBlocked entrySt)
+            then normalize
+            else case IM.lookup identity previous of
+              Just entry@(StableRhs input normalized) ->
+                if sameStableInput input value
+                  then save normalized entry (finishSt entrySt)
+                  else normalize
+              Nothing -> normalize
 
 normalizeStableRhs ::
   IntMap StableRhs ->
@@ -5171,26 +6431,25 @@ normalizeStableRhsWithUse ::
   XName ->
   CoreExpr ->
   Fresh (UseTree, IntMap StableRhs)
-normalizeStableRhsWithUse classify previous current name value =
-  let identity = nameId name
-      save normalized entry =
-        let indexed = IM.insert identity entry current
-         in seq indexed (freshPure (normalized, indexed))
-      normalize = do
-        before <- freshSeed
-        normalized <- passOwnedFor True value
-        after <- freshSeed
-        if before == after && remainingSize 31 value < 0
-          then save normalized (StableRhs value normalized)
-          else freshPure (normalized, current)
-   in if longDeclarationFunction value
-        then cachedFunctionBodyWithUse classify previous current value
-        else case IM.lookup identity previous of
-          Just entry@(StableRhs input normalized) ->
-            if sameStableInput input value
-              then save normalized entry
-              else normalize
-          Nothing -> normalize
+normalizeStableRhsWithUse classify previous current name value = do
+  (res, cache, _) <- normalizeStableRhsWithTail classify False False emptyTailState previous current name value
+  freshPure (res, cache)
+
+stableBindingGroupWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  [(XName, RuntimeRep, CoreExpr)] ->
+  Fresh ([(XName, RuntimeRep, UseTree)], IntMap StableRhs, TailState)
+stableBindingGroupWithTail classify allowTailRound inFunction st previous current bindings = case bindings of
+  [] -> freshPure ([], current, st)
+  (name, rep, value) : rest -> do
+    (normalized, found, st1) <- normalizeStableRhsWithTail classify allowTailRound inFunction st previous current name value
+    (following, cached, st2) <- stableBindingGroupWithTail classify allowTailRound inFunction st1 previous found rest
+    freshPure ((name, rep, normalized) : following, cached, st2)
 
 stableBindingGroup ::
   IntMap StableRhs ->
@@ -5205,12 +6464,56 @@ stableBindingGroupWithUse ::
   IntMap StableRhs ->
   [(XName, RuntimeRep, CoreExpr)] ->
   Fresh ([(XName, RuntimeRep, UseTree)], IntMap StableRhs)
-stableBindingGroupWithUse classify previous current bindings = case bindings of
-  [] -> freshPure ([], current)
-  (name, rep, value) : rest -> do
-    (normalized, found) <- normalizeStableRhsWithUse classify previous current name value
-    (following, cached) <- stableBindingGroupWithUse classify previous found rest
-    freshPure ((name, rep, normalized) : following, cached)
+stableBindingGroupWithUse classify previous current bindings = do
+  (res, cache, _) <- stableBindingGroupWithTail classify False False emptyTailState previous current bindings
+  freshPure (res, cache)
+
+cachedDeclarationPassWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (UseTree, IntMap StableRhs, TailState)
+cachedDeclarationPassWithTail classify allowTailRound inFunction st previous current expression =
+  let leafSt =
+        if inFunction
+          then st
+          else withTailBudget (if allowTailRound then 384 else 0) st
+      finishLeaf rawSt =
+        if inFunction
+          then rawSt
+          else withTailBudget 0 rawSt
+   in case expression of
+        CLam _ _ _ ->
+          if longDeclarationFunction expression
+            then do
+              (res, cache, rawSt) <- cachedFunctionBodyWithTail classify allowTailRound leafSt previous current expression
+              freshPure (res, cache, finishLeaf rawSt)
+            else do
+              (normalized, rawSt) <- passCheckedWith leafSt expression
+              freshPure (normalized, current, finishLeaf rawSt)
+        CApp function argument ->
+          if longDeclarationFunction argument
+            then do
+              (fn, st1) <- passCheckedWith leafSt function
+              (arg, cache, st2) <- cachedFunctionBodyWithTail classify allowTailRound st1 previous current argument
+              case rewriteCheckedApplication st1 st2 fn arg of
+                (result, st3) -> freshPure (result, cache, finishLeaf st3)
+            else do
+              (normalized, rawSt) <- passCheckedWith leafSt expression
+              freshPure (normalized, current, finishLeaf rawSt)
+        CLet _ _ _ _ -> do
+          (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
+          freshPure (materializeSpine spine, cached, spineTailState spine)
+        CLetRec _ _ -> do
+          (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
+          freshPure (materializeSpine spine, cached, spineTailState spine)
+        _ -> do
+          (result, rawSt) <- passCheckedWith leafSt expression
+          freshPure (result, current, finishLeaf rawSt)
 
 cachedDeclarationPass ::
   IntMap StableRhs ->
@@ -5225,28 +6528,29 @@ cachedDeclarationPassWithUse ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (UseTree, IntMap StableRhs)
-cachedDeclarationPassWithUse classify previous current expression = case expression of
-  CLam _ _ _ ->
-    if longDeclarationFunction expression
-      then cachedFunctionBodyWithUse classify previous current expression
-      else do normalized <- passOwnedFor True expression; freshPure (normalized, current)
-  CApp function argument ->
-    if longDeclarationFunction argument
-      then do
-        fn <- passOwnedFor True function
-        (arg, cache) <- cachedFunctionBodyWithUse classify previous current argument
-        result <- rewriteUsedFor True (useApp fn arg)
-        freshPure (result, cache)
-      else do normalized <- passOwnedFor True expression; freshPure (normalized, current)
+cachedDeclarationPassWithUse classify previous current expression = do
+  (res, cache, _) <- cachedDeclarationPassWithTail classify False False emptyTailState previous current expression
+  freshPure (res, cache)
+
+cachedDeclarationTermWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CoreExpr, IntMap StableRhs, TailState)
+cachedDeclarationTermWithTail classify allowTailRound inFunction st previous current expression = case expression of
   CLet _ _ _ _ -> do
-    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
-    freshPure (materializeSpine spine, cached)
+    (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
+    freshPure (materializeSpineTerm spine, cached, spineTailState spine)
   CLetRec _ _ -> do
-    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
-    freshPure (materializeSpine spine, cached)
+    (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
+    freshPure (materializeSpineTerm spine, cached, spineTailState spine)
   _ -> do
-    result <- passOwnedFor True expression
-    freshPure (result, current)
+    (normalized, cached, st1) <- cachedDeclarationPassWithTail classify allowTailRound inFunction st previous current expression
+    freshPure (useTerm normalized, cached, st1)
 
 cachedDeclarationTerm ::
   IntMap StableRhs ->
@@ -5261,16 +6565,79 @@ cachedDeclarationTermWithUse ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (CoreExpr, IntMap StableRhs)
-cachedDeclarationTermWithUse classify previous current expression = case expression of
-  CLet _ _ _ _ -> do
-    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
-    freshPure (materializeSpineTerm spine, cached)
-  CLetRec _ _ -> do
-    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
-    freshPure (materializeSpineTerm spine, cached)
-  _ -> do
-    (normalized, cached) <- cachedDeclarationPassWithUse classify previous current expression
-    freshPure (useTerm normalized, cached)
+cachedDeclarationTermWithUse classify previous current expression = do
+  (res, cache, _) <- cachedDeclarationTermWithTail classify False False emptyTailState previous current expression
+  freshPure (res, cache)
+
+collectCachedDeclarationSpineWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  [SpineFrame] ->
+  Int ->
+  ((CheckedSpine, IntMap StableRhs), Int)
+collectCachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression revSteps seed =
+  seq
+    st
+    ( seq
+        current
+        ( seq
+            seed
+            ( case expression of
+                CLet name rep value body ->
+                  case runFresh (normalizeStableRhsWithTail classify allowTailRound inFunction st previous current name value) seed of
+                    ((normalized, found, st1), seed1) ->
+                      case useChildren normalized of
+                        UseAbs _ _ _ ->
+                          case runFresh (shareLocalConditional name body) seed1 of
+                            (following, seed2) ->
+                              collectCachedDeclarationSpineWithTail
+                                classify
+                                allowTailRound
+                                inFunction
+                                st1
+                                previous
+                                found
+                                following
+                                (FrameLet name rep normalized : revSteps)
+                                seed2
+                        _ ->
+                          collectCachedDeclarationSpineWithTail
+                            classify
+                            allowTailRound
+                            inFunction
+                            st1
+                            previous
+                            found
+                            body
+                            (FrameLet name rep normalized : revSteps)
+                            seed1
+                CLetRec bindings body ->
+                  case runFresh (stableBindingGroupWithTail classify allowTailRound inFunction st previous current bindings) seed of
+                    ((normalized, found, st1), seed1) ->
+                      collectCachedDeclarationSpineWithTail
+                        classify
+                        allowTailRound
+                        inFunction
+                        st1
+                        previous
+                        found
+                        body
+                        (FrameRec normalized : revSteps)
+                        seed1
+                _ ->
+                  case runFresh (cachedDeclarationPassWithTail classify allowTailRound inFunction st previous current expression) seed of
+                    ((result, cached, stLeaf), seed1) ->
+                      let foldSt = if inFunction then stLeaf else withTailBudget 0 stLeaf
+                       in case foldSpineStepsWith classify revSteps (beginSpineWith foldSt result) seed1 of
+                            (finalSpine, seed2) -> ((finalSpine, cached), seed2)
+            )
+        )
+    )
 
 collectCachedDeclarationSpine ::
   IntMap StableRhs ->
@@ -5290,50 +6657,19 @@ collectCachedDeclarationSpineWithUse ::
   Int ->
   ((CheckedSpine, IntMap StableRhs), Int)
 collectCachedDeclarationSpineWithUse classify previous current expression revSteps seed =
-  seq
-    current
-    ( seq
-        seed
-        ( case expression of
-            CLet name rep value body ->
-              case runFresh (normalizeStableRhsWithUse classify previous current name value) seed of
-                ((normalized, found), seed1) ->
-                  case useChildren normalized of
-                    UseAbs _ _ _ ->
-                      case runFresh (shareLocalConditional name body) seed1 of
-                        (following, seed2) ->
-                          collectCachedDeclarationSpineWithUse
-                            classify
-                            previous
-                            found
-                            following
-                            (FrameLet name rep normalized : revSteps)
-                            seed2
-                    _ ->
-                      collectCachedDeclarationSpineWithUse
-                        classify
-                        previous
-                        found
-                        body
-                        (FrameLet name rep normalized : revSteps)
-                        seed1
-            CLetRec bindings body ->
-              case runFresh (stableBindingGroupWithUse classify previous current bindings) seed of
-                ((normalized, found), seed1) ->
-                  collectCachedDeclarationSpineWithUse
-                    classify
-                    previous
-                    found
-                    body
-                    (FrameRec normalized : revSteps)
-                    seed1
-            _ ->
-              case runFresh (cachedDeclarationPassWithUse classify previous current expression) seed of
-                ((result, cached), seed1) ->
-                  case foldSpineStepsWith classify revSteps (beginSpine result) seed1 of
-                    (finalSpine, seed2) -> ((finalSpine, cached), seed2)
-        )
-    )
+  collectCachedDeclarationSpineWithTail classify False False emptyTailState previous current expression revSteps seed
+
+cachedDeclarationSpineWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Bool ->
+  Bool ->
+  TailState ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CheckedSpine, IntMap StableRhs)
+cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression =
+  Fresh (\seed -> collectCachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression [] seed)
 
 cachedDeclarationSpine ::
   IntMap StableRhs ->
@@ -5349,7 +6685,7 @@ cachedDeclarationSpineWithUse ::
   CoreExpr ->
   Fresh (CheckedSpine, IntMap StableRhs)
 cachedDeclarationSpineWithUse classify previous current expression =
-  Fresh (\seed -> collectCachedDeclarationSpineWithUse classify previous current expression [] seed)
+  cachedDeclarationSpineWithTail classify False False emptyTailState previous current expression
 
 -- No projection can start in a subtree without a case whose original
 -- scrutinee names a known constructor. A later case can become eligible
@@ -5384,6 +6720,41 @@ projectDeclarationSpineInt = projectConstructorsInt
 projectDeclarationSpine :: Map XName ConstructorFact -> CoreExpr -> Fresh CoreExpr
 projectDeclarationSpine facts expression = projectDeclarationSpineInt (nameMapToIntMap facts) expression
 
+stableDeclarationIterationsCachedWithTail ::
+  (CheckedStats -> XName -> Int) ->
+  Map String (Maybe Int) ->
+  Int ->
+  Int ->
+  IntSet ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CoreExpr, IntMap StableRhs, Bool, IntSet)
+stableDeclarationIterationsCachedWithTail classify arities count tailRounds blockedIds previous expression =
+  if count == 0
+    then freshPure (expression, previous, False, blockedIds)
+    else do
+      let allowTail = tailRounds > 0
+          facts = collectConstructorFactsForTail allowTail True arities IM.empty expression
+      (projected, blk1) <-
+        if IM.null facts
+          then freshPure (expression, blockedIds)
+          else projectConstructorsWithBlocked blockedIds facts expression
+      let start = TailState 0 blk1 (if allowTail then facts else IM.empty)
+      (next, cached, stAfter) <-
+        cachedDeclarationTermWithTail classify allowTail False start previous IM.empty projected
+      let blk2 = tailBlocked stAfter
+      if X.equalErased expression next
+        then freshPure (expression, cached, True, blk2)
+        else
+          stableDeclarationIterationsCachedWithTail
+            classify
+            arities
+            (count - 1)
+            (if tailRounds > 0 then tailRounds - 1 else 0)
+            blk2
+            cached
+            next
+
 stableDeclarationIterationsCached ::
   Map String (Maybe Int) ->
   Int ->
@@ -5399,16 +6770,10 @@ stableDeclarationIterationsCachedWithUse ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (CoreExpr, IntMap StableRhs, Bool)
-stableDeclarationIterationsCachedWithUse classify arities count previous expression =
-  if count == 0
-    then freshPure (expression, previous, False)
-    else do
-      let facts = collectConstructorFactsInt True arities IM.empty expression
-      projected <- if IM.null facts then freshPure expression else projectDeclarationSpineInt facts expression
-      (next, cached) <- cachedDeclarationTermWithUse classify previous IM.empty projected
-      if X.equalErased expression next
-        then freshPure (expression, cached, True)
-        else stableDeclarationIterationsCachedWithUse classify arities (count - 1) cached next
+stableDeclarationIterationsCachedWithUse classify arities count previous expression = do
+  (res, cached, converged, _) <-
+    stableDeclarationIterationsCachedWithTail classify arities count 0 IS.empty previous expression
+  freshPure (res, cached, converged)
 
 stableDeclarationIterations :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> CoreExpr -> Fresh CoreExpr
 stableDeclarationIterations arities count previous expression = do
@@ -5554,14 +6919,14 @@ optimizeLetSharing checked cleanInput expression =
     result <-
       if checked
         then do
-          (simple, cached, converged) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 IM.empty lifted
+          (simple, cached, converged, blk1) <- stableDeclarationIterationsCachedWithTail indexedSpineUseClass arities 16 2 IS.empty IM.empty lifted
           beforeSpec <- freshSeed
-          specialized <- specializeHigherOrder simple
+          (specialized, blk2) <- specializeHigherOrderWithBlocked blk1 simple
           afterSpec <- freshSeed
           if converged && beforeSpec == afterSpec
             then freshPure specialized
             else do
-              (final, _, _) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 cached specialized
+              (final, _, _, _) <- stableDeclarationIterationsCachedWithTail indexedSpineUseClass arities 16 0 blk2 cached specialized
               freshPure final
         else do
           simple <- iterationsOwnedFor False arities 16 lifted
@@ -6318,15 +7683,15 @@ optimizeCheckedOriginsWith trackAll tracked expression =
                       recursive <- fixedPointsWithFields (closedFields clean) clean
                       let arities = constructorArities recursive
                       lifted <- liftConstructorFieldsFor True arities recursive
-                      (simple, cached, converged) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 IM.empty lifted
+                      (simple, cached, converged, blk1) <- stableDeclarationIterationsCachedWithTail indexedSpineUseClass arities 16 2 IS.empty IM.empty lifted
                       beforeSpec <- freshSeed
-                      specialized <- specializeHigherOrder simple
+                      (specialized, blk2) <- specializeHigherOrderWithBlocked blk1 simple
                       afterSpec <- freshSeed
                       result <-
                         if converged && beforeSpec == afterSpec
                           then freshPure specialized
                           else do
-                            (final, _, _) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 cached specialized
+                            (final, _, _, _) <- stableDeclarationIterationsCachedWithTail indexedSpineUseClass arities 16 0 blk2 cached specialized
                             freshPure final
                       scopeSharedCalls False IM.empty result
                in case runFresh workAfterUnique seed1 of

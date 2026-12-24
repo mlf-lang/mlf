@@ -1952,15 +1952,20 @@ contifyCore insideFn ctx protected expr =
                             if count == 0
                               then body'
                               else
-                                if remainingCoreSize 2048 rhs >= 0 && remainingCoreSize 4096 body' >= 0
-                                  then
-                                    CJoin
-                                      JoinPure
-                                      n
-                                      []
-                                      (contifyCore True JoinPure protected rhs)
-                                      (rewriteTailToJumps JoinPure (IS.singleton (X.nameId n)) body')
-                                  else CLet n rep (visitNonTail rhs) body'
+                                let bodyFits = remainingCoreSize 4096 body' >= 0
+                                    rhsFits =
+                                      remainingCoreSize 2048 rhs
+                                        >= 0
+                                        || (remainingCoreSize 256 body' >= 0 && remainingCoreSize 16384 rhs >= 0)
+                                 in if bodyFits && rhsFits
+                                      then
+                                        CJoin
+                                          JoinPure
+                                          n
+                                          []
+                                          (contifyCore True JoinPure protected rhs)
+                                          (rewriteTailToJumps JoinPure (IS.singleton (X.nameId n)) body')
+                                      else CLet n rep (visitNonTail rhs) body'
                           Nothing -> CLet n rep (visitNonTail rhs) body'
                   else CLet n rep (visitNonTail rhs) (visit body)
             else CLet n rep (visitNonTail rhs) (visit body)

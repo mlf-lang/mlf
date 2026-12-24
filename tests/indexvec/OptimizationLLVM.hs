@@ -585,7 +585,7 @@ checkedWitnessChecks = do
         , ("recursive group", mutual, [(u,(0,0,False)),(v,(0,0,False)),(x,(2,2,True))])
         ]
   forM_ cases $ \(label,term,expected) -> do
-    let (O.CheckedSpine _ _ _ stats _,_) = O.runFresh (O.passSpineChecked term) 100
+    let (O.CheckedSpine _ _ _ stats _ _,_) = O.runFresh (O.passSpineChecked term) 100
     forM_ expected $ \(i,want) -> do
       let query = T.XName i "different hint"
       check (label ++ " at " ++ show i) want
@@ -1364,8 +1364,8 @@ intMapProjectionChecks = do
           [1 .. deepN]
       deepMaterializeSpine =
         case O.beginSpine (O.indexUses (prim T.PAddInt [var deepN, var 9001])) of
-          O.CheckedSpine base _ reps stats legacy ->
-            O.CheckedSpine base deepMaterializeFrames reps stats legacy
+          O.CheckedSpine base _ reps stats legacy tailSt ->
+            O.CheckedSpine base deepMaterializeFrames reps stats legacy tailSt
       deepMaterialized = O.materializeSpine deepMaterializeSpine
       deepMaterializedCounts = O.countIndex deepMaterialized
       deepCheckedMatProgram =
@@ -7578,8 +7578,872 @@ prB3b1StrictDemandFusedChecks = do
     [86006] (map O.nameId (D.wdOrderedPrefix wdCallerLazy))
   check "B3b-1 interproc: LazyPair Int Int caller Demand complete=False" False (D.wdComplete wdCallerLazy)
 
+pr460TailWrapperChecks :: IO ()
+pr460TailWrapperChecks = do
+  let ifE c y n = IR.CApp (IR.CApp (IR.CApp (IR.CPrim T.PIfThenElse) c) y) n
+      appsE = IR.mkApp
+      nodeCount :: IR.CoreExpr -> H.Int
+      nodeCount e =
+        let go term = case term of
+              IR.CLam _ _ b -> 1 + go b
+              IR.CApp f a -> 1 + go f + go a
+              IR.CLet _ _ r b -> 1 + go r + go b
+              IR.CLetRec ds b -> 1 + sum [go r | (_, _, r) <- ds] + go b
+              IR.CJoin _ _ _ r b -> 1 + go r + go b
+              IR.CJoinRec _ ds b -> 1 + sum [go r | (_, _, r) <- ds] + go b
+              IR.CJump _ as -> 1 + sum (map go as)
+              IR.CCase s _ _ alts -> 1 + go s + sum [go b | IR.CoreAlt _ b <- alts]
+              _ -> 1
+         in go e
+      -- Build an opaque non-atom expression with exact node count `k` (k >= 3, odd or even).
+      -- PAddInt x y has 5 nodes: App (App (Prim PAddInt) x) y.
+      -- Each nested (+ 1) adds 4 nodes: App (App (Prim PAddInt) acc) (CInt 1).
+      -- Each unary App (CVar f) acc adds 2 nodes.
+      mkExactExpr :: H.Int -> IR.CoreExpr -> IR.CoreExpr
+      mkExactExpr target base
+        | target <= nodeCount base = base
+        | otherwise =
+            let diff = target - nodeCount base
+                step cur d
+                  | d <= 0 = cur
+                  | d == 2 = appE (var 99001) cur
+                  | d == 3 =
+                      caseE
+                        (intLit 0)
+                        [ IR.CoreAlt (T.XConstructorPattern "A" []) cur,
+                          IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 0)
+                        ]
+                  | odd d =
+                      step
+                        ( caseE
+                            (intLit 0)
+                            [ IR.CoreAlt (T.XConstructorPattern "A" []) cur,
+                              IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 0)
+                            ]
+                        )
+                        (d - 3)
+                  | otherwise = step (appE (var 99001) cur) (d - 2)
+             in step base diff
+      hasJoinNamed :: H.Int -> IR.CoreExpr -> Bool
+      hasJoinNamed jid term = case term of
+        IR.CJoin _ j _ r b -> O.nameId j == jid || hasJoinNamed jid r || hasJoinNamed jid b
+        IR.CJoinRec _ ds b -> any (\(j, _, r) -> O.nameId j == jid || hasJoinNamed jid r) ds || hasJoinNamed jid b
+        IR.CLam _ _ b -> hasJoinNamed jid b
+        IR.CApp f a -> hasJoinNamed jid f || hasJoinNamed jid a
+        IR.CLet _ _ r b -> hasJoinNamed jid r || hasJoinNamed jid b
+        IR.CLetRec ds b -> any (\(_, _, r) -> hasJoinNamed jid r) ds || hasJoinNamed jid b
+        IR.CCase s _ _ alts -> hasJoinNamed jid s || any (\(IR.CoreAlt _ b) -> hasJoinNamed jid b) alts
+        IR.CJump _ as -> any (hasJoinNamed jid) as
+        _ -> False
+      hasLetNamed :: H.Int -> IR.CoreExpr -> Bool
+      hasLetNamed lid term = case term of
+        IR.CLet n _ r b -> O.nameId n == lid || hasLetNamed lid r || hasLetNamed lid b
+        IR.CLetRec ds b -> any (\(n, _, r) -> O.nameId n == lid || hasLetNamed lid r) ds || hasLetNamed lid b
+        IR.CLam _ _ b -> hasLetNamed lid b
+        IR.CApp f a -> hasLetNamed lid f || hasLetNamed lid a
+        IR.CJoin _ _ _ r b -> hasLetNamed lid r || hasLetNamed lid b
+        IR.CJoinRec _ ds b -> any (\(_, _, r) -> hasLetNamed lid r) ds || hasLetNamed lid b
+        IR.CCase s _ _ alts -> hasLetNamed lid s || any (\(IR.CoreAlt _ b) -> hasLetNamed lid b) alts
+        IR.CJump _ as -> any (hasLetNamed lid) as
+        _ -> False
+      countLamWith :: (IR.CoreExpr -> Bool) -> IR.CoreExpr -> Int
+      countLamWith p term =
+        let here = if p term then 1 else 0
+         in here + case term of
+              IR.CLam _ _ b -> countLamWith p b
+              IR.CApp f a -> countLamWith p f + countLamWith p a
+              IR.CLet _ _ r b -> countLamWith p r + countLamWith p b
+              IR.CLetRec ds b -> sum [countLamWith p r | (_, _, r) <- ds] + countLamWith p b
+              IR.CJoin _ _ _ r b -> countLamWith p r + countLamWith p b
+              IR.CJoinRec _ ds b -> sum [countLamWith p r | (_, _, r) <- ds] + countLamWith p b
+              IR.CCase s _ _ alts -> countLamWith p s + sum [countLamWith p b | IR.CoreAlt _ b <- alts]
+              IR.CJump _ as -> sum (map (countLamWith p) as)
+              _ -> 0
+      -- Build a multi-free-var tail-forwarding wrapper of EXACT CoreExpr node count `k` (>= 11).
+      -- Base shape: \b -> if cond then errExpr else b
+      --   CLam(1) + CApp*3(3) + PIf(1) + cond(1) + errExpr(m) + b(1) = 7 + m.
+      --   To ensure branchesToFreeValues = True, use `cond = CVar cId` and `errExpr` mentioning `errId` (>= 2 free vars).
+      --   Base errExpr = CApp (CVar errId) (CInt 1) has 3 nodes -> total 10 nodes.
+      --   With `mkExactExpr (k - 7) (appE (var errId) (intLit 1))` we hit any exact k >= 10!
+      mkTailWrapper :: H.Int -> H.Int -> H.Int -> H.Int -> IR.CoreExpr
+      mkTailWrapper targetNodes paramId condId errId =
+        let errBase = appE (var errId) (intLit 1)
+            errBody = mkExactExpr (targetNodes - 7) errBase
+         in lamE (name paramId) (ifE (var condId) errBody (var paramId))
+      -- Helper to build a local function containing a wrapper `w` called `nUses` times
+      -- inside a multi-branch body (without triggering shareLocalConditional's exact 2-arm collapse).
+      mkUseChain :: H.Int -> Int -> IR.CoreExpr
+      mkUseChain wId nUses =
+        let mkCall idx = appE (var wId) (appE (var 98000) (intLit (fromIntegral idx)))
+            go i
+              | i >= nUses = mkCall i
+              | otherwise = ifE (appE (var 98001) (intLit (fromIntegral i))) (mkCall i) (go (i + 1))
+         in if nUses == 2
+              then
+                ifE
+                  (appE (var 98001) (intLit 1))
+                  (ifE (appE (var 98001) (intLit 2)) (mkCall 1) (intLit 0))
+                  (mkCall 2)
+              else go 1
+
+  -- =========================================================================
+  -- T1 (P1-1): Core.hs:1955 16384 relaxation & bounds (|body'| <= 256, |rhs| <= 16384)
+  -- =========================================================================
+  let t1Rhs2600 = mkExactExpr 2600 (appE (var 91001) (var 91002))
+      t1Rhs16385 = mkExactExpr 16385 (appE (var 91001) (var 91002))
+      t1BodySmall = ifE (var 91003) (var 91010) (ifE (var 91004) (intLit 0) (var 91010))
+      -- Exact 256-node and 257-node guard bodies with 2 tail uses of 91010:
+      -- ifE cond errBranch (var 91010): 6 + nodeCount cond + nodeCount errBranch
+      -- Choose cond = mkExactExpr (N - 10) (var 91003), errBranch = ifE (var 91004) (intLit 0) (var 91010) (7 nodes):
+      -- wait: ifE (cond) (ifE c2 0 v) v -> 4 + nodeCount cond + 7 + 1 = 12 + nodeCount cond.
+      mkGuardBody exactN =
+        let condExpr = mkExactExpr (exactN - 12) (var 91003)
+         in ifE condExpr (ifE (var 91004) (intLit 0) (var 91010)) (var 91010)
+      t1Body256 = mkGuardBody 256
+      t1Body257 = mkGuardBody 257
+      t1Wrap rhs b = lamE (name 91000) (letE (name 91010) rhs b)
+      t1OutPass = Core.contifyCore False IR.JoinPure IS.empty (t1Wrap t1Rhs2600 t1Body256)
+      t1OutBody257 = Core.contifyCore False IR.JoinPure IS.empty (t1Wrap t1Rhs2600 t1Body257)
+      t1OutRhs16385 = Core.contifyCore False IR.JoinPure IS.empty (t1Wrap t1Rhs16385 t1BodySmall)
+  check "T1 exact nodeCount t1Rhs2600" 2600 (nodeCount t1Rhs2600)
+  check "T1 exact nodeCount t1Rhs16385" 16385 (nodeCount t1Rhs16385)
+  check "T1 exact nodeCount t1Body256" 256 (nodeCount t1Body256)
+  check "T1 exact nodeCount t1Body257" 257 (nodeCount t1Body257)
+  check "T1 Core.hs:1955 contifies |rhs|=2600 (>2048) with |body'|=256 (<=256)" True (hasJoinNamed 91010 t1OutPass)
+  check "T1 Core.hs:1955 rejects |rhs|=2600 when |body'|=257 (>256)" False (hasJoinNamed 91010 t1OutBody257)
+  check "T1 Core.hs:1955 rejects |rhs|=16385 (>16384) even with small body'" False (hasJoinNamed 91010 t1OutRhs16385)
+
+  -- =========================================================================
+  -- T2 (P1-1): Exact 4096 vs 4097 boundary on surviving Core.hs:1950/1955 limits
+  -- =========================================================================
+  -- Outer 0-arg CLet (id 91100) whose body contains an inner contified CJoin (id 91101)
+  -- whose RHS + body combined has exact node count 4096 vs 4097.
+  -- Inner join: CJoin JoinPure 91101 [] innerRhs (ifE c2 (CJump 91101 []) (CJump 91101 []))
+  --   innerBody (ifE c2 (var 91101) (var 91101)) = 4 + 1 + 1 + 1 = 7 nodes (becomes 7 nodes with CJump [] too).
+  --   Wait: outer CLet 91100 checks `hasTailBranch 8 body` on raw body `CLet 91101 innerRhs (ifE c2 (var 91101) (var 91101))` -> depth 1 <= 7 -> True!
+  --   Then `body' = visit body` turns inner CLet 91101 into CJoin JoinPure 91101 [] innerRhs' (ifE c2 (CJump 91101 []) (CJump 91101 [])).
+  --   Node count of `body'` = 1 (CJoin) + nodeCount innerRhs' + 7 = 8 + nodeCount innerRhs'.
+  --   Inside innerRhs', place `ifE cond (var 91100) (var 91100)` padded to exact total `target - 8`.
+  --   Note: `checkTailCall0Bounded 4096` traverses every node of `body'` (costing 1 per AST node, except `PIfThenElse` matches `CApp (CApp (CApp (CPrim PIfThenElse) cond) y) n` in ONE step, so it consumes slightly FEWER fuel steps than `remainingCoreSize`!).
+  --   Therefore at nodeCount(body') == 4096, BOTH `checkTailCall0Bounded 4096` AND `remainingCoreSize 4096 body'` succeed;
+  --   at nodeCount(body') == 4097, `remainingCoreSize 4096 body' == -1` rejects!
+  let mkOuter4096 targetBodyNodes =
+        let innerCond = mkExactExpr (targetBodyNodes - 8 - 6) (var 91105)
+            innerRhs = ifE innerCond (var 91100) (var 91100)
+            innerLet = letE (name 91101) innerRhs (ifE (var 91106) (var 91101) (var 91101))
+            outerRhs = appE (var 91107) (var 91108)
+         in lamE (name 91109) (letE (name 91100) outerRhs innerLet)
+      t2Prog4096 = mkOuter4096 4096
+      t2Prog4097 = mkOuter4096 4097
+      t2Out4096 = Core.contifyCore False IR.JoinPure IS.empty t2Prog4096
+      t2Out4097 = Core.contifyCore False IR.JoinPure IS.empty t2Prog4097
+      -- Verify exact body' size for 4096 and 4097 cases
+      innerBody4096 = case t2Prog4096 of IR.CLam _ _ (IR.CLet _ _ _ b) -> Core.contifyCore True IR.JoinPure IS.empty b; _ -> intLit 0
+      innerBody4097 = case t2Prog4097 of IR.CLam _ _ (IR.CLet _ _ _ b) -> Core.contifyCore True IR.JoinPure IS.empty b; _ -> intLit 0
+  check "T2 exact body' nodeCount 4096" 4096 (nodeCount innerBody4096)
+  check "T2 exact body' nodeCount 4097" 4097 (nodeCount innerBody4097)
+  check "T2 remainingCoreSize 4096 on 4096 == 0" 0 (Core.remainingCoreSize 4096 innerBody4096)
+  check "T2 remainingCoreSize 4096 on 4097 == -1" (-1) (Core.remainingCoreSize 4096 innerBody4097)
+  check "T2 outer 0-arg CLet contifies at exact 4096 boundary" True (hasJoinNamed 91100 t2Out4096)
+  check "T2 outer 0-arg CLet stays CLet at exact 4097 boundary" False (hasJoinNamed 91100 t2Out4097)
+  check "T2 inner join 91101 still contified in 4097 case" True (hasJoinNamed 91101 t2Out4097)
+
+  -- =========================================================================
+  -- T3 (P1-2): Queued saturation, shadowing, and multiplicity checks
+  -- =========================================================================
+  let t3W = name 91200
+      t3Q = name 91201
+      t3SatTree = O.indexUses (ifE (var 91202) (appE (var 91200) (intLit 1)) (appE (var 91200) (intLit 2)))
+      t3EscTree = O.indexUses (ifE (var 91202) (appE (var 91200) (intLit 1)) (appE (var 91203) (var 91200)))
+      t3UnsatTree = O.indexUses (appE (var 91200) (intLit 1)) -- arity-2 called with 1 arg
+      -- Shadowing tree: 1 real saturated call + 4 shadowed occurrences (CLam, CLet, CCase pat, CJoin param)
+      t3ShadowTree =
+        O.indexUses
+          ( appsE
+              (var 91205)
+              [ appE (var 91200) (intLit 1),
+                lamE t3W (var 91200),
+                letE t3W (intLit 9) (var 91200),
+                caseE (var 91206) [IR.CoreAlt (T.XConstructorPattern "K" [T.Just t3W]) (var 91200)],
+                IR.CJoin IR.JoinPure (name 91207) [(IR.RepPtr, t3W)] (var 91200) (IR.CJump (name 91207) [intLit 0])
+              ]
+          )
+      t3BaseEmpty = O.indexUses (intLit 0)
+      t3StatsMult3Sat = O.updateStats (O.nameId t3Q) 3 t3SatTree (O.beginStats t3BaseEmpty)
+      t3StatsMult3Esc = O.updateStats (O.nameId t3Q) 3 t3EscTree (O.beginStats t3BaseEmpty)
+      t3StatsMult3Unsat = O.updateStats (O.nameId t3Q) 3 t3UnsatTree (O.beginStats t3BaseEmpty)
+      t3StatsMult2Shadow = O.updateStats (O.nameId t3Q) 2 t3ShadowTree (O.beginStats t3BaseEmpty)
+      toMaybe m = case m of
+        T.Nothing -> Nothing
+        T.Just v -> Just v
+  check "T3 queued mult=3 x 2 saturated calls: statsExactCount == 6" 6 (O.statsExactCount t3StatsMult3Sat t3W)
+  check
+    "T3 queued mult=3 x 2 saturated calls: statsSaturatedCount == Just 6"
+    (Just 6)
+    (toMaybe (O.statsSaturatedCount t3StatsMult3Sat t3W 1))
+  check
+    "T3 queued mult=3 with 1 escaped bare use: statsSaturatedCount == Nothing"
+    Nothing
+    (toMaybe (O.statsSaturatedCount t3StatsMult3Esc t3W 1))
+  check
+    "T3 queued mult=3 with 1 unsaturated arity-2 call: statsSaturatedCount == Nothing"
+    Nothing
+    (toMaybe (O.statsSaturatedCount t3StatsMult3Unsat t3W 2))
+  check
+    "T3 queued mult=2 with CLam/CLet/CCase/CJoin shadowing: statsExactCount == 2"
+    2
+    (O.statsExactCount t3StatsMult2Shadow t3W)
+  check
+    "T3 queued mult=2 with CLam/CLet/CCase/CJoin shadowing: statsSaturatedCount == Just 2"
+    (Just 2)
+    (toMaybe (O.statsSaturatedCount t3StatsMult2Shadow t3W 1))
+  -- End-to-end spine check: wrapper with escaped occurrence hidden inside a queued replacement is NOT inlined.
+  let t3EndToEndEsc =
+        lamE
+          (name 91220)
+          ( letE
+              (name 91221)
+              (mkTailWrapper 16 91222 91220 91229)
+              ( letE
+                  (name 91223)
+                  (appsE (IR.CCon "Pair") [var 91221, var 91220])
+                  (ifE (var 91220) (appE (var 91221) (var 91223)) (appE (var 91221) (intLit 0)))
+              )
+          )
+      t3OptEsc = O.optimizeChecked t3EndToEndEsc
+  check
+    "T3 end-to-end queued escape prevents tail-wrapper inlining"
+    1
+    (countLamWith (\e -> case e of IR.CLam _ _ (IR.CApp (IR.CApp (IR.CApp (IR.CPrim T.PIfThenElse) _) _) (IR.CVar _)) -> True; _ -> False) t3OptEsc)
+
+  -- =========================================================================
+  -- T4 (P1-3): isSmall mixed chain, CVar alias laundering, outer/module spine blocking
+  -- =========================================================================
+  -- Small closed lambda `f` (12 nodes, <= 24, 0 free vars => passes isSmall & branchesToFreeValues=False)
+  let mkClosedSmallLam pId =
+        lamE
+          (name pId)
+          (ifE (prim T.PEqInt [var pId, intLit 7]) (intLit 11) (intLit 13))
+      t4SmallF = mkClosedSmallLam 91301
+      -- w calls f twice in its error branch: w b = if c then f (f 1) else b
+      t4W fId = lamE (name 91302) (ifE (var 91303) (appE (var fId) (appE (var fId) (intLit 1))) (var 91302))
+      -- (a) Same spine: f then w (3 uses so shareLocalConditional does not collapse w to 1 use)
+      t4SameSpine =
+        lamE
+          (name 91303)
+          ( letE
+              (name 91304)
+              t4SmallF
+              ( letE
+                  (name 91305)
+                  (t4W 91304)
+                  (mkUseChain 91305 3)
+              )
+          )
+      t4SameOpt = O.optimizeChecked t4SameSpine
+      -- (b) Alias laundering: f -> a -> w
+      t4Alias =
+        lamE
+          (name 91303)
+          ( letE
+              (name 91304)
+              t4SmallF
+              ( letE
+                  (name 91306)
+                  (var 91304)
+                  ( letE
+                      (name 91305)
+                      (t4W 91306)
+                      (mkUseChain 91305 3)
+                  )
+              )
+          )
+      t4AliasOpt = O.optimizeChecked t4Alias
+      -- (c) Module top-level f referenced by local w inside CCase
+      t4TopLevel =
+        letE
+          (name 91304)
+          t4SmallF
+          ( letE
+              (name 91307)
+              ( lamE
+                  (name 91303)
+                  ( caseE
+                      (var 91303)
+                      [ IR.CoreAlt
+                          (T.XConstructorPattern "True" [])
+                          ( letE
+                              (name 91305)
+                              (t4W 91304)
+                              (mkUseChain 91305 3)
+                          ),
+                        IR.CoreAlt (T.XDefaultPattern T.Nothing) (appE (var 91304) (intLit 7))
+                      ]
+                  )
+              )
+              (var 91307)
+          )
+      t4TopOpt = O.optimizeChecked t4TopLevel
+      isClosedSmallBody e = case e of
+        IR.CLam _ _ (IR.CApp (IR.CApp (IR.CApp (IR.CPrim T.PIfThenElse) _) (IR.CInt 11)) (IR.CInt 13)) -> True
+        _ -> False
+  check "T4-a same-spine isSmall closed lambda f stays unexpanded (1 lambda, not duplicated into w)" 1 (countLamWith isClosedSmallBody t4SameOpt)
+  check "T4-b CVar alias laundering keeps f unexpanded (1 lambda)" 1 (countLamWith isClosedSmallBody t4AliasOpt)
+  check "T4-c top-level module f referenced by inner CCase tail wrapper stays unexpanded (1 lambda)" 1 (countLamWith isClosedSmallBody t4TopOpt)
+
+  -- =========================================================================
+  -- T5 (P1-3): Nested CLam/CCase shared 384 declaration budget + deep chain & DAG <= 768
+  -- =========================================================================
+  -- Each wrapper has 30 nodes * 8 uses = 240 cost (<= 256 & <= 384).
+  -- (a) Single round (TailState 384 IS.empty): 2 sibling CCase arms share 384 -> first spends 240 (144 left),
+  --     second needs 240 > 144 so MUST stay uninlined (1 of 2 survives).
+  -- (b) Full optimizeChecked (tailRounds = 2 => <= 2 * 384 = 768): 4 sibling 240-cost wrappers across
+  --     CCase arms and nested CLam -> round 1 expands 1, round 2 expands 1, remaining 2 MUST survive!
+  let t5W1 = mkTailWrapper 30 91401 91400 91491
+      t5W2 = mkTailWrapper 30 91402 91400 91492
+      t5W3 = mkTailWrapper 30 91403 91400 91493
+      t5W4 = mkTailWrapper 30 91404 91400 91494
+      t5SharedTwo =
+        lamE
+          (name 91400)
+          ( caseE
+              (var 91400)
+              [ IR.CoreAlt (T.XConstructorPattern "A" []) (letE (name 91411) t5W1 (mkUseChain 91411 8)),
+                IR.CoreAlt (T.XConstructorPattern "B" []) (letE (name 91412) t5W2 (mkUseChain 91412 8))
+              ]
+          )
+      (t5SingleRound, _, t5SingleSt) = O.passCheckedAt (O.TailState 384 IS.empty IM.empty) t5SharedTwo 91900
+      t5SharedFour =
+        lamE
+          (name 91400)
+          ( caseE
+              (var 91400)
+              [ IR.CoreAlt (T.XConstructorPattern "A" []) (letE (name 91411) t5W1 (mkUseChain 91411 8)),
+                IR.CoreAlt (T.XConstructorPattern "B" []) (letE (name 91412) t5W2 (mkUseChain 91412 8)),
+                IR.CoreAlt (T.XConstructorPattern "C" []) (lamE (name 91415) (letE (name 91413) t5W3 (mkUseChain 91413 8))),
+                IR.CoreAlt (T.XConstructorPattern "D" []) (lamE (name 91416) (letE (name 91414) t5W4 (mkUseChain 91414 8)))
+              ]
+          )
+      t5FourOpt = O.optimizeChecked t5SharedFour
+      isTailWrapLam e = case e of
+        IR.CLam _ _ (IR.CApp (IR.CApp (IR.CApp (IR.CPrim T.PIfThenElse) _) _) (IR.CVar _)) -> True
+        _ -> False
+  check "T5 single round (384 budget) across sibling CCase arms: remaining budget == 144" 144 (O.tailBudget t5SingleSt)
+  check "T5 single round (384 budget) across sibling CCase arms: first wrapper let 91411 eliminated" False (hasLetNamed 91411 (O.useTerm t5SingleRound))
+  check "T5 single round (384 budget) across sibling CCase arms: second wrapper let 91412 retained" True (hasLetNamed 91412 (O.useTerm t5SingleRound))
+  check "T5 full optimizeChecked (2 rounds <= 768) across 4 CCase/CLam wrappers: 2 of 4 survive" 2 (countLamWith isTailWrapLam t5FourOpt)
+
+  -- Deep chain w1 -> w2 -> w3 -> w4 -> w5 -> w6 (each calls next twice)
+  let mkChainLink nextId paramId condId =
+        lamE
+          (name paramId)
+          (ifE (var condId) (appE (var nextId) (appE (var nextId) (intLit 1))) (var paramId))
+      t5Chain =
+        lamE
+          (name 91420)
+          ( letE
+              (name 91421)
+              (mkTailWrapper 16 91431 91420 91499)
+              ( letE
+                  (name 91422)
+                  (mkChainLink 91421 91432 91420)
+                  ( letE
+                      (name 91423)
+                      (mkChainLink 91422 91433 91420)
+                      ( letE
+                          (name 91424)
+                          (mkChainLink 91423 91434 91420)
+                          ( letE
+                              (name 91425)
+                              (mkChainLink 91424 91435 91420)
+                              ( letE
+                                  (name 91426)
+                                  (mkChainLink 91425 91436 91420)
+                                  (mkUseChain 91426 3)
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      t5ChainOpt = O.optimizeChecked t5Chain
+      t5ChainGrowth = nodeCount t5ChainOpt - nodeCount t5Chain
+  check "T5 deep chain w1..w6 growth bounded <= 768 (no exponential blowup)" True (t5ChainGrowth <= 768)
+
+  -- Branching DAG: d1/d2 call a/b, a/b call c
+  let mkDagNode lId rId paramId condId =
+        lamE (name paramId) (ifE (var condId) (appE (var lId) (appE (var rId) (intLit 1))) (var paramId))
+      t5Dag =
+        lamE
+          (name 91450)
+          ( letE
+              (name 91451)
+              (mkTailWrapper 16 91461 91450 91499)
+              ( letE
+                  (name 91452)
+                  (mkChainLink 91451 91462 91450)
+                  ( letE
+                      (name 91453)
+                      (mkChainLink 91451 91463 91450)
+                      ( letE
+                          (name 91454)
+                          (mkDagNode 91452 91453 91464 91450)
+                          ( letE
+                              (name 91455)
+                              (mkDagNode 91452 91453 91465 91450)
+                              (ifE (var 91450) (appE (var 91454) (appE (var 91455) (intLit 1))) (appE (var 91455) (appE (var 91454) (intLit 2))))
+                          )
+                      )
+                  )
+              )
+          )
+      t5DagOpt = O.optimizeChecked t5Dag
+      t5DagGrowth = nodeCount t5DagOpt - nodeCount t5Dag
+  check "T5 branching DAG growth bounded <= 768" True (t5DagGrowth <= 768)
+
+  -- =========================================================================
+  -- T6 (P1-3): CLetRec shadowed restart (:4351) & disabled round (tailRounds=0)
+  -- =========================================================================
+  let t6BlockedId = 91501
+      t6RecSpine0 = O.beginSpineWith (O.TailState 120 (IS.singleton t6BlockedId) IM.empty) (O.indexUses (ifE (var 91500) (appE (var t6BlockedId) (intLit 1)) (appE (var t6BlockedId) (intLit 2))))
+      -- Force shadowed = True by inserting t6BlockedId into statsRemoved or using a binding referencing a replacement
+      t6RecSpine1 =
+        case t6RecSpine0 of
+          O.CheckedSpine b fs reps st leg ts ->
+            O.CheckedSpine b fs (IM.insert 91599 (O.RepeatReplacement (O.indexUses (intLit 0))) reps) st leg ts
+      t6RecBindings = [(name t6BlockedId, IR.RepPtr, O.indexUses (lamE (name 91502) (prim T.PAddInt [var 91502, var 91599])))]
+      (t6AfterRec, _) = O.runFresh (O.delayCheckedRecSpineWith O.indexedSpineUseClass t6RecBindings t6RecSpine1) 92000
+      t6RecMat = O.useTerm (O.materializeSpine t6AfterRec)
+  check "T6 CLetRec shadowed restart preserves declBudget=120" 120 (O.tailBudget (O.spineTailState t6AfterRec))
+  check "T6 CLetRec shadowed restart preserves blockedIds" True (IS.member t6BlockedId (O.tailBlocked (O.spineTailState t6AfterRec)))
+  check "T6 CLetRec shadowed restart does not expand blocked non-atom smallValue" True (hasLetNamed t6BlockedId t6RecMat)
+
+  -- Disabled rounds (tailRounds = 0) across normal fn, CApp, CCase, nested CLam, longDeclarationFunction, stableBindingGroup, legacy entries
+  let t6Eligible21 = mkTailWrapper 21 91511 91510 91590
+      t6NormalFn = lamE (name 91510) (letE (name 91512) t6Eligible21 (mkUseChain 91512 4))
+      t6LongFn =
+        lamE
+          (name 91510)
+          ( foldr
+              (\k acc -> letE (name (91520 + k)) (appE (var 91591) (intLit k)) acc)
+              (letE (name 91512) t6Eligible21 (mkUseChain 91512 4))
+              [1 .. 18 :: H.Int]
+          )
+      t6RecGroup = letRecE [(name 91550, t6NormalFn), (name 91551, t6LongFn)] (appE (var 91550) (var 91551))
+      ((t6DisIter, _, _, _), _) = O.runFresh (O.stableDeclarationIterationsCachedWithTail O.indexedSpineUseClass M.empty 4 0 IS.empty IM.empty t6RecGroup) 93000
+      (t6LegacyPass, _) = O.runFresh (O.passOwnedUsing True t6NormalFn) 93000
+      (t6LegacyIter, _) = O.runFresh (O.iterationsOwnedFor True M.empty 4 t6NormalFn) 93000
+  check "T6 longDeclarationFunction shape confirmed" True (O.longDeclarationFunction t6LongFn)
+  check "T6 tailRounds=0 preserves both normal & longDeclarationFunction wrappers in stableBindingGroup" 2 (countLamWith isTailWrapLam t6DisIter)
+  check "T6 legacy passOwnedUsing True is fail-closed (0 tail expansion)" 1 (countLamWith isTailWrapLam t6LegacyPass)
+  check "T6 legacy iterationsOwnedFor True is fail-closed (0 tail expansion)" 1 (countLamWith isTailWrapLam t6LegacyIter)
+
+  -- =========================================================================
+  -- T7: Exact 24 / 25 / 32 / 33 node boundaries & laziness / sharing
+  -- =========================================================================
+  let runBoundary nodes uses =
+        let w = mkTailWrapper nodes 91601 91600 91690
+            prog = lamE (name 91600) (letE (name 91602) w (mkUseChain 91602 uses))
+         in (nodeCount w, countLamWith isTailWrapLam (O.optimizeChecked prog))
+      (n24a, r24_13) = runBoundary 24 13 -- 24*13 = 312 <= 320 -> inlined (0 surviving lam)
+      (_, r24_14) = runBoundary 24 14 -- 24*14 = 336 > 320  -> rejected (1 surviving lam)
+      (n25a, r25_8) = runBoundary 25 8 -- 25*8  = 200 <= 256 -> inlined
+      (_, r25_9) = runBoundary 25 9 -- uses 9 > 8         -> rejected
+      (n32a, r32_8) = runBoundary 32 8 -- 32*8  = 256 <= 256 -> inlined
+      (_, r32_9) = runBoundary 32 9 -- uses 9 > 8         -> rejected
+      (n33a, r33_2) = runBoundary 33 2 -- 33 > 32            -> rejected
+      -- Top-level module wrapper (21 nodes, 4 uses) must stay rejected
+      t7TopWrap = letE (name 91610) (mkTailWrapper 21 91611 91612 91691) (mkUseChain 91610 4)
+  check "T7 exact wrapper sizes (24,25,32,33)" (24, 25, 32, 33) (n24a, n25a, n32a, n33a)
+  check "T7 size=24 uses=13 (cost 312<=320) inlines" 0 r24_13
+  check "T7 size=24 uses=14 (cost 336>320) rejects" 1 r24_14
+  check "T7 size=25 uses=8 (cost 200<=256) inlines" 0 r25_8
+  check "T7 size=25 uses=9 (>8) rejects" 1 r25_9
+  check "T7 size=32 uses=8 (cost 256<=256) inlines" 0 r32_8
+  check "T7 size=32 uses=9 (>8) rejects" 1 r32_9
+  check "T7 size=33 uses=2 (>32) rejects" 1 r33_2
+  check "T7 top-level module 21-node wrapper stays rejected" 1 (countLamWith isTailWrapLam (O.optimizeChecked t7TopWrap))
+
+  -- Both captured values are essential: one free occurrence would send the
+  -- wrapper through the ordinary small-lambda path, bypassing the budget.
+  -- VerifyStackProbe also executes this shape with a failing fallback.
+  let t7LazyW =
+        lamE
+          (name 91620)
+          ( lamE
+              (name 91621)
+              (ifE (prim T.PEqInt [var 91620, var 91695]) (prim T.PAddInt [var 91620, var 91692]) (var 91621))
+          )
+      t7Expensive = appE (var 91693) (intLit 42)
+      t7Bot = appE (var 91694) (strLit "must-not-force")
+      t7LazyProg =
+        lamE
+          (name 91622)
+          ( letE
+              (name 91623)
+              t7LazyW
+              (ifE (var 91622) (appsE (var 91623) [t7Expensive, t7Bot]) (appsE (var 91623) [t7Expensive, intLit 9]))
+          )
+      t7LazyOpt = O.optimizeChecked t7LazyProg
+      t7Check body =
+        let prog = lamE (name 91622) (letE (name 91623) t7LazyW body)
+            (tree, _, st) = O.passCheckedAt (O.TailState 34 IS.empty IM.empty) prog 94000
+         in (hasLetNamed 91623 (O.useTerm tree), O.tailBudget st)
+      t7Use rhs = appsE (var 91623) [t7Expensive, rhs]
+      t7A = t7Use t7Bot
+      t7B = t7Use (intLit 9)
+      t7Other = t7Use (intLit 7)
+      t7Case = caseE (var 91622) [IR.CoreAlt (T.XConstructorPattern "A" []) t7A, IR.CoreAlt (T.XDefaultPattern T.Nothing) t7B]
+      -- A let-bound worker has its own tail positions. An ordinary
+      -- argument in an unevaluated let RHS does not.
+      t7Nested =
+        let worker = lamE (name 91625) (appsE (var 91623) [var 91625, t7Bot])
+            call n = appE (var 91624) (intLit n)
+         in ifE (var 91622) (letE (name 91624) worker (appsE (IR.CCon "Pair") [call 1, call 2])) t7B
+      t7Pending =
+        ifE (var 91622) (letE (name 91624) t7A (appsE (IR.CCon "Pair") [var 91624, var 91624])) t7B
+      -- A conditional wrapper such as save code = if skip then code
+      -- else append code suffix still needs a thunk on the second path.
+      t7Mixed = lamE (name 91626) (ifE (var 91695) (var 91626) (appE (var 91692) (var 91626)))
+      t7MixedProg = letE (name 91627) t7Mixed (mkUseChain 91627 2)
+      (mixedTree, _, mixedState) = O.passCheckedAt (O.TailState 34 IS.empty IM.empty) t7MixedProg 94000
+      t7Pass budget =
+        let (tree, _, st) = O.passCheckedAt (O.TailState budget IS.empty IM.empty) t7LazyProg 94000
+         in (hasLetNamed 91623 (O.useTerm tree), O.tailBudget st)
+      countSentinelCall sId e = case e of
+        IR.CApp (IR.CVar n) a -> (if O.nameId n == sId then 1 else 0) + countSentinelCall sId a
+        IR.CLam _ _ b -> countSentinelCall sId b
+        IR.CApp f a -> countSentinelCall sId f + countSentinelCall sId a
+        IR.CLet _ _ r b -> countSentinelCall sId r + countSentinelCall sId b
+        IR.CLetRec ds b -> sum [countSentinelCall sId r | (_, _, r) <- ds] + countSentinelCall sId b
+        IR.CJoin _ _ _ r b -> countSentinelCall sId r + countSentinelCall sId b
+        IR.CJoinRec _ ds b -> sum [countSentinelCall sId r | (_, _, r) <- ds] + countSentinelCall sId b
+        IR.CCase s _ _ alts -> countSentinelCall sId s + sum [countSentinelCall sId b | IR.CoreAlt _ b <- alts]
+        IR.CJump _ as -> sum (map (countSentinelCall sId) as)
+        _ -> 0
+  check "T7 two 17-node copies consume exactly 34" (False, 0) (t7Pass 34)
+  check "T7 one unit short retains the wrapper" (True, 33) (t7Pass 33)
+  check "T7 a case arm can expose the forwarded call" (False, 0) (t7Check t7Case)
+  check "T7 a nested worker has a tail position of its own" (False, 0) (t7Check t7Nested)
+  check "T7 an ordinary let RHS has no corresponding tail position" (True, 34) (t7Check t7Pending)
+  check "T7 a mixed tail and non-tail parameter must stay shared" (True, 34) (hasLetNamed 91627 (O.useTerm mixedTree), O.tailBudget mixedState)
+  check "T7 non-tail uses cannot justify expansion" (True, 34) (t7Check (appsE (IR.CCon "Pair") [t7A, t7B]))
+  check "T7 a call in an unforwarded argument cannot justify expansion" (True, 34) (t7Check (ifE (var 91622) t7Other t7B))
+  check "T7 an over-applied wrapper cannot expose its argument in tail position" (True, 34) (t7Check (ifE (var 91622) (appE t7A (intLit 1)) t7B))
+  check
+    "T7 lazy beta keeps multi-use non-tail arg shared (2 call sites -> 2 total expensive calls, not 4)"
+    2
+    (countSentinelCall 91693 t7LazyOpt)
+  check
+    "T7 lazy beta retains one fallback call"
+    1
+    (countSentinelCall 91694 t7LazyOpt)
+
+  -- A local forwarding wrapper and a separate comparison worker share an
+  -- accessor. Blocking the accessor or the constructor prevents ordinary
+  -- specialization of every call to it, including in unrelated workers.
+  let slot = name 92202
+      arm = IR.CoreAlt (T.XConstructorPattern "Ops" [T.Just slot, T.Nothing]) (var 92202)
+      select = lamE (name 92201) (caseE (var 92201) [arm])
+      ops field other = IR.mkApp (IR.CCon "Ops") [field, other]
+      bad = prim T.PPanic [strLit "unused method"]
+      methods = ops (IR.CPrim T.PEqInt) bad
+      access = appE (var 92203) (var 92204)
+      projection = caseE (var 92204) [arm]
+      next op = lamE (name 92210) (lamE (name 92211) (ifE (IR.mkApp op [var 92210, var 92212]) (prim T.PAddInt [var 92210, var 92213]) (var 92211)))
+      forward i = IR.mkApp (var 92209) [var 92212, appE (var 92214) (intLit i)]
+      wrapper op = letE (name 92209) (next op) (ifE (var 92215) (forward 3) (forward 7))
+      arities = M.fromList H.v_compareString [("Ops", T.Just 2)]
+      known i rhs = O.collectConstructorFactsForTail True True arities IM.empty (letE (name i) rhs (intLit 0))
+      oneRound facts op =
+        let (tree, _, st) = O.passCheckedAt (O.TailState 384 IS.empty facts) (wrapper op) 94000
+         in (hasLetNamed 92209 (O.useTerm tree), O.tailBudget st, IS.null (O.tailBlocked st))
+      retained = (True, 384, True)
+      accepted = (False, 346, False)
+      other = lamE (name 92216) (IR.mkApp access [var 92216, intLit 0])
+      worker = lamE (name 92212) (lamE (name 92213) (wrapper access))
+      program = letE (name 92203) select (letE (name 92204) methods (IR.mkApp (IR.CCon "Pair") [worker, other]))
+      pairBody term = case term of
+        IR.CLet _ _ _ rest -> pairBody rest
+        IR.CLetRec _ rest -> pairBody rest
+        _ -> IR.applications term
+  case pairBody (O.optimizeChecked program) of
+    (IR.CCon _, [_, IR.CLam arg _ body]) ->
+      check "T7 keep independent primitive comparison" True (O.sameStableInput (prim T.PEqInt [IR.CVar arg, intLit 0]) body)
+    _ -> fail "expected a pair of independent workers"
+  check "T7 unrelated constructor allows expansion" accepted (oneRound (known 92220 methods) access)
+  check "T7 a known selector protects dynamic owners" retained (oneRound (known 92203 select) access)
+  let applied = IR.CoreAlt (T.XConstructorPattern "Ops" [T.Just slot, T.Nothing]) (appE (var 92202) (var 92223))
+      alt = IR.CoreAlt (T.XConstructorPattern "Other" [T.Just (name 92224)]) (var 92224)
+      eta = lamE (name 92201) (lamE (name 92223) (caseE (var 92201) [applied]))
+      nested = lamE (name 92201) (lamE (name 92223) (appE (caseE (var 92201) [arm]) (var 92223)))
+      multiple = lamE (name 92201) (caseE (var 92201) [arm, alt])
+      inactive = O.collectConstructorFactsInt True arities IM.empty (letE (name 92203) select (intLit 0))
+  check "T7 inactive rounds collect no selector markers" True (IM.null inactive)
+  forM_ [eta, nested, multiple] $ \method ->
+    check "T7 preserve a shared selector under application or alternative branches" retained (oneRound (known 92203 method) access)
+  check "T7 a known owner protects a dynamic selector" retained (oneRound (known 92204 methods) access)
+  check "T7 exposed field selection waits for ordinary projection" retained (oneRound IM.empty projection)
+  check "T7 a lambda field remains available to other workers" retained (oneRound (known 92204 (ops (lamE (name 92218) (var 92218)) bad)) access)
+  check "T7 leave an IO method shared" retained (oneRound (known 92204 (ops (IR.CPrim T.PPrintInt) bad)) access)
+  let loop = letRecE [(name 92221, var 92221)] (var 92221)
+      nonSelector = lamE (name 92201) (caseE (var 92201) [IR.CoreAlt (T.XConstructorPattern "Ops" [T.Just slot, T.Nothing]) (var 92222)])
+  check "T7 leave an owner with a divergent sibling shared" retained (oneRound (known 92204 (ops (IR.CPrim T.PEqInt) loop)) access)
+  check "T7 returning an outer value is not field selection" accepted (oneRound (known 92203 nonSelector) access)
+  check "T7 explicit demand does not establish a constructor" accepted (oneRound (known 92204 (IR.mkSeqCore IR.RepPtr bad methods)) access)
+
+  -- Beta contraction creates a fresh let *after* normalizing the argument.
+  -- The argument spends 16 nodes on two copies, but still fits smallValue.
+  -- Without protecting the new binder the next pass duplicates all copies.
+  let betaWith captured =
+        lamE
+          (name 91820)
+          ( lamE
+              (name 91825)
+              ( letE
+                  (name 91821)
+                  (lamE (name 91822) (ifE (var captured) (var captured) (var 91822)))
+                  (appE (var 91821) (appE (var 91825) (appE (var 91821) (boolLit True))))
+              )
+          )
+      betaArg = betaWith 91820
+      betaFn = lamE (name 91823) (mkUseChain 91823 50)
+      betaStart = O.TailState 384 IS.empty IM.empty
+      (betaRhs, _, betaSpent) = O.passCheckedAt betaStart betaArg 98010
+      (betaTree, betaSeed, betaState) = O.passCheckedAt betaStart (appE betaFn betaArg) 98010
+      (betaNext, _, _) = O.passCheckedAt betaState (O.useTerm betaTree) betaSeed
+      betaProtected fn st =
+        let (_, out) = O.rewriteCheckedApplication betaStart st (O.indexUses fn) betaRhs
+         in IS.member 91823 (O.tailBlocked out)
+      betaLongArg = case betaArg of
+        IR.CLam param rep body ->
+          IR.CLam param rep (foldr (\i -> letE (name i) (intLit 0)) body [91830 .. 91845])
+        _ -> error "expected a lambda"
+      ((_, _, betaCached), _) =
+        O.runFresh (O.cachedDeclarationPassWithTail O.indexedSpineUseClass True False betaStart IM.empty IM.empty (appE betaFn betaLongArg)) 98010
+  check "T8 beta argument is still small" True (O.smallValue (O.useTerm betaRhs))
+  check "T8 beta charged twice for the inner wrapper" 368 (O.tailBudget betaState)
+  check "T8 beta protects a newly created binder" True (IS.member 91823 (O.tailBlocked betaState))
+  check "T8 next pass keeps the expanded argument shared" True (hasLetNamed 91823 (O.useTerm betaNext))
+  check "T8 beta across let protects the exposed binder" True (betaProtected (letE (name 91824) (intLit 1) betaFn) betaSpent)
+  check "T8 beta across letrec protects the exposed binder" True (betaProtected (letRecE [(name 91824, var 91824)] betaFn) betaSpent)
+  check "T8 beta without expansion leaves the binder eligible" False (betaProtected betaFn betaStart)
+  check "T8 long argument follows the cached path" True (O.longDeclarationFunction betaLongArg)
+  check "T8 cached beta protects a newly created binder" True (IS.member 91823 (O.tailBlocked betaCached))
+
+  -- Selection, like beta reduction, introduces lets after the subject has
+  -- been traversed. Only the subject's charge protects its projected values.
+  let box = appE (IR.CCon "Box") betaArg
+      fieldPat = T.XConstructorPattern "Box" [T.Just (name 91823)]
+      useField subject = caseE subject [IR.CoreAlt fieldPat (mkUseChain 91823 50)]
+      useBox = appsE (IR.CCon "Pair") [var 91823, var 91823]
+      bindBox = IR.CCase box (T.Just (name 91823)) IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "Box" [T.Nothing]) useBox]
+      defaultBox = caseE box [IR.CoreAlt (T.XDefaultPattern (T.Just (name 91823))) useBox]
+      both = IR.CCase box (T.Just (name 91824)) IR.RepPtr [IR.CoreAlt fieldPat (appsE (IR.CCon "Pair") [var 91824, var 91823])]
+      runChecked (tree, seed, st) = O.passCheckedAt st (O.useTerm tree) seed
+      firstChecked expr = O.passCheckedAt betaStart expr 98010
+      stillCase tree = case O.useTerm tree of
+        IR.CCase _ _ _ _ -> True
+        _ -> False
+      mixedCase@(whole, _, mixedSt) = firstChecked both
+      (wholeNext, _, _) = runChecked mixedCase
+      protectedCase expr =
+        let first@(tree, _, st) = firstChecked expr
+            (next, _, _) = runChecked first
+         in (O.tailBudget st, IS.member 91823 (O.tailBlocked st), hasLetNamed 91823 (O.useTerm tree), hasLetNamed 91823 (O.useTerm next))
+      onlyArm = caseE (appE (IR.CCon "Box") (mkClosedSmallLam 91828)) [IR.CoreAlt fieldPat (appsE (IR.CCon "Pair") [var 91823, betaArg])]
+      (_, _, armState) = firstChecked onlyArm
+      -- A redex inside the subject leaves a let until the following pass.
+      delayedCase@(unselected, _, waiting) = firstChecked (useField (appE (lamE (name 91847) box) (intLit 0)))
+      selectedCase@(selected, _, _) = runChecked delayedCase
+      (shared, _, _) = runChecked selectedCase
+      -- The first pass only sees a variable in function position. Inlining
+      -- its lambda can rename the eventual beta binder.
+      behindVar arg = letE (name 91846) betaFn (appE (var 91846) arg)
+      delayedBeta expr =
+        let delayedApp@(_, _, pending) = firstChecked expr
+            contracted@(now, _, later) = runChecked delayedApp
+            (resumed, _, _) = runChecked contracted
+            actualId = case O.useTerm now of
+              IR.CLet n _ _ _ -> O.nameId n
+              _ -> -1
+         in (O.tailBudget pending, O.tailBudget later, actualId >= 0 && IS.member actualId (O.tailBlocked later), hasLetNamed actualId (O.useTerm resumed))
+      -- The captured flag disappears before beta reduction. Its former
+      -- occurrences cannot identify the expanded argument on the next pass.
+      closedArg = letE (name 91848) (boolLit True) (behindVar (betaWith 91848))
+      wrappedArg = letE (name 91848) (boolLit True) (behindVar (appE (lamE (name 91847) (betaWith 91848)) (intLit 0)))
+      hiddenArm = caseE (appE (lamE (name 91847) (IR.CCon "A")) (intLit 0)) [IR.CoreAlt (T.XConstructorPattern "A" []) (betaWith 91848)]
+      fromArm = letE (name 91848) (boolLit True) (behindVar hiddenArm)
+      -- Here beta happens first. The hidden arm only reaches the RHS of
+      -- that let on the following pass, when the subject becomes known.
+      laterArm = caseE (appE (var 91849) (intLit 0)) [IR.CoreAlt (T.XConstructorPattern "A" []) betaArg]
+      pendingArm = firstChecked (letE (name 91849) (lamE (name 91847) (IR.CCon "A")) (behindVar laterArm))
+      pendingLet@(waitingLet, _, _) = runChecked pendingArm
+      (afterSelection, _, _) = runChecked pendingLet
+      keptSelected = case O.useTerm waitingLet of
+        IR.CLet n _ (IR.CCase _ _ _ _) _ -> hasLetNamed (O.nameId n) (O.useTerm afterSelection)
+        _ -> False
+      blockedArg arg =
+        let st = O.TailState 0 (IS.singleton 91820) IM.empty
+            (_, out) = O.rewriteCheckedApplication st st (O.indexUses betaFn) (O.indexUses arg)
+         in IS.member 91823 (O.tailBlocked out)
+  check "T8 case field keeps all 50 uses shared" (368, True, True, True) (protectedCase (useField box))
+  check "T8 case subject binder stays shared" (368, True, True, True) (protectedCase bindBox)
+  check "T8 default binder stays shared" (368, True, True, True) (protectedCase defaultBox)
+  check "T8 arm alone spends budget without blocking the field" (368, False) (O.tailBudget armState, IS.member 91823 (O.tailBlocked armState))
+  check "T8 binding both a field and its subject must not duplicate the field" True (stillCase whole && stillCase wholeNext)
+  check "T8 protects both potential bindings" True (all (\i -> IS.member i (O.tailBlocked mixedSt)) [91823, 91824])
+  check "T8 case is still unresolved" True (stillCase unselected)
+  check "T8 delayed case blocks before selection" (368, True) (O.tailBudget waiting, IS.member 91823 (O.tailBlocked waiting))
+  check "T8 delayed selection creates and keeps a shared field" True (hasLetNamed 91823 (O.useTerm selected) && hasLetNamed 91823 (O.useTerm shared))
+  check "T8 delayed beta keeps all 50 uses shared" (368, 368, True, True) (delayedBeta (behindVar betaArg))
+  check "T8 delayed beta survives replacing the captured flag" (368, 368, True, True) (delayedBeta closedArg)
+  check "T8 delayed beta survives a leading let on the argument" (368, 368, True, True) (delayedBeta wrappedArg)
+  check "T8 delayed beta survives a previously unknown case arm" (368, 368, True, True) (delayedBeta fromArm)
+  check "T8 an arm selected after beta still shares the lambda" True keptSelected
+  check "T8 delayed beta recognizes a charged lambda under let" True (blockedArg (letE (name 91847) (var 91848) betaArg))
+  check "T8 delayed beta recognizes a charged lambda under letrec" True (blockedArg (letRecE [(name 91847, var 91847)] betaArg))
+
+  -- =========================================================================
+  -- T8-a (P1-3 Layer A): Outer binding whose RHS consumes tail budget self-blocks
+  -- =========================================================================
+  -- g = \p -> let w b = if p then err1 else b in if p then w e1 else w e2
+  -- Even though g itself is small after w expands or before, g's RHS consumed tailBudget,
+  -- so Layer A inserts g into blockedIds and g is NOT cloned across call sites.
+  let t8aG =
+        lamE
+          (name 91701)
+          ( letE
+              (name 91702)
+              (lamE (name 91703) (ifE (var 91701) (appE (var 91790) (var 91701)) (var 91703)))
+              ( ifE
+                  (appE (var 91792) (intLit 1))
+                  (appE (var 91702) (appE (var 91791) (intLit 1)))
+                  ( ifE
+                      (appE (var 91792) (intLit 2))
+                      (appE (var 91702) (appE (var 91791) (intLit 2)))
+                      (appE (var 91702) (appE (var 91791) (intLit 3)))
+                  )
+              )
+          )
+      t8aProg =
+        lamE
+          (name 91700)
+          ( letE
+              (name 91704)
+              t8aG
+              ( ifE
+                  (appE (var 91793) (intLit 1))
+                  (appE (var 91704) (mkClosedSmallLam 91710))
+                  ( ifE
+                      (appE (var 91793) (intLit 2))
+                      (appE (var 91704) (mkClosedSmallLam 91711))
+                      (appE (var 91704) (mkClosedSmallLam 91712))
+                  )
+              )
+          )
+      t8aOpt = O.optimizeChecked t8aProg
+  -- g's body calls 91791 three times; if g were cloned across its 3 call sites, 91791 calls would jump to 9.
+  check
+    "T8-a Layer A self-blocking prevents outer g from cloning (3 calls to 91791, not 9)"
+    3
+    (countSentinelCall 91791 t8aOpt)
+
+  -- =========================================================================
+  -- T8-b1 (P1-3 R4 Note 2): projectConstructorsWithBlocked rejects blocked fields
+  -- =========================================================================
+  let t8bField = lamE (name 91721) (prim T.PAddInt [var 91721, var 91722])
+      t8bBox = name 91723
+      t8bCase =
+        letE
+          t8bBox
+          (appsE (IR.CCon "Box") [t8bField])
+          (caseE (IR.CVar t8bBox) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name 91724)]) (var 91724)])
+      t8bArities = M.singleton "Box" (T.Just 1)
+      t8bFacts = O.collectConstructorFactsInt True t8bArities IM.empty t8bCase
+      ((t8bBlockedRes, _), _) = O.runFresh (O.projectConstructorsWithBlocked (IS.singleton 91722) t8bFacts t8bCase) 94000
+      ((t8bUnblockedRes, _), end0) = O.runFresh (O.projectConstructorsWithBlocked IS.empty t8bFacts t8bCase) 94000
+      ((t8bUnrelated, kept), end1) = O.runFresh (O.projectConstructorsWithBlocked (IS.singleton 91888) t8bFacts t8bCase) 94000
+      ((t8bBinder, _), end2) = O.runFresh (O.projectConstructorsWithBlocked (IS.singleton 91721) t8bFacts t8bCase) 94000
+      ((t8bSubject, _), end3) = O.runFresh (O.projectConstructorsWithBlocked (IS.singleton 91723) t8bFacts t8bCase) 94000
+      hasCase e = case e of
+        IR.CCase _ _ _ _ -> True
+        IR.CLet _ _ r b -> hasCase r || hasCase b
+        IR.CLam _ _ b -> hasCase b
+        IR.CApp f a -> hasCase f || hasCase a
+        _ -> False
+  check "T8-b1 projectConstructorsWithBlocked rejects projecting field containing blocked id" True (hasCase t8bBlockedRes)
+  check "T8-b1 unblocked projection positive control eliminates case" False (hasCase t8bUnblockedRes)
+  check "T8-b1 unrelated blocks preserve projection" True (X.equalErased t8bUnblockedRes t8bUnrelated)
+  check "T8-b1 unrelated blocks preserve fresh IDs" True (end1 == end0 && end1 > 94000)
+  check "T8-b1 projection cannot extend unrelated blocks" True (IS.toList kept == [91888])
+  check "T8-b1 blocked bound name rejects copy without allocating" True (end2 == 94000 && hasCase t8bBinder)
+  check "T8-b1 blocked subject forbids projecting even an unblocked field" True (end3 == 94000 && hasCase t8bSubject)
+
+  -- =========================================================================
+  -- T8-b2 (P1-3 R4 Note 2): Reachable clone (substituteUsedWithBlocked) propagates
+  -- alpha-renamed p -> p' & x -> x' into blockedIds, blocking subsequent beta isSmall
+  -- =========================================================================
+  let t8b2P = name 91730
+      t8b2X = name 91731
+      t8b2Lam = lamE t8b2P (letE t8b2X (appE (var 91735) (var 91730)) (prim T.PAddInt [var 91730, var 91731]))
+      t8b2Blocked0 = IS.fromList [91730, 91731]
+      t8b2Target = name 91732
+      t8b2CallSite = O.indexUses (appE (IR.CVar t8b2Target) (mkClosedSmallLam 91736))
+      ((t8b2SubTree, t8b2Blk1), t8b2Seed1) =
+        O.runFresh (O.substituteUsedWithBlocked t8b2Blocked0 t8b2Target t8b2Lam t8b2CallSite) 95000
+      -- Apply beta reduction (`rewriteApplicationFor True`), producing CLet p' nonAtomicSmallArg body
+      t8b2Beta = case O.useChildren t8b2SubTree of
+        O.UseApp fn arg -> O.rewriteApplicationFor True t8b2SubTree fn arg
+        _ -> t8b2SubTree
+      t8b2FreshPId = case O.useTerm t8b2Beta of
+        IR.CLet p' _ _ _ -> O.nameId p'
+        _ -> -1
+      -- Run post-beta checked pass with t8b2Blk1 and zero tailBudget: p' MUST NOT expand non-atom small lambda!
+      (t8b2PostBeta, _, _) = O.passCheckedAt (O.TailState 0 t8b2Blk1 IM.empty) (O.useTerm t8b2Beta) t8b2Seed1
+  check "T8-b2 alpha-renamed p' is distinct fresh ID" True (t8b2FreshPId >= 95000 && t8b2FreshPId /= 91730)
+  check "T8-b2 copyIntBlockedAt propagated fresh p' into blockedIds" True (IS.member t8b2FreshPId t8b2Blk1)
+  check
+    "T8-b2 copyIntBlockedAt propagated fresh x' into blockedIds (size increased by 2)"
+    (IS.size t8b2Blocked0 + 2)
+    (IS.size t8b2Blk1)
+  check
+    "T8-b2 subsequent beta CLet p' nonAtomicSmallArg stays unexpanded by isSmall"
+    True
+    (hasLetNamed t8b2FreshPId (O.useTerm t8b2PostBeta))
+
+  -- =========================================================================
+  -- T9 (R4 P1-3 Addendum): exposeWorkerAlias guard in specializeHigherOrderWithBlocked
+  -- =========================================================================
+  -- let worker = \cap a -> cap + a
+  --     f = worker captured
+  -- in if flag then f 1 else f 2
+  let t9Worker = name 91800
+      t9Cap = name 91801
+      t9F = name 91802
+      t9Flag = name 91803
+      t9Prog =
+        letE
+          t9Worker
+          (lamE (name 91804) (lamE (name 91805) (prim T.PAddInt [var 91804, var 91805])))
+          ( letE
+              t9F
+              (appE (IR.CVar t9Worker) (IR.CVar t9Cap))
+              (ifE (IR.CVar t9Flag) (appE (IR.CVar t9F) (intLit 1)) (appE (IR.CVar t9F) (intLit 2)))
+          )
+      ((t9Unblocked, _), _) = O.runFresh (O.specializeHigherOrderWithBlocked IS.empty t9Prog) 96000
+      ((t9BlockedF, blk9F), _) = O.runFresh (O.specializeHigherOrderWithBlocked (IS.singleton 91802) t9Prog) 96000
+      ((t9BlockedCap, _), _) = O.runFresh (O.specializeHigherOrderWithBlocked (IS.singleton 91801) t9Prog) 96000
+      -- Also verify blocked `f` survives post-spec iterations (tailRounds=0, blockedIds=blk9F)
+      ((t9PostSpec, _, _, _), _) =
+        O.runFresh (O.stableDeclarationIterationsCachedWithTail O.indexedSpineUseClass M.empty 4 0 blk9F IM.empty t9BlockedF) 97000
+  check "T9 positive control: unblocked exposeWorkerAlias eliminates CLet f" False (hasLetNamed 91802 t9Unblocked)
+  check "T9 blocked f in blockedIds prevents exposeWorkerAlias duplication" True (hasLetNamed 91802 t9BlockedF)
+  check "T9 blocked captured var in value prevents exposeWorkerAlias duplication" True (hasLetNamed 91802 t9BlockedCap)
+  check "T9 blocked f remains intact across post-spec iterations" True (hasLetNamed 91802 t9PostSpec)
+
 run :: IO ()
-run = prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
