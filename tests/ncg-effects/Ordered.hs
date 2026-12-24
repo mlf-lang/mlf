@@ -70,6 +70,35 @@ sequenceFields n =
         else case chosen of
           Pair left right -> addInt left right
 
+data Step = Step !Int !Int
+
+-- The first failure wins even though the second field is discarded.
+-- The pattern shadows n, but delta still captures the original argument.
+immediateFields :: Int -> Int
+immediateFields n =
+  let delta next = subInt next n
+   in case Step
+        (if eqInt n 400 then panic "first-step" else addInt n 7)
+        (if ltInt n 402 then panic "second-step" else n) of
+        Step n _ -> delta n
+
+-- The recursive worker takes unpacked fields. Its caller still has to
+-- force the two strict arguments in source order and leave the last lazy.
+advance :: Int -> Record -> Int
+advance mode cursor =
+  case cursor of
+    Record slot count _ ->
+      if ltInt count 1
+        then
+          advance
+            mode
+            ( Record
+                (if eqInt mode 500 then panic "cursor-first" else addInt slot 7)
+                (if ltInt mode 502 then panic "cursor-second" else addInt count 1)
+                (panic "cursor-lazy")
+            )
+        else addInt slot count
+
 main :: IO ()
 main =
   ioBind
@@ -79,6 +108,15 @@ main =
          in printInt
               ( if ltInt x 100
                   then ordered (unchosen x)
-                  else if ltInt x 200 then guarded x else if ltInt x 300 then record x else sequenceFields x
+                  else
+                    if ltInt x 200
+                      then guarded x
+                      else
+                        if ltInt x 300
+                          then record x
+                          else
+                            if ltInt x 400
+                              then sequenceFields x
+                              else if ltInt x 500 then immediateFields x else advance x (Record x 0 (panic "initial-lazy"))
               )
     )

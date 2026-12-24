@@ -671,14 +671,11 @@ data GuardEdge = GuardEdge !Int !Int !Bool ![Int]
 data LayoutBlock
   = LayoutBlock !Int !Bool !Int !Bool !Bool !Bool !(Maybe Int) !(Maybe GuardEdge) !Int ![Int] !IntSet [Int]
 
-data LayoutCfg
-  = LayoutCfg
-      !(IntMap LayoutBlock)
-      !(IntMap [Int])
-      !(IntMap [Int])
-      !(IntMap Int)
-      !(IntMap Int)
-      !Bool
+-- Retain raw edges for proving a guard or bump and unique edges for
+-- the graph walks. Both views belong to the same block label.
+data LayoutVertex = LayoutVertex !LayoutBlock ![Int]
+
+data LayoutCfg = LayoutCfg !(IntMap LayoutVertex) !(IntMap [Int]) !Bool
 
 -- Stable whole-block hot/cold reordering run strictly AFTER Alloc, Frame,
 -- Defer and MachineVerify, directly before block emission.
@@ -698,6 +695,11 @@ orderHotCold summarize blocks = case blocks of
     let entryBlk@(LayoutBlock entryLbl _ _ _ _ _ _ _ _ _ _ _) = summarize entryItem
         restSummaries = L.reverse (L.foldlStrict (\acc item -> let b = summarize item in seq b (b : acc)) [] restItems)
         allSummaries = entryBlk : restSummaries
+        -- Only a trap can seed a cold region without a failure edge.
+        -- These are necessary conditions. Keep the exact edge, provenance
+        -- and cycle checks below for every possible candidate.
+        maySeed (LayoutBlock _ trap calls cold coldBump hotExit _ _ kinds _ _ _) =
+          L.not hotExit && ((trap && cold) || (calls > 0 && (coldBump || (cold && kinds /= 0))))
         hasMember t xs = L.any (\x -> x == t) xs
         hasTwoRawSuccs rs t = case rs of
           [a, b] -> a /= b && (a == t || b == t)
@@ -706,28 +708,32 @@ orderHotCold summarize blocks = case blocks of
           let prev = IM.findWithDefault [] t m
               ps = p : prev
            in seq prev (seq ps (IM.insert t ps m))
-        incCount m t =
-          let next = IM.findWithDefault 0 t m + 1
-           in seq next (IM.insert t next m)
-        scanBlock cfg@(LayoutCfg bMap sMap pMap pCnt bCnt invalid) blk@(LayoutBlock lbl _ _ _ _ _ bumpFail _ _ _ _ rawSuccs) =
-          if invalid || IM.member lbl bMap
-            then LayoutCfg bMap sMap pMap pCnt bCnt True
+        scanBlock (LayoutCfg vertices pMap invalid) blk@(LayoutBlock lbl _ _ _ _ _ _ _ _ _ _ rawSuccs) =
+          if invalid || IM.member lbl vertices
+            then LayoutCfg vertices pMap True
             else case dedupSuccs rawSuccs of
               DedupSuccs uniqSuccs _ ->
-                let bMap1 = IM.insert lbl blk bMap
-                    sMap1 = seq uniqSuccs (IM.insert lbl uniqSuccs sMap)
-                    pMap1 = L.foldlStrict (\m t -> addPred m lbl t) pMap uniqSuccs
-                    pCnt1 = L.foldlStrict incCount pCnt uniqSuccs
-                    bCnt1 = case bumpFail of
-                      Just t -> if hasTwoRawSuccs rawSuccs t then incCount bCnt t else bCnt
-                      Nothing -> bCnt
-                 in seq bMap1 (seq sMap1 (seq pMap1 (seq pCnt1 (seq bCnt1 (LayoutCfg bMap1 sMap1 pMap1 pCnt1 bCnt1 False)))))
-     in case L.foldlStrict scanBlock (LayoutCfg IM.empty IM.empty IM.empty IM.empty IM.empty False) allSummaries of
-          LayoutCfg bMap sMap pMap pCnt bCnt invalid ->
-            if invalid
+                let nodes = IM.insert lbl (LayoutVertex blk uniqSuccs) vertices
+                    preds = L.foldlStrict (\m t -> addPred m lbl t) pMap uniqSuccs
+                 in LayoutCfg nodes preds False
+        hasTrap (LayoutBlock _ trap _ _ _ _ _ _ _ _ _ _) = trap
+        hasFail (LayoutBlock _ _ _ _ _ _ bf gf _ _ _ _) = L.isJust bf || L.isJust gf
+        graph =
+          if L.any maySeed restSummaries && (L.any hasFail allSummaries || L.any hasTrap restSummaries)
+            then L.foldlStrict scanBlock (LayoutCfg IM.empty IM.empty False) allSummaries
+            else LayoutCfg IM.empty IM.empty True
+     in case graph of
+          LayoutCfg vertices pMap keepOrder ->
+            if keepOrder
               then blocks
               else
-                let seedMatchesKind allowed (LayoutBlock _ _ calls allCold _ _ _ _ sdKinds _ _ _) =
+                let blockAt label = case IM.lookup label vertices of
+                      Just (LayoutVertex blk _) -> Just blk
+                      Nothing -> Nothing
+                    successors label = case IM.lookup label vertices of
+                      Just (LayoutVertex _ out) -> out
+                      Nothing -> []
+                    seedMatchesKind allowed (LayoutBlock _ _ calls allCold _ _ _ _ sdKinds _ _ _) =
                       calls
                         > 0
                         && allCold
@@ -740,18 +746,18 @@ orderHotCold summarize blocks = case blocks of
                         && ( isOverflow
                                || L.any (\r -> r >= 0 && hasMember r sdArgs) testedRegs
                            )
-                    isBumpEdge p t = case IM.lookup p bMap of
+                    isBumpEdge p t = case blockAt p of
                       Nothing -> False
                       Just (LayoutBlock _ _ _ _ _ _ bf _ _ _ _ rawSuccs) ->
                         hasTwoRawSuccs rawSuccs t && (case bf of Just x -> x == t; Nothing -> False)
-                    isAnyFailEdge p t = case IM.lookup p bMap of
+                    isAnyFailEdge p t = case blockAt p of
                       Nothing -> False
                       Just (LayoutBlock _ _ _ _ _ _ bf gf _ _ _ rawSuccs) ->
                         hasTwoRawSuccs rawSuccs t
                           && ( (case bf of Just x -> x == t; Nothing -> False)
                                  || (case gf of Just (GuardEdge gt _ _ _) -> gt == t; Nothing -> False)
                              )
-                    isMatchingFailEdgeForSeed p t sd = case IM.lookup p bMap of
+                    isMatchingFailEdgeForSeed p t sd = case blockAt p of
                       Nothing -> False
                       Just (LayoutBlock _ _ _ _ _ _ bf gf _ _ _ rawSuccs) ->
                         hasTwoRawSuccs rawSuccs t
@@ -762,15 +768,18 @@ orderHotCold summarize blocks = case blocks of
                                         Nothing -> False
                                     )
                              )
+                    -- Each predecessor occurs once. Test its original
+                    -- two-way branch instead of counting edges in two
+                    -- additional maps for every function.
                     allIncomingBump lbl =
-                      let pc = IM.findWithDefault 0 lbl pCnt
-                       in pc > 0 && IM.findWithDefault 0 lbl bCnt == pc
+                      let ps = IM.findWithDefault [] lbl pMap
+                       in L.not (L.null ps) && L.all (\p -> isBumpEdge p lbl) ps
                     allIncomingMatchingFail blk@(LayoutBlock lbl _ _ _ _ _ _ _ _ _ _ _) =
                       let ps = IM.findWithDefault [] lbl pMap
                        in L.not (L.null ps)
                             && L.all (\p -> p /= lbl && isMatchingFailEdgeForSeed p lbl blk) ps
                     addSeed acc blk@(LayoutBlock lbl isTrap calls allCold allColdBump hasHotExit _ _ coldKinds _ _ _) =
-                      let succs = IM.findWithDefault [] lbl sMap
+                      let succs = successors lbl
                           trapSeed = isTrap && L.null succs && allCold && L.not hasHotExit
                           bumpSeed = calls > 0 && allColdBump && L.not hasHotExit && allIncomingBump lbl
                           guardSeed = calls > 0 && allCold && coldKinds /= 0 && L.not hasHotExit && allIncomingMatchingFail blk
@@ -788,14 +797,14 @@ orderHotCold summarize blocks = case blocks of
                           let seedList = IS.toList rawSeeds
                            in case seedList of
                                 [sd] ->
-                                  if hasMember sd (IM.findWithDefault [] sd sMap)
+                                  if hasMember sd (successors sd)
                                     then IS.empty
                                     else rawSeeds
                                 _ ->
                                   let minSeed = L.foldlStrict L.min 0 seedList
                                       superRoot = minSeed - 1
                                       addSeedSucc m sd =
-                                        let filtered = L.filter (\t -> IS.member t rawSeeds) (IM.findWithDefault [] sd sMap)
+                                        let filtered = L.filter (\t -> IS.member t rawSeeds) (successors sd)
                                          in seq filtered (IM.insert sd filtered m)
                                       seedSuccMap = IM.insert superRoot seedList (L.foldlStrict addSeedSucc IM.empty seedList)
                                    in case tarjanCyclic superRoot seedSuccMap of
@@ -833,14 +842,14 @@ orderHotCold summarize blocks = case blocks of
                                                           q1 = if d1 == 0 then s : q else q
                                                        in seq dm1 (seq q1 (dm1, q1))
                                                     else (dm, q)
-                                             in case L.foldlStrict stepSucc (degMap, restQ) (IM.findWithDefault [] v sMap) of
+                                             in case L.foldlStrict stepSucc (degMap, restQ) (successors v) of
                                                   (dm1, q1) -> peel dm1 (popped + 1) q1
                                       )
                                in peel degMap0 0 initQueue
                             canJoin region u =
                               if u == entryLbl || IS.member u seeds || IS.member u region || IS.size region >= 12
                                 then False
-                                else case IM.lookup u bMap of
+                                else case blockAt u of
                                   Nothing -> False
                                   Just (LayoutBlock _ isTrap calls _ _ hasHotExit _ _ _ _ _ _) ->
                                     if calls /= 0 || hasHotExit || isTrap
@@ -859,7 +868,7 @@ orderHotCold summarize blocks = case blocks of
                                             L.foldlStrict
                                               (\r s -> if canJoin r s then let r1 = IS.insert s r in seq r1 r1 else r)
                                               acc
-                                              (IM.findWithDefault [] v sMap)
+                                              (successors v)
                                           next = L.foldlStrict addFrom region (IS.toList region)
                                        in if IS.size next == IS.size region
                                             then region
@@ -872,7 +881,7 @@ orderHotCold summarize blocks = case blocks of
                                       if IS.member t seeds && L.not (IS.member t sSet)
                                         then let s1 = IS.insert t sSet in seq s1 (s1, t : q)
                                         else (sSet, q)
-                                 in case L.foldlStrict step (seen, restQ) (IM.findWithDefault [] sd sMap) of
+                                 in case L.foldlStrict step (seen, restQ) (successors sd) of
                                       (s1, q1) -> closeSeeds s1 q1
                             validRegion region =
                               let members = IS.toList region
@@ -887,7 +896,7 @@ orderHotCold summarize blocks = case blocks of
                                                 else let ee1 = IS.insert s ee in seq ee1 (rs, ee1)
                                       )
                                       (rSeeds, eExits)
-                                      (IM.findWithDefault [] v sMap)
+                                      (successors v)
                                   (reachedSeeds, extExits) = L.foldlStrict collect (IS.empty, IS.empty) members
                                   fullSeeds = closeSeeds reachedSeeds (IS.toList reachedSeeds)
                                   fullIsland = IS.union region fullSeeds
@@ -904,7 +913,7 @@ orderHotCold summarize blocks = case blocks of
                                                       else let s1 = IS.insert t s in seq s1 (re1, s1)
                                             )
                                             (re, acc)
-                                            (IM.findWithDefault [] sd sMap)
+                                            (successors sd)
                                       )
                                       (False, IS.empty)
                                       (IS.toList fullSeeds)
@@ -918,16 +927,16 @@ orderHotCold summarize blocks = case blocks of
                                                 let seen1 = IS.insert w seen
                                                  in seq
                                                       seen1
-                                                      ( case IM.lookup w bMap of
+                                                      ( case blockAt w of
                                                           Nothing -> go seen1 restQ
                                                           Just (LayoutBlock _ _ _ _ _ _ _ _ _ _ wDefs _) ->
                                                             if IS.member reg wDefs
                                                               then go seen1 restQ
                                                               else
-                                                                let succs = IM.findWithDefault [] w sMap
+                                                                let succs = successors w
                                                                     hitSeed s =
                                                                       IS.member s reachedSeeds
-                                                                        && ( case IM.lookup s bMap of
+                                                                        && ( case blockAt s of
                                                                                Just sb@(LayoutBlock _ _ _ _ _ _ _ _ _ sdArgs _ _) ->
                                                                                  seedMatchesKind allowed sb && hasMember reg sdArgs
                                                                                Nothing -> False
@@ -951,10 +960,10 @@ orderHotCold summarize blocks = case blocks of
                                               then go seen restQ
                                               else
                                                 let seen1 = IS.insert w seen
-                                                    succs = IM.findWithDefault [] w sMap
+                                                    succs = successors w
                                                     hitSeed s =
                                                       IS.member s reachedSeeds
-                                                        && ( case IM.lookup s bMap of
+                                                        && ( case blockAt s of
                                                                Just sb -> seedMatchesKind allowed sb
                                                                Nothing -> False
                                                            )
@@ -971,7 +980,7 @@ orderHotCold summarize blocks = case blocks of
                                                              in go seen1 nextQ
                                                       )
                                      in go IS.empty [start]
-                                  extGuardProven p u = case IM.lookup p bMap of
+                                  extGuardProven p u = case blockAt p of
                                     Just (LayoutBlock _ _ _ _ _ _ _ (Just (GuardEdge gt allowed isOverflow testedRegs)) _ _ _ rawSuccs) ->
                                       gt
                                         == u

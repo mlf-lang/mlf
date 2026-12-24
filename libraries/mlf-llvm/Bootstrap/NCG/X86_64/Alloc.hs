@@ -57,6 +57,7 @@ module Bootstrap.NCG.X86_64.Alloc
     orderIntervals,
     allocateRanges,
     allocateOrdered,
+    tryVolatile,
     allocate,
   )
 where
@@ -476,14 +477,14 @@ callSiteLiveThrough (MachineFunction _ _ _ _ blocks) =
 --   Win64:  RBX(3), RSI(6), RDI(7), R12(12), R13(13), R14(14), R15(15).
 preserved :: CallingConv -> Int
 preserved cc = case cc of
-  ABISysV64 -> bit 3 + bit 5 + bit 12 + bit 13 + bit 14 + bit 15
-  ABIWin64 -> bit 3 + bit 6 + bit 7 + bit 12 + bit 13 + bit 14 + bit 15
+  ABISysV64 -> 0xf028
+  ABIWin64 -> 0xf0c8
 
 -- All allocatable GP registers: 13 on SysV64 (includes RBP), 12 on Win64.
 general :: CallingConv -> Int
 general cc = case cc of
-  ABISysV64 -> bit 0 + bit 1 + bit 2 + bit 3 + bit 5 + bit 6 + bit 7 + bit 8 + bit 9 + bit 12 + bit 13 + bit 14 + bit 15
-  ABIWin64 -> bit 0 + bit 1 + bit 2 + bit 3 + bit 6 + bit 7 + bit 8 + bit 9 + bit 12 + bit 13 + bit 14 + bit 15
+  ABISysV64 -> 0xf3ef
+  ABIWin64 -> 0xf3cf
 
 -- Allocatable volatile XMM registers:
 --   SysV64: XMM0..XMM14 (XMM15 reserved as FP scratch).
@@ -491,8 +492,8 @@ general cc = case cc of
 --                        XMM6..XMM15 are non-volatile and never touched).
 simd :: CallingConv -> Int
 simd cc = case cc of
-  ABISysV64 -> bit 15 - 1
-  ABIWin64 -> bit 5 - 1
+  ABISysV64 -> 0x7fff
+  ABIWin64 -> 0x001f
 
 divMask :: Int
 divMask = bit 0 + bit 2
@@ -503,16 +504,19 @@ rcxMask = bit 1
 assignHome :: CallingConv -> Crossings -> Assignment -> Entry -> Assignment
 assignHome cc (Crossings acrossCall acrossDiv acrossRcx) state pair = case pair of
   Entry v (Interval _ _ floatingPoint _ _) ->
-    let crossCall = IS.member v acrossCall
-        crossDiv = IS.member v acrossDiv
-        crossRcx = IS.member v acrossRcx
-        pres = preserved cc
-        baseAllowed =
-          if crossCall
+    let pres = preserved cc
+        -- RAX, RDX and RCX are volatile on both ABIs. Only a GP value
+        -- that can use volatile registers needs either fixed-register test.
+        allowed =
+          if IS.member v acrossCall
             then if floatingPoint then 0 else pres
-            else if floatingPoint then simd cc else general cc
-        noDiv = if L.not floatingPoint && crossDiv then without baseAllowed divMask else baseAllowed
-        allowed = if L.not floatingPoint && crossRcx then without noDiv rcxMask else noDiv
+            else
+              if floatingPoint
+                then simd cc
+                else
+                  let gp = general cc
+                      noDiv = if IS.member v acrossDiv then without gp divMask else gp
+                   in if IS.member v acrossRcx then without noDiv rcxMask else noDiv
      in assignInterval pres allowed state pair
 
 orderIntervals :: Ranges -> Ordered
@@ -521,11 +525,26 @@ orderIntervals (Ranges intervals _) = orderIntervalsFrom intervals
 allocateRanges :: CallingConv -> Ranges -> Allocation
 allocateRanges cc live@(Ranges _ crossings) = allocateOrdered cc (orderIntervals live) crossings
 
+initialAssignment :: CallingConv -> Assignment
+initialAssignment cc = Assignment [] 0 0 (Bank (general cc) []) (Bank (simd cc) [])
+
 allocateOrdered :: CallingConv -> Ordered -> Crossings -> Allocation
 allocateOrdered cc (Ordered low high sorted) crossings =
-  let initial = Assignment [] 0 0 (Bank (general cc) []) (Bank (simd cc) [])
-   in case L.foldlStrict (assignHome cc crossings) initial sorted of
-        Assignment changes slots saved _ _ -> Allocation (homeTable low high changes) slots saved
+  case L.foldlStrict (assignHome cc crossings) (initialAssignment cc) sorted of
+    Assignment changes slots saved _ _ -> Allocation (homeTable low high changes) slots saved
+
+-- A deferred call can save volatile GP registers at the call site, but
+-- cannot have spills or entry saves. Both accumulate monotonically, even
+-- after eviction, so stop before building a home table for a failed plan.
+tryVolatile :: CallingConv -> Ordered -> Crossings -> Maybe Allocation
+tryVolatile cc (Ordered low high sorted) (Crossings _ acrossDiv acrossRcx) =
+  let relaxed = Crossings IS.empty acrossDiv acrossRcx
+      go state entries = case state of
+        Assignment changes 0 0 _ _ -> case entries of
+          [] -> Just (Allocation (homeTable low high changes) 0 0)
+          item : more -> go (assignHome cc relaxed state item) more
+        _ -> Nothing
+   in go (initialAssignment cc) sorted
 
 allocate :: CallingConv -> MachineFunction -> Allocation
 allocate cc fn = allocateRanges cc (ranges cc fn)

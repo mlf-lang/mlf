@@ -252,8 +252,7 @@ data RewriteDone = RewriteDone !Stream !Facts
 
 data WalkState = WalkState !Stream !(IntMap Facts)
 
--- This map is lazy. Functions with no candidate comparison branch
--- never traverse the uses.
+-- This map is lazy. Only candidate fusions need to traverse the uses.
 singleUses :: [LowBlock] -> IntMap Bool
 singleUses blocks =
   let register value = case value of
@@ -344,7 +343,7 @@ closeBlock (BlockHead label params rev) extra exit =
 
 data RewriteStep
   = KeepOp !Facts !LowInst
-  | EmitInline !Stream !Facts ![LowInst]
+  | EmitInline !Stream !Facts ![LowInst] ![LowInst]
   | SplitAt !Stream !Int ![(Int, LowType)] !Facts ![LowInst]
   | InitEnv ![LowInst] ![LowInst]
   | FinishBlock !RewriteDone
@@ -419,6 +418,11 @@ stepInst stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) d
         _ -> KeepOp facts inst
       Just PrimitivePair -> case args of
         [(LI64, LImm code), (LGc, x), (LGc, y)] -> case IM.lookup code integerOps of
+          Just (PMulInt, op) ->
+            let headBlk = BlockHead label params rev
+             in case maskedProduct stream headBlk facts dest inst x y rest of
+                  Just step -> step
+                  Nothing -> integerCall stream headBlk facts dest target args PMulInt op x y rest term
           Just (p, op) -> integerCall stream (BlockHead label params rev) facts dest target args p op x y rest term
           Nothing ->
             if code == 50
@@ -488,9 +492,9 @@ rewrite stream label params rev facts ops term =
                   KeepOp nextFacts op ->
                     let nextRev = op : rev
                      in seq nextFacts (seq nextRev (rewrite stream label params nextRev nextFacts rest term))
-                  EmitInline more nextFacts emitted ->
+                  EmitInline more nextFacts emitted remaining ->
                     let nextRev = L.foldlStrict (\acc op -> op : acc) rev emitted
-                     in seq nextFacts (seq nextRev (rewrite more label params nextRev nextFacts rest term))
+                     in seq nextFacts (seq nextRev (rewrite more label params nextRev nextFacts remaining term))
                   SplitAt more join joinParams nextFacts remaining ->
                     seq nextFacts (rewrite more join joinParams [] nextFacts remaining term)
                   InitEnv nextRev remaining ->
@@ -1035,7 +1039,7 @@ unaryCall (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) h
                                 ]
                               nextBudget = Budget forceFuel (scalarFuel - 1) allocFuel
                               more = Stream uses (base + 5) next nextBudget done
-                           in seq nextBudget (EmitInline more nextFacts emitted)
+                           in seq nextBudget (EmitInline more nextFacts emitted rest)
                     else
                       if scalarFuel < 2
                         then KeepOp nextFacts (H.helperCall dest (H.unaryName p) [x])
@@ -1143,6 +1147,76 @@ integerBits dest v = case v of
   LImm _ -> ([], v)
   _ -> ([LUnary dest LI64 (LBitcast LGc) v], LReg dest)
 
+-- Fuse ((x * k) xor w) and mask for any tagged constant k and nonnegative
+-- tagged mask. Multiplication wraps modulo 2^64. Multiplying x by 2*k leaves
+-- the low bit clear, so XOR with tagged w supplies the tag. The final tagged
+-- mask discards the sign bit. Neither intermediate needs to fit a SmallInt.
+-- Require adjacent calls and private intermediates. The guard only inspects
+-- tag bits, and the fallback retains the original left-to-right demands.
+maskedProduct :: Stream -> BlockHead -> Facts -> Int -> LowInst -> LowValue -> LowValue -> [LowInst] -> Maybe RewriteStep
+maskedProduct (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk facts@(Facts _ smalls) productId mul x y rest =
+  case (x, y, rest) of
+    ( LReg _,
+      LImm factor,
+      mix@(LCall [(mixed, LGc)] (LSymbol mixName) [(LI64, LImm mixCode), (LGc, LReg a), (LGc, w)])
+        : LCall [(dest, LGc)] target@(LSymbol maskName) args@[(LI64, LImm maskCode), (LGc, LReg b), (LGc, LImm mask)]
+        : remaining
+      ) ->
+        let once r = IM.findWithDefault False r uses
+            validWord = case w of
+              LReg _ -> True
+              _ -> smallLiteral w
+         in if scalarFuel >= 3
+              && a == productId
+              && b == mixed
+              && mixCode == P.primitiveCode PXorInt
+              && maskCode == P.primitiveCode PAndInt
+              && eqString mixName "mlf_prim2"
+              && eqString maskName "mlf_prim2"
+              && smallLiteral y
+              && validWord
+              && mask >= 0
+              && andInt mask 1 == 1
+              && once productId
+              && once mixed
+              then
+                let r i = LReg (base + i)
+                    ax = integerBits base x
+                    bw = integerBits (base + 1) w
+                    casts = L.append (L.fst ax) (L.fst bw)
+                    compute out =
+                      [ LBin (base + 2) LI64 LAShr (L.snd ax) (LImm 1),
+                        LBin (base + 3) LI64 LMul (r 2) (LImm (factor - 1)),
+                        LBin (base + 4) LI64 LXor (r 3) (L.snd bw),
+                        LBin (base + 5) LI64 LAnd (r 4) (LImm mask),
+                        LUnary out LGc (LBitcast LI64) (r 5)
+                      ]
+                    xSmall = isKnownSmall smalls x
+                    wSmall = isKnownSmall smalls w
+                    budget = Budget forceFuel (scalarFuel - 3) allocFuel
+                    nextFacts = markSmall dest facts
+                 in if xSmall && wSmall
+                      then
+                        let more = Stream uses (base + 6) next budget done
+                         in Just (EmitInline more nextFacts (L.append casts (compute dest)) remaining)
+                      else
+                        let both =
+                              if xSmall
+                                then ([], L.snd bw)
+                                else
+                                  if wSmall
+                                    then ([], L.snd ax)
+                                    else ([LBin (base + 6) LI64 LAnd (L.snd ax) (L.snd bw)], r 6)
+                            test = [LBin (base + 7) LI64 LAnd (L.snd both) (LImm 1), LCmp (base + 8) LI64 LNe (r 7) (LImm 0)]
+                            entry = closeBlock headBlk (L.concat [casts, L.fst both, test]) (H.branch (base + 8) next (next + 1))
+                            join = next + 2
+                            fast = H.block next (compute (base + 9)) (LJump (LowEdge join [r 9]))
+                            slow = H.block (next + 1) [mul, mix, LCall [(base + 10, LGc)] target args] (LJump (LowEdge join [r 10]))
+                            more = Stream uses (base + 11) (next + 3) budget (slow : fast : entry : done)
+                         in Just (SplitAt more join [(dest, LGc)] nextFacts remaining)
+              else Nothing
+    _ -> Nothing
+
 -- A boxed comparison immediately consumed by an if can branch on the
 -- integer flags instead. Keep the original checked call and its boolean
 -- test on the fallback path. Neither temporary can be live on an edge
@@ -1222,7 +1296,7 @@ integerCall stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel
                             let nextBudget = Budget forceFuel (scalarFuel - 1) allocFuel
                                 emitInline nextBase ops =
                                   let more = Stream uses nextBase next nextBudget done
-                                   in seq nextBudget (EmitInline more totalFacts ops)
+                                   in seq nextBudget (EmitInline more totalFacts ops rest)
                              in case op of
                                   Scalar.Relation cmp ->
                                     emitInline

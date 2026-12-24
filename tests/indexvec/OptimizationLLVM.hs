@@ -2193,8 +2193,41 @@ writeIntArrayZeroWbChecks = do
       check "PWriteIntArray numeric kernel emits zero @mlf.wb.slot calls" False
         (any ("@mlf.wb.slot" `isInfixOf`) numericBlocks)
 
+strictProductChecks :: IO ()
+strictProductChecks = do
+  let pair a b = IR.mkApp (IR.CCon "Step") [a, b]
+      force rep n label rest =
+        letE (name n) (prim T.PPanic [strLit label]) (IR.mkSeqCore rep (var n) rest)
+      fields rep = force rep 1 "first" . force rep 2 "second"
+      subject = fields IR.RepPtr (pair (var 1) (var 2))
+      arm slots = IR.CoreAlt (T.XConstructorPattern "Step" slots)
+      both = [T.Just (name 3), T.Just (name 4)]
+      useFields = prim T.PSubInt [var 4, var 3]
+      consume = arm both useFields
+      simplify kind = snd . Core.simplifyCore kind 100
+      expected = fields IR.RepInt (letE (name 3) (var 1) (letE (name 4) (var 2) useFields))
+  forM_ [IR.JoinPure, IR.JoinST, IR.JoinIO] $ \kind -> do
+    let result = simplify kind (IR.CCase subject T.Nothing IR.RepInt [consume])
+    check "strict product removes only the box and carries the result representation"
+      True (Core.alphaEqCore expected result)
+    check "strict product retains both forces in declaration order even when unused"
+      True (Core.alphaEqCore (fields IR.RepPtr (intLit 7))
+        (simplify kind (caseE subject [arm [T.Nothing, T.Nothing] (intLit 7)])))
+  let unchanged label expr =
+        check ("strict product preserves " ++ label) True (Core.alphaEqCore expr (simplify IR.JoinPure expr))
+  unchanged "escaping case binder"
+    (IR.CCase subject (T.Just (name 5)) IR.RepPtr [arm both (var 5)])
+  unchanged "free outer identity" (caseE subject [arm both (var 1)])
+  unchanged "field alias shadowing" (caseE subject [arm [T.Just (name 2), T.Just (name 4)] (var 4)])
+  unchanged "unforced second field"
+    (caseE (force IR.RepPtr 1 "first" (pair (var 1) (var 2))) [consume])
+  unchanged "reordered fields" (caseE (fields IR.RepPtr (pair (var 2) (var 1))) [consume])
+  unchanged "constructor mismatch"
+    (caseE subject [IR.CoreAlt (T.XConstructorPattern "Other" both) useFields])
+
 m2CodegenChecks :: IO ()
 m2CodegenChecks = do
+  strictProductChecks
   let cs = M.fromList H.v_compareString
         [ ("Nothing", (0, 0)),
           ("Just", (1, 1)),

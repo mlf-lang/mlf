@@ -265,6 +265,109 @@ wbStress rounds =
           )
     )
 
+data Sample = Sample !Int !Int
+
+-- Each action runs exactly once per bind. Only an immediately scrutinized
+-- result can use a strict return, including across the state depth limit.
+sample :: forall s. STArray s Int -> Int -> Int -> ST s Sample
+sample a mode depth =
+  if ltInt depth 1
+    then
+      stBind
+        (readSTArray a 0)
+        ( \old ->
+            stBind
+              (writeSTArray a 0 (addInt old 10))
+              ( \_ ->
+                  stReturn
+                    ( Sample
+                        (if eqInt mode 1101 then panic "sample-first" else old)
+                        (if ltInt mode 1103 then panic "sample-second" else addInt old 2)
+                    )
+              )
+        )
+    else
+      stBind
+        (sample a mode (subInt depth 1))
+        (\pair -> case pair of Sample x y -> stReturn (Sample (addInt x 1) (addInt y 1)))
+
+lazySample :: forall s. Int -> ST s BoxPair
+lazySample n =
+  if ltInt n 0
+    then lazySample (addInt n 1)
+    else stReturn (BoxPair n (panic "unused-sample"))
+
+samples :: forall s. STArray s Int -> Int -> ST s Int
+samples a mode =
+  if eqInt mode 1100
+    then stBind (sample a mode 0) (\_ -> readSTArray a 0)
+    else
+      if eqInt mode 1104
+        then
+          let action = sample a mode 0
+           in stBind action (\p -> stBind action (\q -> case p of Sample x _ -> case q of Sample y _ -> stReturn (addInt x y)))
+        else
+          if eqInt mode 1105
+            then stBind (lazySample mode) (\p -> case p of BoxPair x _ -> stReturn x)
+            else
+              if eqInt mode 1106
+                then stBind (sample a 1101 0) (\p -> stBind (readSTArray a 1) (\_ -> case p of Sample x _ -> stReturn x))
+                else
+                  if eqInt mode 1107
+                    then
+                      stBind
+                        (sample a mode 0)
+                        ( \p -> case p of
+                            Sample x _ ->
+                              stBind (newSTArray 1 p) (\b -> stBind (readSTArray b 0) (\q -> case q of Sample _ y -> stReturn (addInt x y)))
+                        )
+                    else stBind (sample a mode (if eqInt mode 1103 then 513 else 0)) (\p -> case p of Sample x _ -> stReturn x)
+
+-- With fuel, each tail call passes eight words. Rotate the four digits
+-- through Win64 stack slots and consume both result registers in order.
+wideA :: forall s. STArray s Sample -> Int -> Int -> Int -> Int -> Int -> Int -> ST s Sample
+wideA a mode n p q r t =
+  if ltInt n 1
+    then stReturn (Sample (addInt (mulInt p 10) q) (addInt (mulInt r 10) t))
+    else wideB a mode (subInt n 1) t p q r
+
+wideB :: forall s. STArray s Sample -> Int -> Int -> Int -> Int -> Int -> Int -> ST s Sample
+wideB a mode n p q r t =
+  if ltInt n 1
+    then
+      if ltInt mode 1110
+        then stReturn (Sample (addInt (mulInt r 10) t) (addInt (mulInt p 10) q))
+        else readSTArray a 0
+    else wideA a mode (subInt n 1) t p q r
+
+wideSamples :: forall s. Int -> ST s Int
+wideSamples mode =
+  stBind
+    (newSTArray 1 (if eqInt mode 1111 then panic "wide-opaque" else Sample 56 78))
+    ( \a ->
+        -- Starting at 1234, two rotations return 34 then 12. One
+        -- rotation reaches wideB, which returns 23 then 41 or the cell.
+        stBind
+          (wideA a mode (if eqInt mode 1108 then 30002 else 30001) 1 2 3 4)
+          (\p -> case p of Sample x y -> stReturn (addInt (mulInt x 100) y))
+    )
+
+-- The matched product escapes into a closure across a mutation.
+captureSample :: forall s. STArray s Int -> ST s Int
+captureSample a =
+  stBind
+    (sample a 1112 0)
+    ( \p -> case p of
+        Sample x _ ->
+          stBind
+            (newSTArray 1 (\z -> case p of Sample _ y -> addInt z y))
+            ( \fs ->
+                stBind
+                  (bump a)
+                  (\old -> stBind (readSTArray fs 0) (\f -> stReturn (f (addInt old x))))
+            )
+    )
+
 -- P1-5: bounds check stays before delaying/evaluating value (existing n = -2 covers out-of-bounds write).
 probe :: forall s. Int -> ST s Int
 probe n =
@@ -283,7 +386,16 @@ probe n =
                       (lengthSTArray a)
                       (\size -> stBind (writeSTArray a size (panic "unused write")) (\_ -> stReturn 0))
             )
-        else check n
+        else
+          if ltInt n 1100
+            then check n
+            else
+              if ltInt n 1108
+                then stBind (newSTArray 1 5) (\a -> samples a n)
+                else
+                  if ltInt n 1112
+                    then wideSamples n
+                    else if eqInt n 1112 then stBind (newSTArray 1 5) captureSample else check n
 
 main :: IO ()
 main = ioBind (getArg 0) (\s -> printInt (runST (probe (readInt s))))

@@ -1865,6 +1865,19 @@ checkPrB3e3HotCold =
                   x : more -> if x == target then i else go (i + 1) more
               )
       guardInt lbl r = Just (GuardEdge lbl coldKindInt False [r])
+      -- A shared fallback may sink only when both original branches
+      -- reach it by Bump.no. Deduplication must not turn a malformed
+      -- three-edge terminator into a proven two-way branch.
+      sharedFallback label failure successors =
+        let slow = 0 - 7
+         in [ LayoutBlock 0 False 0 True True False Nothing Nothing 0 [] IS.empty [1, label],
+              LayoutBlock 1 False 0 True True False (Just slow) Nothing 0 [] IS.empty [4, slow],
+              LayoutBlock label False 0 True True False failure Nothing 0 [] IS.empty successors,
+              LayoutBlock slow False 1 False True False Nothing Nothing 0 [] IS.empty [4],
+              LayoutBlock 4 False 0 True True True Nothing Nothing 0 [] IS.empty []
+            ]
+      slowLabel = 0 - 7
+      fallbackLabels label failure successors = orderedLabels (sharedFallback label failure successors)
       -- 1. Anti-diamond: hot header H (lbl 1, entered by normal edge from entry 0)
       --    branches to cold seed 2 and hot join 3. Only seed 2 may sink; H stays hot!
       antiDiamond =
@@ -2532,6 +2545,10 @@ checkPrB3e3HotCold =
                   Left _ -> False
                   Right _ -> True
    in do
+        require "shared consecutive bump failures sink" (L.eqList (==) (fallbackLabels 2 (Just slowLabel) [4, slowLabel]) [0, 1, 2, 4, slowLabel])
+        require "mixed failure and normal edge stay hot" (L.eqList (==) (fallbackLabels 2 Nothing [4, slowLabel]) [0, 1, 2, slowLabel, 4])
+        require "duplicate raw successor stays hot" (L.eqList (==) (fallbackLabels 2 (Just slowLabel) [4, slowLabel, slowLabel]) [0, 1, 2, slowLabel, 4])
+        require "duplicate block label keeps original order" (L.eqList (==) (fallbackLabels 1 (Just slowLabel) [4, slowLabel]) [0, 1, 1, slowLabel, 4])
         require "antiDiamond" (L.eqList (==) (orderedLabels antiDiamond) [0, 1, 3, 2])
         require "hotConstruct" (L.eqList (==) (orderedLabels hotConstruct) [0, 1, 2])
         require "uncondCold" (L.eqList (==) (orderedLabels uncondCold) [0, 1, 2])

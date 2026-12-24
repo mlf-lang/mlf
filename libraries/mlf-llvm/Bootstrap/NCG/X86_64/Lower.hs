@@ -1274,7 +1274,9 @@ preScanInsts empty label calls singleLbl allCold allColdOrBump insts moreBlocks 
                                               _ -> False
                                           )
                                    )
-                         in seq nextCalls (seq nextSingle (seq nextCold (seq nextColdOrBump (preScanInsts empty label nextCalls nextSingle nextCold nextColdOrBump rest moreBlocks))))
+                         in if nextCalls >= 2 && L.not nextColdOrBump
+                              then DeferPre nextCalls nextSingle nextCold nextColdOrBump True
+                              else seq nextCalls (seq nextSingle (seq nextCold (seq nextColdOrBump (preScanInsts empty label nextCalls nextSingle nextCold nextColdOrBump rest moreBlocks))))
               Tail _ args ->
                 if canTail empty args
                   then preScanInsts empty label calls singleLbl allCold allColdOrBump rest moreBlocks
@@ -1333,23 +1335,21 @@ emptySiteLives blocks =
    in L.foldlStrict addBlock IM.empty blocks
 
 planFunctionWithSites :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Either String (Plan, IntMap [IntSet])
-planFunctionWithSites cc fn@(MachineFunction _ _ params _ blocks) _ sorted crossings@(Crossings acrossCall acrossDiv acrossRcx) =
+planFunctionWithSites cc fn@(MachineFunction _ _ params _ blocks) _ sorted crossings@(Crossings acrossCall _ _) =
   let calls = callsIn cc fn
-      normal =
-        let alloc = allocateOrdered cc sorted crossings
-         in case buildPlanned cc calls fn alloc of
-              Left err -> Left err
-              Right frame -> Right (Plan alloc frame 0 IM.empty, IM.empty)
+      alloc = allocateOrdered cc sorted crossings
+      normal = case buildPlanned cc calls fn alloc of
+        Left err -> Left err
+        Right frame -> Right (Plan alloc frame 0 IM.empty, IM.empty)
+      -- With no values live through a call the two scans are identical.
+      attempt = if IS.null acrossCall then Just alloc else tryVolatile cc sorted crossings
    in case deferKind cc fn of
         NoDefer -> normal
-        kind -> case allocateOrdered cc sorted (Crossings IS.empty acrossDiv acrossRcx) of
-          candidate@(Allocation homes 0 0) ->
-            let siteLives =
-                  if IS.null acrossCall
-                    then emptySiteLives blocks
-                    else case kind of
-                      DeferSingle singleSite -> IM.singleton singleSite [acrossCall]
-                      _ -> callSiteLiveThrough fn
+        kind -> case attempt of
+          Just candidate@(Allocation homes 0 0) ->
+            let siteLives = case kind of
+                  DeferSingle singleSite -> IM.singleton singleSite [acrossCall]
+                  _ -> if IS.null acrossCall then emptySiteLives blocks else callSiteLiveThrough fn
                 record mask v =
                   if mask < 0
                     then mask

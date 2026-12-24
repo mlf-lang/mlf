@@ -99,6 +99,22 @@ checkDefinitions arg = do
       LowBlock 2 [] [] (LRet [LReg 17])
     ]
 
+  -- The first walk sees block 4 through 2. The cycle also has an entry
+  -- through 3 and 5, so 2 cannot dominate a use after the cycle.
+  let edge i = LowEdge i []
+      branch a b = LBranch (LImm 1) (edge a) (edge b)
+      twoEntries r =
+        [ LowBlock 0 [] code (LJump (edge 1)),
+          LowBlock 1 [] [] (branch 2 3),
+          LowBlock 2 [] [copy 17] (LJump (edge 4)),
+          LowBlock 3 [] [] (LJump (edge 5)),
+          LowBlock 4 [] [] (branch 5 6),
+          LowBlock 5 [] [] (LJump (edge 4)),
+          LowBlock 6 [] [] (LRet [LReg r])
+        ]
+  expect "" (twoEntries 16)
+  expect "block 6: definition does not dominate use of %17" (twoEntries 17)
+
 run :: IO ()
 run = do
   mapM_ checkDefinitions [0, maxBound - 1]
@@ -900,6 +916,64 @@ prB3e1Checks = do
     checkCond "small_chain 0 mlf_prim1" (not (hasCallSym "mlf_prim1" chainFn))
     checkCond "small_chain 0 mlf.integer.*" (not (any (\op -> case op of LCall _ (LSymbol s) _ -> take 12 (HBase.unpack s) == "mlf.integer."; _ -> False) (allInsts chainFn)))
     checkCond "small_chain 8 blocks (only stringCodeAt split + join, 0 extra blocks for 7 SmallInt ops)" (blockCount chainFn == 8)
+
+    -- A bounded result permits wrapping multiplication only while both
+    -- intermediates stay private to the adjacent primitive calls.
+    let maskedOps x w factor mask =
+          [ prim2Call 4 T.PMulInt x factor,
+            prim2Call 5 T.PXorInt (LReg 4) w,
+            prim2Call 6 T.PAndInt (LReg 5) mask
+          ]
+        maskedFn ops = LowFunction "masked_int" False [(0, LGc), (1, LGc)] [LGc] [LowBlock 0 [] ops (LRet [LReg 6])]
+        factor = LImm 2199023256423
+        mask = LImm 9223372036854775807
+        ordinary = maskedOps (LReg 0) (LReg 1) factor mask
+        guarded = Spec.specializeWith 3 (maskedFn ordinary)
+        known =
+          Spec.specialize
+            ( maskedFn
+                ( [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                    H.helperCall 3 "mlf.compare.string" [LReg 1, LReg 0]
+                  ]
+                    ++ maskedOps (LReg 2) (LReg 3) factor mask
+                )
+            )
+        wraps fn = not (null [() | LBin _ LI64 LMul _ _ <- allInsts fn])
+        slowCodes fn = [code | LCall _ (LSymbol name) ((LI64, LImm code) : _) <- allInsts fn, HBase.unpack name == "mlf_prim2"]
+        liveOnEdge reg =
+          LowFunction
+            "masked_live"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock 0 [] ordinary (LJump (LowEdge 1 [LReg reg])),
+              LowBlock 1 [(7, LGc)] [prim2Call 8 T.POrInt (LReg 7) (LReg 6)] (LRet [LReg 8])
+            ]
+    verifyAndLowerAll4 "masked_guarded" guarded
+    checkCond "masked product has one guard and ordered slow calls" (blockCount guarded == 4 && wraps guarded && not (hasOverflow guarded) && slowCodes guarded == [14, 109, 45])
+    verifyAndLowerAll4 "masked_known" known
+    checkCond "known tagged operands need no guards or runtime arithmetic" (blockCount known == 1 && wraps known && not (hasOverflow known) && null (slowCodes known))
+    let firstSmall = H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 0] : maskedOps (LReg 2) (LReg 1) factor mask
+        secondSmall = maskedOps (LReg 0) (LImm 3) factor mask
+        -- Subtracting the tag bit produces INT64_MIN for this factor.
+        zeroMask = maskedOps (LReg 0) (LReg 1) (LImm (-9223372036854775807)) (LImm 1)
+    forM_ [("first known", firstSmall), ("second known", secondSmall), ("minimum factor", zeroMask)] $ \(label, ops) -> do
+      let fn = Spec.specialize (maskedFn ops)
+      verifyAndLowerAll4 label fn
+      checkCond ("guarded masked fusion for " ++ label) (blockCount fn == 4 && wraps fn && not (hasOverflow fn) && slowCodes fn == [14, 109, 45])
+    forM_
+      [ ("product on edge", Spec.specialize (liveOnEdge 4)),
+        ("xor on edge", Spec.specialize (liveOnEdge 5)),
+        ("fuel exhausted", Spec.specializeWith 2 (maskedFn ordinary)),
+        ("negative mask", Spec.specialize (maskedFn (maskedOps (LReg 0) (LReg 1) factor (LImm (-1))))),
+        ("boolean mask", Spec.specialize (maskedFn (maskedOps (LReg 0) (LReg 1) factor (LImm 2)))),
+        ("boolean multiplier", Spec.specialize (maskedFn (maskedOps (LReg 0) (LReg 1) (LImm 6) mask))),
+        ("dynamic mask", Spec.specialize (maskedFn (maskedOps (LReg 0) (LReg 1) factor (LReg 1)))),
+        ("intervening call", Spec.specialize (maskedFn (take 1 ordinary ++ [H.helperCall 7 "mlf.force" [LReg 1]] ++ drop 1 ordinary)))
+      ]
+      $ \(label, fn) -> do
+        verifyAndLowerAll4 label fn
+        checkCond ("masked fusion rejects " ++ label) (not (wraps fn))
 
     -- 3c. Positive: knownSmall index into stringCodeAt skips chkIdx (6 blocks instead of 7) & preserves bitcast+bounds
     let knownIdxStr =

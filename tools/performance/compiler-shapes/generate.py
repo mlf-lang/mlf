@@ -100,6 +100,22 @@ tree n = if ltInt n 1 then Leaf 0 else
         calls = [f'(if probe{i} x root then 1 else 0)' for i in range(n)]
         total = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
         expression = f'let {{ root = tree 11 }} in {total}'
+    elif family == 'call_live_workers':
+        # The return arm bypasses the call. On the other arm seven operands
+        # survive the recursive worker, followed by division and a variable shift.
+        declarations = '''walk :: Int -> Int -> Int;
+walk k value = if ltInt k 1 then value else walk (subInt k 1) (addInt value 3);
+'''
+        args = ' '.join(f'(addInt k {j})' for j in range(1, 9))
+        calls = []
+        for i in range(n):
+            declarations += (f'hold{i} :: ' + 'Int -> ' * 9 + 'Int;\n'
+                             f'hold{i} k a b c d e f g h = if ltInt k 0 then subInt a {i} else '
+                             'addInt (remInt (walk k a) 13) (addInt (shiftLInt b (andInt k 3)) '
+                             f'(addInt c (addInt d (addInt e (addInt f (addInt g (addInt h {i})))))));\n')
+            calls.append(f'(hold{i} k {args})')
+        total = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+        expression = f'let {{ k = remInt x 17 }} in {total}'
     elif family == 'ordinary_monadic_fold':
         # Keep the method call and continuation in the generic source worker.
         # An action returns its current input, avoiding a deferred numeric sum.
@@ -253,6 +269,18 @@ choose x = {select(0, n-1)};
                       '{ Failed -> 0; OK value -> value }')
     elif family == 'recursive_checker_alternatives':
         declarations, expression = '', 'x'
+    elif family == 'guarded_boxed_results':
+        declarations = """data Part = Below Int | Above Int;
+value :: Part -> Int;
+value part = case part of { Below y -> y; Above y -> y };
+"""
+        terms = []
+        for i in range(n):
+            declarations += (f'pick{i} :: Int -> Part;\n'
+                             f'pick{i} v = if ltInt v {i} then Below (subInt v {i}) '
+                             f'else Above (addInt v {i});\n')
+            terms.append(f'(value (pick{i} x))')
+        expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
     elif family == 'recursive_worker_callbacks':
         declarations = """data Job = Job (Int -> Int);
 runJob (Job callback) value = callback value;
@@ -679,6 +707,36 @@ instance Pass Box where { pass (Box x) = Box (addInt x 1) };
         rows.extend(['entry :: Int -> Int;',
                      f'entry x = let {{ key = remInt x 11 }} in score (makeTokens (if eqInt key 6 then {n-1} else {n}) (ltInt key 0)) key;'])
         return HEADER + '\n'.join(rows) + '\n' + MAIN
+    elif family == 'state_product_returns':
+        declarations = 'data Step = Step !Int !Int;\n'
+        calls = []
+        for i in range(n):
+            declarations += (
+                f'fetch{i} :: forall s. STArray s Int -> Int -> Int -> Int -> ST s Step;\n'
+                f'fetch{i} table probe slot count = stBind (readSTArray table probe) (\\v ->\n'
+                f'  if ltInt v 0 then fetch{i} table (addInt probe 1) slot count else\n'
+                f'    stReturn (Step (andInt (addInt slot {i + 1}) 15) (addInt count v)));\n'
+                f'walk{i} :: forall s. STArray s Int -> Int -> Int -> Int -> ST s Int;\n'
+                f'walk{i} table limit slot count = if ltInt count limit then\n'
+                f'  stBind (fetch{i} table slot slot count) (\\step -> case step of {{\n'
+                f'    Step next ticks -> walk{i} table limit next ticks }})\n'
+                '  else stReturn (addInt (mulInt count 17) slot);\n')
+            calls.append(f'(runST (stBind (newSTArray 16 1) (\\table -> '
+                         f'stBind (writeSTArray table 0 (subInt 0 1)) (\\_ -> walk{i} table x 0 0))))')
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+    elif family == 'strict_product_steps':
+        declarations = 'data Step = Step !Int !Int;\n'
+        calls = []
+        for i in range(n):
+            declarations += (
+                f'walk{i} :: forall s. STArray s Int -> Int -> Int -> Int -> ST s Int;\n'
+                f'walk{i} table limit slot count = stBind (readSTArray table slot) (\\value ->\n'
+                '  if ltInt value 0 then stReturn value else if ltInt count limit then\n'
+                f'    case Step (andInt (addInt slot {i + 1}) 15) (addInt count 1) of {{\n'
+                f'      Step nextSlot nextCount -> walk{i} table limit nextSlot nextCount }}\n'
+                '  else stReturn (addInt (mulInt slot 31) count));\n')
+            calls.append(f'(runST (stBind (newSTArray 16 1) (\\table -> walk{i} table x 0 0)))')
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
     elif family in ('data_state_actions', 'newtype_state_actions'):
         keyword = 'newtype' if family == 'newtype_state_actions' else 'data'
         declarations = (
@@ -719,6 +777,17 @@ instance Pass Box where { pass (Box x) = Box (addInt x 1) };
                 '(andInt (xorInt k p) (xorInt p (subInt 0 p))) '
                 f'then {i+1} else 0;\n')
             terms.append(f'(outside{i} (addInt x {5*i+3}) (subInt x {i}))')
+        expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
+    elif family == 'masked_int_chains':
+        declarations = ''
+        terms = []
+        for i in range(n):
+            factor = 1099511628211 + 2*i
+            mask = (1 << (62 - i % 3)) - 1
+            declarations += (
+                f'mix{i} :: Int -> Int -> Int;\n'
+                f'mix{i} h w = andInt (xorInt (mulInt h {factor}) w) {mask};\n')
+            terms.append(f'(mix{i} x (addInt x {i+1}))')
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
     elif family == 'int64_expression_chains':
         # Both input and intermediate values can cross the small-int boundary.
@@ -768,6 +837,38 @@ instance Pass Box where { pass (Box x) = Box (addInt x 1) };
                 f'walk{i} :: Int -> Tree -> Int;\n'
                 f'walk{i} q t = case t of {{ {before}Branch l key value r -> '
                 f'if ltInt q key then walk{i} q l else if ltInt key q then walk{i} q r else value{after} }};\n')
+            calls.append(f'(walk{i} (addInt x {i}) tree)')
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+    elif family == 'conditional_field_loads':
+        declarations = (
+            'data Tree = Empty | Tip !Int Int | Fork !Int !Int !Tree !Tree;\n'
+            'data Hit = Absent | Found Int;\n'
+            'build :: Int -> Int -> Tree;\n'
+            'build lo hi = if ltInt lo hi then if eqInt (subInt hi lo) 1 then '
+            'Tip lo (addInt (mulInt lo 3) 1) else let { pivot = unsignedShiftRInt (addInt lo hi) 1 } in '
+            'Fork (subInt hi lo) pivot (build lo pivot) (build pivot hi) else Empty;\n'
+            'tree :: Tree;\ntree = build 0 64;\n')
+        calls = []
+        for i in range(n):
+            declarations += (
+                f'find{i} :: Int -> Tree -> Hit;\n'
+                f'find{i} key node = seq key (case node of {{ Empty -> Absent; '
+                'Tip old value -> if eqInt key old then Found value else Absent; '
+                f'Fork _ pivot left right -> if unsignedLtInt key pivot then find{i} key left else find{i} key right }});\n')
+            calls.append(f'(case find{i} (andInt (addInt x {17*i}) 63) tree of {{ Absent -> 0; Found value -> value }})')
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+    elif family == 'tagged_lookup_workers':
+        declarations = (
+            'data Tree = Empty | Leaf !Int Int | Fork !Int !Tree !Tree;\n'
+            'tree :: Tree;\n'
+            'tree = Fork 5 (Fork 2 Empty (Leaf 2 17)) (Fork 8 (Leaf 5 41) (Leaf 8 73));\n')
+        calls = []
+        for i in range(n):
+            declarations += (
+                f'walk{i} :: Int -> Tree -> Int;\n'
+                f'walk{i} q t = case t of {{ Empty -> 0; '
+                'Leaf key value -> if eqInt key q then value else 0; '
+                f'Fork key l r -> if ltInt q key then walk{i} q l else walk{i} q r }};\n')
             calls.append(f'(walk{i} (addInt x {i}) tree)')
         expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
     elif family == 'stable_recursive_workers':
@@ -1235,6 +1336,14 @@ work tree = case tree of {{
         declarations = ('choose x left right = if ltInt x 0 then choose 0 left right else ' +
                         chain + f'addInt {previous} x;\n')
         expression = 'choose x (addInt x 1) (subInt x 1)'
+    elif family == 'joined_integer_tests':
+        declarations = ''
+        bindings = ['v0 = andInt x 65535']
+        for i in range(1, n+1):
+            prior = f'v{i-1}'
+            bindings.append(f'v{i} = if ltInt {prior} 0 then subInt 0 {prior} '
+                            f'else subInt 0 (addInt {prior} {i})')
+        expression = 'let { ' + ';\n  '.join(bindings) + f' }} in v{n}'
     elif family == 'quotient_let_chain':
         declarations = ''
         expression = 'addInt x q' + str(n)
@@ -1282,6 +1391,18 @@ inspect value = case value of {{ {pattern} -> here; _ -> 0 }};
                 f'else make{i} (subInt k 1) a b;\n')
             terms.append(f'(pick x (make{i} 3 (addInt x {i}) {2*i+1}))')
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
+    elif family == 'strict_product_arguments':
+        declarations = 'data Cursor = Cursor !Int !Int;\n'
+        calls = []
+        for i in range(n):
+            declarations += (
+                f'walk{i} :: Int -> Cursor -> Int;\n'
+                f'walk{i} limit cursor = case cursor of {{ Cursor slot count ->\n'
+                f'  if ltInt count limit then walk{i} limit '
+                f'(Cursor (andInt (addInt slot {i + 1}) 15) (addInt count 1))\n'
+                f'  else addInt (mulInt slot 31) count }};\n')
+            calls.append(f'(walk{i} x (Cursor 0 0))')
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
     elif family == 'worker_result_cases':
         declarations = 'data Output = Miss | Hit Int;\ndata Stored = Stored Int Int;\n'
         calls = []
@@ -1692,6 +1813,12 @@ def expected(family, n, x):
         return n * (x + 1)
     if family == 'partial_recursive_alias':
         return int(0 <= x < n)
+    if family == 'call_live_workers':
+        k = -(abs(x) % 17) if x < 0 else x % 17
+        offsets = n * (n - 1) // 2
+        if k < 0:
+            return n * (k + 1) - offsets
+        return n * ((4*k + 1) % 13 + (k + 2) * 2**(k % 4) + 6*k + 33) + offsets
     if family == 'ordinary_monadic_fold':
         return -x if 1 <= x <= n else int(n > 0)
     if family == 'constructor_alias_spine':
@@ -1720,6 +1847,10 @@ def expected(family, n, x):
         if not n:
             return x
         return 0 if x < 0 else x + min(x, n - 1) + 1
+    if family == 'guarded_boxed_results':
+        above = max(0, min(n, x+1))
+        value = n*x + above*(above-1) - n*(n-1)//2
+        return (value + 2**63) % 2**64 - 2**63
     if family == 'recursive_worker_callbacks':
         return n * (x + n) if n else x
     if family == 'literal_char_spines':
@@ -1850,6 +1981,14 @@ def expected(family, n, x):
         # For a nonnegative key their saved calls contribute the sum of odd indices.
         result = 9*odd + even*(even+1) if key < 0 else odd*key + 2*odd*odd + 3*even
         return (result + 2**63) % 2**64 - 2**63
+    if family == 'state_product_returns':
+        # Only slot zero needs a retry. Every successful probe reads one.
+        steps = max(x, 0)
+        return 17*n*steps + sum((stride*steps) % 16 for stride in range(1, n + 1))
+    if family == 'strict_product_steps':
+        # No slot is negative. Compute the final positions without walking the arrays.
+        steps = max(0, x)
+        return n * steps + 31 * sum((stride * steps) % 16 for stride in range(1, n + 1))
     if family in ('data_state_actions', 'newtype_state_actions'):
         # Worker i returns (x+i+1) + (2x+2i+1). Sum the arithmetic progression.
         return (n * (3*x + 2) + 3*n*(n-1)//2 + 2**63) % 2**64 - 2**63
@@ -1870,6 +2009,16 @@ def expected(family, n, x):
                 if not midpoint - half <= key < midpoint + half:
                     total += i + 1
         return (total + 2**63) % 2**64 - 2**63
+    if family == 'masked_int_chains':
+        # Work directly in the retained low bits. The product may wrap at
+        # 64 bits, and neither the product nor its XOR needs to fit a tag.
+        total = 0
+        for i in range(n):
+            modulus = 2 ** (62 - i % 3)
+            a = ((x << 40) + x * (435 + 2*i)) % modulus
+            b = (x + i + 1) % modulus
+            total += a + b - 2 * (a & b)
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'int64_expression_chains':
         modulus = 2**64
         total = 0
@@ -1881,7 +2030,12 @@ def expected(family, n, x):
     if family == 'forwarded_worker_capture':
         argument = abs(x) if n else x
         return (x + argument + n + 2**63) % 2**64 - 2**63
-    if family in ('recursive_lookup_workers', 'strict_recursive_lookup_workers', 'default_lookup_workers', 'mixed_lookup_workers'):
+    if family == 'conditional_field_loads':
+        # All 64 keys have one leaf. Count each full permutation directly.
+        cycles, tail = divmod(n, 64)
+        return cycles * sum(3*k + 1 for k in range(64)) + sum(3 * ((x + 17*i) % 64) + 1 for i in range(tail))
+    if family in ('recursive_lookup_workers', 'strict_recursive_lookup_workers', 'default_lookup_workers',
+                  'mixed_lookup_workers', 'tagged_lookup_workers'):
         # Each stored key contributes once if its signed Int64 offset is visited.
         modulus = 2**64
         return sum(value for key, value in ((2, 17), (5, 41), (8, 73)) if (key - x) % modulus < n)
@@ -2000,6 +2154,11 @@ def expected(family, n, x):
         index = max(0, x)
         total = x + index + (1 if min(n, index) % 2 == 0 else -1)
         return (total + 2**63) % 2**64 - 2**63
+    if family == 'joined_integer_tests':
+        # Odd steps add the next odd number to the magnitude. Even steps
+        # restore its sign, so each pair adds one more term of a square.
+        magnitude = (x & 65535) + ((n+1)//2)**2
+        return -magnitude if n % 2 else magnitude
     if family == 'quotient_let_chain':
         return x + 1
     if family == 'overlapping_string_rows':
@@ -2017,6 +2176,10 @@ def expected(family, n, x):
         return 0 if x < 0 else x+n-1
     if family == 'repeated_thunk_code':
         return n * (x - 1) if x < 0 else n * (n - x)
+    if family == 'strict_product_arguments':
+        # Each worker wraps its first field modulo 16, independently of the clock.
+        steps = max(0, x)
+        return n*steps + 31*sum((steps*stride) % 16 for stride in range(1, n + 1))
     if family == 'worker_result_cases':
         return sum(x-i if x < i else 2*x for i in range(n))
     if family == 'checked_constructor_dispatch':
@@ -2143,18 +2306,28 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = list(dict.fromkeys([-1, 0, 1, 2, 3, 4, n//2, n-1, n+1]))
         elif family == 'recursive_checker_alternatives':
             inputs = list(dict.fromkeys([-1, 0, n // 2, n - 1, n + 1]))
+        elif family == 'call_live_workers':
+            inputs = [-18, -1, 0, 1, 2, 7, 16, 17]
         elif family == 'wide_case':
             inputs = [-1, n//2, n, '--all']
         elif family in ('visible_instance_inventory', 'repeated_evidence_scopes'):
             inputs = [-2**63, -1, 0, 7, 2**63-1]
         elif family == 'closed_field_projection':
             inputs = [-2**63, -57, -1, 0, 1, 7, 12, 2**63-1]
+        elif family == 'state_product_returns':
+            inputs = [-1, 0, 1, 15, 16, 17, 513]
+        elif family == 'strict_product_steps':
+            inputs = [-1, 0, 1, 15, 16, 17, 257]
         elif family == 'primitive_dictionaries':
             inputs = [-3, 0, n//2, n + 1, 2**62 - 1]
-        elif family in ('int64_expression_chains', 'patricia_prefix_checks'):
+        elif family in ('int64_expression_chains', 'masked_int_chains', 'patricia_prefix_checks'):
             inputs = [-2**63, -2**62-1, -2**62, -1, 0, 1, 2**62-1, 2**62, 2**63-1]
         elif family in ('nested_worker_applications', 'wide_partial_workers'):
             inputs = [-2**63, -7, -1, 0, 6, 7, 17, 2**63-1]
+        elif family == 'conditional_field_loads':
+            inputs = [-2**63, -1, 0, 31, 32, 63, 2**63-1]
+        elif family == 'tagged_lookup_workers':
+            inputs = list(dict.fromkeys([-n, 3 - n, 5 - n//2, 8, 9]))
         elif family in ('recursive_lookup_workers', 'strict_recursive_lookup_workers', 'default_lookup_workers', 'mixed_lookup_workers'):
             inputs = [3 - n, 5 - n//2, 8, 9]
         elif family == 'decoder_pipeline':
@@ -2163,6 +2336,8 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = [-1, n//2, n]
         elif family == 'inferred_dictionary_prefix':
             inputs = [-n-1, -n, n-1]
+        elif family == 'strict_product_arguments':
+            inputs = [-1, 0, 1, 15, 16, 17, 257]
         elif family in ('worker_result_cases', 'checked_constructor_dispatch', 'repeated_thunk_code'):
             inputs = [-1, 0, n//2, 2*n+3]
         elif source_family == 'bounded_optional_writers':

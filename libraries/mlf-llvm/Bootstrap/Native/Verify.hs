@@ -195,8 +195,39 @@ domParents :: Int -> [Int] -> IntMap [Int] -> IntMap DomLink
 domParents entry order incoming =
   let rootLink = DomLink 0 entry
       initLinks = seq rootLink (IM.singleton entry rootLink)
-   in seq initLinks (loop initLinks False 1 order)
+   in seq initLinks (initial initLinks 1 order)
   where
+    -- domOrder visits each reachable block once. While all predecessors
+    -- of each non-entry block are already linked, its parent is final.
+    -- At the first missing predecessor restart that block with the
+    -- ordinary algorithm and a full refinement pass pending.
+    initial links rank pending =
+      seq
+        links
+        ( seq
+            rank
+            ( case pending of
+                [] -> links
+                i : more ->
+                  let advance parent =
+                        let link = DomLink rank parent
+                         in seq link (initial (IM.insert i link links) (rank + 1) more)
+                      consider best ps =
+                        seq
+                          best
+                          ( case ps of
+                              [] -> advance best
+                              p : rest ->
+                                if IM.member p links
+                                  then consider (commonDominator links best p) rest
+                                  else loop links True rank pending
+                          )
+                   in case IM.findWithDefault [] i incoming of
+                        p : rest -> if IM.member p links then consider p rest else loop links True rank pending
+                        [] -> panic "reachable block has no predecessor"
+            )
+        )
+
     loop links changed rank rest =
       seq
         links

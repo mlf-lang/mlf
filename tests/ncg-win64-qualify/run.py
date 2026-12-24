@@ -148,6 +148,12 @@ ORDERED_CASES = (
     (302, b"", b"Runtime: second-seq\n"),
     (303, b"312\n", b""),
     (304, b"", b"Runtime: unrelated-seq\n"),
+    (400, b"", b"Runtime: first-step\n"),
+    (401, b"", b"Runtime: second-step\n"),
+    (402, b"7\n", b""),
+    (500, b"", b"Runtime: cursor-first\n"),
+    (501, b"", b"Runtime: cursor-second\n"),
+    (502, b"510\n", b""),
 )
 
 RUNTIME_ERROR_CASES = (
@@ -159,6 +165,7 @@ RUNTIME_ERROR_CASES = (
     "shared-partial", "shared-uninitialized", "shared-index",
     "branch-type", "text-negative", "text-upper", "text-big", "text-index-type", "text-type",
     "text-empty", "text-invalid", "bad-utf8", "bad-unicode",
+    "masked-left-error", "masked-right-error",
 )
 
 
@@ -721,20 +728,25 @@ def check_fixture_symbols(rel: str, data: bytes) -> None:
     """Verify fixture-specific symbol and pool invariants directly on the COFF64 object."""
     syms = parse_coff64_symbols(data)
     defined_names = [name for name, sec, _cls in syms if 1 <= sec < 65534]
+
+    def require_local(prefix: str, minimum: int) -> None:
+        parts = [(n, sec, cls) for n, sec, cls in syms if n.startswith(prefix)]
+        non_local = [(n, sec, cls) for n, sec, cls in parts if cls != 3 or sec != 1]
+        require(not non_local, f"{rel}: {prefix}* must be local .text (storage_class=3, sec=1), got {non_local}")
+        unique = {n for n, _, _ in parts}
+        require(len(unique) >= minimum, f"{rel}: expected >= {minimum} unique local {prefix}*, got {sorted(unique)}")
+
     if rel == "ncg-effects/State.o":
-        require(b"mlf.st.worker." in data, f"{rel}: missing ST worker for nested bind")
+        require_local("mlf.st.worker.", 1)
+        # sample plus the two mutually tail-calling wide workers.
+        require_local("mlf.st.parts.", 3)
     elif rel == "ncg-effects/Repeat.o":
         for sym in (b"mlf_native_io\0", b"mlf_native_io_value\0"):
             require(sym in data, f"{rel}: missing direct IO symbol {sym!r}")
     elif rel == "ncg-effects/Workers.o":
         require(b"mlf.io.worker." in data, f"{rel}: missing direct IO worker for recursive action")
     elif rel in ("ncg-effects/Parts.o", "ncg-effects/StaticResults.o"):
-        min_parts = 3 if rel.endswith("Parts.o") else 1
-        parts = [(n, sec, cls) for n, sec, cls in syms if n.startswith("mlf.parts.") and sec != 0]
-        non_local = [(n, sec, cls) for n, sec, cls in parts if cls != 3 or sec != 1]
-        require(not non_local, f"{rel}: mlf.parts.* must be local .text (storage_class=3, sec=1), got {non_local}")
-        unique = {n for n, _, _ in parts}
-        require(len(unique) >= min_parts, f"{rel}: expected >= {min_parts} unique local mlf.parts.*, got {sorted(unique)}")
+        require_local("mlf.parts.", 3 if rel.endswith("Parts.o") else 1)
     elif rel == "ncg-constants/Main.o":
         count = sum(1 for n in defined_names if "mlf.ctor.const." in n)
         require(32 <= count < 64, f"{rel}: unexpected constant pool size {count}")
@@ -974,12 +986,12 @@ def audit_coff64(
         sym, kind = cols[0], cols[1]
         require(sym != "$x" and not sym.startswith("$x."), f"{rel}: forbidden $x mapping symbol {sym}")
         require(not sym.startswith("_mlf"), f"{rel}: unexpected Darwin underscore prefix on {sym}")
-        if sym.startswith("mlf.parts.") and kind != "U":
-            require(kind == "t", f"{rel}: mlf.parts symbol {sym} must be local (t), got {kind}")
+        if sym.startswith(("mlf.parts.", "mlf.st.parts.")) and kind != "U":
+            require(kind == "t", f"{rel}: result symbol {sym} must be local (t), got {kind}")
             parts_local.add(sym)
     if expect_local_parts:
         require(len(parts_local) >= expect_local_parts,
-                f"{rel}: expected >= {expect_local_parts} local mlf.parts.*, got {sorted(parts_local)}")
+                f"{rel}: expected >= {expect_local_parts} local product entries, got {sorted(parts_local)}")
 
     # Stream llvm-objdump -dr -z line-by-line: require 100% contiguous .text byte coverage and zero unknown lines.
     # Send stderr to a temp file (avoids pipe deadlock) and enforce an independent watchdog timer so even silent hangs time out.
@@ -1433,7 +1445,7 @@ def emit_bundle(args):
             # 5. ncg-effects (7 fixtures: clean normal == MLF_NCG_PROFILE=1 parity)
             (bundle / "ncg-effects").mkdir(parents=True, exist_ok=True)
             for stem, min_parts in (
-                ("Main", 0), ("Ordered", 0), ("State", 0), ("Repeat", 0), ("Workers", 0),
+                ("Main", 0), ("Ordered", 0), ("State", 3), ("Repeat", 0), ("Workers", 0),
                 ("Parts", 3), ("StaticResults", 1),
             ):
                 def make_effect_task(stem=stem, min_parts=min_parts):
@@ -1698,6 +1710,25 @@ def resolve_windows_toolchain(args) -> tuple[str, str, str, str, list[str], list
     return clang, clang_ver, triple, linker_ver, gmp_cflags, gmp_libs, ld_flags, run_env
 
 
+def check_runtime_errors(exe: Path, run_env: dict[str, str]) -> dict[str, int]:
+    error_codes: dict[str, int] = {}
+    for case in RUNTIME_ERROR_CASES:
+        oracle, direct = [
+            subprocess.run([str(exe), case, path], env=run_env, capture_output=True, timeout=30)
+            for path in ("oracle", "direct")
+        ]
+        # Require normal non-zero exit code (< 128) to reject Windows NTSTATUS crash codes (e.g. 0xC0000005).
+        require(
+            0 < oracle.returncode < 128
+            and oracle.stderr
+            and (oracle.returncode, oracle.stdout, oracle.stderr)
+            == (direct.returncode, direct.stdout, direct.stderr),
+            f"ncg-runtime mismatch for {case}: {oracle} vs {direct}",
+        )
+        error_codes[case] = oracle.returncode
+    return error_codes
+
+
 def run_windows(args):
     bundle = args.bundle.resolve(strict=True)
     if args.work:
@@ -1872,21 +1903,7 @@ def run_windows(args):
                 env = dict(run_env, MLF_GC_VERIFY="2", MLF_NURSERY_MB="1",
                            MLF_NURSERY=str(enabled), MLF_NURSERY_DISABLE=str(1 - enabled))
                 subprocess.run([str(exe), "spine"], env=env, check=True, timeout=60)
-            error_codes: dict[str, int] = {}
-            for case in RUNTIME_ERROR_CASES:
-                oracle, direct = [
-                    subprocess.run([str(exe), case, path], env=run_env, capture_output=True, timeout=30)
-                    for path in ("oracle", "direct")
-                ]
-                # Require normal non-zero exit code (< 128) to reject Windows NTSTATUS crash codes (e.g. 0xC0000005).
-                require(
-                    0 < oracle.returncode < 128
-                    and oracle.stderr
-                    and (oracle.returncode, oracle.stdout, oracle.stderr)
-                    == (direct.returncode, direct.stdout, direct.stderr),
-                    f"ncg-runtime mismatch for {case}: {oracle} vs {direct}",
-                )
-                error_codes[case] = oracle.returncode
+            error_codes = check_runtime_errors(exe, run_env)
             gc_matrix = []
             for level, block in ((1, 0), (1, 2), (2, 0), (2, 1), (2, 2), (2, 4)):
                 enabled = block > 0
@@ -1913,7 +1930,8 @@ def run_windows(args):
             }
             completed_suites.append("ncg-runtime")
             flush_results()
-            print("PASS windows ncg-runtime (2MiB stack spine, 37 oracle/direct failures, 6 GC matrices)")
+            print(f"PASS windows ncg-runtime (2MiB stack spine, {len(error_codes)} oracle/direct failures, "
+                  f"{len(gc_matrix)} GC matrices)")
 
         # 3. ncg-curry (1 object)
         if "ncg-curry/workers.o" in verified_objects:
@@ -1998,7 +2016,7 @@ def run_windows(args):
                 require(r.stdout == f"{n + 6}\n{n + 10}\n".encode() and not r.stderr, (n, r))
             eff_cases["Main"] = "PASS"
 
-            # 5.2 Ordered (18 cases x nursery 1/32 + interpreter parity)
+            # 5.2 Ordered (nursery 1/32 + interpreter parity)
             ordered_exe = link_rt_exe("ncg-effects/Ordered.o", "effects-ordered")
             ordered_src = ROOT / "tests/ncg-effects/Ordered.hs"
             for n, stdout, error in ORDERED_CASES:
@@ -2027,10 +2045,10 @@ def run_windows(args):
             # 5.3 State
             state_exe = link_rt_exe("ncg-effects/State.o", "effects-state")
             state_src = ROOT / "tests/ncg-effects/State.hs"
-            for n in (-2, -1, 0, 2, 511, 512, 513, 30000):
-                expected = f"{n + 44}\n".encode() if n >= 0 else b""
-                error = b"Runtime: array index out of bounds\n" if n < 0 else b""
-                if emlf_exe is not None and n < 10:
+            state_cases = json.loads(state_src.with_suffix(".json").read_text(encoding="utf-8"))
+            for n, stdout, stderr in state_cases:
+                expected, error = stdout.encode(), stderr.encode()
+                if emlf_exe is not None and n not in (511, 512, 513, 30000):
                     ref = subprocess.run(
                         [str(emlf_exe), "--no-prelude", "--run", str(state_src), "--", str(n)],
                         cwd=work, env=run_env, capture_output=True, timeout=60,
@@ -2049,7 +2067,7 @@ def run_windows(args):
                     (res.returncode, res.stdout, res.stderr) == (int(bool(error)), expected, error),
                     f"State object mismatch for {n}: {res}",
                 )
-            eff_cases["State"] = "PASS"
+            eff_cases["State"] = f"PASS ({len(state_cases)} cases)"
 
             # 5.4 Repeat
             repeat_exe = link_rt_exe("ncg-effects/Repeat.o", "effects-repeat")

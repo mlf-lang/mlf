@@ -334,7 +334,20 @@ EXPECTED_INTEL = {
         "cmp rax, 0x0",
         "cmp r13, -0x81",
         "cmp edi, 0x7f",
-        "test rax, 0x7",
+        "test al, 0x7",
+        "test al, 0x0",
+        "test cl, 0x1",
+        "test spl, 0x2",
+        "test bpl, 0x4",
+        "test sil, 0x8",
+        "test dil, 0x10",
+        "test r8b, 0x40",
+        "test r15b, 0x7f",
+        "test eax, 0x80",
+        "test edi, 0xff",
+        "test r13d, 0x7fffffff",
+        "test rax, -0x1",
+        "test eax, 0x80000000",
         "test r9, -0x80000000",
         "test r12d, 0xdeadbeef",
         "ret",
@@ -733,6 +746,24 @@ def run(ghc, objdump, work):
     assert "<unknown>" not in pipe_res.stdout and "(bad)" not in pipe_res.stdout
     pipe_parsed = parse_objdump(pipe_res.stdout)
     assert len(pipe_parsed) == len(pipe_groups)
+    # Disassemble the emitted bytes independently of the positioning pass.
+    # Exclude alignment NOPs and external jumps with a relocation.
+    short_jumps = 0
+    for sym, code, fixups in pipe_groups:
+        instructions = [row for kind, row in pipe_parsed[sym] if kind == "insn"]
+        start = instructions[0][0]
+        offsets = {pc for pc, _ in instructions if pc < start + len(code)}
+        relocated = {start + offset for offset, _, _ in fixups}
+        for pc, insn in instructions:
+            if not re.match(r"j[a-z]+ 0x", insn) or pc + 1 in relocated:
+                continue
+            target = parse_branch_target(insn)
+            assert target in offsets, (sym, hex(pc), insn, "not a local instruction boundary")
+            opcode = code[pc - start]
+            if opcode == 0xeb or 0x70 <= opcode <= 0x7f:
+                short_jumps += 1
+                assert -128 <= target - (pc + 2) <= 127
+    assert short_jumps, "no short jumps in the lowered pipeline"
     # Verify strict x86-64-v2 mnemonic whitelist (no AVX/BMI/BMI2) and Win64
     # non-volatile XMM6..XMM15 isolation across ALL lowered pipeline functions.
     win64_nonvol_xmm = re.compile(r"\bxmm(?:[6-9]|1[0-5])\b")

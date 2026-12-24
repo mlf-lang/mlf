@@ -156,6 +156,57 @@ class JobsAndProfileControls(unittest.TestCase):
                 win64.validate_ncg_profile_stderr(bad_stderr, rel="compiler/emlf.obj", expected_object_bytes=512)
 
 
+class RuntimeErrorControls(unittest.TestCase):
+    def test_masked_product_errors_compare_both_paths_once(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            _, case, path = cmd
+            calls.append((case, path))
+            return subprocess.CompletedProcess(cmd, 1, b"", b"Runtime: expected integer\n")
+
+        with patch.object(win64.subprocess, "run", side_effect=run):
+            codes = win64.check_runtime_errors(Path("runtime.exe"), {})
+        self.assertEqual(len(codes), len(win64.RUNTIME_ERROR_CASES))
+        for case in ("masked-left-error", "masked-right-error"):
+            self.assertEqual(codes.get(case), 1, case)
+            for path in ("oracle", "direct"):
+                self.assertEqual(calls.count((case, path)), 1)
+
+    def test_masked_product_rejects_changed_force_order(self):
+        def run(cmd, **kwargs):
+            error = b"Runtime: expected integer\n" if cmd[-1] == "oracle" else b"Runtime: busy thunk\n"
+            return subprocess.CompletedProcess(cmd, 1, b"", error)
+
+        with (
+            patch.object(win64, "RUNTIME_ERROR_CASES", ("masked-left-error",)),
+            patch.object(win64.subprocess, "run", side_effect=run),
+        ):
+            with self.assertRaisesRegex(AssertionError, "masked-left-error"):
+                win64.check_runtime_errors(Path("runtime.exe"), {})
+
+
+class FixtureSymbolControls(unittest.TestCase):
+    def test_private_state_workers_are_distinct_local_text_definitions(self):
+        def check(symbols):
+            with patch.object(win64, "parse_coff64_symbols", return_value=symbols):
+                win64.check_fixture_symbols("ncg-effects/State.o", b"")
+
+        worker = ("mlf.st.worker.0", 1, 3)
+        parts = [(f"mlf.st.parts.{i}", 1, 3) for i in range(3)]
+        check([worker, *parts])
+        for symbols in (
+            parts,
+            [worker, *parts[:2], parts[0]],
+            [worker, *parts[:2], ("mlf.parts.2", 1, 3)],
+            [worker, *parts, ("mlf.st.parts.3", 1, 2)],
+            [worker, *parts, ("mlf.st.parts.3", 2, 3)],
+            [worker, *parts, ("mlf.st.parts.3", 0, 2)],
+        ):
+            with self.subTest(symbols=symbols), self.assertRaises(AssertionError):
+                check(symbols)
+
+
 class ParallelDagAndReapingControls(unittest.TestCase):
     def test_lpt_priority_dependency_order_and_true_concurrency(self):
         order: list[str] = []

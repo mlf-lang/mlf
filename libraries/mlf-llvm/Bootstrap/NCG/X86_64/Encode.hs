@@ -349,6 +349,16 @@ encodeStoreImm bits base disp imm =
                         (pushByte (emitMem 0 bn disp (pushByte (emitRex False 0 0 bn False emptyEncoded) 0xc6)) imm)
                     else Left "invalid immediate store width"
 
+-- A short branch always measures its displacement from the end of its
+-- two-byte encoding. Check the final distance even after layout.
+encodeShort :: X64Inst -> Int -> Either String Encoded
+encodeShort instruction delta =
+  let emit opcode = checked (fitsImm8 delta) "short jump displacement out of range" (push2 emptyEncoded opcode delta)
+   in case instruction of
+        XJmp _ -> emit 0xeb
+        XJcc c _ -> emit (0x70 + condCode c)
+        _ -> Left "expected a local branch"
+
 -- Encode a single physical x86-64-v2 instruction. For local branches,
 -- delta is targetPC - (instPC + instSize). External calls/jumps/RIP
 -- materializations emit zero displacements for object relocations.
@@ -434,10 +444,17 @@ encode instruction delta = case instruction of
   XCmpI a imm -> aluRI 7 a imm
   XTestI a imm ->
     let an = regIndex a
-     in checked
-          (isGP a && validImmFor a imm)
-          "invalid TEST immediate or register"
-          (pushLE32 (push2 (emitRex (isR a) 0 0 an False emptyEncoded) 0xf7 (modRM 3 0 an)) imm)
+        -- A nonnegative r64 mask fits in 31 bits. The dword operation
+        -- preserves SF as well as ZF and PF. Keep REX.W for sign extension.
+        pre = emitRex (isR a && imm < 0) 0 0 an False emptyEncoded
+        bytes =
+          if byteTestMask imm
+            then
+              if an == 0
+                then push2 emptyEncoded 0xa8 imm
+                else push3 (emitRex False 0 0 an (an >= 4 && an <= 7) emptyEncoded) 0xf6 (modRM 3 0 an) imm
+            else pushLE32 (if an == 0 then pushByte pre 0xa9 else push2 pre 0xf7 (modRM 3 0 an)) imm
+     in checked (isGP a && validImmFor a imm) "invalid TEST immediate or register" bytes
   XImul d s -> op0FRR 0xaf d s
   XImulI d s imm ->
     let dn = regIndex d

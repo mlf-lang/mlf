@@ -820,7 +820,7 @@ unpackProdArg ::
   [Int] ->
   IR.CoreExpr ->
   Build Supply (IntMap FieldBinding)
-unpackProdArg ctx@(Context _ _ _ _ _ _ facts _) scope@(Scope locals _) ctor arity liveFields fieldOrder arg =
+unpackProdArg ctx@(Context _ _ _ _ _ _ facts (UnitInfo roots _ _ _ _ _)) scope@(Scope locals _) ctor arity liveFields fieldOrder arg =
   let fromHeap = do
         val <- evaluate ctx scope arg
         unpackProdFromHeap ctx ctor arity liveFields fieldOrder val
@@ -844,6 +844,17 @@ unpackProdArg ctx@(Context _ _ _ _ _ _ facts _) scope@(Scope locals _) ctor arit
                       Nothing -> failure ("missing live field in unpacked product " ++ ctor)
                 rawMap <- L.foldM pick IM.empty liveFields
                 coerceUnpackedFields liveFields fieldOrder rawMap
+              else fromHeap
+          _ -> fromHeap
+        -- A strict constructor can arrive as nested let/seq pairs after
+        -- inlining. Enter only the named RHS that the very next step forces.
+        -- Keep the binding local to this argument and preserve field order.
+        IR.CLet n _ rhs body -> case IR.isSeqCore body of
+          Just (IR.CVar used, next) ->
+            if nameId n == nameId used && L.not (skipLet ctx n) && L.not (IM.member (nameId n) roots)
+              then do
+                value <- evaluate ctx scope rhs
+                unpackProdArg ctx (addLocal scope n value True) ctor arity liveFields fieldOrder next
               else fromHeap
           _ -> fromHeap
         IR.CCase _ _ _ _ -> case IR.isSeqCore arg of
@@ -1431,12 +1442,65 @@ singleStateUse name rhs body = case body of
 stateSymbol :: XName -> String
 stateSymbol n = "mlf.st.worker." ++ showInt (nameId n)
 
+statePartsSymbol :: XName -> String
+statePartsSymbol n = "mlf.st.parts." ++ showInt (nameId n)
+
+-- Inspect only the constructor at the end of the original let/seq spine.
+-- Lowering still visits every binding and demand in its original order.
+returnedProduct :: Context -> IR.CoreExpr -> Maybe W.ReturnConv
+returnedProduct (Context _ _ _ tags _ _ facts (UnitInfo _ _ layouts _ _ _)) expr =
+  let product c width = case M.lookup compareString c tags of
+        Just (tag, arity) -> case M.lookup L.compareInt tag layouts of
+          Just (_, 1, _) -> if arity == width && (arity == 1 || arity == 2) then Just (W.RetProd c tag arity) else Nothing
+          _ -> Nothing
+        _ -> Nothing
+      returned val = case val of
+        IR.CLet _ _ _ body -> returned body
+        IR.CCase _ _ _ _ -> case IR.isSeqCore val of
+          Just (_, body) -> returned body
+          _ -> Nothing
+        _ -> case IR.applications val of
+          (IR.CCon c, args) -> product c (L.length args)
+          _ -> case WW.matchStrictWrapperCore (WW.cgfStrictWrappers facts) val of
+            Just (WW.StrictCtorCall c _ args) -> product c (L.length args)
+            _ -> Nothing
+   in returned expr
+
+-- One concrete return identifies a candidate. The single-constructor
+-- family and the immediately scrutinising caller justify the layout.
+-- Other exits may still yield a lazy value, including the fuel fallback.
+stateProduct :: Context -> A.WorkerFunction -> Maybe W.ReturnConv
+stateProduct ctx f =
+  let first a b = case a of
+        Just _ -> a
+        Nothing -> b
+      alternatives arms = case arms of
+        [] -> Nothing
+        IR.CoreAlt _ body : rest -> first (walk body) (alternatives rest)
+      walk term = case term of
+        IR.CLet _ _ _ body -> walk body
+        IR.CLetRec _ body -> walk body
+        IR.CCase _ _ _ arms -> alternatives arms
+        IR.CJoin IR.JoinST _ _ rhs body -> first (walk body) (walk rhs)
+        IR.CApp (IR.CPrim PSTReturn) val -> returnedProduct ctx val
+        IR.CApp (IR.CApp (IR.CPrim PSTBind) _) (IR.CLam _ _ body) -> walk body
+        IR.CApp (IR.CApp (IR.CApp (IR.CPrim PIfThenElse) _) yes) no -> first (walk yes) (walk no)
+        _ -> Nothing
+   in walk (A.functionBody f)
+
+finishState :: Context -> Exit -> LowValue -> Build Supply ()
+finishState ctx next v = case next of
+  ReturnParts _ shape -> do
+    ready <- force v
+    unpackBoxedReturn ctx shape ready
+  _ -> finish next v
+
 -- Only a saturated call made while executing an action enters this
 -- private worker. The ordinary entry still builds a reusable descriptor.
 -- Limit the number of nested binds on the machine stack. On exhaustion
 -- hand the unexecuted action to the runtime's explicit continuation stack.
-stateJob :: Context -> XName -> A.WorkerFunction -> Job
-stateJob ctx n f =
+stateJob :: Context -> XName -> A.WorkerFunction -> String -> Exit -> Job
+stateJob ctx n f symbol dest =
   let names = L.append (A.captures f) (A.parameters f)
       count = L.length names
       enter values = case values of
@@ -1449,11 +1513,11 @@ stateJob ctx n f =
           begin slow []
           action <- call LGc (LSymbol (W.symbol n)) (L.map boxed args)
           value <- runtime "mlf_execute_st_lazy" [action]
-          finish Return value
+          finishState ctx dest value
           begin fast []
           let local = localScope names args (W.order f)
-          lower ctx local (StateResult (StateFrame count fuel) Return) (A.functionBody f)
-   in Job (stateSymbol n) (LI64 : L.replicate count LGc) enter
+          lower ctx local (StateResult (StateFrame count fuel) dest) (A.functionBody f)
+   in Job symbol (LI64 : L.replicate count LGc) enter
 
 callState :: Context -> Scope -> StateDepth -> Exit -> XName -> A.WorkerFunction -> [IR.CoreExpr] -> Build Supply ()
 callState ctx scope depth next n f args = do
@@ -1464,7 +1528,20 @@ callState ctx scope depth next n f args = do
         then result ()
         else do
           let table = EntryTable entries terminals (IS.insert (nameId n) states) shared
-          set (Supply serial (stateJob ctx n f : jobs) defs pool table refs)
+          set (Supply serial (stateJob ctx n f (stateSymbol n) Return : jobs) defs pool table refs)
+  let tailCall = case next of
+        Return -> True
+        _ -> False
+  actual <- stateArgs ctx scope depth tailCall f args
+  let target = LSymbol (stateSymbol n)
+  case next of
+    Return -> close (LTail target actual)
+    _ -> do
+      v <- call LGc target actual
+      finishState ctx next v
+
+stateArgs :: Context -> Scope -> StateDepth -> Bool -> A.WorkerFunction -> [IR.CoreExpr] -> Build Supply [(LowType, LowValue)]
+stateArgs ctx scope depth tailCall f args = do
   values <- workerArgs ctx scope f args
   -- Equal-width state frames always permit a real tail transfer, even
   -- with stack arguments. They need no additional depth allowance.
@@ -1472,16 +1549,45 @@ callState ctx scope depth next n f args = do
     StateEntry -> result (LImm 512)
     StateFrame count current ->
       let step = binary LI64 LSub current (LImm 1)
-       in case next of
-            Return -> if count == L.length values then result current else step
-            _ -> step
-  let target = LSymbol (stateSymbol n)
-      actual = (LI64, fuel) : L.map boxed values
-  case next of
-    Return -> close (LTail target actual)
-    _ -> do
-      v <- call LGc target actual
-      finish next v
+       in if tailCall && count == L.length values then result current else step
+  result ((LI64, fuel) : L.map boxed values)
+
+-- Recursive calls at the same width transfer directly, using the same
+-- depth rule as ordinary state jobs. A non-tail bind still consumes fuel.
+statePartsCall :: Context -> Scope -> StateDepth -> Bool -> XName -> A.WorkerFunction -> W.ReturnConv -> [IR.CoreExpr] -> Build Supply [(LowType, LowValue)]
+statePartsCall ctx scope depth tailCall n f shape args = do
+  let symbol = statePartsSymbol n
+  shareEntry symbol (stateJob ctx n f symbol (ReturnParts n shape)) []
+  stateArgs ctx scope depth tailCall f args
+
+-- Neither descriptor construction nor an escaping binder may use the
+-- strict entry. Emit a single copy of the consumer in the caller's frame.
+stateProductBind :: Context -> Scope -> StateDepth -> Exit -> IR.CoreExpr -> IR.CoreExpr -> Maybe (Build Supply ())
+stateProductBind ctx scope depth next action cont = case cont of
+  IR.CLam p _ (IR.CCase (IR.CVar scrut) Nothing _ alts@[IR.CoreAlt (XConstructorPattern ctor names) body]) ->
+    case IR.applications action of
+      (IR.CVar n, args@(_ : _)) -> case worker ctx n of
+        Just f -> case stateProduct ctx f of
+          Just shape ->
+            if nameId p
+              == nameId scrut
+              && L.length args
+              == L.length (A.parameters f)
+              && W.matchesReturnConv shape Nothing alts
+              && W.altBodiesFreeOfUnbounded p alts
+              then
+                Just
+                  ( do
+                      actual <- statePartsCall ctx scope depth False n f shape args
+                      fields <- callPartsRaw (statePartsSymbol n) (W.returnTypesOf shape) actual
+                      let inner = bindReturnedFields names (readStrictBits ctx ctor) scope fields
+                      lower ctx inner (StateResult depth next) body
+                  )
+              else Nothing
+          Nothing -> Nothing
+        Nothing -> Nothing
+      _ -> Nothing
+  _ -> Nothing
 
 -- Reads and returns pass through arbitrary lazy payloads.
 stateReady :: IR.CoreExpr -> Bool
@@ -1536,14 +1642,14 @@ canSkipNativeSTWriteBarrier ctx@(Context _ _ strings tags _ _ facts _) scope@(Sc
           _ -> False
         _ -> False
 
--- Return an ST action's value without forcing it. Each continuation stays
--- inside the caller's CFG, including jumps back to a surrounding loop.
+-- Ordinary actions return their lazy value. A private product exit carries
+-- the immediate consumer's case demand. Keep all joins in the caller's CFG.
 stepState :: Context -> Scope -> StateDepth -> Exit -> IR.CoreExpr -> Build Supply ()
 stepState ctx scope depth next term =
   let ordinary = do
         action <- evaluate ctx scope term
         value <- runtime "mlf_execute_st_lazy" [action]
-        finish next value
+        finishState ctx next value
       follow local arg ready continuation = case continuation of
         IR.CLam name _ body -> lower ctx (addLocal local name arg ready) (StateResult depth next) body
         IR.CLet n _ rhs body -> do
@@ -1556,15 +1662,38 @@ stepState ctx scope depth next term =
           fn <- delay ctx local continuation
           action <- helper "mlf.application.inline" [fn, arg]
           value <- runtime "mlf_execute_st_lazy" [action]
-          finish next value
+          finishState ctx next value
    in case IR.applications term of
-        (IR.CPrim PSTBind, [act, cont]) -> do
-          v <- valueIn (StateResult depth) ctx scope act
-          follow scope v (stateReady act) cont
+        (IR.CPrim PSTBind, [act, cont]) -> case stateProductBind ctx scope depth next act cont of
+          Just emitParts -> emitParts
+          Nothing -> do
+            v <- valueIn (StateResult depth) ctx scope act
+            follow scope v (stateReady act) cont
+        (IR.CPrim PSTReturn, [val]) -> case next of
+          ReturnParts _ shape ->
+            let opaque = do
+                  ready <- evaluate ctx scope val
+                  unpackBoxedReturn ctx shape ready
+             in case returnedProduct ctx val of
+                  Just other -> if W.sameReturnConv shape other then lower ctx scope next val else opaque
+                  Nothing -> opaque
+          _ -> do
+            value <- delay ctx scope val
+            finish next value
         (IR.CVar n, args) -> case worker ctx n of
           Just f ->
             if L.length args == L.length (A.parameters f)
-              then callState ctx scope depth next n f args
+              then case next of
+                ReturnParts owner shape ->
+                  let compatible = case stateProduct ctx f of
+                        Just other -> W.sameReturnConv shape other
+                        Nothing -> False
+                   in if nameId n == nameId owner || compatible
+                        then do
+                          actual <- statePartsCall ctx scope depth True n f shape args
+                          close (LTail (LSymbol (statePartsSymbol n)) actual)
+                        else callState ctx scope depth next n f args
+                _ -> callState ctx scope depth next n f args
               else ordinary
           Nothing -> ordinary
         (IR.CPrim p, args) ->
@@ -1574,7 +1703,7 @@ stepState ctx scope depth next term =
            in case E.stateOperationWith skipStWb p (L.map (evaluate ctx scope) args) (L.map (delay ctx scope) args) of
                 Just direct -> do
                   value <- direct
-                  finish next value
+                  finishState ctx next value
                 Nothing -> ordinary
         _ -> ordinary
 
@@ -1848,6 +1977,18 @@ boxedAdapter ctx _ f entry values = do
         _ -> failure "bad private sum adapter"
     _ -> failure "bad private result adapter"
 
+bindReturnedFields :: [Maybe XName] -> [Bool] -> Scope -> [LowValue] -> Scope
+bindReturnedFields fields strict local values = case (fields, values) of
+  ([], _) -> local
+  (field : rest, v : more) ->
+    let step known tail = case field of
+          Nothing -> bindReturnedFields rest tail local more
+          Just n -> bindReturnedFields rest tail (addLocal local n v known) more
+     in case strict of
+          [] -> step False []
+          flag : tail -> step flag tail
+  _ -> local
+
 emitPartsCase ::
   Context ->
   Scope ->
@@ -1859,17 +2000,7 @@ emitPartsCase ::
   [IR.CoreAlt] ->
   Build Supply ()
 emitPartsCase ctx scope dest _ f entry args alts =
-  let bind fields strict local values = case (fields, values) of
-        ([], _) -> local
-        (field : rest, v : more) ->
-          let step known tail = case field of
-                Nothing -> bind rest tail local more
-                Just n -> bind rest tail (addLocal local n v known) more
-           in case strict of
-                [] -> step False []
-                flag : tail -> step flag tail
-        _ -> local
-      findCtor expected remaining = case remaining of
+  let findCtor expected remaining = case remaining of
         [] -> Nothing
         IR.CoreAlt (XConstructorPattern c fields) body : rest ->
           if eqString c expected then Just (fields, body) else findCtor expected rest
@@ -1885,7 +2016,7 @@ emitPartsCase ctx scope dest _ f entry args alts =
               vals = case payloadOpt of
                 Nothing -> []
                 Just xs -> xs
-           in lower ctx (bind fields strict scope vals) dest body
+           in lower ctx (bindReturnedFields fields strict scope vals) dest body
         Nothing -> case defOpt of
           Just body -> lower ctx scope dest body
           Nothing -> do
@@ -2387,7 +2518,7 @@ data Lowered a = Lowered a [Obj.Static] [CG.DirectWorkerExport] [(String, Int)]
 -- Derive legal forward calls from the single finalized PrivateEntry table
 -- and the admitted import contracts. A call site cannot manufacture a signature.
 declarations :: Context -> [LowFunction] -> Map String R.Signature
-declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _)) adapters =
+declarations ctx@(Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _)) adapters =
   let boxedSignature n = R.Signature (L.replicate n LGc) [LGc]
       addWorker table n f =
         let logical = L.length (A.parameters f) + L.length (A.captures f)
@@ -2400,7 +2531,10 @@ declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (Un
                   else ordinary
               Nothing -> ordinary
             ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) withPrivate else withPrivate
-         in M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) ioEntry
+            stEntry = M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) ioEntry
+         in case stateProduct ctx f of
+              Nothing -> stEntry
+              Just shape -> M.insert compareString (statePartsSymbol n) (R.Signature (LI64 : args) (W.returnTypesOf shape)) stEntry
       signature (LowFunction n _ args rets _) = (n, R.Signature (L.map L.snd args) rets)
       name dw = (Entry.directSymbol dw, boxedSignature (ABI.directWorkerArity dw))
       factory (prefix, _) = (prefix ++ "_init", R.Signature [LPtr] [LGc])
@@ -2655,7 +2789,14 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
                          in seq usedFinal (emitAdapterJobs supply usedFinal (L.reverse deferredAdapters))
               )
           generate supply used deferredAdapters rest (Job name types build) = do
-            pair <- entryFunction name False types [LGc] build supply
+            -- Only state jobs have a leading fuel word. Their result
+            -- signature was derived from the same producer as the call.
+            returns <- case types of
+              LI64 : _ -> case M.lookup compareString name signatures of
+                Just (R.Signature _ results) -> Right results
+                Nothing -> Left ("missing state job declaration for " ++ name)
+              _ -> Right [LGc]
+            pair <- entryFunction name False types returns build supply
             case pair of
               (fn, after) ->
                 let used' = collectAdapterRefsFromFn adapterCandidates fn used

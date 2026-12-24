@@ -84,30 +84,8 @@ fallthrough instructions = L.reverse (go [] instructions)
           else push acc (XJmp a) (XLabel next : more)
       i : rest -> push acc i rest
 
--- Verify that every local branch targets an in-bounds label inside the
--- function. Since v1 emits rel32 (+/- 2 GiB) for all local branches,
--- no iterative relaxation pass is required.
-checkTargets :: Int -> IntMap Int -> [X64Inst] -> Either String ()
-checkTargets size labels code = case code of
-  [] -> Right ()
-  i : rest ->
-    let check label = case IM.lookup label labels of
-          Nothing -> Left ("unbound machine label " ++ showInt label)
-          Just pc ->
-            if pc >= size
-              then Left "branch beyond function"
-              else checkTargets size labels rest
-     in case branch i of
-          Unconditional label -> check label
-          Conditional label _ -> check label
-          Ordinary -> checkTargets size labels rest
-
 positionBranches :: [X64Inst] -> Either String F.Positioned
-positionBranches code =
-  case F.position code of
-    Left msg -> Left msg
-    Right ready ->
-      L.mapEither (\_ -> ready) (checkTargets (F.codeSize ready) (F.labelTable ready) (F.stream ready))
+positionBranches = F.positionBranches
 
 layout :: [X64Inst] -> Either String [X64Inst]
 layout instructions = L.mapEither F.stream (positionBranches (fallthrough instructions))
@@ -115,12 +93,20 @@ layout instructions = L.mapEither F.stream (positionBranches (fallthrough instru
 -- Coalescing can empty a split edge. Record isolated forwarding blocks
 -- whose only instruction is an unconditional jump, and redirect incoming
 -- branches while restoring forward order.
-data Blocks = Blocks !(IntMap Int) [X64Inst]
+-- A field edge overwrites two registers with the selected field before
+-- jumping to a shared continuation. Keep its label and body intact for
+-- incoming fallthroughs and other branches.
+data LocalEdge = Forward Int | Field !Int !Int !Int Int
 
-finishBlock :: IntMap Int -> [X64Inst] -> Blocks
+data Blocks = Blocks !(IntMap LocalEdge) [X64Inst]
+
+fieldRegister :: Int -> Bool
+fieldRegister n = n >= 0 && n < 16 && n /= 4
+
+finishBlock :: IntMap LocalEdge -> [X64Inst] -> Blocks
 finishBlock hops rev = case rev of
   XJmp dest : XLabel label : prior : _ ->
-    let forward = Blocks (IM.insert label dest hops) rev
+    let forward = Blocks (IM.insert label (Forward dest) hops) rev
      in case prior of
           XJmp _ -> forward
           XRet -> forward
@@ -128,13 +114,19 @@ finishBlock hops rev = case rev of
           XJmpReg _ -> forward
           XUd2 -> forward
           _ -> Blocks hops rev
+  XJmp dest : XMov (R base) (R tmp) : XLoad 64 (R d) (R s) off : XLabel label : _ ->
+    if d == tmp && s == base && base /= tmp && fieldRegister base && fieldRegister tmp && fitsImm32 off
+      then Blocks (IM.insert label (Field base tmp off dest) hops) rev
+      else Blocks hops rev
   _ -> Blocks hops rev
 
 threadJumps :: Blocks -> [X64Inst]
 threadJumps (Blocks hops rev) =
   let target l = case IM.lookup l hops of
-        Just n -> if IM.member n hops then l else n
-        Nothing -> l
+        Just (Forward n) -> case IM.lookup n hops of
+          Just (Forward _) -> l
+          _ -> n
+        _ -> l
       rewrite i = case i of
         XJmp l -> XJmp (target l)
         XJcc c l -> XJcc c (target l)
@@ -147,6 +139,30 @@ threadJumps (Blocks hops rev) =
             else
               let next = XLabel l : XJmp (target dest) : done
                in seq next (walk next rest)
+        XJmp b : XJcc c a : rest ->
+          let keep = XJcc c (target a) : XJmp (target b) : done
+              -- Both arms overwrite the same two registers. Select an
+              -- adjustment to the base without changing flags, then issue
+              -- just one load at the false arm's original displacement.
+              select = case IM.lookup a hops of
+                Just (Field base tmp yes k) -> case IM.lookup b hops of
+                  Just (Field s d no exit) ->
+                    let delta = yes - no
+                     in if base == s && tmp == d && k == exit && k /= a && k /= b && yes /= no && fitsImm32 delta
+                          then
+                            XLea (R tmp) (R base) delta
+                              : XCmov c (R base) (R tmp)
+                              : XLoad 64 (R tmp) (R base) no
+                              : XMov (R base) (R tmp)
+                              : XJmp (target k)
+                              : done
+                          else keep
+                  _ -> keep
+                _ -> keep
+              next = case done of
+                XLabel l : _ -> if l == a || l == b then keep else select
+                _ -> keep
+           in seq next (walk next rest)
         i : rest ->
           let item = rewrite i
               next = item : done

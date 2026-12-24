@@ -803,6 +803,35 @@ checkDenseParity cc policy expectDense fn = case Select.selectFunction fn of
                             let allocDense = Alloc.allocateOrdered cc sortedDense cDense
                              in Verify.verifyOrdered cc 0 sortedDense cDense allocDense
 
+-- Recover the ABI register masks from the physical register numbers, then
+-- force overlapping intervals up to and past the volatile-bank boundary.
+checkVolatileAllocation :: CallingConv -> Bool
+checkVolatileAllocation cc =
+  let (volatile, saved, fpCount) = case cc of
+        ABISysV64 -> ([0, 1, 2, 6, 7, 8, 9], [3, 5, 12, 13, 14, 15], 15)
+        ABIWin64 -> ([0, 1, 2, 8, 9], [3, 6, 7, 12, 13, 14, 15], 5)
+      mask = L.foldlStrict (\acc n -> orInt acc (Alloc.bit n)) 0
+      pressure fp fixed count expected =
+        let ids = L.range 0 (count - 1)
+            live = IS.fromList ids
+            clobbered = if fixed then live else IS.empty
+            crossings = Alloc.Crossings live clobbered clobbered
+            item v = Alloc.Entry v (Alloc.Interval v 32 fp 1 0)
+            ordered = Alloc.Ordered 0 count (L.map item ids)
+         in case Alloc.tryVolatile cc ordered crossings of
+              Nothing -> L.not expected
+              Just alloc@(Alloc.Allocation _ 0 0) ->
+                expected
+                  && L.not (isLeft (Verify.verifyOrdered cc 0 ordered (Alloc.Crossings IS.empty clobbered clobbered) alloc))
+              Just _ -> False
+      boundary fp fixed n = pressure fp fixed n True && pressure fp fixed (n + 1) False
+   in (Alloc.general cc == mask (L.append volatile saved))
+        && (Alloc.preserved cc == mask saved)
+        && (Alloc.simd cc == mask (L.range 0 (fpCount - 1)))
+        && boundary False False (L.length volatile)
+        && boundary False True (L.length volatile - 3)
+        && boundary True True fpCount
+
 -- Comprehensive negative & boundary contract tests for MachineVerify.
 checkVerifyContracts :: Bool
 checkVerifyContracts =
@@ -1175,6 +1204,8 @@ checkVerifyContracts =
         && threeRejected
         && win64FrameChecks
         && clobberChecks
+        && checkVolatileAllocation ABISysV64
+        && checkVolatileAllocation ABIWin64
         && savedAuditChecks
         && storeImmChecks
         && stackChecks
