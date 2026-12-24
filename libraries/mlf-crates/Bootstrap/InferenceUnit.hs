@@ -389,15 +389,36 @@ compileNamedOpenGroupWithNewtypes newtypes scriptEntry name dependencies datatyp
     if eqString n entry
       then do
         (externalTypes, lowered) <- prepareNamedBodyWithNewtypes newtypes dependencies datatypes members rhs
-        (declarations, parameters, body) <- compileGroupBody externalTypes lowered
-        let fresh =
-              1
-                + Separate.maximumTermIdentity
-                  (foldl (\largest pair -> max largest (X.nameId (fst pair))) 0 parameters)
-                  body
-        checkGroupBody members (declarations, parameters, XLet (XName fresh entry) body (XConstructor "()" []))
-      else compileOpenGroupWithNewtypes newtypes name dependencies datatypes members
+        finishScriptBody (checkEntryBody entry members) externalTypes lowered
+      else compileScriptGroupWithNewtypes newtypes dependencies datatypes members
+  (Just _, _) -> compileScriptGroupWithNewtypes newtypes dependencies datatypes members
   _ -> compileOpenGroupWithNewtypes newtypes name dependencies datatypes members
+
+checkEntryBody entry members (declarations, parameters, body) =
+  let fresh =
+        1
+          + Separate.maximumTermIdentity
+            (foldl (\largest pair -> max largest (X.nameId (fst pair))) 0 parameters)
+            body
+   in checkGroupBody members (declarations, parameters, XLet (XName fresh entry) body (XConstructor "()" []))
+
+compileScriptGroupWithNewtypes newtypes dependencies datatypes members = do
+  (externalTypes, lowered) <- prepareNamedGroupWithNewtypes newtypes dependencies datatypes members
+  finishScriptBody (checkGroupBody members) externalTypes lowered
+
+-- Solve a named script's unindexed import prefix without adding a recursive
+-- group. Check the resulting fragment, including the final expression's
+-- wrapper, before accepting it. Replay the original route on any failure.
+finishScriptBody check externalTypes lowered =
+  let finish compile = do
+        compiled <- compile externalTypes lowered
+        check compiled
+      ordinary = finish compileGroupBody
+   in if M.null externalTypes
+        then ordinary
+        else case finish Imported.finishNamedImports of
+          Right checked -> Right checked
+          Left _ -> ordinary
 
 compileOpenGroupWithNewtypes newtypes name dependencies datatypes members = do
   (externalTypes, lowered) <- prepareNamedGroupWithNewtypes newtypes dependencies datatypes members

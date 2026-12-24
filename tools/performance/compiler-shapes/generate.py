@@ -1777,6 +1777,24 @@ makeGraph x = if ltInt x 0 then Graph x (subInt x 1) (addInt (mulInt x 2) 1)
         declarations, expression = data_shapes.program_body(family, n)
     elif family in ('nested_poly_types', 'rank2_callbacks'):
         declarations, expression = rank_shapes.program_body(family, n, balanced)
+    elif family == 'chained_array_scans':
+        workers = []
+        for i in range(1, n + 1):
+            workers.append(
+                f'scan{i} :: IntArray -> Int -> Int -> IO Int;\n'
+                f'scan{i} a k z = if ltInt k 1 then ioReturn z else do {{\n'
+                f'  x <- readIntArray a (subInt k 1);\n'
+                f'  scan{i} a (subInt k 1) (addInt z (addInt x {i})) }};\n')
+        start = '0'
+        calls = []
+        for i in range(1, n + 1):
+            calls.append(f'  z{i} <- scan{i} a 3 {start};\n')
+            start = f'z{i}'
+        return (HEADER + ''.join(workers)
+                + 'entry :: Int -> IO Int;\n'
+                + 'entry x = do { a <- newIntArray 3 x;\n'
+                + ''.join(calls) + f'  ioReturn {start} }};\n'
+                + 'main :: IO ();\nmain = ioBind (getArg 0) (\\text -> ioBind (entry (readInt text)) printInt)\n}\n')
     elif family == 'state_updates':
         updates = ''.join(f'v{i} <- readIntArray cell 0; writeIntArray cell 0 (subInt {i} v{i});\n'
                           for i in range(n))
@@ -2310,6 +2328,9 @@ def expected(family, n, x):
         return data_shapes.expected(family, n, x)
     if family in ('nested_poly_types', 'rank2_callbacks'):
         return rank_shapes.expected(family, n, x)
+    if family == 'chained_array_scans':
+        # Each array element contributes once at each of the n levels.
+        return 3 * (n * x + n * (n + 1) // 2)
     if family == 'state_updates':
         return n//2 - x if n % 2 else x + n//2
     if family == 'literal_table':

@@ -1045,6 +1045,20 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(generate.expected(family, n, x), value)
                 self.assertEqual(generate.expected('recursive_dictionary_alias', n, x), value)
 
+    def test_chained_array_scans_keep_the_array_and_accumulator(self):
+        family = 'chained_array_scans'
+        for n in (0, 1, 2, 8):
+            source = generate.program(family, n)
+            self.assertEqual(source.count(':: IntArray -> Int -> Int -> IO Int;'), n)
+            self.assertEqual(source.count('readIntArray a (subInt k 1)'), n)
+            for i in range(1, n + 1):
+                self.assertIn(f'scan{i} a (subInt k 1) (addInt z (addInt x {i}))', source)
+                previous = f'z{i-1}' if i > 1 else '0'
+                self.assertIn(f'z{i} <- scan{i} a 3 {previous};', source)
+            for x in (-7, 0, 3, 42):
+                expected = sum(v + offset for v in [x] * 3 for offset in range(1, n + 1))
+                self.assertEqual(generate.expected(family, n, x), expected)
+
     def test_recursive_choice_chain_captures_parameters_until_the_final_sum(self):
         family = 'recursive_choice_chain'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])

@@ -58,6 +58,7 @@
     "scoped_ground_method_calls": {"label": "Ground method calls in one scope", "default": false, "matched_zero": true, "work": "one signed function sums n calls to a class method with the same visible instances and distinct integer arguments"},
     "visible_instance_inventory": {"label": "Visible instances at two method calls", "default": false, "work": "two method calls in one signed entry select the first or last of n visible qualified instances using a local identity at Bool and Int"},
     "dependency_diamonds": {"label": "Reconvergent dependency graph", "default": true, "work": "n top-level diamonds with two branches that depend on the same previous layer"},
+    "chained_array_scans": {"label": "Chained recursive array readers", "default": false, "work": "n signed recursive IO workers scan a three-element array and hand the accumulated result to the next worker"},
     "state_updates": {"label": "Ordered IO updates", "default": true, "work": "n unrolled pairs of reads and writes to a runtime-initialized integer array"},
     "captured_closures": {"label": "Escaping closures", "default": true, "work": "n escaping functions with captured runtime values"},
     "wide_product": {"label": "Wide product", "default": true, "work": "one constructor with n integer fields and a pattern that consumes every field"},
