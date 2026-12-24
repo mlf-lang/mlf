@@ -94,25 +94,62 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
     link_and_run(llvm_path, "probe-llvm")
 
 
+def packed_depth_target(sym, body):
+    """Recognize only the direct depthAt adapter for verifyDepthState."""
+    # depthAt keeps its public argument order. The one-time adapter packs
+    # a3..a18 in PhysicalDepth, then forwards cc, audit, positions, state
+    # and the original instruction stream. No other work is allowed here.
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    expected = [
+        r"entry:",
+        r"call void @llvm\.sideeffect\(\)",
+        r"%0 = call ptr @mlf\.construct\.wide\(i64 \d+, i64 16\)",
+    ]
+    for i in range(16):
+        if i:
+            expected.append(f"%{i} = getelementptr inbounds i8, ptr %0, i64 {8*i}")
+        expected.append(rf"store ptr %a{i+3}, ptr %{i}, align 8(?:, !tbaa !\d+)?")
+    call = re.fullmatch(
+        r"%16 = call ptr (@mlf\.worker\.\d+)\(ptr %a0, ptr %a1, ptr %a2, ptr %0, ptr %a19\)",
+        lines[-2] if len(lines) >= 2 else "",
+    )
+    if (not call or len(lines) != len(expected) + 2 or lines[-1] != "ret ptr %16"
+            or not all(re.fullmatch(pattern, line) for pattern, line in zip(expected, lines))):
+        raise SystemExit(f"VerifyStackProbe LLVM IR: invalid PhysicalDepth adapter {sym}")
+    return call.group(1)
+
+
 def check_loop_ir(ir):
-    workers = []
+    workers = {}
     callbacks = []
     for sym, params, body in re.findall(
         r"define private ptr (@mlf\.(?:worker|code)\.\d+)\(([^)]*)\)[^{]*\{(.*?)\n\}", ir, re.S
     ):
         if sym.startswith("@mlf.code."):
             callbacks.append((sym, body))
-        elif params.count("ptr ") == 20:
-            workers.append((sym, body))
-    if len(workers) < 2 or not callbacks:
-        raise SystemExit(f"VerifyStackProbe LLVM IR: found {len(workers)} loop workers, {len(callbacks)} callbacks")
-    for sym, body in workers:
+        else:
+            workers[sym] = (params.count("ptr "), body)
+    entries = [name for name, (arity, _) in workers.items() if arity == 20]
+    if len(entries) < 2 or not callbacks:
+        raise SystemExit(f"VerifyStackProbe LLVM IR: found {len(entries)} loop entries, {len(callbacks)} callbacks")
+    packed = None
+    for entry in entries:
+        sym = entry
+        _, body = workers[entry]
+        if "@mlf.construct.wide(" in body:
+            sym = packed_depth_target(entry, body)
+            if packed or sym not in workers or workers[sym][0] != 5:
+                raise SystemExit(f"VerifyStackProbe LLVM IR: invalid packed loop {entry} -> {sym}")
+            packed = sym
+            _, body = workers[sym]
+            if entry + "(" in body or any(entry + "(" in code for _, code in callbacks):
+                raise SystemExit(f"VerifyStackProbe LLVM IR: indirect or recursive adapter call {entry}")
         target = re.escape(sym) + r"\("
         musttail = len(re.findall(r"musttail call ptr " + target, body))
         nontail = len(re.findall(r"(?<!musttail )call ptr " + target, body))
         deferred = body.count("@mlf.force.deferred(")
         callers = [name for name, code in callbacks if re.search(target, code)]
-        if musttail < 20 or nontail or deferred or callers:
+        if musttail < (26 if sym == packed else 20) or nontail or deferred or callers:
             raise SystemExit(
                 f"VerifyStackProbe LLVM IR regression for {sym}: musttail={musttail}, nontail={nontail}, "
                 f"force_deferred={deferred}, cb_callers={callers!r}"
