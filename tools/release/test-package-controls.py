@@ -1040,6 +1040,38 @@ class PackageControlsTests(unittest.TestCase):
                 with self.subTest(case=name):
                     self.assertNotEqual(bad.returncode, 0, f"expected failure for {name}")
 
+    def test_command_sh_template_matches_package_os(self):
+        command_sh = (ROOT / "tools/release/command.sh").read_bytes()
+        self.assertTrue(command_sh.endswith(b"\n"), "command.sh must end with LF")
+        os_hs = (ROOT / "libraries/mlf-package-core/Package/OS.hs").read_text(encoding="utf-8")
+        match = re.search(
+            r"^commandShTemplate :: String\ncommandShTemplate =\n((?:  [^\n]*\n)+)",
+            os_hs,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "commandShTemplate binding missing in Package/OS.hs")
+        block = match.group(1)
+        literals = re.findall(r'"((?:[^"\\]|\\.)*)"', block)
+        self.assertTrue(literals, "commandShTemplate contained no string literals")
+        decoded = "".join(json.loads(f'"{lit}"') for lit in literals).encode("utf-8")
+        self.assertEqual(
+            decoded,
+            command_sh,
+            "Package/OS.hs commandShTemplate drifted from tools/release/command.sh",
+        )
+
+    def test_smoke_sh_verifies_unwrapped_compiler_identity(self):
+        smoke = (ROOT / "tools/release/smoke.sh").read_text(encoding="utf-8")
+        self.assertIn('MLF_COMPILER="$bin/emlf"', smoke)
+        self.assertIn('env -u MLF_COMPILER PATH="$bin:$PATH" mlfpkg', smoke)
+        self.assertIn("pwd -P", smoke)
+        self.assertIn(".compiler_sha256", smoke)
+        self.assertIn(".toolchain.compiler.sha256 == $expected_sha", smoke)
+        self.assertIn('.toolchain.compiler.path == $expected_path', smoke)
+        self.assertIn('endswith("/libexec/emlf")', smoke)
+        self.assertIn('$work/pkg-build/build-report.json', smoke)
+        self.assertIn('$work/pkg-build-path/build-report.json', smoke)
+
 
 if __name__ == "__main__":
     unittest.main()

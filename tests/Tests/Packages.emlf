@@ -736,6 +736,488 @@ extraCases c repository = do
  unsetEnv "MLF_TEST_OLD_COMPILER_MARKER"
  setEnv "PATH" priorPath
  if eqString priorCompiler "" then unsetEnv "MLF_COMPILER" else setEnv "MLF_COMPILER" priorCompiler
+ sdkLauncherCases c repository
+
+sdkLauncherCases :: Context -> String -> IO ()
+sdkLauncherCases c repository = do
+ let sdkDir = work c ++ "/sdk-launcher-controls"
+ O.mkdir sdkDir
+ -- T10(1): linuxStackNeedsRaiseFrom branch unit tests (cross-platform on scratch fixtures).
+ let fakeProc = sdkDir ++ "/fake-proc-self"
+ O.mkdir fakeProc
+ let limUnlim = fakeProc ++ "/limits-unlimited"
+ let limFinite = fakeProc ++ "/limits-8m"
+ let limNoRow = fakeProc ++ "/limits-missing-row"
+ writeFile limUnlim "Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            unlimited            unlimited            bytes     \n"
+ writeFile limFinite "Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            8388608              unlimited            bytes     \n"
+ writeFile limNoRow "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \n"
+ rUnlim <- O.linuxStackNeedsRaiseFrom fakeProc limUnlim
+ rFinite <- O.linuxStackNeedsRaiseFrom fakeProc limFinite
+ rNoRow <- O.linuxStackNeedsRaiseFrom fakeProc limNoRow
+ rMissing <- O.linuxStackNeedsRaiseFrom fakeProc (fakeProc ++ "/no-such-limits")
+ rNoProc <- O.linuxStackNeedsRaiseFrom (sdkDir ++ "/no-such-proc-self") limFinite
+ H.assert (S.not rUnlim) "linuxStackNeedsRaiseFrom unexpectedly raised on unlimited soft stack"
+ H.assert rFinite "linuxStackNeedsRaiseFrom failed to detect finite 8 MiB soft stack"
+ H.assert rNoRow "linuxStackNeedsRaiseFrom failed to fall back safely when Max stack size row is absent"
+ H.assert rMissing "linuxStackNeedsRaiseFrom failed to fall back safely when limits file is missing"
+ H.assert (S.not rNoProc) "linuxStackNeedsRaiseFrom unexpectedly returned True without procfs directory"
+ -- T7: exact 4096-byte vs 4097-byte and encoding/control-byte boundary tests (no 4049B OS pathname needed).
+ let repeatText n s = S.concatStrings (S.map (\_ -> s) (S.range 1 n))
+ let makeInstallScript target = "#!/bin/sh\n# MLF installed command\nexec '" ++ O.replace "'" "'\\''" target ++ "' \"$@\"\n"
+ let writeRawBytes path bs = do
+      O.mkdir (O.parent path)
+      arr <- newByteArray (S.length bs) 0
+      let fill idx xs = case xs of { [] -> ioReturn (); b : rest -> do { writeByteArray arr idx b; fill (idx + 1) rest } }
+      fill 0 bs
+      err <- writeByteFileOrError path arr
+      H.assert (eqString err "") ("writeRawBytes failed for " ++ path ++ ": " ++ err)
+ let makeRawInstallBytes midBytes = do
+      preArr <- byteArrayFromString "#!/bin/sh\n# MLF installed command\nexec '"
+      sufArr <- byteArrayFromString "' \"$@\"\n"
+      preLen <- lengthByteArray preArr
+      sufLen <- lengthByteArray sufArr
+      let readList arr idx len acc = if idx >= len then ioReturn (S.reverse acc) else do { b <- readByteArray arr idx; readList arr (idx + 1) len (b : acc) }
+      pre <- readList preArr 0 preLen []
+      suf <- readList sufArr 0 sufLen []
+      ioReturn (S.append pre (S.append midBytes suf))
+ let rawBoundary4096 = sdkDir ++ "/boundary-4096/bin/emlf"
+ let rawBoundary4097 = sdkDir ++ "/boundary-4097/bin/emlf"
+ let target4096 = "/" ++ repeatText 990 "'" ++ repeatText 79 "a" ++ "/bin/emlf"
+ let target4097 = "/" ++ repeatText 990 "'" ++ repeatText 80 "a" ++ "/bin/emlf"
+ O.mkdir (O.parent rawBoundary4096)
+ O.mkdir (O.parent rawBoundary4097)
+ writeFile rawBoundary4096 (makeInstallScript target4096)
+ writeFile rawBoundary4097 (makeInstallScript target4097)
+ (e4096, b4096) <- readByteFileOrError rawBoundary4096 5000
+ (e4097, b4097) <- readByteFileOrError rawBoundary4097 5000
+ l4096 <- lengthByteArray b4096
+ l4097 <- lengthByteArray b4097
+ H.assert (eqString e4096 "" && l4096 == 4096) ("4096-byte launcher fixture size mismatch: " ++ showInt l4096)
+ H.assert (eqString e4097 "" && l4097 == 4097) ("4097-byte launcher fixture size mismatch: " ++ showInt l4097)
+ parsed4096 <- O.parseInstallLauncherFile "emlf" rawBoundary4096
+ parsed4097 <- O.parseInstallLauncherFile "emlf" rawBoundary4097
+ case parsed4096 of
+  Just decoded -> H.assert (eqString decoded target4096) "4096-byte Format 1 launcher decoded wrong target"
+  Nothing -> H.fail "4096-byte Format 1 launcher was rejected"
+ case parsed4097 of
+  Nothing -> ioReturn ()
+  Just _ -> H.fail "4097-byte Format 1 launcher exceeded 4096-byte limit but was accepted"
+ if windows c then ioReturn () else do
+  -- POSIX-only tests: T1..T10 full suite.
+  let writeExec path body = do
+       O.mkdir (O.parent path)
+       writeFile path body
+       O.run "" ["/bin/chmod", "755", path]
+  let makeLink target linkPath = do
+       O.mkdir (O.parent linkPath)
+       O.run "" ["/bin/ln", "-sfn", target, linkPath]
+  let assertChain label query expFinal expChain = do
+       (actual, chain) <- O.whichWithLaunchers query
+       H.assert (eqString actual expFinal && S.eqList eqString chain expChain) (label ++ ": got (" ++ actual ++ ", [" ++ S.intercalate ", " chain ++ "]) expected (" ++ expFinal ++ ", [" ++ S.intercalate ", " expChain ++ "])")
+  -- Unreadable limits file test (skip only if running as uid 0 where chmod 000 stays readable).
+  let limUnreadable = fakeProc ++ "/limits-unreadable"
+  writeFile limUnreadable "Max stack size            unlimited            unlimited            bytes     \n"
+  O.run "" ["/bin/chmod", "000", limUnreadable]
+  (probeErr, _) <- readByteFileOrError limUnreadable 64
+  if eqString probeErr "" then ioReturn () else do
+   rUnreadable <- O.linuxStackNeedsRaiseFrom fakeProc limUnreadable
+   H.assert rUnreadable "linuxStackNeedsRaiseFrom failed to fall back safely on unreadable limits file"
+  O.run "" ["/bin/chmod", "644", limUnreadable]
+  -- T7 continued: 4097B rolls back via whichWithLaunchers; NUL / CR / invalid UTF-8 rejected.
+  O.run "" ["/bin/chmod", "755", rawBoundary4097]
+  c4097 <- canonicalPath rawBoundary4097
+  assertChain "4097-byte launcher rolls back" rawBoundary4097 c4097 [c4097]
+  let badEncCases =
+       [ ("nul", [47, 116, 109, 112, 0, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       , ("lf", [47, 116, 109, 112, 10, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       , ("cr", [47, 116, 109, 112, 13, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       , ("lone-cont", [47, 116, 109, 112, 47, 128, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       , ("overlong-2", [47, 116, 109, 112, 47, 192, 175, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       , ("surrogate", [47, 116, 109, 112, 47, 237, 160, 128, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       , ("out-of-range", [47, 116, 109, 112, 47, 244, 144, 128, 128, 47, 98, 105, 110, 47, 101, 109, 108, 102])
+       ]
+  S.mapM_ (\(name, mid) -> do
+   let p = sdkDir ++ "/bad-enc-" ++ name ++ "/bin/emlf"
+   full <- makeRawInstallBytes mid
+   writeRawBytes p full
+   O.run "" ["/bin/chmod", "755", p]
+   parsed <- O.parseInstallLauncherFile "emlf" p
+   case parsed of { Nothing -> ioReturn (); Just _ -> H.fail ("bad encoding accepted by parser: " ++ name) }
+   cp <- canonicalPath p
+   assertChain ("bad encoding rollback " ++ name) p cp [cp]) badEncCases
+  -- T1: exact command.sh template match + 1-hop & 2-hop emlf and mlfpkg + end-to-end build/test.
+  realCmdSh <- readFile (repository ++ "/tools/release/command.sh")
+  H.assert (eqString realCmdSh O.commandShTemplate) "Package.OS.commandShTemplate drifted from tools/release/command.sh"
+  let prefix1 = sdkDir ++ "/prefix with ' quote"
+  let dest1 = prefix1 ++ "/lib/mlf/0.3.0-test"
+  O.copy (compiler c) (dest1 ++ "/libexec/emlf")
+  O.copy (manager c) (dest1 ++ "/libexec/mlfpkg")
+  O.run "" ["/bin/chmod", "755", dest1 ++ "/libexec/emlf", dest1 ++ "/libexec/mlfpkg"]
+  writeExec (dest1 ++ "/bin/emlf") realCmdSh
+  writeExec (dest1 ++ "/bin/mlfpkg") realCmdSh
+  writeExec (prefix1 ++ "/bin/emlf") (makeInstallScript (dest1 ++ "/bin/emlf"))
+  writeExec (prefix1 ++ "/bin/mlfpkg") (makeInstallScript (dest1 ++ "/bin/mlfpkg"))
+  cP1Emlf <- canonicalPath (prefix1 ++ "/bin/emlf")
+  cD1Emlf <- canonicalPath (dest1 ++ "/bin/emlf")
+  cL1Emlf <- canonicalPath (dest1 ++ "/libexec/emlf")
+  cP1Pkg <- canonicalPath (prefix1 ++ "/bin/mlfpkg")
+  cD1Pkg <- canonicalPath (dest1 ++ "/bin/mlfpkg")
+  cL1Pkg <- canonicalPath (dest1 ++ "/libexec/mlfpkg")
+  assertChain "T1 2-hop emlf" (prefix1 ++ "/bin/emlf") cL1Emlf [cP1Emlf, cD1Emlf, cL1Emlf]
+  assertChain "T1 1-hop emlf" (dest1 ++ "/bin/emlf") cL1Emlf [cD1Emlf, cL1Emlf]
+  assertChain "T1 2-hop mlfpkg" (prefix1 ++ "/bin/mlfpkg") cL1Pkg [cP1Pkg, cD1Pkg, cL1Pkg]
+  assertChain "T1 1-hop mlfpkg" (dest1 ++ "/bin/mlfpkg") cL1Pkg [cD1Pkg, cL1Pkg]
+  w1 <- O.which (prefix1 ++ "/bin/emlf")
+  H.assert (eqString w1 cL1Emlf) "T1 O.which disagreed with O.whichWithLaunchers"
+  -- T1 end-to-end mlfpkg build + test using 2-hop launcher (including --backend=mlf-ncg when supported).
+  let e2eApp = sdkDir ++ "/e2e-app"
+  O.mkdir e2eApp
+  writeFile (e2eApp ++ "/Message.emlf") "module Message where\nmessage = \"sdk unwrap ok\"\n"
+  writeFile (e2eApp ++ "/Main.emlf") "module Main where\nimport Message\nmain = putStrLn message\n"
+  J.write (e2eApp ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "sdk-unwrap-smoke"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "Message" (text "Message.emlf")])]), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])]), field "tests" (obj [field "hello" (obj [field "main" (text "Main.emlf"), field "stdout" (text "sdk unwrap ok\n")])])])
+  helpOut <- do
+   code <- O.exec sdkDir [compiler c, "--help"] "" (sdkDir ++ "/help.out") (sdkDir ++ "/help.err") 60
+   H.assert (code == 0) "compiler --help failed"
+   readFile (sdkDir ++ "/help.out")
+  let supportsNcg = H.contains "mlf-ncg-" helpOut
+  let e2eBuild = sdkDir ++ "/e2e-build"
+  let e2eArgs = S.append [manager c, "--manifest", e2eApp ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", e2eBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c"] (if supportsNcg then ["--backend=mlf-ncg", "test"] else ["test"])
+  e2eCode <- O.exec sdkDir e2eArgs "" (sdkDir ++ "/e2e.out") (sdkDir ++ "/e2e.err") 1800
+  e2eErr <- readFile (sdkDir ++ "/e2e.err")
+  H.assert (e2eCode == 0) ("T1 end-to-end 2-hop launcher test failed: " ++ e2eErr)
+  e2eReport <- J.read (e2eBuild ++ "/build-report.json")
+  libexecDigest <- fileDigest cL1Emlf
+  let repComp = J.get "compiler" (J.get "toolchain" e2eReport)
+  H.assert (J.getBool "complete" False e2eReport && eqString (J.getText "path" "" repComp) cL1Emlf && eqString (J.getText "sha256" "" repComp) libexecDigest) "T1 build-report did not record unwrapped libexec/emlf identity"
+  -- T2: Unicode, consecutive apostrophes (''), spaces, relative paths, symlinks, and PATH lookup.
+  let complexPrefix = sdkDir ++ "/dir with '' quote \955\128512/prefix"
+  let complexDest = complexPrefix ++ "/lib/mlf/0.3.0-u"
+  O.copy (compiler c) (complexDest ++ "/libexec/emlf")
+  O.run "" ["/bin/chmod", "755", complexDest ++ "/libexec/emlf"]
+  writeExec (complexDest ++ "/bin/emlf") realCmdSh
+  writeExec (complexPrefix ++ "/bin/emlf") (makeInstallScript (complexDest ++ "/bin/emlf"))
+  cCPrefix <- canonicalPath (complexPrefix ++ "/bin/emlf")
+  cCDest <- canonicalPath (complexDest ++ "/bin/emlf")
+  cCLibexec <- canonicalPath (complexDest ++ "/libexec/emlf")
+  assertChain "T2 unicode + consecutive apostrophes" (complexPrefix ++ "/bin/emlf") cCLibexec [cCPrefix, cCDest, cCLibexec]
+  let symPrefix = sdkDir ++ "/symlinks/emlf-via-prefix"
+  let symDest = sdkDir ++ "/symlinks/emlf-via-dest"
+  makeLink (complexPrefix ++ "/bin/emlf") symPrefix
+  makeLink (complexDest ++ "/bin/emlf") symDest
+  assertChain "T2 symlink to prefix launcher" symPrefix cCLibexec [cCPrefix, cCDest, cCLibexec]
+  assertChain "T2 symlink to dest launcher" symDest cCLibexec [cCDest, cCLibexec]
+  cwd <- canonicalPath "."
+  let relPrefix = "./" ++ O.relative cwd cCPrefix
+  assertChain "T2 relative path launcher" relPrefix cCLibexec [cCPrefix, cCDest, cCLibexec]
+  savedPath <- getEnv "PATH"
+  setEnv "PATH" (complexPrefix ++ "/bin:" ++ savedPath)
+  assertChain "T2 PATH lookup" "emlf" cCLibexec [cCPrefix, cCDest, cCLibexec]
+  setEnv "PATH" savedPath
+  -- T3: modified Format 2 middle / ulimit / missing trailing LF rejected (1-hop & 2-hop rollback).
+  let checkTamperedF2 name body = do
+       let td = sdkDir ++ "/tamper-" ++ name
+       O.copy (compiler c) (td ++ "/pkg/libexec/emlf")
+       O.run "" ["/bin/chmod", "755", td ++ "/pkg/libexec/emlf"]
+       writeExec (td ++ "/pkg/bin/emlf") body
+       writeExec (td ++ "/pre/bin/emlf") (makeInstallScript (td ++ "/pkg/bin/emlf"))
+       cPkgBin <- canonicalPath (td ++ "/pkg/bin/emlf")
+       cPreBin <- canonicalPath (td ++ "/pre/bin/emlf")
+       assertChain ("T3 1-hop " ++ name) (td ++ "/pkg/bin/emlf") cPkgBin [cPkgBin]
+       assertChain ("T3 2-hop " ++ name) (td ++ "/pre/bin/emlf") cPreBin [cPreBin]
+  checkTamperedF2 "extra-middle" (O.replace "ulimit -s unlimited" "export MLF_TAMPER=1\n  ulimit -s unlimited" realCmdSh)
+  checkTamperedF2 "changed-ulimit" (O.replace "ulimit -s unlimited" "ulimit -s 65536" realCmdSh)
+  checkTamperedF2 "no-final-lf" (stringSlice realCmdSh 0 (stringLength realCmdSh - 1))
+  -- T4: wrong basename, wrong parent dir, cross-command redirection, extra lines/flags, malformed quoting.
+  let t4 = sdkDir ++ "/t4"
+  O.copy (compiler c) (t4 ++ "/other-pkg/libexec/other")
+  O.copy (compiler c) (t4 ++ "/notbin-pkg/libexec/emlf")
+  O.run "" ["/bin/chmod", "755", t4 ++ "/other-pkg/libexec/other", t4 ++ "/notbin-pkg/libexec/emlf"]
+  writeExec (t4 ++ "/other-pkg/bin/other") realCmdSh
+  writeExec (t4 ++ "/notbin-pkg/notbin/emlf") realCmdSh
+  cOtherBin <- canonicalPath (t4 ++ "/other-pkg/bin/other")
+  cNotBin <- canonicalPath (t4 ++ "/notbin-pkg/notbin/emlf")
+  assertChain "T4 wrong basename" (t4 ++ "/other-pkg/bin/other") cOtherBin [cOtherBin]
+  assertChain "T4 wrong dir" (t4 ++ "/notbin-pkg/notbin/emlf") cNotBin [cNotBin]
+  let checkBadF1 name body = do
+       let p = t4 ++ "/badf1-" ++ name ++ "/bin/emlf"
+       writeExec p body
+       cp <- canonicalPath p
+       assertChain ("T4 " ++ name) p cp [cp]
+  checkBadF1 "cross-cmd" (makeInstallScript (dest1 ++ "/bin/mlfpkg"))
+  checkBadF1 "direct-libexec" (makeInstallScript (dest1 ++ "/libexec/emlf"))
+  checkBadF1 "arbitrary-path" (makeInstallScript (t4 ++ "/other-pkg/bin/other"))
+  checkBadF1 "extra-line" (makeInstallScript (dest1 ++ "/bin/emlf") ++ "echo extra\n")
+  checkBadF1 "extra-arg" ("#!/bin/sh\n# MLF installed command\nexec '" ++ dest1 ++ "/bin/emlf' --flag \"$@\"\n")
+  checkBadF1 "bad-quote" ("#!/bin/sh\n# MLF installed command\nexec '/tmp/a'b/bin/emlf' \"$@\"\n")
+  -- T5: transactional rollback on missing target, unrecognized intermediate, missing libexec, symlink loop.
+  let t5 = sdkDir ++ "/t5"
+  writeExec (t5 ++ "/miss/bin/emlf") (makeInstallScript (t5 ++ "/does-not-exist/bin/emlf"))
+  cT5Miss <- canonicalPath (t5 ++ "/miss/bin/emlf")
+  assertChain "T5 missing hop1" (t5 ++ "/miss/bin/emlf") cT5Miss [cT5Miss]
+  writeExec (t5 ++ "/unrec-mid/bin/emlf") "#!/bin/sh\necho custom\n"
+  writeExec (t5 ++ "/unrec-a/bin/emlf") (makeInstallScript (t5 ++ "/unrec-mid/bin/emlf"))
+  cT5Unrec <- canonicalPath (t5 ++ "/unrec-a/bin/emlf")
+  assertChain "T5 unrecognized hop1 rolls back to A" (t5 ++ "/unrec-a/bin/emlf") cT5Unrec [cT5Unrec]
+  writeExec (t5 ++ "/nole-pkg/bin/emlf") realCmdSh
+  writeExec (t5 ++ "/nole-a/bin/emlf") (makeInstallScript (t5 ++ "/nole-pkg/bin/emlf"))
+  cT5NoLe <- canonicalPath (t5 ++ "/nole-a/bin/emlf")
+  assertChain "T5 missing libexec rolls back to A" (t5 ++ "/nole-a/bin/emlf") cT5NoLe [cT5NoLe]
+  makeLink (t5 ++ "/loop/bin/l2") (t5 ++ "/loop/bin/emlf")
+  makeLink (t5 ++ "/loop/bin/emlf") (t5 ++ "/loop/bin/l2")
+  writeExec (t5 ++ "/loop-a/bin/emlf") (makeInstallScript (t5 ++ "/loop/bin/emlf"))
+  cT5Loop <- canonicalPath (t5 ++ "/loop-a/bin/emlf")
+  assertChain "T5 symlink loop rolls back to A" (t5 ++ "/loop-a/bin/emlf") cT5Loop [cT5Loop]
+  -- T6: self-cycle, 2-cycle, 3-cycle, cross-format cycles, depth exhaustion, and R2 P1-1 final-target counterexamples.
+  let t6 = sdkDir ++ "/t6"
+  writeExec (t6 ++ "/self/bin/emlf") (makeInstallScript (t6 ++ "/self/bin/emlf"))
+  cSelf <- canonicalPath (t6 ++ "/self/bin/emlf")
+  assertChain "T6 self-cycle" (t6 ++ "/self/bin/emlf") cSelf [cSelf]
+  writeExec (t6 ++ "/c2-a/bin/emlf") (makeInstallScript (t6 ++ "/c2-b/bin/emlf"))
+  writeExec (t6 ++ "/c2-b/bin/emlf") (makeInstallScript (t6 ++ "/c2-a/bin/emlf"))
+  cC2A <- canonicalPath (t6 ++ "/c2-a/bin/emlf")
+  assertChain "T6 2-cycle" (t6 ++ "/c2-a/bin/emlf") cC2A [cC2A]
+  writeExec (t6 ++ "/c3-a/bin/emlf") (makeInstallScript (t6 ++ "/c3-b/bin/emlf"))
+  writeExec (t6 ++ "/c3-b/bin/emlf") (makeInstallScript (t6 ++ "/c3-c/bin/emlf"))
+  writeExec (t6 ++ "/c3-c/bin/emlf") (makeInstallScript (t6 ++ "/c3-a/bin/emlf"))
+  cC3A <- canonicalPath (t6 ++ "/c3-a/bin/emlf")
+  assertChain "T6 3-cycle" (t6 ++ "/c3-a/bin/emlf") cC3A [cC3A]
+  -- Depth exhaustion (3 Format1 hops -> Format2 -> binary).
+  writeExec (t6 ++ "/deep-c/bin/emlf") (makeInstallScript (dest1 ++ "/bin/emlf"))
+  writeExec (t6 ++ "/deep-b/bin/emlf") (makeInstallScript (t6 ++ "/deep-c/bin/emlf"))
+  writeExec (t6 ++ "/deep-a/bin/emlf") (makeInstallScript (t6 ++ "/deep-b/bin/emlf"))
+  cDeepA <- canonicalPath (t6 ++ "/deep-a/bin/emlf")
+  assertChain "T6 depth exhaustion" (t6 ++ "/deep-a/bin/emlf") cDeepA [cDeepA]
+  -- Cross-format cycles (Format1 -> Format2 -> libexec/emlf symlinked back to A or B).
+  writeExec (t6 ++ "/xf-a-pkg/bin/emlf") realCmdSh
+  writeExec (t6 ++ "/xf-a-pre/bin/emlf") (makeInstallScript (t6 ++ "/xf-a-pkg/bin/emlf"))
+  makeLink (t6 ++ "/xf-a-pre/bin/emlf") (t6 ++ "/xf-a-pkg/libexec/emlf")
+  cXfA <- canonicalPath (t6 ++ "/xf-a-pre/bin/emlf")
+  assertChain "T6 cross-format cycle to A" (t6 ++ "/xf-a-pre/bin/emlf") cXfA [cXfA]
+  writeExec (t6 ++ "/xf-b-pkg/bin/emlf") realCmdSh
+  writeExec (t6 ++ "/xf-b-pre/bin/emlf") (makeInstallScript (t6 ++ "/xf-b-pkg/bin/emlf"))
+  makeLink (t6 ++ "/xf-b-pkg/bin/emlf") (t6 ++ "/xf-b-pkg/libexec/emlf")
+  cXfB <- canonicalPath (t6 ++ "/xf-b-pre/bin/emlf")
+  assertChain "T6 cross-format cycle to B" (t6 ++ "/xf-b-pre/bin/emlf") cXfB [cXfB]
+  -- R2 P1-1 Counterexample 1: A(Format2) -> libexec/emlf(Format1 -> A).
+  writeExec (t6 ++ "/p1-f1/bin/emlf") realCmdSh
+  writeExec (t6 ++ "/p1-f1/libexec/emlf") (makeInstallScript (t6 ++ "/p1-f1/bin/emlf"))
+  cP1F1 <- canonicalPath (t6 ++ "/p1-f1/bin/emlf")
+  assertChain "T6 P1-1 libexec contains Format1" (t6 ++ "/p1-f1/bin/emlf") cP1F1 [cP1F1]
+  -- R2 P1-1 Counterexample 2: A(Format2) -> libexec/emlf(Format2).
+  writeExec (t6 ++ "/p1-f2/bin/emlf") realCmdSh
+  writeExec (t6 ++ "/p1-f2/libexec/emlf") realCmdSh
+  cP1F2 <- canonicalPath (t6 ++ "/p1-f2/bin/emlf")
+  assertChain "T6 P1-1 libexec contains Format2" (t6 ++ "/p1-f2/bin/emlf") cP1F2 [cP1F2]
+  -- R2 P1-1 Counterexample 3: A(Format2) -> libexec/emlf -> symlink(other/mlfpkg).
+  O.copy (manager c) (t6 ++ "/other/mlfpkg")
+  O.run "" ["/bin/chmod", "755", t6 ++ "/other/mlfpkg"]
+  writeExec (t6 ++ "/p1-sym-pkg/bin/emlf") realCmdSh
+  makeLink (t6 ++ "/other/mlfpkg") (t6 ++ "/p1-sym-pkg/libexec/emlf")
+  cP1SymPkg <- canonicalPath (t6 ++ "/p1-sym-pkg/bin/emlf")
+  assertChain "T6 P1-1 libexec symlink to other/mlfpkg" (t6 ++ "/p1-sym-pkg/bin/emlf") cP1SymPkg [cP1SymPkg]
+  -- R2 P1-1 Counterexample 4: A(Format2) -> libexec/emlf -> symlink(other/tool).
+  O.copy (compiler c) (t6 ++ "/other/tool")
+  O.run "" ["/bin/chmod", "755", t6 ++ "/other/tool"]
+  writeExec (t6 ++ "/p1-sym-tool/bin/emlf") realCmdSh
+  makeLink (t6 ++ "/other/tool") (t6 ++ "/p1-sym-tool/libexec/emlf")
+  cP1SymTool <- canonicalPath (t6 ++ "/p1-sym-tool/bin/emlf")
+  assertChain "T6 P1-1 libexec symlink to other/tool" (t6 ++ "/p1-sym-tool/bin/emlf") cP1SymTool [cP1SymTool]
+  -- Bonus final-target counterexamples: other/libexec/mlfpkg and other/bin/emlf.
+  O.copy (manager c) (t6 ++ "/other-pkg/libexec/mlfpkg")
+  O.copy (compiler c) (t6 ++ "/other-pkg/bin/emlf")
+  O.run "" ["/bin/chmod", "755", t6 ++ "/other-pkg/libexec/mlfpkg", t6 ++ "/other-pkg/bin/emlf"]
+  writeExec (t6 ++ "/p1-sym-le-pkg/bin/emlf") realCmdSh
+  makeLink (t6 ++ "/other-pkg/libexec/mlfpkg") (t6 ++ "/p1-sym-le-pkg/libexec/emlf")
+  cP1SymLePkg <- canonicalPath (t6 ++ "/p1-sym-le-pkg/bin/emlf")
+  assertChain "T6 P1-1 libexec symlink to other/libexec/mlfpkg" (t6 ++ "/p1-sym-le-pkg/bin/emlf") cP1SymLePkg [cP1SymLePkg]
+  writeExec (t6 ++ "/p1-sym-bin-emlf/bin/emlf") realCmdSh
+  makeLink (t6 ++ "/other-pkg/bin/emlf") (t6 ++ "/p1-sym-bin-emlf/libexec/emlf")
+  cP1SymBinEmlf <- canonicalPath (t6 ++ "/p1-sym-bin-emlf/bin/emlf")
+  assertChain "T6 P1-1 libexec symlink to other/bin/emlf" (t6 ++ "/p1-sym-bin-emlf/bin/emlf") cP1SymBinEmlf [cP1SymBinEmlf]
+  -- Even an identically named command in a different package is not a valid hop.
+  let foreignFinal = t6 ++ "/foreign-final/bin/emlf"
+  writeExec foreignFinal realCmdSh
+  makeLink cL1Emlf (t6 ++ "/foreign-final/libexec/emlf")
+  cForeignFinal <- canonicalPath foreignFinal
+  assertChain "T6 different package libexec/emlf" foreignFinal cForeignFinal [cForeignFinal]
+  let foreignMiddle = t6 ++ "/foreign-middle/bin/emlf"
+  makeLink cD1Emlf (t6 ++ "/middle/bin/emlf")
+  writeExec foreignMiddle (makeInstallScript (t6 ++ "/middle/bin/emlf"))
+  cForeignMiddle <- canonicalPath foreignMiddle
+  assertChain "T6 different package bin/emlf" foreignMiddle cForeignMiddle [cForeignMiddle]
+  -- T8: custom wrapper & unrelated tool resolution remain untouched.
+  let customEmlf = sdkDir ++ "/custom/bin/emlf"
+  let customTool = sdkDir ++ "/custom/bin/my-tool"
+  writeExec customEmlf "#!/bin/sh\nexec /usr/bin/true \"$@\"\n"
+  writeExec customTool "#!/bin/sh\nexec /usr/bin/true \"$@\"\n"
+  cCustomEmlf <- canonicalPath customEmlf
+  cCustomTool <- canonicalPath customTool
+  assertChain "T8 custom emlf wrapper" customEmlf cCustomEmlf [cCustomEmlf]
+  assertChain "T8 custom unrelated tool" customTool cCustomTool [cCustomTool]
+  clangResolved <- O.which "clang"
+  H.assert (stringLength clangResolved > 0) "T8 unrelated clang resolution failed"
+  -- T9: PlanBuild.protectInputs protects original Format 1 launcher, intermediate Format 2, and final libexec/emlf.
+  let planFile = sdkDir ++ "/t9-plan.json"
+  planCode <- O.exec sdkDir [manager c, "--manifest", e2eApp ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", sdkDir ++ "/t9-plan-build", "--runtime", repository ++ "/runtime/mlf_runtime.c", "plan"] "" planFile (sdkDir ++ "/t9-plan.err") 1800
+  planErr <- readFile (sdkDir ++ "/t9-plan.err")
+  H.assert (planCode == 0) ("T9 plan generation failed: " ++ planErr)
+  let checkPlanProtect label outPath repPath watchedPath = do
+       beforeHash <- fileDigest watchedPath
+       code <- O.exec sdkDir [compiler c, "build", "--plan", planFile, "--target", "hello", "-o", outPath, "--build-report", repPath] "" (sdkDir ++ "/t9-" ++ label ++ ".out") (sdkDir ++ "/t9-" ++ label ++ ".err") 1800
+       err <- readFile (sdkDir ++ "/t9-" ++ label ++ ".err")
+       afterHash <- fileDigest watchedPath
+       H.assert (code /= 0 && H.contains "output would replace a compilation input" err && eqString beforeHash afterHash) ("T9 PlanBuild protection failed for " ++ label ++ ": " ++ err)
+  checkPlanProtect "out-f1" (prefix1 ++ "/bin/emlf") (sdkDir ++ "/t9-rep-1.json") (prefix1 ++ "/bin/emlf")
+  checkPlanProtect "out-f2" (dest1 ++ "/bin/emlf") (sdkDir ++ "/t9-rep-2.json") (dest1 ++ "/bin/emlf")
+  checkPlanProtect "out-le" (dest1 ++ "/libexec/emlf") (sdkDir ++ "/t9-rep-3.json") (dest1 ++ "/libexec/emlf")
+  checkPlanProtect "rep-f1" (sdkDir ++ "/t9-out-4") (prefix1 ++ "/bin/emlf") (prefix1 ++ "/bin/emlf")
+  checkPlanProtect "rep-f2" (sdkDir ++ "/t9-out-5") (dest1 ++ "/bin/emlf") (dest1 ++ "/bin/emlf")
+  checkPlanProtect "rep-le" (sdkDir ++ "/t9-out-6") (dest1 ++ "/libexec/emlf") (dest1 ++ "/libexec/emlf")
+  -- A failed retry must invalidate only matching receipts, even before plan validation.
+  retryDir <- canonicalPath sdkDir
+  let badPlan = retryDir ++ "/invalid-plan.json"
+  let retryOutput = retryDir ++ "/retry-output"
+  let prior = retryDir ++ "/prior.json"
+  writeFile badPlan "{}\n"
+  let retry reportPath = do
+       code <- O.exec sdkDir [compiler c, "build", "--plan", badPlan, "-o", retryOutput, "--build-report", reportPath] "" (retryDir ++ "/retry.out") (retryDir ++ "/retry.err") 60
+       err <- readFile (retryDir ++ "/retry.err")
+       H.assert (code /= 0 && H.contains "unsupported emlf build plan" err) ("T9 failed retry did not reach plan validation: " ++ err)
+  let assertUnchanged label = do
+       before <- fileDigest prior
+       retry prior
+       after <- fileDigest prior
+       H.assert (eqString before after) ("T9 failed retry replaced " ++ label)
+  let fifo = retryDir ++ "/prior.fifo"
+  O.run "" ["mkfifo", fifo]
+  retry fifo
+  O.run "" ["/bin/test", "-p", fifo]
+  O.run "" ["/bin/rm", "-f", fifo]
+  writeRawBytes prior [123, 34, 255, 34, 125]
+  assertUnchanged "a binary file"
+  let receipt path = obj [field "report_kind" (text "emlf-build-v1"), field "output" (text path), field "report" (text prior), field "complete" (J.Boolean True)]
+  J.write prior (receipt (retryOutput ++ "-other"))
+  assertUnchanged "another output's receipt"
+  J.write prior (receipt retryOutput)
+  retry prior
+  invalidated <- J.read prior
+  H.assert (J.equal (J.get "complete" invalidated) (J.Boolean False) && eqString (J.getText "plan" "" invalidated) badPlan && eqString (J.getText "output" "" invalidated) retryOutput && eqString (J.getText "report" "" invalidated) prior) ("T9 failed retry left stale receipt: " ++ J.render invalidated)
+  -- T10(4): timing-enabled execution (matches both unwrapped libexec/emlf and original launcher path).
+  let timingDir = sdkDir ++ "/timing"
+  O.mkdir timingDir
+  let timingLog = timingDir ++ "/driver.log"
+  let timingDriver = timingDir ++ "/driver.sh"
+  writeExec timingDriver ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" ++ O.replace "'" "'\\''" timingLog ++ "'\nshift 2\nexec \"$@\"\n")
+  prevTimingComp <- getEnv "MLF_TIMING_COMPILER"
+  prevTimingDrv <- getEnv "MLF_TIMING_DRIVER"
+  prevTimingDir <- getEnv "MLF_TIMING_DIR"
+  setEnv "MLF_TIMING_DRIVER" timingDriver
+  setEnv "MLF_TIMING_DIR" timingDir
+  let restoreTiming = do
+       if eqString prevTimingComp "" then unsetEnv "MLF_TIMING_COMPILER" else setEnv "MLF_TIMING_COMPILER" prevTimingComp
+       if eqString prevTimingDrv "" then unsetEnv "MLF_TIMING_DRIVER" else setEnv "MLF_TIMING_DRIVER" prevTimingDrv
+       if eqString prevTimingDir "" then unsetEnv "MLF_TIMING_DIR" else setEnv "MLF_TIMING_DIR" prevTimingDir
+  setEnv "MLF_TIMING_COMPILER" cL1Emlf
+  tCode1 <- O.exec sdkDir [cL1Emlf, "--version"] "" (timingDir ++ "/v1.out") (timingDir ++ "/v1.err") 60
+  setEnv "MLF_TIMING_COMPILER" cP1Emlf
+  tCode2 <- O.exec sdkDir [cL1Emlf, "--version"] "" (timingDir ++ "/v2.out") (timingDir ++ "/v2.err") 60
+  restoreTiming
+  tLog <- readFile timingLog
+  H.assert (tCode1 == 0 && tCode2 == 0 && S.length (O.nonempty (O.lines tLog)) == 2 && H.contains cL1Emlf tLog) ("T10 timing-enabled execution failed: " ++ tLog)
+  -- T10(2,3,4,5): Linux-specific stack recovery (serial + concurrent in-process-concurrent), finite hard limit, timing, exit-code & signal propagation.
+  hasRealProcSelf <- directoryExists "/proc/self"
+  if S.not hasRealProcSelf then ioReturn () else do
+   -- Compile a tiny C stack/exit/signal probe binary.
+   let probeSrc = sdkDir ++ "/stack_probe.c"
+   let probeSdk = sdkDir ++ "/probe-sdk"
+   let probeBin = probeSdk ++ "/libexec/emlf"
+   let nonSdkProbe = sdkDir ++ "/non-sdk/emlf"
+   O.mkdir (probeSdk ++ "/libexec")
+   O.mkdir (sdkDir ++ "/non-sdk")
+   writeFile probeSrc "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/resource.h>\n#include <unistd.h>\nint main(int argc, char **argv) {\n  struct rlimit rl;\n  if (getrlimit(RLIMIT_STACK, &rl) != 0) return 91;\n  const char *logp = getenv(\"MLF_TEST_STACK_LOG\");\n  if (logp && *logp) {\n    FILE *f = fopen(logp, \"a\");\n    if (f) {\n      if (rl.rlim_cur == RLIM_INFINITY) fprintf(f, \"soft=unlimited\\n\");\n      else fprintf(f, \"soft=%llu\\n\", (unsigned long long)rl.rlim_cur);\n      fclose(f);\n    }\n  }\n  if (argc > 1 && strcmp(argv[1], \"--probe-stack\") == 0) {\n    if (rl.rlim_cur == RLIM_INFINITY) printf(\"soft=unlimited\\n\");\n    else printf(\"soft=%llu\\n\", (unsigned long long)rl.rlim_cur);\n    return 0;\n  }\n  if (argc > 1 && strcmp(argv[1], \"--probe-exit-42\") == 0) return 42;\n  if (argc > 1 && strcmp(argv[1], \"--probe-sigterm\") == 0) { raise(SIGTERM); return 92; }\n  const char *real = getenv(\"MLF_TEST_REAL_EMLF\");\n  if (real && *real) { execv(real, argv); return 93; }\n  return 0;\n}\n"
+   O.run sdkDir ["clang", "-O1", probeSrc, "-o", probeBin]
+   O.copy probeBin nonSdkProbe
+   O.run "" ["/bin/chmod", "755", probeBin, nonSdkProbe]
+   writeExec (probeSdk ++ "/bin/emlf") realCmdSh
+   cProbeBin <- canonicalPath probeBin
+   cNonSdkProbe <- canonicalPath nonSdkProbe
+   -- Verify inherited hard limit is unlimited before running soft-only 8192 KiB fixture.
+   hCode <- O.exec sdkDir ["/bin/sh", "-c", "ulimit -H -s"] "" (sdkDir ++ "/hard.out") (sdkDir ++ "/hard.err") 30
+   hardLimit <- readFile (sdkDir ++ "/hard.out")
+   let hardIsUnlimited = hCode == 0 && eqString (O.trim hardLimit) "unlimited"
+   if S.not hardIsUnlimited then ioReturn () else do
+    -- T10(2a): Serial O.exec & T10(5) exit-code (42) / signal (143) & non-SDK preservation under ulimit -S -s 8192 via mlfpkg command tests.
+    let probePkg = sdkDir ++ "/probe-pkg"
+    O.mkdir probePkg
+    let runCmdTest label cmdArgs expectOk = do
+         let bdir = sdkDir ++ "/t10-cmd-" ++ label
+         J.write (probePkg ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "stack-probe-pkg"), field "version" (text "0.1.0"), field "tests" (obj [field "probe" (obj [field "command" (J.stringArray cmdArgs)])])])
+         let shCmd = "ulimit -S -s 8192 && test \"$(ulimit -S -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && exec \"$@\""
+         code <- O.exec sdkDir (S.append ["/bin/sh", "-c", shCmd, "t10-soft", manager c, "--manifest", probePkg ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", bdir, "--runtime", repository ++ "/runtime/mlf_runtime.c", "test"] []) "" (sdkDir ++ "/t10-" ++ label ++ ".out") (sdkDir ++ "/t10-" ++ label ++ ".err") 1800
+         err <- readFile (sdkDir ++ "/t10-" ++ label ++ ".err")
+         H.assert (H.eq (code == 0) expectOk) ("T10 command test " ++ label ++ " unexpected status " ++ showInt code ++ ": " ++ err)
+         J.read (bdir ++ "/build-report.json")
+    let stackLogSerial = sdkDir ++ "/t10-serial-stack.log"
+    setEnv "MLF_TEST_STACK_LOG" stackLogSerial
+    _ <- runCmdTest "sdk-serial" [cProbeBin, "--probe-stack"] True
+    serialLog <- readFile stackLogSerial
+    H.assert (H.contains "soft=unlimited" serialLog) ("T10(2) serial O.exec did not raise soft stack to unlimited: " ++ serialLog)
+    let stackLogNonSdk = sdkDir ++ "/t10-nonsdk-stack.log"
+    setEnv "MLF_TEST_STACK_LOG" stackLogNonSdk
+    _ <- runCmdTest "nonsdk-serial" [cNonSdkProbe, "--probe-stack"] True
+    nonSdkLog <- readFile stackLogNonSdk
+    H.assert (H.contains "soft=8388608" nonSdkLog && S.not (H.contains "soft=unlimited" nonSdkLog)) ("T10(2) non-SDK binary unexpectedly had stack raised: " ++ nonSdkLog)
+    unsetEnv "MLF_TEST_STACK_LOG"
+    -- T10(5): exit code 42 and SIGTERM (128+15=143) propagation through decorated execution.
+    rep42 <- runCmdTest "exit42" [cProbeBin, "--probe-exit-42"] False
+    let test42 = S.head (J.values (J.get "tests" rep42))
+    H.assert (J.equal (J.get "exit_code" test42) (J.num 42)) ("T10(5) exit code 42 not propagated: " ++ J.render test42)
+    repTerm <- runCmdTest "sigterm" [cProbeBin, "--probe-sigterm"] False
+    let testTerm = S.head (J.values (J.get "tests" repTerm))
+    H.assert (J.equal (J.get "exit_code" testTerm) (J.num 143)) ("T10(5) SIGTERM exit code 143 not propagated: " ++ J.render testTerm)
+    -- T10(2b): Real in-process-concurrent (--jobs 2) scheduler under ulimit -S -s 8192 with timing driver enabled.
+    let concApp = sdkDir ++ "/conc-app"
+    O.mkdir concApp
+    writeFile (concApp ++ "/A.emlf") "module A where\na = 20\n"
+    writeFile (concApp ++ "/B.emlf") "module B where\nb = 22\n"
+    writeFile (concApp ++ "/Main.emlf") "module Main where\nimport A\nimport B\nmain = printInt (a + b)\n"
+    J.write (concApp ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "conc-stack-app"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.emlf"), field "B" (text "B.emlf")])]), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])])
+    let concBuild = sdkDir ++ "/t10-conc-build"
+    let concTimingLog = sdkDir ++ "/t10-conc-timing.log"
+    let concTimingDrv = sdkDir ++ "/t10-conc-driver.sh"
+    writeExec concTimingDrv ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" ++ O.replace "'" "'\\''" concTimingLog ++ "'\nshift 2\nexec \"$@\"\n")
+    let concSh = "ulimit -S -s 8192 && test \"$(ulimit -S -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && export MLF_TIMING_DRIVER='" ++ O.replace "'" "'\\''" concTimingDrv ++ "' MLF_TIMING_DIR='" ++ O.replace "'" "'\\''" timingDir ++ "' MLF_TIMING_COMPILER='" ++ O.replace "'" "'\\''" cP1Emlf ++ "' && exec \"$@\""
+    let concArgs = S.append ["/bin/sh", "-c", concSh, "t10-conc", manager c, "--manifest", concApp ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", concBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2"] (if supportsNcg then ["--backend=mlf-ncg", "build"] else ["build"])
+    concCode <- O.exec sdkDir concArgs "" (sdkDir ++ "/t10-conc.out") (sdkDir ++ "/t10-conc.err") 1800
+    concErr <- readFile (sdkDir ++ "/t10-conc.err")
+    H.assert (concCode == 0) ("T10(2) concurrent scheduler build under ulimit -S -s 8192 failed: " ++ concErr)
+    concRep <- J.read (concBuild ++ "/build-report.json")
+    H.assert (J.getBool "complete" False concRep && S.any (\row -> eqString (J.getText "execution" "" row) "in-process-concurrent") (J.values (J.get "scheduler" concRep))) ("T10(2) did not exercise in-process-concurrent scheduler: " ++ J.render (J.get "scheduler" concRep))
+    concTLog <- readFile concTimingLog
+    H.assert (H.contains "/bin/sh -c ulimit -S -s unlimited" concTLog && H.contains cL1Emlf concTLog) ("T10(2/4) concurrent scheduler + timing did not decorate SDK compiler under 8192 KiB soft stack: " ++ concTLog)
+    -- Also directly observe soft=unlimited inside a probe compiler invoked by in-process-concurrent (--jobs 2).
+    let concProbeApp = sdkDir ++ "/conc-probe-app"
+    O.mkdir concProbeApp
+    writeFile (concProbeApp ++ "/Main.emlf") "module Main where\nmain = printInt 7\n"
+    J.write (concProbeApp ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "conc-probe-app"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])])
+    let concProbeLog = sdkDir ++ "/t10-conc-probe-stack.log"
+    let concProbeBuild = sdkDir ++ "/t10-conc-probe-build"
+    let concProbeSh = "ulimit -S -s 8192 && test \"$(ulimit -S -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && export MLF_TEST_STACK_LOG='" ++ O.replace "'" "'\\''" concProbeLog ++ "' MLF_TEST_REAL_EMLF='" ++ O.replace "'" "'\\''" cL1Emlf ++ "' && exec \"$@\""
+    cpCode <- O.exec sdkDir ["/bin/sh", "-c", concProbeSh, "t10-conc-probe", manager c, "--manifest", concProbeApp ++ "/mlf-package.json", "--compiler", probeSdk ++ "/bin/emlf", "--build-dir", concProbeBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2", "build"] "" (sdkDir ++ "/t10-cp.out") (sdkDir ++ "/t10-cp.err") 1800
+    cpErr <- readFile (sdkDir ++ "/t10-cp.err")
+    H.assert (cpCode == 0) ("T10(2) concurrent probe build failed: " ++ cpErr)
+    cpRep <- J.read (concProbeBuild ++ "/build-report.json")
+    cpLog <- readFile concProbeLog
+    H.assert (S.any (\row -> eqString (J.getText "execution" "" row) "in-process-concurrent") (J.values (J.get "scheduler" cpRep)) && H.contains "soft=unlimited" cpLog && S.not (H.contains "soft=8388608" cpLog)) ("T10(2) in-process-concurrent probe did not observe soft=unlimited: " ++ cpLog)
+    -- T10(3): Finite hard-limit regression (lower soft BEFORE hard, verify both = 8192) on direct SDK libexec/emlf.
+    let hardBuild = sdkDir ++ "/t10-hard-build"
+    let hardSh = "ulimit -S -s 8192 && ulimit -H -s 8192 && test \"$(ulimit -S -s)\" = 8192 && test \"$(ulimit -H -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && exec \"$@\""
+    let hardArgs = S.append ["/bin/sh", "-c", hardSh, "t10-hard", manager c, "--manifest", concProbeApp ++ "/mlf-package.json", "--compiler", dest1 ++ "/libexec/emlf", "--build-dir", hardBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2"] (if supportsNcg then ["--backend=mlf-ncg", "build"] else ["build"])
+    hardCode <- O.exec sdkDir hardArgs "" (sdkDir ++ "/t10-hard.out") (sdkDir ++ "/t10-hard.err") 1800
+    hardErr <- readFile (sdkDir ++ "/t10-hard.err")
+    H.assert (hardCode == 0) ("T10(3) direct SDK libexec/emlf failed under finite 8192 KiB hard stack limit: " ++ hardErr)
+    hardRep <- J.read (hardBuild ++ "/build-report.json")
+    H.assert (J.getBool "complete" False hardRep) "T10(3) finite hard-limit build report incomplete"
 checkPackageCommand :: String -> IO ()
 checkPackageCommand binary = do
  Sys.withScratch (\dir -> do
