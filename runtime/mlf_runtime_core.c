@@ -456,13 +456,15 @@ enum {
     FRESH_OLD_VALUE = 7
 };
 
+/* Block addresses follow from the index. Only a closed block needs a
+ * saved cursor: the active one always uses mlf_nursery_fast.cursor. */
 typedef struct NurseryBlock {
-    char *start;
-    char *bump;
+    uint16_t used_bytes;
     uint16_t pin_streak;
 } NurseryBlock;
 
-_Static_assert(sizeof(NurseryBlock) == 24u, "NurseryBlock must stay compact 24B");
+_Static_assert(MLF_NURSERY_MAX_BLOCK_SIZE <= UINT16_MAX, "closed block size fits used_bytes");
+_Static_assert(sizeof(NurseryBlock) == 4u, "compact nursery block metadata");
 
 typedef struct RemSlot {
     void *owner;
@@ -583,8 +585,10 @@ static NurseryKeptBlock *nursery_kept_blocks;
 static size_t nursery_kept_count;
 static size_t nursery_kept_cap;
 static size_t nursery_alloc_blocks_since_gc;
-static size_t nursery_minor_promo_count[4];
-static size_t nursery_minor_promo_logical_bytes;
+
+/* Fast promotion slots are 16B multiples, with 0 or 8B padding.
+ * One bucket increment preserves both allocated and logical bytes. */
+static size_t nursery_minor_promo_count[4][2];
 
 static RemSlotVec remset, remset_next;
 static RemEnvVec remset_env, remset_env_next;
@@ -620,6 +624,14 @@ static inline size_t nursery_block_index(const void *p) {
     return ((uintptr_t)p - mlf_nursery_base) >> nursery_block_shift;
 }
 
+static inline char *nursery_block_start(size_t idx) {
+    return (char *)(mlf_nursery_base + (idx << nursery_block_shift));
+}
+
+static inline size_t nursery_active_bytes(void) {
+    return (size_t)(mlf_nursery_fast.cursor - mlf_nursery_fast.block_start);
+}
+
 static inline unsigned highest_set_bit(uint64_t bits) {
 #if defined(_MSC_VER) && !defined(__clang__)
     unsigned long bit = 0;
@@ -644,14 +656,13 @@ static inline uint64_t *nursery_block_pin_bits(size_t idx) {
  * All candidates must be looked up against the unchanged start map. */
 static inline void nursery_pin_candidate(size_t idx, uintptr_t word) {
     uint8_t st = nursery_block_state[idx];
-    NurseryBlock *blk = &nursery_blocks[idx];
     uint64_t *pbits = nursery_block_pin_bits(idx);
     const uint64_t *sbits = nursery_block_start_bits(idx);
     if (st == BLOCK_ACTIVE) {
         nursery_block_state[idx] = BLOCK_PINNED;
         memset(pbits, 0, nursery_words_per_block * sizeof(uint64_t));
     } else if (st != BLOCK_PINNED) return;
-    size_t off = word - (uintptr_t)blk->start;
+    size_t off = word - (uintptr_t)nursery_block_start(idx);
     size_t granule = off >> MLF_NURSERY_GRANULE_SHIFT;
     size_t w = granule >> 6;
     uint64_t current = (uint64_t)1 << (granule & 63u);
@@ -768,7 +779,8 @@ static void remset_push_vec(RemSlotVec *vec, void *owner, MlfValue **slot) {
     size_t scan = vec->count < 8 ? vec->count : 8;
     for (size_t i = 0; i < scan; ++i) {
         RemSlot *prev = &vec->data[vec->count - 1 - i];
-        if (prev->owner == owner && prev->slot == slot) return;
+        /* Consecutive array writes often share an owner but not a slot. */
+        if (prev->slot == slot && prev->owner == owner) return;
     }
     if (vec->count == vec->cap) {
         size_t ncap = vec->cap ? vec->cap * 2 : 1024;
@@ -898,10 +910,7 @@ static void nursery_register_static_roots(void *low, void *high) {
 
 static void nursery_print_stats(void) {
     uint64_t total_alloc = nursery_stats.nursery_alloc_bytes;
-    if (nursery_active_idx != SIZE_MAX &&
-        mlf_nursery_fast.cursor > nursery_blocks[nursery_active_idx].start) {
-        total_alloc += (uint64_t)(mlf_nursery_fast.cursor - nursery_blocks[nursery_active_idx].start);
-    }
+    if (nursery_active_idx != SIZE_MAX) total_alloc += nursery_active_bytes();
     double surv = total_alloc
         ? (100.0 * (double)nursery_stats.promoted_bytes / (double)total_alloc)
         : 0.0;
@@ -1281,19 +1290,12 @@ static void nursery_init(void) {
 #endif
         fail("out of memory");
     }
-    /* Touch ONLY [0..init_blocks) so untouched virtual reserve stays unfaulted.
-     * nursery_pin_bits is zeroed per-block on BLOCK_ACTIVE -> BLOCK_PINNED. */
-    memset(nursery_blocks, 0, nursery_block_count * sizeof(NurseryBlock));
-    memset(nursery_start_bits, 0, (nursery_block_count << nursery_words_shift) * sizeof(uint64_t));
+    /* FREE blocks need no metadata. Clear the start map at acquisition,
+     * save used_bytes and reset pin_streak at close, and clear the pin map
+     * on BLOCK_ACTIVE -> BLOCK_PINNED. Growth follows the same protocol. */
     memset(nursery_block_state, BLOCK_FREE, nursery_block_count);
     memset(nursery_page_protected, 0, nursery_os_page_count);
-    for (size_t i = 0; i < nursery_block_count; ++i) {
-        char *bstart = (char *)(aligned + (i << nursery_block_shift));
-        nursery_blocks[i].start = bstart;
-        nursery_blocks[i].bump = bstart;
-        nursery_blocks[i].pin_streak = 0;
-        if (nursery_verify >= 1) memset(bstart, 0xDE, nursery_block_size);
-    }
+    if (nursery_verify >= 1) memset((void *)aligned, 0xDE, init_span);
     if (nursery_verify >= 2) nursery_try_protect_free_pages();
     nursery_active_idx = SIZE_MAX;
     mlf_nursery_fast = (MlfNurseryFast){0};
@@ -1334,19 +1336,9 @@ static void nursery_grow_to(size_t target_blocks) {
         (void)madvise((void *)(mlf_nursery_base + old_span), new_span - old_span, MADV_HUGEPAGE);
     }
 #endif
-    (void)old_span;
-    memset(&nursery_blocks[old_blocks], 0, (target_blocks - old_blocks) * sizeof(NurseryBlock));
-    memset(nursery_block_start_bits(old_blocks), 0,
-           ((target_blocks - old_blocks) << nursery_words_shift) * sizeof(uint64_t));
     memset(&nursery_block_state[old_blocks], BLOCK_FREE, target_blocks - old_blocks);
     memset(&nursery_page_protected[old_pages], 0, new_pages - old_pages);
-    for (size_t i = old_blocks; i < target_blocks; ++i) {
-        char *bstart = (char *)(mlf_nursery_base + (i << nursery_block_shift));
-        nursery_blocks[i].start = bstart;
-        nursery_blocks[i].bump = bstart;
-        nursery_blocks[i].pin_streak = 0;
-        if (nursery_verify >= 1) memset(bstart, 0xDE, nursery_block_size);
-    }
+    if (nursery_verify >= 1) memset(nursery_block_start(old_blocks), 0xDE, new_span - old_span);
     nursery_block_count = target_blocks;
     nursery_alloc_block_limit = target_blocks;
     mlf_nursery_span = new_span;
@@ -1407,8 +1399,8 @@ static inline void *nursery_promote_small_cls(uint8_t cls, size_t logical_sz) {
     if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)dst & 15u) != 0u)) {
         nursery_verify_align_fail("nursery_promote_small_cls", ((size_t)cls + 1u) << 4, dst);
     }
-    ++nursery_minor_promo_count[cls];
-    nursery_minor_promo_logical_bytes += logical_sz;
+    /* An odd number of 8B words leaves the final half-slot unused. */
+    ++nursery_minor_promo_count[cls][(logical_sz & 8u) != 0u];
     return dst;
 }
 
@@ -1640,20 +1632,9 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
     return canon;
 }
 
-/* Evacuate a pointer already verified by trace_value_slot() to lie in an
- * unpinned allocation. Once the forwarding record is in place, enqueue
- * movable children directly during promotion. */
-static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
-    MlfObj *raw = mlf_untag(p);
-    uint64_t w0 = nursery_read_u64(raw);
-
-    if (MLF_UNLIKELY((int64_t)w0 < 0)) {
-        if ((uint32_t)(w0 >> 32) == FWD_TAG) {
-            return (MlfValue *)nursery_read_ptr((const char *)raw + 8);
-        }
-        nursery_corrupt_value_fail(w0, p, raw);
-    }
-
+/* The caller has checked block state and ruled out forwarding and
+ * INDIRECT. Publish forwarding before enqueueing any children. */
+static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t w0) {
     Tag tag = (Tag)(uint8_t)w0;
     if (tag == CONSTRUCTOR_PACKED) {
         uint8_t arity = mlf_packed_ctor_arity_from_w0(w0);
@@ -1694,7 +1675,28 @@ static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
         trace_value_slot(dst, &dst->as.application.argument);
         return canon;
     }
-    if (tag == INDIRECT) {
+    return evacuate_nursery_slow(p, raw, w0);
+}
+
+static MlfValue *evacuate_value_ptr(MlfValue *p) {
+    if (!p || is_immediate(p) || !is_nursery_ptr(p)) return p;
+    size_t idx = nursery_block_index(p);
+    uint8_t st = nursery_block_state[idx];
+    if (nursery_stays(p, st)) return p;
+    if (MLF_UNLIKELY(st == BLOCK_FREE || st == BLOCK_ACTIVE)) {
+        nursery_corrupt_value_fail(0u, p, mlf_untag(p));
+    }
+    MlfObj *raw = mlf_untag(p);
+    uint64_t w0 = nursery_read_u64(raw);
+
+    if (MLF_UNLIKELY((int64_t)w0 < 0)) {
+        if ((uint32_t)(w0 >> 32) == FWD_TAG) {
+            return (MlfValue *)nursery_read_ptr((const char *)raw + 8);
+        }
+        nursery_corrupt_value_fail(w0, p, raw);
+    }
+
+    if ((Tag)(uint8_t)w0 == INDIRECT) {
         MlfValue *cur = raw->as.indirect;
         if (cur && cur != p) {
             if (!is_nursery_ptr(cur)) {
@@ -1724,7 +1726,7 @@ static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
                         nursery_corrupt_value_fail(cw0, cur, craw);
                     }
                     if ((Tag)(uint8_t)cw0 >= CLOSURE) {
-                        MlfValue *canon = evacuate_nursery_movable_ptr(cur);
+                        MlfValue *canon = promote_direct_value(cur, craw, cw0);
                         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
                         nursery_write_ptr((char *)raw + 8, canon);
                         return canon;
@@ -1735,18 +1737,7 @@ static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
         }
         return evacuate_nursery_slow(p, raw, w0);
     }
-    return evacuate_nursery_slow(p, raw, w0);
-}
-
-static MlfValue *evacuate_value_ptr(MlfValue *p) {
-    if (!p || is_immediate(p) || !is_nursery_ptr(p)) return p;
-    size_t idx = nursery_block_index(p);
-    uint8_t st = nursery_block_state[idx];
-    if (nursery_stays(p, st)) return p;
-    if (MLF_UNLIKELY(st == BLOCK_FREE || st == BLOCK_ACTIVE)) {
-        nursery_corrupt_value_fail(0u, p, mlf_untag(p));
-    }
-    return evacuate_nursery_movable_ptr(p);
+    return promote_direct_value(p, raw, w0);
 }
 
 static MlfEnv *evacuate_env_ptr(MlfEnv *e) {
@@ -2130,7 +2121,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
             abort();
         }
         if (st != BLOCK_PINNED && st != BLOCK_TENURED) continue;
-        NurseryBlock *blk = &nursery_blocks[b];
+        char *start = nursery_block_start(b);
         const uint64_t *sbits = nursery_block_start_bits(b);
         for (size_t w = 0; w < nursery_words_per_block; ++w) {
             uint64_t bits = sbits[w];
@@ -2138,7 +2129,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
                 unsigned bit = mlf_ctz64(bits);
                 bits &= bits - 1u;
                 size_t granule = (w << 6) + bit;
-                char *obj = blk->start + (granule << MLF_NURSERY_GRANULE_SHIFT);
+                char *obj = start + (granule << MLF_NURSERY_GRANULE_SHIFT);
                 uint64_t w0 = nursery_read_u64(obj);
                 if ((uint32_t)(w0 >> 32) == FWD_TAG) {
                     fprintf(stderr, "MLF_GC_VERIFY FAIL: pinned/tenured object %p was forwarded!\n", (void *)obj);
@@ -2149,16 +2140,17 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
     }
 }
 
-static inline void nursery_close_active_block(void) {
+static inline void nursery_save_active_block(void) {
     if (nursery_active_idx != SIZE_MAX) {
-        NurseryBlock *b = &nursery_blocks[nursery_active_idx];
-        char *cur = mlf_nursery_fast.cursor;
-        if (cur > b->start) {
-            b->bump = cur;
-            nursery_stats.nursery_alloc_bytes += (uint64_t)(cur - b->start);
-        }
-        nursery_active_idx = SIZE_MAX;
+        size_t used = nursery_active_bytes();
+        nursery_blocks[nursery_active_idx] = (NurseryBlock){(uint16_t)used, 0};
+        nursery_stats.nursery_alloc_bytes += used;
     }
+}
+
+static inline void nursery_close_active_block(void) {
+    nursery_save_active_block();
+    nursery_active_idx = SIZE_MAX;
     mlf_nursery_fast.cursor = NULL;
     mlf_nursery_fast.limit = NULL;
     mlf_nursery_fast.block_start = NULL;
@@ -2229,11 +2221,15 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
                         }
                     }
                 }
+                MlfValue *nv = evacuate_nursery_slow(e.target, raw, w0);
+                *e.slot = nv;
+                if (e.owner && is_pinned_nursery_ptr(nv))
+                    remset_push_vec(&remset_next, e.owner, e.slot);
+            } else {
+                /* Only forwarding and INDIRECT folding may resolve to a
+                 * pinned nursery target. Every direct promotion is old. */
+                *e.slot = promote_direct_value(e.target, raw, w0);
             }
-            MlfValue *nv = evacuate_nursery_movable_ptr(e.target);
-            *e.slot = nv;
-            if (e.owner && is_pinned_nursery_ptr(nv))
-                remset_push_vec(&remset_next, e.owner, e.slot);
         }
         for (size_t k = 0; k < ind_n; ++k) {
             IndDeferred d = ind_buf[k];
@@ -2256,7 +2252,7 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
                     if (MLF_UNLIKELY((Tag)(uint8_t)cw0 < CLOSURE)) {
                         nursery_corrupt_value_fail(cw0, d.target, craw);
                     }
-                    canon = evacuate_nursery_movable_ptr(d.target);
+                    canon = promote_direct_value(d.target, craw, cw0);
                 }
                 nursery_write_u64(d.ind_raw, (uint64_t)FWD_TAG << 32);
                 nursery_write_ptr((char *)d.ind_raw + 8, canon);
@@ -2402,7 +2398,6 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     remset_tables_next.count = 0;
     evac_worklist.count = 0;
     memset(nursery_minor_promo_count, 0, sizeof nursery_minor_promo_count);
-    nursery_minor_promo_logical_bytes = 0u;
 
     /* 1. Static global import roots (#148) */
     for (size_t i = 0; i < static_root_count; ++i) {
@@ -2533,7 +2528,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     /* 7. Pinned & Tenured Nursery blocks: exact object walk via sparse kept list */
     for (size_t k = 0; k < nursery_kept_count; ++k) {
         size_t b = (size_t)nursery_kept_blocks[k].idx;
-        NurseryBlock *blk = &nursery_blocks[b];
+        char *start = nursery_block_start(b);
         const uint64_t *sbits = nursery_block_start_bits(b);
         for (size_t w = 0; w < nursery_words_per_block; ++w) {
             uint64_t bits = sbits[w];
@@ -2541,7 +2536,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
                 unsigned bit = mlf_ctz64(bits);
                 bits &= bits - 1u;
                 size_t granule = (w << 6) + bit;
-                char *obj = blk->start + (granule << MLF_NURSERY_GRANULE_SHIFT);
+                char *obj = start + (granule << MLF_NURSERY_GRANULE_SHIFT);
                 uint64_t w0 = nursery_read_u64(obj);
                 if ((uint32_t)(w0 >> 32) == ENV_STANDALONE_TAG) {
                     trace_env(NULL, (MlfEnv *)obj);
@@ -2555,18 +2550,17 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     /* 8. Drain reachable nursery edges before closing promotion accounting. */
     drain_evac_worklist();
     /* Batch-account fast 16/32/48/64B promotions into Old-Gen watermark & stats. */
-    if (nursery_minor_promo_count[0] | nursery_minor_promo_count[1] |
-        nursery_minor_promo_count[2] | nursery_minor_promo_count[3]) {
-        size_t slot_total = (nursery_minor_promo_count[0] << 4) +
-                            (nursery_minor_promo_count[1] << 5) +
-                            (nursery_minor_promo_count[2] * 48u) +
-                            (nursery_minor_promo_count[3] << 6);
+    size_t slot_total = 0u, padding = 0u;
+    for (size_t cls = 0; cls < 4u; ++cls) {
+        const size_t *counts = nursery_minor_promo_count[cls];
+        slot_total += (counts[0] + counts[1]) * ((cls + 1u) << 4);
+        padding += counts[1] << 3;
+    }
+    if (slot_total != 0u) {
         old_bytes_since_gc += slot_total;
         old_stats.total_alloc_bytes += slot_total;
-        nursery_stats.promoted_bytes += nursery_minor_promo_logical_bytes;
+        nursery_stats.promoted_bytes += slot_total - padding;
         if (old_bytes_since_gc >= old_next_gc_bytes) old_major_gc_pending = 1;
-        memset(nursery_minor_promo_count, 0, sizeof nursery_minor_promo_count);
-        nursery_minor_promo_logical_bytes = 0u;
     }
     /* 9. Swap double-buffered remembered sets */
     { RemSlotVec tmp = remset; remset = remset_next; remset_next = tmp; remset_next.count = 0; }
@@ -2600,12 +2594,10 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     } else {
         for (size_t i = 0; i < scan_limit; ++i) {
             if (nursery_block_state[i] == BLOCK_EVACUATED) {
-                NurseryBlock *b = &nursery_blocks[i];
-                b->bump = b->start;
+                nursery_blocks[i] = (NurseryBlock){0};
                 nursery_block_state[i] = BLOCK_FREE;
-                b->pin_streak = 0;
                 memset(nursery_block_start_bits(i), 0, nursery_words_per_block * sizeof(uint64_t));
-                memset(b->start, 0xDE, nursery_block_size);
+                memset(nursery_block_start(i), 0xDE, nursery_block_size);
             }
             if (nursery_block_state[i] == BLOCK_FREE) {
                 ++free_in_scan;
@@ -2844,17 +2836,44 @@ static MLF_NOINLINE void old_trace_nonpacked(MlfObj *v) {
 static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large) {
     (void)known_size;
     (void)is_large;
-    MlfObj *v = (MlfObj *)obj_ptr;
-    if (v->tag != CONSTRUCTOR_PACKED) {
-        old_trace_nonpacked(v);
+    /* A unary packed constructor occupies only 16 bytes. Read its common
+     * header without accessing members of a full-size MlfObj. */
+    uint64_t w0 = nursery_read_u64(obj_ptr);
+    if ((Tag)(uint8_t)w0 != CONSTRUCTOR_PACKED) {
+        old_trace_nonpacked((MlfObj *)obj_ptr);
         return;
     }
-    MlfValue *const *fields = ctor_fields_const(v);
-    for (size_t i = 0, n = v->flags; i < n; ++i) old_mark_val(fields[i]);
+    MlfValue *const *fields = ctor_fields_const((const MlfObj *)obj_ptr);
+    size_t n = mlf_packed_ctor_arity_from_w0(w0);
+    for (size_t i = 0; i < n; ++i) old_mark_val(fields[i]);
 }
 
 static void old_trace_completion_hook(void *ptr, uint32_t ckind) {
     mlf_sys_trace_completion(ptr, ckind);
+}
+
+static void old_trace_nursery_block(size_t b) {
+    /* Direct majors can run without closing the active block first. */
+    size_t used = b == nursery_active_idx ? nursery_active_bytes() : nursery_blocks[b].used_bytes;
+    if (!used) return;
+    char *start = nursery_block_start(b);
+    const uint64_t *sbits = nursery_block_start_bits(b);
+    for (size_t w = 0; w < nursery_words_per_block; ++w) {
+        uint64_t bits = sbits[w];
+        while (bits) {
+            unsigned bit = mlf_ctz64(bits);
+            bits &= bits - 1u;
+            size_t off = ((w << 6) + bit) << MLF_NURSERY_GRANULE_SHIFT;
+            if (off >= used) continue;
+            char *obj = start + off;
+            uint64_t w0 = nursery_read_u64(obj);
+            if ((uint32_t)(w0 >> 32) == ENV_STANDALONE_TAG) {
+                old_trace_env_hook(obj);
+            } else if ((int64_t)w0 >= 0) {
+                old_trace_obj_hook(obj, used - off, 0);
+            }
+        }
+    }
 }
 
 static void old_trace_roots_hook(void) {
@@ -2882,32 +2901,10 @@ static void old_trace_roots_hook(void) {
     /* 4. Live Nursery blocks (ACTIVE/PINNED/TENURED): exact walk via start_bits.
      * NOTE: Do NOT trace remset* here — P0-1 weak-prunes dead owners post-mark! */
     if (nursery_enabled) {
-        if (nursery_active_idx != SIZE_MAX) {
-            nursery_blocks[nursery_active_idx].bump = mlf_nursery_fast.cursor;
-        }
         if (nursery_next_free_scan == 0u) {
             /* Post-Minor-GC fast path: ONLY blocks in nursery_kept_blocks are non-FREE. */
             for (size_t k = 0; k < nursery_kept_count; ++k) {
-                size_t b = (size_t)nursery_kept_blocks[k].idx;
-                NurseryBlock *blk = &nursery_blocks[b];
-                if (blk->bump <= blk->start) continue;
-                const uint64_t *sbits = nursery_block_start_bits(b);
-                for (size_t w = 0; w < nursery_words_per_block; ++w) {
-                    uint64_t bits = sbits[w];
-                    while (bits) {
-                        unsigned bit = mlf_ctz64(bits);
-                        bits &= bits - 1u;
-                        size_t granule = (w << 6) + bit;
-                        char *obj = blk->start + (granule << MLF_NURSERY_GRANULE_SHIFT);
-                        if (obj >= blk->bump) continue;
-                        uint64_t w0 = nursery_read_u64(obj);
-                        if ((uint32_t)(w0 >> 32) == ENV_STANDALONE_TAG) {
-                            old_trace_env_hook(obj);
-                        } else if ((int64_t)w0 >= 0) {
-                            old_trace_obj_hook(obj, (size_t)(blk->bump - obj), 0);
-                        }
-                    }
-                }
+                old_trace_nursery_block(nursery_kept_blocks[k].idx);
             }
         } else {
             size_t trace_limit = (nursery_next_free_scan > nursery_max_nonfree_block)
@@ -2916,25 +2913,7 @@ static void old_trace_roots_hook(void) {
             for (size_t b = 0; b < trace_limit; ++b) {
                 uint8_t st = nursery_block_state[b];
                 if (st != BLOCK_ACTIVE && st != BLOCK_PINNED && st != BLOCK_TENURED) continue;
-                NurseryBlock *blk = &nursery_blocks[b];
-                if (blk->bump <= blk->start) continue;
-                const uint64_t *sbits = nursery_block_start_bits(b);
-                for (size_t w = 0; w < nursery_words_per_block; ++w) {
-                    uint64_t bits = sbits[w];
-                    while (bits) {
-                        unsigned bit = mlf_ctz64(bits);
-                        bits &= bits - 1u;
-                        size_t granule = (w << 6) + bit;
-                        char *obj = blk->start + (granule << MLF_NURSERY_GRANULE_SHIFT);
-                        if (obj >= blk->bump) continue;
-                        uint64_t w0 = nursery_read_u64(obj);
-                        if ((uint32_t)(w0 >> 32) == ENV_STANDALONE_TAG) {
-                            old_trace_env_hook(obj);
-                        } else if ((int64_t)w0 >= 0) {
-                            old_trace_obj_hook(obj, (size_t)(blk->bump - obj), 0);
-                        }
-                    }
-                }
+                old_trace_nursery_block(b);
             }
         }
     }
@@ -3114,9 +3093,11 @@ void mlf_gc_set_max_heap_bytes(size_t bytes) {
 }
 
 static int nursery_acquire_block(size_t aligned) {
-    nursery_close_active_block();
     size_t alloc_limit = (nursery_alloc_block_limit < nursery_block_count)
         ? nursery_alloc_block_limit : nursery_block_count;
+    /* A refill can replace the fast cursor directly. Close it before a
+     * cap check or bypass; a collecting refill closes it in the minor GC. */
+    if (MLF_UNLIKELY(!alloc_limit || nursery_bypass_remaining)) nursery_close_active_block();
     if (MLF_UNLIKELY(alloc_limit == 0u)) {
         if (old_would_exceed_max_heap(0u)) {
             if (old_large_pool_bytes > 0u) old_large_pool_drain_all();
@@ -3145,18 +3126,23 @@ static int nursery_acquire_block(size_t aligned) {
             ? nursery_alloc_block_limit : nursery_block_count;
         for (size_t i = nursery_next_free_scan; i < alloc_limit; ++i) {
             if (nursery_block_state[i] == BLOCK_FREE) {
-                NurseryBlock *b = &nursery_blocks[i];
+                char *start = nursery_block_start(i);
                 uint64_t *sbits = nursery_block_start_bits(i);
                 nursery_ensure_block_writable(i);
+                nursery_save_active_block();
                 nursery_block_state[i] = BLOCK_ACTIVE;
-                b->pin_streak = 0;
-                b->bump = b->start;
-                memset(sbits, 0, nursery_words_per_block * sizeof(uint64_t));
+                /* The default 8 KiB block has a fixed 64-byte start map.
+                 * Let the compiler inline that clear on the refill path. */
+                if (MLF_LIKELY(nursery_words_per_block == 8u)) {
+                    memset(sbits, 0, 8u * sizeof(uint64_t));
+                } else {
+                    memset(sbits, 0, nursery_words_per_block * sizeof(uint64_t));
+                }
                 ++nursery_alloc_blocks_since_gc;
                 nursery_active_idx = i;
-                mlf_nursery_fast.cursor = b->start;
-                mlf_nursery_fast.limit = b->start + nursery_block_size;
-                mlf_nursery_fast.block_start = b->start;
+                mlf_nursery_fast.cursor = start;
+                mlf_nursery_fast.limit = start + nursery_block_size;
+                mlf_nursery_fast.block_start = start;
                 mlf_nursery_fast.start_bits = sbits;
                 nursery_next_free_scan = i + 1;
                 return 1;
@@ -3189,8 +3175,8 @@ static int nursery_acquire_block(size_t aligned) {
  * every payload word. Strictly clears the trailing 8 bytes of the 16B-aligned
  * granule (D13 Iron Rule: prevents 24B objects from carrying stale +24 bytes
  * that trace_value_common could mistake for ENV_EMBEDDED_TAG under VERIFY=1/2).
- * Use mlf_nursery_fast.{block_start,start_bits} directly. Synchronize the
- * block's bump pointer only on block close or major GC. */
+ * Use mlf_nursery_fast.{block_start,start_bits} directly. Save the used
+ * byte count only on block close. */
 static inline void *nursery_try_bump_inline(size_t aligned) {
     char *p = mlf_nursery_fast.cursor;
     if (MLF_UNLIKELY(!p)) return NULL;
@@ -3272,6 +3258,23 @@ static inline void *nursery_alloc_string_inline(size_t len) {
 }
 
 /* Deterministic test hooks for C-level poison/pinning verification suites. */
+
+/* The native nursery suite has no managed roots before main. As in
+ * runtime_oldgen.c, exclude stale loader words above the suite's frame.
+ * Ignore an ASan fake-stack marker outside the real stack bounds. */
+void mlf_nursery_limit_stack_for_test(void *main_frame) {
+    uintptr_t bound = (uintptr_t)main_frame;
+    if (nursery_enabled && old_stack_low && bound > old_stack_low &&
+        bound < (uintptr_t)nursery_stack_bottom) {
+        nursery_stack_bottom = main_frame;
+    }
+}
+
+uint64_t mlf_nursery_promoted_bytes_for_test(void) {
+    gc_start();
+    return nursery_stats.promoted_bytes;
+}
+
 void mlf_nursery_collect_for_test(void) {
     gc_start();
     if (nursery_enabled) nursery_minor_gc();
@@ -3531,23 +3534,38 @@ static MLF_NOINLINE MlfValue *mlf_thunk_new_slow(MlfCode code, uint64_t count) {
     return mlf_tag_deferred(alloc_compact_code_value(THUNK, code, count));
 }
 
-MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
-    if (MLF_LIKELY(code != NULL && count >= 1u && count <= 4u && nursery_verify == 0)) {
-        size_t aligned = (16u + (size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
-        MlfObj *p = (MlfObj *)nursery_try_bump_inline(aligned);
-        if (MLF_LIKELY(p != NULL)) {
-            char *c = (char *)p;
-            nursery_write_u64(c + 16u, 0u);
-            nursery_write_u64(c + 24u, 0u);
-            if (aligned >= 48u) {
-                nursery_write_u64(c + 32u, 0u);
-                nursery_write_u64(c + 40u, 0u);
-            }
-            nursery_write_u64(c, mlf_pack_obj_header(THUNK, (uint16_t)count));
-            p->as.closure.code = code;
-            return (MlfValue *)p;
-        }
+/* The largest inline case is 272 bytes, below the 512-byte nursery
+ * admission limit even with 1 KiB blocks. Clear every capture and any
+ * padding before returning to the caller. For larger payloads, two
+ * fixed-size ranges meeting or overlapping inside the payload avoid
+ * a branch per pair of slots. The header and code need no clearing. */
+static inline MlfObj *try_compact_code_value(Tag tag, MlfCode code, uint64_t count) {
+    if (MLF_UNLIKELY(!code || count == 0u || count > 32u || nursery_verify != 0)) return NULL;
+    size_t payload = ((size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
+    MlfObj *p = (MlfObj *)nursery_try_bump_inline(16u + payload);
+    if (MLF_UNLIKELY(!p)) return NULL;
+    char *slots = (char *)p + 16u;
+    if (payload <= 32u) {
+        memset(slots, 0, 16u);
+        if (payload == 32u) memset(slots + 16u, 0, 16u);
+    } else if (payload <= 64u) {
+        memset(slots, 0, 32u);
+        memset(slots + payload - 32u, 0, 32u);
+    } else if (payload <= 128u) {
+        memset(slots, 0, 64u);
+        memset(slots + payload - 64u, 0, 64u);
+    } else {
+        memset(slots, 0, 128u);
+        memset(slots + payload - 128u, 0, 128u);
     }
+    nursery_write_u64(p, mlf_pack_obj_header(tag, (uint16_t)count));
+    p->as.closure.code = code;
+    return p;
+}
+
+MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
+    MlfObj *p = try_compact_code_value(THUNK, code, count);
+    if (p) return (MlfValue *)p;
     return mlf_thunk_new_slow(code, count);
 }
 
@@ -3558,22 +3576,8 @@ static MLF_NOINLINE MlfValue *mlf_closure_new_slow(MlfCode code, uint64_t count)
 }
 
 MlfValue *mlf_closure_new(MlfCode code, uint64_t count) {
-    if (MLF_LIKELY(code != NULL && count >= 1u && count <= 4u && nursery_verify == 0)) {
-        size_t aligned = (16u + (size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
-        MlfObj *p = (MlfObj *)nursery_try_bump_inline(aligned);
-        if (MLF_LIKELY(p != NULL)) {
-            char *c = (char *)p;
-            nursery_write_u64(c + 16u, 0u);
-            nursery_write_u64(c + 24u, 0u);
-            if (aligned >= 48u) {
-                nursery_write_u64(c + 32u, 0u);
-                nursery_write_u64(c + 40u, 0u);
-            }
-            nursery_write_u64(c, mlf_pack_obj_header(CLOSURE, (uint16_t)count));
-            p->as.closure.code = code;
-            return (MlfValue *)(c + 8u);
-        }
-    }
+    MlfObj *p = try_compact_code_value(CLOSURE, code, count);
+    if (p) return (MlfValue *)((char *)p + 8u);
     return mlf_closure_new_slow(code, count);
 }
 
@@ -4576,11 +4580,23 @@ typedef struct {
     MlfValue *tail;
 } MlfListStep;
 
-/* Fast canonical list step: returns {NULL, NULL} on SOURCE_NIL, {head, tail} on
- * SOURCE_CONS (rejecting NULL head to match mlf_force()'s missing-value contract
- * without forcing tail), or fails with `err_msg` on invalid constructors.
- * Returned in registers to avoid address-taken stack slots in recursive callers. */
+/* Call only with a forced value. The canonical packed pair exposes both
+ * fields without another tag query or a second demand on the original cell. */
+static inline int packed_list_cons(MlfValue *cell) {
+    return !is_immediate(cell) &&
+           nursery_read_u64(mlf_untag(cell)) ==
+               mlf_pack_ctor_header(CONSTRUCTOR_PACKED, 2u, (uint64_t)SOURCE_CONS);
+}
+
+static inline MlfListStep unpack_list_cons(MlfValue *cell) {
+    MlfValue **fields = ctor_fields_ptr(mlf_untag(cell));
+    if (MLF_UNLIKELY(!fields[0])) fail("missing runtime value");
+    return (MlfListStep){fields[0], fields[1]};
+}
+
 static MLF_NOINLINE MlfListStep list_step_slow(MlfValue *cell, const char *err_msg) {
+    cell = force_fast(cell);
+    if (MLF_LIKELY(packed_list_cons(cell))) return unpack_list_cons(cell);
     int64_t tag = mlf_tag(cell);
     if (tag == SOURCE_NIL) return (MlfListStep){NULL, NULL};
     if (tag != SOURCE_CONS) fail(err_msg);
@@ -4589,6 +4605,10 @@ static MLF_NOINLINE MlfListStep list_step_slow(MlfValue *cell, const char *err_m
     return (MlfListStep){head, mlf_field(cell, 1)};
 }
 
+/* Fast canonical list step: returns {NULL, NULL} on SOURCE_NIL, {head, tail} on
+ * SOURCE_CONS (rejecting NULL head to match mlf_force()'s missing-value contract
+ * without forcing tail), or fails with `err_msg` on invalid constructors.
+ * Returned in registers to avoid address-taken stack slots in recursive callers. */
 static inline MlfListStep list_step_fast(MlfValue *cell, const char *err_msg) {
     if (cell == (MlfValue *)(uintptr_t)(((uint64_t)SOURCE_NIL << 3) | 4u))
         return (MlfListStep){NULL, NULL};
@@ -5118,6 +5138,39 @@ static _Noreturn void uncaught_io_error(MlfValue *error, MlfValue *stack, MlfVal
     exit(1);
 }
 
+/* The single runtime coordinator remembers just the unused prefix of its
+ * latest heap concatenation. The address is a weak key, never dereferenced.
+ * Only a major collection can recycle SPAN_RAW bytes. Test the epoch after
+ * forcing both inputs and allocating the header, before any prefix write. */
+static MLF_NOINLINE MlfObj *concat_string_heap(MlfObj *a, MlfObj *b, size_t length) {
+    static uintptr_t front;
+    static size_t available;
+    static uint64_t major;
+    MlfObj *result = value(STRING);
+    size_t left = a->as.string.length;
+    char *bytes;
+    if (major == old_stats.major_gcs && front == (uintptr_t)b->as.string.bytes && left <= available) {
+        /* Every published view starts at or after front. Consume the prefix
+         * exactly once, without rewriting the shared suffix or its NUL. A
+         * second prepend to the same suffix will miss the advanced front. */
+        bytes = b->as.string.bytes - left;
+        available -= left;
+    } else {
+        char *base = allocate_raw_uninit(length + 1u);
+        available = old_claim_raw_capacity(base, length + 1u) - (length + 1u);
+        bytes = base + available;
+        memcpy(bytes + left, b->as.string.bytes, b->as.string.length);
+        bytes[length] = 0;
+        major = old_stats.major_gcs;
+    }
+    memcpy(bytes, a->as.string.bytes, left);
+    front = (uintptr_t)bytes;
+    result->as.string.length = length;
+    result->as.string.bytes = bytes;
+    result->as.string.indices = NULL;
+    return result;
+}
+
 static MlfValue *concat_string_pair(MlfValue *a, MlfValue *b) {
     MlfValue *va = expect_string_fast(a), *vb = expect_string_fast(b);
     MlfObj *oa = mlf_untag(va), *ob = mlf_untag(vb);
@@ -5127,10 +5180,16 @@ static MlfValue *concat_string_pair(MlfValue *a, MlfValue *b) {
     if (!right) return va;
     int both_ascii = (oa->as.string.indices == &ascii_string_indices) &&
                      (ob->as.string.indices == &ascii_string_indices);
-    MlfObj *result = alloc_string_storage(left + right);
-    memcpy(result->as.string.bytes, oa->as.string.bytes, left);
-    memcpy(result->as.string.bytes + left, ob->as.string.bytes, right);
-    result->as.string.bytes[left + right] = 0;
+    size_t length = left + right;
+    MlfObj *result;
+    if (length > MLF_STRING_INLINE_MAX) {
+        result = concat_string_heap(oa, ob, length);
+    } else {
+        result = alloc_string_storage(length);
+        memcpy(result->as.string.bytes, oa->as.string.bytes, left);
+        memcpy(result->as.string.bytes + left, ob->as.string.bytes, right);
+        result->as.string.bytes[length] = 0;
+    }
     if (both_ascii) result->as.string.indices = &ascii_string_indices;
     MLF_KEEP_ALIVE(oa);
     MLF_KEEP_ALIVE(ob);

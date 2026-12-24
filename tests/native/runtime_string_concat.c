@@ -176,6 +176,23 @@ static MlfValue *stress_tail(MlfEnv *env, MlfValue *ignored) {
     return cons(head, tail);
 }
 
+/* The outer hole resolves to a thunk. Its callback may collect before
+ * returning the packed pair. Demand the list again via the original hole. */
+static void shared_spine(void) {
+    event_count = 0;
+    MlfValue *hole = mlf_hole();
+    MlfValue *suffix = event(cons(event(mlf_string("z", 1), 4), event(nil(), 5)), 3);
+    MlfValue *list = event(cons(event(mlf_string("a", 1), 2), suffix), 1);
+    mlf_fill(hole, list);
+    check_bytes(mlf_concat_string_list(hole), "az", 2);
+    mlf_gc_collect();
+    check_bytes(mlf_concat_string_list(cons(mlf_string("!", 1), hole)), "!az", 3);
+    require(event_count == 5, "shared spine forced repeatedly");
+    for (unsigned i = 0; i < event_count; ++i)
+        require(events[i] == i + 1, "shared spine forced out of order");
+    TEST_KEEP_ALIVE(hole);
+}
+
 static void stress(void) {
     mlf_register_roots(&kept, &kept + 1);
     uint64_t before = mlf_gc_major_count();
@@ -222,6 +239,7 @@ int main(int argc, char **argv) {
     mlf_gc_set_max_heap_bytes(8 * 1024 * 1024);
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {
         ordinary();
+        shared_spine();
         check_retained_bytes();
         require(mlf_concat_string_list(cons(huge_val(), nil())) == huge_val(),
                 "singleton inspected an unused byte length");

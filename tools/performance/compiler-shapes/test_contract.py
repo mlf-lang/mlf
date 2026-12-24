@@ -152,6 +152,38 @@ class BindingShapeTests(unittest.TestCase):
                 self.assertEqual(generate.expected(family, n, x),
                                  max(x, 0) + 1 + one_pass * (2 if x < 0 else 1))
 
+    def test_shared_list_spines(self):
+        family = 'shared_list_spines'
+        for n in (0, 1, 8, 32, 128):
+            source = generate.program(family, n)
+            self.assertEqual(source.count(' v = addInt (if ltInt v '), n)
+            self.assertIn(': piecesAt (subInt i 1) v', source)
+            self.assertEqual(source.count('concatStringList'), 2)
+            self.assertIn('concatStringList ("!" : pieces)', source)
+            for x in (-713, -1, 0, 1, n // 2, n - 1, n, n + 1, 2 * n, 2 * n + 1):
+                depth = sum(1 if x < j else 2 for j in range(1, n + 1))
+                pieces = [str(x)]
+                for i in range(1, depth + 1):
+                    pieces.insert(0, 'A' if x < i else '界')
+                first, second = ''.join(pieces), '!' + ''.join(pieces)
+                at = len(pieces) - 1 if x < 0 else x % len(pieces)
+                expected = ((len(first) + len(second)) * 257
+                            + ord(first[at]) + ord(second[at + 1]))
+                self.assertEqual(generate.expected(family, n, x), expected)
+
+    def test_branches_retain_a_shared_string_suffix(self):
+        family = 'shared_string_suffixes'
+        for n in (0, 1, 8, 32):
+            source = generate.program(family, n)
+            self.assertEqual(source.count('(concatString "A" '), n)
+            self.assertEqual(source.count('(concatString "界" '), n)
+            for x in (-713, 0, 42):
+                suffix = str(x) + 'q' * 260
+                left, right = 'A' * n + suffix, '界' * n + suffix
+                i = max(0, n - 1)
+                score = (len(left) + len(right)) * 257 + sum(map(ord, suffix[0] + left[i] + right[i]))
+                self.assertEqual(generate.expected(family, n, x), score)
+
     def test_managed_expression_sites_each_require_their_signature_frame(self):
         family = 'managed_signature_spans'
         for n in (0, 1, 8):
@@ -1596,6 +1628,18 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(generate.expected(family, size, -size), 10 - size)
         self.assertEqual(generate.expected(family, 8, 7), 17)
         self.assertEqual(generate.expected(family, 16, 15), 27)
+
+    def test_strict_constructor_spines(self):
+        family = 'strict_constructor_spines'
+        for size in (0, 1, 8, 32):
+            source = generate.program(family, size)
+            self.assertIn('seq ys (grow (subInt k 1) seed ys)', source)
+            offsets = re.findall(r'grow 1025 \(addInt x (\d+)\) End', source)
+            self.assertEqual(list(map(int, offsets)), list(range(size)))
+            for x in (-2**63, -1, 0, 7, 2**63 - 1):
+                total = sum(x + i + k for i in range(size) for k in range(1, 1026))
+                wrapped = int.from_bytes((total & (2**64 - 1)).to_bytes(8, 'big'), 'big', signed=True)
+                self.assertEqual(generate.expected(family, size, x), wrapped)
 
     def test_polymorphic_tree_fold_sites_and_oracle(self):
         family = 'polymorphic_tree_fold'
