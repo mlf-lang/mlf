@@ -300,6 +300,18 @@ datatypeKindChecks = do
     Just "duplicate data type")
   check "an unknown head precedes its own argument and a later declaration error"
     (diagnostic (Data.validateDeclarations [forwardError,fakeInt]) == Just "unknown field type: Missing")
+  let duplicateCtor = declaration "Second" [con "MkBroken" (error "duplicate constructor fields forced")]
+  check "constructor uniqueness still precedes the first field error"
+    (diagnostic (Data.validateDeclarations [forwardError,duplicateCtor]) == Just "duplicate data constructor")
+  let user = declaration "UserOwner" [con "MLFLegacyUnit" [int]]
+  check "source constructors take precedence over builtins in the validated tables"
+    (case Data.validateDeclarations [wrapped,user,container] of
+      T.Left _ -> False
+      T.Right env -> case (Data.lookupConstructor env "MLFLegacyUnit", Data.lookupDatatype env "MLFLegacyUnit", Data.lookupDatatype env "Container") of
+        (T.Right (owner, c), T.Right builtin, T.Right local) ->
+          Data.datatypeName owner == "UserOwner" && length (Data.constructorFields c) == 1 &&
+          Data.datatypeName builtin == "MLFLegacyUnit" && length (Data.datatypeBinders local) == 2
+        _ -> False)
   let loose = declaration "Loose" [con "MkLoose" []]
       applied = T.Applied "Loose" [int]
       forged = T.DataEnv Map.empty Map.empty (Map.fromList H.v_compareString [("Ambient",T.Star)])

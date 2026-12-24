@@ -147,6 +147,16 @@ step stop _ y = if y == stop then Stop y else Good y;
                       '{ Stop y -> 0 - y; Good y -> y }')
     elif family == 'tail_forwarding_import':
         return HEADER + 'import ForwardWalk;\nentry :: Int -> Int;\nentry x = runWalks x;\n' + MAIN
+    elif family == 'qualified_constructor_kinds':
+        declarations, terms = [], []
+        for i in range(n):
+            name = f'QualifiedConstructorWithAnExplicitModuleAndDeclarationIdentityNumber{i}'
+            declarations.append(f'data {name} a = Pack{i} a;\n'
+                                f'unpack{i} :: {name} Int -> Int;\n'
+                                f'unpack{i} (Pack{i} v) = addInt v {i};\n')
+            terms.append(f'(unpack{i} (Pack{i} x))')
+        declarations = ''.join(declarations)
+        expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
     elif family == 'constructor_alias_spine':
         declarations = '''data Box = Box Int;
 data Seed = SeedValue Int | SeedPair Seed Seed;
@@ -1933,6 +1943,8 @@ def expected(family, n, x):
         return n * ((4*k + 1) % 13 + (k + 2) * 2**(k % 4) + 6*k + 33) + offsets
     if family == 'ordinary_monadic_fold':
         return -x if 1 <= x <= n else int(n > 0)
+    if family == 'qualified_constructor_kinds':
+        return (n*x + n*(n-1)//2 + 2**63) % 2**64 - 2**63
     if family == 'constructor_alias_spine':
         return (x + 2 + 2 * (n // 7) + 2**63) % 2**64 - 2**63
     if family == 'distinct_string_rows':
