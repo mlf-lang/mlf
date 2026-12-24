@@ -238,6 +238,26 @@ observed v = if hasSignatureFrame (textFromChars (prettyCallStack callStack))
         declarations += ''.join(f'f{i} :: Int -> Int;\nf{i} x = (+) (f{i-1} x) 1;\n'
                                 for i in range(1, n + 1))
         expression = f'f{n} x'
+    elif family == 'sparse_pattern_binders':
+        # Traversals repeatedly collect the bound fields of a constructor
+        # pattern. The unused fields must remain lazy even in an active arm.
+        declarations = (
+            'data Packet = Skip Int Int Int Int | Even Int Int Int Int | Odd Int Int Int Int;\n'
+            'packet :: Int -> Packet;\n'
+            'packet x = let { unused = panic "unused packet field" } in '
+            'if ltInt x 0 then Even x unused (addInt x 3) unused else '
+            'if ltInt 0 x then Odd unused x unused (subInt x 5) else '
+            'Skip unused unused unused unused;\n')
+        scores = []
+        for i in range(1, n + 1):
+            declarations += (
+                f'score{i} :: Packet -> Int;\n'
+                f'score{i} p = case p of {{ Skip _ _ _ _ -> {i}; '
+                f'Even lo _ hi _ -> addInt (mulInt {i} lo) hi; '
+                f'Odd _ lo _ hi -> subInt (mulInt {i} hi) lo }};\n')
+            scores.append(f'score{i} shared')
+        total = balanced(scores, lambda a, b: f'addInt ({a}) ({b})') if scores else '0'
+        expression = f'let {{ shared = packet x }} in addInt x ({total})'
     elif family == 'wide_pattern_rows':
         # A wildcard and as-pattern prefix must retain left-to-right Fresh
         # allocation, while the final Bool column selects between two rows.
@@ -2107,6 +2127,15 @@ def expected(family, n, x):
         return (total + 2**63) % 2**64 - 2**63
     if family == 'parenthesized_operator_sites':
         return (x + n + 2**63) % 2**64 - 2**63
+    if family == 'sparse_pattern_binders':
+        weights = n * (n + 1) // 2
+        if x < 0:
+            delta = weights * x + n * (x + 3)
+        elif x > 0:
+            delta = weights * (x - 5) - n * x
+        else:
+            delta = weights
+        return (x + delta + 2**63) % 2**64 - 2**63
     if family == 'wide_pattern_rows':
         if not n:
             return x
@@ -2572,7 +2601,7 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = [-18, -1, 0, 1, 2, 7, 16, 17]
         elif family == 'wide_case':
             inputs = [-1, n//2, n, '--all']
-        elif family in ('visible_instance_inventory', 'repeated_evidence_scopes'):
+        elif family in ('sparse_pattern_binders', 'visible_instance_inventory', 'repeated_evidence_scopes'):
             inputs = [-2**63, -1, 0, 7, 2**63-1]
         elif family == 'closed_field_projection':
             inputs = [-2**63, -57, -1, 0, 1, 7, 12, 2**63-1]

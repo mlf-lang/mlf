@@ -171,9 +171,27 @@ module Bootstrap.Std where {
     }
   } in collect [] xs;
   concat :: forall a. [[a]] -> [a];
-  concat xs = foldr append [] xs;
+  concat xs =
+    let {
+      emit ys more = case ys of {
+        [] -> concat more;
+        y : rest -> y : emit rest more
+      }
+    } in
+      case xs of {
+        [] -> [];
+        ys : more -> emit ys more
+      };
   concatMap :: forall a b. (a -> [b]) -> [a] -> [b];
-  concatMap f xs = foldr (\x rest -> append (f x) rest) [] xs;
+  concatMap f xs =
+    case xs of {
+      [] -> [];
+      x : more ->
+        case f x of {
+          [] -> concatMap f more;
+          ys -> append ys (concatMap f more)
+        }
+    };
   filter :: forall a. (a -> Bool) -> [a] -> [a];
   filter p xs =
     case xs of {
@@ -485,7 +503,15 @@ module Bootstrap.Std where {
       x : rest -> Just x
     };
   mapMaybe :: forall a b. (a -> Maybe b) -> [a] -> [b];
-  mapMaybe f xs = concatMap (\x -> maybeToList (f x)) xs;
+  mapMaybe f xs =
+    case xs of {
+      [] -> [];
+      x : more ->
+        case f x of {
+          Nothing -> mapMaybe f more;
+          Just y -> y : mapMaybe f more
+        }
+    };
   catMaybes :: forall a. [Maybe a] -> [a];
   catMaybes xs = mapMaybe id xs;
   mapOptional :: forall a b. (a -> b) -> Maybe a -> Maybe b;

@@ -23,6 +23,7 @@
 --      4 nested validation wrappers + jump/callCheck/exit/ordinary + full
 --      instruction dispatch tree) running 35k+ frames in O(1) stack (#460 PR-1)
 --  11. A two-use local wrapper must not force the unselected fallback.
+--  12. Long runs of empty results in the shared list collectors.
 -- Compiled directly by emlf (--emit-object) and run under a 2 MiB C stack limit so
 -- any non-tail / lazy-continuation stack growth fails closed in CI.
 module Main where
@@ -792,6 +793,22 @@ probeLazyWrapper threshold increment input =
         then forward (addInt input 1) (expectEq "lazy-wrapper-fallback" input threshold)
         else panic "wrong lazy wrapper result"
 
+-- Reaching the first result must not stack one pending append per skipped row.
+probeEmptyResults :: Int -> Int
+probeEmptyResults n =
+  let lastIndex = addInt n n
+      input = L.range 0 lastIndex
+      row x = if eqInt x lastIndex then [x] else []
+      field x = if eqInt x lastIndex then Just x else Nothing
+      one label xs = case xs of
+        [x] -> expectEq label x lastIndex
+        _ -> panic (label ++ ": expected one final element")
+      c1 = one "concat" (L.concat (L.map row input))
+      c2 = one "concatMap" (L.concatMap row input)
+      c3 = one "mapMaybe" (L.mapMaybe field input)
+      c4 = one "catMaybes" (L.catMaybes (L.map field input))
+   in expectEq "empty-results" (addInt (addInt c1 c2) (addInt c3 c4)) 4
+
 runProbe :: Int -> IO ()
 runProbe n =
   let c1 = expectRight "sysv-0" (Verify.verifyStackSaved ABISysV64 0 False (XLabel 0 : mkNops n [XRet]))
@@ -817,9 +834,10 @@ runProbe n =
       c17 = probeSpecializeRewrite
       c18 = probeUnpatched455LazyWrappers n
       c19 = probeLazyWrapper n 5 n
+      c20 = probeEmptyResults n
       t1 = addInt (addInt (addInt c1 c2) (addInt c3 c4)) (addInt (addInt c5 c6) (addInt c7 c8))
       t2 = addInt (addInt (addInt c9 c10) (addInt c11 c12)) (addInt (addInt c13 c14) (addInt c15 c16))
-      total = addInt (addInt t1 t2) (addInt (addInt c17 c18) c19)
+      total = addInt (addInt t1 t2) (addInt (addInt c17 c18) (addInt c19 c20))
    in seq total (printInt (addInt n total))
 
 main :: IO ()

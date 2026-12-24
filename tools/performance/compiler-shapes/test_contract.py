@@ -97,6 +97,27 @@ def edit(folder, mutate):
 
 
 class BindingShapeTests(unittest.TestCase):
+    def test_sparse_pattern_binders_distinguish_field_positions(self):
+        family = 'sparse_pattern_binders'
+        for n in (0, 1, 3, 16):
+            source = generate.program(family, n)
+            for row in ('Skip _ _ _ _', 'Even lo _ hi _', 'Odd _ lo _ hi'):
+                self.assertEqual(source.count(row), n)
+            self.assertIn('unused = panic "unused packet field"', source)
+            self.assertEqual(re.findall(r'score(\d+) shared', source),
+                             [str(i) for i in range(1, n + 1)])
+            for x in (-2**63, -1, 0, 7, 2**63 - 1):
+                fields = (x, None, x + 3, None) if x < 0 else (None, x, None, x - 5)
+                total = x
+                for i in range(1, n + 1):
+                    if x == 0:
+                        total += i
+                    elif x < 0:
+                        total += i * fields[0] + fields[2]
+                    else:
+                        total += i * fields[3] - fields[1]
+                self.assertEqual(generate.expected(family, n, x), (total + 2**63) % 2**64 - 2**63)
+
     def test_masked_int_chains_cover_tagged_and_full_width_inputs(self):
         family = 'masked_int_chains'
         with tempfile.TemporaryDirectory() as directory:
