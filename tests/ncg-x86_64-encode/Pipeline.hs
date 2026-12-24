@@ -1003,6 +1003,17 @@ checkVerifyContracts =
       -- PR-B3d-1 P1-1 / P1-2: emitted-instruction saved-register audits (defeats
       -- equal-depth sub rsp, 8 leak, early pop + clobber, unsaved/deferred non-volatile
       -- GP writes, and stuffing RBP/callee-saved into transient frames).
+      -- A valid long block must leave the entry depth and saved mask intact.
+      -- On failure, stop before the next instruction and preserve the first
+      -- diagnostic when the same instruction violates two rules.
+      stackStream cc =
+        let start = XPush rbx : XLabel 0 : L.replicate 32768 (XMov rax rdi)
+            check end = Verify.verifyStackSaved cc (Alloc.bit 3) False (L.append start (XJcc CE 0 : XPop rbx : end))
+         in case check [XRet] of
+              Left _ -> False
+              Right () -> case check (XMov rbx rax : panic "forced code after a failed stack audit") of
+                Right _ -> False
+                Left msg -> eqString msg "unexpected instruction after callee-saved register pop in epilogue"
       savedAuditChecks =
         L.all
           isLeft
@@ -1033,6 +1044,8 @@ checkVerifyContracts =
               Frame.transientSavedMask ABISysV64 [] (Frame.Frame ABISysV64 [] 8 0 IM.empty 0 True)
             ]
           && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XPop rbp, XRet]))
+          && stackStream ABISysV64
+          && stackStream ABIWin64
           && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XSubI rsp 16, XLabel 0, XMov rbp rdi, XTest rbp rbp, XJcc CE 1, XCallSym "foo", XSubI rbp 1, XJmp 0, XLabel 1, XMov rax rbp, XAddI rsp 16, XPop rbp, XRet]))
           && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XSubI rsp 16, XLabel 0, XTest rdi rdi, XJcc CNE 2, XAddI rsp 16, XPop rbp, XJmpSym "tail_fn", XLabel 2, XMov rbp rdi, XCallSym "foo", XJmp 0]))
           && L.not (isLeft (Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XPush rax, XCallSym "foo", XPop rax, XRet]))

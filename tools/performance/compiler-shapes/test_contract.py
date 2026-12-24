@@ -1360,6 +1360,19 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(generate.expected_output(family, n, x),
                                  f'{sum(table.get(key, 0) for key in keys)}\n')
 
+    def test_word_rotation_pipeline_moves_each_input_bit(self):
+        family = 'word_rotation_pipeline'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for n in (0, 1, 2, 8, 15, 16, 17, 32, 128):
+            src = generate.program(family, n)
+            self.assertEqual(src.count('unsignedShiftRInt '), n)
+            for i in range(n):
+                self.assertIn(f'r{i+1} = orInt (andInt (shiftLInt r{i} 5) 65535) '
+                              f'(unsignedShiftRInt r{i} 11)', src)
+            for x in (-65537, -65536, -2, -1, 0, 1, 32768, 65534, 65535, 65536, 1234567):
+                moved = sum(1 << ((j + 5*n) % 16) for j in range(16) if x & (1 << j))
+                self.assertEqual(generate.expected(family, n, x), moved)
+
     def test_stable_recursive_workers_keep_the_worker_table_and_beta_steps(self):
         family = 'stable_recursive_workers'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])
