@@ -521,6 +521,11 @@ manifestAdmissionCases parent = do
  writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where { x = ; }\n"
  expect c ["plan"] False ""
  expect c ["lock"] False ""
+ J.write (directory ++ "/app/mlf-package.json") (J.set "source-syntax" (text "shared-haskell-v1") emlfLib)
+ expect c ["plan"] False "source-syntax does not match source marker"
+ writeFile (directory ++ "/app/A.emlf") "module A where { x = ; }\n-- mlf:syntax mlf-haskell-v1\n"
+ expect c ["plan"] False "source syntax marker must occur in the prologue"
+ J.write (directory ++ "/app/mlf-package.json") emlfLib
  writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where\nx = 1\n"
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where { main = ; }\n"
  let brokenTest = obj [field "main" (text "Main.emlf")]

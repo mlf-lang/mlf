@@ -32,6 +32,7 @@ module Bootstrap.NativeCrate
     allUnfoldingsFromTable,
     emitLibraryWithDirect,
     prepareLibraryWithDirect,
+    prepareCompiledLibraryWithDirect,
     emitLibraryWithUnfoldings,
     emitLibraryFromObjects,
     prepareLibraryFromObjects,
@@ -39,12 +40,14 @@ module Bootstrap.NativeCrate
     emitProgramFromInterfaces,
     emitProgramFromInterfacesWithDirect,
     prepareProgramFromInterfacesWithDirect,
+    prepareCompiledProgramWithDirect,
   )
 where
 
 import qualified Bootstrap.Constraint as C
 import qualified Bootstrap.CrateArtifact as A
 import qualified Bootstrap.CrateCodegen as CrateCodegen
+import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
@@ -1802,7 +1805,7 @@ emitLibraryWithUnfoldings templates = emitLibraryWithDirect templates M.empty
 -- Discover the certified factory and its typed direct import slots once.
 -- The backend reports which candidate exports and imports were emitted.
 emitLibraryWithDirect templates directProviders identity headers object = do
-  result <- libraryWithDirect ABI.emitClosedCrateLibraryWithDirectAndFacts templates directProviders identity headers object
+  result <- libraryWithDirect ABI.emitClosedCrateLibraryWithDirectAndFacts templates directProviders identity (map A.dependencyContract headers) object
   case result of
     Left reason -> Right (Left reason)
     Right ((chunks, exported, declarations), contract, matched) ->
@@ -1817,8 +1820,14 @@ confirmedContract contract matched exported used =
   let imports = mapMaybe (\(_, dw, use) -> if used dw then Just use else Nothing) matched
    in withContractDirect exported imports contract
 
-prepareLibraryWithDirect templates directProviders identity headers object = do
-  result <- libraryWithDirect ABI.prepareClosedCrateLibraryWithDirectAndFacts templates directProviders identity headers object
+prepareLibraryWithDirect templates directProviders identity headers =
+  prepareLibraryWithContracts templates directProviders identity (map A.dependencyContract headers)
+
+prepareCompiledLibraryWithDirect compiled templates directProviders identity =
+  prepareLibraryWithContracts templates directProviders identity (Session.compiledContracts compiled) (Session.compiledObject compiled)
+
+prepareLibraryWithContracts templates directProviders identity contracts object = do
+  result <- libraryWithDirect ABI.prepareClosedCrateLibraryWithDirectAndFacts templates directProviders identity contracts object
   case result of
     Left reason -> Right (Left reason)
     Right (unit, contract, matched) ->
@@ -1833,9 +1842,9 @@ prepareLibraryWithDirect templates directProviders identity headers object = do
             Right (confirmedContract contract matched exported used)
        in Right (Right (unit, confirm))
 
-libraryWithDirect produce templates directProviders identity headers object = do
+libraryWithDirect produce templates directProviders identity contracts object = do
   let target = A.objectInterface object; crate = A.crateId target
-  context <- prepareContext headers [object] crate
+  context <- prepareContext contracts [object] crate
   case context of
     A.EnvelopeKnownObjects ordered byName _ _ layouts -> do
       index <- A.openIndex ordered [object]
@@ -2221,11 +2230,12 @@ emitMixed fused executable templates (A.EnvelopeKnownObjects ordered byName obje
             )
         )
 
-prepareContext headers objects root = do
+prepareContext contracts objects root = do
+  let headers = map fst contracts
   A.uniqueNames "crate interface" (map A.crateId headers)
   let metadata = A.interfaceMap headers
       supplied = S.fromList compareString (map (compose A.crateId A.objectInterface) objects)
-      external = filter (\iface -> not (S.member compareString (A.crateId iface) supplied)) headers
+      external = filter (\(iface, _) -> not (S.member compareString (A.crateId iface) supplied)) contracts
   traverseEither
     ( \o ->
         let iface = A.objectInterface o
@@ -2235,7 +2245,7 @@ prepareContext headers objects root = do
     )
     objects
   ensure (S.member compareString root supplied) "native compilation requires its checked root object"
-  A.envelopePrepareObjectInputs external objects [root] True
+  A.envelopePrepareObjectContracts external objects [root] True
 
 -- A joint attachment can fail only after combining individually admitted
 -- factories. Probe checked alternatives already in memory before asking for
@@ -2340,19 +2350,25 @@ emitProgramFromInterfacesWithDirect ::
   [A.CrateObject] ->
   String ->
   Either String (Either [(String, String)] ([String], [(String, String, String)]))
-emitProgramFromInterfacesWithDirect =
-  programFromInterfacesWithDirect LLVM.emitCheckedChunksWithFacts ABI.emitCrateExecutableWithDirectWorkersAndFacts
+emitProgramFromInterfacesWithDirect templates verify requests headers =
+  programFromContractsWithDirect LLVM.emitCheckedChunksWithFacts ABI.emitCrateExecutableWithDirectWorkersAndFacts templates verify requests (map A.dependencyContract headers)
 
 -- Selection can retry a checked implementation when linking a candidate
 -- fails. Lower only the selected plan, so backend failures never cause a
 -- provider retry or a change of code generator.
-prepareProgramFromInterfacesWithDirect =
+prepareProgramFromInterfacesWithDirect templates verify requests headers =
+  prepareProgramWithContracts templates verify requests (map A.dependencyContract headers)
+
+prepareCompiledProgramWithDirect compiled templates verify requests =
+  prepareProgramWithContracts templates verify requests (Session.compiledContracts compiled)
+
+prepareProgramWithContracts =
   let fused strictRows newtypeRows requireIO checked =
         mapEither LLVM.preparedNativeUnit (LLVM.prepareCheckedWithFacts strictRows newtypeRows requireIO checked)
-   in programFromInterfacesWithDirect fused ABI.prepareCrateExecutableWithDirectWorkersAndFacts
+   in programFromContractsWithDirect fused ABI.prepareCrateExecutableWithDirectWorkersAndFacts
 
-programFromInterfacesWithDirect fused executable templates verify requests headers objects root = do
-  context <- prepareContext headers objects root
+programFromContractsWithDirect fused executable templates verify requests contracts objects root = do
+  context <- prepareContext contracts objects root
   case context of
     A.EnvelopeKnownObjects ordered byName objectMap _ _ -> do
       let closure = S.fromList compareString (map A.crateId ordered)

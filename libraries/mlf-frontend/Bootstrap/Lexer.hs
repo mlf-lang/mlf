@@ -915,13 +915,17 @@ sourceProfile name =
 sourceSyntax :: String -> String -> Either String SourceSyntax
 sourceSyntax file source = do
   (syntax, end) <- selectSourcePrologueWithEnd file source
+  checkSourceDirectives syntax file source end
+  Right syntax
+
+checkSourceDirectives :: SourceSyntax -> String -> String -> Cursor -> Either String ()
+checkSourceDirectives syntax file source end =
   -- Profile-only clients (package assertions and cache identity) must see
   -- the same misplaced directives as a complete module parse without
   -- allocating a token stream on valid non-shared sources.
   unless
     (isSharedSyntax syntax)
     (validateNonSharedSource syntax file source (stringLength source) (cursorIndex end))
-  Right syntax
 
 selectSourcePrologue :: String -> String -> Either String SourceSyntax
 selectSourcePrologue file source = mapEither fst (selectSourcePrologueWithEnd file source)

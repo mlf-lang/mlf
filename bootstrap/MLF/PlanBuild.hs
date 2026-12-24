@@ -413,12 +413,12 @@ emitObjectStage target retain pending session verify library output context args
               Just path -> O.writeAtomic path (CrateCodegen.reportObjectFor target cached)
             ioReturn (CrateCodegen.objectBytes cached)
         Native.writeObject output bytes
-      libraryOutput load request closure = do
+      libraryOutput emit request closure = do
         Native.LibraryRequest identity contract supplied providers unfoldingsOut tables <- Native.libraryRequest request
         proof <- case closure of
           Nothing -> ioReturn supplied
           Just (report, metadata, rows) -> Native.recordedLibraryProof report metadata rows supplied providers tables
-        Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output load identity contract proof providers unfoldingsOut tables
+        emit identity contract proof providers unfoldingsOut tables
       protectClosure extra rows =
         Native.protectObject output (S.append extra (S.concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
       fromDisk metadata cache report = do
@@ -440,10 +440,9 @@ emitObjectStage target retain pending session verify library output context args
       librarySpec spec prefix request report = do
         compiled <- compile spec prefix (request : reportPaths report)
         metadata <- canonicalPath (prefix ++ ".mlfci")
-        let root = Session.compiledObject compiled
-            rows = S.snoc (Session.compiledInterfaces compiled) (metadata, Artifact.objectInterface root)
+        let rows = Session.compiledInterfacesWithRoot compiled metadata
             closure = case report of Nothing -> Nothing; Just path -> Just (path, metadata, rows)
-        libraryOutput (ioReturn (Right (Session.compiledHeaders compiled metadata, (rows, root)))) request closure
+        libraryOutput (Native.emitCompiledLibraryObjectFor target (NCG.emitObjectFor target) output metadata compiled) request closure
         savePendingCrate retain pending compiled
       fromSpec spec prefix cache report = do
         compiled <- compile spec prefix (reportPaths report)
@@ -456,7 +455,7 @@ emitObjectStage target retain pending session verify library output context args
           [spec, "-o", prefix, "--native-request", request, "--closure-report", report] -> librarySpec spec prefix request (Just report)
           [metadata, "--native-request", request] -> do
             Native.protectObject output [metadata, request]
-            libraryOutput (CrateCodegen.loadNativeFileSnapshot metadata) request Nothing
+            libraryOutput (Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output (CrateCodegen.loadNativeFileSnapshot metadata)) request Nothing
           _ -> invalid
         else case args of
           ["--interface", metadata] -> fromDisk metadata Nothing Nothing
@@ -471,17 +470,15 @@ emitObjectStage target retain pending session verify library output context args
           [spec, "-o", prefix, "--native-request", request] -> do
             compiled <- compile spec prefix [request]
             (plan, report) <- Native.programRequest request
-            Native.emitObjectRetainedFor
+            Native.emitCompiledObjectFor
               target
               (NCG.emitObjectFor target)
               output
               plan
               report
               prefix
-              (Session.compiledHeaders compiled)
               (Session.sessionObjects session)
-              (Session.compiledInterfaces compiled)
-              (Session.compiledObject compiled)
+              compiled
             savePendingCrate retain pending compiled
           _ -> invalid
 

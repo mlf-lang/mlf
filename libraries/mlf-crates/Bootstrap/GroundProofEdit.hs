@@ -14,11 +14,20 @@ import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
 
-nestedComposition computation = case computation of
-  XThen a b -> isComposition a || isComposition b || nestedComposition a || nestedComposition b
-  XInner a -> nestedComposition a
-  XOuter _ a -> nestedComposition a
-  _ -> False
+-- Alternate Inner/Outer wrappers can separate Then nodes all the way
+-- down a checked proof. Keep the pending right operands off the stack.
+nestedComposition computation =
+  let visit value pending = case value of
+        XThen a b ->
+          if isComposition a || isComposition b
+            then True
+            else visit a (b : pending)
+        XInner a -> visit a pending
+        XOuter _ a -> visit a pending
+        _ -> case pending of
+          [] -> False
+          next : rest -> visit next rest
+   in visit computation []
 
 isComposition computation = case computation of XThen _ _ -> True; _ -> False
 

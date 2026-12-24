@@ -19,6 +19,8 @@ module Bootstrap.CrateSession
     CompiledCrate,
     compiledObject,
     compiledInterfaces,
+    compiledInterfacesWithRoot,
+    compiledContracts,
     compiledSourcePaths,
     compiledHeaders,
     compiledMetadata,
@@ -103,7 +105,7 @@ import MLF.Primitive
 data CompiledCrate
   = CompiledCrate
       Artifact.CrateObject
-      [(String, Artifact.CrateInterface)]
+      [(String, (Artifact.CrateInterface, String))]
       (Maybe Artifact.PublishedMetadata)
       String
       (Map String Artifact.PublishedMetadata)
@@ -113,7 +115,13 @@ compiledSourcePaths (CompiledCrate _ _ _ _ _ paths) = paths
 
 compiledObject (CompiledCrate object _ _ _ _ _) = object
 
-compiledInterfaces (CompiledCrate _ interfaces _ _ _ _) = interfaces
+compiledInterfaces (CompiledCrate _ rows _ _ _ _) = Artifact.contractInterfaces rows
+
+compiledInterfacesWithRoot compiled path =
+  snoc (compiledInterfaces compiled) (path, Artifact.objectInterface (compiledObject compiled))
+
+compiledContracts (CompiledCrate object rows _ _ _ _) =
+  snoc (map snd rows) (Artifact.dependencyContract (Artifact.objectInterface object))
 
 compiledMetadata (CompiledCrate _ _ metadata _ _ _) = metadata
 
@@ -323,9 +331,9 @@ fileLayouts prepared = case fileInput prepared of
 
 compileSourcesRetainedLoading load = compileSourcesRetainedWith (withPreludeLoading load)
 
-compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Artifact.makeOpenObject Nothing
+compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Artifact.makeOpenObject Nothing Artifact.contractRows
 
-compileSourcesRetainedUsingPlan makeObject planInputs addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
+compileSourcesRetainedUsingPlan makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
   do
     dependencies <- addPrelude install spec sources interfaces
     case do
@@ -334,15 +342,16 @@ compileSourcesRetainedUsingPlan makeObject planInputs addPrelude verifyAll insta
         (packageSpec, loaded) ->
           do
             updated <- Crate.bindSourceEntry packageSpec sources
-            prepared <- Crate.prepareFileCrate preparedFileCrate updated loaded sources
-            Right (updated, loaded, prepared) of
+            let rows = contractsFor loaded
+            prepared <- Crate.prepareFileCrate preparedFileCrate updated (Artifact.contractInterfaces rows) sources
+            Right (updated, rows, prepared) of
       Left message -> ioReturn (Left message)
-      Right (updated, loaded, prepared) ->
+      Right (updated, rows, prepared) ->
         do
-          result <- compileGraphSources makeObject planInputs verifyAll updated loaded prepared prefix
+          result <- compileGraphSources makeObject planInputs verifyAll updated rows prepared prefix
           case result of
             Left message ->
-              let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) loaded sources (fileModules prepared)
+              let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) (Artifact.contractInterfaces rows) sources (fileModules prepared)
                in let diagnostics =
                         M.union
                           compareString
@@ -352,7 +361,7 @@ compileSourcesRetainedUsingPlan makeObject planInputs addPrelude verifyAll insta
                           )
                           names
                    in ioReturn (Left (Modules.displayNames diagnostics message))
-            Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object loaded metadata compiler M.empty (map snd (Crate.specSources spec))))
+            Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object rows metadata compiler M.empty (map snd (Crate.specSources spec))))
 
 data QueryStorage = MemoryQueries | FileQueries String | DefaultFileQueries String
 
@@ -415,7 +424,7 @@ compilePreparedSourceRoot storage spec interfaces names prepared = do
             compiler
             False
             spec
-            interfaces
+            (Artifact.contractRows interfaces)
             prepared
             ( \object _ session _ _ -> do
                 published <- QueryGraph.publish session
@@ -552,9 +561,10 @@ memberFileLookup identity sources (Crate.CompilationModules _ units _) =
     sources
     (map (\(Crate.CompilationModule modName renamed _ _ _) -> (modName, renamed)) units)
 
-checkCrateGroups makeObject begin compiler verify spec interfaces prepared complete = do
+checkCrateGroups makeObject begin compiler verify spec rows prepared complete = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
-  let imported =
+  let interfaces = Artifact.contractInterfaces rows
+      imported =
         map
           ( \(_, iface) ->
               Separate.UnitInterface
@@ -578,7 +588,7 @@ checkCrateGroups makeObject begin compiler verify spec interfaces prepared compl
     Right state -> case CrateGraph.checkedResult state of
       (fragments, report, contracts, session) ->
         let linked = pruneCheckedProjections prepared (simplifyCheckedProjections fragments)
-         in case graphInterface spec interfaces prepared linked contracts of
+         in case graphInterface spec rows prepared linked contracts of
               Left message -> ioReturn (Left message)
               Right iface -> do
                 started <- QueryGraph.clock (CrateGraph.statistics state)
@@ -698,23 +708,23 @@ pruneCheckedProjections
           else fragments
       _ -> fragments
 
-graphInterface spec interfaces prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances ownEntry reachByModule _) fragments contracts = do
+graphInterface spec rows prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances ownEntry reachByModule _) fragments contracts = do
   let modules = map Crate.compilationName resolved
       dependencies =
         map
-          ( \path -> case find (\p -> eqString (fst p) path) interfaces of
+          ( \path -> case find (\p -> eqString (fst p) path) rows of
               Nothing -> panic "missing direct crate metadata"
-              Just (_, iface) -> (Artifact.crateId iface, path, Artifact.semanticFingerprint iface)
+              Just (_, (iface, digest)) -> (Artifact.crateId iface, path, digest)
           )
           (specDependencies spec)
       external =
         Set.fromList
           compareString
           ( concatMap
-              ( \(_, iface) ->
+              ( \(_, (iface, _)) ->
                   map D.datatypeName (Artifact.crateLoweredData iface)
               )
-              interfaces
+              rows
           )
       layouts = filter (\d -> not (Set.member compareString (D.datatypeName d) external)) (fileLayouts prepared)
       reach =
@@ -829,7 +839,7 @@ compileSpecFileRetainedFor makeObject planInputs verifyAll install file prefix =
   let retained = case planInputs of
         Nothing -> M.empty
         Just (PlanInputs _ previous _) -> previous
-      load = Artifact.loadGraphWithPrelude (Just prelude) retained
+      load = Artifact.loadGraphWithPreludeContracts (Just prelude) retained
   loaded <- Crate.loadSpecFile (load [] []) file
   case loaded of
     Left message -> ioReturn (Left message)
@@ -838,7 +848,8 @@ compileSpecFileRetainedFor makeObject planInputs verifyAll install file prefix =
         compileSourcesRetainedUsingPlan
           makeObject
           planInputs
-          (Crate.withPreludeMetadata (compose Right fst) (load [] interfaces))
+          id
+          (Crate.withPreludeMetadataUsing fst (compose Right fst) (load [] interfaces))
           verifyAll
           install
           True

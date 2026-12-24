@@ -289,14 +289,20 @@ parseModuleWithProfileInPackage sourcePackage syntax = parseSourceModule sourceP
 parseModuleSelectedInPackage = parseModuleWithProfileInPackage
 
 parseSourceModule sourcePackage requested file source =
+  let check syntax _ = case requested of
+        Nothing -> Right ()
+        Just expected -> checkSelectedProfile expected syntax file
+   in parseModuleChecking sourcePackage check file source
+
+-- Package assertions observe the selected syntax before layout. Keep the
+-- prologue and checked source together so every caller still runs selection.
+parseModuleChecking :: String -> (SourceSyntax -> Cursor -> Either String ()) -> String -> String -> Either String SourceModule
+parseModuleChecking sourcePackage check file source =
   do
-    -- Layout scans the selected source and checks late directives here.
-    (syntax, extensions, _) <- selectSourcePrologueDetails file source
+    (syntax, extensions, end) <- selectSourcePrologueDetails file source
     let allowTupleSections =
           not (isSharedSyntax syntax) || elem eqString "TupleSections" extensions
-    case requested of
-      Nothing -> Right ()
-      Just expected -> checkSelectedProfile expected syntax file
+    check syntax end
     tokens <- layoutTokensWithProfile syntax True file source
     result <-
       runParserWithProfileAndTupleSectionsInPackage
@@ -1314,8 +1320,24 @@ freeTypeNames bound ty =
     _ -> []
 
 operand :: Parser SExpr
+-- The first four alternatives commit on their opening token. Keep
+-- the ordered alternatives for non-consuming failures and their diagnostics.
 operand =
-  pChoices [letExpr, lambda, caseExpr, ifExpr, application]
+  let alternatives = pChoices [letExpr, lambda, caseExpr, ifExpr, application]
+   in Parser
+        ( \state -> case state of
+            ParseState _ [] _ _ _ _ _ _ -> pRun alternatives state
+            ParseState _ (token : _) _ _ _ _ _ _ ->
+              let branch = case tokenText token of
+                    "let" -> letExpr
+                    "\\" -> lambda
+                    "case" -> caseExpr
+                    "if" -> ifExpr
+                    _ -> application
+               in case pRun branch state of
+                    PFailure _ _ False -> pRun alternatives state
+                    result -> result
+        )
 
 application :: Parser SExpr
 application =
@@ -1325,21 +1347,26 @@ application =
         PSuccess first next used -> applicationArguments first next used
     )
 
--- A closing delimiter ends the argument list. For other tokens, preserve
--- the consumed flag and error state of the atom parser.
+-- These delimiters and reserved words cannot start an atom or an
+-- infix reference in any of the three grammar profiles.
 closesExpression text =
   eqString text ")"
     || eqString text ","
     || eqString text ";"
     || eqString text "]"
     || eqString text "}"
+    || eqString text "then"
+    || eqString text "else"
+    || eqString text "of"
+    || eqString text "in"
+    || eqString text "where"
 
 applicationArguments :: SExpr -> ParseState -> Bool -> PResult SExpr
 applicationArguments function state used = case state of
   ParseState _ [] _ _ _ _ _ _ -> PSuccess function state used
   ParseState _ (token : _) _ _ _ _ _ _ ->
     let text = tokenText token
-     in if closesExpression text
+     in if closesExpression text || (stringLength text > 0 && isOperator (stringCodeAt text 0))
           then PSuccess function state used
           else case pRun atom state of
             PFailure message end True -> PFailure message end True
@@ -1733,12 +1760,12 @@ atom :: Parser SExpr
 atom = surfaceAtom
 
 sharedAtom :: Parser SExpr
--- An ordinary lower-case identifier can only succeed as a reference.
--- Keep the full alternative ordering for reserved words and failed parses.
+-- Keep the full alternative ordering on ambiguity or failed speculation.
+-- Ordinary identifiers and literals can only succeed as one kind of atom.
 sharedAtom =
   Parser
     ( \state -> case state of
-        ParseState file (Token text sl sc el ec : _) _ syntax _ sourceModule sourcePackage _ ->
+        ParseState file (Token text sl sc el ec : rest) _ syntax _ sourceModule sourcePackage _ ->
           let first = stringCodeAt text 0
            in if stringLength text > 0 && first >= 97 && first <= 122
                 then case pRun lowerIdentifier state of
@@ -1759,11 +1786,57 @@ sharedAtom =
                     then case pRun (pChoice (pMap SDoubleLit doubleLiteral) (pMap SIntLit naturalLiteral)) state of
                       success@(PSuccess _ _ _) -> success
                       _ -> pRun sharedAtomChoices state
-                    else pRun sharedAtomChoices state
+                    else
+                      if stringLength text > 0 && first == 34
+                        then pRun stringAtom state
+                        else case directUpperAtom syntax text rest of
+                          Nothing -> pRun sharedAtomChoices state
+                          Just branch -> case pRun branch state of
+                            success@(PSuccess _ _ _) -> success
+                            _ -> pRun sharedAtomChoices state
         _ -> pRun sharedAtomChoices state
     )
 
+-- An unqualified constructor cannot be a prefix operator. A single
+-- qualifier before a lower-case identifier selects the located reference
+-- parser, which still checks adjacency and the active profile. A dot
+-- prefix such as ".+" or a longer path needs the full grammar.
+directUpperAtom :: SourceSyntax -> String -> [Token] -> Maybe (Parser SExpr)
+directUpperAtom syntax text rest =
+  let first = stringCodeAt text 0
+      constructor = Just (pMap (\name -> SConstructor (sharedSourceName name)) upperIdentifier)
+      reserved = eqString text "True" || eqString text "False"
+   in if stringLength text == 0 || first < 65 || first > 90 || reserved || not (sharedIdentifier text)
+        then Nothing
+        else case rest of
+          [] -> constructor
+          Token next _ _ _ _ : more ->
+            -- Only inspect the leaf after a whole dot in shared source.
+            -- A split operator never needs the following token.
+            if not (textStartsAt next 0 ".")
+              then constructor
+              else
+                if isSharedSyntax syntax && eqString next "."
+                  then case more of
+                    Token leaf _ _ _ _ : _ ->
+                      let c = stringCodeAt leaf 0
+                       in if stringLength leaf > 0 && c >= 97 && c <= 122
+                            then Just locatedLowerReference
+                            else Nothing
+                    [] -> Nothing
+                  else Nothing
+
 parenthesizedAtom = mlfParenthesizedAtom
+
+stringAtom :: Parser SExpr
+stringAtom =
+  pMap
+    ( \text ->
+        SApp
+          (SVar "$MLF.Primitive.fromString")
+          (Surface.sourceStringExpression text)
+    )
+    sourceStringLiteral
 
 sharedAtomChoices =
   pChoices
@@ -1773,13 +1846,7 @@ sharedAtomChoices =
       pMap (\b -> SConstructor (sharedSourceName (if b then "True" else "False"))) booleanLiteral,
       pMap SDoubleLit doubleLiteral,
       pMap SIntLit naturalLiteral,
-      pMap
-        ( \text ->
-            SApp
-              (SVar "$MLF.Primitive.fromString")
-              (Surface.sourceStringExpression text)
-        )
-        sourceStringLiteral,
+      stringAtom,
       locatedLowerReference,
       pThen (pNot (pTry operatorReference)) (pMap (\name -> SConstructor (sharedSourceName name)) upperReference)
     ]
@@ -3441,7 +3508,15 @@ mlfFlatInfixExpr =
 mlfFlatInfixTailWithSection :: SExpr -> [(SInfixItem, SExpr)] -> Parser (Either SExpr SExpr)
 mlfFlatInfixTailWithSection first acc =
   do
-    next <- pOptional (pTry mlfInfixItem)
+    next <-
+      Parser
+        ( \state -> case state of
+            ParseState _ (token : _) _ _ _ _ _ _ ->
+              if closesExpression (tokenText token)
+                then PSuccess Nothing state False
+                else pRun (pOptional (pTry mlfInfixItem)) state
+            _ -> pRun (pOptional (pTry mlfInfixItem)) state
+        )
     case next of
       Nothing -> pPure (Right (buildInfixChain first (reverse acc)))
       Just item ->
@@ -3557,9 +3632,11 @@ mlfParenthesizedExpr = do
 mlfParenthesizedAtom =
   Parser
     ( \state -> case state of
-        ParseState _ (token : _) _ _ _ _ _ _ ->
-          let text = tokenText token; first = stringCodeAt text 0
-           in if stringLength text > 0 && ((first >= 97 && first <= 122) || (first >= 48 && first <= 57) || first == 40)
+        ParseState _ (token : rest) _ syntax _ _ _ _ ->
+          let text = tokenText token
+              first = stringCodeAt text 0
+              simple = (first >= 97 && first <= 122) || (first >= 48 && first <= 57) || first == 40 || first == 34
+           in if stringLength text > 0 && (simple || isJust (directUpperAtom syntax text rest))
                 then pRun mlfParenthesizedExpr state
                 else pRun mlfParenthesizedAtomChoices state
         _ -> pRun mlfParenthesizedAtomChoices state

@@ -1403,6 +1403,7 @@ firstOrderCore ::
   Either String Graph
 firstOrderCore mismatch formatKind kinds graph (left, right) =
   let a = resolve graph left
+      old = nodeAtRepresentative graph a a
    in let b = resolve graph right
        in if (a == b)
             then Right graph
@@ -1420,23 +1421,22 @@ firstOrderCore mismatch formatKind kinds graph (left, right) =
                           )
                       else
                         bindE
-                          (tagEquationsWith (\_ _ -> mismatch graph a b) (tag (nodeAtRepresentative graph a a)) (tag (nodeAtRepresentative graph b b)))
+                          (tagEquationsWith (\_ _ -> mismatch graph a b) (tag old) (tag (nodeAtRepresentative graph b b)))
                           ( \answer ->
                               case answer of
                                 (newTag, equations) ->
                                   let winner = if (a < b) then a else b
                                    in let loser = if (a < b) then b else a
-                                       in let old = nodeAtRepresentative graph a a
-                                           in let next =
-                                                    mkGraph
-                                                      ( insertNodeMap
-                                                          winner
-                                                          (mkNode newTag (binder old) (flag old))
-                                                          (IM.delete loser (nodes graph))
-                                                      )
-                                                      (IM.insert loser winner (links graph))
-                                                      (nextId graph)
-                                               in foldE (firstOrderCore mismatch formatKind kinds) next equations
+                                       in let next =
+                                                mkGraph
+                                                  ( insertNodeMap
+                                                      winner
+                                                      (mkNode newTag (binder old) (flag old))
+                                                      (IM.delete loser (nodes graph))
+                                                  )
+                                                  (IM.insert loser winner (links graph))
+                                                  (nextId graph)
+                                           in foldE (firstOrderCore mismatch formatKind kinds) next equations
                           )
 
 canonicalize :: Graph -> Graph
@@ -1554,6 +1554,7 @@ firstOrderKindsCore ::
   Either String Graph
 firstOrderKindsCore mismatch formatKind lookupKind original graph (left, right) =
   let a = resolve graph left
+      old = nodeAtRepresentative graph a a
    in let b = resolve graph right
        in if (a == b)
             then Right graph
@@ -1572,23 +1573,22 @@ firstOrderKindsCore mismatch formatKind lookupKind original graph (left, right) 
                                 )
                             else
                               bindE
-                                (tagEquationsWith (\_ _ -> mismatch graph a b) (tag (nodeAtRepresentative graph a a)) (tag (nodeAtRepresentative graph b b)))
+                                (tagEquationsWith (\_ _ -> mismatch graph a b) (tag old) (tag (nodeAtRepresentative graph b b)))
                                 ( \answer ->
                                     case answer of
                                       (newTag, equations) ->
                                         let winner = if (a < b) then a else b
                                          in let loser = if (a < b) then b else a
-                                             in let old = nodeAtRepresentative graph a a
-                                                 in let next =
-                                                          mkGraph
-                                                            ( insertNodeMap
-                                                                winner
-                                                                (mkNode newTag (binder old) (flag old))
-                                                                (IM.delete loser (nodes graph))
-                                                            )
-                                                            (IM.insert loser winner (links graph))
-                                                            (nextId graph)
-                                                     in foldE (firstOrderKindsCore mismatch formatKind lookupKind original) next equations
+                                             in let next =
+                                                      mkGraph
+                                                        ( insertNodeMap
+                                                            winner
+                                                            (mkNode newTag (binder old) (flag old))
+                                                            (IM.delete loser (nodes graph))
+                                                        )
+                                                        (IM.insert loser winner (links graph))
+                                                        (nextId graph)
+                                                 in foldE (firstOrderKindsCore mismatch formatKind lookupKind original) next equations
                                 )
                       )
                 )

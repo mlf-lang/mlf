@@ -871,6 +871,21 @@ class ScheduleTests(unittest.TestCase):
                             module.main()
                     self.assertEqual(found[0].endpoint, expected)
 
+    def test_deep_application_proof_keeps_one_instantiation_and_left_nesting(self):
+        family = 'deep_application_proof'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for size in (1, 125, 126, 256):
+            source = generate.program(family, size)
+            operand = 'x'
+            for _ in range(size):
+                operand = f'addInt ({operand}) 1'
+            self.assertIn('apply2 :: forall a b c. (a -> b -> c) -> a -> b -> c;', source)
+            self.assertEqual(source.count('apply2 addInt'), 1)
+            self.assertIn(f'entry x = apply2 addInt x ({operand});', source)
+            for x, expected in ((-2**63, size), (-1, size-2), (0, size),
+                                (7, size+14), (2**63-1, size-2)):
+                self.assertEqual(generate.expected_output(family, size, x), f'{expected}\n')
+
     def test_inferred_poly_chain_is_unsigned_and_every_layer_is_reached_at_two_types(self):
         for size in [1, 3, 32, 512]:
             source = generate.program('inferred_poly_chain', size)
@@ -968,6 +983,29 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(generate.expected(family, n, x), value)
                 self.assertEqual(generate.expected('recursive_dictionary_alias', n, x), value)
 
+    def test_recursive_choice_chain_captures_parameters_until_the_final_sum(self):
+        family = 'recursive_choice_chain'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for size in (1, 3, 4, 32):
+            source = generate.program(family, size)
+            self.assertNotIn('choose ::', source)
+            self.assertIn('choose x left right = if ltInt x 0 then choose 0 left right', source)
+            previous = 'left'
+            for i in range(1, size+1):
+                branch = 'right' if i % 2 else 'left'
+                self.assertIn(f'choice{i} = if ltInt x {i} then {previous} else {branch}', source)
+                previous = f'choice{i}'
+            self.assertIn(f'in addInt choice{size} x;', source)
+            for x in (-2**63, -1, 0, 1, 2, 3, 4, 5, 2**63-1):
+                chosen = x + 1
+                for threshold in range(1, size+1):
+                    if x >= threshold:
+                        chosen = x - 1 if threshold % 2 else x + 1
+                result = (chosen + max(0, x)) % 2**64
+                if result >= 2**63:
+                    result -= 2**64
+                self.assertEqual(generate.expected_output(family, size, x), f'{result}\n')
+
     def test_closed_dictionary_result(self):
         family = 'closed_dictionary_result'
         for n in (0, 1, 2, 17, 32):
@@ -1029,6 +1067,22 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(case['inputs'], [-1, 0, 7])
                 self.assertEqual(case['expected_stdout'],
                                  [f'{sum(x + i for i in range(size))}\n' for x in case['inputs']])
+
+    def test_curried_callback_relay_pairs_the_argument_spines(self):
+        family = 'curried_callback_relay'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for size in (1, 4, 32):
+            source = generate.program(family, size)
+            parameters = ' '.join(f'y{i}' for i in range(size))
+            self.assertNotRegex(source, r'(relay|measure|entry) ::')
+            self.assertIn(f'relay f {parameters} = f {parameters};', source)
+            body, = re.findall(r'^measure .*? = (.*);$', source, re.M)
+            self.assertEqual(re.findall(r'y\d+', body), parameters.split())
+            args, = re.findall(r'^entry x = relay measure (.*);$', source, re.M)
+            self.assertEqual(args, ' '.join(f'(addInt x {i})' for i in range(size)))
+            for x in (-2**63, -1, 0, 7, 2**63-1):
+                self.assertEqual(generate.expected(family, size, x),
+                                 self.signed_int(sum(range(x, x+size))))
 
     def test_polymorphic_fanout_uses_one_inferred_group_and_both_argument_types(self):
         family = 'polymorphic_fanout'

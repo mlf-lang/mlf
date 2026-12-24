@@ -1831,6 +1831,16 @@ validateDependencies interfaces = validateDependencyContracts (M.map dependencyC
 -- compare the identity and the required digest on every incoming edge.
 dependencyContract iface = (iface, semanticFingerprint iface)
 
+-- Internal contract helpers take pairs from dependencyContract on an
+-- admitted, immutable interface. A digest read from a file or retained
+-- across an interface replacement is not evidence for the new interface.
+-- Paths describe the graph and diagnostics only.
+contractRows rows = map (\(path, iface) -> (path, dependencyContract iface)) rows
+
+contractInterfaces rows = map (\(path, contract) -> (path, fst contract)) rows
+
+contractMap contracts = M.fromList compareString (map (\c -> (crateId (fst c), c)) contracts)
+
 validateDependencyContracts interfaces iface =
   traverseEither
     ( \dependency ->
@@ -2624,30 +2634,46 @@ loadGraphRetaining = loadGraphWithPrelude Nothing
 
 loadGraphWithPrelude prelude retained = loadGraphReading Nothing (readInterfaceWithPrelude Nothing prelude retained)
 
+loadGraphWithPreludeContracts prelude retained =
+  loadGraphContractRows Nothing (readContract (readInterfaceWithPrelude Nothing prelude retained))
+
 data LoadedInterfaces
   = LoadedInterfaces
       (Set String)
       (Map String (CrateInterface, String))
       [(String, CrateInterface)]
 
-loadGraphReading profile reader =
-  loadGraphReadingContracts
-    profile
-    (\path -> do loaded <- reader path; ioReturn (mapEither dependencyContract loaded))
+-- Keep the plain interface rows in LoadedInterfaces. Traversal also needs
+-- the exact lazy contracts that supplied the interface index.
+data LoadedContracts
+  = LoadedContracts
+      (Set String)
+      (Map String (CrateInterface, String))
+      [(String, (CrateInterface, String))]
+
+readContract reader path = do
+  loaded <- reader path
+  ioReturn (mapEither dependencyContract loaded)
+
+loadGraphReading profile reader = loadGraphReadingContracts profile (readContract reader)
 
 -- A reader may retain the lazy dependencyContract of its admitted immutable
 -- interface across graph loads. Never retain a successful edge validation:
 -- every graph rechecks dependency versions, visibility, cycles and paths.
-loadGraphReadingContracts profile reader trail done paths =
+loadGraphReadingContracts profile reader trail done paths = do
+  result <- loadGraphContractRows profile reader trail (contractRows done) paths
+  ioReturn (mapEither contractInterfaces result)
+
+loadGraphContractRows profile reader trail done paths =
   Host.phaseIO
     profile
     "validate_ms"
     ( let initial =
-            LoadedInterfaces
+            LoadedContracts
               (Set.fromList compareString (map fst done))
-              (M.map dependencyContract (interfaceMap (map snd done)))
+              (contractMap (map snd done))
               []
-          visit active ancestors loaded@(LoadedInterfaces seen interfaces _) pending = case pending of
+          visit active ancestors loaded@(LoadedContracts seen interfaces _) pending = case pending of
             [] -> ioReturn (Right loaded)
             requested : rest -> do
               present <- fileExists requested
@@ -2678,21 +2704,21 @@ loadGraphReadingContracts profile reader trail done paths =
                                       (map dependencyPath (crateDependencies iface))
                                   case bindEither
                                     children
-                                    ( \(LoadedInterfaces completed dependencies rows) -> do
+                                    ( \(LoadedContracts completed dependencies rows) -> do
                                         validateDependencyContracts dependencies iface
                                         validateExportBoundaryWith (\name -> mapOptional fst (M.lookup compareString name dependencies)) iface
                                         Right
-                                          ( LoadedInterfaces
+                                          ( LoadedContracts
                                               (Set.insert compareString path completed)
                                               (M.insert compareString (crateId iface) contract dependencies)
-                                              ((path, iface) : rows)
+                                              ((path, contract) : rows)
                                           )
                                     ) of
                                     Left e -> ioReturn (Left e)
                                     Right next -> visit active ancestors next rest
        in do
             result <- visit (Set.fromList compareString trail) (reverse trail) initial paths
-            ioReturn (mapEither (\(LoadedInterfaces _ _ rows) -> append done (reverse rows)) result)
+            ioReturn (mapEither (\(LoadedContracts _ _ rows) -> append done (reverse rows)) result)
     )
 
 loadInterfaces = loadInterfacesProfiled Nothing
@@ -4693,9 +4719,13 @@ envelopeDependencyFingerprint table actual = case M.lookup compareString (crateI
 -- Native providers and open objects use ordinary interface contracts. If
 -- even one bounded envelope is present, keep its exact pairing checks and
 -- per-operation accounting for the entire mixed closure.
-validateLinkDependencies interfaces table ordered =
+validateLinkDependencies interfaces = validateLinkContracts (M.map dependencyContract interfaces) interfaces
+
+-- Both maps must describe the same set of immutable interfaces. Call
+-- validateLinkDependencies when starting from plain input metadata.
+validateLinkContracts contracts interfaces table ordered =
   if M.null table
-    then mapEither (\_ -> table) (traverseEither (validateDependencies interfaces) ordered)
+    then mapEither (\_ -> table) (traverseEither (validateDependencyContracts contracts) ordered)
     else foldEither (envelopeValidateDependencies interfaces) table ordered
 
 envelopeValidateDependencies interfaces table iface =
@@ -4977,8 +5007,14 @@ envelopePrepareKnownObjects = envelopePrepareObjectInputs []
 
 -- Machine-code providers contribute checked interface metadata, never a
 -- synthetic checked object. Every IR object keeps its own admission ledger.
-envelopePrepareObjectInputs external objects roots checkLegacyInterfaces = do
-  let interfaces = append external (map objectInterface objects)
+envelopePrepareObjectInputs external = envelopePrepareObjectContracts (map dependencyContract external)
+
+-- Reuse only the external dependencyContract pairs retained by the
+-- compilation session. For a fresh interface, use envelopePrepareObjectInputs.
+-- Every object supplies its own interface, including a checked fallback.
+envelopePrepareObjectContracts external objects roots checkLegacyInterfaces = do
+  let contracts = append external (map (compose dependencyContract objectInterface) objects)
+      interfaces = map fst contracts
       byName = interfaceMap interfaces
       objectMap = M.fromList compareString (map (\object -> (crateId (objectInterface object), object)) objects)
   uniqueNames "object identity" (map crateId interfaces)
@@ -4997,7 +5033,7 @@ envelopePrepareObjectInputs external objects roots checkLegacyInterfaces = do
           )
           ordered
       else Right []
-  dependencies <- validateLinkDependencies byName initial ordered
+  dependencies <- validateLinkContracts (contractMap contracts) byName initial ordered
   _ <- traverseEither (validateExportBoundary byName) ordered
   checked <- envelopeValidateLayouts dependencies ordered
   layouts <- envelopeLayoutMap checked ordered

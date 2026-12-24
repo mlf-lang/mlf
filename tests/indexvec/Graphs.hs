@@ -3589,7 +3589,55 @@ checkedOpenProofGeometryChecks = do
   check "a bounded geometry walk rejects a long tail" [] (geometry 256 rightSpine)
   check "the depth rejection leaves the next unchecked term lazy" []
     (geometry 1 (T.XApp ordinary (error "forced over-budget tail")))
+  let separated p = T.XThen (T.XInner p) T.XElim
+      nested p = foldr (\_ tail -> separated tail) p [1..6000 :: Int]
+  check "deep separated proof wrappers have no adjacent composition" False
+    (Source.nestedComposition (nested T.XElim))
+  check "deep separated proof wrappers retain the innermost composition" True
+    (Source.nestedComposition (nested proof))
+  check "the proof editor resumes a deep unchanged application" True
+    (case Source.editProofs rightSpine of T.Right T.Nothing -> True; _ -> False)
+  let edit n = if n == 2 then T.Left "first" else T.Right T.Nothing
+  check "direct edits stop at the first failure" "first"
+    (case Source.editItems edit [1,2,error "edited after failure" :: Int] of
+       T.Left message -> H.unpack message
+       _ -> "unexpected success")
+  check "resumed edits restore their prefix in input order" [1,2,3 :: Int]
+    (case Source.editItemsFrom edit [3] [2,1] True of
+       T.Right (T.Just values) -> values
+       _ -> [])
+  check "direct binding and alternative edits preserve unchanged children" True
+    (case (Source.editBinding (seed,int,rightSpine),
+           Source.editAlternative (T.XAlternative (T.XDefaultPattern T.Nothing) ordinary)) of
+       (T.Right T.Nothing,T.Right T.Nothing) -> True
+       _ -> False)
   env <- checked (Open.environment [])
+  -- Three equal argument blocks carry the first pair in the binary forest.
+  -- A changed case arm and an unchanged sibling must keep their order.
+  let first = T.XName 6 "first"
+      second = T.XName 7 "second"
+      bool = T.XCon "Bool" []
+      three = T.XForall x T.XBot (T.XForall y T.XBot (T.XForall outer T.XBot int))
+      before = T.XThen (arg int) (T.XThen (arg bool) (arg int))
+      after = T.XThen (T.XThen (arg int) (arg bool)) (arg int)
+      apply p = T.XTypeApp ordinary p
+      wrap i t = T.XLet (T.XName (20+i) "ignored") (T.XIntTerm i) t
+      many p = foldr wrap (apply p) [1..300]
+      choice p = T.XCase (T.XIntTerm 0) int
+        [T.XAlternative (T.XDefaultPattern T.Nothing) (many p)]
+      group p = T.XLetRec [(first,int,choice p),(second,int,T.XVarTerm first)] (T.XConstructor "()" [])
+      fragment p = checked (Open.check env [(seed,three)] (group p))
+  input <- fragment before
+  target <- fragment after
+  expectedDigest <- bytes target
+  reference <- checked (Source.canonicalOpenPlanned input)
+  actual <- checked (Source.canonicalCheckedOpen input)
+  forM_ [reference,actual] $ \result -> do
+    digest <- bytes result
+    check "deep recursive and case edits preserve the expected argument grouping"
+      (H.unpack expectedDigest) (H.unpack digest)
+    check "deep checked replacements preserve the checked fingerprint"
+      (H.unpack (Open.fingerprint target)) (H.unpack (Open.fingerprint result))
   forM_ [0,260] $ \count -> do
     fragment <- checked (Open.check env [(seed,scheme)] (term count))
     check "mixed-height proof crosses only the local traversal depth boundary" (if count == 0 then [True] else [])
