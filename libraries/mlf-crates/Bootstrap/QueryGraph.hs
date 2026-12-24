@@ -83,41 +83,60 @@ hashValueUsing limits value = do
 beginMemory :: String -> IO (Either String Session)
 beginMemory configuration = ioReturn (Right (Session MemoryStore configuration "" M.empty M.empty M.empty))
 
+makeDirectories path = Host.mkdirNative [path ++ "/results", path ++ "/generations", path ++ "/staging"]
+
+-- Preflight an existing graph in full. Even an empty graph can be
+-- read-only, or contain a broken link where a payload directory belongs.
+prepareDirectories path = do
+  existing <- directoryExists path
+  if existing
+    then makeDirectories path
+    else do
+      windows <- Host.isWindows
+      failpoint <- getEnv "MLF_QUERY_FAILPOINT"
+      if windows || not (eqString failpoint "")
+        then makeDirectories path
+        else Host.mkdirNative [path ++ "/generations"]
+
 begin :: String -> String -> IO (Either String Session)
 begin path configuration = do
-  made <- Host.mkdirNative [path ++ "/results", path ++ "/generations", path ++ "/staging"]
+  made <- prepareDirectories path
   if not made
     then ioReturn (Left "cannot create query graph directory")
-    else do
-      let empty = Session (DirectoryStore path) configuration "" M.empty M.empty M.empty
-      pointer <- readValue (path ++ "/CURRENT") Nothing
-      case pointer of
-        Right graph -> case W.graphRoots graph of
-          [root] -> case A.fromGraphText graph root of
-            Right digest ->
-              if validHash digest
-                then do
-                  saved <- readValue (path ++ "/generations/" ++ digest ++ ".mlfqg") (Just digest)
-                  ioReturn
-                    ( Right
-                        ( case saved of
-                            Right graph -> case admitIndex configuration graph of
-                              Right (nodes, canonical) ->
-                                Session
-                                  (DirectoryStore path)
-                                  configuration
-                                  (if canonical then digest else "")
-                                  nodes
-                                  M.empty
-                                  M.empty
-                              Left _ -> empty
-                            Left _ -> empty
-                        )
+    else openPrepared path configuration
+
+-- Read CURRENT only after the caller has acquired the cache lock.
+openPrepared :: String -> String -> IO (Either String Session)
+openPrepared path configuration = do
+  let empty = Session (DirectoryStore path) configuration "" M.empty M.empty M.empty
+  pointer <- readValue (path ++ "/CURRENT") Nothing
+  case pointer of
+    Right graph -> case W.graphRoots graph of
+      [root] -> case A.fromGraphText graph root of
+        Right digest ->
+          if validHash digest
+            then do
+              saved <- readValue (path ++ "/generations/" ++ digest ++ ".mlfqg") (Just digest)
+              ioReturn
+                ( Right
+                    ( case saved of
+                        Right graph -> case admitIndex configuration graph of
+                          Right (nodes, canonical) ->
+                            Session
+                              (DirectoryStore path)
+                              configuration
+                              (if canonical then digest else "")
+                              nodes
+                              M.empty
+                              M.empty
+                          Left _ -> empty
+                        Left _ -> empty
                     )
-                else ioReturn (Right empty)
-            Left _ -> ioReturn (Right empty)
-          _ -> ioReturn (Right empty)
+                )
+            else ioReturn (Right empty)
         Left _ -> ioReturn (Right empty)
+      _ -> ioReturn (Right empty)
+    Left _ -> ioReturn (Right empty)
 
 readValue path expected = do
   raw <- Storage.readRaw path
@@ -752,6 +771,50 @@ publish (Session (DirectoryStore path) config previous old nodes pending) = do
 -- Every result still enters results/ by same-filesystem rename. A partial
 -- batch is unreachable until CURRENT switches; existing good results stay put.
 publishValues failpoint directory values = do
+  ready <- directoryExists (directory ++ "/results")
+  if ready
+    then publishBatches failpoint directory values
+    else do
+      staged <- directoryExists (directory ++ "/staging")
+      windows <- Host.isWindows
+      if staged || windows || null values || not (eqString failpoint "")
+        then publishBatches failpoint directory values
+        else publishInitial directory values
+
+publishInitial directory values = do
+  made <- Host.mkdirNative [directory ++ "/staging"]
+  if not made
+    then ioReturn (Left "cannot create query graph directory")
+    else do
+      saved <- stageInitial directory values
+      case saved of
+        Left e -> ioReturn (Left e)
+        Right _ -> do
+          err <- Host.renameNative (directory ++ "/staging") (directory ++ "/results")
+          if eqString err ""
+            then do
+              restored <- Host.mkdirNative [directory ++ "/staging"]
+              if restored then ioReturn (Right ()) else ioReturn (Left "cannot create query graph directory")
+            else publishBatches "" directory values
+
+-- Under the store lock we created staging/ for this publication alone.
+-- No older payload can be part of the directory rename. A later retry
+-- sees the surviving staging/ and goes through the per-file checks.
+stageInitial directory values = case values of
+  [] -> ioReturn (Right ())
+  (digest, bytes) : rest -> do
+    saved <- Storage.writeRaw (stagingPath directory digest) bytes
+    case saved of
+      Left e -> ioReturn (Left e)
+      Right _ -> stageInitial directory rest
+
+publishBatches failpoint directory values = do
+  made <- makeDirectories directory
+  if made
+    then moveStagedValues failpoint directory values
+    else ioReturn (Left "cannot create query graph directory")
+
+moveStagedValues failpoint directory values = do
   staged <- stageValues directory values []
   case staged of
     Left e -> ioReturn (Left e)

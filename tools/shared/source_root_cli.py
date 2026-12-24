@@ -1,6 +1,7 @@
 """Exercise the public compiler against independent types, effects and cache expectations."""
 import hashlib
 import json
+import os
 import re
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -96,6 +97,25 @@ def check_headerless_groups(runner, compiler):
     argv = [compiler, '--no-prelude', '--run', entry]
     runner.run('headerless-cold', argv, overrides=env, expected=b'42\n')
     before = headerless_inference(cache)
+    # Interrupt the first generation after writing its staging files. A retry
+    # must never expose an unrelated file left by an abandoned attempt.
+    abandoned = work / 'abandoned-cache'
+    retry = {'MLF_SOURCE_CACHE_DIR': str(abandoned)}
+    failure = runner.run('initial-interrupted', argv, status=1, expected=b'',
+                         overrides={**retry, 'MLF_QUERY_FAILPOINT': 'after-result-staging'})
+    require(b'interrupted after result staging' in failure.stderr and not published_queries(abandoned),
+            'interrupted initial publication changed CURRENT')
+    graph, = abandoned.rglob('query-graph-v3')
+    staged = graph / 'staging'
+    require(any(staged.glob('*.mlfqr')), 'no results were staged')
+    (graph / 'results').rmdir()
+    marker = staged / 'unrelated'
+    marker.write_bytes(b'keep')
+    runner.run('initial-retry', argv, overrides=retry, expected=b'42\n')
+    require(marker.read_bytes() == b'keep' and not (graph / 'results' / marker.name).exists(),
+            'an old staging directory was published as a unit')
+    require(headerless_inference(abandoned) == before, 'retry changed the published payloads')
+
     # The publication failpoint fires only when a new generation must be written.
     runner.run('headerless-warm', argv, overrides={**env, 'MLF_QUERY_FAILPOINT': 'before-index'},
                expected=b'42\n')
@@ -243,6 +263,23 @@ def check_source_root(runner, compiler):
         require_source(runner, name, 'Even', 'Odd')
     default_build = work / '.mlf-build'
     require(not default_build.exists(), 'expression or stdin created a default cache')
+    if os.name == 'posix':
+        # An old graph may have a valid generations/ but no usable place for
+        # results. A broken symlink is neither a regular file nor a directory.
+        implicit = {'MLF_SOURCE_CACHE_DIR': ''}
+        runner.run('default-first', [*argv, '--run', entry], overrides=implicit, expected=b'42\n')
+        graph, = default_build.rglob('query-graph-v3')
+        graph.rename(work / 'saved-graph')
+        (graph / 'generations').mkdir(parents=True)
+        blocked = graph / 'staging'
+        blocked.symlink_to('missing-directory')
+        try:
+            runner.run('default-broken-staging', [*argv, '--run', entry],
+                       overrides=implicit, expected=b'42\n')
+            require(not published_queries(default_build), 'published to an unavailable default cache')
+        finally:
+            blocked.unlink()
+        default_build.rename(work / 'blocked-default-cache')
     # An inaccessible implicit cache must still allow checking a read-only project.
     # A regular file in the way gives the same failure even for privileged CI users.
     default_build.write_text('not a directory\n')

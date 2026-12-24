@@ -410,10 +410,16 @@ artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓�
 - `Bootstrap.CrateSession` 中未导出的旧组执行/发布重复实现（原 `runSourceGroups*` / `compileParsedSourceGroups` / `compileLoweredGroup*`）已移除；其私有求解器辅助入口（`finishCompilation`、`openPreparedSession`、`solvePrepared`、`solveGenerated` 等）仅保留供 `patricia` graph/validation CI 门禁通过 `private_module_view` 检验。
 
 `MLF_QUERY_PROFILE=1` 另写 `.query-profile`，不改变 query 身份或正式产物。
-发布时先将缺失或损坏结果写入同一缓存目录下的 `staging/`，再按最多 64 个路径、
-约 32 KiB 的 UTF-8 参数预算分批 rename 到 `results/`。每批只启动一次 `mv`；
-Windows 文件助手只接受单个源文件和完整目标文件名，因此该平台逐文件移动；暂存和最后切代的边界相同。
-全部结果就绪后才写图索引并切换 `CURRENT`。正常旧结果不重写，批次中断只产生尚不可达的新结果。
+发布在缓存锁内完成。首次打开新的 POSIX 查询图时只创建 `generations/`。
+到发布结果时，若 `results/` 和 `staging/` 仍都不存在且没有设置故障注入，编译器
+把本轮所有结果写入新建的 `staging/`，再将整个目录改名为 `results/`，随后重建空的
+`staging/`。每个文件仍按内容摘要命名，编码与逐文件发布相同。
+
+已有查询图、Windows、故障注入以及整目录改名失败时，编译器检查已有结果，
+把缺失或损坏的项写入 `staging/`，按每批最多 64 个文件、约 32 KiB 的路径预算
+调用宿主接口逐项改名。上一次中断留下的暂存目录不会整批发布。
+所有结果就绪后才写图索引并切换 `CURRENT`。正常旧结果不重写，
+批次中断只产生尚不可达的新结果。
 
 测试故障注入 `MLF_QUERY_FAILPOINT=before-results|after-result-staging|after-result-batch|before-index|before-current`
 在对应边界返回失败，不切换当前指针；验收包含跨批次发布到一半时旧代仍可完整读取。
