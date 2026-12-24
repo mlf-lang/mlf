@@ -255,6 +255,7 @@ unary tmp dst ty op x =
                     Native
                     ( case op of
                         LClz -> if w < 32 then [ACLZ pre a, ASubI d pre (32 - w)] else [ACLZ d a]
+                        LByteSwap -> [AREV d a]
                         LCtz ->
                           if w < 32
                             then [AOrrI pre a (shiftLInt 1 w), ARBIT (VW (tmp - 2)) pre, ACLZ d (VW (tmp - 2))]

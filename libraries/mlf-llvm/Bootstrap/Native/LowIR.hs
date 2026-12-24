@@ -62,6 +62,7 @@ data LowUnary
   | LSExt LowType
   | LTrunc LowType
   | LBitcast LowType
+  | LByteSwap -- Reverse the bytes of an LI32 or LI64 word.
 
 -- Operations are ordered within a block. Loads and stores have byte
 -- offsets, possibly unaligned. Store operands are value then address.

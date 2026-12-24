@@ -252,6 +252,7 @@ encode instruction delta = case instruction of
   ASBFX d a start bits -> extract True d a start bits
   ACLZ d a -> two 0x5ac01000 d a
   ARBIT d a -> two 0x5ac00000 d a
+  AREV d a -> two (if width d == 64 then 0x5ac00c00 else 0x5ac00800) d a
   ALoad bits r addr off -> memory True bits r addr off
   AStore bits r addr off -> memory False bits r addr off
   ALdp a b addr off -> pair 0xa9400000 True False a b addr off

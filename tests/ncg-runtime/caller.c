@@ -304,6 +304,20 @@ static void compare_bytes(void) {
     V *ta32 = mlf_string(trap32_a, 32), *tb32 = mlf_string(trap32_b, 32);
     assert(!mlf_truth(eq_string(ta32, tb32)) && cmp_string(ta32, tb32) == small(-1));
 
+    /* Later bytes must not outweigh the first mismatch in a packed word.
+     * Shared zero bytes precede an unsigned 0x7f/0x80 boundary. */
+    for (size_t len = 4; len <= 20; len += 4) {
+        for (size_t pos = 0; pos < len; ++pos) {
+            char earlier[20] = {0}, later[20] = {0};
+            earlier[pos] = 0x7f;
+            later[pos] = (char)0x80;
+            memset(earlier + pos + 1, 0xff, len - pos - 1);
+            V *u = mlf_string(earlier, len), *v = mlf_string(later, len);
+            assert(cmp_string(u, v) == small(-1));
+            assert(cmp_string(v, u) == small(1));
+        }
+    }
+
     /* Lengths spanning 0..65 including every 16B/8B/4B/1B boundary, every
      * differing byte position, embedded NUL, and unsigned 0x00/0x7f/0x80/0xff
      * across all byte lanes, cross-checked against C mlf_prim2 oracle. */

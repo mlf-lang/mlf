@@ -370,6 +370,7 @@ conversion s t op x =
         LSExt src -> extends src
         LTrunc src -> as src (integer src && integer t && width src > width t)
         LBitcast src -> as src (width src == width t)
+        LByteSwap -> as t (sameType t LI32 || sameType t LI64)
         _ -> as t (integer t)
 
 floating :: LowBin -> Bool

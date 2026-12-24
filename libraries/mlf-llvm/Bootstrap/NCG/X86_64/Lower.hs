@@ -391,6 +391,13 @@ lowerUnary env@(Env cc _ _ _) op d a =
                       [XMovImm32 (E 11) w, XBsf t0 xa, XCmov CE t0 t1],
                       storeGP env d t0
                     ]
+        MByteSwap -> case reloadGP env 0 a of
+          Reload xa ca ->
+            let target = case place env d of
+                  Register pd -> view d pd
+                  Stack _ -> scratchGP d 0
+                copy = if regKey target == regKey xa then [] else [XMov target xa]
+             in L.concat [ca, copy, [XBswap target], storeGP env d target]
         MPopCount -> case reloadGP env 0 a of
           Reload xa ca ->
             let t0 = scratchGP d 0

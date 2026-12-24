@@ -109,6 +109,7 @@ instruction i = case i of
   ASBFX a b c d -> seq (reg a) (seq (reg b) (seq c (seq d ())))
   ACLZ a b -> seq (reg a) (seq (reg b) ())
   ARBIT a b -> seq (reg a) (seq (reg b) ())
+  AREV a b -> seq (reg a) (seq (reg b) ())
   ALoad a b c d -> seq a (seq (reg b) (seq (reg c) (seq d ())))
   AStore a b c d -> seq a (seq (reg b) (seq (reg c) (seq d ())))
   ALdp a b c d -> seq (reg a) (seq (reg b) (seq (reg c) (seq d ())))
