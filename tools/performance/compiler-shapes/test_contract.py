@@ -152,6 +152,29 @@ class BindingShapeTests(unittest.TestCase):
                 self.assertEqual(generate.expected(family, n, x),
                                  max(x, 0) + 1 + one_pass * (2 if x < 0 else 1))
 
+    def test_ascending_constructor_index(self):
+        family = 'ascending_constructor_index'
+        for n in (0, 1, 8, 9, 10, 32, 99, 100, 128):
+            program = generate.program(family, n)
+            keys = re.findall(r'(Slot[0-9]+) Int', program)
+            self.assertEqual(keys, sorted(set(keys)))
+            self.assertEqual([int(name[4:]) for name in keys], list(range(n + 1)))
+            self.assertEqual(re.findall(r'readSlot \((Slot[0-9]+) x\)', program), keys)
+            for x in (-2**63, -1, 0, 7, 2**63 - 1):
+                value = sum(x + i for i in range(n + 1))
+                self.assertEqual(generate.expected(family, n, x),
+                                 (value + 2**63) % 2**64 - 2**63)
+
+    def test_independent_fragment_roots(self):
+        family = 'independent_fragment_roots'
+        for n in (0, 1, 8, 32, 128):
+            source = generate.program(family, n)
+            self.assertEqual(source.count(' x = mulInt (addInt x '), n)
+            for x in (-17, 0, 6, 2**63 - 1):
+                value = x + sum(i * (x + i) for i in range(1, n + 1))
+                self.assertEqual(generate.expected(family, n, x),
+                                 (value + 2**63) % 2**64 - 2**63)
+
     def test_shared_list_spines(self):
         family = 'shared_list_spines'
         for n in (0, 1, 8, 32, 128):

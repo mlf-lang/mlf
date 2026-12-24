@@ -144,11 +144,14 @@ def main():
             artifact(target)
         runner.run('compile-host', [ghc, '-c', *flags, '-i', '-i' + str(build / 'objects'),
                    HOST, '-o', output / 'Main.o', '-ohi', output / 'Main.hi'])
-        runner.run('link-host', [ghc, *flags, '-rtsopts=ignoreAll', output / 'Main.o',
+        # A retained million-row suffix exceeds this heap. Keep environment
+        # and command-line RTS options disabled just as for the other links.
+        runner.run('link-host', [ghc, *flags, '-rtsopts=ignoreAll', '-with-rtsopts=-M32m',
+                   output / 'Main.o',
                    *sorted(objects), '-o', output / 'host-controls'])
         artifact(output / 'host-controls')
         runner.run('run-host', [output / 'host-controls'], timeout=120,
-                   expected=b'PASS ordered maps: 19611 cases and 11 demand checks\n')
+                   expected=b'PASS ordered maps: 19611 cases and 22 demand checks\n')
         union_message = (b'PASS union: 16745 map pairs; independent content, representatives, '
                          b'combine order and balance; 9 demand controls\n')
         runner.run('compile-union-host', [ghc, '-c', *flags, '-i', '-i' + str(build / 'objects'),
@@ -193,7 +196,11 @@ def main():
                            expected=expected(mode, size), timeout=30)
         runner.run('native-lazy', [output / 'native-controls', 'lazy'], expected=b'17,23,1\n', timeout=30)
         runner.run('native-lazy-runs', [output / 'native-controls', 'lazy-runs'], expected=b'17,23\n', timeout=30)
-        for mode, diagnostic in [('key', b'Runtime: first-key\n'), ('compare', b'Runtime: comparison\n')]:
+        runner.run('native-lazy-prefix', [output / 'native-controls', 'lazy-prefix'],
+                   expected=b'4096,29,35\n', timeout=30)
+        for mode, diagnostic in [('key', b'Runtime: first-key\n'), ('compare', b'Runtime: comparison\n'),
+                                 ('late-compare', b'Runtime: late-comparison\n'),
+                                 ('pair-key', b'Runtime: pair-key\n')]:
             result = runner.run('native-' + mode, [output / 'native-controls', mode],
                                 status=1, expected=b'', timeout=30)
             if result.stderr != diagnostic:
@@ -222,11 +229,11 @@ def main():
             if sha(path) != digest:
                 raise ValueError('input or artifact changed: ' + path)
         authenticate_build(build_receipt, build / 'bin')
-        record.update(complete=True, host_cases=19611, host_demand_checks=11, native_cases=100,
+        record.update(complete=True, host_cases=19611, host_demand_checks=22, native_cases=103,
                       union_host_pairs_per_optimization=16745, union_host_demand_checks=9,
                       union_host_optimizations=sorted([producer_optimization, alternate_optimization]),
                       union_native_cases=75)
-        print('PASS ordered maps: 19611 host cases, 11 host demand checks, 100 native cases; '
+        print('PASS ordered maps: 19611 host cases, 22 host demand checks, 103 native cases; '
               'union 16745 host pairs at O0/O2, 9 demand checks and 75 native cases')
     except BaseException as error:
         record['error'] = {'type': type(error).__name__, 'message': str(error)}

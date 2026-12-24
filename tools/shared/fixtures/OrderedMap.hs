@@ -39,10 +39,25 @@ module Main where {
     overwritten = M.fromList compareInt [(0, panic "old"),(2, 0),(1, 0),(0, 17)];
     ignored = M.fromList compareInt [(3, panic "ignored"),(2, 23),(1, 0)]
   } in showInt (M.get compareInt 0 overwritten) ++ "," ++ showInt (M.get compareInt 2 ignored);
+  lazyPrefix = let {
+    ascending = M.fromList compareInt (map (\k -> (k, panic "value")) (range 1 4096));
+    replaced = M.fromList compareInt [(1, 7),(2, 8),(3, panic "old"),(3, 29),(4, 10)];
+    partial = M.fromList taggedOrder (map (\i -> ((i, panic "key payload"),
+      if i == 3 then 35 else panic "unselected subtree")) (range 1 9))
+  } in showInt (M.size ascending) ++ "," ++ showInt (M.get compareInt 3 replaced)
+    ++ "," ++ showInt (M.get taggedOrder (3, 0) partial);
   main = do {
     mode <- getArg 0;
     if eqString mode "lazy" then putStrLn lazyValues
     else if eqString mode "lazy-runs" then putStrLn lazyRuns
+    else if eqString mode "lazy-prefix" then putStrLn lazyPrefix
+    else if eqString mode "late-compare" then seq
+      (M.fromList (\a b -> if b == 2 then panic "late-comparison" else compareInt a b)
+        [(1, 0),(2, 0),(panic "later-key", 0)])
+      (putStrLn "unreachable")
+    else if eqString mode "pair-key" then seq
+      (M.fromList (\a b -> 1) ((1, 0) : (panic "pair-key", 0) : panic "later-tail"))
+      (putStrLn "unreachable")
     else if eqString mode "key" then seq
       (M.fromList compareInt ((panic "first-key", 0) : panic "list-tail"))
       (putStrLn "unreachable")
