@@ -28,6 +28,7 @@ import qualified Package.Build as B
 import qualified Package.Json as J
 import qualified Package.Manifest as M
 import qualified Package.OS as O
+import qualified Package.RuntimeLibs as RuntimeLibs
 import qualified Package.Scheduler as Scheduler
 
 options acc args = case args of
@@ -736,17 +737,24 @@ reportClaim plan destination path =
     ]
 
 -- Invalidate an earlier receipt on a failed retry even when validating the
--- new graph fails. Never replace a user file based on a CLI argument alone.
+-- new graph fails. Before loading the plan, a report path can still name
+-- a binary input. Decode a byte snapshot so invalid UTF-8 is an ordinary
+-- non-receipt, not a fatal native readFile error.
 invalidatePrior path claim = do
-  previous <- B.readProofJson path
-  case previous of
-    Just row@(J.Object _) ->
-      if J.equal (J.get "report_kind" row) (J.get "report_kind" claim)
-        && J.equal (J.get "report" row) (J.get "report" claim)
-        && J.equal (J.get "output" row) (J.get "output" claim)
-        then publishReport path claim
-        else ioReturn ()
-    _ -> ioReturn ()
+  -- Opening a pipe or a device here could block before plan validation.
+  present <- fileExists path
+  if S.not present
+    then ioReturn ()
+    else do
+      raw <- RuntimeLibs.readFileStrictUtf8 path
+      case S.either Left J.parse raw of
+        Right row@(J.Object _) ->
+          if J.equal (J.get "report_kind" row) (J.get "report_kind" claim)
+            && J.equal (J.get "report" row) (J.get "report" claim)
+            && J.equal (J.get "output" row) (J.get "output" claim)
+            then publishReport path claim
+            else ioReturn ()
+        _ -> ioReturn ()
 
 data Request = Request J.Json String String String (Maybe String)
 
@@ -833,14 +841,15 @@ strategyFor args settings = do
   ioReturn (J.object [layout, schedule, linking])
 
 protectInputs (Request _ path destination compiler explicit) graph settings = do
-  configured <- O.which (J.getText "compiler" compiler settings)
+  (configured, compilerChain) <- O.whichWithLaunchers (J.getText "compiler" compiler settings)
   toolPaths <- S.mapM O.which [J.getText "clang" "clang" settings, J.getText "pkg-config" "pkg-config" settings]
   sources <- S.mapM M.sourceFiles (M.packages graph)
   let pkg = M.rootPackage graph
       specified = S.filter (\v -> S.not (eqString v "")) (S.map (\k -> J.getText k "" settings) ["runtime", "pgo-use"])
       inputs =
         S.concat
-          [ [compiler, configured, path, M.packageRoot pkg ++ "/mlf.lock"],
+          [ [compiler, path, M.packageRoot pkg ++ "/mlf.lock"],
+            compilerChain,
             toolPaths,
             specified,
             S.map M.packagePath (M.packages graph),

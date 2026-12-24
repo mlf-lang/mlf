@@ -10,6 +10,7 @@
 
 module Package.OS where
 
+import qualified Bootstrap.Bitstream as Bytes
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
@@ -279,21 +280,285 @@ setupWindows =
           "PKG_CONFIG_PATH"
           (prefix ++ ("/lib/pkgconfig" ++ (if eqString pkg "" then "" else (";" ++ pkg))))
 
+-- Only the two scripts emitted by tools/release/install.sh and command.sh
+-- may be bypassed. Keep the original command on every failed match.
+launcherLimit :: Int
+launcherLimit = 4096
+
+isSdkLauncherCommand :: String -> Bool
+isSdkLauncherCommand name = eqString name "emlf" || eqString name "mlfpkg"
+
+commandShTemplate :: String
+commandShTemplate =
+  "#!/bin/sh\n"
+    ++ "# Installed commands resolve their own package; no checkout paths are embedded.\n"
+    ++ "set -eu\n"
+    ++ "command_name=${0##*/}\n"
+    ++ "package=$(CDPATH='' cd -- \"$(dirname -- \"$0\")/..\" && pwd)\n"
+    ++ "if [ \"${1:-}\" = --version ] && [ \"$#\" -eq 1 ]; then\n"
+    ++ "  printf '%s %s (%s)\\n' \"$command_name\" \"$(cat \"$package/VERSION\")\" \"$(cat \"$package/COMMIT\")\"\n"
+    ++ "  exit 0\n"
+    ++ "fi\n"
+    ++ "if [ \"$(uname -s)\" = Linux ]; then\n"
+    ++ "  # Match the native validation environment for compiler recursion. This\n"
+    ++ "  # applies only to this command and descendants, not the calling shell.\n"
+    ++ "  ulimit -s unlimited\n"
+    ++ "fi\n"
+    ++ "exec \"$package/libexec/$command_name\" \"$@\"\n"
+
+installLauncherPrefix :: String
+installLauncherPrefix = "#!/bin/sh\n# MLF installed command\nexec '"
+
+installLauncherSuffix :: String
+installLauncherSuffix = "' \"$@\"\n"
+
+matchesCommandSh :: ByteArray -> IO Bool
+matchesCommandSh bytes = do
+  expected <- byteArrayFromString commandShTemplate
+  byteArrayEqual bytes expected
+
+-- Decode only the installer's single-quoted path. Re-encoding must give
+-- exactly the same shell literal, including all embedded apostrophes.
+installTarget :: String -> Maybe String
+installTarget script =
+  let offset = stringLength installLauncherPrefix
+      size = stringLength script - offset - stringLength installLauncherSuffix
+   in if size <= 0 || S.not (starts installLauncherPrefix script && ends installLauncherSuffix script)
+        then Nothing
+        else
+          let literal = stringSlice script offset size
+              target = replace "'\\''" "'" literal
+           in if isPosixAbsolute target
+                && S.not (Host.hasNul target 0)
+                && eqString (replace "\n" "" target) target
+                && eqString (replace "\r" "" target) target
+                && eqString (replace "'" "'\\''" target) literal
+                then Just target
+                else Nothing
+
+parseInstallLauncherRawTarget :: ByteArray -> IO (Maybe String)
+parseInstallLauncherRawTarget bytes = do
+  decoded <- Bytes.strictUtf8 launcherLimit bytes
+  ioReturn (S.either (\_ -> Nothing) installTarget decoded)
+
+parseInstallLauncherTarget :: String -> ByteArray -> IO (Maybe String)
+parseInstallLauncherTarget cmdName bytes = do
+  parsed <- parseInstallLauncherRawTarget bytes
+  case parsed of
+    Nothing -> ioReturn Nothing
+    Just target ->
+      if eqString (base target) cmdName && eqString (base (parent target)) "bin"
+        then ioReturn (Just target)
+        else ioReturn Nothing
+
+parseInstallLauncherFile :: String -> String -> IO (Maybe String)
+parseInstallLauncherFile cmdName path =
+  if S.not (isSdkLauncherCommand cmdName) || Host.hasNul path 0
+    then ioReturn Nothing
+    else do
+      (err, bytes) <- readByteFileOrError path launcherLimit
+      if eqString err ""
+        then parseInstallLauncherTarget cmdName bytes
+        else ioReturn Nothing
+
+readBinLauncherSnapshot :: Bool -> String -> IO (Maybe (String, ByteArray))
+readBinLauncherSnapshot windows path =
+  if windows || S.not (isPosixAbsolute path)
+    then ioReturn Nothing
+    else
+      let cmdName = base path
+       in if S.not (isSdkLauncherCommand cmdName) || S.not (eqString (base (parent path)) "bin")
+            then ioReturn Nothing
+            else do
+              (err, bytes) <- readByteFileOrError path launcherLimit
+              if eqString err ""
+                then ioReturn (Just (cmdName, bytes))
+                else ioReturn Nothing
+
+-- A second launcher in libexec would make our pinned path differ from
+-- the executable eventually run. Large files cannot be SDK launchers.
+isFinalSdkTool :: String -> IO Bool
+isFinalSdkTool path = do
+  (err, bytes) <- readByteFileOrError path launcherLimit
+  if S.not (eqString err "")
+    then ioReturn (eqString err "byte file exceeds limit")
+    else do
+      command <- matchesCommandSh bytes
+      target <- parseInstallLauncherRawTarget bytes
+      ioReturn (S.not command && S.isNothing target)
+
+canonicalRegularFile :: String -> IO (Maybe String)
+canonicalRegularFile candidate =
+  if S.not (isPosixAbsolute candidate) || Host.hasNul candidate 0
+    then ioReturn Nothing
+    else do
+      present <- fileExists candidate
+      if S.not present
+        then ioReturn Nothing
+        else do
+          resolved <- canonicalPath candidate
+          ioReturn (Just resolved)
+
+resolveCommandShTarget :: String -> String -> [String] -> IO (Maybe (String, [String]))
+resolveCommandShTarget cmdName cur visited = do
+  let candidate = join (parent (parent cur)) ("libexec/" ++ cmdName)
+  resolved <- canonicalRegularFile candidate
+  case resolved of
+    Nothing -> ioReturn Nothing
+    Just final ->
+      if S.not (eqString candidate final) || S.elem eqString final visited
+        then ioReturn Nothing
+        else do
+          accepted <- isFinalSdkTool final
+          ioReturn (if accepted then Just (final, S.reverse (final : visited)) else Nothing)
+
+resolveInstallTarget :: String -> String -> String -> IO (Maybe (String, [String]))
+resolveInstallTarget cmdName orig target = do
+  resolved <- canonicalRegularFile target
+  case resolved of
+    Nothing -> ioReturn Nothing
+    Just hop -> do
+      -- command.sh locates libexec relative to the invoked path. A symlink
+      -- to a command in another package would give it a different root.
+      root <- canonicalPath (parent (parent target))
+      if eqString hop orig || S.not (eqString hop (join root ("bin/" ++ cmdName)))
+        then ioReturn Nothing
+        else do
+          (err, bytes) <- readByteFileOrError hop launcherLimit
+          command <- matchesCommandSh bytes
+          if eqString err "" && command
+            then resolveCommandShTarget cmdName hop [hop, orig]
+            else ioReturn Nothing
+
+unwrapInstalledLauncherChain :: Bool -> String -> IO (String, [String])
+unwrapInstalledLauncherChain windows orig = do
+  snapshot <- readBinLauncherSnapshot windows orig
+  result <- case snapshot of
+    Nothing -> ioReturn Nothing
+    Just (cmdName, bytes) -> do
+      command <- matchesCommandSh bytes
+      if command
+        then resolveCommandShTarget cmdName orig [orig]
+        else do
+          parsed <- parseInstallLauncherTarget cmdName bytes
+          case parsed of
+            Nothing -> ioReturn Nothing
+            Just target -> resolveInstallTarget cmdName orig target
+  ioReturn (S.fromMaybe (orig, [orig]) result)
+
+-- Direct execution skips command.sh's Linux stack adjustment. Check the
+-- inherited soft limit and add a child-only adjustment if needed. Fall
+-- back to trying the adjustment when procfs exists but is unreadable.
+linuxStackNeedsRaiseFrom :: String -> String -> IO Bool
+linuxStackNeedsRaiseFrom procSelfDir limitsPath = do
+  hasProcSelf <- directoryExists procSelfDir
+  if S.not hasProcSelf
+    then ioReturn False
+    else do
+      (err, bytes) <- readByteFileOrError limitsPath 8192
+      decoded <- Bytes.strictUtf8 8192 bytes
+      let unlimited line = case words line of
+            a : b : c : soft : _ ->
+              eqString a "Max" && eqString b "stack" && eqString c "size" && eqString soft "unlimited"
+            _ -> False
+      case decoded of
+        Left _ -> ioReturn True
+        Right limits -> ioReturn (S.not (eqString err "" && S.any unlimited (lines limits)))
+
+hasMatchingSiblingCommandSh :: String -> IO Bool
+hasMatchingSiblingCommandSh program =
+  let cmdName = base program
+   in if S.not (isPosixAbsolute program)
+        || S.not (isSdkLauncherCommand cmdName)
+        || S.not (eqString (base (parent program)) "libexec")
+        then ioReturn False
+        else do
+          let pkgRoot = parent (parent program)
+              sibling = join pkgRoot ("bin/" ++ cmdName)
+          maybeSibling <- canonicalRegularFile sibling
+          case maybeSibling of
+            Nothing -> ioReturn False
+            Just canonSibling ->
+              if S.not (eqString (parent (parent canonSibling)) pkgRoot)
+                || S.not (eqString (base (parent canonSibling)) "bin")
+                || S.not (eqString (base canonSibling) cmdName)
+                then ioReturn False
+                else do
+                  (err, bytes) <- readByteFileOrError canonSibling launcherLimit
+                  if eqString err ""
+                    then matchesCommandSh bytes
+                    else ioReturn False
+
+decorateLinuxSdkStack :: Bool -> [String] -> IO [String]
+decorateLinuxSdkStack windows argv =
+  if windows
+    then ioReturn argv
+    else case argv of
+      [] -> ioReturn []
+      program : _ -> do
+        hasSibling <- hasMatchingSiblingCommandSh program
+        if S.not hasSibling
+          then ioReturn argv
+          else do
+            needsRaise <- linuxStackNeedsRaiseFrom "/proc/self" "/proc/self/limits"
+            if needsRaise
+              then
+                ioReturn
+                  ( S.append
+                      [ "/bin/sh",
+                        "-c",
+                        "ulimit -S -s unlimited 2>/dev/null || true; exec \"$@\"",
+                        "mlf-stack"
+                      ]
+                      argv
+                  )
+              else ioReturn argv
+
+explicitToolPath :: String -> Bool
+explicitToolPath path =
+  drivePath path || S.any (\x -> eqString x "/") (S.map (char path) (S.range 0 (stringLength path - 1)))
+
+matchesTimingCompiler :: Bool -> String -> String -> IO Bool
+matchesTimingCompiler windows program configured =
+  if eqString configured ""
+    then ioReturn False
+    else
+      if eqString program configured
+        then ioReturn True
+        else
+          if windows
+            then ioReturn False
+            else
+              let clean = normalize configured
+               in if S.not (explicitToolPath clean) || Host.hasNul clean 0
+                    then ioReturn False
+                    else do
+                      present <- fileExists clean
+                      if S.not present
+                        then ioReturn False
+                        else do
+                          canon <- canonicalPath clean
+                          (resolved, _) <- unwrapInstalledLauncherChain False canon
+                          ioReturn (eqString program resolved)
+
 -- Decorate execution only. The tool fingerprint and native request must
 -- identify the same executable whose bytes the compiler admits.
 timedArguments :: [String] -> IO [String]
 timedArguments argv = case argv of
   [] -> ioReturn []
   program : _ -> do
+    windows <- isWindows
+    stacked <- decorateLinuxSdkStack windows argv
     compiler <- getEnv "MLF_TIMING_COMPILER"
-    if eqString compiler "" || S.not (eqString program compiler)
-      then ioReturn argv
+    shouldTime <- matchesTimingCompiler windows program compiler
+    if S.not shouldTime
+      then ioReturn stacked
       else do
         driver <- getEnv "MLF_TIMING_DRIVER"
         directory <- getEnv "MLF_TIMING_DIR"
         if eqString driver "" || eqString directory ""
-          then ioReturn argv
-          else ioReturn (S.append [driver, directory, "mlf"] argv)
+          then ioReturn stacked
+          else ioReturn (S.append [driver, directory, "mlf"] stacked)
 
 exec :: String -> [String] -> String -> String -> String -> Int -> IO Int
 exec cwd argv input output errors timeout =
@@ -444,34 +709,35 @@ envDefault name fallback =
     value <- getEnv name
     ioReturn (if eqString value "" then fallback else value)
 
-which command =
+whichWithLaunchers :: String -> IO (String, [String])
+whichWithLaunchers command =
   do
     windows <- isWindows
     let clean = normalize command
-    let explicit =
-          ( S.any (\x -> eqString x "/") (S.map (char clean) (S.range 0 (stringLength clean - 1)))
-              || drivePath clean
-          )
-    if explicit
-      then resolveTool clean
+    if explicitToolPath clean
+      then resolveToolChain clean
       else do
         path <- getEnv "PATH"
-        findTool command (split (if windows then 59 else 58) path)
+        findToolChain command (split (if windows then 59 else 58) path)
 
-resolveTool path =
+resolveToolChain :: String -> IO (String, [String])
+resolveToolChain path =
   do
     present <- fileExists path
+    windows <- isWindows
     if present
-      then canonicalPath path
+      then do
+        resolved <- canonicalPath path
+        unwrapInstalledLauncherChain windows resolved
       else do
-        windows <- isWindows
         let extension = (path ++ ".exe")
         found <- fileExists extension
         require (windows && found) ("executable not found: " ++ path)
-        canonicalPath extension
+        resolved <- canonicalPath extension
+        ioReturn (resolved, [resolved])
 
-findTool :: String -> [String] -> IO String
-findTool command directories =
+findToolChain :: String -> [String] -> IO (String, [String])
+findToolChain command directories =
   case directories of
     [] -> fatal ("executable not found: " ++ command)
     directory : rest ->
@@ -480,7 +746,25 @@ findTool command directories =
         present <- fileExists path
         windows <- isWindows
         extra <- if windows then fileExists (path ++ ".exe") else ioReturn False
-        if (present || extra) then resolveTool path else findTool command rest
+        if (present || extra) then resolveToolChain path else findToolChain command rest
+
+which :: String -> IO String
+which command =
+  do
+    (resolved, _) <- whichWithLaunchers command
+    ioReturn resolved
+
+resolveTool :: String -> IO String
+resolveTool path =
+  do
+    (resolved, _) <- resolveToolChain path
+    ioReturn resolved
+
+findTool :: String -> [String] -> IO String
+findTool command directories =
+  do
+    (resolved, _) <- findToolChain command directories
+    ioReturn resolved
 
 entries path =
   do

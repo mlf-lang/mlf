@@ -90,13 +90,35 @@ release_begin sdk/posix/package-test
 cat > mlf-package.json <<'JSON'
 {"format":1,"name":"release-smoke","version":"0.1.0","library":{"modules":{"Message":"Message.emlf"}},"executables":{"hello":{"main":"Main.emlf"}},"tests":{"hello":{"main":"Main.emlf","stdout":"native release\n"}}}
 JSON
+expected_compiler_sha=$(jq -er '.compiler_sha256 | strings | select(test("^[0-9a-f]{64}$"))' "$package/release.json")
+version=$(cat "$package/VERSION")
+commit=$(cat "$package/COMMIT")
+expected_compiler_dir=$(CDPATH='' cd -- "$work/prefix with ' quote/lib/mlf/$version-$commit/libexec" && pwd -P)
+expected_compiler_path="$expected_compiler_dir/emlf"
+test -f "$expected_compiler_path"
+verify_package_report() {
+  local report_path=$1
+  if [ "$backend" = mlf-ncg ]; then
+    jq -e --arg expected_sha "$expected_compiler_sha" --arg expected_path "$expected_compiler_path" \
+      '.complete == true and .toolchain.backend == "mlf-ncg" and .toolchain.compiler.sha256 == $expected_sha and .toolchain.compiler.path == $expected_path and (.toolchain.compiler.path | endswith("/libexec/emlf")) and (.tests | length > 0) and all(.tests[]; .passed == true and .backends == ["interpreter", "mlf-ncg"])' \
+      "$report_path" >/dev/null
+  else
+    jq -e --arg expected_sha "$expected_compiler_sha" --arg expected_path "$expected_compiler_path" \
+      '.complete == true and .toolchain.compiler.sha256 == $expected_sha and .toolchain.compiler.path == $expected_path and (.toolchain.compiler.path | endswith("/libexec/emlf")) and (.tests | length > 0) and all(.tests[]; .passed == true)' \
+      "$report_path" >/dev/null
+  fi
+}
 if [ "$backend" = mlf-ncg ]; then
   MLF_COMPILER="$bin/emlf" "$bin/mlfpkg" --jobs 2 --backend=mlf-ncg --build-dir "$work/pkg-build" test > package.log
-  jq -e '.complete == true and .toolchain.backend == "mlf-ncg" and (.tests | length > 0) and all(.tests[]; .passed == true and .backends == ["interpreter", "mlf-ncg"])' "$work/pkg-build/build-report.json" >/dev/null
+  env -u MLF_COMPILER PATH="$bin:$PATH" mlfpkg --jobs 2 --backend=mlf-ncg --build-dir "$work/pkg-build-path" test > package-path.log
 else
-  MLF_COMPILER="$bin/emlf" "$bin/mlfpkg" --jobs 2 test > package.log
+  MLF_COMPILER="$bin/emlf" "$bin/mlfpkg" --jobs 2 --build-dir "$work/pkg-build" test > package.log
+  env -u MLF_COMPILER PATH="$bin:$PATH" mlfpkg --jobs 2 --build-dir "$work/pkg-build-path" test > package-path.log
 fi
+verify_package_report "$work/pkg-build/build-report.json"
+verify_package_report "$work/pkg-build-path/build-report.json"
 grep -q 'test passed' package.log
+grep -q 'test passed' package-path.log
 release_pass
 release_begin sdk/posix/reinstall
 # A second install is safe, and an unrelated existing command is preserved.
