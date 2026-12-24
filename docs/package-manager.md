@@ -204,8 +204,22 @@ parallel builds (`--jobs N` with `N >= 2`, without `--timeout`, explicit
 through the manager's in-process concurrent scheduler over `MLF-PROCESS-1`,
 sharing the invocation's verification cache while preserving v1 plan/context,
 per-job `result.json` + `build-report.json`, and `runner-result.json` evidence.
+When a concurrent build targets native library linking, the scheduler pipelines
+each reachable source library into a checked `library-*` job (`--emit checked`)
+and a separate `native-*` job (`native crate library`) so downstream crate
+checking overlaps with upstream native code generation while preserving exact
+dependency order and byte-identical cache artifacts. Serial `--jobs 1` builds,
+whole-program PGO-only builds, `--link-mode ir` builds, and `external-runner`
+fallbacks keep the unsplit job graph (including retained library emission).
 Single-crate builds, `--jobs >= 2` with explicit `--timeout`, and explicit
 `MLF_BUILD_RUNNER` invocations continue to execute through `mlf-build-runner`.
+
+The scheduler verifies each pipelined library against the package's module
+sources, the requested Prelude variant and the ordered checked artifacts of
+its direct dependencies. A replay worker verifies those predecessors in plan
+order before accepting the library and its native code. Crate and release
+results must carry their corresponding provenance rows and agree with the
+worker's build report.
 
 `build_strategies` records the selected strategy, and each `scheduler` entry
 records both `requested_schedule` and actual `execution` (`in-process-serial`,

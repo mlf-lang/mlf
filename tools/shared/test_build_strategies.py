@@ -249,6 +249,25 @@ def check_transport_receipts(manager, case, root, bundle, pins):
     return untouched
 
 
+def reject_missing_provenance(manager, case, scheduler, producer, consumer, field, env=None):
+    invocation = Path(scheduler['plan']).parent
+    receipt = invocation / 'jobs' / producer / 'result.json'
+    report = invocation / 'jobs' / consumer / 'build-report.json'
+    original, original_report = receipt.read_bytes(), report.read_bytes()
+    doc = json.loads(original)
+    removed = doc['result'].pop(field)
+    require(removed and removed == doc['report'][field], f'expected matching {field} on {producer}')
+    try:
+        receipt.write_text(json.dumps(doc, separators=(',', ':')) + '\n')
+        bad = run([manager, '__build-worker', invocation / 'context.json', scheduler['invocation_id'], consumer],
+                  case, success=False, env=env)
+        require(f'invalid worker cached provenance: {producer}'.encode() in bad.stderr,
+                f'missing {field} on {producer} was not rejected: {bad.stderr}')
+    finally:
+        receipt.write_bytes(original)
+        report.write_bytes(original_report)
+
+
 def check_offline_release(compiler, manager, plans, output, backend='llvm'):
     backend_args = [] if backend == 'llvm' else [f'--backend={backend}']
     case = output / 'offline-release'
@@ -282,6 +301,11 @@ def check_offline_release(compiler, manager, plans, output, backend='llvm'):
          '--build-dir', case / 'execution', '-o', program], case)
     require(run([program], case).stdout == b'42\n', 'offline release output')
     require(not (new_cache / '.downloads').exists(), 'compiler re-resolved the release in its output cache')
+    # Checked releases take the external runner route. Replay the real target
+    # against an otherwise unchanged release receipt missing only its rows.
+    run([*args, '--compiler', compiler, '--locked', *backend_args, '--jobs', '2', 'build', '--target', 'hello'], case)
+    scheduler = json.loads((case / 'planner/build-report.json').read_bytes())['scheduler'][-1]
+    reject_missing_provenance(manager, case, scheduler, 'library-prelude-numbers-lib', 'target-e-hello', 'releases')
     check_lock_snapshot(args, root, plan, remote=True)
     local = sources / 'package/mlf-package.json'
     check_lock_snapshot([manager, '--offline', '--manifest', local], local, plans['multi'], remote=False)
@@ -451,22 +475,69 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
             (b_fused_from_split / f'bin/two{exe}').read_bytes() == two_bytes,
             'warm fused from split cache outputs diverged')
 
-    # 5. Independent COLD parallel -j 2 --schedule fused on a fresh cache
+    # 5a. Independent COLD parallel -j 2 --schedule fused with MLF_BUILD_RUNNER unset
+    #     -> deterministically hits pipelined in-process-concurrent (13 jobs: 12 + native-prelude-shared-lib).
+    clean_fused_env = dict(os.environ)
+    clean_fused_env.pop('MLF_BUILD_RUNNER', None)
+    real_runner_fused = Path(os.environ.get('MLF_BUILD_RUNNER') or str(manager.parent / f'mlf-build-runner{exe}'))
+    explicit_fused_env = dict(os.environ, MLF_BUILD_RUNNER=str(real_runner_fused))
+    expected_native_id = 'native-' + lib_jobs[0]['id'][len('library-'):]
+    expected_pipelined_ids = []
+    for jid in cold_job_ids:
+        expected_pipelined_ids.append(jid)
+        if jid == lib_jobs[0]['id']:
+            expected_pipelined_ids.append(expected_native_id)
+
     cache_j2 = case / 'j2-cold-cache'
     b_j2 = case / 'build-fused-j2-cold'
     run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '2',
          *backend_args, '--locked', '--cache-dir', cache_j2, '--build-dir', b_j2,
          'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
-         '--target', 'one', '--target', 'two'], case)
+         '--target', 'one', '--target', 'two'], case, env=clean_fused_env)
     rep_j2 = json.loads((b_j2 / 'build-report.json').read_bytes())
+    require(rep_j2['scheduler'][0].get('execution') == 'in-process-concurrent',
+            f'cold -j 2 fused with clean env must hit in-process-concurrent: {rep_j2["scheduler"][0]}')
+    j2_jobs = {j['id']: j for j in rep_j2['scheduler'][0]['jobs']}
+    require(j2_jobs[lib_jobs[0]['id']].get('native-pipelined') is True
+            and j2_jobs[expected_native_id]['kind'] == 'native'
+            and j2_jobs[expected_native_id].get('library') == lib_jobs[0]['id']
+            and j2_jobs[expected_native_id]['dependencies'] == [lib_jobs[0]['id']],
+            f'cold -j 2 pipelined fused native split edges invalid: {j2_jobs}')
+    for tid in ('target-e-one', 'target-e-two'):
+        require(j2_jobs[tid].get('checked-dependencies') == [lib_jobs[0]['id']]
+                and j2_jobs[tid]['dependencies'] == [lib_jobs[0]['id'], expected_native_id],
+                f'cold -j 2 pipelined fused target {tid} deps invalid: {j2_jobs[tid]}')
     j2_primary, j2_native = build_key_map(rep_j2)
-    require(sched_job_ids(rep_j2) == cold_job_ids and
-            set(j2_primary) == expected_build_ids and set(j2_native) == {lib_jobs[0]['id']} and
+    require(sched_job_ids(rep_j2) == expected_pipelined_ids and
+            set(j2_primary) == expected_build_ids and set(j2_native) == {expected_native_id} and
             all(j2_primary[jid] == cold_primary[jid] for jid in shared_root_ids),
-            'cold -j 2 fused job/key set diverged from -j 1 unified fused')
+            f'cold -j 2 pipelined fused job/key set diverged: ids={sched_job_ids(rep_j2)}, native={j2_native}')
     require((b_j2 / f'bin/one{exe}').read_bytes() == one_bytes and
             (b_j2 / f'bin/two{exe}').read_bytes() == two_bytes,
-            'cold -j 2 fused executables must match -j 1 unified fused for both targets')
+            'cold -j 2 pipelined fused executables must match -j 1 unified fused for both targets')
+
+    # 5b. Independent COLD parallel -j 2 --schedule fused with explicit MLF_BUILD_RUNNER
+    #     on the SAME wiped cache_j2 path -> deterministically falls back to external-runner
+    #     with legacy 12-job graph, proving crate-mapped primary + native key parity.
+    shutil.rmtree(cache_j2)
+    b_j2_ext = case / 'build-fused-j2-ext-cold'
+    run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '2',
+         *backend_args, '--locked', '--cache-dir', cache_j2, '--build-dir', b_j2_ext,
+         'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case, env=explicit_fused_env)
+    rep_j2_ext = json.loads((b_j2_ext / 'build-report.json').read_bytes())
+    require(rep_j2_ext['scheduler'][0].get('execution') == 'external-runner',
+            f'cold -j 2 fused with explicit MLF_BUILD_RUNNER must hit external-runner: {rep_j2_ext["scheduler"][0]}')
+    j2_ext_primary, j2_ext_native = build_key_map(rep_j2_ext)
+    require(sched_job_ids(rep_j2_ext) == cold_job_ids and
+            set(j2_ext_primary) == expected_build_ids and set(j2_ext_native) == {lib_jobs[0]['id']} and
+            all(j2_ext_primary[jid] == cold_primary[jid] for jid in shared_root_ids) and
+            j2_ext_primary == j2_primary and
+            j2_ext_native[lib_jobs[0]['id']] == j2_native[expected_native_id],
+            f'cold -j 2 external-runner fused job/key set diverged: ext_nat={j2_ext_native}, pipe_nat={j2_native}')
+    require((b_j2_ext / f'bin/one{exe}').read_bytes() == one_bytes and
+            (b_j2_ext / f'bin/two{exe}').read_bytes() == two_bytes,
+            'cold -j 2 external-runner fused executables must match -j 1 unified fused for both targets')
 
     # 6. P1 #2: Direct emlf build --plan enforces explicit --link-mode native vs whole-program PGO
     pgo_plan = case / 'pgo-plan.json'
@@ -570,6 +641,7 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
             ('missing-report', '1', ['--timeout', '60'], b'missing worker build-report'),
             ('mismatch-report', '2', [], b'worker build-report mismatch'),
             ('missing-bound-report', '2', [], b'missing worker report'),
+            ('missing-target-crates', '2', [], b'invalid worker cached provenance: target-e-one'),
         ):
             tamper_runner = case / f'tamper-runner-{mode}.sh'
             tamper_runner.write_text(
@@ -594,6 +666,11 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
                 '    rp = target / "result.json"\n'
                 '    data = json.loads(rp.read_text())\n'
                 '    data.pop("report", None)\n'
+                '    rp.write_text(json.dumps(data))\n'
+                'elif mode == "missing-target-crates":\n'
+                '    rp = inv / "jobs/target-e-one/result.json"\n'
+                '    data = json.loads(rp.read_text())\n'
+                '    del data["result"]["crates"]\n'
                 '    rp.write_text(json.dumps(data))\n'
                 'PY\n'
             )
@@ -788,9 +865,11 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         return inv_dir, outcome
 
     # 1. Cold determinism on the SAME wiped absolute cache path: j1 vs j4 (split & fused)
-    #    PLUS bidirectional warm-hit cross-check (j1 -> j4 and j4 -> j1).
+    #    PLUS bidirectional warm-hit cross-check (j1 -> j4 and j4 -> j1)
+    #    PLUS P1-2/P2 raw byte-for-byte parity of library native artifact.json & files (zero native-request.json).
     shared_abs_cache = case / 'det-cache'
     cold_digests = {}
+    cold_native_snapshots = {}
     for label, jobs_arg, extra_flags in (
         ('j1-split', 1, ['--schedule', 'split']),
         ('j4-split', 4, ['--schedule', 'split']),
@@ -809,6 +888,26 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         if jobs_arg > 1:
             compiled_pids = [t['pid'] for t in outcome['tasks'] if t['pid'] > 0]
             require(bool(compiled_pids), f'{label}: compiled tasks must record nonzero child command PIDs')
+            native_jobs = [j for j in rep['scheduler'][0]['jobs'] if j['kind'] == 'native']
+            require(len(native_jobs) == 3, f'{label}: expected 3 pipelined native jobs (lib-a, lib-b, lib-c), got {native_jobs}')
+        else:
+            require(not any(j['kind'] == 'native' for j in rep['scheduler'][0]['jobs']),
+                    f'{label}: j=1 must retain unsplit graph')
+        # Snapshot every native crate library artifact directory (raw artifact.json + all files)
+        native_rows = [r for r in rep['builds'] if r['kind'] == 'native crate library']
+        require(len(native_rows) == 3, f'{label}: expected 3 native crate library builds, got {native_rows}')
+        snap = {}
+        for row in native_rows:
+            k = row['key']
+            adir = shared_abs_cache / k
+            require(not (adir / 'native-request.json').exists(),
+                    f'{label}: library cache dir {adir} must not contain native-request.json')
+            file_map = {
+                str(p.relative_to(adir)): p.read_bytes()
+                for p in sorted(adir.rglob('*')) if p.is_file()
+            }
+            snap[k] = file_map
+        cold_native_snapshots[label] = snap
         require(run([bdir / f'bin/alpha{exe}'], case).stdout == b'42\n', f'{label}: alpha output')
         require(run([bdir / f'bin/beta{exe}'], case).stdout == b'42\n', f'{label}: beta output')
         require(run([bdir / f'bin/gamma{exe}'], case).stdout == b'43\n', f'{label}: gamma output')
@@ -838,6 +937,8 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
 
     require(cold_digests['j1-split'] == cold_digests['j4-split'] == cold_digests['j4-fused'],
             f'cold determinism mismatch across j1/j4 split/fused: {cold_digests}')
+    require(cold_native_snapshots['j1-split'] == cold_native_snapshots['j4-split'] == cold_native_snapshots['j4-fused'],
+            'P1-2/P2 violation: native library cache artifacts (including raw artifact.json) differed between j1 retained and j4 pipelined')
 
     # 2. Empty plan with j=4 on in-process route: maximum_parallel_jobs == 0
     b_empty = case / 'empty-plan'
@@ -1336,30 +1437,35 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
                     and dep_t['pid'] == 0 and dep_t['started_seconds'] == 0 and dep_t['finished_seconds'] == 0,
                     f'dependent C ({dep_id}) of cancelled B must be blocked/125/unstarted: {dep_t}')
 
-        # 7e. P1-2: Retained library scratch lives on the cache volume (explicit
-        #     cross-mount st_dev inequality on Linux /dev/shm, direct proof from
-        #     recorded compiler invocations that retained-library-* ran under
-        #     cache/.scratch on cache_dev with zero fallback re-emissions, and
-        #     zero leaked build/cache scratch directories).
-        p12_build = case / 'p12-build'
+        # 7e. P1-2: Cross-mount verification for BOTH:
+        #     (7e-1) --jobs 1 retained library scratch on cache/.scratch (explicit
+        #            st_dev inequality on Linux /dev/shm, direct proof of retained
+        #            closure hits, zero fallback re-emissions, zero leaks);
+        #     (7e-2) --jobs 2 pipelined in-process-concurrent cross-mount (no retained
+        #            scratch, private native-req-* dirs cleaned, zero leaks).
+        p12_build_j1 = case / 'p12-build-j1'
+        p12_build_j2 = case / 'p12-build-j2'
         p12_cache = case / 'p12-cache'
+        p12_cache_j2 = case / 'p12-cache-j2'
         p12_cross_mount = False
         if os.name == 'posix' and Path('/dev/shm').is_dir() and os.access('/dev/shm', os.W_OK):
             cand = Path(tempfile.mkdtemp(prefix='mlf-p12-cache-', dir='/dev/shm'))
             if os.stat(cand).st_dev != os.stat(case).st_dev:
                 p12_cache = cand
+                p12_cache_j2 = Path(tempfile.mkdtemp(prefix='mlf-p12-j2-cache-', dir='/dev/shm'))
                 p12_cross_mount = True
             else:
                 shutil.rmtree(cand, ignore_errors=True)
         if sys.platform.startswith('linux'):
             require(p12_cross_mount, 'Linux 7e requires distinct st_dev mount (/dev/shm vs build dir)')
         try:
+            # 7e-1: --jobs 1 retained path on cache/.scratch
             run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
-                 *backend_args, '--jobs', '2', '--cache-dir', p12_cache, '--build-dir', p12_build,
+                 *backend_args, '--jobs', '1', '--cache-dir', p12_cache, '--build-dir', p12_build_j1,
                  'build', '--target', 'alpha'], case, env=clean_env)
-            rep_p12 = json.loads((p12_build / 'build-report.json').read_bytes())
-            check_evidence_common(rep_p12, 2, expect_external_runner=False)
-            build_dev = os.stat(p12_build).st_dev
+            rep_p12_j1 = json.loads((p12_build_j1 / 'build-report.json').read_bytes())
+            check_evidence_common(rep_p12_j1, 1, expect_external_runner=False)
+            build_dev = os.stat(p12_build_j1).st_dev
             cache_dev = os.stat(p12_cache).st_dev
             if p12_cross_mount:
                 require(build_dev != cache_dev, f'expected distinct mounts: build_dev={build_dev}, cache_dev={cache_dev}')
@@ -1371,37 +1477,1112 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
             scratch_resolved = scratch_dir.resolve()
             retained_closure_dirs = []
             fallback_lib_emits = []
-            for cmd in rep_p12.get('commands', []):
+            for cmd in rep_p12_j1.get('commands', []):
                 argv = cmd.get('argv') or []
                 closure_path = None
                 for idx, arg in enumerate(argv):
                     if arg == '--closure-report' and idx + 1 < len(argv):
                         closure_path = Path(argv[idx + 1])
                         break
+                has_lib_emit = any(
+                    argv[i] == '--emit' and i + 1 < len(argv) and argv[i + 1] in ('library-llvm', 'library-object')
+                    for i in range(len(argv))
+                )
                 if closure_path is not None:
                     sdir = closure_path.parent
                     require(sdir.parent.resolve() == scratch_resolved and sdir.name.startswith('retained-library-'),
                             f'retained scratch not under cache/.scratch/retained-library-*: {closure_path}')
                     retained_closure_dirs.append(sdir)
-                elif '--library-symbol' in argv:
+                elif has_lib_emit and '--native-request' in argv:
                     fallback_lib_emits.append(argv)
             require(len(retained_closure_dirs) >= 3,
                     f'expected >=3 retained library hits (lib-a, lib-b, lib-c): {retained_closure_dirs}')
             require(not fallback_lib_emits,
                     f'retained library build unexpectedly fell back to re-emission: {fallback_lib_emits}')
-            native_lib_builds = [
-                b for b in rep_p12.get('builds', [])
+            native_lib_builds_j1 = [
+                b for b in rep_p12_j1.get('builds', [])
                 if b.get('kind') == 'native crate library' and not b.get('cached', False)
             ]
-            require(len(native_lib_builds) >= 3,
-                    f'expected >=3 fresh native crate library builds via retained path: {native_lib_builds}')
-            leaked_build_scratch = [p for p in p12_build.iterdir() if p.name.startswith('retained-library-')]
+            require(len(native_lib_builds_j1) >= 3,
+                    f'expected >=3 fresh native crate library builds via retained path: {native_lib_builds_j1}')
+            leaked_build_scratch = [p for p in p12_build_j1.iterdir() if p.name.startswith('retained-library-')]
             require(not leaked_build_scratch, f'retained scratch leaked into build dir: {leaked_build_scratch}')
             leaked_cache_scratch = list(scratch_dir.iterdir())
             require(not leaked_cache_scratch, f'retained scratch leaked in cache/.scratch: {leaked_cache_scratch}')
+
+            # 7e-2: --jobs 2 pipelined cross-mount (no retained scratch, native-req-* cleaned, zero leaks)
+            run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+                 *backend_args, '--jobs', '2', '--cache-dir', p12_cache_j2, '--build-dir', p12_build_j2,
+                 'build', '--target', 'alpha'], case, env=clean_env)
+            rep_p12_j2 = json.loads((p12_build_j2 / 'build-report.json').read_bytes())
+            inv_p12_j2, _ = check_evidence_common(rep_p12_j2, 2, expect_external_runner=False)
+            if p12_cross_mount:
+                require(os.stat(p12_build_j2).st_dev != os.stat(p12_cache_j2).st_dev,
+                        'expected distinct mounts for pipelined cross-mount test')
+            p12_j2_natives = [j for j in rep_p12_j2['scheduler'][0]['jobs'] if j['kind'] == 'native']
+            require(len(p12_j2_natives) == 3, f'expected 3 pipelined native jobs in 7e-2: {p12_j2_natives}')
+            require(not (p12_cache_j2 / '.scratch').exists(),
+                    'pipelined j=2 build must not create retained cache/.scratch')
+            leaked_req_dirs = list((inv_p12_j2 / 'jobs').rglob('native-req-*'))
+            require(not leaked_req_dirs, f'pipelined j=2 leaked native-req-* dirs: {leaked_req_dirs}')
+            leaked_work_j2 = [p for p in p12_cache_j2.iterdir() if '.work-' in p.name]
+            require(not leaked_work_j2, f'pipelined j=2 leaked .work- dirs: {leaked_work_j2}')
+            require((p12_build_j1 / f'bin/alpha{exe}').read_bytes() == (p12_build_j2 / f'bin/alpha{exe}').read_bytes(),
+                    'cross-mount j=1 retained vs j=2 pipelined binaries differed')
         finally:
             if p12_cache != case / 'p12-cache' and p12_cache.exists():
                 shutil.rmtree(p12_cache, ignore_errors=True)
+            if p12_cache_j2 != case / 'p12-cache-j2' and p12_cache_j2.exists():
+                shutil.rmtree(p12_cache_j2, ignore_errors=True)
+
+    # 8. PR-MP2a Pipelined Cross-Crate Compilation Suite:
+    #    8a: Root package with own library + program target handoff preservation
+    root_own = manifest(
+        case / 'own_lib_app', 'own-lib-app',
+        dependencies={'lib-a': {'path': '../lib_a'}},
+        library={'modules': {'OwnLib': 'OwnLib.emlf'}},
+        executables={'ownapp': {'main': 'Main.emlf'}},
+    )
+    (case / 'own_lib_app' / 'OwnLib.emlf').write_text(
+        'module OwnLib (ownVal) where\nimport LibA (aVal)\nownVal = aVal + 1\n'
+    )
+    (case / 'own_lib_app' / 'Main.emlf').write_text(
+        'module Main where\nimport OwnLib (ownVal)\nmain = printInt ownVal\n'
+    )
+    run([manager, '--manifest', root_own, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
+    own_cache = case / 'own-cache'
+    b_own_j1 = case / 'own-j1'
+    b_own_j4 = case / 'own-j4'
+    run([manager, '--manifest', root_own, '--compiler', compiler, '--offline', '--locked',
+         *backend_args, '--jobs', '1', '--cache-dir', own_cache, '--build-dir', b_own_j1,
+         'build', '--target', 'ownapp'], case, env=clean_env)
+    rep_own_j1 = json.loads((b_own_j1 / 'build-report.json').read_bytes())
+    own_j1_nat = {
+        r['key']: {str(p.relative_to(own_cache / r['key'])): p.read_bytes()
+                   for p in sorted((own_cache / r['key']).rglob('*')) if p.is_file()}
+        for r in rep_own_j1['builds'] if r['kind'] == 'native crate library'
+    }
+    shutil.rmtree(own_cache)
+    run([manager, '--manifest', root_own, '--compiler', compiler, '--offline', '--locked',
+         *backend_args, '--jobs', '4', '--cache-dir', own_cache, '--build-dir', b_own_j4,
+         'build', '--target', 'ownapp'], case, env=clean_env)
+    rep_own_j4 = json.loads((b_own_j4 / 'build-report.json').read_bytes())
+    check_evidence_common(rep_own_j4, 4, expect_external_runner=False)
+    own_jobs = {j['id']: j for j in rep_own_j4['scheduler'][0]['jobs']}
+    require('native-prelude-lib-a' in own_jobs and 'native-prelude-own-lib-app' in own_jobs,
+            f'root own library must be pipelined: {list(own_jobs)}')
+    require(own_jobs['native-prelude-own-lib-app']['dependencies'] == ['library-prelude-own-lib-app', 'native-prelude-lib-a'],
+            f'unexpected own-lib native deps: {own_jobs["native-prelude-own-lib-app"]}')
+    require(own_jobs['target-e-ownapp'].get('checked-dependencies') == ['library-prelude-lib-a', 'library-prelude-own-lib-app'],
+            f'unexpected target checked-dependencies: {own_jobs["target-e-ownapp"]}')
+    require(own_jobs['target-e-ownapp']['dependencies'] == [
+                'library-prelude-lib-a', 'library-prelude-own-lib-app',
+                'native-prelude-lib-a', 'native-prelude-own-lib-app',
+            ], f'unexpected target dependencies: {own_jobs["target-e-ownapp"]}')
+    own_j4_nat = {
+        r['key']: {str(p.relative_to(own_cache / r['key'])): p.read_bytes()
+                   for p in sorted((own_cache / r['key']).rglob('*')) if p.is_file()}
+        for r in rep_own_j4['builds'] if r['kind'] == 'native crate library'
+    }
+    require(own_j1_nat == own_j4_nat, 'root own-lib native artifacts differed between j=1 and j=4')
+    require((b_own_j1 / f'bin/ownapp{exe}').read_bytes() == (b_own_j4 / f'bin/ownapp{exe}').read_bytes(),
+            'root own-lib binary differed between j=1 and j=4')
+    require(run([b_own_j4 / f'bin/ownapp{exe}'], case).stdout == b'20\n', 'ownapp output')
+    # Verify program target handoff (native-request.json / native-plan.json) stays intact on target crate artifact
+    target_own_row = next(r for r in rep_own_j4['builds'] if r['job_id'] == 'target-e-ownapp')
+    target_own_dir = own_cache / target_own_row['key']
+    require((target_own_dir / 'native-request.json').is_file() and (target_own_dir / 'native-plan.json').is_file(),
+            f'program target handoff files missing from {target_own_dir}')
+
+    if os.name != 'nt':
+        clang_real = shutil.which('clang')
+        require(clang_real is not None, 'clang required for PR-MP2a POSIX tests')
+
+        # 8b: A's clang unlocks checked B, then waits for B to publish.
+        # Both waits must be bounded even if the scheduler serializes the jobs.
+        b_ov = case / 'mp2a-overlap-build'
+        ov_witness = case / 'mp2a-overlap.witness'
+        a_entered_clang = case / 'mp2a-a-entered-clang'
+        b_released = case / 'mp2a-b-released'
+        ov_driver = case / 'compiler-overlap-gate.sh'
+        # Decorate execution only. Native plans authenticate the emlf image,
+        # so --compiler must continue to fingerprint the real executable.
+        ov_env = dict(clean_env, MLF_TIMING_COMPILER=str(compiler),
+                      MLF_TIMING_DRIVER=str(ov_driver), MLF_TIMING_DIR=str(case))
+        # Package.OS may prepend a Linux SDK stack adjustment. Inspect it
+        # with function-local arguments so exec still runs the full command.
+        sdk_stack = 'ulimit -S -s unlimited 2>/dev/null || true; exec "$@"'
+        ov_driver.write_text(
+            '#!/bin/sh\n'
+            'shift 2\n'  # timing directory and tool label
+            'is_checked_b() {\n'
+            '  if [ "$1" = /bin/sh ] && [ "$2" = -c ] && [ "$4" = mlf-stack ] &&\n'
+            f'     [ "$3" = {shlex.quote(sdk_stack)} ]; then shift 4; fi\n'
+            '  [ "$2" = build ] && [ "$3" = --emit ] && [ "$4" = checked ] && '
+            'grep -Fq "lib-b/0.1.0/library" "$5"\n'
+            '}\n'
+            'if is_checked_b "$@"; then\n'
+            '  i=0\n'
+            f'  while [ ! -f {shlex.quote(str(a_entered_clang))} ]; do\n'
+            '    if [ "$i" -ge 400 ]; then echo "waiting for native A timed out" >&2; exit 71; fi\n'
+            '    /bin/sleep 0.05\n'
+            '    i=$((i + 1))\n'
+            '  done\n'
+            f'  : > {shlex.quote(str(b_released))}\n'
+            'fi\n'
+            'exec "$@"\n'
+        )
+        ov_driver.chmod(ov_driver.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ov_clang = case / 'clang-overlap-gate.sh'
+        ov_clang.write_text(
+            '#!/bin/sh\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    */library.ll)\n'
+            '      wdir=$(dirname "$arg")\n'
+            '      if grep -q \'"crate_id":"lib-a/0.1.0/library"\' "$wdir/contract.json" 2>/dev/null; then\n'
+            f'        for cand in {shlex.quote(str(b_ov))}/invocations/*/jobs/library-prelude-lib-b/result.json; do\n'
+            '          if [ -f "$cand" ]; then echo "checked B finished before native A" >&2; exit 72; fi\n'
+            '        done\n'
+            f'        : > {shlex.quote(str(a_entered_clang))}\n'
+            '        i=0\n'
+            '        lib_b_res=""\n'
+            '        while [ "$i" -lt 400 ]; do\n'
+            f'          for cand in {shlex.quote(str(b_ov))}/invocations/*/jobs/library-prelude-lib-b/result.json; do\n'
+            '            if [ -f "$cand" ]; then lib_b_res="$cand"; break; fi\n'
+            '          done\n'
+            '          if [ -n "$lib_b_res" ]; then break; fi\n'
+            '          /bin/sleep 0.05\n'
+            '          i=$((i + 1))\n'
+            '        done\n'
+            '        if [ -z "$lib_b_res" ]; then echo "waiting for checked B timed out" >&2; exit 73; fi\n'
+            f'        if [ ! -f {shlex.quote(str(b_released))} ]; then echo "checked B bypassed gate" >&2; exit 74; fi\n'
+            '        inv_jobs=$(dirname "$(dirname "$lib_b_res")")\n'
+            '        nat_b_cmd=0; nat_b_res=0; tgt_a_cmd=0; tgt_a_res=0\n'
+            '        if [ -d "$inv_jobs/native-prelude-lib-b/commands" ]; then nat_b_cmd=1; fi\n'
+            '        if [ -f "$inv_jobs/native-prelude-lib-b/result.json" ]; then nat_b_res=1; fi\n'
+            '        if [ -d "$inv_jobs/target-e-alpha/commands" ]; then tgt_a_cmd=1; fi\n'
+            '        if [ -f "$inv_jobs/target-e-alpha/result.json" ]; then tgt_a_res=1; fi\n'
+            f'        printf "lib_b_res=%s nat_b_cmd=%s nat_b_res=%s tgt_a_cmd=%s tgt_a_res=%s\\n" "$([ -n "$lib_b_res" ] && echo 1 || echo 0)" "$nat_b_cmd" "$nat_b_res" "$tgt_a_cmd" "$tgt_a_res" > {shlex.quote(str(ov_witness))}\n'
+            '        /bin/sleep 0.05\n'
+            '      fi\n'
+            '      ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec {shlex.quote(clang_real)} "$@"\n'
+        )
+        ov_clang.chmod(ov_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ov_backend_args = (
+            [*backend_args, '--backend-crate', 'lib-a/0.1.0/library=llvm']
+            if backend == 'mlf-ncg' else list(backend_args)
+        )
+        run([manager, '--manifest', root, '--compiler', compiler, '--clang', ov_clang,
+             '--offline', '--locked', *ov_backend_args, '--jobs', '4',
+             '--cache-dir', case / 'mp2a-overlap-cache', '--build-dir', b_ov,
+             'build', '--target', 'alpha'], case, env=ov_env)
+        rep_ov = json.loads((b_ov / 'build-report.json').read_bytes())
+        _, out_ov = check_evidence_common(rep_ov, 4, expect_external_runner=False)
+        require(a_entered_clang.is_file() and b_released.is_file() and ov_witness.is_file()
+                and ov_witness.read_text().strip() == 'lib_b_res=1 nat_b_cmd=0 nat_b_res=0 tgt_a_cmd=0 tgt_a_res=0',
+                f'overlap gate witness failed: {ov_witness.read_text() if ov_witness.exists() else "missing"}')
+        tasks_ov = {t['id']: t for t in out_ov['tasks']}
+        t_na = tasks_ov['native-prelude-lib-a']
+        t_lb = tasks_ov['library-prelude-lib-b']
+        t_nb = tasks_ov['native-prelude-lib-b']
+        t_nc = tasks_ov['native-prelude-lib-c']
+        t_ta = tasks_ov['target-e-alpha']
+        require(t_na['finished_seconds'] > t_na['started_seconds'] and t_lb['finished_seconds'] > t_lb['started_seconds'],
+                f'expected strictly positive durations: na={t_na}, lb={t_lb}')
+        require(max(t_na['started_seconds'], t_lb['started_seconds']) < min(t_na['finished_seconds'], t_lb['finished_seconds']),
+                f'native(lib-a) and library(lib-b) did not overlap in wall time: na={t_na}, lb={t_lb}')
+        require(t_nb['started_seconds'] >= t_na['finished_seconds']
+                and t_nb['started_seconds'] >= t_lb['finished_seconds'],
+                f'native(lib-b) started before prerequisites finished: na={t_na}, lb={t_lb}, nb={t_nb}')
+        require(t_ta['started_seconds'] >= t_na['finished_seconds']
+                and t_ta['started_seconds'] >= t_nb['finished_seconds']
+                and t_ta['started_seconds'] >= t_nc['finished_seconds'],
+                f'target-e-alpha started before native libraries finished: na={t_na}, nb={t_nb}, nc={t_nc}, ta={t_ta}')
+
+        # 8c: P0-1/P0-2 native(A) true clang failure (must fail, NOT downgrade to unsupported;
+        #     downstream native(B)/target/emit/object/link/assemble MUST be blocked/125/pid=0/0-ts/no result.json).
+        b_nf = case / 'mp2a-native-fail-build'
+        nf_cache = case / 'mp2a-native-fail-cache'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *ov_backend_args, '--jobs', '4', '--cache-dir', nf_cache, '--build-dir', b_nf,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        prior_nf_alpha = (b_nf / f'bin/alpha{exe}').read_bytes()
+        rep_nf_warm = json.loads((b_nf / 'build-report.json').read_bytes())
+        # Remove native-prelude-lib-a cache dir so only native-prelude-lib-a rebuilds and fails
+        na_key = next(r['key'] for r in rep_nf_warm['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        shutil.rmtree(nf_cache / na_key)
+        nf_clang = case / 'clang-native-fail.sh'
+        nf_clang.write_text(
+            '#!/bin/sh\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    */library.ll)\n'
+            '      wdir=$(dirname "$arg")\n'
+            '      if grep -q \'"crate_id":"lib-a/0.1.0/library"\' "$wdir/contract.json" 2>/dev/null; then\n'
+            '        echo "simulated native(lib-a) clang failure" >&2\n'
+            '        exit 19\n'
+            '      fi\n'
+            '      ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec {shlex.quote(clang_real)} "$@"\n'
+        )
+        nf_clang.chmod(nf_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        run([manager, '--manifest', root, '--compiler', compiler, '--clang', nf_clang,
+             '--offline', '--locked', *ov_backend_args, '--jobs', '4',
+             '--cache-dir', nf_cache, '--build-dir', b_nf,
+             'build', '--target', 'alpha'], case, success=False, env=clean_env)
+        rep_nf = json.loads((b_nf / 'build-report.json').read_bytes())
+        require(not rep_nf['complete'], 'failed native(A) build must not mark report complete')
+        inv_nf = Path(rep_nf['scheduler'][-1]['plan']).parent
+        tasks_nf = {t['id']: t for t in rep_nf['scheduler_results'][-1]['tasks']}
+        require(tasks_nf['native-prelude-lib-a']['state'] == 'failed' and tasks_nf['native-prelude-lib-a']['exit_code'] == 19,
+                f'native-prelude-lib-a must fail with exit 19 (not unsupported): {tasks_nf}')
+        for blocked_id in (
+            'native-prelude-lib-b', 'native-prelude-lib-c',
+            'target-e-alpha', 'emit-e-alpha', 'object-e-alpha', 'link-e-alpha', 'assemble-e-alpha',
+        ):
+            bt = tasks_nf[blocked_id]
+            require(bt['state'] == 'blocked' and bt['exit_code'] == 125 and bt['pid'] == 0
+                    and bt['started_seconds'] == 0 and bt['finished_seconds'] == 0
+                    and not (inv_nf / 'jobs' / blocked_id / 'result.json').exists()
+                    and not (inv_nf / 'jobs' / blocked_id / 'build-report.json').exists()
+                    and not any(c.get('job_id') == blocked_id for c in rep_nf.get('commands', [])),
+                    f'downstream {blocked_id} of failed native-prelude-lib-a violated blocked invariants: {bt}')
+        require((b_nf / f'bin/alpha{exe}').read_bytes() == prior_nf_alpha,
+                'failed native(A) build modified previously published binary')
+        require(not [p for p in nf_cache.iterdir() if '.work-' in p.name],
+                'failed native(A) build leaked .work- dirs')
+        require(not list((inv_nf / 'jobs').rglob('native-req-*')),
+                'failed native(A) build leaked native-req-* dirs')
+
+        # 8d: P0-2 Legal LLVM unsupported (type-only library crate with 0 value exports):
+        #     native job succeeds with status=="unsupported", no unit.o/unfoldings.mlfu,
+        #     downstream emit/link deterministically selects ir, warm rerun hits cached:true.
+        manifest(case / 'type_only_lib', 'type-only-lib', library={'modules': {'TypeOnly': 'TypeOnly.emlf'}})
+        (case / 'type_only_lib' / 'TypeOnly.emlf').write_text(
+            'module TypeOnly (Marker(..)) where\ndata Marker = MkMarker Int\n'
+        )
+        root_unsup = manifest(
+            case / 'unsup_app', 'unsup-app',
+            dependencies={'type-only-lib': {'path': '../type_only_lib'}},
+            executables={'uapp': {'main': 'Main.emlf'}},
+        )
+        (case / 'unsup_app' / 'Main.emlf').write_text(
+            'module Main where\nimport TypeOnly (Marker(..))\n'
+            'unpack :: Marker -> Int\nunpack (MkMarker x) = x\n'
+            'main = printInt (unpack (MkMarker 77))\n'
+        )
+        run([manager, '--manifest', root_unsup, '--compiler', compiler, '--offline', 'lock'], case, env=clean_env)
+        unsup_cache = case / 'unsup-cache'
+        b_unsup = case / 'unsup-cold'
+        run([manager, '--manifest', root_unsup, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', unsup_cache, '--build-dir', b_unsup,
+             'build', '--target', 'uapp'], case, env=clean_env)
+        rep_unsup = json.loads((b_unsup / 'build-report.json').read_bytes())
+        inv_unsup, _ = check_evidence_common(rep_unsup, 2, expect_external_runner=False)
+        unsup_res = json.loads((inv_unsup / 'jobs/native-prelude-type-only-lib/result.json').read_bytes())['result']
+        require(unsup_res.get('status') == 'unsupported', f'expected unsupported native status: {unsup_res}')
+        unsup_dir = Path(unsup_res['artifact'])
+        require(not (unsup_dir / 'unit.o').exists() and not (unsup_dir / 'unfoldings.mlfu').exists(),
+                f'unsupported native artifact must not contain unit.o or unfoldings.mlfu: {list(unsup_dir.iterdir())}')
+        link_modes = [
+            m for m in rep_unsup.get('dependency_modes', [])
+            if m.get('stage') == 'link' and m.get('dependency') == 'type-only-lib/0.1.0/library'
+        ]
+        require(bool(link_modes) and all(m.get('mode') == 'ir' and 'no value exports' in m.get('reason', '') for m in link_modes),
+                f'expected deterministic IR fallback for legal unsupported library: {link_modes}')
+        require(run([b_unsup / f'bin/uapp{exe}'], case).stdout == b'77\n', 'uapp output')
+        b_unsup_warm = case / 'unsup-warm'
+        run([manager, '--manifest', root_unsup, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', unsup_cache, '--build-dir', b_unsup_warm,
+             'build', '--target', 'uapp'], case, env=clean_env)
+        rep_unsup_warm = json.loads((b_unsup_warm / 'build-report.json').read_bytes())
+        check_evidence_common(rep_unsup_warm, 2, expect_external_runner=False)
+        require(all(r['cached'] for r in rep_unsup_warm['builds']),
+                f'warm rerun of legal unsupported library must hit cache: {rep_unsup_warm["builds"]}')
+
+        # 8e: P0-3 Tampering ONLY artifact.json.inputs on a cached LLVM native artifact
+        #     (keeping key, files, native.json intact) -> pipelined j=2 MUST reject & rebuild cleanly!
+        b_tamp_in = case / 'mp2a-tamper-inputs-warm'
+        tamp_in_cache = case / 'mp2a-tamper-inputs-cache'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', tamp_in_cache, '--build-dir', b_tamp_in,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_ti = json.loads((b_tamp_in / 'build-report.json').read_bytes())
+        ti_key = next(r['key'] for r in rep_ti['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        ti_stamp_path = tamp_in_cache / ti_key / 'artifact.json'
+        ti_orig_bytes = ti_stamp_path.read_bytes()
+        ti_doc = json.loads(ti_orig_bytes)
+        ti_doc['inputs']['tampered_field'] = 'poison'
+        ti_stamp_path.write_text(json.dumps(ti_doc, separators=(',', ':')) + '\n')
+        b_tamp_rebuild = case / 'mp2a-tamper-inputs-rebuild'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', tamp_in_cache, '--build-dir', b_tamp_rebuild,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_ti_reb = json.loads((b_tamp_rebuild / 'build-report.json').read_bytes())
+        check_evidence_common(rep_ti_reb, 2, expect_external_runner=False)
+        ti_reb_row = next(r for r in rep_ti_reb['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        require(not ti_reb_row['cached'],
+                f'P0-3 failure: tampered artifact.json.inputs was reused instead of rebuilt: {ti_reb_row}')
+        require('tampered_field' not in json.loads(ti_stamp_path.read_bytes())['inputs'],
+                'rebuilt artifact.json.inputs still contained poison field')
+        b_tamp_clean_warm = case / 'mp2a-tamper-inputs-clean-warm'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', tamp_in_cache, '--build-dir', b_tamp_clean_warm,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_ti_cw = json.loads((b_tamp_clean_warm / 'build-report.json').read_bytes())
+        require(all(r['cached'] for r in rep_ti_cw['builds']),
+                'clean warm build after tampered-inputs rebuild unexpectedly rebuilt')
+
+        # 8f: Post-schedule tamper of a native job's artifact BEFORE finish -> rejected, prior bin/ preserved
+        tamper_native_script = case / 'tamper_native_artifact.py'
+        tamper_native_script.write_text(
+            'import json, os, pathlib\n'
+            'rep = json.loads(pathlib.Path(os.environ["MLF_BUILD_REPORT"]).read_text())\n'
+            'inv = pathlib.Path(rep["scheduler"][-1]["plan"]).parent\n'
+            'res = json.loads((inv / "jobs/native-prelude-lib-a/result.json").read_text())["result"]\n'
+            'stamp_path = pathlib.Path(res["artifact"]) / "artifact.json"\n'
+            'doc = json.loads(stamp_path.read_text())\n'
+            'doc["inputs"]["post_schedule_tamper"] = True\n'
+            'stamp_path.write_text(json.dumps(doc, separators=(",", ":")) + "\\n")\n'
+        )
+        root_ntamp = manifest(
+            case / 'app_ntamp', 'native-tamper-app',
+            dependencies={'lib-a': {'path': '../lib_a'}},
+            executables={'ok': {'main': 'Ok.emlf'}},
+            tests={'tamper-native': {'requires': ['ok'], 'command': [sys.executable, str(tamper_native_script)]}},
+        )
+        (case / 'app_ntamp' / 'Ok.emlf').write_text('module Main where\nimport LibA (aVal)\nmain = printInt aVal\n')
+        run([manager, '--manifest', root_ntamp, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
+        b_nt = case / 'ntamp-build'
+        nt_cache = case / 'ntamp-cache'
+        run([manager, '--manifest', root_ntamp, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', nt_cache, '--build-dir', b_nt,
+             'build', '--target', 'ok'], case, env=clean_env)
+        prior_nt_ok = (b_nt / f'bin/ok{exe}').read_bytes()
+        nt_fail = run([manager, '--manifest', root_ntamp, '--compiler', compiler, '--offline', '--locked',
+                       *backend_args, '--jobs', '2', '--cache-dir', nt_cache, '--build-dir', b_nt,
+                       'test', '--target', 'tamper-native'], case, success=False, env=clean_env)
+        require(b'worker artifact changed during build/test' in nt_fail.stderr,
+                f'post-schedule native artifact tamper not rejected: {nt_fail.stderr}')
+        require((b_nt / f'bin/ok{exe}').read_bytes() == prior_nt_ok,
+                'post-schedule native artifact tamper modified previously published binary')
+
+        # 8g: P0-A Mixed PGO dependency chain and All-PGO under LLVM:
+        #     Normal target plainapp depends on A (pgo-shared, split); PGO target
+        #     pgoapp depends on B (pgo-only-lib, unsplit retained), where B imports A.
+        #     B MUST wait on native-prelude-pgo-shared (while passing only ordered checked
+        #     paths into compilation), produce byte-identical cache keys to j=1, and be
+        #     blocked if native-prelude-pgo-shared fails. All-PGO does NOT split at all.
+        manifest(case / 'pgo_shared', 'pgo-shared', library={'modules': {'PgoShared': 'PgoShared.emlf'}})
+        (case / 'pgo_shared' / 'PgoShared.emlf').write_text('module PgoShared (sVal) where\nsVal = 10\n')
+        manifest(
+            case / 'pgo_only_lib', 'pgo-only-lib',
+            dependencies={'pgo-shared': {'path': '../pgo_shared'}},
+            library={'modules': {'PgoOnly': 'PgoOnly.emlf'}},
+        )
+        (case / 'pgo_only_lib' / 'PgoOnly.emlf').write_text(
+            'module PgoOnly (pVal) where\nimport PgoShared (sVal)\npVal = sVal + 20\n'
+        )
+        manifest(case / 'plain_only_lib', 'plain-only-lib', library={'modules': {'PlainOnly': 'PlainOnly.emlf'}})
+        (case / 'plain_only_lib' / 'PlainOnly.emlf').write_text('module PlainOnly (qVal) where\nqVal = 30\n')
+        root_mpgo = manifest(
+            case / 'mpgo_app', 'mpgo-app',
+            dependencies={
+                'pgo-shared': {'path': '../pgo_shared'},
+                'pgo-only-lib': {'path': '../pgo_only_lib'},
+                'plain-only-lib': {'path': '../plain_only_lib'},
+            },
+            executables={
+                'pgoapp': {'main': 'PgoMain.emlf', 'dependencies': ['pgo-shared', 'pgo-only-lib']},
+                'plainapp': {'main': 'PlainMain.emlf', 'dependencies': ['pgo-shared', 'plain-only-lib']},
+            },
+        )
+        (case / 'mpgo_app' / 'PgoMain.emlf').write_text(
+            'module Main where\nimport PgoShared (sVal)\nimport PgoOnly (pVal)\nmain = printInt (sVal + pVal)\n'
+        )
+        (case / 'mpgo_app' / 'PlainMain.emlf').write_text(
+            'module Main where\nimport PgoShared (sVal)\nimport PlainOnly (qVal)\nmain = printInt (sVal + qVal)\n'
+        )
+        run([manager, '--manifest', root_mpgo, '--compiler', compiler, '--offline', 'lock'], case, env=clean_env)
+        b_mpgo_j1 = case / 'mpgo-mixed-j1'
+        mpgo_cache = case / 'mpgo-cache'
+        run([manager, '--manifest', root_mpgo, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--pgo-generate', 'pgoapp', '--jobs', '1',
+             '--cache-dir', mpgo_cache, '--build-dir', b_mpgo_j1,
+             'build', '--target', 'pgoapp', '--target', 'plainapp'], case, env=clean_env)
+        rep_mpgo_j1 = json.loads((b_mpgo_j1 / 'build-report.json').read_bytes())
+        mpgo_j1_nat_keys = {
+            r['key'] for r in rep_mpgo_j1['builds'] if r['kind'] == 'native crate library'
+        }
+        shutil.rmtree(mpgo_cache)
+        b_mpgo = case / 'mpgo-mixed'
+        run([manager, '--manifest', root_mpgo, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--pgo-generate', 'pgoapp', '--jobs', '4',
+             '--cache-dir', mpgo_cache, '--build-dir', b_mpgo,
+             'build', '--target', 'pgoapp', '--target', 'plainapp'], case, env=clean_env)
+        rep_mpgo = json.loads((b_mpgo / 'build-report.json').read_bytes())
+        _, out_mpgo = check_evidence_common(rep_mpgo, 4, expect_external_runner=False)
+        mpgo_jobs = {j['id']: j for j in rep_mpgo['scheduler'][0]['jobs']}
+        mpgo_tasks = {t['id']: t for t in out_mpgo['tasks']}
+        require('native-prelude-pgo-shared' in mpgo_jobs and 'native-prelude-plain-only-lib' in mpgo_jobs,
+                f'mixed PGO must pipeline non-PGO reachable libs: {list(mpgo_jobs)}')
+        require('native-prelude-pgo-only-lib' not in mpgo_jobs,
+                f'mixed PGO must NOT pipeline PGO-only lib: {list(mpgo_jobs)}')
+        require(not mpgo_jobs['library-prelude-pgo-only-lib'].get('native-pipelined', False),
+                'PGO-only library must not set native-pipelined')
+        require(mpgo_jobs['library-prelude-pgo-only-lib'].get('checked-dependencies') == ['library-prelude-pgo-shared']
+                and mpgo_jobs['library-prelude-pgo-only-lib']['dependencies'] == ['library-prelude-pgo-shared', 'native-prelude-pgo-shared'],
+                f'P0-A: retained PGO-only lib B must wait on split provider native A: {mpgo_jobs["library-prelude-pgo-only-lib"]}')
+        require(mpgo_tasks['library-prelude-pgo-only-lib']['started_seconds'] >= mpgo_tasks['native-prelude-pgo-shared']['finished_seconds'],
+                f'P0-A: retained PGO-only lib B started before native A finished: {mpgo_tasks}')
+        require('native-prelude-pgo-shared' not in mpgo_jobs['target-e-pgoapp']['dependencies']
+                and 'checked-dependencies' not in mpgo_jobs['target-e-pgoapp'],
+                f'PGO target must not wait on native-prelude-pgo-shared: {mpgo_jobs["target-e-pgoapp"]}')
+        require('native-prelude-pgo-shared' in mpgo_jobs['target-e-plainapp']['dependencies']
+                and 'native-prelude-plain-only-lib' in mpgo_jobs['target-e-plainapp']['dependencies'],
+                f'non-PGO target must depend on native libs: {mpgo_jobs["target-e-plainapp"]}')
+        mpgo_j4_nat_keys = {
+            r['key'] for r in rep_mpgo['builds'] if r['kind'] == 'native crate library'
+        }
+        require(mpgo_j4_nat_keys == mpgo_j1_nat_keys,
+                f'P0-A: mixed PGO native keys drifted vs j=1: j1={mpgo_j1_nat_keys}, j4={mpgo_j4_nat_keys}')
+        require(run([b_mpgo / f'bin/pgoapp{exe}'], case).stdout == b'40\n', 'mixed PGO pgoapp output')
+        require(run([b_mpgo / f'bin/plainapp{exe}'], case).stdout == b'40\n', 'mixed PGO plainapp output')
+        # P0-A failure propagation: failing native-prelude-pgo-shared must block retained library-prelude-pgo-only-lib
+        mpgo_fail_cache = case / 'mpgo-fail-cache'
+        b_mpgo_fail = case / 'mpgo-fail-build'
+        mpgo_fail_clang = case / 'clang-mpgo-fail.sh'
+        mpgo_fail_clang.write_text(
+            '#!/bin/sh\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    */library.ll)\n'
+            '      wdir=$(dirname "$arg")\n'
+            '      if grep -q \'"crate_id":"pgo-shared/0.1.0/library"\' "$wdir/contract.json" 2>/dev/null; then\n'
+            '        echo "simulated native(pgo-shared) failure" >&2\n'
+            '        exit 29\n'
+            '      fi\n'
+            '      ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec {shlex.quote(clang_real)} "$@"\n'
+        )
+        mpgo_fail_clang.chmod(mpgo_fail_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        run([manager, '--manifest', root_mpgo, '--compiler', compiler, '--clang', mpgo_fail_clang,
+             '--offline', '--locked', '--backend=llvm', '--pgo-generate', 'pgoapp', '--jobs', '4',
+             '--cache-dir', mpgo_fail_cache, '--build-dir', b_mpgo_fail,
+             'build', '--target', 'pgoapp', '--target', 'plainapp'], case, success=False, env=clean_env)
+        rep_mpgo_fail = json.loads((b_mpgo_fail / 'build-report.json').read_bytes())
+        tasks_mpgo_fail = {t['id']: t for t in rep_mpgo_fail['scheduler_results'][-1]['tasks']}
+        require(tasks_mpgo_fail['native-prelude-pgo-shared']['state'] == 'failed'
+                and tasks_mpgo_fail['native-prelude-pgo-shared']['exit_code'] == 29,
+                f'expected native-prelude-pgo-shared exit 29: {tasks_mpgo_fail}')
+        require(tasks_mpgo_fail['library-prelude-pgo-only-lib']['state'] == 'blocked'
+                and tasks_mpgo_fail['library-prelude-pgo-only-lib']['exit_code'] == 125
+                and tasks_mpgo_fail['library-prelude-pgo-only-lib']['pid'] == 0,
+                f'P0-A: retained library-prelude-pgo-only-lib was not blocked by failed native-prelude-pgo-shared: {tasks_mpgo_fail["library-prelude-pgo-only-lib"]}')
+        b_allpgo = case / 'mpgo-all'
+        run([manager, '--manifest', root_mpgo, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--pgo-generate', 'pgoapp', '--jobs', '2',
+             '--cache-dir', case / 'mpgo-all-cache', '--build-dir', b_allpgo,
+             'build', '--target', 'pgoapp'], case, env=clean_env)
+        rep_allpgo = json.loads((b_allpgo / 'build-report.json').read_bytes())
+        check_evidence_common(rep_allpgo, 2, expect_external_runner=False)
+        require(not any(j['kind'] == 'native' for j in rep_allpgo['scheduler'][0]['jobs']),
+                f'all-PGO build must not emit any native jobs: {rep_allpgo["scheduler"][0]["jobs"]}')
+
+        # 8h: P1-3 Bidirectional mixed backends (llvm+mlf-ncg override AND mlf-ncg+llvm override)
+        for mb_label, mb_flags in (
+            ('llvm-plus-ncg', ['--backend=llvm', '--backend-crate', 'lib-a/0.1.0/library=mlf-ncg']),
+            ('ncg-plus-llvm', ['--backend=mlf-ncg', '--backend-crate', 'lib-a/0.1.0/library=llvm']),
+        ):
+            mb_cache = case / f'mb-cache-{mb_label}'
+            b_mb1 = case / f'mb-j1-{mb_label}'
+            b_mb4 = case / f'mb-j4-{mb_label}'
+            run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+                 *mb_flags, '--jobs', '1', '--cache-dir', mb_cache, '--build-dir', b_mb1,
+                 'build', '--target', 'alpha'], case, env=clean_env)
+            shutil.rmtree(mb_cache)
+            run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+                 *mb_flags, '--jobs', '4', '--cache-dir', mb_cache, '--build-dir', b_mb4,
+                 'build', '--target', 'alpha'], case, env=clean_env)
+            rep_mb4 = json.loads((b_mb4 / 'build-report.json').read_bytes())
+            check_evidence_common(rep_mb4, 4, expect_external_runner=False)
+            cg_backends = {
+                row.get('crate_id'): row.get('backend')
+                for row in rep_mb4.get('codegen', [])
+                if row.get('kind') in ('library-object', 'library-llvm')
+            }
+            exp_a = 'mlf-ncg' if mb_label == 'llvm-plus-ncg' else 'llvm'
+            exp_b = 'llvm' if mb_label == 'llvm-plus-ncg' else 'mlf-ncg'
+            require(cg_backends.get('lib-a/0.1.0/library') == exp_a and cg_backends.get('lib-b/0.1.0/library') == exp_b,
+                    f'{mb_label}: expected bidirectional codegen proofs ({exp_a}/{exp_b}), got {cg_backends}')
+            require((b_mb1 / f'bin/alpha{exe}').read_bytes() == (b_mb4 / f'bin/alpha{exe}').read_bytes(),
+                    f'{mb_label}: j=1 vs j=4 mixed-backend binary differed')
+
+        # 8i: P0-B / P1-C Real unmodified v1 mlf-build-runner replay of a pipelined plan.bin:
+        #     exact ordered task, edge, plan/invocation digest, and full artifact parity,
+        #     plus negative controls for cached-provenance mismatch, opposite-variant
+        #     receipt substitution, wrong-target/cache-dir substitution, and cross-crate receipt substitution.
+        def parse_plan_bin_tasks(plan_bytes):
+            fields = plan_bytes.decode('utf-8').split('\0')[:-1]
+            require(fields[0] == 'MLF_BUILD_PLAN' and fields[1] == '1', f'bad plan header: {fields[:5]}')
+            count = int(fields[4])
+            idx = 5
+            parsed = []
+            for _ in range(count):
+                tid = fields[idx]
+                dep_n = int(fields[idx + 2])
+                deps = fields[idx + 3:idx + 3 + dep_n]
+                idx += 3 + dep_n
+                idx += 4  # cwd, stdin, stdout, stderr
+                argc = int(fields[idx])
+                idx += 1 + argc
+                parsed.append((tid, deps))
+            require(idx == len(fields), f'trailing fields in plan.bin: {idx} != {len(fields)}')
+            return parsed
+
+        b_rep = case / 'mp2a-v1-replay'
+        rep_cache = case / 'mp2a-v1-replay-cache'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '4', '--cache-dir', rep_cache, '--build-dir', b_rep,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_src = json.loads((b_rep / 'build-report.json').read_bytes())
+        inv_rep, orig_rep_out = check_evidence_common(rep_src, 4, expect_external_runner=False)
+        sched_jobs_src = rep_src['scheduler'][0]['jobs']
+        plan_edges = parse_plan_bin_tasks((inv_rep / 'plan.bin').read_bytes())
+        require(plan_edges == [(j['id'], j['dependencies']) for j in sched_jobs_src],
+                f'plan.bin task/edge order mismatch: {plan_edges}')
+        orig_job_keys = {
+            j['id']: (
+                json.loads((inv_rep / 'jobs' / j['id'] / 'result.json').read_bytes())['result']['key'],
+                json.loads((inv_rep / 'jobs' / j['id'] / 'result.json').read_bytes())['result']['files'],
+            )
+            for j in sched_jobs_src
+        }
+        orig_rep_nat = {
+            row['key']: {
+                str(p.relative_to(rep_cache / row['key'])): p.read_bytes()
+                for p in sorted((rep_cache / row['key']).rglob('*')) if p.is_file()
+            }
+            for row in rep_src['builds'] if row['kind'] == 'native crate library'
+        }
+        # Clear job receipts and native cache entries so v1 mlf-build-runner truly re-executes __build-worker!
+        for row in rep_src['builds']:
+            if row['kind'] == 'native crate library':
+                shutil.rmtree(rep_cache / row['key'], ignore_errors=True)
+        for jdir in (inv_rep / 'jobs').iterdir():
+            for fname in ('result.json', 'build-report.json'):
+                fp = jdir / fname
+                if fp.exists():
+                    fp.unlink()
+        replay_res_path = inv_rep / 'replay-result.json'
+        run([real_runner, inv_rep / 'plan.bin', replay_res_path], case, env=clean_env)
+        replay_out = json.loads(replay_res_path.read_bytes())
+        require(replay_out.get('complete') is True and replay_out.get('exit_code') == 0,
+                f'v1 mlf-build-runner replay of pipelined plan failed: {replay_out}')
+        require(replay_out.get('invocation_id') == orig_rep_out.get('invocation_id')
+                and replay_out.get('plan_digest') == orig_rep_out.get('plan_digest'),
+                f'v1 replay invocation/plan digest mismatch: {replay_out}')
+        require([t['id'] for t in replay_out['tasks']] == [t['id'] for t in orig_rep_out['tasks']]
+                and [t['id'] for t in replay_out['tasks']] == [j['id'] for j in sched_jobs_src],
+                'v1 replay ordered task list drifted from original schedule')
+        require(all(t['state'] == 'succeeded' for t in replay_out['tasks']),
+                f'v1 replay did not succeed all pipelined tasks: {replay_out}')
+        replayed_job_keys = {
+            j['id']: (
+                json.loads((inv_rep / 'jobs' / j['id'] / 'result.json').read_bytes())['result']['key'],
+                json.loads((inv_rep / 'jobs' / j['id'] / 'result.json').read_bytes())['result']['files'],
+            )
+            for j in sched_jobs_src
+        }
+        require(replayed_job_keys == orig_job_keys,
+                f'v1 replay artifact keys/digests differed from original: {replayed_job_keys} != {orig_job_keys}')
+        for nid in ('native-prelude-lib-a', 'native-prelude-lib-b', 'native-prelude-lib-c'):
+            nres = json.loads((inv_rep / 'jobs' / nid / 'result.json').read_bytes())['result']
+            require(not nres.get('cached', True) and nres.get('status') == 'eligible',
+                    f'v1 replay did not freshly execute {nid} via __build-worker: {nres}')
+        replayed_rep_nat = {
+            row['key']: {
+                str(p.relative_to(rep_cache / row['key'])): p.read_bytes()
+                for p in sorted((rep_cache / row['key']).rglob('*')) if p.is_file()
+            }
+            for row in rep_src['builds'] if row['kind'] == 'native crate library'
+        }
+        require(replayed_rep_nat == orig_rep_nat,
+                'v1 mlf-build-runner replay produced different native library artifacts than in-process-concurrent')
+        inv_id_rep = rep_src['scheduler'][0]['invocation_id']
+        nat_a_res_path = inv_rep / 'jobs/native-prelude-lib-a/result.json'
+        nat_a_rep_path = inv_rep / 'jobs/native-prelude-lib-a/build-report.json'
+        nat_a_orig_res = nat_a_res_path.read_bytes()
+        nat_a_orig_rep = nat_a_rep_path.read_bytes()
+        nat_b_res_path = inv_rep / 'jobs/native-prelude-lib-b/result.json'
+        nat_b_rep_path = inv_rep / 'jobs/native-prelude-lib-b/build-report.json'
+        nat_b_orig_res = nat_b_res_path.read_bytes()
+        nat_b_orig_rep = nat_b_rep_path.read_bytes()
+        # Negative 1: cached-provenance mismatch (flip cached in result.json while build-report.json disagrees)
+        lib_a_res_path = inv_rep / 'jobs/library-prelude-lib-a/result.json'
+        lib_a_orig_bytes = lib_a_res_path.read_bytes()
+        lib_a_res_doc = json.loads(lib_a_orig_bytes)
+        lib_a_res_doc['result']['cached'] = not lib_a_res_doc['result']['cached']
+        lib_a_res_path.write_text(json.dumps(lib_a_res_doc, separators=(',', ':')) + '\n')
+        bad_worker_cached = run([manager, '__build-worker', inv_rep / 'context.json',
+                                 inv_id_rep, 'native-prelude-lib-a'],
+                                case, success=False, env=clean_env)
+        require(b'invalid worker cached provenance' in bad_worker_cached.stderr
+                or b'invalid checked library receipt' in bad_worker_cached.stderr,
+                f'mismatched cached provenance was not rejected: {bad_worker_cached.stderr}')
+        lib_a_res_path.write_bytes(lib_a_orig_bytes)
+        nat_a_rep_path.write_bytes(nat_a_orig_rep)
+
+        # Negative 1b: the embedded reports still carry the exact original rows.
+        reject_missing_provenance(manager, case, rep_src['scheduler'][0], 'library-prelude-lib-a',
+                                  'native-prelude-lib-a', 'crates', clean_env)
+        reject_missing_provenance(manager, case, rep_src['scheduler'][0], 'target-e-alpha',
+                                  'emit-e-alpha', 'crates', clean_env)
+
+        # Negative 2: wrong-cache-dir / wrong-target native receipt
+        wrong_cache_dir = case / 'wrong-cache-shadow'
+        wrong_cache_dir.mkdir()
+        nat_a_doc = json.loads(nat_a_orig_res)
+        nat_a_key = nat_a_doc['result']['key']
+        shutil.copytree(rep_cache / nat_a_key, wrong_cache_dir / nat_a_key)
+        nat_a_doc['result']['artifact'] = str(wrong_cache_dir / nat_a_key)
+        nat_a_doc['result']['receipt'] = str(wrong_cache_dir / nat_a_key / 'artifact.json')
+        nat_a_res_path.write_text(json.dumps(nat_a_doc, separators=(',', ':')) + '\n')
+        bad_wrong_cache = run([manager, '__build-worker', inv_rep / 'context.json',
+                               inv_id_rep, 'native-prelude-lib-b'],
+                              case, success=False, env=clean_env)
+        require(b'worker artifact failed validation' in bad_wrong_cache.stderr
+                or b'native library receipt does not match' in bad_wrong_cache.stderr,
+                f'wrong-cache-dir native receipt was not rejected: {bad_wrong_cache.stderr}')
+        # Wrong-target mutation inside native receipt inputs
+        nat_a_doc2 = json.loads(nat_a_orig_res)
+        nat_a_doc2['result']['inputs']['target']['target_triple'] = 'wrong-target-triple'
+        nat_a_res_path.write_text(json.dumps(nat_a_doc2, separators=(',', ':')) + '\n')
+        bad_wrong_target = run([manager, '__build-worker', inv_rep / 'context.json',
+                                inv_id_rep, 'native-prelude-lib-b'],
+                               case, success=False, env=clean_env)
+        require(b'worker artifact failed validation' in bad_wrong_target.stderr
+                or b'native library receipt does not match' in bad_wrong_target.stderr,
+                f'wrong-target native receipt was not rejected: {bad_wrong_target.stderr}')
+        nat_a_res_path.write_bytes(nat_a_orig_res)
+        nat_b_rep_path.write_bytes(nat_b_orig_rep)
+
+        # Negative 3: substituted-receipt (native-prelude-lib-a substituted into native-prelude-lib-b)
+        sub_doc = json.loads(nat_a_orig_res)
+        sub_doc['id'] = 'native-prelude-lib-b'
+        nat_b_res_path.write_text(json.dumps(sub_doc, separators=(',', ':')) + '\n')
+        nat_b_rep_path.write_bytes(nat_a_orig_rep)
+        bad_sub_worker = run([manager, '__build-worker', inv_rep / 'context.json',
+                              inv_id_rep, 'target-e-alpha'],
+                             case, success=False, env=clean_env)
+        require(b'native library receipt does not match' in bad_sub_worker.stderr,
+                f'substituted native receipt was not rejected by target consumer: {bad_sub_worker.stderr}')
+        nat_b_res_path.write_bytes(nat_b_orig_res)
+        nat_b_rep_path.write_bytes(nat_b_orig_rep)
+
+        # Negative 4: P0-B opposite-variant native receipt substitution (no-prelude substituted into prelude)
+        manifest(case / 'dual_base', 'dual-base', library={'modules': {'DualBase': 'DualBase.emlf'}})
+        (case / 'dual_base' / 'DualBase.emlf').write_text(
+            '-- mlf:syntax mlf-haskell-v1\nmodule DualBase (dVal) where\ndVal = 17\n'
+        )
+        manifest(
+            case / 'dual_mid', 'dual-mid',
+            dependencies={'dual-base': {'path': '../dual_base'}},
+            library={'modules': {'DualMid': 'DualMid.emlf'}},
+        )
+        (case / 'dual_mid' / 'DualMid.emlf').write_text(
+            '-- mlf:syntax mlf-haskell-v1\nmodule DualMid (mVal) where\nimport MLF.Primitive\nimport DualBase (dVal)\nmVal = addInt dVal 5\n'
+        )
+        root_dual = manifest(
+            case / 'dual_app', 'dual-app',
+            dependencies={'dual-mid': {'path': '../dual_mid'}, 'dual-base': {'path': '../dual_base'}},
+            executables={
+                'normal': {'main': 'Normal.emlf'},
+                'bare': {'main': 'Bare.emlf', 'no-prelude': True},
+            },
+        )
+        (case / 'dual_app' / 'Normal.emlf').write_text(
+            '-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport MLF.Primitive\nimport DualMid (mVal)\nmain = printInt mVal\n'
+        )
+        (case / 'dual_app' / 'Bare.emlf').write_text(
+            '-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport MLF.Primitive\nimport DualMid (mVal)\nmain = printInt mVal\n'
+        )
+        run([manager, '--manifest', root_dual, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
+        b_dual = case / 'dual-build'
+        dual_cache = case / 'dual-cache'
+        # Build an older valid pair for each of base and mid in this very cache.
+        # Only base's source changes. Mid's own module and all tool inputs stay put.
+        base_source = case / 'dual_base/DualBase.emlf'
+        current_source = base_source.read_bytes()
+        old_build = case / 'dual-old'
+        try:
+            base_source.write_bytes(current_source.replace(b'dVal = 17', b'dVal = 18'))
+            run([manager, '--manifest', root_dual, '--compiler', compiler, '--offline', '--locked',
+                 *backend_args, '--jobs', '4', '--cache-dir', dual_cache, '--build-dir', old_build,
+                 'build', '--target', 'normal'], case, env=clean_env)
+        finally:
+            base_source.write_bytes(current_source)
+        old_inv, _ = check_evidence_common(json.loads((old_build / 'build-report.json').read_bytes()), 4,
+                                           expect_external_runner=False)
+        run([manager, '--manifest', root_dual, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '4', '--cache-dir', dual_cache, '--build-dir', b_dual,
+             'build'], case, env=clean_env)
+        rep_dual = json.loads((b_dual / 'build-report.json').read_bytes())
+        inv_dual, _ = check_evidence_common(rep_dual, 4, expect_external_runner=False)
+        inv_id_dual = rep_dual['scheduler'][0]['invocation_id']
+        # Substitute both checked and native receipts, including their genuine
+        # reports. Rebinding only the invocation envelope defeats a superficial
+        # identity check without corrupting either content-addressed artifact.
+        for package, changed in (('dual-base', 'sources'), ('dual-mid', 'dependencies')):
+            target_report = inv_dual / 'jobs/target-e-normal/build-report.json'
+            saved = {target_report: target_report.read_bytes()}
+            try:
+                for stage in ('library', 'native'):
+                    identity = f'{stage}-prelude-{package}'
+                    old_job = old_inv / 'jobs' / identity
+                    job = inv_dual / 'jobs' / identity
+                    res, rep = job / 'result.json', job / 'build-report.json'
+                    saved[res], saved[rep] = res.read_bytes(), rep.read_bytes()
+                    old = json.loads((old_job / 'result.json').read_bytes())
+                    active = json.loads(saved[res])
+                    require(old['result']['key'] != active['result']['key'], f'{identity} did not change')
+                    if stage == 'library':
+                        old_inputs = json.loads(Path(old['result']['receipt']).read_bytes())['inputs']
+                        inputs = json.loads(Path(active['result']['receipt']).read_bytes())['inputs']
+                        require(old_inputs.pop(changed) != inputs.pop(changed) and old_inputs == inputs,
+                                f'{identity} must differ only in scheduled {changed}')
+                    old['invocation_id'] = inv_id_dual
+                    res.write_text(json.dumps(old, separators=(',', ':')) + '\n')
+                    rep.write_bytes((old_job / 'build-report.json').read_bytes())
+                bad_pair = run([manager, '__build-worker', inv_dual / 'context.json', inv_id_dual, 'target-e-normal'],
+                               case, success=False, env=clean_env)
+                expected = f'checked library artifact does not match scheduled inputs: {package}/0.1.0/library'
+                require(expected.encode() in bad_pair.stderr,
+                        f'stale pair {package} was not rejected for {changed}: {bad_pair.stderr}')
+                if package == 'dual-base':
+                    # A checkout rollback cannot replace the initial snapshot
+                    # bound to context.json, even in an isolated replay worker.
+                    base_source.write_bytes(current_source.replace(b'dVal = 17', b'dVal = 18'))
+                    bad_snapshot = run([manager, '__build-worker', inv_dual / 'context.json',
+                                        inv_id_dual, 'native-prelude-dual-base'], case, success=False, env=clean_env)
+                    require(expected.encode() in bad_snapshot.stderr,
+                            f'replay accepted a different source snapshot: {bad_snapshot.stderr}')
+            finally:
+                base_source.write_bytes(current_source)
+                for path, data in saved.items():
+                    path.write_bytes(data)
+
+        bare_nat_res = json.loads((inv_dual / 'jobs/native-no-prelude-dual-base/result.json').read_bytes())
+        bare_nat_rep = (inv_dual / 'jobs/native-no-prelude-dual-base/build-report.json').read_bytes()
+        forged_pre = dict(bare_nat_res)
+        forged_pre['id'] = 'native-prelude-dual-base'
+        (inv_dual / 'jobs/native-prelude-dual-base/result.json').write_text(
+            json.dumps(forged_pre, separators=(',', ':')) + '\n'
+        )
+        (inv_dual / 'jobs/native-prelude-dual-base/build-report.json').write_bytes(bare_nat_rep)
+        dual_mid_rep_path = inv_dual / 'jobs/native-prelude-dual-mid/build-report.json'
+        dual_mid_orig_rep = dual_mid_rep_path.read_bytes()
+        bad_opp_nat = run([manager, '__build-worker', inv_dual / 'context.json',
+                           inv_id_dual, 'native-prelude-dual-mid'],
+                          case, success=False, env=clean_env)
+        require(b'native library receipt does not match' in bad_opp_nat.stderr,
+                f'P0-B: opposite-variant native receipt was NOT rejected by upstream native consumer: {bad_opp_nat.stderr}')
+        dual_mid_rep_path.write_bytes(dual_mid_orig_rep)
+        bad_opp_tgt = run([manager, '__build-worker', inv_dual / 'context.json',
+                           inv_id_dual, 'target-e-normal'],
+                          case, success=False, env=clean_env)
+        require(b'native library receipt does not match' in bad_opp_tgt.stderr,
+                f'P0-B: opposite-variant native receipt was NOT rejected by target consumer: {bad_opp_tgt.stderr}')
+
+        # 8j: Fallback boundaries: --link-mode ir on j=2 (0 native jobs, in-process-concurrent)
+        b_ir2 = case / 'mp2a-ir-j2'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--jobs', '2', '--cache-dir', case / 'mp2a-ir-j2-cache', '--build-dir', b_ir2,
+             'build', '--link-mode', 'ir', '--target', 'alpha'], case, env=clean_env)
+        rep_ir2 = json.loads((b_ir2 / 'build-report.json').read_bytes())
+        check_evidence_common(rep_ir2, 2, expect_external_runner=False)
+        require(not any(j['kind'] == 'native' for j in rep_ir2['scheduler'][0]['jobs']),
+                'ir link-mode must not emit native jobs')
+
+        # 8k: P0-D / P1-C Malformed native receipts, exact disk/stamp inventory & non-string digest safety:
+        #     (a) Stray unit.o dropped into legally unsupported LLVM native dir -> rejected & rebuilt cleanly
+        (unsup_dir / 'unit.o').write_bytes(b'stray-object')
+        b_unsup_stray = case / 'unsup-stray-rebuild'
+        run([manager, '--manifest', root_unsup, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', unsup_cache, '--build-dir', b_unsup_stray,
+             'build', '--target', 'uapp'], case, env=clean_env)
+        rep_unsup_stray = json.loads((b_unsup_stray / 'build-report.json').read_bytes())
+        check_evidence_common(rep_unsup_stray, 2, expect_external_runner=False)
+        unsup_stray_row = next(r for r in rep_unsup_stray['builds'] if r['job_id'] == 'native-prelude-type-only-lib')
+        require(not unsup_stray_row['cached'] and not (unsup_dir / 'unit.o').exists(),
+                f'stray unit.o in unsupported native dir was not rejected & cleaned: {unsup_stray_row}')
+
+        #     (b) Unlisted extra file in eligible native dir -> rejected by exact inventory & rebuilt
+        mal_cache = case / 'mp2a-malformed-cache'
+        b_mal_cold = case / 'mp2a-malformed-cold'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', mal_cache, '--build-dir', b_mal_cold,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_mal_cold = json.loads((b_mal_cold / 'build-report.json').read_bytes())
+        mal_key = next(r['key'] for r in rep_mal_cold['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        mal_dir = mal_cache / mal_key
+        (mal_dir / 'stray-extra.tmp').write_bytes(b'unlisted-file')
+        b_mal_stray = case / 'mp2a-malformed-stray-rebuild'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', mal_cache, '--build-dir', b_mal_stray,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_mal_stray = json.loads((b_mal_stray / 'build-report.json').read_bytes())
+        check_evidence_common(rep_mal_stray, 2, expect_external_runner=False)
+        mal_stray_row = next(r for r in rep_mal_stray['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        require(not mal_stray_row['cached'] and not (mal_dir / 'stray-extra.tmp').exists(),
+                f'P0-D: unlisted extra file in eligible native dir escaped validation: {mal_stray_row}')
+
+        #     (c) P0-D LLVM counterexample: remove library.ll from disk AND from artifact.json.files -> rejected & rebuilt
+        mal_llvm_cache = case / 'mp2a-malformed-llvm-cache'
+        b_mal_llvm = case / 'mp2a-malformed-llvm-cold'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', mal_llvm_cache, '--build-dir', b_mal_llvm,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_mal_llvm = json.loads((b_mal_llvm / 'build-report.json').read_bytes())
+        mal_llvm_key = next(r['key'] for r in rep_mal_llvm['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        mal_llvm_dir = mal_llvm_cache / mal_llvm_key
+        (mal_llvm_dir / 'library.ll').unlink()
+        llvm_stamp_doc = json.loads((mal_llvm_dir / 'artifact.json').read_bytes())
+        llvm_stamp_doc['files'].pop('library.ll', None)
+        (mal_llvm_dir / 'artifact.json').write_text(json.dumps(llvm_stamp_doc, separators=(',', ':')) + '\n')
+        b_mal_llvm_reb = case / 'mp2a-malformed-llvm-rebuild'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--backend=llvm', '--jobs', '2', '--cache-dir', mal_llvm_cache, '--build-dir', b_mal_llvm_reb,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_mal_llvm_reb = json.loads((b_mal_llvm_reb / 'build-report.json').read_bytes())
+        check_evidence_common(rep_mal_llvm_reb, 2, expect_external_runner=False)
+        mal_llvm_row = next(r for r in rep_mal_llvm_reb['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        require(not mal_llvm_row['cached'] and (mal_llvm_dir / 'library.ll').is_file(),
+                f'P0-D: missing LLVM library.ll escaped inventory validation: {mal_llvm_row}')
+
+        #     (d) P0-D Non-string digest value in artifact.json.files -> rejected cleanly (no J.text panic!)
+        bad_type_stamp = json.loads((mal_dir / 'artifact.json').read_bytes())
+        bad_type_stamp['files']['contract.json'] = 12345
+        (mal_dir / 'artifact.json').write_text(json.dumps(bad_type_stamp, separators=(',', ':')) + '\n')
+        b_mal_type = case / 'mp2a-malformed-type-rebuild'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', mal_cache, '--build-dir', b_mal_type,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_mal_type = json.loads((b_mal_type / 'build-report.json').read_bytes())
+        check_evidence_common(rep_mal_type, 2, expect_external_runner=False)
+        mal_type_row = next(r for r in rep_mal_type['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        require(not mal_type_row['cached'],
+                f'P0-D: non-string digest value was not rejected & rebuilt cleanly: {mal_type_row}')
+
+        #     (e) P1-C Internally consistent malformed native.json (with matching updated artifact.json digest)
+        #         exercises semantic admission validation rather than ordinary checksum mismatch.
+        mal_nat_doc = json.loads((mal_dir / 'native.json').read_bytes())
+        mal_nat_doc['status'] = 'unsupported'
+        mal_nat_doc['reason'] = ''
+        mal_nat_doc.pop('sha256', None)
+        mal_nat_doc.pop('unfoldings_sha256', None)
+        mal_nat_bytes = (json.dumps(mal_nat_doc, separators=(',', ':')) + '\n').encode('utf-8')
+        (mal_dir / 'native.json').write_bytes(mal_nat_bytes)
+        mal_stamp_consistent = json.loads((mal_dir / 'artifact.json').read_bytes())
+        mal_stamp_consistent['files']['native.json'] = hashlib.sha256(mal_nat_bytes).hexdigest()
+        (mal_dir / 'artifact.json').write_text(json.dumps(mal_stamp_consistent, separators=(',', ':')) + '\n')
+        b_mal_reb = case / 'mp2a-malformed-rebuild'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', mal_cache, '--build-dir', b_mal_reb,
+             'build', '--target', 'alpha'], case, env=clean_env)
+        rep_mal_reb = json.loads((b_mal_reb / 'build-report.json').read_bytes())
+        check_evidence_common(rep_mal_reb, 2, expect_external_runner=False)
+        mal_reb_row = next(r for r in rep_mal_reb['builds'] if r['job_id'] == 'native-prelude-lib-a')
+        require(not mal_reb_row['cached'] and (mal_dir / 'unit.o').is_file() and (mal_dir / 'unfoldings.mlfu').is_file(),
+                f'internally consistent malformed native.json was not rejected & rebuilt cleanly: {mal_reb_row}')
+
+        # 8l: P1-4 Near-limit 8 MiB stack (ulimit -s 8192) pipelined 24-crate chain:
+        #     cold build, warm build, and late failure under 8 MiB native stack.
+        chain_root_dir = case / 'stack8m_chain'
+        chain_root_dir.mkdir()
+        chain_len = 24
+        for idx in range(chain_len):
+            cname = f'chain-{idx:02d}'
+            cdir = chain_root_dir / cname
+            mod_name = f'Chain{idx:02d}'
+            if idx == 0:
+                manifest(cdir, cname, library={'modules': {mod_name: f'{mod_name}.emlf'}})
+                (cdir / f'{mod_name}.emlf').write_text(
+                    f'module {mod_name} (v{idx:02d}) where\nv{idx:02d} = 1\n'
+                )
+            else:
+                prev_name = f'chain-{idx - 1:02d}'
+                prev_mod = f'Chain{idx - 1:02d}'
+                manifest(cdir, cname,
+                         dependencies={prev_name: {'path': f'../{prev_name}'}},
+                         library={'modules': {mod_name: f'{mod_name}.emlf'}})
+                (cdir / f'{mod_name}.emlf').write_text(
+                    f'module {mod_name} (v{idx:02d}) where\nimport {prev_mod} (v{idx - 1:02d})\n'
+                    f'v{idx:02d} = v{idx - 1:02d} + 1\n'
+                )
+        last_name = f'chain-{chain_len - 1:02d}'
+        last_mod = f'Chain{chain_len - 1:02d}'
+        chain_app_manifest = manifest(
+            chain_root_dir / 'chain_app', 'chain-app',
+            dependencies={last_name: {'path': f'../{last_name}'}},
+            executables={'capp': {'main': 'Main.emlf'}},
+        )
+        (chain_root_dir / 'chain_app' / 'Main.emlf').write_text(
+            f'module Main where\nimport {last_mod} (v{chain_len - 1:02d})\n'
+            f'main = printInt v{chain_len - 1:02d}\n'
+        )
+        run([manager, '--manifest', chain_app_manifest, '--compiler', compiler, '--offline',
+             *backend_args, 'lock'], case, env=clean_env)
+        chain_cache = case / 'stack8m-cache'
+        b_chain = case / 'stack8m-build'
+        run(['/bin/sh', '-c', 'ulimit -s 8192 && exec "$@"', '--',
+             manager, '--manifest', chain_app_manifest, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '4', '--cache-dir', chain_cache, '--build-dir', b_chain,
+             'build', '--target', 'capp'], case, env=clean_env)
+        rep_chain = json.loads((b_chain / 'build-report.json').read_bytes())
+        check_evidence_common(rep_chain, 4, expect_external_runner=False)
+        require(len(rep_chain['scheduler'][0]['jobs']) == chain_len * 2 + 6,
+                f'expected {chain_len * 2 + 6} pipelined chain jobs, got {len(rep_chain["scheduler"][0]["jobs"])}')
+        require(run([b_chain / f'bin/capp{exe}'], case).stdout == f'{chain_len}\n'.encode(), 'chain_app output')
+        prior_capp = (b_chain / f'bin/capp{exe}').read_bytes()
+        # Warm 8 MiB stack run hits 100% cache
+        b_chain_warm = case / 'stack8m-warm'
+        run(['/bin/sh', '-c', 'ulimit -s 8192 && exec "$@"', '--',
+             manager, '--manifest', chain_app_manifest, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', '4', '--cache-dir', chain_cache, '--build-dir', b_chain_warm,
+             'build', '--target', 'capp'], case, env=clean_env)
+        rep_chain_warm = json.loads((b_chain_warm / 'build-report.json').read_bytes())
+        check_evidence_common(rep_chain_warm, 4, expect_external_runner=False)
+        require(all(r['cached'] for r in rep_chain_warm['builds']), '8 MiB warm chain unexpectedly rebuilt')
+        # Late failure on the final library native job under 8 MiB stack
+        last_nat_key = next(r['key'] for r in rep_chain['builds'] if r['job_id'] == f'native-prelude-{last_name}')
+        shutil.rmtree(chain_cache / last_nat_key)
+        late_clang = case / 'clang-chain-late-fail.sh'
+        late_clang.write_text(
+            '#!/bin/sh\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    */library.ll)\n'
+            '      wdir=$(dirname "$arg")\n'
+            f'      if grep -q \'"crate_id":"{last_name}/0.1.0/library"\' "$wdir/contract.json" 2>/dev/null; then\n'
+            '        echo "simulated 8MiB late native failure" >&2\n'
+            '        exit 23\n'
+            '      fi\n'
+            '      ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec {shlex.quote(clang_real)} "$@"\n'
+        )
+        late_clang.chmod(late_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        late_backend_args = (
+            [*backend_args, '--backend-crate', f'{last_name}/0.1.0/library=llvm']
+            if backend == 'mlf-ncg' else list(backend_args)
+        )
+        run(['/bin/sh', '-c', 'ulimit -s 8192 && exec "$@"', '--',
+             manager, '--manifest', chain_app_manifest, '--compiler', compiler, '--clang', late_clang,
+             '--offline', '--locked', *late_backend_args, '--jobs', '4',
+             '--cache-dir', chain_cache, '--build-dir', b_chain,
+             'build', '--target', 'capp'], case, success=False, env=clean_env)
+        rep_late = json.loads((b_chain / 'build-report.json').read_bytes())
+        require(not rep_late['complete'], '8 MiB late failure must not mark report complete')
+        inv_late = Path(rep_late['scheduler'][-1]['plan']).parent
+        tasks_late = {t['id']: t for t in rep_late['scheduler_results'][-1]['tasks']}
+        require(tasks_late[f'native-prelude-{last_name}']['state'] == 'failed'
+                and tasks_late[f'native-prelude-{last_name}']['exit_code'] == 23,
+                f'expected late native failure exit 23: {tasks_late[f"native-prelude-{last_name}"]}')
+        for bid in ('target-e-capp', 'emit-e-capp', 'object-e-capp', 'link-e-capp', 'assemble-e-capp'):
+            bt = tasks_late[bid]
+            require(bt['state'] == 'blocked' and bt['exit_code'] == 125 and bt['pid'] == 0,
+                    f'8 MiB late failure downstream {bid} not blocked: {bt}')
+        require((b_chain / f'bin/capp{exe}').read_bytes() == prior_capp,
+                '8 MiB late failure modified previously published binary')
+        require(not [p for p in chain_cache.iterdir() if '.work-' in p.name],
+                '8 MiB late failure leaked .work- dirs')
+        require(not list((inv_late / 'jobs').rglob('native-req-*')),
+                '8 MiB late failure leaked native-req-* dirs')
+
+        # 8m: P1-C Genuine near-limit planning & split-to-unsplit deadline boundary (2,386 jobs)
+        #     under 8 MiB stack (ulimit -s 8192):
+        #     With default 1800s per-job timeout, floor((4294967 - 60) / 1800) == 2386 jobs.
+        #     10 chained libraries + T executable targets yield:
+        #       baseJobs  = 1 (runtime) + 10 (libs) + 5*T
+        #       splitJobs = 1 (runtime) + 20 (libs+natives) + 5*T
+        #     - T=473: splitJobs=2386 -> admitted as pipelined in-process-concurrent (10 native jobs)
+        #     - T=475: baseJobs=2386, splitJobs=2396 > 2386 -> split-to-unsplit fallback (in-process-concurrent, 0 native jobs)
+        #     - T=476: baseJobs=2391 > 2386 -> external-runner fallback (0 native jobs)
+        lim_root = case / 'deadline_boundary_suite'
+        lim_root.mkdir()
+        lim_libs = 10
+        for idx in range(lim_libs):
+            lname = f'lim-{idx:02d}'
+            ldir = lim_root / lname
+            lmod = f'Lim{idx:02d}'
+            if idx == 0:
+                manifest(ldir, lname, library={'modules': {lmod: f'{lmod}.emlf'}})
+                # Intentional type error so the 2386-job graph fails immediately on lim-00
+                # and exercises full O(V+E) stack-safe planning + blocked propagation under 8 MiB stack.
+                (ldir / f'{lmod}.emlf').write_text(f'module {lmod} (v00) where\nv00 :: Int\nv00 = True\n')
+            else:
+                prev = f'lim-{idx - 1:02d}'
+                pmod = f'Lim{idx - 1:02d}'
+                manifest(ldir, lname,
+                         dependencies={prev: {'path': f'../{prev}'}},
+                         library={'modules': {lmod: f'{lmod}.emlf'}})
+                (ldir / f'{lmod}.emlf').write_text(
+                    f'module {lmod} (v{idx:02d}) where\nimport {pmod} (v{idx - 1:02d})\nv{idx:02d} = v{idx - 1:02d} + 1\n'
+                )
+        lim_last = f'lim-{lim_libs - 1:02d}'
+        lim_last_mod = f'Lim{lim_libs - 1:02d}'
+        lim_cache = case / 'deadline-boundary-cache'
+        for t_count, exp_exec, exp_jobs, exp_natives in (
+            (473, 'in-process-concurrent', 2386, 10),
+            (475, 'in-process-concurrent', 2386, 0),
+            (476, 'external-runner', 2391, 0),
+        ):
+            app_dir = lim_root / f'lim_app_{t_count}'
+            exes = {
+                f't{i:03d}': {'main': 'Main.emlf', 'dependencies': [lim_last]}
+                for i in range(t_count)
+            }
+            lim_manifest = manifest(
+                app_dir, f'lim-app-{t_count}',
+                dependencies={lim_last: {'path': f'../{lim_last}'}},
+                executables=exes,
+            )
+            (app_dir / 'Main.emlf').write_text(
+                f'module Main where\nimport {lim_last_mod} (v{lim_libs - 1:02d})\nmain = printInt v{lim_libs - 1:02d}\n'
+            )
+            run([manager, '--manifest', lim_manifest, '--compiler', compiler, '--offline',
+                 *backend_args, 'lock'], case, env=clean_env)
+            b_lim = case / f'lim-build-{t_count}'
+            run(['/bin/sh', '-c', 'ulimit -s 8192 && exec "$@"', '--',
+                 manager, '--manifest', lim_manifest, '--compiler', compiler, '--offline', '--locked',
+                 *backend_args, '--jobs', '4', '--cache-dir', lim_cache, '--build-dir', b_lim,
+                 'build'], case, success=False, env=clean_env)
+            rep_lim = json.loads((b_lim / 'build-report.json').read_bytes())
+            sched_lim = rep_lim['scheduler'][0]
+            res_lim = rep_lim['scheduler_results'][0]
+            require(sched_lim['execution'] == exp_exec,
+                    f'P1-C boundary T={t_count}: expected execution={exp_exec}, got {sched_lim["execution"]}')
+            require(len(sched_lim['jobs']) == exp_jobs,
+                    f'P1-C boundary T={t_count}: expected {exp_jobs} jobs, got {len(sched_lim["jobs"])}')
+            actual_natives = sum(1 for j in sched_lim['jobs'] if j['kind'] == 'native')
+            require(actual_natives == exp_natives,
+                    f'P1-C boundary T={t_count}: expected {exp_natives} native jobs, got {actual_natives}')
+            lim_tasks = {t['id']: t for t in res_lim['tasks']}
+            require(lim_tasks['library-prelude-lim-00']['state'] == 'failed',
+                    f'P1-C boundary T={t_count}: expected lim-00 failed: {lim_tasks["library-prelude-lim-00"]}')
+            blocked_cnt = sum(1 for t in res_lim['tasks'] if t['state'] == 'blocked')
+            require(blocked_cnt == exp_jobs - 2,
+                    f'P1-C boundary T={t_count}: expected {exp_jobs - 2} blocked tasks, got {blocked_cnt}')
 
 
 def exercise(manager, compiler, output, backend='llvm'):
