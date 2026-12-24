@@ -2088,12 +2088,16 @@ makePackageWith spines compiler metadata fragments = do
                     Just (_, wire) -> encodeFinalWire wire entry
                     Nothing -> encodeFinal False entry
                   write schema format stored =
-                    W.encodeRootsWithAtoms
-                      Structure.termAtomShapes
-                      (packageLimits schema)
-                      remaining
-                      schema
-                      (header format : (if stored then map final plans else map (encodeFinal False) fragments))
+                    let project row = case row of
+                          Nothing -> header format
+                          Just item -> if stored then final item else encodeFinal False (fst item)
+                     in W.encodeMappedRootsWithAtoms
+                          project
+                          Structure.termAtomShapes
+                          (packageLimits schema)
+                          remaining
+                          schema
+                          (Nothing : map Just plans)
                   -- Uncompressed fragments are still written as schema 8.
                   uncompressed = do
                     encoded <- write 8 wireFormat8 False
