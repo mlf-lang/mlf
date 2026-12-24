@@ -306,6 +306,18 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                              f'in Job apply;\n')
             terms.append(f'(runJob (make{i} x) {i})')
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else 'x'
+    elif family == 'utf8_word_order':
+        declarations = (
+            'score :: Int -> Int -> String -> String -> Int;\n'
+            'score x i a b = mulInt i (if ltInt x i then compareString b a else compareString a b);\n')
+        terms = []
+        for i in range(n):
+            # Vary the first different byte across both words and later iterations.
+            # The next byte and padding favor the opposite ordering.
+            prefix = 'p' * (i % 16 + 64 * ((i // 16) % 4))
+            a, b = ('zλzzzzzzz', 'λ00000000') if i % 2 else ('Azzzzzzzz', 'B00000000')
+            terms.append(f'(score x {i+1} "{prefix}{a}{i}" "{prefix}{b}{i}")')
+        expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
     elif family == 'overlapping_string_rows':
         rows = ''.join(f'["emit", "mode{i}"] -> {i + 1}; ' for i in range(n))
         declarations = ('dispatch :: [String] -> Int;\n'
@@ -2346,6 +2358,10 @@ def expected(family, n, x):
         return -magnitude if n % 2 else magnitude
     if family == 'quotient_let_chain':
         return x + 1
+    if family == 'utf8_word_order':
+        # The first min(n, max(0, x)) pairs contribute their negative weight.
+        negative = min(n, max(0, x))
+        return n * (n + 1) // 2 - negative * (negative + 1)
     if family == 'overlapping_string_rows':
         return x + 1 if 0 <= x < n else 0
     if family == 'wide_equation_rows':

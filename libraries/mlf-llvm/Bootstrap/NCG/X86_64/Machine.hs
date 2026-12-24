@@ -48,6 +48,7 @@ data UnaryOp
   | MTrunc8
   | MTrunc16
   | MTrunc32
+  | MByteSwap
 
 -- Virtual x86_64 machine instructions keep 3-address non-destructive
 -- operands and self-contained flag-producing/consuming sequences until

@@ -1516,7 +1516,9 @@ textCodeAt =
 -- loops, and pointer/remaining advances run in post-match step blocks so both
 -- helpers stay frameless on Arm64 and Linux SysV64. Unaligned chunk loads are
 -- guarded strictly by remaining length on all four little-endian targets;
--- empty strings never touch payload bytes.
+-- empty strings never touch payload bytes. Reverse only mismatching words:
+-- comparing the reversed pair unsigned gives the first different UTF-8 byte
+-- the highest significance, including NUL and bytes with the high bit set.
 compareText :: String -> Bool -> LowFunction
 compareText name equality =
   let code = if equality then 12 else 50
@@ -1658,9 +1660,11 @@ compareText name equality =
                   LLoad 22 LI64 (LReg 1) 0,
                   LCmp 23 LI64 LULt (LReg 21) (LReg 22),
                   LSelect 24 LI64 (LReg 23) (LReg 21) (LReg 22),
-                  LCmp 25 LI64 LEq (LReg 21) (LReg 22),
-                  LSelect 26 LGc (LReg 23) (LImm (0 - 1)) (LImm 3),
-                  LSelect 27 LGc (LReg 25) (LImm 1) (LReg 26),
+                  -- Retain the unsigned length ordering as -1, 0 or 1. Most
+                  -- comparisons return on a byte difference before tagging it.
+                  LCmp 25 LI64 LNe (LReg 21) (LReg 22),
+                  LUnary 26 LI64 (LZExt LI1) (LReg 25),
+                  LSelect 27 LI64 (LReg 23) (LImm (0 - 1)) (LReg 26),
                   LCmp 28 LI64 LEq (LReg 24) (LImm 0)
                 ]
                 (branch 28 18 6),
@@ -1682,13 +1686,8 @@ compareText name equality =
                 (branch 49 12 13),
               block
                 13
-                [ LBin 53 LI64 LXor (LReg 47) (LReg 48),
-                  LUnary 54 LI64 LCtz (LReg 53),
-                  LBin 55 LI64 LAnd (LReg 54) (LImm (0 - 8)),
-                  LBin 56 LI64 LLShr (LReg 47) (LReg 55),
-                  LBin 57 LI64 LLShr (LReg 48) (LReg 55),
-                  LBin 58 LI64 LAnd (LReg 56) (LImm 255),
-                  LBin 59 LI64 LAnd (LReg 57) (LImm 255),
+                [ LUnary 58 LI64 LByteSwap (LReg 47),
+                  LUnary 59 LI64 LByteSwap (LReg 48),
                   LCmp 60 LI64 LUGt (LReg 58) (LReg 59),
                   LSelect 61 LGc (LReg 60) (LImm 3) (LImm (0 - 1))
                 ]
@@ -1703,13 +1702,8 @@ compareText name equality =
                 (branch 82 25 26),
               block
                 26
-                [ LBin 83 LI64 LXor (LReg 80) (LReg 81),
-                  LUnary 84 LI64 LCtz (LReg 83),
-                  LBin 85 LI64 LAnd (LReg 84) (LImm (0 - 8)),
-                  LBin 86 LI64 LLShr (LReg 80) (LReg 85),
-                  LBin 87 LI64 LLShr (LReg 81) (LReg 85),
-                  LBin 88 LI64 LAnd (LReg 86) (LImm 255),
-                  LBin 89 LI64 LAnd (LReg 87) (LImm 255),
+                [ LUnary 88 LI64 LByteSwap (LReg 80),
+                  LUnary 89 LI64 LByteSwap (LReg 81),
                   LCmp 90 LI64 LUGt (LReg 88) (LReg 89),
                   LSelect 91 LGc (LReg 90) (LImm 3) (LImm (0 - 1))
                 ]
@@ -1729,9 +1723,7 @@ compareText name equality =
                 ]
                 (LJump (LowEdge 27 [LReg 50, LReg 51, LReg 52])),
               block 21 [] (LJump (LowEdge 27 [LReg 43, LReg 44, LReg 45])),
-              -- 4-byte tail (unaligned 32-bit zero-extended load): equal skips
-              -- 4 bytes straight to the 1B tail; mismatch reuses the 1B tail
-              -- (<= 4 iterations) with zero extra RCX-clobbering variable shifts.
+              -- Resolve a mismatch in the 4-byte tail without reloading the bytes.
               LowBlock 27 [(95, LPtr), (96, LPtr), (97, LI64)] [LCmp 98 LI64 LULt (LReg 97) (LImm 4)] (branch 98 31 28),
               block
                 28
@@ -1739,7 +1731,15 @@ compareText name equality =
                   LLoad 100 LI32 (LReg 96) 0,
                   LCmp 101 LI32 LEq (LReg 99) (LReg 100)
                 ]
-                (branch 101 29 31),
+                (branch 101 29 30),
+              block
+                30
+                [ LUnary 102 LI32 LByteSwap (LReg 99),
+                  LUnary 103 LI32 LByteSwap (LReg 100),
+                  LCmp 104 LI32 LUGt (LReg 102) (LReg 103),
+                  LSelect 105 LGc (LReg 104) (LImm 3) (LImm (0 - 1))
+                ]
+                (ret 105),
               block
                 29
                 [ LBin 113 LPtr LAdd (LReg 95) (LImm 4),
@@ -1771,7 +1771,15 @@ compareText name equality =
                   LBin 74 LI64 LSub (LReg 64) (LImm 1)
                 ]
                 (LJump (LowEdge 14 [LReg 72, LReg 73, LReg 74])),
-              block 18 [] (ret 27)
+              -- A common prefix (including empty inputs) leaves only the
+              -- length ordering. Return its tagged integer representation.
+              block
+                18
+                [ LBin 31 LI64 LShl (LReg 27) (LImm 1),
+                  LBin 32 LI64 LAdd (LReg 31) (LImm 1),
+                  LUnary 33 LGc (LBitcast LI64) (LReg 32)
+                ]
+                (ret 33)
             ]
    in function name [LGc, LGc] [LGc] (L.append commonPrefix body)
 

@@ -229,6 +229,7 @@ instruction policy returns (State ended inSwitch pendingTmp switchDefs targets) 
                       MClz -> sameVGP d a
                       MCtz -> sameVGP d a
                       MPopCount -> sameVGP d a
+                      MByteSwap -> sameVGP d a
                       MSIToFP -> isVFP d && isVGP a
                       MFSqrt -> isVFP d && isVFP a
                       MBitcastGPToFP -> isVFP d && isVInt a

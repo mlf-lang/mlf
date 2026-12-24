@@ -54,6 +54,7 @@ data A64Inst
   | AFSqrt A64Reg A64Reg | AFCSel A64Reg A64Reg A64Reg Cond
   | ACnt8 A64Reg A64Reg | AAddV8 A64Reg A64Reg | AUMov8 A64Reg A64Reg
   | ASCVTF A64Reg A64Reg | AFCVTZS A64Reg A64Reg
+  | AREV A64Reg A64Reg
 
 instSize :: A64Inst -> Int
 instSize i = case i of

@@ -1132,6 +1132,24 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(generate.expected_output(family, size, -7), f'{size - 7}\n')
             self.assertEqual(generate.expected(family, size, 2**63 - 1), -2**63 + size - 1)
 
+    def test_utf8_word_order_varies_first_different_byte(self):
+        family = 'utf8_word_order'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for size in (0, 1, 8, 16, 32, 65):
+            source = generate.program(family, size)
+            pairs = re.findall(r'\(score x (\d+) "([^"]+)" "([^"]+)"\)', source)
+            self.assertEqual(len(pairs), size)
+            for i, (weight, left, right) in enumerate(pairs):
+                self.assertEqual(int(weight), i + 1)
+                a, b = left.encode(), right.encode()
+                first = next(k for k, (l, r) in enumerate(zip(a, b)) if l != r)
+                self.assertEqual(first, i % 16 + 64 * ((i // 16) % 4))
+                self.assertLess(a, b)
+                self.assertGreater(a[first + 1], b[first + 1])
+            for value in (-2**63, -1, 0, 1, 7, 15, 31, 2**63 - 1):
+                total = sum(int(w) * (1 if value < int(w) else -1) for w, _, _ in pairs)
+                self.assertEqual(generate.expected_output(family, size, value), f'{total}\n')
+
     def test_duplicated_type_arguments_preserves_input(self):
         family = 'duplicated_type_arguments'
         for depth in (1, 4, 19):

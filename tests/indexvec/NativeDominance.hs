@@ -13,6 +13,7 @@ import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as BM
 import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Alloc as AAlloc
+import qualified Bootstrap.NCG.Arm64.Encode as AEncode
 import qualified Bootstrap.NCG.Arm64.Frame as AFrame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.Arm64.Physical as A64
@@ -393,7 +394,41 @@ prB3c1FastPathChecks = do
   -- PR-B3e-3: P1 helper ABI floor & 4B tail, P2 closed-family collision-free shift,
   -- Mixed bit-2 split, negative fallbacks, O(log N) binary tree & 256-arm 2 MiB stack check:
   prB3e3CaseAndHelperChecks
-  pure ()
+  byteSwapChecks
+
+byteSwapChecks :: IO ()
+byteSwapChecks = do
+  let swap ty = LowFunction "swap" False [(0, ty)] [ty]
+        [LowBlock 0 [] [LUnary 1 ty LByteSwap (LReg 0)] (LRet [LReg 1])]
+      verified = V.verifyLow (const T.Nothing) . swap
+      expect result = case result of
+        T.Right x -> pure x
+        T.Left msg -> fail (HBase.unpack msg)
+  forM_ [LI1, LI8, LI16, LGc, LPtr, LF64] $ \ty ->
+    case verified ty of
+      T.Left _ -> pure ()
+      T.Right _ -> fail "accepted an invalid byte swap width"
+  -- Reference words from the independent assembler, including nonzero
+  -- register indices and the two different REV encodings.
+  r32 <- expect (AEncode.encode (A64.AREV (A64.W 12) (A64.W 9)) 0)
+  r64 <- expect (AEncode.encode (A64.AREV (A64.X 10) (A64.X 13)) 0)
+  unless (r32 == 0x5ac0092c && r64 == 0xdac00daa) (fail "REV encoding")
+  forM_ [LI32, LI64] $ \ty -> do
+    _ <- expect (verified ty)
+    let isRev op = case op of
+          A64.AREV (A64.W _) (A64.W _) -> sameType ty LI32
+          A64.AREV (A64.X _) (A64.X _) -> sameType ty LI64
+          _ -> False
+        isSwap op = case op of
+          X64.XBswap (X64.E _) -> sameType ty LI32
+          X64.XBswap (X64.R _) -> sameType ty LI64
+          _ -> False
+    forM_ [AFrame.DarwinArm64ABI, AFrame.LinuxAAPCS64] $ \abi -> do
+      code <- expect (Arm64.lowerFunctionFor abi (swap ty))
+      unless (any isRev code) (fail "missing width-specific REV")
+    forM_ [X64.ABISysV64, X64.ABIWin64] $ \abi -> do
+      code <- expect (X86.lowerFunction abi (const T.Nothing) (swap ty))
+      unless (any isSwap code) (fail "missing width-specific BSWAP")
 
 -- PR-B3c-2 (structural cleanup): verify:
 --   1. O(n log n) tail-recursive Closure.schedule on N=20,000 under 2 MiB stack

@@ -102,6 +102,7 @@ shape i = case i of
   ASBFX d a l n -> Unary d a (\r x -> ASBFX r x l n)
   ACLZ d a -> Unary d a ACLZ
   ARBIT d a -> Unary d a ARBIT
+  AREV d a -> Unary d a AREV
   ALoad w d a n -> Unary d a (\r x -> ALoad w r x n)
   AStore w a b n -> UseTwo a b (\x y -> AStore w x y n)
   AFMov d a -> Unary d a AFMov

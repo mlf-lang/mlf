@@ -269,6 +269,7 @@ unary tmp dst ty op x =
                     then [AluImm MOr pre a (shiftLInt 1 w), Unary MCtz d pre]
                     else [Unary MCtz d a]
                 LPopCount -> [Unary MPopCount d a]
+                LByteSwap -> [Unary MByteSwap d a]
                 LSIToFP -> [Unary MSIToFP d a]
                 LFSqrt -> [Unary MFSqrt d a]
                 LZExt _ ->
