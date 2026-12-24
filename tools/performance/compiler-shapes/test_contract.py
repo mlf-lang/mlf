@@ -1890,6 +1890,40 @@ class ScheduleTests(unittest.TestCase):
             bench.measured_endpoint('emlf-source-v1')
 
 
+class ImportedInstructionTests(unittest.TestCase):
+    def test_only_fetch_is_requested_as_the_index_api_grows(self):
+        family = 'imported_instruction_index'
+        with tempfile.TemporaryDirectory() as folder:
+            cases = generate.generate(Path(folder) / 'cases', [4], ['baseline', family], family)
+            self.assertEqual([case['size'] for case in cases], [0, 4])
+            self.assertEqual(len({case['source_sha256'] for case in cases}), 1)
+            for case in cases:
+                provider, = case['dependencies']
+                self.assertEqual(provider['module'], 'InstructionIndex')
+                source = Path(provider['source']).read_text()
+                self.assertEqual(source.count(' :: Code -> Code;'), case['size'])
+                consumer = Path(case['source']).read_text()
+                self.assertIn('I.fetch', consumer)
+                self.assertNotIn('patch', consumer)
+                words = [17, 43, 97]
+                expected = [words[x] if 0 <= x < len(words) else -1 for x in case['inputs']]
+                self.assertEqual(case['expected_stdout'], [str(y) + '\n' for y in expected])
+
+
+class ReversedSliceTests(unittest.TestCase):
+    def test_delayed_slices_and_join(self):
+        family = 'reversed_string_slices'
+        for n in (0, 1, 31, 32, 33, 512):
+            source = generate.program(family, n)
+            self.assertIn('"!" : stringSlice source i 1 : pieces', source)
+            self.assertIn('concatStringList (restore pieces ["$"])', source)
+            for x in (-1, 0, 1, 2, 2*n-2, 2*n-1, 2*n, 2*n+1):
+                word = ('αβ' if x < 0 else 'AB') * (n + 1)
+                result = ''.join(c + '!' for c in word[:n]) + '$'
+                self.assertEqual(generate.expected(family, n, x),
+                                 len(result) * 257 + ord(result[max(x, 0) % len(result)]))
+
+
 class LanguageFeatureShapeTests(unittest.TestCase):
     families = ('wide_case', 'class_instances', 'dependency_diamonds', 'state_updates',
                 'strict_product_steps')

@@ -15,7 +15,7 @@ import qualified MLF.Host.Base as B
 assert :: Bool -> String -> IO ()
 assert condition message = unless condition (error message)
 
-pair :: T.Maybe (Integer, Integer) -> Maybe (Integer, Integer)
+pair :: T.Maybe (B.Int, B.Int) -> Maybe (B.Int, B.Int)
 pair T.Nothing = Nothing
 pair (T.Just value) = Just value
 
@@ -62,7 +62,7 @@ checkSubjects patternText selectedSubjects = do
   forM_ selectedSubjects $ \subjectText -> do
     let subject = B.literal subjectText
         context = show (patternText, subjectText)
-    forM_ [-1 .. toInteger (length subjectText) + 1] $ \offset ->
+    forM_ [-1 .. fromIntegral (length subjectText) + 1] $ \offset ->
       assert (pair (Candidate.find c subject offset) == pair (Reference.find r subject offset))
         ("find disagreement: " ++ context ++ " offset=" ++ show offset)
     assert (Candidate.countMatches c subject == Reference.countMatches r subject)
@@ -97,7 +97,7 @@ adversarialPairs =
    ("baaaaaaa|caaaaaaa", replicate 200 'a' ++ "caaaaaaa"),
    ("baaaaaaa|caaaaaaa", replicate 200 'a' ++ "baaaaaaacaaaaaaa")]
 
-expectedFind :: [(String, String, Integer, Maybe (Integer, Integer))]
+expectedFind :: [(String, String, B.Int, Maybe (B.Int, B.Int))]
 expectedFind =
   [("ab|a", "ab", 0, Just (0,2)), ("a|ab", "ab", 0, Just (0,1)),
    ("aa|bb", "baabb", 0, Just (1,3)), ("ab|ba", "ababa", 1, Just (1,3)),
@@ -133,7 +133,7 @@ expectedFind =
    ("ab|ca", "cabcab", 0, Just (0,2)),
    ("\127x|a\0", "α\127xa\0", 0, Just (1,3))]
 
-expectedCount :: [(String, String, Integer)]
+expectedCount :: [(String, String, B.Int)]
 expectedCount = [("aa", "aaaaa", 2), ("", "α😀", 3), ("a*", "aaa", 2),
   ("ab|ba", "ababa", 2), ("😀|α", "😀aα😀", 3),
   ("baaaaaaa", replicate 200 'a' ++ "baaaaaaabaaaaaaa", 2),
