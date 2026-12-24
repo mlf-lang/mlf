@@ -9,6 +9,7 @@ import qualified Bootstrap.Data as Data
 import qualified Bootstrap.Elaborate as E
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as Solver
+import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
@@ -37,6 +38,34 @@ postorder edges root = snd (visit Set.empty root)
                                     in (visited, done ++ suffix)
           (visited, children) = foldl child (Set.insert n seen, []) (edges Map.! n)
         in (visited, children ++ [n])
+
+groundCaptureChecks :: IO ()
+groundCaptureChecks = do
+  let var = Inference.GroundVar
+      arrow = Inference.GroundArrow
+      bind = Inference.GroundLocal (T.XName 0 "capture")
+      rigid = Inference.GroundRigid (T.XTyVar 99)
+      state = Inference.GroundState 160 (IM.fromList
+        [(2,var 6),(6,var 9),(47,arrow (var 8) (var 64)),(87,Inference.GroundCon "Int" [])]) IM.empty 0
+      base = Inference.GroundContext Inference.GroundGeneralizeLets Data.emptyDataEnv []
+      named = M.singleton "poly" (Inference.GroundGeneric (T.XName 1 "poly") [64] (arrow (var 47) rigid))
+      local = Inference.GroundLocals (IM.singleton 7 (bind (Inference.GroundApply (var 2) (var 71)))) base
+      global = M.singleton 3 (bind (arrow (var 64) rigid))
+      ty = arrow (var 2) (Inference.GroundCon "Bundle" [var 47,var 71,Inference.GroundApply (var 8) (var 99),var 87])
+  -- A name captures 8 but quantifies 64. A slot captures 9 through the
+  -- chain 2 -> 6 -> 9 and captures 71 directly. Only the global captures
+  -- 64. The rigid variable with identity 99 never captures the unifier 99.
+  forM_ [0..7 :: Int] $ \mask -> do
+    let scope = if testBit mask 1 then local else base
+        globals = if testBit mask 2 then global else M.empty
+        names = if testBit mask 0 then named else M.empty
+        free = [i | (i,bit) <- [(8,0),(9,1),(64,2),(71,1)], not (testBit mask bit)] ++ [99]
+    check ("inference/ground-captures-" ++ show mask) free
+      (Inference.groundLocalVariables scope globals names state ty)
+  check "inference/captured-name-stops-before-slots" []
+    (Inference.groundLocalVariables (error "forced slots") (error "forced globals") named state (var 8))
+  check "inference/captured-slot-stops-before-globals" []
+    (Inference.groundLocalVariables local (error "forced globals") M.empty state (var 2))
 
 orderingChecks :: IO ()
 orderingChecks = do
@@ -223,6 +252,76 @@ pathChecks = do
   check "inference/ancestor-generalization-scope-is-retained" ([],5)
     (inspect (Solver.commonLocalBinderPath scopes
       (Solver.LocalBinderPath [3,2] 8) (Solver.LocalBinderPath [4] 5)))
+
+sharedLookupChecks :: IO ()
+sharedLookupChecks = do
+  let gen = T.Node (T.GGen 3) (error "forced Gen binder") T.Rigid
+      flex n = T.Node T.GBot (T.Just n) T.Flexible
+      before = G.mkGraph (IM.fromList
+        [(0,gen),(1,flex 0),(2,flex (-5)),(3,flex (-5)),
+         (4,T.Node T.GBot (error "forced rigid binder") T.Rigid)])
+        (IM.fromList [(-5,-2),(-2,1)]) 5
+      prove known n = Solver.proveFlexiblePath before known (G.nodeAt before n)
+      paths = case prove IS.empty 2 of
+        T.Just first -> case prove first 3 of
+          T.Just next -> IS.toList next
+          _ -> error "second path failed"
+        _ -> error "first path failed"
+  check "inference/flexible-path-shares-alias-suffix-and-stops-at-rigid-gen" [-5,0] paths
+  check "inference/rigid-path-stops-before-its-parent" False
+    (case Solver.proveFlexiblePath before IS.empty (flex 4) of
+       T.Nothing -> False
+       T.Just _ -> True)
+  let depth = 8192
+      deep = G.mkGraph (IM.fromDistinctAscList
+        ((0,T.Node T.GBot T.Nothing T.Flexible) : [(i,flex (i-1)) | i <- [1..depth]]))
+        IM.empty (depth+1)
+  check "inference/deep-flexible-path-retains-each-parent-once" depth
+    (case Solver.proveFlexiblePath deep IS.empty (G.nodeAt deep depth) of
+       T.Nothing -> -1
+       T.Just known -> IS.size known)
+  -- A failed path must still request full permission checking. An unchanged
+  -- singleton does not need permission and must not demand that same path.
+  let permissions = G.mkGraph (IM.fromList
+        [(1,flex 4),(4,T.Node T.GBot (error "forced rigid binder") T.Rigid)]) IM.empty 5
+      liftResult merged = case Solver.localLiftProvenWithPaths Solver.noScopeLift
+          permissions permissions merged 1 4 (IM.empty,IS.empty) 1 of
+        T.Right T.Nothing -> "fallback"
+        T.Right (T.Just _) -> "proven"
+        T.Left message -> H.unpack message
+  check "inference/merged-flexible-under-rigid-needs-permission" "fallback" (liftResult True)
+  check "inference/unchanged-singleton-skips-permission" "proven" (liftResult False)
+  let cache = IM.singleton 8 (IS.singleton 9)
+  check "inference/direct-lift-preserves-ancestor-cache" [9]
+    (case Solver.localLiftProvenUsing Solver.noScopeLift permissions permissions False 1 4 cache 1 of
+       T.Right (T.Just next) -> IS.toList (IM.get 8 next)
+       _ -> [])
+  let noScope = error "forced unused scope index"
+      absent = Solver.LocalBinders G.emptyGraph noScope (IM.singleton 7 [0])
+  (placed,_) <- right "inference/known-placement-does-not-force-missing-node"
+    (Solver.placeLocalBinder absent IS.empty (IM.singleton 7 8) 7)
+  check "inference/known-placement-retained" 8 placed
+  check "inference/binder-cycle-precedes-node-lookup" "cyclic local binder candidates"
+    (case Solver.placeLocalBinder absent (IS.singleton 7) IM.empty 7 of
+       T.Left message -> H.unpack message
+       T.Right _ -> "unexpected placement")
+  let plan = Solver.LocalBinders before noScope IM.empty
+  (Solver.LocalBinderPath ns scope,_) <- right "inference/local-binder-uses-canonical-parent"
+    (Solver.localBinderPath plan IS.empty IM.empty 2)
+  check "inference/binder-resolves-alias-before-climbing" ([2,1],0) (ns,scope)
+  -- The smaller identity wins but inherits the left operand's binder and flag.
+  let left = T.Node T.GBot (T.Just 9) T.Rigid
+      concrete = T.GCon "Int" []
+      graph = G.mkGraph (IM.fromList [(8,left),(2,T.Node concrete (T.Just 0) T.Flexible)])
+        (IM.singleton (-1) 8) 10
+      kinds = IM.fromList [(2,T.Star),(8,T.Star)]
+  forM_ [G.firstOrder kinds, G.firstOrderValidated graph] $ \unify -> do
+    merged <- right "inference/unify-from-historical-alias" (unify graph (-1,2))
+    check "inference/old-left-node-supplies-binder-and-flag" True
+      (G.equalNode (T.Node concrete (T.Just 9) T.Rigid) (G.nodeAt merged 2))
+    check "inference/left-alias-follows-smaller-winner" 2 (G.resolve merged (-1))
+    _ <- right "inference/equal-representatives-skip-both-node-reads" (unify G.emptyGraph (99,99))
+    pure ()
 
 -- Instantiate a shared variable at the tips of two deep branches into a tree
 -- whose tips have distinct type binders. The actual local quotient must place
@@ -474,10 +573,12 @@ xTypeAndDataChecks = do
 run :: IO ()
 run = do
   orderingChecks
+  groundCaptureChecks
   budgetOrderingChecks
   translationChecks
   dagTranslationChecks
   pathChecks
+  sharedLookupChecks
   localSolveChecks
   intMapDisjointChecks
   denseValidationTreeChecks

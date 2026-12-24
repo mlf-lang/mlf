@@ -3287,12 +3287,12 @@ closeLocalQuotientUsing scopeLift solver current before skeleton fresh = do
           G.foldE
             ( \result original -> case result of
                 Nothing -> Right Nothing
-                Just cache -> localLiftProvenUsing scopeLift before skeleton (IM.member n classes) n (IM.get n placements) cache original
+                Just cache -> localLiftProvenWithPaths scopeLift before skeleton (IM.member n classes) n (IM.get n placements) cache original
             )
             known
             (members n)
       )
-      (Just IM.empty)
+      (Just (IM.empty, IS.empty))
       (IM.keys placements)
   permissions <- case checked of
     Just _ -> Right (Right ())
@@ -3394,11 +3394,15 @@ data LocalBinders = LocalBinders Graph ScopeIndex (IntMap [Int])
 data LocalBinderPath = LocalBinderPath [Int] Int
 
 placeLocalBinder :: LocalBinders -> IntSet -> IntMap Int -> Int -> Either String (Int, IntMap Int)
-placeLocalBinder plan@(LocalBinders skeleton _ candidates) active known n =
+placeLocalBinder plan@(LocalBinders skeleton _ _) active known n =
+  placeLocalBinderWith plan active known n (G.nodeAt skeleton n)
+
+placeLocalBinderWith :: LocalBinders -> IntSet -> IntMap Int -> Int -> Node -> Either String (Int, IntMap Int)
+placeLocalBinderWith plan@(LocalBinders skeleton _ candidates) active known n v =
   case IM.lookup n known of
     Just parent -> Right (parent, known)
     Nothing -> case IM.lookup n candidates of
-      Nothing -> case G.binder (G.nodeAt skeleton n) of
+      Nothing -> case G.binder v of
         Nothing -> Left "missing local binder"
         Just parent -> Right (G.resolve skeleton parent, known)
       Just wanted ->
@@ -3406,7 +3410,6 @@ placeLocalBinder plan@(LocalBinders skeleton _ candidates) active known n =
           then Left "cyclic local binder candidates"
           else do
             (parent, next) <- chooseLocalBinder plan (IS.insert n active) known wanted
-            let v = G.nodeAt skeleton n
             _ <- G.validateNodeBinder skeleton (n, G.mkNode (G.tag v) (Just parent) (G.flag v))
             Right (G.strictPair parent (IM.insert n parent next))
 
@@ -3428,12 +3431,13 @@ chooseLocalBinder plan@(LocalBinders _ scopes _) active known wanted = case want
 
 localBinderPath :: LocalBinders -> IntSet -> IntMap Int -> Int -> Either String (LocalBinderPath, IntMap Int)
 localBinderPath plan@(LocalBinders skeleton _ _) active known n =
-  if G.isGen (G.tag (G.nodeAt skeleton n))
-    then Right (LocalBinderPath [] n, known)
-    else do
-      (parent, next) <- placeLocalBinder plan active known n
-      (LocalBinderPath path scope, placed) <- localBinderPath plan active next parent
-      Right (LocalBinderPath (n : path) scope, placed)
+  let node = G.nodeAt skeleton n
+   in if G.isGen (G.tag node)
+        then Right (LocalBinderPath [] n, known)
+        else do
+          (parent, next) <- placeLocalBinderWith plan active known n node
+          (LocalBinderPath path scope, placed) <- localBinderPath plan active next parent
+          Right (LocalBinderPath (n : path) scope, placed)
 
 commonLocalBinderPath :: ScopeIndex -> LocalBinderPath -> LocalBinderPath -> LocalBinderPath
 commonLocalBinderPath scopes (LocalBinderPath left a) (LocalBinderPath right b) =
@@ -3462,6 +3466,25 @@ alignedBinderSuffix left right = case (left, right) of
   (a : as, b : bs) -> if a == b then right else alignedBinderSuffix as bs
   _ -> []
 
+-- A failed path sends the entire quotient to the full permission check.
+-- Only successful paths need caching. Keep the climb tail recursive and
+-- consult only previous proofs: the pending prefix cannot prove itself.
+proveFlexiblePath :: Graph -> IntSet -> Node -> Maybe IntSet
+proveFlexiblePath before known =
+  let visit pending node = case node of
+        Node (GGen _) _ _ -> Just pending
+        Node _ _ Rigid -> Nothing
+        Node _ Nothing Flexible -> Just pending
+        Node _ (Just parent) Flexible ->
+          if IS.member parent known
+            then Just pending
+            else
+              let next = IS.insert parent pending
+               in seq next (visit next (G.nodeAt before parent))
+   in visit known
+
+-- A single lift accepts only the caller's ancestor cache. Flexible paths
+-- belong to one immutable quotient and must not escape that traversal.
 localLiftProvenUsing ::
   (Int -> Int -> Bool) ->
   Graph ->
@@ -3473,25 +3496,41 @@ localLiftProvenUsing ::
   Int ->
   Either String (Maybe (IntMap IntSet))
 localLiftProvenUsing scopeLift before skeleton merged winner parent cache original =
+  L.mapEither
+    (L.mapOptional L.fst)
+    (localLiftProvenWithPaths scopeLift before skeleton merged winner parent (cache, IS.empty) original)
+
+localLiftProvenWithPaths ::
+  (Int -> Int -> Bool) ->
+  Graph ->
+  Graph ->
+  Bool ->
+  Int ->
+  Int ->
+  (IntMap IntSet, IntSet) ->
+  Int ->
+  Either String (Maybe (IntMap IntSet, IntSet))
+localLiftProvenWithPaths scopeLift before skeleton merged winner parent (cache, paths) original =
   let old = G.nodeAt before original
       direct = G.equalMaybeInt (G.mapMaybeInt (G.resolve skeleton) (G.binder old)) (Just parent)
       fillsBottom = G.isBottom (G.tag old) && L.not (G.isBottom (G.tag (G.nodeAt skeleton winner)))
-   in -- An unchanged singleton has no permission obligation. Otherwise a rigid
-      -- node cannot be Red, and a flexible path stays flexible in the raised
-      -- preimage: lifting only removes vertices from its original ancestry.
-      if L.not
-        ( (direct && L.not merged)
-            || (G.equalFlag (G.flag old) Rigid && L.not fillsBottom)
-            || G.flexiblePath before original
-        )
-        then Right Nothing
-        else
+      -- An unchanged singleton has no permission obligation. Otherwise a
+      -- rigid node cannot be Red, and a flexible path stays flexible when
+      -- lifted. Only the immutable preimage is shared by all placements:
+      -- cache its common ancestor paths for the duration of this quotient.
+      permission =
+        if (direct && L.not merged) || (G.equalFlag (G.flag old) Rigid && L.not fillsBottom)
+          then Just paths
+          else proveFlexiblePath before paths old
+   in case permission of
+        Nothing -> Right Nothing
+        Just known ->
           if direct
-            then Right (Just cache)
+            then Right (Just (cache, known))
             else do
               proven <- liftAncestorsUsing scopeLift before skeleton parent (IM.findWithDefault IS.empty parent cache) (G.binder old)
               let next = IM.insert parent proven cache
-              seq next (Right (Just next))
+              seq next (Right (Just (next, known)))
 
 -- A successful climb proves its intermediate binders for the same target.
 -- The cache belongs to one expansion and its immutable quotient.

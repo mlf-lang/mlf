@@ -767,13 +767,15 @@ needsBuiltin mode =
           || any (\entry -> Modules.isBuiltinModule (Modules.importedModule entry)) (Modules.importsFor mode source)
     )
 
-withPreludeMetadata existing load install spec sources interfaces =
+withPreludeMetadata = withPreludeMetadataUsing id
+
+withPreludeMetadataUsing project existing load install spec sources interfaces =
   if needsBuiltin (specMode spec) sources
     then do
       builtin <-
         case find
-          ( \(_, iface) ->
-              (elem eqString "MLF.Primitive" (Artifact.crateModules iface))
+          ( \(_, value) ->
+              elem eqString "MLF.Primitive" (Artifact.crateModules (project value))
           )
           interfaces of
           Just entry -> ioReturn (existing entry)

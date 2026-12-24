@@ -234,38 +234,43 @@ readModuleWithSyntax expected owner source =
 
 readModuleWithSyntaxDigest :: String -> String -> String -> IO (String, (String, Module))
 readModuleWithSyntaxDigest expected owner source =
-  withSourceSyntaxDigest
-    expected
-    source
-    ( \digest syntax text ->
-        case P.parseModuleSelectedInPackage "main" syntax source text of
-          Left error -> O.fatal error
-          Right parsed ->
-            case parsed of
-              SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
-                ioReturn
-                  ( digest,
-                    ( Lexer.sourceSyntaxName syntax,
-                      Module
-                        (P.moduleIdentity parsed)
-                        owner
-                        source
-                        ( S.nubBy
-                            eqString
-                            ( S.filter
-                                (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
-                                ( S.map
-                                    ( \entry ->
-                                        case entry of
-                                          Import name _ _ _ -> name
-                                    )
-                                    imports
+  do
+    checkExpectedSourceSyntax expected
+    (digest, text) <- readTextWithDigest source
+    -- Reject misplaced directives and mismatched markers before parsing
+    -- the body, using exactly the source covered by the recorded digest.
+    let check syntax end = do
+          Lexer.checkSourceDirectives syntax source text end
+          S.unless
+            (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
+            (Left (source ++ ": source-syntax does not match source marker"))
+    case P.parseModuleChecking "main" check source text of
+      Left error -> O.fatal error
+      Right parsed ->
+        case parsed of
+          SourceModule _ _ _ imports _ _ _ _ _ syntax _ ->
+            ioReturn
+              ( digest,
+                ( Lexer.sourceSyntaxName syntax,
+                  Module
+                    (P.moduleIdentity parsed)
+                    owner
+                    source
+                    ( S.nubBy
+                        eqString
+                        ( S.filter
+                            (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
+                            ( S.map
+                                ( \entry ->
+                                    case entry of
+                                      Import name _ _ _ -> name
                                 )
+                                imports
                             )
                         )
                     )
-                  )
-    )
+                )
+              )
 
 checkExpectedSourceSyntax :: String -> IO ()
 checkExpectedSourceSyntax expected = do

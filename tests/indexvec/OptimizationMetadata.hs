@@ -553,7 +553,9 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
       left = iface "left" [dep "leaf" leaf]
       right = iface "right" [dep "leaf" leaf]
       root = iface "root" [dep "left" left, dep "right" right]
-      done = [(file "seed", seed)]
+      loaded = Artifact.LoadedInterfaces (T.Set (M.singleton (file "seed") ()))
+        (M.singleton "seed" (Artifact.dependencyContract seed)) [(file "seed",seed)]
+      Artifact.LoadedInterfaces _ _ done = loaded
   mapM_ (uncurry save) [("seed",seed),("leaf",leaf),("left",left),("right",right),("root",root)]
   order <- load done ["root","left"]
   need "dependency graph changed seeded postorder or duplicated a shared path"
@@ -565,6 +567,29 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
         T.Right rows -> Right (map (H.unpack . Artifact.crateId) rows)
       changed = Artifact.CrateInterface "leaf" [dep "seed" seed] ["Leaf"]
         [("Leaf", [])] [("Leaf", [])] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
+  -- Preserve the first admitted edge's lazy digest when extending a graph.
+  -- A later edge must still present its own contract, and a new traversal
+  -- over the same files must observe a replacement even in the same plan.
+  prelude <- Artifact.newPlanPrelude
+  let readRows = Artifact.loadGraphWithPreludeContracts (T.Just prelude) M.empty []
+      staleRight = iface "right" [("leaf", file "leaf", "stale")]
+      expectStale owner result = case result of
+        T.Left message -> need "wrong dependency rejected after retaining a digest"
+          (H.unpack message == "stale crate dependency interface: " ++ owner ++ " requires a different leaf; recompile " ++ owner)
+        T.Right _ -> fail "accepted a stale dependency after retaining a digest"
+  T.Right firstRows <- readRows [] [file "left"]
+  T.Right allRows <- readRows firstRows [file "root"]
+  need "retained contract rows differ from independently computed digests"
+    (map (snd . snd) allRows == map Artifact.semanticFingerprint inventory &&
+     Right (map fst (Artifact.contractInterfaces allRows)) == order)
+  save "right" staleRight
+  readRows firstRows [file "root"] >>= expectStale "right"
+  save "right" right
+  save "leaf" changed
+  readRows [] [file "root"] >>= expectStale "left"
+  save "leaf" leaf
+  T.Right restoredRows <- readRows [] [file "root"]
+  need "a rejected graph poisoned a later admission" (map (snd . snd) restoredRows == map (snd . snd) allRows)
   let plain = Build.Builder (error "unused package graph") Json.empty (H.literal dir) Json.empty Json.empty
   worker <- Build.isolateBuffered plain (H.literal dir)
   providerChecks worker (H.literal (dir ++ "/absent-native"))

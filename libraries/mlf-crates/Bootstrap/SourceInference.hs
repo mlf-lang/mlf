@@ -1157,53 +1157,79 @@ rewriteProof computation =
 
 combineEdits = Edit.combineEdits
 
+-- A checked term may reach the full wire depth. Return each child edit
+-- to the loop before resuming its parent, including unchanged children.
+-- Only nested computations need the depth-aware graph finalizer.
+data ProofEdit
+  = VisitProofs XTerm (Maybe XTerm -> ProofEdit)
+  | ReturnProofs (Maybe XTerm) (Maybe XTerm -> ProofEdit)
+  | FinishProofs (Either String (Maybe XTerm))
+
+-- Direct callers receive the first error or the optional replacement.
+-- The proof loop resumes the same list traversal through a continuation.
 editItems edit values = editItemsFrom edit values [] False
 
-editItemsFrom edit values acc changed = case values of
-  [] -> Right (if changed then Just (reverse acc) else Nothing)
-  x : xs -> do
-    replacement <- edit x
-    case replacement of
-      Nothing -> editItemsFrom edit xs (x : acc) changed
-      Just new -> editItemsFrom edit xs (new : acc) True
+editItemsFrom edit values acc changed =
+  visitEditItems (\x done -> bindEither (edit x) done) values acc changed Right
 
+editBinding :: (XName, XType, XTerm) -> Either String (Maybe (XName, XType, XTerm))
 editBinding (n, ty, body) = mapEither (mapOptional (\t -> (n, ty, t))) (editProofs body)
 
+editAlternative :: XAlternative -> Either String (Maybe XAlternative)
 editAlternative (XAlternative pattern body) = mapEither (mapOptional (XAlternative pattern)) (editProofs body)
 
-editProofs term =
-  let pair = \build a b -> do
-        x <- editProofs a
-        y <- editProofs b
-        Right (combineEdits build a b x y)
-      one = \build a -> mapEither (mapOptional build) (editProofs a)
-   in case term of
-        XAbs n ty b -> one (XAbs n ty) b
-        XApp a b -> pair XApp a b
-        XTypeAbs n ty b -> one (XTypeAbs n ty) b
-        XTypeApp a phi -> do
-          x <- editProofs a
-          y <- rewriteProof phi
-          Right (combineEdits XTypeApp a phi x y)
-        XLet n a b -> pair (XLet n) a b
-        XLetRec bs b -> do
-          x <- editItems editBinding bs
-          y <- editProofs b
-          Right (combineEdits XLetRec bs b x y)
-        XCase a ty bs -> do
-          x <- editProofs a
-          y <- editItems editAlternative bs
-          Right (combineEdits (\t alts -> XCase t ty alts) a bs x y)
-        XWithData ds b -> one (XWithData ds) b
-        XProjection _ _ -> Right Nothing
-        XInstantiationSpine _ _ -> Right Nothing
-        XVarTerm _ -> Right Nothing
-        XIntTerm _ -> Right Nothing
-        XDoubleTerm _ -> Right Nothing
-        XBoolTerm _ -> Right Nothing
-        XStringTerm _ -> Right Nothing
-        XPrimitive _ _ -> Right Nothing
-        XConstructor _ _ -> Right Nothing
+visitEditItems edit values acc changed done = case values of
+  [] -> done (if changed then Just (reverse acc) else Nothing)
+  x : xs ->
+    edit
+      x
+      ( \replacement -> case replacement of
+          Nothing -> visitEditItems edit xs (x : acc) changed done
+          Just new -> visitEditItems edit xs (new : acc) True done
+      )
+
+visitEditBinding (n, ty, body) done =
+  VisitProofs body (\result -> done (mapOptional (\t -> (n, ty, t)) result))
+
+visitEditAlternative (XAlternative pattern body) done =
+  VisitProofs body (\result -> done (mapOptional (XAlternative pattern) result))
+
+editProofs term = editProofLoop (VisitProofs term (\result -> FinishProofs (Right result)))
+
+editProofLoop task = case task of
+  FinishProofs result -> result
+  ReturnProofs result done -> seq result (editProofLoop (done result))
+  VisitProofs term done ->
+    let finish result = ReturnProofs result done
+        one build a = VisitProofs a (\x -> finish (mapOptional build x))
+        pair build a b = VisitProofs a (\x -> VisitProofs b (\y -> finish (combineEdits build a b x y)))
+        next = case term of
+          XAbs n ty b -> one (XAbs n ty) b
+          XApp a b -> pair XApp a b
+          XTypeAbs n ty b -> one (XTypeAbs n ty) b
+          XTypeApp a phi ->
+            VisitProofs
+              a
+              ( \x -> case rewriteProof phi of
+                  Left why -> FinishProofs (Left why)
+                  Right y -> finish (combineEdits XTypeApp a phi x y)
+              )
+          XLet n a b -> pair (XLet n) a b
+          XLetRec bs b ->
+            visitEditItems visitEditBinding bs [] False (\x -> VisitProofs b (\y -> finish (combineEdits XLetRec bs b x y)))
+          XCase a ty bs ->
+            VisitProofs a (\x -> visitEditItems visitEditAlternative bs [] False (\y -> finish (combineEdits (\t alts -> XCase t ty alts) a bs x y)))
+          XWithData ds b -> one (XWithData ds) b
+          XProjection _ _ -> finish Nothing
+          XInstantiationSpine _ _ -> finish Nothing
+          XVarTerm _ -> finish Nothing
+          XIntTerm _ -> finish Nothing
+          XDoubleTerm _ -> finish Nothing
+          XBoolTerm _ -> finish Nothing
+          XStringTerm _ -> finish Nothing
+          XPrimitive _ _ -> finish Nothing
+          XConstructor _ _ -> finish Nothing
+     in editProofLoop next
 
 prepareFinalSourceObject object = prepareSourceUnit (Unit.pending object)
 
@@ -3817,16 +3843,15 @@ canonicalOpenUsing spines storage object =
               Just Nothing -> Right object
               Nothing -> local
         Nothing -> planned
-      -- A bounded checked tree needs canonicalization only at nested XThen
-      -- proofs. Retain all unmodified nodes and validate replacement geometry.
-      local = case finalCheckedTreeGeometry 256 (Open.body object) of
-        Just True -> case editProofs (Open.body object) of
-          Right Nothing -> Right object
-          Right (Just result) -> case finalCheckedTreeGeometry (Wire.maxDepth Wire.defaultLimits) result of
-            Just _ -> Open.normalize object result
-            Nothing -> planned
-          Left _ -> planned
-        _ -> planned
+      -- The raw tree already passed all geometry limits. The proof editor
+      -- uses a work list, so its input needs no additional stack-depth bound.
+      -- Recheck the replacement before asking the full checker to admit it.
+      local = case editProofs (Open.body object) of
+        Right Nothing -> Right object
+        Right (Just result) -> case finalCheckedTreeGeometry (Wire.maxDepth Wire.defaultLimits) result of
+          Just _ -> Open.normalize object result
+          Nothing -> planned
+        Left _ -> planned
    in case storage object of
         Nothing -> ordinary
         Just stored -> case geometry True stored of Just False -> Right object; _ -> ordinary

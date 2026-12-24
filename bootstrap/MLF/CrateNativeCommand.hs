@@ -19,12 +19,14 @@ module MLF.CrateNativeCommand
     emitLibraryRetaining,
     emitLibraryObjectRetaining,
     emitLibraryObjectRetainingFor,
+    emitCompiledLibraryObjectFor,
     lowerLibraryObject,
     lowerLibraryObjectFor,
     emitObjectFile,
     emitObjectFileFor,
     emitObjectRetained,
     emitObjectRetainedFor,
+    emitCompiledObjectFor,
     protectObject,
     writeObject,
     recordedLibraryProof,
@@ -45,6 +47,7 @@ import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
+import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as SourceMap
@@ -585,9 +588,20 @@ lowerLibraryObjectFor target lower symbol prepared = case prepared of
 
 lowerLibraryObject = lowerLibraryObjectFor Target.defaultTarget
 
-emitLibraryObjectRetainingFor target lower output load identity report proof providers unfoldingsOut tables = do
+emitLibraryObjectRetainingFor = emitLibraryObjectUsing NativeCrate.prepareLibraryWithDirect
+
+-- Derive both the pin inventory and the native contracts from the same
+-- compilation. Disk loads still construct fresh contracts from their rows.
+emitCompiledLibraryObjectFor target lower output metadata compiled =
+  let root = Session.compiledObject compiled
+      rows = Session.compiledInterfacesWithRoot compiled metadata
+      load = ioReturn (Right (Session.compiledHeaders compiled metadata, (rows, root)))
+      prepare templates workers symbol _ _ = NativeCrate.prepareCompiledLibraryWithDirect compiled templates workers symbol
+   in emitLibraryObjectUsing prepare target lower output load
+
+emitLibraryObjectUsing prepare target lower output load identity report proof providers unfoldingsOut tables = do
   let generate templates workers symbol headers root = do
-        let prepared = NativeCrate.prepareLibraryWithDirect templates workers symbol headers root
+        let prepared = prepare templates workers symbol headers root
             demand result = case result of
               Right (Right (unit, _)) -> LLVM.demandNativeUnit unit
               _ -> ()
@@ -743,8 +757,17 @@ emitObjectRetainedFor target lower output plan report prefix snapshots retained 
 
 emitObjectRetained = emitObjectRetainedFor Target.defaultTarget
 
-emitObjectPinnedFor target lower output plan@(Plan path _ targetFile _ _) report snapshots retained rows initial = do
-  let prepare = buildPinned (protectObject output) (Just target) prepareDependenciesUsing plan snapshots retained rows initial
+emitCompiledObjectFor target lower output plan report prefix retained compiled = do
+  metadata <- canonicalPath (prefix ++ ".mlfci")
+  let root = Session.compiledObject compiled
+      rows = Session.compiledInterfacesWithRoot compiled metadata
+      produce templates verify requests _ = NativeCrate.prepareCompiledProgramWithDirect compiled templates verify requests
+  emitObjectPinnedUsing (buildDependenciesUsing produce) target lower output plan report (Session.compiledHeaders compiled metadata) retained rows root
+
+emitObjectPinnedFor = emitObjectPinnedUsing prepareDependenciesUsing
+
+emitObjectPinnedUsing generate target lower output plan@(Plan path _ targetFile _ _) report snapshots retained rows initial = do
+  let prepare = buildPinned (protectObject output) (Just target) generate plan snapshots retained rows initial
   program <- CrateCodegen.nativePhase "prepare_pinned_ms" (\p -> LLVM.demandNativeUnit (programChunks p)) prepare
   let metadata = L.concatMap (\(file, _) -> [file, Artifact.objectPath file]) rows
   protectObject output (path : targetFile : report : (report ++ ".new") : metadata)

@@ -2,7 +2,7 @@
 module OptimizationFrontend (run) where
 
 import Control.Monad (forM_, unless)
-import Data.List (mapAccumL)
+import Data.List (intercalate, mapAccumL)
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.Map as Map
@@ -161,6 +161,54 @@ operatorChecks = do
         (map (H.unpack . Lexer.tokenText) rest == [")","tail"])
     _ -> fail "qualified prefix did not parse"
 
+atomChecks :: IO ()
+atomChecks = do
+  -- The ordinary alternatives form an oracle for direct token dispatch.
+  -- Compare consumed flags, failure locations and the unconsumed stream too.
+  let operands = Parsec.pChoices [Parser.letExpr,Parser.lambda,Parser.caseExpr,Parser.ifExpr,Parser.application]
+      args = Parsec.pBind Parser.atom (\first -> Parsec.pMap (foldl T.SApp first) (Parsec.pMany Parser.atom))
+      examples = [ [], ["Node"], ["True","."], ["False"], ["Z9'","x"], ["Node","{"]
+                 , ["M",".","leaf"], ["M",".","if"], ["M",".","N",".","leaf"], ["M",".","Leaf"]
+                 , ["M",".+"], ["M",".","-"], ["M","."], ["M",".."], ["\"k\""], ["\"bad\\x\""]
+                 , ["if","x","then","a","else","b"], ["case","x","of"], ["let"], ["\\","x","->"]
+                 , ["do","{"], ["("], ["-","1"], ["x","::","Int"] ]
+      endings = [[x] | x <- ["in","of","then","else","where",";",")","}","]",","] ++ map H.unpack Lexer.sharedValueOperators]
+  forM_ [T.SharedHaskellV1,T.MlfHaskellV1,T.MetadataSyntax] $ \syntax -> do
+    let compareParsers reference actual input =
+          let state = stateFor syntax input
+          in check ("direct atom dispatch " ++ show input)
+               (sameResult (Parsec.pRun reference state) (Parsec.pRun actual state))
+    forM_ examples $ \input -> do
+      compareParsers Parser.sharedAtomChoices Parser.sharedAtom input
+      compareParsers operands Parser.operand input
+      compareParsers Parser.mlfParenthesizedAtomChoices Parser.mlfParenthesizedAtom (input ++ [")","tail"])
+    forM_ endings $ \ending -> compareParsers args Parser.application ("Node" : "x" : ending)
+  let manual tokens end = Parsec.initialParseState "Rows.hs" tokens end T.SharedHaskellV1 "Rows" "rows"
+      eof = Lexer.Token (error "operand inspected EOF text") 1 1 1 1
+      qualifiedOp = Lexer.Token "M" 1 1 1 2 : Lexer.Token ".+" 1 2 1 4 : error "forced operator suffix"
+  case Parsec.pRun Parser.operand (manual [] eof) of
+    Parsec.PFailure _ _ False -> pure ()
+    _ -> fail "expected an uncommitted failure at EOF"
+  case Parsec.pRun Parser.sharedAtom (manual qualifiedOp eof) of
+    Parsec.PFailure _ _ False -> pure ()
+    _ -> fail "a qualified operator is not an ordinary atom"
+  -- A constructor table combines string decoding, nested application
+  -- and repeated parenthesized expressions. Construct its tree directly.
+  let rowText i = "Row \"k" ++ show i ++ "\" (Just (Pair " ++ show (i+11) ++ " " ++ show (2*i+3) ++ "))"
+      row i =
+        let string = T.SApp (T.SVar "$MLF.Primitive.fromString")
+              (T.SApp (T.SPrimitive T.PTextToChars) (T.SStringLit (H.literal ("k" ++ show i))))
+            pair = T.SApp (T.SApp (T.SConstructor "Pair") (T.SIntLit (i+11))) (T.SIntLit (2*i+3))
+        in T.SApp (T.SApp (T.SConstructor "Row") string) (T.SApp (T.SConstructor "Just") pair)
+      cons x xs = T.SApp (T.SApp (T.SConstructor ":") x) xs
+  forM_ [0,1,3,25,250] $ \n -> do
+    let indices = [0..n-1]
+        text = "[" ++ intercalate ", " (map rowText indices) ++ "]"
+        expected = foldr cons (T.SConstructor "[]") (map row indices)
+    case Parser.parseExprWithProfile T.SharedHaskellV1 "Rows.hs" (H.literal text) of
+      T.Right value -> check "constructor table has the expected tree" (Equality.eqSExpr expected value)
+      T.Left message -> fail (H.unpack message)
+
 moduleChecks :: IO ()
 moduleChecks = do
   let prologue = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
@@ -264,4 +312,4 @@ datatypeKindChecks = do
      diagnostic (Data.validateDeclaration [loose] Data.emptyDataEnv (declaration "Open" [con "Open" [applied]])) == Nothing)
 
 run :: IO ()
-run = spanChecks >> operatorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks
+run = spanChecks >> operatorChecks >> atomChecks >> moduleChecks >> rowChecks >> datatypeKindChecks

@@ -1014,6 +1014,16 @@ entry x = let {{ apply = partial x }} in
             calls.append(f'(use{i} x)')
         declarations = '\n'.join(rows) + '\n'
         expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+    elif family == 'curried_callback_relay':
+        # The callback and the relay share the inferred argument domains.
+        # Instantiate both spines against one concrete function at the call.
+        names = [f'y{i}' for i in range(n)]
+        parameters = ' '.join(names)
+        arguments = ' '.join(f'(addInt x {i})' for i in range(n))
+        total = balanced(names, lambda a, b: f'(addInt {a} {b})') if names else '0'
+        return (HEADER + f'relay f {parameters} = f {parameters};\n'
+                f'measure {parameters} = {total};\n'
+                f'entry x = relay measure {arguments};\n' + MAIN)
     elif family == 'inferred_branch_parameters':
         # Branches equate independent parameter types before instantiation.
         def choose(lo, hi):
@@ -1214,6 +1224,17 @@ work tree = case tree of {{
 }};
 '''
         expression = 'case core (Branch (Leaf x) x) of { Done a -> a }'
+    elif family == 'recursive_choice_chain':
+        branches = []
+        previous = 'left'
+        for i in range(1, n+1):
+            branch = 'right' if i % 2 else 'left'
+            branches.append(f'choice{i} = if ltInt x {i} then {previous} else {branch}')
+            previous = f'choice{i}'
+        chain = 'let {\n' + ';\n'.join(branches) + '\n} in ' if branches else ''
+        declarations = ('choose x left right = if ltInt x 0 then choose 0 left right else ' +
+                        chain + f'addInt {previous} x;\n')
+        expression = 'choose x (addInt x 1) (subInt x 1)'
     elif family == 'quotient_let_chain':
         declarations = ''
         expression = 'addInt x q' + str(n)
@@ -1606,6 +1627,11 @@ makeGraph x = if ltInt x 0 then Graph x (subInt x 1) (addInt (mulInt x 2) 1)
             'score :: Int -> Items -> Int;\nscore factor values = case values of { Nil -> 0; Cons item rest -> case item of { Item a b -> addInt (addInt (mulInt factor a) b) (score factor rest) } };\n'
             f'table :: Items;\ntable = {table};\n')
         expression = 'score x table'
+    elif family == 'deep_application_proof':
+        declarations = ('apply2 :: forall a b c. (a -> b -> c) -> a -> b -> c;\n'
+                        'apply2 f a b = f a b;\n')
+        operand = 'addInt (' * n + 'x' + ') 1' * n
+        expression = f'apply2 addInt x ({operand})'
     elif family == 'higher_order_chain':
         declarations = 'compose :: forall a b c. (b -> c) -> (a -> b) -> a -> c;\ncompose f g y = f (g y);\nstep :: Int -> Int;\nstep y = addInt y 1;\nidentity :: forall a. a -> a;\nidentity y = y;\n'
         expression = 'identity'
@@ -1805,6 +1831,8 @@ def expected(family, n, x):
         for threshold in range(n, 0, -1):
             x += threshold if x < threshold else -threshold
         return 1 if x < 0 else 2
+    if family == 'deep_application_proof':
+        return (2*x + n + 2**63) % 2**64 - 2**63
     if family in ('dependency_chain', 'inferred_chain', 'higher_order_chain'):
         return x+n
     if family == 'inferred_poly_chain':
@@ -1906,6 +1934,8 @@ def expected(family, n, x):
         return (total + 2**63) % 2**64 - 2**63
     if family == 'inferred_quantified_tuples':
         return (n*x + n*(n+1)//2 + 2**63) % 2**64 - 2**63
+    if family == 'curried_callback_relay':
+        return (n*x + n*(n-1)//2 + 2**63) % 2**64 - 2**63
     if family == 'inferred_branch_parameters':
         return (x + min(n, max(0, x)) + 2**63) % 2**64 - 2**63
     if family == 'polymorphic_fanout':
@@ -1965,6 +1995,11 @@ def expected(family, n, x):
         if x < 0 or x >= n:
             return -99
         return -11 if x == 0 else (x + 2) * (x + 1) + 2 * x - 1
+    if family == 'recursive_choice_chain':
+        # The last reached threshold determines which argument survives.
+        index = max(0, x)
+        total = x + index + (1 if min(n, index) % 2 == 0 else -1)
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'quotient_let_chain':
         return x + 1
     if family == 'overlapping_string_rows':
@@ -2143,6 +2178,8 @@ def generate_cells(out, cells, baseline_family=None):
         elif family == 'local_dictionary_branch_fanout':
             limit = n*(n+1)//2 + 1
             inputs = [-limit, 0, limit]
+        elif family == 'recursive_choice_chain':
+            inputs = sorted({-1, 0, 1, n-1, n, n+1})
         elif family in ('shared_callback_let_chain', 'queued_callback_let_chain'):
             inputs = [1, 7, 19]
         elif family in ('captured_closures', 'wide_product'):

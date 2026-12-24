@@ -2420,12 +2420,17 @@ groundLocalVariables context globals names state ty = case groundClosed state ty
           GroundGeneric _ slots value -> IS.difference found (IS.difference (groundFreeVariables state IS.empty value) (IS.fromList slots))
           GroundLocal _ value -> IS.difference found (groundFreeVariables state IS.empty value)
           _ -> found
-        remaining =
-          foldlStrict
-            remove
-            (foldlStrict remove (foldlStrict remove missing (M.elems names)) (M.elems globals))
-            (IM.foldr (:) [] (groundLocalSlots context))
-     in IS.toList remaining
+        -- Each binding can only shrink the set. Look for lexical captures
+        -- before expanding types shared by an entire recursive group.
+        exclude found bindings =
+          if IS.null found
+            then found
+            else case bindings of
+              [] -> found
+              binding : rest -> exclude (remove found binding) rest
+        named = exclude missing (M.elems names)
+        local = exclude named (IM.elems (groundLocalSlots context))
+     in IS.toList (exclude local (M.elems globals))
 
 -- A locally generalized variable would be instantiated at only this use.
 -- Leave its slots live until that use has supplied the remaining equations.
