@@ -5,6 +5,7 @@ import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
 import qualified Package.Json as J
+import qualified Package.Release as R
 import qualified Tests.Basic as H
 import qualified Tests.Coverage as Coverage
 
@@ -367,6 +368,41 @@ releaseMixedSources c root savedGreeting = do
  invoke c app build ["build"] False "duplicate crate identity"
  checked "conflicting source and bundled crate identities are rejected"
 
+-- A duplicate install must leave both files in private staging. A successful
+-- rename would consume its source even on hosts that allow replacing an open
+-- file. Exercise that invariant without relying on worker timing.
+releaseSharedInstall :: String -> IO ()
+releaseSharedInstall dir = do
+ root <- canonicalPath dir
+ let staged = root ++ "/private pair"
+ let target = root ++ "/shared pair"
+ let body = "body\0A"
+ let iface = "interface\0A"
+ let prepare = do
+      writeFile (staged ++ ".mlfco") body
+      writeFile (staged ++ ".mlfci") iface
+ prepare
+ R.installPair staged target
+ firstBody <- readFile (target ++ ".mlfco")
+ firstIface <- readFile (target ++ ".mlfci")
+ H.assert (eqString firstBody body && eqString firstIface iface) "release installation must publish both files"
+ prepare
+ R.installPair staged target
+ stagedBody <- fileExists (staged ++ ".mlfco")
+ stagedIface <- fileExists (staged ++ ".mlfci")
+ H.assert (stagedBody && stagedIface) "a duplicate release installation replaced a shared file"
+ writeFile (target ++ ".mlfco") "body\0B"
+ R.installPair staged target
+ repairedBody <- readFile (target ++ ".mlfco")
+ keptIface <- fileExists (staged ++ ".mlfci")
+ H.assert (eqString repairedBody body && keptIface) "release repair must replace only the damaged object"
+ prepare
+ writeFile (target ++ ".mlfci") "interface\0B"
+ R.installPair staged target
+ keptBody <- fileExists (staged ++ ".mlfco")
+ repairedIface <- readFile (target ++ ".mlfci")
+ H.assert (keptBody && eqString repairedIface iface) "release repair must replace only the damaged interface"
+
 releaseVisibility :: Context -> J.Json -> String -> IO ()
 releaseVisibility c savedGreeting messageDigest = do
  let dir = directory c
@@ -376,6 +412,7 @@ releaseVisibility c savedGreeting messageDigest = do
  -- Independent release bundles carry the same Message and Prelude crates.
  setDependencies app [pair "greeting" savedGreeting, pair "message" (dependency "../published message" messageDigest)]
  invoke c app (dir ++ "/parallel shared release build") (O.words "--jobs 4 test") True ""
+ releaseSharedInstall dir
  checked "two releases share their transitive checked dependencies"
  source <- readFile (consumer ++ "/Main.emlf")
  writeFile (consumer ++ "/Main.emlf") ("module Main where\nimport Message\nmain = putStrLn (render (Message \"Hello, local packages!\"))\n")

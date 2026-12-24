@@ -11,6 +11,7 @@
 module Package.Release where
 
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import MLF.Primitive
@@ -480,13 +481,47 @@ verifyPrelude object =
             )
             "release contains a noncanonical builtin Prelude"
 
-installObject prefix object =
-  do
-    O.mkdir (O.parent prefix)
-    lock <- acquireFileLock (prefix ++ ".lock")
-    written <- Artifact.writeObjectAtomicEither prefix object
-    releaseFileLock lock
-    checked written
+-- Different bundles can install the same dependency. The prefix lock orders
+-- writers, but an earlier importer can already be reading the files to link
+-- or hash them. In particular a Windows reader can prevent replacement.
+-- Compare the relocated bytes under the lock, not the portable bundle hashes.
+sameInstalledFile :: String -> String -> IO Bool
+sameInstalledFile staged destination = do
+  present <- fileExists destination
+  if S.not present
+    then ioReturn False
+    else do
+      resolved <- canonicalPath destination
+      if S.not (eqString resolved destination)
+        then ioReturn False
+        else do
+          expected <- fileDigest staged
+          actual <- fileDigest destination
+          ioReturn (eqString expected actual)
+
+installFile :: String -> String -> IO (Either String ())
+installFile staged destination = do
+  isDirectory <- directoryExists destination
+  if isDirectory
+    then ioReturn (Left "artifact destination is a directory")
+    else do
+      same <- sameInstalledFile staged destination
+      if same
+        then ioReturn (Right ())
+        else do
+          status <- Host.renameNative staged destination
+          ioReturn (if eqString status "" then Right () else Left "cannot publish binary artifact")
+
+installPair :: String -> String -> IO ()
+installPair staged prefix = do
+  O.mkdir (O.parent prefix)
+  lock <- acquireFileLock (prefix ++ ".lock")
+  body <- installFile (staged ++ ".mlfco") (prefix ++ ".mlfco")
+  written <- case body of
+    Left message -> ioReturn (Left message)
+    Right _ -> installFile (staged ++ ".mlfci") (prefix ++ ".mlfci")
+  releaseFileLock lock
+  checked written
 
 -- Decode only this private copy: hashing a producer's file and reopening it
 -- must not allow changed bytes to acquire a local validation receipt.
@@ -567,7 +602,12 @@ materializePinned directory digest cacheDirectory compiler noPrelude =
                       S.fromMaybe
                         (panic "validated release location is absent")
                         (S.lookup eqString identity locations)
-                installObject (stringSlice path 0 (stringLength path - 6)) object
+                -- Private to this import. Unmoved files are overwritten by
+                -- the next object or removed with the rest of staging.
+                let staged = staging ++ "/local"
+                written <- Artifact.writeObjectAtomicEither staged object
+                checked written
+                installPair staged (stringSlice path 0 (stringLength path - 6))
           )
           relocated
         linked <- Artifact.linkCheckedFile (root ++ ".mlfci")
