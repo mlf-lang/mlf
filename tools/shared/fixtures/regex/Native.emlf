@@ -95,6 +95,21 @@ main = do
   match "(a?)*z{62}" ("aa" ++ repeatText 62 "z") 0 0 64
   match "(|a)*z{63}" ("aaa" ++ repeatText 63 "z") 0 0 66
   absent "(a?)*z{62}" run 0
+  -- Empty repetitions can disappear only when their bodies emit no
+  -- instructions. A nullable branch can still win at its original priority.
+  let emptyChain = repeatText 256 "()*"
+  absent (emptyChain ++ "z") "XXXXXXXX" 0
+  match (emptyChain ++ "z") "α😀z" 0 2 3
+  replace "(()*)*" "-" "α😀" "-α-😀-"
+  match "^(a{0})*a$" "a" 0 0 1
+  absent "^(()*)*a$" "aa" 0
+  match "(()*|a)*" "aa" 0 0 0
+  match "(a|()*)*" "aa" 0 0 2
+  -- Deduplicating a repeated loop's exit at the current offset would
+  -- consume b through the outer alternative and return two matches.
+  match "((a?)*|b)*" "ab" 0 0 1
+  count "((a?)*|b)*" "ab" 3
+  replace "((a?)*|b)*" "#" "ab" "##b#"
   -- Only a few states are active, but the fork at 8192 and the right
   -- alternative at 1 have block numbers with seven identical low bits.
   let sparse = repeatText 8 "z{1000}" ++ "z{190}|x"
@@ -107,6 +122,19 @@ main = do
   assert (case R.compile (prefix ++ "z{996}|x") of
     Left message -> eqString message "regular expression exceeds compilation budget"
     Right value -> False) "instruction budget"
+  -- The initial empty prefix costs one unit and ()* costs two even
+  -- when its instruction is omitted. Parse failures take precedence.
+  assert (case R.compile (prefix ++ "z{996}()*") of
+    Left message -> False
+    Right value -> True) "empty loop below budget"
+  let oversized = prefix ++ "z{997}()*"
+  assert (case R.compile oversized of
+    Left message -> eqString message "regular expression exceeds compilation budget"
+    Right value -> False) "empty loop at budget"
+  let unfinished = oversized ++ "["
+  assert (case R.compile unfinished of
+    Left message -> eqString message ("unterminated character class at character " ++ showInt (stringLength unfinished))
+    Right value -> False) "parse failure before empty loop budget"
   -- Duplicate boundaries and accepting transitions collapse to one DFA
   -- state. Exactly 64 four-character alternatives occupy 256 cells.
   let alternatives = repeatText 63 "abba|" ++ "abba"

@@ -348,6 +348,20 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                       'width = addInt (stringLength left) (stringLength right) } in '
                       'addInt (mulInt width 257) (addInt (stringCodeAt suffix 0) '
                       f'(addInt (stringCodeAt left {last}) (stringCodeAt right {last})))')
+    elif family == 'nullable_loop_exits':
+        # The first visit to a self-loop schedules both its body and its exit.
+        # Re-entry takes the exit immediately, ahead of the pending alternatives.
+        declarations = (
+            'visit :: Int -> [Int] -> Int -> Int -> Int;\n'
+            'visit fresh pending misses ticks = case pending of {\n'
+            '  [] -> ticks;\n'
+            '  pc : rest -> let { cost = addInt ticks 1; exit = subInt pc 1 } in\n'
+            '    if eqInt pc 0 then if eqInt misses 0 then cost\n'
+            '      else visit fresh rest (subInt misses 1) cost\n'
+            '    else if eqInt pc fresh then visit exit (pc : exit : rest) misses cost\n'
+            '    else visit fresh (exit : rest) misses cost\n'
+            '};\n')
+        expression = f'visit {n} [{n}] x 0'
     elif family == 'reversed_string_slices':
         declarations = (
             'restore :: [String] -> [String] -> [String];\n'
@@ -1952,6 +1966,11 @@ def expected(family, n, x):
         first = ord(str(x)[0])
         marks = 65 + 30028 if n else first * 2
         return (260 + len(str(x)) + n) * 514 + first + marks
+    if family == 'nullable_loop_exits':
+        # Two visits per fresh loop lead to one terminal check. Subsequent
+        # queued exits have lengths 1, 2, ..., n including that check.
+        exits = n if x < 0 else min(x, n)
+        return 2*n + 1 + exits*(exits + 1)//2
     if family == 'reversed_string_slices':
         # There are two scalar positions per slice and a final dollar sign.
         at = 0 if x < 0 else x % (2*n + 1)
@@ -2414,6 +2433,8 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = list(dict.fromkeys([-1, 0, 25, 26, n - 1, n, n + 1]))
         elif source_family == 'imported_instruction_index':
             inputs = [-1, 0, 1, 2, 3, 7]
+        elif source_family == 'nullable_loop_exits':
+            inputs = list(dict.fromkeys([-1, 0, 1, n//2, n - 1, n, n + 1]))
         elif family == 'reversed_string_slices':
             inputs = list(dict.fromkeys([-1, 0, 1, 2, 2*n-2, 2*n-1, 2*n, 2*n+1]))
         elif family == 'module_string_literals':
