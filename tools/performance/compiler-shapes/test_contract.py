@@ -1136,6 +1136,20 @@ class ScheduleTests(unittest.TestCase):
             for value in (-2**63, -1, 0, 7, 2**63-1):
                 self.assertEqual(generate.expected_output(family, size, value), f'{value}\n')
 
+    def test_repeated_constraint_telescope_uses_every_dictionary(self):
+        family = 'repeated_constraint_telescope'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for n in (1, 4, 8, 15, 32):
+            source = generate.program(family, n)
+            constraints, = re.findall(r'^instance \((.*)\) => Score ', source, re.M)
+            self.assertEqual(constraints.split(', '), [f'Score a{i}' for i in range(n)])
+            self.assertEqual(re.findall(r'score x(\d+)', source), [str(i) for i in range(n)])
+            self.assertEqual(re.findall(r'addInt x (\d+)', source), [str(i) for i in range(n)])
+            for x in (-2**63, -1, 0, 7, 2**63 - 1):
+                total = sum(x + i + 1 for i in range(n)) & (2**64 - 1)
+                signed = total - 2**64 if total >= 2**63 else total
+                self.assertEqual(generate.expected_output(family, n, x), f'{signed}\n')
+
     def test_polymorphic_import_fanout_retains_each_predecessor(self):
         family = 'polymorphic_import_fanout'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])

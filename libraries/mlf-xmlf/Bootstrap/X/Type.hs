@@ -273,6 +273,9 @@ closedKindIn ds env ty = case ty of
   XVar a -> M.lookup compareTyVar a env
   XBot -> Just Star
   XBotKind k -> Just k
+  XArrow (XCon name [arg]) rest -> case closedKindIn ds env arg of
+    Nothing -> Nothing
+    Just base -> closedUnaryArrow ds env name base rest
   XArrow a b -> case closedKindIn ds env a of
     Just Star -> case closedKindIn ds env b of
       Just Star -> Just Star
@@ -303,6 +306,33 @@ closedKindIn ds env ty = case ty of
                     else closedKindIn ds (M.insert compareTyVar r result scope) inner
                 _ -> closedKindIn ds (M.insert compareTyVar r result scope) inner
             _ -> closedKindIn ds scope body
+
+-- Consecutive domains such as F a -> F b -> ... share one constructor
+-- lookup. Check each argument in order before reusing the domain kind.
+closedUnaryArrow :: DataEnv -> Map XTyVar Kind -> String -> Kind -> XType -> Maybe Kind
+closedUnaryArrow ds env name base rest = case D.constructorKind ds name 1 of
+  Star -> Nothing
+  KArrow domain result ->
+    if eqKind domain base
+      then case result of
+        Star -> closedArrowTail ds env name domain rest
+        _ -> Nothing
+      else Nothing
+
+closedArrowTail :: DataEnv -> Map XTyVar Kind -> String -> Kind -> XType -> Maybe Kind
+closedArrowTail ds env name domain ty = case ty of
+  XArrow (XCon next [arg]) rest -> case closedKindIn ds env arg of
+    Nothing -> Nothing
+    Just base ->
+      if eqString name next
+        then
+          if eqKind domain base
+            then closedArrowTail ds env name domain rest
+            else Nothing
+        else closedUnaryArrow ds env next base rest
+  _ -> case closedKindIn ds env ty of
+    Just Star -> Just Star
+    _ -> Nothing
 
 closedConKinds :: DataEnv -> Map XTyVar Kind -> Kind -> [XType] -> Maybe Kind
 closedConKinds ds env current args = case args of
