@@ -943,6 +943,26 @@ class ScheduleTests(unittest.TestCase):
                             module.main()
                     self.assertEqual(found[0].endpoint, expected)
 
+    def test_nested_let_bodies_use_the_previous_result(self):
+        family = 'nested_let_bodies'
+        self.assertTrue(generate.REGISTRY['families'][family]['matched_zero'])
+        for n in (0, 1, 8, 128):
+            source = generate.program(family, n)
+            bindings = re.findall(r'let \{ (value\d+) = addInt (\w+) (\d+) \} in ', source)
+            self.assertEqual(len(bindings), n)
+            previous = 'x'
+            for i, (name, argument, step) in enumerate(bindings, 1):
+                self.assertEqual((name, argument, step), (f'value{i}', previous, str(i)))
+                previous = name
+            self.assertIn(f' {previous};\n', source)
+            for x in (-7, 0, 9, 2**63 - 1):
+                expected = x
+                for i in range(1, n+1):
+                    expected += i
+                    if expected >= 2**63:
+                        expected -= 2**64
+                self.assertEqual(generate.expected_output(family, n, x), f'{expected}\n')
+
     def test_deep_application_proof_keeps_one_instantiation_and_left_nesting(self):
         family = 'deep_application_proof'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])

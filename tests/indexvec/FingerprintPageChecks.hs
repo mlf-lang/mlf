@@ -26,7 +26,7 @@ run = do
   forM_ inputs $ \value -> do
     let body = T.XLet (T.XName 20 "output") value (T.XConstructor "()" [])
         framed = Separate.pack [Separate.pack [], Separate.pack [Separate.pack ["19","input","Int"]],
-                               Pretty.prettyTerm body, Separate.pack [Separate.pack ["output","Int"]]]
+                               Pretty.termAt 0 body, Separate.pack [Separate.pack ["output","Int"]]]
     fragment <- checked (Open.check env [(T.XName 19 "input", T.XCon "Int" [])] body)
     unless (H.unpack (Open.fingerprint fragment) == H.unpack (Separate.fingerprint framed)) $
       fail "fragment fingerprint differs from its canonical scalar text"

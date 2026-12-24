@@ -1879,6 +1879,14 @@ makeGraph x = if ltInt x 0 then Graph x (subInt x 1) (addInt (mulInt x 2) 1)
             'score :: Int -> Items -> Int;\nscore factor values = case values of { Nil -> 0; Cons item rest -> case item of { Item a b -> addInt (addInt (mulInt factor a) b) (score factor rest) } };\n'
             f'table :: Items;\ntable = {table};\n')
         expression = 'score x table'
+    elif family == 'nested_let_bodies':
+        declarations = ''
+        parts = []
+        previous = 'x'
+        for i in range(1, n+1):
+            parts.append(f'let {{ value{i} = addInt {previous} {i} }} in ')
+            previous = f'value{i}'
+        expression = ''.join(parts) + previous
     elif family == 'deep_application_proof':
         declarations = ('apply2 :: forall a b c. (a -> b -> c) -> a -> b -> c;\n'
                         'apply2 f a b = f a b;\n')
@@ -2134,6 +2142,8 @@ def expected(family, n, x):
         for threshold in range(n, 0, -1):
             x += threshold if x < threshold else -threshold
         return 1 if x < 0 else 2
+    if family == 'nested_let_bodies':
+        return (x + n*(n+1)//2 + 2**63) % 2**64 - 2**63
     if family == 'deep_application_proof':
         return (2*x + n + 2**63) % 2**64 - 2**63
     if family in ('dependency_chain', 'inferred_chain', 'higher_order_chain'):

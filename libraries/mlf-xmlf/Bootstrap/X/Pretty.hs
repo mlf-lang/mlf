@@ -61,8 +61,16 @@ prettyComputation p =
     XIntroKind a k -> ("intro(" ++ (variable a ++ (" : " ++ (prettyKind k ++ ")"))))
     XThen a b -> (prettyComputation a ++ ("; " ++ prettyComputation b))
 
+-- Concatenate composite terms once. Rebuilding every enclosing application
+-- or binder would repeatedly copy the same rendered subtree.
 prettyTerm :: XTerm -> String
-prettyTerm t = termAt 0 t
+prettyTerm t = case t of
+  XVarTerm n -> name n
+  XIntTerm n -> showInt n
+  XDoubleTerm n -> prettyDouble n
+  XBoolTerm b -> if b then "true" else "false"
+  XStringTerm s -> prettyString s
+  _ -> concatStringList (termChunksWith True 0 t [])
 
 termAt :: Int -> XTerm -> String
 termAt p t =
@@ -129,7 +137,7 @@ maybeName Nothing = "_"
 maybeName (Just n) = name n
 
 -- Exact canonical chunks for consumers that compose text summaries.
--- typeAt and the ordinary formatting functions above remain independent byte oracles.
+-- typeAt and termAt remain independent references for the canonical spelling.
 nameChunks (XName identity hint) rest = hint : "_" : showInt identity : rest
 
 maybeNameChunks Nothing rest = "_" : rest
@@ -174,52 +182,80 @@ computationChunks p rest = case p of
   XThen a b -> computationChunks a ("; " : computationChunks b rest)
 
 termChunks :: Int -> XTerm -> [String] -> [String]
-termChunks p t rest = case t of
+termChunks = termChunksWith False
+
+-- termAt joins these rows with intercalate. Its intersperse checks for a
+-- following cell before rendering each row, even the last one. Keep that
+-- order for a complete string, but leave the public chunk stream lazy.
+termRows :: forall a. Bool -> [a] -> [a]
+termRows complete rows =
+  if complete
+    then case rows of
+      [] -> []
+      row : more -> seq more (row : termRows True more)
+    else rows
+
+termChunksWith :: Bool -> Int -> XTerm -> [String] -> [String]
+termChunksWith expand p t rest = case t of
   XVarTerm n -> nameChunks n rest
-  XAbs n ty b -> parenthesized (p > 0) (\tail -> "\\(" : nameChunks n (" : " : typeChunks 0 ty (") -> " : termChunks 0 b tail))) rest
-  XApp f a -> parenthesized (p > 1) (\tail -> termChunks 1 f (" " : termChunks 2 a tail)) rest
-  XProjection rows selected -> termChunks p (X.expandProjection rows selected) rest
+  XAbs n ty b -> parenthesized (p > 0) (\tail -> "\\(" : nameChunks n (" : " : typeChunks 0 ty (") -> " : termChunksWith expand 0 b tail))) rest
+  XApp f a -> parenthesized (p > 1) (\tail -> termChunksWith expand 1 f (" " : termChunksWith expand 2 a tail)) rest
+  XProjection rows selected -> termChunksWith expand p (X.expandProjection rows selected) rest
   XInstantiationSpine name rows ->
-    let operands remaining tail = case remaining of
-          [] -> tail
-          (tag, result, arg) : next ->
-            "[inner(bot("
-              : tag
-              : (if result then ")); elim; elim] " else ")); elim] ")
-              : termChunks
-                2
-                arg
-                ( case next of
-                    [] -> tail
-                    _ -> ")" : operands next tail
-                )
-     in case rows of
-          [] -> nameChunks name rest
-          _ : following ->
-            parenthesized
-              (p > 1)
-              ( \tail ->
-                  L.foldr (\_ chunks -> "(" : chunks) (nameChunks name (operands rows tail)) following
-              )
-              rest
-  XTypeAbs a bound b -> parenthesized (p > 0) (\tail -> "/\\(" : variable a : " >= " : typeChunks 0 bound (") -> " : termChunks 0 b tail)) rest
-  XTypeApp a phi -> termChunks 2 a ("[" : computationChunks phi ("]" : rest))
-  XLet n a b -> parenthesized (p > 0) (\tail -> "let " : nameChunks n (" = " : termChunks 0 a (" in " : termChunks 0 b tail))) rest
-  XLetRec ds b -> parenthesized (p > 0) (\tail -> "letrec { " : separated "; " bindingChunks ds (" } in " : termChunks 0 b tail)) rest
+    -- A complete rendering follows termAt, which unpacks the last row first.
+    -- The public chunk stream may expose a prefix before forcing any row.
+    if expand
+      then termChunksWith expand p (X.expandInstantiationSpine name rows) rest
+      else
+        let operands remaining tail = case remaining of
+              [] -> tail
+              (tag, result, arg) : next ->
+                "[inner(bot("
+                  : tag
+                  : (if result then ")); elim; elim] " else ")); elim] ")
+                  : termChunksWith
+                    expand
+                    2
+                    arg
+                    ( case next of
+                        [] -> tail
+                        _ -> ")" : operands next tail
+                    )
+         in case rows of
+              [] -> nameChunks name rest
+              _ : following ->
+                parenthesized
+                  (p > 1)
+                  ( \tail ->
+                      L.foldr (\_ chunks -> "(" : chunks) (nameChunks name (operands rows tail)) following
+                  )
+                  rest
+  XTypeAbs a bound b -> parenthesized (p > 0) (\tail -> "/\\(" : variable a : " >= " : typeChunks 0 bound (") -> " : termChunksWith expand 0 b tail)) rest
+  XTypeApp a phi -> termChunksWith expand 2 a ("[" : computationChunks phi ("]" : rest))
+  XLet n a b -> parenthesized (p > 0) (\tail -> "let " : nameChunks n (" = " : termChunksWith expand 0 a (" in " : termChunksWith expand 0 b tail))) rest
+  XLetRec ds b -> parenthesized (p > 0) (\tail -> "letrec { " : separated "; " (bindingChunksWith expand) (termRows expand ds) (" } in " : termChunksWith expand 0 b tail)) rest
   XIntTerm n -> showInt n : rest
   XDoubleTerm n -> prettyDouble n : rest
   XBoolTerm b -> (if b then "true" else "false") : rest
   XStringTerm s -> prettyString s : rest
-  XPrimitive primitive ts -> "primitive " : P.primitiveName primitive : "(" : separated ", " (typeChunks 0) ts (")" : rest)
-  XConstructor c ts -> "construct " : c : "(" : separated ", " (typeChunks 0) ts (")" : rest)
-  XCase a result bs -> parenthesized (p > 0) (\tail -> "case " : termChunks 0 a (" return " : typeChunks 0 result (" of { " : separated "; " alternativeChunks bs (" }" : tail)))) rest
-  XWithData ds b -> L.foldr (\d tail -> D.prettyDeclaration d : "\n" : tail) (termChunks 0 b rest) ds
+  XPrimitive primitive ts -> "primitive " : P.primitiveName primitive : "(" : separated ", " (typeChunks 0) (termRows expand ts) (")" : rest)
+  XConstructor c ts -> "construct " : c : "(" : separated ", " (typeChunks 0) (termRows expand ts) (")" : rest)
+  XCase a result bs -> parenthesized (p > 0) (\tail -> "case " : termChunksWith expand 0 a (" return " : typeChunks 0 result (" of { " : separated "; " (alternativeChunksWith expand) (termRows expand bs) (" }" : tail)))) rest
+  XWithData ds b -> L.foldr (\d tail -> D.prettyDeclaration d : "\n" : tail) (termChunksWith expand 0 b rest) (termRows expand ds)
 
 bindingChunks :: (XName, XType, XTerm) -> [String] -> [String]
-bindingChunks (n, ty, a) rest = nameChunks n (" : " : typeChunks 0 ty (" = " : termChunks 0 a rest))
+bindingChunks = bindingChunksWith False
+
+bindingChunksWith :: Bool -> (XName, XType, XTerm) -> [String] -> [String]
+bindingChunksWith expand (n, ty, a) rest = nameChunks n (" : " : typeChunks 0 ty (" = " : termChunksWith expand 0 a rest))
 
 alternativeChunks :: XAlternative -> [String] -> [String]
-alternativeChunks (XAlternative pat b) rest = patternChunks pat (" -> " : termChunks 0 b rest)
+alternativeChunks = alternativeChunksWith False
+
+alternativeChunksWith :: Bool -> XAlternative -> [String] -> [String]
+alternativeChunksWith expand (XAlternative pat b) rest =
+  let body = " -> " : termChunksWith expand 0 b rest
+   in if expand then prettyPattern pat : body else patternChunks pat body
 
 patternChunks :: XPattern -> [String] -> [String]
 patternChunks pattern rest = case pattern of
