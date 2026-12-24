@@ -535,6 +535,19 @@ xTypeAndDataChecks = do
       higherDecl = T.DataDeclK "Higher" [("f", T.KArrow T.Star T.Star), ("a", T.Star)]
         [T.ConstructorDecl "MkHigher" [T.Application (T.Parameter "f") (T.Parameter "a")]]
       wrapDecl = T.DataDecl "Wrap" [] [T.ConstructorDecl "MkWrap" [T.Applied "Higher" [T.Applied "[]" [], T.Applied "Int" []]]]
+  let primitiveOnly = T.DataEnv M.empty M.empty (error "primitive consulted user kinds")
+      unusedArity = error "known constructor forced fallback arity"
+  forM_ (M.toList Data.primitiveKinds) $ \(name, kind) ->
+    check ("data/primitive-precedence-" ++ H.unpack name) (kindShape kind)
+      (kindShape (Data.constructorKind primitiveOnly name unusedArity))
+  forM_ [replicate 64 'A', replicate 65 'B', replicate 66 'C', replicate 17 '😀', "A\0B", ""] $ \text -> do
+    let name = H.literal text
+        higher = T.KArrow (T.KArrow T.Star T.Star) T.Star
+        supplied = T.DataEnv M.empty M.empty (M.singleton name higher)
+    check "data/declared-kind-with-nonprimitive-name" "((*->*)->*)"
+      (kindShape (Data.constructorKind supplied name unusedArity))
+    check "data/unknown-name-keeps-fallback-arity" "(*->(*->*))"
+      (kindShape (Data.constructorKind Data.emptyDataEnv name 2))
   ds <- right "data/validate-declarations-single-kind-map" (Data.validateDeclarations [wrapDecl, higherDecl])
   let bombBounds = error "closed XType unexpectedly forced bounds environment"
       closedMono = T.XArrow (T.XCon "[]" [T.XCon "[]" [T.XCon "[]" [int]]])

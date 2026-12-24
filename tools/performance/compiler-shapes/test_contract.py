@@ -867,6 +867,16 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual({first['lane'], second['lane']}, {'mlf', 'ghc'})
 
 
+    def test_qualified_constructor_kinds(self):
+        family = 'qualified_constructor_kinds'
+        source = generate.program(family, 4)
+        names = re.findall(r'^data (\w+) a = Pack', source, re.MULTILINE)
+        self.assertEqual(len(set(names)), 4)
+        self.assertTrue(all(len(name) > 65 for name in names))
+        for x in [-5, 0, 7]:
+            self.assertEqual(generate.expected(family, 4, x), sum(x + i for i in range(4)))
+        self.assertEqual(generate.expected(family, 4, 2**63-1), 2)
+
     def test_explicit_sizes_are_bounded(self):
         self.assertEqual(bench.resolve('default', ['inferred_poly_chain'], [8192])[2], [8192])
         for n in [0, -1, 8193]:

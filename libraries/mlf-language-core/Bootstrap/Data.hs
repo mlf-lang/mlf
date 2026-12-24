@@ -252,9 +252,21 @@ requireConstructor n found = case found of
   Nothing -> Left ("unknown data constructor: " ++ n)
   Just c -> Right c
 
+-- Qualified names can exceed every wired name. Reject these misses
+-- before probing the primitive tree, but still consult the caller's kinds.
+-- Derive the inclusive bound from the whole inventory, including tuples.
+maxPrimitiveNameBytes :: Int
+maxPrimitiveNameBytes = M.foldlWithKeyStrict (\size name _ -> max size (stringUtf8Length name)) 0 primitiveKinds
+
+lookupPrimitiveKind :: String -> Maybe Kind
+lookupPrimitiveKind name =
+  if ltInt maxPrimitiveNameBytes (stringUtf8Length name)
+    then Nothing
+    else M.lookup compareString name primitiveKinds
+
 constructorKind :: DataEnv -> String -> Int -> Kind
 constructorKind (DataEnv _ _ ks) n fallback =
-  case M.lookup compareString n primitiveKinds of
+  case lookupPrimitiveKind n of
     Just k -> k
     Nothing -> M.findWithDefault compareString (foldr KArrow Star (replicate fallback Star)) n ks
 
@@ -480,22 +492,29 @@ validateDeclarations :: [DataDecl] -> Either String DataEnv
 validateDeclarations ds =
   validateDeclarationGroup ds (\kinds -> mapM_ (validateDeclarationUsing (fieldKindUsing (knownAllFieldKind kinds))) ds)
 
+-- As with distinctNames, complete the whole spine before comparing keys.
+-- Retain the lazy declarations collected during the duplicate check.
+distinctTable :: forall a. String -> [(String, a)] -> Either String (Map String a)
+distinctTable what entries =
+  let count = length entries; table = M.fromList compareString entries
+   in seq count (if count == M.size table then Right table else Left ("duplicate " ++ what))
+
 validateDeclarationGroup :: [DataDecl] -> (Map String Kind -> Either String ()) -> Either String DataEnv
 validateDeclarationGroup ds validate =
   do
-    distinct "data type" (map datatypeName ds)
-    distinct
-      "data constructor"
-      (concatMap (\d -> map constructorName (datatypeConstructors d)) ds)
-    let kinds =
-          M.fromList
-            compareString
-            (map (\d -> (datatypeName d, foldr (\p k -> KArrow (snd p) k) Star (datatypeBinders d))) ds)
+    types <- distinctTable "data type" (map (\d -> (datatypeName d, d)) ds)
+    constructors <-
+      distinctTable
+        "data constructor"
+        (concatMap (\d -> map (\c -> (constructorName c, (d, c))) (datatypeConstructors d)) ds)
+    let kinds = M.map (\d -> foldr (\p k -> KArrow (snd p) k) Star (datatypeBinders d)) types
         allKinds = M.union compareString primitiveKinds kinds
+        -- Later source declarations still override builtins in both lookup
+        -- tables. Primitive kinds retain the opposite precedence above.
         env =
           DataEnv
-            (extendDatatypes builtinDatatypes ds)
-            (extendConstructors builtinConstructors ds)
+            (M.union compareString types builtinDatatypes)
+            (M.union compareString constructors builtinConstructors)
             allKinds
     validate allKinds
     Right env
