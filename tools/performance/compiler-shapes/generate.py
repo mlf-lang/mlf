@@ -316,6 +316,34 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
         expression = ('let { size = stringLength message; '
                       'at = if ltInt x 0 then subInt size 1 else remInt x size } in '
                       'addInt (mulInt size 257) (stringCodeAt message at)')
+    elif family == 'shared_list_spines':
+        # A fixed chain of list builders is inlined into an already strict
+        # spine. Vary recursion depth at runtime so the two calls traverse
+        # first a suspended tail and then the same memoized list.
+        declarations = ('depth0 :: Int -> Int;\ndepth0 _ = 0;\n'
+                        'piecesAt :: Int -> Int -> [String];\n'
+                        'piecesAt i v = if ltInt i 1 then [showInt v] else '
+                        '(if ltInt v i then "A" else "界") : piecesAt (subInt i 1) v;\n')
+        for i in range(1, n + 1):
+            declarations += (f'depth{i} :: Int -> Int;\n'
+                             f'depth{i} v = addInt (if ltInt v {i} then 1 else 2) (depth{i-1} v);\n')
+        expression = (f'let {{ depth = depth{n} x; pieces = piecesAt depth x; '
+                      'first = concatStringList pieces; second = concatStringList ("!" : pieces); '
+                      'at = if ltInt x 0 then depth else remInt x (addInt depth 1) } in '
+                      'addInt (mulInt (addInt (stringLength first) (stringLength second)) 257) '
+                      '(addInt (stringCodeAt first at) (stringCodeAt second (addInt at 1)))')
+    elif family == 'shared_string_suffixes':
+        # Both branches retain a heap-backed suffix. Inspect the earlier
+        # branch again after observing the lengths of both results.
+        def prepend(piece):
+            return f'(concatString "{piece}" ' * n + 'suffix' + ')' * n
+        declarations = ''
+        last = max(0, n - 1)
+        expression = (f'let {{ suffix = concatString (showInt x) "{"q" * 260}"; '
+                      f'left = {prepend("A")}; right = {prepend("界")}; '
+                      'width = addInt (stringLength left) (stringLength right) } in '
+                      'addInt (mulInt width 257) (addInt (stringCodeAt suffix 0) '
+                      f'(addInt (stringCodeAt left {last}) (stringCodeAt right {last})))')
     elif family == 'module_string_literals' and n:
         common = ['coerce', 'Prelude', 'Bool', 'Dict_' + 'x' * 64]
         def select(start, stop):
@@ -1220,6 +1248,21 @@ result value = case value of { Failed _ -> subInt 0 1; Succeeded (Scanned count 
   input = concatString "A(9)" (if ltInt x 0 then "#" else stringFromCode (addInt 200 (remInt x {n})))
 }} in result (collect (TokenOutput step step measure measure finish) skip "" input
   (stringLength input) (Names 0) x (Cursor 0 1 1))'''
+    elif family == 'strict_constructor_spines':
+        # Keep each chain live until it spans multiple nursery blocks, even
+        # at 16 KiB per block. Demand the cells before the consumer runs.
+        declarations = '''data Chain = End | Cell !Int !Chain;
+grow :: Int -> Int -> Chain -> Chain;
+grow k seed xs = if ltInt k 1 then xs else
+  let { ys = Cell (addInt seed k) xs } in seq ys (grow (subInt k 1) seed ys);
+consume :: Int -> Chain -> Int;
+consume acc xs = case xs of {
+  End -> acc;
+  Cell y ys -> let { next = addInt acc y } in seq next (consume next ys)
+};
+'''
+        calls = [f'(consume 0 (grow 1025 (addInt x {i}) End))' for i in range(n)]
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
     elif family == 'polymorphic_tree_fold':
         declarations = '''data Tree a = Leaf a | Branch (Tree a) (Tree a);
 foldTree :: forall a b. (a -> b -> b) -> b -> Tree a -> b;
@@ -1860,6 +1903,16 @@ def expected(family, n, x):
     if family == 'overloaded_literal_chunks':
         index = n if x < 0 else x % (n + 1)
         return (n + 1) * 257 + (33 if index == n else 65 + index % 26)
+    if family == 'shared_list_spines':
+        # Exactly min(n, max(0, x)) thresholds contribute a second cell.
+        depth = n + min(n, max(0, x))
+        pos = depth if x < 0 else x % (depth + 1)
+        code = ord(str(x)[0]) if pos == depth else (65 if x < depth - pos else 30028)
+        return (2 * (depth + len(str(x))) + 1) * 257 + 2 * code
+    if family == 'shared_string_suffixes':
+        first = ord(str(x)[0])
+        marks = 65 + 30028 if n else first * 2
+        return (260 + len(str(x)) + n) * 514 + first + marks
     if family == 'module_string_literals':
         if not n:
             return x
@@ -2102,6 +2155,9 @@ def expected(family, n, x):
         return x + 2 * label_length
     if family == 'polymorphic_scanner_cases':
         return x + 4 + (1 if x < 0 else len(f'mark{x % n}'))
+    if family == 'strict_constructor_spines':
+        total = 1025 * (n * (x + 513) + n * (n - 1) // 2)
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'polymorphic_tree_fold':
         total = 3*n*x + n*(n-1)//2
         return (total + 2**63) % 2**64 - 2**63
@@ -2300,6 +2356,8 @@ def generate_cells(out, cells, baseline_family=None):
         inputs = [-1,0,n+3] if family == 'recursive_ring' else [-1,0,7]
         if family == 'literal_char_spines':
             inputs = [-1, n//2, n]
+        elif family == 'shared_list_spines':
+            inputs = list(dict.fromkeys([-1, 0, n // 2, n - 1, n, n + 1, 2 * n, 2 * n + 1]))
         elif family == 'overloaded_literal_chunks':
             inputs = list(dict.fromkeys([-1, 0, 25, 26, n - 1, n, n + 1]))
         elif family == 'module_string_literals':

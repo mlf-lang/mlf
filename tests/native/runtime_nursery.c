@@ -26,6 +26,8 @@
 #endif
 
 extern void mlf_nursery_collect_for_test(void);
+extern uint64_t mlf_nursery_promoted_bytes_for_test(void);
+extern void mlf_nursery_limit_stack_for_test(void *main_frame);
 extern void mlf_nursery_collect_with_masked_rbp_for_test(uintptr_t masked_rbp, uintptr_t mask);
 extern void mlf_nursery_geometry_for_test(size_t *out_block_size, size_t *out_os_page_size,
                                           size_t *out_protect_unit, int *out_verify);
@@ -2424,6 +2426,63 @@ static MlfValue *test27_make_gc_thunk(MlfValue *s) {
     return mlf_thunk(test27_gc_thunk_fn, e);
 }
 
+static const char *test27_bytes(MlfValue *text) {
+    return (const char *)rd_ptr_at(untag_val(text), 16u);
+}
+
+static NOINLINE void test27_build_suffixes(MlfValue **views, const char *source, size_t n) {
+    views[0] = mlf_string(source, n);
+    views[1] = mlf_prim2(6, mlf_string("\xce\xbb", 2), views[0]);
+    uint64_t major = mlf_gc_major_count();
+    require(rd_small(mlf_string_length(views[1])) == (int64_t)n + 1, "test27 cache Unicode suffix");
+    views[2] = mlf_prim2(6, mlf_string("ab", 2), views[1]);
+    if (n == 300u || n == 315u || n == 16379u || n == 16384u) {
+        int shared = test27_bytes(views[2]) + 2 == test27_bytes(views[1]);
+        require(shared == (major == mlf_gc_major_count()), "test27 share unused prefix within a major epoch");
+    }
+    views[3] = mlf_prim2(6, mlf_string("!", 1), views[2]);
+    if (n == 315u || n == 16379u)
+        require(test27_bytes(views[3]) + 1 != test27_bytes(views[2]), "test27 exhausted prefix");
+    /* Branch from the older view. Writing into its prefix would corrupt both descendants. */
+    views[4] = mlf_prim2(6, mlf_string("d", 1), views[1]);
+    views[5] = mlf_prim2(6, mlf_string("z", 1), test27_make_gc_thunk(views[4]));
+    require(test27_bytes(views[5]) + 1 != test27_bytes(views[4]), "test27 major GC invalidates prefix");
+    views[6] = mlf_prim2(6, views[2], views[3]);
+}
+
+static NOINLINE void test27_shared_suffixes(void) {
+    /* Exercise inline, size-class and large page boundaries, including exact
+     * prefix exhaustion. An embedded NUL must not truncate the shared tail. */
+    static const size_t sizes[] = {254u, 255u, 300u, 315u, 316u, 16379u, 16380u, 16384u};
+    static const char *const prefixes[] = {"", "\xce\xbb", "ab\xce\xbb", "!ab\xce\xbb", "d\xce\xbb", "zd\xce\xbb"};
+    char source[16384];
+    memset(source, 'q', sizeof source);
+    source[10] = '\0';
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        size_t n = sizes[i];
+        MlfValue *views[7] = {NULL};
+        MlfRoots frame;
+        mlf_roots_enter(&frame, 7u, views);
+        test27_build_suffixes(views, source, n);
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        for (size_t j = 0; j < 6u; ++j) {
+            size_t k = strlen(prefixes[j]);
+            require(rd_small(mlf_string_utf8_length(views[j])) == (int64_t)(n + k), "test27 suffix bytes");
+            require(rd_small(mlf_string_length(views[j])) == (int64_t)(n + k - (j != 0)), "test27 suffix scalars");
+            if (j) require(rd_small(mlf_string_code_at(views[j], mk_small((int64_t)k - 2))) == 0x03bb,
+                           "test27 suffix index");
+            const char *bytes = test27_bytes(views[j]);
+            require(!memcmp(bytes, prefixes[j], k) && !memcmp(bytes + k, source, n) && !bytes[n + k],
+                    "test27 immutable sibling suffix and terminator");
+        }
+        const char *both = test27_bytes(views[6]);
+        require(!memcmp(both, test27_bytes(views[2]), n + 4u) &&
+                !memcmp(both + n + 4u, test27_bytes(views[3]), n + 6u), "test27 overlapping sources");
+        mlf_roots_leave(&frame);
+    }
+}
+
 static MlfValue *test27_reentrant_concat_fn(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
     MlfValue *nil = mlf_constructor(2, 0);
@@ -2598,6 +2657,8 @@ static NOINLINE void test27_string_fast_paths_swar_concat_pack_and_gc_fallback(v
     (void)mlf_string_length(sd);
     MlfValue *cat = mlf_prim2(6, sd, mlf_string("_beta", 5));
     require(mlf_truth(mlf_prim2(12, cat, sa)), "test27 concat_string ascii");
+
+    test27_shared_suffixes();
 
     /* 6. Re-entrant off-stack scratch isolation (concat / pack / text_from_chars). */
     {
@@ -3135,7 +3196,19 @@ static NOINLINE void test29_pr_r1_multiclass_promo_pin_indirect_and_d13(void) {
     for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
     build_all_shapes_roots();
     scrub_stack_16kb();
+    size_t slots_before = mlf_gc_total_alloc_bytes();
+    uint64_t logical_before = mlf_nursery_promoted_bytes_for_test();
     mlf_nursery_collect_for_test();
+    if (mlf_nursery_span != 0) {
+        /* Packed 1..8, two sets of captures 1..5, an application with a
+         * closure and a two-capture thunk with two unary constructors. */
+        const size_t logical = 352u + 2u * 200u + 48u + 64u;
+        const size_t slots = 384u + 2u * 224u + 64u + 64u;
+        require(mlf_nursery_promoted_bytes_for_test() - logical_before == logical,
+                "all promotion classes count logical bytes without padding");
+        require(mlf_gc_total_alloc_bytes() - slots_before == slots,
+                "all promotion classes charge rounded old slots");
+    }
     mlf_gc_collect();
     require(rd_small(mlf_field(g_roots[0], 0)) == 1, "packed1");
     require(rd_small(mlf_field(g_roots[1], 1)) == 3, "packed2");
@@ -5276,6 +5349,105 @@ static NOINLINE void test35_lever_r2_core_matrix(void) {
     mlf_gc_collect();
 }
 
+/* A direct Major GC must see the last object of a closed block and the
+ * current cursor of a partially filled block. Each leaf is an exact multiple
+ * of 2^16 outside the immediate integer range, held only via its parent. */
+static NOINLINE void setup_block_end_roots(MlfValue *volatile *roots) {
+    MlfValue *closed = mlf_box_int64(INT64_MAX - 65535);
+    MlfValue *active = mlf_box_int64(INT64_MAX - 131071);
+    mlf_nursery_collect_for_test();
+    (void)mlf_constructor1(370, mk_small(0));
+    char *block = mlf_nursery_fast.block_start;
+    require(block != NULL, "expected active nursery block");
+    while (mlf_nursery_fast.limit - mlf_nursery_fast.cursor > 16) {
+        (void)mlf_constructor1(370, mk_small(0));
+    }
+    roots[0] = mlf_constructor1(371, closed);
+    require(mlf_nursery_fast.cursor == mlf_nursery_fast.limit, "closed block ends exactly at limit");
+    roots[1] = mlf_constructor1(372, active);
+    require(mlf_nursery_fast.block_start != block &&
+            mlf_nursery_fast.cursor == mlf_nursery_fast.block_start + 16,
+            "next block has one live constructor");
+}
+
+static NOINLINE void test36_major_at_block_boundary(void) {
+    if (!mlf_nursery_span) return;
+    MlfValue *volatile roots[2];
+    setup_block_end_roots(roots);
+    scrub_stack_16kb();
+    mlf_oldgen_collect_no_pre_minor_for_test();
+    require(mlf_int_to_double(mlf_field(roots[0], 0)) == (double)(INT64_MAX - 65535),
+            "last closed-block edge retains old leaf");
+    require(mlf_int_to_double(mlf_field(roots[1], 0)) == (double)(INT64_MAX - 131071),
+            "active cursor edge retains old leaf");
+}
+
+/* Fill the next unused region with nonzero bytes so a skipped capture
+ * pair or uncleared odd padding cannot pass on fresh zero-filled pages.
+ * Keep a guard in the next granule to detect a last store past the end. */
+static NOINLINE void test37_compact_capture_ranges(void) {
+    for (size_t n = 1; n <= 33; ++n) {
+        size_t aligned = (16u + n * 8u + 15u) & ~(size_t)15u;
+        for (int closure = 0; closure <= 1; ++closure) {
+            char *cursor = mlf_nursery_fast.cursor;
+            if (mlf_nursery_span &&
+                (!cursor || (size_t)(mlf_nursery_fast.limit - cursor) < aligned + 16u)) {
+                mlf_nursery_collect_for_test();
+                (void)mlf_constructor1(373, mk_small(1));
+                cursor = mlf_nursery_fast.cursor;
+            }
+            if (cursor) {
+                require((size_t)(mlf_nursery_fast.limit - cursor) >= aligned + 16u,
+                        "compact test needs a fresh nursery block");
+                memset(cursor, 0xa5, aligned + 16u);
+            }
+            MlfValue *v = closure ? mlf_closure_new(pr_r1_dummy_cb, n)
+                                  : mlf_thunk_new(pr_r1_dummy_cb, n);
+            void *raw = untag_val(v);
+            require(((uintptr_t)v & 15u) == (closure ? 8u : 0u), "compact pointer tag");
+            require(rd_u64_at(raw, 0) == pack_v10_obj_hdr(closure ? 5u : 3u, (uint16_t)n),
+                    "compact capture count and header");
+            MlfCode code;
+            memcpy(&code, (char *)raw + 8u, sizeof code);
+            require(code == pr_r1_dummy_cb, "compact code pointer");
+            for (size_t j = 0; j < n; ++j) {
+                require(rd_ptr_at(raw, 16u + j * 8u) == NULL, "compact capture must be clear");
+                compact_slot_set(raw, j, mk_small((int64_t)j));
+            }
+            if (cursor) {
+                require(raw == cursor && mlf_nursery_fast.cursor == cursor + aligned,
+                        "compact allocation must consume exactly its rounded size");
+                if (n & 1u) require(rd_u64_at(raw, aligned - 8u) == 0u, "compact odd padding");
+                for (size_t j = 0; j < 16u; ++j)
+                    require((unsigned char)cursor[aligned + j] == 0xa5u, "compact guard overwritten");
+            }
+        }
+    }
+}
+
+static NOINLINE void test38_remembered_array_window(void) {
+    if (!mlf_nursery_span) return;
+    MlfValue *array = mlf_st_new_array(mk_small(9), mk_small(0));
+    MlfValue *first = mlf_constructor1(374, mk_small(7));
+    MlfValue *second = mlf_constructor1(374, mk_small(9));
+    require(is_nursery_addr(first) && is_nursery_addr(second), "expected nursery array entries");
+    size_t before, after;
+    mlf_nursery_remset_stats_for_test(&before, NULL, NULL, NULL);
+    for (int i = 0; i < 8; ++i) mlf_st_write_array(array, mk_small(i), first);
+    mlf_st_write_array(array, mk_small(0), second);
+    mlf_nursery_remset_stats_for_test(&after, NULL, NULL, NULL);
+    require(after == before + 8u, "remember each slot once in the recent window");
+    mlf_st_write_array(array, mk_small(8), first);
+    mlf_st_write_array(array, mk_small(0), second);
+    mlf_nursery_remset_stats_for_test(&after, NULL, NULL, NULL);
+    require(after == before + 10u, "remember the slot again outside the recent window");
+    mlf_nursery_collect_for_test();
+    for (int i = 0; i < 9; ++i) {
+        MlfValue *entry = mlf_st_read_array(array, mk_small(i));
+        require(rd_small(mlf_field(entry, 0)) == (i ? 7 : 9), "remember the last write per slot");
+    }
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
 #if defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
@@ -5311,6 +5483,8 @@ int main(int argc, char **argv) {
         puts("runtime oldgen leak stress: 100k BIG_INTEGER, external pressure and 2k table upgrades finalized cleanly");
         return 0;
     }
+    /* Only the test frames can contain intentional nursery roots. */
+    mlf_nursery_limit_stack_for_test(&argc);
     test1_deep_list();
     test2_env_and_rodata();
     test3_st_array_and_freeze();
@@ -5346,6 +5520,9 @@ int main(int argc, char **argv) {
     test32_lever_r1_real_packed_same_chunk_and_nursery_entries();
     test34_nursery_4gib_low64k_alignment_guard();
     test35_lever_r2_core_matrix();
+    test36_major_at_block_boundary();
+    test37_compact_capture_ranges();
+    test38_remembered_array_window();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif

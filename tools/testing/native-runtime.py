@@ -458,7 +458,7 @@ def run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     return checks
 
 
-def link_standalone_test(clang, source_rel, profile, out_dir):
+def link_standalone_test(clang, source_rel, profile, out_dir, dep_cflags=(), dep_libs=()):
     name = Path(source_rel).stem
     binary = out_dir / "bin" / f"{name}_{profile}"
     binary.parent.mkdir(parents=True, exist_ok=True)
@@ -466,7 +466,9 @@ def link_standalone_test(clang, source_rel, profile, out_dir):
         clang,
         *BASE_CFLAGS,
         *PROFILES[profile],
+        *dep_cflags,
         str(ROOT / source_rel),
+        *dep_libs,
         "-o",
         str(binary),
     ]
@@ -532,6 +534,12 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
                 if not parsed or parsed["collection_count"] < min_count:
                     raise AssertionError(f"runtime_oldgen {flag} GC_PRINT_STATS parse failed: {parsed} {sres.stderr!r}")
                 checks += 1
+
+    # Keep the private inline mark hook and the exact-size old slot in one TU.
+    unary = link_standalone_test(clang, "tests/native/runtime_oldgen_unary.c",
+                                 "asan-ubsan", out_dir, dep_cflags, dep_libs)
+    run_probe(unary, [], "asan-ubsan", overrides={"MLF_NURSERY": "0"}, strip_gc=True)
+    checks += 1
 
     # 2. Full runtime_nursery under self-hosted oldgen & GC_PRINT_STATS=1 contract
     nursery_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs, prefix="oldgen_")

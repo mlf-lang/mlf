@@ -201,6 +201,7 @@ static MLF_NOINLINE void test_classes_and_sentinels_body(void) {
         root_add(e, OLD_SPAN_ENV);
 
         void *r = old_alloc_raw(sz);
+        assert(old_claim_raw_capacity(r, sz) == sz);
         assert(((uintptr_t)r & 15u) == 0u);
         memset(r, (int)(0x20 + c), sz);
         root_add(r, OLD_SPAN_RAW);
@@ -312,6 +313,13 @@ static MLF_NOINLINE void test_large_objects_p0_2_body(int *out_shared, uintptr_t
     /* Multi-2MiB-slot (> 2 MiB) Large Object + Large PTR_ARRAY + Large COMPLETION + Large RAW */
     size_t big_sz = 3u * 1024u * 1024u + 12345u;
     uint8_t *big_raw = (uint8_t *)old_alloc_raw(big_sz);
+    size_t capacity = old_claim_raw_capacity(big_raw, big_sz);
+    old_large_rebuild_index();
+    OldLargeHeader *raw_header = old_large_find_enclosing((uintptr_t)big_raw);
+    assert(raw_header && capacity == raw_header->map_bytes - sizeof(*raw_header));
+    assert(capacity >= big_sz);
+    assert(old_large_find_enclosing((uintptr_t)big_raw + capacity - 1u) == raw_header);
+    assert(old_large_find_enclosing((uintptr_t)big_raw + capacity) != raw_header);
     big_raw[0] = 0x55;
     big_raw[big_sz - 1u] = 0xAA;
     uintptr_t big_hdr = (uintptr_t)big_raw - sizeof(OldLargeHeader);

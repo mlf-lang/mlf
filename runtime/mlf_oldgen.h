@@ -1487,6 +1487,18 @@ static MLF_UNUSED_OK void *old_alloc_raw(size_t size) {
     return old_alloc_small_uninit(OLD_SPAN_RAW, size, NULL);
 }
 
+/* Claim all bytes of a fresh, nonempty SPAN_RAW allocation before publication.
+ * Small spans already recognize interior byte addresses throughout their slot.
+ * For large objects also register the final page's slack as raw payload so
+ * old_large_find_enclosing accepts every byte of the right-aligned string.
+ * Neither allocation size nor the heap charge changes. */
+static inline size_t old_claim_raw_capacity(void *base, size_t size) {
+    if (size <= OLD_MAX_SMALL_SIZE) return old_class_sizes[old_class_for_size(size)];
+    OldLargeHeader *hdr = (OldLargeHeader *)((char *)base - sizeof(OldLargeHeader));
+    hdr->payload_bytes = hdr->map_bytes - sizeof(OldLargeHeader);
+    return hdr->payload_bytes;
+}
+
 static MLF_UNUSED_OK void *old_alloc_completion(uint32_t ckind, size_t size) {
     if (sizeof(OldAuxPrefix) + size > OLD_MAX_SMALL_SIZE) {
         return old_alloc_large(OLD_SPAN_COMPLETION, size, (size_t)ckind, 1);
