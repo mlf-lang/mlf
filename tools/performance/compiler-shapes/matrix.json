@@ -42,6 +42,7 @@
     "tree_chain": {"label": "Skewed constructor tree", "default": true, "work": "n leaves in a left-deep constructor tree"},
     "balanced_tree": {"label": "Balanced constructor tree", "default": true, "work": "the same leaves in a balanced constructor tree"},
     "literal_table": {"label": "Generated literal table", "default": true, "work": "a generated constructor table of n items"},
+    "nested_let_bodies": {"label": "Nested local bindings", "default": false, "matched_zero": true, "work": "a chain of n local bindings adds consecutive integers to the previous result inside one expression"},
     "deep_application_proof": {"label": "A polymorphic call on a deep argument", "default": false, "work": "one three-parameter type instantiation applies addition to a runtime value and a chain of n left-nested increments"},
     "higher_order_chain": {"label": "Higher-order composition chain", "default": true, "work": "n nested higher-order compositions"},
     "local_functions": {"label": "Local let-bound functions", "default": true, "work": "flat functions placed inside one local let"},

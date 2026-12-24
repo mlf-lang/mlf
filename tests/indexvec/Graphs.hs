@@ -4246,7 +4246,7 @@ fragmentFingerprintChecks = do
     T.Right _ -> fail "accepted an unknown parameter after the last declared input"
   forM_ [0..8 :: Int] $ \depth -> do
     let body = T.XLet result (tree depth) (T.XConstructor "()" [])
-        fields = [Separate.pack [], parameters, Pretty.prettyTerm body, exports]
+        fields = [Separate.pack [], parameters, Pretty.termAt 0 body, exports]
     fragment <- right (Open.check env [(arg,ty)] body)
     check "fragment stamp matches scalar-length-framed pretty text"
       (H.unpack (Separate.fingerprint (Separate.pack fields))) (H.unpack (Open.fingerprint fragment))
@@ -4258,7 +4258,7 @@ fragmentFingerprintChecks = do
         sumOfArgs = foldr1 add (replicate 41 leaf)
         body = T.XLet result sumOfArgs (T.XConstructor "()" [])
         parameter = Separate.pack [Separate.pack ["4", label, "Int"]]
-        fields = [Separate.pack [], parameter, Pretty.prettyTerm body, exports]
+        fields = [Separate.pack [], parameter, Pretty.termAt 0 body, exports]
     fragment <- right (Open.check env [(variable,ty)] body)
     check "repeated Unicode names retain the scalar-framed fingerprint"
       (H.unpack (Separate.fingerprint (Separate.pack fields))) (H.unpack (Open.fingerprint fragment))
@@ -4273,7 +4273,7 @@ fragmentFingerprintChecks = do
       body = T.XLet result (foldr T.XApp operand uses) (T.XConstructor "()" [])
       ps = Separate.pack [Separate.pack ["19","変換😀",Pretty.prettyType (Separate.normalType poly)],
                           Separate.pack ["0","arg:λ","Int"]]
-      expected = Separate.fingerprint (Separate.pack [Separate.pack [], ps, Pretty.prettyTerm body, exports])
+      expected = Separate.fingerprint (Separate.pack [Separate.pack [], ps, Pretty.termAt 0 body, exports])
   actual <- right (Open.check env [(op,poly),(arg,ty)] body)
   check "repeated operator uses retain proof text, hint spelling and right-child parentheses"
     (H.unpack expected) (H.unpack (Open.fingerprint actual))
@@ -4676,7 +4676,7 @@ applicationPatternChecks = do
     let source = T.XLet result (tree [add (T.XVarTerm arg) (T.XIntTerm n) | n <- xs]) (T.XConstructor "()" [])
     checked <- right (Open.check env [(arg,ty)] source)
     let frame = Separate.pack [Separate.pack [], Separate.pack [Separate.pack ["0", "arg:λ", "Int"]],
-          Pretty.prettyTerm source, Separate.pack [Separate.pack ["export😀", "Int"]]]
+          Pretty.termAt 0 source, Separate.pack [Separate.pack ["export😀", "Int"]]]
     check "compact signed-literal fingerprint matches the complete pretty-printed frame"
       (H.unpack (Separate.fingerprint frame)) (H.unpack (Open.fingerprint checked))
     graph <- right (W.planGraph W.defaultLimits [Open.encodeRaw (W.VNode 1 []) "raw" "unit" checked])
@@ -4759,7 +4759,7 @@ applicationPatternChecks = do
       owner = T.XName 51 "rootλ"
       expression = T.XLet owner rhs (T.XConstructor "()" [])
       expected = Separate.fingerprint (Separate.pack [Separate.pack [Data.prettyDeclaration decl],
-                 Separate.pack [],Pretty.prettyTerm expression,Separate.pack [Separate.pack ["rootλ","Tree"]]])
+                 Separate.pack [],Pretty.termAt 0 expression,Separate.pack [Separate.pack ["rootλ","Tree"]]])
   declared <- right (Open.environment [decl])
   saved <- right (Open.check declared [] expression)
   check "repeated constructor fingerprints include every signed slot and parenthesis"
@@ -4854,7 +4854,7 @@ applicationPatternChecks = do
       parameters = Separate.pack [Separate.pack ["0","fλ",Pretty.prettyType (Separate.normalType scheme)]]
       exported = Separate.pack [Separate.pack ["export😀","Int"]]
   verified <- right (Open.check env [(f,scheme)] source)
-  check "checked ground fingerprint" (H.unpack (Separate.fingerprint (Separate.pack [Separate.pack [],parameters,Pretty.prettyTerm source,exported]))) (H.unpack (Open.fingerprint verified))
+  check "checked ground fingerprint" (H.unpack (Separate.fingerprint (Separate.pack [Separate.pack [],parameters,Pretty.termAt 0 source,exported]))) (H.unpack (Open.fingerprint verified))
   persisted <- right (W.planGraph W.defaultLimits [Open.encodeRaw (W.VNode 1 []) "raw" "unit" verified])
   W.GNode 425 [_,record] <- right (W.lookupGraphNode persisted (head (W.graphRoots persisted)))
   W.GNode 441 [_,_,_,_,stored,_,_] <- right (W.lookupGraphNode persisted record)
@@ -5231,7 +5231,7 @@ declarationStampInventory = do
             name = T.XName (10+k) hint
             rhs = T.XLet name (T.XIntTerm (3+k)) (T.XConstructor "()" [])
             frame = Separate.pack [Separate.pack (map Data.prettyDeclaration expected),
-              Separate.pack [], Pretty.prettyTerm rhs, Separate.pack [Separate.pack [hint,"Int"]]]
+              Separate.pack [], Pretty.termAt 0 rhs, Separate.pack [Separate.pack [hint,"Int"]]]
         f <- right (Open.check env [] rhs)
         let target = H.unpack (Separate.fingerprint frame)
         check "producer stamp matches independent complete framed bytes" target (H.unpack (Open.fingerprint f))
@@ -5272,7 +5272,7 @@ checkedProjectionSpines = do
     (Right "Bool") (result (XCheck.checkClosed packed))
   check "expanded reference checker agrees with packed projection"
     (result (Independent.infer Independent.emptyEnv expanded)) (result (XCheck.checkClosed packed))
-  check "packed call prints canonical type computations" (H.unpack (Pretty.prettyTerm expanded))
+  check "packed call prints canonical type computations" (H.unpack (Pretty.termAt 0 expanded))
     (H.unpack (Prim.concatStringList (Pretty.termChunks 0 packed [])))
   env <- require (Open.environment [])
   let terminal = T.XConstructor "()" []
@@ -5463,6 +5463,7 @@ main = do
   manualSurvivorDemand
   declarationMergeAndPrettyChecks
   prettyTypeEquivalenceChecks
+  prettyTermEquivalenceChecks
   intSetStrictInsertChecks
   sourceContractAndReserveChecks
   denseLoadValidationTreeStrictnessChecks
@@ -5704,6 +5705,98 @@ bitstreamDirectReaderChecks = do
     T.Left message -> check "direct IO section padding check rejects nonzero padding"
       "nonzero binary section padding" (H.unpack message)
     T.Right _ -> fail "expected nonzero binary section padding error"
+
+prettyTermEquivalenceChecks :: IO ()
+prettyTermEquivalenceChecks = do
+  let a = T.XTyVar (-7)
+      b = T.XTyVar 4
+      x = T.XName 3 "λ"
+      y = T.XName 5 "other"
+      int = T.XCon "Int" []
+      f = T.XVarTerm x
+      app = T.XApp f (T.XApp f (T.XIntTerm 3))
+      projection = T.XProjection [(x,a,T.Just b),(y,T.XTyVar 7,T.Nothing)] y
+      spine = T.XInstantiationSpine x [("A", False, app), ("B", True, projection)]
+      proof = T.XThen (T.XOuter b (T.XInner (T.XBottom int)))
+                (T.XThen (T.XIntroKind a (T.KArrow T.Star T.Star)) (T.XHyp a))
+      samples =
+        [ f, app, projection, spine, T.XInstantiationSpine x []
+        , T.XAbs x (T.XArrow int int) app
+        , T.XTypeAbs a T.XBot (T.XTypeApp f proof)
+        , T.XTypeApp (T.XApp spine projection) (T.XThen T.XRefl (T.XThen T.XElim (T.XIntro b)))
+        , T.XLet x app (T.XVarTerm y)
+        , T.XLetRec [(x,int,f),(y,int,app)] spine
+        , T.XLetRec [] f, T.XIntTerm minBound, T.XDoubleTerm (-3.25)
+        , T.XBoolTerm True, T.XBoolTerm False, T.XStringTerm "😺\n\t\"\\"
+        , T.XPrimitive T.PAddInt [], T.XConstructor "Pair" [int,T.XVar a]
+        , T.XCase app int
+            [ T.XAlternative (T.XConstructorPattern "Pair" [T.Nothing,T.Just x]) app
+            , T.XAlternative (T.XDefaultPattern (T.Just y)) f
+            ]
+        , T.XCase f int []
+        , T.XWithData [T.DataDecl "Unit" [] [T.ConstructorDecl "Unit" []]] app
+        ]
+  forM_ samples $ \term ->
+    forM_ [term,T.XApp term f,T.XApp f term] $ \nested ->
+      check "printed xMLF keeps termAt spelling and precedence"
+        (H.unpack (Pretty.termAt 0 nested)) (H.unpack (Pretty.prettyTerm nested))
+  let nested = foldr (\i -> T.XLet (T.XName i "v") (T.XIntTerm i)) f [1..2048]
+      binding i = "let v_" ++ show i ++ " = " ++ show i ++ " in "
+  check "deep xMLF let body" (concatMap binding [1..2048 :: Int] ++ "λ_3")
+    (H.unpack (Pretty.prettyTerm nested))
+  let bad = T.XProjection [] x
+      malformed = T.XProjection [(x,a,T.Just b)] x
+  forM_ [ (T.XApp bad malformed, "projection does not return one of its parameters")
+        , (T.XLet x malformed bad, "malformed projection parameter spine")
+        ] $ \(term,expected) ->
+    forM_ [Pretty.termAt 0,Pretty.prettyTerm] $ \render -> do
+      result <- try (evaluate (length (H.unpack (render term))))
+      case result of
+        Left (H.HostError message) -> check "first xMLF rendering failure" expected message
+        Right _ -> fail "accepted a malformed projection"
+
+  -- The original joins look one list cell ahead, but never force its
+  -- payload. A streaming consumer can already see the current row.
+  let broken :: [a]
+      broken = error "row" : error "tail"
+      branch pat = T.XCase f int [T.XAlternative pat app]
+      binding = (x,int,f)
+      failures =
+        [ (T.XLetRec broken f, "tail")
+        , (T.XLetRec (binding : broken) f, "tail")
+        , (T.XLetRec ((x,int,bad) : error "tail") f, "tail")
+        , (T.XCase f int broken, "tail")
+        , (T.XPrimitive T.PAddInt broken, "tail")
+        , (T.XConstructor "Pair" broken, "tail")
+        , (T.XWithData broken f, "tail")
+        , (branch (T.XConstructorPattern (error "constructor") (error "fields")), "fields")
+        , (branch (T.XConstructorPattern "Pair" broken), "tail")
+        , (T.XConstructor "Pair" (error "row" : broken), "row")
+        ]
+  forM_ failures $ \(term,expected) ->
+    forM_ [Pretty.termAt 0,Pretty.prettyTerm] $ \render -> do
+      result <- try (evaluate (length (H.unpack (render term)))) :: IO (Either ErrorCall Int)
+      case result of
+        Left err -> check "whole xMLF rendering preserves list failure order" expected
+          (takeWhile (/= '\n') (displayException err))
+        Right _ -> fail "accepted a partial rendering list"
+  check "binding prefix precedes later bindings" "λ"
+    (H.unpack (Pretty.termChunks 0 (T.XLetRec (binding : error "later") f) [] !! 1))
+  check "constructor pattern prefix precedes its field list" "Pair"
+    (H.unpack (head (Pretty.alternativeChunks
+      (T.XAlternative (T.XConstructorPattern "Pair" (error "fields")) app) [])))
+
+  let partial = T.XInstantiationSpine (error "forced name") [error "first row",error "last row"]
+  check "chunk prefix does not force instantiation rows" "("
+    (H.unpack (head (Pretty.termChunks 0 partial [])))
+  forM_ [partial,T.XApp f partial,T.XLetRec [(x,int,partial)] f,
+         T.XCase f int [T.XAlternative (T.XDefaultPattern T.Nothing) partial]] $ \term ->
+    forM_ [Pretty.termAt 0,Pretty.prettyTerm] $ \render -> do
+      result <- try (evaluate (length (H.unpack (render term)))) :: IO (Either ErrorCall Int)
+      case result of
+        Left err -> check "whole xMLF rendering unpacks the last row first" "last row"
+          (takeWhile (/= '\n') (displayException err))
+        Right _ -> fail "accepted a partial instantiation row"
 
 prettyTypeEquivalenceChecks :: IO ()
 prettyTypeEquivalenceChecks = do
