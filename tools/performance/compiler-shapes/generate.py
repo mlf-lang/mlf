@@ -348,6 +348,22 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                       'width = addInt (stringLength left) (stringLength right) } in '
                       'addInt (mulInt width 257) (addInt (stringCodeAt suffix 0) '
                       f'(addInt (stringCodeAt left {last}) (stringCodeAt right {last})))')
+    elif family == 'repeated_interval_boundaries':
+        # A literal contributes its scalar and the start of the next interval.
+        # Merge all boundaries before dropping duplicates, as in table planning.
+        declarations = (
+            'merge :: [Int] -> [Int] -> [Int];\n'
+            'merge xs ys = case xs of { [] -> ys; a : left -> case ys of {\n'
+            '  [] -> xs; b : right -> if ltInt b a then b : merge xs right else a : merge left ys\n'
+            '} };\n'
+            'rank :: Int -> Int -> Int -> [Int] -> Int;\n'
+            'rank x previous total points = case points of {\n'
+            '  [] -> total; point : rest -> if ltInt x point then total\n'
+            '    else rank x point (if eqInt point previous then total else addInt total 1) rest\n'
+            '};\n')
+        pairs = ['[0,1114112]'] + [('[126,127]', '[127,128]')[i % 2] for i in range(n)]
+        points = balanced(pairs, lambda a, b: f'(merge {a} {b})')
+        expression = f'rank x (subInt 0 1) 0 {points}'
     elif family == 'nullable_loop_exits':
         # The first visit to a self-loop schedules both its body and its exit.
         # Re-entry takes the exit immediately, ahead of the pending alternatives.
@@ -1966,6 +1982,15 @@ def expected(family, n, x):
         first = ord(str(x)[0])
         marks = 65 + 30028 if n else first * 2
         return (260 + len(str(x)) + n) * 514 + first + marks
+    if family == 'repeated_interval_boundaries':
+        # Sentinels always exist. The first literal adds two points and the
+        # adjacent second literal only adds its upper boundary.
+        points = [0, 1114112]
+        if n:
+            points += [126, 127]
+        if n > 1:
+            points += [128]
+        return sum(x >= point for point in points)
     if family == 'nullable_loop_exits':
         # Two visits per fresh loop lead to one terminal check. Subsequent
         # queued exits have lengths 1, 2, ..., n including that check.
@@ -2433,6 +2458,8 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = list(dict.fromkeys([-1, 0, 25, 26, n - 1, n, n + 1]))
         elif source_family == 'imported_instruction_index':
             inputs = [-1, 0, 1, 2, 3, 7]
+        elif source_family == 'repeated_interval_boundaries':
+            inputs = [-1, 0, 125, 126, 127, 128, 1114111, 1114112]
         elif source_family == 'nullable_loop_exits':
             inputs = list(dict.fromkeys([-1, 0, 1, n//2, n - 1, n, n + 1]))
         elif family == 'reversed_string_slices':

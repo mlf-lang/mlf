@@ -105,7 +105,7 @@
     "benchmarks/reverse-complement/mlf/main.emlf": "255ae4145f105dd4eb9a1a2b03d1e1836f73138520b30d008c6d513e55e86c49",
     "benchmarks/k-nucleotide/mlf/main.emlf": "99686aede38336770313c09f722d0b40a8a7c00c6af82df7c5dc4dafcda5a578",
     "benchmarks/regex-redux/mlf/main.emlf": "954f88c9c3ec25cbd630c446defad1dd948441e8243bc7ffcd45e9277bf4cf55",
-    "libraries/mlf-foundation/Bootstrap/Regex.hs": "dc778f50f0ed134fc13125f72a912a3eabac6b1c9ed234919c98c765f7544978",
+    "libraries/mlf-foundation/Bootstrap/Regex.hs": "c33de74f2754d9c1564edd04e387971a9ac4eda398a593a0eedf9556062b3e9d",
     "libraries/mlf-foundation/Bootstrap/Types.hs": "633d800109afdf31f33eb548c6f637d66b0d902e257975436d2fea333b4669bc",
     "libraries/mlf-foundation/Bootstrap/Std.hs": "d1fa018f152d066fcb76affa68292cbfc4a7602509145df2a51255a5df87124e",
     "libraries/mlf-foundation/Bootstrap/IntMap.hs": "65d428647d3e28736b22adc3fc906bfb539164d1ad1802f1e0a987e9c1dd4738",

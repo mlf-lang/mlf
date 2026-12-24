@@ -1910,6 +1910,20 @@ class ImportedInstructionTests(unittest.TestCase):
                 self.assertEqual(case['expected_stdout'], [str(y) + '\n' for y in expected])
 
 
+class RepeatedBoundaryTests(unittest.TestCase):
+    def test_rank_across_repeated_intervals(self):
+        family = 'repeated_interval_boundaries'
+        for n in (0, 1, 2, 3, 64, 127):
+            points = {0, 0x110000}
+            for i in range(n):
+                code = ord('~') + i % 2
+                points.update([code, code + 1])
+            self.assertEqual(generate.program(family, n).count('(merge '), n)
+            for x in (-1, 0, 125, 126, 127, 128, 129, 0x10ffff, 0x110000):
+                self.assertEqual(generate.expected(family, n, x),
+                                 len({p for p in points if p <= x}))
+
+
 class NullableLoopExitTests(unittest.TestCase):
     def test_first_match_and_queued_exit_work(self):
         family = 'nullable_loop_exits'
