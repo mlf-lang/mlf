@@ -451,21 +451,12 @@ withSourceQueries storage use =
         let directory = Query.cachePath path; graph = directory ++ "/query-graph-v3"
         -- Probe the directory and the OS lock before starting any source work.
         -- A read-only working tree can still compile with the default policy.
-        windows <- Host.isWindows
-        command <- Host.hostArguments ["/bin/mkdir", "-p", graph ++ "/results", graph ++ "/generations", graph ++ "/staging"]
-        let stderrPath = if windows then "NUL" else "/dev/null"
-        created <-
-          runProcess
-            ""
-            ( concatMapString
-                (\field -> field ++ stringFromCode 0)
-                (append ["1800", "", "", stderrPath] command)
-            )
+        created <- QueryGraph.prepareDirectories graph
         let unavailable message =
               if optional
                 then memory
                 else ioReturn (Left (sourceStorageError (message ++ ": " ++ directory)))
-        if created /= 0
+        if not created
           then unavailable "cannot create source query cache"
           else do
             reply <- processSupervisor ("MLF-PROCESS-1\0acquire-file-lock\0" ++ directory ++ "/.lock" ++ stringFromCode 0)
@@ -473,7 +464,7 @@ withSourceQueries storage use =
               then unavailable "cannot acquire source query cache lock"
               else
                 runLockedQueries
-                  directory
+                  (QueryGraph.openPrepared graph)
                   (readInt (stringSlice reply 2 (stringLength reply - 3)))
                   Nothing
                   sourceStorageError
@@ -483,7 +474,7 @@ withSourceQueries storage use =
         FileQueries path -> disk False path
         DefaultFileQueries path -> disk True path
 
-runLockedQueries directory lock planInputs storageError use = do
+runLockedQueries begin lock planInputs storageError use = do
   result <-
     catchIOError
       ( do
@@ -491,7 +482,7 @@ runLockedQueries directory lock planInputs storageError use = do
             Nothing -> compilerImageDigest
             Just (PlanInputs image _ _) -> ioReturn image
           if Query.validSourceContextDigest compiler
-            then use (CrateGraph.openFileQueries directory) compiler
+            then use begin compiler
             else ioReturn (Left (storageError "cannot fingerprint query graph compiler"))
       )
       (\error -> ioReturn (Left (storageError (textFromChars (ioeGetErrorString error)))))
@@ -506,7 +497,7 @@ compileGraphSources makeObject planInputs verify spec interfaces prepared prefix
     else do
       lock <- acquireFileLock (directory ++ "/.lock")
       runLockedQueries
-        directory
+        (CrateGraph.openFileQueries directory)
         lock
         planInputs
         (\message -> message)
