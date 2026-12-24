@@ -15,6 +15,7 @@ module Bootstrap.ImportedRoot
     finishCompilation,
     finishSelected,
     fileImports,
+    finishNamedImports,
     finishFileImports,
     finishFileImportsIn,
     finishFileImportsWith,
@@ -414,6 +415,19 @@ fileImports rows (program, _) = case program of
             Right (slots, signatures)
     _ -> Left "file import prefix is not indexed"
   _ -> Left "file import prefix needs a class-lowered program"
+
+-- Named scripts use the same checked external schemes but carry no
+-- declaration slots. Only the lowering-owned, unindexed prefix is eligible.
+-- Generation checks every name, closed scheme and parameter definition.
+finishNamedImports signatures lowered = case lowered of
+  (SProgram _ (SLetRec _ _), _) ->
+    if M.null signatures
+      then Left "named imports require a nonempty prefix"
+      else
+        -- Keep the ordinary application rules. File-specific shortcuts can
+        -- change the type applications printed by the script CLI.
+        mapLeft fileImportDiagnostic (finishFileImportsUsing False False Nothing C.SeparateEnvironments ([], M.toList signatures) lowered)
+  _ -> Left "named imports require an unindexed parameter prefix"
 
 finishFileImports = finishFileImportsIn Nothing
 

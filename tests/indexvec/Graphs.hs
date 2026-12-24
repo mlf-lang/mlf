@@ -5087,6 +5087,83 @@ evidenceScopeChecks = do
          T.DeclaredEvidenceBinding T.InstanceEvidence (T.XName 4 "first") (score int)] $ \other ->
     check "different graph authorities keep separate resolvers" False (Elaborate.sameGraphCandidate source other)
 
+namedScriptImportChecks = do
+  let a = T.XTyVar 83
+      identity = T.XForall a T.XBot (T.XArrow (T.XVar a) (T.XVar a))
+      int = T.XCon "Int" []
+      boolean = T.XCon "Bool" []
+      imports = [("ident",identity), ("unused",boolean)]
+      dependencies = [CQ.dependencyInterface imports]
+      member term = [("answer",T.Nothing,term)]
+      apply n = T.SApp (T.SVar "ident") (T.SIntLit n)
+      members = member (apply 37)
+      checked (T.Left reason) = fail (H.unpack reason)
+      checked (T.Right value) = pure value
+      rejected (T.Left _) = True
+      rejected _ = False
+      ordinary = Inference.compileOpenGroupWithNewtypes S.empty "group" dependencies []
+      script = Inference.compileNamedOpenGroup (T.Just "script") "group" dependencies []
+  (schemes,lowered) <- checked (Inference.prepareNamedGroup dependencies [] members)
+  (ds,definitions,body,names) <- case lowered of
+    (T.SProgram declarations (T.SLetRec defs inner),registry) ->
+      pure (declarations,defs,inner,registry)
+    _ -> fail "expected the named import prefix"
+  triple@(_,parameters,_) <- checked (ImportedRoot.finishNamedImports schemes lowered)
+  direct <- checked (Inference.checkGroupBody members triple)
+  original <- checked (ordinary members)
+  routed <- checked (script members)
+  check "named import retains the unused declared type" [("ident",True),("unused",True)]
+    [(H.unpack (X.nameHint n),XT.alphaEq ty expected) |
+      ((n,ty),(_,expected)) <- zip parameters imports]
+  check "named script keeps fixed parameter count" 2 (length parameters)
+  forM_ [direct,original,routed] $ \fragment -> do
+    check "named identity returns an Int" [("answer",True)]
+      [(H.unpack (X.nameHint n),XT.alphaEq ty int) | (n,ty) <- Open.bindings fragment]
+    _ <- checked (Independent.checkClosed (Open.closedTerm fragment))
+    pure ()
+  let choice = member (foldl T.SApp (T.SPrimitive T.PIfThenElse)
+                [T.SVar "unused",apply 37,apply 41])
+      ordinaryApplication fragment = case Open.body fragment of
+        T.XLet _ (T.XApp (T.XApp (T.XTypeApp (T.XTypeAbs _ _ _) _) _) _) _ -> True
+        _ -> False
+  forM_ [ordinary,script] $ \compile -> do
+    result <- checked (compile choice)
+    check "named script keeps ordinary type applications" True (ordinaryApplication result)
+  check "script compiler selects the checked direct fragment"
+    (H.unpack (Open.fingerprint direct)) (H.unpack (Open.fingerprint routed))
+  let rebuild x = (T.SProgram ds x,names)
+      invalid = case definitions of
+        (n,mode,_):rest -> (n,mode,T.SIntLit 42):rest
+        [] -> error "missing named import"
+      forged = M.fromList H.v_compareString [("ident",identity),("unused",int)]
+  forM_ [("reordered",rebuild (T.SLetRec (reverse definitions) body)),
+         ("missing",rebuild (T.SLetRec (drop 1 definitions) body)),
+         ("indexed",rebuild (T.SDeclScope (map V.fromInt [9,3]) (T.SLetRec definitions body))),
+         ("not a placeholder",rebuild (T.SLetRec invalid body))] $ \(label,source) ->
+    check ("named import refuses " ++ label) True (rejected (ImportedRoot.finishNamedImports schemes source))
+  check "named import verifies unused contracts" True
+    (rejected (ImportedRoot.finishNamedImports forged lowered))
+  let entry term = Inference.compileNamedOpenGroup (T.Just "answer") "group" dependencies [] (member term)
+      lambda = T.SLam "x" T.Nothing (T.SVar "x")
+  forM_ [T.SVar "ident",lambda] $ \rhs -> do
+    result <- checked (entry rhs)
+    check "the final expression stays polymorphic" [("answer",True)]
+      [(H.unpack (X.nameHint n),XT.alphaEq ty identity) | (n,ty) <- Open.bindings result]
+    check "a returned lambda is not an import" 2 (length (Open.parameters result))
+    _ <- checked (Independent.checkClosed (Open.closedTerm result))
+    pure ()
+  let bad = T.SApp (T.SVar "unused") (T.SIntLit 2)
+  (inputs,badProgram) <- checked (Inference.prepareNamedBody dependencies [] (member bad) bad)
+  case (Inference.compileGroupBody inputs badProgram,entry bad) of
+    (T.Left expected,T.Left actual) ->
+      check "script expression keeps ordinary diagnostics" (H.unpack expected) (H.unpack actual)
+    _ -> fail "a boolean is not callable at the script entry"
+  let broken = member bad
+  case (ordinary broken,script broken) of
+    (T.Left expected,T.Left actual) ->
+      check "named script preserves ordinary type diagnostics" (H.unpack expected) (H.unpack actual)
+    _ -> fail "a boolean is not callable"
+
 fileImportPrefixChecks = do
   let a = T.XTyVar 83
       identity = T.XForall a T.XBot (T.XArrow (T.XVar a) (T.XVar a))
@@ -5399,6 +5476,7 @@ main = do
   preparedPrefixControls
   checkedProjectionSpines
   fileImportPrefixChecks
+  namedScriptImportChecks
   declarationStampInventory
   liveDeclarationSpineChecks
   recursiveExportBatchChecks
