@@ -16,6 +16,14 @@ identity row = J.getText "id" "" row
 findTask tasks name = S.fromMaybe (panic ("missing scheduler task " ++ name)) (S.find (\row -> eqString (identity row) name) tasks)
 primaryBuilds saved = S.filter (\row -> S.not (eqString (J.getText "kind" "" row) "native crate library")) (rows "builds" saved)
 keys saved = J.Object (S.map (\row -> (J.getText "job_id" "" row, J.get "key" row)) (primaryBuilds saved))
+nativeKeyName jid =
+ if O.starts "library-" jid then stringSlice jid 8 (stringLength jid - 8)
+ else if O.starts "native-" jid then stringSlice jid 7 (stringLength jid - 7)
+ else panic ("unexpected native crate build job_id: " ++ jid)
+nativeKeys saved =
+ let nativeRows = S.filter (\row -> eqString (J.getText "kind" "" row) "native crate library") (rows "builds" saved) in
+ J.Object (S.sortBy (\a b -> compareString (S.fst a) (S.fst b)) (S.map (\row -> (nativeKeyName (J.getText "job_id" "" row), J.get "key" row)) nativeRows))
+findJob plan name = S.fromMaybe (panic ("missing scheduler job " ++ name)) (S.find (\row -> eqString (identity row) name) plan)
 context parent suffix = P.Context (P.work parent) (P.manager parent) (P.compiler parent) (P.work parent ++ "/" ++ suffix) (P.windows parent)
 arguments cache jobs = ["--cache-dir", cache, "--jobs", showInt jobs, "build"]
 binary c name = P.exe c (P.output c ++ "/bin/" ++ name)
@@ -38,23 +46,56 @@ hashEvidence paths = do
   digest <- fileDigest path
   return (path, J.str digest)) paths
  return (J.Object hashes)
-checkGraph jobs saved = do
+checkGraph expectPipelined jobs saved = do
  H.assert (J.getBool "complete" False saved) "scheduler build report is incomplete"
- let plan = rows "jobs" (S.head (rows "scheduler" saved))
+ let sched = S.head (rows "scheduler" saved)
+ let plan = rows "jobs" sched
  let outcome = S.head (rows "scheduler_results" saved)
  let tasks = rows "tasks" outcome
  let identifiers = S.map identity tasks
+ let execution = J.getText "execution" "" sched
  H.assert (J.getBool "complete" False outcome && integer "exit_code" outcome == 0 && integer "jobs" outcome == jobs) "scheduler result did not complete with the requested limit"
  H.assert (integer "maximum_parallel_jobs" outcome > 0 && integer "maximum_parallel_jobs" outcome <= jobs) "scheduler exceeded its global worker limit"
+ if expectPipelined
+  then H.assert (eqString execution "in-process-concurrent") ("expected pipelined in-process-concurrent execution, got: " ++ execution)
+  else if jobs == 1
+   then H.assert (eqString execution "in-process-serial" || eqString execution "fused-in-compiler") ("expected serial execution for j=1, got: " ++ execution)
+   else H.assert (eqString execution "external-runner") ("expected external-runner fallback execution, got: " ++ execution)
  let nonNativeBuilds = S.filter (\row -> S.not (eqString (J.getText "kind" "" row) "native crate library")) (rows "builds" saved)
  let nativeLibs = S.filter (\row -> eqString (J.getText "kind" "" row) "native crate library") (rows "builds" saved)
- H.assert (S.length plan == 19 && S.length tasks == 19 && S.length (S.nubBy eqString identifiers) == 19 && S.length nonNativeBuilds == 19 && S.length nativeLibs <= 8 && S.length (S.nubBy eqString (S.map (J.getText "job_id" "") nativeLibs)) == S.length nativeLibs) "diamond graph did not deduplicate shared prerequisites"
+ let expectedTasks = if expectPipelined then 27 else 19
+ H.assert (S.length plan == expectedTasks && S.length tasks == expectedTasks && S.length (S.nubBy eqString identifiers) == expectedTasks && S.length nonNativeBuilds == 19 && (if expectPipelined then S.length nativeLibs == 8 else S.length nativeLibs <= 8) && S.length (S.nubBy eqString (S.map (J.getText "job_id" "") nativeLibs)) == S.length nativeLibs) "diamond graph did not deduplicate shared prerequisites"
  H.assert (S.all (\task -> eqString (J.getText "state" "" task) "succeeded" && integer "exit_code" task == 0) tasks) "scheduler left an unsuccessful task"
  let library = S.filter (\job -> eqString (J.getText "kind" "" job) "library") plan
- H.assert (S.length library == 8 && S.length (S.filter (\job -> eqString (J.getText "kind" "" job) "runtime") plan) == 1) "prelude variants or shared runtime were merged incorrectly"
+ let nativeJobs = S.filter (\job -> eqString (J.getText "kind" "" job) "native") plan
+ H.assert (S.length library == 8 && S.length nativeJobs == (if expectPipelined then 8 else 0) && S.length (S.filter (\job -> eqString (J.getText "kind" "" job) "runtime") plan) == 1) "prelude variants, native splits, or shared runtime were merged incorrectly"
  S.mapM_ (\name -> S.mapM_ (\variant -> do
-  let expected = "library-" ++ variant ++ "-" ++ name
-  H.assert (S.length (S.filter (\job -> eqString (identity job) expected) library) == 1) ("missing unique library variant " ++ expected)) (O.words "prelude no-prelude")) (O.words "base left base-no diamond")
+  let expectedLib = "library-" ++ variant ++ "-" ++ name
+  let matchingLibs = S.filter (\job -> eqString (identity job) expectedLib) library
+  H.assert (S.length matchingLibs == 1) ("missing unique library variant " ++ expectedLib)
+  H.assert (J.getBool "native-pipelined" False (S.head matchingLibs) == expectPipelined) ("unexpected native-pipelined flag on " ++ expectedLib)
+  if expectPipelined
+   then do
+    let expectedNative = "native-" ++ variant ++ "-" ++ name
+    let matchingNatives = S.filter (\job -> eqString (identity job) expectedNative) nativeJobs
+    H.assert (S.length matchingNatives == 1) ("missing unique native library job " ++ expectedNative)
+    let nj = S.head matchingNatives
+    let expectedNativeDeps =
+         if eqString name "base" then [expectedLib]
+         else if eqString name "left" || eqString name "base-no" then [expectedLib, "native-" ++ variant ++ "-base"]
+         else [expectedLib, "native-" ++ variant ++ "-base-no", "native-" ++ variant ++ "-left"]
+    let libDepsAsNative = expectedLib : S.map (\d -> "native-" ++ stringSlice d 8 (stringLength d - 8)) (J.getStrings "dependencies" (S.head matchingLibs))
+    H.assert (eqString (J.getText "library" "" nj) expectedLib && S.eqList eqString (J.getStrings "dependencies" nj) expectedNativeDeps && S.eqList eqString (J.getStrings "dependencies" nj) libDepsAsNative) ("unexpected native job dependencies for " ++ expectedNative)
+   else return ()) (O.words "prelude no-prelude")) (O.words "base left base-no diamond")
+ let normalTarget = findJob plan "target-e-normal"
+ let bareTarget = findJob plan "target-e-bare"
+ if expectPipelined
+  then do
+   H.assert (S.eqList eqString (J.getStrings "checked-dependencies" normalTarget) ["library-prelude-diamond"] && S.eqList eqString (J.getStrings "dependencies" normalTarget) ["library-prelude-diamond", "native-prelude-diamond"]) "pipelined target-e-normal dependencies mismatch"
+   H.assert (S.eqList eqString (J.getStrings "checked-dependencies" bareTarget) ["library-no-prelude-diamond"] && S.eqList eqString (J.getStrings "dependencies" bareTarget) ["library-no-prelude-diamond", "native-no-prelude-diamond"]) "pipelined target-e-bare dependencies mismatch"
+  else do
+   H.assert (S.not (J.has "checked-dependencies" normalTarget) && S.eqList eqString (J.getStrings "dependencies" normalTarget) ["library-prelude-diamond"]) "unsplit target-e-normal dependencies mismatch"
+   H.assert (S.not (J.has "checked-dependencies" bareTarget) && S.eqList eqString (J.getStrings "dependencies" bareTarget) ["library-no-prelude-diamond"]) "unsplit target-e-bare dependencies mismatch"
  S.mapM_ (\job -> S.mapM_ (\dependency -> do
   let parent = findTask tasks dependency
   let child = findTask tasks (identity job)
@@ -81,13 +122,12 @@ fixture directory = do
 coordinatorTask c cache name =
  let argv = S.append [P.manager c, "--manifest", P.work c ++ "/app/mlf-package.json", "--compiler", P.compiler c, "--build-dir", P.output c] (arguments cache 2) in
  S.append [name, "1800", "0", P.work c, "", P.work c ++ "/" ++ name ++ ".out", P.work c ++ "/" ++ name ++ ".err", showInt (S.length argv)] argv
-concurrentCache parent = do
+concurrentCache parent runnerBin = do
  let directory = P.work parent
  let cache = directory ++ "/concurrent cache"
  let first = context parent "coordinator one"
  let second = context parent "coordinator two"
- selected <- O.envDefault "MLF_BUILD_RUNNER" (O.parent (P.manager parent) ++ "/mlf-build-runner")
- runner <- O.executable selected
+ runner <- O.executable runnerBin
  nonceStatus <- O.exec directory [runner, "--new-invocation-id"] "" (directory ++ "/nonce.out") (directory ++ "/nonce.err") 60
  nonce <- readFile (directory ++ "/nonce.out")
  H.assert (nonceStatus == 0 && stringLength (O.trim nonce) == 64) "native helper did not supply an invocation ID"
@@ -103,9 +143,9 @@ concurrentCache parent = do
  H.assert (integer "maximum_parallel_jobs" outcome == 2 && S.length (rows "tasks" outcome) == 2 && S.all (\task -> eqString (J.getText "state" "" task) "succeeded") (rows "tasks" outcome)) "independent coordinators did not overlap successfully"
  a <- P.report first
  b <- P.report second
- checkGraph 2 a
- checkGraph 2 b
- H.assert (J.equal (keys a) (keys b)) "concurrent coordinators produced different artifact keys"
+ checkGraph True 2 a
+ checkGraph True 2 b
+ H.assert (J.equal (keys a) (keys b) && J.equal (nativeKeys a) (nativeKeys b)) "concurrent coordinators produced different artifact keys"
  hashesA <- digests first
  hashesB <- digests second
  H.assert (J.equal (J.Object hashesA) (J.Object hashesB)) "concurrent coordinators produced different binaries"
@@ -174,55 +214,93 @@ integration = H.withScratch (\directory -> do
  manager <- getEnv "MLF_PACKAGE_MANAGER"
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
  windows <- O.isWindows
+ savedRunner <- O.envDefault "MLF_BUILD_RUNNER" ""
  let serial = P.Context directory manager compiler (directory ++ "/serial") windows
+ let runnerBin = if eqString savedRunner "" then P.exe serial (O.parent manager ++ "/mlf-build-runner") else savedRunner
  let cache = directory ++ "/shared cache"
- fixture directory
- P.expect serial (arguments cache 1) True ""
- initial <- P.report serial
- checkGraph 1 initial
- evidence <- hashEvidence (evidencePaths initial)
- original <- digests serial
- S.mapM_ (\name -> runBinary serial name "42\n") (O.words "normal bare")
- S.mapM_ (\jobs -> do
-  let parallel = context serial ("parallel-" ++ showInt jobs)
-  P.expect parallel (arguments cache jobs) True ""
-  saved <- P.report parallel
-  checkGraph jobs saved
-  hashes <- digests parallel
-  H.assert (J.equal (keys initial) (keys saved) && J.equal (J.Object original) (J.Object hashes)) "worker count changed artifact keys or binary bytes"
-  H.assert (S.all (J.getBool "cached" False) (rows "builds" saved)) "warm scheduler invocation rebuilt an artifact"
-  S.mapM_ (\name -> runBinary parallel name "42\n") (O.words "normal bare")) [2, 4]
- writeFile (directory ++ "/app/left/Left.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Left where\nimport MLF.Primitive\nimport Base\nleft :: Int\nleft = True\n"
- P.expect serial (arguments cache 1) False ""
- failedSerial <- P.report serial
- preservedSerial <- digests serial
- let outcomeSerial = S.head (rows "scheduler_results" failedSerial)
- let tasksSerial = rows "tasks" outcomeSerial
- H.assert (S.not (J.getBool "complete" True failedSerial) && integer "jobs" outcomeSerial == 1 && integer "exit_code" outcomeSerial /= 0 && S.any (\task -> eqString (J.getText "state" "" task) "failed") tasksSerial && S.any (\task -> eqString (J.getText "state" "" task) "blocked") tasksSerial && J.equal (J.Object original) (J.Object preservedSerial)) "serial --jobs 1 failed invocation published binaries or skipped failed/blocked tracking"
- let failedCommands = S.filter (\row -> S.not (J.equal (J.get "exit_code" row) (J.num 0))) (rows "commands" failedSerial)
- H.assert (S.not (S.null failedCommands)) "serial --jobs 1 failed invocation did not record failing compiler command"
- S.mapM_ (\row -> do
-  let outPath = J.getText "stdout" "" row
-  let errPath = J.getText "stderr" "" row
-  outExists <- fileExists outPath
-  errExists <- fileExists errPath
-  H.assert (outExists && errExists) ("serial --jobs 1 failed command lost stdout/stderr file on disk: " ++ outPath ++ " / " ++ errPath)
-  outContent <- readFile outPath
-  H.assert (eqString outContent "") ("serial --jobs 1 failed compiler command wrote non-empty stdout: " ++ outContent)) failedCommands
- P.expect serial (arguments cache 4) False ""
- failed <- P.report serial
- preserved <- digests serial
- let tasks = rows "tasks" (S.head (rows "scheduler_results" failed))
- H.assert (S.not (J.getBool "complete" True failed) && S.any (\task -> eqString (J.getText "state" "" task) "failed") tasks && S.any (\task -> eqString (J.getText "state" "" task) "blocked") tasks && J.equal (J.Object original) (J.Object preserved)) "failed scheduler invocation published binaries or started blocked dependents"
- writeFile (directory ++ "/app/left/Left.emlf") leftSource
- P.expect serial (arguments cache 4) True ""
- recovered <- P.report serial
- checkGraph 4 recovered
- H.assert (J.equal (keys initial) (keys recovered)) "failed invocation poisoned the recoverable cache"
- retained <- hashEvidence (evidencePaths initial)
- let directories = S.map invocationDirectory [initial, failedSerial, failed, recovered]
- H.assert (S.length (S.nubBy eqString directories) == 4 && J.equal evidence retained) "later invocations reused worker paths or overwrote earlier plan, context or receipts"
- concurrentCache serial
- edgeCases serial
- tamperBeforeFinish serial
- putStrLn "Build scheduler integration tests passed")
+ let restoreRunner = if eqString savedRunner "" then unsetEnv "MLF_BUILD_RUNNER" else setEnv "MLF_BUILD_RUNNER" savedRunner
+ outcome <- O.catchAnyFatal (do
+  unsetEnv "MLF_BUILD_RUNNER"
+  fixture directory
+  P.expect serial (arguments cache 1) True ""
+  initial <- P.report serial
+  checkGraph False 1 initial
+  evidence <- hashEvidence (evidencePaths initial)
+  original <- digests serial
+  S.mapM_ (\name -> runBinary serial name "42\n") (O.words "normal bare")
+  S.mapM_ (\jobs -> do
+   let parallel = context serial ("parallel-" ++ showInt jobs)
+   P.expect parallel (arguments cache jobs) True ""
+   saved <- P.report parallel
+   checkGraph True jobs saved
+   hashes <- digests parallel
+   H.assert (J.equal (keys initial) (keys saved) && J.equal (nativeKeys initial) (nativeKeys saved) && J.equal (J.Object original) (J.Object hashes)) "worker count changed artifact keys or binary bytes"
+   H.assert (S.all (J.getBool "cached" False) (rows "builds" saved)) "warm scheduler invocation rebuilt an artifact"
+   S.mapM_ (\name -> runBinary parallel name "42\n") (O.words "normal bare")) [2, 4]
+  let fbTimeout = context serial "fallback-timeout"
+  P.expect fbTimeout ["--cache-dir", cache, "--jobs", "2", "--timeout", "1800", "build"] True ""
+  fbTimeoutRep <- P.report fbTimeout
+  checkGraph False 2 fbTimeoutRep
+  fbTimeoutHashes <- digests fbTimeout
+  H.assert (J.equal (keys initial) (keys fbTimeoutRep) && J.equal (J.Object original) (J.Object fbTimeoutHashes)) "forced --timeout fallback changed artifact keys or binary bytes"
+  let fbRunner = context serial "fallback-runner"
+  setEnv "MLF_BUILD_RUNNER" runnerBin
+  P.expect fbRunner (arguments cache 2) True ""
+  unsetEnv "MLF_BUILD_RUNNER"
+  fbRunnerRep <- P.report fbRunner
+  checkGraph False 2 fbRunnerRep
+  fbRunnerHashes <- digests fbRunner
+  H.assert (J.equal (keys initial) (keys fbRunnerRep) && J.equal (J.Object original) (J.Object fbRunnerHashes)) "forced MLF_BUILD_RUNNER fallback changed artifact keys or binary bytes"
+  writeFile (directory ++ "/app/left/Left.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Left where\nimport MLF.Primitive\nimport Base\nleft :: Int\nleft = True\n"
+  P.expect serial (arguments cache 1) False ""
+  failedSerial <- P.report serial
+  preservedSerial <- digests serial
+  let outcomeSerial = S.head (rows "scheduler_results" failedSerial)
+  let tasksSerial = rows "tasks" outcomeSerial
+  H.assert (S.not (J.getBool "complete" True failedSerial) && integer "jobs" outcomeSerial == 1 && integer "exit_code" outcomeSerial /= 0 && S.any (\task -> eqString (J.getText "state" "" task) "failed") tasksSerial && S.any (\task -> eqString (J.getText "state" "" task) "blocked") tasksSerial && J.equal (J.Object original) (J.Object preservedSerial)) "serial --jobs 1 failed invocation published binaries or skipped failed/blocked tracking"
+  let failedCommands = S.filter (\row -> S.not (J.equal (J.get "exit_code" row) (J.num 0))) (rows "commands" failedSerial)
+  H.assert (S.not (S.null failedCommands)) "serial --jobs 1 failed invocation did not record failing compiler command"
+  S.mapM_ (\row -> do
+   let outPath = J.getText "stdout" "" row
+   let errPath = J.getText "stderr" "" row
+   outExists <- fileExists outPath
+   errExists <- fileExists errPath
+   H.assert (outExists && errExists) ("serial --jobs 1 failed command lost stdout/stderr file on disk: " ++ outPath ++ " / " ++ errPath)
+   outContent <- readFile outPath
+   H.assert (eqString outContent "") ("serial --jobs 1 failed compiler command wrote non-empty stdout: " ++ outContent)) failedCommands
+  P.expect serial (arguments cache 4) False ""
+  failed <- P.report serial
+  preserved <- digests serial
+  let tasks = rows "tasks" (S.head (rows "scheduler_results" failed))
+  H.assert (S.not (J.getBool "complete" True failed) && S.length tasks == 27 && S.any (\task -> eqString (J.getText "state" "" task) "failed") tasks && S.any (\task -> eqString (J.getText "state" "" task) "blocked") tasks && J.equal (J.Object original) (J.Object preserved)) "failed scheduler invocation published binaries or started blocked dependents"
+  let failedInvDir = invocationDirectory failed
+  let preludeFailed = eqString (J.getText "state" "" (findTask tasks "library-prelude-left")) "failed"
+  let bareFailed = eqString (J.getText "state" "" (findTask tasks "library-no-prelude-left")) "failed"
+  H.assert (preludeFailed || bareFailed) "expected at least one left library variant to fail"
+  let checkDownstream expectBlocked downstreamIds =
+       S.mapM_ (\did -> do
+        let dt = findTask tasks did
+        let st = J.getText "state" "" dt
+        resExists <- fileExists (failedInvDir ++ "/jobs/" ++ did ++ "/result.json")
+        repExists <- fileExists (failedInvDir ++ "/jobs/" ++ did ++ "/build-report.json")
+        let hasCmd = S.any (\row -> eqString (J.getText "job_id" "" row) did) (rows "commands" failed)
+        let stateOk = if expectBlocked then eqString st "blocked" else (eqString st "blocked" || eqString st "cancelled")
+        H.assert (stateOk && integer "exit_code" dt == 125 && integer "pid" dt == 0 && eqDouble (seconds "started_seconds" dt) 0.0 && eqDouble (seconds "finished_seconds" dt) 0.0 && S.not resExists && S.not repExists && S.not hasCmd) ("pipelined downstream task violated invariants: " ++ did)) downstreamIds
+  checkDownstream preludeFailed (O.words "native-prelude-left library-prelude-diamond native-prelude-diamond target-e-normal emit-e-normal object-e-normal link-e-normal assemble-e-normal")
+  checkDownstream bareFailed (O.words "native-no-prelude-left library-no-prelude-diamond native-no-prelude-diamond target-e-bare emit-e-bare object-e-bare link-e-bare assemble-e-bare")
+  writeFile (directory ++ "/app/left/Left.emlf") leftSource
+  P.expect serial (arguments cache 4) True ""
+  recovered <- P.report serial
+  checkGraph True 4 recovered
+  H.assert (J.equal (keys initial) (keys recovered) && J.equal (nativeKeys initial) (nativeKeys recovered)) "failed invocation poisoned the recoverable cache"
+  retained <- hashEvidence (evidencePaths initial)
+  let directories = S.map invocationDirectory [initial, failedSerial, failed, recovered]
+  H.assert (S.length (S.nubBy eqString directories) == 4 && J.equal evidence retained) "later invocations reused worker paths or overwrote earlier plan, context or receipts"
+  concurrentCache serial runnerBin
+  edgeCases serial
+  tamperBeforeFinish serial)
+ restoreRunner
+ case outcome of
+  Right () -> putStrLn "Build scheduler integration tests passed"
+  Left (O.FatalError msg) -> O.fatal msg
+  Left (O.RawIOError err) -> ioError err)

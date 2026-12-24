@@ -1641,15 +1641,20 @@ validFilesWith digest destination saved =
         ( \entry ->
             do
               let path = S.fst entry
-              if ( O.absolute path
-                     || (O.drivePath path || S.elem eqString ".." (O.split 47 (O.normalize path)))
-                 )
-                then ioReturn False
-                else do
-                  found <- digest (destination ++ ("/" ++ path))
-                  case found of
-                    Just actual -> ioReturn (eqString actual (J.text (S.snd entry)))
-                    Nothing -> ioReturn False
+              case S.snd entry of
+                J.String expected ->
+                  if ( S.not (validDigest (J.str expected))
+                         || ( O.absolute path
+                                || (O.drivePath path || S.elem eqString ".." (O.split 47 (O.normalize path)))
+                            )
+                     )
+                    then ioReturn False
+                    else do
+                      found <- digest (destination ++ ("/" ++ path))
+                      case found of
+                        Just actual -> ioReturn (eqString actual expected)
+                        Nothing -> ioReturn False
+                _ -> ioReturn False
         )
         (J.items saved)
     ioReturn (S.not (S.null checks) && S.and checks)
@@ -1722,7 +1727,29 @@ cachedCheckedResultStep ::
   (String -> IO Bool) ->
   (String -> BuildStep ()) ->
   BuildStep J.Json
-cachedCheckedResultStep b kind inputs validate action =
+cachedCheckedResultStep = cachedCheckedResultUsingStep False (ioReturn ())
+
+cachedCheckedResultStrictStep ::
+  Builder ->
+  String ->
+  J.Json ->
+  IO () ->
+  (String -> IO Bool) ->
+  (String -> BuildStep ()) ->
+  BuildStep J.Json
+cachedCheckedResultStrictStep b kind inputs beforeLockCheck validate action =
+  cachedCheckedResultUsingStep True beforeLockCheck b kind inputs validate action
+
+cachedCheckedResultUsingStep ::
+  Bool ->
+  IO () ->
+  Builder ->
+  String ->
+  J.Json ->
+  (String -> IO Bool) ->
+  (String -> BuildStep ()) ->
+  BuildStep J.Json
+cachedCheckedResultUsingStep reverifyAfterBuild beforeLockCheck b kind inputs validate action =
   StepIO
     ( do
         key <- fingerprint b (obj2 "kind" (J.str kind) "inputs" inputs)
@@ -1732,7 +1759,7 @@ cachedCheckedResultStep b kind inputs validate action =
           ( StepLock
               lockPath
               destination
-              (ioReturn (cachedWhileLockedStep b kind inputs validate action key destination lockPath))
+              (ioReturn (cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs validate action key destination lockPath))
           )
     )
 
@@ -1767,9 +1794,25 @@ cachedWhileLockedStep ::
   String ->
   String ->
   BuildStep J.Json
-cachedWhileLockedStep b kind inputs validate action key destination lockPath =
+cachedWhileLockedStep = cachedWhileLockedUsingStep False (ioReturn ())
+
+cachedWhileLockedUsingStep ::
+  Bool ->
+  IO () ->
+  Builder ->
+  String ->
+  J.Json ->
+  (String -> IO Bool) ->
+  (String -> BuildStep ()) ->
+  String ->
+  String ->
+  String ->
+  BuildStep J.Json
+cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs validate action key destination lockPath =
   StepIO
     ( do
+        if reverifyAfterBuild then evictCachePrefix b destination else ioReturn ()
+        beforeLockCheck
         ownValid <- cachedCacheValid b destination key
         matched <-
           if ownValid && directInputsFor b inputs
@@ -1810,69 +1853,136 @@ cachedWhileLockedStep b kind inputs validate action key destination lockPath =
                                     then ioReturn ()
                                     else O.fatal "direct producer report does not match the emitted object"
                                 else ioReturn ()
+                              if reverifyAfterBuild
+                                then do
+                                  evictCachePrefix b work
+                                  preConfirmed <- validate work
+                                  O.require preConfirmed (kind ++ " failed pre-publication verification")
+                                else ioReturn ()
+                              let caughtMessage caught =
+                                    case caught of
+                                      O.FatalError msg -> msg
+                                      O.RawIOError err -> textFromChars (ioeGetErrorString err)
+                                  rethrowCaught caught =
+                                    case caught of
+                                      O.FatalError msg -> O.fatal msg
+                                      O.RawIOError err -> ioError err
+                                  rollbackOrQuarantine maybeTrash failureMsg = do
+                                    evictCachePrefix b destination
+                                    case maybeTrash of
+                                      Just trash -> do
+                                        let badPath = trash ++ "/bad"
+                                            backupPath = trash ++ "/old"
+                                        movedBad <- O.catchAnyFatal (O.move destination badPath)
+                                        case movedBad of
+                                          Left badErr ->
+                                            O.fatal
+                                              ( failureMsg
+                                                  ++ ( "; failed to quarantine unverified replacement ("
+                                                         ++ (caughtMessage badErr ++ ("); previous artifact preserved at " ++ backupPath))
+                                                     )
+                                              )
+                                          Right () -> do
+                                            restoredOld <- O.catchAnyFatal (O.move backupPath destination)
+                                            case restoredOld of
+                                              Right () -> do
+                                                _ <- O.catchAnyFatal (O.remove trash)
+                                                O.fatal failureMsg
+                                              Left restoreErr ->
+                                                O.fatal
+                                                  ( failureMsg
+                                                      ++ ( "; failed to restore previous artifact ("
+                                                             ++ (caughtMessage restoreErr ++ ("); previous artifact preserved at " ++ backupPath))
+                                                         )
+                                                  )
+                                      Nothing -> do
+                                        quarantineRes <-
+                                          O.catchAnyFatal
+                                            ( do
+                                                qDir <- temporaryDirectory (directory b) (destination ++ ".bad-")
+                                                O.move destination (qDir ++ "/bad")
+                                                _ <- O.catchAnyFatal (O.remove qDir)
+                                                ioReturn ()
+                                            )
+                                        case quarantineRes of
+                                          Right () -> O.fatal failureMsg
+                                          Left qErr ->
+                                            O.fatal
+                                              ( failureMsg
+                                                  ++ ("; failed to quarantine unverified replacement (" ++ (caughtMessage qErr ++ ")"))
+                                              )
                               -- Under the cache lock, atomically move any existing destination to a
-                              -- unique private sibling directory before moving work into place, and
-                              -- only remove the private trash path (never the shared destination).
-                              -- Abnormal exit paths clean up the private trash directory and restore
-                              -- the previous destination if moving work fails.
+                              -- unique private sibling directory before moving work into place.
+                              -- Retain the backup through post-publication verification, restoring
+                              -- or quarantining on any failure, and remove the backup only after
+                              -- the verification transaction succeeds (P1-A).
                               destDir <- directoryExists destination
                               destFile <- if destDir then ioReturn False else fileExists destination
-                              if destDir || destFile
+                              maybeTrash <-
+                                if destDir || destFile
+                                  then do
+                                    trash <- temporaryDirectory (directory b) (destination ++ ".trash-")
+                                    movedOld <- O.catchAnyFatal (O.move destination (trash ++ "/old"))
+                                    case movedOld of
+                                      Left caught -> do
+                                        _ <- O.catchAnyFatal (O.remove trash)
+                                        rethrowCaught caught
+                                      Right () -> do
+                                        movedNew <- O.catchAnyFatal (O.move work destination)
+                                        case movedNew of
+                                          Left caught -> do
+                                            restoredOld <- O.catchAnyFatal (O.move (trash ++ "/old") destination)
+                                            case restoredOld of
+                                              Right () -> do
+                                                _ <- O.catchAnyFatal (O.remove trash)
+                                                rethrowCaught caught
+                                              Left restoreErr ->
+                                                let backupPath = trash ++ "/old"
+                                                 in O.fatal
+                                                      ( "failed to install "
+                                                          ++ ( destination
+                                                                 ++ ( " ("
+                                                                        ++ ( caughtMessage caught
+                                                                               ++ ( ") and failed to restore previous artifact ("
+                                                                                      ++ ( caughtMessage restoreErr
+                                                                                             ++ ("); previous artifact preserved at " ++ backupPath)
+                                                                                         )
+                                                                                  )
+                                                                           )
+                                                                    )
+                                                             )
+                                                      )
+                                          Right () -> ioReturn (Just trash)
+                                  else do
+                                    O.move work destination
+                                    ioReturn Nothing
+                              evictCachePrefix b work
+                              evictCachePrefix b destination
+                              if reverifyAfterBuild
                                 then do
-                                  trash <- temporaryDirectory (directory b) (destination ++ ".trash-")
-                                  movedOld <- O.catchAnyFatal (O.move destination (trash ++ "/old"))
-                                  case movedOld of
-                                    Left caught -> do
-                                      _ <- O.catchAnyFatal (O.remove trash)
-                                      case caught of
-                                        O.FatalError msg -> O.fatal msg
-                                        O.RawIOError err -> ioError err
-                                    Right () -> do
-                                      movedNew <- O.catchAnyFatal (O.move work destination)
-                                      case movedNew of
-                                        Left caught -> do
-                                          restoredOld <- O.catchAnyFatal (O.move (trash ++ "/old") destination)
-                                          case restoredOld of
-                                            Right () -> do
-                                              _ <- O.catchAnyFatal (O.remove trash)
-                                              case caught of
-                                                O.FatalError msg -> O.fatal msg
-                                                O.RawIOError err -> ioError err
-                                            Left restoreErr ->
-                                              let origMsg =
-                                                    case caught of
-                                                      O.FatalError msg -> msg
-                                                      O.RawIOError err -> textFromChars (ioeGetErrorString err)
-                                                  restMsg =
-                                                    case restoreErr of
-                                                      O.FatalError msg -> msg
-                                                      O.RawIOError err -> textFromChars (ioeGetErrorString err)
-                                                  backupPath = trash ++ "/old"
-                                               in O.fatal
-                                                    ( "failed to install "
-                                                        ++ ( destination
-                                                               ++ ( " ("
-                                                                      ++ ( origMsg
-                                                                             ++ ( ") and failed to restore previous artifact ("
-                                                                                    ++ ( restMsg
-                                                                                           ++ ( "); previous artifact preserved at " ++ backupPath)
-                                                                                       )
-                                                                                )
-                                                                         )
-                                                                  )
-                                                           )
-                                                    )
-                                        Right () -> O.remove trash
-                                else O.move work destination
+                                  postOutcome <-
+                                    O.catchAnyFatal
+                                      ( do
+                                          beforeLockCheck
+                                          validate destination
+                                      )
+                                  case postOutcome of
+                                    Right True -> ioReturn ()
+                                    Right False ->
+                                      rollbackOrQuarantine maybeTrash (kind ++ " failed post-publication verification")
+                                    Left caught ->
+                                      rollbackOrQuarantine
+                                        maybeTrash
+                                        (kind ++ (" failed post-publication verification (" ++ (caughtMessage caught ++ ")")))
+                                else ioReturn ()
+                              case maybeTrash of
+                                Just trash -> O.remove trash
+                                Nothing -> ioReturn ()
+                              seedArtifactCache b destination stampDoc
                               ioReturn
                                 ( StepPopCleanup
                                     work
-                                    ( do
-                                        evictCachePrefix b work
-                                        evictCachePrefix b destination
-                                        seedArtifactCache b destination stampDoc
-                                        ioReturn (finishCachedStep b kind key destination lockPath False)
-                                    )
+                                    (ioReturn (finishCachedStep b kind key destination lockPath False))
                                 )
                           )
                       )
@@ -2574,41 +2684,49 @@ objectEvidence b result owner library emitted contract extra = do
           )
   ioReturn (if eqString emitted "" || S.not direct then proof else J.set "emitted_path" (J.str emitted) proof)
 
+-- The producer and receipt verifier must agree on the exact ordering and
+-- encoding of the scheduled sources and predecessor artifacts. Neither path
+-- takes any input from the artifact being addressed.
+checkedCrateInputs :: Builder -> String -> String -> [M.Module] -> [String] -> Bool -> IO ([M.Module], J.Json)
+checkedCrateInputs b identity entry modules dependencies noPrelude = do
+  let ordered = S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules
+  sources <-
+    S.mapM
+      ( \m ->
+          do
+            (hash, syntax) <- cachedSourceMeta b (M.moduleSource m)
+            ioReturn
+              ( M.moduleName m,
+                J.set
+                  "syntax"
+                  (J.str syntax)
+                  (obj2 "path" (J.str (M.moduleSource m)) "sha256" (J.str hash))
+              )
+      )
+      ordered
+  imports <-
+    S.mapM
+      ( \artifact ->
+          do
+            metadata <- cachedFileDigest b (artifact ++ "/unit.mlfci")
+            object <- cachedFileDigest b (artifact ++ "/unit.mlfco")
+            ioReturn
+              ( info
+                  [("path", J.str (artifact ++ "/unit.mlfci")), ("metadata", J.str metadata), ("object", J.str object)]
+              )
+      )
+      dependencies
+  let checkedInputs =
+        info
+          [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
+  ioReturn (ordered, checkedInputs)
+
 compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry modules dependencies noPrelude =
   StepIO
     ( do
         let identity = M.crateIdentity p kind
             direct = directCrate b identity
-        let ordered = S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules
-        sources <-
-          S.mapM
-            ( \m ->
-                do
-                  (hash, syntax) <- cachedSourceMeta b (M.moduleSource m)
-                  ioReturn
-                    ( M.moduleName m,
-                      J.set
-                        "syntax"
-                        (J.str syntax)
-                        (obj2 "path" (J.str (M.moduleSource m)) "sha256" (J.str hash))
-                    )
-            )
-            ordered
-        imports <-
-          S.mapM
-            ( \artifact ->
-                do
-                  metadata <- cachedFileDigest b (artifact ++ "/unit.mlfci")
-                  object <- cachedFileDigest b (artifact ++ "/unit.mlfco")
-                  ioReturn
-                    ( info
-                        [("path", J.str (artifact ++ "/unit.mlfci")), ("metadata", J.str metadata), ("object", J.str object)]
-                    )
-            )
-            dependencies
-        let checkedInputs =
-              info
-                [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
+        (ordered, checkedInputs) <- checkedCrateInputs b identity entry modules dependencies noPrelude
         inputs <- case codegenIdentity of
           Nothing -> ioReturn checkedInputs
           Just (_, rows) -> do
@@ -3387,7 +3505,7 @@ nativeLibraryInputs b metadata = do
       (cachedDigestFile b)
       (J.get "native-crate-target" (tools b))
       metadata
-  case result of Left message -> O.fatal message; Right inputs -> libraryInputs b inputs
+  case result of { Left message -> O.fatal message; Right inputs -> libraryInputs b inputs }
 
 primeNativeLibrary b metadata = ensureNativeLibrary b metadata False
 
@@ -3532,13 +3650,14 @@ unfoldingTablesDigest tables = case tables of
      in requestPinsDigest (J.Object (S.map content entries))
   _ -> requestPinsDigest tables
 
-libraryRequestOptions work identity closure providers unfoldingTables =
+libraryRequestOptionsIn :: String -> String -> String -> J.Json -> J.Json -> J.Json -> IO [String]
+libraryRequestOptionsIn requestDir outputDir identity closure providers unfoldingTables =
   let base =
         J.object
           [ ("kind", J.str "library"),
             ("identity", J.str identity),
-            ("contract", J.str (work ++ "/contract.json")),
-            ("unfoldings", J.str (work ++ "/unfoldings.mlfu")),
+            ("contract", J.str (outputDir ++ "/contract.json")),
+            ("unfoldings", J.str (outputDir ++ "/unfoldings.mlfu")),
             ("checked_closure", closure)
           ]
       withProviders = case providers of J.Null -> base; _ -> J.set "direct_providers" providers base
@@ -3546,7 +3665,10 @@ libraryRequestOptions work identity closure providers unfoldingTables =
         J.Null -> withProviders
         J.Object [] -> withProviders
         _ -> J.set "unfolding_tables" unfoldingTables withProviders
-   in nativeRequest work full
+   in nativeRequest requestDir full
+
+libraryRequestOptions work identity closure providers unfoldingTables =
+  libraryRequestOptionsIn work work identity closure providers unfoldingTables
 
 -- This proof lives in a fresh worker-private directory. Rebind only the
 -- root's two staging paths; every dependency path and digest stays exact.
@@ -3611,17 +3733,119 @@ buildNativeLibraryUsing retained b metadata inputs = do
     providersDigest
     unfoldingTables
 
-buildNativeLibraryWithProvidersStep retained b metadata inputs providers providersDigest unfoldingTables =
+uncachedBuilder :: Builder -> Builder
+uncachedBuilder b = Builder (graph b) (config b) (directory b) (tools b) (initial b)
+
+deriveNativeLibraryInputs :: Builder -> String -> IO (J.Json, J.Json, J.Json, J.Json)
+deriveNativeLibraryInputs b metadata = do
+  loadedIface <- cachedReadInterface b metadata
+  iface <- case loadedIface of
+    Left message -> O.fatal message
+    Right value -> ioReturn value
+  let depPaths = S.map Artifact.dependencyPath (Artifact.crateDependencies iface)
+  (providers, unfoldingTables) <- nativeProvidersForMetadata b depPaths
+  providersDigest <- directProvidersDigest providers
+  unfoldingsDigest <- unfoldingTablesDigest unfoldingTables
+  baseInputs <- nativeLibraryInputs b metadata
+  let inputs = withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest providersDigest baseInputs)
+  ioReturn (inputs, providers, providersDigest, unfoldingTables)
+
+verifyFreshNativeInputs :: Builder -> String -> J.Json -> IO ()
+verifyFreshNativeInputs b metadata expectedInputs = do
+  let freshBuilder = uncachedBuilder b
+  (freshInputs, _, _, _) <- deriveNativeLibraryInputs freshBuilder metadata
+  O.require
+    (J.equal freshInputs expectedInputs)
+    "checked crate or native provider inputs changed while acquiring native library cache lock"
+
+expectedNativeStampFiles :: Bool -> Bool -> [String]
+expectedNativeStampFiles direct eligible =
+  if direct
+    then
+      if eligible
+        then ["contract.json", "native.json", "unfoldings.mlfu", "unit.o"]
+        else []
+    else
+      if eligible
+        then ["contract.json", "library.ll", "native.json", "unfoldings.mlfu", "unit.o"]
+        else ["contract.json", "library.ll", "native.json"]
+
+exactNativeDiskInventory :: String -> Bool -> Bool -> IO Bool
+exactNativeDiskInventory dir direct eligible =
+  let expectedStamp = expectedNativeStampFiles direct eligible
+   in if S.null expectedStamp
+        then ioReturn False
+        else do
+          dirPresent <- directoryExists dir
+          if S.not dirPresent
+            then ioReturn False
+            else do
+              let expectedDisk = "artifact.json" : expectedStamp
+              diskEntries <- O.entries dir
+              if S.not (S.eqList eqString diskEntries expectedDisk)
+                then ioReturn False
+                else do
+                  regular <- S.mapM (\name -> fileExists (dir ++ ("/" ++ name))) diskEntries
+                  ioReturn (S.and regular)
+
+-- Strict single admission predicate for native library artifacts (P0-D).
+-- Governs warm reuse, pre-publication verification, post-publication
+-- verification under the artifact lock, and subsequent consumer/anchor checks:
+-- requires exact artifact.json key, inputs, file digests, valid direct object
+-- format when using mlf-ncg, full native.json/contract.json admission, and
+-- exact backend/status-specific directory inventory on disk (including LLVM
+-- library.ll and rejecting unlisted extra files or subdirectories).
+strictValidNativeArtifact :: Builder -> String -> J.Json -> String -> String -> IO Bool
+strictValidNativeArtifact b key inputs identity path = do
+  own <- cachedCacheValid b path key
+  if S.not own
+    then ioReturn False
+    else do
+      let owner = J.getText "crate_id" "" inputs
+          expectedDirect = directCrate b owner
+          direct = directInputsFor b inputs
+      directOk <-
+        if expectedDirect
+          then if direct then validDirectStamp b inputs path else ioReturn False
+          else ioReturn (S.not (hasDirectCodegen inputs))
+      if S.not directOk
+        then ioReturn False
+        else do
+          checked <-
+            cachedNativeObjectUsing
+              (cachedReadJsonEither b)
+              (cachedDigestFile b)
+              (cachedFileDigest b)
+              path
+              key
+              inputs
+              identity
+          case checked of
+            Left _ -> ioReturn False
+            Right _ -> ioReturn True
+
+nativeLibraryJobStep :: Builder -> String -> BuildStep J.Json
+nativeLibraryJobStep b metadata =
+  StepIO
+    ( do
+        (inputs, providers, providersDigest, unfoldingTables) <- deriveNativeLibraryInputs b metadata
+        ioReturn (buildNativeLibraryCoreStep True Nothing b metadata inputs providers providersDigest unfoldingTables)
+    )
+
+buildNativeLibraryCoreStep strict retained b metadata inputs providers providersDigest unfoldingTables =
   StepIO
     ( do
         let owner = J.getText "crate_id" "" inputs
             direct = directInputsFor b inputs
             source = libraryFile direct
         identity <- nativeSymbol b owner
+        key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs)
         emitted <- stToIO (newSTArray 1 "")
-        let validate path = do
-              checked <- Native.admitWith (cachedDigestFile b) (cachedReadJsonEither b) path inputs identity
-              ioReturn (S.either (\_ -> False) (\row -> S.not direct || eligibleNative row) checked)
+        let validate path = strictValidNativeArtifact b key inputs identity path
+            beforeLockCheck =
+              if strict
+                then verifyFreshNativeInputs b metadata inputs
+                else ioReturn ()
             buildAction work =
               StepIO
                 ( do
@@ -3631,13 +3855,25 @@ buildNativeLibraryWithProvidersStep retained b metadata inputs providers provide
                         fromFileStep =
                           StepIO
                             ( do
-                                options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers unfoldingTables
+                                -- Keep native-request.json in a private directory outside work so
+                                -- published library artifacts never embed random .work-* request
+                                -- paths and stay byte-identical to retained-library publication.
+                                reqDir <- temporaryDirectory (directory b) (directory b ++ "/native-req-")
                                 ioReturn
-                                  ( bindStep
-                                      (emitUnitStep b work direct True product (metadata : options))
-                                      ( \() -> do
-                                          stToIO (writeSTArray emitted 0 product)
-                                          ioReturn (StepDone ())
+                                  ( StepPushCleanup
+                                      reqDir
+                                      ( do
+                                          options <- libraryRequestOptionsIn reqDir work identity (J.get "checked_closure" inputs) providers unfoldingTables
+                                          ioReturn
+                                            ( bindStep
+                                                (emitUnitStep b work direct True product (metadata : options))
+                                                ( \() -> do
+                                                    stToIO (writeSTArray emitted 0 product)
+                                                    present <- directoryExists reqDir
+                                                    if present then O.remove reqDir else ioReturn ()
+                                                    ioReturn (StepPopCleanup reqDir (ioReturn (StepDone ())))
+                                                )
+                                            )
                                       )
                                   )
                             )
@@ -3696,13 +3932,17 @@ buildNativeLibraryWithProvidersStep retained b metadata inputs providers provide
                           )
                       )
                 )
+            cacheStep =
+              if strict
+                then cachedCheckedResultStrictStep b nativeLibraryKind inputs beforeLockCheck validate buildAction
+                else cachedCheckedResultStep b nativeLibraryKind inputs validate buildAction
         ioReturn
           ( bindStep
-              (cachedCheckedResultStep b nativeLibraryKind inputs validate buildAction)
+              cacheStep
               ( \result -> do
+                  contract <- cachedReadJson b (artifactPath result ++ "/contract.json")
                   if directBackend (config b) && J.has "unit.o" (J.get "files" result)
                     then do
-                      contract <- cachedReadJson b (artifactPath result ++ "/contract.json")
                       generated <- stToIO (readSTArray emitted 0)
                       let original = case retained of
                             Just scratch -> if eqString generated "" then scratch ++ source else generated
@@ -3710,10 +3950,28 @@ buildNativeLibraryWithProvidersStep retained b metadata inputs providers provide
                       proof <- objectEvidence b result owner True original contract (info [("metadata", J.str metadata)])
                       record b "codegen" proof
                     else ioReturn ()
-                  ioReturn (StepDone ())
+                  let enriched =
+                        J.set
+                          "crate_id"
+                          (J.str owner)
+                          ( J.set
+                              "identity"
+                              (J.str identity)
+                              ( J.set
+                                  "status"
+                                  (J.str (J.getText "status" "" contract))
+                                  (J.set "inputs" inputs result)
+                              )
+                          )
+                  ioReturn (StepDone enriched)
               )
           )
     )
+
+buildNativeLibraryWithProvidersStep retained b metadata inputs providers providersDigest unfoldingTables =
+  bindStep
+    (buildNativeLibraryCoreStep False retained b metadata inputs providers providersDigest unfoldingTables)
+    (\_ -> ioReturn (StepDone ()))
 
 buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables =
   runBuildStepSerial b (buildNativeLibraryWithProvidersStep retained b metadata inputs providers providersDigest unfoldingTables)
@@ -3770,23 +4028,60 @@ cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs sy
               case checked of
                 Left message -> ioReturn (Left message)
                 Right row ->
-                  do
-                    receipt <- fileDigestFn (dir ++ "/native.json")
-                    ioReturn
-                      ( do
-                          S.ensure
-                            ( J.equal (J.get "native.json" files) (J.str receipt)
-                                && J.equal (J.get "contract.json" files) (J.get "contract_sha256" row)
-                                && ( if eligibleNative row
-                                       then
-                                         J.equal (J.get "unit.o" files) (J.get "sha256" row)
-                                           && J.equal (J.get "unfoldings.mlfu" files) (J.get "unfoldings_sha256" row)
-                                       else S.not (J.has "unit.o" files) && S.not (J.has "unfoldings.mlfu" files)
-                                   )
-                            )
-                            "cached native artifact failed validation"
-                          Right row
-                      )
+                  let direct = hasDirectCodegen inputs
+                      eligible = eligibleNative row
+                      expectedStamp = expectedNativeStampFiles direct eligible
+                      actualKeys =
+                        case files of
+                          J.Object entries -> S.sortBy compareString (S.map S.fst entries)
+                          _ -> []
+                      emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                   in if S.null expectedStamp
+                        then ioReturn (Left "direct native library cannot be unsupported")
+                        else
+                          if S.not (S.eqList eqString actualKeys expectedStamp)
+                            then ioReturn (Left "native artifact file inventory does not match backend and status")
+                            else do
+                              diskExact <- exactNativeDiskInventory dir direct eligible
+                              if S.not diskExact
+                                then ioReturn (Left "native artifact directory inventory does not match expected files")
+                                else do
+                                  receipt <- fileDigestFn (dir ++ "/native.json")
+                                  llCheck <-
+                                    if direct
+                                      then ioReturn (Right True)
+                                      else do
+                                        llDigest <- digestFileFn (dir ++ "/library.ll")
+                                        case llDigest of
+                                          Left err -> ioReturn (Left err)
+                                          Right actualLl ->
+                                            ioReturn
+                                              ( Right
+                                                  ( J.equal (J.get "library.ll" files) (J.str actualLl)
+                                                      && (S.not eligible || S.not (eqString actualLl emptySha))
+                                                  )
+                                              )
+                                  case llCheck of
+                                    Left err -> ioReturn (Left err)
+                                    Right llOk ->
+                                      ioReturn
+                                        ( do
+                                            S.ensure
+                                              ( llOk
+                                                  && J.equal (J.get "native.json" files) (J.str receipt)
+                                                  && J.equal (J.get "contract.json" files) (J.get "contract_sha256" row)
+                                                  && ( if eligible
+                                                         then
+                                                           J.equal (J.get "unit.o" files) (J.get "sha256" row)
+                                                             && J.equal (J.get "unfoldings.mlfu" files) (J.get "unfoldings_sha256" row)
+                                                         else
+                                                           eqString (J.getText "status" "" row) "unsupported"
+                                                             && S.not (eqString (J.getText "reason" "" row) "")
+                                                     )
+                                              )
+                                              "cached native artifact failed validation"
+                                            Right row
+                                        )
 
 -- The direct worker view depends only on the admitted contract, crate ID
 -- and symbol. Project it once for all transitive consumers of this choice.
@@ -4156,7 +4451,7 @@ emitCrateResultUsingStep b targetIdentity crate metadataHash objectHash choices 
           if directBackend (config b)
             then do
               loaded <- cachedReadInterface b (crate ++ "/unit.mlfci")
-              case loaded of Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface)
+              case loaded of { Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface) }
             else ioReturn targetIdentity
         let direct = directCrate b owner
             rows = S.fromMaybe [] choices
@@ -4718,16 +5013,256 @@ queuePublicationFor b name assemblyId artifact =
 queuePublication :: Builder -> String -> String -> IO ()
 queuePublication b name artifact = queuePublicationFor b name "" artifact
 
+verifyCachedProvenance :: Maybe J.Json -> J.Json -> Bool
+verifyCachedProvenance maybeRep res =
+  case J.get "cached" res of
+    J.Boolean cachedBool ->
+      let kind = J.getText "kind" "" res
+          key = J.getText "key" "" res
+          isDirectAdmission = eqString kind "MLF object admission"
+          expectedBuildRow =
+            info
+              [("kind", J.str kind), ("key", J.str key), ("cached", J.Boolean cachedBool)]
+          buildsMatch =
+            if isDirectAdmission
+              then S.not cachedBool && S.not (J.has "builds" res)
+              else case J.get "builds" res of
+                J.Array [row] -> J.equal row expectedBuildRow
+                _ -> False
+          sameReportRows field =
+            case maybeRep of
+              Nothing -> True
+              Just rep -> J.equal (J.get field res) (J.get field rep)
+          matchesCache row = case row of
+            J.Object _ -> J.equal (J.get "outer_cached" row) (J.Boolean cachedBool)
+            _ -> False
+          matchesCrate prefix row =
+            matchesCache row
+              && eqString kind (prefix ++ J.getText "crate" "" row)
+              && J.equal (J.get "metadata" row) (J.get "metadata" res)
+          cratesMatch =
+            if O.starts "crate " kind
+              then case J.get "crates" res of
+                J.Array [crateRow] ->
+                  matchesCrate "crate " crateRow
+                    && matchesCache (J.get "queries" crateRow)
+                    && matchesCache (J.get "validation" crateRow)
+                    && J.equal (J.get "validation" crateRow) (J.get "validation" res)
+                    && sameReportRows "crates"
+                _ -> False
+              else S.not (J.has "crates" res)
+          releasesMatch =
+            if O.starts "release " kind
+              then case J.get "releases" res of
+                J.Array [relRow] ->
+                  matchesCrate "release " relRow
+                    && J.equal (J.get "artifact" relRow) (J.get "artifact" res)
+                    && sameReportRows "releases"
+                _ -> False
+              else S.not (J.has "releases" res)
+          reportMatches =
+            case maybeRep of
+              Nothing -> True
+              Just rep ->
+                if isDirectAdmission
+                  then case (J.get "builds" rep, J.get "object_producers" rep) of
+                    (J.Array [], J.Array [prod]) ->
+                      J.equal (J.get "key" prod) (J.str key)
+                        && J.equal (J.get "cached" prod) (J.Boolean False)
+                        && J.equal (J.get "emission_path" prod) (J.get "artifact" res)
+                    _ -> False
+                  else case J.get "builds" rep of
+                    J.Array [row] -> J.equal row expectedBuildRow
+                    J.Array rows -> S.not (eqString kind nativeLibraryKind) && S.any (\row -> J.equal row expectedBuildRow) rows
+                    _ -> False
+       in buildsMatch && cratesMatch && releasesMatch && reportMatches
+    _ -> False
+
+-- A runner can change the last result after all consumers have exited.
+-- Check crate provenance again before accepting or publishing the schedule.
+requireCrateProvenance :: J.Json -> J.Json -> J.Json -> IO ()
+requireCrateProvenance job rep res =
+  let jobKind = J.getText "kind" "" job
+      library = eqString jobKind "library"
+      kind = J.getText "kind" "" res
+   in if library || eqString jobKind "target"
+        then
+          O.require
+            ( (O.starts "crate " kind || (library && O.starts "release " kind))
+                && verifyCachedProvenance (Just rep) res
+            )
+            ("invalid worker cached provenance: " ++ J.getText "id" "" job)
+        else ioReturn ()
+
+libraryJobId :: M.Package -> Bool -> String
+libraryJobId p noPrelude =
+  (if noPrelude then "library-no-prelude-" else "library-prelude-") ++ M.packageName p
+
+libraryDependencyIds :: M.PackageGraph -> M.Package -> Bool -> [String]
+libraryDependencyIds packageGraph pkg noPrelude =
+  S.map
+    (\p -> libraryJobId p noPrelude)
+    (S.filter (\p -> S.not (S.null (M.packageModules p))) (M.directPackages packageGraph pkg))
+
+-- Replay can observe a different checkout. Even if the files and receipts
+-- agree with one another, their digests must still match this invocation.
+scheduledSourcesMatch :: Builder -> M.Package -> J.Json -> Bool
+scheduledSourcesMatch b pkg inputs =
+  let packages = J.values (J.get "packages" (initial b))
+      samePackage row = eqString (J.getText "name" "" row) (M.packageName pkg)
+   in case S.find samePackage packages of
+        Nothing -> False
+        Just row ->
+          let sources = J.get "sources" row
+              matches (_, source) =
+                let path = O.relative (M.packageRoot pkg) (J.getText "path" "" source)
+                 in J.equal (J.get path sources) (J.get "sha256" source)
+           in S.all matches (J.items (J.get "sources" inputs))
+
+verifyCheckedLibraryReceipt ::
+  Builder ->
+  (String -> IO (J.Json, Maybe J.Json)) ->
+  M.Package ->
+  Bool ->
+  Maybe J.Json ->
+  J.Json ->
+  IO String
+verifyCheckedLibraryReceipt b lookupReceipt pkg expectedNoPrelude maybeRep libRes = do
+  let expectedCrate = M.crateIdentity pkg "library"
+      libArtifact = artifactPath libRes
+      libImport = importPath libRes
+      libKey = J.getText "key" "" libRes
+      expectedArtifact = cacheDirectory b ++ ("/" ++ libKey)
+      expectedReceipt = expectedArtifact ++ "/artifact.json"
+      expectedMetadata = expectedArtifact ++ "/unit.mlfci"
+  O.require
+    ( S.not (M.isRelease pkg)
+        && eqString (J.getText "kind" "" libRes) ("crate " ++ expectedCrate)
+        && validDigest (J.str libKey)
+        && eqString libArtifact expectedArtifact
+        && eqString libImport expectedArtifact
+        && eqString (J.getText "receipt" "" libRes) expectedReceipt
+        && eqString (J.getText "metadata" "" libRes) expectedMetadata
+        && verifyCachedProvenance maybeRep libRes
+    )
+    ("invalid checked library receipt: " ++ expectedCrate)
+  valid <- cachedValidActionResult b libRes
+  O.require valid ("checked library artifact failed validation: " ++ expectedCrate)
+  libStamp <- cachedReadJson b expectedReceipt
+  dependencies <-
+    S.mapM
+      ( \depId -> do
+          (depRes, _) <- lookupReceipt depId
+          ioReturn (importPath depRes)
+      )
+      (libraryDependencyIds (graph b) pkg expectedNoPrelude)
+  (_, expectedInputs) <- checkedCrateInputs b expectedCrate "" (M.packageModules pkg) dependencies expectedNoPrelude
+  expectedLibKey <- fingerprint b (obj2 "kind" (J.str ("crate " ++ expectedCrate)) "inputs" expectedInputs)
+  O.require
+    ( scheduledSourcesMatch b pkg expectedInputs
+        && eqString libKey expectedLibKey
+        && J.equal (J.get "key" libStamp) (J.str expectedLibKey)
+        && J.equal (J.get "inputs" libStamp) expectedInputs
+        && J.equal (J.get "files" libStamp) (J.get "files" libRes)
+    )
+    ("checked library artifact does not match scheduled inputs: " ++ expectedCrate)
+  ioReturn expectedMetadata
+
+verifyBoundNativeReceipt ::
+  Builder ->
+  (String -> IO (J.Json, Maybe J.Json)) ->
+  M.Package ->
+  Bool ->
+  J.Json ->
+  Maybe J.Json ->
+  J.Json ->
+  Maybe J.Json ->
+  IO ()
+verifyBoundNativeReceipt b lookupReceipt pkg expectedNoPrelude libRes maybeLibRep nativeRes maybeNativeRep = do
+  metadata <- verifyCheckedLibraryReceipt b lookupReceipt pkg expectedNoPrelude maybeLibRep libRes
+  (expectedInputs, _, _, _) <- deriveNativeLibraryInputs b metadata
+  let expectedCrate = M.crateIdentity pkg "library"
+  expectedSym <- nativeSymbol b expectedCrate
+  expectedKey <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" expectedInputs)
+  let expectedArtifact = cacheDirectory b ++ ("/" ++ expectedKey)
+      expectedReceipt = expectedArtifact ++ "/artifact.json"
+  O.require
+    ( eqString (J.getText "kind" "" nativeRes) nativeLibraryKind
+        && eqString (J.getText "crate_id" "" nativeRes) expectedCrate
+        && eqString (J.getText "identity" "" nativeRes) expectedSym
+        && eqString (J.getText "key" "" nativeRes) expectedKey
+        && eqString (artifactPath nativeRes) expectedArtifact
+        && eqString (J.getText "receipt" "" nativeRes) expectedReceipt
+        && J.equal (J.get "inputs" nativeRes) expectedInputs
+        && verifyCachedProvenance maybeNativeRep nativeRes
+    )
+    ("native library receipt does not match scheduled job inputs or variant: " ++ expectedCrate)
+  valid <- cachedValidActionResult b nativeRes
+  O.require valid ("native library artifact failed validation: " ++ expectedCrate)
+  strictOk <- strictValidNativeArtifact b expectedKey expectedInputs expectedSym expectedArtifact
+  O.require strictOk ("native library artifact failed strict inventory validation: " ++ expectedCrate)
+  stamp <- cachedReadJson b expectedReceipt
+  O.require
+    (J.equal (J.get "files" nativeRes) (J.get "files" stamp))
+    ("native library receipt files differ from artifact stamp: " ++ expectedCrate)
+  contract <- cachedReadJson b (expectedArtifact ++ "/contract.json")
+  O.require
+    (eqString (J.getText "status" "" nativeRes) (J.getText "status" "" contract))
+    ("native library receipt status differs from contract: " ++ expectedCrate)
+
+validNativeActionResultUsing ::
+  (String -> IO (Either String J.Json)) ->
+  (String -> IO (Either String String)) ->
+  (String -> IO String) ->
+  (String -> String -> J.Json -> String -> String -> IO Bool) ->
+  (J.Json -> String -> IO Bool) ->
+  String ->
+  String ->
+  J.Json ->
+  IO Bool
+validNativeActionResultUsing readJsonEither digestFileEither fileDigestFn checkIdentity checkDirect artifact key result =
+  let inputs = J.get "inputs" result
+      owner = J.getText "crate_id" "" result
+      symbol = J.getText "identity" "" result
+      expectedStatus = J.getText "status" "" result
+      receiptPath = J.getText "receipt" "" result
+   in case inputs of
+        J.Object _ ->
+          if S.not
+            ( S.not (eqString owner "")
+                && eqString owner (J.getText "crate_id" "" inputs)
+                && validDigest (J.str symbol)
+                && eqString receiptPath (artifact ++ "/artifact.json")
+                && verifyCachedProvenance Nothing result
+            )
+            then ioReturn False
+            else do
+              idOk <- checkIdentity artifact key inputs owner symbol
+              if S.not idOk
+                then ioReturn False
+                else do
+                  directOk <- checkDirect inputs artifact
+                  if S.not directOk
+                    then ioReturn False
+                    else do
+                      checked <- cachedNativeObjectUsing readJsonEither digestFileEither fileDigestFn artifact key inputs symbol
+                      case checked of
+                        Left _ -> ioReturn False
+                        Right row ->
+                          ioReturn (eqString (J.getText "status" "" row) expectedStatus)
+        _ -> ioReturn False
+
 -- A worker receipt fixes the bytes that the invocation consumed. Comparing
 -- it with the current artifact stamp also rejects a replacement whose own
 -- checksums are internally consistent but differ from the completed action.
-validActionResultWith ::
+validActionResultUsing ::
   (String -> String -> IO Bool) ->
   (String -> IO (Maybe J.Json)) ->
   (String -> IO Bool) ->
+  (String -> String -> J.Json -> IO Bool) ->
   J.Json ->
   IO Bool
-validActionResultWith checkCache readJsonFile checkClosure result =
+validActionResultUsing checkCache readJsonFile checkClosure checkNative result =
   do
     let artifact = artifactPath result
     let key = J.getText "key" "" result
@@ -4752,16 +5287,62 @@ validActionResultWith checkCache readJsonFile checkClosure result =
                     if S.not imported
                       then ioReturn False
                       else
-                        if (J.has "metadata" result || J.has "binary" result)
-                          then checkClosure artifact
-                          else ioReturn True
+                        if eqString (J.getText "kind" "" result) nativeLibraryKind
+                          then checkNative artifact key result
+                          else
+                            if (J.has "metadata" result || J.has "binary" result)
+                              then checkClosure artifact
+                              else ioReturn True
+
+validActionResultWith ::
+  (String -> String -> IO Bool) ->
+  (String -> IO (Maybe J.Json)) ->
+  (String -> IO Bool) ->
+  J.Json ->
+  IO Bool
+validActionResultWith checkCache readJsonFile checkClosure =
+  validActionResultUsing
+    checkCache
+    readJsonFile
+    checkClosure
+    ( validNativeActionResultUsing
+        Native.readJson
+        Native.digestFile
+        fileDigest
+        (\_ _ _ _ symbol -> ioReturn (validDigest (J.str symbol)))
+        (\inputs _ -> ioReturn (S.not (hasDirectCodegen inputs) || directInputs inputs))
+    )
 
 validActionResult :: J.Json -> IO Bool
 validActionResult = validActionResultWith cacheValid readProofJson validCrateClosure
 
 cachedValidActionResult :: Builder -> J.Json -> IO Bool
 cachedValidActionResult b =
-  validActionResultWith (cachedCacheValid b) (cachedReadJsonMaybe b) (cachedValidCrateClosure b)
+  validActionResultUsing
+    (cachedCacheValid b)
+    (cachedReadJsonMaybe b)
+    (cachedValidCrateClosure b)
+    ( validNativeActionResultUsing
+        (cachedReadJsonEither b)
+        (cachedDigestFile b)
+        (cachedFileDigest b)
+        ( \art k inputs owner sym -> do
+            expectedKey <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs)
+            expectedSym <- nativeSymbol b owner
+            ioReturn
+              ( eqString k expectedKey
+                  && eqString art (cacheDirectory b ++ ("/" ++ expectedKey))
+                  && eqString sym expectedSym
+                  && J.equal (J.get "target" inputs) (J.get "native-crate-target" (tools b))
+              )
+        )
+        ( \inputs dir ->
+            let expectedDirect = directCrate b (J.getText "crate_id" "" inputs)
+             in if expectedDirect
+                  then if directInputsFor b inputs then validDirectStamp b inputs dir else ioReturn False
+                  else ioReturn (S.not (hasDirectCodegen inputs))
+        )
+    )
 
 validImportResultWith :: (String -> IO (Maybe J.Json)) -> J.Json -> IO Bool
 validImportResultWith readJsonFile result =
@@ -4837,13 +5418,14 @@ validateWorkerResultsUsing digest checkAction scheduled =
             O.require
               (J.equal diskReport embeddedReport)
               ("worker build-report changed during build/test: " ++ identity)
+            requireCrateProvenance job embeddedReport (J.get "result" saved)
             valid <- checkAction (J.get "result" saved)
             O.require valid ("worker artifact changed during build/test: " ++ identity)
       )
       (J.values (J.get "jobs" scheduled))
 
-verifyJobAnchorsWith :: Builder -> String -> [JobAnchor] -> [J.Json] -> IO ()
-verifyJobAnchorsWith b invDir anchors scheduledJobs =
+verifyJobAnchorsLoop :: Builder -> String -> Map String (J.Json, J.Json) -> [JobAnchor] -> [J.Json] -> IO ()
+verifyJobAnchorsLoop b invDir verified anchors scheduledJobs =
   case (anchors, scheduledJobs) of
     ([], []) -> ioReturn ()
     (JobAnchor jobId resDigest repDigest expectedResult : restA, row : restJ) ->
@@ -4867,13 +5449,33 @@ verifyJobAnchorsWith b invDir anchors scheduledJobs =
           (eqString actualRep repDigest)
           ("worker build-report changed during build/test: " ++ jobId)
         saved <- J.read resPath
+        diskRep <- J.read repPath
         O.require
-          (J.equal (J.get "result" saved) expectedResult)
+          (J.equal (J.get "result" saved) expectedResult && J.equal (J.get "report" saved) diskRep)
           ("worker artifact receipt changed during build/test: " ++ jobId)
+        requireCrateProvenance row diskRep expectedResult
         valid <- cachedValidActionResult b expectedResult
         O.require valid ("worker artifact changed during build/test: " ++ jobId)
-        verifyJobAnchorsWith b invDir restA restJ
+        if eqString (J.getText "kind" "" row) "native"
+          then do
+            let pkgName = J.getText "package" "" row
+                noPrelude = J.getBool "no-prelude" False row
+                libJobId = J.getText "library" "" row
+                pkg = M.packageAt (graph b) (M.packageId (graph b) pkgName)
+                lookupVerified depId =
+                  case Map.lookup compareString depId verified of
+                    Nothing -> O.fatal ("native anchor missing verified checked library predecessor: " ++ depId)
+                    Just (res, rep) -> ioReturn (res, Just rep)
+            (libRes, libRep) <- lookupVerified libJobId
+            verifyBoundNativeReceipt b lookupVerified pkg noPrelude libRes libRep expectedResult (Just diskRep)
+          else ioReturn ()
+        let nextVerified = Map.insert compareString jobId (expectedResult, diskRep) verified
+        seq nextVerified (verifyJobAnchorsLoop b invDir nextVerified restA restJ)
     _ -> O.fatal "scheduler job count changed during build/test"
+
+verifyJobAnchorsWith :: Builder -> String -> [JobAnchor] -> [J.Json] -> IO ()
+verifyJobAnchorsWith b invDir anchors scheduledJobs =
+  verifyJobAnchorsLoop b invDir Map.empty anchors scheduledJobs
 
 findAnchoredJob :: String -> [SchedulerAnchor] -> Maybe JobAnchor
 findAnchoredJob targetId anchors =
