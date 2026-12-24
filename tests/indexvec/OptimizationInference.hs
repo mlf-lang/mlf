@@ -14,6 +14,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.X.Check as XC
 import qualified Bootstrap.X.Type as XT
 import qualified MLF.Host.Base as H
 
@@ -560,6 +561,30 @@ xTypeAndDataChecks = do
   check "xtype/closed-mono-skips-bounds-and-freevars" (Right "*") (kindDiag (XT.kindOf ds bombBounds closedMono))
   check "xtype/closed-poly-skips-bounds-and-freevars" (Right "*") (kindDiag (XT.kindOf ds bombBounds closedPoly))
   check "xtype/closed-projection-nested-arrow-skips-bounds" (Right "*") (kindDiag (XT.kindOf ds bombBounds closedProj))
+  let unary = T.KArrow T.Star T.Star
+      arrowDs = Data.withKinds [("Lift", T.KArrow unary T.Star), ("Partial", T.KArrow T.Star unary)]
+      takes name x = T.XArrow (T.XCon name [x])
+      chain = takes "[]" int . takes "[]" bool . takes "Lift" (scalar "[]")
+      arrowResult = kindDiag . XT.kindOf arrowDs M.empty
+      closedResult ty = case XT.closedKindIn arrowDs M.empty ty of
+        T.Just k -> Just (kindShape k)
+        T.Nothing -> Nothing
+  check "xtype/adjacent-domains-change-kind-and-resume" (Right "*")
+    (kindDiag (XT.kindOf arrowDs bombBounds (chain (takes "Lift" (scalar "IO") (takes "[]" int bool)))))
+  check "xtype/adjacent-domains-resolve-each-binder" (Just "*")
+    (closedResult (T.XForall (T.XTyVar 1) T.XBot (takes "[]" int (takes "[]" (var 1) bool))))
+  check "xtype/adjacent-domains-reject-later-kind-mismatch" (Left "kind mismatch: expected * -> *, got *")
+    (arrowResult (chain (takes "Lift" int bool)))
+  check "xtype/adjacent-domains-reject-non-star-result" (Left "function types require kind * arguments")
+    (arrowResult (chain (takes "Partial" int bool)))
+  check "xtype/adjacent-domains-preserve-free-variable-priority" (Left "unbound type variable -3")
+    (arrowResult (chain (takes "Lift" int (T.XArrow (var 8) (var (-3))))))
+  check "xtype/adjacent-domains-check-argument-before-head" Nothing
+    (closedResult (chain (takes (error "forced head before argument") (var 8) int)))
+  check "xtype/adjacent-domains-stop-before-tail" Nothing
+    (closedResult (chain (takes "Lift" int (error "forced tail after invalid domain"))))
+  check "xtype/adjacent-domains-reject-non-star-tail" Nothing
+    (closedResult (chain (scalar "[]")))
   -- Open valid type with closed bound in bounds map exercises visitKind closed fast path.
   let openEnv = M.fromList XT.compareTyVar [(T.XTyVar 1, T.XArrow int bool), (T.XTyVar 2, scalar "[]")]
   check "xtype/open-valid-resolves-closed-bounds" (Right "*")
@@ -583,6 +608,44 @@ xTypeAndDataChecks = do
   check "xtype/substitute-skips-body-when-target-not-free"
     (typeShape (T.XForall (T.XTyVar 1) int (T.XArrow (var 1) bool))) (typeShape unusedBody)
 
+singleApplicationChecks :: IO ()
+singleApplicationChecks = do
+  let name = T.XName 23 "f"
+      a = T.XTyVar 5
+      x = T.XVar a
+      int = T.XCon "Int" []
+      list t = T.XCon "[]" [t]
+      scheme domain result = T.XForall a T.XBot (T.XArrow domain result)
+      scope ty = T.XEnv M.empty (M.singleton name ty)
+      call actual arg = T.XApp (T.XTypeApp (T.XVarTerm name)
+        (T.XThen (T.XInner (T.XBottom actual)) T.XElim)) arg
+      output value = case value of
+        T.Left reason -> Left (H.unpack reason)
+        T.Right ty -> Right (typeShape ty)
+      infer ty actual arg = output (XC.inferIn Data.emptyDataEnv (scope ty) (call actual arg))
+      one = T.XIntTerm 1
+      miss = T.XVarTerm (T.XName 71 "missing")
+      delayed = error "evaluated argument before checking type application"
+  check "xcheck/direct-arrow-nested-result" (Right (Con "[]" [Con "Int" []]))
+    (infer (scheme x (list x)) int one)
+  check "xcheck/direct-arrow-higher-order-domain" (Right (Con "Int" []))
+    (infer (scheme (T.XArrow x x) x) int (T.XAbs (T.XName 71 "id") int miss))
+  check "xcheck/direct-arrow-shadowing-in-body-only" (Right (Forall 5 (Con "Int" []) (Var 5)))
+    (infer (scheme x (T.XForall a x x)) int one)
+  check "xcheck/direct-arrow-wrong-operand" (Left "application type mismatch")
+    (infer (scheme (list x) x) int one)
+  check "xcheck/direct-arrow-checks-binder-before-actual" (Left "unbound type variable 19")
+    (infer (scheme x (T.XVar (T.XTyVar 19))) (T.XCon "IO" []) delayed)
+  check "xcheck/direct-arrow-checks-actual-before-operand"
+    (Left "invalid type constructor arity: IO expects 1, got 0")
+    (infer (scheme x (list x)) (T.XCon "IO" []) delayed)
+  check "xcheck/direct-arrow-validates-operand" (Left "unbound term variable missing")
+    (infer (scheme x (list x)) int miss)
+  let custom _ = T.Just (T.Left "external admission" :: T.Either H.String (), XC.InstantiatedType int)
+  check "xcheck/direct-arrow-respects-external-admission" (Left "external admission")
+    (output (XC.inferWithConstructors Data.emptyDataEnv (scope (scheme (list x) x))
+      custom (const T.Nothing) (call int delayed)))
+
 run :: IO ()
 run = do
   orderingChecks
@@ -596,3 +659,4 @@ run = do
   intMapDisjointChecks
   denseValidationTreeChecks
   xTypeAndDataChecks
+  singleApplicationChecks

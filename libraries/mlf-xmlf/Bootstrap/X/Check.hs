@@ -259,7 +259,8 @@ closedPrimitiveType =
    in \p -> V.at results (V.fromInt (P.primitiveCode p))
 
 inferIn :: DataEnv -> XEnv -> XTerm -> Either String XType
-inferIn ds env term = inferApplications ds env (scopeApplications ds env) term
+inferIn ds env term =
+  inferWithSpineMode True ds env (scopeApplications ds env) (scopeConstructors ds env) term
 
 checkedLookup :: forall k a b. (k -> k -> Int) -> (k -> a -> b) -> Map k a -> k -> Maybe b
 checkedLookup = M.lookupProjected
@@ -335,16 +336,32 @@ constructorApplication ds env name (d, ctor) =
       bare = instantiate []
    in \arguments -> case arguments of [] -> bare; _ -> instantiate arguments
 
+scopeConstructors ds env = case ds of
+  DataEnv _ cs _ ->
+    checkedLookup compareString (constructorApplication ds (typeEnv env)) cs
+
 inferApplications ds env applications =
-  let constructors = case ds of
-        DataEnv _ cs _ ->
-          checkedLookup compareString (constructorApplication ds (typeEnv env)) cs
-   in inferWithConstructors ds env applications constructors
+  inferWithConstructors ds env applications (scopeConstructors ds env)
+
+-- In the checker's own scope, XInner (XBottom actual) followed
+-- by XElim substitutes the checked type into an existing arrow. Use the
+-- usual capture-avoiding substitution on both sides. Compound domains
+-- and results then need no second pass through the argument.
+directApplicationRows ds env infer scheme rows = case (scheme, rows) of
+  (XForall a XBot (XArrow domain range), [(actual, False, value)]) -> do
+    wellFormedIn ds (typeEnv env) scheme
+    termType ds (typeEnv env) actual
+    input <- infer value
+    ensure (T.alphaEq (T.substitute a actual domain) input) "application type mismatch"
+    Right (Just (T.substitute a actual range))
+  _ -> checkApplicationRows ds env infer scheme rows
 
 -- Instantiate the bottom and result binders of a direct application
 -- together. Keep closed arguments in a substitution table while walking
 -- the shared suffix. Only domain leaves and the final result are read.
-checkedApplicationSpine ds env infer expression =
+checkedApplicationSpine ds env infer expression = applicationSpineUsing False ds env infer expression
+
+applicationSpineUsing ownScope ds env infer expression =
   let parts term pending = case term of
         XApp (XTypeApp fn proof) arg -> case argument proof of
           Just (ty, bound) -> parts fn ((ty, bound, arg) : pending)
@@ -359,7 +376,10 @@ checkedApplicationSpine ds env infer expression =
         XThen (XInner (XBottom ty@(XCon _ []))) (XThen XElim XElim) -> Just (ty, True)
         _ -> Nothing
    in case parts expression [] of
-        Just (scheme, pending) -> checkApplicationRows ds env infer scheme pending
+        Just (scheme, pending) ->
+          if ownScope
+            then directApplicationRows ds env infer scheme pending
+            else checkApplicationRows ds env infer scheme pending
         Nothing -> Right Nothing
 
 checkApplicationRows ds env infer scheme rows =
@@ -417,6 +437,20 @@ inferWithConstructors ::
   XTerm ->
   Either String XType
 inferWithConstructors ds env applications constructors term =
+  inferWithSpineMode False ds env applications constructors term
+
+-- Callers that supply their own variable admissions retain the original
+-- fallback to those admissions when the generic row check does not apply.
+inferWithSpineMode ::
+  forall a.
+  Bool ->
+  DataEnv ->
+  XEnv ->
+  (XName -> Maybe (Either String a, VariableInstantiation)) ->
+  (String -> Maybe ([XType] -> Either String XType)) ->
+  XTerm ->
+  Either String XType
+inferWithSpineMode ownScope ds env applications constructors term =
   case term of
     XVarTerm x ->
       case M.lookup X.compareName x (termEnv env) of
@@ -424,7 +458,7 @@ inferWithConstructors ds env applications constructors term =
         Just t -> Right t
     XAbs _ _ _ -> inferSpine ds env [] term
     XApp f a ->
-      let infer = inferWithConstructors ds env applications constructors
+      let infer = inferWithSpineMode ownScope ds env applications constructors
           ordinary = do
             ft <- infer f
             at <- infer a
@@ -434,7 +468,7 @@ inferWithConstructors ds env applications constructors term =
               _ -> Left "application of a non-function"
        in case f of
             XTypeApp _ _ -> do
-              checked <- checkedApplicationSpine ds env infer term
+              checked <- applicationSpineUsing ownScope ds env infer term
               case checked of { Just result -> Right result; Nothing -> ordinary }
             _ -> ordinary
     XInstantiationSpine name rows -> case M.lookup X.compareName name (termEnv env) of
@@ -443,7 +477,7 @@ inferWithConstructors ds env applications constructors term =
         ensure
           (L.all (\(_, _, operand) -> X.plainSpineOperand operand) rows)
           "instantiation spine operand contains a proof"
-        let infer = inferWithConstructors ds env applications constructors
+        let infer = inferWithSpineMode ownScope ds env applications constructors
         checked <-
           checkApplicationRows
             ds
@@ -471,7 +505,7 @@ inferWithConstructors ds env applications constructors term =
         Nothing -> Left ("unbound term variable " ++ X.nameHint name)
         Just (valid, choices) -> checkedVariableApplication ds (typeEnv env) valid choices p
       _ -> do
-        source <- inferWithConstructors ds env applications constructors t
+        source <- inferWithSpineMode ownScope ds env applications constructors t
         checkComputationScoped ds (typeEnv env) p source
     XLet _ _ _ -> inferSpine ds env [] term
     XLetRec _ _ -> inferSpine ds env [] term
@@ -507,7 +541,7 @@ inferWithConstructors ds env applications constructors term =
       instantiate arguments
     XCase scrutinee result alternatives ->
       do
-        st <- inferWithConstructors ds env applications constructors scrutinee
+        st <- inferWithSpineMode ownScope ds env applications constructors scrutinee
         termType ds (typeEnv env) result
         owner <- D.checkAlternatives ds (L.map shape alternatives)
         parameters <- caseParameters ds st owner

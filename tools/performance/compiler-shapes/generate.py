@@ -1654,6 +1654,18 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
                 + 'else ioBind (printInt (selectedScore i)) (\\_ -> printAll (addInt i 1));\n'
                 + 'main :: IO ();\nmain = ioBind (getArg 0) (\\text -> if eqString text "--all" '
                 + 'then printAll 0 else printInt (entry (readInt text)))\n}\n')
+    elif family == 'repeated_constraint_telescope':
+        parameters = ' '.join(f'a{i}' for i in range(n))
+        context = ', '.join(f'Score a{i}' for i in range(n))
+        fields = ' '.join(f'x{i}' for i in range(n))
+        arguments = ' '.join(f'(addInt x {i})' for i in range(n))
+        total = balanced([f'score x{i}' for i in range(n)], lambda a,b:f'addInt ({a}) ({b})')
+        declarations = (f'data Product {parameters} = Pack {parameters};\n'
+                        'class Score a where { score :: a -> Int };\n'
+                        'instance Score Int where { score v = addInt v 1 };\n'
+                        f'instance ({context}) => Score (Product {parameters}) where '
+                        f'{{ score (Pack {fields}) = {total} }};\n')
+        expression = f'score (Pack {arguments})'
     elif family == 'ground_evidence_telescope':
         parameters = [f'p{i}' for i in range(2*n)]
         binders = [f'a{i}' for i in range(n)]
@@ -1961,6 +1973,8 @@ def expected(family, n, x):
     if family == 'metadata_import_fanout':
         result = (n+1)*(x+1) + n*(n+1)//2 if n else x
         return (result + 2**63) % 2**64 - 2**63
+    if family == 'repeated_constraint_telescope':
+        return (n*x + n*(n+1)//2 + 2**63) % 2**64 - 2**63
     if family == 'ground_evidence_telescope':
         return (x + 1 + 2**63) % 2**64 - 2**63
     if family == 'demand_forwarding_chain':
