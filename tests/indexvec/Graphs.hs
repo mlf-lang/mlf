@@ -5453,6 +5453,36 @@ declarationMergeAndPrettyChecks = do
     check ("escapeFrom mid matches reference on " ++ show (take 16 raw))
       (escapeRef (drop mid raw)) (H.unpack (Pretty.escapeFrom text (fromIntegral mid)))
 
+listFlattenChecks :: IO ()
+listFlattenChecks = do
+  let rows = [[], [2], [], [3, 5], [], [7], []] :: [[Int]]
+      inputs = [0..24] :: [Int]
+      expand x = take (x `mod` 3) [x, 0 - x]
+      select x = if x `mod` 3 == 1 then T.Just (x + 7) else T.Nothing
+      pick = [x + 7 | x <- inputs, x `mod` 3 == 1]
+  check "flatten empty and nonempty rows in order" [2,3,5,7] (Std.concat rows)
+  check "concatenate variable-width results" (concatMap expand inputs) (Std.concatMap expand inputs)
+  check "select and map matching entries" pick (Std.mapMaybe select inputs)
+  check "collect bound pattern fields" pick (Std.catMaybes (map select inputs))
+  check "a result prefix skips the outer and inner tails" [7 :: Int]
+    (take 1 (Std.concat ([] : (7 : error "inner") : error "outer")))
+  check "an infinite first result skips the outer tail" [3,3,3 :: Int]
+    (take 3 (Std.concatMap repeat (3 : error "outer")))
+  check "a selected result skips subsequent choices" [8]
+    (take 1 (Std.mapMaybe select (0 : 1 : error "later choice")))
+  check "a retained payload stays lazy" False
+    (null (Std.catMaybes [T.Nothing, T.Just (error "payload" :: Int)]))
+  check "an empty input skips the function" ([] :: [Int])
+    (Std.concatMap (error "f") ([] :: [Int]) ++ Std.mapMaybe (error "f") ([] :: [Int]))
+  let expectFirst label xs = do
+        result <- try (evaluate (null (xs :: [Int]))) :: IO (Either ErrorCall Bool)
+        check label True (either (isInfixOf "first failure" . displayException) (const False) result)
+  expectFirst "concatMap inspects the input before the function"
+    (Std.concatMap (error "function" :: Int -> [Int]) (error "first failure"))
+  expectFirst "mapMaybe inspects a choice before the input tail"
+    (Std.mapMaybe (\_ -> error "first failure") ((1 :: Int) : error "tail"))
+
+
 identifierTailChecks = do
   forM_ [("", True), ("FooBar_0123456789'zA", True), ("a-b", False), ("a b", False),
          ("a\0b", False), ("a\127b", False), ("αβγ_9'", True), ("α·β", False)] $ \(raw, expected) ->
@@ -5461,6 +5491,7 @@ identifierTailChecks = do
   check "identifier rejects empty" False (Data.identifier (const True) (H.literal ""))
 
 main = do
+  listFlattenChecks
   extendedDeclarationRows
   OptimizationCrates.run
   IdentityBoundChecks.run

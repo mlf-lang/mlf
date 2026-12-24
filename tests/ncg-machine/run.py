@@ -68,7 +68,7 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
         if not is_windows:
             cmd = ["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" "$2"', "verify-stack-probe", *cmd]
         res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
-        if res.stdout != f"{n + 19}\n" or res.stderr:
+        if res.stdout != f"{n + 20}\n" or res.stderr:
             raise SystemExit(f"VerifyStackProbe {name}: stdout={res.stdout!r}, stderr={res.stderr!r}")
 
     link_and_run(probe_obj, "probe")
