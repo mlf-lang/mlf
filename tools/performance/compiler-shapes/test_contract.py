@@ -1771,6 +1771,23 @@ class ScheduleTests(unittest.TestCase):
         starts = [runner.lanes_for(index, 3)[0] for index in range(6)]
         self.assertEqual(starts.count('ghc'), starts.count('mlf'))
 
+    def test_guarded_modular_sums_wrap_both_arithmetic_arms(self):
+        family = 'guarded_modular_sums'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for n in (0, 1, 2, 8, 32, 128, 4097):
+            src = generate.program(family, n)
+            self.assertEqual(src.count('if ltInt '), n)
+            if n:
+                self.assertIn('r1 = if ltInt r0 4095 then addInt r0 1 else subInt r0 4095', src)
+            for x in (-8193, -4096, -1, 0, 1, 4094, 4095, 4096, 65536):
+                result = 0
+                for i in range(1, n+1):
+                    value = (x & 4095) + (i & 4095)
+                    if value >= 4096:
+                        value -= 4096
+                    result += value
+                self.assertEqual(generate.expected(family, n, x), result)
+
     def test_joined_integer_tests(self):
         family = 'joined_integer_tests'
         for n in [1, 2, 7, 16]:

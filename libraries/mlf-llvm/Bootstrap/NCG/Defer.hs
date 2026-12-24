@@ -34,6 +34,7 @@ module Bootstrap.NCG.Defer
     layoutBumpCallees,
     isLayoutBumpCallee,
     GuardEdge (..),
+    LayoutScan (..),
     LayoutBlock (..),
     orderHotCold,
   )
@@ -663,6 +664,12 @@ isLayoutBumpCallee name = S.member compareString name layoutBumpCallees
 -- match allowedColdKinds AND consume at least one surviving testedReg before
 -- any local redefinition.
 data GuardEdge = GuardEdge !Int !Int !Bool ![Int]
+
+-- The scan forces both counters on entry. Keep the failure edge and
+-- argument list lazy until the final summary, including on non-final bumps.
+-- Fields: calls, ctrlCount, allCold, allColdOrBump, hasHotExit, isTrap,
+--         bumpFail, coldKindMask, coldCallArgs, definedRegs.
+data LayoutScan = LayoutScan !Int !Int Bool Bool Bool Bool (Maybe Int) Int [Int] IntSet
 
 -- Per-block post-Alloc layout summary built by each ISA backend.
 -- Fields: label, isTrap, callCount, allCold, allColdOrBump, hasHotExit,
