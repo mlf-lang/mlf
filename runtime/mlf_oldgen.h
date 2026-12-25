@@ -342,6 +342,8 @@ _Static_assert(sizeof(OldAuxPrefix) == 16u && _Alignof(OldAuxPrefix) == 16u,
 typedef struct OldPoolCursor {
     char *bump_ptr;
     char *bump_end;
+    uint64_t cur_free_word;
+    char *word_base;
     char *span_start;
     uint16_t slot_size;
     uint8_t word_idx;
@@ -427,6 +429,9 @@ static uintptr_t old_min_addr = UINTPTR_MAX;
 static uintptr_t old_max_addr = 0u;
 static uintptr_t old_addr_span = 0u;
 static uint8_t *old_dir_l1[OLD_DIR_L1_SIZE];
+static size_t old_dir_l1_count;
+static uintptr_t old_dir_single_l1;
+static const uint8_t *old_dir_single_l2;
 
 static OldChunkHeader *old_chunks_head;
 static OldChunkHeader *old_free_chunk_hint;
@@ -636,6 +641,16 @@ static inline uintptr_t old_slot_base_in_span(const OldChunkHeader *ch,
  * ============================================================================ */
 
 static inline uint8_t old_dir_get_slot_raw(uintptr_t addr) {
+    /* Common case: every 2 MiB chunk and large mapping resides in a single
+     * 16 GiB L1 region. One shift+compare skips both the 48-bit guard and
+     * the L1 pointer-chase on every Major GC mark edge. Avoid MLF_LIKELY
+     * here (inlined into old_mark_obj_ptr; see HotColdSplitting note). */
+    if (old_dir_single_l2 != NULL) {
+        if ((addr >> (OLD_CHUNK_SHIFT + OLD_DIR_L2_BITS)) != old_dir_single_l1) {
+            return OLD_DIR_NONE;
+        }
+        return old_dir_single_l2[(size_t)((addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK)];
+    }
 #if UINTPTR_MAX > 0xFFFFFFFFu
     if ((addr >> 48) != 0u) return OLD_DIR_NONE;
 #endif
@@ -663,6 +678,13 @@ static void old_dir_set_slot(uintptr_t slot_addr, uint8_t val) {
         if (!l2) old_oom("out of memory");
         old_dir_l1[l1] = l2;
         old_stats.meta_bytes += OLD_DIR_L2_SIZE;
+        if (old_dir_l1_count == 0u) {
+            old_dir_single_l1 = (uintptr_t)l1;
+            old_dir_single_l2 = l2;
+        } else {
+            old_dir_single_l2 = NULL;
+        }
+        ++old_dir_l1_count;
     }
     size_t l2i = (size_t)((slot_addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK);
     l2[l2i] = val;
@@ -993,8 +1015,11 @@ static void old_flush_cursor(OldSizePool *pool) {
             }
         }
     } else if (cur->mode == 2u) {
-        /* Recycled bitmap span: free_bits[0..15] is the sole mutable truth.
-         * Restore alloc_bits = V & ~F (original live bits union popped bits). */
+        /* Recycled bitmap span: sync active cur_free_word back into free_bits[],
+         * then restore alloc_bits = V & ~F (original live bits union popped bits). */
+        if (cur->word_idx < OLD_SPAN_BITMAP_WORDS) {
+            cur->free_bits[cur->word_idx] = cur->cur_free_word;
+        }
         for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
             ch->alloc_bits[base_w + w] = vmask[w] & ~cur->free_bits[w];
         }
@@ -1138,12 +1163,16 @@ static int old_activate_recycled_span(OldSizePool *pool, OldSpanMeta *sp) {
         memset(cur, 0, sizeof(*cur));
         return 0;
     }
+    char *sstart = old_span_start(ch, sp->span_idx);
     sp->state = OLD_SPAN_ACTIVE;
     cur->span = sp;
     cur->chunk = ch;
     cur->bump_ptr = NULL;
     cur->bump_end = NULL;
-    cur->span_start = old_span_start(ch, sp->span_idx);
+    cur->cur_free_word = cur->free_bits[first_w];
+    cur->free_bits[first_w] = 0u;
+    cur->word_base = sstart + ((size_t)first_w << (6u + OLD_GRANULE_SHIFT));
+    cur->span_start = sstart;
     cur->slot_size = sp->slot_size;
     cur->word_idx = first_w;
     cur->mode = 2u;
@@ -1157,27 +1186,18 @@ static MLF_NOINLINE void *old_cursor_pop_recycled_next_word(OldPoolCursor *cur) 
         uint64_t fw = cur->free_bits[wi];
         if (fw != 0u) {
             unsigned bit = old_ctz64(fw);
-            cur->free_bits[wi] = fw & (fw - 1u);
+            cur->free_bits[wi] = 0u;
+            cur->cur_free_word = fw & (fw - 1u);
+            cur->word_base = cur->span_start + ((size_t)wi << (6u + OLD_GRANULE_SHIFT));
             cur->word_idx = (uint8_t)wi;
-            return cur->span_start + ((((size_t)wi << 6) + bit) << OLD_GRANULE_SHIFT);
+            return cur->word_base + ((size_t)bit << OLD_GRANULE_SHIFT);
         }
         ++wi;
     }
+    cur->cur_free_word = 0u;
+    cur->word_base = NULL;
     cur->word_idx = (uint8_t)OLD_SPAN_BITMAP_WORDS;
     return NULL;
-}
-
-static inline void *old_cursor_pop_recycled(OldPoolCursor *cur) {
-    uint32_t wi = (uint32_t)cur->word_idx;
-    if (MLF_LIKELY(wi < OLD_SPAN_BITMAP_WORDS)) {
-        uint64_t fw = cur->free_bits[wi];
-        if (MLF_LIKELY(fw != 0u)) {
-            unsigned bit = old_ctz64(fw);
-            cur->free_bits[wi] = fw & (fw - 1u);
-            return cur->span_start + ((((size_t)wi << 6) + bit) << OLD_GRANULE_SHIFT);
-        }
-    }
-    return old_cursor_pop_recycled_next_word(cur);
 }
 
 static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
@@ -1217,6 +1237,8 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
     pool->active.chunk = ch;
     pool->active.bump_ptr = sstart;
     pool->active.bump_end = sstart + (size_t)sp->capacity * (size_t)sp->slot_size;
+    pool->active.cur_free_word = 0u;
+    pool->active.word_base = NULL;
     pool->active.span_start = sstart;
     pool->active.word_idx = 0u;
     pool->active.slot_size = sp->slot_size;
@@ -1226,39 +1248,44 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
 
 static MLF_NOINLINE void *old_alloc_small_refill_uninit(OldSpanKind kind, uint8_t cls) {
     OldSizePool *pool = &old_pools[kind][cls];
-    if (!old_refill_pool(kind, cls)) old_oom("out of memory");
     OldPoolCursor *cur = &pool->active;
-    uint16_t slot_sz = old_class_sizes[cls];
-    void *p;
-    if (cur->mode == 1u) {
-        p = cur->bump_ptr;
-        cur->bump_ptr += slot_sz;
-    } else {
-        p = old_cursor_pop_recycled(cur);
-        if (!p) old_oom("recycled span exhausted");
+    if (cur->mode == 2u) {
+        void *p = old_cursor_pop_recycled_next_word(cur);
+        if (MLF_LIKELY(p != NULL)) return p;
     }
+    if (!old_refill_pool(kind, cls)) old_oom("out of memory");
+    uint16_t slot_sz = old_class_sizes[cls];
+    if (cur->mode == 1u) {
+        void *p = cur->bump_ptr;
+        cur->bump_ptr += slot_sz;
+        return p;
+    }
+    uint64_t fw = cur->cur_free_word;
+    if (MLF_LIKELY(fw != 0u)) {
+        unsigned bit = old_ctz64(fw);
+        cur->cur_free_word = fw & (fw - 1u);
+        return cur->word_base + ((size_t)bit << OLD_GRANULE_SHIFT);
+    }
+    void *p = old_cursor_pop_recycled_next_word(cur);
+    if (!p) old_oom("recycled span exhausted");
     return p;
 }
 
 static inline void *old_alloc_from_cursor_cls(OldSpanKind kind, uint8_t cls) {
     OldPoolCursor *cur = &old_pools[kind][cls].active;
-    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
-        void *p = cur->bump_ptr;
-        cur->bump_ptr += old_class_sizes[cls];
+    char *p = cur->bump_ptr;
+    /* Inequality avoids C11 §6.5.8 relational '<' UB when both pointers are NULL
+     * (modes 0 and 2); in mode 1 bump_ptr starts at span_start and advances by
+     * exact old_class_sizes[cls] steps until it lands directly on bump_end. */
+    if (p != cur->bump_end) {
+        cur->bump_ptr = p + old_class_sizes[cls];
         return p;
     }
-    if (cur->mode == 2u) {
-        uint32_t wi = (uint32_t)cur->word_idx;
-        if (MLF_LIKELY(wi < OLD_SPAN_BITMAP_WORDS)) {
-            uint64_t fw = cur->free_bits[wi];
-            if (MLF_LIKELY(fw != 0u)) {
-                unsigned bit = old_ctz64(fw);
-                cur->free_bits[wi] = fw & (fw - 1u);
-                return cur->span_start + ((((size_t)wi << 6) + bit) << OLD_GRANULE_SHIFT);
-            }
-        }
-        void *p = old_cursor_pop_recycled_next_word(cur);
-        if (MLF_LIKELY(p != NULL)) return p;
+    uint64_t fw = cur->cur_free_word;
+    if (MLF_LIKELY(fw != 0u)) {
+        unsigned bit = old_ctz64(fw);
+        cur->cur_free_word = fw & (fw - 1u);
+        return cur->word_base + ((size_t)bit << OLD_GRANULE_SHIFT);
     }
     return old_alloc_small_refill_uninit(kind, cls);
 }
@@ -1696,14 +1723,14 @@ static inline void old_mark_raw_leaf(const void *ptr) {
         size_t g = off >> OLD_GRANULE_SHIFT;
         uint64_t mask = UINT64_C(1) << (g & 63u);
         if (MLF_LIKELY((p & 15u) == 0u && (ch->alloc_bits[g >> 6] & mask))) {
-            ch->mark_bits[g >> 6] |= mask;
+            if (!(ch->mark_bits[g >> 6] & mask)) ch->mark_bits[g >> 6] |= mask;
         } else {
             const OldSpanMeta *sp = &ch->spans[off >> OLD_SPAN_SHIFT];
             if (sp->state != OLD_SPAN_FREE) {
                 uintptr_t base = old_slot_base_in_span(ch, sp, p);
                 size_t bg = (size_t)((base & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
                 uint64_t bmask = UINT64_C(1) << (bg & 63u);
-                if (ch->alloc_bits[bg >> 6] & bmask) {
+                if ((ch->alloc_bits[bg >> 6] & bmask) && !(ch->mark_bits[bg >> 6] & bmask)) {
                     ch->mark_bits[bg >> 6] |= bmask;
                 }
             }
@@ -2001,8 +2028,8 @@ static MLF_UNUSED_OK int old_is_live_obj_ptr(const void *raw_ptr) {
             }
             if (cur->span == sp && cur->mode == 2u) {
                 /* Active recycled span: valid start with alloc_bits set and free_bits clear. */
-                return (int)(((ch->alloc_bits[base_w + w] & bit) != 0u) &&
-                             ((cur->free_bits[w] & bit) == 0u));
+                uint64_t fw = (w == (size_t)cur->word_idx) ? cur->cur_free_word : cur->free_bits[w];
+                return (int)(((ch->alloc_bits[base_w + w] & bit) != 0u) && ((fw & bit) == 0u));
             }
         }
         return (int)((ch->alloc_bits[base_w + w] & bit) != 0u);
@@ -2150,10 +2177,11 @@ static MLF_NOINLINE void old_collect_internal(void) {
         }
     }
 
-    /* 7. Sweep 2 MiB Chunks (OPT-3: zero dead_bits, 16x popcnt64, Most-Full-First,
-     * inline mark_bits clear to avoid a second 16 KiB pass per chunk!). */
+    /* 7. Sweep 2 MiB Chunks (OPT-3: zero dead_bits, single-pass popcnt64, Most-Full-First,
+     * inline mark_bits clear, and exact free/partial reusable-capacity accounting). */
     size_t live_bytes = 0u;
     size_t freed_bytes = 0u;
+    size_t partial_free_bytes = 0u;
     size_t non_empty_chunks = 0u;
     for (OldChunkHeader *ch = old_chunks_head; ch; ch = ch->next) {
         int had_active = 0;
@@ -2168,6 +2196,7 @@ static MLF_NOINLINE void old_collect_internal(void) {
             had_active = 1;
 
             size_t live = 0u;
+            size_t alloc_cnt = 0u;
             uint64_t diff_or = 0u;
             for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
                 uint64_t mw = ch->mark_bits[base_w + w];
@@ -2178,13 +2207,11 @@ static MLF_NOINLINE void old_collect_internal(void) {
                     abort();
                 }
                 live += old_popcnt64(mw);
+                alloc_cnt += old_popcnt64(aw);
                 diff_or |= (aw ^ mw);
             }
-            size_t dead_slots = 0u;
-            if (diff_or != 0u) {
-                for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
-                    dead_slots += old_popcnt64(ch->alloc_bits[base_w + w] & ~ch->mark_bits[base_w + w]);
-                }
+            size_t dead_slots = (alloc_cnt >= live) ? (alloc_cnt - live) : 0u;
+            if (dead_slots > 0u) {
                 freed_bytes += dead_slots * (size_t)sp->slot_size;
             }
 
@@ -2239,6 +2266,7 @@ static MLF_NOINLINE void old_collect_internal(void) {
                     sp->state = OLD_SPAN_FULL;
                     old_pool_push_span(pool, sp, OLD_BUCKET_FULL);
                 } else {
+                    partial_free_bytes += ((size_t)sp->capacity - live) * (size_t)sp->slot_size;
                     sp->state = OLD_SPAN_PARTIAL;
                     uint8_t bkt = (live * 2u >= (size_t)sp->capacity)
                         ? OLD_BUCKET_PARTIAL_HIGH : OLD_BUCKET_PARTIAL_LOW;
@@ -2250,19 +2278,20 @@ static MLF_NOINLINE void old_collect_internal(void) {
         if (ch->free_span_count < OLD_USABLE_SPANS) ++non_empty_chunks;
     }
 
-    /* Adaptive empty-chunk cache: 8 chunks (16 MiB) when idle, scaling up to 64 chunks
-     * (128 MiB) during large live heaps so inter-GC allocation waves avoid mmap/munmap
-     * page-fault thrashing while still returning excess chunks when live heap drops! */
+    /* Adaptive empty-chunk cache: 8 chunks (16 MiB) baseline, scaling up to
+     * 24 chunks (48 MiB) on large heaps so inter-GC waves avoid page-fault
+     * thrash while returning excess empty chunks promptly to the OS. */
     size_t max_cached = OLD_MAX_CACHED_EMPTY_CHUNKS;
-    if (non_empty_chunks / 3u > max_cached) {
-        max_cached = non_empty_chunks / 3u;
-        if (max_cached > 64u) max_cached = 64u;
+    if (non_empty_chunks / 6u > max_cached) {
+        max_cached = non_empty_chunks / 6u;
+        if (max_cached > 24u) max_cached = 24u;
     }
     if (old_max_heap_bytes > 0u) {
         size_t cap_chunks = old_max_heap_bytes / (4u * OLD_CHUNK_SIZE);
         if (max_cached > cap_chunks) max_cached = cap_chunks;
     }
 
+    size_t retained_free_spans = 0u;
     OldChunkHeader *ch = old_chunks_head;
     while (ch) {
         OldChunkHeader *next_ch = ch->next;
@@ -2270,6 +2299,7 @@ static MLF_NOINLINE void old_collect_internal(void) {
             if (!ch->is_cached_empty && old_cached_empty_chunks < max_cached) {
                 ch->is_cached_empty = 1u;
                 ++old_cached_empty_chunks;
+                retained_free_spans += ch->free_span_count;
             } else if (!ch->is_cached_empty || old_cached_empty_chunks > max_cached) {
                 /* Unlink and munmap/VirtualFree back to OS! */
                 if (old_free_chunk_hint == ch) old_free_chunk_hint = NULL;
@@ -2283,45 +2313,51 @@ static MLF_NOINLINE void old_collect_internal(void) {
                 old_stats.meta_bytes -= OLD_CHUNK_HEADER_SIZE;
                 old_stats.unmapped_bytes += OLD_CHUNK_SIZE;
                 old_os_free_chunk(ch);
-            } else if (old_verify < 2) {
-                /* Cached empty chunk idle >= 2 cycles: advise usable payload ONCE per idle epoch. */
-                int all_idle = 1;
-                for (uint32_t s = OLD_HEADER_SPANS; s < OLD_SPANS_PER_CHUNK; ++s) {
-                    if (ch->spans[s].idle_cycles < 2u || ch->spans[s].idle_cycles >= 255u ||
-                        ch->spans[s].protected_none) {
-                        all_idle = 0;
-                        break;
-                    }
-                }
-                if (all_idle) {
-                    old_os_advise_unused(old_span_start(ch, OLD_HEADER_SPANS),
-                                         (size_t)OLD_USABLE_SPANS * OLD_SPAN_SIZE);
+            } else {
+                retained_free_spans += ch->free_span_count;
+                if (old_verify < 2) {
+                    /* Cached empty chunk idle >= 2 cycles: advise usable payload ONCE per idle epoch. */
+                    int all_idle = 1;
                     for (uint32_t s = OLD_HEADER_SPANS; s < OLD_SPANS_PER_CHUNK; ++s) {
-                        ch->spans[s].idle_cycles = 255u; /* advised once for this idle epoch */
+                        if (ch->spans[s].idle_cycles < 2u || ch->spans[s].idle_cycles >= 255u ||
+                            ch->spans[s].protected_none) {
+                            all_idle = 0;
+                            break;
+                        }
+                    }
+                    if (all_idle) {
+                        old_os_advise_unused(old_span_start(ch, OLD_HEADER_SPANS),
+                                             (size_t)OLD_USABLE_SPANS * OLD_SPAN_SIZE);
+                        for (uint32_t s = OLD_HEADER_SPANS; s < OLD_SPANS_PER_CHUNK; ++s) {
+                            ch->spans[s].idle_cycles = 255u; /* advised once for this idle epoch */
+                        }
                     }
                 }
             }
-        } else if (old_verify < 2 && ch->free_span_count >= 64u) {
-            /* OPT-3: Contiguous runs of >= 64 (1 MiB) spans idle for >= 2 cycles (advise once). */
-            uint32_t run_start = 0u, run_len = 0u;
-            for (uint32_t s = OLD_HEADER_SPANS; s <= OLD_SPANS_PER_CHUNK; ++s) {
-                int qualifies = (s < OLD_SPANS_PER_CHUNK) &&
-                                (ch->spans[s].state == OLD_SPAN_FREE) &&
-                                (ch->spans[s].idle_cycles >= 2u) &&
-                                (ch->spans[s].idle_cycles < 255u) &&
-                                (!ch->spans[s].protected_none);
-                if (qualifies) {
-                    if (run_len == 0u) run_start = s;
-                    ++run_len;
-                } else {
-                    if (run_len >= 64u) {
-                        old_os_advise_unused(old_span_start(ch, run_start),
-                                             (size_t)run_len * OLD_SPAN_SIZE);
-                        for (uint32_t r = run_start; r < run_start + run_len; ++r) {
-                            ch->spans[r].idle_cycles = 255u; /* advise once per idle epoch */
+        } else {
+            retained_free_spans += ch->free_span_count;
+            if (old_verify < 2 && ch->free_span_count >= 64u) {
+                /* OPT-3: Contiguous runs of >= 64 (1 MiB) spans idle for >= 2 cycles (advise once). */
+                uint32_t run_start = 0u, run_len = 0u;
+                for (uint32_t s = OLD_HEADER_SPANS; s <= OLD_SPANS_PER_CHUNK; ++s) {
+                    int qualifies = (s < OLD_SPANS_PER_CHUNK) &&
+                                    (ch->spans[s].state == OLD_SPAN_FREE) &&
+                                    (ch->spans[s].idle_cycles >= 2u) &&
+                                    (ch->spans[s].idle_cycles < 255u) &&
+                                    (!ch->spans[s].protected_none);
+                    if (qualifies) {
+                        if (run_len == 0u) run_start = s;
+                        ++run_len;
+                    } else {
+                        if (run_len >= 64u) {
+                            old_os_advise_unused(old_span_start(ch, run_start),
+                                                 (size_t)run_len * OLD_SPAN_SIZE);
+                            for (uint32_t r = run_start; r < run_start + run_len; ++r) {
+                                ch->spans[r].idle_cycles = 255u; /* advise once per idle epoch */
+                            }
                         }
+                        run_len = 0u;
                     }
-                    run_len = 0u;
                 }
             }
         }
@@ -2383,7 +2419,13 @@ static MLF_NOINLINE void old_collect_internal(void) {
 
     old_bytes_since_gc = 0u;
     size_t div = old_free_space_divisor ? old_free_space_divisor : 1u;
-    old_next_gc_bytes = old_growth_after_sweep(live_bytes, old_stats.mapped_bytes, div);
+    /* Account only actual reusable payload capacity (free 16 KiB spans plus
+     * class-fragmentation-discounted partial span slack), excluding 64 KiB
+     * chunk headers and unmapped chunks so mapped slack cannot overshoot RSS. */
+    size_t reusable_bytes = retained_free_spans * (size_t)OLD_SPAN_SIZE + (partial_free_bytes * 3u) / 4u;
+    size_t effective_mapped = (reusable_bytes > SIZE_MAX - live_bytes)
+        ? SIZE_MAX : (live_bytes + reusable_bytes);
+    old_next_gc_bytes = old_growth_after_sweep(live_bytes, effective_mapped, div);
     old_update_external_watermark(div);
 
     if (old_print_stats) {

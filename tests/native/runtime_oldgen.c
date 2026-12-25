@@ -1258,6 +1258,10 @@ static MLF_NOINLINE void test_pr_r1_bitmap_cursor(void) {
     assert(pool16->active.mode == 2u);
     assert(pool16->active.word_idx == 1u);
     assert(pool16->active.free_bits[0] == 0u);
+    assert(pool16->active.free_bits[1] == 0u);
+    assert((pool16->active.cur_free_word & (UINT64_C(1) << 2)) != 0u); /* unpopped slot 66 */
+    assert(old_is_live_obj_ptr(sstart16 + 64u * 16u) == 1);
+    assert(old_is_live_obj_ptr(sstart16 + 66u * 16u) == 0);
 
     /* Flush mid-span and check alloc_bits against independent expected bitmap! */
     old_flush_cursor(pool16);

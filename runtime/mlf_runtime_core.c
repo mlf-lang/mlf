@@ -508,13 +508,17 @@ typedef struct StaticRootRange {
 } StaticRootRange;
 
 /* A queued slot belongs to a stable root, a pinned object, or the
- * destination of a promotion. Keep the exact owner for weak pruning
- * if an indirection ultimately resolves to a temporarily pinned target. */
+ * destination of a promotion. Bit 0 of slot_tagged records whether the
+ * slot resides inside an Old-Gen owner (1) vs a root/kept-nursery slot (0).
+ * Every MlfValue** slot is 8B-aligned, and old_owner_is_marked() resolves
+ * any interior slot address to its enclosing Old-Gen span slot in O(1) or
+ * large object via binary search, shrinking WorkItem from 24 B to 16 B. */
 typedef struct WorkItem {
-    void *owner;
-    MlfValue **slot;
+    uintptr_t slot_tagged;
     MlfValue *target;
 } WorkItem;
+
+_Static_assert(sizeof(WorkItem) == 16u, "compact 16B evacuation worklist item");
 
 typedef struct WorkVec {
     WorkItem *data;
@@ -694,6 +698,7 @@ static inline int is_pinned_nursery_ptr(const void *p) {
 
 static inline int is_movable_or_pinned_nursery_ptr(const void *p) {
     if (!is_nursery_ptr(p)) return 0;
+    if (MLF_LIKELY(nursery_tenured_blocks == 0u)) return 1;
     return nursery_block_state[nursery_block_index(p)] != BLOCK_TENURED;
 }
 
@@ -775,6 +780,23 @@ static void nursery_try_protect_free_pages(void) {
 static inline void nursery_note_stack_inline(void) { ++nursery_stats.stack_inline_hits; }
 static inline void nursery_note_stack_overflow(void) { ++nursery_stats.stack_overflows; }
 
+static MLF_NOINLINE void remset_push_grow(RemSlotVec *vec, void *owner, MlfValue **slot) {
+    size_t ncap = vec->cap ? vec->cap * 2 : 1024;
+    RemSlot *ndata = (RemSlot *)raw_realloc(vec->data, ncap * sizeof(RemSlot));
+    if (!ndata) fail("out of memory");
+    vec->data = ndata;
+    vec->cap = ncap;
+    vec->data[vec->count++] = (RemSlot){owner, slot};
+}
+
+static inline void remset_push_unique(RemSlotVec *vec, void *owner, MlfValue **slot) {
+    if (MLF_UNLIKELY(vec->count == vec->cap)) {
+        remset_push_grow(vec, owner, slot);
+        return;
+    }
+    vec->data[vec->count++] = (RemSlot){owner, slot};
+}
+
 static void remset_push_vec(RemSlotVec *vec, void *owner, MlfValue **slot) {
     size_t scan = vec->count < 8 ? vec->count : 8;
     for (size_t i = 0; i < scan; ++i) {
@@ -782,14 +804,7 @@ static void remset_push_vec(RemSlotVec *vec, void *owner, MlfValue **slot) {
         /* Consecutive array writes often share an owner but not a slot. */
         if (prev->slot == slot && prev->owner == owner) return;
     }
-    if (vec->count == vec->cap) {
-        size_t ncap = vec->cap ? vec->cap * 2 : 1024;
-        RemSlot *ndata = (RemSlot *)raw_realloc(vec->data, ncap * sizeof(RemSlot));
-        if (!ndata) fail("out of memory");
-        vec->data = ndata;
-        vec->cap = ncap;
-    }
-    vec->data[vec->count++] = (RemSlot){owner, slot};
+    remset_push_unique(vec, owner, slot);
 }
 
 static void remset_env_push_vec(RemEnvVec *vec, void *owner, MlfEnv **slot) {
@@ -1456,8 +1471,12 @@ static inline void trace_value_slot(void *owner, MlfValue **slot) {
             return;
         }
     }
+    if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)slot & 7u) != 0u)) {
+        nursery_verify_align_fail("trace_value_slot", sizeof(MlfValue *), slot);
+    }
     if (MLF_UNLIKELY(evac_worklist.count == evac_worklist.cap)) grow_evac_worklist();
-    evac_worklist.data[evac_worklist.count++] = (WorkItem){owner, slot, v};
+    evac_worklist.data[evac_worklist.count++] =
+        (WorkItem){(uintptr_t)slot | (uintptr_t)(owner != NULL), v};
 }
 
 static void trace_value_common(void *owner, MlfObj *v);
@@ -1526,22 +1545,6 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
 
     if (tag == CONSTRUCTOR_PACKED) {
         uint8_t arity = mlf_packed_ctor_arity_from_w0(w0);
-        if (arity >= 4u && arity <= 7u) {
-            uint8_t cls = (uint8_t)(arity >> 1);
-            size_t sz = 8u + (size_t)arity * sizeof(MlfValue *);
-            MlfValue *const *src = ctor_fields_const(raw);
-            MlfObj *dst = (MlfObj *)nursery_promote_small_cls(cls, sz);
-            nursery_write_u64(dst, w0);
-            MlfValue **fields = ctor_fields_ptr(dst);
-            for (size_t i = 0; i < (size_t)arity; ++i) fields[i] = src[i];
-            if ((arity & 1u) == 0u) nursery_write_u64((char *)dst + sz, 0u);
-            MlfValue *canon = mlf_tag_whnf(dst);
-            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
-            nursery_write_ptr((char *)raw + 8, canon);
-            for (size_t i = 0; i < (size_t)arity; ++i)
-                trace_value_slot(dst, &fields[i]);
-            return canon;
-        }
         size_t sz = 8u + (size_t)arity * sizeof(MlfValue *);
         MlfObj *dst = (MlfObj *)nursery_promote_obj(sz);
         memcpy(dst, raw, sz);
@@ -1565,25 +1568,6 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
         trace_value_common(dst, dst);
-        return canon;
-    }
-
-    if ((tag == CLOSURE || tag == THUNK) && aux >= 1u && aux <= 4u) {
-        uint8_t cls = (aux <= 2u) ? 1u : 2u;
-        size_t sz = 16u + (size_t)aux * sizeof(MlfValue *);
-        MlfCode code = raw->as.closure.code;
-        MlfValue *const *src = compact_slots_const(raw);
-        MlfObj *dst = (MlfObj *)nursery_promote_small_cls(cls, sz);
-        nursery_write_u64(dst, w0);
-        dst->as.closure.code = code;
-        MlfValue **slots = compact_slots_ptr(dst);
-        for (size_t i = 0; i < (size_t)aux; ++i) slots[i] = src[i];
-        if ((aux & 1u) != 0u) nursery_write_u64((char *)dst + sz, 0u);
-        MlfValue *canon = (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
-        nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
-        nursery_write_ptr((char *)raw + 8, canon);
-        for (size_t i = 0; i < (size_t)aux; ++i)
-            trace_value_slot(dst, &slots[i]);
         return canon;
     }
 
@@ -1636,8 +1620,23 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
  * INDIRECT. Publish forwarding before enqueueing any children. */
 static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t w0) {
     Tag tag = (Tag)(uint8_t)w0;
-    if (tag == CONSTRUCTOR_PACKED) {
+    if (MLF_LIKELY(tag == CONSTRUCTOR_PACKED)) {
         uint8_t arity = mlf_packed_ctor_arity_from_w0(w0);
+        if (arity == 2u) {
+            MlfValue *const *src = ctor_fields_const(raw);
+            MlfObj *dst = (MlfObj *)nursery_promote_obj32(24u);
+            nursery_write_u64(dst, w0);
+            MlfValue **f = ctor_fields_ptr(dst);
+            f[0] = src[0];
+            f[1] = src[1];
+            nursery_write_u64((char *)dst + 24u, 0u);
+            MlfValue *canon = mlf_tag_whnf(dst);
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, canon);
+            trace_value_slot(dst, &f[0]);
+            trace_value_slot(dst, &f[1]);
+            return canon;
+        }
         if (arity == 1u) {
             MlfValue *f0 = ctor_fields_ptr(raw)[0];
             MlfObj *dst = (MlfObj *)nursery_promote_obj16();
@@ -1649,20 +1648,56 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
             trace_value_slot(dst, &ctor_fields_ptr(dst)[0]);
             return canon;
         }
-        if (arity <= 3u && arity >= 2u) {
-            MlfObj *dst = (MlfObj *)nursery_promote_obj32(8u + (size_t)arity * sizeof(MlfValue *));
+        if (arity == 3u) {
+            MlfObj *dst = (MlfObj *)nursery_promote_obj32(32u);
             *dst = *raw;
-            if (arity == 2u) nursery_write_u64((char *)dst + 24u, 0u);
             MlfValue *canon = mlf_tag_whnf(dst);
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
             MlfValue **f = ctor_fields_ptr(dst);
             trace_value_slot(dst, &f[0]);
             trace_value_slot(dst, &f[1]);
-            if (arity == 3u) trace_value_slot(dst, &f[2]);
+            trace_value_slot(dst, &f[2]);
+            return canon;
+        }
+        if (MLF_LIKELY(arity >= 4u && arity <= 7u)) {
+            uint8_t cls = (uint8_t)(arity >> 1);
+            size_t sz = 8u + (size_t)arity * sizeof(MlfValue *);
+            MlfValue *const *src = ctor_fields_const(raw);
+            MlfObj *dst = (MlfObj *)nursery_promote_small_cls(cls, sz);
+            nursery_write_u64(dst, w0);
+            MlfValue **fields = ctor_fields_ptr(dst);
+            for (size_t i = 0; i < (size_t)arity; ++i) fields[i] = src[i];
+            if ((arity & 1u) == 0u) nursery_write_u64((char *)dst + sz, 0u);
+            MlfValue *canon = mlf_tag_whnf(dst);
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, canon);
+            for (size_t i = 0; i < (size_t)arity; ++i)
+                trace_value_slot(dst, &fields[i]);
             return canon;
         }
         return evacuate_nursery_slow(p, raw, w0);
+    }
+    if (tag == CLOSURE || tag == THUNK) {
+        uint16_t aux = (uint16_t)(w0 >> 16);
+        if (aux >= 1u && aux <= 4u) {
+            uint8_t cls = (aux <= 2u) ? 1u : 2u;
+            size_t sz = 16u + (size_t)aux * sizeof(MlfValue *);
+            MlfCode code = raw->as.closure.code;
+            MlfValue *const *src = compact_slots_const(raw);
+            MlfObj *dst = (MlfObj *)nursery_promote_small_cls(cls, sz);
+            nursery_write_u64(dst, w0);
+            dst->as.closure.code = code;
+            MlfValue **slots = compact_slots_ptr(dst);
+            for (size_t i = 0; i < (size_t)aux; ++i) slots[i] = src[i];
+            if ((aux & 1u) != 0u) nursery_write_u64((char *)dst + sz, 0u);
+            MlfValue *canon = (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, canon);
+            for (size_t i = 0; i < (size_t)aux; ++i)
+                trace_value_slot(dst, &slots[i]);
+            return canon;
+        }
     }
     if (tag == APPLICATION) {
         MlfObj *dst = (MlfObj *)nursery_promote_obj32(offsetof(MlfObj, as) + 2u * sizeof(void *));
@@ -1954,11 +1989,20 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uin
 #if defined(__GNUC__) || defined(__clang__)
     __asm__ volatile("" : : "r"(&regs) : "memory");
 #endif
+    const uintptr_t n_base = mlf_nursery_base;
+    const uintptr_t n_span = mlf_nursery_span;
+    const unsigned b_shift = nursery_block_shift;
+    const size_t b_mask = nursery_block_size - 1u;
     size_t rwords = sizeof(regs) / (sizeof(uintptr_t));
     for (size_t i = 0; i < rwords; ++i) {
         uintptr_t w = 0;
         memcpy(&w, (const char *)&regs + i * sizeof(uintptr_t), sizeof w);
-        nursery_pin_word(w);
+        uintptr_t off = w - n_base;
+        if (MLF_UNLIKELY(off <= n_span)) {
+            size_t idx = off >> b_shift;
+            if (off < n_span) nursery_pin_candidate(idx, w);
+            if (idx && !(off & b_mask)) nursery_pin_candidate(idx - 1u, w - 1u);
+        }
     }
     uintptr_t sp = (uintptr_t)&regs;
     uintptr_t sb = (uintptr_t)nursery_stack_bottom;
@@ -1969,7 +2013,12 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uin
     for (const uintptr_t *p = (const uintptr_t *)lo; p < (const uintptr_t *)hi; ++p) {
         uintptr_t w = 0;
         memcpy(&w, p, sizeof w);
-        nursery_pin_word(w);
+        uintptr_t off = w - n_base;
+        if (MLF_UNLIKELY(off <= n_span)) {
+            size_t idx = off >> b_shift;
+            if (off < n_span) nursery_pin_candidate(idx, w);
+            if (idx && !(off & b_mask)) nursery_pin_candidate(idx - 1u, w - 1u);
+        }
     }
     if (caller_rbp) nursery_pin_word(caller_rbp ^ caller_rbp_mask);
 }
@@ -2159,8 +2208,7 @@ static inline void nursery_close_active_block(void) {
 
 typedef struct IndDeferred {
     MlfObj *ind_raw;
-    void *owner;
-    MlfValue **slot;
+    uintptr_t slot_tagged;
     MlfValue *target;
 } IndDeferred;
 
@@ -2169,7 +2217,7 @@ typedef struct IndDeferred {
  * children can push to and reallocate evac_worklist. Defer single-hop
  * INDIRECT -> movable nursery WHNF targets to prefetch their target headers
  * before chasing them, re-reading both source and target headers on consume. */
-static MLF_NOINLINE void drain_evac_worklist(void) {
+static MLF_NOINLINE MLF_HOT void drain_evac_worklist(void) {
     enum { BATCH_SIZE = 32 };
     while (evac_worklist.count) {
         WorkItem batch[BATCH_SIZE];
@@ -2186,6 +2234,8 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
         size_t ind_n = 0u;
         for (size_t i = 0; i < n; ++i) {
             WorkItem e = batch[i];
+            MlfValue **slot = (MlfValue **)(e.slot_tagged & ~(uintptr_t)1u);
+            int has_owner = (int)(e.slot_tagged & 1u);
             MlfObj *raw = mlf_untag(e.target);
             uint64_t w0 = nursery_read_u64(raw);
             if (MLF_UNLIKELY((int64_t)w0 < 0)) {
@@ -2193,9 +2243,9 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
                     nursery_corrupt_value_fail(w0, e.target, raw);
                 }
                 MlfValue *canon = (MlfValue *)nursery_read_ptr((const char *)raw + 8);
-                *e.slot = canon;
-                if (e.owner && is_pinned_nursery_ptr(canon))
-                    remset_push_vec(&remset_next, e.owner, e.slot);
+                *slot = canon;
+                if (MLF_UNLIKELY(has_owner && is_pinned_nursery_ptr(canon)))
+                    remset_push_vec(&remset_next, (void *)slot, slot);
                 continue;
             }
             if ((Tag)(uint8_t)w0 == INDIRECT) {
@@ -2204,7 +2254,7 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
                     if (!is_nursery_ptr(cur)) {
                         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
                         nursery_write_ptr((char *)raw + 8, cur);
-                        *e.slot = cur;
+                        *slot = cur;
                         continue;
                     }
                     if (((uintptr_t)cur & 15u) == 8u) {
@@ -2216,23 +2266,25 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
                             MlfObj *craw = mlf_untag(cur);
                             if (MLF_UNLIKELY(craw == raw)) nursery_corrupt_value_fail(w0, cur, craw);
                             MLF_PREFETCH_R(craw);
-                            ind_buf[ind_n++] = (IndDeferred){raw, e.owner, e.slot, cur};
+                            ind_buf[ind_n++] = (IndDeferred){raw, e.slot_tagged, cur};
                             continue;
                         }
                     }
                 }
                 MlfValue *nv = evacuate_nursery_slow(e.target, raw, w0);
-                *e.slot = nv;
-                if (e.owner && is_pinned_nursery_ptr(nv))
-                    remset_push_vec(&remset_next, e.owner, e.slot);
+                *slot = nv;
+                if (MLF_UNLIKELY(has_owner && is_pinned_nursery_ptr(nv)))
+                    remset_push_vec(&remset_next, (void *)slot, slot);
             } else {
                 /* Only forwarding and INDIRECT folding may resolve to a
                  * pinned nursery target. Every direct promotion is old. */
-                *e.slot = promote_direct_value(e.target, raw, w0);
+                *slot = promote_direct_value(e.target, raw, w0);
             }
         }
         for (size_t k = 0; k < ind_n; ++k) {
             IndDeferred d = ind_buf[k];
+            MlfValue **slot = (MlfValue **)(d.slot_tagged & ~(uintptr_t)1u);
+            int has_owner = (int)(d.slot_tagged & 1u);
             uint64_t iw0 = nursery_read_u64(d.ind_raw);
             MlfValue *canon;
             if (MLF_UNLIKELY((int64_t)iw0 < 0)) {
@@ -2257,9 +2309,9 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
                 nursery_write_u64(d.ind_raw, (uint64_t)FWD_TAG << 32);
                 nursery_write_ptr((char *)d.ind_raw + 8, canon);
             }
-            *d.slot = canon;
-            if (d.owner && is_pinned_nursery_ptr(canon))
-                remset_push_vec(&remset_next, d.owner, d.slot);
+            *slot = canon;
+            if (MLF_UNLIKELY(has_owner && is_pinned_nursery_ptr(canon)))
+                remset_push_vec(&remset_next, (void *)slot, slot);
         }
     }
 }
@@ -2302,7 +2354,7 @@ static int trace_fresh_old_slots(void *owner, MlfValue **slots, size_t count) {
                 }
             }
             if (MLF_UNLIKELY(evac_worklist.count == evac_worklist.cap)) grow_evac_worklist();
-            evac_worklist.data[evac_worklist.count++] = (WorkItem){NULL, &slots[j], v};
+            evac_worklist.data[evac_worklist.count++] = (WorkItem){(uintptr_t)&slots[j], v};
             had_movable = 1;
         }
         if (had_movable) drain_evac_worklist();
@@ -2424,6 +2476,9 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
 
     /* 4. Old -> Nursery remembered slots (retain ONLY transient BLOCK_PINNED targets) */
     for (size_t i = 0; i < remset.count; ++i) {
+        if (MLF_LIKELY(i + 16u < remset.count)) {
+            MLF_PREFETCH_R(remset.data[i + 16u].slot);
+        }
         RemSlot e = remset.data[i];
         trace_value_slot(e.owner, e.slot);
         /* Bound the initial backlog from large mutable arrays. */
@@ -3377,7 +3432,10 @@ static void release_stack(Stack *stack) {
     while (*cursor && *cursor != stack) cursor = &(*cursor)->next;
     if (*cursor) *cursor = stack->next;
     if (stack->items != stack->inline_items) raw_free(stack->items);
-    *stack = (Stack){0};
+    stack->next = NULL;
+    stack->items = NULL;
+    stack->count = 0;
+    stack->capacity = 0;
 }
 
 static inline size_t value_alloc_size(Tag tag) {
@@ -3456,6 +3514,24 @@ _Static_assert(PRIMITIVE == 10 && sizeof(Primitive) == 4 &&
                offsetof(MlfObj, as.primitive.identity) == 8 &&
                offsetof(MlfObj, as.primitive.arguments) == 16, "primitive constant ABI");
 MLF_ALIGNAS(16) MlfEnv mlf_static_empty_env = { ((size_t)ENV_STANDALONE_TAG << 32) };
+
+static inline MlfEnv *env_new_uninit(size_t count) {
+    if (!count) return &mlf_static_empty_env;
+    if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
+    if (count > UINT32_MAX || count > (SIZE_MAX - sizeof(MlfEnv)) / sizeof(MlfValue *))
+        fail("environment too large");
+    size_t sz = sizeof(MlfEnv) + count * sizeof(MlfValue *);
+    MlfEnv *env = NULL;
+    if (nursery_enabled && sz <= nursery_max_obj) {
+        env = (MlfEnv *)nursery_alloc_uninit(sz);
+    }
+    if (!env) {
+        env = (MlfEnv *)allocate_env(sz);
+        if (nursery_enabled) nursery_register_fresh_old(env, FRESH_OLD_ENV, count);
+    }
+    env->count = env_make_count(ENV_STANDALONE_TAG, count);
+    return env;
+}
 
 MlfEnv *mlf_env_new(uint64_t count) {
     if (!count) return &mlf_static_empty_env;
@@ -3564,6 +3640,19 @@ static inline MlfObj *try_compact_code_value(Tag tag, MlfCode code, uint64_t cou
 }
 
 MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
+    if (count == 0u) {
+        if (MLF_LIKELY(code != NULL && nursery_verify == 0)) {
+            MlfObj *p = (MlfObj *)nursery_try_bump_inline(32u);
+            if (MLF_LIKELY(p != NULL)) {
+                nursery_write_u64((char *)p + 24u, 0u);
+                nursery_write_u64(p, (uint64_t)(uint32_t)THUNK);
+                p->as.closure.code = code;
+                p->as.closure.env = NULL;
+                return (MlfValue *)p;
+            }
+        }
+        return mlf_thunk_new_slow(code, 0u);
+    }
     MlfObj *p = try_compact_code_value(THUNK, code, count);
     if (p) return (MlfValue *)p;
     return mlf_thunk_new_slow(code, count);
@@ -3576,6 +3665,19 @@ static MLF_NOINLINE MlfValue *mlf_closure_new_slow(MlfCode code, uint64_t count)
 }
 
 MlfValue *mlf_closure_new(MlfCode code, uint64_t count) {
+    if (count == 0u) {
+        if (MLF_LIKELY(code != NULL && nursery_verify == 0)) {
+            MlfObj *p = (MlfObj *)nursery_try_bump_inline(32u);
+            if (MLF_LIKELY(p != NULL)) {
+                nursery_write_u64((char *)p + 24u, 0u);
+                nursery_write_u64(p, (uint64_t)(uint32_t)CLOSURE);
+                p->as.closure.code = code;
+                p->as.closure.env = NULL;
+                return (MlfValue *)((char *)p + 8u);
+            }
+        }
+        return mlf_closure_new_slow(code, 0u);
+    }
     MlfObj *p = try_compact_code_value(CLOSURE, code, count);
     if (p) return (MlfValue *)((char *)p + 8u);
     return mlf_closure_new_slow(code, count);
@@ -3941,22 +4043,26 @@ static MLF_NOINLINE MlfValue *mlf_constructor_new_slow(int64_t identity, uint64_
 
 MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
 #ifndef MLF_ALLOCATION_AUDIT
+    /* Cover arities 3..31 (aligned 32..256 B <= 512 B min nursery admission)
+     * using two overlapping fixed-size clears so [8..aligned) is zeroed
+     * without a loop or slow-path fallback on large compiler records. */
     if (MLF_LIKELY((uint64_t)identity < MLF_MAX_CTOR_IDENTITY &&
-                   count >= 3u && count <= 7u && nursery_verify == 0)) {
+                   count >= 3u && count <= 31u && nursery_verify == 0)) {
         size_t aligned = (8u + (size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
         MlfObj *result = (MlfObj *)nursery_try_bump_inline(aligned);
         if (MLF_LIKELY(result != NULL)) {
             char *c = (char *)result;
-            nursery_write_u64(c + 8u, 0u);
-            nursery_write_u64(c + 16u, 0u);
-            nursery_write_u64(c + 24u, 0u);
-            if (aligned >= 48u) {
-                nursery_write_u64(c + 32u, 0u);
-                nursery_write_u64(c + 40u, 0u);
-            }
-            if (aligned >= 64u) {
-                nursery_write_u64(c + 48u, 0u);
-                nursery_write_u64(c + 56u, 0u);
+            if (aligned == 32u) {
+                memset(c + 8u, 0, 24u);
+            } else if (aligned <= 64u) {
+                memset(c + 8u, 0, 32u);
+                memset(c + aligned - 32u, 0, 32u);
+            } else if (aligned <= 128u) {
+                memset(c + 8u, 0, 64u);
+                memset(c + aligned - 64u, 0, 64u);
+            } else {
+                memset(c + 8u, 0, 128u);
+                memset(c + aligned - 128u, 0, 128u);
             }
             nursery_write_u64(c, mlf_pack_ctor_header(CONSTRUCTOR_PACKED, (uint8_t)count, (uint64_t)identity));
             return (MlfValue *)(c + 8u);
@@ -4090,8 +4196,8 @@ MlfValue *mlf_peek(MlfValue *entry) {
 static MlfEnv *append(MlfEnv *env, MlfValue *entry) {
     size_t n = env_count(env);
     if (n == SIZE_MAX) fail("too many arguments");
-    MlfEnv *result = mlf_env_new(n + 1);
-    memcpy(result->slots, env->slots, n * sizeof(MlfValue *));
+    MlfEnv *result = env_new_uninit(n + 1);
+    if (n) memcpy(result->slots, env->slots, n * sizeof(MlfValue *));
     result->slots[n] = entry;
     return result;
 }
@@ -4099,7 +4205,7 @@ static MlfEnv *append(MlfEnv *env, MlfValue *entry) {
 static MlfEnv *append_many(MlfEnv *env, MlfValue *const *args, size_t count) {
     size_t n = env_count(env);
     if (count > SIZE_MAX - n) fail("too many arguments");
-    MlfEnv *result = mlf_env_new(n + count);
+    MlfEnv *result = env_new_uninit(n + count);
     if (n) memcpy(result->slots, env->slots, n * sizeof(MlfValue *));
     memcpy(result->slots + n, args, count * sizeof(MlfValue *));
     return result;
@@ -5498,15 +5604,27 @@ static inline MlfValue *apply(MlfValue *function, MlfValue *a0) {
     return apply_forced(current, a0);
 }
 
+static MLF_NOINLINE void memoize_wb_slow(MlfObj *old, MlfValue *entry) {
+    if (MLF_LIKELY(nursery_tenured_blocks == 0u) ||
+        nursery_block_state[nursery_block_index(entry)] != BLOCK_TENURED) {
+        remset_push_unique(&remset, old, &old->as.indirect);
+        if (remset.count > nursery_stats.remset_peak) nursery_stats.remset_peak = remset.count;
+    }
+}
+
 /* Follow tail applications/indirections iteratively and update every thunk
  * on the spine. BUSY catches recursive demand, including x = x cycles.
  * ABI v10: atomically zeroes aux (width = 0) when writing INDIRECT so GC
- * stops scanning obsolete compact capture slots immediately (zero space leak). */
+ * stops scanning obsolete compact capture slots immediately (zero space leak).
+ * Memoization is write-once per thunk/app cell, so skip the 8-entry dedup
+ * scan when recording an Old->Nursery edge. */
 static void memoize(MlfObj *old, MlfValue *entry) {
     nursery_write_u64(old, (uint64_t)INDIRECT);
     old->as.indirect = entry;
     old->as.closure.env = NULL;
-    mlf_wb_slot(old, &old->as.indirect, entry);
+    if (MLF_UNLIKELY(is_nursery_ptr(entry) && !in_nursery(old))) {
+        memoize_wb_slow(old, entry);
+    }
 }
 
 /* A BUSY cell cannot be entered again. On non-compact cells (aux == 0), clear
@@ -5658,6 +5776,8 @@ MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
         MlfObj *fn = mlf_untag(function);
         if (MLF_LIKELY(fn->tag == CLOSURE))
             return force_call_result(fn->as.closure.code(closure_env_arg(fn), a0));
+        if (fn->tag == CLOSURE_MULTI)
+            return force_call_result(fn->as.closure_multi.code(fn->as.closure_multi.env, a0));
     }
     return apply_single_slow(function, a0);
 }
@@ -5706,14 +5826,19 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
     return apply_pair_deferred(function, a0, a1);
 }
 
-MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
-    MlfValue *current = force_fast(function);
+static MLF_NOINLINE MlfValue *apply_triple_slow(MlfObj *fn, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
+    MlfValue *args[3] = {a0, a1, a2};
+    if (fn->tag == PRIMITIVE) return apply_primitive_many(fn, args, 3);
+    return apply_constructor_many(fn, args, 3);
+}
+
+static inline MlfValue *apply_triple_ready(MlfValue *current, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
-        if (fn->tag == CLOSURE_MULTI) {
+        if (MLF_LIKELY(fn->tag == CLOSURE_MULTI)) {
             const MlfMultiDesc *desc = fn->as.closure_multi.desc;
-            if (desc->arity == 3)
-                return force_fast(desc->enter.enter3(fn->as.closure_multi.env, a0, a1, a2));
+            if (MLF_LIKELY(desc->arity == 3))
+                return force_call_result(desc->enter.enter3(fn->as.closure_multi.env, a0, a1, a2));
             if (desc->arity == 2) {
                 current = desc->enter.enter2(fn->as.closure_multi.env, a0, a1);
                 return mlf_apply1(current, a2);
@@ -5721,27 +5846,38 @@ MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
             current = fn->as.closure_multi.code(fn->as.closure_multi.env, a0);
             return mlf_apply2(current, a1, a2);
         }
-        if (fn->tag == PRIMITIVE) {
-            MlfValue *args[3] = { a0, a1, a2 };
-            return apply_primitive_many(fn, args, 3);
-        }
-        if (fn->tag == CONSTRUCTOR) {
-            MlfValue *args[3] = { a0, a1, a2 };
-            return apply_constructor_many(fn, args, 3);
-        }
+        if (fn->tag == CLOSURE)
+            return mlf_apply2(fn->as.closure.code(closure_env_arg(fn), a0), a1, a2);
+        if (fn->tag == PRIMITIVE || fn->tag == CONSTRUCTOR)
+            return apply_triple_slow(fn, a0, a1, a2);
     }
     current = apply_forced(current, a0);
     return mlf_apply2(current, a1, a2);
 }
 
-MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
-    MlfValue *current = force_fast(function);
+static MLF_NOINLINE MlfValue *apply_triple_deferred(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
+    return apply_triple_ready(force_fast(function), a0, a1, a2);
+}
+
+MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
+    if (MLF_LIKELY(((uintptr_t)function & 15u) == 8u))
+        return apply_triple_ready(function, a0, a1, a2);
+    return apply_triple_deferred(function, a0, a1, a2);
+}
+
+static MLF_NOINLINE MlfValue *apply_quad_slow(MlfObj *fn, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
+    MlfValue *args[4] = {a0, a1, a2, a3};
+    if (fn->tag == PRIMITIVE) return apply_primitive_many(fn, args, 4);
+    return apply_constructor_many(fn, args, 4);
+}
+
+static inline MlfValue *apply_quad_ready(MlfValue *current, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
-        if (fn->tag == CLOSURE_MULTI) {
+        if (MLF_LIKELY(fn->tag == CLOSURE_MULTI)) {
             const MlfMultiDesc *desc = fn->as.closure_multi.desc;
-            if (desc->arity == 4)
-                return force_fast(desc->enter.enter4(fn->as.closure_multi.env, a0, a1, a2, a3));
+            if (MLF_LIKELY(desc->arity == 4))
+                return force_call_result(desc->enter.enter4(fn->as.closure_multi.env, a0, a1, a2, a3));
             if (desc->arity == 3) {
                 current = desc->enter.enter3(fn->as.closure_multi.env, a0, a1, a2);
                 return mlf_apply1(current, a3);
@@ -5751,17 +5887,23 @@ MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
                 return mlf_apply2(current, a2, a3);
             }
         }
-        if (fn->tag == PRIMITIVE) {
-            MlfValue *args[4] = { a0, a1, a2, a3 };
-            return apply_primitive_many(fn, args, 4);
-        }
-        if (fn->tag == CONSTRUCTOR) {
-            MlfValue *args[4] = { a0, a1, a2, a3 };
-            return apply_constructor_many(fn, args, 4);
-        }
+        if (fn->tag == CLOSURE)
+            return mlf_apply3(fn->as.closure.code(closure_env_arg(fn), a0), a1, a2, a3);
+        if (fn->tag == PRIMITIVE || fn->tag == CONSTRUCTOR)
+            return apply_quad_slow(fn, a0, a1, a2, a3);
     }
     current = apply_forced(current, a0);
     return mlf_apply3(current, a1, a2, a3);
+}
+
+static MLF_NOINLINE MlfValue *apply_quad_deferred(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
+    return apply_quad_ready(force_fast(function), a0, a1, a2, a3);
+}
+
+MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
+    if (MLF_LIKELY(((uintptr_t)function & 15u) == 8u))
+        return apply_quad_ready(function, a0, a1, a2, a3);
+    return apply_quad_deferred(function, a0, a1, a2, a3);
 }
 
 /* Saturated primitive calls from native workers. Arguments remain lazy for
@@ -6117,8 +6259,8 @@ static MlfValue *snapshot_lookup(MlfEnv *cells, MlfValue *index) {
 MlfValue *mlf_st_freeze_array(MlfValue *array) {
     MlfObj *arr = expect(array, ST_ARRAY);
     size_t count = arr->as.int_array.length;
-    MlfEnv *cells = mlf_env_new(count);
-    memcpy(cells->slots, arr->as.int_array.cells, count * sizeof(MlfValue *));
+    MlfEnv *cells = env_new_uninit(count);
+    if (count) memcpy(cells->slots, arr->as.int_array.cells, count * sizeof(MlfValue *));
     return mlf_closure(snapshot_lookup, cells);
 }
 
@@ -6133,7 +6275,11 @@ static inline MlfObj *expect_st_closure(MlfValue *entry) {
 }
 
 static MLF_NOINLINE MlfValue *execute_st_bind_loop(MlfObj *fn) {
-    Stack continuations = {0};
+    Stack continuations;
+    continuations.next = NULL;
+    continuations.items = NULL;
+    continuations.count = 0;
+    continuations.capacity = 0;
     for (;;) {
         if (fn->as.closure.code == st_bind_code) {
             MlfValue *const *s = compact_slots_const(fn);
@@ -6142,7 +6288,9 @@ static MLF_NOINLINE MlfValue *execute_st_bind_loop(MlfObj *fn) {
             fn = expect_st_closure(first);
             continue;
         }
-        MlfValue *result = fn->as.closure.code(closure_env_arg(fn), NULL);
+        MlfValue *result = (fn->as.closure.code == st_return_code)
+            ? compact_slots_const(fn)[0]
+            : fn->as.closure.code(closure_env_arg(fn), NULL);
         if (!continuations.count) { release_stack(&continuations); return result; }
         MlfValue *next = continuations.items[--continuations.count];
         continuations.items[continuations.count] = NULL;
