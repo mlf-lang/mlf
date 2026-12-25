@@ -1663,6 +1663,33 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(generate.expected(family, width, value),
                                  captured + captured + (1 + captured) + (2 + captured))
 
+    def test_escaped_string_runs_keep_numeric_boundaries(self):
+        family = 'escaped_string_runs'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for count in (0, 1, 3, 32):
+            source = generate.program(family, count)
+            self.assertEqual(source.count(r'\&'), count * 3)
+            expected = 'plainA7λB?"\\\n' * count + '!'
+            for selector in [-1, *range(2 * len(expected))]:
+                point = expected[-1 if selector < 0 else selector % len(expected)]
+                self.assertEqual(generate.expected(family, count, selector), len(expected) * 257 + ord(point))
+
+    def test_pattern_argument_endings(self):
+        family = 'pattern_argument_endings'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for count in (0, 1, 8, 64):
+            source = generate.program(family, count)
+            self.assertEqual(source.count('(Box x) = '), count + 1)
+            self.assertEqual(source.count('Box y -> (\\z -> '), count)
+            self.assertIn(f'entry x = step{count} (Box x)', source)
+            for value in (-11, 0, 7, 2**63 - 1):
+                total = value
+                for step in reversed(range(1, count + 1)):
+                    total += step
+                    if total >= 2**63:
+                        total -= 2**64
+                self.assertEqual(generate.expected(family, count, value), total)
+
     def test_captured_thunk_fanout_selects_fields_at_runtime(self):
         family = 'captured_thunk_fanout'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])
