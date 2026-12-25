@@ -54,7 +54,7 @@ if(llc || singleBackend){
  if(!machine.triple||!machine.cpu)throw Error('Missing machine target');
 }
 const quote = s => "'"+s.replaceAll("'", "'\\''")+"'";
-const passes='globaldce,function(early-cse,instcombine,simplifycfg,tailcallelim),globaldce';
+const passes='globaldce,function(early-cse,instcombine<no-verify-fixpoint>,simplifycfg,tailcallelim),globaldce';
 const machineArgs=machine ? ['-O1','-enable-misched=false','-filetype=obj','-relocation-model=pic','-mtriple='+machine.triple,'-mcpu='+machine.cpu,...(machine.tune?['-mtune='+machine.tune]:[]),...(machine.features.length?['-mattr='+machine.features.join(',')]:[])] : [];
 const machineCommand=llc ? `exec ${quote(llc)} ${machineArgs.map(quote).join(' ')} "$bitcode" -o "$output"` : `exec ${quote(clang)} "\${forwarded[@]}" -O1 -Xclang -disable-llvm-passes -mllvm -enable-misched=false`;
 const singleArgs=singleBackend ? [machine.triple,machine.cpu,machine.tune,machine.features.join(','),machine.abi] : [];

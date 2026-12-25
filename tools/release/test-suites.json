@@ -671,7 +671,8 @@
       "release/ci/hosted-guest",
       "release/ci/resource-and-output-bounds",
       "release/ci/async-platforms",
-      "release/ci/native-and-publishing"
+      "release/ci/native-and-publishing",
+      "release/ci/bench-llvm-passes"
     ]
   },
   "release-pinned-seed": {
