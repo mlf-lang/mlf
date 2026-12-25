@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OptimizationMetadata (run) where
 
-import Control.Exception (bracket, catch)
+import Control.Exception (ErrorCall (..), bracket, catch, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.List (intercalate)
 import System.Directory (canonicalizePath, createDirectory, doesFileExist, getTemporaryDirectory,
@@ -96,6 +96,7 @@ run = bracket temporary cleanup $ \path -> do
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   objectCacheChecks (path ++ ".objects")
+  track4b1Checks
   where
     temporary = do
       directory <- getTemporaryDirectory
@@ -870,3 +871,101 @@ objectCacheChecks path = bracket (createDirectory path) (const (removeDirectoryR
   need "B3b-1 object cache strict bit flip changes input key" (in1 /= in0)
   llvm <- Codegen.emitChecked cache False term >>= ok
   need "native entries displaced the LLVM cache" (Codegen.inputReused llvm)
+
+track4b1Checks :: IO ()
+track4b1Checks = do
+  let ok (T.Right x) = pure x
+      ok (T.Left message) = fail (H.unpack message)
+      sharedLeaf = Wire.VNode 10 [Wire.VText "shared-symbol", Wire.VInt 7]
+      mkRoot i = Wire.VNode 20 [sharedLeaf, Wire.VText (H.literal ("root-" ++ show i)), Wire.VInt (fromIntegral i)]
+  -- 1) planLayoutRootBounded + encodeTablesOwned byte-identical to encodeChecked across rootCount=0,1,4,5,16,40.
+  forM_ [0, 1, 4, 5, 16, 40 :: Int] $ \count -> do
+    let roots = map mkRoot [1 .. count]
+    expected <- Wire.encodeChecked Wire.defaultLimits 6 roots >>= ok
+    (Wire.PlannedTables geometry tables, used) <- ok (Wire.planLayoutRootBounded Wire.defaultLimits 1000000 roots)
+    actual <- Wire.encodeTablesOwned 6 geometry tables >>= ok
+    same <- P.byteArrayEqual expected actual
+    need ("planLayoutRootBounded + encodeTablesOwned mismatch at rootCount=" ++ show count) same
+    whenCount count used roots
+  -- 2) Incremental emptyParameterInventory + insertParameterInventory matches parameterInventory.
+  let intTy = T.XCon "Int" []
+      boolTy = T.XCon "Bool" []
+      var = T.XTyVar 9
+      polyTy = T.XForall var T.XBot (T.XArrow (T.XVar var) (T.XVar var))
+      entries = [(T.XName i (H.literal ("p4b-" ++ show i)), if even i then intTy else polyTy) | i <- [0 .. 11]]
+      bulkInv = Open.parameterInventory [(hint, t) | (T.XName _ hint, t) <- entries]
+      incInv =
+        foldl
+          (\acc (T.XName _ hint, t) -> Open.insertParameterInventory hint t acc)
+          Open.emptyParameterInventory
+          (entries ++ [(T.XName 99 "p4b-0", boolTy)])
+      term = T.XLet (T.XName 77 "v") (T.XIntTerm 1) (T.XConstructor "()" [])
+  baseEnv <- ok (Open.environment [])
+  let stamp inv ps = case Open.check (Open.withParameterInventory inv baseEnv) ps term of
+        T.Left msg -> Left (H.unpack msg)
+        T.Right f -> Right (H.unpack (Open.fingerprint f))
+  forM_ [[], entries, reverse entries, (T.XName 0 "p4b-0", boolTy) : drop 1 entries] $ \ps ->
+    need "incremental ParameterInventory diverged from bulk parameterInventory"
+      (stamp incInv ps == stamp bulkInv ps)
+  -- 3) SyntaxMemo interleaved repeated parameter types round-trip cleanly in Open.makePackage / readPackage.
+  let repeatedParams =
+        [ (T.XName (fromIntegral (100 + i)) (H.literal ("ref-" ++ show i)), if i `mod` 3 == 0 then intTy else if i `mod` 3 == 1 then boolTy else polyTy)
+        | i <- [0 .. 29 :: Int]
+        ]
+      refTerm = T.XLet (T.XName 500 "res") (T.XIntTerm 9) (T.XConstructor "()" [])
+  fragA <- ok (Open.check baseEnv repeatedParams refTerm)
+  fragB <- ok (Open.check baseEnv (reverse repeatedParams) (T.XLet (T.XName 501 "res2") (T.XIntTerm 10) (T.XConstructor "()" [])))
+  pkg <- Open.makePackage "compiler-4b1" "meta-4b1" [("a", fragA), ("b", fragB)] >>= ok
+  let refsMap = M.fromList P.compareString (("res", intTy) : ("res2", intTy) : [(hint, Separate.normalType ty) | (T.XName _ hint, ty) <- repeatedParams])
+  dig <- P.byteArrayDigest (Open.packageBytes pkg)
+  restored <- Open.readPackage (Open.packageBytes pkg) dig "compiler-4b1" "meta-4b1" refsMap M.empty >>= ok
+  need "SyntaxMemo multi-slot Open.makePackage/readPackage fingerprint mismatch"
+    (map (Open.fingerprint . snd) (Open.packageFragments restored) == map Open.fingerprint [fragA, fragB])
+  -- 4) P1-2 differential tests on warmed SyntaxMemo: budget-first check and strict error-order parity.
+  (_, _, warmSyntaxMemo) <- Open.hashSyntaxMemo Open.emptySyntaxMemo 100000 sharedLeaf >>= ok
+  let nestSyntax 0 leaf = leaf
+      nestSyntax d leaf = Wire.VNode 1 [nestSyntax (d - 1) leaf]
+      sameSyntaxErr label rem val = do
+        rMemo <- Open.hashSyntaxMemo warmSyntaxMemo rem val
+        rDir <- Open.hashSyntaxBudget rem val
+        case (rMemo, rDir) of
+          (T.Left a, T.Left b) -> need label (P.eqString a b)
+          _ -> fail (label ++ ": expected matching Left errors")
+      text250 = Wire.VText (H.literal (replicate 250 'a'))
+  sameSyntaxErr "SyntaxMemo remaining=0 must not force value" 0 (error "undef")
+  sameSyntaxErr "SyntaxMemo remaining=-1 must not force value" (-1) (error "undef")
+  sameSyntaxErr "SyntaxMemo remaining>maxInt32 must not force value" 2147483648 (error "undef")
+  sameSyntaxErr "SyntaxMemo invalid tag before late error" 100000 (Wire.VNode (-1) [error "late"])
+  sameSyntaxErr "SyntaxMemo tight remaining text work before late error" 300 (Wire.VNode 1 [text250, text250, error "late"])
+  sameSyntaxErr "SyntaxMemo deep depth=17 cutoff before undefined tail" 100000 (Wire.VNode 1 [nestSyntax 17 (Wire.VNode (-1) [error "late"]), error "tail"])
+  sameSyntaxErr "SyntaxMemo wide >128 cutoff before undefined tail" 100000 (Wire.VNode 1 (replicate 140 (Wire.VInt 1) ++ [Wire.VNode (-1) [error "late"], error "tail"]))
+  sameSyntaxErr "SyntaxMemo tight remaining=10 wide spine before elem0 error" 10 (Wire.VNode 1 (error "e0" : replicate 20 (Wire.VInt 1)))
+  sameSyntaxErr "SyntaxMemo lazy first VInt before invalid tag" 100000 (Wire.VNode 422 [Wire.VInt (error "early"), Wire.VNode (-1) []])
+  sameSyntaxErr "SyntaxMemo lazy first VBits before invalid tag" 100000 (Wire.VNode 422 [Wire.VBits (error "early"), Wire.VNode (-1) []])
+  sameSyntaxErr "SyntaxMemo lazy first VInt before tight work limit" 300 (Wire.VNode 422 [Wire.VInt (error "early"), text250, text250])
+  sameSyntaxErr "SyntaxMemo lazy first VBits before tight work limit" 300 (Wire.VNode 422 [Wire.VBits (error "early"), text250, text250])
+  let catchErr :: IO a -> IO (Either String ())
+      catchErr act = do
+        r <- try (act >>= evaluate)
+        pure $ case r of
+          Left (ErrorCall msg) -> Left msg
+          Right _ -> Right ()
+      sameSyntaxBoom label want val = do
+        ea <- catchErr (Open.hashSyntaxMemo warmSyntaxMemo 100000 val)
+        eb <- catchErr (Open.hashSyntaxBudget 100000 val)
+        need label (ea == Left want && eb == Left want)
+  sameSyntaxBoom "SyntaxMemo second VInt forces first VInt first" "first-int" (Wire.VNode 422 [Wire.VInt (error "first-int"), Wire.VInt (error "second-int")])
+  sameSyntaxBoom "SyntaxMemo second VBits forces first VBits first" "first-bits" (Wire.VNode 422 [Wire.VBits (error "first-bits"), Wire.VBits (error "second-bits")])
+  sameSyntaxBoom "SyntaxMemo cross VBits then VInt forces VInt first" "lazy-int" (Wire.VNode 422 [Wire.VBits (error "lazy-bits"), Wire.VInt (error "lazy-int")])
+  where
+    whenCount count used roots =
+      if count == 0
+        then need "empty planLayoutRootBounded used work should be 0" (used == 0)
+        else do
+          let okAtExact = case Wire.planLayoutRootBounded Wire.defaultLimits used roots of
+                T.Right (_, u2) -> u2 == used
+                T.Left _ -> False
+              errAtMinus1 = case (Wire.planLayoutRootBounded Wire.defaultLimits (used - 1) roots, Wire.planRootBounded Wire.defaultLimits (used - 1) roots) of
+                (T.Left a, T.Left b) -> P.eqString a b
+                _ -> False
+          need ("planLayoutRootBounded exact work boundary failed at count=" ++ show count) (okAtExact && errAtMinus1)

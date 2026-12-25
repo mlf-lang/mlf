@@ -28,6 +28,44 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+RAW_READS_VERSION = "MLF-RawReads-v1"
+RAW_READS_DIGEST_KEY = packed(["RawReadsDigest", ""])
+RAW_READS_FRAMING_LIMIT = Limits().bytes // 4
+
+
+def raw_refs_digest_node(raw_refs):
+    """Independent MLF-RawReads-v1 digest marker for >= 2 raw dependency reads."""
+    if len(raw_refs) <= 1:
+        return None
+    fields = [RAW_READS_VERSION, str(len(raw_refs))]
+    for key, digest in raw_refs:
+        fields.append(key)
+        fields.append(digest)
+    if sum(len(str(len(field))) + 1 + len(field) for field in fields) > RAW_READS_FRAMING_LIMIT:
+        return None
+    return n(1, n(2, ("text", RAW_READS_DIGEST_KEY), ("text", sha(packed(fields).encode("utf-8")))))
+
+
+def compact_checked_body(term):
+    """Independent OpenFragment.compactCheckedBody check on wire XTerm nodes."""
+    stack = [term]
+    while stack:
+        node = stack.pop()
+        if not (isinstance(node, tuple) and node[0] == "node"):
+            continue
+        tag, fields = node[1], node[2]
+        if (tag == 94 and len(fields) == 2) or (tag in (97, 98) and len(fields) == 3):
+            return True
+        if (tag == 93 and len(fields) == 5) or (tag == 95 and len(fields) == 2):
+            return True
+        if tag == 71 and len(fields) == 3:
+            stack.append(fields[2])
+        elif tag == 75 and len(fields) == 3:
+            stack.append(fields[2])
+            stack.append(fields[1])
+    return False
+
+
 def binder_name(binder):
     return value_node(binder, 31, 2)[1]
 
@@ -130,17 +168,23 @@ def check_receipts(prefix, cache, nodes):
         values = document.values()
         require(len(values) == 1 and tree_document(values, 6) == payload, 'canonical raw payload')
         original_refs, original = value_node(values[0], 425, 2)
-        compressed = original[:2] == ('node', 442)
+        raw_tag = original[1] if original[0] == 'node' else None
+        require(raw_tag in (400, 442, 443, 444, 445), 'expected typed tag')
+        compressed = raw_tag == 442
+        compact_params = raw_tag in (444, 445)
+        compact_checked = raw_tag in (443, 444)
         logical = original
         if compressed:
             require(any(row.kind == 3 and row.data[0] == 88 and len(row.data[1]) == 3 for row in document.nodes),
                     'repeated application query has no spine')
             expanded, _ = expand_application_document(document, Limits().work, allow_ground=True, allow_spines=True)
             _, logical = value_node(expanded[0], 425, 2)
-        stage, raw_owner, raw_stamp, raw_ps, raw_body, raw_owned, raw_uses = value_node(logical, 442 if compressed else 400, 7)
+        stage, raw_owner, raw_stamp, raw_ps, raw_body, raw_owned, raw_uses = value_node(logical, raw_tag, 7)
         template = text(raw_owner) == 'template'
-        require(not (compressed and template), 'inference template storage version')
+        require(not ((compressed or compact_params or compact_checked) and template), 'inference template storage version')
         actual_raw_refs = n(1, *(n(2, ('text', k), ('text', h)) for k, h in raw_refs))
+        digest_raw_refs = raw_refs_digest_node(raw_refs)
+        used_raw_digest = False
         if template:
             raw_ps, raw_body, raw_owned, raw_uses = rebind_template(
                 original_refs, original, raw_refs, members, types)
@@ -149,16 +193,23 @@ def check_receipts(prefix, cache, nodes):
             checked_stamp_syntax(text(stamp))
         else:
             require(text(stage) == 'raw' and raw_owner == owner, 'raw stage/owner')
-            require(original_refs == actual_raw_refs, 'raw dependency references')
+            used_raw_digest = digest_raw_refs is not None and original_refs == digest_raw_refs
+            require(used_raw_digest or original_refs == actual_raw_refs, 'raw dependency references')
+            if compact_checked:
+                require(text(raw_stamp) == '', 'compact checked raw stamp')
+                require(compact_checked_body(raw_body), 'invalid compact checked query body')
+                checked_stamp_syntax(text(stamp))
         params = n(1, *(n(2, b, binder_name(b)) for b in list_values(ps)))
+        expected_raw_ps = ps if compact_params else params
         keys = [packed(["Binding", text(binder_name(b))]) for b in list_values(ps)]
         keys += [packed(["Datatype", text(t)]) for t in list_values(ds)]
-        refs = n(1, *(n(2, ("text", k), ("text", nodes[k]["sha"])) for k in keys))
+        final_ref_pairs = [(k, nodes[k]["sha"]) for k in keys]
+        refs = n(1, *(n(2, ("text", k), ("text", h)) for k, h in final_ref_pairs))
         require(receipt_node["reads"][3:] == [edge for edge in receipt_node["reads"][3:] if unpack(edge[0])[0] == "Evidence"] + [
             (k, nodes[k]["sha"]) for k in keys if unpack(k)[0] == "Binding"], "finish binding reads")
         raw_binders = n(1, *(value_node(v, 2, 2)[0] for v in list_values(raw_owned)))
-        same_body = syntax_equal((params, body, owned, uses), (raw_ps, raw_body, raw_binders, raw_uses))
-        if not template:
+        same_body = syntax_equal((expected_raw_ps, body, owned, uses), (raw_ps, raw_body, raw_binders, raw_uses))
+        if not template and not compact_checked:
             same_body = same_body and stamp == raw_stamp
         if same_body:
             final_types = raw_owned
@@ -169,6 +220,7 @@ def check_receipts(prefix, cache, nodes):
             # exact final types are independently available from the interface.
             final_types = n(1, *(n(2, b, types[text(binder_name(b))]) for b in list_values(owned)))
         same = same_body and refs == actual_raw_refs
+        retained_refs = raw_refs_digest_node(final_ref_pairs) if used_raw_digest else refs
         if template and same:
             # The real retained commitment is the authenticated canonical
             # template, not the concrete-owner package fragment. Reattachment
@@ -184,8 +236,12 @@ def check_receipts(prefix, cache, nodes):
             if g['id'] in stored_bodies:
                 require(syntax_equal(stored_bodies[g['id']], stored), 'retained application storage')
                 stored = stored_bodies[g['id']]
-            content = sha(tree_document([n(425, refs, n(442, ('text', 'raw'), owner, stamp,
+            content = sha(tree_document([n(425, retained_refs, n(442, ('text', 'raw'), owner, stamp,
                 params, stored, final_types, uses))], schema=6))
+        elif same:
+            retained_stamp = ('text', '') if compact_checked else stamp
+            content = sha(tree_document([n(425, retained_refs, n(raw_tag, ('text', 'raw'), owner, retained_stamp,
+                expected_raw_ps, body, final_types, uses))], schema=6))
         else:
             content = sha(tree_document([n(425, refs, n(400, ("text", "raw"), owner, stamp,
                 params, body, final_types, uses))], schema=6))
@@ -296,7 +352,8 @@ def forge_generation(cache, current, mode):
         raw_node = wire.nodes[packed(["InferScc", identity])]
         raw_record = read(directory / "results" / (raw_node["payload"] + ".mlfqr"), 6)
         _, fragment = value_node(raw_record, 425, 2)
-        owner = text(value_node(fragment, 442 if fragment[:2] == ('node', 442) else 400, 7)[1])
+        frag_tag = fragment[1] if fragment[0] == 'node' and fragment[1] in (400, 442, 443, 444, 445) else 400
+        owner = text(value_node(fragment, frag_tag, 7)[1])
         contracts = [(name, wire.nodes[packed(["Binding", name])]["sha"]) for name in members]
         stale = packed(["MLF-FINISH-RECEIPT-TEXT-1", owner, text(donor), str(len(contracts)),
                         *(field for pair in contracts for field in pair)])

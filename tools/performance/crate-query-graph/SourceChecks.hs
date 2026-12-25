@@ -186,18 +186,24 @@ changeLabel label version = "source change " ++ label ++ " " ++ show (version ::
 
 finishHashChecks group fragment = do
  let refs = [("a","version-a"),("b","version-b")]
-     content rs = G.hashValue (CG.rawValue rs group fragment) >>= expect "canonical fragment content"
- raw <- content refs
- let previous = G.QueryNode "raw" raw [] (T.Just raw)
+     content rs = G.hashValueUsing W.indexedTextLimits (CG.rawValue rs group fragment) >>= expect "canonical fragment content"
+     checkedContent rs = CG.checkedRawHash (T.Left "ordinary fragment") [] rs group fragment >>= expect "canonical checked raw content"
+ rawChecked <- checkedContent refs
+ rawAdapted <- content refs
+ let previous = G.QueryNode "raw" rawChecked [] (T.Just rawChecked)
      finalHash mode body node rs =
        CG.finishContentHash mode group body fragment node refs rs
  kept <- finalHash False SI.KeepRawBody previous refs >>= expect "retained raw content"
  checked <- finalHash True SI.KeepRawBody previous refs >>= expect "verified retained content"
  adapted <- finalHash False (SI.AdaptedBody fragment) previous refs >>= expect "identical adapted content"
- assert "equal final values keep one SHA through either recipe" (raw == kept && raw == checked && raw == adapted)
+ assert "retained raw keeps checked SHA and adapted body keeps canonical raw SHA"
+   (rawChecked == kept && rawChecked == checked && rawAdapted == adapted)
+ staleLegacy <- finalHash True SI.KeepRawBody (G.QueryNode "raw" rawAdapted [] (T.Just rawAdapted)) refs
+ assert "ICH rejects legacy raw hash for current checked query payload" (case staleLegacy of T.Left _ -> True; _ -> False)
  reordered <- finalHash False SI.KeepRawBody previous (reverse refs) >>= expect "changed environment"
  expected <- content (reverse refs)
- assert "ordered environment is part of the final fragment" (reordered == expected && reordered /= raw)
+ assert "ordered environment is part of the final fragment"
+   (reordered == expected && reordered /= rawAdapted && reordered /= rawChecked)
  mismatch <- finalHash True SI.KeepRawBody (G.QueryNode "raw" "incorrect" [] T.Nothing) refs
  assert "ICH verifies the retained fragment" (case mismatch of T.Left _ -> True; _ -> False)
 

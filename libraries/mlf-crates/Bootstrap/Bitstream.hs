@@ -53,6 +53,7 @@ module Bootstrap.Bitstream
     Entry (..),
     Symbol (..),
     Tables (..),
+    PlannedTables (..),
     Layout (..),
     Cursor (..),
     Read (..),
@@ -60,6 +61,7 @@ module Bootstrap.Bitstream
     Parsed (..),
     CanonicalTask (..),
     planRootBounded,
+    planLayoutRootBounded,
     encodeRootBounded,
     decodeGraphRootBounded,
     defaultLimits,
@@ -115,6 +117,7 @@ module Bootstrap.Bitstream
     encode,
     encodeChecked,
     encodeTables,
+    encodeTablesOwned,
     returnRead,
     bindRead,
     failRead,
@@ -2245,7 +2248,7 @@ planLayoutWith initial limits roots = do
       let pl = packPlanLimits limits
        in runST
             ( stBind
-                (newPlanStoresST ())
+                (newPlanStoresForRootsST limits rootCount)
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
@@ -2267,7 +2270,7 @@ planLayoutRootsWith project initial limits aggregate roots = do
       let pl = packPlanLimits limits
        in runST
             ( stBind
-                (newPlanStoresST ())
+                (newPlanStoresForRootsST limits rootCount)
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
@@ -2276,7 +2279,94 @@ planLayoutRootsWith project initial limits aggregate roots = do
                 )
             )
 
+planLayoutRootBounded :: Limits -> Int -> [Value] -> Either String (PlannedTables, Int)
+planLayoutRootBounded limits aggregate roots = do
+  ensure (validLimits limits) "invalid binary codec limits"
+  ensure (validRootBudget aggregate) "invalid binary root-work budget"
+  rootCount <- boundedLength (min (maxEdges limits) aggregate) roots
+  if rootCount == 0
+    then case layoutCounts limits 0 0 0 0 0 0 0 NoDeferredInt of
+      Left message -> Left message
+      Right geometry -> Right (PlannedTables geometry (Tables [] [] [] 0 0 0 0), 0)
+    else
+      let pl = packPlanLimits limits
+       in runST
+            ( stBind
+                (newPlanStoresForRootsST limits rootCount)
+                ( \initS -> case initS of
+                    InitStores ss ns ->
+                      stBind
+                        (planRootsST (\root -> root) pl aggregate roots [] NoAtomIds ss ns)
+                        ( \planned -> case planned of
+                            PlanErr message -> stReturn (Left message)
+                            PlanOk _ remaining _ _ _ ->
+                              case StrictInt (aggregate - remaining) of
+                                StrictInt used ->
+                                  stBind
+                                    (planLayoutDoneST limits rootCount planned)
+                                    (\built -> stReturn (mapEither (\pt -> (pt, used)) built))
+                        )
+                )
+            )
+
 data InitStores s = InitStores !(SymStore s) !(NodeStore s)
+
+nextPow2Bounded :: Int -> Int -> Int -> Int
+nextPow2Bounded cap limit target =
+  if cap >= target || cap >= limit
+    then cap
+    else
+      let doubled = cap + cap
+       in if doubled > limit then cap else seq doubled (nextPow2Bounded doubled limit target)
+
+newPlanStoresForRootsST :: forall s. Limits -> Int -> ST s (InitStores s)
+newPlanStoresForRootsST limits rootCount =
+  if rootCount <= 4
+    then newPlanStoresST ()
+    else
+      let symLimit = min 16384 (max 16 (maxSymbols limits))
+          symCap = nextPow2Bounded 16 symLimit (rootCount * 4)
+          symHTCap = symCap + symCap
+          nodeLimit = min 65536 (max 32 (maxNodes limits))
+          nodeCap = nextPow2Bounded 32 nodeLimit (rootCount * 32)
+          nodeHTCap = nodeCap + nodeCap
+       in seq
+            symCap
+            ( seq
+                symHTCap
+                ( seq
+                    nodeCap
+                    ( seq
+                        nodeHTCap
+                        ( stBind
+                            (newSTArray symCap dummySymSlot)
+                            ( \symVals ->
+                                stBind
+                                  (newSTArray symHTCap (0 - 1))
+                                  ( \symHT ->
+                                      stBind
+                                        (newSTArray nodeCap dummyFlatEntry)
+                                        ( \nodeVals ->
+                                            stBind
+                                              (newSTArray nodeHTCap (0 - 1))
+                                              ( \nodeHT ->
+                                                  stBind
+                                                    (newSTArray 128 (0 - 1))
+                                                    ( \nullSmall ->
+                                                        stReturn
+                                                          ( InitStores
+                                                              (SymStore 0 0 0 0 0 (SymMeta symCap symVals symHTCap symHT False M.empty))
+                                                              (NodeStore 0 0 0 0 (NodeMeta nodeCap nodeVals nodeHTCap nodeHT nullSmall False M.empty (0 - 1) (0 - 1)))
+                                                          )
+                                                    )
+                                              )
+                                        )
+                                  )
+                            )
+                        )
+                    )
+                )
+            )
 
 newPlanStoresST :: forall s. () -> ST s (InitStores s)
 newPlanStoresST () =
@@ -2319,7 +2409,7 @@ planWith initial limits roots = do
       let pl = packPlanLimits limits
        in runST
             ( stBind
-                (newPlanStoresST ())
+                (newPlanStoresForRootsST limits rootCount)
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
@@ -2350,7 +2440,7 @@ planRootsWith initial limits aggregate roots = do
       let pl = packPlanLimits limits
        in runST
             ( stBind
-                (newPlanStoresST ())
+                (newPlanStoresForRootsST limits rootCount)
                 ( \initS -> case initS of
                     InitStores ss ns ->
                       stBind
