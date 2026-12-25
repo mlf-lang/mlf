@@ -106,105 +106,126 @@ invokeAt cc pos fn args acc = case fn of
   Reg r -> readsArgsAt cc pos 0 0 (Read pos 0 r acc) args
   _ -> readsArgsAt cc pos 0 0 acc args
 
-inspect :: CallingConv -> V.ReturnPolicy -> [LowType] -> Bounds -> V.State -> Ops -> [MachineInst] -> Maybe (Bounds, Ops, IntSet)
-inspect cc policy returns bounds state rev code = case code of
+data InspectCtx = InspectCtx !CallingConv !V.ReturnPolicy [LowType]
+
+data InspectState = InspectState !Int !Int !Int !V.State
+
+enlargeState :: Int -> Int -> Int -> V.State -> X64Reg -> InspectState
+enlargeState pos low high next reg = case virtualId reg of
+  Nothing -> InspectState pos low high next
+  Just v -> InspectState pos (L.min low v) (L.max high v) next
+
+enlargeState2 :: Int -> Int -> Int -> V.State -> X64Reg -> X64Reg -> InspectState
+enlargeState2 pos low high next r1 r2 =
+  let (l1, h1) = case virtualId r1 of
+        Nothing -> (low, high)
+        Just v -> (L.min low v, L.max high v)
+   in case virtualId r2 of
+        Nothing -> InspectState pos l1 h1 next
+        Just v -> InspectState pos (L.min l1 v) (L.max h1 v) next
+
+inspectLoop :: InspectCtx -> InspectState -> Ops -> [MachineInst] -> Maybe (Bounds, Ops, IntSet)
+inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state) rev code = case code of
   [] -> case state of
-    V.State True _ Nothing switchDefs [] -> Just (bounds, rev, switchDefs)
+    V.State True _ Nothing switchDefs [] -> Just (Bounds pos low high, rev, switchDefs)
     _ -> Nothing
-  i : more -> case bounds of
-    Bounds pos low high ->
-      let point = Bounds (pos + 2) low high
-       in case V.instruction policy returns state i of
-            V.Invalid _ -> Nothing
-            next ->
-              let go updated ops = seq updated (seq ops (inspect cc policy returns updated next ops more))
-                  readR r earlier = Read pos 0 r earlier
-                  writeR hint r earlier = Write (pos + 1) hint r earlier
-                  consume d before = go (enlarge point d) (writeR 0 d before)
-               in case i of
-                    Native op -> case op of
-                      XMov d a -> consume d (readR a rev)
-                      XMovSD d a -> consume d (readR a rev)
-                      _ -> go point rev
-                    Constant d _ -> consume d rev
-                    Address d _ -> consume d rev
-                    Alu _ d a b -> consume d (readR b (readR a rev))
-                    AluImm _ d a _ -> consume d (readR a rev)
-                    ShiftImm _ d a _ -> consume d (readR a rev)
-                    ShiftVar _ d a b ->
-                      let ops = MarkRcx d (writeR 0 d (Crossing clobberRcx (Read pos (bit 1) b (readR a rev))))
-                       in go (enlarge point d) ops
-                    DivRem op d a b ->
-                      let hint = case op of
-                            MDivQuot -> bit 0
-                            MDivRem -> bit 2
-                          ops = writeR hint d (Crossing clobberDiv (readR b (Read pos (bit 0) a rev)))
-                       in go (enlarge point d) ops
-                    Overflow _ d f a b ->
-                      let ops = writeR 0 f (writeR 0 d (readR b (readR a rev)))
-                       in go (enlarge (enlarge point d) f) ops
-                    OverflowImm _ d f a _ ->
-                      let ops = writeR 0 f (writeR 0 d (readR a rev))
-                       in go (enlarge (enlarge point d) f) ops
-                    FAlu _ d a b -> consume d (readR b (readR a rev))
-                    Unary _ d a -> consume d (readR a rev)
-                    ICmp _ d a b -> consume d (readR b (readR a rev))
-                    ICmpImm _ d a _ -> consume d (readR a rev)
-                    FCmp _ d a b -> consume d (readR b (readR a rev))
-                    SelectVal d p a b -> consume d (readR b (readR a (readR p rev)))
-                    Load _ d base _ -> consume d (readR base rev)
-                    Store _ val base _ -> go point (readR base (readR val rev))
-                    StoreImm _ base _ _ -> go point (readR base rev)
-                    BranchNZ p _ _ -> go point (readR p rev)
-                    BranchOverflow _ d a b _ _ ->
-                      let ops = writeR 0 d (readR b (readR a rev))
-                       in go (enlarge point d) ops
-                    BranchOverflowImm _ d a _ _ _ -> consume d (readR a rev)
-                    BranchCmp _ a b _ _ -> go point (readR b (readR a rev))
-                    BranchCmpImm _ a _ _ _ -> go point (readR a rev)
-                    BranchTestImm _ a _ _ _ -> go point (readR a rev)
-                    JumpIfEq a b _ -> go point (readR b (readR a rev))
-                    JumpIfEqImm a _ _ -> go point (readR a rev)
-                    Bump d _ _ _ _ ->
-                      let ops = MarkRcx d (writeR 0 d (Crossing clobberRcx rev))
-                       in go (enlarge point d) ops
-                    FrameIndex d _ _ -> consume d rev
-                    Return args -> go point (readsReturnsAt pos 0 0 rev args)
-                    Tail fn args -> go point (invokeAt cc pos fn args rev)
-                    Call result fn args ->
-                      let inputs = Crossing clobberCall (invokeAt cc pos fn args rev)
-                          out r hint ops = Write (pos + 1) hint r ops
-                       in case result of
-                            [] -> go point inputs
-                            [a] ->
-                              let d = binding a
-                               in go (enlarge point d) (out d (bit 0) inputs)
-                            [a, b] ->
-                              let d = binding a
-                                  e = binding b
-                                  h1 = bit 0
-                                  h2 =
-                                    if floating d == floating e
-                                      then if floating e then bit 1 else bit 2
-                                      else bit 0
-                               in go (enlarge (enlarge point d) e) (out e h2 (out d h1 inputs))
-                            _ -> Nothing
-                    Parallel pairs ->
-                      let takeInput before (_, x) = case x of
-                            Reg a -> readR a before
-                            _ -> before
-                          seen = L.foldlStrict takeInput rev pairs
-                          putOutput before (d, _) = Write (pos + 1) 0 d before
-                       in case pairs of
-                            [pair@(d, _)] -> consume d (takeInput rev pair)
-                            _ ->
-                              go
-                                (L.foldlStrict (\b (d, _) -> enlarge b d) point pairs)
-                                (L.foldlStrict putOutput seen pairs)
+  i : more ->
+    case V.instruction policy returns state i of
+      V.Invalid _ -> Nothing
+      next ->
+        let nextPos = pos + 2
+            go updated ops = seq updated (seq ops (inspectLoop ctx updated ops more))
+            goSame ops = go (InspectState nextPos low high next) ops
+            readR r earlier = Read pos 0 r earlier
+            writeR hint r earlier = Write (pos + 1) hint r earlier
+            consume d before = go (enlargeState nextPos low high next d) (writeR 0 d before)
+         in case i of
+              Native op -> case op of
+                XMov d a -> consume d (readR a rev)
+                XMovSD d a -> consume d (readR a rev)
+                _ -> goSame rev
+              Constant d _ -> consume d rev
+              Address d _ -> consume d rev
+              Alu _ d a b -> consume d (readR b (readR a rev))
+              AluImm _ d a _ -> consume d (readR a rev)
+              ShiftImm _ d a _ -> consume d (readR a rev)
+              ShiftVar _ d a b ->
+                let ops = MarkRcx d (writeR 0 d (Crossing clobberRcx (Read pos (bit 1) b (readR a rev))))
+                 in go (enlargeState nextPos low high next d) ops
+              DivRem op d a b ->
+                let hint = case op of
+                      MDivQuot -> bit 0
+                      MDivRem -> bit 2
+                    ops = writeR hint d (Crossing clobberDiv (readR b (Read pos (bit 0) a rev)))
+                 in go (enlargeState nextPos low high next d) ops
+              Overflow _ d f a b ->
+                let ops = writeR 0 f (writeR 0 d (readR b (readR a rev)))
+                 in go (enlargeState2 nextPos low high next d f) ops
+              OverflowImm _ d f a _ ->
+                let ops = writeR 0 f (writeR 0 d (readR a rev))
+                 in go (enlargeState2 nextPos low high next d f) ops
+              FAlu _ d a b -> consume d (readR b (readR a rev))
+              Unary _ d a -> consume d (readR a rev)
+              ICmp _ d a b -> consume d (readR b (readR a rev))
+              ICmpImm _ d a _ -> consume d (readR a rev)
+              FCmp _ d a b -> consume d (readR b (readR a rev))
+              SelectVal d p a b -> consume d (readR b (readR a (readR p rev)))
+              Load _ d base _ -> consume d (readR base rev)
+              Store _ val base _ -> goSame (readR base (readR val rev))
+              StoreImm _ base _ _ -> goSame (readR base rev)
+              BranchNZ p _ _ -> goSame (readR p rev)
+              BranchOverflow _ d a b _ _ ->
+                let ops = writeR 0 d (readR b (readR a rev))
+                 in go (enlargeState nextPos low high next d) ops
+              BranchOverflowImm _ d a _ _ _ -> consume d (readR a rev)
+              BranchCmp _ a b _ _ -> goSame (readR b (readR a rev))
+              BranchCmpImm _ a _ _ _ -> goSame (readR a rev)
+              BranchTestImm _ a _ _ _ -> goSame (readR a rev)
+              JumpIfEq a b _ -> goSame (readR b (readR a rev))
+              JumpIfEqImm a _ _ -> goSame (readR a rev)
+              Bump d _ _ _ _ ->
+                let ops = MarkRcx d (writeR 0 d (Crossing clobberRcx rev))
+                 in go (enlargeState nextPos low high next d) ops
+              FrameIndex d _ _ -> consume d rev
+              Return args -> goSame (readsReturnsAt pos 0 0 rev args)
+              Tail fn args -> goSame (invokeAt cc pos fn args rev)
+              Call result fn args ->
+                let inputs = Crossing clobberCall (invokeAt cc pos fn args rev)
+                    out r hint ops = Write (pos + 1) hint r ops
+                 in case result of
+                      [] -> goSame inputs
+                      [a] ->
+                        let d = binding a
+                         in go (enlargeState nextPos low high next d) (out d (bit 0) inputs)
+                      [a, b] ->
+                        let d = binding a
+                            e = binding b
+                            h1 = bit 0
+                            h2 =
+                              if floating d == floating e
+                                then if floating e then bit 1 else bit 2
+                                else bit 0
+                         in go (enlargeState2 nextPos low high next d e) (out e h2 (out d h1 inputs))
+                      _ -> Nothing
+              Parallel pairs ->
+                let takeInput before (_, x) = case x of
+                      Reg a -> readR a before
+                      _ -> before
+                    seen = L.foldlStrict takeInput rev pairs
+                    putOutput before (d, _) = Write (pos + 1) 0 d before
+                 in case pairs of
+                      [pair@(d, _)] -> consume d (takeInput rev pair)
+                      _ ->
+                        let Bounds _ lo hi = L.foldlStrict (\b (d, _) -> enlarge b d) (Bounds nextPos low high) pairs
+                         in go (InspectState nextPos lo hi next) (L.foldlStrict putOutput seen pairs)
+
+inspect :: CallingConv -> V.ReturnPolicy -> [LowType] -> Bounds -> V.State -> Ops -> [MachineInst] -> Maybe (Bounds, Ops, IntSet)
+inspect cc policy returns (Bounds pos low high) state rev code =
+  inspectLoop (InspectCtx cc policy returns) (InspectState pos low high state) rev code
 
 outline :: CallingConv -> V.ReturnPolicy -> [LowType] -> Outline -> MachineBlock -> Either String Outline
 outline cc policy returns (Outline (Bounds pos low high) rev) (MachineBlock label code succs) =
-  case inspect cc policy returns (Bounds (pos + 1) low high) (V.State False False Nothing IS.empty succs) Done code of
+  case inspectLoop (InspectCtx cc policy returns) (InspectState (pos + 1) low high (V.State False False Nothing IS.empty succs)) Done code of
     Just (bounds, ops, switchDefs) ->
       let nextRev = Block label pos ops switchDefs succs : rev
        in seq nextRev (Right (Outline bounds nextRev))
@@ -444,7 +465,6 @@ blocks table@(Table low high _) fn known reached omitted current pending =
 prepare :: CallingConv -> V.ReturnPolicy -> MachineFunction -> Maybe Dense
 prepare cc policy fn@(MachineFunction name isPublic params returns body) =
   let start = L.foldlStrict enlarge (Bounds 0 0 (0 - 1)) (L.map binding params)
-      empty = Interval 0 (0 - 1) False 0 0
    in case V.validReturnArity cc policy name isPublic returns of
         Left _ -> Nothing
         Right () ->
@@ -458,7 +478,7 @@ prepare cc policy fn@(MachineFunction name isPublic params returns body) =
                   else
                     runST
                       ( stBind
-                          (newSTArray (high - low + 1) empty)
+                          (newSTArray (shiftLInt (high - low + 1) 1) 0)
                           ( \cells ->
                               blocks
                                 (Table low (high + 1) cells)

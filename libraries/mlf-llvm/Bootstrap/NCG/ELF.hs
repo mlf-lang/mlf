@@ -360,45 +360,77 @@ x86_64RelocationCount count refs =
         X64F.Fixup _ _ _ rest -> x86_64RelocationCount (count + 1) rest
     )
 
-putAArch64Relocs :: ByteArray -> Map String Int -> Int -> Int -> Fixups -> IO (Either String ())
-putAArch64Relocs out names definedEnd p refs = case refs of
-  NoFixups -> ioReturn (Right ())
-  Fixup offset name kind rest -> do
-    let symIdx = M.get compareString name names
-        isLocalDef = symIdx < definedEnd
-    case kind of
-      PagePair reg -> do
-        if isLocalDef
-          then do
-            putElfRela out p offset rAArch64AdrPrelPgHi21 symIdx 0
-            putElfRela out (p + 24) (offset + 4) rAArch64AddAbsLo12Nc symIdx 0
-            putWord out (elfHeaderSize + offset + 4) (0x91000000 + 33 * reg)
-          else do
-            putElfRela out p offset rAArch64AdrGotPage symIdx 0
-            putElfRela out (p + 24) (offset + 4) rAArch64Ld64GotLo12Nc symIdx 0
-        putAArch64Relocs out names definedEnd (p + 48) rest
-      Call26 -> do
-        putElfRela out p offset rAArch64Call26 symIdx 0
-        putAArch64Relocs out names definedEnd (p + 24) rest
-      Jump26 -> do
-        putElfRela out p offset rAArch64Jump26 symIdx 0
-        putAArch64Relocs out names definedEnd (p + 24) rest
-      Absolute64 -> do
-        putElfRela out p offset rAArch64Abs64 symIdx 0
-        putAArch64Relocs out names definedEnd (p + 24) rest
+-- Private zero-initialized ELF64 rela writer: out is allocated with
+-- newByteArray total 0, so high zero bytes of offset (< 2^31), rtype (< 2^16),
+-- and addend == 0 need not be overwritten.
+putElfRelaZeroed :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO ()
+putElfRelaZeroed out p offset rtype symIdx addend = do
+  writeByteArray out p (andInt offset 255)
+  writeByteArray out (p + 1) (andInt (unsignedShiftRInt offset 8) 255)
+  writeByteArray out (p + 2) (andInt (unsignedShiftRInt offset 16) 255)
+  writeByteArray out (p + 3) (andInt (unsignedShiftRInt offset 24) 255)
+  writeByteArray out (p + 8) (andInt rtype 255)
+  if rtype >= 256
+    then writeByteArray out (p + 9) (andInt (unsignedShiftRInt rtype 8) 255)
+    else ioReturn ()
+  putWord out (p + 12) symIdx
+  if addend == 0
+    then ioReturn ()
+    else
+      if addend == (0 - 4)
+        then do
+          writeByteArray out (p + 16) 0xfc
+          writeByteArray out (p + 17) 0xff
+          writeByteArray out (p + 18) 0xff
+          writeByteArray out (p + 19) 0xff
+          writeByteArray out (p + 20) 0xff
+          writeByteArray out (p + 21) 0xff
+          writeByteArray out (p + 22) 0xff
+          writeByteArray out (p + 23) 0xff
+          ioReturn ()
+        else putWide out (p + 16) addend
 
--- Emit x86_64 .rela.text entries. For RipRel32 (XLeaSym):
---   * local definitions keep LEA (0x8d) with R_X86_64_PC32 (addend -4);
---   * external references verify the exact 7-byte REX.W LEA [rip+0] encoding
---     (bounds 3 <= offset <= codeSize - 4, REX in {0x48, 0x4c}, opcode 0x8d,
---     ModRM (b & 0xc7) == 5, and 4-byte zero displacement) before rewriting
---     opcode 0x8d -> 0x8b (MOV) and emitting R_X86_64_REX_GOTPCRELX (addend -4).
-putX86_64Relocs :: Int -> ByteArray -> Map String Int -> Int -> Int -> X64F.Fixups -> IO (Either String ())
-putX86_64Relocs codeSize out names definedEnd p refs = case refs of
+-- 4-argument DirectIO symbol writer using zero-initialized out (offset < 2^31).
+data ElfSymCtx = ElfSymCtx !ByteArray !Int
+
+putElfSymbolsZeroed :: ElfSymCtx -> Int -> Int -> [(String, Symbol)] -> IO ()
+putElfSymbolsZeroed ctx@(ElfSymCtx out strOff) symOff cursor entries = case entries of
+  [] -> ioReturn ()
+  (name, symbol) : rest -> do
+    putWord out symOff cursor
+    case symbol of
+      Undefined ->
+        writeByteArray out (symOff + 4) 0x10
+      Defined visibility section offset -> do
+        let stInfo = case visibility of
+              Local -> if section == 1 then 2 else 1
+              Exported -> if section == 1 then 0x12 else 0x11
+        writeByteArray out (symOff + 4) stInfo
+        writeByteArray out (symOff + 6) section
+        putWord out (symOff + 8) offset
+    putText out (strOff + cursor) name
+    putElfSymbolsZeroed ctx (symOff + 24) (cursor + 1 + stringUtf8Length name) rest
+
+data ElfFastRelocCtx = ElfFastRelocCtx !ByteArray !IntArray !IntArray !Int !Int
+
+-- 4-argument DirectIO data relocation writer reading pre-resolved IntArray ids.
+putElfDataRelocsFast :: ElfFastRelocCtx -> Int -> Int -> DataFixups -> IO ()
+putElfDataRelocsFast ctx@(ElfFastRelocCtx out relocIds undefFinal rtype _) p idx refs = case refs of
+  NoDataFixups -> ioReturn ()
+  DataFixup offset _ addend rest -> do
+    raw <- readIntArray relocIds idx
+    symIdx <- if raw >= 0 then ioReturn raw else readIntArray undefFinal (0 - 1 - raw)
+    putElfRelaZeroed out p offset rtype symIdx addend
+    putElfDataRelocsFast ctx (p + 24) (idx + 1) rest
+
+-- 4-argument DirectIO x86_64 code relocation writer reading pre-resolved IntArray ids.
+putX86_64RelocsFast :: ElfFastRelocCtx -> Int -> Int -> X64F.Fixups -> IO (Either String ())
+putX86_64RelocsFast ctx@(ElfFastRelocCtx out relocIds undefFinal codeSize definedEnd) p idx refs = case refs of
   X64F.NoFixups -> ioReturn (Right ())
   X64F.Fixup offset name kind rest -> do
-    let symIdx = M.get compareString name names
-        isLocalDef = symIdx < definedEnd
+    raw <- readIntArray relocIds idx
+    symIdx <- if raw >= 0 then ioReturn raw else readIntArray undefFinal (0 - 1 - raw)
+    let isLocalDef = symIdx < definedEnd
         bounds4 = offset >= 0 && offset <= codeSize - 4
         bounds8 = offset >= 0 && offset <= codeSize - 8
     case kind of
@@ -406,16 +438,16 @@ putX86_64Relocs codeSize out names definedEnd p refs = case refs of
         if L.not bounds4
           then ioReturn (Left ("x86_64 RelPC32 offset out of bounds for " ++ name))
           else do
-            putElfRela out p offset rX86_64Plt32 symIdx (0 - 4)
-            putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+            putElfRelaZeroed out p offset rX86_64Plt32 symIdx (0 - 4)
+            putX86_64RelocsFast ctx (p + 24) (idx + 1) rest
       X64F.RipRel32 ->
         if isLocalDef
           then
             if L.not bounds4
               then ioReturn (Left ("x86_64 RipRel32 offset out of bounds for " ++ name))
               else do
-                putElfRela out p offset rX86_64Pc32 symIdx (0 - 4)
-                putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+                putElfRelaZeroed out p offset rX86_64Pc32 symIdx (0 - 4)
+                putX86_64RelocsFast ctx (p + 24) (idx + 1) rest
           else
             if offset < 3 || offset > codeSize - 4
               then ioReturn (Left ("invalid x86_64 GOT rewrite offset for " ++ name))
@@ -432,41 +464,165 @@ putX86_64Relocs codeSize out names definedEnd p refs = case refs of
                   then ioReturn (Left ("expected REX.W LEA [rip+0] before external x86_64 GOT rewrite for " ++ name))
                   else do
                     writeByteArray out (basePos - 2) 0x8b
-                    putElfRela out p offset rX86_64RexGotPcRelX symIdx (0 - 4)
-                    putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+                    putElfRelaZeroed out p offset rX86_64RexGotPcRelX symIdx (0 - 4)
+                    putX86_64RelocsFast ctx (p + 24) (idx + 1) rest
       X64F.GotRel32 ->
         if L.not bounds4
           then ioReturn (Left ("x86_64 GotRel32 offset out of bounds for " ++ name))
           else do
-            putElfRela out p offset rX86_64RexGotPcRelX symIdx (0 - 4)
-            putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+            putElfRelaZeroed out p offset rX86_64RexGotPcRelX symIdx (0 - 4)
+            putX86_64RelocsFast ctx (p + 24) (idx + 1) rest
       X64F.Absolute64 ->
         if L.not bounds8
           then ioReturn (Left ("x86_64 Absolute64 offset out of bounds for " ++ name))
           else do
-            putElfRela out p offset rX86_64_64 symIdx 0
-            putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+            putElfRelaZeroed out p offset rX86_64_64 symIdx 0
+            putX86_64RelocsFast ctx (p + 24) (idx + 1) rest
 
-emitElf64Object ::
-  Int ->
-  Bool ->
-  Int ->
-  Int ->
-  Int ->
-  Int ->
-  ElfSymbols ->
+-- 4-argument DirectIO AArch64 code relocation writer reading pre-resolved IntArray ids.
+putAArch64RelocsFast :: ElfFastRelocCtx -> Int -> Int -> Fixups -> IO (Either String ())
+putAArch64RelocsFast ctx@(ElfFastRelocCtx out relocIds undefFinal _ definedEnd) p idx refs = case refs of
+  NoFixups -> ioReturn (Right ())
+  Fixup offset _ kind rest -> do
+    raw <- readIntArray relocIds idx
+    symIdx <- if raw >= 0 then ioReturn raw else readIntArray undefFinal (0 - 1 - raw)
+    let isLocalDef = symIdx < definedEnd
+    case kind of
+      PagePair reg -> do
+        if isLocalDef
+          then do
+            putElfRelaZeroed out p offset rAArch64AdrPrelPgHi21 symIdx 0
+            putElfRelaZeroed out (p + 24) (offset + 4) rAArch64AddAbsLo12Nc symIdx 0
+            putWord out (elfHeaderSize + offset + 4) (0x91000000 + 33 * reg)
+          else do
+            putElfRelaZeroed out p offset rAArch64AdrGotPage symIdx 0
+            putElfRelaZeroed out (p + 24) (offset + 4) rAArch64Ld64GotLo12Nc symIdx 0
+        putAArch64RelocsFast ctx (p + 48) (idx + 1) rest
+      Call26 -> do
+        putElfRelaZeroed out p offset rAArch64Call26 symIdx 0
+        putAArch64RelocsFast ctx (p + 24) (idx + 1) rest
+      Jump26 -> do
+        putElfRelaZeroed out p offset rAArch64Jump26 symIdx 0
+        putAArch64RelocsFast ctx (p + 24) (idx + 1) rest
+      Absolute64 -> do
+        putElfRelaZeroed out p offset rAArch64Abs64 symIdx 0
+        putAArch64RelocsFast ctx (p + 24) (idx + 1) rest
+
+-- 4-argument single-pass code relocation resolvers writing into relocIds IntArray.
+resolveX86ElfRelocs :: ResolveEnv -> Int -> ResolveState -> X64F.Fixups -> IO (Either String ResolveState)
+resolveX86ElfRelocs env@(ResolveEnv defMap relocIds) idx state@(ResolveState undefMap uCount lastName lastPacked) refs =
+  case refs of
+    X64F.NoFixups -> ioReturn (Right state)
+    X64F.Fixup _ name kind rest ->
+      let checkSec packed = case kind of
+            X64F.RelPC32 -> packed < 0 || andInt packed 3 == 1
+            _ -> True
+       in if eqString name lastName && lastPacked /= 0
+            then
+              if checkSec lastPacked
+                then do
+                  let stored = if lastPacked > 0 then unsignedShiftRInt lastPacked 2 else lastPacked
+                  writeIntArray relocIds idx stored
+                  resolveX86ElfRelocs env (idx + 1) state rest
+                else ioReturn (Left ("branch to data " ++ name))
+            else case M.lookup compareString name defMap of
+              Just packed ->
+                if checkSec packed
+                  then do
+                    writeIntArray relocIds idx (unsignedShiftRInt packed 2)
+                    let nextState = ResolveState undefMap uCount name packed
+                    seq nextState (resolveX86ElfRelocs env (idx + 1) nextState rest)
+                  else ioReturn (Left ("branch to data " ++ name))
+              Nothing -> case M.lookup compareString name undefMap of
+                Just rawUid -> do
+                  let code = 0 - 1 - rawUid
+                  writeIntArray relocIds idx code
+                  let nextState = seq code (ResolveState undefMap uCount name code)
+                  seq nextState (resolveX86ElfRelocs env (idx + 1) nextState rest)
+                Nothing ->
+                  if validName name
+                    then do
+                      let code = 0 - 1 - uCount
+                          nextUndef = M.insert compareString name uCount undefMap
+                          nextCount = uCount + 1
+                          nextState = seq nextUndef (seq nextCount (seq code (ResolveState nextUndef nextCount name code)))
+                      writeIntArray relocIds idx code
+                      seq nextState (resolveX86ElfRelocs env (idx + 1) nextState rest)
+                    else ioReturn (Left "invalid relocation target name")
+
+resolveAArch64ElfRelocs :: ResolveEnv -> Int -> ResolveState -> Fixups -> IO (Either String ResolveState)
+resolveAArch64ElfRelocs env@(ResolveEnv defMap relocIds) idx state@(ResolveState undefMap uCount lastName lastPacked) refs =
+  case refs of
+    NoFixups -> ioReturn (Right state)
+    Fixup _ name kind rest ->
+      let checkSec packed = case kind of
+            Call26 -> packed < 0 || andInt packed 3 == 1
+            Jump26 -> packed < 0 || andInt packed 3 == 1
+            _ -> True
+       in if eqString name lastName && lastPacked /= 0
+            then
+              if checkSec lastPacked
+                then do
+                  let stored = if lastPacked > 0 then unsignedShiftRInt lastPacked 2 else lastPacked
+                  writeIntArray relocIds idx stored
+                  resolveAArch64ElfRelocs env (idx + 1) state rest
+                else ioReturn (Left ("branch to data " ++ name))
+            else case M.lookup compareString name defMap of
+              Just packed ->
+                if checkSec packed
+                  then do
+                    writeIntArray relocIds idx (unsignedShiftRInt packed 2)
+                    let nextState = ResolveState undefMap uCount name packed
+                    seq nextState (resolveAArch64ElfRelocs env (idx + 1) nextState rest)
+                  else ioReturn (Left ("branch to data " ++ name))
+              Nothing -> case M.lookup compareString name undefMap of
+                Just rawUid -> do
+                  let code = 0 - 1 - rawUid
+                  writeIntArray relocIds idx code
+                  let nextState = seq code (ResolveState undefMap uCount name code)
+                  seq nextState (resolveAArch64ElfRelocs env (idx + 1) nextState rest)
+                Nothing ->
+                  if validName name
+                    then do
+                      let code = 0 - 1 - uCount
+                          nextUndef = M.insert compareString name uCount undefMap
+                          nextCount = uCount + 1
+                          nextState = seq nextUndef (seq nextCount (seq code (ResolveState nextUndef nextCount name code)))
+                      writeIntArray relocIds idx code
+                      seq nextState (resolveAArch64ElfRelocs env (idx + 1) nextState rest)
+                    else ioReturn (Left "invalid relocation target name")
+
+fixupNodeCount :: Int -> Fixups -> Int
+fixupNodeCount count refs =
+  seq
+    count
+    ( case refs of
+        NoFixups -> count
+        Fixup _ _ _ rest -> fixupNodeCount (count + 1) rest
+    )
+
+-- Concrete payload sum replaces higher-order IO callbacks so emitElf64Object
+-- stays 100% DirectIOVal under Core.analyzeDirectIOWorkers.
+data ElfTextPayload = ElfArm64 !CodeWords !Fixups | ElfX86_64 !X64F.Code
+
+data ElfLayoutMeta = ElfLayoutMeta !Int !Bool !Int !Int !Int !Int !Int !Int !Int !Int !Int !Int
+
+emitElf64Fast ::
+  ElfLayoutMeta ->
+  [(String, Symbol)] ->
+  IntArray ->
+  IntArray ->
+  ElfTextPayload ->
   Blob ->
   Blob ->
-  (ByteArray -> Int -> IO ()) ->
-  (ByteArray -> Map String Int -> Int -> Int -> IO (Either String ())) ->
   IO (Either String ByteArray)
-emitElf64Object machine emitArm64Mapping textAlign dataRelocType codeSize textCount (ElfSymbols mappingCount nlocals npublic count strSize entries names) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) putTextCode putTextRelocs =
-  let textOff = elfHeaderSize
+emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType codeSize textCount textNodes mappingCount nlocals npublic count strSize) entries relocIds undefFinal payload (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) =
+  let roCount = dataRelocationCount 0 fieldsRO
+      rwCount = dataRelocationCount 0 fieldsRW
+      textOff = elfHeaderSize
       roOff = alignTo (textOff + codeSize) roAlign
       rwOff = alignTo (roOff + roSize) rwAlign
       noteOff = rwOff + rwSize
-      roCount = dataRelocationCount 0 fieldsRO
-      rwCount = dataRelocationCount 0 fieldsRW
       textRelaOff = alignTo noteOff 8
       textRelaSize = textCount * 24
       roRelaOff = textRelaOff + textRelaSize
@@ -485,23 +641,29 @@ emitElf64Object machine emitArm64Mapping textAlign dataRelocType codeSize textCo
         else do
           out <- newByteArray total 0
           putElf64Header out machine shOff
-          putTextCode out textOff
+          case payload of
+            ElfArm64 words _ -> putCode out (textOff + codeSize) words
+            ElfX86_64 code -> X64F.writeCodeToByteArray out textOff code
           putFieldsWith False out roOff ro
           putFieldsWith False out rwOff rw
-          relocResult <- putTextRelocs out names (1 + mappingCount + nlocals + npublic) textRelaOff
+          let definedEnd = 1 + mappingCount + nlocals + npublic
+              textCtx = ElfFastRelocCtx out relocIds undefFinal codeSize definedEnd
+          relocResult <- case payload of
+            ElfArm64 _ branches -> putAArch64RelocsFast textCtx textRelaOff 0 branches
+            ElfX86_64 (X64F.Code _ _ branches) -> putX86_64RelocsFast textCtx textRelaOff 0 branches
           case relocResult of
             Left err -> ioReturn (Left err)
             Right () -> do
-              putElfDataRelocs out names dataRelocType roRelaOff fieldsRO
-              putElfDataRelocs out names dataRelocType rwRelaOff fieldsRW
-              -- sym[0] stays all-zero STN_UNDEF; optional "$x" occupies sym[1].
+              let dataCtx = ElfFastRelocCtx out relocIds undefFinal dataRelocType definedEnd
+              putElfDataRelocsFast dataCtx roRelaOff textNodes fieldsRO
+              putElfDataRelocsFast dataCtx rwRelaOff (textNodes + roCount) fieldsRW
+              let symCtx = ElfSymCtx out strOff
               if emitArm64Mapping
                 then do
                   putArm64MappingSymbol out (symOff + 24) strOff
-                  putElfSymbols out (symOff + 48) strOff 4 entries
-                else putElfSymbols out (symOff + 24) strOff 1 entries
+                  putElfSymbolsZeroed symCtx (symOff + 48) 4 entries
+                else putElfSymbolsZeroed symCtx (symOff + 24) 1 entries
               putShstrtab out shstrOff
-              -- Section headers 0..10 (index 0 stays all-zero SHT_NULL).
               putSectionHeader out (shOff + 64) 1 1 6 textOff codeSize 0 0 textAlign 0
               putSectionHeader out (shOff + 128) 7 1 3 roOff roSize 0 0 roAlign 0
               putSectionHeader out (shOff + 192) 20 1 3 rwOff rwSize 0 0 rwAlign 0
@@ -515,46 +677,76 @@ emitElf64Object machine emitArm64Mapping textAlign dataRelocType codeSize textCo
               ioReturn (Right out)
 
 objectBytes :: Object -> IO (Either String ByteArray)
-objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) =
+objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) = do
   let emitArm64Mapping = codeSize > 0
-   in case elfSymbols emitArm64Mapping defs branches fieldsRO fieldsRW of
+      mappingCount = if emitArm64Mapping then 1 else 0
+      mappingStrBytes = if emitArm64Mapping then 3 else 0
+      textNodes = fixupNodeCount 0 branches
+      textCount = relocationCount 0 branches
+      roCount = dataRelocationCount 0 fieldsRO
+      rwCount = dataRelocationCount 0 fieldsRW
+      totalSlots = textNodes + roCount + rwCount
+  case partitionDefined (1 + mappingCount) 0 defs of
+    DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
+      relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
+      let env = ResolveEnv defMap relocIds
+      r1 <- resolveAArch64ElfRelocs env 0 initState branches
+      case r1 of
         Left err -> ioReturn (Left err)
-        Right syms ->
-          emitElf64Object
-            emAArch64
-            emitArm64Mapping
-            4
-            rAArch64Abs64
-            codeSize
-            (relocationCount 0 branches)
-            syms
-            ro
-            rw
-            (\out textOff -> putCode out (textOff + codeSize) words)
-            (\out names definedEnd textRelaOff -> putAArch64Relocs out names definedEnd textRelaOff branches)
+        Right st1 -> do
+          r2 <- resolveDataRelocs env textNodes st1 fieldsRO
+          case r2 of
+            Left err -> ioReturn (Left err)
+            Right st2 -> do
+              r3 <- resolveDataRelocs env (textNodes + roCount) st2 fieldsRW
+              case r3 of
+                Left err -> ioReturn (Left err)
+                Right (ResolveState undefMap uCount _ _) -> do
+                  let undefOrder = M.toAscList undefMap
+                      count = nlocals + npublic + uCount
+                      strSize = 1 + mappingStrBytes + defStrBytes + undefStringBytes 0 undefOrder
+                  if count + mappingCount > 16777215 || strSize > maxOffset
+                    then ioReturn (Left "ELF64 symbol table too large")
+                    else do
+                      undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
+                      fillUndefTable undefFinal (1 + mappingCount + nlocals + npublic) undefOrder
+                      let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
+                          meta = ElfLayoutMeta emAArch64 emitArm64Mapping 4 rAArch64Abs64 codeSize textCount textNodes mappingCount nlocals npublic count strSize
+                      emitElf64Fast meta entries relocIds undefFinal (ElfArm64 words branches) ro rw
 
 x86_64ObjectBytes :: X86_64Object -> IO (Either String ByteArray)
-x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) =
-  let resolved = do
-        t1 <- x86_64References defs branches
-        t2 <- dataReferences t1 fieldsRO
-        table <- dataReferences t2 fieldsRW
-        elfSymbolsFromTable False table
-   in case resolved of
+x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) = do
+  let textCount = x86_64RelocationCount 0 branches
+      roCount = dataRelocationCount 0 fieldsRO
+      rwCount = dataRelocationCount 0 fieldsRW
+      totalSlots = textCount + roCount + rwCount
+  case partitionDefined 1 0 defs of
+    DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
+      relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
+      let env = ResolveEnv defMap relocIds
+      r1 <- resolveX86ElfRelocs env 0 initState branches
+      case r1 of
         Left err -> ioReturn (Left err)
-        Right syms ->
-          emitElf64Object
-            emX86_64
-            False
-            16
-            rX86_64_64
-            codeSize
-            (x86_64RelocationCount 0 branches)
-            syms
-            ro
-            rw
-            (\out textOff -> X64F.writeCodeToByteArray out textOff code)
-            (\out names definedEnd textRelaOff -> putX86_64Relocs codeSize out names definedEnd textRelaOff branches)
+        Right st1 -> do
+          r2 <- resolveDataRelocs env textCount st1 fieldsRO
+          case r2 of
+            Left err -> ioReturn (Left err)
+            Right st2 -> do
+              r3 <- resolveDataRelocs env (textCount + roCount) st2 fieldsRW
+              case r3 of
+                Left err -> ioReturn (Left err)
+                Right (ResolveState undefMap uCount _ _) -> do
+                  let undefOrder = M.toAscList undefMap
+                      count = nlocals + npublic + uCount
+                      strSize = 1 + defStrBytes + undefStringBytes 0 undefOrder
+                  if count > 16777215 || strSize > maxOffset
+                    then ioReturn (Left "ELF64 symbol table too large")
+                    else do
+                      undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
+                      fillUndefTable undefFinal (1 + nlocals + npublic) undefOrder
+                      let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
+                          meta = ElfLayoutMeta emX86_64 False 16 rX86_64_64 codeSize textCount textCount 0 nlocals npublic count strSize
+                      emitElf64Fast meta entries relocIds undefFinal (ElfX86_64 code) ro rw
 
 writeBytes :: String -> IO (Either String ByteArray) -> IO (Either String ())
 writeBytes path producer = do

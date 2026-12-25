@@ -323,7 +323,6 @@ blocks table@(Table low high _) fn known reached omitted current pending =
 prepareWith :: V.ReturnPolicy -> MachineFunction -> Maybe Dense
 prepareWith policy fn@(MachineFunction name params returns body) =
   let start = L.foldlStrict enlarge (Bounds 0 0 (0 - 1)) (L.map binding params)
-      empty = Interval 0 (0 - 1) False 0 0
    in if L.length params > 262144 || L.length returns > 2 || L.null body || L.not (V.definitionReturnsOK policy name returns)
         then Nothing
         else case L.foldEither (outline policy returns) (Outline start []) body of
@@ -334,7 +333,7 @@ prepareWith policy fn@(MachineFunction name params returns body) =
               else
                 runST
                   ( stBind
-                      (newSTArray (high - low + 1) empty)
+                      (newSTArray (shiftLInt (high - low + 1) 1) 0)
                       ( \cells ->
                           blocks (Table low (high + 1) cells) (Traversal fn (4 * end + 16) rev) IM.empty IS.empty [] (Walk end (emptyLive low (high + 1)) (emptyLive low (high + 1)) []) rev
                       )

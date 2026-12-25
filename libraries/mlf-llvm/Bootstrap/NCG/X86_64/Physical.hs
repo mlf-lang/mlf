@@ -95,6 +95,154 @@ ecx = E 1
 edx :: X64Reg
 edx = E 2
 
+ebx :: X64Reg
+ebx = E 3
+
+esp :: X64Reg
+esp = E 4
+
+ebp :: X64Reg
+ebp = E 5
+
+esi :: X64Reg
+esi = E 6
+
+edi :: X64Reg
+edi = E 7
+
+r8d :: X64Reg
+r8d = E 8
+
+r9d :: X64Reg
+r9d = E 9
+
+r10d :: X64Reg
+r10d = E 10
+
+r11d :: X64Reg
+r11d = E 11
+
+r12d :: X64Reg
+r12d = E 12
+
+r13d :: X64Reg
+r13d = E 13
+
+r14d :: X64Reg
+r14d = E 14
+
+r15d :: X64Reg
+r15d = E 15
+
+xmm0 :: X64Reg
+xmm0 = XMM 0
+
+xmm1 :: X64Reg
+xmm1 = XMM 1
+
+xmm2 :: X64Reg
+xmm2 = XMM 2
+
+xmm3 :: X64Reg
+xmm3 = XMM 3
+
+xmm4 :: X64Reg
+xmm4 = XMM 4
+
+xmm5 :: X64Reg
+xmm5 = XMM 5
+
+xmm6 :: X64Reg
+xmm6 = XMM 6
+
+xmm7 :: X64Reg
+xmm7 = XMM 7
+
+xmm8 :: X64Reg
+xmm8 = XMM 8
+
+xmm9 :: X64Reg
+xmm9 = XMM 9
+
+xmm10 :: X64Reg
+xmm10 = XMM 10
+
+xmm11 :: X64Reg
+xmm11 = XMM 11
+
+xmm12 :: X64Reg
+xmm12 = XMM 12
+
+xmm13 :: X64Reg
+xmm13 = XMM 13
+
+xmm14 :: X64Reg
+xmm14 = XMM 14
+
+xmm15 :: X64Reg
+xmm15 = XMM 15
+
+-- Zero-allocation static physical register selectors.
+physR :: Int -> X64Reg
+physR n = case n of
+  0 -> rax
+  1 -> rcx
+  2 -> rdx
+  3 -> rbx
+  4 -> rsp
+  5 -> rbp
+  6 -> rsi
+  7 -> rdi
+  8 -> r8
+  9 -> r9
+  10 -> r10
+  11 -> r11
+  12 -> r12
+  13 -> r13
+  14 -> r14
+  15 -> r15
+  _ -> R n
+
+physE :: Int -> X64Reg
+physE n = case n of
+  0 -> eax
+  1 -> ecx
+  2 -> edx
+  3 -> ebx
+  4 -> esp
+  5 -> ebp
+  6 -> esi
+  7 -> edi
+  8 -> r8d
+  9 -> r9d
+  10 -> r10d
+  11 -> r11d
+  12 -> r12d
+  13 -> r13d
+  14 -> r14d
+  15 -> r15d
+  _ -> E n
+
+physXMM :: Int -> X64Reg
+physXMM n = case n of
+  0 -> xmm0
+  1 -> xmm1
+  2 -> xmm2
+  3 -> xmm3
+  4 -> xmm4
+  5 -> xmm5
+  6 -> xmm6
+  7 -> xmm7
+  8 -> xmm8
+  9 -> xmm9
+  10 -> xmm10
+  11 -> xmm11
+  12 -> xmm12
+  13 -> xmm13
+  14 -> xmm14
+  15 -> xmm15
+  _ -> XMM n
+
 -- Condition codes match the architectural 4-bit x86_64 cc nibble (0..15).
 -- Adjacent pairs (2k, 2k+1) are exact logical inverses.
 data Cond

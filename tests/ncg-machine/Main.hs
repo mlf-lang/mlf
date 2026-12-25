@@ -13,6 +13,7 @@ module Main where
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Map as Map
 import qualified Bootstrap.NCG.Arm64.Alloc as A
 import qualified Bootstrap.NCG.Arm64.AllocDense as Dense
 import qualified Bootstrap.NCG.Arm64.Fixup as F
@@ -23,8 +24,10 @@ import qualified Bootstrap.NCG.Arm64.LowerMoves as LowerMoves
 import Bootstrap.NCG.Arm64.Physical
 import qualified Bootstrap.NCG.Arm64.Profile as Profile
 import qualified Bootstrap.NCG.Arm64.Select as Select
+import qualified Bootstrap.NCG.Binary as Bin
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
+import qualified Bootstrap.NCG.LinearScan as LS
 import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
@@ -2879,6 +2882,204 @@ checkProfile = do
         then ioReturn ()
         else panic ("incorrect Win64 stack frame size: " ++ showInt frame)
 
+readWordLE :: ByteArray -> Int -> IO Int
+readWordLE bytes offset = do
+  a <- readByteArray bytes offset
+  b <- readByteArray bytes (offset + 1)
+  c <- readByteArray bytes (offset + 2)
+  d <- readByteArray bytes (offset + 3)
+  ioReturn (a + shiftLInt b 8 + shiftLInt c 16 + shiftLInt d 24)
+
+assertEqInt :: String -> Int -> Int -> IO ()
+assertEqInt label expected actual =
+  if expected == actual
+    then ioReturn ()
+    else panic (label ++ ": expected " ++ showInt expected ++ ", got " ++ showInt actual)
+
+assertByteArrayEq :: String -> ByteArray -> ByteArray -> IO ()
+assertByteArrayEq label a b = do
+  la <- lengthByteArray a
+  lb <- lengthByteArray b
+  assertEqInt (label ++ " length") la lb
+  let go i =
+        if i == la
+          then ioReturn ()
+          else do
+            ba <- readByteArray a i
+            bb <- readByteArray b i
+            if ba == bb
+              then go (i + 1)
+              else panic (label ++ " differs at byte " ++ showInt i ++ ": " ++ showInt ba ++ " vs " ++ showInt bb)
+  go 0
+
+assertBytesAt :: String -> ByteArray -> Int -> [Int] -> IO ()
+assertBytesAt label bytes offset expected = case expected of
+  [] -> ioReturn ()
+  x : more -> do
+    actual <- readByteArray bytes offset
+    if actual == x
+      then assertBytesAt label bytes (offset + 1) more
+      else panic (label ++ " byte at " ++ showInt offset ++ ": expected " ++ showInt x ++ ", got " ++ showInt actual)
+
+checkPreseededUndefined :: IO ()
+checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
+  Left err -> panic err
+  Right seededDefs -> do
+    let externBytes = [101, 120, 116, 101, 114, 110, 95, 102, 110, 0]
+        machoExternBytes = 95 : externBytes
+    -- 1. Unreferenced pre-seeded Undefined must be preserved across ELF (x86_64 & Arm64), COFF64, and Mach-O.
+    x86ElfEmpty <- ELF.x86_64ObjectBytes (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    case x86ElfEmpty of
+      Left err -> panic err
+      Right bytes -> do
+        shOff <- readWordLE bytes 40
+        symSize <- readWordLE bytes (shOff + 8 * 64 + 32)
+        symInfo <- readWordLE bytes (shOff + 8 * 64 + 44)
+        strOff <- readWordLE bytes (shOff + 9 * 64 + 24)
+        strSize <- readWordLE bytes (shOff + 9 * 64 + 32)
+        assertEqInt "preseeded x86 ELF symSize (STN_UNDEF + extern_fn)" 48 symSize
+        assertEqInt "preseeded x86 ELF symInfo" 1 symInfo
+        assertEqInt "preseeded x86 ELF strSize" 11 strSize
+        assertBytesAt "preseeded x86 ELF strtab" bytes (strOff + 1) externBytes
+    armElfEmpty <- ELF.objectBytes (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    case armElfEmpty of
+      Left err -> panic err
+      Right bytes -> do
+        shOff <- readWordLE bytes 40
+        symSize <- readWordLE bytes (shOff + 8 * 64 + 32)
+        symInfo <- readWordLE bytes (shOff + 8 * 64 + 44)
+        strOff <- readWordLE bytes (shOff + 9 * 64 + 24)
+        strSize <- readWordLE bytes (shOff + 9 * 64 + 32)
+        assertEqInt "preseeded Arm64 ELF symSize" 48 symSize
+        assertEqInt "preseeded Arm64 ELF symInfo" 1 symInfo
+        assertEqInt "preseeded Arm64 ELF strSize" 11 strSize
+        assertBytesAt "preseeded Arm64 ELF strtab" bytes (strOff + 1) externBytes
+    coffEmpty <- COFF.x86_64ObjectBytes (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    case coffEmpty of
+      Left err -> panic err
+      Right bytes -> do
+        symOff <- readWordLE bytes 8
+        nsyms <- readWordLE bytes 12
+        let strOff = symOff + nsyms * 18
+        strSize <- readWordLE bytes strOff
+        assertEqInt "preseeded COFF nsyms" 1 nsyms
+        assertEqInt "preseeded COFF strSize" 14 strSize
+        assertBytesAt "preseeded COFF strtab" bytes (strOff + 4) externBytes
+        valid <- COFF.validateCOFF64 16777216 bytes
+        case valid of
+          Left err -> panic ("preseeded COFF validateCOFF64: " ++ err)
+          Right () -> ioReturn ()
+    machoEmpty <- objectBytes (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    case machoEmpty of
+      Left err -> panic err
+      Right bytes -> do
+        nsyms <- readWordLE bytes 380
+        strOff <- readWordLE bytes 384
+        strSize <- readWordLE bytes 388
+        nundef <- readWordLE bytes 420
+        assertEqInt "preseeded MachO nsyms" 1 nsyms
+        assertEqInt "preseeded MachO nundef" 1 nundef
+        assertEqInt "preseeded MachO strSize" 16 strSize
+        assertBytesAt "preseeded MachO strtab" bytes (strOff + 1) machoExternBytes
+    -- 2. Cross-section repeated references to a pre-seeded Undefined must NOT double-count string tables
+    --    and must emit objects bit-for-bit identical to objects discovering the symbol via relocations.
+    let buildX86Elf base = do
+          o1 <- ELF.addX86_64Function "caller" Exported [X64.XCallSym "extern_fn", X64.XRet] base
+          o2 <- ELF.addX86_64Static (Static "ptrTab" Exported ReadOnly 8 [Pointer "extern_fn" 0]) o1
+          ELF.addX86_64Static (Static "rwPtr" Local Writable 8 [Pointer "extern_fn" 8]) o2
+        buildArmElf base = do
+          o1 <- ELF.addFunction "caller" Exported [ABL "extern_fn", ARet] base
+          o2 <- ELF.addStatic (Static "ptrTab" Exported ReadOnly 8 [Pointer "extern_fn" 0]) o1
+          ELF.addStatic (Static "rwPtr" Local Writable 8 [Pointer "extern_fn" 8]) o2
+        buildCoff base = do
+          o1 <- COFF.addX86_64Function "caller" Exported [X64.XCallSym "extern_fn", X64.XRet] base
+          o2 <- COFF.addX86_64Static (Static "ptrTab" Exported ReadOnly 8 [Pointer "extern_fn" 0]) o1
+          COFF.addX86_64Static (Static "rwPtr" Local Writable 8 [Pointer "extern_fn" 8]) o2
+        buildMachO base = do
+          o1 <- addFunction "caller" Exported [ABL "extern_fn", ARet] base
+          o2 <- addStatic (Static "ptrTab" Exported ReadOnly 8 [Pointer "extern_fn" 0]) o1
+          addStatic (Static "rwPtr" Local Writable 8 [Pointer "extern_fn" 8]) o2
+    case (buildX86Elf (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob), buildX86Elf ELF.emptyX86_64Object) of
+      (Right seededObj, Right freshObj) -> do
+        rSeeded <- ELF.x86_64ObjectBytes seededObj
+        rFresh <- ELF.x86_64ObjectBytes freshObj
+        case (rSeeded, rFresh) of
+          (Right bSeeded, Right bFresh) -> do
+            shOff <- readWordLE bSeeded 40
+            strSize <- readWordLE bSeeded (shOff + 9 * 64 + 32)
+            assertEqInt "cross-section x86 ELF strSize" 31 strSize
+            assertByteArrayEq "cross-section x86 ELF seeded vs fresh" bFresh bSeeded
+          _ -> panic "cross-section x86 ELF objectBytes failed"
+      _ -> panic "cross-section x86 ELF build failed"
+    case (buildArmElf (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob), buildArmElf ELF.emptyObject) of
+      (Right seededObj, Right freshObj) -> do
+        rSeeded <- ELF.objectBytes seededObj
+        rFresh <- ELF.objectBytes freshObj
+        case (rSeeded, rFresh) of
+          (Right bSeeded, Right bFresh) -> do
+            shOff <- readWordLE bSeeded 40
+            strSize <- readWordLE bSeeded (shOff + 9 * 64 + 32)
+            assertEqInt "cross-section Arm64 ELF strSize" 34 strSize
+            assertByteArrayEq "cross-section Arm64 ELF seeded vs fresh" bFresh bSeeded
+          _ -> panic "cross-section Arm64 ELF objectBytes failed"
+      _ -> panic "cross-section Arm64 ELF build failed"
+    case (buildCoff (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob), buildCoff COFF.emptyX86_64Object) of
+      (Right seededObj, Right freshObj) -> do
+        rSeeded <- COFF.x86_64ObjectBytes seededObj
+        rFresh <- COFF.x86_64ObjectBytes freshObj
+        case (rSeeded, rFresh) of
+          (Right bSeeded, Right bFresh) -> do
+            symOff <- readWordLE bSeeded 8
+            nsyms <- readWordLE bSeeded 12
+            strSize <- readWordLE bSeeded (symOff + nsyms * 18)
+            assertEqInt "cross-section COFF nsyms" 4 nsyms
+            assertEqInt "cross-section COFF strSize" 14 strSize
+            assertByteArrayEq "cross-section COFF seeded vs fresh" bFresh bSeeded
+            valid <- COFF.validateCOFF64 16777216 bSeeded
+            case valid of
+              Left err -> panic ("cross-section COFF validateCOFF64: " ++ err)
+              Right () -> ioReturn ()
+          _ -> panic "cross-section COFF objectBytes failed"
+      _ -> panic "cross-section COFF build failed"
+    case (buildMachO (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob), buildMachO emptyObject) of
+      (Right seededObj, Right freshObj) -> do
+        rSeeded <- objectBytes seededObj
+        rFresh <- objectBytes freshObj
+        case (rSeeded, rFresh) of
+          (Right bSeeded, Right bFresh) -> do
+            strSize <- readWordLE bSeeded 388
+            assertEqInt "cross-section MachO strSize" 40 strSize
+            assertByteArrayEq "cross-section MachO seeded vs fresh" bFresh bSeeded
+          _ -> panic "cross-section MachO objectBytes failed"
+      _ -> panic "cross-section MachO build failed"
+
+checkTouchTableCountGuard :: IO ()
+checkTouchTableCountGuard =
+  let ok =
+        runST
+          ( stBind
+              (newSTArray 2 0)
+              ( \cells ->
+                  let table = LS.Table 0 1 cells
+                   in stBind
+                        (LS.touchTable table 10 1073741823 0 0 False)
+                        ( \r1 ->
+                            stBind
+                              (LS.touchTable table 8 0 4 0 False)
+                              ( \r2 ->
+                                  stBind
+                                    (LS.touchTable table 6 1 0 0 False)
+                                    ( \r3 ->
+                                        stBind
+                                          (LS.touchTable table 4 1073741824 0 0 False)
+                                          (\r4 -> stReturn (r1 && r2 && L.not r3 && L.not r4))
+                                    )
+                              )
+                        )
+              )
+          )
+   in if ok then ioReturn () else panic "LinearScan.touchTable count overflow guard failed"
+
 main :: IO ()
 main = do
   argc <- getArgCount
@@ -2889,6 +3090,8 @@ main = do
   checkPrB3e3HotCold
   checkProfile
   checkDense
+  checkPreseededUndefined
+  checkTouchTableCountGuard
   let funcs = L.append fixture IntegerMatrix.integerMatrix
   if eqString targetArg "aarch64-unknown-linux-gnu"
     then case L.foldEither emitOneElf ELF.emptyObject funcs of
