@@ -2096,6 +2096,20 @@ class ReversedSliceTests(unittest.TestCase):
                                  len(result) * 257 + ord(result[max(x, 0) % len(result)]))
 
 
+class InstanceHelperTests(unittest.TestCase):
+    def test_polymorphic_helper_instances(self):
+        family = 'polymorphic_instance_helpers'
+        for n in (0, 1, 2, 4):
+            source = generate.program(family, n)
+            for method in ('Functor', 'Applicative', 'Monad'):
+                self.assertEqual(source.count(f'instance {method} Cell'), n)
+            self.assertEqual(source.count(':: forall a b. Cell'), n)
+            for x in (-17, 0, 7, 2**63-1):
+                expected = sum(x + i for i in range(1, n + 1))
+                signed = (expected + 2**63) % 2**64 - 2**63
+                self.assertEqual(generate.expected(family, n, x), signed)
+
+
 class LanguageFeatureShapeTests(unittest.TestCase):
     families = ('wide_case', 'class_instances', 'dependency_diamonds', 'state_updates',
                 'strict_product_steps')

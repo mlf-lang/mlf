@@ -74,6 +74,31 @@ entry x = case walk (wrap ''' + str(n) + ''' (Pair (Choice Absent (Leaf x)) (Pai
 ''' + MAIN
 
 
+def polymorphic_instance_helpers(n):
+    declarations = []
+    terms = []
+    for i in range(n):
+        declarations.append(f'''data Cell{i} a = Empty{i} | Filled{i} a;
+chain{i} :: forall a b. Cell{i} a -> (a -> Cell{i} b) -> Cell{i} b;
+chain{i} value next = case value of {{ Empty{i} -> Empty{i}; Filled{i} item -> next item }};
+instance Functor Cell{i} where {{
+  fmap f value = chain{i} value (\\item -> Filled{i} (f item))
+}};
+instance Applicative Cell{i} where {{
+  pure = Filled{i};
+  (<*>) action value = chain{i} action (\\f -> chain{i} value (\\item -> Filled{i} (f item)))
+}};
+instance Monad Cell{i} where {{ (>>=) = chain{i} }};
+step{i} :: Int -> Int;
+step{i} x = case Filled{i} x >>= (\\item -> fmap (addInt {i+1}) (Filled{i} item)) of {{
+  Empty{i} -> 0; Filled{i} answer -> answer
+}};
+''')
+        terms.append(f'(step{i} x)')
+    expr = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
+    return HEADER + ''.join(declarations) + f'entry :: Int -> Int;\nentry x = {expr};\n' + MAIN
+
+
 def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
@@ -1823,6 +1848,8 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
                                 for i in range(n))
         declarations += ''.join(f'apply{i} y = score (addInt y {i});\n' for i in range(n))
         expression = balanced([f'apply{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
+    elif family == 'polymorphic_instance_helpers':
+        return polymorphic_instance_helpers(n)
     elif family == 'class_instances':
         declarations = ('class Score a where { score :: a -> Int };\n'
                         'measure :: forall a. Score a => a -> Int;\nmeasure value = score value;\n')
@@ -2508,6 +2535,10 @@ def expected(family, n, x):
         return (n*x + (-offset if x < 0 else offset) + 2**63) % 2**64 - 2**63
     if family == 'unsigned_evidence_scopes':
         return (n*x + n*(n+1)//2 + 2**63) % 2**64 - 2**63
+    if family == 'polymorphic_instance_helpers':
+        # Every payload reaches its filled branch. The offsets form 1..n.
+        total = n*x + n*(n+1)//2
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'class_instances':
         return x*n*(n+1)//2 + n*(n-1)*(n+1)//3
     if family == 'dependency_diamonds':

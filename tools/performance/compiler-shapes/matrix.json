@@ -64,6 +64,7 @@
     "signed_local_identity": {"label": "Signed local identity", "default": false, "work": "n signed functions each instantiate a resolved local identity at Bool and Int"},
     "inferred_local_identity": {"label": "Inferred local identity", "default": false, "work": "n unsigned functions each instantiate a local identity at Bool and Int, including both branches of a conditional"},
     "unsigned_evidence_scopes": {"label": "Unsigned evidence scopes", "default": false, "work": "n unsigned groups resolve a ground method against n additional visible instances, preserving the first binder for each identity"},
+    "polymorphic_instance_helpers": {"label": "Polymorphic methods over local helpers", "default": false, "matched_zero": true, "work": "n types, each with Functor, Applicative and Monad instances sharing a signed polymorphic helper"},
     "class_instances": {"label": "Typeclass instance selection", "default": true, "work": "one constrained method wrapper used at n distinct concrete types with separate instances"},
     "scoped_ground_method_calls": {"label": "Ground method calls in one scope", "default": false, "matched_zero": true, "work": "one signed function sums n calls to a class method with the same visible instances and distinct integer arguments"},
     "visible_instance_inventory": {"label": "Visible instances at two method calls", "default": false, "work": "two method calls in one signed entry select the first or last of n visible qualified instances using a local identity at Bool and Int"},
