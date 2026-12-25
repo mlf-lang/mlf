@@ -129,23 +129,32 @@ data AdmitTask
 syntaxFailure :: String -> Either String ()
 syntaxFailure what = Left ("binary artifact syntax admission: " ++ what)
 
+dataReservedSet :: Set String
+dataReservedSet = Set.fromList compareString XP.dataReserved
+
 syntaxName :: (Int -> Bool) -> [String] -> String -> Bool
 syntaxName first reserved name = D.identifier first name && not (elem eqString name reserved)
 
 lowerSyntax :: String -> Bool
-lowerSyntax = syntaxName U.isLower Parser.reservedWords
+lowerSyntax name =
+  D.identifier U.isLower name && not (Set.member compareString name Parser.metadataReservedSet)
 
 binderSyntax :: Bool -> String -> Bool
-binderSyntax metadata = syntaxName U.isLower (if metadata then Parser.reservedWords else XP.dataReserved)
+binderSyntax metadata name =
+  D.identifier U.isLower name
+    && not (Set.member compareString name (if metadata then Parser.metadataReservedSet else dataReservedSet))
 
+-- Parser.reservedWords and XP.reservedWords contain only "True" and "False"
+-- among uppercase words, and XP.dataReserved contains none.
 dataConstructorSyntax :: Bool -> String -> Bool
 dataConstructorSyntax metadata name =
   if metadata
-    then upperSyntax name || eqString name "True" || eqString name "False"
-    else builtinSyntax name || syntaxName U.isUpper XP.dataReserved name
+    then D.identifier U.isUpper name
+    else builtinSyntax name || D.identifier U.isUpper name
 
 upperSyntax :: String -> Bool
-upperSyntax = syntaxName U.isUpper Parser.reservedWords
+upperSyntax name =
+  D.identifier U.isUpper name && not (eqString name "True") && not (eqString name "False")
 
 -- Builtin tuple/list names are tokens in both metadata and xMLF grammars.
 builtinSyntax :: String -> Bool
@@ -213,7 +222,7 @@ admit tasks = case tasks of
       XArrow a b -> admit (AdmitType a : AdmitType b : rest)
       XApply a b -> admit (AdmitType a : AdmitType b : rest)
       XCon name arguments ->
-        if builtinSyntax name || syntaxName U.isUpper XP.reservedWords name
+        if builtinSyntax name || upperSyntax name
           then admit (AdmitTypes arguments : rest)
           else syntaxFailure "invalid xMLF type constructor"
       XForall variable bound body -> admit (AdmitVariable variable : AdmitType bound : AdmitType body : rest)
@@ -271,7 +280,7 @@ admit tasks = case tasks of
       XStringTerm _ -> admit rest
       XPrimitive _ arguments -> admit (AdmitTypes arguments : rest)
       XConstructor name arguments ->
-        if builtinSyntax name || syntaxName U.isUpper XP.reservedWords name
+        if builtinSyntax name || upperSyntax name
           then admit (AdmitTypes arguments : rest)
           else syntaxFailure "invalid xMLF constructor"
       XCase body ty alternatives -> admit (AdmitTerm body : AdmitType ty : AdmitAlternatives alternatives : rest)
@@ -287,7 +296,7 @@ admit tasks = case tasks of
     AdmitPattern pattern -> case pattern of
       XDefaultPattern name -> admit (AdmitNames [name] : rest)
       XConstructorPattern name fields ->
-        if builtinSyntax name || syntaxName U.isUpper XP.reservedWords name
+        if builtinSyntax name || upperSyntax name
           then admit (AdmitNames fields : rest)
           else syntaxFailure "invalid pattern constructor"
     AdmitNames values -> case values of
@@ -324,7 +333,7 @@ admit tasks = case tasks of
       Applied name arguments ->
         if ( if metadata
                then metadataBuiltinSyntax name || upperReferenceSyntax name
-               else builtinSyntax name || syntaxName U.isUpper XP.dataReserved name
+               else builtinSyntax name || D.identifier U.isUpper name
            )
           then admit (AdmitFields metadata arguments : rest)
           else syntaxFailure "invalid field constructor"

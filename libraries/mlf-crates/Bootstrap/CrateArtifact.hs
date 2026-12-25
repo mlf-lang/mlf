@@ -618,30 +618,121 @@ eqFrontendMetadata a b =
           && eqList (Equality.eqTriple eqString eqString eqString) a4 b4
           && eqList (Equality.eqTriple eqString (eqList Equality.eqBool) eqString) a5 b5
 
+hashExports es =
+  foldlStrict
+    ( \st (n, entities) ->
+        seq
+          st
+          ( let nLen = stringLength n
+             in seq
+                  nLen
+                  ( let entHash@(Separate.HashState entLen _ _) =
+                          Separate.hashPackStrings (sortStrings (map Separate.entityEncoding entities)) Separate.hashEmpty
+                        innerLen =
+                          Separate.nonNegDecimalLength nLen
+                            + 1
+                            + nLen
+                            + Separate.nonNegDecimalLength entLen
+                            + 1
+                            + entLen
+                        s1 = Separate.hashChar 58 (Separate.hashInt innerLen st)
+                        s2 = Separate.hashText n (Separate.hashChar 58 (Separate.hashInt nLen s1))
+                     in Separate.hashFramedState entHash s2
+                  )
+          )
+    )
+    Separate.hashEmpty
+    (sortPairs es)
+
+hashImports is =
+  foldlStrict
+    ( \st (n, imports) ->
+        seq
+          st
+          ( let nLen = stringLength n
+             in seq
+                  nLen
+                  ( let impHash@(Separate.HashState impLen _ _) =
+                          Separate.hashPackStrings (sortStrings imports) Separate.hashEmpty
+                        innerLen =
+                          Separate.nonNegDecimalLength nLen
+                            + 1
+                            + nLen
+                            + Separate.nonNegDecimalLength impLen
+                            + 1
+                            + impLen
+                        s1 = Separate.hashChar 58 (Separate.hashInt innerLen st)
+                        s2 = Separate.hashText n (Separate.hashChar 58 (Separate.hashInt nLen s1))
+                     in Separate.hashFramedState impHash s2
+                  )
+          )
+    )
+    Separate.hashEmpty
+    (sortPairs is)
+
+hashSourceMetadata ds cs instances =
+  let s1 =
+        foldlStrict
+          (\s d -> seq s (Separate.hashChar 10 (Separate.hashText (D.prettyDeclaration d) s)))
+          Separate.hashEmpty
+          (sortData ds)
+   in seq
+        s1
+        ( let s2 =
+                foldlStrict
+                  (\s c -> seq s (Separate.hashChar 10 (Separate.hashText (Separate.prettyClass c) s)))
+                  s1
+                  (sortClasses cs)
+           in seq
+                s2
+                ( foldlStrict
+                    (\s p -> seq s (Separate.hashChar 10 (Separate.hashText (Separate.prettyInstance (snd p)) s)))
+                    s2
+                    (sortPairs instances)
+                )
+        )
+
+hashBindings bs =
+  foldlStrict (\s (n, ty) -> Separate.hashNameTypePair n ty s) Separate.hashEmpty (sortPairs bs)
+
+hashProtection values =
+  foldlStrict
+    ( \s (name, protected) ->
+        seq
+          s
+          ( let nLen = stringLength name
+             in seq nLen (Separate.hashStringPair name (if protected then "true" else "false") s)
+          )
+    )
+    Separate.hashEmpty
+    (sortPairs values)
+
+hashSemanticDependencies exported modules deps =
+  if any (\entity -> not (elem eqString (Modules.owner entity) modules)) exported
+    then
+      foldlStrict
+        (\s (name, _, semantic) -> Separate.hashStringPair name semantic s)
+        Separate.hashEmpty
+        (sortDependencies deps)
+    else Separate.hashEmpty
+
 semanticFingerprint iface =
   let exported = concatMap snd (crateExports iface)
       publicNames = exportedBindingNames iface
-   in let public = filter (\p -> Set.member compareString (fst p) publicNames) (crateBindings iface)
-       in let fields =
-                ["MLF-CRATE-SEMANTICS-6", crateId iface, encodeExports (crateExports iface), encodeImports (crateImports iface), sourceMetadata (crateData iface) (crateClasses iface) (crateInstances iface), Separate.pack (map fst (sortPairs (crateInstances iface))), unlines (map D.prettyDeclaration (sortData (crateLoweredData iface))), encodeBindings public]
-           in Separate.fingerprint
-                ( Separate.pack
-                    ( append
-                        fields
-                        [ encodeProtection
-                            (filter (\entry -> Set.member compareString (fst entry) publicNames) (crateProtection iface)),
-                          Separate.pack
-                            ( if any (\entity -> not (elem eqString (Modules.owner entity) (crateModules iface))) exported
-                                then
-                                  map
-                                    (\(name, _, semantic) -> Separate.pack [name, semantic])
-                                    (sortDependencies (crateDependencies iface))
-                                else []
-                            ),
-                          encodeFrontendMetadata (crateFrontend iface)
-                        ]
-                    )
-                )
+      public = filter (\p -> Set.member compareString (fst p) publicNames) (crateBindings iface)
+      publicProtection = filter (\entry -> Set.member compareString (fst entry) publicNames) (crateProtection iface)
+      s0 = Separate.hashFramedText "MLF-CRATE-SEMANTICS-6" Separate.hashInitial
+      s1 = Separate.hashFramedText (crateId iface) s0
+      s2 = Separate.hashFramedState (hashExports (crateExports iface)) s1
+      s3 = Separate.hashFramedState (hashImports (crateImports iface)) s2
+      s4 = Separate.hashFramedState (hashSourceMetadata (crateData iface) (crateClasses iface) (crateInstances iface)) s3
+      s5 = Separate.hashFramedState (Separate.hashPackStrings (map fst (sortPairs (crateInstances iface))) Separate.hashEmpty) s4
+      s6 = Separate.hashFramedState (Separate.hashUnlines (map D.prettyDeclaration (sortData (crateLoweredData iface))) Separate.hashEmpty) s5
+      s7 = Separate.hashFramedState (hashBindings public) s6
+      s8 = Separate.hashFramedState (hashProtection publicProtection) s7
+      s9 = Separate.hashFramedState (hashSemanticDependencies exported (crateModules iface) (crateDependencies iface)) s8
+      s10 = Separate.hashFramedText (encodeFrontendMetadata (crateFrontend iface)) s9
+   in Separate.hashFingerprintFinish s10
 
 encodeProtection values =
   Separate.pack
@@ -1824,7 +1915,53 @@ dependencyClosure interfaces trail done pending =
 -- imports which do not become term parameters. Body and private value
 -- changes are excluded from this semantic fingerprint. A fresh consumer
 -- can publish updated dependency metadata while reusing its SCC queries.
-validateDependencies interfaces = validateDependencyContracts (M.map dependencyContract interfaces)
+validateDependenciesMany interfaces ordered =
+  let checkOne seen iface =
+        foldEither
+          ( \memo dependency ->
+              let depId = dependencyId dependency
+               in case M.lookup compareString depId memo of
+                    Just (actual, digest) -> do
+                      ensure
+                        (eqString (crateId actual) depId)
+                        "crate dependency identity mismatch"
+                      ensure
+                        (eqString (dependencySemantic dependency) digest)
+                        ( "stale crate dependency interface: "
+                            ++ ( crateId iface
+                                   ++ ( " requires a different "
+                                          ++ (depId ++ ("; recompile " ++ crateId iface))
+                                      )
+                               )
+                        )
+                      Right memo
+                    Nothing ->
+                      case M.lookup compareString depId interfaces of
+                        Nothing -> Left ("missing crate dependency: " ++ depId)
+                        Just actual -> do
+                          ensure
+                            (eqString (crateId actual) depId)
+                            "crate dependency identity mismatch"
+                          let digest = semanticFingerprint actual
+                          ensure
+                            (eqString (dependencySemantic dependency) digest)
+                            ( "stale crate dependency interface: "
+                                ++ ( crateId iface
+                                       ++ ( " requires a different "
+                                              ++ (depId ++ ("; recompile " ++ crateId iface))
+                                          )
+                                   )
+                            )
+                          Right (M.insert compareString depId (actual, digest) memo)
+          )
+          seen
+          (crateDependencies iface)
+   in mapEither (\_ -> ()) (foldEither checkOne M.empty ordered)
+
+validateDependencies interfaces iface =
+  mapEither
+    (\_ -> map (\_ -> ()) (crateDependencies iface))
+    (validateDependenciesMany interfaces [iface])
 
 -- Map values are lazy. Each immutable interface owns one fingerprint thunk
 -- for this graph traversal, even if several importers require it. Still
@@ -2432,7 +2569,7 @@ linkedObjectParts initial prelinked objects root = do
   ensure
     (all (\identity -> elem eqString identity (map crateId ordered)) ready)
     "prelinked crate is outside the dependency closure"
-  traverseEither (validateDependencies byName) ordered
+  validateDependenciesMany byName ordered
   traverseEither (validateExportBoundary byName) ordered
   validateLayouts ordered
   let layouts =
@@ -4719,7 +4856,10 @@ envelopeDependencyFingerprint table actual = case M.lookup compareString (crateI
 -- Native providers and open objects use ordinary interface contracts. If
 -- even one bounded envelope is present, keep its exact pairing checks and
 -- per-operation accounting for the entire mixed closure.
-validateLinkDependencies interfaces = validateLinkContracts (M.map dependencyContract interfaces) interfaces
+validateLinkDependencies interfaces table ordered =
+  if M.null table
+    then mapEither (\_ -> table) (validateDependenciesMany interfaces ordered)
+    else foldEither (envelopeValidateDependencies interfaces) table ordered
 
 -- Both maps must describe the same set of immutable interfaces. Call
 -- validateLinkDependencies when starting from plain input metadata.
@@ -5268,7 +5408,6 @@ openInterfaceDependencies available =
         uniqueNames "supplied crate identity" (map crateId available)
         mapM_ validateInterface available
       supplied = interfaceMap available
-      checkDependencies = validateDependencies supplied
    in \iface -> do
         admitted
         case M.lookup compareString (crateId iface) supplied of
@@ -5282,7 +5421,7 @@ openInterfaceDependencies available =
         -- above. The caller's root may be separate and still needs checking.
         closure <- dependencyClosure supplied [crateId iface] [] (map dependencyId (crateDependencies iface))
         validateInterface iface
-        _ <- traverseEither checkDependencies (iface : closure)
+        _ <- validateDependenciesMany supplied (iface : closure)
         _ <- traverseEither (validateExportBoundary supplied) (iface : closure)
         Right closure
 
@@ -5560,6 +5699,13 @@ openPackageMetadataUsing receipts iface dependencies = do
 
 makeOpenObject = makeOpenObjectWithReceipts M.empty
 
+-- In-memory source-root compilation never writes a .mlfco file. Keep the
+-- exact OpenCrateObject shape and fragment list without encoding a binary
+-- wire package; writeOpenObjectUsing rejects TransientPackage explicitly.
+makeTransientOpenObject iface _ fragments =
+  let package = Open.makeTransientPackage fragments
+   in ioReturn (Right (OpenCrateObject (withObjectFingerprint iface (Open.packageHash package)) package))
+
 makeOpenObjectWithReceipts receipts iface dependencies fragments = do
   metadata <- openPackageMetadataReceiptUsing receipts iface dependencies
   compatibility <- Open.compatibilityIdentity
@@ -5597,28 +5743,31 @@ publishMetadata path iface = do
           ioReturn (Right (PublishedMetadata bytes admitted))
 
 writeOpenObjectUsing publish prefix iface package = do
-  actual <- case Open.cachedMetadata (openMetadataFields iface) package of
-    Just digest -> ioReturn (Right digest)
-    Nothing -> openMetadata iface
-  case do
-    digest <- actual
-    manifest <- Separate.unpack (Open.packageMetadata package)
-    ensure
-      ( (case manifest of root : _ -> eqString root digest; [] -> False)
-          && eqString (crateObjectFingerprint iface) (Open.packageHash package)
-      )
-      "open object interface association changed"
-    validateInterface iface
-    validateOpenOwners iface package
-    -- validateInterface proved these names unique. A caller may still
-    -- omit, repeat or reorder groups. Compare in fragment order, not in
-    -- the canonical order used to encode each owner.
-    let names = concatMap (\(_, fragment) -> map (compose X.nameHint fst) (Open.bindings fragment)) (Open.packageFragments package)
-    ensure (eqList eqString names (map fst (crateBindings iface))) "open crate binding inventory mismatch" of
+  case Open.packageBytesChecked package of
     Left e -> ioReturn (Left e)
-    Right _ -> do
-      written <- Storage.writeRawAtomic (prefix ++ ".mlfco") (Open.packageBytes package)
-      case written of { Left e -> ioReturn (Left e); Right _ -> publish (prefix ++ ".mlfci") iface }
+    Right bytes -> do
+      actual <- case Open.cachedMetadata (openMetadataFields iface) package of
+        Just digest -> ioReturn (Right digest)
+        Nothing -> openMetadata iface
+      case do
+        digest <- actual
+        manifest <- Separate.unpack (Open.packageMetadata package)
+        ensure
+          ( (case manifest of root : _ -> eqString root digest; [] -> False)
+              && eqString (crateObjectFingerprint iface) (Open.packageHash package)
+          )
+          "open object interface association changed"
+        validateInterface iface
+        validateOpenOwners iface package
+        -- validateInterface proved these names unique. A caller may still
+        -- omit, repeat or reorder groups. Compare in fragment order, not in
+        -- the canonical order used to encode each owner.
+        let names = concatMap (\(_, fragment) -> map (compose X.nameHint fst) (Open.bindings fragment)) (Open.packageFragments package)
+        ensure (eqList eqString names (map fst (crateBindings iface))) "open crate binding inventory mismatch" of
+        Left e -> ioReturn (Left e)
+        Right _ -> do
+          written <- Storage.writeRawAtomic (prefix ++ ".mlfco") bytes
+          case written of { Left e -> ioReturn (Left e); Right _ -> publish (prefix ++ ".mlfci") iface }
 
 -- Reject ambiguous or overbroad supplied contexts before building their map.
 -- The root in the initial trail also rejects dependency cycles through it.
@@ -5643,7 +5792,7 @@ validateOpenDependencies iface dependencies = do
   ensure
     (length closure == length dependencies)
     "open crate dependency context contains unreachable crates"
-  _ <- traverseEither (validateDependencies byName) (iface : closure)
+  _ <- validateDependenciesMany byName (iface : closure)
   _ <- traverseEither (validateExportBoundary byName) (iface : closure)
   Right closure
 

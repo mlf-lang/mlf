@@ -419,7 +419,7 @@ compilePreparedSourceRoot storage spec interfaces names prepared = do
       storage
       ( \begin compiler ->
           checkCrateGroups
-            Artifact.makeOpenObject
+            Artifact.makeTransientOpenObject
             begin
             compiler
             False

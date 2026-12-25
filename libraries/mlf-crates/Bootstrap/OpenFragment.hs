@@ -52,10 +52,12 @@ module Bootstrap.OpenFragment
     Package,
     makePackage,
     makeCheckedPackage,
+    makeTransientPackage,
     readPackage,
     readPackageProfiled,
     packageFragments,
     packageBytes,
+    packageBytesChecked,
     packageHash,
     packageMetadata,
     packageFamily,
@@ -1544,17 +1546,39 @@ makeMetadataReceipt fields = case Structure.crateMetadataParts fields of
 
 metadataReceiptHash (MetadataReceipt _ _ _ digest) = digest
 
-data Package = Package String [(String, Fragment)] ByteArray String (Maybe MetadataReceipt)
+data PackagePayload
+  = PackedPackage ByteArray
+  | TransientPackage
+
+data Package = Package String [(String, Fragment)] PackagePayload String (Maybe MetadataReceipt)
 
 packageMetadata (Package metadata _ _ _ _) = metadata
 
 packageFragments (Package _ fragments _ _ _) = fragments
 
-packageBytes (Package _ _ bytes _ _) = bytes
+packageBytes (Package _ _ payload _ _) = case payload of
+  PackedPackage bytes -> bytes
+  TransientPackage -> panic "transient open package has no serialized bytes"
+
+packageBytesChecked :: Package -> Either String ByteArray
+packageBytesChecked (Package _ _ payload _ _) = case payload of
+  PackedPackage bytes -> Right bytes
+  TransientPackage -> Left "transient open package cannot be serialized to disk"
 
 packageHash (Package _ _ _ digest _) = digest
 
-withMetadataReceipt receipt (Package metadata fragments bytes digest _) = do
+makeTransientPackage :: [(String, Fragment)] -> Package
+makeTransientPackage fragments =
+  let st0 = Separate.hashFramedText "MLF-TRANSIENT-OPEN-1" Separate.hashInitial
+      st1 =
+        foldlStrict
+          (\st (label, fragment) -> Separate.hashStringPair label (fingerprint fragment) st)
+          st0
+          fragments
+      digest = Separate.hashFingerprintFinish st1
+   in seq digest (Package "" fragments TransientPackage digest Nothing)
+
+withMetadataReceipt receipt (Package metadata fragments payload digest _) = do
   manifest <- Separate.unpack metadata
   ensure
     ( case manifest of
@@ -1562,7 +1586,7 @@ withMetadataReceipt receipt (Package metadata fragments bytes digest _) = do
         [] -> False
     )
     "open object metadata receipt mismatch"
-  Right (Package metadata fragments bytes digest (Just receipt))
+  Right (Package metadata fragments payload digest (Just receipt))
 
 cachedMetadata fields (Package _ _ _ _ receipt) = cachedMetadataReceipt fields receipt
 
@@ -1679,20 +1703,17 @@ hashSyntaxBudget remaining value =
           )
     )
 
-hashSyntaxBudgetChecked remaining value =
-  case W.planLayoutRootBounded W.defaultLimits remaining [value] of
+hashSyntaxBudgetChecked remaining value = do
+  encoded <- W.encodeRootBoundedWithWork W.defaultLimits remaining 6 [value]
+  case encoded of
     Left message -> ioReturn (Left message)
-    Right (W.PlannedTables geometry tables, used) ->
+    Right (bytes, used) ->
       if used < 0 || used > remaining
         then ioReturn (Left "open crate reference-work accounting mismatch")
         else do
-          encoded <- W.encodeTablesOwned 6 geometry tables
-          case encoded of
-            Left message -> ioReturn (Left message)
-            Right bytes -> do
-              digest <- byteArrayDigest bytes
-              let next = remaining - used
-              seq next (ioReturn (Right (digest, next)))
+          digest <- byteArrayDigest bytes
+          let next = remaining - used
+          seq next (ioReturn (Right (digest, next)))
 
 -- Retain bounded, fully validated syntax values within one package pass.
 -- Equal references have identical canonical bytes, and still consume their
@@ -2109,7 +2130,7 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                                 let linked = case plans of
                                       Just table -> attachLinkViews graph table fragments
                                       Nothing -> fragments
-                                Right (Package metadata linked bytes digest Nothing)
+                                Right (Package metadata linked (PackedPackage bytes) digest Nothing)
                             )
                         )
 
@@ -2380,7 +2401,7 @@ makePackageWith spines compiler metadata fragments = do
                 Left message -> ioReturn (Left message)
                 Right (bytes, rows) -> do
                   digest <- byteArrayDigest bytes
-                  ioReturn (Right (Package metadata rows bytes digest Nothing))
+                  ioReturn (Right (Package metadata rows (PackedPackage bytes) digest Nothing))
 
 referenceList graph index = do
   let pair source field = do

@@ -8,17 +8,25 @@ import System.Directory (canonicalizePath, createDirectory, doesFileExist, getTe
                          removeDirectoryRecursive, removeFile)
 import System.IO (hClose, openBinaryTempFile)
 import qualified Bootstrap.ArtifactStorage as Storage
+import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as Codegen
+import qualified Bootstrap.CrateGraph as CrateGraph
+import qualified Bootstrap.Data as D
 import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.LLVM.Codegen as LLVM
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.OpenFragment as Open
+import qualified Bootstrap.PreparedLibraries as PreparedLibraries
+import qualified Bootstrap.PreparedLibraryLiteral as PreparedLibraryLiteral
+import qualified Bootstrap.QueryGraph as QueryGraph
 import qualified Bootstrap.Separate as Separate
+import qualified Bootstrap.Set as Set
+import qualified Bootstrap.Std as Std
 import qualified Bootstrap.X.Pretty as Pretty
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
@@ -957,6 +965,446 @@ track4b1Checks = do
   sameSyntaxBoom "SyntaxMemo second VInt forces first VInt first" "first-int" (Wire.VNode 422 [Wire.VInt (error "first-int"), Wire.VInt (error "second-int")])
   sameSyntaxBoom "SyntaxMemo second VBits forces first VBits first" "first-bits" (Wire.VNode 422 [Wire.VBits (error "first-bits"), Wire.VBits (error "second-bits")])
   sameSyntaxBoom "SyntaxMemo cross VBits then VInt forces VInt first" "lazy-int" (Wire.VNode 422 [Wire.VBits (error "lazy-bits"), Wire.VInt (error "lazy-int")])
+  -- 5) Wave 2A transient open packages preserve fragments and deterministic digest without wire encoding,
+  --    and both Open.packageBytesChecked and Artifact.writeOpenObject explicitly reject disk serialization.
+  let tPkg = Open.makeTransientPackage [("a", fragA), ("b", fragB)]
+  need "transient package fragments mismatch"
+    (map (Open.fingerprint . snd) (Open.packageFragments tPkg) == map Open.fingerprint [fragA, fragB])
+  need "transient package hash must be non-empty" (P.stringLength (Open.packageHash tPkg) > 0)
+  need "Open.packageBytesChecked must reject TransientPackage" $ case Open.packageBytesChecked tPkg of
+    T.Left msg -> P.eqString msg "transient open package cannot be serialized to disk"
+    T.Right _ -> False
+  builtinObj <- ok Artifact.builtinPrelude
+  writeRes <- Artifact.writeOpenObject "/tmp/mlf-transient-must-not-write" (Artifact.objectInterface builtinObj) tPkg
+  need "Artifact.writeOpenObject must reject TransientPackage" $ case writeRes of
+    T.Left msg -> P.eqString msg "transient open package cannot be serialized to disk"
+    T.Right _ -> False
+  -- 6) Test A: Streaming Artifact.semanticFingerprint differential parity against
+  --    reference Separate.pack formula (real Builtin Prelude + synthetic rich Unicode/cross-crate interface).
+  let refSemanticFingerprint iface =
+        let exported = concatMap snd (Artifact.crateExports iface)
+            publicNames = Artifact.exportedBindingNames iface
+            public = filter (\p -> Set.member P.compareString (fst p) publicNames) (Artifact.crateBindings iface)
+            publicProt = filter (\entry -> Set.member P.compareString (fst entry) publicNames) (Artifact.crateProtection iface)
+            fields =
+              [ "MLF-CRATE-SEMANTICS-6",
+                Artifact.crateId iface,
+                Artifact.encodeExports (Artifact.crateExports iface),
+                Artifact.encodeImports (Artifact.crateImports iface),
+                Artifact.sourceMetadata (Artifact.crateData iface) (Artifact.crateClasses iface) (Artifact.crateInstances iface),
+                Separate.pack (map fst (Artifact.sortPairs (Artifact.crateInstances iface))),
+                Std.unlines (map D.prettyDeclaration (Artifact.sortData (Artifact.crateLoweredData iface))),
+                Artifact.encodeBindings public,
+                Artifact.encodeProtection publicProt,
+                Separate.pack
+                  ( if any (\entity -> not (Std.elem P.eqString (Modules.owner entity) (Artifact.crateModules iface))) exported
+                      then
+                        map
+                          (\(name, _, semantic) -> Separate.pack [name, semantic])
+                          (Artifact.sortDependencies (Artifact.crateDependencies iface))
+                      else []
+                  ),
+                Artifact.encodeFrontendMetadata (Artifact.crateFrontend iface)
+              ]
+         in Separate.fingerprint (Separate.pack fields)
+      builtinIface = Artifact.objectInterface builtinObj
+  need "streaming semanticFingerprint diverged on Builtin Prelude"
+    (P.eqString (Artifact.semanticFingerprint builtinIface) (refSemanticFingerprint builtinIface))
+  let entLocal = Modules.Entity "Mod\x03b1" "val\x03b2" Modules.Value
+      entForeign = Modules.Entity "ForeignMod" "reexp" Modules.Value
+      richData = T.DataDeclK "Box\x03b1" [("a", T.Star)] [T.ConstructorDecl "MkBox" [T.Parameter "a"]]
+      richClass = T.SClassDecl "Show\x03b1" [("a", T.Star)] [] [("show\x03b1", T.STVar "a")]
+      richInst = T.SInstanceDecl [] [] "Show\x03b1" [T.SCon "Int" []] [("show\x03b1", T.SVar "x")]
+      richFrontend =
+        Modules.FrontendMetadata
+          [(entLocal, T.InfixLeft 6)]
+          [T.TypeSynonymDecl "Syn\x03b1" [("a", T.Star)] (T.STVar "a")]
+          [("NT", "MkNT", "Int")]
+          [("Rec", "MkRec", ["f1", "f2"])]
+          [("Show\x03b1", "show\x03b1", "defShow")]
+          [("MkBox", [True], "Box\x03b1")]
+      richIface =
+        Artifact.CrateInterface
+          "crate:\x03b1\x03b2-\x4e2d\x6587/1.0"
+          [("dep-b", "/abs/dep-b.mlfci", "sem-b"), ("dep-a", "/abs/dep-a.mlfci", "sem-a")]
+          ["Mod\x03b1"]
+          [("Mod\x03b1", [entLocal, entForeign])]
+          [("Mod\x03b1", ["ForeignMod", "Prelude"])]
+          [richData]
+          [richClass]
+          [("inst_1", richInst)]
+          [richData]
+          [(Artifact.definitionName "crate:\x03b1\x03b2-\x4e2d\x6587/1.0" entLocal, intTy), ("private_binding", boolTy)]
+          "entry_main"
+          "obj-hash-123"
+          [(Artifact.definitionName "crate:\x03b1\x03b2-\x4e2d\x6587/1.0" entLocal, True), ("private_binding", False)]
+          richFrontend
+  need "streaming semanticFingerprint diverged on rich Unicode/cross-crate interface"
+    (P.eqString (Artifact.semanticFingerprint richIface) (refSemanticFingerprint richIface))
+  -- 7) Test B: Bitstream flat path parity (encode vs encodeAtoms), first-scalar laziness,
+  --    and wide 5000-symbol bulk table under 2 MiB C-stack.
+  let bsVals =
+        [ Wire.VNode 70 [Wire.VNode 31 [Wire.VInt 1, Wire.VText "x"]],
+          Wire.VNode 81 [Wire.VNode 32 [Wire.VInt 2], Wire.VNode 1 []],
+          Wire.VNode 82 [Wire.VText "sym-\x03b1", Wire.VNode 1 []],
+          Wire.VNode 9 [Wire.VInt (-42), Wire.VBits 123456789, Wire.VText "plain", Wire.VNode 1 [], Wire.VNode 2 [Wire.VInt 7]]
+        ]
+  bsPlain <- Wire.encode Wire.defaultLimits 11 bsVals >>= ok
+  bsAtoms <- Wire.encodeAtoms Structure.termAtomShapes Wire.defaultLimits 11 bsVals >>= ok
+  bsEq <- P.byteArrayEqual bsPlain bsAtoms
+  need "Bitstream flat encode vs encodeAtoms byte mismatch" bsEq
+  _ <- Wire.decodeGraph Wire.defaultLimits 11 bsPlain >>= ok
+  let checkLazyTag label val = do
+        r <- Wire.encode Wire.defaultLimits 11 [val]
+        case r of
+          T.Left msg -> need label (P.eqString msg "binary constructor tag out of range")
+          T.Right _ -> fail (label ++ ": unexpectedly succeeded")
+  checkLazyTag "Bitstream lazy first VInt before invalid tag"
+    (Wire.VNode 422 [Wire.VInt (error "early-bs-int"), Wire.VNode (-1) []])
+  checkLazyTag "Bitstream lazy first VBits before invalid tag"
+    (Wire.VNode 422 [Wire.VBits (error "early-bs-bits"), Wire.VNode (-1) []])
+  let wideSyms = [Wire.VNode 1 [Wire.VText (H.literal ("wide-sym-" ++ show i)) | i <- [0 .. 4999 :: Int]]]
+  wideBytes <- Wire.encode Wire.defaultLimits 11 wideSyms >>= ok
+  _ <- Wire.decodeGraph Wire.defaultLimits 11 wideBytes >>= ok
+  -- 8) Test C (P1 #1, #2, #3, #4, #5 & P2): Security, first-error/laziness order,
+  --    transient literal rejection, lazy dependency tails, contract hash parity,
+  --    and old-vs-new Bitstream writer differential checks across 4 MiB +/- 1 & UTF-8.
+  let builtinId = Artifact.crateId builtinIface
+      realBuiltinSem = Artifact.semanticFingerprint builtinIface
+      mkDepObj depSem =
+        let depIface =
+              Artifact.CrateInterface
+                "crate:wave2d-dep"
+                [(builtinId, "/builtin/prelude.mlfci", depSem)]
+                ["Wave2D"]
+                []
+                []
+                []
+                []
+                []
+                []
+                []
+                "missing-entry"
+                (Open.packageHash tPkg)
+                []
+                Modules.emptyFrontendMetadata
+         in Artifact.OpenCrateObject depIface tPkg
+  -- P1 #1: linkCheckedObjects rejects forged digest and accepts real digest (no bare contract bypass API).
+  need "linkCheckedObjects must reject mismatched dependency digest" $
+    case Artifact.linkCheckedObjects [builtinObj, mkDepObj "forged-sem"] "crate:wave2d-dep" of
+      T.Left msg -> P.eqString (P.stringSlice msg 0 32) "stale crate dependency interface"
+      T.Right _ -> False
+  need "linkCheckedObjects must admit valid dependency digest" $
+    case Artifact.linkCheckedObjects [builtinObj, mkDepObj realBuiltinSem] "crate:wave2d-dep" of
+      T.Left msg -> not (P.eqString (P.stringSlice msg 0 32) "stale crate dependency interface")
+      T.Right _ -> True
+  -- P1 #2: semanticFingerprint strict left-to-right first-error order & fingerprintAppend/encodingAppend semantics.
+  let expectBoom :: String -> String -> a -> IO ()
+      expectBoom label want expr = do
+        r <- try (evaluate expr)
+        case r of
+          Left (ErrorCall msg) -> need (label ++ " (got: " ++ msg ++ ")") (msg == want)
+          Right _ -> fail (label ++ ": expected error " ++ want)
+      baseIface =
+        Artifact.CrateInterface
+          "crate:order"
+          []
+          ["M"]
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          ""
+          "h"
+          []
+          Modules.emptyFrontendMetadata
+  expectBoom "semanticFingerprint crateId before crateExports" "id" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface (error "id") [] ["M"] (error "exports") [] [] [] [] [] [] "" "h" [] Modules.emptyFrontendMetadata)
+  expectBoom "semanticFingerprint export module name before entities" "exp-mod" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface "c" [] ["M"] [(error "exp-mod", error "exp-ents")] [] [] [] [] [] [] "" "h" [] Modules.emptyFrontendMetadata)
+  expectBoom "semanticFingerprint import module name before list" "imp-mod" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface "c" [] ["M"] [] [(error "imp-mod", error "imp-list")] [] [] [] [] [] "" "h" [] Modules.emptyFrontendMetadata)
+  expectBoom "semanticFingerprint data before classes and instances" "data-err" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface "c" [] ["M"] [] [] [error "data-err"] [error "class-err"] [error "inst-err"] [] [] "" "h" [] Modules.emptyFrontendMetadata)
+  expectBoom "semanticFingerprint classes before instances" "class-err" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface "c" [] ["M"] [] [] [] [error "class-err"] [error "inst-err"] [] [] "" "h" [] Modules.emptyFrontendMetadata)
+  expectBoom "hashNameTypePair name before type" "bind-name" $
+    Separate.hashNameTypePair (error "bind-name") (error "bind-ty") Separate.hashInitial
+  expectBoom "hashStringPair key before value" "prot-name" $
+    Separate.hashStringPair (error "prot-name") (error "prot-val") Separate.hashInitial
+  expectBoom "semanticFingerprint binding name before type" "bind-name" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface "c" [] ["M"] [("M", [Modules.Entity "M" "v" Modules.Value])] [] [] [] [] [] [(error "bind-name", error "bind-ty")] "" "h" [] Modules.emptyFrontendMetadata)
+  expectBoom "semanticFingerprint protection name before bool" "prot-name" $
+    Artifact.semanticFingerprint
+      (Artifact.CrateInterface "c" [] ["M"] [("M", [Modules.Entity "M" "v" Modules.Value])] [] [] [] [] [] [] "" "h" [(error "prot-name", error "prot-bool")] Modules.emptyFrontendMetadata)
+  expectBoom "fingerprintAppend powerA before B" "A" $
+    Separate.fingerprintAppend (1, error "B") (error "A", 1, 0, 0)
+  need "encodingLength . encodingAppend must remain lazy in powerA" $
+    Separate.encodingLength (Separate.encodingAppend (Separate.FingerprintEncoding 1 (error "pa") 1 0 0) Separate.encodingEmpty) == 1
+  forM_ [(2147483647 :: Int, 0 :: Int), (2147483649 :: Int, 2 :: Int)] $ \(pA, wantPA) ->
+    case Separate.encodingAppend (Separate.FingerprintEncoding 1 (fromIntegral pA) 1 1 1) (Separate.FingerprintEncoding 1 1 1 0 0) of
+      Separate.FingerprintEncoding _ outPA _ _ _ ->
+        need ("encodingAppend non-canonical powerA=" ++ show pA) (outPA == fromIntegral wantPA)
+  -- P1 #3: PreparedLibraryLiteral.rawLibraryPieces rejects TransientPackage with Left (no panic).
+  let emptyTPkg = Open.makeTransientPackage []
+      validTIface =
+        Artifact.CrateInterface
+          "crate:transient-literal-neg"
+          []
+          ["TMod"]
+          [("TMod", [])]
+          [("TMod", [])]
+          []
+          []
+          []
+          []
+          []
+          ""
+          (Open.packageHash emptyTPkg)
+          []
+          Modules.emptyFrontendMetadata
+      tRawLib =
+        PreparedLibraries.RawLibrary
+          "transient-id"
+          "transient-schema"
+          T.NoImplicitPrelude
+          []
+          [PreparedLibraries.LibraryObject "meta" (Open.packageHash emptyTPkg) (Artifact.OpenCrateObject validTIface emptyTPkg)]
+          []
+  rawLitRes <- PreparedLibraryLiteral.rawLibraryPieces tRawLib
+  need "PreparedLibraryLiteral.rawLibraryPieces must return Left on TransientPackage" $ case rawLitRes of
+    T.Left msg -> P.eqString msg "transient open package cannot be serialized to disk"
+    T.Right _ -> False
+  -- P1 #4: Lazy dependency tail checks (no forcing of late tail or unrelated interfaces).
+  let nonEmptyIfaces = Artifact.interfaceMap [builtinIface, baseIface]
+      lazyMissingIface =
+        Artifact.CrateInterface
+          "crate:lazy-tail"
+          (("missing", "/m", "s") : error "late")
+          ["M"]
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          ""
+          "h"
+          []
+          Modules.emptyFrontendMetadata
+  need "validateDependencies must fail on missing dep without forcing late tail" $
+    case Artifact.validateDependencies nonEmptyIfaces lazyMissingIface of
+      T.Left msg -> P.eqString msg "missing crate dependency: missing"
+      T.Right _ -> False
+  need "validateLinkDependencies must fail on missing dep without forcing late tail" $
+    case Artifact.validateLinkDependencies nonEmptyIfaces M.empty [lazyMissingIface] of
+      T.Left msg -> P.eqString msg "missing crate dependency: missing"
+      T.Right _ -> False
+  -- Single-edge validateDependencies compatibility (Right [()]) and validateDependenciesMany
+  -- per-call isolation (A -> missing, A -> A' stale, and multi-edge verification in one round).
+  let validDepIface = Artifact.objectInterface (mkDepObj realBuiltinSem)
+      staleDepIface = Artifact.objectInterface (mkDepObj "forged-sem")
+      mutatedBuiltinIface =
+        Artifact.CrateInterface
+          builtinId
+          (Artifact.crateDependencies builtinIface)
+          (Artifact.crateModules builtinIface)
+          (Artifact.crateExports builtinIface)
+          (Artifact.crateImports builtinIface)
+          (Artifact.crateData builtinIface)
+          (Artifact.crateClasses builtinIface)
+          (Artifact.crateInstances builtinIface)
+          (Artifact.crateLoweredData builtinIface)
+          (Artifact.crateBindings builtinIface)
+          (Artifact.crateEntry builtinIface)
+          (Artifact.crateObjectFingerprint builtinIface)
+          (Artifact.crateProtection builtinIface)
+          richFrontend
+      multiEdgeSameDepIface =
+        Artifact.CrateInterface
+          "crate:multi-edge-same-dep"
+          [(builtinId, "/builtin/prelude.mlfci", realBuiltinSem), (builtinId, "/builtin/prelude.mlfci", "forged-sem")]
+          ["Wave2D"]
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          ""
+          (Open.packageHash tPkg)
+          []
+          Modules.emptyFrontendMetadata
+      validDepIface2 =
+        Artifact.CrateInterface
+          "crate:wave2d-dep-2"
+          [(builtinId, "/builtin/prelude.mlfci", realBuiltinSem)]
+          ["Wave2D2"]
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          ""
+          (Open.packageHash tPkg)
+          []
+          Modules.emptyFrontendMetadata
+  need "mutatedBuiltinIface must differ in semanticFingerprint"
+    (not (P.eqString (Artifact.semanticFingerprint mutatedBuiltinIface) realBuiltinSem))
+  need "validateDependencies single-edge must return Right [()]" $
+    case Artifact.validateDependencies (Artifact.interfaceMap [builtinIface]) validDepIface of
+      T.Right [()] -> True
+      _ -> False
+  need "validateDependenciesMany round 1 with A must succeed" $
+    case Artifact.validateDependenciesMany (Artifact.interfaceMap [builtinIface]) [validDepIface] of
+      T.Right () -> True
+      T.Left _ -> False
+  need "validateDependenciesMany round 2 with M.empty (A -> missing) must report missing" $
+    case Artifact.validateDependenciesMany M.empty [validDepIface] of
+      T.Left msg -> P.eqString msg (P.concatString "missing crate dependency: " builtinId)
+      T.Right _ -> False
+  need "validateDependenciesMany round 3 with A' (same ID, changed semantics) must report stale" $
+    case Artifact.validateDependenciesMany (Artifact.interfaceMap [mutatedBuiltinIface]) [validDepIface] of
+      T.Left msg -> P.eqString (P.stringSlice msg 0 32) "stale crate dependency interface"
+      T.Right _ -> False
+  need "validateDependenciesMany must still validate second importer edge on memo hit" $
+    case Artifact.validateDependenciesMany (Artifact.interfaceMap [builtinIface]) [validDepIface, staleDepIface] of
+      T.Left msg -> P.eqString (P.stringSlice msg 0 32) "stale crate dependency interface"
+      T.Right _ -> False
+  need "validateDependenciesMany must still validate second edge on same crate after memo hit" $
+    case Artifact.validateDependenciesMany (Artifact.interfaceMap [builtinIface]) [multiEdgeSameDepIface] of
+      T.Left msg -> P.eqString (P.stringSlice msg 0 32) "stale crate dependency interface"
+      T.Right _ -> False
+  need "validateDependenciesMany with two valid importers of A must succeed" $
+    case Artifact.validateDependenciesMany (Artifact.interfaceMap [builtinIface]) [validDepIface, validDepIface2] of
+      T.Right () -> True
+      T.Left _ -> False
+  let poisonDup =
+        Artifact.CrateInterface
+          "dup-crate"
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          ""
+          "h"
+          []
+          (error "must-not-fingerprint-before-duplicate-check")
+      poisonInvalid =
+        Artifact.CrateInterface
+          ""
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          []
+          ""
+          ""
+          []
+          (error "must-not-fingerprint-before-validate-interface")
+  need "openInterfaceDependencies must reject duplicate crateId before fingerprinting" $
+    case Artifact.openInterfaceDependencies [poisonDup, poisonDup] builtinIface of
+      T.Left _ -> True
+      T.Right _ -> False
+  need "openInterfaceDependencies must reject invalid available interface before fingerprinting" $
+    case Artifact.openInterfaceDependencies [poisonInvalid] builtinIface of
+      T.Left _ -> True
+      T.Right _ -> False
+  -- P1 #5: Cold & warm CrateGraph.hashContractTable preserve QueryGraph.hashValue atom first-error order.
+  let atomBoomVal = Wire.VNode 420 [Wire.VNode 70 [Wire.VNode 31 [Wire.VInt (error "id"), Wire.VText "x"]], Wire.VNode (-1) []]
+  (_, warmContractTable) <- CrateGraph.hashContractTable CrateGraph.emptyContractHashTable (Wire.VNode 1 [Wire.VText "warm-seed"]) >>= ok
+  eQHash <- catchErr (QueryGraph.hashValue atomBoomVal)
+  eCold <- catchErr (CrateGraph.hashContractTable CrateGraph.emptyContractHashTable atomBoomVal)
+  eWarm <- catchErr (CrateGraph.hashContractTable warmContractTable atomBoomVal)
+  need "QueryGraph.hashValue and cold/warm hashContractTable must all report atom error 'id' first"
+    (eQHash == Left "id" && eCold == Left "id" && eWarm == Left "id")
+  -- P2: Direct differential parity between old writer (planLayoutRootBounded + encodeTablesOwned)
+  --     and new flat writer (encodeRootBoundedWithWork) across 4 MiB +/- 1, UTF-8, limits, and laziness.
+  let runOldWriter lims budget schema roots =
+        case Wire.planLayoutRootBounded lims budget roots of
+          T.Left e -> pure (T.Left e)
+          T.Right (Wire.PlannedTables g t, u) -> do
+            eb <- Wire.encodeTablesOwned schema g t
+            pure $ case eb of
+              T.Left e -> T.Left e
+              T.Right b -> T.Right (b, u)
+      sameWriterOk :: String -> Wire.Limits -> P.Int -> P.Int -> [Wire.Value] -> P.Int -> IO ()
+      sameWriterOk label lims budget schema roots wantBytes = do
+        oldRes <- runOldWriter lims budget schema roots
+        newRes <- Wire.encodeRootBoundedWithWork lims budget schema roots
+        case (oldRes, newRes) of
+          (T.Right (b1, u1), T.Right (b2, u2)) -> do
+            eq <- P.byteArrayEqual b1 b2
+            sz <- P.lengthByteArray b2
+            need (label ++ " used work mismatch") (u1 == u2)
+            need (label ++ " byte mismatch") eq
+            need (label ++ " size=" ++ show sz ++ " want=" ++ show wantBytes) (sz == wantBytes)
+          (T.Left e1, T.Left e2) ->
+            fail (label ++ ": expected Right " ++ show wantBytes ++ ", got Left (" ++ show e1 ++ ", " ++ show e2 ++ ")")
+          _ -> fail (label ++ ": Left/Right mismatch between old and new Bitstream writers")
+      sameWriterErr :: String -> Wire.Limits -> P.Int -> P.Int -> [Wire.Value] -> P.String -> IO ()
+      sameWriterErr label lims budget schema roots wantErr = do
+        oldRes <- runOldWriter lims budget schema roots
+        newRes <- Wire.encodeRootBoundedWithWork lims budget schema roots
+        case (oldRes, newRes) of
+          (T.Left e1, T.Left e2) -> do
+            need (label ++ " old error mismatch") (P.eqString e1 wantErr)
+            need (label ++ " new error mismatch") (P.eqString e2 wantErr)
+          _ -> fail (label ++ ": expected Left " ++ show wantErr ++ " from both Bitstream writers")
+      chunk64k = H.literal (replicate 65536 'a')
+      bigPrefix = P.concatStringList (replicate 64 chunk64k) -- 4194304 bytes
+      mkSizedAscii n = P.stringSlice bigPrefix 0 n
+      mkSizedUtf8 n = P.concatString (P.stringSlice bigPrefix 0 (n - 2)) "\x03b1" -- exact n UTF-8 bytes
+      bigBudget = 16777216
+  -- Exact 4 MiB - 1 (bulk), 4 MiB (bulk), 4 MiB + 1 (non-bulk) in ASCII and multi-byte UTF-8!
+  sameWriterOk "Bitstream 4MiB-1 ASCII (bulk)" Wire.defaultLimits bigBudget 11 [Wire.VText (mkSizedAscii 4194217)] 4194303
+  sameWriterOk "Bitstream 4MiB ASCII (bulk)" Wire.defaultLimits bigBudget 11 [Wire.VText (mkSizedAscii 4194218)] 4194304
+  sameWriterOk "Bitstream 4MiB+1 ASCII (non-bulk)" Wire.defaultLimits bigBudget 11 [Wire.VText (mkSizedAscii 4194219)] 4194305
+  sameWriterOk "Bitstream 4MiB-1 UTF-8 (bulk)" Wire.defaultLimits bigBudget 11 [Wire.VText (mkSizedUtf8 4194217)] 4194303
+  sameWriterOk "Bitstream 4MiB UTF-8 (bulk)" Wire.defaultLimits bigBudget 11 [Wire.VText (mkSizedUtf8 4194218)] 4194304
+  sameWriterOk "Bitstream 4MiB+1 UTF-8 (non-bulk)" Wire.defaultLimits bigBudget 11 [Wire.VText (mkSizedUtf8 4194219)] 4194305
+  -- Limit rejections: maxNodes, maxBytes (validLimits single=total=80 hitting file byte limit), and root work budget.
+  let limMaxNodes2 = Wire.Limits 268435456 1048576 16777216 134217728 2 16777216 16384 67108864
+      limMaxBytes80 = Wire.Limits 80 1048576 80 80 4194304 16777216 16384 67108864
+  sameWriterErr "Bitstream maxNodes exceeded" limMaxNodes2 1000 11 [Wire.VNode 1 [Wire.VInt 1, Wire.VInt 2]] "binary node count limit exceeded"
+  sameWriterErr "Bitstream maxBytes exceeded" limMaxBytes80 1000 11 [Wire.VText "abc"] "binary file byte limit exceeded"
+  sameWriterErr "Bitstream list count budget exceeded" Wire.defaultLimits 2 11 [Wire.VNode 1 [Wire.VInt 1, Wire.VInt 2]] "binary list count limit exceeded"
+  sameWriterErr "Bitstream expanded-work budget exceeded" Wire.defaultLimits 2 11 [Wire.VNode 1 [Wire.VNode 2 [Wire.VInt 1]]] "binary expanded-work limit exceeded"
+  -- Double error & lazy first VInt/VBits parity between old and new writers.
+  sameWriterErr "Bitstream old-vs-new lazy first VInt before invalid tag" Wire.defaultLimits 1000 11
+    [Wire.VNode 422 [Wire.VInt (error "early-int-diff"), Wire.VNode (-1) []]] "binary constructor tag out of range"
+  sameWriterErr "Bitstream old-vs-new lazy first VBits before invalid tag" Wire.defaultLimits 1000 11
+    [Wire.VNode 422 [Wire.VBits (error "early-bits-diff"), Wire.VNode (-1) []]] "binary constructor tag out of range"
+  let sameWriterBoom label want roots = do
+        ea <- catchErr (evaluate (Wire.planLayoutRootBounded Wire.defaultLimits 1000 roots))
+        eb <- catchErr (Wire.encodeRootBoundedWithWork Wire.defaultLimits 1000 11 roots)
+        need label (ea == Left want && eb == Left want)
+  sameWriterBoom "Bitstream old-vs-new double VInt forces first" "vint-1"
+    [Wire.VNode 422 [Wire.VInt (error "vint-1"), Wire.VInt (error "vint-2")]]
+  sameWriterBoom "Bitstream old-vs-new double VBits forces first" "vbits-1"
+    [Wire.VNode 422 [Wire.VBits (error "vbits-1"), Wire.VBits (error "vbits-2")]]
   where
     whenCount count used roots =
       if count == 0

@@ -63,6 +63,7 @@ module Bootstrap.Bitstream
     planRootBounded,
     planLayoutRootBounded,
     encodeRootBounded,
+    encodeRootBoundedWithWork,
     decodeGraphRootBounded,
     defaultLimits,
     indexedTextLimits,
@@ -3497,12 +3498,137 @@ encodeRootsUsing project initial limits aggregate schema roots =
 encodeRootBoundedChecked :: Limits -> Int -> Int -> [Value] -> IO (Either String ByteArray)
 encodeRootBoundedChecked = encodeRootCheckedWith (\root -> root) NoAtomIds
 
+data FlatPlan
+  = FlatPlan Layout [SymSlot] [FlatEntry] [Int]
+
+materializeSymSlotsST :: forall s. Int -> STArray s SymSlot -> [SymSlot] -> ST s [SymSlot]
+materializeSymSlotsST i arr acc =
+  if i < 0
+    then stReturn acc
+    else
+      stBind
+        (readSTArray arr i)
+        ( \slot ->
+            case StrictInt (i - 1) of
+              StrictInt nextI -> materializeSymSlotsST nextI arr (slot : acc)
+        )
+
+materializeFlatEntriesST :: forall s. Int -> STArray s FlatEntry -> [FlatEntry] -> ST s [FlatEntry]
+materializeFlatEntriesST i arr acc =
+  if i < 0
+    then stReturn acc
+    else
+      stBind
+        (readSTArray arr i)
+        ( \entry ->
+            case StrictInt (i - 1) of
+              StrictInt nextI -> materializeFlatEntriesST nextI arr (entry : acc)
+        )
+
+freezePlanST :: forall s. Limits -> Int -> PlanLoopRes s -> ST s (Either String (FlatPlan, Int))
+freezePlanST limits rootCount planned = case planned of
+  PlanErr message -> stReturn (Left message)
+  PlanOk revRoots remaining _ (SymStore symCount _ symWire _ textNodes (SymMeta _ symVals _ _ _ _)) (NodeStore nodeCount edges fixedBits _ (NodeMeta _ nodeVals _ _ _ _ _ fInt _)) ->
+    stBind
+      (if fInt >= 0 then readSTArray nodeVals fInt else stReturn dummyFlatEntry)
+      ( \defEntry ->
+          let deferred =
+                if fInt >= 0
+                  then case defEntry of
+                    FInt v0 -> DeferredInt v0
+                    _ -> NoDeferredInt
+                  else NoDeferredInt
+           in case layoutCounts limits symCount nodeCount rootCount edges symWire textNodes fixedBits deferred of
+                Left message -> stReturn (Left message)
+                Right geometry ->
+                  stBind
+                    (materializeSymSlotsST (symCount - 1) symVals [])
+                    ( \syms ->
+                        stBind
+                          (materializeFlatEntriesST (nodeCount - 1) nodeVals [])
+                          (\entries -> stReturn (Right (FlatPlan geometry syms entries (reverse revRoots), remaining)))
+                    )
+      )
+
+planFrozenWith :: AtomIds -> Limits -> Int -> [Value] -> Either String FlatPlan
+planFrozenWith initial limits rootCount roots =
+  let pl = packPlanLimits limits
+   in case runST
+        ( stBind
+            (newPlanStoresForRootsST limits rootCount)
+            ( \initS -> case initS of
+                InitStores ss ns ->
+                  stBind
+                    (planLoopST pl ss ns 0 0 dummyValue (EncodeValues 1 roots EncodeDone) [] 0 initial)
+                    (\planned -> freezePlanST limits rootCount planned)
+            )
+        ) of
+        Left message -> Left message
+        Right (frozen, _) -> Right frozen
+
+planFrozenRootsWith :: forall a. (a -> Value) -> AtomIds -> Limits -> Int -> Int -> [a] -> Either String (FlatPlan, Int)
+planFrozenRootsWith project initial limits aggregate rootCount roots =
+  let pl = packPlanLimits limits
+   in runST
+        ( stBind
+            (newPlanStoresForRootsST limits rootCount)
+            ( \initS -> case initS of
+                InitStores ss ns ->
+                  stBind
+                    (planRootsST project pl aggregate roots [] initial ss ns)
+                    (\planned -> freezePlanST limits rootCount planned)
+            )
+        )
+
 encodeRootCheckedWith project initial limits aggregate schema roots =
   if schema < 0 || schema > 2147483647
     then ioReturn (Left "binary schema ID out of range")
-    else case planLayoutRootsWith project initial limits aggregate roots of
-      Left message -> ioReturn (Left message)
-      Right (PlannedTables geometry tables) -> encodeTablesOwned schema geometry tables
+    else
+      if not (validLimits limits)
+        then ioReturn (Left "invalid binary codec limits")
+        else
+          if not (validRootBudget aggregate)
+            then ioReturn (Left "invalid binary root-work budget")
+            else case boundedLength (min (maxEdges limits) aggregate) roots of
+              Left message -> ioReturn (Left message)
+              Right rootCount ->
+                if rootCount == 0
+                  then case layoutCounts limits 0 0 0 0 0 0 0 NoDeferredInt of
+                    Left message -> ioReturn (Left message)
+                    Right geometry -> encodeTablesOwned schema geometry (Tables [] [] [] 0 0 0 0)
+                  else case planFrozenRootsWith project initial limits aggregate rootCount roots of
+                    Left message -> ioReturn (Left message)
+                    Right (frozen, _) -> encodeFrozenPlanIO schema frozen
+
+encodeRootBoundedWithWork :: Limits -> Int -> Int -> [Value] -> IO (Either String (ByteArray, Int))
+encodeRootBoundedWithWork limits aggregate schema roots =
+  if schema < 0 || schema > 2147483647
+    then ioReturn (Left "binary schema ID out of range")
+    else
+      if not (validLimits limits)
+        then ioReturn (Left "invalid binary codec limits")
+        else
+          if not (validRootBudget aggregate)
+            then ioReturn (Left "invalid binary root-work budget")
+            else case boundedLength (min (maxEdges limits) aggregate) roots of
+              Left message -> ioReturn (Left message)
+              Right rootCount ->
+                if rootCount == 0
+                  then case layoutCounts limits 0 0 0 0 0 0 0 NoDeferredInt of
+                    Left message -> ioReturn (Left message)
+                    Right geometry -> do
+                      encoded <- encodeTablesOwned schema geometry (Tables [] [] [] 0 0 0 0)
+                      ioReturn (mapEither (\bytes -> (bytes, 0)) encoded)
+                  else case planFrozenRootsWith (\root -> root) NoAtomIds limits aggregate rootCount roots of
+                    Left message -> ioReturn (Left message)
+                    Right (frozen, remaining) ->
+                      let used = aggregate - remaining
+                       in seq
+                            used
+                            ( do
+                                encoded <- encodeFrozenPlanIO schema frozen
+                                ioReturn (mapEither (\bytes -> (bytes, used)) encoded)
+                            )
 
 encodeChecked :: Limits -> Int -> [Value] -> IO (Either String ByteArray)
 encodeChecked = encodeCheckedWith NoAtomIds
@@ -3510,9 +3636,248 @@ encodeChecked = encodeCheckedWith NoAtomIds
 encodeCheckedWith initial limits schema roots =
   if schema < 0 || schema > 2147483647
     then ioReturn (Left "binary schema ID out of range")
-    else case planLayoutWith initial limits roots of
-      Left message -> ioReturn (Left message)
-      Right (PlannedTables geometry tables) -> encodeTablesOwned schema geometry tables
+    else
+      if not (validLimits limits)
+        then ioReturn (Left "invalid binary codec limits")
+        else case boundedLength (min (maxEdges limits) (maxExpandedWork limits)) roots of
+          Left message -> ioReturn (Left message)
+          Right rootCount ->
+            if rootCount == 0
+              then case layoutCounts limits 0 0 0 0 0 0 0 NoDeferredInt of
+                Left message -> ioReturn (Left message)
+                Right geometry -> encodeTablesOwned schema geometry (Tables [] [] [] 0 0 0 0)
+              else case planFrozenWith initial limits rootCount roots of
+                Left message -> ioReturn (Left message)
+                Right frozen -> encodeFrozenPlanIO schema frozen
+
+writeWord32LE :: ByteArray -> Int -> Int -> IO ()
+writeWord32LE bytes offset word = do
+  writeByteArray bytes offset (andInt word 255)
+  writeByteArray bytes (offset + 1) (andInt (unsignedShiftRInt word 8) 255)
+  writeByteArray bytes (offset + 2) (andInt (unsignedShiftRInt word 16) 255)
+  writeByteArray bytes (offset + 3) (andInt (unsignedShiftRInt word 24) 255)
+
+putHeaderOwnedIO :: ByteArray -> Int -> Layout -> IO ()
+putHeaderOwnedIO
+  bytes
+  schema
+  ( Layout
+      total
+      symbols
+      symbolLength
+      nodes
+      nodeOffset
+      nodeLength
+      edges
+      roots
+      rootOffset
+      rootLength
+      nodeWidth
+      symbolWidth
+    ) = do
+    writeByteArray bytes 0 77
+    writeByteArray bytes 1 76
+    writeByteArray bytes 2 70
+    writeByteArray bytes 3 66
+    writeByteArray bytes 4 73
+    writeByteArray bytes 5 78
+    writeByteArray bytes 6 13
+    writeByteArray bytes 7 10
+    writeWord32LE bytes 8 1
+    writeWord32LE bytes 12 0
+    writeWord32LE bytes 16 schema
+    writeWord32LE bytes 20 80
+    writeWord32LE bytes 24 total
+    writeWord32LE bytes 28 symbols
+    writeWord32LE bytes 32 80
+    writeWord32LE bytes 36 symbolLength
+    writeWord32LE bytes 40 nodes
+    writeWord32LE bytes 44 nodeOffset
+    writeWord32LE bytes 48 nodeLength
+    writeWord32LE bytes 52 edges
+    writeWord32LE bytes 56 roots
+    writeWord32LE bytes 60 rootOffset
+    writeWord32LE bytes 64 rootLength
+    writeWord32LE bytes 68 nodeWidth
+    writeWord32LE bytes 72 symbolWidth
+    writeWord32LE bytes 76 0
+
+putAsciiTailIO :: ByteArray -> Int -> String -> Int -> Int -> IO Int
+putAsciiTailIO bytes bytePos text i len =
+  if i == len
+    then ioReturn bytePos
+    else do
+      writeByteArray bytes bytePos (stringCodeAt text i)
+      case Strict2 (bytePos + 1) (i + 1) of
+        Strict2 nextPos nextI -> putAsciiTailIO bytes nextPos text nextI len
+
+putAsciiText4IO :: ByteArray -> Int -> String -> Int -> Int -> IO Int
+putAsciiText4IO bytes bytePos text i len =
+  if len - i < 4
+    then putAsciiTailIO bytes bytePos text i len
+    else do
+      writeByteArray bytes bytePos (stringCodeAt text i)
+      writeByteArray bytes (bytePos + 1) (stringCodeAt text (i + 1))
+      writeByteArray bytes (bytePos + 2) (stringCodeAt text (i + 2))
+      writeByteArray bytes (bytePos + 3) (stringCodeAt text (i + 3))
+      case Strict2 (bytePos + 4) (i + 4) of
+        Strict2 nextPos nextI -> putAsciiText4IO bytes nextPos text nextI len
+
+symSlotChunks :: [SymSlot] -> [String] -> [String]
+symSlotChunks symbols tailChunks =
+  symSlotChunksRev (reverse symbols) tailChunks
+
+symSlotChunksRev :: [SymSlot] -> [String] -> [String]
+symSlotChunksRev revSymbols acc = case revSymbols of
+  [] -> acc
+  SymSlot text size _ _ : rest ->
+    symSlotChunksRev rest (zeroSmall (varBytes size) : text : acc)
+
+putOwnedSymSlotSizes :: ByteArray -> Int -> [SymSlot] -> IO Int
+putOwnedSymSlotSizes bytes bytePos symbols = case symbols of
+  [] -> ioReturn bytePos
+  SymSlot _ size _ _ : rest -> do
+    st <- writeVarIO bytes bytePos 0 0 size
+    case StrictInt (writerIndex st + size) of
+      StrictInt nextByte -> putOwnedSymSlotSizes bytes nextByte rest
+
+putFlatSymbolsIO :: ByteArray -> Int -> [SymSlot] -> IO Int
+putFlatSymbolsIO bytes bytePos symbols = case symbols of
+  [] -> ioReturn bytePos
+  SymSlot text size _ _ : rest -> do
+    st <- writeVarIO bytes bytePos 0 0 size
+    let startPos = writerIndex st
+    nextPos <-
+      if stringLength text == size
+        then putAsciiText4IO bytes startPos text 0 size
+        else do
+          bitsEnd <- putOwnedText bytes startPos text 0
+          ioReturn (unsignedShiftRInt bitsEnd 3)
+    case StrictInt nextPos of
+      StrictInt pos' -> putFlatSymbolsIO bytes pos' rest
+
+writeFlatNodeHeaderIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO Int
+writeFlatNodeHeaderIO bytes tag arity index used pending =
+  if unsignedLtInt tag 16384 && arity < 128
+    then
+      let single = tag < 128
+          arityShift = if single then 10 else 18
+          encoded =
+            if single
+              then tag
+              else orInt (orInt (andInt tag 127) 128) (shiftLInt (unsignedShiftRInt tag 7) 8)
+          header = orInt 3 (orInt (shiftLInt encoded 2) (shiftLInt arity arityShift))
+       in seq header (writeBitsIO bytes index used pending (arityShift + 8) header)
+    else do
+      st1 <- writeBitsIO bytes index used pending 2 3
+      st2 <- writeVarIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) tag
+      writeVarIO bytes (writerIndex st2) (writerUsed st2) (writerPending st2) arity
+
+writeFlatEntryIO :: ByteArray -> Int -> Int -> FlatEntry -> Int -> Int -> Int -> IO Int
+writeFlatEntryIO bytes nodeWidth symbolWidth entry index used pending =
+  let field width value = writeBitsIO bytes index used pending width value
+      var2 x = orInt (orInt (andInt x 127) 128) (shiftLInt (unsignedShiftRInt x 7) 8)
+      node tag arity = orInt 3 (orInt (shiftLInt tag 2) (shiftLInt arity 10))
+   in case entry of
+        FNode0 tag ->
+          if unsignedLtInt tag 128
+            then field 18 (node tag 0)
+            else writeFlatNodeHeaderIO bytes tag 0 index used pending
+        FNode1 tag a ->
+          if unsignedLtInt tag 128 && nodeWidth <= 38
+            then field (18 + nodeWidth) (orInt (node tag 1) (shiftLInt a 18))
+            else do
+              st1 <- writeFlatNodeHeaderIO bytes tag 1 index used pending
+              writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) nodeWidth a
+        FNode2 tag a b ->
+          if unsignedLtInt tag 128 && nodeWidth <= 19
+            then
+              let mask = shiftLInt 1 nodeWidth - 1
+                  refs = orInt (andInt a mask) (shiftLInt b nodeWidth)
+               in field (18 + nodeWidth + nodeWidth) (orInt (node tag 2) (shiftLInt refs 18))
+            else do
+              st1 <- writeFlatNodeHeaderIO bytes tag 2 index used pending
+              st2 <- writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) nodeWidth a
+              writeBitsIO bytes (writerIndex st2) (writerUsed st2) (writerPending st2) nodeWidth b
+        FNode3 tag a b c ->
+          if unsignedLtInt tag 128 && nodeWidth <= 12
+            then
+              let mask = shiftLInt 1 nodeWidth - 1
+                  refs =
+                    orInt
+                      (andInt a mask)
+                      (orInt (shiftLInt (andInt b mask) nodeWidth) (shiftLInt c (nodeWidth + nodeWidth)))
+               in field (18 + nodeWidth + nodeWidth + nodeWidth) (orInt (node tag 3) (shiftLInt refs 18))
+            else
+              if unsignedLtInt tag 128 && nodeWidth <= 19
+                then
+                  let mask = shiftLInt 1 nodeWidth - 1
+                      refs = orInt (andInt a mask) (shiftLInt b nodeWidth)
+                   in do
+                        st1 <- field (18 + nodeWidth + nodeWidth) (orInt (node tag 3) (shiftLInt refs 18))
+                        writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) nodeWidth c
+                else do
+                  st1 <- writeFlatNodeHeaderIO bytes tag 3 index used pending
+                  st2 <- writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) nodeWidth a
+                  st3 <- writeBitsIO bytes (writerIndex st2) (writerUsed st2) (writerPending st2) nodeWidth b
+                  writeBitsIO bytes (writerIndex st3) (writerUsed st3) (writerPending st3) nodeWidth c
+        FNodeN tag arity children -> do
+          st1 <- writeFlatNodeHeaderIO bytes tag arity index used pending
+          packedRefs bytes nodeWidth children st1
+        FInt value ->
+          let x = zigzag value
+           in if unsignedLtInt x 128
+                then field 10 (shiftLInt x 2)
+                else
+                  if unsignedLtInt x 16384
+                    then field 18 (shiftLInt (var2 x) 2)
+                    else do
+                      st1 <- field 2 0
+                      writeVarIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) x
+        FText symbol -> field (2 + symbolWidth) (orInt 2 (shiftLInt symbol 2))
+        FBits bits -> do
+          st1 <- field 2 1
+          writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) 64 bits
+
+packedFlatEntriesIO :: ByteArray -> Int -> Int -> [FlatEntry] -> Int -> IO Int
+packedFlatEntriesIO bytes nodeWidth symbolWidth entries st = case entries of
+  [] -> ioReturn st
+  entry : rest -> do
+    nextSt <- writeFlatEntryIO bytes nodeWidth symbolWidth entry (writerIndex st) (writerUsed st) (writerPending st)
+    case StrictInt nextSt of
+      StrictInt st' -> packedFlatEntriesIO bytes nodeWidth symbolWidth rest st'
+
+encodeFrozenPlanIO :: Int -> FlatPlan -> IO (Either String ByteArray)
+encodeFrozenPlanIO schema (FlatPlan geometry@(Layout total _ _ _ nodeOffset _ _ _ rootOffset _ nodeWidth symbolWidth) syms entries roots) = do
+  let bulk = total <= 4194304
+  bytes <-
+    if bulk
+      then
+        byteArrayFromString
+          ( concatStringList
+              (zero80 : symSlotChunks syms (zeroChunks (total - nodeOffset)))
+          )
+      else newByteArray total 0
+  putHeaderOwnedIO bytes schema geometry
+  symbolEndByte <-
+    if bulk
+      then putOwnedSymSlotSizes bytes 80 syms
+      else putFlatSymbolsIO bytes 80 syms
+  nodeSt <- packedFlatEntriesIO bytes nodeWidth symbolWidth entries (packWriterState nodeOffset 0 0)
+  nodeEnd <- writeFinishIO bytes nodeSt
+  rootSt <- packedRefs bytes nodeWidth roots (packWriterState rootOffset 0 0)
+  rootEnd <- writeFinishIO bytes rootSt
+  if symbolEndByte
+    /= nodeOffset
+    || bytesForBits nodeEnd
+    /= rootOffset
+    || bytesForBits rootEnd
+    /= total
+    then ioReturn (Left "binary encoder internal measured-size mismatch")
+    else do
+      crc <- if total >= 80 then byteArrayCRC32 bytes 76 4 else checksum bytes total
+      writeWord32LE bytes 76 crc
+      ioReturn (Right bytes)
 
 -- The owned encoder retains a partially filled byte across fields without
 -- CPS closures or IO tuples by packing (byteIndex, usedBits, pendingByte)
@@ -3580,58 +3945,54 @@ writeFieldIO bytes index width bits =
     then do
       writeByteArray bytes index (andInt bits 255)
       writeByteArray bytes (index + 1) (andInt (unsignedShiftRInt bits 8) 255)
-      let nextIdx = index + 2; nextW = width - 16; rest = unsignedShiftRInt bits 16
-      seq nextIdx (seq nextW (seq rest (writeFieldIO bytes nextIdx nextW rest)))
+      case Strict2 (index + 2) (width - 16) of
+        Strict2 nextIdx nextW ->
+          case StrictInt (unsignedShiftRInt bits 16) of
+            StrictInt rest -> writeFieldIO bytes nextIdx nextW rest
     else
       if width < 8
-        then
-          let st = packWriterState index width bits in seq st (ioReturn st)
+        then case StrictInt (packWriterState index width bits) of
+          StrictInt st -> ioReturn st
         else do
           writeByteArray bytes index (andInt bits 255)
-          let st = packWriterState (index + 1) (width - 8) (unsignedShiftRInt bits 8)
-          seq st (ioReturn st)
+          case StrictInt (packWriterState (index + 1) (width - 8) (unsignedShiftRInt bits 8)) of
+            StrictInt st -> ioReturn st
 
 writeBitsIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO Int
 writeBitsIO bytes index used pending width bits =
   if width == 0
-    then let st = packWriterState index used pending in seq st (ioReturn st)
+    then case StrictInt (packWriterState index used pending) of
+      StrictInt st -> ioReturn st
     else
       if width <= 56
         then
           let mask = shiftLInt 1 width - 1
-              field = orInt pending (shiftLInt (andInt bits mask) used)
-              totalWidth = used + width
-           in seq field (seq totalWidth (writeFieldIO bytes index totalWidth field))
+           in case Strict2 (orInt pending (shiftLInt (andInt bits mask) used)) (used + width) of
+                Strict2 field totalWidth -> writeFieldIO bytes index totalWidth field
         else
           let room = 8 - used
               amount = min room width
               mask = shiftLInt 1 amount - 1
-              byte = orInt pending (shiftLInt (andInt bits mask) used)
-           in seq
-                byte
-                ( if width < room
-                    then
-                      let st = packWriterState index (used + width) byte in seq st (ioReturn st)
+           in case StrictInt (orInt pending (shiftLInt (andInt bits mask) used)) of
+                StrictInt byte ->
+                  if width < room
+                    then case StrictInt (packWriterState index (used + width) byte) of
+                      StrictInt st -> ioReturn st
                     else do
                       writeByteArray bytes index byte
-                      let nextIdx = index + 1; nextW = width - room; nextBits = unsignedShiftRInt bits room
-                      seq nextIdx (seq nextW (seq nextBits (writeBitsIO bytes nextIdx 0 0 nextW nextBits)))
-                )
+                      case Strict2 (index + 1) (width - room) of
+                        Strict2 nextIdx nextW ->
+                          case StrictInt (unsignedShiftRInt bits room) of
+                            StrictInt nextBits -> writeBitsIO bytes nextIdx 0 0 nextW nextBits
 
 writeByteIO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int
 writeByteIO bytes index used pending bits =
-  let byte = andInt (orInt pending (shiftLInt bits used)) 255
-      following = unsignedShiftRInt bits (8 - used)
-      st = packWriterState (index + 1) used following
-   in seq
-        byte
-        ( seq
-            st
-            ( do
-                writeByteArray bytes index byte
-                ioReturn st
-            )
-        )
+  case Strict2
+    (andInt (orInt pending (shiftLInt bits used)) 255)
+    (packWriterState (index + 1) used (unsignedShiftRInt bits (8 - used))) of
+    Strict2 byte st -> do
+      writeByteArray bytes index byte
+      ioReturn st
 
 writeVarIO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int
 writeVarIO bytes index used pending bits =
@@ -3639,24 +4000,17 @@ writeVarIO bytes index used pending bits =
     then writeByteIO bytes index used pending bits
     else do
       st <- writeByteIO bytes index used pending (orInt (andInt bits 127) 128)
-      let rest = unsignedShiftRInt bits 7
-      seq rest (writeVarIO bytes (writerIndex st) (writerUsed st) (writerPending st) rest)
+      case StrictInt (unsignedShiftRInt bits 7) of
+        StrictInt rest -> writeVarIO bytes (writerIndex st) (writerUsed st) (writerPending st) rest
 
 writeFinishIO :: ByteArray -> Int -> IO Int
 writeFinishIO bytes st =
-  let index = writerIndex st; used = writerUsed st; pending = writerPending st
-   in seq
-        index
-        ( seq
-            used
-            ( seq
-                pending
-                ( do
-                    if used == 0 then ioReturn () else writeByteArray bytes index pending
-                    ioReturn (index * 8 + used)
-                )
-            )
-        )
+  case Strict2 (writerIndex st) (writerUsed st) of
+    Strict2 index used ->
+      case StrictInt (writerPending st) of
+        StrictInt pending -> do
+          if used == 0 then ioReturn () else writeByteArray bytes index pending
+          ioReturn (index * 8 + used)
 
 packedRefs :: ByteArray -> Int -> [Int] -> Int -> IO Int
 packedRefs bytes width references st = case references of
@@ -3667,13 +4021,10 @@ packedRefs bytes width references st = case references of
       if width > 0 && width <= 28
         then
           let low = andInt first (shiftLInt 1 width - 1)
-              pair = orInt low (shiftLInt second width)
-           in seq
-                pair
-                ( do
-                    nextSt <- writeBitsIO bytes (writerIndex st) (writerUsed st) (writerPending st) (width + width) pair
-                    packedRefs bytes width rest nextSt
-                )
+           in case StrictInt (orInt low (shiftLInt second width)) of
+                StrictInt pair -> do
+                  nextSt <- writeBitsIO bytes (writerIndex st) (writerUsed st) (writerPending st) (width + width) pair
+                  packedRefs bytes width rest nextSt
         else do
           nextSt <- writeBitsIO bytes (writerIndex st) (writerUsed st) (writerPending st) width first
           packedRefs bytes width more nextSt
