@@ -65,7 +65,9 @@ helperDefinitions =
         textLength True,
         textCodeAt,
         compareText "mlf.eq.string" True,
-        compareText "mlf.compare.string" False
+        compareText "mlf.compare.string" False,
+        unboxInt64,
+        boxInt64
       ],
       L.map sharedInteger integerOperations,
       L.map sharedUnary unaryOperations,
@@ -1453,6 +1455,46 @@ tagInt base input =
     LBin (base + 1) LI64 LOr (LReg base) (LImm 1),
     LUnary (base + 2) LGc (LBitcast LI64) (LReg (base + 1))
   ]
+
+-- Shared 64-bit Int unboxing aligned with MLF_WHNF_TAG = 8 interior pointers:
+-- SmallInt ((bits & 1) /= 0) -> displaced MLF_TAG_INTEGER ((bits & 15) == 8,
+-- tag byte at -8 == 6, payload at 0) -> non-null 16-byte-aligned deferred heap
+-- pointer ((bits & 15) == 0 && bits /= 0) forced via mlf.force.deferred ->
+-- non-integer immediates (Bool 2/6, Unit 12, nullary ctors), NULL, and non-integer
+-- heap WHNFs delegate directly to mlf_add_int(v, 1) for exact runtime error.
+unboxInt64 :: LowFunction
+unboxInt64 =
+  function
+    "mlf.unbox.int64"
+    [LGc]
+    [LI64]
+    [ block 0 [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAnd (LReg 1) (LImm 1), LCmp 3 LI64 LNe (LReg 2) (LImm 0)] (branch 3 1 2),
+      block 1 [LBin 4 LI64 LAShr (LReg 1) (LImm 1)] (LRet [LReg 4]),
+      block 2 [LBin 5 LI64 LAnd (LReg 1) (LImm 15), LCmp 6 LI64 LEq (LReg 5) (LImm 8)] (branch 6 3 12),
+      block 3 [LLoad 7 LI8 (LReg 0) (-8), LCmp 8 LI8 LEq (LReg 7) (LImm 6)] (branch 8 5 6),
+      block 5 [LLoad 9 LI64 (LReg 0) 0] (LRet [LReg 9]),
+      block 6 [] (LJump (LowEdge 10 [LReg 0])),
+      block 12 [LCmp 22 LI64 LEq (LReg 5) (LImm 0)] (LBranch (LReg 22) (LowEdge 13 []) (LowEdge 10 [LReg 0])),
+      block 13 [LCmp 23 LI64 LNe (LReg 1) (LImm 0)] (LBranch (LReg 23) (LowEdge 4 []) (LowEdge 10 [LReg 0])),
+      block 4 [LCall [(10, LGc)] (LSymbol "mlf.force.deferred") [(LGc, LReg 0)], LUnary 11 LI64 (LBitcast LGc) (LReg 10), LBin 12 LI64 LAnd (LReg 11) (LImm 1), LCmp 13 LI64 LNe (LReg 12) (LImm 0)] (branch 13 7 8),
+      block 7 [LBin 14 LI64 LAShr (LReg 11) (LImm 1)] (LRet [LReg 14]),
+      block 8 [LBin 15 LI64 LAnd (LReg 11) (LImm 15), LCmp 16 LI64 LEq (LReg 15) (LImm 8)] (LBranch (LReg 16) (LowEdge 9 []) (LowEdge 10 [LReg 10])),
+      block 9 [LLoad 17 LI8 (LReg 10) (-8), LCmp 18 LI8 LEq (LReg 17) (LImm 6)] (LBranch (LReg 18) (LowEdge 11 []) (LowEdge 10 [LReg 10])),
+      block 11 [LLoad 19 LI64 (LReg 10) 0] (LRet [LReg 19]),
+      LowBlock 10 [(20, LGc)] [LCall [(21, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 20), (LGc, LImm 3)]] LTrap
+    ]
+
+-- Box a raw 64-bit word: LOverflow LAdd raw raw tests [-2^62, 2^62-1] exactly.
+boxInt64 :: LowFunction
+boxInt64 =
+  function
+    "mlf.box.int64"
+    [LI64]
+    [LGc]
+    [ block 0 [LOverflow 1 2 LAdd (LReg 0) (LReg 0)] (branch 2 2 1),
+      block 1 [LBin 3 LI64 LOr (LReg 1) (LImm 1), LUnary 4 LGc (LBitcast LI64) (LReg 3)] (LRet [LReg 4]),
+      block 2 [] (LTail (LSymbol "mlf_box_int64") [(LI64, LReg 0)])
+    ]
 
 textLength :: Bool -> LowFunction
 textLength utf8 =

@@ -66,6 +66,7 @@ data LocalBinding
   = Bound LowValue Bool
   | Projection LowValue Int Bool
   | UnboxedDouble LowValue
+  | UnboxedInt LowValue
   | UnpackedProd String !Int (IntMap FieldBinding)
 
 knownBinding :: LocalBinding -> Bool
@@ -73,9 +74,10 @@ knownBinding place = case place of
   Bound _ known -> known
   Projection _ _ known -> known
   UnboxedDouble _ -> True
+  UnboxedInt _ -> True
   UnpackedProd _ _ _ -> True
 
-data Target = Target Int Int [Int]
+data Target = Target Int Int [Int] [LowType]
 
 data Scope = Scope (IntMap LocalBinding) (IntMap Target)
 
@@ -335,6 +337,12 @@ boxDouble d = call LGc (LSymbol "mlf_double") [(LF64, d)]
 unboxDouble :: LowValue -> Build Supply LowValue
 unboxDouble v = load LF64 v 0
 
+boxIntWord :: LowValue -> Build Supply LowValue
+boxIntWord w = helper "mlf.box.int64" [w]
+
+unboxIntWord :: LowValue -> Build Supply LowValue
+unboxIntWord v = helper "mlf.unbox.int64" [v]
+
 -- The pattern has already selected the constructor. Its fields cannot
 -- change, and retaining the tagged base keeps them live across calls.
 -- A name never used in this arm never needs a physical register.
@@ -345,6 +353,7 @@ operand place = case place of
   Bound v _ -> result v
   Projection base offset _ -> load LGc base offset
   UnboxedDouble d -> boxDouble d
+  UnboxedInt w -> boxIntWord w
   UnpackedProd ctor _ _ -> failure ("unexpected escaping unpacked product " ++ ctor)
 
 boxed :: LowValue -> (LowType, LowValue)

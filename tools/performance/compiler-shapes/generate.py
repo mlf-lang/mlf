@@ -944,6 +944,40 @@ instance Pass Box where { pass (Box x) = Box (addInt x 1) };
                 f'(unsignedShiftRInt (subInt {i+3} (mulInt a 13)) {i % 64});\n')
             terms.append(f'(mix{i} x)')
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else '0'
+    elif family == 'local_demand_scalar_loops':
+        # Each outer worker enters a contified local loop whose exhaustive case
+        # arms and unsigned bound check demand both pkt/seed and loop state
+        # while leaving the polymorphic third argument unevaluated.
+        declarations = (
+            'data Packet = SinglePacket !Int | PairPacket !Int !Int;\n'
+            'makePacket :: Int -> Int -> Packet;\n'
+            'makePacket v tag = if eqInt (andInt (addInt v tag) 1) 0 '
+            'then SinglePacket (addInt v tag) '
+            'else PairPacket (subInt v tag) (xorInt v (addInt tag 17));\n')
+        terms = []
+        for i in range(n):
+            k1 = 1099511628211 + 2 * i
+            k2 = 294499921 + 2 * i
+            sh = (i % 31) + 1
+            declarations += (
+                f'scan{i} :: forall a. Packet -> Int -> a -> Int;\n'
+                f'scan{i} pkt seed unused = let {{\n'
+                '  go step acc = case pkt of {\n'
+                '    SinglePacket base -> if unsignedLtInt step 64\n'
+                f'      then let {{ mixed = xorInt (mulInt acc {k1}) (addInt base step); '
+                'folded = addInt (unsignedShiftRInt mixed 31) (andInt mixed 2147483647) } '
+                'in seq mixed (seq folded (go (addInt step 1) folded))\n'
+                '      else addInt acc base;\n'
+                '    PairPacket left right -> if unsignedLtInt step 64\n'
+                f'      then let {{ mixed = xorInt (mulInt acc {k2}) (xorInt left (addInt right step)); '
+                f'folded = xorInt mixed (unsignedShiftRInt mixed {sh}) }} '
+                'in seq mixed (seq folded (go (addInt step 1) folded))\n'
+                '      else addInt acc (xorInt left right)\n'
+                '  }\n'
+                '} in go 0 seed;\n')
+            terms.append(f'(scan{i} (makePacket x {i}) (subInt x {i}) (quotInt 1 0))')
+        expression = (balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms
+                      else 'case makePacket x 0 of { SinglePacket a -> a; PairPacket a _ -> a }')
     elif family == 'forwarded_worker_capture':
         workers = [f'worker{n} v = addInt x v']
         for i in reversed(range(n)):
@@ -2311,6 +2345,31 @@ def expected(family, n, x):
             right = (i + 3 - 13*x) % modulus
             total += left ^ (right >> (i % 64))
         return (total + 2**63) % modulus - 2**63
+    if family == 'local_demand_scalar_loops':
+        mask64 = (1 << 64) - 1
+        if not n:
+            return ((x & mask64) + 2**63) % 2**64 - 2**63
+        total = 0
+        ux = x & mask64
+        for i in range(n):
+            acc = (ux - i) & mask64
+            if ((ux + i) & 1) == 0:
+                base = (ux + i) & mask64
+                factor = 1099511628211 + 2 * i
+                for step in range(64):
+                    mixed = ((acc * factor) ^ ((base + step) & mask64)) & mask64
+                    acc = ((mixed >> 31) + (mixed & 2147483647)) & mask64
+                total = (total + acc + base) & mask64
+            else:
+                left = (ux - i) & mask64
+                right = (ux ^ (i + 17)) & mask64
+                factor = 294499921 + 2 * i
+                shift = (i % 31) + 1
+                for step in range(64):
+                    mixed = ((acc * factor) ^ (left ^ ((right + step) & mask64))) & mask64
+                    acc = (mixed ^ (mixed >> shift)) & mask64
+                total = (total + acc + (left ^ right)) & mask64
+        return ((total & mask64) + 2**63) % 2**64 - 2**63
     if family == 'forwarded_worker_capture':
         argument = abs(x) if n else x
         return (x + argument + n + 2**63) % 2**64 - 2**63
@@ -2642,7 +2701,8 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = [-1, 0, 1, 15, 16, 17, 257]
         elif family == 'primitive_dictionaries':
             inputs = [-3, 0, n//2, n + 1, 2**62 - 1]
-        elif family in ('int64_expression_chains', 'masked_int_chains', 'patricia_prefix_checks'):
+        elif source_family in ('int64_expression_chains', 'masked_int_chains', 'patricia_prefix_checks',
+                               'local_demand_scalar_loops'):
             inputs = [-2**63, -2**62-1, -2**62, -1, 0, 1, 2**62-1, 2**62, 2**63-1]
         elif family in ('nested_worker_applications', 'wide_partial_workers'):
             inputs = [-2**63, -7, -1, 0, 6, 7, 17, 2**63-1]

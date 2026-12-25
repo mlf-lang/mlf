@@ -73,7 +73,10 @@ def exercise(directory, obj):
                  "spec-str-neg", "spec-str-oob", "spec-str-utf8-oob",
                  "spec-str-imm-oob", "spec-str-bad-ix", "spec-str-bad-str",
                  "small-rem-zero", "small-char-neg", "small-str-neg", "small-str-oob",
-                 "small-eq-same-bool", "masked-left-error", "masked-right-error"):
+                 "small-eq-same-bool", "masked-left-error", "masked-right-error",
+                 "unbox-raw-false", "unbox-raw-true", "unbox-raw-ctor", "unbox-raw-null",
+                 "unbox-raw-string", "unbox-raw-thunk-bool",
+                 "unbox-spec-false", "unbox-spec-true", "unbox-spec-ctor", "unbox-spec-null"):
         case_env = (
             dict(os.environ, MLF_NURSERY="1", MLF_NURSERY_DISABLE="0", MLF_NURSERY_MB="1", MLF_NURSERY_BLOCK_KB="4")
             if case in ("spec-multi-bad-arity1", "spec-multi-null-enter")

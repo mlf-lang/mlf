@@ -99,24 +99,117 @@ advance mode cursor =
             )
         else addInt slot count
 
+-- Real CJoinRec JoinIO paths inside ioBind continuations: length/bounds/slice
+-- validation MUST precede forcing the initial, written, or count argument.
+ioArrayJoinOrder :: Int -> IO ()
+ioArrayJoinOrder mode =
+  ioBind
+    (ioReturn 0)
+    ( \_ ->
+        if eqInt mode 600
+          then
+            let loop k v =
+                  ioBind
+                    (newIntArray k v)
+                    (\a -> if ltInt k 0 then loop k v else ioBind (readIntArray a 0) printInt)
+             in loop (subInt 0 1) (panic "late-new-int")
+          else
+            if eqInt mode 601
+              then
+                ioBind
+                  (newIntArray 1 0)
+                  ( \a ->
+                      let loop k v =
+                            ioBind
+                              (writeIntArray a k v)
+                              (\_ -> if ltInt k 1 then loop (addInt k 1) v else printInt 0)
+                       in loop 1 (panic "late-write-int")
+                  )
+              else
+                if eqInt mode 602
+                  then
+                    let loop k v =
+                          ioBind
+                            (newDoubleArray k v)
+                            (\a -> if ltInt k 0 then loop k v else ioBind (lengthDoubleArray a) printInt)
+                     in loop (subInt 0 1) (panic "late-new-double")
+                  else
+                    if eqInt mode 603
+                      then
+                        ioBind
+                          (newDoubleArray 1 (intToDouble 0))
+                          ( \a ->
+                              let loop k v =
+                                    ioBind
+                                      (writeDoubleArray a k v)
+                                      (\_ -> if ltInt k 1 then loop (addInt k 1) v else printInt 0)
+                               in loop 1 (panic "late-write-double")
+                          )
+                      else
+                        if eqInt mode 604
+                          then
+                            let loop k v =
+                                  ioBind
+                                    (newByteArray k v)
+                                    (\a -> if ltInt k 0 then loop k v else ioBind (lengthByteArray a) printInt)
+                             in loop (subInt 0 1) (panic "late-new-byte")
+                          else
+                            if eqInt mode 605
+                              then
+                                ioBind
+                                  (newByteArray 1 0)
+                                  ( \a ->
+                                      let loop k v =
+                                            ioBind
+                                              (writeByteArray a k v)
+                                              (\_ -> if ltInt k 1 then loop (addInt k 1) v else printInt 0)
+                                       in loop 1 (panic "late-write-byte")
+                                  )
+                              else
+                                if eqInt mode 606
+                                  then
+                                    ioBind
+                                      (newByteArray 1 0)
+                                      ( \a ->
+                                          let loop start count =
+                                                ioBind
+                                                  (putBytes a start count)
+                                                  (\_ -> if ltInt start 2 then loop (addInt start 1) count else printInt 0)
+                                           in loop 2 (panic "late-put-bytes")
+                                      )
+                                  else
+                                    ioBind
+                                      (newByteArray 1 0)
+                                      ( \a ->
+                                          let loop start count =
+                                                ioBind
+                                                  (byteArrayCRC32 a start count)
+                                                  (\c -> if ltInt start 2 then loop (addInt start 1) count else printInt c)
+                                           in loop 2 (panic "late-crc-bytes")
+                                      )
+    )
+
 main :: IO ()
 main =
   ioBind
     (getArg 0)
     ( \text ->
         let x = readInt text
-         in printInt
-              ( if ltInt x 100
-                  then ordered (unchosen x)
-                  else
-                    if ltInt x 200
-                      then guarded x
+         in if ltInt x 600
+              then
+                printInt
+                  ( if ltInt x 100
+                      then ordered (unchosen x)
                       else
-                        if ltInt x 300
-                          then record x
+                        if ltInt x 200
+                          then guarded x
                           else
-                            if ltInt x 400
-                              then sequenceFields x
-                              else if ltInt x 500 then immediateFields x else advance x (Record x 0 (panic "initial-lazy"))
-              )
+                            if ltInt x 300
+                              then record x
+                              else
+                                if ltInt x 400
+                                  then sequenceFields x
+                                  else if ltInt x 500 then immediateFields x else advance x (Record x 0 (panic "initial-lazy"))
+                  )
+              else ioArrayJoinOrder x
     )

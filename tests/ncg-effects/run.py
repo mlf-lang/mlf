@@ -89,7 +89,21 @@ def exercise(emlf, runtime, work):
              (400, b'', b'Runtime: first-step\n'), (401, b'', b'Runtime: second-step\n'),
              (402, b'7\n', b''),
              (500, b'', b'Runtime: cursor-first\n'), (501, b'', b'Runtime: cursor-second\n'),
-             (502, b'510\n', b'')]
+             (502, b'510\n', b''),
+             (600, b'', b'Runtime: invalid array length\n'),
+             (601, b'', b'Runtime: array index out of bounds\n'),
+             (602, b'', b'Runtime: invalid array length\n'),
+             (603, b'', b'Runtime: array index out of bounds\n'),
+             (604, b'', b'Runtime: invalid array length\n'),
+             (605, b'', b'Runtime: array index out of bounds\n'),
+             (606, b'', b'Runtime: byte slice out of bounds\n'),
+             (607, b'', b'Runtime: invalid CRC zero range\n')]
+    ordered_ll = work / 'ordered.ll'
+    ll_out = subprocess.run([*driver, '--emit-llvm', ordered], cwd=work, capture_output=True, check=True)
+    ordered_ll.write_bytes(ll_out.stdout)
+    llvm_executable = work / ('ordered-llvm' + exe_suffix)
+    subprocess.run([clang, '-O2', '-Wno-override-module', ordered_ll, runtime, *libs, *extra_libs, '-o', llvm_executable],
+                   check=True, cwd=work)
     for n, stdout, error in cases:
         ref = subprocess.run([*driver, '--run', ordered, '--', str(n)], cwd=work,
                              capture_output=True, timeout=60)
@@ -100,6 +114,10 @@ def exercise(emlf, runtime, work):
                                      env=dict(os.environ, MLF_NURSERY_MB=nursery, MLF_GC_VERIFY='2'))
             if (obj_run.returncode, obj_run.stdout, obj_run.stderr) != (int(bool(error)), stdout, error):
                 raise ValueError((n, 'object', obj_run.returncode, obj_run.stdout, obj_run.stderr))
+        if n >= 600:
+            ll_run = subprocess.run([llvm_executable, str(n)], cwd=work, capture_output=True, timeout=60)
+            if (ll_run.returncode, ll_run.stdout, ll_run.stderr) != (int(bool(error)), stdout, error):
+                raise ValueError((n, 'llvm', ll_run.returncode, ll_run.stdout, ll_run.stderr))
     state = source.with_name('State.hs')
     obj = work / 'state.o'
     program = work / ('state' + exe_suffix)

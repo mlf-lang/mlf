@@ -24,9 +24,9 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
     probe_obj = probe_dir / "probe.o"
     emit_cmd = [args.emlf.resolve(), "--no-prelude"]
     probe_paths = list(paths)
-    lang_core = ROOT / "libraries/mlf-language-core"
-    if lang_core not in probe_paths:
-        probe_paths.append(lang_core)
+    for extra in (ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-xmlf"):
+        if extra not in probe_paths:
+            probe_paths.append(extra)
     for p in probe_paths:
         emit_cmd.extend(["-i", p])
     emit_cmd.append("--emit-object")
@@ -68,7 +68,7 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
         if not is_windows:
             cmd = ["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" "$2"', "verify-stack-probe", *cmd]
         res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
-        if res.stdout != f"{n + 20}\n" or res.stderr:
+        if res.stdout != f"{n + 21}\n" or res.stderr:
             raise SystemExit(f"VerifyStackProbe {name}: stdout={res.stdout!r}, stderr={res.stderr!r}")
 
     link_and_run(probe_obj, "probe")
