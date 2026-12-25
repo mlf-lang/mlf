@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     verify(module, "input verification");
     LLVMPassBuilderOptionsRef passes = LLVMCreatePassBuilderOptions();
     LLVMErrorRef pass_error = LLVMRunPasses(module,
-        "globaldce,function(early-cse,instcombine,simplifycfg,tailcallelim),globaldce",
+        "globaldce,function(early-cse,instcombine<no-verify-fixpoint>,simplifycfg,tailcallelim),globaldce",
         NULL, passes);
     if (pass_error) fail("optimize", LLVMGetErrorMessage(pass_error));
     LLVMDisposePassBuilderOptions(passes);

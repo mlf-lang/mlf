@@ -759,4 +759,20 @@ check('native-and-publishing', () => {
     fs.rmSync(divTemp, {recursive: true, force: true});
   }
 });
+check('bench-llvm-passes', () => {
+  // Both benchmark backend transports must execute the exact same lite LLVM
+  // pass pipeline, and disable LLVM 22+'s standalone 1-iteration instcombine
+  // fixpoint abort (which fails on valid GC-root IR across collecting calls).
+  const cSource = fs.readFileSync('tools/bench/llvm-backend.c', 'utf8');
+  const jsSource = fs.readFileSync('tools/bench/configure-backend.cjs', 'utf8');
+  const cMatches = [...cSource.matchAll(/"(globaldce,[^"]+)"/g)].map(m => m[1]);
+  const jsMatches = [...jsSource.matchAll(/const passes='(globaldce,[^']+)';/g)].map(m => m[1]);
+  assert.equal(cMatches.length, 1, 'expected one pass pipeline in tools/bench/llvm-backend.c');
+  assert.equal(jsMatches.length, 1, 'expected one pass pipeline in tools/bench/configure-backend.cjs');
+  assert.equal(cMatches[0], jsMatches[0], 'llvm-backend.c and configure-backend.cjs pass pipelines differ');
+  assert.match(cMatches[0], /(?:^|[,(])instcombine<no-verify-fixpoint>(?:[,)]|$)/,
+    'bench pass pipeline must use instcombine<no-verify-fixpoint> for LLVM 22+ compatibility');
+  assert.doesNotMatch(cMatches[0], /(?:^|[,(])instcombine(?:[,)]|$)/,
+    'bench pass pipeline must not contain bare instcombine');
+});
 console.log('PR/main/release workflow semantics passed.');
