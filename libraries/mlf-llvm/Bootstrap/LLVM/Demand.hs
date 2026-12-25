@@ -32,6 +32,7 @@ module Bootstrap.LLVM.Demand
     orderedDemandInWithWrappers,
     orderedDemandInWithFacts,
     orderedDemandCore,
+    joinStrictOrderWithFacts,
     exportWorkerPrefix,
     analyzeWorkerDemands,
     analyzeWorkerDemandsWithWrappers,
@@ -185,26 +186,26 @@ immediatePrimitiveArgStrictness ctx p =
         _ -> Nothing
     ImmediateIO ->
       case p of
-        PNewIntArray -> Just [True, True]
+        PNewIntArray -> Just [True, False]
         PReadIntArray -> Just [True, True]
-        PWriteIntArray -> Just [True, True, True]
+        PWriteIntArray -> Just [True, True, False]
         PLengthIntArray -> Just [True]
-        PNewDoubleArray -> Just [True, True]
+        PNewDoubleArray -> Just [True, False]
         PReadDoubleArray -> Just [True, True]
-        PWriteDoubleArray -> Just [True, True, True]
+        PWriteDoubleArray -> Just [True, True, False]
         PLengthDoubleArray -> Just [True]
-        PNewByteArray -> Just [True, True]
+        PNewByteArray -> Just [True, False]
         PReadByteArray -> Just [True, True]
-        PWriteByteArray -> Just [True, True, True]
+        PWriteByteArray -> Just [True, True, False]
         PLengthByteArray -> Just [True]
         PPrintInt -> Just [True]
         PPutStr -> Just [True]
         PPutStrLn -> Just [True]
         PPutErr -> Just [True]
-        PPutBytes -> Just [True, True, True]
+        PPutBytes -> Just [True, True, False]
         PByteArrayFromString -> Just [True]
         PByteArrayDigest -> Just [True]
-        PByteArrayCRC32 -> Just [True, True, True]
+        PByteArrayCRC32 -> Just [True, True, False]
         PByteArrayEqual -> Just [True, True]
         _ -> Nothing
 
@@ -263,6 +264,38 @@ bindDemandDeclared acc bits remaining =
             [] -> bindDemandBarrier acc remaining
     )
 
+bindDemandLocalBarrier :: A.LocalEnv A.EntryDemand -> [Maybe XName] -> A.LocalEnv A.EntryDemand
+bindDemandLocalBarrier acc remaining =
+  seq
+    acc
+    ( case remaining of
+        [] -> acc
+        fopt : restFields ->
+          let nextAcc =
+                case fopt of
+                  Just n -> A.insertLocalEnv n barrierEntry acc
+                  Nothing -> acc
+           in bindDemandLocalBarrier nextAcc restFields
+    )
+
+bindDemandLocalDeclared :: A.LocalEnv A.EntryDemand -> [Bool] -> [Maybe XName] -> A.LocalEnv A.EntryDemand
+bindDemandLocalDeclared acc bits remaining =
+  seq
+    acc
+    ( case remaining of
+        [] -> acc
+        fopt : restFields ->
+          case bits of
+            b : restBits ->
+              let nextAcc =
+                    case fopt of
+                      Just n ->
+                        A.insertLocalEnv n (if b then whnfEntry else barrierEntry) acc
+                      Nothing -> acc
+               in bindDemandLocalDeclared nextAcc restBits restFields
+            [] -> bindDemandLocalBarrier acc remaining
+    )
+
 orderedDemandCore ::
   IntMap (String, [Bool]) ->
   EvalContext ->
@@ -299,277 +332,344 @@ orderedDemandInWithFacts ::
   IR.CoreExpr ->
   A.EntryDemand
 orderedDemandInWithFacts ctorFacts wrappers ctx staticWhnf families direct fs local expr =
-  let pureEval = orderedDemandInWithFacts ctorFacts wrappers PureValue staticWhnf families direct fs
-      sameEval = orderedDemandInWithFacts ctorFacts wrappers ctx staticWhnf families direct fs
-      coreExhaustive alts =
-        case alts of
-          [] -> False
-          _ ->
-            if L.any (\(IR.CoreAlt pat _) -> case pat of XDefaultPattern _ -> True; XConstructorPattern _ _ -> False) alts
-              then True
-              else
-                if M.null families
-                  then False
-                  else
-                    let checkArms expected seen remaining =
-                          case remaining of
-                            [] ->
-                              case expected of
-                                Just (_, fsize) -> S.size seen == fsize
-                                Nothing -> False
-                            IR.CoreAlt pat _ : rest ->
-                              case pat of
-                                XConstructorPattern ctor _ ->
-                                  case M.lookup compareString ctor families of
-                                    Nothing -> False
-                                    Just (fid, fsize) ->
-                                      case expected of
-                                        Nothing -> checkArms (Just (fid, fsize)) (S.insert compareString ctor seen) rest
-                                        Just (efid, _) ->
-                                          if fid == efid
-                                            then checkArms expected (S.insert compareString ctor seen) rest
-                                            else False
-                                XDefaultPattern _ -> True
-                     in checkArms Nothing S.empty alts
-   in case expr of
-        IR.CVar name ->
-          let base =
-                if M.member IR.compareXName name fs || IS.member (IR.xNameId name) staticWhnf
-                  then A.EntryDemand [] True
-                  else case M.lookup IR.compareXName name local of
-                    Just d -> d
-                    Nothing -> A.EntryDemand [name] True
-           in case ctx of
-                PureValue -> base
-                -- Executing an unknown ST/IO action variable forces the action then
-                -- performs an opaque effect (barrier).
-                ImmediateST -> A.barrierAfter base
-                ImmediateIO -> A.barrierAfter base
-        IR.CInt _ -> A.EntryDemand [] True
-        IR.CDouble _ -> A.EntryDemand [] True
-        IR.CBool _ -> A.EntryDemand [] True
-        IR.CString _ -> A.EntryDemand [] True
-        IR.CPrim _ -> A.EntryDemand [] True
-        IR.CCon _ -> A.EntryDemand [] True
-        IR.CLam _ _ _ -> A.EntryDemand [] True
-        IR.CHole _ -> A.EntryDemand [] False
-        IR.CLet name _ rhs body ->
-          let rhsDemand = A.sharedDemand (pureEval local rhs)
-              nextLocal = M.insert IR.compareXName name rhsDemand local
-           in sameEval nextLocal body
-        IR.CLetRec bindings body ->
-          let nextLocal =
-                L.foldlStrict
-                  (\acc (name, _, _) -> M.insert IR.compareXName name barrierEntry acc)
-                  local
-                  bindings
-           in sameEval nextLocal body
-        IR.CJoin kind _ _ _ body ->
-          orderedDemandInWithFacts ctorFacts wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body
-        IR.CJoinRec kind _ body ->
-          orderedDemandInWithFacts ctorFacts wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body
-        IR.CJump _ _ -> barrierEntry
-        IR.CCase scrut mb _ alts ->
-          case IR.isSeqCore expr of
-            Just (first, second) ->
-              A.appendDemand (pureEval local first) (sameEval local second)
-            Nothing ->
-              let headDemand = pureEval local scrut
-                  bindScrut m =
-                    case mb of
-                      Nothing -> m
-                      Just n -> M.insert IR.compareXName n whnfEntry m
-                  branchOf (IR.CoreAlt pat body) =
-                    let base = bindScrut local
-                        branchLocal =
-                          case pat of
-                            XConstructorPattern cname fields ->
-                              let declMap = CF.declaredFactMap ctorFacts
-                               in if M.null declMap
-                                    then bindDemandBarrier base fields
-                                    else bindDemandDeclared base (M.findWithDefault compareString [] cname declMap) fields
-                            XDefaultPattern (Just n) -> M.insert IR.compareXName n whnfEntry base
-                            XDefaultPattern Nothing -> base
-                     in sameEval branchLocal body
-               in case alts of
-                    [] -> A.barrierAfter headDemand
-                    _ ->
-                      if coreExhaustive alts
-                        then A.branchDemand headDemand (L.map branchOf alts)
-                        else A.barrierAfter headDemand
-        IR.CApp _ _ ->
-          case IR.applications expr of
-            (IR.CPrim PIfThenElse, [cond, yes, no]) ->
-              A.branchDemand (pureEval local cond) [sameEval local yes, sameEval local no]
-            (IR.CPrim PSeq, [first, second]) ->
-              A.appendDemand (pureEval local first) (sameEval local second)
-            (IR.CPrim PRunST, [action]) ->
-              A.barrierAfter (orderedDemandInWithFacts ctorFacts wrappers ImmediateST staticWhnf families direct fs local action)
-            (IR.CPrim PSTToIO, [action]) ->
-              case ctx of
-                ImmediateIO ->
-                  A.barrierAfter (orderedDemandInWithFacts ctorFacts wrappers ImmediateST staticWhnf families direct fs local action)
-                PureValue -> barrierEntry
-                ImmediateST -> barrierEntry
-            (IR.CPrim PSTReturn, [_]) ->
-              case ctx of
-                ImmediateST -> whnfEntry
-                PureValue -> barrierEntry
-                ImmediateIO -> barrierEntry
-            (IR.CPrim PIOReturn, [_]) ->
-              case ctx of
-                ImmediateIO -> whnfEntry
-                PureValue -> barrierEntry
-                ImmediateST -> barrierEntry
-            (IR.CPrim PSTBind, [act, next]) ->
-              case ctx of
-                ImmediateST ->
-                  let actDemand = orderedDemandInWithFacts ctorFacts wrappers ImmediateST staticWhnf families direct fs local act
-                   in case next of
-                        IR.CLam n _ body ->
-                          case body of
-                            IR.CLam _ _ _ -> A.barrierAfter actDemand
-                            _ ->
-                              A.appendDemand
-                                actDemand
-                                ( orderedDemandInWithFacts
-                                    ctorFacts
-                                    wrappers
-                                    ImmediateST
-                                    staticWhnf
-                                    families
-                                    direct
-                                    fs
-                                    (M.insert IR.compareXName n barrierEntry local)
-                                    body
-                                )
-                        _ -> A.barrierAfter actDemand
-                PureValue -> barrierEntry
-                ImmediateIO -> barrierEntry
-            (IR.CPrim PIOBind, [act, next]) ->
-              case ctx of
-                ImmediateIO ->
-                  let actDemand = orderedDemandInWithFacts ctorFacts wrappers ImmediateIO staticWhnf families direct fs local act
-                   in case next of
-                        IR.CLam n _ body ->
-                          case body of
-                            IR.CLam _ _ _ -> A.barrierAfter actDemand
-                            _ ->
-                              A.appendDemand
-                                actDemand
-                                ( orderedDemandInWithFacts
-                                    ctorFacts
-                                    wrappers
-                                    ImmediateIO
-                                    staticWhnf
-                                    families
-                                    direct
-                                    fs
-                                    (M.insert IR.compareXName n barrierEntry local)
-                                    body
-                                )
-                        _ -> A.barrierAfter actDemand
-                PureValue -> barrierEntry
-                ImmediateST -> barrierEntry
-            (IR.CPrim p, arguments) ->
-              case immediatePrimitiveArgStrictness ctx p of
-                Just strictMask ->
-                  if L.length arguments == L.length strictMask
-                    then
-                      A.barrierAfter
-                        ( L.foldlStrict
-                            ( \acc (isStrict, arg) ->
-                                if isStrict then A.appendDemand acc (pureEval local arg) else acc
-                            )
-                            (A.EntryDemand [] True)
-                            (L.zip strictMask arguments)
-                        )
-                    else A.EntryDemand [] False
-                Nothing ->
-                  if L.length arguments < P.primitiveArity p
-                    then A.EntryDemand [] True
-                    else
-                      if L.length arguments /= P.primitiveArity p || L.not (P.primitiveStrict p)
-                        then A.EntryDemand [] False
-                        else
-                          let demand =
-                                L.foldlStrict
-                                  (\acc arg -> A.appendDemand acc (pureEval local arg))
-                                  (A.EntryDemand [] True)
-                                  arguments
-                           in if A.entryTotalPrimitive p then demand else A.barrierAfter demand
-            (IR.CCon _, _) -> A.EntryDemand [] True
-            (IR.CVar name, arguments) ->
-              case IM.lookup (IR.xNameId name) wrappers of
-                Just (_, strictBits) ->
-                  if L.length arguments == L.length strictBits
-                    then
+  orderedDemandWithFamilyLookup
+    ctorFacts
+    wrappers
+    ctx
+    staticWhnf
+    (\c -> M.lookup compareString c families)
+    direct
+    fs
+    A.joinSentinelBase
+    IM.empty
+    (A.localEnvFromMap local)
+    expr
+
+summarizeDemandJoins :: CF.ConstructorFieldFacts -> IntMap (String, [Bool]) -> EvalContext -> IntSet -> (String -> Maybe (Int, Int)) -> IntMap (Int, [Int]) -> Map XName A.WorkerFunction -> Int -> IntMap A.JoinSummary -> A.LocalEnv A.EntryDemand -> Bool -> [(XName, [(IR.RuntimeRep, XName)], IR.CoreExpr)] -> IntMap A.JoinSummary
+summarizeDemandJoins ctorFacts wrappers joinCtx staticWhnf lookupFamily direct fs sentinelBase outerJoins local isRec defs =
+  A.runJoinRounds
+    isRec
+    outerJoins
+    (A.JoinSummary [] False)
+    defs
+    ( \joinEnv (_, ps, rhs) ->
+        let arity = L.length ps
+            nextBase = sentinelBase - arity
+            bindParam (env, whnf, idx) (_, p) =
+              let env' = A.insertLocalEnv p (A.EntryDemand [A.joinSentinel sentinelBase idx] True) env
+                  whnf' = IS.delete (IR.xNameId p) whnf
+                  idx' = idx + 1
+               in seq env' (seq whnf' (seq idx' (env', whnf', idx')))
+            (rhsLocal, rhsWhnf, _) = L.foldlStrict bindParam (local, staticWhnf, 0) ps
+            rhsJoins = if IM.null joinEnv then joinEnv else L.foldlStrict (\m (_, p) -> IM.delete (IR.xNameId p) m) joinEnv ps
+            res = orderedDemandWithFamilyLookup ctorFacts wrappers joinCtx rhsWhnf lookupFamily direct fs nextBase rhsJoins rhsLocal rhs
+         in A.JoinSummary (L.map (A.joinStepOf sentinelBase arity) (A.demandNames res)) (A.demandComplete res)
+    )
+
+joinStrictOrderWithFacts :: CF.ConstructorFieldFacts -> IntMap (String, [Bool]) -> EvalContext -> IntSet -> (String -> Maybe (Int, Int)) -> IntMap (Int, [Int]) -> Map XName A.WorkerFunction -> Bool -> [(XName, [(IR.RuntimeRep, XName)], IR.CoreExpr)] -> IntMap [Int]
+joinStrictOrderWithFacts ctorFacts wrappers ctx knownWhnf lookupFamily direct fs isRec defs =
+  let takeLeading seen remaining = case remaining of
+        A.JParam k : rest -> if IS.member k seen then takeLeading seen rest else k : takeLeading (IS.insert k seen) rest
+        A.JOuter _ : _ -> []
+        [] -> []
+   in IM.map (\(A.JoinSummary steps _) -> takeLeading IS.empty steps) (summarizeDemandJoins ctorFacts wrappers ctx knownWhnf lookupFamily direct fs A.joinSentinelBase IM.empty A.emptyLocalEnv isRec defs)
+
+orderedDemandWithFamilyLookup :: CF.ConstructorFieldFacts -> IntMap (String, [Bool]) -> EvalContext -> IntSet -> (String -> Maybe (Int, Int)) -> IntMap (Int, [Int]) -> Map XName A.WorkerFunction -> Int -> IntMap A.JoinSummary -> A.LocalEnv A.EntryDemand -> IR.CoreExpr -> A.EntryDemand
+orderedDemandWithFamilyLookup ctorFacts wrappers initCtx staticWhnf lookupFamily direct fs sentinelBase initJoins initLocal rootExpr =
+  walk whnfEntry initCtx initJoins initLocal rootExpr
+  where
+    pureEval local = orderedDemandWithFamilyLookup ctorFacts wrappers PureValue staticWhnf lookupFamily direct fs sentinelBase IM.empty local
+    sameEval ctx joins local = orderedDemandWithFamilyLookup ctorFacts wrappers ctx staticWhnf lookupFamily direct fs sentinelBase joins local
+    coreExhaustive alts =
+      case alts of
+        [] -> False
+        _ ->
+          if L.any (\(IR.CoreAlt pat _) -> case pat of XDefaultPattern _ -> True; XConstructorPattern _ _ -> False) alts
+            then True
+            else
+              let checkArms expected seen remaining =
+                    case remaining of
+                      [] ->
+                        case expected of
+                          Just (_, fsize) -> S.size seen == fsize
+                          Nothing -> False
+                      IR.CoreAlt pat _ : rest ->
+                        case pat of
+                          XConstructorPattern ctor _ ->
+                            case lookupFamily ctor of
+                              Nothing -> False
+                              Just (fid, fsize) ->
+                                case expected of
+                                  Nothing -> checkArms (Just (fid, fsize)) (S.insert compareString ctor seen) rest
+                                  Just (efid, _) ->
+                                    if fid == efid
+                                      then checkArms expected (S.insert compareString ctor seen) rest
+                                      else False
+                          XDefaultPattern _ -> True
+               in checkArms Nothing S.empty alts
+    expandJoin local args (A.JoinSummary steps complete) =
+      let step acc item =
+            if L.not (A.demandComplete acc)
+              then acc
+              else case item of
+                A.JOuter name -> A.appendDemand acc (A.EntryDemand [name] True)
+                A.JParam idx -> case L.at idx args of
+                  Just arg -> A.appendDemand acc (pureEval local arg)
+                  Nothing -> A.barrierAfter acc
+          combined = L.foldlStrict step whnfEntry steps
+       in if complete then combined else A.barrierAfter combined
+    walk acc ctx joins local expr =
+      seq
+        acc
+        ( if L.not (A.demandComplete acc)
+            then acc
+            else case expr of
+              IR.CVar name ->
+                let base = case A.lookupLocalEnv name local of
+                      Just d -> d
+                      Nothing ->
+                        if M.member IR.compareXName name fs || IS.member (IR.xNameId name) staticWhnf
+                          then whnfEntry
+                          else A.EntryDemand [name] True
+                    step = case ctx of
+                      PureValue -> base
+                      ImmediateST -> A.barrierAfter base
+                      ImmediateIO -> A.barrierAfter base
+                 in A.appendDemand acc step
+              IR.CInt _ -> acc
+              IR.CDouble _ -> acc
+              IR.CBool _ -> acc
+              IR.CString _ -> acc
+              IR.CPrim _ -> acc
+              IR.CCon _ -> acc
+              IR.CLam _ _ _ -> acc
+              IR.CHole _ -> A.barrierAfter acc
+              IR.CLet name _ rhs body ->
+                let nextJoins = if IM.null joins then joins else IM.delete (IR.xNameId name) joins
+                    rhsDemand = A.sharedDemand (pureEval local rhs)
+                    nextLocal = A.insertLocalEnv name rhsDemand local
+                 in seq nextJoins (seq nextLocal (walk acc ctx nextJoins nextLocal body))
+              IR.CLetRec bindings body ->
+                let nextJoins =
+                      if IM.null joins
+                        then joins
+                        else L.foldlStrict (\m (name, _, _) -> IM.delete (IR.xNameId name) m) joins bindings
+                    nextLocal =
                       L.foldlStrict
-                        ( \acc (isStrict, arg) ->
-                            if isStrict then A.appendDemand acc (pureEval local arg) else acc
-                        )
-                        (A.EntryDemand [] True)
-                        (L.zip strictBits arguments)
-                    else
-                      if L.length arguments < L.length strictBits
-                        then A.EntryDemand [] True
-                        else A.EntryDemand [] False
-                Nothing ->
-                  case M.lookup IR.compareXName name fs of
-                    Just function ->
-                      if L.length arguments < L.length (A.parameters function)
-                        then A.EntryDemand [] True
-                        else
-                          if L.length arguments /= L.length (A.parameters function)
-                            then A.EntryDemand [] False
-                            else
-                              let argByParam =
-                                    IM.fromList (L.zip (L.map IR.xNameId (A.parameters function)) arguments)
-                                  callDemand =
-                                    L.foldlStrict
-                                      ( \acc p ->
-                                          case IM.lookup (IR.xNameId p) argByParam of
-                                            Just arg -> A.appendDemand acc (pureEval local arg)
-                                            Nothing ->
-                                              if L.elem IR.eqXName p (A.captures function)
-                                                then A.appendDemand acc (pureEval local (IR.CVar p))
-                                                else A.barrierAfter acc
+                        (\m (name, _, _) -> A.insertLocalEnv name barrierEntry m)
+                        local
+                        bindings
+                 in seq nextJoins (seq nextLocal (walk acc ctx nextJoins nextLocal body))
+              IR.CJoin kind j ps rhs body ->
+                let joinCtx = contextFromJoinKind kind
+                    nextJoins = summarizeDemandJoins ctorFacts wrappers joinCtx staticWhnf lookupFamily direct fs sentinelBase joins local False [(j, ps, rhs)]
+                 in seq nextJoins (walk acc joinCtx nextJoins local body)
+              IR.CJoinRec kind defs body ->
+                let joinCtx = contextFromJoinKind kind
+                    nextJoins = summarizeDemandJoins ctorFacts wrappers joinCtx staticWhnf lookupFamily direct fs sentinelBase joins local True defs
+                 in seq nextJoins (walk acc joinCtx nextJoins local body)
+              IR.CJump j args ->
+                A.appendDemand
+                  acc
+                  ( case IM.lookup (IR.xNameId j) joins of
+                      Just summary -> expandJoin local args summary
+                      Nothing -> barrierEntry
+                  )
+              IR.CCase scrut mb _ alts ->
+                case IR.isSeqCore expr of
+                  Just (first, second) ->
+                    let acc1 = A.appendDemand acc (pureEval local first)
+                     in seq acc1 (walk acc1 ctx joins local second)
+                  Nothing ->
+                    let headDemand = A.appendDemand acc (pureEval local scrut)
+                        join1 = if IM.null joins then joins else case mb of Nothing -> joins; Just n -> IM.delete (IR.xNameId n) joins
+                        bindScrut m =
+                          case mb of
+                            Nothing -> m
+                            Just n -> A.insertLocalEnv n whnfEntry m
+                        branchOf (IR.CoreAlt pat body) =
+                          let branchJoins =
+                                if IM.null join1
+                                  then join1
+                                  else L.foldlStrict (\m n -> IM.delete (IR.xNameId n) m) join1 (IR.patternNames pat)
+                              base = bindScrut local
+                              branchLocal =
+                                case pat of
+                                  XConstructorPattern cname fields ->
+                                    let declMap = CF.declaredFactMap ctorFacts
+                                     in if M.null declMap
+                                          then bindDemandLocalBarrier base fields
+                                          else bindDemandLocalDeclared base (M.findWithDefault compareString [] cname declMap) fields
+                                  XDefaultPattern (Just n) -> A.insertLocalEnv n whnfEntry base
+                                  XDefaultPattern Nothing -> base
+                           in sameEval ctx branchJoins branchLocal body
+                     in case alts of
+                          [] -> A.barrierAfter headDemand
+                          _ ->
+                            if coreExhaustive alts
+                              then A.branchDemand headDemand (L.map branchOf alts)
+                              else A.barrierAfter headDemand
+              IR.CApp _ _ ->
+                case IR.applications expr of
+                  (IR.CPrim PIfThenElse, [cond, yes, no]) ->
+                    A.branchDemand (A.appendDemand acc (pureEval local cond)) [sameEval ctx joins local yes, sameEval ctx joins local no]
+                  (IR.CPrim PSeq, [first, second]) ->
+                    let acc1 = A.appendDemand acc (pureEval local first)
+                     in seq acc1 (walk acc1 ctx joins local second)
+                  (IR.CPrim PRunST, [action]) ->
+                    A.barrierAfter (A.appendDemand acc (sameEval ImmediateST IM.empty local action))
+                  (IR.CPrim PSTToIO, [action]) ->
+                    case ctx of
+                      ImmediateIO ->
+                        A.barrierAfter (A.appendDemand acc (sameEval ImmediateST IM.empty local action))
+                      PureValue -> A.barrierAfter acc
+                      ImmediateST -> A.barrierAfter acc
+                  (IR.CPrim PSTReturn, [_]) ->
+                    case ctx of
+                      ImmediateST -> acc
+                      PureValue -> A.barrierAfter acc
+                      ImmediateIO -> A.barrierAfter acc
+                  (IR.CPrim PIOReturn, [_]) ->
+                    case ctx of
+                      ImmediateIO -> acc
+                      PureValue -> A.barrierAfter acc
+                      ImmediateST -> A.barrierAfter acc
+                  (IR.CPrim PSTBind, [act, next]) ->
+                    case ctx of
+                      ImmediateST ->
+                        let acc1 = A.appendDemand acc (sameEval ImmediateST IM.empty local act)
+                         in case next of
+                              IR.CLam n _ body ->
+                                case body of
+                                  IR.CLam _ _ _ -> A.barrierAfter acc1
+                                  _ ->
+                                    let nextJoins = if IM.null joins then joins else IM.delete (IR.xNameId n) joins
+                                        nextLocal = A.insertLocalEnv n barrierEntry local
+                                     in seq acc1 (seq nextJoins (seq nextLocal (walk acc1 ImmediateST nextJoins nextLocal body)))
+                              _ -> A.barrierAfter acc1
+                      PureValue -> A.barrierAfter acc
+                      ImmediateIO -> A.barrierAfter acc
+                  (IR.CPrim PIOBind, [act, next]) ->
+                    case ctx of
+                      ImmediateIO ->
+                        let acc1 = A.appendDemand acc (sameEval ImmediateIO IM.empty local act)
+                         in case next of
+                              IR.CLam n _ body ->
+                                case body of
+                                  IR.CLam _ _ _ -> A.barrierAfter acc1
+                                  _ ->
+                                    let nextJoins = if IM.null joins then joins else IM.delete (IR.xNameId n) joins
+                                        nextLocal = A.insertLocalEnv n barrierEntry local
+                                     in seq acc1 (seq nextJoins (seq nextLocal (walk acc1 ImmediateIO nextJoins nextLocal body)))
+                              _ -> A.barrierAfter acc1
+                      PureValue -> A.barrierAfter acc
+                      ImmediateST -> A.barrierAfter acc
+                  (IR.CPrim p, arguments) ->
+                    A.appendDemand
+                      acc
+                      ( case immediatePrimitiveArgStrictness ctx p of
+                          Just strictMask ->
+                            if L.length arguments == L.length strictMask
+                              then
+                                A.barrierAfter
+                                  ( L.foldlStrict
+                                      ( \m (isStrict, arg) ->
+                                          if isStrict then A.appendDemand m (pureEval local arg) else m
                                       )
-                                      (A.EntryDemand [] True)
-                                      (A.entryOrder function)
-                                  completedCall =
-                                    if A.demandComplete (A.entrySummary function)
-                                      then callDemand
-                                      else A.barrierAfter callDemand
-                               in case ctx of
-                                    PureValue -> completedCall
-                                    ImmediateST -> A.barrierAfter completedCall
-                                    ImmediateIO -> A.barrierAfter completedCall
-                    Nothing ->
-                      if M.member IR.compareXName name local
-                        then A.barrierAfter (pureEval local (IR.CVar name))
-                        else case IM.lookup (IR.xNameId name) direct of
-                          Just (arity, order) ->
-                            if arity <= 0
-                              then A.barrierAfter (pureEval local (IR.CVar name))
+                                      whnfEntry
+                                      (L.zip strictMask arguments)
+                                  )
+                              else barrierEntry
+                          Nothing ->
+                            if L.length arguments < P.primitiveArity p
+                              then whnfEntry
                               else
-                                if L.length arguments < arity
-                                  then A.EntryDemand [] True
+                                if L.length arguments /= P.primitiveArity p || L.not (P.primitiveStrict p)
+                                  then barrierEntry
                                   else
-                                    A.barrierAfter
-                                      ( L.foldlStrict
-                                          ( \acc idx ->
-                                              if idx < 0 || idx >= arity
-                                                then A.barrierAfter acc
-                                                else case L.at idx arguments of
-                                                  Just arg -> A.appendDemand acc (pureEval local arg)
-                                                  Nothing -> A.barrierAfter acc
-                                          )
-                                          (A.EntryDemand [] True)
-                                          order
-                                      )
-                          Nothing -> A.barrierAfter (pureEval local (IR.CVar name))
-            (fn, _) -> A.barrierAfter (pureEval local fn)
+                                    let demand =
+                                          L.foldlStrict
+                                            (\m arg -> A.appendDemand m (pureEval local arg))
+                                            whnfEntry
+                                            arguments
+                                     in if A.entryTotalPrimitive p then demand else A.barrierAfter demand
+                      )
+                  (IR.CCon _, _) -> acc
+                  (IR.CVar name, arguments) ->
+                    A.appendDemand
+                      acc
+                      ( case IM.lookup (IR.xNameId name) wrappers of
+                          Just (_, strictBits) ->
+                            if L.length arguments == L.length strictBits
+                              then
+                                L.foldlStrict
+                                  ( \m (isStrict, arg) ->
+                                      if isStrict then A.appendDemand m (pureEval local arg) else m
+                                  )
+                                  whnfEntry
+                                  (L.zip strictBits arguments)
+                              else
+                                if L.length arguments < L.length strictBits
+                                  then whnfEntry
+                                  else barrierEntry
+                          Nothing ->
+                            case M.lookup IR.compareXName name fs of
+                              Just function ->
+                                if L.length arguments < L.length (A.parameters function)
+                                  then whnfEntry
+                                  else
+                                    if L.length arguments /= L.length (A.parameters function)
+                                      then barrierEntry
+                                      else
+                                        let argByParam =
+                                              IM.fromList (L.zip (L.map IR.xNameId (A.parameters function)) arguments)
+                                            callDemand =
+                                              L.foldlStrict
+                                                ( \m p ->
+                                                    case IM.lookup (IR.xNameId p) argByParam of
+                                                      Just arg -> A.appendDemand m (pureEval local arg)
+                                                      Nothing ->
+                                                        if L.elem IR.eqXName p (A.captures function)
+                                                          then A.appendDemand m (pureEval local (IR.CVar p))
+                                                          else A.barrierAfter m
+                                                )
+                                                whnfEntry
+                                                (A.entryOrder function)
+                                            completedCall =
+                                              if A.demandComplete (A.entrySummary function)
+                                                then callDemand
+                                                else A.barrierAfter callDemand
+                                         in case ctx of
+                                              PureValue -> completedCall
+                                              ImmediateST -> A.barrierAfter completedCall
+                                              ImmediateIO -> A.barrierAfter completedCall
+                              Nothing ->
+                                if A.memberLocalEnv name local
+                                  then A.barrierAfter (pureEval local (IR.CVar name))
+                                  else case IM.lookup (IR.xNameId name) direct of
+                                    Just (arity, order) ->
+                                      if arity <= 0
+                                        then A.barrierAfter (pureEval local (IR.CVar name))
+                                        else
+                                          if L.length arguments < arity
+                                            then whnfEntry
+                                            else
+                                              A.barrierAfter
+                                                ( L.foldlStrict
+                                                    ( \m idx ->
+                                                        if idx < 0 || idx >= arity
+                                                          then A.barrierAfter m
+                                                          else case L.at idx arguments of
+                                                            Just arg -> A.appendDemand m (pureEval local arg)
+                                                            Nothing -> A.barrierAfter m
+                                                    )
+                                                    whnfEntry
+                                                    order
+                                                )
+                                    Nothing -> A.barrierAfter (pureEval local (IR.CVar name))
+                      )
+                  (fn, _) -> A.barrierAfter (A.appendDemand acc (pureEval local fn))
+        )
 
 -- Strict O(N) free-variable ID collection over CoreExpr (tail-recursive
 -- worklist; avoids O(P * |body|) repeated scans in analyzeOneWorkerBase).

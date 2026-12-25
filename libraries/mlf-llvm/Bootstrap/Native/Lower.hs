@@ -664,6 +664,7 @@ isFieldStrictDem fd = case fd of
 isUnboxedBinding :: Scope -> XName -> Bool
 isUnboxedBinding (Scope locals _) name = case IM.lookup (nameId name) locals of
   Just (UnboxedDouble _) -> True
+  Just (UnboxedInt _) -> True
   Just (UnpackedProd _ _ _) -> True
   _ -> False
 
@@ -1225,21 +1226,52 @@ caseOf ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope dest value
             L.mapM_ generate ordered
             if needsDefault then do begin other []; fallback def else result ()
 
-data JoinBody = JoinBody Int [XName] [Int] IR.CoreExpr
+data JoinBody = JoinBody Int [XName] [Int] [LowType] IR.CoreExpr
 
-joins :: Context -> Scope -> Exit -> Bool -> [(XName, [(IR.RuntimeRep, XName)], IR.CoreExpr)] -> IR.CoreExpr -> Build Supply ()
-joins ctx scope dest recursiveGroup defs body =
-  let prepare (outer, planned) (name, params, rhs) = do
+joins :: Context -> Scope -> Exit -> IR.JoinKind -> Bool -> [(XName, [(IR.RuntimeRep, XName)], IR.CoreExpr)] -> IR.CoreExpr -> Build Supply ()
+joins ctx@(Context fs _ strings tags (NativeBindings _ _ direct _) _ facts (UnitInfo _ _ layouts _ _ _)) scope@(Scope locals _) dest kind recursiveGroup defs body =
+  let knownWhnf =
+        L.foldlStrict
+          (\s (k, b) -> if knownBinding b then IS.insert k s else s)
+          (IM.keysSet strings)
+          (IM.toList locals)
+      lookupFamily cname = case M.lookup compareString cname tags of
+        Just (tag, _) -> case M.lookup L.compareInt tag layouts of
+          Just (fid, fsize, _) -> Just (fid, fsize)
+          Nothing -> Nothing
+        Nothing -> Nothing
+      directDemands = IM.map (\dw -> (ABI.directWorkerArity dw, ABI.directWorkerStrictOrder dw)) direct
+      orders =
+        D.joinStrictOrderWithFacts
+          (WW.cgfConstructorFacts facts)
+          (WW.cgfStrictWrappers facts)
+          (D.contextFromJoinKind kind)
+          knownWhnf
+          lookupFamily
+          directDemands
+          fs
+          recursiveGroup
+          defs
+      prepare (outer, planned) (name, params, rhs) = do
         i <- label
         let names = L.map L.snd params
-            order = Core.joinStrictOrder names rhs
-            extended = setTarget outer name (Target i (L.length names) order)
-        result (extended, JoinBody i names order rhs : planned)
-      generate outer (JoinBody i names order rhs) = do
+            order = IM.findWithDefault [] (nameId name) orders
+            orderSet = IS.fromList order
+            paramType (idx, (rep, p)) =
+              if IS.member idx orderSet && isIntJoinParam facts scope name idx rep p rhs body defs
+                then LI64
+                else LGc
+            paramTypes = L.map paramType (L.zip (L.range 0 (L.length params - 1)) params)
+            extended = setTarget outer name (Target i (L.length names) order paramTypes)
+        result (extended, JoinBody i names order paramTypes rhs : planned)
+      generate outer (JoinBody i names order paramTypes rhs) = do
         ids <- L.mapM (\_ -> fresh) names
-        let bindOne env (idx, (n, r)) = addLocal env n (LReg r) (L.any (\k -> k == idx) order)
-            inner = L.foldlStrict bindOne outer (L.zip (L.range 0 (L.length names - 1)) (L.zip names ids))
-        begin i (L.map (\r -> (r, LGc)) ids)
+        let bindOne env (idx, ((n, r), ty)) =
+              if sameType ty LI64
+                then addBinding env n (UnboxedInt (LReg r))
+                else addLocal env n (LReg r) (L.any (\k -> k == idx) order)
+            inner = L.foldlStrict bindOne outer (L.zip (L.range 0 (L.length names - 1)) (L.zip (L.zip names ids) paramTypes))
+        begin i (L.zip ids paramTypes)
         lower ctx inner dest rhs
    in do
         planned <- L.foldM prepare (scope, []) defs
@@ -1251,10 +1283,11 @@ transfer :: Context -> Scope -> XName -> [IR.CoreExpr] -> Build Supply ()
 transfer ctx scope@(Scope _ targets) name@(XName i text) args =
   case IM.lookup i targets of
     Nothing -> failure ("out of scope jump " ++ text ++ " #" ++ showInt (nameId name))
-    Just (Target target arity order) ->
+    Just (Target target arity order paramTypes) ->
       if arity == L.length args
         then do
-          actual <- scheduleArgs ctx scope order args
+          let strictArg (ty, arg) = if sameType ty LI64 then evaluateInt 16 ctx scope arg else evaluate ctx scope arg
+          actual <- schedule order (L.map strictArg (L.zip paramTypes args)) (L.map (delay ctx scope) args)
           jump target actual
         else failure ("wrong jump arity for " ++ text)
 
@@ -1334,6 +1367,12 @@ bindLet ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) scope name rhs =
                 value <- boxDouble d
                 publish ctx scope name value True
               else result (addBinding scope name (UnboxedDouble d))
+          UnboxedInt w ->
+            if IM.member (nameId name) roots
+              then do
+                value <- boxIntWord w
+                publish ctx scope name value True
+              else result (addBinding scope name (UnboxedInt w))
           _ -> do
             value <- operand place
             publish ctx scope name value (knownBinding place)
@@ -1421,9 +1460,14 @@ lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _)) scope des
                         then do
                           d <- evaluateDouble ctx local rhs
                           next (addBinding local name (UnboxedDouble d)) rest nextSkip
-                        else do
-                          value <- evaluate ctx local rhs
-                          next (addLocal local name value True) rest nextSkip
+                        else
+                          if isWordExpr rhs && shouldUnboxLocalInt local name body
+                            then do
+                              w <- evaluateInt 16 ctx local rhs
+                              next (addBinding local name (UnboxedInt w)) rest nextSkip
+                            else do
+                              value <- evaluate ctx local rhs
+                              next (addLocal local name value True) rest nextSkip
 
 -- An action in administrative normal form is often named immediately
 -- before it runs. Preserve the ordinary binding if the continuation
@@ -1620,6 +1664,7 @@ canSkipNativeSTWriteBarrier ctx@(Context _ _ strings tags _ _ facts _) scope@(Sc
            in case IM.lookup nid locals of
                 Just place -> case place of
                   UnboxedDouble _ -> True
+                  UnboxedInt _ -> False
                   Bound _ known -> known && hintExempt nid
                   Projection _ _ known -> known && hintExempt nid
                   UnpackedProd _ _ _ -> False
@@ -2129,6 +2174,219 @@ isUnboxedLocalDouble (Scope locals _) expr = case expr of
     _ -> False
   _ -> False
 
+isUnboxedLocalInt :: Scope -> IR.CoreExpr -> Bool
+isUnboxedLocalInt (Scope locals _) expr = case expr of
+  IR.CVar n -> case IM.lookup (nameId n) locals of
+    Just (UnboxedInt _) -> True
+    _ -> False
+  _ -> False
+
+wordBinOp :: Primitive -> IR.CoreExpr -> Maybe LowBin
+wordBinOp p rhs =
+  let shift op = case rhs of
+        IR.CInt n -> if n >= 0 && n < 64 then Just op else Nothing
+        _ -> Nothing
+   in case p of
+        PAddInt -> Just LAdd
+        PSubInt -> Just LSub
+        PMulInt -> Just LMul
+        PAndInt -> Just LAnd
+        POrInt -> Just LOr
+        PXorInt -> Just LXor
+        PShiftLInt -> shift LShl
+        PShiftRInt -> shift LAShr
+        PUnsignedShiftRInt -> shift LLShr
+        _ -> Nothing
+
+wordUnaryOp :: Primitive -> Maybe LowUnary
+wordUnaryOp p = case p of
+  PCountLeadingZerosInt -> Just LClz
+  PCountTrailingZerosInt -> Just LCtz
+  PPopCountInt -> Just LPopCount
+  _ -> Nothing
+
+wordCmpOp :: Primitive -> Maybe LowCmp
+wordCmpOp p = case p of
+  PEqInt -> Just LEq
+  PLtInt -> Just LSLt
+  PUnsignedLtInt -> Just LULt
+  _ -> Nothing
+
+isWideIntLit :: IR.CoreExpr -> Bool
+isWideIntLit expr = case expr of
+  IR.CInt n -> n < (0 - 4611686018427387904) || n >= 4611686018427387904
+  _ -> False
+
+isWordExpr :: IR.CoreExpr -> Bool
+isWordExpr expr = case expr of
+  IR.CApp (IR.CApp (IR.CPrim p) _) b -> L.isJust (wordBinOp p b)
+  IR.CApp (IR.CPrim p) _ -> L.isJust (wordUnaryOp p)
+  _ -> False
+
+useWordChain :: Scope -> Primitive -> IR.CoreExpr -> IR.CoreExpr -> Bool
+useWordChain scope p a b =
+  isUnboxedLocalInt scope a
+    || isUnboxedLocalInt scope b
+    || isWordExpr a
+    || isWordExpr b
+    || isWideIntLit a
+    || isWideIntLit b
+    || Prim.eqPrimitive p PMulInt
+
+evaluateInt :: Int -> Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
+evaluateInt depth ctx scope@(Scope locals _) expr =
+  let fallback = do
+        v <- evaluate ctx scope expr
+        unboxIntWord v
+   in case expr of
+        IR.CInt n -> result (LImm n)
+        IR.CVar n -> case IM.lookup (nameId n) locals of
+          Just (UnboxedInt w) -> result w
+          _ -> do
+            v <- lookupForced ctx scope n
+            unboxIntWord v
+        _ ->
+          if depth <= 0
+            then fallback
+            else case expr of
+              IR.CApp (IR.CApp (IR.CPrim p) a) b -> case wordBinOp p b of
+                Just op -> do
+                  x <- evaluateInt (depth - 1) ctx scope a
+                  y <- evaluateInt (depth - 1) ctx scope b
+                  binary LI64 op x y
+                Nothing -> fallback
+              IR.CApp (IR.CPrim p) a -> case wordUnaryOp p of
+                Just op -> do
+                  x <- evaluateInt (depth - 1) ctx scope a
+                  define (\r -> LUnary r LI64 op x)
+                Nothing -> fallback
+              _ -> fallback
+
+-- Push child CoreExprs onto a worklist, omitting subtrees that shadow `skipId` (when `skipId >= 0`).
+pushCoreChildren :: Int -> IR.CoreExpr -> [IR.CoreExpr] -> [IR.CoreExpr]
+pushCoreChildren skipId term rest =
+  let shadowed n = skipId >= 0 && nameId n == skipId
+      anyShadowed = L.any shadowed
+      pushAlt (IR.CoreAlt pat b) w = if anyShadowed (IR.patternNames pat) then w else b : w
+   in case term of
+        IR.CApp f a -> f : a : rest
+        IR.CLam n _ b -> if shadowed n then rest else b : rest
+        IR.CLet n _ rhs b -> if shadowed n then rhs : rest else rhs : b : rest
+        IR.CLetRec defs b ->
+          if L.any (\(n, _, _) -> shadowed n) defs
+            then rest
+            else L.foldr (\(_, _, r) w -> r : w) (b : rest) defs
+        IR.CJoin _ _ ps rhs b -> if L.any (\(_, p) -> shadowed p) ps then b : rest else rhs : b : rest
+        IR.CJoinRec _ defs b ->
+          L.foldr (\(_, ps, rhs) w -> if L.any (\(_, p) -> shadowed p) ps then w else rhs : w) (b : rest) defs
+        IR.CJump _ args -> L.append args rest
+        IR.CCase scrut mb _ alts ->
+          let alts' = case mb of
+                Just n -> if shadowed n then rest else L.foldr pushAlt rest alts
+                Nothing -> L.foldr pushAlt rest alts
+           in scrut : alts'
+        _ -> rest
+
+-- Bounded O(1)-stack use classifier (budget 512 nodes) separating scalar Int uses from boxed uses.
+scalarUseSummary :: Int -> IntMap Target -> Maybe (Int, Int) -> Int -> IR.CoreExpr -> (Bool, Int, Int)
+scalarUseSummary budget targets selfSlot targetId root =
+  go budget 0 0 [root]
+  where
+    isSelf e = case e of
+      IR.CVar n -> nameId n == targetId
+      _ -> False
+    countScalar e = if isSelf e then (1, []) else (0, [e])
+    go rem sc bx work =
+      seq
+        rem
+        ( seq
+            sc
+            ( seq
+                bx
+                ( if rem <= 0
+                    then (False, sc, bx)
+                    else case work of
+                      [] -> (True, sc, bx)
+                      term : rest -> case term of
+                        IR.CVar n -> go (rem - 1) sc (if nameId n == targetId then bx + 1 else bx) rest
+                        IR.CJump j args ->
+                          let jid = nameId j
+                              unboxed idx = case IM.lookup jid targets of
+                                Just (Target _ _ _ tys) -> case L.at idx tys of
+                                  Just ty -> sameType ty LI64
+                                  Nothing -> False
+                                Nothing -> case selfSlot of
+                                  Just (sj, sk) -> jid == sj && idx == sk
+                                  Nothing -> False
+                              step (sAcc, wAcc) (idx, arg) =
+                                if unboxed idx && isSelf arg then (sAcc + 1, wAcc) else (sAcc, arg : wAcc)
+                              (sc1, nextWork) = L.foldlStrict step (sc, rest) (L.zip (L.range 0 (L.length args - 1)) args)
+                           in go (rem - 1) sc1 bx nextWork
+                        IR.CCase _ _ _ _ -> case IR.isSeqCore term of
+                          Just (first, second) ->
+                            go (rem - 1) sc bx (if isSelf first then second : rest else first : second : rest)
+                          Nothing -> go (rem - 1) sc bx (pushCoreChildren targetId term rest)
+                        IR.CApp f a -> case f of
+                          IR.CApp (IR.CPrim PSeq) first ->
+                            go (rem - 1) sc bx (if isSelf first then a : rest else first : a : rest)
+                          IR.CApp (IR.CPrim p) x ->
+                            if L.isJust (wordBinOp p a) || L.isJust (wordCmpOp p)
+                              then
+                                let (d1, e1) = countScalar x
+                                    (d2, e2) = countScalar a
+                                 in go (rem - 1) (sc + d1 + d2) bx (L.append e1 (L.append e2 rest))
+                              else go (rem - 1) sc bx (f : a : rest)
+                          IR.CPrim p ->
+                            if L.isJust (wordUnaryOp p)
+                              then
+                                let (d1, e1) = countScalar a
+                                 in go (rem - 1) (sc + d1) bx (L.append e1 rest)
+                              else go (rem - 1) sc bx (a : rest)
+                          _ -> go (rem - 1) sc bx (f : a : rest)
+                        _ -> go (rem - 1) sc bx (pushCoreChildren targetId term rest)
+                )
+            )
+        )
+
+shouldUnboxLocalInt :: Scope -> XName -> IR.CoreExpr -> Bool
+shouldUnboxLocalInt (Scope _ targets) name body =
+  case scalarUseSummary 512 targets Nothing (nameId name) body of
+    (True, sc, bx) -> sc >= 1 && bx <= 1
+    _ -> False
+
+isIntJoinParam :: WW.CodegenFacts -> Scope -> XName -> Int -> IR.RuntimeRep -> XName -> IR.CoreExpr -> IR.CoreExpr -> [(XName, [(IR.RuntimeRep, XName)], IR.CoreExpr)] -> Bool
+isIntJoinParam facts scope@(Scope _ targets) jName idx rep param rhs body defs =
+  let isHintInt n = case IM.lookup (nameId n) (WW.cgfScalarHints facts) of
+        Just SH.HintInt -> True
+        _ -> False
+      jid = nameId jName
+      argIsInt e = case e of
+        IR.CInt _ -> True
+        IR.CVar n -> nameId n == nameId param || isHintInt n || isUnboxedLocalInt scope e
+        _ -> isWordExpr e
+      checkJumps rem work =
+        seq
+          rem
+          ( if rem <= 0
+              then False
+              else case work of
+                [] -> True
+                t : rs -> case t of
+                  IR.CJump target args ->
+                    let ok =
+                          nameId target /= jid || case L.at idx args of
+                            Just a -> argIsInt a
+                            Nothing -> False
+                     in ok && checkJumps (rem - 1) (L.append args rs)
+                  _ -> checkJumps (rem - 1) (pushCoreChildren (0 - 1) t rs)
+          )
+      provenInt = case rep of
+        IR.RepInt -> True
+        _ -> isHintInt param || checkJumps 512 (body : L.map (\(_, _, r) -> r) defs)
+   in provenInt && case scalarUseSummary 512 targets (Just (jid, idx)) (nameId param) rhs of
+        (True, sc, bx) -> sc >= 1 && bx == 0
+        _ -> False
+
 evaluateDoubleLeaf :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
 evaluateDoubleLeaf ctx scope@(Scope locals _) expr = case expr of
   IR.CDouble d -> result (LBits (doubleToBits d))
@@ -2252,6 +2510,12 @@ testBranches ctx scope yes no expr =
         cond <- compareValue LF64 cmp x y
         branch cond yes no
         result (scope, scope)
+      intBranch cmp a b = do
+        x <- evaluateInt 16 ctx scope a
+        y <- evaluateInt 16 ctx scope b
+        cond <- compareValue LI64 cmp x y
+        branch cond yes no
+        result (scope, scope)
    in case IR.applications expr of
         (IR.CPrim PIfThenElse, [c, IR.CBool True, IR.CBool False]) -> testBranches ctx scope yes no c
         (IR.CPrim PIfThenElse, [c, IR.CBool False, IR.CBool True]) -> do
@@ -2267,6 +2531,12 @@ testBranches ctx scope yes no expr =
           if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
             then doubleBranch LFOLt a b
             else ordinary
+        (IR.CPrim p, [a, b]) -> case wordCmpOp p of
+          Just cmp ->
+            if useWordChain scope p a b
+              then intBranch cmp a b
+              else ordinary
+          Nothing -> ordinary
         _ -> ordinary
 
 lower :: Context -> Scope -> Exit -> IR.CoreExpr -> Build Supply ()
@@ -2297,8 +2567,8 @@ lower ctx scope dest term =
         IR.CLetRec defs body -> do
           inner <- recursive ctx scope defs
           lower ctx inner dest body
-        IR.CJoin _ n args rhs body -> joins ctx scope dest False [(n, args, rhs)] body
-        IR.CJoinRec _ defs body -> joins ctx scope dest True defs body
+        IR.CJoin kind n args rhs body -> joins ctx scope dest kind False [(n, args, rhs)] body
+        IR.CJoinRec kind defs body -> joins ctx scope dest kind True defs body
         IR.CJump n args -> transfer ctx scope n args
         IR.CCase scrutinee binder _ alternatives ->
           let checkForward = case ctx of
@@ -2412,12 +2682,37 @@ evaluate ctx scope term = case term of
             PDivDouble -> True
             _ -> False
        in case args of
+            [a] ->
+              case wordUnaryOp p of
+                Just op ->
+                  if isUnboxedLocalInt scope a || isWordExpr a || isWideIntLit a
+                    then do
+                      x <- evaluateInt 16 ctx scope a
+                      w <- define (\r -> LUnary r LI64 op x)
+                      boxIntWord w
+                    else primitive ctx scope p args
+                Nothing -> primitive ctx scope p args
             [a, b] ->
               if isBinDouble && (isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b)
                 then do
                   d <- evaluateDoubleLeaf ctx scope term
                   boxDouble d
-                else primitive ctx scope p args
+                else
+                  if useWordChain scope p a b
+                    then case wordCmpOp p of
+                      Just cmp -> do
+                        x <- evaluateInt 16 ctx scope a
+                        y <- evaluateInt 16 ctx scope b
+                        c <- compareValue LI64 cmp x y
+                        define (\r -> LSelect r LGc c (LImm 6) (LImm 2))
+                      Nothing -> case wordBinOp p b of
+                        Just op -> do
+                          x <- evaluateInt 16 ctx scope a
+                          y <- evaluateInt 16 ctx scope b
+                          w <- binary LI64 op x y
+                          boxIntWord w
+                        Nothing -> primitive ctx scope p args
+                    else primitive ctx scope p args
             _ -> primitive ctx scope p args
     (IR.CCon name, args) -> knownConstructor ctx scope name args
     (IR.CVar n, args) -> namedCall ctx scope term n args callWorker result

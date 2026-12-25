@@ -71,6 +71,20 @@ extern V *fixture_small_rem_neg_div2(V *, V *), *fixture_small_rem_div_neg2(V *,
 extern V *fixture_small_rem_min_neg1(V *, V *), *fixture_small_rem_zero(V *, V *);
 extern V *fixture_small_bitcounts(V *, V *), *fixture_small_char_check(V *, V *);
 extern V *fixture_small_str_code(V *, V *, V *), *fixture_small_eq_same_unknown(V *);
+extern int64_t unbox_int64(V *) MLF_ASM("mlf.unbox.int64");
+extern int64_t fixture_unbox_int64_spec(V *);
+
+static V *thunk_true(MlfEnv *env, V *arg) {
+    (void)env;
+    (void)arg;
+    return mlf_boolean(1);
+}
+
+static V *thunk_int64_max(MlfEnv *env, V *arg) {
+    (void)env;
+    (void)arg;
+    return mlf_box_int64(INT64_MAX);
+}
 
 static V *small(int64_t x) {
     return (V *)(uintptr_t)(2 * x + 1);
@@ -1128,6 +1142,34 @@ static void invalid(const char *name, int direct) {
     } else if (!strcmp(name, "small-eq-same-bool")) {
         V *b = mlf_boolean(1);
         if (direct) fixture_small_eq_same_unknown(b); else mlf_eq_int(b, b);
+    } else if (!strcmp(name, "unbox-raw-false")) {
+        V *b = mlf_boolean(0);
+        if (direct) (void)unbox_int64(b); else (void)mlf_add_int(b, small(1));
+    } else if (!strcmp(name, "unbox-raw-true")) {
+        V *b = mlf_boolean(1);
+        if (direct) (void)unbox_int64(b); else (void)mlf_add_int(b, small(1));
+    } else if (!strcmp(name, "unbox-raw-ctor")) {
+        V *u = mlf_constructor(1, 0);
+        if (direct) (void)unbox_int64(u); else (void)mlf_add_int(u, small(1));
+    } else if (!strcmp(name, "unbox-raw-null")) {
+        if (direct) (void)unbox_int64(NULL); else (void)mlf_add_int(NULL, small(1));
+    } else if (!strcmp(name, "unbox-raw-string")) {
+        V *s = mlf_string("abc", 3);
+        if (direct) (void)unbox_int64(s); else (void)mlf_add_int(s, small(1));
+    } else if (!strcmp(name, "unbox-raw-thunk-bool")) {
+        V *t = thunk(thunk_true, NULL);
+        if (direct) (void)unbox_int64(t); else (void)mlf_add_int(t, small(1));
+    } else if (!strcmp(name, "unbox-spec-false")) {
+        V *b = mlf_boolean(0);
+        if (direct) (void)fixture_unbox_int64_spec(b); else (void)mlf_add_int(b, small(1));
+    } else if (!strcmp(name, "unbox-spec-true")) {
+        V *b = mlf_boolean(1);
+        if (direct) (void)fixture_unbox_int64_spec(b); else (void)mlf_add_int(b, small(1));
+    } else if (!strcmp(name, "unbox-spec-ctor")) {
+        V *u = mlf_constructor(1, 0);
+        if (direct) (void)fixture_unbox_int64_spec(u); else (void)mlf_add_int(u, small(1));
+    } else if (!strcmp(name, "unbox-spec-null")) {
+        if (direct) (void)fixture_unbox_int64_spec(NULL); else (void)mlf_add_int(NULL, small(1));
     } else if (!strcmp(name, "masked-left-error")) {
         /* The type error on the left must precede any force of this thunk. */
         V *x = mlf_boolean(0), *w = thunk(busy_again, NULL);
@@ -2011,6 +2053,20 @@ static void pr3e1_smallint_tests(void) {
     /* stringCodeAt with known-SmallInt index (0, 1) and skipped chkIdx. */
     assert(fixture_small_str_code(ascii, sa, sa) == small('A'));
     assert(fixture_small_str_code(ascii, sb, sa) == small('Z'));
+
+    /* Raw and specialized mlf.unbox.int64 on SmallInt, full-width Int64, and deferred thunks. */
+    assert(unbox_int64(small(0)) == 0);
+    assert(unbox_int64(small(-1)) == -1);
+    assert(unbox_int64(small(42)) == 42);
+    assert(unbox_int64(mlf_box_int64(INT64_MIN)) == INT64_MIN);
+    assert(unbox_int64(mlf_box_int64(INT64_MAX)) == INT64_MAX);
+    assert(unbox_int64(thunk(thunk_int64_max, NULL)) == INT64_MAX);
+    assert(fixture_unbox_int64_spec(small(0)) == 0);
+    assert(fixture_unbox_int64_spec(small(-1)) == -1);
+    assert(fixture_unbox_int64_spec(small(42)) == 42);
+    assert(fixture_unbox_int64_spec(mlf_box_int64(INT64_MIN)) == INT64_MIN);
+    assert(fixture_unbox_int64_spec(mlf_box_int64(INT64_MAX)) == INT64_MAX);
+    assert(fixture_unbox_int64_spec(thunk(thunk_int64_max, NULL)) == INT64_MAX);
 }
 
 int main(int argc, char **argv) {

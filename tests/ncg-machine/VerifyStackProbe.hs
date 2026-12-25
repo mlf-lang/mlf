@@ -30,6 +30,9 @@ module Main where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.LLVM.Analysis as Analysis
+import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.Demand as Demand
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.Arm64.Alloc as A64Alloc
 import qualified Bootstrap.NCG.Arm64.AllocDense as A64Dense
@@ -52,6 +55,7 @@ import qualified Bootstrap.NCG.X86_64.MachineVerify as Verify
 import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Native.Specialize as Specialize
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -191,6 +195,19 @@ mkSpecializeCalls n acc =
           next = item : acc
           n' = subInt n 1
        in seq dest (seq item (seq next (seq n' (mkSpecializeCalls n' next))))
+
+mkSpecializeUnboxBox :: Int -> [LowInst] -> [LowInst]
+mkSpecializeUnboxBox n acc =
+  if ltInt n 1
+    then acc
+    else
+      let rawId = addInt (mulInt n 2) 2
+          boxId = addInt rawId 1
+          i1 = LCall [(rawId, LI64)] (LSymbol "mlf.unbox.int64") [(LGc, LReg 0)]
+          i2 = LCall [(boxId, LGc)] (LSymbol "mlf.box.int64") [(LI64, LReg rawId)]
+          next = i1 : i2 : acc
+          n' = subInt n 1
+       in seq rawId (seq boxId (seq i1 (seq i2 (seq next (seq n' (mkSpecializeUnboxBox n' next))))))
 
 mkEnvSetChain :: Int -> Int -> [LowInst] -> [LowInst]
 mkEnvSetChain env i acc =
@@ -478,7 +495,18 @@ probeSpecializeRewrite =
                 _ -> panic "specialize-10k-env: unexpected env init ops"
            in if eqInt (addInt cLen cHead) 2 then 1 else 0
         _ -> panic "specialize-10k-env: unexpected block shape"
-   in if eqInt (addInt cBody (addInt cCalls cEnv)) 3 then 1 else 0
+      unboxBoxPairs = 18000
+      unboxBoxFn =
+        LowFunction
+          "unbox_box_probe"
+          False
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] (mkSpecializeUnboxBox unboxBoxPairs []) (LRet [LReg 0])]
+      cUnboxBox = case Specialize.specialize unboxBoxFn of
+        LowFunction _ _ _ _ outBlocks ->
+          if ltInt 1 (L.length outBlocks) then 1 else panic "specialize-36k-unbox-box: expected specialized blocks"
+   in if eqInt (addInt (addInt cBody cCalls) (addInt cEnv cUnboxBox)) 4 then 1 else 0
 
 -- Unpatched #455 (677a150fca48) MachineVerify.depthAt shape verbatim:
 -- 12 uses of multi-free-var local wrapper `finishPrologue`, 4 nested single-use
@@ -809,6 +837,94 @@ probeEmptyResults n =
       c4 = one "catMaybes" (L.catMaybes (L.map field input))
    in expectEq "empty-results" (addInt (addInt c1 c2) (addInt c3 c4)) 4
 
+-- Native 2 MiB stack regression for 35k sequential CLet + seq + CJoin spines,
+-- unused CJoin/CJoinRec laziness (including 256-deep nested JoinRec and 35k
+-- unused join body spines), and partial-definition appendDemand completeness.
+probeDemandAnalysisSpine :: Int -> Int
+probeDemandAnalysisSpine n =
+  let xN = XName 1 "x"
+      jN = XName 2 "j"
+      pN = XName 3 "p"
+      tailExpr = IR.CJoin IR.JoinPure jN [(IR.RepPtr, pN)] (IR.CVar pN) (IR.CJump jN [IR.CVar xN])
+      mkSpine k acc =
+        if ltInt k 1
+          then acc
+          else
+            let nm = XName (addInt 100 k) "v"
+                step =
+                  if eqInt (remInt k 2) 0
+                    then IR.CLet nm IR.RepPtr (IR.CInt k) acc
+                    else IR.CApp (IR.CApp (IR.CPrim PSeq) (IR.CInt k)) acc
+                k' = subInt k 1
+             in seq nm (seq step (seq k' (mkSpine k' step)))
+      expr = mkSpine n tailExpr
+      unusedJoin = IR.CJoin IR.JoinPure jN [(IR.RepPtr, pN)] (panic "unused-join-rhs") (IR.CInt 1)
+      mkNestedJoinRec k rhs =
+        if ltInt k 1
+          then rhs
+          else
+            let jK = XName (addInt 50000 k) "jr"
+                pK = XName (addInt 60000 k) "pr"
+                next = IR.CJoinRec IR.JoinPure [(jK, [(IR.RepPtr, pK)], rhs)] (IR.CInt 1)
+                k' = subInt k 1
+             in seq jK (seq pK (seq next (seq k' (mkNestedJoinRec k' next))))
+      nestedJoinRec = mkNestedJoinRec 256 (IR.CInt 0)
+      mkUnusedJoinSpine k acc =
+        if ltInt k 1
+          then acc
+          else
+            let jK = XName (addInt 70000 k) "ju"
+                pK = XName (addInt 110000 k) "pu"
+                step =
+                  if eqInt (remInt k 2) 0
+                    then IR.CJoin IR.JoinPure jK [(IR.RepPtr, pK)] (panic "unused-spine-join") acc
+                    else IR.CJoinRec IR.JoinPure [(jK, [(IR.RepPtr, pK)], panic "unused-spine-joinrec")] acc
+                k' = subInt k 1
+             in seq jK (seq pK (seq step (seq k' (mkUnusedJoinSpine k' step))))
+      unusedJoinSpine = mkUnusedJoinSpine n (IR.CInt 1)
+      mkPureSeqSpine k acc =
+        if ltInt k 1
+          then acc
+          else
+            let step = IR.CApp (IR.CApp (IR.CPrim PSeq) (IR.CInt 0)) acc
+                k' = subInt k 1
+             in seq step (seq k' (mkPureSeqSpine k' step))
+      pureSeqSpine = mkPureSeqSpine 131072 (IR.CVar xN)
+      runDemand = Demand.orderedDemandInWithFacts CF.emptyFacts IM.empty Demand.PureValue IS.empty M.empty IM.empty M.empty M.empty
+      runAnalysis = Analysis.entryDemand M.empty M.empty
+      checkOne label d =
+        case Analysis.demandNames d of
+          [only] ->
+            if Analysis.demandComplete d && eqInt (IR.xNameId only) 1
+              then 1
+              else panic (label ++ ": unexpected demand result")
+          _ -> panic (label ++ ": unexpected demand list")
+      checkEmpty label d =
+        case Analysis.demandNames d of
+          [] ->
+            if Analysis.demandComplete d
+              then 1
+              else panic (label ++ ": expected complete empty demand")
+          _ -> panic (label ++ ": expected empty demand list")
+      c1 = checkOne "demand-spine" (runDemand expr)
+      c2 = checkOne "analysis-spine" (runAnalysis expr)
+      c3 = checkEmpty "demand-unused-join" (runDemand unusedJoin)
+      c4 = checkEmpty "analysis-unused-join" (runAnalysis unusedJoin)
+      c5 = checkEmpty "demand-nested-joinrec" (runDemand nestedJoinRec)
+      c6 = checkEmpty "analysis-nested-joinrec" (runAnalysis nestedJoinRec)
+      c7 = checkEmpty "demand-unused-join-spine" (runDemand unusedJoinSpine)
+      c8 = checkEmpty "analysis-unused-join-spine" (runAnalysis unusedJoinSpine)
+      c9 =
+        if Analysis.demandComplete (Analysis.appendDemand (Analysis.EntryDemand (panic "left-names") True) (Analysis.EntryDemand [] False))
+          then panic "appendDemand-complete: expected False"
+          else 1
+      c10 = checkOne "demand-pseq-131k" (runDemand pureSeqSpine)
+      c11 = checkOne "analysis-pseq-131k" (runAnalysis pureSeqSpine)
+      s1 = addInt (addInt c1 c2) (addInt c3 c4)
+      s2 = addInt (addInt c5 c6) (addInt c7 c8)
+      s3 = addInt (addInt c9 c10) c11
+   in expectEq "demand-analysis-spine" (addInt (addInt s1 s2) s3) 11
+
 runProbe :: Int -> IO ()
 runProbe n =
   let c1 = expectRight "sysv-0" (Verify.verifyStackSaved ABISysV64 0 False (XLabel 0 : mkNops n [XRet]))
@@ -835,9 +951,10 @@ runProbe n =
       c18 = probeUnpatched455LazyWrappers n
       c19 = probeLazyWrapper n 5 n
       c20 = probeEmptyResults n
+      c21 = probeDemandAnalysisSpine n
       t1 = addInt (addInt (addInt c1 c2) (addInt c3 c4)) (addInt (addInt c5 c6) (addInt c7 c8))
       t2 = addInt (addInt (addInt c9 c10) (addInt c11 c12)) (addInt (addInt c13 c14) (addInt c15 c16))
-      total = addInt (addInt t1 t2) (addInt (addInt c17 c18) (addInt c19 c20))
+      total = addInt (addInt t1 t2) (addInt (addInt (addInt c17 c18) (addInt c19 c20)) c21)
    in seq total (printInt (addInt n total))
 
 main :: IO ()

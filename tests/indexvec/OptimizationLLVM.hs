@@ -2671,11 +2671,10 @@ m2CodegenChecks = do
       let ir = unlines (map H.unpack chunks)
       check "P0 #8 recursiveWorkerKey keeps @mlf.worker.1111 distinct from @mlf.worker.1114" True
         ("define private ptr @mlf.worker.1111(" `isInfixOf` ir && "define private ptr @mlf.worker.1114(" `isInfixOf` ir)
-  -- 11. Astra R2 P0a: JoinRec worker (`f x dead = letrec loop m = if m then Pair x 2 else loop True in loop x`)
-  -- leaves `x` ParamBoxedLazy in WW; `StrictFields.infer` MUST NOT trust synthetic `eraseJoinsForAnalysis` seq
-  -- to mark lazy `Pair[0]` WHNF, so consumer `case f (eqInt (quotInt 1 1) 1) 0 of Pair b _ -> if b then 7 else 9`
-  -- keeps `@mlf.force(` on `b`.
-  let mkJoinRecPairProg consumer =
+  -- 11. Astra R2 P0a: JoinRec worker (`f x dead = letrec loop m = if m then Pair x 2 else loop True in loop (eqInt dead 0)`)
+  -- leaves `x` genuinely ParamBoxedLazy in WW (while `dead` is strict); `StrictFields.infer` MUST NOT mark lazy
+  -- `Pair[0]` WHNF, so consumer `case f (eqInt (quotInt 1 1) 1) 0 of Pair b _ -> if b then 7 else 9` keeps `@mlf.force(` on `b`.
+  let mkJoinRecPairProgWith jumpArg consumer =
         let fName = name 1120
             xName = name 1121
             deadName = name 1122
@@ -2696,9 +2695,10 @@ m2CodegenChecks = do
                             ])
                       )
                     ]
-                    (appE (var 1123) (var 1121)))))
+                    (appE (var 1123) jumpArg))))
               (caseE (appE (appE (var 1120) thunkBool) (intLit 0))
                 [ IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just bName, T.Nothing]) consumer ])
+      mkJoinRecPairProg = mkJoinRecPairProgWith (prim T.PEqInt [var 1122, intLit 0])
       p0aProg = mkJoinRecPairProg (prim T.PIfThenElse [var 1125, intLit 7, intLit 9])
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty p0aProg of
     T.Left err -> fail ("m2CodegenChecks Astra R2 P0a failed: " ++ H.unpack err)
@@ -2709,6 +2709,268 @@ m2CodegenChecks = do
         Just body ->
           check "Astra R2 P0a consumer forces lazy Pair[0] field b before branch" True
             ("call ptr @mlf.force(" `isInfixOf` body)
+  -- 11b. #460 Step 2 positive control: when `loop` is entered with `x` (`loop x`), JoinRec/Jump demand propagation
+  -- proves `x` strictly demanded (ParamBoxedStrict), so `Pair[0]` IS WHNF and consumer drops `@mlf.force(` on `b`.
+  let strictJoinRecProg = mkJoinRecPairProgWith (var 1121) (prim T.PIfThenElse [var 1125, intLit 7, intLit 9])
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty strictJoinRecProg of
+    T.Left err -> fail ("m2CodegenChecks #460 Step 2 JoinRec strictness failed: " ++ H.unpack err)
+    T.Right (entry, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock ("define private ptr " ++ H.unpack entry ++ "(") ir of
+        Nothing -> fail ("#460 Step 2 missing entry " ++ H.unpack entry)
+        Just body ->
+          check "#460 Step 2 JoinRec `loop x` proves x strict and elides consumer @mlf.force(" False
+            ("call ptr @mlf.force(" `isInfixOf` body)
+  -- 11c. #460 Step 2 negative controls NC-1..NC-3 and 35k sequential CLet/CJoin demand check:
+  do
+    let xN = name 1180
+        yN = name 1181
+        outerN = name 1182
+        jN = name 1183
+        p0N = name 1184
+        p1N = name 1185
+        dNames d = map IR.xNameId (A.demandNames d)
+        runD = D.orderedDemandInWithFacts CF.emptyFacts IM.empty D.PureValue IS.empty M.empty IM.empty M.empty M.empty
+        runA = A.entryDemand M.empty M.empty
+        -- NC-1a: reverse parameter evaluation order (`addInt p1 p0`)
+        nc1Order = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N), (IR.RepPtr, p1N)] (prim T.PAddInt [var 1185, var 1184]) (IR.CJump jN [var 1180, var 1181])
+        -- NC-1b: JOuter before JParam (`seq outer p0`); joinStrictOrderWithFacts returns [] when outer is not WHNF
+        nc1Outer = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N)] (prim T.PSeq [var 1182, var 1184]) (IR.CJump jN [var 1180])
+        nc1Orders = D.joinStrictOrderWithFacts CF.emptyFacts IM.empty D.PureValue IS.empty (const T.Nothing) IM.empty M.empty False [(jN, [(IR.RepPtr, p0N)], prim T.PSeq [var 1182, var 1184])]
+        -- NC-1c: arg0 hits barrier (`complete == False`) -> must truncate subsequent JOuter and JParam
+        nc1Trunc = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N), (IR.RepPtr, p1N)] (prim T.PSeq [var 1184, prim T.PSeq [var 1182, var 1185]]) (IR.CJump jN [prim T.PPanic [IR.CString "boom"], var 1181])
+        -- NC-2: divergent CJoinRec (`loop a b = loop a b`) must NOT force args
+        nc2Div = IR.CJoinRec IR.JoinPure [(jN, [(IR.RepPtr, p0N), (IR.RepPtr, p1N)], IR.CJump jN [var 1184, var 1185])] (IR.CJump jN [var 1180, var 1181])
+        -- NC-3a: inner `let outer = panic` must NOT hijack join's JOuter outer
+        nc3Shadow = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N)] (prim T.PSeq [var 1182, var 1184]) (letE outerN (prim T.PPanic [IR.CString "shadow"]) (IR.CJump jN [var 1181]))
+        -- NC-3b: join param shadowing outer name binds JParam 0 -> y, NOT JOuter outer
+        nc3Param = IR.CJoin IR.JoinPure jN [(IR.RepPtr, outerN)] (var 1182) (IR.CJump jN [var 1181])
+        -- NC-6a: nested CJoin (`join j1 p0 = (join j2 q0 = addInt p0 1 in jump j2 y) in jump j1 x`):
+        -- inner j2's sentinel window MUST NOT collide with outer j1's p0; y MUST remain lazy!
+        j2N = name 1186
+        q0N = name 1187
+        nc6NestedIgnore =
+          IR.CJoin
+            IR.JoinPure
+            jN
+            [(IR.RepPtr, p0N)]
+            (IR.CJoin IR.JoinPure j2N [(IR.RepPtr, q0N)] (prim T.PAddInt [var 1184, intLit 1]) (IR.CJump j2N [var 1181]))
+            (IR.CJump jN [var 1180])
+        -- NC-6b: nested CJoin inside primitive arg + both params demanded (`[x, y]` order preserved!)
+        nc6NestedBoth =
+          IR.CJoin
+            IR.JoinPure
+            jN
+            [(IR.RepPtr, p0N)]
+            (prim T.PAddInt [IR.CJoin IR.JoinPure j2N [(IR.RepPtr, q0N)] (prim T.PAddInt [var 1184, var 1187]) (IR.CJump j2N [var 1181]), intLit 1])
+            (IR.CJump jN [var 1180])
+        -- NC-7a/b: non-empty outer knownWhnf MUST NOT bypass inner CLet / CCase pattern shadowing barrier
+        nc7Whnf = IS.singleton 1180
+        nc7LetRhs = letE xN (prim T.PPanic [IR.CString "first"]) (prim T.PSeq [var 1180, var 1184])
+        nc7LetJoin = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N)] nc7LetRhs (IR.CJump jN [var 1181])
+        nc7LetOrders = D.joinStrictOrderWithFacts CF.emptyFacts IM.empty D.PureValue nc7Whnf (const T.Nothing) IM.empty M.empty False [(jN, [(IR.RepPtr, p0N)], nc7LetRhs)]
+        nc7PatRhs =
+          caseE
+            (var 1182)
+            [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just xN, T.Nothing]) (prim T.PSeq [var 1180, var 1184])]
+        nc7PatOrders = D.joinStrictOrderWithFacts CF.emptyFacts IM.empty D.PureValue nc7Whnf (\c -> if H.v_eqString c "Pair" then T.Just (1, 1) else T.Nothing) IM.empty M.empty False [(jN, [(IR.RepPtr, p0N)], nc7PatRhs)]
+        nc7PatJoin = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N)] nc7PatRhs (IR.CJump jN [var 1181])
+        pairFam = M.singleton "Pair" (1, 1)
+        -- NC-8: ImmediateIO JoinIO new*Array / write*Array MUST NOT force value arg before length/bounds validation
+        nc8NewOrders =
+          D.joinStrictOrderWithFacts
+            CF.emptyFacts
+            IM.empty
+            D.ImmediateIO
+            IS.empty
+            (const T.Nothing)
+            IM.empty
+            M.empty
+            False
+            [(jN, [(IR.RepPtr, p0N)], prim T.PNewIntArray [intLit (-1), var 1184])]
+        nc8WriteOrders =
+          D.joinStrictOrderWithFacts
+            CF.emptyFacts
+            IM.empty
+            D.ImmediateIO
+            (IS.singleton 1182)
+            (const T.Nothing)
+            IM.empty
+            M.empty
+            False
+            [(jN, [(IR.RepPtr, p0N)], prim T.PWriteIntArray [var 1182, intLit 1, var 1184])]
+        -- 35k sequential CLet + CJoin spine (O(1) stack proof in both Demand & Analysis)
+        mkDeepSpine k acc = if k <= 0 then acc else mkDeepSpine (k - 1) (letE (name (20000 + k)) (intLit k) acc)
+        deepExpr = mkDeepSpine 35000 (IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N)] (var 1184) (IR.CJump jN [var 1180]))
+        -- NC-9a: unused CJoin RHS MUST stay lazy (never evaluated if body does not jump to j)
+        nc9UnusedJoin = IR.CJoin IR.JoinPure jN [(IR.RepPtr, p0N)] (error "unused join rhs") (intLit 1)
+        -- NC-9b: 256-deep nested unused CJoinRec MUST NOT cause 2^n evaluation
+        mkNestedUnusedJoinRec k rhs =
+          if k <= 0
+            then rhs
+            else
+              mkNestedUnusedJoinRec
+                (k - 1)
+                (IR.CJoinRec IR.JoinPure [(name (5000 + k), [(IR.RepPtr, name (6000 + k))], rhs)] (intLit 1))
+        nc9NestedJoinRec = mkNestedUnusedJoinRec 256 (intLit 0)
+        -- NC-9c: 35k sequential unused CJoin/CJoinRec body spine (strict IntMap spine, lazy RHS)
+        mkUnusedJoinSpine k acc =
+          if k <= 0
+            then acc
+            else
+              let jK = name (70000 + k)
+                  pK = name (110000 + k)
+                  step =
+                    if k `rem` 2 == 0
+                      then IR.CJoin IR.JoinPure jK [(IR.RepPtr, pK)] (error "unused spine join") acc
+                      else IR.CJoinRec IR.JoinPure [(jK, [(IR.RepPtr, pK)], error "unused spine joinrec")] acc
+               in mkUnusedJoinSpine (k - 1) step
+        nc9UnusedSpine = mkUnusedJoinSpine 35000 (intLit 1)
+        -- NC-11: 131,072 pure sequential PSeq (CInt 0) followed by CVar x
+        mkPureSeqSpine k acc =
+          if k <= (0 :: Int)
+            then acc
+            else
+              let step = prim T.PSeq [intLit 0, acc]
+                  k' = k - 1
+               in seq step (seq k' (mkPureSeqSpine k' step))
+        nc11PureSeq = mkPureSeqSpine 131072 (var 1180)
+        -- NC-12: LocalEnv across multi-carry binary blocks from M.empty (> 200
+        -- bindings, rank-1 + rank-0 + inline buffer): newest-wins shadowing at
+        -- every level + lazy unused CLet RHSs inside carried chunks, plus
+        -- NC-12b 2048-deep CLet spine where every RHS queries depth-0 var,
+        -- plus NC-13 partial XName strictness & double-error parity with Map.
+        mkPadLets base count body =
+          if count <= 0
+            then body
+            else
+              let wrapped = IR.CLet (name (base + count)) IR.RepPtr (intLit count) body
+                  nextCount = count - 1
+               in seq wrapped (seq nextCount (mkPadLets base nextCount wrapped))
+        nc12LocalSnap =
+          IR.CLet (name 21001) IR.RepPtr (var 1180)
+            ( IR.CLet (name 21002) IR.RepPtr (var 1181)
+                ( IR.CLet (name 21003) IR.RepPtr (var 1182)
+                    ( IR.CLet (name 21004) IR.RepPtr (error "unused localenv rhs")
+                        ( mkPadLets 22000 70
+                            ( IR.CLet (name 21002) IR.RepPtr (var 1184)
+                                ( mkPadLets 23000 70
+                                    ( IR.CLet (name 21001) IR.RepPtr (var 1185)
+                                        ( mkPadLets 24000 70
+                                            ( prim T.PSeq
+                                                [ var 21001,
+                                                  prim T.PSeq [var 21002, var 21003]
+                                                ]
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        mkQueryAllLets k acc =
+          if k <= 0
+            then acc
+            else
+              let prevExpr = if k == 1 then var 1181 else var (25000 + k - 1)
+                  rhs = prim T.PSeq [var 21000, prevExpr]
+                  wrapped = IR.CLet (name (25000 + k)) IR.RepPtr rhs acc
+                  k' = k - 1
+               in seq wrapped (seq k' (mkQueryAllLets k' wrapped))
+        nc12bQueryAll =
+          IR.CLet (name 21000) IR.RepPtr (var 1180) (mkQueryAllLets 2048 (var 27048))
+        expectErr label expected expr = do
+          result <- try (evaluate expr) :: IO (Either ErrorCall Bool)
+          case result of
+            Left e -> check label expected (takeWhile (/= '\n') (displayException e))
+            Right v -> fail (label ++ ": expected failure " ++ expected ++ ", got " ++ show v)
+        runDWith local = D.orderedDemandInWithFacts CF.emptyFacts IM.empty D.PureValue IS.empty M.empty IM.empty M.empty local
+        runAWith local = A.entryDemand M.empty local
+        nc13BadIdLet body = IR.CLet (T.XName (error "id") "x") IR.RepPtr (error "rhs") body
+        nc13OuterBotLet = IR.CLet (error "outer") IR.RepPtr (error "rhs") (error "body")
+        nc13BaseLocal = M.singleton (T.XName (error "base-id") "old") (A.EntryDemand [] True)
+        nc13NormalLet = IR.CLet (name 28001) IR.RepPtr (error "rhs") (IR.CInt 0)
+        nc13NewIdLet = IR.CLet (T.XName (error "new-id") "new") IR.RepPtr (error "rhs") (IR.CInt 0)
+        nc13TwoBotLet =
+          IR.CLet (T.XName (error "id1") "a") IR.RepPtr (error "r1")
+            (IR.CLet (T.XName (error "id2") "b") IR.RepPtr (error "r2") (IR.CInt 0))
+        nc13TwoMixedLet =
+          IR.CLet (T.XName (error "id1") "a") IR.RepPtr (error "r1")
+            (IR.CLet (name 28002) IR.RepPtr (error "r2") (IR.CInt 0))
+        nc13QueryBothBot =
+          IR.CLet (T.XName (error "id1") "a") IR.RepPtr (error "r1") (IR.CVar (T.XName (error "q-id") "q"))
+        nc13QueryOldBot =
+          IR.CLet (T.XName (error "id1") "a") IR.RepPtr (error "r1") (IR.CVar (name 28099))
+    check "NC-1a Demand reverse param order" ([1181, 1180], True) (dNames (runD nc1Order), A.demandComplete (runD nc1Order))
+    check "NC-1a Analysis reverse param order" ([1181, 1180], True) (dNames (runA nc1Order), A.demandComplete (runA nc1Order))
+    check "NC-1b Demand JOuter before JParam" ([1182, 1180], True) (dNames (runD nc1Outer), A.demandComplete (runD nc1Outer))
+    check "NC-1b joinStrictOrderWithFacts stops at non-WHNF JOuter" [] (IM.findWithDefault [99] 1183 nc1Orders)
+    check "NC-1c Demand arg0 barrier truncates JOuter & JParam" ([], False) (dNames (runD nc1Trunc), A.demandComplete (runD nc1Trunc))
+    check "NC-1c Analysis arg0 barrier truncates JOuter & JParam" ([], False) (dNames (runA nc1Trunc), A.demandComplete (runA nc1Trunc))
+    check "NC-2 Demand divergent CJoinRec keeps args lazy" ([], False) (dNames (runD nc2Div), A.demandComplete (runD nc2Div))
+    check "NC-2 Analysis divergent CJoinRec keeps args lazy" ([], False) (dNames (runA nc2Div), A.demandComplete (runA nc2Div))
+    check "NC-3a Demand inner let shadowing does not hijack JOuter" ([1182, 1181], True) (dNames (runD nc3Shadow), A.demandComplete (runD nc3Shadow))
+    check "NC-3a Analysis inner let shadowing does not hijack JOuter" ([1182, 1181], True) (dNames (runA nc3Shadow), A.demandComplete (runA nc3Shadow))
+    check "NC-3b Demand join param shadows outer var" ([1181], True) (dNames (runD nc3Param), A.demandComplete (runD nc3Param))
+    check "NC-3b Analysis join param shadows outer var" ([1181], True) (dNames (runA nc3Param), A.demandComplete (runA nc3Param))
+    check "NC-6a Demand nested CJoin keeps ignored inner arg lazy" ([1180], True) (dNames (runD nc6NestedIgnore), A.demandComplete (runD nc6NestedIgnore))
+    check "NC-6a Analysis nested CJoin keeps ignored inner arg lazy" ([1180], True) (dNames (runA nc6NestedIgnore), A.demandComplete (runA nc6NestedIgnore))
+    check "NC-6b Demand nested CJoin inside prim arg preserves order" ([1180, 1181], True) (dNames (runD nc6NestedBoth), A.demandComplete (runD nc6NestedBoth))
+    check "NC-6b Analysis nested CJoin inside prim arg preserves order" ([1180, 1181], True) (dNames (runA nc6NestedBoth), A.demandComplete (runA nc6NestedBoth))
+    check "NC-7a joinStrictOrderWithFacts CLet shadows outer knownWhnf" [] (IM.findWithDefault [99] 1183 nc7LetOrders)
+    check "NC-7a Demand CLet shadows outer knownWhnf" ([], False)
+      (let d = D.orderedDemandInWithFacts CF.emptyFacts IM.empty D.PureValue nc7Whnf M.empty IM.empty M.empty M.empty nc7LetJoin in (dNames d, A.demandComplete d))
+    check "NC-7a Analysis CLet shadows outer staticWhnf" ([], False)
+      (let d = A.entryDemandWith nc7Whnf M.empty IM.empty M.empty M.empty nc7LetJoin in (dNames d, A.demandComplete d))
+    check "NC-7b joinStrictOrderWithFacts pattern shadows outer knownWhnf" [] (IM.findWithDefault [99] 1183 nc7PatOrders)
+    check "NC-7b Demand pattern shadows outer knownWhnf" ([1182], False)
+      (let d = D.orderedDemandInWithFacts CF.emptyFacts IM.empty D.PureValue nc7Whnf pairFam IM.empty M.empty M.empty nc7PatJoin in (dNames d, A.demandComplete d))
+    check "NC-7b Analysis pattern shadows outer staticWhnf" ([1182], False)
+      (let d = A.entryDemandWith nc7Whnf pairFam IM.empty M.empty M.empty nc7PatJoin in (dNames d, A.demandComplete d))
+    check "NC-8 JoinIO newIntArray keeps initial value lazy" [] (IM.findWithDefault [99] 1183 nc8NewOrders)
+    check "NC-8 JoinIO writeIntArray keeps written value lazy" [] (IM.findWithDefault [99] 1183 nc8WriteOrders)
+    check "5C 35k CLet+CJoin Demand spine" ([1180], True) (dNames (runD deepExpr), A.demandComplete (runD deepExpr))
+    check "5C 35k CLet+CJoin Analysis spine" ([1180], True) (dNames (runA deepExpr), A.demandComplete (runA deepExpr))
+    check "NC-9a Demand unused CJoin RHS stays lazy" ([], True) (dNames (runD nc9UnusedJoin), A.demandComplete (runD nc9UnusedJoin))
+    check "NC-9a Analysis unused CJoin RHS stays lazy" ([], True) (dNames (runA nc9UnusedJoin), A.demandComplete (runA nc9UnusedJoin))
+    check "NC-9b Demand 256-deep nested unused CJoinRec avoids 2^n" ([], True) (dNames (runD nc9NestedJoinRec), A.demandComplete (runD nc9NestedJoinRec))
+    check "NC-9b Analysis 256-deep nested unused CJoinRec avoids 2^n" ([], True) (dNames (runA nc9NestedJoinRec), A.demandComplete (runA nc9NestedJoinRec))
+    check "NC-9c Demand 35k unused CJoin/CJoinRec spine" ([], True) (dNames (runD nc9UnusedSpine), A.demandComplete (runD nc9UnusedSpine))
+    check "NC-9c Analysis 35k unused CJoin/CJoinRec spine" ([], True) (dNames (runA nc9UnusedSpine), A.demandComplete (runA nc9UnusedSpine))
+    check "NC-10a appendDemand completeness does not force left names (False)" False
+      (A.demandComplete (A.appendDemand (A.EntryDemand (error "left names") True) (A.EntryDemand [] False)))
+    check "NC-10b appendDemand completeness does not force left/right names (True)" True
+      (A.demandComplete (A.appendDemand (A.EntryDemand (error "left names") True) (A.EntryDemand (error "right names") True)))
+    check "NC-10c appendDemand completeness on sharedDemand does not force left names" False
+      (A.demandComplete (A.appendDemand (A.sharedDemand (A.EntryDemand (error "shared left") True)) (A.EntryDemand [] False)))
+    check "NC-11 Demand 131072 pure PSeq spine" ([1180], True) (dNames (runD nc11PureSeq), A.demandComplete (runD nc11PureSeq))
+    check "NC-11 Analysis 131072 pure PSeq spine" ([1180], True) (dNames (runA nc11PureSeq), A.demandComplete (runA nc11PureSeq))
+    check "NC-12a Demand LocalEnv multi-carry shadowing & lazy unused RHS" ([1185, 1184, 1182], True) (dNames (runD nc12LocalSnap), A.demandComplete (runD nc12LocalSnap))
+    check "NC-12a Analysis LocalEnv multi-carry shadowing & lazy unused RHS" ([1185, 1184, 1182], True) (dNames (runA nc12LocalSnap), A.demandComplete (runA nc12LocalSnap))
+    check "NC-12b Demand 2048-deep CLet spine all querying depth-0 var" ([1180, 1181], True) (dNames (runD nc12bQueryAll), A.demandComplete (runD nc12bQueryAll))
+    check "NC-12b Analysis 2048-deep CLet spine all querying depth-0 var" ([1180, 1181], True) (dNames (runA nc12bQueryAll), A.demandComplete (runA nc12bQueryAll))
+    check "NC-13a Demand empty single insert keeps XName ID lazy (CInt 0)" True (A.demandComplete (runD (nc13BadIdLet (IR.CInt 0))))
+    check "NC-13a Analysis empty single insert keeps XName ID lazy (CInt 0)" True (A.demandComplete (runA (nc13BadIdLet (IR.CInt 0))))
+    expectErr "NC-13a Demand empty single insert throws body before id" "body" (A.demandComplete (runD (nc13BadIdLet (error "body"))))
+    expectErr "NC-13a Analysis empty single insert throws body before id" "body" (A.demandComplete (runA (nc13BadIdLet (error "body"))))
+    expectErr "NC-13a Demand empty single insert forces outer XName before body" "outer" (A.demandComplete (runD nc13OuterBotLet))
+    expectErr "NC-13a Analysis empty single insert forces outer XName before body" "outer" (A.demandComplete (runA nc13OuterBotLet))
+    check "NC-13b Demand non-empty base Map stays lazy without insert/lookup" True (A.demandComplete (runDWith nc13BaseLocal (IR.CInt 0)))
+    check "NC-13b Analysis non-empty base Map stays lazy without insert/lookup" True (A.demandComplete (runAWith nc13BaseLocal (IR.CInt 0)))
+    expectErr "NC-13b Demand non-empty base Map forces base-id on normal insert" "base-id" (A.demandComplete (runDWith nc13BaseLocal nc13NormalLet))
+    expectErr "NC-13b Analysis non-empty base Map forces base-id on normal insert" "base-id" (A.demandComplete (runAWith nc13BaseLocal nc13NormalLet))
+    expectErr "NC-13b Demand non-empty base Map forces new-id before base-id" "new-id" (A.demandComplete (runDWith nc13BaseLocal nc13NewIdLet))
+    expectErr "NC-13b Analysis non-empty base Map forces new-id before base-id" "new-id" (A.demandComplete (runAWith nc13BaseLocal nc13NewIdLet))
+    expectErr "NC-13c Demand 2nd insert forces new id2 before old id1" "id2" (A.demandComplete (runD nc13TwoBotLet))
+    expectErr "NC-13c Analysis 2nd insert forces new id2 before old id1" "id2" (A.demandComplete (runA nc13TwoBotLet))
+    expectErr "NC-13c Demand 2nd insert forces old id1 when new id is valid" "id1" (A.demandComplete (runD nc13TwoMixedLet))
+    expectErr "NC-13c Analysis 2nd insert forces old id1 when new id is valid" "id1" (A.demandComplete (runA nc13TwoMixedLet))
+    expectErr "NC-13d Demand 1st query forces query q-id before stored id1" "q-id" (A.demandComplete (runD nc13QueryBothBot))
+    expectErr "NC-13d Analysis 1st query forces query q-id before stored id1" "q-id" (A.demandComplete (runA nc13QueryBothBot))
+    expectErr "NC-13d Demand 1st query forces stored id1 when query id is valid" "id1" (A.demandComplete (runD nc13QueryOldBot))
+    expectErr "NC-13d Analysis 1st query forces stored id1 when query id is valid" "id1" (A.demandComplete (runA nc13QueryOldBot))
   -- 12. Astra R2 P0b: Same JoinRec -> Pair producer with `writeSTArray a 0 b` and `HintBool b` MUST preserve
   -- same-slot same-value `call void @mlf.wb.slot(ptr ..., ptr <S>, ptr <V>)` right after `store ptr <V>, ptr <S>`
   -- inside `state.valid.*` of the target function (plus negative control verifying module helper/thunk WB never satisfies it).

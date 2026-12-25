@@ -742,6 +742,17 @@ smallIntClients =
               []
               [prim2Call 1 PEqInt (LReg 0) (LReg 0)]
               (LRet [LReg 1])
+          ],
+        LowFunction
+          "fixture_unbox_int64_spec"
+          True
+          [(0, LGc)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [LCall [(1, LI64)] (LSymbol "mlf.unbox.int64") [(LGc, LReg 0)]]
+              (LRet [LReg 1])
           ]
       ]
 

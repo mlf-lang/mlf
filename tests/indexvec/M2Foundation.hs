@@ -427,11 +427,18 @@ demandCounterexampleChecks = do
   check "Iron Law 3 ST: runST (writeSTArray arr idx val) forces [arr, idx]" [208, 209] (prefixIds dStExec)
   check "Iron Law 3 ST: val stays Lazy" ["HeadStrict", "HeadStrict", "Lazy"] (argStrs dStExec)
 
-  -- Iron Law 3: Inside ImmediateIO, writeIntArray forces [arr, idx, val]!
+  -- Iron Law 3: Inside ImmediateIO, writeIntArray forces [arr, idx] BEFORE bounds check (val stays Lazy)
+  -- and newIntArray forces [len] BEFORE length validation (initVal stays Lazy)!
   let ioActionExec = letPtr fn (lam arr (lam idx (lam val
         (prim T.PWriteIntArray [IR.CVar arr, IR.CVar idx, IR.CVar val])))) (IR.CVar fn)
       dIoExec = lookupDemand fn ioActionExec D.ImmediateIO CF.emptyFacts IM.empty
-  check "Iron Law 3 IO: ImmediateIO writeIntArray forces [arr, idx, val]" [208, 209, 210] (prefixIds dIoExec)
+      ioNewExec = letPtr fn (lam arr (lam val
+        (prim T.PNewIntArray [IR.CVar arr, IR.CVar val]))) (IR.CVar fn)
+      dIoNew = lookupDemand fn ioNewExec D.ImmediateIO CF.emptyFacts IM.empty
+  check "Iron Law 3 IO: ImmediateIO writeIntArray forces [arr, idx] (val stays Lazy)" [208, 209] (prefixIds dIoExec)
+  check "Iron Law 3 IO: ImmediateIO writeIntArray arg demands" ["HeadStrict", "HeadStrict", "Lazy"] (argStrs dIoExec)
+  check "Iron Law 3 IO: ImmediateIO newIntArray forces [len] (init stays Lazy)" [208] (prefixIds dIoNew)
+  check "Iron Law 3 IO: ImmediateIO newIntArray arg demands" ["HeadStrict", "Lazy"] (argStrs dIoNew)
   check "Iron Law 3 IO: PureValue writeIntArray forces nothing" []
     (prefixIds (lookupDemand fn ioActionExec D.PureValue CF.emptyFacts IM.empty))
 

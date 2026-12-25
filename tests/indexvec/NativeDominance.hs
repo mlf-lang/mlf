@@ -746,11 +746,13 @@ prB3c2StructuralChecks = do
         shadowedScope = Closure.addLocal Closure.emptyScope (nm 85 "localDyn") (LReg 9) True
         sameNameDiffIdScope = Closure.addLocal Closure.emptyScope (nm 86 "g") (LReg 10) True
         unboxedDblScope = Closure.addBinding Closure.emptyScope (nm 88 "rawD") (Closure.UnboxedDouble (LReg 12))
+        unboxedIntScope = Closure.addBinding Closure.emptyScope (nm 89 "rawI") (Closure.UnboxedInt (LReg 13))
     checkCond "unshadowed static string skips WB" (Lower.canSkipNativeSTWriteBarrier shadowCtx unshadowedScope (IR.CVar (nm 85 "g")))
     checkCond "local shadowing static string keeps WB" (not (Lower.canSkipNativeSTWriteBarrier shadowCtx shadowedScope (IR.CVar (nm 85 "localDyn"))))
     checkCond "different-ID same-name local does not shadow static string id 85" (Lower.canSkipNativeSTWriteBarrier shadowCtx sameNameDiffIdScope (IR.CVar (nm 85 "g")))
     checkCond "different-ID same-name local id 86 keeps WB" (not (Lower.canSkipNativeSTWriteBarrier shadowCtx sameNameDiffIdScope (IR.CVar (nm 86 "g"))))
     checkCond "UnboxedDouble skips WB" (Lower.canSkipNativeSTWriteBarrier shadowCtx unboxedDblScope (IR.CVar (nm 88 "rawD")))
+    checkCond "NC-5 UnboxedInt keeps WB (may heap-box 64-bit Int)" (not (Lower.canSkipNativeSTWriteBarrier shadowCtx unboxedIntScope (IR.CVar (nm 89 "rawI"))))
 
     -- Bounds-before-delay ordering in PWriteSTArray: mlf_bounds_failure MUST precede delay(third) and LStore
     let boundsBeforeDelayTerm = mkStWrite (prim1 T.PPanic (IR.CString "val-panic"))
@@ -1160,6 +1162,70 @@ prB3e1Checks = do
             )
     verifyAndLowerAll4 "loop_phi_neg" loopPhiFn
     checkCond "loop_phi_neg keeps mlf_lt_int on loop PHI with non-Small backedge" (hasCallSym "mlf_lt_int" loopPhiFn)
+
+    -- 3h2. NC-4 (#106 scalar unboxing): mlf.unbox.int64 & mlf.box.int64 4-ABI verify + SmallInt fast-path + INT64_MIN no-fold
+    forM_ ["mlf.unbox.int64", "mlf.box.int64"] $ \hname -> do
+      verifyAndLowerAll4 (hname ++ "[raw]") (findHelper hname)
+      verifyAndLowerAll4 (hname ++ "[spec]") (Spec.specialize (findHelper hname))
+    let smallRoundTripFn =
+          Spec.specialize
+            ( LowFunction
+                "unbox_box_small"
+                False
+                [(0, LGc), (1, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                      LCall [(3, LI64)] (LSymbol "mlf.unbox.int64") [(LGc, LReg 2)],
+                      LCall [(4, LGc)] (LSymbol "mlf.box.int64") [(LI64, LReg 3)]
+                    ]
+                    (LRet [LReg 4])
+                ]
+            )
+    verifyAndLowerAll4 "unbox_box_small" smallRoundTripFn
+    checkCond "unbox_box_small elides mlf.unbox.int64" (not (hasCallSym "mlf.unbox.int64" smallRoundTripFn))
+    checkCond "unbox_box_small elides mlf_box_int64" (not (hasCallSym "mlf_box_int64" smallRoundTripFn))
+    checkCond "unbox_box_small elides LOverflow" (not (hasOverflow smallRoundTripFn))
+    let minInt64BoxFn =
+          Spec.specialize
+            ( LowFunction
+                "box_int64_min"
+                False
+                []
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [LCall [(0, LGc)] (LSymbol "mlf.box.int64") [(LI64, LImm (-9223372036854775808))]]
+                    (LRet [LReg 0])
+                ]
+            )
+    verifyAndLowerAll4 "box_int64_min" minInt64BoxFn
+    checkCond "box_int64_min keeps mlf.box.int64 for -2^63" (hasCallSym "mlf.box.int64" minInt64BoxFn)
+    forM_
+      [ ("false_imm2", "unbox_int64_false_imm2", 2),
+        ("true_imm6", "unbox_int64_true_imm6", 6),
+        ("null_imm0", "unbox_int64_null_imm0", 0)
+      ]
+      $ \(lbl, fnName, bits) -> do
+        let badImmUnboxFn =
+              Spec.specialize
+                ( LowFunction
+                    fnName
+                    False
+                    []
+                    [LI64]
+                    [ LowBlock
+                        0
+                        []
+                        [LCall [(0, LI64)] (LSymbol "mlf.unbox.int64") [(LGc, LImm bits)]]
+                        (LRet [LReg 0])
+                    ]
+                )
+        verifyAndLowerAll4 ("unbox_int64_" ++ lbl) badImmUnboxFn
+        checkCond ("unbox_int64_" ++ lbl ++ " keeps mlf.unbox.int64 error call") (hasCallSym "mlf.unbox.int64" badImmUnboxFn)
 
     -- 3i. Fuel accounting (fuel = 0, 1, 2, 3) & sparse high register IDs & 41,000 SmallInt chain under 2 MiB stack
     let fourSmallChain =

@@ -133,6 +133,48 @@ class BindingShapeTests(unittest.TestCase):
                                 for i, (k, mask) in enumerate(constants))
                     self.assertEqual(stdout, f'{(total + 2**63) % 2**64 - 2**63}\n')
 
+    def test_local_demand_scalar_loops_cover_matched_zero_lazy_guard_and_int64_bounds(self):
+        family = 'local_demand_scalar_loops'
+        bounds = [-2**63, -2**62-1, -2**62, -1, 0, 1, 2**62-1, 2**62, 2**63-1]
+        with tempfile.TemporaryDirectory() as directory:
+            cases = generate.generate(
+                Path(directory) / 'cases',
+                sizes=[1, 8],
+                families=['baseline', family],
+                baseline_family=family,
+            )
+            self.assertEqual([c['id'] for c in cases], ['baseline-0', f'{family}-1', f'{family}-8'])
+            for case in cases:
+                self.assertEqual(case['inputs'], bounds)
+                source = Path(case['source']).read_text()
+                if case['id'] == 'baseline-0':
+                    self.assertEqual([int(s) for s in case['expected_stdout']], bounds)
+                    self.assertNotIn('scan0', source)
+                else:
+                    self.assertEqual(source.count('(quotInt 1 0)'), case['size'])
+                    self.assertEqual(source.count('go step acc = case pkt of'), case['size'])
+                    for x, stdout in zip(case['inputs'], case['expected_stdout'], strict=True):
+                        # Independent 2^64 congruence recurrence check
+                        acc_sum = 0
+                        for idx in range(case['size']):
+                            cur = (x - idx) % 2**64
+                            if (x + idx) % 2 == 0:
+                                b = (x + idx) % 2**64
+                                for s in range(64):
+                                    m = ((cur * (1099511628211 + 2 * idx)) ^ ((b + s) % 2**64)) % 2**64
+                                    cur = ((m // 2**31) + (m % 2**31)) % 2**64
+                                acc_sum = (acc_sum + cur + b) % 2**64
+                            else:
+                                lf = (x - idx) % 2**64
+                                rt = ((x % 2**64) ^ (idx + 17)) % 2**64
+                                sh = (idx % 31) + 1
+                                for s in range(64):
+                                    m = ((cur * (294499921 + 2 * idx)) ^ lf ^ ((rt + s) % 2**64)) % 2**64
+                                    cur = (m ^ (m // (2**sh))) % 2**64
+                                acc_sum = (acc_sum + cur + (lf ^ rt)) % 2**64
+                        want = acc_sum - 2**64 if acc_sum >= 2**63 else acc_sum
+                        self.assertEqual(stdout, f'{want}\n')
+
     def test_call_live_workers_keep_operands_and_cover_both_arms(self):
         family = 'call_live_workers'
         for n in (0, 1, 8):

@@ -30,6 +30,7 @@ data Site
   | ForceCall
   | Field
   | StringCodeAt
+  | BoxInt64
   | IntegerEntry Primitive
   | PrimitiveUnary
   | PrimitivePair
@@ -49,6 +50,7 @@ sites =
           ("mlf_force", ForceCall),
           ("mlf_field", Field),
           ("mlf.code.string", StringCodeAt),
+          ("mlf.box.int64", BoxInt64),
           ("mlf_add_int", IntegerEntry PAddInt),
           ("mlf_sub_int", IntegerEntry PSubInt),
           ("mlf_eq_int", IntegerEntry PEqInt),
@@ -351,6 +353,9 @@ data RewriteStep
 needsStep :: LowInst -> Bool
 needsStep inst = case inst of
   LCopy _ LGc _ -> True
+  LUnary _ LI64 LClz _ -> True
+  LUnary _ LI64 LCtz _ -> True
+  LUnary _ LI64 LPopCount _ -> True
   LCall _ (LSymbol _) _ -> True
   _ -> False
 
@@ -392,6 +397,12 @@ stepInst stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) d
           Nothing -> KeepOp facts inst
           Just (Initialized output remaining) -> InitEnv output remaining
         else KeepOp facts inst
+    LUnary dest LI64 op _ ->
+      case op of
+        LClz -> KeepOp (Facts known (IS.insert dest smalls)) inst
+        LCtz -> KeepOp (Facts known (IS.insert dest smalls)) inst
+        LPopCount -> KeepOp (Facts known (IS.insert dest smalls)) inst
+        _ -> KeepOp facts inst
     LCall [(dest, LI64)] (LSymbol name) [(LGc, value)] ->
       if eqString name "mlf_tag"
         then case value of
@@ -403,7 +414,30 @@ stepInst stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) d
             if scalarFuel >= 3
               then readTag stream (BlockHead label params rev) facts dest value rest
               else KeepOp facts (H.helperCall dest "mlf.tag" [value])
-        else KeepOp facts inst
+        else
+          if eqString name "mlf.unbox.int64"
+            then case value of
+              LImm bits ->
+                if andInt bits 1 == 1
+                  then KeepOp (Facts known (IS.insert dest smalls)) (LCopy dest LI64 (LImm (shiftRInt bits 1)))
+                  else KeepOp facts inst
+              LReg _ ->
+                if isKnownSmall smalls value && scalarFuel >= 1
+                  then
+                    let b' = Budget forceFuel (scalarFuel - 1) allocFuel
+                     in seq b' (EmitInline (Stream uses (base + 1) next b' done) (Facts known (IS.insert dest smalls)) [LUnary base LI64 (LBitcast LGc) value, LBin dest LI64 LAShr (LReg base) (LImm 1)] rest)
+                  else
+                    if L.not (isKnownSmall smalls value) && scalarFuel >= 2
+                      then
+                        let r i = LReg (base + i)
+                            entry = closeBlock (BlockHead label params rev) [LUnary base LI64 (LBitcast LGc) value, LBin (base + 1) LI64 LAnd (r 0) (LImm 1), LCmp (base + 2) LI64 LNe (r 1) (LImm 0)] (H.branch (base + 2) next (next + 1))
+                            fast = H.block next [LBin (base + 3) LI64 LAShr (r 0) (LImm 1)] (LJump (LowEdge (next + 2) [r 3]))
+                            slow = H.block (next + 1) [LCall [(base + 4, LI64)] (LSymbol "mlf.unbox.int64") [(LGc, value)]] (LJump (LowEdge (next + 2) [r 4]))
+                            b' = Budget forceFuel (scalarFuel - 2) allocFuel
+                         in seq b' (SplitAt (Stream uses (base + 5) (next + 3) b' (slow : fast : entry : done)) (next + 2) [(dest, LI64)] facts rest)
+                      else KeepOp facts inst
+              _ -> KeepOp facts inst
+            else KeepOp facts inst
     LCall [(dest, LGc)] target@(LSymbol name) args -> case callSite name of
       Nothing -> KeepOp facts inst
       Just (IntegerEntry p) -> case args of
@@ -440,6 +474,31 @@ stepInst stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) d
       Just StringCodeAt -> case args of
         [(LGc, str), (LGc, ix)] ->
           stringCodeAtCall stream (BlockHead label params rev) facts dest str ix rest
+        _ -> KeepOp facts inst
+      Just BoxInt64 -> case args of
+        [(LI64, raw)] ->
+          let readyFacts = markReady dest facts
+           in case raw of
+                LImm n ->
+                  if n >= (0 - 4611686018427387904) && n < 4611686018427387904
+                    then KeepOp (markSmall dest facts) (LCopy dest LGc (LImm (orInt (shiftLInt n 1) 1)))
+                    else KeepOp readyFacts inst
+                LReg rId ->
+                  if IS.member rId smalls && scalarFuel >= 1
+                    then
+                      let b' = Budget forceFuel (scalarFuel - 1) allocFuel
+                       in seq b' (EmitInline (Stream uses (base + 2) next b' done) (markSmall dest facts) [LBin base LI64 LShl raw (LImm 1), LBin (base + 1) LI64 LOr (LReg base) (LImm 1), LUnary dest LGc (LBitcast LI64) (LReg (base + 1))] rest)
+                    else
+                      if L.not (IS.member rId smalls) && scalarFuel >= 2
+                        then
+                          let r i = LReg (base + i)
+                              entry = closeBlock (BlockHead label params rev) [LOverflow base (base + 1) LAdd raw raw] (H.branch (base + 1) (next + 1) next)
+                              fast = H.block next [LBin (base + 2) LI64 LOr (r 0) (LImm 1), LUnary (base + 3) LGc (LBitcast LI64) (r 2)] (LJump (LowEdge (next + 2) [r 3]))
+                              slow = H.block (next + 1) [R.runtimeCall (base + 4) "mlf_box_int64" [raw]] (LJump (LowEdge (next + 2) [r 4]))
+                              b' = Budget forceFuel (scalarFuel - 2) allocFuel
+                           in seq b' (SplitAt (Stream uses (base + 5) (next + 3) b' (slow : fast : entry : done)) (next + 2) [(dest, LGc)] readyFacts rest)
+                        else KeepOp readyFacts inst
+                _ -> KeepOp readyFacts inst
         _ -> KeepOp facts inst
       Just Force -> case args of
         [(LGc, x)] ->
