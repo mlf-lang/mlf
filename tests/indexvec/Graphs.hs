@@ -4347,6 +4347,33 @@ lexicalRunChecks = do
       size = H.v_stringLength corpus
   forM_ [Lexer.scanTokens,Lexer.scanSourceTokens] $ \scan ->
     check "cached spelling collisions preserve all token extents" (Right expected) (scanned (scan "lex" (H.literal source)))
+  let shared text = case Lexer.validateSharedSource "lex" text (Prim.stringLength text) (Lexer.Cursor 0 1 1) 0 of
+        T.Left err -> Left (H.unpack err)
+        T.Right () -> Right ()
+      quotedBody = "λ😀\\65\\&7\\x41\\&B\\o77\\NUL\\SOH\\^Z\\\"\\\\\\n\\\r\n\t\\end"
+      quoted = "\"" ++ quotedBody ++ "\""
+      after = foldl pos (1,1) quoted
+      text = H.literal quoted
+  check "valid escapes and gaps pass shared validation" (Right ()) (shared text)
+  check "escaped source spelling determines token extent, including tab stops and newlines"
+    (Right [range quoted (1,1),range "" after]) (scanned (Lexer.scanSourceTokens "lex" text))
+  case Lexer.sourceStringValue text of
+    T.Right (T.ScalarString value) ->
+      check "numeric, named, control and empty escapes preserve decoded characters"
+        "λ😀A7AB?\NUL\SOH\SUB\"\\\nend" (H.unpack value)
+    _ -> fail "escaped string lost its scalar representation"
+  let partial = "\"" ++ quotedBody
+      (line,column) = foldl pos (1,1) partial
+      errorAtEnd message = "lex:" ++ show line ++ ":" ++ show column ++ ": " ++ message
+  forM_ [("", "unterminated string"), ("\\", "unterminated string escape"),
+         ("\\x\"", "empty numeric escape"), ("\\1114112\"", "character escape out of range"),
+         ("\\q\" {-", "unknown string escape"), ("\t\"", "unescaped non-printable character in source string"),
+         ("\\\tX\"", "string gaps support ASCII whitespace and must end with backslash")] $ \(suffix,message) -> do
+    let broken = H.literal (partial ++ suffix)
+    check "first string failure retains its source position during shared validation"
+      (Left (errorAtEnd message)) (shared broken)
+    check "first string failure retains its source position during tokenization"
+      (Left (errorAtEnd message)) (scanned (Lexer.scanSourceTokens "lex" broken))
   let names = [replicate n 'a' ++ suffix | n <- [1,2,6,7,8,30,31,32], suffix <- ["b","B","0z","'z"]]
       distinct = ["word" ++ show n | n <- [0..300 :: Int]]
       wordsInFile = unwords (names ++ distinct ++ reverse names ++ reverse distinct)

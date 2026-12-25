@@ -219,23 +219,33 @@ scanQuoted file source size cursor =
 -- Source scanning consumes complete control/numeric/gap escapes. The opaque
 -- IR/metadata scanner above retains its existing grammar and representation.
 scanSourceQuoted :: String -> String -> Int -> Cursor -> Either String Cursor
-scanSourceQuoted file source size cursor =
-  let i = cursorIndex cursor
-   in if i >= size
-        then Left (lexError file cursor "unterminated string")
-        else
-          let c = codeAt source size i
-           in if c == 34
-                then Right (advance c cursor)
-                else
-                  if c == 92
-                    then case sourceEscapeCode source (i + 1) size of
-                      Left error -> Left (lexError file cursor error)
-                      Right (_, next) -> scanSourceQuoted file source size (advanceSourceTo source next cursor)
-                    else
-                      if not (U.isPrint c)
-                        then Left (lexError file cursor "unescaped non-printable character in source string")
-                        else scanSourceQuoted file source size (advance c cursor)
+scanSourceQuoted file source size cursor@(Cursor start line column) =
+  -- Every printable scalar and every non-gap escape advances one column
+  -- per source character. Only gaps can contain a tab or a newline.
+  -- Force line then column once on the first step, matching advance, while
+  -- keeping zero-step outcomes lazy in the outer Either.
+  let position i = if i == start then cursor else Cursor i line (column + (i - start))
+      step i next = if i == start then seq line (seq column (loop next)) else loop next
+      loop i =
+        if i >= size
+          then Left (lexError file (position i) "unterminated string")
+          else
+            let c = stringCodeAt source i
+             in if c == 34
+                  then Right (advance c (position i))
+                  else
+                    if c == 92
+                      then case sourceEscapeCode source (i + 1) size of
+                        Left error -> Left (lexError file (position i) error)
+                        Right (_, next) ->
+                          if sourceGapSpace (stringCodeAt source (i + 1))
+                            then scanSourceQuoted file source size (advanceSourceTo source next (position i))
+                            else step i next
+                      else
+                        if not (U.isPrint c)
+                          then Left (lexError file (position i) "unescaped non-printable character in source string")
+                          else step i (i + 1)
+   in loop start
 
 advanceSourceTo :: String -> Int -> Cursor -> Cursor
 advanceSourceTo source end cursor =
@@ -677,7 +687,12 @@ sourceEscapeCode source i size =
       let c = stringCodeAt source i
        in if sourceGapSpace c
             then
-              let end = cursorIndex (consumeWhile sourceGapSpace source size (Cursor i 1 1))
+              -- Only the scanner needs line and column information.
+              let gapEnd j =
+                    if j < size && sourceGapSpace (stringCodeAt source j)
+                      then gapEnd (j + 1)
+                      else j
+                  end = gapEnd (i + 1)
                in if end < size && stringCodeAt source end == 92
                     then Right (Nothing, end + 1)
                     else Left "string gaps support ASCII whitespace and must end with backslash"
@@ -694,9 +709,15 @@ sourceEscapeCode source i size =
                           if c == 120
                             then sourceEscapedNumber 16 source (i + 1) size
                             else
-                              mapEither
-                                (\(text, next) -> (if stringLength text == 0 then Nothing else Just (stringCodeAt text 0), next))
-                                (decodeEscape source i size)
+                              -- Keep empty and simple escapes in code-point form.
+                              if c == 38
+                                then Right (Nothing, i + 1)
+                                else case simpleEscape c of
+                                  Just code -> Right (Just code, i + 1)
+                                  Nothing ->
+                                    mapEither
+                                      (\(text, next) -> (if stringLength text == 0 then Nothing else Just (stringCodeAt text 0), next))
+                                      (decodeEscape source i size)
 
 -- Pinned GHC accepts these gaps; Unicode separator gaps are not supported.
 sourceGapSpace :: Int -> Bool
@@ -1295,13 +1316,11 @@ validateSharedSource file source size cursor prologueEnd =
                                       if (c == 34)
                                         then case scanSourceQuoted file source size (advance c cursor) of
                                           Left err -> Left err
-                                          Right end -> case validateSharedString
-                                            file
-                                            source
-                                            (i + 1)
-                                            (cursorIndex end - 1) of
-                                            Left err -> Left err
-                                            Right _ -> validateSharedSource file source size end prologueEnd
+                                          -- The scanner has already checked every raw
+                                          -- scalar with isPrint and every escape with
+                                          -- sourceEscapeCode. Decoding the same span into
+                                          -- SourceString chunks is needed only by the parser.
+                                          Right end -> validateSharedSource file source size end prologueEnd
                                         else
                                           validateSharedSource
                                             file
@@ -1309,22 +1328,6 @@ validateSharedSource file source size cursor prologueEnd =
                                             size
                                             (advance c cursor)
                                             prologueEnd
-
-validateSharedString :: String -> String -> Int -> Int -> Either String ()
-validateSharedString file source i end =
-  case sourceStringChunks source i end of
-    Left error -> Left (file ++ (": " ++ error))
-    Right _ -> Right ()
-
-sharedGapEnd :: String -> Int -> Int -> Either String Int
-sharedGapEnd source i end =
-  if (i >= end)
-    then Left "unterminated shared string gap"
-    else
-      let c = stringCodeAt source i
-       in if ((c == 32) || (c == 10))
-            then sharedGapEnd source (i + 1) end
-            else if (c == 92) then Right i else Left "shared string gaps allow only spaces and LF"
 
 sharedIdentifier :: String -> Bool
 sharedIdentifier text =

@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OptimizationFrontend (run) where
 
+import Control.Exception (ErrorCall, displayException, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.List (intercalate, mapAccumL)
 import qualified Bootstrap.Data as Data
@@ -209,6 +210,126 @@ atomChecks = do
       T.Right value -> check "constructor table has the expected tree" (Equality.eqSExpr expected value)
       T.Left message -> fail (H.unpack message)
 
+patternArgumentChecks :: IO ()
+patternArgumentChecks = do
+  let same (Parsec.PSuccess xs end used) (Parsec.PSuccess ys end' used') =
+        length xs == length ys && and (zipWith Equality.eqSPattern xs ys)
+          && stateView end == stateView end' && used == used'
+      same (Parsec.PFailure message end used) (Parsec.PFailure message' end' used') =
+        H.unpack message == H.unpack message' && stateView end == stateView end' && used == used'
+      same _ _ = False
+      heads = [[], ["x"], ["_","x"], ["(","Box","x",")"], ["z","@","_"], ["~"], ["("], ["["]]
+      tails = [[], ["="], ["->"], [")"], ["|"], [","], ["x","->"], ["Box","x","="]]
+      parsers = [(Parsec.pMany Parser.patternAtom, Parser.patternArguments),
+                 (Parsec.pSome Parser.patternAtom, Parser.nonemptyPatternArguments)]
+  forM_ [T.SharedHaskellV1,T.MlfHaskellV1,T.MetadataSyntax] $ \syntax ->
+    forM_ [prefix ++ suffix | prefix <- heads, suffix <- tails] $ \input ->
+      forM_ parsers $ \(ordinary,actual) ->
+        let state = stateFor syntax input
+        in check ("pattern arguments at " ++ show input)
+             (same (Parsec.pRun ordinary state) (Parsec.pRun actual state))
+  let stop syntax text line column =
+        let token = Lexer.Token text line column (error "end line") (error "end column")
+            state = Parsec.initialParseState "Manual" (token : error "suffix") (error "EOF") syntax "Manual" "pkg"
+        in case Parsec.pRun Parser.patternArguments state of
+             Parsec.PSuccess [] _ False -> True
+             _ -> False
+      demanded label value = do
+        result <- try (evaluate value) :: IO (Either ErrorCall Bool)
+        check ("pattern delimiter forces " ++ label)
+          (case result of Left e -> takeWhile (/= '\n') (displayException e) == label; Right _ -> False)
+  forM_ ["=", "->", ")"] $ \delimiter -> do
+    check "pattern delimiter leaves the suffix lazy" (stop T.SharedHaskellV1 delimiter 3 1)
+    demanded "line" (stop T.SharedHaskellV1 delimiter (error "line") 1)
+    demanded "column" (stop T.SharedHaskellV1 delimiter 3 (error "column"))
+  demanded "syntax" (stop (error "syntax") (error "text") 3 1)
+
+tokenChoiceChecks :: IO ()
+tokenChoiceChecks = do
+  let sameString (Parsec.PSuccess a end used) (Parsec.PSuccess b end' used') =
+        H.unpack a == H.unpack b && stateView end == stateView end' && used == used'
+      sameString (Parsec.PFailure msg end used) (Parsec.PFailure msg' end' used') =
+        H.unpack msg == H.unpack msg' && stateView end == stateView end' && used == used'
+      sameString _ _ = False
+      oldToken s = Parsec.pSatisfy (Prim.eqString s) s
+      vocab = ["if", "then", "=", "->", ")", "::", "x", ""]
+      inputs = [[], ["if"], ["x"], ["->", "x"], ["if", "("]]
+  forM_ [T.SharedHaskellV1, T.MlfHaskellV1, T.MetadataSyntax] $ \syntax -> do
+    forM_ inputs $ \stream -> do
+      let st = stateFor syntax stream
+      forM_ vocab $ \word -> do
+        let lit = H.literal word
+        check "pToken matches pSatisfy eqString"
+          (sameString (Parsec.pRun (oldToken lit) st) (Parsec.pRun (Parsec.pToken lit) st))
+      let oldChoices = Parsec.pChoices (map (oldToken . H.literal) ["if", "then", "->"])
+          newChoices = Parsec.pChoices (map (Parsec.pToken . H.literal) ["if", "then", "->"])
+          oldDeeper = Parsec.pChoice (Parsec.pTry (Parsec.pThen (oldToken "if") (oldToken ")"))) (oldToken "else")
+          newDeeper = Parsec.pChoice (Parsec.pTry (Parsec.pThen (Parsec.pToken "if") (Parsec.pToken ")"))) (Parsec.pToken "else")
+      check "pChoices preserves diagnostics and cursor"
+        (sameString (Parsec.pRun oldChoices st) (Parsec.pRun newChoices st))
+      check "pChoice preserves deeper unconsumed failure"
+        (sameString (Parsec.pRun oldDeeper st) (Parsec.pRun newDeeper st))
+  _ <- evaluate (Parsec.pToken (error "unused pToken spelling"))
+  let eofState = stateFor T.SharedHaskellV1 []
+  case Parsec.pRun (Parsec.pToken (error "lazy EOF expected")) eofState of
+    Parsec.PFailure _ _ False -> pure ()
+    _ -> fail "EOF pToken failure forced expected spelling"
+  let partialTok = Lexer.Token "x" 4 7 (error "endLine") (error "endCol")
+      lazyState = Parsec.initialParseState "Lazy.hs" (partialTok : error "lazy tail") (error "lazy EOF") T.SharedHaskellV1 "Lazy" "pkg"
+      constParser res = Parsec.Parser (const res)
+      unconsumed = Parsec.pChoice (constParser (Parsec.PFailure (error "err1") lazyState False)) (constParser (Parsec.PFailure (error "err2") lazyState False))
+  case Parsec.pRun unconsumed lazyState of
+    Parsec.PFailure _ _ False -> pure ()
+    _ -> fail "pChoice forced unconsumed failure message or token suffix"
+
+sourceQuotedCursorChecks :: IO ()
+sourceQuotedCursorChecks = do
+  let outer result = case result of
+        T.Left _ -> False
+        T.Right _ -> True
+      demanded description label value = do
+        result <- try (evaluate value) :: IO (Either ErrorCall Bool)
+        check (description ++ " forces " ++ label)
+          (case result of Left e -> takeWhile (/= '\n') (displayException e) == label; Right _ -> False)
+      scan file src cursor =
+        let text = H.literal src
+        in Lexer.scanSourceQuoted file text (Prim.stringLength text) cursor
+  -- Stepping past an ordinary character or escape forces line then column
+  -- before entering the next step, matching the baseline Cursor advance.
+  forM_ [("ordinary char EOF", "a"),
+         ("ordinary char closing quote", "a\""),
+         ("ordinary char bad escape", "a\\q"),
+         ("simple escape EOF", "\\n"),
+         ("empty escape closing quote", "\\&\""),
+         ("numeric escape EOF", "\\65"),
+         ("gap escape EOF", "\\ \\"),
+         ("gap newline escape EOF", "\\\n\\")] $ \(tag, src) -> do
+    demanded (tag ++ " bad line") "line" (outer (scan (error "file") src (Lexer.Cursor 0 (error "line") 1)))
+    demanded (tag ++ " bad line before col") "line" (outer (scan (error "file") src (Lexer.Cursor 0 (error "line") (error "col"))))
+    demanded (tag ++ " bad col") "col" (outer (scan (error "file") src (Lexer.Cursor 0 1 (error "col"))))
+  -- Zero-step outcomes remain lazy in line, column and file when only the
+  -- outer Either constructor is demanded.
+  let lazyCursor = Lexer.Cursor 0 (error "line") (error "col")
+  forM_ [("immediate EOF", ""),
+         ("immediate non-printable", "\0"),
+         ("immediate bad escape", "\\q"),
+         ("immediate unterminated escape", "\\")] $ \(tag, src) -> do
+    check (tag ++ " stays lazy on outer Left") (not (outer (scan (error "file") src lazyCursor)))
+    demanded (tag ++ " error text forces file first") "file"
+      (case scan (error "file") src lazyCursor of
+        T.Left msg -> Prim.stringLength msg >= 0
+        T.Right _ -> False)
+  check "immediate closing quote stays lazy on outer Right"
+    (outer (scan (error "file") "\"" lazyCursor))
+  demanded "immediate closing quote cursor forces line before col" "line"
+    (case scan (error "file") "\"" lazyCursor of
+      T.Right c -> Lexer.cursorIndex c >= 0
+      T.Left _ -> False)
+  demanded "immediate closing quote cursor forces col after line" "col"
+    (case scan (error "file") "\"" (Lexer.Cursor 0 1 (error "col")) of
+      T.Right c -> Lexer.cursorIndex c >= 0
+      T.Left _ -> False)
+
 moduleChecks :: IO ()
 moduleChecks = do
   let prologue = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
@@ -324,4 +445,4 @@ datatypeKindChecks = do
      diagnostic (Data.validateDeclaration [loose] Data.emptyDataEnv (declaration "Open" [con "Open" [applied]])) == Nothing)
 
 run :: IO ()
-run = spanChecks >> operatorChecks >> atomChecks >> moduleChecks >> rowChecks >> datatypeKindChecks
+run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks

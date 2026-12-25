@@ -676,7 +676,7 @@ bindingHead =
         ( pTry
             ( do
                 name <- bindingName
-                args <- pMany patternAtom
+                args <- patternArguments
                 pLook (pChoice (pToken "=") (pToken "|"))
                 pPure (name, args, Nothing)
             )
@@ -1488,7 +1488,7 @@ lambda :: Parser SExpr
 lambda =
   do
     pToken "\\"
-    args <- pSome patternAtom
+    args <- nonemptyPatternArguments
     pToken "->"
     body <- expr
     let names = concatMap Surface.patternVariables args
@@ -1533,7 +1533,7 @@ patternApplication =
                 (pChoice upperReference (pTry canonicalPatternName))
                 upperReference
             pNot pExplicitOpenBrace
-            fields <- pMany patternAtom
+            fields <- patternArguments
             sourceOrMetadata (pPure (constructorPattern (sharedSourceName name) fields)) (pPure (constructorPattern name fields))
         )
     )
@@ -1572,6 +1572,26 @@ constructorPattern name fields =
                     fields
                 )
             else SNestedPattern name fields
+
+-- Only a trailing repetition may discard an unconsumed failure. These
+-- delimiters cannot start an atomic pattern. Leave them to the enclosing
+-- parser, keeping the offset demand of the failed alternatives for callers
+-- that supply tokens directly.
+patternArguments :: Parser [SPattern]
+patternArguments =
+  Parser
+    ( \state ->
+        let ordinary = pRun (pChoice nonemptyPatternArguments (pPure [])) state
+         in case state of
+              ParseState _ (Token text _ _ _ _ : _) _ syntax _ _ _ _ ->
+                if isHaskellSurfaceSyntax syntax && (eqString text "=" || eqString text "->" || eqString text ")")
+                  then seq (stateOffset state) (PSuccess [] state False)
+                  else ordinary
+              _ -> ordinary
+    )
+
+nonemptyPatternArguments :: Parser [SPattern]
+nonemptyPatternArguments = pBind patternAtom (\first -> pMap (first :) patternArguments)
 
 patternAtom :: Parser SPattern
 patternAtom = sharedPatternAtom

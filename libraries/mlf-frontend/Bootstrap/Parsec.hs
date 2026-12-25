@@ -67,12 +67,12 @@ pChoice first second =
   Parser
     ( \state ->
         case pRun first state of
-          PFailure firstError firstState False ->
+          a@(PFailure _ firstState False) ->
             case pRun second state of
-              PFailure secondError secondState False ->
+              b@(PFailure _ secondState False) ->
                 if (stateOffset firstState > stateOffset secondState)
-                  then PFailure firstError firstState False
-                  else PFailure secondError secondState False
+                  then a
+                  else b
               result -> result
           result -> result
     )
@@ -198,7 +198,22 @@ pSatisfyState predicate expected state =
                 False
 
 pToken :: String -> Parser String
-pToken spelling = pSatisfy (eqString spelling) spelling
+pToken spelling = Parser (pTokenState spelling)
+
+pTokenState :: String -> ParseState -> PResult String
+pTokenState spelling state =
+  case state of
+    ParseState file tokens finish syntax allowTupleSections sourceModule sourcePackage _ ->
+      case tokens of
+        [] -> PFailure ("unexpected end of input; expected " ++ spelling) state False
+        t : rest ->
+          if eqString spelling (tokenText t)
+            then PSuccess (tokenText t) (ParseState file rest finish syntax allowTupleSections sourceModule sourcePackage tokens) True
+            else
+              PFailure
+                ("unexpected " ++ (tokenText t ++ ("; expected " ++ spelling)))
+                state
+                False
 
 -- Replace a zero-consumption failure at the parser's entry offset with a
 -- clearer expected description, while preserving deeper errors unchanged.

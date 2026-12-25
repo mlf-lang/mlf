@@ -473,6 +473,12 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                       'addInt (mulInt size 257) (stringCodeAt text (subInt size 1))')
     elif family == 'module_string_literals':
         declarations, expression = '', 'x'
+    elif family == 'escaped_string_runs':
+        payload = r'plain\65\&7\x3bb\&B\o77\&\"\\\n' * n + '!'
+        declarations = f'literal :: String;\nliteral = "{payload}";\n'
+        expression = ('let { size = stringLength literal; '
+                      'at = if ltInt x 0 then subInt size 1 else remInt x size } in '
+                      'addInt (mulInt size 257) (stringCodeAt literal at)')
     elif family == 'mixed_unicode_literal':
         # Positions include both Unicode scalars and both ends of the ASCII run.
         payload = 'λ' + 'abcdefghijklmnop' * n + '界'
@@ -1429,6 +1435,14 @@ walk start = let {{
             declarations = '\n'.join(rows) + '\n' + declarations.replace(
                 'a0 <- start;', 'seed <- start; a0 <- pure (checkedPrefix seed);')
         expression = 'case walk (Done x) of { Done y -> y }'
+    elif family == 'pattern_argument_endings':
+        steps = ['data Box = Box Int;', 'step0 :: Box -> Int;', 'step0 (Box x) = x;']
+        for i in range(1, n + 1):
+            steps.extend([f'step{i} :: Box -> Int;',
+                          f'step{i} (Box x) = case Box x of {{ Box y -> '
+                          f'(\\z -> step{i-1} (Box (addInt z {i}))) y }};'])
+        declarations = '\n'.join(steps) + '\n'
+        expression = f'step{n} (Box x)'
     elif family == 'single_token_infix_sites':
         steps = ['step0 :: Int -> Int;', 'step0 value = value;']
         for i in range(1, n + 1):
@@ -2167,6 +2181,11 @@ def expected(family, n, x):
         size, last = [(6, 101), (7, 101), (4, 108), (69, 120),
                       (62 + len(str(i)), 48 + i % 10)][i % 5]
         return size * 257 + last
+    if family == 'escaped_string_runs':
+        size = 13 * n + 1
+        index = size - 1 if x < 0 else x % size
+        codes = [112, 108, 97, 105, 110, 65, 55, 955, 66, 63, 34, 92, 10]
+        return size * 257 + (33 if index == size - 1 else codes[index % 13])
     if family == 'mixed_unicode_literal':
         last = 16 * n + 1
         index = 0 if x < 0 else last if x == 0 else x % last
@@ -2419,6 +2438,9 @@ def expected(family, n, x):
     if family == 'polymorphic_tree_fold':
         total = 3*n*x + n*(n-1)//2
         return (total + 2**63) % 2**64 - 2**63
+    if family == 'pattern_argument_endings':
+        total = x + n * (n + 1) // 2
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'single_token_infix_sites':
         return x + n
     if family == 'nested_recursive_monad_peers':
@@ -2665,6 +2687,8 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = list(dict.fromkeys([-1, 0, 1, n//2, n - 1, n, n + 1]))
         elif family == 'reversed_string_slices':
             inputs = list(dict.fromkeys([-1, 0, 1, 2, 2*n-2, 2*n-1, 2*n, 2*n+1]))
+        elif family == 'escaped_string_runs':
+            inputs = list(dict.fromkeys([-1, 0, 5, 6, 7, 9, 10, 11, 12, 13 * n]))
         elif family == 'module_string_literals':
             inputs = list(dict.fromkeys([-1, 0, 1, 2, 3, 4, n//2, n-1, n+1]))
         elif family == 'recursive_checker_alternatives':
