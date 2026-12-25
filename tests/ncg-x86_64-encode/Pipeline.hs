@@ -17,6 +17,7 @@ import qualified Bootstrap.NCG.X86_64.AllocDense as Dense
 import qualified Bootstrap.NCG.X86_64.Encode as Encode
 import qualified Bootstrap.NCG.X86_64.Fixup as F
 import qualified Bootstrap.NCG.X86_64.Frame as Frame
+import qualified Bootstrap.NCG.X86_64.Layout as Layout
 import qualified Bootstrap.NCG.X86_64.Lower as Lower
 import qualified Bootstrap.NCG.X86_64.LowerMoves as Moves
 import Bootstrap.NCG.X86_64.Machine
@@ -1378,6 +1379,24 @@ fnPrB3d2BranchOverflowUnfused =
       LowBlock 2 [] [] (LRet [LReg 4])
     ]
 
+fnPrB3d2BranchOverflowLiveInOverflow :: LowFunction
+fnPrB3d2BranchOverflowLiveInOverflow =
+  LowFunction
+    "pr_b3d2_branch_overflow_live_in_overflow"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 2 3 LMul (LReg 0) (LReg 1),
+          LBin 4 LI64 LOr (LReg 2) (LImm 1)
+        ]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LReg 4]),
+      LowBlock 2 [] [] (LRet [LReg 4])
+    ]
+
 fnPrB3d2TagDiamondUnshared :: LowFunction
 fnPrB3d2TagDiamondUnshared =
   LowFunction
@@ -1768,11 +1787,12 @@ checkPrB3d2Contracts =
                Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowImm,
                Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowSubMin,
                Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowUnfused,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowLiveInOverflow,
                Lower.lowerFunction cc noPriv fnPrB3d2OverflowFlagSecondUse,
                Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowInverted,
                Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowNormalFall
              ) of
-          (Right iSub, Right iBrAdd, Right iBrImm, Right iBrSubMin, Right iUnfused, Right iSecondUse, Right iInv, Right iNorm) ->
+          (Right iSub, Right iBrAdd, Right iBrImm, Right iBrSubMin, Right iUnfused, Right iLiveOvf, Right iSecondUse, Right iInv, Right iNorm) ->
             hasSubImm (0 - 2147483648) iSub
               && L.not (hasAddImm iSub)
               && L.not (hasLea iSub)
@@ -1785,7 +1805,10 @@ checkPrB3d2Contracts =
               && L.not (hasLea iBrSubMin)
               && hasJccO iBrSubMin
               && L.not (hasSetO iBrSubMin)
-              && hasSetO iUnfused
+              && hasJccO iUnfused
+              && L.not (hasSetO iUnfused)
+              && hasSetO iLiveOvf
+              && L.not (hasJccO iLiveOvf)
               && hasSetO iSecondUse
               && L.not (hasJccO iSecondUse)
               && hasJccExact CNO iInv
@@ -1958,10 +1981,457 @@ checkPrB3d2Contracts =
         && allocaRedirectChecks
         && deferredPlanChecks
 
+-- PR-6C fixtures & contract checks:
+--   1. Two-tier ABI hints (entry params beat cold Tail arg hints)
+--   2. Pre-Alloc multi-element Parallel coalescing + self-copy drop + WAR/swap hazards
+--   3. Layout.FieldSelf branchless field-chase on self-overwriting base register
+--   4. 16-bit header tag load narrowing (positive masks 4095/65535 + multi-use/wide/disp negatives)
+--   5. OverflowImm + AluImm MOr 1 + BranchNZ fusion + transitive live-in-overflow guard
+--   6. Layout.fallthrough redundant XTest drop after bitwise ALU + negative signed imm32 guard
+fnPr6cTwoTierHints :: LowFunction
+fnPr6cTwoTierHints =
+  LowFunction
+    "pr6c_two_tier_hints"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 2 LI64 LEq (LReg 0) (LReg 1)]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm 1]),
+      LowBlock 2 [] [] (LTail (LSymbol "ext_prim2") [(LI64, LImm 12), (LI64, LReg 0), (LI64, LReg 1)])
+    ]
+
+fnPr6cLoopCoalesce :: LowFunction
+fnPr6cLoopCoalesce =
+  LowFunction
+    "pr6c_loop_coalesce"
+    True
+    [(0, LI64), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 3 LI64 LEq (LReg 2) (LImm 0)]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LReg 0]),
+      LowBlock
+        2
+        []
+        [ LBin 4 LI64 LAdd (LReg 0) (LImm 1),
+          LBin 5 LI64 LAdd (LReg 1) (LImm 1),
+          LBin 6 LI64 LSub (LReg 2) (LImm 1)
+        ]
+        (LTail (LSymbol "pr6c_loop_coalesce") [(LI64, LReg 4), (LI64, LReg 5), (LI64, LReg 6)])
+    ]
+
+fnPr6cSelfCopyDrop :: LowFunction
+fnPr6cSelfCopyDrop =
+  LowFunction
+    "pr6c_self_copy_drop"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 2 LI64 LEq (LReg 1) (LImm 0)]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LReg 0]),
+      LowBlock
+        2
+        []
+        [LBin 3 LI64 LSub (LReg 1) (LImm 1)]
+        (LTail (LSymbol "pr6c_self_copy_drop") [(LI64, LReg 0), (LI64, LReg 3)])
+    ]
+
+fnPr6cWarHazard :: LowFunction
+fnPr6cWarHazard =
+  LowFunction
+    "pr6c_war_hazard"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 2 LI64 LEq (LReg 0) (LImm 0)]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LReg 1]),
+      LowBlock
+        2
+        []
+        [ LBin 3 LI64 LSub (LReg 0) (LImm 1),
+          LBin 4 LI64 LAdd (LReg 0) (LReg 1)
+        ]
+        (LTail (LSymbol "pr6c_war_hazard") [(LI64, LReg 3), (LI64, LReg 4)])
+    ]
+
+fnPr6cSwapHazard :: LowFunction
+fnPr6cSwapHazard =
+  LowFunction
+    "pr6c_swap_hazard"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 2 LI64 LEq (LReg 0) (LImm 0)]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LReg 1]),
+      LowBlock
+        2
+        []
+        [LBin 3 LI64 LSub (LReg 0) (LImm 1)]
+        (LTail (LSymbol "pr6c_swap_hazard") [(LI64, LReg 3), (LI64, LReg 0)])
+    ]
+
+fnPr6cTagLoad4095 :: LowFunction
+fnPr6cTagLoad4095 =
+  LowFunction
+    "pr6c_tag_load_4095"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LLoad 1 LI64 (LReg 0) (0 - 8),
+          LBin 2 LI64 LLShr (LReg 1) (LImm 16),
+          LBin 3 LI64 LAnd (LReg 2) (LImm 4095)
+        ]
+        (LRet [LReg 3])
+    ]
+
+fnPr6cTagLoad65535 :: LowFunction
+fnPr6cTagLoad65535 =
+  LowFunction
+    "pr6c_tag_load_65535"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LLoad 1 LI64 (LReg 0) (0 - 8),
+          LBin 2 LI64 LLShr (LReg 1) (LImm 16),
+          LBin 3 LI64 LAnd (LReg 2) (LImm 65535)
+        ]
+        (LRet [LReg 3])
+    ]
+
+fnPr6cTagLoadMultiUse :: LowFunction
+fnPr6cTagLoadMultiUse =
+  LowFunction
+    "pr6c_tag_load_multi_use"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LLoad 1 LI64 (LReg 0) (0 - 8),
+          LBin 2 LI64 LLShr (LReg 1) (LImm 16),
+          LBin 3 LI64 LAnd (LReg 2) (LImm 4095),
+          LBin 4 LI64 LAdd (LReg 1) (LReg 3)
+        ]
+        (LRet [LReg 4])
+    ]
+
+fnPr6cTagLoadWideMask :: LowFunction
+fnPr6cTagLoadWideMask =
+  LowFunction
+    "pr6c_tag_load_wide_mask"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LLoad 1 LI64 (LReg 0) (0 - 8),
+          LBin 2 LI64 LLShr (LReg 1) (LImm 16),
+          LBin 3 LI64 LAnd (LReg 2) (LImm 65536)
+        ]
+        (LRet [LReg 3])
+    ]
+
+fnPr6cTagLoadDispMax :: LowFunction
+fnPr6cTagLoadDispMax =
+  LowFunction
+    "pr6c_tag_load_disp_max"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LLoad 1 LI64 (LReg 0) 2147483647,
+          LBin 2 LI64 LLShr (LReg 1) (LImm 16),
+          LBin 3 LI64 LAnd (LReg 2) (LImm 4095)
+        ]
+        (LRet [LReg 3])
+    ]
+
+fnPr6cOvfImmOr1 :: LowFunction
+fnPr6cOvfImmOr1 =
+  LowFunction
+    "pr6c_ovf_imm_or1"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 1 2 LAdd (LReg 0) (LImm 2),
+          LBin 3 LI64 LOr (LReg 1) (LImm 1)
+        ]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+      LowBlock 2 [] [] (LRet [LReg 3])
+    ]
+
+mkPr6cReverseSelfCopies :: String -> Int -> LowFunction
+mkPr6cReverseSelfCopies name n =
+  let go k initArgs params copies jumpArgs =
+        seq
+          k
+          ( if k < 0
+              then
+                LowFunction
+                  name
+                  True
+                  []
+                  [LI64]
+                  [ LowBlock 0 [] [] (LJump (LowEdge 1 initArgs)),
+                    LowBlock 1 params copies (LJump (LowEdge 1 jumpArgs))
+                  ]
+              else
+                go
+                  (k - 1)
+                  (LImm k : initArgs)
+                  ((n + k, LI64) : params)
+                  (LCopy k LI64 (LReg (n + k)) : copies)
+                  (LReg k : jumpArgs)
+          )
+   in go (n - 1) [] [] [] []
+
+fnPr6cReverseSelfCopies :: LowFunction
+fnPr6cReverseSelfCopies = mkPr6cReverseSelfCopies "pr6c_reverse_self_copies" 16
+
+mkPr6cOvfChain :: String -> Int -> LowFunction
+mkPr6cOvfChain name chainLen =
+  let exitLbl = chainLen + 1
+      mkBlocks k acc =
+        seq
+          k
+          ( if k <= 0
+              then acc
+              else
+                let blk =
+                      if k == chainLen
+                        then LowBlock k [] [] (LRet [LImm (0 - 1)])
+                        else LowBlock k [] [] (LJump (LowEdge (k + 1) []))
+                 in mkBlocks (k - 1) (blk : acc)
+          )
+      entry =
+        LowBlock
+          0
+          []
+          [ LOverflow 1 2 LAdd (LReg 0) (LImm 2),
+            LBin 3 LI64 LOr (LReg 1) (LImm 1)
+          ]
+          (LBranch (LReg 2) (LowEdge 1 []) (LowEdge exitLbl []))
+      normalExit = LowBlock exitLbl [] [] (LRet [LReg 3])
+   in LowFunction name True [(0, LI64)] [LI64] (entry : mkBlocks chainLen [normalExit])
+
+fnPr6cOvfOr1TransitiveLive :: LowFunction
+fnPr6cOvfOr1TransitiveLive =
+  LowFunction
+    "pr6c_ovf_or1_transitive_live"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 2 3 LAdd (LReg 0) (LReg 1),
+          LBin 4 LI64 LOr (LReg 2) (LImm 1)
+        ]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LJump (LowEdge 3 [])),
+      LowBlock 2 [] [] (LRet [LImm 9]),
+      LowBlock 3 [] [] (LRet [LReg 4])
+    ]
+
+checkPr6cContracts :: Either String ()
+checkPr6cContracts =
+  let noPriv _ = Nothing
+      strictPol = Verify.StrictReturns noPriv
+      hasParallel blocks =
+        L.any (\(MachineBlock _ body _) -> L.any (\i -> case i of Parallel _ -> True; _ -> False) body) blocks
+      isLoad16Off off i = case i of
+        XLoad 16 (E _) _ d -> d == off
+        _ -> False
+      isShrI16 i = case i of
+        XShrI _ 16 -> True
+        _ -> False
+      isAndI n i = case i of
+        XAndI _ imm -> imm == n
+        _ -> False
+      hasJccO xs = L.any (\i -> case i of XJcc CO _ -> True; XJcc CNO _ -> True; _ -> False) xs
+      hasSetO xs = L.any (\i -> case i of XSetCC CO _ -> True; _ -> False) xs
+      -- 1. Entry ABI params stay in RDI/RSI (zero mov before first cmp).
+      twoTierOk = case Lower.lowerFunction ABISysV64 noPriv fnPr6cTwoTierHints of
+        Right (XLabel 0 : XCmp (R a) (R b) : _) -> (a == 7 && b == 6) || (a == 6 && b == 7)
+        Right (XCmp (R a) (R b) : _) -> (a == 7 && b == 6) || (a == 6 && b == 7)
+        _ -> False
+      -- 2. Pre-Alloc Parallel coalescing & self-copy drop & WAR/swap guards &
+      --    reverse-numbered consecutive self-copies + >64 group-width cap.
+      onlyJumpBlock1 blocks = case blocks of
+        [_, MachineBlock 1 [Native (XJmp 1)] [1]] -> True
+        _ -> False
+      coalesceOk =
+        case ( Select.selectFunction fnPr6cLoopCoalesce,
+               Select.selectFunction fnPr6cSelfCopyDrop,
+               Select.selectFunction fnPr6cWarHazard,
+               Select.selectFunction fnPr6cSwapHazard,
+               Select.selectFunction fnPr6cReverseSelfCopies,
+               Select.selectFunction (mkPr6cReverseSelfCopies "pr6c_reverse_self_copies_65" 65)
+             ) of
+          ( Right (MachineFunction _ _ _ _ bLoop),
+            Right (MachineFunction _ _ _ _ bSelf),
+            Right (MachineFunction _ _ _ _ bWar),
+            Right (MachineFunction _ _ _ _ bSwap),
+            Right (MachineFunction _ _ _ _ bRevSelf),
+            Right (MachineFunction _ _ _ _ bOverCap)
+            ) ->
+              L.not (hasParallel bLoop)
+                && L.not (hasParallel bSelf)
+                && hasParallel bWar
+                && hasParallel bSwap
+                && onlyJumpBlock1 bRevSelf
+                && hasParallel bOverCap
+          _ -> False
+      -- 3. Layout.FieldSelf collapses 2-insn self-updating arms into leaq r10 + cmov + load
+      --    (when neither arm is the immediate next block after the branch).
+      fieldSelfOk =
+        let b0 = Layout.finishBlock IM.empty (L.reverse [XLabel 0, XCmp (R 7) (R 2), XJcc CB 1, XJmp 2])
+            b3 = case b0 of Layout.Blocks h rev -> Layout.finishBlock h (L.append (L.reverse [XLabel 3, XRet]) rev)
+            b1 = case b3 of Layout.Blocks h rev -> Layout.finishBlock h (L.append (L.reverse [XLabel 1, XLoad 64 (R 6) (R 6) 16, XJmp 3]) rev)
+            b2 = case b1 of Layout.Blocks h rev -> Layout.finishBlock h (L.append (L.reverse [XLabel 2, XLoad 64 (R 6) (R 6) 24, XJmp 3]) rev)
+            threaded = Layout.threadJumps b2
+            hasFieldSelfSeq xs = case xs of
+              XLea (R 10) (R 6) d : XCmov CB (R 6) (R 10) : XLoad 64 (R 6) (R 6) 24 : XJmp 3 : _ -> d == 0 - 8
+              _ : more -> hasFieldSelfSeq more
+              [] -> False
+         in hasFieldSelfSeq threaded && L.not (L.any (\i -> case i of XMov _ _ -> True; _ -> False) threaded)
+      -- 4. 16-bit header tag load narrowing (positive & negative guards).
+      tagNarrowOk cc =
+        case ( Lower.lowerFunction cc noPriv fnPr6cTagLoad4095,
+               Lower.lowerFunction cc noPriv fnPr6cTagLoad65535,
+               Lower.lowerFunction cc noPriv fnPr6cTagLoadMultiUse,
+               Lower.lowerFunction cc noPriv fnPr6cTagLoadWideMask,
+               Lower.lowerFunction cc noPriv fnPr6cTagLoadDispMax
+             ) of
+          (Right i4095, Right i65535, Right iMulti, Right iWide, Right iMax) ->
+            L.any (isLoad16Off (0 - 6)) i4095
+              && L.any (isAndI 4095) i4095
+              && L.not (L.any isShrI16 i4095)
+              && L.any (isLoad16Off (0 - 6)) i65535
+              && L.not (L.any isShrI16 i65535)
+              && L.not (L.any (isAndI 65535) i65535)
+              && L.any isShrI16 iMulti
+              && L.any isShrI16 iWide
+              && L.any isShrI16 iMax
+          _ -> False
+      -- 5. OverflowImm + Or 1 + BranchNZ fused + transitive live-in-overflow +
+      --    512/513-block BFS budget boundary.
+      ovfOrOk cc =
+        case ( Lower.lowerFunction cc noPriv fnPr6cOvfImmOr1,
+               Lower.lowerFunction cc noPriv fnPr6cOvfOr1TransitiveLive,
+               Lower.lowerFunction cc noPriv (mkPr6cOvfChain "pr6c_ovf_chain_512" 512),
+               Lower.lowerFunction cc noPriv (mkPr6cOvfChain "pr6c_ovf_chain_513" 513)
+             ) of
+          (Right iFused, Right iTrans, Right i512, Right i513) ->
+            hasJccO iFused
+              && L.not (hasSetO iFused)
+              && hasSetO iTrans
+              && L.not (hasJccO iTrans)
+              && hasJccO i512
+              && L.not (hasSetO i512)
+              && hasSetO i513
+              && L.not (hasJccO i513)
+          _ -> False
+      -- 6. Layout.fallthrough redundant XTest drop (ZF & SF/CS) + bit31/negative imm32 guards.
+      hasAnyTest xs = L.any (\i -> case i of XTest _ _ -> True; _ -> False) xs
+      redundantTestOk =
+        L.not (hasAnyTest (Layout.fallthrough [XAnd (R 0) (R 1), XTest (R 0) (R 0), XJcc CE 1]))
+          && L.not (hasAnyTest (Layout.fallthrough [XAnd (R 0) (R 1), XTest (R 0) (R 0), XJcc CS 1]))
+          && L.not (hasAnyTest (Layout.fallthrough [XOr (R 0) (R 1), XTest (R 0) (R 0), XJcc CE 1]))
+          && L.not (hasAnyTest (Layout.fallthrough [XXor (R 0) (R 1), XTest (R 0) (R 0), XJcc CE 1]))
+          && L.not (hasAnyTest (Layout.fallthrough [XAndI (E 0) 4095, XTest (R 0) (R 0), XJcc CE 1]))
+          && L.not (hasAnyTest (Layout.fallthrough [XAndI (E 0) 4095, XTest (R 0) (R 0), XJcc CS 1]))
+          && hasAnyTest (Layout.fallthrough [XAndI (E 0) 2147483648, XTest (R 0) (R 0), XJcc CS 1])
+          && hasAnyTest (Layout.fallthrough [XAndI (E 0) (0 - 1), XTest (R 0) (R 0), XJcc CE 1])
+          && hasAnyTest (Layout.fallthrough [XAndI (E 0) (0 - 1), XTest (R 0) (R 0), XJcc CS 1])
+          && hasAnyTest (Layout.fallthrough [XAdd (R 0) (R 1), XTest (R 0) (R 0), XJcc CE 1])
+      -- 7. Dense prepareWithPeers + allocateOrderedWithPeers verified valid on both ABIs.
+      checkPeersValid cc fn = case Select.selectFunction fn of
+        Left _ -> False
+        Right mfn -> case Dense.prepareWithPeers cc strictPol mfn of
+          Nothing -> False
+          Just (Dense.DenseWithPeers live@(Alloc.Ranges _ cross) sorted _ peers) ->
+            let aDense = Alloc.allocateOrderedWithPeers cc sorted cross peers
+                aSparse = Alloc.allocateOrderedWithPeers cc sorted cross (Alloc.collectSparsePeers mfn)
+             in L.not (isLeft (Verify.verifyAllocation cc live aDense))
+                  && L.not (isLeft (Verify.verifyAllocation cc live aSparse))
+      peersOk =
+        L.all
+          (\fn -> checkPeersValid ABISysV64 fn && checkPeersValid ABIWin64 fn)
+          [fnPr6cTwoTierHints, fnPr6cLoopCoalesce, fnPr6cWarHazard, fnPr6cSwapHazard, fnPr6cOvfImmOr1]
+   in if L.not twoTierOk
+        then Left "PR-6C twoTierOk failed"
+        else
+          if L.not coalesceOk
+            then Left "PR-6C coalesceOk failed"
+            else
+              if L.not fieldSelfOk
+                then Left "PR-6C fieldSelfOk failed"
+                else
+                  if L.not (tagNarrowOk ABISysV64 && tagNarrowOk ABIWin64)
+                    then Left "PR-6C tagNarrowOk failed"
+                    else
+                      if L.not (ovfOrOk ABISysV64 && ovfOrOk ABIWin64)
+                        then Left "PR-6C ovfOrOk failed"
+                        else
+                          if L.not redundantTestOk
+                            then Left "PR-6C redundantTestOk failed"
+                            else
+                              if L.not peersOk
+                                then Left "PR-6C peersOk failed"
+                                else Right ()
+
 -- (LowFunction, expectDenseHit, useOptInPair)
 commonFunctions :: [(LowFunction, Bool, Bool)]
 commonFunctions =
   [ (fnPrivDual, True, False),
+    (fnPr6cTwoTierHints, True, False),
+    (fnPr6cLoopCoalesce, True, False),
+    (fnPr6cSelfCopyDrop, True, False),
+    (fnPr6cWarHazard, True, False),
+    (fnPr6cSwapHazard, True, False),
+    (fnPr6cReverseSelfCopies, False, False),
+    (fnPr6cTagLoad4095, True, False),
+    (fnPr6cTagLoad65535, True, False),
+    (fnPr6cTagLoadMultiUse, True, False),
+    (fnPr6cTagLoadWideMask, True, False),
+    (fnPr6cTagLoadDispMax, True, False),
+    (fnPr6cOvfImmOr1, True, False),
+    (fnPr6cOvfOr1TransitiveLive, True, False),
+    (fnPrB3d2BranchOverflowLiveInOverflow, True, False),
     (fnRbpSixLive, True, False),
     (fnStoreImmCases, True, False),
     (fnPrB3d2ZeroConst, True, False),
@@ -2040,8 +2510,10 @@ runAll =
     else
       if L.not checkPrB3d2Contracts
         then Left "PR-B3d-2 contract checks failed"
-        else case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
+        else case checkPr6cContracts of
           Left err -> Left err
-          Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+          Right () -> case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
             Left err -> Left err
-            Right b -> Right (L.append a b)
+            Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+              Left err -> Left err
+              Right b -> Right (L.append a b)

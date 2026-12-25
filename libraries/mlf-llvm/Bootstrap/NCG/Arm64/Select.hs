@@ -395,12 +395,26 @@ data Exit = Exit [MachineInst] [Int] [MachineBlock] Int
 copy :: (Int, LowType) -> LowValue -> (A64Reg, Operand)
 copy (dst, ty) x = (virtual ty dst, operand ty x)
 
+isSelfCopy :: (A64Reg, Operand) -> Bool
+isSelfCopy (dst, src) = case src of
+  Reg s -> case (virtualId dst, virtualId s) of
+    (Just a, Just b) -> a == b && floating dst == floating s && word32 dst == word32 s
+    _ -> False
+  _ -> False
+
+dropSelfCopies :: [(A64Reg, Operand)] -> [(A64Reg, Operand)]
+dropSelfCopies = go []
+  where
+    go acc xs = case xs of
+      [] -> L.reverse acc
+      p : more -> if isSelfCopy p then go acc more else go (p : acc) more
+
 copies :: (IntMap LowBlock) -> LowEdge -> Either String [(A64Reg, Operand)]
 copies params (LowEdge target values) = case IM.lookup target params of
   Nothing -> Left ("unknown block " ++ showInt target)
   Just (LowBlock _ bindings _ _) ->
     if L.length bindings == L.length values
-      then Right (L.zipWith copy bindings values)
+      then Right (dropSelfCopies (L.zipWith copy bindings values))
       else Left ("incorrect edge arity at block " ++ showInt target)
 
 -- Conditional transfers with arguments get a distinct edge block.
@@ -454,7 +468,6 @@ selectTerm (Context aliases params name entry formals returns loop) tmp term =
             if validBumpInit bytes mask success
               then -- A separate success-edge definition keeps a parameter of
               -- a shared loop header alive on a failed reservation.
-
                 let temp = VInt tmp
                     transfer = MachineBlock tmp [Parallel [(VInt r, Reg temp)], Native (AB yes)] [yes]
                  in Right (Exit [Bump temp bytes mask tmp no] [tmp, no] [transfer] (tmp - 1))
@@ -477,7 +490,11 @@ selectTerm (Context aliases params name entry formals returns loop) tmp term =
            in case fn of
                 LSymbol target ->
                   if loop && eqString name target && L.length formals == L.length args
-                    then end [Parallel (L.zipWith copy formals (L.map (\(_, x) -> val x) args)), Native (AB entry)] [entry]
+                    then
+                      let moves = dropSelfCopies (L.zipWith copy formals (L.map (\(_, x) -> val x) args))
+                       in if L.null moves
+                            then end [Native (AB entry)] [entry]
+                            else end [Parallel moves, Native (AB entry)] [entry]
                     else regular
                 _ -> regular
         LTrap -> end [Native (ABrk 0)] []

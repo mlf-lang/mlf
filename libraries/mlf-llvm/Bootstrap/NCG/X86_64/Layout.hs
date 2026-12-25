@@ -393,11 +393,33 @@ stepSlots inst state = case inst of
   XMovqToXmm d _ -> killReg d state
   XMovqFromXmm d _ -> killReg d state
 
+samePhysReg :: X64Reg -> X64Reg -> Bool
+samePhysReg a b = case (a, b) of
+  (R x, R y) -> x == y
+  (E x, E y) -> x == y
+  _ -> False
+
+-- Bitwise AND/OR/XOR set ZF, SF, PF identically to TEST d, d and clear CF=OF=0.
+-- A 32-bit AND with a non-negative 31-bit immediate also zero-extends bits 31..63
+-- so its flags match a 64-bit TEST on the same register as well.
+setsTestFlagsFor :: X64Reg -> X64Inst -> Bool
+setsTestFlagsFor target inst = case inst of
+  XAnd d _ -> samePhysReg d target
+  XOr d _ -> samePhysReg d target
+  XXor d _ -> samePhysReg d target
+  XAndI d imm -> case (d, target) of
+    (E x, R y) -> x == y && imm >= 0 && imm <= 2147483647
+    _ -> samePhysReg d target
+  XOrI d _ -> samePhysReg d target
+  XXorI d _ -> samePhysReg d target
+  _ -> False
+
 -- Remove explicit jumps to the next block, invert conditional jumps
 -- whose taken target is the next block, drop redundant 64-bit GP and
--- XMM self-copies, and eliminate or downgrade redundant 64-bit stack
--- reloads whose slot value is still live in a physical register (without
--- removing original stores, altering RFLAGS, or polluting 32-bit E views).
+-- XMM self-copies, drop redundant XTest after flag-identical bitwise ALU,
+-- and eliminate or downgrade redundant 64-bit stack reloads whose slot
+-- value is still live in a physical register (without removing original
+-- stores, altering RFLAGS, or polluting 32-bit E views).
 -- Strict tail-recursive accumulation (3 args <= 4) keeps stack usage O(1).
 fallthrough :: [X64Inst] -> [X64Inst]
 fallthrough instructions =
@@ -410,6 +432,14 @@ fallthrough instructions =
        in seq next (seq st1 (go next st1 rest))
     go acc st@(SlotState _ _ slots) stream = case stream of
       [] -> acc
+      XTest a b : rest ->
+        let redundant =
+              samePhysReg a b
+                && ( case acc of
+                       prev : _ -> setsTestFlagsFor a prev
+                       [] -> False
+                   )
+         in if redundant then go acc st rest else push acc st (XTest a b) rest
       XMov (R a) (R b) : rest ->
         if a == b
           then go acc st rest
@@ -503,7 +533,7 @@ layout instructions = L.mapEither F.stream (positionBranches (fallthrough instru
 -- A field edge overwrites two registers with the selected field before
 -- jumping to a shared continuation. Keep its label and body intact for
 -- incoming fallthroughs and other branches.
-data LocalEdge = Forward Int | Field !Int !Int !Int Int
+data LocalEdge = Forward Int | Field !Int !Int !Int Int | FieldSelf !Int !Int Int
 
 data Blocks = Blocks !(IntMap LocalEdge) [X64Inst]
 
@@ -524,6 +554,10 @@ finishBlock hops rev = case rev of
   XJmp dest : XMov (R base) (R tmp) : XLoad 64 (R d) (R s) off : XLabel label : _ ->
     if d == tmp && s == base && base /= tmp && fieldRegister base && fieldRegister tmp && fitsImm32 off
       then Blocks (IM.insert label (Field base tmp off dest) hops) rev
+      else Blocks hops rev
+  XJmp dest : XLoad 64 (R d) (R s) off : XLabel label : _ ->
+    if d == s && fieldRegister d && d /= 10 && fitsImm32 off
+      then Blocks (IM.insert label (FieldSelf d off dest) hops) rev
       else Blocks hops rev
   _ -> Blocks hops rev
 
@@ -548,9 +582,9 @@ threadJumps (Blocks hops rev) =
                in seq next (walk next rest)
         XJmp b : XJcc c a : rest ->
           let keep = XJcc c (target a) : XJmp (target b) : done
-              -- Both arms overwrite the same two registers. Select an
-              -- adjustment to the base without changing flags, then issue
-              -- just one load at the false arm's original displacement.
+              -- Both arms overwrite the same register(s) with a selected field.
+              -- Select an adjustment to the base without changing flags, then
+              -- issue just one load at the false arm's original displacement.
               select = case IM.lookup a hops of
                 Just (Field base tmp yes k) -> case IM.lookup b hops of
                   Just (Field s d no exit) ->
@@ -561,6 +595,18 @@ threadJumps (Blocks hops rev) =
                               : XCmov c (R base) (R tmp)
                               : XLoad 64 (R tmp) (R base) no
                               : XMov (R base) (R tmp)
+                              : XJmp (target k)
+                              : done
+                          else keep
+                  _ -> keep
+                Just (FieldSelf base yes k) -> case IM.lookup b hops of
+                  Just (FieldSelf s no exit) ->
+                    let delta = yes - no
+                     in if base == s && k == exit && k /= a && k /= b && yes /= no && fitsImm32 delta
+                          then
+                            XLea (R 10) (R base) delta
+                              : XCmov c (R base) (R 10)
+                              : XLoad 64 (R base) (R base) no
                               : XJmp (target k)
                               : done
                           else keep

@@ -214,7 +214,10 @@ lowerAluImm env op d a imm =
                   else prep XAddI
               MMul -> [XImulI rd xa imm]
               MSub -> prep XSubI
-              MAnd -> prep XAndI
+              MAnd ->
+                if isReg64 rd && regKey rd == regKey xa && imm >= 0 && imm <= 2147483647
+                  then [XAndI (physE (regIndex rd)) imm]
+                  else prep XAndI
               MOr -> prep XOrI
               MXor -> prep XXorI
    in case (place env a, place env d) of
@@ -657,7 +660,9 @@ lowerLoad env@(Env cc _ _ _) w d base disp =
               Register rd -> L.append cb [XLoad 64 rd xb disp]
               Stack off -> L.append cb [XLoad 64 fpScratch xb disp, XStore 64 fpScratch rsp off]
             else case place env d of
-              Register pd -> L.append cb [XLoad w (view d pd) xb disp]
+              Register pd ->
+                let rd = if w < 64 then physE (regIndex pd) else view d pd
+                 in L.append cb [XLoad w rd xb disp]
               Stack off ->
                 let tmp = if w < 64 then E 11 else r11
                  in L.append cb [XLoad w tmp xb disp, XStore 64 r11 rsp off]
@@ -867,7 +872,9 @@ emitInst env acc inst =
                     Register rd -> Right (XLoad 64 rd xb disp : acc)
                     _ -> fallback
                   else case place env d of
-                    Register pd -> Right (XLoad w (view d pd) xb disp : acc)
+                    Register pd ->
+                      let rd = if w < 64 then physE (regIndex pd) else view d pd
+                       in Right (XLoad w rd xb disp : acc)
                     _ -> fallback
           _ -> fallback
         Store w val base disp -> case place env base of
@@ -922,7 +929,10 @@ emitInst env acc inst =
                         else emitI XAddI
                     MMul -> Right (XImulI rd xa imm : acc)
                     MSub -> emitI XSubI
-                    MAnd -> emitI XAndI
+                    MAnd ->
+                      if isReg64 rd && same && imm >= 0 && imm <= 2147483647
+                        then Right (XAndI (physE (regIndex rd)) imm : acc)
+                        else emitI XAndI
                     MOr -> emitI XOrI
                     MXor -> emitI XXorI
             _ -> fallback
@@ -1027,6 +1037,13 @@ foldTests live hasDeferred code = L.reverse (go [] code)
         if sole live f p
           then go acc (SelectCmpImm cond d a imm x y : more)
           else push acc (ICmpImm cond f a imm) (SelectVal d p x y : more)
+      Load 64 h@(VInt _) base off : ShiftImm MShr s@(VInt _) h' 16 : AluImm MAnd t@(VInt _) s' mask : more ->
+        if sole live h h' && sole live s s' && mask >= 0 && mask <= 65535 && fitsImm32 (off + 2)
+          then
+            if mask == 65535
+              then go acc (Load 16 t base (off + 2) : more)
+              else go acc (Load 16 t base (off + 2) : AluImm MAnd t t mask : more)
+          else push acc (Load 64 h base off) (ShiftImm MShr s h' 16 : AluImm MAnd t s' mask : more)
       [Overflow op d f a b, BranchNZ p yes no] ->
         if sole live f p
           then BranchOverflow op d a b yes no : acc
@@ -1089,12 +1106,63 @@ matchFusedSelect live f rest = case rest of
       else Nothing
   _ -> Nothing
 
-data EmitCtx = EmitCtx !Env !Bool !Int !Ranges
+sameVirt :: X64Reg -> X64Reg -> Bool
+sameVirt a b = case (virtualId a, virtualId b) of
+  (Just x, Just y) -> x == y && floating a == floating b && word32 a == word32 b
+  _ -> False
+
+regInList :: Int -> [X64Reg] -> Bool
+regInList target regs = case regs of
+  [] -> False
+  r : more -> case virtualId r of
+    Just v -> if v == target then True else regInList target more
+    Nothing -> regInList target more
+
+blockReadsReg :: Int -> [MachineInst] -> Bool
+blockReadsReg target insts = case insts of
+  [] -> False
+  inst : more ->
+    if regInList target (L.fst (operands inst))
+      then True
+      else blockReadsReg target more
+
+-- Conservative bounded BFS proving `regId` is never read on any path starting
+-- from `startLbl`. Returns True (potentially read) if budget runs out or an
+-- unknown block label is encountered.
+isRegReadReachable :: IntMap MachineBlock -> Int -> Int -> Bool
+isRegReadReachable blockMap startLbl regId = go 512 IS.empty [startLbl]
+  where
+    go budget seen todo =
+      seq
+        budget
+        ( seq
+            seen
+            ( case todo of
+                [] -> False
+                lbl : rest ->
+                  if IS.member lbl seen
+                    then go budget seen rest
+                    else
+                      if budget <= 0
+                        then True
+                        else case IM.lookup lbl blockMap of
+                          Nothing -> True
+                          Just (MachineBlock _ body succs) ->
+                            if blockReadsReg regId body
+                              then True
+                              else
+                                let seen1 = IS.insert lbl seen
+                                    todo1 = L.foldlStrict (\xs s -> s : xs) rest succs
+                                 in seq seen1 (seq todo1 (go (budget - 1) seen1 todo1))
+            )
+        )
+
+data EmitCtx = EmitCtx !Env !Bool !Int !Ranges (IntMap MachineBlock)
 
 data EmitLoop = EmitLoop [Frame] !Bool [X64Inst]
 
 emitOpsFast :: EmitCtx -> EmitLoop -> [MachineInst] -> Either String ([X64Inst], Bool)
-emitOpsFast ctx@(EmitCtx env hasDeferred label live) (EmitLoop frames sawCall acc) body =
+emitOpsFast ctx@(EmitCtx env hasDeferred label live blockMap) (EmitLoop frames sawCall acc) body =
   seq
     acc
     ( case body of
@@ -1136,6 +1204,44 @@ emitOpsFast ctx@(EmitCtx env hasDeferred label live) (EmitLoop frames sawCall ac
           Nothing -> case emitInst env acc (ICmpImm cond f ca imm) of
             Left err -> Left err
             Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
+        [Overflow op d f a b, AluImm MOr d2 d' 1, BranchNZ p yes no] ->
+          let okFuse =
+                yes
+                  /= no
+                  && sole live f p
+                  && sameVirt d d'
+                  && L.not (sameVirt d d2)
+                  && ( case virtualId d2 of
+                         Just v2 -> L.not (isRegReadReachable blockMap yes v2)
+                         Nothing -> False
+                     )
+           in if okFuse
+                then
+                  let code = L.concat [emitOverflowArith env op d a b, [XJcc CO yes], lowerAluImm env MOr d2 d' 1, [XJmp no]]
+                      nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                   in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) [])
+                else case emitInst env acc (Overflow op d f a b) of
+                  Left err -> Left err
+                  Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) [AluImm MOr d2 d' 1, BranchNZ p yes no]
+        [OverflowImm op d f a imm, AluImm MOr d2 d' 1, BranchNZ p yes no] ->
+          let okFuse =
+                yes
+                  /= no
+                  && sole live f p
+                  && sameVirt d d'
+                  && L.not (sameVirt d d2)
+                  && ( case virtualId d2 of
+                         Just v2 -> L.not (isRegReadReachable blockMap yes v2)
+                         Nothing -> False
+                     )
+           in if okFuse
+                then
+                  let code = L.concat [emitOverflowImmArith env op d a imm, [XJcc CO yes], lowerAluImm env MOr d2 d' 1, [XJmp no]]
+                      nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                   in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) [])
+                else case emitInst env acc (OverflowImm op d f a imm) of
+                  Left err -> Left err
+                  Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) [AluImm MOr d2 d' 1, BranchNZ p yes no]
         Call results target args : more ->
           if hasDeferred
             then case frames of
@@ -1178,16 +1284,16 @@ emitOpsFast ctx@(EmitCtx env hasDeferred label live) (EmitLoop frames sawCall ac
 
 emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [X64Inst] -> [MachineInst] -> Either String ([X64Inst], Bool)
 emitOps env hasDeferred label frames sawCall acc body =
-  emitOpsFast (EmitCtx env hasDeferred label (Ranges (Sparse IM.empty) emptyCrossings)) (EmitLoop frames sawCall acc) body
+  emitOpsFast (EmitCtx env hasDeferred label (Ranges (Sparse IM.empty) emptyCrossings) IM.empty) (EmitLoop frames sawCall acc) body
 
 data EmitState = EmitState !Layout.Blocks !Int
 
-emitBlock :: Ranges -> Env -> Bool -> IntMap [Frame] -> EmitState -> MachineBlock -> Either String EmitState
-emitBlock live env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) callBlocks) (MachineBlock label body _) =
+emitBlockWith :: Ranges -> IntMap MachineBlock -> Env -> Bool -> IntMap [Frame] -> EmitState -> MachineBlock -> Either String EmitState
+emitBlockWith live blockMap env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) callBlocks) (MachineBlock label body _) =
   let start = XLabel label : acc
       ops = foldTests live hasDeferred body
       siteFrames = IM.findWithDefault [] label transientMap
-   in case emitOpsFast (EmitCtx env hasDeferred label live) (EmitLoop siteFrames False start) ops of
+   in case emitOpsFast (EmitCtx env hasDeferred label live blockMap) (EmitLoop siteFrames False start) ops of
         Left err -> Left err
         Right (rev, sawCall) ->
           if hasDeferred && L.not sawCall && IM.member label transientMap
@@ -1196,6 +1302,10 @@ emitBlock live env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) 
               let nextCount = if sawCall then callBlocks + 1 else callBlocks
                   finished = Layout.finishBlock hops rev
                in seq nextCount (seq finished (Right (EmitState finished nextCount)))
+
+emitBlock :: Ranges -> Env -> Bool -> IntMap [Frame] -> EmitState -> MachineBlock -> Either String EmitState
+emitBlock live env hasDeferred transientMap state blk =
+  emitBlockWith live IM.empty env hasDeferred transientMap state blk
 
 -- Direct post-Alloc block summary for hot/cold layout ordering.
 -- Only recognizes proven runtime guard-failure edges (Bump.no, readyTest /
@@ -1462,13 +1572,30 @@ summarizeLayoutBlock (MachineBlock label body succs) = go (LayoutScan 0 0 True T
             )
         )
 
+endsWithOverflowOrBranch :: [MachineInst] -> Bool
+endsWithOverflowOrBranch insts = case insts of
+  [Overflow _ _ _ _ _, AluImm MOr _ _ 1, BranchNZ _ _ _] -> True
+  [OverflowImm _ _ _ _ _, AluImm MOr _ _ 1, BranchNZ _ _ _] -> True
+  _ : rest -> endsWithOverflowOrBranch rest
+  [] -> False
+
+needsOverflowBlockMap :: [MachineBlock] -> Bool
+needsOverflowBlockMap blocks = case blocks of
+  [] -> False
+  MachineBlock _ body _ : rest ->
+    if endsWithOverflowOrBranch body then True else needsOverflowBlockMap rest
+
 emit :: Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
 emit live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ _ _ _ _) transientMap =
   let hasDeferred = L.not (IM.null transientMap)
       env = Env cc alloc frame Nothing
       start = L.reverse (L.append (prologue frame) (receiveParams env params))
       ordered = orderHotCold summarizeLayoutBlock blocks
-   in case L.foldEither (emitBlock live env hasDeferred transientMap) (EmitState (Layout.Blocks IM.empty start) 0) ordered of
+      blockMap =
+        if needsOverflowBlockMap blocks
+          then IM.fromList (L.map (\b@(MachineBlock lbl _ _) -> (lbl, b)) blocks)
+          else IM.empty
+   in case L.foldEither (emitBlockWith live blockMap env hasDeferred transientMap) (EmitState (Layout.Blocks IM.empty start) 0) ordered of
         Left err -> Left err
         Right (EmitState rev callBlocks) ->
           if hasDeferred && callBlocks /= IM.size transientMap
@@ -1652,15 +1779,23 @@ emptySiteLives blocks =
               else seq sites (IM.insert label sites acc)
    in L.foldlStrict addBlock IM.empty blocks
 
-planFunctionWithSites :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Either String (Plan, IntMap [IntSet])
-planFunctionWithSites cc fn@(MachineFunction _ _ params _ blocks) _ sorted crossings@(Crossings acrossCall _ _) =
+planFunctionWithPeers :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Peers -> Either String (Plan, IntMap [IntSet])
+planFunctionWithPeers cc fn@(MachineFunction _ _ params _ blocks) _ sorted crossings@(Crossings acrossCall _ _) peers =
   let calls = callsIn cc fn
-      alloc = allocateOrdered cc sorted crossings
+      alloc = allocateOrderedWithPeers cc sorted crossings peers
       normal = case buildPlanned cc calls fn alloc of
         Left err -> Left err
         Right frame -> Right (Plan alloc frame 0 IM.empty, IM.empty)
       -- With no values live through a call the two scans are identical.
-      attempt = if IS.null acrossCall then Just alloc else tryVolatile cc sorted crossings
+      -- If peer coalescing starves a tight 7-reg deferred volatile scan
+      -- (e.g. around acrossRcx/acrossDiv), fall back to plain tryVolatile
+      -- so zero-push deferred call frames are never lost.
+      attempt =
+        if IS.null acrossCall
+          then Just alloc
+          else case tryVolatileWithPeers cc sorted crossings peers of
+            Just ok -> Just ok
+            Nothing -> tryVolatileUnbiased cc sorted crossings
    in case deferKind cc fn of
         NoDefer -> normal
         kind -> case attempt of
@@ -1716,6 +1851,10 @@ planFunctionWithSites cc fn@(MachineFunction _ _ params _ blocks) _ sorted cross
                   _ -> normal
           _ -> normal
 
+planFunctionWithSites :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Either String (Plan, IntMap [IntSet])
+planFunctionWithSites cc fn preds sorted crossings =
+  planFunctionWithPeers cc fn preds sorted crossings NoPeers
+
 planFunction :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Either String Plan
 planFunction cc fn preds sorted crossings =
   L.mapEither L.fst (planFunctionWithSites cc fn preds sorted crossings)
@@ -1724,18 +1863,18 @@ data Assigned = Assigned Ranges Plan
 
 assignMachineWith :: CallingConv -> Verify.ReturnPolicy -> MachineFunction -> Either String Assigned
 assignMachineWith cc policy fn =
-  let finish live@(Ranges _ crossings) predecessors sorted = case planFunctionWithSites cc fn predecessors sorted crossings of
+  let finish live@(Ranges _ crossings) predecessors sorted peers = case planFunctionWithPeers cc fn predecessors sorted crossings peers of
         Left err -> Left err
         Right (plan, siteLives) -> case plan of
           Plan alloc frame _ transientMap ->
             case Verify.verifyDeferredCallsWith cc fn siteLives live sorted alloc frame transientMap of
               Left err -> Left err
               Right () -> Right (Assigned live plan)
-   in case Dense.prepare cc policy fn of
-        Just (Dense.Dense live sorted predecessors) -> finish live predecessors sorted
+   in case Dense.prepareWithPeers cc policy fn of
+        Just (Dense.DenseWithPeers live sorted predecessors peers) -> finish live predecessors sorted peers
         Nothing -> case Verify.verifyAnalysis cc policy fn of
           Left err -> Left err
-          Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live)
+          Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live) (collectSparsePeers fn)
 
 emitAssigned :: MachineFunction -> Assigned -> Either String F.Positioned
 emitAssigned fn (Assigned live (Plan alloc frame _ transient)) =
