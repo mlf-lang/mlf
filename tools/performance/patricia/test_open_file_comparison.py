@@ -365,6 +365,83 @@ class ComparatorControls(unittest.TestCase):
         with self.assertRaises(C.ComparisonError):
             C.linked_equal(N(74,N(77,I(1)),N(58,N(50),N(55))),
                            N(74,N(77,I(1)),N(58,N(55),N(50))))
+    def test_linked_bound_tyvar_alpha_renaming_accepted(self):
+        TV = lambda v: N(30, I(v))
+        V = lambda v: N(40, TV(v))
+        BOT = N(41)
+        def poly_term(outer_v, inner_v, name_base):
+            x = X(name_base, 'x')
+            f = X(name_base + 1, 'f')
+            y = X(name_base + 2, 'y')
+            alt = N(92, N(91, N(4)), N(70, x))
+            body = N(
+                76,
+                L([N(3, f, N(43, V(outer_v), V(outer_v)),
+                     N(74, N(70, f), N(58, N(53, N(51, V(outer_v))), N(52, TV(outer_v)))))]),
+                N(83,
+                  N(72, N(82, S('Box'), L([V(outer_v)])), N(70, x)),
+                  V(outer_v),
+                  L([alt])),
+            )
+            inner = N(73, TV(inner_v), V(outer_v),
+                      N(71, y, N(46, TV(inner_v), BOT, N(43, V(outer_v), V(inner_v))),
+                        N(70, y)))
+            return N(73, TV(outer_v), BOT,
+                     N(71, x, V(outer_v), N(72, inner, body)))
+        res = C.linked_equal(poly_term(6, 7, 10), poly_term(0, 1, 20))
+        self.assertTrue(res['all_other_typed_structure_exact'])
+        self.assertTrue(res['lexical_binding_correspondence'])
+        # Symmetric lexical inner shadowing of the same active XTyVar pair.
+        shadow_l = N(73, TV(6), BOT, N(73, TV(6), BOT, N(71, X(1, 'x'), V(6), N(70, X(1, 'x')))))
+        shadow_r = N(73, TV(0), BOT, N(73, TV(0), BOT, N(71, X(2, 'x'), V(0), N(70, X(2, 'x')))))
+        C.linked_equal(shadow_l, shadow_r)
+        # XOuter binds its own XTyVar inside its inner computation.
+        outer_l = N(74, N(77, I(1)), N(54, TV(9), N(52, TV(9))))
+        outer_r = N(74, N(77, I(1)), N(54, TV(2), N(52, TV(2))))
+        C.linked_equal(outer_l, outer_r)
+    def test_linked_tyvar_free_capture_collision_and_bound_rejected(self):
+        TV = lambda v: N(30, I(v))
+        V = lambda v: N(40, TV(v))
+        BOT = N(41)
+        # Free XTyVar renaming rejected.
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(N(71, X(1, 'x'), V(6), N(70, X(1, 'x'))),
+                           N(71, X(1, 'x'), V(0), N(70, X(1, 'x'))))
+        # Free XTyVar captured by an in-scope bound XTyVar rejected.
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(N(73, TV(6), BOT, N(71, X(1, 'x'), V(9), N(70, X(1, 'x')))),
+                           N(73, TV(9), BOT, N(71, X(1, 'x'), V(9), N(70, X(1, 'x')))))
+        # Two distinct outer active bindings colliding on one target XTyVar rejected.
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(
+                N(73, TV(6), BOT, N(73, TV(7), BOT, N(71, X(1, 'x'), V(7), N(70, X(1, 'x'))))),
+                N(73, TV(0), BOT, N(73, TV(0), BOT, N(71, X(1, 'x'), V(0), N(70, X(1, 'x'))))),
+            )
+        # Bound of XTypeAbs evaluated in outer scope (must not see the binder it introduces).
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(
+                N(73, TV(6), V(6), N(77, I(1))),
+                N(73, TV(0), V(0), N(77, I(1))),
+            )
+        # Bound mismatch rejected.
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(
+                N(73, TV(6), BOT, N(71, X(1, 'x'), V(6), N(70, X(1, 'x')))),
+                N(73, TV(0), TY, N(71, X(1, 'x'), V(0), N(70, X(1, 'x')))),
+            )
+        # Non-XTyVar structural difference inside XTypeAbs rejected.
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(
+                N(73, TV(6), BOT, N(82, S('Box'), L([V(6)]))),
+                N(73, TV(0), BOT, N(82, S('Cell'), L([V(0)]))),
+            )
+        # Unknown type/computation tags rejected rather than silently accepted.
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(N(71, X(1, 'x'), N(49), N(70, X(1, 'x'))),
+                           N(71, X(1, 'x'), N(49), N(70, X(1, 'x'))))
+        with self.assertRaises(C.ComparisonError):
+            C.linked_equal(N(74, N(77, I(1)), N(59)),
+                           N(74, N(77, I(1)), N(59)))
     def test_linked_ieee_bits_exact(self):
         with self.assertRaises(C.ComparisonError):
             C.linked_equal(N(78,('bits',0)),N(78,('bits',1<<63)))

@@ -1960,8 +1960,10 @@ module MLF.Tests.SharedFrontend where {
       (unsigned (localBody (SIntLit 7)));
     viaHigher "local quantifiers keep captured variables monomorphic" True [] []
       (unsigned captured);
-    viaHigher "unconstrained outer parameter still generalizes" False [] []
+    viaHigher "unconstrained outer parameter still generalizes" True [] []
       (unsigned (SLam "x" Nothing (localBody (SVar "x"))));
+    viaHigher "higher-rank lambda alias needs a non-bottom bound" False [] []
+      (unsigned (SLam "f" Nothing (SApp (SVar "f") (SLam "z" Nothing (SLet "y" (SVar "z") (SVar "y"))))));
     let { feed arg n = SApp (SApp (SPrimitive PAddInt) n) (SApp (SVar "f") arg);
           callback = SLam "n" Nothing (SLam "f" Nothing (SLam "x" Nothing (feed (SVar "x") (SVar "n")))) };
     viaHigher "inferred callback argument after a closed prefix" True [] [] (unsigned callback);

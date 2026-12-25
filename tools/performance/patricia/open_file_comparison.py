@@ -299,10 +299,11 @@ def spine_names(term):
     return result
 
 def linked_equal(a, b):
-    """Same complete typed syntax; only injective, lexically bound XName renaming.
+    """Same complete typed syntax; only injective, lexically bound XName/XTyVar renaming.
 
-    The four retained positives show no XTyVar or computation changes. Those
-    remain exact, as do datatype spelling, hints, primitive codes and IEEE bits.
+    Lexically bound XName and XTyVar identities may alpha-rename consistently
+    within their binding scopes; free identities, bounds, computation shape,
+    datatype spelling, hints, primitive codes and IEEE bits remain exact.
     """
     forward, reverse, bindings = {}, {}, set()
     occurrences = 0
@@ -320,6 +321,87 @@ def linked_equal(a, b):
         if ix != iy:
             occurrences += 1
         return ix, iy
+    def match_tyvar_ref(vx, vy, ty_scope, message):
+        ix, iy = variable(vx), variable(vy)
+        tleft, tright, _ = ty_scope
+        in_l, in_r = ix in tleft, iy in tright
+        require(in_l == in_r, message)
+        if in_l:
+            require(tleft[ix] == tright[iy], message)
+        else:
+            require(ix == iy, message)
+    def bind_tyvar(vx, vy, ty_scope, message):
+        ix, iy = variable(vx), variable(vy)
+        tleft, tright, tdepth = ty_scope
+        if ix in tleft or iy in tright:
+            require(ix in tleft and iy in tright and tleft[ix] == tright[iy], message)
+        return ({**tleft, ix: tdepth}, {**tright, iy: tdepth}, tdepth + 1)
+    def match_type(tx, ty, ty_scope, message):
+        require(tx[0] == ty[0] == 'node' and tx[1] == ty[1], message)
+        xs, ys = fields(tx), fields(ty)
+        require(len(xs) == len(ys), message)
+        tag = tx[1]
+        if tag == 40:
+            require(len(xs) == 1, message)
+            match_tyvar_ref(xs[0], ys[0], ty_scope, message)
+        elif tag == 41:
+            require(len(xs) == 0, message)
+        elif tag == 42:
+            require(len(xs) == 1 and xs[0] == ys[0], message)
+        elif tag in (43, 45):
+            require(len(xs) == 2, message)
+            match_type(xs[0], ys[0], ty_scope, message)
+            match_type(xs[1], ys[1], ty_scope, message)
+        elif tag == 44:
+            require(len(xs) == 2 and xs[0] == ys[0], message)
+            ax, bx = items(xs[1]), items(ys[1])
+            require(len(ax) == len(bx), message)
+            for p, q in zip(ax, bx):
+                match_type(p, q, ty_scope, message)
+        elif tag == 46:
+            require(len(xs) == 3, message)
+            match_type(xs[1], ys[1], ty_scope, message)
+            inner = bind_tyvar(xs[0], ys[0], ty_scope, message)
+            match_type(xs[2], ys[2], inner, message)
+        else:
+            require(False, 'unknown linked type constructor')
+    def match_computation(cx, cy, ty_scope, message):
+        require(cx[0] == cy[0] == 'node' and cx[1] == cy[1], message)
+        xs, ys = fields(cx), fields(cy)
+        require(len(xs) == len(ys), message)
+        tag = cx[1]
+        if tag in (50, 55):
+            require(len(xs) == 0, message)
+        elif tag == 51:
+            require(len(xs) == 1, message)
+            match_type(xs[0], ys[0], ty_scope, message)
+        elif tag == 52:
+            require(len(xs) == 1, message)
+            match_tyvar_ref(xs[0], ys[0], ty_scope, message)
+        elif tag == 53:
+            require(len(xs) == 1, message)
+            match_computation(xs[0], ys[0], ty_scope, message)
+        elif tag == 54:
+            require(len(xs) == 2, message)
+            ix, iy = variable(xs[0]), variable(ys[0])
+            tleft, tright, tdepth = ty_scope
+            require(ix not in tleft and iy not in tright, message)
+            inner = ({**tleft, ix: tdepth}, {**tright, iy: tdepth}, tdepth + 1)
+            match_computation(xs[1], ys[1], inner, message)
+        elif tag == 56:
+            require(len(xs) == 1, message)
+            ix, iy = variable(xs[0]), variable(ys[0])
+            require(ix not in ty_scope[0] and iy not in ty_scope[1], message)
+        elif tag == 57:
+            require(len(xs) == 2 and xs[1] == ys[1], message)
+            ix, iy = variable(xs[0]), variable(ys[0])
+            require(ix not in ty_scope[0] and iy not in ty_scope[1], message)
+        elif tag == 58:
+            require(len(xs) == 2, message)
+            match_computation(xs[0], ys[0], ty_scope, message)
+            match_computation(xs[1], ys[1], ty_scope, message)
+        else:
+            require(False, 'unknown linked computation constructor')
     def match_pattern(x, y, scope):
         require(x[1] == y[1], 'linked pattern constructor changed')
         xs, ys = fields(x), fields(y)
@@ -339,7 +421,7 @@ def linked_equal(a, b):
             else:
                 require(p == q == node(4), 'linked absent pattern binder')
         return extended
-    def walk(x, y, scope):
+    def walk(x, y, scope, ty_scope):
         require(x[0] == y[0] == 'node' and x[1] == y[1], 'linked term constructor changed')
         xs, ys = fields(x), fields(y)
         require(len(xs) == len(ys), 'linked term arity changed')
@@ -348,21 +430,22 @@ def linked_equal(a, b):
             match_name(xs[0], ys[0], scope)
         elif tag == 71:
             ix, iy = match_name(xs[0], ys[0], scope, True)
-            require(xs[1] == ys[1], 'linked parameter type changed')
-            walk(xs[2], ys[2], {**scope, ix: iy})
+            match_type(xs[1], ys[1], ty_scope, 'linked parameter type changed')
+            walk(xs[2], ys[2], {**scope, ix: iy}, ty_scope)
         elif tag == 72:
-            walk(xs[0], ys[0], scope)
-            walk(xs[1], ys[1], scope)
+            walk(xs[0], ys[0], scope, ty_scope)
+            walk(xs[1], ys[1], scope, ty_scope)
         elif tag == 73:
-            require(xs[:2] == ys[:2], 'linked type binder/bound changed')
-            walk(xs[2], ys[2], scope)
+            match_type(xs[1], ys[1], ty_scope, 'linked type binder/bound changed')
+            inner_ty = bind_tyvar(xs[0], ys[0], ty_scope, 'linked type binder/bound changed')
+            walk(xs[2], ys[2], scope, inner_ty)
         elif tag == 74:
-            require(xs[1] == ys[1], 'linked computation changed')
-            walk(xs[0], ys[0], scope)
+            match_computation(xs[1], ys[1], ty_scope, 'linked computation changed')
+            walk(xs[0], ys[0], scope, ty_scope)
         elif tag == 75:
             ix, iy = match_name(xs[0], ys[0], scope, True)
-            walk(xs[1], ys[1], scope)
-            walk(xs[2], ys[2], {**scope, ix: iy})
+            walk(xs[1], ys[1], scope, ty_scope)
+            walk(xs[2], ys[2], {**scope, ix: iy}, ty_scope)
         elif tag == 76:
             left = [fields(z, 3, 3) for z in items(xs[0])]
             right = [fields(z, 3, 3) for z in items(ys[0])]
@@ -371,26 +454,32 @@ def linked_equal(a, b):
             for p, q in zip(left, right):
                 ix, iy = match_name(p[0], q[0], scope, True)
                 extended[ix] = iy
-                require(p[1] == q[1], 'linked recursive type changed')
+                match_type(p[1], q[1], ty_scope, 'linked recursive type changed')
             for p, q in zip(left, right):
-                walk(p[2], q[2], extended)
-            walk(xs[1], ys[1], extended)
+                walk(p[2], q[2], extended, ty_scope)
+            walk(xs[1], ys[1], extended, ty_scope)
+        elif tag in (81, 82):
+            require(xs[0] == ys[0], 'linked literal/primitive/constructor changed')
+            ax, bx = items(xs[1]), items(ys[1])
+            require(len(ax) == len(bx), 'linked literal/primitive/constructor changed')
+            for p, q in zip(ax, bx):
+                match_type(p, q, ty_scope, 'linked literal/primitive/constructor changed')
         elif tag == 83:
-            walk(xs[0], ys[0], scope)
-            require(xs[1] == ys[1], 'linked case result type changed')
+            walk(xs[0], ys[0], scope, ty_scope)
+            match_type(xs[1], ys[1], ty_scope, 'linked case result type changed')
             aa, bb = items(xs[2]), items(ys[2])
             require(len(aa) == len(bb), 'linked alternatives changed')
             for p, q in zip(aa, bb):
                 pp, pb = fields(p, 92, 2)
                 qp, qb = fields(q, 92, 2)
-                walk(pb, qb, match_pattern(pp, qp, scope))
+                walk(pb, qb, match_pattern(pp, qp, scope), ty_scope)
         elif tag == 84:
             require(xs[0] == ys[0], 'linked datatype context changed')
-            walk(xs[1], ys[1], scope)
+            walk(xs[1], ys[1], scope, ty_scope)
         else:
-            require(tag in (77, 78, 79, 80, 81, 82), 'unknown linked term')
+            require(tag in (77, 78, 79, 80), 'unknown linked term')
             require(x == y, 'linked literal/primitive/constructor changed')
-    walk(a, b, {})
+    walk(a, b, {}, ({}, {}, 0))
     changed = [(x, y) for x, y in forward.items() if x != y]
     require(all(pair in bindings for pair in changed), 'linked changed identity has no corresponding binder')
     return {'changed_identity_pairs': changed, 'changed_occurrences': occurrences,
