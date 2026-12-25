@@ -343,13 +343,40 @@ jobs:
   mac-port-preparation:
     name: macos-arm64 prepare port ${{ matrix.shard }}
     needs: [metadata, mac-prerequisites]
+    # Wave 1a (2 + 1 = 3 macos-26 VMs with benchmark-game). Splitting the 4
+    # shards into two 2-shard waves keeps held shards from burning GitHub's
+    # 25-minute hosted queue timeout before a runner slot exists.
     runs-on: macos-26
     timeout-minutes: 360
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        shard: [StateTypes, SolverReuse, InferenceConformance, other]
+        shard: [StateTypes, SolverReuse]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.metadata.outputs.source }}
+      - uses: ./.github/actions/posix-qualification
+        with:
+          platform: macos-arm64
+          build-jobs: '1'
+          backend: mlf-ncg
+          group: port-prepare-${{ matrix.shard }}
+          source: ${{ needs.metadata.outputs.source }}
+  mac-port-preparation-tail:
+    name: macos-arm64 prepare port ${{ matrix.shard }}
+    needs: [metadata, mac-prerequisites, mac-port-preparation]
+    # Wave 1b (2 macos-26 VMs; at most 3 alongside benchmark-game). Run even if
+    # Wave 1a failed so one run collects all four shard diagnostics.
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [InferenceConformance, other]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -363,9 +390,9 @@ jobs:
           source: ${{ needs.metadata.outputs.source }}
   mac-port:
     name: macos-arm64 port
-    needs: [metadata, mac-prerequisites, mac-port-preparation, benchmark-game]
+    needs: [metadata, mac-prerequisites, mac-port-preparation, mac-port-preparation-tail, benchmark-game]
     # Wave 2 (1 + 1 = 2 macos-26 VMs with mac-unit); a benchmark failure must not suppress port evidence.
-    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' && needs.mac-port-preparation.result == 'success' }}
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' && needs.mac-port-preparation.result == 'success' && needs.mac-port-preparation-tail.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 360
     steps:
@@ -381,7 +408,7 @@ jobs:
           source: ${{ needs.metadata.outputs.source }}
   mac-unit:
     name: macos-arm64 unit
-    needs: [metadata, mac-prerequisites, mac-port-preparation, benchmark-game]
+    needs: [metadata, mac-prerequisites, mac-port-preparation, mac-port-preparation-tail, benchmark-game]
     # Wave 2 (1 + 1 = 2 macos-26 VMs with mac-port); Wave 1 failures must not suppress unit evidence.
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' }}
     runs-on: macos-26
@@ -734,7 +761,7 @@ jobs:
   benchmark-game:
     name: Complete Benchmark Game (macos-arm64)
     needs: [metadata, mac-prerequisites]
-    # Wave 1 (1 + 2 = 3 macos-26 VMs with mac-port-preparation); independent of test failures.
+    # Wave 1a/1b (at most 3 macos-26 VMs alongside either 2-shard prepare wave); independent of test failures.
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 360
@@ -774,7 +801,7 @@ jobs:
   qualification-gate:
     name: Complete qualification gate
     if: always()
-    needs: [metadata, mac-bootstrap-manager, mac-bootstrap-root, mac-prerequisites, linux-candidate, mac-port-preparation, mac-port, mac-unit, mac-tests, linux-port-preparation, linux-port, linux-tests, windows, benchmark-game]
+    needs: [metadata, mac-bootstrap-manager, mac-bootstrap-root, mac-prerequisites, linux-candidate, mac-port-preparation, mac-port-preparation-tail, mac-port, mac-unit, mac-tests, linux-port-preparation, linux-port, linux-tests, windows, benchmark-game]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
