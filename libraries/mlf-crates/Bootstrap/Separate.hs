@@ -890,10 +890,29 @@ canonicalFingerprintState chars a b =
          in seq nextA (seq nextB (canonicalFingerprintState rest nextA nextB))
       _ -> fingerprintStateChars chars a b
 
+-- Strict pair and loop-state wrappers for zero-allocation rolling-hash inner loops.
+-- Returning HashPair !Int !Int (without pseq barriers) lets GHC CPR-unbox (ha, hb)
+-- to (# Int64#, Int64# #) and keep i, size, ha, hb in Int64# registers.
+data HashPair = HashPair !Int !Int
+
+canonicalFingerprintTextStrict :: String -> Int -> Int -> Int -> Int -> HashPair
+canonicalFingerprintTextStrict text index size a b =
+  if index == 0 && size == stringLength text
+    then
+      if size == stringUtf8Length text
+        then
+          if canonicalSeed a b
+            then canonicalFingerprintAsciiStrict text 0 size a b
+            else case canonicalFingerprintBlock text 0 size a b of (x, y) -> HashPair x y
+        else
+          if size > 1024
+            then case fingerprintBlocks text 0 size a b of (x, y) -> HashPair x y
+            else case canonicalFingerprintBlock text 0 size a b of (x, y) -> HashPair x y
+    else case canonicalFingerprintBlock text index size a b of (x, y) -> HashPair x y
+
 canonicalFingerprintText text index size a b =
-  if index == 0 && size > 1024 && size == stringLength text && size /= stringUtf8Length text
-    then fingerprintBlocks text 0 size a b
-    else canonicalFingerprintBlock text index size a b
+  case canonicalFingerprintTextStrict text index size a b of
+    HashPair x y -> (x, y)
 
 -- A few Unicode scalars in an otherwise ASCII artifact should only require
 -- streaming their own block. Each block continues both polynomial states.
@@ -903,14 +922,75 @@ fingerprintBlocks text index size a b =
     else
       let count = if size - index < 1024 then size - index else 1024
           block = stringSlice text index count
-          states =
-            if stringUtf8Length block == count
-              then canonicalFingerprintBlock block 0 count a b
-              else canonicalFingerprintState (textToChars block) a b
-       in case states of
-            (nextA, nextB) ->
-              let nextIndex = index + count
-               in seq nextIndex (seq nextA (seq nextB (fingerprintBlocks text nextIndex size nextA nextB)))
+       in if stringUtf8Length block == count && canonicalSeed a b
+            then case canonicalFingerprintAsciiStrict block 0 count a b of
+              HashPair nextA nextB ->
+                let nextIndex = index + count
+                 in seq nextIndex (seq nextA (seq nextB (fingerprintBlocks text nextIndex size nextA nextB)))
+            else
+              let states =
+                    if stringUtf8Length block == count
+                      then canonicalFingerprintBlock block 0 count a b
+                      else canonicalFingerprintState (textToChars block) a b
+               in case states of
+                    (nextA, nextB) ->
+                      let nextIndex = index + count
+                       in seq nextIndex (seq nextA (seq nextB (fingerprintBlocks text nextIndex size nextA nextB)))
+
+-- Pure-ASCII fast loops: entry precondition size == stringLength text == stringUtf8Length text
+-- and canonicalSeed ha hb. Every scalar is guaranteed < 128, so no per-byte or per-4-byte
+-- ASCII test or non-ASCII fallback branch is needed.
+-- Use direct seq on scalar Ints (never wrapping the HashPair return) so both GHC -O2
+-- (under -fpedantic-bottoms) and native mlf-ncg stay completely allocation-free.
+canonicalFingerprintTailPureAsciiStrict :: String -> Int -> Int -> Int -> Int -> HashPair
+canonicalFingerprintTailPureAsciiStrict text i size ha hb =
+  if i == size
+    then HashPair ha hb
+    else
+      let x = stringCodeAt text i
+       in seq
+            x
+            ( let rawA = ha * 65599 + x
+                  tA = unsignedShiftRInt rawA 31 + andInt rawA 2147483647
+                  nextA = if tA >= 2147483647 then tA - 2147483647 else tA
+                  rawB = hb * 131 + x
+                  tB1 = unsignedShiftRInt rawB 31 * 19 + andInt rawB 2147483647
+                  tB2 = unsignedShiftRInt tB1 31 * 19 + andInt tB1 2147483647
+                  nextB = if tB2 >= 2147483629 then tB2 - 2147483629 else tB2
+                  nextI = i + 1
+               in seq nextI (seq nextA (seq nextB (canonicalFingerprintTailPureAsciiStrict text nextI size nextA nextB)))
+            )
+
+canonicalFingerprintAsciiStrict :: String -> Int -> Int -> Int -> Int -> HashPair
+canonicalFingerprintAsciiStrict text i size ha hb =
+  if size - i < 4
+    then canonicalFingerprintTailPureAsciiStrict text i size ha hb
+    else
+      let x0 = stringCodeAt text i
+          x1 = stringCodeAt text (i + 1)
+          x2 = stringCodeAt text (i + 2)
+          x3 = stringCodeAt text (i + 3)
+       in seq
+            x0
+            ( seq
+                x1
+                ( seq
+                    x2
+                    ( seq
+                        x3
+                        ( let rawA = ha * 1172642095 + x0 * 780718649 + x1 * 8261507 + x2 * 65599 + x3
+                              tA = unsignedShiftRInt rawA 31 + andInt rawA 2147483647
+                              nextA = if tA >= 2147483647 then tA - 2147483647 else tA
+                              rawB = hb * 294499921 + x0 * 2248091 + x1 * 17161 + x2 * 131 + x3
+                              tB1 = unsignedShiftRInt rawB 31 * 19 + andInt rawB 2147483647
+                              tB2 = unsignedShiftRInt tB1 31 * 19 + andInt tB1 2147483647
+                              nextB = if tB2 >= 2147483629 then tB2 - 2147483629 else tB2
+                              nextI = i + 4
+                           in seq nextI (seq nextA (seq nextB (canonicalFingerprintAsciiStrict text nextI size nextA nextB)))
+                        )
+                    )
+                )
+            )
 
 -- Keep cold non-ASCII suffix streaming out of the ASCII hot loops so their
 -- worker bodies stay allocation-free and eligible for LLVM -O2 optimization.
@@ -1065,8 +1145,8 @@ canonicalFingerprintBlock text index size a b =
         else seq index (seq size (seq a (seq b (nonCanonicalFingerprintBlockLoop text index size a b))))
     else canonicalFingerprintState (textToChars (stringSlice text index (size - index))) a b
 
-fingerprint text = case canonicalFingerprintText text 0 (stringLength text) 0 1 of
-  (a, b) -> showInt a ++ "-" ++ showInt b
+fingerprint text = case canonicalFingerprintTextStrict text 0 (stringLength text) 0 1 of
+  HashPair a b -> showInt a ++ "-" ++ showInt b
 
 -- Exact summaries of the two existing rolling checksums. A summary composes
 -- with a canonical nonnegative rolling state, so datatype prefixes need not be rescanned
@@ -1114,9 +1194,10 @@ fingerprintPower base count modulus =
 
 fingerprintPart :: String -> (Int, Int, Int, Int)
 fingerprintPart text =
-  case canonicalFingerprintText text 0 (stringLength text) 0 0 of
-    (a, b) ->
-      (fingerprintPower 65599 (stringLength text) 2147483647, fingerprintPower 131 (stringLength text) 2147483629, a, b)
+  let size = stringLength text
+   in case canonicalFingerprintTextStrict text 0 size 0 0 of
+        HashPair a b ->
+          (fingerprintPower 65599 size 2147483647, fingerprintPower 131 size 2147483629, a, b)
 
 fingerprintAppend :: (Int, Int) -> (Int, Int, Int, Int) -> (Int, Int)
 fingerprintAppend (a, b) (powerA, powerB, partA, partB) =
@@ -1146,6 +1227,196 @@ encodingAppend (FingerprintEncoding n pa pb a b) (FingerprintEncoding m qa qb c 
         ((pb * qb) % 2147483629)
         x
         y
+
+-- Strict streaming rolling-hash accumulator matching canonicalFingerprintText
+-- without intermediate chunk lists, temporary concatenated strings, or
+-- per-subterm fingerprintPower calls.
+-- Inner char/digit helpers avoid pseq so GHC CPR-unboxes HashState, while
+-- field-sequencing helpers use seq (pseq) on st so GHC -O2 preserves strict
+-- left-to-right evaluation order across fields.
+data HashState = HashState !Int !Int !Int
+
+hashEmpty :: HashState
+hashEmpty = HashState 0 0 0
+
+hashInitial :: HashState
+hashInitial = HashState 0 0 1
+
+hashLength :: HashState -> Int
+hashLength (HashState count _ _) = count
+
+hashFingerprintFinish :: HashState -> String
+hashFingerprintFinish (HashState _ a b) = showInt a ++ "-" ++ showInt b
+
+hashFinishEncoding :: HashState -> FingerprintEncoding
+hashFinishEncoding (HashState count a b) =
+  let pa = fingerprintPower 65599 count 2147483647
+      pb = fingerprintPower 131 count 2147483629
+   in seq pa (seq pb (FingerprintEncoding count pa pb a b))
+
+hashChar :: Int -> HashState -> HashState
+hashChar code (HashState count a b) =
+  HashState (count + 1) (modFingerprintA (a * 65599 + code)) (modFingerprintB (b * 131 + code))
+
+hashConst :: Int -> Int -> Int -> Int -> Int -> HashState -> HashState
+hashConst len pa pb ca cb (HashState count a b) =
+  HashState (count + len) (modFingerprintA (a * pa + ca)) (modFingerprintB (b * pb + cb))
+
+hashEncoding :: FingerprintEncoding -> HashState -> HashState
+hashEncoding enc st =
+  seq
+    st
+    ( case st of
+        HashState count a b -> case enc of
+          FingerprintEncoding len pa pb ca cb ->
+            HashState (count + len) (modFingerprintA (a * pa + ca)) (modFingerprintB (b * pb + cb))
+    )
+
+hashSubState :: HashState -> HashState -> HashState
+hashSubState sub st =
+  seq
+    st
+    ( case st of
+        HashState count a b -> case sub of
+          HashState subLen subA subB ->
+            if subLen == 0
+              then HashState count a b
+              else
+                let pa = fingerprintPower 65599 subLen 2147483647
+                    pb = fingerprintPower 131 subLen 2147483629
+                 in HashState (count + subLen) (modFingerprintA (a * pa + subA)) (modFingerprintB (b * pb + subB))
+    )
+
+hashText :: String -> HashState -> HashState
+hashText text st =
+  seq
+    st
+    ( case st of
+        HashState count a b ->
+          let size = stringLength text
+           in if size == 0
+                then HashState count a b
+                else case canonicalFingerprintTextStrict text 0 size a b of
+                  HashPair x y -> HashState (count + size) x y
+    )
+
+hashPairCodes :: Int -> (Int, Int)
+hashPairCodes n =
+  let tens = quotInt n 10
+      first = 48 + tens
+      last = 48 + n - tens * 10
+   in (first * 65599 + last, first * 131 + last)
+
+decimalHashPairs :: V.IndexVec Int (Int, Int)
+decimalHashPairs = V.fromList (map hashPairCodes (range 0 99))
+
+hashNonPositiveDigits :: Int -> HashState -> HashState
+hashNonPositiveDigits n current =
+  if n > (0 - 10)
+    then hashChar (48 - n) current
+    else
+      let higher = quotInt n 100
+          low = higher * 100 - n
+          prefix = if higher == 0 then current else hashNonPositiveDigits higher current
+       in case V.at decimalHashPairs (V.fromInt low) of
+            (da, db) -> hashConst 2 8261507 17161 da db prefix
+
+hashInt :: Int -> HashState -> HashState
+hashInt value initial =
+  if value < 0
+    then hashNonPositiveDigits value (hashChar 45 initial)
+    else hashNonPositiveDigits (0 - value) initial
+
+nonPositiveDecimalLength :: Int -> Int -> Int
+nonPositiveDecimalLength n acc =
+  if n > (0 - 10)
+    then acc + 1
+    else case HashPair (quotInt n 10) (acc + 1) of
+      HashPair nextN nextAcc -> nonPositiveDecimalLength nextN nextAcc
+
+nonNegDecimalLength :: Int -> Int
+nonNegDecimalLength n =
+  if n < 10
+    then 1
+    else
+      if n < 100
+        then 2
+        else
+          if n < 1000
+            then 3
+            else
+              if n < 10000
+                then 4
+                else
+                  if n < 100000
+                    then 5
+                    else nonPositiveDecimalLength (0 - n) 0
+
+decimalLength :: Int -> Int
+decimalLength n =
+  if n < 0
+    then 1 + nonPositiveDecimalLength n 0
+    else nonNegDecimalLength n
+
+hashFramedText :: String -> HashState -> HashState
+hashFramedText text st =
+  seq
+    st
+    ( let len = stringLength text
+       in seq len (hashText text (hashChar 58 (hashInt len st)))
+    )
+
+hashFramedEncoding :: FingerprintEncoding -> HashState -> HashState
+hashFramedEncoding enc st =
+  seq
+    st
+    ( case enc of
+        FingerprintEncoding len _ _ _ _ ->
+          seq len (hashEncoding enc (hashChar 58 (hashInt len st)))
+    )
+
+hashFramedState :: HashState -> HashState -> HashState
+hashFramedState sub st =
+  seq
+    st
+    ( case sub of
+        HashState subLen _ _ ->
+          hashSubState sub (hashChar 58 (hashInt subLen st))
+    )
+
+hashPackStrings :: [String] -> HashState -> HashState
+hashPackStrings xs st =
+  seq st (foldlStrict (\s item -> hashFramedText item s) st xs)
+
+hashUnlines :: [String] -> HashState -> HashState
+hashUnlines xs st =
+  seq st (foldlStrict (\s item -> seq s (hashChar 10 (hashText item s))) st xs)
+
+hashStringPair :: String -> String -> HashState -> HashState
+hashStringPair a b st =
+  seq
+    st
+    ( let aLen = stringLength a
+       in seq
+            aLen
+            ( let bLen = stringLength b
+               in seq
+                    bLen
+                    ( let innerLen = nonNegDecimalLength aLen + 1 + aLen + nonNegDecimalLength bLen + 1 + bLen
+                          s1 = hashChar 58 (hashInt innerLen st)
+                          s2 = hashText a (hashChar 58 (hashInt aLen s1))
+                       in hashText b (hashChar 58 (hashInt bLen s2))
+                    )
+            )
+    )
+
+hashNameTypePair :: String -> XType -> HashState -> HashState
+hashNameTypePair name ty st =
+  seq
+    st
+    ( let nLen = stringLength name
+       in seq nLen (hashStringPair name (Pretty.prettyType (normalType ty)) st)
+    )
 
 encodingConcat values = foldlStrict encodingAppend encodingEmpty values
 

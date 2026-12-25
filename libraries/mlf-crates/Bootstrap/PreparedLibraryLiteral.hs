@@ -112,15 +112,16 @@ recordedPiece headers recorded serial = do
         P.EncodedLibraryObject metadata digest iface image ->
           ioReturn (Right (encodedPiece metadata digest iface image serial))
         P.LibraryObject metadata digest value -> case value of
-          Artifact.OpenCrateObject iface package -> do
-            let bytes = Open.packageBytes package
-            actualHash <- byteArrayDigest bytes
-            if not (eqString actualHash digest)
-              then ioReturn (Left "prepared object image SHA mismatch")
-              else do
-                size <- lengthByteArray bytes
-                image <- L.compilerImageFields bytes size
-                ioReturn (Right (encodedPiece metadata digest iface image serial))
+          Artifact.OpenCrateObject iface package -> case Open.packageBytesChecked package of
+            Left message -> ioReturn (Left message)
+            Right bytes -> do
+              actualHash <- byteArrayDigest bytes
+              if not (eqString actualHash digest)
+                then ioReturn (Left "prepared object image SHA mismatch")
+                else do
+                  size <- lengthByteArray bytes
+                  image <- L.compilerImageFields bytes size
+                  ioReturn (Right (encodedPiece metadata digest iface image serial))
           _ ->
             let pieces = closedObjectPiece value serial
              in ioReturn
