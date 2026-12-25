@@ -26,15 +26,19 @@ import MLF.Primitive
 -- graph verifier/allocator when control flow or id bounds exceed limits.
 data Dense = Dense Ranges Ordered (IntMap [Int])
 
+data DenseWithPeers = DenseWithPeers !Ranges !Ordered !(IntMap [Int]) !Peers
+
 -- Reverse execution timeline within a block.
 -- Crossing carries the clobber bitmask (clobberCall | clobberDiv | clobberRcx).
 -- MarkRcx forces a register (ShiftVar/Bump destination) out of RCX.
+-- Link records a dynamic 2-address or copy affinity (dst prefers src).
 data Ops
   = Done
   | Read !Int !Int X64Reg !Ops
   | Write !Int !Int X64Reg !Ops
   | Crossing !Int !Ops
   | MarkRcx X64Reg !Ops
+  | Link X64Reg X64Reg !Ops
 
 data Block = Block !Int !Int Ops !IntSet [Int]
 
@@ -49,6 +53,9 @@ enlarge state@(Bounds pos low high) reg = case virtualId reg of
 
 preferBit :: Int -> Int
 preferBit phys = if phys >= 0 && phys < 16 then bit phys else 0
+
+preferSoftBit :: Int -> Int
+preferSoftBit phys = if phys >= 0 && phys < 16 then bit (16 + phys) else 0
 
 readsArgsAt :: CallingConv -> Int -> Int -> Int -> Ops -> [(LowType, Operand)] -> Ops
 readsArgsAt cc pos g f acc args =
@@ -66,7 +73,7 @@ readsArgsAt cc pos g f acc args =
                         ABISysV64 -> if fp then argFPReg cc f else argGPReg cc g
                         ABIWin64 -> if fp then argFPReg cc g else argGPReg cc g
                       next = case arg of
-                        Reg r -> Read pos (preferBit phys) r acc
+                        Reg r -> Read pos (preferSoftBit phys) r acc
                         _ -> acc
                    in case cc of
                         ABISysV64 ->
@@ -92,7 +99,7 @@ readsReturnsAt pos g f acc args =
                   let fp = isDouble t
                       phys = if fp then retFPReg f else retGPReg g
                       next = case arg of
-                        Reg r -> Read pos (preferBit phys) r acc
+                        Reg r -> Read pos (preferSoftBit phys) r acc
                         _ -> acc
                    in if fp
                         then readsReturnsAt pos g (f + 1) next more
@@ -139,16 +146,23 @@ inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state)
             readR r earlier = Read pos 0 r earlier
             writeR hint r earlier = Write (pos + 1) hint r earlier
             consume d before = go (enlargeState nextPos low high next d) (writeR 0 d before)
+            consumeLink1 d a before = go (enlargeState nextPos low high next d) (Link d a (writeR 0 d before))
+            consumeLink2 d a b before = go (enlargeState nextPos low high next d) (Link d a (Link d b (writeR 0 d before)))
          in case i of
               Native op -> case op of
-                XMov d a -> consume d (readR a rev)
-                XMovSD d a -> consume d (readR a rev)
+                XMov d a -> consumeLink1 d a (readR a rev)
+                XMovSD d a -> consumeLink1 d a (readR a rev)
                 _ -> goSame rev
               Constant d _ -> consume d rev
               Address d _ -> consume d rev
-              Alu _ d a b -> consume d (readR b (readR a rev))
-              AluImm _ d a _ -> consume d (readR a rev)
-              ShiftImm _ d a _ -> consume d (readR a rev)
+              Alu op d a b -> case op of
+                MSub -> consumeLink1 d a (readR b (readR a rev))
+                _ -> consumeLink2 d a b (readR b (readR a rev))
+              AluImm op d a _ -> case op of
+                MMul -> consume d (readR a rev)
+                MAdd -> if word32 d then consumeLink1 d a (readR a rev) else consume d (readR a rev)
+                _ -> consumeLink1 d a (readR a rev)
+              ShiftImm _ d a _ -> consumeLink1 d a (readR a rev)
               ShiftVar _ d a b ->
                 let ops = MarkRcx d (writeR 0 d (Crossing clobberRcx (Read pos (bit 1) b (readR a rev))))
                  in go (enlargeState nextPos low high next d) ops
@@ -158,21 +172,32 @@ inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state)
                       MDivRem -> bit 2
                     ops = writeR hint d (Crossing clobberDiv (readR b (Read pos (bit 0) a rev)))
                  in go (enlargeState nextPos low high next d) ops
-              Overflow _ d f a b ->
-                let ops = writeR 0 f (writeR 0 d (readR b (readR a rev)))
+              Overflow op d f a b ->
+                let baseOps = writeR 0 f (writeR 0 d (readR b (readR a rev)))
+                    ops = case op of
+                      MOSub -> Link d a baseOps
+                      _ -> Link d a (Link d b baseOps)
                  in go (enlargeState2 nextPos low high next d f) ops
-              OverflowImm _ d f a _ ->
-                let ops = writeR 0 f (writeR 0 d (readR a rev))
+              OverflowImm op d f a _ ->
+                let baseOps = writeR 0 f (writeR 0 d (readR a rev))
+                    ops = case op of
+                      MOMul -> baseOps
+                      _ -> Link d a baseOps
                  in go (enlargeState2 nextPos low high next d f) ops
-              FAlu _ d a b -> consume d (readR b (readR a rev))
-              Unary _ d a -> consume d (readR a rev)
+              FAlu op d a b -> case op of
+                MFAdd -> consumeLink2 d a b (readR b (readR a rev))
+                MFMul -> consumeLink2 d a b (readR b (readR a rev))
+                _ -> consumeLink1 d a (readR b (readR a rev))
+              Unary op d a -> case op of
+                MByteSwap -> consumeLink1 d a (readR a rev)
+                _ -> consume d (readR a rev)
               ICmp _ d a b -> consume d (readR b (readR a rev))
               ICmpImm _ d a _ -> consume d (readR a rev)
               FCmp _ d a b -> consume d (readR b (readR a rev))
-              SelectVal d p a b -> consume d (readR b (readR a (readR p rev)))
-              SelectCmp _ d ca cb a b -> consume d (readR b (readR a (readR cb (readR ca rev))))
-              SelectCmpImm _ d ca _ a b -> consume d (readR b (readR a (readR ca rev)))
-              SelectTestImm _ d ca _ a b -> consume d (readR b (readR a (readR ca rev)))
+              SelectVal d p a b -> consumeLink2 d a b (readR b (readR a (readR p rev)))
+              SelectCmp _ d ca cb a b -> consumeLink2 d a b (readR b (readR a (readR cb (readR ca rev))))
+              SelectCmpImm _ d ca _ a b -> consumeLink2 d a b (readR b (readR a (readR ca rev)))
+              SelectTestImm _ d ca _ a b -> consumeLink2 d a b (readR b (readR a (readR ca rev)))
               Load _ d base _ -> consume d (readR base rev)
               Store _ val base _ -> goSame (readR base (readR val rev))
               StoreImm _ base _ _ -> goSame (readR base rev)
@@ -215,8 +240,11 @@ inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state)
                       Reg a -> readR a before
                       _ -> before
                     seen = L.foldlStrict takeInput rev pairs
-                    putOutput before (d, _) = Write (pos + 1) 0 d before
+                    putOutput before (d, x) = case x of
+                      Reg a -> Link d a (Link a d (Write (pos + 1) 0 d before))
+                      _ -> Write (pos + 1) 0 d before
                  in case pairs of
+                      [pair@(d, Reg a)] -> go (enlargeState nextPos low high next d) (Link d a (Link a d (writeR 0 d (takeInput rev pair))))
                       [pair@(d, _)] -> consume d (takeInput rev pair)
                       _ ->
                         let Bounds _ lo hi = L.foldlStrict (\b (d, _) -> enlarge b d) (Bounds nextPos low high) pairs
@@ -274,10 +302,37 @@ touchParams cc table pos g f values =
         )
     )
 
-walk :: forall s. Table s -> Walk -> Ops -> ST s (Maybe Walk)
-walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
+recordPeer :: forall s. Int -> Int -> STArray s Int -> X64Reg -> X64Reg -> ST s ()
+recordPeer low high peerCells d s =
+  if floating d /= floating s
+    then stReturn ()
+    else case (virtualId d, virtualId s) of
+      (Just dv, Just sv) ->
+        if dv == sv || dv < low || dv >= high || sv < low || sv >= high
+          then stReturn ()
+          else
+            let slot = dv - low
+                code = sv - low + 1
+             in stBind
+                  (readSTArray peerCells slot)
+                  ( \old ->
+                      if old == 0
+                        then writeSTArray peerCells slot code
+                        else
+                          if old <= 1073741823 && old /= code
+                            then
+                              let next = orInt old (shiftLInt code 30)
+                               in seq next (writeSTArray peerCells slot next)
+                            else stReturn ()
+                  )
+      _ -> stReturn ()
+
+walk :: forall s. Table s -> STArray s Int -> Walk -> Ops -> ST s (Maybe Walk)
+walk table@(Table low high _) peerCells (Walk start inputs crossed prior) ops =
   let go live dc@(DenseCross cc cd cr) events rev = case rev of
         Done -> stReturn (Just (Walk start live dc events))
+        Link d s more ->
+          stBind (recordPeer low high peerCells d s) (\_ -> go live dc events more)
         Crossing clob more ->
           let c1 = if andInt clob clobberCall /= 0 then merge low cc live else cc
               d1 = if andInt clob clobberDiv /= 0 then merge low cd live else cd
@@ -317,11 +372,15 @@ walk table@(Table low _ _) (Walk start inputs crossed prior) ops =
               )
    in go inputs crossed prior ops
 
-collect :: forall s. IntMap [Int] -> Table s -> Crossings -> [Event] -> ST s (Maybe Dense)
-collect preds table crossings events =
+collect :: forall s. IntMap [Int] -> Table s -> STArray s Int -> Crossings -> [Event] -> ST s (Maybe DenseWithPeers)
+collect preds table@(Table low high _) peerCells crossings events =
   stBind
     (collectDense table [] events)
-    (\(regs, ord) -> stReturn (Just (Dense (Ranges regs crossings) ord preds)))
+    ( \(regs, ord) ->
+        stBind
+          (freezeSTArray peerCells)
+          (\readPeer -> stReturn (Just (DenseWithPeers (Ranges regs crossings) ord preds (DensePeers low high readPeer))))
+    )
 
 data Traversal = Traversal CallingConv MachineFunction !Int [Block]
 
@@ -333,6 +392,7 @@ pass left live crossings@(Crossings cc cd cr) ops =
     then Delta left live crossings
     else case ops of
       Done -> Delta left live crossings
+      Link _ _ more -> pass left live crossings more
       Read _ _ _ more -> pass (left - 1) live crossings more
       Write _ _ reg more ->
         let nextLive = kill live reg
@@ -384,8 +444,10 @@ switchClean liveIn (Block _ _ _ switchDefs succs) =
   IS.null switchDefs
     || L.all (\t -> IS.null (IS.intersection switchDefs (IM.findWithDefault IS.empty t liveIn))) succs
 
-finishLoops :: forall s. Table s -> Traversal -> IntMap IntSet -> IntSet -> [Backedge] -> Crossings -> [Event] -> ST s (Maybe Dense)
-finishLoops table (Traversal _ (MachineFunction _ _ _ _ body) budget rev) known inputs omitted crossings events = case body of
+data DenseWalkCtx s = DenseWalkCtx !(Table s) (STArray s Int) !Traversal
+
+finishLoops :: forall s. DenseWalkCtx s -> IntMap IntSet -> IntSet -> [Backedge] -> Crossings -> [Event] -> ST s (Maybe DenseWithPeers)
+finishLoops (DenseWalkCtx table peerCells (Traversal _ (MachineFunction _ _ _ _ body) budget rev)) known inputs omitted crossings events = case body of
   [] -> stReturn Nothing
   MachineBlock first _ _ : _ ->
     let preds = cyclicPreds body
@@ -409,10 +471,10 @@ finishLoops table (Traversal _ (MachineFunction _ _ _ _ body) budget rev) known 
                 else
                   stBind
                     (stretchEdges table live (IM.toList ends))
-                    (\_ -> collect preds table crossed events)
+                    (\_ -> collect preds table peerCells crossed events)
 
-blocks :: forall s. Table s -> Traversal -> IntMap Live -> IntSet -> [Backedge] -> Walk -> [Block] -> ST s (Maybe Dense)
-blocks table@(Table low high _) fn known reached omitted current pending =
+blocks :: forall s. DenseWalkCtx s -> IntMap Live -> IntSet -> [Backedge] -> Walk -> [Block] -> ST s (Maybe DenseWithPeers)
+blocks ctx@(DenseWalkCtx table@(Table low high _) peerCells fn) known reached omitted current pending =
   seq
     known
     ( seq
@@ -434,8 +496,8 @@ blocks table@(Table low high _) fn known reached omitted current pending =
                             ( \valid ->
                                 if valid
                                   then case omitted of
-                                    [] -> collect IM.empty table (toCrossings low crossed) allEvents
-                                    _ -> finishLoops table fn (IM.map (members low) known) inputs omitted (toCrossings low crossed) allEvents
+                                    [] -> collect IM.empty table peerCells (toCrossings low crossed) allEvents
+                                    _ -> finishLoops ctx (IM.map (members low) known) inputs omitted (toCrossings low crossed) allEvents
                                   else stReturn Nothing
                             )
               Block label start body switchDefs successors : more ->
@@ -444,12 +506,12 @@ blocks table@(Table low high _) fn known reached omitted current pending =
                         then stReturn Nothing
                         else
                           stBind
-                            (walk table (Walk start live crossed events) body)
+                            (walk table peerCells (Walk start live crossed events) body)
                             ( \result -> case result of
                                 Nothing -> stReturn Nothing
                                 Just next@(Walk _ before _ _) ->
                                   let nextKnown = IM.insert label before known
-                                   in seq nextKnown (blocks table fn nextKnown labels delayed next more)
+                                   in seq nextKnown (blocks ctx nextKnown labels delayed next more)
                             )
                  in if IM.member label known
                       then stReturn Nothing
@@ -465,8 +527,8 @@ blocks table@(Table low high _) fn known reached omitted current pending =
         )
     )
 
-prepare :: CallingConv -> V.ReturnPolicy -> MachineFunction -> Maybe Dense
-prepare cc policy fn@(MachineFunction name isPublic params returns body) =
+prepareWithPeers :: CallingConv -> V.ReturnPolicy -> MachineFunction -> Maybe DenseWithPeers
+prepareWithPeers cc policy fn@(MachineFunction name isPublic params returns body) =
   let start = L.foldlStrict enlarge (Bounds 0 0 (0 - 1)) (L.map binding params)
    in case V.validReturnArity cc policy name isPublic returns of
         Left _ -> Nothing
@@ -479,17 +541,26 @@ prepare cc policy fn@(MachineFunction name isPublic params returns body) =
                 if end > 786432 || low < 0 - 2 * end - 8 || high > end + L.length params + 8
                   then Nothing
                   else
-                    runST
-                      ( stBind
-                          (newSTArray (shiftLInt (high - low + 1) 1) 0)
-                          ( \cells ->
-                              blocks
-                                (Table low (high + 1) cells)
-                                (Traversal cc fn (4 * end + 16) rev)
-                                IM.empty
-                                IS.empty
-                                []
-                                (Walk end (emptyLive low (high + 1)) (emptyDenseCross low (high + 1)) [])
-                                rev
+                    let span = high - low + 1
+                     in runST
+                          ( stBind
+                              (newSTArray (shiftLInt span 1) 0)
+                              ( \cells ->
+                                  stBind
+                                    (newSTArray span 0)
+                                    ( \peerCells ->
+                                        blocks
+                                          (DenseWalkCtx (Table low (high + 1) cells) peerCells (Traversal cc fn (4 * end + 16) rev))
+                                          IM.empty
+                                          IS.empty
+                                          []
+                                          (Walk end (emptyLive low (high + 1)) (emptyDenseCross low (high + 1)) [])
+                                          rev
+                                    )
+                              )
                           )
-                      )
+
+prepare :: CallingConv -> V.ReturnPolicy -> MachineFunction -> Maybe Dense
+prepare cc policy fn = case prepareWithPeers cc policy fn of
+  Nothing -> Nothing
+  Just (DenseWithPeers live sorted preds _) -> Just (Dense live sorted preds)

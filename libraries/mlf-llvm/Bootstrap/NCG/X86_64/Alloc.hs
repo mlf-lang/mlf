@@ -22,6 +22,7 @@ module Bootstrap.NCG.X86_64.Alloc
     retGPReg,
     retFPReg,
     preferPhys,
+    preferSoftPhys,
     preferArgs,
     preferParamBindings,
     preferReturns,
@@ -53,11 +54,17 @@ module Bootstrap.NCG.X86_64.Alloc
     simd,
     divMask,
     rcxMask,
+    Peers (..),
+    collectSparsePeers,
     assignHome,
+    assignHomeHinted,
     orderIntervals,
     allocateRanges,
     allocateOrdered,
+    allocateOrderedWithPeers,
     tryVolatile,
+    tryVolatileWithPeers,
+    tryVolatileUnbiased,
     allocate,
   )
 where
@@ -144,6 +151,18 @@ preferPhys phys reg intervals =
           v
           intervals
 
+preferSoftPhys :: Int -> X64Reg -> IntMap Interval -> IntMap Interval
+preferSoftPhys phys reg intervals =
+  if phys < 0 || phys >= 16
+    then intervals
+    else case virtualId reg of
+      Nothing -> intervals
+      Just v ->
+        IM.adjust
+          (\(Interval start end fp count hints) -> Interval start end fp count (orInt hints (bit (16 + phys))))
+          v
+          intervals
+
 preferArgs :: CallingConv -> Int -> Int -> [(LowType, Operand)] -> IntMap Interval -> IntMap Interval
 preferArgs cc g f args intervals =
   seq
@@ -160,7 +179,7 @@ preferArgs cc g f args intervals =
                         ABISysV64 -> if fp then argFPReg cc f else argGPReg cc g
                         ABIWin64 -> if fp then argFPReg cc g else argGPReg cc g
                       next = case x of
-                        Reg r -> preferPhys phys r intervals
+                        Reg r -> preferSoftPhys phys r intervals
                         _ -> intervals
                    in seq
                         next
@@ -216,7 +235,7 @@ preferReturns g f args intervals =
                   let fp = isDouble ty
                       phys = if fp then retFPReg f else retGPReg g
                       next = case x of
-                        Reg r -> preferPhys phys r intervals
+                        Reg r -> preferSoftPhys phys r intervals
                         _ -> intervals
                    in seq next (if fp then preferReturns g (f + 1) more next else preferReturns (g + 1) f more next)
             )
@@ -501,8 +520,76 @@ divMask = bit 0 + bit 2
 rcxMask :: Int
 rcxMask = bit 1
 
-assignHome :: CallingConv -> Crossings -> Assignment -> Entry -> Assignment
-assignHome cc (Crossings acrossCall acrossDiv acrossRcx) state pair = case pair of
+-- Dynamic copy / 2-address peer affinities for register coalescing.
+-- DensePeers low high getPacked:
+--   getPacked (v - low) packs up to two peer indices p1[0..29] | p2[30..59],
+--   where 0 = absent and k > 0 denotes virtual register (low + k - 1).
+data Peers
+  = NoPeers
+  | DensePeers !Int !Int !(Int -> Int)
+  | SparsePeers !(IntMap [Int])
+
+addSparsePeer :: X64Reg -> X64Reg -> IntMap [Int] -> IntMap [Int]
+addSparsePeer d s acc =
+  if floating d /= floating s
+    then acc
+    else case (virtualId d, virtualId s) of
+      (Just dv, Just sv) ->
+        if dv == sv
+          then acc
+          else case IM.lookup dv acc of
+            Nothing -> IM.insert dv [sv] acc
+            Just [p1] -> if p1 == sv then acc else IM.insert dv [p1, sv] acc
+            Just _ -> acc
+      _ -> acc
+
+collectSparseInstPeers :: IntMap [Int] -> MachineInst -> IntMap [Int]
+collectSparseInstPeers acc inst = case inst of
+  Native op -> case op of
+    XMov d a -> addSparsePeer d a acc
+    XMovSD d a -> addSparsePeer d a acc
+    _ -> acc
+  Alu op d a b -> case op of
+    MSub -> addSparsePeer d a acc
+    _ -> addSparsePeer d b (addSparsePeer d a acc)
+  AluImm op d a _ -> case op of
+    MMul -> acc
+    MAdd -> if word32 d then addSparsePeer d a acc else acc
+    _ -> addSparsePeer d a acc
+  ShiftImm _ d a _ -> addSparsePeer d a acc
+  Overflow op d _ a b -> case op of
+    MOSub -> addSparsePeer d a acc
+    _ -> addSparsePeer d b (addSparsePeer d a acc)
+  OverflowImm op d _ a _ -> case op of
+    MOMul -> acc
+    _ -> addSparsePeer d a acc
+  FAlu op d a b -> case op of
+    MFAdd -> addSparsePeer d b (addSparsePeer d a acc)
+    MFMul -> addSparsePeer d b (addSparsePeer d a acc)
+    _ -> addSparsePeer d a acc
+  Unary MByteSwap d a -> addSparsePeer d a acc
+  SelectVal d _ a b -> addSparsePeer d b (addSparsePeer d a acc)
+  SelectCmp _ d _ _ a b -> addSparsePeer d b (addSparsePeer d a acc)
+  SelectCmpImm _ d _ _ a b -> addSparsePeer d b (addSparsePeer d a acc)
+  SelectTestImm _ d _ _ a b -> addSparsePeer d b (addSparsePeer d a acc)
+  Parallel pairs ->
+    L.foldlStrict
+      ( \m (d, x) -> case x of
+          Reg a -> addSparsePeer a d (addSparsePeer d a m)
+          _ -> m
+      )
+      acc
+      pairs
+  _ -> acc
+
+collectSparsePeers :: MachineFunction -> Peers
+collectSparsePeers (MachineFunction _ _ _ _ blocks) =
+  let step m (MachineBlock _ body _) = L.foldlStrict collectSparseInstPeers m body
+      res = L.foldlStrict step IM.empty blocks
+   in if IM.null res then NoPeers else SparsePeers res
+
+assignHomeHinted :: CallingConv -> Crossings -> Int -> Assignment -> Entry -> Assignment
+assignHomeHinted cc (Crossings acrossCall acrossDiv acrossRcx) copyHint state pair = case pair of
   Entry v (Interval _ _ floatingPoint _ _) ->
     let pres = preserved cc
         -- RAX, RDX and RCX are volatile on both ABIs. Only a GP value
@@ -517,7 +604,10 @@ assignHome cc (Crossings acrossCall acrossDiv acrossRcx) state pair = case pair 
                   let gp = general cc
                       noDiv = if IS.member v acrossDiv then without gp divMask else gp
                    in if IS.member v acrossRcx then without noDiv rcxMask else noDiv
-     in assignInterval pres allowed state pair
+     in assignIntervalHinted pres allowed copyHint state pair
+
+assignHome :: CallingConv -> Crossings -> Assignment -> Entry -> Assignment
+assignHome cc crossings state pair = assignHomeHinted cc crossings 0 state pair
 
 orderIntervals :: Ranges -> Ordered
 orderIntervals (Ranges intervals _) = orderIntervalsFrom intervals
@@ -533,6 +623,158 @@ allocateOrdered cc (Ordered low high sorted) crossings =
   case L.foldlStrict (assignHome cc crossings) (initialAssignment cc) sorted of
     Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
 
+data DenseAllocCtx s = DenseAllocCtx !CallingConv !Crossings !Int !Int !(Int -> Int) (STArray s Int)
+
+readDenseCopyHint :: forall s. STArray s Int -> Int -> Int -> ST s Int
+readDenseCopyHint assigned bankOffset packed =
+  let p1 = andInt packed 1073741823
+      p2 = unsignedShiftRInt packed 30
+      maskFor c = if c >= bankOffset && c < bankOffset + 16 then bit (c - bankOffset) else 0
+   in stBind
+        (if p1 > 0 then readSTArray assigned (p1 - 1) else stReturn 0)
+        ( \c1 ->
+            let m1 = maskFor c1
+             in if p2 <= 0
+                  then stReturn m1
+                  else
+                    stBind
+                      (readSTArray assigned (p2 - 1))
+                      ( \c2 ->
+                          let m = orInt m1 (maskFor c2)
+                           in seq m (stReturn m)
+                      )
+        )
+
+recordDenseHome :: forall s. Int -> Int -> STArray s Int -> Int -> [(Int, Home)] -> ST s ()
+recordDenseHome low high assigned v changes = case changes of
+  (v1, GP r) : (v2, Spill _) : _ ->
+    if v1 == v
+      then
+        stBind
+          (writeSTArray assigned (v - low) (r + 1))
+          (\_ -> if v2 >= low && v2 < high then writeSTArray assigned (v2 - low) 0 else stReturn ())
+      else stReturn ()
+  (v1, FP r) : (v2, Spill _) : _ ->
+    if v1 == v
+      then
+        stBind
+          (writeSTArray assigned (v - low) (r + 17))
+          (\_ -> if v2 >= low && v2 < high then writeSTArray assigned (v2 - low) 0 else stReturn ())
+      else stReturn ()
+  (v1, GP r) : _ ->
+    if v1 == v then writeSTArray assigned (v - low) (r + 1) else stReturn ()
+  (v1, FP r) : _ ->
+    if v1 == v then writeSTArray assigned (v - low) (r + 17) else stReturn ()
+  _ -> stReturn ()
+
+denseAllocLoop :: forall s. DenseAllocCtx s -> Assignment -> [Entry] -> ST s Assignment
+denseAllocLoop ctx@(DenseAllocCtx cc crossings low high getPeer assigned) state entries =
+  seq
+    state
+    ( case entries of
+        [] -> stReturn state
+        entry@(Entry v (Interval _ _ fp _ _)) : more ->
+          let packed = if v >= low && v < high then getPeer (v - low) else 0
+              bankOffset = if fp then 17 else 1
+              step copyHint =
+                let next@(Assignment changes _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
+                 in seq
+                      next
+                      ( if v >= low && v < high
+                          then stBind (recordDenseHome low high assigned v changes) (\_ -> denseAllocLoop ctx next more)
+                          else denseAllocLoop ctx next more
+                      )
+           in if packed == 0
+                then step 0
+                else stBind (readDenseCopyHint assigned bankOffset packed) step
+    )
+
+denseVolatileLoop :: forall s. DenseAllocCtx s -> Assignment -> [Entry] -> ST s (Maybe Assignment)
+denseVolatileLoop ctx@(DenseAllocCtx cc crossings low high getPeer assigned) state entries =
+  seq
+    state
+    ( case state of
+        Assignment _ NoSpills 0 _ _ -> case entries of
+          [] -> stReturn (Just state)
+          entry@(Entry v (Interval _ _ fp _ _)) : more ->
+            let packed = if v >= low && v < high then getPeer (v - low) else 0
+                bankOffset = if fp then 17 else 1
+                step copyHint =
+                  let next@(Assignment changes _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
+                   in seq
+                        next
+                        ( if v >= low && v < high
+                            then stBind (recordDenseHome low high assigned v changes) (\_ -> denseVolatileLoop ctx next more)
+                            else denseVolatileLoop ctx next more
+                        )
+             in if packed == 0
+                  then step 0
+                  else stBind (readDenseCopyHint assigned bankOffset packed) step
+        _ -> stReturn Nothing
+    )
+
+sparseCopyHint :: Int -> IntMap Int -> [Int] -> Int
+sparseCopyHint bankOffset assigned = go 0
+  where
+    go acc ps =
+      seq
+        acc
+        ( case ps of
+            [] -> acc
+            p : more -> case IM.lookup p assigned of
+              Just c ->
+                if c >= bankOffset && c < bankOffset + 16
+                  then go (orInt acc (bit (c - bankOffset))) more
+                  else go acc more
+              Nothing -> go acc more
+        )
+
+recordSparseHome :: Int -> [(Int, Home)] -> IntMap Int -> IntMap Int
+recordSparseHome v changes assigned = case changes of
+  (v1, GP r) : (v2, Spill _) : _ ->
+    if v1 == v then IM.delete v2 (IM.insert v (r + 1) assigned) else assigned
+  (v1, FP r) : (v2, Spill _) : _ ->
+    if v1 == v then IM.delete v2 (IM.insert v (r + 17) assigned) else assigned
+  (v1, GP r) : _ -> if v1 == v then IM.insert v (r + 1) assigned else assigned
+  (v1, FP r) : _ -> if v1 == v then IM.insert v (r + 17) assigned else assigned
+  _ -> assigned
+
+allocateOrderedWithPeers :: CallingConv -> Ordered -> Crossings -> Peers -> Allocation
+allocateOrderedWithPeers cc ordered@(Ordered low high sorted) crossings peers = case peers of
+  NoPeers -> allocateOrdered cc ordered crossings
+  DensePeers pLow pHigh getPeer ->
+    if low < high && pLow == low && pHigh == high
+      then
+        runST
+          ( stBind
+              (newSTArray (high - low) 0)
+              ( \assigned ->
+                  stBind
+                    (denseAllocLoop (DenseAllocCtx cc crossings low high getPeer assigned) (initialAssignment cc) sorted)
+                    (\(Assignment changes spills saved _ _) -> stReturn (Allocation (homeTable low high changes) (spillCount spills) saved))
+              )
+          )
+      else allocateOrdered cc ordered crossings
+  SparsePeers peerMap ->
+    let go state assigned entries =
+          seq
+            state
+            ( seq
+                assigned
+                ( case entries of
+                    [] -> case state of
+                      Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
+                    entry@(Entry v (Interval _ _ fp _ _)) : more ->
+                      let copyHint = case IM.lookup v peerMap of
+                            Nothing -> 0
+                            Just ps -> sparseCopyHint (if fp then 17 else 1) assigned ps
+                          next@(Assignment changes _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
+                          assigned1 = recordSparseHome v changes assigned
+                       in seq next (seq assigned1 (go next assigned1 more))
+                )
+            )
+     in go (initialAssignment cc) IM.empty sorted
+
 -- A deferred call can save volatile GP registers at the call site, but
 -- cannot have spills or entry saves. Both accumulate monotonically, even
 -- after eviction, so stop before building a home table for a failed plan.
@@ -543,6 +785,59 @@ tryVolatile cc (Ordered low high sorted) (Crossings _ acrossDiv acrossRcx) =
         Assignment changes NoSpills 0 _ _ -> case entries of
           [] -> Just (Allocation (homeTable low high changes) 0 0)
           item : more -> go (assignHome cc relaxed state item) more
+        _ -> Nothing
+   in go (initialAssignment cc) sorted
+
+tryVolatileWithPeers :: CallingConv -> Ordered -> Crossings -> Peers -> Maybe Allocation
+tryVolatileWithPeers cc ordered@(Ordered low high sorted) crossings@(Crossings _ acrossDiv acrossRcx) peers =
+  let relaxed = Crossings IS.empty acrossDiv acrossRcx
+   in case peers of
+        NoPeers -> tryVolatile cc ordered crossings
+        DensePeers pLow pHigh getPeer ->
+          if low < high && pLow == low && pHigh == high
+            then
+              runST
+                ( stBind
+                    (newSTArray (high - low) 0)
+                    ( \assigned ->
+                        stBind
+                          (denseVolatileLoop (DenseAllocCtx cc relaxed low high getPeer assigned) (initialAssignment cc) sorted)
+                          ( \res -> case res of
+                              Nothing -> stReturn Nothing
+                              Just (Assignment changes _ _ _ _) -> stReturn (Just (Allocation (homeTable low high changes) 0 0))
+                          )
+                    )
+                )
+            else tryVolatile cc ordered crossings
+        SparsePeers peerMap ->
+          let go state assigned entries =
+                seq
+                  state
+                  ( seq
+                      assigned
+                      ( case state of
+                          Assignment changes NoSpills 0 _ _ -> case entries of
+                            [] -> Just (Allocation (homeTable low high changes) 0 0)
+                            entry@(Entry v (Interval _ _ fp _ _)) : more ->
+                              let copyHint = case IM.lookup v peerMap of
+                                    Nothing -> 0
+                                    Just ps -> sparseCopyHint (if fp then 17 else 1) assigned ps
+                                  next@(Assignment ch _ _ _ _) = assignHomeHinted cc relaxed copyHint state entry
+                                  assigned1 = recordSparseHome v ch assigned
+                               in seq next (seq assigned1 (go next assigned1 more))
+                          _ -> Nothing
+                      )
+                  )
+           in go (initialAssignment cc) IM.empty sorted
+
+tryVolatileUnbiased :: CallingConv -> Ordered -> Crossings -> Maybe Allocation
+tryVolatileUnbiased cc (Ordered low high sorted) (Crossings _ acrossDiv acrossRcx) =
+  let relaxed = Crossings IS.empty acrossDiv acrossRcx
+      go state entries = case state of
+        Assignment changes NoSpills 0 _ _ -> case entries of
+          [] -> Just (Allocation (homeTable low high changes) 0 0)
+          Entry v (Interval s e fp c _) : more ->
+            go (assignHome cc relaxed state (Entry v (Interval s e fp c 0))) more
         _ -> Nothing
    in go (initialAssignment cc) sorted
 

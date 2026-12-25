@@ -32,6 +32,7 @@ module Bootstrap.NCG.LinearScan
     Entry (..),
     Assignment (..),
     assignInterval,
+    assignIntervalHinted,
     byStart,
     Ordered (..),
     orderIntervalsFrom,
@@ -273,6 +274,55 @@ assignInterval pres allowed (Assignment homes spills saved gp fp) pair = case pa
                 preferred = andInt pool hints
              in if available /= 0
                   then place homes spills free active (countTrailingZerosInt (if preferred == 0 then pool else preferred))
+                  else case L.foldlStrict (evict allowed) (Active start end v 0 count) active of
+                    Active targetStart targetEnd target reg _ ->
+                      case acquireSpill start targetStart targetEnd spills of
+                        (slot, spills1) ->
+                          let home = Spill slot
+                              allocated = seq home ((target, home) : homes)
+                           in if target == v
+                                then update allocated spills1 saved bank
+                                else place allocated spills1 free (removeActive target active) reg
+
+-- Two-tier ABI hint + dynamic copy/2-address peer allocation for X86_64:
+--   hints bits 0..15  : primary ABI hints (entry params, call results, DivRem/ShiftVar)
+--   hints bits 16..31 : secondary ABI hints (call/tail args, return values)
+--   copyHint          : dynamic bitmask of already-assigned copy/2-addr peer registers
+-- Strictly selects within `pool` (the exact same free register pool as
+-- assignInterval), never introducing extra spills or callee saves beyond it.
+assignIntervalHinted :: Int -> Int -> Int -> Assignment -> Entry -> Assignment
+assignIntervalHinted pres allowed copyHint (Assignment homes spills saved gp fp) pair = case pair of
+  Entry v (Interval start end floatingPoint count hints) ->
+    let bank = expire start (if floatingPoint then fp else gp)
+        update allocated sp mask next =
+          if floatingPoint then Assignment allocated sp mask gp next else Assignment allocated sp mask next fp
+        place allocated sp free active r =
+          let home = if floatingPoint then FP r else GP r
+              isSaved = L.not floatingPoint && andInt (bit r) pres /= 0
+              mask = if isSaved then orInt saved (bit r) else saved
+              next = Bank (without free (bit r)) (activate (Active start end v r count) active)
+           in update ((v, home) : allocated) sp mask next
+     in case bank of
+          Bank free active ->
+            let available = andInt allowed free
+                volatileAvail = without available pres
+                pool = if L.not floatingPoint && volatileAvail /= 0 then volatileAvail else available
+                primary = andInt pool (andInt hints 65535)
+                secondary = andInt pool (unsignedShiftRInt hints 16)
+                copy = andInt pool copyHint
+                both = andInt copy secondary
+                chosen =
+                  if primary /= 0
+                    then primary
+                    else
+                      if both /= 0
+                        then both
+                        else
+                          if copy /= 0
+                            then copy
+                            else if secondary /= 0 then secondary else pool
+             in if available /= 0
+                  then place homes spills free active (countTrailingZerosInt chosen)
                   else case L.foldlStrict (evict allowed) (Active start end v 0 count) active of
                     Active targetStart targetEnd target reg _ ->
                       case acquireSpill start targetStart targetEnd spills of

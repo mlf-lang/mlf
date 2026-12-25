@@ -1362,13 +1362,30 @@ prB3d2Checks =
                   LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
                   LowBlock 2 [] [] (LRet [LReg 2])
                 ]
+            mkBrOvfLive =
+              LowFunction
+                "bmul_live_ovf"
+                True
+                [(0, LI64), (1, LI64)]
+                [LI64]
+                [ LowBlock
+                    0
+                    []
+                    [ LOverflow 2 3 LMul (LReg 0) (LReg 1),
+                      LBin 4 LI64 LOr (LReg 2) (LImm 1)
+                    ]
+                    (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+                  LowBlock 1 [] [] (LRet [LReg 4]),
+                  LowBlock 2 [] [] (LRet [LReg 4])
+                ]
             ovfOk = case ( X86Lower.lowerFunction cc noPriv (mkBrOvf "badd" LAdd (LReg 1)),
                            X86Lower.lowerFunction cc noPriv (mkBrOvf "bsub" LSub (LReg 1)),
                            X86Lower.lowerFunction cc noPriv (mkBrOvf "bmul" LMul (LReg 1)),
                            X86Lower.lowerFunction cc noPriv prB3d2BranchOverflowSubMin,
-                           X86Lower.lowerFunction cc noPriv prB3d2BranchOverflowMulUnfused
+                           X86Lower.lowerFunction cc noPriv prB3d2BranchOverflowMulUnfused,
+                           X86Lower.lowerFunction cc noPriv mkBrOvfLive
                          ) of
-              (Right iA, Right iS, Right iM, Right iMin, Right iU) ->
+              (Right iA, Right iS, Right iM, Right iMin, Right iU, Right iLive) ->
                 hasJccO iA
                   && L.not (hasSetO iA)
                   && hasJccO iS
@@ -1380,7 +1397,10 @@ prB3d2Checks =
                   && L.not (hasLea iMin)
                   && hasJccO iMin
                   && L.not (hasSetO iMin)
-                  && hasSetO iU
+                  && hasJccO iU
+                  && L.not (hasSetO iU)
+                  && hasSetO iLive
+                  && L.not (hasJccO iLive)
               _ -> False
             diamondOk = case ( X86Select.selectFunction (guardOne "guardOriginal" 1),
                                X86Lower.lowerFunction cc noPriv (guardOne "guardOriginal" 1),
@@ -3442,7 +3462,35 @@ codegen6A2Checks =
                 Left _ -> False
                 Right pos -> L.not (L.any isSetCC (X86Fixup.stream pos))
            in sunkOk && lowerOk X64.ABISysV64 && lowerOk X64.ABIWin64
-   in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk
+      arm64SelfCopyDropOk =
+        let fn =
+              LowFunction
+                "arm64SelfCopyLoop"
+                True
+                [(0, LI64), (1, LI64)]
+                [LI64]
+                [ LowBlock 0 [] [LCmp 2 LI64 LEq (LReg 1) (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+                  LowBlock 1 [] [] (LRet [LReg 0]),
+                  LowBlock 2 [] [LBin 3 LI64 LSub (LReg 1) (LImm 1)] (LTail (LSymbol "arm64SelfCopyLoop") [(LI64, LReg 0), (LI64, LReg 3)])
+                ]
+            singleMove (M.MachineBlock _ body _) =
+              L.all
+                ( \i -> case i of
+                    M.Parallel pairs -> L.length pairs == 1
+                    _ -> True
+                )
+                body
+            hasExpectedMove (M.MachineBlock _ body _) =
+              L.any
+                ( \i -> case i of
+                    M.Parallel [(VInt 1, M.Reg (VInt 3))] -> True
+                    _ -> False
+                )
+                body
+         in case Select.selectFunction fn of
+              Right (M.MachineFunction _ _ _ blks) -> L.all singleMove blks && L.any hasExpectedMove blks
+              Left _ -> False
+   in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk && arm64SelfCopyDropOk
 
 main :: IO ()
 main = do

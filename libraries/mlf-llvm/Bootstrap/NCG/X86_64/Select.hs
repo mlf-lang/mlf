@@ -11,6 +11,7 @@
 module Bootstrap.NCG.X86_64.Select where
 
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import Bootstrap.NCG.X86_64.Machine
 import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
@@ -416,12 +417,26 @@ data Exit = Exit [MachineInst] [Int] [MachineBlock] Int
 copy :: (Int, LowType) -> LowValue -> (X64Reg, Operand)
 copy (dst, ty) x = (virtual ty dst, operand ty x)
 
+isSelfCopy :: (X64Reg, Operand) -> Bool
+isSelfCopy (dst, src) = case src of
+  Reg s -> case (virtualId dst, virtualId s) of
+    (Just a, Just b) -> a == b && floating dst == floating s && word32 dst == word32 s
+    _ -> False
+  _ -> False
+
+dropSelfCopies :: [(X64Reg, Operand)] -> [(X64Reg, Operand)]
+dropSelfCopies = go []
+  where
+    go acc xs = case xs of
+      [] -> L.reverse acc
+      p : more -> if isSelfCopy p then go acc more else go (p : acc) more
+
 copies :: IntMap LowBlock -> LowEdge -> Either String [(X64Reg, Operand)]
 copies params (LowEdge target values) = case IM.lookup target params of
   Nothing -> Left ("unknown block " ++ showInt target)
   Just (LowBlock _ bindings _ _) ->
     if L.length bindings == L.length values
-      then Right (L.zipWith copy bindings values)
+      then Right (dropSelfCopies (L.zipWith copy bindings values))
       else Left ("incorrect edge arity at block " ++ showInt target)
 
 edge :: IntMap LowBlock -> Int -> LowEdge -> Either String EdgePlan
@@ -515,7 +530,11 @@ selectTerm (Context aliases params name entry formals returns loop) tmp term =
            in case fn of
                 LSymbol target ->
                   if loop && eqString name target && L.length formals == L.length args
-                    then end [Parallel (L.zipWith copy formals (L.map (\(_, x) -> val x) args)), Native (XJmp entry)] [entry]
+                    then
+                      let moves = dropSelfCopies (L.zipWith copy formals (L.map (\(_, x) -> val x) args))
+                       in if L.null moves
+                            then end [Native (XJmp entry)] [entry]
+                            else end [Parallel moves, Native (XJmp entry)] [entry]
                     else regular
                 _ -> regular
         LTrap -> end [Native XUd2] []
@@ -710,6 +729,228 @@ resolve aliases x = case x of
       Nothing -> x
   _ -> x
 
+-- Pre-Alloc multi-element Parallel producer redirection:
+-- When pure single-def instructions immediately precede a Parallel within a
+-- basic block and produce single-use temporaries consumed only by that
+-- Parallel, write directly into each Parallel destination (without crossing
+-- any call/bump/clobber barrier or read/write hazard on the destination).
+data CandScan = CandScan !IntSet !IntSet
+
+data UseTrack = UseTrack !IntSet !IntSet
+
+data PullCtx = PullCtx !IntSet !IntSet
+
+data PullState = PullState ![(X64Reg, Operand)] !IntSet ![MachineInst]
+
+maxParallelPull :: Int
+maxParallelPull = 64
+
+withinPullLimit :: Int -> [(X64Reg, Operand)] -> Bool
+withinPullLimit n xs =
+  seq
+    n
+    ( case xs of
+        [] -> True
+        _ : more -> if n <= 0 then False else withinPullLimit (n - 1) more
+    )
+
+insertRegId :: IntSet -> X64Reg -> IntSet
+insertRegId set r = case virtualId r of
+  Just v -> let s1 = IS.insert v set in seq s1 s1
+  Nothing -> set
+
+addInstRegs :: IntSet -> MachineInst -> IntSet
+addInstRegs set inst = case operands inst of
+  (reads, writes) ->
+    let s1 = L.foldlStrict insertRegId set reads
+     in L.foldlStrict insertRegId s1 writes
+
+isPullBarrier :: MachineInst -> Bool
+isPullBarrier inst = case inst of
+  Call _ _ _ -> True
+  Bump _ _ _ _ _ -> True
+  DivRem _ _ _ _ -> True
+  ShiftVar _ _ _ _ -> True
+  Overflow _ _ _ _ _ -> True
+  OverflowImm _ _ _ _ _ -> True
+  FrameIndex _ _ _ -> True
+  Parallel _ -> True
+  BranchNZ _ _ _ -> True
+  BranchOverflow _ _ _ _ _ _ -> True
+  BranchOverflowImm _ _ _ _ _ _ -> True
+  BranchCmp _ _ _ _ _ -> True
+  BranchCmpImm _ _ _ _ _ -> True
+  BranchTestImm _ _ _ _ _ -> True
+  JumpIfEq _ _ _ -> True
+  JumpIfEqImm _ _ _ -> True
+  Tail _ _ -> True
+  Return _ -> True
+  Native op -> case op of
+    XMov _ _ -> False
+    XMovSD _ _ -> False
+    XNop -> False
+    _ -> True
+  _ -> False
+
+redirectableDef :: MachineInst -> Maybe (X64Reg, X64Reg -> MachineInst)
+redirectableDef inst = case inst of
+  Native op -> case op of
+    XMov d a -> Just (d, \dst -> Native (XMov dst a))
+    XMovSD d a -> Just (d, \dst -> Native (XMovSD dst a))
+    _ -> Nothing
+  Constant d n -> Just (d, \dst -> Constant dst n)
+  Address d s -> Just (d, \dst -> Address dst s)
+  Alu op d a b -> Just (d, \dst -> Alu op dst a b)
+  AluImm op d a imm -> Just (d, \dst -> AluImm op dst a imm)
+  ShiftImm op d a n -> Just (d, \dst -> ShiftImm op dst a n)
+  FAlu op d a b -> Just (d, \dst -> FAlu op dst a b)
+  Unary op d a -> Just (d, \dst -> Unary op dst a)
+  ICmp cond d a b -> Just (d, \dst -> ICmp cond dst a b)
+  ICmpImm cond d a imm -> Just (d, \dst -> ICmpImm cond dst a imm)
+  FCmp isEq d a b -> Just (d, \dst -> FCmp isEq dst a b)
+  SelectVal d p a b -> Just (d, \dst -> SelectVal dst p a b)
+  SelectCmp cond d ca cb a b -> Just (d, \dst -> SelectCmp cond dst ca cb a b)
+  SelectCmpImm cond d ca imm a b -> Just (d, \dst -> SelectCmpImm cond dst ca imm a b)
+  SelectTestImm cond d ca imm a b -> Just (d, \dst -> SelectTestImm cond dst ca imm a b)
+  Load w d base disp -> Just (d, \dst -> Load w dst base disp)
+  _ -> Nothing
+
+findMoveFor :: Int -> X64Reg -> [(X64Reg, Operand)] -> Maybe (X64Reg, [(X64Reg, Operand)])
+findMoveFor srcId srcReg moves = go [] moves
+  where
+    go acc rem = case rem of
+      [] -> Nothing
+      pair@(dstReg, srcOp) : more -> case srcOp of
+        Reg s -> case virtualId s of
+          Just sid ->
+            if sid == srcId && floating dstReg == floating srcReg && word32 dstReg == word32 srcReg
+              then Just (dstReg, L.foldlStrict (\xs x -> x : xs) more acc)
+              else go (pair : acc) more
+          Nothing -> go (pair : acc) more
+        _ -> go (pair : acc) more
+
+dstSafeInMoves :: Int -> [(X64Reg, Operand)] -> Bool
+dstSafeInMoves dstId moves = case moves of
+  [] -> True
+  (d, srcOp) : more ->
+    let conflictDst = case virtualId d of
+          Just v -> v == dstId
+          Nothing -> False
+        conflictSrc = case srcOp of
+          Reg s -> case virtualId s of
+            Just v -> v == dstId
+            Nothing -> False
+          _ -> False
+     in if conflictDst || conflictSrc then False else dstSafeInMoves dstId more
+
+pullIntoParallel :: PullCtx -> PullState -> [MachineInst] -> [MachineInst]
+pullIntoParallel ctx@(PullCtx singleUse frameIds) (PullState remMoves blocked skipped) revPrefix =
+  let finish =
+        let withSkipped = L.foldlStrict (\xs x -> x : xs) revPrefix skipped
+         in if L.null remMoves then withSkipped else Parallel remMoves : withSkipped
+   in if L.null remMoves
+        then finish
+        else case revPrefix of
+          [] -> finish
+          inst : earlier ->
+            if isPullBarrier inst
+              then finish
+              else case redirectableDef inst of
+                Just (srcReg, mkNew) -> case virtualId srcReg of
+                  Just srcId ->
+                    if IS.member srcId singleUse
+                      then case findMoveFor srcId srcReg remMoves of
+                        Just (dstReg, restMoves) -> case virtualId dstReg of
+                          Just dstId ->
+                            if L.not (IS.member dstId frameIds)
+                              && L.not (IS.member dstId blocked)
+                              && dstSafeInMoves dstId restMoves
+                              then
+                                let inst' = mkNew dstReg
+                                    blocked' = addInstRegs blocked inst'
+                                    skipped' = case inst' of
+                                      Native (XMov d a) -> if isSelfCopy (d, Reg a) then skipped else inst' : skipped
+                                      Native (XMovSD d a) -> if isSelfCopy (d, Reg a) then skipped else inst' : skipped
+                                      _ -> inst' : skipped
+                                 in seq restMoves (seq blocked' (seq skipped' (pullIntoParallel ctx (PullState restMoves blocked' skipped') earlier)))
+                              else
+                                let blocked' = addInstRegs blocked inst
+                                 in seq blocked' (pullIntoParallel ctx (PullState remMoves blocked' (inst : skipped)) earlier)
+                          Nothing ->
+                            let blocked' = addInstRegs blocked inst
+                             in seq blocked' (pullIntoParallel ctx (PullState remMoves blocked' (inst : skipped)) earlier)
+                        Nothing ->
+                          let blocked' = addInstRegs blocked inst
+                           in seq blocked' (pullIntoParallel ctx (PullState remMoves blocked' (inst : skipped)) earlier)
+                      else
+                        let blocked' = addInstRegs blocked inst
+                         in seq blocked' (pullIntoParallel ctx (PullState remMoves blocked' (inst : skipped)) earlier)
+                  Nothing ->
+                    let blocked' = addInstRegs blocked inst
+                     in seq blocked' (pullIntoParallel ctx (PullState remMoves blocked' (inst : skipped)) earlier)
+                Nothing ->
+                  let blocked' = addInstRegs blocked inst
+                   in seq blocked' (pullIntoParallel ctx (PullState remMoves blocked' (inst : skipped)) earlier)
+
+coalesceParallel :: [MachineBlock] -> [MachineBlock]
+coalesceParallel blocks =
+  let scanMoves cands moves =
+        L.foldlStrict
+          ( \s (_, op) -> case op of
+              Reg r -> insertRegId s r
+              _ -> s
+          )
+          cands
+          moves
+      scanBody hasPrev acc@(CandScan cands frames) insts = case insts of
+        [] -> acc
+        inst : more -> case inst of
+          FrameIndex d _ _ ->
+            let frames' = insertRegId frames d
+             in seq frames' (scanBody True (CandScan cands frames') more)
+          Parallel moves ->
+            if hasPrev && withinPullLimit maxParallelPull moves
+              then
+                let cands' = scanMoves cands moves
+                 in seq cands' (scanBody True (CandScan cands' frames) more)
+              else scanBody True acc more
+          _ -> scanBody True acc more
+      CandScan candSrcs frameIds =
+        L.foldlStrict (\acc (MachineBlock _ body _) -> scanBody False acc body) (CandScan IS.empty IS.empty) blocks
+   in if IS.null candSrcs
+        then blocks
+        else
+          let trackReg acc@(UseTrack once many) r = case virtualId r of
+                Just v ->
+                  if IS.member v candSrcs
+                    then
+                      if IS.member v once
+                        then let m1 = IS.insert v many in seq m1 (UseTrack once m1)
+                        else let o1 = IS.insert v once in seq o1 (UseTrack o1 many)
+                    else acc
+                Nothing -> acc
+              trackInst acc inst = L.foldlStrict trackReg acc (L.fst (operands inst))
+              UseTrack once many =
+                L.foldlStrict (\acc (MachineBlock _ body _) -> L.foldlStrict trackInst acc body) (UseTrack IS.empty IS.empty) blocks
+              singleUse = IS.difference once many
+           in if IS.null singleUse
+                then blocks
+                else
+                  let ctx = PullCtx singleUse frameIds
+                      rewriteBody revAcc insts =
+                        seq
+                          revAcc
+                          ( case insts of
+                              [] -> L.reverse revAcc
+                              Parallel moves : more ->
+                                if L.null revAcc || L.not (withinPullLimit maxParallelPull moves)
+                                  then rewriteBody (Parallel moves : revAcc) more
+                                  else rewriteBody (pullIntoParallel ctx (PullState moves IS.empty []) revAcc) more
+                              inst : more -> rewriteBody (inst : revAcc) more
+                          )
+                      rewriteBlock (MachineBlock label body succs) = MachineBlock label (rewriteBody [] body) succs
+                   in L.map rewriteBlock blocks
+
 selectFunction :: LowFunction -> Either String MachineFunction
 selectFunction (LowFunction name isPublic params result blocks) =
   case blocks of
@@ -723,5 +964,5 @@ selectFunction (LowFunction name isPublic params result blocks) =
             then Left "duplicate block"
             else case L.foldEither (appendBlock context) (Built (0 - 1) []) blocks of
               Left err -> Left err
-              Right (Built _ rev) -> Right (MachineFunction name isPublic params result (guardedCopies rev))
+              Right (Built _ rev) -> Right (MachineFunction name isPublic params result (coalesceParallel (guardedCopies rev)))
     _ -> Left "entry block has edge parameters"
