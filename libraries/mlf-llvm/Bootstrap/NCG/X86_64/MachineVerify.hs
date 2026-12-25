@@ -258,6 +258,28 @@ instruction policy returns st@(State ended inSwitch pendingTmp switchDefs target
                   then next
                   else Invalid "invalid SelectVal operands"
               )
+          SelectCmp _ d ca cb a b ->
+            checkNotSwitch
+              ( if sameVGP ca cb && ((sameVGP d a && sameVGP d b) || (isVFP d && isVFP a && isVFP b))
+                  then next
+                  else Invalid "invalid SelectCmp operands"
+              )
+          SelectCmpImm _ d ca imm a b ->
+            checkNotSwitch
+              ( if isVGP ca
+                  && (if isVInt ca then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  && ((sameVGP d a && sameVGP d b) || (isVFP d && isVFP a && isVFP b))
+                  then next
+                  else Invalid "invalid SelectCmpImm operands"
+              )
+          SelectTestImm _ d ca imm a b ->
+            checkNotSwitch
+              ( if isVGP ca
+                  && (if isVInt ca then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  && ((sameVGP d a && sameVGP d b) || (isVFP d && isVFP a && isVFP b))
+                  then next
+                  else Invalid "invalid SelectTestImm operands"
+              )
           Load w d base disp ->
             checkNotSwitch
               ( let okDst = if w == 64 then isVInt d || isVFP d else (w == 8 || w == 16 || w == 32) && isVE d

@@ -127,6 +127,45 @@ storeFP env dst val = case place env dst of
     if regKey p == regKey val then [] else [XMovSD p val]
   Stack off -> [XStore 64 val rsp off]
 
+isVInt :: X64Reg -> Bool
+isVInt r = case r of
+  VInt _ -> True
+  _ -> False
+
+cmpImm :: X64Reg -> Int -> X64Inst
+cmpImm r imm = if imm == 0 then XTest r r else XCmpI r imm
+
+swapCond :: Cond -> Maybe Cond
+swapCond c = case c of
+  CE -> Just CE
+  CNE -> Just CNE
+  CL -> Just CG
+  CG -> Just CL
+  CLE -> Just CGE
+  CGE -> Just CLE
+  CB -> Just CA
+  CA -> Just CB
+  CBE -> Just CAE
+  CAE -> Just CBE
+  _ -> Nothing
+
+-- Compare two GP operands. Strictly 64-bit VInt comparisons reuse XCmpRM
+-- directly against [rsp + off] (never VE, whose spilled upper 32 bits may
+-- carry sign-extended immediate bits from XStoreImm 64).
+lowerCmpPair :: Env -> Cond -> X64Reg -> X64Reg -> (Cond, [X64Inst])
+lowerCmpPair env cond a b =
+  if isVInt a && isVInt b
+    then case (place env a, place env b) of
+      (Register pa, Register pb) -> (cond, [XCmp pa pb])
+      (Register pa, Stack offB) -> (cond, [XCmpRM pa rsp offB])
+      (Stack offA, Register pb) -> case swapCond cond of
+        Just cond' -> (cond', [XCmpRM pb rsp offA])
+        Nothing -> (cond, [XLoad 64 r10 rsp offA, XCmp r10 pb])
+      (Stack offA, Stack offB) -> (cond, [XLoad 64 r10 rsp offA, XCmpRM r10 rsp offB])
+    else case reloadGP env 0 a of
+      Reload xa ca -> case reloadGP env 1 b of
+        Reload xb cb -> (cond, L.concat [ca, cb, [XCmp xa xb]])
+
 -- Lower 3-address GP binary op to 2-address x86_64 using R10/R11 scratch.
 lowerAlu :: Env -> AluOp -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
 lowerAlu env op d a b =
@@ -166,25 +205,29 @@ lowerAlu env op d a b =
 
 lowerAluImm :: Env -> AluOp -> X64Reg -> X64Reg -> Int -> [X64Inst]
 lowerAluImm env op d a imm =
-  case reloadGP env 0 a of
-    Reload xa ca ->
-      let emitImm rd =
-            let prep opI = L.append (if regKey rd == regKey xa then [] else [XMov rd xa]) [opI rd imm]
-             in case op of
-                  MAdd ->
-                    if isReg64 rd && regKey rd /= regKey xa
-                      then [XLea rd xa imm]
-                      else prep XAddI
-                  MMul -> [XImulI rd xa imm]
-                  MSub -> prep XSubI
-                  MAnd -> prep XAndI
-                  MOr -> prep XOrI
-                  MXor -> prep XXorI
-       in case place env d of
-            Register pd -> L.append ca (emitImm (view d pd))
+  let emitOp rd xa =
+        let prep opI = L.append (if regKey rd == regKey xa then [] else [XMov rd xa]) [opI rd imm]
+         in case op of
+              MAdd ->
+                if isReg64 rd && regKey rd /= regKey xa
+                  then [XLea rd xa imm]
+                  else prep XAddI
+              MMul -> [XImulI rd xa imm]
+              MSub -> prep XSubI
+              MAnd -> prep XAndI
+              MOr -> prep XOrI
+              MXor -> prep XXorI
+   in case (place env a, place env d) of
+        (Stack offA, Register pd) ->
+          let rd = view d pd
+              full = physR (regIndex pd)
+           in XLoad 64 full rsp offA : emitOp rd rd
+        _ -> case reloadGP env 0 a of
+          Reload xa ca -> case place env d of
+            Register pd -> L.append ca (emitOp (view d pd) xa)
             Stack off ->
               let tmp = scratchGP d 0
-               in L.append ca (L.append (emitImm tmp) [XStore 64 r10 rsp off])
+               in L.append ca (L.append (emitOp tmp xa) [XStore 64 r10 rsp off])
 
 lowerShiftImm :: Env -> ShiftOp -> X64Reg -> X64Reg -> Int -> [X64Inst]
 lowerShiftImm env op d a n =
@@ -192,16 +235,21 @@ lowerShiftImm env op d a n =
         MShl -> XShlI
         MShr -> XShrI
         MSar -> XSarI
-   in case reloadGP env 0 a of
-        Reload xa ca -> case place env d of
-          Register pd ->
-            let rd = view d pd
-                prep = if regKey rd == regKey xa then [] else [XMov rd xa]
-             in L.append ca (L.append prep [opI rd n])
-          Stack off ->
-            let tmp = scratchGP d 0
-                prep = if regKey xa == regKey tmp then [] else [XMov tmp xa]
-             in L.append ca (L.append prep [opI tmp n, XStore 64 r10 rsp off])
+   in case (place env a, place env d) of
+        (Stack offA, Register pd) ->
+          let rd = view d pd
+              full = physR (regIndex pd)
+           in [XLoad 64 full rsp offA, opI rd n]
+        _ -> case reloadGP env 0 a of
+          Reload xa ca -> case place env d of
+            Register pd ->
+              let rd = view d pd
+                  prep = if regKey rd == regKey xa then [] else [XMov rd xa]
+               in L.append ca (L.append prep [opI rd n])
+            Stack off ->
+              let tmp = scratchGP d 0
+                  prep = if regKey xa == regKey tmp then [] else [XMov tmp xa]
+               in L.append ca (L.append prep [opI tmp n, XStore 64 r10 rsp off])
 
 -- Variable shift explicitly clobbers RCX. Move value into R10/E10 before
 -- loading shift amount into RCX/ECX so aliasing with RCX is impossible.
@@ -280,26 +328,35 @@ emitOverflowArith env op d a b =
 
 emitOverflowImmArith :: Env -> OverflowOp -> X64Reg -> X64Reg -> Int -> [X64Inst]
 emitOverflowImmArith env op d a imm =
-  case reloadGP env 0 a of
-    Reload xa ca -> case place env d of
-      Register pd ->
-        let rd = view d pd
-         in case op of
-              MOMul -> L.append ca [XImulI rd xa imm]
-              MOAdd ->
-                let prep = if regKey rd == regKey xa then [] else [XMov rd xa]
-                 in L.append ca (L.append prep [XAddI rd imm])
-              MOSub ->
-                let prep = if regKey rd == regKey xa then [] else [XMov rd xa]
-                 in L.append ca (L.append prep [XSubI rd imm])
-      Stack off -> case op of
-        MOMul -> L.append ca [XImulI r10 xa imm, XStore 64 r10 rsp off]
-        MOAdd ->
-          let prep = if regKey xa == 10 then [] else [XMov r10 xa]
-           in L.append ca (L.append prep [XAddI r10 imm, XStore 64 r10 rsp off])
-        MOSub ->
-          let prep = if regKey xa == 10 then [] else [XMov r10 xa]
-           in L.append ca (L.append prep [XSubI r10 imm, XStore 64 r10 rsp off])
+  case (place env a, place env d) of
+    (Stack offA, Register pd) ->
+      let rd = view d pd
+          full = physR (regIndex pd)
+          opInst = case op of
+            MOMul -> XImulI rd rd imm
+            MOAdd -> XAddI rd imm
+            MOSub -> XSubI rd imm
+       in [XLoad 64 full rsp offA, opInst]
+    _ -> case reloadGP env 0 a of
+      Reload xa ca -> case place env d of
+        Register pd ->
+          let rd = view d pd
+           in case op of
+                MOMul -> L.append ca [XImulI rd xa imm]
+                MOAdd ->
+                  let prep = if regKey rd == regKey xa then [] else [XMov rd xa]
+                   in L.append ca (L.append prep [XAddI rd imm])
+                MOSub ->
+                  let prep = if regKey rd == regKey xa then [] else [XMov rd xa]
+                   in L.append ca (L.append prep [XSubI rd imm])
+        Stack off -> case op of
+          MOMul -> L.append ca [XImulI r10 xa imm, XStore 64 r10 rsp off]
+          MOAdd ->
+            let prep = if regKey xa == 10 then [] else [XMov r10 xa]
+             in L.append ca (L.append prep [XAddI r10 imm, XStore 64 r10 rsp off])
+          MOSub ->
+            let prep = if regKey xa == 10 then [] else [XMov r10 xa]
+             in L.append ca (L.append prep [XSubI r10 imm, XStore 64 r10 rsp off])
 
 extractOverflowFlag :: Env -> X64Reg -> [X64Inst]
 extractOverflowFlag env f = case place env f of
@@ -481,14 +538,13 @@ lowerUnary env@(Env cc _ _ _) op d a =
 
 lowerICmp :: Env -> Cond -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
 lowerICmp env cond d a b =
-  case reloadGP env 0 a of
-    Reload xa ca -> case reloadGP env 1 b of
-      Reload xb cb -> case place env d of
-        Register pd ->
-          let ed = E (regIndex pd)
-           in L.concat [ca, cb, [XCmp xa xb, XSetCC cond ed, XMovZX8 ed ed]]
-        Stack off ->
-          L.concat [ca, cb, [XCmp xa xb, XSetCC cond (E 10), XMovZX8 (E 10) (E 10), XStore 64 r10 rsp off]]
+  case lowerCmpPair env cond a b of
+    (cond', cmpOps) -> case place env d of
+      Register pd ->
+        let ed = E (regIndex pd)
+         in L.append cmpOps [XSetCC cond' ed, XMovZX8 ed ed]
+      Stack off ->
+        L.append cmpOps [XSetCC cond' (E 10), XMovZX8 (E 10) (E 10), XStore 64 r10 rsp off]
 
 lowerICmpImm :: Env -> Cond -> X64Reg -> X64Reg -> Int -> [X64Inst]
 lowerICmpImm env cond d a imm =
@@ -496,9 +552,9 @@ lowerICmpImm env cond d a imm =
     Reload xa ca -> case place env d of
       Register pd ->
         let ed = E (regIndex pd)
-         in L.concat [ca, [XCmpI xa imm, XSetCC cond ed, XMovZX8 ed ed]]
+         in L.concat [ca, [cmpImm xa imm, XSetCC cond ed, XMovZX8 ed ed]]
       Stack off ->
-        L.concat [ca, [XCmpI xa imm, XSetCC cond (E 10), XMovZX8 (E 10) (E 10), XStore 64 r10 rsp off]]
+        L.concat [ca, [cmpImm xa imm, XSetCC cond (E 10), XMovZX8 (E 10) (E 10), XStore 64 r10 rsp off]]
 
 -- Ordered F64 comparisons (NaN yields False):
 -- LFOEq (isEq=True):  ucomisd a, b; sete r10b; setnp r11b; and r10d, r11d; movzx r10d, r10b
@@ -520,58 +576,76 @@ lowerFCmp env@(Env cc _ _ _) isEq d a b =
    in L.concat [loadL, [cmpOp], extract, storeGP env d (E 10)]
 
 -- Branchless conditional select for both GP and FP (using pure SSE2 + R10/R11).
+-- MOV / MOVQ / XLoad / CMOV all preserve RFLAGS from testOps.
+-- Selects `a` when `cond` holds, `b` when `Layout.inverse cond` holds.
+lowerSelectBody :: Env -> Cond -> [X64Inst] -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
+lowerSelectBody env cond testOps d a b =
+  let inv = Layout.inverse cond
+   in if floating d
+        then
+          let loadA = case place env a of
+                Register ra -> [XMovqFromXmm r10 ra]
+                Stack offA -> [XLoad 64 r10 rsp offA]
+              loadB = case place env b of
+                Register rb -> [XMovqFromXmm r11 rb]
+                Stack offB -> [XLoad 64 r11 rsp offB]
+              finish = case place env d of
+                Register rd -> [XMovqToXmm rd r10]
+                Stack offD -> [XStore 64 r10 rsp offD]
+           in L.concat [testOps, loadA, loadB, [XCmov inv r10 r11], finish]
+        else case place env d of
+          Register pd ->
+            let rd = view d pd
+                (cb, xb) = case place env b of
+                  Register pb -> ([], view b pb)
+                  Stack offB -> ([XLoad 64 r11 rsp offB], scratchGP d 1)
+             in case place env a of
+                  Register pa ->
+                    let xa = view a pa
+                     in if regKey rd == regKey xa
+                          then
+                            if regKey rd == regKey xb
+                              then []
+                              else L.concat [testOps, cb, [XCmov inv rd xb]]
+                          else
+                            if regKey rd == regKey xb
+                              then L.concat [testOps, [XCmov cond rd xa]]
+                              else L.concat [testOps, cb, [XMov rd xa, XCmov inv rd xb]]
+                  Stack offA ->
+                    if regKey rd == regKey xb
+                      then L.concat [testOps, [XLoad 64 r10 rsp offA, XCmov cond rd (scratchGP d 0)]]
+                      else L.concat [testOps, cb, [XLoad 64 (physR (regIndex pd)) rsp offA, XCmov inv rd xb]]
+          Stack offD ->
+            let t0 = scratchGP d 0
+                t1 = scratchGP d 1
+                loadA = case place env a of
+                  Register pa -> [XMov t0 (view a pa)]
+                  Stack offA -> [XLoad 64 r10 rsp offA]
+                loadB = case place env b of
+                  Register pb -> [XMov t1 (view b pb)]
+                  Stack offB -> [XLoad 64 r11 rsp offB]
+             in L.concat [testOps, loadA, loadB, [XCmov inv t0 t1, XStore 64 r10 rsp offD]]
+
 lowerSelect :: Env -> X64Reg -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
 lowerSelect env d p a b =
-  if floating d
-    then
-      let testP = case reloadGP env 0 p of
-            Reload xp cp -> L.append cp [XTest xp xp]
-          -- MOV / MOVQ / CMOV all preserve RFLAGS from XTest!
-          loadA = case place env a of
-            Register ra -> [XMovqFromXmm r10 ra]
-            Stack offA -> [XLoad 64 r10 rsp offA]
-          loadB = case place env b of
-            Register rb -> [XMovqFromXmm r11 rb]
-            Stack offB -> [XLoad 64 r11 rsp offB]
-          finish = case place env d of
-            Register rd -> [XMovqToXmm rd r10]
-            Stack offD -> [XStore 64 r10 rsp offD]
-       in L.concat [testP, loadA, loadB, [XCmov CE r10 r11], finish]
-    else
-      let testP = case reloadGP env 0 p of
-            Reload xp cp -> L.append cp [XTest xp xp]
-       in case place env d of
-            Register pd ->
-              let rd = view d pd
-                  (cb, xb) = case place env b of
-                    Register pb -> ([], view b pb)
-                    Stack offB -> ([XLoad 64 r11 rsp offB], scratchGP d 1)
-               in case place env a of
-                    Register pa ->
-                      let xa = view a pa
-                       in if regKey rd == regKey xa
-                            then
-                              if regKey rd == regKey xb
-                                then []
-                                else L.concat [testP, cb, [XCmov CE rd xb]]
-                            else
-                              if regKey rd == regKey xb
-                                then L.concat [testP, [XCmov CNE rd xa]]
-                                else L.concat [testP, cb, [XMov rd xa, XCmov CE rd xb]]
-                    Stack offA ->
-                      if regKey rd == regKey xb
-                        then L.concat [testP, [XLoad 64 r10 rsp offA, XCmov CNE rd (scratchGP d 0)]]
-                        else L.concat [testP, cb, [XLoad 64 (R (regIndex pd)) rsp offA, XCmov CE rd xb]]
-            Stack offD ->
-              let t0 = scratchGP d 0
-                  t1 = scratchGP d 1
-                  loadA = case place env a of
-                    Register pa -> [XMov t0 (view a pa)]
-                    Stack offA -> [XLoad 64 r10 rsp offA]
-                  loadB = case place env b of
-                    Register pb -> [XMov t1 (view b pb)]
-                    Stack offB -> [XLoad 64 r11 rsp offB]
-               in L.concat [testP, loadA, loadB, [XCmov CE t0 t1, XStore 64 r10 rsp offD]]
+  let testP = case reloadGP env 0 p of
+        Reload xp cp -> L.append cp [XTest xp xp]
+   in lowerSelectBody env CNE testP d a b
+
+lowerSelectCmp :: Env -> Cond -> X64Reg -> X64Reg -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
+lowerSelectCmp env cond d ca cb a b =
+  case lowerCmpPair env cond ca cb of
+    (cond', cmpOps) -> lowerSelectBody env cond' cmpOps d a b
+
+lowerSelectCmpImm :: Env -> Cond -> X64Reg -> X64Reg -> Int -> X64Reg -> X64Reg -> [X64Inst]
+lowerSelectCmpImm env cond d ca imm a b =
+  case reloadGP env 0 ca of
+    Reload xa c -> lowerSelectBody env cond (L.append c [cmpImm xa imm]) d a b
+
+lowerSelectTestImm :: Env -> Cond -> X64Reg -> X64Reg -> Int -> X64Reg -> X64Reg -> [X64Inst]
+lowerSelectTestImm env cond d ca imm a b =
+  case reloadGP env 0 ca of
+    Reload xa c -> lowerSelectBody env cond (L.append c [XTestI xa imm]) d a b
 
 lowerLoad :: Env -> Int -> X64Reg -> X64Reg -> Int -> [X64Inst]
 lowerLoad env@(Env cc _ _ _) w d base disp =
@@ -725,6 +799,9 @@ lowerInst env@(Env _ _ frame _) inst = case inst of
   ICmpImm cond d a imm -> Right (lowerICmpImm env cond d a imm)
   FCmp isEq d a b -> Right (lowerFCmp env isEq d a b)
   SelectVal d p a b -> Right (lowerSelect env d p a b)
+  SelectCmp cond d ca cb a b -> Right (lowerSelectCmp env cond d ca cb a b)
+  SelectCmpImm cond d ca imm a b -> Right (lowerSelectCmpImm env cond d ca imm a b)
+  SelectTestImm cond d ca imm a b -> Right (lowerSelectTestImm env cond d ca imm a b)
   Load w d base disp -> Right (lowerLoad env w d base disp)
   Store w val base disp -> Right (lowerStore env w val base disp)
   StoreImm w base disp imm -> case reloadGP env 0 base of
@@ -733,18 +810,16 @@ lowerInst env@(Env _ _ frame _) inst = case inst of
     Reload xp cp -> Right (L.append cp [XTest xp xp, XJcc CNE yes, XJmp no])
   BranchOverflow op d a b yes no -> Right (lowerBranchOverflow env op d a b yes no)
   BranchOverflowImm op d a imm yes no -> Right (lowerBranchOverflowImm env op d a imm yes no)
-  BranchCmp cond a b yes no -> case reloadGP env 0 a of
-    Reload xa ca -> case reloadGP env 1 b of
-      Reload xb cb -> Right (L.concat [ca, cb, [XCmp xa xb, XJcc cond yes, XJmp no]])
+  BranchCmp cond a b yes no -> case lowerCmpPair env cond a b of
+    (cond', cmpOps) -> Right (L.append cmpOps [XJcc cond' yes, XJmp no])
   BranchCmpImm cond a imm yes no -> case reloadGP env 0 a of
-    Reload xa ca -> Right (L.append ca [XCmpI xa imm, XJcc cond yes, XJmp no])
+    Reload xa ca -> Right (L.append ca [cmpImm xa imm, XJcc cond yes, XJmp no])
   BranchTestImm cond a imm yes no -> case reloadGP env 0 a of
     Reload xa ca -> Right (L.append ca [XTestI xa imm, XJcc cond yes, XJmp no])
-  JumpIfEq a b target -> case reloadGP env 0 a of
-    Reload xa ca -> case reloadGP env 1 b of
-      Reload xb cb -> Right (L.concat [ca, cb, [XCmp xa xb, XJcc CE target]])
+  JumpIfEq a b target -> case lowerCmpPair env CE a b of
+    (cond', cmpOps) -> Right (L.append cmpOps [XJcc cond' target])
   JumpIfEqImm a imm target -> case reloadGP env 0 a of
-    Reload xa ca -> Right (L.append ca [XCmpI xa imm, XJcc CE target])
+    Reload xa ca -> Right (L.append ca [cmpImm xa imm, XJcc CE target])
   Bump d bytes maskBits yes no -> lowerBump env d bytes maskBits yes no
   FrameIndex d _ _ -> case virtualId d of
     Nothing -> Left "invalid frame index"
@@ -820,7 +895,7 @@ emitInst env acc inst =
             _ -> fallback
           _ -> fallback
         BranchCmpImm cond a imm yes no -> case place env a of
-          Register pa -> Right (XJmp no : XJcc cond yes : XCmpI (view a pa) imm : acc)
+          Register pa -> Right (XJmp no : XJcc cond yes : cmpImm (view a pa) imm : acc)
           _ -> fallback
         BranchTestImm cond a imm yes no -> case place env a of
           Register pa -> Right (XJmp no : XJcc cond yes : XTestI (view a pa) imm : acc)
@@ -831,7 +906,7 @@ emitInst env acc inst =
             _ -> fallback
           _ -> fallback
         JumpIfEqImm a imm target -> case place env a of
-          Register pa -> Right (XJcc CE target : XCmpI (view a pa) imm : acc)
+          Register pa -> Right (XJcc CE target : cmpImm (view a pa) imm : acc)
           _ -> fallback
         AluImm op d a imm -> case place env a of
           Register pa -> case place env d of
@@ -916,6 +991,9 @@ redirect live hasDeferred inst dst src =
         ICmpImm cond d a imm -> replace d (ICmpImm cond dst a imm)
         FCmp isEq d a b -> replace d (FCmp isEq dst a b)
         SelectVal d p a b -> replace d (SelectVal dst p a b)
+        SelectCmp cond d ca cb a b -> replace d (SelectCmp cond dst ca cb a b)
+        SelectCmpImm cond d ca imm a b -> replace d (SelectCmpImm cond dst ca imm a b)
+        SelectTestImm cond d ca imm a b -> replace d (SelectTestImm cond dst ca imm a b)
         Load w d base disp -> replace d (Load w dst base disp)
         Call [(v, t)] fn args ->
           if hasDeferred
@@ -937,6 +1015,18 @@ foldTests live hasDeferred code = L.reverse (go [] code)
         case redirect live hasDeferred first dst src of
           Just combined -> go acc (combined : more)
           Nothing -> push acc first (Parallel [(dst, Reg src)] : more)
+      AluImm MAnd m a maskBits : ICmpImm cond f m2 0 : SelectVal d p x y : more ->
+        if zeroCond cond && sole live m m2 && sole live f p
+          then go acc (SelectTestImm cond d a maskBits x y : more)
+          else push acc (AluImm MAnd m a maskBits) (ICmpImm cond f m2 0 : SelectVal d p x y : more)
+      ICmp cond f a b : SelectVal d p x y : more ->
+        if sole live f p
+          then go acc (SelectCmp cond d a b x y : more)
+          else push acc (ICmp cond f a b) (SelectVal d p x y : more)
+      ICmpImm cond f a imm : SelectVal d p x y : more ->
+        if sole live f p
+          then go acc (SelectCmpImm cond d a imm x y : more)
+          else push acc (ICmpImm cond f a imm) (SelectVal d p x y : more)
       [Overflow op d f a b, BranchNZ p yes no] ->
         if sole live f p
           then BranchOverflow op d a b yes no : acc
@@ -959,12 +1049,52 @@ foldTests live hasDeferred code = L.reverse (go [] code)
           else BranchNZ p yes no : ICmpImm cond f m2 0 : AluImm MAnd m a maskBits : acc
       i : rest -> push acc i rest
 
-data EmitCtx = EmitCtx !Env !Bool !Int
+-- Materialize Constant / Address without modifying GP RFLAGS (uses movl $0
+-- instead of xorl for zero GP constants) so compare+select fusion can run
+-- after Alloc without hoisting constants across ICmp and raising live pressure.
+emitKeepFlags :: Env -> MachineInst -> [X64Inst]
+emitKeepFlags env inst = case inst of
+  Constant d n -> case place env d of
+    Register p ->
+      if n == 0 && L.not (floating d)
+        then [XMovImm32 (physE (regIndex p)) 0]
+        else constant (view d p) n
+    Stack off -> storeSlot off (Number n)
+  Address d s -> case place env d of
+    Register p -> [XLeaSym p s]
+    Stack off -> [XLeaSym r10 s, XStore 64 r10 rsp off]
+  _ -> []
+
+isPureSelectMat :: X64Reg -> MachineInst -> Bool
+isPureSelectMat predReg inst = case inst of
+  Constant d _ -> case (virtualId d, virtualId predReg) of
+    (Just dv, Just pv) -> dv /= pv
+    _ -> False
+  Address d _ -> case (virtualId d, virtualId predReg) of
+    (Just dv, Just pv) -> dv /= pv
+    _ -> False
+  _ -> False
+
+data FusedSelect = FusedSelect [MachineInst] !X64Reg !X64Reg !X64Reg [MachineInst]
+
+matchFusedSelect :: Ranges -> X64Reg -> [MachineInst] -> Maybe FusedSelect
+matchFusedSelect live f rest = case rest of
+  m1 : SelectVal d p a b : more ->
+    if isPureSelectMat f m1 && sole live f p
+      then Just (FusedSelect [m1] d a b more)
+      else Nothing
+  m1 : m2 : SelectVal d p a b : more ->
+    if isPureSelectMat f m1 && isPureSelectMat f m2 && sole live f p
+      then Just (FusedSelect [m1, m2] d a b more)
+      else Nothing
+  _ -> Nothing
+
+data EmitCtx = EmitCtx !Env !Bool !Int !Ranges
 
 data EmitLoop = EmitLoop [Frame] !Bool [X64Inst]
 
 emitOpsFast :: EmitCtx -> EmitLoop -> [MachineInst] -> Either String ([X64Inst], Bool)
-emitOpsFast ctx@(EmitCtx env hasDeferred label) (EmitLoop frames sawCall acc) body =
+emitOpsFast ctx@(EmitCtx env hasDeferred label live) (EmitLoop frames sawCall acc) body =
   seq
     acc
     ( case body of
@@ -972,6 +1102,40 @@ emitOpsFast ctx@(EmitCtx env hasDeferred label) (EmitLoop frames sawCall acc) bo
           if L.null frames
             then Right (acc, sawCall)
             else Left ("block " ++ showInt label ++ ": unused transient frame")
+        AluImm MAnd m x maskBits : ICmpImm cond f m2 0 : more ->
+          let fallbackAnd = case emitInst env acc (AluImm MAnd m x maskBits) of
+                Left err -> Left err
+                Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) (ICmpImm cond f m2 0 : more)
+           in if zeroCond cond && sole live m m2
+                then case matchFusedSelect live f more of
+                  Just (FusedSelect mats d a b rest) -> case reloadGP env 0 x of
+                    Reload xx cx ->
+                      let matOps = L.concatMap (emitKeepFlags env) mats
+                          code = L.concat [cx, [XTestI xx maskBits], matOps, lowerSelectBody env cond [] d a b]
+                          nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
+                       in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) rest)
+                  Nothing -> fallbackAnd
+                else fallbackAnd
+        ICmp cond f ca cb : more -> case matchFusedSelect live f more of
+          Just (FusedSelect mats d a b rest) -> case lowerCmpPair env cond ca cb of
+            (cond', cmpOps) ->
+              let matOps = L.concatMap (emitKeepFlags env) mats
+                  code = L.concat [cmpOps, matOps, lowerSelectBody env cond' [] d a b]
+                  nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
+               in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) rest)
+          Nothing -> case emitInst env acc (ICmp cond f ca cb) of
+            Left err -> Left err
+            Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
+        ICmpImm cond f ca imm : more -> case matchFusedSelect live f more of
+          Just (FusedSelect mats d a b rest) -> case reloadGP env 0 ca of
+            Reload xa cx ->
+              let matOps = L.concatMap (emitKeepFlags env) mats
+                  code = L.concat [cx, [cmpImm xa imm], matOps, lowerSelectBody env cond [] d a b]
+                  nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
+               in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) rest)
+          Nothing -> case emitInst env acc (ICmpImm cond f ca imm) of
+            Left err -> Left err
+            Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
         Call results target args : more ->
           if hasDeferred
             then case frames of
@@ -1014,7 +1178,7 @@ emitOpsFast ctx@(EmitCtx env hasDeferred label) (EmitLoop frames sawCall acc) bo
 
 emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [X64Inst] -> [MachineInst] -> Either String ([X64Inst], Bool)
 emitOps env hasDeferred label frames sawCall acc body =
-  emitOpsFast (EmitCtx env hasDeferred label) (EmitLoop frames sawCall acc) body
+  emitOpsFast (EmitCtx env hasDeferred label (Ranges (Sparse IM.empty) emptyCrossings)) (EmitLoop frames sawCall acc) body
 
 data EmitState = EmitState !Layout.Blocks !Int
 
@@ -1023,7 +1187,7 @@ emitBlock live env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) 
   let start = XLabel label : acc
       ops = foldTests live hasDeferred body
       siteFrames = IM.findWithDefault [] label transientMap
-   in case emitOps env hasDeferred label siteFrames False start ops of
+   in case emitOpsFast (EmitCtx env hasDeferred label live) (EmitLoop siteFrames False start) ops of
         Left err -> Left err
         Right (rev, sawCall) ->
           if hasDeferred && L.not sawCall && IM.member label transientMap
@@ -1094,6 +1258,9 @@ x64AddDefs acc inst = case inst of
   ICmpImm _ d _ _ -> x64AddDefReg acc d
   FCmp _ d _ _ -> x64AddDefReg acc d
   SelectVal d _ _ _ -> x64AddDefReg acc d
+  SelectCmp _ d _ _ _ _ -> x64AddDefReg acc d
+  SelectCmpImm _ d _ _ _ _ -> x64AddDefReg acc d
+  SelectTestImm _ d _ _ _ _ -> x64AddDefReg acc d
   Load _ d _ _ -> x64AddDefReg acc d
   Store _ _ _ _ -> acc
   StoreImm _ _ _ _ -> acc
@@ -1194,6 +1361,12 @@ x64GuardFail succs ctrlCount body =
                     else Nothing
                 BranchNZ (VE f) ok failLbl : shiftInst@(ShiftImm MShr _ _ 16) : ICmpImm CE (VE f') (VInt d) 12 : AluImm MAnd (VInt d') (VInt h) 239 : Load 64 (VInt h') (VInt base) off : restRev ->
                   if f == f' && d == d' && h == h' && ok == s1 && failLbl == s2 && off == 0 - 8 && L.not (IS.member f (x64AddDefs IS.empty shiftInst))
+                    then
+                      let clob0 = x64AddDefs (IS.insert h (IS.insert d (IS.singleton f))) shiftInst
+                       in mkGuard failLbl coldKindTagField (x64TraceSource base clob0 restRev)
+                    else Nothing
+                BranchNZ (VE f) ok failLbl : ICmpImm CE (VE f') (VInt d) 12 : AluImm MAnd (VInt d') (VInt h) 239 : shiftInst@(ShiftImm MShr _ (VInt h2) 16) : Load 64 (VInt h') (VInt base) off : restRev ->
+                  if f == f' && d == d' && h == h' && h == h2 && ok == s1 && failLbl == s2 && off == 0 - 8 && L.not (IS.member f (x64AddDefs IS.empty shiftInst))
                     then
                       let clob0 = x64AddDefs (IS.insert h (IS.insert d (IS.singleton f))) shiftInst
                        in mkGuard failLbl coldKindTagField (x64TraceSource base clob0 restRev)

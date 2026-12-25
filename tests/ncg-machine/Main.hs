@@ -37,6 +37,7 @@ import qualified Bootstrap.NCG.X86_64.AllocDense as X86Dense
 import qualified Bootstrap.NCG.X86_64.Encode as X86Encode
 import qualified Bootstrap.NCG.X86_64.Fixup as X86Fixup
 import qualified Bootstrap.NCG.X86_64.Frame as X86Frame
+import qualified Bootstrap.NCG.X86_64.Layout as X86Layout
 import qualified Bootstrap.NCG.X86_64.Lower as X86Lower
 import qualified Bootstrap.NCG.X86_64.LowerMoves as X86Moves
 import qualified Bootstrap.NCG.X86_64.Machine as X86Machine
@@ -2351,9 +2352,12 @@ checkPrB3e3HotCold =
       -- copy defines v1, so only v2 reaches the cold tail from outside.
       mixedCallsOk summary = case summary of
         LayoutBlock 8 False 2 True True False Nothing Nothing kinds args defs [] ->
-          kinds == orInt coldKindForce coldKindInt
+          kinds
+            == orInt coldKindForce coldKindInt
             && L.eqList (==) args [2, 0]
-            && IS.member 0 defs && IS.member 1 defs && L.not (IS.member 2 defs)
+            && IS.member 0 defs
+            && IS.member 1 defs
+            && L.not (IS.member 2 defs)
         _ -> False
       arm64MixedCalls =
         summarizeLayoutBlock
@@ -3080,11 +3084,371 @@ checkTouchTableCountGuard =
           )
    in if ok then ioReturn () else panic "LinearScan.touchTable count overflow guard failed"
 
+spillReuseChecks :: Bool
+spillReuseChecks =
+  let -- (a) Three non-overlapping high-pressure waves reuse spill slots on both X86_64 and Arm64.
+      waveSize = 30
+      mkWave base accIn accOut =
+        let seed i = LBin (base + i) LI64 LAdd (LReg 0) (LImm (i + 1))
+            use i = LBin (base + waveSize + i) LI64 LAdd (LReg (if i == 0 then accIn else base + waveSize + i - 1)) (LReg (base + i))
+            lastReg = base + waveSize + waveSize - 1
+         in L.concat [L.map seed (indices 0 waveSize), L.map use (indices 0 waveSize), [LCopy accOut LI64 (LReg lastReg)]]
+      threeWaves =
+        LowFunction
+          "threeWaves"
+          True
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              ( L.concat
+                  [ mkWave 100 0 1,
+                    mkWave 200 1 2,
+                    mkWave 300 2 3
+                  ]
+              )
+              (LRet [LReg 3])
+          ]
+      waveX64Ok cc = case X86Select.selectFunction threeWaves of
+        Left _ -> False
+        Right m ->
+          let live = X86Alloc.ranges cc m
+              alloc@(X86Alloc.Allocation _ slots _) = X86Alloc.allocateRanges cc live
+              verifyOk = L.not (L.isLeft (X86Verify.verifyAllocation cc live alloc))
+              lowerOk = L.not (L.isLeft (X86Lower.lowerPositionedOptInPair cc threeWaves))
+           in verifyOk && lowerOk && slots > 0 && slots <= 25
+      waveArm64Ok = case Select.selectFunction threeWaves of
+        Left _ -> False
+        Right m ->
+          let live = A.ranges m
+              alloc@(A.Allocation _ slots _) = A.allocateRanges live
+              verifyOk = L.not (L.isLeft (V.verifyAllocation live alloc))
+              lowerOk = L.not (L.isLeft (lowerPositionedFor Frame.DarwinArm64ABI threeWaves))
+           in verifyOk && lowerOk && slots > 0 && slots <= 12
+      -- (b) Retroactive eviction (targetStart <= lastEnd < scanStart) must reject the
+      -- expired slot and allocate a fresh slot, while a later interval starting after
+      -- lastEnd may legally reuse slot 0.
+      retroIntervals nPinned =
+        let pinned = L.map (\i -> (i, A.Interval 0 30 False 10 0)) (indices 0 nPinned)
+            shortHold = (nPinned, A.Interval 0 1 False 10 0)
+            earlySpill = (nPinned + 1, A.Interval 0 8 False 1 0)
+            evictee = (nPinned + 2, A.Interval 2 30 False 2 0)
+            evictor = (nPinned + 3, A.Interval 10 15 False 10 0)
+            reuser = (nPinned + 4, A.Interval 12 14 False 1 0)
+         in IM.fromList (L.append pinned [shortHold, earlySpill, evictee, evictor, reuser])
+      isSpill k h = case h of
+        Just (A.Spill s) -> s == k
+        _ -> False
+      retroX64Ok =
+        let ivs = retroIntervals 12
+            live = X86Alloc.Ranges (X86Alloc.Sparse ivs) X86Alloc.emptyCrossings
+            alloc@(X86Alloc.Allocation homes slots _) = X86Alloc.allocateRanges X64.ABISysV64 live
+         in L.not (L.isLeft (X86Verify.verifyAllocation X64.ABISysV64 live alloc))
+              && slots
+              == 2
+              && isSpill 0 (X86Alloc.lookupReg 13 homes)
+              && isSpill 1 (X86Alloc.lookupReg 14 homes)
+              && isSpill 0 (X86Alloc.lookupReg 16 homes)
+      retroArm64Ok =
+        let ivs = retroIntervals 23
+            live = A.Ranges (A.Sparse ivs) IS.empty
+            alloc@(A.Allocation homes slots _) = A.allocateRanges live
+         in L.not (L.isLeft (V.verifyAllocation live alloc))
+              && slots
+              == 2
+              && isSpill 0 (A.lookupReg 24 homes)
+              && isSpill 1 (A.lookupReg 25 homes)
+              && isSpill 0 (A.lookupReg 27 homes)
+      -- (c) Parallel self-spill collapses to []; mixed GP+FP 3-cycles emit cross-bank
+      -- XMovqToXmm / XMovqFromXmm and pass X86Verify.verifyPhysical on SysV64 & Win64.
+      crossCycleOk cc =
+        let fpScratch = X64.scratchFP cc
+            frame = X86Frame.Frame cc [] 24 0 IM.empty 0 False
+            validPhys xs = L.not (L.isLeft (X86Verify.verifyPhysical cc (L.concat [X86Frame.prologue frame, xs, X86Frame.epilogue frame, [X64.XRet]])))
+            selfSpill = X86Moves.parallel fpScratch [X86Moves.Transfer (X86Frame.Stack 0) (X86Moves.At (X86Frame.Stack 0)) False]
+            cycGP =
+              X86Moves.parallel
+                fpScratch
+                [ X86Moves.Transfer (X86Frame.Stack 0) (X86Moves.At (X86Frame.Stack 8)) False,
+                  X86Moves.Transfer (X86Frame.Register X64.xmm0) (X86Moves.At (X86Frame.Stack 0)) True,
+                  X86Moves.Transfer (X86Frame.Stack 8) (X86Moves.At (X86Frame.Register X64.xmm0)) True
+                ]
+            cycFP =
+              X86Moves.parallel
+                fpScratch
+                [ X86Moves.Transfer (X86Frame.Stack 0) (X86Moves.At (X86Frame.Stack 8)) True,
+                  X86Moves.Transfer (X86Frame.Register X64.rax) (X86Moves.At (X86Frame.Stack 0)) False,
+                  X86Moves.Transfer (X86Frame.Stack 8) (X86Moves.At (X86Frame.Register X64.rax)) False
+                ]
+            hasToXmm i = case i of
+              X64.XMovqToXmm (X64.XMM 0) (X64.R 11) -> True
+              _ -> False
+            hasFromXmm i = case i of
+              X64.XMovqFromXmm (X64.R 0) (X64.XMM s) -> s == X64.regIndex fpScratch
+              _ -> False
+         in L.null selfSpill
+              && L.any hasToXmm cycGP
+              && validPhys cycGP
+              && L.any hasFromXmm cycFP
+              && validPhys cycFP
+   in waveX64Ok X64.ABISysV64
+        && waveX64Ok X64.ABIWin64
+        && waveArm64Ok
+        && retroX64Ok
+        && retroArm64Ok
+        && crossCycleOk X64.ABISysV64
+        && crossCycleOk X64.ABIWin64
+
+codegen6A2Checks :: Bool
+codegen6A2Checks =
+  let -- 1. Layout.fallthrough forward physical stack-slot equivalence tracking
+      ftSame = case X86Layout.fallthrough [X64.XStore 64 X64.rax X64.rsp 16, X64.XLoad 64 X64.rax X64.rsp 16, X64.XRet] of
+        [X64.XStore 64 (X64.R 0) (X64.R 4) 16, X64.XRet] -> True
+        _ -> False
+      ftCrossJcc = case X86Layout.fallthrough [X64.XStore 64 X64.rax X64.rsp 16, X64.XJcc X64.CNE 99, X64.XLoad 64 X64.rdx X64.rsp 16, X64.XRet] of
+        [X64.XStore 64 (X64.R 0) (X64.R 4) 16, X64.XJcc X64.CNE 99, X64.XMov (X64.R 2) (X64.R 0), X64.XRet] -> True
+        _ -> False
+      ftFp = case X86Layout.fallthrough [X64.XStore 64 X64.xmm0 X64.rsp 24, X64.XLoad 64 X64.xmm1 X64.rsp 24, X64.XRet] of
+        [X64.XStore 64 (X64.XMM 0) (X64.R 4) 24, X64.XMovSD (X64.XMM 1) (X64.XMM 0), X64.XRet] -> True
+        _ -> False
+      ftDoubleLoad = case X86Layout.fallthrough [X64.XLoad 64 X64.rax X64.rsp 8, X64.XLoad 64 X64.rdx X64.rsp 8, X64.XRet] of
+        [X64.XLoad 64 (X64.R 0) (X64.R 4) 8, X64.XMov (X64.R 2) (X64.R 0), X64.XRet] -> True
+        _ -> False
+      keepsLoad barrier =
+        let out = X86Layout.fallthrough [X64.XStore 64 X64.rax X64.rsp 16, barrier, X64.XLoad 64 X64.rdx X64.rsp 16, X64.XRet]
+            isLoad i = case i of
+              X64.XLoad 64 (X64.R 2) (X64.R 4) 16 -> True
+              _ -> False
+         in L.any isLoad out
+      ftNo32Prop = case X86Layout.fallthrough [X64.XStore 64 X64.rax X64.rsp 16, X64.XMov X64.edx X64.eax, X64.XAddI X64.rax 1, X64.XLoad 64 X64.rbx X64.rsp 16, X64.XRet] of
+        [_, _, _, X64.XLoad 64 (X64.R 3) (X64.R 4) 16, X64.XRet] -> True
+        _ -> False
+      ftRspEscape = case X86Layout.fallthrough [X64.XLea X64.rax X64.rsp 0, X64.XStore 64 X64.rbx X64.rsp 0, X64.XStore 64 X64.rcx X64.rax 0, X64.XLoad 64 X64.rdx X64.rsp 0, X64.XRet] of
+        [_, _, _, X64.XLoad 64 (X64.R 2) (X64.R 4) 0, X64.XRet] -> True
+        _ -> False
+      ftRspEscapeSticky = case X86Layout.fallthrough [X64.XMov X64.rax X64.rsp, X64.XLabel 1, X64.XStore 64 X64.rbx X64.rsp 8, X64.XStoreImm 64 X64.rax 8 0, X64.XLoad 64 X64.rdx X64.rsp 8, X64.XRet] of
+        [_, _, _, _, X64.XLoad 64 (X64.R 2) (X64.R 4) 8, X64.XRet] -> True
+        _ -> False
+      -- Control-flow escape where the RSP address producer block (Label 2)
+      -- appears AFTER the consumer block (Label 1) in text order.
+      keepsLoadAfterLateEscape writeOp =
+        let stream =
+              [ X64.XSubI X64.rsp 8,
+                X64.XLabel 0,
+                X64.XJmp 2,
+                X64.XLabel 1,
+                X64.XMovImm32 X64.eax 1,
+                X64.XStore 64 X64.rax X64.rsp 0,
+                writeOp,
+                X64.XLoad 64 X64.rax X64.rsp 0,
+                X64.XAddI X64.rsp 8,
+                X64.XRet,
+                X64.XLabel 2,
+                X64.XLea X64.rcx X64.rsp 0,
+                X64.XJmp 1
+              ]
+            isReload i = case i of
+              X64.XLoad 64 (X64.R 0) (X64.R 4) 0 -> True
+              _ -> False
+         in L.any isReload (X86Layout.fallthrough stream)
+      ftLateEscapeStoreImm = keepsLoadAfterLateEscape (X64.XStoreImm 64 X64.rcx 0 2)
+      ftLateEscapeStore = keepsLoadAfterLateEscape (X64.XStore 64 X64.rdx X64.rcx 0)
+      ftLateEscapeOrMR = keepsLoadAfterLateEscape (X64.XOrMR X64.rcx 0 X64.rdx)
+      ftNoEscapeHeapStore = case X86Layout.fallthrough [X64.XStore 64 X64.rbx X64.rsp 0, X64.XStore 64 X64.rcx X64.rax 0, X64.XLoad 64 X64.rdx X64.rsp 0, X64.XRet] of
+        [_, _, X64.XMov (X64.R 2) (X64.R 3), X64.XRet] -> True
+        _ -> False
+      ftOk =
+        ftSame
+          && ftCrossJcc
+          && ftFp
+          && ftDoubleLoad
+          && keepsLoad (X64.XLabel 7)
+          && keepsLoad (X64.XCallSym "ext")
+          && keepsLoad (X64.XSubI X64.rsp 16)
+          && keepsLoad (X64.XStoreImm 64 X64.rsp 16 0)
+          && keepsLoad (X64.XAddI X64.rax 1)
+          && ftNo32Prop
+          && ftRspEscape
+          && ftRspEscapeSticky
+          && ftLateEscapeStoreImm
+          && ftLateEscapeStore
+          && ftLateEscapeOrMR
+          && ftNoEscapeHeapStore
+      -- 2. XCmpI reg 0 -> XTest reg reg, direct spill load in lowerAluImm/lowerShiftImm,
+      --    and 64-bit VInt XCmpRM vs 32-bit VE safety.
+      mkEnv cc =
+        let alloc = X86Alloc.Allocation (X86Alloc.Sparse (IM.fromList [(0, X86Alloc.GP 0), (1, X86Alloc.GP 2), (2, X86Alloc.Spill 0)])) 1 0
+            frame = X86Frame.Frame cc [] 8 0 IM.empty 0 False
+         in X86Moves.Env cc alloc frame Nothing
+      envSysV = mkEnv X64.ABISysV64
+      cmpZeroOk = case X86Lower.lowerInst envSysV (X86Machine.BranchCmpImm X64.CE (X64.VInt 0) 0 1 2) of
+        Right [X64.XTest (X64.R 0) (X64.R 0), X64.XJcc X64.CE 1, X64.XJmp 2] -> True
+        _ -> False
+      directAluOk = case X86Lower.lowerInst envSysV (X86Machine.AluImm X86Machine.MSub (X64.VInt 0) (X64.VInt 2) 5) of
+        Right [X64.XLoad 64 (X64.R 0) (X64.R 4) 0, X64.XSubI (X64.R 0) 5] -> True
+        _ -> False
+      directShiftOk = case X86Lower.lowerInst envSysV (X86Machine.ShiftImm X86Machine.MShr (X64.VInt 0) (X64.VInt 2) 3) of
+        Right [X64.XLoad 64 (X64.R 0) (X64.R 4) 0, X64.XShrI (X64.R 0) 3] -> True
+        _ -> False
+      cmpRm64Ok = case X86Lower.lowerInst envSysV (X86Machine.BranchCmp X64.CL (X64.VInt 2) (X64.VInt 0) 1 2) of
+        Right [X64.XCmpRM (X64.R 0) (X64.R 4) 0, X64.XJcc X64.CG 1, X64.XJmp 2] -> True
+        _ -> False
+      cmpRm32Guarded = case X86Lower.lowerInst envSysV (X86Machine.BranchCmp X64.CL (X64.VE 2) (X64.VE 0) 1 2) of
+        Right ops ->
+          let isCmpRm i = case i of
+                X64.XCmpRM _ _ _ -> True
+                _ -> False
+           in L.not (L.any isCmpRm ops)
+        _ -> False
+      -- 3. Post-Alloc compare+select fusion with flag-preserving Constant/Address
+      --    materialization (ICmp, ICmpImm, And+ICmp 0): fuses without hoisting
+      --    constants across ICmp, keeping 7-live-volatile SysV64 functions frameless.
+      isSetCC i = case i of
+        X64.XSetCC _ _ -> True
+        _ -> False
+      isCmov i = case i of
+        X64.XCmov _ _ _ -> True
+        _ -> False
+      isTestI1 i = case i of
+        X64.XTestI _ 1 -> True
+        _ -> False
+      isPush i = case i of
+        X64.XPush _ -> True
+        _ -> False
+      -- Regression for mlf.compare.string[raw] SysV64 saved==0: 4 live-across
+      -- values plus 2 compared operands select between two immediate constants
+      -- (would reach 8 live GP regs and push RBX if constants were hoisted
+      -- before ICmp, stays at 7 volatile GP regs / saved==0 without hoisting).
+      tightSelect7Fn =
+        LowFunction
+          "tightSelect7"
+          True
+          [(0, LI64), (1, LI64), (2, LI64), (3, LI64), (4, LI64), (5, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LCmp 6 LI64 LSLt (LReg 4) (LReg 5),
+                LSelect 7 LI64 (LReg 6) (LImm (0 - 1)) (LImm 3),
+                LBin 8 LI64 LAdd (LReg 7) (LReg 0),
+                LBin 9 LI64 LAdd (LReg 8) (LReg 1),
+                LBin 10 LI64 LAdd (LReg 9) (LReg 2),
+                LBin 11 LI64 LAdd (LReg 10) (LReg 3)
+              ]
+              (LRet [LReg 11])
+          ]
+      tightSelect7Ok = case X86Select.selectFunction tightSelect7Fn of
+        Left _ -> False
+        Right m -> case X86Lower.assignMachineWith X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) m of
+          Left _ -> False
+          Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ slots saved) _ _ _)) ->
+            slots == 0 && saved == 0 && case X86Lower.lowerPositionedOptInPair X64.ABISysV64 tightSelect7Fn of
+              Left _ -> False
+              Right pos ->
+                let code = X86Fixup.stream pos
+                 in L.not (L.any isPush code) && L.not (L.any isSetCC code) && L.any isCmov code
+      boxedBoolFn =
+        LowFunction
+          "boxedBool"
+          True
+          [(0, LI64), (1, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LCmp 2 LI64 LSLt (LReg 0) (LReg 1),
+                LSelect 3 LI64 (LReg 2) (LImm 6) (LImm 2)
+              ]
+              (LRet [LReg 3])
+          ]
+      zeroConstSelFn =
+        LowFunction
+          "zeroConstSel"
+          True
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LCmp 2 LI64 LEq (LReg 0) (LImm 5),
+                LSelect 3 LI64 (LReg 2) (LImm 0) (LImm 1)
+              ]
+              (LRet [LReg 3])
+          ]
+      andTestSelFn =
+        LowFunction
+          "andTestSel"
+          True
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LBin 2 LI64 LAnd (LReg 0) (LImm 1),
+                LCmp 3 LI64 LNe (LReg 2) (LImm 0),
+                LSelect 4 LI64 (LReg 3) (LImm 6) (LImm 2)
+              ]
+              (LRet [LReg 4])
+          ]
+      checkFusedSelect cc fn extra = case X86Lower.lowerPositionedOptInPair cc fn of
+        Left _ -> False
+        Right pos ->
+          let code = X86Fixup.stream pos
+           in L.not (L.any isSetCC code) && L.any isCmov code && extra code
+      selectFusionOk =
+        tightSelect7Ok
+          && checkFusedSelect X64.ABISysV64 boxedBoolFn (\_ -> True)
+          && checkFusedSelect X64.ABIWin64 boxedBoolFn (\_ -> True)
+          && checkFusedSelect X64.ABISysV64 zeroConstSelFn (\_ -> True)
+          && checkFusedSelect X64.ABIWin64 zeroConstSelFn (\_ -> True)
+          && checkFusedSelect X64.ABISysV64 andTestSelFn (L.any isTestI1)
+          && checkFusedSelect X64.ABIWin64 andTestSelFn (L.any isTestI1)
+      -- 4. Inline mlf_tag ShiftImm 16 hoisting: fuses BranchCmpImm (no XSetCC)
+      --    and still sinks cold mlf_tag failure block after the hot path.
+      inlineTagFn =
+        LowFunction
+          "inlineTag"
+          True
+          [(0, LPtr)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LLoad 2 LI64 (LReg 0) (0 - 8),
+                LBin 3 LI64 LAnd (LReg 2) (LImm 239),
+                LCmp 4 LI64 LEq (LReg 3) (LImm 12),
+                LBin 5 LI64 LLShr (LReg 2) (LImm 16)
+              ]
+              (LBranch (LReg 4) (LowEdge 2 []) (LowEdge 1 [])),
+            LowBlock
+              1
+              []
+              [LCall [(6, LI64)] (LSymbol "mlf_tag") [(LPtr, LReg 0)]]
+              (LRet [LReg 6]),
+            LowBlock
+              2
+              []
+              []
+              (LRet [LReg 5])
+          ]
+      inlineTagOk = case X86Select.selectFunction inlineTagFn of
+        Left _ -> False
+        Right m@(X86Machine.MachineFunction _ _ _ _ blks) ->
+          let ordered = X86Lower.orderHotCold X86Lower.summarizeLayoutBlock blks
+              labels = L.map (\(X86Machine.MachineBlock l _ _) -> l) ordered
+              sunkOk = L.eqList (==) labels [0, 2, 1]
+              lowerOk cc = case X86Lower.lowerPositionedOptInPair cc inlineTagFn of
+                Left _ -> False
+                Right pos -> L.not (L.any isSetCC (X86Fixup.stream pos))
+           in sunkOk && lowerOk X64.ABISysV64 && lowerOk X64.ABIWin64
+   in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk
+
 main :: IO ()
 main = do
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
-  if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && prB3d2Checks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
+  if codegen6A2Checks && spillReuseChecks && largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && prB3d2Checks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
     then ioReturn ()
     else panic "machine validation or branch layout"
   checkPrB3e3HotCold

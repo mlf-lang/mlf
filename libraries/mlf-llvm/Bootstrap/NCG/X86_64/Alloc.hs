@@ -526,12 +526,12 @@ allocateRanges :: CallingConv -> Ranges -> Allocation
 allocateRanges cc live@(Ranges _ crossings) = allocateOrdered cc (orderIntervals live) crossings
 
 initialAssignment :: CallingConv -> Assignment
-initialAssignment cc = Assignment [] 0 0 (Bank (general cc) []) (Bank (simd cc) [])
+initialAssignment cc = Assignment [] NoSpills 0 (Bank (general cc) []) (Bank (simd cc) [])
 
 allocateOrdered :: CallingConv -> Ordered -> Crossings -> Allocation
 allocateOrdered cc (Ordered low high sorted) crossings =
   case L.foldlStrict (assignHome cc crossings) (initialAssignment cc) sorted of
-    Assignment changes slots saved _ _ -> Allocation (homeTable low high changes) slots saved
+    Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
 
 -- A deferred call can save volatile GP registers at the call site, but
 -- cannot have spills or entry saves. Both accumulate monotonically, even
@@ -540,7 +540,7 @@ tryVolatile :: CallingConv -> Ordered -> Crossings -> Maybe Allocation
 tryVolatile cc (Ordered low high sorted) (Crossings _ acrossDiv acrossRcx) =
   let relaxed = Crossings IS.empty acrossDiv acrossRcx
       go state entries = case state of
-        Assignment changes 0 0 _ _ -> case entries of
+        Assignment changes NoSpills 0 _ _ -> case entries of
           [] -> Just (Allocation (homeTable low high changes) 0 0)
           item : more -> go (assignHome cc relaxed state item) more
         _ -> Nothing
