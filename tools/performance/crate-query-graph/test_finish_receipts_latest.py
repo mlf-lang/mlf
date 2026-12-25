@@ -11,7 +11,8 @@ from artifact_binary_reference import Invalid, tree_document, read_document
 from artifact_binary_typed import n, s, l, pack, value_node, list_values
 from artifact_binary_open import open_bytes
 from query_generation import Generation, V3
-from finish_receipts import check_receipts, forge_direct_binding_generation, forge_generation
+from finish_receipts import (check_receipts, forge_direct_binding_generation,
+                             forge_generation, raw_refs_digest_node, RAW_READS_DIGEST_KEY)
 
 
 def sha(value):
@@ -227,6 +228,99 @@ class LatestReceiptTests(unittest.TestCase):
                     expected = verify.replace_result(before.nodes, target, after.nodes[target]['sha'])
                     expected[target]['payload'] = None
                     self.assertEqual(after.nodes, expected)
+
+    def test_compact_raw_tags_443_444_445_and_raw_reads_digest_controls(self):
+        for raw_tag in (443, 444, 445):
+            for finish in (False, True):
+                mutations = [
+                    ('valid', None),
+                    ('legacy-refs', None),
+                    ('forged-digest', 'raw dependency references'),
+                    ('single-ref-digest', 'raw dependency references'),
+                    ('bad-stamp', 'compact checked raw stamp' if raw_tag in (443, 444) else 'direct binding|finish receipt'),
+                    ('wrong-param', 'direct binding|finish receipt'),
+                ]
+                if raw_tag in (443, 444):
+                    mutations.append(('ordinary-body', 'invalid compact checked query body'))
+                for mutation, expected_err in mutations:
+                    with self.subTest(tag=raw_tag, finish=finish, mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        prefix = root / 'unit'
+                        cache = root / 'cache'
+                        directory = cache / 'query-graph-v3'
+                        (directory / 'results').mkdir(parents=True)
+                        (directory / 'CURRENT').write_text('not consulted')
+                        member, group = 'App.value', 'actual-owner'
+                        identity = pack([member])
+                        prepared = pack(['Input', pack(['Prepared', identity])])
+                        raw_key = pack(['InferScc', identity])
+                        binding_key = pack(['Binding', member])
+                        finish_key = pack(['FinishScc', identity])
+                        dep1 = pack(['Binding', 'Dep.a'])
+                        dep2 = pack(['Binding', 'Dep.b'])
+                        dep1_sha, dep2_sha = '1' * 64, '2' * 64
+                        raw_ref_pairs = [(dep1, dep1_sha)] if mutation == 'single-ref-digest' else [(dep1, dep1_sha), (dep2, dep2_sha)]
+                        p1 = n(31, ('int', 11), s('Dep.a'))
+                        p2 = n(31, ('int', 12), s('Dep.b'))
+                        ps_list = [p1] if mutation == 'single-ref-digest' else [p1, p2]
+                        if raw_tag in (444, 445):
+                            raw_ps_list = [n(31, ('int', 99), s('Dep.a')), *ps_list[1:]] if mutation == 'wrong-param' else ps_list
+                        else:
+                            pair_ps = [n(2, b, b[2][1]) for b in ps_list]
+                            raw_ps_list = [n(2, n(31, ('int', 99), s('Dep.a')), s('Dep.a')), *pair_ps[1:]] if mutation == 'wrong-param' else pair_ps
+                        binder = n(31, ('int', 19), s(member))
+                        ty = n(44, s('Int'), l())
+                        ordinary_body = n(75, binder, n(77, ('int', 5)), n(82, s('()'), l()))
+                        compact_body = n(75, binder, n(95, p1, l()), n(82, s('()'), l()))
+                        body = ordinary_body if (raw_tag == 445 or mutation == 'ordinary-body') else compact_body
+                        stamp = '10-20'
+                        raw_stamp = '30-40' if mutation == 'bad-stamp' else ('' if raw_tag in (443, 444) else stamp)
+                        if mutation == 'legacy-refs':
+                            refs_node = l(*(n(2, s(k), s(h)) for k, h in raw_ref_pairs))
+                        elif mutation in ('forged-digest', 'single-ref-digest'):
+                            refs_node = l(n(2, s(RAW_READS_DIGEST_KEY), s('f' * 64)))
+                        else:
+                            refs_node = raw_refs_digest_node(raw_ref_pairs)
+                            self.assertIsNotNone(refs_node)
+                        record = n(raw_tag, s('raw'), s(group), s(raw_stamp), l(*raw_ps_list),
+                                   body, l(n(2, binder, ty)), l())
+                        payload = tree_document([n(425, refs_node, record)], 6)
+                        digest = sha(payload)
+                        (directory / 'results' / (digest + '.mlfqr')).write_bytes(payload)
+                        inventory = pack(['Input', pack(['EmptyScopeInventory', ''])])
+                        scope = pack(['EmptyScope', ''])
+                        ih = sha(pack(['MLF-SCOPE-INVENTORY-TEXT-1', '0']).encode())
+                        sh = sha(pack(['MLF-SCOPE-READS-TEXT-1', '0', '0']).encode())
+                        nodes = {
+                            inventory: dict(sha=ih, reads=[], payload=None),
+                            scope: dict(sha=sh, reads=[(inventory, ih)], payload=None),
+                            prepared: dict(sha='c' * 64, reads=[], payload=None),
+                            dep1: dict(sha=dep1_sha, reads=[], payload=None),
+                            dep2: dict(sha=dep2_sha, reads=[], payload=None),
+                        }
+                        leading = [(raw_key, digest), (prepared, 'c' * 64), (scope, sh)]
+                        nodes[raw_key] = dict(sha=digest, reads=leading[1:] + raw_ref_pairs, payload=digest)
+                        contract = sha(tree_document([n(420, ty, l(), n(7))], 6))
+                        nodes[binding_key] = dict(sha=contract, reads=leading + raw_ref_pairs, payload=None)
+                        if finish:
+                            receipt = pack(['MLF-FINISH-RECEIPT-TEXT-1', group, digest, '1', member, contract])
+                            fh = sha(receipt.encode())
+                            nodes[finish_key] = dict(sha=fh, reads=leading + raw_ref_pairs, payload=None)
+                            nodes[binding_key]['reads'] = [(finish_key, fh)]
+                        interface = [s('fixture'), l(), l(), l(), l(), l(), l(), l(), l(),
+                                     l(n(2, s(member), ty)), s(''), s(''), l(n(2, s(member), n(7))),
+                                     n(220, l(), l(), l(), l(), l(), l())]
+                        final = n(401, s(group), s(stamp), l(), l(*ps_list), body, l(binder), l())
+                        opened = [s('MLF-OPEN-CRATE-2/checker-1'), s('compiler'), s('metadata'), l(), l(), l(final)]
+                        prefix.with_suffix('.mlfci').write_bytes(tree_document([n(242, *interface)], 3))
+                        prefix.with_suffix('.mlfco').write_bytes(open_bytes(8, opened))
+                        prefix.with_suffix('.queries').write_text(json.dumps({'groups': [dict(id=group, members=[member])]}))
+                        if expected_err is None:
+                            self.assertEqual(check_receipts(prefix, cache, nodes),
+                                             dict(retained=1, rewritten=0, template_groups=[]))
+                        else:
+                            with self.assertRaisesRegex(Invalid, expected_err):
+                                check_receipts(prefix, cache, nodes)
 
 
 if __name__ == '__main__': unittest.main()

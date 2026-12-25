@@ -41,6 +41,36 @@ import MLF.Primitive
 
 data ContractHash = ContractHash W.Value String
 
+data ContractHashTable = ContractHashTable !Int !(IntMap [ContractHash])
+
+emptyContractHashTable :: ContractHashTable
+emptyContractHashTable = ContractHashTable 0 IM.empty
+
+data RebuiltMemo = RebuiltMemo !(Maybe RebuiltHash) !Int !(IntMap [RebuiltHash])
+
+emptyRebuiltMemo :: RebuiltMemo
+emptyRebuiltMemo = RebuiltMemo Nothing 0 IM.empty
+
+data ReadsDigestEntry = ReadsDigestEntry !String !Int ![(String, String)] !EvidenceReadsMode
+
+data EvidenceBatchBucket
+  = EvidenceBatchBucket
+      !EvidenceReadsMode
+      ![(String, String)]
+      ![Boundary.Candidate]
+      ![(XName, XName)]
+      !(IntMap [StoredEvidence])
+      !Int
+
+data EvidenceTable
+  = EvidenceTable
+      !Int
+      ![EvidenceBatchBucket]
+      ![ReadsDigestEntry]
+
+emptyEvidenceTable :: EvidenceTable
+emptyEvidenceTable = EvidenceTable 0 [] []
+
 data InferenceCaches
   = InferenceCaches
       Open.DeclarationInventory
@@ -48,10 +78,11 @@ data InferenceCaches
       (Map String Open.Environment)
       (Map String Open.Fragment)
       (Map String (String, ByteArray))
-      (Maybe ContractHash)
+      ContractHashTable
       (Maybe LoweredSyntax)
-      (Maybe EvidenceMemo)
+      EvidenceTable
       (Maybe String)
+      (IntMap G.QueryNode)
 
 data State
   = State
@@ -277,8 +308,56 @@ templateValue declarations info fragment = case info of
     canonical <- Source.canonicalCheckedOpen renamed
     Right (rawValue (templateReferences identity) "template" canonical)
 
+rawReadsVersion :: String
+rawReadsVersion = "MLF-RawReads-v1"
+
+rawReadsDigestKey :: String
+rawReadsDigestKey = Open.rawReadsDigestKey
+
+rawReadsFramingLimit :: Int
+rawReadsFramingLimit = W.maxBytes W.defaultLimits / 4
+
+data RawReadsMode
+  = RawReadsDigest !String
+  | RawReadsLegacy
+
+rawReadsFields :: [(String, String)] -> [String]
+rawReadsFields refs =
+  rawReadsVersion : showInt (length refs) : flattenReadPairs refs []
+
+hashRawReadsWith :: Int -> [(String, String)] -> IO (Either String RawReadsMode)
+hashRawReadsWith limit refs =
+  case refs of
+    [] -> ioReturn (Right RawReadsLegacy)
+    [_] -> ioReturn (Right RawReadsLegacy)
+    _ ->
+      let fields = rawReadsFields refs
+       in case framedSize limit 0 fields of
+            Nothing -> ioReturn (Right RawReadsLegacy)
+            Just _ -> do
+              hashed <- hashTextFields fields
+              ioReturn (mapEither RawReadsDigest hashed)
+
+hashRawReads :: [(String, String)] -> IO (Either String RawReadsMode)
+hashRawReads = hashRawReadsWith rawReadsFramingLimit
+
+rawPayloadRefs :: RawReadsMode -> [(String, String)] -> [(String, String)]
+rawPayloadRefs mode refs = case mode of
+  RawReadsDigest digest -> [(rawReadsDigestKey, digest)]
+  RawReadsLegacy -> refs
+
+rawExpectedDigest :: RawReadsMode -> Maybe String
+rawExpectedDigest mode = case mode of
+  RawReadsDigest digest -> Just digest
+  RawReadsLegacy -> Nothing
+
 checkedRawHash info declarations references group fragment = case info of
-  Left _ -> G.hashValueUsing W.indexedTextLimits (checkedRawValue references group fragment)
+  Left _ -> do
+    hashedMode <- hashRawReads references
+    case hashedMode of
+      Left e -> ioReturn (Left e)
+      Right mode ->
+        G.hashValueUsing W.indexedTextLimits (checkedRawValue (rawPayloadRefs mode references) group fragment)
   Right template -> case templateValue declarations template fragment of
     Left e -> ioReturn (Left e)
     Right value -> G.hashValueUsing W.indexedTextLimits value
@@ -286,8 +365,12 @@ checkedRawHash info declarations references group fragment = case info of
 recordRaw info declarations cached wanted reads references group fragment session =
   case info of
     Left _ -> do
-      recorded <- G.recordUsing W.indexedTextLimits wanted reads True (checkedRawValue references group fragment) session
-      ioReturn (mapEither (\entry -> (entry, cached)) recorded)
+      hashedMode <- hashRawReads references
+      case hashedMode of
+        Left e -> ioReturn (Left e)
+        Right mode -> do
+          recorded <- G.recordUsing W.indexedTextLimits wanted reads True (checkedRawValue (rawPayloadRefs mode references) group fragment) session
+          ioReturn (mapEither (\entry -> (entry, cached)) recorded)
     Right template@(TemplateInfo identity _ _ _ _) -> do
       encoded <- case M.lookup compareString identity cached of
         Just payload -> ioReturn (Right payload)
@@ -307,16 +390,21 @@ recordRaw info declarations cached wanted reads references group fragment sessio
 
 loadRaw info declarations readBytes digest references group env slots prepared owners names =
   case info of
-    Left _ ->
-      Open.decodeTrustedIdsFrom
-        readBytes
-        digest
-        references
-        "raw"
-        group
-        env
-        (Source.expectedParameters slots prepared)
-        (zip owners names)
+    Left _ -> do
+      hashedMode <- hashRawReads references
+      case hashedMode of
+        Left e -> ioReturn (Left e)
+        Right mode ->
+          Open.decodeTrustedIdsWithModeFrom
+            (rawExpectedDigest mode)
+            readBytes
+            digest
+            references
+            "raw"
+            group
+            env
+            (Source.expectedParameters slots prepared)
+            (zip owners names)
     Right (TemplateInfo identity parameters members canonicalParameters canonicalMembers) -> do
       loaded <-
         Open.decodeTrustedIdsFrom
@@ -409,6 +497,51 @@ demandBindings scope initial =
         Just contract -> Right (contractValue contract)
     )
 
+demandBindingsIndexed scope initial declNodes paramInv ids session =
+  let collect active nodes params reversed remaining = case remaining of
+        [] -> ioReturn (Right (reverse reversed, nodes, params, active))
+        identity : rest ->
+          let slotId = V.toInt identity
+           in case IM.lookup slotId nodes of
+                Just node -> collect active nodes params (node : reversed) rest
+                Nothing ->
+                  let key = bindingKey scope identity
+                   in case M.lookup compareString key (G.currentNodes active) of
+                        Just node ->
+                          let nextNodes = IM.insert slotId node nodes
+                              nextParams = case M.lookup Source.compareDecl identity initial of
+                                Just contract -> Open.insertParameterInventory (Source.declName scope identity) (Source.contractType contract) params
+                                Nothing -> params
+                           in seq nextNodes (seq nextParams (collect active nextNodes nextParams (node : reversed) rest))
+                        Nothing -> case M.lookup Source.compareDecl identity initial of
+                          Nothing -> ioReturn (Left "query dependency is not available")
+                          Just contract -> do
+                            recorded <- recordInput key (contractValue contract) active
+                            case recorded of
+                              Left e -> ioReturn (Left e)
+                              Right (node, next) ->
+                                let nextNodes = IM.insert slotId node nodes
+                                    nextParams = Open.insertParameterInventory (Source.declName scope identity) (Source.contractType contract) params
+                                 in seq nextNodes (seq nextParams (collect next nextNodes nextParams (node : reversed) rest))
+   in collect session declNodes paramInv [] ids
+
+demandInputsIndexed newtypes scope initial declNodes paramInv slots declarations session = do
+  candidates <- demandBindingsIndexed scope initial declNodes paramInv (Source.candidateIds slots) session
+  case candidates of
+    Left e -> ioReturn (Left e)
+    Right (candidateNodes, nodes1, params1, first) -> do
+      parameters <- demandBindingsIndexed scope initial nodes1 params1 (Source.parameterIds slots) first
+      case parameters of
+        Left e -> ioReturn (Left e)
+        Right (bindingNodes, nodes2, params2, second) -> do
+          datatypes <-
+            demandNodes
+              (compose datatypeKey D.datatypeName)
+              (compose Right (datatypeInputValue newtypes))
+              declarations
+              second
+          ioReturn (mapEither (\(dataNodes, ready) -> (candidateNodes, bindingNodes, dataNodes, nodes2, params2, ready)) datatypes)
+
 demandInputs newtypes scope initial slots declarations session = do
   candidates <- demandBindings scope initial (Source.candidateIds slots) session
   case candidates of
@@ -439,6 +572,11 @@ candidateMetadata protected (role, name, _) =
   Q.node
     "candidate"
     [Q.encodeRole role, name, Q.boolean (elem eqString name protected)]
+
+candidateMetadataSet protectedSet (role, name, _) =
+  Q.node
+    "candidate"
+    [Q.encodeRole role, name, Q.boolean (Set.member compareString name protectedSet)]
 
 -- One preceding finite syntax pair, never a declaration identity or a
 -- checked result. SourceKey retains exact encoded leaves, including double
@@ -1404,10 +1542,12 @@ preparedReadingWithRegistry registryMetadata owned readTable create previous slo
           && not stackSites
       member = Q.referenceFileMemberIn indexed derived owned table
       token = Q.referenceToken table
-      candidate protected (role, n, _) =
-        Q.node
-          "candidate"
-          [Q.encodeRole role, token n, Q.boolean (elem eqString n protected)]
+      candidate protected =
+        let protectedSet = Set.fromList compareString protected
+         in \(role, n, _) ->
+              Q.node
+                "candidate"
+                [Q.encodeRole role, token n, Q.boolean (Set.member compareString n protectedSet)]
       original = map member source
       lowered = map member checked
       names = Q.referenceDefinitions table
@@ -1630,6 +1770,235 @@ hashRebuiltFresh value = do
   hashed <- hashRebuiltValue value
   ioReturn (mapEither (\digest -> (digest, Just (RebuiltHash value digest))) hashed)
 
+valueMix :: Int -> Int -> Int
+valueMix h w = andInt (xorInt (h * 1099511628211) w) 4611686018427387903
+
+data ValueScalar
+  = NoValueScalar
+  | OneValueScalar Int
+  | ManyValueScalars
+
+boundedValueSpine :: Int -> [W.Value] -> Bool
+boundedValueSpine limit values = case values of
+  [] -> True
+  _ : rest ->
+    if limit <= 0
+      then False
+      else boundedValueSpine (limit - 1) rest
+
+-- Preserve Bitstream's deferred first-scalar contract: first VInt and first
+-- VBits stay lazy until a second scalar of the same kind appears or until
+-- every tag, spine and text bound in the tree has passed.
+strictValueKey ::
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  ValueScalar ->
+  ValueScalar ->
+  W.Value ->
+  Maybe (Int, Int, ValueScalar, ValueScalar)
+strictValueKey maxDepth depth budget acc dInt dBits value =
+  if depth > maxDepth || budget <= 0
+    then Nothing
+    else case value of
+      W.VInt n -> case dInt of
+        NoValueScalar ->
+          let h = valueMix acc 1
+           in seq h (Just (h, budget - 1, OneValueScalar n, dBits))
+        OneValueScalar v0 ->
+          seq
+            v0
+            ( let h = valueMix (valueMix (valueMix acc 1) v0) n
+               in seq h (Just (h, budget - 1, ManyValueScalars, dBits))
+            )
+        ManyValueScalars ->
+          let h = valueMix (valueMix acc 1) n
+           in seq h (Just (h, budget - 1, ManyValueScalars, dBits))
+      W.VBits b -> case dBits of
+        NoValueScalar ->
+          let h = valueMix acc 2
+           in seq h (Just (h, budget - 1, dInt, OneValueScalar b))
+        OneValueScalar b0 ->
+          seq
+            b0
+            ( let h = valueMix (valueMix (valueMix acc 2) b0) b
+               in seq h (Just (h, budget - 1, dInt, ManyValueScalars))
+            )
+        ManyValueScalars ->
+          let h = valueMix (valueMix acc 2) b
+           in seq h (Just (h, budget - 1, dInt, ManyValueScalars))
+      W.VText text ->
+        let len = stringLength text
+         in if len > 256
+              then Nothing
+              else
+                let bytes = stringUtf8Length text
+                 in if bytes > 1024
+                      then Nothing
+                      else
+                        let h0 = valueMix (valueMix acc 3) len
+                            h1 = if len > 0 then valueMix h0 (stringCodeAt text 0) else h0
+                            h2 = if len > 1 then valueMix h1 (stringCodeAt text (len - 1)) else h1
+                         in seq h2 (Just (h2, budget - 1, dInt, dBits))
+      W.VNode tag children ->
+        if tag < 0 || tag > 2147483647
+          then Nothing
+          else
+            let childBudget = budget - 1
+             in if not (boundedValueSpine childBudget children)
+                  then Nothing
+                  else
+                    let h0 = valueMix (valueMix acc 4) tag
+                     in seq h0 (strictValueChildren maxDepth (depth + 1) childBudget h0 dInt dBits children)
+
+strictValueChildren ::
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  ValueScalar ->
+  ValueScalar ->
+  [W.Value] ->
+  Maybe (Int, Int, ValueScalar, ValueScalar)
+strictValueChildren maxDepth depth budget acc dInt dBits values = case values of
+  [] -> Just (acc, budget, dInt, dBits)
+  value : rest -> case strictValueKey maxDepth depth budget acc dInt dBits value of
+    Nothing -> Nothing
+    Just (nextAcc, nextBudget, nextInt, nextBits) ->
+      seq
+        nextAcc
+        (seq nextBudget (strictValueChildren maxDepth depth nextBudget nextAcc nextInt nextBits rest))
+
+strictValueHash :: Int -> Int -> W.Value -> Maybe Int
+strictValueHash maxDepth budget value =
+  case strictValueKey maxDepth 1 budget 1469598103934665603 NoValueScalar NoValueScalar value of
+    Nothing -> Nothing
+    Just (h0, _, dInt, dBits) ->
+      let h1 = case dInt of OneValueScalar v0 -> seq v0 (valueMix h0 v0); _ -> h0
+          h2 = case dBits of OneValueScalar b0 -> seq b0 (valueMix h1 b0); _ -> h1
+       in seq h1 (seq h2 (Just h2))
+
+strictRebuiltKey :: Int -> Int -> Int -> Int -> W.Value -> Maybe (Int, Int, Int)
+strictRebuiltKey depth budget scalars acc value =
+  if depth > 8 || budget <= 0
+    then Nothing
+    else case value of
+      W.VText text ->
+        let len = stringLength text
+         in if len > 256 || len > scalars
+              then Nothing
+              else
+                let h0 = valueMix (valueMix acc 3) len
+                    h1 = if len > 0 then valueMix h0 (stringCodeAt text 0) else h0
+                    h2 = if len > 1 then valueMix h1 (stringCodeAt text (len - 1)) else h1
+                 in seq h2 (Just (h2, budget - 1, scalars - len))
+      W.VNode tag children ->
+        if tag < 0 || tag > 2147483647
+          then Nothing
+          else
+            let h0 = valueMix (valueMix acc 4) tag
+             in seq h0 (strictRebuiltChildren (depth + 1) (budget - 1) scalars h0 children)
+      _ -> Nothing
+
+strictRebuiltChildren :: Int -> Int -> Int -> Int -> [W.Value] -> Maybe (Int, Int, Int)
+strictRebuiltChildren depth budget scalars acc values = case values of
+  [] -> Just (acc, budget, scalars)
+  value : rest -> case strictRebuiltKey depth budget scalars acc value of
+    Nothing -> Nothing
+    Just (nextAcc, nextBudget, nextScalars) ->
+      seq
+        nextAcc
+        ( seq
+            nextBudget
+            (seq nextScalars (strictRebuiltChildren depth nextBudget nextScalars nextAcc rest))
+        )
+
+lookupRebuiltBucket :: W.Value -> [RebuiltHash] -> Maybe RebuiltHash
+lookupRebuiltBucket value entries = case entries of
+  [] -> Nothing
+  entry@(RebuiltHash old _) : rest ->
+    if sameRebuiltText old value then Just entry else lookupRebuiltBucket value rest
+
+hashRebuiltMemo :: Bool -> RebuiltMemo -> W.Value -> IO (Either String (String, RebuiltMemo))
+hashRebuiltMemo shared memo@(RebuiltMemo emptySlot count table) value =
+  if shared
+    then case emptySlot of
+      Just (RebuiltHash old digest) ->
+        if sameRebuiltText old value
+          then ioReturn (Right (digest, memo))
+          else do
+            hashed <- hashRebuiltValue value
+            ioReturn (mapEither (\d -> (d, RebuiltMemo (Just (RebuiltHash value d)) count table)) hashed)
+      Nothing -> do
+        hashed <- hashRebuiltValue value
+        ioReturn (mapEither (\d -> (d, RebuiltMemo (Just (RebuiltHash value d)) count table)) hashed)
+    else
+      if not (smallRebuiltLimits W.defaultLimits)
+        then do
+          hashed <- hashRebuiltValue value
+          ioReturn (mapEither (\digest -> (digest, memo)) hashed)
+        else
+          if count == 0
+            then do
+              hashed <- hashRebuiltValue value
+              ioReturn
+                ( mapEither
+                    ( \digest ->
+                        let nextMemo = case strictRebuiltKey 1 64 16384 1469598103934665603 value of
+                              Just (key, _, _) ->
+                                let nextTable = IM.insert key [RebuiltHash value digest] table
+                                 in seq nextTable (RebuiltMemo emptySlot 1 nextTable)
+                              Nothing -> memo
+                         in (digest, nextMemo)
+                    )
+                    hashed
+                )
+            else case strictRebuiltKey 1 64 16384 1469598103934665603 value of
+              Nothing -> do
+                hashed <- hashRebuiltValue value
+                ioReturn (mapEither (\digest -> (digest, memo)) hashed)
+              Just (key, _, _) ->
+                let bucket = case IM.lookup key table of Just xs -> xs; Nothing -> []
+                 in case lookupRebuiltBucket value bucket of
+                      Just (RebuiltHash _ digest) -> ioReturn (Right (digest, memo))
+                      Nothing -> do
+                        hashed <- hashRebuiltValue value
+                        ioReturn
+                          ( mapEither
+                              ( \digest ->
+                                  let nextMemo =
+                                        if count < 48 && length bucket < 4
+                                          then
+                                            let nextCount = count + 1
+                                                nextTable = IM.insert key (RebuiltHash value digest : bucket) table
+                                             in seq nextCount (seq nextTable (RebuiltMemo emptySlot nextCount nextTable))
+                                          else memo
+                                   in (digest, nextMemo)
+                              )
+                              hashed
+                          )
+
+recordScopeMemo shared previous identity reads value session = do
+  hashed <- hashRebuiltMemo shared previous value
+  ioReturn
+    ( mapEither
+        ( \(digest, cached) ->
+            let fresh = G.QueryNode identity digest reads Nothing
+                recorded =
+                  if shared
+                    then case M.lookup compareString identity (G.currentNodes session) of
+                      Just old ->
+                        if G.sameNode old fresh
+                          then (old, session)
+                          else G.recordDigest identity reads Nothing digest Nothing session
+                      Nothing -> G.recordDigest identity reads Nothing digest Nothing session
+                    else G.recordDigest identity reads Nothing digest Nothing session
+             in (recorded, cached)
+        )
+        hashed
+    )
+
 recordRebuiltCached = recordScopeCached False
 
 recordScopeCached shared previous identity reads value session = do
@@ -1701,7 +2070,9 @@ preparedInputForWithRegistry registryMetadata owned readTable previous slots pre
                 )
 
 scopeInventory prepared = case Source.groupEvidenceCandidates prepared of
-  (candidates, protected) -> W.VNode 422 (map (\candidate -> W.VText (candidateMetadata protected candidate)) candidates)
+  (candidates, protected) ->
+    let protectedSet = Set.fromList compareString protected
+     in W.VNode 422 (map (\candidate -> W.VText (candidateMetadataSet protectedSet candidate)) candidates)
 
 scopeValue inventoryValue dependencies =
   W.VNode
@@ -1924,9 +2295,6 @@ startGroupWithRegistry registryMetadata memberFile newtypes scriptEntry begin ow
     Left e -> ioReturn (Left e)
     Right session -> do
       let initial = Source.checkedIndexed contracts
-          parameterFields =
-            Open.parameterInventory
-              (map (\(i, c) -> (Source.declName (Source.checkedScope contracts) i, Source.contractType c)) (M.toList initial))
       G.elapsed statistics 0 graphStarted
       runCheckedGroupsWithFiles
         memberFile
@@ -1941,9 +2309,9 @@ startGroupWithRegistry registryMetadata memberFile newtypes scriptEntry begin ow
         (Separate.compactOpenGroupName crateId)
         inventory
         initial
-        (Nothing, Nothing)
+        (emptyRebuiltMemo, emptyRebuiltMemo)
         groups
-        (State session contracts (InferenceCaches (Open.declarationInventory datatypes) parameterFields M.empty M.empty M.empty Nothing Nothing Nothing registryMetadata) [] 0 0 [] statistics)
+        (State session contracts (InferenceCaches (Open.declarationInventory datatypes) Open.emptyParameterInventory M.empty M.empty M.empty emptyContractHashTable Nothing emptyEvidenceTable registryMetadata IM.empty) [] 0 0 [] statistics)
 
 runGroups verify audit crateId = runGroupsWithOwner verify audit (Separate.compactOpenGroupName crateId)
 
@@ -1958,7 +2326,7 @@ data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck | Gro
 data CheckedStep
   = ReplayOrdinary
   | RefinedSteps [([V.Index Declaration], Source.CheckedContracts -> Either String Source.PreparedGroup)]
-  | CheckedStep (Maybe RebuiltHash, Maybe RebuiltHash) State
+  | CheckedStep (RebuiltMemo, RebuiltMemo) State
 
 -- Diagnostic source locations are shared with Bootstrap.CrateQuery so both
 -- open-group CrateSession and legacy Crate producers emit identical locations.
@@ -2044,7 +2412,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
         LocalEvidenceCheck -> isJust (Source.groupAuthority prepared)
         _ -> False
    in case state of
-        State session contracts (InferenceCaches declarationFields parameterFields contexts templates payloads contractHash preparedCache evidenceMemo registryMetadata) objects inferred reused reports statistics ->
+        State session contracts (InferenceCaches declarationFields parameterFields contexts templates payloads contractHash preparedCache evidenceMemo registryMetadata declNodes) objects inferred reused reports statistics ->
           let scope = Source.checkedScope contracts; names = map (Source.declName scope) owners
            in do
                 let declarations =
@@ -2055,10 +2423,10 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                     group = groupName names
                     rawKey = groupKey InferQuery slots
                 graphStarted <- G.clock statistics
-                demanded <- demandInputs newtypes scope initial slots declarations session
+                demanded <- demandInputsIndexed newtypes scope initial declNodes parameterFields slots declarations session
                 case demanded of
                   Left e -> ioReturn (Left e)
-                  Right (candidateNodes, bindingNodes, dataNodes, ready) -> do
+                  Right (candidateNodes, bindingNodes, dataNodes, declNodes1, parameterFields1, ready) -> do
                     source <- preparedInputForWithRegistry registryMetadata owned (Q.referenceTableReading (occurrences True)) preparedCache slots prepared ready
                     case source of
                       Left e -> ioReturn (Left e)
@@ -2068,12 +2436,12 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                             sharedScope = sharedInventory && null (Source.candidateIds slots)
                             inventoryKey = if sharedInventory then emptyInventoryKey else G.inputKey (groupKey ScopeInventoryQuery slots)
                             scopeKey = if sharedScope then emptyScopeKey else groupKey ScopeQuery slots
-                        scopeInput <- recordScopeCached sharedInventory (fst scopeHashes) inventoryKey [] inventoryValue first
+                        scopeInput <- recordScopeMemo sharedInventory (fst scopeHashes) inventoryKey [] inventoryValue first
                         case scopeInput of
                           Left e -> ioReturn (Left e)
                           Right ((scopeLeaf, second), inventoryHash) -> do
                             scoped <-
-                              recordScopeCached
+                              recordScopeMemo
                                 sharedScope
                                 (snd scopeHashes)
                                 scopeKey
@@ -2085,13 +2453,15 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                               Right ((scopeNode, third), scopeHash) -> do
                                 let dataIdentity = Separate.pack (map G.nodeHash dataNodes)
                                     environment = case M.lookup compareString dataIdentity contexts of
-                                      Just env -> Right env
-                                      Nothing -> mapEither (Open.withParameterInventory parameterFields) (Open.environmentFrom declarationFields declarations)
+                                      Just baseEnv -> Right (Open.withParameterInventory parameterFields1 baseEnv, contexts)
+                                      Nothing ->
+                                        mapEither
+                                          (\baseEnv -> (Open.withParameterInventory parameterFields1 baseEnv, M.insert compareString dataIdentity baseEnv contexts))
+                                          (Open.environmentFrom declarationFields declarations)
                                 case environment of
                                   Left e -> ioReturn (Left e)
-                                  Right env -> do
-                                    let currentContexts = M.insert compareString dataIdentity env contexts
-                                        indexed = Source.indexedMembers slots prepared
+                                  Right (env, currentContexts) -> do
+                                    let indexed = Source.indexedMembers slots prepared
                                         currentParameters = Source.expectedParameters slots prepared
                                         template =
                                           if Source.usesIndexedTerms scope
@@ -2204,12 +2574,14 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                               Left e -> rejectDiagnostic e
                                               Right finish -> do
                                                 evidence <-
-                                                  resolveRequestsBatch
+                                                  resolveRequestsBatchTable
+                                                    evidenceReadsFramingLimit
                                                     evidenceMemo
                                                     trial
                                                     env
                                                     slots
                                                     (G.edge scopeNode : dataEdges)
+                                                    (G.nodeHash scopeNode)
                                                     (Source.openFinishRequestBatch finish)
                                                     fourth
                                                 case evidence of
@@ -2230,11 +2602,11 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                 -- between demandInputs and finalization replaces a
                                                                 -- current Binding. Preserve exact order and multiplicity.
                                                                 if eqList (\a b -> Source.compareDecl a b == 0) ids (Source.parameterIds slots)
-                                                                  then ioReturn (Right (bindingNodes, afterEvidence))
-                                                                  else demandBindings scope initial ids afterEvidence
+                                                                  then ioReturn (Right (bindingNodes, declNodes1, parameterFields1, afterEvidence))
+                                                                  else demandBindingsIndexed scope initial declNodes1 parameterFields1 ids afterEvidence
                                                             case demanded of
                                                               Left e -> ioReturn (Left e)
-                                                              Right (finalBindings, afterInputs) -> do
+                                                              Right (finalBindings, declNodes2, parameterFields2, afterInputs) -> do
                                                                 let bindingEdges = map G.edge finalBindings
                                                                     finalRefs = append bindingEdges dataEdges
                                                                     reads =
@@ -2245,8 +2617,9 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                 supplied <- case content of
                                                                   Left e -> ioReturn (Left e)
                                                                   Right hash ->
-                                                                    recordCheckedFinish
+                                                                    recordCheckedFinishTable
                                                                       contractHash
+                                                                      declNodes2
                                                                       slots
                                                                       group
                                                                       hash
@@ -2260,7 +2633,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                       afterInputs
                                                                 case supplied of
                                                                   Left e -> ioReturn (Left e)
-                                                                  Right (next, nextContractHash) -> do
+                                                                  Right (next, nextContractHash, nextDeclNodes) -> do
                                                                     G.elapsed statistics 3 finishStarted
                                                                     ioReturn
                                                                       ( Right
@@ -2269,7 +2642,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                               ( State
                                                                                   next
                                                                                   (Source.publishContracts contracts delta)
-                                                                                  (InferenceCaches declarationFields parameterFields currentContexts nextTemplates nextPayloads nextContractHash nextPreparedCache nextEvidenceMemo registryMetadata)
+                                                                                  (InferenceCaches declarationFields parameterFields2 currentContexts nextTemplates nextPayloads nextContractHash nextPreparedCache nextEvidenceMemo registryMetadata nextDeclNodes)
                                                                                   ((group, final, map fst delta) : objects)
                                                                                   (inferred + if hit then 0 else 1)
                                                                                   (reused + if hit then 1 else 0)
@@ -2378,6 +2751,119 @@ encodeContractsCached previous entries = case entries of
       Right (digest, next) -> do
         following <- encodeContractsCached next rest
         ioReturn (mapEither (\(values, final) -> ((i, digest) : values, final)) following)
+
+lookupContractBucket :: W.Value -> [ContractHash] -> Maybe ContractHash
+lookupContractBucket value entries = case entries of
+  [] -> Nothing
+  entry@(ContractHash old _) : rest ->
+    if sameContractValue old value then Just entry else lookupContractBucket value rest
+
+hashContractTable :: ContractHashTable -> W.Value -> IO (Either String (String, ContractHashTable))
+hashContractTable memo@(ContractHashTable count table) value =
+  if count == 0
+    then do
+      hashed <- G.hashValue value
+      ioReturn
+        ( mapEither
+            ( \digest ->
+                let nextMemo = case strictValueHash 16 96 value of
+                      Just key ->
+                        let nextTable = IM.insert key [ContractHash value digest] table
+                         in seq nextTable (ContractHashTable 1 nextTable)
+                      Nothing -> memo
+                 in (digest, nextMemo)
+            )
+            hashed
+        )
+    else case strictValueHash 16 96 value of
+      Nothing -> do
+        hashed <- G.hashValue value
+        ioReturn (mapEither (\digest -> (digest, memo)) hashed)
+      Just key ->
+        let bucket = case IM.lookup key table of Just xs -> xs; Nothing -> []
+         in case lookupContractBucket value bucket of
+              Just (ContractHash _ digest) -> ioReturn (Right (digest, memo))
+              Nothing -> do
+                hashed <- G.hashValue value
+                ioReturn
+                  ( mapEither
+                      ( \digest ->
+                          let nextMemo =
+                                if count < 128 && length bucket < 4
+                                  then
+                                    let nextCount = count + 1
+                                        nextTable = IM.insert key (ContractHash value digest : bucket) table
+                                     in seq nextCount (seq nextTable (ContractHashTable nextCount nextTable))
+                                  else memo
+                           in (digest, nextMemo)
+                      )
+                      hashed
+                  )
+
+encodeContractsTable :: ContractHashTable -> [(V.Index Declaration, Source.SourceContract)] -> IO (Either String ([(V.Index Declaration, String)], ContractHashTable))
+encodeContractsTable initialMemo entries =
+  let go memo acc remaining = case remaining of
+        [] -> ioReturn (Right (reverse acc, memo))
+        (i, contract) : rest -> do
+          hashed <- hashContractTable memo (contractValue contract)
+          case hashed of
+            Left message -> ioReturn (Left message)
+            Right (digest, next) -> go next ((i, digest) : acc) rest
+   in go initialMemo [] entries
+
+recordCheckedFinishTable previous declNodes slots group fragmentHash body rawNode rawRefs finalRefs evidence delta reads session =
+  case (body, delta, evidence) of
+    (Source.KeepRawBody, [(i, contract)], []) ->
+      if eqString fragmentHash (G.nodeHash rawNode) && eqList (eqPair eqString eqString) rawRefs finalRefs
+        then do
+          hashed <- hashContractTable previous (contractValue contract)
+          ioReturn
+            ( mapEither
+                ( \(digest, next) ->
+                    let recorded =
+                          G.recordDigest
+                            (bindingKey (Source.slotScope slots) i)
+                            reads
+                            Nothing
+                            digest
+                            Nothing
+                            session
+                        nextNodes = IM.insert (V.toInt i) (fst recorded) declNodes
+                     in seq nextNodes (snd recorded, next, nextNodes)
+                )
+                hashed
+            )
+        else recordFinishTable previous declNodes slots group fragmentHash delta reads session
+    _ -> recordFinishTable previous declNodes slots group fragmentHash delta reads session
+
+recordFinishTable previous declNodes slots group fragmentHash delta reads session = do
+  encoded <- encodeContractsTable previous (sortedDelta slots delta)
+  case encoded of
+    Left e -> ioReturn (Left e)
+    Right (entries, nextHash) -> do
+      let scope = Source.slotScope slots
+          contracts = map (\(i, digest) -> (Source.declName scope i, digest)) entries
+          receipt = W.VNode 427 [W.VText group, W.VText fragmentHash, A.toList (A.toPair A.toText A.toText) contracts]
+          binding dependency (current, nodes) (i, digest) =
+            let recorded =
+                  G.recordDigest
+                    (bindingKey scope i)
+                    [dependency]
+                    Nothing
+                    digest
+                    Nothing
+                    current
+                nextNodes = IM.insert (V.toInt i) (fst recorded) nodes
+             in seq nextNodes (snd recorded, nextNodes)
+      recorded <- recordRebuilt (groupKey FinishQuery slots) reads receipt session
+      ioReturn
+        ( mapEither
+            ( \(finish, next) ->
+                case foldlStrict (binding (G.edge finish)) (next, declNodes) entries of
+                  (finalSession, finalNodes) -> (finalSession, nextHash, finalNodes)
+            )
+            recorded
+        )
 
 -- A singleton, unadapted result has no separate final body to persist.
 -- Its Binding records every dependency of the finalization provider, not
@@ -2732,6 +3218,235 @@ resolveRequestsBatchWith framingLimit memo trial env slots dependencies (Boundar
                             else record
                         Nothing -> record
              in walk retained requests session
+
+renameEvidenceMap :: Map XName XName -> XTerm -> XTerm
+renameEvidenceMap names proof =
+  Separate.mapTerm (\n -> M.findWithDefault X.compareName n n names) (\a -> a) proof
+
+lookupStoredEvidence :: W.Value -> [StoredEvidence] -> Maybe StoredEvidence
+lookupStoredEvidence goalValue entries = case entries of
+  [] -> Nothing
+  entry@(StoredEvidence saved _ _ _) : rest ->
+    if sameContractValue saved goalValue then Just entry else lookupStoredEvidence goalValue rest
+
+sameEvidenceBatch ::
+  EvidenceReadsMode ->
+  [(String, String)] ->
+  [Boundary.Candidate] ->
+  [(XName, XName)] ->
+  EvidenceBatchBucket ->
+  Bool
+sameEvidenceBatch mode refs candidates aliases (EvidenceBatchBucket oldMode oldRefs oldCandidates oldAliases _ _) =
+  sameEvidenceReadsMode oldMode mode
+    && sameEvidenceReads oldRefs refs
+    && eqList sameEvidenceCandidate oldCandidates candidates
+    && eqList (\a b -> sameEvidenceName (snd a) (snd b)) oldAliases aliases
+
+extractEvidenceBatch ::
+  EvidenceReadsMode ->
+  [(String, String)] ->
+  [Boundary.Candidate] ->
+  [(XName, XName)] ->
+  [EvidenceBatchBucket] ->
+  (Maybe EvidenceBatchBucket, [EvidenceBatchBucket])
+extractEvidenceBatch mode refs candidates aliases buckets =
+  let go acc remaining = case remaining of
+        [] -> (Nothing, reverse acc)
+        bucket : rest ->
+          if sameEvidenceBatch mode refs candidates aliases bucket
+            then (Just bucket, append (reverse acc) rest)
+            else go (bucket : acc) rest
+   in go [] buckets
+
+takeBounded :: forall a. Int -> [a] -> [a]
+takeBounded limit xs =
+  let go n acc remaining =
+        if n <= 0
+          then reverse acc
+          else case remaining of
+            [] -> reverse acc
+            x : rest -> go (n - 1) (x : acc) rest
+   in go limit [] xs
+
+lookupReadsDigest :: String -> Int -> [(String, String)] -> [ReadsDigestEntry] -> Maybe EvidenceReadsMode
+lookupReadsDigest scopeHash refLen refs entries = case entries of
+  [] -> Nothing
+  ReadsDigestEntry oldScope oldLen oldRefs oldMode : rest ->
+    if oldLen == refLen && eqString oldScope scopeHash && sameEvidenceReads oldRefs refs
+      then Just oldMode
+      else lookupReadsDigest scopeHash refLen refs rest
+
+evidenceBucketCount :: EvidenceBatchBucket -> Int
+evidenceBucketCount (EvidenceBatchBucket _ _ _ _ _ bCount) = bCount
+
+sumEvidenceBuckets :: [EvidenceBatchBucket] -> Int
+sumEvidenceBuckets = foldlStrict (\acc bucket -> acc + evidenceBucketCount bucket) 0
+
+resolveRequestsBatchTable ::
+  Int ->
+  EvidenceTable ->
+  Bool ->
+  Open.Environment ->
+  Source.GroupSlots ->
+  [(String, String)] ->
+  String ->
+  Boundary.RequestBatch ->
+  G.Session ->
+  IO (Either String ([(Int, Maybe XTerm)], [(String, String)], G.Session, EvidenceTable))
+resolveRequestsBatchTable framingLimit table@(EvidenceTable totalCount buckets readsMemo) trial env slots dependencies scopeHash (Boundary.RequestBatch candidates requests) session =
+  case requests of
+    [] -> ioReturn (Right ([], [], session, table))
+    _ -> case evidenceNames slots candidates of
+      Left e -> ioReturn (Left e)
+      Right aliases -> do
+        let refs = evidencePayloadReads dependencies
+            refLen = length refs
+        hashedReads <-
+          if not trial && framingLimit == evidenceReadsFramingLimit
+            then case lookupReadsDigest scopeHash refLen refs readsMemo of
+              Just oldMode -> ioReturn (Right (oldMode, readsMemo))
+              Nothing -> do
+                freshMode <- hashEvidenceReadsWith framingLimit refs
+                ioReturn
+                  ( mapEither
+                      (\m -> (m, takeBounded 8 (ReadsDigestEntry scopeHash refLen refs m : readsMemo)))
+                      freshMode
+                  )
+            else do
+              freshMode <- hashEvidenceReadsWith framingLimit refs
+              ioReturn (mapEither (\m -> (m, readsMemo)) freshMode)
+        case hashedReads of
+          Left e -> ioReturn (Left e)
+          Right (mode, nextReadsMemo) ->
+            let payloadRefs = evidencePayloadRefs mode refs
+                enabled = not trial && length candidates <= 128
+                extracted =
+                  if enabled
+                    then extractEvidenceBatch mode refs candidates aliases buckets
+                    else (Nothing, buckets)
+                (initialGoalMap, initialBucketCount, otherBuckets) = case extracted of
+                  (Just (EvidenceBatchBucket _ _ _ _ gMap bCount), rest) -> (gMap, bCount, rest)
+                  (Nothing, rest) -> (IM.empty, 0, rest)
+                forwardAliasMap = M.fromList X.compareName aliases
+                reverseAliasMap = M.fromList X.compareName (reverseEvidenceNames aliases)
+                group = groupIdentity slots
+                resolver =
+                  Evidence.indexedResolver
+                    (Open.dataEnvironment env)
+                    M.empty
+                    (map Boundary.candidateTriple candidates)
+                finishTable gMap bCount added =
+                  if trial
+                    then table
+                    else
+                      if not enabled
+                        then EvidenceTable totalCount buckets nextReadsMemo
+                        else
+                          if not added && isNothing (fst extracted)
+                            then EvidenceTable totalCount buckets nextReadsMemo
+                            else
+                              let updatedBucket = EvidenceBatchBucket mode refs candidates aliases gMap bCount
+                                  nextBuckets = takeBounded 6 (updatedBucket : otherBuckets)
+                                  nextTotal = sumEvidenceBuckets nextBuckets
+                               in seq nextTotal (EvidenceTable nextTotal nextBuckets nextReadsMemo)
+                walk gMap bCount curTotal added revAnswers revEdges remaining active = case remaining of
+                  [] ->
+                    ioReturn
+                      ( Right
+                          ( reverse revAnswers,
+                            reverse revEdges,
+                            active,
+                            finishTable gMap bCount added
+                          )
+                      )
+                  (ordinal, goal) : rest -> do
+                    let normal = Separate.normalType goal
+                        goalValue = A.toXType normal
+                        wanted = G.key "Evidence" (Separate.pack [group, showInt ordinal, Pretty.prettyType normal])
+                        validated = G.validateExpected wanted dependencies active
+                        previous = fst validated
+                        current = snd validated
+                        publish digest bytes = G.recordDigest wanted dependencies (Just digest) digest (Just bytes) current
+                        proceed proof nextMap nextBCount nextTotal nextAdded (node, updated) =
+                          seq
+                            nextMap
+                            ( seq
+                                nextBCount
+                                ( seq
+                                    nextTotal
+                                    ( walk
+                                        nextMap
+                                        nextBCount
+                                        nextTotal
+                                        nextAdded
+                                        ((ordinal, proof) : revAnswers)
+                                        (G.edge node : revEdges)
+                                        rest
+                                        updated
+                                    )
+                                )
+                            )
+                        fresh = case resolver goal of
+                          Left (Evidence.NoEntailment _) -> Right Nothing
+                          Left (Evidence.InvalidEvidence message) -> if trial then Right Nothing else Left message
+                          Right proof -> Right (Just proof)
+                        record allowInsert knownKey = case fresh of
+                          Left e -> ioReturn (Left e)
+                          Right proof -> do
+                            encoded <- G.encodeHashed (evidenceValue goal payloadRefs aliases proof)
+                            case encoded of
+                              Left e -> ioReturn (Left e)
+                              Right (digest, bytes) -> do
+                                memoRes <- case proof of
+                                  Just checked ->
+                                    if not allowInsert || not enabled || curTotal >= 256 || bCount >= 128
+                                      then ioReturn (gMap, bCount, curTotal, added)
+                                      else do
+                                        size <- lengthByteArray bytes
+                                        if size > 32768
+                                          then ioReturn (gMap, bCount, curTotal, added)
+                                          else
+                                            let keyOpt = case knownKey of
+                                                  Just k -> Just k
+                                                  Nothing -> strictValueHash 16 96 goalValue
+                                             in ioReturn
+                                                  ( case keyOpt of
+                                                      Just goalKey ->
+                                                        let bucketList = case IM.lookup goalKey gMap of Just xs -> xs; Nothing -> []
+                                                         in if length bucketList < 4
+                                                              then
+                                                                let stored = StoredEvidence goalValue (renameEvidenceMap forwardAliasMap checked) digest bytes
+                                                                 in (IM.insert goalKey (stored : bucketList) gMap, bCount + 1, curTotal + 1, True)
+                                                              else (gMap, bCount, curTotal, added)
+                                                      Nothing -> (gMap, bCount, curTotal, added)
+                                                  )
+                                  Nothing -> ioReturn (gMap, bCount, curTotal, added)
+                                case memoRes of
+                                  (nextMap, nextBCount, nextTotal, nextAdded) ->
+                                    proceed proof nextMap nextBCount nextTotal nextAdded (publish digest bytes)
+                    cached <- case previous of
+                      Nothing -> ioReturn (Left "dirty evidence query")
+                      Just node -> case G.nodePayload node of
+                        Nothing -> ioReturn (Left "missing evidence payload")
+                        Just digest -> do
+                          read <- G.readPayloadValue current digest
+                          ioReturn (bindEither read (\graph -> decodeEvidenceWith mode graph goal dependencies aliases))
+                    case cached of
+                      Right proof -> case previous of
+                        Just node -> proceed proof gMap bCount curTotal added (node, current)
+                        Nothing -> ioReturn (Left "evidence validation invariant")
+                      Left _ ->
+                        if enabled && bCount > 0
+                          then case strictValueHash 16 96 goalValue of
+                            Nothing -> record False Nothing
+                            Just goalKey ->
+                              let bucketList = case IM.lookup goalKey gMap of Just xs -> xs; Nothing -> []
+                               in case lookupStoredEvidence goalValue bucketList of
+                                    Just (StoredEvidence _ canonicalProof digest bytes) ->
+                                      proceed (Just (renameEvidenceMap reverseAliasMap canonicalProof)) gMap bCount curTotal added (publish digest bytes)
+                                    Nothing -> record True (Just goalKey)
+                          else record enabled Nothing
+             in walk initialGoalMap initialBucketCount totalCount False [] [] requests session
 
 -- The standalone source-root boundary publishes only after every SCC has
 -- completed. CrateSession uses compile/result and owns the later IO boundary.

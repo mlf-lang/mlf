@@ -15,6 +15,8 @@ module Bootstrap.OpenFragment
     DeclarationInventory,
     declarationInventory,
     ParameterInventory,
+    emptyParameterInventory,
+    insertParameterInventory,
     parameterInventory,
     withParameterInventory,
     environmentFrom,
@@ -38,9 +40,11 @@ module Bootstrap.OpenFragment
     encodeBody,
     encodeRaw,
     encodeCheckedRaw,
+    rawReadsDigestKey,
     decodeTrusted,
     decodeTrustedIds,
     decodeTrustedIdsFrom,
+    decodeTrustedIdsWithModeFrom,
     audit,
     closedTerm,
     fresh,
@@ -63,6 +67,10 @@ module Bootstrap.OpenFragment
     withMetadataReceipt,
     cachedMetadata,
     cachedMetadataReceipt,
+    SyntaxMemo,
+    emptySyntaxMemo,
+    hashSyntaxBudget,
+    hashSyntaxMemo,
   )
 where
 
@@ -141,6 +149,15 @@ environmentFrom (DeclarationInventory table) ds =
 -- for this compilation. A hit changes neither checking nor the parameter list.
 data ParameterInventory
   = ParameterInventory (Map String (XType, Separate.FingerprintEncoding))
+
+emptyParameterInventory :: ParameterInventory
+emptyParameterInventory = ParameterInventory M.empty
+
+insertParameterInventory :: String -> XType -> ParameterInventory -> ParameterInventory
+insertParameterInventory hint ty (ParameterInventory table) =
+  if M.member compareString hint table
+    then ParameterInventory table
+    else ParameterInventory (M.insert compareString hint (ty, parameterSuffix hint ty) table)
 
 parameterInventory entries =
   ParameterInventory
@@ -1243,9 +1260,15 @@ compactCheckedBody term = case term of
   XLet _ value body -> compactCheckedBody value || compactCheckedBody body
   _ -> False
 
+rawReadsDigestKey :: String
+rawReadsDigestKey = QueryGraph.key "RawReadsDigest" ""
+
 encodeRawWith spines references stage name fragment =
   let envelope record = W.VNode 425 [references, record]
-      ordinary = encodeBody stage name fragment
+      ordinary =
+        if spines
+          then bodyRecordCompactWithStamp 445 (fingerprint fragment) stage name fragment (bodyValue fragment)
+          else encodeBody stage name fragment
       choose = case selectedStorage spines fragment of
         Nothing -> ordinary
         Just (version, term) ->
@@ -1259,7 +1282,7 @@ encodeRawWith spines references stage name fragment =
    in -- The ordinary record writes its header and logical fingerprint before
       -- its term. Inspect literal runs only after those earlier fields succeed.
       if spines && eqString stage "raw" && compactCheckedBody (body fragment)
-        then envelope (bodyRecordWithStamp 443 "" stage name fragment (bodyValue fragment))
+        then envelope (bodyRecordCompactWithStamp 444 "" stage name fragment (bodyValue fragment))
         else envelope (seq stage (seq name (seq (fingerprint fragment) choose)))
 
 bodyRecord tag stage name fragment term =
@@ -1274,6 +1297,18 @@ bodyRecordWithStamp tag saved stage name fragment term =
       Structure.toList
         (Structure.toPair Structure.toXName (\p -> W.VText p))
         (map (\(n, _) -> (n, X.nameHint n)) (parameters fragment)),
+      term,
+      Structure.toList (Structure.toPair Structure.toXName Structure.toStoredXType) (bindings fragment),
+      Structure.toList Structure.toXName (usedParameters fragment)
+    ]
+
+bodyRecordCompactWithStamp tag saved stage name fragment term =
+  W.VNode
+    tag
+    [ W.VText stage,
+      W.VText name,
+      W.VText saved,
+      Structure.toList Structure.toXName (map fst (parameters fragment)),
       term,
       Structure.toList (Structure.toPair Structure.toXName Structure.toStoredXType) (bindings fragment),
       Structure.toList Structure.toXName (usedParameters fragment)
@@ -1311,7 +1346,20 @@ decodeTrustedIdsFrom ::
   [(V.Index Declaration, String, XType)] ->
   [(V.Index Declaration, String)] ->
   IO (Either String Fragment)
-decodeTrustedIdsFrom acquire expected references stage name env expectedParameters expectedMembers = do
+decodeTrustedIdsFrom = decodeTrustedIdsWithModeFrom Nothing
+
+decodeTrustedIdsWithModeFrom ::
+  Maybe String ->
+  IO (Either String ByteArray) ->
+  String ->
+  [(String, String)] ->
+  String ->
+  String ->
+  Environment ->
+  [(V.Index Declaration, String, XType)] ->
+  [(V.Index Declaration, String)] ->
+  IO (Either String Fragment)
+decodeTrustedIdsWithModeFrom expectedDigest acquire expected references stage name env expectedParameters expectedMembers = do
   acquired <- acquire
   case acquired of
     Left message -> ioReturn (Left message)
@@ -1334,45 +1382,69 @@ decodeTrustedIdsFrom acquire expected references stage name env expectedParamete
                         graph
                         rs
                     saved <- Structure.expectList (Structure.expectPair Structure.expectText Structure.expectText) values
-                    ensure (eqList (eqPair eqString eqString) saved references) "open fragment environment version mismatch"
+                    let matchesReferences = case saved of
+                          [(k, d)] ->
+                            if eqString k rawReadsDigestKey
+                              then
+                                QueryGraph.validHash d
+                                  && case expectedDigest of
+                                    Just want -> eqString d want
+                                    Nothing -> False
+                              else eqList (eqPair eqString eqString) saved references
+                          _ ->
+                            not (any (\(k, _) -> eqString k rawReadsDigestKey) saved)
+                              && eqList (eqPair eqString eqString) saved references
+                    ensure matchesReferences "open fragment environment version mismatch"
                     Right record
                   _ -> Left "open fragment environment record missing"
                 value <- W.lookupGraphNode graph record
                 case value of
                   W.GNode tag [s, n, h, ps, t, bs, uses] -> do
                     ensure
-                      (tag == 400 || tag == 440 || tag == 441 || tag == 442 || tag == 443)
+                      (tag == 400 || tag == 440 || tag == 441 || tag == 442 || tag == 443 || tag == 444 || tag == 445)
                       "unknown open fragment storage; rebuild cache"
                     savedStage <- textAt graph s
                     savedName <- textAt graph n
                     savedStamp <- textAt graph h
                     ensure (eqString savedStage stage && eqString savedName name) "open fragment stage/owner mismatch"
-                    rawParameters <-
-                      decodedList
-                        (Structure.ShapePair Structure.ShapeXName Structure.ShapeText)
-                        graph
-                        ps
-                    pairs <- traverseEither (Structure.expectPair Structure.expectXName Structure.expectText) rawParameters
-                    ensure (length pairs == length expectedParameters) "open fragment dependency inventory mismatch"
                     let ids =
                           append
                             (map (\(i, _, _) -> V.toInt i) expectedParameters)
                             (map (compose V.toInt fst) expectedMembers)
-                    ensure (IS.size (IS.fromList ids) == length ids) "duplicate open fragment declaration"
                     typed <-
-                      traverseEither
-                        ( \((binder, key), (_, stable, ty)) -> do
-                            ensure (eqString (X.nameHint binder) key) "open fragment parameter identity mismatch"
-                            ensure (eqString key stable) "open fragment dependency inventory mismatch"
-                            Right (binder, ty)
-                        )
-                        (zip pairs expectedParameters)
+                      if tag == 444 || tag == 445
+                        then do
+                          binders <- nameList graph ps
+                          ensure (length binders == length expectedParameters) "open fragment dependency inventory mismatch"
+                          ensure (IS.size (IS.fromList ids) == length ids) "duplicate open fragment declaration"
+                          traverseEither
+                            ( \(binder, (_, stable, ty)) -> do
+                                ensure (eqString (X.nameHint binder) stable) "open fragment dependency inventory mismatch"
+                                Right (binder, ty)
+                            )
+                            (zip binders expectedParameters)
+                        else do
+                          rawParameters <-
+                            decodedList
+                              (Structure.ShapePair Structure.ShapeXName Structure.ShapeText)
+                              graph
+                              ps
+                          pairs <- traverseEither (Structure.expectPair Structure.expectXName Structure.expectText) rawParameters
+                          ensure (length pairs == length expectedParameters) "open fragment dependency inventory mismatch"
+                          ensure (IS.size (IS.fromList ids) == length ids) "duplicate open fragment declaration"
+                          traverseEither
+                            ( \((binder, key), (_, stable, ty)) -> do
+                                ensure (eqString (X.nameHint binder) key) "open fragment parameter identity mismatch"
+                                ensure (eqString key stable) "open fragment dependency inventory mismatch"
+                                Right (binder, ty)
+                            )
+                            (zip pairs expectedParameters)
                     term <-
-                      if tag == 400 || tag == 443
+                      if tag == 400 || tag == 443 || tag == 444 || tag == 445
                         then Structure.fromGraphXTerm graph t
                         else Structure.storedTermWith (tag >= 441) (tag == 442) graph t
                     ensure
-                      (tag /= 443 || (eqString stage "raw" && eqString savedStamp "" && compactCheckedBody term))
+                      ((tag /= 443 && tag /= 444) || (eqString stage "raw" && eqString savedStamp "" && compactCheckedBody term))
                       "invalid compact checked query body"
                     ownedValues <-
                       decodedList
@@ -1393,7 +1465,7 @@ decodeTrustedIdsFrom acquire expected references stage name env expectedParamete
                     -- other query payloads. Derive its logical stamp lazily from
                     -- the reconstructed scope for publication or semantic audit.
                     let result =
-                          if tag == 443
+                          if tag == 443 || tag == 444
                             then checkedFragment env typed term owned used
                             else fragmentWith env typed term owned used savedStamp
                     -- ICH verification is serialization/fingerprint verification,
@@ -1442,11 +1514,17 @@ flatList graph index readItem ordinary =
         _ -> ordinary
 
 nameList graph index =
-  flatList graph index Structure.fromGraphXName
+  flatList
+    graph
+    index
+    Structure.fromGraphXName
     (bindEither (decodedList Structure.ShapeXName graph index) (traverseEither Structure.expectXName))
 
 textList graph index =
-  flatList graph index Structure.fromGraphText
+  flatList
+    graph
+    index
+    Structure.fromGraphText
     (bindEither (decodedList Structure.ShapeText graph index) (traverseEither Structure.expectText))
 
 textAt graph index = do
@@ -1602,27 +1680,145 @@ hashSyntaxBudget remaining value =
     )
 
 hashSyntaxBudgetChecked remaining value =
-  case W.planRootBounded W.defaultLimits remaining [value] of
+  case W.planLayoutRootBounded W.defaultLimits remaining [value] of
     Left message -> ioReturn (Left message)
-    Right (tables, used) ->
+    Right (W.PlannedTables geometry tables, used) ->
       if used < 0 || used > remaining
         then ioReturn (Left "open crate reference-work accounting mismatch")
-        else case W.layout W.defaultLimits tables of
-          Left message -> ioReturn (Left message)
-          Right geometry -> do
-            encoded <- W.encodeTables 6 geometry tables
-            case encoded of
-              Left message -> ioReturn (Left message)
-              Right bytes -> do
-                digest <- byteArrayDigest bytes
-                let next = remaining - used
-                seq next (ioReturn (Right (digest, next)))
+        else do
+          encoded <- W.encodeTablesOwned 6 geometry tables
+          case encoded of
+            Left message -> ioReturn (Left message)
+            Right bytes -> do
+              digest <- byteArrayDigest bytes
+              let next = remaining - used
+              seq next (ioReturn (Right (digest, next)))
 
--- Retain one fully validated syntax value. Equal consecutive references
--- have identical canonical bytes, but still consume their entire expanded
--- work budget. Equality is structural, never a hash-only admission, and is
--- bounded by the previously accepted value. No cache survives this call.
-data SyntaxHash = SyntaxHash W.Value String Int
+-- Retain bounded, fully validated syntax values within one package pass.
+-- Equal references have identical canonical bytes, and still consume their
+-- entire expanded work budget. Bucket lookup always checks full structural
+-- equality, never a hash-only admission. No cache survives this call.
+data SyntaxHash = SyntaxHash W.Value String !Int
+
+data SyntaxMemo = SyntaxMemo !Int !(IntMap [SyntaxHash])
+
+emptySyntaxMemo :: SyntaxMemo
+emptySyntaxMemo = SyntaxMemo 0 IM.empty
+
+syntaxMix :: Int -> Int -> Int
+syntaxMix h w = andInt (xorInt (h * 1099511628211) w) 4611686018427387903
+
+data SyntaxScalar
+  = NoSyntaxScalar
+  | OneSyntaxScalar Int
+  | ManySyntaxScalars
+
+boundedSyntaxSpine :: Int -> [W.Value] -> Bool
+boundedSyntaxSpine limit values = case values of
+  [] -> True
+  _ : rest ->
+    if limit <= 0
+      then False
+      else boundedSyntaxSpine (limit - 1) rest
+
+-- Preserve Bitstream's exact evaluation order: first VInt and first VBits
+-- stay lazy until a second scalar of the same kind appears (which forces
+-- the deferred first scalar before the second) or until the whole tree has
+-- passed every tag, spine, text and work check.
+strictSyntaxKey ::
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  SyntaxScalar ->
+  SyntaxScalar ->
+  W.Value ->
+  Maybe (Int, Int, Int, SyntaxScalar, SyntaxScalar)
+strictSyntaxKey depth nodeBudget workBudget acc dInt dBits value =
+  if depth > 16 || nodeBudget <= 0 || workBudget <= 0
+    then Nothing
+    else case value of
+      W.VInt n -> case dInt of
+        NoSyntaxScalar ->
+          let h = syntaxMix acc 1
+           in seq h (Just (h, nodeBudget - 1, workBudget - 1, OneSyntaxScalar n, dBits))
+        OneSyntaxScalar v0 ->
+          seq
+            v0
+            ( let h = syntaxMix (syntaxMix (syntaxMix acc 1) v0) n
+               in seq h (Just (h, nodeBudget - 1, workBudget - 1, ManySyntaxScalars, dBits))
+            )
+        ManySyntaxScalars ->
+          let h = syntaxMix (syntaxMix acc 1) n
+           in seq h (Just (h, nodeBudget - 1, workBudget - 1, ManySyntaxScalars, dBits))
+      W.VBits b -> case dBits of
+        NoSyntaxScalar ->
+          let h = syntaxMix acc 2
+           in seq h (Just (h, nodeBudget - 1, workBudget - 1, dInt, OneSyntaxScalar b))
+        OneSyntaxScalar b0 ->
+          seq
+            b0
+            ( let h = syntaxMix (syntaxMix (syntaxMix acc 2) b0) b
+               in seq h (Just (h, nodeBudget - 1, workBudget - 1, dInt, ManySyntaxScalars))
+            )
+        ManySyntaxScalars ->
+          let h = syntaxMix (syntaxMix acc 2) b
+           in seq h (Just (h, nodeBudget - 1, workBudget - 1, dInt, ManySyntaxScalars))
+      W.VText text ->
+        let len = stringLength text
+         in if len > 256
+              then Nothing
+              else
+                let bytes = stringUtf8Length text
+                 in if bytes > 1024 || bytes > workBudget - 1
+                      then Nothing
+                      else
+                        let h0 = syntaxMix (syntaxMix acc 3) len
+                            h1 = if len > 0 then syntaxMix h0 (stringCodeAt text 0) else h0
+                            h2 = if len > 1 then syntaxMix h1 (stringCodeAt text (len - 1)) else h1
+                         in seq h2 (Just (h2, nodeBudget - 1, workBudget - 1 - bytes, dInt, dBits))
+      W.VNode tag children ->
+        if tag < 0 || tag > 2147483647
+          then Nothing
+          else
+            let childNodes = nodeBudget - 1
+                childWork = workBudget - 1
+                spineLimit = if childNodes < childWork then childNodes else childWork
+             in if not (boundedSyntaxSpine spineLimit children)
+                  then Nothing
+                  else
+                    let h0 = syntaxMix (syntaxMix acc 4) tag
+                     in seq h0 (strictSyntaxChildren (depth + 1) childNodes childWork h0 dInt dBits children)
+
+strictSyntaxChildren ::
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  SyntaxScalar ->
+  SyntaxScalar ->
+  [W.Value] ->
+  Maybe (Int, Int, Int, SyntaxScalar, SyntaxScalar)
+strictSyntaxChildren depth nodeBudget workBudget acc dInt dBits values = case values of
+  [] -> Just (acc, nodeBudget, workBudget, dInt, dBits)
+  value : rest -> case strictSyntaxKey depth nodeBudget workBudget acc dInt dBits value of
+    Nothing -> Nothing
+    Just (nextAcc, nextNodes, nextWork, nextInt, nextBits) ->
+      seq
+        nextAcc
+        ( seq
+            nextNodes
+            (seq nextWork (strictSyntaxChildren depth nextNodes nextWork nextAcc nextInt nextBits rest))
+        )
+
+strictSyntaxHash :: Int -> W.Value -> Maybe Int
+strictSyntaxHash rootWork value =
+  case strictSyntaxKey 1 128 rootWork 1469598103934665603 NoSyntaxScalar NoSyntaxScalar value of
+    Nothing -> Nothing
+    Just (h0, _, _, dInt, dBits) ->
+      let h1 = case dInt of OneSyntaxScalar v0 -> seq v0 (syntaxMix h0 v0); _ -> h0
+          h2 = case dBits of OneSyntaxScalar b0 -> seq b0 (syntaxMix h1 b0); _ -> h1
+       in seq h1 (seq h2 (Just h2))
 
 sameSyntax left right = case (left, right) of
   (W.VInt a, W.VInt b) -> a == b
@@ -1631,25 +1827,79 @@ sameSyntax left right = case (left, right) of
   (W.VNode a xs, W.VNode b ys) -> a == b && eqList sameSyntax xs ys
   _ -> False
 
-hashSyntaxMemo previous remaining value = case previous of
-  Just (SyntaxHash old digest used) ->
-    if used <= remaining && remaining <= 2147483647 && sameSyntax old value
-      then ioReturn (Right (digest, remaining - used, previous))
-      else hashSyntaxFresh remaining value
-  Nothing -> hashSyntaxFresh remaining value
+lookupSyntaxBucket :: W.Value -> [SyntaxHash] -> Maybe SyntaxHash
+lookupSyntaxBucket value entries = case entries of
+  [] -> Nothing
+  entry@(SyntaxHash old _ _) : rest ->
+    if sameSyntax old value then Just entry else lookupSyntaxBucket value rest
 
-hashSyntaxFresh remaining value = do
+hashSyntaxMemo :: SyntaxMemo -> Int -> W.Value -> IO (Either String (String, Int, SyntaxMemo))
+hashSyntaxMemo memo@(SyntaxMemo count table) remaining value =
+  if remaining <= 0 || remaining > 2147483647
+    then hashSyntaxUnmemoized memo remaining value
+    else
+      let maxWork = W.maxExpandedWork W.defaultLimits
+          rootWork = if remaining < maxWork then remaining else maxWork
+       in if count == 0
+            then hashSyntaxFresh Nothing memo remaining value
+            else case strictSyntaxHash rootWork value of
+              Nothing -> hashSyntaxUnmemoized memo remaining value
+              Just key ->
+                let bucket = case IM.lookup key table of Just xs -> xs; Nothing -> []
+                 in case lookupSyntaxBucket value bucket of
+                      Just (SyntaxHash _ digest used) ->
+                        if used <= remaining
+                          then
+                            let next = remaining - used
+                             in seq next (ioReturn (Right (digest, next, memo)))
+                          else hashSyntaxFresh (Just (key, bucket)) memo remaining value
+                      Nothing -> hashSyntaxFresh (Just (key, bucket)) memo remaining value
+
+hashSyntaxUnmemoized :: SyntaxMemo -> Int -> W.Value -> IO (Either String (String, Int, SyntaxMemo))
+hashSyntaxUnmemoized memo remaining value = do
+  hashed <- hashSyntaxBudget remaining value
+  ioReturn (mapEither (\(digest, next) -> (digest, next, memo)) hashed)
+
+hashSyntaxFresh :: Maybe (Int, [SyntaxHash]) -> SyntaxMemo -> Int -> W.Value -> IO (Either String (String, Int, SyntaxMemo))
+hashSyntaxFresh known memo@(SyntaxMemo count table) remaining value = do
   hashed <- hashSyntaxBudget remaining value
   ioReturn
     ( mapEither
         ( \(digest, next) ->
-            (digest, next, Just (SyntaxHash value digest (remaining - next)))
+            let used = remaining - next
+                nextMemo =
+                  if count >= 512
+                    then memo
+                    else case known of
+                      Just (key, bucket) ->
+                        if length bucket < 4
+                          then
+                            let entry = SyntaxHash value digest used
+                                nextCount = count + 1
+                                nextTable = IM.insert key (entry : bucket) table
+                             in seq nextCount (seq nextTable (SyntaxMemo nextCount nextTable))
+                          else memo
+                      Nothing ->
+                        let maxWork = W.maxExpandedWork W.defaultLimits
+                            rootWork = if remaining < maxWork then remaining else maxWork
+                         in case strictSyntaxHash rootWork value of
+                              Nothing -> memo
+                              Just key ->
+                                let bucket = case IM.lookup key table of Just xs -> xs; Nothing -> []
+                                 in if length bucket < 4
+                                      then
+                                        let entry = SyntaxHash value digest used
+                                            nextCount = count + 1
+                                            nextTable = IM.insert key (entry : bucket) table
+                                         in seq nextCount (seq nextTable (SyntaxMemo nextCount nextTable))
+                                      else memo
+             in (digest, next, nextMemo)
         )
         hashed
     )
 
 referenceHashesBudget encode entries remaining reversed =
-  referenceHashesMemo Nothing encode entries remaining reversed
+  referenceHashesMemo emptySyntaxMemo encode entries remaining reversed
 
 referenceHashesMemo previous encode entries remaining reversed =
   case entries of
@@ -1673,7 +1923,7 @@ referenceHashesMemo previous encode entries remaining reversed =
 -- Check every digest and work charge in that order and retain the rows
 -- for the slot table. No second name index is needed along the way.
 validateReferencesBudget encode available references remaining =
-  validateReferencesMemo Nothing encode available references remaining []
+  validateReferencesMemo emptySyntaxMemo encode available references remaining []
 
 validateReferencesMemo previous encode available references remaining checked =
   case references of

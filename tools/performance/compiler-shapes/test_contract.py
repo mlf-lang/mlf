@@ -2862,5 +2862,36 @@ class Rank2ArgumentTests(unittest.TestCase):
                     self.assertEqual(generate.expected('rank2_arguments', size, x), total)
 
 
+class Track4B1ShapeTests(unittest.TestCase):
+    def test_imported_contract_reference_fanin_closed_form_and_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = generate.generate(Path(tmp) / 'out', sizes=[0, 1, 4, 20], families=['imported_contract_reference_fanin'])
+            self.assertEqual(len(cases), 4)
+            for case in cases:
+                n = case['size']
+                if n == 0:
+                    self.assertNotIn('dependencies', case)
+                else:
+                    self.assertEqual([d['module'] for d in case['dependencies']], ['FanProvider'])
+                for x in (-13, 0, 7):
+                    fan = min(n, 16)
+                    expected = x if n == 0 else sum(x + i + j + 1 for i in range(n) for j in range(fan))
+                    self.assertEqual(generate.expected('imported_contract_reference_fanin', n, x), expected)
+
+    def test_interleaved_scoped_evidence_closed_form(self):
+        for n in (0, 1, 2, 5, 16):
+            source = generate.program('interleaved_scoped_evidence', n)
+            self.assertEqual(source.count('scoreA (TagA (addInt'), (n + 1) // 2)
+            self.assertEqual(source.count('scoreB (TagB (addInt'), n // 2)
+            for x in (-9, 0, 11):
+                total = 0
+                for i in range(n):
+                    if i % 2 == 0:
+                        total += (x + i + 1) + (x + 2)
+                    else:
+                        total += (x + i + 3) + (x + 4)
+                self.assertEqual(generate.expected('interleaved_scoped_evidence', n, x), total)
+
+
 if __name__ == '__main__':
     unittest.main()

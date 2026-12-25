@@ -4,6 +4,7 @@ module Main where
 import qualified Data.ByteString as Bytes
 import Data.List (nub, sort)
 import qualified Package.Json as Json
+import Control.Exception (ErrorCall (..), evaluate, try)
 import Control.Monad (foldM, forM_, unless)
 import System.Environment (getArgs)
 import System.Directory (createDirectoryIfMissing, listDirectory, makeAbsolute)
@@ -5814,4 +5815,280 @@ p0AuditRegressions directory = do
          curB2cCold == curB2cWarm &&
          mlfqgBytesCold == mlfqgBytesWarm &&
          sessionPendingEmpty sessB2cWarm)
-  putStrLn "PASS P0-1/2/3 mixed-scope Prepared keys, lossless internal wire tags and local evidence barriers (incl. Slice A2+A3+A4+A5+A6+A7+A8+A9+A10+A11+A12+A13+A14+A15+A16+A17+A18+A19+A20+B2b+B2c)"
+      -- Slice 4B-1: TAG=425 RawReadsDigest 3-way compatibility / forgery / special-char framing /
+      -- framing-limit fallback, compact tag 444/445 decode parity, EvidenceTable multi-goal/multi-scope
+      -- & trial=True non-read/non-install, RebuiltMemo EmptyScope pinning, ContractHashTable parity,
+      -- and cross-version session isolation.
+      let rawRefs0 = []
+          rawRefs1 = [("Input:Binding:0", sha1B2b)]
+          rawRefs2 = [("Input:Binding:0", sha1B2b), ("Input:Data:EqDict", sha2B2b)]
+          rawRefs3 = [("Input:Binding:0", sha1B2b), ("Input:Data:EqDict", sha2B2b), ("Input:Data:Int", sha3B2b)]
+          rawRefsReordered = [("Input:Data:EqDict", sha2B2b), ("Input:Binding:0", sha1B2b), ("Input:Data:Int", sha3B2b)]
+          rawRefsValMut = [("Input:Binding:0", sha1B2b), ("Input:Data:EqDict", sha3B2b), ("Input:Data:Int", sha3B2b)]
+          rawRefsKeyMut = [("Input:Binding:0", sha1B2b), ("Input:Data:Other", sha2B2b), ("Input:Data:Int", sha3B2b)]
+          rawSpecColonA = [("a:", "b"), ("c", "d")]
+          rawSpecColonB = [("a", ":b"), ("c", "d")]
+          rawSpecNulA = [("a\0b", "c"), ("d", "e")]
+          rawSpecNulB = [("a", "b\0c"), ("d", "e")]
+          rawSpecEmptyA = [("", ""), ("a", "b")]
+          rawSpecEmptyB = [("a", "b"), ("", "")]
+          rawSpecUtf8A = [("λ:😀\0", "v1"), ("k2", "λ:😀\0")]
+          rawSpecUtf8B = [("λ:😀", "\0v1"), ("k2", "λ:😀\0")]
+          rawOracleLen refs =
+            sum [fromIntegral (length (show (P.stringLength f))) + 1 + P.stringLength f | f <- CG.rawReadsFields refs]
+          isRawLegacy m = case m of { CG.RawReadsLegacy -> True; CG.RawReadsDigest _ -> False }
+          expectRawDig label act = do
+            m <- reqIO label act
+            case m of
+              CG.RawReadsDigest d -> pure (m, d)
+              CG.RawReadsLegacy -> fail (label ++ ": expected RawReadsDigest")
+      rawM0 <- reqIO "raw reads 0" (CG.hashRawReads rawRefs0)
+      rawM1 <- reqIO "raw reads 1" (CG.hashRawReads rawRefs1)
+      (rawM2, rawD2) <- expectRawDig "raw reads 2" (CG.hashRawReads rawRefs2)
+      (rawM3, rawD3) <- expectRawDig "raw reads 3" (CG.hashRawReads rawRefs3)
+      (_, rawDReord) <- expectRawDig "raw reads reordered" (CG.hashRawReads rawRefsReordered)
+      (_, rawDValMut) <- expectRawDig "raw reads valMut" (CG.hashRawReads rawRefsValMut)
+      (_, rawDKeyMut) <- expectRawDig "raw reads keyMut" (CG.hashRawReads rawRefsKeyMut)
+      (_, rawDColA) <- expectRawDig "raw spec colonA" (CG.hashRawReads rawSpecColonA)
+      (_, rawDColB) <- expectRawDig "raw spec colonB" (CG.hashRawReads rawSpecColonB)
+      (_, rawDNulA) <- expectRawDig "raw spec nulA" (CG.hashRawReads rawSpecNulA)
+      (_, rawDNulB) <- expectRawDig "raw spec nulB" (CG.hashRawReads rawSpecNulB)
+      (_, rawDEmpA) <- expectRawDig "raw spec emptyA" (CG.hashRawReads rawSpecEmptyA)
+      (_, rawDEmpB) <- expectRawDig "raw spec emptyB" (CG.hashRawReads rawSpecEmptyB)
+      (_, rawDUtfA) <- expectRawDig "raw spec utf8A" (CG.hashRawReads rawSpecUtf8A)
+      (_, rawDUtfB) <- expectRawDig "raw spec utf8B" (CG.hashRawReads rawSpecUtf8B)
+      let exactRawLen3 = rawOracleLen rawRefs3
+      rawMExact <- reqIO "raw reads exact limit" (CG.hashRawReadsWith exactRawLen3 rawRefs3)
+      rawMMinus1 <- reqIO "raw reads exact-1" (CG.hashRawReadsWith (exactRawLen3 - 1) rawRefs3)
+      rawMZero <- reqIO "raw reads limit 0" (CG.hashRawReadsWith 0 rawRefs3)
+      let rawExactMatch = case rawMExact of { CG.RawReadsDigest d -> d == rawD3; _ -> False }
+      -- Build checked fragments for both tag 445 (ordinary spines=True) and tag 444 (compactCheckedBody=True).
+      let p4bName = T.XName 301 "paramX"
+          p4bType = T.XCon "Int" []
+          b4bName = T.XName 302 "bindF"
+          term445 = T.XLet b4bName (T.XVarTerm p4bName) (T.XConstructor "()" [])
+          term444 = T.XLet b4bName (T.XInstantiationSpine p4bName []) (T.XConstructor "()" [])
+          encRefList = Structure.toList (Structure.toPair Structure.toText Structure.toText)
+      frag445 <- expect (Open.check envB2b [(p4bName, p4bType)] term445)
+      frag444 <- expect (Open.check envB2b [(p4bName, p4bType)] term444)
+      let rawVal445Dig = Open.encodeCheckedRaw (encRefList (CG.rawPayloadRefs rawM3 rawRefs3)) "raw" "g445" frag445
+          rawVal445Leg = Open.encodeCheckedRaw (encRefList rawRefs3) "raw" "g445" frag445
+          rawVal444Dig = Open.encodeCheckedRaw (encRefList (CG.rawPayloadRefs rawM3 rawRefs3)) "raw" "g444" frag444
+          rawVal444Leg = Open.encodeCheckedRaw (encRefList rawRefs3) "raw" "g444" frag444
+          rawVal445Forged = Open.encodeCheckedRaw (encRefList [(Open.rawReadsDigestKey, sha3B2b)]) "raw" "g445" frag445
+          rawVal445Upper = Open.encodeCheckedRaw (encRefList [(Open.rawReadsDigestKey, upperSha)]) "raw" "g445" frag445
+          rawVal445Short = Open.encodeCheckedRaw (encRefList [(Open.rawReadsDigestKey, shortSha)]) "raw" "g445" frag445
+          rawVal445Extra = Open.encodeCheckedRaw (encRefList [(Open.rawReadsDigestKey, rawD3), head rawRefs3]) "raw" "g445" frag445
+          rawVal445Second = Open.encodeCheckedRaw (encRefList [head rawRefs3, (Open.rawReadsDigestKey, rawD3)]) "raw" "g445" frag445
+          rawVal445Dup = Open.encodeCheckedRaw (encRefList [(Open.rawReadsDigestKey, rawD3), (Open.rawReadsDigestKey, rawD3)]) "raw" "g445" frag445
+          isTag expected val = case val of
+            Wire.VNode 425 [_, Wire.VNode tag _] -> tag == expected
+            _ -> False
+          encRaw4b1 val = reqIO "encode 4b1 raw" (G.encodeHashedUsing Wire.indexedTextLimits val)
+          decRaw4b1 expectedMode (dig, bs) refs grp expParams frag = do
+            res <- Open.decodeTrustedIdsWithModeFrom expectedMode (pure (T.Right bs)) dig refs "raw" grp envB2b expParams [(V.fromInt 302, "bindF")]
+            pure $ case res of
+              T.Right loaded -> P.eqString (Open.fingerprint loaded) (Open.fingerprint frag)
+              T.Left _ -> False
+          decRaw4b1Fail expectedMode (dig, bs) refs grp expParams = do
+            res <- Open.decodeTrustedIdsWithModeFrom expectedMode (pure (T.Right bs)) dig refs "raw" grp envB2b expParams [(V.fromInt 302, "bindF")]
+            pure $ case res of { T.Left _ -> True; T.Right _ -> False }
+      enc445Dig <- encRaw4b1 rawVal445Dig
+      enc445Leg <- encRaw4b1 rawVal445Leg
+      enc444Dig <- encRaw4b1 rawVal444Dig
+      enc444Leg <- encRaw4b1 rawVal444Leg
+      enc445Forged <- encRaw4b1 rawVal445Forged
+      enc445Upper <- encRaw4b1 rawVal445Upper
+      enc445Short <- encRaw4b1 rawVal445Short
+      enc445Extra <- encRaw4b1 rawVal445Extra
+      enc445Second <- encRaw4b1 rawVal445Second
+      enc445Dup <- encRaw4b1 rawVal445Dup
+      ok445Dig <- decRaw4b1 (T.Just rawD3) enc445Dig rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)] frag445
+      ok445LegInDig <- decRaw4b1 (T.Just rawD3) enc445Leg rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)] frag445
+      ok445LegInLeg <- decRaw4b1 T.Nothing enc445Leg rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)] frag445
+      ok444Dig <- decRaw4b1 (T.Just rawD3) enc444Dig rawRefs3 "g444" [(V.fromInt 301, "paramX", p4bType)] frag444
+      ok444Leg <- decRaw4b1 (T.Just rawD3) enc444Leg rawRefs3 "g444" [(V.fromInt 301, "paramX", p4bType)] frag444
+      rej445DigInLeg <- decRaw4b1Fail T.Nothing enc445Dig rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445Forged <- decRaw4b1Fail (T.Just rawD3) enc445Forged rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445Upper <- decRaw4b1Fail (T.Just upperSha) enc445Upper [(Open.rawReadsDigestKey, upperSha)] "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445Short <- decRaw4b1Fail (T.Just shortSha) enc445Short [(Open.rawReadsDigestKey, shortSha)] "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445Extra <- decRaw4b1Fail (T.Just rawD3) enc445Extra rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445Second <- decRaw4b1Fail (T.Just rawD3) enc445Second rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445Dup <- decRaw4b1Fail (T.Just rawD3) enc445Dup rawRefs3 "g445" [(V.fromInt 301, "paramX", p4bType)]
+      rej445WrongParam <- decRaw4b1Fail (T.Just rawD3) enc445Dig rawRefs3 "g445" [(V.fromInt 301, "wrongParam", p4bType)]
+      rej444WrongLen <- decRaw4b1Fail (T.Just rawD3) enc444Dig rawRefs3 "g444" []
+      check "Slice 4B-1 RawReadsDigest 3-way compat, special-char framing, framing-limit fallback, tag 444/445 parity, and strict forgery/downgrade rejection"
+        (isRawLegacy rawM0 &&
+         isRawLegacy rawM1 &&
+         not (isRawLegacy rawM2) &&
+         not (isRawLegacy rawM3) &&
+         rawD2 /= rawD3 &&
+         rawD3 /= rawDReord &&
+         rawD3 /= rawDValMut &&
+         rawD3 /= rawDKeyMut &&
+         rawDColA /= rawDColB &&
+         rawDNulA /= rawDNulB &&
+         rawDEmpA /= rawDEmpB &&
+         rawDUtfA /= rawDUtfB &&
+         rawExactMatch &&
+         isRawLegacy rawMMinus1 &&
+         isRawLegacy rawMZero &&
+         isTag 445 rawVal445Dig &&
+         isTag 444 rawVal444Dig &&
+         ok445Dig && ok445LegInDig && ok445LegInLeg &&
+         ok444Dig && ok444Leg &&
+         rej445DigInLeg && rej445Forged && rej445Upper && rej445Short &&
+         rej445Extra && rej445Second && rej445Dup &&
+         rej445WrongParam && rej444WrongLen)
+      -- EvidenceTable multi-goal/multi-scope interleaving, readsMemo length/content isolation, and trial=True non-read/non-install.
+      let goal4bInt = goalB2b
+          goal4bBool = T.XCon "EqDict" [T.XCon "Bool" []]
+          dictBoolA = T.XName 43 "dictBool"
+          dictBoolB = T.XName 100 "dictBool"
+          syms4b = D.symbolsWithKeys
+            [ ("ownerA", "stable:ownerA", False),
+              ("ownerB", "stable:ownerB", False),
+              ("dictInt", "stable:dictInt", False),
+              ("dictBool", "stable:dictBool", False)
+            ]
+          scope4b = Source.declarationScope syms4b (V.indices (D.symbolNodes syms4b)) [] []
+          slots4bA = Source.GroupSlots scope4b [V.fromInt 0] [] [V.fromInt 2, V.fromInt 3]
+          slots4bB = Source.GroupSlots scope4b [V.fromInt 1] [] [V.fromInt 2, V.fromInt 3]
+          candBoolA = Boundary.Candidate T.InstanceEvidence dictBoolA goal4bBool
+          candBoolB = Boundary.Candidate T.InstanceEvidence dictBoolB goal4bBool
+          deps4bA = (CG.groupKey CG.ScopeQuery slots4bA, sha1B2b) : dataEdges2
+          deps4bB = (CG.groupKey CG.ScopeQuery slots4bB, sha1B2b) : dataEdges2
+          deps4bDiffLen = (CG.groupKey CG.ScopeQuery slots4bB, sha1B2b) : take 1 dataEdges2
+          batch4bA = Boundary.RequestBatch [candA, candBoolA] [(0, goal4bInt), (1, goal4bBool)]
+          batch4bB = Boundary.RequestBatch [candB, candBoolB] [(0, goal4bInt), (1, goal4bBool)]
+      sess4bRaw <- reqIO "begin 4b1 ev table session" (G.beginMemory "4b1-ev-table")
+      let sess4b0 = seedInputs (deps4bA ++ [head deps4bB]) sess4bRaw
+      (ansT1, edgesT1, sess4b1, evTab1) <- reqIO "evTable 4bA"
+        (CG.resolveRequestsBatchTable CG.evidenceReadsFramingLimit CG.emptyEvidenceTable False envB2b slots4bA deps4bA sha1B2b batch4bA sess4b0)
+      (ansT2, edgesT2, sess4b2, evTab2) <- reqIO "evTable 4bB multi-goal hit"
+        (CG.resolveRequestsBatchTable CG.evidenceReadsFramingLimit evTab1 False envB2b slots4bB deps4bB sha1B2b batch4bB sess4b1)
+      (ansT3, edgesT3, sess4b3, evTab3) <- reqIO "evTable diff-len reads miss"
+        (CG.resolveRequestsBatchTable CG.evidenceReadsFramingLimit evTab2 False envB2b slots4bB deps4bDiffLen sha1B2b batch4bB sess4b2)
+      (ansTTrialEmpty, edgesTTrialEmpty, _, evTabTrialEmpty) <- reqIO "evTable trial non-install"
+        (CG.resolveRequestsBatchTable CG.evidenceReadsFramingLimit CG.emptyEvidenceTable True envB2b slots4bA deps4bA sha1B2b batch4bA sess4b0)
+      (ansTrialBase, edgesTrialBase, _, _) <- reqIO "evTable trial no-memo baseline"
+        (CG.resolveRequestsBatchWith CG.evidenceReadsFramingLimit T.Nothing True envB2b slots4bA deps4bA batch4bA sess4b0)
+      let refs4bA = CG.evidencePayloadReads deps4bA
+          refLen4bA = fromIntegral (length refs4bA) :: P.Int
+          seedLegacyEntry = CG.ReadsDigestEntry sha1B2b refLen4bA refs4bA CG.EvidenceReadsLegacy
+          seededLegacyTab = CG.EvidenceTable 0 [] [seedLegacyEntry]
+          full8Entries =
+            [ CG.ReadsDigestEntry ("pad-scope-" `P.concatString` P.showInt k) refLen4bA refs4bA (CG.EvidenceReadsDigest sha2B2b)
+            | k <- [1 .. 8 :: P.Int]
+            ]
+          full8Tab = CG.EvidenceTable 0 [] full8Entries
+          sameReadsEntry (CG.ReadsDigestEntry s1 l1 r1 m1) (CG.ReadsDigestEntry s2 l2 r2 m2) =
+            P.eqString s1 s2 && l1 == l2 && r1 == r2 && CG.sameEvidenceReadsMode m1 m2
+      (ansTTrialSeeded, edgesTTrialSeeded, _, evTabTrialSeeded) <- reqIO "evTable trial ignores pre-seeded legacy mode"
+        (CG.resolveRequestsBatchTable CG.evidenceReadsFramingLimit seededLegacyTab True envB2b slots4bA deps4bA sha1B2b batch4bA sess4b0)
+      (ansTTrialFull8, edgesTTrialFull8, _, evTabTrialFull8) <- reqIO "evTable trial preserves full 8 readsMemo"
+        (CG.resolveRequestsBatchTable CG.evidenceReadsFramingLimit full8Tab True envB2b slots4bA deps4bA sha1B2b batch4bA sess4b0)
+      -- Confirm the pre-seeded legacy entry really differs from digest mode (via framingLimit=0 legacy baseline).
+      (_, edgesTrialLegacyBase, _, _) <- reqIO "evTable trial legacy baseline"
+        (CG.resolveRequestsBatchWith 0 T.Nothing True envB2b slots4bA deps4bA batch4bA sess4b0)
+      let CG.EvidenceTable evCnt1 _ _ = evTab1
+          CG.EvidenceTable evCntTrial evBucketsTrial evReadsTrial = evTabTrialEmpty
+          CG.EvidenceTable evCntSeeded evBucketsSeeded evReadsSeeded = evTabTrialSeeded
+          CG.EvidenceTable evCntFull8 evBucketsFull8 evReadsFull8 = evTabTrialFull8
+          bothMatch ans p1 p2 = case ans of
+            [(0, T.Just t1), (1, T.Just t2)] -> eqXTerm t1 p1 && eqXTerm t2 p2
+            _ -> False
+      -- RebuiltMemo EmptyScope pinning + ContractHashTable parity with G.hashValue.
+      (empDig0, rMemo1) <- reqIO "rebuilt empty 0" (CG.hashRebuiltMemo True CG.emptyRebuiltMemo (Wire.VNode 422 []))
+      rMemoAfter50 <- foldM
+        (\m k -> do
+          let v = Wire.VNode 422 [Wire.VText ("scope-" `P.concatString` P.showInt k)]
+          (_, m') <- reqIO "rebuilt non-empty" (CG.hashRebuiltMemo False m v)
+          pure m')
+        rMemo1
+        [1 .. 50 :: P.Int]
+      (empDig1, _) <- reqIO "rebuilt empty still pinned" (CG.hashRebuiltMemo True rMemoAfter50 (Wire.VNode 422 []))
+      let cValA = Wire.VNode 410 [Wire.VText "contract-A", Wire.VInt 1]
+          cValB = Wire.VNode 410 [Wire.VText "contract-B", Wire.VInt 2]
+      cDirectA <- reqIO "direct hash A" (G.hashValue cValA)
+      cDirectB <- reqIO "direct hash B" (G.hashValue cValB)
+      (cTabA1, cTab1) <- reqIO "table hash A1" (CG.hashContractTable CG.emptyContractHashTable cValA)
+      (cTabB1, cTab2) <- reqIO "table hash B1" (CG.hashContractTable cTab1 cValB)
+      (cTabA2, _) <- reqIO "table hash A2 hit" (CG.hashContractTable cTab2 cValA)
+      -- P1-2 differential tests on warmed ContractHashTable and RebuiltMemo:
+      -- invalid tag / deep / wide with undefined tails must match direct planner error order.
+      let nestNode 0 leaf = leaf
+          nestNode d leaf = Wire.VNode 422 [nestNode (d - 1) leaf]
+          badTagLate = Wire.VNode (-1) [error "late"]
+          badTagWithSib = Wire.VNode 422 [Wire.VNode (-1) [error "late"], error "sib"]
+          deep17BadTail = Wire.VNode 422 [nestNode 17 (Wire.VNode (-1) [error "late"]), error "tail"]
+          wide100BadTail = Wire.VNode 422 (replicate 100 (Wire.VInt 7) ++ [Wire.VNode (-1) [error "late"], error "tail"])
+          deep10RebuiltBadTail = Wire.VNode 422 [nestNode 10 (Wire.VNode (-1) [error "late"]), error "tail"]
+          wide70RebuiltBadTail = Wire.VNode 422 (replicate 70 (Wire.VText "x") ++ [Wire.VNode (-1) [error "late"], error "tail"])
+          lazyIntBeforeBadTag = Wire.VNode 422 [Wire.VInt (error "early"), Wire.VNode (-1) []]
+          lazyBitsBeforeBadTag = Wire.VNode 422 [Wire.VBits (error "early"), Wire.VNode (-1) []]
+          secondIntForcesFirst = Wire.VNode 422 [Wire.VInt (error "first-int"), Wire.VInt (error "second-int")]
+          secondBitsForcesFirst = Wire.VNode 422 [Wire.VBits (error "first-bits"), Wire.VBits (error "second-bits")]
+          crossBitsThenInt = Wire.VNode 422 [Wire.VBits (error "lazy-bits"), Wire.VInt (error "lazy-int")]
+          expectSameErr :: T.Either P.String a -> T.Either P.String b -> Bool
+          expectSameErr a b = case (a, b) of
+            (T.Left ma, T.Left mb) -> P.eqString ma mb
+            _ -> False
+          catchFirstError :: IO a -> IO (Either String ())
+          catchFirstError act = do
+            r <- try (act >>= evaluate)
+            pure $ case r of
+              Left (ErrorCall msg) -> Left msg
+              Right _ -> Right ()
+          sameBoom :: String -> IO a -> IO b -> IO Bool
+          sameBoom want actA actB = do
+            ea <- catchFirstError actA
+            eb <- catchFirstError actB
+            pure (ea == Left want && eb == Left want)
+      contractDiffOk <- foldM
+        (\acc val -> do
+          rTab <- CG.hashContractTable cTab2 val
+          rDir <- G.hashValue val
+          pure (acc && expectSameErr rTab rDir))
+        True
+        [badTagLate, badTagWithSib, deep17BadTail, wide100BadTail, lazyIntBeforeBadTag, lazyBitsBeforeBadTag]
+      rebuiltDiffOk <- foldM
+        (\acc val -> do
+          rTab <- CG.hashRebuiltMemo False rMemoAfter50 val
+          rDir <- CG.hashRebuiltValue val
+          pure (acc && expectSameErr rTab rDir))
+        True
+        [badTagLate, badTagWithSib, deep10RebuiltBadTail, wide70RebuiltBadTail, lazyIntBeforeBadTag, lazyBitsBeforeBadTag]
+      cBoomInt <- sameBoom "first-int" (CG.hashContractTable cTab2 secondIntForcesFirst) (G.hashValue secondIntForcesFirst)
+      cBoomBits <- sameBoom "first-bits" (CG.hashContractTable cTab2 secondBitsForcesFirst) (G.hashValue secondBitsForcesFirst)
+      cBoomCross <- sameBoom "lazy-int" (CG.hashContractTable cTab2 crossBitsThenInt) (G.hashValue crossBitsThenInt)
+      check "Slice 4B-1 EvidenceTable trial isolation (empty/seeded/full-8/no-memo edges), RebuiltMemo/ContractHashTable parity, and warmed strict error-order & deferred-scalar differential checks"
+        (bothMatch ansT1 proofA (T.XVarTerm dictBoolA) &&
+         bothMatch ansT2 proofB (T.XVarTerm dictBoolB) &&
+         bothMatch ansT3 proofB (T.XVarTerm dictBoolB) &&
+         bothMatch ansTTrialEmpty proofA (T.XVarTerm dictBoolA) &&
+         bothMatch ansTTrialSeeded proofA (T.XVarTerm dictBoolA) &&
+         bothMatch ansTTrialFull8 proofA (T.XVarTerm dictBoolA) &&
+         map snd edgesT1 == map snd edgesT2 &&
+         map snd edgesT2 /= map snd edgesT3 &&
+         edgesTTrialEmpty == edgesTrialBase &&
+         edgesTTrialSeeded == edgesTrialBase &&
+         edgesTTrialFull8 == edgesTrialBase &&
+         edgesTrialBase /= edgesTrialLegacyBase &&
+         evCnt1 == 2 &&
+         evCntTrial == 0 && null evBucketsTrial && null evReadsTrial &&
+         evCntSeeded == 0 && null evBucketsSeeded &&
+         length evReadsSeeded == 1 && all (uncurry sameReadsEntry) (zip evReadsSeeded [seedLegacyEntry]) &&
+         evCntFull8 == 0 && null evBucketsFull8 &&
+         length evReadsFull8 == 8 && all (uncurry sameReadsEntry) (zip evReadsFull8 full8Entries) &&
+         empDig0 == empDig1 &&
+         cTabA1 == cDirectA &&
+         cTabB1 == cDirectB &&
+         cTabA2 == cDirectA &&
+         cTabA1 /= cTabB1 &&
+         contractDiffOk &&
+         rebuiltDiffOk &&
+         cBoomInt &&
+         cBoomBits &&
+         cBoomCross)
+  putStrLn "PASS P0-1/2/3 mixed-scope Prepared keys, lossless internal wire tags and local evidence barriers (incl. Slice A2+A3+A4+A5+A6+A7+A8+A9+A10+A11+A12+A13+A14+A15+A16+A17+A18+A19+A20+B2b+B2c+4B1)"

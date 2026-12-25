@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 -- Shared source/file compilation owns its solver regions and checked groups.
 module Bootstrap.CrateSession
@@ -576,17 +576,22 @@ checkCrateGroups makeObject begin compiler verify spec rows prepared complete = 
     LoweredScript lowered -> CrateGraph.compileLoweredQueriesWithFiles memberFile begin lowered verify (specIdentity spec) compiler imported
   case compiled of
     Left message -> ioReturn (Left message)
-    Right state -> case CrateGraph.checkedResult state of
-      (fragments, report, contracts, session) ->
-        let linked = pruneCheckedProjections prepared (simplifyCheckedProjections fragments)
-         in case graphInterface spec rows prepared linked contracts of
-              Left message -> ioReturn (Left message)
-              Right iface -> do
-                started <- QueryGraph.clock (CrateGraph.statistics state)
-                made <- makeObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
-                case made of
-                  Left message -> ioReturn (Left message)
-                  Right object -> complete object report session (CrateGraph.statistics state) started
+    Right state ->
+      let stats = CrateGraph.statistics state
+       in seq
+            stats
+            ( case CrateGraph.checkedResult state of
+                (fragments, report, contracts, session) ->
+                  let linked = pruneCheckedProjections prepared (simplifyCheckedProjections fragments)
+                   in case graphInterface spec rows prepared linked contracts of
+                        Left message -> ioReturn (Left message)
+                        Right iface -> do
+                          started <- QueryGraph.clock stats
+                          made <- makeObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
+                          case made of
+                            Left message -> ioReturn (Left message)
+                            Right object -> complete object report session stats started
+            )
 
 -- This rewrite runs after query validation. Published code can depend on a
 -- local projection's implementation while inference uses only its type.

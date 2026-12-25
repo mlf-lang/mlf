@@ -1774,6 +1774,33 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
         terms = ['seed x'] + [f'branch{i} x' for i in range(1,n+1)]
         total = balanced(terms, lambda a,b: f'addInt ({a}) ({b})')
         return HEADER + imports + f'entry :: Int -> Int;\nentry x = {total};\n' + MAIN
+    elif family == 'imported_contract_reference_fanin':
+        if n == 0:
+            return HEADER + 'entry :: Int -> Int;\nentry x = x;\n' + MAIN
+        fan = min(n, 16)
+        decls = 'import FanProvider;\n'
+        for i in range(n):
+            terms = [f'prov{j} (addInt y {i})' for j in range(fan)]
+            body = balanced(terms, lambda a, b: f'addInt ({a}) ({b})')
+            decls += f'use{i} :: Int -> Int;\nuse{i} y = {body};\n'
+        total = balanced([f'use{i} x' for i in range(n)], lambda a, b: f'addInt ({a}) ({b})')
+        return HEADER + decls + f'entry :: Int -> Int;\nentry x = {total};\n' + MAIN
+    elif family == 'interleaved_scoped_evidence':
+        declarations = ('data TagA = TagA Int;\ndata TagB = TagB Int;\n'
+                        'class ScoreA a where { scoreA :: a -> Int };\n'
+                        'class ScoreB a where { scoreB :: a -> Int };\n'
+                        'instance ScoreA TagA where { scoreA (TagA v) = addInt v 1 };\n'
+                        'instance ScoreA Int where { scoreA v = addInt v 2 };\n'
+                        'instance ScoreB TagB where { scoreB (TagB v) = addInt v 3 };\n'
+                        'instance ScoreB Int where { scoreB v = addInt v 4 };\n')
+        for i in range(n):
+            if i % 2 == 0:
+                declarations += (f'step{i} :: Int -> Int;\n'
+                                 f'step{i} y = addInt (scoreA (TagA (addInt y {i}))) (scoreA y);\n')
+            else:
+                declarations += (f'step{i} :: Int -> Int;\n'
+                                 f'step{i} y = addInt (scoreB (TagB (addInt y {i}))) (scoreB y);\n')
+        expression = balanced([f'step{i} x' for i in range(n)], lambda a, b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'scoped_ground_method_calls':
         declarations = ('data Token = Token Int;\n'
                         'class Score a where { score :: a -> Int };\n'
@@ -2518,6 +2545,20 @@ def expected(family, n, x):
         return (n * x + n * (n - 1) // 2 + 2**63) % 2**64 - 2**63
     if family == 'repeated_evidence_scopes':
         return (n*x + n*(n-1)//2 + (n if x else 0) + 2**63) % 2**64 - 2**63
+    if family == 'imported_contract_reference_fanin':
+        if n == 0:
+            return (x + 2**63) % 2**64 - 2**63
+        fan = min(n, 16)
+        # prov_j(z) = z + j + 1; sum_{i=0..n-1} sum_{j=0..fan-1} (x + i + j + 1)
+        total = n * fan * x + fan * (n * (n - 1) // 2) + n * (fan * (fan + 1) // 2)
+        return (total + 2**63) % 2**64 - 2**63
+    if family == 'interleaved_scoped_evidence':
+        # even i: (x + i + 1) + (x + 2) = 2x + i + 3
+        # odd  i: (x + i + 3) + (x + 4) = 2x + i + 7
+        even_cnt = (n + 1) // 2
+        odd_cnt = n // 2
+        total = 2 * n * x + (n * (n - 1) // 2) + 3 * even_cnt + 7 * odd_cnt
+        return (total + 2**63) % 2**64 - 2**63
     if family == 'visible_instance_inventory':
         selected = min(1, n) if x < 0 else n
         return (x + 7*selected + 2**63) % 2**64 - 2**63
@@ -2788,6 +2829,14 @@ def generate_cells(out, cells, baseline_family=None):
                 contents = header + f'import Seed;\nbranch{i} :: Int -> Int;\nbranch{i} x = addInt (seed x) {i}\n}}\n'
                 libraries.append((module, contents, ['Seed']))
             case['route'] = 'Main imports every branch and their shared Seed crate from source'
+        elif source_family == 'imported_contract_reference_fanin' and n:
+            fan = min(n, 16)
+            prov = HEADER.replace('module Main (main)', 'module FanProvider')
+            prov_decls = ''.join(f'prov{j} :: Int -> Int;\nprov{j} z = addInt z {j + 1};\n' for j in range(fan))
+            # Add extra unused exported declarations to exercise on-demand ParameterInventory.
+            extra_decls = ''.join(f'unused{j} :: Int -> Int;\nunused{j} z = addInt z {j + 100};\n' for j in range(fan))
+            libraries = [('FanProvider', prov + prov_decls + extra_decls + 'dummy :: Int;\ndummy = 0\n}\n', [])]
+            case['route'] = 'Main consumes dense fan-in of imported typed contracts from FanProvider'
         if libraries:
             dependencies = []
             for module, contents, imports in libraries:
