@@ -27,18 +27,158 @@ data Source = At Place | Number Int | AddressOf String
 -- vs R11 as cycle breaker while R10 always handles stack-to-stack 64-bit copies).
 data Transfer = Transfer Place Source Bool
 
+-- Static Register Place CAFs eliminate per-lookup Register/R/XMM heap cells.
+placeR0 :: Place
+placeR0 = Register rax
+
+placeR1 :: Place
+placeR1 = Register rcx
+
+placeR2 :: Place
+placeR2 = Register rdx
+
+placeR3 :: Place
+placeR3 = Register rbx
+
+placeR4 :: Place
+placeR4 = Register rsp
+
+placeR5 :: Place
+placeR5 = Register rbp
+
+placeR6 :: Place
+placeR6 = Register rsi
+
+placeR7 :: Place
+placeR7 = Register rdi
+
+placeR8 :: Place
+placeR8 = Register r8
+
+placeR9 :: Place
+placeR9 = Register r9
+
+placeR10 :: Place
+placeR10 = Register r10
+
+placeR11 :: Place
+placeR11 = Register r11
+
+placeR12 :: Place
+placeR12 = Register r12
+
+placeR13 :: Place
+placeR13 = Register r13
+
+placeR14 :: Place
+placeR14 = Register r14
+
+placeR15 :: Place
+placeR15 = Register r15
+
+regPlaceR :: Int -> Place
+regPlaceR n = case n of
+  0 -> placeR0
+  1 -> placeR1
+  2 -> placeR2
+  3 -> placeR3
+  4 -> placeR4
+  5 -> placeR5
+  6 -> placeR6
+  7 -> placeR7
+  8 -> placeR8
+  9 -> placeR9
+  10 -> placeR10
+  11 -> placeR11
+  12 -> placeR12
+  13 -> placeR13
+  14 -> placeR14
+  15 -> placeR15
+  _ -> Register (R n)
+
+placeXMM0 :: Place
+placeXMM0 = Register xmm0
+
+placeXMM1 :: Place
+placeXMM1 = Register xmm1
+
+placeXMM2 :: Place
+placeXMM2 = Register xmm2
+
+placeXMM3 :: Place
+placeXMM3 = Register xmm3
+
+placeXMM4 :: Place
+placeXMM4 = Register xmm4
+
+placeXMM5 :: Place
+placeXMM5 = Register xmm5
+
+placeXMM6 :: Place
+placeXMM6 = Register xmm6
+
+placeXMM7 :: Place
+placeXMM7 = Register xmm7
+
+placeXMM8 :: Place
+placeXMM8 = Register xmm8
+
+placeXMM9 :: Place
+placeXMM9 = Register xmm9
+
+placeXMM10 :: Place
+placeXMM10 = Register xmm10
+
+placeXMM11 :: Place
+placeXMM11 = Register xmm11
+
+placeXMM12 :: Place
+placeXMM12 = Register xmm12
+
+placeXMM13 :: Place
+placeXMM13 = Register xmm13
+
+placeXMM14 :: Place
+placeXMM14 = Register xmm14
+
+placeXMM15 :: Place
+placeXMM15 = Register xmm15
+
+regPlaceXMM :: Int -> Place
+regPlaceXMM n = case n of
+  0 -> placeXMM0
+  1 -> placeXMM1
+  2 -> placeXMM2
+  3 -> placeXMM3
+  4 -> placeXMM4
+  5 -> placeXMM5
+  6 -> placeXMM6
+  7 -> placeXMM7
+  8 -> placeXMM8
+  9 -> placeXMM9
+  10 -> placeXMM10
+  11 -> placeXMM11
+  12 -> placeXMM12
+  13 -> placeXMM13
+  14 -> placeXMM14
+  15 -> placeXMM15
+  _ -> Register (XMM n)
+
 location :: Env -> Int -> Place
 location (Env _ (Allocation homes _ _) frame _) v =
   case lookupReg v homes of
-    Just (GP n) -> Register (R n)
-    Just (FP n) -> Register (XMM n)
+    Just (GP n) -> regPlaceR n
+    Just (FP n) -> regPlaceXMM n
     Just (Spill i) -> Stack (spillOffset frame i)
     Nothing -> Register (VInt v)
 
 place :: Env -> X64Reg -> Place
 place env r = case virtualId r of
   Just v -> location env v
-  Nothing -> Register r
+  Nothing -> case r of
+    R n -> regPlaceR n
+    XMM n -> regPlaceXMM n
+    _ -> Register r
 
 source :: Env -> Operand -> Source
 source env operand = case operand of
@@ -75,14 +215,14 @@ constant r n = case r of
       else L.append (constant r10 n) [XMovqToXmm r r10]
   E d ->
     if n == 0
-      then [XXor (E d) (E d)]
+      then let ed = physE d in [XXor ed ed]
       else [XMovImm32 r (andInt n 4294967295)]
   R d ->
     if n == 0
-      then [XXor (E d) (E d)]
+      then let ed = physE d in [XXor ed ed]
       else
         if n >= 0 && n <= 4294967295
-          then [XMovImm32 (E d) n]
+          then [XMovImm32 (physE d) n]
           else
             if fitsImm32 n
               then [XMovImm32 r n]
@@ -97,8 +237,8 @@ registerCopy d a =
       (XMM _, XMM _) -> [XMovSD d a]
       (R _, R _) -> [XMov d a]
       (E _, E _) -> [XMov d a]
-      (R dn, E an) -> [XMov (R dn) (R an)]
-      (E dn, R an) -> [XMov (E dn) (E an)]
+      (R dn, E an) -> [XMov (physR dn) (physR an)]
+      (E dn, R an) -> [XMov (physE dn) (physE an)]
       _ -> []
 
 load :: X64Reg -> Source -> [X64Inst]
@@ -117,7 +257,7 @@ storeSlot offset x = case x of
     Register r -> case r of
       XMM _ -> [XStore 64 r rsp offset]
       R _ -> [XStore 64 r rsp offset]
-      E n -> [XStore 64 (R n) rsp offset]
+      E n -> [XStore 64 (physR n) rsp offset]
       _ -> []
     Stack srcOff ->
       if srcOff == offset

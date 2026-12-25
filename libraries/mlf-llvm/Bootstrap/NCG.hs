@@ -13,7 +13,7 @@ module Bootstrap.NCG where
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Map as M
-import Bootstrap.NCG.Arm64.Fixup (Positioned)
+import Bootstrap.NCG.Arm64.Fixup (Code (..), Fixups (..), Positioned)
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.Arm64.Profile as P
@@ -43,13 +43,16 @@ import MLF.Primitive
 
 -- Each production pipeline keeps a monomorphic object accumulator and
 -- lowering path so there is zero cross-ISA typeclass overhead.
-data Assembly = Assembly MachO.Object (Set String)
+-- Helper reachability is derived once per unit directly from accumulated
+-- code fixups + static pointer items (avoiding per-function LowFunction
+-- re-walks via H.referencedSymbols).
+data Assembly = Assembly !MachO.Object
 
-data ElfAssembly = ElfAssembly ELF.Object (Set String)
+data ElfAssembly = ElfAssembly !ELF.Object
 
-data X86ElfAssembly = X86ElfAssembly ELF.X86_64Object (Set String)
+data X86ElfAssembly = X86ElfAssembly !ELF.X86_64Object
 
-data X86CoffAssembly = X86CoffAssembly COFF.X86_64Object (Set String)
+data X86CoffAssembly = X86CoffAssembly !COFF.X86_64Object
 
 support :: Map String R.Signature
 support = M.fromList compareString (L.append R.runtimeFunctions H.helperFunctions)
@@ -70,20 +73,69 @@ privateDualReturns declarations name = case M.lookup compareString name declarat
     if X86Verify.validPrivateDualShape rets then Just rets else Nothing
   Nothing -> Nothing
 
+-- Verified against H.helperDefinitions once: all helper names begin with "mlf.".
+allHelpersDotPrefixed :: Bool
+allHelpersDotPrefixed =
+  L.all
+    (\fn -> let s = H.helperName fn in stringLength s > 4 && stringCodeAt s 0 == 109 && stringCodeAt s 3 == 46)
+    H.helperDefinitions
+
+includeHelperFast :: Set String -> String -> Set String
+includeHelperFast seen name =
+  if allHelpersDotPrefixed && L.not (stringLength name > 4 && stringCodeAt name 0 == 109 && stringCodeAt name 3 == 46)
+    then seen
+    else H.includeHelper seen name
+
+includeArm64Fixups :: Set String -> Fixups -> Set String
+includeArm64Fixups seen refs =
+  seq
+    seen
+    ( case refs of
+        NoFixups -> seen
+        Fixup _ name _ rest -> includeArm64Fixups (includeHelperFast seen name) rest
+    )
+
+includeX86Fixups :: Set String -> X64F.Fixups -> Set String
+includeX86Fixups seen refs =
+  seq
+    seen
+    ( case refs of
+        X64F.NoFixups -> seen
+        X64F.Fixup _ name _ rest -> includeX86Fixups (includeHelperFast seen name) rest
+    )
+
+includeStaticData :: Set String -> [Datum] -> Set String
+includeStaticData seen items =
+  seq
+    seen
+    ( case items of
+        [] -> seen
+        item : rest -> case item of
+          Pointer name _ -> includeStaticData (includeHelperFast seen name) rest
+          _ -> includeStaticData seen rest
+    )
+
+includeStatics :: Set String -> [Static] -> Set String
+includeStatics seen definitions =
+  seq
+    seen
+    ( case definitions of
+        [] -> seen
+        Static _ _ _ _ items : rest -> includeStatics (includeStaticData seen items) rest
+    )
+
 reachableFor :: Set String -> [Static] -> [LowFunction]
 reachableFor needed definitions =
-  let used = L.foldlStrict H.includeHelper needed (L.concatMap H.staticSymbols definitions)
+  let used = includeStatics needed definitions
    in L.filter (\fn -> S.member compareString (H.helperName fn) used) H.helperDefinitions
 
 -- Monomorphic Darwin ARM64 Mach-O pipeline.
 encode :: Assembly -> LowFunction -> Positioned -> Either String Assembly
-encode (Assembly obj needed) fn@(LowFunction name public _ _ _) code =
+encode (Assembly obj) (LowFunction name public _ _ _) code =
   let visibility = if public then Exported else Local
    in case MachO.addPositioned name visibility code obj of
         Left err -> Left (name ++ ": object emission: " ++ err)
-        Right after ->
-          let used = L.foldlStrict H.includeHelper needed (H.referencedSymbols fn)
-           in seq used (seq after (Right (Assembly after used)))
+        Right after -> seq after (Right (Assembly after))
 
 emitFunction :: Map String R.Signature -> Assembly -> LowFunction -> Either String Assembly
 emitFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
@@ -93,10 +145,11 @@ emitFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encode assembly fn code
 
 reachable :: Assembly -> [Static] -> [LowFunction]
-reachable (Assembly _ needed) = reachableFor needed
+reachable (Assembly (MachO.Object _ (Code _ _ refs) _ _)) =
+  reachableFor (includeArm64Fixups S.empty refs)
 
 addStatics :: Assembly -> [Static] -> Either String MachO.Object
-addStatics (Assembly obj _) definitions =
+addStatics (Assembly obj) definitions =
   L.foldM (\o item -> MachO.addStatic item o) obj definitions
 
 finishUnit :: Assembly -> [Static] -> Either String MachO.Object
@@ -105,7 +158,7 @@ finishUnit assembly definitions = do
   addStatics emitted definitions
 
 start :: Assembly
-start = Assembly MachO.emptyObject S.empty
+start = Assembly MachO.emptyObject
 
 emitNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitNormal unit =
@@ -120,13 +173,11 @@ emitNormal unit =
 
 -- Monomorphic Linux ARM64 ELF64 pipeline.
 encodeElf :: ElfAssembly -> LowFunction -> Positioned -> Either String ElfAssembly
-encodeElf (ElfAssembly obj needed) fn@(LowFunction name public _ _ _) code =
+encodeElf (ElfAssembly obj) (LowFunction name public _ _ _) code =
   let visibility = if public then Exported else Local
    in case ELF.addPositioned name visibility code obj of
         Left err -> Left (name ++ ": object emission: " ++ err)
-        Right after ->
-          let used = L.foldlStrict H.includeHelper needed (H.referencedSymbols fn)
-           in seq used (seq after (Right (ElfAssembly after used)))
+        Right after -> seq after (Right (ElfAssembly after))
 
 emitElfFunction :: Map String R.Signature -> ElfAssembly -> LowFunction -> Either String ElfAssembly
 emitElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
@@ -136,10 +187,11 @@ emitElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeElf assembly fn code
 
 reachableElf :: ElfAssembly -> [Static] -> [LowFunction]
-reachableElf (ElfAssembly _ needed) = reachableFor needed
+reachableElf (ElfAssembly (ELF.Object _ (Code _ _ refs) _ _)) =
+  reachableFor (includeArm64Fixups S.empty refs)
 
 addElfStatics :: ElfAssembly -> [Static] -> Either String ELF.Object
-addElfStatics (ElfAssembly obj _) definitions =
+addElfStatics (ElfAssembly obj) definitions =
   L.foldM (\o item -> ELF.addStatic item o) obj definitions
 
 finishElfUnit :: ElfAssembly -> [Static] -> Either String ELF.Object
@@ -148,7 +200,7 @@ finishElfUnit assembly definitions = do
   addElfStatics emitted definitions
 
 startElf :: ElfAssembly
-startElf = ElfAssembly ELF.emptyObject S.empty
+startElf = ElfAssembly ELF.emptyObject
 
 emitElfNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitElfNormal unit =
@@ -163,13 +215,11 @@ emitElfNormal unit =
 
 -- Monomorphic Linux x86_64 SysV64 ELF64 pipeline.
 encodeX86Elf :: X86ElfAssembly -> LowFunction -> X64F.Positioned -> Either String X86ElfAssembly
-encodeX86Elf (X86ElfAssembly obj needed) fn@(LowFunction name public _ _ _) code =
+encodeX86Elf (X86ElfAssembly obj) (LowFunction name public _ _ _) code =
   let visibility = if public then Exported else Local
    in case ELF.addX86_64Positioned name visibility code obj of
         Left err -> Left (name ++ ": object emission: " ++ err)
-        Right after ->
-          let used = L.foldlStrict H.includeHelper needed (H.referencedSymbols fn)
-           in seq used (seq after (Right (X86ElfAssembly after used)))
+        Right after -> seq after (Right (X86ElfAssembly after))
 
 emitX86ElfFunction :: Map String R.Signature -> X86ElfAssembly -> LowFunction -> Either String X86ElfAssembly
 emitX86ElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
@@ -179,10 +229,11 @@ emitX86ElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeX86Elf assembly fn code
 
 reachableX86Elf :: X86ElfAssembly -> [Static] -> [LowFunction]
-reachableX86Elf (X86ElfAssembly _ needed) = reachableFor needed
+reachableX86Elf (X86ElfAssembly (ELF.X86_64Object _ (X64F.Code _ _ refs) _ _)) =
+  reachableFor (includeX86Fixups S.empty refs)
 
 addX86ElfStatics :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
-addX86ElfStatics (X86ElfAssembly obj _) definitions =
+addX86ElfStatics (X86ElfAssembly obj) definitions =
   L.foldM (\o item -> ELF.addX86_64Static item o) obj definitions
 
 finishX86ElfUnit :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
@@ -191,7 +242,7 @@ finishX86ElfUnit assembly definitions = do
   addX86ElfStatics emitted definitions
 
 startX86Elf :: X86ElfAssembly
-startX86Elf = X86ElfAssembly ELF.emptyX86_64Object S.empty
+startX86Elf = X86ElfAssembly ELF.emptyX86_64Object
 
 emitX86ElfNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitX86ElfNormal unit =
@@ -206,13 +257,11 @@ emitX86ElfNormal unit =
 
 -- Monomorphic Windows x86_64 Win64 COFF64 pipeline.
 encodeX86Coff :: X86CoffAssembly -> LowFunction -> X64F.Positioned -> Either String X86CoffAssembly
-encodeX86Coff (X86CoffAssembly obj needed) fn@(LowFunction name public _ _ _) code =
+encodeX86Coff (X86CoffAssembly obj) (LowFunction name public _ _ _) code =
   let visibility = if public then Exported else Local
    in case COFF.addX86_64Positioned name visibility code obj of
         Left err -> Left (name ++ ": object emission: " ++ err)
-        Right after ->
-          let used = L.foldlStrict H.includeHelper needed (H.referencedSymbols fn)
-           in seq used (seq after (Right (X86CoffAssembly after used)))
+        Right after -> seq after (Right (X86CoffAssembly after))
 
 emitX86CoffFunction :: Map String R.Signature -> X86CoffAssembly -> LowFunction -> Either String X86CoffAssembly
 emitX86CoffFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
@@ -222,10 +271,11 @@ emitX86CoffFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeX86Coff assembly fn code
 
 reachableX86Coff :: X86CoffAssembly -> [Static] -> [LowFunction]
-reachableX86Coff (X86CoffAssembly _ needed) = reachableFor needed
+reachableX86Coff (X86CoffAssembly (COFF.X86_64Object _ (X64F.Code _ _ refs) _ _)) =
+  reachableFor (includeX86Fixups S.empty refs)
 
 addX86CoffStatics :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object
-addX86CoffStatics (X86CoffAssembly obj _) definitions =
+addX86CoffStatics (X86CoffAssembly obj) definitions =
   L.foldM (\o item -> COFF.addX86_64Static item o) obj definitions
 
 finishX86CoffUnit :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object
@@ -234,7 +284,7 @@ finishX86CoffUnit assembly definitions = do
   addX86CoffStatics emitted definitions
 
 startX86Coff :: X86CoffAssembly
-startX86Coff = X86CoffAssembly COFF.emptyX86_64Object S.empty
+startX86Coff = X86CoffAssembly COFF.emptyX86_64Object
 
 emitX86CoffNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitX86CoffNormal unit =

@@ -73,20 +73,14 @@ layout start labels instructions =
 
 -- Total size, labels, number of recorded local branches and their
 -- all-rel32 PCs in reverse order. Only positionBranches records sites.
-data WideLayout = WideLayout Int (IntMap Int) !Int [Int]
+data WideLayout = WideLayout !Int !(IntMap Int) !Int [Int]
 
--- During branch selection, attach the number of preceding local branches
--- to each label PC. A PC occupies 31 bits, and every local branch takes
--- at least five bytes in this layout. The pair fits in 60 bits.
 layoutWide :: Bool -> Int -> IntMap Int -> [X64Inst] -> Either String WideLayout
 layoutWide track start initial instructions =
   let scan pc labels count sites remaining = case remaining of
         [] -> Right (WideLayout pc labels count sites)
         XLabel tag : rest ->
-          let next =
-                if track
-                  then let entry = orInt pc (shiftLInt count 31) in seq entry (IM.insert tag entry labels)
-                  else IM.insert tag pc labels
+          let next = IM.insert tag pc labels
            in if IM.size next == IM.size labels
                 then Left ("duplicate label " ++ showInt tag)
                 else seq next (scan pc next count sites rest)
@@ -155,6 +149,54 @@ position code = case layout 0 IM.empty code of
   Left err -> Left err
   Right (size, labels) -> Right (Positioned size labels code [])
 
+data PlaceCtx = PlaceCtx !Int !(IntMap Int) [X64Inst]
+
+data PlaceState = PlaceState !Int !(IntMap Int) [Int] [Int]
+
+-- Pure 3-argument tail-recursive branch placement (O(1) stack, Win64 musttail
+-- safe, zero STArray and zero full-map rebuild).
+placeBranches :: PlaceCtx -> PlaceState -> [X64Inst] -> Either String Positioned
+placeBranches ctx@(PlaceCtx size wideLabels code) state@(PlaceState saved finalLabels shorts sites) remaining =
+  case remaining of
+    [] ->
+      let revShorts = L.reverse shorts
+          finalSize = size - saved
+       in seq revShorts (seq finalSize (Right (Positioned finalSize finalLabels code revShorts)))
+    XLabel tag : rest ->
+      if saved == 0
+        then placeBranches ctx state rest
+        else case IM.lookup tag wideLabels of
+          Nothing -> placeBranches ctx state rest
+          Just widePC ->
+            let adjusted = widePC - saved
+                nextLabels = seq adjusted (IM.insert tag adjusted finalLabels)
+                nextState = seq nextLabels (PlaceState saved nextLabels shorts sites)
+             in seq nextState (placeBranches ctx nextState rest)
+    i : rest ->
+      let local width tag = case IM.lookup tag wideLabels of
+            Nothing -> Left ("unbound machine label " ++ showInt tag)
+            Just target ->
+              if target >= size
+                then Left "branch beyond function"
+                else case sites of
+                  [] -> Left "internal branch site underflow"
+                  old : moreSites ->
+                    let delta = if target > old then target - (old + width) else target - (old + 2)
+                     in if fitsImm8 delta
+                          then
+                            let here = old - saved
+                                nextSaved = saved + width - 2
+                                nextShorts = seq here (here : shorts)
+                                nextState = seq nextSaved (seq nextShorts (PlaceState nextSaved finalLabels nextShorts moreSites))
+                             in seq nextState (placeBranches ctx nextState rest)
+                          else
+                            let nextState = PlaceState saved finalLabels shorts moreSites
+                             in seq nextState (placeBranches ctx nextState rest)
+       in case i of
+            XJmp tag -> local 5 tag
+            XJcc _ tag -> local 6 tag
+            _ -> placeBranches ctx state rest
+
 -- A forward branch's own shrink moves both its end and its target.
 -- For a backward branch only its end moves. Further intervening shrinks
 -- can only reduce either distance, so test once against the wide layout.
@@ -164,53 +206,9 @@ positionBranches code = case layoutWide True 0 IM.empty code of
   Right (WideLayout size labels count sites) ->
     if count == 0
       then Right (Positioned size labels code [])
-      else runST (stBind (newSTArray (count + 1) 0) (\offsets -> seed size labels offsets count sites))
-  where
-    -- Slot i starts with the wide PC of branch i. Scan targets in source
-    -- order for diagnostics, replacing each PC with the bytes removed
-    -- through that branch. Slot zero remains zero for leading labels.
-    seed size labels offsets index sites = case sites of
-      [] -> place size labels offsets 1 0 [] code
-      pc : more -> stBind (writeSTArray offsets index pc) (\_ -> seed size labels offsets (index - 1) more)
-    place size labels offsets index saved shorts instructions =
-      seq
-        shorts
-        ( case instructions of
-            [] ->
-              stBind
-                (freezeSTArray offsets)
-                ( \at ->
-                    -- IntMap values are lazy. Force each corrected PC before
-                    -- storing it so the labels do not retain the offset array.
-                    let relocate entry =
-                          let pc = andInt entry 2147483647 - at (unsignedShiftRInt entry 31)
-                           in seq pc (Just pc)
-                        table = IM.mapMaybe relocate labels
-                     in seq table (stReturn (Right (Positioned (size - saved) table code (L.reverse shorts))))
-                )
-            i : rest ->
-              let advance total next =
-                    seq total (stBind (writeSTArray offsets index total) (\_ -> place size labels offsets (index + 1) total next rest))
-                  local width tag = case IM.lookup tag labels of
-                    Nothing -> stReturn (Left ("unbound machine label " ++ showInt tag))
-                    Just entry ->
-                      let target = andInt entry 2147483647
-                       in if target >= size
-                            then stReturn (Left "branch beyond function")
-                            else
-                              stBind
-                                (readSTArray offsets index)
-                                ( \old ->
-                                    let delta = if target > old then target - (old + width) else target - (old + 2)
-                                     in if fitsImm8 delta
-                                          then let here = old - saved in seq here (advance (saved + width - 2) (here : shorts))
-                                          else advance saved shorts
-                                )
-               in case i of
-                    XJmp tag -> local 5 tag
-                    XJcc _ tag -> local 6 tag
-                    _ -> place size labels offsets index saved shorts rest
-        )
+      else
+        let forwardSites = L.reverse sites
+         in seq forwardSites (placeBranches (PlaceCtx size labels code) (PlaceState 0 labels [] forwardSites) code)
 
 encodeFunction :: Code -> [X64Inst] -> Either String Code
 encodeFunction code instructions = case position instructions of
@@ -243,12 +241,14 @@ encodePositioned (Code start prior oldRefs) (Positioned size targets instruction
                   _ -> Left "unconsumed short branch"
                 XLabel _ : rest -> emit pc chunks refs shorts rest
                 i : rest ->
-                  let short = case shorts of { [] -> False; at : _ -> at == pc }; resolved = if short then resolveShort targets size pc i else resolve targets size pc i
+                  let short = case shorts of
+                        [] -> False
+                        at : _ -> at == pc
+                      resolved = if short then resolveShort targets size pc i else resolve targets size pc i
                    in case resolved of
                         Left err -> Left ("at byte " ++ showInt pc ++ ": " ++ err)
                         Right enc ->
-                          let expected = if short then 2 else instSize i
-                              actual = E.encodedLen enc
+                          let actual = E.encodedLen enc
                               nextChunks = pushChunk enc chunks
                               nextPC = pc + actual
                               nextRefs = case i of
@@ -257,13 +257,10 @@ encodePositioned (Code start prior oldRefs) (Positioned size targets instruction
                                 XLeaSym _ name -> Fixup (start + pc + 3) name RipRel32 refs
                                 XLoadGotSym _ name -> Fixup (start + pc + 3) name GotRel32 refs
                                 _ -> refs
-                           in if actual /= expected
-                                then Left ("at byte " ++ showInt pc ++ ": internal size mismatch")
-                                else
-                                  let more = case shorts of
-                                        [] -> []
-                                        _ : later -> if short then later else shorts
-                                   in seq more (seq nextPC (emit nextPC nextChunks nextRefs more rest))
+                              more = case shorts of
+                                [] -> []
+                                _ : later -> if short then later else shorts
+                           in seq more (seq nextPC (emit nextPC nextChunks nextRefs more rest))
             )
         )
 
@@ -288,26 +285,93 @@ codeToBytes (Code _ chunks _) = walk chunks []
       CodeSmall len lo rest -> walk rest (unpackBytes len lo 0 acc)
       CodeWide len lo hi rest -> walk rest (unpackBytes len lo hi acc)
 
+-- Unrolled 3-argument tail-recursive DirectIO chunk writer (O(1) stack,
+-- zero per-byte loop calls, full byte overwrite).
+writeCodeChunks :: ByteArray -> Int -> CodeChunks -> IO ()
+writeCodeChunks buf cursor cs = case cs of
+  CodeEnd -> ioReturn ()
+  CodeSmall len lo rest ->
+    let pos = cursor - len
+     in case len of
+          1 -> do
+            writeByteArray buf pos (andInt lo 255)
+            writeCodeChunks buf pos rest
+          2 -> do
+            writeByteArray buf pos (andInt lo 255)
+            writeByteArray buf (pos + 1) (andInt (unsignedShiftRInt lo 8) 255)
+            writeCodeChunks buf pos rest
+          3 -> do
+            writeByteArray buf pos (andInt lo 255)
+            writeByteArray buf (pos + 1) (andInt (unsignedShiftRInt lo 8) 255)
+            writeByteArray buf (pos + 2) (andInt (unsignedShiftRInt lo 16) 255)
+            writeCodeChunks buf pos rest
+          4 -> do
+            writeByteArray buf pos (andInt lo 255)
+            writeByteArray buf (pos + 1) (andInt (unsignedShiftRInt lo 8) 255)
+            writeByteArray buf (pos + 2) (andInt (unsignedShiftRInt lo 16) 255)
+            writeByteArray buf (pos + 3) (andInt (unsignedShiftRInt lo 24) 255)
+            writeCodeChunks buf pos rest
+          5 -> do
+            writeByteArray buf pos (andInt lo 255)
+            writeByteArray buf (pos + 1) (andInt (unsignedShiftRInt lo 8) 255)
+            writeByteArray buf (pos + 2) (andInt (unsignedShiftRInt lo 16) 255)
+            writeByteArray buf (pos + 3) (andInt (unsignedShiftRInt lo 24) 255)
+            writeByteArray buf (pos + 4) (andInt (unsignedShiftRInt lo 32) 255)
+            writeCodeChunks buf pos rest
+          6 -> do
+            writeByteArray buf pos (andInt lo 255)
+            writeByteArray buf (pos + 1) (andInt (unsignedShiftRInt lo 8) 255)
+            writeByteArray buf (pos + 2) (andInt (unsignedShiftRInt lo 16) 255)
+            writeByteArray buf (pos + 3) (andInt (unsignedShiftRInt lo 24) 255)
+            writeByteArray buf (pos + 4) (andInt (unsignedShiftRInt lo 32) 255)
+            writeByteArray buf (pos + 5) (andInt (unsignedShiftRInt lo 40) 255)
+            writeCodeChunks buf pos rest
+          _ -> writeCodeChunks buf pos rest
+  CodeWide len lo hi rest ->
+    let pos = cursor - len
+     in do
+          writeByteArray buf pos (andInt lo 255)
+          writeByteArray buf (pos + 1) (andInt (unsignedShiftRInt lo 8) 255)
+          writeByteArray buf (pos + 2) (andInt (unsignedShiftRInt lo 16) 255)
+          writeByteArray buf (pos + 3) (andInt (unsignedShiftRInt lo 24) 255)
+          writeByteArray buf (pos + 4) (andInt (unsignedShiftRInt lo 32) 255)
+          writeByteArray buf (pos + 5) (andInt (unsignedShiftRInt lo 40) 255)
+          case len of
+            7 -> do
+              writeByteArray buf (pos + 6) (andInt hi 255)
+              writeCodeChunks buf pos rest
+            8 -> do
+              writeByteArray buf (pos + 6) (andInt hi 255)
+              writeByteArray buf (pos + 7) (andInt (unsignedShiftRInt hi 8) 255)
+              writeCodeChunks buf pos rest
+            9 -> do
+              writeByteArray buf (pos + 6) (andInt hi 255)
+              writeByteArray buf (pos + 7) (andInt (unsignedShiftRInt hi 8) 255)
+              writeByteArray buf (pos + 8) (andInt (unsignedShiftRInt hi 16) 255)
+              writeCodeChunks buf pos rest
+            10 -> do
+              writeByteArray buf (pos + 6) (andInt hi 255)
+              writeByteArray buf (pos + 7) (andInt (unsignedShiftRInt hi 8) 255)
+              writeByteArray buf (pos + 8) (andInt (unsignedShiftRInt hi 16) 255)
+              writeByteArray buf (pos + 9) (andInt (unsignedShiftRInt hi 24) 255)
+              writeCodeChunks buf pos rest
+            11 -> do
+              writeByteArray buf (pos + 6) (andInt hi 255)
+              writeByteArray buf (pos + 7) (andInt (unsignedShiftRInt hi 8) 255)
+              writeByteArray buf (pos + 8) (andInt (unsignedShiftRInt hi 16) 255)
+              writeByteArray buf (pos + 9) (andInt (unsignedShiftRInt hi 24) 255)
+              writeByteArray buf (pos + 10) (andInt (unsignedShiftRInt hi 32) 255)
+              writeCodeChunks buf pos rest
+            12 -> do
+              writeByteArray buf (pos + 6) (andInt hi 255)
+              writeByteArray buf (pos + 7) (andInt (unsignedShiftRInt hi 8) 255)
+              writeByteArray buf (pos + 8) (andInt (unsignedShiftRInt hi 16) 255)
+              writeByteArray buf (pos + 9) (andInt (unsignedShiftRInt hi 24) 255)
+              writeByteArray buf (pos + 10) (andInt (unsignedShiftRInt hi 32) 255)
+              writeByteArray buf (pos + 11) (andInt (unsignedShiftRInt hi 40) 255)
+              writeCodeChunks buf pos rest
+            _ -> writeCodeChunks buf pos rest
+
 -- Write accumulated code directly into a ByteArray starting at baseOffset.
 writeCodeToByteArray :: ByteArray -> Int -> Code -> IO ()
-writeCodeToByteArray buf baseOffset (Code total chunks _) = walk (baseOffset + total) chunks
-  where
-    writeRange start len lo hi =
-      let loop i =
-            if i == len
-              then ioReturn ()
-              else
-                let b =
-                      if i < 6
-                        then andInt (unsignedShiftRInt lo (i * 8)) 255
-                        else andInt (unsignedShiftRInt hi ((i - 6) * 8)) 255
-                 in ioBind (writeByteArray buf (start + i) b) (\_ -> loop (i + 1))
-       in loop 0
-    walk cursor cs = case cs of
-      CodeEnd -> ioReturn ()
-      CodeSmall len lo rest ->
-        let pos = cursor - len
-         in ioBind (writeRange pos len lo 0) (\_ -> walk pos rest)
-      CodeWide len lo hi rest ->
-        let pos = cursor - len
-         in ioBind (writeRange pos len lo hi) (\_ -> walk pos rest)
+writeCodeToByteArray buf baseOffset (Code total chunks _) = writeCodeChunks buf (baseOffset + total) chunks

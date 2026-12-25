@@ -204,6 +204,171 @@ assignSymbolNumbers initLocal initPublic initImported = go initLocal initPublic 
             )
         )
 
+-- Single-pass partition of defined symbols (splitting out any pre-seeded
+-- Undefined entries into the initial ResolveState without counting them in
+-- defStrBytes) and distinct-ascending Map String Int encoding ((symIdx << 2) | section).
+-- Allows ELF/COFF/Mach-O writers to resolve all relocations in ONE lookup pass
+-- into an IntArray instead of building a second full symbol Map and doing two
+-- Map String lookups per relocation.
+data ResolveEnv = ResolveEnv !(Map String Int) !IntArray
+
+data ResolveState = ResolveState !(Map String Int) !Int !String !Int
+
+emptyResolveState :: ResolveState
+emptyResolveState = ResolveState M.empty 0 "" 0
+
+data DefinedLayout
+  = DefinedLayout !Int !Int !Int [(String, Symbol)] [(String, Symbol)] !(Map String Int) !ResolveState
+
+data DefPartAcc = DefPartAcc !Int !Int !Int !Int [(String, Symbol)] [(String, Symbol)] [(String, Int)]
+
+-- strMode: 0 = ELF (1 + len), 1 = COFF (if len > 8 then 1 + len else 0), 2 = MachO (2 + len)
+partitionDefined :: Int -> Int -> Map String Symbol -> DefinedLayout
+partitionDefined baseIdx strMode defs =
+  let ordered = M.toAscList defs
+      part (DefPartAcc nloc npub nundef strBytes revLoc revPub revUndef) entries =
+        seq
+          nloc
+          ( seq
+              npub
+              ( seq
+                  nundef
+                  ( seq
+                      strBytes
+                      ( seq
+                          revLoc
+                          ( seq
+                              revPub
+                              ( seq
+                                  revUndef
+                                  ( case entries of
+                                      [] -> DefPartAcc nloc npub nundef strBytes revLoc revPub revUndef
+                                      entry@(name, sym) : rest -> case sym of
+                                        Undefined ->
+                                          part (DefPartAcc nloc npub (nundef + 1) strBytes revLoc revPub ((name, nundef) : revUndef)) rest
+                                        Defined vis _ _ ->
+                                          let len = stringUtf8Length name
+                                              delta =
+                                                if strMode == 0
+                                                  then 1 + len
+                                                  else
+                                                    if strMode == 1
+                                                      then if len > 8 then 1 + len else 0
+                                                      else 2 + len
+                                              nextStr = strBytes + delta
+                                           in seq
+                                                nextStr
+                                                ( case vis of
+                                                    Local ->
+                                                      part (DefPartAcc (nloc + 1) npub nundef nextStr (entry : revLoc) revPub revUndef) rest
+                                                    Exported ->
+                                                      part (DefPartAcc nloc (npub + 1) nundef nextStr revLoc (entry : revPub) revUndef) rest
+                                                )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      buildIndex locIdx pubIdx acc entries =
+        seq
+          locIdx
+          ( seq
+              pubIdx
+              ( seq
+                  acc
+                  ( case entries of
+                      [] -> L.reverse acc
+                      (name, sym) : rest -> case sym of
+                        Defined Local sec _ ->
+                          let packed = orInt (shiftLInt locIdx 2) sec
+                           in seq packed (buildIndex (locIdx + 1) pubIdx ((name, packed) : acc) rest)
+                        Defined Exported sec _ ->
+                          let packed = orInt (shiftLInt pubIdx 2) sec
+                           in seq packed (buildIndex locIdx (pubIdx + 1) ((name, packed) : acc) rest)
+                        Undefined -> buildIndex locIdx pubIdx acc rest
+                  )
+              )
+          )
+   in case part (DefPartAcc 0 0 0 0 [] [] []) ordered of
+        DefPartAcc nloc npub nundef strBytes revLoc revPub revUndef ->
+          let defMap = M.fromDistinctAscList (buildIndex baseIdx (baseIdx + nloc) [] ordered)
+              initUndef = if nundef == 0 then M.empty else M.fromDistinctAscList (L.reverse revUndef)
+              initState = seq initUndef (ResolveState initUndef nundef "" 0)
+           in seq defMap (seq initState (DefinedLayout nloc npub strBytes revLoc revPub defMap initState))
+
+-- Append reversed lists onto tail strictly in O(1) stack.
+prependRevEntries :: [(String, Symbol)] -> [(String, Symbol)] -> [(String, Symbol)]
+prependRevEntries acc revXs = L.foldlStrict (\ys y -> y : ys) acc revXs
+
+-- Map ascending undefined (name, rawUid) pairs into final symbol indices and
+-- accumulate their string-table contribution in one 3-argument DirectIO walk.
+fillUndefTable :: IntArray -> Int -> [(String, Int)] -> IO ()
+fillUndefTable table symIdx entries = case entries of
+  [] -> ioReturn ()
+  (_, rawUid) : rest -> do
+    writeIntArray table rawUid symIdx
+    fillUndefTable table (symIdx + 1) rest
+
+undefStringBytes :: Int -> [(String, Int)] -> Int
+undefStringBytes strMode entries =
+  L.foldlStrict
+    ( \acc (name, _) ->
+        let len = stringUtf8Length name
+            delta =
+              if strMode == 0
+                then 1 + len
+                else
+                  if strMode == 1
+                    then if len > 8 then 1 + len else 0
+                    else 2 + len
+            next = acc + delta
+         in seq next next
+    )
+    0
+    entries
+
+undefSymbolEntries :: [(String, Int)] -> [(String, Symbol)]
+undefSymbolEntries entries =
+  L.reverse (L.foldlStrict (\acc (name, _) -> (name, Undefined) : acc) [] entries)
+
+-- Shared 4-argument single-pass relocation resolver for DataFixups.
+-- Packed code in cache: > 0 means Defined ((symIdx << 2) | section),
+-- < 0 means Undefined (-(rawUid + 1)).
+-- Value written into relocIds: >= 0 final Defined symIdx, < 0 -(rawUid + 1).
+resolveDataRelocs :: ResolveEnv -> Int -> ResolveState -> DataFixups -> IO (Either String ResolveState)
+resolveDataRelocs env@(ResolveEnv defMap relocIds) idx state@(ResolveState undefMap uCount lastName lastPacked) refs =
+  case refs of
+    NoDataFixups -> ioReturn (Right state)
+    DataFixup _ name _ rest ->
+      if eqString name lastName && lastPacked /= 0
+        then do
+          let stored = if lastPacked > 0 then unsignedShiftRInt lastPacked 2 else lastPacked
+          writeIntArray relocIds idx stored
+          resolveDataRelocs env (idx + 1) state rest
+        else case M.lookup compareString name defMap of
+          Just packed -> do
+            writeIntArray relocIds idx (unsignedShiftRInt packed 2)
+            let nextState = ResolveState undefMap uCount name packed
+            seq nextState (resolveDataRelocs env (idx + 1) nextState rest)
+          Nothing -> case M.lookup compareString name undefMap of
+            Just rawUid -> do
+              let code = 0 - 1 - rawUid
+              writeIntArray relocIds idx code
+              let nextState = seq code (ResolveState undefMap uCount name code)
+              seq nextState (resolveDataRelocs env (idx + 1) nextState rest)
+            Nothing ->
+              if validName name
+                then do
+                  let code = 0 - 1 - uCount
+                      nextUndef = M.insert compareString name uCount undefMap
+                      nextCount = uCount + 1
+                      nextState = seq nextUndef (seq nextCount (seq code (ResolveState nextUndef nextCount name code)))
+                  writeIntArray relocIds idx code
+                  seq nextState (resolveDataRelocs env (idx + 1) nextState rest)
+                else ioReturn (Left "invalid relocation target name")
+
 -- Keep adjacent primitive writes and their return in one IO action. On
 -- the native host this avoids allocating an action per partial word.
 putHalf :: ByteArray -> Int -> Int -> IO ()
@@ -222,8 +387,15 @@ putWord out p value = do
 
 putWide :: ByteArray -> Int -> Int -> IO ()
 putWide out p value = do
-  putWord out p value
-  putWord out (p + 4) (unsignedShiftRInt value 32)
+  writeByteArray out p (andInt value 255)
+  writeByteArray out (p + 1) (andInt (unsignedShiftRInt value 8) 255)
+  writeByteArray out (p + 2) (andInt (unsignedShiftRInt value 16) 255)
+  writeByteArray out (p + 3) (andInt (unsignedShiftRInt value 24) 255)
+  writeByteArray out (p + 4) (andInt (unsignedShiftRInt value 32) 255)
+  writeByteArray out (p + 5) (andInt (unsignedShiftRInt value 40) 255)
+  writeByteArray out (p + 6) (andInt (unsignedShiftRInt value 48) 255)
+  writeByteArray out (p + 7) (andInt (unsignedShiftRInt value 56) 255)
+  ioReturn ()
 
 putWords :: ByteArray -> Int -> [Int] -> IO ()
 putWords out p values = case values of
@@ -239,11 +411,33 @@ putWides out p values = case values of
     putWide out p x
     putWides out (p + 8) rest
 
+-- 4-argument pure-ASCII DirectIO fast path: avoids allocating a temporary
+-- ByteArray via byteArrayFromString on 100% of ASCII symbol and section names.
+copyAscii :: String -> ByteArray -> Int -> Int -> IO ()
+copyAscii value out p i =
+  let n = stringLength value
+   in if i == n
+        then ioReturn ()
+        else
+          if n - i >= 4
+            then do
+              writeByteArray out (p + i) (stringCodeAt value i)
+              writeByteArray out (p + i + 1) (stringCodeAt value (i + 1))
+              writeByteArray out (p + i + 2) (stringCodeAt value (i + 2))
+              writeByteArray out (p + i + 3) (stringCodeAt value (i + 3))
+              copyAscii value out p (i + 4)
+            else do
+              writeByteArray out (p + i) (stringCodeAt value i)
+              copyAscii value out p (i + 1)
+
 putText :: ByteArray -> Int -> String -> IO ()
-putText out p value = do
-  input <- byteArrayFromString value
-  n <- lengthByteArray input
-  copyText input out p n 0
+putText out p value =
+  if stringLength value == stringUtf8Length value
+    then copyAscii value out p 0
+    else do
+      input <- byteArrayFromString value
+      n <- lengthByteArray input
+      copyText input out p n 0
 
 copyText :: ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
 copyText input out p n i =

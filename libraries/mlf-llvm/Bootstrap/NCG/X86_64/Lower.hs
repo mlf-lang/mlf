@@ -89,13 +89,14 @@ import MLF.Primitive
 
 view :: X64Reg -> X64Reg -> X64Reg
 view virtualReg physical = case physical of
-  R n -> if word32 virtualReg then E n else physical
+  R n -> if word32 virtualReg then physE n else physical
   _ -> physical
 
 scratchGP :: X64Reg -> Int -> X64Reg
 scratchGP template idx =
-  let n = if idx == 0 then 10 else 11
-   in if word32 template then E n else R n
+  if word32 template
+    then if idx == 0 then r10d else r11d
+    else if idx == 0 then r10 else r11
 
 data Reload = Reload X64Reg [X64Inst]
 
@@ -116,7 +117,7 @@ storeGP env dst val = case place env dst of
           else [XMov target val]
   Stack off ->
     let full = case val of
-          E n -> R n
+          E n -> physR n
           _ -> val
      in [XStore 64 full rsp off]
 
@@ -765,12 +766,107 @@ lowerInst env@(Env _ _ frame _) inst = case inst of
         else Left "non-deferred demoted tail call requires an entry call frame"
   Return args -> Right (L.append (sendReturns env args) (L.append (epilogue frame) [XRet]))
 
+-- Direct reverse-accumulator fast path for hot register-resident
+-- MachineInsts avoids allocating temporary `[X64Inst]` lists and `Right` boxes.
 emitInst :: Env -> [X64Inst] -> MachineInst -> Either String [X64Inst]
-emitInst env acc inst = case lowerInst env inst of
-  Left err -> Left err
-  Right code ->
-    let next = L.foldlStrict (\xs x -> x : xs) acc code
-     in seq next (Right next)
+emitInst env acc inst =
+  let fallback = case lowerInst env inst of
+        Left err -> Left err
+        Right code ->
+          let next = L.foldlStrict (\xs x -> x : xs) acc code
+           in seq next (Right next)
+   in case inst of
+        Native i -> case i of
+          XJmp _ -> Right (i : acc)
+          XUd2 -> Right (i : acc)
+          XNop -> Right (i : acc)
+          _ -> fallback
+        Address d name -> case place env d of
+          Register p -> Right (XLeaSym p name : acc)
+          Stack off -> Right (XStore 64 r10 rsp off : XLeaSym r10 name : acc)
+        Load w d base disp -> case place env base of
+          Register pb ->
+            let xb = view base pb
+             in if floating d
+                  then case place env d of
+                    Register rd -> Right (XLoad 64 rd xb disp : acc)
+                    _ -> fallback
+                  else case place env d of
+                    Register pd -> Right (XLoad w (view d pd) xb disp : acc)
+                    _ -> fallback
+          _ -> fallback
+        Store w val base disp -> case place env base of
+          Register pb ->
+            let xb = view base pb
+             in if floating val
+                  then case place env val of
+                    Register rv -> Right (XStore 64 rv xb disp : acc)
+                    _ -> fallback
+                  else case place env val of
+                    Register pv -> Right (XStore w (view val pv) xb disp : acc)
+                    _ -> fallback
+          _ -> fallback
+        StoreImm w base disp imm -> case place env base of
+          Register pb -> Right (XStoreImm w (view base pb) disp imm : acc)
+          _ -> fallback
+        BranchNZ p yes no -> case place env p of
+          Register pp ->
+            let xp = view p pp
+             in Right (XJmp no : XJcc CNE yes : XTest xp xp : acc)
+          _ -> fallback
+        BranchCmp cond a b yes no -> case place env a of
+          Register pa -> case place env b of
+            Register pb -> Right (XJmp no : XJcc cond yes : XCmp (view a pa) (view b pb) : acc)
+            _ -> fallback
+          _ -> fallback
+        BranchCmpImm cond a imm yes no -> case place env a of
+          Register pa -> Right (XJmp no : XJcc cond yes : XCmpI (view a pa) imm : acc)
+          _ -> fallback
+        BranchTestImm cond a imm yes no -> case place env a of
+          Register pa -> Right (XJmp no : XJcc cond yes : XTestI (view a pa) imm : acc)
+          _ -> fallback
+        JumpIfEq a b target -> case place env a of
+          Register pa -> case place env b of
+            Register pb -> Right (XJcc CE target : XCmp (view a pa) (view b pb) : acc)
+            _ -> fallback
+          _ -> fallback
+        JumpIfEqImm a imm target -> case place env a of
+          Register pa -> Right (XJcc CE target : XCmpI (view a pa) imm : acc)
+          _ -> fallback
+        AluImm op d a imm -> case place env a of
+          Register pa -> case place env d of
+            Register pd ->
+              let xa = view a pa
+                  rd = view d pd
+                  same = regKey rd == regKey xa
+                  emitI opI = if same then Right (opI rd imm : acc) else Right (opI rd imm : XMov rd xa : acc)
+               in case op of
+                    MAdd ->
+                      if isReg64 rd && L.not same
+                        then Right (XLea rd xa imm : acc)
+                        else emitI XAddI
+                    MMul -> Right (XImulI rd xa imm : acc)
+                    MSub -> emitI XSubI
+                    MAnd -> emitI XAndI
+                    MOr -> emitI XOrI
+                    MXor -> emitI XXorI
+            _ -> fallback
+          _ -> fallback
+        ShiftImm op d a n -> case place env a of
+          Register pa -> case place env d of
+            Register pd ->
+              let xa = view a pa
+                  rd = view d pd
+                  opI = case op of
+                    MShl -> XShlI
+                    MShr -> XShrI
+                    MSar -> XSarI
+               in if regKey rd == regKey xa
+                    then Right (opI rd n : acc)
+                    else Right (opI rd n : XMov rd xa : acc)
+            _ -> fallback
+          _ -> fallback
+        _ -> fallback
 
 -- Fuse single-use comparison / bit-mask tests directly into conditional branches.
 sole :: Ranges -> X64Reg -> X64Reg -> Bool
@@ -863,8 +959,12 @@ foldTests live hasDeferred code = L.reverse (go [] code)
           else BranchNZ p yes no : ICmpImm cond f m2 0 : AluImm MAnd m a maskBits : acc
       i : rest -> push acc i rest
 
-emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [X64Inst] -> [MachineInst] -> Either String ([X64Inst], Bool)
-emitOps env hasDeferred label frames sawCall acc body =
+data EmitCtx = EmitCtx !Env !Bool !Int
+
+data EmitLoop = EmitLoop [Frame] !Bool [X64Inst]
+
+emitOpsFast :: EmitCtx -> EmitLoop -> [MachineInst] -> Either String ([X64Inst], Bool)
+emitOpsFast ctx@(EmitCtx env hasDeferred label) (EmitLoop frames sawCall acc) body =
   seq
     acc
     ( case body of
@@ -881,7 +981,7 @@ emitOps env hasDeferred label frames sawCall acc body =
                       Env cc alloc frame _ -> Env cc alloc frame (Just tmp)
                     code = invoke callEnv False target args results
                     nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                 in seq nextAcc (emitOps env hasDeferred label restFrames True nextAcc more)
+                 in seq nextAcc (emitOpsFast ctx (EmitLoop restFrames True nextAcc) more)
             else case env of
               Env cc _ frame _ ->
                 if L.not (Verify.hasEntryCallFrame cc frame)
@@ -889,7 +989,7 @@ emitOps env hasDeferred label frames sawCall acc body =
                   else
                     let code = invoke env False target args results
                         nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                     in seq nextAcc (emitOps env hasDeferred label frames True nextAcc more)
+                     in seq nextAcc (emitOpsFast ctx (EmitLoop frames True nextAcc) more)
         Tail target args : more -> case env of
           Env cc _ frame _ ->
             if L.not (canTail frame args)
@@ -902,15 +1002,19 @@ emitOps env hasDeferred label frames sawCall acc body =
                       else
                         let code = invoke env True target args []
                             nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                         in seq nextAcc (emitOps env hasDeferred label frames sawCall nextAcc more)
+                         in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) more)
               else
                 let code = invoke env True target args []
                     nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                 in seq nextAcc (emitOps env hasDeferred label frames sawCall nextAcc more)
+                 in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) more)
         inst : more -> case emitInst env acc inst of
           Left err -> Left err
-          Right next -> emitOps env hasDeferred label frames sawCall next more
+          Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
     )
+
+emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [X64Inst] -> [MachineInst] -> Either String ([X64Inst], Bool)
+emitOps env hasDeferred label frames sawCall acc body =
+  emitOpsFast (EmitCtx env hasDeferred label) (EmitLoop frames sawCall acc) body
 
 data EmitState = EmitState !Layout.Blocks !Int
 
@@ -964,16 +1068,50 @@ x64IsControlInst inst = case inst of
   Return _ -> True
   _ -> False
 
+x64AddDefReg :: IntSet -> X64Reg -> IntSet
+x64AddDefReg acc r = case virtualId r of
+  Just v -> let s1 = IS.insert v acc in seq s1 s1
+  Nothing -> acc
+
 x64AddDefs :: IntSet -> MachineInst -> IntSet
-x64AddDefs acc inst = case operands inst of
-  (_, defs) ->
-    L.foldlStrict
-      ( \s r -> case virtualId r of
-          Just v -> let s1 = IS.insert v s in seq s1 s1
-          Nothing -> s
-      )
-      acc
-      defs
+x64AddDefs acc inst = case inst of
+  Native i -> case i of
+    XMov d _ -> x64AddDefReg acc d
+    XMovSD d _ -> x64AddDefReg acc d
+    _ -> acc
+  Constant d _ -> x64AddDefReg acc d
+  Address d _ -> x64AddDefReg acc d
+  Alu _ d _ _ -> x64AddDefReg acc d
+  AluImm _ d _ _ -> x64AddDefReg acc d
+  ShiftImm _ d _ _ -> x64AddDefReg acc d
+  ShiftVar _ d _ _ -> x64AddDefReg acc d
+  DivRem _ d _ _ -> x64AddDefReg acc d
+  Overflow _ d f _ _ -> x64AddDefReg (x64AddDefReg acc d) f
+  OverflowImm _ d f _ _ -> x64AddDefReg (x64AddDefReg acc d) f
+  FAlu _ d _ _ -> x64AddDefReg acc d
+  Unary _ d _ -> x64AddDefReg acc d
+  ICmp _ d _ _ -> x64AddDefReg acc d
+  ICmpImm _ d _ _ -> x64AddDefReg acc d
+  FCmp _ d _ _ -> x64AddDefReg acc d
+  SelectVal d _ _ _ -> x64AddDefReg acc d
+  Load _ d _ _ -> x64AddDefReg acc d
+  Store _ _ _ _ -> acc
+  StoreImm _ _ _ _ -> acc
+  BranchNZ _ _ _ -> acc
+  BranchOverflow _ d _ _ _ _ -> x64AddDefReg acc d
+  BranchOverflowImm _ d _ _ _ _ -> x64AddDefReg acc d
+  BranchCmp _ _ _ _ _ -> acc
+  BranchCmpImm _ _ _ _ _ -> acc
+  BranchTestImm _ _ _ _ _ -> acc
+  JumpIfEq _ _ _ -> acc
+  JumpIfEqImm _ _ _ -> acc
+  Bump d _ _ _ _ -> x64AddDefReg acc d
+  FrameIndex d _ _ -> x64AddDefReg acc d
+  Parallel copies -> L.foldlStrict (\s (d, _) -> x64AddDefReg s d) acc copies
+  Call results _ _ ->
+    L.foldlStrict (\s (v, _) -> let s1 = IS.insert v s in seq s1 s1) acc results
+  Tail _ _ -> acc
+  Return _ -> acc
 
 x64TraceSource :: Int -> IntSet -> [MachineInst] -> [Int]
 x64TraceSource reg clob0 rev =

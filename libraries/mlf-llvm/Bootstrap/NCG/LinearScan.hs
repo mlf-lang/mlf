@@ -204,6 +204,290 @@ saveHomes cells low changes = case changes of
   [] -> stReturn ()
   (v, h) : more -> seq h (stBind (writeSTArray cells (v - low) (Just h)) (\_ -> saveHomes cells low more))
 
+-- Static Maybe Home CAFs for GP 0..31 and FP 0..31: zero allocation on lookup.
+justGP0 :: Maybe Home
+justGP0 = Just (GP 0)
+
+justGP1 :: Maybe Home
+justGP1 = Just (GP 1)
+
+justGP2 :: Maybe Home
+justGP2 = Just (GP 2)
+
+justGP3 :: Maybe Home
+justGP3 = Just (GP 3)
+
+justGP4 :: Maybe Home
+justGP4 = Just (GP 4)
+
+justGP5 :: Maybe Home
+justGP5 = Just (GP 5)
+
+justGP6 :: Maybe Home
+justGP6 = Just (GP 6)
+
+justGP7 :: Maybe Home
+justGP7 = Just (GP 7)
+
+justGP8 :: Maybe Home
+justGP8 = Just (GP 8)
+
+justGP9 :: Maybe Home
+justGP9 = Just (GP 9)
+
+justGP10 :: Maybe Home
+justGP10 = Just (GP 10)
+
+justGP11 :: Maybe Home
+justGP11 = Just (GP 11)
+
+justGP12 :: Maybe Home
+justGP12 = Just (GP 12)
+
+justGP13 :: Maybe Home
+justGP13 = Just (GP 13)
+
+justGP14 :: Maybe Home
+justGP14 = Just (GP 14)
+
+justGP15 :: Maybe Home
+justGP15 = Just (GP 15)
+
+justGP16 :: Maybe Home
+justGP16 = Just (GP 16)
+
+justGP17 :: Maybe Home
+justGP17 = Just (GP 17)
+
+justGP18 :: Maybe Home
+justGP18 = Just (GP 18)
+
+justGP19 :: Maybe Home
+justGP19 = Just (GP 19)
+
+justGP20 :: Maybe Home
+justGP20 = Just (GP 20)
+
+justGP21 :: Maybe Home
+justGP21 = Just (GP 21)
+
+justGP22 :: Maybe Home
+justGP22 = Just (GP 22)
+
+justGP23 :: Maybe Home
+justGP23 = Just (GP 23)
+
+justGP24 :: Maybe Home
+justGP24 = Just (GP 24)
+
+justGP25 :: Maybe Home
+justGP25 = Just (GP 25)
+
+justGP26 :: Maybe Home
+justGP26 = Just (GP 26)
+
+justGP27 :: Maybe Home
+justGP27 = Just (GP 27)
+
+justGP28 :: Maybe Home
+justGP28 = Just (GP 28)
+
+justGP29 :: Maybe Home
+justGP29 = Just (GP 29)
+
+justGP30 :: Maybe Home
+justGP30 = Just (GP 30)
+
+justGP31 :: Maybe Home
+justGP31 = Just (GP 31)
+
+justFP0 :: Maybe Home
+justFP0 = Just (FP 0)
+
+justFP1 :: Maybe Home
+justFP1 = Just (FP 1)
+
+justFP2 :: Maybe Home
+justFP2 = Just (FP 2)
+
+justFP3 :: Maybe Home
+justFP3 = Just (FP 3)
+
+justFP4 :: Maybe Home
+justFP4 = Just (FP 4)
+
+justFP5 :: Maybe Home
+justFP5 = Just (FP 5)
+
+justFP6 :: Maybe Home
+justFP6 = Just (FP 6)
+
+justFP7 :: Maybe Home
+justFP7 = Just (FP 7)
+
+justFP8 :: Maybe Home
+justFP8 = Just (FP 8)
+
+justFP9 :: Maybe Home
+justFP9 = Just (FP 9)
+
+justFP10 :: Maybe Home
+justFP10 = Just (FP 10)
+
+justFP11 :: Maybe Home
+justFP11 = Just (FP 11)
+
+justFP12 :: Maybe Home
+justFP12 = Just (FP 12)
+
+justFP13 :: Maybe Home
+justFP13 = Just (FP 13)
+
+justFP14 :: Maybe Home
+justFP14 = Just (FP 14)
+
+justFP15 :: Maybe Home
+justFP15 = Just (FP 15)
+
+justFP16 :: Maybe Home
+justFP16 = Just (FP 16)
+
+justFP17 :: Maybe Home
+justFP17 = Just (FP 17)
+
+justFP18 :: Maybe Home
+justFP18 = Just (FP 18)
+
+justFP19 :: Maybe Home
+justFP19 = Just (FP 19)
+
+justFP20 :: Maybe Home
+justFP20 = Just (FP 20)
+
+justFP21 :: Maybe Home
+justFP21 = Just (FP 21)
+
+justFP22 :: Maybe Home
+justFP22 = Just (FP 22)
+
+justFP23 :: Maybe Home
+justFP23 = Just (FP 23)
+
+justFP24 :: Maybe Home
+justFP24 = Just (FP 24)
+
+justFP25 :: Maybe Home
+justFP25 = Just (FP 25)
+
+justFP26 :: Maybe Home
+justFP26 = Just (FP 26)
+
+justFP27 :: Maybe Home
+justFP27 = Just (FP 27)
+
+justFP28 :: Maybe Home
+justFP28 = Just (FP 28)
+
+justFP29 :: Maybe Home
+justFP29 = Just (FP 29)
+
+justFP30 :: Maybe Home
+justFP30 = Just (FP 30)
+
+justFP31 :: Maybe Home
+justFP31 = Just (FP 31)
+
+decodeHomeCode :: Int -> Maybe Home
+decodeHomeCode code =
+  if code == 0
+    then Nothing
+    else
+      if code <= 32
+        then case code - 1 of
+          0 -> justGP0
+          1 -> justGP1
+          2 -> justGP2
+          3 -> justGP3
+          4 -> justGP4
+          5 -> justGP5
+          6 -> justGP6
+          7 -> justGP7
+          8 -> justGP8
+          9 -> justGP9
+          10 -> justGP10
+          11 -> justGP11
+          12 -> justGP12
+          13 -> justGP13
+          14 -> justGP14
+          15 -> justGP15
+          16 -> justGP16
+          17 -> justGP17
+          18 -> justGP18
+          19 -> justGP19
+          20 -> justGP20
+          21 -> justGP21
+          22 -> justGP22
+          23 -> justGP23
+          24 -> justGP24
+          25 -> justGP25
+          26 -> justGP26
+          27 -> justGP27
+          28 -> justGP28
+          29 -> justGP29
+          30 -> justGP30
+          31 -> justGP31
+          r -> Just (GP r)
+        else
+          if code <= 64
+            then case code - 33 of
+              0 -> justFP0
+              1 -> justFP1
+              2 -> justFP2
+              3 -> justFP3
+              4 -> justFP4
+              5 -> justFP5
+              6 -> justFP6
+              7 -> justFP7
+              8 -> justFP8
+              9 -> justFP9
+              10 -> justFP10
+              11 -> justFP11
+              12 -> justFP12
+              13 -> justFP13
+              14 -> justFP14
+              15 -> justFP15
+              16 -> justFP16
+              17 -> justFP17
+              18 -> justFP18
+              19 -> justFP19
+              20 -> justFP20
+              21 -> justFP21
+              22 -> justFP22
+              23 -> justFP23
+              24 -> justFP24
+              25 -> justFP25
+              26 -> justFP26
+              27 -> justFP27
+              28 -> justFP28
+              29 -> justFP29
+              30 -> justFP30
+              31 -> justFP31
+              r -> Just (FP r)
+            else Just (Spill (code - 65))
+
+encodeHomeCode :: Home -> Int
+encodeHomeCode h = case h of
+  GP r -> 1 + r
+  FP r -> 33 + r
+  Spill s -> 65 + s
+
+saveHomeCodes :: forall s. STArray s Int -> Int -> [(Int, Home)] -> ST s ()
+saveHomeCodes cells low changes = case changes of
+  [] -> stReturn ()
+  (v, h) : more ->
+    let code = encodeHomeCode h
+     in seq code (stBind (writeSTArray cells (v - low) code) (\_ -> saveHomeCodes cells low more))
+
 homeTable :: Int -> Int -> [(Int, Home)] -> Registers Home
 homeTable low high changes =
   let forward = L.reverse changes
@@ -212,12 +496,12 @@ homeTable low high changes =
         else
           runST
             ( stBind
-                (newSTArray (high - low) Nothing)
+                (newSTArray (high - low) 0)
                 ( \cells ->
                     stBind
-                      (saveHomes cells low forward)
+                      (saveHomeCodes cells low forward)
                       ( \_ ->
-                          stBind (freezeSTArray cells) (\get -> stReturn (Indexed low high get))
+                          stBind (freezeSTArray cells) (\getCode -> stReturn (Indexed low high (\k -> decodeHomeCode (getCode k))))
                       )
                 )
             )
@@ -243,7 +527,31 @@ mergeSuccsLive known acc succs =
 
 -- Dense fast-path liveness and interval-ordering primitives shared across
 -- Arm64.AllocDense and X86_64.AllocDense.
-data Table s = Table !Int !Int (STArray s Interval)
+-- Packed into STArray s Int (2 slots per register id) so touchTable and extend
+-- allocate zero Interval heap boxes and skip mlf.wb.slot write barriers:
+--   slot = 2 * (v - low)
+--   cells[slot]     = 0 (unused) OR start[0..29] | (end+1)[30..59] | isFP[60]
+--   cells[slot + 1] = hints[0..31] | count[32..61]
+-- Both words remain strictly non-negative on 63-bit MLF tagged Int and 64-bit GHC Int.
+data Table s = Table !Int !Int (STArray s Int)
+
+packWord0 :: Int -> Int -> Bool -> Int
+packWord0 start end isFP =
+  orInt
+    start
+    (orInt (shiftLInt (end + 1) 30) (if isFP then shiftLInt 1 60 else 0))
+
+packWord1 :: Int -> Int -> Int
+packWord1 count hints = orInt hints (shiftLInt count 32)
+
+unpackInterval :: Int -> Int -> Interval
+unpackInterval word0 word1 =
+  let start = andInt word0 1073741823
+      end = andInt (unsignedShiftRInt word0 30) 1073741823 - 1
+      isFP = andInt (unsignedShiftRInt word0 60) 1 /= 0
+      hints = andInt word1 4294967295
+      count = unsignedShiftRInt word1 32
+   in Interval start end isFP count hints
 
 data Event = Event !Int !Int [Int]
 
@@ -291,20 +599,54 @@ deleteLive low v set = case set of
 
 touchTable :: forall s. Table s -> Int -> Int -> Int -> Int -> Bool -> ST s Bool
 touchTable (Table low high cells) pos use preferred v isFP =
-  if v < low || v >= high
+  if v < low || v >= high || use < 0 || use > 1073741823
     then stReturn False
     else
-      let index = v - low
-          put item = seq item (stBind (writeSTArray cells index item) (\_ -> stReturn True))
+      let slot = shiftLInt (v - low) 1
        in stBind
-            (readSTArray cells index)
-            ( \(Interval _ end fp n mask) ->
-                if end < 0
-                  then put (Interval pos pos isFP use preferred)
+            (readSTArray cells slot)
+            ( \word0 ->
+                if word0 == 0
+                  then
+                    let w0 = packWord0 pos pos isFP
+                     in seq
+                          w0
+                          ( stBind
+                              (writeSTArray cells slot w0)
+                              ( \_ ->
+                                  if use == 0 && preferred == 0
+                                    then stReturn True
+                                    else
+                                      let w1 = packWord1 use preferred
+                                       in seq w1 (stBind (writeSTArray cells (slot + 1) w1) (\_ -> stReturn True))
+                              )
+                          )
                   else
-                    if fp /= isFP
-                      then stReturn False
-                      else put (Interval pos end fp (n + use) (orInt mask preferred))
+                    let oldFP = andInt (unsignedShiftRInt word0 60) 1 /= 0
+                     in if oldFP /= isFP
+                          then stReturn False
+                          else
+                            let cleared = andInt word0 (xorInt 1073741823 (0 - 1))
+                                w0 = orInt cleared pos
+                             in seq
+                                  w0
+                                  ( stBind
+                                      (writeSTArray cells slot w0)
+                                      ( \_ ->
+                                          if use == 0 && preferred == 0
+                                            then stReturn True
+                                            else
+                                              stBind
+                                                (readSTArray cells (slot + 1))
+                                                ( \word1 ->
+                                                    if use /= 0 && unsignedShiftRInt word1 32 > 1073741823 - use
+                                                      then stReturn False
+                                                      else
+                                                        let nextW1 = orInt (word1 + shiftLInt use 32) preferred
+                                                         in seq nextW1 (stBind (writeSTArray cells (slot + 1) nextW1) (\_ -> stReturn True))
+                                                )
+                                      )
+                                  )
             )
 
 addEvent :: Int -> Int -> [Event] -> [Event]
@@ -323,16 +665,22 @@ groupDense table@(Table low _ cells) pos regs acc =
     ( case regs of
         [] -> stReturn acc
         v : more ->
-          stBind
-            (readSTArray cells (v - low))
-            ( \interval@(Interval start _ _ _ _) ->
-                if pos == start
-                  then
-                    let item = Entry v interval
-                        next = seq item (IM.insert v item acc)
-                     in groupDense table pos more next
-                  else groupDense table pos more acc
-            )
+          let slot = shiftLInt (v - low) 1
+           in stBind
+                (readSTArray cells slot)
+                ( \word0 ->
+                    if word0 /= 0 && pos == andInt word0 1073741823
+                      then
+                        stBind
+                          (readSTArray cells (slot + 1))
+                          ( \word1 ->
+                              let interval = unpackInterval word0 word1
+                                  item = seq interval (Entry v interval)
+                                  next = seq item (IM.insert v item acc)
+                               in groupDense table pos more next
+                          )
+                      else groupDense table pos more acc
+                )
     )
 
 collectDense :: forall s. Table s -> [Entry] -> [Event] -> ST s (Registers Interval, Ordered)
@@ -344,17 +692,28 @@ collectDense table@(Table low high cells) groups events =
           stBind
             (freezeSTArray cells)
             ( \read ->
-                let get k = case read k of
-                      item@(Interval _ end _ _ _) -> if end < 0 then Nothing else Just item
+                let get k =
+                      let slot = shiftLInt k 1
+                          word0 = read slot
+                       in if word0 == 0 then Nothing else Just (unpackInterval word0 (read (slot + 1)))
                  in stReturn (Indexed low high get, Ordered low high (L.reverse groups))
             )
         Event pos v [] : more ->
-          stBind
-            (readSTArray cells (v - low))
-            ( \interval@(Interval start _ _ _ _) ->
-                let next = if start == pos then Entry v interval : groups else groups
-                 in seq next (collectDense table next more)
-            )
+          let slot = shiftLInt (v - low) 1
+           in stBind
+                (readSTArray cells slot)
+                ( \word0 ->
+                    if word0 /= 0 && andInt word0 1073741823 == pos
+                      then
+                        stBind
+                          (readSTArray cells (slot + 1))
+                          ( \word1 ->
+                              let interval = unpackInterval word0 word1
+                                  next = seq interval (Entry v interval : groups)
+                               in seq next (collectDense table next more)
+                          )
+                      else collectDense table groups more
+                )
         Event pos r rs : more ->
           stBind
             (groupDense table pos (r : rs) IM.empty)
@@ -384,15 +743,18 @@ extend :: forall s. Table s -> Int -> [Int] -> ST s ()
 extend table@(Table low _ cells) pos ids = case ids of
   [] -> stReturn ()
   v : more ->
-    stBind
-      (readSTArray cells (v - low))
-      ( \(Interval start end fp count mask) ->
-          if end >= pos
-            then extend table pos more
-            else
-              let next = Interval start pos fp count mask
-               in seq next (stBind (writeSTArray cells (v - low) next) (\_ -> extend table pos more))
-      )
+    let slot = shiftLInt (v - low) 1
+     in stBind
+          (readSTArray cells slot)
+          ( \word0 ->
+              let end = andInt (unsignedShiftRInt word0 30) 1073741823 - 1
+               in if word0 == 0 || end >= pos
+                    then extend table pos more
+                    else
+                      let cleared = andInt word0 (xorInt (shiftLInt 1073741823 30) (0 - 1))
+                          w0 = orInt cleared (shiftLInt (pos + 1) 30)
+                       in seq w0 (stBind (writeSTArray cells slot w0) (\_ -> extend table pos more))
+          )
 
 stretchEdges :: forall s. Table s -> IntMap IntSet -> [(Int, Int)] -> ST s ()
 stretchEdges table known edges = case edges of
