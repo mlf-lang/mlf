@@ -1998,7 +1998,7 @@ data UseTree
   = UseTree CoreExpr (Map XName Int) UseChildren
   | IndexedUses CoreExpr (IntMap UseCount) UseChildren
 
-data UseCount = UseCount XName Int
+data UseCount = UseCount !XName !Int
 
 data UseChildren
   = UseLeaf
@@ -2070,8 +2070,93 @@ mergeCountIndex left right =
                 if a >= 2
                   then first
                   else let total = addUses a b in seq total (UseCount name total)
-              -- Both trees are nonempty. An empty result denotes that
-              -- the second tree already contains every requested use.
+              -- Both trees are nonempty. In addInto, an empty result denotes
+              -- that the smaller tree already saturates the key and keeps its
+              -- own representative XName without inspecting any hint string.
+              changed old delta = case delta of
+                IntMapNil -> old
+                _ -> delta
+              leftChanged prefix next other = case next of
+                IntMapNil -> IntMapNil
+                _ -> IM.node prefix next other
+              rightChanged prefix other next = case next of
+                IntMapNil -> IntMapNil
+                _ -> IM.node prefix other next
+              add tip k v tree = case tree of
+                IntMapNil -> tip
+                IntMapTip j old ->
+                  if k == j
+                    then case v of
+                      UseCount _ x ->
+                        if x >= 2
+                          then tip
+                          else IM.tip k (merge v old)
+                    else IM.link k tip j tree
+                IntMapBin _ p l r ->
+                  if Radix.left k p
+                    then
+                      if Radix.unsignedLess k (Radix.smallest p)
+                        then IM.link k tip p tree
+                        else IM.node p (add tip k v l) r
+                    else
+                      if Radix.unsignedLess (Radix.greatest p) k
+                        then IM.link k tip p tree
+                        else IM.node p l (add tip k v r)
+              addInto tip k v tree = case tree of
+                IntMapNil -> tip
+                IntMapTip j old ->
+                  if k == j
+                    then case old of
+                      UseCount _ x ->
+                        if x >= 2
+                          then IntMapNil
+                          else IM.tip k (merge old v)
+                    else IM.link k tip j tree
+                IntMapBin _ p l r ->
+                  if Radix.left k p
+                    then
+                      if Radix.unsignedLess k (Radix.smallest p)
+                        then IM.link k tip p tree
+                        else leftChanged p (addInto tip k v l) r
+                    else
+                      if Radix.unsignedLess (Radix.greatest p) k
+                        then IM.link k tip p tree
+                        else rightChanged p l (addInto tip k v r)
+              combine a b = case a of
+                IntMapNil -> b
+                IntMapTip k v -> add a k v b
+                IntMapBin _ p l r -> case b of
+                  IntMapNil -> a
+                  IntMapTip k v -> changed a (addInto b k v a)
+                  IntMapBin _ q x y -> case Radix.relation p q of
+                    IntTreeABL -> IM.node p (combine l b) r
+                    IntTreeABR -> IM.node p l (combine r b)
+                    IntTreeBAL -> IM.node q (combine a x) y
+                    IntTreeBAR -> IM.node q x (combine a y)
+                    IntTreeEQL -> IM.node q (combine l x) (combine r y)
+                    IntTreeNOM -> IM.link p a q b
+              union (IntMap a) (IntMap b) = IM.wrap (combine a b)
+           in if IM.size left <= IM.size right then union left right else union right left
+
+-- Internal UseTree merge: preserves the exact key set and saturated 0/1/2
+-- counts without ever inspecting XName hint strings, keeping whichever
+-- existing tip's representative XName avoids path-copying when an already-
+-- saturated subtree can be reused (`add` keeps the right/larger tip;
+-- `addInto` keeps the left/smaller subtree's tip when merging a right tip
+-- into a left branch). Public callers that require the smaller map's exact
+-- representative XName use `mergeCountIndex`.
+mergeTreeCountIndex :: IntMap UseCount -> IntMap UseCount -> IntMap UseCount
+mergeTreeCountIndex left right =
+  if IM.null left
+    then right
+    else
+      if IM.null right
+        then left
+        else
+          let merge first@(UseCount name a) (UseCount _ b) =
+                if a >= 2 && b >= 0
+                  then first
+                  else let total = addUses a b in seq total (UseCount name total)
               changed old delta = case delta of
                 IntMapNil -> old
                 _ -> delta
@@ -2086,10 +2171,10 @@ mergeCountIndex left right =
                 IntMapTip j old ->
                   if k == j
                     then case (v, old) of
-                      (UseCount n x, UseCount m y) ->
-                        if y == 2 && x >= 0 && x <= 2 && sameOwnedName n m
+                      (UseCount _ x, UseCount _ y) ->
+                        if y >= 2 && x >= 0
                           then IntMapNil
-                          else IM.tip k (merge v old)
+                          else IM.tip k (merge old v)
                     else IM.link k tip j tree
                 IntMapBin _ p l r ->
                   if Radix.left k p
@@ -2101,12 +2186,32 @@ mergeCountIndex left right =
                       if Radix.unsignedLess (Radix.greatest p) k
                         then IM.link k tip p tree
                         else rightChanged p l (add tip k v r)
+              addInto tip k v tree = case tree of
+                IntMapNil -> tip
+                IntMapTip j old ->
+                  if k == j
+                    then case (old, v) of
+                      (UseCount _ x, UseCount _ y) ->
+                        if x >= 2 && y >= 0
+                          then IntMapNil
+                          else IM.tip k (merge old v)
+                    else IM.link k tip j tree
+                IntMapBin _ p l r ->
+                  if Radix.left k p
+                    then
+                      if Radix.unsignedLess k (Radix.smallest p)
+                        then IM.link k tip p tree
+                        else leftChanged p (addInto tip k v l) r
+                    else
+                      if Radix.unsignedLess (Radix.greatest p) k
+                        then IM.link k tip p tree
+                        else rightChanged p l (addInto tip k v r)
               combine a b = case a of
                 IntMapNil -> IntMapNil
                 IntMapTip k v -> add a k v b
                 IntMapBin _ p l r -> case b of
                   IntMapNil -> a
-                  IntMapTip k v -> IM.insertWithTree (\x y -> merge y x) k v a
+                  IntMapTip k v -> changed a (addInto b k v a)
                   IntMapBin _ q x y -> case Radix.relation p q of
                     IntTreeABL -> IM.node p (changed b (combine l b)) r
                     IntTreeABR -> IM.node p l (changed b (combine r b))
@@ -2116,22 +2221,26 @@ mergeCountIndex left right =
                       IntMapNil -> rightChanged q x (combine r y)
                       next -> IM.node q next (changed y (combine r y))
                     IntTreeNOM -> IM.link p a q b
-              union small@(IntMap a) large@(IntMap b) =
-                if IM.size large >= 64
-                  then case combine a b of
-                    IntMapNil -> large
-                    merged -> IM.wrap merged
-                  else IM.unionWith merge small large
+              union (IntMap a) large@(IntMap b) =
+                case combine a b of
+                  IntMapNil -> large
+                  merged -> IM.wrap merged
            in if IM.size left <= IM.size right then union left right else union right left
 
+deleteCountIfMember :: Int -> IntMap UseCount -> IntMap UseCount
+deleteCountIfMember key counts@(IntMap tree) = case tree of
+  IntMapNil -> counts
+  IntMapTip existing _ -> if key == existing then IM.empty else counts
+  _ -> if IM.memberTree key tree then IM.delete key counts else counts
+
 dropCountIndex :: [XName] -> IntMap UseCount -> IntMap UseCount
-dropCountIndex names counts = L.foldlStrict (\current name -> IM.delete (nameId name) current) counts names
+dropCountIndex names counts = L.foldlStrict (\current name -> deleteCountIfMember (nameId name) current) counts names
 
 useAbsRep :: XName -> RuntimeRep -> UseTree -> UseTree
 useAbsRep name rep body =
   IndexedUses
     (CLam name rep (useTerm body))
-    (IM.delete (nameId name) (countIndex body))
+    (deleteCountIfMember (nameId name) (countIndex body))
     (UseAbs name rep body)
 
 useAbs :: XName -> UseTree -> UseTree
@@ -2141,14 +2250,14 @@ useApp :: UseTree -> UseTree -> UseTree
 useApp function argument =
   IndexedUses
     (CApp (useTerm function) (useTerm argument))
-    (mergeCountIndex (countIndex function) (countIndex argument))
+    (mergeTreeCountIndex (countIndex function) (countIndex argument))
     (UseApp function argument)
 
 useLetRep :: XName -> RuntimeRep -> UseTree -> UseTree -> UseTree
 useLetRep name rep value body =
   IndexedUses
     (CLet name rep (useTerm value) (useTerm body))
-    (mergeCountIndex (countIndex value) (IM.delete (nameId name) (countIndex body)))
+    (mergeTreeCountIndex (countIndex value) (deleteCountIfMember (nameId name) (countIndex body)))
     (UseLet name rep value body)
 
 useLet :: XName -> UseTree -> UseTree -> UseTree
@@ -2168,7 +2277,7 @@ useRec bindings = useRecRep (L.map (\(name, value) -> (name, RepPtr, value)) bin
 bindingCountIndex :: [(XName, RuntimeRep, UseTree)] -> UseTree -> IntMap UseCount
 bindingCountIndex bindings body =
   L.foldlStrict
-    (\current (_, _, value) -> mergeCountIndex current (countIndex value))
+    (\current (_, _, value) -> mergeTreeCountIndex current (countIndex value))
     (countIndex body)
     bindings
 
@@ -2188,15 +2297,15 @@ useCaseFull subject mb rep alternatives =
   let altCounts =
         L.foldlStrict
           ( \current (pattern, body) ->
-              mergeCountIndex current (dropCountIndex (X.patternNames pattern) (countIndex body))
+              mergeTreeCountIndex current (dropCountIndex (X.patternNames pattern) (countIndex body))
           )
           IM.empty
           alternatives
       scopedAlts =
         case mb of
           Nothing -> altCounts
-          Just n -> IM.delete (nameId n) altCounts
-      counts = mergeCountIndex (countIndex subject) scopedAlts
+          Just n -> deleteCountIfMember (nameId n) altCounts
+      counts = mergeTreeCountIndex (countIndex subject) scopedAlts
    in IndexedUses
         ( CCase
             (useTerm subject)
@@ -2213,8 +2322,8 @@ useCase subject = useCaseFull subject Nothing RepPtr
 useJoin :: JoinKind -> XName -> [(RuntimeRep, XName)] -> UseTree -> UseTree -> UseTree
 useJoin kind j params rhs body =
   let rhsCounts = dropCountIndex (L.map L.snd params) (countIndex rhs)
-      bodyCounts = IM.delete (nameId j) (countIndex body)
-      counts = mergeCountIndex rhsCounts bodyCounts
+      bodyCounts = deleteCountIfMember (nameId j) (countIndex body)
+      counts = mergeTreeCountIndex rhsCounts bodyCounts
    in IndexedUses
         (CJoin kind j params (useTerm rhs) (useTerm body))
         counts
@@ -2223,12 +2332,15 @@ useJoin kind j params rhs body =
 useJoinRec :: JoinKind -> [(XName, [(RuntimeRep, XName)], UseTree)] -> UseTree -> UseTree
 useJoinRec kind defs body =
   let rawCounts =
-        L.foldlStrict
-          ( \current (_, params, rhs) ->
-              mergeCountIndex current (dropCountIndex (L.map L.snd params) (countIndex rhs))
-          )
-          (countIndex body)
-          defs
+        case defs of
+          [] -> countIndex body
+          (_, _, _) : _ ->
+            L.foldlStrict
+              ( \current (_, params, rhs) ->
+                  mergeTreeCountIndex current (dropCountIndex (L.map L.snd params) (countIndex rhs))
+              )
+              (countIndex body)
+              defs
       counts = dropCountIndex (L.map (\(j, _, _) -> j) defs) rawCounts
    in IndexedUses
         (CJoinRec kind (L.map (\(j, ps, rhs) -> (j, ps, useTerm rhs)) defs) (useTerm body))
@@ -2239,7 +2351,7 @@ useJump :: XName -> [UseTree] -> UseTree
 useJump j args =
   let counts =
         L.foldlStrict
-          (\current arg -> mergeCountIndex current (countIndex arg))
+          (\current arg -> mergeTreeCountIndex current (countIndex arg))
           (IM.singleton (nameId j) (UseCount j 1))
           args
    in IndexedUses
@@ -2339,8 +2451,682 @@ mapUseChildren f tree =
         as <- traverseFresh f args
         freshPure (useJump j as)
 
+-- Capture-avoiding pure substitution for atomic values (`atom value`).
+-- Uses a tail-recursive frame accumulator for `UseLet` spines so deep chains
+-- stay O(1) in stack space. Returns `Nothing` if substituting `CVar target`
+-- would be captured by an inner binder; callers fall back to keeping the let.
+substituteAtomUsed :: XName -> CoreExpr -> UseTree -> Maybe UseTree
+substituteAtomUsed name value rootTree =
+  let captures = case value of
+        CVar target -> \b -> nameId target == nameId b
+        _ -> \_ -> False
+      rebuildLets acc frames =
+        seq
+          (countIndex acc)
+          ( case frames of
+              [] -> acc
+              (n, rep, r) : rest ->
+                let next = useLetRep n rep r acc
+                 in seq (countIndex next) (rebuildLets next rest)
+          )
+      peelLets revLets cur =
+        seq
+          revLets
+          ( if L.not (usesName name cur)
+              then Just (rebuildLets cur revLets)
+              else case useChildren cur of
+                UseLet bound rep rhs body ->
+                  case go rhs of
+                    Nothing -> Nothing
+                    Just r ->
+                      if eqName name bound
+                        then Just (rebuildLets (useLetRep bound rep r body) revLets)
+                        else
+                          if captures bound && usesName name body
+                            then Nothing
+                            else peelLets ((bound, rep, r) : revLets) body
+                _ ->
+                  case go cur of
+                    Nothing -> Nothing
+                    Just res -> Just (rebuildLets res revLets)
+          )
+      goRec rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        (n, rep, rhs) : rest ->
+          case go rhs of
+            Nothing -> Nothing
+            Just r -> goRec ((n, rep, r) : rev) rest
+      goAlts rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        (pat, body) : rest ->
+          if L.any (eqName name) (X.patternNames pat)
+            then goAlts ((pat, body) : rev) rest
+            else
+              if L.any captures (X.patternNames pat) && usesName name body
+                then Nothing
+                else case go body of
+                  Nothing -> Nothing
+                  Just b -> goAlts ((pat, b) : rev) rest
+      goDefs rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        (j, ps, rhs) : rest ->
+          if L.any (\(_, p) -> eqName name p) ps
+            then goDefs ((j, ps, rhs) : rev) rest
+            else
+              if L.any (\(_, p) -> captures p) ps && usesName name rhs
+                then Nothing
+                else case go rhs of
+                  Nothing -> Nothing
+                  Just r -> goDefs ((j, ps, r) : rev) rest
+      goArgs rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        a : rest ->
+          case go a of
+            Nothing -> Nothing
+            Just a' -> goArgs (a' : rev) rest
+      go tree =
+        if L.not (usesName name tree)
+          then Just tree
+          else case useChildren tree of
+            UseLeaf ->
+              case useTerm tree of
+                CVar actual -> if eqName name actual then Just (indexUses value) else Just tree
+                _ -> Just tree
+            UseAbs bound rep body ->
+              if eqName name bound
+                then Just tree
+                else
+                  if captures bound && usesName name body
+                    then Nothing
+                    else case go body of
+                      Nothing -> Nothing
+                      Just b -> Just (useAbsRep bound rep b)
+            UseApp function argument ->
+              case go function of
+                Nothing -> Nothing
+                Just a -> case go argument of
+                  Nothing -> Nothing
+                  Just b -> Just (useApp a b)
+            UseLet _ _ _ _ -> peelLets [] tree
+            UseRec bindings body ->
+              if L.any (\(n, _, _) -> eqName name n) bindings
+                then Just tree
+                else
+                  if L.any (\(n, _, _) -> captures n) bindings
+                    then Nothing
+                    else case goRec [] bindings of
+                      Nothing -> Nothing
+                      Just values -> case go body of
+                        Nothing -> Nothing
+                        Just b -> Just (useRecRep values b)
+            UseCase subject mb rep alternatives ->
+              case go subject of
+                Nothing -> Nothing
+                Just s ->
+                  let mbShadows = case mb of Nothing -> False; Just n -> eqName name n
+                      mbCaptures = case mb of Nothing -> False; Just n -> captures n
+                   in if mbShadows
+                        then Just (useCaseFull s mb rep alternatives)
+                        else
+                          if mbCaptures
+                            && L.any
+                              (\(pat, b) -> L.not (L.any (eqName name) (X.patternNames pat)) && usesName name b)
+                              alternatives
+                            then Nothing
+                            else case goAlts [] alternatives of
+                              Nothing -> Nothing
+                              Just branches -> Just (useCaseFull s mb rep branches)
+            UseJoin kind j params rhs body ->
+              let rhsRes =
+                    if L.any (\(_, p) -> eqName name p) params
+                      then Just rhs
+                      else
+                        if L.any (\(_, p) -> captures p) params && usesName name rhs
+                          then Nothing
+                          else go rhs
+               in case rhsRes of
+                    Nothing -> Nothing
+                    Just r ->
+                      if eqName name j
+                        then Just (useJoin kind j params r body)
+                        else
+                          if captures j && usesName name body
+                            then Nothing
+                            else case go body of
+                              Nothing -> Nothing
+                              Just b -> Just (useJoin kind j params r b)
+            UseJoinRec kind defs body ->
+              if L.any (\(j, _, _) -> eqName name j) defs
+                then Just tree
+                else
+                  if L.any (\(j, _, _) -> captures j) defs
+                    then Nothing
+                    else case goDefs [] defs of
+                      Nothing -> Nothing
+                      Just ds -> case go body of
+                        Nothing -> Nothing
+                        Just b -> Just (useJoinRec kind ds b)
+            UseJump j args ->
+              case goArgs [] args of
+                Nothing -> Nothing
+                Just as -> Just (useJump j as)
+   in go rootTree
+
+-- Contract a binding whose RHS is dead or atomic without consuming Fresh IDs.
+-- Falls back to retaining the let if substituting `CVar target` would capture.
+-- Propagate `blocked` from a renamed binder to its target variable.
+contractAtomLetWithBlocked :: IntSet -> XName -> RuntimeRep -> UseTree -> UseTree -> (UseTree, IntSet)
+contractAtomLetWithBlocked blocked name rep value body =
+  if useCount name body == 0
+    then (body, blocked)
+    else
+      let term = useTerm value
+       in if atom term
+            then case substituteAtomUsed name term body of
+              Nothing -> (useLetRep name rep value body, blocked)
+              Just substituted ->
+                let blk1 =
+                      if IS.member (nameId name) blocked
+                        then case term of
+                          CVar target -> IS.insert (nameId target) blocked
+                          _ -> blocked
+                        else blocked
+                 in (substituted, blk1)
+            else (useLetRep name rep value body, blocked)
+
+sameListLength :: forall a b. [a] -> [b] -> Bool
+sameListLength xs ys = case (xs, ys) of
+  ([], []) -> True
+  (_ : xs', _ : ys') -> sameListLength xs' ys'
+  _ -> False
+
+contractSubstApp :: IntSet -> UseTree -> UseTree -> (UseTree, IntSet)
+contractSubstApp blocked a b =
+  case useChildren a of
+    UseAbs param rep body ->
+      if useCount param body == 0
+        then (body, blocked)
+        else
+          if atom (useTerm b)
+            then contractAtomLetWithBlocked blocked param rep b body
+            else (useApp a b, blocked)
+    _ -> (useApp a b, blocked)
+
+contractSubstCase :: IntSet -> UseTree -> Maybe XName -> RuntimeRep -> [(XPattern, UseTree)] -> (UseTree, IntSet)
+contractSubstCase blocked s mb rep branches =
+  let rebuilt = useCaseFull s mb rep branches
+   in case useApplications [] s of
+        (hd, _) -> case useTerm hd of
+          CCon _ -> case IR.isSeqCore (useTerm rebuilt) of
+            Just _ -> (rebuilt, blocked)
+            Nothing ->
+              let guardBlocked = case mb of
+                    Nothing -> False
+                    Just name -> IS.member (nameId name) blocked && L.any (\(pat, _) -> L.not (L.null (X.patternNames pat))) branches
+               in if guardBlocked
+                    then (rebuilt, blocked)
+                    else case selectKnownConstructorWithMbBlocked blocked s mb branches of
+                      Just res -> res
+                      Nothing -> (rebuilt, blocked)
+          _ -> (rebuilt, blocked)
+
+-- Explicit exit-frame worklist for CoreExpr free-ID collection: matches
+-- UseTree's left-to-right evaluation order and dead-binder laziness (never
+-- forces a binder ID once the inner free-ID set is empty) in O(1) C stack.
+data CoreFreeWork
+  = CFEval CoreExpr
+  | CFArgs [CoreExpr]
+  | CFBindings [(XName, RuntimeRep, CoreExpr)]
+  | CFAlts [CoreAlt]
+  | CFJoinDefs [(XName, [(RuntimeRep, XName)], CoreExpr)]
+  | CFEnterLetBody XName CoreExpr
+  | CFEnterCaseAlts (Maybe XName) [CoreAlt]
+  | CFEnterJoinBody XName CoreExpr
+  | CFMerge IntSet
+  | CFDropOne XName
+  | CFDropMany [XName]
+  | CFDropParams [(RuntimeRep, XName)]
+  | CFDropBindings [(XName, RuntimeRep, CoreExpr)]
+  | CFDropJoinDefs [(XName, [(RuntimeRep, XName)], CoreExpr)]
+
+coreFreeIdsStrict :: CoreExpr -> IntSet
+coreFreeIdsStrict root =
+  let pushMerge acc rest = if IS.null acc then rest else CFMerge acc : rest
+      dropOne s nm = if IS.null s then s else IS.delete (nameId nm) s
+      dropParam s p = if IS.null s then s else IS.delete (nameId (L.snd p)) s
+      dropBinding s b = if IS.null s then s else case b of (n, _, _) -> IS.delete (nameId n) s
+      dropJoinDef s d = if IS.null s then s else case d of (j, _, _) -> IS.delete (nameId j) s
+      resume acc stack =
+        seq
+          acc
+          ( case stack of
+              [] -> acc
+              work : rest -> case work of
+                CFEval cur -> walk acc cur rest
+                CFArgs args -> case args of
+                  [] -> resume acc rest
+                  a : more -> walk acc a (CFArgs more : rest)
+                CFBindings ds -> case ds of
+                  [] -> resume acc rest
+                  (_, _, rhs) : more -> walk acc rhs (CFBindings more : rest)
+                CFAlts alts -> case alts of
+                  [] -> resume acc rest
+                  CoreAlt pat b : more ->
+                    let rest1 = pushMerge acc (CFAlts more : rest)
+                        pNames = X.patternNames pat
+                     in case pNames of
+                          [] -> seq rest1 (walk IS.empty b rest1)
+                          _ : _ -> seq rest1 (walk IS.empty b (CFDropMany pNames : rest1))
+                CFJoinDefs defs -> case defs of
+                  [] -> resume acc rest
+                  (_, ps, rhs) : more ->
+                    let rest1 = pushMerge acc (CFJoinDefs more : rest)
+                     in case ps of
+                          [] -> seq rest1 (walk IS.empty rhs rest1)
+                          _ : _ -> seq rest1 (walk IS.empty rhs (CFDropParams ps : rest1))
+                CFEnterLetBody bound body ->
+                  let rest1 = pushMerge acc rest
+                   in seq rest1 (walk IS.empty body (CFDropOne bound : rest1))
+                CFEnterCaseAlts mb alts ->
+                  let rest1 = pushMerge acc rest
+                      rest2 = case mb of Nothing -> rest1; Just m -> CFDropOne m : rest1
+                   in seq rest1 (seq rest2 (resume IS.empty (CFAlts alts : rest2)))
+                CFEnterJoinBody j body ->
+                  let rest1 = pushMerge acc rest
+                   in seq rest1 (walk IS.empty body (CFDropOne j : rest1))
+                CFMerge saved -> resume (IS.union saved acc) rest
+                CFDropOne nm -> resume (dropOne acc nm) rest
+                CFDropMany names -> resume (L.foldlStrict dropOne acc names) rest
+                CFDropParams ps -> resume (L.foldlStrict dropParam acc ps) rest
+                CFDropBindings ds -> resume (L.foldlStrict dropBinding acc ds) rest
+                CFDropJoinDefs defs -> resume (L.foldlStrict dropJoinDef acc defs) rest
+          )
+      walk acc cur rest =
+        seq
+          acc
+          ( case cur of
+              CVar n -> resume (IS.insert (nameId n) acc) rest
+              CLam bound _ body ->
+                let rest1 = pushMerge acc rest
+                 in seq rest1 (walk IS.empty body (CFDropOne bound : rest1))
+              CApp fn arg -> walk acc fn (CFEval arg : rest)
+              CLet bound _ rhs body ->
+                let rest1 = pushMerge acc rest
+                 in seq rest1 (walk IS.empty rhs (CFEnterLetBody bound body : rest1))
+              CLetRec bindings body ->
+                let rest1 = pushMerge acc rest
+                 in case bindings of
+                      [] -> seq rest1 (walk IS.empty body rest1)
+                      (_, _, _) : _ -> seq rest1 (walk IS.empty body (CFBindings bindings : CFDropBindings bindings : rest1))
+              CCase subject mb _ alts ->
+                let rest1 = pushMerge acc rest
+                 in seq rest1 (walk IS.empty subject (CFEnterCaseAlts mb alts : rest1))
+              CJoin _ j params rhs body ->
+                let rest1 = pushMerge acc rest
+                 in case params of
+                      [] -> seq rest1 (walk IS.empty rhs (CFEnterJoinBody j body : rest1))
+                      _ : _ -> seq rest1 (walk IS.empty rhs (CFDropParams params : CFEnterJoinBody j body : rest1))
+              CJoinRec _ defs body ->
+                let rest1 = pushMerge acc rest
+                 in case defs of
+                      [] -> seq rest1 (walk IS.empty body rest1)
+                      (_, _, _) : _ -> seq rest1 (walk IS.empty body (CFJoinDefs defs : CFDropJoinDefs defs : rest1))
+              CJump j args -> case args of
+                [] -> resume (IS.insert (nameId j) acc) rest
+                _ : _ -> resume (IS.insert (nameId j) acc) (CFArgs args : rest)
+              _ -> resume acc rest
+          )
+   in walk IS.empty root []
+
+freeIdsHas :: XName -> IntSet -> Bool
+freeIdsHas name ids = L.not (IS.null ids) && IS.member (nameId name) ids
+
+coreApplications :: [CoreExpr] -> CoreExpr -> (CoreExpr, [CoreExpr])
+coreApplications args expr = case expr of
+  CApp fn arg -> coreApplications (arg : args) fn
+  _ -> (expr, args)
+
+-- Capture-avoiding pure substitution for atomic values on CoreExpr,
+-- isomorphic to `substituteAtomUsed` with O(1) stack on CLet spines.
+substituteAtomCore :: XName -> CoreExpr -> CoreExpr -> Maybe CoreExpr
+substituteAtomCore name value rootTree =
+  let captures = case value of
+        CVar target -> \b -> nameId target == nameId b
+        _ -> \_ -> False
+      rebuildCoreLets acc frames =
+        seq
+          acc
+          ( case frames of
+              [] -> acc
+              (n, rep, r) : rest ->
+                let next = CLet n rep r acc
+                 in seq next (rebuildCoreLets next rest)
+          )
+      peelLets revLets cur =
+        seq
+          revLets
+          ( case cur of
+              CLet bound rep rhs body ->
+                case go rhs of
+                  Nothing -> Nothing
+                  Just r ->
+                    if eqName name bound
+                      then Just (rebuildCoreLets (CLet bound rep r body) revLets)
+                      else
+                        if captures bound
+                          then
+                            if freeIdsHas name (coreFreeIdsStrict body)
+                              then Nothing
+                              else Just (rebuildCoreLets (CLet bound rep r body) revLets)
+                          else peelLets ((bound, rep, r) : revLets) body
+              _ ->
+                case go cur of
+                  Nothing -> Nothing
+                  Just res -> Just (rebuildCoreLets res revLets)
+          )
+      goRec rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        (n, rep, rhs) : rest ->
+          case go rhs of
+            Nothing -> Nothing
+            Just r -> goRec ((n, rep, r) : rev) rest
+      goAlts rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        CoreAlt pat body : rest ->
+          if L.any (eqName name) (X.patternNames pat)
+            then goAlts (CoreAlt pat body : rev) rest
+            else
+              if L.any captures (X.patternNames pat)
+                then
+                  if freeIdsHas name (coreFreeIdsStrict body)
+                    then Nothing
+                    else goAlts (CoreAlt pat body : rev) rest
+                else case go body of
+                  Nothing -> Nothing
+                  Just b -> goAlts (CoreAlt pat b : rev) rest
+      goDefs rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        (j, ps, rhs) : rest ->
+          if L.any (\(_, p) -> eqName name p) ps
+            then goDefs ((j, ps, rhs) : rev) rest
+            else
+              if L.any (\(_, p) -> captures p) ps
+                then
+                  if freeIdsHas name (coreFreeIdsStrict rhs)
+                    then Nothing
+                    else goDefs ((j, ps, rhs) : rev) rest
+                else case go rhs of
+                  Nothing -> Nothing
+                  Just r -> goDefs ((j, ps, r) : rev) rest
+      goArgs rev xs = case xs of
+        [] -> Just (L.reverse rev)
+        a : rest ->
+          case go a of
+            Nothing -> Nothing
+            Just a' -> goArgs (a' : rev) rest
+      go tree = case tree of
+        CVar actual -> if eqName name actual then Just value else Just tree
+        CLam bound rep body ->
+          if eqName name bound
+            then Just tree
+            else
+              if captures bound
+                then
+                  if freeIdsHas name (coreFreeIdsStrict body)
+                    then Nothing
+                    else Just tree
+                else case go body of
+                  Nothing -> Nothing
+                  Just b -> Just (CLam bound rep b)
+        CApp function argument ->
+          case go function of
+            Nothing -> Nothing
+            Just a -> case go argument of
+              Nothing -> Nothing
+              Just b -> Just (CApp a b)
+        CLet _ _ _ _ -> peelLets [] tree
+        CLetRec bindings body ->
+          if L.any (\(n, _, _) -> eqName name n) bindings
+            then Just tree
+            else
+              if L.any (\(n, _, _) -> captures n) bindings
+                then
+                  if freeIdsHas name (coreFreeIdsStrict tree)
+                    then Nothing
+                    else Just tree
+                else case goRec [] bindings of
+                  Nothing -> Nothing
+                  Just values -> case go body of
+                    Nothing -> Nothing
+                    Just b -> Just (CLetRec values b)
+        CCase subject mb rep alternatives ->
+          case go subject of
+            Nothing -> Nothing
+            Just s ->
+              let mbShadows = case mb of Nothing -> False; Just n -> eqName name n
+                  mbCaptures = case mb of Nothing -> False; Just n -> captures n
+               in if mbShadows
+                    then Just (CCase s mb rep alternatives)
+                    else
+                      if mbCaptures
+                        then
+                          if L.any
+                            (\(CoreAlt pat b) -> L.not (L.any (eqName name) (X.patternNames pat)) && freeIdsHas name (coreFreeIdsStrict b))
+                            alternatives
+                            then Nothing
+                            else Just (CCase s mb rep alternatives)
+                        else case goAlts [] alternatives of
+                          Nothing -> Nothing
+                          Just branches -> Just (CCase s mb rep branches)
+        CJoin kind j params rhs body ->
+          let rhsRes =
+                if L.any (\(_, p) -> eqName name p) params
+                  then Just rhs
+                  else
+                    if L.any (\(_, p) -> captures p) params
+                      then
+                        if freeIdsHas name (coreFreeIdsStrict rhs)
+                          then Nothing
+                          else Just rhs
+                      else go rhs
+           in case rhsRes of
+                Nothing -> Nothing
+                Just r ->
+                  if eqName name j
+                    then Just (CJoin kind j params r body)
+                    else
+                      if captures j
+                        then
+                          if freeIdsHas name (coreFreeIdsStrict body)
+                            then Nothing
+                            else Just (CJoin kind j params r body)
+                        else case go body of
+                          Nothing -> Nothing
+                          Just b -> Just (CJoin kind j params r b)
+        CJoinRec kind defs body ->
+          if L.any (\(j, _, _) -> eqName name j) defs
+            then Just tree
+            else
+              if L.any (\(j, _, _) -> captures j) defs
+                then
+                  if freeIdsHas name (coreFreeIdsStrict tree)
+                    then Nothing
+                    else Just tree
+                else case goDefs [] defs of
+                  Nothing -> Nothing
+                  Just ds -> case go body of
+                    Nothing -> Nothing
+                    Just b -> Just (CJoinRec kind ds b)
+        CJump j args ->
+          case goArgs [] args of
+            Nothing -> Nothing
+            Just as -> Just (CJump j as)
+        _ -> Just tree
+   in go rootTree
+
+contractLiveAtomCoreLetWithBlocked :: IntSet -> XName -> RuntimeRep -> CoreExpr -> CoreExpr -> (CoreExpr, IntSet)
+contractLiveAtomCoreLetWithBlocked blocked name rep value body =
+  if atom value
+    then case substituteAtomCore name value body of
+      Nothing -> (CLet name rep value body, blocked)
+      Just substituted ->
+        let blk1 =
+              if IS.member (nameId name) blocked
+                then case value of
+                  CVar target -> IS.insert (nameId target) blocked
+                  _ -> blocked
+                else blocked
+         in (substituted, blk1)
+    else (CLet name rep value body, blocked)
+
+contractAtomCoreLetWithBlocked :: IntSet -> XName -> RuntimeRep -> CoreExpr -> CoreExpr -> (CoreExpr, IntSet)
+contractAtomCoreLetWithBlocked blocked name rep value body =
+  if L.not (freeIdsHas name (coreFreeIdsStrict body))
+    then (body, blocked)
+    else contractLiveAtomCoreLetWithBlocked blocked name rep value body
+
+contractSubstCoreApp :: IntSet -> CoreExpr -> CoreExpr -> (CoreExpr, IntSet)
+contractSubstCoreApp blocked a b =
+  case a of
+    CLam param rep body ->
+      if L.not (freeIdsHas param (coreFreeIdsStrict body))
+        then (body, blocked)
+        else
+          if atom b
+            then contractLiveAtomCoreLetWithBlocked blocked param rep b body
+            else (CApp a b, blocked)
+    _ -> (CApp a b, blocked)
+
+selectKnownConstructorCoreWithMbBlocked ::
+  IntSet -> CoreExpr -> String -> [CoreExpr] -> Maybe XName -> [CoreAlt] -> Maybe (CoreExpr, IntSet)
+selectKnownConstructorCoreWithMbBlocked blocked subject constructor arguments mb branches =
+  let go alts = case alts of
+        [] -> Nothing
+        CoreAlt pattern body : rest ->
+          case pattern of
+            XConstructorPattern name fields ->
+              if eqString constructor name && sameListLength fields arguments
+                then case (mb, fields, arguments) of
+                  (Nothing, [], []) -> Just (body, blocked)
+                  (Nothing, [Nothing], [_]) -> Just (body, blocked)
+                  (Nothing, [Just f1], [a1]) ->
+                    Just (contractAtomCoreLetWithBlocked blocked f1 RepPtr a1 body)
+                  (Nothing, [Nothing, Nothing], [_, _]) -> Just (body, blocked)
+                  (Nothing, [Just f1, Nothing], [a1, _]) ->
+                    Just (contractAtomCoreLetWithBlocked blocked f1 RepPtr a1 body)
+                  (Nothing, [Nothing, Just f2], [_, a2]) ->
+                    Just (contractAtomCoreLetWithBlocked blocked f2 RepPtr a2 body)
+                  (Nothing, [Just f1, Just f2], [a1, a2]) ->
+                    if nameId f1 == nameId f2
+                      then Nothing
+                      else
+                        let bodyFree = coreFreeIdsStrict body
+                         in if L.not (freeIdsHas f2 bodyFree)
+                              then
+                                if L.not (freeIdsHas f1 bodyFree)
+                                  then Just (body, blocked)
+                                  else Just (contractLiveAtomCoreLetWithBlocked blocked f1 RepPtr a1 body)
+                              else
+                                if freeIdsHas f1 (coreFreeIdsStrict a2)
+                                  then Nothing
+                                  else
+                                    let (acc1, blk1) = contractLiveAtomCoreLetWithBlocked blocked f2 RepPtr a2 body
+                                     in Just (contractAtomCoreLetWithBlocked blk1 f1 RepPtr a1 acc1)
+                  _ ->
+                    let bodyFree = coreFreeIdsStrict body
+                        mbLive = case mb of Nothing -> False; Just m -> freeIdsHas m bodyFree
+                        initBound = case mb of Nothing -> IS.empty; Just m -> IS.singleton (nameId m)
+                        foldRev acc blk pairs =
+                          seq
+                            acc
+                            ( seq
+                                blk
+                                ( case pairs of
+                                    [] ->
+                                      if mbLive
+                                        then case mb of
+                                          Nothing -> Just (acc, blk)
+                                          Just m -> Just (contractLiveAtomCoreLetWithBlocked blk m RepPtr subject acc)
+                                        else Just (acc, blk)
+                                    (fn, arg) : more ->
+                                      case contractLiveAtomCoreLetWithBlocked blk fn RepPtr arg acc of
+                                        (nextAcc, blk1) -> foldRev nextAcc blk1 more
+                                )
+                            )
+                        scan bound revPairs fs as =
+                          seq
+                            bound
+                            ( seq
+                                revPairs
+                                ( case (fs, as) of
+                                    ([], []) -> foldRev body blocked revPairs
+                                    (Nothing : fs', _ : as') -> scan bound revPairs fs' as'
+                                    (Just fn : fs', arg : as') ->
+                                      let fid = nameId fn
+                                       in if IS.member fid bound
+                                            then Nothing
+                                            else
+                                              let fnLive = IS.member fid bodyFree
+                                                  bound' = IS.insert fid bound
+                                               in if L.not fnLive
+                                                    then scan bound' revPairs fs' as'
+                                                    else
+                                                      if (L.not (IS.null bound) && L.not (IS.disjoint bound (coreFreeIdsStrict arg)))
+                                                        || (mbLive && L.not (atom arg))
+                                                        then Nothing
+                                                        else scan bound' ((fn, arg) : revPairs) fs' as'
+                                    _ -> Nothing
+                                )
+                            )
+                     in scan initBound [] fields arguments
+                else go rest
+            XDefaultPattern optional ->
+              let bodyFree = coreFreeIdsStrict body
+                  mbLive = case mb of Nothing -> False; Just m -> freeIdsHas m bodyFree
+                  optLive = case optional of Nothing -> False; Just d -> freeIdsHas d bodyFree
+                  dupOrCaptured = case (mb, optional) of
+                    (Just m, Just d) -> nameId m == nameId d || (optLive && freeIdsHas m (coreFreeIdsStrict subject))
+                    _ -> False
+               in if dupOrCaptured || (mbLive && optLive && L.not (atom subject))
+                    then Nothing
+                    else
+                      let (acc1, blk1) =
+                            if optLive
+                              then case optional of
+                                Nothing -> (body, blocked)
+                                Just d -> contractLiveAtomCoreLetWithBlocked blocked d RepPtr subject body
+                              else (body, blocked)
+                          (acc2, blk2) =
+                            if mbLive
+                              then case mb of
+                                Nothing -> (acc1, blk1)
+                                Just m -> contractLiveAtomCoreLetWithBlocked blk1 m RepPtr subject acc1
+                              else (acc1, blk1)
+                       in Just (acc2, blk2)
+   in go branches
+
+contractSubstCoreCase :: IntSet -> CoreExpr -> Maybe XName -> RuntimeRep -> [CoreAlt] -> (CoreExpr, IntSet)
+contractSubstCoreCase blocked s mb rep branches =
+  let rebuilt = CCase s mb rep branches
+   in case coreApplications [] s of
+        (CCon constructor, arguments) -> case IR.isSeqCore rebuilt of
+          Just _ -> (rebuilt, blocked)
+          Nothing ->
+            let guardBlocked = case mb of
+                  Nothing -> False
+                  Just name -> IS.member (nameId name) blocked && L.any (\(CoreAlt pat _) -> L.not (L.null (X.patternNames pat))) branches
+             in if guardBlocked
+                  then (rebuilt, blocked)
+                  else case selectKnownConstructorCoreWithMbBlocked blocked s constructor arguments mb branches of
+                    Just res -> res
+                    Nothing -> (rebuilt, blocked)
+        _ -> (rebuilt, blocked)
+
 substituteUsed :: XName -> CoreExpr -> UseTree -> Fresh UseTree
-substituteUsed name value tree =
+substituteUsed = substituteUsedFor False
+
+substituteUsedFor :: Bool -> XName -> CoreExpr -> UseTree -> Fresh UseTree
+substituteUsedFor checked name value tree =
   if L.not (usesName name tree)
     then freshPure tree
     else case useChildren tree of
@@ -2357,17 +3143,19 @@ substituteUsed name value tree =
         if eqName name bound
           then freshPure tree
           else do
-            b <- substituteUsed name value body
+            b <- substituteUsedFor checked name value body
             freshPure (useAbsRep bound rep b)
       UseApp function argument ->
         do
-          a <- substituteUsed name value function
-          b <- substituteUsed name value argument
-          freshPure (useApp a b)
+          a <- substituteUsedFor checked name value function
+          b <- substituteUsedFor checked name value argument
+          if checked
+            then freshPure (L.fst (contractSubstApp IS.empty a b))
+            else freshPure (useApp a b)
       UseLet bound rep rhs body ->
         do
-          r <- substituteUsed name value rhs
-          b <- if eqName name bound then freshPure body else substituteUsed name value body
+          r <- substituteUsedFor checked name value rhs
+          b <- if eqName name bound then freshPure body else substituteUsedFor checked name value body
           freshPure (useLetRep bound rep r b)
       UseRec bindings body ->
         if L.any (\(n, _, _) -> eqName name n) bindings
@@ -2377,15 +3165,15 @@ substituteUsed name value tree =
               traverseFresh
                 ( \(n, rep, rhs) ->
                     do
-                      r <- substituteUsed name value rhs
+                      r <- substituteUsedFor checked name value rhs
                       freshPure (n, rep, r)
                 )
                 bindings
-            b <- substituteUsed name value body
+            b <- substituteUsedFor checked name value body
             freshPure (useRecRep values b)
       UseCase subject mb rep alternatives ->
         do
-          s <- substituteUsed name value subject
+          s <- substituteUsedFor checked name value subject
           let mbShadows = case mb of Nothing -> False; Just n -> eqName name n
           branches <-
             if mbShadows
@@ -2396,18 +3184,20 @@ substituteUsed name value tree =
                       if L.any (eqName name) (X.patternNames pat)
                         then freshPure (pat, body)
                         else do
-                          b <- substituteUsed name value body
+                          b <- substituteUsedFor checked name value body
                           freshPure (pat, b)
                   )
                   alternatives
-          freshPure (useCaseFull s mb rep branches)
+          if checked
+            then freshPure (L.fst (contractSubstCase IS.empty s mb rep branches))
+            else freshPure (useCaseFull s mb rep branches)
       UseJoin kind j params rhs body ->
         do
           r <-
             if L.any (\(_, p) -> eqName name p) params
               then freshPure rhs
-              else substituteUsed name value rhs
-          b <- if eqName name j then freshPure body else substituteUsed name value body
+              else substituteUsedFor checked name value rhs
+          b <- if eqName name j then freshPure body else substituteUsedFor checked name value body
           freshPure (useJoin kind j params r b)
       UseJoinRec kind defs body ->
         if L.any (\(j, _, _) -> eqName name j) defs
@@ -2419,15 +3209,15 @@ substituteUsed name value tree =
                     if L.any (\(_, p) -> eqName name p) ps
                       then freshPure (j, ps, rhs)
                       else do
-                        r <- substituteUsed name value rhs
+                        r <- substituteUsedFor checked name value rhs
                         freshPure (j, ps, r)
                 )
                 defs
-            b <- substituteUsed name value body
+            b <- substituteUsedFor checked name value body
             freshPure (useJoinRec kind ds b)
       UseJump j args ->
         do
-          as <- traverseFresh (substituteUsed name value) args
+          as <- traverseFresh (substituteUsedFor checked name value) args
           freshPure (useJump j as)
 
 useApplications :: [UseTree] -> UseTree -> (UseTree, [UseTree])
@@ -2449,26 +3239,38 @@ selectUseConstructor constructor arguments branches =
     (pattern, body) : rest ->
       case pattern of
         XConstructorPattern name fields ->
-          if (eqString constructor name && (L.length fields == L.length arguments))
+          if eqString constructor name && sameListLength fields arguments
             then
-              Just
-                ( L.foldr
-                    (\(optional, value) result -> useMaybeLet optional value result)
-                    body
-                    (L.zip fields arguments)
-                )
+              let revZip acc fs as =
+                    seq
+                      acc
+                      ( case (fs, as) of
+                          ([], []) -> acc
+                          (f : fs', a : as') -> revZip ((f, a) : acc) fs' as'
+                          _ -> acc
+                      )
+                  foldRev acc pairs =
+                    seq
+                      (countIndex acc)
+                      ( case pairs of
+                          [] -> acc
+                          (optional, value) : more -> foldRev (useMaybeLet optional value acc) more
+                      )
+               in Just (foldRev body (revZip [] fields arguments))
             else selectUseConstructor constructor arguments rest
         XDefaultPattern optional ->
-          Just
-            ( useMaybeLet
-                optional
-                (L.foldl useApp (indexUses (CCon constructor)) arguments)
-                body
-            )
+          let appRev acc args =
+                seq
+                  (countIndex acc)
+                  ( case args of
+                      [] -> acc
+                      a : more -> appRev (useApp acc a) more
+                  )
+           in Just (useMaybeLet optional (appRev (indexUses (CCon constructor)) arguments) body)
 
 selectKnownConstructor :: UseTree -> [(XPattern, UseTree)] -> Maybe UseTree
 selectKnownConstructor subject branches = case useApplications [] subject of
-  (head, arguments) -> case useTerm head of
+  (hd, arguments) -> case useTerm hd of
     CCon constructor -> selectUseConstructor constructor arguments branches
     _ -> Nothing
 
@@ -2476,20 +3278,133 @@ selectKnownConstructorWithMb :: UseTree -> Maybe XName -> [(XPattern, UseTree)] 
 selectKnownConstructorWithMb subject mb branches =
   fmap (useMaybeLet mb subject) (selectKnownConstructor subject branches)
 
+selectKnownConstructorWithMbBlocked :: IntSet -> UseTree -> Maybe XName -> [(XPattern, UseTree)] -> Maybe (UseTree, IntSet)
+selectKnownConstructorWithMbBlocked blocked subject mb branches =
+  case useApplications [] subject of
+    (hd, arguments) -> case useTerm hd of
+      CCon constructor ->
+        let go alts = case alts of
+              [] -> Nothing
+              (pattern, body) : rest ->
+                case pattern of
+                  XConstructorPattern name fields ->
+                    if eqString constructor name && sameListLength fields arguments
+                      then case (mb, fields, arguments) of
+                        (Nothing, [], []) -> Just (body, blocked)
+                        (Nothing, [Nothing], [_]) -> Just (body, blocked)
+                        (Nothing, [Just f1], [a1]) ->
+                          Just (contractAtomLetWithBlocked blocked f1 RepPtr a1 body)
+                        (Nothing, [Nothing, Nothing], [_, _]) -> Just (body, blocked)
+                        (Nothing, [Just f1, Nothing], [a1, _]) ->
+                          Just (contractAtomLetWithBlocked blocked f1 RepPtr a1 body)
+                        (Nothing, [Nothing, Just f2], [_, a2]) ->
+                          Just (contractAtomLetWithBlocked blocked f2 RepPtr a2 body)
+                        (Nothing, [Just f1, Just f2], [a1, a2]) ->
+                          if nameId f1 == nameId f2
+                            then Nothing
+                            else
+                              if useCount f2 body == 0
+                                then Just (contractAtomLetWithBlocked blocked f1 RepPtr a1 body)
+                                else
+                                  if IM.member (nameId f1) (countIndex a2)
+                                    then Nothing
+                                    else
+                                      let (acc1, blk1) = contractAtomLetWithBlocked blocked f2 RepPtr a2 body
+                                       in Just (contractAtomLetWithBlocked blk1 f1 RepPtr a1 acc1)
+                        _ ->
+                          let bodyCounts = countIndex body
+                              mbLive = case mb of Nothing -> False; Just m -> IM.member (nameId m) bodyCounts
+                              initBound = case mb of Nothing -> IM.empty; Just m -> IM.singleton (nameId m) ()
+                              foldRev acc blk pairs =
+                                seq
+                                  (countIndex acc)
+                                  ( seq
+                                      blk
+                                      ( case pairs of
+                                          [] ->
+                                            if mbLive
+                                              then case mb of
+                                                Nothing -> Just (acc, blk)
+                                                Just m -> Just (contractAtomLetWithBlocked blk m RepPtr subject acc)
+                                              else Just (acc, blk)
+                                          (fn, arg) : more ->
+                                            case contractAtomLetWithBlocked blk fn RepPtr arg acc of
+                                              (nextAcc, blk1) -> foldRev nextAcc blk1 more
+                                      )
+                                  )
+                              scan bound revPairs fs as =
+                                seq
+                                  bound
+                                  ( seq
+                                      revPairs
+                                      ( case (fs, as) of
+                                          ([], []) -> foldRev body blocked revPairs
+                                          (Nothing : fs', _ : as') -> scan bound revPairs fs' as'
+                                          (Just fn : fs', arg : as') ->
+                                            let fid = nameId fn
+                                             in if IM.member fid bound
+                                                  then Nothing
+                                                  else
+                                                    let fnLive = IM.member fid bodyCounts
+                                                        bound' = IM.insert fid () bound
+                                                     in if L.not fnLive
+                                                          then scan bound' revPairs fs' as'
+                                                          else
+                                                            if (L.not (IM.null bound) && L.not (IM.disjoint bound (countIndex arg)))
+                                                              || (mbLive && L.not (atom (useTerm arg)))
+                                                              then Nothing
+                                                              else scan bound' ((fn, arg) : revPairs) fs' as'
+                                          _ -> Nothing
+                                      )
+                                  )
+                           in scan initBound [] fields arguments
+                      else go rest
+                  XDefaultPattern optional ->
+                    let bodyCounts = countIndex body
+                        mbLive = case mb of Nothing -> False; Just m -> IM.member (nameId m) bodyCounts
+                        optLive = case optional of Nothing -> False; Just d -> IM.member (nameId d) bodyCounts
+                        dupOrCaptured = case (mb, optional) of
+                          (Just m, Just d) -> nameId m == nameId d || (optLive && IM.member (nameId m) (countIndex subject))
+                          _ -> False
+                     in if dupOrCaptured || (mbLive && optLive && L.not (atom (useTerm subject)))
+                          then Nothing
+                          else
+                            let (acc1, blk1) =
+                                  if optLive
+                                    then case optional of
+                                      Nothing -> (body, blocked)
+                                      Just d -> contractAtomLetWithBlocked blocked d RepPtr subject body
+                                    else (body, blocked)
+                                (acc2, blk2) =
+                                  if mbLive
+                                    then case mb of
+                                      Nothing -> (acc1, blk1)
+                                      Just m -> contractAtomLetWithBlocked blk1 m RepPtr subject acc1
+                                    else (acc1, blk1)
+                             in Just (acc2, blk2)
+         in go branches
+      _ -> Nothing
+
 substituteUsedBindings :: UseTree -> [(XName, RuntimeRep, UseTree)] -> Fresh UseTree
-substituteUsedBindings body bindings =
+substituteUsedBindings = substituteUsedBindingsFor False
+
+substituteUsedBindingsFor :: Bool -> UseTree -> [(XName, RuntimeRep, UseTree)] -> Fresh UseTree
+substituteUsedBindingsFor checked body bindings =
   case bindings of
     [] -> freshPure body
     (name, _, value) : rest ->
       do
-        result <- substituteUsed name (useTerm value) body
-        substituteUsedBindings result rest
+        result <- substituteUsedFor checked name (useTerm value) body
+        substituteUsedBindingsFor checked result rest
 
 substituteUsedWithBlocked :: IntSet -> XName -> CoreExpr -> UseTree -> Fresh (UseTree, IntSet)
-substituteUsedWithBlocked blocked0 name value tree0 =
+substituteUsedWithBlocked = substituteUsedWithBlockedFor True
+
+substituteUsedWithBlockedFor :: Bool -> IntSet -> XName -> CoreExpr -> UseTree -> Fresh (UseTree, IntSet)
+substituteUsedWithBlockedFor checked blocked0 name value tree0 =
   if IS.null blocked0
     then do
-      res <- substituteUsed name value tree0
+      res <- substituteUsedFor checked name value tree0
       freshPure (res, blocked0)
     else
       let go blk tree =
@@ -2514,7 +3429,9 @@ substituteUsedWithBlocked blocked0 name value tree0 =
                 UseApp function argument -> do
                   (a, blk1) <- go blk function
                   (b, blk2) <- go blk1 argument
-                  freshPure (useApp a b, blk2)
+                  if checked
+                    then freshPure (contractSubstApp blk2 a b)
+                    else freshPure (useApp a b, blk2)
                 UseLet bound rep rhs body -> do
                   (r, blk1) <- go blk rhs
                   (b, blk2) <- if eqName name bound then freshPure (body, blk1) else go blk1 body
@@ -2544,7 +3461,9 @@ substituteUsedWithBlocked blocked0 name value tree0 =
                               (b, bk1) <- go bk body
                               goAlts bk1 ((pat, b) : rev) rest
                   (branches, blk2) <- if mbShadows then freshPure (alternatives, blk1) else goAlts blk1 [] alternatives
-                  freshPure (useCaseFull s mb rep branches, blk2)
+                  if checked
+                    then freshPure (contractSubstCase blk2 s mb rep branches)
+                    else freshPure (useCaseFull s mb rep branches, blk2)
                 UseJoin kind j params rhs body -> do
                   (r, blk1) <-
                     if L.any (\(_, p) -> eqName name p) params
@@ -2580,7 +3499,10 @@ substituteUsedWithBlocked blocked0 name value tree0 =
        in go blocked0 tree0
 
 substituteUsedBindingsWithBlocked :: IntSet -> UseTree -> [(XName, RuntimeRep, UseTree)] -> Fresh (UseTree, IntSet)
-substituteUsedBindingsWithBlocked blocked body bindings =
+substituteUsedBindingsWithBlocked = substituteUsedBindingsWithBlockedFor True
+
+substituteUsedBindingsWithBlockedFor :: Bool -> IntSet -> UseTree -> [(XName, RuntimeRep, UseTree)] -> Fresh (UseTree, IntSet)
+substituteUsedBindingsWithBlockedFor checked blocked body bindings =
   case bindings of
     [] -> freshPure (body, blocked)
     (name, _, value) : rest -> do
@@ -2590,8 +3512,8 @@ substituteUsedBindingsWithBlocked blocked body bindings =
                 CVar target -> IS.insert (nameId target) blocked
                 _ -> blocked
               else blocked
-      (result, blk2) <- substituteUsedWithBlocked blk1 name (useTerm value) body
-      substituteUsedBindingsWithBlocked blk2 result rest
+      (result, blk2) <- substituteUsedWithBlockedFor checked blk1 name (useTerm value) body
+      substituteUsedBindingsWithBlockedFor checked blk2 result rest
 
 -- Expose a single lazy action use to the IO kernel recognizer.  Ordinary
 -- lambda/recursive/call contexts remain sharing boundaries.  The one lambda
@@ -2753,41 +3675,58 @@ commonChildCalls target arity outer = commonChildCallsUsing target arity (\name 
 
 commonChildCallsUsing target arity outer tree =
   let collect = commonCallsUsing target arity outer
-      combine values = L.foldl mergeCommonCalls NoCommonCalls (L.map collect values)
+      combine acc values = case acc of
+        DifferentCalls -> DifferentCalls
+        _ -> case values of
+          [] -> acc
+          value : rest -> combine (mergeCommonCalls acc (collect value)) rest
+      combineAlts acc alts = case acc of
+        DifferentCalls -> DifferentCalls
+        _ -> case alts of
+          [] -> acc
+          (pat, b) : rest ->
+            if L.any (eqName target) (X.patternNames pat)
+              then combineAlts acc rest
+              else combineAlts (mergeCommonCalls acc (collect b)) rest
+      combineDefs acc defs = case acc of
+        DifferentCalls -> DifferentCalls
+        _ -> case defs of
+          [] -> acc
+          (_, _, v) : rest -> combineDefs (mergeCommonCalls acc (collect v)) rest
+      combineJoinDefs acc defs = case acc of
+        DifferentCalls -> DifferentCalls
+        _ -> case defs of
+          [] -> acc
+          (_, ps, rhs) : rest ->
+            if L.any (\(_, p) -> eqName target p) ps
+              then combineJoinDefs acc rest
+              else combineJoinDefs (mergeCommonCalls acc (collect rhs)) rest
    in case useChildren tree of
         UseLeaf -> DifferentCalls
         UseAbs _ _ body -> collect body
-        UseApp function argument -> combine [function, argument]
-        UseLet _ _ value body -> combine [value, body]
-        UseRec definitions body -> combine (body : L.map (\(_, _, v) -> v) definitions)
+        UseApp function argument -> case collect function of
+          DifferentCalls -> DifferentCalls
+          first -> mergeCommonCalls first (collect argument)
+        UseLet _ _ value body -> case collect value of
+          DifferentCalls -> DifferentCalls
+          first -> mergeCommonCalls first (collect body)
+        UseRec definitions body -> combineDefs (collect body) definitions
         UseCase subject mb _ alternatives ->
           let mbShadows = case mb of Nothing -> False; Just s -> eqName target s
-              alts =
-                if mbShadows
-                  then []
-                  else
-                    L.mapMaybe
-                      (\(pat, b) -> if L.any (eqName target) (X.patternNames pat) then Nothing else Just b)
-                      alternatives
-           in combine (subject : alts)
+           in case collect subject of
+                DifferentCalls -> DifferentCalls
+                first -> if mbShadows then first else combineAlts first alternatives
         UseJoin _ j ps rhs body ->
-          mergeCommonCalls
-            (if L.any (\(_, p) -> eqName target p) ps then NoCommonCalls else collect rhs)
-            (if eqName target j then NoCommonCalls else collect body)
+          let first = if L.any (\(_, p) -> eqName target p) ps then NoCommonCalls else collect rhs
+           in case first of
+                DifferentCalls -> DifferentCalls
+                _ -> if eqName target j then first else mergeCommonCalls first (collect body)
         UseJoinRec _ defs body ->
           if L.any (\(j, _, _) -> eqName target j) defs
             then NoCommonCalls
-            else
-              combine
-                ( body
-                    : L.mapMaybe
-                      ( \(_, ps, rhs) ->
-                          if L.any (\(_, p) -> eqName target p) ps then Nothing else Just rhs
-                      )
-                      defs
-                )
+            else combineJoinDefs (collect body) defs
         UseJump j args ->
-          if eqName target j then DifferentCalls else combine args
+          if eqName target j then DifferentCalls else combine NoCommonCalls args
 
 contractCommonCalls :: XName -> UseTree -> Fresh UseTree
 contractCommonCalls target tree =
@@ -2805,12 +3744,15 @@ contractCommonCalls target tree =
 -- Expose them immediately: an enclosing binding must see the actual common
 -- evidence before its ordinary lambda inliner can duplicate computations.
 specializeCommonParameters :: UseTree -> [XName] -> Fresh UseTree
-specializeCommonParameters value arguments = case arguments of
+specializeCommonParameters = specializeCommonParametersFor False
+
+specializeCommonParametersFor :: Bool -> UseTree -> [XName] -> Fresh UseTree
+specializeCommonParametersFor checked value arguments = case arguments of
   [] -> freshPure value
   argument : rest -> case useChildren value of
     UseAbs parameter _ body -> do
-      replaced <- substituteUsed parameter (CVar argument) body
-      specializeCommonParameters replaced rest
+      replaced <- substituteUsedFor checked parameter (CVar argument) body
+      specializeCommonParametersFor checked replaced rest
     _ -> freshPure value
 
 -- Prefix and closed-atom common-call specialization reserved for SAT
@@ -3010,10 +3952,12 @@ commonSatCallsUsing target arity outer tree =
               if L.length arguments >= arity
                 then case outerSatCallAtoms target outer (L.take arity arguments) of
                   Just terms ->
-                    L.foldl
-                      mergeCommonSatCalls
-                      (CommonSatCalls terms)
-                      (L.map (commonSatCallsUsing target arity outer) (L.drop arity arguments))
+                    let goArgs acc args = case acc of
+                          DifferentSatCalls -> DifferentSatCalls
+                          _ -> case args of
+                            [] -> acc
+                            arg : rest -> goArgs (mergeCommonSatCalls acc (commonSatCallsUsing target arity outer arg)) rest
+                     in goArgs (CommonSatCalls terms) (L.drop arity arguments)
                   Nothing -> DifferentSatCalls
                 else DifferentSatCalls
             else commonSatChildCallsUsing target arity outer tree
@@ -3022,41 +3966,58 @@ commonSatCallsUsing target arity outer tree =
 commonSatChildCallsUsing :: XName -> Int -> (XName -> Bool) -> UseTree -> CommonSatCalls
 commonSatChildCallsUsing target arity outer tree =
   let collect = commonSatCallsUsing target arity outer
-      combine values = L.foldl mergeCommonSatCalls NoCommonSatCalls (L.map collect values)
+      combine acc values = case acc of
+        DifferentSatCalls -> DifferentSatCalls
+        _ -> case values of
+          [] -> acc
+          value : rest -> combine (mergeCommonSatCalls acc (collect value)) rest
+      combineAlts acc alts = case acc of
+        DifferentSatCalls -> DifferentSatCalls
+        _ -> case alts of
+          [] -> acc
+          (pat, b) : rest ->
+            if L.any (eqName target) (X.patternNames pat)
+              then combineAlts acc rest
+              else combineAlts (mergeCommonSatCalls acc (collect b)) rest
+      combineDefs acc defs = case acc of
+        DifferentSatCalls -> DifferentSatCalls
+        _ -> case defs of
+          [] -> acc
+          (_, _, v) : rest -> combineDefs (mergeCommonSatCalls acc (collect v)) rest
+      combineJoinDefs acc defs = case acc of
+        DifferentSatCalls -> DifferentSatCalls
+        _ -> case defs of
+          [] -> acc
+          (_, ps, rhs) : rest ->
+            if L.any (\(_, p) -> eqName target p) ps
+              then combineJoinDefs acc rest
+              else combineJoinDefs (mergeCommonSatCalls acc (collect rhs)) rest
    in case useChildren tree of
         UseLeaf -> DifferentSatCalls
         UseAbs _ _ body -> collect body
-        UseApp function argument -> combine [function, argument]
-        UseLet _ _ value body -> combine [value, body]
-        UseRec definitions body -> combine (body : L.map (\(_, _, v) -> v) definitions)
+        UseApp function argument -> case collect function of
+          DifferentSatCalls -> DifferentSatCalls
+          first -> mergeCommonSatCalls first (collect argument)
+        UseLet _ _ value body -> case collect value of
+          DifferentSatCalls -> DifferentSatCalls
+          first -> mergeCommonSatCalls first (collect body)
+        UseRec definitions body -> combineDefs (collect body) definitions
         UseCase subject mb _ alternatives ->
           let mbShadows = case mb of Nothing -> False; Just s -> eqName target s
-              alts =
-                if mbShadows
-                  then []
-                  else
-                    L.mapMaybe
-                      (\(pat, b) -> if L.any (eqName target) (X.patternNames pat) then Nothing else Just b)
-                      alternatives
-           in combine (subject : alts)
+           in case collect subject of
+                DifferentSatCalls -> DifferentSatCalls
+                first -> if mbShadows then first else combineAlts first alternatives
         UseJoin _ j ps rhs body ->
-          mergeCommonSatCalls
-            (if L.any (\(_, p) -> eqName target p) ps then NoCommonSatCalls else collect rhs)
-            (if eqName target j then NoCommonSatCalls else collect body)
+          let first = if L.any (\(_, p) -> eqName target p) ps then NoCommonSatCalls else collect rhs
+           in case first of
+                DifferentSatCalls -> DifferentSatCalls
+                _ -> if eqName target j then first else mergeCommonSatCalls first (collect body)
         UseJoinRec _ defs body ->
           if L.any (\(j, _, _) -> eqName target j) defs
             then NoCommonSatCalls
-            else
-              combine
-                ( body
-                    : L.mapMaybe
-                      ( \(_, ps, rhs) ->
-                          if L.any (\(_, p) -> eqName target p) ps then Nothing else Just rhs
-                      )
-                      defs
-                )
+            else combineJoinDefs (collect body) defs
         UseJump j args ->
-          if eqName target j then DifferentSatCalls else combine args
+          if eqName target j then DifferentSatCalls else combine NoCommonSatCalls args
 
 contractSatCommonCalls :: XName -> Int -> UseTree -> Fresh UseTree
 contractSatCommonCalls target arity tree =
@@ -3073,16 +4034,22 @@ contractSatCommonCalls target arity tree =
         _ -> mapUseChildren (contractSatCommonCalls target arity) tree
 
 specializeSatParameters :: UseTree -> [CoreExpr] -> Fresh UseTree
-specializeSatParameters value arguments = case arguments of
+specializeSatParameters = specializeSatParametersFor False
+
+specializeSatParametersFor :: Bool -> UseTree -> [CoreExpr] -> Fresh UseTree
+specializeSatParametersFor checked value arguments = case arguments of
   [] -> freshPure value
   argument : rest -> case useChildren value of
     UseAbs parameter _ body -> do
-      replaced <- substituteUsed parameter argument body
-      specializeSatParameters replaced rest
+      replaced <- substituteUsedFor checked parameter argument body
+      specializeSatParametersFor checked replaced rest
     _ -> freshPure value
 
 specializeSharedValueRep :: XName -> RuntimeRep -> UseTree -> UseTree -> Fresh (Maybe UseTree)
-specializeSharedValueRep name rep value body = case lambdas (useTerm value) of
+specializeSharedValueRep = specializeSharedValueRepFor False
+
+specializeSharedValueRepFor :: Bool -> XName -> RuntimeRep -> UseTree -> UseTree -> Fresh (Maybe UseTree)
+specializeSharedValueRepFor checked name rep value body = case lambdas (useTerm value) of
   ([], _) -> freshPure Nothing
   (parameters, inner) ->
     if useCount name body < 1
@@ -3092,13 +4059,13 @@ specializeSharedValueRep name rep value body = case lambdas (useTerm value) of
           then case commonSatCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of
             CommonSatCalls arguments -> do
               result <- contractSatCommonCalls name (L.length parameters) body
-              specialized <- specializeSatParameters value arguments
+              specialized <- specializeSatParametersFor checked value arguments
               freshPure (Just (useLetRep name rep specialized result))
             _ -> freshPure Nothing
           else case commonCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of
             CommonCalls arguments -> do
               result <- contractCommonCalls name body
-              specialized <- specializeCommonParameters value arguments
+              specialized <- specializeCommonParametersFor checked value arguments
               freshPure (Just (useLetRep name rep specialized result))
             _ -> freshPure Nothing
 
@@ -3129,16 +4096,16 @@ rewriteOrdinaryLet checked tree name rep value body =
         then freshPure body
         else
           if smallValue (useTerm value)
-            then substituteUsed name (useTerm value) body
+            then substituteUsedFor checked name (useTerm value) body
             else
               if uses
                 == 1
                 && (singleUseIOPath name False body || singleUseBranchPath name False body)
-                then substituteUsed name (useTerm value) body
+                then substituteUsedFor checked name (useTerm value) body
                 else case useChildren value of
                   UseAbs _ _ _ ->
                     if (uses == 1)
-                      then substituteUsed name (useTerm value) body
+                      then substituteUsedFor checked name (useTerm value) body
                       else freshPure tree
                   UseLet inner innerRep a b ->
                     if checked
@@ -3275,53 +4242,63 @@ rewriteCheckedApplication :: TailState -> TailState -> UseTree -> UseTree -> (Us
 rewriteCheckedApplication before after function argument =
   if chargedArgument before after argument
     then rewriteChargedApplication after function argument
-    else (rewriteApplicationFor True (useApp function argument) function argument, after)
+    else case rewriteApplicationWithBlocked (tailBlocked after) True (useApp function argument) function argument of
+      (term, blk1) ->
+        let nextSt = if IS.size blk1 == IS.size (tailBlocked after) then after else withTailBlocked blk1 after
+         in (term, nextSt)
 
 rewriteUsed :: UseTree -> Fresh UseTree
 rewriteUsed = rewriteUsedFor False
 
 -- Rewriting an application cannot consume a fresh identity.
+rewriteApplicationWithBlocked :: IntSet -> Bool -> UseTree -> UseTree -> UseTree -> (UseTree, IntSet)
+rewriteApplicationWithBlocked blocked checked tree function argument =
+  case useChildren function of
+    UseAbs name rep body ->
+      if checked
+        then contractAtomLetWithBlocked blocked name rep argument body
+        else (useLetRep name rep argument body, blocked)
+    UseLet name rep value body ->
+      ( if checked
+          then applyCheckedApp function argument
+          else useLetRep name rep value (useApp body argument),
+        blocked
+      )
+    UseRec bindings body ->
+      ( if checked
+          then applyCheckedApp function argument
+          else useRecRep bindings (useApp body argument),
+        blocked
+      )
+    UseApp operator left ->
+      ( if checked
+          then case useTerm operator of
+            CPrim PAddInt -> case combineIntSummands (useTerm left) (useTerm argument) of
+              Just reduced -> indexUses reduced
+              Nothing -> tree
+            CPrim PSeq -> if isStaticWhnfExpr (useTerm left) then argument else tree
+            _ -> tree
+          else tree,
+        blocked
+      )
+    _ ->
+      ( if checked
+          then case foldStaticStringExpr (useTerm tree) of
+            Just folded -> indexUses folded
+            Nothing -> tree
+          else tree,
+        blocked
+      )
+
 rewriteApplicationFor :: Bool -> UseTree -> UseTree -> UseTree -> UseTree
 rewriteApplicationFor checked tree function argument =
-  case useChildren function of
-    UseAbs name rep body -> useLetRep name rep argument body
-    UseLet name rep value body ->
-      if checked
-        then applyCheckedApp function argument
-        else useLetRep name rep value (useApp body argument)
-    UseRec bindings body ->
-      if checked
-        then applyCheckedApp function argument
-        else useRecRep bindings (useApp body argument)
-    UseApp operator left ->
-      if checked
-        then case useTerm operator of
-          CPrim PAddInt -> case combineIntSummands (useTerm left) (useTerm argument) of
-            Just reduced -> indexUses reduced
-            Nothing -> tree
-          CPrim PSeq -> if isStaticWhnfExpr (useTerm left) then argument else tree
-          _ -> tree
-        else tree
-    _ ->
-      if checked
-        then case foldStaticStringExpr (useTerm tree) of
-          Just folded -> indexUses folded
-          Nothing -> tree
-        else tree
+  L.fst (rewriteApplicationWithBlocked IS.empty checked tree function argument)
 
 -- Case selection consumes no fresh identities. The checked traversal
 -- protects potential binders as soon as the subject spends budget.
 rewriteCaseFor :: Bool -> UseTree -> UseTree -> Maybe XName -> [(XPattern, UseTree)] -> UseTree
 rewriteCaseFor checked tree subject mb branches =
-  case IR.isSeqCore (useTerm tree) of
-    Just _ ->
-      if checked && isStaticWhnfExpr (useTerm subject)
-        then case branches of [(_, body)] -> body; _ -> tree
-        else tree
-    Nothing ->
-      case selectKnownConstructorWithMb subject mb branches of
-        Just selected -> selected
-        Nothing -> tree
+  L.fst (rewriteCaseWithBlocked IS.empty checked tree subject mb branches)
 
 -- An unresolved case may turn into lets on a later pass. Mark all names
 -- it could bind, before any alternative can spend a separate charge.
@@ -3335,22 +4312,39 @@ markCaseBinders st mb alternatives =
 
 -- Binding both the whole subject and any of its fields (or a default
 -- binder) would copy the expanded value immediately, before let guards.
-rewriteCaseWithBlocked :: IntSet -> Bool -> UseTree -> UseTree -> Maybe XName -> [(XPattern, UseTree)] -> UseTree
+rewriteCaseWithBlocked :: IntSet -> Bool -> UseTree -> UseTree -> Maybe XName -> [(XPattern, UseTree)] -> (UseTree, IntSet)
 rewriteCaseWithBlocked blocked checked tree subject mb branches =
-  let select = rewriteCaseFor checked tree subject mb branches
-   in case mb of
-        Nothing -> select
-        Just name ->
-          if IS.member (nameId name) blocked && L.any (\(pat, _) -> L.not (L.null (X.patternNames pat))) branches
-            then tree
-            else select
+  case IR.isSeqCore (useTerm tree) of
+    Just _ ->
+      ( if checked && isStaticWhnfExpr (useTerm subject)
+          then case branches of [(_, body)] -> body; _ -> tree
+          else tree,
+        blocked
+      )
+    Nothing ->
+      if L.not checked
+        then
+          ( case selectKnownConstructorWithMb subject mb branches of
+              Just selected -> selected
+              Nothing -> tree,
+            blocked
+          )
+        else
+          let guardBlocked = case mb of
+                Nothing -> False
+                Just name -> IS.member (nameId name) blocked && L.any (\(pat, _) -> L.not (L.null (X.patternNames pat))) branches
+           in if guardBlocked
+                then (tree, blocked)
+                else case selectKnownConstructorWithMbBlocked blocked subject mb branches of
+                  Just res -> res
+                  Nothing -> (tree, blocked)
 
 rewriteUsedFor :: Bool -> UseTree -> Fresh UseTree
 rewriteUsedFor checked tree =
   case useChildren tree of
     UseApp function argument -> freshPure (rewriteApplicationFor checked tree function argument)
     UseLet name rep value body -> do
-      shared <- specializeSharedValueRep name rep value body
+      shared <- specializeSharedValueRepFor checked name rep value body
       case shared of
         Just result -> freshPure result
         Nothing -> rewriteOrdinaryLet checked tree name rep value body
@@ -3378,23 +4372,29 @@ rewriteUsedFor checked tree =
                 else
                   let names = L.foldlStrict (\acc (name, _, _) -> IS.insert (nameId name) acc) IS.empty expandable
                       keep = L.filter (\(name, _, _) -> IS.notMember (nameId name) names) bindings
-                   in substituteUsedBindings (if L.null keep then body else useRecRep keep body) expandable
+                   in substituteUsedBindingsFor checked (if L.null keep then body else useRecRep keep body) expandable
     UseCase subject mb _ branches ->
       freshPure (rewriteCaseFor checked tree subject mb branches)
     _ -> freshPure tree
 
 specializeCommonParametersWithBlocked :: IntSet -> UseTree -> [XName] -> Fresh (UseTree, IntSet)
-specializeCommonParametersWithBlocked blocked value arguments = case arguments of
+specializeCommonParametersWithBlocked = specializeCommonParametersWithBlockedFor True
+
+specializeCommonParametersWithBlockedFor :: Bool -> IntSet -> UseTree -> [XName] -> Fresh (UseTree, IntSet)
+specializeCommonParametersWithBlockedFor checked blocked value arguments = case arguments of
   [] -> freshPure (value, blocked)
   argument : rest -> case useChildren value of
     UseAbs parameter _ body -> do
       let blk1 = if IS.member (nameId parameter) blocked then IS.insert (nameId argument) blocked else blocked
-      (replaced, blk2) <- substituteUsedWithBlocked blk1 parameter (CVar argument) body
-      specializeCommonParametersWithBlocked blk2 replaced rest
+      (replaced, blk2) <- substituteUsedWithBlockedFor checked blk1 parameter (CVar argument) body
+      specializeCommonParametersWithBlockedFor checked blk2 replaced rest
     _ -> freshPure (value, blocked)
 
 specializeSatParametersWithBlocked :: IntSet -> UseTree -> [CoreExpr] -> Fresh (Maybe (UseTree, IntSet))
-specializeSatParametersWithBlocked blocked value arguments = case arguments of
+specializeSatParametersWithBlocked = specializeSatParametersWithBlockedFor True
+
+specializeSatParametersWithBlockedFor :: Bool -> IntSet -> UseTree -> [CoreExpr] -> Fresh (Maybe (UseTree, IntSet))
+specializeSatParametersWithBlockedFor checked blocked value arguments = case arguments of
   [] -> freshPure (Just (value, blocked))
   argument : rest -> case useChildren value of
     UseAbs parameter _ body ->
@@ -3405,15 +4405,18 @@ specializeSatParametersWithBlocked blocked value arguments = case arguments of
                 if IS.member (nameId parameter) blocked
                   then case argument of CVar target -> IS.insert (nameId target) blocked; _ -> blocked
                   else blocked
-          (replaced, blk2) <- substituteUsedWithBlocked blk1 parameter argument body
-          specializeSatParametersWithBlocked blk2 replaced rest
+          (replaced, blk2) <- substituteUsedWithBlockedFor checked blk1 parameter argument body
+          specializeSatParametersWithBlockedFor checked blk2 replaced rest
     _ -> freshPure (Just (value, blocked))
 
 specializeSharedValueRepWithBlocked :: IntSet -> XName -> RuntimeRep -> UseTree -> UseTree -> Fresh (Maybe (UseTree, IntSet))
-specializeSharedValueRepWithBlocked blocked name rep value body =
+specializeSharedValueRepWithBlocked = specializeSharedValueRepWithBlockedFor True
+
+specializeSharedValueRepWithBlockedFor :: Bool -> IntSet -> XName -> RuntimeRep -> UseTree -> UseTree -> Fresh (Maybe (UseTree, IntSet))
+specializeSharedValueRepWithBlockedFor checked blocked name rep value body =
   if IS.null blocked
     then do
-      shared <- specializeSharedValueRep name rep value body
+      shared <- specializeSharedValueRepFor checked name rep value body
       freshPure (case shared of Nothing -> Nothing; Just res -> Just (res, blocked))
     else
       if blockedBinding blocked name value
@@ -3427,7 +4430,7 @@ specializeSharedValueRepWithBlocked blocked name rep value body =
                 if isSatRecursiveBody inner
                   then case commonSatCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of
                     CommonSatCalls arguments -> do
-                      specOpt <- specializeSatParametersWithBlocked blocked value arguments
+                      specOpt <- specializeSatParametersWithBlockedFor checked blocked value arguments
                       case specOpt of
                         Nothing -> freshPure Nothing
                         Just (specialized, blk1) -> do
@@ -3437,7 +4440,7 @@ specializeSharedValueRepWithBlocked blocked name rep value body =
                   else case commonCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of
                     CommonCalls arguments -> do
                       result <- contractCommonCalls name body
-                      (specialized, blk1) <- specializeCommonParametersWithBlocked blocked value arguments
+                      (specialized, blk1) <- specializeCommonParametersWithBlockedFor checked blocked value arguments
                       freshPure (Just (useLetRep name rep specialized result, blk1))
                     _ -> freshPure Nothing
 
@@ -3457,16 +4460,16 @@ rewriteOrdinaryLetWithBlocked blocked checked tree name rep value body =
                       then case term of CVar target -> IS.insert (nameId target) blocked; _ -> blocked
                       else blocked
                in if smallValue term
-                    then substituteUsedWithBlocked blk0 name term body
+                    then substituteUsedWithBlockedFor checked blk0 name term body
                     else
                       if uses
                         == 1
                         && (singleUseIOPath name False body || singleUseBranchPath name False body)
-                        then substituteUsedWithBlocked blk0 name term body
+                        then substituteUsedWithBlockedFor checked blk0 name term body
                         else case useChildren value of
                           UseAbs _ _ _ ->
                             if uses == 1
-                              then substituteUsedWithBlocked blk0 name term body
+                              then substituteUsedWithBlockedFor checked blk0 name term body
                               else freshPure (tree, blk0)
                           UseLet inner innerRep a b ->
                             if checked
@@ -3491,12 +4494,12 @@ rewriteUsedForWithBlocked blocked checked tree =
       res <- rewriteUsedFor checked tree
       freshPure (res, blocked)
     else case useChildren tree of
-      UseApp function argument -> freshPure (rewriteApplicationFor checked tree function argument, blocked)
+      UseApp function argument -> freshPure (rewriteApplicationWithBlocked blocked checked tree function argument)
       UseLet name rep value body ->
         if blockedBinding blocked name value && L.not (atom (useTerm value))
           then freshPure (tree, blocked)
           else do
-            shared <- specializeSharedValueRepWithBlocked blocked name rep value body
+            shared <- specializeSharedValueRepWithBlockedFor checked blocked name rep value body
             case shared of
               Just result -> freshPure result
               Nothing -> rewriteOrdinaryLetWithBlocked blocked checked tree name rep value body
@@ -3525,9 +4528,9 @@ rewriteUsedForWithBlocked blocked checked tree =
                   else
                     let names = L.foldlStrict (\acc (name, _, _) -> IS.insert (nameId name) acc) IS.empty expandable
                         keep = L.filter (\(name, _, _) -> IS.notMember (nameId name) names) bindings
-                     in substituteUsedBindingsWithBlocked blocked (if L.null keep then body else useRecRep keep body) expandable
+                     in substituteUsedBindingsWithBlockedFor checked blocked (if L.null keep then body else useRecRep keep body) expandable
       UseCase subject mb _ branches ->
-        freshPure (rewriteCaseWithBlocked blocked checked tree subject mb branches, blocked)
+        freshPure (rewriteCaseWithBlocked blocked checked tree subject mb branches)
       _ -> freshPure (tree, blocked)
 
 passUsed :: UseTree -> Fresh UseTree
@@ -3834,8 +4837,12 @@ beginPending body = PendingBody body M.empty (limitedUses body) (negativeCalls b
 -- Expand each delayed occurrence once, including outer replacements inside
 -- earlier copied RHSs. Scope uniqueness makes masking unnecessary: a copied
 -- RHS cannot mention an eliminated inner let's binder. The dependency graph
--- therefore points strictly outward and is acyclic. No rewrite or Fresh
--- action runs during this walk; freshly exposed redexes wait for the next pass.
+-- therefore points strictly outward and is acyclic. No Fresh action runs
+-- during this walk. Raw materialization (`checked = False`) performs pure
+-- substitution only and leaves newly exposed redexes for the next pass;
+-- checked materialization (`checked = True`) skips disjoint subtrees and
+-- contracts dead/atomic beta and known-constructor redexes exposed inside
+-- rewritten subtrees.
 materializeBody :: Map XName [UseTree] -> UseTree -> (UseTree, Map XName [UseTree])
 materializeBody = materializeBodyWith False
 
@@ -3873,7 +4880,9 @@ materializeBodyWith checked replacements tree =
       UseApp function argument ->
         let first = materializeBodyWith checked replacements function
             next = materializeBodyWith checked (L.snd first) argument
-         in (useApp (L.fst first) (L.fst next), L.snd next)
+         in if checked
+              then (L.fst (contractSubstApp IS.empty (L.fst first) (L.fst next)), L.snd next)
+              else (useApp (L.fst first) (L.fst next), L.snd next)
       UseLet name rep value body ->
         let first = materializeBodyWith checked replacements value
             next = materializeBodyWith checked (L.snd first) body
@@ -3885,7 +4894,9 @@ materializeBodyWith checked replacements tree =
       UseCase subject mb rep alternatives ->
         let first = materializeBodyWith checked replacements subject
             next = materializePairsWith checked (L.snd first) alternatives
-         in (useCaseFull (L.fst first) mb rep (L.fst next), L.snd next)
+         in if checked
+              then (L.fst (contractSubstCase IS.empty (L.fst first) mb rep (L.fst next)), L.snd next)
+              else (useCaseFull (L.fst first) mb rep (L.fst next), L.snd next)
       UseJoin kind j params rhs body ->
         let first = materializeBodyWith checked replacements rhs
             next = materializeBodyWith checked (L.snd first) body
@@ -3966,7 +4977,7 @@ materializeBodyInt replacements tree =
             case materializeBodyInt replacements function of
               (fn, rem1) ->
                 case materializeBodyInt rem1 argument of
-                  (arg, rem2) -> (useApp fn arg, rem2)
+                  (arg, rem2) -> (L.fst (contractSubstApp IS.empty fn arg), rem2)
           UseLet name rep value body ->
             case materializeBodyInt replacements value of
               (val, rem1) ->
@@ -3981,7 +4992,7 @@ materializeBodyInt replacements tree =
             case materializeBodyInt replacements subject of
               (subj, rem1) ->
                 case materializePairsInt rem1 alternatives of
-                  (alts, rem2) -> (useCaseFull subj mb rep alts, rem2)
+                  (alts, rem2) -> (L.fst (contractSubstCase IS.empty subj mb rep alts), rem2)
           UseJoin kind j params rhs body ->
             case materializeBodyInt replacements rhs of
               (rhs', rem1) ->
@@ -4120,7 +5131,7 @@ delayLetWith checked name rep value pending uses witnessed queue begin =
           freshPure (queue (L.map indexUses copies) uses)
         else do
           let body = materializePendingWith checked pending
-          result <- rewriteUsed (useLetRep name rep value body)
+          result <- rewriteUsedFor checked (useLetRep name rep value body)
           freshPure (begin result)
 
 -- The checked pass owns every binder after its initial fresh copy. An
@@ -4144,18 +5155,32 @@ sequenceSingleAction name value body = case useTerm value of
 
 -- The caller has established exactly one use in the fully indexed body.
 -- An immediate case demands its scrutinee there. Reduce the sole use
--- only when the constructor and selected branch are already known.
-moveSingleUse :: XName -> UseTree -> UseTree -> Maybe UseTree
-moveSingleUse name value body = case useChildren body of
+-- only when the constructor and selected branch are already known, while
+-- preserving mixed-binding protection and propagating blocked IDs.
+moveSingleUseWithBlocked :: IntSet -> XName -> UseTree -> UseTree -> Maybe (UseTree, IntSet)
+moveSingleUseWithBlocked blocked name value body = case useChildren body of
   UseCase subject mb _ branches ->
     case IR.isSeqCore (useTerm body) of
       Just _ -> Nothing
       Nothing ->
         case useTerm subject of
           CVar wanted ->
-            if eqName name wanted then selectKnownConstructorWithMb value mb branches else Nothing
+            if eqName name wanted
+              then
+                let guardBlocked = case mb of
+                      Nothing -> False
+                      Just mbName -> IS.member (nameId mbName) blocked && L.any (\(pat, _) -> L.not (L.null (X.patternNames pat))) branches
+                 in if guardBlocked
+                      then Nothing
+                      else selectKnownConstructorWithMbBlocked blocked value mb branches
+              else Nothing
           _ -> Nothing
-  _ -> sequenceSingleAction name value body
+  _ -> case sequenceSingleAction name value body of
+    Just moved -> Just (moved, blocked)
+    Nothing -> Nothing
+
+moveSingleUse :: XName -> UseTree -> UseTree -> Maybe UseTree
+moveSingleUse name value body = fmap L.fst (moveSingleUseWithBlocked IS.empty name value body)
 
 -- Index queued and retained trees by their free binder identities so
 -- checked spine queries visit only trees that actually mention a binder.
@@ -4388,238 +5413,280 @@ statsWitness (CheckedStats base removed added) target =
 statsRemoved :: CheckedStats -> IntSet
 statsRemoved (CheckedStats _ removed _) = removed
 
-materializeSpineTree :: IntMap SpineReplacement -> UseTree -> (UseTree, IntMap SpineReplacement)
-materializeSpineTree replacements tree =
+materializeSpineTree :: IntSet -> IntMap SpineReplacement -> UseTree -> (UseTree, IntMap SpineReplacement, IntSet)
+materializeSpineTree blocked replacements tree =
   seq
-    replacements
-    ( if intMapDisjoint replacements (countIndex tree)
-        then (tree, replacements)
-        else case useChildren tree of
-          UseLeaf ->
-            case useTerm tree of
-              CVar name ->
-                let key = nameId name
-                 in case IM.lookup key replacements of
-                      Just (RepeatReplacement value) -> materializeSpineTree replacements value
-                      Just (QueuedReplacements (value : rest)) ->
-                        let nextRep =
-                              if L.null rest
-                                then IM.delete key replacements
-                                else IM.insert key (QueuedReplacements rest) replacements
-                         in seq nextRep (materializeSpineTree nextRep value)
-                      _ -> (tree, replacements)
-              _ -> (tree, replacements)
-          UseAbs name rep body ->
-            case materializeSpineTree replacements body of
-              (nextBody, nextRep) -> (useAbsRep name rep nextBody, nextRep)
-          UseApp function argument ->
-            case materializeSpineTree replacements function of
-              (fn, rem1) ->
-                case materializeSpineTree rem1 argument of
-                  (arg, rem2) -> (useApp fn arg, rem2)
-          UseLet name rep value body ->
-            case materializeSpineTree replacements value of
-              (val, rem1) ->
-                case materializeSpineTree rem1 body of
-                  (rest, rem2) -> (useLetRep name rep val rest, rem2)
-          UseRec bindings body ->
-            case materializeSpineTriples replacements bindings of
-              (nextBindings, rem1) ->
-                case materializeSpineTree rem1 body of
-                  (rest, rem2) -> (useRecRep nextBindings rest, rem2)
-          UseCase subject mb rep alternatives ->
-            case materializeSpineTree replacements subject of
-              (subj, rem1) ->
-                case materializeSpinePairs rem1 alternatives of
-                  (alts, rem2) -> (useCaseFull subj mb rep alts, rem2)
-          UseJoin kind j params rhs body ->
-            case materializeSpineTree replacements rhs of
-              (rhs', rem1) ->
-                case materializeSpineTree rem1 body of
-                  (body', rem2) -> (useJoin kind j params rhs' body', rem2)
-          UseJoinRec kind defs body ->
-            case materializeSpineTriples replacements defs of
-              (defs', rem1) ->
-                case materializeSpineTree rem1 body of
-                  (body', rem2) -> (useJoinRec kind defs' body', rem2)
-          UseJump j args ->
-            case materializeSpineList replacements args of
-              (args', rem1) -> (useJump j args', rem1)
+    blocked
+    ( seq
+        replacements
+        ( if intMapDisjoint replacements (countIndex tree)
+            then (tree, replacements, blocked)
+            else case useChildren tree of
+              UseLeaf ->
+                case useTerm tree of
+                  CVar name ->
+                    let key = nameId name
+                     in case IM.lookup key replacements of
+                          Just (RepeatReplacement value) -> materializeSpineTree blocked replacements value
+                          Just (QueuedReplacements (value : rest)) ->
+                            let nextRep =
+                                  if L.null rest
+                                    then IM.delete key replacements
+                                    else IM.insert key (QueuedReplacements rest) replacements
+                             in seq nextRep (materializeSpineTree blocked nextRep value)
+                          _ -> (tree, replacements, blocked)
+                  _ -> (tree, replacements, blocked)
+              UseAbs name rep body ->
+                case materializeSpineTree blocked replacements body of
+                  (nextBody, nextRep, blk1) -> (useAbsRep name rep nextBody, nextRep, blk1)
+              UseApp function argument ->
+                case materializeSpineTree blocked replacements function of
+                  (fn, rem1, blk1) ->
+                    case materializeSpineTree blk1 rem1 argument of
+                      (arg, rem2, blk2) ->
+                        case contractSubstApp blk2 fn arg of
+                          (term, blk3) -> (term, rem2, blk3)
+              UseLet name rep value body ->
+                case materializeSpineTree blocked replacements value of
+                  (val, rem1, blk1) ->
+                    case materializeSpineTree blk1 rem1 body of
+                      (rest, rem2, blk2) -> (useLetRep name rep val rest, rem2, blk2)
+              UseRec bindings body ->
+                case materializeSpineTriples blocked replacements bindings of
+                  (nextBindings, rem1, blk1) ->
+                    case materializeSpineTree blk1 rem1 body of
+                      (rest, rem2, blk2) -> (useRecRep nextBindings rest, rem2, blk2)
+              UseCase subject mb rep alternatives ->
+                case materializeSpineTree blocked replacements subject of
+                  (subj, rem1, blk1) ->
+                    case materializeSpinePairs blk1 rem1 alternatives of
+                      (alts, rem2, blk2) ->
+                        case contractSubstCase blk2 subj mb rep alts of
+                          (term, blk3) -> (term, rem2, blk3)
+              UseJoin kind j params rhs body ->
+                case materializeSpineTree blocked replacements rhs of
+                  (rhs', rem1, blk1) ->
+                    case materializeSpineTree blk1 rem1 body of
+                      (body', rem2, blk2) -> (useJoin kind j params rhs' body', rem2, blk2)
+              UseJoinRec kind defs body ->
+                case materializeSpineTriples blocked replacements defs of
+                  (defs', rem1, blk1) ->
+                    case materializeSpineTree blk1 rem1 body of
+                      (body', rem2, blk2) -> (useJoinRec kind defs' body', rem2, blk2)
+              UseJump j args ->
+                case materializeSpineList blocked replacements args of
+                  (args', rem1, blk1) -> (useJump j args', rem1, blk1)
+        )
     )
 
 materializeSpinePairs ::
   forall a.
+  IntSet ->
   IntMap SpineReplacement ->
   [(a, UseTree)] ->
-  ([(a, UseTree)], IntMap SpineReplacement)
-materializeSpinePairs replacements entries =
-  let go rem remaining acc =
+  ([(a, UseTree)], IntMap SpineReplacement, IntSet)
+materializeSpinePairs blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              (key, value) : rest ->
-                case materializeSpineTree rem value of
-                  (val, rem1) -> go rem1 rest ((key, val) : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  (key, value) : rest ->
+                    case materializeSpineTree blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest ((key, val) : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
 materializeSpineTriples ::
   forall a b.
+  IntSet ->
   IntMap SpineReplacement ->
   [(a, b, UseTree)] ->
-  ([(a, b, UseTree)], IntMap SpineReplacement)
-materializeSpineTriples replacements entries =
-  let go rem remaining acc =
+  ([(a, b, UseTree)], IntMap SpineReplacement, IntSet)
+materializeSpineTriples blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              (k1, k2, value) : rest ->
-                case materializeSpineTree rem value of
-                  (val, rem1) -> go rem1 rest ((k1, k2, val) : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  (k1, k2, value) : rest ->
+                    case materializeSpineTree blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest ((k1, k2, val) : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
 materializeSpineList ::
+  IntSet ->
   IntMap SpineReplacement ->
   [UseTree] ->
-  ([UseTree], IntMap SpineReplacement)
-materializeSpineList replacements entries =
-  let go rem remaining acc =
+  ([UseTree], IntMap SpineReplacement, IntSet)
+materializeSpineList blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              value : rest ->
-                case materializeSpineTree rem value of
-                  (val, rem1) -> go rem1 rest (val : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  value : rest ->
+                    case materializeSpineTree blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest (val : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
-materializeTreeToTerm :: IntMap SpineReplacement -> UseTree -> (CoreExpr, IntMap SpineReplacement)
-materializeTreeToTerm replacements tree =
+materializeTreeToTerm :: IntSet -> IntMap SpineReplacement -> UseTree -> (CoreExpr, IntMap SpineReplacement, IntSet)
+materializeTreeToTerm blocked replacements tree =
   seq
-    replacements
-    ( if intMapDisjoint replacements (countIndex tree)
-        then (useTerm tree, replacements)
-        else case useChildren tree of
-          UseLeaf ->
-            case useTerm tree of
-              CVar name ->
-                let key = nameId name
-                 in case IM.lookup key replacements of
-                      Just (RepeatReplacement value) -> materializeTreeToTerm replacements value
-                      Just (QueuedReplacements (value : rest)) ->
-                        let nextRep =
-                              if L.null rest
-                                then IM.delete key replacements
-                                else IM.insert key (QueuedReplacements rest) replacements
-                         in seq nextRep (materializeTreeToTerm nextRep value)
-                      _ -> (useTerm tree, replacements)
-              _ -> (useTerm tree, replacements)
-          UseAbs name rep body ->
-            case materializeTreeToTerm replacements body of
-              (nextBody, nextRep) -> (CLam name rep nextBody, nextRep)
-          UseApp function argument ->
-            case materializeTreeToTerm replacements function of
-              (fn, rem1) ->
-                case materializeTreeToTerm rem1 argument of
-                  (arg, rem2) -> (CApp fn arg, rem2)
-          UseLet name rep value body ->
-            case materializeTreeToTerm replacements value of
-              (val, rem1) ->
-                case materializeTreeToTerm rem1 body of
-                  (rest, rem2) -> (CLet name rep val rest, rem2)
-          UseRec bindings body ->
-            case materializeTriplesToTerm replacements bindings of
-              (nextBindings, rem1) ->
-                case materializeTreeToTerm rem1 body of
-                  (rest, rem2) -> (CLetRec nextBindings rest, rem2)
-          UseCase subject mb rep alternatives ->
-            case materializeTreeToTerm replacements subject of
-              (subj, rem1) ->
-                case materializeAltsToTerm rem1 alternatives of
-                  (alts, rem2) -> (CCase subj mb rep alts, rem2)
-          UseJoin kind j params rhs body ->
-            case materializeTreeToTerm replacements rhs of
-              (rhs', rem1) ->
-                case materializeTreeToTerm rem1 body of
-                  (body', rem2) -> (CJoin kind j params rhs' body', rem2)
-          UseJoinRec kind defs body ->
-            case materializeTriplesToTerm replacements defs of
-              (defs', rem1) ->
-                case materializeTreeToTerm rem1 body of
-                  (body', rem2) -> (CJoinRec kind defs' body', rem2)
-          UseJump j args ->
-            case materializeListToTerm replacements args of
-              (args', rem1) -> (CJump j args', rem1)
+    blocked
+    ( seq
+        replacements
+        ( if intMapDisjoint replacements (countIndex tree)
+            then (useTerm tree, replacements, blocked)
+            else case useChildren tree of
+              UseLeaf ->
+                case useTerm tree of
+                  CVar name ->
+                    let key = nameId name
+                     in case IM.lookup key replacements of
+                          Just (RepeatReplacement value) -> materializeTreeToTerm blocked replacements value
+                          Just (QueuedReplacements (value : rest)) ->
+                            let nextRep =
+                                  if L.null rest
+                                    then IM.delete key replacements
+                                    else IM.insert key (QueuedReplacements rest) replacements
+                             in seq nextRep (materializeTreeToTerm blocked nextRep value)
+                          _ -> (useTerm tree, replacements, blocked)
+                  _ -> (useTerm tree, replacements, blocked)
+              UseAbs name rep body ->
+                case materializeTreeToTerm blocked replacements body of
+                  (nextBody, nextRep, blk1) -> (CLam name rep nextBody, nextRep, blk1)
+              UseApp function argument ->
+                case materializeTreeToTerm blocked replacements function of
+                  (fn, rem1, blk1) ->
+                    case materializeTreeToTerm blk1 rem1 argument of
+                      (arg, rem2, blk2) ->
+                        case contractSubstCoreApp blk2 fn arg of
+                          (term, blk3) -> (term, rem2, blk3)
+              UseLet name rep value body ->
+                case materializeTreeToTerm blocked replacements value of
+                  (val, rem1, blk1) ->
+                    case materializeTreeToTerm blk1 rem1 body of
+                      (rest, rem2, blk2) -> (CLet name rep val rest, rem2, blk2)
+              UseRec bindings body ->
+                case materializeTriplesToTerm blocked replacements bindings of
+                  (nextBindings, rem1, blk1) ->
+                    case materializeTreeToTerm blk1 rem1 body of
+                      (rest, rem2, blk2) -> (CLetRec nextBindings rest, rem2, blk2)
+              UseCase subject mb rep alternatives ->
+                case materializeTreeToTerm blocked replacements subject of
+                  (subj, rem1, blk1) ->
+                    case materializeAltsToTerm blk1 rem1 alternatives of
+                      (alts, rem2, blk2) ->
+                        case contractSubstCoreCase blk2 subj mb rep alts of
+                          (term, blk3) -> (term, rem2, blk3)
+              UseJoin kind j params rhs body ->
+                case materializeTreeToTerm blocked replacements rhs of
+                  (rhs', rem1, blk1) ->
+                    case materializeTreeToTerm blk1 rem1 body of
+                      (body', rem2, blk2) -> (CJoin kind j params rhs' body', rem2, blk2)
+              UseJoinRec kind defs body ->
+                case materializeTriplesToTerm blocked replacements defs of
+                  (defs', rem1, blk1) ->
+                    case materializeTreeToTerm blk1 rem1 body of
+                      (body', rem2, blk2) -> (CJoinRec kind defs' body', rem2, blk2)
+              UseJump j args ->
+                case materializeListToTerm blocked replacements args of
+                  (args', rem1, blk1) -> (CJump j args', rem1, blk1)
+        )
     )
 
 materializeTriplesToTerm ::
   forall a b.
+  IntSet ->
   IntMap SpineReplacement ->
   [(a, b, UseTree)] ->
-  ([(a, b, CoreExpr)], IntMap SpineReplacement)
-materializeTriplesToTerm replacements entries =
-  let go rem remaining acc =
+  ([(a, b, CoreExpr)], IntMap SpineReplacement, IntSet)
+materializeTriplesToTerm blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              (k1, k2, value) : rest ->
-                case materializeTreeToTerm rem value of
-                  (val, rem1) -> go rem1 rest ((k1, k2, val) : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  (k1, k2, value) : rest ->
+                    case materializeTreeToTerm blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest ((k1, k2, val) : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
 materializeListToTerm ::
+  IntSet ->
   IntMap SpineReplacement ->
   [UseTree] ->
-  ([CoreExpr], IntMap SpineReplacement)
-materializeListToTerm replacements entries =
-  let go rem remaining acc =
+  ([CoreExpr], IntMap SpineReplacement, IntSet)
+materializeListToTerm blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              value : rest ->
-                case materializeTreeToTerm rem value of
-                  (val, rem1) -> go rem1 rest (val : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  value : rest ->
+                    case materializeTreeToTerm blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest (val : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
 materializePairsToTerm ::
+  IntSet ->
   IntMap SpineReplacement ->
   [(XName, UseTree)] ->
-  ([(XName, CoreExpr)], IntMap SpineReplacement)
-materializePairsToTerm replacements entries =
-  let go rem remaining acc =
+  ([(XName, CoreExpr)], IntMap SpineReplacement, IntSet)
+materializePairsToTerm blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              (key, value) : rest ->
-                case materializeTreeToTerm rem value of
-                  (val, rem1) -> go rem1 rest ((key, val) : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  (key, value) : rest ->
+                    case materializeTreeToTerm blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest ((key, val) : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
 materializeAltsToTerm ::
+  IntSet ->
   IntMap SpineReplacement ->
   [(XPattern, UseTree)] ->
-  ([CoreAlt], IntMap SpineReplacement)
-materializeAltsToTerm replacements entries =
-  let go rem remaining acc =
+  ([CoreAlt], IntMap SpineReplacement, IntSet)
+materializeAltsToTerm blocked replacements entries =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] -> (L.reverse acc, rem)
-              (pattern, value) : rest ->
-                case materializeTreeToTerm rem value of
-                  (val, rem1) -> go rem1 rest (CoreAlt pattern val : acc)
+          blk
+          ( seq
+              rem
+              ( case remaining of
+                  [] -> (L.reverse acc, rem, blk)
+                  (pattern, value) : rest ->
+                    case materializeTreeToTerm blk rem value of
+                      (val, rem1, blk1) -> go blk1 rem1 rest (CoreAlt pattern val : acc)
+              )
           )
-   in go replacements entries []
+   in go blocked replacements entries []
 
 data CheckedSpine = CheckedSpine UseTree [SpineFrame] (IntMap SpineReplacement) CheckedStats Bool !TailState
 
@@ -4647,29 +5714,43 @@ rebuildSpineFrames body revFrames =
     body
     revFrames
 
-materializeFrames :: IntMap SpineReplacement -> [SpineFrame] -> UseTree -> (UseTree, IntMap SpineReplacement)
-materializeFrames replacements frames base =
-  let go rem remaining acc =
+materializeFrames :: IntSet -> IntMap SpineReplacement -> [SpineFrame] -> UseTree -> (UseTree, IntMap SpineReplacement, IntSet)
+materializeFrames blocked replacements frames base =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] ->
-                case materializeSpineTree rem base of
-                  (body, remFinal) -> (rebuildSpineFrames body acc, remFinal)
-              FrameLet name rep value : rest ->
-                case materializeSpineTree rem value of
-                  (val, rem1) -> go rem1 rest (FrameLet name rep val : acc)
-              FrameRec bindings : rest ->
-                case materializeSpineTriples rem bindings of
-                  (nextBindings, rem1) -> go rem1 rest (FrameRec nextBindings : acc)
+          blk
+          ( seq
+              rem
+              ( if IM.null rem
+                  then (rebuildSpineFrames (rebuildSpineFrames base (L.reverse remaining)) acc, rem, blk)
+                  else case remaining of
+                    [] ->
+                      case materializeSpineTree blk rem base of
+                        (body, remFinal, blkFinal) -> (rebuildSpineFrames body acc, remFinal, blkFinal)
+                    FrameLet name rep value : rest ->
+                      case materializeSpineTree blk rem value of
+                        (val, rem1, blk1) -> go blk1 rem1 rest (FrameLet name rep val : acc)
+                    FrameRec bindings : rest ->
+                      case materializeSpineTriples blk rem bindings of
+                        (nextBindings, rem1, blk1) -> go blk1 rem1 rest (FrameRec nextBindings : acc)
+              )
           )
-   in go replacements frames []
+   in go blocked replacements frames []
+
+materializeSpineWithState :: CheckedSpine -> (UseTree, TailState)
+materializeSpineWithState (CheckedSpine base frames replacements _ _ tailState) =
+  if IM.null replacements
+    then (rebuildSpineFrames base (L.reverse frames), tailState)
+    else case materializeFrames (tailBlocked tailState) replacements frames base of
+      (tree, _, blkFinal) ->
+        let nextSt =
+              if IS.size blkFinal == IS.size (tailBlocked tailState)
+                then tailState
+                else withTailBlocked blkFinal tailState
+         in (tree, nextSt)
 
 materializeSpine :: CheckedSpine -> UseTree
-materializeSpine (CheckedSpine base frames replacements _ _ _) =
-  if IM.null replacements
-    then rebuildSpineFrames base (L.reverse frames)
-    else L.fst (materializeFrames replacements frames base)
+materializeSpine spine = L.fst (materializeSpineWithState spine)
 
 rebuildTermFrames :: CoreExpr -> [BuiltTermFrame] -> CoreExpr
 rebuildTermFrames body revFrames =
@@ -4682,37 +5763,63 @@ rebuildTermFrames body revFrames =
     body
     revFrames
 
-materializeFramesTerm :: IntMap SpineReplacement -> [SpineFrame] -> UseTree -> (CoreExpr, IntMap SpineReplacement)
-materializeFramesTerm replacements frames base =
-  let go rem remaining acc =
+materializeFramesTerm :: IntSet -> IntMap SpineReplacement -> [SpineFrame] -> UseTree -> (CoreExpr, IntMap SpineReplacement, IntSet)
+materializeFramesTerm blocked replacements frames base =
+  let go blk rem remaining acc =
         seq
-          rem
-          ( case remaining of
-              [] ->
-                case materializeTreeToTerm rem base of
-                  (body, remFinal) -> (rebuildTermFrames body acc, remFinal)
-              FrameLet name rep value : rest ->
-                case materializeTreeToTerm rem value of
-                  (val, rem1) -> go rem1 rest (BuiltTermLet name rep val : acc)
-              FrameRec bindings : rest ->
-                case materializeTriplesToTerm rem bindings of
-                  (nextBindings, rem1) -> go rem1 rest (BuiltTermRec nextBindings : acc)
+          blk
+          ( seq
+              rem
+              ( if IM.null rem
+                  then
+                    let untouched =
+                          L.foldlStrict
+                            ( \cur frame ->
+                                case frame of
+                                  FrameLet name rep value -> CLet name rep (useTerm value) cur
+                                  FrameRec bindings -> CLetRec (L.map (\(n, r, v) -> (n, r, useTerm v)) bindings) cur
+                            )
+                            (useTerm base)
+                            (L.reverse remaining)
+                     in (rebuildTermFrames untouched acc, rem, blk)
+                  else case remaining of
+                    [] ->
+                      case materializeTreeToTerm blk rem base of
+                        (body, remFinal, blkFinal) -> (rebuildTermFrames body acc, remFinal, blkFinal)
+                    FrameLet name rep value : rest ->
+                      case materializeTreeToTerm blk rem value of
+                        (val, rem1, blk1) -> go blk1 rem1 rest (BuiltTermLet name rep val : acc)
+                    FrameRec bindings : rest ->
+                      case materializeTriplesToTerm blk rem bindings of
+                        (nextBindings, rem1, blk1) -> go blk1 rem1 rest (BuiltTermRec nextBindings : acc)
+              )
           )
-   in go replacements frames []
+   in go blocked replacements frames []
 
-materializeSpineTerm :: CheckedSpine -> CoreExpr
-materializeSpineTerm (CheckedSpine base frames replacements _ _ _) =
+materializeSpineTermWithState :: CheckedSpine -> (CoreExpr, TailState)
+materializeSpineTermWithState (CheckedSpine base frames replacements _ _ tailState) =
   if IM.null replacements
     then
-      L.foldlStrict
-        ( \acc frame ->
-            case frame of
-              FrameLet name rep value -> CLet name rep (useTerm value) acc
-              FrameRec bindings -> CLetRec (L.map (\(n, r, v) -> (n, r, useTerm v)) bindings) acc
-        )
-        (useTerm base)
-        (L.reverse frames)
-    else L.fst (materializeFramesTerm replacements frames base)
+      ( L.foldlStrict
+          ( \acc frame ->
+              case frame of
+                FrameLet name rep value -> CLet name rep (useTerm value) acc
+                FrameRec bindings -> CLetRec (L.map (\(n, r, v) -> (n, r, useTerm v)) bindings) acc
+          )
+          (useTerm base)
+          (L.reverse frames),
+        tailState
+      )
+    else case materializeFramesTerm (tailBlocked tailState) replacements frames base of
+      (term, _, blkFinal) ->
+        let nextSt =
+              if IS.size blkFinal == IS.size (tailBlocked tailState)
+                then tailState
+                else withTailBlocked blkFinal tailState
+         in (term, nextSt)
+
+materializeSpineTerm :: CheckedSpine -> CoreExpr
+materializeSpineTerm spine = L.fst (materializeSpineTermWithState spine)
 
 spineCannotSinkSingleUse :: XName -> CheckedSpine -> Bool
 spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _ _) =
@@ -4990,6 +6097,51 @@ eligibleTailWrapper (TailState budget blocked facts) noShadow isSat name value s
                           else Nothing
                       Nothing -> Nothing
 
+spineCanSpecialize :: XName -> UseTree -> CheckedSpine -> Bool
+spineCanSpecialize name value (CheckedSpine base frames replacements stats _ tailState) =
+  if blockedBinding (tailBlocked tailState) name value
+    then False
+    else case lambdas (useTerm value) of
+      ([], _) -> False
+      (parameters, inner) ->
+        let arity = L.length parameters
+            outer wanted = statsCount stats wanted > 0
+         in if isSatRecursiveBody inner
+              then
+                let check acc tree =
+                      if intMapDisjoint replacements (countIndex tree)
+                        then mergeCommonSatCalls acc (commonSatCallsUsing name arity outer tree)
+                        else acc
+                    walk acc remaining = case acc of
+                      DifferentSatCalls -> False
+                      _ -> case remaining of
+                        [] -> True
+                        FrameLet _ _ val : rest -> walk (check acc val) rest
+                        FrameRec bindings : rest -> walk (walkDefs acc bindings) rest
+                    walkDefs acc defs = case acc of
+                      DifferentSatCalls -> DifferentSatCalls
+                      _ -> case defs of
+                        [] -> acc
+                        (_, _, val) : rest -> walkDefs (check acc val) rest
+                 in walk (check NoCommonSatCalls base) frames
+              else
+                let check acc tree =
+                      if intMapDisjoint replacements (countIndex tree)
+                        then mergeCommonCalls acc (commonCallsUsing name arity outer tree)
+                        else acc
+                    walk acc remaining = case acc of
+                      DifferentCalls -> False
+                      _ -> case remaining of
+                        [] -> True
+                        FrameLet _ _ val : rest -> walk (check acc val) rest
+                        FrameRec bindings : rest -> walk (walkDefs acc bindings) rest
+                    walkDefs acc defs = case acc of
+                      DifferentCalls -> DifferentCalls
+                      _ -> case defs of
+                        [] -> acc
+                        (_, _, val) : rest -> walkDefs (check acc val) rest
+                 in walk (check NoCommonCalls base) frames
+
 delayCheckedSpine :: XName -> RuntimeRep -> UseTree -> CheckedSpine -> Fresh CheckedSpine
 delayCheckedSpine = delayCheckedSpineWith statsCount
 
@@ -5048,11 +6200,11 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                       case runFresh (delayCheckedSpineWith classify name rep leaf curSpine) seed of
                         (afterLeaf, seed1) -> foldSpineStepsWith classify revSteps afterLeaf seed1
                   )
-      fallbackOn curSpine@(CheckedSpine _ _ _ _ _ curSt) = do
-        let materialized = materializeSpine curSpine
+      fallbackOn curSpine = do
+        let (materialized, curSt) = materializeSpineWithState curSpine
         (result, blk1) <- rewriteUsedForWithBlocked (tailBlocked curSt) True (useLetRep name rep value materialized)
         freshPure (beginSpineWith (withTailBlocked blk1 curSt) result)
-      fallback = fallbackOn spine0
+      fallback = fallbackOn spine
       isSmall = smallValue term
       isSat = isSatRecursiveValue term
       constructorValue = case term of
@@ -5135,7 +6287,9 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
             then
               if noShadow
                 then freshPure (retainFrameOn base frames replacements stats legacy tailState)
-                else freshPure (beginSpineWith tailState (useLetRep name rep value (materializeSpine spine)))
+                else
+                  let (materialized, st1) = materializeSpineWithState spine
+                   in freshPure (beginSpineWith st1 (useLetRep name rep value materialized))
             else
               if uses == 1 && constructorValue
                 then
@@ -5146,14 +6300,12 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                   if uses == 1 && L.not legacy && L.null frames
                     then
                       if IM.null replacements
-                        then case moveSingleUse name value base of
-                          Just result -> freshPure (beginSpineWith tailState0 result)
+                        then case moveSingleUseWithBlocked (tailBlocked tailState0) name value base of
+                          Just (result, blk1) -> freshPure (beginSpineWith (withTailBlocked blk1 tailState0) result)
                           Nothing -> afterMoveNothing spine0
                         else
-                          let materialized = materializeSpine spine0
-                           in case moveSingleUse name value materialized of
-                                Just result -> freshPure (beginSpineWith tailState0 result)
-                                Nothing -> afterMoveNothing (beginSpineWith tailState0 materialized)
+                          let (materialized, st1) = materializeSpineWithState spine
+                           in delayCheckedSpineWith classify name rep value (beginSpineWith st1 materialized)
                     else
                       if isSmall && (uses < 2 || L.not (branchesToFreeValues value))
                         then
@@ -5207,15 +6359,23 @@ delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames re
                                         then
                                           if noShadow
                                             then freshPure retainFrame
-                                            else freshPure (beginSpineWith tailState0 (useLetRep name rep value (materializeSpine spine0)))
-                                        else do
-                                          let materialized = materializeSpine spine0
-                                          shared <- specializeSharedValueRepWithBlocked (tailBlocked tailState0) name rep value materialized
-                                          freshPure
-                                            ( case shared of
-                                                Just (result, blk1) -> beginSpineWith (withTailBlocked blk1 tailState0) result
-                                                Nothing -> beginSpineWith tailState0 (useLetRep name rep value materialized)
-                                            )
+                                            else
+                                              let (materialized, st1) = materializeSpineWithState spine0
+                                               in freshPure (beginSpineWith st1 (useLetRep name rep value materialized))
+                                        else
+                                          if noShadow && L.not (spineCanSpecialize name value spine0)
+                                            then freshPure retainFrame
+                                            else do
+                                              let (materialized, st1) = materializeSpineWithState spine0
+                                              shared <- specializeSharedValueRepWithBlocked (tailBlocked st1) name rep value materialized
+                                              freshPure
+                                                ( case shared of
+                                                    Just (result, blk1) -> beginSpineWith (withTailBlocked blk1 st1) result
+                                                    Nothing ->
+                                                      if noShadow
+                                                        then retainFrame
+                                                        else beginSpineWith st1 (useLetRep name rep value materialized)
+                                                )
                                 UseLet inner _ _ _ ->
                                   if noShadow
                                     && IS.notMember (nameId inner) (statsRemoved stats)
@@ -5305,11 +6465,13 @@ delayCheckedRecSpineWith classify bindings spine@(CheckedSpine base frames repla
        in if shadowed
             then
               if hasBlockedNonAtom
-                then freshPure (beginSpineWith tailState (useRecRep bindings (materializeSpine spine)))
+                then
+                  let (materialized, st1) = materializeSpineWithState spine
+                   in freshPure (beginSpineWith st1 (useRecRep bindings materialized))
                 else do
-                  let materialized = materializeSpine spine
-                  (result, blk1) <- rewriteUsedForWithBlocked blocked True (useRecRep bindings materialized)
-                  freshPure (beginSpineWith (withTailBlocked blk1 tailState) result)
+                  let (materialized, st1) = materializeSpineWithState spine
+                  (result, blk1) <- rewriteUsedForWithBlocked (tailBlocked st1) True (useRecRep bindings materialized)
+                  freshPure (beginSpineWith (withTailBlocked blk1 st1) result)
             else
               if L.null expandable
                 then
@@ -5457,7 +6619,7 @@ delayCheckedIndexed name rep value state pending stats = case pending of
      in if uses == 0
           then freshPure state
           else
-            if uses == 1 && constructorValue
+            if uses == 1 && constructorValue && L.not (usesName name value)
               then freshPure (queue [value] 1)
               else
                 if uses == 1 && M.null replacements
@@ -5484,7 +6646,7 @@ delayCheckedIndexed name rep value state pending stats = case pending of
                          in if L.not (isSatRecursiveValue (useTerm value)) && statsWitness stats name
                               then freshPure retained
                               else do
-                                shared <- specializeSharedValueRep name rep value (materializePendingWith True pending)
+                                shared <- specializeSharedValueRepFor True name rep value (materializePendingWith True pending)
                                 freshPure (case shared of Just result -> beginChecked result; Nothing -> retained)
 
 delayCheckedWith name rep value state pending removed previousWitness previousCount = case pending of
@@ -5519,7 +6681,7 @@ delayCheckedWith name rep value state pending removed previousWitness previousCo
         if uses == 0
           then freshPure state
           else
-            if uses == 1 && constructorValue
+            if uses == 1 && constructorValue && L.not (usesName name value)
               then freshPure (queue [value] 1)
               else
                 if uses == 1 && M.null replacements
@@ -5545,7 +6707,7 @@ delayCheckedWith name rep value state pending removed previousWitness previousCo
                               else do
                                 -- All calls with the same outer arguments can still share a single
                                 -- specialized result. Inspect the effective body before deciding.
-                                shared <- specializeSharedValueRep name rep value (materializePendingWith True pending)
+                                shared <- specializeSharedValueRepFor True name rep value (materializePendingWith True pending)
                                 freshPure (case shared of Just result -> beginChecked result; Nothing -> retained)
 
 -- Delay only while unwinding a contiguous nonrecursive let-body chain.
@@ -5698,10 +6860,12 @@ passCheckedStep supply@(seed, st) expression =
     ( case expression of
         CLet _ _ _ _ ->
           case collectSpineCheckedWithTail indexedSpineUseClass st expression [] seed of
-            (spine, end) -> (materializeSpine spine, (end, spineTailState spine))
+            (spine, end) -> case materializeSpineWithState spine of
+              (tree, st1) -> (tree, (end, st1))
         CLetRec _ _ ->
           case collectSpineCheckedWithTail indexedSpineUseClass st expression [] seed of
-            (spine, end) -> (materializeSpine spine, (end, spineTailState spine))
+            (spine, end) -> case materializeSpineWithState spine of
+              (tree, st1) -> (tree, (end, st1))
         CLam name rep body ->
           case passCheckedStep supply body of
             (result, end@(seed1, st1)) ->
@@ -5718,9 +6882,10 @@ passCheckedStep supply@(seed, st) expression =
                   if chargedArgument st1 st2 b
                     then case rewriteChargedApplication st2 a b of
                       (term, st3) -> seq term (term, (seed2, st3))
-                    else
-                      let term = rewriteApplicationFor True (useApp a b) a b
-                       in seq term (term, end)
+                    else case rewriteApplicationWithBlocked (tailBlocked st2) True (useApp a b) a b of
+                      (term, blk3) ->
+                        let end3 = if IS.size blk3 == IS.size (tailBlocked st2) then end else (seed2, withTailBlocked blk3 st2)
+                         in seq term (term, end3)
         CJoin kind j params rhs body ->
           case passCheckedStep supply rhs of
             (r, next) ->
@@ -5757,8 +6922,11 @@ passCheckedStep supply@(seed, st) expression =
                           then (seed1, markCaseBinders st1 mb alternatives)
                           else next
                    in case goAlts guarded [] alternatives of
-                        (branches, end@(_, st2)) ->
-                          (rewriteCaseWithBlocked (tailBlocked st2) True (useCaseFull value mb rep branches) value mb branches, end)
+                        (branches, end@(seed2, st2)) ->
+                          case rewriteCaseWithBlocked (tailBlocked st2) True (useCaseFull value mb rep branches) value mb branches of
+                            (term, blk3) ->
+                              let end3 = if IS.size blk3 == IS.size (tailBlocked st2) then end else (seed2, withTailBlocked blk3 st2)
+                               in (term, end3)
         _ -> let leaf = indexUses expression in seq leaf (leaf, supply)
     )
 
@@ -6399,7 +7567,7 @@ normalizeStableRhsWithTail classify allowTailRound inFunction st previous curren
         (normalized, rawSt) <- passCheckedWith entrySt value
         after <- freshSeed
         let outSt = finishSt rawSt
-        if before == after && remainingSize 31 value < 0 && L.not (IS.member identity (tailBlocked outSt))
+        if before == after && remainingSize 15 value < 0 && L.not (IS.member identity (tailBlocked outSt))
           then save normalized (StableRhs value normalized) outSt
           else freshPure (normalized, current, outSt)
    in if longDeclarationFunction value
@@ -6507,10 +7675,12 @@ cachedDeclarationPassWithTail classify allowTailRound inFunction st previous cur
               freshPure (normalized, current, finishLeaf rawSt)
         CLet _ _ _ _ -> do
           (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
-          freshPure (materializeSpine spine, cached, spineTailState spine)
+          case materializeSpineWithState spine of
+            (tree, st1) -> freshPure (tree, cached, st1)
         CLetRec _ _ -> do
           (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
-          freshPure (materializeSpine spine, cached, spineTailState spine)
+          case materializeSpineWithState spine of
+            (tree, st1) -> freshPure (tree, cached, st1)
         _ -> do
           (result, rawSt) <- passCheckedWith leafSt expression
           freshPure (result, current, finishLeaf rawSt)
@@ -6544,10 +7714,12 @@ cachedDeclarationTermWithTail ::
 cachedDeclarationTermWithTail classify allowTailRound inFunction st previous current expression = case expression of
   CLet _ _ _ _ -> do
     (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
-    freshPure (materializeSpineTerm spine, cached, spineTailState spine)
+    case materializeSpineTermWithState spine of
+      (term, st1) -> freshPure (term, cached, st1)
   CLetRec _ _ -> do
     (spine, cached) <- cachedDeclarationSpineWithTail classify allowTailRound inFunction st previous current expression
-    freshPure (materializeSpineTerm spine, cached, spineTailState spine)
+    case materializeSpineTermWithState spine of
+      (term, st1) -> freshPure (term, cached, st1)
   _ -> do
     (normalized, cached, st1) <- cachedDeclarationPassWithTail classify allowTailRound inFunction st previous current expression
     freshPure (useTerm normalized, cached, st1)
