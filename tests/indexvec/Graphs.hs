@@ -5939,7 +5939,405 @@ identifierTailChecks = do
   check "identifier accepts upper ASCII with tail" True (Data.identifier (const True) (H.literal "Type_1'"))
   check "identifier rejects empty" False (Data.identifier (const True) (H.literal ""))
 
+unsignedParameterSpineChecks :: IO ()
+unsignedParameterSpineChecks = do
+  let checked r = case r of
+        T.Left msg -> fail (H.unpack msg)
+        T.Right val -> pure val
+      ds =
+        [ T.DataDecl "Cell" ["a"]
+            [ T.ConstructorDecl "Cell" [T.Parameter "a"]
+            , T.ConstructorDecl "Empty" []
+            ]
+        , T.DataDecl "Pair" ["a", "b"]
+            [ T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"] ]
+        , T.DataDecl "Idx" ["a"]
+            [ T.ConstructorDecl "Idx" [T.Applied "Int" []] ]
+        , T.DataDecl "Dict" ["a"]
+            [ T.ConstructorDecl "MkDict" [T.Parameter "a"] ]
+        ]
+      a0 = T.XTyVar 0
+      a1 = T.XTyVar 1
+      v0 = T.XVar a0
+      v1 = T.XVar a1
+      xInt = T.XCon "Int" []
+      xBool = T.XCon "Bool" []
+      xCell t = T.XCon "Cell" [t]
+      xPair a b = T.XCon "Pair" [a, b]
+      xIdx t = T.XCon "Idx" [t]
+      xDict t = T.XCon "Dict" [t]
+      idSlot = V.fromInt 1
+      mapSlot = V.fromInt 2
+      constSlot = V.fromInt 3
+      toIntSlot = V.fromInt 4
+      workerSlot = V.fromInt 5
+      selectorSlot = V.fromInt 6
+      mapSelSlot = V.fromInt 7
+      bottomSlot = V.fromInt 8
+      rHyp1 = T.XTyVar 2
+      rHyp2 = T.XTyVar 3
+      rMapHyp = T.XTyVar 4
+      curriedSelectorTy =
+        T.XForall rHyp1
+          ( T.XForall rHyp2
+              (T.XForall a0 T.XBot (T.XArrow v0 (xPair xInt v0)))
+              (T.XArrow xInt (T.XVar rHyp2))
+          )
+          (T.XArrow xBool (T.XVar rHyp1))
+      curriedMapSelectorTy =
+        T.XForall rMapHyp
+          ( T.XForall a0 T.XBot
+              ( T.XForall a1 T.XBot
+                  (T.XArrow (T.XArrow v0 v1) (T.XArrow (xCell v0) (xCell v1)))
+              )
+          )
+          (T.XArrow xBool (T.XVar rMapHyp))
+      allParams =
+        [ (idSlot, "id", T.XForall a0 T.XBot (T.XArrow v0 v0))
+        , (mapSlot, "map", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow (T.XArrow v0 v1) (T.XArrow (xCell v0) (xCell v1)))))
+        , (constSlot, "const", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow v0 (T.XArrow v1 v0))))
+        , (toIntSlot, "toInt", T.XForall a0 T.XBot (T.XArrow (xIdx v0) xInt))
+        , (workerSlot, "worker", T.XForall a0 T.XBot (T.XArrow (xDict xInt) (T.XArrow (xDict xBool) (T.XArrow xInt (T.XArrow v0 (xPair xInt v0))))))
+        , (selectorSlot, "curriedSelector", curriedSelectorTy)
+        , (mapSelSlot, "curriedMap", curriedMapSelectorTy)
+        , (bottomSlot, "polyBottom", T.XForall a0 T.XBot (T.XArrow xInt v0))
+        ]
+      gId = T.SGlobal idSlot "id"
+      gMap = T.SGlobal mapSlot "map"
+      gConst = T.SGlobal constSlot "const"
+      gToInt = T.SGlobal toIntSlot "toInt"
+      gWorker = T.SGlobal workerSlot "worker"
+      gSelector = T.SGlobal selectorSlot "curriedSelector"
+      gMapSel = T.SGlobal mapSelSlot "curriedMap"
+      gBottom = T.SGlobal bottomSlot "polyBottom"
+      lam x b = T.SLam x T.Nothing b
+      var x = T.SVar x
+      app = T.SApp
+      pair a b = app (app (T.SConstructor "Pair") a) b
+      cell a = app (T.SConstructor "Cell") a
+      emptyCell = T.SConstructor "Empty"
+      ifExpr c t e = app (app (app (T.SPrimitive T.PIfThenElse) c) t) e
+      addInt a b = app (app (T.SPrimitive T.PAddInt) a) b
+      addDouble a b = app (app (T.SPrimitive T.PAddDouble) a) b
+      member expr = [(V.fromInt 50, ("target", T.Nothing, expr))]
+      verify label expectDirect ps expr = do
+        let input = member expr
+        (ext, low) <- checked (Inference.prepareIndexedGroup ps ds input)
+        let isDirect = case Inference.unsignedGroundIndexedIn T.Nothing ps input low of
+              T.Right _ -> True
+              T.Left _ -> False
+        check ("3C-B direct route " ++ label) expectDirect isDirect
+        actual <- checked (Inference.compileOpenGroupIndexed "target" ps ds input)
+        reference <- checked (Inference.finishOpenGroup ext (map snd input) low)
+        case (Open.bindings actual, Open.bindings reference) of
+          ([(_, tA)], [(_, tR)]) -> check ("3C-B export type " ++ label) True (XT.alphaEq tA tR)
+          _ -> fail ("3C-B unexpected bindings for " ++ label)
+        let closeFragment frag =
+              foldr (\(n, ty) -> T.XAbs n ty) (Open.body frag)
+                (Map.elems (Map.fromList [(H.unpack (X.nameHint n), (n, ty)) | (n, ty) <- Open.parameters frag]))
+            alphaEqCoreRec left right =
+              let bindOpt d eL eR m1 m2 k = case (m1, m2) of
+                    (T.Nothing, T.Nothing) -> k d eL eR
+                    (T.Just x, T.Just y) ->
+                      k (d + 1) (Map.insert (X.nameId x) d eL) (Map.insert (X.nameId y) d eR)
+                    _ -> False
+                  bindOpts d eL eR xs ys k = case (xs, ys) of
+                    ([], []) -> k d eL eR
+                    (x : xr, y : yr) -> bindOpt d eL eR x y (\d' eL' eR' -> bindOpts d' eL' eR' xr yr k)
+                    _ -> False
+                  goAlt d eL eR (IR.CoreAlt p1 b1) (IR.CoreAlt p2 b2) = case (p1, p2) of
+                    (T.XConstructorPattern c1 fs1, T.XConstructorPattern c2 fs2) ->
+                      H.unpack c1 == H.unpack c2 && length fs1 == length fs2 && bindOpts d eL eR fs1 fs2 (\d' eL' eR' -> go d' eL' eR' b1 b2)
+                    (T.XDefaultPattern m1, T.XDefaultPattern m2) ->
+                      bindOpt d eL eR m1 m2 (\d' eL' eR' -> go d' eL' eR' b1 b2)
+                    _ -> False
+                  go d eL eR a b = case (a, b) of
+                    (IR.CVar x, IR.CVar y) -> case (Map.lookup (X.nameId x) eL, Map.lookup (X.nameId y) eR) of
+                      (Just i, Just j) -> i == j
+                      (Nothing, Nothing) -> X.equalName x y
+                      _ -> False
+                    (IR.CInt x, IR.CInt y) -> x == y
+                    (IR.CBool x, IR.CBool y) -> x == y
+                    (IR.CString x, IR.CString y) -> H.unpack x == H.unpack y
+                    (IR.CDouble x, IR.CDouble y) -> x == y
+                    (IR.CPrim p, IR.CPrim q) -> Primitives.primitiveCode p == Primitives.primitiveCode q
+                    (IR.CCon c1, IR.CCon c2) -> H.unpack c1 == H.unpack c2
+                    (IR.CHole x, IR.CHole y) -> x == y
+                    (IR.CApp f1 x1, IR.CApp f2 x2) -> go d eL eR f1 f2 && go d eL eR x1 x2
+                    (IR.CLam x1 r1 b1, IR.CLam x2 r2 b2) ->
+                      IR.eqRuntimeRep r1 r2
+                        && go (d + 1) (Map.insert (X.nameId x1) d eL) (Map.insert (X.nameId x2) d eR) b1 b2
+                    (IR.CLet x1 r1 rhs1 b1, IR.CLet x2 r2 rhs2 b2) ->
+                      IR.eqRuntimeRep r1 r2
+                        && go d eL eR rhs1 rhs2
+                        && go (d + 1) (Map.insert (X.nameId x1) d eL) (Map.insert (X.nameId x2) d eR) b1 b2
+                    (IR.CLetRec ds1 b1, IR.CLetRec ds2 b2) ->
+                      length ds1 == length ds2
+                        && let bindRec (d', eL', eR') ((n1, _, _), (n2, _, _)) =
+                                 (d' + 1, Map.insert (X.nameId n1) d' eL', Map.insert (X.nameId n2) d' eR')
+                               (d1, eL1, eR1) = foldl bindRec (d, eL, eR) (zip ds1 ds2)
+                            in all (\((_, r1, rhs1), (_, r2, rhs2)) -> IR.eqRuntimeRep r1 r2 && go d1 eL1 eR1 rhs1 rhs2) (zip ds1 ds2)
+                                 && go d1 eL1 eR1 b1 b2
+                    (IR.CCase s1 mb1 r1 as1, IR.CCase s2 mb2 r2 as2) ->
+                      IR.eqRuntimeRep r1 r2
+                        && length as1 == length as2
+                        && go d eL eR s1 s2
+                        && bindOpt d eL eR mb1 mb2 (\d' eL' eR' -> all (uncurry (goAlt d' eL' eR')) (zip as1 as2))
+                    _ -> False
+               in go (0 :: Int) Map.empty Map.empty left right
+        check ("3C-B erased Core " ++ label) True
+          (alphaEqCoreRec (X.erase (closeFragment reference)) (X.erase (closeFragment actual)))
+        _ <- checked (Independent.checkClosed (Open.closedTerm actual))
+        pure (actual, reference)
+      evalClosed label (actual, reference) args =
+        case (Open.body actual, Open.body reference) of
+          (T.XLet _ implA _, T.XLet _ implR _) -> do
+            let env = Open.dataEnvironment (Open.context actual)
+                run impl = checked (Runtime.evaluate env (Runtime.REnv M.empty) (foldl IR.CApp (X.erase impl) args))
+            vA <- run implA
+            vR <- run implR
+            let shape v = case v of
+                  Runtime.RInteger n -> "Int:" ++ show n
+                  Runtime.RConstructor c xs ->
+                    H.unpack c
+                      ++ "("
+                      ++ intercalate "," (map (\e -> case e of T.Right r -> shape r; T.Left err -> "Err:" ++ H.unpack err) xs)
+                      ++ ")"
+                  _ -> "Other"
+            check ("3C-B runtime parity " ++ label) (shape vR) (shape vA)
+            pure (shape vA)
+          _ -> fail ("3C-B expected XLet for " ++ label)
+  -- Positive multi-open-variable & curried result-hypothesis cases.
+  pairRes <- verify "curried-pair" True [] (lam "x" (lam "y" (pair (var "x") (var "y"))))
+  pairVal <- evalClosed "curried-pair" pairRes [IR.CInt 11, IR.CInt 29]
+  check "3C-B curried-pair value" "Pair(Int:11,Int:29)" pairVal
+  applyRes <- verify "apply-pair" True [] (lam "f" (lam "x" (app (var "f") (var "x"))))
+  let incCore = IR.CLam (T.XName 901 "k") IR.RepInt (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar (T.XName 901 "k"))) (IR.CInt 1))
+  applyVal <- evalClosed "apply-pair" applyRes [incCore, IR.CInt 41]
+  check "3C-B apply-pair value" "Int:42" applyVal
+  _ <- verify "curried-four" True []
+    (lam "a" (lam "b" (lam "c" (lam "d" (pair (var "a") (pair (var "b") (pair (var "c") (var "d"))))))))
+  -- Nested open variables inside constructors (simulating factorUnaryMember).
+  _ <- verify "nested-tuple-index" True allParams
+    ( lam "p"
+        ( T.SCase (var "p")
+            [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "idx", T.Just "val"])
+                (pair (app gToInt (var "idx")) (var "val"))
+            ]
+        )
+    )
+  _ <- verify "higher-order-map-nested" True allParams
+    ( lam "xs"
+        ( app
+            ( app gMap
+                ( lam "p"
+                    ( T.SCase (var "p")
+                        [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "idx", T.Just "val"])
+                            (pair (app gToInt (var "idx")) (var "val"))
+                        ]
+                    )
+                )
+            )
+            (var "xs")
+        )
+    )
+  -- Mixed scalar (Int/Double/Bool) + open pointer parameters.
+  mixedRes <- verify "mixed-scalar-open" True []
+    ( lam "n"
+        ( lam "d"
+            ( lam "b"
+                ( lam "x"
+                    ( lam "y"
+                        (pair (ifExpr (var "b") (addInt (var "n") (T.SIntLit 1)) (T.SIntLit 0)) (pair (addDouble (var "d") (T.SDoubleLit 0.0)) (pair (var "x") (var "y"))))
+                    )
+                )
+            )
+        )
+    )
+  mixedVal <- evalClosed "mixed-scalar-open" mixedRes [IR.CInt 41, IR.CDouble 2.5, IR.CBool True, IR.CInt 7, IR.CInt 9]
+  check "3C-B mixed-scalar-open value" "Pair(Int:42,Pair(Other,Pair(Int:7,Int:9)))" mixedVal
+  -- SBindDictionaries followed by multiple ordinary parameters (open vars at 4th/5th params).
+  _ <- verify "batched-dict-multi-arg" True allParams
+    ( T.SBindDictionaries ["d1", "d2"]
+        ( lam "n"
+            ( lam "x"
+                ( lam "y"
+                    (pair (app (app (app (app gWorker (var "d1")) (var "d2")) (var "n")) (var "x")) (var "y"))
+                )
+            )
+        )
+    )
+  -- SBindDictionaries partial-application wrapper (simulating runCheckedGroups).
+  _ <- verify "batched-dict-partial-app" True allParams
+    ( T.SBindDictionaries ["d1", "d2"]
+        (app (app (app gWorker (var "d1")) (var "d2")) (T.SIntLit 7))
+    )
+  -- Deep 32-parameter and 64-parameter curried chains (stack safety + parity).
+  forM_ [32, 64 :: Int] $ \depth -> do
+    let names = [H.literal ("p" ++ show i) | i <- [0 .. depth - 1]]
+        deepExpr = foldr lam (pair (var (head names)) (var (last names))) names
+    deepRes <- verify ("deep-curried-" ++ show depth) True [] deepExpr
+    deepVal <- evalClosed ("deep-curried-" ++ show depth) deepRes [IR.CInt (fromIntegral i) | i <- [1 .. depth]]
+    check ("3C-B deep-curried-" ++ show depth ++ " value") ("Pair(Int:1,Int:" ++ show depth ++ ")") deepVal
+  -- Synthesized '$defaultX'/'$defaultY' local binder hints must roundtrip Pretty -> XParser.
+  let dollarX = T.Binder (V.fromInt 11) "$defaultX"
+      dollarY = T.Binder (V.fromInt 12) "$defaultY"
+      dollarExpr =
+        T.SLocalLambda dollarX T.Nothing
+          (T.SLocalLambda dollarY T.Nothing (pair (T.SLocalUse dollarX) (T.SLocalUse dollarY)))
+  dollarRes@(dollarActual, _) <- verify "dollar-binder-roundtrip" True [] dollarExpr
+  let renderedDollar = Pretty.prettyTerm (Open.closedTerm dollarActual)
+  check "3C-B dollar binder omits raw '$'" False ("$" `isInfixOf` H.unpack renderedDollar)
+  parsedDollar <- checked (XParser.parseTerm "<3c-b-dollar-roundtrip>" renderedDollar)
+  _ <- checked (Independent.checkClosed parsedDollar)
+  dollarVal <- evalClosed "dollar-binder-roundtrip" dollarRes [IR.CInt 5, IR.CInt 8]
+  check "3C-B dollar-binder value" "Pair(Int:5,Int:8)" dollarVal
+  -- Pure projections (both slot-based SLocalLambda and lexical SLam) with '$'
+  -- hints must also sanitize emitted XNames via sourceProjection.
+  let slotProjExpr =
+        T.SLocalLambda dollarX T.Nothing
+          (T.SLocalLambda dollarY T.Nothing (T.SLocalUse dollarX))
+      lexProjExpr = lam "$defaultX" (lam "$defaultY" (var "$defaultX"))
+  forM_ [("dollar-proj-slot", slotProjExpr), ("dollar-proj-lex", lexProjExpr)] $ \(label, expr) -> do
+    projRes@(projActual, _) <- verify label True [] expr
+    let renderedProj = Pretty.prettyTerm (Open.closedTerm projActual)
+    check ("3C-B " ++ label ++ " omits raw '$'") False ("$" `isInfixOf` H.unpack renderedProj)
+    parsedProj <- checked (XParser.parseTerm "<3c-b-proj-roundtrip>" renderedProj)
+    _ <- checked (Independent.checkClosed parsedProj)
+    projVal <- evalClosed label projRes [IR.CInt 19, IR.CInt 23]
+    check ("3C-B " ++ label ++ " value") "Int:19" projVal
+  -- Long left-nested application spine (k 0 ... 0) with open return variable.
+  let leftAppExpr = lam "k" (foldl (\acc _ -> app acc (T.SIntLit 0)) (var "k") ([1 .. 64] :: [Int]))
+  _ <- verify "left-nested-app-64" True [] leftAppExpr
+  -- Negative higher-rank argument bound counterexamples: must decline to ordinary
+  -- and agree on exact exported MLF bounded type & erased Core.
+  forM_
+    [ ("hr-f-id", lam "f" (app (var "f") gId))
+    , ("hr-f-lam", lam "f" (app (var "f") (lam "z" (var "z"))))
+    , ("hr-f-lam-let", lam "f" (app (var "f") (lam "z" (T.SLet "y" (var "z") (var "y")))))
+    , ("hr-f-lam-case", lam "f" (app (var "f") (lam "p" (T.SCase (var "p") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Just "b"]) (var "a")]))))
+    , ("hr-f-letrec-lam", lam "f" (T.SLetRec [("go", T.InferRecursive, lam "z" (T.SLet "y" (var "z") (var "y")))] (app (var "f") (var "go"))))
+    , ("hr-f-map-empty", lam "f" (app (var "f") (app (app gMap (lam "z" (var "z"))) emptyCell)))
+    , ("hr-f-case-empty", lam "f" (app (var "f") (T.SCase emptyCell [T.SAlternative (T.SConstructorPattern "Empty" []) emptyCell, T.SAlternative (T.SConstructorPattern "Cell" [T.Just "x"]) (cell (var "x"))])))
+    , ("hr-f-let-case-empty", lam "f" (app (var "f") (T.SLet "e" emptyCell (T.SCase (var "e") [T.SAlternative (T.SConstructorPattern "Empty" []) emptyCell, T.SAlternative (T.SConstructorPattern "Cell" [T.Just "x"]) (cell (var "x"))]))))
+    , ("hr-cell-map-empty", lam "x" (cell (app (app gMap (lam "z" (var "z"))) emptyCell)))
+    , ("hr-id-f-map-empty", lam "f" (app (app gId (var "f")) (app (app gMap (lam "z" (var "z"))) emptyCell)))
+    , ("hr-f-empty", lam "f" (app (var "f") emptyCell))
+    , ("hr-f-map", lam "f" (app (var "f") gMap))
+    , ("hr-f-const", lam "f" (app (var "f") gConst))
+    , ("hr-cell-id", lam "f" (lam "x" (lam "y" (cell gId))))
+    , ("hr-cell-empty", lam "f" (lam "x" (lam "y" (cell emptyCell))))
+    , ("hr-pair-id", lam "f" (lam "x" (lam "y" (pair (var "x") gId))))
+    , ("hr-if-id", lam "f" (lam "x" (lam "y" (ifExpr (T.SBoolLit True) (var "x") gId))))
+    , ("partial-selector-zero-lam", app gSelector (T.SBoolLit False))
+    , ("partial-selector-one-lam", lam "b" (app gSelector (var "b")))
+    ]
+    $ \(label, expr) -> do
+      _ <- verify label False allParams expr
+      pure ()
+  -- Negative coercion & scalar inner RuntimeRep probes: must decline to ordinary
+  -- so erased Core RuntimeReps and coercions match Elaborate exactly.
+  forM_
+    [ ("coerce-ann", lam "x" (lam "y" (pair (T.SAnn (var "x") (T.SAnnotation [] (T.SCon "Int" []))) (var "y"))))
+    , ("inner-scalar-lam", lam "x" (app (lam "y" (var "x")) (T.SIntLit 1)))
+    , ("inner-lam-id-scalar", lam "x" (pair (var "x") (app (lam "y" (app gId (var "y"))) (T.SIntLit 1))))
+    , ("inner-lam-scalar-case", lam "x" (pair (var "x") (app (lam "p" (T.SCase (var "p") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Nothing]) (var "a")])) (pair (T.SIntLit 1) (T.SIntLit 2)))))
+    , ("top-level-poly-case-scalar", lam "c" (lam "x" (pair (addInt (T.SCase (var "c") [T.SAlternative (T.SConstructorPattern "Empty" []) (app gBottom (T.SIntLit 0)), T.SAlternative (T.SConstructorPattern "Cell" [T.Nothing]) (app gBottom (T.SIntLit 0))]) (T.SIntLit 1)) (var "x"))))
+    , ("poly-rec-unused-scalar", lam "x" (T.SLetRec [("go", T.InferRecursive, lam "i" (lam "z" (var "z")))] (app (app (var "go") (T.SIntLit 1)) (var "x"))))
+    ]
+    $ \(label, expr) -> do
+      _ <- verify label False allParams expr
+      pure ()
+  -- Positive v5/v8 upgrades: exact single-use poly let generalization, monomorphic
+  -- local let scalar param, locally-scalar inner lambda, top-level scalar case,
+  -- monomorphic & single-use pointer-param local recursion, and curried selector anchoring.
+  _ <- verify "single-use-poly-let-exact" True []
+    (lam "x" (T.SLet "f" (lam "y" (var "x")) (app (var "f") (T.SIntLit 1))))
+  _ <- verify "monomorphic-local-let-scalar" True []
+    (lam "x" (T.SLet "inc" (lam "i" (addInt (var "i") (T.SIntLit 1))) (pair (app (var "inc") (T.SIntLit 41)) (var "x"))))
+  _ <- verify "locally-scalar-inner-lam" True []
+    (lam "x" (pair (app (lam "i" (addInt (var "i") (T.SIntLit 1))) (T.SIntLit 41)) (var "x")))
+  _ <- verify "single-use-poly-rec-ptr" True []
+    (lam "x"
+      (T.SLetRec
+        [ ("go", T.InferRecursive, lam "i" (lam "z"
+            (ifExpr (app (app (T.SPrimitive T.PEqInt) (var "i")) (T.SIntLit 0))
+              (var "z")
+              (app (app (var "go") (app (app (T.SPrimitive T.PSubInt) (var "i")) (T.SIntLit 1))) (var "z")))))
+        ]
+        (app (app (var "go") (T.SIntLit 3)) (var "x"))))
+  _ <- verify "top-level-scalar-case" True []
+    (lam "c" (lam "n" (T.SCase (var "c")
+      [ T.SAlternative (T.SConstructorPattern "Empty" []) (T.SBoolLit False)
+      , T.SAlternative (T.SConstructorPattern "Cell" [T.Nothing]) (app (app (T.SPrimitive T.PEqInt) (var "n")) (T.SIntLit 0))
+      ])))
+  _ <- verify "local-rec-scalar-param" True []
+    (lam "x"
+      (T.SLetRec
+        [ ("go", T.InferRecursive, lam "i"
+            (ifExpr (app (app (T.SPrimitive T.PEqInt) (var "i")) (T.SIntLit 0))
+              (var "x")
+              (app (var "go") (app (app (T.SPrimitive T.PSubInt) (var "i")) (T.SIntLit 1)))))
+        ]
+        (app (var "go") (T.SIntLit 3))))
+  _ <- verify "curried-selector-map-nested" True allParams
+    (lam "xs"
+      (app
+        (app (app gMapSel (T.SBoolLit True))
+          (lam "p"
+            (T.SCase (var "p")
+              [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "idx", T.Just "val"])
+                  (pair (app gToInt (var "idx")) (var "val"))
+              ])))
+        (var "xs")))
+  -- Outer-scoped monomorphic inputs passed through unknown consumers stay anchored.
+  _ <- verify "unknown-consumer-outer-map-xs" True allParams
+    (lam "f" (lam "xs" (app (var "f") (app (app gMap (lam "z" (var "z"))) (var "xs")))))
+  _ <- verify "unknown-consumer-outer-case-p" True []
+    (lam "f" (lam "p" (app (var "f") (T.SCase (var "p") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Just "b"]) (var "a")]))))
+  -- Direct groundLocalEvidence left-to-right short-circuit and lazy generic checks.
+  let evState = Inference.GroundState 1 IntMap.empty IntMap.empty 0
+      evWanted = Inference.GroundWanted (Inference.GroundVar 0) (\_ _ -> T.Left "unused")
+      evName = T.XName 0 "p"
+      evRow t = (Inference.GroundVar 0, False, t)
+      evUnit = Inference.GroundLiteral (T.XIntTerm 0)
+      evInt = Inference.GroundCon "Int" []
+      evExpected = "evidence depends on a quantified local type"
+      checkEvFail label generic term = case Inference.groundLocalEvidence evState generic term of
+        T.Left msg -> check ("3C-B groundLocalEvidence " ++ label) evExpected (H.unpack msg)
+        T.Right () -> fail ("3C-B groundLocalEvidence " ++ label ++ " unexpectedly succeeded")
+  checkEvFail "proj-late" [0] (Inference.GroundProjectionApplication evName [evRow evWanted, evRow (error "late")])
+  checkEvFail "proj-tail" [0] (Inference.GroundProjectionApplication evName (evRow evWanted : error "tail"))
+  checkEvFail "case-late" [0]
+    (Inference.GroundCase evUnit evInt True evInt
+      [(T.XDefaultPattern T.Nothing, evWanted), (T.XDefaultPattern T.Nothing, error "case-late")])
+  checkEvFail "case-tail" [0]
+    (Inference.GroundCase evUnit evInt True evInt
+      ((T.XDefaultPattern T.Nothing, evWanted) : error "case-tail"))
+  checkEvFail "case-scrut-short" [0]
+    (Inference.GroundCase evWanted evInt True evInt (error "case-branches"))
+  checkEvFail "rec-late" [0]
+    (Inference.GroundLetRecGroup [(evName, evInt, evWanted), (evName, evInt, error "rec-late")] (error "rec-body"))
+  checkEvFail "rec-tail" [0]
+    (Inference.GroundLetRecGroup ((evName, evInt, evWanted) : error "rec-tail") (error "rec-body"))
+  checkEvFail "generic-tail" (0 : error "generic-tail") evWanted
+  checkEvFail "deep-app-4096" [0]
+    (foldl (\acc _ -> Inference.GroundApplication acc evUnit) evWanted ([1 .. 4096] :: [Int]))
+  -- Ill-typed input first-error fidelity: unsignedGroundIndexedIn declines cleanly
+  -- and compileOpenGroupIndexed produces the exact same Left diagnostic as finishOpenGroup.
+  let badExpr = lam "x" (lam "y" (pair (addInt (var "x") (T.SBoolLit True)) (var "y")))
+      badInput = member badExpr
+  (extBad, lowBad) <- checked (Inference.prepareIndexedGroup [] ds badInput)
+  case ( Inference.unsignedGroundIndexedIn T.Nothing [] badInput lowBad
+       , Inference.compileOpenGroupIndexed "target" [] ds badInput
+       , Inference.finishOpenGroup extBad (map snd badInput) lowBad
+       ) of
+    (T.Left _, T.Left actualErr, T.Left refErr) ->
+      check "3C-B ill-typed input preserves exact first-error diagnostic" (H.unpack refErr) (H.unpack actualErr)
+    _ -> fail "3C-B ill-typed unsigned group must fail with identical diagnostics"
+
 main = do
+  unsignedParameterSpineChecks
   listFlattenChecks
   extendedDeclarationRows
   OptimizationCrates.run
