@@ -23,12 +23,14 @@ applies to the baseline sources. The workload is specified in the
   final buffer, and completes lowercase W/S/N mappings. Foreign memory only
   stores bytes; reversal remains Haskell code.
 - MLF: grows a `ByteArray` record from 1024 bytes as each raw line arrives,
-  using a source-language copy loop. A lookup table handles all upper/lower
-  IUPAC codes. It reverses every sequence into reusable 60-column output
-  chunks, filling one output row at a time. Record state is carried directly
-  in recursive arguments. The compiler recognizes eligible byte-copy loops
-  and uses a guarded LLVM memory intrinsic; overlapping or invalid ranges
-  retain scalar semantics. Header text and record order are preserved. No size query, native
+  using a source-language copy loop and large chunk steps (doubling or adding
+  12,777,888 bytes, matching `revcomp-gcc-4`). A lookup table handles all
+  upper/lower IUPAC codes. It reverses every sequence into reusable 60-column
+  output chunks (up to 3,932,160 bases plus newlines per chunk), filling one
+  output row at a time. Record state is carried directly in recursive arguments.
+  The compiler recognizes eligible byte-copy loops and uses a guarded LLVM
+  memory intrinsic; overlapping or invalid ranges retain scalar semantics.
+  Header text and record order are preserved. No size query, native
   reverse-complement helper, explicit vector code or parallel worker is used.
 
 Every language receives identical FASTA bytes on stdin; `--size` means the

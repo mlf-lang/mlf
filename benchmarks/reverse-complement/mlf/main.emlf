@@ -3,8 +3,10 @@
 -- and reusable 60-column output chunks. All byte work is written in MLF.
 
 minimum a b = if a < b then a else b
+maximum a b = if a < b then b else a
 
--- Read one line at a time. Each record starts small and doubles as needed;
+-- Read one line at a time. Each record starts small and grows by large chunks
+-- (or doubles, matching revcomp-gcc-4's step) to avoid repeated full copies;
 -- no file-size query or whole-input allocation is used.
 copy :: ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
 copy source dest n offset i =
@@ -15,14 +17,16 @@ copy source dest n offset i =
   else return ()
 
 capacityFor :: Int -> Int -> IO Int
-capacityFor capacity needed = if capacity < needed then capacityFor (capacity * 2) needed else return capacity
+capacityFor capacity needed =
+  if capacity < needed then capacityFor (maximum (capacity * 2) (capacity + 12777888)) needed
+  else return capacity
 
 trimLine :: ByteArray -> Int -> IO Int
 trimLine line n =
   if n == 0 then return 0
   else do
     b <- readByteArray line (n - 1)
-    if b == 10 then trimLine line (n - 1) else if b == 13 then trimLine line (n - 1) else return n
+    if b > 13 then return n else if b == 10 then trimLine line (n - 1) else if b == 13 then trimLine line (n - 1) else return n
 
 initTable :: ByteArray -> ByteArray -> ByteArray -> Int -> IO ()
 initTable table letters complements i =
@@ -48,30 +52,38 @@ fill table source out last remaining offset =
   if remaining == 0 then return ()
   else do
     let count = minimum remaining 60
-    fillRow table source out last offset count 0
     writeByteArray out (offset + count) 10
+    fillRow table source out last offset count 0
     fill table source out (last - count) (remaining - count) (offset + count + 1)
 
-emit :: ByteArray -> ByteArray -> ByteArray -> Int -> IO ()
-emit table out source remaining =
+emitChunks :: ByteArray -> ByteArray -> ByteArray -> Int -> IO ()
+emitChunks table out source remaining =
   if remaining == 0 then return ()
   else do
-    let count = minimum remaining 61440
+    let count = minimum remaining 3932160
     fill table source out (remaining - 1) count 0
     putBytes out 0 (count + (count + 59) / 60)
-    emit table out source (remaining - count)
+    emitChunks table out source (remaining - count)
 
-records :: ByteArray -> ByteArray -> ByteArray -> Int -> Int -> IO ()
-records table out bytes used capacity = do
+emit :: ByteArray -> ByteArray -> Int -> IO ()
+emit table source remaining =
+  if remaining == 0 then return ()
+  else do
+    let chunk = minimum remaining 3932160
+    out <- newByteArray (chunk + (chunk + 59) / 60) 0
+    emitChunks table out source remaining
+
+records :: ByteArray -> ByteArray -> Int -> Int -> IO ()
+records table bytes used capacity = do
   line <- getByteLine
   length <- lengthByteArray line
-  if length == 0 then emit table out bytes used
+  if length == 0 then emit table bytes used
     else do
       first <- readByteArray line 0
       if first == 62 then do
-        emit table out bytes used
+        emit table bytes used
         putBytes line 0 length
-        records table out bytes 0 capacity
+        records table bytes 0 capacity
         else do
           count <- trimLine line length
           let needed = used + count
@@ -80,10 +92,10 @@ records table out bytes used capacity = do
             grown <- newByteArray next 0
             copy bytes grown used 0 0
             copy line grown count used 0
-            records table out grown needed next
+            records table grown needed next
             else do
               copy line bytes count used 0
-              records table out bytes needed capacity
+              records table bytes needed capacity
 
 main = do
   table <- newByteArray 256 0
@@ -91,5 +103,4 @@ main = do
   complements <- byteArrayFromString "TGCAAKYWSRMBDHVN"
   initTable table letters complements 0
   bytes <- newByteArray 1024 0
-  out <- newByteArray 62464 0
-  records table out bytes 0 1024
+  records table bytes 0 1024

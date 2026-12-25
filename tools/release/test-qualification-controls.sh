@@ -7,7 +7,7 @@ cd -- "$scripts/../.."
 
 gate_jobs=(
   benchmark-game linux-candidate linux-port linux-port-preparation linux-tests
-  mac-bootstrap-manager mac-bootstrap-root mac-port mac-port-preparation mac-prerequisites mac-started
+  mac-bootstrap-manager mac-bootstrap-root mac-port mac-port-preparation mac-prerequisites
   mac-tests mac-unit metadata windows
 )
 all_ids=("release/qualification-controls/gate/complete")
