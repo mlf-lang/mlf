@@ -219,6 +219,52 @@ mergeChecks = do
     let reference = if IM.size x <= IM.size y then IM.unionWith add x y else IM.unionWith add y x
     check "use counts preserve saturation and the smaller map's name hint"
       (snapshot reference) (snapshot (O.mergeCountIndex x y))
+  -- P1 #3 regression: mergeCountIndex must never force XName hint strings while
+  -- preserving the smaller map's representative XName at 1, 63, 64, and 65 keys.
+  do
+    let bad7 = T.XName 7 (error "hint")
+        x7 = T.XName 7 "x"
+        pairBad =
+          appE
+            (appE (IR.CCon "Pair") (IR.CVar bad7))
+            (appE (appE (IR.CCon "Pair") (IR.CVar x7)) (IR.CVar x7))
+    check "mergeCountIndex lazy hint on Pair bad (Pair x x)" 2 (O.useCount x7 (O.indexUses pairBad))
+    forM_ [1, 63, 64, 65] $ \n -> do
+      let otherKeys = take (n - 1) [1000 ..]
+          mkLarge h =
+            IM.fromList
+              ((7, O.UseCount (T.XName 7 h) 2) : [(k, O.UseCount (name k) 2) | k <- otherKeys])
+          smallBad1 = IM.singleton 7 (O.UseCount (T.XName 7 (error "small-hint-1")) 1)
+          smallBad2 = IM.singleton 7 (O.UseCount (T.XName 7 (error "small-hint-2")) 2)
+          largeGood = mkLarge "large-hint"
+          largeBad = mkLarge (error "large-hint-bot")
+          smallNamed = IM.singleton 7 (O.UseCount (T.XName 7 "small-hint") 1)
+          smallNamed2 = IM.singleton 7 (O.UseCount (T.XName 7 "small-hint-2") 2)
+          checkIdAndCount label m = case IM.lookup 7 m of
+            T.Just (O.UseCount (T.XName i _) c) -> check label (7, 2) (i, c)
+            T.Nothing -> fail (label ++ ": missing key 7")
+          checkHint label expected m = case IM.lookup 7 m of
+            T.Just (O.UseCount (T.XName i h) c) -> check label (7, expected, 2) (i, H.unpack h, c)
+            T.Nothing -> fail (label ++ ": missing key 7")
+      checkIdAndCount ("mergeCountIndex lazy small-1 vs large-" ++ show n) (O.mergeCountIndex smallBad1 largeGood)
+      checkIdAndCount ("mergeCountIndex lazy small-2 vs large-" ++ show n) (O.mergeCountIndex smallBad2 largeGood)
+      checkIdAndCount ("mergeCountIndex lazy small-1 vs bad-large-" ++ show n) (O.mergeCountIndex smallBad1 largeBad)
+      checkIdAndCount ("mergeCountIndex lazy small-2 vs bad-large-" ++ show n) (O.mergeCountIndex smallBad2 largeBad)
+      checkHint ("mergeCountIndex smaller hint preserved (count 1, n=" ++ show n ++ ")") "small-hint" (O.mergeCountIndex smallNamed largeGood)
+      checkHint ("mergeCountIndex smaller hint preserved (count 2, n=" ++ show n ++ ")") "small-hint-2" (O.mergeCountIndex smallNamed2 largeGood)
+    -- P2 #2 regression: mergeTreeCountIndex on {0,1} vs {0,4,5} keeps exact keys/counts,
+    -- never forces hints on either side, and documents the addInto representative XName contract.
+    let small01 h = IM.fromList [(0, O.UseCount (T.XName 0 h) 1), (1, O.UseCount (name 1) 1)]
+        large045 h = IM.fromList [(0, O.UseCount (T.XName 0 h) 2), (4, O.UseCount (name 4) 1), (5, O.UseCount (name 5) 2)]
+        treeNamed = O.mergeTreeCountIndex (small01 "small-0") (large045 "large-0")
+        treeBot = O.mergeTreeCountIndex (small01 (error "small-0-bot")) (large045 (error "large-0-bot"))
+        keyCounts m = [(k, c) | (k, O.UseCount _ c) <- IM.toList m]
+    check "mergeTreeCountIndex {0,1} vs {0,4,5} exact keys & saturated counts" [(0, 2), (1, 1), (4, 1), (5, 2)] (keyCounts treeNamed)
+    check "mergeTreeCountIndex {0,1} vs {0,4,5} bottom hints stay lazy" [(0, 2), (1, 1), (4, 1), (5, 2)] (keyCounts treeBot)
+    case IM.lookup 0 treeNamed of
+      T.Just (O.UseCount (T.XName i h) c) ->
+        check "mergeTreeCountIndex {0,1} vs {0,4,5} addInto keeps left branch tip representative" (0, "small-0", 2) (i, H.unpack h, c)
+      T.Nothing -> fail "mergeTreeCountIndex {0,1} vs {0,4,5}: missing key 0"
   let a = T.XName 1 "first hint"
       b = T.XName 1 "second hint"
       leaves = [(xs, complete) | xs <- [[], [a], [b, name 2], [name 2, a, b],
@@ -992,6 +1038,22 @@ checkedSpineChecks = do
               prim T.PAddInt [var 10, intLit 9]]
   compareSpine "interleaved CheckedSpine" 5000 interleaved
   compareSpine "wrapped factory CheckedSpine" 6000 (lamE (name 800) interleaved)
+  -- Queued single-use lambda & constructor contractions must match across all four paths
+  -- (passPendingFor True, passOwnedFor True, cachedDeclarationPass, cachedDeclarationTerm).
+  let queuedBetaSpine =
+        letE (name 150) (lamE (name 151) (prim T.PAddInt [var 151, intLit 1])) $
+          appE (var 150) (intLit 42)
+      queuedPipelineSpine =
+        foldr
+          (\i -> letE (name (160 + i)) (lamE (name (180 + i)) (IR.mkApp (var 900) [intLit i, var (160 + i - 1), var (180 + i)])))
+          (appE (var 164) (intLit 0))
+          [1 .. 4]
+      queuedCtorCaseSpine =
+        letE (name 190) (appE (IR.CCon "Box") (var 901)) $
+          caseE (var 190) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name 191)]) (prim T.PAddInt [var 191, intLit 7])]
+  compareSpine "queued single-use beta contraction CheckedSpine" 6100 queuedBetaSpine
+  compareSpine "queued continuation pipeline CheckedSpine" 6200 queuedPipelineSpine
+  compareSpine "queued known-constructor case CheckedSpine" 6300 queuedCtorCaseSpine
   -- Rewriting either child consumes fresh lambda names. Verify both
   -- traversal order and the use counts attached to the rebuilt nodes.
   let callback i = letE (name i) (lamE (name (i+1)) (var (i+1))) $
@@ -8548,8 +8610,18 @@ pr460TailWrapperChecks = do
          in (O.tailBudget st, IS.member 91823 (O.tailBlocked st), hasLetNamed 91823 (O.useTerm tree), hasLetNamed 91823 (O.useTerm next))
       onlyArm = caseE (appE (IR.CCon "Box") (mkClosedSmallLam 91828)) [IR.CoreAlt fieldPat (appsE (IR.CCon "Pair") [var 91823, betaArg])]
       (_, _, armState) = firstChecked onlyArm
-      -- A redex inside the subject leaves a let until the following pass.
-      delayedCase@(unselected, _, waiting) = firstChecked (useField (appE (lamE (name 91847) box) (intLit 0)))
+      -- A live non-atomic beta/case inside the subject leaves the outer case unresolved until the following pass.
+      delayedCase@(unselected, _, waiting) =
+        firstChecked
+          ( useField
+              ( caseE
+                  ( appE
+                      (lamE (name 91847) (caseE (var 91847) [IR.CoreAlt (T.XConstructorPattern "Tag" [T.Nothing]) (IR.CCon "A")]))
+                      (appE (IR.CCon "Tag") (intLit 0))
+                  )
+                  [IR.CoreAlt (T.XConstructorPattern "A" []) box]
+              )
+          )
       selectedCase@(selected, _, _) = runChecked delayedCase
       (shared, _, _) = runChecked selectedCase
       -- The first pass only sees a variable in function position. Inlining
@@ -8570,13 +8642,15 @@ pr460TailWrapperChecks = do
       hiddenArm = caseE (appE (lamE (name 91847) (IR.CCon "A")) (intLit 0)) [IR.CoreAlt (T.XConstructorPattern "A" []) (betaWith 91848)]
       fromArm = letE (name 91848) (boolLit True) (behindVar hiddenArm)
       -- Here beta happens first. The hidden arm only reaches the RHS of
-      -- that let on the following pass, when the subject becomes known.
-      laterArm = caseE (appE (var 91849) (intLit 0)) [IR.CoreAlt (T.XConstructorPattern "A" []) betaArg]
-      pendingArm = firstChecked (letE (name 91849) (lamE (name 91847) (IR.CCon "A")) (behindVar laterArm))
+      -- that let on the following pass, when the inner let/case resolves.
+      laterArm = caseE (appE (var 91849) (appE (IR.CCon "Tag") (intLit 0))) [IR.CoreAlt (T.XConstructorPattern "A" []) betaArg]
+      pendingArm = firstChecked (letE (name 91849) (lamE (name 91847) (caseE (var 91847) [IR.CoreAlt (T.XConstructorPattern "Tag" [T.Nothing]) (IR.CCon "A")])) (behindVar laterArm))
       pendingLet@(waitingLet, _, _) = runChecked pendingArm
-      (afterSelection, _, _) = runChecked pendingLet
-      keptSelected = case O.useTerm waitingLet of
-        IR.CLet n _ (IR.CCase _ _ _ _) _ -> hasLetNamed (O.nameId n) (O.useTerm afterSelection)
+      selectedArm@(selectedLet, _, _) = runChecked pendingLet
+      (afterSharing, _, _) = runChecked selectedArm
+      keptSelected = case (O.useTerm waitingLet, O.useTerm selectedLet) of
+        (IR.CLet n _ (IR.CCase _ _ _ _) _, IR.CLet n' _ (IR.CLam _ _ _) _) ->
+          O.nameId n == O.nameId n' && hasLetNamed (O.nameId n) (O.useTerm afterSharing)
         _ -> False
       blockedArg arg =
         let st = O.TailState 0 (IS.singleton 91820) IM.empty
@@ -8736,6 +8810,659 @@ pr460TailWrapperChecks = do
   check "T9 blocked f in blockedIds prevents exposeWorkerAlias duplication" True (hasLetNamed 91802 t9BlockedF)
   check "T9 blocked captured var in value prevents exposeWorkerAlias duplication" True (hasLetNamed 91802 t9BlockedCap)
   check "T9 blocked f remains intact across post-spec iterations" True (hasLetNamed 91802 t9PostSpec)
+
+  -- =========================================================================
+  -- T10 (5B-3 audit): Capture-avoiding substituteAtomUsed/Core, O(1)-stack CLet spine & blocked parity
+  -- =========================================================================
+  let t10X = name 91900
+      t10Y = name 91901
+      t10Z = name 91902
+      t10S = name 91903
+      t10J = name 91904
+      t10Cap term = O.substituteAtomUsed t10X (IR.CVar t10Y) (O.indexUses term)
+      t10CapCore term = O.substituteAtomCore t10X (IR.CVar t10Y) term
+      t10IsNothing res = case res of
+        T.Nothing -> True
+        T.Just _ -> False
+      t10IsJust res = not (t10IsNothing res)
+      t10CheckBoth label expectJust term = do
+        check ("T10 UseTree " ++ label) expectJust (t10IsJust (t10Cap term))
+        check ("T10 CoreExpr " ++ label) expectJust (t10IsJust (t10CapCore term))
+  t10CheckBoth "UseAbs capture refused" False (lamE t10Y (IR.CVar t10X))
+  t10CheckBoth "UseLet capture refused" False (letE t10Y (intLit 1) (prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y]))
+  t10CheckBoth "UseRec capture refused" False (letRecE [(t10Y, IR.CVar t10Y)] (prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y]))
+  t10CheckBoth "UseCase field capture refused" False (caseE (IR.CVar t10S) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just t10Y]) (prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y])])
+  t10CheckBoth "UseCase subject binder capture refused" False (IR.CCase (IR.CVar t10S) (T.Just t10Y) IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "Box" [T.Nothing]) (prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y])])
+  t10CheckBoth "UseCase subject binder non-capture when pattern shadows target" True (IR.CCase (IR.CVar t10S) (T.Just t10Y) IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just t10X]) (prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y])])
+  t10CheckBoth "UseJoin param capture refused" False (IR.CJoin IR.JoinPure t10J [(IR.RepPtr, t10Y)] (prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y]) (IR.CJump t10J [intLit 1]))
+  t10CheckBoth "UseJoin label capture refused" False (IR.CJoin IR.JoinPure t10Y [(IR.RepPtr, t10Z)] (intLit 1) (IR.CVar t10X))
+  t10CheckBoth "UseJoinRec param capture refused" False (IR.CJoinRec IR.JoinPure [(t10J, [(IR.RepPtr, t10Y)], prim T.PAddInt [IR.CVar t10X, IR.CVar t10Y])] (IR.CJump t10J [intLit 1]))
+  t10CheckBoth "UseJoinRec label capture refused" False (IR.CJoinRec IR.JoinPure [(t10Y, [(IR.RepPtr, t10Z)], intLit 1)] (IR.CVar t10X))
+  t10CheckBoth "positive control non-capturing UseAbs substitutes" True (lamE t10Z (IR.CVar t10X))
+  let (t10BetaKept, _) = O.rewriteApplicationWithBlocked IS.empty True (O.indexUses (appE (lamE t10X (lamE t10Y (IR.CVar t10X))) (IR.CVar t10Y))) (O.indexUses (lamE t10X (lamE t10Y (IR.CVar t10X)))) (O.indexUses (IR.CVar t10Y))
+  check "T10 rewriteApplicationWithBlocked preserves let on capture" True (hasLetNamed 91900 (O.useTerm t10BetaKept))
+  let t10BlkSt = O.TailState 0 (IS.singleton 91900) IM.empty
+      (_, t10CheckedAppSt) =
+        O.rewriteCheckedApplication
+          t10BlkSt
+          t10BlkSt
+          (O.indexUses (lamE t10X (prim T.PAddInt [IR.CVar t10X, intLit 1])))
+          (O.indexUses (IR.CVar t10Y))
+  check "T10 rewriteCheckedApplication propagates blocked to target var" True (IS.member 91901 (O.tailBlocked t10CheckedAppSt))
+  let t10W = name 91905
+      t10QueuedBlockedProg =
+        letE t10Z (lamE t10W (lamE t10X (prim T.PAddInt [IR.CVar t10W, IR.CVar t10X]))) (appE (appE (IR.CVar t10Z) (intLit 0)) (IR.CVar t10Y))
+      (t10SpineSt, _) = O.runFresh (O.passSpineCheckedWith (O.TailState 0 (IS.singleton 91900) IM.empty) t10QueuedBlockedProg) 98500
+      (_, t10MatTreeSt) = O.materializeSpineWithState t10SpineSt
+      (_, t10MatTermSt) = O.materializeSpineTermWithState t10SpineSt
+  check "T10 materializeSpineWithState propagates blocked across nested queued beta" True (IS.member 91901 (O.tailBlocked t10MatTreeSt))
+  check "T10 materializeSpineTermWithState propagates blocked across nested queued beta" True (IS.member 91901 (O.tailBlocked t10MatTermSt))
+  let t10Deep = foldl (\acc i -> letE (name i) (intLit 0) acc) (IR.CVar t10X) [100000 .. 134999]
+      t10DeepUse =
+        foldl
+          (\acc i -> let next = O.useLetRep (name i) IR.RepPtr (O.indexUses (intLit 0)) acc in seq (O.countIndex next) next)
+          (O.indexUses (IR.CVar t10X))
+          [100000 .. 134999]
+      t10DeepRes = O.substituteAtomUsed t10X (IR.CVar t10Y) t10DeepUse
+      t10DeepCoreRes = t10CapCore t10Deep
+      t10DeepLeaf (IR.CLet _ _ _ body) = t10DeepLeaf body
+      t10DeepLeaf e = e
+  check "T10 35000-deep CLet spine substitutes cleanly and forces countIndex" True $ case t10DeepRes of
+    T.Just tr ->
+      O.useCount t10Y tr == 1
+        && O.useCount t10X tr == 0
+        && case t10DeepLeaf (O.useTerm tr) of
+          IR.CVar n -> O.nameId n == 91901
+          _ -> False
+    T.Nothing -> False
+  check "T10 35000-deep CLet spine CoreExpr substitutes cleanly" True $ case t10DeepCoreRes of
+    T.Just e -> case t10DeepLeaf e of
+      IR.CVar n -> O.nameId n == 91901
+      _ -> False
+    T.Nothing -> False
+
+  -- =========================================================================
+  -- T10b (PR #505 R2 Astra Max audit):
+  --   P1 #1 moveSingleUseWithBlocked (direct + queued + mixed-binding guard),
+  --   P1 #2 constructor field simultaneous scoping & binder uniqueness (UseTree + CoreExpr),
+  --   P1 #4 dead-arg first-error parity (UseTree + CoreExpr),
+  --   P2 disjoint-subtree & raw-vs-checked contraction scope.
+  -- =========================================================================
+  let collectBinderIds :: IR.CoreExpr -> [H.Int]
+      collectBinderIds expr = case expr of
+        IR.CLam b _ body -> O.nameId b : collectBinderIds body
+        IR.CApp f a -> collectBinderIds f ++ collectBinderIds a
+        IR.CLet b _ rhs body -> O.nameId b : collectBinderIds rhs ++ collectBinderIds body
+        IR.CLetRec ds body -> concatMap (\(b, _, r) -> O.nameId b : collectBinderIds r) ds ++ collectBinderIds body
+        IR.CCase s mb _ alts ->
+          collectBinderIds s
+            ++ (case mb of T.Nothing -> []; T.Just m -> [O.nameId m])
+            ++ concatMap (\(IR.CoreAlt pat b) -> map O.nameId (X.patternNames pat) ++ collectBinderIds b) alts
+        IR.CJoin _ j ps rhs body ->
+          O.nameId j : map (O.nameId . snd) ps ++ collectBinderIds rhs ++ collectBinderIds body
+        IR.CJoinRec _ defs body ->
+          concatMap (\(j, ps, r) -> O.nameId j : map (O.nameId . snd) ps ++ collectBinderIds r) defs ++ collectBinderIds body
+        IR.CJump _ args -> concatMap collectBinderIds args
+        _ -> []
+      hasDuplicateBinders :: IR.CoreExpr -> Bool
+      hasDuplicateBinders expr =
+        let bs = collectBinderIds expr
+         in length bs /= Set.size (Set.fromList bs)
+      freeVarIdSet :: IR.CoreExpr -> Set.Set H.Int
+      freeVarIdSet expr = case expr of
+        IR.CVar n -> Set.singleton (O.nameId n)
+        IR.CLam b _ body -> Set.delete (O.nameId b) (freeVarIdSet body)
+        IR.CApp f a -> Set.union (freeVarIdSet f) (freeVarIdSet a)
+        IR.CLet b _ rhs body -> Set.union (freeVarIdSet rhs) (Set.delete (O.nameId b) (freeVarIdSet body))
+        IR.CLetRec ds body ->
+          let bound = Set.fromList (map (\(b, _, _) -> O.nameId b) ds)
+           in Set.difference (Set.unions (freeVarIdSet body : map (\(_, _, r) -> freeVarIdSet r) ds)) bound
+        IR.CCase s mb _ alts ->
+          let mbDel = case mb of T.Nothing -> id; T.Just m -> Set.delete (O.nameId m)
+              altFree (IR.CoreAlt pat b) = Set.difference (freeVarIdSet b) (Set.fromList (map O.nameId (X.patternNames pat)))
+           in Set.union (freeVarIdSet s) (mbDel (Set.unions (map altFree alts)))
+        IR.CJoin _ j ps rhs body ->
+          Set.union
+            (Set.difference (freeVarIdSet rhs) (Set.fromList (map (O.nameId . snd) ps)))
+            (Set.delete (O.nameId j) (freeVarIdSet body))
+        IR.CJoinRec _ defs body ->
+          let jBound = Set.fromList (map (\(j, _, _) -> O.nameId j) defs)
+              defFree (_, ps, r) = Set.difference (freeVarIdSet r) (Set.fromList (map (O.nameId . snd) ps))
+           in Set.difference (Set.unions (freeVarIdSet body : map defFree defs)) jBound
+        IR.CJump j args -> Set.unions (Set.singleton (O.nameId j) : map freeVarIdSet args)
+        _ -> Set.empty
+      containsCase :: IR.CoreExpr -> Bool
+      containsCase expr = case expr of
+        IR.CCase _ _ _ _ -> True
+        IR.CLam _ _ b -> containsCase b
+        IR.CApp f a -> containsCase f || containsCase a
+        IR.CLet _ _ r b -> containsCase r || containsCase b
+        IR.CLetRec ds b -> any (\(_, _, r) -> containsCase r) ds || containsCase b
+        IR.CJoin _ _ _ r b -> containsCase r || containsCase b
+        IR.CJoinRec _ ds b -> any (\(_, _, r) -> containsCase r) ds || containsCase b
+        IR.CJump _ args -> any containsCase args
+        _ -> False
+  -- P1 #1: moveSingleUseWithBlocked direct & queued paths preserve blocked y and keep outer let y shared.
+  let msuY = name 91910
+      msuZ = name 91911
+      msuB = name 91912
+      msuX = name 91913
+      msuG = name 91914
+      msuQ = name 91915
+      msuW = name 91916
+      msuM = name 91917
+      msuInnerDirect =
+        letE msuB (appsE (IR.CCon "Pair") [IR.CVar msuY, appE (IR.CVar msuG) (intLit 0)]) $
+          caseE (IR.CVar msuB)
+            [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just msuX, T.Nothing]) (appsE (IR.CCon "Pair") [IR.CVar msuX, IR.CVar msuX])]
+      msuDirectWrapped = letE msuY (lamE msuZ (IR.CVar msuZ)) msuInnerDirect
+      -- Queued path (`legacy == False`, `not (IM.null replacements)`):
+      -- inner `let q = 7` queues `RepeatReplacement 7` with `legacy = False`,
+      -- forcing `delayCheckedSpineWith` into the queued `moveSingleUseWithBlocked` branch.
+      msuQueuedWrapped =
+        letE msuY (lamE msuZ (IR.CVar msuZ)) $
+          letE msuB (appsE (IR.CCon "Pair") [IR.CVar msuY, appE (IR.CVar msuG) (intLit 0)]) $
+            letE msuQ (intLit 7) $
+              caseE (IR.CVar msuB)
+                [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just msuX, T.Nothing])
+                  (appsE (IR.CCon "Pair") [IR.CVar msuX, appsE (IR.CCon "Pair") [IR.CVar msuX, IR.CVar msuQ]])]
+      msuInitSt = O.TailState 0 (IS.singleton 91913) IM.empty
+      (msuSpD, _) = O.runFresh (O.passSpineCheckedWith msuInitSt msuInnerDirect) 98600
+      (msuTreeD, msuStTreeD) = O.materializeSpineWithState msuSpD
+      (msuTermD, msuStTermD) = O.materializeSpineTermWithState msuSpD
+      (msuSpDW, _) = O.runFresh (O.passSpineCheckedWith msuInitSt msuDirectWrapped) 98620
+      (msuTreeDW, msuStTreeDW) = O.materializeSpineWithState msuSpDW
+      (msuTermDW, msuStTermDW) = O.materializeSpineTermWithState msuSpDW
+      (msuSpQW, _) = O.runFresh (O.passSpineCheckedWith msuInitSt msuQueuedWrapped) 98640
+      (msuTreeQW, msuStTreeQW) = O.materializeSpineWithState msuSpQW
+      (msuTermQW, msuStTermQW) = O.materializeSpineTermWithState msuSpQW
+      msuMixedCase =
+        IR.CCase (IR.CVar msuB) (T.Just msuM) IR.RepPtr
+          [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just msuX, T.Nothing]) (appsE (IR.CCon "Pair") [IR.CVar msuM, IR.CVar msuX])]
+      msuMixedRes =
+        O.moveSingleUseWithBlocked
+          (IS.singleton 91917)
+          msuB
+          (O.indexUses (appsE (IR.CCon "Pair") [IR.CVar msuY, appE (IR.CVar msuG) (intLit 0)]))
+          (O.indexUses msuMixedCase)
+  check "T10b P1#1 direct moveSingleUse marks y blocked (UseTree)" True (IS.member 91910 (O.tailBlocked msuStTreeD))
+  check "T10b P1#1 direct moveSingleUse marks y blocked (CoreExpr)" True (IS.member 91910 (O.tailBlocked msuStTermD))
+  check "T10b P1#1 direct moveSingleUse yields Pair y y" True
+    (X.equalErased (appsE (IR.CCon "Pair") [IR.CVar msuY, IR.CVar msuY]) (O.useTerm msuTreeD)
+      && X.equalErased (O.useTerm msuTreeD) msuTermD)
+  check "T10b P1#1 direct outer let y stays shared and blocked (UseTree)" True
+    (IS.member 91910 (O.tailBlocked msuStTreeDW) && hasLetNamed 91910 (O.useTerm msuTreeDW) && not (containsCase (O.useTerm msuTreeDW)) && not (hasDuplicateBinders (O.useTerm msuTreeDW)))
+  check "T10b P1#1 direct outer let y stays shared and blocked (CoreExpr)" True
+    (IS.member 91910 (O.tailBlocked msuStTermDW) && hasLetNamed 91910 msuTermDW && not (containsCase msuTermDW) && not (hasDuplicateBinders msuTermDW))
+  check "T10b P1#1 queued outer let y stays shared and blocked (UseTree)" True
+    (IS.member 91910 (O.tailBlocked msuStTreeQW) && hasLetNamed 91910 (O.useTerm msuTreeQW) && not (containsCase (O.useTerm msuTreeQW)) && not (hasDuplicateBinders (O.useTerm msuTreeQW)))
+  check "T10b P1#1 queued outer let y stays shared and blocked (CoreExpr)" True
+    (IS.member 91910 (O.tailBlocked msuStTermQW) && hasLetNamed 91910 msuTermQW && not (containsCase msuTermQW) && not (hasDuplicateBinders msuTermQW))
+  check "T10b P1#1 moveSingleUseWithBlocked enforces mixed-binding guard" True
+    (case msuMixedRes of T.Nothing -> True; T.Just _ -> False)
+
+  -- P1 #2: constructor field simultaneous scoping, no fallthrough on refusal, and binder uniqueness.
+  let scF = name 91920
+      scX = name 91921
+      scY = name 91922
+      -- Shadowing #1: `case f 1 x of Pair x y -> y; _ -> 999` with `f := CCon "Pair"`
+      scShadowCase =
+        caseE
+          (appsE (IR.CVar scF) [intLit 1, IR.CVar scX])
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just scX, T.Just scY]) (IR.CVar scY),
+            IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 999)
+          ]
+      (scSubChecked, _) = O.runFresh (O.substituteUsedFor True scF (IR.CCon "Pair") (O.indexUses scShadowCase)) 98700
+      scPairSubj = appsE (IR.CCon "Pair") [intLit 1, IR.CVar scX]
+      scPairAlts =
+        [ IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just scX, T.Just scY]) (IR.CVar scY),
+          IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 999)
+        ]
+      (scCoreShadow, _) = O.contractSubstCoreCase IS.empty scPairSubj T.Nothing IR.RepPtr scPairAlts
+      -- Shadowing #2: `case Box x as x of Box y -> y`
+      scMbSubj = appE (IR.CCon "Box") (IR.CVar scX)
+      scMbAlts = [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just scY]) (IR.CVar scY)]
+      scMbTreeAlts = [(T.XConstructorPattern "Box" [T.Just scY], O.indexUses (IR.CVar scY))]
+      (scTreeMbShadow, _) = O.contractSubstCase IS.empty (O.indexUses scMbSubj) (T.Just scX) IR.RepPtr scMbTreeAlts
+      (scCoreMbShadow, _) = O.contractSubstCoreCase IS.empty scMbSubj (T.Just scX) IR.RepPtr scMbAlts
+      -- All-distinct IDs binder uniqueness: `let f = \u -> Box (\k -> k) in case f 0 as w of Box a -> Pair w a`
+      buF = name 91930
+      buU = name 91931
+      buK = name 91932
+      buW = name 91933
+      buA = name 91934
+      buProg =
+        letE buF (lamE buU (appE (IR.CCon "Box") (lamE buK (IR.CVar buK)))) $
+          IR.CCase (appE (IR.CVar buF) (intLit 0)) (T.Just buW) IR.RepPtr
+            [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just buA]) (appsE (IR.CCon "Pair") [IR.CVar buW, IR.CVar buA])]
+      (buSpine, _) = O.runFresh (O.passSpineCheckedWith (O.TailState 0 IS.empty IM.empty) buProg) 98750
+      (buTree, _) = O.materializeSpineWithState buSpine
+      (buTerm, _) = O.materializeSpineTermWithState buSpine
+      -- All-distinct IDs default binder + live subject binder on non-atomic subject:
+      buD = name 91935
+      buDefSubj = appE (IR.CCon "Box") (lamE buK (IR.CVar buK))
+      buDefAlts = [IR.CoreAlt (T.XDefaultPattern (T.Just buD)) (appsE (IR.CCon "Pair") [IR.CVar buW, IR.CVar buD])]
+      buDefTreeAlts = [(T.XDefaultPattern (T.Just buD), O.indexUses (appsE (IR.CCon "Pair") [IR.CVar buW, IR.CVar buD]))]
+      (buDefTree, _) = O.contractSubstCase IS.empty (O.indexUses buDefSubj) (T.Just buW) IR.RepPtr buDefTreeAlts
+      (buDefCore, _) = O.contractSubstCoreCase IS.empty buDefSubj (T.Just buW) IR.RepPtr buDefAlts
+      -- Positive controls: dead mb contracts cleanly; live mb + atomic field contracts cleanly.
+      buDeadMbAlts = [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just buA]) (IR.CVar buA)]
+      buDeadMbTreeAlts = [(T.XConstructorPattern "Box" [T.Just buA], O.indexUses (IR.CVar buA))]
+      (buDeadMbTree, _) = O.contractSubstCase IS.empty (O.indexUses buDefSubj) (T.Just buW) IR.RepPtr buDeadMbTreeAlts
+      (buDeadMbCore, _) = O.contractSubstCoreCase IS.empty buDefSubj (T.Just buW) IR.RepPtr buDeadMbAlts
+      buV = name 91936
+      buAtomSubj = appE (IR.CCon "Box") (IR.CVar buV)
+      buAtomAlts = [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just buA]) (appsE (IR.CCon "Pair") [IR.CVar buW, IR.CVar buA])]
+      buAtomTreeAlts = [(T.XConstructorPattern "Box" [T.Just buA], O.indexUses (appsE (IR.CCon "Pair") [IR.CVar buW, IR.CVar buA]))]
+      (buAtomTree, _) = O.contractSubstCase IS.empty (O.indexUses buAtomSubj) (T.Just buW) IR.RepPtr buAtomTreeAlts
+      (buAtomCore, _) = O.contractSubstCoreCase IS.empty buAtomSubj (T.Just buW) IR.RepPtr buAtomAlts
+  check "T10b P1#2 Pair x y shadowing preserves CCase, outer x, and does not fall through (UseTree)" True
+    (containsCase (O.useTerm scSubChecked) && freeVarIdSet (O.useTerm scSubChecked) == Set.singleton 91921)
+  check "T10b P1#2 Pair x y shadowing preserves CCase, outer x, and does not fall through (CoreExpr)" True
+    (containsCase scCoreShadow && freeVarIdSet scCoreShadow == Set.singleton 91921)
+  check "T10b P1#2 Box x as x subject capture preserves CCase and outer x (UseTree)" True
+    (containsCase (O.useTerm scTreeMbShadow) && freeVarIdSet (O.useTerm scTreeMbShadow) == Set.singleton 91921)
+  check "T10b P1#2 Box x as x subject capture preserves CCase and outer x (CoreExpr)" True
+    (containsCase scCoreMbShadow && freeVarIdSet scCoreMbShadow == Set.singleton 91921)
+  check "T10b P1#2 distinct-ID live mb + non-atomic field keeps CCase, unique binders, closed free vars (UseTree)" True
+    (containsCase (O.useTerm buTree) && not (hasDuplicateBinders (O.useTerm buTree)) && Set.null (freeVarIdSet (O.useTerm buTree)))
+  check "T10b P1#2 distinct-ID live mb + non-atomic field keeps CCase, unique binders, closed free vars (CoreExpr)" True
+    (containsCase buTerm && not (hasDuplicateBinders buTerm) && Set.null (freeVarIdSet buTerm))
+  check "T10b P1#2 distinct-ID live mb + live default binder on non-atomic subject keeps CCase & unique binders" True
+    (containsCase (O.useTerm buDefTree) && containsCase buDefCore && not (hasDuplicateBinders (O.useTerm buDefTree)) && not (hasDuplicateBinders buDefCore))
+  check "T10b P1#2 positive control: dead mb contracts single copy with unique binders" True
+    (not (containsCase (O.useTerm buDeadMbTree)) && not (containsCase buDeadMbCore) && not (hasDuplicateBinders (O.useTerm buDeadMbTree)) && not (hasDuplicateBinders buDeadMbCore))
+  check "T10b P1#2 positive control: live mb + atomic field contracts cleanly with exact free var v" True
+    (not (containsCase (O.useTerm buAtomTree))
+      && not (containsCase buAtomCore)
+      && not (hasDuplicateBinders (O.useTerm buAtomTree))
+      && not (hasDuplicateBinders buAtomCore)
+      && freeVarIdSet (O.useTerm buAtomTree) == Set.singleton 91936
+      && freeVarIdSet buAtomCore == Set.singleton 91936)
+
+  -- P1 #4: dead-arg first-error order parity between UseTree and CoreExpr.
+  do
+    let dF = name 91940
+        dX = name 91941
+        deadLam = O.indexUses (lamE dX (intLit 1))
+        liveLam = O.indexUses (lamE dX (IR.CVar dX))
+        lateArg = O.UseTree (error "late") M.empty O.UseLeaf
+        callTree = O.useApp (O.indexUses (IR.CVar dF)) lateArg
+        deadRep = IM.singleton 91940 (O.QueuedReplacements [deadLam])
+        liveRep = IM.singleton 91940 (O.QueuedReplacements [liveLam])
+        (deadResTree, _, _) = O.materializeSpineTree IS.empty deadRep callTree
+        (deadResTerm, _, _) = O.materializeTreeToTerm IS.empty deadRep callTree
+    check "T10b P1#4 dead-arg does not force late CoreExpr (UseTree)" True (X.equalErased (intLit 1) (O.useTerm deadResTree))
+    check "T10b P1#4 dead-arg does not force late CoreExpr (CoreExpr)" True (X.equalErased (intLit 1) deadResTerm)
+    liveTreeErr <- try (evaluate (O.useTerm ((\(t, _, _) -> t) (O.materializeSpineTree IS.empty liveRep callTree)))) :: IO (Either ErrorCall IR.CoreExpr)
+    liveTermErr <- try (evaluate ((\(t, _, _) -> t) (O.materializeTreeToTerm IS.empty liveRep callTree))) :: IO (Either ErrorCall IR.CoreExpr)
+    check "T10b P1#4 live-arg forces late error (UseTree)" True (either (("late" `isInfixOf`) . displayException) (const False) liveTreeErr)
+    check "T10b P1#4 live-arg forces late error (CoreExpr)" True (either (("late" `isInfixOf`) . displayException) (const False) liveTermErr)
+
+  -- P2: disjoint subtree preservation across raw and checked materialization / substitution.
+  let p2F = name 91950
+      p2Z = name 91951
+      p2W = name 91952
+      p2BetaRight = appE (lamE p2Z (IR.CVar p2Z)) (intLit 1)
+      p2DisjointExpr = appsE (IR.CCon "Pair") [IR.CVar p2F, p2BetaRight]
+      p2ExpectedDisjoint = appsE (IR.CCon "Pair") [intLit 7, p2BetaRight]
+      p2DisjointTree = O.indexUses p2DisjointExpr
+      p2MapRep = M.singleton p2F [O.indexUses (intLit 7)]
+      p2IntRep = IM.singleton 91950 [O.indexUses (intLit 7)]
+      p2SpineRep = IM.singleton 91950 (O.QueuedReplacements [O.indexUses (intLit 7)])
+      p2RawMat = O.useTerm (fst (O.materializeBodyWith False p2MapRep p2DisjointTree))
+      p2ChkMat = O.useTerm (fst (O.materializeBodyWith True p2MapRep p2DisjointTree))
+      p2IntMat = O.useTerm (fst (O.materializeBodyInt p2IntRep p2DisjointTree))
+      (p2SpTree, _, _) = O.materializeSpineTree IS.empty p2SpineRep p2DisjointTree
+      (p2SpTerm, _, _) = O.materializeTreeToTerm IS.empty p2SpineRep p2DisjointTree
+      (p2SubRaw, _) = O.runFresh (O.substituteUsed p2F (intLit 7) p2DisjointTree) 98800
+      (p2SubChk, _) = O.runFresh (O.substituteUsedFor True p2F (intLit 7) p2DisjointTree) 98800
+      -- Contrast: rewritten left redex contracts on checked paths, stays uncontracted on raw paths,
+      -- while disjoint right beta redex stays untouched on ALL paths.
+      p2MixedExpr = appsE (IR.CCon "Pair") [appE (lamE p2W (IR.CVar p2W)) (IR.CVar p2F), p2BetaRight]
+      p2MixedRawExpected = appsE (IR.CCon "Pair") [appE (lamE p2W (IR.CVar p2W)) (intLit 7), p2BetaRight]
+      p2MixedTree = O.indexUses p2MixedExpr
+      p2MixedRawMat = O.useTerm (fst (O.materializeBodyWith False p2MapRep p2MixedTree))
+      p2MixedChkMat = O.useTerm (fst (O.materializeBodyWith True p2MapRep p2MixedTree))
+      p2MixedIntMat = O.useTerm (fst (O.materializeBodyInt p2IntRep p2MixedTree))
+      (p2MixedSpTree, _, _) = O.materializeSpineTree IS.empty p2SpineRep p2MixedTree
+      (p2MixedSpTerm, _, _) = O.materializeTreeToTerm IS.empty p2SpineRep p2MixedTree
+      (p2MixedSubRaw, _) = O.runFresh (O.substituteUsed p2F (intLit 7) p2MixedTree) 98810
+      (p2MixedSubChk, _) = O.runFresh (O.substituteUsedFor True p2F (intLit 7) p2MixedTree) 98810
+  check "T10b P2 disjoint right beta preserved by raw materializeBodyWith False" True (X.equalErased p2ExpectedDisjoint p2RawMat)
+  check "T10b P2 disjoint right beta preserved by checked materializeBodyWith True" True (X.equalErased p2ExpectedDisjoint p2ChkMat)
+  check "T10b P2 disjoint right beta preserved by materializeBodyInt" True (X.equalErased p2ExpectedDisjoint p2IntMat)
+  check "T10b P2 disjoint right beta preserved by materializeSpineTree" True (X.equalErased p2ExpectedDisjoint (O.useTerm p2SpTree))
+  check "T10b P2 disjoint right beta preserved by materializeTreeToTerm" True (X.equalErased p2ExpectedDisjoint p2SpTerm)
+  check "T10b P2 disjoint right beta preserved by raw substituteUsed" True (X.equalErased p2ExpectedDisjoint (O.useTerm p2SubRaw))
+  check "T10b P2 disjoint right beta preserved by checked substituteUsedFor True" True (X.equalErased p2ExpectedDisjoint (O.useTerm p2SubChk))
+  check "T10b P2 raw paths leave rewritten left beta uncontracted" True
+    (X.equalErased p2MixedRawExpected p2MixedRawMat && X.equalErased p2MixedRawExpected (O.useTerm p2MixedSubRaw))
+  check "T10b P2 checked paths contract rewritten left beta while preserving disjoint right beta" True
+    (X.equalErased p2ExpectedDisjoint p2MixedChkMat
+      && X.equalErased p2ExpectedDisjoint p2MixedIntMat
+      && X.equalErased p2ExpectedDisjoint (O.useTerm p2MixedSpTree)
+      && X.equalErased p2ExpectedDisjoint p2MixedSpTerm
+      && X.equalErased p2ExpectedDisjoint (O.useTerm p2MixedSubChk))
+
+  -- =========================================================================
+  -- T10c (PR #505 R3/R5 Astra Max closure):
+  --   P0 closed distinct-ID queued-materialization count re-entry (CLet 3/4/5 uses,
+  --      single-member CLetRec, count 1->0/2/3+, newly blocked y),
+  --   P1 #2 constructor selector dead-field argument laziness (2-field & 3-field, UseTree & CoreExpr),
+  --   P1 #3a/b unified coreFreeIdsStrict dead-binder laziness, CJump UseTree parity,
+  --      and 3-field Core selector left-to-right CApp first-error parity (preserving applicationFree),
+  --   P2 #1 rewriteUsedForWithBlocked {unrelated} False never contracts.
+  -- =========================================================================
+  -- P0: Closed all-distinct-ID inputs through passSpineCheckedWith -> BOTH materializeSpine*WithState
+  let checkClosedUnique label initSt prog checkRes = do
+        let (sp, _) = O.runFresh (O.passSpineCheckedWith initSt prog) 99000
+            (tr, stTr) = O.materializeSpineWithState sp
+            (tm, stTm) = O.materializeSpineTermWithState sp
+        check (label ++ " UseTree closed (freeVarIdSet == empty)") Set.empty (freeVarIdSet (O.useTerm tr))
+        check (label ++ " CoreExpr closed (freeVarIdSet == empty)") Set.empty (freeVarIdSet tm)
+        check (label ++ " UseTree unique binders") False (hasDuplicateBinders (O.useTerm tr))
+        check (label ++ " CoreExpr unique binders") False (hasDuplicateBinders tm)
+        check (label ++ " UseTree/CoreExpr parity") True (X.equalErased (O.useTerm tr) tm)
+        checkRes (O.useTerm tr, stTr) (tm, stTm)
+      p0Y = name 92500
+      p0Z = name 92501
+      p0F = name 92502
+      p0X = name 92503
+      mkIdLam i = lamE (name i) (var i)
+      mkUseTuple fName yName extraCount =
+        foldl
+          (\acc k -> appsE (IR.CCon "Pair") [acc, appE (IR.CVar fName) (mkIdLam (92520 + k))])
+          (appE (IR.CVar fName) (IR.CVar yName))
+          [1 .. extraCount]
+      -- Ordinary CLet with 3, 4, 5 uses of f (f = \x -> Pair x x raises y count 1 -> 2)
+      mkP0Let fBody extraCount =
+        letE p0Y (lamE p0Z (IR.CVar p0Z)) $
+          letE p0F (lamE p0X fBody) $
+            mkUseTuple p0F p0Y extraCount
+      -- Single-member CLetRec (legacy = False when keep == [])
+      mkP0Rec fBody =
+        letE p0Y (lamE p0Z (IR.CVar p0Z)) $
+          letRecE [(p0F, lamE p0X fBody)] $
+            appE (IR.CVar p0F) (IR.CVar p0Y)
+      p0Dup2 = appsE (IR.CCon "Pair") [IR.CVar p0X, IR.CVar p0X]
+      p0Dup3 = appsE (IR.CCon "Triple") [IR.CVar p0X, IR.CVar p0X, IR.CVar p0X]
+      p0Drop0 = intLit 1
+  checkClosedUnique "T10c P0 CLet 3-use (1->2)" O.emptyTailState (mkP0Let p0Dup2 2) (\_ _ -> pure ())
+  checkClosedUnique "T10c P0 CLet 4-use (1->2)" O.emptyTailState (mkP0Let p0Dup2 3) (\_ _ -> pure ())
+  checkClosedUnique "T10c P0 CLet 5-use (1->2)" O.emptyTailState (mkP0Let p0Dup2 4) (\_ _ -> pure ())
+  checkClosedUnique "T10c P0 CLet 4-use (1->0 dead)" O.emptyTailState (mkP0Let p0Drop0 3) $ \(tr, _) (tm, _) -> do
+    check "T10c P0 CLet 4-use (1->0) drops y (UseTree)" False (hasLetNamed 92500 tr)
+    check "T10c P0 CLet 4-use (1->0) drops y (CoreExpr)" False (hasLetNamed 92500 tm)
+  checkClosedUnique "T10c P0 CLet 4-use (1->3 multi)" O.emptyTailState (mkP0Let p0Dup3 3) (\_ _ -> pure ())
+  checkClosedUnique "T10c P0 single-member CLetRec (1->2)" O.emptyTailState (mkP0Rec p0Dup2) (\_ _ -> pure ())
+  checkClosedUnique "T10c P0 single-member CLetRec (1->0)" O.emptyTailState (mkP0Rec p0Drop0) $ \(tr, _) (tm, _) -> do
+    check "T10c P0 CLetRec (1->0) yields 1 (UseTree)" True (X.equalErased (intLit 1) tr)
+    check "T10c P0 CLetRec (1->0) yields 1 (CoreExpr)" True (X.equalErased (intLit 1) tm)
+  checkClosedUnique "T10c P0 single-member CLetRec (1->3)" O.emptyTailState (mkP0Rec p0Dup3) (\_ _ -> pure ())
+  -- Newly blocked y during materialization: outer param u is unblocked so f expands,
+  -- while inner param x is blocked -> copyIntBlockedMany blocks x' -> beta on `f 0 y`
+  -- newly marks y blocked -> re-entry sees blockedSelf and keeps outer `let y` shared
+  -- (both when y's count rises 1->2 AND when y's count stays 1->1!).
+  let p0U = name 92504
+      p0Keep1 = appsE (IR.CCon "Pair") [IR.CVar p0X, intLit 1]
+      mkP0BlkRec fBody =
+        letE p0Y (lamE p0Z (IR.CVar p0Z)) $
+          letRecE [(p0F, lamE p0U (lamE p0X fBody))] $
+            appsE (IR.CVar p0F) [intLit 0, IR.CVar p0Y]
+      mkP0BlkLet fBody extraCount =
+        letE p0Y (lamE p0Z (IR.CVar p0Z)) $
+          letE p0F (lamE p0U (lamE p0X fBody)) $
+            foldl
+              (\acc k -> appsE (IR.CCon "Pair") [acc, appsE (IR.CVar p0F) [intLit 0, mkIdLam (92540 + k)]])
+              (appsE (IR.CVar p0F) [intLit 0, IR.CVar p0Y])
+              [1 .. extraCount]
+  checkClosedUnique "T10c P0 newly blocked y via CLetRec (1->2)" (O.TailState 0 (IS.singleton 92503) IM.empty) (mkP0BlkRec p0Dup2) $ \(tr, stTr) (tm, stTm) -> do
+    check "T10c P0 CLetRec (1->2) newly blocked y marked blocked (UseTree)" True (IS.member 92500 (O.tailBlocked stTr))
+    check "T10c P0 CLetRec (1->2) newly blocked y marked blocked (CoreExpr)" True (IS.member 92500 (O.tailBlocked stTm))
+    check "T10c P0 CLetRec (1->2) newly blocked y keeps outer let y shared (UseTree)" True (hasLetNamed 92500 tr)
+    check "T10c P0 CLetRec (1->2) newly blocked y keeps outer let y shared (CoreExpr)" True (hasLetNamed 92500 tm)
+  checkClosedUnique "T10c P0 newly blocked y via CLetRec (1->1)" (O.TailState 0 (IS.singleton 92503) IM.empty) (mkP0BlkRec p0Keep1) $ \(tr, stTr) (tm, stTm) -> do
+    check "T10c P0 CLetRec (1->1) newly blocked y marked blocked (UseTree)" True (IS.member 92500 (O.tailBlocked stTr))
+    check "T10c P0 CLetRec (1->1) newly blocked y marked blocked (CoreExpr)" True (IS.member 92500 (O.tailBlocked stTm))
+    check "T10c P0 CLetRec (1->1) newly blocked y keeps outer let y shared (UseTree)" True (hasLetNamed 92500 tr)
+    check "T10c P0 CLetRec (1->1) newly blocked y keeps outer let y shared (CoreExpr)" True (hasLetNamed 92500 tm)
+  checkClosedUnique "T10c P0 newly blocked y via CLet 4-use (1->2)" (O.TailState 0 (IS.singleton 92503) IM.empty) (mkP0BlkLet p0Dup2 3) $ \(tr, stTr) (tm, stTm) -> do
+    check "T10c P0 CLet 4-use newly blocked y marked blocked (UseTree)" True (IS.member 92500 (O.tailBlocked stTr))
+    check "T10c P0 CLet 4-use newly blocked y marked blocked (CoreExpr)" True (IS.member 92500 (O.tailBlocked stTm))
+    check "T10c P0 CLet 4-use newly blocked y keeps outer let y shared (UseTree)" True (hasLetNamed 92500 tr)
+    check "T10c P0 CLet 4-use newly blocked y keeps outer let y shared (CoreExpr)" True (hasLetNamed 92500 tm)
+
+  -- P1 #2: Constructor selector dead-field laziness (2-field & 3-field, UseTree & CoreExpr)
+  do
+    let dfX = name 92700
+        dfY = name 92701
+        dfW = name 92702
+        dfPairSubj = appsE (IR.CCon "Pair") [intLit 1, error "late"]
+        dfPairAlts = [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just dfX, T.Just dfY]) (IR.CVar dfX)]
+        dfPairTreeAlts = [(T.XConstructorPattern "Pair" [T.Just dfX, T.Just dfY], O.indexUses (IR.CVar dfX))]
+        (dfPairTree, _) = O.contractSubstCase IS.empty (O.indexUses dfPairSubj) T.Nothing IR.RepPtr dfPairTreeAlts
+        (dfPairCore, _) = O.contractSubstCoreCase IS.empty dfPairSubj T.Nothing IR.RepPtr dfPairAlts
+        dfTriSubj = appsE (IR.CCon "Triple") [intLit 1, error "late", intLit 3]
+        dfTriBody = appsE (IR.CCon "Pair") [IR.CVar dfX, IR.CVar dfW]
+        dfTriAlts = [IR.CoreAlt (T.XConstructorPattern "Triple" [T.Just dfX, T.Just dfY, T.Just dfW]) dfTriBody]
+        dfTriTreeAlts = [(T.XConstructorPattern "Triple" [T.Just dfX, T.Just dfY, T.Just dfW], O.indexUses dfTriBody)]
+        (dfTriTree, _) = O.contractSubstCase IS.empty (O.indexUses dfTriSubj) T.Nothing IR.RepPtr dfTriTreeAlts
+        (dfTriCore, _) = O.contractSubstCoreCase IS.empty dfTriSubj T.Nothing IR.RepPtr dfTriAlts
+        -- Negative control: dead field ID y STILL blocks capture by a later live field w referencing outer y!
+        dfTriCapSubj = appsE (IR.CCon "Triple") [intLit 1, error "late", IR.CVar dfY]
+        (dfTriCapTree, _) = O.contractSubstCase IS.empty (O.indexUses dfTriCapSubj) T.Nothing IR.RepPtr dfTriTreeAlts
+        (dfTriCapCore, _) = O.contractSubstCoreCase IS.empty dfTriCapSubj T.Nothing IR.RepPtr dfTriAlts
+    check "T10c P1#2 2-field dead arg lazy (UseTree)" True (X.equalErased (intLit 1) (O.useTerm dfPairTree))
+    check "T10c P1#2 2-field dead arg lazy (CoreExpr)" True (X.equalErased (intLit 1) dfPairCore)
+    check "T10c P1#2 3-field dead arg lazy (UseTree)" True (X.equalErased (appsE (IR.CCon "Pair") [intLit 1, intLit 3]) (O.useTerm dfTriTree))
+    check "T10c P1#2 3-field dead arg lazy (CoreExpr)" True (X.equalErased (appsE (IR.CCon "Pair") [intLit 1, intLit 3]) dfTriCore)
+    check "T10c P1#2 3-field dead field still blocks later capture (UseTree)" True (containsCase (O.useTerm dfTriCapTree))
+    check "T10c P1#2 3-field dead field still blocks later capture (CoreExpr)" True (containsCase dfTriCapCore)
+
+  -- P1 #3a & #3b: unified coreFreeIdsStrict dead beta param laziness, CJump UseTree parity,
+  -- and 3-field Core selector left-to-right CApp first-error parity (preserving applicationFree).
+  do
+    let badParam = T.XName (error "id") "x"
+        deadBetaLam = lamE badParam (intLit 1)
+        deadBetaNestedLam = lamE badParam (lamE (name 92710) (var 92710))
+        (dbTree1, _) = O.contractSubstApp IS.empty (O.indexUses deadBetaLam) (O.indexUses (intLit 0))
+        (dbCore1, _) = O.contractSubstCoreApp IS.empty deadBetaLam (intLit 0)
+        (dbTree2, _) = O.contractSubstApp IS.empty (O.indexUses deadBetaNestedLam) (O.indexUses (intLit 0))
+        (dbCore2, _) = O.contractSubstCoreApp IS.empty deadBetaNestedLam (intLit 0)
+        cjX = name 92711
+        cjJ = name 92712
+        cjExpr = IR.CJump cjJ [IR.CVar cjX, error "late"]
+        lrK = appsE (IR.CCon "K") [intLit 1, intLit 2, intLit 3]
+        lrPat = T.XConstructorPattern "K" [T.Just cjX, T.Nothing, T.Nothing]
+        lrBody = appE (error "L") (error "R")
+        lrTreeSel = O.selectKnownConstructorWithMbBlocked IS.empty (O.indexUses lrK) T.Nothing [(lrPat, O.indexUses lrBody)]
+        lrCoreSel = O.contractSubstCoreCase IS.empty lrK T.Nothing IR.RepPtr [IR.CoreAlt lrPat lrBody]
+        expectErrStr label expected thunk = do
+          res <- try (evaluate thunk) :: IO (Either ErrorCall Bool)
+          case res of
+            Left e -> check label expected (takeWhile (/= '\n') (displayException e))
+            Right v -> fail (label ++ ": expected error " ++ expected ++ ", got " ++ show v)
+    check "T10c P1#3a dead beta bad param ID stays lazy (UseTree)" True (X.equalErased (intLit 1) (O.useTerm dbTree1))
+    check "T10c P1#3a dead beta bad param ID stays lazy (CoreExpr)" True (X.equalErased (intLit 1) dbCore1)
+    check "T10c P1#3a dead beta nested closed lam bad param ID stays lazy (UseTree)" True (X.equalErased (lamE (name 92710) (var 92710)) (O.useTerm dbTree2))
+    check "T10c P1#3a dead beta nested closed lam bad param ID stays lazy (CoreExpr)" True (X.equalErased (lamE (name 92710) (var 92710)) dbCore2)
+    expectErrStr "T10c P1#3a CJump UseTree forces late arg" "late"
+      (O.usesName cjX (O.indexUses cjExpr))
+    expectErrStr "T10c P1#3a CJump coreFreeIdsStrict matches UseTree late error" "late"
+      (O.freeIdsHas cjX (O.coreFreeIdsStrict cjExpr))
+    expectErrStr "T10c P1#3b 3-field UseTree selector forces L before R" "L"
+      (case lrTreeSel of T.Just (t, _) -> O.useCount cjX t == 0; T.Nothing -> False)
+    expectErrStr "T10c P1#3b 3-field CoreExpr selector forces L before R" "L"
+      (case lrCoreSel of (e, _) -> containsCase e)
+    expectErrStr "T10c P1#3b existing applicationFree right-first contract unchanged" "R"
+      (IM.null (O.applicationFree IS.empty IM.empty lrBody))
+
+  -- P2 #1: rewriteUsedForWithBlocked {unrelated} False never contracts (matches IS.empty False)
+  let p2RawF = name 92720
+      p2RawX = name 92721
+      p2RawLet = O.indexUses (letE p2RawF (lamE p2RawX (IR.CVar p2RawX)) (appE (IR.CVar p2RawF) (intLit 7)))
+      ((p2RawEmpty, _), _) = O.runFresh (O.rewriteUsedForWithBlocked IS.empty False p2RawLet) 99500
+      ((p2RawUnrel, _), _) = O.runFresh (O.rewriteUsedForWithBlocked (IS.singleton 99999) False p2RawLet) 99500
+      p2RawExpected = appE (lamE (name 99500) (var 99500)) (intLit 7)
+  check "T10c P2#1 rewriteUsedForWithBlocked IS.empty False leaves beta uncontracted" True (X.equalErased p2RawExpected (O.useTerm p2RawEmpty))
+  check "T10c P2#1 rewriteUsedForWithBlocked {unrelated} False leaves beta uncontracted" True (X.equalErased (O.useTerm p2RawEmpty) (O.useTerm p2RawUnrel))
+
+  -- =========================================================================
+  -- T10d (PR #505 R5 unified coreFreeIdsStrict closure):
+  --   1. Dead inner binder laziness including closed nested lambdas
+  --      (`(λp. λbad. λz. z) 0`, `(λp. λbad. 1) 0`, mid-list `Pair x bad -> x`,
+  --      and 3-field `K x _ _` body `CLet bad 0 (error "body")` / `CInt 7`);
+  --   2. O(N) time + O(1) C stack on 35k dependent `let z0=0; z1=z0; ...; zn=z(n-1) in zn`
+  --      chain (proves zero Θ(n^2) scope flush) and 35k nested single-alt CCase /
+  --      single-def CLetRec / single-def CJoinRec to miss leaf under 2 MiB stack.
+  -- =========================================================================
+  do
+    let expectErrStr label expected thunk = do
+          res <- try (evaluate thunk) :: IO (Either ErrorCall Bool)
+          case res of
+            Left e -> check label expected (takeWhile (/= '\n') (displayException e))
+            Right v -> fail (label ++ ": expected error " ++ expected ++ ", got " ++ show v)
+        t10dX = name 92800
+        t10dZ = name 92802
+        badBinder = T.XName (error "id") "x"
+        badParamP = T.XName (error "p-id") "p"
+        innerBadLam = lamE t10dX (lamE badBinder (intLit 1))
+        bothBadLam = lamE badParamP (lamE badBinder (intLit 1))
+        nestedClosedBadLam = lamE badParamP (lamE badBinder (lamE t10dZ (IR.CVar t10dZ)))
+        midListBadCase =
+          lamE badParamP $
+            caseE (intLit 0) [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just t10dZ, T.Just badBinder]) (IR.CVar t10dZ)]
+        isLam e = case e of IR.CLam _ _ _ -> True; _ -> False
+        (ibTree1, _) = O.contractSubstApp IS.empty (O.indexUses innerBadLam) (O.indexUses (intLit 0))
+        (ibCore1, _) = O.contractSubstCoreApp IS.empty innerBadLam (intLit 0)
+        (ibTree2, _) = O.contractSubstApp IS.empty (O.indexUses bothBadLam) (O.indexUses (intLit 0))
+        (ibCore2, _) = O.contractSubstCoreApp IS.empty bothBadLam (intLit 0)
+        (ibTree3, _) = O.contractSubstApp IS.empty (O.indexUses nestedClosedBadLam) (O.indexUses (intLit 0))
+        (ibCore3, _) = O.contractSubstCoreApp IS.empty nestedClosedBadLam (intLit 0)
+        (ibTree4, _) = O.contractSubstApp IS.empty (O.indexUses midListBadCase) (O.indexUses (intLit 0))
+        (ibCore4, _) = O.contractSubstCoreApp IS.empty midListBadCase (intLit 0)
+        k3Subj = appsE (IR.CCon "K") [intLit 1, intLit 2, intLit 3]
+        k3Pat = T.XConstructorPattern "K" [T.Just t10dX, T.Nothing, T.Nothing]
+        k3BadErrBody = letE badBinder (intLit 0) (error "body")
+        k3BadConstBody = letE badBinder (intLit 0) (intLit 7)
+        k3TreeErr = O.selectKnownConstructorWithMbBlocked IS.empty (O.indexUses k3Subj) T.Nothing [(k3Pat, O.indexUses k3BadErrBody)]
+        k3CoreErr = O.contractSubstCoreCase IS.empty k3Subj T.Nothing IR.RepPtr [IR.CoreAlt k3Pat k3BadErrBody]
+        (k3TreeConst, _) = O.contractSubstCase IS.empty (O.indexUses k3Subj) T.Nothing IR.RepPtr [(k3Pat, O.indexUses k3BadConstBody)]
+        (k3CoreConst, _) = O.contractSubstCoreCase IS.empty k3Subj T.Nothing IR.RepPtr [IR.CoreAlt k3Pat k3BadConstBody]
+    check "T10d P1#2 (\\p -> \\bad -> 1) 0 returns CLam without forcing bad (UseTree)" True (isLam (O.useTerm ibTree1))
+    check "T10d P1#2 (\\p -> \\bad -> 1) 0 returns CLam without forcing bad (CoreExpr)" True (isLam ibCore1)
+    check "T10d P1#2 (\\badP -> \\bad -> 1) 0 returns CLam without forcing either (UseTree)" True (isLam (O.useTerm ibTree2))
+    check "T10d P1#2 (\\badP -> \\bad -> 1) 0 returns CLam without forcing either (CoreExpr)" True (isLam ibCore2)
+    check "T10d P1#2 (\\badP -> \\bad -> \\z -> z) 0 returns CLam without forcing bad/badP (UseTree)" True (isLam (O.useTerm ibTree3))
+    check "T10d P1#2 (\\badP -> \\bad -> \\z -> z) 0 returns CLam without forcing bad/badP (CoreExpr)" True (isLam ibCore3)
+    check "T10d P1#2 (\\badP -> case 0 of Pair z bad -> z) 0 keeps mid-list bad lazy (UseTree)" True (containsCase (O.useTerm ibTree4))
+    check "T10d P1#2 (\\badP -> case 0 of Pair z bad -> z) 0 keeps mid-list bad lazy (CoreExpr)" True (containsCase ibCore4)
+    expectErrStr "T10d P1#2 3-field UseTree CLet bad 0 (error body) throws body before id" "body"
+      (case k3TreeErr of T.Just (t, _) -> O.useCount t10dX t == 0; T.Nothing -> False)
+    expectErrStr "T10d P1#2 3-field CoreExpr CLet bad 0 (error body) throws body before id" "body"
+      (case k3CoreErr of (e, _) -> containsCase e)
+    check "T10d P1#2 3-field CLet bad 0 7 returns CLet without forcing bad (UseTree)" True (not (containsCase (O.useTerm k3TreeConst)))
+    check "T10d P1#2 3-field CLet bad 0 7 returns CLet without forcing bad (CoreExpr)" True (not (containsCase k3CoreConst))
+    expectErrStr "T10d P1#2 coreFreeIdsStrict CLet bad 0 (error body) throws body before id" "body"
+      (IS.null (O.coreFreeIdsStrict k3BadErrBody))
+
+    -- 35k dependent chain `let z0=0; z1=z0; ...; z35000=z34999 in z35000` (O(N), closed)
+    -- and 35k nested single-alt CCase / single-def CLetRec / single-def CJoinRec to miss leaf
+    let mkDepChain k acc =
+          if k <= (0 :: H.Int)
+            then letE (name 140000) (intLit 0) acc
+            else
+              let rhs = var (140000 + k - 1)
+                  step = letE (name (140000 + k)) rhs acc
+                  k' = k - 1
+               in seq step (seq k' (mkDepChain k' step))
+        depChain35k = mkDepChain 35000 (var 175000)
+        mk35kCase k acc =
+          if k <= (0 :: H.Int)
+            then acc
+            else
+              let step = caseE (intLit 0) [IR.CoreAlt (T.XDefaultPattern T.Nothing) acc]
+                  k' = k - 1
+               in seq step (seq k' (mk35kCase k' step))
+        mk35kRec k acc =
+          if k <= (0 :: H.Int)
+            then acc
+            else
+              let step = letRecE [(name (180000 + k), intLit 0)] acc
+                  k' = k - 1
+               in seq step (seq k' (mk35kRec k' step))
+        mk35kJoinRec k acc =
+          if k <= (0 :: H.Int)
+            then acc
+            else
+              let step = IR.CJoinRec IR.JoinPure [(name (220000 + k), [], intLit 0)] acc
+                  k' = k - 1
+               in seq step (seq k' (mk35kJoinRec k' step))
+        nested35kCase = mk35kCase 35000 (intLit 1)
+        nested35kRec = mk35kRec 35000 (intLit 1)
+        nested35kJoinRec = mk35kJoinRec 35000 (intLit 1)
+    check "T10d O(N) 35k dependent let chain coreFreeIdsStrict empty" True (IS.null (O.coreFreeIdsStrict depChain35k))
+    check "T10d P2 35k single-alt CCase coreFreeIdsStrict empty" True (IS.null (O.coreFreeIdsStrict nested35kCase))
+    check "T10d P2 35k single-def CLetRec coreFreeIdsStrict empty" True (IS.null (O.coreFreeIdsStrict nested35kRec))
+    check "T10d P2 35k single-def CJoinRec coreFreeIdsStrict empty" True (IS.null (O.coreFreeIdsStrict nested35kJoinRec))
+
+    -- R6 list-spine first-error parity between contractSubstApp (UseTree) and
+    -- contractSubstCoreApp (CoreFreeWork) on normal, head-bottom, tail-bottom,
+    -- and dual-error inputs for CJoin, XConstructorPattern, CJump, CLetRec, CJoinRec.
+    let runDeadBetaTree b =
+          let (res, _) = O.contractSubstApp IS.empty (O.indexUses (lamE t10dX b)) (O.indexUses (intLit 0))
+           in case O.useTerm res of IR.CApp _ _ -> True; _ -> False
+        runDeadBetaCore b =
+          let (res, _) = O.contractSubstCoreApp IS.empty (lamE t10dX b) (intLit 0)
+           in case res of IR.CApp _ _ -> True; _ -> False
+        checkSpineErr label expected b = do
+          expectErrStr (label ++ " (UseTree)") expected (runDeadBetaTree b)
+          expectErrStr (label ++ " (CoreExpr)") expected (runDeadBetaCore b)
+        checkSpineOk label b = do
+          check (label ++ " contracts (UseTree)") False (runDeadBetaTree b)
+          check (label ++ " contracts (CoreExpr)") False (runDeadBetaCore b)
+        spJ = name 92850
+        spF = name 92851
+        spBadJ = T.XName (error "jid") "j"
+    -- 1. CJoin: normal, bad-ID preserved, head-bottom, tail-bottom, dual-error (params before rhs)
+    checkSpineOk "T10d R6 CJoin normal" (IR.CJoin IR.JoinPure spJ [(IR.RepPtr, t10dZ)] (IR.CVar t10dZ) (intLit 1))
+    checkSpineOk "T10d R6 CJoin bad-ID lazy on const rhs" (IR.CJoin IR.JoinPure spJ [(IR.RepPtr, badBinder)] (intLit 0) (intLit 1))
+    checkSpineErr "T10d R6 CJoin params error before rhs" "params" (IR.CJoin IR.JoinPure spJ (error "params") (error "rhs") (intLit 1))
+    checkSpineErr "T10d R6 CJoin tail error with bad head ID lazy" "tail" (IR.CJoin IR.JoinPure spJ ((IR.RepPtr, badBinder) : error "tail") (intLit 0) (intLit 1))
+    checkSpineErr "T10d R6 CJoin rhs error before param tail" "rhs" (IR.CJoin IR.JoinPure spJ ((IR.RepPtr, badBinder) : error "tail") (error "rhs") (intLit 1))
+    -- 2. XConstructorPattern: normal, bad-ID preserved, head-bottom, tail-bottom, dual-error
+    checkSpineOk "T10d R6 XConstructorPattern normal" (caseE (intLit 0) [IR.CoreAlt (T.XConstructorPattern "K" [T.Just t10dZ]) (IR.CVar t10dZ)])
+    checkSpineOk "T10d R6 XConstructorPattern bad-ID lazy on const body" (caseE (intLit 0) [IR.CoreAlt (T.XConstructorPattern "K" [T.Just badBinder]) (intLit 1)])
+    checkSpineErr "T10d R6 XConstructorPattern fields error before body" "fields" (caseE (intLit 0) [IR.CoreAlt (T.XConstructorPattern "K" (error "fields")) (error "body")])
+    checkSpineErr "T10d R6 XConstructorPattern fields tail error with bad head ID lazy" "ftail" (caseE (intLit 0) [IR.CoreAlt (T.XConstructorPattern "K" (T.Just badBinder : error "ftail")) (intLit 1)])
+    checkSpineErr "T10d R6 XConstructorPattern body error before fields tail" "body" (caseE (intLit 0) [IR.CoreAlt (T.XConstructorPattern "K" (T.Just badBinder : error "ftail")) (error "body")])
+    -- 3. CJump: normal, args error before jid, jid error before arg0
+    checkSpineOk "T10d R6 CJump normal" (IR.CJoin IR.JoinPure spJ [(IR.RepPtr, t10dZ)] (IR.CVar t10dZ) (IR.CJump spJ [intLit 1]))
+    checkSpineErr "T10d R6 CJump args error before jid" "args" (IR.CJump spBadJ (error "args"))
+    checkSpineErr "T10d R6 CJump jid error on empty args" "jid" (IR.CJump spBadJ [])
+    checkSpineErr "T10d R6 CJump jid error before arg0" "jid" (IR.CJump spBadJ (error "arg0" : error "atail"))
+    -- 4. CLetRec: normal, bad-ID preserved, defs error before body, row0 error, body error before rhs0/tail, rhs0 before tail
+    checkSpineOk "T10d R6 CLetRec normal" (letRecE [(spF, intLit 1)] (IR.CVar spF))
+    checkSpineOk "T10d R6 CLetRec bad-ID lazy on closed" (letRecE [(badBinder, intLit 1)] (intLit 0))
+    checkSpineErr "T10d R6 CLetRec defs error before body" "defs" (IR.CLetRec (error "defs") (error "body"))
+    checkSpineErr "T10d R6 CLetRec empty defs forces body" "body" (IR.CLetRec [] (error "body"))
+    checkSpineErr "T10d R6 CLetRec row0 error on const body" "row0" (IR.CLetRec (error "row0" : error "dtail") (intLit 0))
+    checkSpineErr "T10d R7 rec row vs body" "row0" (IR.CLetRec [error "row0"] (error "body"))
+    checkSpineErr "T10d R6 CLetRec body error before rhs0 and tail" "body" (IR.CLetRec ((spF, IR.RepPtr, error "rhs0") : error "dtail") (error "body"))
+    checkSpineErr "T10d R6 CLetRec rhs0 error before tail" "rhs0" (IR.CLetRec ((spF, IR.RepPtr, error "rhs0") : error "dtail") (intLit 0))
+    checkSpineErr "T10d R6 CLetRec tail error after const row0" "dtail" (IR.CLetRec ((badBinder, IR.RepPtr, intLit 1) : error "dtail") (intLit 0))
+    -- 5. CJoinRec: normal, bad-ID preserved, defs error before body, row0 error, body before ps0/rhs0, ps0 before rhs0, ptail before dtail
+    checkSpineOk "T10d R6 CJoinRec normal" (IR.CJoinRec IR.JoinPure [(spJ, [(IR.RepPtr, t10dZ)], IR.CVar t10dZ)] (IR.CJump spJ [intLit 1]))
+    checkSpineOk "T10d R6 CJoinRec bad-ID lazy on closed" (IR.CJoinRec IR.JoinPure [(badBinder, [(IR.RepPtr, badParamP)], intLit 1)] (intLit 0))
+    checkSpineErr "T10d R6 CJoinRec defs error before body" "jdefs" (IR.CJoinRec IR.JoinPure (error "jdefs") (error "body"))
+    checkSpineErr "T10d R6 CJoinRec empty defs forces body" "body" (IR.CJoinRec IR.JoinPure [] (error "body"))
+    checkSpineErr "T10d R6 CJoinRec row0 error on const body" "jrow0" (IR.CJoinRec IR.JoinPure (error "jrow0" : error "jtail") (intLit 0))
+    checkSpineErr "T10d R7 join row vs body" "jrow0" (IR.CJoinRec IR.JoinPure [error "jrow0"] (error "body"))
+    checkSpineErr "T10d R6 CJoinRec body error before ps0 and rhs0" "body" (IR.CJoinRec IR.JoinPure ((spJ, error "ps0", error "rhs0") : error "jtail") (error "body"))
+    checkSpineErr "T10d R6 CJoinRec ps0 error before rhs0 and tail" "ps0" (IR.CJoinRec IR.JoinPure ((spJ, error "ps0", error "rhs0") : error "jtail") (intLit 0))
+    checkSpineErr "T10d R6 CJoinRec ptail error with bad param head lazy" "ptail" (IR.CJoinRec IR.JoinPure ((spJ, (IR.RepPtr, badBinder) : error "ptail", intLit 1) : error "jtail") (intLit 0))
+    checkSpineErr "T10d R6 CJoinRec tail error after const row0" "jtail" (IR.CJoinRec IR.JoinPure ((badBinder, [(IR.RepPtr, badParamP)], intLit 1) : error "jtail") (intLit 0))
 
 run :: IO ()
 run = pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks

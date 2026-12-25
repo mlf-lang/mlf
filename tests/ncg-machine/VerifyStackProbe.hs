@@ -33,6 +33,7 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM.Analysis as Analysis
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Demand as Demand
+import qualified Bootstrap.LLVM.Optimize as Optimize
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.Arm64.Alloc as A64Alloc
 import qualified Bootstrap.NCG.Arm64.AllocDense as A64Dense
@@ -925,6 +926,153 @@ probeDemandAnalysisSpine n =
       s3 = addInt (addInt c9 c10) c11
    in expectEq "demand-analysis-spine" (addInt (addInt s1 s2) s3) 11
 
+-- Native 2 MiB stack regression for #505's rebuildLets / substituteAtom* /
+-- coreFreeIdsStrict on 35k spines and 131,072-wide constructor selectors
+-- (UseTree + CoreExpr, checked + raw).
+probeOptimizeStack :: Int -> Int
+probeOptimizeStack n =
+  let xN = XName 1 "x"
+      yN = XName 2 "y"
+      mkDeepLet k acc =
+        if ltInt k 1
+          then acc
+          else
+            let nm = XName (addInt 100 k) "v"
+                step = IR.CLet nm IR.RepPtr (IR.CInt k) acc
+                k' = subInt k 1
+             in seq nm (seq step (seq k' (mkDeepLet k' step)))
+      mkDeepUseLet k acc =
+        if ltInt k 1
+          then acc
+          else
+            let nm = XName (addInt 100 k) "v"
+                step = Optimize.useLetRep nm IR.RepPtr (Optimize.indexUses (IR.CInt k)) acc
+                k' = subInt k 1
+             in seq nm (seq (Optimize.countIndex step) (seq k' (mkDeepUseLet k' step)))
+      deepLet = mkDeepLet n (IR.CVar xN)
+      deepUseLet = mkDeepUseLet n (Optimize.indexUses (IR.CVar xN))
+      c1 = case Optimize.substituteAtomUsed xN (IR.CVar yN) deepUseLet of
+        Just sub -> expectEq "sub-used-deep-let" (Optimize.useCount yN sub) 1
+        Nothing -> panic "sub-used-deep-let: unexpected Nothing"
+      c2 = case Optimize.substituteAtomCore xN (IR.CVar yN) deepLet of
+        Just sub ->
+          let leaf e = case e of
+                IR.CLet _ _ _ body -> leaf body
+                IR.CVar nm -> expectEq "sub-core-deep-let" (IR.xNameId nm) 2
+                _ -> panic "sub-core-deep-let: unexpected leaf"
+           in leaf sub
+        Nothing -> panic "sub-core-deep-let: unexpected Nothing"
+      width = 131072
+      mkWideApp i lim acc =
+        if ltInt lim i
+          then acc
+          else
+            let next = IR.CApp acc (IR.CInt i)
+                i' = addInt i 1
+             in seq next (seq i' (mkWideApp i' lim next))
+      mkWideUseApp i lim acc =
+        if ltInt lim i
+          then acc
+          else
+            let next = Optimize.useApp acc (Optimize.indexUses (IR.CInt i))
+                i' = addInt i 1
+             in seq (Optimize.countIndex next) (seq i' (mkWideUseApp i' lim next))
+      mkWideFields k acc =
+        if ltInt k 1
+          then acc
+          else
+            let fld = Just (XName (addInt 200000 k) "f")
+                next = fld : acc
+                k' = subInt k 1
+             in seq fld (seq next (seq k' (mkWideFields k' next)))
+      wideApp = mkWideApp 1 width (IR.CCon "Big")
+      wideFields = mkWideFields width []
+      widePat = XConstructorPattern "Big" wideFields
+      fFirst = XName 200001 "f"
+      fLast = XName (addInt 200000 width) "f"
+      wideBodyCore = IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CVar fFirst)) (IR.CVar fLast)
+      wideBodyTree = Optimize.indexUses wideBodyCore
+      indexedWideApp = mkWideUseApp 1 width (Optimize.indexUses (IR.CCon "Big"))
+      checkAddResult label expr = case expr of
+        IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CInt a)) (IR.CInt b) ->
+          if eqInt a 1 && eqInt b width
+            then 1
+            else panic (label ++ ": unexpected int sum operands")
+        _ -> panic (label ++ ": expected contracted PAddInt")
+      c3 = case Optimize.selectKnownConstructorWithMbBlocked IS.empty indexedWideApp Nothing [(widePat, wideBodyTree)] of
+        Just (res, _) ->
+          seq (Optimize.useCount xN res) (checkAddResult "wide-use-selector" (Optimize.useTerm res))
+        Nothing -> panic "wide-use-selector: unexpected Nothing"
+      c4 = case Optimize.contractSubstCoreCase IS.empty wideApp Nothing IR.RepPtr [IR.CoreAlt widePat wideBodyCore] of
+        (res, _) -> checkAddResult "wide-core-selector" res
+      c5 = case Optimize.selectKnownConstructorWithMb indexedWideApp Nothing [(widePat, wideBodyTree)] of
+        Just res -> expectEq "wide-raw-selector" (Optimize.useCount xN res) 0
+        Nothing -> panic "wide-raw-selector: unexpected Nothing"
+      -- 3-field constructor with 35k-deep CLet spine branch body returning x (UseTree + CoreExpr, 2 MiB stack)
+      k3Subj = IR.CApp (IR.CApp (IR.CApp (IR.CCon "K") (IR.CInt 11)) (IR.CInt 22)) (IR.CInt 33)
+      k3Pat = XConstructorPattern "K" [Just xN, Nothing, Nothing]
+      k3Leaf e = case e of
+        IR.CLet _ _ _ body -> k3Leaf body
+        IR.CInt v -> expectEq "k3-deep-let-leaf" v 11
+        _ -> panic "k3-deep-let-leaf: unexpected leaf"
+      c6 = case Optimize.selectKnownConstructorWithMbBlocked IS.empty (Optimize.indexUses k3Subj) Nothing [(k3Pat, deepUseLet)] of
+        Just (res, _) -> seq (Optimize.useCount xN res) (k3Leaf (Optimize.useTerm res))
+        Nothing -> panic "k3-deep-use-selector: unexpected Nothing"
+      c7 = case Optimize.contractSubstCoreCase IS.empty k3Subj Nothing IR.RepPtr [IR.CoreAlt k3Pat deepLet] of
+        (res, _) -> k3Leaf res
+      -- 35k dependent chain `let z0=0; z1=z0; ...; zn=z(n-1) in zn` (verifies O(N) + 2 MiB stack)
+      mkDepChain k acc =
+        if ltInt k 1
+          then IR.CLet (XName 500000 "z") IR.RepPtr (IR.CInt 0) acc
+          else
+            let nm = XName (addInt 500000 k) "z"
+                prev = XName (addInt 500000 (subInt k 1)) "z"
+                step = IR.CLet nm IR.RepPtr (IR.CVar prev) acc
+                k' = subInt k 1
+             in seq nm (seq prev (seq step (seq k' (mkDepChain k' step))))
+      depChain = mkDepChain n (IR.CVar (XName (addInt 500000 n) "z"))
+      c8 =
+        if IS.null (Optimize.coreFreeIdsStrict depChain)
+          then 1
+          else panic "dep-chain-coreFreeIds: expected empty"
+      -- 35k nested single-alt CCase / single-def CLetRec / single-def CJoinRec miss (2 MiB stack)
+      mkDeepCase k acc =
+        if ltInt k 1
+          then acc
+          else
+            let step = IR.CCase (IR.CInt 0) Nothing IR.RepPtr [IR.CoreAlt (XDefaultPattern Nothing) acc]
+                k' = subInt k 1
+             in seq step (seq k' (mkDeepCase k' step))
+      mkDeepRec k acc =
+        if ltInt k 1
+          then acc
+          else
+            let nm = XName (addInt 600000 k) "r"
+                step = IR.CLetRec [(nm, IR.RepPtr, IR.CInt 0)] acc
+                k' = subInt k 1
+             in seq nm (seq step (seq k' (mkDeepRec k' step)))
+      mkDeepJoinRec k acc =
+        if ltInt k 1
+          then acc
+          else
+            let nm = XName (addInt 700000 k) "j"
+                step = IR.CJoinRec IR.JoinPure [(nm, [], IR.CInt 0)] acc
+                k' = subInt k 1
+             in seq nm (seq step (seq k' (mkDeepJoinRec k' step)))
+      deepCaseMiss = mkDeepCase n (IR.CInt 1)
+      deepRecMiss = mkDeepRec n (IR.CInt 1)
+      deepJoinRecMiss = mkDeepJoinRec n (IR.CInt 1)
+      c9 =
+        if IS.null (Optimize.coreFreeIdsStrict deepCaseMiss)
+          && IS.null (Optimize.coreFreeIdsStrict deepRecMiss)
+          && IS.null (Optimize.coreFreeIdsStrict deepJoinRecMiss)
+          then 1
+          else panic "deep-miss-coreFreeIds: expected empty"
+      s1 = addInt (addInt c1 c2) c3
+      s2 = addInt (addInt c4 c5) c6
+      s3 = addInt (addInt c7 c8) c9
+   in expectEq "optimize-stack" (addInt (addInt s1 s2) s3) 9
+
 runProbe :: Int -> IO ()
 runProbe n =
   let c1 = expectRight "sysv-0" (Verify.verifyStackSaved ABISysV64 0 False (XLabel 0 : mkNops n [XRet]))
@@ -952,9 +1100,11 @@ runProbe n =
       c19 = probeLazyWrapper n 5 n
       c20 = probeEmptyResults n
       c21 = probeDemandAnalysisSpine n
+      c22 = probeOptimizeStack n
       t1 = addInt (addInt (addInt c1 c2) (addInt c3 c4)) (addInt (addInt c5 c6) (addInt c7 c8))
       t2 = addInt (addInt (addInt c9 c10) (addInt c11 c12)) (addInt (addInt c13 c14) (addInt c15 c16))
-      total = addInt (addInt t1 t2) (addInt (addInt (addInt c17 c18) (addInt c19 c20)) c21)
+      t3 = addInt (addInt (addInt c17 c18) (addInt c19 c20)) (addInt c21 c22)
+      total = addInt (addInt t1 t2) t3
    in seq total (printInt (addInt n total))
 
 main :: IO ()
