@@ -58,7 +58,7 @@ check('required-checks', () => {
   assert.equal(qualify.concurrency, undefined, 'Reusable workflow must not cancel its caller');
   assert.equal(String(qualify.env.MLF_TEST_BUILD_JOBS), '1');
   const consumers = Object.values(qualify.jobs).flatMap(entry => actionSteps(entry, './.github/actions/posix-qualification'));
-  assert.equal(consumers.length, 7);
+  assert.equal(consumers.length, 8);
   for (const step of consumers) {
     assert.equal(String(step.with['build-jobs']), '1');
     assert.equal(step.with.backend, 'mlf-ncg');
@@ -240,13 +240,13 @@ check('bootstrap-checkpoints', () => {
   const receiver = './.github/actions/restore-bootstrap-checkpoint';
   const expectedGateNeeds = [
     'metadata', 'mac-bootstrap-manager', 'mac-bootstrap-root', 'mac-prerequisites',
-    'linux-candidate', 'mac-port-preparation', 'mac-port', 'mac-unit',
+    'linux-candidate', 'mac-port-preparation', 'mac-port-preparation-tail', 'mac-port', 'mac-unit',
     'mac-tests', 'linux-port-preparation', 'linux-port', 'linux-tests', 'windows', 'benchmark-game',
   ];
   const verify = workflow => {
     const gate = job(workflow, 'qualification-gate');
     assert.deepEqual(new Set(list(gate.needs)), new Set(expectedGateNeeds));
-    assert.equal(list(gate.needs).length, 14);
+    assert.equal(list(gate.needs).length, 15);
     assert.ok(!('mac-bootstrap' in workflow.jobs));
     assert.ok(!('mac-started' in workflow.jobs));
     assert.ok(!fs.existsSync('tools/release/wait-for-priority-jobs.sh'), 'legacy priority polling script must be removed');
@@ -348,19 +348,28 @@ check('bootstrap-checkpoints', () => {
       .map(([name]) => name);
     assert.deepEqual(new Set(macJobs), new Set([
       'mac-bootstrap-manager', 'mac-bootstrap-root', 'mac-prerequisites',
-      'benchmark-game', 'mac-port-preparation', 'mac-port', 'mac-unit', 'mac-tests', 'mac-package',
+      'benchmark-game', 'mac-port-preparation', 'mac-port-preparation-tail', 'mac-port', 'mac-unit', 'mac-tests', 'mac-package',
     ]));
     const macPortPrep = job(workflow, 'mac-port-preparation');
+    const macPortPrepTail = job(workflow, 'mac-port-preparation-tail');
     const benchGame = job(workflow, 'benchmark-game');
     const macPort = job(workflow, 'mac-port');
     const macUnit = job(workflow, 'mac-unit');
     const macTests = job(workflow, 'mac-tests');
     const macPkg = job(workflow, 'mac-package');
+    const prepShards = list(macPortPrep.strategy?.matrix?.shard);
+    const prepTailShards = list(macPortPrepTail.strategy?.matrix?.shard);
+    assert.deepEqual(prepShards, ['StateTypes', 'SolverReuse']);
+    assert.deepEqual(prepTailShards, ['InferenceConformance', 'other']);
+    assert.deepEqual(new Set([...prepShards, ...prepTailShards]),
+      new Set(['StateTypes', 'SolverReuse', 'InferenceConformance', 'other']));
     assert.equal(macPortPrep.strategy['max-parallel'], 2);
+    assert.equal(macPortPrepTail.strategy['max-parallel'], 2);
     assert.deepEqual(new Set(list(macPortPrep.needs)), new Set(['metadata', 'mac-prerequisites']));
+    assert.deepEqual(new Set(list(macPortPrepTail.needs)), new Set(['metadata', 'mac-prerequisites', 'mac-port-preparation']));
     assert.deepEqual(new Set(list(benchGame.needs)), new Set(['metadata', 'mac-prerequisites']));
-    assert.deepEqual(new Set(list(macPort.needs)), new Set(['metadata', 'mac-prerequisites', 'mac-port-preparation', 'benchmark-game']));
-    assert.deepEqual(new Set(list(macUnit.needs)), new Set(['metadata', 'mac-prerequisites', 'mac-port-preparation', 'benchmark-game']));
+    assert.deepEqual(new Set(list(macPort.needs)), new Set(['metadata', 'mac-prerequisites', 'mac-port-preparation', 'mac-port-preparation-tail', 'benchmark-game']));
+    assert.deepEqual(new Set(list(macUnit.needs)), new Set(['metadata', 'mac-prerequisites', 'mac-port-preparation', 'mac-port-preparation-tail', 'benchmark-game']));
     assert.deepEqual(new Set(list(macTests.needs)), new Set(['metadata', 'mac-prerequisites', 'mac-port', 'mac-unit']));
     assert.deepEqual(new Set(list(macPkg.needs)), new Set(['metadata', 'mac-port', 'mac-unit', 'mac-tests']));
     const vmWidth = entry => {
@@ -369,11 +378,13 @@ check('bootstrap-checkpoints', () => {
       const total = Object.values(matrix).reduce((acc, values) => acc * (Array.isArray(values) ? values.length : 1), 1);
       return entry.strategy['max-parallel'] ?? total;
     };
-    const wave1Vms = vmWidth(benchGame) + vmWidth(macPortPrep);
+    const wave1aVms = vmWidth(benchGame) + vmWidth(macPortPrep);
+    const wave1bVms = vmWidth(benchGame) + vmWidth(macPortPrepTail);
     const wave2Vms = vmWidth(macPort) + vmWidth(macUnit);
     const wave3Vms = vmWidth(macTests);
     const wave4Vms = vmWidth(macPkg);
-    assert.ok(wave1Vms <= 3, `Wave 1 macos-26 concurrency ${wave1Vms} exceeds 3`);
+    assert.ok(wave1aVms <= 3, `Wave 1a macos-26 concurrency ${wave1aVms} exceeds 3`);
+    assert.ok(wave1bVms <= 3, `Wave 1b macos-26 concurrency ${wave1bVms} exceeds 3`);
     assert.ok(wave2Vms <= 3, `Wave 2 macos-26 concurrency ${wave2Vms} exceeds 3`);
     assert.ok(wave3Vms <= 3, `Wave 3 macos-26 concurrency ${wave3Vms} exceeds 3`);
     assert.ok(wave4Vms <= 3, `Wave 4 macos-26 concurrency ${wave4Vms} exceeds 3`);
@@ -387,12 +398,16 @@ check('bootstrap-checkpoints', () => {
     assert.equal(evalJobIf(benchGame, {metadata: 'success', 'mac-prerequisites': 'success'}), true);
     assert.equal(evalJobIf(benchGame, {metadata: 'success', 'mac-prerequisites': 'failure'}), false);
     assert.equal(evalJobIf(benchGame, {metadata: 'success', 'mac-prerequisites': 'success'}, true), false);
-    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'benchmark-game': 'failure'}), true);
-    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'failure', 'benchmark-game': 'success'}), false);
-    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'benchmark-game': 'success'}, true), false);
-    assert.equal(evalJobIf(macUnit, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'failure', 'benchmark-game': 'failure'}), true);
-    assert.equal(evalJobIf(macUnit, {metadata: 'success', 'mac-prerequisites': 'failure', 'mac-port-preparation': 'success', 'benchmark-game': 'success'}), false);
-    assert.equal(evalJobIf(macUnit, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'benchmark-game': 'success'}, true), false);
+    assert.equal(evalJobIf(macPortPrepTail, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'failure'}), true);
+    assert.equal(evalJobIf(macPortPrepTail, {metadata: 'success', 'mac-prerequisites': 'failure', 'mac-port-preparation': 'success'}), false);
+    assert.equal(evalJobIf(macPortPrepTail, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success'}, true), false);
+    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'mac-port-preparation-tail': 'success', 'benchmark-game': 'failure'}), true);
+    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'failure', 'mac-port-preparation-tail': 'success', 'benchmark-game': 'success'}), false);
+    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'mac-port-preparation-tail': 'failure', 'benchmark-game': 'success'}), false);
+    assert.equal(evalJobIf(macPort, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'mac-port-preparation-tail': 'success', 'benchmark-game': 'success'}, true), false);
+    assert.equal(evalJobIf(macUnit, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'failure', 'mac-port-preparation-tail': 'failure', 'benchmark-game': 'failure'}), true);
+    assert.equal(evalJobIf(macUnit, {metadata: 'success', 'mac-prerequisites': 'failure', 'mac-port-preparation': 'success', 'mac-port-preparation-tail': 'success', 'benchmark-game': 'success'}), false);
+    assert.equal(evalJobIf(macUnit, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port-preparation': 'success', 'mac-port-preparation-tail': 'success', 'benchmark-game': 'success'}, true), false);
     assert.equal(evalJobIf(macTests, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port': 'skipped', 'mac-unit': 'failure'}), true);
     assert.equal(evalJobIf(macTests, {metadata: 'success', 'mac-prerequisites': 'failure', 'mac-port': 'success', 'mac-unit': 'success'}), false);
     assert.equal(evalJobIf(macTests, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port': 'success', 'mac-unit': 'success'}, true), false);
@@ -408,6 +423,15 @@ check('bootstrap-checkpoints', () => {
   const overWave1 = clone(qualify);
   job(overWave1, 'mac-port-preparation').strategy['max-parallel'] = 3;
   assert.throws(() => verify(overWave1));
+  const overWave1b = clone(qualify);
+  job(overWave1b, 'mac-port-preparation-tail').strategy['max-parallel'] = 3;
+  assert.throws(() => verify(overWave1b));
+  const overlapWave1b = clone(qualify);
+  job(overlapWave1b, 'mac-port-preparation-tail').needs = ['metadata', 'mac-prerequisites'];
+  assert.throws(() => verify(overlapWave1b));
+  const suppressedTail = clone(qualify);
+  job(suppressedTail, 'mac-port-preparation-tail').if = "${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' && needs.mac-port-preparation.result == 'success' }}";
+  assert.throws(() => verify(suppressedTail));
   const overlapWave2 = clone(qualify);
   job(overlapWave2, 'mac-unit').needs = ['metadata', 'mac-prerequisites'];
   assert.throws(() => verify(overlapWave2));
@@ -415,8 +439,11 @@ check('bootstrap-checkpoints', () => {
   job(overWave3, 'mac-tests').strategy['max-parallel'] = 4;
   assert.throws(() => verify(overWave3));
   const suppressedPort = clone(qualify);
-  job(suppressedPort, 'mac-port').if = "${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' && needs.mac-port-preparation.result == 'success' && needs.benchmark-game.result == 'success' }}";
+  job(suppressedPort, 'mac-port').if = "${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' && needs.mac-port-preparation.result == 'success' && needs.mac-port-preparation-tail.result == 'success' && needs.benchmark-game.result == 'success' }}";
   assert.throws(() => verify(suppressedPort));
+  const unguardedTail = clone(qualify);
+  job(unguardedTail, 'mac-port').if = "${{ !cancelled() && needs.metadata.result == 'success' && needs.mac-prerequisites.result == 'success' && needs.mac-port-preparation.result == 'success' }}";
+  assert.throws(() => verify(unguardedTail));
 
   const action = parseWorkflow(fs.readFileSync(receiver + '/action.yml', 'utf8')).runs;
   const restore = commandStep(action, 'bootstrap-checkpoint.py restore');
