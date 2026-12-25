@@ -62,6 +62,7 @@ import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Optimize as Optimize
 import qualified Bootstrap.X.Check as XCheck
+import qualified Bootstrap.X.Parser as XParser
 import qualified Bootstrap.X.Pretty as Pretty
 import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.X.Type as XT
@@ -2478,6 +2479,427 @@ signedDataChecks = do
         Inference.finishOpenGroup externals (map snd duplicates) lowered) of
     (T.Left actual, T.Left reference) -> check "duplicate signed field diagnostic" (H.unpack reference) (H.unpack actual)
     _ -> fail "duplicate signed fields must fail"
+
+-- The outer type variable and the local identity's binder share a
+-- spelling. The two fields are used at different instantiations.
+polymorphicConstructorChecks = do
+  let q name ty = T.SForall T.Flexible name T.SBottom ty
+      a = T.STVar "a"
+      b = T.STVar "b"
+      e = T.STVar "e"
+      ar = T.SArrow
+      arg = T.Parameter
+      field name = T.Quantified name T.Star
+      ds = [T.DataDecl "Ops" ["e"] [T.ConstructorDecl "MkOps"
+               [ field "a" (T.Function (arg "e") (T.Function (arg "a") (arg "e")))
+               , field "b" (T.Function (arg "b") (arg "b")) ]]]
+      hint slot = fixtureBinder slot "value"
+      var i = T.SLocalUse (hint i)
+      lam i = T.SLocalLambda (hint i) T.Nothing
+      identity = q "e" (ar e e)
+      helper = T.SSignature (T.SChecked identity (lam 0 (var 0))) (T.SAnnotation [] identity)
+      keep = q "a" (ar e (ar a e))
+      apply slot which = T.SChecked keep (T.SGivenScope [] (T.SDeclScope [V.fromInt 33]
+        (T.SLet "helper" helper (lam 1 (lam 2 (T.SApp (T.SGlobal (V.fromInt slot) "helper") (var which)))))))
+      second = T.SChecked (q "b" (ar b b)) (lam 3 (var 3))
+      op = q "e" (T.SCon "Ops" [e])
+      fields first lastField = [(V.fromInt 23, ("ops", T.Just (T.SAnnotation [] op),
+        T.SChecked op (T.SApp (T.SApp (T.SConstructor "MkOps") first) lastField)))]
+      member use = fields use second
+      checked (T.Right x) = pure x
+      checked (T.Left err) = fail (H.unpack err)
+      source = member (apply 33 1)
+  (externals, lowered) <- checked (Inference.prepareIndexedGroup [] ds source)
+  direct <- checked (Inference.groundIndexedIn T.Nothing [] source lowered)
+  routed <- checked (Inference.compileOpenGroupIndexed "ops" [] ds source)
+  prior <- checked (Inference.finishOpenGroup externals (map snd source) lowered)
+  check "polymorphic field route" (H.unpack (Open.fingerprint direct)) (H.unpack (Open.fingerprint routed))
+  check "checked constructor and parameter coercions survive erasure" True
+    (Core.alphaEqCore (X.erase (Open.body prior)) (X.erase (Open.body routed)))
+  forM_ [prior,routed] $ \fragment -> do
+    let [(_,actual)] = Open.bindings fragment
+        v = T.XTyVar 94
+        expected = T.XForall v T.XBot (T.XCon "Ops" [T.XVar v])
+    check "polymorphic field export" True (XT.alphaEq expected actual)
+    case Open.body fragment of
+      T.XLet owner impl _ -> do
+        let env = Open.context fragment
+            int = T.XCon "Int" []
+            bool = T.XCon "Bool" []
+            keepName = T.XName 200 "keep"
+            idName = T.XName 201 "id"
+            at n ty = T.XTypeApp (T.XVarTerm n) (X.typeApplication ty)
+            value = T.XApp (at idName int) (T.XIntTerm 37)
+            use = T.XApp (T.XApp (at keepName bool) value) (T.XBoolTerm False)
+            arm = T.XAlternative (T.XConstructorPattern "MkOps" [T.Just keepName,T.Just idName]) use
+            term = T.XWithData (Open.declarations env) (T.XLet owner impl (T.XCase (at owner int) int [arm]))
+        _ <- checked (Independent.checkClosed term)
+        actualValue <- checked (Runtime.evaluate (Open.dataEnvironment env) (Runtime.REnv M.empty) (X.erase term))
+        case actualValue of
+          Runtime.RInteger n -> check "polymorphic fields preserve shadowed type variables" 37 n
+          _ -> fail "unexpected polymorphic constructor result"
+      _ -> fail "expected a nonrecursive constructor"
+  let keepFirst = lam 1 (lam 2 (var 1))
+      withHelper slot rhs = T.SChecked keep (T.SDeclScope [V.fromInt slot] (T.SLet "helper" rhs keepFirst))
+      invalidLambda = T.SChecked keep (T.SDeclScope [V.fromInt (-1)]
+        (T.SLam "x" T.Nothing (lam 2 (T.SGlobal (V.fromInt (-1)) "x"))))
+  forM_ [apply 33 2,apply 34 1,withHelper (-1) helper,invalidLambda] $ \bad -> do
+    let input = member bad
+    (external, original) <- checked (Inference.prepareIndexedGroup [] ds input)
+    case Inference.groundIndexedIn T.Nothing [] input original of
+      T.Left _ -> pure ()
+      T.Right _ -> fail "admitted ill-typed field or undeclared helper slot"
+    case (Inference.compileOpenGroupIndexed "ops" [] ds input,
+          Inference.finishOpenGroup external (map snd input) original) of
+      (T.Left x,T.Left y) -> check "invalid field preserves graph diagnostics" (H.unpack y) (H.unpack x)
+      _ -> fail "invalid field accepted by graph reference or routed inference"
+  -- A valid field cannot justify skipping validation of its enclosing
+  -- slots. The imported binding need not be used by the declaration.
+  let badSlot = V.fromInt (-1)
+      invalidRoot = map (\(_,row) -> (badSlot,row)) source
+      invalidImport = [(badSlot,"unused",T.XCon "Int" [])]
+  forM_ [([],invalidRoot),(invalidImport,source)] $ \(parameters,input) -> do
+    (external,original) <- checked (Inference.prepareIndexedGroup parameters ds input)
+    case (Inference.compileOpenGroupIndexed "ops" parameters ds input,
+          Inference.finishOpenGroup external (map snd input) original) of
+      (T.Left x,T.Left y) -> check "invalid enclosing slot preserves graph diagnostics" (H.unpack y) (H.unpack x)
+      _ -> fail "accepted invalid enclosing declaration or import slot"
+  -- A nested check and a bare monomorphic lambda both need their
+  -- original coercions. The ground checker cannot discard these.
+  let repeated = T.SSignature (T.SChecked identity (T.SChecked identity (lam 0 (var 0)))) (T.SAnnotation [] identity)
+      mixed = [T.DataDecl "Ops" ["e"] [T.ConstructorDecl "MkOps"
+                [ field "a" (T.Function (arg "e") (T.Function (arg "a") (arg "e")))
+                , T.Function (arg "e") (arg "e") ]]]
+      repeatRoot (slot,(name,annotation,rhs)) = (slot,(name,annotation,T.SChecked op rhs))
+      cases = [(ds, member (withHelper 33 repeated)), (ds, map repeatRoot source),
+               (mixed, fields (apply 33 1) (lam 3 (var 3)))]
+  forM_ cases $ \(datatypes,input) -> do
+    (external,original) <- checked (Inference.prepareIndexedGroup [] datatypes input)
+    reference <- checked (Inference.finishOpenGroup external (map snd input) original)
+    actual <- checked (Inference.compileOpenGroupIndexed "ops" [] datatypes input)
+    check "preserve checked field boundaries" True
+      (Core.alphaEqCore (X.erase (Open.body reference)) (X.erase (Open.body actual)))
+  -- Audit-Frontend-1 representation & coercion probes: nested annotations,
+  -- unannotated scalar inner lambdas, generalized local lets, and scalar
+  -- panic cases must fall back so erased Core RuntimeReps and coercions match
+  -- the graph elaborator; clean pointer-rep inner lambdas, monomorphic lets,
+  -- and long signed helper chains must stay on the direct path.
+  let sInt = T.SCon "Int" []
+      sDouble = T.SCon "Double" []
+      typed t = T.SAnnotation [] t
+      ident v = q v (ar (T.STVar v) (T.STVar v))
+      sameBinder i = T.Binder (V.fromInt i) "same"
+      sLam i = T.SLocalLambda (sameBinder i) T.Nothing
+      sUse i = T.SLocalUse (sameBinder i)
+      sLet i = T.SLocalLet (sameBinder i)
+      sGlobal i = T.SGlobal (V.fromInt i) "same"
+      sHelper i h r = T.SDeclScope [V.fromInt i] (T.SLet "same" h r)
+      sSig t x = T.SSignature x (typed t)
+      sAs t x = sSig t (T.SChecked t x)
+      sAnn t x = T.SAnn x (typed t)
+      sOne = T.SIntLit 1
+      sBase = sLam 1 (sUse 1)
+      sTypedLam t = T.SLocalLambda (sameBinder 2) (T.Just (typed t)) (sUse 1)
+      panicExpr = T.SApp (T.SPrimitive T.PPanic) (T.SStringLit "do not force")
+      addZero x = T.SApp (T.SApp (T.SPrimitive T.PAddInt) x) (T.SIntLit 0)
+      scalarPanicCase = T.SCase (T.SBoolLit True)
+        [ T.SAlternative (T.SBoolPattern True) panicExpr
+        , T.SAlternative (T.SBoolPattern False) panicExpr ]
+      dsSingle = [T.DataDecl "D" [] [T.ConstructorDecl "Mk" [field "a" (T.Function (arg "a") (arg "a"))]]]
+      dCon = T.SCon "D" []
+      mkSingle expr = [(V.fromInt 21, ("root", T.Just (typed dCon),
+        T.SChecked dCon (T.SApp (T.SConstructor "Mk") (T.SChecked (ident "a") expr))))]
+      traceProbes =
+        [ ("plain", True, sBase)
+        , ("let-rhs-double", False, sLet 3 (sAnn sDouble (T.SDoubleLit 1.5)) sBase)
+        , ("let-rhs-double-use", False, sLet 3 (sAnn sDouble (T.SDoubleLit 1.5)) (sLam 1 (T.SApp (sLam 2 (sUse 1)) (sUse 3))))
+        , ("arg-double", False, sLam 1 (T.SApp (sLam 2 (sUse 1)) (T.SDoubleLit 1.5)))
+        , ("helper-unused", True, sHelper 33 (sAs (ar sInt sInt) (sLam 4 (sUse 4))) sBase)
+        , ("helper-ann2", False, sHelper 33 (sAs (ar sInt sInt) (sLam 4 (sAnn sInt (sUse 4)))) sBase)
+        , ("nested-typed", False, sLam 1 (T.SApp (sTypedLam sDouble) (T.SDoubleLit 1.5)))
+        , ("let-rhs-ann", False, sLet 3 (sAnn sInt sOne) sBase)
+        , ("let-rhs-checked", False, sLet 3 (T.SChecked sInt sOne) sBase)
+        , ("let-rhs-signature", False, sLet 3 (sSig sInt sOne) sBase)
+        , ("arg-ann", False, sLam 1 (T.SApp (sLam 2 (sUse 1)) (sAnn sInt sOne)))
+        , ("arg-checked", False, sLam 1 (T.SApp (sLam 2 (sUse 1)) (T.SChecked sInt sOne)))
+        , ("arg-unchecked", False, sLam 1 (T.SApp (sLam 2 (sUse 1)) sOne))
+        , ("arg-lambda-ann", False, sLam 1 (T.SApp (sTypedLam sInt) sOne))
+        , ("helper-ann", False, sHelper 33 (sAs (ident "b") (sLam 0 (T.SApp (sLam 2 (sUse 0)) (sAnn sInt sOne)))) sBase)
+        , ("helper-checked", False, sHelper 33 (sAs (ar sInt sInt) (T.SChecked (ar sInt sInt) (T.SChecked (ar sInt sInt) sBase))) sBase)
+        , ("bind-rhs-ann", False, sLam 1 (sLet 3 (sAnn sInt sOne) (T.SApp (sLam 2 (sUse 1)) (sUse 3))))
+        , ("bind-rhs-use", False, sLam 1 (sLet 3 sOne (T.SApp (sLam 2 (sUse 1)) (sUse 3))))
+        , ("lambda-local-let", True, sLam 1 (sLet 3 sOne (sUse 1)))
+        , ("lambda-let", True, sLam 1 (T.SLet "y" sOne (sUse 1)))
+        , ("right-scoped", True, sHelper 21 (sAs (ident "b") sBase) (sLam 1 (T.SApp (sGlobal 21) (sUse 1))))
+        , ("single-use-poly-let", False, sLam 1 (sLet 3 (sLam 2 (sUse 1)) (T.SApp (sUse 3) sOne)))
+        , ("scalar-case-panic", False, sLam 1 (sLet 3 (addZero scalarPanicCase) (sUse 1)))
+        , ("unused-panic-let", True, sLam 1 (sLet 3 (addZero panicExpr) (sUse 1)))
+        ]
+  forM_ traceProbes $ \(label, expectDirect, expr) -> do
+    let input = mkSingle expr
+    (ext, low) <- checked (Inference.prepareIndexedGroup [] dsSingle input)
+    let isDirect = case Inference.groundIndexedIn T.Nothing [] input low of T.Right _ -> True; T.Left _ -> False
+    check ("trace direct route " ++ label) expectDirect isDirect
+    actual <- checked (Inference.compileOpenGroupIndexed "root" [] dsSingle input)
+    reference <- checked (Inference.finishOpenGroup ext (map snd input) low)
+    case (Open.bindings actual, Open.bindings reference) of
+      ([(_, a1)], [(_, a2)]) -> check ("trace export " ++ label) True (XT.alphaEq a1 a2)
+      _ -> fail ("unexpected bindings for " ++ label)
+    check ("trace erased Core " ++ label) True
+      (Core.alphaEqCore (X.erase (Open.body reference)) (X.erase (Open.body actual)))
+    _ <- checked (Independent.checkClosed (T.XWithData (Open.declarations (Open.context actual)) (Open.body actual)))
+    case Open.body actual of
+      T.XLet owner impl _ -> do
+        let env = Open.context actual
+            xInt = T.XCon "Int" []
+            fnName = T.XName 300 "fn"
+            call = T.XApp (T.XTypeApp (T.XVarTerm fnName) (X.typeApplication xInt)) (T.XIntTerm 37)
+            arm = T.XAlternative (T.XConstructorPattern "Mk" [T.Just fnName]) call
+            term = T.XWithData (Open.declarations env) (T.XLet owner impl (T.XCase (T.XVarTerm owner) xInt [arm]))
+        _ <- checked (Independent.checkClosed term)
+        val <- checked (Runtime.evaluate (Open.dataEnvironment env) (Runtime.REnv M.empty) (X.erase term))
+        case val of
+          Runtime.RInteger n -> check ("trace evaluate " ++ label) 37 n
+          _ -> fail ("unexpected runtime result for " ++ label)
+      _ -> fail ("expected XLet for " ++ label)
+  -- Functor-style inner pointer-rep lambda (as in Std/Regex/Cell instances)
+  -- must take the direct path and match the graph path's erased Core.
+  let dsCell =
+        [ T.DataDecl "Cell" ["a"]
+            [ T.ConstructorDecl "Empty" []
+            , T.ConstructorDecl "Filled" [arg "a"] ]
+        , T.DataDecl "FunctorCell" []
+            [ T.ConstructorDecl "MkFunctorCell"
+                [ field "a" (field "b"
+                    (T.Function (T.Function (arg "a") (arg "b"))
+                      (T.Function (T.Applied "Cell" [arg "a"]) (T.Applied "Cell" [arg "b"])))) ] ]
+        ]
+      vA = T.XTyVar 10
+      vB = T.XTyVar 11
+      xCell t = T.XCon "Cell" [t]
+      chainScheme =
+        T.XForall vA T.XBot
+          (T.XForall vB T.XBot
+            (T.XArrow (xCell (T.XVar vA))
+              (T.XArrow (T.XArrow (T.XVar vA) (xCell (T.XVar vB))) (xCell (T.XVar vB)))))
+      chainImports = [(V.fromInt 5, "chain", chainScheme)]
+      fmapSig = q "a" (q "b" (ar (ar a b) (ar (T.SCon "Cell" [a]) (T.SCon "Cell" [b]))))
+      fcCon = T.SCon "FunctorCell" []
+      fmapBody =
+        sLam 1 (sLam 2
+          (T.SApp (T.SApp (T.SGlobal (V.fromInt 5) "chain") (sUse 2))
+            (sLam 3 (T.SApp (T.SConstructor "Filled") (T.SApp (sUse 1) (sUse 3))))))
+      functorInput = [(V.fromInt 21, ("dictFunctor", T.Just (typed fcCon),
+        T.SChecked fcCon (T.SApp (T.SConstructor "MkFunctorCell") (T.SChecked fmapSig fmapBody))))]
+  (fExt, fLow) <- checked (Inference.prepareIndexedGroup chainImports dsCell functorInput)
+  fDirect <- checked (Inference.groundIndexedIn T.Nothing chainImports functorInput fLow)
+  fRouted <- checked (Inference.compileOpenGroupIndexed "dictFunctor" chainImports dsCell functorInput)
+  fRef <- checked (Inference.finishOpenGroup fExt (map snd functorInput) fLow)
+  let closeFragment frag = foldr (\(n, ty) -> T.XAbs n ty) (Open.body frag) (Open.parameters frag)
+  check "functor inner lambda direct fingerprint" (H.unpack (Open.fingerprint fDirect)) (H.unpack (Open.fingerprint fRouted))
+  check "functor inner lambda erased Core" True
+    (Core.alphaEqCore (X.erase (closeFragment fRef)) (X.erase (closeFragment fRouted)))
+  -- Sibling helper slot reuse vs cross-field helper slot escape, same-name
+  -- quantifier shadowing (outer 'a', field 'a', helper 'a'), and double-error
+  -- slot priority (invalid root/import slot before field type error).
+  let siblingReuse = fields (apply 33 1)
+        (T.SChecked (q "b" (ar b b))
+          (T.SDeclScope [V.fromInt 33] (T.SLet "helper" helper (lam 3 (T.SApp (T.SGlobal (V.fromInt 33) "helper") (var 3))))))
+      crossFieldEscape = fields (apply 33 1)
+        (T.SChecked (q "b" (ar b b)) (lam 3 (T.SApp (T.SGlobal (V.fromInt 33) "helper") (var 3))))
+      dsSameQuant = [T.DataDecl "SameQ" ["a"] [T.ConstructorDecl "MkSameQ"
+        [field "a" (T.Function (arg "a") (arg "a"))]]]
+      sameQuantTy = q "a" (T.SCon "SameQ" [a])
+      sameQuantHelper = sAs (ident "a") (sLam 0 (sUse 0))
+      sameQuantInput = [(V.fromInt 25, ("sameQ", T.Just (typed sameQuantTy),
+        T.SChecked sameQuantTy (T.SApp (T.SConstructor "MkSameQ")
+          (T.SChecked (ident "a") (sHelper 33 sameQuantHelper (sLam 1 (T.SApp (sGlobal 33) (sUse 1))))))))]
+  forM_ [(ds, siblingReuse), (dsSameQuant, sameQuantInput)] $ \(dts, inp) -> do
+    (extQ, lowQ) <- checked (Inference.prepareIndexedGroup [] dts inp)
+    dirQ <- checked (Inference.groundIndexedIn T.Nothing [] inp lowQ)
+    viaQ <- checked (Inference.compileOpenGroupIndexed "q" [] dts inp)
+    refQ <- checked (Inference.finishOpenGroup extQ (map snd inp) lowQ)
+    check "shadowed/sibling direct hit" (H.unpack (Open.fingerprint dirQ)) (H.unpack (Open.fingerprint viaQ))
+    check "shadowed/sibling erased Core" True
+      (Core.alphaEqCore (X.erase (Open.body refQ)) (X.erase (Open.body viaQ)))
+  (extEsc, lowEsc) <- checked (Inference.prepareIndexedGroup [] ds crossFieldEscape)
+  case (Inference.groundIndexedIn T.Nothing [] crossFieldEscape lowEsc,
+        Inference.compileOpenGroupIndexed "ops" [] ds crossFieldEscape,
+        Inference.finishOpenGroup extEsc (map snd crossFieldEscape) lowEsc) of
+    (T.Left _, T.Left x, T.Left y) -> check "cross-field helper escape diagnostic" (H.unpack y) (H.unpack x)
+    _ -> fail "cross-field helper escape must fail identically"
+  let wrongSingle slot = [(V.fromInt slot, ("root", T.Just (typed dCon),
+        T.SChecked dCon (T.SApp (T.SConstructor "Mk") (T.SChecked (ident "a") (sLam 1 sOne)))))]
+      doubleErrorCases =
+        [ ([], wrongSingle (-1))
+        , ([(V.fromInt (-1), "unused", T.XCon "Int" [])], wrongSingle 21)
+        ]
+  forM_ doubleErrorCases $ \(params, inp) -> do
+    (extD, lowD) <- checked (Inference.prepareIndexedGroup params dsSingle inp)
+    case (Inference.groundIndexedIn T.Nothing params inp lowD,
+          Inference.compileOpenGroupIndexed "root" params dsSingle inp,
+          Inference.finishOpenGroup extD (map snd inp) lowD) of
+      (T.Left _, T.Left x, T.Left y) -> check "double-error slot priority" (H.unpack y) (H.unpack x)
+      _ -> fail "double-error slot priority must reject invalid slot first"
+  -- Mutual recursive polymorphic-constructor peers (positive direct hit +
+  -- groupAlpha CLetRec check, and negative peer/import/collision rejections).
+  let recFieldTy = q "a" (ar a dCon)
+      dsRec = [T.DataDecl "D" [] [T.ConstructorDecl "Mk"
+        [field "a" (T.Function (arg "a") (T.Applied "D" []))]]]
+      recMember wrap (i, n) (j, m) =
+        (V.fromInt i, (n, T.Just (typed dCon),
+          T.SChecked dCon (T.SApp (T.SConstructor "Mk")
+            (T.SChecked recFieldTy (wrap (sLam 0 (T.SGlobal (V.fromInt j) m)))))))
+      recPairs wrap members = zipWith (recMember wrap) members (tail (cycle members))
+      groupAlpha left right = case (left, right) of
+        (IR.CLetRec ds1 b1, IR.CLetRec ds2 b2) ->
+          let terms defs body = [foldr (\(n, r, _) y -> IR.CLam n r y) rhs defs | rhs <- body : [x | (_, _, x) <- defs]]
+              xs = terms ds1 b1
+              ys = terms ds2 b2
+           in length xs == length ys && and (zipWith Core.alphaEqCore xs ys)
+        _ -> False
+      validRec = recPairs (sHelper 88 (sAs (ident "a") (sLam 0 (sUse 0)))) [(7, "root"), (11, "peer")]
+  (extR, lowR) <- checked (Inference.prepareIndexedGroup [] dsRec validRec)
+  dirR <- checked (Inference.groundRecursiveIndexed [] validRec lowR)
+  viaR <- checked (Inference.compileOpenGroupIndexed "root" [] dsRec validRec)
+  refR <- checked (Inference.finishOpenGroup extR (map snd validRec) lowR)
+  check "recursive polymorphic constructor direct hit" (H.unpack (Open.fingerprint dirR)) (H.unpack (Open.fingerprint viaR))
+  check "recursive polymorphic constructor erased CLetRec" True
+    (groupAlpha (X.erase (Open.body refR)) (X.erase (Open.body viaR)))
+  forM_
+    [ ([], recPairs id [(7, "root"), (-1, "peer")])
+    , ([(V.fromInt (-1), "ext", T.XCon "Int" [])], recPairs id [(7, "root"), (11, "peer")])
+    ] $ \(params, badRec) -> do
+      (extBR, lowBR) <- checked (Inference.prepareIndexedGroup params dsRec badRec)
+      case (Inference.groundRecursiveIndexed params badRec lowBR,
+            Inference.compileOpenGroupIndexed "root" params dsRec badRec,
+            Inference.finishOpenGroup extBR (map snd badRec) lowBR) of
+        (T.Left _, T.Left x, T.Left y) -> check "recursive invalid slot diagnostic" (H.unpack y) (H.unpack x)
+        _ -> fail "recursive invalid slot must fail identically"
+  -- Helper slot colliding with a recursive peer slot falls back cleanly and
+  -- matches the graph elaborator's erased CLetRec output.
+  let collideRec =
+        [ recMember (sHelper 7 (sAs (ident "a") (sLam 0 (sUse 0)))) (7, "root") (11, "peer")
+        , recMember id (11, "peer") (7, "root")
+        ]
+  (extCR, lowCR) <- checked (Inference.prepareIndexedGroup [] dsRec collideRec)
+  case Inference.groundRecursiveIndexed [] collideRec lowCR of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "recursive helper slot collision must fall back"
+  viaCR <- checked (Inference.compileOpenGroupIndexed "root" [] dsRec collideRec)
+  refCR <- checked (Inference.finishOpenGroup extCR (map snd collideRec) lowCR)
+  check "recursive helper collision fallback erased CLetRec" True
+    (groupAlpha (X.erase (Open.body refCR)) (X.erase (Open.body viaCR)))
+  -- Deep chain of 256 signed polymorphic helpers inside one checked field:
+  -- exercises tail-recursive close and groundCheckedShape reconstruction.
+  let chainDepth = 256
+      baseSlot = 100
+      lastSlot = baseSlot + chainDepth - 1
+      chainBody =
+        foldr
+          (\k rest -> T.SDeclScope [V.fromInt (baseSlot + k)] (T.SLet "h" (sAs (ident "b") (sLam 0 (sUse 0))) rest))
+          (sLam 1 (T.SApp (T.SGlobal (V.fromInt lastSlot) "h") (sUse 1)))
+          [0 .. chainDepth - 1]
+      chainInput = mkSingle chainBody
+  (_, lowChain) <- checked (Inference.prepareIndexedGroup [] dsSingle chainInput)
+  dirChain <- checked (Inference.groundIndexedIn T.Nothing [] chainInput lowChain)
+  viaChain <- checked (Inference.compileOpenGroupIndexed "root" [] dsSingle chainInput)
+  check "long helper chain direct hit" (H.unpack (Open.fingerprint dirChain)) (H.unpack (Open.fingerprint viaChain))
+  case Open.body viaChain of
+    T.XLet owner impl _ -> do
+      let env = Open.context viaChain
+          xInt = T.XCon "Int" []
+          fnName = T.XName 9000 "fn"
+          call = T.XApp (T.XTypeApp (T.XVarTerm fnName) (X.typeApplication xInt)) (T.XIntTerm 37)
+          arm = T.XAlternative (T.XConstructorPattern "Mk" [T.Just fnName]) call
+          term = T.XWithData (Open.declarations env) (T.XLet owner impl (T.XCase (T.XVarTerm owner) xInt [arm]))
+      _ <- checked (Independent.checkClosed term)
+      val <- checked (Runtime.evaluate (Open.dataEnvironment env) (Runtime.REnv M.empty) (X.erase term))
+      case val of
+        Runtime.RInteger n -> check "long helper chain evaluation" 37 n
+        _ -> fail "unexpected long helper chain result"
+    _ -> fail "expected XLet for long helper chain"
+  -- Deep chain of distinct-slot, lambda-free constant helpers ending in sBase:
+  -- exercises strict serial forcing (seq after) without thunk buildup, and
+  -- verifies direct hit, evaluation, and first-error diagnostics.
+  let constDepth = 512
+      constBaseSlot = 1000
+      constChainBody =
+        foldr
+          (\k rest -> T.SDeclScope [V.fromInt (constBaseSlot + k)] (T.SLet "c" (sAs sInt sOne) rest))
+          sBase
+          [0 .. constDepth - 1]
+      constChainInput = mkSingle constChainBody
+  (_, lowConst) <- checked (Inference.prepareIndexedGroup [] dsSingle constChainInput)
+  dirConst <- checked (Inference.groundIndexedIn T.Nothing [] constChainInput lowConst)
+  viaConst <- checked (Inference.compileOpenGroupIndexed "root" [] dsSingle constChainInput)
+  check "constant helper chain direct hit" (H.unpack (Open.fingerprint dirConst)) (H.unpack (Open.fingerprint viaConst))
+  case Open.body viaConst of
+    T.XLet owner impl _ -> do
+      let env = Open.context viaConst
+          xInt = T.XCon "Int" []
+          fnName = T.XName 9001 "fn"
+          call = T.XApp (T.XTypeApp (T.XVarTerm fnName) (X.typeApplication xInt)) (T.XIntTerm 37)
+          arm = T.XAlternative (T.XConstructorPattern "Mk" [T.Just fnName]) call
+          term = T.XWithData (Open.declarations env) (T.XLet owner impl (T.XCase (T.XVarTerm owner) xInt [arm]))
+      _ <- checked (Independent.checkClosed term)
+      val <- checked (Runtime.evaluate (Open.dataEnvironment env) (Runtime.REnv M.empty) (X.erase term))
+      case val of
+        Runtime.RInteger n -> check "constant helper chain evaluation" 37 n
+        _ -> fail "unexpected constant helper chain result"
+    _ -> fail "expected XLet for constant helper chain"
+  let badConstChain slot tailExpr =
+        mkSingle
+          (foldr
+            (\k rest -> T.SDeclScope [V.fromInt (constBaseSlot + k)] (T.SLet "c" (sAs sInt sOne) rest))
+            (T.SDeclScope [V.fromInt slot] (T.SLet "bad" (sAs sInt (T.SBoolLit True)) tailExpr))
+            [0 .. 31])
+  forM_ [badConstChain 2000 sBase, badConstChain (-1) sBase] $ \badConst -> do
+    (extBC, lowBC) <- checked (Inference.prepareIndexedGroup [] dsSingle badConst)
+    case (Inference.groundIndexedIn T.Nothing [] badConst lowBC,
+          Inference.compileOpenGroupIndexed "root" [] dsSingle badConst,
+          Inference.finishOpenGroup extBC (map snd badConst) lowBC) of
+      (T.Left _, T.Left x, T.Left y) -> check "constant helper chain first-error diagnostic" (H.unpack y) (H.unpack x)
+      _ -> fail "invalid constant helper chain must fail identically"
+  -- Synthesized local binder names with '$' (such as class default method
+  -- parameters "$defaultX" / "$defaultY" or helper "$defaultHelper") must be
+  -- encoded via Constraint.targetNameHint so Pretty.prettyTerm -> XParser.parseTerm
+  -- roundtrips cleanly without "unexpected $; expected identifier".
+  let dollarX = T.Binder (V.fromInt 11) "$defaultX"
+      dollarY = T.Binder (V.fromInt 12) "$defaultY"
+      dollarExpr =
+        T.SDeclScope
+          [V.fromInt 77]
+          ( T.SLet
+              "$defaultHelper"
+              (sAs (ar sInt sInt) (T.SLocalLambda (T.Binder (V.fromInt 13) "$defaultArg") T.Nothing (T.SLocalUse (T.Binder (V.fromInt 13) "$defaultArg"))))
+              (T.SLocalLambda dollarX T.Nothing (T.SLocalLet dollarY sOne (T.SLocalUse dollarX)))
+          )
+      dollarInput = mkSingle dollarExpr
+  (extDollar, lowDollar) <- checked (Inference.prepareIndexedGroup [] dsSingle dollarInput)
+  dirDollar <- checked (Inference.groundIndexedIn T.Nothing [] dollarInput lowDollar)
+  viaDollar <- checked (Inference.compileOpenGroupIndexed "root" [] dsSingle dollarInput)
+  refDollar <- checked (Inference.finishOpenGroup extDollar (map snd dollarInput) lowDollar)
+  check "dollar local binder direct hit" (H.unpack (Open.fingerprint dirDollar)) (H.unpack (Open.fingerprint viaDollar))
+  check "dollar local binder erased Core parity" True
+    (Core.alphaEqCore (X.erase (Open.body refDollar)) (X.erase (Open.body viaDollar)))
+  let renderedDollar = Pretty.prettyTerm (Open.closedTerm viaDollar)
+  check "dollar local binder omits raw '$'" False ("$" `isInfixOf` H.unpack renderedDollar)
+  parsedDollar <- checked (XParser.parseTerm "<dollar-roundtrip>" renderedDollar)
+  _ <- checked (Independent.checkClosed parsedDollar)
+  case Open.body viaDollar of
+    T.XLet owner impl _ -> do
+      let env = Open.context viaDollar
+          xInt = T.XCon "Int" []
+          fnName = T.XName 9002 "fn"
+          call = T.XApp (T.XTypeApp (T.XVarTerm fnName) (X.typeApplication xInt)) (T.XIntTerm 37)
+          arm = T.XAlternative (T.XConstructorPattern "Mk" [T.Just fnName]) call
+          term = T.XWithData (Open.declarations env) (T.XLet owner impl (T.XCase (T.XVarTerm owner) xInt [arm]))
+      val <- checked (Runtime.evaluate (Open.dataEnvironment env) (Runtime.REnv M.empty) (X.erase term))
+      case val of
+        Runtime.RInteger n -> check "dollar local binder evaluation" 37 n
+        _ -> fail "unexpected dollar local binder result"
+    _ -> fail "expected XLet for dollar local binder"
 
 -- A signed first-order application may use bare constructors only when
 -- the full datatype environment checks it. An omitted polymorphic argument
@@ -5659,6 +6081,7 @@ main = do
   typedClassChecks
   evidenceScopeChecks
   signedDataChecks
+  polymorphicConstructorChecks
   signedLocalChecks
   knownConstructorFoldChecks
   deferredAliasSpineChecks
