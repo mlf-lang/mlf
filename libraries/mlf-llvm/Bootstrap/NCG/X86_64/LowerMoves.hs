@@ -239,6 +239,10 @@ registerCopy d a =
       (E _, E _) -> [XMov d a]
       (R dn, E an) -> [XMov (physR dn) (physR an)]
       (E dn, R an) -> [XMov (physE dn) (physE an)]
+      (XMM _, R _) -> [XMovqToXmm d a]
+      (R _, XMM _) -> [XMovqFromXmm d a]
+      (XMM _, E an) -> [XMovqToXmm d (physR an)]
+      (E dn, XMM _) -> [XMovqFromXmm (physR dn) a]
       _ -> []
 
 load :: X64Reg -> Source -> [X64Inst]

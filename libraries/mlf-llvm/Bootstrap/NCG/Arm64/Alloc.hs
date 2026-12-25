@@ -358,9 +358,9 @@ allocateRanges live@(Ranges _ across) = allocateOrdered (orderIntervals live) ac
 
 allocateOrdered :: Ordered -> IntSet -> Allocation
 allocateOrdered (Ordered low high sorted) across =
-  let initial = Assignment [] 0 0 (Bank general []) (Bank simd [])
+  let initial = Assignment [] NoSpills 0 (Bank general []) (Bank simd [])
    in case L.foldlStrict (assignHome across) initial sorted of
-        Assignment changes slots saved _ _ -> Allocation (homeTable low high changes) slots saved
+        Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
 
 allocate :: MachineFunction -> Allocation
 allocate fn = allocateRanges (ranges fn)

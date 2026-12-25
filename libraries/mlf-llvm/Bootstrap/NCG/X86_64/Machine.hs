@@ -73,6 +73,9 @@ data MachineInst
     -- False for LFOLt (ordered less-than: ucomisd b, a; seta).
     FCmp Bool X64Reg X64Reg X64Reg
   | SelectVal X64Reg X64Reg X64Reg X64Reg
+  | SelectCmp Cond X64Reg X64Reg X64Reg X64Reg X64Reg
+  | SelectCmpImm Cond X64Reg X64Reg Int X64Reg X64Reg
+  | SelectTestImm Cond X64Reg X64Reg Int X64Reg X64Reg
   | Load Int X64Reg X64Reg Int
   | Store Int X64Reg X64Reg Int
   | StoreImm Int X64Reg Int Int
@@ -188,6 +191,9 @@ operands inst = case inst of
   ICmpImm _ d a _ -> ([a], [d])
   FCmp _ d a b -> ([a, b], [d])
   SelectVal d p a b -> ([p, a, b], [d])
+  SelectCmp _ d ca cb a b -> ([ca, cb, a, b], [d])
+  SelectCmpImm _ d ca _ a b -> ([ca, a, b], [d])
+  SelectTestImm _ d ca _ a b -> ([ca, a, b], [d])
   Load _ d base _ -> ([base], [d])
   Store _ val base _ -> ([val, base], [])
   StoreImm _ base _ _ -> ([base], [])

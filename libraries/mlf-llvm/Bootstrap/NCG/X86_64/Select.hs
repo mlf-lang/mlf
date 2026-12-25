@@ -545,6 +545,12 @@ complete rev suffix =
           Call results target args : more ->
             if returned results values then prepend [Tail target args] more else normal
           _ -> normal
+        [BranchNZ (VE f) ok failLbl] -> case rev of
+          shiftOp@(ShiftImm MShr (VInt s) (VInt h) 16) : cmpOp@(ICmpImm CE (VE f') (VInt d) 12) : andOp@(AluImm MAnd (VInt d') (VInt h') 239) : more ->
+            if f == f' && d == d' && h == h' && s /= f && s /= d && s /= h
+              then prepend [andOp, cmpOp, BranchNZ (VE f) ok failLbl] (shiftOp : more)
+              else normal
+          _ -> normal
         _ -> normal
 
 appendBlock :: Context -> Built -> LowBlock -> Either String Built

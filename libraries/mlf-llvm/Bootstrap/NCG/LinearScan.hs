@@ -25,6 +25,10 @@ module Bootstrap.NCG.LinearScan
     activate,
     removeActive,
     evict,
+    Spills (..),
+    spillCount,
+    expireSpills,
+    acquireSpill,
     Entry (..),
     Assignment (..),
     assignInterval,
@@ -110,7 +114,8 @@ stretch pos intervals v =
       let next = Interval (L.min start pos) (L.max end pos) fp count prefs
        in seq next (IM.insert v next intervals)
 
-data Active = Active !Int !Int !Int !Int
+-- Active register entry: (start, end, virtualReg, physicalReg, useCount).
+data Active = Active !Int !Int !Int !Int !Int
 
 -- Active entries are ordered by increasing end point. A bank has at most
 -- 24 entries and is usually very small.
@@ -119,48 +124,147 @@ data Bank = Bank !Int [Active]
 expire :: Int -> Bank -> Bank
 expire start bank = case bank of
   Bank free [] -> bank
-  Bank free (Active end _ reg _ : more) ->
+  Bank free (Active _ end _ reg _ : more) ->
     if end < start then expire start (Bank (orInt free (bit reg)) more) else bank
 
 activate :: Active -> [Active] -> [Active]
 activate item active = case item of
-  Active end _ _ _ -> case active of
+  Active _ end _ _ _ -> case active of
     [] -> [item]
     current : more -> case current of
-      Active until _ _ _ -> if end <= until then item : active else current : activate item more
+      Active _ until _ _ _ -> if end <= until then item : active else current : activate item more
 
 removeActive :: Int -> [Active] -> [Active]
 removeActive v active = case active of
   [] -> []
   item : more -> case item of
-    Active _ owner _ _ -> if owner == v then more else item : removeActive v more
+    Active _ _ owner _ _ -> if owner == v then more else item : removeActive v more
 
 evict :: Int -> Active -> Active -> Active
 evict allowed current item = case current of
-  Active end _ _ count -> case item of
-    Active until _ reg uses ->
+  Active _ end _ _ count -> case item of
+    Active _ until _ reg uses ->
       if andInt allowed (bit reg) /= 0 && (uses < count || (uses == count && until > end))
         then item
         else current
 
+-- Unified 8-byte spill-slot pool shared across GP and FP.
+-- NoSpills allocates zero heap objects for the >90% spill-free functions.
+-- Spills count activeByEnd freeBySlot:
+--   count:       monotonic high-water slot count (total frame spill slots)
+--   activeByEnd: endPos -> [slot] currently live through endPos
+--   freeBySlot:  slot   -> lastEndPos of the most recent owner of `slot`
+data Spills
+  = NoSpills
+  | Spills !Int !(IntMap [Int]) !(IntMap Int)
+
+spillCount :: Spills -> Int
+spillCount spills = case spills of
+  NoSpills -> 0
+  Spills count _ _ -> count
+
+releaseSlots :: Int -> IntMap Int -> [Int] -> IntMap Int
+releaseSlots endPos free slots =
+  L.foldlStrict
+    (\acc slot -> let next = seq endPos (IM.insert slot endPos acc) in seq next next)
+    free
+    slots
+
+-- Move every active spill group with minEnd < scanStart into freeBySlot.
+-- Uses lookupMin first so non-expiring checks perform zero tree allocation.
+expireSpills :: Int -> IntMap [Int] -> IntMap Int -> (IntMap [Int], IntMap Int)
+expireSpills scanStart active free =
+  seq
+    active
+    ( seq
+        free
+        ( case IM.lookupMin active of
+            Nothing -> (active, free)
+            Just (minEnd, _) ->
+              if minEnd >= scanStart
+                then (active, free)
+                else case IM.minViewWithKey active of
+                  Nothing -> (active, free)
+                  Just ((endPos, released), active1) ->
+                    let free1 = releaseSlots endPos free released
+                     in seq active1 (seq free1 (expireSpills scanStart active1 free1))
+        )
+    )
+
+-- Find the lowest-numbered free slot whose lastEnd < targetStart using
+-- IntMap.nextEntry's explicit trie-spine stack (strictly O(1) native C stack).
+findEligibleSlot :: Int -> IntMap Int -> Maybe (Int, IntMap Int)
+findEligibleSlot targetStart free@(IntMap tree) =
+  let walk pending = case IM.nextEntry pending of
+        IM.EndEntries -> Nothing
+        IM.NextEntry slot lastEnd rest ->
+          if lastEnd < targetStart
+            then
+              let free1 = IM.delete slot free
+               in seq free1 (Just (slot, free1))
+            else walk rest
+   in walk [tree]
+
+recordActiveSpill :: Int -> Int -> IntMap [Int] -> IntMap [Int]
+recordActiveSpill targetEnd slot active =
+  let prev = IM.findWithDefault [] targetEnd active
+      next = seq slot (slot : prev)
+   in seq prev (seq next (IM.insert targetEnd next active))
+
+-- Acquire the lowest-numbered legal spill slot for [targetStart, targetEnd]
+-- at current scan cursor `scanStart` (where targetStart <= scanStart).
+acquireSpill :: Int -> Int -> Int -> Spills -> (Int, Spills)
+acquireSpill scanStart targetStart targetEnd spills = case spills of
+  NoSpills ->
+    let active1 = IM.singleton targetEnd [0]
+        spills1 = seq active1 (Spills 1 active1 IM.empty)
+     in seq spills1 (0, spills1)
+  Spills count active0 free0 ->
+    case expireSpills scanStart active0 free0 of
+      (active1, free1) ->
+        let picked =
+              if targetStart >= scanStart
+                then case IM.minViewWithKey free1 of
+                  Nothing -> Nothing
+                  Just ((slot, _), restFree) -> Just (slot, restFree)
+                else case IM.lookupMin free1 of
+                  Nothing -> Nothing
+                  Just (_, firstEnd) ->
+                    if firstEnd < targetStart
+                      then case IM.minViewWithKey free1 of
+                        Nothing -> Nothing
+                        Just ((slot, _), restFree) -> Just (slot, restFree)
+                      else findEligibleSlot targetStart free1
+         in case picked of
+              Just (slot, free2) ->
+                let active2 = recordActiveSpill targetEnd slot active1
+                    spills2 = seq active2 (seq free2 (Spills count active2 free2))
+                 in seq spills2 (slot, spills2)
+              Nothing ->
+                let slot = count
+                    count1 = count + 1
+                    active2 = recordActiveSpill targetEnd slot active1
+                    spills2 = seq count1 (seq active2 (seq free1 (Spills count1 active2 free1)))
+                 in seq spills2 (slot, spills2)
+
 data Entry = Entry !Int !Interval
 
-data Assignment = Assignment [(Int, Home)] !Int !Int !Bank !Bank
+data Assignment = Assignment [(Int, Home)] !Spills !Int !Bank !Bank
 
 -- Monomorphic linear-scan assignment step shared across Arm64 and X86_64.
 -- Prefers volatile GP registers before callee-saved registers when available.
 assignInterval :: Int -> Int -> Assignment -> Entry -> Assignment
-assignInterval pres allowed (Assignment homes slots saved gp fp) pair = case pair of
+assignInterval pres allowed (Assignment homes spills saved gp fp) pair = case pair of
   Entry v (Interval start end floatingPoint count hints) ->
     let bank = expire start (if floatingPoint then fp else gp)
-        update allocated n mask next =
-          if floatingPoint then Assignment allocated n mask gp next else Assignment allocated n mask next fp
-        place allocated n free active r =
+        update allocated sp mask next =
+          if floatingPoint then Assignment allocated sp mask gp next else Assignment allocated sp mask next fp
+        place allocated sp free active r =
           let home = if floatingPoint then FP r else GP r
               isSaved = L.not floatingPoint && andInt (bit r) pres /= 0
               mask = if isSaved then orInt saved (bit r) else saved
-              next = Bank (without free (bit r)) (activate (Active end v r count) active)
-           in update ((v, home) : allocated) n mask next
+              next = Bank (without free (bit r)) (activate (Active start end v r count) active)
+           in update ((v, home) : allocated) sp mask next
      in case bank of
           Bank free active ->
             let available = andInt allowed free
@@ -168,13 +272,16 @@ assignInterval pres allowed (Assignment homes slots saved gp fp) pair = case pai
                 pool = if L.not floatingPoint && volatileAvail /= 0 then volatileAvail else available
                 preferred = andInt pool hints
              in if available /= 0
-                  then place homes slots free active (countTrailingZerosInt (if preferred == 0 then pool else preferred))
-                  else case L.foldlStrict (evict allowed) (Active end v 0 count) active of
-                    Active _ target reg _ ->
-                      let allocated = (target, Spill slots) : homes
-                       in if target == v
-                            then update allocated (slots + 1) saved bank
-                            else place allocated (slots + 1) free (removeActive target active) reg
+                  then place homes spills free active (countTrailingZerosInt (if preferred == 0 then pool else preferred))
+                  else case L.foldlStrict (evict allowed) (Active start end v 0 count) active of
+                    Active targetStart targetEnd target reg _ ->
+                      case acquireSpill start targetStart targetEnd spills of
+                        (slot, spills1) ->
+                          let home = Spill slot
+                              allocated = seq home ((target, home) : homes)
+                           in if target == v
+                                then update allocated spills1 saved bank
+                                else place allocated spills1 free (removeActive target active) reg
 
 byStart :: IntMap [Entry] -> Int -> Interval -> IntMap [Entry]
 byStart groups v interval = case interval of

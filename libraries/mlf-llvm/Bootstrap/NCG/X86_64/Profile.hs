@@ -162,6 +162,9 @@ virtualInst i = case i of
   ICmpImm c d a n -> seq c (seq (reg d) (seq (reg a) (force n)))
   FCmp eq d a b -> seq eq (seq (reg d) (seq (reg a) (reg b)))
   SelectVal d p a b -> seq (reg d) (seq (reg p) (seq (reg a) (reg b)))
+  SelectCmp c d ca cb a b -> seq c (seq (reg d) (seq (reg ca) (seq (reg cb) (seq (reg a) (reg b)))))
+  SelectCmpImm c d ca n a b -> seq c (seq (reg d) (seq (reg ca) (seq n (seq (reg a) (reg b)))))
+  SelectTestImm c d ca n a b -> seq c (seq (reg d) (seq (reg ca) (seq n (seq (reg a) (reg b)))))
   Load w d b disp -> seq w (seq (reg d) (seq (reg b) (force disp)))
   Store w v b disp -> seq w (seq (reg v) (seq (reg b) (force disp)))
   StoreImm w b disp n -> seq w (seq (reg b) (seq disp (force n)))
@@ -232,6 +235,8 @@ count low high counts@(Counts stores loads) i =
               if isRsp base && inRange off then Counts stores (loads + 1) else counts
             XStoreImm 64 base off _ ->
               if isRsp base && inRange off then Counts (stores + 1) loads else counts
+            XCmpRM _ base off ->
+              if isRsp base && inRange off then Counts stores (loads + 1) else counts
             XAddSDM _ base off ->
               if isRsp base && inRange off then Counts stores (loads + 1) else counts
             XSubSDM _ base off ->
