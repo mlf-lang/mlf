@@ -13,6 +13,7 @@ import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.BuiltinPreludeLiteral as BuiltinLiteral
 import qualified Bootstrap.Constraint as C
+import qualified Bootstrap.GroundProofEdit as Edit
 import qualified Bootstrap.Graph as Graph
 import qualified Bootstrap.Graph.Solver as Solver
 import qualified Bootstrap.ClassDemand as Demand
@@ -5087,18 +5088,101 @@ applicationPatternChecks = do
       balanced ps = let (a,b) = splitAt (length ps `div` 2) ps in T.XThen (balanced a) (balanced b)
       canonicalBytes phi change = encoded (W.encode W.defaultLimits 8
         [Structure.toXComputation (case change of T.Nothing -> phi; T.Just p -> p)])
+      -- Keep the general DAG finalizer as an independent shape oracle.
+      compareForest proof = do
+        graph <- checkedWire (W.planGraph W.defaultLimits [Structure.toXComputation proof])
+        root <- case W.graphRoots graph of
+          [identity] -> pure identity
+          _ -> fail "expected one proof root"
+        result <- checkedWire (Source.finalSyntaxRun graph
+          [Source.FinalVisit root (Source.FinalComputation proof)] []
+          (Source.FinalSyntaxState M.empty M.empty 0 0 0))
+        normalized <- checkedWire (Source.finalSyntaxComputation result)
+        change <- checkedWire (Source.rewriteProof proof)
+        expected <- canonicalBytes normalized T.Nothing
+        actual <- canonicalBytes proof (Edit.canonicalEdit proof)
+        public <- canonicalBytes proof change
+        check "public proof editing retains the full graph finalizer" expected public
+        check "canonical compositions have the graph finalizer's grouping and argument order" expected actual
+        let needsEdit p = case Source.finalCheckedTreeGeometry 16384 (T.XTypeApp (T.XIntTerm 0) p) of
+              T.Just b -> [b]
+              T.Nothing -> []
+        check "the checked cursor detects exactly the changed forests"
+          [not (Source.finalSyntaxUnchanged root result)] (needsEdit proof)
+        check "canonical proof is a fixed point" [False] (needsEdit normalized)
+      checkedWire (T.Left why) = fail (H.unpack why)
+      checkedWire (T.Right result) = pure result
   forM_ [2,3,4,5,7,16,31,64] $ \n ->
     forM_ [foldl1 T.XThen,foldr1 T.XThen,balanced] $ \group -> do
-      let proof = group (take n (cycle (map applyArg ["Int","型😀","Bool"])))
-      case (Source.rewriteProof proof,Source.groundProofEdit proof) of
-        (T.Right baseline,T.Just fast) -> do
-          expected <- canonicalBytes proof baseline
-          actual <- canonicalBytes proof fast
-          check "ground instantiations have the graph finalizer's exact grouping and argument order" expected actual
-        _ -> fail "expected a bounded sequence of complete ground arguments"
-  case Source.groundProofEdit (T.XThen T.XRefl (T.XThen T.XRefl T.XRefl)) of
-    T.Nothing -> pure ()
-    _ -> fail "an unsupported nested proof requires ordinary graph finalization"
+      compareForest (group (take n (cycle (map applyArg ["Int","型😀","Bool"]))))
+      -- Padding raises the suffix to the next rank only for its carry.
+      let a = T.XTyVar 7
+          mixed = [T.XRefl,T.XHyp a,T.XElim,T.XIntroKind a (T.KArrow T.Star T.Star),
+                   T.XInner (T.XThen T.XRefl (T.XThen T.XRefl T.XRefl)),
+                   T.XOuter a (T.XBottom (T.XCon "List" [T.XVar a]))]
+      compareForest (group (take n (cycle mixed)))
+  let proof4 = foldr1 T.XThen (replicate 4 (applyArg "Bool"))
+      raised n = iterate T.XInner (T.XThen (T.XThen T.XRefl T.XRefl) T.XRefl) !! n
+      tooDeep (T.Left why) = H.unpack why == "binary graph depth limit exceeded"
+      tooDeep _ = False
+      tower f seed n = iterate f seed !! n
+      outer = T.XVarTerm (T.XName 2 "g")
+      call = T.XTypeApp (T.XVarTerm (T.XName 1 "f")) proof4
+      four = tower (\t -> T.XApp t (T.XBoolTerm True)) call 4
+      root n = T.XLet (T.XName 3 "out") (tower (T.XApp outer) four n) (T.XConstructor "()" [])
+      admits t = case Source.finalCheckedTreeGeometry 16384 t of T.Just _ -> True; _ -> False
+      wide = tower (\t -> T.XCon "P" [t,t]) (T.XCon "Z" []) 14
+      row i = (T.XName i "x",T.XTyVar i,if i==40000 then T.Nothing else T.Just (T.XTyVar (i+1)))
+      chain = tower (\t -> Inference.GroundTypeUse t groundBool)
+        (Inference.GroundLiteral (T.XVarTerm (T.XName 4 "pick"))) 10000
+  check "projection columns need no return stack" True
+    (admits (T.XProjection (map row [1..40000]) (T.XName 1 "x")))
+  check "a shallow branching type has strict wire height" 30 (Edit.wireTypeDepth wide)
+  check "admission sees the depth before a height-reducing regrouping"
+    [True,False] (map (admits . Inference.groundCheckTerm . root) [16370,16371])
+  -- A grouped root moves down 2*(16-1) more levels during restoration.
+  -- The ordinary XLet boundary above loses another 16 lambdas and one forall.
+  let labels = [H.literal ("d" ++ show i) | i <- [1..16]]
+      grouped = [(0::Int,("group"::String,T.Nothing,T.SBindDictionaries labels (T.SConstructor "()")))]
+      domain = T.XCon "D" []
+      resultVar = T.XTyVar 100
+      arrows = foldr T.XArrow (T.XVar resultVar) (replicate 16 domain)
+      declaration body = T.XLet (T.XName 3 "group") body (T.XConstructor "()" [])
+      restored prepare n = do
+        let body = foldr (\(i,hint) -> T.XAbs (T.XName i hint) domain)
+              (tower (T.XApp outer) four n) (zip [4..] labels)
+        case prepare (declaration (T.XTypeAbs resultVar T.XBot body)) of
+          T.XLet _ (T.XTypeAbs _ _ args) _ -> do
+            (_,rhs) <- checkedWire (Source.restoreDictionaryArrows resultVar T.XBot (-1)
+              [(hint,"C","D") | hint <- labels] arrows args)
+            pure (admits (declaration rhs))
+          _ -> fail "missing grouped declaration"
+  pair <- mapM (restored (Inference.groundCheckGroup grouped)) [16323,16324]
+  check "admission uses the restored depth of all sixteen dictionaries" [True,False] pair
+  early <- restored Inference.groundCheckTerm 16324
+  check "premature balancing would mask the grouped depth error" True early
+  let fits frame = case Source.finalGeometryWalkUsing True True False Edit.ignoreText maxBound frame 100 100 False of
+        T.Just _ -> True
+        _ -> False
+      at d t = fits (Source.GeometryTerm d t (Source.GeometryRoots []))
+  check "a scalar child may end exactly at maxBound but cannot wrap around"
+    [True,False,False,False]
+    [at (maxBound-1) (T.XIntTerm 0),at maxBound (T.XIntTerm 0),
+     at (maxBound-1) (T.XPrimitive T.PAddInt []),
+     fits (Source.GeometryRoots [(maxBound,False,[W.VNode 1 [W.VInt 0]])])]
+  check "the public proof editor retains its wire error" True (tooDeep (Source.rewriteProof (raised 16384)))
+  check "a long local instantiation is grouped once at its final depth" True
+    (case Inference.groundSeal evidenceState (Inference.GroundBoundUse chain) of
+       T.Right term -> case Inference.groundCheckTerm term of
+         T.XTypeApp _ proof -> Edit.isCanonicalForest proof && Edit.wireComputationDepth proof < 64
+         _ -> False
+       _ -> False)
+  let over d p = case Edit.scanProof False Edit.ignoreText maxBound d p 12 12 of
+        T.Nothing -> True
+        _ -> False
+  check "absolute proof depth has no wrapping successor"
+    [False,True,True,True] [over maxBound T.XRefl, over maxBound (T.XInner T.XRefl),
+                           over (maxBound-1) (T.XHyp (T.XTyVar 0)),over (maxBound-1) (T.XBottom (T.XVar (T.XTyVar 1)))]
   let argument ty = Structure.toXComputation (T.XThen (T.XInner (T.XBottom (T.XCon ty []))) T.XElim)
       intArg = argument "Int"
       wideArg = argument "型λ😀"
