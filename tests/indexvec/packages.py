@@ -83,3 +83,21 @@ def compare_managers(work, manager, reference=None):
     write("root", ["left"], {"A": []})
     write("leaf", ["root"], {"Leaf": []})
     check("dependency cycle:")
+
+    # Verify --help CLI contract: single --help and global-option + --help print
+    # usage to stdout with exit 0; --help with extra arguments fails with usage on stderr.
+    for help_args in (["--help"], ["--locked", "--help"]):
+        res = subprocess.run([manager, *help_args], capture_output=True, timeout=60)
+        if res.returncode != 0 or b"Usage: mlfpkg" not in res.stdout or res.stderr != b"":
+            raise ValueError(f"unexpected {help_args} result: {(res.returncode, res.stdout, res.stderr)!r}")
+        if reference:
+            ref = subprocess.run([reference, *help_args], capture_output=True, timeout=60)
+            if (res.returncode, res.stdout, res.stderr) != (ref.returncode, ref.stdout, ref.stderr):
+                raise ValueError(f"before/after {help_args} output differs")
+    bad_help = subprocess.run([manager, "--help", "extra"], capture_output=True, timeout=60)
+    if bad_help.returncode == 0 or bad_help.stdout != b"" or b"Usage: mlfpkg" not in bad_help.stderr:
+        raise ValueError(f"expected --help extra to fail with usage on stderr: {(bad_help.returncode, bad_help.stdout, bad_help.stderr)!r}")
+    if reference:
+        ref_bad = subprocess.run([reference, "--help", "extra"], capture_output=True, timeout=60)
+        if (bad_help.returncode, bad_help.stdout, bad_help.stderr) != (ref_bad.returncode, ref_bad.stdout, ref_bad.stderr):
+            raise ValueError("before/after --help extra behavior differs")

@@ -810,7 +810,8 @@ loadPlan path = do
           )
           plan
   graph <-
-    M.loadWith
+    M.loadWithMode
+      M.ManifestHeaderOnly
       manifest
       ( J.set
           "offline"
@@ -853,7 +854,7 @@ protectInputs (Request _ path destination compiler explicit) graph settings = do
             S.concat sources
           ]
   Output.protect destination inputs
-  case explicit of Just report -> Output.protect report inputs; Nothing -> ioReturn ()
+  case explicit of { Just report -> Output.protect report inputs; Nothing -> ioReturn () }
   ioReturn (configured, inputs)
 
 workingPaths (Request args _ destination _ explicit) settings = do

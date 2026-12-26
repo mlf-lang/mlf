@@ -444,5 +444,274 @@ datatypeKindChecks = do
     (diagnostic (Data.validateConstructor [loose] Data.emptyDataEnv loose (con "Open" [applied])) == Nothing &&
      diagnostic (Data.validateDeclaration [loose] Data.emptyDataEnv (declaration "Open" [con "Open" [applied]])) == Nothing)
 
+moduleHeaderChecks :: IO ()
+moduleHeaderChecks = do
+  let sharedPrologue =
+        "-- mlf:syntax shared-haskell-v1\n" ++
+        "{-# LANGUAGE FlexibleContexts, FlexibleInstances, KindSignatures, MultiParamTypeClasses, NoImplicitPrelude, NoMonomorphismRestriction, OverloadedStrings, RankNTypes #-}\n"
+      noCheck _ _ = T.Right ()
+      importView (T.Import name qual alias sel) =
+        (H.unpack name, qual, case alias of { T.Nothing -> Nothing; T.Just a -> Just (H.unpack a) }, selView sel)
+      selView T.Everything = (0 :: Int, [])
+      selView (T.Only xs) = (1, map exportView xs)
+      selView (T.Hiding xs) = (2, map exportView xs)
+      exportView (T.ExportModule m) = "M:" ++ H.unpack m
+      exportView (T.ExportValue v) = "V:" ++ H.unpack v
+      exportView (T.ExportType t T.Abstract) = "T:" ++ H.unpack t
+      exportView (T.ExportType t T.AllMembers) = "T:" ++ H.unpack t ++ "(..)"
+      exportView (T.ExportType t (T.Members ms)) = "T:" ++ H.unpack t ++ "(" ++ intercalate "," (map H.unpack ms) ++ ")"
+      fullSummary file src =
+        case Parser.parseModuleChecking "main" noCheck (H.literal file) (H.literal src) of
+          T.Left err -> Left (H.unpack err)
+          T.Right m@(T.SourceModule _ _ _ imps _ _ _ _ _ syn _) ->
+            Right (H.unpack (Lexer.sourceSyntaxName syn), H.unpack (Parser.moduleIdentity m), map importView imps)
+      headerSummary file src =
+        case Parser.parseModuleHeaderChecking noCheck (H.literal file) (H.literal src) of
+          T.Left err -> Left (H.unpack err)
+          T.Right h ->
+            Right (H.unpack (Lexer.sourceSyntaxName (Parser.headerSyntax h)), H.unpack (Parser.headerModuleIdentity h), map importView (Parser.headerImports h))
+      partialSummary step file src = go step
+        where
+          total = length src
+          go n =
+            let taken = min total n
+                isPartial = taken < total
+                prefix = take taken src
+            in case Parser.parseModuleHeaderPartialChecking isPartial noCheck (H.literal file) (H.literal prefix) of
+                 T.Left err -> Left (H.unpack err)
+                 T.Right Parser.ModuleHeaderNeedMore ->
+                   if not isPartial
+                     then Left "unexpected ModuleHeaderNeedMore at full source"
+                     else go (min total (max (taken + step) (taken * 2)))
+                 T.Right (Parser.ModuleHeaderReady h) ->
+                   Right (H.unpack (Lexer.sourceSyntaxName (Parser.headerSyntax h)), H.unpack (Parser.headerModuleIdentity h), map importView (Parser.headerImports h))
+      validCases =
+        [ ("LayoutBasic.hs", sharedPrologue ++ "module LayoutBasic where\nimport A\nimport qualified B.C as D\nfoo = 1\n")
+        , ("MultiExport.hs", sharedPrologue ++ "module MultiExport (\n  module X,\n  Foo(..),\n  Bar(Con1, Con2, (+)),\n  baz,\n  (>>=)\n) where\nimport qualified A.B as C (\n  x,\n  Y(..),\n  (+)\n)\nimport D\n  hiding\n    ( z\n    )\ndata T = T\n")
+        , ("ExplicitBraces.hs", sharedPrologue ++ "module ExplicitBraces where {\n  import A;\n  import qualified B as C (x);\n  x = 1\n}\n")
+        , ("ExplicitEmpty.hs", sharedPrologue ++ "module ExplicitEmpty where {}\n")
+        , ("ExplicitNoSemi.hs", sharedPrologue ++ "module ExplicitNoSemi where { import A }\n")
+        , ("NoImportsLayout.hs", sharedPrologue ++ "module NoImportsLayout where\ndata OnlyDecl = OnlyDecl\n")
+        , ("EmptyNamed.hs", sharedPrologue ++ "module EmptyNamed where\n")
+        , ("InlineWhere.hs", sharedPrologue ++ "module InlineWhere where import A; import B; x = 1\n")
+        , ("NestedComments.hs", sharedPrologue ++ "{- outer {- inner -} -}\n-- line comment\nmodule NestedComments where\n{- c1 {- c2 -} -}\nimport A\n-- between\nimport B\n-- before decl\nx = 1\n")
+        , ("IndentedLayout.hs", sharedPrologue ++ "module IndentedLayout where\n  import A\n  import B (\n    foo\n  )\n  x = 1\n")
+        , ("HeaderlessImport.emlf", "import A\nimport qualified B as C\nmain = 1\n")
+        , ("HeaderlessCommentImport.emlf", "{- c -} import A\nimport B\nmain = 1\n")
+        , ("HeaderlessBraces.emlf", "{ import A; x = 1 }\n")
+        , ("HeaderlessExpr.emlf", "42\n")
+        , ("CommentsOnly.emlf", "-- only a comment\n{- nested {- block -} -}\n")
+        , ("LongPrologueAndHeader.hs", sharedPrologue ++ concat (replicate 90 ("-- " ++ replicate 48 'a' ++ "中😀\n")) ++ "module LongPrologueAndHeader (\n" ++ concat (replicate 120 "  exportedName,\n") ++ "  lastExport\n) where\n" ++ concat (replicate 80 "import A.B.C\n") ++ "x = 1\n")
+        , ("MlfInfixWildBraces.emlf", "module A where { _ %% y = y }\n")
+        , ("MlfInfixWildLayout.emlf", "module A where\n_ %% y = y\n")
+        , ("MlfInfixWildAfterImport.emlf", "module A where\nimport B\n_ %% y = y\n")
+        , ("MlfInfixLazyBraces.emlf", "module A where { ~x %% y = y }\n")
+        , ("MlfInfixLazyLayout.emlf", "module A where\n~x %% y = y\n")
+        , ("MlfInfixLazyAfterImport.emlf", "module A where\nimport B\n~x %% y = y\n")
+        ]
+  forM_ validCases $ \(file, src) -> do
+    let expected = fullSummary file src
+        actual = headerSummary file src
+    case (expected, actual) of
+      (Right expVal, Right actVal) ->
+        check ("header parity (full) on " ++ file) (actVal == expVal)
+      other -> fail ("valid case must produce Right/Right on " ++ file ++ ", got: " ++ show other)
+    forM_ [1, 7, 64, 4096] $ \chunk ->
+      case (expected, partialSummary chunk file src) of
+        (Right expVal, Right actVal) ->
+          check ("header parity (partial chunk=" ++ show chunk ++ ") on " ++ file) (actVal == expVal)
+        other -> fail ("valid case must produce Right/Right (chunk=" ++ show chunk ++ ") on " ++ file ++ ", got: " ++ show other)
+  -- Body syntax errors must not break header parsing (body is validated by emlf).
+  let bodyBroken =
+        [ ("BodyErrBraces.hs", sharedPrologue ++ "module BodyErrBraces where {\n  import A;\n  x = ;\n}\n", "BodyErrBraces", ["A"])
+        , ("BodyErrLayout.hs", sharedPrologue ++ "module BodyErrLayout where\nimport A\nthis is invalid @@@\n", "BodyErrLayout", ["A"])
+        , ("BodyErrNoImports.emlf", "-- mlf:syntax mlf-haskell-v1\nmodule BodyErrNoImports where { x = ; }\n", "BodyErrNoImports", [])
+        ]
+  forM_ bodyBroken $ \(file, src, modName, imps) ->
+    case headerSummary file src of
+      Right (_, actualMod, actualImps) ->
+        check ("header parser ignores body syntax error on " ++ file)
+          (actualMod == modName && map (\(n, _, _, _) -> n) actualImps == imps)
+      Left err -> fail ("header parser unexpectedly failed on body error " ++ file ++ ": " ++ err)
+  -- Header, prologue, import, reserved-name, and layout errors must still fail.
+  let mustFail =
+        [ ("UnnamedShared.hs", sharedPrologue ++ "x = 1\n", "shared source requires a named declaration-only module")
+        , ("PreludeImport.hs", sharedPrologue ++ "module A where\nimport Prelude\nx = 1\n", "Prelude")
+        , ("ReservedPrim.hs", sharedPrologue ++ "module MLF.Primitive where\nx = 1\n", "MLF.Primitive is a reserved")
+        , ("ReservedPrelude.emlf", "module Prelude where\nx = 1\n", "Prelude is reserved")
+        , ("SpaceDot.hs", sharedPrologue ++ "module A where\nimport B . C\nx = 1\n", "whitespace")
+        , ("EmptyImport.hs", sharedPrologue ++ "module A where { import ; }\n", "unexpected ;")
+        , ("MissingSemiImport.hs", sharedPrologue ++ "module A where { import B x = 1 }\n", "unexpected x")
+        , ("LeadingSemi.hs", sharedPrologue ++ "module A where { ; x = 1 }\n", "unexpected ;")
+        , ("TrailingAfterClose.hs", sharedPrologue ++ "module A where {} garbage\n", "unexpected garbage")
+        , ("UnterminatedComment.hs", sharedPrologue ++ "module A where\n{- unclosed\nimport B\n", "unterminated comment")
+        , ("LateMarker.hs", sharedPrologue ++ "module A where\n-- mlf:syntax shared-haskell-v1\nimport B\nx = 1\n", "prologue")
+        , ("LatePragma.hs", sharedPrologue ++ "module A where\n{-# LANGUAGE OverloadedStrings #-}\nimport B\nx = 1\n", "prologue")
+        , ("TabInHeader.hs", sharedPrologue ++ "module A where\n\timport B\nx = 1\n", "spaces-only whitespace")
+        , ("ExplicitCloseImplicit.hs", sharedPrologue ++ "module A where\n  import B }", "unexpected }")
+        , ("DedentCloseImplicit.hs", sharedPrologue ++ "module A where\n  import B\n}\n", "shared continuation lines must be indented")
+        , ("DedentAfterImport.hs", sharedPrologue ++ "module A where\n  import B\nx = 1\n", "unexpected x")
+        -- P1 #2: trailing backslash at EOF must return unterminated string escape (not out-of-bounds crash).
+        , ("UnterminatedEscEof.hs", sharedPrologue ++ "module A where { import \"abc\\", "unterminated string escape")
+        , ("BadStringEsc.hs", sharedPrologue ++ "module A where { import \"abc\\q\" }", "unknown string escape")
+        , ("UnterminatedStringGap.hs", sharedPrologue ++ "module A where { import \"abc\\   ", "string gaps")
+        -- P1 #3: delimiters, dots, and non-space comments must never be silently dropped or reordered.
+        , ("SemiAfterWhere.hs", sharedPrologue ++ "module A where ; import Prelude\n", "unexpected ;")
+        , ("BraceAfterWhere.hs", sharedPrologue ++ "module A where }", "unexpected }")
+        , ("DotNextLineAfterImport.hs", sharedPrologue ++ "module A where\nimport B\n.C\n", "qualified names must not contain whitespace before the dot")
+        , ("NoSpaceLateMarker.hs", sharedPrologue ++ "module A where\n--mlf:syntax x\nimport B\n", "shared line comments require a space after --")
+        , ("QualOpNextLineAfterImport.hs", sharedPrologue ++ "module A where\nimport B\n.+\n", "qualified names must not contain whitespace before the dot")
+        , ("TrailingDotBeforeBody.hs", sharedPrologue ++ "module A where\nimport B.\nx = 1\n", "qualified names must not contain whitespace after the dot")
+        , ("CrlfBeforeImport.hs", sharedPrologue ++ "module A where\r\nimport B\n", "spaces-only whitespace")
+        , ("SameIndentSemiAfterImport.hs", sharedPrologue ++ "module A where\nimport B\n; import C\n", "shared continuation lines must be indented")
+        , ("MlfSemiAfterWhere.emlf", "module A where ; import B\n", "unexpected ;")
+        , ("MlfBraceAfterWhere.emlf", "module A where }", "unexpected }")
+        -- v4 SSOT: embedded '--' in operators and deferred token errors match full parser.
+        , ("EmbedDashTab.hs", sharedPrologue ++ "module A where\nimport B (+-- \tx\n  )\n", "token is outside shared-haskell-v1: +--")
+        , ("EmbedDashAscii.hs", sharedPrologue ++ "module A where\nimport B (+-- --x\n  )\n", "token is outside shared-haskell-v1: +--")
+        , ("EmbedDotDash.hs", sharedPrologue ++ "module A where\nimport B.--x\n", "shared line comments require a space after --")
+        , ("EmbedDashQuote.hs", sharedPrologue ++ "module A where\nimport B (+-- \"\n  )\n", "unescaped non-printable character in source string")
+        -- v5 fallback-to-full: embedded '--' followed by late marker or unparenthesized bad string matches full scanner.
+        , ("EmbedDashLateMarker.hs", sharedPrologue ++ "module A where\nimport B (+-- -- mlf:syntax x\n  )\n", "source syntax marker must occur in the prologue")
+        , ("EmbedDashUnparenQuote.hs", sharedPrologue ++ "module A where\nimport B +-- \"\n", "unescaped non-printable character in source string")
+        , ("MlfUnterminatedQuote.emlf", "module A where { import \"", "unterminated string")
+        ]
+  forM_ mustFail $ \(file, src, needle) -> do
+    let actual = headerSummary file src
+        expected = fullSummary file src
+    case actual of
+      Left err -> do
+        check ("header error on " ++ file ++ " missing " ++ show needle ++ ", got: " ++ err)
+          (needle `isInfixOfStr` err)
+        check ("header error parity with full parser on " ++ file ++ ": actual=" ++ show actual ++ " expected=" ++ show expected)
+          (actual == expected)
+        forM_ [1, 7, 64, 4096] $ \chunk ->
+          check ("partial header error parity (chunk=" ++ show chunk ++ ") on " ++ file)
+            (partialSummary chunk file src == expected)
+      Right ok -> fail ("header parser unexpectedly accepted " ++ file ++ ": " ++ show ok)
+  -- Explicit '}' after implicit where with trailing newline/body must still fail in both full and header parsers.
+  forM_
+    [ ("BraceAfterWhereNl.hs", sharedPrologue ++ "module A where }\n")
+    , ("BraceAfterWhereBody.hs", sharedPrologue ++ "module A where }\nx = 1\n")
+    , ("MlfBraceAfterWhereNl.emlf", "module A where }\n")
+    ]
+    $ \(file, src) -> do
+      case (fullSummary file src, headerSummary file src) of
+        (Left ef, Left eh) -> do
+          check ("full error on " ++ file) ("unexpected }" `isInfixOfStr` ef)
+          check ("header error on " ++ file) ("unexpected }" `isInfixOfStr` eh)
+          forM_ [1, 7, 64, 4096] $ \chunk ->
+            check ("partial header error (chunk=" ++ show chunk ++ ") on " ++ file)
+              (partialSummary chunk file src == Left eh)
+        other -> fail ("expected both full and header rejection on " ++ file ++ ", got: " ++ show other)
+  -- Profile -> expectation -> token/layout/parser error ordering under source-syntax mismatch.
+  let mismatchCheck file syntax _ =
+        if H.unpack (Lexer.sourceSyntaxName syntax) == "mlf-haskell-v1"
+          then T.Right ()
+          else T.Left (H.literal (file ++ ": source-syntax does not match source marker"))
+      fullChecked file src =
+        case Parser.parseModuleChecking "main" (mismatchCheck file) (H.literal file) (H.literal src) of
+          T.Left err -> Left (H.unpack err)
+          T.Right _ -> Right ()
+      headerChecked file src =
+        case Parser.parseModuleHeaderChecking (mismatchCheck file) (H.literal file) (H.literal src) of
+          T.Left err -> Left (H.unpack err)
+          T.Right _ -> Right ()
+      partialChecked step file src =
+        let total = length src
+            go n =
+              let taken = min total n
+                  isPartial = taken < total
+                  prefix = take taken src
+               in case Parser.parseModuleHeaderPartialChecking isPartial (mismatchCheck file) (H.literal file) (H.literal prefix) of
+                    T.Left err -> Left (H.unpack err)
+                    T.Right Parser.ModuleHeaderNeedMore ->
+                      if not isPartial
+                        then Left "unexpected ModuleHeaderNeedMore"
+                        else go (min total (max (taken + step) (taken * 2)))
+                    T.Right (Parser.ModuleHeaderReady _) -> Right ()
+         in go (min total step)
+      orderingCases =
+        [ ("OrderBadCommentVsMismatch.hs", sharedPrologue ++ "module A where\n--mlf:syntax x\nimport B\n", "shared line comments require a space after --")
+        , ("OrderTabVsMismatch.hs", sharedPrologue ++ "module A where\n\timport B\n", "spaces-only whitespace")
+        , ("OrderLateMarkerVsMismatch.hs", sharedPrologue ++ "module A where\n-- mlf:syntax shared-haskell-v1\nimport B\n", "must occur in the prologue")
+        , ("OrderMismatchVsSyntaxErr.hs", sharedPrologue ++ "module A where { import ; }\n", "source-syntax does not match source marker")
+        , ("OrderEmbedDashTabVsMismatch.hs", sharedPrologue ++ "module A where\nimport B (+-- \tx\n  )\n", "source-syntax does not match source marker")
+        , ("OrderEmbedDashAsciiVsMismatch.hs", sharedPrologue ++ "module A where\nimport B (+-- --x\n  )\n", "source-syntax does not match source marker")
+        , ("OrderEmbedDotDashVsMismatch.hs", sharedPrologue ++ "module A where\nimport B.--x\n", "shared line comments require a space after --")
+        , ("OrderEmbedDashQuoteVsMismatch.hs", sharedPrologue ++ "module A where\nimport B (+-- \"\n  )\n", "source-syntax does not match source marker")
+        , ("OrderEmbedDashLateMarkerVsMismatch.hs", sharedPrologue ++ "module A where\nimport B (+-- -- mlf:syntax x\n  )\n", "source-syntax does not match source marker")
+        , ("OrderEmbedDashUnparenQuoteVsMismatch.hs", sharedPrologue ++ "module A where\nimport B +-- \"\n", "source-syntax does not match source marker")
+        ]
+  forM_ orderingCases $ \(file, src, needle) -> do
+    let expected = fullChecked file src
+        actual = headerChecked file src
+    case actual of
+      Left err -> do
+        check ("ordering check on " ++ file ++ " missing " ++ show needle ++ ", got: " ++ err)
+          (needle `isInfixOfStr` err)
+        check ("ordering parity on " ++ file ++ ": actual=" ++ show actual ++ " expected=" ++ show expected)
+          (actual == expected)
+        forM_ [1, 7, 64, 4096] $ \chunk ->
+          check ("partial ordering parity (chunk=" ++ show chunk ++ ") on " ++ file)
+            (partialChecked chunk file src == expected)
+      Right () -> fail ("ordering case unexpectedly succeeded on " ++ file)
+  -- Non-shared P2: callback runs before token scanning, matching parseModuleChecking.
+  let sentinelCheck _ _ = T.Left "sentinel"
+      nonSharedFile = "A.emlf"
+      nonSharedSrc = "module A where { import \""
+      fullNonShared =
+        case Parser.parseModuleChecking "main" sentinelCheck (H.literal nonSharedFile) (H.literal nonSharedSrc) of
+          T.Left err -> Left (H.unpack err)
+          T.Right _ -> Right ()
+      headerNonShared =
+        case Parser.parseModuleHeaderChecking sentinelCheck (H.literal nonSharedFile) (H.literal nonSharedSrc) of
+          T.Left err -> Left (H.unpack err)
+          T.Right _ -> Right ()
+      partialNonShared step =
+        let total = length nonSharedSrc
+            go n =
+              let taken = min total n
+                  isPartial = taken < total
+                  prefix = take taken nonSharedSrc
+               in case Parser.parseModuleHeaderPartialChecking isPartial sentinelCheck (H.literal nonSharedFile) (H.literal prefix) of
+                    T.Left err -> Left (H.unpack err)
+                    T.Right Parser.ModuleHeaderNeedMore ->
+                      if not isPartial
+                        then Left "unexpected ModuleHeaderNeedMore"
+                        else go (min total (max (taken + step) (taken * 2)))
+                    T.Right (Parser.ModuleHeaderReady _) -> Right ()
+         in go (min total step)
+  check ("non-shared P2 full sentinel check: " ++ show fullNonShared) (fullNonShared == Left "sentinel")
+  check ("non-shared P2 header sentinel parity: " ++ show headerNonShared) (headerNonShared == fullNonShared)
+  forM_ [1, 7, 64, 4096] $ \chunk ->
+    check ("non-shared P2 partial sentinel parity (chunk=" ++ show chunk ++ ")")
+      (partialNonShared chunk == fullNonShared)
+  -- Closure #2: Lexer.prologueAt public compatibility wrapper still works.
+  let compatText = H.literal (sharedPrologue ++ "module Compat where\n")
+  case Lexer.prologueAt "Compat.hs" compatText (Prim.stringLength compatText) (Lexer.Cursor 0 1 1) T.Nothing [] of
+    T.Right (Lexer.SourcePrologue (T.Just T.SharedHaskellV1) exts endCur) ->
+      check "Lexer.prologueAt compatibility wrapper" (length exts == 8 && Lexer.cursorIndex endCur == fromIntegral (length sharedPrologue))
+    other -> fail ("Lexer.prologueAt failed: " ++ show (case other of { T.Left e -> H.unpack e; _ -> "unexpected" }))
+  -- 2 MiB stack stress: 500-level nested block comment + 200 KiB comment prologue
+  -- + 2500 imports + 500 KiB body (body must never be scanned; O(1) stack on imports).
+  let nestedOpen = concat (replicate 500 "{- ")
+      nestedClose = concat (replicate 500 " -}")
+      bigPrologue = sharedPrologue ++ nestedOpen ++ "ok" ++ nestedClose ++ "\n" ++ concat (replicate 2500 ("-- " ++ replicate 76 'p' ++ "\n"))
+      manyImports = concat ["import M" ++ show i ++ "\n" | i <- [1 :: Int .. 2500]]
+      hugeBody = concat (replicate 8000 ("bodyLine = " ++ replicate 50 '9' ++ "\n"))
+      stressSrc = bigPrologue ++ "module StressHeader where\n" ++ manyImports ++ hugeBody
+  case partialSummary 4096 "StressHeader.hs" stressSrc of
+    Right ("shared-haskell-v1", "StressHeader", imps) ->
+      check "stress header import count" (length imps == 2500)
+    other -> fail ("stress header failed: " ++ show other)
+  where
+    isInfixOfStr needle haystack = any (startsWith needle) (tailsStr haystack)
+    startsWith [] _ = True
+    startsWith _ [] = False
+    startsWith (a:as) (b:bs) = a == b && startsWith as bs
+    tailsStr [] = [[]]
+    tailsStr xs@(_:ys) = xs : tailsStr ys
+
 run :: IO ()
-run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks
+run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks >> moduleHeaderChecks

@@ -13,6 +13,7 @@ module Bootstrap.Layout where
 import Bootstrap.Lexer
 import Bootstrap.Std
 import Bootstrap.Types
+import qualified Bootstrap.Unicode as U
 import MLF.Primitive
 
 data LayoutKind = LayoutTop | LayoutBlock | LayoutBindings | LayoutGuards | LayoutExpression | LayoutDo
@@ -642,3 +643,338 @@ closedByExplicitBrace closing tokens =
             then closedByExplicitBrace closing rest
             else eqString (tokenText next) "}"
     [] -> False
+
+data HeaderScanResult
+  = HeaderScanNeedMore
+  | HeaderScanReady [Token] Token Int
+  | HeaderScanFallbackFull (Maybe ([Token], Token))
+
+data HeaderLayoutResult
+  = HeaderLayoutNeedMore
+  | HeaderLayoutReady Scanned Int
+
+data HeaderScanState
+  = HdrStart
+  | HdrModuleHeader Int
+  | HdrAfterWhere
+  | HdrExplicitBodyStart
+  | HdrExplicitImport Int
+  | HdrAfterExplicitClose
+  | HdrImplicitImport Int Int Int
+  | HdrImplicitAfterSemi Int Int
+
+eofTokenAt :: Cursor -> Token
+eofTokenAt (Cursor _ line col) = Token "" line col line col
+
+tokenHasDoubleDash :: Token -> Bool
+tokenHasDoubleDash tok =
+  let text = tokenText tok
+      size = stringLength text
+   in size >= 2 && isOperator (stringCodeAt text 0) && hasDoubleDashAt text 0 size
+
+hasDoubleDashAt :: String -> Int -> Int -> Bool
+hasDoubleDashAt text i size =
+  if i + 1 >= size
+    then False
+    else
+      if stringCodeAt text i == 45 && stringCodeAt text (i + 1) == 45
+        then True
+        else hasDoubleDashAt text (i + 1) size
+
+isHeaderUpperToken :: String -> Bool
+isHeaderUpperToken text = stringLength text > 0 && U.isUpper (stringCodeAt text 0)
+
+isHeaderImportHeadToken :: String -> Bool
+isHeaderImportHeadToken text =
+  isHeaderUpperToken text
+    || eqString text "."
+    || eqString text "qualified"
+    || eqString text "as"
+    || eqString text "hiding"
+
+isHeaderSharedBodyKeyword :: String -> Bool
+isHeaderSharedBodyKeyword text =
+  elem eqString text ["data", "newtype", "type", "class", "instance", "infix", "infixl", "infixr"]
+
+isHeaderForbiddenBodyStart :: String -> Bool
+isHeaderForbiddenBodyStart text =
+  elem eqString text ["where", "of", "in", "then", "else", "deriving", "module", "import"]
+
+canStartModuleBody :: SourceSyntax -> Token -> Bool
+canStartModuleBody syntax tok =
+  let text = tokenText tok
+      size = stringLength text
+      first = if size > 0 then stringCodeAt text 0 else 0 - 1
+      mlf = isMlfHaskellSyntax syntax
+   in if not (sharedTokenAllowed text size first || (mlf && mlfValueOperator text))
+        then False
+        else
+          if isSharedSyntax syntax
+            then
+              isHeaderSharedBodyKeyword text
+                || eqString text "("
+                || (first >= 97 && first <= 122 && not (elem eqString text ["where", "case", "of", "do", "let", "in", "if", "then", "else", "forall", "module", "import", "deriving"]))
+            else
+              isHeaderSharedBodyKeyword text
+                || elem eqString text ["(", "[", "\\", "-", "_", "~"]
+                || first
+                == 34
+                || isDigit first
+                || (first >= 97 && first <= 122 && not (isHeaderForbiddenBodyStart text))
+                || (first >= 65 && first <= 90)
+
+prevTokenNeedsLookahead :: SourceSyntax -> [Token] -> Token -> Bool
+prevTokenNeedsLookahead syntax revTokens tok =
+  case revTokens of
+    [] -> False
+    prev : _ ->
+      let ptext = tokenText prev
+          psize = stringLength ptext
+          pfirst = if psize > 0 then stringCodeAt ptext 0 else 0 - 1
+          ntext = tokenText tok
+          mlf = isMlfHaskellSyntax syntax
+       in (not mlf && pfirst >= 65 && pfirst <= 90 && (eqString ntext "." || sharedQualifiedOperator ntext))
+            || (not mlf && eqString ptext ".")
+            || (isDigit pfirst && adjacentTokens prev tok && (sharedIdentifier ntext || (not mlf && eqString ntext ".")))
+
+scanFullProfileTokens :: SourceSyntax -> String -> String -> Either String Scanned
+scanFullProfileTokens syntax file source =
+  if isSharedSyntax syntax
+    then scanValidatedSharedTokens file source
+    else
+      if isMlfHaskellSyntax syntax
+        then scanMlfTokens file source
+        else scanTokens file source
+
+-- Stream only the module header and leading import declarations, stopping
+-- immediately before the first non-import top-level declaration. Under
+-- shared-haskell-v1, validateSharedSource is the single source of truth for
+-- lexical profile checks. On any token error, embedded "--" operator, or
+-- unexpected header token, fall back to full-file profile validation and let
+-- callers run the original full scanner after expectation checks pass.
+scanModuleHeaderTokens ::
+  Bool ->
+  SourceSyntax ->
+  String ->
+  String ->
+  Cursor ->
+  Either String HeaderScanResult
+scanModuleHeaderTokens isPartial syntax file source prologueEnd =
+  let size = stringLength source
+      prologueEndIndex = cursorIndex prologueEnd
+      shared = isSharedSyntax syntax
+      fallbackFull mbHeader =
+        if isPartial
+          then Right HeaderScanNeedMore
+          else do
+            when
+              shared
+              (validateSharedSource file source size (Cursor 0 1 1) prologueEndIndex)
+            Right (HeaderScanFallbackFull mbHeader)
+      finalizePrefix revTokens finish stopIndex =
+        do
+          when
+            shared
+            (validateSharedSource file source stopIndex (Cursor 0 1 1) prologueEndIndex)
+          Right (HeaderScanReady (reverse revTokens) finish stopIndex)
+      finalizeError revTokens finish =
+        fallbackFull (Just (reverse revTokens, finish))
+      stopOrPush revTokens begin tok nextCur push =
+        if prevTokenNeedsLookahead syntax revTokens tok || not (canStartModuleBody syntax tok)
+          then finalizeError push (eofTokenAt nextCur)
+          else finalizePrefix revTokens (eofTokenAt begin) (cursorIndex begin)
+      drive state revTokens cur =
+        case scanOneHeaderToken isPartial syntax prologueEndIndex file source size cur of
+          Left _ -> fallbackFull Nothing
+          Right HeaderTokNeedMore -> Right HeaderScanNeedMore
+          Right (HeaderTokEof endCur) ->
+            finalizePrefix revTokens (eofTokenAt endCur) (cursorIndex endCur)
+          Right (HeaderTokFound begin tok nextCur) ->
+            if shared && tokenHasDoubleDash tok
+              then fallbackFull Nothing
+              else
+                let t = tokenText tok
+                    push = tok : revTokens
+                 in case state of
+                      HdrStart ->
+                        if eqString t "module"
+                          then seq push (drive (HdrModuleHeader 0) push nextCur)
+                          else
+                            if eqString t "{"
+                              then seq push (drive HdrExplicitBodyStart push nextCur)
+                              else
+                                if eqString t "import"
+                                  then
+                                    let indent = lineIndent source (tokenLine tok)
+                                     in seq indent (seq push (drive (HdrImplicitImport indent (tokenEndLine tok) 0) push nextCur))
+                                  else stopOrPush revTokens begin tok nextCur push
+                      HdrModuleHeader depth ->
+                        if eqString t "("
+                          then
+                            let nextDepth = depth + 1
+                             in seq nextDepth (seq push (drive (HdrModuleHeader nextDepth) push nextCur))
+                          else
+                            if eqString t ")"
+                              then
+                                if depth > 0
+                                  then
+                                    let nextDepth = depth - 1
+                                     in seq nextDepth (seq push (drive (HdrModuleHeader nextDepth) push nextCur))
+                                  else finalizeError push (eofTokenAt nextCur)
+                              else
+                                if depth == 0
+                                  then
+                                    if eqString t "where"
+                                      then seq push (drive HdrAfterWhere push nextCur)
+                                      else
+                                        if isHeaderUpperToken t || eqString t "."
+                                          then seq push (drive (HdrModuleHeader 0) push nextCur)
+                                          else finalizeError push (eofTokenAt nextCur)
+                                  else
+                                    if elem eqString t [";", "{", "}", "="]
+                                      then finalizeError push (eofTokenAt nextCur)
+                                      else seq push (drive (HdrModuleHeader depth) push nextCur)
+                      HdrAfterWhere ->
+                        if eqString t "{"
+                          then seq push (drive HdrExplicitBodyStart push nextCur)
+                          else
+                            if eqString t "import"
+                              then seq push (drive (HdrImplicitImport (tokenColumn tok) (tokenEndLine tok) 0) push nextCur)
+                              else stopOrPush revTokens begin tok nextCur push
+                      HdrExplicitBodyStart ->
+                        if eqString t "import"
+                          then seq push (drive (HdrExplicitImport 0) push nextCur)
+                          else
+                            if eqString t "}"
+                              then seq push (drive HdrAfterExplicitClose push nextCur)
+                              else
+                                if prevTokenNeedsLookahead syntax revTokens tok || not (canStartModuleBody syntax tok)
+                                  then finalizeError push (eofTokenAt nextCur)
+                                  else
+                                    let stopTok = eofTokenAt begin
+                                     in finalizePrefix (virtual "}" stopTok : revTokens) stopTok (cursorIndex begin)
+                      HdrExplicitImport depth ->
+                        if eqString t "("
+                          then
+                            let nextDepth = depth + 1
+                             in seq nextDepth (seq push (drive (HdrExplicitImport nextDepth) push nextCur))
+                          else
+                            if eqString t ")"
+                              then
+                                if depth > 0
+                                  then
+                                    let nextDepth = depth - 1
+                                     in seq nextDepth (seq push (drive (HdrExplicitImport nextDepth) push nextCur))
+                                  else finalizeError push (eofTokenAt nextCur)
+                              else
+                                if depth == 0
+                                  then
+                                    if eqString t ";"
+                                      then seq push (drive HdrExplicitBodyStart push nextCur)
+                                      else
+                                        if eqString t "}"
+                                          then seq push (drive HdrAfterExplicitClose push nextCur)
+                                          else
+                                            if isHeaderImportHeadToken t
+                                              then seq push (drive (HdrExplicitImport 0) push nextCur)
+                                              else finalizeError push (eofTokenAt nextCur)
+                                  else
+                                    if elem eqString t [";", "{", "}", "="]
+                                      then finalizeError push (eofTokenAt nextCur)
+                                      else seq push (drive (HdrExplicitImport depth) push nextCur)
+                      HdrAfterExplicitClose ->
+                        finalizeError push (eofTokenAt nextCur)
+                      HdrImplicitImport indent prevEndLine depth ->
+                        let newLine = tokenLine tok > prevEndLine
+                            col = tokenColumn tok
+                         in if depth == 0 && newLine && col <= indent
+                              then
+                                if col < indent
+                                  then finalizeError push (eofTokenAt nextCur)
+                                  else
+                                    if eqString t "import"
+                                      then seq push (drive (HdrImplicitImport indent (tokenEndLine tok) 0) push nextCur)
+                                      else
+                                        if eqString t ";"
+                                          then seq push (drive (HdrImplicitAfterSemi indent (tokenEndLine tok)) push nextCur)
+                                          else stopOrPush revTokens begin tok nextCur push
+                              else
+                                if eqString t "("
+                                  then
+                                    let nextDepth = depth + 1
+                                     in seq nextDepth (seq push (drive (HdrImplicitImport indent (tokenEndLine tok) nextDepth) push nextCur))
+                                  else
+                                    if eqString t ")"
+                                      then
+                                        if depth > 0
+                                          then
+                                            let nextDepth = depth - 1
+                                             in seq nextDepth (seq push (drive (HdrImplicitImport indent (tokenEndLine tok) nextDepth) push nextCur))
+                                          else finalizeError push (eofTokenAt nextCur)
+                                      else
+                                        if depth == 0
+                                          then
+                                            if eqString t ";"
+                                              then seq push (drive (HdrImplicitAfterSemi indent (tokenEndLine tok)) push nextCur)
+                                              else
+                                                if eqString t "}"
+                                                  then finalizeError push (eofTokenAt nextCur)
+                                                  else
+                                                    if isHeaderImportHeadToken t
+                                                      then seq push (drive (HdrImplicitImport indent (tokenEndLine tok) 0) push nextCur)
+                                                      else finalizeError push (eofTokenAt nextCur)
+                                          else
+                                            if elem eqString t [";", "{", "}", "="]
+                                              then finalizeError push (eofTokenAt nextCur)
+                                              else seq push (drive (HdrImplicitImport indent (tokenEndLine tok) depth) push nextCur)
+                      HdrImplicitAfterSemi indent prevEndLine ->
+                        let newLine = tokenLine tok > prevEndLine
+                         in if newLine && tokenColumn tok < indent
+                              then finalizeError push (eofTokenAt nextCur)
+                              else
+                                if eqString t "import"
+                                  then seq push (drive (HdrImplicitImport indent (tokenEndLine tok) 0) push nextCur)
+                                  else stopOrPush revTokens begin tok nextCur push
+   in drive HdrStart [] prologueEnd
+
+layoutModuleHeaderScanned ::
+  SourceSyntax ->
+  String ->
+  String ->
+  [Token] ->
+  Token ->
+  Either String Scanned
+layoutModuleHeaderScanned syntax file source ordered finish =
+  let scanned = Scanned ordered finish
+   in do
+        when
+          (isHaskellSurfaceSyntax syntax)
+          (validateSurfaceTokens (isMlfHaskellSyntax syntax) file ordered)
+        arranged <- layoutTokensUsing syntax (\_ _ -> Right scanned) True file source
+        when
+          (isHaskellSurfaceSyntax syntax)
+          (case arranged of Scanned layoutOrdered _ -> validateArranged (isMlfHaskellSyntax syntax) file [] Nothing layoutOrdered)
+        Right arranged
+
+layoutModuleHeaderTokens ::
+  Bool ->
+  SourceSyntax ->
+  String ->
+  String ->
+  Cursor ->
+  Either String HeaderLayoutResult
+layoutModuleHeaderTokens isPartial syntax file source prologueEnd =
+  case scanModuleHeaderTokens isPartial syntax file source prologueEnd of
+    Left err -> Left err
+    Right HeaderScanNeedMore -> Right HeaderLayoutNeedMore
+    Right (HeaderScanFallbackFull mbHeader) ->
+      do
+        _ <- scanFullProfileTokens syntax file source
+        arranged <- case mbHeader of
+          Just (ordered, finish) -> layoutModuleHeaderScanned syntax file source ordered finish
+          Nothing -> layoutTokensWithProfile syntax True file source
+        Right (HeaderLayoutReady arranged (stringLength source))
+    Right (HeaderScanReady ordered finish stopIndex) ->
+      case layoutModuleHeaderScanned syntax file source ordered finish of
+        Left err -> Left err
+        Right arranged -> Right (HeaderLayoutReady arranged stopIndex)
