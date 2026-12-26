@@ -43,10 +43,11 @@ data ScheduleCache
       (Map String Bool)
       (Map String (String, String))
       (Map String CachedNative)
+      (Map String (String, String))
 
 emptyScheduleCache :: ScheduleCache
 emptyScheduleCache =
-  ScheduleCache Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
+  ScheduleCache Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
 
 -- Optional in-process retained-session compiler hook used by unified-DAG
 -- --schedule fused execution inside emlf. Every build still computes
@@ -109,24 +110,25 @@ data Builder
       (Maybe CompilerHook)
       (STArray IOWorld SessionAnchors)
       Bool
+      Artifact.PlanPrelude
 
 config :: Builder -> J.Json
 config b =
   case b of
     Builder _ c _ _ _ -> c
-    ActiveBuilder _ c _ _ _ _ _ _ _ _ -> c
+    ActiveBuilder _ c _ _ _ _ _ _ _ _ _ -> c
 
 graph :: Builder -> M.PackageGraph
 graph b =
   case b of
     Builder g _ _ _ _ -> g
-    ActiveBuilder g _ _ _ _ _ _ _ _ _ -> g
+    ActiveBuilder g _ _ _ _ _ _ _ _ _ _ -> g
 
 directory :: Builder -> String
 directory b =
   case b of
     Builder _ _ d _ _ -> d
-    ActiveBuilder _ _ d _ _ _ _ _ _ _ -> d
+    ActiveBuilder _ _ d _ _ _ _ _ _ _ _ -> d
 
 cacheDirectory :: Builder -> String
 cacheDirectory b = J.getText "cache-dir" (directory b ++ "/cache") (config b)
@@ -135,43 +137,55 @@ tools :: Builder -> J.Json
 tools b =
   case b of
     Builder _ _ _ t _ -> t
-    ActiveBuilder _ _ _ t _ _ _ _ _ _ -> t
+    ActiveBuilder _ _ _ t _ _ _ _ _ _ _ -> t
 
 initial :: Builder -> J.Json
 initial b =
   case b of
     Builder _ _ _ _ s -> s
-    ActiveBuilder _ _ _ _ s _ _ _ _ _ -> s
+    ActiveBuilder _ _ _ _ s _ _ _ _ _ _ -> s
 
 reportSlot :: Builder -> Maybe (STArray IOWorld ReportBuffer)
 reportSlot b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ slot _ _ _ _ -> Just slot
+    ActiveBuilder _ _ _ _ _ slot _ _ _ _ _ -> Just slot
 
 cacheSlot :: Builder -> Maybe (STArray IOWorld (Maybe ScheduleCache))
 cacheSlot b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ slot _ _ _ -> Just slot
+    ActiveBuilder _ _ _ _ _ _ slot _ _ _ _ -> Just slot
 
 compilerHook :: Builder -> Maybe CompilerHook
 compilerHook b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ hook _ _ -> hook
+    ActiveBuilder _ _ _ _ _ _ _ hook _ _ _ -> hook
 
 anchorSlot :: Builder -> Maybe (STArray IOWorld SessionAnchors)
 anchorSlot b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ _ slot _ -> Just slot
+    ActiveBuilder _ _ _ _ _ _ _ _ slot _ _ -> Just slot
 
 pinnedSiblingRuntimeLibs :: Builder -> Maybe Bool
 pinnedSiblingRuntimeLibs b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ _ _ pinned -> Just pinned
+    ActiveBuilder _ _ _ _ _ _ _ _ _ pinned _ -> Just pinned
+
+interfacePrelude :: Builder -> Maybe Artifact.PlanPrelude
+interfacePrelude b =
+  case b of
+    Builder _ _ _ _ _ -> Nothing
+    ActiveBuilder _ _ _ _ _ _ _ _ _ _ prelude -> Just prelude
+
+ensureInterfacePrelude :: Builder -> IO Artifact.PlanPrelude
+ensureInterfacePrelude b =
+  case interfacePrelude b of
+    Just prelude -> ioReturn prelude
+    Nothing -> Artifact.newPlanPrelude
 
 recordSchedulerAnchor :: Builder -> SchedulerAnchor -> IO ()
 recordSchedulerAnchor b anchor =
@@ -194,12 +208,13 @@ recordPublicationAnchor b pub =
 withCompilerHook :: Builder -> CompilerHook -> IO Builder
 withCompilerHook b hook =
   case b of
-    ActiveBuilder g c d t s rSlot cSlot _ aSlot pinned ->
-      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned)
+    ActiveBuilder g c d t s rSlot cSlot _ aSlot pinned prelude ->
+      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned prelude)
     Builder g c d t s -> do
       rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
       cSlot <- stToIO (newSTArray 1 Nothing)
       aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+      prelude <- Artifact.newPlanPrelude
       let compPath =
             if J.has "compiler" t
               then J.getText "path" "" (J.get "compiler" t)
@@ -208,7 +223,7 @@ withCompilerHook b hook =
         if eqString compPath ""
           then ioReturn False
           else fileExists (O.join (O.join (O.parent (O.parent compPath)) "lib/mlf-runtime") RuntimeLibs.manifestName)
-      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned)
+      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned prelude)
 
 supportsUnifiedDagSession :: Builder -> Bool
 supportsUnifiedDagSession b = J.getBool "compiler-unified-dag-session" False (tools b)
@@ -362,6 +377,20 @@ keepNotPrefix prefix table =
             (Map.toList table)
         )
 
+keepNotPrefixNatives :: String -> Map String CachedNative -> Map String CachedNative
+keepNotPrefixNatives prefix table =
+  let slash = (prefix ++ "/")
+      affected path = eqString path prefix || O.starts slash path
+      closureAffected inputs =
+        case J.get "checked_closure" inputs of
+          J.Object entries -> S.any (\(path, _) -> affected path) entries
+          _ -> False
+      keepEntry entry =
+        case entry of
+          (dir, CachedNative _ inputs _) ->
+            S.not (affected dir || closureAffected inputs)
+   in Map.fromList compareString (S.filter keepEntry (Map.toList table))
+
 evictCachePrefix :: Builder -> String -> IO ()
 evictCachePrefix b prefix =
   case cacheSlot b of
@@ -371,7 +400,7 @@ evictCachePrefix b prefix =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> ioReturn ()
-          Just (ScheduleCache digests jsons ifaces _ sources _) ->
+          Just (ScheduleCache digests jsons ifaces _ sources natives validObjs) ->
             stToIO
               ( writeSTArray
                   slot
@@ -383,7 +412,8 @@ evictCachePrefix b prefix =
                           (keepNotPrefix prefix ifaces)
                           Map.empty
                           (keepNotPrefix prefix sources)
-                          Map.empty
+                          (keepNotPrefixNatives prefix natives)
+                          (keepNotPrefix prefix validObjs)
                       )
                   )
               )
@@ -397,7 +427,7 @@ seedArtifactCache b destination stamp =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> ioReturn ()
-          Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+          Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
             do
               let nextDigests =
                     case J.get "files" stamp of
@@ -419,7 +449,7 @@ seedArtifactCache b destination stamp =
                 ( writeSTArray
                     slot
                     0
-                    (Just (ScheduleCache nextDigests nextJsons ifaces closures sources natives))
+                    (Just (ScheduleCache nextDigests nextJsons ifaces closures sources natives validObjs))
                 )
 
 cachedFileDigestMaybe :: Builder -> String -> IO (Maybe String)
@@ -439,7 +469,7 @@ cachedFileDigestMaybe b path =
             active <- stToIO (readSTArray slot 0)
             case active of
               Nothing -> direct
-              Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+              Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
                 case Map.lookup compareString path digests of
                   Just digest -> ioReturn (Just digest)
                   Nothing ->
@@ -463,6 +493,7 @@ cachedFileDigestMaybe b path =
                                             closures
                                             sources
                                             natives
+                                            validObjs
                                         )
                                     )
                                 )
@@ -478,7 +509,7 @@ cachedFileDigest b path =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> fileDigest path
-          Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+          Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
             case Map.lookup compareString path digests of
               Just digest -> ioReturn digest
               Nothing ->
@@ -498,6 +529,7 @@ cachedFileDigest b path =
                                     closures
                                     sources
                                     natives
+                                    validObjs
                                 )
                             )
                         )
@@ -530,7 +562,7 @@ cachedReadJsonMaybe b path =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> readProofJson path
-          Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+          Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
             case Map.lookup compareString path jsons of
               Just value -> ioReturn (Just value)
               Nothing ->
@@ -552,6 +584,7 @@ cachedReadJsonMaybe b path =
                                       closures
                                       sources
                                       natives
+                                      validObjs
                                   )
                               )
                           )
@@ -566,7 +599,7 @@ cachedReadJsonEither b path =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> Native.readJson path
-          Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+          Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
             case Map.lookup compareString path jsons of
               Just value -> ioReturn (Right value)
               Nothing ->
@@ -588,6 +621,7 @@ cachedReadJsonEither b path =
                                       closures
                                       sources
                                       natives
+                                      validObjs
                                   )
                               )
                           )
@@ -602,7 +636,7 @@ cachedReadJson b path =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> J.read path
-          Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+          Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
             case Map.lookup compareString path jsons of
               Just value -> ioReturn value
               Nothing ->
@@ -620,6 +654,7 @@ cachedReadJson b path =
                                 closures
                                 sources
                                 natives
+                                validObjs
                             )
                         )
                     )
@@ -634,18 +669,18 @@ cachedReadInterface b path = do
 -- Prefix eviction and schedule boundaries therefore invalidate both together.
 cachedReadContract b path =
   case cacheSlot b of
-    Nothing -> readContract path
+    Nothing -> readContractWith b path
     Just slot ->
       do
         active <- stToIO (readSTArray slot 0)
         case active of
-          Nothing -> readContract path
-          Just (ScheduleCache digests jsons ifaces closures sources natives) ->
+          Nothing -> readContractWith b path
+          Just (ScheduleCache digests jsons ifaces closures sources natives validObjs) ->
             case Map.lookup compareString path ifaces of
               Just (contract, _) -> ioReturn (Right contract)
               Nothing ->
                 do
-                  decoded <- readContract path
+                  decoded <- readContractWith b path
                   case decoded of
                     Left message -> ioReturn (Left message)
                     Right contract ->
@@ -663,10 +698,15 @@ cachedReadContract b path =
                                       closures
                                       sources
                                       natives
+                                      validObjs
                                   )
                               )
                           )
                         ioReturn (Right contract)
+
+readContractWith b path = do
+  loaded <- Artifact.readInterfaceWithPrelude Nothing (interfacePrelude b) Map.empty path
+  ioReturn (S.mapEither Artifact.dependencyContract loaded)
 
 readContract path = do
   loaded <- Artifact.readInterface path
@@ -713,7 +753,7 @@ cachedSourceMeta b path =
             active <- stToIO (readSTArray slot 0)
             case active of
               Nothing -> compute
-              Just (ScheduleCache _ _ _ _ sources _) ->
+              Just (ScheduleCache _ _ _ _ sources _ _) ->
                 case Map.lookup compareString path sources of
                   Just pair -> ioReturn pair
                   Nothing ->
@@ -721,7 +761,7 @@ cachedSourceMeta b path =
                       pair@(hash, _) <- compute
                       after <- stToIO (readSTArray slot 0)
                       case after of
-                        Just (ScheduleCache d2 j2 i2 c2 s2 n2) ->
+                        Just (ScheduleCache d2 j2 i2 c2 s2 n2 v2) ->
                           let d3 =
                                 if validDigest (J.str hash)
                                   then Map.insert compareString path hash d2
@@ -738,6 +778,7 @@ cachedSourceMeta b path =
                                             c2
                                             (Map.insert compareString path pair s2)
                                             n2
+                                            v2
                                         )
                                     )
                                 )
@@ -1222,9 +1263,10 @@ create g options buildDirectory =
     rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
     cSlot <- stToIO (newSTArray 1 Nothing)
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+    prelude <- Artifact.newPlanPrelude
     let siblingLibs = O.join (O.parent (O.parent (J.getText "path" "" (J.get "compiler" toolchain)))) "lib/mlf-runtime"
     pinned <- fileExists (O.join siblingLibs RuntimeLibs.manifestName)
-    let b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot Nothing aSlot pinned
+    let b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot Nothing aSlot pinned prelude
     J.write
       (reportPath b)
       ( J.set
@@ -1262,7 +1304,8 @@ isolate b path =
     cSlot <- stToIO (newSTArray 1 Nothing)
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
     pinned <- hasSiblingRuntimeLibs b
-    let worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned
+    prelude <- ensureInterfacePrelude b
+    let worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude
     J.write (reportPath worker) initialWorkerReport
     ioReturn worker
 
@@ -1273,7 +1316,8 @@ isolateBuffered b path =
     cSlot <- stToIO (newSTArray 1 (Just emptyScheduleCache))
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
     pinned <- hasSiblingRuntimeLibs b
-    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned)
+    prelude <- ensureInterfacePrelude b
+    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude)
 
 isolateWithCache :: Builder -> String -> IO Builder
 isolateWithCache b path =
@@ -1285,7 +1329,8 @@ isolateWithCache b path =
         Nothing -> stToIO (newSTArray 1 (Just emptyScheduleCache))
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
     pinned <- hasSiblingRuntimeLibs b
-    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot (compilerHook b) aSlot pinned)
+    prelude <- ensureInterfacePrelude b
+    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot (compilerHook b) aSlot pinned prelude)
 
 reportKeys :: [String]
 reportKeys =
@@ -2045,7 +2090,7 @@ cachedValidCrateClosure b destination =
         active <- stToIO (readSTArray slot 0)
         case active of
           Nothing -> validCrateClosure destination
-          Just (ScheduleCache _ _ _ closures _ _) ->
+          Just (ScheduleCache _ _ _ closures _ _ _) ->
             case Map.lookup compareString destination closures of
               Just True -> ioReturn True
               _ ->
@@ -2060,7 +2105,7 @@ cachedValidCrateClosure b destination =
                           then do
                             after <- stToIO (readSTArray slot 0)
                             case after of
-                              Just (ScheduleCache d j i c s n) ->
+                              Just (ScheduleCache d j i c s n v) ->
                                 stToIO
                                   ( writeSTArray
                                       slot
@@ -2073,6 +2118,7 @@ cachedValidCrateClosure b destination =
                                               (Map.insert compareString destination True c)
                                               s
                                               n
+                                              v
                                           )
                                       )
                                   )
@@ -2338,7 +2384,7 @@ checkCrateObjectsWith b ownMetadata proof interfaces = do
     Just slot -> stToIO (readSTArray slot 0)
   let receipts = case active of
         Nothing -> Map.empty
-        Just (ScheduleCache _ _ ifaces _ _ _) ->
+        Just (ScheduleCache _ _ ifaces _ _ _ _) ->
           let select (path, iface) = case Map.lookup compareString path ifaces of
                 Nothing -> Nothing
                 Just (_, receipt) -> Just (Artifact.crateId iface, receipt)
@@ -2389,12 +2435,28 @@ saveCrateClosureUsing loadIfaces loadProofs checkObjects hashAll destination dir
                 J.write (destination ++ "/unit.validation.json") validation
 
 saveCrateClosureWith :: Builder -> String -> [String] -> IO ()
-saveCrateClosureWith b =
+saveCrateClosureWith b destination directArtifacts = do
+  let rawWorkMeta = destination ++ "/unit.mlfci"
+  present <- fileExists rawWorkMeta
+  workMeta <- if present then canonicalPath rawWorkMeta else ioReturn rawWorkMeta
+  let loadWorkIfaces paths =
+        Artifact.loadGraphReadingContracts
+          Nothing
+          ( \path ->
+              if eqString path workMeta
+                then readContract path
+                else cachedReadContract b path
+          )
+          []
+          []
+          paths
   saveCrateClosureUsing
-    (cachedLoadInterfaces b)
+    loadWorkIfaces
     (dependencyProofsWith b)
     (checkCrateObjectsWith b)
     (hashFilesWith b)
+    destination
+    directArtifacts
 
 saveCrateClosure :: String -> [String] -> IO ()
 saveCrateClosure =
@@ -2533,24 +2595,89 @@ directInputs inputs =
   hasDirectCodegen inputs
     && S.any (\target -> J.equal (J.get "codegen" inputs) (objectFormatFor target)) Target.supportedTargets
 
+recordValidDirectObject :: Builder -> String -> String -> String -> IO ()
+recordValidDirectObject b path targetKey actual =
+  case cacheSlot b of
+    Nothing -> ioReturn ()
+    Just slot -> do
+      after <- stToIO (readSTArray slot 0)
+      case after of
+        Just (ScheduleCache d2 j2 i2 c2 s2 n2 v2) ->
+          let d3 =
+                if validDigest (J.str actual)
+                  then Map.insert compareString path actual d2
+                  else d2
+           in stToIO
+                ( writeSTArray
+                    slot
+                    0
+                    ( Just
+                        ( ScheduleCache
+                            d3
+                            j2
+                            i2
+                            c2
+                            s2
+                            n2
+                            (Map.insert compareString path (targetKey, actual) v2)
+                        )
+                    )
+                )
+        Nothing -> ioReturn ()
+
+verifyDirectObjectBytes :: Builder -> Target.Target -> String -> J.Json -> IO Bool
+verifyDirectObjectBytes b target path expectedDigest = do
+  raw <- Storage.readRaw path
+  case raw of
+    Left _ -> ioReturn False
+    Right bytes -> do
+      actual <- byteArrayDigest bytes
+      if S.not (J.equal expectedDigest (J.str actual))
+        then ioReturn False
+        else do
+          checked <- Codegen.checkObjectFor target bytes
+          if S.isRight checked
+            then do
+              recordValidDirectObject b path (Target.targetName target) actual
+              ioReturn True
+            else ioReturn False
+
 -- The ordinary cache check authenticates every listed file. In addition,
 -- bind direct inputs to the scheduled producer and require the actual
 -- machine code digest recorded by the compiler. A missing output in an
 -- otherwise consistent stamp is a miss, including after interrupted writes.
+-- Always re-verify live file existence and digest on disk, reusing only the
+-- object-format check already certified for that exact (target, digest) pair.
 validDirectObjectFile :: Builder -> String -> J.Json -> IO Bool
 validDirectObjectFile b path expectedDigest = case builderTargetMaybe b of
   Nothing -> ioReturn False
   Just target -> do
-    raw <- Storage.readRaw path
-    case raw of
-      Left _ -> ioReturn False
-      Right bytes -> do
-        actual <- byteArrayDigest bytes
+    present <- fileExists path
+    if S.not present
+      then do
+        evictCachePrefix b path
+        ioReturn False
+      else do
+        actual <- fileDigest path
         if S.not (J.equal expectedDigest (J.str actual))
-          then ioReturn False
-          else do
-            checked <- Codegen.checkObjectFor target bytes
-            ioReturn (S.isRight checked)
+          then do
+            evictCachePrefix b path
+            ioReturn False
+          else
+            let targetKey = Target.targetName target
+             in case cacheSlot b of
+                  Nothing -> verifyDirectObjectBytes b target path expectedDigest
+                  Just slot -> do
+                    active <- stToIO (readSTArray slot 0)
+                    case active of
+                      Nothing -> verifyDirectObjectBytes b target path expectedDigest
+                      Just (ScheduleCache _ _ _ _ _ _ validObjs) ->
+                        case Map.lookup compareString path validObjs of
+                          Just (cachedTarget, cachedDigest) ->
+                            if eqString cachedTarget targetKey && eqString cachedDigest actual
+                              then ioReturn True
+                              else verifyDirectObjectBytes b target path expectedDigest
+                          Nothing -> verifyDirectObjectBytes b target path expectedDigest
 
 validDirectStamp b inputs dir = do
   stamp <- cachedReadJson b (dir ++ "/artifact.json")
@@ -2566,15 +2693,20 @@ validDirectStamp b inputs dir = do
     then ioReturn False
     else do
       validObj <- validDirectObjectFile b (dir ++ "/" ++ name) digest
-      if library || S.not validObj
-        then ioReturn validObj
-        else do
-          let report =
-                if J.has "emission" inputs
-                  then if J.has "native-plan" inputs then "retained-native-report.json" else "retained-codegen-query.json"
-                  else "codegen-query.json"
-          query <- cachedReadJsonMaybe b (dir ++ "/" ++ report)
-          ioReturn (J.has report files && S.maybe False (\value -> J.equal digest (J.get "object_sha256" value)) query)
+      if S.not validObj
+        then do
+          evictCachePrefix b dir
+          ioReturn False
+        else
+          if library
+            then ioReturn True
+            else do
+              let report =
+                    if J.has "emission" inputs
+                      then if J.has "native-plan" inputs then "retained-native-report.json" else "retained-codegen-query.json"
+                      else "codegen-query.json"
+              query <- cachedReadJsonMaybe b (dir ++ "/" ++ report)
+              ioReturn (J.has report files && S.maybe False (\value -> J.equal digest (J.get "object_sha256" value)) query)
 
 -- stdout is diagnostic-only for objects. Failure is fatal before the cache
 -- stamp, including a compiler which silently emitted text for an object job.
@@ -3753,6 +3885,15 @@ buildNativeLibraryUsing retained b metadata inputs = do
 uncachedBuilder :: Builder -> Builder
 uncachedBuilder b = Builder (graph b) (config b) (directory b) (tools b) (initial b)
 
+freshCheckBuilder :: Builder -> IO Builder
+freshCheckBuilder b = do
+  rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
+  cSlot <- stToIO (newSTArray 1 (Just emptyScheduleCache))
+  aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+  pinned <- hasSiblingRuntimeLibs b
+  prelude <- ensureInterfacePrelude b
+  ioReturn (ActiveBuilder (graph b) (config b) (directory b) (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude)
+
 deriveNativeLibraryInputs :: Builder -> String -> IO (J.Json, J.Json, J.Json, J.Json)
 deriveNativeLibraryInputs b metadata = do
   loadedIface <- cachedReadInterface b metadata
@@ -3769,7 +3910,7 @@ deriveNativeLibraryInputs b metadata = do
 
 verifyFreshNativeInputs :: Builder -> String -> J.Json -> IO ()
 verifyFreshNativeInputs b metadata expectedInputs = do
-  let freshBuilder = uncachedBuilder b
+  freshBuilder <- freshCheckBuilder b
   (freshInputs, _, _, _) <- deriveNativeLibraryInputs freshBuilder metadata
   O.require
     (J.equal freshInputs expectedInputs)
@@ -3828,15 +3969,7 @@ strictValidNativeArtifact b key inputs identity path = do
       if S.not directOk
         then ioReturn False
         else do
-          checked <-
-            cachedNativeObjectUsing
-              (cachedReadJsonEither b)
-              (cachedDigestFile b)
-              (cachedFileDigest b)
-              path
-              key
-              inputs
-              identity
+          checked <- cachedNativeRow b path key inputs identity
           case checked of
             Left _ -> ioReturn False
             Right _ -> ioReturn True
@@ -4149,7 +4282,7 @@ cachedNativeSelectionWith b dir key inputs symbol =
             active <- stToIO (readSTArray slot 0)
             case active of
               Nothing -> uncached
-              Just (ScheduleCache _ _ _ _ _ natives) ->
+              Just (ScheduleCache _ _ _ _ _ natives _) ->
                 case Map.lookup compareString dir natives of
                   Just (CachedNative cachedKey cachedInputs selection@(NativeSelection row _)) ->
                     if ( eqString cachedKey key
@@ -4167,7 +4300,7 @@ cachedNativeSelectionWith b dir key inputs symbol =
                           do
                             after <- stToIO (readSTArray slot 0)
                             case after of
-                              Just (ScheduleCache d j i c s n) ->
+                              Just (ScheduleCache d j i c s n v) ->
                                 stToIO
                                   ( writeSTArray
                                       slot
@@ -4185,12 +4318,27 @@ cachedNativeSelectionWith b dir key inputs symbol =
                                                   (CachedNative key inputs row)
                                                   n
                                               )
+                                              v
                                           )
                                       )
                                   )
                               Nothing -> ioReturn ()
                             ioReturn (Right row)
                         Left message -> ioReturn (Left message)
+
+cachedNativeRow :: Builder -> String -> String -> J.Json -> String -> IO (Either String J.Json)
+cachedNativeRow b dir key inputs symbol = do
+  checked <- cachedNativeSelectionWith b dir key inputs symbol
+  case checked of
+    Left message -> ioReturn (Left message)
+    Right selection -> do
+      let row = selectedNative selection
+      diskExact <- exactNativeDiskInventory dir (hasDirectCodegen inputs) (eligibleNative row)
+      if diskExact
+        then ioReturn (Right row)
+        else do
+          evictCachePrefix b dir
+          ioReturn (Left "native artifact directory inventory does not match expected files")
 
 cachedNativeObject :: String -> String -> J.Json -> String -> IO (Either String J.Json)
 cachedNativeObject = cachedNativeObjectUsing Native.readJson Native.digestFile fileDigest
@@ -5228,16 +5376,14 @@ verifyBoundNativeReceipt b lookupReceipt pkg expectedNoPrelude libRes maybeLibRe
     ("native library receipt status differs from contract: " ++ expectedCrate)
 
 validNativeActionResultUsing ::
-  (String -> IO (Either String J.Json)) ->
-  (String -> IO (Either String String)) ->
-  (String -> IO String) ->
+  (String -> String -> J.Json -> String -> IO (Either String J.Json)) ->
   (String -> String -> J.Json -> String -> String -> IO Bool) ->
   (J.Json -> String -> IO Bool) ->
   String ->
   String ->
   J.Json ->
   IO Bool
-validNativeActionResultUsing readJsonEither digestFileEither fileDigestFn checkIdentity checkDirect artifact key result =
+validNativeActionResultUsing checkNativeObject checkIdentity checkDirect artifact key result =
   let inputs = J.get "inputs" result
       owner = J.getText "crate_id" "" result
       symbol = J.getText "identity" "" result
@@ -5262,7 +5408,7 @@ validNativeActionResultUsing readJsonEither digestFileEither fileDigestFn checkI
                   if S.not directOk
                     then ioReturn False
                     else do
-                      checked <- cachedNativeObjectUsing readJsonEither digestFileEither fileDigestFn artifact key inputs symbol
+                      checked <- checkNativeObject artifact key inputs symbol
                       case checked of
                         Left _ -> ioReturn False
                         Right row ->
@@ -5323,9 +5469,7 @@ validActionResultWith checkCache readJsonFile checkClosure =
     readJsonFile
     checkClosure
     ( validNativeActionResultUsing
-        Native.readJson
-        Native.digestFile
-        fileDigest
+        cachedNativeObject
         (\_ _ _ _ symbol -> ioReturn (validDigest (J.str symbol)))
         (\inputs _ -> ioReturn (S.not (hasDirectCodegen inputs) || directInputs inputs))
     )
@@ -5340,9 +5484,7 @@ cachedValidActionResult b =
     (cachedReadJsonMaybe b)
     (cachedValidCrateClosure b)
     ( validNativeActionResultUsing
-        (cachedReadJsonEither b)
-        (cachedDigestFile b)
-        (cachedFileDigest b)
+        (cachedNativeRow b)
         ( \art k inputs owner sym -> do
             expectedKey <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs)
             expectedSym <- nativeSymbol b owner
