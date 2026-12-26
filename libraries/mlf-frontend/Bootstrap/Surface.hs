@@ -1637,13 +1637,6 @@ bindLazyBindings bindings body =
   let bind v = case v of Left n -> SLet n; Right binder -> SLocalLet binder
    in foldlStrict (\b (v, p) -> bind v p b) body (reverse bindings)
 
-packPatternVariables :: [String] -> SExpr
-packPatternVariables variables =
-  foldr
-    (\n rest -> SApp (SApp (SConstructor "(,)") (SVar n)) rest)
-    (SConstructor "()")
-    variables
-
 lazyPatternBindingsWithNewtypes :: Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr
 lazyPatternBindingsWithNewtypes = lazyPatternBindingsWithNewtypesMode MatrixOrdinary []
 
@@ -1716,13 +1709,6 @@ lazyPatternBindingsWithNewtypesMode hint outerAs newtypes env value pattern body
               else do
                 witness <- freshName "lazyPatternWitness"
                 freshPure (SLet name matched (SApp (SLam witness Nothing bindingsBody) (SVar name)))
-
-lazyProjection :: Int -> SExpr -> Fresh SExpr
-lazyProjection i value = do
-  first <- freshName "lazyPatternHead"
-  rest <- freshName "lazyPatternTail"
-  selected <- if i == 0 then freshPure (SVar first) else lazyProjection (i - 1) (SVar rest)
-  freshPure (SCase value [SAlternative (SConstructorPattern "(,)" [Just first, Just rest]) selected])
 
 stripGuardCallSite :: SExpr -> SExpr
 stripGuardCallSite expression = case expression of

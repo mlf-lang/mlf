@@ -1115,16 +1115,17 @@ expandLocal declaration = case declaration of
       (freshFail "duplicate pattern variable in local binding")
     source <- freshName "$patternRhs"
     match <- freshName "$patternMatch"
-    let packed = Surface.packPatternVariables variables
+    let tree = Surface.buildLazyTree variables
+        packed = Surface.packLazyTree (Surface.mapLazyTree Left tree)
         matched = SCase (SVar source) [SAlternative (SLazyPattern pattern) packed]
         define n e = Equation n [] Nothing e
     projections <-
       mapM
-        ( \(i, name) -> do
-            value <- Surface.lazyProjection i (SVar match)
+        ( \(name, path) -> do
+            value <- Surface.projectLazyPath path (SVar match)
             freshPure (define name value)
         )
-        (zip (range 0 (length variables - 1)) variables)
+        (Surface.lazyTreePaths tree)
     freshPure (define source rhs : define match matched : projections, [match])
 
 -- Declaration and instance-method signatures must not become expression coercions.
