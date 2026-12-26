@@ -1242,6 +1242,9 @@ static __attribute__((noinline)) void test2_direct_and_interleaved_minor_major(v
 
     /* Prepare an Old-Gen INDIRECT -> WHNF target in g_roots[0] for Phase 1A + Phase 2 test! */
     for (int i = 0; i < 16; ++i) g_roots[i] = NULL;
+    FrameIO io;
+    memset(&io, 0, sizeof io);
+    __asm__ volatile("" : : "r"(&io) : "memory"); /* Exclude stale conservative roots before the first collection. */
     g_roots[0] = mlf_constructor1(910, mk_small(9999));
     g_roots[1] = mlf_hole();
     scrub_stack();
@@ -1256,7 +1259,6 @@ static __attribute__((noinline)) void test2_direct_and_interleaved_minor_major(v
      *   - MLF_outer's callee-saved reg (r12/X19, saved in MLF_inner) evacuated in-place!
      *   - MLF_inner's spill slot 0 (inner_spill_lgc) evacuated in-place!
      *   - MLF_outer's LPtr (compact MlfObj+16 pseudo-env) pinned & NOT rewritten! */
-    FrameIO io;
     memset(&io, 0, sizeof io);
     prep_nursery_inputs(&io, 0);
     io.ind_spill_lgc = g_roots[1];
