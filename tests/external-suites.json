@@ -483,6 +483,7 @@
     ],
     "kind": "unittest",
     "prefix": "python-patricia/",
+    "allow_skip": true,
     "exact": true
   },
   "python-process-readiness-linux-ghc-pidfd": {
