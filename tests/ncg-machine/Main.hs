@@ -5738,6 +5738,8 @@ checkStackMapContracts = do
       empty = SM.emptyAllocaRange
       sys = singletonMap (False, False, False)
       win = singletonMap (False, True, False)
+      winSite = SM.CallSiteDesc 64 8 True False False
+      winSlots gc ptr spanRange = win 64 8 (winSite 0 0 gc ptr spanRange)
       arm = singletonMap (False, True, True)
       savedSite = SM.CallSiteDesc 32 8 False False False
       normal gc ptr spanRange = sys 32 8 (savedSite 0 0 gc ptr spanRange)
@@ -5750,11 +5752,11 @@ checkStackMapContracts = do
   rejectEncoding 0 (section 16 12)
   rejectEncoding 5 (section 16 12)
   rejectEncoding SM.smAbiSysV64 (win 32 8 simple)
-  rejectEncoding SM.smAbiWin64 (sys 32 8 (SM.CallSiteDesc 32 8 True False False 0 0 [] [] empty))
+  rejectEncoding SM.smAbiWin64 (sys 64 8 (winSite 0 0 [] [] empty))
   rejectEncoding SM.smAbiDarwinArm64 (singletonMap (True, False, False) 0 0 (transientSite 0 0 [] [] empty))
   rejectEncoding SM.smAbiLinuxAapcs64 (transient (SM.CallSiteDesc 48 1 False True True 0 0 [] [] empty))
   rejectEncoding SM.smAbiSysV64 (sys 32 1 simple)
-  rejectEncoding SM.smAbiWin64 (win 32 8 (SM.CallSiteDesc 32 1 True False True 0 0 [] [] empty))
+  rejectEncoding SM.smAbiWin64 (win 64 8 (SM.CallSiteDesc 64 1 True False True 0 0 [] [] empty))
   rejectEncoding SM.smAbiSysV64 (sys 32 8 (savedSite 8 8 [] [] empty))
   rejectEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 1024 0 [] [] empty))
   rejectEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 0 1024 [] [] empty))
@@ -5764,7 +5766,7 @@ checkStackMapContracts = do
   rejectEncoding SM.smAbiSysV64 (sys 32 8 (SM.CallSiteDesc 32 0 False False False 0 0 [16] [] empty))
   rejectEncoding SM.smAbiSysV64 (normal [] [16] empty)
   rejectEncoding SM.smAbiSysV64 (normal [] [] (SM.AllocaRange 8 24))
-  rejectEncoding SM.smAbiWin64 (win 32 8 (SM.CallSiteDesc 32 8 True False False 0 0 [8] [] empty))
+  rejectEncoding SM.smAbiWin64 (winSlots [40] [] empty)
   rejectEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 0 0 [16] [] empty))
   rejectEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 0 0 [] [16] empty))
   rejectEncoding SM.smAbiDarwinArm64 (transient (transientSite 0 0 [] [] (SM.AllocaRange 8 24)))
@@ -5773,7 +5775,32 @@ checkStackMapContracts = do
   rejectEncoding SM.smAbiSysV64 (sys 1024 0 (wide [0, 512] [8, 512] empty))
   passEncoding SM.smAbiSysV64 (normal [8] [] empty)
   passEncoding SM.smAbiSysV64 (sys 1024 0 (wide [0, 520] [] (SM.AllocaRange 504 520)))
-  passEncoding SM.smAbiWin64 (win 32 8 (SM.CallSiteDesc 32 8 True False False 0 0 [0] [] empty))
+  -- Win64 reserves RBP as FP in both ordinary and transient frames.
+  rejectEncoding SM.smAbiWin64 (win 64 0x20 (winSite 0 0 [] [] empty))
+  rejectEncoding SM.smAbiWin64 (win 64 8 (SM.CallSiteDesc 64 0x20 True False True 0 0 [] [] empty))
+  rejectEncoding SM.smAbiWin64 (win 64 8 (winSite 0x20 0 [] [] empty))
+  rejectEncoding SM.smAbiWin64 (win 64 8 (winSite 0 0x20 [] [] empty))
+  -- Even an empty site must leave 32 bytes of outgoing home space.
+  rejectEncoding SM.smAbiWin64 (win 48 8 (SM.CallSiteDesc 48 8 True False False 0 0 [] [] empty))
+  passEncoding SM.smAbiWin64 (win 48 0 (SM.CallSiteDesc 48 0 True False False 0 0 [] [] empty))
+  rejectEncoding SM.smAbiWin64 (winSlots [0] [] empty)
+  rejectEncoding SM.smAbiWin64 (winSlots [24] [] empty)
+  rejectEncoding SM.smAbiWin64 (winSlots [] [24] empty)
+  rejectEncoding SM.smAbiWin64 (winSlots [24] [32] empty)
+  rejectEncoding SM.smAbiWin64 (winSlots [] [] (SM.AllocaRange 0 32))
+  rejectEncoding SM.smAbiWin64 (winSlots [] [] (SM.AllocaRange 24 40))
+  passEncoding SM.smAbiWin64 (winSlots [32] [] empty)
+  passEncoding SM.smAbiWin64 (winSlots [] [32] empty)
+  passEncoding SM.smAbiWin64 (winSlots [] [] (SM.AllocaRange 32 40))
+  -- Exercise the last usable word and the reserved compact bit between RBX and RSI.
+  let allWinRegs = SM.CallSiteDesc 112 0xF0C8 True False False 0xF0C8 0 [32] [] empty
+  (_, _, _, _, winSites) <- decodeSingleUnit SM.smAbiWin64 (win 112 0xF0C8 allWinRegs)
+  case winSites of
+    [(_, flags, _, _, _, gc, _, count, _, lastWord)] ->
+      if flags == 0 && gc == 0xF0C8 && count == 1 && lastWord == 4
+        then ioReturn ()
+        else panic "Win64 compact register or home-space boundary mismatch"
+    _ -> panic "expected one Win64 inline site"
   passEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 1 0 [8] [] (SM.AllocaRange 0 8)))
   passEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 1 0 [8] [] empty))
 
