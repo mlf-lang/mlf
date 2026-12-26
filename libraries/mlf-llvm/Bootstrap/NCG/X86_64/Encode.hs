@@ -674,6 +674,15 @@ encode instruction delta = case instruction of
   XCmpRM d base disp -> aluRM64 0x3b "invalid CMP memory operand" d base disp
   XSubRM d base disp -> aluRM64 0x2b "invalid SUB memory operand" d base disp
   XOrMR base disp s -> aluRM64 0x09 "invalid OR memory operand" s base disp
+  XOrMRIdx base idx scale disp s ->
+    let bn = regIndex base
+        ix = regIndex idx
+        sn = regIndex s
+        ss = scaleBits scale
+     in checked
+          (isR base && isR idx && isR s && ix /= 4 && ss >= 0 && fitsImm32 disp)
+          "invalid indexed OR memory operand"
+          (encIdxMemPacked (rexByte True sn ix bn False) 0x09 sn bn ix ss disp)
   XTest a b -> aluRR 0x85 a b
   XAddI d imm -> aluRI 0 d imm
   XSubI d imm -> aluRI 5 d imm

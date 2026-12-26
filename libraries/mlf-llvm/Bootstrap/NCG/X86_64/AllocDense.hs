@@ -157,14 +157,16 @@ inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state)
               Address d _ -> consume d rev
               Alu op d a b -> case op of
                 MSub -> consumeLink1 d a (readR b (readR a rev))
+                MAdd -> if word32 d then consumeLink2 d a b (readR b (readR a rev)) else consume d (readR b (readR a rev))
                 _ -> consumeLink2 d a b (readR b (readR a rev))
-              AluImm op d a _ -> case op of
+              AluImm op d a imm -> case op of
                 MMul -> consume d (readR a rev)
                 MAdd -> if word32 d then consumeLink1 d a (readR a rev) else consume d (readR a rev)
+                MSub -> if word32 d || L.not (fitsImm32 (0 - imm)) then consumeLink1 d a (readR a rev) else consume d (readR a rev)
                 _ -> consumeLink1 d a (readR a rev)
               ShiftImm _ d a _ -> consumeLink1 d a (readR a rev)
               ShiftVar _ d a b ->
-                let ops = MarkRcx d (writeR 0 d (Crossing clobberRcx (Read pos (bit 1) b (readR a rev))))
+                let ops = MarkRcx d (Link d a (writeR 0 d (Crossing clobberRcx (Read pos (bit 1) b (readR a rev)))))
                  in go (enlargeState nextPos low high next d) ops
               DivRem op d a b ->
                 let hint = case op of
@@ -202,10 +204,12 @@ inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state)
               Store _ val base _ -> goSame (readR base (readR val rev))
               StoreImm _ base _ _ -> goSame (readR base rev)
               BranchNZ p _ _ -> goSame (readR p rev)
-              BranchOverflow _ d a b _ _ ->
-                let ops = writeR 0 d (readR b (readR a rev))
-                 in go (enlargeState nextPos low high next d) ops
-              BranchOverflowImm _ d a _ _ _ -> consume d (readR a rev)
+              BranchOverflow op d a b _ _ -> case op of
+                MOSub -> consumeLink1 d a (readR b (readR a rev))
+                _ -> consumeLink2 d a b (readR b (readR a rev))
+              BranchOverflowImm op d a _ _ _ -> case op of
+                MOMul -> consume d (readR a rev)
+                _ -> consumeLink1 d a (readR a rev)
               BranchCmp _ a b _ _ -> goSame (readR b (readR a rev))
               BranchCmpImm _ a _ _ _ -> goSame (readR a rev)
               BranchTestImm _ a _ _ _ -> goSame (readR a rev)

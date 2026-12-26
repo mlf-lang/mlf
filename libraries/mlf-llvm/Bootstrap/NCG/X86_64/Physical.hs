@@ -300,6 +300,7 @@ data X64Inst
   | XCmpRM X64Reg X64Reg Int
   | XSubRM X64Reg X64Reg Int
   | XOrMR X64Reg Int X64Reg
+  | XOrMRIdx X64Reg X64Reg Int Int X64Reg
   | XTest X64Reg X64Reg
   | XAddI X64Reg Int
   | XSubI X64Reg Int
@@ -506,6 +507,7 @@ instSize inst =
         XCmpRM _ base disp -> 2 + memTailBytes (regIndex base) disp
         XSubRM _ base disp -> 2 + memTailBytes (regIndex base) disp
         XOrMR base disp _ -> 2 + memTailBytes (regIndex base) disp
+        XOrMRIdx base _ _ disp _ -> 2 + idxTailBytes (regIndex base) disp
         XTest a b -> aluRR a b
         XAddI d imm -> aluRI d imm
         XSubI d imm -> aluRI d imm

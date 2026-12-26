@@ -284,12 +284,14 @@ assignInterval pres allowed (Assignment homes spills saved gp fp) pair = case pa
                                 then update allocated spills1 saved bank
                                 else place allocated spills1 free (removeActive target active) reg
 
--- Two-tier ABI hint + dynamic copy/2-address peer allocation for X86_64:
+-- Two-tier ABI hint + dynamic copy/2-address peer allocation shared across
+-- Arm64 and X86_64:
 --   hints bits 0..15  : primary ABI hints (entry params, call results, DivRem/ShiftVar)
 --   hints bits 16..31 : secondary ABI hints (call/tail args, return values)
 --   copyHint          : dynamic bitmask of already-assigned copy/2-addr peer registers
--- Strictly selects within `pool` (the exact same free register pool as
--- assignInterval), never introducing extra spills or callee saves beyond it.
+-- Prefers volatile matches in `pool` first; when no volatile hint hits and a
+-- GP copy peer sits in an already-saved free callee-saved register, reuses it
+-- at zero extra prologue/epilogue cost (and leaves `saved == 0` scans unchanged).
 assignIntervalHinted :: Int -> Int -> Int -> Assignment -> Entry -> Assignment
 assignIntervalHinted pres allowed copyHint (Assignment homes spills saved gp fp) pair = case pair of
   Entry v (Interval start end floatingPoint count hints) ->
@@ -311,6 +313,10 @@ assignIntervalHinted pres allowed copyHint (Assignment homes spills saved gp fp)
                 secondary = andInt pool (unsignedShiftRInt hints 16)
                 copy = andInt pool copyHint
                 both = andInt copy secondary
+                savedCopy =
+                  if L.not floatingPoint && saved /= 0
+                    then andInt (andInt available saved) copyHint
+                    else 0
                 chosen =
                   if primary /= 0
                     then primary
@@ -320,7 +326,10 @@ assignIntervalHinted pres allowed copyHint (Assignment homes spills saved gp fp)
                         else
                           if copy /= 0
                             then copy
-                            else if secondary /= 0 then secondary else pool
+                            else
+                              if secondary /= 0
+                                then secondary
+                                else if savedCopy /= 0 then savedCopy else pool
              in if available /= 0
                   then place homes spills free active (countTrailingZerosInt chosen)
                   else case L.foldlStrict (evict allowed) (Active start end v 0 count) active of

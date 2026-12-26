@@ -2289,16 +2289,23 @@ checkPr6cContracts =
         Right (XCmp (R a) (R b) : _) -> (a == 7 && b == 6) || (a == 6 && b == 7)
         _ -> False
       -- 2. Pre-Alloc Parallel coalescing & self-copy drop & WAR/swap guards &
-      --    reverse-numbered consecutive self-copies + >64 group-width cap.
+      --    reverse-numbered consecutive self-copies + N=64/65 group-width cap.
       onlyJumpBlock1 blocks = case blocks of
         [_, MachineBlock 1 [Native (XJmp 1)] [1]] -> True
         _ -> False
+      hasParallelInBlock lbl blocks =
+        L.any
+          ( \(MachineBlock l body _) ->
+              l == lbl && L.any (\i -> case i of Parallel _ -> True; _ -> False) body
+          )
+          blocks
       coalesceOk =
         case ( Select.selectFunction fnPr6cLoopCoalesce,
                Select.selectFunction fnPr6cSelfCopyDrop,
                Select.selectFunction fnPr6cWarHazard,
                Select.selectFunction fnPr6cSwapHazard,
                Select.selectFunction fnPr6cReverseSelfCopies,
+               Select.selectFunction (mkPr6cReverseSelfCopies "pr6c_reverse_self_copies_64" 64),
                Select.selectFunction (mkPr6cReverseSelfCopies "pr6c_reverse_self_copies_65" 65)
              ) of
           ( Right (MachineFunction _ _ _ _ bLoop),
@@ -2306,6 +2313,7 @@ checkPr6cContracts =
             Right (MachineFunction _ _ _ _ bWar),
             Right (MachineFunction _ _ _ _ bSwap),
             Right (MachineFunction _ _ _ _ bRevSelf),
+            Right (MachineFunction _ _ _ _ bAtCap),
             Right (MachineFunction _ _ _ _ bOverCap)
             ) ->
               L.not (hasParallel bLoop)
@@ -2313,7 +2321,8 @@ checkPr6cContracts =
                 && hasParallel bWar
                 && hasParallel bSwap
                 && onlyJumpBlock1 bRevSelf
-                && hasParallel bOverCap
+                && onlyJumpBlock1 bAtCap
+                && hasParallelInBlock 1 bOverCap
           _ -> False
       -- 3. Layout.FieldSelf collapses 2-insn self-updating arms into leaq r10 + cmov + load
       --    (when neither arm is the immediate next block after the branch).
@@ -2414,10 +2423,271 @@ checkPr6cContracts =
                                 then Left "PR-6C peersOk failed"
                                 else Right ()
 
+-- PR-6D regression & contract fixtures:
+--   1. XOrMRIdx 5-insn nursery bump tail (fnBumpBatch).
+--   2. 64-bit Alu MAdd -> XLeaIdx & AluImm MSub -> XLea (with -2^31 & i32 guards).
+--   3. Load-bridged SelectVal fusion (mlf.apply.1 pattern).
+--   4. Left-immediate commutation in comparison (1 < x) & binary (3 * x).
+--   5. Direct ShiftVar in-place & alias-safe fallback.
+--   6. BranchOverflow peer coalescing (sub $1 + add_overflow SmallInt fast path).
+fnPr6dLeaAddSub :: LowFunction
+fnPr6dLeaAddSub =
+  LowFunction
+    "pr6d_lea_add_sub"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI64 LAdd (LReg 0) (LReg 1),
+          LBin 3 LI64 LSub (LReg 0) (LImm 2),
+          LBin 4 LI64 LSub (LReg 1) (LImm (0 - 2147483648)),
+          LBin 5 LI64 LAdd (LReg 2) (LReg 3),
+          LBin 6 LI64 LAdd (LReg 5) (LReg 4),
+          LBin 7 LI64 LAdd (LReg 6) (LReg 0),
+          LBin 8 LI64 LAdd (LReg 7) (LReg 1)
+        ]
+        (LRet [LReg 8])
+    ]
+
+fnPr6dLoadSelect :: LowFunction
+fnPr6dLoadSelect =
+  LowFunction
+    "pr6d_load_select"
+    True
+    [(0, LPtr)]
+    [LPtr]
+    [ LowBlock
+        0
+        []
+        [ LLoad 1 LI16 (LReg 0) (0 - 6),
+          LCmp 2 LI16 LNe (LReg 1) (LImm 0),
+          LLoad 3 LPtr (LReg 0) 8,
+          LSelect 4 LPtr (LReg 2) (LReg 0) (LReg 3)
+        ]
+        (LRet [LReg 4])
+    ]
+
+fnPr6dLeftImm :: LowFunction
+fnPr6dLeftImm =
+  LowFunction
+    "pr6d_left_imm"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 2 LI64 LSLt (LImm 1) (LReg 0),
+          LBin 3 LI64 LMul (LImm 3) (LReg 1),
+          LBin 4 LI64 LAdd (LImm 7) (LReg 3),
+          LSelect 5 LI64 (LReg 2) (LReg 4) (LReg 0)
+        ]
+        (LRet [LReg 5])
+    ]
+
+fnPr6dSmallIntAdd :: LowFunction
+fnPr6dSmallIntAdd =
+  LowFunction
+    "pr6d_smallint_add"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI64 LSub (LReg 1) (LImm 1),
+          LOverflow 3 4 LAdd (LReg 0) (LReg 2)
+        ]
+        (LBranch (LReg 4) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(5, LI64)] (LSymbol "mlf_add_int") [(LI64, LReg 0), (LI64, LReg 1)]
+        ]
+        (LRet [LReg 5]),
+      LowBlock 2 [] [] (LRet [LReg 3])
+    ]
+
+fnPr6dShiftDirect :: LowFunction
+fnPr6dShiftDirect =
+  LowFunction
+    "pr6d_shift_direct"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI64 LShl (LReg 0) (LReg 1)
+        ]
+        (LRet [LReg 2])
+    ]
+
+fnPr6dTagSmallInt :: LowFunction
+fnPr6dTagSmallInt =
+  LowFunction
+    "pr6d_tag_smallint"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI64 LShl (LReg 0) (LImm 1),
+          LBin 3 LI64 LOr (LReg 2) (LImm 1),
+          LBin 4 LI64 LShl (LReg 1) (LImm 1),
+          LBin 5 LI64 LAdd (LReg 4) (LImm 7),
+          LBin 6 LI64 LAdd (LReg 3) (LReg 5),
+          LBin 7 LI64 LShl (LReg 0) (LImm 1),
+          LBin 8 LI64 LAdd (LReg 6) (LReg 7),
+          LBin 9 LI64 LAdd (LReg 8) (LReg 0)
+        ]
+        (LRet [LReg 9])
+    ]
+
+checkPr6dContracts :: Either String ()
+checkPr6dContracts =
+  let noPriv _ = Nothing
+      isOrMRIdx i = case i of
+        XOrMRIdx (R 10) (R 1) 8 0 (R 11) -> True
+        _ -> False
+      isOrMR i = case i of
+        XOrMR _ _ _ -> True
+        _ -> False
+      isLeaIdx i = case i of
+        XLeaIdx _ _ _ 1 0 -> True
+        _ -> False
+      isLeaNeg2 i = case i of
+        XLea _ _ d -> d == 0 - 2
+        _ -> False
+      isSubMin32 i = case i of
+        XSubI _ n -> n == 0 - 2147483648
+        _ -> False
+      isSetCC i = case i of
+        XSetCC _ _ -> True
+        _ -> False
+      isCmov i = case i of
+        XCmov _ _ _ -> True
+        _ -> False
+      isCmpImm1 i = case i of
+        XCmpI _ 1 -> True
+        _ -> False
+      isImul3 i = case i of
+        XImulI _ _ 3 -> True
+        _ -> False
+      isShlCLOn r i = case i of
+        XShlCL (R n) -> n == r
+        _ -> False
+      bumpOk cc = case Lower.lowerFunction cc noPriv fnBumpBatch of
+        Right code -> L.any isOrMRIdx code && L.not (L.any isOrMR code)
+        Left _ -> False
+      leaAddSubOk cc = case Lower.lowerFunction cc noPriv fnPr6dLeaAddSub of
+        Right code -> L.any isLeaIdx code && L.any isLeaNeg2 code && L.any isSubMin32 code
+        Left _ -> False
+      loadSelectOk cc = case Lower.lowerFunction cc noPriv fnPr6dLoadSelect of
+        Right code -> L.any isCmov code && L.not (L.any isSetCC code)
+        Left _ -> False
+      leftImmOk cc = case Lower.lowerFunction cc noPriv fnPr6dLeftImm of
+        Right code -> L.any isCmpImm1 code && L.any isImul3 code
+        Left _ -> False
+      shiftDirectOk cc = case Lower.lowerFunction cc noPriv fnPr6dShiftDirect of
+        Right code -> L.not (L.any (isShlCLOn 10) code) && L.any (\i -> case i of XShlCL _ -> True; _ -> False) code
+        Left _ -> False
+      -- Verify alias-safe ShiftVar when amt is assigned to d's register.
+      shiftAliasOk =
+        let alloc = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP 7), (1, Alloc.GP 0), (2, Alloc.GP 0)])) 0 0
+            env = Moves.Env ABISysV64 alloc (Frame.emptyFrame ABISysV64 []) Nothing
+            code = Lower.lowerShiftVar env MShl (VInt 2) (VInt 0) (VInt 1)
+         in L.any (isShlCLOn 10) code
+      smallIntOk cc = case Lower.lowerFunction cc noPriv fnPr6dSmallIntAdd of
+        Right code -> L.any (\i -> case i of XLea _ _ d -> d == 0 - 1; _ -> False) code
+        Left _ -> False
+      -- Already-saved callee-saved coalescing reuses RBX (already in saved) with zero new saves.
+      savedCopyOk =
+        let pres = Alloc.preserved ABISysV64
+            allowed = Alloc.general ABISysV64
+            st0 = Alloc.Assignment [] Alloc.NoSpills (Alloc.bit 3) (Alloc.Bank allowed []) (Alloc.Bank (Alloc.simd ABISysV64) [])
+            st1 = Alloc.assignIntervalHinted pres allowed (Alloc.bit 3) st0 (Alloc.Entry 1 (Alloc.Interval 0 5 False 1 0))
+            st2 = Alloc.assignIntervalHinted pres allowed (Alloc.bit 12) st0 (Alloc.Entry 2 (Alloc.Interval 0 5 False 1 0))
+            picked r st = case st of
+              Alloc.Assignment ((_, Alloc.GP n) : _) Alloc.NoSpills s _ _ -> n == r && s == Alloc.bit 3
+              _ -> False
+         in picked 3 st1 && picked 0 st2
+      stackVerifyOk =
+        L.not (isLeft (Verify.verifyStack ABISysV64 [XOrMRIdx r10 rcx 8 0 r11, XRet]))
+          && L.not (isLeft (Verify.verifyStack ABIWin64 [XOrMRIdx r10 rcx 8 0 r11, XRet]))
+      tagSmallIntOk cc = case Lower.lowerFunction cc noPriv fnPr6dTagSmallInt of
+        Right code ->
+          L.any (\i -> case i of XLeaIdx _ _ _ 1 1 -> True; _ -> False) code
+            && L.any (\i -> case i of XLeaIdx _ _ _ 1 7 -> True; _ -> False) code
+            && L.any (\i -> case i of XLeaIdx _ _ _ 1 0 -> True; _ -> False) code
+            && L.not (L.any (\i -> case i of XShlI _ 1 -> True; _ -> False) code)
+        Left _ -> False
+      subRhsAliasOk =
+        let alloc = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP 7), (1, Alloc.GP 0), (2, Alloc.GP 0)])) 0 0
+            env = Moves.Env ABISysV64 alloc (Frame.emptyFrame ABISysV64 []) Nothing
+            code = Lower.lowerAlu env MSub (VInt 2) (VInt 0) (VInt 1)
+         in case code of
+              [XNeg (R 0), XAdd (R 0) (R 7)] -> True
+              _ -> False
+      -- Layout.fallthrough preserves SlotState across unreferenced fallthrough
+      -- XLabel 1 while clearing SlotState across branch-targeted XLabel 2.
+      fallthroughLabelSlotOk =
+        let stream =
+              [ XStore 64 r10 rsp 16,
+                XTestI r10 1,
+                XJcc CE 9,
+                XJmp 1,
+                XLabel 1,
+                XLoad 64 r10 rsp 16,
+                XJmp 2,
+                XLabel 2,
+                XLoad 64 r10 rsp 16,
+                XRet,
+                XLabel 9,
+                XStoreImm 64 rsp 16 0,
+                XJmp 2
+              ]
+            out = Layout.fallthrough stream
+            countLoads xs = L.length (L.filter (\i -> case i of XLoad 64 (R 10) (R 4) 16 -> True; _ -> False) xs)
+         in countLoads out == 1
+   in if L.not (bumpOk ABISysV64 && bumpOk ABIWin64)
+        then Left "PR-6D bumpOk failed"
+        else
+          if L.not (leaAddSubOk ABISysV64 && leaAddSubOk ABIWin64)
+            then Left "PR-6D leaAddSubOk failed"
+            else
+              if L.not (loadSelectOk ABISysV64 && loadSelectOk ABIWin64)
+                then Left "PR-6D loadSelectOk failed"
+                else
+                  if L.not (leftImmOk ABISysV64 && leftImmOk ABIWin64)
+                    then Left "PR-6D leftImmOk failed"
+                    else
+                      if L.not (shiftDirectOk ABISysV64 && shiftDirectOk ABIWin64 && shiftAliasOk)
+                        then Left "PR-6D shiftDirectOk failed"
+                        else
+                          if L.not (smallIntOk ABISysV64 && smallIntOk ABIWin64)
+                            then Left "PR-6D smallIntOk failed"
+                            else
+                              if L.not (savedCopyOk && stackVerifyOk)
+                                then Left "PR-6D savedCopyOk/stackVerifyOk failed"
+                                else
+                                  if L.not (tagSmallIntOk ABISysV64 && tagSmallIntOk ABIWin64 && subRhsAliasOk && fallthroughLabelSlotOk)
+                                    then Left "PR-6D L2-Codegen contracts failed"
+                                    else Right ()
+
 -- (LowFunction, expectDenseHit, useOptInPair)
 commonFunctions :: [(LowFunction, Bool, Bool)]
 commonFunctions =
   [ (fnPrivDual, True, False),
+    (fnPr6dLeaAddSub, True, False),
+    (fnPr6dLoadSelect, True, False),
+    (fnPr6dLeftImm, True, False),
+    (fnPr6dSmallIntAdd, True, False),
+    (fnPr6dShiftDirect, True, False),
+    (fnPr6dTagSmallInt, True, False),
     (fnPr6cTwoTierHints, True, False),
     (fnPr6cLoopCoalesce, True, False),
     (fnPr6cSelfCopyDrop, True, False),
@@ -2512,8 +2782,10 @@ runAll =
         then Left "PR-B3d-2 contract checks failed"
         else case checkPr6cContracts of
           Left err -> Left err
-          Right () -> case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
+          Right () -> case checkPr6dContracts of
             Left err -> Left err
-            Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+            Right () -> case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
               Left err -> Left err
-              Right b -> Right (L.append a b)
+              Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+                Left err -> Left err
+                Right b -> Right (L.append a b)

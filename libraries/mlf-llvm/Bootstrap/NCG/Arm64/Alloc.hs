@@ -16,6 +16,7 @@ module Bootstrap.NCG.Arm64.Alloc
     Scan (..),
     LiveGraph (..),
     prefer,
+    preferSoft,
     preferInputs,
     preferResults,
     touch,
@@ -42,10 +43,17 @@ module Bootstrap.NCG.Arm64.Alloc
     preserved,
     general,
     simd,
+    Peers (..),
+    collectSparsePeers,
     assignHome,
+    assignHomeHinted,
     orderIntervals,
     allocateRanges,
     allocateOrdered,
+    allocateOrderedWithPeers,
+    tryVolatile,
+    tryVolatileWithPeers,
+    tryVolatileUnbiased,
     allocate,
   )
 where
@@ -89,13 +97,25 @@ prefer n reg intervals =
           v
           intervals
 
+preferSoft :: Int -> A64Reg -> IntMap Interval -> IntMap Interval
+preferSoft n reg intervals =
+  if n >= 8
+    then intervals
+    else case virtualId reg of
+      Nothing -> intervals
+      Just v ->
+        IM.adjust
+          (\(Interval start end fp count hints) -> Interval start end fp count (orInt hints (bit (16 + n))))
+          v
+          intervals
+
 preferInputs :: Int -> Int -> [(LowType, Operand)] -> IntMap Interval -> IntMap Interval
 preferInputs g f args intervals = case args of
   [] -> intervals
   (ty, x) : more ->
     let fp = isDouble ty
         next = case x of
-          Reg r -> prefer (if fp then f else g) r intervals
+          Reg r -> preferSoft (if fp then f else g) r intervals
           _ -> intervals
      in if fp then preferInputs g (f + 1) more next else preferInputs (g + 1) f more next
 
@@ -343,12 +363,58 @@ general = preserved + 255 + (bit 16 - bit 10)
 simd :: Int
 simd = 255 + (bit 28 - bit 16)
 
-assignHome :: IntSet -> Assignment -> Entry -> Assignment
-assignHome across state pair = case pair of
+-- Dynamic copy peer affinities for register coalescing on Arm64.
+-- DensePeers low high getPacked packs up to two peer indices p1[0..29] | p2[30..59].
+data Peers
+  = NoPeers
+  | DensePeers !Int !Int !(Int -> Int)
+  | SparsePeers !(IntMap [Int])
+
+addSparsePeer :: A64Reg -> A64Reg -> IntMap [Int] -> IntMap [Int]
+addSparsePeer d s acc =
+  if floating d /= floating s
+    then acc
+    else case (virtualId d, virtualId s) of
+      (Just dv, Just sv) ->
+        if dv == sv
+          then acc
+          else case IM.lookup dv acc of
+            Nothing -> IM.insert dv [sv] acc
+            Just [p1] -> if p1 == sv then acc else IM.insert dv [p1, sv] acc
+            Just _ -> acc
+      _ -> acc
+
+collectSparseInstPeers :: IntMap [Int] -> MachineInst -> IntMap [Int]
+collectSparseInstPeers acc inst = case inst of
+  Native op -> case op of
+    AMov d a -> addSparsePeer d a acc
+    AFMov d a -> addSparsePeer d a acc
+    _ -> acc
+  Parallel pairs ->
+    L.foldlStrict
+      ( \m (d, x) -> case x of
+          Reg a -> addSparsePeer a d (addSparsePeer d a m)
+          _ -> m
+      )
+      acc
+      pairs
+  _ -> acc
+
+collectSparsePeers :: MachineFunction -> Peers
+collectSparsePeers (MachineFunction _ _ _ blocks) =
+  let step m (MachineBlock _ body _) = L.foldlStrict collectSparseInstPeers m body
+      res = L.foldlStrict step IM.empty blocks
+   in if IM.null res then NoPeers else SparsePeers res
+
+assignHomeHinted :: IntSet -> Int -> Assignment -> Entry -> Assignment
+assignHomeHinted across copyHint state pair = case pair of
   Entry v (Interval _ _ floatingPoint _ _) ->
     let cross = IS.member v across
         allowed = if cross then (if floatingPoint then 0 else preserved) else (if floatingPoint then simd else general)
-     in assignInterval preserved allowed state pair
+     in assignIntervalHinted preserved allowed copyHint state pair
+
+assignHome :: IntSet -> Assignment -> Entry -> Assignment
+assignHome across state pair = assignHomeHinted across 0 state pair
 
 orderIntervals :: Ranges -> Ordered
 orderIntervals (Ranges intervals _) = orderIntervalsFrom intervals
@@ -356,11 +422,225 @@ orderIntervals (Ranges intervals _) = orderIntervalsFrom intervals
 allocateRanges :: Ranges -> Allocation
 allocateRanges live@(Ranges _ across) = allocateOrdered (orderIntervals live) across
 
+initialAssignment :: Assignment
+initialAssignment = Assignment [] NoSpills 0 (Bank general []) (Bank simd [])
+
 allocateOrdered :: Ordered -> IntSet -> Allocation
 allocateOrdered (Ordered low high sorted) across =
-  let initial = Assignment [] NoSpills 0 (Bank general []) (Bank simd [])
-   in case L.foldlStrict (assignHome across) initial sorted of
-        Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
+  case L.foldlStrict (assignHome across) initialAssignment sorted of
+    Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
+
+data DenseAllocCtx s = DenseAllocCtx !IntSet !Int !Int !(Int -> Int) (STArray s Int)
+
+-- Arm64 GP codes: 1..32 (r + 1); FP codes: 33..64 (r + 33).
+readDenseCopyHint :: forall s. STArray s Int -> Int -> Int -> ST s Int
+readDenseCopyHint assigned bankOffset packed =
+  let p1 = andInt packed 1073741823
+      p2 = unsignedShiftRInt packed 30
+      maskFor c = if c >= bankOffset && c < bankOffset + 32 then bit (c - bankOffset) else 0
+   in stBind
+        (if p1 > 0 then readSTArray assigned (p1 - 1) else stReturn 0)
+        ( \c1 ->
+            let m1 = maskFor c1
+             in if p2 <= 0
+                  then stReturn m1
+                  else
+                    stBind
+                      (readSTArray assigned (p2 - 1))
+                      ( \c2 ->
+                          let m = orInt m1 (maskFor c2)
+                           in seq m (stReturn m)
+                      )
+        )
+
+recordDenseHome :: forall s. Int -> Int -> STArray s Int -> Int -> [(Int, Home)] -> ST s ()
+recordDenseHome low high assigned v changes = case changes of
+  (v1, GP r) : (v2, Spill _) : _ ->
+    if v1 == v
+      then
+        stBind
+          (writeSTArray assigned (v - low) (r + 1))
+          (\_ -> if v2 >= low && v2 < high then writeSTArray assigned (v2 - low) 0 else stReturn ())
+      else stReturn ()
+  (v1, FP r) : (v2, Spill _) : _ ->
+    if v1 == v
+      then
+        stBind
+          (writeSTArray assigned (v - low) (r + 33))
+          (\_ -> if v2 >= low && v2 < high then writeSTArray assigned (v2 - low) 0 else stReturn ())
+      else stReturn ()
+  (v1, GP r) : _ ->
+    if v1 == v then writeSTArray assigned (v - low) (r + 1) else stReturn ()
+  (v1, FP r) : _ ->
+    if v1 == v then writeSTArray assigned (v - low) (r + 33) else stReturn ()
+  _ -> stReturn ()
+
+denseAllocLoop :: forall s. DenseAllocCtx s -> Assignment -> [Entry] -> ST s Assignment
+denseAllocLoop ctx@(DenseAllocCtx across low high getPeer assigned) state entries =
+  seq
+    state
+    ( case entries of
+        [] -> stReturn state
+        entry@(Entry v (Interval _ _ fp _ _)) : more ->
+          let packed = if v >= low && v < high then getPeer (v - low) else 0
+              bankOffset = if fp then 33 else 1
+              step copyHint =
+                let next@(Assignment changes _ _ _ _) = assignHomeHinted across copyHint state entry
+                 in seq
+                      next
+                      ( if v >= low && v < high
+                          then stBind (recordDenseHome low high assigned v changes) (\_ -> denseAllocLoop ctx next more)
+                          else denseAllocLoop ctx next more
+                      )
+           in if packed == 0
+                then step 0
+                else stBind (readDenseCopyHint assigned bankOffset packed) step
+    )
+
+denseVolatileLoop :: forall s. DenseAllocCtx s -> Assignment -> [Entry] -> ST s (Maybe Assignment)
+denseVolatileLoop ctx@(DenseAllocCtx across low high getPeer assigned) state entries =
+  seq
+    state
+    ( case state of
+        Assignment _ NoSpills 0 _ _ -> case entries of
+          [] -> stReturn (Just state)
+          entry@(Entry v (Interval _ _ fp _ _)) : more ->
+            let packed = if v >= low && v < high then getPeer (v - low) else 0
+                bankOffset = if fp then 33 else 1
+                step copyHint =
+                  let next@(Assignment changes _ _ _ _) = assignHomeHinted across copyHint state entry
+                   in seq
+                        next
+                        ( if v >= low && v < high
+                            then stBind (recordDenseHome low high assigned v changes) (\_ -> denseVolatileLoop ctx next more)
+                            else denseVolatileLoop ctx next more
+                        )
+             in if packed == 0
+                  then step 0
+                  else stBind (readDenseCopyHint assigned bankOffset packed) step
+        _ -> stReturn Nothing
+    )
+
+sparseCopyHint :: Int -> IntMap Int -> [Int] -> Int
+sparseCopyHint bankOffset assigned = go 0
+  where
+    go acc ps =
+      seq
+        acc
+        ( case ps of
+            [] -> acc
+            p : more -> case IM.lookup p assigned of
+              Just c ->
+                if c >= bankOffset && c < bankOffset + 32
+                  then go (orInt acc (bit (c - bankOffset))) more
+                  else go acc more
+              Nothing -> go acc more
+        )
+
+recordSparseHome :: Int -> [(Int, Home)] -> IntMap Int -> IntMap Int
+recordSparseHome v changes assigned = case changes of
+  (v1, GP r) : (v2, Spill _) : _ ->
+    if v1 == v then IM.delete v2 (IM.insert v (r + 1) assigned) else assigned
+  (v1, FP r) : (v2, Spill _) : _ ->
+    if v1 == v then IM.delete v2 (IM.insert v (r + 33) assigned) else assigned
+  (v1, GP r) : _ -> if v1 == v then IM.insert v (r + 1) assigned else assigned
+  (v1, FP r) : _ -> if v1 == v then IM.insert v (r + 33) assigned else assigned
+  _ -> assigned
+
+allocateOrderedWithPeers :: Ordered -> IntSet -> Peers -> Allocation
+allocateOrderedWithPeers ordered@(Ordered low high sorted) across peers = case peers of
+  NoPeers -> allocateOrdered ordered across
+  DensePeers pLow pHigh getPeer ->
+    if low < high && pLow == low && pHigh == high
+      then
+        runST
+          ( stBind
+              (newSTArray (high - low) 0)
+              ( \assigned ->
+                  stBind
+                    (denseAllocLoop (DenseAllocCtx across low high getPeer assigned) initialAssignment sorted)
+                    (\(Assignment changes spills saved _ _) -> stReturn (Allocation (homeTable low high changes) (spillCount spills) saved))
+              )
+          )
+      else allocateOrdered ordered across
+  SparsePeers peerMap ->
+    let go state assigned entries =
+          seq
+            state
+            ( seq
+                assigned
+                ( case entries of
+                    [] -> case state of
+                      Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
+                    entry@(Entry v (Interval _ _ fp _ _)) : more ->
+                      let copyHint = case IM.lookup v peerMap of
+                            Nothing -> 0
+                            Just ps -> sparseCopyHint (if fp then 33 else 1) assigned ps
+                          next@(Assignment changes _ _ _ _) = assignHomeHinted across copyHint state entry
+                          assigned1 = recordSparseHome v changes assigned
+                       in seq next (seq assigned1 (go next assigned1 more))
+                )
+            )
+     in go initialAssignment IM.empty sorted
+
+tryVolatile :: Ordered -> Maybe Allocation
+tryVolatile (Ordered low high sorted) =
+  let go state entries = case state of
+        Assignment changes NoSpills 0 _ _ -> case entries of
+          [] -> Just (Allocation (homeTable low high changes) 0 0)
+          item : more -> go (assignHome IS.empty state item) more
+        _ -> Nothing
+   in go initialAssignment sorted
+
+tryVolatileWithPeers :: Ordered -> Peers -> Maybe Allocation
+tryVolatileWithPeers ordered@(Ordered low high sorted) peers = case peers of
+  NoPeers -> tryVolatile ordered
+  DensePeers pLow pHigh getPeer ->
+    if low < high && pLow == low && pHigh == high
+      then
+        runST
+          ( stBind
+              (newSTArray (high - low) 0)
+              ( \assigned ->
+                  stBind
+                    (denseVolatileLoop (DenseAllocCtx IS.empty low high getPeer assigned) initialAssignment sorted)
+                    ( \res -> case res of
+                        Nothing -> stReturn Nothing
+                        Just (Assignment changes _ _ _ _) -> stReturn (Just (Allocation (homeTable low high changes) 0 0))
+                    )
+              )
+          )
+      else tryVolatile ordered
+  SparsePeers peerMap ->
+    let go state assigned entries =
+          seq
+            state
+            ( seq
+                assigned
+                ( case state of
+                    Assignment changes NoSpills 0 _ _ -> case entries of
+                      [] -> Just (Allocation (homeTable low high changes) 0 0)
+                      entry@(Entry v (Interval _ _ fp _ _)) : more ->
+                        let copyHint = case IM.lookup v peerMap of
+                              Nothing -> 0
+                              Just ps -> sparseCopyHint (if fp then 33 else 1) assigned ps
+                            next@(Assignment ch _ _ _ _) = assignHomeHinted IS.empty copyHint state entry
+                            assigned1 = recordSparseHome v ch assigned
+                         in seq next (seq assigned1 (go next assigned1 more))
+                    _ -> Nothing
+                )
+            )
+     in go initialAssignment IM.empty sorted
+
+tryVolatileUnbiased :: Ordered -> Maybe Allocation
+tryVolatileUnbiased (Ordered low high sorted) =
+  let go state entries = case state of
+        Assignment changes NoSpills 0 _ _ -> case entries of
+          [] -> Just (Allocation (homeTable low high changes) 0 0)
+          Entry v (Interval s e fp c _) : more ->
+            go (assignHome IS.empty state (Entry v (Interval s e fp c 0))) more
+        _ -> Nothing
+   in go initialAssignment sorted
 
 allocate :: MachineFunction -> Allocation
 allocate fn = allocateRanges (ranges fn)

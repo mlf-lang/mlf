@@ -128,35 +128,73 @@ binary tmp dst ty op x y =
         LSRem -> signedInput
         _ -> input
       finish = if needsMask then truncNarrow w result d else []
-   in case at tmp ty x of
-        Input a ca ->
-          L.append
-            ca
-            ( case immediateBin op ty d a y of
-                Just i -> i : finish
-                Nothing -> case bt (tmp - 3) ty y of
-                  Input b cb ->
-                    let emit i = i : finish
-                     in L.append
-                          cb
-                          ( case op of
-                              LAdd -> emit (Alu MAdd d a b)
-                              LSub -> emit (Alu MSub d a b)
-                              LMul -> emit (Alu MMul d a b)
-                              LSDiv -> emit (DivRem MDivQuot d a b)
-                              LSRem -> emit (DivRem MDivRem d a b)
-                              LAnd -> emit (Alu MAnd d a b)
-                              LOr -> emit (Alu MOr d a b)
-                              LXor -> emit (Alu MXor d a b)
-                              LShl -> emit (ShiftVar MShl d a b)
-                              LAShr -> emit (ShiftVar MSar d a b)
-                              LLShr -> emit (ShiftVar MShr d a b)
-                              LFAdd -> emit (FAlu MFAdd d a b)
-                              LFSub -> emit (FAlu MFSub d a b)
-                              LFMul -> emit (FAlu MFMul d a b)
-                              LFDiv -> emit (FAlu MFDiv d a b)
-                          )
-            )
+      commutativeImm = case op of
+        LAdd -> True
+        LMul -> True
+        LAnd -> True
+        LOr -> True
+        LXor -> True
+        _ -> False
+      encodableImm val = case val of
+        LImm n -> validImm ty (if w == 64 then n else mask ty n)
+        _ -> False
+   in if commutativeImm && L.not (encodableImm y) && encodableImm x
+        then case input tmp ty y of
+          Input b cb -> case immediateBin op ty d b x of
+            Just i -> L.append cb (i : finish)
+            Nothing -> case input (tmp - 3) ty x of
+              Input a ca ->
+                let mOp = case op of
+                      LAdd -> MAdd
+                      LMul -> MMul
+                      LAnd -> MAnd
+                      LOr -> MOr
+                      _ -> MXor
+                 in L.append cb (L.append ca (Alu mOp d a b : finish))
+        else case at tmp ty x of
+          Input a ca ->
+            L.append
+              ca
+              ( case immediateBin op ty d a y of
+                  Just i -> i : finish
+                  Nothing -> case bt (tmp - 3) ty y of
+                    Input b cb ->
+                      let emit i = i : finish
+                       in L.append
+                            cb
+                            ( case op of
+                                LAdd -> emit (Alu MAdd d a b)
+                                LSub -> emit (Alu MSub d a b)
+                                LMul -> emit (Alu MMul d a b)
+                                LSDiv -> emit (DivRem MDivQuot d a b)
+                                LSRem -> emit (DivRem MDivRem d a b)
+                                LAnd -> emit (Alu MAnd d a b)
+                                LOr -> emit (Alu MOr d a b)
+                                LXor -> emit (Alu MXor d a b)
+                                LShl -> emit (ShiftVar MShl d a b)
+                                LAShr -> emit (ShiftVar MSar d a b)
+                                LLShr -> emit (ShiftVar MShr d a b)
+                                LFAdd -> emit (FAlu MFAdd d a b)
+                                LFSub -> emit (FAlu MFSub d a b)
+                                LFMul -> emit (FAlu MFMul d a b)
+                                LFDiv -> emit (FAlu MFDiv d a b)
+                            )
+              )
+
+commuteCmp :: LowCmp -> LowCmp
+commuteCmp op = case op of
+  LEq -> LEq
+  LNe -> LNe
+  LSLt -> LSGt
+  LSGt -> LSLt
+  LSLe -> LSGe
+  LSGe -> LSLe
+  LULt -> LUGt
+  LUGt -> LULt
+  LULe -> LUGe
+  LUGe -> LULe
+  LFOEq -> LFOEq
+  LFOLt -> LFOLt
 
 intCondition :: LowCmp -> Cond
 intCondition op = case op of
@@ -194,20 +232,20 @@ comparison tmp dst ty op x y =
               readValue = if signed then signedInput else input
               cond = intCondition op
               immOK = bitWidth ty >= 32 || L.not signed
-           in case readValue tmp ty x of
-                Input a ca ->
-                  let normal = case readValue (tmp - 3) ty y of
-                        Input b cb -> L.append cb [ICmp cond d a b]
-                   in L.append
-                        ca
-                        ( case y of
-                            LImm n ->
-                              let imm = if bitWidth ty == 64 then n else mask ty n
-                               in if immOK && validImm ty imm
-                                    then [ICmpImm cond d a imm]
-                                    else normal
-                            _ -> normal
-                        )
+              encodableCmpImm val = case val of
+                LImm n ->
+                  let imm = if bitWidth ty == 64 then n else mask ty n
+                   in if immOK && validImm ty imm then Just imm else Nothing
+                _ -> Nothing
+           in case encodableCmpImm y of
+                Just imm -> case readValue tmp ty x of
+                  Input a ca -> L.append ca [ICmpImm cond d a imm]
+                Nothing -> case encodableCmpImm x of
+                  Just imm -> case readValue tmp ty y of
+                    Input b cb -> L.append cb [ICmpImm (intCondition (commuteCmp op)) d b imm]
+                  Nothing -> case readValue tmp ty x of
+                    Input a ca -> case readValue (tmp - 3) ty y of
+                      Input b cb -> L.append ca (L.append cb [ICmp cond d a b])
 
 overflow :: Int -> Int -> Int -> LowBin -> LowValue -> LowValue -> Either String [MachineInst]
 overflow tmp dst flag op x y =

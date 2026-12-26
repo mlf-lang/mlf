@@ -11,6 +11,7 @@
 module Bootstrap.NCG.X86_64.Layout where
 
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.NCG.X86_64.Fixup as F
 import Bootstrap.NCG.X86_64.Physical
 import qualified Bootstrap.Std as L
@@ -111,6 +112,7 @@ instEscapesRsp inst = case inst of
   XCmpRM _ _ _ -> False
   XSubRM _ _ _ -> False
   XOrMR _ _ s -> isRspReg s
+  XOrMRIdx _ _ _ _ s -> isRspReg s
   XTest _ _ -> False
   XAddI _ _ -> False
   XSubI _ _ -> False
@@ -161,6 +163,56 @@ instEscapesRsp inst = case inst of
   XCvttsd2si _ _ -> False
   XMovqToXmm _ s -> isRspReg s
   XMovqFromXmm _ _ -> False
+
+-- Zero-allocation scalar pre-scan:
+--   0 -> no aligned 64-bit [rsp+off] reload anywhere (skip IntSet + SlotState)
+--   1 -> has [rsp+off] reload, RSP never escapes
+--   2 -> has [rsp+off] reload, RSP escapes
+scanFast :: Bool -> Bool -> [X64Inst] -> Int
+scanFast hasLoad esc xs =
+  seq
+    hasLoad
+    ( seq
+        esc
+        ( case xs of
+            [] -> if hasLoad then (if esc then 2 else 1) else 0
+            i : rest ->
+              let hasLoad1 =
+                    if hasLoad
+                      then True
+                      else case i of
+                        XLoad 64 _ (R 4) off -> off >= 0 && andInt off 7 == 0
+                        _ -> False
+                  esc1 = if esc then True else instEscapesRsp i
+               in if hasLoad1 && esc1
+                    then 2
+                    else scanFast hasLoad1 esc1 rest
+        )
+    )
+
+-- Exact set of labels targeted by any surviving branch after fallthrough
+-- elision. Only invoked on functions that actually have [rsp+off] reloads.
+-- Unreferenced XLabels remain in the stream (preserving MachineVerify's
+-- entry-prologue latch) while preserving SlotState across fallthrough edges.
+scanRefs :: IntSet -> [X64Inst] -> IntSet
+scanRefs refs xs =
+  seq
+    refs
+    ( case xs of
+        [] -> refs
+        XJcc _ a : XJmp b : XLabel next : more ->
+          let refs1 =
+                if a == next
+                  then if b == next then refs else IS.insert b refs
+                  else if b == next then IS.insert a refs else IS.insert b (IS.insert a refs)
+           in scanRefs refs1 (XLabel next : more)
+        XJmp a : XLabel next : more ->
+          let refs1 = if a == next then refs else IS.insert a refs
+           in scanRefs refs1 (XLabel next : more)
+        XJcc _ a : rest -> scanRefs (IS.insert a refs) rest
+        XJmp a : rest -> scanRefs (IS.insert a refs) rest
+        _ : rest -> scanRefs refs rest
+    )
 
 -- Strict 1-argument tail-recursive whole-function RSP escape pre-scan.
 anyInstEscapesRsp :: [X64Inst] -> Bool
@@ -337,6 +389,11 @@ stepSlots inst state = case inst of
     _ -> case state of
       SlotState True _ _ -> clearAll state
       _ -> state
+  XOrMRIdx base _ _ _ _ -> case base of
+    R 4 -> clearAll state
+    _ -> case state of
+      SlotState True _ _ -> clearAll state
+      _ -> state
   XTest _ _ -> state
   XAddI d _ -> killReg d state
   XSubI d _ -> killReg d state
@@ -414,112 +471,164 @@ setsTestFlagsFor target inst = case inst of
   XXorI d _ -> samePhysReg d target
   _ -> False
 
+-- Fast zero-SlotState fallthrough pass for functions with no aligned 64-bit
+-- [rsp+off] reloads (the common case: avoids SlotState and IntSet allocation).
+fallthroughNoSpill :: [X64Inst] -> [X64Inst] -> [X64Inst]
+fallthroughNoSpill acc stream =
+  seq
+    acc
+    ( case stream of
+        [] -> acc
+        XTest a b : rest ->
+          let redundant =
+                samePhysReg a b
+                  && ( case acc of
+                         prev : _ -> setsTestFlagsFor a prev
+                         [] -> False
+                     )
+           in if redundant then fallthroughNoSpill acc rest else fallthroughNoSpill (XTest a b : acc) rest
+        XMov (R a) (R b) : rest ->
+          if a == b
+            then fallthroughNoSpill acc rest
+            else case rest of
+              XMov (R c) (R d) : more ->
+                if b == c && a == d && a /= 4 && b /= 4
+                  then fallthroughNoSpill (XMov (R a) (R b) : acc) more
+                  else fallthroughNoSpill (XMov (R a) (R b) : acc) rest
+              _ -> fallthroughNoSpill (XMov (R a) (R b) : acc) rest
+        XMovSD (XMM a) (XMM b) : rest ->
+          if a == b then fallthroughNoSpill acc rest else fallthroughNoSpill (XMovSD (XMM a) (XMM b) : acc) rest
+        XJcc c a : XJmp b : XLabel next : more ->
+          if a == next
+            then
+              if b == next
+                then fallthroughNoSpill acc (XLabel next : more)
+                else fallthroughNoSpill (XJcc (inverse c) b : acc) (XLabel next : more)
+            else
+              if b == next
+                then fallthroughNoSpill (XJcc c a : acc) (XLabel next : more)
+                else fallthroughNoSpill (XJcc c a : acc) (XJmp b : XLabel next : more)
+        XJmp a : XLabel next : more ->
+          if a == next
+            then fallthroughNoSpill acc (XLabel next : more)
+            else fallthroughNoSpill (XJmp a : acc) (XLabel next : more)
+        i : rest -> fallthroughNoSpill (i : acc) rest
+    )
+
 -- Remove explicit jumps to the next block, invert conditional jumps
 -- whose taken target is the next block, drop redundant 64-bit GP and
 -- XMM self-copies, drop redundant XTest after flag-identical bitwise ALU,
 -- and eliminate or downgrade redundant 64-bit stack reloads whose slot
 -- value is still live in a physical register (without removing original
 -- stores, altering RFLAGS, or polluting 32-bit E views).
--- Strict tail-recursive accumulation (3 args <= 4) keeps stack usage O(1).
+-- Strict tail-recursive accumulation (<= 4 args) keeps stack usage O(1).
 fallthrough :: [X64Inst] -> [X64Inst]
 fallthrough instructions =
-  let initState = SlotState (anyInstEscapesRsp instructions) 0 []
-   in seq initState (L.reverse (go [] initState instructions))
-  where
-    push acc st x rest =
-      let next = x : acc
-          st1 = stepSlots x st
-       in seq next (seq st1 (go next st1 rest))
-    go acc st@(SlotState _ _ slots) stream = case stream of
-      [] -> acc
-      XTest a b : rest ->
-        let redundant =
-              samePhysReg a b
-                && ( case acc of
-                       prev : _ -> setsTestFlagsFor a prev
-                       [] -> False
-                   )
-         in if redundant then go acc st rest else push acc st (XTest a b) rest
-      XMov (R a) (R b) : rest ->
-        if a == b
-          then go acc st rest
-          else case rest of
-            XMov (R c) (R d) : more ->
-              if b == c && a == d && a /= 4 && b /= 4
-                then push acc st (XMov (R a) (R b)) more
-                else push acc st (XMov (R a) (R b)) rest
-            _ -> push acc st (XMov (R a) (R b)) rest
-      XMovSD (XMM a) (XMM b) : rest ->
-        if a == b then go acc st rest else push acc st (XMovSD (XMM a) (XMM b)) rest
-      inst@(XLoad 64 d (R 4) off) : rest ->
-        if off >= 0 && andInt off 7 == 0
-          then case d of
-            R dn ->
-              if dn == 4
-                then push acc st inst rest
-                else
-                  let b = shiftLInt 1 dn
-                      mask = lookupSlot off slots
-                   in if mask /= 0
-                        then
-                          if andInt mask b /= 0
-                            then go acc st rest
-                            else
-                              let gpMask = andInt mask 65535
-                               in if gpMask /= 0
-                                    then
-                                      let src = countTrailingZerosInt gpMask
-                                          next = XMov (physR dn) (physR src) : acc
-                                          st1 = addSlotBit off b st
-                                       in seq next (seq st1 (go next st1 rest))
-                                    else
-                                      let next = inst : acc
-                                          st1 = addSlotBit off b st
-                                       in seq next (seq st1 (go next st1 rest))
-                        else
-                          let next = inst : acc
-                              st1 = addSlotBit off b st
-                           in seq next (seq st1 (go next st1 rest))
-            XMM dn ->
-              let b = shiftLInt 1 (16 + dn)
-                  mask = lookupSlot off slots
-               in if mask /= 0
+  let scanCode = scanFast False False instructions
+   in if scanCode == 0
+        then L.reverse (fallthroughNoSpill [] instructions)
+        else
+          let refs = scanRefs IS.empty instructions
+              initState = SlotState (scanCode == 2) 0 []
+              push acc st x rest =
+                let next = x : acc
+                    st1 = stepSlots x st
+                 in seq next (seq st1 (go next st1 rest))
+              go acc st@(SlotState _ _ slots) stream = case stream of
+                [] -> acc
+                XLabel l : rest ->
+                  let next = XLabel l : acc
+                      st1 = if IS.member l refs then clearAll st else st
+                   in seq next (seq st1 (go next st1 rest))
+                XTest a b : rest ->
+                  let redundant =
+                        samePhysReg a b
+                          && ( case acc of
+                                 prev : _ -> setsTestFlagsFor a prev
+                                 [] -> False
+                             )
+                   in if redundant then go acc st rest else push acc st (XTest a b) rest
+                XMov (R a) (R b) : rest ->
+                  if a == b
+                    then go acc st rest
+                    else case rest of
+                      XMov (R c) (R d) : more ->
+                        if b == c && a == d && a /= 4 && b /= 4
+                          then push acc st (XMov (R a) (R b)) more
+                          else push acc st (XMov (R a) (R b)) rest
+                      _ -> push acc st (XMov (R a) (R b)) rest
+                XMovSD (XMM a) (XMM b) : rest ->
+                  if a == b then go acc st rest else push acc st (XMovSD (XMM a) (XMM b)) rest
+                inst@(XLoad 64 d (R 4) off) : rest ->
+                  if off >= 0 && andInt off 7 == 0
+                    then case d of
+                      R dn ->
+                        if dn == 4
+                          then push acc st inst rest
+                          else
+                            let b = shiftLInt 1 dn
+                                mask = lookupSlot off slots
+                             in if mask /= 0
+                                  then
+                                    if andInt mask b /= 0
+                                      then go acc st rest
+                                      else
+                                        let gpMask = andInt mask 65535
+                                         in if gpMask /= 0
+                                              then
+                                                let src = countTrailingZerosInt gpMask
+                                                    next = XMov (physR dn) (physR src) : acc
+                                                    st1 = addSlotBit off b st
+                                                 in seq next (seq st1 (go next st1 rest))
+                                              else
+                                                let next = inst : acc
+                                                    st1 = addSlotBit off b st
+                                                 in seq next (seq st1 (go next st1 rest))
+                                  else
+                                    let next = inst : acc
+                                        st1 = addSlotBit off b st
+                                     in seq next (seq st1 (go next st1 rest))
+                      XMM dn ->
+                        let b = shiftLInt 1 (16 + dn)
+                            mask = lookupSlot off slots
+                         in if mask /= 0
+                              then
+                                if andInt mask b /= 0
+                                  then go acc st rest
+                                  else
+                                    let fpMask = unsignedShiftRInt mask 16
+                                     in if fpMask /= 0
+                                          then
+                                            let src = countTrailingZerosInt fpMask
+                                                next = XMovSD (physXMM dn) (physXMM src) : acc
+                                                st1 = addSlotBit off b st
+                                             in seq next (seq st1 (go next st1 rest))
+                                          else
+                                            let next = inst : acc
+                                                st1 = addSlotBit off b st
+                                             in seq next (seq st1 (go next st1 rest))
+                              else
+                                let next = inst : acc
+                                    st1 = addSlotBit off b st
+                                 in seq next (seq st1 (go next st1 rest))
+                      _ -> push acc st inst rest
+                    else push acc st inst rest
+                XJcc c a : XJmp b : XLabel next : more ->
+                  if a == next
                     then
-                      if andInt mask b /= 0
-                        then go acc st rest
-                        else
-                          let fpMask = unsignedShiftRInt mask 16
-                           in if fpMask /= 0
-                                then
-                                  let src = countTrailingZerosInt fpMask
-                                      next = XMovSD (physXMM dn) (physXMM src) : acc
-                                      st1 = addSlotBit off b st
-                                   in seq next (seq st1 (go next st1 rest))
-                                else
-                                  let next = inst : acc
-                                      st1 = addSlotBit off b st
-                                   in seq next (seq st1 (go next st1 rest))
+                      if b == next
+                        then go acc st (XLabel next : more)
+                        else push acc st (XJcc (inverse c) b) (XLabel next : more)
                     else
-                      let next = inst : acc
-                          st1 = addSlotBit off b st
-                       in seq next (seq st1 (go next st1 rest))
-            _ -> push acc st inst rest
-          else push acc st inst rest
-      XJcc c a : XJmp b : XLabel next : more ->
-        if a == next
-          then
-            if b == next
-              then go acc (clearAll st) (XLabel next : more)
-              else push acc st (XJcc (inverse c) b) (XLabel next : more)
-          else
-            if b == next
-              then push acc st (XJcc c a) (XLabel next : more)
-              else push acc st (XJcc c a) (XJmp b : XLabel next : more)
-      XJmp a : XLabel next : more ->
-        if a == next
-          then go acc (clearAll st) (XLabel next : more)
-          else push acc st (XJmp a) (XLabel next : more)
-      i : rest -> push acc st i rest
+                      if b == next
+                        then push acc st (XJcc c a) (XLabel next : more)
+                        else push acc st (XJcc c a) (XJmp b : XLabel next : more)
+                XJmp a : XLabel next : more ->
+                  if a == next
+                    then go acc st (XLabel next : more)
+                    else push acc st (XJmp a) (XLabel next : more)
+                i : rest -> push acc st i rest
+           in seq refs (seq initState (L.reverse (go [] initState instructions)))
 
 positionBranches :: [X64Inst] -> Either String F.Positioned
 positionBranches = F.positionBranches

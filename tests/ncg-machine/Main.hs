@@ -3275,15 +3275,27 @@ codegen6A2Checks =
       ftLateEscapeStoreImm = keepsLoadAfterLateEscape (X64.XStoreImm 64 X64.rcx 0 2)
       ftLateEscapeStore = keepsLoadAfterLateEscape (X64.XStore 64 X64.rdx X64.rcx 0)
       ftLateEscapeOrMR = keepsLoadAfterLateEscape (X64.XOrMR X64.rcx 0 X64.rdx)
+      ftLateEscapeOrMRIdx = keepsLoadAfterLateEscape (X64.XOrMRIdx X64.rcx X64.rbx 8 0 X64.rdx)
       ftNoEscapeHeapStore = case X86Layout.fallthrough [X64.XStore 64 X64.rbx X64.rsp 0, X64.XStore 64 X64.rcx X64.rax 0, X64.XLoad 64 X64.rdx X64.rsp 0, X64.XRet] of
         [_, _, X64.XMov (X64.R 2) (X64.R 3), X64.XRet] -> True
         _ -> False
+      ftJoinLabelClears =
+        let out = X86Layout.fallthrough [X64.XStore 64 X64.rax X64.rsp 16, X64.XLabel 7, X64.XLoad 64 X64.rdx X64.rsp 16, X64.XJcc X64.CNE 7, X64.XRet]
+            isLoad i = case i of
+              X64.XLoad 64 (X64.R 2) (X64.R 4) 16 -> True
+              _ -> False
+         in L.any isLoad out
+      ftUnrefLabelPreserves =
+        case X86Layout.fallthrough [X64.XStore 64 X64.rax X64.rsp 16, X64.XJcc X64.CE 9, X64.XJmp 7, X64.XLabel 7, X64.XLoad 64 X64.rdx X64.rsp 16, X64.XRet, X64.XLabel 9, X64.XRet] of
+          [X64.XStore 64 (X64.R 0) (X64.R 4) 16, X64.XJcc X64.CE 9, X64.XLabel 7, X64.XMov (X64.R 2) (X64.R 0), X64.XRet, X64.XLabel 9, X64.XRet] -> True
+          _ -> False
       ftOk =
         ftSame
           && ftCrossJcc
           && ftFp
           && ftDoubleLoad
-          && keepsLoad (X64.XLabel 7)
+          && ftJoinLabelClears
+          && ftUnrefLabelPreserves
           && keepsLoad (X64.XCallSym "ext")
           && keepsLoad (X64.XSubI X64.rsp 16)
           && keepsLoad (X64.XStoreImm 64 X64.rsp 16 0)
@@ -3294,6 +3306,7 @@ codegen6A2Checks =
           && ftLateEscapeStoreImm
           && ftLateEscapeStore
           && ftLateEscapeOrMR
+          && ftLateEscapeOrMRIdx
           && ftNoEscapeHeapStore
       -- 2. XCmpI reg 0 -> XTest reg reg, direct spill load in lowerAluImm/lowerShiftImm,
       --    and 64-bit VInt XCmpRM vs 32-bit VE safety.
@@ -3473,24 +3486,66 @@ codegen6A2Checks =
                   LowBlock 1 [] [] (LRet [LReg 0]),
                   LowBlock 2 [] [LBin 3 LI64 LSub (LReg 1) (LImm 1)] (LTail (LSymbol "arm64SelfCopyLoop") [(LI64, LReg 0), (LI64, LReg 3)])
                 ]
-            singleMove (M.MachineBlock _ body _) =
-              L.all
-                ( \i -> case i of
-                    M.Parallel pairs -> L.length pairs == 1
-                    _ -> True
-                )
-                body
-            hasExpectedMove (M.MachineBlock _ body _) =
-              L.any
-                ( \i -> case i of
-                    M.Parallel [(VInt 1, M.Reg (VInt 3))] -> True
-                    _ -> False
-                )
-                body
-         in case Select.selectFunction fn of
-              Right (M.MachineFunction _ _ _ blks) -> L.all singleMove blks && L.any hasExpectedMove blks
-              Left _ -> False
-   in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk && arm64SelfCopyDropOk
+            fnBarrier =
+              LowFunction
+                "arm64SelfCopyBarrier"
+                True
+                [(0, LI64), (1, LI64)]
+                [LI64]
+                [ LowBlock 0 [] [LCmp 2 LI64 LEq (LReg 1) (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+                  LowBlock 1 [] [] (LRet [LReg 0]),
+                  LowBlock 2 [] [LCall [(3, LI64)] (LSymbol "ext_step") [(LI64, LReg 1)]] (LTail (LSymbol "arm64SelfCopyBarrier") [(LI64, LReg 0), (LI64, LReg 3)])
+                ]
+            noParallel (M.MachineBlock _ body _) =
+              L.all (\i -> case i of M.Parallel _ -> False; _ -> True) body
+            hasInPlaceSub (M.MachineBlock _ body _) =
+              L.any (\i -> case i of M.Native (ASubI (VInt 1) (VInt 1) 1) -> True; _ -> False) body
+            hasSingleParallel (M.MachineBlock _ body _) =
+              L.any (\i -> case i of M.Parallel [(VInt 1, M.Reg (VInt 3))] -> True; _ -> False) body
+         in case (Select.selectFunction fn, Select.selectFunction fnBarrier) of
+              (Right (M.MachineFunction _ _ _ blks), Right (M.MachineFunction _ _ _ bBar)) ->
+                L.all noParallel blks && L.any hasInPlaceSub blks && L.any hasSingleParallel bBar
+              _ -> False
+      arm64Pr6dOk =
+        let -- Two-tier ABI hints keep (x0,x1,x2) unrotated at entry even when
+            -- a cold branch passes (opcode, x0, x1) to a tail call.
+            fnApplyLike =
+              LowFunction
+                "arm64_apply_like"
+                True
+                [(0, LI64), (1, LI64), (2, LI64)]
+                [LI64]
+                [ LowBlock 0 [] [LCmp 3 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+                  LowBlock 1 [] [] (LTail (LSymbol "fast_apply2") [(LI64, LReg 0), (LI64, LReg 1), (LI64, LReg 2)]),
+                  LowBlock 2 [] [] (LTail (LSymbol "prim2") [(LI64, LImm 50), (LI64, LReg 0), (LI64, LReg 1)])
+                ]
+            -- Left-immediate commutation: 1 < x and 7 + x use ACmpI / AAddI directly.
+            fnLeftImm =
+              LowFunction
+                "arm64_left_imm"
+                True
+                [(0, LI64)]
+                [LI64]
+                [ LowBlock
+                    0
+                    []
+                    [ LCmp 1 LI64 LSLt (LImm 1) (LReg 0),
+                      LBin 2 LI64 LAdd (LImm 7) (LReg 0),
+                      LSelect 3 LI64 (LReg 1) (LReg 2) (LReg 0)
+                    ]
+                    (LRet [LReg 3])
+                ]
+            startsClean xs = case xs of
+              ALabel 0 : ACBZ (X 0) _ : _ -> True
+              ALabel 0 : ACBNZ (X 0) _ : _ -> True
+              ALabel 0 : ACmpI (X 0) 0 : _ -> True
+              _ -> False
+            hasCmpI1 xs = L.any (\i -> case i of ACmpI _ 1 -> True; _ -> False) xs
+            hasAddI7 xs = L.any (\i -> case i of AAddI _ _ 7 -> True; _ -> False) xs
+         in case (lowerFunction fnApplyLike, lowerFunction fnLeftImm) of
+              (Right codeApply, Right codeImm) -> startsClean codeApply && hasCmpI1 codeImm && hasAddI7 codeImm
+              _ -> False
+   in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk && arm64SelfCopyDropOk && arm64Pr6dOk
 
 main :: IO ()
 main = do

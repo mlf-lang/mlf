@@ -81,6 +81,7 @@ instruction i = case i of
   XCmpRM d b disp -> seq (reg d) (seq (reg b) (force disp))
   XSubRM d b disp -> seq (reg d) (seq (reg b) (force disp))
   XOrMR b disp s -> seq (reg b) (seq disp (reg s))
+  XOrMRIdx b idx sc disp s -> seq (reg b) (seq (reg idx) (seq sc (seq disp (reg s))))
   XTest a b -> seq (reg a) (reg b)
   XAddI d n -> seq (reg d) (force n)
   XSubI d n -> seq (reg d) (force n)
