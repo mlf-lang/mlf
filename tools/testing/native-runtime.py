@@ -541,6 +541,55 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     run_probe(unary, [], "asan-ubsan", overrides={"MLF_NURSERY": "0"}, strip_gc=True)
     checks += 1
 
+    # 1b. #495 Phase 2 Tier-1 MSM1 stack-map parser, C<->MLF unwinder, reg_loc
+    # flush, stale-slot guard, and MLF_GC_VERIFY=2 hardware PROT_NONE oracle.
+    sm_expected = (
+        "runtime stackmap: MSM1 parser, Tier-1 C<->MLF unwind, "
+        "Phase 1A+2 composition and VERIFY=2 oracle passed\n"
+    )
+    for profile in ("compact", "o0", "asan-ubsan"):
+        sm_bin = out_dir / "bin" / f"runtime_stackmap_{profile}"
+        sm_bin.parent.mkdir(parents=True, exist_ok=True)
+        sm_cmd = [
+            clang,
+            *BASE_CFLAGS,
+            *PROFILES[profile],
+            "-fno-omit-frame-pointer",
+            "-DMLF_STACKMAP_TEST_HOOKS",
+            *dep_cflags,
+            str(ROOT / "tests/native/runtime_stackmap.c"),
+            str(RUNTIME_C),
+            *dep_libs,
+            "-o",
+            str(sm_bin),
+        ]
+        sm_res = subprocess.run(sm_cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+        if sm_res.returncode != 0:
+            raise RuntimeError(f"failed to compile runtime_stackmap ({profile}):\n{sm_res.stderr}")
+        sm_overrides = {"MLF_GC_VERIFY": "2", "MLF_STACKMAP": "1"}
+        if profile == "asan-ubsan":
+            sm_overrides["MLF_NURSERY_FORCE_ASAN"] = "1"
+        res = subprocess.run(
+            [str(sm_bin)],
+            capture_output=True,
+            text=True,
+            env=sanitize_env(profile, overrides=sm_overrides, strip_gc=True),
+            timeout=120,
+        )
+        if res.returncode != 0 or res.stdout != sm_expected:
+            raise AssertionError(
+                f"runtime_stackmap [{profile} VERIFY=2] failed: rc={res.returncode}\n"
+                f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+            )
+        checks += 1
+        if profile == "compact":
+            # Also verify explicit non-VERIFY production compact (MLF_STACKMAP=1)
+            # and MLF_STACKMAP=0 kill-switch.
+            for ov in ({"MLF_STACKMAP": "1"}, {"MLF_STACKMAP": "0"}):
+                run_probe(sm_bin, [], "compact", expected_code=0, expected_out=sm_expected,
+                          expected_err="", overrides=ov, strip_gc=True)
+                checks += 1
+
     # 2. Full runtime_nursery under self-hosted oldgen & GC_PRINT_STATS=1 contract
     nursery_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs, prefix="oldgen_")
     expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
