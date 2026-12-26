@@ -9743,6 +9743,264 @@ pr460TailWrapperChecks = do
     checkSpineErr "T10d R6 CJoinRec ptail error with bad param head lazy" "ptail" (IR.CJoinRec IR.JoinPure ((spJ, (IR.RepPtr, badBinder) : error "ptail", intLit 1) : error "jtail") (intLit 0))
     checkSpineErr "T10d R6 CJoinRec tail error after const row0" "jtail" (IR.CJoinRec IR.JoinPure ((badBinder, [(IR.RepPtr, badParamP)], intLit 1) : error "jtail") (intLit 0))
 
+sparseDemandChecks :: IO ()
+sparseDemandChecks = do
+  let box = appE (IR.CCon "Box")
+      high = name (maxBound - 2)
+  check "checked copy may consume the last available name" True $
+    case O.optimizeChecked (lamE high (box (IR.CVar high))) of
+      IR.CLam n IR.RepPtr body -> O.nameId n == 0 && O.sameStableInput body (box (IR.CVar n))
+      _ -> False
+  let partial = appE (lamE (name 2) (error "L")) (error "R")
+  first <- try (evaluate (O.scanDeclarations (\n _ -> n + 1) (0 :: H.Int) partial))
+    :: IO (Either ErrorCall H.Int)
+  check "declaration scan finishes function before argument" "L"
+    (either (takeWhile (/= '\n') . displayException) (const "no error") first)
+  let bad = name (error "unused worker identity")
+      worker = lamE (name 3) (intLit 1)
+      scoped body = letE bad worker body
+  forM_ [intLit 0, letE (name 4) (intLit 1) (intLit 0)] $ \body -> do
+    let (result, end) = O.runFresh (O.scopeSharedCalls True IM.empty (scoped body)) 500
+    check "unused scope entry leaves the binder ID lazy" True $
+      case result of
+        IR.CLet _ IR.RepPtr rhs b -> end == 500 && O.sameStableInput worker rhs && O.sameStableInput body b
+        _ -> False
+
+-- Only inspect the parent after visiting its children.
+sparseOrderChecks :: IO ()
+sparseOrderChecks = do
+  let firstError label expected value = do
+        result <- try (evaluate value) :: IO (Either ErrorCall H.Int)
+        check label expected (either (takeWhile (/= '\n') . displayException) show result)
+      x = name 7
+      leaf = intLit 0
+      arities = M.singleton "Box" (T.Just 1)
+      liftPass = O.LiftFields True arities
+      bad = IR.CCon (error "ctor")
+      bind rhs = letE x rhs
+      group rhs = letRecE [(x,rhs)]
+      env = O.ProjectionEnv IS.empty (IM.singleton 1 (O.CallableFields "Box" [T.Just (var 18)]))
+      chosen = caseE (var 1) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just x]) (IR.CVar x)]
+      noncase = bind (intLit 1) leaf
+      miss = O.Project (error "env")
+      partialCase = caseE (error "subject") [IR.CoreAlt (error "pattern") leaf]
+      outer (O.Fresh _) = 1 :: H.Int
+  forM_ [0,128] $ \depth -> do
+    let term = iterate (\f -> appE f leaf) partialCase !! depth
+    firstError ("arity subject before pattern at depth " ++ show depth) "subject"
+      (M.size (O.constructorArities term))
+  check "constructing a declaration round leaves the RHS lazy" 1 $
+    outer (O.stableDeclarationIterationsCachedWithTail O.indexedSpineUseClass M.empty 1 0
+      IS.empty IM.empty (bind (error "rhs") leaf))
+  firstError "constructing a lift checks the constructor" "ctor"
+    (outer (O.liftConstructorValue arities bad))
+  let partialBox = appE (IR.CCon "Box") (error "field")
+  check "constructing an unchecked lift leaves fields lazy" 1 $
+    outer (O.liftConstructorValue arities partialBox)
+  firstError "constructing a checked lift checks for closed fields" "field"
+    (outer (O.liftConstructorValueFor True arities partialBox))
+  forM_ [0,1,128] $ \fuel -> do
+    let label s = s ++ " at fuel " ++ show fuel
+        walk pass t = O.directWalk fuel pass t 500
+        end pass t = O.changeSeed 500 (walk pass t)
+    forM_ [("let",bind),("letrec",group)] $ \(kind,decl) -> do
+      firstError (label (kind ++ " checks bare constructor")) "ctor" $
+        end liftPass (decl bad leaf)
+      firstError (label (kind ++ " visits body before checking constructor")) "body" $
+        end liftPass (decl (appE bad leaf) (error "body"))
+      check (label (kind ++ " atomic fields need no replacement")) True $
+        case walk liftPass (decl (appE (IR.CCon "Box") leaf) leaf) of
+          O.NoChange -> True
+          _ -> False
+    check (label "non-case leaves projection environment lazy") True $
+      case walk miss noncase of O.NoChange -> True; _ -> False
+    firstError (label "subject before projection environment") "subject"
+      (end miss (caseE (error "subject") []))
+    firstError (label "alternatives before projection environment") "arm"
+      (end miss (caseE leaf [IR.CoreAlt (T.XDefaultPattern T.Nothing) (error "arm")]))
+  let underLams = foldr (\i -> lamE (name i)) noncase [100..227]
+  check "public projector crosses the stack boundary without a case" True $
+    case O.projectChanges (error "env") underLams 500 of O.NoProjection -> True; _ -> False
+  check "zero-name projection leaves the supply lazy" True $
+    case O.projectCase env chosen (error "prior") (error "seed") of
+      O.Projected _ _ -> True
+      _ -> False
+
+-- Compare the checked partition with both the full projector and an
+-- independent spelling of the surviving binders. The first case below
+-- becomes eligible only after projecting its subject.
+sparseOptimizeChecks :: IO ()
+sparseOptimizeChecks = do
+  sparseDemandChecks
+  sparseOrderChecks
+  let arities = M.fromList H.v_compareString [("Box", T.Just 1), ("Pack", T.Just 2)]
+      box x = appE (IR.CCon "Box") x
+      slot n = IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name n)]) (var n)
+      fallback = IR.CoreAlt (T.XDefaultPattern T.Nothing)
+      select x n = caseE x [slot n]
+      exposed = caseE (var 4)
+        [IR.CoreAlt (T.XConstructorPattern "Pack" [T.Just (name 30), T.Nothing]) (var 30)]
+      branch = caseE exposed [slot 31, fallback (select (var 1) 32)]
+      -- Binding 3 uses a later member of its own group. Its second
+      -- field makes 4 callable-only, and its first field exposes 1.
+      group rhs tailTerm = letE (name 1) (box (intLit 6)) $
+        letRecE [(name 3,rhs),(name 4,IR.mkApp (IR.CCon "Pack") [var 1,appE (var 80) (var 3)])] $
+        letE (name 5) (caseE (var 1) [fallback (var 3)]) $
+        letE (name 6) (lamE (name 33) (select (var 33) 34)) $
+        letE (name 7) (select (var 6) 35) tailTerm
+      term = group branch (select (var 1) 36)
+      copied i = let n = T.XName i "native" in letE n (intLit 6) (IR.CVar n)
+      expected = group (copied 501) (copied 502)
+      compareWalk label input output end marked = do
+        let O.ProjectionFacts facts candidates = O.projectionFacts True True True arities IM.empty input
+            pass = O.ProjectSpine (O.ProjectionEnv IS.empty facts) candidates
+            (actual, after) = O.runFresh (O.sparseFresh pass input) 500
+            (full, fullEnd) = O.runFresh (O.projectConstructorsInt facts input) 500
+        check (label ++ " marks only positive direct RHSs") marked (IS.toAscList candidates)
+        check (label ++ " preserves discarded arm and tail supply") (end,end) (after,fullEnd)
+        check (label ++ " inner before outer and exact identities") True
+          (O.sameStableInput actual full && O.sameStableInput actual output)
+  compareWalk "recursive group" term expected 503 [3]
+  let factory x = appE (var 81) (lamE (name 82)
+        (foldr (\i -> letE (name i) (intLit i)) x [100..120]))
+      O.ProjectionFacts snapshot _ = O.projectionFacts True True True arities IM.empty term
+  compareWalk "factory" (factory term) (factory expected) 503 [3]
+  -- Exercise the original open-module API, including arbitrary row metadata
+  -- and the prior projection that projectCase must leave lazy on a hit.
+  let env = O.ProjectionEnv IS.empty snapshot
+      chosen = select (var 1) 42
+      hit p = case p of
+        O.Projected value 501 -> O.sameStableInput value (copied 500)
+        _ -> False
+  check "public projection miss" True $
+    case O.projectChanges env (intLit 0) 500 of O.NoProjection -> True; _ -> False
+  check "public projection miss leaves the fresh supply lazy" True $
+    case O.projectChanges env (intLit 0) (error "seed") of O.NoProjection -> True; _ -> False
+  forM_ [0,1,128] $ \fuel ->
+    check "projection miss across app and join keeps the supply lazy" True $
+      case O.directWalk fuel (O.Project env)
+             (appE (intLit 1) (IR.CJoin IR.JoinPure (name 43) [] (intLit 2) (intLit 0))) (error "seed") of
+        O.NoChange -> True
+        _ -> False
+  check "public projection hit" True (hit (O.projectChanges env chosen 500))
+  check "public case ignores superseded result" True
+    (hit (O.projectCase env chosen (error "discarded projection") 500))
+  check "public case keeps the previous lazy result on a miss" True $
+    case O.projectCase env (intLit 0) (O.Projected (error "unused payload") 499) 500 of
+      O.Projected _ 499 -> True
+      _ -> False
+  check "public generic binding rows" True $
+    case O.projectBindingsDirect env [(True, (), chosen)] 500 of
+      O.Projected [(True, (), v)] 501 -> O.sameStableInput v (copied 500)
+      _ -> False
+  check "public argument rows preserve order" True $
+    case O.projectArgsDirect env [chosen, intLit 3, chosen] 500 of
+      O.Projected [a, IR.CInt 3, b] 502 -> O.sameStableInput a (copied 500) && O.sameStableInput b (copied 501)
+      _ -> False
+  check "public alternative rows" True $
+    case O.projectAltsDirect env [fallback chosen] 500 of
+      O.Projected [IR.CoreAlt (T.XDefaultPattern T.Nothing) v] 501 -> O.sameStableInput v (copied 500)
+      _ -> False
+  check "selector is a tail ban only" True
+    (case IM.lookup 6 snapshot of T.Just O.FieldSelector -> True; _ -> False)
+  let nested x = letE (name 10) (letE (name 11) (box (intLit 6)) x) (var 10)
+  compareWalk "nested binding belongs to outer region"
+    (nested (select (var 11) 12)) (nested (copied 500)) 501 [10]
+  let original x = letE (name 13) (IR.mkApp (IR.CCon "Pack") [box (intLit 6),intLit 0])
+        (letE (name 14) x (select (var 14) 15))
+      extract = caseE (var 13)
+        [IR.CoreAlt (T.XConstructorPattern "Pack" [T.Just (name 16),T.Nothing]) (var 16)]
+      newName = T.XName 500 "native"
+  compareWalk "projection keeps the original snapshot" (original extract)
+    (original (letE newName (box (intLit 6)) (IR.CVar newName))) 501 [14]
+  -- No scan is required for a certified miss. An unowned full traversal
+  -- must still handle a reference whose fact occurs later in the tree.
+  let noChange pass x = case O.sparseChanges pass x 500 of
+        O.NoChange -> True
+        O.Changed _ _ -> False
+      project = O.Project (O.ProjectionEnv IS.empty IM.empty)
+      skip = O.ProjectSpine (O.ProjectionEnv IS.empty snapshot) IS.empty
+      late x = letE (name 20) x (letE (name 21) (box (intLit 6)) (var 20))
+      raw = late (select (var 21) 22)
+      allFacts = O.collectConstructorFactsInt True arities IM.empty raw
+      (unowned, lastId) = O.runFresh (O.projectConstructorsInt allFacts raw) 500
+  check "skip does not enter the RHS" True
+    (noChange skip (letE (name 9) (error "negative RHS forced") (intLit 0)))
+  check "unowned projector retains late facts" True
+    (lastId == 501 && O.sameStableInput unowned (late (copied 500)))
+  let parity label pass input expectedEnd = do
+        let slow = O.directWalk 0 pass input 500
+        forM_ [1,2,127,128] $ \fuel ->
+          check (label ++ " at fuel " ++ show fuel) True $
+            case (slow, O.directWalk fuel pass input 500) of
+              (O.Changed x s,O.Changed y t) ->
+                s == expectedEnd && s == t && O.sameStableInput x y
+              _ -> False
+      markPass = O.ProjectSpine (O.ProjectionEnv IS.empty snapshot) (IS.singleton 3)
+      fullPass = O.Project (O.ProjectionEnv IS.empty snapshot)
+      nest depth x = foldr (\i body -> caseE (intLit i) [fallback body]) x [1..depth]
+      chain x = foldr (\i body -> if even i then letE (name i) (intLit i) body
+                                  else letRecE [(name i,intLit i)] body) x [1000..15999]
+      call i = appE (var 60) (var i)
+      lifted = letE (name 66) (box (call 67)) $
+        letRecE [(name 68,box (call 69)),(name 70,intLit 0)] (var 66)
+      twoFields = IR.mkApp (IR.CCon "Pack") [call 61,call 62]
+      ordered a b = O.sameStableInput a (call 61) && O.sameStableInput b (call 62)
+  check "public liftField" True $
+    case O.runFresh (O.liftField (call 61)) 500 of
+      (([(n, v)],IR.CVar use),501) -> O.nameId n == 500 && O.eqName n use && O.sameStableInput v (call 61)
+      _ -> False
+  forM_ [O.liftConstructorValue arities, O.liftConstructorValueFor True arities] $ \liftValue ->
+    check "public lifted field order" True $
+      case O.runFresh (liftValue twoFields) 500 of
+        (([(x,a),(y,b)],_),502) -> O.nameId x == 500 && O.nameId y == 501 && ordered a b
+        _ -> False
+  check "public lifted binding order" True $
+    case O.runFresh (O.liftConstructorBindingFor False arities (name 72,IR.RepPtr,twoFields)) 500 of
+      (((n,IR.RepPtr,_),[(_,IR.RepPtr,a),(_,IR.RepPtr,b)]),502) -> O.nameId n == 72 && ordered a b
+      _ -> False
+  check "public collection returns calls in traversal order" True $
+    case O.runFresh (O.collectScopeCalls (IM.singleton 60 1) IS.empty twoFields) 500 of
+      (([(x,a),(y,b)],_),502) -> O.nameId x == 500 && O.nameId y == 501 && ordered a b
+      _ -> False
+  parity "factory and discarded arm" markPass (factory term) 503
+  parity "first change in final RHS" markPass (chain term) 503
+  parity "tail starts replay" fullPass (chain (select (var 1) 40)) 501
+  parity "nested lift in reverse binding order" (O.LiftFields True arities) (chain lifted) 502
+  forM_ [127,128,129] $ \depth ->
+    parity "crossing into a case subject" fullPass (nest depth (select (var 1) 40)) 501
+  let events acc node = case node of
+        IR.CLet n _ _ _ -> O.nameId n : acc
+        IR.CLetRec _ _ -> -1 : acc
+        IR.CCase _ _ _ _ -> -2 : acc
+        _ -> error "unexpected scan event"
+      scanTree = IR.CJoinRec IR.JoinPure [(name 80,[],term)] $
+        IR.CJump (name 80) [nested branch,appE lifted (nest 130 chosen)]
+  forM_ [1,2,127,128] $ \fuel ->
+    check "bounded scans preserve declaration order across siblings"
+      (O.scanDirect 0 events [] scanTree) (O.scanDirect fuel events [] scanTree)
+  let deep f = foldl (\body i -> f i body) (intLit 0) [1..35000]
+      wide = [1..35000]
+      jump xs = IR.CJump (name 0) xs
+      passes = [O.LiftFields True arities, project, skip]
+      shapes = [ deep (\i b -> appE b (intLit i))
+               , deep (\i b -> letE (name i) (intLit i) b)
+               , deep (\i b -> IR.CJoin IR.JoinPure (name i) [] b (intLit i))
+               , deep (\i b -> caseE b [fallback (intLit i)])
+               , jump (map intLit wide)
+               , letRecE [(name i,intLit i) | i <- wide] (intLit 0)
+               , IR.CJoinRec IR.JoinPure [(name i,[],intLit i) | i <- wide] (intLit 0)
+               , caseE (intLit 0) (map (fallback . intLit) wide) ]
+  forM_ passes $ \pass -> forM_ shapes $ \shape ->
+    check "deep and wide no-op returns no replacement" True (noChange pass shape)
+  let right = foldl (\b i -> appE (intLit i) b) (select (var 1) 40) [1..35000]
+  parity "late case in a right-nested application" fullPass right 501
+  let prefix = map intLit wide
+      changed = jump (prefix ++ [select (var 1) 40, intLit 7, select (var 1) 41])
+      (rebuilt, end) = O.runFresh (O.projectConstructorsInt snapshot changed) 500
+  check "late list edits retain the prefix and intervening entries" True
+    (end == 502 && O.sameStableInput rebuilt (jump (prefix ++ [copied 500, intLit 7, copied 501])))
+
 wave3OptimizeChecks :: IO ()
 wave3OptimizeChecks = do
   -- 1. unwrapSingleUseFactory + split-library optimizeCheckedWithTrackedOrigins parity & surviving origins
@@ -9946,7 +10204,7 @@ wave3OptimizeChecks = do
   check "W3 spineCanSpecializeWith False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecializeWith IS.empty spSelf spSelfVal spSelfSpine)
 
 run :: IO ()
-run = useBitsChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
