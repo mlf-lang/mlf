@@ -1532,24 +1532,151 @@ prB3e2DirectExportChecks = do
     checkCond "zero stale references to old boxed adapter in statics" (not (any (elem oldBoxed . staticRefSyms) statics))
     verifyAll4Formats "ww-promoted" unit
 
-  -- 5. O(1) native stack stress: renamePromotedFn over a 20,000-instruction block under 2 MiB stack.
+  -- 5. Emission-time promotion covers partialWorker (remaining == 1 & > 1),
+  --    stateJob slow-path fallback, WW dead-vs-live adapter liveness, and
+  --    O(1) stack retargeting under 2 MiB stack (no post-pass LowIR rewrite).
   do
-    let nOps = 20000 :: Int64
-        buildOps i acc =
+    -- 5a. Partial applications (remaining == 1 -> .partial; remaining > 1 -> .layout)
+    --     of a 3-arg promoted worker keep derived helper names on mlf.worker.<id>.*
+    --     while targeting the promoted public symbol directly.
+    let p3 = nm 330 "p3"
+        a0 = nm 331 "a0"
+        a1 = nm 332 "a1"
+        a2 = nm 333 "a2"
+        p3Expr =
+          IR.CLetRec
+            [ ( p3,
+                IR.RepPtr,
+                IR.CLam a0 IR.RepInt
+                  $ IR.CLam a1 IR.RepInt
+                  $ IR.CLam a2 IR.RepInt
+                  $ prim2 T.PAddInt (prim2 T.PAddInt (IR.CVar a0) (IR.CVar a1)) (IR.CVar a2)
+              )
+            ]
+            (app2 (IR.CCon "Pair") (app1 (IR.CVar p3) (IR.CInt 1)) (app2 (IR.CVar p3) (IR.CInt 2) (IR.CInt 3)))
+        p3Body = Prep.prepareBody p3Expr stdTags stdGroups stdFacts Prep.emptyBindings
+        p3Entry = Prep.LibraryEntry "test_b3e2_part" 0 1 [] [(0, [])] [(0, p3)]
+        p3Unit = Prep.PreparedNativeUnit p3Body p3Entry
+        p3OldSym = HBase.unpack (W.symbol p3)
+    Lower.Lowered revP3Pairs p3Statics _ _ <-
+      expectRight
+        "foldNative partial-promoted"
+        (Lower.foldNative (\sigs acc fn -> T.Right ((sigs, fn) : acc)) [] p3Unit)
+    let p3Pairs = reverse revP3Pairs
+        p3Fns = map snd p3Pairs
+    p3Sigs <- case p3Pairs of
+      (s, _) : _ -> pure s
+      [] -> fail "PR-B3e-2 empty partial-promoted stream"
+    forM_ p3Fns $ \fn ->
+      expectRight ("verifyLow partial-promoted " ++ fnName fn) (NCG.validate p3Sigs fn)
+    checkCond "partial-promoted drops old private symbol from functions" (not (any ((== p3OldSym) . fnName) p3Fns))
+    checkCond "partial-promoted zero stale old worker refs in functions" (not (any (elem p3OldSym . fnRefSyms) p3Fns))
+    checkCond "partial-promoted zero stale old worker refs in statics" (not (any (elem p3OldSym . staticRefSyms) p3Statics))
+    checkCond
+      "partial-promoted .partial terminal targets test_b3e2_part_w_0"
+      (any (\fn -> fnName fn == p3OldSym ++ ".partial" && elem "test_b3e2_part_w_0" (fnRefSyms fn)) p3Fns)
+    checkCond
+      "partial-promoted .layout curry desc targets test_b3e2_part_w_0"
+      (any (\st@(Obj.Static sn _ _ _ _) -> HBase.unpack sn == p3OldSym ++ ".layout" && elem "test_b3e2_part_w_0" (staticRefSyms st)) p3Statics)
+    verifyAll4Formats "partial-promoted" p3Unit
+
+    -- 5b. Promoted ST worker: stateJob slow-path calls promoted symbol directly.
+    let stW = nm 340 "stW"
+        sn0 = nm 341 "sn0"
+        stExpr =
+          IR.CLetRec
+            [ ( stW,
+                IR.RepPtr,
+                IR.CLam sn0 IR.RepInt $
+                  prim3
+                    T.PIfThenElse
+                    (prim2 T.PLtInt (IR.CVar sn0) (IR.CInt 1))
+                    (app1 (IR.CPrim T.PSTReturn) (IR.CInt 0))
+                    (app1 (IR.CVar stW) (prim2 T.PSubInt (IR.CVar sn0) (IR.CInt 1)))
+              )
+            ]
+            (app1 (IR.CPrim T.PRunST) (app1 (IR.CVar stW) (IR.CInt 3)))
+        stBody = Prep.prepareBody stExpr stdTags stdGroups stdFacts Prep.emptyBindings
+        stEntry = Prep.LibraryEntry "test_b3e2_st" 0 1 [] [(0, [])] [(0, stW)]
+        stUnit = Prep.PreparedNativeUnit stBody stEntry
+        stOldSym = HBase.unpack (W.symbol stW)
+    Lower.Lowered revStPairs stStatics _ _ <-
+      expectRight
+        "foldNative state-promoted"
+        (Lower.foldNative (\sigs acc fn -> T.Right ((sigs, fn) : acc)) [] stUnit)
+    let stPairs = reverse revStPairs
+        stFns = map snd stPairs
+    stSigs <- case stPairs of
+      (s, _) : _ -> pure s
+      [] -> fail "PR-B3e-2 empty state-promoted stream"
+    forM_ stFns $ \fn ->
+      expectRight ("verifyLow state-promoted " ++ fnName fn) (NCG.validate stSigs fn)
+    checkCond "state-promoted drops old private symbol" (not (any ((== stOldSym) . fnName) stFns))
+    checkCond "state-promoted zero stale old worker refs in functions" (not (any (elem stOldSym . fnRefSyms) stFns))
+    checkCond "state-promoted zero stale old worker refs in statics" (not (any (elem stOldSym . staticRefSyms) stStatics))
+    checkCond
+      "stateJob slow path references promoted test_b3e2_st_w_0"
+      (any (\fn -> fnName fn == "mlf.st.worker.340" && elem "test_b3e2_st_w_0" (fnRefSyms fn)) stFns)
+    verifyAll4Formats "state-promoted" stUnit
+
+    -- 5c. Unexported WW worker: dead boxedAdapter omitted when only directly called,
+    --     kept live when referenced via escaping closure (EntryTable usedWorkers).
+    let wwDead = nm 350 "wwDead"
+        di = nm 351 "di"
+        dd = nm 352 "dd"
+        wwDeadRhs =
+          IR.CLam di IR.RepInt
+            $ IR.CLam dd IR.RepDouble
+            $ prim3
+              T.PIfThenElse
+              (prim2 T.PLtInt (IR.CVar di) (IR.CInt 1))
+              (IR.CVar dd)
+              (app2 (IR.CVar wwDead) (prim2 T.PSubInt (IR.CVar di) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar dd) (IR.CDouble 1.0)))
+        wwDeadOnlyUnit =
+          Prep.PreparedNativeUnit
+            (Prep.prepareBody (IR.CLetRec [(wwDead, IR.RepPtr, wwDeadRhs)] (app2 (IR.CVar wwDead) (IR.CInt 4) (IR.CDouble 0.0))) stdTags stdGroups stdFacts Prep.emptyBindings)
+            (Prep.FusedEntry False)
+        wwEscUnit =
+          Prep.PreparedNativeUnit
+            (Prep.prepareBody (IR.CLetRec [(wwDead, IR.RepPtr, wwDeadRhs)] (app2 (IR.CCon "Pair") (IR.CVar wwDead) (app2 (IR.CVar wwDead) (IR.CInt 4) (IR.CDouble 0.0)))) stdTags stdGroups stdFacts Prep.emptyBindings)
+            (Prep.FusedEntry False)
+        wwDeadSym = HBase.unpack (W.symbol wwDead)
+    Lower.Lowered deadPairs _ _ _ <-
+      expectRight "foldNative ww-dead" (Lower.foldNative (\_ acc fn -> T.Right (fn : acc)) [] wwDeadOnlyUnit)
+    checkCond "unreferenced WW boxedAdapter is omitted" (not (any ((== wwDeadSym) . fnName) deadPairs))
+    Lower.Lowered escPairs _ _ _ <-
+      expectRight "foldNative ww-escaped" (Lower.foldNative (\_ acc fn -> T.Right (fn : acc)) [] wwEscUnit)
+    checkCond "escaped WW boxedAdapter stays live" (any ((== wwDeadSym) . fnName) escPairs)
+
+    -- 5d. O(1) stack check on retargetWrapper + extractPromotedWrappers with 20,000 alias wrappers under 2 MiB stack.
+    let nWraps = 20000 :: Int64
+        mkWrap i =
+          LowFunction
+            (HBase.literal ("test_stress_w_" ++ show i))
+            True
+            [(0, LGc)]
+            [LGc]
+            [LowBlock 0 [] [] (LTail (LSymbol "mlf.worker.99") [(LGc, LReg 0)])]
+        buildWraps i acc =
           seq i
             $ seq acc
             $ if i < 0
               then acc
               else
-                let op = LCopy (i + 1) LPtr (LSymbol "mlf.worker.99")
-                    acc' = op : acc
-                 in seq op (seq acc' (buildOps (i - 1) acc'))
-        bigFn = LowFunction "mlf.worker.99" False [] [LPtr] [LowBlock 0 [] (buildOps (nOps - 1) []) (LRet [LReg nOps])]
-        promoted = BM.singleton "mlf.worker.99" "test_stress_w_0"
-        renamed = Lower.renamePromotedFn promoted bigFn
-        countNew = length [() | LCopy _ LPtr (LSymbol s) <- allInsts renamed, HBase.unpack s == "test_stress_w_0"]
-    checkCond "renamePromotedFn 20k renamed function name & public=True" (fnName renamed == "test_stress_w_0" && fnPublic renamed)
-    checkCond "renamePromotedFn 20k renamed all 20,000 LSymbol refs" (countNew == 20000)
+                let w = mkWrap i
+                    acc' = w : acc
+                 in seq w (seq acc' (buildWraps (i - 1) acc'))
+        allWraps = buildWraps (nWraps - 1) []
+        (prom, kept) = Lower.extractPromotedWrappers allWraps
+        retargetedCount =
+          length
+            [ ()
+            | fn <- kept,
+              LowFunction _ _ _ _ [LowBlock _ [] [] (LTail (LSymbol tgt) _)] <- [Lower.retargetWrapper prom fn],
+              HBase.unpack tgt == "test_stress_w_0"
+            ]
+    checkCond "extractPromotedWrappers 20k promotes slot 0" (BM.size prom == 1 && length kept == 19999)
+    checkCond "retargetWrapper 20k retargets all 19,999 aliases" (retargetedCount == 19999)
     pure ()
 
 prB3e3CaseAndHelperChecks :: IO ()
