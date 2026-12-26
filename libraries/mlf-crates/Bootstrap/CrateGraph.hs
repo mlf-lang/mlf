@@ -46,10 +46,12 @@ data ContractHashTable = ContractHashTable !Int !(IntMap [ContractHash])
 emptyContractHashTable :: ContractHashTable
 emptyContractHashTable = ContractHashTable 0 IM.empty
 
-data RebuiltMemo = RebuiltMemo !(Maybe RebuiltHash) !Int !(IntMap [RebuiltHash])
+-- Inventory and Scope each pin the empty value separately. The other
+-- slots are the two most recently used nonempty values, newest first.
+data RebuiltMemo = RebuiltMemo !(Maybe RebuiltHash) !(Maybe RebuiltHash) !(Maybe RebuiltHash)
 
 emptyRebuiltMemo :: RebuiltMemo
-emptyRebuiltMemo = RebuiltMemo Nothing 0 IM.empty
+emptyRebuiltMemo = RebuiltMemo Nothing Nothing Nothing
 
 data ReadsDigestEntry = ReadsDigestEntry !String !Int ![(String, String)] !EvidenceReadsMode
 
@@ -1752,28 +1754,6 @@ recordRebuilt identity reads value session = do
   hashed <- hashRebuiltValue value
   ioReturn (mapEither (\digest -> G.recordDigest identity reads Nothing digest Nothing session) hashed)
 
--- Retain only the preceding validated value in each of the two scope lanes.
--- Structural equality is bounded by that admitted tree and allocates no
--- encoding of the new value before its bounds check. Each provider supplies
--- current reads; only identical constant-scope records share a session node.
-data RebuiltHash = RebuiltHash W.Value String
-
-sameRebuiltText old value = case (old, value) of
-  (W.VText a, W.VText b) -> eqString a b
-  (W.VNode a xs, W.VNode b ys) -> a == b && eqList sameRebuiltText xs ys
-  _ -> False
-
-hashRebuiltCached previous value = case previous of
-  Just (RebuiltHash old digest) ->
-    if sameRebuiltText old value
-      then ioReturn (Right (digest, previous))
-      else hashRebuiltFresh value
-  Nothing -> hashRebuiltFresh value
-
-hashRebuiltFresh value = do
-  hashed <- hashRebuiltValue value
-  ioReturn (mapEither (\digest -> (digest, Just (RebuiltHash value digest))) hashed)
-
 valueMix :: Int -> Int -> Int
 valueMix h w = andInt (xorInt (h * 1099511628211) w) 4611686018427387903
 
@@ -1883,130 +1863,38 @@ strictValueHash maxDepth budget value =
           h2 = case dBits of OneValueScalar b0 -> seq b0 (valueMix h1 b0); _ -> h1
        in seq h1 (seq h2 (Just h2))
 
-strictRebuiltKey :: Int -> Int -> Int -> Int -> W.Value -> Maybe (Int, Int, Int)
-strictRebuiltKey depth budget scalars acc value =
-  if depth > 8 || budget <= 0
-    then Nothing
-    else case value of
-      W.VText text ->
-        let len = stringLength text
-         in if len > 256 || len > scalars
-              then Nothing
-              else
-                let h0 = valueMix (valueMix acc 3) len
-                    h1 = if len > 0 then valueMix h0 (stringCodeAt text 0) else h0
-                    h2 = if len > 1 then valueMix h1 (stringCodeAt text (len - 1)) else h1
-                 in seq h2 (Just (h2, budget - 1, scalars - len))
-      W.VNode tag children ->
-        if tag < 0 || tag > 2147483647
-          then Nothing
-          else
-            let h0 = valueMix (valueMix acc 4) tag
-             in seq h0 (strictRebuiltChildren (depth + 1) (budget - 1) scalars h0 children)
-      _ -> Nothing
+-- Only text trees that have already passed the full hash path are
+-- retained. The old tree bounds the comparison, including ordered reads.
+-- A hit supplies only a digest, never another group's key or session.
+data RebuiltHash = RebuiltHash W.Value String
 
-strictRebuiltChildren :: Int -> Int -> Int -> Int -> [W.Value] -> Maybe (Int, Int, Int)
-strictRebuiltChildren depth budget scalars acc values = case values of
-  [] -> Just (acc, budget, scalars)
-  value : rest -> case strictRebuiltKey depth budget scalars acc value of
-    Nothing -> Nothing
-    Just (nextAcc, nextBudget, nextScalars) ->
-      seq
-        nextAcc
-        ( seq
-            nextBudget
-            (seq nextScalars (strictRebuiltChildren depth nextBudget nextScalars nextAcc rest))
-        )
-
-lookupRebuiltBucket :: W.Value -> [RebuiltHash] -> Maybe RebuiltHash
-lookupRebuiltBucket value entries = case entries of
-  [] -> Nothing
-  entry@(RebuiltHash old _) : rest ->
-    if sameRebuiltText old value then Just entry else lookupRebuiltBucket value rest
+rebuiltDigest value slot = case slot of
+  Just (RebuiltHash old digest) -> if sameContractValue old value then Just digest else Nothing
+  Nothing -> Nothing
 
 hashRebuiltMemo :: Bool -> RebuiltMemo -> W.Value -> IO (Either String (String, RebuiltMemo))
-hashRebuiltMemo shared memo@(RebuiltMemo emptySlot count table) value =
-  if shared
-    then case emptySlot of
-      Just (RebuiltHash old digest) ->
-        if sameRebuiltText old value
-          then ioReturn (Right (digest, memo))
-          else do
-            hashed <- hashRebuiltValue value
-            ioReturn (mapEither (\d -> (d, RebuiltMemo (Just (RebuiltHash value d)) count table)) hashed)
+hashRebuiltMemo shared memo@(RebuiltMemo emptySlot first second) value =
+  case rebuiltDigest value (if shared then emptySlot else first) of
+    Just digest -> ioReturn (Right (digest, memo))
+    Nothing -> case if shared then Nothing else rebuiltDigest value second of
+      Just digest -> ioReturn (Right (digest, RebuiltMemo emptySlot second first))
       Nothing -> do
         hashed <- hashRebuiltValue value
-        ioReturn (mapEither (\d -> (d, RebuiltMemo (Just (RebuiltHash value d)) count table)) hashed)
-    else
-      if not (smallRebuiltLimits W.defaultLimits)
-        then do
-          hashed <- hashRebuiltValue value
-          ioReturn (mapEither (\digest -> (digest, memo)) hashed)
-        else
-          if count == 0
-            then do
-              hashed <- hashRebuiltValue value
-              ioReturn
-                ( mapEither
-                    ( \digest ->
-                        let nextMemo = case strictRebuiltKey 1 64 16384 1469598103934665603 value of
-                              Just (key, _, _) ->
-                                let nextTable = IM.insert key [RebuiltHash value digest] table
-                                 in seq nextTable (RebuiltMemo emptySlot 1 nextTable)
-                              Nothing -> memo
-                         in (digest, nextMemo)
-                    )
-                    hashed
-                )
-            else case strictRebuiltKey 1 64 16384 1469598103934665603 value of
-              Nothing -> do
-                hashed <- hashRebuiltValue value
-                ioReturn (mapEither (\digest -> (digest, memo)) hashed)
-              Just (key, _, _) ->
-                let bucket = case IM.lookup key table of Just xs -> xs; Nothing -> []
-                 in case lookupRebuiltBucket value bucket of
-                      Just (RebuiltHash _ digest) -> ioReturn (Right (digest, memo))
-                      Nothing -> do
-                        hashed <- hashRebuiltValue value
-                        ioReturn
-                          ( mapEither
-                              ( \digest ->
-                                  let nextMemo =
-                                        if count < 48 && length bucket < 4
-                                          then
-                                            let nextCount = count + 1
-                                                nextTable = IM.insert key (RebuiltHash value digest : bucket) table
-                                             in seq nextCount (seq nextTable (RebuiltMemo emptySlot nextCount nextTable))
-                                          else memo
-                                   in (digest, nextMemo)
-                              )
-                              hashed
-                          )
+        -- Bound retention, not wire admission. A scope with n candidates
+        -- has 4n + 3 nodes. Long qualified names share one scalar budget.
+        let remember digest =
+              let entry = Just (RebuiltHash value digest)
+                  next = case smallRebuiltTree 1 512 65536 value of
+                    Nothing -> memo
+                    Just _ ->
+                      if shared
+                        then RebuiltMemo entry first second
+                        else RebuiltMemo emptySlot entry first
+               in seq next (digest, next)
+        ioReturn (mapEither remember hashed)
 
 recordScopeMemo shared previous identity reads value session = do
   hashed <- hashRebuiltMemo shared previous value
-  ioReturn
-    ( mapEither
-        ( \(digest, cached) ->
-            let fresh = G.QueryNode identity digest reads Nothing
-                recorded =
-                  if shared
-                    then case M.lookup compareString identity (G.currentNodes session) of
-                      Just old ->
-                        if G.sameNode old fresh
-                          then (old, session)
-                          else G.recordDigest identity reads Nothing digest Nothing session
-                      Nothing -> G.recordDigest identity reads Nothing digest Nothing session
-                    else G.recordDigest identity reads Nothing digest Nothing session
-             in (recorded, cached)
-        )
-        hashed
-    )
-
-recordRebuiltCached = recordScopeCached False
-
-recordScopeCached shared previous identity reads value session = do
-  hashed <- hashRebuiltCached previous value
   ioReturn
     ( mapEither
         ( \(digest, cached) ->
@@ -2078,10 +1966,10 @@ scopeInventory prepared = case Source.groupEvidenceCandidates prepared of
     let protectedSet = Set.fromList compareString protected
      in W.VNode 422 (map (\candidate -> W.VText (candidateMetadataSet protectedSet candidate)) candidates)
 
-scopeValue inventoryValue dependencies =
+scopeValue inventoryValue candidateReads =
   W.VNode
     423
-    [inventoryValue, A.toList (A.toPair A.toText A.toText) (map G.edge dependencies)]
+    [inventoryValue, A.toList (A.toPair A.toText A.toText) candidateReads]
 
 rawValue = rawValueWith Open.encodeRaw
 
@@ -2444,13 +2332,14 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                         case scopeInput of
                           Left e -> ioReturn (Left e)
                           Right ((scopeLeaf, second), inventoryHash) -> do
+                            let candidateReads = map G.edge candidateNodes
                             scoped <-
                               recordScopeMemo
                                 sharedScope
                                 (snd scopeHashes)
                                 scopeKey
-                                (G.edge scopeLeaf : map G.edge candidateNodes)
-                                (scopeValue inventoryValue candidateNodes)
+                                (G.edge scopeLeaf : candidateReads)
+                                (scopeValue inventoryValue candidateReads)
                                 second
                             case scoped of
                               Left e -> ioReturn (Left e)

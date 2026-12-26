@@ -2754,19 +2754,19 @@ module MLF.Tests.SharedFrontend where {
     scopeExpected <- QueryGraph.hashValue unknownScope >>= recursiveRight "ordinary scope shape";
     scopeActual <- CrateGraph.hashRebuiltValue unknownScope >>= recursiveRight "fallback scope shape";
     check "non-text scope shape retains ordinary encoding" (eqString scopeExpected scopeActual);
-    first <- CrateGraph.hashRebuiltCached Nothing (scope ["a"] [("k", "h")])
+    first <- CrateGraph.hashRebuiltMemo False CrateGraph.emptyRebuiltMemo (scope ["a"] [("k", "h")])
       >>= recursiveRight "initial scope hash";
-    repeated <- CrateGraph.hashRebuiltCached (snd first) (scope ["a"] [("k", "h")])
+    repeated <- CrateGraph.hashRebuiltMemo False (snd first) (scope ["a"] [("k", "h")])
       >>= recursiveRight "repeated scope hash";
     check "exact scope reuses validated digest" (eqString (fst first) (fst repeated));
     mapM_ (\value -> do {
       fresh <- CrateGraph.hashRebuiltValue value >>= recursiveRight "changed scope fresh hash";
-      changed <- CrateGraph.hashRebuiltCached (snd repeated) value >>= recursiveRight "changed scope cached hash";
+      changed <- CrateGraph.hashRebuiltMemo False (snd repeated) value >>= recursiveRight "changed scope cached hash";
       check "scope memo preserves changed metadata and dependency hashes"
         (eqString fresh (fst changed) && not (eqString (fst repeated) (fst changed)))
     }) [scope ["b"] [("k", "h")],scope ["a"] [("k", "new")],
         scope ["a"] [],inventory ["a"],unknownScope];
-    invalidCached <- CrateGraph.hashRebuiltCached (snd repeated)
+    invalidCached <- CrateGraph.hashRebuiltMemo False (snd repeated)
       (Wire.VNode 423 [inventory ["a"],Wire.VNode 1 [Wire.VNode (-1) []]]);
     check "scope memo still rejects invalid new wire value" (isLeft invalidCached);
     invalid <- CrateGraph.hashRebuiltValue (Wire.VNode (-1) []);
