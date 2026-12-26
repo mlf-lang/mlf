@@ -460,10 +460,17 @@ parseDepfile baseDir depText =
       tokens = parseDepfileTokens rhs 0 "" []
    in S.nubBy eqString (S.map (O.join baseDir) tokens)
 
-linuxX86RuntimeFlags :: String -> String -> [String]
-linuxX86RuntimeFlags system machine =
-  if eqString system "Linux" && (eqString machine "x86_64" || eqString machine "amd64")
-    then ["-fno-plt", "-march=x86-64-v3"]
+-- The stack-map walker follows the C frame chain between MLF frames.
+linuxRuntimeFlags :: String -> String -> [String]
+linuxRuntimeFlags system machine =
+  if eqString system "Linux"
+    then
+      if eqString machine "x86_64" || eqString machine "amd64"
+        then ["-fno-plt", "-march=x86-64-v3", "-fno-omit-frame-pointer"]
+        else
+          if eqString machine "aarch64" || eqString machine "arm64"
+            then ["-fno-omit-frame-pointer"]
+            else []
     else []
 
 compileFlags :: String -> String -> [String] -> [String]
@@ -475,7 +482,7 @@ compileFlags system machine extraFlags =
     )
     ( S.append
         (if eqString system "Windows" then ["-mno-incremental-linker-compatible"] else [])
-        (linuxX86RuntimeFlags system machine)
+        (linuxRuntimeFlags system machine)
     )
 
 runCommand :: String -> [String] -> String -> String -> IO ()
