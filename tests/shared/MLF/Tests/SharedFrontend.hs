@@ -7325,6 +7325,12 @@ module MLF.Tests.SharedFrontend where {
     sharedFail "shared let forcing failed refutable pattern panics lazily"
       "data Maybe2 a = Nothing2 | Just2 a\nmain = let { Just2 x = Nothing2 } in (x :: Int)"
       "Irrefutable pattern failed";
+    sharedFail "shared let checks the whole refutable pattern before returning a field"
+      "data M a = N | J a\nmain = let (J x, N) = (J (panic \"field\" :: Int), J 0) in x"
+      "Irrefutable pattern failed";
+    sharedFail "shared let demands the selected field first"
+      "main = let (x, y, z) = (panic \"left\" :: Int, 0, panic \"right\" :: Int) in seq z x"
+      "right";
     let {
       sharingSrc = "makePair n = (n, 2)\nmain = let (a, b) = makePair 40 in a + b"
     };
@@ -7337,6 +7343,10 @@ module MLF.Tests.SharedFrontend where {
       "main = let (x, y) = (42, x) in y" 42;
     sharedInt "shared let pattern variable signature and polymorphic projection"
       "main = let { a :: Int; (identity, k) = (\\x -> x, 2); (a, b) = (identity 40, identity True) } in if b then a + k else 0" 42;
+    sharedInt "shared let recursive projections keep signatures and polymorphism"
+      "main = let { a :: Int; (f, k) = (\\x -> x, 2); (a, b, c) = (f n, f True, k); n = if b then 40 else 0 } in a + c" 42;
+    sharedInt "shared let single-leaf polymorphic projection"
+      "main = let (f, _) = (\\x -> x, 0) in if f True then f 42 else 0" 42;
     sharedInt "shared mixed pattern block allows adjacent ordinary signature and pattern signature"
       "main = let { v :: Int; v = 40; a :: Int; (a, _) = (2, True) } in v + a" 42;
     sharedInt "shared where pattern binding (braced and layout)"
@@ -7349,6 +7359,10 @@ module MLF.Tests.SharedFrontend where {
       "data Maybe2 a = Nothing2 | Just2 a\nmain = case (do { let { Just2 x = Nothing2 }; [42] }) of { [n] -> n; _ -> 0 }" 42;
     sharedRejected "shared unused pattern binding still typechecked" "Inference"
       "data Maybe2 a = Nothing2 | Just2 a\nmain = let Just2 _ = True in 7";
+    missing <- C.compile "Example.hs" (source
+      "class C a where { evidence :: a -> Int }\nmain = let (_, _) = (evidence (), 2) in 42");
+    check "shared let with no bound fields still checks dictionary obligations"
+      (case missing of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); Right _ -> False });
     check "shared local patterns retain dialect boundaries and duplicate checks"
       (all reject
         ["(x, y) = (1, 2)\nmain = x",
@@ -8081,6 +8095,20 @@ module MLF.Tests.SharedFrontend where {
   nativeFirst :: IO ();
   nativeFirst = do {
     listExpressionChecks;
+    -- Demand every projection at the tuple limit and its uneven split.
+    -- Weighting by position detects swapped fields as well as missing ones.
+    let {
+      wideLet n expected = let {
+        fields = range 1 n;
+        name i = "x" ++ showInt i;
+        tuple f = "(" ++ intercalate "," (map f fields) ++ ")";
+        term i = name i ++ " * " ++ showInt i
+      } in checkIO ("native local tuple projections at width " ++ showInt n)
+        (evaluatesInt ("main = let " ++ tuple name ++ " = " ++ tuple showInt ++ " in " ++
+          intercalate " + " (map term fields)) expected)
+    };
+    wideLet 63 85344;
+    wideLet 64 89440;
     check "file-owned constraints specialize saturated primitives" saturatedPrimitiveRouting;
     checkIO "wildcard columns stay lazy and a binder in a later row shadows the outer name"
       (evaluatesInt
