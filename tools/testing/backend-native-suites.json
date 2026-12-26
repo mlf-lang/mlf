@@ -559,6 +559,7 @@
       "windows-runtime/llvm-win64-musttail",
       "windows-runtime/nursery",
       "windows-runtime/oldgen",
+      "windows-runtime/stackmap",
       "windows-runtime/path-guards",
       "windows-runtime/compact-gc"
     ],

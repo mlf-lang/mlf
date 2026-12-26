@@ -64,6 +64,9 @@ extern void mlf_sm_test_get_stats(MlfStackMapStats *out);
 extern int mlf_sm_test_decode_raw(uint32_t frame_bytes, uint8_t func_flags, uint8_t target_abi,
                                   uint16_t saved_reg_mask, uint8_t site_flags, uint32_t payload,
                                   const void *pool, uint32_t pool_bytes);
+extern uint32_t mlf_sm_test_win64_c_prefix(uint32_t frame_bytes, uint16_t saved_reg_mask,
+                                           uint8_t site_flags, uint32_t payload,
+                                           const void *pool, uint32_t pool_bytes);
 extern int mlf_sm_test_visit_oob_guard(uint8_t target_abi, uint32_t frame_bytes, uint8_t func_flags,
                                        uint16_t saved_reg_mask, uint16_t gc_reg_mask, uint16_t ptr_reg_mask,
                                        uint32_t base_slot_word, uint32_t inline_gc_mask,
@@ -78,6 +81,7 @@ extern int mlf_sm_test_walk_bounds(uintptr_t lo, uintptr_t hi, uintptr_t start_f
 #define MSM1_MAGIC            UINT32_C(0x4D534D31)
 #define MSM1_VERSION          1u
 #define MSM1_ABI_SYSV64       1u
+#define MSM1_ABI_WIN64        2u
 #define MSM1_ABI_DARWIN_ARM64 3u
 #define MSM1_ABI_LINUX_ARM64  4u
 #define MSM1_FUNC_HAS_FP      0x01u
@@ -149,6 +153,72 @@ static uint16_t host_abi_code(void) {
 /* ============================================================================
  * Test 1: MSM1 Binary Parser, Zero-Padding Skip, Atom Reorder, Overflow, Defer
  * ============================================================================ */
+/* Exercise Win64's decoder on every host, independently of section discovery.
+ * Query byte offsets from metadata alone. No stack access is needed. */
+static void test1_win64_site_contract(void) {
+    const uint8_t fp = MSM1_FUNC_HAS_FP;
+    const uint8_t abi = MSM1_ABI_WIN64;
+    const uint8_t overflow = MSM1_SITE_OVERFLOW;
+    require(!mlf_sm_test_decode_raw(32, fp, abi, 0, 0, 0, NULL, 0), "Win64 home plus FP and PC");
+    require(mlf_sm_test_decode_raw(48, fp, abi, 0, 0, 0, NULL, 0), "Win64 minimum frame");
+    require(!mlf_sm_test_decode_raw(48, fp, abi, 8, 0, 0, NULL, 0), "Win64 saves above home");
+    require(!mlf_sm_test_decode_raw(64, 0, abi, 0, 0, 0, NULL, 0), "Win64 fixed FP");
+
+    for (unsigned i = 0; i < 16; ++i) {
+        uint16_t reg = (uint16_t)(1u << i);
+        int allowed = (reg & 0xf0c8u) != 0;
+        TestOverflowHead ov = {reg, 0, 0, 0, 0};
+        require(mlf_sm_test_decode_raw(64, fp, abi, reg, 0, 0, NULL, 0) == allowed, "Win64 save mask");
+        require(mlf_sm_test_decode_raw(64, fp, abi, 0, overflow, 0, &ov, sizeof ov) == allowed,
+                "Win64 LGc mask");
+        ov.gc_reg_mask = 0;
+        ov.ptr_reg_mask = reg;
+        require(mlf_sm_test_decode_raw(64, fp, abi, 0, overflow | MSM1_SITE_HAS_PTR, 0, &ov, sizeof ov) == allowed,
+                "Win64 LPtr mask");
+    }
+    for (uint32_t mask = 0; mask < 256; ++mask) {
+        require(mlf_sm_test_decode_raw(64, fp, abi, 0, 0, mask << 24, NULL, 0) == ((mask & 0xfdu) == mask),
+                "Win64 compact mask reserves RBP");
+    }
+    /* Vary the bitmap base as well as the bit index. SP+32 is a legal
+     * spill when the call has no stack arguments. */
+    for (uint32_t base = 0; base <= 4; ++base) {
+        for (uint32_t slot = base; slot <= 4; ++slot) {
+            uint32_t bit = 1u << (slot - base);
+            int allowed = slot == 4;
+            struct { TestOverflowHead head; uint32_t bits; } pool = {{0, 0, 1, 0, base}, bit};
+            require(mlf_sm_test_decode_raw(64, fp, abi, 0, 0, (base << 16) | bit, NULL, 0) == allowed,
+                    "Win64 inline LGc outside home");
+            require(mlf_sm_test_decode_raw(64, fp, abi, 0, overflow, 0, &pool, sizeof pool) == allowed,
+                    "Win64 bitmap LGc outside home");
+            pool.head.gc_slot_words = 0;
+            pool.head.ptr_slot_words = 1;
+            require(mlf_sm_test_decode_raw(64, fp, abi, 0, overflow | MSM1_SITE_HAS_PTR, 0,
+                                           &pool, sizeof pool) == allowed, "Win64 bitmap LPtr outside home");
+        }
+    }
+
+    /* Expected C scan ends in bytes from SP. Empty maps stop below
+     * the return PC, RBP and saved GPs. Overflow stores LGc words first. */
+    const uint8_t both = overflow | MSM1_SITE_HAS_PTR;
+    typedef struct { TestOverflowHead head; uint32_t bits[4]; } PrefixPool;
+    const PrefixPool empty = {{0, 0, 2, 2, 4}, {0, 0, 0, 0}};
+    const PrefixPool ptr_only = {{0, 0, 0, 1, 5}, {2}};
+    const PrefixPool ptr_first = {{0, 0, 1, 1, 4}, {0x40, 1}};
+    const PrefixPool long_gc = {{0, 0, 3, 1, 5}, {0, 0, 4, 0}};
+    const PrefixPool long_ptr = {{0, 0, 1, 3, 4}, {0, 0, 0, 2}};
+    require(mlf_sm_test_win64_c_prefix(96, 0x48, 0, 0, NULL, 0) == 64, "Win64 empty inline saves");
+    require(mlf_sm_test_win64_c_prefix(96, 8, both, 0, &empty, sizeof empty) == 72, "Win64 empty maps");
+    require(mlf_sm_test_win64_c_prefix(96, 0, 0, (4u << 16) | 0x14u, NULL, 0) == 48, "Win64 inline LGc");
+    require(mlf_sm_test_win64_c_prefix(96, 0, both, 0, &ptr_only, sizeof ptr_only) == 48, "Win64 LPtr only");
+    require(mlf_sm_test_win64_c_prefix(128, 0, both, 0, &ptr_first, sizeof ptr_first) == 32,
+            "Win64 LPtr before LGc");
+    require(mlf_sm_test_win64_c_prefix(640, 0, both, 0, &long_gc, sizeof long_gc) == 568,
+            "Win64 LGc slot 71 past shorter LPtr map");
+    require(mlf_sm_test_win64_c_prefix(640, 0, both, 0, &long_ptr, sizeof long_ptr) == 552,
+            "Win64 LPtr slot 69 past shorter LGc map");
+}
+
 static void test1_binary_parser_and_indexer(void) {
     uint16_t abi = host_abi_code();
     if (abi == 0u) return;
@@ -1554,6 +1624,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test1_win64_site_contract();
     test1_binary_parser_and_indexer();
     test6_negative_parser_and_bounds_guards();
 #if (defined(__x86_64__) && !defined(_WIN32)) || (defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__)))
