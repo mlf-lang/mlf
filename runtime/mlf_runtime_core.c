@@ -2031,33 +2031,22 @@ static int nursery_test_rbp_override;
 
 static int mlf_sm_active;
 static inline void mlf_sm_gc_slots_reset(void);
+static MLF_NO_ASAN void mlf_sm_minor_scan_c_range(uintptr_t lo, uintptr_t hi);
 static MLF_NOINLINE int mlf_sm_walk_minor(uintptr_t lo, uintptr_t hi, uintptr_t start_fp);
 static void mlf_sm_verify_minor_slots(void);
 static void mlf_sm_trace_minor_slots(void);
 
-static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uintptr_t caller_rbp_mask) {
-    jmp_buf regs;
-    memset(&regs, 0, sizeof regs);
-    (void)setjmp(regs);
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : : "r"(&regs) : "memory");
-#endif
-    const uintptr_t n_base = mlf_nursery_base;
-    const uintptr_t n_span = mlf_nursery_span;
-    const unsigned b_shift = nursery_block_shift;
-    const size_t b_mask = nursery_block_size - 1u;
-    size_t rwords = sizeof(regs) / (sizeof(uintptr_t));
+/* Keep scanner spills below the register snapshot. A nursery base spilled
+ * into the scanned C range would pin the first object of block zero. */
+static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack_work(
+    const void *regs_buf, size_t regs_bytes, uintptr_t sp, uintptr_t start_fp,
+    uintptr_t caller_rbp, uintptr_t caller_rbp_mask) {
+    size_t rwords = regs_bytes / sizeof(uintptr_t);
     for (size_t i = 0; i < rwords; ++i) {
         uintptr_t w = 0;
-        memcpy(&w, (const char *)&regs + i * sizeof(uintptr_t), sizeof w);
-        uintptr_t off = w - n_base;
-        if (MLF_UNLIKELY(off <= n_span)) {
-            size_t idx = off >> b_shift;
-            if (off < n_span) nursery_pin_candidate(idx, w);
-            if (idx && !(off & b_mask)) nursery_pin_candidate(idx - 1u, w - 1u);
-        }
+        memcpy(&w, (const char *)regs_buf + i * sizeof(uintptr_t), sizeof w);
+        nursery_pin_word(w);
     }
-    uintptr_t sp = (uintptr_t)&regs;
     uintptr_t sb = (uintptr_t)nursery_stack_bottom;
     uintptr_t lo = sp < sb ? sp : sb;
     uintptr_t hi = sp < sb ? sb : sp;
@@ -2065,20 +2054,25 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uin
     hi = hi & ~(uintptr_t)7u;
     mlf_sm_gc_slots_reset();
     if (MLF_UNLIKELY(mlf_sm_active)) {
-        (void)mlf_sm_walk_minor(lo, hi, (uintptr_t)__builtin_frame_address(0));
+        (void)mlf_sm_walk_minor(lo, hi, start_fp);
     } else {
-        for (const uintptr_t *p = (const uintptr_t *)lo; p < (const uintptr_t *)hi; ++p) {
-            uintptr_t w = 0;
-            memcpy(&w, p, sizeof w);
-            uintptr_t off = w - n_base;
-            if (MLF_UNLIKELY(off <= n_span)) {
-                size_t idx = off >> b_shift;
-                if (off < n_span) nursery_pin_candidate(idx, w);
-                if (idx && !(off & b_mask)) nursery_pin_candidate(idx - 1u, w - 1u);
-            }
-        }
+        mlf_sm_minor_scan_c_range(lo, hi);
     }
     if (caller_rbp) nursery_pin_word(caller_rbp ^ caller_rbp_mask);
+}
+
+static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uintptr_t caller_rbp_mask) {
+    jmp_buf regs;
+    memset(&regs, 0, sizeof regs);
+    (void)setjmp(regs);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : : "r"(&regs) : "memory");
+    uintptr_t start_fp = (uintptr_t)__builtin_frame_address(0);
+#else
+    uintptr_t start_fp = 0;
+#endif
+    nursery_pin_stack_work(&regs, sizeof regs, (uintptr_t)&regs, start_fp, caller_rbp, caller_rbp_mask);
+    MLF_KEEP_ALIVE(&regs);
 }
 
 static void verify_value_not_evacuated(const MlfValue *p, const char *where) {

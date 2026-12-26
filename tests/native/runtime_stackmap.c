@@ -1246,6 +1246,8 @@ static __attribute__((noinline)) void test2_direct_and_interleaved_minor_major(v
     g_roots[1] = mlf_hole();
     scrub_stack();
     mlf_nursery_collect_for_test();
+    require(!is_nursery_addr(g_roots[0]), "t2 WHNF target promoted before fill");
+    require(!is_nursery_addr(g_roots[1]), "t2 hole promoted before fill");
     mlf_fill(g_roots[1], g_roots[0]); /* Old-Gen INDIRECT -> WHNF */
 
     /* ---- 2A: Direct MLF_outer -> MLF_inner -> C_gc Minor GC ----
