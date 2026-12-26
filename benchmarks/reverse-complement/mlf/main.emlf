@@ -47,14 +47,55 @@ fillRow table source out last offset count i =
     fillRow table source out last offset count (i + 1)
   else return ()
 
+fillRow60 :: ByteArray -> ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
+fillRow60 table source out last offset i =
+  if i < 60 then do
+    let s = last - i
+    let d = offset + i
+    b0 <- readByteArray source s
+    b1 <- readByteArray source (s - 1)
+    b2 <- readByteArray source (s - 2)
+    b3 <- readByteArray source (s - 3)
+    b4 <- readByteArray source (s - 4)
+    b5 <- readByteArray source (s - 5)
+    b6 <- readByteArray source (s - 6)
+    b7 <- readByteArray source (s - 7)
+    b8 <- readByteArray source (s - 8)
+    b9 <- readByteArray source (s - 9)
+    c0 <- readByteArray table b0
+    c1 <- readByteArray table b1
+    c2 <- readByteArray table b2
+    c3 <- readByteArray table b3
+    c4 <- readByteArray table b4
+    c5 <- readByteArray table b5
+    c6 <- readByteArray table b6
+    c7 <- readByteArray table b7
+    c8 <- readByteArray table b8
+    c9 <- readByteArray table b9
+    writeByteArray out (d + 9) c9
+    writeByteArray out (d + 8) c8
+    writeByteArray out (d + 7) c7
+    writeByteArray out (d + 6) c6
+    writeByteArray out (d + 5) c5
+    writeByteArray out (d + 4) c4
+    writeByteArray out (d + 3) c3
+    writeByteArray out (d + 2) c2
+    writeByteArray out (d + 1) c1
+    writeByteArray out d c0
+    fillRow60 table source out last offset (i + 10)
+  else return ()
+
 fill :: ByteArray -> ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
 fill table source out last remaining offset =
-  if remaining == 0 then return ()
+  if remaining < 60 then
+    if remaining == 0 then return ()
+    else do
+      writeByteArray out (offset + remaining) 10
+      fillRow table source out last offset remaining 0
   else do
-    let count = minimum remaining 60
-    writeByteArray out (offset + count) 10
-    fillRow table source out last offset count 0
-    fill table source out (last - count) (remaining - count) (offset + count + 1)
+    writeByteArray out (offset + 60) 10
+    fillRow60 table source out last offset 0
+    fill table source out (last - 60) (remaining - 60) (offset + 61)
 
 emitChunks :: ByteArray -> ByteArray -> ByteArray -> Int -> IO ()
 emitChunks table out source remaining =

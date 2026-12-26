@@ -26,8 +26,9 @@ applies to the baseline sources. The workload is specified in the
   using a source-language copy loop and large chunk steps (doubling or adding
   12,777,888 bytes, matching `revcomp-gcc-4`). A lookup table handles all
   upper/lower IUPAC codes. It reverses every sequence into reusable 60-column
-  output chunks (up to 3,932,160 bases plus newlines per chunk), filling one
-  output row at a time. Record state is carried directly in recursive arguments.
+  output chunks (up to 3,932,160 bases plus newlines per chunk), filling full
+  60-base rows ten scalar bytes at a time with a scalar tail loop for the
+  final partial row. Record state is carried directly in recursive arguments.
   The compiler recognizes eligible byte-copy loops and uses a guarded LLVM
   memory intrinsic; overlapping or invalid ranges retain scalar semantics.
   Header text and record order are preserved. No size query, native
