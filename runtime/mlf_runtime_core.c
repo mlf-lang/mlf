@@ -1606,6 +1606,30 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
         return canon;
     }
 
+    if (tag == BYTE_ARRAY) {
+        MlfObj *dst = (MlfObj *)nursery_promote_obj32(value_alloc_size(BYTE_ARRAY));
+        if (raw->as.byte_array.cells == (unsigned char *)raw + sizeof(MlfObj)) {
+            /* Nursery-only BYTE_ARRAY_INLINE: split back on promotion into a
+             * traced old-gen BYTE_ARRAY header plus an independent SPAN_RAW
+             * byte buffer (matching old_mark_raw_leaf in old_trace_obj_cold). */
+            size_t len = raw->as.byte_array.length;
+            size_t raw_sz = len ? len : 1u;
+            unsigned char *buf = (unsigned char *)nursery_promote_raw(raw_sz);
+            memcpy(buf, raw->as.byte_array.cells, raw_sz);
+            nursery_write_u64(dst, (uint64_t)BYTE_ARRAY);
+            dst->as.byte_array.length = len;
+            dst->as.byte_array.cells = buf;
+            nursery_write_u64((char *)dst + 24u, 0u);
+        } else {
+            *dst = *raw;
+            nursery_write_u64((char *)dst + 24u, 0u);
+        }
+        MlfValue *canon = mlf_tag_whnf(dst);
+        nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+        nursery_write_ptr((char *)raw + 8, canon);
+        return canon;
+    }
+
     /* All remaining nursery-eligible MlfObj values fit in a 32B aligned slot. */
     MlfObj *dst = (MlfObj *)nursery_promote_obj32(value_alloc_size(tag));
     *dst = *raw;
@@ -3291,11 +3315,12 @@ static void *nursery_alloc(size_t size) {
 }
 
 #define MLF_STRING_INLINE_MAX 256u
+#define MLF_BYTE_ARRAY_INLINE_MAX 256u
 
-static inline void *nursery_alloc_string_inline(size_t len) {
+static inline void *nursery_alloc_inline_bytes(size_t payload_bytes) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (MLF_UNLIKELY(!nursery_enabled)) return NULL;
-    size_t total = sizeof(MlfObj) + len + 1u;
+    size_t total = sizeof(MlfObj) + payload_bytes;
     size_t aligned = (total + 15u) & ~(size_t)15u;
     if (MLF_UNLIKELY(aligned > nursery_max_obj)) return NULL;
     char *p = (char *)nursery_try_bump_inline(aligned);
@@ -3304,12 +3329,16 @@ static inline void *nursery_alloc_string_inline(size_t len) {
         p = (char *)nursery_try_bump_inline(aligned);
         if (MLF_UNLIKELY(!p)) return NULL;
     }
-    /* Caller initializes all 4 MlfObj header words + payload bytes [0..len);
+    /* Caller initializes all 4 MlfObj header words + payload bytes [0..payload_bytes);
      * zero the final 16B granule directly with two 64-bit stores (eliminating
-     * variable-length memset -> DYLD-STUB$$bzero on every inline string). */
+     * variable-length memset -> DYLD-STUB$$bzero on every inline allocation). */
     nursery_write_u64(p + aligned - 16u, 0u);
     nursery_write_u64(p + aligned - 8u, 0u);
     return p;
+}
+
+static inline void *nursery_alloc_string_inline(size_t len) {
+    return nursery_alloc_inline_bytes(len + 1u);
 }
 
 /* Deterministic test hooks for C-level poison/pinning verification suites. */
@@ -3892,6 +3921,28 @@ static inline MlfObj *alloc_string_storage_inline(size_t length) {
 
 static MLF_NOINLINE MlfObj *alloc_string_storage(size_t length) {
     return alloc_string_storage_inline(length);
+}
+
+static MLF_NOINLINE MlfObj *alloc_byte_array_storage_heap(size_t count) {
+    MlfObj *result = value(BYTE_ARRAY);
+    result->as.byte_array.length = count;
+    result->as.byte_array.cells = NULL;
+    result->as.byte_array.cells = allocate_raw_uninit(count ? count : 1u);
+    return result;
+}
+
+static inline MlfObj *alloc_byte_array_storage_inline(size_t count) {
+    if (count <= MLF_BYTE_ARRAY_INLINE_MAX) {
+        MlfObj *inline_arr = (MlfObj *)nursery_alloc_inline_bytes(count ? count : 1u);
+        if (inline_arr) {
+            nursery_write_u64(inline_arr, (uint64_t)(uint32_t)BYTE_ARRAY);
+            inline_arr->as.byte_array.length = count;
+            inline_arr->as.byte_array.cells = (unsigned char *)inline_arr + sizeof(MlfObj);
+            nursery_write_u64((char *)inline_arr + 24u, 0u);
+            return inline_arr;
+        }
+    }
+    return alloc_byte_array_storage_heap(count);
 }
 
 MlfValue *mlf_string(const char *bytes, uint64_t length) {
@@ -6086,13 +6137,10 @@ static MlfValue *read_line(void) {
 MlfValue *mlf_get_byte_line(void) {
     ssize_t length = getline(&byte_line_buffer,&byte_line_capacity,stdin);
     if (length < 0 && !feof(stdin)) fail("IO error: byte input failed");
-    MlfObj *result = value(BYTE_ARRAY);
-    size_t count = length < 0 ? 0 : (size_t)length;
-    result->as.byte_array.length = count;
-    unsigned char *cells = allocate_raw_uninit(count ? count : 1);
-    if (length > 0) memcpy(cells,byte_line_buffer,(size_t)length);
-    else cells[0] = 0;
-    result->as.byte_array.cells = cells;
+    size_t count = length < 0 ? 0u : (size_t)length;
+    MlfObj *result = alloc_byte_array_storage_inline(count);
+    if (count) memcpy(result->as.byte_array.cells, byte_line_buffer, count);
+    else result->as.byte_array.cells[0] = 0;
     return mlf_tag_whnf(result);
 }
 
@@ -6308,13 +6356,9 @@ MlfValue *mlf_new_array(int64_t p, MlfValue *size, MlfValue *initial) {
     size_t n = (size_t)bounded_integer(size,INT64_MAX / 8,"invalid array length");
     if (p == NEW_BYTE_ARRAY) {
         uint8_t x = mlf_byte(initial);
-        MlfObj *result = value(BYTE_ARRAY);
-        result->as.byte_array.length = n;
-        result->as.byte_array.cells = NULL;
-        unsigned char *cells = allocate_raw_uninit(n ? n : 1);
-        if (n) memset(cells,x,n);
-        else cells[0] = 0;
-        result->as.byte_array.cells = cells;
+        MlfObj *result = alloc_byte_array_storage_inline(n);
+        if (n) memset(result->as.byte_array.cells, x, n);
+        else result->as.byte_array.cells[0] = 0;
         return mlf_tag_whnf(result);
     }
     if (p == NEW_INT_ARRAY) {
@@ -6363,16 +6407,13 @@ static MlfValue *write_array(MlfValue *operation_val) {
 }
 
 MlfValue *mlf_bytes_from_string(MlfValue *text) {
-    MlfObj *t = expect(text,STRING);
+    MlfObj *t = expect(text, STRING);
     size_t length = t->as.string.length;
     if (length > INT64_MAX / 8) fail("invalid array length");
-    MlfObj *result = value(BYTE_ARRAY);
-    result->as.byte_array.length = length;
-    result->as.byte_array.cells = NULL;
-    unsigned char *cells = allocate_raw_uninit(length ? length : 1);
-    if (length) memcpy(cells,t->as.string.bytes,length);
-    else cells[0] = 0;
-    result->as.byte_array.cells = cells;
+    MlfObj *result = alloc_byte_array_storage_inline(length);
+    if (length) memcpy(result->as.byte_array.cells, t->as.string.bytes, length);
+    else result->as.byte_array.cells[0] = 0;
+    MLF_KEEP_ALIVE(t);
     return mlf_tag_whnf(result);
 }
 
