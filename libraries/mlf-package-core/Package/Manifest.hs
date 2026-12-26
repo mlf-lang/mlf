@@ -14,9 +14,11 @@ import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Bitstream as Bytes
 import qualified Bootstrap.Dependency as D
 import qualified Bootstrap.IndexVec as V
+import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.Parser as P
+import qualified Bootstrap.Set as Set
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import MLF.Primitive
@@ -33,6 +35,22 @@ data PackageNode = PackageNode
 
 data ModuleNode = ModuleNode
 
+data ManifestMode = ManifestFullSyntax | ManifestHeaderOnly
+
+modeSatisfies :: ManifestMode -> ManifestMode -> Bool
+modeSatisfies cached requested =
+  case (cached, requested) of
+    (ManifestFullSyntax, _) -> True
+    (ManifestHeaderOnly, ManifestHeaderOnly) -> True
+    (ManifestHeaderOnly, ManifestFullSyntax) -> False
+
+strongerMode :: ManifestMode -> ManifestMode -> ManifestMode
+strongerMode a b =
+  case (a, b) of
+    (ManifestFullSyntax, _) -> ManifestFullSyntax
+    (_, ManifestFullSyntax) -> ManifestFullSyntax
+    _ -> ManifestHeaderOnly
+
 data PackageGraph
   = PackageGraph
       (V.Index PackageNode)
@@ -40,14 +58,16 @@ data PackageGraph
       (D.NamedGraph ModuleNode Module)
       [V.Index ModuleNode]
       Bool
-      (Map String (String, (String, Module)))
+      ManifestMode
+      (Map String (ManifestMode, (String, (String, Module))))
       (Map String String)
       (Map String String)
 
 data LoadCache
   = LoadCache
-      (STArray IOWorld (Map String (String, (String, Module))))
-      (STArray IOWorld (Map String (String, String)))
+      ManifestMode
+      (STArray IOWorld (Map String (ManifestMode, (String, (String, Module)))))
+      (STArray IOWorld (Map String (ManifestMode, (String, String))))
       (STArray IOWorld (Map String String))
       (STArray IOWorld (Map String String))
 
@@ -80,12 +100,12 @@ requireId :: forall d a. String -> D.NamedGraph d a -> String -> V.Index d
 requireId label graph name = S.fromMaybe (panic (label ++ name)) (D.graphId graph name)
 
 buildPackageGraph root ps ms =
-  buildPackageGraphUsing root ps ms False Map.empty Map.empty Map.empty
+  buildPackageGraphUsing root ps ms False ManifestFullSyntax Map.empty Map.empty Map.empty
 
-buildPackageGraphWithCache root ps ms parsed manifests bindings =
-  buildPackageGraphUsing root ps ms True parsed manifests bindings
+buildPackageGraphWithCache mode root ps ms parsed manifests bindings =
+  buildPackageGraphUsing root ps ms True mode parsed manifests bindings
 
-buildPackageGraphUsing root ps ms validated parsed manifests bindings =
+buildPackageGraphUsing root ps ms validated mode parsed manifests bindings =
   let pkgs =
         D.buildGraph
           packageName
@@ -95,23 +115,25 @@ buildPackageGraphUsing root ps ms validated parsed manifests bindings =
       mods = D.buildGraph moduleName moduleImports (\name -> panic ("missing module " ++ name)) ms
       roots = S.map (requireId "missing module " mods) (S.sortBy compareString (S.map moduleName ms))
       order = S.reverse (D.finishOrder (D.graphRows mods) roots)
-   in PackageGraph (requireId "missing package " pkgs root) pkgs mods order validated parsed manifests bindings
+   in PackageGraph (requireId "missing package " pkgs root) pkgs mods order validated mode parsed manifests bindings
 
-packageGraph (PackageGraph _ pkgs _ _ _ _ _ _) = pkgs
+packageGraph (PackageGraph _ pkgs _ _ _ _ _ _ _) = pkgs
 
-rootPackage (PackageGraph root pkgs _ _ _ _ _ _) = V.at (D.graphNodes pkgs) root
+rootPackage (PackageGraph root pkgs _ _ _ _ _ _ _) = V.at (D.graphNodes pkgs) root
 
 packages graph = V.toList (D.graphNodes (packageGraph graph))
 
-modules (PackageGraph _ _ mods order _ _ _ _) = S.map (V.at (D.graphNodes mods)) order
+modules (PackageGraph _ _ mods order _ _ _ _ _) = S.map (V.at (D.graphNodes mods)) order
 
-packageValidated (PackageGraph _ _ _ _ validated _ _ _) = validated
+packageValidated (PackageGraph _ _ _ _ validated _ _ _ _) = validated
 
-packageValidatedModules (PackageGraph _ _ _ _ _ parsed _ _) = parsed
+packageManifestMode (PackageGraph _ _ _ _ _ mode _ _ _) = mode
 
-packageValidatedManifests (PackageGraph _ _ _ _ _ _ manifests _) = manifests
+packageValidatedModules (PackageGraph _ _ _ _ _ _ parsed _ _) = parsed
 
-packageValidatedBindings (PackageGraph _ _ _ _ _ _ _ bindings) = bindings
+packageValidatedManifests (PackageGraph _ _ _ _ _ _ _ manifests _) = manifests
+
+packageValidatedBindings (PackageGraph _ _ _ _ _ _ _ _ bindings) = bindings
 
 packageId graph = requireId "missing package " (packageGraph graph)
 
@@ -177,7 +199,7 @@ localFileBound cache root value =
     path <- localFile root value
     case cache of
       Nothing -> ioReturn path
-      Just (LoadCache _ _ _ bindSlot) ->
+      Just (LoadCache _ _ _ _ bindSlot) ->
         do
           let key = declaredBindingKey root (J.text value)
           saved <- stToIO (readSTArray bindSlot 0)
@@ -232,6 +254,20 @@ readModuleWithSyntax expected owner source =
     case parsed of
       (_, (_, m)) -> ioReturn m
 
+filterModuleImports :: [Import] -> [String]
+filterModuleImports imports =
+  let go seen acc xs =
+        case xs of
+          [] -> S.reverse acc
+          Import name _ _ _ : rest ->
+            if eqString name "Prelude" || eqString name "MLF.Primitive" || Set.member compareString name seen
+              then go seen acc rest
+              else
+                let nextSeen = Set.insert compareString name seen
+                    nextAcc = name : acc
+                 in seq nextSeen (seq nextAcc (go nextSeen nextAcc rest))
+   in go Set.empty [] imports
+
 readModuleWithSyntaxDigest :: String -> String -> String -> IO (String, (String, Module))
 readModuleWithSyntaxDigest expected owner source =
   do
@@ -252,25 +288,103 @@ readModuleWithSyntaxDigest expected owner source =
             ioReturn
               ( digest,
                 ( Lexer.sourceSyntaxName syntax,
-                  Module
-                    (P.moduleIdentity parsed)
-                    owner
-                    source
-                    ( S.nubBy
-                        eqString
-                        ( S.filter
-                            (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
-                            ( S.map
-                                ( \entry ->
-                                    case entry of
-                                      Import name _ _ _ -> name
-                                )
-                                imports
-                            )
-                        )
-                    )
+                  Module (P.moduleIdentity parsed) owner source (filterModuleImports imports)
                 )
               )
+
+minInt :: Int -> Int -> Int
+minInt a b = if a < b then a else b
+
+maxInt :: Int -> Int -> Int
+maxInt a b = if a > b then a else b
+
+decodePrefixChunk :: ByteArray -> Int -> Int -> [String] -> IO (Int, [String], String)
+decodePrefixChunk bytes decodedEnd targetEnd revChunks = do
+  decoded <- Bytes.strictUtf8Prefix Storage.maxBytes bytes decodedEnd targetEnd
+  case decoded of
+    Left error -> O.fatal error
+    Right (nextEnd, chunk) ->
+      let nextChunks = chunk : revChunks
+          text =
+            case revChunks of
+              [] -> chunk
+              _ -> concatStringList (S.reverse nextChunks)
+       in seq nextChunks (ioReturn (nextEnd, nextChunks, text))
+
+finishRestUtf8 :: ByteArray -> Int -> Int -> [String] -> String -> IO String
+finishRestUtf8 bytes decodedEnd size revChunks currentText =
+  if decodedEnd >= size
+    then ioReturn currentText
+    else do
+      (_, _, fullText) <- decodePrefixChunk bytes decodedEnd size revChunks
+      ioReturn fullText
+
+readModuleHeaderWithSyntaxDigest :: String -> String -> String -> IO (String, (String, Module))
+readModuleHeaderWithSyntaxDigest expected owner source =
+  do
+    checkExpectedSourceSyntax expected
+    raw <- Storage.readRaw source
+    case raw of
+      Left error -> O.fatal error
+      Right bytes ->
+        do
+          digest <- byteArrayDigest bytes
+          size <- lengthByteArray bytes
+          O.require (size <= Storage.maxBytes) "UTF-8 file byte limit exceeded"
+          let checkSyntax syntax _ =
+                S.unless
+                  (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
+                  (Left (source ++ ": source-syntax does not match source marker"))
+              step decodedEnd revChunks targetEnd = do
+                (nextEnd, nextChunks, text) <- decodePrefixChunk bytes decodedEnd targetEnd revChunks
+                let isPartial = nextEnd < size
+                    nextTarget = minInt size (maxInt (nextEnd + 4096) (nextEnd * 2))
+                case Lexer.selectSourcePrologueHeader isPartial source text of
+                  Left error -> O.fatal error
+                  Right Lexer.PrologueNeedMore ->
+                    step nextEnd nextChunks nextTarget
+                  Right (Lexer.PrologueReady syntax _ _) ->
+                    if Lexer.isSharedSyntax syntax
+                      then case P.parseModuleHeaderPartialChecking isPartial checkSyntax source text of
+                        Left error -> O.fatal error
+                        Right P.ModuleHeaderNeedMore ->
+                          step nextEnd nextChunks nextTarget
+                        Right (P.ModuleHeaderReady header) ->
+                          ioReturn
+                            ( digest,
+                              ( Lexer.sourceSyntaxName (P.headerSyntax header),
+                                Module
+                                  (P.headerModuleIdentity header)
+                                  owner
+                                  source
+                                  (filterModuleImports (P.headerImports header))
+                              )
+                            )
+                      else do
+                        fullText <- finishRestUtf8 bytes nextEnd size nextChunks text
+                        let checkFull s end = do
+                              Lexer.checkSourceDirectives s source fullText end
+                              checkSyntax s end
+                        case P.parseModuleHeaderChecking checkFull source fullText of
+                          Left error -> O.fatal error
+                          Right header ->
+                            ioReturn
+                              ( digest,
+                                ( Lexer.sourceSyntaxName (P.headerSyntax header),
+                                  Module
+                                    (P.headerModuleIdentity header)
+                                    owner
+                                    source
+                                    (filterModuleImports (P.headerImports header))
+                                )
+                              )
+          step 0 [] (minInt size 4096)
+
+readModuleWithModeDigest :: ManifestMode -> String -> String -> String -> IO (String, (String, Module))
+readModuleWithModeDigest mode expected owner source =
+  case mode of
+    ManifestFullSyntax -> readModuleWithSyntaxDigest expected owner source
+    ManifestHeaderOnly -> readModuleHeaderWithSyntaxDigest expected owner source
 
 checkExpectedSourceSyntax :: String -> IO ()
 checkExpectedSourceSyntax expected = do
@@ -285,57 +399,134 @@ readModuleCached :: Maybe LoadCache -> String -> String -> String -> IO Module
 readModuleCached cache expected owner source =
   case cache of
     Nothing -> readModuleWithSyntax expected owner source
-    Just (LoadCache moduleSlot syntaxSlot _ _) ->
+    Just (LoadCache mode _ _ _ _) ->
+      readModuleCachedWithMode mode cache expected owner source
+
+readModuleCachedWithMode :: ManifestMode -> Maybe LoadCache -> String -> String -> String -> IO Module
+readModuleCachedWithMode requestedMode cache expected owner source =
+  case cache of
+    Nothing ->
+      do
+        parsed <- readModuleWithModeDigest requestedMode expected owner source
+        case parsed of
+          (_, (_, m)) -> ioReturn m
+    Just (LoadCache _ moduleSlot syntaxSlot _ _) ->
       do
         checkExpectedSourceSyntax expected
         saved <- stToIO (readSTArray moduleSlot 0)
         case Map.lookup compareString source saved of
-          Just (savedDigest, (savedSyntax, Module name _ src imps)) ->
+          Just (cachedMode, (savedDigest, (savedSyntax, Module name _ src imps))) ->
             do
               actual <- fileDigest source
               O.require
                 (eqString actual savedDigest)
                 "package sources or manifests changed during build/test"
-              O.require
-                (eqString expected "" || eqString expected savedSyntax)
-                (source ++ ": source-syntax does not match source marker")
-              ioReturn (Module name owner src imps)
+              if modeSatisfies cachedMode requestedMode
+                then do
+                  O.require
+                    (eqString expected "" || eqString expected savedSyntax)
+                    (source ++ ": source-syntax does not match source marker")
+                  ioReturn (Module name owner src imps)
+                else do
+                  entry <- readModuleWithModeDigest requestedMode expected owner source
+                  case entry of
+                    (digest, (syntaxName, m)) ->
+                      do
+                        O.require
+                          (eqString digest savedDigest && eqString syntaxName savedSyntax)
+                          "package sources or manifests changed during build/test"
+                        let upgradedMode = strongerMode cachedMode requestedMode
+                        savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
+                        let nextSyntaxMode =
+                              case Map.lookup compareString source savedSyntaxes of
+                                Just (synMode, _) -> strongerMode synMode upgradedMode
+                                Nothing -> upgradedMode
+                        stToIO
+                          ( writeSTArray
+                              syntaxSlot
+                              0
+                              (Map.insert compareString source (nextSyntaxMode, (digest, syntaxName)) savedSyntaxes)
+                          )
+                        next <- stToIO (readSTArray moduleSlot 0)
+                        stToIO
+                          ( writeSTArray
+                              moduleSlot
+                              0
+                              (Map.insert compareString source (upgradedMode, (digest, (syntaxName, m))) next)
+                          )
+                        ioReturn m
           Nothing ->
             do
-              entry <- readModuleWithSyntaxDigest expected owner source
+              entry <- readModuleWithModeDigest requestedMode expected owner source
               case entry of
                 (digest, (syntaxName, m)) ->
                   do
                     savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
                     case Map.lookup compareString source savedSyntaxes of
-                      Just (synDigest, synSyntax) ->
-                        O.require
-                          (eqString digest synDigest && eqString syntaxName synSyntax)
-                          "package sources or manifests changed during build/test"
+                      Just (synMode, (synDigest, synSyntax)) ->
+                        do
+                          O.require
+                            (eqString digest synDigest && eqString syntaxName synSyntax)
+                            "package sources or manifests changed during build/test"
+                          let mergedSyntaxMode = strongerMode synMode requestedMode
+                          stToIO
+                            ( writeSTArray
+                                syntaxSlot
+                                0
+                                (Map.insert compareString source (mergedSyntaxMode, (digest, syntaxName)) savedSyntaxes)
+                            )
                       Nothing ->
-                        stToIO (writeSTArray syntaxSlot 0 (Map.insert compareString source (digest, syntaxName) savedSyntaxes))
+                        stToIO
+                          ( writeSTArray
+                              syntaxSlot
+                              0
+                              (Map.insert compareString source (requestedMode, (digest, syntaxName)) savedSyntaxes)
+                          )
                     next <- stToIO (readSTArray moduleSlot 0)
-                    stToIO (writeSTArray moduleSlot 0 (Map.insert compareString source (digest, (syntaxName, m)) next))
+                    stToIO
+                      ( writeSTArray
+                          moduleSlot
+                          0
+                          (Map.insert compareString source (requestedMode, (digest, (syntaxName, m))) next)
+                      )
                     ioReturn m
 
 readModuleFromGraph :: PackageGraph -> String -> String -> String -> IO Module
-readModuleFromGraph graph expected owner source =
+readModuleFromGraph graph =
+  readModuleFromGraphWithMode (packageManifestMode graph) graph
+
+readModuleFromGraphWithMode :: ManifestMode -> PackageGraph -> String -> String -> String -> IO Module
+readModuleFromGraphWithMode requestedMode graph expected owner source =
   do
     checkExpectedSourceSyntax expected
     if packageValidated graph
       then case Map.lookup compareString source (packageValidatedModules graph) of
-        Just (savedDigest, (savedSyntax, Module name _ src imps)) ->
+        Just (cachedMode, (savedDigest, (savedSyntax, Module name _ src imps))) ->
           do
             actual <- fileDigest source
             O.require
               (eqString actual savedDigest)
               "package sources or manifests changed during build/test"
-            O.require
-              (eqString expected "" || eqString expected savedSyntax)
-              (source ++ ": source-syntax does not match source marker")
-            ioReturn (Module name owner src imps)
+            if modeSatisfies cachedMode requestedMode
+              then do
+                O.require
+                  (eqString expected "" || eqString expected savedSyntax)
+                  (source ++ ": source-syntax does not match source marker")
+                ioReturn (Module name owner src imps)
+              else do
+                entry <- readModuleWithModeDigest requestedMode expected owner source
+                case entry of
+                  (digest, (syntaxName, m)) ->
+                    do
+                      O.require
+                        (eqString digest savedDigest && eqString syntaxName savedSyntax)
+                        "package sources or manifests changed during build/test"
+                      ioReturn m
         Nothing -> O.fatal "package sources or manifests changed during build/test"
-      else readModuleWithSyntax expected owner source
+      else do
+        parsed <- readModuleWithModeDigest requestedMode expected owner source
+        case parsed of
+          (_, (_, m)) -> ioReturn m
 
 sourceSyntaxExpectation value fallback = J.getText "source-syntax" fallback value
 
@@ -346,47 +537,170 @@ validateSourceSyntaxCached :: Maybe LoadCache -> String -> String -> IO ()
 validateSourceSyntaxCached cache expected source =
   case cache of
     Nothing -> validateSourceSyntax expected source
-    Just (LoadCache moduleSlot syntaxSlot _ _) ->
+    Just (LoadCache mode _ _ _ _) ->
+      validateSourceSyntaxCachedWithMode mode cache expected source
+
+validateSourceSyntaxCachedWithMode :: ManifestMode -> Maybe LoadCache -> String -> String -> IO ()
+validateSourceSyntaxCachedWithMode requestedMode cache expected source =
+  case cache of
+    Nothing ->
+      case requestedMode of
+        ManifestFullSyntax -> validateSourceSyntax expected source
+        ManifestHeaderOnly -> withSourceSyntaxDigestHeader expected source (\_ _ _ -> ioReturn ())
+    Just (LoadCache _ moduleSlot syntaxSlot _ _) ->
       do
         checkExpectedSourceSyntax expected
         saved <- stToIO (readSTArray moduleSlot 0)
         case Map.lookup compareString source saved of
-          Just (savedDigest, (savedSyntax, _)) ->
-            do
-              actual <- fileDigest source
-              O.require
-                (eqString actual savedDigest)
-                "package sources or manifests changed during build/test"
-              O.require
-                (eqString expected "" || eqString expected savedSyntax)
-                (source ++ ": source-syntax does not match source marker")
+          Just (cachedMode, (savedDigest, (savedSyntax, _))) ->
+            if modeSatisfies cachedMode requestedMode
+              then do
+                actual <- fileDigest source
+                O.require
+                  (eqString actual savedDigest)
+                  "package sources or manifests changed during build/test"
+                O.require
+                  (eqString expected "" || eqString expected savedSyntax)
+                  (source ++ ": source-syntax does not match source marker")
+              else do
+                savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
+                case Map.lookup compareString source savedSyntaxes of
+                  Just (synMode, (synDigest, synSyntax)) ->
+                    if modeSatisfies synMode requestedMode
+                      then do
+                        actual <- fileDigest source
+                        O.require
+                          (eqString actual savedDigest && eqString actual synDigest)
+                          "package sources or manifests changed during build/test"
+                        O.require
+                          (eqString expected "" || eqString expected synSyntax)
+                          (source ++ ": source-syntax does not match source marker")
+                      else
+                        withSourceSyntaxDigest
+                          expected
+                          source
+                          ( \digest syntax _ ->
+                              do
+                                let syntaxName = Lexer.sourceSyntaxName syntax
+                                O.require
+                                  (eqString digest savedDigest && eqString digest synDigest && eqString syntaxName savedSyntax)
+                                  "package sources or manifests changed during build/test"
+                                next <- stToIO (readSTArray syntaxSlot 0)
+                                stToIO
+                                  ( writeSTArray
+                                      syntaxSlot
+                                      0
+                                      (Map.insert compareString source (ManifestFullSyntax, (digest, syntaxName)) next)
+                                  )
+                          )
+                  Nothing ->
+                    withSourceSyntaxDigest
+                      expected
+                      source
+                      ( \digest syntax _ ->
+                          do
+                            let syntaxName = Lexer.sourceSyntaxName syntax
+                            O.require
+                              (eqString digest savedDigest && eqString syntaxName savedSyntax)
+                              "package sources or manifests changed during build/test"
+                            next <- stToIO (readSTArray syntaxSlot 0)
+                            stToIO
+                              ( writeSTArray
+                                  syntaxSlot
+                                  0
+                                  (Map.insert compareString source (ManifestFullSyntax, (digest, syntaxName)) next)
+                              )
+                      )
           Nothing ->
             do
               savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
               case Map.lookup compareString source savedSyntaxes of
-                Just (savedDigest, savedSyntax) ->
-                  do
-                    actual <- fileDigest source
-                    O.require
-                      (eqString actual savedDigest)
-                      "package sources or manifests changed during build/test"
-                    O.require
-                      (eqString expected "" || eqString expected savedSyntax)
-                      (source ++ ": source-syntax does not match source marker")
+                Just (synMode, (savedDigest, savedSyntax)) ->
+                  if modeSatisfies synMode requestedMode
+                    then do
+                      actual <- fileDigest source
+                      O.require
+                        (eqString actual savedDigest)
+                        "package sources or manifests changed during build/test"
+                      O.require
+                        (eqString expected "" || eqString expected savedSyntax)
+                        (source ++ ": source-syntax does not match source marker")
+                    else
+                      withSourceSyntaxDigest
+                        expected
+                        source
+                        ( \digest syntax _ ->
+                            do
+                              let syntaxName = Lexer.sourceSyntaxName syntax
+                              O.require
+                                (eqString digest savedDigest && eqString syntaxName savedSyntax)
+                                "package sources or manifests changed during build/test"
+                              next <- stToIO (readSTArray syntaxSlot 0)
+                              stToIO
+                                ( writeSTArray
+                                    syntaxSlot
+                                    0
+                                    (Map.insert compareString source (ManifestFullSyntax, (digest, syntaxName)) next)
+                                )
+                        )
                 Nothing ->
-                  withSourceSyntaxDigest
-                    expected
-                    source
-                    ( \digest syntax _ ->
+                  let record digest syntax _ =
                         do
                           next <- stToIO (readSTArray syntaxSlot 0)
                           stToIO
                             ( writeSTArray
                                 syntaxSlot
                                 0
-                                (Map.insert compareString source (digest, Lexer.sourceSyntaxName syntax) next)
+                                (Map.insert compareString source (requestedMode, (digest, Lexer.sourceSyntaxName syntax)) next)
                             )
-                    )
+                   in case requestedMode of
+                        ManifestFullSyntax -> withSourceSyntaxDigest expected source record
+                        ManifestHeaderOnly -> withSourceSyntaxDigestHeader expected source record
+
+withSourceSyntaxDigestHeader :: forall a. String -> String -> (String -> SourceSyntax -> String -> IO a) -> IO a
+withSourceSyntaxDigestHeader expected source action =
+  do
+    checkExpectedSourceSyntax expected
+    raw <- Storage.readRaw source
+    case raw of
+      Left error -> O.fatal error
+      Right bytes ->
+        do
+          digest <- byteArrayDigest bytes
+          size <- lengthByteArray bytes
+          O.require (size <= Storage.maxBytes) "UTF-8 file byte limit exceeded"
+          let step decodedEnd revChunks targetEnd = do
+                (nextEnd, nextChunks, text) <- decodePrefixChunk bytes decodedEnd targetEnd revChunks
+                let isPartial = nextEnd < size
+                    nextTarget = minInt size (maxInt (nextEnd + 4096) (nextEnd * 2))
+                case Lexer.selectSourcePrologueHeader isPartial source text of
+                  Left error -> O.fatal error
+                  Right Lexer.PrologueNeedMore ->
+                    step nextEnd nextChunks nextTarget
+                  Right (Lexer.PrologueReady syntax _ end) ->
+                    if Lexer.isSharedSyntax syntax
+                      then
+                        let finishShared = do
+                              O.require
+                                (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
+                                (source ++ ": source-syntax does not match source marker")
+                              action digest syntax text
+                         in case Layout.scanModuleHeaderTokens isPartial syntax source text end of
+                              Left error -> O.fatal error
+                              Right Layout.HeaderScanNeedMore ->
+                                step nextEnd nextChunks nextTarget
+                              Right (Layout.HeaderScanReady _ _ _) -> finishShared
+                              Right (Layout.HeaderScanFallbackFull _) -> finishShared
+                      else do
+                        fullText <- finishRestUtf8 bytes nextEnd size nextChunks text
+                        case Lexer.checkSourceDirectives syntax source fullText end of
+                          Left error -> O.fatal error
+                          Right _ -> do
+                            O.require
+                              (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
+                              (source ++ ": source-syntax does not match source marker")
+                            action digest syntax fullText
+          step 0 [] (minInt size 4096)
 
 withSourceSyntax :: forall a. String -> String -> (SourceSyntax -> String -> IO a) -> IO a
 withSourceSyntax expected source action =
@@ -451,7 +765,7 @@ readPackageWith cache path =
           do
             case cache of
               Nothing -> ioReturn ()
-              Just (LoadCache _ _ manifests _) ->
+              Just (LoadCache _ _ _ manifests _) ->
                 do
                   saved <- stToIO (readSTArray manifests 0)
                   stToIO (writeSTArray manifests 0 (Map.insert compareString path manifestDigest saved))
@@ -829,7 +1143,10 @@ targetCrateModulesWith cache graph p target =
 
 load path = loadWith path J.empty
 
-loadWith path options =
+loadWith path options = loadWithMode ManifestFullSyntax path options
+
+loadWithMode :: ManifestMode -> String -> J.Json -> IO PackageGraph
+loadWithMode mode path options =
   do
     let selected =
           J.set
@@ -840,7 +1157,7 @@ loadWith path options =
     syntaxSlot <- stToIO (newSTArray 1 Map.empty)
     manifestSlot <- stToIO (newSTArray 1 Map.empty)
     bindingSlot <- stToIO (newSTArray 1 Map.empty)
-    let cache = LoadCache moduleSlot syntaxSlot manifestSlot bindingSlot
+    let cache = LoadCache mode moduleSlot syntaxSlot manifestSlot bindingSlot
     ps <- visitWithCached (Just cache) selected path [] []
     let p = S.last ps
     let ms = S.concatMap packageModules ps
@@ -871,7 +1188,7 @@ loadWith path options =
     validatedModules <- stToIO (readSTArray moduleSlot 0)
     validatedManifests <- stToIO (readSTArray manifestSlot 0)
     validatedBindings <- stToIO (readSTArray bindingSlot 0)
-    ioReturn (buildPackageGraphWithCache (packageName p) ps ms validatedModules validatedManifests validatedBindings)
+    ioReturn (buildPackageGraphWithCache mode (packageName p) ps ms validatedModules validatedManifests validatedBindings)
 
 libraryDependencies graph p =
   S.map
@@ -1047,7 +1364,7 @@ snapshot graph =
                         hash <- fileDigest path
                         if validated
                           then case Map.lookup compareString path validatedModules of
-                            Just (savedDigest, _) ->
+                            Just (_, (savedDigest, _)) ->
                               O.require
                                 (eqString hash savedDigest)
                                 "package sources or manifests changed during build/test"

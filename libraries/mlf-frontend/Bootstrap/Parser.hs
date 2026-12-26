@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Parser where
 
@@ -329,6 +329,123 @@ parseModuleChecking sourcePackage check file source =
         Right result
       else Right result
 
+data ModuleHeader = ModuleHeader String [Import] SourceSyntax Cursor
+
+data PartialModuleHeader
+  = ModuleHeaderNeedMore
+  | ModuleHeaderReady ModuleHeader
+
+headerModuleIdentity :: ModuleHeader -> String
+headerModuleIdentity (ModuleHeader identity _ _ _) = identity
+
+headerImports :: ModuleHeader -> [Import]
+headerImports (ModuleHeader _ imports _ _) = imports
+
+headerSyntax :: ModuleHeader -> SourceSyntax
+headerSyntax (ModuleHeader _ _ syntax _) = syntax
+
+headerPrologueEnd :: ModuleHeader -> Cursor
+headerPrologueEnd (ModuleHeader _ _ _ end) = end
+
+checkListEither :: forall a. (a -> Either String ()) -> [a] -> Either String ()
+checkListEither f xs =
+  case xs of
+    [] -> Right ()
+    x : rest ->
+      case f x of
+        Left err -> Left err
+        Right _ -> checkListEither f rest
+
+-- Parse only the prologue, optional module header/export list, and leading
+-- import declarations without lexing or parsing the module body.
+parseModuleHeaderChecking ::
+  (SourceSyntax -> Cursor -> Either String ()) ->
+  String ->
+  String ->
+  Either String ModuleHeader
+parseModuleHeaderChecking check file source =
+  case parseModuleHeaderPartialChecking False check file source of
+    Left err -> Left err
+    Right ModuleHeaderNeedMore -> Left (file ++ ": unexpected incomplete module header")
+    Right (ModuleHeaderReady header) -> Right header
+
+parseModuleHeaderPartialChecking ::
+  Bool ->
+  (SourceSyntax -> Cursor -> Either String ()) ->
+  String ->
+  String ->
+  Either String PartialModuleHeader
+parseModuleHeaderPartialChecking isPartial check file source =
+  let finishHeader syntax extensions end tokens =
+        let allowTupleSections =
+              not (isSharedSyntax syntax) || elem eqString "TupleSections" extensions
+         in do
+              parsed <-
+                runParserWithProfileAndTupleSectionsInPackage
+                  "main"
+                  syntax
+                  allowTupleSections
+                  sourceModuleHeader
+                  file
+                  tokens
+              case parsed of
+                (header, imports) ->
+                  let identity = case header of
+                        Nothing -> "Main"
+                        Just (name, _) -> name
+                   in do
+                        when
+                          (eqString identity "MLF.Primitive")
+                          (Left "MLF.Primitive is a reserved native builtin module")
+                        when
+                          (isHaskellSurfaceSyntax syntax && eqString identity "Prelude")
+                          (Left "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive")
+                        when
+                          (isMlfHaskellSyntax syntax)
+                          (checkListEither (validateSurfaceImport syntax) imports)
+                        when
+                          (isSharedSyntax syntax)
+                          ( do
+                              unless
+                                (isJust header)
+                                (Left (file ++ ": shared source requires a named declaration-only module"))
+                              checkListEither validateSharedImport imports
+                              case header of
+                                Just (_, Just items) -> checkListEither validateSharedExport items
+                                _ -> Right ()
+                          )
+                        Right (ModuleHeaderReady (ModuleHeader identity imports syntax end))
+      finishScan syntax extensions end scanned =
+        case scanned of
+          HeaderScanNeedMore -> Right ModuleHeaderNeedMore
+          HeaderScanFallbackFull mbHeader -> do
+            _ <- scanFullProfileTokens syntax file source
+            tokens <- case mbHeader of
+              Just (ordered, finish) -> layoutModuleHeaderScanned syntax file source ordered finish
+              Nothing -> layoutTokensWithProfile syntax True file source
+            finishHeader syntax extensions end tokens
+          HeaderScanReady ordered finish _ -> do
+            tokens <- layoutModuleHeaderScanned syntax file source ordered finish
+            finishHeader syntax extensions end tokens
+   in case selectSourcePrologueHeader isPartial file source of
+        Left err -> Left err
+        Right PrologueNeedMore -> Right ModuleHeaderNeedMore
+        Right (PrologueReady syntax extensions end) ->
+          if isSharedSyntax syntax
+            then case scanModuleHeaderTokens isPartial syntax file source end of
+              Left err -> Left err
+              Right HeaderScanNeedMore -> Right ModuleHeaderNeedMore
+              Right scanned ->
+                do
+                  check syntax end
+                  finishScan syntax extensions end scanned
+            else do
+              check syntax end
+              case scanModuleHeaderTokens isPartial syntax file source end of
+                Left err -> Left err
+                Right HeaderScanNeedMore -> Right ModuleHeaderNeedMore
+                Right scanned -> finishScan syntax extensions end scanned
+
 parseProgram :: String -> String -> Either String SProgram
 parseProgram file source =
   case parseModule file source of
@@ -382,23 +499,45 @@ standaloneProgramWith wrapEntry (SourceModule _ _ _ _ datatypes classes instance
                             else SClassProgram datatypes classes closed expression
                         )
 
+moduleHeaderDecl :: Parser (String, Maybe [Export])
+moduleHeaderDecl =
+  pThen
+    (pToken "module")
+    ( do
+        name <- moduleName
+        exports <- pOptional (pParens (pSepEndBy (exportItem True) (pToken ",")))
+        pToken "where"
+        pPure (name, exports)
+    )
+
+manyHeaderImports :: Parser [Import]
+manyHeaderImports =
+  let item = pBefore importDeclaration separator
+      go acc state consumed =
+        case pRun item state of
+          PSuccess value next step ->
+            let acc' = value : acc
+                consumed' = consumed || step
+             in seq acc' (seq consumed' (go acc' next consumed'))
+          PFailure err failState True -> PFailure err failState True
+          PFailure _ _ False -> PSuccess (reverse acc) state consumed
+   in Parser (\initial -> go [] initial False)
+
+sourceModuleHeader :: Parser (Maybe (String, Maybe [Export]), [Import])
+sourceModuleHeader =
+  do
+    header <- pOptional moduleHeaderDecl
+    pSetSourceModule (case header of Just (name, _) -> name; Nothing -> "Main")
+    imports <- pBraces manyHeaderImports
+    pPure (header, imports)
+
 sourceModule :: String -> Parser SourceModule
 sourceModule = sourceModuleWith equationExpression
 
 sourceModuleWith rhs file =
   do
     syntax <- pSourceSyntax
-    header <-
-      pOptional
-        ( pThen
-            (pToken "module")
-            ( do
-                name <- moduleName
-                exports <- pOptional (pParens (pSepEndBy (exportItem True) (pToken ",")))
-                pToken "where"
-                pPure (name, exports)
-            )
-        )
+    header <- pOptional moduleHeaderDecl
     pSetSourceModule (case header of Just (name, _) -> name; Nothing -> "Main")
     pBraces
       ( do
@@ -2197,7 +2336,7 @@ typeBinder =
             ( do
                 name <- typeVariable
                 let kindBound = pThen (pToken "::") (pMap (\k -> (Flexible, name, case k of Star -> SBottom; _ -> SBottomKind k)) kindParser)
-                    bound flag token = pThen (pToken token) (pMap (flag, name,) typ)
+                    bound flag token = pThen (pToken token) (pMap (flag,name,) typ)
                 byMlfHaskell (pChoices [kindBound, bound Flexible ">=", bound Rigid "="]) kindBound
             )
         )

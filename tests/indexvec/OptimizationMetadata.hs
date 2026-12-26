@@ -1,12 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OptimizationMetadata (run) where
 
-import Control.Exception (ErrorCall (..), bracket, catch, evaluate, try)
+import Control.Exception (ErrorCall (..), IOException, bracket, catch, displayException, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.List (intercalate)
 import System.Directory (canonicalizePath, createDirectory, doesFileExist, getTemporaryDirectory,
                          removeDirectoryRecursive, removeFile)
-import System.IO (hClose, openBinaryTempFile)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.IO (IOMode (WriteMode), hClose, hPutChar, openBinaryFile, openBinaryTempFile)
+import qualified Package.Json as PJson
+import qualified Package.Manifest as Manifest
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Bitstream as Wire
@@ -282,6 +285,286 @@ utf8Checks = do
   reject 8200 [(4095,240),(4096,159),(4097,152),(4098,128),(8199,255)] "invalid binary UTF-8 leading byte"
   reject 8200 [(4095,194),(4096,97),(8191,255)] "invalid binary UTF-8 continuation"
   reject 8200 [(4095,237),(4096,160),(4097,128),(8191,255)] "noncanonical binary UTF-8 scalar"
+  -- Verify incremental strictUtf8Prefix preserves multi-byte scalars straddling
+  -- 4096-byte chunk boundaries and rejects malformed prefixes identically.
+  let incrementalDecode bytes chunk = go 0 []
+        where
+          go pos acc = do
+            size <- P.lengthByteArray bytes
+            if pos >= size
+              then pure (Right (concat (reverse acc)))
+              else do
+                res <- Wire.strictUtf8Prefix size bytes pos (pos + chunk)
+                case res of
+                  T.Left err -> pure (Left (H.unpack err))
+                  T.Right (nextPos, piece) ->
+                    if nextPos <= pos
+                      then fail "strictUtf8Prefix made no forward progress"
+                      else go nextPos (H.unpack piece : acc)
+  forM_ [4093..4097] $ \n -> do
+    forM_ ["ø", "中", "😀"] $ \glyph -> do
+      let sample = ascii n ++ glyph ++ ascii 128 ++ glyph ++ ascii 64
+      bytes <- P.byteArrayFromString (H.literal sample)
+      decoded <- incrementalDecode bytes 4096
+      need ("strictUtf8Prefix boundary mismatch at " ++ show n) (decoded == Right sample)
+  -- Stray continuation byte at offset 4096 after ASCII byte 4095 must not
+  -- poison prefix [0..4096), and must fail on the subsequent chunk.
+  do
+    bytes <- P.newByteArray 4100 97
+    P.writeByteArray bytes 4096 128
+    first <- Wire.strictUtf8Prefix 4100 bytes 0 4096
+    case first of
+      T.Right (nextPos, piece) ->
+        need "ASCII prefix before stray continuation failed" (nextPos == 4096 && H.unpack piece == replicate 4096 'a')
+      T.Left err -> fail ("ASCII prefix rejected stray continuation past boundary: " ++ H.unpack err)
+    second <- Wire.strictUtf8Prefix 4100 bytes 4096 4100
+    case second of
+      T.Left err -> need "stray continuation diagnostic changed" (H.unpack err == "invalid binary UTF-8 leading byte")
+      T.Right _ -> fail "accepted stray continuation byte"
+  -- Multi-byte lead byte at 4095 followed by invalid continuation at 4096 must
+  -- fail immediately on the first prefix with the exact same diagnostic.
+  do
+    bytes <- P.newByteArray 4100 97
+    P.writeByteArray bytes 4095 228
+    first <- Wire.strictUtf8Prefix 4100 bytes 0 4096
+    case first of
+      T.Left err -> need "straddling invalid continuation diagnostic changed" (H.unpack err == "invalid binary UTF-8 continuation")
+      T.Right _ -> fail "accepted invalid continuation straddling 4096"
+  -- Noncanonical scalar straddling 4096 must fail immediately.
+  do
+    bytes <- P.newByteArray 4100 97
+    P.writeByteArray bytes 4095 237
+    P.writeByteArray bytes 4096 160
+    P.writeByteArray bytes 4097 128
+    first <- Wire.strictUtf8Prefix 4100 bytes 0 4096
+    case first of
+      T.Left err -> need "straddling noncanonical scalar diagnostic changed" (H.unpack err == "noncanonical binary UTF-8 scalar")
+      T.Right _ -> fail "accepted noncanonical scalar straddling 4096"
+  -- P1 #4: 4094 ASCII + E4 61 | 61 must report invalid continuation (not truncated)
+  -- matching full strictUtf8, while physical EOF 4094 ASCII + E4 61 still reports truncated.
+  let checkUtf8CutParity label size patches expectedErr = do
+        bytes <- P.newByteArray size 97
+        forM_ patches $ \(idx, val) -> P.writeByteArray bytes idx val
+        full <- Wire.strictUtf8 size bytes
+        let want = case full of
+              T.Left e -> Left (H.unpack e)
+              T.Right s -> Right (H.unpack s)
+        need (label ++ ": full strictUtf8 mismatch, got " ++ show want) (want == Left expectedErr)
+        forM_ [1, 7, 64, 4095, 4096, 4097] $ \chunk -> do
+          inc <- incrementalDecode bytes chunk
+          need (label ++ ": incremental chunk=" ++ show chunk ++ " got " ++ show inc ++ " want " ++ show want) (inc == want)
+  checkUtf8CutParity "4094 ASCII + E4 61 | 61" 4097 [(4094, 0xE4), (4095, 0x61), (4096, 0x61)] "invalid binary UTF-8 continuation"
+  checkUtf8CutParity "4094 ASCII + E4 61 EOF" 4096 [(4094, 0xE4), (4095, 0x61)] "truncated binary UTF-8 scalar"
+  checkUtf8CutParity "4093 ASCII + F0 90 61 | 61" 4097 [(4093, 0xF0), (4094, 0x90), (4095, 0x61), (4096, 0x61)] "invalid binary UTF-8 continuation"
+  checkUtf8CutParity "4094 ASCII + ED A0 | 80 surrogate" 4097 [(4094, 0xED), (4095, 0xA0), (4096, 0x80)] "noncanonical binary UTF-8 scalar"
+  checkUtf8CutParity "4094 ASCII + E0 80 | 80 overlong" 4097 [(4094, 0xE0), (4095, 0x80), (4096, 0x80)] "noncanonical binary UTF-8 scalar"
+  checkUtf8CutParity "4095 ASCII + 80 | FF stray cont before bad byte" 4097 [(4095, 0x80), (4096, 0xFF)] "invalid binary UTF-8 leading byte"
+  -- Valid 4-byte scalar ending at exactly 4096 followed by unrelated 0xFF at 4096:
+  -- prefix [0..4096) must succeed without reading 0xFF, then [4096..4097) must reject 0xFF.
+  do
+    bytes <- P.newByteArray 4097 97
+    P.writeByteArray bytes 4092 0xF0
+    P.writeByteArray bytes 4093 0x90
+    P.writeByteArray bytes 4094 0x80
+    P.writeByteArray bytes 4095 0x80
+    P.writeByteArray bytes 4096 0xFF
+    first <- Wire.strictUtf8Prefix 4097 bytes 0 4096
+    case first of
+      T.Right (nextPos, _) -> need "valid 4-byte ending at 4096 over-read into 4096" (nextPos == 4096)
+      T.Left err -> fail ("valid 4-byte ending at 4096 failed: " ++ H.unpack err)
+    second <- Wire.strictUtf8Prefix 4097 bytes 4096 4097
+    case second of
+      T.Left err -> need "unrelated 0xFF diagnostic mismatch" (H.unpack err == "invalid binary UTF-8 leading byte")
+      T.Right _ -> fail "accepted 0xFF at 4096"
+  -- End-to-end ByteArray -> Package.Manifest boundary, mode isolation, upgrade, and drift checks.
+  let withCatchFatal action = bracket
+        (lookupEnv "MLF_INTERNAL_CATCH_FATAL")
+        (\old -> case old of Nothing -> unsetEnv "MLF_INTERNAL_CATCH_FATAL"; Just v -> setEnv "MLF_INTERNAL_CATCH_FATAL" v)
+        (\_ -> setEnv "MLF_INTERNAL_CATCH_FATAL" "1" >> action)
+      tryIO :: IO b -> IO (Either IOException b)
+      tryIO = try
+      tryFatal :: IO a -> IO (Either String a)
+      tryFatal act = do
+        r <- tryIO act
+        pure (case r of Left e -> Left (displayException e); Right v -> Right v)
+      writeRawBytes path bs = bracket (openBinaryFile path WriteMode) hClose (\h -> mapM_ (hPutChar h . toEnum) bs)
+      strBytes s = map fromEnum s
+      hasSub sub str = any (isPref sub) (tailsS str)
+      isPref [] _ = True
+      isPref _ [] = False
+      isPref (a:as) (b:bs) = a == b && isPref as bs
+      tailsS [] = [[]]
+      tailsS xs@(_:ys) = xs : tailsS ys
+  withCatchFatal $ do
+    tmpRoot <- getTemporaryDirectory
+    (probeFile, probeHandle) <- openBinaryTempFile tmpRoot "mlf-hdr-manifest"
+    hClose probeHandle
+    removeFile probeFile
+    bracket
+      (createDirectory probeFile >> canonicalizePath probeFile)
+      removeDirectoryRecursive
+      $ \dir -> do
+        let shPrologue =
+              "-- mlf:syntax shared-haskell-v1\n" ++
+              "{-# LANGUAGE FlexibleContexts, FlexibleInstances, KindSignatures, MultiParamTypeClasses, NoImplicitPrelude, NoMonomorphismRestriction, OverloadedStrings, RankNTypes #-}\n"
+            -- 1) Multi-chunk boundary files (4095, 4096, 4097): valid UTF-8 header + imports straddling 4096.
+        forM_ [4095, 4096, 4097] $ \padLen -> do
+          let prefixPad = "-- " ++ replicate (padLen - length shPrologue - 6) 'a' ++ "中\n"
+              src = shPrologue ++ prefixPad ++ "module Boundary" ++ show padLen ++ " (\n  val\n) where\nimport Good\nval = 1\n"
+              p = dir ++ "/Boundary" ++ show padLen ++ ".hs"
+          writeFile p src
+          fullRes <- Manifest.readModuleWithSyntaxDigest "" "pkg" (H.literal p)
+          hdrRes <- Manifest.readModuleHeaderWithSyntaxDigest "" "pkg" (H.literal p)
+          let modView (d, (syn, Manifest.Module mn ow ms imps)) = (H.unpack d, H.unpack syn, H.unpack mn, H.unpack ow, H.unpack ms, map H.unpack imps)
+          need ("Manifest boundary parity failed at " ++ show padLen) (modView fullRes == modView hdrRes)
+        -- 2) Invalid UTF-8 & escape errors straddling 4096 in ManifestHeaderOnly match ManifestFullSyntax.
+        let checkManifestRawErr name rawBytes wantNeedle = do
+              let p = dir ++ "/" ++ name ++ ".hs"
+              writeRawBytes p rawBytes
+              rFull <- tryFatal (Manifest.readModuleWithSyntaxDigest "" "pkg" (H.literal p))
+              rHdr <- tryFatal (Manifest.readModuleHeaderWithSyntaxDigest "" "pkg" (H.literal p))
+              case (rFull, rHdr) of
+                (Left ef, Left eh) -> do
+                  need (name ++ " full missing " ++ wantNeedle ++ ", got: " ++ ef) (hasSub wantNeedle ef)
+                  need (name ++ " hdr missing " ++ wantNeedle ++ ", got: " ++ eh) (hasSub wantNeedle eh)
+                other -> fail (name ++ " expected Left/Left, got " ++ show (case other of (Right _, _) -> "RF"; _ -> "RH"))
+            padTo4094 =
+              let base = shPrologue ++ "-- "
+              in strBytes base ++ replicate (4094 - length base) 97
+        checkManifestRawErr "BadCont4094" (padTo4094 ++ [0xE4, 0x61, 0x61]) "invalid binary UTF-8 continuation"
+        checkManifestRawErr "TruncEof4094" (padTo4094 ++ [0xE4, 0x61]) "truncated binary UTF-8 scalar"
+        checkManifestRawErr "Surr4094" (padTo4094 ++ [0xED, 0xA0, 0x80, 10]) "noncanonical binary UTF-8 scalar"
+        checkManifestRawErr "Overlong4094" (padTo4094 ++ [0xE0, 0x80, 0x80, 10]) "noncanonical binary UTF-8 scalar"
+        checkManifestRawErr "Stray4095" (padTo4094 ++ [97, 0x80, 0xFF]) "invalid binary UTF-8 leading byte"
+        checkManifestRawErr "TrailEscEof" (strBytes (shPrologue ++ "module A where { import \"abc\\")) "unterminated string escape"
+        -- 3) Mode isolation, automatic upgrade (HeaderOnly -> FullSyntax), and file drift detection.
+        let pkgDir = dir ++ "/modepkg"
+        createDirectory pkgDir
+        let goodPath = pkgDir ++ "/Good.hs"
+            brokenBodyPath = pkgDir ++ "/BrokenBody.hs"
+            badWsBodyPath = pkgDir ++ "/BadWsBody.hs"
+            mainPath = pkgDir ++ "/Main.hs"
+            manifestPath = pkgDir ++ "/mlf-package.json"
+        writeFile goodPath (shPrologue ++ "module Good where\nval = 1\n")
+        writeFile brokenBodyPath (shPrologue ++ "module BrokenBody where\nimport Good\nx = ;\n")
+        writeFile badWsBodyPath (shPrologue ++ "module BadWsBody where\nimport Good\nx = 1\n\ty = 2\n")
+        writeFile mainPath (shPrologue ++ "module Main where\nimport Good\nmain = val\n")
+        writeFile manifestPath
+          "{\"format\":1,\"name\":\"modepkg\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Good\":\"Good.hs\",\"BrokenBody\":\"BrokenBody.hs\",\"BadWsBody\":\"BadWsBody.hs\"}},\"executables\":{\"app\":{\"main\":\"Main.hs\"}}}"
+        -- FullSyntax load rejects BrokenBody; HeaderOnly load succeeds.
+        rFullLoad <- tryFatal (Manifest.loadWithMode Manifest.ManifestFullSyntax (H.literal manifestPath) PJson.empty)
+        need "FullSyntax load must reject BrokenBody" (case rFullLoad of Left e -> hasSub "unexpected ;" e; Right _ -> False)
+        hdrGraph <- Manifest.loadWithMode Manifest.ManifestHeaderOnly (H.literal manifestPath) PJson.empty
+        -- HeaderOnly graph serves HeaderOnly reads, but upgrading to FullSyntax rejects BrokenBody!
+        _ <- Manifest.readModuleFromGraphWithMode Manifest.ManifestHeaderOnly hdrGraph "" "modepkg" (H.literal brokenBodyPath)
+        rGraphUpgradeBad <- tryFatal (Manifest.readModuleFromGraphWithMode Manifest.ManifestFullSyntax hdrGraph "" "modepkg" (H.literal brokenBodyPath))
+        need "readModuleFromGraphWithMode FullSyntax must not reuse HeaderOnly entry on BrokenBody"
+          (case rGraphUpgradeBad of Left e -> hasSub "unexpected ;" e; Right _ -> False)
+        _ <- Manifest.readModuleFromGraphWithMode Manifest.ManifestFullSyntax hdrGraph "" "modepkg" (H.literal goodPath)
+        -- Shared LoadCache: HeaderOnly hit must upgrade on FullSyntax request for both readModule and validateSourceSyntax.
+        mSlot <- P.stToIO (P.newSTArray 1 M.empty)
+        sSlot <- P.stToIO (P.newSTArray 1 M.empty)
+        mfSlot <- P.stToIO (P.newSTArray 1 M.empty)
+        bSlot <- P.stToIO (P.newSTArray 1 M.empty)
+        let sharedCache = T.Just (Manifest.LoadCache Manifest.ManifestHeaderOnly mSlot sSlot mfSlot bSlot)
+        _ <- Manifest.readModuleCachedWithMode Manifest.ManifestHeaderOnly sharedCache "" "modepkg" (H.literal brokenBodyPath)
+        rCacheUpgradeMod <- tryFatal (Manifest.readModuleCachedWithMode Manifest.ManifestFullSyntax sharedCache "" "modepkg" (H.literal brokenBodyPath))
+        need "readModuleCachedWithMode FullSyntax must reject HeaderOnly-cached BrokenBody"
+          (case rCacheUpgradeMod of Left e -> hasSub "unexpected ;" e; Right _ -> False)
+        Manifest.validateSourceSyntaxCachedWithMode Manifest.ManifestHeaderOnly sharedCache "" (H.literal badWsBodyPath)
+        rCacheUpgradeSyn <- tryFatal (Manifest.validateSourceSyntaxCachedWithMode Manifest.ManifestFullSyntax sharedCache "" (H.literal badWsBodyPath))
+        need "validateSourceSyntaxCachedWithMode FullSyntax must reject HeaderOnly-cached BadWsBody"
+          (case rCacheUpgradeSyn of Left e -> hasSub "spaces-only whitespace" e; Right _ -> False)
+        _ <- Manifest.readModuleCachedWithMode Manifest.ManifestHeaderOnly sharedCache "" "modepkg" (H.literal goodPath)
+        _ <- Manifest.readModuleCachedWithMode Manifest.ManifestFullSyntax sharedCache "" "modepkg" (H.literal goodPath)
+        _ <- Manifest.readModuleCachedWithMode Manifest.ManifestHeaderOnly sharedCache "" "modepkg" (H.literal mainPath)
+        -- File drift detection across both HeaderOnly -> FullSyntax upgrade and FullSyntax hit.
+        writeFile goodPath (shPrologue ++ "module Good where\nval = 2\n")
+        writeFile mainPath (shPrologue ++ "module Main where\nimport Good\nmain = val + 1\n")
+        rDriftGraph <- tryFatal (Manifest.readModuleFromGraphWithMode Manifest.ManifestFullSyntax hdrGraph "" "modepkg" (H.literal goodPath))
+        need "readModuleFromGraphWithMode must detect file drift"
+          (case rDriftGraph of Left e -> hasSub "changed during build/test" e; Right _ -> False)
+        rDriftCacheHit <- tryFatal (Manifest.readModuleCachedWithMode Manifest.ManifestFullSyntax sharedCache "" "modepkg" (H.literal goodPath))
+        need "readModuleCachedWithMode FullSyntax hit must detect file drift"
+          (case rDriftCacheHit of Left e -> hasSub "changed during build/test" e; Right _ -> False)
+        rDriftCacheUpgrade <- tryFatal (Manifest.readModuleCachedWithMode Manifest.ManifestFullSyntax sharedCache "" "modepkg" (H.literal mainPath))
+        need "readModuleCachedWithMode HeaderOnly->FullSyntax upgrade must detect file drift"
+          (case rDriftCacheUpgrade of Left e -> hasSub "changed during build/test" e; Right _ -> False)
+        -- 4) Shared header lexical profile ordering vs source-syntax mismatch (Case 1)
+        --    and test target missing stdout (Case 2, without hoisting ordinary syntax errors).
+        let orderDir = dir ++ "/orderpkg"
+        createDirectory orderDir
+        let badCommentMod = orderDir ++ "/BadComment.hs"
+            syntaxErrMod = orderDir ++ "/SyntaxErr.hs"
+            libBadCommentMf = orderDir ++ "/lib-bad-comment.json"
+            libSyntaxErrMf = orderDir ++ "/lib-syntax-err.json"
+            testBadCommentMf = orderDir ++ "/test-bad-comment.json"
+            testSyntaxErrMf = orderDir ++ "/test-syntax-err.json"
+        writeFile badCommentMod (shPrologue ++ "module A where\n--mlf:syntax x\nimport B\n")
+        writeFile syntaxErrMod (shPrologue ++ "module A where ; import B\n")
+        writeFile libBadCommentMf
+          "{\"format\":1,\"name\":\"orderlib1\",\"version\":\"0.1.0\",\"source-syntax\":\"mlf-haskell-v1\",\"library\":{\"modules\":{\"A\":\"BadComment.hs\"}}}"
+        writeFile libSyntaxErrMf
+          "{\"format\":1,\"name\":\"orderlib2\",\"version\":\"0.1.0\",\"source-syntax\":\"mlf-haskell-v1\",\"library\":{\"modules\":{\"A\":\"SyntaxErr.hs\"}}}"
+        writeFile testBadCommentMf
+          "{\"format\":1,\"name\":\"ordertest1\",\"version\":\"0.1.0\",\"tests\":{\"t\":{\"main\":\"BadComment.hs\"}}}"
+        writeFile testSyntaxErrMf
+          "{\"format\":1,\"name\":\"ordertest2\",\"version\":\"0.1.0\",\"tests\":{\"t\":{\"main\":\"SyntaxErr.hs\"}}}"
+        let checkLoadParity label mfPath wantNeedle = do
+              rFull <- tryFatal (Manifest.loadWithMode Manifest.ManifestFullSyntax (H.literal mfPath) PJson.empty)
+              rHdr <- tryFatal (Manifest.loadWithMode Manifest.ManifestHeaderOnly (H.literal mfPath) PJson.empty)
+              case (rFull, rHdr) of
+                (Left ef, Left eh) -> do
+                  need (label ++ " full missing " ++ wantNeedle ++ ", got: " ++ ef) (hasSub wantNeedle ef)
+                  need (label ++ " hdr missing " ++ wantNeedle ++ ", got: " ++ eh) (hasSub wantNeedle eh)
+                _ -> fail (label ++ " expected Left/Left for loadWithMode")
+        checkLoadParity "Case1-LibBadCommentVsMismatch" libBadCommentMf "shared line comments require a space after --"
+        checkLoadParity "Case1-LibSyntaxErrVsMismatch" libSyntaxErrMf "source-syntax does not match source marker"
+        checkLoadParity "Case2-TestBadCommentVsMissingStdout" testBadCommentMf "shared line comments require a space after --"
+        checkLoadParity "Case2-TestSyntaxErrVsMissingStdout" testSyntaxErrMf "expected stdout is required"
+        -- v4 SSOT: embedded '--' in operators and deferred token errors across lib mismatch and test missing stdout.
+        let checkDualOrderParity tag body libNeedle testNeedle = do
+              let modFile = tag ++ ".hs"
+                  modPath = orderDir ++ "/" ++ modFile
+                  libMf = orderDir ++ "/lib-" ++ tag ++ ".json"
+                  testMf = orderDir ++ "/test-" ++ tag ++ ".json"
+              writeFile modPath (shPrologue ++ body)
+              writeFile libMf
+                ("{\"format\":1,\"name\":\"orderlib\",\"version\":\"0.1.0\",\"source-syntax\":\"mlf-haskell-v1\",\"library\":{\"modules\":{\"A\":\"" ++ modFile ++ "\"}}}")
+              writeFile testMf
+                ("{\"format\":1,\"name\":\"ordertest\",\"version\":\"0.1.0\",\"tests\":{\"t\":{\"main\":\"" ++ modFile ++ "\"}}}")
+              checkLoadParity ("v4-Lib-" ++ tag) libMf libNeedle
+              checkLoadParity ("v4-Test-" ++ tag) testMf testNeedle
+        checkDualOrderParity
+          "EmbedDashTab"
+          "module A where\nimport B (+-- \tx\n  )\n"
+          "source-syntax does not match source marker"
+          "expected stdout is required"
+        checkDualOrderParity
+          "EmbedDashAscii"
+          "module A where\nimport B (+-- --x\n  )\n"
+          "source-syntax does not match source marker"
+          "expected stdout is required"
+        checkDualOrderParity
+          "EmbedDotDash"
+          "module A where\nimport B.--x\n"
+          "shared line comments require a space after --"
+          "shared line comments require a space after --"
+        checkDualOrderParity
+          "EmbedDashQuote"
+          "module A where\nimport B (+-- \"\n  )\n"
+          "source-syntax does not match source marker"
+          "expected stdout is required"
+        checkDualOrderParity
+          "EmbedDashLateMarker"
+          "module A where\nimport B (+-- -- mlf:syntax x\n  )\n"
+          "source-syntax does not match source marker"
+          "expected stdout is required"
+        checkDualOrderParity
+          "EmbedDashUnparenQuote"
+          "module A where\nimport B +-- \"\n"
+          "source-syntax does not match source marker"
+          "expected stdout is required"
 
 -- Supply explicit physical tables. The normal writer would intern the
 -- duplicates before the reader could exercise either rejection path.

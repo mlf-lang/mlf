@@ -138,6 +138,8 @@ module Bootstrap.Bitstream
     getUtf8At,
     strictUtf8,
     strictUtf8Checked,
+    strictUtf8Prefix,
+    strictUtf8PrefixChecked,
     getSymbols,
     getSymbolsAt,
     parsedEntry,
@@ -4905,6 +4907,10 @@ readUtf8ContIO bytes index remaining code =
 -- Return the byte cursor, since the next boundary may have moved.
 readUtf8ChunkIO :: ByteArray -> Int -> Int -> [Char] -> Int -> IO (Either String (Int, [Char]))
 readUtf8ChunkIO bytes index stop chars count =
+  readUtf8ChunkWithSizeIO bytes index stop stop chars count
+
+readUtf8ChunkWithSizeIO :: ByteArray -> Int -> Int -> Int -> [Char] -> Int -> IO (Either String (Int, [Char]))
+readUtf8ChunkWithSizeIO bytes index stop totalSize chars count =
   if index == stop || count >= 4096
     then ioReturn (Right (index, reverse chars))
     else do
@@ -4912,14 +4918,24 @@ readUtf8ChunkIO bytes index stop chars count =
       if first < 128
         then
           let nextIdx = index + 1; nextChars = charFromCode first : chars; nextCnt = count + 1
-           in seq nextIdx (seq nextChars (seq nextCnt (readUtf8ChunkIO bytes nextIdx stop nextChars nextCnt)))
+           in seq nextIdx (seq nextChars (seq nextCnt (readUtf8ChunkWithSizeIO bytes nextIdx stop totalSize nextChars nextCnt)))
         else
           let width = utf8Width first; remaining = stop - index
            in if not (width > 0)
                 then ioReturn (Left "invalid binary UTF-8 leading byte")
                 else
                   if not (remaining >= width)
-                    then ioReturn (Left "truncated binary UTF-8 scalar")
+                    then
+                      if totalSize - index < width
+                        then ioReturn (Left "truncated binary UTF-8 scalar")
+                        else do
+                          code <- readUtf8ContIO bytes (index + 1) (width - 1) (utf8Lead first width)
+                          if code < 0
+                            then ioReturn (Left "invalid binary UTF-8 continuation")
+                            else
+                              if not (canonicalScalar width code)
+                                then ioReturn (Left "noncanonical binary UTF-8 scalar")
+                                else ioReturn (Left "truncated binary UTF-8 scalar")
                     else do
                       code <- readUtf8ContIO bytes (index + 1) (width - 1) (utf8Lead first width)
                       if code < 0
@@ -4929,7 +4945,7 @@ readUtf8ChunkIO bytes index stop chars count =
                             then ioReturn (Left "noncanonical binary UTF-8 scalar")
                             else
                               let nextIdx = index + width; nextChars = charFromCode code : chars; nextCnt = count + 1
-                               in seq nextIdx (seq nextChars (seq nextCnt (readUtf8ChunkIO bytes nextIdx stop nextChars nextCnt)))
+                               in seq nextIdx (seq nextChars (seq nextCnt (readUtf8ChunkWithSizeIO bytes nextIdx stop totalSize nextChars nextCnt)))
 
 -- Read each ASCII byte once. A bounded backward pass builds the character
 -- list in order. Any non-ASCII byte restarts the strict decoder at the
@@ -4949,6 +4965,10 @@ asciiChunkBackIO bytes lo hi chars =
 
 asciiChunksStrictIO :: ByteArray -> Int -> Int -> [String] -> IO (Either String String)
 asciiChunksStrictIO bytes pos stop chunks =
+  asciiChunksStrictWithSizeIO bytes pos stop stop chunks
+
+asciiChunksStrictWithSizeIO :: ByteArray -> Int -> Int -> Int -> [String] -> IO (Either String String)
+asciiChunksStrictWithSizeIO bytes pos stop totalSize chunks =
   if pos >= stop
     then case chunks of
       [] -> ioReturn (Right "")
@@ -4960,20 +4980,20 @@ asciiChunksStrictIO bytes pos stop chunks =
       case ascii of
         Just chunk ->
           let pending = chunk : chunks
-           in seq chunk (seq pending (asciiChunksStrictIO bytes end stop pending))
+           in seq chunk (seq pending (asciiChunksStrictWithSizeIO bytes end stop totalSize pending))
         Nothing -> do
-          result <- readUtf8ChunkIO bytes pos stop [] 0
+          result <- readUtf8ChunkWithSizeIO bytes pos stop totalSize [] 0
           case result of
             Left message -> ioReturn (Left message)
             Right (next, completed) ->
               let chunk = textFromChars completed; pending = chunk : chunks
-               in seq chunk (seq pending (asciiChunksStrictIO bytes next stop pending))
+               in seq chunk (seq pending (asciiChunksStrictWithSizeIO bytes next stop totalSize pending))
 
 readUtf8StrictIO :: ByteArray -> Int -> Int -> IO (Either String String)
 readUtf8StrictIO bytes start stop =
   if stop <= start
     then ioReturn (Right "")
-    else asciiChunksStrictIO bytes start stop []
+    else asciiChunksStrictWithSizeIO bytes start stop stop []
 
 -- Used for bounded text inputs such as package manifests, not as an
 -- alternative decoder for binary crate or cache files.
@@ -4992,6 +5012,58 @@ strictUtf8Checked limit bytes =
       if size > limit
         then ioReturn (Left "UTF-8 file byte limit exceeded")
         else readUtf8StrictIO bytes 0 size
+
+alignUtf8LeadBack :: ByteArray -> Int -> Int -> Int -> IO Int
+alignUtf8LeadBack bytes start rawStop pos = do
+  b <- readByteArray bytes pos
+  if b >= 128 && b <= 191 && pos > start && rawStop - pos < 4
+    then alignUtf8LeadBack bytes start rawStop (pos - 1)
+    else
+      let width = utf8Width b
+       in if width > 1 && pos + width > rawStop
+            then ioReturn (pos + width)
+            else ioReturn rawStop
+
+alignUtf8Stop :: ByteArray -> Int -> Int -> Int -> IO Int
+alignUtf8Stop bytes start size rawStop =
+  if rawStop >= size || rawStop <= start
+    then ioReturn (min size rawStop)
+    else do
+      prev <- readByteArray bytes (rawStop - 1)
+      if prev < 128
+        then ioReturn rawStop
+        else do
+          aligned <- alignUtf8LeadBack bytes start rawStop (rawStop - 1)
+          ioReturn (min size aligned)
+
+-- Decode a bounded UTF-8 byte range without splitting a valid multi-byte
+-- scalar across the chunk end. Returns the aligned next byte offset.
+strictUtf8Prefix :: Int -> ByteArray -> Int -> Int -> IO (Either String (Int, String))
+strictUtf8Prefix limit bytes start targetStop =
+  catchIOError
+    (strictUtf8PrefixChecked limit bytes start targetStop)
+    (\error -> ioReturn (Left ("binary UTF-8 IO failure: " ++ textFromChars (ioeGetErrorString error))))
+
+strictUtf8PrefixChecked :: Int -> ByteArray -> Int -> Int -> IO (Either String (Int, String))
+strictUtf8PrefixChecked limit bytes start targetStop =
+  if limit < 0 || limit > 2147483647
+    then ioReturn (Left "invalid UTF-8 byte limit")
+    else do
+      size <- lengthByteArray bytes
+      if size > limit
+        then ioReturn (Left "UTF-8 file byte limit exceeded")
+        else
+          if start < 0 || targetStop < start
+            then ioReturn (Left "invalid UTF-8 byte range")
+            else
+              if start >= size || targetStop <= start
+                then ioReturn (Right (min size start, ""))
+                else do
+                  stop <- alignUtf8Stop bytes start size (min size targetStop)
+                  decoded <- asciiChunksStrictWithSizeIO bytes start stop size []
+                  case decoded of
+                    Left message -> ioReturn (Left message)
+                    Right text -> ioReturn (Right (stop, text))
 
 getSymbols :: Limits -> Int -> Read (IntMap Symbol)
 getSymbols limits count = getSymbolsAt limits count 0 0 M.empty IM.empty
