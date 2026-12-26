@@ -20,6 +20,7 @@ import qualified Bootstrap.CrateGraph as CrateGraph
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.LLVM.Codegen as LLVM
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Module as Modules
@@ -828,8 +829,8 @@ providerChecks worker dir = do
     other <- Build.unfoldingTablesDigest changed
     need "unfolding content escaped consumer key" (not (Json.equal before other))
   T.Just slot <- pure (Build.cacheSlot worker)
-  T.Just (Build.ScheduleCache d j i c s _) <- P.stToIO (P.readSTArray slot 0)
-  P.stToIO (P.writeSTArray slot 0 (T.Just (Build.ScheduleCache d j i c s (M.singleton dir entry))))
+  T.Just (Build.ScheduleCache d j i c s _ v) <- P.stToIO (P.readSTArray slot 0)
+  P.stToIO (P.writeSTArray slot 0 (T.Just (Build.ScheduleCache d j i c s (M.singleton dir entry) v)))
   hit <- load key inputs "symbol"
   case hit of
     T.Left message -> fail (H.unpack message)
@@ -838,8 +839,148 @@ providerChecks worker dir = do
   expectMiss (load key (Json.set "target" (Json.String "new-tools") inputs) "symbol")
   expectMiss (load key (Json.set "closure" (Json.String "new-hash") inputs) "symbol")
   expectMiss (load key inputs "different-symbol")
+  Build.evictCachePrefix worker (H.literal (H.unpack dir ++ "-unrelated"))
+  stillHit <- load key inputs "symbol"
+  case stillHit of
+    T.Left message -> fail (H.unpack message)
+    T.Right found -> need "unrelated prefix evicted admitted native projection" (Json.equal a (Build.selectedNative found))
   Build.evictCachePrefix worker dir
   expectMiss (load key inputs "symbol")
+  let depDir = H.literal (H.unpack dir ++ "-dep")
+      depInputs = Json.set "checked_closure" (Json.Object [(H.literal (H.unpack depDir ++ "/unit.mlfci"), Json.String "digest")]) inputs
+      depEntry = Build.CachedNative key depInputs projected
+  T.Just (Build.ScheduleCache d2 j2 i2 c2 s2 _ v2) <- P.stToIO (P.readSTArray slot 0)
+  P.stToIO (P.writeSTArray slot 0 (T.Just (Build.ScheduleCache d2 j2 i2 c2 s2 (M.singleton dir depEntry) v2)))
+  Build.evictCachePrefix worker (H.literal (H.unpack depDir ++ "-other"))
+  depHit <- load key depInputs "symbol"
+  case depHit of
+    T.Left message -> fail (H.unpack message)
+    T.Right found -> need "unrelated prefix evicted closure-bound native projection" (Json.equal a (Build.selectedNative found))
+  Build.evictCachePrefix worker depDir
+  expectMiss (load key depInputs "symbol")
+
+-- Producer and downstream actions share a ScheduleCache within one build pass.
+-- In-place unit.o content changes or stray files in a cached native directory
+-- must still fail validation before finish and evict the stale directory entry.
+sharedCacheTamperChecks :: FilePath -> IO ()
+sharedCacheTamperChecks rootDir = do
+  let cacheRoot = rootDir ++ "/shared-direct-cache"
+      target = Target.TargetLinuxX86_64
+      targetObj = Json.Object [("target_triple", Json.String (Target.targetTriple target))]
+      tools = Json.Object [("native-crate-target", targetObj)]
+      cfg = Json.Object [("backend", Json.String "mlf-ncg"), ("cache-dir", Json.String (H.literal cacheRoot))]
+      owner = "dep/0.1.0/library"
+      directInputs =
+        Json.Object
+          [ ("crate_id", Json.String owner),
+            ("target", targetObj),
+            ("codegen", Build.objectFormatFor target)
+          ]
+      writeText p txt = do
+        bs <- P.byteArrayFromString txt
+        err <- P.writeByteFileOrError p bs
+        need "shared cache tamper fixture write failed" (H.unpack err == "")
+  createDirectory cacheRoot
+  worker <- Build.isolateBuffered (Build.Builder (error "unused package graph") cfg (H.literal rootDir) tools Json.empty) (H.literal rootDir)
+  key <- Build.fingerprint worker (Json.Object [("kind", Json.String Build.nativeLibraryKind), ("inputs", directInputs)])
+  sym <- Build.nativeSymbol worker owner
+  let artDirStr = cacheRoot ++ "/" ++ H.unpack key
+      artDir = H.literal artDirStr
+      objPath = H.literal (artDirStr ++ "/unit.o")
+      natPath = H.literal (artDirStr ++ "/native.json")
+      conPath = H.literal (artDirStr ++ "/contract.json")
+      unfPath = H.literal (artDirStr ++ "/unfoldings.mlfu")
+      stampPath = H.literal (artDirStr ++ "/artifact.json")
+      strayPath = H.literal (artDirStr ++ "/stray.tmp")
+  createDirectory artDirStr
+  writeText objPath "direct-object-v1"
+  writeText natPath "{}"
+  writeText conPath "{}"
+  writeText unfPath "unfoldings"
+  objHash <- P.fileDigest objPath
+  natHash <- P.fileDigest natPath
+  conHash <- P.fileDigest conPath
+  unfHash <- P.fileDigest unfPath
+  let filesObj =
+        Json.Object
+          [ ("contract.json", Json.String conHash),
+            ("native.json", Json.String natHash),
+            ("unfoldings.mlfu", Json.String unfHash),
+            ("unit.o", Json.String objHash)
+          ]
+      stampDoc = Json.Object [("key", Json.String key), ("inputs", directInputs), ("files", filesObj)]
+      row =
+        Json.Object
+          [ ("status", Json.String "eligible"),
+            ("crate_id", Json.String owner),
+            ("identity", Json.String sym),
+            ("contract", Json.Object [])
+          ]
+      actionResult =
+        Json.Object
+          [ ("kind", Json.String Build.nativeLibraryKind),
+            ("key", Json.String key),
+            ("artifact", Json.String artDir),
+            ("receipt", Json.String stampPath),
+            ("crate_id", Json.String owner),
+            ("identity", Json.String sym),
+            ("status", Json.String "eligible"),
+            ("inputs", directInputs),
+            ("files", filesObj),
+            ("cached", Json.Boolean True),
+            ( "builds",
+              Json.Array
+                [ Json.Object
+                    [ ("kind", Json.String Build.nativeLibraryKind),
+                      ("key", Json.String key),
+                      ("cached", Json.Boolean True)
+                    ]
+                ]
+            )
+          ]
+  Json.write stampPath stampDoc
+  T.Just slot <- pure (Build.cacheSlot worker)
+  let seedSharedCache =
+        let digests =
+              M.fromList
+                P.compareString
+                [(objPath, objHash), (natPath, natHash), (conPath, conHash), (unfPath, unfHash)]
+            jsons = M.singleton stampPath stampDoc
+            natives = M.singleton artDir (Build.CachedNative key directInputs (Build.nativeSelection row))
+            validObjs = M.singleton objPath (Target.targetName target, objHash)
+         in P.stToIO (P.writeSTArray slot 0 (T.Just (Build.ScheduleCache digests jsons M.empty M.empty M.empty natives validObjs)))
+      assertEvicted label = do
+        T.Just (Build.ScheduleCache d j _ _ _ n v) <- P.stToIO (P.readSTArray slot 0)
+        need (label ++ ": digests retained evicted object") (case M.lookup P.compareString objPath d of T.Nothing -> True; _ -> False)
+        need (label ++ ": jsons retained evicted stamp") (case M.lookup P.compareString stampPath j of T.Nothing -> True; _ -> False)
+        need (label ++ ": natives retained evicted dir") (case M.lookup P.compareString artDir n of T.Nothing -> True; _ -> False)
+        need (label ++ ": validObjs retained evicted object") (case M.lookup P.compareString objPath v of T.Nothing -> True; _ -> False)
+  seedSharedCache
+  strictHit <- Build.strictValidNativeArtifact worker key directInputs sym artDir
+  need "shared ScheduleCache baseline strictValidNativeArtifact rejected valid direct object" strictHit
+  actionHit <- Build.cachedValidActionResult worker actionResult
+  need "shared ScheduleCache baseline cachedValidActionResult rejected valid direct object" actionHit
+  -- In-place unit.o tamper with identical directory inventory must fail before finish.
+  writeText objPath "direct-object-tampered"
+  strictAfterTamper <- Build.strictValidNativeArtifact worker key directInputs sym artDir
+  need "strictValidNativeArtifact accepted tampered unit.o on shared ScheduleCache" (not strictAfterTamper)
+  assertEvicted "strict tamper"
+  seedSharedCache
+  actionAfterTamper <- Build.cachedValidActionResult worker actionResult
+  need "cachedValidActionResult accepted tampered unit.o on shared ScheduleCache" (not actionAfterTamper)
+  assertEvicted "action tamper"
+  -- Restored unit.o plus a stray file in the cached directory must also fail and evict.
+  writeText objPath "direct-object-v1"
+  writeText strayPath "stray"
+  seedSharedCache
+  strictAfterStray <- Build.strictValidNativeArtifact worker key directInputs sym artDir
+  need "strictValidNativeArtifact accepted stray file on shared ScheduleCache" (not strictAfterStray)
+  assertEvicted "strict stray"
+  seedSharedCache
+  actionAfterStray <- Build.cachedValidActionResult worker actionResult
+  need "cachedValidActionResult accepted stray file on shared ScheduleCache" (not actionAfterStray)
+  assertEvicted "action stray"
+  removeFile (H.unpack strayPath)
 
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.
@@ -909,6 +1050,7 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
   let plain = Build.Builder (error "unused package graph") Json.empty (H.literal dir) Json.empty Json.empty
   worker <- Build.isolateBuffered plain (H.literal dir)
   providerChecks worker (H.literal (dir ++ "/absent-native"))
+  sharedCacheTamperChecks dir
   let cached = do
         result <- Build.cachedLoadInterfaces worker [file "root"]
         pure $ case result of
