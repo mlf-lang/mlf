@@ -9464,8 +9464,210 @@ pr460TailWrapperChecks = do
     checkSpineErr "T10d R6 CJoinRec ptail error with bad param head lazy" "ptail" (IR.CJoinRec IR.JoinPure ((spJ, (IR.RepPtr, badBinder) : error "ptail", intLit 1) : error "jtail") (intLit 0))
     checkSpineErr "T10d R6 CJoinRec tail error after const row0" "jtail" (IR.CJoinRec IR.JoinPure ((badBinder, [(IR.RepPtr, badParamP)], intLit 1) : error "jtail") (intLit 0))
 
+wave3OptimizeChecks :: IO ()
+wave3OptimizeChecks = do
+  -- 1. unwrapSingleUseFactory + split-library optimizeCheckedWithTrackedOrigins parity & surviving origins
+  let imp0 = name 95001
+      imp1 = name 95002
+      factoryName = name 95003
+      otherName = name 95004
+      deadId = 95010
+      trackedId = 95025
+      aliasA = 95026
+      aliasB = 95027
+      selId = 95028
+      fldId = 95029
+      mkPad k acc =
+        if k <= (0 :: H.Int)
+          then acc
+          else letE (name (95030 + k)) (appE (IR.CVar imp0) (intLit k)) (mkPad (k - 1) acc)
+      ctorSel = lamE (name 95090) (caseE (var 95090) [IR.CoreAlt (T.XConstructorPattern "Wrap" [T.Just (name 95091)]) (var 95091)])
+      ctorFld = appE (IR.CCon "Wrap") (IR.CPrim T.PAddInt)
+      trackedFn =
+        lamE
+          (name 95092)
+          ( lamE
+              (name 95093)
+              ( caseE
+                  (prim T.PEqInt [var 95092, intLit 0])
+                  [ IR.CoreAlt (T.XConstructorPattern "True" []) (IR.mkApp (IR.CCon "Pair") [IR.mkApp (var selId) [var fldId, var 95092, var 95093], var aliasB]),
+                    IR.CoreAlt (T.XConstructorPattern "False" []) (IR.mkApp (var trackedId) [prim T.PSubInt [var 95092, intLit 1], var 95093])
+                  ]
+              )
+          )
+      exportBody =
+        letE
+          (name deadId)
+          (appE (IR.CVar imp1) (intLit 999))
+          ( letE
+              (name selId)
+              ctorSel
+              ( letE
+                  (name fldId)
+                  ctorFld
+                  ( letE
+                      (name aliasA)
+                      (IR.CVar imp1)
+                      ( letE
+                          (name aliasB)
+                          (var aliasA)
+                          ( letRecE
+                              [(name trackedId, trackedFn)]
+                              (mkPad 16 (IR.mkApp (IR.CCon "Pair") [var trackedId, var 95031]))
+                          )
+                      )
+                  )
+              )
+          )
+      factoryLam = lamE imp0 (lamE imp1 exportBody)
+      pairWrap body = IR.mkApp (IR.CCon "(,)") [IR.CCon "()", body]
+      wrappedFactory = letE factoryName factoryLam (pairWrap (IR.CVar factoryName))
+      unwrappedFactory = pairWrap factoryLam
+      mismatchFactory = letE factoryName factoryLam (pairWrap (IR.CVar otherName))
+      shortFactory = letE factoryName (lamE imp0 (IR.CVar imp0)) (pairWrap (IR.CVar factoryName))
+  check "W3 unwrapSingleUseFactory unwraps long library factory" True (O.sameStableInput unwrappedFactory (O.unwrapSingleUseFactory wrappedFactory))
+  check "W3 unwrapSingleUseFactory preserves mismatched factory binder" True (O.sameStableInput mismatchFactory (O.unwrapSingleUseFactory mismatchFactory))
+  check "W3 unwrapSingleUseFactory preserves short non-factory lambda" True (O.sameStableInput shortFactory (O.unwrapSingleUseFactory shortFactory))
+  let optPlain = O.optimizeChecked wrappedFactory
+      (optTracked, originsTracked) = O.optimizeCheckedWithTrackedOrigins (IS.singleton trackedId) wrappedFactory
+      (optUnwrapped, originsUnwrapped) = O.optimizeCheckedWithTrackedOrigins (IS.singleton trackedId) unwrappedFactory
+      originHas id0 origMap = IM.foldlWithKey (\acc _ orig -> acc || orig == id0) False origMap
+  check "W3 optimizeCheckedWithTrackedOrigins matches optimizeChecked on factory" True (O.sameStableInput optPlain optTracked)
+  check "W3 wrapped and unwrapped factory optimize identically" True (O.sameStableInput optTracked optUnwrapped)
+  check "W3 wrapped and unwrapped factory preserve identical origins" True (IM.toList originsTracked == IM.toList originsUnwrapped)
+  check "W3 tracked local binder inside factory survives optimize origins" True (originHas trackedId originsTracked)
+
+  -- 2. liveDeclarationSpineIds & closedFields peel outer ((), CLam ...)
+  let outerFree = name 95150
+      liveWrapper = IR.mkApp (IR.CCon "(,)") [IR.CVar outerFree, factoryLam]
+      (prunedLive, liveIds) = O.liveDeclarationSpineIds liveWrapper
+      hasBinderId target e = case e of
+        IR.CLam _ _ b -> hasBinderId target b
+        IR.CApp f a -> hasBinderId target f || hasBinderId target a
+        IR.CLet n _ r b -> O.nameId n == target || hasBinderId target r || hasBinderId target b
+        IR.CLetRec ds b -> any (\(n, _, r) -> O.nameId n == target || hasBinderId target r) ds || hasBinderId target b
+        _ -> False
+  check "W3 liveDeclarationSpineIds prunes dead binding inside factory" False (hasBinderId deadId prunedLive)
+  check "W3 liveDeclarationSpineIds retains live tracked binding inside factory" True (hasBinderId trackedId prunedLive)
+  check "W3 liveDeclarationSpineIds excludes bound import lambdas from free set" False (IS.member (O.nameId imp0) liveIds || IS.member (O.nameId imp1) liveIds)
+  check "W3 liveDeclarationSpineIds retains outer free variable" True (IS.member (O.nameId outerFree) liveIds)
+  let cfMap = O.closedFields unwrappedFactory
+      (cfFolded, _) = O.runFresh (O.fixedPointsWithFields cfMap (appE (var selId) (var fldId))) 95200
+  check "W3 closedFields peels outer library wrapper and folds primitive field" True (O.sameStableInput (IR.CPrim T.PAddInt) cfFolded)
+
+  -- 3. checkedIdentitiesUnique parity vs checkedIdentitiesInt + 35k-deep 2 MiB C-stack safety
+  let idSample =
+        letE
+          (name 95301)
+          (lamE (name 95302) (appE (IR.CCon "Box") (var 95302)))
+          ( letE
+              (name 95303)
+              (lamE (name 95304) (caseE (var 95304) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name 95305)]) (var 95305)]))
+              ( letE
+                  (name 95306)
+                  (lamE (name 95307) (lamE (name 95308) (lamE (name 95309) (appE (var 95307) (appE (var 95308) (var 95309))))))
+                  ( letE
+                      (name 95310)
+                      (lamE (name 95311) (prim T.PAddInt [var 95311, intLit 3]))
+                      ( letE
+                          (name 95312)
+                          (var 95310)
+                          ( letE
+                              (name 95313)
+                              (var 95312)
+                              ( letE
+                                  (name 95314)
+                                  (appE (var 95303) (appE (var 95301) (intLit 7)))
+                                  ( letE
+                                      (name 95315)
+                                      (IR.mkApp (var 95306) [var 95313, var 95310, var 95314])
+                                      (IR.mkSeqCore IR.RepPtr (intLit 0) (appE (lamE (name 95316) (var 95316)) (var 95315)))
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      (idBaseline, _) = O.runFresh (O.checkedIdentitiesInt IM.empty idSample) 95400
+      idFast = O.checkedIdentitiesUnique idSample
+      (idBaselineNorm, _) = O.runFresh (O.copyInt IM.empty idBaseline) 0
+      (idFastNorm, _) = O.runFresh (O.copyInt IM.empty idFast) 0
+      idBetaLong = appE (lamE (name 95390) (var 95390)) factoryLam
+      idBetaLongRes = O.checkedIdentitiesUnique idBetaLong
+  check "W3 checkedIdentitiesUnique matches checkedIdentitiesInt (alpha-normal)" True (O.sameStableInput idBaselineNorm idFastNorm)
+  check "W3 checkedIdentitiesUnique reduces (\\x -> x) longLam at top" True (case idBetaLongRes of IR.CLam _ _ _ -> True; _ -> False)
+
+  let mkAliasChain35k k acc =
+        if k <= (0 :: H.Int)
+          then letE (name 260000) (intLit 42) acc
+          else
+            let step = letE (name (260000 + k)) (var (260000 + k - 1)) acc
+                k' = k - 1
+             in seq step (seq k' (mkAliasChain35k k' step))
+      aliasChain35k = mkAliasChain35k 35000 (var 295000)
+      aliasCollapsed = O.checkedIdentitiesUnique aliasChain35k
+      mkNonAlias35k k acc =
+        if k <= (0 :: H.Int)
+          then acc
+          else
+            let step = letE (name (300000 + k)) (prim T.PAddInt [var (300000 + k - 1), intLit 1]) acc
+                k' = k - 1
+             in seq step (seq k' (mkNonAlias35k k' step))
+      nonAlias35k = letE (name 300000) (intLit 1) (mkNonAlias35k 35000 (var 335000))
+      nonAliasOut = O.checkedIdentitiesUnique nonAlias35k
+      spineLen e =
+        let go acc cur = seq acc (case cur of IR.CLet _ _ _ b -> go (acc + (1 :: H.Int)) b; _ -> acc)
+         in go 0 e
+  check "W3 checkedIdentitiesUnique collapses 35k alias chain to CInt 42" True (O.sameStableInput (intLit 42) aliasCollapsed)
+  check "W3 checkedIdentitiesUnique preserves 35k non-alias spine (O(1) stack)" 35000 (spineLen nonAliasOut)
+
+  -- 4. projectChanges (projectConstructorsInt) 35k-deep CLet spine O(1)-stack safety
+  let projCtor = name 340000
+      projLeaf = caseE (IR.CVar projCtor) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name 340001)]) (var 340001)]
+      mkProjSpine35k k acc =
+        if k <= (0 :: H.Int)
+          then acc
+          else
+            let step = letE (name (340010 + k)) (intLit k) acc
+                k' = k - 1
+             in seq step (seq k' (mkProjSpine35k k' step))
+      projDeep = letE projCtor (appE (IR.CCon "Box") (intLit 77)) (mkProjSpine35k 35000 projLeaf)
+      projArities = M.fromList H.v_compareString [("Box", T.Just 1)]
+      projFacts = O.collectConstructorFactsInt True projArities IM.empty projDeep
+      (projOut, _) = O.runFresh (O.projectConstructorsInt projFacts projDeep) 380000
+      lastLetMatch cur = case cur of
+        IR.CLet n _ r (IR.CVar ret) -> O.nameId n == O.nameId ret && O.sameStableInput (intLit 77) r
+        IR.CLet _ _ _ b -> lastLetMatch b
+        _ -> False
+  check "W3 projectChanges projects bottom of 35k CLet spine (O(1) stack)" (35002, True) (spineLen projOut, lastLetMatch projOut)
+
+  -- 5. spineCanSpecializeWith parity vs spineCanSpecialize (True/False branches + letrec self-use P1 regression)
+  let spFn = name 95501
+      spA = name 95502
+      spB = name 95503
+      spRec = name 95520
+      spLam = O.indexUses (lamE (name 95510) (prim T.PAddInt [var 95510, intLit 1]))
+      spBase = O.indexUses (IR.mkApp (IR.CCon "S") [appE (IR.CVar spFn) (IR.CVar spA), IR.CVar spRec, IR.CVar spA, IR.CVar spB])
+      spRecCommon = O.indexUses (IR.mkApp (IR.CCon "S") [appE (IR.CVar spFn) (IR.CVar spA), IR.CVar spRec])
+      spRecDiff = O.indexUses (IR.mkApp (IR.CCon "S") [appE (IR.CVar spFn) (IR.CVar spB), IR.CVar spRec])
+      sp0 = O.beginSpine spBase
+      (sp1, _) = O.runFresh (O.delayCheckedRecSpine [(spRec, IR.RepPtr, spRecCommon)] sp0) 95600
+      (sp2, _) = O.runFresh (O.delayCheckedRecSpine [(spRec, IR.RepPtr, spRecDiff)] sp0) 95650
+      spSelf = name 95530
+      spSelfVal = O.indexUses (lamE (name 95531) (appE (IR.CVar spSelf) (var 95531)))
+      (spSelfSpine, _) = O.runFresh (O.delayCheckedRecSpine [(spSelf, IR.RepPtr, spSelfVal)] (O.beginSpine (O.indexUses (IR.CVar spSelf)))) 95700
+  check "W3 spineCanSpecialize True on retained common-call recursive frame" True (O.spineCanSpecialize spFn spLam sp1)
+  check "W3 spineCanSpecializeWith True on common calls (indexed)" True (O.spineCanSpecializeWith IS.empty spFn spLam sp1)
+  check "W3 spineCanSpecializeWith True on common calls (repFree fallback)" True (O.spineCanSpecializeWith (IS.singleton 95501) spFn spLam sp1)
+  check "W3 spineCanSpecialize False on retained differing-call recursive frame" False (O.spineCanSpecialize spFn spLam sp2)
+  check "W3 spineCanSpecializeWith False on differing calls (indexed)" False (O.spineCanSpecializeWith IS.empty spFn spLam sp2)
+  check "W3 spineCanSpecializeWith False on differing calls (repFree fallback)" False (O.spineCanSpecializeWith (IS.singleton 95501) spFn spLam sp2)
+  check "W3 spineCanSpecialize False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecialize spSelf spSelfVal spSelfSpine)
+  check "W3 spineCanSpecializeWith False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecializeWith IS.empty spSelf spSelfVal spSelfSpine)
+
 run :: IO ()
-run = pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
