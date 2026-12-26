@@ -168,13 +168,13 @@ callbackWith mode strict ctx names param body = do
       compare = L.compareList L.compareInt
   supply <- state
   case supply of
-    Supply serial jobs defs pool (EntryTable entries terminals states shared) refs ->
+    Supply serial jobs defs pool (EntryTable entries terminals states shared promoted used) refs ->
       let create table = do
             let code = "mlf.callback." ++ showInt serial
                 job = Job code [LPtr, LGc] enter
                 next = serial + 1
                 cache = table code
-                pending = EntryTable entries terminals states cache
+                pending = EntryTable entries terminals states cache promoted used
             seq cache (seq next (set (Supply next (job : jobs) defs pool pending refs)))
             result code
        in case key of
@@ -429,19 +429,20 @@ partialWorker ctx@(Context _ _ _ _ _ _ facts _) scope n f args =
       width = supplied + L.length (A.captures f)
       remaining = L.length (A.parameters f) - supplied
       total = width + remaining
-      target = W.symbol n
-      terminal = target ++ ".partial"
+      base = W.symbol n
+      terminal = base ++ ".partial"
       build = do
         captured <- L.mapM (argument ctx scope) (A.captures f)
         raw <- L.mapM (delay ctx scope) args
         let values = L.append captured raw
         if remaining == 1
           then do
+            target <- useWorkerSymbol n
             shareEntry terminal (directTerminal terminal target width (W.order f)) []
             closure False terminal values
           else do
             _ <- workerEntry n f
-            compactStart (compactEntry width total) (target ++ ".layout") values
+            compactStart (compactEntry width total) (base ++ ".layout") values
       eligible = if remaining == 1 then width <= 255 else compactWorker remaining total
    in if supplied > 0 && eligible && L.not (IM.member (nameId n) (WW.cgfStrictWrappers facts))
         then Just build
@@ -1120,31 +1121,29 @@ namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ f
             Nothing -> case worker ctx n of
               Just f ->
                 let arity = L.length (A.parameters f)
+                    callBoxed actual rest = do
+                      boxedArgs <- workerArgs ctx scope f actual
+                      sym <- useWorkerSymbol n
+                      saturated sym (L.map boxed boxedArgs) W.RetBoxed rest
                     callScalar actual rest = case privateEntry ctx n of
                       Just entry ->
                         if W.pePlainBoxed entry
-                          then do
-                            boxedArgs <- workerArgs ctx scope f actual
-                            saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
+                          then callBoxed actual rest
                           else case W.peReturn entry of
                             W.RetBoxed -> do
                               privArgs <- preparePrivateArgs ctx scope f entry actual
-                              saturated (W.peSymbol entry) privArgs W.RetBoxed rest
+                              sym <- if W.peNeedsAdapter entry then result (W.peSymbol entry) else useWorkerSymbol n
+                              saturated sym privArgs W.RetBoxed rest
                             W.RetDouble ->
                               if L.null rest
                                 then do
                                   privArgs <- preparePrivateArgs ctx scope f entry actual
                                   enter (W.peSymbol entry) privArgs W.RetDouble
-                                else do
-                                  boxedArgs <- workerArgs ctx scope f actual
-                                  saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
-                            _ -> do
+                                else callBoxed actual rest
+                            _ ->
                               -- Escaping / non-case consumer of a CPR worker routes through its boxed adapter.
-                              boxedArgs <- workerArgs ctx scope f actual
-                              saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
-                      Nothing -> do
-                        boxedArgs <- workerArgs ctx scope f actual
-                        saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
+                              callBoxed actual rest
+                      Nothing -> callBoxed actual rest
                  in if count < arity
                       then case partialWorker ctx scope n f args of
                         Just build -> do
@@ -1555,7 +1554,8 @@ stateJob ctx n f symbol dest =
           fast <- label
           branch exhausted slow fast
           begin slow []
-          action <- call LGc (LSymbol (W.symbol n)) (L.map boxed args)
+          sym <- useWorkerSymbol n
+          action <- call LGc (LSymbol sym) (L.map boxed args)
           value <- runtime "mlf_execute_st_lazy" [action]
           finishState ctx dest value
           begin fast []
@@ -1567,11 +1567,11 @@ callState :: Context -> Scope -> StateDepth -> Exit -> XName -> A.WorkerFunction
 callState ctx scope depth next n f args = do
   supply <- state
   case supply of
-    Supply serial jobs defs pool (EntryTable entries terminals states shared) refs ->
+    Supply serial jobs defs pool (EntryTable entries terminals states shared promoted used) refs ->
       if IS.member (nameId n) states
         then result ()
         else do
-          let table = EntryTable entries terminals (IS.insert (nameId n) states) shared
+          let table = EntryTable entries terminals (IS.insert (nameId n) states) shared promoted used
           set (Supply serial (stateJob ctx n f (stateSymbol n) Return : jobs) defs pool table refs)
   let tailCall = case next of
         Return -> True
@@ -2813,12 +2813,15 @@ data Lowered a = Lowered a [Obj.Static] [CG.DirectWorkerExport] [(String, Int)]
 -- Derive legal forward calls from the single finalized PrivateEntry table
 -- and the admitted import contracts. A call site cannot manufacture a signature.
 declarations :: Context -> [LowFunction] -> Map String R.Signature
-declarations ctx@(Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _)) adapters =
+declarations = declarationsWithPromoted M.empty
+
+declarationsWithPromoted :: Map String String -> Context -> [LowFunction] -> Map String R.Signature
+declarationsWithPromoted promoted ctx@(Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _)) adapters =
   let boxedSignature n = R.Signature (L.replicate n LGc) [LGc]
       addWorker table n f =
         let logical = L.length (A.parameters f) + L.length (A.captures f)
             args = L.replicate logical LGc
-            ordinary = M.insert compareString (W.symbol n) (R.Signature args [LGc]) table
+            ordinary = M.insert compareString (resolveWorkerSymbol promoted (W.symbol n)) (R.Signature args [LGc]) table
             withPrivate = case IM.lookup (nameId n) entries of
               Just priv ->
                 if W.peNeedsAdapter priv
@@ -2859,58 +2862,6 @@ data Step
   = Emit LowFunction (Either String Step)
   | Complete [Obj.Static] [CG.DirectWorkerExport] [(String, Int)]
 
--- Collect references to candidate boxed adapters (`mlf.worker.<id>`) from
--- already-emitted LowFunctions and Statics so provably zero-reference adapters
--- are omitted without extra buffering or code bloat (P1-3).
-collectAdapterRefsFromFn :: Set String -> LowFunction -> Set String -> Set String
-collectAdapterRefsFromFn candidates (LowFunction _ _ _ _ blocks) seen0 =
-  let addVal acc v = case v of
-        LSymbol s ->
-          if S.member compareString s candidates
-            then S.insert compareString s acc
-            else acc
-        _ -> acc
-      addVals = L.foldlStrict addVal
-      addEdge acc (LowEdge _ vs) = addVals acc vs
-      addInst acc inst = case inst of
-        LCopy _ _ a -> addVal acc a
-        LBin _ _ _ a b -> addVal (addVal acc a) b
-        LCmp _ _ _ a b -> addVal (addVal acc a) b
-        LSelect _ _ a b c -> addVal (addVal (addVal acc a) b) c
-        LUnary _ _ _ a -> addVal acc a
-        LOverflow _ _ _ a b -> addVal (addVal acc a) b
-        LLoad _ _ a _ -> addVal acc a
-        LStore _ a b _ -> addVal (addVal acc a) b
-        LAlloca _ _ _ -> acc
-        LCall _ fn args -> L.foldlStrict (\s (_, a) -> addVal s a) (addVal acc fn) args
-      addTerm acc term = case term of
-        LRet vs -> addVals acc vs
-        LJump e -> addEdge acc e
-        LBranch v a b -> addEdge (addEdge (addVal acc v) a) b
-        LTryBump _ _ _ _ -> acc
-        LSwitch _ v arms def -> addEdge (L.foldlStrict (\s (_, e) -> addEdge s e) (addVal acc v) arms) def
-        LTail fn args -> L.foldlStrict (\s (_, a) -> addVal s a) (addVal acc fn) args
-        LTrap -> acc
-      addBlock acc (LowBlock _ _ ops term) =
-        let afterOps = L.foldlStrict addInst acc ops
-         in addTerm afterOps term
-   in L.foldlStrict addBlock seen0 blocks
-
-collectAdapterRefsFromStatics :: Set String -> [Obj.Static] -> Set String -> Set String
-collectAdapterRefsFromStatics candidates statics seen0 =
-  let addDatum acc d = case d of
-        Obj.Pointer s _ ->
-          if S.member compareString s candidates
-            then S.insert compareString s acc
-            else acc
-        _ -> acc
-      addStatic acc (Obj.Static _ _ _ _ ds) = L.foldlStrict addDatum acc ds
-   in L.foldlStrict addStatic seen0 statics
-
-mapStrict :: forall a b. (a -> b) -> [a] -> [b]
-mapStrict f xs =
-  L.reverse (L.foldlStrict (\acc x -> let y = f x in seq y (y : acc)) [] xs)
-
 -- Identify pure 0-force forwarding export wrappers (`_w_<slot>` -> `mlf.worker.<id>`)
 -- so the first eligible slot promotes `mlf.worker.<id>` directly to its public
 -- symbol (matching LLVM/Codegen.hs:681-768) while alias slots stay 0-force
@@ -2940,60 +2891,17 @@ extractPromotedWrappers wrappers =
         else case L.foldlStrict step (M.empty, []) wrappers of
           (promoted, revKept) -> (promoted, L.reverse revKept)
 
-renamePromotedFn :: Map String String -> LowFunction -> LowFunction
-renamePromotedFn promoted fn@(LowFunction name exported params rets blocks) =
+-- Retarget the tail call of a kept export wrapper (e.g. an alias slot) to
+-- the promoted public symbol without walking instructions.
+retargetWrapper :: Map String String -> LowFunction -> LowFunction
+retargetWrapper promoted fn@(LowFunction name exported params rets blocks) =
   if M.null promoted
     then fn
-    else
-      let mapSym s = M.findWithDefault compareString s s promoted
-          mapVal v = case v of
-            LSymbol s -> LSymbol (mapSym s)
-            _ -> v
-          mapEdge (LowEdge l vs) = LowEdge l (mapStrict mapVal vs)
-          mapInst inst = case inst of
-            LCopy r t a -> LCopy r t (mapVal a)
-            LBin r t op a b -> LBin r t op (mapVal a) (mapVal b)
-            LCmp r t op a b -> LCmp r t op (mapVal a) (mapVal b)
-            LSelect r t a b c -> LSelect r t (mapVal a) (mapVal b) (mapVal c)
-            LUnary r t op a -> LUnary r t op (mapVal a)
-            LOverflow r t op a b -> LOverflow r t op (mapVal a) (mapVal b)
-            LLoad r t a off -> LLoad r t (mapVal a) off
-            LStore t a b off -> LStore t (mapVal a) (mapVal b) off
-            LAlloca _ _ _ -> inst
-            LCall rs target args -> LCall rs (mapVal target) (mapStrict (\(t, a) -> (t, mapVal a)) args)
-          mapTerm term = case term of
-            LRet vs -> LRet (mapStrict mapVal vs)
-            LJump e -> LJump (mapEdge e)
-            LBranch c y n -> LBranch (mapVal c) (mapEdge y) (mapEdge n)
-            LTryBump _ _ _ _ -> term
-            LSwitch t v arms def -> LSwitch t (mapVal v) (mapStrict (\(k, e) -> (k, mapEdge e)) arms) (mapEdge def)
-            LTail target args -> LTail (mapVal target) (mapStrict (\(t, a) -> (t, mapVal a)) args)
-            LTrap -> LTrap
-          mapBlock (LowBlock l ps ops term) = LowBlock l ps (mapStrict mapInst ops) (mapTerm term)
-          (name', exported') = case M.lookup compareString name promoted of
-            Just pubSym -> (pubSym, True)
-            Nothing -> (name, exported)
-       in LowFunction name' exported' params rets (mapStrict mapBlock blocks)
-
-renamePromotedStatic :: Map String String -> Obj.Static -> Obj.Static
-renamePromotedStatic promoted st@(Obj.Static name pub rw align ds) =
-  if M.null promoted
-    then st
-    else
-      let mapDatum d = case d of
-            Obj.Pointer s off -> Obj.Pointer (M.findWithDefault compareString s s promoted) off
-            _ -> d
-       in Obj.Static name pub rw align (mapStrict mapDatum ds)
-
-renamePromotedSigs :: Map String String -> Map String R.Signature -> Map String R.Signature
-renamePromotedSigs promoted sigs =
-  if M.null promoted
-    then sigs
-    else
-      M.foldlWithKeyStrict
-        (\acc k v -> M.insert compareString (M.findWithDefault compareString k k promoted) v acc)
-        M.empty
-        sigs
+    else case blocks of
+      [LowBlock l ps ops (LTail (LSymbol tgt) args)] -> case M.lookup compareString tgt promoted of
+        Just pubSym -> LowFunction name exported params rets [LowBlock l ps ops (LTail (LSymbol pubSym) args)]
+        Nothing -> fn
+      _ -> fn
 
 streamNative :: PreparedNativeUnit -> Either String NativeStream
 streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts bindings@(NativeBindings _ factories direct _)) entry) = do
@@ -3010,60 +2918,72 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
           info = UnitInfo roots analyze layouts entries (ioPlan fs) readFacts
           ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry factsWithHints info
           (promotedMap, keptWrappers) = extractPromotedWrappers wrappers
-          emitFn = renamePromotedFn promotedMap
-          allOther = L.append wrappers adapters
           keptOther = L.append keptWrappers adapters
-          signatures = renamePromotedSigs promotedMap (declarations ctx allOther)
-          adapterCandidates =
-            M.foldlWithKeyStrict
-              ( \acc n _ -> case IM.lookup (nameId n) entries of
-                  Just priv ->
-                    if W.peNeedsAdapter priv
-                      then S.insert compareString (W.symbol n) acc
-                      else acc
-                  Nothing -> acc
+          signatures = declarationsWithPromoted promotedMap ctx keptOther
+          -- Record all worker targets referenced by original wrappers before
+          -- promotion drop so exported WW/CPR boxedAdapters stay live and are
+          -- emitted directly as public @_w_<slot>.
+          wrapperTargets =
+            L.foldlStrict
+              ( \acc fn -> case fn of
+                  LowFunction _ _ _ _ [LowBlock _ _ _ (LTail (LSymbol tgt) _)] -> S.insert compareString tgt acc
+                  _ -> acc
               )
               S.empty
-              fs
-          staticRefs0 = collectAdapterRefsFromStatics adapterCandidates (Entry.statics entry) S.empty
-          -- Scan original wrappers before promotion drop so promoted WW/CPR
-          -- boxedAdapters stay live and are emitted as public @_w_<slot>.
-          otherRefs0 = L.foldlStrict (\s fn -> collectAdapterRefsFromFn adapterCandidates fn s) staticRefs0 allOther
+              wrappers
+          used0 =
+            if S.null wrapperTargets
+              then IS.empty
+              else
+                M.foldlWithKeyStrict
+                  (\acc n _ -> if S.member compareString (W.symbol n) wrapperTargets then IS.insert (nameId n) acc else acc)
+                  IS.empty
+                  fs
+          emitEntry rawName types rets build supply =
+            if M.null promotedMap
+              then entryFunction rawName False types rets build supply
+              else case M.lookup compareString rawName promotedMap of
+                Just pubSym -> entryFunction pubSym True types rets build supply
+                Nothing -> entryFunction rawName False types rets build supply
           body = Job Entry.bodySymbol [] (\_ -> do registerGlobals roots; lower ctx emptyScope Return term)
-          emitAdapterJobs supply used pendingAdapters = case pendingAdapters of
+          emitAdapterJobs supply pendingAdapters = case pendingAdapters of
             [] -> case supply of
               Supply _ _ static _ _ refs ->
-                let definitions = mapStrict (renamePromotedStatic promotedMap) (L.append (Entry.statics entry) (L.reverse static))
+                let definitions = L.append (Entry.statics entry) (L.reverse static)
                     end = Right (Complete definitions exports (M.toList refs))
-                    drainOther fns = case fns of
+                    drainAdapters fns = case fns of
                       [] -> end
-                      fn : restOther -> Right (Emit (emitFn fn) (drainOther restOther))
-                 in drainOther keptOther
-            (sym, Job jName jTypes jBuild) : more ->
-              if S.member compareString sym used
-                then case entryFunction jName False jTypes [LGc] jBuild supply of
-                  Left msg -> Left msg
-                  Right (fn, after) ->
-                    -- An adapter never calls another worker adapter, only its own primary
-                    -- private entry and runtime helpers; drain any helper jobs if queued.
-                    Right (Emit (emitFn fn) (drainAdapterHelpers after used more))
-                else emitAdapterJobs supply used more
-          drainAdapterHelpers supply used more = case supply of
+                      fn : restOther -> Right (Emit fn (drainAdapters restOther))
+                    drainWrappers fns = case fns of
+                      [] -> drainAdapters adapters
+                      fn : restOther -> Right (Emit (retargetWrapper promotedMap fn) (drainWrappers restOther))
+                 in drainWrappers keptWrappers
+            (wid, Job jName jTypes jBuild) : more -> case supply of
+              Supply _ _ _ _ (EntryTable _ _ _ _ _ used) _ ->
+                if IS.member wid used
+                  then case emitEntry jName jTypes [LGc] jBuild supply of
+                    Left msg -> Left msg
+                    Right (fn, after) ->
+                      -- An adapter never calls another worker adapter, only its own primary
+                      -- private entry and runtime helpers; drain any helper jobs if queued.
+                      Right (Emit fn (drainAdapterHelpers after more))
+                  else emitAdapterJobs supply more
+          drainAdapterHelpers supply more = case supply of
             Supply serial jobs static pool seen refs -> case jobs of
               Job jName jTypes jBuild : pending ->
-                case entryFunction jName False jTypes [LGc] jBuild (Supply serial pending static pool seen refs) of
+                case emitEntry jName jTypes [LGc] jBuild (Supply serial pending static pool seen refs) of
                   Left msg -> Left msg
-                  Right (fn, after) -> Right (Emit (emitFn fn) (drainAdapterHelpers after used more))
-              [] -> emitAdapterJobs supply used more
-          next supply used deferredAdapters rest =
+                  Right (fn, after) -> Right (Emit fn (drainAdapterHelpers after more))
+              [] -> emitAdapterJobs supply more
+          next supply deferredAdapters rest =
             seq
               deferredAdapters
               ( case supply of
                   Supply serial jobs static pool seen refs -> case jobs of
-                    job : pending -> generate (Supply serial pending static pool seen refs) used deferredAdapters rest job
+                    job : pending -> generate (Supply serial pending static pool seen refs) deferredAdapters rest job
                     [] -> case rest of
                       item@(n, f) : more -> case IM.lookup (nameId n) entries of
-                        Nothing -> generate supply used deferredAdapters more (workerJob ctx item)
+                        Nothing -> generate supply deferredAdapters more (workerJob ctx item)
                         Just priv ->
                           let enterPrivate values = do
                                 local <- checked (privateScope ctx f priv values)
@@ -3073,17 +2993,14 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
                               adapterJob = Job sym (L.replicate logical LGc) (boxedAdapter ctx n f priv)
                               nextDeferred =
                                 if W.peNeedsAdapter priv
-                                  then (sym, adapterJob) : deferredAdapters
+                                  then (nameId n, adapterJob) : deferredAdapters
                                   else deferredAdapters
                            in do
-                                (fn, after) <- entryFunction (W.peSymbol priv) False (W.peArgTypes priv) (W.peRetTypes priv) enterPrivate supply
-                                let used' = collectAdapterRefsFromFn adapterCandidates fn used
-                                seq used' (seq nextDeferred (Right (Emit (emitFn fn) (next after used' nextDeferred more))))
-                      [] ->
-                        let usedFinal = collectAdapterRefsFromStatics adapterCandidates static used
-                         in seq usedFinal (emitAdapterJobs supply usedFinal (L.reverse deferredAdapters))
+                                (fn, after) <- emitEntry (W.peSymbol priv) (W.peArgTypes priv) (W.peRetTypes priv) enterPrivate supply
+                                seq nextDeferred (Right (Emit fn (next after nextDeferred more)))
+                      [] -> emitAdapterJobs supply (L.reverse deferredAdapters)
               )
-          generate supply used deferredAdapters rest (Job name types build) = do
+          generate supply deferredAdapters rest (Job name types build) = do
             -- Only state jobs have a leading fuel word. Their result
             -- signature was derived from the same producer as the call.
             returns <- case types of
@@ -3091,13 +3008,11 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
                 Just (R.Signature _ results) -> Right results
                 Nothing -> Left ("missing state job declaration for " ++ name)
               _ -> Right [LGc]
-            pair <- entryFunction name False types returns build supply
+            pair <- emitEntry name types returns build supply
             case pair of
-              (fn, after) ->
-                let used' = collectAdapterRefsFromFn adapterCandidates fn used
-                 in seq used' (Right (Emit (emitFn fn) (next after used' deferredAdapters rest)))
-      let startSupply = initialWithPlans (Case.buildCasePlans tags families)
-      return (NativeStream signatures (generate startSupply otherRefs0 [] (M.toList fs) body))
+              (fn, after) -> Right (Emit fn (next after deferredAdapters rest))
+      let startSupply = initialWithPromoted (Case.buildCasePlans tags families) promotedMap used0
+      return (NativeStream signatures (generate startSupply [] (M.toList fs) body))
 
 foldNative :: forall a. (Map String R.Signature -> a -> LowFunction -> Either String a) -> a -> PreparedNativeUnit -> Either String (Lowered a)
 foldNative makeConsumer start unit = do

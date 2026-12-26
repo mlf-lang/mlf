@@ -87,8 +87,16 @@ data Scope = Scope (IntMap LocalBinding) (IntMap Target)
 data Job = Job String [LowType] ([LowValue] -> Build Supply ())
 
 -- Each job is scheduled at most once. The tables hold curry starts,
--- shared terminals and IO workers, state workers, and callback bodies.
-data EntryTable = EntryTable (IntMap String) (Set String) IntSet (Map [Int] String)
+-- shared terminals and IO workers, state workers, callback bodies,
+-- direct-promoted export symbol aliases, and referenced worker ids.
+data EntryTable
+  = EntryTable
+      (IntMap String)
+      (Set String)
+      IntSet
+      (Map [Int] String)
+      (Map String String)
+      IntSet
 
 -- Text, constructor symbols and closed-family case plans live for the unit.
 -- The register table only describes this job's SSA definitions and must be
@@ -97,12 +105,31 @@ data Constants = Constants (Map String String) (Map String String) (IntMap Strin
 
 data Supply = Supply Int [Job] [Obj.Static] Constants EntryTable (Map String Int)
 
+initialWithPromoted :: Case.CasePlans -> Map String String -> IntSet -> Supply
+initialWithPromoted plans promoted used =
+  Supply 0 [] [] (Constants M.empty M.empty IM.empty plans) (EntryTable IM.empty S.empty IS.empty M.empty promoted used) M.empty
+
 initialWithPlans :: Case.CasePlans -> Supply
-initialWithPlans plans =
-  Supply 0 [] [] (Constants M.empty M.empty IM.empty plans) (EntryTable IM.empty S.empty IS.empty M.empty) M.empty
+initialWithPlans plans = initialWithPromoted plans M.empty IS.empty
 
 initial :: Supply
 initial = initialWithPlans Case.emptyPlans
+
+resolveWorkerSymbol :: Map String String -> String -> String
+resolveWorkerSymbol promoted sym =
+  if M.null promoted then sym else M.findWithDefault compareString sym sym promoted
+
+useWorkerSymbol :: XName -> Build Supply String
+useWorkerSymbol name = do
+  supply <- state
+  case supply of
+    Supply serial jobs defs pool (EntryTable entries terminals states shared promoted used) refs -> do
+      let key = nameId name
+          used' = IS.insert key used
+          target = resolveWorkerSymbol promoted (W.symbol name)
+          table = EntryTable entries terminals states shared promoted used'
+      seq used' (set (Supply serial jobs defs pool table refs))
+      result target
 
 casePlans :: Build Supply Case.CasePlans
 casePlans = do
@@ -562,11 +589,11 @@ shareEntry :: String -> Job -> [Obj.Static] -> Build Supply ()
 shareEntry key job dataRows = do
   supply <- state
   case supply of
-    Supply serial jobs defs pool (EntryTable entries terminals states shared) refs ->
+    Supply serial jobs defs pool (EntryTable entries terminals states shared promoted used) refs ->
       if S.member compareString key terminals
         then result ()
         else do
-          let table = EntryTable entries (S.insert compareString key terminals) states shared
+          let table = EntryTable entries (S.insert compareString key terminals) states shared promoted used
           set (Supply serial (job : jobs) defs pool table refs)
           staticData dataRows
 
@@ -628,27 +655,29 @@ compactWorker arity total = arity > 1 && total <= 62
 workerEntry :: XName -> A.WorkerFunction -> Build Supply String
 workerEntry name f = do
   let key = nameId name
-      target = W.symbol name
-      closed = target ++ ".closed"
-      desc = target ++ ".layout"
+      base = W.symbol name
+      closed = base ++ ".closed"
+      desc = base ++ ".layout"
       width = L.length (A.captures f)
       arity = L.length (A.parameters f)
       total = width + arity
       compact = compactWorker arity total
   supply <- state
   case supply of
-    Supply serial jobs defs pool (EntryTable entries terminals states shared) refs -> case IM.lookup key entries of
+    Supply serial jobs defs pool (EntryTable entries terminals states shared promoted used) refs -> case IM.lookup key entries of
       Just entry -> result entry
       Nothing -> do
-        let order = W.order f
+        let target = resolveWorkerSymbol promoted base
+            used' = IS.insert key used
+            order = W.order f
             attach entry env statics =
               if width == 0 then Static.staticClosureWithEnv closed entry env : statics else statics
             publish entry statics pending known = do
-              let table = EntryTable (IM.insert key entry entries) known states shared
-              set (Supply serial (L.append pending jobs) defs pool table refs)
+              let table = EntryTable (IM.insert key entry entries) known states shared promoted used'
+              seq used' (set (Supply serial (L.append pending jobs) defs pool table refs))
               staticData statics
               result entry
-            finish = target ++ ".finish"
+            finish = base ++ ".finish"
         if compact
           then do
             let terminal = "mlf.curry.finish." ++ showInt total ++ "." ++ L.intercalate "_" (L.map showInt order)
@@ -671,7 +700,7 @@ workerEntry name f = do
             if arity == 1
               then publish finish (attach finish (Obj.Word64 0) []) [directTerminal finish target width order] terminals
               else do
-                let start = target ++ ".start"
+                let start = base ++ ".start"
                     layout = Static.staticChainDesc desc finish (total - 1)
                 publish start (attach start (Obj.Word64 0) [layout]) [startChain start desc width, directTerminal finish target (total - 1) order] terminals
 
