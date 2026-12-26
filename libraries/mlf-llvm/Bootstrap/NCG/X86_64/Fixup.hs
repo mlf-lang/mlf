@@ -25,13 +25,17 @@ module Bootstrap.NCG.X86_64.Fixup
     codeSize,
     labelTable,
     stream,
+    stackMapPlan,
+    withStackMapPlan,
     encodePositioned,
+    encodePositionedWithStackMap,
     codeToBytes,
     writeCodeToByteArray,
   )
 where
 
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Encode as E
 import Bootstrap.NCG.X86_64.Physical
 import qualified Bootstrap.Std as L
@@ -131,23 +135,32 @@ resolveShort labels end pc i =
         XJcc _ tag -> local tag
         _ -> Left "short branch PC does not name a local branch"
 
--- The stream remains symbolic for stack verification. The last field
+-- The stream remains symbolic for stack verification. The fourth field
 -- records the final PCs of the local branches to emit in two bytes.
-data Positioned = Positioned !Int !(IntMap Int) [X64Inst] [Int]
+-- The optional fifth field carries unresolved per-call-site stack-map
+-- metadata paired 1:1 with emitted XCallSym/XCallReg instructions.
+data Positioned = Positioned !Int !(IntMap Int) [X64Inst] [Int] !(Maybe SM.FunctionStackMapPlan)
 
 codeSize :: Positioned -> Int
-codeSize (Positioned size _ _ _) = size
+codeSize (Positioned size _ _ _ _) = size
 
 labelTable :: Positioned -> IntMap Int
-labelTable (Positioned _ labels _ _) = labels
+labelTable (Positioned _ labels _ _ _) = labels
 
 stream :: Positioned -> [X64Inst]
-stream (Positioned _ _ code _) = code
+stream (Positioned _ _ code _ _) = code
+
+stackMapPlan :: Positioned -> Maybe SM.FunctionStackMapPlan
+stackMapPlan (Positioned _ _ _ _ plan) = plan
+
+withStackMapPlan :: SM.FunctionStackMapPlan -> Positioned -> Positioned
+withStackMapPlan plan (Positioned size labels code shorts _) =
+  Positioned size labels code shorts (Just plan)
 
 position :: [X64Inst] -> Either String Positioned
 position code = case layout 0 IM.empty code of
   Left err -> Left err
-  Right (size, labels) -> Right (Positioned size labels code [])
+  Right (size, labels) -> Right (Positioned size labels code [] Nothing)
 
 data PlaceCtx = PlaceCtx !Int !(IntMap Int) [X64Inst]
 
@@ -161,7 +174,7 @@ placeBranches ctx@(PlaceCtx size wideLabels code) state@(PlaceState saved finalL
     [] ->
       let revShorts = L.reverse shorts
           finalSize = size - saved
-       in seq revShorts (seq finalSize (Right (Positioned finalSize finalLabels code revShorts)))
+       in seq revShorts (seq finalSize (Right (Positioned finalSize finalLabels code revShorts Nothing)))
     XLabel tag : rest ->
       if saved == 0
         then placeBranches ctx state rest
@@ -205,7 +218,7 @@ positionBranches code = case layoutWide True 0 IM.empty code of
   Left err -> Left err
   Right (WideLayout size labels count sites) ->
     if count == 0
-      then Right (Positioned size labels code [])
+      then Right (Positioned size labels code [] Nothing)
       else
         let forwardSites = L.reverse sites
          in seq forwardSites (placeBranches (PlaceCtx size labels code) (PlaceState 0 labels [] forwardSites) code)
@@ -222,7 +235,7 @@ pushChunk (E.Encoded len lo hi) prev =
     else CodeWide len lo hi prev
 
 encodePositioned :: Code -> Positioned -> Either String Code
-encodePositioned (Code start prior oldRefs) (Positioned size targets instructions offsets) =
+encodePositioned (Code start prior oldRefs) (Positioned size targets instructions offsets _) =
   if size == 0
     then Left "empty function"
     else
@@ -263,6 +276,89 @@ encodePositioned (Code start prior oldRefs) (Positioned size targets instruction
                            in seq more (seq nextPC (emit nextPC nextChunks nextRefs more rest))
             )
         )
+
+data EmitSmCtx = EmitSmCtx !Int !Int !(IntMap Int)
+
+data EmitSmState = EmitSmState !Int !CodeChunks !Fixups [Int] [SM.CallSiteDesc] [SM.CallSiteRecord]
+
+-- 3-argument tail-recursive encoder with strict 1:1 call-site stack-map pairing
+-- (O(1) stack, Win64 musttail safe). Skips Win64 prologue ___chkstk_ms probes.
+emitWithStackMap :: EmitSmCtx -> EmitSmState -> [X64Inst] -> Either String (Code, [SM.CallSiteRecord])
+emitWithStackMap ctx@(EmitSmCtx start size targets) (EmitSmState pc chunks refs shorts sites revRecs) remaining =
+  seq
+    chunks
+    ( seq
+        refs
+        ( seq
+            revRecs
+            ( case remaining of
+                [] -> case shorts of
+                  [] ->
+                    if pc /= size
+                      then Left "internal function size mismatch"
+                      else
+                        if L.not (L.null sites)
+                          then Left "x86_64 stackmap overflow: unused call-site descriptors"
+                          else Right (Code (start + pc) chunks refs, L.reverse revRecs)
+                  _ -> Left "unconsumed short branch"
+                XLabel _ : rest -> emitWithStackMap ctx (EmitSmState pc chunks refs shorts sites revRecs) rest
+                i : rest ->
+                  let short = case shorts of
+                        [] -> False
+                        at : _ -> at == pc
+                      resolved = if short then resolveShort targets size pc i else resolve targets size pc i
+                   in case resolved of
+                        Left err -> Left ("at byte " ++ showInt pc ++ ": " ++ err)
+                        Right enc ->
+                          let actual = E.encodedLen enc
+                              nextChunks = pushChunk enc chunks
+                              nextPC = pc + actual
+                              nextRefs = case i of
+                                XCallSym name -> Fixup (start + pc + 1) name RelPC32 refs
+                                XJmpSym name -> Fixup (start + pc + 1) name RelPC32 refs
+                                XLeaSym _ name -> Fixup (start + pc + 3) name RipRel32 refs
+                                XLoadGotSym _ name -> Fixup (start + pc + 3) name GotRel32 refs
+                                _ -> refs
+                              moreShorts = case shorts of
+                                [] -> []
+                                _ : later -> if short then later else shorts
+                              isGcCall = case i of
+                                XCallSym name -> L.not (eqString name "___chkstk_ms")
+                                XCallReg _ -> True
+                                _ -> False
+                           in if isGcCall
+                                then case sites of
+                                  [] -> Left "x86_64 stackmap underflow: more call instructions than call-site descriptors"
+                                  desc : moreSites ->
+                                    let siteRec = SM.CallSiteRecord nextPC desc
+                                        nextRecs = seq siteRec (siteRec : revRecs)
+                                        nextState = seq moreShorts (seq nextPC (seq nextRecs (EmitSmState nextPC nextChunks nextRefs moreShorts moreSites nextRecs)))
+                                     in seq nextState (emitWithStackMap ctx nextState rest)
+                                else
+                                  let nextState = seq moreShorts (seq nextPC (EmitSmState nextPC nextChunks nextRefs moreShorts sites revRecs))
+                                   in seq nextState (emitWithStackMap ctx nextState rest)
+            )
+        )
+    )
+
+encodePositionedWithStackMap :: String -> Code -> Positioned -> Either String (Code, Maybe SM.FunctionStackMap)
+encodePositionedWithStackMap fnName code@(Code start prior oldRefs) ready@(Positioned size targets instructions offsets maybePlan) =
+  case maybePlan of
+    Nothing -> case encodePositioned code ready of
+      Left err -> Left err
+      Right nextCode -> Right (nextCode, Nothing)
+    Just (SM.FunctionStackMapPlan isDef hasFP isArm64 frameBytes savedMask sites) ->
+      if size == 0
+        then Left "empty function"
+        else
+          if start < 0 || start > 2147483647 - size
+            then Left "text section exceeds 2 GiB"
+            else case emitWithStackMap (EmitSmCtx start size targets) (EmitSmState 0 prior oldRefs offsets sites []) instructions of
+              Left err -> Left err
+              Right (nextCode, records) ->
+                if L.null records
+                  then Right (nextCode, Nothing)
+                  else Right (nextCode, Just (SM.FunctionStackMap fnName size isDef hasFP isArm64 frameBytes savedMask records))
 
 -- Materialize the accumulated reverse chunks into forward byte order.
 -- Tail-recursive and strict to stay safe on an 8 MiB native stack.

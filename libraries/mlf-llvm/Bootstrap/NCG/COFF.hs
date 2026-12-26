@@ -55,6 +55,7 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import Bootstrap.NCG.Binary
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Fixup as X64F
 import Bootstrap.NCG.X86_64.Physical (X64Inst)
 import qualified Bootstrap.Std as L
@@ -174,13 +175,13 @@ data CodeSection = CodeSection !Int !CodeChunks !CodeRelocs
 
 data Object = Object !(Map String Symbol) !CodeSection !Blob !Blob
 
-data X86_64Object = X86_64Object !(Map String Symbol) !X64F.Code !Blob !Blob
+data X86_64Object = X86_64Object !(Map String Symbol) !X64F.Code !Blob !Blob !SM.StackMapSection
 
 emptyObject :: Object
 emptyObject = Object M.empty (CodeSection 0 NoCodeChunks NoCodeRelocs) emptyBlob emptyBlob
 
 emptyX86_64Object :: X86_64Object
-emptyX86_64Object = X86_64Object M.empty X64F.emptyCode emptyBlob emptyBlob
+emptyX86_64Object = X86_64Object M.empty X64F.emptyCode emptyBlob emptyBlob SM.emptyStackMapSection
 
 validateBytes :: Int -> [Int] -> Either String Int
 validateBytes count bytes =
@@ -251,36 +252,40 @@ addStatic item (Object table code constants globals) =
     Left err -> Left err
     Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
 
-addX86_64Encoded :: String -> Visibility -> (X64F.Code -> Either String X64F.Code) -> X86_64Object -> Either String X86_64Object
-addX86_64Encoded name visibility encode (X86_64Object table code constants globals) =
+addX86_64Encoded :: String -> Visibility -> (X64F.Code -> Either String (X64F.Code, Maybe SM.FunctionStackMap)) -> X86_64Object -> Either String X86_64Object
+addX86_64Encoded name visibility encode (X86_64Object table code constants globals stackMaps) =
   case code of
     X64F.Code start _ _ -> case define name (Defined visibility 1 start) table of
       Left err -> Left err
       Right next ->
         case encode code of
           Left err -> Left ("COFF64 x86_64 function " ++ name ++ " " ++ err)
-          Right encoded -> case encoded of
+          Right (encoded, maybeSm) -> case encoded of
             X64F.Code end _ _ ->
               if end <= start
                 then Left ("empty COFF64 function " ++ name)
                 else
                   if end > maxOffset
                     then Left ("COFF64 .text exceeds 2 GiB at " ++ name)
-                    else Right (X86_64Object next encoded constants globals)
+                    else
+                      let nextSm = case maybeSm of
+                            Nothing -> stackMaps
+                            Just fnMap -> SM.addFunctionStackMap fnMap stackMaps
+                       in seq nextSm (Right (X86_64Object next encoded constants globals nextSm))
 
 addX86_64Function :: String -> Visibility -> [X64Inst] -> X86_64Object -> Either String X86_64Object
 addX86_64Function name visibility body =
-  addX86_64Encoded name visibility (\code -> X64F.encodeFunction code body)
+  addX86_64Encoded name visibility (\code -> L.mapEither (\c -> (c, Nothing)) (X64F.encodeFunction code body))
 
 addX86_64Positioned :: String -> Visibility -> X64F.Positioned -> X86_64Object -> Either String X86_64Object
 addX86_64Positioned name visibility ready =
-  addX86_64Encoded name visibility (\code -> X64F.encodePositioned code ready)
+  addX86_64Encoded name visibility (\code -> X64F.encodePositionedWithStackMap name code ready)
 
 addX86_64Static :: Static -> X86_64Object -> Either String X86_64Object
-addX86_64Static item (X86_64Object table code constants globals) =
+addX86_64Static item (X86_64Object table code constants globals stackMaps) =
   case placeStatic (Just "COFF64 static section overflow for ") item table constants globals of
     Left err -> Left err
-    Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW)
+    Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW stackMaps)
 
 x86FixupRelocType :: X64F.Relocation -> Either String (Int, Int)
 x86FixupRelocType kind = case kind of
@@ -807,6 +812,8 @@ putCoffSymbolsZeroed ctx@(CoffSymCtx out strOff) symPos cursor entries = case en
     putCoffSymbolsZeroed ctx (symPos + symbolEntrySize) nextCursor rest
 
 -- Concrete DirectIO emitter for x86_64 COFF64 (no higher-order IO callbacks).
+-- Emits 3 sections (.text, .rdata, .data) when no stack maps are present, or
+-- 4 sections (adding 8-byte-aligned .mlfsm$m) when stack maps are present.
 emitX86CoffFast ::
   Int ->
   Int ->
@@ -817,25 +824,31 @@ emitX86CoffFast ::
   IntArray ->
   Blob ->
   Blob ->
+  SM.EncodedStackMap ->
   IO (Either String ByteArray)
-emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ codeRelocs) relocIds undefFinal (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) =
+emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ codeRelocs) relocIds undefFinal (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) (SM.EncodedStackMap smBytes smSize smRelocs smCount) =
   let roCount = dataRelocationCount 0 fieldsRO
       rwCount = dataRelocationCount 0 fieldsRW
+      hasSm = smSize > 0
+      numSects = if hasSm then 4 else sectionCount
       maxRelCount = maxOffset / relocEntrySize - 1
-      textOff = alignTo (coffHeaderSize + sectionCount * sectionHeaderSize) 16
+      textOff = alignTo (coffHeaderSize + numSects * sectionHeaderSize) 16
       roOff = alignTo (textOff + codeSize) roAlign
       rwOff = alignTo (roOff + roSize) rwAlign
-      textRelaOff = alignTo (rwOff + rwSize) 4
+      smOff = if hasSm then alignTo (rwOff + rwSize) 8 else rwOff + rwSize
+      textRelaOff = alignTo (smOff + smSize) 4
       textRelaSize = relocTableBytes codeCount
       roRelaOff = textRelaOff + textRelaSize
       roRelaSize = relocTableBytes roCount
       rwRelaOff = roRelaOff + roRelaSize
       rwRelaSize = relocTableBytes rwCount
-      symOff = alignTo (rwRelaOff + rwRelaSize) 4
+      smRelaOff = rwRelaOff + rwRelaSize
+      smRelaSize = relocTableBytes smCount
+      symOff = alignTo (smRelaOff + smRelaSize) 4
       symSize = symCount * symbolEntrySize
       strOff = symOff + symSize
       total = if symCount == 0 then symOff else strOff + strSize
-   in if codeCount > maxRelCount || roCount > maxRelCount || rwCount > maxRelCount
+   in if codeCount > maxRelCount || roCount > maxRelCount || rwCount > maxRelCount || smCount > maxRelCount
         then ioReturn (Left "COFF64 relocation table too large")
         else
           if codeSize
@@ -851,6 +864,11 @@ emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ co
             || rwSize
             > maxOffset
             - rwOff
+            || smOff
+            < 0
+            || smSize
+            > maxOffset
+            - smOff
             || textRelaOff
             < 0
             || textRelaSize
@@ -862,6 +880,9 @@ emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ co
             || rwRelaSize
             > maxOffset
             - rwRelaOff
+            || smRelaSize
+            > maxOffset
+            - smRelaOff
             || symOff
             < 0
             || symSize
@@ -876,12 +897,17 @@ emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ co
             else do
               out <- newByteArray total 0
               putCoffHeader out symOff symCount
+              if hasSm then putHalf out 2 numSects else ioReturn ()
               putCoffSectionHeader out 20 ".text" codeSize textOff textRelaOff codeCount 0x60500020
               putCoffSectionHeader out 60 ".rdata" roSize roOff roRelaOff roCount (0x40000040 + alignFlag roAlign)
               putCoffSectionHeader out 100 ".data" rwSize rwOff rwRelaOff rwCount (0xc0000040 + alignFlag rwAlign)
+              if hasSm
+                then putCoffSectionHeader out 140 ".mlfsm$m" smSize smOff smRelaOff smCount (0x40000040 + alignFlag 8)
+                else ioReturn ()
               X64F.writeCodeToByteArray out textOff code
               putFieldsWith True out roOff ro
               putFieldsWith True out rwOff rw
+              if hasSm then SM.copyByteArraySlice smBytes out smOff smSize else ioReturn ()
               let relCtx = CoffFastRelocCtx out relocIds undefFinal
               if codeCount >= relocOverflowThreshold
                 then putCoffReloc out textRelaOff (codeCount + 1) 0 0
@@ -895,6 +921,13 @@ emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ co
                 then putCoffReloc out rwRelaOff (rwCount + 1) 0 0
                 else ioReturn ()
               putDataRelocsRevFast relCtx (rwRelaOff + rwRelaSize) (codeCount + roCount) fieldsRW
+              if hasSm
+                then do
+                  if smCount >= relocOverflowThreshold
+                    then putCoffReloc out smRelaOff (smCount + 1) 0 0
+                    else ioReturn ()
+                  putDataRelocsRevFast relCtx (smRelaOff + smRelaSize) (codeCount + roCount + rwCount) smRelocs
+                else ioReturn ()
               if symCount > 0
                 then do
                   putWord out strOff strSize
@@ -903,37 +936,45 @@ emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ co
               ioReturn (Right out)
 
 x86_64ObjectBytes :: X86_64Object -> IO (Either String ByteArray)
-x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ codeRelocs) roBlob@(Blob _ _ _ fieldsRO) rwBlob@(Blob _ _ _ fieldsRW)) = do
-  let codeCount = x86_64RelocCount 0 codeRelocs
-      roCount = dataRelocationCount 0 fieldsRO
-      rwCount = dataRelocationCount 0 fieldsRW
-      totalSlots = codeCount + roCount + rwCount
-  case partitionDefined 0 1 defs of
-    DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
-      relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
-      r1 <- resolveX86CoffRelocs (CoffResolveEnv codeSize defMap relocIds) 0 initState codeRelocs
-      case r1 of
-        Left err -> ioReturn (Left err)
-        Right st1 -> do
-          let dataEnv = ResolveEnv defMap relocIds
-          r2 <- resolveDataRelocs dataEnv codeCount st1 fieldsRO
-          case r2 of
+x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ codeRelocs) roBlob@(Blob _ _ _ fieldsRO) rwBlob@(Blob _ _ _ fieldsRW) stackMaps) = do
+  encSmRes <- SM.encodeStackMapSection SM.smAbiWin64 stackMaps
+  case encSmRes of
+    Left err -> ioReturn (Left err)
+    Right encSm@(SM.EncodedStackMap _ _ smRelocs smCount) -> do
+      let codeCount = x86_64RelocCount 0 codeRelocs
+          roCount = dataRelocationCount 0 fieldsRO
+          rwCount = dataRelocationCount 0 fieldsRW
+          totalSlots = codeCount + roCount + rwCount + smCount
+      case partitionDefined 0 1 defs of
+        DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
+          relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
+          r1 <- resolveX86CoffRelocs (CoffResolveEnv codeSize defMap relocIds) 0 initState codeRelocs
+          case r1 of
             Left err -> ioReturn (Left err)
-            Right st2 -> do
-              r3 <- resolveDataRelocs dataEnv (codeCount + roCount) st2 fieldsRW
-              case r3 of
+            Right st1 -> do
+              let dataEnv = ResolveEnv defMap relocIds
+              r2 <- resolveDataRelocs dataEnv codeCount st1 fieldsRO
+              case r2 of
                 Left err -> ioReturn (Left err)
-                Right (ResolveState undefMap uCount _ _) -> do
-                  let undefOrder = M.toAscList undefMap
-                      count = nlocals + npublic + uCount
-                      strSize = 4 + defStrBytes + undefStringBytes 1 undefOrder
-                  if count > maxOffset / symbolEntrySize || strSize < 4 || strSize > maxOffset
-                    then ioReturn (Left "COFF64 symbol or string table too large")
-                    else do
-                      undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
-                      fillUndefTable undefFinal (nlocals + npublic) undefOrder
-                      let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
-                      emitX86CoffFast count strSize entries codeCount code relocIds undefFinal roBlob rwBlob
+                Right st2 -> do
+                  r3 <- resolveDataRelocs dataEnv (codeCount + roCount) st2 fieldsRW
+                  case r3 of
+                    Left err -> ioReturn (Left err)
+                    Right st3 -> do
+                      r4 <- resolveDataRelocs dataEnv (codeCount + roCount + rwCount) st3 smRelocs
+                      case r4 of
+                        Left err -> ioReturn (Left err)
+                        Right (ResolveState undefMap uCount _ _) -> do
+                          let undefOrder = M.toAscList undefMap
+                              count = nlocals + npublic + uCount
+                              strSize = 4 + defStrBytes + undefStringBytes 1 undefOrder
+                          if count > maxOffset / symbolEntrySize || strSize < 4 || strSize > maxOffset
+                            then ioReturn (Left "COFF64 symbol or string table too large")
+                            else do
+                              undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
+                              fillUndefTable undefFinal (nlocals + npublic) undefOrder
+                              let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
+                              emitX86CoffFast count strSize entries codeCount code relocIds undefFinal roBlob rwBlob encSm
 
 writeObject :: String -> Object -> IO (Either String ())
 writeObject path object = do

@@ -11,12 +11,17 @@
 module Main where
 
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.Arm64.Fixup as ArmFixup
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as A
+import qualified Bootstrap.NCG.Arm64.Select as ArmSelect
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as O
+import qualified Bootstrap.NCG.MachineVerify as ArmVerify
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
 import qualified Bootstrap.NCG.X86_64.Frame as X86Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X86
@@ -86,46 +91,53 @@ stackClients =
           [LowBlock 0 [] [] (LTail (LSymbol "fixture_stack_oracle") (L.mapIndexed passConst stackTypes))]
       ]
 
+-- The C oracle checks that conservative scanning pins this value across
+-- both frames. Keep these two fixtures map-free on every ABI.
+isConservativeProof :: String -> Bool
+isConservativeProof name =
+  eqString name "fixture_rbp_gc_normal" || eqString name "fixture_rbp_gc_cold_frame"
+
+positionArm :: Frame.Arm64ABI -> SM.Input -> Either String ArmFixup.Positioned
+positionArm abi input =
+  let fn = SM.inputFunction input
+   in if isConservativeProof (H.helperName fn)
+        then L.bindEither (ArmSelect.selectFunction fn) (A.positionMachineFor abi)
+        else A.lowerInput abi ArmVerify.OptInPublicPair input
+
 -- Export the actual helpers to the C oracle under their normal bare names.
-emit :: O.Object -> LowFunction -> Either String O.Object
-emit obj fn = do
-  V.verifyLow signature fn
-  let optimized = I.specialize fn
-  V.verifyLow signature optimized
-  code <- A.lowerFunction optimized
-  O.addFunction (H.helperName fn) Exported code obj
+emit :: O.Object -> SM.Input -> Either String O.Object
+emit obj input = do
+  code <- positionArm Frame.DarwinArm64ABI input
+  O.addPositioned (H.helperName (SM.inputFunction input)) Exported code obj
 
-emitElf :: ELF.Object -> LowFunction -> Either String ELF.Object
-emitElf obj fn = do
-  V.verifyLow signature fn
-  let optimized = I.specialize fn
-  V.verifyLow signature optimized
-  code <- A.lowerFunctionFor Frame.LinuxAAPCS64 optimized
-  ELF.addFunction (H.helperName fn) Exported code obj
+emitElf :: ELF.Object -> SM.Input -> Either String ELF.Object
+emitElf obj input = do
+  code <- positionArm Frame.LinuxAAPCS64 input
+  ELF.addPositioned (H.helperName (SM.inputFunction input)) Exported code obj
 
-emitX86Elf :: ELF.X86_64Object -> LowFunction -> Either String ELF.X86_64Object
-emitX86Elf obj fn = do
-  V.verifyLow signature fn
-  let optimized = I.specialize fn
-  V.verifyLow signature optimized
-  let name = H.helperName fn
+emitX86Elf :: ELF.X86_64Object -> SM.Input -> Either String ELF.X86_64Object
+emitX86Elf obj input = do
+  let name = H.helperName (SM.inputFunction input)
   code <-
-    if eqString name "fixture_rbp_gc_normal" || eqString name "fixture_rbp_gc_cold_frame"
+    if isConservativeProof name
       then do
-        m <- X86Select.selectFunction optimized
+        m <- X86Select.selectFunction (SM.inputFunction input)
         assigned <- X86.assignMachineWith X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) m
         verifySysVRbpGcAssigned name assigned
         X86.emitAssigned m assigned
-      else X86.lowerPositioned X64.ABISysV64 (\_ -> Nothing) optimized
+      else X86.lowerInput X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) input
   ELF.addX86_64Positioned name Exported code obj
 
-emitX86Coff :: COFF.X86_64Object -> LowFunction -> Either String COFF.X86_64Object
-emitX86Coff obj fn = do
-  V.verifyLow signature fn
-  let optimized = I.specialize fn
-  V.verifyLow signature optimized
-  code <- X86.lowerPositioned X64.ABIWin64 (\_ -> Nothing) optimized
-  COFF.addX86_64Positioned (H.helperName fn) Exported code obj
+emitX86Coff :: COFF.X86_64Object -> SM.Input -> Either String COFF.X86_64Object
+emitX86Coff obj input = do
+  let fn = SM.inputFunction input
+      name = H.helperName fn
+      policy = X86Verify.StrictReturns (\_ -> Nothing)
+  code <-
+    if isConservativeProof name
+      then L.bindEither (X86Select.selectFunction fn) (X86.positionMachineWith X64.ABIWin64 policy)
+      else X86.lowerInput X64.ABIWin64 policy input
+  COFF.addX86_64Positioned name Exported code obj
 
 literal :: String -> LowFunction
 literal name =
@@ -756,11 +768,21 @@ smallIntClients =
           ]
       ]
 
-fixtureParts :: ([LowFunction], [Static])
-fixtureParts =
+-- Use the same registered bodies as the production emitter. Specialize
+-- only the clients and keep verification on both sides of that pass.
+fixtureInputs :: Either String [SM.Input]
+fixtureInputs = do
   let flags = ["text", "add", "pair", "wide", "zero", "large", "one", "multi", "binary", "compact", "env", "env62", "env63"]
-      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients, unaryClients, lsrImmClients, stringCodeClients, smallIntClients]
-   in (funcs, [])
+      clients = L.concat [L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients, unaryClients, lsrImmClients, stringCodeClients, smallIntClients]
+      checked input = do
+        V.verifyLow signature (SM.inputFunction input)
+        Right input
+      client fn = do
+        V.verifyLow signature fn
+        checked (NCG.specializedInput (I.specialize fn))
+  helpers <- L.traverseEither (\fn -> checked (NCG.helperInput fn)) (H.helpersFor H.helperNames)
+  inputs <- L.traverseEither client clients
+  Right (L.append helpers inputs)
 
 fixtureData :: Either String [Static]
 fixtureData = do
@@ -796,19 +818,21 @@ fixtureData = do
 fixtures :: Either String O.Object
 fixtures = do
   dataItems <- fixtureData
-  code <- L.foldEither emit O.emptyObject (L.fst fixtureParts)
+  funcs <- fixtureInputs
+  code <- L.foldEither emit O.emptyObject funcs
   L.foldEither (\obj item -> O.addStatic item obj) code dataItems
 
 elfFixtures :: Either String ELF.Object
 elfFixtures = do
   dataItems <- fixtureData
-  code <- L.foldEither emitElf ELF.emptyObject (L.fst fixtureParts)
+  funcs <- fixtureInputs
+  code <- L.foldEither emitElf ELF.emptyObject funcs
   L.foldEither (\obj item -> ELF.addStatic item obj) code dataItems
 
 x86ElfFixtures :: Either String ELF.X86_64Object
 x86ElfFixtures = do
-  let funcs = L.fst fixtureParts
-      names = L.map H.helperName funcs
+  funcs <- fixtureInputs
+  let names = L.map (\input -> H.helperName (SM.inputFunction input)) funcs
   if L.not (L.elem eqString "fixture_rbp_gc_normal" names && L.elem eqString "fixture_rbp_gc_cold_frame" names)
     then Left "missing RBP GC proof fixtures in x86ElfFixtures"
     else Right ()
@@ -819,7 +843,8 @@ x86ElfFixtures = do
 x86CoffFixtures :: Either String COFF.X86_64Object
 x86CoffFixtures = do
   dataItems <- fixtureData
-  code <- L.foldEither emitX86Coff COFF.emptyX86_64Object (L.fst fixtureParts)
+  funcs <- fixtureInputs
+  code <- L.foldEither emitX86Coff COFF.emptyX86_64Object funcs
   L.foldEither (\obj item -> COFF.addX86_64Static item obj) code dataItems
 
 main :: IO ()

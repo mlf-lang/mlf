@@ -59,6 +59,7 @@ import Bootstrap.NCG.Arm64.Fixup
 import Bootstrap.NCG.Arm64.Physical
 import Bootstrap.NCG.Binary
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Fixup as X64F
 import Bootstrap.NCG.X86_64.Physical (X64Inst)
 import qualified Bootstrap.Std as L
@@ -117,69 +118,79 @@ sectionCount = 11
 shstrtabSize :: Int
 shstrtabSize = 108
 
--- Fixed 11-section ELF64 ET_REL object:
+-- Fixed 11-section ELF64 ET_REL object (or 13 sections when precise GC
+-- stack maps are present, appending 11 mlf_stackmap and 12 .rela.mlf_stackmap
+-- without shifting sections 0..10):
 --   0 NULL, 1 .text, 2 .data.rel.ro, 3 .data, 4 .note.GNU-stack,
 --   5 .rela.text, 6 .rela.data.rel.ro, 7 .rela.data,
---   8 .symtab, 9 .strtab, 10 .shstrtab.
+--   8 .symtab, 9 .strtab, 10 .shstrtab[, 11 mlf_stackmap, 12 .rela.mlf_stackmap].
 -- Read-only static data may hold relocated pointers, so it resides in
 -- .data.rel.ro (SHF_ALLOC | SHF_WRITE) rather than .rodata.
-data Object = Object !(Map String Symbol) !Code !Blob !Blob
+data Object = Object !(Map String Symbol) !Code !Blob !Blob !SM.StackMapSection
 
 emptyObject :: Object
-emptyObject = Object M.empty emptyCode emptyBlob emptyBlob
+emptyObject = Object M.empty emptyCode emptyBlob emptyBlob SM.emptyStackMapSection
 
 addFunction :: String -> Visibility -> [A64Inst] -> Object -> Either String Object
 addFunction name visibility instructions =
-  addEncoded name visibility (\code -> encodeFunction code instructions)
+  addEncoded name visibility (\code -> L.mapEither (\c -> (c, Nothing)) (encodeFunction code instructions))
 
 addPositioned :: String -> Visibility -> Positioned -> Object -> Either String Object
 addPositioned name visibility ready =
-  addEncoded name visibility (\code -> encodePositioned code ready)
+  addEncoded name visibility (\code -> encodePositionedWithStackMap name code ready)
 
-addEncoded :: String -> Visibility -> (Code -> Either String Code) -> Object -> Either String Object
-addEncoded name visibility encode (Object table code constants globals) =
+addEncoded :: String -> Visibility -> (Code -> Either String (Code, Maybe SM.FunctionStackMap)) -> Object -> Either String Object
+addEncoded name visibility encode (Object table code constants globals stackMaps) =
   case code of
     Code start _ _ -> case define name (Defined visibility 1 start) table of
       Left err -> Left err
       Right next ->
         case encode code of
           Left err -> Left ("AArch64 function " ++ name ++ " " ++ err)
-          Right encoded -> Right (Object next encoded constants globals)
+          Right (encoded, maybeSm) ->
+            let nextSm = case maybeSm of
+                  Nothing -> stackMaps
+                  Just fnMap -> SM.addFunctionStackMap fnMap stackMaps
+             in seq nextSm (Right (Object next encoded constants globals nextSm))
 
-data X86_64Object = X86_64Object !(Map String Symbol) !X64F.Code !Blob !Blob
+data X86_64Object = X86_64Object !(Map String Symbol) !X64F.Code !Blob !Blob !SM.StackMapSection
 
 emptyX86_64Object :: X86_64Object
-emptyX86_64Object = X86_64Object M.empty X64F.emptyCode emptyBlob emptyBlob
+emptyX86_64Object = X86_64Object M.empty X64F.emptyCode emptyBlob emptyBlob SM.emptyStackMapSection
 
 addX86_64Function :: String -> Visibility -> [X64Inst] -> X86_64Object -> Either String X86_64Object
 addX86_64Function name visibility instructions =
-  addX86_64Encoded name visibility (\code -> X64F.encodeFunction code instructions)
+  addX86_64Encoded name visibility (\code -> L.mapEither (\c -> (c, Nothing)) (X64F.encodeFunction code instructions))
 
 addX86_64Positioned :: String -> Visibility -> X64F.Positioned -> X86_64Object -> Either String X86_64Object
 addX86_64Positioned name visibility ready =
-  addX86_64Encoded name visibility (\code -> X64F.encodePositioned code ready)
+  addX86_64Encoded name visibility (\code -> X64F.encodePositionedWithStackMap name code ready)
 
-addX86_64Encoded :: String -> Visibility -> (X64F.Code -> Either String X64F.Code) -> X86_64Object -> Either String X86_64Object
-addX86_64Encoded name visibility encode (X86_64Object table code constants globals) =
+addX86_64Encoded :: String -> Visibility -> (X64F.Code -> Either String (X64F.Code, Maybe SM.FunctionStackMap)) -> X86_64Object -> Either String X86_64Object
+addX86_64Encoded name visibility encode (X86_64Object table code constants globals stackMaps) =
   case code of
     X64F.Code start _ _ -> case define name (Defined visibility 1 start) table of
       Left err -> Left err
       Right next ->
         case encode code of
           Left err -> Left ("x86_64 function " ++ name ++ " " ++ err)
-          Right encoded -> Right (X86_64Object next encoded constants globals)
+          Right (encoded, maybeSm) ->
+            let nextSm = case maybeSm of
+                  Nothing -> stackMaps
+                  Just fnMap -> SM.addFunctionStackMap fnMap stackMaps
+             in seq nextSm (Right (X86_64Object next encoded constants globals nextSm))
 
 addStatic :: Static -> Object -> Either String Object
-addStatic item (Object table code constants globals) =
+addStatic item (Object table code constants globals stackMaps) =
   case placeStatic Nothing item table constants globals of
     Left err -> Left err
-    Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
+    Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW stackMaps)
 
 addX86_64Static :: Static -> X86_64Object -> Either String X86_64Object
-addX86_64Static item (X86_64Object table code constants globals) =
+addX86_64Static item (X86_64Object table code constants globals stackMaps) =
   case placeStatic Nothing item table constants globals of
     Left err -> Left err
-    Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW)
+    Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW stackMaps)
 
 references :: Map String Symbol -> Fixups -> Either String (Map String Symbol)
 references table refs =
@@ -299,6 +310,12 @@ putShstrtab out p = do
   putText out (p + 82) ".symtab"
   putText out (p + 90) ".strtab"
   putText out (p + 98) ".shstrtab"
+
+putShstrtabWithStackMap :: ByteArray -> Int -> IO ()
+putShstrtabWithStackMap out p = do
+  putShstrtab out p
+  putText out (p + 108) "mlf_stackmap"
+  putText out (p + 121) ".rela.mlf_stackmap"
 
 -- Emit the AAELF64 "$x" local mapping symbol at the start of .text (section 1).
 putArm64MappingSymbol :: ByteArray -> Int -> Int -> IO ()
@@ -615,37 +632,46 @@ emitElf64Fast ::
   ElfTextPayload ->
   Blob ->
   Blob ->
+  SM.EncodedStackMap ->
   IO (Either String ByteArray)
-emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType codeSize textCount textNodes mappingCount nlocals npublic count strSize) entries relocIds undefFinal payload (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) =
+emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType codeSize textCount textNodes mappingCount nlocals npublic count strSize) entries relocIds undefFinal payload (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) (SM.EncodedStackMap smBytes smSize smRelocs smCount) =
   let roCount = dataRelocationCount 0 fieldsRO
       rwCount = dataRelocationCount 0 fieldsRW
+      hasSm = smSize > 0
+      numSections = if hasSm then 13 else sectionCount
+      shstrSize = if hasSm then 140 else shstrtabSize
       textOff = elfHeaderSize
       roOff = alignTo (textOff + codeSize) roAlign
       rwOff = alignTo (roOff + roSize) rwAlign
-      noteOff = rwOff + rwSize
+      smOff = if hasSm then alignTo (rwOff + rwSize) 8 else rwOff + rwSize
+      noteOff = smOff + smSize
       textRelaOff = alignTo noteOff 8
       textRelaSize = textCount * 24
       roRelaOff = textRelaOff + textRelaSize
       roRelaSize = roCount * 24
       rwRelaOff = roRelaOff + roRelaSize
       rwRelaSize = rwCount * 24
-      symOff = rwRelaOff + rwRelaSize
+      smRelaOff = rwRelaOff + rwRelaSize
+      smRelaSize = smCount * 24
+      symOff = smRelaOff + smRelaSize
       symCount = 1 + mappingCount + count
       symSize = symCount * 24
       strOff = symOff + symSize
       shstrOff = strOff + strSize
-      shOff = alignTo (shstrOff + shstrtabSize) 8
-      total = shOff + sectionCount * sectionHeaderSize
+      shOff = alignTo (shstrOff + shstrSize) 8
+      total = shOff + numSections * sectionHeaderSize
    in if total > maxOffset
         then ioReturn (Left "ELF64 object exceeds 2 GiB")
         else do
           out <- newByteArray total 0
           putElf64Header out machine shOff
+          if hasSm then putHalf out 60 numSections else ioReturn ()
           case payload of
             ElfArm64 words _ -> putCode out (textOff + codeSize) words
             ElfX86_64 code -> X64F.writeCodeToByteArray out textOff code
           putFieldsWith False out roOff ro
           putFieldsWith False out rwOff rw
+          if hasSm then SM.copyByteArraySlice smBytes out smOff smSize else ioReturn ()
           let definedEnd = 1 + mappingCount + nlocals + npublic
               textCtx = ElfFastRelocCtx out relocIds undefFinal codeSize definedEnd
           relocResult <- case payload of
@@ -657,13 +683,16 @@ emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType co
               let dataCtx = ElfFastRelocCtx out relocIds undefFinal dataRelocType definedEnd
               putElfDataRelocsFast dataCtx roRelaOff textNodes fieldsRO
               putElfDataRelocsFast dataCtx rwRelaOff (textNodes + roCount) fieldsRW
+              if hasSm
+                then putElfDataRelocsFast dataCtx smRelaOff (textNodes + roCount + rwCount) smRelocs
+                else ioReturn ()
               let symCtx = ElfSymCtx out strOff
               if emitArm64Mapping
                 then do
                   putArm64MappingSymbol out (symOff + 24) strOff
                   putElfSymbolsZeroed symCtx (symOff + 48) 4 entries
                 else putElfSymbolsZeroed symCtx (symOff + 24) 1 entries
-              putShstrtab out shstrOff
+              if hasSm then putShstrtabWithStackMap out shstrOff else putShstrtab out shstrOff
               putSectionHeader out (shOff + 64) 1 1 6 textOff codeSize 0 0 textAlign 0
               putSectionHeader out (shOff + 128) 7 1 3 roOff roSize 0 0 roAlign 0
               putSectionHeader out (shOff + 192) 20 1 3 rwOff rwSize 0 0 rwAlign 0
@@ -673,80 +702,101 @@ emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType co
               putSectionHeader out (shOff + 448) 71 4 0x40 rwRelaOff rwRelaSize 8 3 8 24
               putSectionHeader out (shOff + 512) 82 2 0 symOff symSize 9 (1 + mappingCount + nlocals) 8 24
               putSectionHeader out (shOff + 576) 90 3 0 strOff strSize 0 0 1 0
-              putSectionHeader out (shOff + 640) 98 3 0 shstrOff shstrtabSize 0 0 1 0
+              putSectionHeader out (shOff + 640) 98 3 0 shstrOff shstrSize 0 0 1 0
+              if hasSm
+                then do
+                  putSectionHeader out (shOff + 704) 108 1 3 smOff smSize 0 0 8 0
+                  putSectionHeader out (shOff + 768) 121 4 0x40 smRelaOff smRelaSize 8 11 8 24
+                else ioReturn ()
               ioReturn (Right out)
 
 objectBytes :: Object -> IO (Either String ByteArray)
-objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) = do
-  let emitArm64Mapping = codeSize > 0
-      mappingCount = if emitArm64Mapping then 1 else 0
-      mappingStrBytes = if emitArm64Mapping then 3 else 0
-      textNodes = fixupNodeCount 0 branches
-      textCount = relocationCount 0 branches
-      roCount = dataRelocationCount 0 fieldsRO
-      rwCount = dataRelocationCount 0 fieldsRW
-      totalSlots = textNodes + roCount + rwCount
-  case partitionDefined (1 + mappingCount) 0 defs of
-    DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
-      relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
-      let env = ResolveEnv defMap relocIds
-      r1 <- resolveAArch64ElfRelocs env 0 initState branches
-      case r1 of
-        Left err -> ioReturn (Left err)
-        Right st1 -> do
-          r2 <- resolveDataRelocs env textNodes st1 fieldsRO
-          case r2 of
+objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW) stackMaps) = do
+  encSmRes <- SM.encodeStackMapSection SM.smAbiLinuxAapcs64 stackMaps
+  case encSmRes of
+    Left err -> ioReturn (Left err)
+    Right encSm@(SM.EncodedStackMap _ _ smRelocs smCount) -> do
+      let emitArm64Mapping = codeSize > 0
+          mappingCount = if emitArm64Mapping then 1 else 0
+          mappingStrBytes = if emitArm64Mapping then 3 else 0
+          textNodes = fixupNodeCount 0 branches
+          textCount = relocationCount 0 branches
+          roCount = dataRelocationCount 0 fieldsRO
+          rwCount = dataRelocationCount 0 fieldsRW
+          totalSlots = textNodes + roCount + rwCount + smCount
+      case partitionDefined (1 + mappingCount) 0 defs of
+        DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
+          relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
+          let env = ResolveEnv defMap relocIds
+          r1 <- resolveAArch64ElfRelocs env 0 initState branches
+          case r1 of
             Left err -> ioReturn (Left err)
-            Right st2 -> do
-              r3 <- resolveDataRelocs env (textNodes + roCount) st2 fieldsRW
-              case r3 of
+            Right st1 -> do
+              r2 <- resolveDataRelocs env textNodes st1 fieldsRO
+              case r2 of
                 Left err -> ioReturn (Left err)
-                Right (ResolveState undefMap uCount _ _) -> do
-                  let undefOrder = M.toAscList undefMap
-                      count = nlocals + npublic + uCount
-                      strSize = 1 + mappingStrBytes + defStrBytes + undefStringBytes 0 undefOrder
-                  if count + mappingCount > 16777215 || strSize > maxOffset
-                    then ioReturn (Left "ELF64 symbol table too large")
-                    else do
-                      undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
-                      fillUndefTable undefFinal (1 + mappingCount + nlocals + npublic) undefOrder
-                      let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
-                          meta = ElfLayoutMeta emAArch64 emitArm64Mapping 4 rAArch64Abs64 codeSize textCount textNodes mappingCount nlocals npublic count strSize
-                      emitElf64Fast meta entries relocIds undefFinal (ElfArm64 words branches) ro rw
+                Right st2 -> do
+                  r3 <- resolveDataRelocs env (textNodes + roCount) st2 fieldsRW
+                  case r3 of
+                    Left err -> ioReturn (Left err)
+                    Right st3 -> do
+                      r4 <- resolveDataRelocs env (textNodes + roCount + rwCount) st3 smRelocs
+                      case r4 of
+                        Left err -> ioReturn (Left err)
+                        Right (ResolveState undefMap uCount _ _) -> do
+                          let undefOrder = M.toAscList undefMap
+                              count = nlocals + npublic + uCount
+                              strSize = 1 + mappingStrBytes + defStrBytes + undefStringBytes 0 undefOrder
+                          if count + mappingCount > 16777215 || strSize > maxOffset
+                            then ioReturn (Left "ELF64 symbol table too large")
+                            else do
+                              undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
+                              fillUndefTable undefFinal (1 + mappingCount + nlocals + npublic) undefOrder
+                              let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
+                                  meta = ElfLayoutMeta emAArch64 emitArm64Mapping 4 rAArch64Abs64 codeSize textCount textNodes mappingCount nlocals npublic count strSize
+                              emitElf64Fast meta entries relocIds undefFinal (ElfArm64 words branches) ro rw encSm
 
 x86_64ObjectBytes :: X86_64Object -> IO (Either String ByteArray)
-x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) = do
-  let textCount = x86_64RelocationCount 0 branches
-      roCount = dataRelocationCount 0 fieldsRO
-      rwCount = dataRelocationCount 0 fieldsRW
-      totalSlots = textCount + roCount + rwCount
-  case partitionDefined 1 0 defs of
-    DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
-      relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
-      let env = ResolveEnv defMap relocIds
-      r1 <- resolveX86ElfRelocs env 0 initState branches
-      case r1 of
-        Left err -> ioReturn (Left err)
-        Right st1 -> do
-          r2 <- resolveDataRelocs env textCount st1 fieldsRO
-          case r2 of
+x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW) stackMaps) = do
+  encSmRes <- SM.encodeStackMapSection SM.smAbiSysV64 stackMaps
+  case encSmRes of
+    Left err -> ioReturn (Left err)
+    Right encSm@(SM.EncodedStackMap _ _ smRelocs smCount) -> do
+      let textCount = x86_64RelocationCount 0 branches
+          roCount = dataRelocationCount 0 fieldsRO
+          rwCount = dataRelocationCount 0 fieldsRW
+          totalSlots = textCount + roCount + rwCount + smCount
+      case partitionDefined 1 0 defs of
+        DefinedLayout nlocals npublic defStrBytes revLoc revPub defMap initState -> do
+          relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
+          let env = ResolveEnv defMap relocIds
+          r1 <- resolveX86ElfRelocs env 0 initState branches
+          case r1 of
             Left err -> ioReturn (Left err)
-            Right st2 -> do
-              r3 <- resolveDataRelocs env (textCount + roCount) st2 fieldsRW
-              case r3 of
+            Right st1 -> do
+              r2 <- resolveDataRelocs env textCount st1 fieldsRO
+              case r2 of
                 Left err -> ioReturn (Left err)
-                Right (ResolveState undefMap uCount _ _) -> do
-                  let undefOrder = M.toAscList undefMap
-                      count = nlocals + npublic + uCount
-                      strSize = 1 + defStrBytes + undefStringBytes 0 undefOrder
-                  if count > 16777215 || strSize > maxOffset
-                    then ioReturn (Left "ELF64 symbol table too large")
-                    else do
-                      undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
-                      fillUndefTable undefFinal (1 + nlocals + npublic) undefOrder
-                      let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
-                          meta = ElfLayoutMeta emX86_64 False 16 rX86_64_64 codeSize textCount textCount 0 nlocals npublic count strSize
-                      emitElf64Fast meta entries relocIds undefFinal (ElfX86_64 code) ro rw
+                Right st2 -> do
+                  r3 <- resolveDataRelocs env (textCount + roCount) st2 fieldsRW
+                  case r3 of
+                    Left err -> ioReturn (Left err)
+                    Right st3 -> do
+                      r4 <- resolveDataRelocs env (textCount + roCount + rwCount) st3 smRelocs
+                      case r4 of
+                        Left err -> ioReturn (Left err)
+                        Right (ResolveState undefMap uCount _ _) -> do
+                          let undefOrder = M.toAscList undefMap
+                              count = nlocals + npublic + uCount
+                              strSize = 1 + defStrBytes + undefStringBytes 0 undefOrder
+                          if count > 16777215 || strSize > maxOffset
+                            then ioReturn (Left "ELF64 symbol table too large")
+                            else do
+                              undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
+                              fillUndefTable undefFinal (1 + nlocals + npublic) undefOrder
+                              let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
+                                  meta = ElfLayoutMeta emX86_64 False 16 rX86_64_64 codeSize textCount textCount 0 nlocals npublic count strSize
+                              emitElf64Fast meta entries relocIds undefFinal (ElfX86_64 code) ro rw encSm
 
 writeBytes :: String -> IO (Either String ByteArray) -> IO (Either String ())
 writeBytes path producer = do

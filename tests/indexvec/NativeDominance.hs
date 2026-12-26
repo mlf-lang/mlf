@@ -14,13 +14,16 @@ import qualified Bootstrap.Map as BM
 import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Alloc as AAlloc
 import qualified Bootstrap.NCG.Arm64.Encode as AEncode
+import qualified Bootstrap.NCG.Arm64.Fixup as AFixup
 import qualified Bootstrap.NCG.Arm64.Frame as AFrame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.Arm64.Physical as A64
 import qualified Bootstrap.NCG.Arm64.Select as ASelect
 import qualified Bootstrap.NCG.MachineVerify as AVerify
 import qualified Bootstrap.NCG.Object as Obj
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Alloc as XAlloc
+import qualified Bootstrap.NCG.X86_64.Fixup as XFixup
 import qualified Bootstrap.NCG.X86_64.Frame as XFrame
 import qualified Bootstrap.NCG.X86_64.Lower as X86
 import qualified Bootstrap.NCG.X86_64.MachineVerify as XVerify
@@ -142,6 +145,19 @@ run = do
   prB3c1FastPathChecks
   prB3c2StructuralChecks
 
+checkInput4 :: (HBase.String -> T.Maybe R.Signature) -> String -> SM.Input -> IO ()
+checkInput4 sig label input = do
+  let expect stage res = case res of
+        T.Right _ -> pure ()
+        T.Left err -> fail (label ++ " " ++ stage ++ ": " ++ HBase.unpack err)
+      arm abi = Arm64.lowerInput abi AVerify.OptInPublicPair input
+      x86 cc = X86.lowerInput cc (XVerify.StrictReturns (const T.Nothing)) input
+  expect "verifyLow" (V.verifyLow sig (SM.inputFunction input))
+  expect "DarwinArm64" (arm AFrame.DarwinArm64ABI)
+  expect "LinuxAAPCS64" (arm AFrame.LinuxAAPCS64)
+  expect "SysV64" (x86 X64.ABISysV64)
+  expect "Win64" (x86 X64.ABIWin64)
+
 -- PR-B3c-1 (Wave B): verify unary bit-count/Char helpers, 9-op boxed-INTEGER
 -- slow paths, comparisonBranch/integerCall SSA boundaries, ASCII stringCodeAt
 -- inlining, and 4-ABI lowering (MachO Arm64, ELF Arm64, SysV64, Win64).
@@ -150,16 +166,8 @@ prB3c1FastPathChecks = do
   let sig name = case R.runtimeSignature name of
         T.Nothing -> H.helperSignature name
         known -> known
-      expectRight label res = case res of
-        T.Right _ -> pure ()
-        T.Left err -> fail (label ++ ": " ++ HBase.unpack err)
       checkCond label ok = unless ok (fail ("PR-B3c-1 check failed: " ++ label))
-      checkAll4ABIs label fn = do
-        expectRight (label ++ " verifyLow") (V.verifyLow sig fn)
-        expectRight (label ++ " DarwinArm64") (Arm64.lowerFunction fn)
-        expectRight (label ++ " LinuxAAPCS64") (Arm64.lowerFunctionFor AFrame.LinuxAAPCS64 fn)
-        expectRight (label ++ " SysV64") (X86.lowerPositioned X64.ABISysV64 (const T.Nothing) fn)
-        expectRight (label ++ " Win64") (X86.lowerPositioned X64.ABIWin64 (const T.Nothing) fn)
+      checkAll4ABIs label fn = checkInput4 sig label (NCG.specializedInput fn)
       hasCopy val (LowFunction _ _ _ _ blks) =
         any (\(LowBlock _ _ ops _) -> any (\op -> case op of LCopy _ LGc (LImm v) -> v == val; _ -> False) ops) blks
       hasCallSym sym (LowFunction _ _ _ _ blks) =
@@ -195,7 +203,7 @@ prB3c1FastPathChecks = do
 
   -- 1. Every registered helper (including new mlf.unary.* and 9 boxed mlf.integer.*) verifies & lowers across all 4 ABIs.
   forM_ H.helperDefinitions $ \fn ->
-    checkAll4ABIs ("helper " ++ HBase.unpack (H.helperName fn)) fn
+    checkInput4 sig ("helper " ++ HBase.unpack (H.helperName fn)) (NCG.helperInput fn)
   -- Verify independent [LGc] -> [LGc] unary helper signatures.
   forM_ ["mlf.unary.97", "mlf.unary.98", "mlf.unary.113", "mlf.unary.114", "mlf.unary.115"] $ \nm ->
     case H.helperSignature (HBase.literal nm) of
@@ -398,8 +406,13 @@ prB3c1FastPathChecks = do
 
 byteSwapChecks :: IO ()
 byteSwapChecks = do
-  let swap ty = LowFunction "swap" False [(0, ty)] [ty]
-        [LowBlock 0 [] [LUnary 1 ty LByteSwap (LReg 0)] (LRet [LReg 1])]
+  let swap ty =
+        LowFunction
+          "swap"
+          False
+          [(0, ty)]
+          [ty]
+          [LowBlock 0 [] [LUnary 1 ty LByteSwap (LReg 0)] (LRet [LReg 1])]
       verified = V.verifyLow (const T.Nothing) . swap
       expect result = case result of
         T.Right x -> pure x
@@ -470,12 +483,7 @@ prB3c2StructuralChecks = do
                   T.Nothing -> H.helperSignature s
                   known -> known
               fname = case fn of LowFunction n _ _ _ _ -> HBase.unpack n
-          _ <- expectRight (fname ++ " verifyLow") (V.verifyLow lookupSig fn)
-          _ <- expectRight (fname ++ " DarwinArm64") (Arm64.lowerFunction fn)
-          _ <- expectRight (fname ++ " LinuxAAPCS64") (Arm64.lowerFunctionFor AFrame.LinuxAAPCS64 fn)
-          _ <- expectRight (fname ++ " SysV64") (X86.lowerPositioned X64.ABISysV64 (const T.Nothing) fn)
-          _ <- expectRight (fname ++ " Win64") (X86.lowerPositioned X64.ABIWin64 (const T.Nothing) fn)
-          pure ()
+          checkInput4 lookupSig fname (NCG.specializedInput fn)
         pure (map snd fns)
       lowerUnit = lowerUnitWith stdFacts False
       allOps fns = [op | LowFunction _ _ _ _ blks <- fns, LowBlock _ _ ops _ <- blks, op <- ops]
@@ -790,13 +798,7 @@ prB3e1Checks = do
       hasOverflow fn =
         any (\op -> case op of LOverflow {} -> True; _ -> False) (allInsts fn)
       blockCount (LowFunction _ _ _ _ blks) = length blks
-      verifyAndLowerAll4 label fn = do
-        _ <- expectRight (label ++ " verifyLow") (V.verifyLow lookupSig fn)
-        _ <- expectRight (label ++ " DarwinArm64") (Arm64.lowerFunction fn)
-        _ <- expectRight (label ++ " LinuxAAPCS64") (Arm64.lowerFunctionFor AFrame.LinuxAAPCS64 fn)
-        _ <- expectRight (label ++ " SysV64") (X86.lowerPositioned X64.ABISysV64 (const T.Nothing) fn)
-        _ <- expectRight (label ++ " Win64") (X86.lowerPositioned X64.ABIWin64 (const T.Nothing) fn)
-        pure ()
+      verifyAndLowerAll4 label fn = checkInput4 lookupSig label (NCG.specializedInput fn)
 
   -- 1. Production helpers & specialized helpers: Arm64 + Linux SysV64 frameless/zero-spill proof
   --    for mlf.compare.string, mlf.eq.string, and mlf.apply.2 (plus Win64 mlf.apply.2 zero-frame
@@ -804,8 +806,9 @@ prB3e1Checks = do
   let findHelper name = case [fn | fn@(LowFunction n _ _ _ _) <- H.helperDefinitions, HBase.unpack n == name] of
         fn : _ -> fn
         [] -> error ("missing helper " ++ name)
-      checkFramelessBothPaths name = forM_ [("raw", findHelper name), ("spec", Spec.specialize (findHelper name))] $ \(tag, fn) -> do
+      checkFramelessBothPaths name = forM_ [("raw", NCG.helperInput (findHelper name)), ("spec", NCG.specializedInput (Spec.specialize (findHelper name)))] $ \(tag, input) -> do
         let lbl = name ++ "[" ++ tag ++ "]"
+            fn = SM.inputFunction input
         _ <- expectRight (lbl ++ " verifyLow") (V.verifyLow lookupSig fn)
         checkCond (lbl ++ " is leaf (0 LCall)") (not (any (\op -> case op of LCall {} -> True; _ -> False) (allInsts fn)))
         -- Arm64 Darwin & Linux AAPCS64
@@ -825,7 +828,7 @@ prB3e1Checks = do
         checkCond (lbl ++ " SysV64 saved==0") (xSaved == 0)
         checkCond (lbl ++ " SysV64 frameSize==0") (XFrame.frameSize xFrame == 0)
         checkCond (lbl ++ " SysV64 no deferred frames") (M.null xTrans)
-        xCode <- expectRight (lbl ++ " SysV64 lower") (X86.lowerFunction X64.ABISysV64 (const T.Nothing) fn)
+        xCode <- XFixup.stream <$> expectRight (lbl ++ " SysV64 lower") (X86.lowerInput X64.ABISysV64 (XVerify.StrictReturns (const T.Nothing)) input)
         checkCond (lbl ++ " SysV64 0 XPush") (not (any (\i -> case i of X64.XPush _ -> True; _ -> False) xCode))
         checkCond (lbl ++ " SysV64 0 XPop") (not (any (\i -> case i of X64.XPop _ -> True; _ -> False) xCode))
         -- Win64 honest check: mlf.apply.2 is 0-frame/0-saved; string helpers have 0 stack spill slots
@@ -858,8 +861,8 @@ prB3e1Checks = do
     checkCond "mlf.apply.2.multi not Small" (not (Spec.smallReturningName "mlf.apply.2.multi"))
     checkCond "mlf.apply.2.closure not Small" (not (Spec.smallReturningName "mlf.apply.2.closure"))
     -- Machine-code dispatch check on SysV64 and Arm64
-    xApply2 <- expectRight "mlf.apply.2 SysV64 code" (X86.lowerFunction X64.ABISysV64 (const T.Nothing) apply2Fn)
-    aApply2 <- expectRight "mlf.apply.2 Arm64 code" (Arm64.lowerFunction apply2Fn)
+    xApply2 <- XFixup.stream <$> expectRight "mlf.apply.2 SysV64 code" (X86.lowerInput X64.ABISysV64 (XVerify.StrictReturns (const T.Nothing)) (NCG.helperInput apply2Fn))
+    aApply2 <- AFixup.stream <$> expectRight "mlf.apply.2 Arm64 code" (Arm64.lowerInput AFrame.DarwinArm64ABI AVerify.OptInPublicPair (NCG.helperInput apply2Fn))
     let xTailSyms = [HBase.unpack s | X64.XJmpSym s <- xApply2]
         aTailSyms = [HBase.unpack s | A64.ABTail s <- aApply2]
         hasExactMagic = any (\i -> case i of X64.XMovAbs _ imm -> imm == (-4229348437759361024); _ -> False) xApply2
@@ -1165,7 +1168,7 @@ prB3e1Checks = do
 
     -- 3h2. NC-4 (#106 scalar unboxing): mlf.unbox.int64 & mlf.box.int64 4-ABI verify + SmallInt fast-path + INT64_MIN no-fold
     forM_ ["mlf.unbox.int64", "mlf.box.int64"] $ \hname -> do
-      verifyAndLowerAll4 (hname ++ "[raw]") (findHelper hname)
+      checkInput4 lookupSig (hname ++ "[raw]") (NCG.helperInput (findHelper hname))
       verifyAndLowerAll4 (hname ++ "[spec]") (Spec.specialize (findHelper hname))
     let smallRoundTripFn =
           Spec.specialize

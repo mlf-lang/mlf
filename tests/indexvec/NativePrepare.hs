@@ -17,6 +17,7 @@ import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Alloc as Arm64Alloc
+import qualified Bootstrap.NCG.Arm64.Fixup as Arm64Fixup
 import qualified Bootstrap.NCG.Arm64.Frame as Arm64Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64Lower
 import qualified Bootstrap.NCG.Arm64.Physical as Arm64Phys
@@ -24,7 +25,9 @@ import qualified Bootstrap.NCG.Arm64.Profile as Arm64Profile
 import qualified Bootstrap.NCG.Arm64.Select as Arm64Select
 import qualified Bootstrap.NCG.Machine as Arm64Machine
 import qualified Bootstrap.NCG.MachineVerify as ArmVerify
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Alloc as X64Alloc
+import qualified Bootstrap.NCG.X86_64.Fixup as X64Fixup
 import qualified Bootstrap.NCG.X86_64.Frame as X64Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X64Lower
 import qualified Bootstrap.NCG.X86_64.Machine as X64Machine
@@ -69,6 +72,16 @@ contract (chunks, workers, uses) =
     [(C.directExportSlot w, C.directExportArity w, C.directExportStrictOrder w) | w <- workers],
     map H.unpack (S.toList uses)
   )
+
+checkHelperPaths :: (LowFunction -> IO ()) -> LowFunction -> IO ()
+checkHelperPaths verify rawFn =
+  forM_ [NCG.helperInput rawFn, NCG.specializedInput (Specialize.specialize rawFn)] $ \input -> do
+    verify (SM.inputFunction input)
+    _ <- checked (Arm64Lower.lowerInput Arm64Frame.DarwinArm64ABI ArmVerify.OptInPublicPair input)
+    _ <- checked (Arm64Lower.lowerInput Arm64Frame.LinuxAAPCS64 ArmVerify.OptInPublicPair input)
+    _ <- checked (X64Lower.lowerInput X64Phys.ABISysV64 (X64Verify.StrictReturns (const T.Nothing)) input)
+    _ <- checked (X64Lower.lowerInput X64Phys.ABIWin64 (X64Verify.StrictReturns (const T.Nothing)) input)
+    pure ()
 
 assert :: String -> Bool -> IO ()
 assert label value = unless value (fail label)
@@ -190,7 +203,7 @@ run = do
       entry (N.PreparedNativeUnit _ plan) = plan
       directRows m =
         [ (H.unpack (B.directWorkerSymbol dw), B.directWorkerArity dw, B.directWorkerStrictOrder dw)
-          | (_, dw) <- IM.toList m
+        | (_, dw) <- IM.toList m
         ]
       expectedCall = [(H.unpack symbol, 1, [0])]
   assert
@@ -378,7 +391,7 @@ checkStrictConstructors = do
         Lower.Lowered fs _ _ _ <- checked (Lower.foldNative collect [] (N.PreparedNativeUnit body entry))
         pure
           [ (H.unpack name, concat [insts | LowBlock _ _ insts _ <- blocks])
-            | LowFunction name False _ _ blocks <- fs
+          | LowFunction name False _ _ blocks <- fs
           ]
       bodyCode fs = concat [insts | ("mlf.unit.body", insts) <- fs]
       calls code = [H.unpack target | LCall _ (LSymbol target) _ <- code]
@@ -389,8 +402,8 @@ checkStrictConstructors = do
               ]
             constructed =
               [ [r0, r1, r2]
-                | LCall _ (LSymbol target) [(LI64, LImm 17), (LGc, LReg r0), (LGc, LReg r1), (LGc, LReg r2)] <- code,
-                  H.unpack target == "mlf.construct.3"
+              | LCall _ (LSymbol target) [(LI64, LImm 17), (LGc, LReg r0), (LGc, LReg r1), (LGc, LReg r2)] <- code,
+                H.unpack target == "mlf.construct.3"
               ]
         case (lookup 8 imported, lookup 16 imported, lookup 24 imported, forced) of
           (Just a, Just b, Just c, [(a', left), (c', right)]) ->
@@ -771,14 +784,14 @@ checkTailPadding = do
       hasLowTail targetSym (LowFunction _ _ _ _ blocks) =
         any (\blk -> case blk of LowBlock _ _ _ (LTail (LSymbol s) _) -> H.unpack s == targetSym; _ -> False) blocks
       hasArm64Tail abi targetSym fn = do
-        insts <- checked (Arm64Lower.lowerFunctionFor abi (Specialize.specialize fn))
+        insts <- Arm64Fixup.stream <$> checked (Arm64Lower.lowerInput abi ArmVerify.OptInPublicPair (NCG.specializedInput (Specialize.specialize fn)))
         pure
           ( any (\i -> case i of Arm64Phys.ABTail s -> H.unpack s == targetSym; _ -> False) insts,
             any (\i -> case i of Arm64Phys.ABL s -> H.unpack s == targetSym; _ -> False) insts,
             insts
           )
       hasX64Tail cc targetSym fn = do
-        insts <- checked (X64Lower.lowerFunction cc (\_ -> T.Nothing) (Specialize.specialize fn))
+        insts <- X64Fixup.stream <$> checked (X64Lower.lowerInput cc (X64Verify.StrictReturns (const T.Nothing)) (NCG.specializedInput (Specialize.specialize fn)))
         pure
           ( any (\i -> case i of X64Phys.XJmpSym s -> H.unpack s == targetSym; _ -> False) insts,
             any (\i -> case i of X64Phys.XCallSym s -> H.unpack s == targetSym; _ -> False) insts,
@@ -1925,16 +1938,16 @@ checkWaveB1Invariants = do
               stepRegs regs =
                 let fromForce =
                       [ dst
-                        | LowBlock _ _ ops _ <- blocks,
-                          LCall [(dst, LGc)] (LSymbol s) [(_, LReg arg)] <- ops,
-                          H.unpack s == "mlf.force",
-                          IS.member arg regs
+                      | LowBlock _ _ ops _ <- blocks,
+                        LCall [(dst, LGc)] (LSymbol s) [(_, LReg arg)] <- ops,
+                        H.unpack s == "mlf.force",
+                        IS.member arg regs
                       ]
                     fromCopy =
                       [ dst
-                        | LowBlock _ _ ops _ <- blocks,
-                          LCopy dst _ (LReg arg) <- ops,
-                          IS.member arg regs
+                      | LowBlock _ _ ops _ <- blocks,
+                        LCopy dst _ (LReg arg) <- ops,
+                        IS.member arg regs
                       ]
                     edgesOf term = case term of
                       LJump e -> [e]
@@ -1943,11 +1956,11 @@ checkWaveB1Invariants = do
                       _ -> []
                     fromEdges =
                       [ pReg
-                        | LowBlock _ _ _ term <- blocks,
-                          LowEdge target args <- edgesOf term,
-                          T.Just pList <- [IM.lookup target blockParams],
-                          (pReg, LReg arg) <- zip pList args,
-                          IS.member arg regs
+                      | LowBlock _ _ _ term <- blocks,
+                        LowEdge target args <- edgesOf term,
+                        T.Just pList <- [IM.lookup target blockParams],
+                        (pReg, LReg arg) <- zip pList args,
+                        IS.member arg regs
                       ]
                  in foldr IS.insert regs (fromForce ++ fromCopy ++ fromEdges)
               fixpoint s =
@@ -1956,16 +1969,16 @@ checkWaveB1Invariants = do
               outer2Bases = fixpoint thunkRegs
               slot0Loads =
                 [ dst
-                  | LowBlock _ _ ops _ <- blocks,
-                    LLoad dst LGc (LReg base) 0 <- ops,
-                    IS.member base outer2Bases
+                | LowBlock _ _ ops _ <- blocks,
+                  LLoad dst LGc (LReg base) 0 <- ops,
+                  IS.member base outer2Bases
                 ]
               forcedRegs =
                 IS.fromList
                   [ r
-                    | LowBlock _ _ ops _ <- blocks,
-                      LCall _ (LSymbol s) [(_, LReg r)] <- ops,
-                      H.unpack s == "mlf.force"
+                  | LowBlock _ _ ops _ <- blocks,
+                    LCall _ (LSymbol s) [(_, LReg r)] <- ops,
+                    H.unpack s == "mlf.force"
                   ]
            in any (`IS.member` forcedRegs) slot0Loads
     assert "R3 P1-1 / R4 P2-1 lowered cyclic Outer2 reader emits mlf.force on Outer2 slot-0 projected field k" $
@@ -2057,13 +2070,13 @@ checkWaveB1Invariants = do
   --    ZERO non-tail call), PLUS unknown `other` preserving post-call `mlf.force` order without `mlf_double`.
   do
     let hasArm64CallTo abi sym fn = do
-          insts <- checked (Arm64Lower.lowerFunctionFor abi (Specialize.specialize fn))
+          insts <- Arm64Fixup.stream <$> checked (Arm64Lower.lowerInput abi ArmVerify.OptInPublicPair (NCG.specializedInput (Specialize.specialize fn)))
           pure
             ( any (\i -> case i of Arm64Phys.ABTail s -> H.unpack s == sym; _ -> False) insts,
               any (\i -> case i of Arm64Phys.ABL s -> H.unpack s == sym; _ -> False) insts
             )
         hasX64CallTo cc sym fn = do
-          insts <- checked (X64Lower.lowerFunction cc (\_ -> T.Nothing) (Specialize.specialize fn))
+          insts <- X64Fixup.stream <$> checked (X64Lower.lowerInput cc (X64Verify.StrictReturns (const T.Nothing)) (NCG.specializedInput (Specialize.specialize fn)))
           pure
             ( any (\i -> case i of X64Phys.XJmpSym s -> H.unpack s == sym; _ -> False) insts,
               any (\i -> case i of X64Phys.XCallSym s -> H.unpack s == sym; _ -> False) insts
@@ -2274,7 +2287,7 @@ checkWaveB1Invariants = do
                           else [IR.CVar (sccP i)]
                    in A.WorkerFunction [sccP i] (IR.mkApp (IR.CVar nextTarget) callArgs) [] S.empty (A.EntryDemand [] True)
                 )
-                | i <- [1 .. sccCount - 1]
+              | i <- [1 .. sccCount - 1]
               ]
         sccFs = M.fromList IR.compareXName sccEntriesList
         sccPlan = W.finalizePrivateEntries M.empty IS.empty IS.empty sccFs (IR.CInt 0) WW.emptyPlan
@@ -2295,7 +2308,7 @@ checkWaveB1Invariants = do
         pp i = mkName (fromIntegral (885000 + i)) "pp"
         plainDefs =
           [ (pw i, IR.RepPtr, IR.CLam (pp i) IR.RepPtr (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar (pp i), IR.CInt (fromIntegral i)]))
-            | i <- [1 .. plainCount]
+          | i <- [1 .. plainCount]
           ]
         plainRoot = IR.CLetRec plainDefs (IR.CApp (IR.CVar (pw 1)) (IR.CInt 0))
         plainUnit = N.PreparedNativeUnit (N.prepareBody plainRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
@@ -2536,8 +2549,8 @@ checkWaveB1Invariants = do
     (formAInsts, formAOps) <- extractTail formAFn
     let forcedRegs =
           [ (argVal, dstReg)
-            | LCall [(dstReg, LGc)] (LSymbol s) [(LGc, argVal)] <- formAInsts,
-              H.unpack s == "mlf.force"
+          | LCall [(dstReg, LGc)] (LSymbol s) [(LGc, argVal)] <- formAInsts,
+            H.unpack s == "mlf.force"
           ]
         lastOpOf xs = case xs of
           [] -> error "empty ops"
@@ -2934,7 +2947,7 @@ checkWaveB2aInvariants = do
   do
     let blockShape (LowFunction _ _ _ _ blks) =
           [ (lbl, length ops, case t of LJump (LowEdge dst _) -> Just dst; _ -> Nothing)
-            | LowBlock lbl _ ops t <- blks
+          | LowBlock lbl _ ops t <- blks
           ]
         missingSingle =
           LowFunction
@@ -3054,7 +3067,7 @@ checkWaveB2aInvariants = do
                     [ [ NativeHelpers.helperCall (10 + i) "mlf.construct.1" [LImm 7, LReg (if i == 0 then 0 else 10 + i - 1)],
                         LStore LGc (LReg (10 + i)) (LReg 1) 0
                       ]
-                      | i <- [0 .. k - 1]
+                    | i <- [0 .. k - 1]
                     ]
                 )
                 (LRet [LReg (10 + k - 1)])
@@ -3134,13 +3147,7 @@ checkWaveB2aInvariants = do
     forM_ [fn | fn <- helpers, H.unpack (NativeHelpers.helperName fn) `elem` ["mlf.construct.1", "mlf.construct.2"]] $ \cfn ->
       assert "B2a mlf.construct.{1,2} includes unsigned cursor <= limit guard" (hasCursorLeLimit cfn)
     forM_ helpers $ \rawFn ->
-      forM_ [rawFn, Specialize.specialize rawFn] $ \fn -> do
-        verifyFn fn
-        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.DarwinArm64ABI fn)
-        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.LinuxAAPCS64 fn)
-        _ <- checked (X64Lower.lowerPositioned X64Phys.ABISysV64 (\_ -> T.Nothing) fn)
-        _ <- checked (X64Lower.lowerPositioned X64Phys.ABIWin64 (\_ -> T.Nothing) fn)
-        pure ()
+      checkHelperPaths verifyFn rawFn
 
   -- 9. P1-5: Narrow bitwise/LLShr mask elimination on Arm64 & X86_64 while preserving
   --    masks on arithmetic/left-shift/AShr and ABI entry/return/load/trunc across all 4 ABIs.
@@ -4030,11 +4037,11 @@ checkWaveB2bShrinkWrap = do
         countSymIn sym (LowFunction _ _ _ _ blks) =
           length
             [ ()
-              | LowBlock _ _ ops term <- blks,
-                s <-
-                  [n | LCall _ (LSymbol n) _ <- ops]
-                    ++ [n | LTail (LSymbol n) _ <- [term]],
-                H.unpack s == sym
+            | LowBlock _ _ ops term <- blks,
+              s <-
+                [n | LCall _ (LSymbol n) _ <- ops]
+                  ++ [n | LTail (LSymbol n) _ <- [term]],
+              H.unpack s == sym
             ]
         countBumps (LowFunction _ _ _ _ blks) =
           length [() | LowBlock _ _ _ (LTryBump {}) <- blks]
@@ -4231,23 +4238,17 @@ checkWaveB2bShrinkWrap = do
     assert "PR-B3a found all 25 hardened bump helpers" (length bumpHelpers == 25)
     forM_ bumpHelpers $ \rawFn -> do
       assert ("PR-B3a hardened cursor<=limit guard bound to publish edge on " ++ H.unpack (NativeHelpers.helperName rawFn)) (hasGuardedCursorLeLimit rawFn)
-      forM_ [rawFn, Specialize.specialize rawFn] $ \fn -> do
-        verifyB3a fn
-        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.DarwinArm64ABI fn)
-        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.LinuxAAPCS64 fn)
-        _ <- checked (X64Lower.lowerPositioned X64Phys.ABISysV64 (\_ -> T.Nothing) fn)
-        _ <- checked (X64Lower.lowerPositioned X64Phys.ABIWin64 (\_ -> T.Nothing) fn)
-        pure ()
+      checkHelperPaths verifyB3a rawFn
     -- P2-1: mlf.closure.multi.inline must gate desc+8 (enter) load strictly behind valid arity branch.
     case [fn | fn <- bumpHelpers, H.unpack (NativeHelpers.helperName fn) == "mlf.closure.multi.inline"] of
       [LowFunction _ _ _ _ mBlks] -> do
         let enterLoadBlocks = [bid | LowBlock bid _ ops _ <- mBlks, LLoad _ LPtr (LReg 2) 8 <- ops]
             arityBranchTargets =
               [ tBid
-                | LowBlock _ _ ops (LBranch (LReg c) (LowEdge tBid _) _) <- mBlks,
-                  LLoad _ LI64 (LReg 2) 0 <- ops,
-                  LCmp r LI64 LULe _ (LImm 2) <- ops,
-                  r == c
+              | LowBlock _ _ ops (LBranch (LReg c) (LowEdge tBid _) _) <- mBlks,
+                LLoad _ LI64 (LReg 2) 0 <- ops,
+                LCmp r LI64 LULe _ (LImm 2) <- ops,
+                r == c
               ]
         assert "PR-B3a P2-1 closure.multi.inline loads desc+8 only in block dominated by valid arity branch" $
           length enterLoadBlocks == 1 && enterLoadBlocks == arityBranchTargets
@@ -4634,9 +4635,9 @@ checkWaveB2bShrinkWrap = do
     let indBodyOps =
           concat
             [ ops
-              | LowFunction n _ _ _ blocks <- indFns12,
-                H.unpack n == "mlf.unit.body",
-                LowBlock _ _ ops _ <- blocks
+            | LowFunction n _ _ _ blocks <- indFns12,
+              H.unpack n == "mlf.unit.body",
+              LowBlock _ _ ops _ <- blocks
             ]
         indexedIndOps = zip [0 :: Int ..] indBodyOps
         -- Strict instruction-order proof:
@@ -4646,20 +4647,20 @@ checkWaveB2bShrinkWrap = do
         --   and `iv` is NEVER passed to `mlf.force` (declaredStrictBits[0] == True).
         orderedIndChain =
           [ (oxReg, oxForced, ivReg)
-            | (i, LLoad oxReg LGc (LReg _) 0) <- indexedIndOps,
-              (j, LCall [(oxForced, LGc)] (LSymbol s) [(LGc, LReg r)]) <- indexedIndOps,
-              j > i,
-              H.unpack s == "mlf.force",
-              r == oxReg,
-              (k, LLoad ivReg LGc (LReg baseReg) 0) <- indexedIndOps,
-              k > j,
-              baseReg == oxForced
+          | (i, LLoad oxReg LGc (LReg _) 0) <- indexedIndOps,
+            (j, LCall [(oxForced, LGc)] (LSymbol s) [(LGc, LReg r)]) <- indexedIndOps,
+            j > i,
+            H.unpack s == "mlf.force",
+            r == oxReg,
+            (k, LLoad ivReg LGc (LReg baseReg) 0) <- indexedIndOps,
+            k > j,
+            baseReg == oxForced
           ]
         forcedRegs =
           IS.fromList
             [ r
-              | LCall _ (LSymbol s) [(LGc, LReg r)] <- indBodyOps,
-                H.unpack s == "mlf.force"
+            | LCall _ (LSymbol s) [(LGc, LReg r)] <- indBodyOps,
+              H.unpack s == "mlf.force"
             ]
     assert
       "PR-B3b-1 R2 P2-2: Outer12[0] projection strictly orders LLoad(ox) -> mlf.force(ox) -> LLoad(Inner12[0]) without forcing declared-! iv"

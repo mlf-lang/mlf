@@ -27,41 +27,46 @@ import Bootstrap.NCG.Arm64.Fixup
 import Bootstrap.NCG.Arm64.Physical
 import Bootstrap.NCG.Binary
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
--- One object holds three sections: __TEXT,__text, __DATA,__const and
--- __DATA,__data. Offsets within each section are independent of the
--- order in which callers add functions and static data to the unit.
-data Object = Object !(Map String Symbol) !Code !Blob !Blob
+-- One object holds three sections (__TEXT,__text, __DATA,__const,
+-- __DATA,__data) plus an optional fourth section __DATA,__mlf_stackmap
+-- when precise GC stack maps are present.
+data Object = Object !(Map String Symbol) !Code !Blob !Blob !SM.StackMapSection
 
 emptyObject :: Object
-emptyObject = Object M.empty emptyCode emptyBlob emptyBlob
+emptyObject = Object M.empty emptyCode emptyBlob emptyBlob SM.emptyStackMapSection
 
 addFunction :: String -> Visibility -> [A64Inst] -> Object -> Either String Object
 addFunction name visibility instructions =
-  addEncoded name visibility (\code -> encodeFunction code instructions)
+  addEncoded name visibility (\code -> L.mapEither (\c -> (c, Nothing)) (encodeFunction code instructions))
 
 addPositioned :: String -> Visibility -> Positioned -> Object -> Either String Object
 addPositioned name visibility ready =
-  addEncoded name visibility (\code -> encodePositioned code ready)
+  addEncoded name visibility (\code -> encodePositionedWithStackMap name code ready)
 
-addEncoded :: String -> Visibility -> (Code -> Either String Code) -> Object -> Either String Object
-addEncoded name visibility encode (Object table code constants globals) =
+addEncoded :: String -> Visibility -> (Code -> Either String (Code, Maybe SM.FunctionStackMap)) -> Object -> Either String Object
+addEncoded name visibility encode (Object table code constants globals stackMaps) =
   case code of
     Code start _ _ -> case define name (Defined visibility 1 start) table of
       Left err -> Left err
       Right next ->
         case encode code of
           Left err -> Left ("AArch64 function " ++ name ++ " " ++ err)
-          Right encoded -> Right (Object next encoded constants globals)
+          Right (encoded, maybeSm) ->
+            let nextSm = case maybeSm of
+                  Nothing -> stackMaps
+                  Just fnMap -> SM.addFunctionStackMap fnMap stackMaps
+             in seq nextSm (Right (Object next encoded constants globals nextSm))
 
 addStatic :: Static -> Object -> Either String Object
-addStatic item (Object table code constants globals) =
+addStatic item (Object table code constants globals stackMaps) =
   case placeStatic Nothing item table constants globals of
     Left err -> Left err
-    Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
+    Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW stackMaps)
 
 -- Resolve references after the last definition. This includes forward
 -- references from text to data, mutually recursive functions and imported
@@ -122,8 +127,8 @@ putCode out end words = case words of
     writeByteArray out (end - 5) (andInt (unsignedShiftRInt lo 24) 255)
     putCode out (end - 8) rest
 
-putSection :: ByteArray -> Int -> String -> String -> Int -> Int -> Int -> Int -> Int -> Int -> IO ()
-putSection out p segment name address size alignment reloc count flags = do
+putSectionAt :: ByteArray -> Int -> Int -> String -> String -> Int -> Int -> Int -> Int -> Int -> Int -> IO ()
+putSectionAt out baseFileOff p segment name address size alignment reloc count flags = do
   putText out p name
   putText out (p + 16) segment
   putWords
@@ -133,7 +138,7 @@ putSection out p segment name address size alignment reloc count flags = do
       0,
       size,
       0,
-      fileOffset + address,
+      baseFileOff + address,
       countTrailingZerosInt alignment,
       if count == 0 then 0 else reloc,
       count,
@@ -143,13 +148,19 @@ putSection out p segment name address size alignment reloc count flags = do
       0
     ]
 
-putHeader :: ByteArray -> Int -> Int -> Int -> Symbols -> IO ()
-putHeader out size symoff stroff (Symbols local public total strings _ _) = do
-  putWords out 0 [0xfeedfacf, 0x0100000c, 0, 1, 4, 440, 0x2000, 0]
-  putWords out 32 [0x19, 312, 0, 0, 0, 0, 0, 0, size, 0, fileOffset, 0, size, 0, 7, 7, 3, 0]
-  putWords out 344 [0x32, 24, 1, 0x000b0000, 0, 0]
-  putWords out 368 [2, 24, symoff, total, stroff, strings]
-  putWords out 392 [11, 80, 0, local, local, public, local + public, total - local - public]
+putHeaderAt :: ByteArray -> Bool -> Int -> Int -> Int -> Symbols -> IO ()
+putHeaderAt out hasSm size symoff stroff (Symbols local public total strings _ _) =
+  let nsects = if hasSm then 4 else 3
+      segCmdSize = if hasSm then 392 else 312
+      sizeofcmds = if hasSm then 520 else 440
+      dataFileOff = if hasSm then 560 else fileOffset
+      afterSeg = 32 + segCmdSize
+   in do
+        putWords out 0 [0xfeedfacf, 0x0100000c, 0, 1, 4, sizeofcmds, 0x2000, 0]
+        putWords out 32 [0x19, segCmdSize, 0, 0, 0, 0, 0, 0, size, 0, dataFileOff, 0, size, 0, 7, 7, nsects, 0]
+        putWords out afterSeg [0x32, 24, 1, 0x000b0000, 0, 0]
+        putWords out (afterSeg + 24) [2, 24, symoff, total, stroff, strings]
+        putWords out (afterSeg + 48) [11, 80, 0, local, local, public, local + public, total - local - public]
 
 putSymbols :: ByteArray -> Int -> Int -> Int -> Int -> Int -> [(String, Symbol)] -> IO ()
 putSymbols out constants globals symoff stroff cursor entries = case entries of
@@ -186,10 +197,10 @@ relocationCount count refs =
 -- All relocations use a symbol index, including references to local
 -- definitions (both Local and Exported), so the linker can move
 -- individual atoms independently.
-data MachRelocCtx = MachRelocCtx !ByteArray !IntArray !IntArray !Int
+data MachRelocCtx = MachRelocCtx !ByteArray !IntArray !IntArray !Int !Int
 
 putRelocsFast :: MachRelocCtx -> Int -> Int -> Fixups -> IO ()
-putRelocsFast ctx@(MachRelocCtx out relocIds undefFinal defined) p idx refs = case refs of
+putRelocsFast ctx@(MachRelocCtx out relocIds undefFinal defined dataFileOff) p idx refs = case refs of
   NoFixups -> ioReturn ()
   Fixup offset _ kind rest -> do
     raw <- readIntArray relocIds idx
@@ -203,7 +214,7 @@ putRelocsFast ctx@(MachRelocCtx out relocIds undefFinal defined) p idx refs = ca
         record p (offset + 4) (if local then 0x4c000000 else 0x6c000000)
         record (p + 8) offset (if local then 0x3d000000 else 0x5d000000)
         if local
-          then putWord out (fileOffset + offset + 4) (0x91000000 + 33 * reg)
+          then putWord out (dataFileOff + offset + 4) (0x91000000 + 33 * reg)
           else ioReturn ()
         putRelocsFast ctx (p + 16) (idx + 1) rest
       Call26 -> do
@@ -217,7 +228,7 @@ putRelocsFast ctx@(MachRelocCtx out relocIds undefFinal defined) p idx refs = ca
         putRelocsFast ctx (p + 8) (idx + 1) rest
 
 putDataRelocsFast :: MachRelocCtx -> Int -> Int -> DataFixups -> IO ()
-putDataRelocsFast ctx@(MachRelocCtx out relocIds undefFinal _) p idx refs = case refs of
+putDataRelocsFast ctx@(MachRelocCtx out relocIds undefFinal _ _) p idx refs = case refs of
   NoDataFixups -> ioReturn ()
   DataFixup offset _ _ rest -> do
     raw <- readIntArray relocIds idx
@@ -278,65 +289,86 @@ fixupNodeCount count refs =
     )
 
 objectBytes :: Object -> IO (Either String ByteArray)
-objectBytes (Object defs (Code codeSize words branches) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW)) = do
-  let textNodes = fixupNodeCount 0 branches
-      textCount = relocationCount 0 branches
-      roCount = dataRelocationCount 0 fieldsRO
-      rwCount = dataRelocationCount 0 fieldsRW
-      totalSlots = textNodes + roCount + rwCount
-  case partitionDefined 0 2 defs of
-    DefinedLayout local public defStrBytes revLoc revPub defMap initState -> do
-      relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
-      let env = ResolveEnv defMap relocIds
-      r1 <- resolveMachORelocs env 0 initState branches
-      case r1 of
-        Left err -> ioReturn (Left err)
-        Right st1 -> do
-          r2 <- resolveDataRelocs env textNodes st1 fieldsRO
-          case r2 of
+objectBytes (Object defs (Code codeSize words branches) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) stackMaps) = do
+  encSmRes <- SM.encodeStackMapSection SM.smAbiDarwinArm64 stackMaps
+  case encSmRes of
+    Left err -> ioReturn (Left err)
+    Right (SM.EncodedStackMap smBytes smSize smRelocs smCount) -> do
+      let hasSm = smSize > 0
+          dataFileOff = if hasSm then 560 else fileOffset
+          textNodes = fixupNodeCount 0 branches
+          textCount = relocationCount 0 branches
+          roCount = dataRelocationCount 0 fieldsRO
+          rwCount = dataRelocationCount 0 fieldsRW
+          totalSlots = textNodes + roCount + rwCount + smCount
+      case partitionDefined 0 2 defs of
+        DefinedLayout local public defStrBytes revLoc revPub defMap initState -> do
+          relocIds <- newIntArray (if totalSlots == 0 then 1 else totalSlots) 0
+          let env = ResolveEnv defMap relocIds
+          r1 <- resolveMachORelocs env 0 initState branches
+          case r1 of
             Left err -> ioReturn (Left err)
-            Right st2 -> do
-              r3 <- resolveDataRelocs env (textNodes + roCount) st2 fieldsRW
-              case r3 of
+            Right st1 -> do
+              r2 <- resolveDataRelocs env textNodes st1 fieldsRO
+              case r2 of
                 Left err -> ioReturn (Left err)
-                Right (ResolveState undefMap uCount _ _) -> do
-                  let undefOrder = M.toAscList undefMap
-                      count = local + public + uCount
-                      rawStrSize = 1 + defStrBytes + undefStringBytes 2 undefOrder
-                  if count > 16777216 || rawStrSize > maxOffset
-                    then ioReturn (Left "Mach-O symbol table too large")
-                    else do
-                      let strings = alignTo rawStrSize 8
-                          roAddress = alignTo codeSize roAlign
-                          rwAddress = alignTo (roAddress + roSize) rwAlign
-                          size = rwAddress + rwSize
-                          textReloc = alignTo (fileOffset + size) 8
-                          roReloc = textReloc + textCount * 8
-                          rwReloc = roReloc + roCount * 8
-                          symoff = rwReloc + rwCount * 8
-                          stroff = symoff + count * 16
-                          total = stroff + strings
-                      if total > maxOffset
-                        then ioReturn (Left "Mach-O object exceeds 2 GiB")
-                        else do
-                          undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
-                          fillUndefTable undefFinal (local + public) undefOrder
-                          let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
-                              table = Symbols local public count strings entries M.empty
-                          out <- newByteArray total 0
-                          putHeader out size symoff stroff table
-                          putSection out 104 "__TEXT" "__text" 0 codeSize 4 textReloc textCount 0x80000400
-                          putSection out 184 "__DATA" "__const" roAddress roSize roAlign roReloc roCount 0
-                          putSection out 264 "__DATA" "__data" rwAddress rwSize rwAlign rwReloc rwCount 0
-                          putCode out (fileOffset + codeSize) words
-                          putFields out (fileOffset + roAddress) ro
-                          putFields out (fileOffset + rwAddress) rw
-                          putSymbols out roAddress rwAddress symoff stroff 1 entries
-                          let relCtx = MachRelocCtx out relocIds undefFinal (local + public)
-                          putRelocsFast relCtx textReloc 0 branches
-                          putDataRelocsFast relCtx roReloc textNodes fieldsRO
-                          putDataRelocsFast relCtx rwReloc (textNodes + roCount) fieldsRW
-                          ioReturn (Right out)
+                Right st2 -> do
+                  r3 <- resolveDataRelocs env (textNodes + roCount) st2 fieldsRW
+                  case r3 of
+                    Left err -> ioReturn (Left err)
+                    Right st3 -> do
+                      r4 <- resolveDataRelocs env (textNodes + roCount + rwCount) st3 smRelocs
+                      case r4 of
+                        Left err -> ioReturn (Left err)
+                        Right (ResolveState undefMap uCount _ _) -> do
+                          let undefOrder = M.toAscList undefMap
+                              count = local + public + uCount
+                              rawStrSize = 1 + defStrBytes + undefStringBytes 2 undefOrder
+                          if count > 16777216 || rawStrSize > maxOffset
+                            then ioReturn (Left "Mach-O symbol table too large")
+                            else do
+                              let strings = alignTo rawStrSize 8
+                                  roAddress = alignTo codeSize roAlign
+                                  rwAddress = alignTo (roAddress + roSize) rwAlign
+                                  smAddress = if hasSm then alignTo (rwAddress + rwSize) 8 else rwAddress + rwSize
+                                  size = smAddress + smSize
+                                  textReloc = alignTo (dataFileOff + size) 8
+                                  roReloc = textReloc + textCount * 8
+                                  rwReloc = roReloc + roCount * 8
+                                  smReloc = rwReloc + rwCount * 8
+                                  symoff = smReloc + smCount * 8
+                                  stroff = symoff + count * 16
+                                  total = stroff + strings
+                              if total > maxOffset
+                                then ioReturn (Left "Mach-O object exceeds 2 GiB")
+                                else do
+                                  undefFinal <- newIntArray (if uCount == 0 then 1 else uCount) 0
+                                  fillUndefTable undefFinal (local + public) undefOrder
+                                  let entries = prependRevEntries (prependRevEntries (undefSymbolEntries undefOrder) revPub) revLoc
+                                      table = Symbols local public count strings entries M.empty
+                                  out <- newByteArray total 0
+                                  putHeaderAt out hasSm size symoff stroff table
+                                  putSectionAt out dataFileOff 104 "__TEXT" "__text" 0 codeSize 4 textReloc textCount 0x80000400
+                                  putSectionAt out dataFileOff 184 "__DATA" "__const" roAddress roSize roAlign roReloc roCount 0
+                                  putSectionAt out dataFileOff 264 "__DATA" "__data" rwAddress rwSize rwAlign rwReloc rwCount 0
+                                  if hasSm
+                                    then putSectionAt out dataFileOff 344 "__DATA" "__mlf_stackmap" smAddress smSize 8 smReloc smCount 0x10000000
+                                    else ioReturn ()
+                                  putCode out (dataFileOff + codeSize) words
+                                  putFields out (dataFileOff + roAddress) ro
+                                  putFields out (dataFileOff + rwAddress) rw
+                                  if hasSm
+                                    then SM.copyByteArraySlice smBytes out (dataFileOff + smAddress) smSize
+                                    else ioReturn ()
+                                  putSymbols out roAddress rwAddress symoff stroff 1 entries
+                                  let relCtx = MachRelocCtx out relocIds undefFinal (local + public) dataFileOff
+                                  putRelocsFast relCtx textReloc 0 branches
+                                  putDataRelocsFast relCtx roReloc textNodes fieldsRO
+                                  putDataRelocsFast relCtx rwReloc (textNodes + roCount) fieldsRW
+                                  if hasSm
+                                    then putDataRelocsFast relCtx smReloc (textNodes + roCount + rwCount) smRelocs
+                                    else ioReturn ()
+                                  ioReturn (Right out)
 
 writeObject :: String -> Object -> IO (Either String ())
 writeObject path object = do

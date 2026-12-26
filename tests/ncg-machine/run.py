@@ -23,11 +23,7 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
     probe_src = HERE / "VerifyStackProbe.hs"
     probe_obj = probe_dir / "probe.o"
     emit_cmd = [args.emlf.resolve(), "--no-prelude"]
-    probe_paths = list(paths)
-    for extra in (ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-xmlf"):
-        if extra not in probe_paths:
-            probe_paths.append(extra)
-    for p in probe_paths:
+    for p in paths:
         emit_cmd.extend(["-i", p])
     emit_cmd.append("--emit-object")
     if target_args:
@@ -56,19 +52,23 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
         else (["-lm", "-lshell32", "-Wl,--stack,2097152"] if is_windows else [])
     )
 
-    def link_and_run(obj, name):
+    def link(obj, name):
         exe = probe_dir / (name + ".exe" if is_windows else name)
         subprocess.run(
             [clang, "-O2", "-Wno-override-module", obj, rt_obj, *libs, *extra_libs, "-o", exe],
             check=True,
             timeout=120,
         )
+        return exe
+
+    def link_and_run(obj, name):
+        exe = link(obj, name)
         n = 35000
         cmd = [exe, str(n)]
         if not is_windows:
             cmd = ["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" "$2"', "verify-stack-probe", *cmd]
         res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
-        if res.stdout != f"{n + 23}\n" or res.stderr:
+        if res.stdout != f"{n + 24}\n" or res.stderr:
             raise SystemExit(f"VerifyStackProbe {name}: stdout={res.stdout!r}, stderr={res.stderr!r}")
 
     link_and_run(probe_obj, "probe")
@@ -76,7 +76,7 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
     # Check both depthAt loops (the original lazy wrappers and the rewritten
     # verifier). LLVM closures use @mlf.code.*, native callbacks use mlf.callback.*.
     llvm_cmd = [args.emlf.resolve(), "--no-prelude"]
-    for p in probe_paths:
+    for p in paths:
         llvm_cmd.extend(["-i", p])
     llvm_cmd.extend(["--emit-llvm", probe_src])
     ll_res = subprocess.run(
@@ -92,6 +92,75 @@ def verify_stack_probe(args, out, paths, target_args, clang, sys_name):
     llvm_path.write_text(ll_res.stdout, encoding="utf-8")
     check_loop_ir(ll_res.stdout)
     link_and_run(llvm_path, "probe-llvm")
+    verify_constructor_cases(args.emlf.resolve(), out, target_args, link)
+
+
+def verify_constructor_cases(emlf, out, target_args, link):
+    """Exercise case analysis on literal, shared and joined nullary constructors."""
+    targets = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu",
+               "arm64-apple-macos", "aarch64-unknown-linux-gnu")
+    native = target_args[0] if target_args else "arm64-apple-macos"
+
+    def check(name, program, expected):
+        case = out / name
+        case.mkdir()
+        src = case / "Main.emlf"
+        src.write_text(program, encoding="utf-8")
+        for target in targets:
+            obj = case / f"{target}.o"
+            subprocess.run(
+                [emlf, "--emit-object", "--target", target, "--object", obj, src],
+                cwd=case, env=dict(os.environ, PATH=str(out / "no-tools")),
+                check=True, timeout=120,
+            )
+            if not obj.stat().st_size:
+                raise SystemExit(f"empty object for {name} on {target}")
+            print(f"PASS {name} {target} {obj.stat().st_size} bytes")
+        exe = link(case / f"{native}.o", case.name)
+        res = subprocess.run([exe], capture_output=True, text=True, check=True, timeout=60)
+        if res.stdout != expected + "\n" or res.stderr:
+            raise SystemExit(f"{name}: stdout={res.stdout!r}, stderr={res.stderr!r}")
+        print(f"PASS {name} {native} stdout {expected} stderr empty")
+
+    for text, expected in [("", "0"), ("A", "65")]:
+        check(f"chars-{expected}", f"""\
+main :: IO ()
+main = case textToChars "{text}" of
+  [] -> printInt 0
+  c : _ -> printInt (charCode c)
+""", expected)
+
+    # Both cases share the list on just one path.
+    check("shared-empty", """\
+main :: IO ()
+main = do
+  n <- getArgCount
+  let xs = textToChars ""
+  if n > 99
+    then printInt 9
+    else case xs of
+      [] -> case xs of
+        [] -> printInt 0
+        d : _ -> printInt (charCode d)
+      c : _ -> printInt (charCode c)
+""", "0")
+
+    # The join has two possible tags, neither of which can be Full.
+    check("joined-choice", """\
+data Choice = EmptyA | EmptyB | Full Int
+
+main :: IO ()
+main = do
+  n <- getArgCount
+  let c = if n == 0 then EmptyA else EmptyB
+  case c of
+    EmptyA -> case c of
+      EmptyA -> printInt 0
+      EmptyB -> printInt 1
+      Full x -> printInt x
+    EmptyB -> printInt 1
+    Full x -> printInt x
+""", "0")
 
 
 def packed_depth_target(sym, body):
@@ -158,7 +227,8 @@ def check_loop_ir(ir):
 
 def run(args, out):
     source = HERE / "Main.hs"
-    paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"]
+    paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm",
+             ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-xmlf"]
     paths.extend(p.resolve() for p in args.include)
     sys_name = platform.system()
     if sys_name == "Linux":
