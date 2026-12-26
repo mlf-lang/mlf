@@ -473,32 +473,22 @@ recordInput identity value session = do
 -- Collect ordered reads while refreshing each provider. A current node
 -- already describes the exact dependency used by this group. Retaining it
 -- avoids rebuilding its framed key and searching the session a second time.
-demandNodes keyFor inputFor values session =
+demandDatatypes newtypes values session =
   let collect active reversed remaining = case remaining of
         [] -> ioReturn (Right (reverse reversed, active))
         value : rest ->
-          let key = keyFor value
+          let key = datatypeKey (D.datatypeName value)
            in case M.lookup compareString key (G.currentNodes active) of
                 Just node -> collect active (node : reversed) rest
-                Nothing -> case inputFor value of
-                  Left e -> ioReturn (Left e)
-                  Right input -> do
-                    recorded <- recordInput key input active
-                    case recorded of
-                      Left e -> ioReturn (Left e)
-                      Right (node, next) -> collect next (node : reversed) rest
+                Nothing -> do
+                  recorded <- recordInput key (datatypeInputValue newtypes value) active
+                  case recorded of
+                    Left e -> ioReturn (Left e)
+                    Right (node, next) -> collect next (node : reversed) rest
    in collect session [] values
 
 -- A missing local producer can never be replaced by an input leaf.
 -- Only the immutable initial inventory may supply an imported contract.
-demandBindings scope initial =
-  demandNodes
-    (bindingKey scope)
-    ( \identity -> case M.lookup Source.compareDecl identity initial of
-        Nothing -> Left "query dependency is not available"
-        Just contract -> Right (contractValue contract)
-    )
-
 demandBindingsIndexed scope initial declNodes paramInv ids session =
   let collect active nodes params reversed remaining = case remaining of
         [] -> ioReturn (Right (reverse reversed, nodes, params, active))
@@ -536,30 +526,8 @@ demandInputsIndexed newtypes scope initial declNodes paramInv slots declarations
       case parameters of
         Left e -> ioReturn (Left e)
         Right (bindingNodes, nodes2, params2, second) -> do
-          datatypes <-
-            demandNodes
-              (compose datatypeKey D.datatypeName)
-              (compose Right (datatypeInputValue newtypes))
-              declarations
-              second
+          datatypes <- demandDatatypes newtypes declarations second
           ioReturn (mapEither (\(dataNodes, ready) -> (candidateNodes, bindingNodes, dataNodes, nodes2, params2, ready)) datatypes)
-
-demandInputs newtypes scope initial slots declarations session = do
-  candidates <- demandBindings scope initial (Source.candidateIds slots) session
-  case candidates of
-    Left e -> ioReturn (Left e)
-    Right (candidateNodes, first) -> do
-      parameters <- demandBindings scope initial (Source.parameterIds slots) first
-      case parameters of
-        Left e -> ioReturn (Left e)
-        Right (bindingNodes, second) -> do
-          datatypes <-
-            demandNodes
-              (compose datatypeKey D.datatypeName)
-              (compose Right (datatypeInputValue newtypes))
-              declarations
-              second
-          ioReturn (mapEither (\(dataNodes, ready) -> (candidateNodes, bindingNodes, dataNodes, ready)) datatypes)
 
 datatypeInputValue newtypes declaration =
   let base = Open.declarationValue declaration
@@ -2492,7 +2460,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                               Left e -> ioReturn (Left e)
                                                               Right ids ->
                                                                 -- Validation may restore absent rows, but no provider
-                                                                -- between demandInputs and finalization replaces a
+                                                                -- between input demand and finalization replaces a
                                                                 -- current Binding. Preserve exact order and multiplicity.
                                                                 if eqList (\a b -> Source.compareDecl a b == 0) ids (Source.parameterIds slots)
                                                                   then ioReturn (Right (bindingNodes, declNodes1, parameterFields1, afterEvidence))

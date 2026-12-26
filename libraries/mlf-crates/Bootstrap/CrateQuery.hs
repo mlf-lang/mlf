@@ -1559,15 +1559,6 @@ prepareData datatypes = do
           )
    in Right (TypeInventory graph owners (Dependency.reachTable (Dependency.graphRows graph)))
 
-xTypeNames :: XType -> [String]
-xTypeNames ty =
-  case ty of
-    XArrow a b -> append (xTypeNames a) (xTypeNames b)
-    XCon n args -> n : concatMap xTypeNames args
-    XApply a b -> append (xTypeNames a) (xTypeNames b)
-    XForall _ a b -> append (xTypeNames a) (xTypeNames b)
-    _ -> []
-
 -- File members have already been resolved. Only types and constructor owners
 -- can reach datatype layouts. Keep one copy of each spelling as we traverse
 -- application spines, and use the ordinary observation for other scoped forms.
@@ -1628,10 +1619,28 @@ requiredFileDataIn inventory members schemes = case fileMemberDataRoots members 
   (types, constructors) -> selectDataRoots inventory types constructors schemes
 
 selectDataRoots (TypeInventory graph owners closures) types constructors schemes =
-  let fromConstructors = mapMaybe (\name -> M.lookup compareString name owners) constructors
-      roots = append types (append fromConstructors (concatMap (\(_, ty) -> xTypeNames ty) schemes))
-      ids = mapMaybe (Dependency.graphId graph) roots
-      needed = IS.unions (map (V.at closures) ids)
+  let -- Dependency.reachTable closes each component transitively. A root
+      -- already reached through another root has its entire closure here.
+      include reached name = case Dependency.graphId graph name of
+        Nothing -> reached
+        Just i -> if IS.member (V.toInt i) reached then reached else IS.union reached (V.at closures i)
+      constructor reached name = case M.lookup compareString name owners of
+        Nothing -> reached
+        Just owner -> include reached owner
+      visit reached ty pending = case ty of
+        XArrow a b -> visit reached a (b : pending)
+        XApply a b -> visit reached a (b : pending)
+        XForall _ a b -> visit reached a (b : pending)
+        XCon name args ->
+          let next = include reached name
+           in seq next (resume next (append args pending))
+        _ -> resume reached pending
+      resume reached pending = case pending of
+        [] -> reached
+        ty : rest -> visit reached ty rest
+      named = foldlStrict include IS.empty types
+      owned = seq named (foldlStrict constructor named constructors)
+      needed = seq owned (foldlStrict (\reached (_, ty) -> visit reached ty []) owned schemes)
       nodes = Dependency.graphNodes graph
    in map (\i -> V.at nodes (V.fromInt i)) (IS.toAscList needed)
 
