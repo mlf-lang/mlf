@@ -53,6 +53,7 @@ SCHEDULING_CASES = [
 ]
 PROGRAM_CASES = {
     'Native': [('public-api', b'native regex fast-path controls passed\n', b'')],
+    'NativeStandaloneInstances': [('standalone-instances', b'standalone regex instances passed\n', b'')],
     'NativeDemand': DEMAND_CASES,
     'NativeScheduling': SCHEDULING_CASES,
 }
@@ -180,15 +181,15 @@ def main():
                 record['artifacts'][str(binary)] = sha(binary)
                 for label, expected, diagnostic in PROGRAM_CASES[name]:
                     execution = name + '/' + label + '/O' + optimization
-                    arguments = [] if name == 'Native' else [label]
+                    arguments = [] if name in ('Native', 'NativeStandaloneInstances') else [label]
                     result = runner.run('run-' + name + '-' + label + '-O' + optimization,
                         [binary, *arguments], expected=expected, status=1 if diagnostic else 0, timeout=60)
                     require(result.stderr == diagnostic, 'native diagnostic differs: ' + execution)
                     record['cases'].append({'case': execution, 'passed': True,
                                             'stdout': expected.decode(), 'stderr': diagnostic.decode()})
-        require(len(record['cases']) == 56, 'native completion inventory differs')
+        require(len(record['cases']) == 58, 'native completion inventory differs')
         integrity()
-        record.update(complete=True, status='passed', native_executions=56,
+        record.update(complete=True, status='passed', native_executions=58,
                       internal_scheduling_executions=24, optimizations=['0', '2'])
     except BaseException as error:
         record.update(complete=False, status='failed', error=type(error).__name__ + ': ' + str(error))
@@ -202,7 +203,7 @@ def main():
             raise
         finally:
             save()
-    print(str(output / 'receipt.json') + ': passed (56 native executions, O0/O2)')
+    print(str(output / 'receipt.json') + ': passed (58 native executions, O0/O2)')
 
 
 if __name__ == '__main__':

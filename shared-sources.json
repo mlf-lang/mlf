@@ -104,6 +104,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.CoreInstances",
+      "path": "libraries/mlf-foundation/Bootstrap/CoreInstances.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.Crate",
       "path": "libraries/mlf-crates/Bootstrap/Crate.hs",
       "role": "implementation"

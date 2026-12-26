@@ -1,0 +1,46 @@
+-- mlf:syntax mlf-haskell-v1
+-- Standalone regex client without Bootstrap.Std: verifies that importing
+-- Bootstrap.Types and Bootstrap.Regex preserves the transitive Functor,
+-- Applicative, and Monad instances for Either and Maybe.
+module Main where
+import Bootstrap.Types
+import qualified Bootstrap.Regex as R
+
+assert :: Bool -> String -> IO ()
+assert condition label =
+  if condition then return () else panic ("standalone regex instances: " ++ label)
+
+main :: IO ()
+main = do
+  let mappedOk = fmap (\r -> R.countMatches r "aba") (R.compile "a")
+  assert (case mappedOk of { Right 2 -> True; _ -> False }) "Functor Either Right"
+  let mappedErr = fmap (\r -> R.countMatches r "a") (R.compile "[")
+  assert (case mappedErr of { Left msg -> stringLength msg > 0; _ -> False }) "Functor Either Left"
+
+  let appliedOk = pure (\r -> R.countMatches r "aaa") <*> R.compile "a"
+  assert (case appliedOk of { Right 3 -> True; _ -> False }) "Applicative Either Right"
+  let appliedErr = pure (\r -> R.countMatches r "a") <*> R.compile "["
+  assert (case appliedErr of { Left msg -> stringLength msg > 0; _ -> False }) "Applicative Either Left"
+
+  let boundOk = R.compile "a+" >>= (\r -> Right (R.replaceAll r "X" "baab"))
+  assert (case boundOk of { Right out -> eqString out "bXb"; _ -> False }) "Monad Either Right"
+  let boundErr = R.compile "[" >>= (\r -> Right (R.replaceAll r "X" "a"))
+  assert (case boundErr of { Left msg -> stringLength msg > 0; _ -> False }) "Monad Either Left"
+
+  let compiled = case R.compile "a+" of { Left msg -> panic msg; Right r -> r }
+  let maybeMappedHit = fmap (\(s, e) -> e - s) (R.find compiled "xxaaay" 0)
+  assert (case maybeMappedHit of { Just 3 -> True; _ -> False }) "Functor Maybe Just"
+  let maybeMappedMiss = fmap (\(s, e) -> e - s) (R.find compiled "xyz" 0)
+  assert (case maybeMappedMiss of { Nothing -> True; _ -> False }) "Functor Maybe Nothing"
+
+  let maybeAppliedHit = pure (\(s, e) -> s * 10 + e) <*> R.find compiled "xxaaay" 0
+  assert (case maybeAppliedHit of { Just 25 -> True; _ -> False }) "Applicative Maybe Just"
+  let maybeAppliedMiss = pure (\(s, e) -> s * 10 + e) <*> R.find compiled "xyz" 0
+  assert (case maybeAppliedMiss of { Nothing -> True; _ -> False }) "Applicative Maybe Nothing"
+
+  let maybeBoundHit = R.find compiled "aaabaaa" 0 >>= (\(_, e) -> R.find compiled "aaabaaa" e)
+  assert (case maybeBoundHit of { Just (4, 7) -> True; _ -> False }) "Monad Maybe Just"
+  let maybeBoundMiss = R.find compiled "xyz" 0 >>= (\(_, e) -> R.find compiled "aaabaaa" e)
+  assert (case maybeBoundMiss of { Nothing -> True; _ -> False }) "Monad Maybe Nothing"
+
+  putStrLn "standalone regex instances passed"

@@ -5,7 +5,130 @@
 module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   import MLF.Primitive;
   import Bootstrap.Types;
-  import qualified Bootstrap.Std as S;
+  import Bootstrap.CoreInstances;
+  -- Self-contained list and integer helpers so Bootstrap.Regex does not pull
+  -- Bootstrap.Std (1,068 lines) into standalone regex compilation closures.
+  notBool :: Bool -> Bool;
+  notBool x = if x then False else True;
+  minInt :: Int -> Int -> Int;
+  minInt a b = if a < b then a else b;
+  maxInt :: Int -> Int -> Int;
+  maxInt a b = if a < b then b else a;
+  listNull :: forall a. [a] -> Bool;
+  listNull xs = case xs of { [] -> True; _ : _ -> False };
+  listLength :: forall a. [a] -> Int;
+  listLength xs =
+    let {
+      go acc rest = case rest of {
+        [] -> acc;
+        _ : more -> let { next = acc + 1 } in seq next (go next more)
+      }
+    } in go 0 xs;
+  listAppend :: forall a. [a] -> [a] -> [a];
+  listAppend xs ys = case xs of { [] -> ys; x : rest -> x : listAppend rest ys };
+  listSnoc :: forall a. [a] -> a -> [a];
+  listSnoc xs x = listAppend xs [x];
+  listMap :: forall a b. (a -> b) -> [a] -> [b];
+  listMap f xs = case xs of { [] -> []; x : rest -> f x : listMap f rest };
+  listFoldlStrict :: forall b a. (b -> a -> b) -> b -> [a] -> b;
+  listFoldlStrict f z xs =
+    case xs of {
+      [] -> z;
+      x : rest -> let { next = f z x } in seq next (listFoldlStrict f next rest)
+    };
+  listReverse :: forall a. [a] -> [a];
+  listReverse xs =
+    let {
+      collect reversed rest = case rest of {
+        [] -> reversed;
+        x : more -> collect (x : reversed) more
+      }
+    } in collect [] xs;
+  listConcat :: forall a. [[a]] -> [a];
+  listConcat xs =
+    let {
+      emit ys more = case ys of {
+        [] -> listConcat more;
+        y : rest -> y : emit rest more
+      }
+    } in case xs of { [] -> []; first : rest -> emit first rest };
+  listConcatMap :: forall a b. (a -> [b]) -> [a] -> [b];
+  listConcatMap f xs =
+    case xs of {
+      [] -> [];
+      x : more -> case f x of { [] -> listConcatMap f more; ys -> listAppend ys (listConcatMap f more) }
+    };
+  listFilter :: forall a. (a -> Bool) -> [a] -> [a];
+  listFilter p xs =
+    case xs of { [] -> []; x : rest -> if p x then x : listFilter p rest else listFilter p rest };
+  listAny :: forall a. (a -> Bool) -> [a] -> Bool;
+  listAny f xs = case xs of { [] -> False; x : rest -> f x || listAny f rest };
+  listAll :: forall a. (a -> Bool) -> [a] -> Bool;
+  listAll f xs = case xs of { [] -> True; x : rest -> f x && listAll f rest };
+  listFind :: forall a. (a -> Bool) -> [a] -> Maybe a;
+  listFind p xs = case xs of { [] -> Nothing; x : rest -> if p x then Just x else listFind p rest };
+  elemInt :: Int -> [Int] -> Bool;
+  elemInt target xs = case xs of { [] -> False; x : rest -> x == target || elemInt target rest };
+  eqInts :: [Int] -> [Int] -> Bool;
+  eqInts xs ys =
+    case xs of {
+      [] -> listNull ys;
+      x : rest -> case ys of { [] -> False; y : resty -> if x == y then eqInts rest resty else False }
+    };
+  listHead :: forall a. [a] -> a;
+  listHead xs = case xs of { [] -> panic "head: empty list"; x : _ -> x };
+  listTail :: forall a. [a] -> [a];
+  listTail xs = case xs of { [] -> panic "tail: empty list"; _ : rest -> rest };
+  listIndex :: forall a. [a] -> Int -> a;
+  listIndex xs n =
+    if n < 0 then panic "index: negative index"
+    else case xs of {
+      [] -> panic "index: out of bounds";
+      x : rest -> if n == 0 then x else listIndex rest (n - 1)
+    };
+  listTake :: forall a. Int -> [a] -> [a];
+  listTake n xs =
+    if n <= 0 then []
+    else case xs of { [] -> []; x : rest -> x : listTake (n - 1) rest };
+  intRange :: Int -> Int -> [Int];
+  intRange first last =
+    let {
+      go k acc =
+        let { next = k : acc } in
+        seq next (if k == first then next else go (k - 1) next)
+    } in if first > last then [] else go last [];
+  listZip :: forall a b. [a] -> [b] -> [(a, b)];
+  listZip xs ys =
+    case xs of {
+      [] -> [];
+      x : rest -> case ys of { [] -> []; y : resty -> (x, y) : listZip rest resty }
+    };
+  listZipWith :: forall a b c. (a -> b -> c) -> [a] -> [b] -> [c];
+  listZipWith f xs ys =
+    case xs of {
+      [] -> [];
+      x : rest -> case ys of { [] -> []; y : resty -> f x y : listZipWith f rest resty }
+    };
+  concatMapString :: forall a. (a -> String) -> [a] -> String;
+  concatMapString f xs = concatStringList (listMap f xs);
+  mapMaybe :: forall a b. (a -> b) -> Maybe a -> Maybe b;
+  mapMaybe f value = case value of { Nothing -> Nothing; Just x -> Just (f x) };
+  splitInts :: [Int] -> [Int] -> [Int] -> ([Int], [Int]);
+  splitInts xs left right =
+    case xs of { [] -> (left, right); x : rest -> splitInts rest right (x : left) };
+  mergeDistinctInts :: [Int] -> [Int] -> [Int];
+  mergeDistinctInts xs ys =
+    case xs of {
+      [] -> ys;
+      x : restx ->
+        case ys of {
+          [] -> xs;
+          y : resty ->
+            if x < y then x : mergeDistinctInts restx ys
+            else if x == y then x : mergeDistinctInts restx resty
+            else y : mergeDistinctInts xs resty
+        }
+    };
   -- Ordered Thompson NFA. Consuming states are deduplicated at each input
   -- position; nullable loops terminate without recursive backtracking.
   -- Offsets and character classes use Unicode scalar values, like String itself.
@@ -58,7 +181,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     } in
     if (code == (-1))
     then Left "trailing regular-expression escape"
-    else if S.elem eqInt code [100, 68, 119, 87, 115, 83]
+    else if ((code == 100) || ((code == 68) || ((code == 119) || ((code == 87) || ((code == 115) || (code == 83))))))
          then Right
                 (ClassAtom (Ranges ((code == 68) || ((code == 87) || (code == 83))) ranges) Nothing
                    (offset + 1))
@@ -75,11 +198,14 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                         Right (ClassAtom (literal value) (Just value) (offset + 1));
   classAtom :: String -> Int -> Either String ClassAtom;
   classAtom text offset =
-    if (at text offset == 92)
+    let {
+      code = at text offset
+    } in
+    if (code == 92)
     then escaped text (offset + 1)
-    else if (at text offset == (-1))
+    else if (code == (-1))
          then Left "unterminated character class"
-         else Right (ClassAtom (literal (at text offset)) (Just (at text offset)) (offset + 1));
+         else Right (ClassAtom (literal code) (Just code) (offset + 1));
   -- A union of touching ordinary ranges has no gap. Coalesce only
   -- consecutive members, without sorting or reordering the class.
   mergeClassPart :: CharacterSet -> [CharacterSet] -> [CharacterSet];
@@ -90,7 +216,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         then parts
         else if low > b + 1 || high + 1 < a
              then part : parts
-             else let { first = S.min low a; last = S.max high b } in
+             else let { first = minInt low a; last = maxInt high b } in
                seq first (seq last (Ranges False [(first, last)] : rest));
       _ -> part : parts
     };
@@ -105,24 +231,31 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         then parseClass text end inverted False (part : parts)
         else let {
           updated = if previousPlain then mergeClassPart part parts else part : parts
-        } in seq updated (parseClass text end False True updated)
+        } in seq updated (parseClass text end False True updated);
+      code = at text offset
     } in
-    if (at text offset == (-1))
+    if (code == (-1))
     then failure offset "unterminated character class"
-    else if (at text offset == 93)
-         then if S.null parts
+    else if (code == 93)
+         then if listNull parts
               then failure offset "empty character class"
               else Parsed
                      (Character
                         (if inverted
-                         then Complement (Union (S.reverse parts))
-                         else Union (S.reverse parts)))
+                         then Complement (Union (listReverse parts))
+                         else Union (listReverse parts)))
                      (offset + 1)
          else case classAtom text offset of {
                 Left message -> ParseError message;
                 Right (ClassAtom first value next) ->
-                  if ((at text next == 45) &&
-                      ((at text (next + 1) /= 93) && (at text (next + 1) /= (-1))))
+                  let {
+                    isRange =
+                      if (at text next == 45)
+                      then let { afterDash = at text (next + 1) } in
+                           ((afterDash /= 93) && (afterDash /= (-1)))
+                      else False
+                  } in
+                  if isRange
                   then case classAtom text (next + 1) of {
                          Left message -> ParseError message;
                          Right (ClassAtom last upper after) ->
@@ -171,36 +304,34 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                         then Parsed Begin (offset + 1)
                         else if (code == 36)
                              then Parsed End (offset + 1)
-                             else if S.elem eqInt code
-                                       [ 42
-                                       , 43
-                                       , 63
-                                       , 123
-                                       , 125
-                                       , 93
-                                       ]
+                             else if ((code == 42) || ((code == 43) || ((code == 63) || ((code == 123) || ((code == 125) || (code == 93))))))
                                   then failure offset "unexpected regular-expression operator"
                                   else Parsed (Character (literal code)) (offset + 1);
   number :: String -> Int -> Int -> (Int, Int);
   number text offset value =
-    if (digit (at text offset) && (value <= 1000))
-    then number text (offset + 1) (((value * 10) + at text offset) - 48)
+    let {
+      code = at text offset
+    } in
+    if (digit code && (value <= 1000))
+    then number text (offset + 1) (((value * 10) + code) - 48)
     else (value, offset);
   parseBound :: String -> Pattern -> Int -> Parsed;
   parseBound text body offset =
-    if S.not (digit (at text offset))
+    if notBool (digit (at text offset))
     then failure offset "expected repetition count"
     else case number text offset 0 of {
            (minimum, next) ->
              if (minimum > 1000)
              then failure offset "repetition count exceeds 1000"
-             else if (at text next == 125)
+             else let { nextCode = at text next } in
+                  if (nextCode == 125)
                   then Parsed (Repeat body minimum (Just minimum)) (next + 1)
-                  else if (at text next /= 44)
+                  else if (nextCode /= 44)
                        then failure next "expected comma or closing repetition brace"
-                       else if (at text (next + 1) == 125)
+                       else let { afterComma = at text (next + 1) } in
+                            if (afterComma == 125)
                             then Parsed (Repeat body minimum Nothing) (next + 2)
-                            else if S.not (digit (at text (next + 1)))
+                            else if notBool (digit afterComma)
                                  then failure (next + 1) "expected repetition count"
                                  else case number text (next + 1) 0 of {
                                         (maximum, after) ->
@@ -231,7 +362,10 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     };
   parseSequence :: String -> Int -> Pattern -> Parsed;
   parseSequence text offset prefix =
-    if ((at text offset == (-1)) || ((at text offset == 41) || (at text offset == 124)))
+    let {
+      code = at text offset
+    } in
+    if ((code == (-1)) || ((code == 41) || (code == 124)))
     then Parsed prefix offset
     else case parseRepeated text offset of {
            ParseError message -> ParseError message;
@@ -289,7 +423,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         };
       Repeat body minimum maximum ->
         if (minimum > 0)
-        then case assemble (Repeat body (minimum - 1) (S.mapOptional (\n -> (n - 1)) maximum))
+        then case assemble (Repeat body (minimum - 1) (mapMaybe (\n -> (n - 1)) maximum))
                     continuation
                     state of {
                (next, after) -> assemble body next after
@@ -337,7 +471,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- one unit so nested bounded empty repetitions cannot bypass the budget.
   patternSize :: Pattern -> Int;
   patternSize pattern =
-    S.min 10000
+    minInt 10000
       (case pattern of {
          Empty -> 1;
          Sequence first second -> (patternSize first + patternSize second);
@@ -355,11 +489,11 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       AnyCharacter -> (code /= 10);
       Ranges inverted ranges ->
         let {
-          present = S.any (\(low, high) -> ((code >= low) && (code <= high))) ranges
+          present = listAny (\(low, high) -> ((code >= low) && (code <= high))) ranges
         } in
-        if inverted then S.not present else present;
-      Union parts -> S.any (\part -> contains part code) parts;
-      Complement inner -> S.not (contains inner code)
+        if inverted then notBool present else present;
+      Union parts -> listAny (\part -> contains part code) parts;
+      Complement inner -> notBool (contains inner code)
     };
   -- These accelerators are compiled from the regular-expression structure.
   -- Equal-width alternatives have no competing end positions: the first
@@ -387,16 +521,16 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         Nothing -> Nothing;
         Just left -> case fixedWords second of {
           Nothing -> Nothing;
-          Just right -> if S.length left * S.length right > 64 then Nothing
-            else Just (S.concatMap (\prefix -> S.map (S.append prefix) right) left)
+          Just right -> if listLength left * listLength right > 64 then Nothing
+            else Just (listConcatMap (\prefix -> listMap (listAppend prefix) right) left)
         }
       };
       Alternative first second -> case fixedWords first of {
         Nothing -> Nothing;
         Just left -> case fixedWords second of {
           Nothing -> Nothing;
-          Just right -> if S.length left + S.length right > 64 then Nothing
-            else Just (S.append left right)
+          Just right -> if listLength left + listLength right > 64 then Nothing
+            else Just (listAppend left right)
         }
       };
       _ -> Nothing
@@ -404,43 +538,45 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   boundaries :: CharacterSet -> [Int];
   boundaries set = case set of {
     AnyCharacter -> [10,11];
-    Ranges _ ranges -> S.concatMap (\(low, high) -> [low, high + 1]) ranges;
-    Union parts -> S.concatMap boundaries parts;
+    Ranges _ ranges -> listConcatMap (\(low, high) -> [low, high + 1]) ranges;
+    Union parts -> listConcatMap boundaries parts;
     Complement inner -> boundaries inner
   };
   -- Preserve signed ascending order for both scalar interval boundaries
   -- and DFA states, where -1 means acceptance. Equal states must have the
   -- same list representation regardless of the order of their transitions.
-  distinctSorted :: [Int] -> [Int];
-  distinctSorted values = case values of {
-    [] -> [];
-    first : rest -> first : distinctSorted (S.dropWhile (eqInt first) rest)
-  };
   orderedValues :: [Int] -> [Int];
-  orderedValues values = distinctSorted (S.sortBy S.compareInt values);
+  orderedValues values =
+    case values of {
+      [] -> [];
+      [_] -> values;
+      _ -> case splitInts values [] [] of {
+             (as, bs) -> mergeDistinctInts (orderedValues as) (orderedValues bs)
+           }
+    };
   partitionPoints :: [CharacterSet] -> [Int];
-  partitionPoints sets = orderedValues (S.append [0,1114112] (S.concatMap boundaries sets));
+  partitionPoints sets = orderedValues (listAppend [0,1114112] (listConcatMap boundaries sets));
   -- Check 128 once, then one representative of each remaining non-ASCII
   -- interval. Testing every duplicate can rescan an entire character class
   -- for each occurrence of its last ASCII member.
   asciiSet :: CharacterSet -> Bool;
   asciiSet set = let {
-    later = S.filter (\code -> code > 128 && code < 1114112) (boundaries set)
-  } in S.all (\code -> S.not (contains set code)) (128 : orderedValues later);
+    later = listFilter (\code -> code > 128 && code < 1114112) (boundaries set)
+  } in listAll (\code -> notBool (contains set code)) (128 : orderedValues later);
   disjointSets :: CharacterSet -> CharacterSet -> Bool;
-  disjointSets first second = S.all
-    (\code -> code >= 1114112 || S.not (contains first code && contains second code))
+  disjointSets first second = listAll
+    (\code -> code >= 1114112 || notBool (contains first code && contains second code))
     (partitionPoints [first,second]);
   -- fixedPlan has checked a common positive width and at most 256 slots.
   -- The accepting sentinel is a transition result, never a table index.
   fixedInstructions :: [[CharacterSet]] -> Instructions (CharacterSet, Int);
   fixedInstructions words = let {
-    width = S.length (S.head words);
-    count = S.length words;
+    width = listLength (listHead words);
+    count = listLength words;
     row n word = let { base = n * width } in
-      S.zipWith (\index set -> (index, (set, if index + 1 == base + width then (-1) else index + 1)))
-        (S.range base (base + width - 1)) word
-  } in instructionTable (count * width) (S.concat (S.zipWith row (S.range 0 (count - 1)) words));
+      listZipWith (\index set -> (index, (set, if index + 1 == base + width then (-1) else index + 1)))
+        (intRange base (base + width - 1)) word
+  } in instructionTable (count * width) (listConcat (listZipWith row (intRange 0 (count - 1)) words));
   intervalIndex :: [Int] -> Int -> Int -> Int;
   intervalIndex points code index = case points of {
     [] -> index;
@@ -449,66 +585,66 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   stateIndex :: [Int] -> [[Int]] -> Int -> Maybe Int;
   stateIndex state known index = case known of {
     [] -> Nothing;
-    first : rest -> if S.eqList eqInt state first then Just index else stateIndex state rest (index + 1)
+    first : rest -> if eqInts state first then Just index else stateIndex state rest (index + 1)
   };
   fixedStep :: Instructions (CharacterSet, Int) -> [Int] -> Int -> [Int];
-  fixedStep instructions active code = orderedValues (S.concatMap
+  fixedStep instructions active code = orderedValues (listConcatMap
     (\index -> case instructionAt instructions index of {
       (set, next) -> if contains set code then [next] else []
     }) active);
   fixedRow :: Instructions (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> [[Int]] ->
               [Int] -> Maybe ([[Int]], [Int]);
   fixedRow instructions starts state alphabet known row = case alphabet of {
-    [] -> Just (known, S.reverse row);
+    [] -> Just (known, listReverse row);
     character : rest -> let {
-      next = fixedStep instructions (S.append starts state) character
-    } in if S.elem eqInt (-1) next
+      next = fixedStep instructions (listAppend starts state) character
+    } in if elemInt (-1) next
       then fixedRow instructions starts state rest known (0 : row)
       else case stateIndex next known 0 of {
         Just index -> fixedRow instructions starts state rest known (index + 1 : row);
         -- Keep every encoded transition in ASCII, including the state + 1
         -- representation; larger automata retain the general matcher.
-        Nothing -> if S.length known >= 127 then Nothing
-          else fixedRow instructions starts state rest (S.snoc known next) (S.length known + 1 : row)
+        Nothing -> if listLength known >= 127 then Nothing
+          else fixedRow instructions starts state rest (listSnoc known next) (listLength known + 1 : row)
       }
   };
   fixedRows :: Instructions (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> Int -> [[Int]] ->
                [String] -> Maybe String;
   fixedRows instructions starts alphabet columns index known rows =
-    if index == S.length known
-    then let { table = S.concatStrings (S.reverse rows) } in seq table (Just table)
-    else case fixedRow instructions starts (S.index known index) alphabet known [] of {
+    if index == listLength known
+    then let { table = concatStringList (listReverse rows) } in seq table (Just table)
+    else case fixedRow instructions starts (listIndex known index) alphabet known [] of {
       Nothing -> Nothing;
       -- Determinize one representative per character interval, then expand its
       -- row to direct ASCII columns. At most 127 * 128 bytes per table avoid a
       -- second dependent alphabet lookup in every subject-character step.
       Just (expanded, row) -> let {
-        encoded = S.concatMapString stringFromCode row;
-        direct = S.concatMapString (\column -> stringFromCode (stringCodeAt encoded column)) columns
+        encoded = concatMapString stringFromCode row;
+        direct = concatMapString (\column -> stringFromCode (stringCodeAt encoded column)) columns
       } in fixedRows instructions starts alphabet columns (index + 1) expanded (direct : rows)
     };
   fixedPlan :: Pattern -> Maybe SearchPlan;
   fixedPlan pattern = case fixedWords pattern of {
     Nothing -> Nothing;
     Just words -> let {
-      width = S.length (S.head words);
-      sets = S.concat words
-    } in if width <= 0 || width > 64 || S.length sets > 256 ||
-      S.not (S.all (\word -> S.length word == width) words) || S.not (S.all asciiSet sets)
+      width = listLength (listHead words);
+      sets = listConcat words
+    } in if width <= 0 || width > 64 || listLength sets > 256 ||
+      notBool (listAll (\word -> listLength word == width) words) || notBool (listAll asciiSet sets)
       then Nothing
       else let {
-        points = orderedValues (S.append [0] (S.filter (\n -> n > 0 && n < 128)
-          (S.concatMap boundaries sets)));
-        columns = S.map (\code -> intervalIndex (S.tail points) code 0) (S.range 0 127);
-        starts = S.map (\n -> n * width) (S.range 0 (S.length words - 1))
+        points = orderedValues (listAppend [0] (listFilter (\n -> n > 0 && n < 128)
+          (listConcatMap boundaries sets)));
+        columns = listMap (\code -> intervalIndex (listTail points) code 0) (intRange 0 127);
+        starts = listMap (\n -> n * width) (intRange 0 (listLength words - 1))
       } in case fixedRows (fixedInstructions words) starts points columns 0 [[]] [] of {
         Nothing -> Nothing;
         Just table ->
           if width < 2 then Just (FixedPlan width table)
-          else case fixedRows (fixedInstructions (S.map S.reverse words)) [] points columns 0 [[],starts] [] of {
+          else case fixedRows (fixedInstructions (listMap listReverse words)) [] points columns 0 [[],starts] [] of {
             Nothing -> Just (FixedPlan width table);
             Just backward -> let {
-              shifts = S.concatMapString (\code -> stringFromCode (fixedShift words width code)) (S.range 0 127)
+              shifts = concatMapString (\code -> stringFromCode (fixedShift words width code)) (intRange 0 127)
             } in seq shifts (Just (SkipPlan width table backward shifts))
           }
       }
@@ -517,17 +653,17 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- is the minimum licensed by any alternative, so no possible start is
   -- skipped. The last position is excluded, as in Horspool's rule.
   fixedShift :: [[CharacterSet]] -> Int -> Int -> Int;
-  fixedShift words width code = S.foldlStrict
-    (\shift word -> S.foldlStrict (\current (index, set) ->
-      if contains set code then S.min current (width - index - 1) else current)
-      shift (S.zip (S.range 0 (width - 2)) (S.take (width - 1) word))) width words;
+  fixedShift words width code = listFoldlStrict
+    (\shift word -> listFoldlStrict (\current (index, set) ->
+      if contains set code then minInt current (width - index - 1) else current)
+      shift (listZip (intRange 0 (width - 2)) (listTake (width - 1) word))) width words;
   -- Flatten only concatenation; nullable/ambiguous regex operators are never
   -- discarded. The delimiter path requires a body/suffix partition, so there
   -- is exactly one possible end for each start and no greedy backtracking.
   sequenceParts :: Pattern -> [Pattern];
   sequenceParts pattern = case pattern of {
     Empty -> [];
-    Sequence left right -> S.append (sequenceParts left) (sequenceParts right);
+    Sequence left right -> listAppend (sequenceParts left) (sequenceParts right);
     _ -> [pattern]
   };
   spanAlternative :: Pattern -> Maybe Span;
@@ -542,7 +678,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     _ -> Nothing
   };
   sameSet :: CharacterSet -> CharacterSet -> Bool;
-  sameSet first second = S.all (\code -> code >= 1114112 || contains first code == contains second code)
+  sameSet first second = listAll (\code -> code >= 1114112 || contains first code == contains second code)
     (partitionPoints [first,second]);
   spanAlternatives :: Pattern -> Maybe [Span];
   spanAlternatives pattern = case pattern of {
@@ -550,28 +686,28 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       Nothing -> Nothing;
       Just left -> case spanAlternatives second of {
         Nothing -> Nothing;
-        Just right -> if S.length left + S.length right > 64 then Nothing else Just (S.append left right)
+        Just right -> if listLength left + listLength right > 64 then Nothing else Just (listAppend left right)
       }
     };
-    _ -> S.mapOptional (\span -> [span]) (spanAlternative pattern)
+    _ -> mapMaybe (\span -> [span]) (spanAlternative pattern)
   };
   spanPrefix :: Span -> CharacterSet;
   spanPrefix span = case span of { Single set -> set; Delimited prefix _ _ _ _ _ -> prefix };
   safeSpans :: [Span] -> Bool;
-  safeSpans spans = S.length spans <= 64 && safeSpanPairs spans spans;
+  safeSpans spans = listLength spans <= 64 && safeSpanPairs spans spans;
   safeSpanPairs :: [Span] -> [Span] -> Bool;
   safeSpanPairs all remaining = case remaining of {
     [] -> True;
-    first : rest -> S.all (\second -> disjointSets (spanPrefix first) (spanPrefix second)) rest &&
+    first : rest -> listAll (\second -> disjointSets (spanPrefix first) (spanPrefix second)) rest &&
       (case first of {
         Single _ -> True;
-        Delimited prefix _ body _ _ _ -> S.all (\other ->
+        Delimited prefix _ body _ _ _ -> listAll (\other ->
           sameSet prefix (spanPrefix other) || disjointSets body (spanPrefix other)) all
       }) && safeSpanPairs all rest
   };
   asciiMembership :: CharacterSet -> String;
-  asciiMembership set = S.concatMapString (\code -> stringFromCode (if contains set code then 1 else 0))
-    (S.range 0 127);
+  asciiMembership set = concatMapString (\code -> stringFromCode (if contains set code then 1 else 0))
+    (intRange 0 127);
   spanOrdinal :: [Span] -> Int -> Int -> Int;
   spanOrdinal spans code index = case spans of {
     [] -> 0;
@@ -581,12 +717,12 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- Disjoint prefixes let one ASCII lookup choose an alternative without
   -- allocating a predicate closure for every input character. Non-ASCII
   -- scalars still use the original character-set predicates, at scalar offsets.
-  spanDispatch spans = S.concatMapString (\code -> stringFromCode (spanOrdinal spans code 1)) (S.range 0 127);
+  spanDispatch spans = concatMapString (\code -> stringFromCode (spanOrdinal spans code 1)) (intRange 0 127);
   spanAt :: String -> [Span] -> Int -> Maybe Span;
   spanAt dispatch spans code =
     if code < 128 then let { index = stringCodeAt dispatch code } in
-      if index == 0 then Nothing else Just (S.index spans (index - 1))
-    else S.find (\span -> contains (spanPrefix span) code) spans;
+      if index == 0 then Nothing else Just (listIndex spans (index - 1))
+    else listFind (\span -> contains (spanPrefix span) code) spans;
   scanFixed :: String -> String -> Int -> Int -> Int -> Int;
   scanFixed table subject size offset state =
     if offset >= size then (-1) else let {
@@ -644,7 +780,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         shift = if character >= 128 then width else stringCodeAt shifts character
       } in seq shift (let {
         raw = credit + 2 * shift - (2 * (width - remaining + 1) + 1)
-      } in seq raw (let { balance = S.min cap raw } in seq balance (let { next = end + shift } in if balance < 0
+      } in seq raw (let { balance = minInt cap raw } in seq balance (let { next = end + shift } in if balance < 0
         then scanFixed forward subject size (next - width + 1) 0
         else scanSkip width forward backward shifts subject size next balance)))));
   countSkip :: Int -> String -> String -> String -> String -> Int -> Int -> Int -> Int -> Int;
@@ -663,7 +799,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       shift = if character >= 128 then width else stringCodeAt shifts character
     } in seq shift (let {
       raw = credit + 2 * shift - (2 * (width - remaining + 1) + 1)
-    } in seq raw (let { balance = S.min cap raw } in seq balance (let { next = end + shift } in if balance < 0
+    } in seq raw (let { balance = minInt cap raw } in seq balance (let { next = end + shift } in if balance < 0
       then countFixed forward subject size (next - width + 1) 0 count
       else countSkip width forward backward shifts subject size next balance count)))));
   spanBodyEnd :: CharacterSet -> String -> String -> Int -> Int -> Int;
@@ -728,7 +864,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- iteration at its current priority, before alternatives still on the stack.
   closure code size offset pending seen ready =
     case pending of {
-      [] -> (S.reverse ready, seen, Nothing);
+      [] -> (listReverse ready, seen, Nothing);
       Thread instruction start : rest ->
         case markBlock (unsignedShiftRInt instruction 6) (shiftLInt 1 (andInt instruction 63)) seen of {
           Unvisited -> case instructionAt code instruction of {
@@ -736,7 +872,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
             _ -> closure code size offset rest seen ready
           };
           visited -> case instructionAt code instruction of {
-            Accept -> (S.reverse ready, visited, Just (start, offset));
+            Accept -> (listReverse ready, visited, Just (start, offset));
             Consume set next ->
               closure code size offset rest visited (Thread instruction start : ready);
             Fork first second ->
@@ -783,7 +919,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         let {
           candidates =
             case fallback of {
-              Nothing -> S.snoc pending (Thread start offset);
+              Nothing -> listSnoc pending (Thread start offset);
               Just result -> pending
             }
         } in
@@ -794,9 +930,14 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                 case accepted of {
                   Nothing -> fallback;
                   Just result -> accepted
+                };
+              hasBest =
+                case best of {
+                  Nothing -> False;
+                  Just _ -> True
                 }
             } in
-            if ((offset == size) || (S.null ready && S.isJust best))
+            if ((offset == size) || (listNull ready && hasBest))
             then best
             else search regex subject size (offset + 1)
                    (advance code (stringCodeAt subject offset) ready)
@@ -847,10 +988,10 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   replacementBlockSize :: Int;
   replacementBlockSize = 512;
   finishBlocks :: [String] -> [String] -> String;
-  finishBlocks pieces blocks = let { block = S.concatStrings (S.reverse pieces) } in
+  finishBlocks pieces blocks = let { block = concatStringList (listReverse pieces) } in
     case blocks of {
       [] -> block;
-      _ -> S.concatStrings (S.reverse (block : blocks))
+      _ -> concatStringList (listReverse (block : blocks))
     };
   replaceFrom :: Regex -> String -> String -> Int -> Int -> Int -> [String] -> [String] -> String;
   replaceFrom regex replacement subject offset copied remaining pieces blocks =
@@ -873,7 +1014,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
           if start == end && end == stringLength subject
           then finishBlocks next blocks
           else if remaining == 1 then let {
-            block = S.concatStrings (S.reverse next)
+            block = concatStringList (listReverse next)
           } in seq block (replaceFrom regex replacement subject searchFrom end
                replacementBlockSize [] (block : blocks))
           else replaceFrom regex replacement subject searchFrom end (remaining - 1) next blocks))
