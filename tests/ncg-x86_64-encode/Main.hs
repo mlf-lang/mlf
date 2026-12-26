@@ -12,6 +12,9 @@ module Main where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.NCG.Arm64.Frame as ArmFrame
+import qualified Bootstrap.NCG.Arm64.Lower as ArmLower
+import qualified Bootstrap.NCG.Arm64.Physical as Arm
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.Object
@@ -786,6 +789,32 @@ checkPrB3d1Encodings =
           (XStoreImm 8 r13 0 0xff, [0x41, 0xc6, 0x45, 0x00, 0xff])
         ]
 
+-- The indirect caller links without stubs. Fixed leaf instructions keep
+-- the map-free byte oracle independent of register allocation and layout.
+emitRetainElf :: IO ()
+emitRetainElf =
+  let name = "indirect_target_swap"
+      build = do
+        x <- Lower.lowerPositioned ABISysV64 (\_ -> Nothing) Pipeline.fnIndirectSwap
+        a <- ArmLower.lowerPositionedFor ArmFrame.LinuxAAPCS64 Pipeline.fnIndirectSwap
+        xm <- ELF.addX86_64Positioned name Exported x ELF.emptyX86_64Object
+        am <- ELF.addPositioned name Exported a ELF.emptyObject
+        xp <- ELF.addX86_64Function "leaf" Exported [XRet] ELF.emptyX86_64Object
+        ap <- ELF.addFunction "leaf" Exported [Arm.ARet] ELF.emptyObject
+        Right (xm, am, xp, ap)
+      check action = do
+        result <- action
+        case result of
+          Left err -> panic err
+          Right () -> ioReturn ()
+   in case build of
+        Left err -> panic err
+        Right (xm, am, xp, ap) -> do
+          check (ELF.writeX86_64Object "retain-x86_64.o" xm)
+          check (ELF.writeObject "retain-aarch64.o" am)
+          check (ELF.writeX86_64Object "plain-x86_64.o" xp)
+          check (ELF.writeObject "plain-aarch64.o" ap)
+
 -- Emit a real ELF64 EM_X86_64 object using Bootstrap.NCG.ELF, exercising:
 --   * local RipRel32 -> stays LEA (0x8d) + R_X86_64_PC32
 --   * external RipRel32 -> rewritten to MOV (0x8b) + R_X86_64_REX_GOTPCRELX
@@ -1001,6 +1030,7 @@ main =
             else do
               checkByteArrayAndConsecutive
               emitRealElf
+              emitRetainElf
               emitRealCoff
               case L.mapM emitCase cases of
                 Left err -> panic err

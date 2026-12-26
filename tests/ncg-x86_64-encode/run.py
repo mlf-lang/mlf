@@ -3,6 +3,7 @@
 (EM_X86_64), disassembles with llvm-objdump -dr, and verifies every group."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -800,6 +801,8 @@ def run(ghc, objdump, work):
     real_elf_bytes = real_elf_path.read_bytes()
     verify_real_elf(real_elf_bytes, real_elf_path, objdump, out_dir / "llvm-objdump-elf-real.txt")
 
+    verify_elf_retention(out_dir)
+
     # Verify real COFF.hs AMD64 object (no GOT rewrite, no -4 addend, Win64 ___chkstk_ms probes, v2-only).
     real_coff_path = out_dir / "coff_real.obj"
     real_coff_bytes = real_coff_path.read_bytes()
@@ -907,6 +910,12 @@ def decode_msm1_stackmap(sm_bytes, fn_relocs, expected_abi, parsed_objdump):
                 usable = usable_frame_bytes(frame_bytes, saved_mask, fn_flags)
                 assert all(w * 8 < usable for w in gc_slots), (fname, usable, gc_slots)
                 sites.append((ret_off, frame_bytes, saved_mask, False, gc_rm, 0, gc_slots, []))
+        if target_abi == 2:
+            assert saved_mask & ~0xF0C8 == 0, fname
+            for _, frame, saved, _, gc, ptr, gc_slots, ptr_slots in sites:
+                assert (saved | gc | ptr) & ~0xF0C8 == 0, fname
+                assert usable_frame_bytes(frame, saved, 1) >= 32, fname
+                assert all(slot >= 4 for slot in gc_slots + ptr_slots), fname
         decoded[fname] = (fn_size, fn_flags, frame_bytes, saved_mask, sites)
 
         # Cross-check every call site's ret_off 1:1 against llvm-objdump post-call PCs
@@ -934,10 +943,10 @@ def decode_msm1_stackmap(sm_bytes, fn_relocs, expected_abi, parsed_objdump):
     return decoded
 
 
-def verify_real_elf(data, path, objdump, disasm_out):
-    assert data[:7] == b"\x7fELF\x02\x01\x01"
+def stackmap_elf_sections(data, machine):
+    assert data[:8] == b"\x7fELF\x02\x01\x01\x03"  # ELFOSABI_GNU for SHF_GNU_RETAIN
     e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
-    assert (e_type, e_machine, e_version) == (1, 62, 1), (e_type, e_machine, e_version)
+    assert (e_type, e_machine, e_version) == (1, machine, 1), (e_type, e_machine, e_version)
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
     assert (e_shentsize, e_shnum, e_shstrndx) == (64, 13, 10), (e_shentsize, e_shnum, e_shstrndx)
@@ -957,12 +966,60 @@ def verify_real_elf(data, path, objdump, disasm_out):
         ".symtab", ".strtab", ".shstrtab",
         "mlf_stackmap", ".rela.mlf_stackmap",
     ], names
-    # .note.GNU-stack must have flags=0, size=0; .text align=16; mlf_stackmap align=8, SHF_ALLOC|SHF_WRITE.
-    assert shdrs[1][8] == 16, shdrs[1]
     assert shdrs[4][2] == 0 and shdrs[4][5] == 0, shdrs[4]
-    assert shdrs[11][1] == 1 and shdrs[11][2] == 3 and shdrs[11][8] == 8, shdrs[11]
+    # The stack map needs SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN.
+    assert shdrs[11][1] == 1 and shdrs[11][2] == 0x200003 and shdrs[11][8] == 8, shdrs[11]
     assert shdrs[12][1] == 4 and shdrs[12][6] == 8 and shdrs[12][7] == 11, shdrs[12]
 
+    return shdrs
+
+
+def verify_elf_retention(out_dir):
+    # Digests from the pre-retain writers (a31a0344), for a single RET.
+    plain = {
+        "x86_64": (62, "a2e9d62f7808f4982ed25283879de71537feab02a0640c3a8545759b72101fdb"),
+        "aarch64": (183, "87b6fe3fbcfb5fafcd2b547f2eb8e4b945bf59272aec2ed2d6190b99738f95dd"),
+    }
+    for arch, (machine, digest) in plain.items():
+        leaf = (out_dir / f"plain-{arch}.o").read_bytes()
+        assert leaf[7] == 0 and hashlib.sha256(leaf).hexdigest() == digest, arch
+        obj = out_dir / f"retain-{arch}.o"
+        data = obj.read_bytes()
+        sections = stackmap_elf_sections(data, machine)
+        start, size = sections[11][4:6]
+        assert size >= 32 and struct.unpack_from("<I", data, start)[0] == 0x4D534D31
+
+        if platform.system() != "Linux" or platform.machine() != arch:
+            continue
+        # Match the runtime's weak references. Disable implicit retention by
+        # __start/__stop so a missing SHF_GNU_RETAIN also fails on GNU ld.
+        probe = """
+#include <stdint.h>
+extern const char __start_mlf_stackmap[] __attribute__((weak));
+extern const char __stop_mlf_stackmap[] __attribute__((weak));
+int main(void) {
+    uintptr_t lo = (uintptr_t)__start_mlf_stackmap;
+    uintptr_t hi = (uintptr_t)__stop_mlf_stackmap;
+    return !(lo && hi > lo && hi - lo == EXPECTED_BYTES);
+}
+"""
+        cc = shutil.which("clang") or "cc"
+        linkers = [ld for ld in ("bfd", "lld") if shutil.which("ld." + ld)]
+        for ld in linkers or [None]:
+            exe = out_dir / f"retain-{ld or 'default'}"
+            select = [f"-fuse-ld={ld}"] if ld else []
+            subprocess.run(
+                [cc, *select, "-Wl,--gc-sections,-z,start-stop-gc", obj,
+                 f"-DEXPECTED_BYTES={size}", "-x", "c", "-", "-o", exe],
+                input=probe, text=True, check=True,
+            )
+            subprocess.run([exe], check=True)
+            print(f"PASS {exe.name}: {size} bytes of mlf_stackmap after --gc-sections")
+
+
+def verify_real_elf(data, path, objdump, disasm_out):
+    shdrs = stackmap_elf_sections(data, 62)
+    assert shdrs[1][8] == 16, shdrs[1]
     sym_off, sym_size, _, sym_info = shdrs[8][4], shdrs[8][5], shdrs[8][6], shdrs[8][7]
     str_off, str_size = shdrs[9][4], shdrs[9][5]
     strtab = data[str_off : str_off + str_size]

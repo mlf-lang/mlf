@@ -665,7 +665,12 @@ emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType co
         else do
           out <- newByteArray total 0
           putElf64Header out machine shOff
-          if hasSm then putHalf out 60 numSections else ioReturn ()
+          if hasSm
+            then do
+              -- GNU ld honors SHF_GNU_RETAIN only with a GNU-compatible OSABI.
+              writeByteArray out 7 3
+              putHalf out 60 numSections
+            else ioReturn ()
           case payload of
             ElfArm64 words _ -> putCode out (textOff + codeSize) words
             ElfX86_64 code -> X64F.writeCodeToByteArray out textOff code
@@ -705,7 +710,9 @@ emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType co
               putSectionHeader out (shOff + 640) 98 3 0 shstrOff shstrSize 0 0 1 0
               if hasSm
                 then do
-                  putSectionHeader out (shOff + 704) 108 1 3 smOff smSize 0 0 8 0
+                  -- SHF_WRITE | SHF_ALLOC | SHF_GNU_RETAIN. Keep the map even
+                  -- when references to __start and __stop do not retain it.
+                  putSectionHeader out (shOff + 704) 108 1 0x200003 smOff smSize 0 0 8 0
                   putSectionHeader out (shOff + 768) 121 4 0x40 smRelaOff smRelaSize 8 11 8 24
                 else ioReturn ()
               ioReturn (Right out)

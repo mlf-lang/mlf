@@ -1359,28 +1359,15 @@ compactInlineRegMask targetAbi mask =
     else
       if targetAbi == smAbiWin64
         then
-          let allowed =
-                orInt
-                  (shiftLInt 1 3)
-                  ( orInt
-                      (shiftLInt 1 5)
-                      ( orInt
-                          (shiftLInt 1 6)
-                          (orInt (shiftLInt 1 7) (orInt (shiftLInt 1 12) (orInt (shiftLInt 1 13) (orInt (shiftLInt 1 14) (shiftLInt 1 15)))))
-                      )
-                  )
-           in if andInt mask allowed /= mask
-                then Nothing
-                else
-                  let c0 = if andInt mask (shiftLInt 1 3) /= 0 then 0x01 else 0
-                      c1 = if andInt mask (shiftLInt 1 5) /= 0 then orInt c0 0x02 else c0
-                      c2 = if andInt mask (shiftLInt 1 6) /= 0 then orInt c1 0x04 else c1
-                      c3 = if andInt mask (shiftLInt 1 7) /= 0 then orInt c2 0x08 else c2
-                      c4 = if andInt mask (shiftLInt 1 12) /= 0 then orInt c3 0x10 else c3
-                      c5 = if andInt mask (shiftLInt 1 13) /= 0 then orInt c4 0x20 else c4
-                      c6 = if andInt mask (shiftLInt 1 14) /= 0 then orInt c5 0x40 else c5
-                      c7 = if andInt mask (shiftLInt 1 15) /= 0 then orInt c6 0x80 else c6
-                   in Just c7
+          -- Compact bit 1 belongs to RBP in the decoder and stays clear.
+          -- RBX maps to bit 0, RSI/RDI to 2..3 and R12..R15 to 4..7.
+          if validMask targetAbi mask
+            then
+              let rbxBit = unsignedShiftRInt (andInt mask 0x08) 3
+                  indexBits = unsignedShiftRInt (andInt mask 0xC0) 4
+                  highBits = unsignedShiftRInt (andInt mask 0xF000) 8
+               in Just (orInt rbxBit (orInt indexBits highBits))
+            else Nothing
         else
           -- Arm64 bits 0..7 (X19..X26) fit inline. X27 and X28 need overflow.
           if mask >= 0 && mask <= 255
@@ -1807,11 +1794,11 @@ validFlags abi final flags =
           (abi == smAbiDarwinArm64 || abi == smAbiLinuxAapcs64)
             && (flags == orInt fnFlagArm64 fnFlagHasFP || (L.not final && flags == fnFlagArm64))
 
--- The decoder admits RBP in the Win64 mask. The allocator still reserves
--- it as FP (its narrower allocatable callee-saved mask is 0xF0C8).
+-- Win64 always uses RBP as the frame pointer. It cannot carry a root
+-- or occupy an additional slot in the callee-saved register mask.
 validMask :: Int -> Int -> Bool
 validMask abi mask =
-  let allowed = if abi == smAbiSysV64 then 0xF028 else if abi == smAbiWin64 then 0xF0E8 else 0x03FF
+  let allowed = if abi == smAbiSysV64 then 0xF028 else if abi == smAbiWin64 then 0xF0C8 else 0x03FF
    in andInt mask allowed == mask
 
 -- mlf_sm_usable_frame_bytes excludes the return address and saved
@@ -1832,6 +1819,8 @@ validSiteFields (SitePackCtx abi forceExt frame hdrFlags hdrSaved) (CallSiteDesc
       effectiveFlags = if ext then orInt hdrFlags flags else hdrFlags
       effectiveSaved = if ext then saved else hdrSaved
       usable = usableFrameBytes bytes effectiveFlags effectiveSaved
+      -- The Win64 callee owns the first four words at every call.
+      minSlot = if abi == smAbiWin64 then 32 else 0
       validFrame =
         bytes
           > 0
@@ -1840,13 +1829,13 @@ validSiteFields (SitePackCtx abi forceExt frame hdrFlags hdrSaved) (CallSiteDesc
           && andInt bytes 15
           == 0
           && usable
-          >= 0
+          >= minSlot
           && (ext || bytes == frame)
           && validFlags abi True flags
           && validFlags abi True effectiveFlags
       roots = orInt gc ptr
       validRegs = validMask abi saved && validMask abi roots && andInt gc ptr == 0
-      inside off = off >= 0 && off < usable && andInt off 7 == 0
+      inside off = off >= minSlot && off < usable && andInt off 7 == 0
       validRange = lo == hi || (lo < hi && inside lo && hi <= usable && andInt hi 7 == 0)
    in validFrame && validRegs && validRange && L.all inside gcSlots && L.all inside ptrSlots
 
