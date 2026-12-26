@@ -229,12 +229,14 @@ jobs:
           name: candidate-macos-arm64
           path: .mlf-build/shared-candidate/
           compression-level: 0
+          overwrite: true
           retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: candidate-macos-arm64-diagnostics
           include-hidden-files: true
+          overwrite: true
           path: |
             .mlf-build/build-report.json
             .mlf-build/prerequisites/compiler-tests/build-report.json
@@ -317,6 +319,7 @@ jobs:
           name: candidate-linux-x64
           path: .mlf-build/shared-candidate/
           compression-level: 0
+          overwrite: true
           retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         id: win64_seed_upload
@@ -331,6 +334,7 @@ jobs:
         with:
           name: candidate-linux-x64-diagnostics
           include-hidden-files: true
+          overwrite: true
           path: |
             .mlf-build/build-report.json
             .mlf-build/prerequisites/compiler-tests/build-report.json
@@ -555,12 +559,14 @@ jobs:
         with:
           name: release-macos-arm64
           path: .mlf-build/release/*.tar.gz
+          overwrite: true
           retention-days: 30
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: sdk-smoke-macos-arm64
           path: .mlf-build/release/smoke-framework*.json*
+          overwrite: true
           retention-days: 14
   linux-package:
     if: inputs.build_packages
@@ -613,12 +619,14 @@ jobs:
         with:
           name: release-linux-x64
           path: .mlf-build/release/*.tar.gz
+          overwrite: true
           retention-days: 30
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: sdk-smoke-linux-x64
           path: .mlf-build/release/smoke-framework*.json*
+          overwrite: true
           retention-days: 14
   windows-bootstrap:
     needs: [metadata, linux-candidate]
@@ -691,6 +699,7 @@ jobs:
         with:
           name: windows-bootstrap-diagnostics
           include-hidden-files: true
+          overwrite: true
           path: |
             .mlf-build/test-framework/
             .mlf-build/windows-native/**/*.json
@@ -742,12 +751,14 @@ jobs:
         with:
           name: release-windows-x64
           path: .mlf-build/windows-release/*.zip
+          overwrite: true
           retention-days: 30
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: windows-release-diagnostics
           include-hidden-files: true
+          overwrite: true
           path: |
             .mlf-build/test-framework/
             .mlf-build/windows-evidence/**/*.json
@@ -791,6 +802,7 @@ jobs:
           name: benchmark-game-macos-arm64
           include-hidden-files: true
           compression-level: 0
+          overwrite: true
           retention-days: 30
           path: |
             .mlf-build/benchmark-game/
