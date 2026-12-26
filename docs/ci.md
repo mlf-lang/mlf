@@ -80,8 +80,8 @@ honor `ci:skip` and treat all other label changes as unrelated. The separate
 [formatter workflow](../.github/workflows/formatter-compatibility.yml) runs
 on pushes to `main`, on a daily schedule and by manual dispatch.
 
-Required PR and merge-queue jobs use Linux or Windows. Main pushes and
-non-Windows-only manual runs also run `native-runtime` and `async-language`
+Required PR, merge-queue, and main-push jobs use Linux or Windows.
+Non-Windows-only manual runs also run `native-runtime` and `async-language`
 on macOS. On a main push, `frozen-build-benchmark` records that the
 [dedicated workflow](#frozen-build-trends-and-qualification) measures the
 trend. **PR gate** checks this job without waiting for the trend result.
@@ -645,10 +645,10 @@ are historical observations, not measurements of the new complete graph.
 
 The required Linux native-runtime job has a fifteen-minute limit and retains its
 log, task plans and results in `native-runtime-evidence-ubuntu-24.04`.
-Main/manual macOS runs retain the equivalent `native-runtime-evidence-macos-15`,
+Manual macOS runs retain the equivalent `native-runtime-evidence-macos-15`,
 and the static lifecycle logs also remain in the full package campaign evidence.
 Async language receipts use `async-language-evidence-ubuntu-24.04` and, on
-main/manual macOS runs, `async-language-evidence-macos-15`. Windows retains its task plans and results
+manual macOS runs, `async-language-evidence-macos-15`. Windows retains its task plans and results
 alongside the runtime verification report. Full qualification artifacts retain
 their original build reports, primary verification receipts, coverage and
 diagnostics. Bootstrap timing artifacts record the seed generation; benchmark
