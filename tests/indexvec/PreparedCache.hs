@@ -320,6 +320,12 @@ b2cRetentionAndFramingChecks = do
     (Q.preparedKeyField (-1) sampleKey == sampleF6 && Q.preparedKeyField minBound sampleKey == sampleF6)
   check "frameKeyFast rejects negative limits directly even on empty KeyFields"
     (not (present (Q.frameKeyFast (-1) (Q.KeyFields []))) && not (present (Q.frameKeyFast minBound (Q.KeyFields []))) && present (Q.frameKeyFast 0 (Q.KeyFields [])))
+  -- The first field is "6:member". Only its full admission demands the name.
+  let partial = Q.memberKey Q.KeyScope (errorWithoutStackTrace "name", T.Nothing, T.SIntLit 1)
+      admits limit = present (Q.frameKeyFast limit partial)
+  check "short member header leaves name lazy" (not (admits 0) && not (admits 7))
+  atName <- try (evaluate (admits 8)) :: IO (Either SomeException Bool)
+  check "exact member header demands name" (either displayException show atName == "name")
   check "maxBound limit admits normally without overflow"
     (Q.preparedKeyField maxBound sampleKey == sampleInline && Q.preparedKeyField (maxBound - 1) sampleKey == sampleInline)
   -- 4b. P1 regression: F6 spill preserves exact first-error precedence for KeyScope and KeyOwnedScope
