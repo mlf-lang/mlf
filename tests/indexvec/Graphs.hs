@@ -1573,7 +1573,8 @@ datatypeChecks = do
   let decl name constructor children = T.DataDecl name []
         [T.ConstructorDecl constructor [T.Applied child [] | child <- children]]
       ds = [decl "Z" "MkZ" ["A","B"],decl "B" "MkB" ["A"],
-            decl "Unused" "MkUnused" [],decl "A" "MkA" ["B"]]
+            decl "Unused" "MkUnused" [],decl "A" "MkA" ["B"],
+            decl "Top" "MkTop" ["L","R"],decl "R" "MkR" ["B"],decl "L" "MkL" ["A"]]
       names groups = map (H.unpack . Data.datatypeName) groups
   case CQ.prepareData ds of
     T.Left err -> error (H.unpack err)
@@ -1602,6 +1603,22 @@ datatypeChecks = do
         ["A","B","Unused"] (select (T.SWantedRefs "Unused" []) [("p",T.XCon "B" [])])
       check "ordinary term names cannot introduce file datatype roots"
         [] (select (T.SApp (T.SVar "MkZ") (T.SVar "Unused")) [])
+      let con n = T.XCon n []
+          both label expected ty = do
+            let schemes = [("p",ty)]
+            check (label ++ " (declaration)") expected (names (CQ.requiredDataIn inventory [] schemes))
+            check (label ++ " (file)") expected (select (T.SVar "value") schemes)
+          forallTy = T.XForall (T.XTyVar 0)
+          diamond = ["A","B","L","R","Top"]
+      both "diamond shares a recursive component" diamond (con "Top")
+      both "unknown and repeated roots still visit every argument" ["A","B","L","R","Unused","Z"]
+        (forallTy (con "Unused") (T.XArrow (con "Z")
+          (T.XApply (T.XCon "External" [con "L"]) (T.XCon "B" [con "R",con "L"]))))
+      let deep step = foldl step (con "Top") (replicate 16000 (con "A"))
+      both "deep quantifier bounds" diamond (deep forallTy)
+      both "left-nested arrows" diamond (deep T.XArrow)
+      both "wide arguments before an arrow result" diamond
+        (T.XArrow (T.XCon "External" (replicate 16000 (con "B"))) (con "Top"))
 
 -- Both query consumers give the last occurrence priority. Exercise adjacent
 -- and separated scopes, including two different masks on the same environment.
