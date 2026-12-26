@@ -168,6 +168,7 @@ main = do
       fileQueryReuse shared (directory ++ "/crate")
       mutualOrder (directory ++ "/mutual")
       typedInputs
+      scopeMemo
       scopeTransitions (directory ++ "/scope")
       expectedReads
       directFinishReads
@@ -2032,6 +2033,57 @@ mutualOrder directory = do
   check "standalone source-ordered group" (Q.inferredCount legacy == 1)
   putStrLn "PASS source-order member slots with distinct recursive calling conventions"
 
+
+-- A large scope, two distinct read orders, and a changed provider. The
+-- wire hash is the oracle; inspect both slots to distinguish reuse from
+-- recomputing the same digest and to verify promotion on a second hit.
+scopeMemo = do
+  let inventory = Wire.VNode 422 (replicate 65 (Wire.VText (fromString (replicate 280 'x'))))
+      provider name c = G.QueryNode name (fromString (replicate 64 c)) [] T.Nothing
+      a = provider "a" 'a'
+      b = provider "b" 'b'
+      c = provider "b" 'c'
+      scope nodes = CG.scopeValue inventory (map G.edge nodes)
+      ab = scope [a,b]
+      ba = scope [b,a]
+      changed = scope [a,c]
+      step m v = CG.hashRebuiltMemo False m v >>= expect
+      slots (CG.RebuiltMemo pin first second) =
+        [d | T.Just (CG.RebuiltHash _ d) <- [pin, first, second]]
+  [ha,hb,hc] <- mapM (\v -> CG.hashRebuiltValue v >>= expect) [ab,ba,changed]
+  (h1,m1) <- step CG.emptyRebuiltMemo ab
+  (h2,m2) <- step m1 ba
+  (empty,m3) <- CG.hashRebuiltMemo True m2 (Wire.VNode 422 []) >>= expect
+  (hit,m4) <- step m3 ab
+  (h3,m5) <- step m4 changed
+  check "scope MRU pins empty, promotes the second hit and evicts the older order"
+    (length (nub [ha,hb,hc]) == 3 && [h1,h2,hit,h3] == [ha,hb,ha,hc]
+      && slots m3 == [empty,hb,ha] && slots m4 == [empty,ha,hb] && slots m5 == [empty,hc,ha])
+  -- Only the cached result can return the marker. Never publish this test slot.
+  let marked = CG.RebuiltMemo T.Nothing (T.Just (CG.RebuiltHash ba hb)) (T.Just (CG.RebuiltHash ab "hit"))
+  (marker,promoted) <- step marked ab
+  check "large exact scope takes the hit path" (marker == "hit" && slots promoted == ["hit",hb])
+  forM_ [Wire.VNode 422 (replicate 512 (Wire.VText "")),
+         Wire.VNode 422 [Wire.VText (fromString (replicate 65537 's'))]] $ \large -> do
+    fresh <- CG.hashRebuiltValue large >>= expect
+    (actual,m) <- step m5 large
+    check "retention limits do not change admission or evict either slot" (fresh == actual && slots m == slots m5)
+  -- As in ReplayOrdinary, discard the speculative session and memo together.
+  start <- G.beginMemory "scope-memo" >>= expect
+  let replay (memo,session) i = do
+        let key = G.key "Scope" (fromString (show i))
+            (value,edges,want,old) = if odd i then (ab,[G.edge a,G.edge b],ha,hc)
+                                      else (changed,[G.edge a,G.edge c],hc,ha)
+        ((_,trial),discarded) <- CG.recordScopeMemo False memo key [G.edge b,G.edge a] ba session >>= expect
+        ((node,accepted),kept) <- CG.recordScopeMemo False memo key edges value session >>= expect
+        check "replay uses committed slots and records only the current ordered reads"
+          (slots discarded == [empty,hb,old] && slots kept == [empty,want,old]
+            && G.nodeHash node == want && G.nodeKey node == key && G.nodeReads node == edges
+            && M.size (G.currentNodes accepted) == i && M.size (G.currentNodes trial) == i
+            && M.size (G.currentNodes session) == i-1)
+        pure (kept,accepted)
+  _ <- foldM replay (m5,start) [1..38 :: P.Int]
+  putStrLn "PASS bounded two-entry scope memo, ordered reads and trial rollback"
 
 -- Keep another empty group live while f acquires and loses a candidate.
 -- Both transitions must recompute f; identical following runs must reuse it.
