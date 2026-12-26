@@ -11,6 +11,7 @@
 
 module Bootstrap.InferenceUnit where
 
+import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CompilerCore as Compiler
 import qualified Bootstrap.Constraint as Constraint
@@ -20,6 +21,7 @@ import qualified Bootstrap.Desugar as Desugar
 import qualified Bootstrap.Elaborate as Elaborate
 import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.Graph as Graph
+import qualified Bootstrap.GroundProofEdit as Edit
 import qualified Bootstrap.ImportedRoot as Imported
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
@@ -1586,6 +1588,54 @@ groundPlainSpineOperand root =
       start = [root]
    in seq start (visit start)
 
+-- Restoration may wrap every nonfinal dictionary in a type abstraction
+-- and application after the first check. Reserve those levels even when
+-- the grouped root will keep its original binder placement.
+groundCheckGroup members = case members of
+  [(_, (_, Nothing, SBindDictionaries labels _))] ->
+    let count = length labels
+     in if count > Wire.maxDepth Wire.defaultLimits / 2
+          then id
+          else groundCheckTermFrom (1 + 2 * max 0 (count - 1))
+  _ -> groundCheckTerm
+
+groundCheckTerm = groundCheckTermFrom 1
+
+-- At this point the declaration, binders and all compact forms have
+-- their final shape. Map lazily so the checker demands a single node
+-- at a time. The strict depth cursor retains no chain of ancestors.
+-- Each proof starts one level below its XTypeApp. Check the raw height
+-- before regrouping and the conservative forest height afterwards.
+groundCheckTermFrom start root =
+  let limit = Wire.maxDepth Wire.defaultLimits
+      proof d p =
+        if not (Edit.nestedComposition p)
+          then p
+          else case Edit.scanProof True Edit.ignoreText limit d p Edit.unbounded Edit.unbounded of
+            Just (_, _, Edit.Block high 0 result) -> if high - 1 <= limit - d then result else p
+            _ -> p
+      visit depth term =
+        if depth >= limit
+          then term
+          else
+            let d = depth + 1
+                binding (name, ty, rhs) = (name, ty, visit (d + 2) rhs)
+                branch (XAlternative pat rhs) = XAlternative pat (visit (d + 2) rhs)
+             in seq
+                  d
+                  ( case term of
+                      XAbs name ty body -> XAbs name ty (visit d body)
+                      XTypeAbs v ty body -> XTypeAbs v ty (visit d body)
+                      XTypeApp value p -> XTypeApp (visit d value) (proof d p)
+                      XApp a b -> XApp (visit d a) (visit d b)
+                      XLet name a b -> XLet name (visit d a) (visit d b)
+                      XLetRec rows body -> XLetRec (map binding rows) (visit d body)
+                      XCase a ty rows -> XCase (visit d a) ty (map branch rows)
+                      XWithData decls body -> XWithData decls (visit d body)
+                      _ -> term
+                  )
+   in visit start root
+
 -- Recover the whole instantiation spine before building individual
 -- XTypeApps. A compact call still carries each operand and its exact proof.
 sealGroundSpine allowPhantomEvidence gamma state root =
@@ -1893,7 +1943,7 @@ groundSealUsing closeArgument allowPhantomEvidence gamma state term = case term 
         _ -> do x <- groundSealUsing closeArgument allowPhantomEvidence gamma state f; y <- groundSealUsing closeArgument allowPhantomEvidence gamma state a; Right (XApp x y)
       _ -> do x <- groundSealUsing closeArgument allowPhantomEvidence gamma state f; y <- groundSealUsing closeArgument allowPhantomEvidence gamma state a; Right (XApp x y)
   GroundProjectionApplication name rows -> sealGroundProjection allowPhantomEvidence gamma state name rows
-  GroundBoundUse body -> mapEither (\term -> X.instantiate term XElim) (groundSealUsing closeArgument allowPhantomEvidence gamma state body)
+  GroundBoundUse _ -> sealGroundUses closeArgument allowPhantomEvidence gamma state term
   GroundCoerce name ty body ->
     let peel acc node = case node of
           GroundCoerce cName cTy inner -> do
@@ -1912,13 +1962,7 @@ groundSealUsing closeArgument allowPhantomEvidence gamma state term = case term 
           ensure (groundInnerRepFrom True state leaf) "ground coercion inner representation"
           sealedLeaf <- groundSealUsing closeArgument allowPhantomEvidence gamma state leaf
           Right (foldlStrict wrap sealedLeaf frames)
-  GroundTypeUse body argument -> do
-    value <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
-    ty <- closeArgument state argument
-    let proof = case ty of
-          XBot -> if allowPhantomEvidence then XElim else X.typeApplication ty
-          _ -> X.typeApplication ty
-    Right (X.instantiate value proof)
+  GroundTypeUse _ _ -> sealGroundUses closeArgument allowPhantomEvidence gamma state term
   GroundConstructor name arguments -> mapEither (XConstructor name) (traverseEither (closeArgument state) arguments)
   GroundCase scrutinee _ _ result alternatives -> do
     subject <- groundSealUsing closeArgument allowPhantomEvidence gamma state scrutinee
@@ -1963,6 +2007,30 @@ groundSealUsing closeArgument allowPhantomEvidence gamma state term = case term 
     result <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
     Right (XLetRec members result)
   GroundWanted _ _ resolve -> resolve gamma state
+
+-- Close the head first, then the type arguments from inside out. Keep
+-- the original association until the surrounding wire depth is known.
+sealGroundUses closeArgument allow gamma state root =
+  let collect term pending = case term of
+        GroundTypeUse body arg -> let more = Just arg : pending in seq more (collect body more)
+        GroundBoundUse body -> let more = Nothing : pending in seq more (collect body more)
+        _ -> case groundSealUsing closeArgument allow gamma state term of
+          Left why -> Left why
+          Right value -> case value of
+            XTypeApp body previous -> apply body previous pending
+            _ -> apply value XRefl pending
+      apply body previous pending = case pending of
+        [] -> Right (XTypeApp body previous)
+        step : rest ->
+          let push proof = let joined = X.compose previous proof in seq joined (apply body joined rest)
+           in case step of
+                Nothing -> push XElim
+                Just argument -> case closeArgument state argument of
+                  Left why -> Left why
+                  Right ty -> case ty of
+                    XBot -> push (if allow then XElim else X.typeApplication ty)
+                    _ -> push (X.typeApplication ty)
+   in collect root []
 
 groundApply f a = case f of
   GroundCon name args -> GroundCon name (append args [a])
@@ -2230,8 +2298,10 @@ groundUse state binding = case binding of
   -- slots keep their links to the surrounding monomorphic environment.
   Just (GroundGeneric name slots ty) ->
     let fresh (found, term, before) i =
-          let (hole, next) = groundFresh before
-           in (IM.insert i hole found, GroundTypeUse term hole, next)
+          case groundFresh before of
+            (hole, next) ->
+              let updated = IM.insert i hole found; applied = GroundTypeUse term hole
+               in seq updated (seq applied (updated, applied, next))
         (images, term, after) = foldlStrict fresh (IM.empty, GroundLiteral (XVarTerm name), state) slots
         image t = case groundDeref state t of
           v@(GroundVar i) -> IM.findWithDefault v i images
@@ -3763,7 +3833,7 @@ groundIndexedUsing localLets known parameters members lowered = case (members, l
     (implementation, _) <- case localLets of
       GroundSingleUseLets -> groundConstructorBody True datatypes globals M.empty first written expected wanted prefix source
       _ -> groundSignedBody True localLets datatypes globals M.empty first wanted prefix source
-    fragment <- Open.check env ps (XLet (XName (length parameters) name) implementation (XConstructor "()" []))
+    fragment <- Open.check env ps (groundCheckTerm (XLet (XName (length parameters) name) implementation (XConstructor "()" [])))
     ensure
       ( case Open.bindings fragment of
           [(actual, ty)] -> eqString (X.nameHint actual) name && T.alphaEq expected ty
@@ -4688,7 +4758,7 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
     (expected, implementation) <- case (if null parameters then sourceProjection 1 rhs else Nothing) of
       Just proof -> Right proof
       Nothing -> infer
-    fragment <- Open.check env ps (XLet (XName count name) implementation (XConstructor "()" []))
+    fragment <- Open.check env ps (groundCheckGroup members (XLet (XName count name) implementation (XConstructor "()" [])))
     ensure
       ( case Open.bindings fragment of
           [(actual, ty)] -> eqString (X.nameHint actual) name && T.alphaEq expected ty
@@ -4797,7 +4867,7 @@ groundRecursiveGroupUsing selectRows known parameters members declarations expre
                 (sealed, next) <- groundConstructorBody False datatypes globals M.empty serial annotation ty wanted prefix rhs
                 Right ((binder, ty, sealed) : done, next)
         (reversed, _) <- foldM checkRow ([], first) rows
-        fragment <- Open.check env ps (XLetRec (reverse reversed) (XConstructor "()" []))
+        fragment <- Open.check env ps (groundCheckGroup members (XLetRec (reverse reversed) (XConstructor "()" [])))
         ensure
           ( eqList
               (\(n, ty) (m, other) -> X.equalName n m && T.alphaEq ty other)
@@ -5536,8 +5606,7 @@ prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatype
         (SProgram ds (SLetRec defs rest), registry) ->
           if M.null externalTypes
             then lowered
-            else
-              (SProgram ds (SDeclScope (map (\(n, _, _) -> M.get compareString n parameterIds) defs) (SLetRec defs rest)), registry)
+            else (SProgram ds (SDeclScope (map (\(n, _, _) -> M.get compareString n parameterIds) defs) (SLetRec defs rest)), registry)
         _ -> lowered
   Right (externalTypes, attached)
 

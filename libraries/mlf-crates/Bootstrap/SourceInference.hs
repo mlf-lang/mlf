@@ -777,7 +777,8 @@ finalCheckedTreeGeometry depthLimit term =
   finalTreeBounds
     depthLimit
     ( \chargeText maxDepth ->
-        finalGeometryWalkUsing
+        finalGeometryScan
+          True
           True
           True
           False
@@ -831,8 +832,7 @@ applicationGeometryUsing spines fields chargeText nodeLimit workLimit = case fie
             let save d n w =
                   if n > nodeLimit || w > workLimit
                     then Nothing
-                    else
-                      let next = IM.insert i (d, n, w) seen in seq d (seq n (seq w (seq next (collect (i + 1) next rest))))
+                    else let next = IM.insert i (d, n, w) seen in seq d (seq n (seq w (seq next (collect (i + 1) next rest))))
              in case row of
                   Wire.VNode 87 [] -> save 2 2 2
                   Wire.VNode 70 [Wire.VNode 31 [Wire.VInt _, Wire.VText hint]] -> case chargeText hint (workLimit - 4) of
@@ -896,6 +896,142 @@ data GeometryFrame
   | GeometryTerm Int XTerm GeometryFrame
   | GeometryProof Int Bool XComputation GeometryFrame
   | GeometryAfterHead Int XTerm XTerm Int Int GeometryFrame
+  | GeometryFixed Int Int GeometryFrame
+  | GeometryText Int String GeometryFrame
+  | GeometryName Int XName GeometryFrame
+  | GeometryTypes [Edit.TypeStep] GeometryFrame
+  | GeometryRows Int (Int -> GeometryFrame)
+  | GeometryOpaque Bool GeometryFrame
+
+-- A row cursor only opens the next item after charging its predecessor.
+-- Lists, products and options have their own nodes in the wire grammar.
+geometryList :: forall a. (Int -> a -> GeometryFrame -> GeometryFrame) -> Int -> [a] -> GeometryFrame -> GeometryFrame
+geometryList item depth rows rest =
+  let pending values =
+        GeometryRows
+          (depth + 1)
+          ( \d -> case values of
+              [] -> rest
+              x : xs -> item d x (pending xs)
+          )
+   in GeometryFixed depth 1 (pending rows)
+
+geometryOptionalName depth name rest =
+  GeometryFixed
+    depth
+    1
+    (case name of Nothing -> rest; Just n -> GeometryName (depth + 1) n rest)
+
+geometryAlternative d (XAlternative pattern body) rest =
+  let child = d + 2
+      following = GeometryTerm (d + 1) body rest
+   in GeometryFixed
+        (d + 1)
+        2
+        ( case pattern of
+            XDefaultPattern value -> geometryOptionalName child value following
+            XConstructorPattern tag names ->
+              GeometryText child tag (geometryList geometryOptionalName child names following)
+        )
+
+geometryBinding d (name, ty, body) rest =
+  let next = d + 1
+   in GeometryFixed
+        d
+        1
+        (GeometryName next name (GeometryTypes [Edit.TypeAt next ty] (GeometryTerm next body rest)))
+
+geometryField d field rest =
+  let next = d + 1
+      sub f more = GeometryRows next (\level -> geometryField level f more)
+   in GeometryFixed
+        d
+        1
+        ( case field of
+            Parameter name -> GeometryText next name rest
+            Function a b -> sub a (sub b rest)
+            Application a b -> sub a (sub b rest)
+            Applied name fields -> GeometryText next name (geometryList geometryField next fields rest)
+            Quantified name k body -> GeometryText next name (GeometryTypes [Edit.KindAt next k] (sub body rest))
+        )
+
+geometryData d declaration rest =
+  let next = d + 1
+      constructor level (ConstructorDecl tag fields) tail =
+        GeometryFixed level 1 (GeometryText (level + 1) tag (geometryList geometryField (level + 1) fields tail))
+      parameter level (name, kind) tail =
+        GeometryFixed level 1 (GeometryText (level + 1) name (GeometryTypes [Edit.KindAt (level + 1) kind] tail))
+      constructors cs = geometryList constructor next cs rest
+   in GeometryFixed
+        d
+        1
+        ( case declaration of
+            DataDecl name vs cs -> GeometryText next name (geometryList GeometryText next vs (constructors cs))
+            DataDeclK name vs cs -> GeometryText next name (geometryList parameter next vs (constructors cs))
+        )
+
+geometryProjection d rows selected rest =
+  let end = GeometryName d selected rest
+      raw level (name, _, result) tail =
+        let next = level + 1
+            optional = case result of
+              Nothing -> GeometryFixed next 1 tail
+              Just _ -> GeometryFixed (next + 2) 3 tail
+         in GeometryFixed level 1 (GeometryName next name (GeometryFixed (next + 1) 2 optional))
+      -- Collect backwards so a wide projection never retains one return
+      -- frame per column. The final row alone omits the result identity.
+      columns pending hints ids = case pending of
+        [(XName name hint, XTyVar a, Nothing)] -> Just (reverse (hint : hints), reverse (a : name : ids))
+        (XName name hint, XTyVar a, Just (XTyVar r)) : more ->
+          let hs = hint : hints; ns = r : a : name : ids
+           in seq hs (seq ns (columns more hs ns))
+        _ -> Nothing
+   in case columns rows [] [] of
+        Nothing -> geometryList raw d rows end
+        Just (hints, ids) -> case (Structure.packedColumn id hints, Structure.packedIntegers ids) of
+          (Just labels, Just integers) -> GeometryText d labels (GeometryText d integers end)
+          _ -> geometryList GeometryText d hints (geometryList (\level _ tail -> GeometryFixed level 1 tail) d ids end)
+
+-- Mirror instantiationColumns' choice of tag 93 or 95. The packed form
+-- charges one occurrence per distinct head and three UTF-8 strings.
+geometryOperands d rows rest =
+  let pack pending heads count tags codes literals = case pending of
+        [] -> do
+          types <- Structure.packedColumn id (reverse tags)
+          indices <- Structure.packedIntegers (reverse codes)
+          let arguments = Separate.pack (map showInt (reverse literals))
+          if stringUtf8Length arguments > 65536
+            then Nothing
+            else
+              Just
+                ( geometryList
+                    GeometryTerm
+                    d
+                    (map snd (reverse heads))
+                    (GeometryText d types (GeometryText d indices (GeometryText d arguments rest)))
+                )
+        (tag, result, arg) : more ->
+          let (head, literal) = case arg of XApp fn (XIntTerm i) -> (fn, Just i); _ -> (arg, Nothing)
+              emit index known size =
+                let code = index * 4 + (if result then 2 else 0)
+                 in case literal of
+                      Nothing -> pack more known size (tag : tags) (code : codes) literals
+                      Just i -> pack more known size (tag : tags) ((code + 1) : codes) (i : literals)
+           in case find (\(_, term) -> Structure.equalPackedHead 4 head term) heads of
+                Just (index, _) -> emit index heads count
+                Nothing ->
+                  if count < 16 && Structure.equalPackedHead 4 head head
+                    then emit count ((count, head) : heads) (count + 1)
+                    else Nothing
+      raw level (tag, _, arg) tail =
+        GeometryFixed
+          level
+          1
+          (GeometryText (level + 1) tag (GeometryFixed (level + 1) 1 (GeometryTerm (level + 1) arg tail)))
+      size = length rows
+   in case if size < 16 || size > 4096 then Nothing else pack rows [] 0 [] [] [] of
+        Just packed -> packed
+        Nothing -> geometryList raw d rows rest
 
 finalGeometryUsing spines stored chargeText maxDepth roots =
   finalGeometryWalk spines stored chargeText maxDepth (GeometryRoots roots)
@@ -940,196 +1076,248 @@ sameGeometryHead first other =
 -- each occurrence exactly as before.
 finalGeometryWalk = finalGeometryWalkUsing False
 
-finalGeometryWalkUsing repeatHeads spines stored chargeText maxDepth =
+finalGeometryWalkUsing = finalGeometryScan False
+
+data GeometryResult = Refused | Visited Int Int Bool
+
+finalGeometryScan canonical repeatHeads spines stored chargeText maxDepth initial budget credit dirty =
   let resume pending nodes work nested = case pending of
         GeometrySiblings depth parentThen fields rest -> visit depth parentThen fields rest nodes work nested
         GeometryRoots roots -> start roots nodes work nested
         GeometryTerm depth term rest -> visitTerm depth term rest nodes work nested
         GeometryProof depth parentThen proof rest -> visitProof depth parentThen proof rest nodes work nested
-        GeometryAfterHead depth head tail beforeNodes beforeWork rest ->
-          let size = beforeNodes - nodes
-              cost = beforeWork - work
-              -- Choose the repeat height before resuming. The ordinary walk is a
-              -- tail call even across a long spine of different application heads.
-              height =
-                if size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
-                  then 0
-                  else case tail of XApp _ _ -> geometryHeadHeight head; _ -> 0
-              matches height level value n w =
-                if size >= n || cost >= w || level < 1 || level > maxDepth || height > maxDepth - level
-                  then visitTerm level value rest n w nested
-                  else case value of
-                    XApp next more ->
-                      if sameGeometryHead head next
-                        then
-                          let nextLevel = level + 1; left = n - 1 - size; available = w - 1 - cost
-                           in seq nextLevel (seq left (seq available (matches height nextLevel more left available)))
-                        else visitTerm level value rest n w nested
-                    _ -> visitTerm level value rest n w nested
-           in if height <= 0
-                then visitTerm depth tail rest nodes work nested
-                else matches height depth tail nodes work
-      start roots nodes work nested = case roots of
-        [] -> Just nested
-        (depth, parentThen, fields) : rest -> visit depth parentThen fields (GeometryRoots rest) nodes work nested
-      -- This cursor receives the immutable checked term. Off the supported
-      -- path, resume on its exact wire projection with the same remaining
-      -- budgets. Scalar payloads and binder IDs retain ordinary wire demand.
-      visitTerm depth term rest nodes work nested =
-        if nodes <= 0 || work <= 0 || depth > maxDepth
-          then Nothing
-          else
-            let d = depth + 1; n = nodes - 1; w = work - 1
-             in case term of
-                  XLet name a b ->
-                    seq
-                      nested
-                      ( visit
-                          d
-                          False
-                          [Structure.toXName name]
-                          (GeometryTerm d a (GeometryTerm d b rest))
-                          n
-                          w
-                          nested
-                      )
-                  XAbs name ty body ->
-                    seq
-                      nested
-                      ( visit
-                          d
-                          False
-                          [Structure.toXName name, Structure.toXType ty]
-                          (GeometryTerm d body rest)
-                          n
-                          w
-                          nested
-                      )
-                  XApp a b ->
-                    seq
-                      nested
-                      ( visitTerm
-                          d
-                          a
-                          (if repeatHeads then GeometryAfterHead d a b n w rest else GeometryTerm d b rest)
-                          n
-                          w
-                          nested
-                      )
-                  XTypeApp a proof -> seq nested (visitTerm d a (GeometryProof d False proof rest) n w nested)
-                  XVarTerm name ->
-                    if nodes >= 4 && work >= 4 && depth >= 0 && maxDepth - depth >= 2
+        GeometryRows d open -> resume (open d) nodes work nested
+        GeometryFixed high count rest ->
+          if nodes < count || work < count || high < 0 || high > maxDepth
+            then Refused
+            else resume rest (nodes - count) (work - count) nested
+        GeometryText d text rest -> pay d 1 text rest nodes work nested
+        GeometryName d name rest ->
+          if nodes < 3 || work < 3 || d < 0 || d >= maxDepth
+            then Refused
+            else case name of XName _ hint -> pay (d + 1) 3 hint rest nodes work nested
+        GeometryTypes steps rest -> types steps rest nodes work nested
+        GeometryOpaque saved rest -> resume rest nodes work saved
+        GeometryAfterHead depth head tail beforeNodes beforeWork rest -> afterHead depth head tail beforeNodes beforeWork rest nodes work nested
+      afterHead depth head tail beforeNodes beforeWork rest nodes work nested =
+        let size = beforeNodes - nodes
+            cost = beforeWork - work
+            -- Choose the repeat height before resuming. The ordinary walk is a
+            -- tail call even across a long spine of different application heads.
+            height =
+              if not repeatHeads || size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
+                then 0
+                else case tail of XApp _ _ -> geometryHeadHeight head; _ -> 0
+            matches height level value n w =
+              if size >= n || cost >= w || level < 1 || level > maxDepth || height > maxDepth - level
+                then visitTerm level value rest n w nested
+                else case value of
+                  XApp next more ->
+                    if sameGeometryHead head next
                       then
-                        seq
-                          stored
-                          ( seq
-                              nested
-                              ( case name of
-                                  XName _ hint -> case chargeText hint (work - 4) of
-                                    Nothing -> Nothing
-                                    Just available -> resume rest (nodes - 4) available nested
-                              )
-                          )
-                      else visit depth False [Structure.toXTerm term] rest nodes work nested
-                  _ -> visit depth False [Structure.toXTerm term] rest nodes work nested
-      -- Then schedules its right proof after its left. Unary proof nodes have
-      -- no siblings. Neither path changes proof grouping or constructs a term.
-      visitProof depth parentThen proof rest nodes work nested =
-        if nodes <= 0 || work <= 0 || depth > maxDepth
-          then Nothing
+                        let nextLevel = level + 1; left = n - 1 - size; available = w - 1 - cost
+                         in seq nextLevel (seq left (seq available (matches height nextLevel more left available)))
+                      else visitTerm level value rest n w nested
+                  _ -> visitTerm level value rest n w nested
+         in if height <= 0
+              then visitTerm depth tail rest nodes work nested
+              else matches height depth tail nodes work
+      start roots nodes work nested = case roots of
+        [] -> Visited nodes work nested
+        (depth, parentThen, fields) : rest -> visit depth parentThen fields (GeometryRoots rest) nodes work nested
+      pay high count text rest nodes work nested =
+        if nodes < count || work < count || high < 0 || high > maxDepth
+          then Refused
+          else case chargeText text (work - count) of
+            Nothing -> Refused
+            Just paid -> resume rest (nodes - count) paid nested
+      types steps rest nodes work nested =
+        case Edit.measureTypes chargeText maxDepth steps nodes work 0 of
+          Edit.TypeLimit -> Refused
+          Edit.Measured left paid _ -> resume rest left paid nested
+      -- An inline child returns the same residual budget a suspended
+      -- sibling would receive. No subtree is re-read at the depth cut.
+      nameBudget d (XName _ hint) nodes work =
+        if nodes < 3 || work < 3 || d >= maxDepth then Nothing else chargeText hint (work - 3)
+      bodyAfterType d ty body rest n w nested =
+        case Edit.measureType chargeText maxDepth d ty [] n w 0 of
+          Edit.TypeLimit -> Refused
+          Edit.Measured left paid _ -> visitTerm d body rest left paid nested
+      bindings d bs body rest n w nested = case bs of
+        [] -> visitTerm d body rest n w nested
+        (name, ty, rhs) : more ->
+          let next = d + 2
+           in case nameBudget next name (n - 1) (w - 1) of
+                Nothing -> Refused
+                Just paid -> case bodyAfterType next ty rhs (GeometryRoots []) (n - 4) paid nested of
+                  Refused -> Refused
+                  Visited left available changed -> bindings d more body rest left available changed
+      optional d name n w =
+        if d > maxDepth || n <= 0 || w <= 0
+          then Refused
+          else case name of
+            Nothing -> Visited (n - 1) (w - 1) False
+            Just value -> case nameBudget (d + 1) value (n - 1) (w - 1) of
+              Nothing -> Refused
+              Just paid -> Visited (n - 4) paid False
+      fieldsAt d values n w = case values of
+        [] -> Visited n w False
+        value : more -> case optional d value n w of
+          Refused -> Refused
+          Visited left paid _ -> fieldsAt d more left paid
+      patternAt d pattern n w = case pattern of
+        XDefaultPattern value -> optional d value n w
+        XConstructorPattern tag names ->
+          if d > maxDepth || n < 2 || w < 2
+            then Refused
+            else case chargeText tag (w - 1) of
+              Just paid -> if paid < 1 then Refused else fieldsAt (d + 1) names (n - 2) (paid - 1)
+              Nothing -> Refused
+      alternatives d rows rest n w nested = case rows of
+        [] -> resume rest n w nested
+        XAlternative pattern rhs : more ->
+          if d + 1 > maxDepth || n < 2 || w < 2
+            then Refused
+            else case patternAt (d + 2) pattern (n - 2) (w - 2) of
+              Refused -> Refused
+              Visited left paid _ -> case visitTerm (d + 1) rhs (GeometryRoots []) left paid nested of
+                Refused -> Refused
+                Visited remaining available changed -> alternatives d more rest remaining available changed
+      visitTerm depth term rest nodes work nested =
+        -- Every term has a child, including the scalar literals.
+        if nodes <= 0 || work <= 0 || depth >= maxDepth
+          then Refused
           else
             let d = depth + 1
                 n = nodes - 1
                 w = work - 1
-                changed = nested || (parentThen && Edit.isComposition proof)
-             in case proof of
-                  XThen a b ->
-                    seq
-                      changed
-                      ( let ordinary = visitProof d True a (GeometryProof d True b rest) n w changed
-                         in if nodes < 6 || work < 6 || depth < 0 || maxDepth - depth < 4
-                              then ordinary
-                              else case a of
-                                -- The guards cover Then, Inner, Bottom, Con, text and list.
-                                -- Text must be charged before looking at the list or right proof.
-                                XInner (XBottom (XCon name arguments)) -> case chargeText name (work - 5) of
-                                  Nothing -> Nothing
-                                  Just available ->
-                                    if available <= 0
-                                      then Nothing
-                                      else case arguments of
-                                        [] -> visitProof d True b rest (nodes - 6) (available - 1) changed
-                                        _ ->
-                                          visit
-                                            (depth + 5)
-                                            False
-                                            (map Structure.toXType arguments)
-                                            (GeometryProof d True b rest)
-                                            (nodes - 6)
-                                            (available - 1)
-                                            changed
-                                _ -> ordinary
-                      )
-                  XInner a -> seq changed (visitProof d False a rest n w changed)
-                  XBottom ty -> seq changed (visitBottom d ty rest n w changed)
-                  XElim -> seq changed (resume rest n w changed)
-                  _ -> visit depth parentThen [Structure.toXComputation proof] rest nodes work nested
-      -- Con contains a text node and an argument-list node at the same
-      -- depth. Charge the text before examining even the spine of that list.
-      visitBottom depth ty rest nodes work nested =
-        if nodes <= 0 || work <= 0 || depth > maxDepth
-          then Nothing
-          else case ty of
-            XCon name arguments ->
-              if nodes < 2 || work < 2 || depth >= maxDepth
-                then Nothing
-                else case chargeText name (work - 2) of
-                  Nothing -> Nothing
-                  Just available ->
-                    if nodes < 3 || available <= 0
-                      then Nothing
-                      else
-                        visit
-                          (depth + 2)
-                          False
-                          (map Structure.toXType arguments)
-                          rest
-                          (nodes - 3)
-                          (available - 1)
-                          nested
-            _ -> visit depth False [Structure.toXType ty] rest nodes work nested
+                direct = depth <= Edit.directDepth
+                more frame = resume frame n w nested
+                arguments args left paid =
+                  if d > maxDepth || left < 1 || paid < 1
+                    then Refused
+                    else case Edit.measureArgs chargeText maxDepth (d + 1) args [] (left - 1) (paid - 1) 0 of
+                      Edit.TypeLimit -> Refused
+                      Edit.Measured remaining available _ -> resume rest remaining available nested
+                scalar = if d > maxDepth || n <= 0 || w <= 0 then Refused else resume rest (n - 1) (w - 1) nested
+             in seq
+                  nested
+                  ( case term of
+                      XVarTerm name -> case nameBudget d name n w of
+                        Nothing -> Refused
+                        Just paid -> resume rest (n - 3) paid nested
+                      XLet name a b -> case nameBudget d name n w of
+                        Nothing -> Refused
+                        Just paid ->
+                          if direct
+                            then case visitTerm d a (GeometryRoots []) (n - 3) paid nested of
+                              Refused -> Refused
+                              Visited left available changed -> visitTerm d b rest left available changed
+                            else visitTerm d a (GeometryTerm d b rest) (n - 3) paid nested
+                      XAbs name ty body -> case nameBudget d name n w of
+                        Nothing -> Refused
+                        Just paid -> bodyAfterType d ty body rest (n - 3) paid nested
+                      XTypeAbs _ ty body ->
+                        if d >= maxDepth || n < 2 || w < 2
+                          then Refused
+                          else bodyAfterType d ty body rest (n - 2) (w - 2) nested
+                      XApp a b ->
+                        if direct
+                          then case visitTerm d a (GeometryRoots []) n w nested of
+                            Refused -> Refused
+                            Visited left paid changed -> afterHead d a b n w rest left paid changed
+                          else visitTerm d a (if repeatHeads then GeometryAfterHead d a b n w rest else GeometryTerm d b rest) n w nested
+                      XTypeApp a p ->
+                        if direct
+                          then case visitTerm d a (GeometryRoots []) n w nested of
+                            Refused -> Refused
+                            Visited left paid changed -> visitProof d False p rest left paid changed
+                          else visitTerm d a (GeometryProof d False p rest) n w nested
+                      XLetRec bs b ->
+                        if not direct
+                          then more (geometryList geometryBinding d bs (GeometryTerm d b rest))
+                          else
+                            if d > maxDepth || n < 1 || w < 1
+                              then Refused
+                              else bindings d bs b rest (n - 1) (w - 1) nested
+                      XIntTerm _ -> scalar
+                      XDoubleTerm _ -> scalar
+                      XBoolTerm _ -> scalar
+                      XStringTerm text -> pay d 1 text rest n w nested
+                      XPrimitive _ args ->
+                        if d >= maxDepth || n < 2 || w < 2 then Refused else arguments args (n - 2) (w - 2)
+                      XConstructor name args ->
+                        if d > maxDepth || n < 1 || w < 1
+                          then Refused
+                          else case chargeText name (w - 1) of
+                            Nothing -> Refused
+                            Just paid -> arguments args (n - 1) paid
+                      XCase a ty bs ->
+                        if direct
+                          then case visitTerm d a (GeometryRoots []) n w nested of
+                            Refused -> Refused
+                            Visited left paid changed -> case Edit.measureType chargeText maxDepth d ty [] left paid 0 of
+                              Edit.TypeLimit -> Refused
+                              Edit.Measured remaining available _ ->
+                                if d > maxDepth || remaining < 1 || available < 1
+                                  then Refused
+                                  else alternatives (d + 1) bs rest (remaining - 1) (available - 1) changed
+                          else visitTerm d a (GeometryTypes [Edit.TypeAt d ty] (geometryList geometryAlternative d bs rest)) n w nested
+                      XWithData decls body -> more (geometryList geometryData d decls (GeometryTerm d body rest))
+                      XProjection rows selected -> more (geometryProjection d rows selected rest)
+                      XInstantiationSpine name rows ->
+                        -- Compact terms are opaque to proof editing, but their
+                        -- contents still count toward all admission limits.
+                        more (GeometryName d name (geometryOperands d rows (if canonical then GeometryOpaque nested rest else rest)))
+                  )
+      visitProof depth parentThen proof rest nodes work nested =
+        case Edit.scanProof False chargeText maxDepth depth proof nodes work of
+          Nothing -> Refused
+          Just (left, paid, Edit.Block _ level _) ->
+            let changed =
+                  nested
+                    || ( if canonical
+                           then level /= depth
+                           else (parentThen && Edit.isComposition proof) || Edit.nestedComposition proof
+                       )
+             in seq changed (resume rest left paid changed)
       visit depth parentThen fields rest nodes work nested = case fields of
         [] -> resume rest nodes work nested
         value : more ->
           if nodes <= 0 || work <= 0 || depth > maxDepth
-            then Nothing
+            then Refused
             else
               let left = nodes - 1; next = work - 1
                in case value of
                     Wire.VText text -> case chargeText text next of
-                      Nothing -> Nothing
+                      Nothing -> Refused
                       Just available -> visit depth parentThen more rest left available nested
                     Wire.VNode tag children ->
                       if stored && tag == 86
                         then case applicationGeometryUsing spines children chargeText nodes work of
                           Just (height, size, cost) ->
                             if height > maxDepth - depth + 1
-                              then Nothing
+                              then Refused
                               else visit depth parentThen more rest (nodes - size) (work - cost) nested
-                          Nothing -> Nothing
+                          Nothing -> Refused
                         else
                           if tag < 0 || tag > 2147483647
-                            then Nothing
+                            then Refused
                             else
                               let changed = nested || (parentThen && tag == 58)
                                in seq
                                     changed
                                     ( case children of
                                         [] -> visit depth parentThen more rest left next changed
-                                        _ -> visit (depth + 1) (tag == 58) children (GeometrySiblings depth parentThen more rest) left next changed
+                                        _ ->
+                                          if depth == maxDepth
+                                            then Refused
+                                            else visit (depth + 1) (tag == 58) children (GeometrySiblings depth parentThen more rest) left next changed
                                     )
                     _ -> visit depth parentThen more rest left next nested
-   in resume
+   in case resume initial budget credit dirty of
+        Refused -> Nothing
+        Visited _ _ changed -> Just changed
 
 -- On the certified small domain the only rewriting operation is still the
 -- same depth-aware XThen forest. Atom heights and child identities are local
@@ -1139,6 +1327,7 @@ data FinalSourcePlan = AlreadyNormal | LocalProofs | FullPlan Wire.GraphPlan
 
 nestedComposition = Edit.nestedComposition
 
+rewriteProof :: XComputation -> Either String (Maybe XComputation)
 rewriteProof computation =
   if not (nestedComposition computation)
     then Right Nothing
@@ -1159,7 +1348,7 @@ combineEdits = Edit.combineEdits
 
 -- A checked term may reach the full wire depth. Return each child edit
 -- to the loop before resuming its parent, including unchanged children.
--- Only nested computations need the depth-aware graph finalizer.
+-- Only noncanonical computations require a replacement.
 data ProofEdit
   = VisitProofs XTerm (Maybe XTerm -> ProofEdit)
   | ReturnProofs (Maybe XTerm) (Maybe XTerm -> ProofEdit)
@@ -1194,11 +1383,15 @@ visitEditBinding (n, ty, body) done =
 visitEditAlternative (XAlternative pattern body) done =
   VisitProofs body (\result -> done (mapOptional (XAlternative pattern) result))
 
-editProofs term = editProofLoop (VisitProofs term (\result -> FinishProofs (Right result)))
+editProofs = editProofsWith rewriteProof
 
-editProofLoop task = case task of
+editProofsWith rewrite term = editProofLoopWith rewrite (VisitProofs term (\result -> FinishProofs (Right result)))
+
+editProofLoop = editProofLoopWith rewriteProof
+
+editProofLoopWith rewrite task = case task of
   FinishProofs result -> result
-  ReturnProofs result done -> seq result (editProofLoop (done result))
+  ReturnProofs result done -> seq result (editProofLoopWith rewrite (done result))
   VisitProofs term done ->
     let finish result = ReturnProofs result done
         one build a = VisitProofs a (\x -> finish (mapOptional build x))
@@ -1210,7 +1403,7 @@ editProofLoop task = case task of
           XTypeApp a phi ->
             VisitProofs
               a
-              ( \x -> case rewriteProof phi of
+              ( \x -> case rewrite phi of
                   Left why -> FinishProofs (Left why)
                   Right y -> finish (combineEdits XTypeApp a phi x y)
               )
@@ -1229,7 +1422,7 @@ editProofLoop task = case task of
           XStringTerm _ -> finish Nothing
           XPrimitive _ _ -> finish Nothing
           XConstructor _ _ -> finish Nothing
-     in editProofLoop next
+     in editProofLoopWith rewrite next
 
 prepareFinalSourceObject object = prepareSourceUnit (Unit.pending object)
 
@@ -3157,8 +3350,7 @@ prepareCheckedFrom
                               Just current ->
                                 if protected
                                   then (originalBody, issued)
-                                  else
-                                    fromMaybe (originalBody, issued) (compositionEvidence current registry issued originalBody)
+                                  else fromMaybe (originalBody, issued) (compositionEvidence current registry issued originalBody)
                               Nothing -> (originalBody, issued)
                             body = fst compacted
                             labels = snd compacted
@@ -3577,10 +3769,6 @@ validatePreparedOpen slots prepared object = do
           ensure (eqString name (X.nameHint binder)) "raw source identity mismatch"
           validateRawSlots labels (X.erase rhs)
 
-groundProofEdit = Edit.groundProofEdit
-
-editGroundTerm = Edit.editGroundTerm
-
 -- A checked pair h :: forall a. a -> F a, u :: forall a. F a -> a can
 -- enclose a polymorphic continuation. Applying that transformer n times
 -- preserves every call in u^n (h^n x) without storing the n growing proofs.
@@ -3841,17 +4029,12 @@ canonicalOpenUsing spines storage object =
       ordinary = case rawGeometry of
         Just False -> Right object
         Just True ->
-          if not spines
-            then planned
-            else case editGroundTerm 1 (Open.body object) of
-              Just (Just result) -> Open.normalize object result
-              Just Nothing -> Right object
-              Nothing -> local
+          if spines then local else planned
         Nothing -> planned
       -- The raw tree already passed all geometry limits. The proof editor
       -- uses a work list, so its input needs no additional stack-depth bound.
       -- Recheck the replacement before asking the full checker to admit it.
-      local = case editProofs (Open.body object) of
+      local = case editProofsWith (\p -> Right (Edit.canonicalEdit p)) (Open.body object) of
         Right Nothing -> Right object
         Right (Just result) -> case finalCheckedTreeGeometry (Wire.maxDepth Wire.defaultLimits) result of
           Just _ -> Open.normalize object result
