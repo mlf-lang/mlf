@@ -3231,6 +3231,52 @@ longDemandChainChecks = do
     T.Left message -> check "dependency validation returns the first missing node"
       ("class demand: unknown demand dependency " ++ show (lastNode+1)) (H.unpack message)
     T.Right _ -> fail "accepted a missing demand dependency"
+  -- A repeated use can copy one slot, inherit another and converge at
+  -- a union. The cycle must neither renumber origins nor lose identities.
+  let fs = [Demand.Frame 0 T.Nothing 50,Demand.Frame 1 (T.Just 0) 40,Demand.Frame 2 (T.Just 1) 30]
+      ss = [Demand.Seed 10 "A" 2,Demand.Seed 11 "B" 0,Demand.Seed 12 "C" 1]
+      us = [Demand.Use 7 2 1,Demand.Use 8 1 0]
+      pairs field xs = IntMap.fromList [(field x,x) | x <- xs]
+      rows = IntMap.fromList
+        [ (0,Demand.SeedNode 10),(1,Demand.SeedNode 11),(2,Demand.SeedNode 12)
+        , (3,Demand.UnionNodes [0,1,2,9]),(4,Demand.InstantiateNode 7 3)
+        , (5,Demand.InstantiateNode 7 0),(6,Demand.UnionNodes [5,4,5])
+        , (7,Demand.InstantiateNode 8 6),(8,Demand.RefNode 3),(9,Demand.RefNode 8)
+        ]
+      back = Demand.dependentNodes rows
+      transitions u = [(k,IntMap.toAscList m) | (k,m) <- IntMap.toAscList (Demand.universeTransitions u)]
+  Demand.Discovery u original _ <- right (Demand.discoverUniverse
+    (pairs Demand.frameId fs) (pairs Demand.seedId ss) (pairs Demand.useId us) rows back)
+  (fixed,steps) <- right (Demand.saturate u (IntMap.keysSet (Demand.universeSlots u)) rows
+    back (Demand.seedWork rows) (IntMap.map (const IntSet.empty) rows) 0)
+  Demand.Plan copied solved actualSteps <- right (Demand.solve fs ss us rows)
+  check "copies keep FIFO transitions and inherited identities" (transitions u) (transitions copied)
+  check "one seed can be both inherited and copied" [(0,3),(1,1),(2,2)] (snd (head (transitions copied)))
+  check "joined copy cycle preserves discovery" True (IntMap.eqIntMap IntSet.eqIntSet original solved)
+  check "joined copy cycle preserves saturation" True (IntMap.eqIntMap IntSet.eqIntSet fixed solved)
+  check "joined copy cycle preserves worklist updates" steps actualSteps
+  let one = IntMap.fromList [(0,Demand.SeedNode 10),(1,Demand.InstantiateNode 7 0)]
+      edges = Demand.dependentNodes one
+      frameMap = pairs Demand.frameId fs
+      seedMap = pairs Demand.seedId (take 1 ss)
+      useMap = pairs Demand.useId (take 1 us)
+  case Demand.copySites frameMap seedMap useMap one edges of
+    T.Just sites -> check "copy sites retain the node-only interface" [1] sites
+    T.Nothing -> fail "unexpected invalid copy"
+  single <- right (Demand.solveSingleCopy frameMap seedMap useMap one edges 1)
+  direct <- right (Demand.solve fs (take 1 ss) (take 1 us) one)
+  forM_ [single,direct] $ \plan -> case Demand.planUniverse plan of
+    Demand.SingleCopyUniverse _ _ _ 7 mapping inherited -> do
+      check "the sole seed gets one copy" [(0,1)] (IntMap.toAscList mapping)
+      check "copy-only uses have no inherited row" True (IntMap.null inherited)
+    _ -> fail "expected a single-copy universe"
+  let badFrames = fs ++ [Demand.Frame 3 (T.Just 0) 20]
+      badSeeds = ss ++ [Demand.Seed 13 "D" 3]
+      badNodes = IntMap.insert 0 (Demand.SeedNode 13) rows
+  case Demand.solve badFrames badSeeds us badNodes of
+    T.Left message -> check "unrelated sibling ownership reports the first escaping interface"
+      "class demand: unrelated owner escaped into a binding interface" (H.unpack message)
+    T.Right _ -> fail "accepted an unrelated seed owner"
   forM_ [id,(n-)] $ \key -> do
     let nodes = IntMap.fromList $ (key 0,Demand.SeedNode 10):
           [(key i,Demand.RefNode (key (i-1))) | i <- [1..n]] ++
@@ -4562,7 +4608,9 @@ lexicalRunChecks = do
       op = T.SCallSite (error "constructor function label") (error "function span") (ctor "Branch")
       called = T.SApp (T.SApp op (T.SIntLit 2)) (T.SCallSite "b" here (ctor "Leaf"))
       wanted = T.SApp (T.SApp (ctor "Branch") (T.SIntLit 2)) (ctor "Leaf")
-      lowerCtor = Classes.plainLambdaApplication ctorEnv called (Fresh.freshFail "unexpected fallback")
+      planCtor (T.SApp f x) fallback = Classes.planApplication ctorEnv (\_ _ _ -> fallback) T.Nothing f x
+      planCtor _ _ = error "expected an application"
+      lowerCtor = planCtor called (Fresh.freshFail "unexpected fallback")
   case Fresh.runFreshState lowerCtor 9 (Fresh.reservedNames ["old"]) of
     T.Right (Classes.PlainResult node body,next,used) -> do
       check "constructor applications preserve generated identities" (13,14) (node,next)
@@ -4572,7 +4620,7 @@ lexicalRunChecks = do
   let deferred = T.SLet "v" (error "unused binding") (error "unused body")
       primitive = T.SCallSite (error "unused function label") here (T.SPrimitive T.PAddInt)
       partial = T.SApp (T.SApp primitive deferred) (error "second operand before fallback")
-  case Fresh.runFreshState (Classes.plainLambdaApplication ctorEnv partial (Fresh.freshFail "ordinary planner"))
+  case Fresh.runFreshState (planCtor partial (Fresh.freshFail "ordinary planner"))
                            9 (Fresh.reservedNames []) of
     T.Left why -> check "binary class planning observes an unsupported first operand before the second"
       "ordinary planner" (H.unpack why)

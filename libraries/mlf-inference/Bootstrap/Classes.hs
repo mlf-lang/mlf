@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Classes where
 
@@ -1651,7 +1651,17 @@ lowerUnsignedRootDirect = lowerUnsignedRootUsing True (\_ -> Nothing)
 
 lowerUnsignedRootWithDuplicates = lowerUnsignedRootUsing False
 
-lowerUnsignedRootUsing
+-- Lower a standalone source RHS once, in its own surface name supply.
+-- Attaching checked contracts changes the scopes but neither the data
+-- environment nor the set of newtypes.
+lowerSourceRhs :: ClassInventory -> SExpr -> Either String SExpr
+lowerSourceRhs inventory@(ClassInventory _ ds _ _ _ _ _ _ _) =
+  Surface.lowerExpressionWithNewtypes (inventoryNewtypes inventory) ds
+
+lowerUnsignedRootUsing directLocal duplicates references environmentNames owner inventory overloads protected name original =
+  lowerPreparedRoot directLocal duplicates references environmentNames owner inventory overloads protected name (lowerSourceRhs inventory original)
+
+lowerPreparedRoot
   directLocal
   duplicates
   references
@@ -1661,9 +1671,9 @@ lowerUnsignedRootUsing
   overloads
   protected
   name
-  original =
+  normalized =
     do
-      body <- freshLift (Surface.lowerExpressionWithNewtypes (inventoryNewtypes inventory) ds original)
+      body <- freshLift normalized
       candidates <-
         freshLift
           ( case (case owner of Nothing -> Dependency.lookupScope name valueScopes; Just i -> Dependency.scopeAt valueScopes i) of
@@ -1745,8 +1755,12 @@ lowerSourceGroupDirect = lowerSourceGroupWithMode True
 lowerSourceGroupUsingSlots = lowerSourceGroupWithMode False
 
 lowerSourceGroupWithMode directLocal environmentNames declaredSlots inventory overloads protected members =
+  lowerPreparedGroup directLocal environmentNames declaredSlots inventory overloads protected (map (\member@(_, _, rhs) -> (member, lowerSourceRhs inventory rhs)) members)
+
+lowerPreparedGroup directLocal environmentNames declaredSlots inventory overloads protected inputs =
   case inventory of
     ClassInventory _ ds infos valueScopes candidates methods _ _ _ -> do
+      let members = map fst inputs
       (owners, original) <-
         freshLift
           ( case Dependency.scopeGeneration valueScopes of
@@ -1797,8 +1811,8 @@ lowerSourceGroupWithMode directLocal environmentNames declaredSlots inventory ov
       protection <-
         freshLift
           ( traverseEither
-              ( \(_, annotation, rhs) -> do
-                  normalized <- Surface.lowerExpressionWithNewtypes (inventoryNewtypes inventory) ds rhs
+              ( \((_, annotation, _), standalone) -> do
+                  normalized <- standalone
                   Right
                     ( ( case annotation of
                           Just (SAnnotation _ ty) -> managedType ty
@@ -1807,7 +1821,7 @@ lowerSourceGroupWithMode directLocal environmentNames declaredSlots inventory ov
                         || protectedInScopes valueScopes (M.union compareString declared environment) protected normalized
                     )
               )
-              members
+              inputs
           )
       let groupProtected = any (\flag -> flag) protection
       when (directLocal && groupProtected) (freshFail "local evidence trial skips managed groups")
@@ -1829,9 +1843,6 @@ lowerSourceGroupWithMode directLocal environmentNames declaredSlots inventory ov
           surface
       case planned of
         (expression, plan, frames) -> do
-          when
-            (directLocal && not (hasDirectEvidence expression))
-            (freshFail "local evidence trial rewrote no local class seeds")
           wants <- freshLift (Q.slotsAt plan (qualifiedNode expression))
           freshLift (ensure (null wants) "source group leaked ordinary obligations")
           let bindings = qualifiedTopBindings expression
@@ -1983,7 +1994,10 @@ inventoryProtection ::
   Either String (Map String Bool)
 inventoryProtection = inventoryProtectionWith Nothing
 
-inventoryProtectionWith
+inventoryProtectionWith resolvedRefs inventory importedProtection instances members =
+  inventoryProtectionFrom resolvedRefs inventory importedProtection instances (map (\(n, ann, rhs) -> (n, ann, lowerSourceRhs inventory rhs)) members)
+
+inventoryProtectionFrom
   resolvedRefs
   ( ClassInventory
       _
@@ -2012,8 +2026,8 @@ inventoryProtectionWith
       "source protection binding overlaps generated support"
     sourceNodes <-
       traverseEither
-        ( \(name, annotation, rhs) -> do
-            body <- Surface.lowerExpressionWithNewtypes newtypes ds rhs
+        ( \(name, annotation, lowered) -> do
+            body <- lowered
             let canPropagate = not (explicitUnmanagedSignature annotation)
             Right
               ( name,
@@ -2863,7 +2877,11 @@ qualifiedMerge (QualifiedBuild a b c d) (QualifiedBuild w x y z) =
   QualifiedBuild (append a w) (append b x) (append c y) (append d z)
 
 qualifiedBuilds :: [QualifiedBuild] -> QualifiedBuild
-qualifiedBuilds = foldlStrict qualifiedMerge qualifiedEmpty
+qualifiedBuilds builds = case builds of
+  [] -> qualifiedEmpty
+  [one] -> one
+  [left, right] -> qualifiedMerge left right
+  _ -> foldlStrict (\rest build -> qualifiedMerge build rest) qualifiedEmpty (reverse builds)
 
 qualifiedNode :: QualifiedExpr -> Int
 qualifiedNode (QualifiedExpr n _) = n
@@ -2889,36 +2907,40 @@ qualifiedFinish owner parent (QualifiedBuild frames seeds uses nodes) =
 
 qualifiedMake :: QualifiedForm -> Q.Demand -> QualifiedBuild -> Fresh QualifiedResult
 qualifiedMake form demand build =
-  do
-    node <- qualifiedId
-    case build of
-      QualifiedBuild frames seeds uses nodes ->
-        freshPure
-          ( QualifiedResult
-              (QualifiedExpr node form)
-              (QualifiedBuild frames seeds uses ((node, demand) : nodes))
-          )
+  Fresh (\node used -> Right (qualifiedAt node form demand build, node + 1, used))
 
--- A plain subtree carries its lowered source and one fresh empty demand.
--- Materialize that root only if an enclosing graph needs to refer to it.
--- Application of two plain subtrees keeps the original fresh supply and
--- introduces no frame, seed, use or lookup of a descendant.
+qualifiedAt node form demand (QualifiedBuild frames seeds uses nodes) =
+  QualifiedResult (QualifiedExpr node form) (QualifiedBuild frames seeds uses ((node, demand) : nodes))
+
+-- Keep Fresh's exact node numbers. A known class-free use has an extra
+-- identity for its empty context, even though the context renders nothing.
+qualifiedLeaf cost source =
+  Fresh (\first used -> let next = first + cost in Right (PlainResult (next - 1) source, next, used))
+
 qualifiedPlain :: SExpr -> Fresh QualifiedResult
-qualifiedPlain source = do
-  node <- qualifiedId
-  freshPure (PlainResult node source)
+qualifiedPlain = qualifiedLeaf 1
 
 qualifiedApplication :: QualifiedResult -> QualifiedResult -> Fresh QualifiedResult
-qualifiedApplication left right = case (left, right) of
-  (PlainResult _ f, PlainResult _ x) -> qualifiedPlain (SApp f x)
-  _ -> qualifiedJoin (QualifiedApply (qualifiedExpression left) (qualifiedExpression right)) [left, right]
+qualifiedApplication left right =
+  Fresh (\node used -> Right (applicationAt node left right, node + 1, used))
+
+-- Demand identities, dependencies and order are fixed by Fresh. In the
+-- mixed case prepend the one empty equation instead of copying the entire
+-- function graph once per plain argument. Its node remains observable.
+applicationAt node left right =
+  let apply f x build =
+        qualifiedAt node (QualifiedApply f x) (Q.UnionNodes [qualifiedNode f, qualifiedNode x]) build
+      addEmpty n (QualifiedBuild frames seeds uses nodes) = QualifiedBuild frames seeds uses ((n, Q.Empty) : nodes)
+   in case (left, right) of
+        (PlainResult _ f, PlainResult _ x) -> PlainResult node (SApp f x)
+        (PlainResult n _, QualifiedResult x build) -> apply (qualifiedExpression left) x (addEmpty n build)
+        (QualifiedResult f build, PlainResult n _) -> apply f (qualifiedExpression right) (addEmpty n build)
+        (QualifiedResult f a, QualifiedResult x b) -> apply f x (qualifiedMerge a b)
 
 qualifiedJoin :: QualifiedForm -> [QualifiedResult] -> Fresh QualifiedResult
-qualifiedJoin form results =
-  qualifiedMake
-    form
-    (Q.UnionNodes (map (\result -> qualifiedNode (qualifiedExpression result)) results))
-    (qualifiedBuilds (map qualifiedBuild results))
+qualifiedJoin form results = case results of
+  [result] -> qualifiedMake form (Q.RefNode (qualifiedNode (qualifiedExpression result))) (qualifiedBuild result)
+  _ -> qualifiedMake form (Q.UnionNodes (map (\result -> qualifiedNode (qualifiedExpression result)) results)) (qualifiedBuilds (map qualifiedBuild results))
 
 qualifiedClasses :: SType -> [String]
 qualifiedClasses ty =
@@ -2941,9 +2963,9 @@ qualifiedManagedScope env = case lookupQualified (LexicalRef callStackScopeKey) 
   Just (QualifiedKnown name _) -> M.singleton callStackScopeKey (termRefName name, [])
   _ -> M.empty
 
--- Local evidence trials only apply when a declaration contains at least one
--- unsigned local binding whose RHS actually contains a class demand seed.
-hasUnsignedLocalEvidence :: ClassInventory -> Map String (String, [String]) -> SExpr -> Bool
+-- Conservative pre-lowering filter. Even a class-free predecessor can
+-- admit a trial whose operator is only exposed by surface lowering.
+hasUnsignedLocalEvidence :: forall a. ClassInventory -> Map String a -> SExpr -> Bool
 hasUnsignedLocalEvidence (ClassInventory _ _ _ valueScopes _ methods _ _ _) overloads expression =
   let unsignedMode mode = case mode of InferRecursive -> True; CheckRecursive _ -> False
       unsignedRhs rhs = case rhs of
@@ -3172,89 +3194,69 @@ qualifiedKnown ::
 qualifiedKnown = qualifiedKnownIn Nothing
 
 qualifiedKnownIn direct site owner env hint name classes = case classes of
-  [] -> do
-    -- Preserve the identity supply used by subsequent generated binders.
-    -- An empty evidence context renders exactly its plain variable.
-    discarded <- qualifiedId
-    qualifiedPlain (referenceExpr name)
+  [] -> qualifiedLeaf 2 (referenceExpr name)
   _ -> do
     source <- qualifiedPlain (referenceExpr name)
     qualifiedEvidenceIn direct Nothing site owner env hint source classes
 
--- A class-free application allocates one empty demand for its result,
--- and one or two identities per leaf. Preserve the same root and next
--- identity, while reserving them together for a complete lambda body.
-data PlainContinuation
-  = PlainRoot
-  | PlainArgument SExpr PlainContinuation
-  | PlainOperator SExpr PlainContinuation
-  | PlainFirst SExpr SExpr PlainContinuation
+-- Visit an application tree in function/argument order, including mixed
+-- calls. Only a leaf that needs the general planner enters a new Fresh
+-- action. A site attached to the operator does not extend to its argument.
+data ApplicationWork
+  = FinishApplication
+  | PlanOperand (Maybe (String, SourceSpan)) SExpr ApplicationWork
+  | ApplyOperator QualifiedResult ApplicationWork
 
-plainLambdaApplication env body fallback =
-  let returnTo value count pending = case pending of
-        PlainRoot ->
-          Fresh
-            ( \first used ->
-                let next = first + count
-                 in Right (PlainResult (next - 1) value, next, used)
-            )
-        PlainArgument a rest -> visit False a count (PlainOperator value rest)
-        PlainFirst f second rest ->
-          let next = count + 1
-           in seq next (visit False second next (PlainOperator (SApp f value) rest))
-        PlainOperator f rest ->
-          let next = count + 1
-           in seq next (returnTo (SApp f value) next rest)
-      emit value cost count pending = let next = count + cost in seq next (returnTo value next pending)
-      reference source ref count pending = case lookupQualified ref env of
-        Nothing -> emit source 1 count pending
-        Just (QualifiedKnown known []) -> emit (referenceExpr known) 2 count pending
-        _ -> fallback
-      -- A source location on the function never needs its label or span.
-      -- Primitive and constructor leaves each consume one identity.
-      -- A binary primitive or constructor can carry the second argument in
-      -- the first argument's frame. Visit both operands in source order.
-      binary f first second count pending =
-        let leaf =
-              let next = count + 1
-               in seq next (visit False first next (PlainFirst f second pending))
-         in case f of
-              SCallSite _ _ inner -> binary inner first second count pending
-              SPrimitive _ -> leaf
-              SConstructor _ -> leaf
-              _ -> application f first count (PlainArgument second pending)
-      application f a count pending =
-        let leaf = let next = count + 1 in seq next (visit False a next (PlainOperator f pending))
-         in case f of
-              SCallSite _ _ inner -> application inner a count pending
-              SApp operator first -> binary operator first a count pending
-              SPrimitive _ -> leaf
-              SConstructor _ -> leaf
-              _ -> visit True f count (PlainArgument a pending)
-      visit function expr count pending = case expr of
-        SApp f a -> application f a count pending
-        SCallSite label _ inner ->
-          if function
-            then visit True inner count pending
-            else
-              if eqString label "an expression type signature" && managedAnnotation inner
-                then fallback
-                else visit False inner count pending
-        SGlobal i hint -> reference expr (DeclRef i hint) count pending
-        SVar n ->
-          if eqString n "$MLF.Stack.callStack"
-            then fallback
-            else reference expr (LexicalRef n) count pending
-        SIntLit _ -> emit expr 1 count pending
-        SDoubleLit _ -> emit expr 1 count pending
-        SStringLit _ -> emit expr 1 count pending
-        SBoolLit _ -> emit expr 1 count pending
-        SPrimitive _ -> emit expr 1 count pending
-        SConstructor _ -> emit expr 1 count pending
-        _ -> fallback
-   in case body of
-        SApp f a -> application f a 0 PlainRoot
-        _ -> fallback
+planApplication = planApplicationUsing True
+
+-- The public plain-lambda helper declines local uses and restarts the
+-- fallback with the original supply if any leaf needs evidence.
+plainLambdaApplication env body fallback = case body of
+  SApp operator operand ->
+    let decline _ _ _ = freshFail "not a plain application"
+        attempt = planApplicationUsing False env decline Nothing operator operand
+     in Fresh
+          ( \count used -> case runFreshState attempt count used of
+              Left _ -> runFreshState fallback count used
+              Right result -> Right result
+          )
+  _ -> fallback
+
+planApplicationUsing allowLocal env other site operator operand =
+  let resume result next used work = case work of
+        FinishApplication -> Right (result, next, used)
+        PlanOperand at x rest -> visit False at x next used (ApplyOperator result rest)
+        ApplyOperator f rest ->
+          let applied = applicationAt next f result
+              after = next + 1
+           in seq after (seq applied (resume applied after used rest))
+      visit function at expr count used work =
+        let emit value cost =
+              let after = count + cost
+               in seq after (resume (PlainResult (after - 1) value) after used work)
+            ordinary = case runFreshState (other function at expr) count used of
+              Left e -> Left e
+              Right (result, next, reserved) -> seq next (resume result next reserved work)
+            reference ref cost = case lookupQualified ref env of
+              Nothing -> emit expr cost
+              Just (QualifiedKnown name []) -> emit (referenceExpr name) 2
+              _ -> ordinary
+         in case expr of
+              SApp f x -> visit True at f count used (PlanOperand at x work)
+              SCallSite name location body ->
+                let asFunction = function || (eqString name "an expression type signature" && managedAnnotation body)
+                 in seq asFunction (visit asFunction (Just (name, location)) body count used work)
+              SLocalUse binder -> if allowLocal then reference (LocalRef binder) 2 else ordinary
+              SGlobal i hint -> reference (DeclRef i hint) 1
+              SVar name -> if eqString name stackIntrinsic then ordinary else reference (LexicalRef name) 1
+              SIntLit _ -> emit expr 1
+              SDoubleLit _ -> emit expr 1
+              SStringLit _ -> emit expr 1
+              SBoolLit _ -> emit expr 1
+              SPrimitive _ -> emit expr 1
+              SConstructor _ -> emit expr 1
+              _ -> ordinary
+   in Fresh (\count used -> visit True site operator count used (PlanOperand site operand FinishApplication))
 
 planQualifiedFunction ::
   Maybe (String, SourceSpan) ->
@@ -3390,16 +3392,9 @@ planQualifiedAtUsing directLocal inLocal slots site valueScopes ds infos owner e
               let value = eraseCallSites rhs
                   scope = if isJust (lookupQualified (LocalRef binder) env) then forgetQualified (LocalRef binder) env else env
               right <- recur site valueScopes ds infos owner scope candidates body
-              case right of
-                PlainResult _ result -> qualifiedPlain (SLocalLet binder value result)
-                _ ->
-                  let continuation = qualifiedExpression right
-                   in qualifiedMake
-                        (QualifiedLocalLet binder value continuation)
-                        (Q.RefNode (qualifiedNode continuation))
-                        (qualifiedBuild right)
+              qualifiedLocalLet binder value right
         SLocalUse binder -> case lookupQualified (LocalRef binder) env of
-          Nothing -> qualifiedLocal expression
+          Nothing -> qualifiedLeaf 2 expression
           Just _ -> planReferenceIn direct site owner env (LocalRef binder)
         SGlobal i hint -> planReferenceIn direct site owner env (DeclRef i hint)
         SSourceDefinition body ->
@@ -3424,10 +3419,12 @@ planQualifiedAtUsing directLocal inLocal slots site valueScopes ds infos owner e
             else
               planReferenceIn direct site owner env (LexicalRef x)
         SApp a b ->
-          do
-            left <- planQualifiedFunctionUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner env candidates a
-            right <- recur site (Dependency.nestedScopes valueScopes) ds infos owner env candidates b
-            qualifiedApplication left right
+          let nested = Dependency.nestedScopes valueScopes
+              other function at term =
+                if function
+                  then planQualifiedFunctionUsing directLocal inLocal at nested ds infos owner env candidates term
+                  else recur at nested ds infos owner env candidates term
+           in planApplication env other site a b
         SLam x annotation body -> planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) annotation body
         SBindDictionaries names body -> do
           let scope = foldr (\n -> putQualified (LexicalRef n) (QualifiedKnown (LexicalRef n) [])) env names
@@ -3485,24 +3482,32 @@ planQualifiedAtUsing directLocal inLocal slots site valueScopes ds infos owner e
         SCase rhs branches ->
           do
             result <- recur site valueScopes ds infos owner env candidates rhs
-            planned <-
-              mapM
-                ( \(SAlternative pattern body) -> do
-                    let scope =
-                          foldr
-                            (\ref -> putQualified ref (QualifiedKnown ref []))
-                            env
-                            (Desugar.patternTermRefs pattern)
-                    branch <- recur site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body
-                    freshPure (pattern, branch)
-                )
-                branches
-            qualifiedJoin
-              ( QualifiedCase
-                  (qualifiedExpression result)
-                  (map (\(p, r) -> (p, qualifiedExpression r)) planned)
-              )
-              (result : map snd planned)
+            let planBranches done count used remaining = case remaining of
+                  [] -> Right (done, count, used)
+                  SAlternative pattern body : rest ->
+                    let scope = foldr (\ref -> putQualified ref (QualifiedKnown ref [])) env (Desugar.patternTermRefs pattern)
+                        action = recur site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body
+                     in case runFreshState action count used of
+                          Left message -> Left message
+                          Right (branch, next, reserved) -> seq next (planBranches ((pattern, branch) : done) next reserved rest)
+            reversed <- Fresh (\count used -> planBranches [] count used branches)
+            let plain done remaining = case remaining of
+                  [] -> Just done
+                  (p, PlainResult _ body) : rest -> plain (SAlternative p body : done) rest
+                  _ -> Nothing
+                planned = reverse reversed
+                joinCase =
+                  qualifiedJoin
+                    ( QualifiedCase
+                        (qualifiedExpression result)
+                        (map (\(p, r) -> (p, qualifiedExpression r)) planned)
+                    )
+                    (result : map snd planned)
+            case result of
+              PlainResult _ source -> case plain [] reversed of
+                Just alternatives -> qualifiedPlain (SCase source alternatives)
+                Nothing -> joinCase
+              _ -> joinCase
         SDo _ _ -> recur site valueScopes ds infos owner env candidates (Desugar.desugarDo expression)
         SLetRec definitions body ->
           let member make (name, mode, rhs) = (make name, mode, rhs)
@@ -3557,11 +3562,7 @@ planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env
           Nothing -> []
           Just (SAnnotation _ ty) -> qualifiedClasses ty
     let scope = putQualified ref (QualifiedKnown ref classes) env
-    result <-
-      plainLambdaApplication
-        scope
-        body
-        (planQualifiedUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body)
+    result <- planQualifiedUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body
     qualifiedJoin
       ( case ref of
           LocalRef binder -> QualifiedLocalLambda binder translated (qualifiedExpression result)
@@ -3601,6 +3602,15 @@ planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candi
     (Q.RefNode (qualifiedNode (qualifiedExpression right)))
     (qualifiedMerge (qualifiedBuild left) (qualifiedBuild right))
 
+qualifiedLocalLet binder value right = case right of
+  PlainResult _ result -> qualifiedPlain (SLocalLet binder value result)
+  _ ->
+    let continuation = qualifiedExpression right
+     in qualifiedMake
+          (QualifiedLocalLet binder value continuation)
+          (Q.RefNode (qualifiedNode continuation))
+          (qualifiedBuild right)
+
 planQualifiedLet = planQualifiedLetUsing False False False
 
 planQualifiedLetUsing directLocal rhsLocal bodyLocal site valueScopes ds infos owner env candidates ref rhs body =
@@ -3618,33 +3628,41 @@ planQualifiedLetUsing directLocal rhsLocal bodyLocal site valueScopes ds infos o
         env
         (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates)
         rhs
-    build <- qualifiedFinish frame (Just owner) (qualifiedBuild left)
-    let inferred = QualifiedTemplate ref frame (qualifiedNode (qualifiedExpression left))
-        explicit = sourceDeclaredClasses Nothing rhs
-        -- Match source-export interface provenance, including copied and
-        -- located wrappers, without interpreting a target dictionary arrow.
-        binding = if null explicit then inferred else QualifiedKnown ref explicit
-    right <-
-      planQualifiedUsing
-        directLocal
-        bodyLocal
-        site
-        valueScopes
-        ds
-        infos
-        owner
-        (putQualified ref binding env)
-        candidates
-        body
-    qualifiedMake
-      ( QualifiedLet
-          ref
-          (if null explicit then Just frame else Nothing)
-          (qualifiedExpression left)
-          (qualifiedExpression right)
-      )
-      (Q.RefNode (qualifiedNode (qualifiedExpression right)))
-      (qualifiedMerge build (qualifiedBuild right))
+    let explicit = sourceDeclaredClasses Nothing rhs
+        continue binding =
+          planQualifiedUsing
+            directLocal
+            bodyLocal
+            site
+            valueScopes
+            ds
+            infos
+            owner
+            (putQualified ref binding env)
+            candidates
+            body
+        template = do
+          build <- qualifiedFinish frame (Just owner) (qualifiedBuild left)
+          let inferred = QualifiedTemplate ref frame (qualifiedNode (qualifiedExpression left))
+              binding = if null explicit then inferred else QualifiedKnown ref explicit
+          right <- continue binding
+          qualifiedMake
+            ( QualifiedLet
+                ref
+                (if null explicit then Just frame else Nothing)
+                (qualifiedExpression left)
+                (qualifiedExpression right)
+            )
+            (Q.RefNode (qualifiedNode (qualifiedExpression right)))
+            (qualifiedMerge build (qualifiedBuild right))
+    case (ref, left, explicit) of
+      -- PlainResult has no demands or captures. Keep the finish rank and
+      -- the two identities per use, but omit the empty local template.
+      (LocalRef binder, PlainResult _ value, []) -> do
+        _ <- qualifiedId
+        right <- continue (QualifiedKnown ref [])
+        qualifiedLocalLet binder value right
+      _ -> template
 
 planReference = planReferenceIn Nothing
 
@@ -4435,9 +4453,6 @@ lowerExprUsing directLocal ordinaryOwners duplicates site valueScopes ds infos e
   result <- prepareQualifiedUsing directLocal duplicates site valueScopes ds infos env candidates expression
   case result of
     (planned, plan, frames) -> do
-      when
-        (directLocal && not (hasDirectEvidence planned))
-        (freshFail "local evidence trial rewrote no local class seeds")
       renderWithWants ordinaryOwners infos planned plan frames
 
 renderWithWants ordinaryOwners infos planned plan frames = do
@@ -4481,6 +4496,11 @@ prepareQualifiedUsing directLocal duplicates site valueScopes ds infos env candi
       (qualifiedEnvironmentWith duplicates valueScopes env)
       candidates
       expression
+  -- A failed speculative trial discards its whole Fresh state. The
+  -- canonical path still validates and solves the complete graph.
+  when
+    (directLocal && not (hasDirectEvidence (qualifiedExpression result)))
+    (freshFail "local evidence trial rewrote no local class seeds")
   build <- qualifiedFinish owner Nothing (qualifiedBuild result)
   case build of
     QualifiedBuild frames seeds uses nodes -> do
