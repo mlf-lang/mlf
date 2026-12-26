@@ -2438,7 +2438,7 @@ compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies
     dependencies
     noPrelude
 
-compilePackageTargetStep b p kind codegenIdentity entry modules dependencies noPrelude profile =
+compilePackageTargetStep checkedTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
   if S.not (supportsNativeCrates b && J.getBool "compiler-fused-codegen" False (tools b))
     || S.null dependencies
     || S.not (S.null (J.items profile))
@@ -2448,7 +2448,8 @@ compilePackageTargetStep b p kind codegenIdentity entry modules dependencies noP
         ( do
             rows <- nativeChoices b profile (S.map (\path -> path ++ "/unit.mlfci") dependencies)
             ioReturn
-              ( compileCrateResultWithLibraryStep
+              ( compileCrateStep
+                  checkedTarget
                   Nothing
                   (Just (codegenIdentity, S.filter eligibleNative rows))
                   b
@@ -2465,7 +2466,7 @@ compileTargetCrateResult b p kind codegenIdentity entry modules dependencies noP
   runBuildStepSerial b (compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies noPrelude)
 
 compilePackageTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
-  runBuildStepSerial b (compilePackageTargetStep b p kind codegenIdentity entry modules dependencies noPrelude profile)
+  runBuildStepSerial b (compilePackageTargetStep Nothing b p kind codegenIdentity entry modules dependencies noPrelude profile)
 
 compileCrateResultUsing = compileCrateResultWithLibrary Nothing
 
@@ -2721,12 +2722,48 @@ checkedCrateInputs b identity entry modules dependencies noPrelude = do
           [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
   ioReturn (ordered, checkedInputs)
 
-compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry modules dependencies noPrelude =
+-- Bind the check to this target even when the retained object is a cache hit.
+verifyCheckedTarget :: Builder -> M.Package -> String -> J.Json -> J.Json -> IO ()
+verifyCheckedTarget b pkg identity inputs receipt = do
+  let kind = "crate " ++ identity
+  key <- fingerprint b (obj2 "kind" (J.str kind) "inputs" inputs)
+  let source = cacheDirectory b ++ "/" ++ key
+  O.require
+    ( eqString (J.getText "kind" "" receipt) kind
+        && eqString (J.getText "key" "" receipt) key
+        && eqString (artifactPath receipt) source
+        && eqString (importPath receipt) source
+        && eqString (J.getText "receipt" "" receipt) (source ++ "/artifact.json")
+        && eqString (J.getText "metadata" "" receipt) (source ++ "/unit.mlfci")
+        && scheduledSourcesMatch b pkg inputs
+    )
+    ("checked target does not match scheduled inputs: " ++ identity)
+  stamp <- cachedReadJson b (source ++ "/artifact.json")
+  O.require (J.equal inputs (J.get "inputs" stamp) && J.equal (J.get "files" stamp) (J.get "files" receipt)) "checked target inputs changed"
+
+-- Hash the actual copies. Source digests may already be cached.
+stageCheckedTarget :: J.Json -> String -> IO ()
+stageCheckedTarget receipt work =
+  S.mapM_
+    ( \name -> do
+        let dest = work ++ "/" ++ name
+        O.copy (artifactPath receipt ++ "/" ++ name) dest
+        actual <- fileDigest dest
+        O.require (J.equal (J.str actual) (J.get name (J.get "files" receipt))) ("checked target changed: " ++ name)
+    )
+    ["unit.mlfci", "unit.mlfco", "unit.queries"]
+
+compileCrateResultWithLibraryStep = compileCrateStep Nothing
+
+compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules dependencies noPrelude =
   StepIO
     ( do
         let identity = M.crateIdentity p kind
             direct = directCrate b identity
         (ordered, checkedInputs) <- checkedCrateInputs b identity entry modules dependencies noPrelude
+        case checkedTarget of
+          Nothing -> ioReturn ()
+          Just receipt -> verifyCheckedTarget b p identity checkedInputs receipt
         inputs <- case codegenIdentity of
           Nothing -> ioReturn checkedInputs
           Just (_, rows) -> do
@@ -2771,7 +2808,13 @@ compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry module
                               queries,
                               builtin
                             ]
-                    writeFile (work ++ "/crate.spec") spec
+                    rootArgs <- case checkedTarget of
+                      Nothing -> do
+                        writeFile (work ++ "/crate.spec") spec
+                        ioReturn [work ++ "/crate.spec", "-o", work ++ "/unit"]
+                      Just receipt -> do
+                        stageCheckedTarget receipt work
+                        ioReturn ["--interface", work ++ "/unit.mlfci"]
                     let compileStep =
                           case codegenIdentity of
                             Nothing ->
@@ -2780,7 +2823,7 @@ compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry module
                                   runCompilerCommandStep
                                     b
                                     work
-                                    ["build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"]
+                                    (S.append ["build", "--emit", "checked"] rootArgs)
                                     ""
                                 Just slot ->
                                   bindStep
@@ -2797,60 +2840,32 @@ compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry module
                                               True
                                               (scratch ++ libraryFile direct)
                                               ( S.concat
-                                                  [ [work ++ "/crate.spec", "-o", work ++ "/unit"],
+                                                  [ rootArgs,
                                                     options,
                                                     ["--closure-report", scratch ++ "/closure.json"]
                                                   ]
                                               )
                                           )
                                     )
-                            Just (codeIdentity, []) ->
+                            Just (codeIdentity, rows) ->
                               StepIO
                                 ( do
-                                    codegen <- codegenDirectory b codeIdentity
-                                    O.mkdir codegen
+                                    let native = S.not (S.null rows)
+                                        report = work ++ (if native then "/retained-native-report.json" else "/retained-codegen-query.json")
+                                    args <-
+                                      if native
+                                        then nativeArguments b work rows report
+                                        else do
+                                          codegen <- codegenDirectory b codeIdentity
+                                          O.mkdir codegen
+                                          let flag = if S.isJust checkedTarget then "--cache" else "--codegen-cache"
+                                          ioReturn [flag, codegen, "--query-report", report]
                                     ioReturn
                                       ( bindStep
-                                          ( emitUnitStep
-                                              b
-                                              work
-                                              direct
-                                              False
-                                              (work ++ "/" ++ retainedFile direct)
-                                              [ work ++ "/crate.spec",
-                                                "-o",
-                                                work ++ "/unit",
-                                                "--codegen-cache",
-                                                codegen,
-                                                "--query-report",
-                                                work ++ "/retained-codegen-query.json"
-                                              ]
-                                          )
-                                          ( \() -> do
-                                              present <- fileExists (work ++ "/retained-codegen-query.json")
-                                              O.require present (if direct then "compiler did not report retained-root object emission" else "compiler did not report retained-root LLVM emission")
-                                              ioReturn (StepDone ())
-                                          )
-                                      )
-                                )
-                            Just (_, rows) ->
-                              StepIO
-                                ( do
-                                    let report = work ++ "/retained-native-report.json"
-                                    nativeArgs <- nativeArguments b work rows report
-                                    ioReturn
-                                      ( bindStep
-                                          ( emitUnitStep
-                                              b
-                                              work
-                                              direct
-                                              False
-                                              (work ++ "/" ++ retainedFile direct)
-                                              (S.append [work ++ "/crate.spec", "-o", work ++ "/unit"] nativeArgs)
-                                          )
+                                          (emitUnitStep b work direct False (work ++ "/" ++ retainedFile direct) (S.append rootArgs args))
                                           ( \() -> do
                                               present <- fileExists report
-                                              O.require present "compiler did not report native-root dependency selections"
+                                              O.require present (if native then "compiler did not report native-root dependency selections" else if direct then "compiler did not report retained-root object emission" else "compiler did not report retained-root LLVM emission")
                                               ioReturn (StepDone ())
                                           )
                                       )
@@ -2870,7 +2885,7 @@ compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry module
                               saveCrateClosureWith b work dependencies
                               detailed <- J.read (work ++ "/unit.queries")
                               J.write (work ++ "/unit.query-summary.json") (crateQuerySummary detailed)
-                              O.remove (work ++ "/crate.spec")
+                              if S.isJust checkedTarget then ioReturn () else O.remove (work ++ "/crate.spec")
                               ioReturn (StepDone ())
                           )
                       )
@@ -2890,8 +2905,10 @@ compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry module
                   if S.not reused then notifyPublishedCrate b (artifact ++ "/unit.mlfci") else ioReturn ()
                   saved <- cachedReadJson b (artifact ++ "/unit.query-summary.json")
                   validation <- cachedReadJson b (artifact ++ "/unit.validation.json")
+                  -- Interface emission performs no inference, even on an
+                  -- object miss. The check has its own independent receipt.
                   let current =
-                        if reused
+                        if reused || S.isJust checkedTarget
                           then
                             J.set
                               "inferred_groups"
@@ -2904,7 +2921,7 @@ compileCrateResultWithLibraryStep retained codegenIdentity b p kind entry module
                           (J.Boolean reused)
                           ( J.set
                               "cache_source"
-                              (J.str (if reused then "crate-artifact" else "inference-queries"))
+                              (J.str (if reused then "crate-artifact" else if S.isJust checkedTarget then "checked-target" else "inference-queries"))
                               current
                           )
                   let validationNow =
@@ -5085,7 +5102,7 @@ requireCrateProvenance job rep res =
   let jobKind = J.getText "kind" "" job
       library = eqString jobKind "library"
       kind = J.getText "kind" "" res
-   in if library || eqString jobKind "target"
+   in if library || eqString jobKind "target" || eqString jobKind "target-check"
         then
           O.require
             ( (O.starts "crate " kind || (library && O.starts "release " kind))

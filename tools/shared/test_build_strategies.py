@@ -824,6 +824,25 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
     )
     run([manager, '--manifest', root, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
 
+    def single_slot(outcome):
+        slots = outcome['admitted_slots']
+        require(slots == min(outcome['jobs'], max(1, (outcome['memory_budget_mib'] - 1024) // 1792)),
+                f'unexpected admission: {outcome}')
+        require(int(bool(outcome['tasks'])) <= outcome['maximum_parallel_jobs'] <= slots,
+                f'parallelism exceeded admission: {outcome}')
+        return slots == 1
+
+    def check_unstarted(inv, tasks, identities):
+        # Only failures and already active cancellations seed blocking. On a
+        # single slot the independent branch never starts, including its tail.
+        for identity in identities:
+            task = tasks[identity]
+            directory = inv / 'jobs' / identity
+            require(task['state'] == 'cancelled' and task['exit_code'] == 125 and task['pid'] == 0
+                    and task['started_seconds'] == task['finished_seconds'] == 0
+                    and not (directory / 'result.json').exists() and not (directory / 'build-report.json').exists(),
+                    f'unstarted branch must be cancelled without worker receipts: {task}')
+
     def check_evidence_common(report, expected_jobs, expect_external_runner):
         require(report['complete'], 'build report must be complete')
         sched = report['scheduler'][-1]
@@ -853,6 +872,10 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         require(outcome['complete'] and outcome['exit_code'] == 0 and outcome['jobs'] == expected_jobs,
                 f'unexpected scheduler outcome: {outcome}')
         tasks = outcome['tasks']
+        if expected_exec == 'in-process-concurrent' and single_slot(outcome):
+            spans = sorted((t['started_seconds'], t['finished_seconds']) for t in tasks)
+            require(all(end <= start for (_, end), (start, _) in zip(spans, spans[1:])),
+                    f'single-slot tasks overlapped: {spans}')
         plan_jobs = sched['jobs']
         require([t['id'] for t in tasks] == [j['id'] for j in plan_jobs],
                 'scheduler tasks must preserve original plan order')
@@ -1003,7 +1026,7 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
     single_root = manifest(
         case / 'single_app', 'single-layout-app',
         library={'modules': {'Solo': 'Solo.emlf'}},
-        executables={'solo': {'main': 'Main.emlf'}},
+        executables={'solo': {'main': 'Main.emlf'}, 'check-target-demo': {'main': 'Main.emlf'}},
     )
     (case / 'single_app' / 'Solo.emlf').write_text('module Solo (v) where\nv = 42\n')
     (case / 'single_app' / 'Main.emlf').write_text('module Main where\nimport Solo (v)\nmain = printInt v\n')
@@ -1012,6 +1035,8 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         ('explicit-helper', root, ['--jobs', '2', 'build', '--target', 'alpha'], explicit_runner_env),
         ('explicit-timeout', root, ['--jobs', '2', '--timeout', '120', 'build', '--target', 'alpha'], clean_env),
         ('single-layout', single_root, ['--jobs', '2', 'build', '--crate-layout', 'single', '--target', 'solo'], clean_env),
+        ('single-prefix', single_root, ['--jobs', '2', 'build', '--crate-layout', 'single',
+                                        '--schedule', 'split', '--target', 'check-target-demo'], clean_env),
     ):
         b_ext = case / f'route-ext-{label}'
         run([manager, '--manifest', manifest_path, '--compiler', compiler, '--offline', '--locked',
@@ -1019,6 +1044,9 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
              *extra_args], case, env=env_used)
         rep_ext = json.loads((b_ext / 'build-report.json').read_bytes())
         check_evidence_common(rep_ext, 2, expect_external_runner=True)
+        if label == 'single-prefix':
+            require([row['crate'] for row in rep_ext['crates']] == ['single-layout-app/0.1.0/target-check-target-demo']
+                    and not rep_ext.get('target_checks'), 'delegated target name was mistaken for a check job')
 
     # 6. Post-schedule tamper rejection BEFORE finish (P0-1):
     #    (6a) disk build-report.json tampered alone
@@ -1345,12 +1373,15 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
                 f'expected one failed holder and one cancelled local-lock waiter: alpha={obj_a}, beta={obj_b}')
         waiter_task = obj_b if obj_a['state'] == 'failed' else obj_a
         waiter_name = 'beta' if obj_a['state'] == 'failed' else 'alpha'
-        require(waiter_task['finished_seconds'] >= waiter_task['started_seconds'] and waiter_task['finished_seconds'] > 0,
-                f'local-lock waiter must retain real timestamps when holder fails: {waiter_task}')
-        require(tasks_skf[f'link-e-{waiter_name}']['state'] == 'blocked',
-                f'downstream link of local-lock waiter must be blocked (not cancelled): {tasks_skf}')
-        require(tasks_skf[f'assemble-e-{waiter_name}']['state'] == 'blocked',
-                f'downstream assemble of local-lock waiter must be blocked (not cancelled): {tasks_skf}')
+        if single_slot(rep_skf['scheduler_results'][-1]):
+            check_unstarted(inv_skf, tasks_skf, [f'{kind}-e-{waiter_name}' for kind in ('object', 'link', 'assemble')])
+        else:
+            require(waiter_task['finished_seconds'] >= waiter_task['started_seconds'] and waiter_task['finished_seconds'] > 0,
+                    f'local-lock waiter must retain real timestamps when holder fails: {waiter_task}')
+            require(tasks_skf[f'link-e-{waiter_name}']['state'] == 'blocked',
+                    f'downstream link of local-lock waiter must be blocked (not cancelled): {tasks_skf}')
+            require(tasks_skf[f'assemble-e-{waiter_name}']['state'] == 'blocked',
+                    f'downstream assemble of local-lock waiter must be blocked (not cancelled): {tasks_skf}')
         leaked_skf = [p for p in sk_fail_cache.iterdir() if '.work-' in p.name]
         require(not leaked_skf, f'same-key local-lock failure leaked work dirs: {leaked_skf}')
 
@@ -1366,6 +1397,7 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         (case / 'app_p11' / 'MainFail.emlf').write_text('module Main where\nmain = printInt 1\n')
         (case / 'app_p11' / 'MainSlow.emlf').write_text('module Main where\nmain = printInt 2\n')
         slow_ready = case / 'p11-slow.ready'
+        fail_witness = case / 'p11-fail.witness'
         p11_wrapper = case / 'p11-compiler.sh'
         p11_wrapper.write_text(
             '#!/bin/sh\n'
@@ -1393,6 +1425,8 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
             '      /bin/sleep 0.05\n'
             '      i=$((i + 1))\n'
             '    done\n'
+            f'    if [ -f {shlex.quote(str(slow_ready))} ]; then echo ready; else echo timeout; fi'
+            f' > {shlex.quote(str(fail_witness))}\n'
             '    echo "deterministic P1-1 failure" >&2\n'
             '    exit 17\n'
             '  fi\n'
@@ -1417,25 +1451,40 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
                 if target_dir.exists():
                     shutil.rmtree(target_dir)
         b_p11 = case / 'p11-run'
+        # Admission can change after warmup. Let this invocation record whether
+        # the sibling arrived before the failing command stopped waiting.
+        p11_env = dict(clean_env, P11_WARM='0')
         run([manager, '--manifest', root_p11, '--compiler', p11_wrapper, '--offline', '--locked',
              *backend_args, '--jobs', '2', '--cache-dir', p11_cache, '--build-dir', b_p11,
-             'build', '--target', 'failapp', '--target', 'slowapp'], case, success=False, env=clean_env)
+             'build', '--target', 'failapp', '--target', 'slowapp'], case, success=False, env=p11_env)
         rep_p11 = json.loads((b_p11 / 'build-report.json').read_bytes())
         inv_p11 = Path(rep_p11['scheduler'][-1]['plan']).parent
         require(not (inv_p11 / 'runner.stdout').exists(), 'P1-1 cancel test must hit in-process concurrent route')
         sched_p11 = rep_p11['scheduler_results'][-1]
         tasks_p11 = {t['id']: t for t in sched_p11['tasks']}
         require(sched_p11['exit_code'] == 17, f'expected P1-1 exit_code 17: {sched_p11}')
-        require(tasks_p11['target-e-failapp']['state'] == 'failed' and tasks_p11['target-e-failapp']['exit_code'] == 17,
+        fail_t = tasks_p11['target-e-failapp']
+        require(fail_t['state'] == 'failed' and fail_t['exit_code'] == 17,
                 f'A (target-e-failapp) must be failed/17: {tasks_p11}')
         slow_t = tasks_p11['target-e-slowapp']
-        require(slow_t['state'] == 'cancelled' and slow_t['exit_code'] == 125 and slow_t['pid'] > 0,
-                f'in-flight sibling B (target-e-slowapp) must be cancelled/125 (not failed): {slow_t}')
-        for dep_id in ('emit-e-slowapp', 'object-e-slowapp', 'link-e-slowapp', 'assemble-e-slowapp'):
-            dep_t = tasks_p11[dep_id]
-            require(dep_t['state'] == 'blocked' and dep_t['exit_code'] == 125
-                    and dep_t['pid'] == 0 and dep_t['started_seconds'] == 0 and dep_t['finished_seconds'] == 0,
-                    f'dependent C ({dep_id}) of cancelled B must be blocked/125/unstarted: {dep_t}')
+        slow_deps = ('emit-e-slowapp', 'object-e-slowapp', 'link-e-slowapp', 'assemble-e-slowapp')
+        if single_slot(sched_p11):
+            require(fail_witness.read_text().strip() == 'timeout' and not slow_ready.exists(),
+                    'single-slot failure unexpectedly met a sibling')
+            check_unstarted(inv_p11, tasks_p11, ('target-e-slowapp', *slow_deps))
+        else:
+            require(fail_witness.read_text().strip() == 'ready' and slow_ready.is_file(),
+                    'failing command did not observe the in-flight sibling')
+            require(max(fail_t['started_seconds'], slow_t['started_seconds'])
+                    < min(fail_t['finished_seconds'], slow_t['finished_seconds']),
+                    f'failure and sibling did not overlap: {fail_t}, {slow_t}')
+            require(slow_t['state'] == 'cancelled' and slow_t['exit_code'] == 125 and slow_t['pid'] > 0,
+                    f'in-flight sibling B (target-e-slowapp) must be cancelled/125 (not failed): {slow_t}')
+            for dep_id in slow_deps:
+                dep_t = tasks_p11[dep_id]
+                require(dep_t['state'] == 'blocked' and dep_t['exit_code'] == 125
+                        and dep_t['pid'] == 0 and dep_t['started_seconds'] == 0 and dep_t['finished_seconds'] == 0,
+                        f'dependent C ({dep_id}) of cancelled B must be blocked/125/unstarted: {dep_t}')
 
         # 7e. P1-2: Cross-mount verification for BOTH:
         #     (7e-1) --jobs 1 retained library scratch on cache/.scratch (explicit
@@ -1599,7 +1648,8 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         require(clang_real is not None, 'clang required for PR-MP2a POSIX tests')
 
         # 8b: A's clang unlocks checked B, then waits for B to publish.
-        # Both waits must be bounded even if the scheduler serializes the jobs.
+        # Always install both gates. Record a missed rendezvous and keep
+        # compiling so this build's admission can decide what to assert.
         b_ov = case / 'mp2a-overlap-build'
         ov_witness = case / 'mp2a-overlap.witness'
         a_entered_clang = case / 'mp2a-a-entered-clang'
@@ -1623,12 +1673,12 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
             '}\n'
             'if is_checked_b "$@"; then\n'
             '  i=0\n'
-            f'  while [ ! -f {shlex.quote(str(a_entered_clang))} ]; do\n'
-            '    if [ "$i" -ge 400 ]; then echo "waiting for native A timed out" >&2; exit 71; fi\n'
+            f'  while [ ! -f {shlex.quote(str(a_entered_clang))} ] && [ "$i" -lt 400 ]; do\n'
             '    /bin/sleep 0.05\n'
             '    i=$((i + 1))\n'
             '  done\n'
-            f'  : > {shlex.quote(str(b_released))}\n'
+            f'  if [ -f {shlex.quote(str(a_entered_clang))} ]; then echo ready; else echo timeout; fi'
+            f' > {shlex.quote(str(b_released))}\n'
             'fi\n'
             'exec "$@"\n'
         )
@@ -1642,9 +1692,10 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
             '      wdir=$(dirname "$arg")\n'
             '      if grep -q \'"crate_id":"lib-a/0.1.0/library"\' "$wdir/contract.json" 2>/dev/null; then\n'
             f'        for cand in {shlex.quote(str(b_ov))}/invocations/*/jobs/library-prelude-lib-b/result.json; do\n'
-            '          if [ -f "$cand" ]; then echo "checked B finished before native A" >&2; exit 72; fi\n'
+            f'          if [ -f "$cand" ]; then echo checked-first > {shlex.quote(str(ov_witness))}; fi\n'
             '        done\n'
             f'        : > {shlex.quote(str(a_entered_clang))}\n'
+            f'        if [ -f {shlex.quote(str(ov_witness))} ]; then break; fi\n'
             '        i=0\n'
             '        lib_b_res=""\n'
             '        while [ "$i" -lt 400 ]; do\n'
@@ -1655,8 +1706,7 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
             '          /bin/sleep 0.05\n'
             '          i=$((i + 1))\n'
             '        done\n'
-            '        if [ -z "$lib_b_res" ]; then echo "waiting for checked B timed out" >&2; exit 73; fi\n'
-            f'        if [ ! -f {shlex.quote(str(b_released))} ]; then echo "checked B bypassed gate" >&2; exit 74; fi\n'
+            f'        if [ -z "$lib_b_res" ]; then echo timeout > {shlex.quote(str(ov_witness))}; break; fi\n'
             '        inv_jobs=$(dirname "$(dirname "$lib_b_res")")\n'
             '        nat_b_cmd=0; nat_b_res=0; tgt_a_cmd=0; tgt_a_res=0\n'
             '        if [ -d "$inv_jobs/native-prelude-lib-b/commands" ]; then nat_b_cmd=1; fi\n'
@@ -1682,9 +1732,6 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
              'build', '--target', 'alpha'], case, env=ov_env)
         rep_ov = json.loads((b_ov / 'build-report.json').read_bytes())
         _, out_ov = check_evidence_common(rep_ov, 4, expect_external_runner=False)
-        require(a_entered_clang.is_file() and b_released.is_file() and ov_witness.is_file()
-                and ov_witness.read_text().strip() == 'lib_b_res=1 nat_b_cmd=0 nat_b_res=0 tgt_a_cmd=0 tgt_a_res=0',
-                f'overlap gate witness failed: {ov_witness.read_text() if ov_witness.exists() else "missing"}')
         tasks_ov = {t['id']: t for t in out_ov['tasks']}
         t_na = tasks_ov['native-prelude-lib-a']
         t_lb = tasks_ov['library-prelude-lib-b']
@@ -1693,8 +1740,21 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         t_ta = tasks_ov['target-e-alpha']
         require(t_na['finished_seconds'] > t_na['started_seconds'] and t_lb['finished_seconds'] > t_lb['started_seconds'],
                 f'expected strictly positive durations: na={t_na}, lb={t_lb}')
-        require(max(t_na['started_seconds'], t_lb['started_seconds']) < min(t_na['finished_seconds'], t_lb['finished_seconds']),
-                f'native(lib-a) and library(lib-b) did not overlap in wall time: na={t_na}, lb={t_lb}')
+        require(a_entered_clang.is_file() and b_released.is_file() and ov_witness.is_file(),
+                'missing native A or checked B gate evidence')
+        release = b_released.read_text().strip()
+        witness = ov_witness.read_text().strip()
+        if single_slot(out_ov):
+            # Either serial order is valid. The first command must time out
+            # at its gate before the other can run.
+            require((release, witness) in (('timeout', 'checked-first'), ('ready', 'timeout')),
+                    f'unexpected single-slot gate evidence: {release}, {witness}')
+            require(run([b_ov / f'bin/alpha{exe}'], case).stdout == b'42\n', 'single-slot link output')
+        else:
+            require(release == 'ready' and witness == 'lib_b_res=1 nat_b_cmd=0 nat_b_res=0 tgt_a_cmd=0 tgt_a_res=0',
+                    f'overlap gate witness failed: {release}, {witness}')
+            require(max(t_na['started_seconds'], t_lb['started_seconds']) < min(t_na['finished_seconds'], t_lb['finished_seconds']),
+                    f'native(lib-a) and library(lib-b) did not overlap in wall time: na={t_na}, lb={t_lb}')
         require(t_nb['started_seconds'] >= t_na['finished_seconds']
                 and t_nb['started_seconds'] >= t_lb['finished_seconds'],
                 f'native(lib-b) started before prerequisites finished: na={t_na}, lb={t_lb}, nb={t_nb}')
