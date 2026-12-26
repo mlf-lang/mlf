@@ -14,6 +14,7 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as Map
+import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Alloc as A
 import qualified Bootstrap.NCG.Arm64.AllocDense as Dense
 import qualified Bootstrap.NCG.Arm64.Fixup as F
@@ -32,6 +33,7 @@ import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
 import qualified Bootstrap.NCG.X86_64.AllocDense as X86Dense
 import qualified Bootstrap.NCG.X86_64.Encode as X86Encode
@@ -46,7 +48,10 @@ import qualified Bootstrap.NCG.X86_64.Physical as X64
 import qualified Bootstrap.NCG.X86_64.Profile as X86Profile
 import qualified Bootstrap.NCG.X86_64.Select as X86Select
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Runtime as NativeRuntime
+import qualified Bootstrap.Native.Specialize as Specialize
 import qualified Bootstrap.Native.Verify as NativeVerify
+import qualified Bootstrap.Primitive as Prim
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import qualified IntegerMatrix
@@ -1042,7 +1047,10 @@ win64BigFrame =
           LStore LI64 (LReg 4) (LReg 1) 8192,
           LStore LI64 (LReg 5) (LReg 1) 8200,
           LStore LI64 (LReg 5) (LReg 1) 9992,
-          LBin 6 LPtr LAdd (LReg 1) (LImm 8192),
+          -- Pass a complete two-word object, keeping the large private
+          -- allocation and all its page-crossing accesses intact.
+          LAlloca 6 16 8,
+          LStore LI64 (LReg 5) (LReg 6) 8,
           LCall [(7, LI64)] (LSymbol "hostRead") [(LPtr, LReg 6), (LI64, LReg 0)],
           LLoad 8 LI64 (LReg 1) 0,
           LLoad 9 LI64 (LReg 1) 4096,
@@ -2952,7 +2960,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
     let externBytes = [101, 120, 116, 101, 114, 110, 95, 102, 110, 0]
         machoExternBytes = 95 : externBytes
     -- 1. Unreferenced pre-seeded Undefined must be preserved across ELF (x86_64 & Arm64), COFF64, and Mach-O.
-    x86ElfEmpty <- ELF.x86_64ObjectBytes (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    x86ElfEmpty <- ELF.x86_64ObjectBytes (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case x86ElfEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -2965,7 +2973,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
         assertEqInt "preseeded x86 ELF symInfo" 1 symInfo
         assertEqInt "preseeded x86 ELF strSize" 11 strSize
         assertBytesAt "preseeded x86 ELF strtab" bytes (strOff + 1) externBytes
-    armElfEmpty <- ELF.objectBytes (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    armElfEmpty <- ELF.objectBytes (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case armElfEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -2978,7 +2986,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
         assertEqInt "preseeded Arm64 ELF symInfo" 1 symInfo
         assertEqInt "preseeded Arm64 ELF strSize" 11 strSize
         assertBytesAt "preseeded Arm64 ELF strtab" bytes (strOff + 1) externBytes
-    coffEmpty <- COFF.x86_64ObjectBytes (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    coffEmpty <- COFF.x86_64ObjectBytes (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case coffEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -2993,7 +3001,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
         case valid of
           Left err -> panic ("preseeded COFF validateCOFF64: " ++ err)
           Right () -> ioReturn ()
-    machoEmpty <- objectBytes (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    machoEmpty <- objectBytes (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case machoEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -3023,7 +3031,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
           o1 <- addFunction "caller" Exported [ABL "extern_fn", ARet] base
           o2 <- addStatic (Static "ptrTab" Exported ReadOnly 8 [Pointer "extern_fn" 0]) o1
           addStatic (Static "rwPtr" Local Writable 8 [Pointer "extern_fn" 8]) o2
-    case (buildX86Elf (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob), buildX86Elf ELF.emptyX86_64Object) of
+    case (buildX86Elf (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildX86Elf ELF.emptyX86_64Object) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- ELF.x86_64ObjectBytes seededObj
         rFresh <- ELF.x86_64ObjectBytes freshObj
@@ -3035,7 +3043,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
             assertByteArrayEq "cross-section x86 ELF seeded vs fresh" bFresh bSeeded
           _ -> panic "cross-section x86 ELF objectBytes failed"
       _ -> panic "cross-section x86 ELF build failed"
-    case (buildArmElf (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob), buildArmElf ELF.emptyObject) of
+    case (buildArmElf (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildArmElf ELF.emptyObject) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- ELF.objectBytes seededObj
         rFresh <- ELF.objectBytes freshObj
@@ -3047,7 +3055,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
             assertByteArrayEq "cross-section Arm64 ELF seeded vs fresh" bFresh bSeeded
           _ -> panic "cross-section Arm64 ELF objectBytes failed"
       _ -> panic "cross-section Arm64 ELF build failed"
-    case (buildCoff (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob), buildCoff COFF.emptyX86_64Object) of
+    case (buildCoff (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildCoff COFF.emptyX86_64Object) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- COFF.x86_64ObjectBytes seededObj
         rFresh <- COFF.x86_64ObjectBytes freshObj
@@ -3065,7 +3073,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
               Right () -> ioReturn ()
           _ -> panic "cross-section COFF objectBytes failed"
       _ -> panic "cross-section COFF build failed"
-    case (buildMachO (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob), buildMachO emptyObject) of
+    case (buildMachO (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildMachO emptyObject) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- objectBytes seededObj
         rFresh <- objectBytes freshObj
@@ -3547,6 +3555,2228 @@ codegen6A2Checks =
               _ -> False
    in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk && arm64SelfCopyDropOk && arm64Pr6dOk
 
+-- End-to-end #495 Phase 2 MSM1 stack-map contract tests across all 4 ABIs
+-- (ABISysV64, ABIWin64, DarwinArm64ABI, LinuxAAPCS64), verifying byte-for-byte
+-- compatibility with runtime/mlf_stackmap.h.
+checkStackMapContracts :: IO ()
+checkStackMapContracts = do
+  let readU16 buf off = do
+        b0 <- readByteArray buf off
+        b1 <- readByteArray buf (off + 1)
+        ioReturn (orInt b0 (shiftLInt b1 8))
+      readU32 buf off = do
+        b0 <- readByteArray buf off
+        b1 <- readByteArray buf (off + 1)
+        b2 <- readByteArray buf (off + 2)
+        b3 <- readByteArray buf (off + 3)
+        ioReturn (orInt b0 (orInt (shiftLInt b1 8) (orInt (shiftLInt b2 16) (shiftLInt b3 24))))
+      popcnt16 m = go m 0
+        where
+          go x acc = if x == 0 then acc else go (andInt x (x - 1)) (acc + 1)
+      usableBytes frame flags saved =
+        let n = popcnt16 saved
+            header =
+              if andInt flags 2 /= 0
+                then 16 + 16 * unsignedShiftRInt (n + 1) 1
+                else 8 * (1 + andInt flags 1 + n)
+         in frame - header
+      checkDisjoint buf bitsOff gcWords ptrWords =
+        let walk i =
+              if i >= gcWords || i >= ptrWords
+                then ioReturn ()
+                else do
+                  g <- readU32 buf (bitsOff + 4 * i)
+                  p <- readU32 buf (bitsOff + 4 * (gcWords + i))
+                  if andInt g p /= 0 then panic "overlapping stackmap words" else walk (i + 1)
+         in walk 0
+      expandCompact abi c =
+        if abi == SM.smAbiSysV64
+          then
+            orInt
+              (if andInt c 1 /= 0 then shiftLInt 1 3 else 0)
+              ( orInt
+                  (if andInt c 2 /= 0 then shiftLInt 1 5 else 0)
+                  ( orInt
+                      (if andInt c 4 /= 0 then shiftLInt 1 12 else 0)
+                      ( orInt
+                          (if andInt c 8 /= 0 then shiftLInt 1 13 else 0)
+                          ( orInt
+                              (if andInt c 16 /= 0 then shiftLInt 1 14 else 0)
+                              (if andInt c 32 /= 0 then shiftLInt 1 15 else 0)
+                          )
+                      )
+                  )
+              )
+          else
+            if abi == SM.smAbiWin64
+              then
+                orInt
+                  (if andInt c 1 /= 0 then shiftLInt 1 3 else 0)
+                  ( orInt
+                      (if andInt c 2 /= 0 then shiftLInt 1 5 else 0)
+                      ( orInt
+                          (if andInt c 4 /= 0 then shiftLInt 1 6 else 0)
+                          ( orInt
+                              (if andInt c 8 /= 0 then shiftLInt 1 7 else 0)
+                              ( orInt
+                                  (if andInt c 16 /= 0 then shiftLInt 1 12 else 0)
+                                  ( orInt
+                                      (if andInt c 32 /= 0 then shiftLInt 1 13 else 0)
+                                      ( orInt
+                                          (if andInt c 64 /= 0 then shiftLInt 1 14 else 0)
+                                          (if andInt c 128 /= 0 then shiftLInt 1 15 else 0)
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              else c
+      bitmapCount buf baseOff words = go 0 0
+        where
+          go wi acc =
+            if wi >= words
+              then ioReturn acc
+              else do
+                w <- readU32 buf (baseOff + wi * 4)
+                let cntWord x c = if x == 0 then c else cntWord (andInt x (x - 1)) (c + 1)
+                go (wi + 1) (acc + cntWord (andInt w 0xffffffff) 0)
+      bitmapMaxWord buf baseOff words baseW = go 0 (0 - 1)
+        where
+          go wi best =
+            if wi >= words
+              then ioReturn best
+              else do
+                w <- readU32 buf (baseOff + wi * 4)
+                let scanBits b cur =
+                      if b >= 32
+                        then cur
+                        else
+                          let next = if andInt (unsignedShiftRInt w b) 1 /= 0 then baseW + wi * 32 + b else cur
+                           in scanBits (b + 1) next
+                go (wi + 1) (scanBits 0 best)
+      -- Decode a single-function MSM1 unit and return:
+      -- (fnSize, fnFlags, fnFrame, fnSaved, [(retOff, siteFlags, effFrame, effSaved, effFlags, gcRegMask, ptrRegMask, gcSlotCnt, ptrSlotCnt, maxSlotWord)])
+      decodeSingleUnit abi sm = do
+        encRes <- SM.encodeStackMapSection abi sm
+        case encRes of
+          Left err -> panic ("stackmap encode failed: " ++ err)
+          Right (SM.EncodedStackMap buf sz _ relCnt) -> do
+            if sz < 32 || andInt sz 7 /= 0 || relCnt /= 1
+              then panic "stackmap unit alignment or reloc count mismatch"
+              else ioReturn ()
+            magic <- readU32 buf 0
+            ver <- readU16 buf 4
+            tabi <- readU16 buf 6
+            fnCnt <- readU32 buf 8
+            siteCnt <- readU32 buf 12
+            poolBytes <- readU32 buf 16
+            unitBytes <- readU32 buf 20
+            if magic /= SM.stackMapMagic || ver /= SM.stackMapVersion || tabi /= abi || fnCnt /= 1 || unitBytes /= sz || andInt poolBytes 7 /= 0 || unitBytes /= 32 + 24 + siteCnt * 8 + poolBytes
+              then panic "stackmap unit header mismatch"
+              else ioReturn ()
+            fnSize <- readU32 buf (32 + 8)
+            frameAndFl <- readU32 buf (32 + 12)
+            savedMask <- readU16 buf (32 + 16)
+            scnt <- readU16 buf (32 + 18)
+            firstSite <- readU32 buf (32 + 20)
+            if scnt /= siteCnt || firstSite /= 0 || fnSize <= 0
+              then panic "stackmap function header mismatch"
+              else ioReturn ()
+            let fnFrame = andInt frameAndFl 0x00FFFFFF
+                fnFlags = unsignedShiftRInt frameAndFl 24
+                sitesOff = 32 + 24
+                poolOff = sitesOff + siteCnt * 8
+                decodeSites idx prevRet rev =
+                  if idx >= scnt
+                    then ioReturn (L.reverse rev)
+                    else do
+                      w0 <- readU32 buf (sitesOff + idx * 8)
+                      w1 <- readU32 buf (sitesOff + idx * 8 + 4)
+                      let retOff = andInt w0 0x00FFFFFF
+                          sFlags = unsignedShiftRInt w0 24
+                      if retOff <= prevRet || retOff > fnSize
+                        then panic "stackmap ret_off out of order or bounds"
+                        else ioReturn ()
+                      if andInt sFlags SM.siteFlagOverflow == 0
+                        then do
+                          let sMask = andInt w1 0xFFFF
+                              baseW = andInt (unsignedShiftRInt w1 16) 0xFF
+                              gcRm = expandCompact abi (andInt (unsignedShiftRInt w1 24) 0xFF)
+                              gcCnt = popcnt16 sMask
+                              maxW =
+                                let scan b best =
+                                      if b >= 16
+                                        then best
+                                        else scan (b + 1) (if andInt (unsignedShiftRInt sMask b) 1 /= 0 then baseW + b else best)
+                                 in scan 0 (0 - 1)
+                              usable = usableBytes fnFrame fnFlags savedMask
+                          if fnFrame <= 0 || andInt fnFrame 15 /= 0 || usable < 0 || maxW * 8 >= usable
+                            then panic "stackmap inline slot exceeds usable frame"
+                            else decodeSites (idx + 1) retOff ((retOff, sFlags, fnFrame, savedMask, fnFlags, gcRm, 0, gcCnt, 0, maxW) : rev)
+                        else do
+                          let p = poolOff + w1
+                          gcRm <- readU16 buf p
+                          ptrRm <- readU16 buf (p + 2)
+                          gcWords <- readU16 buf (p + 4)
+                          ptrWords <- readU16 buf (p + 6)
+                          baseW <- readU32 buf (p + 8)
+                          (effFrame, effSaved, effFlags, bitsOff) <-
+                            if andInt sFlags SM.siteFlagTransient /= 0
+                              then do
+                                trF <- readU32 buf (p + 12)
+                                trS <- readU16 buf (p + 16)
+                                trFl <- readU16 buf (p + 18)
+                                ioReturn (trF, trS, orInt fnFlags trFl, p + 20)
+                              else ioReturn (fnFrame, savedMask, fnFlags, p + 12)
+                          checkDisjoint buf bitsOff gcWords ptrWords
+                          gcCnt <- bitmapCount buf bitsOff gcWords
+                          ptrCnt <- bitmapCount buf (bitsOff + gcWords * 4) ptrWords
+                          maxGc <- bitmapMaxWord buf bitsOff gcWords baseW
+                          maxPtr <- bitmapMaxWord buf (bitsOff + gcWords * 4) ptrWords baseW
+                          let maxW = if maxGc > maxPtr then maxGc else maxPtr
+                              usable = usableBytes effFrame effFlags effSaved
+                          if andInt gcRm ptrRm /= 0 || effFrame <= 0 || andInt effFrame 15 /= 0 || usable < 0 || maxW * 8 >= usable
+                            then panic "invalid stackmap overflow roots or usable frame"
+                            else decodeSites (idx + 1) retOff ((retOff, sFlags, effFrame, effSaved, effFlags, gcRm, ptrRm, gcCnt, ptrCnt, maxW) : rev)
+            sites <- decodeSites 0 0 []
+            ioReturn (fnSize, fnFlags, fnFrame, savedMask, sites)
+      lowerOneX86 cc fn = encodeX86 fn (X86Lower.lowerPositioned cc (\_ -> Nothing) fn)
+      encodeX86 fn result = case result of
+        Left err -> panic ("stackmap x86 lower failed: " ++ err)
+        Right pos -> case fn of
+          LowFunction name _ _ _ _ -> case X86Fixup.encodePositionedWithStackMap name X86Fixup.emptyCode pos of
+            Left err -> panic ("stackmap x86 fixup failed: " ++ err)
+            Right (_, Nothing) -> panic ("stackmap missing for " ++ name)
+            Right (_, Just fnMap) -> SM.addFunctionStackMap fnMap SM.emptyStackMapSection
+      lowerOneArm64 abi fn = encodeArm64 fn (lowerPositionedFor abi fn)
+      encodeArm64 fn result = case result of
+        Left err -> panic ("stackmap arm64 lower failed: " ++ err)
+        Right pos -> case fn of
+          LowFunction name _ _ _ _ -> case F.encodePositionedWithStackMap name F.emptyCode pos of
+            Left err -> panic ("stackmap arm64 fixup failed: " ++ err)
+            Right (_, Nothing) -> panic ("stackmap missing for " ++ name)
+            Right (_, Just fnMap) -> SM.addFunctionStackMap fnMap SM.emptyStackMapSection
+      -- Scenario 1: 14 LGc + 2 LI64 + 2 LF64 live across call -> forces callee-saved regs + spills, excludes scalars.
+      gcAndScalarFn =
+        let gcParams = L.map (\i -> (i, LGc)) (indices 0 14)
+            params = L.append gcParams [(14, LI64), (15, LI64), (16, LF64), (17, LF64)]
+            useGc i = LCall [(20 + i, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg (19 + i)), (LGc, LReg i)]
+            body =
+              L.concat
+                [ [LCall [(19, LGc)] (LSymbol "hostCall") [(LI64, LReg 14)]],
+                  L.map useGc (indices 0 14),
+                  [ LBin 40 LI64 LAdd (LReg 14) (LReg 15),
+                    LBin 41 LF64 LFAdd (LReg 16) (LReg 17),
+                    LCall [(42, LGc)] (LSymbol "hostSink") [(LGc, LReg 33), (LI64, LReg 40), (LF64, LReg 41)]
+                  ]
+                ]
+         in LowFunction "sm_gc_and_scalar" True params [LGc] [LowBlock 0 [] body (LRet [LReg 42])]
+      checkScenario1 abi sm expectedFlags forbidRbp = do
+        (_, fnFlags, _, savedMask, sites) <- decodeSingleUnit abi sm
+        if fnFlags /= expectedFlags
+          then panic "stackmap scenario 1 func_flags mismatch"
+          else ioReturn ()
+        if forbidRbp && andInt savedMask (shiftLInt 1 5) /= 0
+          then panic "stackmap scenario 1 Win64 saved_reg_mask must exclude RBP"
+          else ioReturn ()
+        case sites of
+          (_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if popcnt16 gcRm + gcCnt /= 14 || ptrRm /= 0 || ptrCnt /= 0 || andInt sFlags SM.siteFlagHasPtr /= 0
+              then panic "stackmap scenario 1 root count mismatch or scalar leak"
+              else ioReturn ()
+          [] -> panic "stackmap scenario 1 empty sites"
+      -- Scenario 2a: mlf.force.enter pattern (LGc -> LPtr dereferenced across call => strictly LPtr, NEVER LGc!).
+      forceEnterFn =
+        LowFunction
+          "sm_force_enter"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LPtr (LBitcast LGc) (LReg 0),
+                LLoad 2 LI64 (LReg 1) 0,
+                LCall [(3, LGc)] (LSymbol "mlf_force") [(LGc, LReg 0)],
+                LStore LI64 (LReg 2) (LReg 1) 8
+              ]
+              (LRet [LReg 3])
+          ]
+      checkScenario2a abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          [(_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _)] ->
+            if andInt sFlags SM.siteFlagOverflow
+              == 0
+              || andInt sFlags SM.siteFlagHasPtr
+              == 0
+              || gcRm
+              /= 0
+              || gcCnt
+              /= 0
+              || popcnt16 ptrRm
+              + ptrCnt
+              /= 1
+              then panic "stackmap scenario 2a mlf.force.enter must classify thunk strictly as LPtr"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 2a expected exactly 1 site"
+      -- Scenario 2b: 1-capture closure env :: LPtr used ONLY via LBitcast LPtr -> LGc => exact inline movable LGc!
+      closureEnvFn =
+        LowFunction
+          "sm_closure_env1"
+          True
+          [(0, LPtr), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 2 LGc (LBitcast LPtr) (LReg 0),
+                LCall [(3, LGc)] (LSymbol "hostCall") [(LGc, LReg 1)],
+                LCall [(4, LGc)] (LSymbol "hostCall2") [(LGc, LReg 2), (LGc, LReg 3)]
+              ]
+              (LRet [LReg 4])
+          ]
+      checkScenario2b abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          (_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if sFlags /= 0 || ptrRm /= 0 || ptrCnt /= 0 || popcnt16 gcRm + gcCnt /= 1
+              then panic "stackmap scenario 2b 1-capture closure env must stay inline movable LGc"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 2b expected sites"
+      -- Scenario 3: Defer.hs transient cold frame with live LGc + live LPtr across cold mlf_force call.
+      deferFn =
+        LowFunction
+          "sm_defer_transient"
+          True
+          [(0, LGc), (1, LPtr), (2, LI64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [LCmp 3 LI64 LEq (LReg 2) (LImm 0)]
+              (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LReg 0]),
+            LowBlock
+              2
+              []
+              [ LCall [(4, LGc)] (LSymbol "mlf_force") [(LGc, LReg 0)],
+                LLoad 5 LI64 (LReg 1) 0,
+                LStore LI64 (LReg 5) (LReg 1) 8
+              ]
+              (LRet [LReg 0])
+          ]
+      checkScenario3 abi sm expectedEffFlags = do
+        (_, _, fnFrame, savedMask, sites) <- decodeSingleUnit abi sm
+        if fnFrame /= 0 || savedMask /= 0
+          then panic "stackmap scenario 3 deferred function header must have frame_bytes=0 saved_reg_mask=0"
+          else ioReturn ()
+        case sites of
+          [(_, sFlags, effFrame, effSaved, effFlags, gcRm, ptrRm, gcCnt, ptrCnt, _)] ->
+            let wantFlags = orInt SM.siteFlagOverflow (orInt SM.siteFlagTransient SM.siteFlagHasPtr)
+             in if sFlags
+                  /= wantFlags
+                  || effFrame
+                  <= 0
+                  || andInt effFrame 15
+                  /= 0
+                  || effSaved
+                  /= 0
+                  || effFlags
+                  /= expectedEffFlags
+                  || gcRm
+                  /= 0
+                  || ptrRm
+                  /= 0
+                  || gcCnt
+                  /= 1
+                  || ptrCnt
+                  /= 1
+                  then panic "stackmap scenario 3 transient frame metadata mismatch"
+                  else ioReturn ()
+          _ -> panic "stackmap scenario 3 expected 1 transient call site"
+      -- Scenario 4: LAlloca 32B (4 words) + LCall + demoted LTail => 2 sites, both include all 4 alloca ptr words.
+      allocaDemotedFn =
+        LowFunction
+          "sm_alloca_demoted"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 32 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1), (LGc, LReg 0)]
+              ]
+              (LTail (LSymbol "hostTail") [(LGc, LReg 2), (LPtr, LReg 1)])
+          ]
+      checkScenario4 abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          [(_, fl1, _, _, _, _, _, _, ptr1, _), (_, fl2, _, _, _, _, _, _, ptr2, _)] ->
+            if andInt fl1 SM.siteFlagHasPtr == 0 || andInt fl2 SM.siteFlagHasPtr == 0 || ptr1 < 4 || ptr2 < 4
+              then panic "stackmap scenario 4 LAlloca + demoted LTail missing ptr words"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 4 expected 2 call sites (LCall + demoted LTail)"
+      -- Scenario 5: Win64 >= 4096 B frame with ___chkstk_ms probe excluded & multi-word bitmap.
+      win64ProbeFn =
+        LowFunction
+          "sm_win64_probe"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 4160 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1)],
+                LCall [(3, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 0), (LGc, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+  checkScenario1 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 gcAndScalarFn) 0 False
+  checkScenario1 SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 gcAndScalarFn) SM.fnFlagHasFP True
+  checkScenario1 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI gcAndScalarFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64) False
+  checkScenario1 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 gcAndScalarFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64) False
+  checkScenario2a SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 forceEnterFn)
+  checkScenario2a SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 forceEnterFn)
+  checkScenario2a SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI forceEnterFn)
+  checkScenario2a SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 forceEnterFn)
+  checkScenario2b SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 closureEnvFn)
+  checkScenario2b SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 closureEnvFn)
+  checkScenario2b SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI closureEnvFn)
+  checkScenario2b SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 closureEnvFn)
+  checkScenario3 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 deferFn) 0
+  (_, w3Flags, w3Frame, _, w3Sites) <- decodeSingleUnit SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 deferFn)
+  case w3Sites of
+    [(_, sFl, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _)] ->
+      if w3Flags
+        /= SM.fnFlagHasFP
+        || w3Frame
+        <= 0
+        || andInt sFl SM.siteFlagTransient
+        /= 0
+        || andInt sFl SM.siteFlagHasPtr
+        == 0
+        || popcnt16 gcRm
+        + gcCnt
+        /= 1
+        || popcnt16 ptrRm
+        + ptrCnt
+        /= 1
+        then panic "stackmap scenario 3 Win64 non-deferred normal frame mismatch"
+        else ioReturn ()
+    _ -> panic "stackmap scenario 3 Win64 expected 1 call site"
+  checkScenario3 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI deferFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64)
+  checkScenario3 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 deferFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64)
+  checkScenario4 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 allocaDemotedFn)
+  checkScenario4 SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 allocaDemotedFn)
+  checkScenario4 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI allocaDemotedFn)
+  checkScenario4 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 allocaDemotedFn)
+  (_, w5Flags, w5Frame, w5Saved, w5Sites) <- decodeSingleUnit SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 win64ProbeFn)
+  if w5Flags /= SM.fnFlagHasFP || w5Frame < 4160 || andInt w5Saved (shiftLInt 1 5) /= 0 || L.length w5Sites /= 2
+    then panic "stackmap scenario 5 Win64 ___chkstk_ms exclusion or frame header mismatch"
+    else ioReturn ()
+  -- Scenario 6: Arm64 X27 (bit 8) & high base_slot_word (256 > 255) overflow encoding round-trip.
+  let s6Desc1 = SM.CallSiteDesc 4096 0x0100 True True False 0x0100 0 [16] [] SM.emptyAllocaRange
+      s6Desc2 = SM.CallSiteDesc 4096 0x0001 True True False 0x0001 0 [2048, 2056] [] SM.emptyAllocaRange
+      s6Fn = SM.FunctionStackMap "sm_arm64_ov_edge" 32 False True True 4096 0x0101 [SM.CallSiteRecord 12 s6Desc1, SM.CallSiteRecord 24 s6Desc2]
+      s6Sec = SM.addFunctionStackMap s6Fn SM.emptyStackMapSection
+  (_, _, _, _, s6Sites) <- decodeSingleUnit SM.smAbiDarwinArm64 s6Sec
+  case s6Sites of
+    [(12, fl1, 4096, 0x0101, _, 0x0100, 0, 1, 0, 2), (24, fl2, 4096, 0x0101, _, 0x0001, 0, 2, 0, 257)] ->
+      if fl1 /= SM.siteFlagOverflow || fl2 /= SM.siteFlagOverflow
+        then panic "stackmap scenario 6 Arm64 X27 / base_slot_word>255 overflow flags mismatch"
+        else ioReturn ()
+    _ -> panic "stackmap scenario 6 Arm64 X27 / base_slot_word>255 round-trip mismatch"
+  -- Scenario 7: Large legal LAlloca (1 MiB = 131,072 slots = 4,096 bitmap words) +
+  -- sortUniqueSlots O(1)-stack stress + >65535-word fail-closed rejection.
+  let largeAllocaFn =
+        LowFunction
+          "sm_alloca_1mib"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 1048576 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1), (LGc, LReg 0)]
+              ]
+              (LRet [LReg 2])
+          ]
+      checkScenario7 abi sm = do
+        (_, _, fnFrame, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          [(_, sFl, _, _, _, _, _, _, ptrCnt, _)] ->
+            if fnFrame < 1048576 || andInt sFl SM.siteFlagHasPtr == 0 || ptrCnt < 131072
+              then panic "stackmap scenario 7 1 MiB LAlloca ptr bitmap count mismatch"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 7 expected 1 call site"
+      buildAscSlots n i acc =
+        seq
+          i
+          ( seq
+              acc
+              (if i < 0 then acc else buildAscSlots n (i - 1) ((i * 8) : acc))
+          )
+      asc131k = buildAscSlots 131072 131071 []
+      desc131k = L.reverse asc131k
+      sortedAsc = SM.sortUniqueSlots asc131k
+      sortedDesc = SM.sortUniqueSlots (L.append [64, 0, 64] desc131k)
+      tooBigAllocaFn =
+        LowFunction
+          "sm_alloca_16mib"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 16777216 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1)]
+              ]
+              (LRet [LReg 2])
+          ]
+  if L.length sortedAsc /= 131072 || L.length sortedDesc /= 131072
+    then panic "stackmap scenario 7 sortUniqueSlots 131k length mismatch"
+    else ioReturn ()
+  checkScenario7 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 largeAllocaFn)
+  checkScenario7 SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 largeAllocaFn)
+  checkScenario7 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI largeAllocaFn)
+  checkScenario7 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 largeAllocaFn)
+  tooBigEnc <- SM.encodeStackMapSection SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 tooBigAllocaFn)
+  case tooBigEnc of
+    Left _ -> ioReturn ()
+    Right _ -> panic "stackmap scenario 7 16 MiB alloca (>65535 bitmap words) must fail closed"
+  -- Scenario 8: LGc/LPtr <-> LF64 direct and 2-hop via LI64 must fail closed on all 4 ABIs;
+  -- ordinary scalar LF64 -> LI64 (doubleToBits) stays allowed with 0 roots.
+  let expectRejectAll4 = expectRejectWith (\_ -> Nothing)
+      expectRejectWith types label fn =
+        let badX86 cc = case X86Lower.lowerPositioned cc types fn of
+              Left _ -> True
+              Right _ -> False
+            badArm abi = case lowerPositionedFor abi fn of
+              Left _ -> True
+              Right _ -> False
+         in if badX86 X64.ABISysV64 && badX86 X64.ABIWin64 && badArm Frame.DarwinArm64ABI && badArm Frame.LinuxAAPCS64
+              then ioReturn ()
+              else panic ("stackmap expected fail-closed rejection across all 4 ABIs: " ++ label)
+      gcToFpDirectFn =
+        LowFunction
+          "sm_gc_to_fp_direct"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LF64 (LBitcast LGc) (LReg 0),
+                LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 2 LGc (LBitcast LF64) (LReg 1)
+              ]
+              (LRet [LReg 2])
+          ]
+      gcToFpTwoHopFn =
+        LowFunction
+          "sm_gc_to_fp_twohop"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LI64 (LBitcast LGc) (LReg 0),
+                LUnary 2 LF64 (LBitcast LI64) (LReg 1),
+                LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 3 LI64 (LBitcast LF64) (LReg 2),
+                LUnary 4 LGc (LBitcast LI64) (LReg 3)
+              ]
+              (LRet [LReg 4])
+          ]
+      scalarDoubleToBitsFn =
+        LowFunction
+          "sm_double_to_bits_ok"
+          True
+          [(0, LF64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LI64 (LBitcast LF64) (LReg 0),
+                LCall [(2, LGc)] (LSymbol "mlf_box_int64") [(LI64, LReg 1)],
+                LCall [(3, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 2), (LGc, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+      fpParallelSmuggleFn =
+        LowFunction
+          "sm_fp_parallel_smuggle"
+          True
+          [(0, LF64)]
+          [LGc]
+          [ LowBlock 0 [] [LUnary 1 LI64 (LBitcast LF64) (LReg 0)] (LJump (LowEdge 1 [LReg 1])),
+            LowBlock 1 [(2, LI64)] [LCall [] (LSymbol "mlf_gc_collect") []] (LJump (LowEdge 2 [LReg 2])),
+            LowBlock 2 [(3, LI64)] [LUnary 4 LGc (LBitcast LI64) (LReg 3)] (LRet [LReg 4])
+          ]
+  expectRejectAll4 "LGc <-> LF64 direct bitcast" gcToFpDirectFn
+  expectRejectAll4 "LGc -> LI64 -> LF64 two-hop bitcast" gcToFpTwoHopFn
+  expectRejectAll4 "LF64 -> LI64 -> Parallel -> LGc cross-block smuggle" fpParallelSmuggleFn
+  (_, _, _, _, s8OkSites) <- decodeSingleUnit SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 scalarDoubleToBitsFn)
+  case s8OkSites of
+    [(_, 0, _, _, _, 0, 0, 0, 0, _)] -> ioReturn ()
+    _ -> panic "stackmap scenario 8 scalar doubleToBits must remain valid with 0 roots"
+  -- Scenario 9: a branch does not authorize reinterpreting a scalar,
+  -- nor may an unmodified handle escape via an integer return.
+  let intBranchCastFn =
+        LowFunction
+          "sm_int_branch_cast"
+          True
+          [(0, LI64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [LCmp 1 LI64 LEq (LReg 0) (LImm 1)]
+              (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [LUnary 2 LGc (LBitcast LI64) (LReg 0)] (LRet [LReg 2]),
+            LowBlock
+              2
+              []
+              [ LCall [] (LSymbol "mlf_gc_collect") [],
+                LCall [(3, LGc)] (LSymbol "mlf_box_int64") [(LI64, LReg 0)]
+              ]
+              (LRet [LReg 3])
+          ]
+      gcToIntCrossCallFn =
+        LowFunction
+          "sm_gc_to_int_cross_call"
+          True
+          [(0, LGc)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LI64 (LBitcast LGc) (LReg 0),
+                LCall [] (LSymbol "mlf_gc_collect") []
+              ]
+              (LRet [LReg 1])
+          ]
+      checkStrictlyOnePtr label abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          (_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if andInt sFlags SM.siteFlagHasPtr == 0 || gcRm /= 0 || gcCnt /= 0 || popcnt16 ptrRm + ptrCnt /= 1
+              then panic ("stackmap " ++ label ++ " must report exactly 1 read-only LPtr and 0 writable LGc")
+              else ioReturn ()
+          [] -> panic ("stackmap " ++ label ++ " missing call site")
+  expectRejectAll4 "conditional scalar to LGc" intBranchCastFn
+  expectRejectAll4 "returning frozen GC bits" gcToIntCrossCallFn
+  -- Scenario 10: Unaligned LGc store into LAlloca fails closed across all 4 ABIs
+  -- (direct offset +1, unaligned align-1 second alloca, derived +1 pointer),
+  -- while ordinary unaligned scalar LI64 store into LAlloca remains allowed.
+  let unalignedGcOffFn =
+        LowFunction
+          "sm_alloca_unaligned_gc_off"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 16 16,
+                LStore LGc (LReg 0) (LReg 1) 1,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1)]
+              ]
+              (LRet [LReg 2])
+          ]
+      unalignedGcBaseFn =
+        LowFunction
+          "sm_alloca_unaligned_gc_base"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 1 1,
+                LAlloca 2 8 1,
+                LStore LGc (LReg 0) (LReg 2) 0,
+                LCall [(3, LGc)] (LSymbol "hostCall") [(LPtr, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+      unalignedGcDerivedFn =
+        LowFunction
+          "sm_alloca_unaligned_gc_derived"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 16 16,
+                LBin 2 LPtr LAdd (LReg 1) (LImm 1),
+                LStore LGc (LReg 0) (LReg 2) 0,
+                LCall [(3, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1)]
+              ]
+              (LRet [LReg 3])
+          ]
+      unalignedIntLoadTaintedFn =
+        LowFunction
+          "sm_alloca_unaligned_tainted_load"
+          True
+          [(0, LI64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 16 16,
+                LStore LI64 (LReg 0) (LReg 1) 1,
+                LLoad 2 LI64 (LReg 1) 1,
+                LUnary 3 LGc (LBitcast LI64) (LReg 2),
+                LCall [(4, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 3), (LGc, LReg 3)]
+              ]
+              (LRet [LReg 4])
+          ]
+      unalignedScalarOkFn =
+        LowFunction
+          "sm_alloca_unaligned_scalar_ok"
+          True
+          [(0, LI64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 32 16,
+                LStore LI64 (LReg 0) (LReg 1) 1,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1)]
+              ]
+              (LRet [LReg 2])
+          ]
+  expectRejectAll4 "unaligned LGc store +1 into LAlloca" unalignedGcOffFn
+  expectRejectAll4 "unaligned align-1 LAlloca LGc store" unalignedGcBaseFn
+  expectRejectAll4 "derived +1 LAlloca LGc store" unalignedGcDerivedFn
+  expectRejectAll4 "unaligned pointer-tainted LI64 load from LAlloca" unalignedIntLoadTaintedFn
+  (_, _, _, _, s10OkSites) <- decodeSingleUnit SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 unalignedScalarOkFn)
+  if L.length s10OkSites /= 1
+    then panic "stackmap scenario 10 unaligned scalar LAlloca store must remain allowed"
+    else ioReturn ()
+  -- Scenario 11: Conditional LPtr -> LGc with safepoint BEFORE branch must keep
+  -- LPtr strictly read-only (never rewrite an arbitrary MlfEnv* on the false branch).
+  let condPtrCastFn =
+        LowFunction
+          "sm_cond_ptr_cast"
+          True
+          [(0, LPtr), (1, LI1)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [LCall [] (LSymbol "mlf_gc_collect") []]
+              (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [LUnary 2 LGc (LBitcast LPtr) (LReg 0)] (LRet [LReg 2]),
+            LowBlock 2 [] [] (LRet [LImm 1])
+          ]
+  checkStrictlyOnePtr "scenario 11 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 condPtrCastFn)
+  checkStrictlyOnePtr "scenario 11 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 condPtrCastFn)
+  checkStrictlyOnePtr "scenario 11 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI condPtrCastFn)
+  checkStrictlyOnePtr "scenario 11 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 condPtrCastFn)
+  -- Scenario 11b: reversing SSA numbering cannot hide a stack address.
+  let unaliasedAllocaCastFn =
+        LowFunction
+          "sm_unaliased_alloca_cast"
+          True
+          []
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 5 16 16,
+                LUnary 2 LGc (LBitcast LPtr) (LReg 5),
+                LCall [] (LSymbol "mlf_gc_collect") []
+              ]
+              (LRet [LReg 2])
+          ]
+  expectRejectAll4 "unaliased stack address as LGc" unaliasedAllocaCastFn
+  -- Scenario 12: Single-call diamond where a sibling block defines an LGc whose
+  -- linear interval spans the call block -> exact CFG liveness must report 0 roots
+  -- at the call site (never an uninitialized sibling-branch LGc slot/reg).
+  let siblingIntervalFn =
+        LowFunction
+          "sm_sibling_single_call"
+          True
+          [(0, LI1), (1, LPtr)]
+          [LGc]
+          [ LowBlock 0 [] [] (LBranch (LReg 0) (LowEdge 2 []) (LowEdge 1 [])),
+            LowBlock 2 [] [LLoad 2 LGc (LReg 1) 0] (LJump (LowEdge 3 [])),
+            LowBlock 1 [] [LCall [] (LSymbol "mlf_gc_collect") []] (LRet [LImm 1]),
+            LowBlock 3 [] [] (LRet [LReg 2])
+          ]
+      checkZeroRoots label abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          [(_, sFl, _, _, _, 0, 0, 0, 0, _)] ->
+            if andInt sFl SM.siteFlagHasPtr /= 0
+              then panic ("stackmap " ++ label ++ " unexpected SITE_HAS_PTR at 0-root site")
+              else ioReturn ()
+          _ -> panic ("stackmap " ++ label ++ " must report 0 roots at sibling single-call site")
+  checkZeroRoots "scenario 12 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 siblingIntervalFn)
+  checkZeroRoots "scenario 12 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 siblingIntervalFn)
+  checkZeroRoots "scenario 12 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI siblingIntervalFn)
+  checkZeroRoots "scenario 12 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 siblingIntervalFn)
+  -- Scenario 13: 11 parallel LGc -> LI64 values threaded across two Parallel block-param
+  -- edges with mlf_gc_collect() in the middle block (forces register + stack spills on all
+  -- 4 ABIs); every single LI64 carrier must be reported as read-only LPtr (0 writable LGc).
+  let parallelElevenFn =
+        let ks = indices 0 11
+            params = L.map (\i -> (i, LGc)) ks
+            castToInt i = LUnary (11 + i) LI64 (LBitcast LGc) (LReg i)
+            b1Params = L.map (\i -> (30 + i, LI64)) ks
+            b2Params = L.map (\i -> (50 + i, LI64)) ks
+            castBack i = LUnary (70 + i) LGc (LBitcast LI64) (LReg (50 + i))
+            combine i = LCall [(89 + i, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg (88 + i)), (LGc, LReg (70 + i))]
+            b2Body =
+              L.concat
+                [ L.map castBack ks,
+                  [LCall [(90, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 70), (LGc, LReg 71)]],
+                  L.map combine (indices 2 11)
+                ]
+         in LowFunction
+              "sm_parallel_11_li64_roots"
+              True
+              params
+              [LGc]
+              [ LowBlock 0 [] (L.map castToInt ks) (LJump (LowEdge 1 (L.map (\i -> LReg (11 + i)) ks))),
+                LowBlock 1 b1Params [LCall [] (LSymbol "mlf_gc_collect") []] (LJump (LowEdge 2 (L.map (\i -> LReg (30 + i)) ks))),
+                LowBlock 2 b2Params b2Body (LRet [LReg 99])
+              ]
+      checkScenario13 label abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          (_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if andInt sFlags SM.siteFlagHasPtr == 0 || gcRm /= 0 || gcCnt /= 0 || popcnt16 ptrRm + ptrCnt /= 11 || ptrCnt < 1
+              then panic ("stackmap " ++ label ++ " must report all 11 parallel LI64 carriers as read-only LPtr (with >= 1 spill)")
+              else ioReturn ()
+          [] -> panic ("stackmap " ++ label ++ " missing call site")
+  checkScenario13 "scenario 13 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 parallelElevenFn)
+  checkScenario13 "scenario 13 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 parallelElevenFn)
+  checkScenario13 "scenario 13 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI parallelElevenFn)
+  checkScenario13 "scenario 13 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 parallelElevenFn)
+  -- Scenario 13b: When %0:LGc -> %1:LI64 escapes via a same-epoch LowEdge into %2:LI64
+  -- and BOTH %0 and %2 remain live across mlf_gc_collect(), BOTH must be read-only LPtr
+  -- (0 writable LGc) so GC can never relocate %0 while %2 holds a frozen bitwise copy.
+  let parallelEscapedAliasFn =
+        LowFunction
+          "sm_parallel_escaped_alias"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0)] (LJump (LowEdge 1 [LReg 1])),
+            LowBlock
+              1
+              [(2, LI64)]
+              [ LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 3 LGc (LBitcast LI64) (LReg 2),
+                LCall [(4, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 0), (LGc, LReg 3)]
+              ]
+              (LRet [LReg 4])
+          ]
+      checkScenario13b label abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          (_, sFl, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if andInt sFl SM.siteFlagHasPtr == 0 || gcRm /= 0 || gcCnt /= 0 || popcnt16 ptrRm + ptrCnt /= 2
+              then panic ("stackmap " ++ label ++ " must report two read-only roots and no writable LGc")
+              else ioReturn ()
+          [] -> panic ("stackmap " ++ label ++ " missing call site")
+  checkScenario13b "scenario 13b SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 parallelEscapedAliasFn)
+  checkScenario13b "scenario 13b Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 parallelEscapedAliasFn)
+  checkScenario13b "scenario 13b DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI parallelEscapedAliasFn)
+  checkScenario13b "scenario 13b LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 parallelEscapedAliasFn)
+  -- Scenario 14: Unaliased LGc -> LI64 (s >= d, e.g. %5:LGc -> %1:LI64) must pin BOTH
+  -- source %5 and integer copy %1 as read-only LPtr (gc=0, ptr=2 across all 4 ABIs).
+  let unaliasedGcToIntFn =
+        LowFunction
+          "sm_unaliased_gc_to_int"
+          True
+          [(5, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LI64 (LBitcast LGc) (LReg 5),
+                LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 2 LGc (LBitcast LI64) (LReg 1),
+                LCall [(3, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 5), (LGc, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+  checkScenario13b "scenario 14 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 unaliasedGcToIntFn)
+  checkScenario13b "scenario 14 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 unaliasedGcToIntFn)
+  checkScenario13b "scenario 14 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI unaliasedGcToIntFn)
+  checkScenario13b "scenario 14 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 unaliasedGcToIntFn)
+  -- Scenario 15: Out-of-order block layout [entry, B1, B2, B3] with CFG entry -> B2 -> B1 -> B3.
+  -- B2 defines %1 = bitcast(LGc->LI64, %0) at epoch 3, then B1 (epoch 2) forwards %1 via LowEdge
+  -- to B3; explicit markIntEscape guarantees no epoch collision (gc=0, ptr=2 across all 4 ABIs).
+  let outOfOrderEpochFn =
+        LowFunction
+          "sm_out_of_order_epoch"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LJump (LowEdge 2 [])),
+            LowBlock 1 [] [] (LJump (LowEdge 3 [LReg 1])),
+            LowBlock 2 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0)] (LJump (LowEdge 1 [])),
+            LowBlock
+              3
+              [(2, LI64)]
+              [ LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 3 LGc (LBitcast LI64) (LReg 2),
+                LCall [(4, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 0), (LGc, LReg 3)]
+              ]
+              (LRet [LReg 4])
+          ]
+  checkScenario13b "scenario 15 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 outOfOrderEpochFn)
+  checkScenario13b "scenario 15 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 outOfOrderEpochFn)
+  checkScenario13b "scenario 15 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI outOfOrderEpochFn)
+  checkScenario13b "scenario 15 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 outOfOrderEpochFn)
+  -- Scenario 16: Self-recursive LTail (lowered to Parallel + loop jump by Select.hs) threading
+  -- LGc -> LI64 back into entry LI64 formal across an LCall safepoint; BOTH formal %0 and
+  -- source %1 must be reported as read-only LPtr (gc=0, ptr=2 across all 4 ABIs).
+  let selfTailLi64 use =
+        LowFunction
+          "sm_self_tail_li64_root"
+          True
+          [(0, LI64), (1, LGc), (2, LI1)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 3 LI64 (LBitcast LGc) (LReg 1)
+              ]
+              (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] use (LRet [LReg 5]),
+            LowBlock
+              2
+              []
+              []
+              (LTail (LSymbol "sm_self_tail_li64_root") [(LI64, LReg 3), (LGc, LReg 1), (LI1, LImm 1)])
+          ]
+      -- The initial argument can be any integer. A comparison is safe,
+      -- but the backedge cannot authorize reboxing the entry argument.
+      selfTailLi64Fn = selfTailLi64 [LCmp 4 LI64 LEq (LReg 0) (LReg 3), LSelect 5 LGc (LReg 4) (LReg 1) (LImm 6)]
+  checkScenario13b "scenario 16 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 selfTailLi64Fn)
+  checkScenario13b "scenario 16 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 selfTailLi64Fn)
+  checkScenario13b "scenario 16 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI selfTailLi64Fn)
+  checkScenario13b "scenario 16 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 selfTailLi64Fn)
+
+  -- Scenario 17: a same-type bitcast can be a real copy, just like LCopy.
+  -- The aliased source and the independent integer must both stay read-only.
+  let collect = LCall [] (LSymbol "mlf_gc_collect") []
+      copiedBits =
+        LowFunction
+          "sm_copied_bits"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 5 LI64 (LBitcast LGc) (LReg 0),
+                LUnary 1 LI64 (LBitcast LI64) (LReg 5),
+                collect,
+                LUnary 2 LGc (LBitcast LI64) (LReg 1),
+                LCall [(3, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 0), (LGc, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+  checkScenario13b "scenario 17 SysV64" SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 copiedBits)
+  checkScenario13b "scenario 17 Win64" SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 copiedBits)
+  checkScenario13b "scenario 17 DarwinArm64" SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI copiedBits)
+  checkScenario13b "scenario 17 LinuxAAPCS64" SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 copiedBits)
+  -- Scenario 18: identities preserve the bits in either direction, including
+  -- the value result of a checked arithmetic operation. Verify LowIR first.
+  let rejectVerified fn@(LowFunction name _ _ _ _) = case NativeVerify.verifyLowWithPolicy True NativeRuntime.runtimeSignature fn of
+        Left err -> panic ("invalid stackmap fixture " ++ err)
+        Right () -> expectRejectAll4 name fn
+      identityBridge op =
+        LowFunction
+          "sm_identity_bridge"
+          True
+          [(0, LPtr)]
+          [LF64]
+          [LowBlock 0 [] [LUnary 1 LI64 (LBitcast LPtr) (LReg 0), op, LUnary 3 LF64 (LBitcast LI64) (LReg 2), collect] (LRet [LReg 3])]
+      checkedBridge =
+        LowFunction
+          "sm_checked_bridge"
+          True
+          [(0, LF64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LI64 (LBitcast LF64) (LReg 0),
+                collect,
+                LOverflow 2 3 LAdd (LReg 1) (LImm 0),
+                LUnary 4 LGc (LBitcast LI64) (LReg 2)
+              ]
+              (LRet [LReg 4])
+          ]
+  rejectVerified (identityBridge (LBin 2 LI64 LMul (LImm 1) (LReg 1)))
+  rejectVerified (identityBridge (LBin 2 LI64 LLShr (LReg 1) (LImm 0)))
+  rejectVerified (identityBridge (LBin 2 LI64 LAnd (LReg 1) (LReg 1)))
+  rejectVerified checkedBridge
+  -- Scenario 19: neither checked arithmetic nor saving and reloading the
+  -- address can turn a misaligned stack address into a proven-aligned one.
+  let badStackBase ops =
+        LowFunction
+          "sm_bad_stack_base"
+          True
+          [(0, LPtr)]
+          []
+          [LowBlock 0 [] (LAlloca 1 32 16 : L.append ops [LStore LPtr (LReg 0) (LReg 5) 0, collect]) (LRet [])]
+  rejectVerified (badStackBase [LUnary 2 LI64 (LBitcast LPtr) (LReg 1), LOverflow 3 4 LAdd (LReg 2) (LImm 1), LUnary 5 LPtr (LBitcast LI64) (LReg 3)])
+  rejectVerified (badStackBase [LBin 2 LPtr LAdd (LReg 1) (LImm 1), LStore LPtr (LReg 2) (LReg 1) 16, LLoad 5 LPtr (LReg 1) 16])
+  -- Neither copies nor edges prove that an arbitrary integer is a handle.
+  let forkEnd = [LUnary 5 LGc (LBitcast LI64) (LReg 3), collect, LUnary 6 LF64 (LBitcast LI64) (LReg 4)]
+      forkEdge =
+        LowFunction
+          "sm_fork_edge"
+          True
+          [(0, LI64)]
+          [LF64]
+          [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 0])),
+            LowBlock 1 [(3, LI64), (4, LI64)] forkEnd (LRet [LReg 6])
+          ]
+      forkCopy =
+        LowFunction
+          "sm_fork_copy"
+          True
+          [(9, LI64)]
+          [LF64]
+          [LowBlock 0 [] (LCopy 3 LI64 (LReg 9) : LCopy 4 LI64 (LReg 9) : forkEnd) (LRet [LReg 6])]
+      forkSelf =
+        LowFunction
+          "sm_fork_self"
+          True
+          [(3, LI64), (4, LI64), (7, LI1), (9, LI64)]
+          [LF64]
+          [ LowBlock 0 [] [] (LBranch (LReg 7) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] forkEnd (LRet [LReg 6]),
+            LowBlock 2 [] [] (LTail (LSymbol "sm_fork_self") [(LI64, LReg 9), (LI64, LReg 9), (LI1, LImm 1), (LI64, LReg 9)])
+          ]
+      selectScalar =
+        LowFunction
+          "sm_select_scalar"
+          True
+          [(0, LGc), (1, LI64), (2, LI1)]
+          [LF64]
+          [LowBlock 0 [] [LUnary 3 LI64 (LBitcast LGc) (LReg 0), LSelect 4 LI64 (LReg 2) (LReg 3) (LReg 1), collect, LUnary 5 LF64 (LBitcast LI64) (LReg 1)] (LRet [LReg 5])]
+      checkedKinds fn@(LowFunction name _ params results _) offsets =
+        let sig sym = if eqString name sym then Just (NativeRuntime.Signature (L.map L.snd params) results) else NativeRuntime.runtimeSignature sym
+         in case NativeVerify.verifyLowWithPolicy True sig fn of
+              Left err -> panic ("invalid stackmap fixture " ++ err)
+              Right () -> SM.rootKindsOf fn offsets
+      rejectFlow fn@(LowFunction name _ _ _ _) offsets = case checkedKinds fn offsets of
+        Left _ -> expectRejectAll4 name fn
+        Right _ -> panic ("stackmap missed stack or integer flow " ++ name)
+      acceptAll fn = do
+        _ <- decodeSingleUnit SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 fn)
+        _ <- decodeSingleUnit SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 fn)
+        _ <- decodeSingleUnit SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI fn)
+        _ <- decodeSingleUnit SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 fn)
+        ioReturn ()
+  rejectFlow (selfTailLi64 [LUnary 5 LGc (LBitcast LI64) (LReg 0)]) IM.empty
+  rejectFlow forkEdge IM.empty
+  rejectFlow forkCopy IM.empty
+  rejectFlow forkSelf IM.empty
+  case checkedKinds selectScalar IM.empty of
+    Right (SM.RootKinds _ ps ss) -> if IS.member 4 ps && IS.member 1 ss then acceptAll selectScalar else panic "select contaminated scalar input"
+    Left err -> panic err
+  -- Stack contents are distinct from stack addresses. Test the same word,
+  -- a disjoint word, a derived address, and a possibly aliasing read.
+  let offsets = IM.singleton 1 32
+      area = LAlloca 1 32 16
+      saveBits = [area, LUnary 2 LI64 (LBitcast LGc) (LReg 0), LStore LI64 (LReg 2) (LReg 1) 0]
+      toDouble = LUnary 4 LF64 (LBitcast LI64) (LReg 3)
+      memoryFn name ops = LowFunction name True [(0, LGc), (7, LI64)] [LF64] [LowBlock 0 [] (L.append ops [collect, toDouble]) (LRet [LReg 4])]
+      sameWord = LLoad 3 LI64 (LReg 1) 0
+      reloadBits = memoryFn "sm_reload_bits" (L.append saveBits [sameWord])
+      reloadAlias = memoryFn "sm_reload_alias" (L.append saveBits [LBin 5 LPtr LAdd (LReg 1) (LImm 8), LLoad 3 LI64 (LReg 5) (0 - 8)])
+      reloadUnknown = memoryFn "sm_reload_unknown" (L.append saveBits [LBin 5 LPtr LAdd (LReg 1) (LReg 7), LLoad 3 LI64 (LReg 5) 0])
+      reloadMisaligned =
+        LowFunction
+          "sm_reload_misaligned"
+          True
+          [(0, LGc)]
+          []
+          [LowBlock 0 [] (L.append saveBits [sameWord, collect, LStore LI64 (LReg 3) (LReg 1) 9]) (LRet [])]
+      scalarStore = LStore LI64 (LReg 7) (LReg 1) 8
+      scalarLoad = LLoad 3 LI64 (LReg 1) 8
+      disjoint = memoryFn "sm_disjoint_word" [area, LStore LGc (LReg 0) (LReg 1) 0, scalarStore, scalarLoad]
+      pureScalar = memoryFn "sm_scalar_word" [area, scalarStore, scalarLoad]
+      privateSlot = memoryFn "sm_private_slot" [area, LStore LPtr (LReg 1) (LReg 1) 16, sameWord]
+      escaped = LowFunction "sm_escaped_stack" True [(9, LPtr)] [LF64] [LowBlock 0 [] [area, LStore LPtr (LReg 1) (LReg 1) 16, LCall [] (LReg 9) [(LPtr, LReg 1)], sameWord, collect, toDouble] (LRet [LReg 4])]
+      throughTwo = memoryFn "sm_second_word" (L.append saveBits [LLoad 5 LI64 (LReg 1) 0, LStore LI64 (LReg 5) (LReg 1) 8, scalarLoad])
+      directPtr = memoryFn "sm_reload_gc" [area, LStore LGc (LReg 0) (LReg 1) 0, sameWord]
+      checkScalar fn = case checkedKinds fn offsets of
+        Left err -> panic err
+        Right (SM.RootKinds _ _ ss) -> if IS.member 3 ss then acceptAll fn else panic "unrelated scalar stack slot marked as root"
+  rejectFlow reloadBits offsets
+  rejectFlow reloadAlias offsets
+  rejectFlow reloadUnknown offsets
+  rejectFlow reloadMisaligned offsets
+  rejectFlow throughTwo offsets
+  rejectFlow directPtr offsets
+  rejectFlow escaped offsets
+  checkScalar privateSlot
+  checkScalar disjoint
+  checkScalar pureScalar
+  -- Only a removed, identical backedge may preserve writable env precision.
+  let recurEnv extra val =
+        LowFunction
+          "sm_recur_env"
+          True
+          [(0, LPtr), (1, LI1)]
+          [LGc]
+          [ LowBlock 0 [] (L.append [LUnary 2 LGc (LBitcast LPtr) (LReg 0), collect] extra) (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LReg 2]),
+            LowBlock 2 [] [] (LTail (LSymbol "sm_recur_env") [(LPtr, val), (LI1, LImm 1)])
+          ]
+      env = recurEnv [] (LReg 0)
+      checkEnv fn = case checkedKinds fn IM.empty of
+        Right (SM.RootKinds _ ptr _) -> if IS.member 0 ptr then ioReturn () else panic "changed recursive env must remain read-only"
+        Left err -> panic err
+  case checkedKinds env IM.empty of
+    Right (SM.RootKinds gc _ _) -> if IS.member 0 gc then ioReturn () else panic "same recursive env lost precision"
+    Left err -> panic err
+  checkScenario2b SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 env)
+  checkScenario2b SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 env)
+  checkScenario2b SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI env)
+  checkScenario2b SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 env)
+  checkEnv (recurEnv [] (LSymbol "otherEnv"))
+  rejectFlow (recurEnv [] (LImm 0)) IM.empty
+  case checkedKinds (recurEnv [LAlloca 8 32 16] (LReg 0)) (IM.singleton 8 32) of
+    Right (SM.RootKinds _ ptr _) -> if IS.member 0 ptr then ioReturn () else panic "real tail call lost pointer use"
+    Left err -> panic err
+  -- Scenario 21: full-width arithmetic may hide the only live copy. Keep
+  -- all eleven independent carriers live at the first call, including
+  -- spills, without classifying the shared integer zero as a root.
+  let carrierFn count op =
+        let ids = indices 0 count
+            bitcast i = LUnary (11 + i) LI64 (LBitcast LGc) (LReg i)
+            before i = op (30 + i) (LReg (11 + i)) False
+            after i = op (50 + i) (LReg (30 + i)) True
+            back i = LUnary (70 + i) LGc (LBitcast LI64) (LReg (50 + i))
+            sink = if count == 1 then [] else [LCall [] (LSymbol "hostCarriers") (L.map (\i -> (LGc, LReg (70 + i))) ids)]
+            body = L.concat [L.map bitcast ids, [LCopy 22 LI64 (LImm 0)], L.map before ids, [collect], L.map after ids, L.map back ids, sink]
+            fn = LowFunction "sm_arithmetic_carriers" True (L.map (\i -> (i, LGc)) ids) [LGc] [LowBlock 0 [] body (LRet [LReg 70])]
+            signature sym = if eqString sym "hostCarriers" then Just (NativeRuntime.Signature (L.map (\_ -> LGc) ids) []) else NativeRuntime.runtimeSignature sym
+         in case NativeVerify.verifyLowWithPolicy True signature fn of
+              Left err -> panic ("invalid arithmetic fixture " ++ err)
+              Right () -> fn
+      addZero d x _ = LBin d LI64 LAdd x (LReg 22)
+      shiftAddr d x undo = LBin d LI64 (if undo then LSub else LAdd) x (LImm 8)
+      checked d x _ = LOverflow d (d + 100) LAdd x (LReg 22)
+      single = carrierFn 1 addZero
+      eleven = carrierFn 11 addZero
+      checkedAdd = carrierFn 1 checked
+      firstRoots abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          (_, flags, _, _, _, gr, pr, gs, ps, _) : _ ->
+            let n = popcnt16 pr + ps
+             in if gr /= 0 || gs /= 0 || (n > 0 && andInt flags SM.siteFlagHasPtr == 0) || (n == 11 && ps == 0)
+                  then panic "invalid arithmetic root kind or no spill"
+                  else ioReturn n
+          _ -> panic "missing carrier safepoint"
+      checkCarriers abi lower = do
+        x <- firstRoots abi (lower single)
+        y <- firstRoots abi (lower eleven)
+        z <- firstRoots abi (lower checkedAdd)
+        if x == 1 && y == 11 && z == 1
+          then ioReturn ()
+          else panic ("stackmap arithmetic ABI " ++ showInt abi ++ " expected 1/11/1 roots, got " ++ showInt x ++ "/" ++ showInt y ++ "/" ++ showInt z)
+      isolated =
+        LowFunction
+          "sm_escaped_a_private_b"
+          True
+          [(0, LPtr), (7, LI64)]
+          [LF64]
+          [LowBlock 0 [] [area, LCall [] (LReg 0) [(LPtr, LReg 1)], LAlloca 8 16 16, LStore LI64 (LReg 7) (LReg 8) 8, LLoad 3 LI64 (LReg 8) 8, collect, toDouble] (LRet [LReg 4])]
+  case checkedKinds isolated (IM.insert 8 64 offsets) of
+    Right (SM.RootKinds _ _ ss) -> if IS.member 3 ss then acceptAll isolated else panic "private B marked as a pointer"
+    Left err -> panic ("private B rejected after A escaped " ++ err)
+  -- A 16-byte packed WHNF already has its LGc handle at base + 8.
+  expectRejectAll4 "LGc + 8 can reach the next old-gen slot" (carrierFn 1 shiftAddr)
+  -- The OBJ visitor can reject even an in-object cursor (base + 9).
+  -- Only the displaced LPtr survives the collection in this round trip.
+  let displaced k =
+        LowFunction
+          "sm_displaced_gc_ptr"
+          True
+          [(0, LGc), (5, LI64)]
+          [LGc]
+          [LowBlock 0 [] [LUnary 1 LPtr (LBitcast LGc) (LReg 0), LBin 2 LPtr LAdd (LReg 1) k, collect, LBin 3 LPtr LSub (LReg 2) k, LUnary 4 LGc (LBitcast LPtr) (LReg 3)] (LRet [LReg 4])]
+      -- This case exercises only live-through, with no later cast to LGc.
+      acrossEdge =
+        LowFunction
+          "sm_gc_cursor_edge"
+          True
+          [(0, LGc)]
+          [LPtr]
+          [ LowBlock 0 [] [LBin 2 LPtr LSub (LReg 0) (LImm 1)] (LJump (LowEdge 1 [LReg 2])),
+            LowBlock 1 [(1, LPtr)] [collect] (LRet [LReg 1])
+          ]
+      -- Here the conversion precedes the call, so the cast alone must fail.
+      earlyCast =
+        LowFunction
+          "sm_displaced_gc_cast"
+          True
+          [(8, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LUnary 3 LPtr (LBitcast LGc) (LReg 8), LBin 2 LPtr LAdd (LReg 3) (LImm 8), LUnary 1 LGc (LBitcast LPtr) (LReg 2), collect] (LRet [LReg 1])]
+      -- A live base protects its own cursor, as in mlf.curry.env.step.
+      -- A different live object at the same safepoint is insufficient.
+      keepBase base =
+        LowFunction
+          "sm_gc_cursor_owner"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LBin 2 LPtr LAdd (LReg 0) (LImm 8), collect, LStore LI64 (LImm 0) (LReg 2) 0] (LRet [LReg base])]
+      rawCursor =
+        LowFunction
+          "sm_raw_cursor"
+          True
+          [(0, LGc)]
+          [LPtr]
+          [LowBlock 0 [] [LLoad 1 LPtr (LReg 0) 0, LBin 2 LPtr LAdd (LReg 1) (LImm 1), collect] (LRet [LReg 2])]
+      onePtr fn@(LowFunction name _ _ _ _) = case checkedKinds fn IM.empty of
+        Left err -> panic err
+        Right _ -> do
+          checkStrictlyOnePtr name SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 fn)
+          checkStrictlyOnePtr name SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 fn)
+          checkStrictlyOnePtr name SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI fn)
+          checkStrictlyOnePtr name SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 fn)
+  rejectVerified (displaced (LImm 1))
+  rejectVerified (displaced (LReg 5))
+  rejectVerified acrossEdge
+  rejectVerified earlyCast
+  rejectFlow (keepBase 1) IM.empty
+  case checkedKinds (keepBase 0) IM.empty of
+    Left err -> panic err
+    Right _ -> acceptAll (keepBase 0)
+  onePtr (displaced (LImm 0))
+  rejectVerified rawCursor
+  checkCarriers SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64)
+  checkCarriers SM.smAbiWin64 (lowerOneX86 X64.ABIWin64)
+  checkCarriers SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI)
+  checkCarriers SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64)
+  -- Scalar projections and a genuine tag injection must not create roots.
+  -- A raw full-width path to a floating register must still be rejected.
+  let tagFn op k =
+        LowFunction
+          "sm_scalar_projection"
+          True
+          [(0, LGc)]
+          [LI64]
+          [LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 op (LReg 1) (LImm k), collect] (LRet [LReg 2])]
+      rebox payload =
+        LowFunction
+          "sm_smallint_roundtrip"
+          True
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAShr (LReg 1) (LImm 1), collect, LBin 3 LI64 LShl (LReg 2) (LImm 1), LBin payload LI64 LOr (LReg 3) (LImm 1), LUnary 5 LGc (LBitcast LI64) (LReg payload)] (LRet [LReg 5])]
+      scalarBits =
+        LowFunction
+          "sm_scalar_bits"
+          True
+          [(0, LF64), (1, LI64)]
+          [LF64]
+          [LowBlock 0 [] [LUnary 2 LI64 (LBitcast LF64) (LReg 0), LBin 3 LI64 LXor (LReg 2) (LReg 1), collect, LBin 4 LI64 LXor (LReg 3) (LReg 1), LUnary 5 LF64 (LBitcast LI64) (LReg 4)] (LRet [LReg 5])]
+      scalarCheck fn@(LowFunction name _ _ _ _) = case checkedKinds fn IM.empty of
+        Left err -> panic err
+        Right _ -> do
+          checkZeroRoots name SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 fn)
+          checkZeroRoots name SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 fn)
+          checkZeroRoots name SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI fn)
+          checkZeroRoots name SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 fn)
+      escapedAlias = LowFunction "sm_derived_escape" True [(0, LPtr)] [LF64] [LowBlock 0 [] [area, LBin 5 LPtr LAdd (LReg 1) (LImm 8), LCall [] (LReg 0) [(LPtr, LReg 5)], sameWord, collect, toDouble] (LRet [LReg 4])]
+      xorBridge =
+        LowFunction
+          "sm_xor_bridge"
+          True
+          [(0, LPtr), (1, LI64)]
+          [LF64]
+          [LowBlock 0 [] [LUnary 2 LI64 (LBitcast LPtr) (LReg 0), LBin 3 LI64 LXor (LReg 2) (LReg 1), collect, LBin 4 LI64 LXor (LReg 3) (LReg 1), LUnary 5 LF64 (LBitcast LI64) (LReg 4)] (LRet [LReg 5])]
+  scalarCheck (tagFn LAnd 1)
+  scalarCheck (tagFn LAnd 63)
+  rejectFlow (tagFn LAnd 64) IM.empty
+  rejectFlow (tagFn LAnd 0xFFFFFFFF) IM.empty
+  rejectVerified (tagFn LAShr 1)
+  -- Unguarded unboxing is opaque, with or without selector aliasing.
+  rejectVerified (rebox 4)
+  rejectVerified (rebox 6)
+  scalarCheck scalarBits
+  rejectFlow escapedAlias offsets
+  rejectFlow xorBridge IM.empty
+  rejectVerified (identityBridge (LUnary 2 LI64 LByteSwap (LReg 1)))
+  -- A word made opaque to the conservative heap visitor cannot by
+  -- itself keep an object alive, even if a later inverse restores it.
+  let scramble d x _ = LBin d LI64 LXor x (LImm 0x1000000000000000)
+      reverseBytes d x _ = LUnary d LI64 LByteSwap x
+      removeLowBit d x undo = LBin d LI64 (if undo then LShl else LAShr) x (LImm 1)
+      restoredFP =
+        LowFunction
+          "sm_restore_fp"
+          True
+          [(0, LGc)]
+          [LF64]
+          [LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), removeLowBit 2 (LReg 1) False, removeLowBit 3 (LReg 2) True, LUnary 4 LF64 (LBitcast LI64) (LReg 3), collect] (LRet [LReg 4])]
+      lateCast =
+        LowFunction
+          "sm_late_pointer_cast"
+          True
+          [(0, LGc)]
+          [LPtr]
+          [LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAdd (LReg 1) (LImm 65536), collect, LUnary 3 LPtr (LBitcast LI64) (LReg 2)] (LRet [LReg 3])]
+  rejectVerified restoredFP
+  rejectVerified lateCast
+  rejectVerified (carrierFn 1 scramble)
+  rejectVerified (carrierFn 1 reverseBytes)
+  rejectVerified (carrierFn 1 removeLowBit)
+  -- Scenario 22: a representation change cannot make an offset safe.
+  let mixed (i, j, k) =
+        LowFunction
+          "sm_mixed_gc_cursor"
+          True
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LUnary i LI64 (LBitcast LGc) (LReg 0), LBin j LI64 LAdd (LReg i) (LImm 1), LUnary k LPtr (LBitcast LI64) (LReg j), collect, LUnary 4 LI64 (LBitcast LPtr) (LReg k), LBin 5 LI64 LSub (LReg 4) (LImm 1), LUnary 6 LGc (LBitcast LI64) (LReg 5)] (LRet [LReg 6])]
+      identityPtr = LowFunction "sm_id_ptr" False [(0, LPtr)] [LPtr] [LowBlock 0 [] [] (LRet [LReg 0])]
+      throughCall =
+        LowFunction
+          "sm_gc_cursor_call"
+          True
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LBin 1 LPtr LAdd (LReg 0) (LImm 1), LCall [(2, LPtr)] (LSymbol "sm_id_ptr") [(LPtr, LReg 1)], collect, LBin 3 LPtr LSub (LReg 2) (LImm 1), LUnary 4 LGc (LBitcast LPtr) (LReg 3)] (LRet [LReg 4])]
+      verifyCursor fn = case NativeVerify.verifyLowWithPolicy True (\s -> if eqString s "sm_id_ptr" then Just (NativeRuntime.Signature [LPtr] [LPtr]) else NativeRuntime.runtimeSignature s) fn of
+        Left err -> panic ("invalid cursor fixture " ++ err)
+        Right () -> fn
+      withTag k ops =
+        let prefix = [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAnd (LReg 1) (LImm 7), collect, LBin 3 LI64 LShl (LReg 2) (LImm 1), LBin 6 LI64 LOr (LReg 3) (LImm 1)]
+            body = L.concat [prefix, ops, [LUnary 5 LGc (LBitcast LI64) (LReg k)]]
+         in LowFunction "sm_copied_smallint" True [(0, LGc), (10, LI1)] [LGc] [LowBlock 0 [] body (LRet [LReg 5])]
+      copiedTag k = withTag k [LCopy k LI64 (LReg 6)]
+      cursorSlot ty =
+        let bits = if sameType ty LPtr then [LUnary 3 LPtr (LBitcast LI64) (LReg 2)] else []
+            value = if sameType ty LPtr then LReg 3 else LReg 2
+            body = L.concat [[LAlloca 8 16 16, LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAdd (LReg 1) (LImm 1)], bits, [LStore ty value (LReg 8) 8, collect, LLoad 4 LPtr (LReg 8) 8]]
+         in LowFunction "sm_slot_cursor" True [(0, LGc)] [LPtr] [LowBlock 0 [] body (LRet [LReg 4])]
+      asPtr = LBin 2 LPtr LAdd (LReg 0) (LImm 1)
+      -- No return can carry the argument here. An unknown callee may
+      -- still collect, save the cursor or forward it to another function.
+      indirect = LowFunction "sm_indirect_cursor" True [(0, LGc), (1, LPtr)] [LGc] [LowBlock 0 [] [asPtr, LCall [] (LReg 1) [(LPtr, LReg 2)]] (LRet [LReg 0])]
+      indirectTail = LowFunction "sm_cursor_tail" True [(0, LGc), (1, LPtr)] [] [LowBlock 0 [] [asPtr] (LTail (LReg 1) [(LPtr, LReg 2)])]
+      copyBytes = LCall [(3, LPtr)] (LSymbol "memcpy") [(LPtr, LReg 2), (LPtr, LReg 1), (LI64, LImm 1)]
+      viaMemcpy after =
+        LowFunction "sm_cursor_memcpy" True [(0, LGc), (1, LPtr), (4, LGc)] [LGc] [LowBlock 0 [] (asPtr : copyBytes : after) (LRet [LReg 0])]
+      badSite =
+        LowFunction "sm_cursor_site" True [(0, LGc), (1, LPtr)] [] [LowBlock 0 [] [asPtr, collect, LLoad 5 LI8 (LReg 0) 0, copyBytes] (LRet [])]
+      copiedBits = LUnary 4 LI64 (LBitcast LI64) (LReg 6)
+      -- A live owner cannot keep the pointer alive in an arbitrary
+      -- callee after it returns, and a reserved spelling proves nothing.
+      idWithOwner = LowFunction "sm_id_owner" True [(0, LGc)] [LGc] [LowBlock 0 [] [asPtr, LCall [(3, LPtr)] (LSymbol "sm_id_ptr") [(LPtr, LReg 2)]] (LRet [LReg 0])]
+      namedLikeThunk = LowFunction "mlf.force.enter" False [(0, LGc), (1, LI64), (2, LPtr)] [LGc] [LowBlock 0 [] [LUnary 4 LPtr (LBitcast LGc) (LReg 0), LBin 3 LPtr LAdd (LReg 4) (LImm 8), LCall [(5, LGc)] (LReg 2) [(LPtr, LReg 3), (LGc, LImm 0)]] (LRet [LReg 0])]
+      intArg tailCall =
+        let arg = [(LI64, LReg 4)]
+            prefix = [LUnary 7 LI64 (LBitcast LGc) (LReg 0), LBin 6 LI64 LAdd (LReg 7) (LReg 3), LCopy 4 LI64 (LReg 6)]
+            end = if tailCall then LowBlock 0 [] prefix (LTail (LReg 1) arg) else LowBlock 0 [] (L.append prefix [LCall [] (LReg 1) arg]) (LRet [])
+         in LowFunction "sm_integer_argument" True [(0, LGc), (1, LPtr), (3, LI64)] [] [end]
+      mixedEdge =
+        LowFunction
+          "sm_mixed_edge"
+          True
+          [(0, LGc), (1, LI1), (2, LPtr)]
+          [LI64]
+          [ LowBlock 0 [] [LBin 8 LPtr LAdd (LReg 0) (LImm 1), LSelect 7 LPtr (LReg 1) (LReg 2) (LReg 8), LUnary 6 LI64 (LBitcast LPtr) (LReg 7)] (LJump (LowEdge 1 [LReg 6])),
+            LowBlock 1 [(3, LI64)] [collect] (LRet [LReg 3])
+          ]
+  seq (verifyCursor identityPtr) (expectRejectAll4 "cursor passed to identity" (verifyCursor throughCall))
+  expectRejectAll4 "identity with live owner" (verifyCursor idWithOwner)
+  rejectVerified namedLikeThunk
+  rejectVerified (intArg False)
+  rejectVerified (intArg True)
+  rejectVerified mixedEdge
+  rejectVerified (mixed (1, 2, 3))
+  rejectVerified (mixed (9, 8, 7))
+  rejectVerified (cursorSlot LI64)
+  rejectVerified (cursorSlot LPtr)
+  rejectVerified indirect
+  rejectVerified indirectTail
+  rejectVerified badSite
+  rejectVerified (viaMemcpy [LLoad 5 LI8 (LReg 3) 0])
+  rejectVerified (viaMemcpy [])
+  let voidCopy = LCall [] (LSymbol "memcpy") [(LPtr, LReg 2), (LPtr, LReg 1), (LI64, LImm 1)]
+  expectRejectAll4 "memcpy with missing C result" (LowFunction "sm_void_memcpy" True [(0, LGc), (1, LPtr)] [LGc] [LowBlock 0 [] [asPtr, voidCopy] (LRet [LReg 0])])
+  scalarCheck (copiedTag 4)
+  scalarCheck (copiedTag 7)
+  scalarCheck (withTag 4 [copiedBits])
+  scalarCheck (withTag 4 [LCopy 7 LI64 (LImm 3), LSelect 4 LI64 (LReg 10) (LReg 6) (LReg 7)])
+  scalarCheck (withTag 4 [LCopy 7 LI64 (LImm 3), LBin 4 LI64 LOr (LReg 7) (LReg 3)])
+  scalarCheck (withTag 4 [LBin 7 LI64 LOr (LReg 3) (LImm 5), LBin 4 LI64 LAnd (LReg 7) (LReg 6)])
+  rejectVerified (withTag 4 [LSelect 4 LI64 (LReg 10) (LReg 6) (LReg 3)])
+  -- Native.Specialize tests both tags before computing x + (y - 1).
+  -- Testing only one operand is insufficient. The last unchanged
+  -- return also exercises both selectors' Call-to-Tail conversion.
+  let fastAdd op =
+        LowFunction
+          "sm_fast_add"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [collect, LUnary 2 LI64 (LBitcast LGc) (LReg 0), LUnary 3 LI64 (LBitcast LGc) (LReg 1), LBin 4 LI64 op (LReg 2) (LReg 3), LBin 5 LI64 LAnd (LReg 4) (LImm 1), LCmp 6 LI64 LNe (LReg 5) (LImm 0)] (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [LBin 7 LI64 LSub (LReg 3) (LImm 1), LOverflow 8 9 LAdd (LReg 2) (LReg 7), LUnary 10 LGc (LBitcast LI64) (LReg 8)] (LBranch (LReg 9) (LowEdge 2 []) (LowEdge 3 [])),
+            LowBlock 2 [] [LCall [(11, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 0), (LGc, LReg 1)]] (LRet [LReg 11]),
+            LowBlock 3 [] [collect] (LRet [LReg 10])
+          ]
+      joinTag other =
+        LowFunction
+          "sm_join_tag"
+          True
+          [(0, LGc), (1, LI1)]
+          [LGc]
+          [ LowBlock 0 [] [LCopy 2 LGc (LImm 3)] (LBranch (LReg 1) (LowEdge 1 [LReg 2]) (LowEdge 1 [other])),
+            LowBlock 1 [(3, LGc)] [LUnary 4 LI64 (LBitcast LGc) (LReg 3), LOverflow 5 6 LAdd (LReg 4) (LImm 8), LUnary 7 LGc (LBitcast LI64) (LReg 5), collect] (LRet [LReg 7])
+          ]
+  acceptAll (fastAdd LAnd)
+  rejectVerified (fastAdd LOr)
+  acceptAll (joinTag (LImm 5))
+  rejectVerified (joinTag (LReg 0))
+  -- Scenario 23: a factory import vector may escape without making
+  -- subsequent heap stores unaligned. A stored stack cursor, on the
+  -- other hand, retains its original residue even after a reload.
+  let factory =
+        LowFunction
+          "sm_factory_call"
+          True
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LAlloca 1 16 8, LStore LGc (LReg 0) (LReg 1) 0, LCall [(2, LGc)] (LSymbol "sm_crate_init") [(LPtr, LReg 1)], LStore LGc (LReg 0) (LReg 2) 8] (LRet [LReg 2])]
+      localCursor before after =
+        let saved = [area, LStore LPtr (LReg 1) (LReg 1) 16]
+            use = [LLoad 2 LPtr (LReg 1) 16, LStore LGc (LReg 0) (LReg 2) 0]
+         in LowFunction "sm_local_cursor" True [(0, LGc)] [LGc] [LowBlock 0 [] (L.concat [saved, before, use, after]) (LRet [LReg 0])]
+      -- Publishing B also exposes a cursor stored in B before the call.
+      nestedCursor destination =
+        let body = [area, LAlloca 8 32 16, LStore LPtr (LReg 1) destination 16, LCall [] (LReg 9) [(LPtr, LReg 8)], LLoad 2 LPtr (LReg 1) 16, LStore LGc (LReg 0) (LReg 2) 0]
+         in LowFunction "sm_nested_cursor" True [(0, LGc), (9, LPtr), (10, LPtr)] [LGc] [LowBlock 0 [] body (LRet [LReg 0])]
+      -- Unknown callees can return A + 1 or write it to A + 16.
+      -- Both forms must lose A's alignment, even via a word carrier.
+      cursor ty reload =
+        let args = [(LPtr, LReg 1)]
+            call rs = LCall rs (LReg 9) args
+            fetch = case reload of
+              Nothing -> [call [(2, ty)]]
+              Just base -> [call [], LLoad 2 ty base 16]
+            use = case ty of
+              LPtr -> [LStore LGc (LReg 0) (LReg 2) 0]
+              _ -> [LUnary 3 LPtr (LBitcast LI64) (LReg 2), LStore LGc (LReg 0) (LReg 3) 0]
+         in LowFunction "sm_unknown_cursor" True [(0, LGc), (9, LPtr), (10, LPtr)] [LGc] [LowBlock 0 [] (area : L.append fetch use) (LRet [LReg 0])]
+      exportBits k =
+        LowFunction
+          "sm_export_bits"
+          False
+          [(0, LGc)]
+          [LI64]
+          [LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAdd (LReg 1) (LImm k)] (LRet [LReg 2])]
+      importBits ty k =
+        LowFunction
+          "sm_import_bits"
+          True
+          [(0, LGc)]
+          [ty]
+          [LowBlock 0 [] [LCall [(1, LI64)] (LSymbol "sm_export_bits") [(LGc, LReg 0)], collect, LBin 2 LI64 LSub (LReg 1) (LImm k), LUnary 3 ty (LBitcast LI64) (LReg 2)] (LRet [LReg 3])]
+      -- A worker may return (7, p). Summing its results exports p + 7.
+      sumBits =
+        LowFunction
+          "sm_sum_bits"
+          True
+          [(0, LGc), (1, LI64)]
+          [LI64]
+          [LowBlock 0 [] [LCall [(2, LI64), (3, LGc)] (LSymbol "sm_pair") [(LGc, LReg 0), (LI64, LReg 1)], LUnary 4 LI64 (LBitcast LGc) (LReg 3), LBin 5 LI64 LAdd (LReg 2) (LReg 4)] (LRet [LReg 5])]
+      fixtureSig sym =
+        if eqString sym "sm_crate_init"
+          then Just (NativeRuntime.Signature [LPtr] [LGc])
+          else
+            if eqString sym "sm_export_bits"
+              then Just (NativeRuntime.Signature [LGc] [LI64])
+              else
+                if eqString sym "sm_pair"
+                  then Just (NativeRuntime.Signature [LGc, LI64] [LI64, LGc])
+                  else NativeRuntime.runtimeSignature sym
+      verified fn = case NativeVerify.verifyLowWithPolicy True fixtureSig fn of
+        Left err -> panic ("invalid stackmap fixture " ++ err)
+        Right () -> fn
+      unbox = [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAShr (LReg 1) (LImm 1), collect, LBin 3 LI64 LShl (LReg 2) (LImm 1)]
+      reloadPointer ty =
+        let body = L.append unbox [LAlloca 8 16 16, LStore LI64 (LReg 3) (LReg 8) 8, LLoad 4 ty (LReg 8) 8]
+         in LowFunction "sm_reconstructed_slot" True [(0, LGc)] [ty] [LowBlock 0 [] body (LRet [LReg 4])]
+      -- Only a genuinely scalar use may consume the odd box. Address
+      -- uses matter even when selection coalesces the cast with its input.
+      restoreOdd (payload, boxed) use =
+        let prefix = [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin payload LI64 LOr (LReg 1) (LImm 1), LUnary boxed LGc (LBitcast LI64) (LReg payload), collect]
+            (body, result) = use (LReg boxed)
+         in LowFunction "sm_restore_odd" True [(0, LGc)] [LGc] [LowBlock 0 [] (L.append prefix body) (LRet [result])]
+      untag x = ([LUnary 3 LI64 (LBitcast LGc) x, LBin 4 LI64 LSub (LReg 3) (LImm 1), LUnary 5 LGc (LBitcast LI64) (LReg 4)], LReg 5)
+      loadAt x = ([LLoad 7 LGc x (0 - 1)], LReg 7)
+      storeAt x = ([LStore LGc (LReg 0) x (0 - 1)], LReg 0)
+      displace x = ([LBin 7 LPtr LSub x (LImm 1), LLoad 5 LGc (LReg 7) 0], LReg 5)
+      rejectBases pair = do
+        rejectVerified (restoreOdd pair untag)
+        rejectVerified (restoreOdd pair loadAt)
+        rejectVerified (restoreOdd pair storeAt)
+        rejectVerified (restoreOdd pair displace)
+      sendTag other =
+        let body = [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAnd (LReg 1) (LImm 7), collect, LBin 3 LI64 LShl (LReg 2) (LImm 1), LBin 6 LI64 LOr (LReg 3) (LImm 1)]
+            first = LowEdge 1 [LReg 6]
+            term = case other of
+              Nothing -> LJump first
+              Just x -> LBranch (LReg 7) first (LowEdge 1 [x])
+         in LowFunction "sm_edge_tag" True [(0, LGc), (7, LI1)] [LGc] [LowBlock 0 [] body term, LowBlock 1 [(4, LI64)] [LUnary 5 LGc (LBitcast LI64) (LReg 4)] (LRet [LReg 5])]
+      -- Fast paths consume a reboxed word after a call. Even deltas
+      -- preserve an odd tag on the taken edge. Subtracting one can
+      -- recover the original address, even behind that same guard.
+      guardedBox (payload, boxed) k extra =
+        LowFunction
+          "sm_guarded_box"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin payload LI64 LOr (LReg 1) (LImm 1), LUnary boxed LGc (LBitcast LI64) (LReg payload), collect, LUnary 3 LI64 (LBitcast LGc) (LReg boxed), LBin 7 LI64 LAnd (LReg 3) (LImm 1), LCmp 8 LI64 LNe (LReg 7) (LImm 0)] (LBranch (LReg 8) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [LOverflow 4 9 LSub (LReg 3) (LImm k), LUnary 5 LGc (LBitcast LI64) (LReg 4)] (LRet [LReg 5]),
+            LowBlock 2 [] extra (LRet [LImm 1])
+          ]
+      dual sym = if eqString sym "sm_pair" then Just [LI64, LGc] else Nothing
+      -- The callee can return the integer argument plus seven. Check
+      -- both sides of the boundary independently as well as together.
+      rawBits = LUnary 1 LI64 (LBitcast LGc) (LReg 0)
+      -- The valid index crosses a call before scaling. Neither a bound
+      -- alone nor a tag test after the call proves that it was scalar.
+      checkedIndex op before failure =
+        let bits = [rawBits, LBin 2 LI64 LAShr (LReg 1) (LImm 1)]
+            test = [LUnary 3 LI1 (LTrunc LI64) (LReg 1), LCmp 4 LI64 LULt (LReg 2) (LImm 32), LBin 5 LI1 op (LReg 3) (LReg 4)]
+            use = [collect, LBin 6 LI64 LShl (LReg 2) (LImm 3), LBin 7 LPtr LAdd (LReg 9) (LReg 6), LLoad 8 LGc (LReg 7) 0]
+         in LowFunction
+              "sm_checked_index"
+              True
+              [(0, LGc), (9, LPtr)]
+              [LGc]
+              [ LowBlock 0 [] (L.concat [bits, before, test]) (LBranch (LReg 5) (LowEdge 1 []) (LowEdge 2 [])),
+                LowBlock 1 [] use (LRet [LReg 8]),
+                LowBlock 2 [] failure LTrap
+              ]
+      -- Both operands must pass their tag test before checking the
+      -- shift count. A second path into the range check voids the proof.
+      checkedShift op bypass =
+        let check = [rawBits, LUnary 3 LI64 (LBitcast LGc) (LReg 2), LBin 4 LI64 op (LReg 1) (LReg 3), LBin 5 LI64 LAnd (LReg 4) (LImm 1), LCmp 6 LI64 LNe (LReg 5) (LImm 0)]
+            shift = [LBin 8 LI64 LAShr (LReg 1) (LImm 1), LBin 9 LI64 LAShr (LReg 3) (LImm 1), LBin 10 LI64 LShl (LReg 8) (LReg 9), LOverflow 11 12 LAdd (LReg 10) (LReg 10), LBin 13 LI64 LOr (LReg 11) (LImm 1), LUnary 14 LGc (LBitcast LI64) (LReg 13)]
+            fail = LowEdge 3 []
+         in LowFunction
+              "sm_checked_shift"
+              True
+              [(0, LGc), (2, LGc)]
+              [LGc]
+              [ LowBlock 0 [] check (LBranch (LReg 6) (LowEdge 1 []) (if bypass then LowEdge 1 [] else fail)),
+                LowBlock 2 [] shift (LBranch (LReg 12) fail (LowEdge 4 [LReg 14])),
+                LowBlock 1 [] [LCmp 7 LI64 LULt (LReg 3) (LImm 129)] (LBranch (LReg 7) (LowEdge 2 []) fail),
+                LowBlock 3 [] [] (LJump (LowEdge 4 [LReg 0])),
+                LowBlock 4 [(15, LGc)] [collect, LUnary 17 LI64 (LBitcast LGc) (LReg 15), LBin 18 LI64 LAnd (LReg 17) (LImm 15), LCmp 19 LI64 LEq (LReg 18) (LImm 8)] (LBranch (LReg 19) (LowEdge 5 []) (LowEdge 6 [])),
+                LowBlock 5 [] [LLoad 16 LGc (LReg 15) 0] (LRet [LReg 16]),
+                LowBlock 6 [] [] (LRet [LReg 15])
+              ]
+      pairArgs b = [(LGc, LReg 0), (LI64, b)]
+      sendBits tailCall ops arg =
+        let args = pairArgs arg
+            body = rawBits : ops
+            block = if tailCall then LowBlock 0 [] body (LTail (LReg 9) args) else LowBlock 0 [] (L.append body [LCall [] (LReg 9) args, collect]) (LRet [])
+         in LowFunction "sm_send_bits" True [(0, LGc), (9, LPtr)] [] [block]
+      receiveBits b use =
+        let invoke = LCall [(2, LI64), (8, LGc)] (LSymbol "sm_pair") (pairArgs b)
+            (body, result) = use (LReg 3)
+            prefix = [rawBits, invoke, collect, LUnary 3 LPtr (LBitcast LI64) (LReg 2)]
+         in LowFunction "sm_receive_bits" True [(0, LGc)] [LGc] [LowBlock 0 [] (L.append prefix body) (LRet [result])]
+      subtractSeven x = ([LBin 4 LPtr LSub x (LImm 7), LUnary 5 LGc (LBitcast LPtr) (LReg 4)], LReg 5)
+      -- Splitting an unaligned memory operand into address arithmetic
+      -- and a zero-offset access must not change the decision.
+      loadSplit x = ([LBin 4 LPtr LSub x (LImm 7), LLoad 5 LGc (LReg 4) 0], LReg 5)
+      storeSplit x = ([LBin 4 LPtr LAdd x (LImm (0 - 7)), LStore LGc (LReg 0) (LReg 4) 0], LReg 0)
+      offsetRead delta off =
+        let call = LCall [(1, LI64)] (LReg 9) [(LGc, LReg 0)]
+            body = [call, collect, LBin 2 LI64 LSub (LReg 1) (LImm delta), LUnary 3 LPtr (LBitcast LI64) (LReg 2), LLoad 4 LGc (LReg 3) off]
+         in LowFunction "sm_offset_read" True [(0, LGc), (9, LPtr)] [LGc] [LowBlock 0 [] body (LRet [LReg 4])]
+      loadBack x = ([LLoad 5 LGc x (0 - 7)], LReg 5)
+      storeBack x = ([LStore LGc (LReg 0) x (0 - 7)], LReg 0)
+      rejectReceive arg use = expectRejectWith dual "opaque integer address" (verified (receiveBits arg use))
+      -- The write to out + 16 can carry A + 1. Joining out with the
+      -- private B must preserve that possibility in either representation.
+      mergedOut viaEdge =
+        let prefix = [area, LAlloca 8 32 16, LCall [] (LReg 9) [(LPtr, LReg 1), (LPtr, LReg 10)]]
+            use = [LLoad 2 LPtr (LReg 3) 16, LStore LGc (LReg 0) (LReg 2) 0]
+            done = LRet [LReg 0]
+            branch = LBranch (LReg 7) (LowEdge 1 [LReg 8]) (LowEdge 1 [LReg 10])
+            choose = LSelect 3 LPtr (LReg 7) (LReg 10) (LReg 8)
+            body = if viaEdge then [LowBlock 0 [] prefix branch, LowBlock 1 [(3, LPtr)] use done] else [LowBlock 0 [] (L.append prefix (choose : use)) done]
+         in LowFunction "sm_merged_out" True [(0, LGc), (7, LI1), (9, LPtr), (10, LPtr)] [LGc] body
+  acceptAll (verified factory)
+  -- No call means no MSM1 entry. Check the local reload at classification.
+  case checkedKinds (localCursor [] []) offsets of
+    Left err -> panic ("aligned local cursor rejected " ++ err)
+    Right _ -> ioReturn ()
+  rejectVerified (cursor LPtr Nothing)
+  rejectVerified (cursor LI64 Nothing)
+  rejectVerified (cursor LPtr (Just (LReg 1)))
+  rejectVerified (cursor LI64 (Just (LReg 1)))
+  rejectVerified (cursor LPtr (Just (LReg 10)))
+  rejectVerified (cursor LI64 (Just (LReg 10)))
+  rejectVerified (guardedBox (6, 2) 2 [])
+  rejectVerified (guardedBox (2, 6) 2 [])
+  rejectVerified (guardedBox (6, 2) 1 [])
+  rejectVerified (guardedBox (2, 6) 1 [])
+  -- The same payload also has a separate pointer use across the call.
+  rejectVerified (guardedBox (2, 6) 2 [LUnary 10 LPtr (LBitcast LI64) (LReg 2), LLoad 11 LI8 (LReg 10) 0])
+  rejectVerified (reloadPointer LGc)
+  rejectVerified (reloadPointer LPtr)
+  rejectBases (6, 2)
+  rejectBases (2, 6)
+  acceptAll (verified (checkedIndex LAnd [] [collect]))
+  rejectVerified (checkedIndex LOr [] [])
+  rejectVerified (checkedIndex LAnd [collect] [])
+  rejectVerified (checkedIndex LAnd [] [collect, LBin 10 LPtr LAdd (LReg 9) (LReg 2), LLoad 11 LGc (LReg 10) 0])
+  acceptAll (verified (checkedShift LAnd False))
+  rejectVerified (checkedShift LOr False)
+  rejectVerified (checkedShift LAnd True)
+  rejectVerified (sendBits False [] (LReg 1))
+  rejectVerified (sendBits True [] (LReg 1))
+  acceptAll (verified (sendBits False [LBin 2 LI64 LAnd (LReg 1) (LImm 1)] (LReg 2)))
+  rejectVerified (sendBits False [LBin 2 LI64 LAShr (LReg 1) (LImm 1)] (LReg 2))
+  rejectVerified (sendBits False [LBin 2 LI64 LOr (LReg 1) (LImm 1)] (LReg 2))
+  rejectReceive (LReg 1) subtractSeven
+  rejectReceive (LReg 1) loadBack
+  rejectReceive (LImm 0) subtractSeven
+  rejectReceive (LImm 0) loadBack
+  rejectReceive (LImm 0) storeBack
+  rejectReceive (LImm 0) loadSplit
+  rejectReceive (LImm 0) storeSplit
+  rejectVerified (offsetRead 7 0)
+  rejectVerified (offsetRead 8 0)
+  rejectVerified (offsetRead 0 (0 - 8))
+  rejectVerified (mergedOut True)
+  rejectVerified (mergedOut False)
+  acceptAll (verified (localCursor [] [collect]))
+  acceptAll (verified (localCursor [collect] []))
+  rejectVerified (nestedCursor (LReg 8))
+  rejectVerified (nestedCursor (LReg 10))
+  rejectVerified (exportBits 1)
+  rejectVerified (exportBits 7)
+  expectRejectWith dual "sum of private results" (verified sumBits)
+  expectRejectAll4 "pointer from a returned integer" (verified (importBits LPtr 7))
+  expectRejectAll4 "reconstruction from a returned integer" (verified (importBits LGc 1))
+  scalarCheck (sendTag Nothing)
+  scalarCheck (sendTag (Just (LImm 5)))
+  rejectVerified (sendTag (Just (LReg 3)))
+  -- Scenario 24. Re-encoding a handle before the guard invalidates
+  -- both the bounds-check proof and the two-input shift proof.
+  let encoded = [LUnary 20 LI64 (LBitcast LGc) (LReg 0), LBin 1 LI64 LOr (LReg 20) (LImm 1)]
+      restore = [collect, LBin 6 LI64 LShl (LReg 2) (LImm 1), LUnary 7 LGc (LBitcast LI64) (LReg 6)]
+      badIndex =
+        let test = [LBin 2 LI64 LAShr (LReg 1) (LImm 1), LUnary 3 LI1 (LTrunc LI64) (LReg 1), LCmp 4 LI64 LULt (LReg 2) (LReg 9), LBin 5 LI1 LAnd (LReg 3) (LReg 4)]
+         in LowFunction
+              "sm_encoded_index"
+              True
+              [(0, LGc), (9, LI64)]
+              [LGc]
+              [ LowBlock 0 [] (L.append encoded test) (LBranch (LReg 5) (LowEdge 1 []) (LowEdge 2 [])),
+                LowBlock 1 [] restore (LRet [LReg 7]),
+                LowBlock 2 [] [] LTrap
+              ]
+      both first =
+        L.append first [LUnary 3 LI64 (LBitcast LGc) (LReg 2), LBin 4 LI64 LAnd (LReg 1) (LReg 3), LBin 5 LI64 LAnd (LReg 4) (LImm 1), LCmp 6 LI64 LNe (LReg 5) (LImm 0)]
+      badShift =
+        LowFunction
+          "sm_encoded_shift"
+          True
+          [(0, LGc), (2, LGc)]
+          [LGc]
+          [ LowBlock 0 [] (both encoded) (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 3 [])),
+            LowBlock 1 [] [LCmp 7 LI64 LULt (LReg 3) (LImm 129)] (LBranch (LReg 7) (LowEdge 2 []) (LowEdge 3 [])),
+            LowBlock 2 [] [LBin 8 LI64 LAShr (LReg 1) (LImm 1), LBin 9 LI64 LAShr (LReg 3) (LImm 1), collect, LBin 10 LI64 LShl (LReg 8) (LReg 9), LUnary 11 LGc (LBitcast LI64) (LReg 10)] (LRet [LReg 11]),
+            LowBlock 3 [] [] (LRet [LReg 0])
+          ]
+      evenArg tailCall =
+        let ops = [LBin 7 LI64 LSub (LReg 3) (LImm 1)]
+            args = [(LI64, LReg 7)]
+            pass = if tailCall then LowBlock 1 [] ops (LTail (LReg 9) args) else LowBlock 1 [] (L.append ops [LCall [] (LReg 9) args]) (LRet [])
+         in LowFunction
+              "sm_guarded_even"
+              True
+              [(0, LGc), (2, LGc), (9, LPtr)]
+              []
+              [ LowBlock 0 [] (collect : both [rawBits]) (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+                pass,
+                LowBlock 2 [] [] (LRet [])
+              ]
+      privDual =
+        LowFunction
+          "sm_priv_dual"
+          True
+          [(0, LGc)]
+          [LI64]
+          [LowBlock 0 [] (L.append encoded [LCall [(2, LI64)] (LSymbol "call_priv_dual") (pairArgs (LReg 1)), collect]) (LRet [LReg 2])]
+      -- Verify the producer and the consumer separately. A scalar worker
+      -- may add six. Its caller may neither pass frozen bits nor turn the
+      -- result into an address, even after retesting bit zero.
+      addSix = LowFunction "sm_add_six" False [(0, LI64)] [LI64] [LowBlock 0 [] [LBin 1 LI64 LAdd (LReg 0) (LImm 6)] (LRet [LReg 1])]
+      splitSeven first =
+        let test = [LCall [(2, LI64)] (LSymbol "sm_add_six") [(LI64, LReg 1)], collect, LBin 3 LI64 LAnd (LReg 2) (LImm 1), LCmp 4 LI64 LNe (LReg 3) (LImm 0)]
+         in LowFunction
+              "sm_split_seven"
+              True
+              [(0, LGc)]
+              [LGc]
+              [ LowBlock 0 [] (L.append first test) (LBranch (LReg 4) (LowEdge 1 []) (LowEdge 2 [])),
+                LowBlock 1 [] [LBin 5 LI64 LSub (LReg 2) (LImm 7), LUnary 6 LPtr (LBitcast LI64) (LReg 5), LLoad 7 LGc (LReg 6) 0] (LRet [LReg 7]),
+                LowBlock 2 [] [] (LRet [LImm 1])
+              ]
+      wordWorker = LowFunction "sm_word_worker" False [(0, LPtr)] [LI64] [LowBlock 0 [] [LBin 1 LPtr LAdd (LReg 0) (LImm 8), LUnary 2 LI64 (LBitcast LPtr) (LReg 1)] (LRet [LReg 2])]
+      stackOut external =
+        let publish =
+              if external
+                then [LCall [] (LSymbol "writeOut") [(LPtr, LReg 1), (LPtr, LReg 9)]]
+                else [LBin 2 LPtr LAdd (LReg 1) (LImm 1), LUnary 3 LGc (LBitcast LPtr) (LReg 2), LStore LGc (LReg 3) (LReg 9) 0]
+            reload = [LLoad 4 LGc (LReg 9) 0, LUnary 5 LPtr (LBitcast LGc) (LReg 4), LStore LGc (LReg 0) (LReg 5) 0, collect, LLoad 6 LGc (LReg 5) 0]
+         in LowFunction "sm_stack_out" True [(0, LGc), (9, LPtr)] [LGc] [LowBlock 0 [] (area : L.append publish reload) (LRet [LReg 6])]
+      -- Ordinary functions do not acquire a privileged ABI by spelling.
+      fakeRows = LowFunction "mlf.construct.strides.1" False [(0, LI64)] [LGc] [LowBlock 0 [] [LUnary 1 LGc (LBitcast LI64) (LReg 0)] (LRet [LReg 1])]
+      fakeBump =
+        LowFunction
+          "mlf.bump.32"
+          False
+          []
+          [LPtr]
+          [LowBlock 0 [] [LCopy 0 LPtr (LSymbol "mlf_nursery_fast"), LLoad 1 LPtr (LReg 0) 0, LBin 2 LPtr LAdd (LReg 1) (LImm 32), LStore LPtr (LReg 2) (LReg 0) 0] (LRet [LReg 1])]
+      fakeBarrier =
+        LowFunction
+          "sm_fake_barrier"
+          True
+          [(0, LPtr), (1, LGc)]
+          []
+          [LowBlock 0 [] [LBin 2 LPtr LAdd (LReg 0) (LImm 8), LStore LGc (LReg 1) (LReg 2) 0, LCall [] (LSymbol "mlf.wb.slot") [(LPtr, LReg 0), (LPtr, LReg 2), (LGc, LReg 1)]] (LRet [])]
+      externalField readField =
+        let op = if readField then LLoad 2 LGc (LReg 1) 1 else LStore LGc (LReg 0) (LReg 1) 1
+         in LowFunction "sm_external_field" True [(0, LGc), (1, LPtr)] [] [LowBlock 0 [] [op] (LRet [])]
+      declared fn =
+        let sig sym =
+              if eqString sym "call_priv_dual"
+                then Just (NativeRuntime.Signature [LGc, LI64] [LI64])
+                else
+                  if eqString sym "sm_add_six"
+                    then Just (NativeRuntime.Signature [LI64] [LI64])
+                    else
+                      if eqString sym "writeOut"
+                        then Just (NativeRuntime.Signature [LPtr, LPtr] [])
+                        else
+                          if eqString sym "mlf.wb.slot"
+                            then Just (NativeRuntime.Signature [LPtr, LPtr, LGc] [])
+                            else NativeRuntime.runtimeSignature sym
+         in case NativeVerify.verifyLowWithPolicy True sig fn of
+              Left err -> panic ("invalid provenance fixture " ++ err)
+              Right () -> fn
+      rejectDeclared fn@(LowFunction name _ _ _ _) = expectRejectAll4 name (declared fn)
+  rejectVerified badIndex
+  rejectVerified badShift
+  acceptAll (verified (evenArg False))
+  acceptAll (verified (evenArg True))
+  rejectDeclared privDual
+  case checkedKinds (declared addSix) IM.empty of
+    Left err -> panic err
+    Right _ -> ioReturn ()
+  rejectDeclared (splitSeven encoded)
+  rejectDeclared (splitSeven [LCopy 1 LI64 (LImm 3)])
+  rejectVerified wordWorker
+  rejectDeclared (stackOut False)
+  rejectDeclared (stackOut True)
+  rejectVerified fakeRows
+  rejectVerified fakeBump
+  rejectDeclared fakeBarrier
+  rejectVerified (externalField True)
+  rejectVerified (externalField False)
+  expectRejectAll4 "direct integer address" (verified (importBits LPtr 0))
+  -- An alias first materialized after a call must not poison the clean
+  -- pointer carried by that call. The same opaque bits defined before
+  -- it cannot remain live, even if only the eventual projection escapes.
+  let wordView before =
+        let view = LUnary 1 LI64 (LBitcast LPtr) (LReg 0)
+            make = if before then [view] else []
+            use = if before then [] else [view]
+         in LowFunction
+              "sm_pointer_epoch"
+              True
+              [(0, LPtr)]
+              [LI1]
+              [ LowBlock 0 [] make (LJump (LowEdge 1 [])),
+                LowBlock 1 [] [collect] (LJump (LowEdge 2 [])),
+                LowBlock 2 [] (L.append use [LCmp 2 LI64 LNe (LReg 1) (LImm 0)]) (LRet [LReg 2])
+              ]
+      sameHandle =
+        LowFunction
+          "sm_same_gc_word"
+          True
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] [LUnary 1 LPtr (LBitcast LGc) (LReg 0), LUnary 2 LI64 (LBitcast LPtr) (LReg 1), collect, LUnary 3 LGc (LBitcast LI64) (LReg 2)] (LRet [LReg 3])]
+      readBack ty finish =
+        let ops = [area, LCall [] (LReg 9) [(LPtr, LReg 1)], sameWord, LCopy 5 LI64 (LReg 3), finish]
+         in LowFunction "sm_reload_projection" True [(9, LPtr)] [ty] [LowBlock 0 [] ops (LRet [LReg 6])]
+      -- A taken edge can carry the original handle to a shared join.
+      -- Its untested sibling cannot supply the same tag proof.
+      tagEdge invert =
+        let yes = LowEdge 1 [LReg 0]
+            no = LowEdge 1 [LImm 3]
+            branch = if invert then LBranch (LReg 3) no yes else LBranch (LReg 3) yes no
+         in LowFunction
+              "sm_handle_edge"
+              True
+              [(0, LGc)]
+              [LI64]
+              [ LowBlock 0 [] [rawBits, LBin 2 LI64 LAnd (LReg 1) (LImm 1), LCmp 3 LI64 LNe (LReg 2) (LImm 0)] branch,
+                LowBlock 1 [(4, LGc)] [LUnary 5 LI64 (LBitcast LGc) (LReg 4), LBin 6 LI64 LAShr (LReg 5) (LImm 1), collect] (LRet [LReg 6])
+              ]
+  onePtr (wordView False)
+  rejectVerified (wordView True)
+  onePtr sameHandle
+  acceptAll (verified (readBack LI64 (LBin 6 LI64 LAdd (LReg 5) (LImm 6))))
+  rejectVerified (readBack LF64 (LUnary 6 LF64 (LBitcast LI64) (LReg 5)))
+  rejectVerified (readBack LGc (LUnary 6 LGc (LBitcast LI64) (LReg 5)))
+  acceptAll (verified (tagEdge False))
+  rejectVerified (tagEdge True)
+  -- A mixed word may be scanned read-only, but only a proven SmallInt
+  -- can be joined with an unmodified handle and reboxed as LGc.
+  let selected other reboxWord =
+        let finish = if reboxWord then LUnary 5 LGc (LBitcast LI64) (LReg 4) else LBin 5 LI64 LAnd (LReg 4) (LImm 1)
+         in LowFunction
+              "sm_selected_word"
+              True
+              [(0, LGc), (1, LI64), (2, LI1)]
+              [if reboxWord then LGc else LI64]
+              [LowBlock 0 [] [LUnary 3 LI64 (LBitcast LGc) (LReg 0), LSelect 4 LI64 (LReg 2) other (LReg 3), collect, finish] (LRet [LReg 5])]
+      literalHandle =
+        LowFunction
+          "sm_selected_handle"
+          True
+          [(0, LGc), (1, LI1)]
+          [LGc]
+          [LowBlock 0 [] [LSelect 2 LGc (LReg 1) (LImm 6) (LReg 0), collect] (LRet [LReg 2])]
+      -- Keep only the offset cursor alive. Its post-call use is a memory
+      -- operand, so no escape check can mask a missing liveness check.
+      rawLive =
+        LowFunction
+          "sm_live_raw"
+          True
+          [(0, LPtr)]
+          [LI64]
+          [ LowBlock 0 [] [LBin 1 LPtr LAdd (LReg 0) (LImm 8), collect] (LJump (LowEdge 1 [])),
+            LowBlock 1 [] [LLoad 2 LI64 (LReg 1) 0] (LRet [LReg 2])
+          ]
+      derivedHandle prefix cursor off =
+        LowFunction
+          "sm_offset_handle"
+          False
+          [(0, LPtr)]
+          [LGc]
+          [LowBlock 0 [] (L.append prefix [LBin 2 LPtr LAdd cursor (LImm off), LUnary 3 LGc (LBitcast LPtr) (LReg 2), collect]) (LRet [LReg 3])]
+      worker off = derivedHandle [] (LReg 0) off
+      nursery off = derivedHandle [LLoad 1 LPtr (LSymbol "mlf_nursery_fast") 0] (LReg 1) off
+      batch off shared =
+        let entry = if shared then [LowBlock 0 [] [] (LBranch (LImm 1) (LowEdge 1 []) (LowEdge 2 [LReg 0]))] else []
+            init = [LStore LI64 (LImm 41) (LReg 1) 0, LStore LGc (LImm 1) (LReg 1) 8, LStore LI64 (LImm 0) (LReg 1) 16, LStore LI64 (LImm 0) (LReg 1) 24, LStore LI64 (LImm 268) (LReg 1) 32, LStore LGc (LImm 1) (LReg 1) 40]
+            finish = [LBin 2 LPtr LAdd (LReg 1) (LImm off), LUnary 3 LGc (LBitcast LPtr) (LReg 2), collect]
+         in LowFunction "sm_batch_handle" True [(0, LPtr)] [LGc] (L.append entry [LowBlock 1 [] [] (LTryBump 48 5 2 3), LowBlock 2 [(1, LPtr)] (L.append init finish) (LRet [LReg 3]), LowBlock 3 [] [] (LRet [LImm 6])])
+      checkHandle want fn = do
+        rejectFlow fn IM.empty
+        checkInput want (NCG.specializedInput fn)
+      checkInput = checkAt IM.empty
+      checkAt locations want input = do
+        let x86 cc = rejects (X86Lower.lowerInput cc X86Verify.OptInPublicPair input)
+            arm abi = rejects (lowerInput abi V.OptInPublicPair input)
+            results = [rejects (SM.rootKindsForInput Nothing input locations), x86 X64.ABISysV64, x86 X64.ABIWin64, arm Frame.DarwinArm64ABI, arm Frame.LinuxAAPCS64]
+        if L.all (if want then L.not else (\x -> x)) results
+          then ioReturn ()
+          else case SM.inputFunction input of
+            LowFunction name _ _ _ _ -> panic ("unexpected stackmap input verdict " ++ name)
+  rejectFlow (selected (LReg 1) True) IM.empty
+  rejectFlow (selected (LImm 6) True) IM.empty
+  onePtr (selected (LReg 1) False)
+  onePtr (selected (LImm 3) True)
+  case checkedKinds literalHandle IM.empty of
+    Right (SM.RootKinds gc _ _) -> if IS.member 2 gc then ioReturn () else panic "literal handle lost movable status"
+    Left err -> panic err
+  checkScenario2b SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 literalHandle)
+  checkScenario2b SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 literalHandle)
+  checkScenario2b SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI literalHandle)
+  checkScenario2b SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 literalHandle)
+  rejectFlow rawLive IM.empty
+  checkHandle False (worker 1)
+  checkHandle False (worker 8)
+  checkHandle False (derivedHandle [LLoad 1 LPtr (LReg 0) 0] (LReg 1) 8)
+  checkHandle False (nursery 16)
+  checkHandle True (nursery 8)
+  checkHandle True (batch 8 False)
+  checkHandle True (batch 32 False)
+  checkHandle True (batch 40 False)
+  checkHandle False (batch 16 False)
+  checkHandle False (batch 33 False)
+  checkHandle False (batch 48 False)
+  checkHandle False (batch 8 True)
+  -- Nullable pointers can be forwarded or compared, never dereferenced.
+  let example name ops ty result = LowFunction name True [(0, LPtr), (1, LI64), (2, LGc)] [ty] [LowBlock 0 [] ops (LRet [result])]
+      readAt ops addr off = example "sm_read_base" (L.snoc ops (LLoad 9 LI64 addr off)) LI64 (LReg 9)
+      fromZero ops addr = readAt (L.snoc ops (LBin 4 LPtr LAdd addr (LReg 1))) (LReg 4) 0
+      nullable = LSelect 3 LPtr (LImm 0) (LReg 0) (LImm 0)
+      viaAnchor ops word =
+        let delta = [LUnary 5 LI64 (LBitcast LPtr) (LReg 0), LBin 6 LI64 LSub word (LReg 5), LBin 7 LPtr LAdd (LReg 0) (LReg 6)]
+         in readAt (L.append ops delta) (LReg 7) 0
+      published = [LAlloca 3 16 16, LCall [] (LReg 0) [(LPtr, LReg 3)], LLoad 4 LI64 (LReg 3) 0]
+      oddBox = [LBin 3 LI64 LOr (LReg 1) (LImm 1), LUnary 4 LGc (LBitcast LI64) (LReg 3)]
+      untag ops addr = readAt (L.snoc ops (LBin 6 LPtr LSub addr (LImm 1))) (LReg 6) 0
+      literal ty n = example "sm_literal" [] ty (LImm n)
+      -- The single-capture ABI passes the bits of a tagged environment.
+      inlineEnv n = LUnary 3 LPtr (LBitcast LGc) (LImm n)
+      saveEnv n = example "sm_inline_env" [inlineEnv n, LStore LPtr (LReg 3) (LReg 0) 16, LCall [] (LReg 0) [(LPtr, LReg 3)], collect] LGc (LReg 2)
+      -- Reassembling shifted slices must not produce a scalar.
+      pieces = indices 0 11
+      split i = [LBin (10 + i) LI64 LLShr (LReg 3) (LImm (6 * i)), LBin (30 + i) LI64 LAnd (LReg (10 + i)) (LImm 63)]
+      merge i = [LBin (50 + i) LI64 LShl (LReg (30 + i)) (LImm (6 * i)), LBin (70 + i) LI64 LOr (LReg (69 + i)) (LReg (50 + i))]
+      slices = L.concat [[LUnary 3 LI64 (LBitcast LGc) (LReg 2)], L.concatMap split pieces, [collect, LCopy 69 LI64 (LImm 0)], L.concatMap merge pieces]
+      bad fn = rejectFlow fn IM.empty
+  bad (fromZero [] (LImm 0))
+  bad (fromZero [LCopy 3 LPtr (LImm 0)] (LReg 3))
+  bad (fromZero [nullable] (LReg 3))
+  bad (readAt [nullable] (LReg 3) 0)
+  bad (example "sm_null_store" [nullable, LStore LI64 (LReg 1) (LReg 3) 0] LI64 (LReg 1))
+  bad (example "sm_null_box" [nullable, LUnary 4 LGc (LBitcast LPtr) (LReg 3)] LGc (LReg 4))
+  onePtr (example "sm_nullable" [nullable, collect] LPtr (LReg 3))
+  bad (viaAnchor [] (LReg 1))
+  rejectFlow (viaAnchor published (LReg 4)) (IM.singleton 3 32)
+  bad (untag oddBox (LReg 4))
+  bad (readAt oddBox (LReg 4) (0 - 1))
+  bad (untag (L.snoc oddBox (LSelect 5 LGc (LImm 1) (LReg 4) (LReg 2))) (LReg 5))
+  bad (example "sm_sliced_word" slices LI64 (LReg 80))
+  bad (literal LGc 8)
+  bad (literal LGc 16)
+  bad (literal LPtr 1)
+  bad (example "sm_literal_copy" [LCopy 3 LGc (LImm 0x10000008)] LGc (LReg 3))
+  bad (example "sm_ptr_copy" [LCopy 3 LPtr (LImm 8)] LPtr (LReg 3))
+  acceptAll (verified (saveEnv 5))
+  acceptAll (verified (saveEnv 20))
+  bad (saveEnv 8)
+  bad (readAt [inlineEnv 5] (LReg 3) 0)
+  bad (fromZero [inlineEnv 20] (LReg 3))
+  bad (example "sm_inline_box" [inlineEnv 5, LUnary 4 LGc (LBitcast LPtr) (LReg 3)] LGc (LReg 4))
+  -- Selection drops the unused alias and folds the call into the return.
+  let deadAlias = example "sm_dead_alias" [LBin 3 LPtr LAdd (LReg 0) (LImm 8), LCall [(4, LGc)] (LSymbol "mlf_force") [(LGc, LReg 2)], LCopy 5 LPtr (LReg 3)] LGc (LReg 4)
+      prim d op x y = LCall [(d, LGc)] (LSymbol "mlf_prim2") [(LI64, LImm (Prim.primitiveCode op)), (LGc, x), (LGc, y)]
+      -- ((x * 31) xor w) .&. 1023, followed by a guard-free increment.
+      productOps = [prim 2 PMulInt (LReg 0) (LImm 63), prim 3 PXorInt (LReg 2) (LReg 1), prim 4 PAndInt (LReg 3) (LImm 2047), LCall [(5, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 4), (LGc, LImm 3)]]
+      productFn = Specialize.specialize (LowFunction "sm_masked_product" True [(0, LGc), (1, LGc)] [LGc] [LowBlock 0 [] productOps (LRet [LReg 5])])
+      slow op m = example "sm_masked_slow" [prim 3 op (LReg 2) (LImm m), LUnary 4 LI64 (LBitcast LGc) (LReg 3), LBin 5 LI64 LAdd (LReg 4) (LImm 2), LUnary 6 LGc (LBitcast LI64) (LReg 5)] LGc (LReg 6)
+      -- The boxed INTEGER fallback cannot execute for an odd operand.
+      coldBox source yes no miss payload =
+        let edge i = LowEdge i []
+            guard = [LCopy 1 LGc (LImm 5), LUnary 2 LI64 (LBitcast LGc) (LReg source), LBin 3 LI64 LAnd (LReg 2) (LImm 15), LCmp 4 LI64 LEq (LReg 3) (LImm 8)]
+            header = [LLoad 5 LI8 (LReg 1) (0 - 8), LCmp 6 LI8 LEq (LReg 5) (LImm 6)]
+         in LowFunction
+              "sm_cold_box"
+              True
+              [(0, LGc)]
+              [LI64]
+              [ LowBlock 0 [] guard (LBranch (LReg 4) (edge yes) (edge no)),
+                LowBlock 1 [] header (LBranch (LReg 6) (edge 2) (edge 4)),
+                LowBlock 2 [] payload (LRet [LReg 7]),
+                LowBlock 3 [] [] (LJump (edge miss)),
+                LowBlock 4 [] [] (LRet [LImm 0])
+              ]
+      loadBox = [LLoad 7 LI64 (LReg 1) 0]
+  checkInput True (SM.ordinaryInput (verified deadAlias))
+  checkHandle True (coldBox 1 1 3 4 loadBox)
+  checkHandle False (coldBox 0 1 3 4 loadBox)
+  checkHandle False (coldBox 1 3 1 4 loadBox)
+  checkHandle False (coldBox 1 1 3 1 loadBox)
+  checkHandle False (coldBox 1 1 3 2 loadBox)
+  checkHandle False (coldBox 1 1 3 4 [LLoad 7 LI64 (LReg 1) 8])
+  checkHandle False (coldBox 1 1 3 4 (L.snoc loadBox (LStore LI64 (LReg 7) (LReg 1) 0)))
+  checkHandle True productFn
+  checkHandle False (slow POrInt 2047)
+  checkHandle False (slow PAndInt (0 - 1))
+  checkHandle False (slow PAndInt 6)
+  -- Joining a tagged alternative does not change the GC root kind, but
+  -- using the value as an address needs a proof on this particular edge.
+  let mixedBox = L.snoc oddBox (LSelect 5 LGc (LImm 1) (LReg 4) (LReg 2))
+      readGc ops off = example "sm_gc_base" (L.snoc ops (LLoad 6 LGc (LReg 5) off)) LGc (LReg 6)
+      withTag n = LSelect 2 LGc (LReg 1) (LImm n) (LReg 0)
+      heapArm init boxed shared =
+        let yes = if boxed then 1 else 2
+            no = if boxed then 2 else 1
+            ty = if boxed then LI64 else LGc
+            test = [LUnary 3 LI64 (LBitcast LGc) (LReg 2), LBin 4 LI64 LAnd (LReg 3) (LImm (if boxed then 15 else 4)), LCmp 5 LI64 (if boxed then LEq else LNe) (LReg 4) (LImm (if boxed then 8 else 0))]
+            read = if boxed then [LLoad 6 LI8 (LReg 2) (0 - 8), LLoad 7 LI64 (LReg 2) 0] else [LLoad 7 LGc (LReg 2) 0]
+            miss = if shared then LJump (LowEdge 1 []) else LRet [LImm 0]
+         in LowFunction
+              "sm_heap_arm"
+              True
+              [(0, LGc), (1, LI1)]
+              [ty]
+              [ LowBlock 0 [] (L.append init test) (LBranch (LReg 5) (LowEdge yes []) (LowEdge no [])),
+                LowBlock 1 [] read (LRet [LReg 7]),
+                LowBlock 2 [] [] miss
+              ]
+      -- A force diamond and a backedge preserve a check on %2 only
+      -- when every incoming path went through the heap arm.
+      diamond n bypass =
+        let test = [withTag n, LUnary 3 LI64 (LBitcast LGc) (LReg 2), LBin 4 LI64 LAnd (LReg 3) (LImm 4), LCmp 5 LI64 LNe (LReg 4) (LImm 0)]
+         in LowFunction
+              "sm_heap_merge"
+              True
+              [(0, LGc), (1, LI1)]
+              [LGc]
+              [ LowBlock 0 [] test (LBranch (LReg 5) (LowEdge 3 []) (LowEdge 1 [])),
+                LowBlock 1 [] [] (LBranch (LReg 1) (LowEdge 4 []) (LowEdge 2 [])),
+                LowBlock 2 [] [collect] (LJump (LowEdge 4 [])),
+                LowBlock 4 [] [LLoad 6 LGc (LReg 2) 8] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 5 [])),
+                LowBlock 5 [] [] (LRet [LReg 6]),
+                LowBlock 3 [] [] (if bypass then LJump (LowEdge 4 []) else LRet [LImm 0])
+              ]
+      -- Keep both halves live at the same call, including the low half
+      -- obtained directly from the original GC word.
+      halves = [LUnary 3 LI64 (LBitcast LGc) (LReg 2), LUnary 4 LI32 (LTrunc LI64) (LReg 3), LBin 5 LI64 LLShr (LReg 3) (LImm 32), LUnary 6 LI32 (LTrunc LI64) (LReg 5)]
+      rejoin = [LUnary 7 LI64 (LZExt LI32) (LReg 4), LUnary 8 LI64 (LZExt LI32) (LReg 6), LBin 9 LI64 LShl (LReg 8) (LImm 32), LBin 10 LI64 LOr (LReg 7) (LReg 9)]
+      count op = example "sm_unary" [LUnary 3 LI64 (LBitcast LGc) (LReg 2), LUnary 4 LI64 op (LReg 3), collect] LI64 (LReg 4)
+      narrow op = example "sm_narrow" (L.append halves [op, collect, LUnary 8 LI64 (LZExt LI32) (LReg 7)]) LI64 (LReg 8)
+      exposed = [LAlloca 3 16 16, LCall [] (LReg 0) [(LPtr, LReg 3)]]
+      pair32 = L.concat [exposed, [LLoad 4 LI32 (LReg 3) 0, LLoad 6 LI32 (LReg 3) 4], rejoin]
+      cut32 = L.append published [LUnary 5 LI32 (LTrunc LI64) (LReg 4), LUnary 10 LI64 (LZExt LI32) (LReg 5)]
+      reload32 = L.append exposed [LLoad 4 LI32 (LReg 3) 0, LUnary 5 LI32 LByteSwap (LReg 4), LBin 6 LI32 LOr (LReg 5) (LImm 1), LUnary 10 LI64 (LZExt LI32) (LReg 6)]
+      extend ty = L.append exposed [LLoad 4 ty (LReg 3) 0, LUnary 10 LI64 (LSExt ty) (LReg 4)]
+      floatView ops = example "sm_reload_float" (L.snoc ops (LUnary 11 LF64 (LBitcast LI64) (LReg 10))) LF64 (LReg 11)
+      tagView ops = example "sm_reload_tag" (L.append ops [LBin 11 LI64 LOr (LReg 10) (LImm 1), LUnary 12 LGc (LBitcast LI64) (LReg 11)]) LGc (LReg 12)
+      ok fn = do
+        checkInput True (SM.ordinaryInput (verified fn))
+        checkInput True (NCG.specializedInput fn)
+      badReload ops = do
+        rejectFlow (floatView ops) (IM.singleton 3 32)
+        rejectFlow (tagView ops) (IM.singleton 3 32)
+  bad (readAt mixedBox (LReg 5) (0 - 1))
+  bad (readGc mixedBox 0)
+  bad (readAt (L.snoc mixedBox (LBin 6 LPtr LAdd (LReg 5) (LImm 8))) (LReg 6) (0 - 9))
+  bad (readGc [LCopy 5 LGc (LImm 0x100004004)] 0)
+  bad (readGc [LCopy 5 LGc (LImm 0)] 0x100004000)
+  bad (literal LGc 0x100004002)
+  bad (literal LGc 0x4000000000004)
+  ok (literal LGc 0x3fffffffffffc)
+  ok (heapArm [withTag 4] False False)
+  ok (heapArm [withTag 3] True False)
+  bad (heapArm [withTag 3] False False)
+  bad (heapArm [withTag 0] False False)
+  bad (heapArm [withTag 4] False True)
+  bad (heapArm [withTag 3] True True)
+  checkHandle True (heapArm [LCopy 2 LGc (LImm 20)] False False)
+  checkHandle False (heapArm [LCopy 2 LGc (LImm 20)] False True)
+  checkHandle False (heapArm [LCopy 2 LGc (LImm 0x100004004)] True False)
+  checkHandle True (diamond 4 False)
+  checkHandle False (diamond 4 True)
+  checkHandle False (diamond 3 False)
+  bad (example "sm_halves" (L.append halves (collect : rejoin)) LI64 (LReg 10))
+  bad (count LClz)
+  bad (narrow (LUnary 7 LI32 LByteSwap (LReg 4)))
+  bad (narrow (LBin 7 LI32 LXor (LReg 4) (LImm 3)))
+  badReload pair32
+  badReload cut32
+  badReload reload32
+  badReload (extend LI16)
+  badReload (extend LI8)
+  ok (example "sm_reload_sum" pair32 LI64 (LReg 10))
+  -- Specialization can leave a field read behind a folded constructor test.
+  -- A cold call must still have its own encoded site and live result.
+  let hot = LowEdge 1 []
+      cold = LowEdge 2 []
+      guardedCase tag body term =
+        LowFunction
+          "sm_constant_case"
+          True
+          [(0, LI1)]
+          [LGc]
+          [ LowBlock 0 [] body term,
+            LowBlock 1 [] [] (LRet [LImm 1]),
+            LowBlock 2 [] [LLoad 4 LGc (LImm tag) 0, collect] (LRet [LReg 4])
+          ]
+      ctorCase tag = guardedCase tag [LUnary 1 LI64 (LBitcast LGc) (LImm tag), LBin 2 LI64 LAnd (LReg 1) (LImm 4), LCmp 3 LI64 LNe (LReg 2) (LImm 0)] (LBranch (LReg 3) hot cold)
+      checkCold fn = do
+        checkHandle True fn
+        let input = NCG.specializedInput fn
+            x86 cc = encodeX86 fn (X86Lower.lowerInput cc X86Verify.OptInPublicPair input)
+            arm abi = encodeArm64 fn (lowerInput abi V.OptInPublicPair input)
+            checkSite abi section = do
+              (_, _, _, _, sites) <- decodeSingleUnit abi section
+              case sites of
+                [(_, _, _, _, _, gc, ptr, slots, other, _)] ->
+                  if popcnt16 gc + slots == 1 && ptr == 0 && other == 0 then ioReturn () else panic "cold arm lost its live GC root"
+                _ -> panic "cold arm lost its call site"
+        checkSite SM.smAbiSysV64 (x86 X64.ABISysV64)
+        checkSite SM.smAbiWin64 (x86 X64.ABIWin64)
+        checkSite SM.smAbiDarwinArm64 (arm Frame.DarwinArm64ABI)
+        checkSite SM.smAbiLinuxAapcs64 (arm Frame.LinuxAAPCS64)
+      switchCase k yes no = guardedCase 20 [LCopy 1 LI8 (LImm 255), LBin 2 LI8 LAdd (LReg 1) (LImm 1)] (LSwitch LI8 (LReg 2) [(k, yes)] no)
+  checkCold (ctorCase 20)
+  checkCold (ctorCase 4)
+  checkHandle True (switchCase 256 hot cold)
+  checkHandle True (switchCase 1 cold hot)
+  checkHandle False (switchCase 256 cold hot)
+  checkHandle True (guardedCase 20 [LUnary 1 LI1 (LTrunc LI64) (LImm 20)] (LBranch (LReg 1) cold hot))
+  checkHandle False (guardedCase 20 [] (LBranch (LReg 0) hot cold))
+  checkHandle False (guardedCase 20 [] (LBranch (LImm 0) hot cold))
+  checkHandle False (LowFunction "sm_live_literal" True [] [LGc] [LowBlock 0 [] [LLoad 0 LGc (LImm 20) 0] (LRet [LReg 0])])
+  -- A disjoint literal mask makes only the SmallInt arm impossible.
+  let maskedArm k = guardedCase 20 [LUnary 5 LI64 (LZExt LI1) (LReg 0), LBin 1 LI64 LAnd (LReg 5) (LImm k), LBin 2 LI64 LAnd (LReg 1) (LImm 1), LCmp 3 LI64 LNe (LReg 2) (LImm 0)] (LBranch (LReg 3) cold hot)
+  checkCold (maskedArm 2)
+  checkCold (maskedArm 6)
+  checkHandle False (maskedArm 3)
+  -- The unreachable arithmetic result is still an argument to a live join.
+  let maskedJoin =
+        LowFunction
+          "sm_masked_join"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [LUnary 1 LI64 (LBitcast LGc) (LReg 0), LBin 2 LI64 LAnd (LReg 1) (LImm 2), LBin 3 LI64 LAnd (LReg 2) (LImm 1), LCmp 4 LI64 LNe (LReg 3) (LImm 0)] (LBranch (LReg 4) hot (LowEdge 2 [LReg 0])),
+            LowBlock 1 [] [LBin 5 LI64 LAShr (LReg 1) (LImm 1), LBin 6 LI64 LOr (LReg 5) (LImm 1), LUnary 7 LGc (LBitcast LI64) (LReg 6)] (LJump (LowEdge 2 [LReg 7])),
+            LowBlock 2 [(8, LGc)] [] (LRet [LReg 8])
+          ]
+  checkHandle True maskedJoin
+  -- Import vectors remain conservative roots during the initializer.
+  -- Publishing one would also taint unrelated heap and scalar reloads.
+  let vector before arg (ops, ty, value) =
+        let setup = [LAlloca 1 16 8, LStore LGc (LReg 0) (LReg 1) 0]
+            invoke = LCall [(2, LGc)] (LSymbol "sm_crate_init") [(LPtr, arg)]
+         in verified (LowFunction "sm_import_vector" True [(0, LGc)] [ty] [LowBlock 0 [] (L.concat [setup, before, invoke : ops]) (LRet [value])])
+      registered = NCG.specializedInputFor (eqString "sm_crate_init")
+      fields = ([LLoad 3 LGc (LReg 2) 0, LStore LGc (LReg 0) (LReg 3) 8], LGc, LReg 3)
+      bits = LLoad 3 LI64 (LReg 2) 0
+      floating = ([bits, LUnary 4 LF64 (LBitcast LI64) (LReg 3)], LF64, LReg 4)
+      tagged = ([bits, LBin 4 LI64 LOr (LReg 3) (LImm 1), LUnary 5 LGc (LBitcast LI64) (LReg 4)], LGc, LReg 5)
+      checkVector use = do
+        let fn = vector [] (LReg 1) use
+            check = checkAt (IM.singleton 1 32)
+        check True (registered fn)
+        check False (SM.ordinaryInput fn)
+        check False (NCG.specializedInput fn)
+        check False (NCG.specializedInputFor (eqString "other_init") fn)
+        check False (registered (vector [LBin 6 LPtr LAdd (LReg 1) (LImm 1)] (LReg 6) use))
+        check False (registered (vector [LStore LPtr (LReg 1) (LReg 1) 8] (LReg 1) use))
+      checkRange abi section = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi section
+        case sites of
+          [(_, _, _, _, _, _, _, _, ptr, _)] -> if ptr >= 2 then ioReturn () else panic "import vector missing from stack map"
+          _ -> panic "missing factory call site"
+      fieldFn = vector [] (LReg 1) fields
+      fieldInput = registered fieldFn
+      checkX86 cc = encodeX86 fieldFn (X86Lower.lowerInput cc X86Verify.OptInPublicPair fieldInput)
+      checkArm abi = encodeArm64 fieldFn (lowerInput abi V.OptInPublicPair fieldInput)
+  checkVector fields
+  checkVector floating
+  checkVector tagged
+  checkRange SM.smAbiSysV64 (checkX86 X64.ABISysV64)
+  checkRange SM.smAbiWin64 (checkX86 X64.ABIWin64)
+  checkRange SM.smAbiDarwinArm64 (checkArm Frame.DarwinArm64ABI)
+  checkRange SM.smAbiLinuxAapcs64 (checkArm Frame.LinuxAAPCS64)
+  -- Scenario 20: malformed public section inputs must fail before writing.
+  let rejectEncoding abi sec = do
+        encoded <- SM.encodeStackMapSection abi sec
+        case encoded of
+          Left _ -> ioReturn ()
+          Right _ -> panic "stackmap accepted invalid MSM1 fields"
+      oneSite frame pc = SM.FunctionStackMap "sm_bounds" 32 False False False frame 0 [SM.CallSiteRecord pc (SM.CallSiteDesc 16 0 False False False 0 0 [] [] SM.emptyAllocaRange)]
+      section frame pc = SM.addFunctionStackMap (oneSite frame pc) SM.emptyStackMapSection
+      badSite bits offsets =
+        let desc = SM.CallSiteDesc 16 8 False False False bits 0 offsets [] SM.emptyAllocaRange
+            fn = SM.FunctionStackMap "sm_bad_site" 32 False False False 16 8 [SM.CallSiteRecord 12 desc]
+         in SM.addFunctionStackMap fn SM.emptyStackMapSection
+  rejectEncoding SM.smAbiSysV64 (badSite 65536 [])
+  rejectEncoding SM.smAbiSysV64 (badSite 1 [])
+  rejectEncoding SM.smAbiSysV64 (badSite 0 [16])
+  rejectEncoding 65537 (section 16 12)
+  rejectEncoding SM.smAbiSysV64 (section 0x100000000 12)
+  rejectEncoding SM.smAbiSysV64 (section 16 33)
+  rejectEncoding SM.smAbiSysV64 (SM.StackMapSection 0 1 [oneSite 16 12])
+  rejectEncoding SM.smAbiSysV64 (SM.StackMapSection 1 0 [oneSite 16 12])
+  let singletonMap (deferred, fp, arm) bytes saved desc =
+        SM.addFunctionStackMap (SM.FunctionStackMap "sm_fields" 32 deferred fp arm bytes saved [SM.CallSiteRecord 12 desc]) SM.emptyStackMapSection
+      passEncoding abi sec = do
+        result <- SM.encodeStackMapSection abi sec
+        case result of
+          Left err -> panic ("stackmap valid ABI boundary rejected " ++ err)
+          Right _ -> ioReturn ()
+      empty = SM.emptyAllocaRange
+      sys = singletonMap (False, False, False)
+      win = singletonMap (False, True, False)
+      arm = singletonMap (False, True, True)
+      savedSite = SM.CallSiteDesc 32 8 False False False
+      normal gc ptr spanRange = sys 32 8 (savedSite 0 0 gc ptr spanRange)
+      armSite = SM.CallSiteDesc 48 1 True True False
+      transient = singletonMap (True, False, True) 0 0
+      transientSite = SM.CallSiteDesc 48 1 True True True
+      wide = SM.CallSiteDesc 1024 0 False False False 0 0
+      simple = savedSite 0 0 [] [] empty
+  -- Test the function flags separately from transient extension flags.
+  rejectEncoding 0 (section 16 12)
+  rejectEncoding 5 (section 16 12)
+  rejectEncoding SM.smAbiSysV64 (win 32 8 simple)
+  rejectEncoding SM.smAbiWin64 (sys 32 8 (SM.CallSiteDesc 32 8 True False False 0 0 [] [] empty))
+  rejectEncoding SM.smAbiDarwinArm64 (singletonMap (True, False, False) 0 0 (transientSite 0 0 [] [] empty))
+  rejectEncoding SM.smAbiLinuxAapcs64 (transient (SM.CallSiteDesc 48 1 False True True 0 0 [] [] empty))
+  rejectEncoding SM.smAbiSysV64 (sys 32 1 simple)
+  rejectEncoding SM.smAbiWin64 (win 32 8 (SM.CallSiteDesc 32 1 True False True 0 0 [] [] empty))
+  rejectEncoding SM.smAbiSysV64 (sys 32 8 (savedSite 8 8 [] [] empty))
+  rejectEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 1024 0 [] [] empty))
+  rejectEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 0 1024 [] [] empty))
+  rejectEncoding SM.smAbiSysV64 (sys 16 0xF028 (SM.CallSiteDesc 16 0 False False False 0 0 [] [] empty))
+  -- Saved registers in the header, not the narrower description, define
+  -- the ordinary frame's usable end. The first reserved word is invalid.
+  rejectEncoding SM.smAbiSysV64 (sys 32 8 (SM.CallSiteDesc 32 0 False False False 0 0 [16] [] empty))
+  rejectEncoding SM.smAbiSysV64 (normal [] [16] empty)
+  rejectEncoding SM.smAbiSysV64 (normal [] [] (SM.AllocaRange 8 24))
+  rejectEncoding SM.smAbiWin64 (win 32 8 (SM.CallSiteDesc 32 8 True False False 0 0 [8] [] empty))
+  rejectEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 0 0 [16] [] empty))
+  rejectEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 0 0 [] [16] empty))
+  rejectEncoding SM.smAbiDarwinArm64 (transient (transientSite 0 0 [] [] (SM.AllocaRange 8 24)))
+  rejectEncoding SM.smAbiSysV64 (normal [0] [0] empty)
+  rejectEncoding SM.smAbiSysV64 (sys 1024 0 (wide [0, 512] [] (SM.AllocaRange 504 520)))
+  rejectEncoding SM.smAbiSysV64 (sys 1024 0 (wide [0, 512] [8, 512] empty))
+  passEncoding SM.smAbiSysV64 (normal [8] [] empty)
+  passEncoding SM.smAbiSysV64 (sys 1024 0 (wide [0, 520] [] (SM.AllocaRange 504 520)))
+  passEncoding SM.smAbiWin64 (win 32 8 (SM.CallSiteDesc 32 8 True False False 0 0 [0] [] empty))
+  passEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 1 0 [8] [] (SM.AllocaRange 0 8)))
+  passEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 1 0 [8] [] empty))
+
 main :: IO ()
 main = do
   argc <- getArgCount
@@ -3559,6 +5789,7 @@ main = do
   checkDense
   checkPreseededUndefined
   checkTouchTableCountGuard
+  checkStackMapContracts
   let funcs = L.append fixture IntegerMatrix.integerMatrix
   if eqString targetArg "aarch64-unknown-linux-gnu"
     then case L.foldEither emitOneElf ELF.emptyObject funcs of

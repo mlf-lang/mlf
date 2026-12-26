@@ -21,6 +21,7 @@ import Bootstrap.NCG.Arm64.Physical
 import qualified Bootstrap.NCG.Arm64.Select as Select
 import Bootstrap.NCG.Machine
 import qualified Bootstrap.NCG.MachineVerify as Verify
+import qualified Bootstrap.NCG.StackMap as SM
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
@@ -246,8 +247,11 @@ profileMachine :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String Me
 profileMachine = profileMachineFor DarwinArm64ABI
 
 profilePositionedWith :: Arm64ABI -> Verify.ReturnPolicy -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
-profilePositionedWith variant policy profile low = case low of
-  LowFunction name public _ rets _ -> do
+profilePositionedWith variant policy profile low = profileInput variant policy profile (SM.ordinaryInput low)
+
+profileInput :: Arm64ABI -> Verify.ReturnPolicy -> Maybe Host.PhaseProfile -> SM.Input -> IO (Either String (Measured, F.Positioned))
+profileInput variant policy profile input = case SM.inputFunction input of
+  low@(LowFunction name public _ rets _) -> do
     let failAt msg = ioReturn (Left ("native function " ++ name ++ ": " ++ msg))
         publicRejected = case policy of
           Verify.StrictReturns _ -> public && L.length rets > 1
@@ -263,7 +267,7 @@ profilePositionedWith variant policy profile low = case low of
             case allocation of
               Left err -> failAt err
               Right plan -> do
-                let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedFor variant machine plan)
+                let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitInput input variant machine plan)
                 finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
                 case finished of
                   Left err -> failAt err

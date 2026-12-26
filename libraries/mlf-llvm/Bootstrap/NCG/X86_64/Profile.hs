@@ -13,6 +13,7 @@ module Bootstrap.NCG.X86_64.Profile where
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.NCG.StackMap as SM
 import Bootstrap.NCG.X86_64.Alloc
 import qualified Bootstrap.NCG.X86_64.Fixup as F
 import Bootstrap.NCG.X86_64.Frame
@@ -269,8 +270,11 @@ measured :: Measured -> ()
 measured (Measured _ stores loads peak) = seq stores (seq loads (force peak))
 
 profilePositionedWith :: CallingConv -> Verify.ReturnPolicy -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
-profilePositionedWith cc policy profile low = case low of
-  LowFunction name _ _ _ _ -> do
+profilePositionedWith cc policy profile low = profileInput cc policy profile (SM.ordinaryInput low)
+
+profileInput :: CallingConv -> Verify.ReturnPolicy -> Maybe Host.PhaseProfile -> SM.Input -> IO (Either String (Measured, F.Positioned))
+profileInput cc policy profile input = case SM.inputFunction input of
+  low@(LowFunction name _ _ _ _) -> do
     let failAt msg = ioReturn (Left ("native function " ++ name ++ ": " ++ msg))
     selection <- Host.phaseValue profile "select_ms" (Host.phaseEither selected) (Select.selectFunction low)
     case selection of
@@ -280,7 +284,7 @@ profilePositionedWith cc policy profile low = case low of
         case allocation of
           Left err -> failAt err
           Right plan -> do
-            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssigned machine plan)
+            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitInput input machine plan)
             finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
             case finished of
               Left err -> failAt err

@@ -61,7 +61,7 @@ fnPrivDual =
         (LRet [LReg 2, LReg 0])
     ]
 
--- Public single-return wrapper calling private dual-word worker directly.
+-- Consume both private results, projecting the handle to its tag bit.
 fnCallPrivDual :: LowFunction
 fnCallPrivDual =
   LowFunction
@@ -74,9 +74,10 @@ fnCallPrivDual =
         []
         [ LCall [(2, LI64), (3, LGc)] (LSymbol "mlf.parts.pair") [(LGc, LReg 0), (LI64, LReg 1)],
           LUnary 4 LI64 (LBitcast LGc) (LReg 3),
-          LBin 5 LI64 LAdd (LReg 2) (LReg 4)
+          LBin 5 LI64 LAnd (LReg 4) (LImm 1),
+          LBin 6 LI64 LAdd (LReg 2) (LReg 5)
         ]
-        (LRet [LReg 5])
+        (LRet [LReg 6])
     ]
 
 fnDivRem :: LowFunction

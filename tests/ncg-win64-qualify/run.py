@@ -1410,7 +1410,7 @@ def emit_bundle(args):
                 "deps": ("c-support",),
                 "fn": make_ghc_and_seed_task(
                     "ncg-machine", ROOT / "tests/ncg-machine/Main.hs",
-                    [ROOT / "tests/ncg-machine", ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"],
+                    [ROOT / "tests/ncg-machine", *libs],
                     ["generated.o"], expect_chkstk=True,
                 ),
             })
@@ -1420,7 +1420,7 @@ def emit_bundle(args):
                 "deps": ("c-support",),
                 "fn": make_ghc_and_seed_task(
                     "ncg-runtime", ROOT / "tests/ncg-runtime/Emit.hs",
-                    [ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-llvm"],
+                    libs,
                     ["runtime.o"],
                 ),
             })

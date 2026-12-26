@@ -49,6 +49,7 @@ import qualified Bootstrap.NCG.Defer as Defer
 import qualified Bootstrap.NCG.MachO as MachO
 import qualified Bootstrap.NCG.Machine as A64M
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Alloc as Alloc
 import qualified Bootstrap.NCG.X86_64.Fixup as X64Fixup
 import qualified Bootstrap.NCG.X86_64.Layout as X64Layout
@@ -1272,6 +1273,87 @@ probeRuntimeIRFreeStack n =
           else panic "runtimeir-hasjoin-deep: unexpected result"
    in expectEq "runtimeir-free-stack" (addInt (addInt c1 c2) (addInt c3 c4)) 4
 
+-- Run a forward address chain beside n reverse-numbered copies of
+-- a real handle. The independent integer views must all stay pinned.
+probeStackMapPropagation :: Int -> Bool
+probeStackMapPropagation n =
+  let base = n + 2
+      lastAddr = base + n
+      build k acc =
+        if k >= n
+          then acc
+          else
+            let next = k + 1
+                src = base + n - next
+                add = LBin (src + 1) LPtr LAdd (LReg src) (LImm 8)
+                copy = LCopy k LI64 (LReg next)
+                ops = copy : add : acc
+             in seq next (seq src (seq ops (build next ops)))
+      end = [LUnary (n + 1) LGc (LBitcast LI64) (LReg 0), LStore LGc (LReg (n + 1)) (LReg lastAddr) 0]
+      body = LUnary n LI64 (LBitcast LGc) (LReg (lastAddr + 1)) : LCall [] (LSymbol "mlf_gc_collect") [] : LAlloca base ((n + 1) * 8) 8 : build 0 end
+      fn = LowFunction "probe_stackmap_chain" True [(lastAddr + 1, LGc)] [] [LowBlock 0 [] body (LRet [])]
+   in case SM.rootKindsOf fn (IM.singleton base 32) of
+        Left err -> panic ("stackmap-probe chain: " ++ err)
+        Right (SM.RootKinds gc ptr scalars) ->
+          IS.null gc && IS.null scalars && IS.size ptr == 2 * n + 4
+
+probeStackMapLargeAlloca :: Int -> IO Int
+probeStackMapLargeAlloca n =
+  let largeAllocaFn =
+        LowFunction
+          "probe_alloca_1mib"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 1048576 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1), (LGc, LReg 0)]
+              ]
+              (LRet [LReg 2])
+          ]
+      allocaOffsets = IM.singleton 1 32
+      allocaRange = SM.allocaRangeOf (addInt 32 1048576) allocaOffsets
+      buildAsc i acc =
+        seq
+          i
+          ( seq
+              acc
+              (if ltInt i 0 then acc else buildAsc (subInt i 1) ((i * 8) : acc))
+          )
+      asc131k = buildAsc 131071 []
+      desc131k = L.reverse asc131k
+      sortedAsc = SM.sortUniqueSlots asc131k
+      sortedDesc = SM.sortUniqueSlots desc131k
+      checkAbi abi hasFP isArm64 =
+        let savedMask = if isArm64 then 0x0001 else 0x0008
+            -- 32-byte prefix, 1 MiB object, two 8-byte slots, then up to
+            -- 32 bytes of ABI save area (Arm64 FP/LR + a saved GP pair).
+            bytes = addInt 1048576 80
+            desc = SM.CallSiteDesc bytes savedMask hasFP isArm64 False savedMask 0 [1048608] [1048616] allocaRange
+            fnMap = SM.FunctionStackMap "probe_alloca_1mib" 64 False hasFP isArm64 bytes savedMask [SM.CallSiteRecord 32 desc]
+         in do
+              res <- SM.encodeStackMapSection abi (SM.addFunctionStackMap fnMap SM.emptyStackMapSection)
+              case res of
+                Left err -> panic ("stackmap-probe encode: " ++ err)
+                Right (SM.EncodedStackMap _ unitBytes _ fnCnt) ->
+                  if eqInt fnCnt 1 && unitBytes >= 16448
+                    then ioReturn ()
+                    else panic "stackmap-probe unexpected 1 MiB bitmap size"
+   in case SM.rootKindsOf largeAllocaFn allocaOffsets of
+        Left err -> panic ("stackmap-probe rootKindsOf: " ++ err)
+        Right (SM.RootKinds gcSet ptrSet _) ->
+          if probeStackMapPropagation n && IS.member 0 gcSet && IS.member 1 ptrSet && SM.hasAllocaRange allocaRange && eqInt (L.length sortedAsc) 131072 && eqInt (L.length sortedDesc) 131072
+            then do
+              checkAbi SM.smAbiSysV64 False False
+              checkAbi SM.smAbiWin64 True False
+              checkAbi SM.smAbiDarwinArm64 True True
+              checkAbi SM.smAbiLinuxAapcs64 True True
+              ioReturn 1
+            else panic "stackmap-probe chain / 1 MiB alloca / sortUniqueSlots 131k mismatch"
+
 runProbe :: Int -> IO ()
 runProbe n =
   let c1 = expectRight "sysv-0" (Verify.verifyStackSaved ABISysV64 0 False (XLabel 0 : mkNops n [XRet]))
@@ -1305,7 +1387,12 @@ runProbe n =
       t2 = addInt (addInt (addInt c9 c10) (addInt c11 c12)) (addInt (addInt c13 c14) (addInt c15 c16))
       t3 = addInt (addInt (addInt c17 c18) (addInt c19 c20)) (addInt (addInt c21 c22) c23)
       total = addInt (addInt t1 t2) t3
-   in seq total (printInt (addInt n total))
+   in seq
+        total
+        ( ioBind
+            (probeStackMapLargeAlloca n)
+            (\c24 -> printInt (addInt n (addInt total c24)))
+        )
 
 main :: IO ()
 main = ioBind (getArg 0) (\s -> runProbe (readInt s))

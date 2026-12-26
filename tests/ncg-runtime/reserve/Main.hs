@@ -10,8 +10,11 @@
 
 module Main where
 
+import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as A
 import qualified Bootstrap.NCG.MachO as O
+import qualified Bootstrap.NCG.MachineVerify as ArmVerify
 import Bootstrap.NCG.Object
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
@@ -44,8 +47,8 @@ emit obj n = do
       optimized = I.specialize fn
   V.verifyLow H.helperSignature fn
   V.verifyLow H.helperSignature optimized
-  code <- A.lowerFunction optimized
-  O.addFunction (H.helperName fn) Exported code obj
+  code <- A.lowerInput Frame.DarwinArm64ABI ArmVerify.OptInPublicPair (NCG.specializedInput optimized)
+  O.addPositioned (H.helperName fn) Exported code obj
 
 main :: IO ()
 main = do
