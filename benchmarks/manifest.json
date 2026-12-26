@@ -102,7 +102,7 @@
     "benchmarks/spectral-norm/mlf/main.emlf": "2e73c212d6a4fc87c9b647ab6a126a70225d467b19e4ead4c4e652728c77efb7",
     "benchmarks/fasta/mlf/main.emlf": "ed1106cccb80e151e19ef501b27d334a24fce0f5a560b8d5ebd3f8a09b4ff131",
     "benchmarks/mandelbrot/mlf/main.emlf": "48922cfad14d137174a6ea775b0e66bcadaa0c412fcf59b40730edc3299a5e5b",
-    "benchmarks/reverse-complement/mlf/main.emlf": "fa2b90c9bff228af0968dc401c97db578d9b9a6b415df33259fefc434f592603",
+    "benchmarks/reverse-complement/mlf/main.emlf": "811bef248f834f79f2d003536b875fb3e6eaf872ba8cfe7b9b7ace6185b8e6ce",
     "benchmarks/k-nucleotide/mlf/main.emlf": "99686aede38336770313c09f722d0b40a8a7c00c6af82df7c5dc4dafcda5a578",
     "benchmarks/regex-redux/mlf/main.emlf": "9918c12cc12596a38028675be84bb41f02b47efd1bc41f05bd0654b60026ff85",
     "libraries/mlf-foundation/Bootstrap/Regex.hs": "8a4168c01190ba84cead8f555e3aac30bfb9b7076a3ad795bcee3fdb68bd8dde",
