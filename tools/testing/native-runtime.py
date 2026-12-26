@@ -731,6 +731,23 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
         overrides={"MLF_NURSERY_FORCE_ASAN": "1", "MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
     )
     checks += 1
+
+    # The queue test includes the runtime to exercise duplicate registrations.
+    # Keep its binaries separate from the ordinary nursery probes above.
+    for profile in ("compact", "o0", "asan-ubsan"):
+        binary = link_standalone_test(
+            clang, "tests/native/runtime_nursery.c", profile, out_dir / "selector-queue",
+            (*dep_cflags, "-DMLF_SELECTOR_QUEUE_TEST=1"), dep_libs,
+        )
+        overrides = {
+            "MLF_NURSERY": "1", "MLF_NURSERY_DISABLE": None,
+            "MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2",
+        }
+        if profile == "asan-ubsan":
+            overrides["MLF_NURSERY_FORCE_ASAN"] = "1"
+        run_probe(binary, ["selector-queue"], profile, expected_code=0, expected_out="",
+                  expected_err="", overrides=overrides, strip_gc=True)
+        checks += 1
     return checks
 
 

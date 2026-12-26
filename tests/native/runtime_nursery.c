@@ -6453,37 +6453,63 @@ static MlfValue *t41_child(unsigned i) {
     return mlf_field(g_roots[i], 0);
 }
 
+/* Keep the expected capture in a sibling field so it relocates with the
+ * graph. A second root to the selector could forward it before the probe. */
+static MlfValue *t41_miss_parent(MlfValue *base, unsigned k) {
+    return mlf_constructor2(487, t41_selector(base, k), base);
+}
+
+static void t41_expect_thunk(MlfValue *s, uint8_t flags, MlfValue *base) {
+    uint64_t header = pack_v10_obj_hdr(3u, 1u) | ((uint64_t)flags << 8);
+    require(s && ((uintptr_t)s & 15u) == 0 && !mlf_peek(s) && rd_u64_at(s, 0) == header,
+            "t41 miss must preserve the outer compact thunk header");
+    require(rd_ptr_at(s, 16u) == base,
+            "t41 miss must preserve the outer thunk's capture");
+}
+
+static void t41_expect_miss(unsigned i, uint8_t flags) {
+    t41_expect_thunk(t41_child(i), flags, mlf_field(g_roots[i], 1));
+}
+
 static NOINLINE void t41_build_paths(void) {
     /* Independent records so no other root forwards the selector first. */
     g_roots[0] = t41_parent(t41_selector(t41_parent(mk_small(41)), 0));
     g_roots[1] = t41_parent(t41_selector(t41_parent(t41_parent(mk_small(42))), 0));
     for (unsigned i = 0; i < 2; ++i) {
         MlfValue *v = mk_small(43);
-        MlfValue *c = t41_parent(mk_small(44));
+        MlfValue *target = t41_parent(mk_small(44));
+        MlfValue *c = target;
+        MlfValue *base = NULL;
         for (unsigned j = 0; j < 8 + i; ++j) {
-            v = t41_selector(t41_parent(v), 0);
+            base = t41_parent(v);
+            v = t41_selector(base, 0);
             MlfValue *h = mlf_hole();
             mlf_fill(h, c);
             c = h;
         }
-        g_roots[2 + i] = t41_parent(v);
-        g_roots[4 + i] = t41_parent(t41_selector(c, 0));
+        g_roots[2 + i] = i ? mlf_constructor2(487, v, base) : t41_parent(v);
+        /* Ordinary evacuation and Phase 1A can still fold the capture's
+         * INDIRECTs after the outer selector fails its eight-hop budget. */
+        MlfValue *outer = t41_selector(c, 0);
+        g_roots[4 + i] = i ? mlf_constructor2(487, outer, target) : t41_parent(outer);
     }
     MlfValue *h = mlf_hole();
     MlfValue *s = t41_selector(h, 0);
-    mlf_fill(h, t41_parent(s));
-    g_roots[6] = t41_parent(s);
-    g_roots[7] = t41_parent(t41_selector(mlf_constructor(482, 2), 0));
-    g_roots[8] = t41_parent(t41_selector(t41_parent(mk_small(45)), 63));
+    MlfValue *cycle = t41_parent(s);
+    mlf_fill(h, cycle);
+    g_roots[6] = mlf_constructor2(487, s, cycle);
+    g_roots[7] = t41_miss_parent(mlf_constructor(482, 2), 0);
+    g_roots[8] = t41_miss_parent(t41_parent(mk_small(45)), 63);
     MlfValue *lazy = mlf_thunk_new(t40_const_thunk_cb, 1);
-    wr_ptr_at(lazy, 16u, t41_parent(mk_small(46)));
-    g_roots[9] = t41_parent(t41_selector(lazy, 0));
-    g_roots[10] = t41_parent(lazy);
-    g_roots[11] = t41_parent(t41_selector(mlf_application(mlf_constructor(483, 1), lazy), 0));
+    MlfValue *lazy_base = t41_parent(mk_small(46));
+    wr_ptr_at(lazy, 16u, lazy_base);
+    g_roots[9] = t41_miss_parent(lazy, 0);
+    g_roots[10] = mlf_constructor2(487, lazy, lazy_base);
+    g_roots[11] = t41_miss_parent(mlf_application(mlf_constructor(483, 1), lazy), 0);
     MlfValue *fn = mlf_closure_new(t40_compact_closure_cb, 1);
     wr_ptr_at(untag_val(fn), 16u, lazy);
-    g_roots[12] = t41_parent(t41_selector(fn, 0));
-    g_roots[13] = t41_parent(t41_selector(mlf_hole(), 0));
+    g_roots[12] = t41_miss_parent(fn, 0);
+    g_roots[13] = t41_miss_parent(mlf_hole(), 0);
     for (unsigned i = 0; i < 4; ++i) {
         const unsigned counts[] = {128, 192, 255, 256};
         unsigned n = counts[i];
@@ -6493,9 +6519,10 @@ static NOINLINE void t41_build_paths(void) {
         g_roots[14 + i] = t41_parent(t41_selector(record, 63));
     }
     MlfValue *plain = mlf_thunk_new(t41_project0, 1);
-    wr_ptr_at(plain, 16u, t41_parent(mk_small(41)));
-    g_roots[18] = t41_parent(plain);
-    g_roots[19] = t41_parent(t41_selector(mlf_constructor(486, 0), 0));
+    MlfValue *plain_base = t41_parent(mk_small(41));
+    wr_ptr_at(plain, 16u, plain_base);
+    g_roots[18] = mlf_constructor2(487, plain, plain_base);
+    g_roots[19] = t41_miss_parent(mlf_constructor(486, 0), 0);
 }
 
 static int t41_forced;
@@ -6565,8 +6592,8 @@ static MlfValue *t41_busy(MlfEnv *env, MlfValue *arg) {
     return t41_parent(mk_small(48));
 }
 
-static NOINLINE void t41_build_old_edge(void) {
-    g_roots[0] = mlf_hole();
+static NOINLINE void t41_build_old_edge(MlfValue *field) {
+    g_roots[0] = field ? t41_parent(field) : mlf_hole();
     g_roots[1] = t41_selector(g_roots[0], 0);
     g_roots[2] = t41_parent(g_roots[1]);
 }
@@ -6592,6 +6619,33 @@ static NOINLINE void t41_young_edges(void) {
     require(is_nursery_addr(parent) && is_nursery_addr(e), "t41 young parents");
     require(t41_child(2) == mk_small(49) && mlf_field(parent, 0) == s && mlf_env_get(e, 0) == s,
             "t41 Major excludes nursery object and standalone ENV parents");
+}
+
+static NOINLINE void t41_young_terminal(void) {
+    /* Pin only the field, away from the nursery base. As in t41_major_aliases,
+     * a direct root forwards the selector before the parent slot is traced. */
+    churn_nursery(512);
+    MlfValue *volatile field = t41_parent(mk_small(53));
+    t41_minor();
+    t41_build_old_edge(field);
+    t41_minor();
+    MlfValue *base = g_roots[0], *s = g_roots[1];
+    t41_expect_thunk(s, 0x80, base);
+    require(!is_nursery_addr(g_roots[2]) && !is_nursery_addr(s) && !is_nursery_addr(base) &&
+            t41_child(2) == s && t41_child(0) == field && is_nursery_addr(field),
+            "t41 only the field is young");
+    size_t rem;
+    mlf_nursery_remset_stats_for_test(&rem, NULL, NULL, NULL);
+    require(rem == 1, "t41 promotion remembers the constructor's field");
+    uint64_t before = mlf_gc_major_count();
+    mlf_oldgen_collect_no_pre_minor_for_test();
+    require(mlf_gc_major_count() == before + 1 && t41_child(2) == s &&
+            mlf_field(base, 0) == field && is_nursery_addr(field),
+            "t41 direct Major must not select a nursery field from an Old constructor");
+    t41_expect_thunk(s, 0x80, base);
+    mlf_nursery_remset_stats_for_test(&rem, NULL, NULL, NULL);
+    require(rem == 1, "t41 Major preserves the constructor's remembered field");
+    field = NULL;
 }
 
 static NOINLINE MlfValue *t41_adjacent(void) {
@@ -6647,15 +6701,24 @@ static NOINLINE void test41_selectors(void) {
     else mlf_gc_collect();
     require(t41_child(0) == mk_small(41) && mlf_field(t41_child(1), 0) == mk_small(42),
             "t41 immediate and WHNF field");
-    require(t41_child(2) == mk_small(43) && !mlf_peek(t41_child(3)), "t41 selector budget");
-    require(t41_child(4) == mk_small(44) && !mlf_peek(t41_child(5)), "t41 indirect budget");
-    for (unsigned i = 6; i <= 13; ++i)
-        require(!mlf_peek(t41_child(i)), "t41 cycle, partial, index and deferred misses");
+    require(t41_child(2) == mk_small(43), "t41 selector budget");
+    t41_expect_miss(3, 0x80);
+    require(t41_child(4) == mk_small(44), "t41 indirect budget");
+    t41_expect_miss(5, 0x80);
+    t41_expect_miss(6, 0x80);
+    t41_expect_miss(7, 0x80);
+    t41_expect_miss(8, 0x80 | 63);
+    t41_expect_miss(9, 0x80);
+    t41_expect_miss(10, 0);  /* Shared ordinary thunk. */
+    for (unsigned i = 11; i <= 13; ++i) t41_expect_miss(i, 0x80);
+    require(mlf_field(mlf_field(g_roots[6], 1), 0) == t41_child(6), "t41 cycle back edge");
+    require(rd_ptr_at(t41_child(9), 16u) == t41_child(10), "t41 shared lazy scrutinee");
     require(t41_child(14) == mk_small(191) && t41_child(15) == mk_small(255) &&
             t41_child(16) == mk_small(318) && t41_child(17) == mk_small(319),
             "t41 full packed arity byte and wide layout");
-    require(!mlf_peek(t41_child(18)) && mlf_force(t41_child(18)) == t41_child(0) &&
-            !mlf_peek(t41_child(19)), "t41 unmarked projection and nullary scrutinee");
+    t41_expect_miss(18, 0);
+    t41_expect_miss(19, 0x80);
+    require(mlf_force(t41_child(18)) == t41_child(0), "t41 unmarked projection");
     require(mlf_force(t41_child(9)) == mk_small(46), "t41 original lazy projection works");
 
     t41_major_aliases();
@@ -6669,9 +6732,17 @@ static NOINLINE void test41_selectors(void) {
     require(mlf_force(t41_child(0)) == mk_small(48), "t41 BUSY completed normally");
     t41_reset();
     if (!mlf_nursery_span) return;
-    t41_build_old_edge();
+    t41_build_old_edge(NULL);
     t41_minor();
     t41_young_edges();
+    t41_reset();
+    t41_young_terminal();
+    t41_minor();
+    MlfValue *released = t41_child(0);
+    size_t remaining;
+    mlf_nursery_remset_stats_for_test(&remaining, NULL, NULL, NULL);
+    require(!remaining && !is_nursery_addr(released) && mlf_field(released, 0) == mk_small(53) &&
+            mlf_force(t41_child(2)) == released, "t41 released field evacuated and shared");
     t41_reset();
     g_roots[0] = t41_parent(mk_small(50));
     t41_minor();
