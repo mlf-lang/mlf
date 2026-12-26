@@ -187,7 +187,7 @@ runPlanJob b selected = do
   O.require
     (J.equal (J.get (O.base output) (J.get "files" result)) (J.str actual))
     "compiler output differs from its target artifact"
-  mergeReport b name report
+  mergeReport b (J.set "id" (J.str name) selected) report
   ioReturn result
 
 request name target publish =
@@ -359,12 +359,11 @@ planTargets b jobs selected =
         next <- planTarget b jobs target
         planTargets b next rest
 
-positive text =
-  ( (stringLength text > 0)
-      && ( S.all M.digit (M.codes text)
-             && ((stringLength text < 11) && ((readInt text > 0) && (readInt text <= 2147483647)))
-         )
-  )
+decimalDigits limit text =
+  let size = stringLength text
+   in size > 0 && size <= limit && S.all M.digit (M.codes text)
+
+positive text = decimalDigits 10 text && readInt text > 0 && readInt text <= 2147483647
 
 jobDirectory directory identity = (directory ++ ("/jobs/" ++ identity))
 
@@ -491,12 +490,12 @@ artifactOf directory invocation identity = do
   checkedArtifact identity (J.get "result" value)
 
 isCompileJob :: J.Json -> Bool
-isCompileJob selected = S.elem eqString (J.getText "kind" "" selected) ["library", "target", "emit"]
+isCompileJob selected = S.elem eqString (J.getText "kind" "" selected) ["library", "target", "target-check", "emit"]
 
 jobPackage graph selected = M.packageAt graph (M.packageId graph (J.getText "package" "" selected))
 
-runCompileJobStep :: B.Builder -> J.Json -> [String] -> B.BuildStep J.Json
-runCompileJobStep b selected dependencies =
+runCompileJobStep :: B.Builder -> J.Json -> [String] -> Maybe J.Json -> B.BuildStep J.Json
+runCompileJobStep b selected dependencies checkedTarget =
   let graph = B.graph b
       kind = J.getText "kind" "" selected
       noPrelude = J.getBool "no-prelude" False selected
@@ -508,13 +507,16 @@ runCompileJobStep b selected dependencies =
           let pipelined = J.getBool "native-pipelined" False selected
            in B.libraryResultUsingStep (S.not (closed || (ir || pipelined))) b (jobPackage graph selected) dependencies noPrelude
         else
-          if eqString kind "target"
+          if eqString kind "target" || eqString kind "target-check"
             then
               let compile =
-                    if closed || ir
-                      then B.compileTargetCrateResultStep
-                      else \builder pkg targetKind identity entry modules deps mode ->
-                        B.compilePackageTargetStep builder pkg targetKind identity entry modules deps mode profile
+                    if eqString kind "target-check"
+                      then \builder pkg targetKind _ -> B.compileCrateResultWithLibraryStep Nothing Nothing builder pkg targetKind
+                      else
+                        if closed || ir
+                          then B.compileTargetCrateResultStep
+                          else \builder pkg targetKind identity entry modules deps mode ->
+                            B.compilePackageTargetStep checkedTarget builder pkg targetKind identity entry modules deps mode profile
                in compile
                     b
                     (M.rootPackage graph)
@@ -547,7 +549,7 @@ runCompileJobStep b selected dependencies =
 
 runCompileJob :: B.Builder -> J.Json -> [String] -> IO J.Json
 runCompileJob b selected dependencies =
-  B.runBuildStepSerial b (runCompileJobStep b selected dependencies)
+  B.runBuildStepSerial b (runCompileJobStep b selected dependencies Nothing)
 
 -- A client supplying its own runtime consumes the same target plan through
 -- LLVM emission, with library and root results kept in the current session.
@@ -674,6 +676,21 @@ executeActionStep b dependencyReceipt selected =
               else
                 if isCompileJob selected
                   then do
+                    let rootId = J.getText "checked-target" "" selected
+                    checkedTarget <-
+                      if eqString rootId ""
+                        then ioReturn Nothing
+                        else do
+                          O.require
+                            ( needsNativeTarget selected
+                                && eqString rootId ("check-" ++ jobId selected)
+                                && Map.member compareString rootId depResMap
+                                && J.has "checked-dependencies" selected
+                            )
+                            "missing declared checked target"
+                          (res, rep) <- depReceiptFor rootId
+                          O.require (B.verifyCachedProvenance rep res) "invalid checked target provenance"
+                          ioReturn (Just res)
                     compileDeps <-
                       if (eqString kind "target" || eqString kind "library") && J.has "checked-dependencies" selected
                         then do
@@ -718,10 +735,10 @@ executeActionStep b dependencyReceipt selected =
                                     (sibLibRes, sibLibRep) <- depReceiptFor siblingLibId
                                     B.verifyBoundNativeReceipt b depReceiptFor sibPkg expectedNoPrelude sibLibRes sibLibRep depNatRes depNatRep
                             )
-                            declaredDeps
+                            (if eqString rootId "" then declaredDeps else filterStrict (\d -> S.not (eqString d rootId)) declaredDeps)
                           ioReturn (mapStrict (\cid -> B.importPath (S.fst (Map.get compareString cid depResMap))) checkedIds)
                         else ioReturn (mapStrict (\(_, (res, _)) -> B.importPath res) depPairs)
-                    ioReturn (runCompileJobStep b selected compileDeps)
+                    ioReturn (runCompileJobStep b selected compileDeps checkedTarget)
                   else
                     if eqString kind "runtime"
                       then ioReturn (B.runtimeObjectWithPgoResultStep b profile)
@@ -896,8 +913,8 @@ runner b =
       "incompatible mlf-build-runner protocol (expected 1)"
     ioReturn identity
 
-mergeReportWith :: Bool -> B.Builder -> String -> J.Json -> IO ()
-mergeReportWith emitModes b identity report =
+mergeReportWith :: Bool -> B.Builder -> J.Json -> J.Json -> IO ()
+mergeReportWith emitModes b selected report =
   S.mapM_
     ( \(key, value) ->
         if S.elem eqString key (O.words "commands builds crates releases codegen object_producers native_inputs runtime_header_bindings dependency_modes")
@@ -907,14 +924,30 @@ mergeReportWith emitModes b identity report =
                   if emitModes && eqString key "dependency_modes"
                     then Mode.emit (B.savedDecision row)
                     else ioReturn ()
-                  B.record b key (J.set "job_id" (J.str identity) row)
+                  -- Keep the per-action proof without counting the root twice.
+                  let field = if eqString key "crates" && eqString (J.getText "kind" "" selected) "target-check" then "target_checks" else key
+                  B.record b field (J.set "job_id" (J.str (jobId selected)) row)
               )
               (J.values value)
           else ioReturn ()
     )
     (J.items report)
 
-mergeReport b identity report = mergeReportWith True b identity report
+mergeReport = mergeReportWith True
+
+-- Preserve both worker receipts. In the aggregate, the retained artifact owns
+-- validation and the check owns this invocation's query counts and detail.
+mergeConcurrentReport b reports selected report =
+  let merge = mergeReportWith False b selected
+   in case J.get "checked-target" selected of
+        J.String checkId -> case J.get "crates" report of
+          J.Array [root] -> case J.get "crates" (Map.get compareString checkId reports) of
+            J.Array [checked] ->
+              let current = J.set "queries" (J.get "queries" checked) (J.set "query_report" (J.get "query_report" checked) root)
+               in merge (J.set "crates" (J.Array [current]) report)
+            _ -> O.fatal ("missing target check report: " ++ checkId)
+          _ -> merge report
+        _ -> merge report
 
 secondsJson :: Int -> J.Json
 secondsJson ms =
@@ -1327,6 +1360,24 @@ data GraphPlan
       (Map String Int)
       (Map String Int)
       Int
+
+-- The checked root can start before its providers finish. Keep the original
+-- target job as the join so all provider checks and retained keys still apply.
+pipelineColdTargets :: B.Builder -> [J.Json] -> [J.Json]
+pipelineColdTargets b jobs =
+  let add acc row =
+        if needsNativeTarget row
+          && J.has "checked-dependencies" row
+          && S.length (J.values (J.get "modules" row))
+          > 1
+          && B.directCrate b (M.crateIdentity (M.rootPackage (B.graph b)) ("target-" ++ J.getText "name" "" row))
+          then
+            let checkId = "check-" ++ jobId row
+                check = J.set "kind" (J.str "target-check") (J.set "id" (J.str checkId) (J.set "dependencies" (J.get "checked-dependencies" row) row))
+                join = J.set "checked-target" (J.str checkId) (J.set "dependencies" (J.stringArray (checkId : J.getStrings "dependencies" row)) row)
+             in seq check (seq join (join : check : acc))
+          else row : acc
+   in S.reverse (S.foldlStrict add [] jobs)
 
 -- Cargo-style pipelined cross-crate graph transform for admitted in-process
 -- concurrent builds: splits source library jobs reachable from native-linking
@@ -3108,6 +3159,40 @@ concurrentLoop env@(ConcEnv b directory _ scopeId jobsLimit t0 actionTimeoutMs t
                                       jobs
                                       (ConcState rd1 rq1 aj1 rs1 df1 ll1 ew1 inf1 dr1 dp1 ts1 fm1 mp1 ls1 pr1 126 le1 True sc1)
 
+-- The supervisor samples children, but a forked guardian also retains the
+-- manager heap. Reserve 768 + 256 MiB once and 768 + 1024 MiB per live job.
+-- Bound admission, including jobs parked on locks, before launching children.
+concurrentBudgetMiB :: IO Int
+concurrentBudgetMiB = do
+  requested <- O.envDefault "MLF_BUILD_MEMORY_MIB" "15360"
+  O.require (positive requested && S.not (O.starts "0" requested) && readInt requested >= 2816) "MLF_BUILD_MEMORY_MIB must be an integer from 2816 to 2147483647"
+  let budget = readInt requested
+      bounded path limit = do
+        (err, bytes) <- readByteFileOrError path limit
+        if eqString err ""
+          then do
+            text <- Bytes.strictUtf8 limit bytes
+            case text of
+              Right value -> ioReturn (O.words value)
+              Left _ -> ioReturn []
+          else ioReturn []
+      cap current value divisor =
+        if decimalDigits 18 value && (stringLength value == 1 || S.not (O.starts "0" value))
+          then S.min current (quotInt (readInt value) divisor)
+          else current
+  linux <- directoryExists "/proc/self"
+  if S.not linux
+    then ioReturn budget
+    else do
+      info <- bounded "/proc/meminfo" 16384
+      let available = case S.dropWhile (\k -> S.not (eqString k "MemAvailable:")) info of
+            _ : kb : "kB" : _ -> cap budget kb 1024
+            _ -> budget
+      ceiling <- bounded "/sys/fs/cgroup/memory.max" 128
+      case ceiling of
+        [bytes] -> ioReturn (cap available bytes 1048576)
+        _ -> ioReturn available
+
 executeConcurrentInProcess ::
   B.Builder ->
   J.Json ->
@@ -3123,8 +3208,10 @@ executeConcurrentInProcess ::
   [J.Json] ->
   IO [(String, String)]
 executeConcurrentInProcess b schedRow directory invocation planPath digest resultFile jobsLimit timeoutSec plan@(GraphPlan _ _ _ initInDeg _ requiredRetained) jobs requests = do
+  budget <- concurrentBudgetMiB
   let helper = J.get "helper" schedRow
-  created <- supervisorCall ["create", showInt jobsLimit, "0", showInt requiredRetained]
+      slots = S.min jobsLimit (S.max 1 (quotInt (budget - 1024) 1792))
+  created <- supervisorCall ["create", showInt slots, "0", showInt requiredRetained]
   scopeId <-
     case created of
       Right [sid] -> ioReturn sid
@@ -3134,7 +3221,7 @@ executeConcurrentInProcess b schedRow directory invocation planPath digest resul
   let actionTimeoutMs = timeoutSec * 1000
       totalTimeoutSec = S.min 4294967 ((timeoutSec * S.max 1 (S.length jobs)) + 60)
       totalDeadlineMs = t0 + (totalTimeoutSec * 1000)
-      env = ConcEnv b directory invocation scopeId jobsLimit t0 actionTimeoutMs totalDeadlineMs plan
+      env = ConcEnv b directory invocation scopeId slots t0 actionTimeoutMs totalDeadlineMs plan
       initialReady =
         mapStrict
           jobId
@@ -3205,6 +3292,8 @@ executeConcurrentInProcess b schedRow directory invocation planPath digest resul
             ("complete", J.Boolean True),
             ("exit_code", J.num exitCode),
             ("jobs", J.num jobsLimit),
+            ("memory_budget_mib", J.num budget),
+            ("admitted_slots", J.num slots),
             ("maximum_parallel_jobs", J.num effectiveMaxPar),
             ("wall_seconds", secondsJson totalWall),
             ("aggregate_peak_rss_bytes", J.num finalPeakRss),
@@ -3218,7 +3307,7 @@ executeConcurrentInProcess b schedRow directory invocation planPath digest resul
       mapM_Strict
         ( \row ->
             case Map.lookup compareString (jobId row) doneReports of
-              Just report -> mergeReportWith False b (jobId row) report
+              Just report -> mergeConcurrentReport b doneReports row report
               Nothing -> ioReturn ()
         )
         jobs
@@ -3273,7 +3362,7 @@ executeConcurrentInProcess b schedRow directory invocation planPath digest resul
                     Just prev -> ioReturn (prev, Map.lookup compareString depId doneReports)
                     Nothing -> O.fatal ("missing verified predecessor for native verification: " ++ depId)
             verifyPipelinedJobRowWith b lookupDone row diskRes (Just embeddedRep)
-            mergeReportWith False b identity embeddedRep
+            mergeConcurrentReport b doneReports row embeddedRep
         )
         jobs
       recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs
@@ -3455,7 +3544,7 @@ executeInProcess b schedRow directory invocation planPath digest resultFile jobs
     S.mapM_
       ( \row ->
           case Map.lookup compareString (jobId row) doneReports of
-            Just report -> mergeReportWith False b (jobId row) report
+            Just report -> mergeReportWith False b row report
             Nothing -> ioReturn ()
       )
       jobs
@@ -3559,7 +3648,7 @@ mergeFailedTaskReports b directory invocation states =
          in if eqString state "succeeded"
               then do
                 (_, rep) <- readVerifiedJobReceipt directory invocation identity
-                mergeReport b identity rep
+                mergeReport b row rep
               else
                 if eqString state "failed"
                   then do
@@ -3568,7 +3657,7 @@ mergeFailedTaskReports b directory invocation states =
                     if exists
                       then do
                         rep <- J.read path
-                        mergeReport b identity rep
+                        mergeReport b row rep
                       else ioReturn ()
                   else ioReturn ()
     )
@@ -3586,7 +3675,7 @@ verifyAndMergeRunnerJob b directory invocation row = do
   B.requireCrateProvenance row rep res
   ignored <- checkedArtifactWith b identity res
   verifyPipelinedJobRowWith b (receiptOfWith b directory invocation) row res (Just rep)
-  mergeReport b identity rep
+  mergeReport b row rep
 
 executeFusedInCompiler ::
   B.Builder ->
@@ -3684,7 +3773,7 @@ executeFusedInCompiler b schedRow directory contextPath invocation planPath dige
               ("fused DAG report summary mismatch: " ++ identity)
             B.requireCrateProvenance row rep res
             ignored <- checkedArtifactWith b identity res
-            mergeReport b identity rep
+            mergeReport b row rep
         )
         jobs
       recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs
@@ -3810,7 +3899,7 @@ execute b buildExecutables libraryOnly requests =
                 baseConcurrentEligible =
                   (jobsLimit > 1)
                     && ( S.not delegated
-                           && ( S.not (J.has "timeout" config)
+                           && ( S.not supervisedTimeout
                                   && ( eqString explicitRunnerEnv ""
                                          && ( S.not hasReleaseJob
                                                 && ( (timeoutSec <= 4294967)
@@ -3845,7 +3934,10 @@ execute b buildExecutables libraryOnly requests =
                           capable <- probeConcurrentCapabilities
                           if S.not capable
                             then ioReturn (baseJobs, RouteExternal)
-                            else
+                            else do
+                              -- Only speculate on a cold query cache. A warm serial
+                              -- build already has a retained root and needs no check.
+                              warm <- directoryExists (B.cacheDirectory b ++ "/.queries")
                               let pipelinedPick =
                                     if S.not libraryOnly
                                       && ( S.not singleLayout
@@ -3854,15 +3946,20 @@ execute b buildExecutables libraryOnly requests =
                                                 )
                                          )
                                       then case pipelineNativeJobs b baseJobs of
-                                        Just candJobs -> tryConcurrentCandidate candJobs
+                                        Just candJobs ->
+                                          if warm || fusedSchedule || S.not (B.directBackend config && J.getBool "compiler-fused-codegen" False (B.tools b))
+                                            then tryConcurrentCandidate candJobs
+                                            else case tryConcurrentCandidate (pipelineColdTargets b candJobs) of
+                                              Just picked -> Just picked
+                                              Nothing -> tryConcurrentCandidate candJobs
                                         Nothing -> Nothing
                                       else Nothing
-                               in case pipelinedPick of
+                              case pipelinedPick of
+                                Just picked -> ioReturn picked
+                                Nothing ->
+                                  case tryConcurrentCandidate baseJobs of
                                     Just picked -> ioReturn picked
-                                    Nothing ->
-                                      case tryConcurrentCandidate baseJobs of
-                                        Just picked -> ioReturn picked
-                                        Nothing -> ioReturn (baseJobs, RouteExternal)
+                                    Nothing -> ioReturn (baseJobs, RouteExternal)
             O.require
               (transportByteLength manager directory limit timeout jobs <= 268435456)
               "build plan exceeds 256 MiB raw plan limit"

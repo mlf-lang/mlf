@@ -209,18 +209,60 @@ tamperBeforeFinish parent = do
   H.assert (S.not (J.getBool "complete" True rejected)) ("post-schedule tamper before finish marked complete: " ++ targetPath)
   P.expect c (arguments cache 1) True "") [mlfcoPath, mlfciPath]
 
+splitDeadline parent cache original = do
+ let directory = P.work parent
+ let wrapper = directory ++ "/slow-compiler"
+ let slow = P.Context directory (P.manager parent) wrapper (P.output parent) False
+ -- Stagger the two checks so the bare branch releases work with a later
+ -- deadline. Which successors start depends on the admitted slot count.
+ writeFile wrapper (S.concatStrings [
+  "#!/bin/sh\n",
+  "if [ \"$1\" = build ]; then\n",
+  "  if [ \"$3\" = checked ] && grep -Fq 'base/0.1.0/library0:4:true' \"$4\"; then\n",
+  "    sleep 1\n    exec \"$MLF_BOOTSTRAP_COMPILER\" \"$@\"\n  fi\n",
+  "  sleep 30 &\n  echo $! > \"$0.$$.pid\"\n  wait\n  exit 19\nfi\n",
+  "exec \"$MLF_BOOTSTRAP_COMPILER\" \"$@\"\n"])
+ O.run directory ["/bin/chmod", "755", wrapper]
+ P.expect slow ["--cache-dir", cache, "--jobs", "4", "--timeout", "5", "build", "--schedule", "split"] False ""
+ saved <- P.report slow
+ let outcome = S.head (rows "scheduler_results" saved)
+ let tasks = rows "tasks" outcome
+ let expired = findTask tasks "library-prelude-base"
+ let siblings = S.map (findTask tasks) (O.words "library-no-prelude-base-no library-no-prelude-left native-no-prelude-base")
+ let running = S.filter (\task -> integer "pid" task > 0) siblings
+ let status task state code = eqString (J.getText "state" "" task) state && integer "exit_code" task == code
+ let gone task = do
+      let pid = integer "pid" task
+      H.assert (pid > 0) ("missing command PID for " ++ identity task)
+      child <- readFile (wrapper ++ "." ++ showInt pid ++ ".pid")
+      O.run directory ["/bin/sh", "-c", "i=0; while kill -0 -\"$1\" 2>/dev/null || kill -0 \"$2\" 2>/dev/null; do i=$((i + 1)); [ \"$i\" -lt 100 ] || exit 1; sleep 0.05; done", "check-group", showInt pid, O.trim child]
+ H.assert (eqString (J.getText "execution" "" (S.head (rows "scheduler" saved))) "in-process-concurrent" && integer "exit_code" outcome == 124 && status expired "failed" 124 && status (findTask tasks "target-e-normal") "blocked" 125) "split timeout did not fail and block dependants"
+ gone expired
+ if integer "admitted_slots" outcome == 1
+  then H.assert (S.null running && S.all (\task -> status task "cancelled" 125) siblings) "single slot launched a sibling after timeout"
+  else do
+   H.assert (S.not (S.null running) && status (findTask tasks "target-e-bare") "blocked" 125) "missing in-flight sibling or blocked dependant"
+   S.mapM_ (\sibling -> do
+    H.assert (status sibling "cancelled" 125 && ltDouble (seconds "started_seconds" expired) (seconds "started_seconds" sibling) && ltDouble (seconds "started_seconds" sibling) (seconds "finished_seconds" expired)) ("late sibling was not cancelled in flight: " ++ identity sibling)
+    gone sibling) running
+ preserved <- digests parent
+ H.assert (S.not (J.getBool "complete" True saved) && J.equal (J.Object original) (J.Object preserved)) "split timeout published a binary"
+
 integration :: IO ()
 integration = H.withScratch (\directory -> do
  manager <- getEnv "MLF_PACKAGE_MANAGER"
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
  windows <- O.isWindows
  savedRunner <- O.envDefault "MLF_BUILD_RUNNER" ""
+ savedBudget <- O.envDefault "MLF_BUILD_MEMORY_MIB" ""
+ let restoreBudget = if eqString savedBudget "" then unsetEnv "MLF_BUILD_MEMORY_MIB" else setEnv "MLF_BUILD_MEMORY_MIB" savedBudget
  let serial = P.Context directory manager compiler (directory ++ "/serial") windows
  let runnerBin = if eqString savedRunner "" then P.exe serial (O.parent manager ++ "/mlf-build-runner") else savedRunner
  let cache = directory ++ "/shared cache"
  let restoreRunner = if eqString savedRunner "" then unsetEnv "MLF_BUILD_RUNNER" else setEnv "MLF_BUILD_RUNNER" savedRunner
  outcome <- O.catchAnyFatal (do
   unsetEnv "MLF_BUILD_RUNNER"
+  unsetEnv "MLF_BUILD_MEMORY_MIB"
   fixture directory
   P.expect serial (arguments cache 1) True ""
   initial <- P.report serial
@@ -243,6 +285,23 @@ integration = H.withScratch (\directory -> do
   checkGraph False 2 fbTimeoutRep
   fbTimeoutHashes <- digests fbTimeout
   H.assert (J.equal (keys initial) (keys fbTimeoutRep) && J.equal (J.Object original) (J.Object fbTimeoutHashes)) "forced --timeout fallback changed artifact keys or binary bytes"
+  let limited = context serial "limited-split"
+  setEnv "MLF_BUILD_MEMORY_MIB" "2816"
+  P.expect limited ["--cache-dir", cache, "--jobs", "8", "--timeout", "120", "build", "--schedule", "split"] True ""
+  limitedRep <- P.report limited
+  checkGraph True 8 limitedRep
+  let limits = S.head (rows "scheduler_results" limitedRep)
+  H.assert (integer "admitted_slots" limits == 1 && integer "maximum_parallel_jobs" limits == 1 && J.equal (keys initial) (keys limitedRep)) "split scheduler exceeded its memory budget or changed artifact keys"
+  setEnv "MLF_BUILD_MEMORY_MIB" "2147483647"
+  P.expect limited (arguments cache 8) True ""
+  upper <- P.report limited
+  checkGraph True 8 upper
+  S.mapM_ (\value -> do
+   setEnv "MLF_BUILD_MEMORY_MIB" value
+   P.expect limited (arguments cache 8) False "MLF_BUILD_MEMORY_MIB")
+   ["2815", "2147483648", "02816", "2816x", "-2816", S.concatStrings (S.replicate 256 "1234567890123456")]
+  unsetEnv "MLF_BUILD_MEMORY_MIB"
+  if windows then return () else splitDeadline serial cache original
   let fbRunner = context serial "fallback-runner"
   setEnv "MLF_BUILD_RUNNER" runnerBin
   P.expect fbRunner (arguments cache 2) True ""
@@ -300,6 +359,7 @@ integration = H.withScratch (\directory -> do
   edgeCases serial
   tamperBeforeFinish serial)
  restoreRunner
+ restoreBudget
  case outcome of
   Right () -> putStrLn "Build scheduler integration tests passed"
   Left (O.FatalError msg) -> O.fatal msg

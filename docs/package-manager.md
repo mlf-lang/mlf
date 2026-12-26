@@ -199,11 +199,32 @@ The serial manager starts separate compiler processes. A fused session requires
 a compatible compiler whose executable matches the selected image. Otherwise
 the manager uses separate commands. The session has a whole-graph limit of
 `1800 * actions + 60` seconds, capped at 2147483647. Ordinary multi-crate
-parallel builds (`--jobs N` with `N >= 2`, without `--timeout`, explicit
-`MLF_BUILD_RUNNER`, `--runtime-libs` probes, or checked release imports) run
+parallel builds (`--jobs N` with `N >= 2`, without explicit
+`MLF_BUILD_RUNNER`, active `--runtime-libs` probes, or checked release imports) run
 through the manager's in-process concurrent scheduler over `MLF-PROCESS-1`,
 sharing the invocation's verification cache while preserving v1 plan/context,
 per-job `result.json` + `build-report.json`, and `runner-result.json` evidence.
+With `--timeout N`, only explicit `--schedule split` can take this route.
+The manager gives each admitted action a single N-second deadline shared
+across lock waits and commands. It checks deadlines between synchronous
+steps and before releasing dependants. Blocking synchronous I/O can delay
+cancellation. A timeout cancels active process groups
+and blocks downstream publication. Use an explicit runner for independent
+supervision of the entire worker, including synchronous manager I/O.
+Omitted and fused schedules with an explicit parallel timeout keep that
+external supervision, as do parallel builds with `--crate-layout single`.
+
+The concurrent manager reserves 1024 MiB plus 1792 MiB per active job,
+including the guardian process. `MLF_BUILD_MEMORY_MIB` sets its budget
+(default 15360, decimal integers from 2816 to 2147483647 without leading
+zeros). On Linux the manager also checks `MemAvailable` in `/proc/meminfo`
+and the fixed cgroup v2 path `/sys/fs/cgroup/memory.max`. It does not search
+nested cgroups. Either reading can lower the budget. Even below 2816 MiB
+the manager admits one slot, and it never exceeds the requested job count.
+This is an admission estimate. It
+does not enforce an OS memory limit on individual commands. The scheduler
+result records `memory_budget_mib` and `admitted_slots` alongside `jobs`.
+
 When a concurrent build targets native library linking, the scheduler pipelines
 each reachable source library into a checked `library-*` job (`--emit checked`)
 and a separate `native-*` job (`native crate library`) so downstream crate
@@ -211,8 +232,17 @@ checking overlaps with upstream native code generation while preserving exact
 dependency order and byte-identical cache artifacts. Serial `--jobs 1` builds,
 whole-program PGO-only builds, `--link-mode ir` builds, and `external-runner`
 fallbacks keep the unsplit job graph (including retained library emission).
-Single-crate builds, `--jobs >= 2` with explicit `--timeout`, and explicit
-`MLF_BUILD_RUNNER` invocations continue to execute through `mlf-build-runner`.
+For a multi-module executable using the direct native backend and split
+scheduling, a fresh query cache also permits an early `target-check` job.
+It checks the root against checked libraries while their native code builds.
+The target waits for the check and its native providers, then emits from the
+verified interface using the ordinary retained object key. The report keeps
+the extra proof in `target_checks` and counts the root once in `crates`.
+For that root, `queries` and `query_report` describe the check, while
+`outer_cached` and `validation` describe the retained object. Either artifact
+can be reused independently.
+An existing query cache skips this extra job so a warm serial build can be
+reused without another compiler process.
 
 The scheduler verifies each pipelined library against the package's module
 sources, the requested Prelude variant and the ordered checked artifacts of

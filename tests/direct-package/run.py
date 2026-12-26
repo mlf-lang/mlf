@@ -488,6 +488,124 @@ def exercise(tools, work):
     repaired = chain(True)
     require(not repaired[leaf]["cached"] and table.read_bytes() == original, "corrupt unfolding table reused")
 
+    # Split a multi-module executable on a fresh cache. Its late object must
+    # retain the serial key, and neither direction may recompile on a warm hit.
+    multi = work / "multi"
+    multi_manifest = manifest(multi, "multi", dependencies={"helper": {"path": "../lib"}},
+                              executables={"demo": {"main": "Main.emlf", "modules": {"Extra": "Extra.emlf"}}})
+    (multi / "Extra.emlf").write_text("module Extra (value) where\nimport qualified Helper\nvalue = Helper.count 2\n")
+    (multi / "Main.emlf").write_text("module Main where\nimport Extra (value)\nmain = printInt value\n")
+    fresh = work / "multi-cache"
+    products = work / "multi-build"
+    local = dict(env)
+    local.pop("MLF_BUILD_RUNNER", None)
+    # Implicit discovery uses the running executable's directory. A symlink
+    # to the manager can resolve back to its original installation.
+    split_manager = manager
+    helper_name = f"mlf-build-runner{exe_ext}"
+    if not same_path(manager.with_name(helper_name), runner):
+        pair = work / "split-tools"
+        pair.mkdir()
+        split_manager = pair / f"mlfpkg{exe_ext}"
+        shutil.copy2(manager, split_manager)
+        shutil.copy2(runner, pair / helper_name)
+
+    def split(jobs, *backend_options, project=multi_manifest):
+        run(split_manager, "--manifest", project, "--compiler", emlf, "--runtime", env["MLF_RUNTIME"],
+            "--clang", clang, "--backend=mlf-ncg", *backend_options, "--build-dir", products, "--cache-dir", fresh,
+            "--jobs", str(jobs), "--timeout", "120", "build", "--schedule", "split", "--link-mode", "native",
+            env_override=local)
+        return json.loads((products / "build-report.json").read_text())
+
+    def outputs():
+        program = products / f"bin/demo{exe_ext}"
+        require(run(program) == b"42\n", "wrong split root output")
+        return sha(program), {p.relative_to(fresh): sha(p) for p in fresh.rglob("*.o")}
+
+    first = split(8)
+    require(first["scheduler"][0]["helper"]["sha256"] == sha(runner),
+            "split scheduler helper does not match --runner")
+    dag = {job["id"]: job["dependencies"] for job in first["scheduler"][0]["jobs"]}
+    require(dag["check-target-e-demo"] == ["library-prelude-helper"]
+            and dag["target-e-demo"] == ["check-target-e-demo", "library-prelude-helper", "native-prelude-helper"],
+            "target check must consume only checked providers and join before emission")
+    require(len(first["crates"]) == 2 and len(first["target_checks"]) == 1, "duplicate root query accounting")
+    require(any(c["job_id"] == "target-e-demo" and "--interface" in c["argv"]
+                and "--native-request" in c["argv"] for c in first["commands"]), "missing late native emission")
+    def check_accounting(report, check_hit, object_hit):
+        check, = report["target_checks"]
+        root, = [r for r in report["crates"] if r["job_id"] == "target-e-demo"]
+        jobs = Path(report["scheduler"][0]["plan"]).parent / "jobs"
+        for row, hit in ((check, check_hit), (root, object_hit)):
+            job = jobs / row["job_id"]
+            receipt = json.loads((job / "result.json").read_text())
+            raw = json.loads((job / "build-report.json").read_text())
+            require(receipt["report"] == raw and receipt["result"]["cached"] is hit
+                    and row["outer_cached"] is hit and row["validation"]["outer_cached"] is hit,
+                    ("lost action cache provenance", row))
+            action, = raw["crates"]
+            require(action["queries"]["outer_cached"] is hit, "worker query provenance changed")
+            if row is root:
+                require(action["queries"]["inferred_groups"] == 0, "interface emission reported inference")
+        q = root["queries"]
+        require(q == check["queries"] and root["query_report"] == check["query_report"]
+                and q["outer_cached"] is check_hit and q["group_count"] > 0
+                and q["inferred_groups"] == (0 if check_hit else q["group_count"])
+                and q["reused_groups"] + q["inferred_groups"] == q["group_count"],
+                ("incorrect current root check accounting", check, root))
+
+    check_accounting(first, False, False)
+    original = outputs()
+    require(not split(1)["commands"], "serial could not reuse late object")
+    # Retain artifact entries but force a fresh query plan. Switching the
+    # provider backend changes the retained target key, not its checked key.
+    shutil.rmtree(fresh / ".queries")
+    switched = split(8, "--backend-crate", LIBRARY + "=llvm")
+    check_accounting(switched, True, False)
+    require(switched["target_checks"][0]["metadata"] == first["target_checks"][0]["metadata"],
+            "switching the provider replaced the checked root")
+    fresh.rename(work / "first-multi-cache")
+    split(1)
+    require(outputs() == original, "scheduler changed object keys, object bytes or binary bytes")
+    require(not split(8)["commands"], "parallel build recompiled a warm serial root")
+    # The serial producer populates the retained object but no check entry.
+    shutil.rmtree(fresh / ".queries")
+    checked = split(8)
+    check_accounting(checked, False, True)
+    require(outputs() == original, "checking a retained hit changed outputs")
+
+    # A type-only LLVM provider has no native exports. The direct root must
+    # still emit from the checked interface, with the serial artifact key.
+    fresh.rename(work / "serial-multi-cache")
+    marker = work / "marker"
+    manifest(marker, "marker", library={"modules": {"Marker": "Marker.emlf"}})
+    (marker / "Marker.emlf").write_text("module Marker (Box(..)) where\ndata Box = Box Int\n")
+    mixed = work / "mixed"
+    mixed_manifest = manifest(mixed, "mixed", dependencies={"marker": {"path": "../marker"}},
+                              executables={"demo": {"main": "Main.emlf", "modules": {"Extra": "Extra.emlf"}}})
+    (mixed / "Extra.emlf").write_text("module Extra (value) where\nimport Marker (Box(..))\n"
+                                      "unpack (Box x) = x\nvalue = unpack (Box 42)\n")
+    (mixed / "Main.emlf").write_text((multi / "Main.emlf").read_text())
+    override = ["--backend-crate", "marker/0.1.0/library=llvm"]
+    fallback = split(8, *override, project=mixed_manifest)
+    check_accounting(fallback, False, False)
+    jobs = Path(fallback["scheduler"][0]["plan"]).parent / "jobs"
+    provider = json.loads((jobs / "native-prelude-marker/result.json").read_text())["result"]
+    require(provider["status"] == "unsupported", "type-only provider unexpectedly emitted native code")
+    source, = [c["argv"] for c in fallback["commands"] if c["job_id"] == "check-target-e-demo"]
+    late, = [c["argv"] for c in fallback["commands"] if c["job_id"] == "target-e-demo"]
+    require(source[1:4] == ["build", "--emit", "checked"] and any(a.endswith("crate.spec") for a in source)
+            and all(flag in late for flag in ("--interface", "--cache", "--query-report"))
+            and "--native-request" not in late and not any(a.endswith("crate.spec") for a in late),
+            ("empty native selection recompiled the root", source, late))
+    mixed_outputs = outputs()
+    fresh.rename(work / "mixed-multi-cache")
+    serial = split(1, *override, project=mixed_manifest)
+    require(outputs() == mixed_outputs, "empty native selection changed object keys, objects or binary")
+    require(next(b["key"] for b in serial["builds"] if b["job_id"] == "target-e-demo") ==
+            next(b["key"] for b in fallback["builds"] if b["job_id"] == "target-e-demo"),
+            "empty native selection changed the retained target key")
+
     # Re-emission from a checked root must work without the source tree. A
     # warm object cache never grants admission to a corrupted checked input.
     helper.unlink()
