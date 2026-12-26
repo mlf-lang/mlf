@@ -134,6 +134,9 @@ static void constructor(unsigned arity, int partial) {
     mlf_fill(hole, entry);
     mlf_gc_collect();
     if (arity > 2) {
+        /* Major GC may short-circuit a settled Old-Gen INDIRECT (filled hole)
+         * in-place to its canonical target `entry`. */
+        if (mlf_field(entry, arity - 1) == entry) fields[arity - 1] = entry;
         general_fields(entry, fields, arity);
         if (prefix) general_fields(prefix, fields, 1);
     }

@@ -386,6 +386,7 @@ typedef struct OldGenStats {
     uint64_t large_freed;
     uint64_t large_pool_hits;
     uint64_t mark_overflows;
+    uint64_t indirect_shortcircuits;
     double total_mark_ms;
     double total_sweep_ms;
     double total_major_ms;
@@ -1883,12 +1884,16 @@ static MLF_NOINLINE void old_trace_other_item(uintptr_t item) {
             cells = (void **)(addr + sizeof(OldAuxPrefix));
             count = (size_t)pre->aux;
         }
+#ifdef MLF_OLDGEN_TRACE_PTR_ARRAY_FN
+        MLF_OLDGEN_TRACE_PTR_ARRAY_FN((void *)cells, count);
+#else
         for (size_t i = 0; i < count; ++i) {
             void *v = cells[i];
             if (v && (((uintptr_t)v & 7u) == 0u)) {
                 old_mark_obj_ptr((const void *)((uintptr_t)v & ~(uintptr_t)8u));
             }
         }
+#endif
         break;
     }
     case OLD_SPAN_COMPLETION: {
