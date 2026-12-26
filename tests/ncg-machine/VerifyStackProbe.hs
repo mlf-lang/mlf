@@ -1063,6 +1063,26 @@ probeOptimizeStack n =
                 k' = subInt k 1
              in seq nm (seq step (seq k' (mkDeepJoinRec k' step)))
       deepCaseMiss = mkDeepCase n (IR.CInt 1)
+      -- One child per level leaves no siblings until the very last pop.
+      -- Force the closed-field walk and also check a later open sibling.
+      nestUnary wrap k acc =
+        if ltInt k 1
+          then acc
+          else
+            let step = wrap acc
+                k' = subInt k 1
+             in seq step (seq k' (nestUnary wrap k' step))
+      box = IR.CApp (IR.CCon "Box")
+      boxes = nestUnary box n (IR.CInt 0)
+      arities = M.singleton "Box" (Just 1)
+      closedBoxes =
+        if Optimize.closedNestedFields arities [boxes]
+          && L.not (Optimize.closedNestedFields arities [boxes, IR.CVar xN])
+          then case Optimize.fieldsToLift True arities (box boxes) of
+            Nothing -> True
+            Just _ -> False
+          else False
+      deepJump = nestUnary (\arg -> IR.CJump yN [arg]) n deepCaseMiss
       deepRecMiss = mkDeepRec n (IR.CInt 1)
       deepJoinRecMiss = mkDeepJoinRec n (IR.CInt 1)
       c9 =
@@ -1073,8 +1093,46 @@ probeOptimizeStack n =
           else panic "deep-miss-coreFreeIds: expected empty"
       s1 = addInt (addInt c1 c2) c3
       s2 = addInt (addInt c4 c5) c6
+      -- Force the sparse result itself. A preserved seed alone would
+      -- miss both zero-cost rewrites and rebuilding an unchanged tree.
+      unchanged pass term = case Optimize.sparseChanges pass term 800000 of
+        Optimize.NoChange -> True
+        Optimize.Changed _ _ -> False
+      projection = Optimize.Project (Optimize.ProjectionEnv IS.empty IM.empty)
+      mkJoins k acc =
+        if ltInt k 1
+          then acc
+          else
+            let step = IR.CJoin IR.JoinPure (XName (addInt 900000 k) "join") [] acc (IR.CInt k)
+                k' = subInt k 1
+             in seq step (seq k' (mkJoins k' step))
+      wideRows = L.range 1 n
+      wideLet = IR.CLetRec (L.map (\i -> (XName i "r", IR.RepPtr, IR.CInt i)) wideRows) (IR.CInt 0)
+      wideJoin = IR.CJoinRec IR.JoinPure (L.map (\i -> (XName i "j", [], IR.CInt i)) wideRows) (IR.CInt 0)
+      wideCase = IR.CCase (IR.CInt 0) Nothing IR.RepPtr (L.replicate n (IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt 1)))
+      countDeclarations = Optimize.scanDeclarations (\total _ -> addInt total 1) 0
+      sparse =
+        if eqInt (countDeclarations deepCaseMiss) n
+          && eqInt (countDeclarations deepJump) n
+          && closedBoxes
+          && eqInt (countDeclarations deepRecMiss) n
+          && eqInt (countDeclarations wideLet) 1
+          && eqInt (countDeclarations wideCase) 1
+          && unchanged projection wideApp
+          && unchanged projection (nestUnary (IR.CApp (IR.CInt 1)) n deepCaseMiss)
+          && unchanged (Optimize.LiftFields True M.empty) deepLet
+          && unchanged (Optimize.LiftFields True M.empty) (mkJoins n (IR.CInt 0))
+          && unchanged projection deepJoinRecMiss
+          && unchanged projection deepCaseMiss
+          && unchanged projection deepRecMiss
+          && unchanged projection wideLet
+          && unchanged projection wideJoin
+          && unchanged projection wideCase
+          && unchanged projection (IR.CJump yN (L.map IR.CInt wideRows))
+          then 1
+          else panic "sparse walk rebuilt an unchanged subtree"
       s3 = addInt (addInt c7 c8) c9
-   in expectEq "optimize-stack" (addInt (addInt s1 s2) s3) 9
+   in seq sparse (expectEq "optimize-stack" (addInt (addInt s1 s2) s3) 9)
 
 probeRuntimeIRFreeStack :: Int -> Int
 probeRuntimeIRFreeStack n =

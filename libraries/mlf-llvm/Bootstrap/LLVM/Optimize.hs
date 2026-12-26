@@ -1752,6 +1752,71 @@ alternativeArity known (CoreAlt pattern _) =
       M.insertWith compareString agreeArity c (Just (L.length names)) known
     _ -> known
 
+-- Spend the budget on non-tail descent only. Neither declaration chains
+-- nor sibling counts consume stack. At the boundary finish that subtree
+-- with the explicit cursor, then resume the caller's remaining siblings.
+walkBudget :: Int
+walkBudget = 128
+
+scanDeclarations :: forall a. (a -> CoreExpr -> a) -> a -> CoreExpr -> a
+scanDeclarations step = scanDirect walkBudget step
+
+scanDirect :: forall a. Int -> (a -> CoreExpr -> a) -> a -> CoreExpr -> a
+scanDirect fuel step = scanUnder fuel L.id step
+
+-- Pass the region separately so scanning a RHS needs no per-binder
+-- partial application. Inert leaves never ask for a projection key.
+scanUnder :: forall a k. Int -> (k -> a -> CoreExpr -> a) -> k -> a -> CoreExpr -> a
+scanUnder fuel step key acc term =
+  seq
+    acc
+    ( if fuel == 0
+        then scanPending (step key) acc term
+        else case term of
+          CLam _ _ body -> scanUnder fuel step key acc body
+          CApp fn arg ->
+            if atom fn
+              then scanUnder fuel step key acc arg
+              else scanUnder fuel step key (scanUnder (fuel - 1) step key acc fn) arg
+          CLet _ _ rhs body -> scanUnder fuel step key (scanUnder (fuel - 1) step key (step key acc term) rhs) body
+          CLetRec [] body -> scanUnder fuel step key acc body
+          CLetRec ds body ->
+            scanUnder fuel step key (L.foldlStrict (\a (_, _, rhs) -> scanUnder (fuel - 1) step key a rhs) (step key acc term) ds) body
+          CJoin _ _ _ rhs body -> scanUnder fuel step key (scanUnder (fuel - 1) step key acc rhs) body
+          CJoinRec _ ds body ->
+            scanUnder fuel step key (L.foldlStrict (\a (_, _, rhs) -> scanUnder (fuel - 1) step key a rhs) acc ds) body
+          CJump _ args -> L.foldlStrict (scanUnder (fuel - 1) step key) acc args
+          CCase subject _ _ alts ->
+            let base = scanUnder (fuel - 1) step key (step key acc term) subject
+             in seq base (L.foldlStrict (\a (CoreAlt _ rhs) -> scanUnder (fuel - 1) step key a rhs) base alts)
+          _ -> acc
+    )
+
+-- Keep sibling lists separate. In particular, consuming the last child
+-- must not leave a suspended append to force on the way back up.
+scanPending :: forall a. (a -> CoreExpr -> a) -> a -> CoreExpr -> a
+scanPending step initial expression =
+  let go acc segment rest =
+        seq
+          acc
+          ( case segment of
+              [] -> case rest of
+                [] -> acc
+                xs : stack -> go acc xs stack
+              term : more -> case term of
+                CLam _ _ body -> go acc (body : more) rest
+                CApp fn arg -> if atom fn then go acc (arg : more) rest else go acc (fn : arg : more) rest
+                CLet _ _ rhs body -> go (step acc term) (rhs : body : more) rest
+                CLetRec [] body -> go acc (body : more) rest
+                CLetRec ds body -> go (step acc term) (L.map (\(_, _, rhs) -> rhs) ds) ((body : more) : rest)
+                CJoin _ _ _ rhs body -> go acc (rhs : body : more) rest
+                CJoinRec _ ds body -> go acc (L.map (\(_, _, rhs) -> rhs) ds) ((body : more) : rest)
+                CJump _ args -> go acc args (more : rest)
+                CCase subject _ _ alts -> go (step acc term) (subject : L.map (\(CoreAlt _ rhs) -> rhs) alts) (more : rest)
+                _ -> go acc more rest
+          )
+   in go initial [expression] []
+
 collectArities :: Map String (Maybe Int) -> CoreExpr -> Map String (Maybe Int)
 collectArities known expression =
   let after =
@@ -1762,6 +1827,16 @@ collectArities known expression =
 
 constructorArities :: CoreExpr -> Map String (Maybe Int)
 constructorArities expression = collectArities M.empty expression
+
+-- Only owned input can force the accumulated arities before the subject.
+ownedConstructorArities :: CoreExpr -> Map String (Maybe Int)
+ownedConstructorArities =
+  scanDeclarations
+    ( \known term -> case term of
+        CCase _ _ _ alts -> L.foldlStrict alternativeArity known alts
+        _ -> known
+    )
+    M.empty
 
 constructorValue :: Map String (Maybe Int) -> CoreExpr -> Maybe (String, [CoreExpr])
 constructorValue arities expression =
@@ -1774,89 +1849,137 @@ constructorValue arities expression =
 
 -- Each non-atomic field gets one lazy binding before any projection is
 -- copied. Recursive fields remain in the original group to preserve knots.
+-- Retain the input on an all-atomic call. New bindings are accumulated
+-- in reverse order for both the non-recursive and recursive cases.
+liftFieldsAt :: Bool -> Map String (Maybe Int) -> CoreExpr -> Int -> Change ([(XName, RuntimeRep, CoreExpr)], CoreExpr)
+liftFieldsAt checked arities value seed = liftSelectedFields (fieldsToLift checked arities value) seed
+
+liftSelectedFields :: Maybe (String, [CoreExpr]) -> Int -> Change ([(XName, RuntimeRep, CoreExpr)], CoreExpr)
+liftSelectedFields selected seed =
+  let build headTerm acc s args =
+        seq
+          headTerm
+          ( seq
+              s
+              ( case args of
+                  [] -> Changed (acc, headTerm) s
+                  field : rest ->
+                    if atom field
+                      then build (CApp headTerm field) acc s rest
+                      else case runFresh freshName s of
+                        (n, next) -> build (CApp headTerm (CVar n)) ((n, RepPtr, field) : acc) next rest
+              )
+          )
+   in case selected of
+        Just (c, args) -> build (CCon c) [] seed args
+        Nothing -> NoChange
+
+fieldsToLift :: Bool -> Map String (Maybe Int) -> CoreExpr -> Maybe (String, [CoreExpr])
+fieldsToLift checked arities value = case value of
+  CCon _ -> inspectConstructor checked arities value
+  CApp _ _ -> inspectConstructor checked arities value
+  _ -> Nothing
+
+inspectConstructor :: Bool -> Map String (Maybe Int) -> CoreExpr -> Maybe (String, [CoreExpr])
+inspectConstructor checked arities value =
+  case constructorValue arities value of
+    hit@(Just (_, args)) -> if L.all atom args || (checked && closedNestedFields arities args) then Nothing else hit
+    Nothing -> Nothing
+
+liftConstructorFields :: Map String (Maybe Int) -> CoreExpr -> Fresh CoreExpr
+liftConstructorFields = liftConstructorFieldsFor False
+
+-- The public field helpers return bindings in source order. The sparse
+-- pass consumes the reversed triples directly, including in recursive groups.
 liftField :: CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
 liftField field =
   if atom field
     then freshPure ([], field)
     else do
-      name <- freshName
-      freshPure ([(name, field)], CVar name)
+      n <- freshName
+      freshPure ([(n, field)], CVar n)
 
-liftConstructorValue ::
-  Map String (Maybe Int) ->
-  CoreExpr ->
-  Fresh ([(XName, CoreExpr)], CoreExpr)
+liftConstructorValue :: Map String (Maybe Int) -> CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
 liftConstructorValue = liftConstructorValueFor False
 
-liftConstructorValueFor ::
-  Bool ->
-  Map String (Maybe Int) ->
-  CoreExpr ->
-  Fresh ([(XName, CoreExpr)], CoreExpr)
+liftConstructorValueFor :: Bool -> Map String (Maybe Int) -> CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
 liftConstructorValueFor checked arities value =
-  case constructorValue arities value of
-    Just (c, args) ->
-      if checked && closedNestedFields arities args
-        then freshPure ([], value)
-        else do
-          fields <- traverseFresh liftField args
-          freshPure
-            (L.concatMap L.fst fields, IR.mkApp (CCon c) (L.map L.snd fields))
-    Nothing -> freshPure ([], value)
+  -- Resolve the constructor before returning Fresh, but only inspect
+  -- individual fields here for the checked closed-tree exemption.
+  let selected = case constructorValue arities value of
+        hit@(Just (_, args)) -> if checked && closedNestedFields arities args then Nothing else hit
+        Nothing -> Nothing
+      liftAtSeed seed = case liftSelectedFields selected seed of
+        NoChange -> (([], value), seed)
+        Changed (rev, result) end ->
+          ((L.foldlStrict (\xs (n, _, field) -> (n, field) : xs) [] rev, result), end)
+   in seq selected (Fresh liftAtSeed)
 
 liftConstructorBindingFor ::
   Bool ->
   Map String (Maybe Int) ->
   (XName, RuntimeRep, CoreExpr) ->
   Fresh ((XName, RuntimeRep, CoreExpr), [(XName, RuntimeRep, CoreExpr)])
-liftConstructorBindingFor checked arities (name, rep, rhs) =
-  do
-    lifted <- liftConstructorValueFor checked arities rhs
-    case lifted of
-      (fields, value) ->
-        freshPure ((name, rep, value), L.map (\(n, f) -> (n, RepPtr, f)) fields)
-
-liftConstructorFields :: Map String (Maybe Int) -> CoreExpr -> Fresh CoreExpr
-liftConstructorFields = liftConstructorFieldsFor False
+liftConstructorBindingFor checked arities (name, rep, rhs) = do
+  (fields, value) <- liftConstructorValueFor checked arities rhs
+  freshPure ((name, rep, value), L.map (\(n, f) -> (n, RepPtr, f)) fields)
 
 -- A closed, nested constructor tree already has one lazy binding. Lifting
 -- its children makes the parent a constructor with atomic fields, which
 -- the ordinary inliner can then duplicate at each use.
 closedNestedFields :: Map String (Maybe Int) -> [CoreExpr] -> Bool
 closedNestedFields _ fields =
-  let closed term = case term of
-        CInt _ -> True
-        CDouble _ -> True
-        CBool _ -> True
-        CString _ -> True
-        CCon _ -> True
-        _ -> case applications term of
-          (CCon _, children) -> L.all closed children
+  let closed todo rest = case todo of
+        [] -> case rest of
+          [] -> True
+          xs : stack -> closed xs stack
+        term : more -> case term of
+          CApp _ _ -> case applications term of
+            (CCon _, children) -> closed children (more : rest)
+            _ -> False
+          CInt _ -> closed more rest
+          CDouble _ -> closed more rest
+          CBool _ -> closed more rest
+          CString _ -> closed more rest
+          CCon _ -> closed more rest
           _ -> False
       applied field = case field of CApp _ _ -> True; _ -> False
-   in L.any applied fields && L.all closed fields
+   in L.any applied fields && closed fields []
 
 liftConstructorFieldsFor :: Bool -> Map String (Maybe Int) -> CoreExpr -> Fresh CoreExpr
-liftConstructorFieldsFor checked arities expression =
-  do
-    normalized <- children (liftConstructorFieldsFor checked arities) expression
-    case normalized of
-      CLet name rep rhs body ->
-        do
-          lifted <- liftConstructorValueFor checked arities rhs
-          case lifted of
-            (fields, value) ->
-              freshPure
-                ( L.foldr
-                    (\(n, a) rest -> CLet n RepPtr a rest)
-                    (CLet name rep value body)
-                    fields
-                )
-      CLetRec ds body ->
-        do
-          lifted <- traverseFresh (liftConstructorBindingFor checked arities) ds
-          freshPure (CLetRec (L.append (L.map L.fst lifted) (L.concatMap L.snd lifted)) body)
-      _ -> freshPure normalized
+liftConstructorFieldsFor checked arities = sparseFresh (LiftFields checked arities)
+
+liftAt :: Bool -> Map String (Maybe Int) -> CoreExpr -> Change CoreExpr -> Int -> Change CoreExpr
+liftAt checked arities term prior seed =
+  case term of
+    CLet name rep rhs body -> case liftFieldsAt checked arities rhs seed of
+      NoChange -> prior
+      Changed (fields, value) end ->
+        Changed (L.foldlStrict (\b (n, r, a) -> CLet n r a b) (CLet name rep value body) fields) end
+    CLetRec defs body ->
+      let go n rev extra s xs =
+            seq
+              n
+              ( seq
+                  rev
+                  ( seq
+                      extra
+                      ( seq
+                          s
+                          ( case xs of
+                              [] -> case rev of
+                                [] -> prior
+                                _ -> Changed (CLetRec (L.foldlStrict (\tail row -> row : tail) (L.reverse extra) rev) body) s
+                              row@(name, rep, rhs) : rest -> case liftFieldsAt checked arities rhs s of
+                                NoChange -> go (n + 1) (keepRow row rev) extra s rest
+                                Changed (fields, value) end ->
+                                  go (n + 1) ((name, rep, value) : changedPrefix defs n rev) (L.append fields extra) end rest
+                          )
+                      )
+                  )
+              )
+       in go 0 [] [] seed defs
+    _ -> prior
 
 data ConstructorFact
   = SmallConstructor String [CoreExpr]
@@ -1930,41 +2053,68 @@ collectConstructorFactsForTail ::
   CoreExpr ->
   IntMap ConstructorFact
 collectConstructorFactsForTail protect allowCallableFields arities known expression =
-  let record current name rhs =
-        if protect && selectorFact rhs
-          then IM.insert (nameId name) FieldSelector current
-          else constructorFactInt allowCallableFields arities current (name, rhs)
-      go current term =
+  case projectionFacts False protect allowCallableFields arities known expression of
+    ProjectionFacts facts _ -> facts
+
+-- The first successful projection in a region must already be a non-seq
+-- case on a variable. On owned, unique Core its binding is an ancestor or
+-- a member of an already registered recursive group. Later cases need not
+-- have this shape, so a positive mark always means a full postorder walk.
+data ProjectionFacts = ProjectionFacts !(IntMap ConstructorFact) !IntSet
+
+projectionFacts :: Bool -> Bool -> Bool -> Map String (Maybe Int) -> IntMap ConstructorFact -> CoreExpr -> ProjectionFacts
+projectionFacts owned protect allowCallableFields arities known expression =
+  let record state@(ProjectionFacts facts marks) n rhs =
+        case rhs of
+          CLam _ _ _ ->
+            if protect && selectorFact rhs
+              then ProjectionFacts (IM.insert (nameId n) FieldSelector facts) marks
+              else state
+          CApp _ _ -> ProjectionFacts (constructorFactInt allowCallableFields arities facts (n, rhs)) marks
+          CCon _ -> ProjectionFacts (constructorFactInt allowCallableFields arities facts (n, rhs)) marks
+          _ -> state
+      step region state@(ProjectionFacts facts candidates) term =
+        case term of
+          CLet n _ rhs _ -> record state n rhs
+          CLetRec ds _ -> L.foldlStrict (\s (n, _, rhs) -> record s n rhs) state ds
+          CCase (CVar v) _ _ _ -> case region of
+            Nothing -> state
+            Just key ->
+              let hit = ProjectionFacts facts (IS.insert key candidates)
+               in case IR.isSeqCore term of
+                    Just _ -> state
+                    Nothing -> case IM.lookup (nameId v) facts of
+                      Just (SmallConstructor _ _) -> hit
+                      Just (CallableFields _ _) -> hit
+                      _ -> state
+          _ -> state
+      full = scanDeclarations (step Nothing)
+      inRegion n state term = step (Just (nameId n)) state term
+      -- Pass the same function through every iteration. Closing it over
+      -- the binder here would allocate even for a completely inert RHS.
+      spine visit state term =
         seq
-          current
+          state
           ( case term of
-              CLam _ _ body -> go current body
-              CApp fn arg ->
-                let afterFn = go current fn
-                 in seq afterFn (go afterFn arg)
-              CLet name _ rhs body ->
-                let after = record current name rhs
-                    afterRhs = seq after (go after rhs)
-                 in seq afterRhs (go afterRhs body)
+              CLet n _ rhs body ->
+                let after = record state n rhs
+                    next = scanUnder walkBudget visit n after rhs
+                 in seq after (seq next (spine visit next body))
               CLetRec ds body ->
-                let after = L.foldlStrict (\acc (name, _, rhs) -> record acc name rhs) current ds
-                    afterDefs = seq after (L.foldlStrict (\acc (_, _, rhs) -> go acc rhs) after ds)
-                 in seq afterDefs (go afterDefs body)
-              CJoin _ _ _ rhs body ->
-                let afterRhs = go current rhs
-                 in seq afterRhs (go afterRhs body)
-              CJoinRec _ ds body ->
-                let afterDefs = L.foldlStrict (\acc (_, _, rhs) -> go acc rhs) current ds
-                 in seq afterDefs (go afterDefs body)
-              CJump _ args -> L.foldlStrict go current args
-              CCase subject _ _ branches ->
-                let afterSubject = go current subject
-                 in seq
-                      afterSubject
-                      (L.foldlStrict (\acc (CoreAlt _ body) -> go acc body) afterSubject branches)
-              _ -> current
+                let allFacts = step Nothing state term
+                    next = L.foldlStrict (\s (n, _, rhs) -> scanUnder walkBudget visit n s rhs) allFacts ds
+                 in seq next (spine visit next body)
+              CLam _ _ _ -> if longDeclarationFunction term then spine visit state (dropArguments term) else full state term
+              CApp fn arg -> if longDeclarationFunction arg then spine visit (full state fn) (dropArguments arg) else full state term
+              _ -> full state term
           )
-   in go known expression
+      initial = ProjectionFacts known IS.empty
+   in if owned then spine inRegion initial expression else full initial expression
+
+dropArguments :: CoreExpr -> CoreExpr
+dropArguments term = case term of
+  CLam _ _ body -> dropArguments body
+  _ -> term
 
 constructorFact ::
   Bool ->
@@ -2002,9 +2152,452 @@ collectConstructorFacts allowCallableFields arities known expression =
 constructorFacts :: Map String (Maybe Int) -> CoreExpr -> Map XName ConstructorFact
 constructorFacts arities expression = collectConstructorFacts False arities M.empty expression
 
--- Unless a descendant was projected there is no new term or name supply
--- to return. Most subtrees do not contain any eligible case at all.
-data Projection a = NoProjection | Projected a Int
+-- An unchanged subtree returns neither a rebuilt term nor a fresh supply.
+data Change a = NoChange | Changed !a !Int
+
+changeSeed :: forall a. Int -> Change a -> Int
+changeSeed seed edit = case edit of
+  NoChange -> seed
+  Changed _ end -> end
+
+changeValue :: forall a. a -> Change a -> a
+changeValue before edit = case edit of
+  NoChange -> before
+  Changed value _ -> value
+
+mapChange :: forall a b. (a -> b) -> Change a -> Change b
+mapChange f edit = case edit of
+  NoChange -> NoChange
+  Changed x end -> Changed (f x) end
+
+combineChanges :: forall a b. (a -> b -> CoreExpr) -> a -> b -> Change a -> Change b -> Change CoreExpr
+combineChanges build left right a b = case b of
+  NoChange -> mapChange (\x -> build x right) a
+  Changed y end -> Changed (build (changeValue left a) y) end
+
+-- A nonempty reverse accumulator means a change has already occurred.
+-- Until then even a wide group needs only the original list and a cursor.
+keepRow :: forall a. a -> [a] -> [a]
+keepRow row rev = case rev of
+  [] -> []
+  _ -> row : rev
+
+changedPrefix :: forall a. [a] -> Int -> [a] -> [a]
+changedPrefix rows count rev =
+  let copy n xs acc =
+        if n == 0
+          then acc
+          else case xs of
+            [] -> acc
+            x : rest -> copy (n - 1) rest (x : acc)
+   in case rev of
+        [] -> copy count rows []
+        _ -> rev
+
+data SparsePass
+  = LiftFields Bool (Map String (Maybe Int))
+  | Project ProjectionEnv
+  | ProjectSpine ProjectionEnv IntSet
+  | SkipRegion
+
+-- Only the list and let cursors demand the incoming seed on a miss,
+-- as in the public projector. For applications and joins, pass the
+-- seed itself to the next sibling after a miss to avoid deferred lookups.
+data SparseWalk
+  = WalkDone
+  | Visit !SparsePass CoreExpr Int SparseWalk
+  | Return !(Change CoreExpr) SparseWalk
+  | -- Force the mode on descent, even if the function is a leaf. Otherwise
+    -- nested arguments can defer a chain of argumentPass calls until a case.
+    VisitArgument !SparsePass CoreExpr Int SparseWalk
+  | FinishApp CoreExpr CoreExpr !(Change CoreExpr) SparseWalk
+  | FinishLam XName RuntimeRep SparseWalk
+  | FinishLet XName RuntimeRep CoreExpr SparseWalk
+  | Resume (Change CoreExpr -> SparseWalk)
+
+runWalk :: SparseWalk -> Change CoreExpr
+runWalk initial =
+  let -- On descent pass/term/seed are live. On ascent step and edit suffice.
+      drive step pass term seed down edit =
+        seq
+          step
+          ( seq
+              edit
+              ( if down
+                  then case term of
+                    CApp f _ -> drive (VisitArgument pass term seed step) (fullPass pass) f seed True NoChange
+                    CLam n rep b -> case pass of
+                      ProjectSpine env _ ->
+                        if longDeclarationFunction term
+                          then case IR.lambdasWithRep term of
+                            (params, core) -> drive (Resume (\e -> Return (mapChange (rebuildLambdas params) e) step)) pass core seed True NoChange
+                          else drive (FinishLam n rep step) (Project env) b seed True NoChange
+                      _ -> drive (FinishLam n rep step) pass b seed True NoChange
+                    CLet _ _ _ _ -> drive (sparseChildren pass term seed step) pass term seed False NoChange
+                    CLetRec _ _ -> drive (sparseChildren pass term seed step) pass term seed False NoChange
+                    CJoin _ _ _ _ _ -> drive (sparseChildren pass term seed step) pass term seed False NoChange
+                    CJoinRec _ _ _ -> drive (sparseChildren pass term seed step) pass term seed False NoChange
+                    CJump _ _ -> drive (sparseChildren pass term seed step) pass term seed False NoChange
+                    CCase _ _ _ _ -> drive (sparseChildren pass term seed step) pass term seed False NoChange
+                    _ -> drive step pass term seed False NoChange
+                  else case step of
+                    WalkDone -> edit
+                    Visit mode node start k -> case mode of
+                      SkipRegion -> drive k pass term seed False NoChange
+                      _ -> drive k mode node start True NoChange
+                    VisitArgument mode original start k -> case original of
+                      CApp f arg ->
+                        let inner = argumentPass mode arg
+                            next = FinishApp f arg edit k
+                         in case edit of
+                              NoChange -> drive next inner arg start True NoChange
+                              Changed _ end -> drive next inner arg end True NoChange
+                      _ -> drive k pass term seed False edit
+                    FinishApp f arg fn k -> drive k pass term seed False (combineChanges CApp f arg fn edit)
+                    FinishLam n rep k -> drive k pass term seed False (mapChange (CLam n rep) edit)
+                    FinishLet n rep value k -> drive k pass term seed False (mapChange (CLet n rep value) edit)
+                    Resume continue -> drive (continue edit) pass term seed False NoChange
+                    Return change k -> drive k pass term seed False change
+              )
+          )
+   in drive initial SkipRegion (CInt 0) 0 False NoChange
+
+-- Crossing the depth limit hands exactly one subtree to the stack machine.
+sparseChanges :: SparsePass -> CoreExpr -> Int -> Change CoreExpr
+sparseChanges = directWalk walkBudget
+
+-- Use a single cursor for definitions, alternatives and arguments. The
+-- visitor is passed once for the list, never a continuation per element.
+directRows ::
+  forall a.
+  (Int -> SparsePass -> a -> Int -> Change a) ->
+  Int ->
+  SparsePass ->
+  [a] ->
+  Int ->
+  Change [a]
+directRows visit fuel pass rows seed =
+  let go n rev s rest =
+        seq
+          n
+          ( seq
+              rev
+              ( seq
+                  s
+                  ( case rest of
+                      [] -> case rev of
+                        [] -> NoChange
+                        _ -> Changed (L.reverse rev) s
+                      row : more -> case visit fuel pass row s of
+                        NoChange -> go (n + 1) (keepRow row rev) s more
+                        Changed value end ->
+                          let prefix = changedPrefix rows n rev
+                           in seq prefix (go (n + 1) (value : prefix) end more)
+                  )
+              )
+          )
+   in go 0 [] seed rows
+
+directBinding fuel pass row@(n, _, _) seed = directRow fuel (rhsPass pass n) row seed
+
+directRow fuel pass (n, info, rhs) seed =
+  case directWalk fuel pass rhs seed of
+    NoChange -> NoChange
+    Changed value end -> Changed (n, info, value) end
+
+directAlt fuel pass (CoreAlt pat rhs) seed =
+  case directWalk fuel pass rhs seed of
+    NoChange -> NoChange
+    Changed value end -> Changed (CoreAlt pat value) end
+
+directWalk :: Int -> SparsePass -> CoreExpr -> Int -> Change CoreExpr
+directWalk fuel pass term seed = case pass of
+  SkipRegion -> NoChange
+  _ ->
+    if fuel == 0
+      then runWalk (Visit pass term seed WalkDone)
+      else case term of
+        CApp fn arg -> directApp (fuel - 1) pass fn arg seed
+        CLam n rep body -> case pass of
+          ProjectSpine env _ ->
+            if longDeclarationFunction term
+              then case directWalk (fuel - 1) pass (dropArguments term) seed of
+                NoChange -> NoChange
+                Changed value end -> Changed (rebuildLambdas (L.fst (IR.lambdasWithRep term)) value) end
+              else directLam (fuel - 1) (Project env) n rep body seed
+          _ -> directLam (fuel - 1) pass n rep body seed
+        CLet _ _ _ _ -> directSpine (fuel - 1) pass term seed
+        CLetRec _ _ -> directSpine (fuel - 1) pass term seed
+        CCase subject mb rep alts ->
+          let full = fullPass pass
+              first = directWalk (fuel - 1) full subject seed
+              second = directRows directAlt (fuel - 1) full alts (changeSeed seed first)
+              edit = combineChanges (\x ys -> CCase x mb rep ys) subject alts first second
+           in case full of
+                Project _ -> afterChildren full term seed edit
+                _ -> edit
+        CJoin kind j ps rhs body ->
+          let full = fullPass pass
+              first = directWalk (fuel - 1) full rhs seed
+              second = directWalk (fuel - 1) full body (changeSeed seed first)
+           in seq first (combineChanges (CJoin kind j ps) rhs body first second)
+        CJoinRec kind ds body ->
+          let full = fullPass pass
+              first = directRows directRow (fuel - 1) full ds seed
+              second = directWalk (fuel - 1) full body (changeSeed seed first)
+           in seq first (combineChanges (CJoinRec kind) ds body first second)
+        CJump j args -> mapChange (CJump j) (directRows directWalk (fuel - 1) (fullPass pass) args seed)
+        _ -> NoChange
+
+directLam fuel pass n rep body seed =
+  case directWalk fuel pass body seed of
+    NoChange -> NoChange
+    Changed result end -> Changed (CLam n rep result) end
+
+directApp fuel pass fn arg seed =
+  case directWalk fuel (fullPass pass) fn seed of
+    NoChange -> case directWalk fuel (argumentPass pass arg) arg seed of
+      NoChange -> NoChange
+      Changed x end -> Changed (CApp fn x) end
+    Changed f end -> case directWalk fuel (argumentPass pass arg) arg end of
+      NoChange -> Changed (CApp f arg) end
+      Changed x next -> Changed (CApp f x) next
+
+-- Lifting inspects each binding after its body. Keep unchanged bindings
+-- in their original spine. A block records only its start, and an edited
+-- RHS splits a block at the changed binding.
+data PreviousBindings
+  = FirstBlock
+  | FullBlock CoreExpr PreviousBindings
+  | EditedBinding CoreExpr !Int BuiltTermFrame PreviousBindings
+
+-- Replay at most walkBudget bindings in reverse, without revisiting any
+-- RHS. Even a bare constructor has an observable arity lookup here.
+liftBlock :: Bool -> Map String (Maybe Int) -> CoreExpr -> Int -> Int -> Change CoreExpr -> Change CoreExpr
+liftBlock checked arities term count seed tailEdit =
+  if count == 0
+    then tailEdit
+    else case term of
+      CLet n rep rhs body -> case liftBlock checked arities body (count - 1) seed tailEdit of
+        NoChange -> liftAt checked arities term NoChange seed
+        Changed b end -> let node = CLet n rep rhs b in liftAt checked arities node (Changed node end) end
+      CLetRec ds body -> case liftBlock checked arities body (count - 1) seed tailEdit of
+        NoChange -> liftAt checked arities term NoChange seed
+        Changed b end -> let node = CLetRec ds b in liftAt checked arities node (Changed node end) end
+      _ -> tailEdit
+
+-- Before the first edit the spine is represented solely by its root and
+-- length. Materialize the prefix exactly once, including for a tail edit.
+spinePrefix :: CoreExpr -> Int -> [BuiltTermFrame]
+spinePrefix start count =
+  let copy term n rev =
+        seq
+          rev
+          ( if n == 0
+              then rev
+              else case term of
+                CLet x rep rhs body -> copy body (n - 1) (BuiltTermLet x rep rhs : rev)
+                CLetRec ds body -> copy body (n - 1) (BuiltTermRec ds : rev)
+                _ -> rev
+          )
+   in copy start count []
+
+directSpine :: Int -> SparsePass -> CoreExpr -> Int -> Change CoreExpr
+directSpine fuel pass start seed =
+  let finish first count s edit prev =
+        let result =
+              case pass of
+                LiftFields checked arities -> liftBlock checked arities first count s edit
+                _ -> case edit of
+                  NoChange -> NoChange
+                  Changed value end -> Changed (rebuildTermFrames value (spinePrefix first count)) end
+         in seq
+              s
+              ( seq
+                  result
+                  ( case prev of
+                      FirstBlock -> result
+                      FullBlock root more -> finish root walkBudget (changeSeed s result) result more
+                      EditedBinding root size frame more ->
+                        let term = rebuildTermFrame (changeValue first result) frame
+                            end = changeSeed s result
+                            changed = Changed term end
+                            next = case pass of
+                              LiftFields checked arities -> liftAt checked arities term changed end
+                              _ -> changed
+                         in seq next (finish root size end next more)
+                  )
+              )
+      go first count term s prev =
+        seq
+          prev
+          ( seq
+              count
+              ( case term of
+                  CLet n rep rhs body -> case rhsPass pass n of
+                    SkipRegion -> go first (count + 1) body s prev
+                    mode -> case directWalk fuel mode rhs s of
+                      NoChange -> advance first count body s prev
+                      Changed value end -> go body 0 body end (EditedBinding first count (BuiltTermLet n rep value) prev)
+                  CLetRec ds body -> case directRows directBinding fuel pass ds s of
+                    NoChange -> advance first count body s prev
+                    Changed defs end -> go body 0 body end (EditedBinding first count (BuiltTermRec defs) prev)
+                  _ -> case directWalk fuel pass term s of
+                    NoChange -> finish first count s NoChange prev
+                    hit -> finish first count s hit prev
+              )
+          )
+      isBinding t = case t of
+        CLet _ _ _ _ -> True
+        CLetRec _ _ -> True
+        _ -> False
+      advance first count body s prev =
+        if count == walkBudget - 1 && (case pass of LiftFields _ _ -> True; _ -> False) && isBinding body
+          then go body 0 body s (FullBlock first prev)
+          else go first (count + 1) body s prev
+   in seq seed (go start 0 start seed FirstBlock)
+
+fullPass :: SparsePass -> SparsePass
+fullPass pass = case pass of ProjectSpine env _ -> Project env; _ -> pass
+
+argumentPass :: SparsePass -> CoreExpr -> SparsePass
+argumentPass pass arg = case pass of
+  ProjectSpine env _ -> if longDeclarationFunction arg then pass else Project env
+  _ -> pass
+
+sparseFresh :: SparsePass -> CoreExpr -> Fresh CoreExpr
+sparseFresh pass term =
+  Fresh
+    ( \seed -> case sparseChanges pass term seed of
+        NoChange -> (term, seed)
+        Changed value end -> (value, end)
+    )
+
+sparseRows ::
+  forall a.
+  (a -> Int -> (Change a -> SparseWalk) -> SparseWalk) ->
+  [a] ->
+  Int ->
+  (Change [a] -> SparseWalk) ->
+  SparseWalk
+sparseRows visit rows seed k =
+  let go n rev s rest =
+        seq
+          n
+          ( seq
+              rev
+              ( seq
+                  s
+                  ( case rest of
+                      [] -> case rev of
+                        [] -> k NoChange
+                        _ -> k (Changed (L.reverse rev) s)
+                      row : more ->
+                        visit
+                          row
+                          s
+                          ( \edit -> case edit of
+                              NoChange -> go (n + 1) (keepRow row rev) s more
+                              Changed value end ->
+                                let prefix = changedPrefix rows n rev
+                                 in seq prefix (go (n + 1) (value : prefix) end more)
+                          )
+                  )
+              )
+          )
+   in go 0 [] seed rows
+
+sparseBinding ::
+  forall a.
+  SparsePass ->
+  (XName, a, CoreExpr) ->
+  Int ->
+  (Change (XName, a, CoreExpr) -> SparseWalk) ->
+  SparseWalk
+sparseBinding pass (n, info, rhs) seed k =
+  Visit pass rhs seed (Resume (\edit -> k (mapChange (\r -> (n, info, r)) edit)))
+
+-- The postorder rules run even if every child was unchanged.
+afterChildren :: SparsePass -> CoreExpr -> Int -> Change CoreExpr -> Change CoreExpr
+afterChildren pass original seed edit =
+  let term = changeValue original edit
+      end = changeSeed seed edit
+   in case pass of
+        Project env -> sparseProjectCase env term edit end
+        ProjectSpine env _ -> sparseProjectCase env term edit end
+        LiftFields checked arities -> liftAt checked arities term edit end
+        _ -> edit
+
+rhsPass :: SparsePass -> XName -> SparsePass
+rhsPass pass name = case pass of
+  ProjectSpine env candidates -> if IS.member (nameId name) candidates then Project env else SkipRegion
+  _ -> pass
+
+visitArgument :: SparsePass -> CoreExpr -> Int -> (Change CoreExpr -> SparseWalk) -> SparseWalk
+visitArgument pass term seed k = Visit pass term seed (Resume k)
+
+-- Only direct declaration RHSs may use the certificate. Drop the
+-- partition on entry to any other child, including the unpartitioned tail.
+sparseChildren :: SparsePass -> CoreExpr -> Int -> SparseWalk -> SparseWalk
+sparseChildren pass term seed k =
+  let full = fullPass pass
+      finish edit = Return (afterChildren pass term seed edit) k
+      restOfSpine body next build =
+        Visit pass body next (Resume (\edit -> finish (build edit)))
+   in case term of
+        CLet n rep value body ->
+          let rest first = restOfSpine body (changeSeed seed first) (combineChanges (CLet n rep) value body first)
+           in seq
+                seed
+                ( case rhsPass pass n of
+                    SkipRegion -> Visit pass body seed (FinishLet n rep value k)
+                    rhs -> visitArgument rhs value seed rest
+                )
+        CLetRec ds body ->
+          let visit row@(n, _, _) = sparseBinding (rhsPass pass n) row
+           in sparseRows visit ds seed (\defs -> restOfSpine body (changeSeed seed defs) (combineChanges CLetRec ds body defs))
+        CCase subject mb rep alts ->
+          let visit (CoreAlt pat rhs) s next =
+                visitArgument full rhs s (\edit -> next (mapChange (CoreAlt pat) edit))
+              build a bs = CCase a mb rep bs
+           in visitArgument
+                full
+                subject
+                seed
+                ( \sub ->
+                    sparseRows
+                      visit
+                      alts
+                      (changeSeed seed sub)
+                      (\bs -> finish (combineChanges build subject alts sub bs))
+                )
+        CJoin kind j ps rhs body ->
+          let rest r = Resume (\b -> Return (combineChanges (CJoin kind j ps) rhs body r b) k)
+           in visitArgument
+                full
+                rhs
+                seed
+                ( \r -> case r of
+                    NoChange -> Visit full body seed (rest r)
+                    Changed _ end -> Visit full body end (rest r)
+                )
+        CJoinRec kind ds body ->
+          sparseRows
+            (sparseBinding full)
+            ds
+            seed
+            ( \defs ->
+                visitArgument
+                  full
+                  body
+                  (changeSeed seed defs)
+                  (\rest -> Return (combineChanges (CJoinRec kind) ds body defs rest) k)
+            )
+        CJump j args -> sparseRows (visitArgument full) args seed (\edit -> Return (mapChange (CJump j) edit) k)
+        _ -> Return NoChange k
+
+rebuildLambdas :: [(XName, RuntimeRep)] -> CoreExpr -> CoreExpr
+rebuildLambdas params body = L.foldlStrict (\inner (n, rep) -> CLam n rep inner) body (L.reverse params)
 
 -- Blocked identities are read-only during projection. A selection is
 -- rejected if any of its free or bound names is blocked. An accepted copy
@@ -2014,13 +2607,20 @@ data ProjectionEnv = ProjectionEnv IntSet (IntMap ConstructorFact)
 
 -- Project after visiting the whole case. Rewriting the subject can expose
 -- a constructor variable, and even discarded arms can consume fresh names.
-projectCase :: ProjectionEnv -> CoreExpr -> Projection CoreExpr -> Int -> Projection CoreExpr
-projectCase (ProjectionEnv blocked facts) term changed seed =
+sparseProjectCase :: ProjectionEnv -> CoreExpr -> Change CoreExpr -> Int -> Change CoreExpr
+sparseProjectCase env term changed seed = case term of
+  CCase _ _ _ _ -> projectCaseWith Changed env term changed seed
+  _ -> changed
+
+-- Choose the success constructor before copying. The public Projected
+-- constructor permits a zero-name copy without inspecting the supply.
+projectCaseWith :: forall a. (CoreExpr -> Int -> a) -> ProjectionEnv -> CoreExpr -> a -> Int -> a
+projectCaseWith hit (ProjectionEnv blocked facts) term changed seed =
   let copied name value =
         if IS.member (nameId name) blocked || mentionsBlockedCore blocked value
           then changed
           else case copyIntAt IM.empty value seed of
-            (result, end) -> Projected result end
+            (result, end) -> hit result end
    in case term of
         CCase (CVar name) mb _ branches -> case IR.isSeqCore term of
           Just _ -> changed
@@ -2037,139 +2637,42 @@ projectCase (ProjectionEnv blocked facts) term changed seed =
             Nothing -> changed
         _ -> changed
 
-projectBindingsDirect ::
-  forall a b.
-  ProjectionEnv ->
-  [(a, b, CoreExpr)] ->
-  Int ->
-  Projection [(a, b, CoreExpr)]
-projectBindingsDirect facts defs seed0 =
-  let go dirty rev s xs =
-        seq
-          dirty
-          ( seq
-              s
-              ( case xs of
-                  [] -> if dirty then Projected (L.reverse rev) s else NoProjection
-                  entry@(name, info, value) : rest -> case projectChanges facts value s of
-                    NoProjection -> go dirty (entry : rev) s rest
-                    Projected value' s1 -> go True ((name, info, value') : rev) s1 rest
-              )
-          )
-   in go False [] seed0 defs
+-- Keep the public result lazy. In particular, a successful selection
+-- discards the caller's previous result without inspecting its payload.
+data Projection a = NoProjection | Projected a Int
 
-projectArgsDirect :: ProjectionEnv -> [CoreExpr] -> Int -> Projection [CoreExpr]
-projectArgsDirect facts args seed0 =
-  let go dirty rev s xs =
-        seq
-          dirty
-          ( seq
-              s
-              ( case xs of
-                  [] -> if dirty then Projected (L.reverse rev) s else NoProjection
-                  a : rest -> case projectChanges facts a s of
-                    NoProjection -> go dirty (a : rev) s rest
-                    Projected a' s1 -> go True (a' : rev) s1 rest
-              )
-          )
-   in go False [] seed0 args
+asProjection :: forall a. Projection a -> Change a -> Projection a
+asProjection prior edit = case edit of
+  NoChange -> prior
+  Changed x end -> Projected x end
 
-projectAltsDirect :: ProjectionEnv -> [CoreAlt] -> Int -> Projection [CoreAlt]
-projectAltsDirect facts alts seed0 =
-  let go dirty rev s xs =
-        seq
-          dirty
-          ( seq
-              s
-              ( case xs of
-                  [] -> if dirty then Projected (L.reverse rev) s else NoProjection
-                  entry@(CoreAlt pat body) : rest -> case projectChanges facts body s of
-                    NoProjection -> go dirty (entry : rev) s rest
-                    Projected body' s1 -> go True (CoreAlt pat body' : rev) s1 rest
-              )
-          )
-   in go False [] seed0 alts
+projectCase :: ProjectionEnv -> CoreExpr -> Projection CoreExpr -> Int -> Projection CoreExpr
+projectCase = projectCaseWith Projected
 
 projectChanges :: ProjectionEnv -> CoreExpr -> Int -> Projection CoreExpr
-projectChanges facts term seed =
-  let walkSpine dirty revFrames s cur =
-        seq
-          dirty
-          ( seq
-              s
-              ( case cur of
-                  CLet n rep a b -> case projectChanges facts a s of
-                    NoProjection -> walkSpine dirty (BuiltTermLet n rep a : revFrames) s b
-                    Projected a' s1 -> walkSpine True (BuiltTermLet n rep a' : revFrames) s1 b
-                  CLetRec ds b -> case projectBindingsDirect facts ds s of
-                    NoProjection -> walkSpine dirty (BuiltTermRec ds : revFrames) s b
-                    Projected ds' s1 -> walkSpine True (BuiltTermRec ds' : revFrames) s1 b
-                  _ -> case projectChanges facts cur s of
-                    NoProjection -> if dirty then Projected (rebuildTermFrames cur revFrames) s else NoProjection
-                    Projected cur' s1 -> Projected (rebuildTermFrames cur' revFrames) s1
-              )
-          )
-      peelLams revP cur =
-        seq
-          revP
-          ( case cur of
-              CLam n rep b -> peelLams ((n, rep) : revP) b
-              _ -> (revP, cur)
-          )
-   in case term of
-        CLam n rep b -> case peelLams [(n, rep)] b of
-          (revP, inner) -> case projectChanges facts inner seed of
-            NoProjection -> NoProjection
-            Projected value end -> Projected (L.foldlStrict (\acc (p, r) -> CLam p r acc) value revP) end
-        CApp f a -> case projectChanges facts f seed of
-          NoProjection -> case projectChanges facts a seed of
-            NoProjection -> NoProjection
-            Projected a' end -> Projected (CApp f a') end
-          Projected f' s1 -> case projectChanges facts a s1 of
-            NoProjection -> Projected (CApp f' a) s1
-            Projected a' end -> Projected (CApp f' a') end
-        CLet _ _ _ _ -> walkSpine False [] seed term
-        CLetRec _ _ -> walkSpine False [] seed term
-        CJoin kind j ps rhs b -> case projectChanges facts rhs seed of
-          NoProjection -> case projectChanges facts b seed of
-            NoProjection -> NoProjection
-            Projected b' end -> Projected (CJoin kind j ps rhs b') end
-          Projected rhs' s1 -> case projectChanges facts b s1 of
-            NoProjection -> Projected (CJoin kind j ps rhs' b) s1
-            Projected b' end -> Projected (CJoin kind j ps rhs' b') end
-        CJoinRec kind ds b -> case projectBindingsDirect facts ds seed of
-          NoProjection -> case projectChanges facts b seed of
-            NoProjection -> NoProjection
-            Projected b' end -> Projected (CJoinRec kind ds b') end
-          Projected ds' s1 -> case projectChanges facts b s1 of
-            NoProjection -> Projected (CJoinRec kind ds' b) s1
-            Projected b' end -> Projected (CJoinRec kind ds' b') end
-        CJump j args -> case projectArgsDirect facts args seed of
-          NoProjection -> NoProjection
-          Projected values end -> Projected (CJump j values) end
-        CCase a mb rep branches ->
-          case projectChanges facts a seed of
-            NoProjection -> case projectAltsDirect facts branches seed of
-              NoProjection -> projectCase facts term NoProjection seed
-              Projected alts' end ->
-                let result = CCase a mb rep alts'
-                 in projectCase facts result (Projected result end) end
-            Projected a' s1 -> case projectAltsDirect facts branches s1 of
-              NoProjection ->
-                let result = CCase a' mb rep branches
-                 in projectCase facts result (Projected result s1) s1
-              Projected alts' end ->
-                let result = CCase a' mb rep alts'
-                 in projectCase facts result (Projected result end) end
-        _ -> NoProjection
+projectChanges env term seed = asProjection NoProjection (sparseChanges (Project env) term seed)
+
+projectRows ::
+  forall a.
+  (Int -> SparsePass -> a -> Int -> Change a) ->
+  ProjectionEnv ->
+  [a] ->
+  Int ->
+  Projection [a]
+projectRows visit env rows seed =
+  asProjection NoProjection (directRows visit walkBudget (Project env) rows seed)
+
+projectBindingsDirect :: forall a b. ProjectionEnv -> [(a, b, CoreExpr)] -> Int -> Projection [(a, b, CoreExpr)]
+projectBindingsDirect = projectRows directRow
+
+projectArgsDirect :: ProjectionEnv -> [CoreExpr] -> Int -> Projection [CoreExpr]
+projectArgsDirect = projectRows directWalk
+
+projectAltsDirect :: ProjectionEnv -> [CoreAlt] -> Int -> Projection [CoreAlt]
+projectAltsDirect = projectRows directAlt
 
 projectWithEnv :: ProjectionEnv -> CoreExpr -> Fresh CoreExpr
-projectWithEnv env expression =
-  Fresh
-    ( \seed -> case projectChanges env expression seed of
-        NoProjection -> (expression, seed)
-        Projected result end -> (result, end)
-    )
+projectWithEnv env = sparseFresh (Project env)
 
 projectConstructorsInt :: IntMap ConstructorFact -> CoreExpr -> Fresh CoreExpr
 projectConstructorsInt facts = projectWithEnv (ProjectionEnv IS.empty facts)
@@ -6629,16 +7132,13 @@ materializeSpineWithStateIn packed (CheckedSpine base frames replacements _ _ ta
 materializeSpine :: CheckedSpine -> UseTree
 materializeSpine spine = L.fst (materializeSpineWithState spine)
 
+rebuildTermFrame :: CoreExpr -> BuiltTermFrame -> CoreExpr
+rebuildTermFrame body frame = case frame of
+  BuiltTermLet name rep value -> CLet name rep value body
+  BuiltTermRec bindings -> CLetRec bindings body
+
 rebuildTermFrames :: CoreExpr -> [BuiltTermFrame] -> CoreExpr
-rebuildTermFrames body revFrames =
-  L.foldlStrict
-    ( \acc frame ->
-        case frame of
-          BuiltTermLet name rep value -> CLet name rep value acc
-          BuiltTermRec bindings -> CLetRec bindings acc
-    )
-    body
-    revFrames
+rebuildTermFrames = L.foldlStrict rebuildTermFrame
 
 materializeFramesTerm :: IntSet -> IntMap SpineReplacement -> [SpineFrame] -> UseTree -> (CoreExpr, IntMap SpineReplacement, IntSet)
 materializeFramesTerm blocked replacements frames base =
@@ -9046,32 +9546,48 @@ stableDeclarationIterationsCachedWithTail ::
   Fresh (CoreExpr, IntMap StableRhs, Bool, IntSet)
 stableDeclarationIterationsCachedWithTail = stableDeclarationIterationsCachedWithTailIn False
 
-stableDeclarationIterationsCachedWithTailIn packed classify arities count tailRounds blockedIds previous expression =
+stableDeclarationIterationsCachedWithTailIn packed = declarationRounds False packed
+
+declarationRounds ::
+  Bool ->
+  Bool ->
+  (CheckedStats -> XName -> Int) ->
+  Map String (Maybe Int) ->
+  Int ->
+  Int ->
+  IntSet ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CoreExpr, IntMap StableRhs, Bool, IntSet)
+declarationRounds owned packed classify arities count tailRounds blockedIds previous expression =
   if count == 0
     then freshPure (expression, previous, False, blockedIds)
     else do
       let allowTail = tailRounds > 0
-          facts = collectConstructorFactsForTail allowTail True arities IM.empty expression
-      (projected, blk1) <-
-        if IM.null facts
-          then freshPure (expression, blockedIds)
-          else projectConstructorsWithBlocked blockedIds facts expression
-      let start = TailState 0 blk1 (if allowTail then facts else IM.empty)
-      (next, cached, stAfter) <-
-        cachedDeclarationTermWithTailIn packed classify allowTail False start previous IM.empty projected
-      let blk2 = tailBlocked stAfter
-      if X.equalErased expression next
-        then freshPure (expression, cached, True, blk2)
-        else
-          stableDeclarationIterationsCachedWithTailIn
-            packed
-            classify
-            arities
-            (count - 1)
-            (if tailRounds > 0 then tailRounds - 1 else 0)
-            blk2
-            cached
-            next
+      -- Collect the shared snapshot when the action runs.
+      snapshot <- freshPure (projectionFacts owned allowTail True arities IM.empty expression)
+      case snapshot of
+        ProjectionFacts facts candidates -> do
+          let env = ProjectionEnv blockedIds facts
+              pass = if owned then ProjectSpine env candidates else Project env
+          projected <- if IM.null facts then freshPure expression else sparseFresh pass expression
+          let start = TailState 0 blockedIds (if allowTail then facts else IM.empty)
+          (next, cached, stAfter) <-
+            cachedDeclarationTermWithTailIn packed classify allowTail False start previous IM.empty projected
+          let blk2 = tailBlocked stAfter
+          if X.equalErased expression next
+            then freshPure (expression, cached, True, blk2)
+            else
+              declarationRounds
+                owned
+                packed
+                classify
+                arities
+                (count - 1)
+                (if tailRounds > 0 then tailRounds - 1 else 0)
+                blk2
+                cached
+                next
 
 stableDeclarationIterationsCached ::
   Map String (Maybe Int) ->
@@ -9265,20 +9781,32 @@ optimizeLetSharingIn packed checked cleanInput expression =
   do
     unique <- copyInt IM.empty (if checked then L.fst (liveDeclarationSpineIds expression) else expression)
     clean <- cleanInput unique
+    optimizeClean False packed checked clean
+
+-- Only these checked callers own the freshly renamed, lexically scoped
+-- input. An arbitrary cleanup callback cannot certify that invariant.
+optimizeCheckedUnique :: CoreExpr -> Fresh CoreExpr
+optimizeCheckedUnique unique =
+  let clean = checkedIdentitiesUnique unique
+   in seq clean (optimizeClean True True True clean)
+
+optimizeClean :: Bool -> Bool -> Bool -> CoreExpr -> Fresh CoreExpr
+optimizeClean owned packed checked clean =
+  do
     recursive <- fixedPointsWithFields (if checked then closedFields clean else IM.empty) clean
-    let arities = constructorArities recursive
+    let arities = if owned then ownedConstructorArities recursive else constructorArities recursive
     lifted <- liftConstructorFieldsFor checked arities recursive
     result <-
       if checked
         then do
-          (simple, cached, converged, blk1) <- stableDeclarationIterationsCachedWithTailIn packed indexedSpineUseClass arities 16 2 IS.empty IM.empty lifted
+          (simple, cached, converged, blk1) <- declarationRounds owned packed indexedSpineUseClass arities 16 2 IS.empty IM.empty lifted
           beforeSpec <- freshSeed
           (specialized, blk2) <- specializeHigherOrderWithBlocked blk1 simple
           afterSpec <- freshSeed
           if converged && beforeSpec == afterSpec
             then freshPure specialized
             else do
-              (final, _, _, _) <- stableDeclarationIterationsCachedWithTailIn packed indexedSpineUseClass arities 16 0 blk2 cached specialized
+              (final, _, _, _) <- declarationRounds owned packed indexedSpineUseClass arities 16 0 blk2 cached specialized
               freshPure final
         else do
           simple <- iterationsOwnedFor False arities 16 lifted
@@ -10043,33 +10571,15 @@ optimizeCheckedOriginsWith trackAll tracked expression =
           seed0 = L.advanceIdentity 1 (maxIdentity pre)
        in case copyIntTracked trackAll tracked IM.empty seed0 IM.empty live of
             (unique, seed1, origins1) ->
-              let workAfterUnique =
-                    do
-                      let clean = checkedIdentitiesUnique unique
-                      seq clean (freshPure ())
-                      recursive <- fixedPointsWithFields (closedFields clean) clean
-                      let arities = constructorArities recursive
-                      lifted <- liftConstructorFieldsFor True arities recursive
-                      (simple, cached, converged, blk1) <- stableDeclarationIterationsCachedWithTailIn True indexedSpineUseClass arities 16 2 IS.empty IM.empty lifted
-                      beforeSpec <- freshSeed
-                      (specialized, blk2) <- specializeHigherOrderWithBlocked blk1 simple
-                      afterSpec <- freshSeed
-                      result <-
-                        if converged && beforeSpec == afterSpec
-                          then freshPure specialized
-                          else do
-                            (final, _, _, _) <- stableDeclarationIterationsCachedWithTailIn True indexedSpineUseClass arities 16 0 blk2 cached specialized
-                            freshPure final
-                      scopeSharedCalls False IM.empty result
-               in case runFresh workAfterUnique seed1 of
-                    (normalized, _) ->
-                      if L.not trackAll && IM.null origins1
-                        then case runFresh (copyInt IM.empty normalized) 0 of
-                          (finalTerm, _) -> (finalTerm, IM.empty)
-                        else
-                          let tracked2 = if trackAll then IS.empty else IM.keysSet origins1
-                           in case copyIntTracked trackAll tracked2 IM.empty 0 IM.empty normalized of
-                                (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
+              case runFresh (optimizeCheckedUnique unique) seed1 of
+                (normalized, _) ->
+                  if L.not trackAll && IM.null origins1
+                    then case runFresh (copyInt IM.empty normalized) 0 of
+                      (finalTerm, _) -> (finalTerm, IM.empty)
+                    else
+                      let tracked2 = if trackAll then IS.empty else IM.keysSet origins1
+                       in case copyIntTracked trackAll tracked2 IM.empty 0 IM.empty normalized of
+                            (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
 
 optimizeCheckedWithTrackedOrigins :: IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
 optimizeCheckedWithTrackedOrigins tracked = optimizeCheckedOriginsWith False tracked
@@ -10083,7 +10593,7 @@ optimizeCheckedTerm term = optimizeAfterFields (eraseScopedFieldsInt IM.empty te
 optimizeAfterFields :: CoreExpr -> CoreExpr
 optimizeAfterFields expression =
   optimizeOwnedWith
-    (optimizeLetSharingIn True True (\u -> let c = checkedIdentitiesUnique u in seq c (freshPure c)))
+    (\term -> do unique <- copyInt IM.empty (L.fst (liveDeclarationSpineIds term)); optimizeCheckedUnique unique)
     (unwrapSingleUseFactory (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression)))
 
 -- A translation evaluates its one Int input once and adds a constant in
