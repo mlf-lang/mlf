@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Desugar where
 
@@ -658,198 +658,124 @@ patternCannotFail env pattern = case pattern of
           else do results <- mapM (patternCannotFail env) patterns; Right (all (\x -> x) results)
   _ -> Right False
 
+-- The do and pattern passes only query the initial set via freshName,
+-- which always appends a decimal counter. Keep all possible collisions,
+-- including spellings from direct ASTs. Class reservation still uses the
+-- full name set. Each pass sees its own input and starts its counter at 0.
+generatedNameConflicts :: SExpr -> Set String
+generatedNameConflicts expression =
+  let reserve state name =
+        let n = stringLength name
+         in if n == 0
+              then state
+              else
+                let c = stringCodeAt name (n - 1)
+                 in if c >= 48 && c <= 57 then reserveName state name else state
+   in finishedNames (foldlStrict reserve NoNames (allNames expression))
+
 lowerSharedDo :: DataEnv -> SExpr -> Either String SExpr
-lowerSharedDo env expression = runFresh (allNames expression) (sharedGo env expression)
+lowerSharedDo env expression =
+  runFreshFrom (generatedNameConflicts expression) (sharedGo env expression)
 
 sharedGo :: DataEnv -> SExpr -> Fresh SExpr
-sharedGo env expression = case expression of
-  SSharedBind pattern action body binding failure -> do
-    a <- sharedGo env action
-    b <- sharedGo env body
-    f <- sharedGo env binding
-    name <- case pattern of
-      SLocalVariablePattern binder -> freshPure (binderSpelling binder)
-      SDefaultPattern (Just n) -> freshPure n
-      _ -> freshName "sharedPatternValue"
-    continuation <- case pattern of
-      SLocalVariablePattern binder -> freshPure (SLocalLambda binder Nothing b)
-      SDefaultPattern _ -> freshPure (SLam name Nothing b)
-      _ -> do
-        cannotFail <- case patternCannotFail env pattern of Left e -> freshFail e; Right result -> freshPure result
-        fallback <-
-          if cannotFail
-            then freshPure []
-            else do
-              e <- sharedGo env failure
-              freshPure [SAlternative (SDefaultPattern Nothing) e]
-        freshPure (SLam name Nothing (SCase (SVar name) (SAlternative pattern b : fallback)))
-    freshPure (SApp (SApp f a) continuation)
-  SDeclScope ids body -> do b <- sharedGo env body; freshPure (SDeclScope ids b)
-  SGivenScope names body -> do b <- sharedGo env body; freshPure (SGivenScope names b)
-  SBindDictionaries names body -> do b <- sharedGo env body; freshPure (SBindDictionaries names b)
-  SSourceDefinition body -> do b <- sharedGo env body; freshPure (SSourceDefinition b)
-  SCallSite n location body -> do b <- sharedGo env body; freshPure (SCallSite n location b)
-  SLocalLambda binder annotation body -> fmap (SLocalLambda binder annotation) (sharedGo env body)
-  SLocalLet binder rhs body -> do a <- sharedGo env rhs; fmap (SLocalLet binder a) (sharedGo env body)
-  SLam n annotation body -> do b <- sharedGo env body; freshPure (SLam n annotation b)
-  SApp a b -> do x <- sharedGo env a; y <- sharedGo env b; freshPure (SApp x y)
-  SLet n a b -> do x <- sharedGo env a; y <- sharedGo env b; freshPure (SLet n x y)
-  SAnn a ty -> do x <- sharedGo env a; freshPure (SAnn x ty)
-  SSignature a ty -> do x <- sharedGo env a; freshPure (SSignature x ty)
-  SCase a branches -> do
-    x <- sharedGo env a
-    bs <- mapM (\(SAlternative p b) -> do y <- sharedGo env b; freshPure (SAlternative p y)) branches
-    freshPure (SCase x bs)
-  SEquations rows -> do
-    rs <- mapM (\(ps, b) -> do y <- sharedGo env b; freshPure (ps, y)) rows
-    freshPure (SEquations rs)
-  SLocalRec definitions body -> do
-    ds <- mapM (\(n, ty, b) -> do y <- sharedGo env b; freshPure (n, ty, y)) definitions
-    b <- sharedGo env body
-    freshPure (SLocalRec ds b)
-  SLetRec definitions body -> do
-    ds <- mapM (\(n, ty, b) -> do y <- sharedGo env b; freshPure (n, ty, y)) definitions
-    b <- sharedGo env body
-    freshPure (SLetRec ds b)
-  SChecked ty body -> do b <- sharedGo env body; freshPure (SChecked ty b)
-  SInfixChain first items -> do
-    a <- sharedGo env first
-    bs <- mapM (\(op, rhs) -> do y <- sharedGo env rhs; freshPure (op, y)) items
-    freshPure (SInfixChain a bs)
-  SLeftSection e op -> fmap (\x -> SLeftSection x op) (sharedGo env e)
-  SRightSection op e -> fmap (SRightSection op) (sharedGo env e)
-  SUnaryNeg e -> fmap SUnaryNeg (sharedGo env e)
-  SRecordConstruct con fields -> do
-    fs <- mapM (\(f, e) -> do y <- sharedGo env e; freshPure (f, y)) fields
-    freshPure (SRecordConstruct con fs)
-  SRecordUpdate e fields -> do
-    x <- sharedGo env e
-    fs <- mapM (\(f, v) -> do y <- sharedGo env v; freshPure (f, y)) fields
-    freshPure (SRecordUpdate x fs)
-  SGuard cond body fallback -> do
-    c <- sharedGo env cond
-    b <- sharedGo env body
-    f <- sharedGo env fallback
-    freshPure (SGuard c b f)
-  SGuardFail -> freshPure SGuardFail
-  SFixityScope fixities body -> fmap (SFixityScope fixities) (sharedGo env body)
-  SDo _ _ -> sharedGo env (desugarDo expression)
-  _ -> freshPure expression
+sharedGo env = rewriteDo (Just env)
 
 desugarDo :: SExpr -> SExpr
 desugarDo expression =
-  case runFresh (allNames expression) (go expression) of
+  case runFreshFrom Set.empty (go expression) of
     Left error -> panic error
     Right result -> result
 
 go :: SExpr -> Fresh SExpr
-go expression =
-  case expression of
-    SDeclScope ids body -> do b <- go body; freshPure (SDeclScope ids b)
-    SGivenScope names body -> do b <- go body; freshPure (SGivenScope names b)
-    SBindDictionaries names body -> do b <- go body; freshPure (SBindDictionaries names b)
-    SSourceDefinition body -> do b <- go body; freshPure (SSourceDefinition b)
-    SCallSite name location body -> do
-      result <- go body
-      freshPure (SCallSite name location result)
-    SSharedBind pattern action body binding failure -> do
-      a <- go action
-      b <- go body
-      f <- go binding
-      e <- go failure
-      freshPure (SSharedBind pattern a b f e)
-    SLocalLambda binder a b ->
-      do
-        body <- go b
-        freshPure (SLocalLambda binder a body)
-    SLocalLet binder a b ->
-      do
-        value <- go a
-        body <- go b
-        freshPure (SLocalLet binder value body)
-    SLam n a b ->
-      do
-        body <- go b
-        freshPure (SLam n a body)
-    SApp a b ->
-      do
-        f <- go a
-        x <- go b
-        freshPure (SApp f x)
-    SLet n a b ->
-      do
-        value <- go a
-        body <- go b
-        freshPure (SLet n value body)
-    SAnn a t ->
-      do
-        value <- go a
-        freshPure (SAnn value t)
-    SSignature a t ->
-      do
-        value <- go a
-        freshPure (SSignature value t)
-    SCase a alternatives ->
-      do
-        value <- go a
-        branches <-
-          mapM
-            ( \(SAlternative p b) ->
-                do
-                  body <- go b
-                  freshPure (SAlternative p body)
-            )
-            alternatives
-        freshPure (SCase value branches)
-    SEquations rows ->
-      do
-        rows2 <-
-          mapM
-            ( \(ps, b) ->
-                do
-                  body <- go b
-                  freshPure (ps, body)
-            )
-            rows
-        freshPure (SEquations rows2)
-    SDo statements result ->
-      do
-        end <- go result
-        block statements end
-    SLocalRec defs body -> do
-      ds <- mapM (\(b, mode, rhs) -> fmap (b, mode,) (go rhs)) defs
-      fmap (SLocalRec ds) (go body)
-    SLetRec definitions body ->
-      do
-        ds <- mapM goDefinition definitions
-        end <- go body
-        freshPure (SLetRec ds end)
-    SChecked ty a ->
-      do
-        value <- go a
-        freshPure (SChecked ty value)
-    SInfixChain first items -> do
-      a <- go first
-      bs <- mapM (\(op, rhs) -> do y <- go rhs; freshPure (op, y)) items
-      freshPure (SInfixChain a bs)
-    SLeftSection e op -> fmap (\x -> SLeftSection x op) (go e)
-    SRightSection op e -> fmap (SRightSection op) (go e)
-    SUnaryNeg e -> fmap SUnaryNeg (go e)
-    SRecordConstruct con fields -> do
-      fs <- mapM (\(f, e) -> do y <- go e; freshPure (f, y)) fields
-      freshPure (SRecordConstruct con fs)
-    SRecordUpdate e fields -> do
-      x <- go e
-      fs <- mapM (\(f, v) -> do y <- go v; freshPure (f, y)) fields
-      freshPure (SRecordUpdate x fs)
-    SGuard cond body fallback -> do
-      c <- go cond
-      b <- go body
-      f <- go fallback
-      freshPure (SGuard c b f)
-    SGuardFail -> freshPure SGuardFail
-    SFixityScope fixities body -> fmap (SFixityScope fixities) (go body)
-    _ -> freshPure expression
+go = rewriteDo Nothing
+
+-- Only the resolved pass has datatype information. Preserve action, body,
+-- binding and (if refutable) failure order, before pattern compilation.
+rewriteDo :: Maybe DataEnv -> SExpr -> Fresh SExpr
+rewriteDo mode expression =
+  let visit = rewriteDo mode
+   in case expression of
+        SSharedBind pattern action body binding failure -> do
+          a <- visit action
+          b <- visit body
+          f <- visit binding
+          case mode of
+            Nothing -> do
+              e <- visit failure
+              freshPure (SSharedBind pattern a b f e)
+            Just env -> do
+              name <- case pattern of
+                SLocalVariablePattern binder -> freshPure (binderSpelling binder)
+                SDefaultPattern (Just n) -> freshPure n
+                _ -> freshName "sharedPatternValue"
+              continuation <- case pattern of
+                SLocalVariablePattern binder -> freshPure (SLocalLambda binder Nothing b)
+                SDefaultPattern _ -> freshPure (SLam name Nothing b)
+                _ -> do
+                  cannotFail <- case patternCannotFail env pattern of Left e -> freshFail e; Right result -> freshPure result
+                  fallback <-
+                    if cannotFail
+                      then freshPure []
+                      else do
+                        e <- visit failure
+                        freshPure [SAlternative (SDefaultPattern Nothing) e]
+                  freshPure (SLam name Nothing (SCase (SVar name) (SAlternative pattern b : fallback)))
+              freshPure (SApp (SApp f a) continuation)
+        SDeclScope ids body -> do b <- visit body; freshPure (SDeclScope ids b)
+        SGivenScope names body -> do b <- visit body; freshPure (SGivenScope names b)
+        SBindDictionaries names body -> do b <- visit body; freshPure (SBindDictionaries names b)
+        SSourceDefinition body -> do b <- visit body; freshPure (SSourceDefinition b)
+        SCallSite n location body -> do b <- visit body; freshPure (SCallSite n location b)
+        SLocalLambda binder annotation body -> fmap (SLocalLambda binder annotation) (visit body)
+        SLocalLet binder rhs body -> do a <- visit rhs; fmap (SLocalLet binder a) (visit body)
+        SLam n annotation body -> do b <- visit body; freshPure (SLam n annotation b)
+        SApp a b -> do x <- visit a; y <- visit b; freshPure (SApp x y)
+        SLet n a b -> do x <- visit a; y <- visit b; freshPure (SLet n x y)
+        SAnn a ty -> do x <- visit a; freshPure (SAnn x ty)
+        SSignature a ty -> do x <- visit a; freshPure (SSignature x ty)
+        SCase a branches -> do
+          x <- visit a
+          bs <- mapM (\(SAlternative p b) -> do y <- visit b; freshPure (SAlternative p y)) branches
+          freshPure (SCase x bs)
+        SEquations rows -> do
+          rs <- mapM (\(ps, b) -> do y <- visit b; freshPure (ps, y)) rows
+          freshPure (SEquations rs)
+        SLocalRec definitions body -> do
+          ds <- mapM (\(n, ty, b) -> do y <- visit b; freshPure (n, ty, y)) definitions
+          b <- visit body
+          freshPure (SLocalRec ds b)
+        SLetRec definitions body -> do
+          ds <- mapM (\(n, ty, b) -> do y <- visit b; freshPure (n, ty, y)) definitions
+          b <- visit body
+          freshPure (SLetRec ds b)
+        SChecked ty body -> do b <- visit body; freshPure (SChecked ty b)
+        SInfixChain first items -> do
+          a <- visit first
+          bs <- mapM (\(op, rhs) -> do y <- visit rhs; freshPure (op, y)) items
+          freshPure (SInfixChain a bs)
+        SLeftSection e op -> fmap (\x -> SLeftSection x op) (visit e)
+        SRightSection op e -> fmap (SRightSection op) (visit e)
+        SUnaryNeg e -> fmap SUnaryNeg (visit e)
+        SRecordConstruct con fields -> do
+          fs <- mapM (\(f, e) -> do y <- visit e; freshPure (f, y)) fields
+          freshPure (SRecordConstruct con fs)
+        SRecordUpdate e fields -> do
+          x <- visit e
+          fs <- mapM (\(f, v) -> do y <- visit v; freshPure (f, y)) fields
+          freshPure (SRecordUpdate x fs)
+        SGuard cond body fallback -> do
+          c <- visit cond
+          b <- visit body
+          f <- visit fallback
+          freshPure (SGuard c b f)
+        SGuardFail -> freshPure SGuardFail
+        SFixityScope fixities body -> fmap (SFixityScope fixities) (visit body)
+        SDo statements result -> case mode of
+          Nothing -> do
+            end <- go result
+            block statements end
+          Just _ -> visit (desugarDo expression)
+        _ -> freshPure expression
 
 goDefinition :: (String, RecursiveMode, SExpr) -> Fresh (String, RecursiveMode, SExpr)
 goDefinition (n, mode, a) =
