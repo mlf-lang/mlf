@@ -5,6 +5,7 @@
 module Bootstrap.Std where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import Bootstrap.CoreInstances;
   import qualified Bootstrap.IndexVec as V;
   closedSourceMonotype :: SType -> Bool;
   closedSourceMonotype = sourceMonotypeWith (\_ -> False);
@@ -590,28 +591,6 @@ module Bootstrap.Std where {
   sequenceEither xs = traverseEither id xs;
   ensure :: Bool -> String -> Either String ();
   ensure condition message = if condition then Right () else Left message;
-  instance forall e. Functor (Either e) where {
-    fmap function action = bindEither action (\value -> Right (function value))
-  };
-  instance forall e. Applicative (Either e) where {
-    pure = Right;
-    (<*>) action argument =
-      bindEither action (\function -> bindEither argument (\value -> Right (function value)))
-  };
-  instance forall e. Monad (Either e) where {
-    (>>=) = bindEither
-  };
-  instance Functor Maybe where {
-    fmap function action = bindMaybe action (\value -> Just (function value))
-  };
-  instance Applicative Maybe where {
-    pure = Just;
-    (<*>) action argument =
-      bindMaybe action (\function -> bindMaybe argument (\value -> Just (function value)))
-  };
-  instance Monad Maybe where {
-    (>>=) = bindMaybe
-  };
   mapM :: forall (m :: (* -> *)) a b. (Monad m) => (a -> m b) -> [a] -> m [b];
   mapM f xs =
     case xs of {

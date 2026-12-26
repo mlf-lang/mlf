@@ -4,6 +4,7 @@
   "version": "0.3.0",
   "library": {
     "modules": {
+      "Bootstrap.CoreInstances": "Bootstrap/CoreInstances.hs",
       "Bootstrap.Fresh": "Bootstrap/Fresh.hs",
       "Bootstrap.Host": "Bootstrap/Host.hs",
       "Bootstrap.IndexVec": "Bootstrap/IndexVec.hs",

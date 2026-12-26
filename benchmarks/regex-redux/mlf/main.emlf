@@ -4,13 +4,24 @@
 -- substitutions. The correctness oracle is a separate implementation.
 module Main where
 import Bootstrap.Types
-import qualified Bootstrap.Std as S
 import qualified Bootstrap.Regex as R
 
 regex :: String -> R.Regex
 regex pattern = case R.compile pattern of
   Left message -> panic message
   Right compiled -> compiled
+
+forEach :: forall a. (a -> IO ()) -> [a] -> IO ()
+forEach action xs = case xs of
+  [] -> return ()
+  x : rest -> do
+    action x
+    forEach action rest
+
+foldSteps :: forall b a. (b -> a -> b) -> b -> [a] -> b
+foldSteps step acc xs = case xs of
+  [] -> acc
+  x : rest -> let next = step acc x in seq next (foldSteps step next rest)
 
 patterns :: [String]
 patterns = [ "agggtaaa|tttaccct"
@@ -40,8 +51,8 @@ main = do
   let sequence = R.replaceAll (regex ">.*\n|\n") "" source
   let cleanedLength = stringLength sequence
   seq cleanedLength (return ())
-  S.mapM_ (\pattern -> putStrLn (pattern ++ " " ++ showInt (R.countMatches (regex pattern) sequence))) patterns
-  let replaced = S.foldlStrict (\text entry -> case entry of
+  forEach (\pattern -> putStrLn (pattern ++ " " ++ showInt (R.countMatches (regex pattern) sequence))) patterns
+  let replaced = foldSteps (\text entry -> case entry of
         (pattern, replacement) -> R.replaceAll (regex pattern) replacement text) sequence substitutions
   putStrLn ""
   printInt originalLength
