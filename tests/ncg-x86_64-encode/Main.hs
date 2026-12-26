@@ -15,6 +15,7 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Encode as E
 import qualified Bootstrap.NCG.X86_64.Fixup as F
 import qualified Bootstrap.NCG.X86_64.Layout as Layout
@@ -847,9 +848,9 @@ emitRealElf =
           -- with Fixup 3 "ext" RipRel32 must be rejected rather than patching immediate 0x8d -> 0x8b.
           let forgedLo = 0xb8 + shiftLInt 0x8d 8 + shiftLInt 0x90 40
               forgedCode = F.Code 7 (F.CodeWide 7 forgedLo 0xc3 F.CodeEnd) (F.Fixup 3 "ext" F.RipRel32 F.NoFixups)
-              forgedObj = ELF.X86_64Object M.empty forgedCode ELF.emptyBlob ELF.emptyBlob
+              forgedObj = ELF.X86_64Object M.empty forgedCode ELF.emptyBlob ELF.emptyBlob SM.emptyStackMapSection
               oobCode = F.Code 7 (F.CodeWide 7 forgedLo 0xc3 F.CodeEnd) (F.Fixup 5 "ext" F.RipRel32 F.NoFixups)
-              oobObj = ELF.X86_64Object M.empty oobCode ELF.emptyBlob ELF.emptyBlob
+              oobObj = ELF.X86_64Object M.empty oobCode ELF.emptyBlob ELF.emptyBlob SM.emptyStackMapSection
           forgedRes <- ELF.x86_64ObjectBytes forgedObj
           case forgedRes of
             Left _ -> ioReturn ()
@@ -971,9 +972,9 @@ emitRealCoff =
         Left err -> panic ("real COFF64 build failed: " ++ err)
         Right obj -> do
           let gotCode = F.Code 7 (F.CodeWide 7 0x058b48 0x00 F.CodeEnd) (F.Fixup 3 "ext" F.GotRel32 F.NoFixups)
-              gotObj = COFF.X86_64Object M.empty gotCode COFF.emptyBlob COFF.emptyBlob
+              gotObj = COFF.X86_64Object M.empty gotCode COFF.emptyBlob COFF.emptyBlob SM.emptyStackMapSection
               oobCode = F.Code 7 (F.CodeWide 7 0x058d48 0x00 F.CodeEnd) (F.Fixup 5 "ext" F.RipRel32 F.NoFixups)
-              oobObj = COFF.X86_64Object M.empty oobCode COFF.emptyBlob COFF.emptyBlob
+              oobObj = COFF.X86_64Object M.empty oobCode COFF.emptyBlob COFF.emptyBlob SM.emptyStackMapSection
           gotRes <- COFF.x86_64ObjectBytes gotObj
           case gotRes of
             Left _ -> ioReturn ()

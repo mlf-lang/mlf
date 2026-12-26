@@ -48,6 +48,7 @@ module Bootstrap.NCG.X86_64.Lower
     emitBlock,
     summarizeLayoutBlock,
     emit,
+    emitWithStackMap,
     deferKind,
     canDefer,
     Plan (..),
@@ -59,6 +60,7 @@ module Bootstrap.NCG.X86_64.Lower
     Assigned (..),
     assignMachineWith,
     emitAssigned,
+    emitAssignedWithStackMap,
     positionMachineWith,
     lowerPositionedWith,
     lowerPositioned,
@@ -72,6 +74,7 @@ where
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import Bootstrap.NCG.Defer
+import qualified Bootstrap.NCG.StackMap as SM
 import Bootstrap.NCG.X86_64.Alloc
 import qualified Bootstrap.NCG.X86_64.AllocDense as Dense
 import qualified Bootstrap.NCG.X86_64.Fixup as F
@@ -1220,186 +1223,285 @@ isRegReadReachable blockMap startLbl regId = go 512 IS.empty [startLbl]
             )
         )
 
-data EmitCtx = EmitCtx !Env !Bool !Int !Ranges (IntMap MachineBlock)
+data SiteBuildCtx = SiteBuildCtx !SM.RootKinds !Int !Int !Bool [Int]
 
-data EmitLoop = EmitLoop [Frame] !Bool [X64Inst]
+data SiteAccum = SiteAccum !Int !Int [Int] [Int]
 
-emitOpsFast :: EmitCtx -> EmitLoop -> [MachineInst] -> Either String ([X64Inst], Bool)
-emitOpsFast ctx@(EmitCtx env hasDeferred label live blockMap) (EmitLoop frames sawCall acc) body =
+findX86PushPos :: Int -> Int -> [X64Reg] -> Int
+findX86PushPos target idx regs =
+  seq
+    idx
+    ( case regs of
+        [] -> 0 - 1
+        R r : more -> if r == target then idx else findX86PushPos target (idx + 1) more
+        _ : more -> findX86PushPos target (idx + 1) more
+    )
+
+buildX86CallSite :: SiteBuildCtx -> Env -> Maybe Frame -> IntSet -> Either String SM.CallSiteDesc
+buildX86CallSite (SiteBuildCtx (SM.RootKinds gcRegs ptrRegs scalarRegs) normFrameBytes normSavedMask normHasFP allocaSlots) (Env cc (Allocation homes _ _) normFrame _) maybeTmp liveThrough =
+  let presMask = preserved cc
+      step acc@(SiteAccum gcMask ptrMask gcSlots ptrSlots) v =
+        if v < 0
+          then Left ("x86_64 stackmap encountered synthetic negative virtual " ++ showInt v)
+          else
+            let isGc = IS.member v gcRegs
+                isPtr = if isGc then False else IS.member v ptrRegs
+             in if L.not isGc && L.not isPtr
+                  then
+                    if IS.member v scalarRegs
+                      then Right acc
+                      else Left ("x86_64 stackmap unknown virtual register " ++ showInt v)
+                  else case lookupReg v homes of
+                    Nothing -> Left ("x86_64 stackmap unassigned live virtual " ++ showInt v)
+                    Just (FP _) -> Left ("x86_64 stackmap pointer virtual assigned to FP register " ++ showInt v)
+                    Just (Spill slot) -> case maybeTmp of
+                      Just _ -> Left ("x86_64 stackmap spill slot in deferred transient frame for virtual " ++ showInt v)
+                      Nothing ->
+                        let off = spillOffset normFrame slot
+                         in if isGc
+                              then Right (SiteAccum gcMask ptrMask (off : gcSlots) ptrSlots)
+                              else Right (SiteAccum gcMask ptrMask gcSlots (off : ptrSlots))
+                    Just (GP phys) -> case maybeTmp of
+                      Nothing ->
+                        if phys < 0 || phys >= 16 || andInt (bit phys) presMask == 0
+                          then Left ("x86_64 stackmap live pointer in volatile GP " ++ showInt phys)
+                          else
+                            let m = shiftLInt 1 phys
+                             in if isGc
+                                  then Right (SiteAccum (orInt gcMask m) ptrMask gcSlots ptrSlots)
+                                  else Right (SiteAccum gcMask (orInt ptrMask m) gcSlots ptrSlots)
+                      Just (Frame _ pushedRegs locals _ _ _ _) ->
+                        let pos = findX86PushPos phys 0 pushedRegs
+                            n = L.length pushedRegs
+                         in if pos < 0
+                              then Left ("x86_64 stackmap live pointer GP " ++ showInt phys ++ " missing from transient frame")
+                              else
+                                let off = locals + 8 * (n - 1 - pos)
+                                 in if isGc
+                                      then Right (SiteAccum gcMask ptrMask (off : gcSlots) ptrSlots)
+                                      else Right (SiteAccum gcMask ptrMask gcSlots (off : ptrSlots))
+   in case L.foldEither step (SiteAccum 0 0 [] []) (IS.toList liveThrough) of
+        Left err -> Left err
+        Right (SiteAccum gcMask ptrMask gcSlots ptrSlots) ->
+          let finalGc = SM.sortUniqueSlots gcSlots
+              finalPtr = SM.sortUniqueSlots (L.append allocaSlots ptrSlots)
+           in case maybeTmp of
+                Nothing ->
+                  Right (SM.CallSiteDesc normFrameBytes normSavedMask normHasFP False False gcMask ptrMask finalGc finalPtr)
+                Just tmpFrame@(Frame _ _ _ _ _ _ tmpHasFP) ->
+                  Right (SM.CallSiteDesc (frameSize tmpFrame + 8) 0 tmpHasFP False True 0 0 finalGc finalPtr)
+
+buildX86DemotedTailSite :: SiteBuildCtx -> SM.CallSiteDesc
+buildX86DemotedTailSite (SiteBuildCtx _ normFrameBytes normSavedMask normHasFP allocaSlots) =
+  SM.CallSiteDesc normFrameBytes normSavedMask normHasFP False False 0 0 [] (SM.sortUniqueSlots allocaSlots)
+
+data EmitCtx = EmitCtx !Env !Bool !Int !Ranges (IntMap MachineBlock) !(Maybe SiteBuildCtx)
+
+data EmitLoop = EmitLoop [Frame] [IntSet] !Bool [SM.CallSiteDesc] [X64Inst]
+
+emitOpsFast :: EmitCtx -> EmitLoop -> [MachineInst] -> Either String ([X64Inst], Bool, [SM.CallSiteDesc])
+emitOpsFast ctx@(EmitCtx env hasDeferred label live blockMap maybeSm) (EmitLoop frames lives sawCall revSites acc) body =
   seq
     acc
-    ( case body of
-        [] ->
-          if L.null frames
-            then Right (acc, sawCall)
-            else Left ("block " ++ showInt label ++ ": unused transient frame")
-        ShiftImm MShl tmp@(VInt _) x@(VInt _) 1 : AluImm op d@(VInt _) tmp' imm : more ->
-          let immOk = case op of
-                MOr -> imm == 1
-                MAdd -> fitsImm32 imm
-                _ -> False
-              fused =
-                if immOk && sole live tmp tmp'
-                  then case (place env x, place env d) of
-                    (Register px, Register pd) ->
-                      let xa = view x px
-                       in if regIndex xa /= 4
-                            then Just (XLeaIdx (view d pd) xa xa 1 imm : acc)
-                            else Nothing
-                    (Register px, Stack offD) ->
-                      let xa = view x px
-                       in if regIndex xa /= 4
-                            then Just (XStore 64 r10 rsp offD : XLeaIdx r10 xa xa 1 imm : acc)
-                            else Nothing
-                    (Stack offX, Register pd) ->
-                      let rd = view d pd
-                       in if regIndex rd /= 4
-                            then Just (XLeaIdx rd rd rd 1 imm : XLoad 64 rd rsp offX : acc)
-                            else Nothing
-                    (Stack offX, Stack offD) ->
-                      Just (XStore 64 r10 rsp offD : XLeaIdx r10 r10 r10 1 imm : XLoad 64 r10 rsp offX : acc)
-                  else Nothing
-           in case fused of
-                Just nextAcc -> seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) more)
-                Nothing -> case emitInst env acc (ShiftImm MShl tmp x 1) of
-                  Left err -> Left err
-                  Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) (AluImm op d tmp' imm : more)
-        AluImm MAnd m x maskBits : ICmpImm cond f m2 0 : more ->
-          let fallbackAnd = case emitInst env acc (AluImm MAnd m x maskBits) of
+    ( seq
+        revSites
+        ( case body of
+            [] ->
+              if L.not (L.null frames)
+                then Left ("block " ++ showInt label ++ ": unused transient frame")
+                else case maybeSm of
+                  Just _ ->
+                    if L.null lives
+                      then Right (acc, sawCall, revSites)
+                      else Left ("block " ++ showInt label ++ ": unused call-site live-through set")
+                  Nothing -> Right (acc, sawCall, revSites)
+            ShiftImm MShl tmp@(VInt _) x@(VInt _) 1 : AluImm op d@(VInt _) tmp' imm : more ->
+              let immOk = case op of
+                    MOr -> imm == 1
+                    MAdd -> fitsImm32 imm
+                    _ -> False
+                  fused =
+                    if immOk && sole live tmp tmp'
+                      then case (place env x, place env d) of
+                        (Register px, Register pd) ->
+                          let xa = view x px
+                           in if regIndex xa /= 4
+                                then Just (XLeaIdx (view d pd) xa xa 1 imm : acc)
+                                else Nothing
+                        (Register px, Stack offD) ->
+                          let xa = view x px
+                           in if regIndex xa /= 4
+                                then Just (XStore 64 r10 rsp offD : XLeaIdx r10 xa xa 1 imm : acc)
+                                else Nothing
+                        (Stack offX, Register pd) ->
+                          let rd = view d pd
+                           in if regIndex rd /= 4
+                                then Just (XLeaIdx rd rd rd 1 imm : XLoad 64 rd rsp offX : acc)
+                                else Nothing
+                        (Stack offX, Stack offD) ->
+                          Just (XStore 64 r10 rsp offD : XLeaIdx r10 r10 r10 1 imm : XLoad 64 r10 rsp offX : acc)
+                      else Nothing
+               in case fused of
+                    Just nextAcc -> seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) more)
+                    Nothing -> case emitInst env acc (ShiftImm MShl tmp x 1) of
+                      Left err -> Left err
+                      Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) (AluImm op d tmp' imm : more)
+            AluImm MAnd m x maskBits : ICmpImm cond f m2 0 : more ->
+              let fallbackAnd = case emitInst env acc (AluImm MAnd m x maskBits) of
+                    Left err -> Left err
+                    Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) (ICmpImm cond f m2 0 : more)
+               in if zeroCond cond && sole live m m2
+                    then case matchFusedSelect live f more of
+                      Just (FusedSelect mats d a b rest) -> case reloadGP env 0 x of
+                        Reload xx cx ->
+                          let matOps = L.concatMap (emitKeepFlags env) mats
+                              code = L.concat [cx, [XTestI xx maskBits], matOps, lowerSelectBody env cond [] d a b]
+                              nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
+                           in seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) rest)
+                      Nothing -> fallbackAnd
+                    else fallbackAnd
+            ICmp cond f ca cb : more -> case matchFusedSelect live f more of
+              Just (FusedSelect mats d a b rest) -> case lowerCmpPair env cond ca cb of
+                (cond', cmpOps) ->
+                  let matOps = L.concatMap (emitKeepFlags env) mats
+                      code = L.concat [cmpOps, matOps, lowerSelectBody env cond' [] d a b]
+                      nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
+                   in seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) rest)
+              Nothing -> case emitInst env acc (ICmp cond f ca cb) of
                 Left err -> Left err
-                Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) (ICmpImm cond f m2 0 : more)
-           in if zeroCond cond && sole live m m2
-                then case matchFusedSelect live f more of
-                  Just (FusedSelect mats d a b rest) -> case reloadGP env 0 x of
-                    Reload xx cx ->
-                      let matOps = L.concatMap (emitKeepFlags env) mats
-                          code = L.concat [cx, [XTestI xx maskBits], matOps, lowerSelectBody env cond [] d a b]
-                          nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
-                       in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) rest)
-                  Nothing -> fallbackAnd
-                else fallbackAnd
-        ICmp cond f ca cb : more -> case matchFusedSelect live f more of
-          Just (FusedSelect mats d a b rest) -> case lowerCmpPair env cond ca cb of
-            (cond', cmpOps) ->
-              let matOps = L.concatMap (emitKeepFlags env) mats
-                  code = L.concat [cmpOps, matOps, lowerSelectBody env cond' [] d a b]
-                  nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
-               in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) rest)
-          Nothing -> case emitInst env acc (ICmp cond f ca cb) of
-            Left err -> Left err
-            Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
-        ICmpImm cond f ca imm : more -> case matchFusedSelect live f more of
-          Just (FusedSelect mats d a b rest) -> case reloadGP env 0 ca of
-            Reload xa cx ->
-              let matOps = L.concatMap (emitKeepFlags env) mats
-                  code = L.concat [cx, [cmpImm xa imm], matOps, lowerSelectBody env cond [] d a b]
-                  nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
-               in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) rest)
-          Nothing -> case emitInst env acc (ICmpImm cond f ca imm) of
-            Left err -> Left err
-            Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
-        [Overflow op d f a b, AluImm MOr d2 d' 1, BranchNZ p yes no] ->
-          let okFuse =
-                yes
-                  /= no
-                  && sole live f p
-                  && sameVirt d d'
-                  && L.not (sameVirt d d2)
-                  && ( case virtualId d2 of
-                         Just v2 -> L.not (isRegReadReachable blockMap yes v2)
-                         Nothing -> False
-                     )
-           in if okFuse
-                then
-                  let code = L.concat [emitOverflowArith env op d a b, [XJcc CO yes], lowerAluImm env MOr d2 d' 1, [XJmp no]]
-                      nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                   in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) [])
-                else case emitInst env acc (Overflow op d f a b) of
-                  Left err -> Left err
-                  Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) [AluImm MOr d2 d' 1, BranchNZ p yes no]
-        [OverflowImm op d f a imm, AluImm MOr d2 d' 1, BranchNZ p yes no] ->
-          let okFuse =
-                yes
-                  /= no
-                  && sole live f p
-                  && sameVirt d d'
-                  && L.not (sameVirt d d2)
-                  && ( case virtualId d2 of
-                         Just v2 -> L.not (isRegReadReachable blockMap yes v2)
-                         Nothing -> False
-                     )
-           in if okFuse
-                then
-                  let code = L.concat [emitOverflowImmArith env op d a imm, [XJcc CO yes], lowerAluImm env MOr d2 d' 1, [XJmp no]]
-                      nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                   in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) [])
-                else case emitInst env acc (OverflowImm op d f a imm) of
-                  Left err -> Left err
-                  Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) [AluImm MOr d2 d' 1, BranchNZ p yes no]
-        Call results target args : more ->
-          if hasDeferred
-            then case frames of
-              [] -> Left ("block " ++ showInt label ++ ": missing transient frame for call")
-              tmp : restFrames ->
-                let callEnv = case env of
-                      Env cc alloc frame _ -> Env cc alloc frame (Just tmp)
-                    code = invoke callEnv False target args results
-                    nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                 in seq nextAcc (emitOpsFast ctx (EmitLoop restFrames True nextAcc) more)
-            else case env of
-              Env cc _ frame _ ->
-                if L.not (Verify.hasEntryCallFrame cc frame)
-                  then Left ("block " ++ showInt label ++ ": non-deferred call requires an entry call frame")
-                  else
-                    let code = invoke env False target args results
-                        nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                     in seq nextAcc (emitOpsFast ctx (EmitLoop frames True nextAcc) more)
-        Tail target args : more -> case env of
-          Env cc _ frame _ ->
-            if L.not (canTail frame args)
-              then
-                if hasDeferred
-                  then Left ("block " ++ showInt label ++ ": demoted tail call in deferred function")
-                  else
-                    if L.not (Verify.hasEntryCallFrame cc frame)
-                      then Left ("block " ++ showInt label ++ ": non-deferred demoted tail call requires an entry call frame")
-                      else
-                        let code = invoke env True target args []
+                Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) more
+            ICmpImm cond f ca imm : more -> case matchFusedSelect live f more of
+              Just (FusedSelect mats d a b rest) -> case reloadGP env 0 ca of
+                Reload xa cx ->
+                  let matOps = L.concatMap (emitKeepFlags env) mats
+                      code = L.concat [cx, [cmpImm xa imm], matOps, lowerSelectBody env cond [] d a b]
+                      nextAcc = L.foldlStrict (\xs op -> op : xs) acc code
+                   in seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) rest)
+              Nothing -> case emitInst env acc (ICmpImm cond f ca imm) of
+                Left err -> Left err
+                Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) more
+            [Overflow op d f a b, AluImm MOr d2 d' 1, BranchNZ p yes no] ->
+              let okFuse =
+                    yes
+                      /= no
+                      && sole live f p
+                      && sameVirt d d'
+                      && L.not (sameVirt d d2)
+                      && ( case virtualId d2 of
+                             Just v2 -> L.not (isRegReadReachable blockMap yes v2)
+                             Nothing -> False
+                         )
+               in if okFuse
+                    then
+                      let code = L.concat [emitOverflowArith env op d a b, [XJcc CO yes], lowerAluImm env MOr d2 d' 1, [XJmp no]]
+                          nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                       in seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) [])
+                    else case emitInst env acc (Overflow op d f a b) of
+                      Left err -> Left err
+                      Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) [AluImm MOr d2 d' 1, BranchNZ p yes no]
+            [OverflowImm op d f a imm, AluImm MOr d2 d' 1, BranchNZ p yes no] ->
+              let okFuse =
+                    yes
+                      /= no
+                      && sole live f p
+                      && sameVirt d d'
+                      && L.not (sameVirt d d2)
+                      && ( case virtualId d2 of
+                             Just v2 -> L.not (isRegReadReachable blockMap yes v2)
+                             Nothing -> False
+                         )
+               in if okFuse
+                    then
+                      let code = L.concat [emitOverflowImmArith env op d a imm, [XJcc CO yes], lowerAluImm env MOr d2 d' 1, [XJmp no]]
+                          nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                       in seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) [])
+                    else case emitInst env acc (OverflowImm op d f a imm) of
+                      Left err -> Left err
+                      Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) [AluImm MOr d2 d' 1, BranchNZ p yes no]
+            Call results target args : more ->
+              let recordSite maybeTmp restFrames nextAcc = case maybeSm of
+                    Nothing -> emitOpsFast ctx (EmitLoop restFrames lives True revSites nextAcc) more
+                    Just smCtx -> case lives of
+                      [] -> Left ("block " ++ showInt label ++ ": missing call-site live-through set")
+                      through : moreLives -> case buildX86CallSite smCtx env maybeTmp through of
+                        Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                        Right desc ->
+                          let nextSites = seq desc (desc : revSites)
+                           in seq nextSites (emitOpsFast ctx (EmitLoop restFrames moreLives True nextSites nextAcc) more)
+               in if hasDeferred
+                    then case frames of
+                      [] -> Left ("block " ++ showInt label ++ ": missing transient frame for call")
+                      tmp : restFrames ->
+                        let callEnv = case env of
+                              Env cc alloc frame _ -> Env cc alloc frame (Just tmp)
+                            code = invoke callEnv False target args results
                             nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                         in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) more)
-              else
-                let code = invoke env True target args []
-                    nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                 in seq nextAcc (emitOpsFast ctx (EmitLoop frames sawCall nextAcc) more)
-        inst : more -> case emitInst env acc inst of
-          Left err -> Left err
-          Right next -> emitOpsFast ctx (EmitLoop frames sawCall next) more
+                         in seq nextAcc (recordSite (Just tmp) restFrames nextAcc)
+                    else case env of
+                      Env cc _ frame _ ->
+                        if L.not (Verify.hasEntryCallFrame cc frame)
+                          then Left ("block " ++ showInt label ++ ": non-deferred call requires an entry call frame")
+                          else
+                            let code = invoke env False target args results
+                                nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                             in seq nextAcc (recordSite Nothing frames nextAcc)
+            Tail target args : more -> case env of
+              Env cc _ frame _ ->
+                if L.not (canTail frame args)
+                  then
+                    if hasDeferred
+                      then Left ("block " ++ showInt label ++ ": demoted tail call in deferred function")
+                      else
+                        if L.not (Verify.hasEntryCallFrame cc frame)
+                          then Left ("block " ++ showInt label ++ ": non-deferred demoted tail call requires an entry call frame")
+                          else
+                            let code = invoke env True target args []
+                                nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                                nextSites = case maybeSm of
+                                  Nothing -> revSites
+                                  Just smCtx ->
+                                    let desc = buildX86DemotedTailSite smCtx
+                                     in seq desc (desc : revSites)
+                             in seq nextAcc (seq nextSites (emitOpsFast ctx (EmitLoop frames lives sawCall nextSites nextAcc) more))
+                  else
+                    let code = invoke env True target args []
+                        nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
+                     in seq nextAcc (emitOpsFast ctx (EmitLoop frames lives sawCall revSites nextAcc) more)
+            inst : more -> case emitInst env acc inst of
+              Left err -> Left err
+              Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) more
+        )
     )
 
 emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [X64Inst] -> [MachineInst] -> Either String ([X64Inst], Bool)
 emitOps env hasDeferred label frames sawCall acc body =
-  emitOpsFast (EmitCtx env hasDeferred label (Ranges (Sparse IM.empty) emptyCrossings) IM.empty) (EmitLoop frames sawCall acc) body
+  case emitOpsFast (EmitCtx env hasDeferred label (Ranges (Sparse IM.empty) emptyCrossings) IM.empty Nothing) (EmitLoop frames [] sawCall [] acc) body of
+    Left err -> Left err
+    Right (rev, saw, _) -> Right (rev, saw)
 
-data EmitState = EmitState !Layout.Blocks !Int
+data EmitState = EmitState !Layout.Blocks !Int [SM.CallSiteDesc]
 
-emitBlockWith :: Ranges -> IntMap MachineBlock -> Env -> Bool -> IntMap [Frame] -> EmitState -> MachineBlock -> Either String EmitState
-emitBlockWith live blockMap env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) callBlocks) (MachineBlock label body _) =
+emitBlockWith :: Ranges -> IntMap MachineBlock -> Env -> Bool -> IntMap [Frame] -> Maybe (SiteBuildCtx, IntMap [IntSet]) -> EmitState -> MachineBlock -> Either String EmitState
+emitBlockWith live blockMap env hasDeferred transientMap maybeSmMap (EmitState (Layout.Blocks hops acc) callBlocks revSites) (MachineBlock label body _) =
   let start = XLabel label : acc
       ops = foldTests live hasDeferred body
       siteFrames = IM.findWithDefault [] label transientMap
-   in case emitOpsFast (EmitCtx env hasDeferred label live blockMap) (EmitLoop siteFrames False start) ops of
+      (maybeSm, siteLives) = case maybeSmMap of
+        Nothing -> (Nothing, [])
+        Just (smCtx, livesMap) -> (Just smCtx, IM.findWithDefault [] label livesMap)
+   in case emitOpsFast (EmitCtx env hasDeferred label live blockMap maybeSm) (EmitLoop siteFrames siteLives False revSites start) ops of
         Left err -> Left err
-        Right (rev, sawCall) ->
+        Right (rev, sawCall, nextSites) ->
           if hasDeferred && L.not sawCall && IM.member label transientMap
             then Left ("block " ++ showInt label ++ ": unexpected transient frame for call-free block")
             else
               let nextCount = if sawCall then callBlocks + 1 else callBlocks
                   finished = Layout.finishBlock hops rev
-               in seq nextCount (seq finished (Right (EmitState finished nextCount)))
+               in seq nextCount (seq finished (seq nextSites (Right (EmitState finished nextCount nextSites))))
 
 emitBlock :: Ranges -> Env -> Bool -> IntMap [Frame] -> EmitState -> MachineBlock -> Either String EmitState
 emitBlock live env hasDeferred transientMap state blk =
-  emitBlockWith live IM.empty env hasDeferred transientMap state blk
+  emitBlockWith live IM.empty env hasDeferred transientMap Nothing state blk
 
 -- Direct post-Alloc block summary for hot/cold layout ordering.
 -- Only recognizes proven runtime guard-failure edges (Bump.no, readyTest /
@@ -1679,8 +1781,20 @@ needsOverflowBlockMap blocks = case blocks of
   MachineBlock _ body _ : rest ->
     if endsWithOverflowOrBranch body then True else needsOverflowBlockMap rest
 
-emit :: Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
-emit live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ _ _ _ _) transientMap =
+hasCallSiteInBlocks :: Frame -> [MachineBlock] -> Bool
+hasCallSiteInBlocks frame blocks = case blocks of
+  [] -> False
+  MachineBlock _ body _ : rest ->
+    if hasCallInInsts body then True else hasCallSiteInBlocks frame rest
+  where
+    hasCallInInsts insts = case insts of
+      [] -> False
+      Call _ _ _ : _ -> True
+      Tail _ args : rest -> if L.not (canTail frame args) then True else hasCallInInsts rest
+      _ : rest -> hasCallInInsts rest
+
+emitCore :: Maybe LowFunction -> Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
+emitCore maybeLow live@(Ranges _ (Crossings acrossCall _ _)) fn@(MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ base offsets _ hasFP) transientMap =
   let hasDeferred = L.not (IM.null transientMap)
       env = Env cc alloc frame Nothing
       start = L.reverse (L.append (prologue frame) (receiveParams env params))
@@ -1689,14 +1803,48 @@ emit live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) fra
         if needsOverflowBlockMap blocks
           then IM.fromList (L.map (\b@(MachineBlock lbl _ _) -> (lbl, b)) blocks)
           else IM.empty
-   in case L.foldEither (emitBlockWith live blockMap env hasDeferred transientMap) (EmitState (Layout.Blocks IM.empty start) 0) ordered of
+      wantSm = case maybeLow of
+        Nothing -> False
+        Just _ -> hasDeferred || hasCallSiteInBlocks frame blocks
+      normFrameBytes = frameSize frame + 8
+      normSavedMask = saved
+      maybeSmMap = case maybeLow of
+        Just low ->
+          if L.not wantSm
+            then Nothing
+            else
+              let rk = SM.rootKindsOf low
+                  allocaSlots = SM.allocaSlotsOf base offsets
+                  smCtx = SiteBuildCtx rk normFrameBytes normSavedMask hasFP allocaSlots
+                  siteLives =
+                    if IS.null acrossCall
+                      then emptySiteLives blocks
+                      else case callsIn cc fn of
+                        Single singleLbl -> IM.singleton singleLbl [acrossCall]
+                        _ -> callSiteLiveThrough fn
+               in Just (smCtx, siteLives)
+        Nothing -> Nothing
+   in case L.foldEither (emitBlockWith live blockMap env hasDeferred transientMap maybeSmMap) (EmitState (Layout.Blocks IM.empty start) 0 []) ordered of
         Left err -> Left err
-        Right (EmitState rev callBlocks) ->
+        Right (EmitState rev callBlocks revSites) ->
           if hasDeferred && callBlocks /= IM.size transientMap
             then Left "transient frame map contains unknown block label"
             else case Layout.positionBranches (Layout.fallthrough (Layout.threadJumps rev)) of
               Left err -> Left err
-              Right code -> L.mapEither (\_ -> code) (Verify.verifyPositionedSaved cc saved hasDeferred code)
+              Right code -> case Verify.verifyPositionedSaved cc saved hasDeferred code of
+                Left err -> Left err
+                Right () ->
+                  if L.null revSites
+                    then Right code
+                    else
+                      let plan = SM.FunctionStackMapPlan hasDeferred hasFP False normFrameBytes normSavedMask (L.reverse revSites)
+                       in seq plan (Right (F.withStackMapPlan plan code))
+
+emit :: Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
+emit = emitCore Nothing
+
+emitWithStackMap :: LowFunction -> Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
+emitWithStackMap low = emitCore (Just low)
 
 data DeferPre = DeferPre !Int !Int !Bool !Bool !Bool
 
@@ -1974,6 +2122,10 @@ emitAssigned :: MachineFunction -> Assigned -> Either String F.Positioned
 emitAssigned fn (Assigned live (Plan alloc frame _ transient)) =
   emit live fn alloc frame transient
 
+emitAssignedWithStackMap :: LowFunction -> MachineFunction -> Assigned -> Either String F.Positioned
+emitAssignedWithStackMap low fn (Assigned live (Plan alloc frame _ transient)) =
+  emitWithStackMap low live fn alloc frame transient
+
 positionMachineWith :: CallingConv -> Verify.ReturnPolicy -> MachineFunction -> Either String F.Positioned
 positionMachineWith cc policy fn = L.bindEither (assignMachineWith cc policy fn) (emitAssigned fn)
 
@@ -1982,7 +2134,7 @@ lowerPositionedWith cc policy fn = case fn of
   LowFunction name _ _ _ _ ->
     L.mapLeft
       (\msg -> "native function " ++ name ++ ": " ++ msg)
-      (L.bindEither (Select.selectFunction fn) (positionMachineWith cc policy))
+      (L.bindEither (Select.selectFunction fn) (\m -> L.bindEither (assignMachineWith cc policy m) (emitAssignedWithStackMap fn m)))
 
 -- Production entrypoints enforce StrictReturns on BOTH ABISysV64 and ABIWin64:
 -- public functions have <= 1 return; private dual-return definitions, calls

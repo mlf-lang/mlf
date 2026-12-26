@@ -263,7 +263,7 @@ profilePositionedWith variant policy profile low = case low of
             case allocation of
               Left err -> failAt err
               Right plan -> do
-                let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedFor variant machine plan)
+                let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedForWithStackMap low variant machine plan)
                 finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
                 case finished of
                   Left err -> failAt err
