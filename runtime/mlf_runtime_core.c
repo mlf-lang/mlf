@@ -45,9 +45,11 @@ MLF_NOINLINE MLF_COLD void mlf_rt_verify_tag_deferred(const MlfObj *o) {
 
 static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large);
 static MLF_HOT void old_trace_env_hook(void *env_ptr);
+static MLF_NOINLINE void old_trace_ptr_array_hook(void *cells_ptr, size_t count);
 static void old_trace_completion_hook(void *ptr, uint32_t ckind);
 #define MLF_OLDGEN_TRACE_OBJ_FN old_trace_obj_hook
 #define MLF_OLDGEN_TRACE_ENV_FN old_trace_env_hook
+#define MLF_OLDGEN_TRACE_PTR_ARRAY_FN old_trace_ptr_array_hook
 #define MLF_OLDGEN_TRACE_COMPLETION_FN old_trace_completion_hook
 #include "mlf_oldgen.h"
 
@@ -965,7 +967,8 @@ static void nursery_print_stats(void) {
         " stack_overflows=%" PRIu64
         " pin_fallbacks=%" PRIu64
         " bypass_events=%" PRIu64
-        " bypass_bytes=%" PRIu64 "\n",
+        " bypass_bytes=%" PRIu64
+        " indirect_shortcircuits=%" PRIu64 "\n",
         nursery_stats.minor_gcs,
         total_alloc,
         nursery_stats.promoted_bytes,
@@ -991,7 +994,8 @@ static void nursery_print_stats(void) {
         nursery_stats.stack_overflows,
         nursery_stats.nursery_pin_fallbacks,
         nursery_stats.nursery_bypass_events,
-        nursery_stats.nursery_bypass_bytes);
+        nursery_stats.nursery_bypass_bytes,
+        old_stats.indirect_shortcircuits);
 }
 
 static size_t nursery_cap_blocks_for_max_heap(size_t max_heap_bytes) {
@@ -2751,11 +2755,256 @@ static inline void old_mark_val(const MlfValue *v) {
     old_mark_obj_ptr((const void *)((uintptr_t)v & ~(uintptr_t)8u));
 }
 
+/* Phase 1A (#495): Major-GC Old-Gen INDIRECT parent-slot short-circuiting.
+ * Strictly invoked ONLY on precise mutable heap/root slots (NEVER on
+ * conservative C stack or static_root_ranges words). Collapses bounded
+ * settled INDIRECT chains (tag == INDIRECT == 2), never touches BUSY/HOLE/
+ * THUNK/APPLICATION, preserves/upgrades canonical Bit-3 WHNF tagging, guards
+ * against cyclic/lasso chains, and never steps across an Old->Nursery edge so
+ * Old-Gen remset entries remain intact until the next Minor GC promotes them. */
+static MLF_NOINLINE MlfValue *old_resolve_and_mark_deferred(MlfValue *orig) {
+    uintptr_t orig_raw = (uintptr_t)orig;
+    uint8_t d0 = old_dir_get_slot_raw(orig_raw);
+    if (d0 == OLD_DIR_NONE) return orig;
+
+    if (d0 == OLD_DIR_CHUNK) {
+        size_t off = (size_t)(orig_raw & OLD_CHUNK_MASK);
+        if (off < OLD_CHUNK_HEADER_SIZE) return orig;
+        OldChunkHeader *ch = (OldChunkHeader *)(orig_raw & ~(uintptr_t)OLD_CHUNK_MASK);
+        if (MLF_UNLIKELY(old_verify >= 1)) {
+            const OldSpanMeta *sp = &ch->spans[off >> OLD_SPAN_SHIFT];
+            size_t vg = off >> OLD_GRANULE_SHIFT;
+            if (sp->state == OLD_SPAN_FREE || sp->kind != OLD_SPAN_OBJ) return orig;
+            if (!(ch->alloc_bits[vg >> 6] & (UINT64_C(1) << (vg & 63u)))) {
+                fprintf(stderr, "MLF_GC_VERIFY FAIL: old_resolve_and_mark_deferred unallocated obj %p\n",
+                        (const void *)orig_raw);
+                abort();
+            }
+        }
+        uint64_t w0 = nursery_read_u64((const void *)orig_raw);
+        if ((Tag)(uint8_t)w0 != INDIRECT) {
+            /* Non-INDIRECT (THUNK/APPLICATION/BUSY/HOLE): mark directly without
+             * touching ch->spans[] or doing a second directory lookup. */
+            size_t g = off >> OLD_GRANULE_SHIFT;
+            uint64_t mask = UINT64_C(1) << (g & 63u);
+            uint64_t *word = &ch->mark_bits[g >> 6];
+            if (!(*word & mask)) {
+                *word |= mask;
+                old_mark_push(orig_raw | (uintptr_t)OLD_SPAN_OBJ);
+            }
+            return orig;
+        }
+        MlfValue *next = ((const MlfObj *)orig_raw)->as.indirect;
+        if (!next || next == orig || is_nursery_ptr(next)) {
+            size_t g = off >> OLD_GRANULE_SHIFT;
+            uint64_t mask = UINT64_C(1) << (g & 63u);
+            uint64_t *word = &ch->mark_bits[g >> 6];
+            if (!(*word & mask)) {
+                *word |= mask;
+                old_mark_push(orig_raw | (uintptr_t)OLD_SPAN_OBJ);
+            }
+            return orig;
+        }
+        if (((uintptr_t)next & 15u) != 0u) {
+            /* Dominant 1-hop fast path: INDIRECT -> WHNF (base + 8) or immediate.
+             * Never even touches orig's ch->mark_bits cache line! */
+            ++old_stats.indirect_shortcircuits;
+            old_mark_obj_ptr((const void *)((uintptr_t)next & ~(uintptr_t)8u));
+            return next;
+        }
+        /* Multi-hop INDIRECT chain or deferred non-INDIRECT target. */
+        MlfValue *cur = next;
+        size_t hops = 1u;
+        while (hops < 64u) {
+            uintptr_t cbits = (uintptr_t)cur;
+            if (!cbits || (cbits & 15u) != 0u) break;
+            if (is_nursery_ptr(cur)) break;
+            uint8_t cd = old_dir_get_slot_raw(cbits);
+            if (cd == OLD_DIR_NONE) break;
+            if (cd == OLD_DIR_CHUNK) {
+                size_t coff = (size_t)(cbits & OLD_CHUNK_MASK);
+                if (coff < OLD_CHUNK_HEADER_SIZE) break;
+                if (MLF_UNLIKELY(old_verify >= 1)) {
+                    const OldChunkHeader *cch = (const OldChunkHeader *)(cbits & ~(uintptr_t)OLD_CHUNK_MASK);
+                    const OldSpanMeta *csp = &cch->spans[coff >> OLD_SPAN_SHIFT];
+                    size_t cg = coff >> OLD_GRANULE_SHIFT;
+                    if (csp->state == OLD_SPAN_FREE || csp->kind != OLD_SPAN_OBJ) break;
+                    if (!(cch->alloc_bits[cg >> 6] & (UINT64_C(1) << (cg & 63u)))) {
+                        fprintf(stderr, "MLF_GC_VERIFY FAIL: old_resolve_and_mark_deferred unallocated hop %p\n",
+                                (const void *)cbits);
+                        abort();
+                    }
+                }
+            } else {
+                const OldLargeHeader *hdr = old_large_find_enclosing(cbits);
+                if (!hdr || hdr->kind != OLD_SPAN_OBJ ||
+                    cbits != (uintptr_t)hdr + sizeof(OldLargeHeader)) break;
+            }
+            uint64_t cw0 = nursery_read_u64((const void *)cbits);
+            Tag ctag = (Tag)(uint8_t)cw0;
+            if (ctag != INDIRECT) {
+                if (ctag >= CLOSURE) cur = mlf_tag_whnf_const((const MlfObj *)cbits);
+                break;
+            }
+            MlfValue *cnext = ((const MlfObj *)cbits)->as.indirect;
+            if (!cnext || cnext == cur || is_nursery_ptr(cnext)) break;
+            cur = cnext;
+            ++hops;
+        }
+        if (hops >= 64u || cur == orig) {
+            size_t g = off >> OLD_GRANULE_SHIFT;
+            uint64_t mask = UINT64_C(1) << (g & 63u);
+            uint64_t *word = &ch->mark_bits[g >> 6];
+            if (!(*word & mask)) {
+                *word |= mask;
+                old_mark_push(orig_raw | (uintptr_t)OLD_SPAN_OBJ);
+            }
+            return orig;
+        }
+        ++old_stats.indirect_shortcircuits;
+        old_mark_val(cur);
+        return cur;
+    }
+
+    /* Cold OLD_DIR_LARGE deferred object (>16 KiB compact THUNK memoized to INDIRECT). */
+    OldLargeHeader *hdr0 = old_large_find_enclosing(orig_raw);
+    if (!hdr0 || hdr0->kind != OLD_SPAN_OBJ ||
+        orig_raw != (uintptr_t)hdr0 + sizeof(OldLargeHeader)) {
+        return orig;
+    }
+    if ((Tag)(uint8_t)nursery_read_u64((const void *)orig_raw) != INDIRECT) {
+        old_mark_large_hdr(hdr0);
+        return orig;
+    }
+    MlfValue *cur = orig;
+    size_t hops = 0u;
+    while (hops < 64u) {
+        uintptr_t cbits = (uintptr_t)cur;
+        if (!cbits || (cbits & 15u) != 0u) break;
+        if (is_nursery_ptr(cur)) break;
+        uint8_t cd = (hops == 0u) ? OLD_DIR_LARGE : old_dir_get_slot_raw(cbits);
+        if (cd == OLD_DIR_NONE) break;
+        if (cd == OLD_DIR_CHUNK) {
+            size_t coff = (size_t)(cbits & OLD_CHUNK_MASK);
+            if (coff < OLD_CHUNK_HEADER_SIZE) break;
+            if (MLF_UNLIKELY(old_verify >= 1)) {
+                const OldChunkHeader *cch = (const OldChunkHeader *)(cbits & ~(uintptr_t)OLD_CHUNK_MASK);
+                const OldSpanMeta *csp = &cch->spans[coff >> OLD_SPAN_SHIFT];
+                size_t cg = coff >> OLD_GRANULE_SHIFT;
+                if (csp->state == OLD_SPAN_FREE || csp->kind != OLD_SPAN_OBJ) break;
+                if (!(cch->alloc_bits[cg >> 6] & (UINT64_C(1) << (cg & 63u)))) {
+                    fprintf(stderr, "MLF_GC_VERIFY FAIL: old_resolve_and_mark_deferred unallocated large->chunk hop %p\n",
+                            (const void *)cbits);
+                    abort();
+                }
+            }
+        } else {
+            const OldLargeHeader *lh = (hops == 0u) ? hdr0 : old_large_find_enclosing(cbits);
+            if (!lh || lh->kind != OLD_SPAN_OBJ ||
+                cbits != (uintptr_t)lh + sizeof(OldLargeHeader)) break;
+        }
+        uint64_t cw0 = nursery_read_u64((const void *)cbits);
+        Tag ctag = (Tag)(uint8_t)cw0;
+        if (ctag != INDIRECT) {
+            if (hops > 0u && ctag >= CLOSURE) cur = mlf_tag_whnf_const((const MlfObj *)cbits);
+            break;
+        }
+        MlfValue *cnext = ((const MlfObj *)cbits)->as.indirect;
+        if (!cnext || cnext == cur || is_nursery_ptr(cnext)) break;
+        cur = cnext;
+        ++hops;
+    }
+    if (hops == 0u || hops >= 64u || cur == orig) {
+        old_mark_large_hdr(hdr0);
+        return orig;
+    }
+    ++old_stats.indirect_shortcircuits;
+    old_mark_val(cur);
+    return cur;
+}
+
+/* Hot-path slot tracer: avoids chained __builtin_expect (see HotColdSplitting
+ * note in mlf_oldgen.h). Immediates and canonical WHNF handles (bits & 15 != 0)
+ * cannot be INDIRECT and pay zero extra memory loads. */
+static inline void old_mark_val_slot(MlfValue **slot) {
+    MlfValue *v = *slot;
+    uintptr_t bits = (uintptr_t)v;
+    if ((bits & 15u) == 0u) {
+        if (bits) {
+            MlfValue *nv = old_resolve_and_mark_deferred(v);
+            if (nv != v) *slot = nv;
+        }
+        return;
+    }
+    old_mark_obj_ptr((const void *)(bits & ~(uintptr_t)8u));
+}
+
+static MLF_NOINLINE void old_mark_val_slot_outline(MlfValue **slot) {
+    old_mark_val_slot(slot);
+}
+
+static inline void old_store_env_slot_val(MlfEnv **slot, MlfValue *nv) {
+    _Static_assert(sizeof(MlfEnv *) == sizeof(MlfValue *),
+                   "MlfEnv* and MlfValue* pointer sizes must match");
+    MlfEnv *repr;
+    memcpy(&repr, &nv, sizeof repr);
+    *slot = repr;
+}
+
+static inline void old_mark_env_or_obj_slot(MlfEnv **slot) {
+    MlfEnv *e = *slot;
+    uintptr_t bits = (uintptr_t)e;
+    if (!bits || (bits & 7u) != 0u) return;
+    if ((bits & 15u) == 8u) {
+        /* Bit-3 WHNF single-capture MlfValue* (never MlfEnv*, never INDIRECT). */
+        old_mark_obj_ptr((const void *)(bits - 8u));
+        return;
+    }
+    if (bits - old_min_addr >= old_addr_span) return;
+    uint8_t d = old_dir_get_slot_raw(bits);
+    if (d == OLD_DIR_CHUNK) {
+        size_t off = (size_t)(bits & OLD_CHUNK_MASK);
+        if (off < OLD_CHUNK_HEADER_SIZE) return;
+        OldChunkHeader *ch = (OldChunkHeader *)(bits & ~(uintptr_t)OLD_CHUNK_MASK);
+        const OldSpanMeta *sp = &ch->spans[off >> OLD_SPAN_SHIFT];
+        if (sp->kind == OLD_SPAN_OBJ) {
+            MlfValue *orig = (MlfValue *)e;
+            MlfValue *nv = old_resolve_and_mark_deferred(orig);
+            if (nv != orig) old_store_env_slot_val(slot, nv);
+            return;
+        }
+        size_t g = off >> OLD_GRANULE_SHIFT;
+        uint64_t mask = UINT64_C(1) << (g & 63u);
+        uint64_t *word = &ch->mark_bits[g >> 6];
+        if (*word & mask) return;
+        *word |= mask;
+        MLF_PREFETCH_R((const void *)bits);
+        old_mark_push(bits | (uintptr_t)sp->kind);
+    } else if (d == OLD_DIR_LARGE) {
+        OldLargeHeader *hdr = old_large_find_enclosing(bits);
+        if (!hdr || bits != (uintptr_t)hdr + sizeof(OldLargeHeader)) return;
+        if (hdr->kind == OLD_SPAN_OBJ) {
+            MlfValue *orig = (MlfValue *)e;
+            MlfValue *nv = old_resolve_and_mark_deferred(orig);
+            if (nv != orig) old_store_env_slot_val(slot, nv);
+        } else {
+            old_mark_large_hdr(hdr);
+        }
+    }
+}
+
 static MLF_HOT void old_trace_env_hook(void *env_ptr) {
     MlfEnv *e = (MlfEnv *)env_ptr;
     size_t n = env_count(e);
     for (size_t i = 0; i < n; ++i) {
-        old_mark_val(e->slots[i]);
+        old_mark_val_slot(&e->slots[i]);
+    }
+}
+
+static MLF_NOINLINE void old_trace_ptr_array_hook(void *cells_ptr, size_t count) {
+    MlfValue **cells = (MlfValue **)cells_ptr;
+    for (size_t i = 0; i < count; ++i) {
+        old_mark_val_slot(&cells[i]);
     }
 }
 
@@ -2773,28 +3022,29 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
         /* P0-4 exact 5-tag leaf whitelist */
         break;
     case BUSY: {
+        /* BUSY.as.indirect is the force_spine update-stack link (never INDIRECT). */
         old_mark_val_outline(v->as.indirect);
         size_t n = (size_t)v->aux;
         if (n > 0u) {
-            MlfValue *const *slots = compact_slots_const(v);
-            for (size_t i = 0; i < n; ++i) old_mark_val_outline(slots[i]);
+            MlfValue **slots = compact_slots_ptr(v);
+            for (size_t i = 0; i < n; ++i) old_mark_val_slot_outline(&slots[i]);
         }
         break;
     }
     case NATIVE_IO:
     case NATIVE_IO_VALUE:
-        old_mark_env_or_obj_ptr(v->as.closure.env);
+        old_mark_env_or_obj_slot(&v->as.closure.env);
         break;
     case CALL_STACK:
-        old_mark_val_outline(v->as.application.function);
-        old_mark_val_outline(v->as.application.argument);
+        old_mark_val_slot_outline(&v->as.application.function);
+        old_mark_val_slot_outline(&v->as.application.argument);
         break;
     case CONSTRUCTOR:
         old_mark_env_ptr(v->as.constructor.fields);
         break;
     case CONSTRUCTOR_WIDE: {
         WideConstructor *wc = (WideConstructor *)v;
-        for (size_t i = 0; i < (size_t)wc->count; ++i) old_mark_val_outline(wc->fields[i]);
+        for (size_t i = 0; i < (size_t)wc->count; ++i) old_mark_val_slot_outline(&wc->fields[i]);
         break;
     }
     case PRIMITIVE:
@@ -2802,8 +3052,8 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
         old_mark_env_ptr(v->as.primitive.arguments);
         break;
     case ACTION:
-        old_mark_val_outline(v->as.action.first);
-        old_mark_val_outline(v->as.action.second);
+        old_mark_val_slot_outline(&v->as.action.first);
+        old_mark_val_slot_outline(&v->as.action.second);
         break;
     case INT_ARRAY:
     case ST_ARRAY:
@@ -2821,9 +3071,9 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
-        old_mark_val_outline(v->as.array_write.array);
-        old_mark_val_outline(v->as.array_write.index);
-        old_mark_val_outline(v->as.array_write.entry);
+        old_mark_val_slot_outline(&v->as.array_write.array);
+        old_mark_val_slot_outline(&v->as.array_write.index);
+        old_mark_val_slot_outline(&v->as.array_write.entry);
         break;
     case INT_TABLE: {
         khash_t(mlf_int) *t = v->as.int_table;
@@ -2862,7 +3112,7 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
     case IO_CATCH_FRAME:
     case IO_ASYNC_FINISH_FRAME:
     case IO_HANDLER_FRAME:
-        old_mark_val_outline(v->as.indirect);
+        old_mark_val_slot_outline(&v->as.indirect);
         break;
     default:
         fprintf(stderr, "Runtime: FATAL unknown tag %d in old_trace_obj_hook at %p\n",
@@ -2874,11 +3124,11 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
 static MLF_NOINLINE void old_trace_nonpacked(MlfObj *v) {
     switch (v->tag) {
     case APPLICATION:
-        old_mark_val(v->as.application.function);
-        old_mark_val(v->as.application.argument);
+        old_mark_val_slot(&v->as.application.function);
+        old_mark_val_slot(&v->as.application.argument);
         return;
     case INDIRECT:
-        old_mark_val(v->as.indirect);
+        old_mark_val_slot(&v->as.indirect);
         return;
     case STRING:
         old_mark_raw_leaf(v->as.string.bytes);
@@ -2889,14 +3139,14 @@ static MLF_NOINLINE void old_trace_nonpacked(MlfObj *v) {
     case CLOSURE:
     case THUNK:
         if (v->aux) {
-            MlfValue *const *slots = compact_slots_const(v);
-            for (size_t i = 0, n = v->aux; i < n; ++i) old_mark_val(slots[i]);
+            MlfValue **slots = compact_slots_ptr(v);
+            for (size_t i = 0, n = v->aux; i < n; ++i) old_mark_val_slot(&slots[i]);
         } else {
-            old_mark_env_or_obj_ptr(v->as.closure.env);
+            old_mark_env_or_obj_slot(&v->as.closure.env);
         }
         return;
     case CLOSURE_MULTI:
-        old_mark_env_or_obj_ptr(v->as.closure_multi.env);
+        old_mark_env_or_obj_slot(&v->as.closure_multi.env);
         return;
     case HOLE:
     case INTEGER:
@@ -2922,9 +3172,9 @@ static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_l
         old_trace_nonpacked((MlfObj *)obj_ptr);
         return;
     }
-    MlfValue *const *fields = ctor_fields_const((const MlfObj *)obj_ptr);
+    MlfValue **fields = ctor_fields_ptr((MlfObj *)obj_ptr);
     size_t n = mlf_packed_ctor_arity_from_w0(w0);
-    for (size_t i = 0; i < n; ++i) old_mark_val(fields[i]);
+    for (size_t i = 0; i < n; ++i) old_mark_val_slot(&fields[i]);
 }
 
 static void old_trace_completion_hook(void *ptr, uint32_t ckind) {
@@ -2971,11 +3221,11 @@ static void old_trace_roots_hook(void) {
     }
     /* 2. Active continuation stacks */
     for (Stack *s = active_stacks; s; s = s->next) {
-        for (size_t i = 0; i < s->count; ++i) old_mark_val(s->items[i]);
+        for (size_t i = 0; i < s->count; ++i) old_mark_val_slot(&s->items[i]);
     }
     /* 3. Explicit native root frames */
     for (MlfRoots *r = native_roots; r; r = r->previous) {
-        for (uint64_t i = 0; i < r->count; ++i) old_mark_val(r->values[i]);
+        for (uint64_t i = 0; i < r->count; ++i) old_mark_val_slot(&r->values[i]);
     }
     /* 4. Live Nursery blocks (ACTIVE/PINNED/TENURED): exact walk via start_bits.
      * NOTE: Do NOT trace remset* here — P0-1 weak-prunes dead owners post-mark! */

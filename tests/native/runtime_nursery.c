@@ -5871,6 +5871,544 @@ static NOINLINE void test39_byte_array_inline_pin_promote_and_mutate(void) {
     }
 }
 
+/* --- Test 40: #495 Phase 1A Major-GC Old-Gen INDIRECT parent-slot short-circuiting --- */
+static MlfValue *t40_const_thunk_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return (MlfValue *)rd_ptr_at(env, 8u);
+}
+
+static MlfValue *t40_single_cap_closure_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    MlfValue *v = NULL;
+    memcpy(&v, &env, sizeof v);
+    return mlf_force(v);
+}
+
+static MlfValue *t40_large_imm_thunk_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return (MlfValue *)rd_ptr_at(env, 8u);
+}
+
+static MlfValue *t40_compact_closure_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return mlf_force((MlfValue *)rd_ptr_at(env, 8u));
+}
+
+static MlfValue *t40_busy_thunk_target;
+static MlfValue *t40_busy_thunk_self_parent;
+static MlfValue *t40_busy_thunk_ind_parent;
+static MlfValue *t40_busy_thunk_orig;
+static MlfValue *t40_busy_thunk_outer;
+static int t40_busy_callback_ran;
+
+static MlfValue *t40_busy_outer_thunk_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return (MlfValue *)rd_ptr_at(env, 8u);
+}
+
+static MlfValue *t40_busy_gc_thunk_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    /* Currently executing thunk cell is tag == BUSY (1) with compact capture env->slots[0]
+     * and non-NULL BUSY.as.indirect pointing to enclosing BUSY outer thunk.
+     * Trigger Major GC mid-force:
+     *  - Direct parent -> BUSY must NOT rewrite BUSY or follow BUSY.as.indirect.
+     *  - Ind -> BUSY may collapse Ind to BUSY (base + 0), stopping at BUSY.
+     *  - Compact capture slot inside BUSY pointing to an Old-Gen INDIRECT collapses to target. */
+    MlfValue *th = t40_busy_thunk_orig;
+    require((((uintptr_t)th & 15u) == 0u) && (uint8_t)rd_u64_at(untag_val(th), 0u) == 1u,
+            "t40 BUSY thunk must have tag==1 mid-force");
+    require(rd_ptr_at(untag_val(th), 8u) == (void *)t40_busy_thunk_outer &&
+            t40_busy_thunk_outer != NULL,
+            "t40 BUSY.as.indirect must hold non-NULL outer BUSY predecessor");
+    mlf_gc_collect();
+    require(mlf_field(t40_busy_thunk_self_parent, 0) == th,
+            "t40 direct parent of BUSY must stay pointing to BUSY");
+    require((uint8_t)rd_u64_at(untag_val(th), 0u) == 1u,
+            "t40 BUSY tag must remain intact across Major GC");
+    require(rd_ptr_at(untag_val(th), 8u) == (void *)t40_busy_thunk_outer,
+            "t40 BUSY.as.indirect predecessor link must stay intact across Major GC");
+    require(mlf_field(t40_busy_thunk_ind_parent, 0) == th,
+            "t40 Ind->BUSY must collapse to BUSY (base+0) without chasing BUSY.as.indirect");
+    MlfValue *cap = (MlfValue *)rd_ptr_at(env, 8u);
+    require(cap == t40_busy_thunk_target && (((uintptr_t)cap & 15u) == 8u),
+            "t40 BUSY compact capture INDIRECT must short-circuit to WHNF target");
+    t40_busy_callback_ran = 1;
+    return cap;
+}
+
+static NOINLINE void t40_build_multihop_and_all_parents(void) {
+    /* 1. Promote target + 5-hop HOLE chain + all parent containers to Old-Gen first. */
+    MlfValue *target = mlf_constructor2(400, mk_small(401), mk_small(402));
+    MlfValue *wide_target = mlf_constructor_new(401, 2100); /* >16 KiB OLD_DIR_LARGE WHNF */
+    for (uint64_t i = 0; i < 2100u; ++i) {
+        wr_ptr_at(untag_val(wide_target), 16u + (size_t)i * sizeof(MlfValue *), mk_small((int64_t)i));
+    }
+
+    MlfValue *h[5];
+    for (int i = 0; i < 5; ++i) h[i] = mlf_hole();
+    MlfValue *h_imm = mlf_hole();
+    MlfValue *h_imm2 = mlf_hole();
+    MlfValue *h_def = mlf_hole();
+    MlfValue *h_large = mlf_hole();
+
+    MlfValue *def_thunk = mlf_thunk_new(t40_const_thunk_cb, 1);
+    wr_ptr_at(untag_val(def_thunk), 16u, target);
+
+    /* Parents covering every mutable slot kind: */
+    MlfValue *p_ctor1 = mlf_constructor1(410, h[0]);
+    MlfValue *p_ctor2 = mlf_constructor2(411, h[0], h_imm);
+    MlfValue *p_wide = mlf_constructor_new(412, 260);
+    for (uint64_t i = 0; i < 260u; ++i) {
+        wr_ptr_at(untag_val(p_wide), 16u + (size_t)i * sizeof(MlfValue *),
+                  (i == 0u) ? h[0] : (i == 259u) ? h_large : mk_small((int64_t)i));
+    }
+    MlfEnv *env = mlf_env_new(3);
+    mlf_env_set(env, 0, h[0]);
+    mlf_env_set(env, 1, h_imm);
+    mlf_env_set(env, 2, h_def);
+    MlfValue *p_env_cl = mlf_closure(t40_compact_closure_cb, env);
+    /* Single-capture CLOSURE (aux == 0, as.closure.env holds MlfValue* directly):
+     * cover BOTH WHNF target and odd tagged SmallInt immediate (no unaligned cast UB!). */
+    MlfValue *p_single_cl = mlf_closure(t40_single_cap_closure_cb, (MlfEnv *)h[0]);
+    MlfValue *p_single_cl_imm = mlf_closure(t40_single_cap_closure_cb, (MlfEnv *)h_imm);
+    /* >16 KiB OLD_DIR_LARGE compact THUNK (2,100 captures) that memoizes to SmallInt(4242)
+     * and exercises OLD_DIR_LARGE -> OLD_DIR_CHUNK -> SmallInt short-circuiting. */
+    MlfValue *large_src_th = mlf_thunk_new(t40_large_imm_thunk_cb, 2100);
+    for (uint64_t i = 0; i < 2100u; ++i) {
+        wr_ptr_at(untag_val(large_src_th), 16u + (size_t)i * sizeof(MlfValue *),
+                  (i == 0u) ? mk_small(4242) : mk_small((int64_t)i));
+    }
+    MlfValue *p_large_src = mlf_constructor1(413, large_src_th);
+    MlfValue *p_single_cl_large = mlf_closure(t40_single_cap_closure_cb, (MlfEnv *)large_src_th);
+    /* Compact-capture CLOSURE (aux == 2) */
+    MlfValue *p_compact_cl = mlf_closure_new(t40_compact_closure_cb, 2);
+    wr_ptr_at(untag_val(p_compact_cl), 16u, h[0]);
+    wr_ptr_at(untag_val(p_compact_cl), 24u, h_def);
+    /* APPLICATION */
+    MlfValue *p_app = mlf_application(h[0], h_imm);
+    /* ST_ARRAY (small OLD_SPAN_PTR_ARRAY + large >16 KiB OLD_SPAN_PTR_ARRAY) */
+    MlfValue *p_arr_small = mlf_st_new_array(mk_small(4), mk_small(0));
+    mlf_st_write_array(p_arr_small, mk_small(1), h[0]);
+    mlf_st_write_array(p_arr_small, mk_small(2), h_imm);
+    mlf_st_write_array(p_arr_small, mk_small(3), h_def);
+    MlfValue *p_arr_large = mlf_st_new_array(mk_small(2200), mk_small(0));
+    mlf_st_write_array(p_arr_large, mk_small(0), h[0]);
+    mlf_st_write_array(p_arr_large, mk_small(2199), h_large);
+
+    g_roots[0] = target;
+    g_roots[1] = wide_target;
+    g_roots[2] = def_thunk;
+    g_roots[3] = p_ctor1;
+    g_roots[4] = p_ctor2;
+    g_roots[5] = p_wide;
+    g_roots[6] = p_env_cl;
+    g_roots[7] = p_single_cl;
+    g_roots[8] = p_compact_cl;
+    g_roots[9] = p_app;
+    g_roots[10] = p_arr_small;
+    g_roots[11] = p_arr_large;
+    for (int i = 0; i < 5; ++i) g_roots[12 + i] = h[i];
+    g_roots[17] = h_imm;
+    g_roots[18] = h_imm2;
+    g_roots[19] = h_def;
+    g_roots[20] = h_large;
+    g_roots[21] = p_single_cl_imm;
+    g_roots[22] = p_large_src;
+    g_roots[23] = p_single_cl_large;
+    g_roots[24] = large_src_th;
+}
+
+static NOINLINE void t40_wire_oldgen_chains(void) {
+    /* Everything is now in Old-Gen; wire HOLE -> INDIRECT in-place in Old-Gen. */
+    MlfValue *target = g_roots[0];
+    MlfValue *wide_target = g_roots[1];
+    MlfValue *def_thunk = g_roots[2];
+    for (int i = 0; i < 4; ++i) mlf_fill(g_roots[12 + i], g_roots[12 + i + 1]);
+    mlf_fill(g_roots[16], target);
+    mlf_fill(g_roots[17], g_roots[18]);
+    mlf_fill(g_roots[18], mk_small(4242));
+    mlf_fill(g_roots[19], def_thunk);
+    mlf_fill(g_roots[20], wide_target);
+    /* Memoize >16 KiB OLD_DIR_LARGE THUNK directly to SmallInt(4242) in Old-Gen. */
+    require(mlf_force(g_roots[24]) == mk_small(4242), "t40 large_src_th memoizes to SmallInt(4242)");
+    /* Drop direct static roots to the 10 INDIRECT shells so ONLY parent slots hold them. */
+    for (int i = 12; i <= 20; ++i) g_roots[i] = NULL;
+    g_roots[24] = NULL;
+}
+
+static NOINLINE void t40_test_c_stack_pin_body(void) {
+    MlfValue * volatile stack_ind = mlf_field(g_roots[0], 0);
+    MlfValue *target = g_roots[1];
+    require(stack_ind != target && (((uintptr_t)stack_ind & 15u) == 0u) &&
+            (uint8_t)rd_u64_at(untag_val(stack_ind), 0u) == 2u,
+            "t40 stack_ind must start as Old-Gen INDIRECT");
+    mlf_gc_collect();
+    /* Conservative C stack slot MUST NOT be rewritten, and stack_ind MUST remain live! */
+    require((((uintptr_t)stack_ind & 15u) == 0u) &&
+            (uint8_t)rd_u64_at(untag_val(stack_ind), 0u) == 2u &&
+            rd_ptr_at(untag_val(stack_ind), 8u) == (void *)target &&
+            mlf_force(stack_ind) == target,
+            "t40 conservative C stack INDIRECT must stay pinned and intact");
+    /* Parent heap slot MUST have been short-circuited in-place to WHNF target even while C stack pins INDIRECT. */
+    require(mlf_field(g_roots[0], 0) == target,
+            "t40 heap parent must short-circuit even while C stack pins INDIRECT");
+}
+
+static NOINLINE void t40_setup_c_stack_pin(void) {
+    MlfValue *target = mlf_constructor1(420, mk_small(777));
+    MlfValue *h = mlf_hole();
+    MlfValue *parent = mlf_constructor1(421, h);
+    g_roots[0] = parent;
+    g_roots[1] = target;
+    g_roots[2] = h;
+}
+
+static NOINLINE void t40_setup_busy_test(void) {
+    MlfValue *target = mlf_constructor1(430, mk_small(999));
+    MlfValue *h_cap = mlf_hole();
+    MlfValue *th = mlf_thunk_new(t40_busy_gc_thunk_cb, 1);
+    wr_ptr_at(untag_val(th), 16u, h_cap);
+    MlfValue *outer_th = mlf_thunk_new(t40_busy_outer_thunk_cb, 1);
+    wr_ptr_at(untag_val(outer_th), 16u, th);
+    MlfValue *h_to_th = mlf_hole();
+    MlfValue *p_self = mlf_constructor1(431, th);
+    MlfValue *p_ind = mlf_constructor1(432, h_to_th);
+    g_roots[0] = target;
+    g_roots[1] = h_cap;
+    g_roots[2] = th;
+    g_roots[3] = h_to_th;
+    g_roots[4] = p_self;
+    g_roots[5] = p_ind;
+    g_roots[6] = outer_th;
+}
+
+static NOINLINE void t40_setup_cycles_and_long_chain(void) {
+    /* 1-cycle (self), 2-cycle (a<->b), lasso (lead->c1->c2->c1), and 70-hop acyclic chain. */
+    MlfValue *c_self = mlf_hole();
+    MlfValue *c2a = mlf_hole();
+    MlfValue *c2b = mlf_hole();
+    MlfValue *lasso_lead = mlf_hole();
+    MlfValue *lasso1 = mlf_hole();
+    MlfValue *lasso2 = mlf_hole();
+    MlfValue *long_target = mlf_constructor1(440, mk_small(7070));
+    MlfValue *long_head = mlf_hole();
+    MlfValue *long_prev = long_head;
+    MlfEnv *long_keep = mlf_env_new(70);
+    mlf_env_set(long_keep, 0, long_head);
+    for (int i = 1; i < 70; ++i) {
+        MlfValue *nxt = mlf_hole();
+        mlf_env_set(long_keep, (uint64_t)i, nxt);
+        long_prev = nxt;
+    }
+    (void)long_prev;
+    g_roots[0] = mlf_constructor1(441, c_self);
+    g_roots[1] = mlf_constructor1(442, c2a);
+    g_roots[2] = mlf_constructor1(443, lasso_lead);
+    g_roots[3] = mlf_constructor1(444, long_head);
+    g_roots[4] = long_target;
+    g_roots[5] = c_self;
+    g_roots[6] = c2a;
+    g_roots[7] = c2b;
+    g_roots[8] = lasso_lead;
+    g_roots[9] = lasso1;
+    g_roots[10] = lasso2;
+    g_roots[11] = mlf_closure(t40_compact_closure_cb, long_keep);
+}
+
+static NOINLINE void t40_setup_nursery_target_remset(void) {
+    MlfValue *h = mlf_hole();
+    MlfValue *parent = mlf_constructor1(450, h);
+    g_roots[0] = parent;
+    g_roots[1] = h;
+}
+
+static NOINLINE void t40_fill_nursery_target_and_major(void) {
+    /* h is already in Old-Gen; allocate a fresh Nursery WHNF target, pin it on
+     * the C stack so Minor GC keeps it in BLOCK_PINNED, and wire Old->Nursery. */
+    const uintptr_t mask = (uintptr_t)UINT64_C(0x5A5A5A5A5A5A5A5A);
+    MlfValue * volatile pin_target = mlf_constructor2(451, mk_small(555), mk_small(666));
+    if (mlf_nursery_span != 0) {
+        require(is_nursery_addr(pin_target), "t40 fresh target must reside in Nursery");
+    }
+    MlfValue *h = g_roots[1];
+    uintptr_t h_masked = (uintptr_t)h ^ mask;
+    mlf_fill(h, pin_target);
+    h = NULL;
+    g_roots[1] = NULL; /* ONLY parent->field[0] -> h -> pin_target keeps h alive */
+    /* Real mlf_gc_collect(): pre-minor pins pin_target in BLOCK_PINNED, then
+     * Major GC runs while Old-Gen h->as.indirect still points into Nursery! */
+    mlf_gc_collect();
+    if (mlf_nursery_span != 0) {
+        require(is_nursery_addr(pin_target), "t40 pin_target must stay in BLOCK_PINNED");
+        /* Parent MUST NOT have been rewritten to Nursery pin_target (would break remset!). */
+        require(((uintptr_t)mlf_field(g_roots[0], 0) ^ mask) == h_masked,
+                "t40 Old-Gen INDIRECT->Nursery must NOT bypass into parent without remset");
+    }
+}
+
+static NOINLINE void t40_setup_overflow_fan(void) {
+    MlfEnv *parents = mlf_env_new(64);
+    MlfEnv *targets = mlf_env_new(64);
+    MlfEnv *holes = mlf_env_new(64);
+    for (uint64_t i = 0; i < 64u; ++i) {
+        MlfValue *t = mlf_constructor1(460, mk_small((int64_t)(1000 + i)));
+        MlfValue *h = mlf_hole();
+        MlfValue *p = mlf_constructor1(461, h);
+        mlf_env_set(targets, i, t);
+        mlf_env_set(holes, i, h);
+        mlf_env_set(parents, i, p);
+    }
+    g_roots[0] = mlf_closure(t40_compact_closure_cb, parents);
+    g_roots[1] = mlf_closure(t40_compact_closure_cb, targets);
+    g_roots[2] = mlf_closure(t40_compact_closure_cb, holes);
+}
+
+static NOINLINE void test40_phase1a_major_gc_indirect_shortcircuit(void) {
+    /* 1. Multi-hop chains across all mutable slot types + exact MlfRoots + live-byte reclamation. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+
+    t40_build_multihop_and_all_parents();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test(); /* promote all HOLEs and parents to Old-Gen */
+    MlfValue *h0_before = g_roots[12];
+    t40_wire_oldgen_chains();
+    scrub_stack_16kb();
+
+    /* Also register an exact MlfRoots slot holding h0_before. */
+    MlfValue *exact_roots[1] = { h0_before };
+    MlfRoots frame;
+    mlf_roots_enter(&frame, 1, exact_roots);
+
+    MlfValue *target = g_roots[0];
+    MlfValue *wide_target = g_roots[1];
+    MlfValue *def_thunk = g_roots[2];
+
+    /* Confirm parents still hold INDIRECT before Major GC. */
+    require(mlf_field(g_roots[3], 0) == h0_before, "t40 pre-GC ctor1 holds INDIRECT");
+    require(mlf_st_read_array(g_roots[10], mk_small(1)) == h0_before, "t40 pre-GC st_array holds INDIRECT");
+    require(exact_roots[0] == h0_before, "t40 pre-GC MlfRoots holds INDIRECT");
+    h0_before = NULL; /* clear local C stack var so h0 is not C-stack-pinned! */
+    scrub_stack_16kb();
+
+    mlf_gc_collect();
+
+    require(exact_roots[0] == target && (((uintptr_t)exact_roots[0] & 15u) == 8u),
+            "t40 MlfRoots slot short-circuited to WHNF target");
+    mlf_roots_leave(&frame);
+
+    require(mlf_field(g_roots[3], 0) == target, "t40 CONSTRUCTOR_PACKED(1) short-circuited");
+    require(mlf_field(g_roots[4], 0) == target && mlf_field(g_roots[4], 1) == mk_small(4242),
+            "t40 CONSTRUCTOR_PACKED(2) WHNF + immediate short-circuited");
+    require(mlf_field(g_roots[5], 0) == target && mlf_field(g_roots[5], 259) == wide_target,
+            "t40 CONSTRUCTOR_WIDE short-circuited (small + large target)");
+    {
+        MlfEnv *env = (MlfEnv *)rd_ptr_at(untag_val(g_roots[6]), 16u);
+        require(mlf_env_get(env, 0) == target &&
+                mlf_env_get(env, 1) == mk_small(4242) &&
+                mlf_env_get(env, 2) == def_thunk &&
+                (((uintptr_t)mlf_env_get(env, 2) & 15u) == 0u),
+                "t40 MlfEnv slots short-circuited (WHNF, immediate, deferred THUNK)");
+    }
+    require(rd_ptr_at(untag_val(g_roots[7]), 16u) == (void *)target,
+            "t40 single-capture CLOSURE.env short-circuited (WHNF)");
+    require(rd_ptr_at(untag_val(g_roots[21]), 16u) == (void *)mk_small(4242) &&
+            mlf_apply1(g_roots[21], mk_small(0)) == mk_small(4242),
+            "t40 single-capture CLOSURE.env -> Old-Gen INDIRECT -> SmallInt(4242)");
+    require(mlf_field(g_roots[22], 0) == mk_small(4242) &&
+            rd_ptr_at(untag_val(g_roots[23]), 16u) == (void *)mk_small(4242) &&
+            mlf_apply1(g_roots[23], mk_small(0)) == mk_small(4242),
+            "t40 >16KiB OLD_DIR_LARGE THUNK memoized to SmallInt short-circuited (ctor + single-cap)");
+    require(rd_ptr_at(untag_val(g_roots[8]), 16u) == (void *)target &&
+            rd_ptr_at(untag_val(g_roots[8]), 24u) == (void *)def_thunk,
+            "t40 compact CLOSURE captures short-circuited");
+    require(rd_ptr_at(untag_val(g_roots[9]), 8u) == (void *)target &&
+            rd_ptr_at(untag_val(g_roots[9]), 16u) == (void *)mk_small(4242),
+            "t40 APPLICATION function+argument short-circuited");
+    require(mlf_st_read_array(g_roots[10], mk_small(1)) == target &&
+            mlf_st_read_array(g_roots[10], mk_small(2)) == mk_small(4242) &&
+            mlf_st_read_array(g_roots[10], mk_small(3)) == def_thunk,
+            "t40 small ST_ARRAY short-circuited");
+    require(mlf_st_read_array(g_roots[11], mk_small(0)) == target &&
+            mlf_st_read_array(g_roots[11], mk_small(2199)) == wide_target,
+            "t40 large >16KiB ST_ARRAY short-circuited");
+    /* Verify deferred THUNK target still forces cleanly and then short-circuits on next GC,
+     * and single-capture SmallInt closures survive a 2nd Major GC cleanly. */
+    require(mlf_force(def_thunk) == target, "t40 deferred THUNK forces cleanly to target");
+    g_roots[2] = NULL;
+    scrub_stack_16kb();
+    size_t live_before_th_sweep = mlf_gc_live_bytes();
+    mlf_gc_collect();
+    require(mlf_st_read_array(g_roots[10], mk_small(3)) == target,
+            "t40 newly memoized Old-Gen THUNK short-circuited on next Major GC");
+    require(rd_ptr_at(untag_val(g_roots[21]), 16u) == (void *)mk_small(4242) &&
+            mlf_apply1(g_roots[21], mk_small(0)) == mk_small(4242) &&
+            rd_ptr_at(untag_val(g_roots[23]), 16u) == (void *)mk_small(4242) &&
+            mlf_apply1(g_roots[23], mk_small(0)) == mk_small(4242),
+            "t40 single-capture SmallInt closures intact after 2nd Major GC");
+    require(mlf_gc_live_bytes() + 32u <= live_before_th_sweep,
+            "t40 reclaimed memoized Old-Gen THUNK shell reduced live_bytes");
+
+    /* 2. Conservative C stack root pinning INDIRECT vs heap parent rewriting + reclamation. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    t40_setup_c_stack_pin();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_fill(g_roots[2], g_roots[1]);
+    g_roots[2] = NULL;
+    scrub_stack_16kb();
+    t40_test_c_stack_pin_body();
+    size_t live_while_pinned = mlf_gc_live_bytes();
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    require(mlf_field(g_roots[0], 0) == g_roots[1],
+            "t40 heap parent must short-circuit once C stack unpins INDIRECT");
+    require(mlf_gc_live_bytes() + 32u <= live_while_pinned,
+            "t40 C-stack-pinned INDIRECT must sweep on next GC after frame returns");
+
+    /* 3. BUSY (black-hole with non-NULL predecessor) must NEVER be short-circuited mid-force. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    t40_setup_busy_test();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_fill(g_roots[1], g_roots[0]); /* h_cap -> target */
+    mlf_fill(g_roots[3], g_roots[2]); /* h_to_th -> th */
+    t40_busy_thunk_target = g_roots[0];
+    t40_busy_thunk_orig = g_roots[2];
+    t40_busy_thunk_self_parent = g_roots[4];
+    t40_busy_thunk_ind_parent = g_roots[5];
+    t40_busy_thunk_outer = g_roots[6];
+    t40_busy_callback_ran = 0;
+    g_roots[1] = g_roots[2] = g_roots[3] = NULL;
+    scrub_stack_16kb();
+    MlfValue *res = mlf_force(t40_busy_thunk_outer);
+    require(t40_busy_callback_ran == 1 && res == t40_busy_thunk_target,
+            "t40 nested BUSY thunk callback completed and returned target");
+    t40_busy_thunk_orig = NULL;
+    t40_busy_thunk_outer = NULL;
+    t40_busy_thunk_self_parent = NULL;
+    t40_busy_thunk_ind_parent = NULL;
+    g_roots[6] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    require(mlf_field(g_roots[4], 0) == g_roots[0] && mlf_field(g_roots[5], 0) == g_roots[0],
+            "t40 settled BUSY->INDIRECT short-circuited on post-force Major GC");
+    t40_busy_thunk_target = NULL;
+
+    /* 4. Self-loop, 2-cycle, lasso, and >64-hop (70-hop) acyclic chain. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    t40_setup_cycles_and_long_chain();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    const uintptr_t cyc_mask = (uintptr_t)UINT64_C(0x5A5A5A5A5A5A5A5A);
+    uintptr_t m_cself = (uintptr_t)g_roots[5] ^ cyc_mask;
+    uintptr_t m_c2a = (uintptr_t)g_roots[6] ^ cyc_mask;
+    uintptr_t m_c2b = (uintptr_t)g_roots[7] ^ cyc_mask;
+    uintptr_t m_llead = (uintptr_t)g_roots[8] ^ cyc_mask;
+    uintptr_t m_l1 = (uintptr_t)g_roots[9] ^ cyc_mask;
+    uintptr_t m_l2 = (uintptr_t)g_roots[10] ^ cyc_mask;
+    mlf_fill(g_roots[5], g_roots[5]); /* self-loop */
+    mlf_fill(g_roots[6], g_roots[7]); /* 2-cycle */
+    mlf_fill(g_roots[7], g_roots[6]);
+    mlf_fill(g_roots[8], g_roots[9]); /* lasso: lead -> c1 -> c2 -> c1 */
+    mlf_fill(g_roots[9], g_roots[10]);
+    mlf_fill(g_roots[10], g_roots[9]);
+    {
+        MlfEnv *lk = (MlfEnv *)rd_ptr_at(untag_val(g_roots[11]), 16u);
+        for (uint64_t i = 0; i < 69u; ++i) {
+            mlf_fill(mlf_env_get(lk, i), mlf_env_get(lk, i + 1u));
+        }
+        mlf_fill(mlf_env_get(lk, 69u), g_roots[4]);
+    }
+    for (int i = 5; i <= 11; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    /* Verify every cycle node and edge stayed intact, and 70-hop chain converges within 2 Major GCs. */
+    {
+        MlfValue *s0 = mlf_field(g_roots[0], 0);
+        require(((uintptr_t)s0 ^ cyc_mask) == m_cself &&
+                (uint8_t)rd_u64_at(untag_val(s0), 0u) == 2u &&
+                rd_ptr_at(untag_val(s0), 8u) == (void *)s0,
+                "t40 self-loop node and edge intact");
+        MlfValue *a0 = mlf_field(g_roots[1], 0);
+        MlfValue *b0 = (MlfValue *)rd_ptr_at(untag_val(a0), 8u);
+        require(((uintptr_t)a0 ^ cyc_mask) == m_c2a &&
+                ((uintptr_t)b0 ^ cyc_mask) == m_c2b &&
+                (uint8_t)rd_u64_at(untag_val(a0), 0u) == 2u &&
+                (uint8_t)rd_u64_at(untag_val(b0), 0u) == 2u &&
+                rd_ptr_at(untag_val(b0), 8u) == (void *)a0,
+                "t40 2-cycle nodes and both edges intact");
+        MlfValue *ll = mlf_field(g_roots[2], 0);
+        MlfValue *l1 = (MlfValue *)rd_ptr_at(untag_val(ll), 8u);
+        MlfValue *l2 = (MlfValue *)rd_ptr_at(untag_val(l1), 8u);
+        require(((uintptr_t)ll ^ cyc_mask) == m_llead &&
+                ((uintptr_t)l1 ^ cyc_mask) == m_l1 &&
+                ((uintptr_t)l2 ^ cyc_mask) == m_l2 &&
+                (uint8_t)rd_u64_at(untag_val(ll), 0u) == 2u &&
+                (uint8_t)rd_u64_at(untag_val(l1), 0u) == 2u &&
+                (uint8_t)rd_u64_at(untag_val(l2), 0u) == 2u &&
+                rd_ptr_at(untag_val(l2), 8u) == (void *)l1,
+                "t40 lasso lead->c1->c2->c1 nodes and edges intact");
+    }
+    mlf_gc_collect();
+    require(mlf_field(g_roots[3], 0) == g_roots[4],
+            "t40 70-hop acyclic INDIRECT chain converged to WHNF target in 2 Major GCs");
+
+    /* 5. Old-Gen INDIRECT -> Nursery target preserves remset invariant across Major+Minor GC. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    t40_setup_nursery_target_remset();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    t40_fill_nursery_target_and_major();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test(); /* Evacuates Nursery target & PROT_NONEs old nursery block */
+    {
+        MlfValue *v = mlf_force(mlf_field(g_roots[0], 0));
+        require(mlf_tag(v) == 451 && rd_small(mlf_field(v, 0)) == 555 &&
+                rd_small(mlf_field(v, 1)) == 666,
+                "t40 Nursery target survived evacuation via preserved Old-Gen INDIRECT remset");
+        g_roots[2] = v;
+    }
+    scrub_stack_16kb();
+    mlf_gc_collect(); /* Now target is Old-Gen -> parent short-circuits cleanly! */
+    require(mlf_field(g_roots[0], 0) == g_roots[2],
+            "t40 post-promotion Major GC short-circuits previously Nursery-targeted INDIRECT");
+
+    /* 6. Mark-stack overflow convergence (hard cap = 16). */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    t40_setup_overflow_fan();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    {
+        MlfEnv *targets = (MlfEnv *)rd_ptr_at(untag_val(g_roots[1]), 16u);
+        MlfEnv *holes = (MlfEnv *)rd_ptr_at(untag_val(g_roots[2]), 16u);
+        for (uint64_t i = 0; i < 64u; ++i) {
+            mlf_fill(mlf_env_get(holes, i), mlf_env_get(targets, i));
+        }
+    }
+    g_roots[2] = NULL;
+    scrub_stack_16kb();
+    mlf_oldgen_set_mark_hard_cap_for_test(16u);
+    uint64_t ov_before = mlf_oldgen_mark_overflows_for_test();
+    mlf_gc_collect();
+    uint64_t ov_after = mlf_oldgen_mark_overflows_for_test();
+    mlf_oldgen_set_mark_hard_cap_for_test(0u);
+    require(ov_after > ov_before, "t40 expected real mark-stack overflow during fan-out");
+    {
+        MlfEnv *parents = (MlfEnv *)rd_ptr_at(untag_val(g_roots[0]), 16u);
+        MlfEnv *targets = (MlfEnv *)rd_ptr_at(untag_val(g_roots[1]), 16u);
+        for (uint64_t i = 0; i < 64u; ++i) {
+            require(mlf_field(mlf_env_get(parents, i), 0) == mlf_env_get(targets, i),
+                    "t40 mark-stack overflow fan-out slot must short-circuit cleanly");
+        }
+    }
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
 #if defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
@@ -5947,6 +6485,7 @@ int main(int argc, char **argv) {
     test37_compact_capture_ranges();
     test38_remembered_array_window();
     test39_byte_array_inline_pin_promote_and_mutate();
+    test40_phase1a_major_gc_indirect_shortcircuit();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
