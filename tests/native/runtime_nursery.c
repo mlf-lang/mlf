@@ -5592,6 +5592,9 @@ static NOINLINE void pin_interior_and_mutate_byte_array(void) {
 }
 
 static NOINLINE void setup_unpinned_canary(int root_idx) {
+    /* A conservative word equal to the nursery base can pin the first
+     * allocation. Keep the promotion canary off that boundary. */
+    (void)mlf_constructor1(392, mk_small(0));
     g_roots[root_idx] = mlf_constructor1(391, mk_small(12345));
 }
 

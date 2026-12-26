@@ -170,7 +170,15 @@ static inline uintptr_t mlf_sm_strip_pc(uintptr_t pc) {
     return (uintptr_t)ptrauth_strip((void *)pc, ptrauth_key_return_address);
 #endif
 #endif
+#if defined(__linux__) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    /* A C caller may sign LR even when this TU does not. HINT #7 (XPACLRI)
+     * strips only the lookup copy and is a NOP without pointer authentication. */
+    register uintptr_t lookup_lr __asm__("x30") = pc;
+    __asm__("hint #7" : "+r"(lookup_lr));
+    return lookup_lr;
+#else
     return pc;
+#endif
 }
 
 static inline uint16_t mlf_sm_host_abi(void) {
