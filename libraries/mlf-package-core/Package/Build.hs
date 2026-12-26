@@ -3330,7 +3330,7 @@ runtimeObjectWithPgoResultStep b profile =
         let cflags =
               S.append
                 (S.filter (\f -> (O.starts "-I" f || O.starts "-D" f)) allFlags)
-                (S.append (objectFlags b) (RuntimeLibs.linuxX86RuntimeFlags system machine))
+                (S.append (objectFlags b) (RuntimeLibs.linuxRuntimeFlags system machine))
         let inputs =
               info
                 ( S.append
@@ -3403,7 +3403,7 @@ runtimeObjectWithPgoResult b profile =
     let cflags =
           S.append
             (S.filter (\f -> (O.starts "-I" f || O.starts "-D" f)) allFlags)
-            (S.append (objectFlags b) (RuntimeLibs.linuxX86RuntimeFlags system machine))
+            (S.append (objectFlags b) (RuntimeLibs.linuxRuntimeFlags system machine))
     let inputs =
           info
             ( S.append

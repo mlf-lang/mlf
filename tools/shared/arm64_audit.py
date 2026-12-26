@@ -504,6 +504,8 @@ def validate_direct(commands, compiler, clang, units, *, libraries, programs,
     if not compiler or not clang or compiler == clang or bool(runtime) == bool(runtime_source):
         raise ValueError('expected separate compiler, linker and runtime inputs')
     runtime_flags = {'-O2', '-std=c11'}
+    if target in ('linux-x86_64', 'linux-arm64'):
+        runtime_flags.add('-fno-omit-frame-pointer')
     if target == 'linux-x86_64':
         runtime_flags.update(('-fno-plt', '-march=x86-64-v3'))
     elif target == 'windows-x86_64':

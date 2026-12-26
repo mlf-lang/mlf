@@ -257,6 +257,16 @@ def expected_linux_ir_flags(target_triple):
     return ['-fno-plt', '-march=x86-64-v3'] if arch in ('x86_64', 'amd64') else []
 
 
+def expected_linux_runtime_flags(machine, gmp_flags):
+    # Package.RuntimeLibs selects C flags by host machine, independently of the IR triple.
+    flags = ['-O2', '-std=c11'] + [x for x in gmp_flags if x.startswith(('-I', '-D'))]
+    if machine in ('x86_64', 'amd64'):
+        flags.extend(('-fno-plt', '-march=x86-64-v3'))
+    if machine in ('x86_64', 'amd64', 'aarch64', 'arm64'):
+        flags.append('-fno-omit-frame-pointer')
+    return flags
+
+
 def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_packages, expected_targets, pkg, expected_crates, source_root):
     report_file = regular(stage / 'build-report.json')
     report = read(report_file)
@@ -465,10 +475,10 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
             require(all(key in tools and native.get(key) == tools[key] for key in keys), 'native artifact tool/input mismatch')
             if row['kind'] == 'LLVM object':
                 flags = expected_llvm_object_flags
+            elif row['kind'] == 'runtime object':
+                flags = expected_linux_runtime_flags(tools['machine'], tools['gmp']['flags'])
             else:
-                all_flags = tools['gmp']['flags']
-                flags = (['-O2', '-std=c11'] + [x for x in all_flags if x.startswith(('-I', '-D'))]
-                         if row['kind'] == 'runtime object' else ['-O2', '-Wno-override-module'] + all_flags + ['-lm'])
+                flags = ['-O2', '-Wno-override-module'] + tools['gmp']['flags'] + ['-lm']
             require(native.get('flags') == flags and not any('pgo' in key or 'profile' in key for key in native),
                     'unexpected native flags/PGO')
         elif row.get('kind') == 'native crate library':

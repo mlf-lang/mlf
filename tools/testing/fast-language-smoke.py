@@ -287,9 +287,12 @@ def main():
     runtime_o = work / "runtime.o"
     need_runtime = (not exact) or not exact.startswith("fast-language-smoke/pure/")
     if need_runtime:
+        runtime_flags = []
+        if sys.platform.startswith("linux") and os.uname().machine.lower() in ("x86_64", "amd64", "aarch64", "arm64"):
+            runtime_flags.append("-fno-omit-frame-pointer")
         r_rt = run_cmd([
             "clang", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
-            *pkg_cflags, "-c", str(ROOT / "runtime/mlf_runtime.c"), "-o", str(runtime_o),
+            *pkg_cflags, *runtime_flags, "-c", str(ROOT / "runtime/mlf_runtime.c"), "-o", str(runtime_o),
         ])
         if r_rt.returncode != 0:
             print(f"Failed to compile mlf_runtime.c: {r_rt.stderr}", file=sys.stderr)

@@ -356,6 +356,24 @@ class DirectEvidenceTests(unittest.TestCase):
             audit.validate_direct(darwin_x86, '/emlf', '/clang', self.units,
                                   runtime_source='/runtime.c', libraries=1, programs=1, target='darwin-arm64')
 
+    def test_frame_pointer_flag_is_linux_runtime_only(self):
+        for target in audit.SUPPORTED_TARGETS:
+            commands = deepcopy(self.commands)
+            for i in (0, 2):
+                commands[i]['argv'][6:6] = audit.target_args(target)
+            opts = dict(runtime_source='/runtime.c', libraries=1, programs=1,
+                        target=target, producer_os='posix')
+            audit.validate_direct(commands, '/emlf', '/clang', self.units, **opts)
+            commands[1]['argv'].insert(3, '-fno-omit-frame-pointer')
+            if target in ('linux-x86_64', 'linux-arm64'):
+                audit.validate_direct(commands, '/emlf', '/clang', self.units, **opts)
+                commands[3]['argv'].insert(2, '-fno-omit-frame-pointer')
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, 'linker input'):
+                    audit.validate_direct(commands, '/emlf', '/clang', self.units, **opts)
+            else:
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, 'C runtime'):
+                    audit.validate_direct(commands, '/emlf', '/clang', self.units, **opts)
+
     def test_probe_flags_by_target(self):
         def make_probe(extra):
             return {**command('/clang', '-O2', '-Wno-override-module', *extra,
@@ -368,7 +386,7 @@ class DirectEvidenceTests(unittest.TestCase):
                 ('linux-x86_64', ([], ['-fno-plt', '-march=x86-64-v3']), (['-mno-outline'], ['-fno-plt']))]:
             for extra in allowed:
                 audit.validate_probe([make_probe(extra)], '/clang', target=target)
-            for extra in rejected:
+            for extra in (*rejected, ['-fno-omit-frame-pointer']):
                 with self.subTest(target=target, extra=extra), self.assertRaises(ValueError):
                     audit.validate_probe([make_probe(extra)], '/clang', target=target)
 
@@ -382,8 +400,7 @@ class DirectEvidenceTests(unittest.TestCase):
                 triple = audit.target_triple(target)
                 commands[0]['argv'][6:6] = ['--target', triple]
                 commands[2]['argv'][6:6] = ['--target', triple]
-                if probe_extra:
-                    commands[1]['argv'][3:3] = probe_extra
+                commands[1]['argv'][3:3] = [*probe_extra, '-fno-omit-frame-pointer']
                 for i, row in enumerate(units):
                     key = str(i) * 64
                     folder = cache / key

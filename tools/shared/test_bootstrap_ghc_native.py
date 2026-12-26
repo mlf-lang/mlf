@@ -139,7 +139,9 @@ class StageControls(unittest.TestCase):
                            'native_environment': {}, 'gmp': {'flags': ['-lgmp'], 'libraries': {}, 'headers': {}},
                            'runtime': self.runtime, 'runtime-path': str(self.root/'runtime.c')}
         self.runtime_hash = self.digest(b'runtime object')
-        self.artifact(20, 'runtime object', {**self.base_tools, 'flags': ['-O2','-std=c11']}, {'runtime.o': b'runtime object'})
+        self.artifact(20, 'runtime object', {**self.base_tools, 'flags': [
+            '-O2', '-std=c11', '-fno-plt', '-march=x86-64-v3', '-fno-omit-frame-pointer']},
+            {'runtime.o': b'runtime object'})
         for n, target in enumerate(b.TARGETS):
             llvm, obj, native = (target.encode() + suffix for suffix in (b' llvm', b' object', b' native'))
             llvm_hash, obj_hash, native_hash = [self.digest(v) for v in (llvm, obj, native)]
@@ -254,6 +256,26 @@ class StageControls(unittest.TestCase):
     def test_valid_mock_stage_and_fixedpoint(self):
         result = self.verify()
         self.assertEqual(set(b.compare_stages(result, result)), set(b.TARGETS))
+
+    def test_linux_runtime_flags(self):
+        gmp = ['-I/gmp', '-L/lib', '-DGMP', '-lgmp']
+        base = ['-O2', '-std=c11', '-I/gmp', '-DGMP']
+        for machine in ('x86_64', 'amd64'):
+            self.assertEqual(b.expected_linux_runtime_flags(machine, gmp),
+                             base + ['-fno-plt', '-march=x86-64-v3', '-fno-omit-frame-pointer'])
+        for machine in ('aarch64', 'arm64'):
+            self.assertEqual(b.expected_linux_runtime_flags(machine, gmp), base + ['-fno-omit-frame-pointer'])
+        self.assertEqual(b.expected_linux_runtime_flags('riscv64', gmp), base)
+
+    def test_wrong_runtime_flags_rejected(self):
+        path = self.artifacts['runtime object'] / 'artifact.json'
+        value = b.read(path)
+        flags = value['inputs']['flags']
+        for bad in (flags[:-1], flags[:2] + flags[-1:] + flags[2:-1]):
+            value['inputs']['flags'] = bad
+            path.write_text(json.dumps(value))
+            with self.subTest(flags=bad), self.assertRaisesRegex(ValueError, 'unexpected native flags'):
+                self.verify()
 
     def test_wrong_linux_ir_flags_rejected(self):
         self.report['toolchain']['ir-flags'] = []
