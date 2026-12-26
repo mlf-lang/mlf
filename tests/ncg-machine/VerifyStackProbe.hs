@@ -1110,6 +1110,28 @@ probeOptimizeStack n =
       wideLet = IR.CLetRec (L.map (\i -> (XName i "r", IR.RepPtr, IR.CInt i)) wideRows) (IR.CInt 0)
       wideJoin = IR.CJoinRec IR.JoinPure (L.map (\i -> (XName i "j", [], IR.CInt i)) wideRows) (IR.CInt 0)
       wideCase = IR.CCase (IR.CInt 0) Nothing IR.RepPtr (L.replicate n (IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt 1)))
+      -- Force the stored value. The map spine alone hides deferred arity merges.
+      boxCase = IR.CCase (IR.CVar xN) Nothing IR.RepPtr
+      boxAlt = IR.CoreAlt (XConstructorPattern "Box" [Nothing])
+      one = boxAlt (IR.CInt 1)
+      two = IR.CoreAlt (XConstructorPattern "Box" [Nothing, Nothing]) (IR.CInt 2)
+      deepBoxes = nestUnary (\body -> boxCase [boxAlt body]) n
+      wideBoxes = L.replicate n one
+      boxArity term = M.lookup compareString "Box" (Optimize.ownedConstructorArities term)
+      unary term = case boxArity term of
+        Just (Just k) -> eqInt k 1
+        _ -> False
+      conflict term = case boxArity term of
+        Just Nothing -> True
+        _ -> False
+      repeatedArities =
+        if unary (deepBoxes (IR.CInt 1))
+          && conflict (deepBoxes (boxCase [two]))
+          && unary (boxCase wideBoxes)
+          && conflict (boxCase (L.append wideBoxes [two]))
+          && conflict (boxCase (L.concatMap (\_ -> [one, two]) wideRows))
+          then 1
+          else panic "incorrect repeated constructor arity"
       countDeclarations = Optimize.scanDeclarations (\total _ -> addInt total 1) 0
       sparse =
         if eqInt (countDeclarations deepCaseMiss) n
@@ -1132,7 +1154,7 @@ probeOptimizeStack n =
           then 1
           else panic "sparse walk rebuilt an unchanged subtree"
       s3 = addInt (addInt c7 c8) c9
-   in seq sparse (expectEq "optimize-stack" (addInt (addInt s1 s2) s3) 9)
+   in seq repeatedArities (seq sparse (expectEq "optimize-stack" (addInt (addInt s1 s2) s3) 9))
 
 probeRuntimeIRFreeStack :: Int -> Int
 probeRuntimeIRFreeStack n =

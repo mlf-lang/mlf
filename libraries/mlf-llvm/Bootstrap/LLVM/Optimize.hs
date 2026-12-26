@@ -1828,12 +1828,27 @@ collectArities known expression =
 constructorArities :: CoreExpr -> Map String (Maybe Int)
 constructorArities expression = collectArities M.empty expression
 
+-- On owned input, resolve each match now so a later lookup never has to
+-- force a chain of agreeArity calls. A conflict is permanent.
+ownedAlternativeArity :: Map String (Maybe Int) -> CoreAlt -> Map String (Maybe Int)
+ownedAlternativeArity known (CoreAlt pattern _) =
+  case pattern of
+    XConstructorPattern c names ->
+      case M.lookup compareString c known of
+        Nothing ->
+          let arity = L.length names
+           in seq arity (M.insert compareString c (Just arity) known)
+        Just (Just arity) ->
+          if arity == L.length names then known else M.insert compareString c Nothing known
+        Just Nothing -> known
+    _ -> known
+
 -- Only owned input can force the accumulated arities before the subject.
 ownedConstructorArities :: CoreExpr -> Map String (Maybe Int)
 ownedConstructorArities =
   scanDeclarations
     ( \known term -> case term of
-        CCase _ _ _ alts -> L.foldlStrict alternativeArity known alts
+        CCase _ _ _ alts -> L.foldlStrict ownedAlternativeArity known alts
         _ -> known
     )
     M.empty

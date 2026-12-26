@@ -9766,6 +9766,29 @@ sparseDemandChecks = do
         IR.CLet _ IR.RepPtr rhs b -> end == 500 && O.sameStableInput worker rhs && O.sameStableInput body b
         _ -> False
 
+constructorArityChecks :: IO ()
+constructorArityChecks = do
+  let box fields = IR.CoreAlt (T.XConstructorPattern "Box" fields)
+      leaf = intLit 0
+      one = box [T.Nothing]
+      other = IR.CoreAlt (T.XConstructorPattern "Empty" []) leaf
+      fallback = IR.CoreAlt (T.XDefaultPattern T.Nothing) leaf
+      -- Literal patterns have already lowered to a comparison in Core.
+      literal = prim T.PIfThenElse [prim T.PEqInt [var 2, leaf], intLit 1, leaf]
+      same = caseE (var 1) [one (caseE (var 3) [one literal, fallback]), other]
+      clash = caseE (var 4) [box [] same]
+      value T.Nothing = Nothing
+      value (T.Just k) = Just k
+      rows table = [(H.unpack c, value k) | (c, k) <- M.toAscList table]
+      compareArities label expected term = do
+        check (label ++ " public") expected (rows (O.constructorArities term))
+        check (label ++ " owned") expected (rows (O.ownedConstructorArities term))
+      partial = box (error "names") leaf
+  compareArities "repeated arity" [("Box", Just 1), ("Empty", Just 0)] same
+  compareArities "conflict stays unknown" [("Box", Nothing), ("Empty", Just 0)] clash
+  check "public arity map size leaves duplicate fields lazy" 1 $
+    M.size (O.constructorArities (caseE (var 1) [partial, partial]))
+
 -- Only inspect the parent after visiting its children.
 sparseOrderChecks :: IO ()
 sparseOrderChecks = do
@@ -9831,6 +9854,7 @@ sparseOrderChecks = do
 -- becomes eligible only after projecting its subject.
 sparseOptimizeChecks :: IO ()
 sparseOptimizeChecks = do
+  constructorArityChecks
   sparseDemandChecks
   sparseOrderChecks
   let arities = M.fromList H.v_compareString [("Box", T.Just 1), ("Pack", T.Just 2)]
