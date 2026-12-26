@@ -965,18 +965,23 @@ emptySiteLives blocks =
               else seq sites (IM.insert label sites acc)
    in L.foldlStrict addBlock IM.empty blocks
 
-planFunctionWithSitesFor :: Arm64ABI -> MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Either String (Plan, IntMap [IntSet])
-planFunctionWithSitesFor variant fn@(MachineFunction _ params _ blocks) _ sorted across =
+planFunctionWithPeersFor :: Arm64ABI -> MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Peers -> Either String (Plan, IntMap [IntSet])
+planFunctionWithPeersFor variant fn@(MachineFunction _ params _ blocks) _ sorted across peers =
   let calls = callsIn fn
-      normal =
-        let alloc = allocateOrdered sorted across
-         in case buildPlannedFor variant calls fn alloc of
-              Left err -> Left err
-              Right frame -> Right (Plan alloc frame 0 IM.empty, IM.empty)
+      alloc = allocateOrderedWithPeers sorted across peers
+      normal = case buildPlannedFor variant calls fn alloc of
+        Left err -> Left err
+        Right frame -> Right (Plan alloc frame 0 IM.empty, IM.empty)
+      attempt =
+        if IS.null across
+          then Just alloc
+          else case tryVolatileWithPeers sorted peers of
+            Just ok -> Just ok
+            Nothing -> tryVolatileUnbiased sorted
    in case deferKindFor variant fn of
         NoDefer -> normal
-        kind -> case allocateOrdered sorted IS.empty of
-          candidate@(Allocation homes 0 0) ->
+        kind -> case attempt of
+          Just candidate@(Allocation homes 0 0) ->
             let siteLives =
                   if IS.null across
                     then emptySiteLives blocks
@@ -1031,6 +1036,10 @@ planFunctionWithSitesFor variant fn@(MachineFunction _ params _ blocks) _ sorted
                   _ -> normal
           _ -> normal
 
+planFunctionWithSitesFor :: Arm64ABI -> MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Either String (Plan, IntMap [IntSet])
+planFunctionWithSitesFor variant fn preds sorted across =
+  planFunctionWithPeersFor variant fn preds sorted across NoPeers
+
 planFunctionFor :: Arm64ABI -> MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Either String Plan
 planFunctionFor variant fn preds sorted across =
   L.mapEither L.fst (planFunctionWithSitesFor variant fn preds sorted across)
@@ -1044,18 +1053,18 @@ data Assigned = Assigned Ranges Plan
 
 assignMachineWith :: Arm64ABI -> Verify.ReturnPolicy -> MachineFunction -> Either String Assigned
 assignMachineWith variant policy fn =
-  let finish live@(Ranges _ across) predecessors sorted = case planFunctionWithSitesFor variant fn predecessors sorted across of
+  let finish live@(Ranges _ across) predecessors sorted peers = case planFunctionWithPeersFor variant fn predecessors sorted across peers of
         Left err -> Left err
         Right (plan, siteLives) -> case plan of
           Plan alloc frame _ transientMap ->
             case Verify.verifyDeferredCallsWith variant fn siteLives live sorted alloc frame transientMap of
               Left err -> Left err
               Right () -> Right (Assigned live plan)
-   in case Dense.prepareWith policy fn of
-        Just (Dense.Dense live sorted predecessors) -> finish live predecessors sorted
+   in case Dense.prepareWithPeers policy fn of
+        Just (Dense.DenseWithPeers live sorted predecessors peers) -> finish live predecessors sorted peers
         Nothing -> case Verify.verifyAnalysisWith policy fn of
           Left err -> Left err
-          Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live)
+          Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live) (collectSparsePeers fn)
 
 assignMachineFor :: Arm64ABI -> MachineFunction -> Either String Assigned
 assignMachineFor variant = assignMachineWith variant Verify.OptInPublicPair

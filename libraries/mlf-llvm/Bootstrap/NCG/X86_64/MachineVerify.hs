@@ -789,6 +789,7 @@ writesRSP inst = case inst of
   XCmpRM _ _ _ -> False
   XSubRM d _ _ -> isRSPReg d
   XOrMR _ _ _ -> False
+  XOrMRIdx _ _ _ _ _ -> False
   XTest _ _ -> False
   XAddI d _ -> isRSPReg d
   XSubI d _ -> isRSPReg d
@@ -886,6 +887,7 @@ writtenGPMask inst = case inst of
   XCmpRM _ _ _ -> 0
   XSubRM d _ _ -> gpBit d
   XOrMR _ _ _ -> 0
+  XOrMRIdx _ _ _ _ _ -> 0
   XTest _ _ -> 0
   XAddI d _ -> gpBit d
   XSubI d _ -> gpBit d
@@ -970,6 +972,7 @@ writesWin64NonVolXMM inst = case inst of
   XCmpRM _ _ _ -> False
   XSubRM _ _ _ -> False
   XOrMR _ _ _ -> False
+  XOrMRIdx _ _ _ _ _ -> False
   XTest _ _ -> False
   XAddI _ _ -> False
   XSubI _ _ -> False

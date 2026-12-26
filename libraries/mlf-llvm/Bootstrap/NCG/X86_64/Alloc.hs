@@ -551,16 +551,25 @@ collectSparseInstPeers acc inst = case inst of
     _ -> acc
   Alu op d a b -> case op of
     MSub -> addSparsePeer d a acc
+    MAdd -> if word32 d then addSparsePeer d b (addSparsePeer d a acc) else acc
     _ -> addSparsePeer d b (addSparsePeer d a acc)
-  AluImm op d a _ -> case op of
+  AluImm op d a imm -> case op of
     MMul -> acc
     MAdd -> if word32 d then addSparsePeer d a acc else acc
+    MSub -> if word32 d || L.not (fitsImm32 (0 - imm)) then addSparsePeer d a acc else acc
     _ -> addSparsePeer d a acc
   ShiftImm _ d a _ -> addSparsePeer d a acc
+  ShiftVar _ d a _ -> addSparsePeer d a acc
   Overflow op d _ a b -> case op of
     MOSub -> addSparsePeer d a acc
     _ -> addSparsePeer d b (addSparsePeer d a acc)
   OverflowImm op d _ a _ -> case op of
+    MOMul -> acc
+    _ -> addSparsePeer d a acc
+  BranchOverflow op d a b _ _ -> case op of
+    MOSub -> addSparsePeer d a acc
+    _ -> addSparsePeer d b (addSparsePeer d a acc)
+  BranchOverflowImm op d a _ _ _ -> case op of
     MOMul -> acc
     _ -> addSparsePeer d a acc
   FAlu op d a b -> case op of

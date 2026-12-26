@@ -528,6 +528,12 @@ EXPECTED_INTEL = {
         "or qword ptr [rsp + 0x10], rbx",
         "or qword ptr [r12 + 0x8], r13",
         "or qword ptr [r13], rbp",
+        "or qword ptr [r10 + 8*rcx], r11",
+        "or qword ptr [rbp + 8*rbx], rax",
+        "or qword ptr [r13 + 8*r12], r14",
+        "or qword ptr [r12 + 4*r13 + 0x10], r15",
+        "or qword ptr [rsp + 2*rdx + 0x100], rdi",
+        "or qword ptr [r8 + r9 - 0x8], rbp",
         "ret",
     ],
 }
