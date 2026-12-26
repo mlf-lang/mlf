@@ -12,7 +12,6 @@ module Bootstrap.ClassDemand where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
-import qualified Bootstrap.IntTree as IT
 import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
@@ -189,13 +188,13 @@ selectedSlotCount plan nodes =
 
 transitionCount :: Plan -> Int
 transitionCount plan = case planUniverse plan of
-  Universe _ _ _ transitions -> IM.foldl (\count mapping -> count + IM.size mapping) 0 transitions
-  InheritedUniverse _ _ _ transitions -> IM.foldl (\count inputs -> count + IS.size inputs) 0 transitions
+  Universe _ _ _ transitions -> foldlStrict (\count mapping -> count + IM.size mapping) 0 (IM.elems transitions)
+  InheritedUniverse _ _ _ transitions -> foldlStrict (\count inputs -> count + IS.size inputs) 0 (IM.elems transitions)
   SingleCopyUniverse _ _ _ _ copies inherited ->
-    IM.foldl
+    foldlStrict
       (\count inputs -> count + IS.size inputs)
       (IM.size copies)
-      inherited
+      (IM.elems inherited)
 
 dependencies :: Demand -> [Int]
 dependencies demand =
@@ -272,36 +271,24 @@ beneath frames owner binding =
 
 dependentNodes :: IntMap Demand -> IntMap IntSet
 dependentNodes nodes =
-  IM.foldlWithKey
-    ( \result output demand ->
-        foldlStrict
-          (\current input -> IM.insertWith IS.union input (IS.singleton output) current)
-          result
-          (dependencies demand)
-    )
-    (IM.map (\_ -> IS.empty) nodes)
-    nodes
+  let visit result (output, demand) =
+        let add current input =
+              let row = IS.insert output (IM.findWithDefault IS.empty input current)
+               in seq row (IM.insert input row current)
+         in foldlStrict add result (dependencies demand)
+   in foldlStrict visit (IM.map (\_ -> IS.empty) nodes) (IM.toAscList nodes)
 
 allocateSeeds :: IntMap Seed -> Universe
 allocateSeeds seeds =
-  IM.foldl
-    ( \universe seed ->
-        let identity = nextSlot universe; next = advanceSlot identity
-         in seq
-              next
-              ( Universe
-                  next
-                  ( IM.insert
-                      identity
-                      (Slot identity (seedClass seed) (seedOwner seed) (SeedOrigin (seedId seed)))
-                      (universeSlots universe)
-                  )
-                  (IM.insert (seedId seed) identity (universeSeeds universe))
-                  IM.empty
-              )
-    )
-    emptyUniverse
-    seeds
+  let visit identity slots origins remaining = case remaining of
+        [] -> Universe identity slots origins IM.empty
+        seed : rest ->
+          let next = advanceSlot identity
+              slot = Slot identity (seedClass seed) (seedOwner seed) (SeedOrigin (seedId seed))
+              allocated = IM.insert identity slot slots
+              known = IM.insert (seedId seed) identity origins
+           in seq next (seq allocated (seq known (visit next allocated known rest)))
+   in visit 0 IM.empty IM.empty (IM.elems seeds)
 
 -- Discovery follows actual seed/node paths. It does not form the unrelated
 -- seed-by-use Cartesian product, which would explode for unused local lets.
@@ -437,202 +424,12 @@ discoverUniverse ::
   Either String Discovery
 discoverUniverse frames seeds uses nodes dependents =
   let universe = allocateSeeds seeds
-   in let initial =
-            IM.foldlWithKey
-              ( \state node demand ->
-                  case demand of
-                    SeedNode seed -> addFact node (IM.get seed (universeSeeds universe)) state
-                    _ -> state
-              )
-              (Discovery universe (IM.map (\_ -> IS.empty) nodes) [])
-              nodes
-       in discover frames uses nodes dependents [] initial
-
--- A reference or union with a single productive predecessor forwards each
--- incoming slot exactly once. Its final set is its predecessor's set. A
--- productive chain of such aliases ends at a seed, merge or instantiation:
--- a cycle containing only aliases has no incoming seed.
-productiveNodes dependents pending seen =
-  if IS.null pending
-    then seen
-    else
-      let reached = IS.union seen pending
-          next = IS.foldl (\acc n -> IS.union acc (IM.get n dependents)) IS.empty pending
-       in productiveNodes dependents (IS.difference next reached) reached
-
-forwardedInput productive node demand =
-  if not (IS.member node productive)
-    then Nothing
-    else case demand of
-      RefNode input -> Just input
-      UnionNodes inputs ->
-        let active = IS.fromList (filter (\input -> IS.member input productive) inputs)
-         in if IS.size active == 1 then Just (IS.findMin active) else Nothing
-      _ -> Nothing
-
--- The FIFO carries the outgoing edges themselves. A discovered sink has
--- no later effect; its reachable set is still recorded before this point.
-data DiscoveryEdge
-  = ForwardFact [DiscoveryEdge]
-  | MergeFact Int [DiscoveryEdge]
-  | TransportFact Int Use [DiscoveryEdge]
-
-data DiscoveryWork = DiscoveryWork Int [DiscoveryEdge]
-
-enqueue edges slot pending = case edges of
-  [] -> pending
-  _ -> DiscoveryWork slot edges : pending
-
--- Each row buffers its last touched bitmap word. Older words remain in
--- the persistent tree. Revisiting a word resumes from its existing bits.
-data DiscoveryRow = DiscoveryRow Int Int IntSetTree
-
-frozenRow (DiscoveryRow prefix bits older) =
-  if bits == 0 then IS.wrap older else IS.wrap (IS.insertBM prefix bits older)
-
-seedRow slot = DiscoveryRow (IT.prefixOf slot) (IT.bitmapOf slot) IntSetNil
-
-insertRowSlot slot (DiscoveryRow prefix bits older) =
-  let key = IT.prefixOf slot
-      current = if key == prefix then bits else IS.bitmapAt key older
-      combined = orInt current (IT.bitmapOf slot)
-   in if current == combined
-        then Nothing
-        else
-          let saved = if key == prefix || bits == 0 then older else IS.insertBM prefix bits older
-           in seq key (seq combined (seq saved (Just (DiscoveryRow key combined saved))))
-
-data DiscoveryIndex = DiscoveryIndex Int (IntMap Int) (IntMap Demand)
-
-discoverValidated ::
-  IntMap Frame ->
-  IntMap Seed ->
-  IntMap Use ->
-  IntMap Demand ->
-  IntMap IntSet ->
-  Either String Discovery
-discoverValidated frames seeds uses nodes dependents =
-  case (IM.lookupMin nodes, IM.lookupMax nodes) of
-    (Just (low, _), Just (high, _)) ->
-      let span = high - low
-          count = IM.size nodes
-       in if low >= 0 && span >= 0 && quotInt span 4 < count && span < 1152921504606846975
-            then
-              runST
-                ( stBind
-                    (newSTArray (span + 1) (DiscoveryRow 0 0 IntSetNil))
-                    ( \rows ->
-                        let universe = allocateSeeds seeds
-                            facts =
-                              IM.foldrWithKey
-                                ( \node demand rest -> case demand of
-                                    SeedNode seed -> (node, IM.get seed (universeSeeds universe)) : rest
-                                    _ -> rest
-                                )
-                                []
-                                nodes
-                            productive = productiveNodes dependents (seedWork nodes) IS.empty
-                            aliases = IM.mapMaybeWithKey (forwardedInput productive) nodes
-                            edge output =
-                              let following = IM.get output edges
-                               in if IM.member output aliases
-                                    then ForwardFact following
-                                    else case IM.get output nodes of
-                                      InstantiateNode use _ -> TransportFact output (IM.get use uses) following
-                                      _ -> MergeFact output following
-                            edges = IM.map (\targets -> map edge (IS.toAscList targets)) dependents
-                            index = DiscoveryIndex low aliases nodes
-                            work = foldr (\(node, slot) rest -> enqueue (IM.get node edges) slot rest) [] facts
-                         in denseSeedFactsWith
-                              seedRow
-                              low
-                              rows
-                              facts
-                              (denseDiscoverWith frozenRow insertRowSlot frames index rows universe work [])
-                    )
-                )
-            else discoverUniverse frames seeds uses nodes dependents
-    _ -> discoverUniverse frames seeds uses nodes dependents
-
-denseSeedFactsWith :: forall s a row. (Int -> row) -> Int -> STArray s row -> [(Int, Int)] -> ST s a -> ST s a
-denseSeedFactsWith seed low rows facts done =
-  case facts of
-    [] -> done
-    (node, slot) : rest ->
-      stBind
-        (writeSTArray rows (node - low) (seed slot))
-        (\_ -> denseSeedFactsWith seed low rows rest done)
-
-denseDiscoverWith ::
-  forall s row.
-  (row -> IntSet) ->
-  (Int -> row -> Maybe row) ->
-  IntMap Frame ->
-  DiscoveryIndex ->
-  STArray s row ->
-  Universe ->
-  [DiscoveryWork] ->
-  [DiscoveryWork] ->
-  ST s (Either String Discovery)
-denseDiscoverWith freeze add frames index@(DiscoveryIndex low aliases nodes) rows universe front pending =
-  case front of
-    [] -> case pending of
-      [] ->
-        stBind
-          (freezeSTArray rows)
-          ( \at ->
-              let -- IntMap tips are lazy. Each productive forwarding node shares its
-                  -- predecessor's frozen set, including forward references by ID.
-                  sets =
-                    IM.mapWithKey
-                      ( \node _ -> case IM.lookup node aliases of
-                          Nothing -> freeze (at (node - low))
-                          Just parent -> IM.get parent sets
-                      )
-                      nodes
-               in stReturn (Right (Discovery universe sets []))
-          )
-      _ -> denseDiscoverWith freeze add frames index rows universe (reverse pending) []
-    DiscoveryWork slot edges : rest ->
-      denseDependentsWith freeze add frames index rows universe rest pending slot edges
-
-denseDependentsWith ::
-  forall s row.
-  (row -> IntSet) ->
-  (Int -> row -> Maybe row) ->
-  IntMap Frame ->
-  DiscoveryIndex ->
-  STArray s row ->
-  Universe ->
-  [DiscoveryWork] ->
-  [DiscoveryWork] ->
-  Int ->
-  [DiscoveryEdge] ->
-  ST s (Either String Discovery)
-denseDependentsWith freeze add frames index@(DiscoveryIndex low _ _) rows universe rest pending slot outputs =
-  case outputs of
-    [] -> denseDiscoverWith freeze add frames index rows universe rest pending
-    edge : remaining ->
-      let continue next work = denseDependentsWith freeze add frames index rows next rest work slot remaining
-          record output target next following =
-            stBind
-              (readSTArray rows (output - low))
-              ( \previous -> case add target previous of
-                  Nothing -> continue next pending
-                  Just updated ->
-                    seq
-                      updated
-                      ( stBind
-                          (writeSTArray rows (output - low) updated)
-                          (\_ -> continue next (enqueue following target pending))
-                      )
-              )
-       in case edge of
-            ForwardFact following -> continue universe (enqueue following slot pending)
-            MergeFact output following -> record output slot universe following
-            TransportFact output use following -> case allocateAt frames use slot universe of
-              Left err -> stReturn (Left err)
-              Right (target, next) -> record output target next following
+      empty = Discovery universe (IM.map (\_ -> IS.empty) nodes) []
+      seedFact state (node, demand) = case demand of
+        SeedNode seed -> addFact node (IM.get seed (universeSeeds universe)) state
+        _ -> state
+      initial = foldlStrict seedFact empty (IM.toAscList nodes)
+   in discover frames uses nodes dependents [] initial
 
 -- This phase receives an immutable, already allocated universe. Every
 -- operation below is set union or transition lookup: no new origin exists
@@ -720,84 +517,27 @@ solveOrdered seeds nodes =
 -- distinct frames, regardless of the number of occurrences or seed slots.
 inheritsEveryOrigin :: IntMap Frame -> IntMap Seed -> IntMap Use -> IntMap Demand -> Bool
 inheritsEveryOrigin frames seeds uses nodes =
-  let owners = IS.toAscList (IM.foldl (\seen seed -> IS.insert (seedOwner seed) seen) IS.empty seeds)
+  let owners = IS.toAscList (IS.fromList (map seedOwner (IM.elems seeds)))
       bindings =
-        IM.foldl
+        foldlStrict
           ( \seen demand -> case demand of
               InstantiateNode use _ -> IS.insert (useBinding (IM.get use uses)) seen
               _ -> seen
           )
           IS.empty
-          nodes
-   in IS.foldr
-        ( \binding rest ->
-            all (\owner -> owner /= binding && beneath frames binding owner) owners && rest
-        )
-        True
-        bindings
+          (IM.elems nodes)
+   in all (\binding -> all (\owner -> owner /= binding && beneath frames binding owner) owners) (IS.toAscList bindings)
 
 -- Only seeds can change on empty inputs. Each productive visit schedules
 -- every dependent, so the omitted initial visits cannot affect the update
 -- order or count, even when requirements flow through a cycle.
+-- Filter the tree directly. A right fold that skips a long run of nodes
+-- can force a chain of deferred tails on the native stack.
 seedWork :: IntMap Demand -> IntSet
-seedWork nodes =
-  IS.fromDistinctAscList
-    ( IM.foldrWithKey
-        ( \n d rest -> case d of
-            SeedNode _ -> n : rest
-            _ -> rest
-        )
-        []
-        nodes
-    )
+seedWork nodes = IM.keysSet (IM.filter (\d -> case d of SeedNode _ -> True; _ -> False) nodes)
 
-solveInherited :: IntMap Seed -> IntMap Demand -> IntMap IntSet -> Either String Plan
-solveInherited seeds nodes dependents = do
-  let universe = allocateSeeds seeds
-  let equations =
-        IM.map
-          ( \demand -> case demand of
-              InstantiateNode _ input -> RefNode input
-              _ -> demand
-          )
-          nodes
-  (values, updates) <-
-    saturate
-      universe
-      (IM.keysSet (universeSlots universe))
-      equations
-      dependents
-      (seedWork nodes)
-      (IM.map (\_ -> IS.empty) nodes)
-      0
-  -- Every reachable input set is final. Share it across the uses of the
-  -- node. A use may occur at several nodes in the general planner API, so
-  -- keep the union of its inputs, omitting uses with no reachable slot.
-  let transitions =
-        IM.foldl
-          ( \seen demand -> case demand of
-              InstantiateNode use input ->
-                let slots = IM.get input values
-                 in if IS.null slots then seen else IM.insertWith IS.union use slots seen
-              _ -> seen
-          )
-          IM.empty
-          nodes
-  Right
-    ( Plan
-        ( InheritedUniverse
-            (nextSlot universe)
-            (universeSlots universe)
-            (universeSeeds universe)
-            transitions
-        )
-        values
-        updates
-    )
-
--- For the single copying output, classifying only owners tells us exactly
--- which seed owners reach its input. The actual per-slot final calculation
--- still uses the same ordered worklist.
+-- Owner propagation classifies each instantiation before slot discovery.
+-- An invalid transport leaves error selection to the original FIFO.
 copySites ::
   IntMap Frame ->
   IntMap Seed ->
@@ -806,6 +546,16 @@ copySites ::
   IntMap IntSet ->
   Maybe [Int]
 copySites frames seeds uses nodes dependents =
+  mapOptional fst (copySitesWithTargets frames seeds uses nodes dependents)
+
+copySitesWithTargets ::
+  IntMap Frame ->
+  IntMap Seed ->
+  IntMap Use ->
+  IntMap Demand ->
+  IntMap IntSet ->
+  Maybe ([Int], IntSet)
+copySitesWithTargets frames seeds uses nodes dependents =
   let bad = 0 - 1
       transport use owner =
         if owner < 0
@@ -824,52 +574,162 @@ copySites frames seeds uses nodes dependents =
         Nothing -> values
         Just (output, rest) ->
           let next = evaluateOwners values (IM.get output nodes)
-           in if IS.eqIntSet next (IM.get output values)
+           in if sameSlots next (IM.get output values)
                 then fixed rest values
                 else fixed (IS.union rest (IM.get output dependents)) (IM.insert output next values)
       owners = fixed (seedWork nodes) (IM.map (\_ -> IS.empty) nodes)
-   in if IM.foldr (\owners found -> IS.member bad owners || found) False owners
-        then Nothing
-        else
-          Just
-            ( IM.foldrWithKey
-                ( \n demand rest -> case demand of
-                    InstantiateNode use input ->
-                      if IS.foldr
-                        ( \owner exists ->
-                            beneath frames owner (useBinding (IM.get use uses)) || exists
-                        )
-                        False
-                        (IM.get input owners)
-                        then n : rest
-                        else rest
-                    _ -> rest
-                )
-                []
-                nodes
-            )
+   in if IM.allWithKey (\_ row -> not (IS.member bad row)) owners
+        then
+          let collect demand = case demand of
+                InstantiateNode use input ->
+                  let binding = useBinding (IM.get use uses)
+                      changing = IS.filter (\owner -> beneath frames owner binding) (IM.get input owners)
+                   in if IS.null changing then Nothing else Just changing
+                _ -> Nothing
+              copies = IM.mapMaybe collect nodes
+           in Just (IM.keys copies, IS.unions (IM.elems copies))
+        else Nothing
 
--- Walk backwards from the sole copying node's input. Once a seed passes
--- that node it has another identity and cannot be that seed again. The old
--- FIFO walk therefore first sees each copied seed in this distance order,
--- breaking ties by the initial demand node's ascending identity.
-seedDistances :: IntMap Demand -> Int -> Int -> IntMap Int
-seedDistances nodes copying input =
-  let walk depth pending distances =
-        if IS.null pending
-          then distances
-          else
-            let measured = IS.foldl (\acc node -> IM.insert node depth acc) distances pending
-                advance rest node =
-                  foldlStrict
-                    ( \seen parent ->
-                        if parent == copying || IM.member parent measured then seen else IS.insert parent seen
+-- Discovery is only responsible for the slot supply. Keep just the
+-- backwards slice of nodes that can reach a copy and the seed owners
+-- that can change there. Once a copy has an invariant owner its later
+-- transports are identities too. Saturation publishes the full node sets.
+data CopyEdge
+  = ForwardCopy [CopyEdge]
+  | MergeCopy Int [CopyEdge]
+  | MakeCopy Use [CopyEdge]
+
+data CopyWork = CopyWork Int Int [CopyEdge]
+
+copyInputs nodes sites =
+  let walk seen pending = case pending of
+        [] -> seen
+        n : rest ->
+          if IS.member n seen
+            then walk seen rest
+            else
+              let reached = IS.insert n seen
+                  more = append (dependencies (IM.get n nodes)) rest
+               in seq reached (walk reached more)
+   in walk IS.empty sites
+
+-- Edges and seeds remain in ascending node order. Each edge still costs
+-- one FIFO round. Every productive cycle enters at a union and only a
+-- union can receive the same fact along different paths. A repeated use
+-- shares its allocated copy, including when two input slots coincide
+-- after transport. Recording merges is sufficient to break all cycles.
+discoverCopies frames seeds uses nodes dependents sites changing =
+  let universe = allocateSeeds seeds
+      live = copyInputs nodes sites
+      copying = IS.fromList sites
+      link output =
+        let next = IM.get output edges
+         in case IM.get output nodes of
+              InstantiateNode use _ ->
+                if IS.member output copying then MakeCopy (IM.get use uses) next else ForwardCopy next
+              UnionNodes (_ : _ : _) -> MergeCopy output next
+              _ -> ForwardCopy next
+      edges = IM.map (\targets -> map link (IS.toAscList (IS.intersection live targets))) dependents
+      enqueue slot owner following pending = case following of
+        [] -> pending
+        _ -> CopyWork slot owner following : pending
+      seedWorkItem pending (n, demand) = case demand of
+        SeedNode seed ->
+          let owner = seedOwner (IM.get seed seeds)
+           in if IS.member owner changing && IS.member n live
+                then enqueue (IM.get seed (universeSeeds universe)) owner (IM.get n edges) pending
+                else pending
+        _ -> pending
+      run current seen queue pending = case queue of
+        [] -> case pending of
+          [] -> Right current
+          _ -> run current seen (reverse pending) []
+        CopyWork slot owner targets : rest -> step current seen rest pending slot owner targets
+      step current seen queue pending slot owner targets = case targets of
+        [] -> run current seen queue pending
+        edge : rest ->
+          let forward known next =
+                let work = enqueue slot owner next pending
+                 in seq work (step current known queue work slot owner rest)
+           in case edge of
+                ForwardCopy next -> forward seen next
+                MergeCopy n next ->
+                  let slots = IM.findWithDefault IS.empty n seen
+                   in if IS.member slot slots
+                        then step current seen queue pending slot owner rest
+                        else
+                          let updated = IM.insert n (IS.insert slot slots) seen
+                           in seq updated (forward updated next)
+                MakeCopy use next ->
+                  if beneath frames owner (useBinding use)
+                    then case allocateAt frames use slot current of
+                      Left e -> Left e
+                      Right (target, updated) ->
+                        let receiver = useReceiver use
+                            work = if IS.member receiver changing then enqueue target receiver next pending else pending
+                         in seq work (step updated seen queue work slot owner rest)
+                    else forward seen next
+   in run universe IM.empty [] (foldlStrict seedWorkItem [] (IM.toAscList nodes))
+
+-- A transport replaces only the slots copied at that use. All other
+-- inputs survive unchanged. Publish those identities from the final
+-- saturated input sets, never from the projected discovery graph.
+solveTransports nodes dependents sites universe = do
+  let copies = universeTransitions universe
+      evaluateNode values demand = case demand of
+        InstantiateNode use input ->
+          let inputs = IM.get input values
+           in case IM.lookup use copies of
+                Nothing -> Right inputs
+                Just row ->
+                  Right
+                    ( foldlStrict
+                        ( \slots (slot, target) ->
+                            if IS.member slot inputs
+                              then IS.insert target (IS.delete slot slots)
+                              else slots
+                        )
+                        inputs
+                        (IM.toAscList row)
                     )
-                    rest
-                    (dependencies (IM.get node nodes))
-                next = IS.foldl advance IS.empty pending
-             in walk (depth + 1) next measured
-   in walk 0 (IS.singleton input) IM.empty
+        _ -> evaluate universe values demand
+  (values, updates) <- saturateWith evaluateNode (IM.keysSet (universeSlots universe)) nodes dependents (seedWork nodes) (IM.map (\_ -> IS.empty) nodes) 0
+  let collect seen demand = case demand of
+        InstantiateNode use input ->
+          let inputs = IM.get input values
+              merged = IS.union inputs (IM.findWithDefault IS.empty use seen)
+           in if IS.null inputs then seen else seq merged (IM.insert use merged seen)
+        _ -> seen
+      identities use inputs = case IM.lookup use copies of
+        Nothing -> Just inputs
+        Just row ->
+          let rest = IS.difference inputs (IM.keysSet row)
+           in if IS.null rest then Nothing else Just rest
+      inherited = IM.mapMaybeWithKey identities (foldlStrict collect IM.empty (IM.elems nodes))
+      next = nextSlot universe
+      slots = universeSlots universe
+      origins = universeSeeds universe
+      final = case sites of
+        [] -> InheritedUniverse next slots origins inherited
+        [site] -> case IM.get site nodes of
+          InstantiateNode use _ -> SingleCopyUniverse next slots origins use (IM.get use copies) inherited
+          _ -> universe
+        _ -> Universe next slots origins (IM.unionWith IM.union copies (IM.map identityMappings inherited))
+  Right (Plan final values updates)
+
+-- Keep the original entry points for callers with a validated graph.
+discoverValidated ::
+  IntMap Frame ->
+  IntMap Seed ->
+  IntMap Use ->
+  IntMap Demand ->
+  IntMap IntSet ->
+  Either String Discovery
+discoverValidated = discoverUniverse
+
+solveInherited :: IntMap Seed -> IntMap Demand -> IntMap IntSet -> Either String Plan
+solveInherited seeds nodes dependents =
+  solveTransports nodes dependents [] (allocateSeeds seeds)
 
 solveSingleCopy ::
   IntMap Frame ->
@@ -881,86 +741,16 @@ solveSingleCopy ::
   Either String Plan
 solveSingleCopy frames seeds uses nodes dependents copying =
   case IM.get copying nodes of
-    InstantiateNode site input -> do
-      let use = IM.get site uses
-          distances = seedDistances nodes copying input
-          candidates =
-            IM.foldrWithKey
-              ( \node demand rest -> case demand of
-                  SeedNode seed -> case IM.lookup node distances of
-                    Just depth ->
-                      if beneath frames (seedOwner (IM.get seed seeds)) (useBinding use)
-                        then (depth, node, seed) : rest
-                        else rest
-                    Nothing -> rest
-                  _ -> rest
-              )
-              []
-              nodes
-          before (distance, node, _) (other, peer, _) =
-            if distance == other then compareInt node peer else compareInt distance other
-          copy universe (_, _, seed) =
-            mapEither
-              snd
-              (allocateAt frames use (IM.get seed (universeSeeds universe)) universe)
-          equations =
-            IM.mapWithKey
-              ( \output demand -> case demand of
-                  InstantiateNode _ n -> if output == copying then demand else RefNode n
-                  _ -> demand
-              )
-              nodes
-      universe <- foldM copy (allocateSeeds seeds) (sortBy before candidates)
-      mapping <- require "reachable instantiation" site (universeTransitions universe)
-      let evaluateNode values demand = case demand of
-            InstantiateNode _ n ->
-              let inputs = IM.get n values
-               in Right
-                    ( IM.foldlWithKey
-                        ( \slots slot target ->
-                            if IS.member slot inputs
-                              then IS.insert target (IS.delete slot slots)
-                              else slots
-                        )
-                        inputs
-                        mapping
-                    )
-            _ -> evaluate universe values demand
-      (values, updates) <-
-        saturateWith
-          evaluateNode
-          (IM.keysSet (universeSlots universe))
-          equations
-          dependents
-          (seedWork nodes)
-          (IM.map (\_ -> IS.empty) nodes)
-          0
-      let copyInputs = IM.keysSet mapping
-          inherited =
-            IM.foldl
-              ( \seen demand -> case demand of
-                  InstantiateNode use n ->
-                    let inputs = IM.get n values
-                        live = if use == site then IS.difference inputs copyInputs else inputs
-                     in if IS.null live then seen else IM.insertWith IS.union use live seen
-                  _ -> seen
-              )
-              IM.empty
-              nodes
-      Right
-        ( Plan
-            ( SingleCopyUniverse
-                (nextSlot universe)
-                (universeSlots universe)
-                (universeSeeds universe)
-                site
-                mapping
-                inherited
-            )
-            values
-            updates
-        )
+    InstantiateNode site _ -> do
+      let owners = IS.fromList (map seedOwner (IM.elems seeds))
+      universe <- discoverCopies frames seeds uses nodes dependents [copying] owners
+      _ <- require "reachable instantiation" site (universeTransitions universe)
+      solveTransports nodes dependents [copying] universe
     _ -> Left "class demand: missing copying instantiation"
+
+-- Compare the bitmaps without expanding every propagated slot into a list.
+sameSlots :: IntSet -> IntSet -> Bool
+sameSlots a b = IS.size a == IS.size b && IS.isSubsetOf a b
 
 solve :: [Frame] -> [Seed] -> [Use] -> IntMap Demand -> Either String Plan
 solve frameList seedList useList nodes =
@@ -997,21 +787,12 @@ solve frameList seedList useList nodes =
             let dependents = dependentNodes nodes
             if inheritsEveryOrigin frames seeds uses nodes
               then solveInherited seeds nodes dependents
-              else case copySites frames seeds uses nodes dependents of
-                Just [] -> solveInherited seeds nodes dependents
-                Just [only] -> solveSingleCopy frames seeds uses nodes dependents only
-                _ -> do
-                  Discovery universe reached _ <- discoverValidated frames seeds uses nodes dependents
-                  (values, updates) <-
-                    saturate
-                      universe
-                      (IM.keysSet (universeSlots universe))
-                      nodes
-                      dependents
-                      (seedWork nodes)
-                      (IM.map (\_ -> IS.empty) nodes)
-                      0
-                  ensure
-                    (IM.eqIntMap IS.eqIntSet reached values)
-                    "class demand: preallocation and immutable saturation disagree"
+              else case copySitesWithTargets frames seeds uses nodes dependents of
+                Just ([], _) -> solveInherited seeds nodes dependents
+                Just (sites, changing) -> do
+                  universe <- discoverCopies frames seeds uses nodes dependents sites changing
+                  solveTransports nodes dependents sites universe
+                Nothing -> do
+                  Discovery universe _ _ <- discoverValidated frames seeds uses nodes dependents
+                  (values, updates) <- saturate universe (IM.keysSet (universeSlots universe)) nodes dependents (seedWork nodes) (IM.map (\_ -> IS.empty) nodes) 0
                   Right (Plan universe values updates)

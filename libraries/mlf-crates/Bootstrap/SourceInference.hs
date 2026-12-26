@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.SourceInference where
 
@@ -1967,11 +1967,14 @@ declaresConvention annotation = case annotation of
 initializeProtection :: SourcePlan -> Map String Bool -> Either String SourcePlan
 initializeProtection plan = initializeProtectionWithInputs (planSourceInputs plan) plan
 
-initializeProtectionWithInputs inputs (SourcePlan inventory graph count used externals instances _) imported = do
+initializeProtectionWithInputs inputs plan =
+  initializeProtectionFrom (map (\(n, ann, rhs) -> (n, ann, Classes.lowerSourceRhs (planInventory plan) rhs)) inputs) plan
+
+initializeProtectionFrom inputs (SourcePlan inventory graph count used externals instances _) imported = do
   let sourceRefs = case graph of
         NamedPlan _ _ _ -> Nothing
         IndexedPlan _ rows _ _ _ -> Just (\i -> fromMaybe [] (plannedReferences (V.at rows i)))
-  flags <- Classes.inventoryProtectionWith sourceRefs inventory imported instances inputs
+  flags <- Classes.inventoryProtectionFrom sourceRefs inventory imported instances inputs
   Right (SourcePlan inventory graph count used externals instances flags)
 
 initialContracts ::
@@ -2414,7 +2417,7 @@ mutualEvidenceLabels registry members specs =
                       (owner,)
                       ( mapM
                           ( \(spelling, cls) ->
-                              mapOptional (spelling, cls,) (M.lookup compareString cls registry)
+                              mapOptional (spelling,cls,) (M.lookup compareString cls registry)
                           )
                           (zip names classes)
                       )
@@ -2572,7 +2575,9 @@ planStepsUsing selectBindings projection =
 
 planStepsWithRows = planStepsReading (Dependency.valueOccurrences True False)
 
-planStepsReading references selectBindings projection selectRows plan = case planGraph plan of
+planStepsReading = planStepsLowered Nothing
+
+planStepsLowered lowered references selectBindings projection selectRows plan = case planGraph plan of
   NamedPlan _ _ groups -> map (\names -> (names, \_ contracts -> prepareGroupUsing selectBindings plan contracts names)) groups
   IndexedPlan symbols rows _ _ groups ->
     let row = selectRows symbols rows
@@ -2591,8 +2596,11 @@ planStepsReading references selectBindings projection selectRows plan = case pla
               ordinary = fst parts
               generated = snd parts
               members = map (compose snd snd)
+              prepared = mapOptional (\read -> map (compose read fst) ordinary) lowered
               prepare checked contracts =
-                prepareCheckedReading
+                prepareCheckedFrom
+                  prepared
+                  contracts
                   references
                   checked
                   (Just (map fst ordinary, map fst generated))
@@ -2646,11 +2654,12 @@ protectedQueryPlanReading references original imported =
                       queryStepsFrom
                         plan
                         scope
-                        ( planStepsReading
+                        ( planStepsLowered
+                            (Just (compose snd (V.at rows)))
                             references
                             (\_ _ -> [])
                             (\_ -> declName scope)
-                            (\_ _ -> V.at rows)
+                            (\_ _ -> compose fst (V.at rows))
                             plan
                         )
                     else querySteps plan scope
@@ -2661,10 +2670,16 @@ protectedQueryPlanReading references original imported =
           plan <- initializeProtection original imported
           Right (plan, \contracts -> open contracts plan Nothing)
         IndexedPlan symbols bindings ids _ _ ->
-          let rows = V.fromList (map (planIndexedBinding symbols bindings) (V.indices bindings))
-              inputs = map (compose snd (V.at rows)) ids
+          -- The same declaration IDs index protection and the unambiguous
+          -- query projection. Keep the original syntax for query keys.
+          let project i =
+                let row = planIndexedBinding symbols bindings i
+                 in (row, Classes.lowerSourceRhs (planInventory original) (sourceRhs (snd row)))
+              rows = V.fromList (map project (V.indices bindings))
+              input i = case V.at rows i of
+                ((_, (n, ann, _)), rhs) -> (n, ann, rhs)
            in do
-                plan <- initializeProtectionWithInputs inputs original imported
+                plan <- initializeProtectionFrom (map input ids) original imported
                 Right (plan, \contracts -> open contracts plan (Just rows))
 
 -- This context belongs to one finite parsed file and its checked predecessor
@@ -2998,7 +3013,12 @@ sourceContractEnvironmentNames contracts _ methods _ suffix =
 
 prepareWithChecked = prepareCheckedReading (Dependency.valueOccurrences True False)
 
-prepareCheckedReading
+prepareCheckedReading references supplied owners selectBindings reserved knownOwner eligible plan contracts names original support overloads protected =
+  prepareCheckedFrom Nothing overloads references supplied owners selectBindings reserved knownOwner eligible plan contracts names original support overloads protected
+
+prepareCheckedFrom
+  normalized
+  evidenceKeys
   references
   supplied
   owners
@@ -3025,8 +3045,12 @@ prepareCheckedReading
         inventory = case checked of
           Just current -> Classes.withCheckedClassContracts (checkedFacts current) base
           Nothing -> Classes.withNamedClassContracts overloads protected base
+    -- Indexed steps derive overloads by mapping the values in contracts.
+    -- This test observes only membership, including class-free bindings.
+    -- Keep the named view for callers supplying their own environment.
+    let mayHaveEvidence (_, _, rhs) = Classes.hasUnsignedLocalEvidence inventory evidenceKeys rhs
     ensure
-      (not localEvidence || any (\(_, _, rhs) -> Classes.hasUnsignedLocalEvidence inventory overloads rhs) original)
+      (not localEvidence || any mayHaveEvidence original)
       "source group has no unsigned local evidence"
     selected <-
       if ground
@@ -3049,7 +3073,17 @@ prepareCheckedReading
           Nothing -> ensure (not (M.member compareString name contracts)) "source SCC imports its own checked predecessor"
       )
       names
-    let owner = case knownOwner of
+    -- Ground dispatch rewrites the RHS. Multi-member lowering owns a
+    -- separate joint Fresh run. Only protection reads the individual RHSs.
+    let standalone = case normalized of
+          Just bodies -> if ground then map (compose (Classes.lowerSourceRhs inventory) sourceRhs) selected else bodies
+          Nothing -> map (compose (Classes.lowerSourceRhs inventory) sourceRhs) selected
+        lowerRoot duplicates name body =
+          let environmentNames = case reserved of
+                Nothing -> \_ _ env suffix -> Classes.sourceEnvironmentNames env suffix
+                Just _ -> sourceContractEnvironmentNames contracts
+           in Classes.lowerPreparedRoot localEvidence duplicates references environmentNames owner inventory overloads protected name body
+        owner = case knownOwner of
           Just _ -> knownOwner
           Nothing -> case (graph, names) of
             (IndexedPlan _ _ _ _ _, [name]) -> case Classes.inventoryDeclarations inventory of
@@ -3111,28 +3145,12 @@ prepareCheckedReading
         outcome <-
           runFreshState
             ( if null support && eligibleMember original
-                then case selected of
-                  [(name, Nothing, rhs)] -> do
-                    let lower =
-                          if localEvidence
-                            then Classes.lowerUnsignedRootDirect
-                            else case checked of
-                              Nothing -> Classes.lowerUnsignedRootReading
-                              Just current -> if trial then Classes.lowerUnsignedRootWithDuplicates (checkedDuplicateArguments registry current) else Classes.lowerUnsignedRootReading
-                    lowered <-
-                      ( case reserved of
-                          Nothing ->
-                            lower
-                              references
-                              (\_ _ env suffix -> Classes.sourceEnvironmentNames env suffix)
-                              owner
-                          Just _ -> lower references (sourceContractEnvironmentNames contracts) owner
-                      )
-                        inventory
-                        overloads
-                        protected
-                        name
-                        rhs
+                then case (selected, standalone) of
+                  ([(name, Nothing, rhs)], [body]) -> do
+                    let duplicates = case checked of
+                          Just current -> if trial then checkedDuplicateArguments registry current else (\_ -> Nothing)
+                          Nothing -> \_ -> Nothing
+                    lowered <- lowerRoot duplicates name body
                     case lowered of
                       Classes.SourceRootLowering originalBody issued candidates protected -> do
                         let compacted = case checked of
@@ -3185,22 +3203,10 @@ prepareCheckedReading
                               (Just (RootAuthority name labels protectedNow typed marked))
                               contracts
                           )
-                  [(name, Just annotation@(SAnnotation [] ty), rhs)] -> do
-                    let lower = if localEvidence then Classes.lowerUnsignedRootDirect else Classes.lowerUnsignedRootReading
-                    lowered <-
-                      ( case reserved of
-                          Nothing ->
-                            lower
-                              references
-                              (\_ _ env suffix -> Classes.sourceEnvironmentNames env suffix)
-                              owner
-                          Just _ -> lower references (sourceContractEnvironmentNames contracts) owner
-                      )
-                        inventory
-                        overloads
-                        protected
-                        name
-                        (SSignature rhs annotation)
+                  ([(name, Just annotation@(SAnnotation [] ty), _)], [standaloneBody]) -> do
+                    -- Both surface passes preserve SSignature. Its annotation
+                    -- contributes no term names or Fresh allocations.
+                    lowered <- lowerRoot (\_ -> Nothing) name (mapEither (\rhs -> SSignature rhs annotation) standaloneBody)
                     case lowered of
                       Classes.SourceRootLowering body labels _ _ -> do
                         freshLift (ensure (null labels) "signed source root leaked ordinary obligations")
@@ -3225,8 +3231,7 @@ prepareCheckedReading
                   let environmentNames = case reserved of
                         Nothing -> \_ _ env suffix -> Classes.sourceEnvironmentNames env suffix
                         Just _ -> sourceContractEnvironmentNames contracts
-                  let lowerGroup = if localEvidence then Classes.lowerSourceGroupDirect else Classes.lowerSourceGroupUsingSlots
-                  lowered <- lowerGroup environmentNames memberOrder inventory overloads protected selected
+                  lowered <- Classes.lowerPreparedGroup localEvidence environmentNames memberOrder inventory overloads protected (zip selected standalone)
                   case lowered of
                     (body, specs) -> do
                       values <- freshLift (Inference.extractLoweredDeclarations body)
