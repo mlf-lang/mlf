@@ -516,9 +516,12 @@ typedef struct StaticRootRange {
 /* A queued slot belongs to a stable root, a pinned object, or the
  * destination of a promotion. Bit 0 of slot_tagged records whether the
  * slot resides inside an Old-Gen owner (1) vs a root/kept-nursery slot (0).
+ * Bit 1 permits replacing a selector in an exact heap value slot. This is
+ * independent of bit 0: dense fresh owners collect their pins in bulk.
  * Every MlfValue** slot is 8B-aligned, and old_owner_is_marked() resolves
  * any interior slot address to its enclosing Old-Gen span slot in O(1) or
  * large object via binary search, shrinking WorkItem from 24 B to 16 B. */
+enum { WORK_OLD_OWNER = 1u, WORK_SELECTOR = 2u };
 typedef struct WorkItem {
     uintptr_t slot_tagged;
     MlfValue *target;
@@ -1464,7 +1467,7 @@ static inline void *nursery_promote_raw(size_t sz) {
 
 static MlfValue *evacuate_value_ptr(MlfValue *p);
 
-static inline void trace_value_slot(void *owner, MlfValue **slot) {
+static inline void trace_slot(void *owner, MlfValue **slot, uintptr_t permission) {
     MlfValue *v = *slot;
     if (!is_nursery_ptr(v)) return;
     uint8_t st = nursery_block_state[nursery_block_index(v)];
@@ -1484,7 +1487,16 @@ static inline void trace_value_slot(void *owner, MlfValue **slot) {
     }
     if (MLF_UNLIKELY(evac_worklist.count == evac_worklist.cap)) grow_evac_worklist();
     evac_worklist.data[evac_worklist.count++] =
-        (WorkItem){(uintptr_t)slot | (uintptr_t)(owner != NULL), v};
+        (WorkItem){(uintptr_t)slot | (uintptr_t)(owner != NULL) | permission, v};
+}
+
+static inline void trace_value_slot(void *owner, MlfValue **slot) {
+    trace_slot(owner, slot, 0u);
+}
+
+static inline void trace_heap_value_slot(void *owner, MlfValue **slot) {
+    /* Retained nursery objects are scanned with a NULL owner. */
+    trace_slot(owner, slot, owner ? WORK_SELECTOR : 0u);
 }
 
 static void trace_value_common(void *owner, MlfObj *v);
@@ -1562,7 +1574,7 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
         nursery_write_ptr((char *)raw + 8, canon);
         MlfValue **fields = ctor_fields_ptr(dst);
         for (size_t i = 0; i < (size_t)arity; ++i)
-            trace_value_slot(dst, &fields[i]);
+            trace_heap_value_slot(dst, &fields[i]);
         return canon;
     }
 
@@ -1665,8 +1677,8 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
             MlfValue *canon = mlf_tag_whnf(dst);
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
-            trace_value_slot(dst, &f[0]);
-            trace_value_slot(dst, &f[1]);
+            trace_heap_value_slot(dst, &f[0]);
+            trace_heap_value_slot(dst, &f[1]);
             return canon;
         }
         if (arity == 1u) {
@@ -1677,7 +1689,7 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
             MlfValue *canon = mlf_tag_whnf(dst);
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
-            trace_value_slot(dst, &ctor_fields_ptr(dst)[0]);
+            trace_heap_value_slot(dst, &ctor_fields_ptr(dst)[0]);
             return canon;
         }
         if (arity == 3u) {
@@ -1687,9 +1699,9 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
             MlfValue **f = ctor_fields_ptr(dst);
-            trace_value_slot(dst, &f[0]);
-            trace_value_slot(dst, &f[1]);
-            trace_value_slot(dst, &f[2]);
+            trace_heap_value_slot(dst, &f[0]);
+            trace_heap_value_slot(dst, &f[1]);
+            trace_heap_value_slot(dst, &f[2]);
             return canon;
         }
         if (MLF_LIKELY(arity >= 4u && arity <= 7u)) {
@@ -1705,7 +1717,7 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
             for (size_t i = 0; i < (size_t)arity; ++i)
-                trace_value_slot(dst, &fields[i]);
+                trace_heap_value_slot(dst, &fields[i]);
             return canon;
         }
         return evacuate_nursery_slow(p, raw, w0);
@@ -1727,7 +1739,7 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
             for (size_t i = 0; i < (size_t)aux; ++i)
-                trace_value_slot(dst, &slots[i]);
+                trace_heap_value_slot(dst, &slots[i]);
             return canon;
         }
     }
@@ -1739,7 +1751,7 @@ static MLF_HOT MlfValue *promote_direct_value(MlfValue *p, MlfObj *raw, uint64_t
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
         trace_value_slot(dst, &dst->as.application.function);
-        trace_value_slot(dst, &dst->as.application.argument);
+        trace_heap_value_slot(dst, &dst->as.application.argument);
         return canon;
     }
     return evacuate_nursery_slow(p, raw, w0);
@@ -1896,7 +1908,7 @@ static inline void trace_closure_env_or_value_slot(void *owner, MlfEnv **slot) {
 static void trace_env(void *owner, MlfEnv *e) {
     size_t n = env_count(e);
     for (size_t i = 0; i < n; ++i) {
-        trace_value_slot(owner, &e->slots[i]);
+        trace_heap_value_slot(owner, &e->slots[i]);
     }
 }
 
@@ -1922,7 +1934,7 @@ static void trace_value_common(void *owner, MlfObj *v) {
         size_t n = (size_t)v->aux;
         if (n > 0u) {
             MlfValue **slots = compact_slots_ptr(v);
-            for (size_t i = 0; i < n; ++i) trace_value_slot(owner, &slots[i]);
+            for (size_t i = 0; i < n; ++i) trace_heap_value_slot(owner, &slots[i]);
         } else {
             trace_closure_env_or_value_slot(owner, &v->as.closure.env);
         }
@@ -1936,6 +1948,9 @@ static void trace_value_common(void *owner, MlfObj *v) {
         trace_closure_env_or_value_slot(owner, &v->as.closure_multi.env);
         break;
     case APPLICATION:
+        trace_value_slot(owner, &v->as.application.function);
+        trace_heap_value_slot(owner, &v->as.application.argument);
+        break;
     case CALL_STACK:
         trace_value_slot(owner, &v->as.application.function);
         trace_value_slot(owner, &v->as.application.argument);
@@ -1954,12 +1969,12 @@ static void trace_value_common(void *owner, MlfObj *v) {
     case CONSTRUCTOR_PACKED: {
         size_t arity = (size_t)v->flags;
         MlfValue **fields = ctor_fields_ptr(v);
-        for (size_t i = 0; i < arity; ++i) trace_value_slot(owner, &fields[i]);
+        for (size_t i = 0; i < arity; ++i) trace_heap_value_slot(owner, &fields[i]);
         break;
     }
     case CONSTRUCTOR_WIDE: {
         WideConstructor *wc = (WideConstructor *)v;
-        for (size_t i = 0; i < (size_t)wc->count; ++i) trace_value_slot(owner, &wc->fields[i]);
+        for (size_t i = 0; i < (size_t)wc->count; ++i) trace_heap_value_slot(owner, &wc->fields[i]);
         break;
     }
     case WRITE_INT_ACTION:
@@ -2250,6 +2265,129 @@ static inline void nursery_close_active_block(void) {
     mlf_nursery_fast.start_bits = NULL;
 }
 
+/* A selector may inspect a payload only when we can bound its allocation.
+ * A retained start proves just the header is readable. After partial pinning,
+ * the original start map is lost even when the block is evacuated again. */
+static size_t selector_extent(const void *raw, int minor) {
+    uintptr_t addr = (uintptr_t)raw;
+    if (!in_nursery(raw)) {
+        int large = old_dir_lookup(addr) == OLD_DIR_LARGE;
+        if ((large && old_large_index_dirty) || !old_is_live_obj_ptr(raw)) return 0;
+        return old_obj_slot_size(raw, large);
+    }
+    if (!minor) return 0;
+    size_t b = nursery_block_index(raw);
+    uint8_t state = nursery_block_state[b];
+    if (state != BLOCK_EVACUATED && state != BLOCK_PINNED && state != BLOCK_TENURED) return 0;
+    size_t used = nursery_blocks[b].used_bytes;
+    size_t off = addr - (uintptr_t)nursery_block_start(b);
+    if (off >= used || used - off < sizeof(uint64_t)) return 0;
+    size_t g = off >> MLF_NURSERY_GRANULE_SHIFT;
+    size_t w = g >> 6;
+    const uint64_t *map = nursery_block_start_bits(b);
+    uint64_t bit = UINT64_C(1) << (g & 63u);
+    if (!(map[w] & bit)) return 0;
+    if (state != BLOCK_EVACUATED) return sizeof(uint64_t);
+    if (nursery_blocks[b].pin_streak) return 0;
+
+    uint64_t later = map[w] & ~(bit | (bit - 1u));
+    while (!later && ++w < nursery_words_per_block) later = map[w];
+    if (later) {
+        size_t end = ((w << 6) + mlf_ctz64(later)) << MLF_NURSERY_GRANULE_SHIFT;
+        if (end < used) used = end;
+    }
+    return used - off;
+}
+
+static inline int selector_candidate(uint64_t w0) {
+    /* Neither packed arity nor a BUSY transition confers permission. */
+    return (Tag)(uint8_t)w0 == THUNK && (w0 & 0x8000u);
+}
+
+/* Phase 1B: pure field projections. A NULL result means use the original
+ * edge. Never force, allocate, rewrite a selector or publish a forwarding
+ * pointer here. The field may still need ordinary evacuation or marking. */
+static MLF_NOINLINE MLF_COLD MlfValue *selector_field(MlfValue *v, const void *parent, int minor) {
+    if (!parent || in_nursery(parent)) return NULL;
+    uintptr_t p = (uintptr_t)parent;
+    for (size_t i = 0; i < static_root_count; ++i) {
+        uintptr_t lo = (uintptr_t)static_root_ranges[i].low;
+        if (p < (uintptr_t)static_root_ranges[i].high &&
+            (p >= lo || lo - p < sizeof(MlfValue *))) return NULL;
+    }
+    /* A heap value slot can itself be registered as an exact root. */
+    for (const MlfRoots *r = native_roots; r; r = r->previous) {
+        uintptr_t lo = (uintptr_t)r->values;
+        if (p >= lo && (p - lo) / sizeof(MlfValue *) < r->count) return NULL;
+    }
+
+    enum { LIMIT = 8 };
+    const void *seen[3 * LIMIT];
+    unsigned selectors = 0, indirects = 0, forwards = 0, nseen = 0;
+    int index = -1;  /* >= 0 while resolving the scrutinee */
+    while (v) {
+        if (is_immediate(v)) return index < 0 ? v : NULL;
+        const char *raw = (const char *)mlf_untag_const(v);
+        size_t bytes = selector_extent(raw, minor);
+        if (bytes < 8u) return NULL;
+        uint64_t w0 = nursery_read_u64(raw);
+        Tag tag = (Tag)(uint8_t)w0;
+        if (w0 >> 63) {
+            if (w0 != ((uint64_t)FWD_TAG << 32) || !in_nursery(raw) ||
+                bytes < 16u || ++forwards > LIMIT) return NULL;
+            v = (MlfValue *)nursery_read_ptr(raw + 8);
+        } else if (is_whnf_fast(v) != (tag >= CLOSURE) || tag <= BUSY ||
+                   tag > CLOSURE_MULTI || tag == CONSTRUCTOR_2_RESERVED ||
+                   tag == ST_ACTION_RESERVED) {
+            return NULL;
+        } else if (tag == INDIRECT) {
+            if (bytes < 16u || ++indirects > LIMIT) return NULL;
+            v = (MlfValue *)nursery_read_ptr(raw + 8);
+        } else if (index >= 0) {
+            uint64_t count;
+            size_t header;
+            if (tag == CONSTRUCTOR_PACKED) {
+                count = mlf_packed_ctor_arity_from_w0(w0);
+                header = 8u;
+            } else if (tag == CONSTRUCTOR_WIDE && !(w0 & 0xff00u) && bytes >= 16u) {
+                count = nursery_read_u64(raw + 8);
+                if (count < 256u) return NULL;
+                header = 16u;
+            } else {
+                return NULL;
+            }
+            if ((unsigned)index >= count || count > (bytes - header) / 8u) return NULL;
+            v = (MlfValue *)nursery_read_ptr(raw + header + 8u * (unsigned)index);
+            index = -1;
+            continue;  /* Different selectors may project the same record. */
+        } else if (selector_candidate(w0)) {
+            /* Require aux == 1, zero pad and reserved bit 6 clear. */
+            if ((w0 & ~UINT64_C(0x3f00)) != UINT64_C(0x18003) ||
+                bytes < 24u || ++selectors > LIMIT) return NULL;
+            MlfCode code;
+            memcpy(&code, raw + 8, sizeof code);
+            if (!code) return NULL;
+            index = (int)((w0 >> 8) & 63u);
+            v = (MlfValue *)nursery_read_ptr(raw + 16);
+        } else {
+            return v;  /* Preserve the field's exact (possibly lazy) handle. */
+        }
+        for (unsigned i = 0; i < nseen; ++i)
+            if (seen[i] == raw) return NULL;
+        seen[nseen++] = raw;
+    }
+    return NULL;
+}
+
+/* An earlier occurrence of this slot may already have selected a field.
+ * Even a later ordinary alias forwarding S must not undo that choice. */
+static inline int work_slot_changed(uintptr_t tagged, MlfValue **slot, MlfValue *target) {
+    if (!(tagged & WORK_SELECTOR) || *slot == target) return 0;
+    if ((tagged & WORK_OLD_OWNER) && is_pinned_nursery_ptr(*slot))
+        remset_push_vec(&remset_next, (void *)slot, slot);
+    return 1;
+}
+
 typedef struct IndDeferred {
     MlfObj *ind_raw;
     uintptr_t slot_tagged;
@@ -2278,8 +2416,9 @@ static MLF_NOINLINE MLF_HOT void drain_evac_worklist(void) {
         size_t ind_n = 0u;
         for (size_t i = 0; i < n; ++i) {
             WorkItem e = batch[i];
-            MlfValue **slot = (MlfValue **)(e.slot_tagged & ~(uintptr_t)1u);
-            int has_owner = (int)(e.slot_tagged & 1u);
+            MlfValue **slot = (MlfValue **)(e.slot_tagged & ~(uintptr_t)3u);
+            int has_owner = (int)(e.slot_tagged & WORK_OLD_OWNER);
+            if (MLF_UNLIKELY(work_slot_changed(e.slot_tagged, slot, e.target))) continue;
             MlfObj *raw = mlf_untag(e.target);
             uint64_t w0 = nursery_read_u64(raw);
             if (MLF_UNLIKELY((int64_t)w0 < 0)) {
@@ -2320,15 +2459,24 @@ static MLF_NOINLINE MLF_HOT void drain_evac_worklist(void) {
                 if (MLF_UNLIKELY(has_owner && is_pinned_nursery_ptr(nv)))
                     remset_push_vec(&remset_next, (void *)slot, slot);
             } else {
-                /* Only forwarding and INDIRECT folding may resolve to a
-                 * pinned nursery target. Every direct promotion is old. */
+                if (MLF_UNLIKELY(selector_candidate(w0)) && (e.slot_tagged & WORK_SELECTOR)) {
+                    MlfValue *field = selector_field(e.target, slot, 1);
+                    if (field) {
+                        MlfValue *nv = evacuate_value_ptr(field);
+                        *slot = nv;
+                        if (has_owner && is_pinned_nursery_ptr(nv))
+                            remset_push_vec(&remset_next, (void *)slot, slot);
+                        continue;
+                    }
+                }
                 *slot = promote_direct_value(e.target, raw, w0);
             }
         }
         for (size_t k = 0; k < ind_n; ++k) {
             IndDeferred d = ind_buf[k];
-            MlfValue **slot = (MlfValue **)(d.slot_tagged & ~(uintptr_t)1u);
-            int has_owner = (int)(d.slot_tagged & 1u);
+            MlfValue **slot = (MlfValue **)(d.slot_tagged & ~(uintptr_t)3u);
+            int has_owner = (int)(d.slot_tagged & WORK_OLD_OWNER);
+            if (MLF_UNLIKELY(work_slot_changed(d.slot_tagged, slot, (MlfValue *)d.ind_raw))) continue;
             uint64_t iw0 = nursery_read_u64(d.ind_raw);
             MlfValue *canon;
             if (MLF_UNLIKELY((int64_t)iw0 < 0)) {
@@ -2370,9 +2518,9 @@ enum {
  * the container (return 0); dense pinned containers (> 64) keep their single
  * FreshOld entry compressed in-place (return 1) while still evacuating all
  * movable slots in bounded <= 2048-slot chunks. */
-static int trace_fresh_old_slots(void *owner, MlfValue **slots, size_t count) {
+static int trace_fresh_old_slots(void *owner, MlfValue **slots, size_t count, uintptr_t permission) {
     if (count <= FRESH_OLD_DENSE_PIN_LIMIT) {
-        for (size_t j = 0; j < count; ++j) trace_value_slot(owner, &slots[j]);
+        for (size_t j = 0; j < count; ++j) trace_slot(owner, &slots[j], permission);
         if (evac_worklist.count >= 4096u) drain_evac_worklist();
         return 0;
     }
@@ -2398,7 +2546,7 @@ static int trace_fresh_old_slots(void *owner, MlfValue **slots, size_t count) {
                 }
             }
             if (MLF_UNLIKELY(evac_worklist.count == evac_worklist.cap)) grow_evac_worklist();
-            evac_worklist.data[evac_worklist.count++] = (WorkItem){(uintptr_t)&slots[j], v};
+            evac_worklist.data[evac_worklist.count++] = (WorkItem){(uintptr_t)&slots[j] | permission, v};
             had_movable = 1;
         }
         if (had_movable) drain_evac_worklist();
@@ -2584,7 +2732,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
         switch (f.kind) {
         case FRESH_OLD_ENV: {
             MlfEnv *e = (MlfEnv *)f.owner;
-            if (trace_fresh_old_slots(f.owner, e->slots, f.count))
+            if (trace_fresh_old_slots(f.owner, e->slots, f.count, WORK_SELECTOR))
                 remset_fresh_old.data[fresh_keep++] = f;
             break;
         }
@@ -2595,26 +2743,27 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
             } else {
                 if (v->tag == BUSY) trace_value_slot(f.owner, &v->as.indirect);
                 size_t n = (size_t)v->aux;
-                if (n > 0u && trace_fresh_old_slots(f.owner, compact_slots_ptr(v), n))
+                uintptr_t permission = (v->tag == THUNK || v->tag == CLOSURE) ? WORK_SELECTOR : 0u;
+                if (n > 0u && trace_fresh_old_slots(f.owner, compact_slots_ptr(v), n, permission))
                     remset_fresh_old.data[fresh_keep++] = f;
             }
             break;
         }
         case FRESH_OLD_CONSTRUCTOR_PACKED: {
             MlfObj *v = (MlfObj *)f.owner;
-            if (trace_fresh_old_slots(f.owner, ctor_fields_ptr(v), f.count))
+            if (trace_fresh_old_slots(f.owner, ctor_fields_ptr(v), f.count, WORK_SELECTOR))
                 remset_fresh_old.data[fresh_keep++] = f;
             break;
         }
         case FRESH_OLD_CONSTRUCTOR_WIDE: {
             WideConstructor *wc = (WideConstructor *)f.owner;
-            if (trace_fresh_old_slots(f.owner, wc->fields, f.count))
+            if (trace_fresh_old_slots(f.owner, wc->fields, f.count, WORK_SELECTOR))
                 remset_fresh_old.data[fresh_keep++] = f;
             break;
         }
         case FRESH_OLD_ARRAY_CELLS: {
             MlfValue **cells = (MlfValue **)f.owner;
-            if (trace_fresh_old_slots(f.owner, cells, f.count))
+            if (trace_fresh_old_slots(f.owner, cells, f.count, 0u))
                 remset_fresh_old.data[fresh_keep++] = f;
             break;
         }
@@ -2775,14 +2924,11 @@ static inline void old_mark_val(const MlfValue *v) {
     old_mark_obj_ptr((const void *)((uintptr_t)v & ~(uintptr_t)8u));
 }
 
-/* Phase 1A (#495): Major-GC Old-Gen INDIRECT parent-slot short-circuiting.
- * Strictly invoked ONLY on precise mutable heap/root slots (NEVER on
- * conservative C stack or static_root_ranges words). Collapses bounded
- * settled INDIRECT chains (tag == INDIRECT == 2), never touches BUSY/HOLE/
- * THUNK/APPLICATION, preserves/upgrades canonical Bit-3 WHNF tagging, guards
- * against cyclic/lasso chains, and never steps across an Old->Nursery edge so
- * Old-Gen remset entries remain intact until the next Minor GC promotes them. */
-static MLF_NOINLINE MlfValue *old_resolve_and_mark_deferred(MlfValue *orig) {
+/* Phase 1A folds bounded settled INDIRECT chains on precise mutable slots.
+ * Phase 1B additionally accepts direct selector thunks on opted-in heap
+ * slots only. Neither traversal forces a value or crosses into the nursery. */
+static MLF_NOINLINE MlfValue *old_resolve_and_mark_deferred(MlfValue *orig,
+                                                           const void *parent) {
     uintptr_t orig_raw = (uintptr_t)orig;
     uint8_t d0 = old_dir_get_slot_raw(orig_raw);
     if (d0 == OLD_DIR_NONE) return orig;
@@ -2803,6 +2949,13 @@ static MLF_NOINLINE MlfValue *old_resolve_and_mark_deferred(MlfValue *orig) {
         }
         uint64_t w0 = nursery_read_u64((const void *)orig_raw);
         if ((Tag)(uint8_t)w0 != INDIRECT) {
+            if (MLF_UNLIKELY(selector_candidate(w0)) && parent) {
+                MlfValue *field = selector_field(orig, parent, 0);
+                if (field) {
+                    old_mark_val(field);
+                    return field;
+                }
+            }
             /* Non-INDIRECT (THUNK/APPLICATION/BUSY/HOLE): mark directly without
              * touching ch->spans[] or doing a second directory lookup. */
             size_t g = off >> OLD_GRANULE_SHIFT;
@@ -2946,17 +3099,25 @@ static MLF_NOINLINE MlfValue *old_resolve_and_mark_deferred(MlfValue *orig) {
 /* Hot-path slot tracer: avoids chained __builtin_expect (see HotColdSplitting
  * note in mlf_oldgen.h). Immediates and canonical WHNF handles (bits & 15 != 0)
  * cannot be INDIRECT and pay zero extra memory loads. */
-static inline void old_mark_val_slot(MlfValue **slot) {
+static inline void old_mark_slot(MlfValue **slot, const void *parent) {
     MlfValue *v = *slot;
     uintptr_t bits = (uintptr_t)v;
     if ((bits & 15u) == 0u) {
         if (bits) {
-            MlfValue *nv = old_resolve_and_mark_deferred(v);
+            MlfValue *nv = old_resolve_and_mark_deferred(v, parent);
             if (nv != v) *slot = nv;
         }
         return;
     }
     old_mark_obj_ptr((const void *)(bits & ~(uintptr_t)8u));
+}
+
+static inline void old_mark_val_slot(MlfValue **slot) {
+    old_mark_slot(slot, NULL);
+}
+
+static inline void old_mark_heap_slot(MlfValue **slot) {
+    old_mark_slot(slot, slot);
 }
 
 static MLF_NOINLINE void old_mark_val_slot_outline(MlfValue **slot) {
@@ -3004,7 +3165,7 @@ static inline void old_mark_env_or_obj_slot(MlfEnv **slot) {
         const OldSpanMeta *sp = &ch->spans[off >> OLD_SPAN_SHIFT];
         if (sp->kind == OLD_SPAN_OBJ) {
             MlfValue *orig = (MlfValue *)e;
-            MlfValue *nv = old_resolve_and_mark_deferred(orig);
+            MlfValue *nv = old_resolve_and_mark_deferred(orig, NULL);
             if (nv != orig) old_store_env_slot_val(slot, nv);
             return;
         }
@@ -3020,7 +3181,7 @@ static inline void old_mark_env_or_obj_slot(MlfEnv **slot) {
         if (!hdr || bits != (uintptr_t)hdr + sizeof(OldLargeHeader)) return;
         if (hdr->kind == OLD_SPAN_OBJ) {
             MlfValue *orig = (MlfValue *)e;
-            MlfValue *nv = old_resolve_and_mark_deferred(orig);
+            MlfValue *nv = old_resolve_and_mark_deferred(orig, NULL);
             if (nv != orig) old_store_env_slot_val(slot, nv);
         } else {
             old_mark_large_hdr(hdr);
@@ -3032,7 +3193,7 @@ static MLF_HOT void old_trace_env_hook(void *env_ptr) {
     MlfEnv *e = (MlfEnv *)env_ptr;
     size_t n = env_count(e);
     for (size_t i = 0; i < n; ++i) {
-        old_mark_val_slot(&e->slots[i]);
+        old_mark_heap_slot(&e->slots[i]);
     }
 }
 
@@ -3079,7 +3240,7 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
         break;
     case CONSTRUCTOR_WIDE: {
         WideConstructor *wc = (WideConstructor *)v;
-        for (size_t i = 0; i < (size_t)wc->count; ++i) old_mark_val_slot_outline(&wc->fields[i]);
+        for (size_t i = 0; i < (size_t)wc->count; ++i) old_mark_heap_slot(&wc->fields[i]);
         break;
     }
     case PRIMITIVE:
@@ -3160,7 +3321,7 @@ static MLF_NOINLINE void old_trace_nonpacked(MlfObj *v) {
     switch (v->tag) {
     case APPLICATION:
         old_mark_val_slot(&v->as.application.function);
-        old_mark_val_slot(&v->as.application.argument);
+        old_mark_heap_slot(&v->as.application.argument);
         return;
     case INDIRECT:
         old_mark_val_slot(&v->as.indirect);
@@ -3175,7 +3336,7 @@ static MLF_NOINLINE void old_trace_nonpacked(MlfObj *v) {
     case THUNK:
         if (v->aux) {
             MlfValue **slots = compact_slots_ptr(v);
-            for (size_t i = 0, n = v->aux; i < n; ++i) old_mark_val_slot(&slots[i]);
+            for (size_t i = 0, n = v->aux; i < n; ++i) old_mark_heap_slot(&slots[i]);
         } else {
             old_mark_env_or_obj_slot(&v->as.closure.env);
         }
@@ -3209,7 +3370,7 @@ static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_l
     }
     MlfValue **fields = ctor_fields_ptr((MlfObj *)obj_ptr);
     size_t n = mlf_packed_ctor_arity_from_w0(w0);
-    for (size_t i = 0; i < n; ++i) old_mark_val_slot(&fields[i]);
+    for (size_t i = 0; i < n; ++i) old_mark_heap_slot(&fields[i]);
 }
 
 static void old_trace_completion_hook(void *ptr, uint32_t ckind) {

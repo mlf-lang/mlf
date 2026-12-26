@@ -2035,7 +2035,7 @@ static MLF_UNUSED_OK int old_is_live_obj_ptr(const void *raw_ptr) {
             /* Check active cursor cleanly without mutating state */
             const OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][sp->size_class].active;
             if (cur->span == sp && cur->mode == 1u) {
-                return (const char *)raw_ptr < cur->bump_ptr;
+                return addr < (uintptr_t)cur->bump_ptr;
             }
             if (cur->span == sp && cur->mode == 2u) {
                 /* Active recycled span: valid start with alloc_bits set and free_bits clear. */

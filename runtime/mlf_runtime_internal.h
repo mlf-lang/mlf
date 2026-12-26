@@ -158,7 +158,9 @@ typedef struct MlfObj MlfObj;
 /* ABI v10 unified 8-byte little-endian header (bit 63 == 0 ALWAYS for all MlfObj):
  *   Non-constructor MlfObj:
  *     offset 0:    uint8_t  tag    (0..41)
- *     offset 1:    uint8_t  flags  (0)
+ *     offset 1:    uint8_t  flags  (normally 0; THUNK with aux == 1 may use
+ *                  0x80 | k for a pure field selector, 0 <= k < 64; bit 6
+ *                  reserved. BUSY may retain these bits during evaluation.)
  *     offset 2..3: uint16_t aux    (THUNK/BUSY/CLOSURE inline capture width 0..65535; else 0)
  *     offset 4..7: uint32_t pad0   (0; bit 63 == 0)
  *   CONSTRUCTOR_PACKED (tag = 12, arity 1..255):
