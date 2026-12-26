@@ -472,7 +472,7 @@ module Bootstrap.RuntimeIR where {
       CHole _ -> expr
     };
 
-  -- Explicit-worklist O(1)-stack predicates (safe on deep CLet spines).
+  -- Explicit-worklist O(1)-stack predicates (safe on deep CLet/CCase/CLetRec spines).
   hasJoin :: CoreExpr -> Bool;
   hasJoin root =
     let {
@@ -488,9 +488,15 @@ module Bootstrap.RuntimeIR where {
               CApp fn arg -> go (fn : arg : rest);
               CLet _ _ rhs body -> go (rhs : body : rest);
               CLetRec defs body ->
-                go (L.foldr (\(_, _, rhs) acc -> rhs : acc) (body : rest) defs);
+                let {
+                  nextWork =
+                    L.foldlStrict (\acc (_, _, rhs) -> rhs : acc) (body : rest) defs
+                } in seq nextWork (go nextWork);
               CCase scrut _ _ alts ->
-                go (scrut : L.foldr (\(CoreAlt _ body) acc -> body : acc) rest alts);
+                let {
+                  altWork =
+                    L.foldlStrict (\acc (CoreAlt _ body) -> body : acc) rest alts
+                } in seq altWork (go (scrut : altWork));
               CVar _ -> go rest;
               CInt _ -> go rest;
               CDouble _ -> go rest;
@@ -513,14 +519,23 @@ module Bootstrap.RuntimeIR where {
             case expr of {
               CJoinRec _ _ _ -> True;
               CJoin _ _ _ rhs body -> go (rhs : body : rest);
-              CJump _ args -> go (L.append args rest);
+              CJump _ args ->
+                let {
+                  nextWork = L.foldlStrict (\acc arg -> arg : acc) rest args
+                } in seq nextWork (go nextWork);
               CLam _ _ body -> go (body : rest);
               CApp fn arg -> go (fn : arg : rest);
               CLet _ _ rhs body -> go (rhs : body : rest);
               CLetRec defs body ->
-                go (L.foldr (\(_, _, rhs) acc -> rhs : acc) (body : rest) defs);
+                let {
+                  nextWork =
+                    L.foldlStrict (\acc (_, _, rhs) -> rhs : acc) (body : rest) defs
+                } in seq nextWork (go nextWork);
               CCase scrut _ _ alts ->
-                go (scrut : L.foldr (\(CoreAlt _ body) acc -> body : acc) rest alts);
+                let {
+                  altWork =
+                    L.foldlStrict (\acc (CoreAlt _ body) -> body : acc) rest alts
+                } in seq altWork (go (scrut : altWork));
               CVar _ -> go rest;
               CInt _ -> go rest;
               CDouble _ -> go rest;
@@ -615,60 +630,77 @@ module Bootstrap.RuntimeIR where {
         if IS.member key scope || IM.member key found
         then found
         else IM.insert key n found;
+      pushStrict f base xs =
+        seq base (L.foldlStrict (\acc x -> f x acc) base (L.reverse xs));
       go found work =
-        case work of {
-          [] -> found;
-          FreeWork scope expr : rest ->
-            case expr of {
-              CVar n -> go (record n scope found) rest;
-              CLam n _ body -> go found (FreeWork (addId n scope) body : rest);
-              CApp fn arg ->
-                go found (FreeWork scope fn : FreeWork scope arg : rest);
-              CLet n _ rhs body ->
-                go found
-                  (FreeWork scope rhs : FreeWork (addId n scope) body : rest);
-              CLetRec defs body ->
-                let {
-                  inside = L.foldlStrict (\acc (n, _, _) -> addId n acc) scope defs
-                } in
-                go found
-                  (FreeWork inside body : L.foldr (\(_, _, rhs) acc -> FreeWork inside rhs : acc) rest defs);
-              CJoin _ j params rhs body ->
-                let {
-                  rhsScope = L.foldlStrict (\acc (_, n) -> addId n acc) scope params;
-                  bodyScope = addId j scope
-                } in
-                go found
-                  (FreeWork rhsScope rhs : FreeWork bodyScope body : rest);
-              CJoinRec _ defs body ->
-                let {
-                  bodyScope = L.foldlStrict (\acc (j, _, _) -> addId j acc) scope defs;
-                  pushDef (_, params, rhs) acc =
-                    let {
-                      rhsScope = L.foldlStrict (\s (_, n) -> addId n s) bodyScope params
-                    } in FreeWork rhsScope rhs : acc
-                } in
-                go found (FreeWork bodyScope body : L.foldr pushDef rest defs);
-              CJump j args ->
-                go (record j scope found)
-                  (L.foldr (\arg acc -> FreeWork scope arg : acc) rest args);
-              CCase scrut mb _ alts ->
-                let {
-                  altBase = case mb of { Nothing -> scope; Just n -> addId n scope };
-                  pushAlt (CoreAlt pat body) acc =
-                    let {
-                      patScope = L.foldlStrict (\s n -> addId n s) altBase (patternNames pat)
-                    } in FreeWork patScope body : acc
-                } in
-                go found (FreeWork scope scrut : L.foldr pushAlt rest alts);
-              CInt _ -> go found rest;
-              CDouble _ -> go found rest;
-              CBool _ -> go found rest;
-              CString _ -> go found rest;
-              CPrim _ -> go found rest;
-              CCon _ -> go found rest;
-              CHole _ -> go found rest
-            }
-        }
+        seq found
+          (case work of {
+             [] -> found;
+             FreeWork scope expr : rest ->
+               seq scope
+                 (case expr of {
+                    CVar n -> go (record n scope found) rest;
+                    CLam n _ body ->
+                      let { bodyScope = addId n scope } in
+                      seq bodyScope (go found (FreeWork bodyScope body : rest));
+                    CApp fn arg ->
+                      go found (FreeWork scope fn : FreeWork scope arg : rest);
+                    CLet n _ rhs body ->
+                      let { bodyScope = addId n scope } in
+                      seq bodyScope
+                        (go found
+                           (FreeWork scope rhs : FreeWork bodyScope body : rest));
+                    CLetRec defs body ->
+                      let {
+                        inside = L.foldlStrict (\acc (n, _, _) -> addId n acc) scope defs;
+                        tailWork =
+                          seq inside
+                            (pushStrict (\(_, _, rhs) acc -> FreeWork inside rhs : acc) rest defs)
+                      } in
+                      seq tailWork (go found (FreeWork inside body : tailWork));
+                    CJoin _ j params rhs body ->
+                      let {
+                        rhsScope = L.foldlStrict (\acc (_, n) -> addId n acc) scope params;
+                        bodyScope = addId j scope
+                      } in
+                      seq rhsScope
+                        (seq bodyScope
+                           (go found
+                              (FreeWork rhsScope rhs : FreeWork bodyScope body : rest)));
+                    CJoinRec _ defs body ->
+                      let {
+                        bodyScope = L.foldlStrict (\acc (j, _, _) -> addId j acc) scope defs;
+                        pushDef (_, params, rhs) acc =
+                          let {
+                            rhsScope = L.foldlStrict (\s (_, n) -> addId n s) bodyScope params
+                          } in seq rhsScope (FreeWork rhsScope rhs : acc);
+                        tailWork = seq bodyScope (pushStrict pushDef rest defs)
+                      } in
+                      seq tailWork (go found (FreeWork bodyScope body : tailWork));
+                    CJump j args ->
+                      let {
+                        nextFound = record j scope found;
+                        nextWork = pushStrict (\arg acc -> FreeWork scope arg : acc) rest args
+                      } in
+                      seq nextFound (seq nextWork (go nextFound nextWork));
+                    CCase scrut mb _ alts ->
+                      let {
+                        altBase = case mb of { Nothing -> scope; Just n -> addId n scope };
+                        pushAlt (CoreAlt pat body) acc =
+                          let {
+                            patScope = L.foldlStrict (\s n -> addId n s) altBase (patternNames pat)
+                          } in seq patScope (FreeWork patScope body : acc);
+                        tailWork = seq altBase (pushStrict pushAlt rest alts)
+                      } in
+                      seq tailWork (go found (FreeWork scope scrut : tailWork));
+                    CInt _ -> go found rest;
+                    CDouble _ -> go found rest;
+                    CBool _ -> go found rest;
+                    CString _ -> go found rest;
+                    CPrim _ -> go found rest;
+                    CCon _ -> go found rest;
+                    CHole _ -> go found rest
+                  })
+           })
     } in S.fromDistinctAscList (IM.elems (go IM.empty [FreeWork IS.empty root]));
 }
