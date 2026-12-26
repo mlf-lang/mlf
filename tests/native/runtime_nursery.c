@@ -5448,6 +5448,429 @@ static NOINLINE void test38_remembered_array_window(void) {
     }
 }
 
+static NOINLINE void setup_inline_byte_arrays_in_roots(void) {
+    /* Advance past any nursery block shared with caller stack locals so b0/b61/b256
+     * land in a fresh block that is guaranteed unpinned after this frame returns. */
+    churn_nursery(512);
+    MlfValue *b0 = mlf_new_array(35, mk_small(0), mk_small(0));
+    MlfValue *b61 = mlf_new_array(35, mk_small(61), mk_small(0x41));
+    MlfValue *b256 = mlf_new_array(35, mk_small(256), mk_small(0x5A));
+    MlfValue *b257 = mlf_new_array(35, mk_small(257), mk_small(0x6B));
+    MlfValue *bs = mlf_bytes_from_string(mlf_string("ACGTUMRWSYKVHDBN", 16));
+
+    if (mlf_nursery_span != 0) {
+        require(test_in_nursery(b0), "0B BYTE_ARRAY should allocate in nursery");
+        require(rd_ptr_at(untag_val(b0), 16) == (char *)untag_val(b0) + 32,
+                "0B BYTE_ARRAY should use Nursery BYTE_ARRAY_INLINE");
+        require(rd_u64_at(untag_val(b0), 24) == 0u, "0B BYTE_ARRAY_INLINE word 3 must be zero");
+        require(*(unsigned char *)rd_ptr_at(untag_val(b0), 16) == 0u, "0B BYTE_ARRAY_INLINE sentinel byte");
+
+        require(test_in_nursery(b61), "61B BYTE_ARRAY should allocate in nursery");
+        require(rd_ptr_at(untag_val(b61), 16) == (char *)untag_val(b61) + 32,
+                "61B BYTE_ARRAY should use Nursery BYTE_ARRAY_INLINE");
+        require(rd_u64_at(untag_val(b61), 24) == 0u, "61B BYTE_ARRAY_INLINE word 3 must be zero");
+
+        require(test_in_nursery(b256), "256B boundary BYTE_ARRAY should allocate in nursery");
+        require(rd_ptr_at(untag_val(b256), 16) == (char *)untag_val(b256) + 32,
+                "256B boundary BYTE_ARRAY should use Nursery BYTE_ARRAY_INLINE");
+        require(rd_u64_at(untag_val(b256), 24) == 0u, "256B BYTE_ARRAY_INLINE word 3 must be zero");
+
+        require(!test_in_nursery(b257), "257B BYTE_ARRAY must allocate in old-gen");
+        require(rd_ptr_at(untag_val(b257), 16) != (char *)untag_val(b257) + 32,
+                "257B BYTE_ARRAY must NOT use Nursery BYTE_ARRAY_INLINE");
+
+        require(test_in_nursery(bs), "16B byteArrayFromString should allocate in nursery");
+        require(rd_ptr_at(untag_val(bs), 16) == (char *)untag_val(bs) + 32,
+                "16B byteArrayFromString should use Nursery BYTE_ARRAY_INLINE");
+    }
+
+    /* Mutate b61 and b256 via WRITE_BYTE_ARRAY before promotion. */
+    require(mlf_run(mlf_prim3(37, b61, mk_small(0), mk_small(0x11)), 1) == 0, "pre-promo write b61[0]");
+    require(mlf_run(mlf_prim3(37, b61, mk_small(60), mk_small(0xEE)), 1) == 0, "pre-promo write b61[60]");
+    require(mlf_run(mlf_prim3(37, b256, mk_small(255), mk_small(0x77)), 1) == 0, "pre-promo write b256[255]");
+
+    g_roots[20] = b0;
+    g_roots[21] = b61;
+    g_roots[22] = b256;
+    g_roots[23] = b257;
+    g_roots[24] = b61; /* Aliased root to verify mutable identity across promotion. */
+    g_roots[25] = bs;
+}
+
+static NOINLINE uintptr_t build_interior_byte_array_slot(int root_idx, size_t len, uint8_t fill,
+                                                         size_t pin_offset, uintptr_t *out_masked) {
+    churn_nursery(512);
+    MlfValue *ba = mlf_new_array(35, mk_small((int64_t)len), mk_small(fill));
+    g_roots[root_idx] = ba;
+    *out_masked = ((uintptr_t)ba) ^ k_r1_ptr_mask;
+    return (uintptr_t)((unsigned char *)rd_ptr_at(untag_val(ba), 16) + pin_offset);
+}
+
+static NOINLINE uintptr_t build_one_past_adjacent_byte_array_slot(int ba_root_idx, int next_root_idx,
+                                                                  uintptr_t *out_ba_masked,
+                                                                  uintptr_t *out_next_masked) {
+    if (mlf_nursery_span != 0) {
+        if (!mlf_nursery_fast.block_start ||
+            (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) < 96u) {
+            /* Open a fresh nursery block so ba (64B) and next (16B) sit strictly adjacent. */
+            (void)mlf_new_array(35, mk_small(96), mk_small(0));
+        }
+    }
+    MlfValue *ba = mlf_new_array(35, mk_small(32), mk_small(0x44));
+    MlfValue *next = mlf_constructor1(393, mk_small(777));
+    uintptr_t one_past = (uintptr_t)((unsigned char *)rd_ptr_at(untag_val(ba), 16) + 32u);
+    if (mlf_nursery_span != 0) {
+        require((uintptr_t)untag_val(next) == one_past,
+                "next nursery object must start exactly at 32B BYTE_ARRAY_INLINE one-past address");
+    }
+    g_roots[ba_root_idx] = ba;
+    g_roots[next_root_idx] = next;
+    *out_ba_masked = ((uintptr_t)ba) ^ k_r1_ptr_mask;
+    *out_next_masked = ((uintptr_t)next) ^ k_r1_ptr_mask;
+    return one_past;
+}
+
+static NOINLINE void pin_interior_and_mutate_byte_array(void) {
+    /* Pin a 61B BYTE_ARRAY_INLINE ONLY via an interior byte pointer (cells + 37)
+     * and a 32B BYTE_ARRAY_INLINE ONLY via its one-past pointer (cells + 32, which
+     * lands on an exact 16B granule boundary coinciding with the immediately
+     * following nursery object's start address). Returning those addresses by value
+     * + scrubbing the callee frame guarantees no base MlfValue* lingers on stack. */
+    uintptr_t b61_masked = 0u, b32_masked = 0u, next_masked = 0u;
+    volatile uintptr_t inner_addr = build_interior_byte_array_slot(26, 61u, 0x33u, 37u, &b61_masked);
+    volatile uintptr_t one_past_addr = build_one_past_adjacent_byte_array_slot(27, 29, &b32_masked, &next_masked);
+    scrub_stack_16kb();
+
+    /* Minor GC #1 -> BLOCK_PINNED; interior and one-past pointers must keep ba, b32,
+     * and the adjacent next object starting at one_past_addr in place. */
+    mlf_nursery_collect_for_test();
+    if (mlf_nursery_span != 0) {
+        require(test_in_nursery(g_roots[26]), "interior-pinned 61B BYTE_ARRAY_INLINE must remain in nursery");
+        require(r1_matches_masked_ptr(g_roots[26], b61_masked, k_r1_ptr_mask),
+                "interior-pinned 61B BYTE_ARRAY_INLINE must not move");
+        require(test_in_nursery(g_roots[27]), "one-past-pinned 32B BYTE_ARRAY_INLINE must remain in nursery");
+        require(r1_matches_masked_ptr(g_roots[27], b32_masked, k_r1_ptr_mask),
+                "one-past-pinned 32B BYTE_ARRAY_INLINE must not move");
+        require(test_in_nursery(g_roots[29]), "adjacent next object at one-past start must remain in nursery");
+        require(r1_matches_masked_ptr(g_roots[29], next_masked, k_r1_ptr_mask),
+                "adjacent next object at one-past start must not move");
+    }
+    require(mlf_tag(g_roots[29]) == 393 && rd_small(mlf_field(g_roots[29], 0)) == 777,
+            "adjacent next object intact after Minor GC");
+    /* Mutate while pinned in nursery and verify through interior pointer + Major GC. */
+    require(mlf_run(mlf_prim3(37, g_roots[26], mk_small(37), mk_small(0xAB)), 1) == 0,
+            "pinned interior write b61[37]");
+    require(*(unsigned char *)inner_addr == 0xABu, "interior pointer must observe pinned BYTE_ARRAY_INLINE write");
+    require(mlf_run(mlf_prim3(37, g_roots[27], mk_small(31), mk_small(0xCD)), 1) == 0,
+            "pinned one-past write b32[31]");
+    require(*((unsigned char *)one_past_addr - 1) == 0xCDu, "one-past-1 must observe pinned BYTE_ARRAY_INLINE write");
+    require(mlf_tag(g_roots[29]) == 393 && rd_small(mlf_field(g_roots[29], 0)) == 777,
+            "adjacent next object uncorrupted by b32[31] write");
+
+    /* Major GC while BLOCK_PINNED (exercises old_trace_nursery_block -> old_mark_raw_leaf). */
+    mlf_gc_collect();
+    require(*(unsigned char *)inner_addr == 0xABu && *((unsigned char *)one_past_addr - 1) == 0xCDu,
+            "pinned BYTE_ARRAY_INLINE after Major GC");
+    require(mlf_tag(g_roots[29]) == 393 && rd_small(mlf_field(g_roots[29], 0)) == 777,
+            "adjacent next object intact after pinned Major GC");
+
+    /* Minor GC #2 (tenure streak) + Major GC while BLOCK_TENURED. */
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(*(unsigned char *)inner_addr == 0xABu && *((unsigned char *)one_past_addr - 1) == 0xCDu,
+            "tenured BYTE_ARRAY_INLINE after Major GC");
+    require(mlf_tag(g_roots[29]) == 393 && rd_small(mlf_field(g_roots[29], 0)) == 777,
+            "adjacent next object intact after tenured Major GC");
+    require(mlf_run(mlf_prim3(37, g_roots[26], mk_small(37), mk_small(0xBC)), 1) == 0,
+            "tenured write b61[37]");
+    require(*(unsigned char *)inner_addr == 0xBCu, "interior pointer must observe tenured BYTE_ARRAY_INLINE write");
+}
+
+static NOINLINE void setup_unpinned_canary(int root_idx) {
+    g_roots[root_idx] = mlf_constructor1(391, mk_small(12345));
+}
+
+static NOINLINE int root_in_nursery(int root_idx) {
+    MlfValue *v = g_roots[root_idx];
+    return v != NULL && test_in_nursery(v);
+}
+
+static NOINLINE void pin_once_mutate_then_release_byte_array(void) {
+    churn_nursery(512);
+    MlfValue *volatile pinned = mlf_new_array(35, mk_small(61), mk_small(0x22));
+    g_roots[28] = pinned;
+    mlf_nursery_collect_for_test();
+    if (mlf_nursery_span != 0) {
+        require(test_in_nursery(g_roots[28]), "single-minor pinned BYTE_ARRAY_INLINE stays in nursery");
+    }
+    require(mlf_run(mlf_prim3(37, g_roots[28], mk_small(19), mk_small(0x99)), 1) == 0,
+            "mutate BYTE_ARRAY_INLINE while pinned");
+    pinned = NULL;
+}
+
+static MlfValue *ba_eq_left_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    return mlf_bytes_from_string(mlf_string("cross-gc-byte-array-equal-probe", 31));
+}
+
+static MlfValue *ba_eq_right_gc_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    churn_nursery(40000);
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    return mlf_bytes_from_string(mlf_string("cross-gc-byte-array-equal-probe", 31));
+}
+
+static MlfValue *ba_eq_check_cb(MlfEnv *env, MlfValue *res) {
+    (void)env;
+    require(mlf_truth(res) == 1, "cross-GC BYTE_ARRAY_EQUAL on Nursery BYTE_ARRAY_INLINE must be True");
+    return mlf_prim1(0, mlf_constructor(1, 0));
+}
+
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+static MlfValue *mixed_getline_check_cb(MlfEnv *env, MlfValue *res) {
+    (void)env;
+    const char *bytes = (const char *)rd_ptr_at(untag_val(res), 16);
+    require(rd_small(mlf_string_utf8_length(res)) == 15 &&
+            memcmp(bytes, "mixed-text-line", 15) == 0,
+            "mixed GET_LINE after mlf_get_byte_line must stay coherent on stdin");
+    return mlf_prim1(0, mlf_constructor(1, 0));
+}
+#endif
+
+static NOINLINE void test39_byte_array_inline_pin_promote_and_mutate(void) {
+    /* 1. Unpinned promotion split + aliased mutable identity + Major GC survival */
+    setup_inline_byte_arrays_in_roots();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    churn_nursery(40000);
+    mlf_nursery_collect_for_test();
+
+    MlfValue *p0 = g_roots[20];
+    MlfValue *p61 = g_roots[21];
+    MlfValue *p256 = g_roots[22];
+    MlfValue *p257 = g_roots[23];
+    MlfValue *p61_alias = g_roots[24];
+    MlfValue *ps = g_roots[25];
+
+    require(p61 == p61_alias, "aliased promoted BYTE_ARRAY_INLINE must preserve mutable identity");
+    require(!test_in_nursery(p0) && !test_in_nursery(p61) &&
+            !test_in_nursery(p256) && !test_in_nursery(ps),
+            "promoted BYTE_ARRAY_INLINE must move to old-gen");
+    unsigned char *c0 = (unsigned char *)rd_ptr_at(untag_val(p0), 16);
+    unsigned char *c61 = (unsigned char *)rd_ptr_at(untag_val(p61), 16);
+    unsigned char *c256 = (unsigned char *)rd_ptr_at(untag_val(p256), 16);
+    unsigned char *c257 = (unsigned char *)rd_ptr_at(untag_val(p257), 16);
+    unsigned char *cs = (unsigned char *)rd_ptr_at(untag_val(ps), 16);
+    require(c0 && !test_in_nursery(c0) && c0 != (unsigned char *)untag_val(p0) + 32 && c0[0] == 0u,
+            "promoted 0B BYTE_ARRAY_INLINE must split non-NULL zero sentinel into SPAN_RAW");
+    require(!test_in_nursery(c61) && c61 != (unsigned char *)untag_val(p61) + 32,
+            "promoted 61B BYTE_ARRAY_INLINE must split cells out of header");
+    require(!test_in_nursery(c256) && c256 != (unsigned char *)untag_val(p256) + 32,
+            "promoted 256B BYTE_ARRAY_INLINE must split cells out of header");
+    require(!test_in_nursery(cs) && cs != (unsigned char *)untag_val(ps) + 32,
+            "promoted byteArrayFromString must split cells out of header");
+    require(rd_u64_at(untag_val(p0), 24) == 0u && rd_u64_at(untag_val(p61), 24) == 0u &&
+            rd_u64_at(untag_val(p256), 24) == 0u,
+            "promoted BYTE_ARRAY old-gen word 3 must be zero");
+    require(c61[0] == 0x11u && c61[1] == 0x41u && c61[60] == 0xEEu,
+            "promoted 61B BYTE_ARRAY_INLINE must preserve pre-promotion writes");
+    require(c256[0] == 0x5Au && c256[255] == 0x77u,
+            "promoted 256B BYTE_ARRAY_INLINE must preserve pre-promotion writes");
+    require(c257[0] == 0x6Bu && c257[256] == 0x6Bu, "257B heap BYTE_ARRAY contents");
+    require(memcmp(cs, "ACGTUMRWSYKVHDBN", 16) == 0, "promoted byteArrayFromString contents");
+
+    /* Mutate post-promotion via p61, verify alias + churn raw heap + Major GC survival. */
+    require(mlf_run(mlf_prim3(37, p61, mk_small(30), mk_small(0x55)), 1) == 0, "post-promo write p61[30]");
+    require(((unsigned char *)rd_ptr_at(untag_val(p61_alias), 16))[30] == 0x55u,
+            "alias must observe post-promotion write");
+    for (int r = 0; r < 64; ++r) {
+        (void)mlf_new_array(35, mk_small(4096), mk_small(0xCC));
+    }
+    mlf_gc_collect();
+    mlf_gc_collect();
+    require(c0[0] == 0u && c61[0] == 0x11u && c61[30] == 0x55u && c61[60] == 0xEEu &&
+            c256[255] == 0x77u && c257[256] == 0x6Bu &&
+            memcmp(cs, "ACGTUMRWSYKVHDBN", 16) == 0,
+            "promoted BYTE_ARRAY SPAN_RAW buffers must survive Major GC");
+
+    /* 2. Pinned interior / one-past pointer + mutation across Minor & Major GC & tenuring */
+    pin_interior_and_mutate_byte_array();
+    require(((unsigned char *)rd_ptr_at(untag_val(g_roots[26]), 16))[37] == 0xBCu,
+            "tenured 61B BYTE_ARRAY_INLINE retained writes");
+    require(((unsigned char *)rd_ptr_at(untag_val(g_roots[27]), 16))[31] == 0xCDu,
+            "tenured 32B BYTE_ARRAY_INLINE retained writes");
+
+    /* 3. Pin -> mutate -> unpin -> promote -> mutate -> Major GC */
+    pin_once_mutate_then_release_byte_array();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    require(!test_in_nursery(g_roots[28]), "unpinned BYTE_ARRAY_INLINE must promote to old-gen");
+    unsigned char *c28 = (unsigned char *)rd_ptr_at(untag_val(g_roots[28]), 16);
+    require(!test_in_nursery(c28) && c28 != (unsigned char *)untag_val(g_roots[28]) + 32,
+            "unpinned promoted BYTE_ARRAY_INLINE must split cells into SPAN_RAW");
+    require(c28[0] == 0x22u && c28[19] == 0x99u && c28[60] == 0x22u,
+            "unpinned promoted BYTE_ARRAY_INLINE must preserve pinned-phase mutations");
+    require(mlf_run(mlf_prim3(37, g_roots[28], mk_small(40), mk_small(0x88)), 1) == 0,
+            "post-unpin-promote write");
+    mlf_gc_collect();
+    require(c28[19] == 0x99u && c28[40] == 0x88u, "post-unpin-promote write survived Major GC");
+
+    /* 4. Cross-GC mlf_bytes_from_string (Nursery STRING_INLINE input forced across
+     *    a genuine Minor GC triggered INSIDE alloc_byte_array_storage_inline)
+     *    and cross-GC BYTE_ARRAY_EQUAL */
+    {
+        static const char k_str2ba[201] =
+            "mlf-nursery-str-to-bytes-0123456789abcdef-MLF-BYTE-ARRAY-INLINE-"
+            "cross-minor-gc-boundary-canary-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456"
+            "789-abcdefghijklmnopqrstuvwxyz-!@#$%^&*()-0123456789abcdefghijklm1234567";
+        const size_t plen = 200u; /* 32B header + 200B/201B payload -> 240B aligned */
+        g_roots[29] = NULL;
+        if (mlf_nursery_span != 0) {
+            mlf_nursery_collect_for_test();
+            size_t blk_sz = 0u;
+            mlf_nursery_geometry_for_test(&blk_sz, NULL, NULL, NULL);
+            size_t max_blocks = ((size_t)mlf_nursery_span / blk_sz) * 8u + 128u;
+            size_t minor_gc_hits = 0u;
+            for (size_t blk_step = 0u; blk_step < max_blocks && minor_gc_hits < 2u; ++blk_step) {
+                if (!root_in_nursery(29)) {
+                    setup_unpinned_canary(29);
+                    scrub_stack_16kb();
+                    require(root_in_nursery(29), "test39 canary must allocate in nursery");
+                }
+                MlfValue *s = mlf_string(k_str2ba, plen);
+                if (!root_in_nursery(29)) {
+                    setup_unpinned_canary(29);
+                    scrub_stack_16kb();
+                    s = mlf_string(k_str2ba, plen);
+                }
+                require(root_in_nursery(29), "test39 canary must remain in nursery before conversion");
+                require(test_in_nursery(s) && rd_ptr_at(untag_val(s), 16) == (char *)untag_val(s) + 32,
+                        "test39 source string must be Nursery STRING_INLINE");
+                char *blk = mlf_nursery_fast.block_start;
+                /* Pad active block to <240B remaining without switching blocks so
+                 * mlf_bytes_from_string(s) is guaranteed to enter nursery_alloc_slow. */
+                while (mlf_nursery_fast.block_start == blk &&
+                       (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) >= 240u) {
+                    size_t rem = (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor);
+                    if (rem >= 480u) {
+                        (void)mlf_new_array(35, mk_small(200), mk_small(0x12));
+                    } else {
+                        (void)mlf_constructor1(392, mk_small(0));
+                    }
+                }
+                require(mlf_nursery_fast.block_start == blk &&
+                        (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) < 240u,
+                        "test39 failed to position active block at <240B boundary");
+                uint64_t promo_pre = mlf_nursery_promoted_bytes_for_test();
+                MlfValue *ba = mlf_bytes_from_string(s);
+                require(memcmp(rd_ptr_at(untag_val(ba), 16), k_str2ba, plen) == 0,
+                        "mlf_bytes_from_string cross-minor-GC mismatch");
+                if (!root_in_nursery(29)) {
+                    require(mlf_nursery_promoted_bytes_for_test() > promo_pre,
+                            "minor GC inside mlf_bytes_from_string must evacuate unpinned canary");
+                    require(mlf_tag(g_roots[29]) == 391 && rd_small(mlf_field(g_roots[29], 0)) == 12345,
+                            "test39 evacuated canary corrupted");
+                    ++minor_gc_hits;
+                }
+            }
+            require(minor_gc_hits >= 2u,
+                    "mlf_bytes_from_string boundary loop must genuinely trigger minor GC");
+            g_roots[29] = NULL;
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                MlfValue *s = mlf_string(k_str2ba, plen);
+                MlfValue *ba = mlf_bytes_from_string(s);
+                require(memcmp(rd_ptr_at(untag_val(ba), 16), k_str2ba, plen) == 0,
+                        "mlf_bytes_from_string non-nursery mismatch");
+            }
+        }
+    }
+    MlfValue *eq_act = mlf_prim2(1,
+                                 mlf_prim2(137,
+                                           mlf_thunk(ba_eq_left_thunk_cb, NULL),
+                                           mlf_thunk(ba_eq_right_gc_thunk_cb, NULL)),
+                                 mlf_closure(ba_eq_check_cb, NULL));
+    require(mlf_run(eq_act, 1) == 0, "cross-GC BYTE_ARRAY_EQUAL action failed");
+
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    /* 5. mlf_get_byte_line(): 61B & 256B & no-NL tail lines in Nursery BYTE_ARRAY_INLINE,
+     *    mixed GET_LINE (read_line/getline) coherence on FILE *stdin, 257B in Old-Gen,
+     *    and EOF 0B in Nursery BYTE_ARRAY_INLINE, all surviving Minor + Major GC. */
+    {
+        FILE *tmp = tmpfile();
+        require(tmp != NULL, "test39 get_byte_line tmpfile");
+        char l61[61], l256[256], l257[257];
+        const char lmix[] = "mixed-text-line\n";
+        const char ltail[] = "tail-no-nl";
+        memset(l61, 'A', sizeof l61); l61[0] = '>'; l61[60] = '\n';
+        memset(l256, 'C', sizeof l256); l256[0] = 'S'; l256[255] = '\n';
+        memset(l257, 'G', sizeof l257); l257[0] = 'L'; l257[256] = '\n';
+        require(fwrite(l61, 1, sizeof l61, tmp) == sizeof l61 &&
+                fwrite(lmix, 1, sizeof lmix - 1u, tmp) == sizeof lmix - 1u &&
+                fwrite(l256, 1, sizeof l256, tmp) == sizeof l256 &&
+                fwrite(l257, 1, sizeof l257, tmp) == sizeof l257 &&
+                fwrite(ltail, 1, sizeof ltail - 1u, tmp) == sizeof ltail - 1u,
+                "test39 write tmpfile");
+        rewind(tmp);
+        int saved_in = dup(fileno(stdin));
+        require(saved_in >= 0 && dup2(fileno(tmp), fileno(stdin)) >= 0, "test39 dup2 stdin");
+        clearerr(stdin);
+        MlfValue *r61 = mlf_get_byte_line();
+        require(mlf_run(mlf_prim2(1, mlf_primitive(4), mlf_closure(mixed_getline_check_cb, NULL)), 1) == 0,
+                "test39 mixed GET_LINE failed");
+        MlfValue *r256 = mlf_get_byte_line();
+        MlfValue *r257 = mlf_get_byte_line();
+        MlfValue *rtail = mlf_get_byte_line();
+        MlfValue *reof = mlf_get_byte_line();
+        if (mlf_nursery_span != 0) {
+            require(test_in_nursery(r61) && rd_ptr_at(untag_val(r61), 16) == (char *)untag_val(r61) + 32,
+                    "61B get_byte_line should use Nursery BYTE_ARRAY_INLINE");
+            require(test_in_nursery(r256) && rd_ptr_at(untag_val(r256), 16) == (char *)untag_val(r256) + 32,
+                    "256B get_byte_line should use Nursery BYTE_ARRAY_INLINE");
+            require(!test_in_nursery(r257) && rd_ptr_at(untag_val(r257), 16) != (char *)untag_val(r257) + 32,
+                    "257B get_byte_line must allocate in old-gen");
+            require(test_in_nursery(rtail) && rd_ptr_at(untag_val(rtail), 16) == (char *)untag_val(rtail) + 32,
+                    "no-NL tail get_byte_line should use Nursery BYTE_ARRAY_INLINE");
+            require(test_in_nursery(reof) && rd_ptr_at(untag_val(reof), 16) == (char *)untag_val(reof) + 32,
+                    "0B EOF get_byte_line should use Nursery BYTE_ARRAY_INLINE");
+        }
+        mlf_nursery_collect_for_test();
+        mlf_gc_collect();
+        require(memcmp(rd_ptr_at(untag_val(r61), 16), l61, sizeof l61) == 0, "61B get_byte_line data");
+        require(memcmp(rd_ptr_at(untag_val(r256), 16), l256, sizeof l256) == 0, "256B get_byte_line data");
+        require(memcmp(rd_ptr_at(untag_val(r257), 16), l257, sizeof l257) == 0, "257B get_byte_line data");
+        require(rd_u64_at(untag_val(rtail), 8) == sizeof ltail - 1u &&
+                memcmp(rd_ptr_at(untag_val(rtail), 16), ltail, sizeof ltail - 1u) == 0,
+                "no-NL tail get_byte_line data");
+        require(rd_u64_at(untag_val(reof), 8) == 0u &&
+                *(unsigned char *)rd_ptr_at(untag_val(reof), 16) == 0u, "0B EOF get_byte_line sentinel");
+        require(dup2(saved_in, fileno(stdin)) >= 0 && !close(saved_in), "test39 restore stdin");
+        clearerr(stdin);
+        require(!fclose(tmp), "test39 close tmpfile");
+    }
+#endif
+
+    /* 6. Short-lived 61B BYTE_ARRAY_INLINE churn must die in nursery (near-zero promotion). */
+    g_roots[20] = g_roots[21] = g_roots[22] = g_roots[23] = NULL;
+    g_roots[24] = g_roots[25] = g_roots[26] = g_roots[27] = g_roots[28] = g_roots[29] = NULL;
+    mlf_nursery_collect_for_test();
+    uint64_t promo_before = mlf_nursery_promoted_bytes_for_test();
+    for (int i = 0; i < 100000; ++i) {
+        MlfValue *tmp_ba = mlf_new_array(35, mk_small(61), mk_small(i & 0xFF));
+        (void)tmp_ba;
+    }
+    mlf_nursery_collect_for_test();
+    uint64_t promo_after = mlf_nursery_promoted_bytes_for_test();
+    if (mlf_nursery_span != 0) {
+        /* 100k * 96B = 9.6 MB of short-lived byte arrays; promotion must be tiny (< 64 KiB). */
+        require(promo_after - promo_before < 65536u,
+                "short-lived 61B BYTE_ARRAY_INLINE churn must die in nursery without promoting");
+    }
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
 #if defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
@@ -5523,6 +5946,7 @@ int main(int argc, char **argv) {
     test36_major_at_block_boundary();
     test37_compact_capture_ranges();
     test38_remembered_array_window();
+    test39_byte_array_inline_pin_promote_and_mutate();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
