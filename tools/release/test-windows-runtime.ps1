@@ -258,6 +258,15 @@ try {
         $activeCase = $null
         Write-Output 'Windows standalone precise old-gen unit tests passed'
     }
+    if (Test-CaseSelected 'windows-runtime/stackmap') {
+        $activeCase = 'windows-runtime/stackmap'
+        Write-TestEvent @{start=$activeCase}
+        $report.stackmap = & "$root/tests/native/win64_stackmap/run.ps1" $Clang $NativePrefix $Output
+        Assert-Release ($report.stackmap.logs.Count -eq 32) 'Incomplete Win64 stack map matrix'
+        Write-TestEvent @{id=$activeCase;status='pass';tests=$report.stackmap.logs.Count}
+        $activeCase = $null
+        Write-Output 'Windows MSM1 stack map tests passed'
+    }
     if (Test-CaseSelected 'windows-runtime/path-guards') {
         $activeCase = 'windows-runtime/path-guards'
         Write-TestEvent @{start=$activeCase}

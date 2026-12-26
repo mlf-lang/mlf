@@ -529,7 +529,8 @@ class PortableLlvmTests(unittest.TestCase):
         # 1. Syntax-check all Windows bootstrap and qualification PowerShell scripts with PowerShell AST parser.
         parse_cmd = (
             "$ErrorActionPreference = 'Stop'; "
-            "foreach ($p in @($env:PS_FILE_1, $env:PS_FILE_2, $env:PS_FILE_3, $env:PS_FILE_4)) { "
+            "foreach ($p in @($env:PS_FILE_1, $env:PS_FILE_2, $env:PS_FILE_3, $env:PS_FILE_4, "
+            "$env:PS_FILE_5, $env:PS_FILE_6)) { "
             "  $tokens = $null; $errors = $null; "
             "  $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errors); "
             "  if ($errors.Count -gt 0) { throw ($errors | Out-String) } "
@@ -538,7 +539,9 @@ class PortableLlvmTests(unittest.TestCase):
         res = subprocess.run(
             ['pwsh', '-NoProfile', '-Command', parse_cmd],
             env={**os.environ, 'PS_FILE_1': str(WINDOWS_COMMON), 'PS_FILE_2': str(WINDOWS_BOOTSTRAP),
-                 'PS_FILE_3': str(WINDOWS_MANAGER), 'PS_FILE_4': str(WINDOWS_QUALIFY)},
+                 'PS_FILE_3': str(WINDOWS_MANAGER), 'PS_FILE_4': str(WINDOWS_QUALIFY),
+                 'PS_FILE_5': str(ROOT / 'tools/release/test-windows-runtime.ps1'),
+                 'PS_FILE_6': str(ROOT / 'tests/native/win64_stackmap/run.ps1')},
             text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stderr)

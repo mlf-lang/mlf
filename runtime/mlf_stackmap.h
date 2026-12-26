@@ -1,4 +1,4 @@
-/* Precise .rodata stack-map parser, Tier-1 (SysV64 + Arm64) interleaved
+/* Precise .rodata stack-map parser, SysV64, Arm64 and opt-in Win64 interleaved
  * C<->MLF stack unwinder, and dual-track MLF_GC_VERIFY=2 verification gate
  * (#495 Phase 2).
  *
@@ -199,8 +199,27 @@ static inline uint16_t mlf_sm_host_abi(void) {
 #endif
 }
 
+/* Win64 C frames need SEH unwind metadata even when Clang keeps RBP.
+ * Keep the production walker off until native Win64 NCG qualification. */
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)) && \
+    defined(MLF_WIN64_STACKMAP_SEH) && (MLF_WIN64_STACKMAP_SEH == 1)
+#define MLF_SM_WIN64_SEH 1
+#else
+#define MLF_SM_WIN64_SEH 0
+#endif
+
+/* Other production targets never admit Win64 units. Keep the additional
+ * decoding rules in the opt-in walker and cross-platform parser tests. */
+#if MLF_SM_WIN64_SEH || defined(MLF_STACKMAP_TEST_HOOKS)
+#define MLF_SM_WIN64_SITES 1
+#else
+#define MLF_SM_WIN64_SITES 0
+#endif
+
 static inline int mlf_sm_host_supported(uint16_t target_abi) {
-#if (defined(__x86_64__) && !defined(_WIN32))
+#if MLF_SM_WIN64_SEH
+    return target_abi == MLF_SM_ABI_WIN64;
+#elif (defined(__x86_64__) && !defined(_WIN32))
     return target_abi == MLF_SM_ABI_SYSV64;
 #elif defined(__aarch64__) && defined(__APPLE__)
     return target_abi == MLF_SM_ABI_DARWIN_ARM64;
@@ -294,7 +313,8 @@ static inline uint16_t mlf_sm_abi_valid_reg_mask(uint8_t abi) {
     case MLF_SM_ABI_SYSV64:
         return (uint16_t)0xF028u; /* rbx(3), rbp(5), r12..r15(12..15) */
     case MLF_SM_ABI_WIN64:
-        return (uint16_t)0xF0E8u; /* rbx(3), rbp(5), rsi(6), rdi(7), r12..r15 */
+        /* Fixed RBP is unavailable in SEH frames. */
+        return MLF_SM_WIN64_SITES ? (uint16_t)0xF0C8u : (uint16_t)0xF0E8u;
     case MLF_SM_ABI_DARWIN_ARM64:
     case MLF_SM_ABI_LINUX_AAPCS64:
         return (uint16_t)0x03FFu; /* bits 0..9 = X19..X28 */
@@ -308,6 +328,9 @@ static inline uint8_t mlf_sm_abi_valid_compact_mask(uint8_t abi) {
     case MLF_SM_ABI_SYSV64:
         return (uint8_t)0x3Fu; /* bits 0..5 only (rbx, rbp, r12..r15) */
     case MLF_SM_ABI_WIN64:
+#if MLF_SM_WIN64_SITES
+        return (uint8_t)0xFDu; /* RBP is fixed, leave bit 1 unused. */
+#endif
     case MLF_SM_ABI_DARWIN_ARM64:
     case MLF_SM_ABI_LINUX_AAPCS64:
         return (uint8_t)0xFFu;
@@ -348,10 +371,12 @@ static inline uint16_t mlf_sm_expand_compact_regs(uint8_t abi, uint8_t compact) 
         return m;
     }
     if (abi == MLF_SM_ABI_WIN64) {
-        /* bit 0=rbx(3), 1=rbp(5), 2=rsi(6), 3=rdi(7), 4..7=r12..r15 */
+        /* bit 0=rbx(3), 1=reserved for SEH, 2=rsi(6), 3=rdi(7), 4..7=r12..r15 */
         uint16_t m = 0u;
         if (compact & 0x01u) m |= (uint16_t)(1u << 3);
+#if !MLF_SM_WIN64_SITES
         if (compact & 0x02u) m |= (uint16_t)(1u << 5);
+#endif
         if (compact & 0x04u) m |= (uint16_t)(1u << 6);
         if (compact & 0x08u) m |= (uint16_t)(1u << 7);
         if (compact & 0x10u) m |= (uint16_t)(1u << 12);
@@ -398,6 +423,10 @@ static inline int mlf_sm_usable_frame_bytes(
         reserved = 8u * (1u + (((func_flags & MLF_SM_FUNC_HAS_FP) != 0u) ? 1u : 0u) + cnt);
     }
     if (reserved > (size_t)frame_bytes) return 0;
+#if MLF_SM_WIN64_SITES
+    /* Home space is in addition to the saved GPs, RBP and return PC. */
+    if (target_abi == MLF_SM_ABI_WIN64 && frame_bytes - reserved < 32u) return 0;
+#endif
     *out_usable = (uint32_t)((size_t)frame_bytes - reserved);
     return 1;
 }
@@ -413,6 +442,20 @@ static inline int mlf_sm_validate_site_slots(const MlfSmDecodedSite *site, uint3
     /* Same call-site must never classify a register as both LGc and LPtr. */
     if ((site->gc_reg_mask & site->ptr_reg_mask) != 0u) return 0;
 
+#if MLF_SM_WIN64_SITES
+    /* A Win64 root cannot occupy any of the first four words. Only
+     * bitmap word zero can intersect the home area. */
+    if (site->target_abi == MLF_SM_ABI_WIN64 && site->base_slot_word < 4u) {
+        uint32_t home = (1u << (4u - site->base_slot_word)) - 1u;
+        uint32_t g = site->gc_bitmap_ptr ? 0u : site->inline_gc_mask;
+        uint32_t p = 0u;
+        if (site->gc_bitmap_ptr && site->gc_slot_words)
+            memcpy(&g, site->gc_bitmap_ptr, sizeof g);
+        if (site->ptr_bitmap_ptr && site->ptr_slot_words)
+            memcpy(&p, site->ptr_bitmap_ptr, sizeof p);
+        if ((g | p) & home) return 0;
+    }
+#endif
     uint64_t max_slot_words = (uint64_t)usable_bytes / 8u;
     if (site->gc_bitmap_ptr == NULL) {
         if (site->inline_gc_mask != 0u) {
@@ -1078,11 +1121,30 @@ static MLF_NO_ASAN void mlf_sm_flush_reg_locs(
     }
 }
 
-/* Walk the entire thread stack [lo, hi) using interleaved C fp-chain and
- * MSM1 precise MLF frames. Always scans every C slice conservatively;
- * never conservatively scans validated MLF frames. On any unmapped/broken
- * C fp chain (e.g. non-FP third-party frame), safely falls back to scanning
- * the remaining tail [conservative_lo, hi) conservatively. */
+#if MLF_SM_WIN64_SITES
+/* Win64 Frame.hs lays out home space, stack arguments, then stack objects
+ * and spills. A C callee can still read argument five at SP+32 (or later
+ * arguments) after GC. MSM1 v1 carries no outgoing size. The first mapped
+ * slot bounds this prefix, or use the start of the saves if none is mapped.
+ * Leading zero bitmap words are legal. Only call on a validated site. */
+static uint32_t mlf_sm_win64_c_prefix(const MlfSmDecodedSite *site) {
+    uint32_t mask = site->inline_gc_mask;
+    uint32_t i = 0u;
+    while (!mask && (i < site->gc_slot_words || i < site->ptr_slot_words)) {
+        uint32_t g = 0u, p = 0u;
+        if (i < site->gc_slot_words) memcpy(&g, site->gc_bitmap_ptr + i * 4u, sizeof g);
+        if (i < site->ptr_slot_words) memcpy(&p, site->ptr_bitmap_ptr + i * 4u, sizeof p);
+        mask = g | p;
+        if (!mask) ++i;
+    }
+    if (mask) return 8u * (site->base_slot_word + i * 32u + (uint32_t)mlf_ctz64(mask));
+    return site->frame_bytes - 16u - 8u * mlf_sm_popcnt16(site->saved_reg_mask);
+}
+#endif
+
+/* Walk interleaved C and precise MLF frames. Scan C slices (including
+ * Win64 home space used by C callees) and unresolved tails conservatively.
+ * Win64 uses the OS unwinder for C frames. Other targets follow the FP chain. */
 static MLF_NOINLINE MLF_NO_ASAN int mlf_sm_walk_stack(
     uintptr_t lo, uintptr_t hi, uintptr_t start_fp, const MlfSmVisitor *vis) {
     if (!mlf_sm_active || lo >= hi) return 0;
@@ -1090,6 +1152,115 @@ static MLF_NOINLINE MLF_NO_ASAN int mlf_sm_walk_stack(
     if (vis->is_major) ++mlf_sm_stats.major_walks;
     else ++mlf_sm_stats.minor_walks;
 
+#if MLF_SM_WIN64_SEH
+    /* Walk real C frames from this frame up to the scan boundary. Keep
+     * the CONTEXT below lo, out of the conservative root set. */
+    (void)start_fp;
+    CONTEXT ctx = {0};
+    RtlCaptureContext(&ctx);
+    uintptr_t scan = lo;
+    uintptr_t reg_loc[MLF_SM_MAX_REGS] = {0};
+    int in_mlf = 0;
+    int fallback = 0;
+    while (ctx.Rip) { /* Both transitions require strictly increasing RSP. */
+        uintptr_t sp = ctx.Rsp;
+        if (sp >= hi) break;
+        if (sp & 7u) {
+            fallback = 1;
+            break;
+        }
+        if (!in_mlf && hi - sp < 8u) break;
+
+        MlfSmSiteLookup hit;
+        if (!mlf_sm_lookup(ctx.Rip, &hit)) {
+            if (in_mlf) {
+                mlf_sm_flush_reg_locs(reg_loc, vis);
+                memset(reg_loc, 0, sizeof reg_loc);
+                in_mlf = 0;
+            }
+            DWORD64 image = 0, establisher = 0;
+            PVOID data = NULL;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
+            /* A missing entry could mean a leaf or an opaque non-leaf.
+             * Never guess which frame to visit next. */
+            if (!fn) {
+                fallback = 1;
+                break;
+            }
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, fn,
+                             &ctx, &data, &establisher, NULL);
+            if (ctx.Rsp <= sp) {
+                fallback = 1;
+                break;
+            }
+            /* The scan bound can lie inside an ordinary C frame. */
+            if (ctx.Rsp > hi) break;
+            continue;
+        }
+
+        MlfSmDecodedSite site;
+        if (sp < scan || (sp & 15u) || !mlf_sm_decode_site(&hit, &site) ||
+            site.frame_bytes > hi - sp) {
+            fallback = 1;
+            break;
+        }
+        uintptr_t caller = sp + site.frame_bytes;
+        if (ctx.Rbp != caller - 16u) {
+            fallback = 1;
+            break;
+        }
+
+        /* A direct MLF callee has already copied its incoming arguments
+         * into its own homes before any safepoint (LowerMoves.receiveParams).
+         * Scanning the caller's stale argument copies would pin exact roots. */
+        if (!in_mlf) {
+            uintptr_t end = sp + mlf_sm_win64_c_prefix(&site);
+            vis->scan_c_range(scan, end);
+            ++mlf_sm_stats.c_slices_scanned;
+            mlf_sm_stats.c_bytes_scanned += end - scan;
+            scan = end;
+        }
+        if (!mlf_sm_visit_frame_roots(&site, sp, caller, lo, reg_loc, vis)) {
+            fallback = 1;
+            break;
+        }
+        ++mlf_sm_stats.mlf_frames_walked;
+        if (site.is_transient) ++mlf_sm_stats.transient_frames;
+        mlf_sm_stats.mlf_bytes_skipped += caller - scan;
+        uintptr_t unused_fp = 0;
+        mlf_sm_update_saved_regs(&site, sp, caller, reg_loc, &unused_fp);
+        /* RBP is fixed in MLF and absent from both root masks. Its
+         * saved value may be an enclosing C caller's nonvolatile data.
+         * Keep only the outermost save for the read-only exit flush. */
+        reg_loc[5] = caller - 16u;
+        /* Restore the GP state of the caller in the private context.
+         * Nested MLF roots still refer to their actual stack locations. */
+#define MLF_SM_RESTORE_GP(bit, field) \
+        if (site.saved_reg_mask & (1u << (bit))) \
+            memcpy(&ctx.field, (const void *)reg_loc[bit], sizeof ctx.field)
+        MLF_SM_RESTORE_GP(3, Rbx);
+        MLF_SM_RESTORE_GP(6, Rsi);
+        MLF_SM_RESTORE_GP(7, Rdi);
+        MLF_SM_RESTORE_GP(12, R12);
+        MLF_SM_RESTORE_GP(13, R13);
+        MLF_SM_RESTORE_GP(14, R14);
+        MLF_SM_RESTORE_GP(15, R15);
+#undef MLF_SM_RESTORE_GP
+        memcpy(&ctx.Rbp, (const void *)(caller - 16u), sizeof ctx.Rbp);
+        memcpy(&ctx.Rip, (const void *)(caller - 8u), sizeof ctx.Rip);
+        ctx.Rsp = caller;
+        scan = caller;
+        in_mlf = 1;
+    }
+    if (in_mlf) mlf_sm_flush_reg_locs(reg_loc, vis);
+    if (scan < hi) {
+        vis->scan_c_range(scan, hi);
+        ++mlf_sm_stats.c_slices_scanned;
+        mlf_sm_stats.c_bytes_scanned += hi - scan;
+        if (fallback) ++mlf_sm_stats.fallback_tails;
+    }
+    return 1;
+#else
     uintptr_t fp_floor = (start_fp && start_fp < lo) ? start_fp : lo;
     uintptr_t conservative_lo = lo;
     uintptr_t fp = start_fp;
@@ -1172,7 +1343,7 @@ static MLF_NOINLINE MLF_NO_ASAN int mlf_sm_walk_stack(
             mlf_caller_sp = saved_fp + 16u;
             mlf_sp = mlf_caller_sp - (uintptr_t)site.frame_bytes;
         } else {
-            /* SysV64 / Win64: C prologue with -fno-omit-frame-pointer executes
+            /* SysV64: C prologue with -fno-omit-frame-pointer executes
              * `push rbp; mov rsp, rbp`, so caller MLF frame's RSP == fp + 16.
              * Overflow-safe: (hi - fp) >= 16u already proved above. */
             mlf_sp = fp + 16u;
@@ -1297,6 +1468,7 @@ static MLF_NOINLINE MLF_NO_ASAN int mlf_sm_walk_stack(
         ++mlf_sm_stats.fallback_tails;
     }
     return 1;
+#endif
 }
 
 /* ============================================================================
@@ -1422,9 +1594,9 @@ void mlf_sm_test_get_stats(MlfStackMapStats *out) {
 
 /* Direct negative-testing hooks for mlf_sm_decode_site, mlf_sm_visit_frame_roots,
  * and mlf_sm_walk_stack high-FP wrap-around (compiled ONLY with MLF_STACKMAP_TEST_HOOKS). */
-int mlf_sm_test_decode_raw(uint32_t frame_bytes, uint8_t func_flags, uint8_t target_abi,
-                           uint16_t saved_reg_mask, uint8_t site_flags, uint32_t payload,
-                           const void *pool, uint32_t pool_bytes) {
+static int mlf_sm_test_decode(uint32_t frame_bytes, uint8_t func_flags, uint8_t target_abi,
+                              uint16_t saved_reg_mask, uint8_t site_flags, uint32_t payload,
+                              const void *pool, uint32_t pool_bytes, MlfSmDecodedSite *out) {
     MlfSmFuncIndex fn;
     memset(&fn, 0, sizeof fn);
     fn.fn_addr = 0x10000u;
@@ -1436,8 +1608,26 @@ int mlf_sm_test_decode_raw(uint32_t frame_bytes, uint8_t func_flags, uint8_t tar
     fn.pool_ptr = (const uint8_t *)pool;
     fn.pool_bytes = pool_bytes;
     MlfSmSiteLookup hit = { &fn, 4u, site_flags, payload };
+    return mlf_sm_decode_site(&hit, out);
+}
+
+int mlf_sm_test_decode_raw(uint32_t frame_bytes, uint8_t func_flags, uint8_t target_abi,
+                           uint16_t saved_reg_mask, uint8_t site_flags, uint32_t payload,
+                           const void *pool, uint32_t pool_bytes) {
     MlfSmDecodedSite out;
-    return mlf_sm_decode_site(&hit, &out);
+    return mlf_sm_test_decode(frame_bytes, func_flags, target_abi, saved_reg_mask,
+                              site_flags, payload, pool, pool_bytes, &out);
+}
+
+/* Return the byte offset of the first mapped slot or the start of saves.
+ * Decode metadata only. No stack or host-specific unwind state is needed. */
+uint32_t mlf_sm_test_win64_c_prefix(uint32_t frame_bytes, uint16_t saved_reg_mask,
+                                    uint8_t site_flags, uint32_t payload,
+                                    const void *pool, uint32_t pool_bytes) {
+    MlfSmDecodedSite site;
+    if (!mlf_sm_test_decode(frame_bytes, MLF_SM_FUNC_HAS_FP, MLF_SM_ABI_WIN64, saved_reg_mask,
+                            site_flags, payload, pool, pool_bytes, &site)) return UINT32_MAX;
+    return mlf_sm_win64_c_prefix(&site);
 }
 
 static uint64_t mlf_sm_test_probe_c_slices;
