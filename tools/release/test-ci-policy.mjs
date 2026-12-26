@@ -411,9 +411,57 @@ check('bootstrap-checkpoints', () => {
     assert.equal(evalJobIf(macTests, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port': 'skipped', 'mac-unit': 'failure'}), true);
     assert.equal(evalJobIf(macTests, {metadata: 'success', 'mac-prerequisites': 'failure', 'mac-port': 'success', 'mac-unit': 'success'}), false);
     assert.equal(evalJobIf(macTests, {metadata: 'success', 'mac-prerequisites': 'success', 'mac-port': 'success', 'mac-unit': 'success'}, true), false);
+    // Every fixed-name qualification upload must set overwrite: true so
+    // `gh run rerun --failed` stays idempotent without relaxing
+    // download-artifact.sh's length == 1 provenance check.
+    const fixedQualifyUploads = Object.entries(workflow.jobs).flatMap(([jobId, entry]) =>
+      actionSteps(entry, 'actions/upload-artifact')
+        .filter(step => !String(step.with?.name ?? '').includes('github.run_attempt'))
+        .map(step => ({jobId, name: String(step.with?.name ?? ''), overwrite: step.with?.overwrite})));
+    assert.equal(fixedQualifyUploads.length, 12, 'expected 12 fixed-name uploads in native-qualification.yml');
+    for (const upload of fixedQualifyUploads) {
+      assert.equal(upload.overwrite, true, `${upload.jobId} upload ${upload.name} must set overwrite: true`);
+    }
   };
   verify(qualify);
   verify(reformatted(qualify));
+  const wrongOverwrite = clone(qualify);
+  actionSteps(job(wrongOverwrite, 'benchmark-game'), 'actions/upload-artifact')[0].with.overwrite = false;
+  assert.throws(() => verify(wrongOverwrite));
+  const missingOverwrite = clone(qualify);
+  delete actionSteps(job(missingOverwrite, 'mac-package'), 'actions/upload-artifact')[0].with.overwrite;
+  assert.throws(() => verify(missingOverwrite));
+  const verifyPosixActionUploads = actionRuns => {
+    const uploads = actionSteps(actionRuns, 'actions/upload-artifact');
+    assert.equal(uploads.length, 3, 'expected 3 uploads in posix-qualification action');
+    for (const upload of uploads) {
+      assert.equal(upload.with?.overwrite, true,
+        `posix-qualification upload ${String(upload.with?.name ?? '')} must set overwrite: true`);
+    }
+  };
+  const posixAction = parseWorkflow(fs.readFileSync('.github/actions/posix-qualification/action.yml', 'utf8')).runs;
+  verifyPosixActionUploads(posixAction);
+  const badPosixAction = clone(posixAction);
+  delete actionSteps(badPosixAction, 'actions/upload-artifact')[2].with.overwrite;
+  assert.throws(() => verifyPosixActionUploads(badPosixAction));
+  const verifyReleaseUploads = workflow => {
+    const uploads = Object.entries(workflow.jobs).flatMap(([jobId, entry]) =>
+      actionSteps(entry, 'actions/upload-artifact')
+        .filter(step => !String(step.with?.name ?? '').includes('github.run_attempt'))
+        .map(step => ({jobId, name: String(step.with?.name ?? ''), overwrite: step.with?.overwrite})));
+    assert.equal(uploads.length, 1, 'expected 1 fixed-name upload in platform-release.yml');
+    for (const upload of uploads) {
+      assert.equal(upload.overwrite, true, `platform-release ${upload.jobId} upload ${upload.name} must set overwrite: true`);
+    }
+  };
+  verifyReleaseUploads(release);
+  verifyReleaseUploads(reformatted(release));
+  const badReleaseFalse = clone(release);
+  actionSteps(job(badReleaseFalse, 'validation'), 'actions/upload-artifact')[0].with.overwrite = false;
+  assert.throws(() => verifyReleaseUploads(badReleaseFalse));
+  const badReleaseMissing = clone(release);
+  delete actionSteps(job(badReleaseMissing, 'validation'), 'actions/upload-artifact')[0].with.overwrite;
+  assert.throws(() => verifyReleaseUploads(badReleaseMissing));
   const wrong = clone(qualify);
   job(wrong, 'windows-bootstrap').needs = ['metadata', 'mac-bootstrap-root'];
   assert.throws(() => verify(wrong));

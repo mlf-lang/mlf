@@ -115,6 +115,7 @@ runs:
         name: prepared-${{ inputs.platform }}-${{ inputs.group }}
         include-hidden-files: true
         compression-level: 0
+        overwrite: true
         path: ${{ steps.port-export.outputs.archive }}/
         retention-days: 14
     - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -122,6 +123,7 @@ runs:
       with:
         name: preparation-diagnostics-${{ inputs.platform }}-${{ inputs.group }}
         include-hidden-files: true
+        overwrite: true
         path: |
           .mlf-build/compiler-tests/${{ inputs.group }}/verification.json
           .mlf-build/compiler-tests/${{ inputs.group }}/**/build-report.json
@@ -183,5 +185,6 @@ runs:
       with:
         name: native-${{ inputs.platform }}-${{ inputs.group }}
         include-hidden-files: true
+        overwrite: true
         path: .mlf-build/release-evidence/
         retention-days: 14
