@@ -24,6 +24,8 @@
 --      instruction dispatch tree) running 35k+ frames in O(1) stack (#460 PR-1)
 --  11. A two-use local wrapper must not force the unselected fallback.
 --  12. Long runs of empty results in the shared list collectors.
+--  13. Bootstrap.RuntimeIR.free / hasJoin / hasJoinRec on >= 65k CVar chains,
+--      deep CLam/CLet binder spines, wide CLetRec/CJump, and deep single-alt CCase.
 -- Compiled directly by emlf (--emit-object) and run under a 2 MiB C stack limit so
 -- any non-tail / lazy-continuation stack growth fails closed in CI.
 module Main where
@@ -57,6 +59,7 @@ import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Native.Specialize as Specialize
 import qualified Bootstrap.RuntimeIR as IR
+import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -1073,6 +1076,122 @@ probeOptimizeStack n =
       s3 = addInt (addInt c7 c8) c9
    in expectEq "optimize-stack" (addInt (addInt s1 s2) s3) 9
 
+probeRuntimeIRFreeStack :: Int -> Int
+probeRuntimeIRFreeStack n =
+  let k = addInt n n
+      mkVarChain i acc =
+        if ltInt i 1
+          then acc
+          else
+            let nm = XName (addInt 100000 i) "v"
+                step = IR.CApp acc (IR.CVar nm)
+                i' = subInt i 1
+             in seq nm (seq step (seq i' (mkVarChain i' step)))
+      varSpine = IR.CApp (mkVarChain k (IR.CVar (XName 7 "first"))) (IR.CVar (XName 7 "later"))
+      freeVars = IR.free varSpine
+      c1 =
+        case S.toList freeVars of
+          firstRep : _ ->
+            if eqInt (S.size freeVars) (addInt k 1)
+              && eqInt (IR.xNameId firstRep) 7
+              && eqString (IR.xNameHint firstRep) "first"
+              then 1
+              else panic "runtimeir-free-vars: size or first-seen hint mismatch"
+          [] -> panic "runtimeir-free-vars: unexpected empty set"
+      mkDeepLams i acc =
+        if ltInt i 1
+          then acc
+          else
+            let nm = XName (addInt 200000 i) "a"
+                step = IR.CLam nm IR.RepPtr acc
+                i' = subInt i 1
+             in seq nm (seq step (seq i' (mkDeepLams i' step)))
+      mkDeepLets i acc =
+        if ltInt i 1
+          then acc
+          else
+            let nm = XName (addInt 300000 i) "b"
+                step = IR.CLet nm IR.RepPtr (IR.CInt 0) acc
+                i' = subInt i 1
+             in seq nm (seq step (seq i' (mkDeepLets i' step)))
+      binderLeaf =
+        IR.CApp
+          (IR.CVar (XName 200001 "a"))
+          (IR.CApp (IR.CVar (XName 300001 "b")) (IR.CVar (XName 99 "freeLeaf")))
+      deepBinders = mkDeepLams n (mkDeepLets n binderLeaf)
+      c2 =
+        case S.toList (IR.free deepBinders) of
+          [only] ->
+            if eqInt (IR.xNameId only) 99 && eqString (IR.xNameHint only) "freeLeaf"
+              then 1
+              else panic "runtimeir-free-binders: wrong free variable"
+          _ -> panic "runtimeir-free-binders: expected singleton free set"
+      mkWideDefs i acc =
+        if ltInt i 1
+          then acc
+          else
+            let nm = XName (addInt 400000 i) "r"
+                rhs = if eqInt i 1 then IR.CVar (XName 7 "fromDef") else IR.CVar nm
+                entry = (nm, IR.RepPtr, rhs)
+                next = entry : acc
+                i' = subInt i 1
+             in seq nm (seq rhs (seq entry (seq next (seq i' (mkWideDefs i' next)))))
+      wideRec =
+        IR.CLetRec
+          (mkWideDefs k [])
+          (IR.CApp (IR.CVar (XName 400001 "r")) (IR.CVar (XName 7 "fromBody")))
+      mkWideArgs i acc =
+        if ltInt i 1
+          then acc
+          else
+            let arg = if eqInt i 1 then IR.CVar (XName 8 "jArg") else IR.CInt 0
+                next = arg : acc
+                i' = subInt i 1
+             in seq arg (seq next (seq i' (mkWideArgs i' next)))
+      wideJump = IR.CJump (XName 8 "jFree") (mkWideArgs k [])
+      c3 =
+        case (S.toList (IR.free wideRec), S.toList (IR.free wideJump)) of
+          ([recRep], [jmpRep]) ->
+            if eqInt (IR.xNameId recRep) 7
+              && eqString (IR.xNameHint recRep) "fromBody"
+              && eqInt (IR.xNameId jmpRep) 8
+              && eqString (IR.xNameHint jmpRep) "jFree"
+              then 1
+              else panic "runtimeir-free-wide: representative mismatch"
+          _ -> panic "runtimeir-free-wide: expected singleton sets"
+      mkDeepCase i acc =
+        if ltInt i 1
+          then acc
+          else
+            let step = IR.CCase (IR.CInt 0) Nothing IR.RepPtr [IR.CoreAlt (XDefaultPattern Nothing) acc]
+                i' = subInt i 1
+             in seq step (seq i' (mkDeepCase i' step))
+      mkDeepScrutCase i acc =
+        if ltInt i 1
+          then acc
+          else
+            let step = IR.CCase acc Nothing IR.RepPtr [IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt 0)]
+                i' = subInt i 1
+             in seq step (seq i' (mkDeepScrutCase i' step))
+      mkDeepJump i acc =
+        if ltInt i 1
+          then acc
+          else
+            let step = IR.CJump (XName 1 "j") [acc]
+                i' = subInt i 1
+             in seq step (seq i' (mkDeepJump i' step))
+      deepCase = mkDeepCase k (IR.CInt 1)
+      deepScrutCase = mkDeepScrutCase k (IR.CVar (XName 77 "scrutLeaf"))
+      deepJump = mkDeepJump k (IR.CInt 1)
+      c4 =
+        if L.not (IR.hasJoin deepCase)
+          && L.not (IR.hasJoinRec deepCase)
+          && L.not (IR.hasJoinRec deepJump)
+          && eqInt (S.size (IR.free deepScrutCase)) 1
+          then 1
+          else panic "runtimeir-hasjoin-deep: unexpected result"
+   in expectEq "runtimeir-free-stack" (addInt (addInt c1 c2) (addInt c3 c4)) 4
+
 runProbe :: Int -> IO ()
 runProbe n =
   let c1 = expectRight "sysv-0" (Verify.verifyStackSaved ABISysV64 0 False (XLabel 0 : mkNops n [XRet]))
@@ -1101,9 +1220,10 @@ runProbe n =
       c20 = probeEmptyResults n
       c21 = probeDemandAnalysisSpine n
       c22 = probeOptimizeStack n
+      c23 = probeRuntimeIRFreeStack n
       t1 = addInt (addInt (addInt c1 c2) (addInt c3 c4)) (addInt (addInt c5 c6) (addInt c7 c8))
       t2 = addInt (addInt (addInt c9 c10) (addInt c11 c12)) (addInt (addInt c13 c14) (addInt c15 c16))
-      t3 = addInt (addInt (addInt c17 c18) (addInt c19 c20)) (addInt c21 c22)
+      t3 = addInt (addInt (addInt c17 c18) (addInt c19 c20)) (addInt (addInt c21 c22) c23)
       total = addInt (addInt t1 t2) t3
    in seq total (printInt (addInt n total))
 
