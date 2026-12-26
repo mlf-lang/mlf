@@ -610,6 +610,10 @@ boundedPreparedKeyWith inlineScope depth nodes scalars key =
       Q.KeyFields fields ->
         let n1 = nodes - 1
          in seq n1 (boundedPreparedFieldsWith inlineScope (depth + 1) n1 scalars fields)
+      -- The cache counts each scalar in a packed header separately.
+      -- Keep this short-circuiting even when only the cache is demanded.
+      Q.KeyForm texts fields ->
+        boundedPreparedKeyWith inlineScope depth nodes scalars (Q.KeyFields (append (map Q.KeyText texts) fields))
       Q.KeyOwnedScope _ _ _ -> Nothing
       Q.KeyScope candidates ->
         if inlineScope

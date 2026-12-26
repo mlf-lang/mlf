@@ -274,19 +274,18 @@ encodeMember (n, annotation, body) =
     "member"
     [n, optional encodeAnnotation annotation, encodeExpression body]
 
--- Query keys are finite parser-owned syntax. Retain field lengths in a tree
--- and flatten once, instead of copying every enclosing expression at each
--- node. The ordinary encoders above remain independent format oracles.
+-- A form starts with its constructor and contiguous scalar fields.
+-- They can be packed as one header without visiting or copying any
+-- nested syntax. Ordinary encoders above remain independent oracles.
 data SourceKey
   = KeyText String
   | KeyFields [SourceKey]
+  | KeyForm [String] [SourceKey]
   | KeyScope [(EvidenceRole, String)]
   | KeyOwnedScope ScopeOwner [String] [(EvidenceRole, String)]
 
-data FramedKey = FramedText String | FramedFields Int [FramedKey]
-
 keyNode :: String -> [SourceKey] -> SourceKey
-keyNode tag fields = KeyFields (KeyText tag : fields)
+keyNode tag fields = KeyForm [tag] fields
 
 keyList :: forall a. (a -> SourceKey) -> [a] -> SourceKey
 keyList encode values = KeyFields (map encode values)
@@ -308,7 +307,7 @@ expressionKeyWith projected scope expression =
             if validModuleEvidence base
               then
                 if projected
-                  then keyNode "wanted-refs" [KeyText d, KeyOwnedScope owner names (map evidenceCandidateRow refs)]
+                  then KeyForm ["wanted-refs", d] [KeyOwnedScope owner names (map evidenceCandidateRow refs)]
                   else child (SWantedRefs d (wantedScopeRefs names base))
               else keyNode "given-scope" [keyList KeyText names, child inner]
           _ -> keyNode "given-scope" [keyList KeyText names, child inner]
@@ -316,101 +315,87 @@ expressionKeyWith projected scope expression =
           if validModuleEvidence base
             then
               if projected
-                then keyNode "wanted-refs" [KeyText d, KeyOwnedScope owner [] (map evidenceCandidateRow refs)]
+                then KeyForm ["wanted-refs", d] [KeyOwnedScope owner [] (map evidenceCandidateRow refs)]
                 else child (SWantedRefs d (wantedScopeRefs [] base))
             else
-              keyNode
-                "invalid-wanted-scope"
-                [ KeyText d,
-                  keyList (\(role, ref) -> keyNode (encodeRole role) [KeyText (encodeTermRef ref)]) refs
-                ]
+              KeyForm
+                ["invalid-wanted-scope", d]
+                [keyList (\(role, ref) -> KeyForm [encodeRole role, encodeTermRef ref] []) refs]
         SLocalRec _ _ -> child (Desugar.namedLocalFunction expression)
         SLocalLambda _ _ _ -> child (Desugar.namedLocalFunction expression)
         SLocalLet _ _ _ -> child (Desugar.namedLocalFunction expression)
-        SLocalUse (Binder _ hint) -> keyNode "free-local" [KeyText hint]
-        SGlobal i _ -> keyNode "decl" [KeyText (showInt (V.toInt i))]
-        SDeclScope ids body -> keyNode "declaration-scope" [KeyText (encodeScopes ids), child body]
+        SLocalUse (Binder _ hint) -> KeyForm ["free-local", hint] []
+        SGlobal i _ -> KeyForm ["decl", showInt (V.toInt i)] []
+        SDeclScope ids body -> KeyForm ["declaration-scope", encodeScopes ids] [child body]
         SWantedRefs dictionary refs ->
-          keyNode
-            "wanted-refs"
-            [KeyText dictionary, scope (map evidenceCandidateRow refs)]
-        SVar n -> keyNode "variable" [KeyText n]
-        SConstructor n -> keyNode "constructor" [KeyText n]
+          KeyForm ["wanted-refs", dictionary] [scope (map evidenceCandidateRow refs)]
+        SVar n -> KeyForm ["variable", n] []
+        SConstructor n -> KeyForm ["constructor", n] []
         SLam n annotation body ->
-          keyNode
-            "lambda"
-            [KeyText n, KeyText (optional encodeAnnotation annotation), child body]
+          KeyForm ["lambda", n, optional encodeAnnotation annotation] [child body]
         SBindDictionaries names body -> keyNode "bind-dictionaries" [keyList KeyText names, child body]
         SApp a b -> keyNode "apply" [child a, child b]
-        SApplyDictionaries f names -> keyNode "apply-dictionaries" [KeyText (encodeTermRef f), keyList KeyText names]
-        SLet n a b -> keyNode "let" [KeyText n, child a, child b]
+        SApplyDictionaries f names -> KeyForm ["apply-dictionaries", encodeTermRef f] [keyList KeyText names]
+        SLet n a b -> KeyForm ["let", n] [child a, child b]
         SAnn a annotation -> keyNode "annotate" [child a, KeyText (encodeAnnotation annotation)]
         SSignature a annotation -> keyNode "signature" [child a, KeyText (encodeAnnotation annotation)]
-        SIntLit n -> keyNode "integer" [KeyText (showInt n)]
-        SDoubleLit n -> keyNode "double-bits" [KeyText (showInt (doubleToBits n))]
-        SBoolLit b -> keyNode "boolean" [KeyText (boolean b)]
-        SStringLit s -> keyNode "string" [KeyText s]
-        SPrimitive p -> keyNode "primitive" [KeyText (Primitive.primitiveName p)]
+        SIntLit n -> KeyForm ["integer", showInt n] []
+        SDoubleLit n -> KeyForm ["double-bits", showInt (doubleToBits n)] []
+        SBoolLit b -> KeyForm ["boolean", boolean b] []
+        SStringLit s -> KeyForm ["string", s] []
+        SPrimitive p -> KeyForm ["primitive", Primitive.primitiveName p] []
         SCase a branches ->
           if Desugar.hasLocalPattern branches
             then child (Desugar.namedLocalFunction expression)
             else keyNode "case" [child a, keyList (alternativeKey child) branches]
         SSourceDefinition body -> keyNode "source-definition" [child body]
-        SCallSite label span body -> keyNode "call-site" [KeyText label, KeyText (encodeSourceSpan span), child body]
+        SCallSite label span body -> KeyForm ["call-site", label, encodeSourceSpan span] [child body]
         SSharedBind pattern action continuation bindMethod failure ->
           if Desugar.hasPatternSlots pattern
             then child (Desugar.namedLocalFunction expression)
             else
-              keyNode
-                "shared-bind"
-                [KeyText (encodePattern pattern), child action, child continuation, child bindMethod, child failure]
+              KeyForm ["shared-bind", encodePattern pattern] [child action, child continuation, child bindMethod, child failure]
         SDo statements body ->
           if Desugar.hasLocalDo statements
             then child (Desugar.namedLocalFunction expression)
             else keyNode "do" [keyList (statementKey child) statements, child body]
         SEquations rows -> if Desugar.hasEquationBinders rows then child (Desugar.namedLocalFunction expression) else keyNode "equations" [keyList (equationKey child) rows]
         SLetRec definitions body -> keyNode "letrec" [keyList (recursiveKey child) definitions, child body]
-        SWanted dictionary candidates -> keyNode "wanted" [KeyText dictionary, scope candidates]
-        SChecked ty body -> keyNode "checked" [KeyText (encodeType ty), child body]
+        SWanted dictionary candidates -> KeyForm ["wanted", dictionary] [scope candidates]
+        SChecked ty body -> KeyForm ["checked", encodeType ty] [child body]
         SInfixChain first items ->
           keyNode
             "infix-chain"
-            [child first, keyList (\(op, rhs) -> keyNode "infix-rhs" [KeyText (encodeInfixItem op), child rhs]) items]
+            [child first, keyList (\(op, rhs) -> KeyForm ["infix-rhs", encodeInfixItem op] [child rhs]) items]
         SLeftSection e op -> keyNode "left-section" [child e, KeyText (encodeInfixItem op)]
-        SRightSection op e -> keyNode "right-section" [KeyText (encodeInfixItem op), child e]
+        SRightSection op e -> KeyForm ["right-section", encodeInfixItem op] [child e]
         SUnaryNeg e -> keyNode "unary-neg" [child e]
         SRecordConstruct con fields ->
-          keyNode
-            "record-construct"
-            [KeyText con, keyList (\(f, e) -> keyNode "record-field" [KeyText f, child e]) fields]
+          KeyForm ["record-construct", con] [keyList (\(f, e) -> KeyForm ["record-field", f] [child e]) fields]
         SRecordUpdate e fields ->
           keyNode
             "record-update"
-            [child e, keyList (\(f, v) -> keyNode "record-field" [KeyText f, child v]) fields]
+            [child e, keyList (\(f, v) -> KeyForm ["record-field", f] [child v]) fields]
         SGuard cond body fallback -> keyNode "guard" [child cond, child body, child fallback]
         SGuardFail -> keyNode "guard-fail" []
-        SFixityScope fixities body -> keyNode "fixity-scope" [KeyText (list encodeFixityDecl fixities), child body]
+        SFixityScope fixities body -> KeyForm ["fixity-scope", list encodeFixityDecl fixities] [child body]
 
 alternativeKey child (SAlternative pattern body) =
-  keyNode "alternative" [KeyText (encodePattern pattern), child body]
+  KeyForm ["alternative", encodePattern pattern] [child body]
 
 equationKey child (patterns, body) =
-  keyNode "equation" [KeyText (list encodePattern patterns), child body]
+  KeyForm ["equation", list encodePattern patterns] [child body]
 
 recursiveKey child (name, mode, body) = case mode of
-  InferRecursive -> keyNode "recursive-infer" [KeyText name, child body]
+  InferRecursive -> KeyForm ["recursive-infer", name] [child body]
   CheckRecursive annotation ->
-    keyNode
-      "recursive"
-      [KeyText name, KeyText (encodeAnnotation annotation), child body]
+    KeyForm ["recursive", name, encodeAnnotation annotation] [child body]
 
 statementKey child statement = case statement of
-  SDoBind pattern body -> keyNode "do-bind" [KeyText (encodePattern pattern), child body]
+  SDoBind pattern body -> KeyForm ["do-bind", encodePattern pattern] [child body]
   SDoThen body -> keyNode "do-then" [child body]
   SDoLet name annotation body ->
-    keyNode
-      "do-let"
-      [KeyText name, KeyText (optional encodeAnnotation annotation), child body]
+    KeyForm ["do-let", name, optional encodeAnnotation annotation] [child body]
   SDoLetRec definitions -> keyNode "do-letrec" [keyList (recursiveKey child) definitions]
 
 memberKey ::
@@ -420,9 +405,7 @@ memberKey ::
 memberKey = memberKeyWith False
 
 memberKeyWith projected scope (name, annotation, body) =
-  keyNode
-    "member"
-    [KeyText name, KeyText (optional encodeAnnotation annotation), expressionKeyWith projected scope body]
+  KeyForm ["member", name, optional encodeAnnotation annotation] [expressionKeyWith projected scope body]
 
 compareCandidateScopes :: [(EvidenceRole, String)] -> [(EvidenceRole, String)] -> Int
 compareCandidateScopes left right = case left of
@@ -438,36 +421,6 @@ compareCandidateScopes left right = case left of
               if nameOrder /= 0
                 then nameOrder
                 else compareCandidateScopes rest following
-
-decimalPrefixWidth :: Int -> Int
-decimalPrefixWidth n =
-  if n < 0
-    then stringLength (showInt n) + 1
-    else
-      if n < 10
-        then 2
-        else
-          if n < 100
-            then 3
-            else
-              if n < 1000
-                then 4
-                else
-                  if n < 10000
-                    then 5
-                    else
-                      if n < 100000
-                        then 6
-                        else
-                          if n < 1000000
-                            then 7
-                            else
-                              if n < 10000000
-                                then 8
-                                else
-                                  if n < 100000000
-                                    then 9
-                                    else stringLength (showInt n) + 1
 
 framedPrefixTable :: V.IndexVec Int String
 framedPrefixTable = V.fromList (map (\n -> showInt n ++ ":") (range 0 2047))
@@ -496,71 +449,139 @@ keyScopes root initial =
             let next = S.insert compareCandidateScopes (givenCandidates givens base) known
              in seq next (go next rest)
           KeyFields fields -> go known (ScopeWorkList fields rest)
+          KeyForm _ fields -> go known (ScopeWorkList fields rest)
         ScopeWorkList fields rest -> case fields of
           [] -> go known rest
           field : more -> go known (ScopeWorkOne field (case more of [] -> rest; _ -> ScopeWorkList more rest))
    in go initial (ScopeWorkOne root ScopeWorkDone)
 
-framedLength :: FramedKey -> Int
-framedLength key = case key of
-  FramedText text -> stringLength text
-  FramedFields size _ -> size
+-- A frame keeps only its pending siblings and the chunks already written,
+-- in reverse order. A nested field adds a prefix without copying its body.
+-- Emitting a wide frame walks its siblings in tail position. A nested
+-- frame is delayed behind its prefix, even down a deep application spine.
+data KeyChunks
+  = NoChunks
+  | HeaderChunk String
+  | TextChunk String String KeyChunks
+  | ChildChunks String KeyChunks KeyChunks
 
-data FrameCont
-  = FrameDone
-  | FrameFields !Int [FramedKey] [SourceKey] FrameCont
+prependChunks chunks rest = case chunks of
+  NoChunks -> rest
+  HeaderChunk header -> header : rest
+  TextChunk prefix text earlier -> prependChunks earlier (prefix : text : rest)
+  ChildChunks prefix children earlier -> prependChunks earlier (prefix : prependChunks children rest)
 
-frameKey :: Map [(EvidenceRole, String)] Int -> SourceKey -> FramedKey
-frameKey scopes root =
-  let enter key cont = case key of
-        KeyText text -> deliver (FramedText text) cont
-        KeyOwnedScope _ givens base -> enter (KeyScope (givenCandidates givens base)) cont
-        KeyScope candidates -> case M.lookup compareCandidateScopes candidates scopes of
-          Nothing -> panic "query key scope missing from its own inventory"
-          Just index -> deliver (FramedText (showInt index)) cont
-        KeyFields fields -> case fields of
-          [] -> deliver (FramedFields 0 []) cont
-          field : rest -> enter field (FrameFields 0 [] rest cont)
-      deliver fk cont = case cont of
-        FrameDone -> fk
-        FrameFields acc revDone remaining next ->
-          let n = framedLength fk
-              nextAcc = acc + decimalPrefixWidth n + n
-              nextDone = fk : revDone
-           in seq
-                nextAcc
-                ( case remaining of
-                    [] -> deliver (FramedFields nextAcc (reverse nextDone)) next
-                    field : rest -> enter field (FrameFields nextAcc nextDone rest next)
-                )
-   in enter root FrameDone
+data KeyParent
+  = KeyRoot
+  | KeyParent !Int KeyChunks [SourceKey] KeyParent
 
-data ChunkStack
-  = ChunkDone [String]
-  | ChunkFields [FramedKey] ChunkStack
+-- The source-query table is sorted, whereas a spilled Prepared field
+-- numbers exact candidate lists in first-use order. Inline and spilled
+-- scopes can also use an admitted owner paired with its lexical givens.
+data ScopeFormat
+  = SortedScopes (Map [(EvidenceRole, String)] Int)
+  | InlineScopes (Map [(EvidenceRole, String)] String)
+  | FirstScopes (Map [(EvidenceRole, String)] String) [String]
 
-emitFramedKey :: FramedKey -> ChunkStack -> [String]
-emitFramedKey key stack = case key of
-  FramedText text -> text : emitChunkStack stack
-  FramedFields _ fields -> emitFramedList fields stack
+scopeField candidates format = case format of
+  SortedScopes indices -> case M.lookup compareCandidateScopes candidates indices of
+    Just index -> (showInt index, format)
+    Nothing -> panic "query key scope missing from its own inventory"
+  InlineScopes table -> case M.lookup compareCandidateScopes candidates table of
+    Just text -> (text, format)
+    Nothing ->
+      let text = renderInlineScope candidates
+          updated = M.insert compareCandidateScopes candidates text table
+       in seq text (seq updated (text, InlineScopes updated))
+  FirstScopes table rows -> case M.lookup compareCandidateScopes candidates table of
+    Just index -> (index, format)
+    Nothing ->
+      let index = showInt (M.size table)
+          text = renderInlineScope candidates
+          updated = M.insert compareCandidateScopes candidates index table
+       in seq text (seq updated (index, FirstScopes updated (text : rows)))
 
-emitFramedList :: [FramedKey] -> ChunkStack -> [String]
-emitFramedList fields stack = case fields of
-  [] -> emitChunkStack stack
-  field : rest ->
-    framedPrefix (framedLength field)
-      : emitFramedKey field (case rest of [] -> stack; _ -> ChunkFields rest stack)
+givenCandidates givens base = append (map (\n -> (GivenEvidence, n)) givens) base
 
-emitChunkStack :: ChunkStack -> [String]
-emitChunkStack stack = case stack of
-  ChunkDone rest -> rest
-  ChunkFields fields next -> emitFramedList fields next
+-- Count UTF-8 bytes against the field budget, but use Unicode scalar
+-- counts in the wire prefixes. Consume fields from the left, including
+-- when replaying an oversized field with the F6 scope table.
+writeSourceKey :: Int -> ScopeFormat -> SourceKey -> Maybe String
+writeSourceKey limit initial root =
+  let -- Reject a short header before demanding its next scalar.
+      headerBudget budget texts = case texts of
+        [] -> budget
+        text : rest ->
+          let left = budget - stringUtf8Length text
+              cost = stringLength (framedPrefix (stringLength text))
+           in if left < cost then 0 - 1 else headerBudget (left - cost) rest
+      enter key budget format owners parent = case key of
+        KeyFields fields -> children fields 0 NoChunks budget format owners parent
+        KeyForm texts fields ->
+          let header = Separate.pack texts
+              left = headerBudget budget texts
+           in if left < 0
+                then Nothing
+                else children fields (stringLength header) (HeaderChunk header) left format owners parent
+        KeyText text -> leaf text budget format owners parent
+        KeyScope candidates -> case scopeField candidates format of
+          (text, next) -> leaf text budget next owners parent
+        KeyOwnedScope owner givens base -> case format of
+          SortedScopes _ -> enter (KeyScope (givenCandidates givens base)) budget format owners parent
+          _ ->
+            let previous = fromMaybe M.empty (Dependency.lookupScopeOwner owner owners)
+                compareNames = compareList compareString
+             in case M.lookup compareNames givens previous of
+                  Just text -> leaf text budget format owners parent
+                  Nothing ->
+                    let candidates = givenCandidates givens base
+                        field = case format of
+                          InlineScopes _ -> (renderInlineScope candidates, format)
+                          _ -> scopeField candidates format
+                     in case field of
+                          (text, next) ->
+                            let seen = Dependency.insertScopeOwner owner (M.insert compareNames givens text previous) owners
+                             in seq text (seq seen (leaf text budget next seen parent))
+      leaf text budget format owners parent =
+        let bytes = stringUtf8Length text
+         in if bytes > budget
+              then Nothing
+              else case parent of
+                KeyRoot -> finish text format
+                KeyParent size chunks more up ->
+                  let width = stringLength text
+                      prefix = framedPrefix width
+                      cost = stringLength prefix
+                      left = budget - bytes - cost
+                   in if left < 0
+                        then Nothing
+                        else children more (size + width + cost) (TextChunk prefix text chunks) left format owners up
+      children fields size chunks budget format owners parent =
+        seq
+          size
+          ( case fields of
+              child : more -> enter child budget format owners (KeyParent size chunks more parent)
+              [] -> case parent of
+                KeyRoot -> finish (concatStringList (prependChunks chunks [])) format
+                KeyParent before earlier more up ->
+                  let prefix = framedPrefix size
+                      cost = stringLength prefix
+                      left = budget - cost
+                   in if left < 0
+                        then Nothing
+                        else children more (before + size + cost) (ChildChunks prefix chunks earlier) left format owners up
+          )
+      finish text format = case format of
+        FirstScopes _ rows -> Just ("F6" ++ Separate.pack [text, Separate.pack (reverse rows)])
+        _ -> Just text
+   in if limit < 0 then Nothing else enter root limit initial emptyScopeOwnerTable KeyRoot
 
-framedChunks :: FramedKey -> [String] -> [String]
-framedChunks key rest = emitFramedKey key (ChunkDone rest)
+unboundedSourceKey format key = case writeSourceKey 9223372036854775807 format key of
+  Nothing -> panic "query key exceeds address space"
+  Just text -> text
 
 renderKey :: Map [(EvidenceRole, String)] Int -> SourceKey -> String
-renderKey scopes key = concatStringList (framedChunks (frameKey scopes key) [])
+renderKey scopes = unboundedSourceKey (SortedScopes scopes)
 
 -- Pool exact ordered (role, canonical binding) lists, not just class names
 -- or hashes. The table is itself part of the authenticated query key. No
@@ -573,166 +594,13 @@ pooledSourceKey fields =
       table = keyList inlineScopeKey candidates
    in renderKey scopes (KeyFields (snoc fields table))
 
--- The old Prepared input stored an entire member list in one wire symbol.
--- Retain its exact spelling when admitted. Count its framed UTF-8 bytes
--- before flattening, and expand each distinct ordered evidence scope once.
--- In an oversized field, references index a first-use scope table instead.
--- Both declaration ranks and lexical names are already canonical here.
-givenCandidates givens base = append (map (\n -> (GivenEvidence, n)) givens) base
-
-data FastScopeEntry = FastScopeEntry !Int String
-
-data FastCache
-  = FastCache
-      (ScopeOwnerTable (Map [String] FastScopeEntry))
-      (Map [(EvidenceRole, String)] FastScopeEntry)
-
-frameKeyFast :: Int -> SourceKey -> Maybe FramedKey
-frameKeyFast limit root =
-  let enter key rem cache cont = case key of
-        KeyText text ->
-          let bytes = stringUtf8Length text
-           in if bytes > rem
-                then Nothing
-                else
-                  let rem1 = rem - bytes
-                   in seq rem1 (deliver (FramedText text) rem1 cache cont)
-        KeyOwnedScope owner givens base -> case cache of
-          FastCache handles scopes ->
-            let byGivens = case Dependency.lookupScopeOwner owner handles of
-                  Nothing -> M.empty
-                  Just seen -> seen
-                compareNames = compareList compareString
-             in case M.lookup compareNames givens byGivens of
-                  Just (FastScopeEntry bytes text) ->
-                    if bytes > rem
-                      then Nothing
-                      else
-                        let rem1 = rem - bytes
-                         in seq rem1 (deliver (FramedText text) rem1 cache cont)
-                  Nothing ->
-                    let text = renderInlineScope (givenCandidates givens base)
-                        bytes = stringUtf8Length text
-                     in if bytes > rem
-                          then Nothing
-                          else
-                            let rem1 = rem - bytes
-                                entry = FastScopeEntry bytes text
-                                nextHandles =
-                                  Dependency.insertScopeOwner
-                                    owner
-                                    (M.insert compareNames givens entry byGivens)
-                                    handles
-                             in seq
-                                  rem1
-                                  (seq nextHandles (deliver (FramedText text) rem1 (FastCache nextHandles scopes) cont))
-        KeyScope candidates -> case cache of
-          FastCache handles scopes ->
-            case M.lookup compareCandidateScopes candidates scopes of
-              Just (FastScopeEntry bytes text) ->
-                if bytes > rem
-                  then Nothing
-                  else
-                    let rem1 = rem - bytes
-                     in seq rem1 (deliver (FramedText text) rem1 cache cont)
-              Nothing ->
-                let text = renderInlineScope candidates
-                    bytes = stringUtf8Length text
-                 in if bytes > rem
-                      then Nothing
-                      else
-                        let rem1 = rem - bytes
-                            entry = FastScopeEntry bytes text
-                            nextScopes = M.insert compareCandidateScopes candidates entry scopes
-                         in seq
-                              rem1
-                              (seq nextScopes (deliver (FramedText text) rem1 (FastCache handles nextScopes) cont))
-        KeyFields fields -> case fields of
-          [] -> deliver (FramedFields 0 []) rem cache cont
-          field : rest -> enter field rem cache (FrameFields 0 [] rest cont)
-      deliver fk rem cache cont = case cont of
-        FrameDone -> Just fk
-        FrameFields acc revDone remaining next ->
-          let width = framedLength fk
-              pfx = decimalPrefixWidth width
-           in if pfx > rem
-                then Nothing
-                else
-                  let rem1 = rem - pfx
-                      nextAcc = acc + pfx + width
-                      nextDone = fk : revDone
-                   in seq
-                        rem1
-                        ( seq
-                            nextAcc
-                            ( case remaining of
-                                [] -> deliver (FramedFields nextAcc (reverse nextDone)) rem1 cache next
-                                field : rest -> enter field rem1 cache (FrameFields nextAcc nextDone rest next)
-                            )
-                        )
-   in if limit < 0
-        then Nothing
-        else enter root limit (FastCache emptyScopeOwnerTable M.empty) FrameDone
-
-data PooledState
-  = PooledState
-      (Map [(EvidenceRole, String)] String)
-      [String]
-      (ScopeOwnerTable (Map [String] String))
-
-prepareKeyPooled :: SourceKey -> String
-prepareKeyPooled root =
-  let resolveScope candidates state = case state of
-        PooledState table rows handles -> case M.lookup compareCandidateScopes candidates table of
-          Just index -> (index, state)
-          Nothing ->
-            let index = showInt (M.size table)
-                text = renderInlineScope candidates
-                nextTable = M.insert compareCandidateScopes candidates index table
-             in seq text (seq nextTable (index, PooledState nextTable (text : rows) handles))
-      enter key state cont = case key of
-        KeyText text -> deliver (FramedText text) state cont
-        KeyOwnedScope owner givens base -> case state of
-          PooledState _ _ handles ->
-            let byGivens = case Dependency.lookupScopeOwner owner handles of
-                  Nothing -> M.empty
-                  Just seen -> seen
-                compareNames = compareList compareString
-             in case M.lookup compareNames givens byGivens of
-                  Just index -> deliver (FramedText index) state cont
-                  Nothing -> case resolveScope (givenCandidates givens base) state of
-                    (index, PooledState table rows _) ->
-                      let nextHandles =
-                            Dependency.insertScopeOwner
-                              owner
-                              (M.insert compareNames givens index byGivens)
-                              handles
-                       in seq nextHandles (deliver (FramedText index) (PooledState table rows nextHandles) cont)
-        KeyScope candidates -> case resolveScope candidates state of
-          (index, nextState) -> deliver (FramedText index) nextState cont
-        KeyFields fields -> case fields of
-          [] -> deliver (FramedFields 0 []) state cont
-          field : rest -> enter field state (FrameFields 0 [] rest cont)
-      deliver fk state cont = case cont of
-        FrameDone -> case state of
-          PooledState _ rows _ ->
-            "F6" ++ Separate.pack [concatStringList (framedChunks fk []), Separate.pack (reverse rows)]
-        FrameFields acc revDone remaining next ->
-          let n = framedLength fk
-              nextAcc = acc + decimalPrefixWidth n + n
-              nextDone = fk : revDone
-           in seq
-                nextAcc
-                ( case remaining of
-                    [] -> deliver (FramedFields nextAcc (reverse nextDone)) state next
-                    field : rest -> enter field state (FrameFields nextAcc nextDone rest next)
-                )
-   in enter root (PooledState M.empty [] emptyScopeOwnerTable) FrameDone
+frameKeyFast :: Int -> SourceKey -> Maybe String
+frameKeyFast limit = writeSourceKey limit (InlineScopes M.empty)
 
 preparedKeyField :: Int -> SourceKey -> String
 preparedKeyField limit key = case frameKeyFast limit key of
-  Just fk -> concatStringList (framedChunks fk [])
-  Nothing -> prepareKeyPooled key
+  Just text -> text
+  Nothing -> unboundedSourceKey (FirstScopes M.empty []) key
 
 encodeField :: Field -> String
 encodeField field =
