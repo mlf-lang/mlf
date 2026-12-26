@@ -823,13 +823,111 @@ def run(ghc, objdump, work):
     print(f"Real COFF disassembly: {out_dir / 'llvm-objdump-coff-real.txt'}")
 
 
+def expand_compact_regs(abi, compact):
+    if compact == 0:
+        return 0
+    if abi == 1:  # MLF_SM_ABI_SYSV64
+        bits = (3, 5, 12, 13, 14, 15)
+        return sum((1 << bits[i]) for i in range(6) if (compact >> i) & 1)
+    if abi == 2:  # MLF_SM_ABI_WIN64
+        bits = (3, 5, 6, 7, 12, 13, 14, 15)
+        return sum((1 << bits[i]) for i in range(8) if (compact >> i) & 1)
+    return compact
+
+
+def decode_msm1_stackmap(sm_bytes, fn_relocs, expected_abi, parsed_objdump):
+    assert len(sm_bytes) >= 32 and len(sm_bytes) % 8 == 0, len(sm_bytes)
+    magic, version, target_abi, fn_cnt, site_cnt, pool_bytes, unit_bytes, reserved = struct.unpack_from("<IHHIIIIQ", sm_bytes, 0)
+    assert magic == 0x4D534D31, hex(magic)
+    assert (version, target_abi) == (1, expected_abi), (version, target_abi, expected_abi)
+    assert reserved == 0, reserved
+    assert pool_bytes % 8 == 0 and unit_bytes == len(sm_bytes) and unit_bytes % 8 == 0
+    assert unit_bytes == 32 + fn_cnt * 24 + site_cnt * 8 + pool_bytes
+
+    sites_off = 32 + fn_cnt * 24
+    pool_off = sites_off + site_cnt * 8
+    decoded = {}
+    for i in range(fn_cnt):
+        pos = 32 + i * 24
+        fn_addr, fn_size, frame_and_fl, saved_mask, scnt, site_first = struct.unpack_from("<QIIHHI", sm_bytes, pos)
+        assert fn_addr == 0, fn_addr
+        assert pos in fn_relocs, f"missing fn_addr relocation at offset {pos}"
+        fname = fn_relocs[pos]
+        fn_flags = (frame_and_fl >> 24) & 0xFF
+        frame_bytes = frame_and_fl & 0x00FFFFFF
+        sites = []
+        prev_ret = 0
+        for j in range(scnt):
+            spos = sites_off + (site_first + j) * 8
+            w0, w1 = struct.unpack_from("<II", sm_bytes, spos)
+            ret_off = w0 & 0x00FFFFFF
+            site_flags = (w0 >> 24) & 0xFF
+            is_ov = bool(site_flags & 0x01)
+            is_tr = bool(site_flags & 0x02)
+            assert 0 < ret_off <= fn_size and ret_off > prev_ret, (fname, ret_off, prev_ret, fn_size)
+            prev_ret = ret_off
+            if is_ov:
+                assert (w1 & 3) == 0 and w1 + 12 <= pool_bytes, (fname, w1, pool_bytes)
+                p = pool_off + w1
+                gc_rm, ptr_rm, gc_words, ptr_words, base_w = struct.unpack_from("<HHHHI", sm_bytes, p)
+                cur = p + 12
+                eff_frame, eff_saved, eff_flags = frame_bytes, saved_mask, fn_flags
+                if is_tr:
+                    tr_frame, tr_saved, tr_flags = struct.unpack_from("<IHH", sm_bytes, cur)
+                    cur += 8
+                    eff_frame, eff_saved, eff_flags = tr_frame, tr_saved, fn_flags | tr_flags
+                assert eff_frame > 0 and eff_frame % 16 == 0, (fname, eff_frame)
+                gc_bm = struct.unpack_from(f"<{gc_words}I", sm_bytes, cur)
+                ptr_bm = struct.unpack_from(f"<{ptr_words}I", sm_bytes, cur + 4 * gc_words)
+                gc_slots = [base_w + wi * 32 + b for wi, word in enumerate(gc_bm) for b in range(32) if (word >> b) & 1]
+                ptr_slots = [base_w + wi * 32 + b for wi, word in enumerate(ptr_bm) for b in range(32) if (word >> b) & 1]
+                assert all(w * 8 < eff_frame for w in gc_slots + ptr_slots), (fname, eff_frame, gc_slots, ptr_slots)
+                if ptr_rm != 0 or ptr_slots:
+                    assert site_flags & 0x04, (fname, site_flags)
+                sites.append((ret_off, eff_frame, eff_saved, is_tr, gc_rm, ptr_rm, gc_slots, ptr_slots))
+            else:
+                assert not is_tr and (site_flags & 0x04) == 0
+                assert frame_bytes > 0 and frame_bytes % 16 == 0, (fname, frame_bytes)
+                smask = w1 & 0xFFFF
+                base_w = (w1 >> 16) & 0xFF
+                gc_rm = expand_compact_regs(target_abi, (w1 >> 24) & 0xFF)
+                gc_slots = [base_w + b for b in range(16) if (smask >> b) & 1]
+                assert all(w * 8 < frame_bytes for w in gc_slots), (fname, frame_bytes, gc_slots)
+                sites.append((ret_off, frame_bytes, saved_mask, False, gc_rm, 0, gc_slots, []))
+        decoded[fname] = (fn_size, fn_flags, frame_bytes, saved_mask, sites)
+
+        # Cross-check every call site's ret_off 1:1 against llvm-objdump post-call PCs
+        # (excluding Win64 prologue ___chkstk_ms probe calls).
+        entries = parsed_objdump[fname]
+        insns = [val for kind, val in entries if kind == "insn"]
+        base_pc = insns[0][0]
+        call_ret_offs = []
+        for idx, (kind, val) in enumerate(entries):
+            if kind == "insn" and val[1].split()[0] == "call":
+                is_chkstk = (
+                    idx + 1 < len(entries)
+                    and entries[idx + 1][0] == "reloc"
+                    and entries[idx + 1][1][2].startswith("___chkstk_ms")
+                )
+                if not is_chkstk:
+                    next_pc = None
+                    for k2, v2 in entries[idx + 1 :]:
+                        if k2 == "insn":
+                            next_pc = v2[0]
+                            break
+                    assert next_pc is not None, (fname, val)
+                    call_ret_offs.append(next_pc - base_pc)
+        assert [s[0] for s in sites] == call_ret_offs, (fname, [s[0] for s in sites], call_ret_offs)
+    return decoded
+
+
 def verify_real_elf(data, path, objdump, disasm_out):
     assert data[:7] == b"\x7fELF\x02\x01\x01"
     e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
     assert (e_type, e_machine, e_version) == (1, 62, 1), (e_type, e_machine, e_version)
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
-    assert (e_shentsize, e_shnum, e_shstrndx) == (64, 11, 10)
+    assert (e_shentsize, e_shnum, e_shstrndx) == (64, 13, 10), (e_shentsize, e_shnum, e_shstrndx)
 
     shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * 64) for i in range(e_shnum)]
     shstr_off, shstr_size = shdrs[e_shstrndx][4], shdrs[e_shstrndx][5]
@@ -844,10 +942,13 @@ def verify_real_elf(data, path, objdump, disasm_out):
         "", ".text", ".data.rel.ro", ".data", ".note.GNU-stack",
         ".rela.text", ".rela.data.rel.ro", ".rela.data",
         ".symtab", ".strtab", ".shstrtab",
+        "mlf_stackmap", ".rela.mlf_stackmap",
     ], names
-    # .note.GNU-stack must have flags=0, size=0; .text align=16.
+    # .note.GNU-stack must have flags=0, size=0; .text align=16; mlf_stackmap align=8, SHF_ALLOC|SHF_WRITE.
     assert shdrs[1][8] == 16, shdrs[1]
     assert shdrs[4][2] == 0 and shdrs[4][5] == 0, shdrs[4]
+    assert shdrs[11][1] == 1 and shdrs[11][2] == 3 and shdrs[11][8] == 8, shdrs[11]
+    assert shdrs[12][1] == 4 and shdrs[12][6] == 8 and shdrs[12][7] == 11, shdrs[12]
 
     sym_off, sym_size, _, sym_info = shdrs[8][4], shdrs[8][5], shdrs[8][6], shdrs[8][7]
     str_off, str_size = shdrs[9][4], shdrs[9][5]
@@ -951,6 +1052,14 @@ def verify_real_elf(data, path, objdump, disasm_out):
                 mnem = val[1].split()[0]
                 assert mnem in ALLOWED_V2_MNEMONICS, f"non-v2 or unexpected instruction {val[1]!r} in {sym}"
 
+    # Verify MSM1 mlf_stackmap section against llvm-objdump call sites 1:1.
+    sm_off, sm_size = shdrs[11][4], shdrs[11][5]
+    sm_relas = read_relas(12)
+    assert all(r_type == 1 and r_add == 0 for _, r_type, _, r_add in sm_relas), sm_relas
+    sm_fn_relocs = {r_off: sname for r_off, _, sname, _ in sm_relas}
+    decoded_elf_sm = decode_msm1_stackmap(data[sm_off : sm_off + sm_size], sm_fn_relocs, 1, parsed)
+    assert {"call_priv_dual"} <= set(decoded_elf_sm), decoded_elf_sm
+
 
 def find_readobj(objdump):
     sibling = Path(objdump).with_name(Path(objdump).name.replace("objdump", "readobj"))
@@ -965,20 +1074,21 @@ def find_readobj(objdump):
 
 def verify_real_coff(data, path, objdump, readobj, disasm_out):
     machine, nsecs, _ts, sym_off, nsyms, opt_sz, _chars = struct.unpack_from("<HHIIIHH", data, 0)
-    assert (machine, nsecs, opt_sz) == (0x8664, 3, 0), (hex(machine), nsecs, opt_sz)
+    assert (machine, nsecs, opt_sz) == (0x8664, 4, 0), (hex(machine), nsecs, opt_sz)
     sec_names = []
     sec_info = {}
     for i in range(nsecs):
         p = 20 + i * 40
         sname = data[p : p + 8].split(b"\0", 1)[0].decode()
-        raw_sz, raw_off, rel_off, _ln, nrel = struct.unpack_from("<IIIIH", data, p + 16)
+        raw_sz, raw_off, rel_off, _ln, nrel, _nln, schars = struct.unpack_from("<IIIIHHI", data, p + 16)
         sec_names.append(sname)
-        sec_info[sname] = (raw_sz, raw_off, rel_off, nrel)
-    assert sec_names == [".text", ".rdata", ".data"], sec_names
+        sec_info[sname] = (raw_sz, raw_off, rel_off, nrel, schars)
+    assert sec_names == [".text", ".rdata", ".data", ".mlfsm$m"], sec_names
+    assert sec_info[".mlfsm$m"][4] == 0x40400040, hex(sec_info[".mlfsm$m"][4])
 
     # Verify .rdata and .data inline signed addends (-16, +8, 0) and Word64 literal.
-    ro_sz, ro_off, _, ro_nrel = sec_info[".rdata"]
-    rw_sz, rw_off, _, rw_nrel = sec_info[".data"]
+    ro_sz, ro_off, _, ro_nrel, _ = sec_info[".rdata"]
+    rw_sz, rw_off, _, rw_nrel, _ = sec_info[".data"]
     assert (ro_sz, ro_nrel) == (24, 3), sec_info[".rdata"]
     assert (rw_sz, rw_nrel) == (16, 1), sec_info[".data"]
     assert struct.unpack_from("<qqq", data, ro_off) == (-16, 8, 0)
@@ -1051,6 +1161,27 @@ def verify_real_coff(data, path, objdump, readobj, disasm_out):
                 mnem = val[1].split()[0]
                 assert mnem in ALLOWED_V2_MNEMONICS, f"non-v2 or unexpected instruction {val[1]!r} in COFF {sym}"
                 assert not win64_nonvol_xmm.search(val[1]), f"Win64 COFF touched non-volatile XMM in {sym}: {val[1]!r}"
+
+    # Verify MSM1 .mlfsm$m section against llvm-objdump call sites 1:1 (incl. ___chkstk_ms exclusion!).
+    strtab_off = sym_off + nsyms * 18
+    coff_syms = []
+    for i in range(nsyms):
+        sp = sym_off + i * 18
+        z, so = struct.unpack_from("<II", data, sp)
+        if z == 0:
+            sname = data[strtab_off + so : data.index(b"\0", strtab_off + so)].decode()
+        else:
+            sname = data[sp : sp + 8].split(b"\0", 1)[0].decode()
+        coff_syms.append(sname)
+    sm_sz, sm_off, sm_rel_off, sm_nrel, _ = sec_info[".mlfsm$m"]
+    sm_fn_relocs = {}
+    for i in range(sm_nrel):
+        r_va, r_sym, r_type = struct.unpack_from("<IIH", data, sm_rel_off + i * 10)
+        assert r_type == 1, r_type  # IMAGE_REL_AMD64_ADDR64
+        sm_fn_relocs[r_va] = coff_syms[r_sym]
+    decoded_coff_sm = decode_msm1_stackmap(data[sm_off : sm_off + sm_sz], sm_fn_relocs, 2, parsed)
+    assert set(decoded_coff_sm) == {"call_priv_dual", "win64_frame_4096"}, sorted(decoded_coff_sm)
+    assert len(decoded_coff_sm["win64_frame_4096"][4]) == 1 and len(decoded_coff_sm["win64_frame_4096"][4][0][7]) == 508
 
     if readobj:
         ro = subprocess.run(

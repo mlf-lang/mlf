@@ -280,7 +280,7 @@ profilePositionedWith cc policy profile low = case low of
         case allocation of
           Left err -> failAt err
           Right plan -> do
-            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssigned machine plan)
+            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedWithStackMap low machine plan)
             finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
             case finished of
               Left err -> failAt err

@@ -314,6 +314,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.NCG.StackMap",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/StackMap.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.NCG.MachO",
       "path": "libraries/mlf-llvm/Bootstrap/NCG/MachO.hs",
       "role": "implementation"

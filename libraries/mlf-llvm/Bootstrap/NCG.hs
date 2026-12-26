@@ -145,7 +145,7 @@ emitFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encode assembly fn code
 
 reachable :: Assembly -> [Static] -> [LowFunction]
-reachable (Assembly (MachO.Object _ (Code _ _ refs) _ _)) =
+reachable (Assembly (MachO.Object _ (Code _ _ refs) _ _ _)) =
   reachableFor (includeArm64Fixups S.empty refs)
 
 addStatics :: Assembly -> [Static] -> Either String MachO.Object
@@ -187,7 +187,7 @@ emitElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeElf assembly fn code
 
 reachableElf :: ElfAssembly -> [Static] -> [LowFunction]
-reachableElf (ElfAssembly (ELF.Object _ (Code _ _ refs) _ _)) =
+reachableElf (ElfAssembly (ELF.Object _ (Code _ _ refs) _ _ _)) =
   reachableFor (includeArm64Fixups S.empty refs)
 
 addElfStatics :: ElfAssembly -> [Static] -> Either String ELF.Object
@@ -229,7 +229,7 @@ emitX86ElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeX86Elf assembly fn code
 
 reachableX86Elf :: X86ElfAssembly -> [Static] -> [LowFunction]
-reachableX86Elf (X86ElfAssembly (ELF.X86_64Object _ (X64F.Code _ _ refs) _ _)) =
+reachableX86Elf (X86ElfAssembly (ELF.X86_64Object _ (X64F.Code _ _ refs) _ _ _)) =
   reachableFor (includeX86Fixups S.empty refs)
 
 addX86ElfStatics :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
@@ -271,7 +271,7 @@ emitX86CoffFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeX86Coff assembly fn code
 
 reachableX86Coff :: X86CoffAssembly -> [Static] -> [LowFunction]
-reachableX86Coff (X86CoffAssembly (COFF.X86_64Object _ (X64F.Code _ _ refs) _ _)) =
+reachableX86Coff (X86CoffAssembly (COFF.X86_64Object _ (X64F.Code _ _ refs) _ _ _)) =
   reachableFor (includeX86Fixups S.empty refs)
 
 addX86CoffStatics :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object

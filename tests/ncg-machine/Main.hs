@@ -32,6 +32,7 @@ import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.StackMap as SM
 import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
 import qualified Bootstrap.NCG.X86_64.AllocDense as X86Dense
 import qualified Bootstrap.NCG.X86_64.Encode as X86Encode
@@ -2952,7 +2953,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
     let externBytes = [101, 120, 116, 101, 114, 110, 95, 102, 110, 0]
         machoExternBytes = 95 : externBytes
     -- 1. Unreferenced pre-seeded Undefined must be preserved across ELF (x86_64 & Arm64), COFF64, and Mach-O.
-    x86ElfEmpty <- ELF.x86_64ObjectBytes (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    x86ElfEmpty <- ELF.x86_64ObjectBytes (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case x86ElfEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -2965,7 +2966,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
         assertEqInt "preseeded x86 ELF symInfo" 1 symInfo
         assertEqInt "preseeded x86 ELF strSize" 11 strSize
         assertBytesAt "preseeded x86 ELF strtab" bytes (strOff + 1) externBytes
-    armElfEmpty <- ELF.objectBytes (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    armElfEmpty <- ELF.objectBytes (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case armElfEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -2978,7 +2979,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
         assertEqInt "preseeded Arm64 ELF symInfo" 1 symInfo
         assertEqInt "preseeded Arm64 ELF strSize" 11 strSize
         assertBytesAt "preseeded Arm64 ELF strtab" bytes (strOff + 1) externBytes
-    coffEmpty <- COFF.x86_64ObjectBytes (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    coffEmpty <- COFF.x86_64ObjectBytes (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case coffEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -2993,7 +2994,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
         case valid of
           Left err -> panic ("preseeded COFF validateCOFF64: " ++ err)
           Right () -> ioReturn ()
-    machoEmpty <- objectBytes (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob)
+    machoEmpty <- objectBytes (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection)
     case machoEmpty of
       Left err -> panic err
       Right bytes -> do
@@ -3023,7 +3024,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
           o1 <- addFunction "caller" Exported [ABL "extern_fn", ARet] base
           o2 <- addStatic (Static "ptrTab" Exported ReadOnly 8 [Pointer "extern_fn" 0]) o1
           addStatic (Static "rwPtr" Local Writable 8 [Pointer "extern_fn" 8]) o2
-    case (buildX86Elf (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob), buildX86Elf ELF.emptyX86_64Object) of
+    case (buildX86Elf (ELF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildX86Elf ELF.emptyX86_64Object) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- ELF.x86_64ObjectBytes seededObj
         rFresh <- ELF.x86_64ObjectBytes freshObj
@@ -3035,7 +3036,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
             assertByteArrayEq "cross-section x86 ELF seeded vs fresh" bFresh bSeeded
           _ -> panic "cross-section x86 ELF objectBytes failed"
       _ -> panic "cross-section x86 ELF build failed"
-    case (buildArmElf (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob), buildArmElf ELF.emptyObject) of
+    case (buildArmElf (ELF.Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildArmElf ELF.emptyObject) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- ELF.objectBytes seededObj
         rFresh <- ELF.objectBytes freshObj
@@ -3047,7 +3048,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
             assertByteArrayEq "cross-section Arm64 ELF seeded vs fresh" bFresh bSeeded
           _ -> panic "cross-section Arm64 ELF objectBytes failed"
       _ -> panic "cross-section Arm64 ELF build failed"
-    case (buildCoff (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob), buildCoff COFF.emptyX86_64Object) of
+    case (buildCoff (COFF.X86_64Object seededDefs X86Fixup.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildCoff COFF.emptyX86_64Object) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- COFF.x86_64ObjectBytes seededObj
         rFresh <- COFF.x86_64ObjectBytes freshObj
@@ -3065,7 +3066,7 @@ checkPreseededUndefined = case Bin.define "extern_fn" Bin.Undefined Map.empty of
               Right () -> ioReturn ()
           _ -> panic "cross-section COFF objectBytes failed"
       _ -> panic "cross-section COFF build failed"
-    case (buildMachO (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob), buildMachO emptyObject) of
+    case (buildMachO (Object seededDefs F.emptyCode Bin.emptyBlob Bin.emptyBlob SM.emptyStackMapSection), buildMachO emptyObject) of
       (Right seededObj, Right freshObj) -> do
         rSeeded <- objectBytes seededObj
         rFresh <- objectBytes freshObj
@@ -3547,6 +3548,423 @@ codegen6A2Checks =
               _ -> False
    in ftOk && cmpZeroOk && directAluOk && directShiftOk && cmpRm64Ok && cmpRm32Guarded && selectFusionOk && inlineTagOk && arm64SelfCopyDropOk && arm64Pr6dOk
 
+-- End-to-end #495 Phase 2 MSM1 stack-map contract tests across all 4 ABIs
+-- (ABISysV64, ABIWin64, DarwinArm64ABI, LinuxAAPCS64), verifying byte-for-byte
+-- compatibility with runtime/mlf_stackmap.h.
+checkStackMapContracts :: IO ()
+checkStackMapContracts = do
+  let readU16 buf off = do
+        b0 <- readByteArray buf off
+        b1 <- readByteArray buf (off + 1)
+        ioReturn (orInt b0 (shiftLInt b1 8))
+      readU32 buf off = do
+        b0 <- readByteArray buf off
+        b1 <- readByteArray buf (off + 1)
+        b2 <- readByteArray buf (off + 2)
+        b3 <- readByteArray buf (off + 3)
+        ioReturn (orInt b0 (orInt (shiftLInt b1 8) (orInt (shiftLInt b2 16) (shiftLInt b3 24))))
+      popcnt16 m = go m 0
+        where
+          go x acc = if x == 0 then acc else go (andInt x (x - 1)) (acc + 1)
+      expandCompact abi c =
+        if abi == SM.smAbiSysV64
+          then
+            orInt
+              (if andInt c 1 /= 0 then shiftLInt 1 3 else 0)
+              ( orInt
+                  (if andInt c 2 /= 0 then shiftLInt 1 5 else 0)
+                  ( orInt
+                      (if andInt c 4 /= 0 then shiftLInt 1 12 else 0)
+                      ( orInt
+                          (if andInt c 8 /= 0 then shiftLInt 1 13 else 0)
+                          ( orInt
+                              (if andInt c 16 /= 0 then shiftLInt 1 14 else 0)
+                              (if andInt c 32 /= 0 then shiftLInt 1 15 else 0)
+                          )
+                      )
+                  )
+              )
+          else
+            if abi == SM.smAbiWin64
+              then
+                orInt
+                  (if andInt c 1 /= 0 then shiftLInt 1 3 else 0)
+                  ( orInt
+                      (if andInt c 2 /= 0 then shiftLInt 1 5 else 0)
+                      ( orInt
+                          (if andInt c 4 /= 0 then shiftLInt 1 6 else 0)
+                          ( orInt
+                              (if andInt c 8 /= 0 then shiftLInt 1 7 else 0)
+                              ( orInt
+                                  (if andInt c 16 /= 0 then shiftLInt 1 12 else 0)
+                                  ( orInt
+                                      (if andInt c 32 /= 0 then shiftLInt 1 13 else 0)
+                                      ( orInt
+                                          (if andInt c 64 /= 0 then shiftLInt 1 14 else 0)
+                                          (if andInt c 128 /= 0 then shiftLInt 1 15 else 0)
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              else c
+      bitmapCount buf baseOff words = go 0 0
+        where
+          go wi acc =
+            if wi >= words
+              then ioReturn acc
+              else do
+                w <- readU32 buf (baseOff + wi * 4)
+                let cntWord x c = if x == 0 then c else cntWord (andInt x (x - 1)) (c + 1)
+                go (wi + 1) (acc + cntWord (andInt w 0xffffffff) 0)
+      bitmapMaxWord buf baseOff words baseW = go 0 (0 - 1)
+        where
+          go wi best =
+            if wi >= words
+              then ioReturn best
+              else do
+                w <- readU32 buf (baseOff + wi * 4)
+                let scanBits b cur =
+                      if b >= 32
+                        then cur
+                        else
+                          let next = if andInt (unsignedShiftRInt w b) 1 /= 0 then baseW + wi * 32 + b else cur
+                           in scanBits (b + 1) next
+                go (wi + 1) (scanBits 0 best)
+      -- Decode a single-function MSM1 unit and return:
+      -- (fnSize, fnFlags, fnFrame, fnSaved, [(retOff, siteFlags, effFrame, effSaved, effFlags, gcRegMask, ptrRegMask, gcSlotCnt, ptrSlotCnt, maxSlotWord)])
+      decodeSingleUnit abi sm = do
+        encRes <- SM.encodeStackMapSection abi sm
+        case encRes of
+          Left err -> panic ("stackmap encode failed: " ++ err)
+          Right (SM.EncodedStackMap buf sz _ relCnt) -> do
+            if sz < 32 || andInt sz 7 /= 0 || relCnt /= 1
+              then panic "stackmap unit alignment or reloc count mismatch"
+              else ioReturn ()
+            magic <- readU32 buf 0
+            ver <- readU16 buf 4
+            tabi <- readU16 buf 6
+            fnCnt <- readU32 buf 8
+            siteCnt <- readU32 buf 12
+            poolBytes <- readU32 buf 16
+            unitBytes <- readU32 buf 20
+            if magic /= SM.stackMapMagic || ver /= SM.stackMapVersion || tabi /= abi || fnCnt /= 1 || unitBytes /= sz || andInt poolBytes 7 /= 0 || unitBytes /= 32 + 24 + siteCnt * 8 + poolBytes
+              then panic "stackmap unit header mismatch"
+              else ioReturn ()
+            fnSize <- readU32 buf (32 + 8)
+            frameAndFl <- readU32 buf (32 + 12)
+            savedMask <- readU16 buf (32 + 16)
+            scnt <- readU16 buf (32 + 18)
+            firstSite <- readU32 buf (32 + 20)
+            if scnt /= siteCnt || firstSite /= 0 || fnSize <= 0
+              then panic "stackmap function header mismatch"
+              else ioReturn ()
+            let fnFrame = andInt frameAndFl 0x00FFFFFF
+                fnFlags = unsignedShiftRInt frameAndFl 24
+                sitesOff = 32 + 24
+                poolOff = sitesOff + siteCnt * 8
+                decodeSites idx prevRet rev =
+                  if idx >= scnt
+                    then ioReturn (L.reverse rev)
+                    else do
+                      w0 <- readU32 buf (sitesOff + idx * 8)
+                      w1 <- readU32 buf (sitesOff + idx * 8 + 4)
+                      let retOff = andInt w0 0x00FFFFFF
+                          sFlags = unsignedShiftRInt w0 24
+                      if retOff <= prevRet || retOff > fnSize
+                        then panic "stackmap ret_off out of order or bounds"
+                        else ioReturn ()
+                      if andInt sFlags SM.siteFlagOverflow == 0
+                        then do
+                          let sMask = andInt w1 0xFFFF
+                              baseW = andInt (unsignedShiftRInt w1 16) 0xFF
+                              gcRm = expandCompact abi (andInt (unsignedShiftRInt w1 24) 0xFF)
+                              gcCnt = popcnt16 sMask
+                              maxW =
+                                let scan b best =
+                                      if b >= 16
+                                        then best
+                                        else scan (b + 1) (if andInt (unsignedShiftRInt sMask b) 1 /= 0 then baseW + b else best)
+                                 in scan 0 (0 - 1)
+                          if fnFrame <= 0 || andInt fnFrame 15 /= 0 || (maxW >= 0 && maxW * 8 >= fnFrame)
+                            then panic "stackmap inline slot exceeds frame_bytes"
+                            else decodeSites (idx + 1) retOff ((retOff, sFlags, fnFrame, savedMask, fnFlags, gcRm, 0, gcCnt, 0, maxW) : rev)
+                        else do
+                          let p = poolOff + w1
+                          gcRm <- readU16 buf p
+                          ptrRm <- readU16 buf (p + 2)
+                          gcWords <- readU16 buf (p + 4)
+                          ptrWords <- readU16 buf (p + 6)
+                          baseW <- readU32 buf (p + 8)
+                          (effFrame, effSaved, effFlags, bitsOff) <-
+                            if andInt sFlags SM.siteFlagTransient /= 0
+                              then do
+                                trF <- readU32 buf (p + 12)
+                                trS <- readU16 buf (p + 16)
+                                trFl <- readU16 buf (p + 18)
+                                ioReturn (trF, trS, orInt fnFlags trFl, p + 20)
+                              else ioReturn (fnFrame, savedMask, fnFlags, p + 12)
+                          gcCnt <- bitmapCount buf bitsOff gcWords
+                          ptrCnt <- bitmapCount buf (bitsOff + gcWords * 4) ptrWords
+                          maxGc <- bitmapMaxWord buf bitsOff gcWords baseW
+                          maxPtr <- bitmapMaxWord buf (bitsOff + gcWords * 4) ptrWords baseW
+                          let maxW = if maxGc > maxPtr then maxGc else maxPtr
+                          if effFrame <= 0 || andInt effFrame 15 /= 0 || (maxW >= 0 && maxW * 8 >= effFrame)
+                            then panic "stackmap overflow slot exceeds effFrame"
+                            else decodeSites (idx + 1) retOff ((retOff, sFlags, effFrame, effSaved, effFlags, gcRm, ptrRm, gcCnt, ptrCnt, maxW) : rev)
+            sites <- decodeSites 0 0 []
+            ioReturn (fnSize, fnFlags, fnFrame, savedMask, sites)
+      lowerOneX86 cc fn = case X86Lower.lowerPositioned cc (\_ -> Nothing) fn of
+        Left err -> panic ("stackmap x86 lower failed: " ++ err)
+        Right pos -> case fn of
+          LowFunction name _ _ _ _ -> case X86Fixup.encodePositionedWithStackMap name X86Fixup.emptyCode pos of
+            Left err -> panic ("stackmap x86 fixup failed: " ++ err)
+            Right (_, Nothing) -> panic ("stackmap missing for " ++ name)
+            Right (_, Just fnMap) -> SM.addFunctionStackMap fnMap SM.emptyStackMapSection
+      lowerOneArm64 abi fn = case lowerPositionedFor abi fn of
+        Left err -> panic ("stackmap arm64 lower failed: " ++ err)
+        Right pos -> case fn of
+          LowFunction name _ _ _ _ -> case F.encodePositionedWithStackMap name F.emptyCode pos of
+            Left err -> panic ("stackmap arm64 fixup failed: " ++ err)
+            Right (_, Nothing) -> panic ("stackmap missing for " ++ name)
+            Right (_, Just fnMap) -> SM.addFunctionStackMap fnMap SM.emptyStackMapSection
+      -- Scenario 1: 14 LGc + 2 LI64 + 2 LF64 live across call -> forces callee-saved regs + spills, excludes scalars.
+      gcAndScalarFn =
+        let gcParams = L.map (\i -> (i, LGc)) (indices 0 14)
+            params = L.append gcParams [(14, LI64), (15, LI64), (16, LF64), (17, LF64)]
+            useGc i = LCall [(20 + i, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg (19 + i)), (LGc, LReg i)]
+            body =
+              L.concat
+                [ [LCall [(19, LGc)] (LSymbol "hostCall") [(LI64, LReg 14)]],
+                  L.map useGc (indices 0 14),
+                  [ LBin 40 LI64 LAdd (LReg 14) (LReg 15),
+                    LBin 41 LF64 LFAdd (LReg 16) (LReg 17),
+                    LCall [(42, LGc)] (LSymbol "hostSink") [(LGc, LReg 33), (LI64, LReg 40), (LF64, LReg 41)]
+                  ]
+                ]
+         in LowFunction "sm_gc_and_scalar" True params [LGc] [LowBlock 0 [] body (LRet [LReg 42])]
+      checkScenario1 abi sm expectedFlags forbidRbp = do
+        (_, fnFlags, _, savedMask, sites) <- decodeSingleUnit abi sm
+        if fnFlags /= expectedFlags
+          then panic "stackmap scenario 1 func_flags mismatch"
+          else ioReturn ()
+        if forbidRbp && andInt savedMask (shiftLInt 1 5) /= 0
+          then panic "stackmap scenario 1 Win64 saved_reg_mask must exclude RBP"
+          else ioReturn ()
+        case sites of
+          (_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if popcnt16 gcRm + gcCnt /= 14 || ptrRm /= 0 || ptrCnt /= 0 || andInt sFlags SM.siteFlagHasPtr /= 0
+              then panic "stackmap scenario 1 root count mismatch or scalar leak"
+              else ioReturn ()
+          [] -> panic "stackmap scenario 1 empty sites"
+      -- Scenario 2a: mlf.force.enter pattern (LGc -> LPtr dereferenced across call => strictly LPtr, NEVER LGc!).
+      forceEnterFn =
+        LowFunction
+          "sm_force_enter"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 1 LPtr (LBitcast LGc) (LReg 0),
+                LLoad 2 LI64 (LReg 1) 0,
+                LCall [(3, LGc)] (LSymbol "mlf_force") [(LGc, LReg 0)],
+                LStore LI64 (LReg 2) (LReg 1) 8
+              ]
+              (LRet [LReg 3])
+          ]
+      checkScenario2a abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          [(_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _)] ->
+            if andInt sFlags SM.siteFlagOverflow
+              == 0
+              || andInt sFlags SM.siteFlagHasPtr
+              == 0
+              || gcRm
+              /= 0
+              || gcCnt
+              /= 0
+              || popcnt16 ptrRm
+              + ptrCnt
+              /= 1
+              then panic "stackmap scenario 2a mlf.force.enter must classify thunk strictly as LPtr"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 2a expected exactly 1 site"
+      -- Scenario 2b: 1-capture closure env :: LPtr used ONLY via LBitcast LPtr -> LGc => exact inline movable LGc!
+      closureEnvFn =
+        LowFunction
+          "sm_closure_env1"
+          True
+          [(0, LPtr), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LUnary 2 LGc (LBitcast LPtr) (LReg 0),
+                LCall [(3, LGc)] (LSymbol "hostCall") [(LGc, LReg 1)],
+                LCall [(4, LGc)] (LSymbol "hostCall2") [(LGc, LReg 2), (LGc, LReg 3)]
+              ]
+              (LRet [LReg 4])
+          ]
+      checkScenario2b abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          (_, sFlags, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _) : _ ->
+            if sFlags /= 0 || ptrRm /= 0 || ptrCnt /= 0 || popcnt16 gcRm + gcCnt /= 1
+              then panic "stackmap scenario 2b 1-capture closure env must stay inline movable LGc"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 2b expected sites"
+      -- Scenario 3: Defer.hs transient cold frame with live LGc + live LPtr across cold mlf_force call.
+      deferFn =
+        LowFunction
+          "sm_defer_transient"
+          True
+          [(0, LGc), (1, LPtr), (2, LI64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [LCmp 3 LI64 LEq (LReg 2) (LImm 0)]
+              (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LReg 0]),
+            LowBlock
+              2
+              []
+              [ LCall [(4, LGc)] (LSymbol "mlf_force") [(LGc, LReg 0)],
+                LLoad 5 LI64 (LReg 1) 0,
+                LStore LI64 (LReg 5) (LReg 1) 8
+              ]
+              (LRet [LReg 0])
+          ]
+      checkScenario3 abi sm expectedEffFlags = do
+        (_, _, fnFrame, savedMask, sites) <- decodeSingleUnit abi sm
+        if fnFrame /= 0 || savedMask /= 0
+          then panic "stackmap scenario 3 deferred function header must have frame_bytes=0 saved_reg_mask=0"
+          else ioReturn ()
+        case sites of
+          [(_, sFlags, effFrame, effSaved, effFlags, gcRm, ptrRm, gcCnt, ptrCnt, _)] ->
+            let wantFlags = orInt SM.siteFlagOverflow (orInt SM.siteFlagTransient SM.siteFlagHasPtr)
+             in if sFlags
+                  /= wantFlags
+                  || effFrame
+                  <= 0
+                  || andInt effFrame 15
+                  /= 0
+                  || effSaved
+                  /= 0
+                  || effFlags
+                  /= expectedEffFlags
+                  || gcRm
+                  /= 0
+                  || ptrRm
+                  /= 0
+                  || gcCnt
+                  /= 1
+                  || ptrCnt
+                  /= 1
+                  then panic "stackmap scenario 3 transient frame metadata mismatch"
+                  else ioReturn ()
+          _ -> panic "stackmap scenario 3 expected 1 transient call site"
+      -- Scenario 4: LAlloca 32B (4 words) + LCall + demoted LTail => 2 sites, both include all 4 alloca ptr words.
+      allocaDemotedFn =
+        LowFunction
+          "sm_alloca_demoted"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 32 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1), (LGc, LReg 0)]
+              ]
+              (LTail (LSymbol "hostTail") [(LGc, LReg 2), (LPtr, LReg 1)])
+          ]
+      checkScenario4 abi sm = do
+        (_, _, _, _, sites) <- decodeSingleUnit abi sm
+        case sites of
+          [(_, fl1, _, _, _, _, _, _, ptr1, _), (_, fl2, _, _, _, _, _, _, ptr2, _)] ->
+            if andInt fl1 SM.siteFlagHasPtr == 0 || andInt fl2 SM.siteFlagHasPtr == 0 || ptr1 < 4 || ptr2 < 4
+              then panic "stackmap scenario 4 LAlloca + demoted LTail missing ptr words"
+              else ioReturn ()
+          _ -> panic "stackmap scenario 4 expected 2 call sites (LCall + demoted LTail)"
+      -- Scenario 5: Win64 >= 4096 B frame with ___chkstk_ms probe excluded & multi-word bitmap.
+      win64ProbeFn =
+        LowFunction
+          "sm_win64_probe"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 4160 16,
+                LStore LGc (LReg 0) (LReg 1) 0,
+                LCall [(2, LGc)] (LSymbol "hostCall") [(LPtr, LReg 1)],
+                LCall [(3, LGc)] (LSymbol "hostCombineGc") [(LGc, LReg 0), (LGc, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+  checkScenario1 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 gcAndScalarFn) 0 False
+  checkScenario1 SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 gcAndScalarFn) SM.fnFlagHasFP True
+  checkScenario1 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI gcAndScalarFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64) False
+  checkScenario1 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 gcAndScalarFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64) False
+  checkScenario2a SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 forceEnterFn)
+  checkScenario2a SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 forceEnterFn)
+  checkScenario2a SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI forceEnterFn)
+  checkScenario2a SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 forceEnterFn)
+  checkScenario2b SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 closureEnvFn)
+  checkScenario2b SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 closureEnvFn)
+  checkScenario2b SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI closureEnvFn)
+  checkScenario2b SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 closureEnvFn)
+  checkScenario3 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 deferFn) 0
+  (_, w3Flags, w3Frame, _, w3Sites) <- decodeSingleUnit SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 deferFn)
+  case w3Sites of
+    [(_, sFl, _, _, _, gcRm, ptrRm, gcCnt, ptrCnt, _)] ->
+      if w3Flags
+        /= SM.fnFlagHasFP
+        || w3Frame
+        <= 0
+        || andInt sFl SM.siteFlagTransient
+        /= 0
+        || andInt sFl SM.siteFlagHasPtr
+        == 0
+        || popcnt16 gcRm
+        + gcCnt
+        /= 1
+        || popcnt16 ptrRm
+        + ptrCnt
+        /= 1
+        then panic "stackmap scenario 3 Win64 non-deferred normal frame mismatch"
+        else ioReturn ()
+    _ -> panic "stackmap scenario 3 Win64 expected 1 call site"
+  checkScenario3 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI deferFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64)
+  checkScenario3 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 deferFn) (orInt SM.fnFlagHasFP SM.fnFlagArm64)
+  checkScenario4 SM.smAbiSysV64 (lowerOneX86 X64.ABISysV64 allocaDemotedFn)
+  checkScenario4 SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 allocaDemotedFn)
+  checkScenario4 SM.smAbiDarwinArm64 (lowerOneArm64 Frame.DarwinArm64ABI allocaDemotedFn)
+  checkScenario4 SM.smAbiLinuxAapcs64 (lowerOneArm64 Frame.LinuxAAPCS64 allocaDemotedFn)
+  (_, w5Flags, w5Frame, w5Saved, w5Sites) <- decodeSingleUnit SM.smAbiWin64 (lowerOneX86 X64.ABIWin64 win64ProbeFn)
+  if w5Flags /= SM.fnFlagHasFP || w5Frame < 4160 || andInt w5Saved (shiftLInt 1 5) /= 0 || L.length w5Sites /= 2
+    then panic "stackmap scenario 5 Win64 ___chkstk_ms exclusion or frame header mismatch"
+    else ioReturn ()
+  -- Scenario 6: Arm64 X27 (bit 8) & high base_slot_word (256 > 255) overflow encoding round-trip.
+  let s6Desc1 = SM.CallSiteDesc 4096 0x0100 True True False 0x0100 0 [16] []
+      s6Desc2 = SM.CallSiteDesc 4096 0x0001 True True False 0x0001 0 [2048, 2056] []
+      s6Fn = SM.FunctionStackMap "sm_arm64_ov_edge" 32 False True True 4096 0x0101 [SM.CallSiteRecord 12 s6Desc1, SM.CallSiteRecord 24 s6Desc2]
+      s6Sec = SM.addFunctionStackMap s6Fn SM.emptyStackMapSection
+  (_, _, _, _, s6Sites) <- decodeSingleUnit SM.smAbiDarwinArm64 s6Sec
+  case s6Sites of
+    [(12, fl1, 4096, 0x0101, _, 0x0100, 0, 1, 0, 2), (24, fl2, 4096, 0x0101, _, 0x0001, 0, 2, 0, 257)] ->
+      if fl1 /= SM.siteFlagOverflow || fl2 /= SM.siteFlagOverflow
+        then panic "stackmap scenario 6 Arm64 X27 / base_slot_word>255 overflow flags mismatch"
+        else ioReturn ()
+    _ -> panic "stackmap scenario 6 Arm64 X27 / base_slot_word>255 round-trip mismatch"
+
 main :: IO ()
 main = do
   argc <- getArgCount
@@ -3559,6 +3977,7 @@ main = do
   checkDense
   checkPreseededUndefined
   checkTouchTableCountGuard
+  checkStackMapContracts
   let funcs = L.append fixture IntegerMatrix.integerMatrix
   if eqString targetArg "aarch64-unknown-linux-gnu"
     then case L.foldEither emitOneElf ELF.emptyObject funcs of
