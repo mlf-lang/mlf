@@ -2427,11 +2427,17 @@ module MLF.Tests.SharedFrontend where {
     let { caller = member 10 "caller" Nothing (\x -> SApp (peer 30)
             (SApp (SApp (SPrimitive PSubInt) x) (SIntLit 1)));
           callee = member 30 "callee" Nothing (\x -> SApp (peer 20) x);
-          openCallee = member 30 "callee" Nothing (\_ -> SApp (peer 20) (SIntLit 0)) };
+          openCallee = member 30 "callee" Nothing (\_ -> SApp (peer 20) (SIntLit 0));
+          hrCaller = member 10 "caller" Nothing (\x -> SApp (peer 30)
+            (SLam "g" Nothing (SApp (SApp (SPrimitive PSubInt) x) (SIntLit 1))));
+          hrCallee = member 30 "callee" Nothing (\f ->
+            choose (SApp f (SLam "v" Nothing (SVar "v"))) (SApp (peer 20) (SIntLit 0))) };
     inferenceGroupCase dispatch "unsigned components close in dependency order" True []
       [caller,left,callee];
-    inferenceGroupCase dispatch "an unsigned caller cannot specialize its predecessor" False []
+    inferenceGroupCase dispatch "an unsigned caller instantiates its generalized predecessor" True []
       [caller,left,openCallee];
+    inferenceGroupCase dispatch "an unsigned caller cannot specialize an ungeneralizable predecessor" False []
+      [hrCaller,left,hrCallee];
     let { openLoop = member 10 "loop" Nothing (\x ->
             choose (SApp (peer 10) x) (SApp (peer 20) (SIntLit 0))) };
     inferenceGroupCase dispatch "signed caller cannot specialize an open self edge" False [] [openLoop,left];
@@ -2465,8 +2471,11 @@ module MLF.Tests.SharedFrontend where {
     groundRecursiveSourceCase "one unsigned forwarder selects mixed recursion" mixed (sourceRows ++ forwarder);
     groundRecursiveSourceCase "two signed peers select signed recursion" signed
       (sourceRows ++ ("goForward :: Int -> Int\n" ++ forwarder));
-    groundRecursiveSourceCase "unsigned computation falls back to ordinary recursion" ordinary
-      (sourceRows ++ "goForward x = addInt (goSigned x) 1")
+    groundRecursiveSourceCase "unsigned computation selects specialized recursion"
+      (\route -> case route of { Inference.IndexedSpecialized -> True; _ -> False })
+      (sourceRows ++ "goForward x = addInt (goSigned x) 1");
+    groundRecursiveSourceCase "unsigned polymorphic annotation falls back to ordinary recursion" ordinary
+      (sourceRows ++ "goForward x = ((\\y -> y) :: forall a. a -> a) (goSigned x)")
   };
   groundRecursiveSourceCase label expectedRoute text = do {
     parsed <- recursiveRight (label ++ " parse") (parse text);

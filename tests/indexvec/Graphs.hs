@@ -6243,16 +6243,17 @@ unsignedParameterSpineChecks = do
     , ("inner-lam-id-scalar", lam "x" (pair (var "x") (app (lam "y" (app gId (var "y"))) (T.SIntLit 1))))
     , ("inner-lam-scalar-case", lam "x" (pair (var "x") (app (lam "p" (T.SCase (var "p") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Nothing]) (var "a")])) (pair (T.SIntLit 1) (T.SIntLit 2)))))
     , ("top-level-poly-case-scalar", lam "c" (lam "x" (pair (addInt (T.SCase (var "c") [T.SAlternative (T.SConstructorPattern "Empty" []) (app gBottom (T.SIntLit 0)), T.SAlternative (T.SConstructorPattern "Cell" [T.Nothing]) (app gBottom (T.SIntLit 0))]) (T.SIntLit 1)) (var "x"))))
-    , ("poly-rec-unused-scalar", lam "x" (T.SLetRec [("go", T.InferRecursive, lam "i" (lam "z" (var "z")))] (app (app (var "go") (T.SIntLit 1)) (var "x"))))
     ]
     $ \(label, expr) -> do
       _ <- verify label False allParams expr
       pure ()
-  -- Positive v5/v8 upgrades: exact single-use poly let generalization, monomorphic
+  -- Positive upgrades: exact single-use poly let & letrec generalization, monomorphic
   -- local let scalar param, locally-scalar inner lambda, top-level scalar case,
   -- monomorphic & single-use pointer-param local recursion, and curried selector anchoring.
   _ <- verify "single-use-poly-let-exact" True []
     (lam "x" (T.SLet "f" (lam "y" (var "x")) (app (var "f") (T.SIntLit 1))))
+  _ <- verify "poly-rec-unused-scalar" True allParams
+    (lam "x" (T.SLetRec [("go", T.InferRecursive, lam "i" (lam "z" (var "z")))] (app (app (var "go") (T.SIntLit 1)) (var "x"))))
   _ <- verify "monomorphic-local-let-scalar" True []
     (lam "x" (T.SLet "inc" (lam "i" (addInt (var "i") (T.SIntLit 1))) (pair (app (var "inc") (T.SIntLit 41)) (var "x"))))
   _ <- verify "locally-scalar-inner-lam" True []
@@ -6295,17 +6296,17 @@ unsignedParameterSpineChecks = do
     (lam "f" (lam "xs" (app (var "f") (app (app gMap (lam "z" (var "z"))) (var "xs")))))
   _ <- verify "unknown-consumer-outer-case-p" True []
     (lam "f" (lam "p" (app (var "f") (T.SCase (var "p") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Just "b"]) (var "a")]))))
-  -- Direct groundLocalEvidence left-to-right short-circuit and lazy generic checks.
+  -- Direct groundLocalEvidenceWith left-to-right short-circuit and lazy generic checks.
   let evState = Inference.GroundState 1 IntMap.empty IntMap.empty 0
-      evWanted = Inference.GroundWanted (Inference.GroundVar 0) (\_ _ -> T.Left "unused")
+      evWanted = Inference.GroundWanted True (Inference.GroundVar 0) (\_ _ -> T.Left "unused")
       evName = T.XName 0 "p"
       evRow t = (Inference.GroundVar 0, False, t)
       evUnit = Inference.GroundLiteral (T.XIntTerm 0)
       evInt = Inference.GroundCon "Int" []
       evExpected = "evidence depends on a quantified local type"
-      checkEvFail label generic term = case Inference.groundLocalEvidence evState generic term of
-        T.Left msg -> check ("3C-B groundLocalEvidence " ++ label) evExpected (H.unpack msg)
-        T.Right () -> fail ("3C-B groundLocalEvidence " ++ label ++ " unexpectedly succeeded")
+      checkEvFail label generic term = case Inference.groundLocalEvidenceWith False M.empty evState evState generic term of
+        T.Left msg -> check ("3C-C groundLocalEvidenceWith " ++ label) evExpected (H.unpack msg)
+        T.Right _ -> fail ("3C-C groundLocalEvidenceWith " ++ label ++ " unexpectedly succeeded")
   checkEvFail "proj-late" [0] (Inference.GroundProjectionApplication evName [evRow evWanted, evRow (error "late")])
   checkEvFail "proj-tail" [0] (Inference.GroundProjectionApplication evName (evRow evWanted : error "tail"))
   checkEvFail "case-late" [0]
@@ -6336,8 +6337,1013 @@ unsignedParameterSpineChecks = do
       check "3C-B ill-typed input preserves exact first-error diagnostic" (H.unpack refErr) (H.unpack actualErr)
     _ -> fail "3C-B ill-typed unsigned group must fail with identical diagnostics"
 
+groundSccAndLocalChecks :: IO ()
+groundSccAndLocalChecks = do
+  let checkedAt ctx (T.Right x) = pure x
+      checkedAt ctx (T.Left err) = fail (ctx ++ ": " ++ H.unpack err)
+      checked = checkedAt "3C-C"
+      ds =
+        [ T.DataDecl "Cell" ["a"]
+            [ T.ConstructorDecl "Cell" [T.Parameter "a"]
+            , T.ConstructorDecl "Empty" []
+            ]
+        , T.DataDecl "Pair" ["a", "b"]
+            [ T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"] ]
+        , T.DataDecl "Build" ["s"]
+            [ T.ConstructorDecl "MkBuild" [T.Parameter "s"] ]
+        , T.DataDecl "BoxedDict" ["m"]
+            [ T.ConstructorDecl "MkBoxedDict" [] ]
+        , T.DataDecl "EqDict" ["a"]
+            [ T.ConstructorDecl "MkEqDict" [] ]
+        ]
+      a0 = T.XTyVar 0
+      a1 = T.XTyVar 1
+      v0 = T.XVar a0
+      v1 = T.XVar a1
+      xInt = T.XCon "Int" []
+      xBool = T.XCon "Bool" []
+      xCell t = T.XCon "Cell" [t]
+      xPair a b = T.XCon "Pair" [a, b]
+      xBuild t = T.XCon "Build" [t]
+      xBoxed t = T.XCon "BoxedDict" [t]
+      xEq t = T.XCon "EqDict" [t]
+      sInt = T.SCon "Int" []
+      sBool = T.SCon "Bool" []
+      sCell t = T.SCon "Cell" [t]
+      sPair a b = T.SCon "Pair" [a, b]
+      sBuild t = T.SCon "Build" [t]
+      instBuildSlot = V.fromInt 1
+      useBoxedSlot = V.fromInt 2
+      instEqIntSlot = V.fromInt 3
+      useEqSlot = V.fromInt 4
+      cgBindSlot = V.fromInt 5
+      mapCellSlot = V.fromInt 6
+      spinePairSlot = V.fromInt 7
+      c1Params =
+        [ (instBuildSlot, "instBuild", T.XForall a0 T.XBot (xBoxed (xBuild v0)))
+        , (useBoxedSlot, "useBoxed", T.XForall a0 T.XBot (T.XArrow (xBoxed v0) (T.XArrow v0 xInt)))
+        , (instEqIntSlot, "instEqInt", xEq xInt)
+        , (useEqSlot, "useEq", T.XForall a0 T.XBot (T.XArrow (xEq v0) (T.XArrow v0 xBool)))
+        ]
+      cgBindParams =
+        [ (cgBindSlot, "cgBind", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow (xCell v0) (T.XArrow (T.XArrow v0 (xCell v1)) (xCell v1)))))
+        , (mapCellSlot, "mapCell", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow (T.XArrow v0 v1) (T.XArrow (xCell v0) (xCell v1)))))
+        , (spinePairSlot, "spinePair", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow v0 (T.XArrow v1 (xPair v0 v1)))))
+        ]
+      gUseBoxed = T.SGlobal useBoxedSlot "useBoxed"
+      gUseEq = T.SGlobal useEqSlot "useEq"
+      gCgBind = T.SGlobal cgBindSlot "cgBind"
+      gMapCell = T.SGlobal mapCellSlot "mapCell"
+      gSpinePair = T.SGlobal spinePairSlot "spinePair"
+      lam x b = T.SLam x T.Nothing b
+      var x = T.SVar x
+      app = T.SApp
+      pair a b = app (app (T.SConstructor "Pair") a) b
+      cell a = app (T.SConstructor "Cell") a
+      emptyCell = T.SConstructor "Empty"
+      ifExpr c t e = app (app (app (T.SPrimitive T.PIfThenElse) c) t) e
+      eqInt a b = app (app (T.SPrimitive T.PEqInt) a) b
+      addInt a b = app (app (T.SPrimitive T.PAddInt) a) b
+      subInt a b = app (app (T.SPrimitive T.PSubInt) a) b
+      closeFragment frag =
+        foldr (\(n, ty) -> T.XAbs n ty) (Open.body frag)
+          (Map.elems (Map.fromList [(H.unpack (X.nameHint n), (n, ty)) | (n, ty) <- Open.parameters frag]))
+      -- Structural path-scoped Core equivalence: peels ONLY the outer SChecked
+      -- boundary of explicitly signed top-level members (and at most one
+      -- explicitly indexed CheckRecursive local-rec row directly inside a
+      -- signed member's body), verifying outer coercion rep and parameter
+      -- coercion/let reps. Unsigned members and all inner bindings (even if
+      -- they shadow a top-level signed nameHint) are compared strictly.
+      alphaEqCoreAt paramCount topSignedNames checkedLocalRow left right =
+        let bindOpt d eL eR m1 m2 k = case (m1, m2) of
+              (T.Nothing, T.Nothing) -> k d eL eR
+              (T.Just x, T.Just y) ->
+                k (d + 1) (Map.insert (X.nameId x) d eL) (Map.insert (X.nameId y) d eR)
+              _ -> False
+            bindOpts d eL eR xs ys k = case (xs, ys) of
+              ([], []) -> k d eL eR
+              (x : xr, y : yr) -> bindOpt d eL eR x y (\d' eL' eR' -> bindOpts d' eL' eR' xr yr k)
+              _ -> False
+            goAlt d eL eR (IR.CoreAlt p1 b1) (IR.CoreAlt p2 b2) = case (p1, p2) of
+              (T.XConstructorPattern c1 fs1, T.XConstructorPattern c2 fs2) ->
+                H.unpack c1 == H.unpack c2 && length fs1 == length fs2 && bindOpts d eL eR fs1 fs2 (\d' eL' eR' -> goStrict d' eL' eR' b1 b2)
+              (T.XDefaultPattern m1, T.XDefaultPattern m2) ->
+                bindOpt d eL eR m1 m2 (\d' eL' eR' -> goStrict d' eL' eR' b1 b2)
+              _ -> False
+            goCheckedBoundary expectedOuterRep localCheckedIdx d eL eR a b =
+              let stripOuter expr = case expr of
+                    IR.CApp (IR.CLam v rOut (IR.CVar v')) inner
+                      | X.equalName v v' && IR.eqRuntimeRep rOut expectedOuterRep -> inner
+                    _ -> expr
+                  goBody d' eL' eR' a' b' = case (localCheckedIdx, a', b') of
+                    (Just rowIdx, IR.CLetRec ds1 body1, IR.CLetRec ds2 body2) ->
+                      length ds1 == length ds2
+                        && let bindRec (d0, eL0, eR0) ((n1, _, _), (n2, _, _)) =
+                                 (d0 + 1, Map.insert (X.nameId n1) d0 eL0, Map.insert (X.nameId n2) d0 eR0)
+                               (d1, eL1, eR1) = foldl bindRec (d', eL', eR') (zip ds1 ds2)
+                               checkItem (idx, ((_, r1, rhs1), (_, r2, rhs2))) =
+                                 IR.eqRuntimeRep r1 r2
+                                   && if idx == rowIdx
+                                     then goCheckedBoundary r1 Nothing d1 eL1 eR1 rhs1 rhs2
+                                     else goStrict d1 eL1 eR1 rhs1 rhs2
+                            in all checkItem (zip [0 :: Int ..] (zip ds1 ds2))
+                                 && goStrict d1 eL1 eR1 body1 body2
+                    _ -> goStrict d' eL' eR' a' b'
+                  goSpine d' eL' eR' a' b' = case (a', b') of
+                    ( IR.CLam p1 r1 (IR.CLet x1 rX (IR.CApp (IR.CLam v rV (IR.CVar v')) (IR.CVar y)) body1)
+                      , IR.CLam p2 r2 body2
+                      )
+                        | X.equalName v v'
+                            && X.equalName y p1
+                            && IR.eqRuntimeRep r1 r2
+                            && IR.eqRuntimeRep r1 rV
+                            && IR.eqRuntimeRep rX IR.RepPtr ->
+                          goSpine
+                            (d' + 1)
+                            (Map.insert (X.nameId x1) d' (Map.insert (X.nameId p1) d' eL'))
+                            (Map.insert (X.nameId p2) d' eR')
+                            body1
+                            body2
+                    (IR.CLam p1 r1 body1, IR.CLam p2 r2 body2) | IR.eqRuntimeRep r1 r2 ->
+                      goSpine
+                        (d' + 1)
+                        (Map.insert (X.nameId p1) d' eL')
+                        (Map.insert (X.nameId p2) d' eR')
+                        body1
+                        body2
+                    _ -> goBody d' eL' eR' a' b'
+               in goSpine d eL eR (stripOuter a) b
+            goStrict d eL eR a b = case (a, b) of
+              (IR.CVar x, IR.CVar y) -> case (Map.lookup (X.nameId x) eL, Map.lookup (X.nameId y) eR) of
+                (Just i, Just j) -> i == j
+                (Nothing, Nothing) -> X.equalName x y
+                _ -> False
+              (IR.CInt x, IR.CInt y) -> x == y
+              (IR.CBool x, IR.CBool y) -> x == y
+              (IR.CString x, IR.CString y) -> H.unpack x == H.unpack y
+              (IR.CDouble x, IR.CDouble y) -> x == y
+              (IR.CPrim p, IR.CPrim q) -> Primitives.primitiveCode p == Primitives.primitiveCode q
+              (IR.CCon c1, IR.CCon c2) -> H.unpack c1 == H.unpack c2
+              (IR.CHole x, IR.CHole y) -> x == y
+              (IR.CApp f1 x1, IR.CApp f2 x2) -> goStrict d eL eR f1 f2 && goStrict d eL eR x1 x2
+              (IR.CLam x1 r1 b1, IR.CLam x2 r2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && goStrict (d + 1) (Map.insert (X.nameId x1) d eL) (Map.insert (X.nameId x2) d eR) b1 b2
+              (IR.CLet x1 r1 rhs1 b1, IR.CLet x2 r2 rhs2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && goStrict d eL eR rhs1 rhs2
+                  && goStrict (d + 1) (Map.insert (X.nameId x1) d eL) (Map.insert (X.nameId x2) d eR) b1 b2
+              (IR.CLetRec ds1 b1, IR.CLetRec ds2 b2) ->
+                length ds1 == length ds2
+                  && let bindRec (d', eL', eR') ((n1, _, _), (n2, _, _)) =
+                           (d' + 1, Map.insert (X.nameId n1) d' eL', Map.insert (X.nameId n2) d' eR')
+                         (d1, eL1, eR1) = foldl bindRec (d, eL, eR) (zip ds1 ds2)
+                      in all (\((_, r1, rhs1), (_, r2, rhs2)) -> IR.eqRuntimeRep r1 r2 && goStrict d1 eL1 eR1 rhs1 rhs2) (zip ds1 ds2)
+                           && goStrict d1 eL1 eR1 b1 b2
+              (IR.CCase s1 mb1 r1 as1, IR.CCase s2 mb2 r2 as2) ->
+                IR.eqRuntimeRep r1 r2
+                  && length as1 == length as2
+                  && goStrict d eL eR s1 s2
+                  && bindOpt d eL eR mb1 mb2 (\d' eL' eR' -> all (uncurry (goAlt d' eL' eR')) (zip as1 as2))
+              _ -> False
+            goTopGroup d eL eR a b = case (a, b) of
+              (IR.CLet x1 r1 rhs1 b1, IR.CLet x2 r2 rhs2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && (if Set.member (H.unpack (X.nameHint x1)) topSignedNames
+                        then goCheckedBoundary r1 checkedLocalRow d eL eR rhs1 rhs2
+                        else goStrict d eL eR rhs1 rhs2)
+                  && goStrict (d + 1) (Map.insert (X.nameId x1) d eL) (Map.insert (X.nameId x2) d eR) b1 b2
+              (IR.CLetRec ds1 b1, IR.CLetRec ds2 b2) ->
+                length ds1 == length ds2
+                  && let bindRec (d', eL', eR') ((n1, _, _), (n2, _, _)) =
+                           (d' + 1, Map.insert (X.nameId n1) d' eL', Map.insert (X.nameId n2) d' eR')
+                         (d1, eL1, eR1) = foldl bindRec (d, eL, eR) (zip ds1 ds2)
+                         checkMember ((n1, r1, rhs1), (_, r2, rhs2)) =
+                           IR.eqRuntimeRep r1 r2
+                             && if Set.member (H.unpack (X.nameHint n1)) topSignedNames
+                               then goCheckedBoundary r1 checkedLocalRow d1 eL1 eR1 rhs1 rhs2
+                               else goStrict d1 eL1 eR1 rhs1 rhs2
+                      in all checkMember (zip ds1 ds2)
+                           && goStrict d1 eL1 eR1 b1 b2
+              _ -> goStrict d eL eR a b
+            goParams remParams d eL eR a b =
+              if remParams <= (0 :: Int)
+                then goTopGroup d eL eR a b
+                else case (a, b) of
+                  (IR.CLam x1 r1 b1, IR.CLam x2 r2 b2) ->
+                    IR.eqRuntimeRep r1 r2
+                      && goParams (remParams - 1) (d + 1) (Map.insert (X.nameId x1) d eL) (Map.insert (X.nameId x2) d eR) b1 b2
+                  _ -> False
+         in goParams paramCount (0 :: Int) Map.empty Map.empty left right
+      verifyUnsigned label expectDirect ps expr = do
+        let members = [(V.fromInt 49, ("uTarget", T.Nothing, expr))]
+        (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
+        let isDirect = case Inference.unsignedGroundIndexedIn T.Nothing ps members low of
+              T.Right _ -> True
+              T.Left _ -> False
+        check ("3C-C unsigned direct " ++ label) expectDirect isDirect
+        actual <- checkedAt (label ++ " actual") (Inference.compileOpenGroupIndexed "uTarget" ps ds members)
+        reference <- checkedAt (label ++ " reference") (Inference.finishOpenGroup ext (map snd members) low)
+        check ("3C-C unsigned export " ++ label) True
+          (length (Open.bindings actual) == length (Open.bindings reference)
+            && all (\((_, tA), (_, tR)) -> XT.alphaEq tA tR) (zip (Open.bindings actual) (Open.bindings reference)))
+        unless (alphaEqCoreAt (length (Open.parameters reference)) Set.empty Nothing (X.erase (closeFragment reference)) (X.erase (closeFragment actual))) $
+          fail ("3C-C unsigned erased Core mismatch " ++ label
+            ++ "\nREF:\n" ++ H.unpack (Pretty.prettyTerm (Open.body reference))
+            ++ "\nACT:\n" ++ H.unpack (Pretty.prettyTerm (Open.body actual)))
+        _ <- checkedAt (label ++ " checkClosed") (Independent.checkClosed (Open.closedTerm actual))
+        pure ()
+      verifySignedWith checkedLocalIdx label expectDirect ps members = do
+        (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
+        let isDirect = case Inference.groundIndexedIn T.Nothing ps members low of
+              T.Right _ -> True
+              T.Left _ -> False
+            topSigned =
+              if expectDirect
+                then Set.fromList [H.unpack n | (_, (n, T.Just _, _)) <- members]
+                else Set.empty
+            localIdx = if expectDirect then checkedLocalIdx else Nothing
+        check ("3C-C signed direct " ++ label) expectDirect isDirect
+        actual <- checkedAt (label ++ " actual") (Inference.compileOpenGroupIndexed "c3" ps ds members)
+        reference <- checkedAt (label ++ " reference") (Inference.finishOpenGroup ext (map snd members) low)
+        check ("3C-C signed export " ++ label) True
+          (length (Open.bindings actual) == length (Open.bindings reference)
+            && all (\((_, tA), (_, tR)) -> XT.alphaEq tA tR) (zip (Open.bindings actual) (Open.bindings reference)))
+        unless (alphaEqCoreAt (length (Open.parameters reference)) topSigned localIdx (X.erase (closeFragment reference)) (X.erase (closeFragment actual))) $
+          fail ("3C-C signed erased Core mismatch " ++ label
+            ++ "\nREF:\n" ++ H.unpack (Pretty.prettyTerm (Open.body reference))
+            ++ "\nACT:\n" ++ H.unpack (Pretty.prettyTerm (Open.body actual)))
+        _ <- checkedAt (label ++ " checkClosed") (Independent.checkClosed (Open.closedTerm actual))
+        pure ()
+      verifySigned = verifySignedWith Nothing
+      verifyRec label expectDirect ps members = do
+        (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
+        let isDirect = case Inference.groundRecursiveDispatchIn (\_ fragment -> fragment) T.Nothing ps members low of
+              T.Right _ -> True
+              T.Left _ -> False
+            -- Only explicitly signed top-level members (T.Just _) may peel
+            -- their outer SChecked boundary; unsigned members (T.Nothing) and
+            -- any inner bindings are compared strictly for Core/RuntimeRep parity.
+            topSigned =
+              if expectDirect
+                then Set.fromList [H.unpack n | (_, (n, T.Just _, _)) <- members]
+                else Set.empty
+        check ("3C-C rec direct " ++ label) expectDirect isDirect
+        actual <- checkedAt (label ++ " actual") (Inference.compileOpenGroupIndexed "c2" ps ds members)
+        reference <- checkedAt (label ++ " reference") (Inference.finishOpenGroup ext (map snd members) low)
+        check ("3C-C rec export " ++ label) True
+          (length (Open.bindings actual) == length (Open.bindings reference)
+            && all (\((_, tA), (_, tR)) -> XT.alphaEq tA tR) (zip (Open.bindings actual) (Open.bindings reference)))
+        unless (alphaEqCoreAt (length (Open.parameters reference)) topSigned Nothing (X.erase (closeFragment reference)) (X.erase (closeFragment actual))) $
+          fail ("3C-C rec erased Core mismatch " ++ label
+            ++ "\nREF:\n" ++ H.unpack (Pretty.prettyTerm (Open.body reference))
+            ++ "\nACT:\n" ++ H.unpack (Pretty.prettyTerm (Open.body actual)))
+        _ <- checkedAt (label ++ " checkClosed") (Independent.checkClosed (Open.closedTerm actual))
+        pure ()
+  -- P2 comparator self-checks: inner shadowed binding sharing a top-level
+  -- signed nameHint must NEVER peel identity coercions or ignore rep mismatches,
+  -- and outer coercion lambda rep / directed let rep mismatches must fail.
+  do
+    let nTop1 = T.XName 1 "goSigned"
+        nTop2 = T.XName 2 "goSigned"
+        nIn1 = T.XName 3 "goSigned"
+        nIn2 = T.XName 4 "goSigned"
+        nC = T.XName 5 "coerce"
+        nP1 = T.XName 6 "x"
+        nP2 = T.XName 7 "x"
+        nX1 = T.XName 8 "x"
+        shadowRef =
+          IR.CLet nTop1 IR.RepPtr
+            (IR.CLet nIn1 IR.RepPtr (IR.CApp (IR.CLam nC IR.RepInt (IR.CVar nC)) (IR.CInt 1)) (IR.CVar nIn1))
+            (IR.CCon "()")
+        shadowAct =
+          IR.CLet nTop2 IR.RepPtr
+            (IR.CLet nIn2 IR.RepInt (IR.CInt 1) (IR.CVar nIn2))
+            (IR.CCon "()")
+        badOuterRepRef =
+          IR.CLet nTop1 IR.RepPtr
+            (IR.CApp (IR.CLam nC IR.RepInt (IR.CVar nC)) (IR.CInt 1))
+            (IR.CCon "()")
+        badOuterRepAct = IR.CLet nTop2 IR.RepPtr (IR.CInt 1) (IR.CCon "()")
+        badLetRepRef =
+          IR.CLet nTop1 IR.RepPtr
+            (IR.CLam nP1 IR.RepInt (IR.CLet nX1 IR.RepInt (IR.CApp (IR.CLam nC IR.RepInt (IR.CVar nC)) (IR.CVar nP1)) (IR.CVar nX1)))
+            (IR.CCon "()")
+        badLetRepAct = IR.CLet nTop2 IR.RepPtr (IR.CLam nP2 IR.RepInt (IR.CVar nP2)) (IR.CCon "()")
+    check "3C-C P2 alphaEqCoreAt rejects shadowed inner coercion/rep mismatch" False
+      (alphaEqCoreAt 0 (Set.singleton "goSigned") Nothing shadowRef shadowAct)
+    check "3C-C P2 alphaEqCoreAt rejects outer coercion lambda rep mismatch" False
+      (alphaEqCoreAt 0 (Set.singleton "goSigned") Nothing badOuterRepRef badOuterRepAct)
+    check "3C-C P2 alphaEqCoreAt rejects directed let rep mismatch" False
+      (alphaEqCoreAt 0 (Set.singleton "goSigned") Nothing badLetRepRef badLetRepAct)
+  -- C1: Universal rigid evidence inside single-use polymorphic local let with
+  -- an outer rigid variable (tests GroundRigids collision-free XTyVar shift).
+  let q name ty = T.SForall T.Flexible name T.SBottom ty
+      checkBinder = T.Binder (V.fromInt 201) "check"
+      bArg = T.Binder (V.fromInt 202) "b"
+      wantBoxed = T.SWantedRefs "BoxedDict" [(T.InstanceEvidence, T.DeclRef instBuildSlot "instBuild")]
+      wantEq = T.SWantedRefs "EqDict" [(T.InstanceEvidence, T.DeclRef instEqIntSlot "instEqInt")]
+      c1Ty = q "r" (T.SArrow (T.STVar "r") (T.SArrow (sBuild sInt) (sPair (T.STVar "r") sInt)))
+      c1Sig = T.SAnnotation [] c1Ty
+      c1Body =
+        T.SChecked c1Ty
+          (lam "x" (lam "b0"
+            (T.SLocalLet checkBinder
+              (T.SLocalLambda bArg T.Nothing
+                (T.SCase (T.SLocalUse bArg)
+                  [ T.SAlternative (T.SConstructorPattern "MkBuild" [T.Nothing])
+                      (app (app gUseBoxed wantBoxed) (T.SLocalUse bArg))
+                  ]))
+              (pair (var "x") (app (T.SLocalUse checkBinder) (var "b0"))))))
+  verifySigned "c1-universal-single-use-rigid-offset" True c1Params
+    [(V.fromInt 50, ("target", T.Just c1Sig, c1Body))]
+  -- C1 negative 1: non-universal local EqDict a declines direct path and falls back cleanly.
+  let c1EqDeclineTy = T.SArrow sInt sBool
+      c1EqDeclineSig = T.SAnnotation [] c1EqDeclineTy
+      c1EqDeclineBody =
+        T.SChecked c1EqDeclineTy
+          (lam "n"
+            (T.SLocalLet checkBinder
+              (T.SLocalLambda bArg T.Nothing (app (app gUseEq wantEq) (T.SLocalUse bArg)))
+              (app (T.SLocalUse checkBinder) (var "n"))))
+  verifySigned "c1-nonuniversal-eq-decline" False c1Params
+    [(V.fromInt 51, ("eqDecline", T.Just c1EqDeclineSig, c1EqDeclineBody))]
+  -- C1 negative 2: genuinely unresolvable multi-use local EqDict a must fail identically.
+  let c1BadTy = T.SArrow sInt (sPair sBool sBool)
+      c1BadSig = T.SAnnotation [] c1BadTy
+      c1BadBody =
+        T.SChecked c1BadTy
+          (lam "n"
+            (T.SLocalLet checkBinder
+              (T.SLocalLambda bArg T.Nothing (app (app gUseEq wantEq) (T.SLocalUse bArg)))
+              (pair (app (T.SLocalUse checkBinder) (var "n")) (app (T.SLocalUse checkBinder) (T.SBoolLit True)))))
+      c1BadMembers = [(V.fromInt 52, ("badEq", T.Just c1BadSig, c1BadBody))]
+  (extC1Bad, lowC1Bad) <- checked (Inference.prepareIndexedGroup c1Params ds c1BadMembers)
+  case ( Inference.groundIndexedIn T.Nothing c1Params c1BadMembers lowC1Bad
+       , Inference.compileOpenGroupIndexed "badEq" c1Params ds c1BadMembers
+       , Inference.finishOpenGroup extC1Bad (map snd c1BadMembers) lowC1Bad
+       ) of
+    (T.Left _, T.Left actualErr, T.Left refErr) ->
+      check "3C-C C1 unresolvable local evidence preserves diagnostic" (H.unpack refErr) (H.unpack actualErr)
+    _ -> fail "3C-C C1 unresolvable local evidence must fail identically"
+  -- C2: Mixed signed + non-self-recursive unsigned SCC (monomorphic, closed
+  -- cgBind-shaped scalar lambda regression, polymorphic, and annotation decline).
+  let sSigned = V.fromInt 60
+      sHelper = V.fromInt 61
+      sConst = V.fromInt 62
+      gSigned = T.SGlobal sSigned "goSigned"
+      gHelper = T.SGlobal sHelper "goHelper"
+      gConstS = T.SGlobal sConst "goConst"
+      intToIntTy = T.SArrow sInt sInt
+      intToInt = T.SAnnotation [] intToIntTy
+      polyIdTy = q "a" (T.SArrow (T.STVar "a") (T.STVar "a"))
+  verifyRec "c2-mixed-mono-helper" True []
+    [ (sSigned, ("goSigned", T.Just intToInt, T.SChecked intToIntTy (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (T.SIntLit 7) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing, lam "x" (addInt (app gSigned (subInt (var "x") (T.SIntLit 1))) (T.SIntLit 1))))
+    ]
+  -- Closed monomorphic mixed singleton with inner lambda in cgBind (verifies
+  -- locally scalar callbacks like optionalFrameCallback/normalForall stay on
+  -- the direct path while ungeneralized scalar-lambda and SAnn coercion cases
+  -- decline so unsigned RuntimeReps match Elaborate strictly).
+  let cellIntTy = sCell sInt
+      cellIntAnn = T.SAnnotation [] cellIntTy
+      intToCellIntTy = T.SArrow sInt cellIntTy
+      intToCellIntSig = T.SAnnotation [] intToCellIntTy
+      cellBoolTy = sCell sBool
+      intToCellBoolTy = T.SArrow sInt cellBoolTy
+      intToCellBoolSig = T.SAnnotation [] intToCellBoolTy
+      kAnnB = T.Binder (V.fromInt 229) "k"
+  verifyRec "c2-mixed-mono-cgbind-scalar-lam" True cgBindParams
+    [ (sSigned, ("goSigned", T.Just intToCellIntSig,
+        T.SChecked intToCellIntTy
+          (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (cell (T.SIntLit 0)) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (app gCgBind (app gSigned (subInt (var "x") (T.SIntLit 1)))) (lam "v" (cell (addInt (var "v") (T.SIntLit 1)))))))
+    ]
+  verifyRec "c2-mixed-mono-cgbind-bool-if" True cgBindParams
+    [ (sSigned, ("goSigned", T.Just intToCellBoolSig,
+        T.SChecked intToCellBoolTy
+          (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (cell (T.SBoolLit False)) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (app gCgBind (app gSigned (subInt (var "x") (T.SIntLit 1)))) (lam "forwarded" (ifExpr (var "forwarded") (cell (T.SBoolLit True)) (cell (T.SBoolLit False)))))))
+    ]
+  verifyRec "c2-mixed-mono-cgbind-poly-lam-decline" False cgBindParams
+    [ (sSigned, ("goSigned", T.Just intToCellIntSig,
+        T.SChecked intToCellIntTy
+          (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (cell (T.SIntLit 0)) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (app gCgBind (app gSigned (subInt (var "x") (T.SIntLit 1)))) (lam "v" (cell (var "v"))))))
+    ]
+  verifyRec "c2-mixed-mono-sann-coercion-decline" False []
+    [ (sSigned, ("goSigned", T.Just intToInt, T.SChecked intToIntTy (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (T.SIntLit 7) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (T.SLocalLet kAnnB (T.SAnn (T.SIntLit 1) (T.SAnnotation [] sInt)) (addInt (app gSigned (subInt (var "x") (T.SIntLit 1))) (T.SLocalUse kAnnB)))))
+    ]
+  verifyRec "c2-mixed-mono-outer-scalar-lam-decline" False []
+    [ (sSigned, ("goSigned", T.Just intToInt, T.SChecked intToIntTy (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (T.SIntLit 7) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (lam "y" (app gSigned (var "x"))) (T.SIntLit 1))))
+    ]
+  let polySignedTy = T.SArrow sInt (sPair (sPair sInt (sPair sInt sInt)) (sPair sInt (sPair sBool sBool)))
+      polySignedSig = T.SAnnotation [] polySignedTy
+  verifyRec "c2-mixed-poly-helper" True []
+    [ (sSigned, ("goSigned", T.Just polySignedSig,
+        T.SChecked polySignedTy
+          (lam "x"
+            (ifExpr (eqInt (var "x") (T.SIntLit 0))
+              (pair (pair (T.SIntLit 0) (pair (T.SIntLit 1) (T.SIntLit 2))) (pair (T.SIntLit 0) (pair (T.SBoolLit True) (T.SBoolLit False))))
+              (pair (app (app gHelper (var "x")) (var "x")) (app (app gHelper (T.SBoolLit True)) (T.SBoolLit False)))))))
+    , (sConst, ("goConst", T.Just intToInt,
+        T.SChecked intToIntTy
+          (lam "n"
+            (ifExpr (eqInt (var "n") (T.SIntLit 0))
+              (T.SIntLit 9)
+              (T.SCase (app gSigned (subInt (var "n") (T.SIntLit 1)))
+                [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "l", T.Nothing])
+                    (T.SCase (var "l") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "k", T.Nothing]) (var "k")])
+                ])))))
+    , (sHelper, ("goHelper", T.Nothing, lam "a" (lam "b" (pair (app gConstS (T.SIntLit 0)) (pair (var "a") (var "b"))))))
+    ]
+  verifyRec "c2-mixed-poly-ann-decline" False []
+    [ (sSigned, ("goSigned", T.Just intToInt, T.SChecked intToIntTy (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (T.SIntLit 7) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (T.SAnn (lam "y" (var "y")) (T.SAnnotation [] polyIdTy)) (app gSigned (subInt (var "x") (T.SIntLit 1))))))
+    ]
+  -- Fix A: monomorphic local helper function inside unsigned polymorphic body
+  -- anchors outer variables passed to rank-1 imports (cellOperands shape),
+  -- while higher-rank unknown-consumer arguments inside monomorphic local
+  -- helpers stay strictly isolated and decline.
+  let prepB = T.Binder (V.fromInt 230) "prepare"
+      availB = T.Binder (V.fromInt 231) "avail"
+      hB = T.Binder (V.fromInt 232) "h"
+      zB = T.Binder (V.fromInt 233) "z"
+  verifyUnsigned "fixA-monomorphic-local-helper-anchors" True cgBindParams
+    (lam "f" (lam "xs"
+      (T.SLocalLet prepB
+        (T.SLocalLambda availB T.Nothing
+          (app (app gCgBind (app (var "f") (T.SLocalUse availB))) (lam "v" (cell (pair (var "v") (var "xs"))))))
+        (app (T.SLocalUse prepB) (T.SIntLit 1)))))
+  verifyUnsigned "fixA-unknown-consumer-id-inside-mono-let-declines" False cgBindParams
+    (lam "f" (lam "x"
+      (T.SLocalLet hB
+        (T.SLocalLambda zB T.Nothing
+          (pair (app (var "f") (lam "w" (var "w"))) (addInt (T.SLocalUse zB) (var "x"))))
+        (T.SLocalUse hB))))
+  verifyUnsigned "fixA-unknown-consumer-map-empty-inside-mono-let-declines" False cgBindParams
+    (lam "f" (lam "x"
+      (T.SLocalLet hB
+        (T.SLocalLambda zB T.Nothing
+          (pair (app (var "f") (app (app gMapCell (lam "w" (var "w"))) emptyCell)) (addInt (T.SLocalUse zB) (var "x"))))
+        (T.SLocalUse hB))))
+  verifyUnsigned "fixA-unknown-consumer-case-lam-inside-mono-let-declines" False cgBindParams
+    (lam "f" (lam "x"
+      (T.SLocalLet hB
+        (T.SLocalLambda zB T.Nothing
+          (pair
+            (app (var "f") (lam "p" (T.SCase (var "p") [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Just "b"]) (var "a")])))
+            (addInt (T.SLocalUse zB) (var "x"))))
+        (app (T.SLocalUse hB) (T.SIntLit 1)))))
+  verifyUnsigned "fixA-mono-eta-wrapper-on-empty-declines" False cgBindParams
+    (lam "f"
+      (T.SLocalLet hB
+        (T.SLocalLambda zB T.Nothing (app (var "f") (T.SLocalUse zB)))
+        (app (T.SLocalUse hB) emptyCell)))
+  verifyUnsigned "fixA-mono-eta-wrapper-on-id-declines" False cgBindParams
+    (lam "f"
+      (T.SLocalLet hB
+        (T.SLocalLambda zB T.Nothing (app (var "f") (T.SLocalUse zB)))
+        (app (T.SLocalUse hB) (lam "w" (var "w")))))
+  -- Fix B: Polymorphic multi-use mono-recursive GroundLetRec (addMany shape
+  -- from Native.Lower.preparePrivateArgs) in signed & unsigned bodies, with
+  -- universal rigid evidence, non-universal Eq decline, nested capture, and
+  -- XInstantiationSpine self-call expansion.
+  let addManyB = T.Binder (V.fromInt 240) "addMany"
+      nArgB = T.Binder (V.fromInt 241) "n"
+      xArgB = T.Binder (V.fromInt 242) "x"
+      accArgB = T.Binder (V.fromInt 243) "acc"
+      outerB = T.Binder (V.fromInt 244) "outer"
+      yArgB = T.Binder (V.fromInt 245) "y"
+      addManyRhs =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda xArgB T.Nothing
+            (T.SLocalLambda accArgB T.Nothing
+              (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+                (T.SLocalUse accArgB)
+                (app (app (app (T.SLocalUse addManyB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse xArgB)) (cell (T.SLocalUse xArgB))))))
+      fixBSignedTy = T.SArrow sInt (sPair (sCell sInt) (sCell sBool))
+      fixBSignedSig = T.SAnnotation [] fixBSignedTy
+      fixBSignedBody =
+        T.SChecked fixBSignedTy
+          (lam "k"
+            (T.SLocalRec [(addManyB, T.InferRecursive, addManyRhs)]
+              (pair
+                (app (app (app (T.SLocalUse addManyB) (var "k")) (T.SIntLit 1)) emptyCell)
+                (app (app (app (T.SLocalUse addManyB) (var "k")) (T.SBoolLit True)) emptyCell))))
+  verifySigned "fixB-poly-multi-use-letrec-signed" True []
+    [(V.fromInt 75, ("prepArgs", T.Just fixBSignedSig, fixBSignedBody))]
+  verifyUnsigned "fixB-poly-multi-use-letrec-unsigned" True []
+    (lam "k" (lam "a" (lam "b"
+      (T.SLocalRec [(addManyB, T.InferRecursive, addManyRhs)]
+        (pair
+          (app (app (app (T.SLocalUse addManyB) (var "k")) (var "a")) emptyCell)
+          (app (app (app (T.SLocalUse addManyB) (var "k")) (var "b")) emptyCell))))))
+  -- Fix B + C1: polymorphic GroundLetRec with universal rigid evidence:
+  -- (a) inside CChecked (signed), Constraint.hs pins wantedRootGen = outer, so
+  -- single-use succeeds directly while conflicting multi-use declines & preserves
+  -- exact first-error diagnostic;
+  -- (b) inside unsigned body with SWantedScope, Constraint.hs attaches wanted to
+  -- the local rec's own gen, so multi-use generalizes cleanly on the direct path.
+  let recEvB = T.Binder (V.fromInt 246) "recEv"
+      wantBoxedScoped = T.SWantedScope "BoxedDict" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 1)) [(T.InstanceEvidence, T.DeclRef instBuildSlot "instBuild")])
+      mkRecEvRhs wantNode =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda bArg T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (T.SCase (T.SLocalUse bArg)
+                [ T.SAlternative (T.SConstructorPattern "MkBuild" [T.Nothing])
+                    (app (app gUseBoxed wantNode) (T.SLocalUse bArg))
+                ])
+              (app (app (T.SLocalUse recEvB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse bArg))))
+      recEvRhs = mkRecEvRhs wantBoxed
+      recEvScopedRhs = mkRecEvRhs wantBoxedScoped
+      fixBEvMultiTy = T.SArrow (sBuild sInt) (T.SArrow (sBuild sBool) (sPair sInt sInt))
+      fixBEvMultiSig = T.SAnnotation [] fixBEvMultiTy
+      fixBEvSingleTy = T.SArrow (sBuild sInt) sInt
+      fixBEvSingleSig = T.SAnnotation [] fixBEvSingleTy
+      fixBEvMultiMembers =
+        [ ( V.fromInt 76
+          , ( "recEvMulti"
+            , T.Just fixBEvMultiSig
+            , T.SChecked fixBEvMultiTy
+                (lam "b1" (lam "b2"
+                  (T.SLocalRec [(recEvB, T.InferRecursive, recEvScopedRhs)]
+                    (pair (app (app (T.SLocalUse recEvB) (T.SIntLit 1)) (var "b1"))
+                          (app (app (T.SLocalUse recEvB) (T.SIntLit 2)) (var "b2"))))))
+            )
+          )
+        ]
+  (extRecEvMulti, lowRecEvMulti) <- checkedAt "recEvMulti prepare" (Inference.prepareIndexedGroup c1Params ds fixBEvMultiMembers)
+  case ( Inference.groundIndexedIn T.Nothing c1Params fixBEvMultiMembers lowRecEvMulti
+       , Inference.compileOpenGroupIndexed "recEvMulti" c1Params ds fixBEvMultiMembers
+       , Inference.finishOpenGroup extRecEvMulti (map snd fixBEvMultiMembers) lowRecEvMulti
+       ) of
+    (T.Left _, T.Left actualErr, T.Left refErr) ->
+      check "3C-C signed multi-use rigid evidence letrec preserves diagnostic" (H.unpack refErr) (H.unpack actualErr)
+    _ -> fail "3C-C signed multi-use rigid evidence letrec must decline and match finishOpenGroup"
+  verifyUnsigned "fixB-poly-letrec-universal-scoped-evidence-multi-unsigned" True c1Params
+    (lam "x"
+      (T.SLocalRec [(recEvB, T.InferRecursive, recEvScopedRhs)]
+        (pair (var "x")
+          (pair (app (app (T.SLocalUse recEvB) (T.SIntLit 1)) (app (T.SConstructor "MkBuild") (T.SIntLit 7)))
+                (app (app (T.SLocalUse recEvB) (T.SIntLit 2)) (app (T.SConstructor "MkBuild") (T.SBoolLit True)))))))
+  verifySigned "fixB-poly-letrec-universal-evidence-single" True c1Params
+    [ ( V.fromInt 77
+      , ( "recEvSingle"
+        , T.Just fixBEvSingleSig
+        , T.SChecked fixBEvSingleTy
+            (lam "b1"
+              (T.SLocalRec [(recEvB, T.InferRecursive, recEvRhs)]
+                (app (app (T.SLocalUse recEvB) (T.SIntLit 1)) (var "b1"))))
+        )
+      )
+    ]
+  -- Fix B negative: polymorphic GroundLetRec with non-universal EqDict a declines cleanly.
+  let recEqB = T.Binder (V.fromInt 247) "recEq"
+      recEqRhs =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda bArg T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (app (app gUseEq wantEq) (T.SLocalUse bArg))
+              (app (app (T.SLocalUse recEqB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse bArg))))
+  verifySigned "fixB-poly-letrec-nonuniversal-eq-decline" False c1Params
+    [ ( V.fromInt 78
+      , ( "recEqDecline"
+        , T.Just c1EqDeclineSig
+        , T.SChecked c1EqDeclineTy
+            (lam "n"
+              (T.SLocalRec [(recEqB, T.InferRecursive, recEqRhs)]
+                (app (app (T.SLocalUse recEqB) (T.SIntLit 1)) (var "n"))))
+        )
+      )
+    ]
+  -- Fix B nested capture: polymorphic GroundLetRec inside polymorphic GroundLet
+  -- capturing the outer polymorphic variable.
+  let nestedRecRhs =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda xArgB T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (pair (T.SLocalUse yArgB) (T.SLocalUse xArgB))
+              (app (app (T.SLocalUse addManyB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse xArgB))))
+      nestedTy = T.SArrow sInt (sPair (sPair (sPair sInt sInt) (sPair sInt sBool)) (sPair (sPair sBool sInt) (sPair sBool sBool)))
+      nestedSig = T.SAnnotation [] nestedTy
+  verifySigned "fixB-nested-poly-letrec-captures-outer-poly" True []
+    [ ( V.fromInt 79
+      , ( "nestedRec"
+        , T.Just nestedSig
+        , T.SChecked nestedTy
+            (lam "k"
+              (T.SLocalLet outerB
+                (T.SLocalLambda yArgB T.Nothing
+                  (T.SLocalRec [(addManyB, T.InferRecursive, nestedRecRhs)]
+                    (pair
+                      (app (app (T.SLocalUse addManyB) (var "k")) (T.SIntLit 1))
+                      (app (app (T.SLocalUse addManyB) (var "k")) (T.SBoolLit True)))))
+                (pair (app (T.SLocalUse outerB) (T.SIntLit 2)) (app (T.SLocalUse outerB) (T.SBoolLit False)))))
+        )
+      )
+    ]
+  -- Fix B XInstantiationSpine expansion: polymorphic GroundLetRec self-call
+  -- nested inside an XInstantiationSpine operand (2 nullary Int args to spinePair).
+  let spineRecB = T.Binder (V.fromInt 248) "spineRec"
+      spineRecRhs =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda xArgB T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (T.SIntLit 0)
+              (T.SCase (app (app gSpinePair (app (app (T.SLocalUse spineRecB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse xArgB))) (T.SIntLit 1))
+                [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "l", T.Just "r"]) (addInt (var "l") (var "r")) ])))
+      spineRecTy = T.SArrow sInt (sPair sInt sInt)
+      spineRecSig = T.SAnnotation [] spineRecTy
+  verifySigned "fixB-poly-letrec-instantiation-spine-expansion" True cgBindParams
+    [ ( V.fromInt 80
+      , ( "spineRecTest"
+        , T.Just spineRecSig
+        , T.SChecked spineRecTy
+            (lam "k"
+              (T.SLocalRec [(spineRecB, T.InferRecursive, spineRecRhs)]
+                (pair
+                  (app (app (T.SLocalUse spineRecB) (var "k")) (T.SIntLit 7))
+                  (app (app (T.SLocalUse spineRecB) (var "k")) (T.SBoolLit True)))))
+        )
+      )
+    ]
+  -- C3: SLocalRec in signed body (mutual unsigned, closed monomorphic CheckRecursive,
+  -- mixed InferRecursive+CheckRecursive, and polymorphic CheckRecursive decline).
+  let evenB = T.Binder (V.fromInt 210) "even"
+      oddB = T.Binder (V.fromInt 211) "odd"
+      nB = T.Binder (V.fromInt 212) "n"
+      mB = T.Binder (V.fromInt 213) "m"
+      resB = T.Binder (V.fromInt 214) "result"
+      stepB = T.Binder (V.fromInt 215) "step"
+      idB = T.Binder (V.fromInt 216) "idFn"
+      c3Mutual =
+        T.SChecked intToIntTy
+          (lam "x"
+            (T.SLocalRec
+              [ (evenB, T.InferRecursive, T.SLocalLambda nB T.Nothing
+                  (ifExpr (eqInt (T.SLocalUse nB) (T.SIntLit 0)) (T.SIntLit 8) (app (T.SLocalUse oddB) (subInt (T.SLocalUse nB) (T.SIntLit 1)))))
+              , (oddB, T.InferRecursive, T.SLocalLambda mB T.Nothing
+                  (ifExpr (eqInt (T.SLocalUse mB) (T.SIntLit 0)) (T.SIntLit 9) (app (T.SLocalUse evenB) (subInt (T.SLocalUse mB) (T.SIntLit 1)))))
+              ]
+              (app (T.SLocalUse evenB) (var "x"))))
+  verifySigned "c3-signed-local-rec-mutual" True []
+    [(V.fromInt 70, ("paritySum", T.Just intToInt, c3Mutual))]
+  let c3CheckedTy = T.SArrow sInt cellIntTy
+      c3Checked =
+        T.SChecked c3CheckedTy
+          (lam "x"
+            (T.SLocalRec
+              [ (resB, T.CheckRecursive cellIntAnn,
+                  T.SChecked cellIntTy
+                    (ifExpr (eqInt (var "x") (T.SIntLit 0)) emptyCell
+                      (T.SCase (T.SLocalUse resB)
+                        [ T.SAlternative (T.SConstructorPattern "Empty" []) (cell (var "x"))
+                        , T.SAlternative (T.SConstructorPattern "Cell" [T.Just "v"]) (cell (addInt (var "v") (T.SIntLit 1)))
+                        ])))
+              ]
+              (T.SLocalUse resB)))
+  verifySignedWith (Just 0) "c3-signed-local-rec-checked" True []
+    [(V.fromInt 71, ("buildCell", T.Just (T.SAnnotation [] c3CheckedTy), c3Checked))]
+  -- v15 P1-1: local CheckRecursive containing an explicit inner SAnn coercion
+  -- or ungeneralized scalar lambda must decline to preserve exact RuntimeRep.
+  let c3CheckedSAnnDecline =
+        T.SChecked c3CheckedTy
+          (lam "x"
+            (T.SLocalRec
+              [ (resB, T.CheckRecursive cellIntAnn,
+                  T.SChecked cellIntTy
+                    (ifExpr (eqInt (var "x") (T.SIntLit 0))
+                      (T.SLocalLet kAnnB (T.SAnn (T.SIntLit 1) (T.SAnnotation [] sInt)) (cell (T.SLocalUse kAnnB)))
+                      (T.SCase (T.SLocalUse resB)
+                        [ T.SAlternative (T.SConstructorPattern "Empty" []) (cell (var "x"))
+                        , T.SAlternative (T.SConstructorPattern "Cell" [T.Just "v"]) (cell (addInt (var "v") (T.SIntLit 1)))
+                        ])))
+              ]
+              (T.SLocalUse resB)))
+      c3CheckedInnerLamDecline =
+        T.SChecked c3CheckedTy
+          (lam "x"
+            (T.SLocalRec
+              [ (resB, T.CheckRecursive cellIntAnn,
+                  T.SChecked cellIntTy
+                    (ifExpr (eqInt (var "x") (T.SIntLit 0))
+                      (app (lam "y" emptyCell) (T.SIntLit 1))
+                      (T.SCase (T.SLocalUse resB)
+                        [ T.SAlternative (T.SConstructorPattern "Empty" []) (cell (var "x"))
+                        , T.SAlternative (T.SConstructorPattern "Cell" [T.Just "v"]) (cell (addInt (var "v") (T.SIntLit 1)))
+                        ])))
+              ]
+              (T.SLocalUse resB)))
+  verifySigned "c3-signed-local-rec-checked-sann-decline" False []
+    [(V.fromInt 84, ("buildCellSAnn", T.Just (T.SAnnotation [] c3CheckedTy), c3CheckedSAnnDecline))]
+  verifySigned "c3-signed-local-rec-checked-inner-lam-decline" False []
+    [(V.fromInt 85, ("buildCellInnerLam", T.Just (T.SAnnotation [] c3CheckedTy), c3CheckedInnerLamDecline))]
+  let c3CheckedScalarDecline =
+        T.SChecked intToIntTy
+          (lam "x"
+            (T.SLocalRec
+              [ (resB, T.CheckRecursive (T.SAnnotation [] sInt),
+                  T.SChecked sInt
+                    (ifExpr (eqInt (var "x") (T.SIntLit 0)) (T.SIntLit 1) (T.SLocalUse resB)))
+              ]
+              (T.SLocalUse resB)))
+  verifySigned "c3-signed-local-rec-checked-scalar-decline" False []
+    [(V.fromInt 87, ("buildScalarRec", T.Just intToInt, c3CheckedScalarDecline))]
+  let c3MixedTy = T.SArrow sInt (sPair cellIntTy sInt)
+      c3Mixed =
+        T.SChecked c3MixedTy
+          (lam "x"
+            (T.SLocalRec
+              [ (resB, T.CheckRecursive cellIntAnn,
+                  T.SChecked cellIntTy
+                    (ifExpr (eqInt (var "x") (T.SIntLit 0)) emptyCell (cell (app (T.SLocalUse stepB) (subInt (var "x") (T.SIntLit 1))))))
+              , (stepB, T.InferRecursive, T.SLocalLambda nB T.Nothing
+                  (ifExpr (eqInt (T.SLocalUse nB) (T.SIntLit 0)) (T.SIntLit 1)
+                    (T.SCase (T.SLocalUse resB)
+                      [ T.SAlternative (T.SConstructorPattern "Empty" []) (T.SIntLit 2)
+                      , T.SAlternative (T.SConstructorPattern "Cell" [T.Just "v"]) (var "v")
+                      ])))
+              ]
+              (pair (T.SLocalUse resB) (app (T.SLocalUse stepB) (var "x")))))
+  verifySignedWith (Just 0) "c3-signed-local-rec-mixed" True []
+    [(V.fromInt 72, ("mixedRec", T.Just (T.SAnnotation [] c3MixedTy), c3Mixed))]
+  let c3PolyDecline =
+        T.SChecked intToIntTy
+          (lam "x"
+            (T.SLocalRec
+              [ (idB, T.CheckRecursive (T.SAnnotation [] polyIdTy), T.SChecked polyIdTy (lam "y" (var "y"))) ]
+              (app (T.SLocalUse idB) (var "x"))))
+  verifySigned "c3-signed-local-rec-poly-decline" False []
+    [(V.fromInt 73, ("polyDecline", T.Just intToInt, c3PolyDecline))]
+  -- C3 negative 2: mixed SLocalRec where an unsigned sub-component is
+  -- independently polymorphic (u2 :: forall a. a -> a) and only called at Int by
+  -- a later unsigned component u1 must decline so u2 keeps its polymorphic RepPtr.
+  let u1B = T.Binder (V.fromInt 217) "u1"
+      u2B = T.Binder (V.fromInt 218) "u2"
+      yB = T.Binder (V.fromInt 219) "y"
+      ignB = T.Binder (V.fromInt 220) "ign"
+      c3SubPolyDecline =
+        T.SChecked intToIntTy
+          (lam "x"
+            (T.SLocalRec
+              [ (resB, T.CheckRecursive intToInt,
+                  T.SChecked intToIntTy
+                    (lam "k"
+                      (ifExpr (eqInt (var "k") (T.SIntLit 0)) (T.SIntLit 0)
+                        (app (T.SLocalUse u1B) (subInt (var "k") (T.SIntLit 1))))))
+              , (u1B, T.InferRecursive,
+                  T.SLocalLambda nB T.Nothing
+                    (app (T.SLocalUse u2B) (T.SLocalUse nB)))
+              , (u2B, T.InferRecursive,
+                  T.SLocalLambda yB T.Nothing
+                    (T.SLocalLet ignB (app (T.SLocalUse resB) (T.SIntLit 0)) (T.SLocalUse yB)))
+              ]
+              (app (T.SLocalUse resB) (var "x"))))
+  verifySigned "c3-signed-local-rec-subpoly-decline" False []
+    [(V.fromInt 74, ("subPolyDecline", T.Just intToInt, c3SubPolyDecline))]
+  -- P1-1: local CheckRecursive and empty-quantifier SSignature under an
+  -- unsigned outer binding must preserve the CChecked root so conflicting
+  -- multi-use rigid evidence declines identically to finishOpenGroup.
+  let hCheckB = T.Binder (V.fromInt 250) "hChecked"
+      hPeerB = T.Binder (V.fromInt 251) "hPeer"
+      verifyUnsignedError label ps expr = do
+        let ms = [(V.fromInt 81, ("uErrTarget", T.Nothing, expr))]
+        (extU, lowU) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds ms)
+        case ( Inference.unsignedGroundIndexedIn T.Nothing ps ms lowU
+             , Inference.compileOpenGroupIndexed "uErrTarget" ps ds ms
+             , Inference.finishOpenGroup extU (map snd ms) lowU
+             ) of
+          (T.Left _, T.Left actualErr, T.Left refErr) ->
+            check ("3C-C " ++ label ++ " preserves diagnostic") (H.unpack refErr) (H.unpack actualErr)
+          _ -> fail ("3C-C " ++ label ++ " must decline and match finishOpenGroup")
+  verifyUnsignedError "p1-1-unsigned-top-local-rec-checked-multi-ev" c1Params
+    (T.SLocalRec
+      [ ( hCheckB
+        , T.CheckRecursive fixBEvMultiSig
+        , T.SChecked fixBEvMultiTy
+            (lam "b1" (lam "b2"
+              (T.SLocalRec [(recEvB, T.InferRecursive, recEvScopedRhs)]
+                (ifExpr (T.SBoolLit True)
+                  (pair (app (app (T.SLocalUse recEvB) (T.SIntLit 1)) (var "b1"))
+                        (app (app (T.SLocalUse recEvB) (T.SIntLit 2)) (var "b2")))
+                  (app (app (T.SLocalUse hCheckB) (var "b1")) (var "b2"))))))
+        )
+      ]
+      (T.SLocalUse hCheckB))
+  verifyUnsignedError "p1-1-unsigned-top-local-rec-mixed-checked-multi-ev" c1Params
+    (T.SLocalRec
+      [ ( hPeerB
+        , T.InferRecursive
+        , T.SLocalLambda nArgB T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (T.SIntLit 1)
+              (T.SCase (app (app (T.SLocalUse hCheckB) (app (T.SConstructor "MkBuild") (T.SIntLit 1))) (app (T.SConstructor "MkBuild") (T.SBoolLit True)))
+                [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Nothing]) (var "a")]))
+        )
+      , ( hCheckB
+        , T.CheckRecursive fixBEvMultiSig
+        , T.SChecked fixBEvMultiTy
+            (lam "b1" (lam "b2"
+              (T.SLocalRec [(recEvB, T.InferRecursive, recEvScopedRhs)]
+                (ifExpr (eqInt (app (T.SLocalUse hPeerB) (T.SIntLit 0)) (T.SIntLit 1))
+                  (pair (app (app (T.SLocalUse recEvB) (T.SIntLit 1)) (var "b1"))
+                        (app (app (T.SLocalUse recEvB) (T.SIntLit 2)) (var "b2")))
+                  (app (app (T.SLocalUse hCheckB) (var "b1")) (var "b2"))))))
+        )
+      ]
+      (T.SLocalUse hCheckB))
+  verifyUnsignedError "p1-1-unsigned-top-signature-checked-multi-ev" c1Params
+    (T.SSignature
+      (lam "b1" (lam "b2"
+        (T.SLocalRec [(recEvB, T.InferRecursive, recEvScopedRhs)]
+          (pair (app (app (T.SLocalUse recEvB) (T.SIntLit 1)) (var "b1"))
+                (app (app (T.SLocalUse recEvB) (T.SIntLit 2)) (var "b2"))))))
+      fixBEvMultiSig)
+  -- P1-3: deep left-nested XApp operand inside XInstantiationSpine (exercises
+  -- iterative groundPlainSpineOperand in sealGroundSpine & instantiateLocalSelf)
+  -- and deep nested GroundAbstract/GroundLetRec exit-frame groundTermFreeVars.
+  let deepAddChain k acc =
+        if k <= (0 :: Int)
+          then acc
+          else deepAddChain (k - 1) (addInt acc (T.SIntLit 1))
+      deepSpineRecB = T.Binder (V.fromInt 252) "deepSpineRec"
+      deepSpineRhs =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda xArgB T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (T.SIntLit 0)
+              (T.SCase
+                (app (app gSpinePair (deepAddChain 256 (app (app (T.SLocalUse deepSpineRecB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse xArgB)))) (T.SIntLit 1))
+                [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "l", T.Just "r"]) (addInt (var "l") (var "r")) ])))
+  verifySigned "p1-3-deep-spine-operand-plain" True cgBindParams
+    [ ( V.fromInt 82
+      , ( "deepSpineTest"
+        , T.Just spineRecSig
+        , T.SChecked spineRecTy
+            (lam "k"
+              (T.SLocalRec [(deepSpineRecB, T.InferRecursive, deepSpineRhs)]
+                (pair
+                  (app (app (T.SLocalUse deepSpineRecB) (var "k")) (T.SIntLit 7))
+                  (app (app (T.SLocalUse deepSpineRecB) (var "k")) (T.SBoolLit True)))))
+        )
+      )
+    ]
+  do
+    let st0 = Inference.GroundState 5000 IntMap.empty IntMap.empty 0
+        leafVar = Inference.GroundTypeUse (Inference.GroundLiteral (T.XIntTerm 0)) (Inference.GroundVar 0)
+        nestFv k inner =
+          if k <= (0 :: Int)
+            then inner
+            else
+              let slot = fromIntegral (k + 10)
+                  bodyTerm =
+                    if even k
+                      then Inference.GroundAbstract [(slot, T.Star)] (Inference.GroundApplication inner (Inference.GroundTypeUse (Inference.GroundLiteral (T.XIntTerm 1)) (Inference.GroundVar slot)))
+                      else Inference.GroundLetRec (T.XName slot "r") False [(slot, T.Star)] (Inference.GroundVar slot) inner (Inference.GroundLiteral (T.XIntTerm 2))
+               in seq bodyTerm (nestFv (k - 1) bodyTerm)
+        deepTerm = nestFv (2048 :: Int) leafVar
+        fv = Inference.groundTermFreeVars st0 IntSet.empty deepTerm
+        expectFvErr label expected term = do
+          res <- try (evaluate (IntSet.null (Inference.groundTermFreeVars st0 IntSet.empty term))) :: IO (Either ErrorCall Bool)
+          case res of
+            Left err -> check label True (expected `isInfixOf` displayException err)
+            Right _ -> fail (label ++ ": expected error " ++ expected)
+    check "3C-C P1-3 deep nested GroundAbstract/GroundLetRec groundTermFreeVars" [0] (IntSet.toList fv)
+    -- v15/v16 P1-2: FreeVarsExit preserves exact lazy evaluation order (rhs -> ty -> slot -> body)
+    -- including mid-RHS accumulator demand and outer seed before nested GroundAbstract/GroundLetRec.
+    expectFvErr "3C-C v15 P1-2 GroundAbstract rhs before slots" "rhs"
+      (Inference.GroundAbstract [(error "slot", T.Star)] (error "rhs"))
+    expectFvErr "3C-C v15 P1-2 GroundLetRec rhs before ty/slots" "rhs"
+      (Inference.GroundLetRec (T.XName 1 "r") False [(error "slot", T.Star)] (error "ty") (error "rhs") (error "body"))
+    expectFvErr "3C-C v15 P1-2 GroundLetRec ty before slots/body" "ty"
+      (Inference.GroundLetRec (T.XName 1 "r") False [(error "slot", T.Star)] (error "ty") (Inference.GroundLiteral (T.XIntTerm 0)) (error "body"))
+    expectFvErr "3C-C v15 P1-2 GroundLetRec slots before body" "slot"
+      (Inference.GroundLetRec (T.XName 1 "r") False [(error "slot", T.Star)] (Inference.GroundVar 7) (Inference.GroundLiteral (T.XIntTerm 0)) (error "body"))
+    expectFvErr "3C-C v16 P1-2 letrec seed before inner operand" "ty"
+      (Inference.GroundLetRec (T.XName 1 "r") False [(7, T.Star)]
+        (error "ty")
+        (Inference.GroundTypeUse (error "inner") (Inference.GroundVar 0))
+        (Inference.GroundLiteral (T.XIntTerm 0)))
+    expectFvErr "3C-C v16 P1-2 outer seed before nested GroundAbstract rhs" "ty"
+      (Inference.GroundLetRec (T.XName 1 "r") False [(7, T.Star)]
+        (error "ty")
+        (Inference.GroundAbstract [(error "slot2", T.Star)] (error "rhs2"))
+        (Inference.GroundLiteral (T.XIntTerm 0)))
+    expectFvErr "3C-C v16 P1-2 outer seed before nested GroundLetRec rhs" "ty"
+      (Inference.GroundLetRec (T.XName 1 "r") False [(7, T.Star)]
+        (error "ty")
+        (Inference.GroundLetRec (T.XName 2 "r2") False [(8, T.Star)] (error "ty2") (error "rhs2") (error "body2"))
+        (Inference.GroundLiteral (T.XIntTerm 0)))
+  -- v15 P2: nested result-quantifier import (∀a. Cell a -> ∀b. (a -> Cell b) -> Cell b)
+  -- covering groundImportedApplication's inChecked vs not-inChecked branches.
+  let nestedBindSlot = V.fromInt 46
+      gNestedBind = T.SGlobal nestedBindSlot "nestedBind"
+      nbA = T.XTyVar 0
+      nbB = T.XTyVar 1
+      nestedBindScheme =
+        T.XForall nbA T.XBot
+          (T.XArrow (T.XCon "Cell" [T.XVar nbA])
+            (T.XForall nbB T.XBot
+              (T.XArrow (T.XArrow (T.XVar nbA) (T.XCon "Cell" [T.XVar nbB]))
+                (T.XCon "Cell" [T.XVar nbB]))))
+      nestedBindParams = [(nestedBindSlot, "nestedBind", nestedBindScheme)]
+  verifyRec "p2-nested-bind-unsigned-mono-scalar-cb" True nestedBindParams
+    [ (sSigned, ("goSigned", T.Just intToCellIntSig,
+        T.SChecked intToCellIntTy
+          (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (cell (T.SIntLit 0)) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (app gNestedBind (app gSigned (subInt (var "x") (T.SIntLit 1)))) (lam "v" (cell (addInt (var "v") (T.SIntLit 1)))))))
+    ]
+  verifyRec "p2-nested-bind-unsigned-mono-poly-cb-decline" False nestedBindParams
+    [ (sSigned, ("goSigned", T.Just intToCellIntSig,
+        T.SChecked intToCellIntTy
+          (lam "x" (ifExpr (eqInt (var "x") (T.SIntLit 0)) (cell (T.SIntLit 0)) (app gHelper (var "x"))))))
+    , (sHelper, ("goHelper", T.Nothing,
+        lam "x" (app (app gNestedBind (app gSigned (subInt (var "x") (T.SIntLit 1)))) (lam "v" (cell (var "v"))))))
+    ]
+  verifyUnsigned "p2-nested-bind-unsigned-poly-scalar-cb" True nestedBindParams
+    (lam "x" (app (app gNestedBind (cell (T.SIntLit 1))) (lam "v" (cell (pair (addInt (var "v") (T.SIntLit 1)) (var "x"))))))
+  verifyUnsigned "p2-nested-bind-unsigned-poly-unconstrained-cb-decline" False nestedBindParams
+    (lam "x" (app (app gNestedBind (cell (T.SIntLit 1))) (lam "v" (cell (pair (var "v") (var "x"))))))
+  verifySigned "p2-nested-bind-signed-scalar-cb" True nestedBindParams
+    [ (V.fromInt 86, ("signedNestedBind", T.Just intToCellIntSig,
+        T.SChecked intToCellIntTy
+          (lam "x" (app (app gNestedBind (cell (var "x"))) (lam "v" (cell (addInt (var "v") (T.SIntLit 1))))))))
+    ]
+  -- P2: polymorphic GroundLetRec whose RHS contains a nested polymorphic
+  -- GroundLet (XTypeAbs) calling the enclosing recursive binder; confirms
+  -- inner XTypeAbs binders are strictly disjoint from outer GroundLetRec prefix.
+  let innerPolyB = T.Binder (V.fromInt 253) "innerPoly"
+      zInnerB = T.Binder (V.fromInt 254) "z"
+      nestedTypeAbsRecB = T.Binder (V.fromInt 255) "nestedTA"
+      nestedTypeAbsRhs =
+        T.SLocalLambda nArgB T.Nothing
+          (T.SLocalLambda xArgB T.Nothing
+            (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
+              (pair (T.SIntLit 1) (T.SBoolLit True))
+              (T.SLocalLet innerPolyB
+                (T.SLocalLambda zInnerB T.Nothing
+                  (T.SCase (app (app (T.SLocalUse nestedTypeAbsRecB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse xArgB))
+                    [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "a", T.Nothing]) (pair (var "a") (T.SLocalUse zInnerB))]))
+                (T.SCase (app (T.SLocalUse innerPolyB) (T.SIntLit 5))
+                  [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "p", T.Nothing])
+                    (T.SCase (app (T.SLocalUse innerPolyB) (T.SBoolLit False))
+                      [T.SAlternative (T.SConstructorPattern "Pair" [T.Nothing, T.Just "q"]) (pair (var "p") (var "q"))])]))))
+      nestedTypeAbsTy = T.SArrow sInt (sPair (sPair sInt sBool) (sPair sInt sBool))
+      nestedTypeAbsSig = T.SAnnotation [] nestedTypeAbsTy
+      nestedTypeAbsMembers =
+        [ ( V.fromInt 83
+          , ( "nestedTypeAbsTest"
+            , T.Just nestedTypeAbsSig
+            , T.SChecked nestedTypeAbsTy
+                (lam "k"
+                  (T.SLocalRec [(nestedTypeAbsRecB, T.InferRecursive, nestedTypeAbsRhs)]
+                    (pair
+                      (app (app (T.SLocalUse nestedTypeAbsRecB) (var "k")) (T.SIntLit 7))
+                      (app (app (T.SLocalUse nestedTypeAbsRecB) (var "k")) (T.SBoolLit True)))))
+            )
+          )
+        ]
+  verifySigned "p2-poly-letrec-nested-xtypeabs-freshness" True [] nestedTypeAbsMembers
+  do
+    fragP2 <- checkedAt "p2 compile" (Inference.compileOpenGroupIndexed "p2" [] ds nestedTypeAbsMembers)
+    let collectTypeAbsVars term = case term of
+          T.XTypeAbs v _ b -> XT.tyVarId v : collectTypeAbsVars b
+          T.XAbs _ _ b -> collectTypeAbsVars b
+          T.XApp f a -> collectTypeAbsVars f ++ collectTypeAbsVars a
+          T.XTypeApp b _ -> collectTypeAbsVars b
+          T.XInstantiationSpine _ rows -> concatMap (\(_, _, o) -> collectTypeAbsVars o) rows
+          T.XLet _ r b -> collectTypeAbsVars r ++ collectTypeAbsVars b
+          T.XLetRec rs b -> concatMap (\(_, _, r) -> collectTypeAbsVars r) rs ++ collectTypeAbsVars b
+          T.XCase s _ as -> collectTypeAbsVars s ++ concatMap (\(T.XAlternative _ b) -> collectTypeAbsVars b) as
+          T.XWithData _ b -> collectTypeAbsVars b
+          _ -> []
+        findLetRecRhs term = case term of
+          T.XLetRec ((_, _, rhs) : _) _ -> Just rhs
+          T.XLet _ r b -> case findLetRecRhs r of Just x -> Just x; Nothing -> findLetRecRhs b
+          T.XAbs _ _ b -> findLetRecRhs b
+          T.XTypeAbs _ _ b -> findLetRecRhs b
+          _ -> Nothing
+    case findLetRecRhs (Open.body fragP2) of
+      Just (T.XTypeAbs outerV _ innerBody) -> do
+        let innerVs = collectTypeAbsVars innerBody
+        check "3C-C P2 nested XTypeAbs exists inside GroundLetRec RHS" True (not (null innerVs))
+        check "3C-C P2 nested XTypeAbs binder disjoint from outer proof" True (all (/= XT.tyVarId outerV) innerVs)
+      _ -> fail "3C-C P2 expected outer XTypeAbs on polymorphic GroundLetRec RHS"
+
 main = do
   unsignedParameterSpineChecks
+  groundSccAndLocalChecks
   listFlattenChecks
   extendedDeclarationRows
   OptimizationCrates.run
