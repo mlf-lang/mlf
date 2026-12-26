@@ -1846,6 +1846,12 @@ static MLF_NOINLINE MLF_NO_ASAN void old_scan_c_stack(uintptr_t stack_top, uintp
         }
         uintptr_t lo = (sp < sb ? sp : sb) & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
         uintptr_t hi = (sp < sb ? sb : sp) & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
+#ifdef MLF_OLDGEN_SCAN_STACK_FN
+        if (MLF_OLDGEN_SCAN_STACK_FN(lo, hi, (uintptr_t)__builtin_frame_address(0))) {
+            if (caller_rbp) old_mark_conservative_word(caller_rbp ^ caller_rbp_mask);
+            return;
+        }
+#endif
         for (uintptr_t cur = lo; cur < hi; cur += sizeof(uintptr_t)) {
             uintptr_t w = 0;
             memcpy(&w, (const void *)cur, sizeof w);

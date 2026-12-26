@@ -47,10 +47,12 @@ static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_l
 static MLF_HOT void old_trace_env_hook(void *env_ptr);
 static MLF_NOINLINE void old_trace_ptr_array_hook(void *cells_ptr, size_t count);
 static void old_trace_completion_hook(void *ptr, uint32_t ckind);
+static MLF_NOINLINE int old_scan_stack_hook(uintptr_t lo, uintptr_t hi, uintptr_t start_fp);
 #define MLF_OLDGEN_TRACE_OBJ_FN old_trace_obj_hook
 #define MLF_OLDGEN_TRACE_ENV_FN old_trace_env_hook
 #define MLF_OLDGEN_TRACE_PTR_ARRAY_FN old_trace_ptr_array_hook
 #define MLF_OLDGEN_TRACE_COMPLETION_FN old_trace_completion_hook
+#define MLF_OLDGEN_SCAN_STACK_FN old_scan_stack_hook
 #include "mlf_oldgen.h"
 
 static inline unsigned mlf_ctz64(uint64_t x) {
@@ -98,6 +100,7 @@ static inline void mlf_wb_slot(void *owner, MlfValue **slot, MlfValue *val) {
 static size_t old_pending_max_heap_bytes;
 static void gc_verify_static_alignment(void);
 static void nursery_init(void);
+static void mlf_sm_init(void);
 static void oldgen_setup_hooks(int verify_level);
 static void *raw_malloc(size_t size) { return malloc(size ? size : 1); }
 static void *raw_calloc(size_t count, size_t size) { return calloc(count ? count : 1, size ? size : 1); }
@@ -136,6 +139,7 @@ static void gc_start(void) {
     mp_set_memory_functions(old_gmp_malloc, old_gmp_realloc, old_gmp_free);
     gc_verify_static_alignment();
     nursery_init();
+    mlf_sm_init();
 }
 /* khash uses libc raw_* allocators; tables are finalized on Old-Gen sweep via
  * old_fin_list (old_finalize_obj_hook). */
@@ -2010,6 +2014,12 @@ static uintptr_t nursery_test_rbp_masked;
 static uintptr_t nursery_test_rbp_mask;
 static int nursery_test_rbp_override;
 
+static int mlf_sm_active;
+static inline void mlf_sm_gc_slots_reset(void);
+static MLF_NOINLINE int mlf_sm_walk_minor(uintptr_t lo, uintptr_t hi, uintptr_t start_fp);
+static void mlf_sm_verify_minor_slots(void);
+static void mlf_sm_trace_minor_slots(void);
+
 static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uintptr_t caller_rbp_mask) {
     jmp_buf regs;
     memset(&regs, 0, sizeof regs);
@@ -2038,14 +2048,19 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uin
     uintptr_t hi = sp < sb ? sb : sp;
     lo = (lo + 7u) & ~(uintptr_t)7u;
     hi = hi & ~(uintptr_t)7u;
-    for (const uintptr_t *p = (const uintptr_t *)lo; p < (const uintptr_t *)hi; ++p) {
-        uintptr_t w = 0;
-        memcpy(&w, p, sizeof w);
-        uintptr_t off = w - n_base;
-        if (MLF_UNLIKELY(off <= n_span)) {
-            size_t idx = off >> b_shift;
-            if (off < n_span) nursery_pin_candidate(idx, w);
-            if (idx && !(off & b_mask)) nursery_pin_candidate(idx - 1u, w - 1u);
+    mlf_sm_gc_slots_reset();
+    if (MLF_UNLIKELY(mlf_sm_active)) {
+        (void)mlf_sm_walk_minor(lo, hi, (uintptr_t)__builtin_frame_address(0));
+    } else {
+        for (const uintptr_t *p = (const uintptr_t *)lo; p < (const uintptr_t *)hi; ++p) {
+            uintptr_t w = 0;
+            memcpy(&w, p, sizeof w);
+            uintptr_t off = w - n_base;
+            if (MLF_UNLIKELY(off <= n_span)) {
+                size_t idx = off >> b_shift;
+                if (off < n_span) nursery_pin_candidate(idx, w);
+                if (idx && !(off & b_mask)) nursery_pin_candidate(idx - 1u, w - 1u);
+            }
         }
     }
     if (caller_rbp) nursery_pin_word(caller_rbp ^ caller_rbp_mask);
@@ -2190,6 +2205,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
     for (MlfRoots *r = native_roots; r; r = r->previous) {
         for (uint64_t i = 0; i < r->count; ++i) verify_value_not_evacuated(r->values[i], "native_roots");
     }
+    if (MLF_UNLIKELY(mlf_sm_active && !allow_fresh_old_value)) mlf_sm_verify_minor_slots();
     for (size_t b = 0; b < nursery_block_count; ++b) {
         uint8_t st = nursery_block_state[b];
         if (!allow_fresh_old_value && b >= nursery_max_nonfree_block && st != BLOCK_FREE) {
@@ -2502,6 +2518,9 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
         }
     }
 
+    /* 3b. Exact MLF stack-map LGc slots (#495 Phase 2: evacuate & update in-place!) */
+    if (MLF_UNLIKELY(mlf_sm_active)) mlf_sm_trace_minor_slots();
+
     /* 4. Old -> Nursery remembered slots (retain ONLY transient BLOCK_PINNED targets) */
     for (size_t i = 0; i < remset.count; ++i) {
         if (MLF_LIKELY(i + 16u < remset.count)) {
@@ -2723,6 +2742,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     }
 
     if (nursery_verify >= 1) nursery_verify_invariants(0);
+    mlf_sm_gc_slots_reset();
 
     ++nursery_stats.minor_gcs;
     nursery_stats.pinned_blocks_sum += pinned_blocks;
@@ -2949,6 +2969,21 @@ static inline void old_store_env_slot_val(MlfEnv **slot, MlfValue *nv) {
     MlfEnv *repr;
     memcpy(&repr, &nv, sizeof repr);
     *slot = repr;
+}
+
+#include "mlf_stackmap.h"
+
+static void mlf_sm_trace_minor_slots(void) {
+    for (size_t i = 0u; i < mlf_sm_gc_slots.count; ++i) {
+        trace_value_slot(NULL, mlf_sm_gc_slots.data[i]);
+    }
+}
+
+static void mlf_sm_verify_minor_slots(void) {
+    if (!nursery_in_gc) return;
+    for (size_t i = 0u; i < mlf_sm_gc_slots.count; ++i) {
+        verify_value_not_evacuated(*mlf_sm_gc_slots.data[i], "stackmap_lgc");
+    }
 }
 
 static inline void old_mark_env_or_obj_slot(MlfEnv **slot) {
