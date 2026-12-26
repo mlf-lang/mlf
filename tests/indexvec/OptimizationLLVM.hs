@@ -202,6 +202,285 @@ referenceWith families fs local term = case term of
       T.PLtInt -> True
       _ -> False
 
+-- The arithmetic oracle uses host maps. Check spelling separately against
+-- the public index, whose tie breaking depends on merge sizes.
+useBitsChecks :: IO ()
+useBitsChecks = do
+  let edges = [minBound,minBound + 63,-129,-65,-64,-1,0,1,63,64,127,128,maxBound]
+      make = foldr (O.mergeUseBits . O.oneUseBit) O.UseNil
+      keys bits = reverse (O.foldUseKeys (:) [] bits)
+      verify xs bits = do
+        let ref = Map.fromListWith (+) [(k,1 :: H.Int) | k <- xs]
+            order = filter (>= 0) (Map.keys ref) ++ filter (< 0) (Map.keys ref)
+            sample = Set.toList (Set.fromList (xs ++ edges))
+        check "packed keys in raw trie order, one entry per name" order (keys bits)
+        check "packed saturated counts"
+          [min 2 (Map.findWithDefault 0 k ref) | k <- sample]
+          [O.lookupUseBit k bits | k <- sample]
+        check "packed membership" (map (flip Map.member ref) sample)
+          [O.memberUseBit k bits | k <- sample]
+        let tree = O.PackedUses (error "keys forced term") bits (error "keys forced children")
+        check "insert complete blocks into a nonempty signed set"
+          (Set.toList (Set.fromList (11 : (-32) : xs)))
+          (IS.toList (O.addUseKeys tree (IS.fromList [11,-32])))
+      groups = [[],[0],[64],[-1],[-65],[1,63],[65,127],[-128,-65],
+                [0..63],[-64..(-1)],edges,[minBound,1,2,3,128,192,maxBound]]
+  forM_ edges $ \k -> forM_ [0..2] $ \x -> forM_ [0..2] $ \y -> do
+    let a = replicate x k
+        b = replicate y k
+    verify (a ++ b) (O.mergeUseBits (make a) (make b))
+  forM_ groups $ \xs -> forM_ groups $ \ys -> do
+    let both = O.mergeUseBits (make xs) (make ys)
+        tree = O.PackedUses (error "intersection forced term") (make xs) O.UseLeaf
+        right = IM.fromList [(k,()) | k <- ys]
+        apart = null [k | k <- xs, elem k ys]
+    verify (xs ++ ys) both
+    check "mixed radix intersection checks block addresses" apart (O.disjointUses right tree)
+    check "free of recursive group" apart (O.freeOfUses (IS.fromList ys) tree)
+    verify (filter (flip notElem ys) xs) (O.dropUseBits (map name ys) both)
+  forM_ edges $ \k -> do
+    let rest = filter (/= k) edges
+        trimmed = O.deleteUseBit k (make (k:edges))
+    verify rest trimmed
+    verify edges (O.mergeUseBits trimmed (O.oneUseBit k))
+    case O.deleteUseBit k (make [k,k]) of
+      O.UseNil -> pure ()
+      _ -> fail "deleting the final multiple occurrence left an empty tip"
+  let old = O.indexUses
+      new = O.indexUsesPacked
+      rows t = [(k,H.unpack h,n) | (k,O.UseCount (T.XName _ h) n) <- IM.toList (O.countIndex t)]
+      names t = [(k,H.unpack h,n) | (T.XName k h,n) <- M.toList (O.useCounts t)]
+      args = [(IR.RepPtr,name 65)]
+      first = IR.CVar (T.XName (-1) "first")
+      later = IR.CVar (T.XName (-1) "later")
+      pat = T.XConstructorPattern "Pair" [T.Just (name 9),T.Nothing]
+      scoped = IR.CCase (var 7) (T.Just (name 7)) IR.RepPtr
+        [IR.CoreAlt pat (appE (var 9) (appE first (var 7))),
+         IR.CoreAlt (T.XDefaultPattern T.Nothing) (appE later (var 9))]
+      mutual = letRecE [(name 10,appE (var 11) first),(name 11,appE (var 10) (var 8))]
+        (appE later (var 10))
+      joins = IR.CJoin IR.JoinPure (name 64) args (appE (var 65) first)
+        (IR.CJoinRec IR.JoinPure
+          [(name 66,args,IR.CJump (name 67) [var 65,later]),
+           (name 67,[],IR.CJump (name 64) [var 66])]
+          (IR.CJump (name 67) [var 65]))
+  forM_ [scoped,mutual,joins,letE (name 9) scoped joins,
+         appE (appE first (var 2)) later,appE first (appE (var 2) later)] $ \term ->
+    forM_ [new term,O.indexDeep True term] $ \tree -> do
+      check "packed free identifiers" (free term) (Set.fromList (keys (O.useBits tree)))
+      check "packed replay retains count representatives" (rows (old term)) (rows tree)
+      check "packed replay retains map representatives" (names (old term)) (names tree)
+      check "packed Core reconstruction" True (O.sameStableInput term (O.useTerm tree))
+      let ks = map (\(k,_,_) -> k) (rows (old term))
+      check "packed scope counts" (map (\k -> O.useCount (name k) (old term)) ks)
+        (map (\k -> O.useCount (name k) tree) ks)
+  forM_ [(var 2,False),(var 3,False),(appE (var 3) (var 3),True),
+         (appE (var 3) (var 4),True),(appE first (var 4),True)] $ \(body,expected) -> do
+    check "only lambdas branch" False (O.branchesToFreeValues (new body))
+    check "two free occurrences branch" expected (O.branchesToFreeValues (new (lamE (name 2) body)))
+  let value = new (appE (var 63) (appE (var 63) (var 63)))
+      start = O.beginStats (new (var (-1)))
+      stats = O.updateStats 11 4 value start
+      rec = O.updateStatsRec [(name 63,IR.RepPtr,value),(name 12,IR.RepPtr,new mutual)] start
+  check "multi contributes one weighted row" 12 (O.statsExactCount stats (name 63))
+  check "recursive stats omit group members" 0 (O.statsExactCount rec (name 63))
+  check "recursive stats keep nonmembers" 3 (O.statsExactCount rec (name (-1)))
+  let many = new (IR.CJump (name 64) (map var (edges ++ reverse edges)))
+      weighted = O.updateStats 18 3 many (O.beginStats (new (intLit 0)))
+  forM_ edges $ \k -> do
+    let expected = if k == 64 then 9 else 6
+    check "one weighted contribution per key across the sign branch"
+      expected (O.statsExactCount weighted (name k))
+    check "saturation after weighting" 2 (O.indexedSpineUseClass weighted (name k))
+  -- A scoped replacement can share a suffix with another block. Only
+  -- overlapping replacements should be consumed, including under a join.
+  let replacements = IM.fromList
+        [(i,O.QueuedReplacements [new (intLit i)]) | i <- [-65,-1,63,127]]
+      target = IR.CJoin IR.JoinPure (name 1) [] first (var 63)
+      expected = IR.CJoin IR.JoinPure (name 1) [] (intLit (-1)) (intLit 63)
+      (result,left,blocked) = O.materializeSpineTreeIn True IS.empty replacements (new target)
+  check "materialized cross-block replacements" True (O.sameStableInput expected (O.useTerm result))
+  check "untouched queues retain their order" [-65,127] (map fst (IM.toList left))
+  check "materialized constants have no free identifiers" True (O.noUses result)
+  check "materializing constants leaves blockers alone" [] (IS.toList blocked)
+  -- External caches can carry impossible counts and lazy children.
+  forM_ [-1,0] $ \n -> do
+    let cached = O.IndexedUses (var 3) (IM.singleton 3 (O.UseCount (name 3) n)) O.UseLeaf
+        previous = IM.singleton 11 (O.StableRhs (var 3) cached)
+        ((hit,_),seed) = O.runFresh (O.normalizeStableRhs previous IM.empty (name 11) (var 3)) 387
+    check "external cache is never reindexed" (n,True,387)
+      (O.useCount (name 3) hit,O.usesName (name 3) hit,seed)
+  case O.useApp (error "early") (error "late") of
+    O.IndexedUses _ _ (O.UseApp _ _) -> pure ()
+    _ -> fail "public useApp changed representation"
+  let late = appE (appE (IR.CCon "Pair") (intLit 1)) (error "late")
+      (kept,_) = O.contractSubstCase IS.empty (old late) T.Nothing IR.RepPtr [(pat,old (var 9))]
+  check "public index leaves discarded fields lazy" True (X.equalErased (intLit 1) (O.useTerm kept))
+  let snapshot packed term =
+        let (t,(end,st)) = O.passCheckedStepIn packed (387,O.emptyTailState) term
+        in (t,(end,O.tailBudget st,IS.toList (O.tailBlocked st)))
+  forM_ [scoped,mutual,joins,appE (lamE (name 1) (var 1)) first] $ \term -> do
+    let (x,s) = snapshot False term
+        (y,t) = snapshot True term
+    case (x,y) of
+      (O.IndexedUses _ _ _, O.PackedUses _ _ _) -> pure ()
+      _ -> fail "checked mode must follow the caller"
+    check "checked fresh and blocked" s t
+    check "checked rewrite" True (O.sameStableInput (O.useTerm x) (O.useTerm y))
+  -- Query the root directly, without warming any child summaries first.
+  let ids = [1..35000]
+      deep wrap = foldr wrap (var (-1)) ids
+      arm = IR.CoreAlt (T.XDefaultPattern T.Nothing)
+      group = [(name i,IR.RepPtr,intLit i) | i <- ids]
+      joinsWide = [(name i,[],intLit i) | i <- ids]
+      shapes = [deep (\i b -> appE b (intLit i)), deep (\i b -> appE (intLit i) b),
+                deep (\i -> letE (name i) (intLit i)),deep (\i -> lamE (name i)),
+                deep (\i b -> caseE b [arm (intLit i)]),
+                deep (\i b -> IR.CJoin IR.JoinPure (name i) [] b (intLit i)),
+                IR.CLetRec group (var (-1)),IR.CJoinRec IR.JoinPure joinsWide (var (-1)),
+                IR.CJump (name (-1)) (map intLit ids),caseE (var (-1)) (map (arm . intLit) ids)]
+  forM_ shapes $ \term -> do
+    let root = new term
+    check "35k packed cold root" 1 (O.useCount (name (-1)) root)
+    check "35k representative replay" [(-1,"same spelling",1)] (rows root)
+
+  -- The old API inspects the accumulator constructor before the tree.
+  let good = old (intLit 1)
+      badCache = O.CheckedStats good IS.empty (error "cache")
+      cacheFirst label expr = do
+        result <- try (evaluate expr >> pure ()) :: IO (Either ErrorCall ())
+        case result of
+          Left err -> check label "cache" (takeWhile (/= '\n') (displayException err))
+          Right () -> fail (label ++ " did not inspect the cache")
+  cacheFirst "stats before counts"
+    (O.addStatsFromCounts (const False) (1,good) (error "cache") (error "counts"))
+  cacheFirst "stats before syntax" (O.updateStats 1 1 (old (error "AST")) badCache)
+
+  -- One old-style map serves all fields, including zero and negative
+  -- weights. Reindexing it at every dead field would be quadratic.
+  let width = 4096
+      fields = [T.Just (name i) | i <- [1..width]]
+      subject = old (IR.mkApp (IR.CCon "Wide") (replicate (fromIntegral width) (intLit 0)))
+      table = M.fromList O.compareName [(name (-i),1 - i) | i <- [1..width]]
+      legacy = O.UseTree (var (-1)) table O.UseLeaf
+      select body = O.selectKnownConstructorWithMbBlocked IS.empty subject T.Nothing
+        [(T.XConstructorPattern "Wide" fields,body)]
+  forM_ [legacy, O.IndexedUses (var (-1)) (O.countIndex legacy) O.UseLeaf] $ \body ->
+    case select body of
+      T.Just (t,_) -> check "wide selector retains external counts" (True,0,1-width)
+        (O.usesName (name (-1)) t,O.useCount (name (-1)) t,O.useCount (name (-width)) t)
+      _ -> fail "wide selector rejected all-dead fields"
+
+  -- Capture checks apply to the arm/let body, but never to the subject
+  -- or nonrecursive RHS. Test those boundaries past the direct budget.
+  let z = name (-1)
+      wrap t = foldr (lamE . name) t [1..160]
+      capture t = case O.substituteAtomUsedIn True z (var 0) (new (wrap t)) of
+        T.Nothing -> True
+        T.Just _ -> False
+      binds = IR.CoreAlt (T.XDefaultPattern (T.Just (name 0)))
+  forM_ [lamE (name 0) first, letE (name 0) (intLit 1) first,
+         letRecE [(name 0,first)] (intLit 0), caseE (intLit 0) [binds first],
+         IR.CJoin IR.JoinPure (name 161) [(IR.RepPtr,name 0)] first (intLit 0)] $ \term ->
+    check "deep atomic rename refuses capture" True (capture term)
+  check "let RHS precedes binder" False (capture (letE (name 0) first (intLit 1)))
+  check "subject precedes binder" False (capture (caseE first [binds (intLit 0)]))
+  let queue = IM.singleton (-1) (O.QueuedReplacements (map (new . intLit) [1,2,3]))
+      ordered = appE first (letE (name 0) first first)
+      orderedResult = appE (intLit 1) (letE (name 0) (intLit 2) (intLit 3))
+  forM_ [0,1,128] $ \fuel -> do
+    let (out,remains,_) = O.replaceUsesIn True fuel IS.empty queue (new ordered)
+    check "replacement queue in source order" True
+      (IM.null remains && O.sameStableInput orderedResult (O.useTerm out))
+
+  -- Force only the root after each complete rewrite. Do not inspect the
+  -- source index or any child before reading the term and its summary.
+  let seed = 500000
+      single = IM.singleton (-1) (O.RepeatReplacement (new (intLit 0)))
+      readRoot label count tree = O.useTerm tree `seq` check label count (O.useCount z tree)
+      paths = [("lambda", \i -> lamE (name i)),
+               ("app", \i b -> appE b (intLit i)),
+               ("case", \i b -> caseE b [arm (intLit i)]),
+               ("let", \i -> letE (name i) (intLit i)),
+               ("recursive RHS", \i b -> letRecE [(name i,b)] (var i))]
+  forM_ [35000,105000] $ \depth -> forM_ paths $ \(shape,step) -> do
+    let term = foldr step first [1..depth]
+        label op = op ++ " " ++ shape ++ " " ++ show depth
+        (out,(next,_)) = O.passCheckedStepIn True (seed,O.emptyTailState) term
+        (mat,_,_) = O.materializeSpineTreeIn True IS.empty single (new term)
+        (sub,_,_) = O.replaceUsesIn True 1 IS.empty single (new term)
+    readRoot (label "checked") 1 out
+    check (label "fresh") seed next
+    readRoot (label "materialize") 0 mat
+    readRoot (label "replace") 0 sub
+    case O.substituteAtomUsedIn True z (intLit 0) (new term) of
+      T.Just t -> readRoot (label "atomic") 0 t
+      _ -> fail (label "unexpected capture")
+    let ((copied,blk),end) = O.runFresh
+          (O.substituteUsedWithBlockedForIn True True (IS.singleton 0) z (intLit 0) (new term)) seed
+    readRoot (label "copy") 0 copied
+    check (label "blocked copy") (seed,[0]) (end,IS.toList blk)
+
+  -- Both the checked step and the bounded contraction itself must finish
+  -- the summaries before the first root read. The SAT suffix contains
+  -- a second call, and its arguments must not change order.
+  let f = name 2
+      call = appE (var 2) (var 1)
+      wrapper v = letRecE [(name 4,lamE (name 5) (appE v (appE (var 4) (var 5))))] (var 4)
+      suffix h = appE (appE h (appE h (intLit 7))) (intLit 8)
+      cases = [("common",T.Nothing,id,id),("SAT",T.Just 1,wrapper,suffix)]
+      start = (seed,O.emptyTailState)
+      nest depth t = foldr (lamE . name) t [11..10+depth]
+  forM_ [35000,105000] $ \depth -> forM_ cases $ \(kind,prefix,rhs,apply) -> do
+    let outer v = lamE (name 1) . letE f v
+        body = nest depth (apply call)
+        input = outer (lamE (name 3) (rhs (var 3))) body
+        stripped = nest depth (apply (var 2))
+        expected = outer (rhs (var 1)) stripped
+        label = kind ++ " " ++ show depth
+        verify (t,(end,st)) = do
+          seq (O.useTerm t) $ check (label ++ " closed root") True (O.noUses t)
+          check (label ++ " specialized RHS and calls") True (O.sameStableInput expected (O.useTerm t))
+          check (label ++ " supply") (seed,[]) (end,IS.toList (O.tailBlocked st))
+    verify (O.passCheckedStepIn True start input)
+    forM_ [0,1,128] $ \fuel -> do
+      verify (O.checkedUnder True fuel start input)
+      let (t,end) = O.runFresh (O.contractCallsUnder fuel f prefix (new body)) seed
+      seq (O.useTerm t) $ check (label ++ " removed static argument") 0 (O.useCount (name 1) t)
+      check (label ++ " contracted calls") True (O.sameStableInput stripped (O.useTerm t))
+      check (label ++ " contraction supply") seed end
+
+  -- The static prefix is discarded. Only the first extra argument is
+  -- demanded before it fails, including at the explicit stack boundary.
+  let headTree = new (var 2)
+      push fn arg = O.PackedUses (error "whole call") (O.useBits headTree) (O.UseApp fn arg)
+      partial = foldl push headTree [error "static",error "first",error "last"]
+  forM_ [0,1,128] $ \fuel -> do
+    result <- try (evaluate (O.runFresh (O.contractCallsUnder fuel f (T.Just 1) partial) seed))
+    case result of
+      Left err -> check "SAT extra argument order" "first"
+        (takeWhile (/= '\n') (displayException (err :: ErrorCall)))
+      Right _ -> fail "SAT skipped extra arguments"
+
+  -- A repeated alias must also visit its replacement. Consume queued
+  -- copies once each, both on a leaf and across the depth bound.
+  let queued = IM.fromList [(2,O.RepeatReplacement (new (var 3))),
+                            (3,O.QueuedReplacements [new (intLit 7),new (intLit 8)])]
+      rewrite fuel t = O.editUnder O.KeepEdits fuel [] (O.SpineEdit queued (IS.singleton 1)) (new t)
+  forM_ [0,1,128] $ \fuel -> do
+    case rewrite fuel (var 2) of
+      (t,O.SpineEdit rems blk) -> case IM.lookup 3 rems of
+        T.Just (O.QueuedReplacements [u]) ->
+          check "spine leaf consumes one queued copy" (True,True,[1])
+            (O.sameStableInput (intLit 7) (O.useTerm t),O.sameStableInput (intLit 8) (O.useTerm u),IS.toList blk)
+        _ -> fail "spine leaf lost its queue"
+      _ -> fail "spine leaf changed edit mode"
+    case rewrite fuel (appE (var 2) (nest 160 (var 2))) of
+      (t,O.SpineEdit rems blk) ->
+        check "spine queue across the direct budget" (True,[2],[1])
+          (O.sameStableInput (appE (intLit 7) (nest 160 (intLit 8))) (O.useTerm t),map fst (IM.toList rems),IS.toList blk)
+      _ -> fail "spine tree changed edit mode"
+
 mergeChecks :: IO ()
 mergeChecks = do
   let keys = [minBound, maxBound] ++ [-80 .. 79]
@@ -9667,7 +9946,7 @@ wave3OptimizeChecks = do
   check "W3 spineCanSpecializeWith False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecializeWith IS.empty spSelf spSelfVal spSelfSpine)
 
 run :: IO ()
-run = wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = useBitsChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
