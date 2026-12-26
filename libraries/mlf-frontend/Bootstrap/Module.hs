@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Module where
 
@@ -2516,7 +2516,7 @@ resolveFileExprIn ctx mlfFixity =
 resolveExprUsing application = resolveExprUsingWith emptyFrontendContext False application
 
 resolveExprUsingWith ctx mlfFixity application bindings env expression =
-  let normalized = if Surface.surfaceCore expression then expression else Desugar.desugarDo expression
+  let normalized = if Surface.readyFor Surface.ParsedDo expression then expression else Desugar.desugarDo expression
    in do
         fixed <- if mlfFixity then resolveFixityExpr env (contextFixities ctx) normalized else Right normalized
         Fresh.runFreshFrom Set.empty (resolveBoundUsingWith ctx application bindings env M.empty fixed)
@@ -2683,7 +2683,7 @@ resolveBoundUsingWith ctx application bindings env bound expression =
             mapM
               ( \(binder, (_, mode, value)) -> do
                   m <- Fresh.freshLift (resolveRecursiveModeIn ctx Set.empty bindings env mode)
-                  fmap (binder, m,) (walk local value)
+                  fmap (binder,m,) (walk local value)
               )
               (zip binders defs)
           fmap (R.LetRec ds) (walk local b)

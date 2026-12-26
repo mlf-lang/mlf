@@ -607,9 +607,8 @@ lowerExpressionWithNewtypes newtypes env original =
   if surfaceCoreWithNewtypes newtypes original
     then Right original
     else do
-      shared <- Desugar.lowerSharedDo env original
-      -- lowerSharedDo also expands every legacy do block it visits.
-      runFresh (Desugar.allNames shared) (lowerWithNewtypes newtypes env shared)
+      shared <- expandSharedDo env original
+      runFreshFrom (Desugar.generatedNameConflicts shared) (lowerWithNewtypes newtypes env shared)
 
 -- These forms need no pattern compilation or fresh names. Preserve the
 -- existing tree, including its declaration IDs, name hints and source spans.
@@ -632,105 +631,81 @@ isIdentityNewtypeUnwrap newtypes alternatives =
       Set.member compareString c newtypes && V.toInt i1 == V.toInt i2
     _ -> False
 
-surfaceCoreWithNewtypes :: Set String -> SExpr -> Bool
-surfaceCoreWithNewtypes newtypes expression =
-  if Set.null newtypes
-    then surfaceCore expression
-    else
-      let go = surfaceCoreWithNewtypes newtypes
-       in case expression of
-            SDeclScope _ body -> go body
-            SSourceDefinition body -> go body
-            SCallSite _ _ body -> go body
-            SLam _ _ body -> go body
-            SBindDictionaries _ body -> go body
-            SApp f x -> go f && go x
-            SApplyDictionaries _ _ -> True
-            SLet _ rhs body -> go rhs && go body
-            SAnn body _ -> go body
-            SSignature body _ -> go body
-            SChecked _ body -> go body
-            SLocalRec ds body -> all (\(_, _, rhs) -> go rhs) ds && go body
-            SLetRec ds body -> all (\(_, _, rhs) -> go rhs) ds && go body
-            SCase scrutinee alternatives ->
-              go scrutinee
-                && all (\(SAlternative pattern body) -> flatPattern pattern && go body) alternatives
-                && ( not (any (\(SAlternative pattern _) -> isNewtypePattern newtypes pattern) alternatives)
-                       || isIdentityNewtypeUnwrap newtypes alternatives
-                   )
-            SEquations _ -> False
-            SDo _ _ -> False
-            SSharedBind _ _ _ _ _ -> False
-            SInfixChain _ _ -> False
-            SLeftSection _ _ -> False
-            SRightSection _ _ -> False
-            SUnaryNeg _ -> False
-            SRecordConstruct _ _ -> False
-            SRecordUpdate _ _ -> False
-            SGuard _ _ _ -> False
-            SGuardFail -> False
-            SFixityScope _ _ -> False
-            SLocalLambda _ _ body -> go body
-            SLocalLet _ a b -> go a && go b
-            SLocalUse _ -> True
-            SGlobal _ _ -> True
-            SWantedScope _ _ -> True
-            SGivenScope _ body -> go body
-            SWantedRefs _ _ -> True
-            SVar _ -> True
-            SConstructor _ -> True
-            SIntLit _ -> True
-            SDoubleLit _ -> True
-            SBoolLit _ -> True
-            SStringLit _ -> True
-            SPrimitive _ -> True
-            SWanted _ _ -> True
+-- The parser produces shared binds directly. Public ASTs can also
+-- contain raw do. Skip only the pass whose input is already in its
+-- required form, retaining the original subtree and its source sites.
+data SurfaceForm = ParsedDo | ExpandedDo | PatternCore (Set String)
+
+expandSharedDo :: DataEnv -> SExpr -> Either String SExpr
+expandSharedDo env expression =
+  if readyFor ExpandedDo expression
+    then Right expression
+    else Desugar.lowerSharedDo env expression
 
 surfaceCore :: SExpr -> Bool
-surfaceCore expression = case expression of
-  SDeclScope _ body -> surfaceCore body
-  SSourceDefinition body -> surfaceCore body
-  SCallSite _ _ body -> surfaceCore body
-  SLam _ _ body -> surfaceCore body
-  SBindDictionaries _ body -> surfaceCore body
-  SApp f x -> surfaceCore f && surfaceCore x
-  SApplyDictionaries _ _ -> True
-  SLet _ rhs body -> surfaceCore rhs && surfaceCore body
-  SAnn body _ -> surfaceCore body
-  SSignature body _ -> surfaceCore body
-  SChecked _ body -> surfaceCore body
-  SLocalRec ds body -> all (\(_, _, rhs) -> surfaceCore rhs) ds && surfaceCore body
-  SLetRec ds body -> all (\(_, _, rhs) -> surfaceCore rhs) ds && surfaceCore body
-  SCase scrutinee alternatives ->
-    surfaceCore scrutinee
-      && all (\(SAlternative pattern body) -> flatPattern pattern && surfaceCore body) alternatives
-  SEquations _ -> False
-  SDo _ _ -> False
-  SSharedBind _ _ _ _ _ -> False
-  SInfixChain _ _ -> False
-  SLeftSection _ _ -> False
-  SRightSection _ _ -> False
-  SUnaryNeg _ -> False
-  SRecordConstruct _ _ -> False
-  SRecordUpdate _ _ -> False
-  SGuard _ _ _ -> False
-  SGuardFail -> False
-  SFixityScope _ _ -> False
-  SLocalLambda _ _ body -> surfaceCore body
-  SLocalLet _ a b -> surfaceCore a && surfaceCore b
-  SLocalUse _ -> True
-  SGlobal _ _ -> True
-  SWantedScope _ _ -> True
-  SGivenScope _ body -> surfaceCore body
-  SWantedRefs _ _ -> True
-  SVar _ -> True
-  SConstructor _ -> True
-  SIntLit _ -> True
-  SDoubleLit _ -> True
-  SBoolLit _ -> True
-  SStringLit _ -> True
-  SPrimitive _ -> True
-  SWanted _ _ -> True
+surfaceCore = readyFor (PatternCore Set.empty)
+
+surfaceCoreWithNewtypes :: Set String -> SExpr -> Bool
+surfaceCoreWithNewtypes newtypes expression =
+  if Set.null newtypes then surfaceCore expression else readyFor (PatternCore newtypes) expression
+
+readyFor :: SurfaceForm -> SExpr -> Bool
+readyFor form expression =
+  let go = readyFor form
+      onlyDo = case form of PatternCore _ -> False; _ -> True
+   in case expression of
+        SDo _ _ -> False
+        SSharedBind _ action body binding failure -> case form of
+          ParsedDo -> go action && go body && go binding && go failure
+          _ -> False
+        SDeclScope _ body -> go body
+        SSourceDefinition body -> go body
+        SCallSite _ _ body -> go body
+        SLam _ _ body -> go body
+        SBindDictionaries _ body -> go body
+        SApp f x -> go f && go x
+        SApplyDictionaries _ _ -> True
+        SLet _ rhs body -> go rhs && go body
+        SAnn body _ -> go body
+        SSignature body _ -> go body
+        SChecked _ body -> go body
+        SLocalRec ds body -> all (\(_, _, rhs) -> go rhs) ds && go body
+        SLetRec ds body -> all (\(_, _, rhs) -> go rhs) ds && go body
+        SCase scrutinee alternatives ->
+          go scrutinee
+            && all (\(SAlternative pattern body) -> (onlyDo || flatPattern pattern) && go body) alternatives
+            && ( case form of
+                   PatternCore newtypes ->
+                     Set.null newtypes
+                       || not (any (\(SAlternative pattern _) -> isNewtypePattern newtypes pattern) alternatives)
+                       || isIdentityNewtypeUnwrap newtypes alternatives
+                   _ -> True
+               )
+        SEquations rows -> onlyDo && all (\(_, rhs) -> go rhs) rows
+        SInfixChain first items -> onlyDo && go first && all (\(_, rhs) -> go rhs) items
+        SLeftSection e _ -> onlyDo && go e
+        SRightSection _ e -> onlyDo && go e
+        SUnaryNeg e -> onlyDo && go e
+        SRecordConstruct _ fields -> onlyDo && all (\(_, rhs) -> go rhs) fields
+        SRecordUpdate e fields -> onlyDo && go e && all (\(_, rhs) -> go rhs) fields
+        SGuard cond body fallback -> onlyDo && go cond && go body && go fallback
+        SGuardFail -> onlyDo
+        SFixityScope _ body -> onlyDo && go body
+        SLocalLambda _ _ body -> go body
+        SLocalLet _ a b -> go a && go b
+        SLocalUse _ -> True
+        SGlobal _ _ -> True
+        SWantedScope _ _ -> True
+        SGivenScope _ body -> go body
+        SWantedRefs _ _ -> True
+        SVar _ -> True
+        SConstructor _ -> True
+        SIntLit _ -> True
+        SDoubleLit _ -> True
+        SBoolLit _ -> True
+        SStringLit _ -> True
+        SPrimitive _ -> True
+        SWanted _ _ -> True
 
 flatPattern :: SPattern -> Bool
 flatPattern pattern =
@@ -1028,9 +1003,9 @@ groundDispatchBody env annotation original =
         SAnnotation [] ty -> case visit M.empty ty original of
           Nothing -> Left "no grounded string dispatch"
           Just _ -> do
-            shared <- Desugar.lowerSharedDo env original
+            shared <- expandSharedDo env original
             case visit M.empty ty shared of
-              Just rewrite -> runFresh (Desugar.allNames shared) rewrite
+              Just rewrite -> runFreshFrom (Desugar.generatedNameConflicts shared) rewrite
               Nothing -> Left "no grounded string dispatch"
         _ -> Left "qualified string dispatch"
 
@@ -1167,7 +1142,7 @@ normalizeRowWithNewtypesMode hint newtypes env values (MatchRow patterns body ro
       )
       ([], body)
       (zip values patterns)
-  case result of (ps, b) -> freshPure (MatchRow (reverse ps) b rowIndex)
+  case result of { (ps, b) -> freshPure (MatchRow (reverse ps) b rowIndex) }
 
 normalizePattern :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh (SPattern, SExpr)
 normalizePattern = normalizePatternWithNewtypes Set.empty
@@ -1680,67 +1655,67 @@ lazyPatternBindingsWithNewtypesMode hint outerAs newtypes env value pattern body
     -- the let-polymorphic lazy match so inner @-aliases and fields share one
     -- instantiation of value. Pack variables in a balanced pair tree so wide
     -- lazy patterns have O(k log k) projection size and O(log k) depth.
-    do
-      scrut <- freshName "lazyScrutinee"
-      name <- freshName "lazyPatternMatch"
-      let variables = lazyVariables pattern
-          tree = buildLazyTree variables
-          packed = packLazyTree tree
-      cannotFail <- case Desugar.patternCannotFail env pattern of Left e -> freshFail e; Right result -> freshPure result
-      let fallback =
-            if cannotFail
-              then []
-              else [SAlternative wild (SApp (SPrimitive PPanic) (SStringLit "Irrefutable pattern failed"))]
-      matchedBody <- lowerWithNewtypes newtypes env (SCase (SVar scrut) (SAlternative pattern packed : fallback))
-      let hasHook = patternHasStringHook pattern
-          (innerDemanded, outerDemanded) = case hint of
-            MatrixGuardResolved usedLex usedSlots outerCovered ->
-              ( lazyVarsDemanded variables usedLex usedSlots,
-                outerCovered || lazyVarsDemanded outerAs usedLex usedSlots
-              )
-            _ ->
-              let innerLive = exprDemandsVars variables body
-                  outerLive =
-                    if not (null outerAs)
-                      then exprDemandsVars outerAs body
-                      else not hasHook && exprDemandsValue value body
-               in (innerLive, outerLive)
-      if not (null outerAs)
-        then do
-          -- Share the scrutinee once between every outer @-alias and the lazy
-          -- match body by packing (scrut, match) under one monomorphic lambda
-          -- inside the let-polymorphic lazyPatternMatch. Outer aliases stay
-          -- lazy and polymorphic while sharing inner type and class obligations.
-          let pairRhs =
-                SApp
-                  (SLam scrut Nothing (SApp (SApp (SConstructor "(,)") (SVar scrut)) matchedBody))
-                  value
-          projHead <- freshName "lazyPatternHead"
-          projTail <- freshName "lazyPatternTail"
-          let outerProj =
-                SCase
-                  (SVar name)
-                  [SAlternative (SConstructorPattern "(,)" [Just projHead, Nothing]) (SVar projHead)]
-              innerRoot =
-                SCase
-                  (SVar name)
-                  [SAlternative (SConstructorPattern "(,)" [Nothing, Just projTail]) (SVar projTail)]
-          bindings <- lazyTreeBindings innerRoot tree
-          let bindingsBody = bindOuterAs outerProj outerAs (bindLazyBindings bindings body)
-          if innerDemanded || outerDemanded
-            then freshPure (SLet name pairRhs bindingsBody)
-            else do
-              witness <- freshName "lazyPatternWitness"
-              freshPure (SLet name pairRhs (SApp (SLam witness Nothing bindingsBody) (SVar name)))
-        else do
-          bindings <- lazyTreeBindings (SVar name) tree
-          let matched = SApp (SLam scrut Nothing matchedBody) value
-              bindingsBody = bindLazyBindings bindings body
-          if innerDemanded || (outerDemanded && not hasHook)
-            then freshPure (SLet name matched bindingsBody)
-            else do
-              witness <- freshName "lazyPatternWitness"
-              freshPure (SLet name matched (SApp (SLam witness Nothing bindingsBody) (SVar name)))
+      do
+        scrut <- freshName "lazyScrutinee"
+        name <- freshName "lazyPatternMatch"
+        let variables = lazyVariables pattern
+            tree = buildLazyTree variables
+            packed = packLazyTree tree
+        cannotFail <- case Desugar.patternCannotFail env pattern of Left e -> freshFail e; Right result -> freshPure result
+        let fallback =
+              if cannotFail
+                then []
+                else [SAlternative wild (SApp (SPrimitive PPanic) (SStringLit "Irrefutable pattern failed"))]
+        matchedBody <- lowerWithNewtypes newtypes env (SCase (SVar scrut) (SAlternative pattern packed : fallback))
+        let hasHook = patternHasStringHook pattern
+            (innerDemanded, outerDemanded) = case hint of
+              MatrixGuardResolved usedLex usedSlots outerCovered ->
+                ( lazyVarsDemanded variables usedLex usedSlots,
+                  outerCovered || lazyVarsDemanded outerAs usedLex usedSlots
+                )
+              _ ->
+                let innerLive = exprDemandsVars variables body
+                    outerLive =
+                      if not (null outerAs)
+                        then exprDemandsVars outerAs body
+                        else not hasHook && exprDemandsValue value body
+                 in (innerLive, outerLive)
+        if not (null outerAs)
+          then do
+            -- Share the scrutinee once between every outer @-alias and the lazy
+            -- match body by packing (scrut, match) under one monomorphic lambda
+            -- inside the let-polymorphic lazyPatternMatch. Outer aliases stay
+            -- lazy and polymorphic while sharing inner type and class obligations.
+            let pairRhs =
+                  SApp
+                    (SLam scrut Nothing (SApp (SApp (SConstructor "(,)") (SVar scrut)) matchedBody))
+                    value
+            projHead <- freshName "lazyPatternHead"
+            projTail <- freshName "lazyPatternTail"
+            let outerProj =
+                  SCase
+                    (SVar name)
+                    [SAlternative (SConstructorPattern "(,)" [Just projHead, Nothing]) (SVar projHead)]
+                innerRoot =
+                  SCase
+                    (SVar name)
+                    [SAlternative (SConstructorPattern "(,)" [Nothing, Just projTail]) (SVar projTail)]
+            bindings <- lazyTreeBindings innerRoot tree
+            let bindingsBody = bindOuterAs outerProj outerAs (bindLazyBindings bindings body)
+            if innerDemanded || outerDemanded
+              then freshPure (SLet name pairRhs bindingsBody)
+              else do
+                witness <- freshName "lazyPatternWitness"
+                freshPure (SLet name pairRhs (SApp (SLam witness Nothing bindingsBody) (SVar name)))
+          else do
+            bindings <- lazyTreeBindings (SVar name) tree
+            let matched = SApp (SLam scrut Nothing matchedBody) value
+                bindingsBody = bindLazyBindings bindings body
+            if innerDemanded || (outerDemanded && not hasHook)
+              then freshPure (SLet name matched bindingsBody)
+              else do
+                witness <- freshName "lazyPatternWitness"
+                freshPure (SLet name matched (SApp (SLam witness Nothing bindingsBody) (SVar name)))
 
 lazyProjection :: Int -> SExpr -> Fresh SExpr
 lazyProjection i value = do
