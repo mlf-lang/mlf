@@ -6318,9 +6318,9 @@ unsignedParameterSpineChecks = do
   checkEvFail "case-scrut-short" [0]
     (Inference.GroundCase evWanted evInt True evInt (error "case-branches"))
   checkEvFail "rec-late" [0]
-    (Inference.GroundLetRecGroup [(evName, evInt, evWanted), (evName, evInt, error "rec-late")] (error "rec-body"))
+    (Inference.GroundLetRecGroup False [(evName, evInt, evWanted), (evName, evInt, error "rec-late")] (error "rec-body"))
   checkEvFail "rec-tail" [0]
-    (Inference.GroundLetRecGroup ((evName, evInt, evWanted) : error "rec-tail") (error "rec-body"))
+    (Inference.GroundLetRecGroup False ((evName, evInt, evWanted) : error "rec-tail") (error "rec-body"))
   checkEvFail "generic-tail" (0 : error "generic-tail") evWanted
   checkEvFail "deep-app-4096" [0]
     (foldl (\acc _ -> Inference.GroundApplication acc evUnit) evWanted ([1 .. 4096] :: [Int]))
@@ -6553,13 +6553,13 @@ groundSccAndLocalChecks = do
             ++ "\nACT:\n" ++ H.unpack (Pretty.prettyTerm (Open.body actual)))
         _ <- checkedAt (label ++ " checkClosed") (Independent.checkClosed (Open.closedTerm actual))
         pure ()
-      verifySignedWith checkedLocalIdx label expectDirect ps members = do
+      verifySignedUsing allowBoundary checkedLocalIdx label expectDirect ps members = do
         (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
         let isDirect = case Inference.groundIndexedIn T.Nothing ps members low of
               T.Right _ -> True
               T.Left _ -> False
             topSigned =
-              if expectDirect
+              if allowBoundary && expectDirect
                 then Set.fromList [H.unpack n | (_, (n, T.Just _, _)) <- members]
                 else Set.empty
             localIdx = if expectDirect then checkedLocalIdx else Nothing
@@ -6575,6 +6575,7 @@ groundSccAndLocalChecks = do
             ++ "\nACT:\n" ++ H.unpack (Pretty.prettyTerm (Open.body actual)))
         _ <- checkedAt (label ++ " checkClosed") (Independent.checkClosed (Open.closedTerm actual))
         pure ()
+      verifySignedWith = verifySignedUsing True
       verifySigned = verifySignedWith Nothing
       verifyRec label expectDirect ps members = do
         (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
@@ -6657,7 +6658,9 @@ groundSccAndLocalChecks = do
               (pair (var "x") (app (T.SLocalUse checkBinder) (var "b0"))))))
   verifySigned "c1-universal-single-use-rigid-offset" True c1Params
     [(V.fromInt 50, ("target", T.Just c1Sig, c1Body))]
-  -- C1 negative 1: non-universal local EqDict a declines direct path and falls back cleanly.
+  -- C1 signed non-universal local EqDict a: under SChecked, outer-wanted
+  -- variables stay monomorphic at the outer checked boundary and resolve
+  -- directly on the ground fast path with exact type & RuntimeRep parity.
   let c1EqDeclineTy = T.SArrow sInt sBool
       c1EqDeclineSig = T.SAnnotation [] c1EqDeclineTy
       c1EqDeclineBody =
@@ -6666,7 +6669,7 @@ groundSccAndLocalChecks = do
             (T.SLocalLet checkBinder
               (T.SLocalLambda bArg T.Nothing (app (app gUseEq wantEq) (T.SLocalUse bArg)))
               (app (T.SLocalUse checkBinder) (var "n"))))
-  verifySigned "c1-nonuniversal-eq-decline" False c1Params
+  verifySignedUsing False Nothing "c1-nonuniversal-eq-checked-direct" True c1Params
     [(V.fromInt 51, ("eqDecline", T.Just c1EqDeclineSig, c1EqDeclineBody))]
   -- C1 negative 2: genuinely unresolvable multi-use local EqDict a must fail identically.
   let c1BadTy = T.SArrow sInt (sPair sBool sBool)
@@ -6907,7 +6910,9 @@ groundSccAndLocalChecks = do
         )
       )
     ]
-  -- Fix B negative: polymorphic GroundLetRec with non-universal EqDict a declines cleanly.
+  -- Fix B signed non-universal local EqDict a: under SChecked, outer-wanted
+  -- variables stay monomorphic at the outer checked boundary and resolve
+  -- directly on the ground fast path with exact type & RuntimeRep parity.
   let recEqB = T.Binder (V.fromInt 247) "recEq"
       recEqRhs =
         T.SLocalLambda nArgB T.Nothing
@@ -6915,7 +6920,7 @@ groundSccAndLocalChecks = do
             (ifExpr (eqInt (T.SLocalUse nArgB) (T.SIntLit 0))
               (app (app gUseEq wantEq) (T.SLocalUse bArg))
               (app (app (T.SLocalUse recEqB) (subInt (T.SLocalUse nArgB) (T.SIntLit 1))) (T.SLocalUse bArg))))
-  verifySigned "fixB-poly-letrec-nonuniversal-eq-decline" False c1Params
+  verifySignedUsing False Nothing "fixB-poly-letrec-nonuniversal-eq-checked-direct" True c1Params
     [ ( V.fromInt 78
       , ( "recEqDecline"
         , T.Just c1EqDeclineSig
@@ -7341,9 +7346,948 @@ groundSccAndLocalChecks = do
         check "3C-C P2 nested XTypeAbs binder disjoint from outer proof" True (all (/= XT.tyVarId outerV) innerVs)
       _ -> fail "3C-C P2 expected outer XTypeAbs on polymorphic GroundLetRec RHS"
 
+wave3GroundChecks :: IO ()
+wave3GroundChecks = do
+  let checkedAt ctx (T.Right x) = pure x
+      checkedAt ctx (T.Left err) = fail (ctx ++ ": " ++ H.unpack err)
+      ds =
+        [ T.DataDecl "Cell" ["a"]
+            [ T.ConstructorDecl "Cell" [T.Parameter "a"]
+            , T.ConstructorDecl "Empty" []
+            ]
+        , T.DataDecl "Pair" ["a", "b"]
+            [ T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"] ]
+        , T.DataDecl "Build" ["s"]
+            [ T.ConstructorDecl "MkBuild" [T.Parameter "s"] ]
+        , T.DataDecl "BoxedDict" ["m"]
+            [ T.ConstructorDecl "MkBoxedDict" [] ]
+        , T.DataDecl "EqDict" ["a"]
+            [ T.ConstructorDecl "MkEqDict" [] ]
+        , T.DataDeclK "HK" [("f", T.KArrow T.Star T.Star)]
+            [ T.ConstructorDecl "MkHK" [T.Application (T.Parameter "f") (T.Applied "Int" [])]
+            , T.ConstructorDecl "EmptyHK" []
+            ]
+        ]
+      a0 = T.XTyVar 0
+      a1 = T.XTyVar 1
+      a2 = T.XTyVar 2
+      v0 = T.XVar a0
+      v1 = T.XVar a1
+      v2 = T.XVar a2
+      xInt = T.XCon "Int" []
+      xBool = T.XCon "Bool" []
+      xCell t = T.XCon "Cell" [t]
+      xPair a b = T.XCon "Pair" [a, b]
+      xBuild t = T.XCon "Build" [t]
+      xBoxed t = T.XCon "BoxedDict" [t]
+      xEq t = T.XCon "EqDict" [t]
+      xHK f = T.XCon "HK" [f]
+      sInt = T.SCon "Int" []
+      sBool = T.SCon "Bool" []
+      sCell t = T.SCon "Cell" [t]
+      sPair a b = T.SCon "Pair" [a, b]
+      sBuild t = T.SCon "Build" [t]
+      instBuildSlot = V.fromInt 1
+      useBoxedSlot = V.fromInt 2
+      instEqIntSlot = V.fromInt 3
+      useEqSlot = V.fromInt 4
+      const2Slot = V.fromInt 5
+      mapCellSlot = V.fromInt 6
+      cellLenSlot = V.fromInt 7
+      hkLenSlot = V.fromInt 8
+      idSlot = V.fromInt 9
+      hkEmptySlot = V.fromInt 10
+      baseParams =
+        [ (instBuildSlot, "instBuild", T.XForall a0 T.XBot (xBoxed (xBuild v0)))
+        , (useBoxedSlot, "useBoxed", T.XForall a0 T.XBot (T.XArrow (xBoxed v0) (T.XArrow v0 xInt)))
+        , (instEqIntSlot, "instEqInt", xEq xInt)
+        , (useEqSlot, "useEq", T.XForall a0 T.XBot (T.XArrow (xEq v0) (T.XArrow v0 xBool)))
+        , (const2Slot, "const2", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XForall a2 T.XBot (T.XArrow v0 (T.XArrow v1 (T.XArrow v2 (xPair v0 v2)))))))
+        , (mapCellSlot, "mapCell", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow (T.XArrow v0 v1) (T.XArrow (xCell v0) (xCell v1)))))
+        , (cellLenSlot, "cellLen", T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow (xCell v0) (T.XArrow (xCell v1) xInt))))
+        , (hkLenSlot, "hkLen", T.XForall a0 (T.XBotKind (T.KArrow T.Star T.Star)) (T.XArrow (xHK v0) xInt))
+        , (idSlot, "polyId", T.XForall a0 T.XBot (T.XArrow v0 v0))
+        , (hkEmptySlot, "hkEmpty", T.XForall a0 (T.XBotKind (T.KArrow T.Star T.Star)) (xHK v0))
+        ]
+      gUseBoxed = T.SGlobal useBoxedSlot "useBoxed"
+      gUseEq = T.SGlobal useEqSlot "useEq"
+      gConst2 = T.SGlobal const2Slot "const2"
+      gMapCell = T.SGlobal mapCellSlot "mapCell"
+      gCellLen = T.SGlobal cellLenSlot "cellLen"
+      gHkLen = T.SGlobal hkLenSlot "hkLen"
+      gId = T.SGlobal idSlot "polyId"
+      gHkEmpty = T.SGlobal hkEmptySlot "hkEmpty"
+      lam x b = T.SLam x T.Nothing b
+      var x = T.SVar x
+      app = T.SApp
+      pair a b = app (app (T.SConstructor "Pair") a) b
+      cell a = app (T.SConstructor "Cell") a
+      emptyCell = T.SConstructor "Empty"
+      ifExpr c t e = app (app (app (T.SPrimitive T.PIfThenElse) c) t) e
+      eqInt a b = app (app (T.SPrimitive T.PEqInt) a) b
+      addInt a b = app (app (T.SPrimitive T.PAddInt) a) b
+      subInt a b = app (app (T.SPrimitive T.PSubInt) a) b
+      eqScope = T.CandidateEnvironment (T.ModuleScope (V.fromInt 1)) [(T.InstanceEvidence, T.DeclRef instEqIntSlot "instEqInt")]
+      boxedScope = T.CandidateEnvironment (T.ModuleScope (V.fromInt 1)) [(T.InstanceEvidence, T.DeclRef instBuildSlot "instBuild")]
+      wantEqScope = T.SWantedScope "EqDict" eqScope
+      wantBoxedScope = T.SWantedScope "BoxedDict" boxedScope
+      closeFragment frag =
+        foldr (\(n, ty) -> T.XAbs n ty) (Open.body frag)
+          (Map.elems (Map.fromList [(H.unpack (X.nameHint n), (n, ty)) | (n, ty) <- Open.parameters frag]))
+      alphaEqCore topSignedReps left right =
+        let bindOpt d eL eR m1 m2 k = case (m1, m2) of
+              (T.Nothing, T.Nothing) -> k d eL eR
+              (T.Just x, T.Just y) ->
+                k (d + 1) (Map.insert (X.nameId x) d eL) (Map.insert (X.nameId y) d eR)
+              _ -> False
+            bindOpts d eL eR xs ys k = case (xs, ys) of
+              ([], []) -> k d eL eR
+              (x : xr, y : yr) -> bindOpt d eL eR x y (\d' eL' eR' -> bindOpts d' eL' eR' xr yr k)
+              _ -> False
+            goAlt d eL eR (IR.CoreAlt p1 b1) (IR.CoreAlt p2 b2) = case (p1, p2) of
+              (T.XConstructorPattern c1 fs1, T.XConstructorPattern c2 fs2) ->
+                H.unpack c1 == H.unpack c2 && length fs1 == length fs2 && bindOpts d eL eR fs1 fs2 (\d' eL' eR' -> goStrict d' eL' eR' b1 b2)
+              (T.XDefaultPattern m1, T.XDefaultPattern m2) ->
+                bindOpt d eL eR m1 m2 (\d' eL' eR' -> goStrict d' eL' eR' b1 b2)
+              _ -> False
+            goCheckedBoundary expectedOuterRep d eL eR a b =
+              let stripOuter expr = case expr of
+                    IR.CApp (IR.CLam v rOut (IR.CVar v')) inner
+                      | X.equalName v v' && IR.eqRuntimeRep rOut expectedOuterRep -> inner
+                    _ -> expr
+                  goSpine d' eL' eR' a' b' = case (a', b') of
+                    ( IR.CLam p1 r1 (IR.CLet x1 rX (IR.CApp (IR.CLam v rV (IR.CVar v')) (IR.CVar y)) body1)
+                      , IR.CLam p2 r2 body2
+                      )
+                        | X.equalName v v'
+                            && X.equalName y p1
+                            && IR.eqRuntimeRep r1 r2
+                            && IR.eqRuntimeRep r1 rV
+                            && IR.eqRuntimeRep rX IR.RepPtr ->
+                          goSpine
+                            (d' + 1)
+                            (Map.insert (X.nameId x1) d' (Map.insert (X.nameId p1) d' eL'))
+                            (Map.insert (X.nameId p2) d' eR')
+                            body1
+                            body2
+                    (IR.CLam p1 r1 body1, IR.CLam p2 r2 body2) | IR.eqRuntimeRep r1 r2 ->
+                      goSpine
+                        (d' + 1)
+                        (Map.insert (X.nameId p1) d' eL')
+                        (Map.insert (X.nameId p2) d' eR')
+                        body1
+                        body2
+                    _ -> goStrict d' eL' eR' a' b'
+               in goStrict d eL eR a b || goSpine d eL eR (stripOuter a) b
+            goStrict d eL eR a b = case (a, b) of
+              (IR.CVar x, IR.CVar y) -> case (Map.lookup (X.nameId x) eL, Map.lookup (X.nameId y) eR) of
+                (Just i, Just j) -> i == j
+                (Nothing, Nothing) -> X.equalName x y
+                _ -> False
+              (IR.CInt x, IR.CInt y) -> x == y
+              (IR.CDouble x, IR.CDouble y) -> x == y
+              (IR.CBool x, IR.CBool y) -> x == y
+              (IR.CString x, IR.CString y) -> H.unpack x == H.unpack y
+              (IR.CCon x, IR.CCon y) -> H.unpack x == H.unpack y
+              (IR.CPrim p, IR.CPrim q) -> Primitives.primitiveCode p == Primitives.primitiveCode q
+              (IR.CHole x, IR.CHole y) -> x == y
+              (IR.CApp f1 a1, IR.CApp f2 a2) -> goStrict d eL eR f1 f2 && goStrict d eL eR a1 a2
+              (IR.CLam n1 r1 b1, IR.CLam n2 r2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && goStrict (d + 1) (Map.insert (X.nameId n1) d eL) (Map.insert (X.nameId n2) d eR) b1 b2
+              (IR.CLet n1 r1 v1 b1, IR.CLet n2 r2 v2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && goStrict d eL eR v1 v2
+                  && goStrict (d + 1) (Map.insert (X.nameId n1) d eL) (Map.insert (X.nameId n2) d eR) b1 b2
+              (IR.CLetRec ds1 b1, IR.CLetRec ds2 b2) ->
+                length ds1 == length ds2
+                  && let bindRec (d', eL', eR') ((n1, _, _), (n2, _, _)) =
+                           (d' + 1, Map.insert (X.nameId n1) d' eL', Map.insert (X.nameId n2) d' eR')
+                         (d1, eL1, eR1) = foldl bindRec (d, eL, eR) (zip ds1 ds2)
+                      in all (\((_, r1, v1), (_, r2, v2)) -> IR.eqRuntimeRep r1 r2 && goStrict d1 eL1 eR1 v1 v2) (zip ds1 ds2)
+                           && goStrict d1 eL1 eR1 b1 b2
+              (IR.CCase s1 mb1 r1 as1, IR.CCase s2 mb2 r2 as2) ->
+                IR.eqRuntimeRep r1 r2
+                  && length as1 == length as2
+                  && goStrict d eL eR s1 s2
+                  && bindOpt d eL eR mb1 mb2 (\d' eL' eR' -> all (uncurry (goAlt d' eL' eR')) (zip as1 as2))
+              _ -> False
+            goTop d eL eR a b = case (a, b) of
+              (IR.CLam p1 r1 b1, IR.CLam p2 r2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && goTop (d + 1) (Map.insert (X.nameId p1) d eL) (Map.insert (X.nameId p2) d eR) b1 b2
+              (IR.CLet n1 r1 v1 b1, IR.CLet n2 r2 v2 b2) ->
+                IR.eqRuntimeRep r1 r2
+                  && ( case Map.lookup (H.unpack (X.nameHint n1)) topSignedReps of
+                         Just expectedOuterRep -> goCheckedBoundary expectedOuterRep d eL eR v1 v2
+                         Nothing -> goStrict d eL eR v1 v2
+                     )
+                  && goStrict (d + 1) (Map.insert (X.nameId n1) d eL) (Map.insert (X.nameId n2) d eR) b1 b2
+              (IR.CLetRec ds1 b1, IR.CLetRec ds2 b2) ->
+                length ds1 == length ds2
+                  && let bindRec (d', eL', eR') ((n1, _, _), (n2, _, _)) =
+                           (d' + 1, Map.insert (X.nameId n1) d' eL', Map.insert (X.nameId n2) d' eR')
+                         (d1, eL1, eR1) = foldl bindRec (d, eL, eR) (zip ds1 ds2)
+                         checkRow ((n1, r1, v1), (_, r2, v2)) =
+                           IR.eqRuntimeRep r1 r2
+                             && case Map.lookup (H.unpack (X.nameHint n1)) topSignedReps of
+                               Just expectedOuterRep -> goCheckedBoundary expectedOuterRep d1 eL1 eR1 v1 v2
+                               Nothing -> goStrict d1 eL1 eR1 v1 v2
+                      in all checkRow (zip ds1 ds2) && goStrict d1 eL1 eR1 b1 b2
+              _ -> goStrict d eL eR a b
+         in goTop 0 Map.empty Map.empty left right
+      verifyWith allowBoundary routeCheck label expectDirect ps members = do
+        (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
+        let isDirect = routeCheck ps members low
+            signedSet =
+              if allowBoundary && expectDirect
+                then Set.fromList [H.unpack n | (_, (n, T.Just _, _)) <- members]
+                else Set.empty
+        check ("Wave3 direct " ++ label) expectDirect isDirect
+        actual <- checkedAt (label ++ " actual") (Inference.compileOpenGroupIndexed "w3" ps ds members)
+        reference <- checkedAt (label ++ " reference") (Inference.finishOpenGroup ext (map snd members) low)
+        let topSignedReps =
+              Map.fromList
+                [ (H.unpack (X.nameHint n), X.typeToRep ty)
+                | (n, ty) <- Open.bindings reference
+                , Set.member (H.unpack (X.nameHint n)) signedSet
+                ]
+        check ("Wave3 export " ++ label) True
+          (length (Open.bindings actual) == length (Open.bindings reference)
+            && all (\((_, tA), (_, tR)) -> XT.alphaEq tA tR) (zip (Open.bindings actual) (Open.bindings reference)))
+        unless (alphaEqCore topSignedReps (X.erase (closeFragment reference)) (X.erase (closeFragment actual))) $
+          fail ("Wave3 erased Core mismatch " ++ label
+            ++ "\nREF:\n" ++ H.unpack (Pretty.prettyTerm (Open.body reference))
+            ++ "\nACT:\n" ++ H.unpack (Pretty.prettyTerm (Open.body actual)))
+        _ <- checkedAt (label ++ " checkClosed") (Independent.checkClosed (Open.closedTerm actual))
+        _ <- checkedAt (label ++ " pretty-parse") (XParser.parseTerm (H.literal label) (Pretty.prettyTerm (Open.body actual)))
+        pure actual
+      verifySigned = verifyWith True (\ps ms low -> case Inference.groundIndexedIn T.Nothing ps ms low of T.Right _ -> True; T.Left _ -> False)
+      verifySignedExact = verifyWith False (\ps ms low -> case Inference.groundIndexedIn T.Nothing ps ms low of T.Right _ -> True; T.Left _ -> False)
+      verifyUnsigned = verifyWith True (\ps ms low -> case Inference.unsignedGroundIndexedIn T.Nothing ps ms low of T.Right _ -> True; T.Left _ -> False)
+      verifyRec = verifyWith True (\ps ms low -> case Inference.groundRecursiveDispatchIn (\_ f -> f) T.Nothing ps ms low of T.Right _ -> True; T.Left _ -> False)
+      verifyReject label directFn ps members = do
+        (ext, low) <- checkedAt (label ++ " prepare") (Inference.prepareIndexedGroup ps ds members)
+        case ( directFn ps members low
+             , Inference.compileOpenGroupIndexed "w3err" ps ds members
+             , Inference.finishOpenGroup ext (map snd members) low
+             ) of
+          (T.Left _, T.Left actualErr, T.Left refErr) ->
+            check ("Wave3 error parity " ++ label) (H.unpack refErr) (H.unpack actualErr)
+          _ -> fail ("Wave3 " ++ label ++ " must fail identically on direct decline & ordinary")
+      checkB = T.Binder (V.fromInt 301) "chk"
+      argA = T.Binder (V.fromInt 302) "argA"
+      argB = T.Binder (V.fromInt 303) "argB"
+      recB = T.Binder (V.fromInt 304) "recChk"
+      nArg = T.Binder (V.fromInt 305) "n"
+      intToPairBoolTy = T.SArrow sInt (sPair sBool sBool)
+      intToPairBoolSig = T.SAnnotation [] intToPairBoolTy
+      intToIntTy = T.SArrow sInt sInt
+      intToIntSig = T.SAnnotation [] intToIntTy
+  -- === W3-A1: groundOuterWantedVars (CChecked local wanted evidence & boundaries) ===
+  _ <- verifySigned "w3a1-signed-local-let-multi-same-type" True baseParams
+    [ ( V.fromInt 101
+      , ( "w3a1MultiLet"
+        , T.Just intToPairBoolSig
+        , T.SChecked intToPairBoolTy
+            (lam "n"
+              (T.SLocalLet checkB
+                (T.SLocalLambda argB T.Nothing (app (app gUseEq wantEqScope) (T.SLocalUse argB)))
+                (pair (app (T.SLocalUse checkB) (var "n")) (app (T.SLocalUse checkB) (T.SIntLit 7)))))
+        )
+      )
+    ]
+  _ <- verifySigned "w3a1-signed-local-let-mixed-poly-and-wanted" True baseParams
+    [ ( V.fromInt 102
+      , ( "w3a1MixedPolyWanted"
+        , T.Just intToPairBoolSig
+        , T.SChecked intToPairBoolTy
+            (lam "n"
+              (T.SLocalLet checkB
+                (T.SLocalLambda argA T.Nothing
+                  (T.SLocalLambda argB T.Nothing
+                    (ifExpr (T.SBoolLit True) (app (app gUseEq wantEqScope) (T.SLocalUse argB)) (T.SBoolLit False))))
+                (pair
+                  (app (app (T.SLocalUse checkB) (T.SIntLit 1)) (var "n"))
+                  (app (app (T.SLocalUse checkB) (T.SBoolLit True)) (var "n")))))
+        )
+      )
+    ]
+  _ <- verifySigned "w3a1-signed-local-letrec-multi-same-type" True baseParams
+    [ ( V.fromInt 103
+      , ( "w3a1MultiLetRec"
+        , T.Just intToPairBoolSig
+        , T.SChecked intToPairBoolTy
+            (lam "n"
+              (T.SLocalRec
+                [ ( recB
+                  , T.InferRecursive
+                  , T.SLocalLambda nArg T.Nothing
+                      (T.SLocalLambda argB T.Nothing
+                        (ifExpr (eqInt (T.SLocalUse nArg) (T.SIntLit 0))
+                          (app (app gUseEq wantEqScope) (T.SLocalUse argB))
+                          (app (app (T.SLocalUse recB) (subInt (T.SLocalUse nArg) (T.SIntLit 1))) (T.SLocalUse argB))))
+                  )
+                ]
+                (pair
+                  (app (app (T.SLocalUse recB) (T.SIntLit 1)) (var "n"))
+                  (app (app (T.SLocalUse recB) (T.SIntLit 2)) (T.SIntLit 9)))))
+        )
+      )
+    ]
+  verifyReject "w3a1-signed-unused-wanted-error" (Inference.groundIndexedIn T.Nothing) baseParams
+    [ ( V.fromInt 104
+      , ( "w3a1UnusedWanted"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n"
+              (T.SLocalLet checkB
+                (T.SLocalLambda argB T.Nothing (app (app gUseEq wantEqScope) (T.SLocalUse argB)))
+                (var "n")))
+        )
+      )
+    ]
+  verifyReject "w3a1-signed-conflicting-uses-error" (Inference.groundIndexedIn T.Nothing) baseParams
+    [ ( V.fromInt 105
+      , ( "w3a1ConflictingUses"
+        , T.Just intToPairBoolSig
+        , T.SChecked intToPairBoolTy
+            (lam "n"
+              (T.SLocalLet checkB
+                (T.SLocalLambda argB T.Nothing (app (app gUseEq wantEqScope) (T.SLocalUse argB)))
+                (pair (app (T.SLocalUse checkB) (var "n")) (app (T.SLocalUse checkB) (T.SBoolLit True)))))
+        )
+      )
+    ]
+  verifyReject "w3a1-unsigned-scoped-wanted-decline" (Inference.unsignedGroundIndexedIn T.Nothing) baseParams
+    [ ( V.fromInt 106
+      , ( "w3a1UnsignedScoped"
+        , T.Nothing
+        , lam "n"
+            (T.SLocalLet checkB
+              (T.SLocalLambda argB T.Nothing (app (app gUseEq wantEqScope) (T.SLocalUse argB)))
+              (app (T.SLocalUse checkB) (addInt (var "n") (T.SIntLit 1))))
+        )
+      )
+    ]
+  let deepWantedBody =
+        foldr
+          (\i inner ->
+            let b = T.Binder (V.fromInt (500 + i)) "w"
+             in T.SLocalLet b (T.SIntLit i) (ifExpr (eqInt (T.SLocalUse b) (T.SIntLit 0)) (T.SBoolLit False) inner))
+          (app (app gUseEq wantEqScope) (T.SLocalUse argB))
+          [1 .. 64 :: Prim.Int]
+  _ <- verifySigned "w3a1-deep-outer-wanted-256" True baseParams
+    [ ( V.fromInt 107
+      , ( "w3a1DeepWanted"
+        , T.Just (T.SAnnotation [] (T.SArrow sInt sBool))
+        , T.SChecked (T.SArrow sInt sBool)
+            (lam "n"
+              (T.SLocalLet checkB
+                (T.SLocalLambda argB T.Nothing deepWantedBody)
+                (app (T.SLocalUse checkB) (var "n"))))
+        )
+      )
+    ]
+  -- === W3-A2: compileLocalFileTrialWithNewtypes short-circuit ===
+  openEnv <- checkedAt "w3a2 open env" (Open.environment ds)
+  let bindTrial = Surface.bindIndexedMembersWith (D.occurrenceGlobalIds D.fileLastDeclarationOccurrences)
+      runTrial name ms = Inference.compileLocalFileTrialWithNewtypes S.empty openEnv bindTrial name baseParams ds ms
+  case runTrial "w3a2-short"
+        [ ( V.fromInt 110
+          , ( "w3a2Short"
+            , T.Nothing
+            , lam "n"
+                (T.SLocalLet checkB
+                  (T.SLocalLambda argB T.Nothing (app (app gUseEq wantEqScope) (T.SLocalUse argB)))
+                  (app (T.SLocalUse checkB) (addInt (var "n") (T.SIntLit 1))))
+            )
+          )
+        ] of
+    T.Left msg -> check "Wave3 W3-A2 unsigned local trial short-circuits" "non-ground local evidence" (H.unpack msg)
+    T.Right _ -> fail "Wave3 W3-A2 unsigned non-ground local trial must short-circuit with Left"
+  _ <- checkedAt "w3a2 universal ground unsigned trial succeeds"
+    (runTrial "w3a2-univ"
+      [ ( V.fromInt 111
+        , ( "w3a2Univ"
+          , T.Nothing
+          , lam "n"
+              (T.SLocalLet checkB
+                (T.SLocalLambda argB T.Nothing
+                  (T.SCase (T.SLocalUse argB)
+                    [T.SAlternative (T.SConstructorPattern "MkBuild" [T.Nothing]) (app (app gUseBoxed wantBoxedScope) (T.SLocalUse argB))]))
+                (addInt (var "n") (app (T.SLocalUse checkB) (app (T.SConstructor "MkBuild") (T.SIntLit 1)))))
+          )
+        )
+      ])
+  _ <- checkedAt "w3a2 signed checked trial succeeds"
+    (runTrial "w3a2-signed"
+      [ ( V.fromInt 112
+        , ( "w3a2Signed"
+          , T.Just intToPairBoolSig
+          , T.SChecked intToPairBoolTy
+              (lam "n"
+                (T.SLocalLet checkB
+                  (T.SLocalLambda argB T.Nothing (app (app gUseEq wantEqScope) (T.SLocalUse argB)))
+                  (pair (app (T.SLocalUse checkB) (var "n")) (app (T.SLocalUse checkB) (T.SIntLit 3)))))
+          )
+        )
+      ])
+  -- === W3-B1: groundRootHeadSafe with GroundQuantifiedUse partial / eta-reduced apps ===
+  _ <- verifyUnsigned "w3b1-eta-reduced-multi-forall-import" True baseParams
+    [(V.fromInt 120, ("w3b1Eta", T.Nothing, lam "x" (app gConst2 (var "x"))))]
+  _ <- verifyUnsigned "w3b1-zero-arg-quantified-import" True baseParams
+    [(V.fromInt 121, ("w3b1Bare", T.Nothing, gMapCell))]
+  _ <- verifyUnsigned "w3b1-unanchored-poly-arg-decline" False baseParams
+    [(V.fromInt 122, ("w3b1PolyArg", T.Nothing, lam "x" (app (app gConst2 (var "x")) emptyCell)))]
+  -- === W3-B2: internal phantom type args closing to XBot -> XElim ===
+  _ <- verifySigned "w3b2-signed-phantom-quantified-use" True baseParams
+    [ ( V.fromInt 130
+      , ( "w3b2SignedPhantom"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy (lam "n" (addInt (var "n") (app (app gCellLen emptyCell) emptyCell)))
+        )
+      )
+    ]
+  _ <- verifyUnsigned "w3b2-unsigned-closed-phantom" True baseParams
+    [(V.fromInt 131, ("w3b2ClosedPhantom", T.Nothing, addInt (app (app gCellLen emptyCell) emptyCell) (T.SIntLit 1)))]
+  _ <- verifyUnsigned "w3b2-unsigned-poly-spine-phantom" True baseParams
+    [(V.fromInt 132, ("w3b2PolyPhantom", T.Nothing, lam "x" (pair (var "x") (app (app gCellLen emptyCell) emptyCell))))]
+  _ <- verifySigned "w3b2-higher-kinded-concrete" True baseParams
+    [ ( V.fromInt 133
+      , ( "w3b2HkConcrete"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy (lam "n" (addInt (var "n") (app gHkLen (app (T.SConstructor "MkHK") (cell (T.SIntLit 1))))))
+        )
+      )
+    ]
+  _ <- verifySigned "w3b2-higher-kinded-import-phantom" True baseParams
+    [ ( V.fromInt 135
+      , ( "w3b2HkImportPhantom"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy (lam "n" (addInt (var "n") (app gHkLen gHkEmpty)))
+        )
+      )
+    ]
+  _ <- verifySigned "w3b2-higher-kinded-ctor-phantom-decline" False baseParams
+    [ ( V.fromInt 136
+      , ( "w3b2HkCtorPhantom"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy (lam "n" (addInt (var "n") (app gHkLen (T.SConstructor "EmptyHK"))))
+        )
+      )
+    ]
+  verifyReject "w3b2-phantom-wanted-decline" (Inference.groundIndexedIn T.Nothing) baseParams
+    [ ( V.fromInt 134
+      , ( "w3b2PhantomWanted"
+        , T.Just (T.SAnnotation [] (T.SArrow sInt sBool))
+        , T.SChecked (T.SArrow sInt sBool)
+            (lam "n" (T.SLocalLet checkB (app gUseEq wantEqScope) (T.SBoolLit True)))
+        )
+      )
+    ]
+  -- Polymorphic mutual components must fall back as a unit.
+  let sEntry = V.fromInt 140
+      sPeerA = V.fromInt 141
+      sPeerB = V.fromInt 142
+      gEntry = T.SGlobal sEntry "w3cEntry"
+      gPeerA = T.SGlobal sPeerA "peerA"
+      gPeerB = T.SGlobal sPeerB "peerB"
+      entryTy = T.SArrow sInt (sPair (sCell sInt) (sCell sBool))
+      entrySig = T.SAnnotation [] entryTy
+      sccGuard body =
+        ifExpr (eqInt (var "k") (T.SIntLit (-99)))
+          (T.SCase (app gEntry (T.SIntLit 0)) [T.SAlternative (T.SDefaultPattern T.Nothing) body])
+          body
+  _ <- verifyRec "w3c-mixed-scc-poly-mutual-peers" False baseParams
+    [ ( sEntry
+      , ( "w3cEntry"
+        , T.Just entrySig
+        , T.SChecked entryTy
+            (lam "n"
+              (ifExpr (eqInt (var "n") (T.SIntLit 0))
+                (pair (cell (T.SIntLit 0)) (cell (T.SBoolLit False)))
+                (pair
+                  (app (app gPeerA (var "n")) (cell (T.SIntLit 1)))
+                  (app (app gPeerB (var "n")) (cell (T.SBoolLit True))))))
+        )
+      )
+    , ( sPeerA
+      , ( "peerA"
+        , T.Nothing
+        , lam "k" (lam "xs"
+            (ifExpr (eqInt (var "k") (T.SIntLit 0))
+              (sccGuard (var "xs"))
+              (app (app gPeerB (subInt (var "k") (T.SIntLit 1))) (var "xs"))))
+        )
+      )
+    , ( sPeerB
+      , ( "peerB"
+        , T.Nothing
+        , lam "k" (lam "xs"
+            (ifExpr (eqInt (var "k") (T.SIntLit 0))
+              (var "xs")
+              (app (app gPeerA (subInt (var "k") (T.SIntLit 1))) (var "xs"))))
+        )
+      )
+    ]
+  -- W3-C shadowing: peerA binds local let/case shadowing peerB's hint while calling real peerB outside,
+  -- plus direct instantiateLocalPeers exact-XName-ID shadowing at XAbs, XLet, XLetRec, and XCase patterns.
+  let shadB = T.Binder (V.fromInt 320) "peerB"
+      gShadowEntry = T.SGlobal sEntry "w3cShadowEntry"
+  _ <- verifyRec "w3c-poly-mutual-peers-value-shadowing" False baseParams
+    [ ( sEntry
+      , ( "w3cShadowEntry"
+        , T.Just entrySig
+        , T.SChecked entryTy
+            (lam "n"
+              (ifExpr (eqInt (var "n") (T.SIntLit 0))
+                (pair (cell (T.SIntLit 0)) (cell (T.SBoolLit False)))
+                (pair
+                  (app (app gPeerA (var "n")) (cell (T.SIntLit 2)))
+                  (app (app gPeerB (var "n")) (cell (T.SBoolLit False))))))
+        )
+      )
+    , ( sPeerA
+      , ( "peerA"
+        , T.Nothing
+        , lam "k" (lam "xs"
+            (T.SLocalLet shadB (var "xs")
+              (ifExpr (eqInt (var "k") (T.SIntLit 0))
+                (T.SCase (T.SLocalUse shadB)
+                  [ T.SAlternative (T.SConstructorPattern "Empty" []) emptyCell
+                  , T.SAlternative (T.SConstructorPattern "Cell" [T.Just "peerB"]) (cell (var "peerB"))
+                  ])
+                (app (app gPeerB (subInt (var "k") (T.SIntLit 1))) (var "xs")))))
+        )
+      )
+    , ( sPeerB
+      , ( "peerB"
+        , T.Nothing
+        , lam "k" (lam "xs"
+            (ifExpr (eqInt (var "k") (T.SIntLit 0))
+              (ifExpr (eqInt (var "k") (T.SIntLit (-99)))
+                (T.SCase (app gShadowEntry (T.SIntLit 0)) [T.SAlternative (T.SDefaultPattern T.Nothing) (var "xs")])
+                (var "xs"))
+              (app (app gPeerA (subInt (var "k") (T.SIntLit 1))) (var "xs"))))
+        )
+      )
+    ]
+  do
+    let pA = T.XName 1 "peerA"
+        pB = T.XName 2 "peerB"
+        proofA = X.typeApplication (T.XVar a0)
+        proofB = X.typeApplication (T.XVar a1)
+        peers = M.insert X.compareName pB proofB (M.insert X.compareName pA proofA M.empty)
+        rew = Inference.instantiateLocalPeers peers
+        hasInst t = case t of
+          T.XTypeApp (T.XVarTerm _) _ -> True
+          _ -> False
+    case rew (T.XApp (T.XAbs pA xInt (T.XVarTerm pA)) (T.XVarTerm pA)) of
+      T.XApp (T.XAbs _ _ inner) outer -> do
+        check "Wave3 instantiateLocalPeers XAbs shadows inner peer" False (hasInst inner)
+        check "Wave3 instantiateLocalPeers XAbs instantiates outer peer" True (hasInst outer)
+      _ -> fail "Wave3 instantiateLocalPeers XAbs shape changed"
+    case rew (T.XLet pA (T.XVarTerm pA) (T.XApp (T.XVarTerm pA) (T.XVarTerm pB))) of
+      T.XLet _ rhs (T.XApp b1 b2) -> do
+        check "Wave3 instantiateLocalPeers XLet instantiates RHS peer" True (hasInst rhs)
+        check "Wave3 instantiateLocalPeers XLet shadows bound peer in body" False (hasInst b1)
+        check "Wave3 instantiateLocalPeers XLet instantiates unshadowed peer in body" True (hasInst b2)
+      _ -> fail "Wave3 instantiateLocalPeers XLet shape changed"
+    case rew (T.XLetRec [(pA, xInt, T.XApp (T.XVarTerm pA) (T.XVarTerm pB))] (T.XApp (T.XVarTerm pA) (T.XVarTerm pB))) of
+      T.XLetRec [(_, _, T.XApp r1 r2)] (T.XApp b1 b2) -> do
+        check "Wave3 instantiateLocalPeers XLetRec shadows peer in RHS" False (hasInst r1)
+        check "Wave3 instantiateLocalPeers XLetRec instantiates other peer in RHS" True (hasInst r2)
+        check "Wave3 instantiateLocalPeers XLetRec shadows peer in body" False (hasInst b1)
+        check "Wave3 instantiateLocalPeers XLetRec instantiates other peer in body" True (hasInst b2)
+      _ -> fail "Wave3 instantiateLocalPeers XLetRec shape changed"
+    case rew (T.XCase (T.XVarTerm pA) xInt [T.XAlternative (T.XConstructorPattern "Cell" [T.Just pA]) (T.XApp (T.XVarTerm pA) (T.XVarTerm pB))]) of
+      T.XCase scrut _ [T.XAlternative _ (T.XApp a1' a2')] -> do
+        check "Wave3 instantiateLocalPeers XCase instantiates scrutinee peer" True (hasInst scrut)
+        check "Wave3 instantiateLocalPeers XCase shadows pattern-bound peer" False (hasInst a1')
+        check "Wave3 instantiateLocalPeers XCase instantiates unshadowed peer in alt" True (hasInst a2')
+      _ -> fail "Wave3 instantiateLocalPeers XCase shape changed"
+  -- W3-C nested XTypeAbs inside polymorphic mutual peer + deep 64-chain peer call.
+  let innerB = T.Binder (V.fromInt 321) "innerWrap"
+      zB = T.Binder (V.fromInt 322) "z"
+      gNestedEntry = T.SGlobal sEntry "w3cNestedEntry"
+      deepPeerBody =
+        foldr
+          (\i acc ->
+            let lb = T.Binder (V.fromInt (800 + i)) "step"
+             in T.SLocalLet lb (T.SIntLit i) (ifExpr (eqInt (T.SLocalUse lb) (T.SIntLit (-1))) (var "xs") acc))
+          (app (app gPeerB (subInt (var "k") (T.SIntLit 1))) (var "xs"))
+          [1 .. 64 :: Prim.Int]
+  _ <- verifyRec "w3c-poly-mutual-peers-nested-xtypeabs-and-deep-64" False baseParams
+    [ ( sEntry
+      , ( "w3cNestedEntry"
+        , T.Just entrySig
+        , T.SChecked entryTy
+            (lam "n"
+              (ifExpr (eqInt (var "n") (T.SIntLit 0))
+                (pair (cell (T.SIntLit 0)) (cell (T.SBoolLit False)))
+                (pair
+                  (app (app gPeerA (var "n")) (cell (T.SIntLit 3)))
+                  (app (app gPeerB (var "n")) (cell (T.SBoolLit True))))))
+        )
+      )
+    , ( sPeerA
+      , ( "peerA"
+        , T.Nothing
+        , lam "k" (lam "xs"
+            (T.SLocalLet innerB (T.SLocalLambda zB T.Nothing (pair (T.SLocalUse zB) (T.SLocalUse zB)))
+              (T.SCase (app (T.SLocalUse innerB) (T.SIntLit 1))
+                [ T.SAlternative (T.SConstructorPattern "Pair" [T.Just "p", T.Nothing])
+                    (T.SCase (app (T.SLocalUse innerB) (T.SBoolLit True))
+                      [ T.SAlternative (T.SConstructorPattern "Pair" [T.Nothing, T.Just "q"])
+                          (ifExpr (eqInt (addInt (var "k") (var "p")) (T.SIntLit 0))
+                            (ifExpr (var "q") (var "xs") (var "xs"))
+                            deepPeerBody)
+                      ])
+                ])))
+        )
+      )
+    , ( sPeerB
+      , ( "peerB"
+        , T.Nothing
+        , lam "k" (lam "xs"
+            (ifExpr (eqInt (var "k") (T.SIntLit 0))
+              (ifExpr (eqInt (var "k") (T.SIntLit (-99)))
+                (T.SCase (app gNestedEntry (T.SIntLit 0)) [T.SAlternative (T.SDefaultPattern T.Nothing) (var "xs")])
+                (var "xs"))
+              (app (app gPeerA (subInt (var "k") (T.SIntLit 1))) (var "xs"))))
+        )
+      )
+    ]
+  -- A peer calling another with more type variables also falls back.
+  let gSubsetEntry = T.SGlobal sEntry "w3cSubsetEntry"
+  _ <- verifyRec "w3c-poly-mutual-peer-var-subset-decline" False baseParams
+    [ ( sEntry
+      , ( "w3cSubsetEntry"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n"
+              (ifExpr (eqInt (var "n") (T.SIntLit 0))
+                (T.SIntLit 0)
+                (T.SCase (app (app gPeerA (T.SIntLit 1)) (cell (T.SBoolLit True)))
+                  [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "x", T.Nothing]) (addInt (var "n") (var "x"))])))
+        )
+      )
+    , ( sPeerA
+      , ( "peerA"
+        , T.Nothing
+        , lam "a" (lam "b" (pair (app gPeerB (var "a")) (var "b")))
+        )
+      )
+    , ( sPeerB
+      , ( "peerB"
+        , T.Nothing
+        , lam "a"
+            (ifExpr (eqInt (app gSubsetEntry (T.SIntLit 0)) (T.SIntLit (-1)))
+              (var "a")
+              (T.SCase (app (app gPeerA (var "a")) emptyCell)
+                [T.SAlternative (T.SConstructorPattern "Pair" [T.Just "x", T.Nothing]) (var "x")]))
+        )
+      )
+    ]
+  -- W3-B1 negative: bare quantified result (f 0 and \x -> f x where f :: forall a b. a -> b)
+  -- must decline to ordinary inference so Elaborate produces XBot rather than forall b. b.
+  let sDiv = V.fromInt 19
+      divScheme = T.XForall a0 T.XBot (T.XForall a1 T.XBot (T.XArrow (T.XVar a0) (T.XVar a1)))
+      divParams = (sDiv, "divFun", divScheme) : baseParams
+      gDiv = T.SGlobal sDiv "divFun"
+  divFrag <- verifyUnsigned "w3b1-bare-quantified-result-decline" False divParams
+    [(V.fromInt 55, ("w3b1DivApp", T.Nothing, app gDiv (T.SIntLit 0)))]
+  case Open.bindings divFrag of
+    [(_, divTy)] -> check "Wave3 w3b1-bare-quantified-result is XBot" True (XT.alphaEq T.XBot divTy)
+    _ -> fail "Wave3 w3b1-bare-quantified-result expected singleton binding"
+  _ <- verifyUnsigned "w3b1-bare-quantified-lambda-result-decline" False divParams
+    [(V.fromInt 55, ("w3b1DivLam", T.Nothing, lam "x" (app gDiv (var "x"))))]
+  -- An unanchored polymorphic argument (f polyId) in mutual peers.
+  let gUnanchoredEntry = T.SGlobal sEntry "w3cUnanchoredEntry"
+  _ <- verifyRec "w3c-poly-mutual-unanchored-decline" False baseParams
+    [ ( sEntry
+      , ( "w3cUnanchoredEntry"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n"
+              (ifExpr (eqInt (var "n") (T.SIntLit 0))
+                (T.SIntLit 0)
+                (app (app gPeerA (lam "h" (app (var "h") (var "n")))) (T.SIntLit 0))))
+        )
+      )
+    , ( sPeerA
+      , ( "peerA"
+        , T.Nothing
+        , lam "f" (lam "k"
+            (ifExpr (eqInt (var "k") (T.SIntLit 0))
+              (app (var "f") gId)
+              (app (app gPeerB (var "f")) (subInt (var "k") (T.SIntLit 1)))))
+        )
+      )
+    , ( sPeerB
+      , ( "peerB"
+        , T.Nothing
+        , lam "f" (lam "k"
+            (ifExpr (eqInt (var "k") (T.SIntLit 0))
+              (addInt (app gUnanchoredEntry (T.SIntLit 0)) (app (var "f") gId))
+              (app (app gPeerA (var "f")) (subInt (var "k") (T.SIntLit 1)))))
+        )
+      )
+    ]
+  -- === Wave-3A R2 regressions (P0-1 nested SChecked owner escape, P0-2 mixed SCC outer wanted,
+  --     Bonus-4 top-level outer wanted, P1-3 closed phantom SAnn RepInt/RepPtr, P2-4 lazy shadowing tail) ===
+  let hB = T.Binder (V.fromInt 401) "h"
+      zOuterB = T.Binder (V.fromInt 402) "zOuter"
+      chkOuterB = T.Binder (V.fromInt 403) "chkOuter"
+      bOuterB = T.Binder (V.fromInt 404) "bOuter"
+      kAnnB = T.Binder (V.fromInt 405) "kAnn"
+      mkBuild x = app (T.SConstructor "MkBuild") x
+      wBuild bExpr =
+        T.SCase bExpr
+          [ T.SAlternative (T.SConstructorPattern "MkBuild" [T.Nothing])
+              (app (app gUseBoxed wantBoxedScope) bExpr)
+          ]
+      -- P0-1: nested SChecked pins CWantedScope to outer root across chk AND outer h.
+      nestedCheckedBody call2 =
+        T.SLocalLet hB
+          (T.SLocalLambda zOuterB T.Nothing
+            (T.SChecked sInt
+              (T.SLocalLet chkOuterB
+                (T.SLocalLambda bOuterB T.Nothing (wBuild (T.SLocalUse bOuterB)))
+                (addInt (app (T.SLocalUse chkOuterB) (T.SLocalUse zOuterB)) (app (T.SLocalUse chkOuterB) (T.SLocalUse zOuterB))))))
+          (addInt (app (T.SLocalUse hB) (mkBuild (T.SIntLit 1))) (app (T.SLocalUse hB) (mkBuild call2)))
+      signedOuterWantedBody call2 =
+        T.SChecked sInt
+          (T.SLocalLet hB
+            (T.SLocalLambda zOuterB T.Nothing
+              (T.SLocalLet chkOuterB
+                (T.SLocalLambda bOuterB T.Nothing (wBuild (T.SLocalUse bOuterB)))
+                (addInt (app (T.SLocalUse chkOuterB) (T.SLocalUse zOuterB)) (app (T.SLocalUse chkOuterB) (T.SLocalUse zOuterB)))))
+            (addInt (app (T.SLocalUse hB) (mkBuild (T.SIntLit 1))) (app (T.SLocalUse hB) (mkBuild call2))))
+      wrapLetK bodyExpr =
+        T.SLocalLet kAnnB
+          (T.SAnn (T.SIntLit 1) (T.SAnnotation [] sInt))
+          (addInt (T.SLocalUse kAnnB) bodyExpr)
+  verifyReject "w3a1-nested-schecked-outer-wanted-reject" (Inference.unsignedGroundIndexedIn T.Nothing) baseParams
+    [(V.fromInt 201, ("w3a1NestedCheckedBad", T.Nothing, nestedCheckedBody (T.SBoolLit True)))]
+  -- Inner SChecked and inner SAnn emit exact GroundCoerce identity coercions
+  -- matching Constraint.hs / Elaborate.hs strictly (including RuntimeRep RepPtr vs RepInt).
+  _ <- verifyUnsigned "w3a1-nested-schecked-same-parity" True baseParams
+    [(V.fromInt 202, ("w3a1NestedCheckedSame", T.Nothing, nestedCheckedBody (T.SIntLit 2)))]
+  _ <- verifyUnsigned "w3a1-nested-schecked-sann-parity" True baseParams
+    [(V.fromInt 204, ("w3a1NestedCheckedSAnn", T.Nothing, wrapLetK (nestedCheckedBody (T.SIntLit 2))))]
+  -- Top-level signed SChecked outer-wanted stays monomorphic on direct path with strict Core parity.
+  _ <- verifySigned "w3a1-signed-outer-wanted-same-type" True baseParams
+    [(V.fromInt 205, ("w3a1SignedOuterSame", T.Just (T.SAnnotation [] sInt), signedOuterWantedBody (T.SIntLit 2)))]
+  verifyReject "w3a1-signed-outer-wanted-reject" (Inference.groundIndexedIn T.Nothing) baseParams
+    [(V.fromInt 206, ("w3a1SignedOuterBad", T.Just (T.SAnnotation [] sInt), signedOuterWantedBody (T.SBoolLit True)))]
+  -- R3 P1: signed W3-B2 phantom entry with inner SAnn emits GroundCoerce (strict RepPtr parity on direct path),
+  -- while undirected inner scalar lambda still declines for strict RepPtr parity.
+  _ <- verifySigned "w3b2-signed-phantom-sann-rep-parity" True baseParams
+    [ ( V.fromInt 207
+      , ( "w3b2SignedPhantomSAnn"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n" (addInt (var "n") (wrapLetK (app (app gCellLen emptyCell) emptyCell))))
+        )
+      )
+    ]
+  _ <- verifySigned "w3b2-signed-phantom-inner-scalar-lam-parity" False baseParams
+    [ ( V.fromInt 208
+      , ( "w3b2SignedPhantomScalarLam"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n" (addInt (app (lam "unusedY" (var "n")) (T.SIntLit 1)) (app (app gCellLen emptyCell) emptyCell)))
+        )
+      )
+    ]
+  -- The argument to a checked call is still inferred independently.
+  -- A later application or annotation must not specialize its pointer binder.
+  let lateAnn = app (T.SAnn (lam "x" (T.SIntLit 1)) intToIntSig) (T.SIntLit 2)
+      phantomLen = app (app gCellLen emptyCell) emptyCell
+      lateLet = T.SLocalLet hB (lam "x" (T.SIntLit 1)) (addInt phantomLen (app (T.SLocalUse hB) (T.SIntLit 1)))
+      signedInt name expr = (name, T.Just (T.SAnnotation [] sInt), T.SChecked sInt expr)
+      takeFn = V.fromInt 217
+      takeParams = (takeFn, "takeFn", T.XArrow (T.XArrow xInt xInt) xInt) : baseParams
+      lateArg = app (T.SGlobal takeFn "takeFn") (lam "x" (var "x"))
+  -- A checked local can admit the entire declaration. Its siblings and
+  -- the exported binding must retain the graph route's representations.
+  let admitted = nestedCheckedBody (T.SIntLit 2)
+      sibling = app (lam "unusedY" (T.SIntLit 7)) (T.SIntLit 1)
+      selfA1 = V.fromInt 232
+      loopA1 branch = lam "n"
+        (ifExpr (eqInt (var "n") (T.SIntLit 0))
+          (addInt admitted branch)
+          (app (T.SGlobal selfA1 "a1Loop") (subInt (var "n") (T.SIntLit 1))))
+  -- Directed parameters are let-bound to a coerced value. An ordinary
+  -- user alias must therefore see the graph's pointer representation.
+  let arrowAlias name e =
+        (name, T.Just intToIntSig, T.SChecked intToIntTy
+          (lam "n" (T.SLocalLet kAnnB (var "n") (addInt (T.SLocalUse kAnnB) e))))
+  _ <- verifySignedExact "a1SignedArrowAlias" True baseParams
+    [(V.fromInt 235, arrowAlias "a1Arrow" admitted)]
+  _ <- verifySignedExact "b2SignedArrowAlias" True baseParams
+    [(V.fromInt 236, arrowAlias "b2Arrow" phantomLen)]
+  -- Both directions of a mixed SCC must use the graph. On decline
+  -- verifyRec compares every binder and representation with Map.empty.
+  let sSlot = V.fromInt 237
+      pSlot = V.fromInt 238
+      gS = T.SGlobal sSlot "s"
+      gP = T.SGlobal pSlot "p"
+      recur x peer = lam x
+        (ifExpr (eqInt (var x) (T.SIntLit 0)) phantomLen
+          (app peer (subInt (var x) (T.SIntLit 1))))
+  _ <- verifyRec "mixed-signed-phantom-forwarder" False baseParams
+    [ (sSlot, ("s", T.Just intToIntSig, T.SChecked intToIntTy (recur "n" gP)))
+    , (pSlot, ("p", T.Nothing, lam "x" (app gS (var "x"))))
+    ]
+  _ <- verifyRec "mixed-unsigned-phantom-alias" False baseParams
+    [ (sSlot, arrowAlias "s" (app gP (var "n")))
+    , (pSlot, ("p", T.Nothing, recur "x" gS))
+    ]
+  _ <- verifySigned "a1StrictScalar" True baseParams
+    [(V.fromInt 230, signedInt "a1StrictScalar" (addInt admitted (T.SIntLit 1)))]
+  _ <- verifyUnsigned "a1Sibling" False baseParams
+    [(V.fromInt 231, ("a1Sibling", T.Nothing, addInt admitted sibling))]
+  _ <- verifyRec "a1SiblingRec" False baseParams
+    [(selfA1, ("a1Loop", T.Nothing, loopA1 sibling))]
+  _ <- verifyRec "a1SafeRec" False baseParams
+    [(selfA1, ("a1Loop", T.Nothing, loopA1 (T.SIntLit 7)))]
+  _ <- verifySigned "a1SiblingInLet" False baseParams
+    [(V.fromInt 233, signedInt "a1Let" (addInt admitted
+      (T.SLocalLet kAnnB (lam "unused" (T.SIntLit 7)) (app (T.SLocalUse kAnnB) (T.SIntLit 1)))))]
+  _ <- verifySigned "a1SiblingImported" False takeParams
+    [(V.fromInt 234, signedInt "a1Imported" (addInt admitted lateArg))]
+  _ <- verifyUnsigned "w3a-late-sann-lambda-decline" False baseParams
+    [(V.fromInt 213, ("lateAnn", T.Nothing, lateAnn))]
+  _ <- verifySigned "w3a-signed-late-sann-lambda-decline" False baseParams
+    [(V.fromInt 214, signedInt "lateSigned" lateAnn)]
+  _ <- verifySigned "w3b2-late-let-phantom-decline" False baseParams
+    [(V.fromInt 215, signedInt "lateLet" lateLet)]
+  _ <- verifySigned "w3b2-late-argument-phantom-decline" False takeParams
+    [(V.fromInt 216, signedInt "lateArg" (addInt phantomLen lateArg))]
+  _ <- verifySigned "w3b2-late-let-in-phantom-function-decline" False baseParams
+    [(V.fromInt 219, ("lateLocal", T.Just intToIntSig, T.SChecked intToIntTy (lam "z" lateLet)))]
+  _ <- verifySigned "w3b2-phantom-scalar-export-decline" False baseParams
+    [(V.fromInt 220, signedInt "scalarExport" (addInt phantomLen (T.SIntLit 1)))]
+  _ <- verifySigned "w3b2-late-imported-argument-phantom-decline" False takeParams
+    [(V.fromInt 221, ("lateArgFn", T.Just intToIntSig, T.SChecked intToIntTy (lam "z" (addInt phantomLen lateArg))))]
+  _ <- verifySigned "w3a-nested-checked-declaration" True baseParams
+    [(V.fromInt 218, signedInt "nestedCheck" (T.SChecked sInt (T.SIntLit 1)))]
+  -- Inner SChecked function and annotated lambda emit exact directed coercion lets (strict Core parity).
+  _ <- verifySigned "w3a-inner-checked-lambda-signed-parity" True baseParams
+    [ ( V.fromInt 209
+      , ( "w3aInnerCheckedLamSigned"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n"
+              (addInt
+                (app (T.SChecked intToIntTy (lam "x" (addInt (var "x") (T.SIntLit 1)))) (var "n"))
+                (app (T.SLam "y" (T.Just (T.SAnnotation [] sInt)) (addInt (var "y") (T.SIntLit 2))) (var "n"))))
+        )
+      )
+    ]
+  _ <- verifyUnsigned "w3a-inner-checked-lambda-unsigned-parity" True baseParams
+    [ ( V.fromInt 212
+      , ( "w3aInnerCheckedLamUnsigned"
+        , T.Nothing
+        , addInt
+            (app (T.SChecked intToIntTy (lam "x" (addInt (var "x") (T.SIntLit 1)))) (T.SIntLit 3))
+            (app (T.SLam "y" (T.Just (T.SAnnotation [] sInt)) (addInt (var "y") (T.SIntLit 2))) (T.SIntLit 4))
+        )
+      )
+    ]
+  _ <- verifyUnsigned "w3a1-local-let-without-schecked-poly" True baseParams
+    [ ( V.fromInt 203
+      , ( "w3a1LocalNoChecked"
+        , T.Nothing
+        , T.SLocalLet hB
+            (T.SLocalLambda zOuterB T.Nothing
+              (T.SLocalLet chkOuterB
+                (T.SLocalLambda bOuterB T.Nothing (wBuild (T.SLocalUse bOuterB)))
+                (addInt (app (T.SLocalUse chkOuterB) (T.SLocalUse zOuterB)) (app (T.SLocalUse chkOuterB) (T.SLocalUse zOuterB)))))
+            (addInt (app (T.SLocalUse hB) (mkBuild (T.SIntLit 1))) (app (T.SLocalUse hB) (mkBuild (T.SBoolLit True))))
+        )
+      )
+    ]
+  -- P0-2: mixed SCC with top-level DeclRef CWantedScope must NOT generalize outer-owned variable.
+  let sOuterEntry = V.fromInt 210
+      sOuterPeer = V.fromInt 211
+      gOuterEntry = T.SGlobal sOuterEntry "w3cOuterEntry"
+      gOuterPeer = T.SGlobal sOuterPeer "w3cOuterPeer"
+  verifyReject "w3c-mixed-scc-outer-wanted-reject" (Inference.groundRecursiveDispatchIn (\_ f -> f) T.Nothing) baseParams
+    [ ( sOuterEntry
+      , ( "w3cOuterEntry"
+        , T.Just intToIntSig
+        , T.SChecked intToIntTy
+            (lam "n" (addInt (app gOuterPeer (mkBuild (var "n"))) (app gOuterPeer (mkBuild (T.SBoolLit True)))))
+        )
+      )
+    , ( sOuterPeer
+      , ( "w3cOuterPeer"
+        , T.Nothing
+        , lam "b"
+            (T.SCase (var "b")
+              [ T.SAlternative (T.SConstructorPattern "MkBuild" [T.Nothing])
+                  (ifExpr (T.SBoolLit True)
+                    (app (app gUseBoxed wantBoxedScope) (var "b"))
+                    (addInt (app gOuterPeer (var "b")) (app gOuterEntry (T.SIntLit 0))))
+              ])
+        )
+      )
+    ]
+  -- Bonus-4: top-level unsigned singleton CWantedScope attaches to outer root (Build bot -> Int, not forall s).
+  topWantedFrag <- verifyUnsigned "w3a1-top-level-unsigned-outer-wanted-decline" False baseParams
+    [(V.fromInt 215, ("w3a1TopWanted", T.Nothing, lam "b" (wBuild (var "b"))))]
+  case Open.bindings topWantedFrag of
+    [(_, twTy)] -> check "Wave3 top-level outer wanted is Build bot -> Int" True (XT.alphaEq (T.XArrow (xBuild T.XBot) xInt) twTy)
+    _ -> fail "Wave3 top-level outer wanted expected singleton binding"
+  -- P1-3: closed phantom admission must preserve SAnn identity coercion RuntimeRep (RepPtr vs RepInt).
+  _ <- verifyUnsigned "w3b2-closed-phantom-sann-rep-parity" False baseParams
+    [ ( V.fromInt 220
+      , ( "w3b2ClosedPhantomSAnn"
+        , T.Nothing
+        , T.SLocalLet kAnnB
+            (T.SAnn (T.SIntLit 1) (T.SAnnotation [] sInt))
+            (addInt (app (app gCellLen emptyCell) emptyCell) (T.SLocalUse kAnnB))
+        )
+      )
+    ]
+  let sSelfSAnn = V.fromInt 221
+      gSelfSAnn = T.SGlobal sSelfSAnn "w3b2SccClosedSAnn"
+  _ <- verifyRec "w3b2-scc-closed-phantom-sann-rep-parity" False baseParams
+    [ ( sSelfSAnn
+      , ( "w3b2SccClosedSAnn"
+        , T.Nothing
+        , lam "n"
+            (T.SLocalLet kAnnB
+              (T.SAnn (T.SIntLit 1) (T.SAnnotation [] sInt))
+              (ifExpr (eqInt (var "n") (T.SIntLit 0))
+                (addInt (app (app gCellLen emptyCell) emptyCell) (T.SLocalUse kAnnB))
+                (app gSelfSAnn (subInt (var "n") (T.SIntLit 1)))))
+        )
+      )
+    ]
+  -- P2-4: instantiateLocalPeers short-circuits once targets become empty without forcing shadowed list tails.
+  do
+    let selfName = T.XName 99 "selfPeer"
+        singlePeer = M.singleton selfName (X.typeApplication (T.XVar a0))
+        lazyLetRec = T.XLetRec ((selfName, T.XBot, T.XIntTerm 0) : error "tail") (T.XIntTerm 1)
+        lazyPattern = T.XCase (T.XIntTerm 0) T.XBot [T.XAlternative (T.XConstructorPattern "K" (T.Just selfName : error "tail")) (T.XVarTerm selfName)]
+    case Inference.instantiateLocalPeers singlePeer lazyLetRec of
+      T.XLetRec _ (T.XIntTerm 1) -> pure ()
+      _ -> fail "Wave3 instantiateLocalPeers lazy XLetRec tail changed shape"
+    case Inference.instantiateLocalPeers singlePeer lazyPattern of
+      T.XCase (T.XIntTerm 0) _ [T.XAlternative _ (T.XVarTerm n)] ->
+        check "Wave3 instantiateLocalPeers lazy XCase pattern preserves shadowed var" True (X.equalName selfName n)
+      _ -> fail "Wave3 instantiateLocalPeers lazy XCase pattern changed shape"
+  pure ()
+
 main = do
   unsignedParameterSpineChecks
   groundSccAndLocalChecks
+  wave3GroundChecks
   listFlattenChecks
   extendedDeclarationRows
   OptimizationCrates.run

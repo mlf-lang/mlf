@@ -508,7 +508,8 @@ compileFileGroupWithNewtypes newtypes groundOnly = compileFileGroupRoutingWithNe
 -- Only the crate runner's speculative local-evidence transaction uses
 -- this callback. Public file checking retains its full diagnostic replay.
 compileLocalFileTrialWithNewtypes newtypes env =
-  compileIndexedRoutingInWithNewtypes
+  compileIndexedRoutingWithLocalTrial
+    True
     newtypes
     (\_ fragment -> fragment)
     (Just env)
@@ -527,10 +528,12 @@ compileIndexedInWithNewtypes newtypes = compileIndexedRoutingInWithNewtypes newt
 
 compileIndexedRoutingIn = compileIndexedRoutingInWithNewtypes S.empty
 
-compileIndexedRoutingInWithNewtypes newtypes report known finish bindMembers name parameters datatypes members =
+compileIndexedRoutingInWithNewtypes = compileIndexedRoutingWithLocalTrial False
+
+compileIndexedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish bindMembers name parameters datatypes members =
   case signedApplicationGroupIn known parameters datatypes members of
     Right fragment -> Right (report IndexedSpecialized fragment)
-    Left _ -> compileElaboratedRoutingInWithNewtypes newtypes report known finish bindMembers parameters datatypes members
+    Left _ -> compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish bindMembers parameters datatypes members
 
 compileElaboratedGroup = compileElaboratedGroupWith Surface.bindIndexedMembers
 
@@ -542,7 +545,9 @@ compileElaboratedIn = compileElaboratedRoutingIn (\_ fragment -> fragment)
 
 compileElaboratedRoutingIn = compileElaboratedRoutingInWithNewtypes S.empty
 
-compileElaboratedRoutingInWithNewtypes newtypes report known finish bindMembers parameters datatypes members = do
+compileElaboratedRoutingInWithNewtypes = compileElaboratedRoutingWithLocalTrial False
+
+compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish bindMembers parameters datatypes members = do
   (externalTypes, lowered) <- prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members
   case monomorphicIndexedIn known parameters members lowered of
     Right fragment -> Right (report IndexedSpecialized fragment)
@@ -554,9 +559,15 @@ compileElaboratedRoutingInWithNewtypes newtypes report known finish bindMembers 
           Right fragment -> Right (report IndexedSignedGround fragment)
           Left _ -> case groundRecursiveDispatchIn report known parameters members lowered of
             Right result -> Right result
-            Left _ -> case unsignedGroundIndexedIn known parameters members lowered of
-              Right fragment -> Right (report IndexedSpecialized fragment)
-              Left _ -> mapEither (report IndexedOrdinary) (finish parameters externalTypes (map snd members) lowered)
+            Left recErr ->
+              if shortCircuitLocal && eqString recErr "evidence depends on a quantified local type"
+                then Left "non-ground local evidence"
+                else case unsignedGroundIndexedIn known parameters members lowered of
+                  Right fragment -> Right (report IndexedSpecialized fragment)
+                  Left ugErr ->
+                    if shortCircuitLocal && eqString ugErr "evidence depends on a quantified local type"
+                      then Left "non-ground local evidence"
+                      else mapEither (report IndexedOrdinary) (finish parameters externalTypes (map snd members) lowered)
 
 -- A closed simply typed lambda spine checks against its declared arrows.
 -- Obtain the export's forall order from the signature graph itself: flexible
@@ -1048,7 +1059,20 @@ data GroundState = GroundState Int (IntMap GroundType) (IntMap Int) Int
 -- to the result. The wrapper, if present, must contain exactly that variable.
 data GroundParameter = GroundBare | GroundWrapped String
 
-data GroundEvidence = GroundEvidence (GroundState -> [(XTyVar, GroundType)] -> Either String XComputation)
+data GroundEvidence
+  = GroundEvidence
+      ( GroundState ->
+        [(XTyVar, GroundType)] ->
+        Either String XComputation
+      )
+
+data GroundEvidencePlan
+  = GroundEvidencePlan
+      ( (GroundState -> GroundType -> Either String XType) ->
+        GroundState ->
+        [(XTyVar, GroundType)] ->
+        Either String XComputation
+      )
 
 data GroundLetPolicy
   = GroundMonomorphicLets
@@ -1059,6 +1083,7 @@ data GroundLetPolicy
 data GroundContext
   = GroundLocals (IntMap GroundBinding) GroundContext
   | GroundRigids Bool (Map XTyVar XType) GroundContext
+  | GroundLocalScopeRoot GroundContext
   | GroundContext GroundLetPolicy DataEnv [(EvidenceRole, GroundBinding)]
   | GroundModuleContext
       GroundLetPolicy
@@ -1079,7 +1104,7 @@ data GroundBinding
   = GroundLocal XName GroundType
   | GroundGeneric XName [Int] GroundType
   | GroundImport XName XType
-  | GroundQuantifiedImport XName XType GroundEvidence
+  | GroundQuantifiedImport XName XType GroundEvidencePlan
   | GroundArrowOperand GroundBinding (GroundState -> GroundState -> GroundType -> Maybe (GroundArrowHead, GroundState))
   | GroundPreparedImport XName XType (GroundState -> Either String (GroundTerm, GroundType, GroundState))
   | GroundUnaryImport XName XType XTyVar GroundParameter GroundParameter
@@ -1095,7 +1120,7 @@ groundImport name scheme =
         XForall variable XBot (XArrow domain result) -> case (shape variable domain, shape variable result) of
           (Just input, Just output) -> GroundUnaryImport name scheme variable input output
           _ -> general
-        XForall _ XBot (XForall _ _ _) -> GroundQuantifiedImport name scheme (prepareGroundEvidence scheme)
+        XForall _ XBot (XForall _ _ _) -> GroundQuantifiedImport name scheme (prepareGroundEvidencePlan scheme)
         _ -> general
 
 groundParameter shape value = case shape of
@@ -1112,33 +1137,34 @@ data GroundTerm
   = GroundLiteral XTerm
   | GroundAbstract [(Int, Kind)] GroundTerm
   | GroundVariable XName XType [(XTyVar, GroundType)]
-  | GroundQuantifiedUse XName GroundEvidence [(XTyVar, GroundType)]
+  | GroundQuantifiedUse XName GroundEvidencePlan [(XTyVar, GroundType)]
   | GroundPrimitive Primitive [GroundType]
   | GroundLambda XName Bool GroundType GroundTerm
   | GroundApplication GroundTerm GroundTerm
   | GroundTypeUse GroundTerm GroundType
   | GroundBoundUse GroundTerm
+  | GroundCoerce XName GroundType GroundTerm
   | GroundProjectionApplication XName [(GroundType, Bool, GroundTerm)]
   | GroundConstructor String [GroundType]
   | GroundCase GroundTerm GroundType Bool GroundType [(XPattern, GroundTerm)]
   | GroundLet XName GroundType GroundTerm GroundTerm
   | GroundLetRec XName Bool [(Int, Kind)] GroundType GroundTerm GroundTerm
-  | GroundLetRecGroup [(XName, GroundType, GroundTerm)] GroundTerm
+  | GroundLetRecGroup Bool [(XName, GroundType, GroundTerm)] GroundTerm
   | GroundWanted Bool GroundType (Map XTyVar XType -> GroundState -> Either String XTerm)
 
 data GroundSelfFrame
   = SelfAbs XName XType
-  | SelfAppLeft XTerm
+  | SelfAppLeft (Map XName XComputation) XTerm
   | SelfAppRight XTerm
   | SelfTypeAbs XTyVar XType
   | SelfTypeApp XComputation
-  | SelfLetRhs XName Bool XTerm
+  | SelfLetRhs (Map XName XComputation) XName XTerm
   | SelfLetBody XName XTerm
-  | SelfSpine XName [(String, Bool, XTerm)] String Bool [(String, Bool, XTerm)]
-  | SelfLetRecRhs [(XName, XType, XTerm)] XName XType [(XName, XType, XTerm)] XTerm
+  | SelfSpine (Map XName XComputation) XName [(String, Bool, XTerm)] String Bool [(String, Bool, XTerm)]
+  | SelfLetRecRhs (Map XName XComputation) [(XName, XType, XTerm)] XName XType [(XName, XType, XTerm)] XTerm
   | SelfLetRecBody [(XName, XType, XTerm)]
-  | SelfCaseScrut XType [XAlternative]
-  | SelfCaseAlts XTerm XType [XAlternative] XPattern [XAlternative]
+  | SelfCaseScrut (Map XName XComputation) XType [XAlternative]
+  | SelfCaseAlts (Map XName XComputation) XTerm XType [XAlternative] XPattern [XAlternative]
   | SelfWithData [DataDecl]
 
 data GroundEvidenceWork
@@ -1364,7 +1390,7 @@ prepareGroundApplication name scheme =
         GroundQuantifiedImport _ _ evidence -> GroundArrowOperand ordinary (groundArrowOperand name scheme evidence)
         _ -> ordinary
 
-groundArrowOperand :: XName -> XType -> GroundEvidence -> GroundState -> GroundState -> GroundType -> Maybe (GroundArrowHead, GroundState)
+groundArrowOperand :: XName -> XType -> GroundEvidencePlan -> GroundState -> GroundState -> GroundType -> Maybe (GroundArrowHead, GroundState)
 groundArrowOperand name scheme evidence =
   let fallback _ _ _ = Nothing
       same x y = T.tyVarId x == T.tyVarId y
@@ -1444,21 +1470,40 @@ groundBound variables state bound expected = case bound of
     groundUnify next expected actual
 
 groundEvidence :: GroundState -> XType -> [(XTyVar, GroundType)] -> Either String XComputation
-groundEvidence state source arguments = case (source, arguments) of
+groundEvidence = groundEvidenceWith groundClosed
+
+groundEvidenceWith ::
+  (GroundState -> GroundType -> Either String XType) ->
+  GroundState ->
+  XType ->
+  [(XTyVar, GroundType)] ->
+  Either String XComputation
+groundEvidenceWith closeArgument state source arguments = case (source, arguments) of
   (XForall v bound body, (expected, variable) : rest) -> do
     ensure (T.tyVarId v == T.tyVarId expected) "ground quantifier identity changed"
-    argument <- groundClosed state variable
+    argument <- case bound of
+      XBot -> closeArgument state variable
+      XBotKind _ -> case groundClosed state variable of
+        Right closed -> Right closed
+        Left _ -> case closeArgument state variable of
+          Right XBot -> Right bound
+          other -> other
+      _ -> groundClosed state variable
     let general = do
           first <- groundClosedProof bound argument
-          later <- groundEvidence state (T.substitute v argument body) rest
+          later <- groundEvidenceWith closeArgument state (T.substitute v argument body) rest
           Right (X.compose (X.compose (case first of XRefl -> XRefl; _ -> XInner first) XElim) later)
-    -- A closed ground type cannot be bottom. With a single bottom-bounded
-    -- quantifier and an arrow body, substitution leaves the outer arrow
-    -- intact and the remaining evidence is reflexive.
+    -- With a single bottom-bounded quantifier and an arrow body, substitution
+    -- leaves the outer arrow intact and the remaining evidence is reflexive.
     case bound of
       XBot -> case body of
         XArrow _ _ -> case rest of
-          [] -> Right (XThen (XInner (XBottom argument)) XElim)
+          [] ->
+            Right
+              ( case argument of
+                  XBot -> XElim
+                  _ -> XThen (XInner (XBottom argument)) XElim
+              )
           _ -> general
         _ -> general
       _ -> general
@@ -1470,29 +1515,36 @@ groundEvidence state source arguments = case (source, arguments) of
 -- a closed non-bottom constructor once per prefix to expose the same
 -- quantifiers and bottom bounds, including the original free-variable
 -- checks. A dependent bound still needs the actual substitutions.
-prepareGroundEvidence :: XType -> GroundEvidence
-prepareGroundEvidence scheme =
+prepareGroundEvidencePlan :: XType -> GroundEvidencePlan
+prepareGroundEvidencePlan scheme =
   let specialize argument source = case source of
         XForall v _ body -> T.substitute v argument body
         _ -> source
       prepare shape = case shape of
         XForall v bound body ->
           let next = prepare (T.substitute v (XCon "" []) body)
-           in \source state arguments -> case arguments of
+           in \closeArgument source state arguments -> case arguments of
                 [] -> Right XRefl
-                (expected, variable) : rest -> do
-                  ensure (T.tyVarId v == T.tyVarId expected) "ground quantifier identity changed"
-                  argument <- groundClosed state variable
-                  let ordinary = groundEvidence state source arguments
-                      first = XThen (XInner (XBottom argument)) XElim
-                  case bound of
-                    XBot -> case body of
-                      XForall _ _ _ -> mapEither (X.compose first) (next (specialize argument source) state rest)
+                (expected, variable) : rest -> case bound of
+                  XBot -> do
+                    ensure (T.tyVarId v == T.tyVarId expected) "ground quantifier identity changed"
+                    argument <- closeArgument state variable
+                    let ordinary = groundEvidenceWith closeArgument state source arguments
+                        first = case argument of
+                          XBot -> XElim
+                          _ -> XThen (XInner (XBottom argument)) XElim
+                    case body of
+                      XForall _ _ _ -> mapEither (X.compose first) (next closeArgument (specialize argument source) state rest)
                       XArrow _ _ -> case rest of [] -> Right first; _ -> ordinary
                       _ -> ordinary
-                    _ -> ordinary
-        _ -> \source state arguments -> groundEvidence state source arguments
-   in GroundEvidence (prepare scheme scheme)
+                  _ -> groundEvidenceWith closeArgument state source arguments
+        _ -> \closeArgument source state arguments -> groundEvidenceWith closeArgument state source arguments
+   in GroundEvidencePlan (\closeArgument -> prepare scheme closeArgument scheme)
+
+prepareGroundEvidence :: XType -> GroundEvidence
+prepareGroundEvidence scheme =
+  let GroundEvidencePlan plan = prepareGroundEvidencePlan scheme
+   in GroundEvidence (plan groundClosed)
 
 groundClosedProof :: XType -> XType -> Either String XComputation
 groundClosedProof source target =
@@ -1536,7 +1588,7 @@ groundPlainSpineOperand root =
 
 -- Recover the whole instantiation spine before building individual
 -- XTypeApps. A compact call still carries each operand and its exact proof.
-sealGroundSpine gamma state root =
+sealGroundSpine allowPhantomEvidence gamma state root =
   let collect term pending = case term of
         GroundApplication (GroundBoundUse (GroundTypeUse head ty)) operand ->
           collect head ((ty, True, operand) : pending)
@@ -1545,7 +1597,7 @@ sealGroundSpine gamma state root =
         GroundLiteral (XVarTerm name) -> case pending of
           _ : _ : _ -> do
             let prepare (ty, eliminate, operand) = case groundClosed state ty of
-                  Right (XCon tag []) -> case groundSealIn gamma state operand of
+                  Right (XCon tag []) -> case groundSealStandalone allowPhantomEvidence gamma state operand of
                     Right arg -> if groundPlainSpineOperand arg then Just (tag, eliminate, arg) else Nothing
                     _ -> Nothing
                   _ -> Nothing
@@ -1556,13 +1608,16 @@ sealGroundSpine gamma state root =
 
 -- The saturated route already has the instantiation rows. Keep their
 -- operands in source order and expand only when a row needs general proof.
-sealGroundProjection gamma state name rows =
+sealGroundProjection allowPhantomEvidence gamma state name rows =
   let applyRow result ty eliminate operand =
-        let witness = X.instantiate result (X.typeApplication ty)
+        let proof = case ty of
+              XBot -> XElim
+              _ -> X.typeApplication ty
+            witness = X.instantiate result proof
          in XApp (if eliminate then X.instantiate witness XElim else witness) operand
       close (ty, eliminate, operand) = do
-        actual <- groundClosed state ty
-        sealed <- groundSealIn gamma state operand
+        actual <- groundEvidenceClosure allowPhantomEvidence state ty
+        sealed <- groundSealStandalone allowPhantomEvidence gamma state operand
         Right (actual, eliminate, sealed)
       expanded result pending = case pending of
         [] -> Right result
@@ -1586,11 +1641,215 @@ sealGroundProjection gamma state name rows =
             _ -> ordinary
    in collect [] rows
 
+-- Iterative O(1)-stack substitution of polymorphic recursive peer references
+-- with their type-application proofs. Safe without renaming whenever the
+-- sealed term's nested XTypeAbs binders were allocated strictly above all
+-- type variables occurring in the peer proofs.
+instantiateLocalPeers :: Map XName XComputation -> XTerm -> XTerm
+instantiateLocalPeers initialTargets root =
+  if M.null initialTargets
+    then root
+    else
+      let finishSpine targets fn revRows =
+            let finalRows = reverse revRows
+             in case M.lookup X.compareName fn targets of
+                  Nothing ->
+                    if all (\(_, _, op) -> groundPlainSpineOperand op) finalRows
+                      then XInstantiationSpine fn finalRows
+                      else
+                        let step acc (tag, elim, arg) =
+                              let first = XInner (XBottom (XCon tag []))
+                                  comp = XThen first (if elim then XThen XElim XElim else XElim)
+                               in XApp (XTypeApp acc comp) arg
+                         in foldlStrict step (XVarTerm fn) finalRows
+                  Just proof ->
+                    let headTerm = X.instantiate (XVarTerm fn) proof
+                        step acc (tag, elim, arg) =
+                          let first = XInner (XBottom (XCon tag []))
+                              comp = XThen first (if elim then XThen XElim XElim else XElim)
+                           in XApp (XTypeApp acc comp) arg
+                     in foldlStrict step headTerm finalRows
+          dropPattern targets pat = case pat of
+            XDefaultPattern Nothing -> targets
+            XDefaultPattern (Just n) -> M.delete X.compareName n targets
+            XConstructorPattern _ fields ->
+              let go m xs =
+                    if M.null m
+                      then m
+                      else case xs of
+                        [] -> m
+                        Nothing : rest -> go m rest
+                        Just n : rest ->
+                          let next = M.delete X.compareName n m
+                           in seq next (go next rest)
+               in go targets fields
+          dropDefs targets defs =
+            if M.null targets
+              then targets
+              else case defs of
+                [] -> targets
+                (n, _, _) : rest ->
+                  let next = M.delete X.compareName n targets
+                   in seq next (dropDefs next rest)
+          stepAlts targets rest scrut ty done pending = case pending of
+            [] ->
+              let res = XCase scrut ty (reverse done)
+               in seq res (ascend rest res)
+            alt@(XAlternative pat rhsAlt) : more ->
+              let inner = dropPattern targets pat
+               in if M.null inner
+                    then
+                      let nextDone = alt : done
+                       in seq nextDone (stepAlts targets rest scrut ty nextDone more)
+                    else
+                      let fr = SelfCaseAlts targets scrut ty done pat more
+                          next = fr : rest
+                       in seq inner (seq fr (seq next (descend inner next rhsAlt)))
+          descend targets frames node = case node of
+            XVarTerm n -> case M.lookup X.compareName n targets of
+              Just proof ->
+                let res = X.instantiate node proof
+                 in seq res (ascend frames res)
+              Nothing -> ascend frames node
+            XAbs binder ty bodyTerm ->
+              let inner = M.delete X.compareName binder targets
+               in if M.null inner
+                    then ascend frames node
+                    else
+                      let fr = SelfAbs binder ty
+                          next = fr : frames
+                       in seq inner (seq fr (seq next (descend inner next bodyTerm)))
+            XApp f a ->
+              let fr = SelfAppLeft targets a
+                  next = fr : frames
+               in seq fr (seq next (descend targets next f))
+            XTypeAbs v bound bodyTerm ->
+              let fr = SelfTypeAbs v bound
+                  next = fr : frames
+               in seq fr (seq next (descend targets next bodyTerm))
+            XInstantiationSpine fn rows -> case rows of
+              [] -> ascend frames (finishSpine targets fn [])
+              (tag, elim, op) : more ->
+                let fr = SelfSpine targets fn [] tag elim more
+                    next = fr : frames
+                 in seq fr (seq next (descend targets next op))
+            XTypeApp bodyTerm comp ->
+              let fr = SelfTypeApp comp
+                  next = fr : frames
+               in seq fr (seq next (descend targets next bodyTerm))
+            XLet binder rhsTerm bodyTerm ->
+              let fr = SelfLetRhs targets binder bodyTerm
+                  next = fr : frames
+               in seq fr (seq next (descend targets next rhsTerm))
+            XLetRec defs bodyTerm ->
+              let inner = dropDefs targets defs
+               in if M.null inner
+                    then ascend frames node
+                    else case defs of
+                      [] ->
+                        let fr = SelfLetRecBody []
+                            next = fr : frames
+                         in seq inner (seq fr (seq next (descend inner next bodyTerm)))
+                      (n, ty, rhsTerm) : more ->
+                        let fr = SelfLetRecRhs inner [] n ty more bodyTerm
+                            next = fr : frames
+                         in seq inner (seq fr (seq next (descend inner next rhsTerm)))
+            XCase scrut ty alts ->
+              let fr = SelfCaseScrut targets ty alts
+                  next = fr : frames
+               in seq fr (seq next (descend targets next scrut))
+            XWithData ds bodyTerm ->
+              let fr = SelfWithData ds
+                  next = fr : frames
+               in seq fr (seq next (descend targets next bodyTerm))
+            _ -> ascend frames node
+          ascend frames val = case frames of
+            [] -> val
+            fr : rest -> case fr of
+              SelfAbs binder ty ->
+                let res = XAbs binder ty val
+                 in seq res (ascend rest res)
+              SelfAppLeft targets a ->
+                let nextFr = SelfAppRight val
+                    next = nextFr : rest
+                 in seq nextFr (seq next (descend targets next a))
+              SelfAppRight f ->
+                let res = XApp f val
+                 in seq res (ascend rest res)
+              SelfTypeAbs v bound ->
+                let res = XTypeAbs v bound val
+                 in seq res (ascend rest res)
+              SelfTypeApp comp ->
+                let res = XTypeApp val comp
+                 in seq res (ascend rest res)
+              SelfLetRhs targets binder bodyTerm ->
+                let inner = M.delete X.compareName binder targets
+                 in if M.null inner
+                      then
+                        let res = XLet binder val bodyTerm
+                         in seq res (ascend rest res)
+                      else
+                        let nextFr = SelfLetBody binder val
+                            next = nextFr : rest
+                         in seq inner (seq nextFr (seq next (descend inner next bodyTerm)))
+              SelfLetBody binder rhsTerm ->
+                let res = XLet binder rhsTerm val
+                 in seq res (ascend rest res)
+              SelfSpine targets fn done tag elim pending ->
+                let nextDone = (tag, elim, val) : done
+                 in seq
+                      nextDone
+                      ( case pending of
+                          [] ->
+                            let res = finishSpine targets fn nextDone
+                             in seq res (ascend rest res)
+                          (t2, e2, o2) : more ->
+                            let nextFr = SelfSpine targets fn nextDone t2 e2 more
+                                next = nextFr : rest
+                             in seq nextFr (seq next (descend targets next o2))
+                      )
+              SelfLetRecRhs inner done n ty pending bodyTerm ->
+                let nextDone = (n, ty, val) : done
+                 in seq
+                      nextDone
+                      ( case pending of
+                          [] ->
+                            let nextFr = SelfLetRecBody (reverse nextDone)
+                                next = nextFr : rest
+                             in seq nextFr (seq next (descend inner next bodyTerm))
+                          (n2, ty2, rhs2) : more ->
+                            let nextFr = SelfLetRecRhs inner nextDone n2 ty2 more bodyTerm
+                                next = nextFr : rest
+                             in seq nextFr (seq next (descend inner next rhs2))
+                      )
+              SelfLetRecBody defs ->
+                let res = XLetRec defs val
+                 in seq res (ascend rest res)
+              SelfCaseScrut targets ty alts -> stepAlts targets rest val ty [] alts
+              SelfCaseAlts targets scrut ty done pat pending ->
+                let nextDone = XAlternative pat val : done
+                 in seq nextDone (stepAlts targets rest scrut ty nextDone pending)
+              SelfWithData ds ->
+                let res = XWithData ds val
+                 in seq res (ascend rest res)
+       in descend initialTargets [] root
+
 groundSeal = groundSealIn M.empty
 
-groundSealIn = groundSealUsing groundClosed
+-- In recursive groups only constructor and explicit type arguments may
+-- default to bottom. Imported evidence and compact projections must close
+-- exactly. The standalone fallback also permits phantom evidence.
+groundSealIn = groundSealUsing groundClosed False
 
-groundSealUsing closeArgument gamma state term = case term of
+groundSealRecursive = groundSealUsing (groundResult (Right XBot)) False M.empty
+
+groundEvidenceClosure allowPhantomEvidence =
+  if allowPhantomEvidence then groundResult (Right XBot) else groundClosed
+
+groundSealStandalone allowPhantomEvidence =
+  groundSealUsing (groundEvidenceClosure allowPhantomEvidence) allowPhantomEvidence
+
+groundSealUsing closeArgument allowPhantomEvidence gamma state term = case term of
   GroundLiteral value -> Right value
   -- Scope the rigid images to this RHS. Each use was inferred against a
   -- separate fresh instance, and sealing requires all its arguments.
@@ -1601,15 +1860,15 @@ groundSealUsing closeArgument gamma state term = case term of
         prefix = map (\(i, k) -> (variable i, T.bottomKind k)) slots
         scope = foldlStrict (\current (v, bound) -> M.insert T.compareTyVar v bound current) gamma prefix
         installed = foldlStrict (\current (i, _) -> IM.insert i (GroundRigid (variable i)) current) known slots
-    mapEither (groundAbstract prefix) (groundSealUsing closeArgument scope (GroundState count installed ranks serial) rhs)
+    mapEither (groundAbstract prefix) (groundSealUsing closeArgument allowPhantomEvidence scope (GroundState count installed ranks serial) rhs)
   GroundVariable name scheme arguments ->
     mapEither
       (X.instantiate (XVarTerm name))
-      (groundEvidence state scheme arguments)
-  GroundQuantifiedUse name (GroundEvidence evidence) arguments -> mapEither (X.instantiate (XVarTerm name)) (evidence state arguments)
+      (groundEvidenceWith (groundEvidenceClosure allowPhantomEvidence) state scheme arguments)
+  GroundQuantifiedUse name (GroundEvidencePlan evidence) arguments -> mapEither (X.instantiate (XVarTerm name)) (evidence (groundEvidenceClosure allowPhantomEvidence) state arguments)
   GroundPrimitive primitive arguments -> mapEither (XPrimitive primitive) (traverseEither (groundClosed state) arguments)
-  GroundLambda name _ ty body -> do actual <- groundClosed state ty; value <- groundSealUsing closeArgument gamma state body; Right (XAbs name actual value)
-  GroundApplication f a -> case sealGroundSpine gamma state term of
+  GroundLambda name _ ty body -> do actual <- groundClosed state ty; value <- groundSealUsing closeArgument allowPhantomEvidence gamma state body; Right (XAbs name actual value)
+  GroundApplication f a -> case sealGroundSpine allowPhantomEvidence gamma state term of
     Just compact -> Right compact
     Nothing -> case f of
       GroundApplication f0 a0 -> case f0 of
@@ -1623,38 +1882,59 @@ groundSealUsing closeArgument gamma state term = case term of
                 applyArgs acc args = case args of
                   [] -> Right acc
                   arg : rest -> do
-                    sealedArg <- groundSealUsing closeArgument gamma state arg
+                    sealedArg <- groundSealUsing closeArgument allowPhantomEvidence gamma state arg
                     let nextAcc = XApp acc sealedArg
                      in seq nextAcc (applyArgs nextAcc rest)
              in case peelSpine [a1, a0, a] f1 of
                   (headNode, args) -> do
-                    sealedHead <- groundSealUsing closeArgument gamma state headNode
+                    sealedHead <- groundSealUsing closeArgument allowPhantomEvidence gamma state headNode
                     applyArgs sealedHead args
-          _ -> do x <- groundSealUsing closeArgument gamma state f; y <- groundSealUsing closeArgument gamma state a; Right (XApp x y)
-        _ -> do x <- groundSealUsing closeArgument gamma state f; y <- groundSealUsing closeArgument gamma state a; Right (XApp x y)
-      _ -> do x <- groundSealUsing closeArgument gamma state f; y <- groundSealUsing closeArgument gamma state a; Right (XApp x y)
-  GroundProjectionApplication name rows -> sealGroundProjection gamma state name rows
-  GroundBoundUse body -> mapEither (\term -> X.instantiate term XElim) (groundSealUsing closeArgument gamma state body)
+          _ -> do x <- groundSealUsing closeArgument allowPhantomEvidence gamma state f; y <- groundSealUsing closeArgument allowPhantomEvidence gamma state a; Right (XApp x y)
+        _ -> do x <- groundSealUsing closeArgument allowPhantomEvidence gamma state f; y <- groundSealUsing closeArgument allowPhantomEvidence gamma state a; Right (XApp x y)
+      _ -> do x <- groundSealUsing closeArgument allowPhantomEvidence gamma state f; y <- groundSealUsing closeArgument allowPhantomEvidence gamma state a; Right (XApp x y)
+  GroundProjectionApplication name rows -> sealGroundProjection allowPhantomEvidence gamma state name rows
+  GroundBoundUse body -> mapEither (\term -> X.instantiate term XElim) (groundSealUsing closeArgument allowPhantomEvidence gamma state body)
+  GroundCoerce name ty body ->
+    let peel acc node = case node of
+          GroundCoerce cName cTy inner -> do
+            dom <- groundClosed state cTy
+            let next = (cName, dom) : acc
+             in seq next (peel next inner)
+          _ -> Right (acc, node)
+        wrap inner (cName, dom) =
+          let next = XApp (XAbs cName dom (XVarTerm cName)) inner
+           in seq next next
+     in do
+          dom0 <- groundClosed state ty
+          (frames, leaf) <- peel [(name, dom0)] body
+          -- An undirected abstraction can be specialized by the coercion
+          -- after inference. Preserve its erased pointer parameter.
+          ensure (groundInnerRepFrom True state leaf) "ground coercion inner representation"
+          sealedLeaf <- groundSealUsing closeArgument allowPhantomEvidence gamma state leaf
+          Right (foldlStrict wrap sealedLeaf frames)
   GroundTypeUse body argument -> do
-    value <- groundSealUsing closeArgument gamma state body
+    value <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
     ty <- closeArgument state argument
-    Right (X.instantiate value (X.typeApplication ty))
+    let proof = case ty of
+          XBot -> if allowPhantomEvidence then XElim else X.typeApplication ty
+          _ -> X.typeApplication ty
+    Right (X.instantiate value proof)
   GroundConstructor name arguments -> mapEither (XConstructor name) (traverseEither (closeArgument state) arguments)
   GroundCase scrutinee _ _ result alternatives -> do
-    subject <- groundSealUsing closeArgument gamma state scrutinee
+    subject <- groundSealUsing closeArgument allowPhantomEvidence gamma state scrutinee
     ty <- groundClosed state result
-    branches <- traverseEither (\(pattern, body) -> mapEither (XAlternative pattern) (groundSealUsing closeArgument gamma state body)) alternatives
+    branches <- traverseEither (\(pattern, body) -> mapEither (XAlternative pattern) (groundSealUsing closeArgument allowPhantomEvidence gamma state body)) alternatives
     Right (XCase subject ty branches)
   GroundLet name _ rhs body -> do
-    value <- groundSealUsing closeArgument gamma state rhs
-    result <- groundSealUsing closeArgument gamma state body
+    value <- groundSealUsing closeArgument allowPhantomEvidence gamma state rhs
+    result <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
     Right (XLet name value result)
   GroundLetRec name _ slots bindingType rhs body ->
     if null slots
       then do
         actual <- groundClosed state bindingType
-        value <- groundSealUsing closeArgument gamma state rhs
-        result <- groundSealUsing closeArgument gamma state body
+        value <- groundSealUsing closeArgument allowPhantomEvidence gamma state rhs
+        result <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
         Right (XLetRec [(name, actual, value)] result)
       else do
         let GroundState count known ranks serial = state
@@ -1665,180 +1945,22 @@ groundSealUsing closeArgument gamma state term = case term of
             installed = foldlStrict (\current (i, _) -> IM.insert i (GroundRigid (variable i)) current) known slots
             rigidState = GroundState count installed ranks serial
             proof = foldlStrict (\acc (v, _) -> X.compose acc (X.typeApplication (XVar v))) XRefl prefix
-            -- Scoped strictly to this sealed GroundLetRec RHS: rawRhs was sealed
-            -- under scope = gamma union prefix, so every nested XTypeAbs inside
-            -- rawRhs allocates XTyVar IDs strictly above max(scope) and cannot
-            -- capture any type variable occurring in proof.
-            instantiateLocalSelf target root =
-              let finishSpine fn revRows =
-                    let finalRows = reverse revRows
-                     in if not (X.equalName fn target) && all (\(_, _, op) -> groundPlainSpineOperand op) finalRows
-                          then XInstantiationSpine fn finalRows
-                          else
-                            let headTerm = if X.equalName fn target then X.instantiate (XVarTerm fn) proof else XVarTerm fn
-                                step acc (tag, elim, arg) =
-                                  let first = XInner (XBottom (XCon tag []))
-                                      comp = XThen first (if elim then XThen XElim XElim else XElim)
-                                   in XApp (XTypeApp acc comp) arg
-                             in foldlStrict step headTerm finalRows
-                  stepAlts rest scrut ty done pending = case pending of
-                    [] ->
-                      let res = XCase scrut ty (reverse done)
-                       in seq res (ascend rest res)
-                    alt@(XAlternative pat rhsAlt) : more ->
-                      if any (X.equalName target) (X.patternNames pat)
-                        then
-                          let nextDone = alt : done
-                           in seq nextDone (stepAlts rest scrut ty nextDone more)
-                        else
-                          let fr = SelfCaseAlts scrut ty done pat more
-                              next = fr : rest
-                           in seq fr (seq next (descend next rhsAlt))
-                  descend frames node = case node of
-                    XVarTerm n ->
-                      if X.equalName n target
-                        then
-                          let res = X.instantiate node proof
-                           in seq res (ascend frames res)
-                        else ascend frames node
-                    XAbs binder ty bodyTerm ->
-                      if X.equalName binder target
-                        then ascend frames node
-                        else
-                          let fr = SelfAbs binder ty
-                              next = fr : frames
-                           in seq fr (seq next (descend next bodyTerm))
-                    XApp f a ->
-                      let fr = SelfAppLeft a
-                          next = fr : frames
-                       in seq fr (seq next (descend next f))
-                    -- Safe to traverse without renaming because rawRhs was
-                    -- sealed under scope = gamma union prefix, guaranteeing v
-                    -- is strictly fresh relative to every variable in proof.
-                    XTypeAbs v bound bodyTerm ->
-                      let fr = SelfTypeAbs v bound
-                          next = fr : frames
-                       in seq fr (seq next (descend next bodyTerm))
-                    XInstantiationSpine fn rows -> case rows of
-                      [] -> ascend frames (finishSpine fn [])
-                      (tag, elim, op) : more ->
-                        let fr = SelfSpine fn [] tag elim more
-                            next = fr : frames
-                         in seq fr (seq next (descend next op))
-                    XTypeApp bodyTerm comp ->
-                      let fr = SelfTypeApp comp
-                          next = fr : frames
-                       in seq fr (seq next (descend next bodyTerm))
-                    XLet binder rhsTerm bodyTerm ->
-                      let fr = SelfLetRhs binder (X.equalName binder target) bodyTerm
-                          next = fr : frames
-                       in seq fr (seq next (descend next rhsTerm))
-                    XLetRec defs bodyTerm ->
-                      if any (\(n, _, _) -> X.equalName n target) defs
-                        then ascend frames node
-                        else case defs of
-                          [] ->
-                            let fr = SelfLetRecBody []
-                                next = fr : frames
-                             in seq fr (seq next (descend next bodyTerm))
-                          (n, ty, rhsTerm) : more ->
-                            let fr = SelfLetRecRhs [] n ty more bodyTerm
-                                next = fr : frames
-                             in seq fr (seq next (descend next rhsTerm))
-                    XCase scrut ty alts ->
-                      let fr = SelfCaseScrut ty alts
-                          next = fr : frames
-                       in seq fr (seq next (descend next scrut))
-                    XWithData ds bodyTerm ->
-                      let fr = SelfWithData ds
-                          next = fr : frames
-                       in seq fr (seq next (descend next bodyTerm))
-                    _ -> ascend frames node
-                  ascend frames val = case frames of
-                    [] -> val
-                    fr : rest -> case fr of
-                      SelfAbs binder ty ->
-                        let res = XAbs binder ty val
-                         in seq res (ascend rest res)
-                      SelfAppLeft a ->
-                        let nextFr = SelfAppRight val
-                            next = nextFr : rest
-                         in seq nextFr (seq next (descend next a))
-                      SelfAppRight f ->
-                        let res = XApp f val
-                         in seq res (ascend rest res)
-                      SelfTypeAbs v bound ->
-                        let res = XTypeAbs v bound val
-                         in seq res (ascend rest res)
-                      SelfTypeApp comp ->
-                        let res = XTypeApp val comp
-                         in seq res (ascend rest res)
-                      SelfLetRhs binder shadowed bodyTerm ->
-                        if shadowed
-                          then
-                            let res = XLet binder val bodyTerm
-                             in seq res (ascend rest res)
-                          else
-                            let nextFr = SelfLetBody binder val
-                                next = nextFr : rest
-                             in seq nextFr (seq next (descend next bodyTerm))
-                      SelfLetBody binder rhsTerm ->
-                        let res = XLet binder rhsTerm val
-                         in seq res (ascend rest res)
-                      SelfSpine fn done tag elim pending ->
-                        let nextDone = (tag, elim, val) : done
-                         in seq
-                              nextDone
-                              ( case pending of
-                                  [] ->
-                                    let res = finishSpine fn nextDone
-                                     in seq res (ascend rest res)
-                                  (t2, e2, o2) : more ->
-                                    let nextFr = SelfSpine fn nextDone t2 e2 more
-                                        next = nextFr : rest
-                                     in seq nextFr (seq next (descend next o2))
-                              )
-                      SelfLetRecRhs done n ty pending bodyTerm ->
-                        let nextDone = (n, ty, val) : done
-                         in seq
-                              nextDone
-                              ( case pending of
-                                  [] ->
-                                    let nextFr = SelfLetRecBody (reverse nextDone)
-                                        next = nextFr : rest
-                                     in seq nextFr (seq next (descend next bodyTerm))
-                                  (n2, ty2, rhs2) : more ->
-                                    let nextFr = SelfLetRecRhs nextDone n2 ty2 more bodyTerm
-                                        next = nextFr : rest
-                                     in seq nextFr (seq next (descend next rhs2))
-                              )
-                      SelfLetRecBody defs ->
-                        let res = XLetRec defs val
-                         in seq res (ascend rest res)
-                      SelfCaseScrut ty alts -> stepAlts rest val ty [] alts
-                      SelfCaseAlts scrut ty done pat pending ->
-                        let nextDone = XAlternative pat val : done
-                         in seq nextDone (stepAlts rest scrut ty nextDone pending)
-                      SelfWithData ds ->
-                        let res = XWithData ds val
-                         in seq res (ascend rest res)
-               in descend [] root
         monoTy <- groundClosed rigidState bindingType
         let scheme = foldr (\(v, bound) -> XForall v bound) monoTy prefix
-        rawRhs <- groundSealUsing closeArgument scope rigidState rhs
-        let value = groundAbstract prefix (instantiateLocalSelf name rawRhs)
-        result <- groundSealUsing closeArgument gamma state body
+        rawRhs <- groundSealUsing closeArgument allowPhantomEvidence scope rigidState rhs
+        let value = groundAbstract prefix (instantiateLocalPeers (M.singleton name proof) rawRhs)
+        result <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
         Right (XLetRec [(name, scheme, value)] result)
-  GroundLetRecGroup rows body -> do
+  GroundLetRecGroup _ rows body -> do
     members <-
       traverseEither
         ( \(name, wanted, rhs) -> do
             ty <- groundClosed state wanted
-            value <- groundSealUsing closeArgument gamma state rhs
+            value <- groundSealUsing closeArgument allowPhantomEvidence gamma state rhs
             Right (name, ty, value)
         )
         rows
-    result <- groundSealUsing closeArgument gamma state body
+    result <- groundSealUsing closeArgument allowPhantomEvidence gamma state body
     Right (XLetRec members result)
   GroundWanted _ _ resolve -> resolve gamma state
 
@@ -1942,17 +2064,41 @@ groundModuleContextWith localLets datatypes globals expression =
 groundLocalSlots context = case context of
   GroundLocals slots _ -> slots
   GroundRigids _ _ outer -> groundLocalSlots outer
+  GroundLocalScopeRoot outer -> groundLocalSlots outer
   _ -> IM.empty
 
 groundRigidKinds context = case context of
   GroundLocals _ outer -> groundRigidKinds outer
   GroundRigids _ kinds outer -> M.union T.compareTyVar kinds (groundRigidKinds outer)
+  GroundLocalScopeRoot outer -> groundRigidKinds outer
   _ -> M.empty
 
 groundCheckedContext context = case context of
   GroundLocals _ outer -> groundCheckedContext outer
   GroundRigids checked _ outer -> checked || groundCheckedContext outer
+  GroundLocalScopeRoot outer -> groundCheckedContext outer
   _ -> False
+
+-- Mirrors Constraint.WantedRoot: non-checked local bindings attach
+-- CWantedScope parameters to their own generalization node (True), while
+-- top-level declarations and checked bodies pin them to wantedRootOuter (False).
+groundLocalWantedContext context = case context of
+  GroundLocals _ outer -> groundLocalWantedContext outer
+  GroundRigids checked _ outer -> not checked && groundLocalWantedContext outer
+  GroundLocalScopeRoot outer -> not (groundCheckedContext outer)
+  _ -> False
+
+groundEnterLocalWanted context = case context of
+  GroundLocalScopeRoot _ -> context
+  GroundLocals _ (GroundLocalScopeRoot _) -> context
+  GroundLocals slots outer ->
+    if groundCheckedContext outer || groundLocalWantedContext outer
+      then context
+      else GroundLocals slots (GroundLocalScopeRoot outer)
+  _ ->
+    if groundCheckedContext context || groundLocalWantedContext context
+      then context
+      else GroundLocalScopeRoot context
 
 groundLocalScope context (Binder i _) value =
   let base = case context of
@@ -1964,6 +2110,7 @@ groundGivenContext context globals names bindings =
   let replace scope givens = case scope of
         GroundLocals slots outer -> GroundLocals slots (replace outer givens)
         GroundRigids checked kinds outer -> GroundRigids checked kinds (replace outer givens)
+        GroundLocalScopeRoot outer -> GroundLocalScopeRoot (replace outer givens)
         GroundContext policy datatypes _ -> GroundContext policy datatypes givens
         GroundModuleContext policy datatypes _ select -> GroundModuleContext policy datatypes givens select
    in mapEither
@@ -1975,7 +2122,7 @@ groundGivenContext context globals names bindings =
 -- the graph elaborator, including replacement of a lexical given frame.
 groundWanted = groundWantedUsing (\_ -> Nothing)
 
-groundWantedUsing select datatypes scoped givens globals names refs dictionary state = do
+groundWantedUsing select datatypes scoped localScoped givens globals names refs dictionary state = do
   let matched = if scoped then select refs else Nothing
   case matched of
     Just _ -> Right ()
@@ -2004,7 +2151,7 @@ groundWantedUsing select datatypes scoped givens globals names refs dictionary s
             if scoped
               then inScope (Evidence.scopedResolver datatypes authorized)
               else Evidence.resolveDictionary datatypes gamma authorized ty
-  Right (GroundWanted scoped wanted resolve, wanted, next)
+  Right (GroundWanted localScoped wanted resolve, wanted, next)
 
 groundName (GroundState count known ranks serial) hint =
   let nextSerial = advanceIdentity serial 1
@@ -2481,6 +2628,7 @@ groundInferApplication inspect context =
   let infer visible = case visible of
         GroundLocals _ base -> infer base
         GroundRigids _ _ base -> infer base
+        GroundLocalScopeRoot base -> infer base
         GroundContext localLets datatypes givens -> groundInferWith inspect context localLets datatypes givens (\_ -> Nothing)
         GroundModuleContext localLets datatypes givens select -> groundInferWith inspect context localLets datatypes givens select
    in infer context
@@ -2631,11 +2779,12 @@ groundInferWith inspect context localLets datatypes givens select globals names 
     let knownScalar = groundIsScalar done result
      in seq knownScalar (Right (GroundCase scrutinee subjectType knownScalar result (reverse branches), result, done))
   SWantedScope dictionary (CandidateEnvironment _ refs) ->
-    groundWantedUsing select datatypes True givens globals names refs dictionary state
-  SWantedRefs dictionary refs -> groundWanted datatypes False [] globals names refs dictionary state
+    groundWantedUsing select datatypes True (groundLocalWantedContext context) givens globals names refs dictionary state
+  SWantedRefs dictionary refs -> groundWanted datatypes False False [] globals names refs dictionary state
   SWanted dictionary bindings ->
     groundWanted
       datatypes
+      False
       False
       []
       globals
@@ -2654,10 +2803,23 @@ groundInferWith inspect context localLets datatypes givens select globals names 
   SBoolLit b -> Right (GroundLiteral (XBoolTerm b), GroundCon "Bool" [], state)
   SStringLit s -> Right (GroundLiteral (XStringTerm s), GroundCon "String" [], state)
   SSignature body annotation -> case annotation of
-    SAnnotation [] _ -> groundAnnotated (GroundRigids True M.empty context) globals names state body annotation
+    SAnnotation [] ty ->
+      let checkSigned = do
+            _ <- monomorphicAnnotation annotation
+            groundAnnotated (GroundRigids True M.empty context) globals names state (Constraint.directed ty body) annotation
+       in case body of
+            SChecked other _ ->
+              if Constraint.sameType ty other
+                then groundInferIn context globals names state body
+                else checkSigned
+            _ -> checkSigned
     _ -> groundAnnotated context globals names state body annotation
   SAnn body annotation -> groundAnnotated context globals names state body annotation
-  SChecked ty body -> groundAnnotated (GroundRigids True M.empty context) globals names state body (SAnnotation [] ty)
+  SChecked ty body ->
+    let annotation = SAnnotation [] ty
+     in do
+          _ <- monomorphicAnnotation annotation
+          groundAnnotated (GroundRigids True M.empty context) globals names state (Constraint.directed ty body) annotation
   SLocalRec rows body -> do
     case resolvedLetPolicy localLets of
       GroundGeneralizeLets -> Right ()
@@ -2702,7 +2864,7 @@ groundInferWith inspect context localLets datatypes givens select globals names 
             Nothing -> Left "missing local recursion member"
           _ -> Left "missing local recursion member"
         checkRow scope (done, current) (ordinal, _, isChecked, n, wanted, rhs) = do
-          let rowScope = if isChecked then GroundRigids True M.empty scope else scope
+          let rowScope = if isChecked then GroundRigids True M.empty scope else groundEnterLocalWanted scope
           (actual, solved) <- groundCheckBody rowScope globals names current wanted rhs
           let updated = IM.insert ordinal (n, wanted, actual) done
            in seq updated (Right (updated, solved))
@@ -2729,27 +2891,37 @@ groundInferWith inspect context localLets datatypes givens select globals names 
           (not isChecked || not (groundIsScalar done wanted))
             && groundUnsignedInnerRep done (peelTop actual)
     ensure (all (uncurry rowRepSafe) (zip prepared completed)) "local recursive group inner representation"
-    Right (GroundLetRecGroup completed enclosed, result, done)
+    Right (GroundLetRecGroup (not (null checkedRows)) completed enclosed, result, done)
   _ -> Left "expression requires general inference"
 
 groundAnnotated context globals names state body annotation = do
   expected <- monomorphicAnnotation annotation >>= groundType M.empty
   (term, actual, next) <- groundInferIn context globals names state body
   solved <- groundUnify next actual expected
-  Right (term, expected, solved)
+  let (coerceName, final) = groundName solved "coerce"
+  Right (GroundCoerce coerceName expected term, expected, final)
 
 groundLambda context globals names state identity name annotation body =
   groundLambdaIn Nothing context globals names state identity name annotation body
 
-groundLambdaIn slot context globals names state identity name annotation body = do
-  (ty, next) <- case annotation of
-    Nothing -> Right (groundFresh state)
-    Just written -> mapEither (\ty -> (ty, state)) (monomorphicAnnotation written >>= groundType M.empty)
-  GroundBound binder within scope locals following <-
-    groundBindSlot context globals names next slot identity name ty
-  (value, result, final) <- groundInferIn within scope locals following body
-  let knownScalar = groundIsScalar final ty
-   in seq knownScalar (Right (GroundLambda binder knownScalar ty value, GroundArrow ty result, final))
+groundLambdaIn slot context globals names state identity name annotation body = case annotation of
+  Nothing -> do
+    let (ty, next) = groundFresh state
+    GroundBound binder within scope locals following <-
+      groundBindSlot context globals names next slot identity name ty
+    (value, result, final) <- groundInferIn within scope locals following body
+    let knownScalar = groundIsScalar final ty
+     in seq knownScalar (Right (GroundLambda binder knownScalar ty value, GroundArrow ty result, final))
+  Just written -> do
+    ty <- monomorphicAnnotation written >>= groundType M.empty
+    let (param, afterParam) = groundName state name
+        (coerceName, afterCoerce) = groundName afterParam "coerce"
+    GroundBound coerced within scope locals following <-
+      groundBindSlot context globals names afterCoerce slot identity name ty
+    (value, result, final) <- groundInferIn within scope locals following body
+    let knownScalar = groundIsScalar final ty
+        coercedTerm = GroundCoerce coerceName ty (GroundLiteral (XVarTerm param))
+     in seq knownScalar (Right (GroundLambda param knownScalar ty (GroundLet coerced ty coercedTerm value), GroundArrow ty result, final))
 
 groundIsScalar state ty = case groundDeref state ty of
   GroundCon name [] -> eqString name "Int" || eqString name "Double" || eqString name "Bool"
@@ -2804,6 +2976,7 @@ groundGenericKinds context state value generic =
   let env c = case c of
         GroundLocals _ within -> env within
         GroundRigids _ _ within -> env within
+        GroundLocalScopeRoot within -> env within
         GroundContext _ ds _ -> ds
         GroundModuleContext _ ds _ _ -> ds
       datatypes = env context
@@ -2824,11 +2997,12 @@ groundGenericKinds context state value generic =
 -- The graph solver resolves an RHS's evidence at its own generalization
 -- boundary. Even a single explicit use cannot choose an instance for a
 -- variable quantified there. If a wanted dictionary mentions a locally
--- quantified variable, admit it only when it resolves uniquely with the
--- quantified variables installed as rigid (e.g. a universal instance such
--- as Monad (Build s)). Unscoped CWanted/CWantedRefs attach to the outer
--- root in Constraint.hs, and CChecked pins wantedRootGen to outer; match
--- those scoping rules exactly.
+-- quantified variable, admit it only when it was created inside a non-checked
+-- local scope (localScoped == True) and resolves uniquely with the quantified
+-- variables installed as rigid (e.g. a universal instance such as
+-- Monad (Build s)). Outer-owned wanted dictionaries (unscoped CWanted/CWantedRefs,
+-- CChecked scopes, or top-level DeclRef bodies) carry localScoped == False
+-- because Constraint.hs attaches them to wantedRootOuter.
 groundLocalEvidenceWith :: Bool -> Map XTyVar XType -> GroundState -> GroundState -> [Int] -> GroundTerm -> Either String Bool
 groundLocalEvidenceWith allowUnscoped gamma state rigidState generic term =
   if null generic
@@ -2851,12 +3025,12 @@ groundLocalEvidenceWith allowUnscoped gamma state rigidState generic term =
                 [] -> pop saw rest
                 (_, _, rhs) : more -> work saw rhs (push (EvLetRecRows more) rest)
           work saw node rest = case node of
-            GroundWanted scoped request resolve ->
+            GroundWanted localScoped request resolve ->
               let variables = groundFreeVariables state IS.empty request
                in if not (any (\i -> IS.member i variables) generic)
                     then pop saw rest
                     else
-                      if not (scoped || allowUnscoped)
+                      if not (localScoped || allowUnscoped)
                         then Left "evidence depends on a quantified local type"
                         else case resolve gamma rigidState of
                           Right _ -> pop True rest
@@ -2866,20 +3040,23 @@ groundLocalEvidenceWith allowUnscoped gamma state rigidState generic term =
             GroundApplication f x -> work saw f (push (EvTerm x) rest)
             GroundTypeUse body _ -> work saw body rest
             GroundBoundUse body -> work saw body rest
+            GroundCoerce _ _ body -> work saw body rest
             GroundProjectionApplication _ rows -> case rows of
               [] -> pop saw rest
               (_, _, body) : more -> work saw body (push (EvProjRows more) rest)
             GroundCase test _ _ _ rows -> work saw test (push (EvCaseBranches rows) rest)
             GroundLet _ _ rhs body -> work saw rhs (push (EvTerm body) rest)
             GroundLetRec _ _ _ _ rhs body -> work saw rhs (push (EvTerm body) rest)
-            GroundLetRecGroup rows body -> case rows of
+            GroundLetRecGroup _ rows body -> case rows of
               [] -> work saw body rest
               (_, _, rhs) : more -> work saw rhs (push (EvLetRecRows more) (push (EvTerm body) rest))
             _ -> pop saw rest
        in work False term []
 
 groundLocalEvidenceIn :: GroundContext -> GroundState -> GroundType -> [Int] -> GroundTerm -> Either String Bool
-groundLocalEvidenceIn context state@(GroundState next known ranks serial) ty generic root =
+groundLocalEvidenceIn = groundLocalEvidenceAllowing False
+
+groundLocalEvidenceAllowing allow context state@(GroundState next known ranks serial) ty generic root =
   if null generic
     then Right False
     else
@@ -2893,15 +3070,109 @@ groundLocalEvidenceIn context state@(GroundState next known ranks serial) ty gen
           rigidState = GroundState next (foldlStrict install known parameters) ranks serial
           localGamma = M.fromList T.compareTyVar (map (\(i, k) -> (variable i, T.bottomKind k)) parameters)
           gamma = M.union T.compareTyVar localGamma outerGamma
-       in groundLocalEvidenceWith (groundCheckedContext context) gamma state rigidState generic root
+       in groundLocalEvidenceWith allow gamma state rigidState generic root
+
+-- Every GroundWanted stamped with localScoped == False attached its dictionary
+-- parameters to wantedRootOuter in Constraint.hs (unscoped CWanted/CWantedRefs,
+-- any CWantedScope created under CChecked even across nested local lets, or
+-- top-level DeclRef bodies). Type variables unified with those parameters stay
+-- raised to outer (lca(localGen, outer) = outer) across enclosing local lets
+-- and therefore must stay monomorphic rather than being generalized here.
+groundOuterWantedVars :: GroundState -> GroundTerm -> IntSet
+groundOuterWantedVars state root =
+  let push item stack =
+        let next = item : stack
+         in seq next next
+      pop acc stack = case stack of
+        [] -> acc
+        item : rest -> case item of
+          EvTerm node -> work acc node rest
+          EvProjRows rows -> case rows of
+            [] -> pop acc rest
+            (_, _, body) : more -> work acc body (push (EvProjRows more) rest)
+          EvCaseBranches branches -> case branches of
+            [] -> pop acc rest
+            (_, body) : more -> work acc body (push (EvCaseBranches more) rest)
+          EvLetRecRows rows -> case rows of
+            [] -> pop acc rest
+            (_, _, rhs) : more -> work acc rhs (push (EvLetRecRows more) rest)
+      work acc node rest = case node of
+        GroundWanted localScoped request _ ->
+          if not localScoped
+            then
+              let nextAcc = groundFreeVariables state acc request
+               in seq nextAcc (pop nextAcc rest)
+            else pop acc rest
+        GroundAbstract _ rhs -> work acc rhs rest
+        GroundLambda _ _ _ body -> work acc body rest
+        GroundApplication f x -> work acc f (push (EvTerm x) rest)
+        GroundTypeUse body _ -> work acc body rest
+        GroundBoundUse body -> work acc body rest
+        GroundCoerce _ _ body -> work acc body rest
+        GroundProjectionApplication _ rows -> case rows of
+          [] -> pop acc rest
+          (_, _, body) : more -> work acc body (push (EvProjRows more) rest)
+        GroundCase test _ _ _ rows -> work acc test (push (EvCaseBranches rows) rest)
+        GroundLet _ _ rhs body -> work acc rhs (push (EvTerm body) rest)
+        GroundLetRec _ _ _ _ rhs body -> work acc rhs (push (EvTerm body) rest)
+        GroundLetRecGroup _ rows body -> case rows of
+          [] -> work acc body rest
+          (_, _, rhs) : more -> work acc rhs (push (EvLetRecRows more) (push (EvTerm body) rest))
+        _ -> pop acc rest
+   in work IS.empty root []
+
+-- GroundVar identities start at zero. The rank map follows every state
+-- update (including nested scopes), and resets between recursive components.
+-- Reserve one disjoint key for the declaration's admission bit. A failed
+-- speculative branch discards it along with that branch's substitutions.
+groundAdmissionKey :: Int
+groundAdmissionKey = 0 - 1
+
+a1NewlyAdmitted :: GroundState -> Bool
+a1NewlyAdmitted (GroundState _ _ ranks _) = IM.member groundAdmissionKey ranks
+
+groundLocalAdmission context state@(GroundState next known ranks serial) ty term raw canSpecialize =
+  let outer = if null raw then IS.empty else groundOuterWantedVars state term
+      owned i = IS.member i outer
+      -- Only the leading parameters whose own slot is raised to the
+      -- outer wanted root are monomorphic by construction. A sibling
+      -- lambda or an unrelated parameter gets no such guarantee.
+      commit value = case value of
+        GroundLambda name fixed domain body ->
+          let raised = case groundDeref state domain of
+                GroundVar i -> owned i
+                _ -> False
+              determined = fixed || raised
+           in seq determined (GroundLambda name determined domain (commit body))
+        _ -> value
+      -- Checked, rigidly resolvable single uses could specialize already.
+      existing =
+        canSpecialize
+          && groundCheckedContext context
+          && case groundLocalEvidenceAllowing True context state ty raw term of
+            Right True -> True
+            _ -> False
+   in if IS.null outer || not (any owned raw)
+        then (raw, state, term)
+        else
+          ( filter (\i -> not (owned i)) raw,
+            if a1NewlyAdmitted state || existing
+              then state
+              else GroundState next known (IM.insert groundAdmissionKey 1 ranks) serial,
+            commit term
+          )
 
 groundLet context localLets globals names state identity hint rhs body =
   groundLetIn Nothing (groundSingleUse identity hint body) context localLets globals names state identity hint rhs body
 
 groundLetIn slot singleUse context localLets globals names state identity hint rhs body = do
-  (value, ty, following) <- groundInferIn context globals names state rhs
-  let generic = groundLocalVariables context globals names following ty
-      inChecked = groundCheckedContext context
+  let rhsContext = case identity of
+        Nothing -> groundEnterLocalWanted context
+        Just _ -> context
+  (rhsTerm, ty, inferred) <- groundInferIn rhsContext globals names state rhs
+  let rawGeneric = groundLocalVariables context globals names inferred ty
+      canSpecialize = case localLets of GroundMonomorphicLets -> False; _ -> singleUse
+      (generic, following, value) = groundLocalAdmission context inferred ty rhsTerm rawGeneric canSpecialize
       ordinary = do
         GroundBound name within scope locals next <-
           groundBindSlot context globals names following slot identity hint ty
@@ -2924,28 +3195,20 @@ groundLetIn slot singleUse context localLets globals names state identity hint r
   needsRigid <- groundLocalEvidenceIn context following ty generic value
   if null generic
     then ordinary
-    else
-      if needsRigid && inChecked
-        then
-          if singleUse
-            then case localLets of
-              GroundMonomorphicLets -> Left "generalized ground local"
-              _ -> ordinary
-            else Left "evidence depends on a quantified local type"
-        else case localLets of
-          GroundMonomorphicLets -> Left "generalized ground local"
-          GroundSingleUseLets ->
-            if singleUse && not needsRigid
-              then ordinary
-              else
-                if needsRigid
-                  then Left "evidence depends on a quantified local type"
-                  else Left "multiple uses of a generalized local"
-          GroundGeneralizeLets ->
-            if singleUse && not needsRigid
-              then ordinary
-              else generalize
-          GroundExactGeneralizeLets -> generalize
+    else case localLets of
+      GroundMonomorphicLets -> Left "generalized ground local"
+      GroundSingleUseLets ->
+        if singleUse && not needsRigid
+          then ordinary
+          else
+            if needsRigid
+              then Left "evidence depends on a quantified local type"
+              else Left "multiple uses of a generalized local"
+      GroundGeneralizeLets ->
+        if singleUse && not needsRigid
+          then ordinary
+          else generalize
+      GroundExactGeneralizeLets -> generalize
 
 -- A singleton recursive function has a monotype in its own body. When
 -- generalizing locals, a variable captured from outside may stay open,
@@ -2958,6 +3221,7 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
   let generalizing scope = case scope of
         GroundLocals _ outer -> generalizing outer
         GroundRigids _ _ outer -> generalizing outer
+        GroundLocalScopeRoot outer -> generalizing outer
         GroundContext GroundGeneralizeLets _ _ -> True
         GroundContext GroundExactGeneralizeLets _ _ -> True
         GroundModuleContext GroundGeneralizeLets _ _ _ -> True
@@ -2967,12 +3231,12 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
       rawPolicy scope = case scope of
         GroundLocals _ outer -> rawPolicy outer
         GroundRigids _ _ outer -> rawPolicy outer
+        GroundLocalScopeRoot outer -> rawPolicy outer
         GroundContext policy _ _ -> policy
         GroundModuleContext policy _ _ _ -> policy
       policy = case slot of
         Just _ -> resolvedLetPolicy (rawPolicy context)
         Nothing -> rawPolicy context
-      inChecked = groundCheckedContext context
       extended = generalizing context
       function value = case value of
         SLam _ _ _ -> True
@@ -2986,12 +3250,17 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
   let allocated = groundFresh state; wanted = fst allocated; next = snd allocated
   GroundBound name within scope locals declared <-
     groundBindSlot context globals names next slot identity hint wanted
-  (value, solved) <- groundCheckBody within scope locals declared wanted rhs
+  let rhsContext = case identity of
+        Nothing -> groundEnterLocalWanted within
+        Just _ -> within
+  (rhsTerm, inferred) <- groundCheckBody rhsContext scope locals declared wanted rhs
   let singleUse = case slot of
         Nothing -> groundSingleUse identity hint body
         Just (Binder i _) -> case Desugar.localUsesWith True (V.toInt i) body of
           [_] -> not (null (Desugar.localUsesWith False (V.toInt i) body))
           _ -> False
+      rawGeneric = groundLocalVariables context globals names inferred wanted
+      (generic, solved, value) = if extended then groundLocalAdmission context inferred wanted rhsTerm rawGeneric singleUse else ([], inferred, rhsTerm)
       generalize generic = do
         let binding = GroundGeneric name generic wanted
             parameters = groundGenericKinds context solved wanted generic
@@ -3005,38 +3274,29 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
             Just i -> enter context (M.insert compareInt (V.toInt i) binding globals) names
   if extended
     then do
-      let generic = groundLocalVariables context globals names solved wanted
       needsRigid <- groundLocalEvidenceIn context solved wanted generic value
       if null generic
         then do
           (enclosed, result, done) <- groundInferIn within scope locals solved body
           Right (GroundLetRec name True [] wanted value enclosed, result, done)
-        else
-          if needsRigid && inChecked
-            then
-              if singleUse
-                then do
-                  (enclosed, result, done) <- groundInferIn within scope locals solved body
-                  Right (GroundLetRec name False [] wanted value enclosed, result, done)
-                else Left "evidence depends on a quantified local type"
-            else case policy of
-              GroundSingleUseLets ->
-                if singleUse && not needsRigid
-                  then do
-                    (enclosed, result, done) <- groundInferIn within scope locals solved body
-                    Right (GroundLetRec name False [] wanted value enclosed, result, done)
-                  else
-                    if needsRigid
-                      then Left "evidence depends on a quantified local type"
-                      else Left "recursive local generalization"
-              GroundGeneralizeLets ->
-                if singleUse && not needsRigid
-                  then do
-                    (enclosed, result, done) <- groundInferIn within scope locals solved body
-                    Right (GroundLetRec name False [] wanted value enclosed, result, done)
-                  else generalize generic
-              GroundExactGeneralizeLets -> generalize generic
-              GroundMonomorphicLets -> Left "recursive local generalization"
+        else case policy of
+          GroundSingleUseLets ->
+            if singleUse && not needsRigid
+              then do
+                (enclosed, result, done) <- groundInferIn within scope locals solved body
+                Right (GroundLetRec name False [] wanted value enclosed, result, done)
+              else
+                if needsRigid
+                  then Left "evidence depends on a quantified local type"
+                  else Left "recursive local generalization"
+          GroundGeneralizeLets ->
+            if singleUse && not needsRigid
+              then do
+                (enclosed, result, done) <- groundInferIn within scope locals solved body
+                Right (GroundLetRec name False [] wanted value enclosed, result, done)
+              else generalize generic
+          GroundExactGeneralizeLets -> generalize generic
+          GroundMonomorphicLets -> Left "recursive local generalization"
     else do
       mapEither (\_ -> ()) (groundClosed solved wanted)
       (enclosed, result, done) <- groundInferIn within scope locals solved body
@@ -3050,16 +3310,24 @@ groundCheckBody context globals names state wanted expression =
         solved <- groundUnify next wanted actual
         Right (term, solved)
       lambda slot identity name annotation body = case groundDeref state wanted of
-        GroundArrow domain result -> do
-          following <- case annotation of
-            Nothing -> Right state
-            Just written -> do
-              declared <- monomorphicAnnotation written >>= groundType M.empty
-              groundUnify state domain declared
-          GroundBound binder within scope locals next <-
-            groundBindSlot context globals names following slot identity name domain
-          (term, solved) <- groundCheckBody within scope locals next result body
-          Right (GroundLambda binder False domain term, solved)
+        GroundArrow domain result -> case annotation of
+          Nothing -> do
+            let knownScalar = groundIsScalar state domain
+            GroundBound binder within scope locals next <-
+              groundBindSlot context globals names state slot identity name domain
+            (term, solved) <- groundCheckBody within scope locals next result body
+            seq knownScalar (Right (GroundLambda binder knownScalar domain term, solved))
+          Just written -> do
+            declared <- monomorphicAnnotation written >>= groundType M.empty
+            unified <- groundUnify state domain declared
+            let (param, afterParam) = groundName unified name
+                (coerceName, afterCoerce) = groundName afterParam "coerce"
+            GroundBound coerced within scope locals next <-
+              groundBindSlot context globals names afterCoerce slot identity name declared
+            (term, solved) <- groundCheckBody within scope locals next result body
+            let knownScalar = groundIsScalar solved declared
+                coercedTerm = GroundCoerce coerceName declared (GroundLiteral (XVarTerm param))
+             in seq knownScalar (Right (GroundLambda param knownScalar declared (GroundLet coerced declared coercedTerm term), solved))
         _ -> ordinary
    in case expression of
         SLocalLambda binder annotation body -> lambda (Just binder) Nothing (binderSpelling binder) annotation body
@@ -3091,16 +3359,50 @@ groundRigidVariables ty =
 groundRigidSlots offset variables =
   mapIndexed (\i (name, kind) -> (name, XTyVar (0 - 1 - offset - i), T.bottomKind kind)) variables
 
-groundSignedBody policy datatypes globals names serial ty variables body =
+groundSignedBody single policy datatypes globals names serial ty variables body =
   let context = groundModuleContextWith policy datatypes globals body
-   in groundClosedBody context globals names serial [] ty variables body
+   in groundClosedBody single context globals names serial [] ty variables body
 
-groundClosedBody context globals names serial outer wanted variables body = do
+-- All declaration exits share one representation check. New checked
+-- scopes affect both sides of an application, not just the wanted's RHS.
+-- A recursive component shares one inference state until every row seals.
+data GroundRepCheck = ExistingDeclaration | CheckedDeclaration | InferredDeclaration
+
+groundDeclarationRep route state root inner =
+  let whole = ensure (groundInnerRepFrom True state root) "ground declaration inner representation"
+   in if a1NewlyAdmitted state
+        then whole
+        else case route of
+          ExistingDeclaration -> Right ()
+          CheckedDeclaration -> whole
+          InferredDeclaration -> ensure (groundUnsignedInnerRep state inner) "ground parameter spine inner representation"
+
+-- Recursive rows and constructor fields must close strictly. Only a
+-- standalone signed declaration can restore its own directed boundary.
+groundClosedBody single context globals names serial outer wanted variables body = do
   let kinds = M.fromList T.compareTyVar (append outer variables)
       scoped = GroundRigids True kinds context
-  (term, solved) <- groundCheckBody scoped globals names (GroundState 0 IM.empty IM.empty serial) wanted body
-  value <- groundSealIn kinds solved term
-  case solved of { GroundState _ _ _ next -> Right (groundAbstract variables value, next) }
+  (term, solved@(GroundState _ _ _ next)) <- groundCheckBody scoped globals names (GroundState 0 IM.empty IM.empty serial) wanted body
+  if single
+    then do
+      let directed value = do
+            domain <- groundClosed solved wanted
+            groundDirectedShape False [] variables domain body value next
+      case groundSealIn kinds solved term of
+        Right sealed -> do
+          groundDeclarationRep ExistingDeclaration solved term term
+          if a1NewlyAdmitted solved then directed sealed else Right (groundAbstract variables sealed, next)
+        Left _ -> do
+          ensure (not (groundIsScalar solved wanted)) "phantom scalar declaration"
+          groundDeclarationRep CheckedDeclaration solved term term
+          sealed <- groundSealStandalone True kinds solved term
+          directed sealed
+    else do
+      groundStrictAdmission solved
+      sealed <- groundSealIn kinds solved term
+      Right (groundAbstract variables sealed, next)
+
+groundStrictAdmission state = ensure (not (a1NewlyAdmitted state)) "ground checked local requires general inference"
 
 -- A checked field has the same typed coercion and parameter let
 -- boundaries as Constraint.desugar under a checked root.
@@ -3210,7 +3512,14 @@ groundPlainFieldBody root =
       start = [root]
    in seq start (worklist start)
 
-groundCheckedShape helpers signature variables domain source sealed serial = do
+groundCheckedShape helpers _ variables domain source sealed serial = do
+  ty <- groundClosed (GroundState 0 IM.empty IM.empty 0) domain
+  groundDirectedShape True helpers variables ty source sealed serial
+
+-- Follow Constraint.directed through the source and the sealed term in
+-- lockstep. Reuse the original binder as the coerced local, so every use,
+-- including captures and aliases, observes the same let as on the graph.
+groundDirectedShape field helpers variables ty source sealed serial = do
   let applyFrame acc frame =
         let term = case frame of
               GroundLambdaFrame arg ty binder checked -> XAbs arg ty (XLet binder checked acc)
@@ -3220,13 +3529,17 @@ groundCheckedShape helpers signature variables domain source sealed serial = do
         let term = XLet name impl acc
          in seq term term
       finish value count frames = do
-        ensure (groundInnerPtrTerm value) "ground checked inner representation"
+        ensure (not field || groundInnerPtrTerm value) "ground checked inner representation"
         let directed = foldlStrict applyFrame value frames
             wrapped = foldlStrict applyHelper directed helpers
          in seq directed (seq wrapped (Right (wrapped, count)))
       shape expected body value count frames =
-        let lambda nextExpected nextBody = case value of
-              XAbs binder ty rest ->
+        let lambda written nextExpected nextBody = case (written, value) of
+              (Just _, XAbs arg domain (XLet binder checked rest)) ->
+                let frame = GroundLambdaFrame arg domain binder checked
+                    nextFrames = frame : frames
+                 in seq frame (seq nextFrames (shape nextExpected nextBody rest count nextFrames))
+              (Nothing, XAbs binder ty rest) ->
                 let arg = XName count (Constraint.targetNameHint (X.nameHint binder))
                     checked = groundCoerceChecked (advanceIdentity count 1) ty (XVarTerm arg)
                     frame = GroundLambdaFrame arg ty binder checked
@@ -3236,7 +3549,7 @@ groundCheckedShape helpers signature variables domain source sealed serial = do
               _ -> Left "ground checked lambda shape"
             local nextBody = case value of
               XLet binder rhs rest -> do
-                ensure (groundInnerPtrTerm rhs) "ground checked let representation"
+                ensure (not field || groundInnerPtrTerm rhs) "ground checked let representation"
                 let frame = GroundLetFrame binder rhs
                     nextFrames = frame : frames
                  in seq frame (seq nextFrames (shape expected nextBody rest count nextFrames))
@@ -3246,19 +3559,24 @@ groundCheckedShape helpers signature variables domain source sealed serial = do
               SGivenScope _ nested -> shape expected nested value count frames
               SLocalLet _ _ nested -> local nested
               SLet _ _ nested -> local nested
-              SLocalLambda _ Nothing nested -> case expected of
-                SArrow _ result -> lambda result nested
+              SLocalLambda _ written nested -> case expected of
+                XArrow _ result -> lambda written result nested
                 _ -> finish value count frames
-              SLam _ Nothing nested -> case expected of
-                SArrow _ result -> lambda result nested
+              SLam _ written nested -> case expected of
+                XArrow _ result -> lambda written result nested
                 _ -> finish value count frames
+              SCallSite _ _ _ -> opaque expected value count frames
+              SSourceDefinition _ -> opaque expected value count frames
               _ -> finish value count frames
-  (directed, next) <- shape signature source sealed serial []
-  ty <- groundClosed (GroundState 0 IM.empty IM.empty 0) domain
+      -- These wrappers stop directed checking on the source side.
+      opaque expected value count frames = case expected of
+        XArrow _ _ -> Left "ground checked arrow under source wrapper"
+        _ -> finish value count frames
+  (directed, next) <- shape ty source sealed serial []
   let endCount = advanceIdentity next 1
    in seq endCount (Right (groundAbstract variables (groundCoerceChecked next ty directed), endCount))
 
--- groundDeclaredBody peels redundant annotations for monotypes. Repeated
+-- Only the declaration boundary can lose its outer annotation. Repeated
 -- checks on a constructor need their own coercions in the graph elaborator.
 groundConstructorAnnotation validation annotation original =
   let checked = case validation of Right () -> annotation; Left _ -> Nothing
@@ -3272,8 +3590,8 @@ groundConstructorAnnotation validation annotation original =
 -- fresh state against exactly the instantiated field type. Only closed
 -- xMLF terms and the term-name supply cross field boundaries. Open.check
 -- still checks the assembled group, including evidence and export types.
-groundConstructorBody datatypes globals names serial annotation expected wanted prefix source =
-  let ordinary = groundSignedBody GroundSingleUseLets datatypes globals names serial wanted prefix source
+groundConstructorBody single datatypes globals names serial annotation expected wanted prefix source =
+  let ordinary = groundSignedBody single GroundSingleUseLets datatypes globals names serial wanted prefix source
       pieces expr args = case expr of
         SApp op arg -> pieces op (arg : args)
         SConstructor constructor -> Just (constructor, args)
@@ -3344,7 +3662,7 @@ groundConstructorArgument datatypes context globals names enclosing prefix (term
               slot = V.toInt i
               nextSerial = advanceIdentity serial 1
           ensure (not (M.member compareInt slot scope)) "repeated ground helper slot"
-          (raw, end) <- seq nextSerial (groundClosedBody local scope names nextSerial (append prefix binders) required [] original)
+          (raw, end) <- seq nextSerial (groundClosedBody False local scope names nextSerial (append prefix binders) required [] original)
           (implementation, after) <- groundCheckedShape [] helperRowType binders required original raw end
           let nextScope = M.insert compareInt slot binding scope
               entry = (name, implementation)
@@ -3352,7 +3670,7 @@ groundConstructorArgument datatypes context globals names enclosing prefix (term
            in seq after (seq nextScope (seq entry (seq nextHelpers (close local nextScope after domain variables rowType nextHelpers rest))))
         _ -> do
           ensure (groundPlainFieldBody body) "ground checked field expression"
-          (raw, end) <- groundClosedBody local scope names serial (append prefix variables) domain [] body
+          (raw, end) <- groundClosedBody False local scope names serial (append prefix variables) domain [] body
           groundCheckedShape helpers rowType variables domain body raw end
    in do
         (argument, next) <- case value of
@@ -3366,7 +3684,7 @@ groundConstructorArgument datatypes context globals names enclosing prefix (term
             ensure (Classes.isDirectWantedExpr value) "unchecked constructor field needs general inference"
             let rigid = M.fromList T.compareTyVar (map (\(v, _) -> (v, GroundRigid v)) prefix)
             domain <- groundType rigid field
-            groundClosedBody context globals names count prefix domain [] value
+            groundClosedBody False context globals names count prefix domain [] value
         let applied = XApp term argument
          in seq applied (seq next (Right (applied, next)))
 
@@ -3394,14 +3712,17 @@ groundDeclarationType datatypes annotation = case annotation of
             Right (foldr (\(v, bound) -> XForall v bound) mono prefix, wanted, prefix)
   _ -> Left "ground declaration needs a closed ordinary signature"
 
-groundDeclaredBody annotation expression = case expression of
-  SSignature body written -> do
-    ensure (SourceEquality.eqSAnnotation annotation written) "ground declaration signature mismatch"
-    groundDeclaredBody annotation body
-  SChecked ty body -> do
-    ensure (SourceEquality.eqSAnnotation annotation (SAnnotation [] ty)) "ground declaration body annotation mismatch"
-    groundDeclaredBody annotation body
-  _ -> Right expression
+groundDeclaredBody annotation expression =
+  let checked source = case source of
+        SChecked ty body -> do
+          ensure (SourceEquality.eqSAnnotation annotation (SAnnotation [] ty)) "ground declaration body annotation mismatch"
+          Right body
+        _ -> Right source
+   in case expression of
+        SSignature body written -> do
+          ensure (SourceEquality.eqSAnnotation annotation written) "ground declaration signature mismatch"
+          checked body
+        _ -> checked expression
 
 groundAbstract prefix term = foldr (\(v, bound) -> XTypeAbs v bound) term prefix
 
@@ -3440,8 +3761,8 @@ groundIndexedUsing localLets known parameters members lowered = case (members, l
         validation = Constraint.validateIn datatypes M.empty expression
         written = groundConstructorAnnotation validation (Just annotation) original
     (implementation, _) <- case localLets of
-      GroundSingleUseLets -> groundConstructorBody datatypes globals M.empty first written expected wanted prefix source
-      _ -> groundSignedBody localLets datatypes globals M.empty first wanted prefix source
+      GroundSingleUseLets -> groundConstructorBody True datatypes globals M.empty first written expected wanted prefix source
+      _ -> groundSignedBody True localLets datatypes globals M.empty first wanted prefix source
     fragment <- Open.check env ps (XLet (XName (length parameters) name) implementation (XConstructor "()" []))
     ensure
       ( case Open.bindings fragment of
@@ -3754,6 +4075,10 @@ groundTermFreeVars state initial root =
             GroundBoundUse body ->
               let nextStack = pushTerm rest body
                in seq nextStack (visit seen nextStack)
+            GroundCoerce _ ty body ->
+              let nextSeen = addTy seen ty
+                  nextStack = pushTerm rest body
+               in seq nextSeen (seq nextStack (visit nextSeen nextStack))
             GroundProjectionApplication _ rows ->
               let nextSeen = foldlStrict (\acc (ty, _, _) -> addTy acc ty) seen rows
                   nextStack = foldlStrict (\acc (_, _, body) -> pushTerm acc body) rest rows
@@ -3788,7 +4113,7 @@ groundTermFreeVars state initial root =
                             tail1
                             (seq exit (seq tail2 (seq nextStack (visit (addTy IS.empty ty) nextStack))))
                         )
-            GroundLetRecGroup rows body ->
+            GroundLetRecGroup _ rows body ->
               let nextSeen = foldlStrict (\acc (_, ty, _) -> addTy acc ty) seen rows
                   tail1 = pushTerm rest body
                   nextStack = foldlStrict (\acc (_, _, rhs) -> pushTerm acc rhs) tail1 rows
@@ -3876,6 +4201,7 @@ groundAnchoredVariables datatypes imports state root =
                in seq afterHead (visitIsolatedArgs outerScope afterHead args)
         GroundTypeUse body _ -> visitIsolated outerScope found body
         GroundBoundUse body -> visitIsolated outerScope found body
+        GroundCoerce _ _ body -> visitIsolated outerScope found body
         GroundProjectionApplication _ rows ->
           foldlStrict (\s (_, _, body) -> visitIsolated outerScope s body) found rows
         GroundCase test scrutTy _ _ rows ->
@@ -3899,7 +4225,7 @@ groundAnchoredVariables datatypes imports state root =
         GroundLetRec _ _ _ _ rhs body ->
           let afterRhs = visitIsolated outerScope found rhs
            in seq afterRhs (visitIsolated outerScope afterRhs body)
-        GroundLetRecGroup rows body ->
+        GroundLetRecGroup _ rows body ->
           let afterBody = visitIsolated outerScope found body
            in seq afterBody (foldlStrict (\s (_, _, rhs) -> visitIsolated outerScope s rhs) afterBody rows)
         _ -> found
@@ -3994,6 +4320,7 @@ groundAnchoredVariables datatypes imports state root =
                 (headNode, args) -> visitSpine scope found headNode args
               GroundTypeUse body _ -> sub found body
               GroundBoundUse body -> sub found body
+              GroundCoerce _ _ body -> sub found body
               GroundProjectionApplication _ rows ->
                 foldlStrict (\s (_, _, body) -> sub s body) found rows
               GroundCase test scrutTy _ _ rows ->
@@ -4023,7 +4350,7 @@ groundAnchoredVariables datatypes imports state root =
                         afterRhs = seq nextScope (visitLocalFun nextScope found rhs)
                      in seq afterRhs (visit nextScope afterRhs body)
                   else sub found body
-              GroundLetRecGroup rows body ->
+              GroundLetRecGroup _ rows body ->
                 let nextScope =
                       foldlStrict
                         (\s (name, recTy, _) -> let updated = M.insert X.compareName name recTy s in seq updated updated)
@@ -4045,14 +4372,20 @@ groundAnchoredVariables datatypes imports state root =
 -- whose partial application would retain inner result-hypothesis bounds) and
 -- whose arguments introduce no unanchored open variable binds all remaining
 -- result variables directly at the body's generalization node.
-groundRootHeadSafe :: GroundState -> IntSet -> GroundTerm -> Bool
-groundRootHeadSafe state fixed value =
+groundRootHeadSafe :: Map XName XType -> GroundState -> IntSet -> GroundTerm -> Bool
+groundRootHeadSafe imports state fixed value =
   let walk args node = case node of
         GroundApplication f a ->
           let nextArgs = a : args
            in seq nextArgs (walk nextArgs f)
         GroundTypeUse body _ -> walk args body
         GroundVariable _ scheme _ -> groundPrincipalScheme scheme && allArgSafe args
+        GroundQuantifiedUse name _ _ ->
+          ( case M.lookup X.compareName name imports of
+              Just scheme -> groundPrincipalScheme scheme
+              Nothing -> False
+          )
+            && allArgSafe args
         GroundConstructor _ _ -> allArgSafe args
         GroundLiteral _ -> allArgSafe args
         _ -> False
@@ -4073,7 +4406,9 @@ groundRootHeadSafe state fixed value =
 -- scalar parameter lambdas at top level, while single-use polymorphic
 -- recursive helpers (mono == False) require pointer or locally-scalar params.
 groundUnsignedInnerRep :: GroundState -> GroundTerm -> Bool
-groundUnsignedInnerRep state root =
+groundUnsignedInnerRep state root = groundInnerRepFrom False state root
+
+groundInnerRepFrom nested state root =
   let pointer ty = not (groundIsScalar state ty)
       pushAlt inLam acc (_, rhs) =
         let next = (inLam, rhs) : acc
@@ -4111,9 +4446,15 @@ groundUnsignedInnerRep state root =
                  in seq withAlts (seq next (worklist next))
               else False
           GroundApplication f a ->
-            let tail1 = (inLam, a) : rest
+            -- An imported arrow can supply its scalar domain before its
+            -- argument is inferred. In a new checked path this is not
+            -- evidence that the graph's parameter is scalar.
+            let unsafeOperand = case a of
+                  GroundLambda _ _ ty _ -> nested && not (pointer ty)
+                  _ -> False
+                tail1 = (inLam, a) : rest
                 next = (inLam, f) : tail1
-             in seq tail1 (seq next (worklist next))
+             in if unsafeOperand then False else seq tail1 (seq next (worklist next))
           GroundLet _ _ rhs body ->
             let innerRhs = if inLam then rhs else peelDefLam rhs
                 tail1 = (inLam, body) : rest
@@ -4127,7 +4468,8 @@ groundUnsignedInnerRep state root =
                     next = rhsEntry : tail1
                  in seq rhsEntry (seq tail1 (seq next (worklist next)))
               else False
-          GroundLetRecGroup defs body ->
+          GroundLetRecGroup True _ _ -> False
+          GroundLetRecGroup False defs body ->
             let tail1 = (inLam, body) : rest
              in case seq tail1 (foldlStrict (pushRecGroup inLam) (Just tail1) defs) of
                   Nothing -> False
@@ -4141,17 +4483,22 @@ groundUnsignedInnerRep state root =
           GroundBoundUse body ->
             let next = (inLam, body) : rest
              in seq next (worklist next)
+          GroundCoerce _ _ body ->
+            -- Sealing checks each coercion chain at its own boundary.
+            -- Do not scan nested subtrees twice.
+            if nested then worklist rest else worklist ((inLam, body) : rest)
           GroundProjectionApplication _ rows ->
             let next = foldlStrict (pushProj inLam) rest rows
              in seq next (worklist next)
           _ -> worklist rest
-      start = [(False, root)]
+      start = [(nested, root)]
    in seq start (worklist start)
 
 groundParameterSpine :: GroundState -> SExpr -> GroundType -> GroundTerm -> Either String (XType, XTerm)
-groundParameterSpine = groundParameterSpineIn Data.emptyDataEnv []
+groundParameterSpine = groundParameterSpineIn True Data.emptyDataEnv []
 
 groundParameterSpineIn ::
+  Bool ->
   DataEnv ->
   [(XName, XType)] ->
   GroundState ->
@@ -4159,7 +4506,7 @@ groundParameterSpineIn ::
   GroundType ->
   GroundTerm ->
   Either String (XType, XTerm)
-groundParameterSpineIn datatypes parameters state@(GroundState next known ranks serial) expression ty term = do
+groundParameterSpineIn allowPhantomEvidence datatypes parameters state@(GroundState next known ranks serial) expression ty term = do
   ensure (groundPlainUnsignedBody expression) "ground parameter spine requires plain body"
   ensure (groundStarOnly state ty) "ground parameter spine requires star-kinded variables"
   let vars = reverse (snd (groundOrderedFreeVars state (IS.empty, []) ty))
@@ -4171,7 +4518,9 @@ groundParameterSpineIn datatypes parameters state@(GroundState next known ranks 
          in seq updated updated
       rigid = GroundState next (foldlStrict insertRigid known vars) ranks serial
       scope = M.fromList T.compareTyVar (map (\i -> (XTyVar i, XBot)) vars)
-  _ <- groundLocalEvidenceWith True scope state rigid vars term
+      outerWanted = groundOuterWantedVars state term
+  ensure (not (any (\i -> IS.member i outerWanted) vars)) "outer wanted variable"
+  _ <- groundLocalEvidenceWith False scope state rigid vars term
   -- Batched dictionary abstractions have a single shared graph scope.
   -- Only use the one-scope-per-lambda rule for explicit abstractions.
   let explicit source = case source of
@@ -4217,11 +4566,17 @@ groundParameterSpineIn datatypes parameters state@(GroundState next known ranks 
         let resultOnly = reverse (snd (groundOrderedFreeVars state (seen, []) result))
             unanchoredSeen = not (IS.isSubsetOf seen fixed)
             unanchoredResult = any (\i -> not (IS.member i fixed)) resultOnly
+        ensure
+          ( case groundDeref state result of
+              GroundVar v -> IS.member v seen
+              _ -> True
+          )
+          "bare quantified result requires general inference"
         ensure (not unanchoredSeen) "ground specialization is ambiguous"
-        ensure (not unanchoredResult || groundRootHeadSafe state fixed value) "ground specialization is ambiguous"
-        ensure (groundUnsignedInnerRep rigid value) "ground parameter spine inner representation"
+        ensure (not unanchoredResult || groundRootHeadSafe imports state fixed value) "ground specialization is ambiguous"
+        groundDeclarationRep InferredDeclaration rigid term value
         output <- groundClosed rigid result
-        body <- groundSealIn scope rigid value
+        body <- groundSealStandalone allowPhantomEvidence scope rigid value
         let leaf = quantify resultOnly (output, body)
          in seq (fst leaf) (seq (snd leaf) (Right (foldlStrict applyFrame leaf frames)))
       peel fresh seen frames result value = case (groundDeref state result, value) of
@@ -4311,9 +4666,20 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
               (GroundState 0 IM.empty IM.empty (count + 1))
               rhs
           case groundClosed solved ty of
-            Right closed -> mapEither (closed,) (groundSeal solved template)
+            Right closed -> case groundSeal solved template of
+              Right sealed -> do
+                groundDeclarationRep ExistingDeclaration solved template template
+                Right (closed, sealed)
+              Left _ ->
+                let peelTop node = case node of
+                      GroundLambda _ _ _ body -> peelTop body
+                      _ -> node
+                 in do
+                      ensure (groundPlainUnsignedBody rhs) "ground specialization requires plain body"
+                      groundDeclarationRep InferredDeclaration solved template (peelTop template)
+                      mapEither (closed,) (groundSealStandalone True M.empty solved template)
             Left _ ->
-              let parameterized = groundParameterSpineIn datatypes ps solved rhs ty template
+              let parameterized = groundParameterSpineIn True datatypes ps solved rhs ty template
                in if null parameters
                     then case groundProjection solved template of
                       Right proof -> Right proof
@@ -4422,13 +4788,14 @@ groundRecursiveGroupUsing selectRows known parameters members declarations expre
         let (terms, first) = case prepared of
               Nothing -> (IM.empty, advanceIdentity count (length rows))
               Just result -> result
-            checkRow state@(done, serial) member@(GroundMember i binder ty _ _ _) = case IM.lookup i terms of
+            checkRow (done, serial) (GroundMember i binder ty wanted prefix rhs) = case IM.lookup i terms of
               Just term -> Right ((binder, ty, term) : done, serial)
-              Nothing ->
+              Nothing -> do
                 let annotation = case M.lookup compareInt i declared of
                       Just (_, ann, original) -> groundConstructorAnnotation validation ann original
                       _ -> Nothing
-                 in groundRecursiveBodyWithFields annotation datatypes globals M.empty state member
+                (sealed, next) <- groundConstructorBody False datatypes globals M.empty serial annotation ty wanted prefix rhs
+                Right ((binder, ty, sealed) : done, next)
         (reversed, _) <- foldM checkRow ([], first) rows
         fragment <- Open.check env ps (XLetRec (reverse reversed) (XConstructor "()" []))
         ensure
@@ -4507,10 +4874,11 @@ groundInferredRows datatypes declared count imported definitions reason = do
       seal solved (known, schemes, ready) (GroundMember i n _ wanted _ rhs, term) = do
         scheme <- groundClosed solved wanted
         ty <- groundType M.empty scheme
-        value <- groundSealUsing (groundResult (Right XBot)) M.empty solved term
+        value <- groundSealRecursive solved term
         let row = GroundMember i n scheme ty [] rhs
             nextSchemes = (n, scheme) : schemes
          in seq nextSchemes (Right (enter known row, nextSchemes, IM.insert i (row, value) ready))
+      -- No recursive row may open the checked-local or phantom evidence fallback.
       -- A signed edge can connect otherwise independent unsigned components.
       -- Enter just the current knot alongside imports and closed predecessors.
       -- Seal its contracts and proofs before any dependent body is visited.
@@ -4523,10 +4891,11 @@ groundInferredRows datatypes declared count imported definitions reason = do
               let scope = foldlStrict enter known group
               ensure (M.size scope == M.size known + length group) reason
               (templates, solved) <- foldM (constrain scope) ([], first) group
-              (next, nextSchemes, checked) <- foldM (seal solved) (known, schemes, ready) templates
               -- Only the term supply crosses components. The original type slot
               -- supply reserves all member roots without inheriting substitutions.
               let GroundState _ _ _ supply = solved
+              groundStrictAdmission solved
+              (next, nextSchemes, checked) <- foldM (seal solved) (known, schemes, ready) templates
               Right (next, nextSchemes, checked, GroundState start IM.empty IM.empty supply)
         case group of
           [GroundMember i n _ _ _ rhs] ->
@@ -4536,20 +4905,21 @@ groundInferredRows datatypes declared count imported definitions reason = do
                 let context = groundModuleContextWith GroundExactGeneralizeLets datatypes known rhs
                 (template, ty, solved) <- groundInferIn context known M.empty first rhs
                 let GroundState _ _ _ supply = solved
+                groundStrictAdmission solved
                 case groundClosed solved ty of
                   Right scheme -> do
                     let peelTop node = case node of
                           GroundLambda _ _ _ body -> peelTop body
                           _ -> node
                     ensure (groundPlainUnsignedBody rhs) "ground specialization requires plain body"
-                    ensure (groundUnsignedInnerRep solved (peelTop template)) "ground parameter spine inner representation"
+                    groundDeclarationRep InferredDeclaration solved template (peelTop template)
                     monoTy <- groundType M.empty scheme
-                    value <- groundSealUsing (groundResult (Right XBot)) M.empty solved template
+                    value <- groundSealRecursive solved template
                     let row = GroundMember i n scheme monoTy [] rhs
                         nextSchemes = (n, scheme) : schemes
                      in seq nextSchemes (Right (enter known row, nextSchemes, IM.insert i (row, value) ready, GroundState start IM.empty IM.empty supply))
                   Left _ -> do
-                    (scheme, value) <- groundParameterSpineIn datatypes schemes solved rhs ty template
+                    (scheme, value) <- groundParameterSpineIn False datatypes schemes solved rhs ty template
                     binding <- case groundPrincipalImport n scheme of
                       Just found -> Right found
                       Nothing -> Left reason
@@ -4656,12 +5026,6 @@ groundMember datatypes declared count (ordinal, (i, (name, mode, rhs))) = case (
     source <- groundDeclaredBody annotation rhs
     Right (GroundMember (V.toInt i) (XName (advanceIdentity count ordinal) name) expected ty prefix source)
   _ -> Left "ground recursive member requires a closed monotype"
-
-groundRecursiveBody = groundRecursiveBodyWithFields Nothing
-
-groundRecursiveBodyWithFields annotation datatypes globals names (reversed, serial) (GroundMember _ binder expected wanted prefix rhs) = do
-  (sealed, next) <- groundConstructorBody datatypes globals names serial annotation expected wanted prefix rhs
-  Right ((binder, expected, sealed) : reversed, next)
 
 -- Closed nonrecursive monotypes need no generalization. This deliberately
 -- partial elaborator accepts only exact monomorphic uses and
