@@ -430,10 +430,14 @@ emitNativeRoot produce installed graph (CompiledRoot root dependencies admission
       objects = case dependencies of
         CheckedObjects values -> map checkedObject values
         SourcePrelude object -> [checkedObject object]
-        FixedPrelude witness -> [(Artifact.builtinCrateIdentity, Artifact.decodeObject (Context.interface witness) Builtin.builtinObject)]
+        FixedPrelude _ -> []
         LibraryDependencies _ -> []
       byCrate = M.fromList compareString objects
       load (owner, why) = case dependencies of
+        FixedPrelude witness ->
+          if eqString owner Artifact.builtinCrateIdentity
+            then Literal.checkedCrateImage witness Builtin.objectImage
+            else ioReturn (Left (owner ++ ": " ++ why ++ "; no checked implementation is available"))
         LibraryDependencies raw -> case find
           (\entry -> eqString owner (Artifact.crateId (Libraries.libraryInterface entry)))
           (Libraries.libraryObjects raw) of
@@ -510,7 +514,7 @@ frontendStrictFields (Compilation _ _ _ _ _ _ stricts) = stricts
 
 prepared = Context.checkCompilerPrelude Builtin.builtin
 
-cratePrelude = case prepared of Right witness -> Just (witness, Builtin.builtinObject); Left _ -> Nothing
+cratePrelude = case prepared of Right witness -> Just (witness, Builtin.objectImage); Left _ -> Nothing
 
 verifyBuiltinImages = case Artifact.builtinPrelude of
   Left message -> ioReturn (Left message)
@@ -531,7 +535,13 @@ verifyBuiltinImages = case Artifact.builtinPrelude of
               else do
                 iface <- check meta Builtin.interfaceOctets
                 body <- if iface then check unit Builtin.objectOctets else ioReturn False
-                ioReturn (ensure (iface && body) error)
+                if iface && body
+                  then case prepared of
+                    Left message -> ioReturn (Left message)
+                    Right witness -> do
+                      checked <- Literal.checkedCrateImage witness unit
+                      ioReturn (do _ <- checked; Right ())
+                  else ioReturn (Left error)
 
 -- Only the fixed generator's physically verified images enter this route.
 -- The build compares both byte encodings against fresh ordinary preparation.
@@ -708,10 +718,6 @@ verifyBuiltin identity = do
   ensure
     (eqString (Literal.rawPrelude fresh) (Literal.rawPrelude Builtin.builtin))
     "prepared Prelude differs from fresh complete preparation"
-  object <- Artifact.builtinPrelude
-  ensure
-    (eqString (Artifact.encodeObject object) Builtin.builtinObject)
-    "prepared Prelude split object differs from fresh complete preparation"
 
 data Source = SourceFile String | SourceText String String | SourceStdin
 
