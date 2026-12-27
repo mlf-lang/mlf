@@ -99,7 +99,7 @@ def bad_programs():
         yield HEADER + bytes(program), 'term instruction or operands'
 
 
-def compile_fixtures(work, receipt, producer):
+def compile_fixtures(work, receipt, producer, fixture=FIXTURE):
     # Use the authenticated host objects, the checked-in runtime and a new
     # offline project for each native build. Never use an installed fixture.
     def run(command):
@@ -124,17 +124,17 @@ def compile_fixtures(work, receipt, producer):
         links.append(obj)
     ghc = producer['ghc']['path']
     run([ghc, '-c', *flags, *build.EXHAUSTIVENESS_FLAGS, '-i', '-i' + str(directory / 'objects'),
-         '-o', 'Main.o', '-ohi', 'Main.hi', FIXTURE])
+         '-o', 'Main.o', '-ohi', 'Main.hi', fixture])
     run([ghc, *flags, '-rtsopts=ignoreAll', 'Main.o', *links, '-o', 'host-fixture'])
     binaries = {'ghc': work / 'host-fixture'}
     packages = ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-language-core']
     project = {
         'format': 1, 'name': 'term-blocks', 'version': '0.1.0',
         'dependencies': {p: {'path': os.path.relpath(ROOT / 'libraries' / p, work)} for p in packages},
-        'executables': {'terms': {'main': FIXTURE.name, 'profile': 'compact-gc',
+        'executables': {'terms': {'main': fixture.name, 'profile': 'compact-gc',
                                   'dependencies': packages, 'source-syntax': 'shared-haskell-v1'}},
     }
-    shutil.copyfile(FIXTURE, work / FIXTURE.name)
+    shutil.copyfile(fixture, work / fixture.name)
     manifest = work / 'mlf-package.json'
     manifest.write_text(json.dumps(project))
     for backend in ('mlf-ncg', 'llvm'):

@@ -1,0 +1,372 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Main where
+
+import qualified Bootstrap.ArtifactGroups as G
+import qualified Bootstrap.ArtifactOwners as O
+import qualified Bootstrap.Module as F
+import qualified Bootstrap.Std as S
+import Bootstrap.Types
+import MLF.Primitive
+
+right :: forall a. Either String a -> IO a
+right result = case result of
+  Left e -> panic e
+  Right value -> ioReturn value
+
+expect :: String -> Bool -> IO ()
+expect label ok = if ok then putStrLn label else panic label
+
+reject :: forall a. String -> Either String a -> IO ()
+reject label result = case result of
+  Left e -> putStrLn (label ++ " " ++ e)
+  Right _ -> panic label
+
+a = O.Owner "P" "A"
+b = O.Owner "P" "B"
+c = O.Owner "P" "C"
+q = O.Owner "Q" "A"
+
+key name role = O.Key "P" (F.Entity "A" name role)
+f = key "f" F.Value
+g = O.Key "P" (F.Entity "B" "g" F.Value)
+k = key "D" F.Datatype
+ctor = key "Mk" (F.Constructor "D")
+field = key "x" (F.FieldSelector "D")
+method = key "m" (F.Method "C")
+layout = O.Layout k
+wrapper = O.Wrapper ctor
+dictionary = O.Dictionary a "C Int"
+sup = O.Superclass (key "C" F.Class) 0
+defaultSlot = O.DefaultMethod method
+given = O.Alias "f" f
+renamed = O.Alias "alias" f
+other = O.Alias "g" g
+saved = [O.Grant dictionary,O.Grant layout]
+
+ty :: Int -> XType
+ty i = let t = XTyVar i in XForall t XBot (XArrow (XVar t) (XVar t))
+typed n = O.Scheme (ty n) True
+shared name n = O.Shared (O.Exposed name) (typed n)
+helper = O.Private 0 "helper" (ty 16) False
+base = O.Block a [helper,shared f 70]
+
+exact :: Int -> Bool -> O.Contract -> Bool
+exact n flag contract = case contract of
+  O.Scheme (XForall (XTyVar i) XBot (XArrow (XVar (XTyVar j)) (XVar (XTyVar r)))) p ->
+    n == i && n == j && n == r && flag == p
+  _ -> False
+
+-- Both modules have private slot zero. C sees f through B, including the
+-- original protection and binder IDs. Q.A has the same module name as P.A.
+routes :: IO ()
+routes = do
+  let scopes = [O.Scope c [(b,renamed)] [given], O.Scope b [(a,given),(c,given)] [other,renamed],
+                O.Scope a [(b,other)] [given], O.Scope q [] []]
+      blocks = [O.Block b [shared g 16,helper],O.Block c [],O.Block q [helper]]
+      check block = do
+        table <- right (O.assemble scopes (block : blocks))
+        rows <- right (O.project table b)
+        expect "alias" (case rows of
+          [(O.Alias h _,x),(O.Alias t (O.Key p (F.Entity m z F.Value)),y)] ->
+            h == "g" && exact 16 True x && t == "alias" && p == "P" && m == "A" && z == "f" && exact 70 True y
+          _ -> False)
+        ioReturn table
+  table <- check base
+  _ <- check (O.Block a [shared f 70,O.Private 0 "renamed" XBot True])
+  fromB <- right (O.resolve table a (O.Link (O.Exposed g)))
+  fromC <- right (O.resolve table c (O.Link (O.Exposed f)))
+  pa <- right (O.resolve table a (O.Local a 0))
+  pb <- right (O.resolve table b (O.Local b 0))
+  expect "cycle" (exact 16 True fromB && exact 70 True fromC && exact 16 False pa && exact 16 False pb)
+  reject "cross" (O.resolve table b (O.Local a 0))
+  reject "package" (O.resolve table q (O.Local a 0))
+  reject "transitive" (O.resolve table c (O.Link (O.Exposed g)))
+  reject "fake-helper" (O.resolve table a (O.Link (O.Exposed (key "helper" F.Value))))
+  reject "missing" (O.resolve table a (O.Local a 1))
+  reject "negative" (O.resolve table a (O.Local a (0 - 1)))
+  reject "unknown" (O.project table (O.Owner "P" "X"))
+
+-- Explicit empty export lists retain layout and instance obligations.
+support :: IO ()
+support = do
+  let service s = O.Shared (O.Restricted s)
+      blocks = [O.Block a [helper,service layout O.Nominal,service dictionary (typed 1)],O.Block b [O.Entry XBot False]]
+  table <- right (O.assemble [O.Scope a [] saved,O.Scope b [(a,O.Grant layout)] []] blocks)
+  rows <- right (O.project table a)
+  empty <- right (O.project table b)
+  expect "empty" (S.null empty && (case O.entry table "P" of
+    Just (owner,O.Scheme XBot False) -> O.compareOwner owner b == 0
+    _ -> False))
+  expect "ordered-support" (case rows of
+    [(O.Grant (O.Dictionary owner name),x),(O.Grant (O.Layout _),O.Nominal)] ->
+      O.compareOwner a owner == 0 && name == "C Int" && exact 1 True x
+    _ -> False)
+  _ <- right (O.resolve table b (O.Link (O.Restricted layout)))
+  reject "no-instance" (O.resolve table b (O.Link (O.Restricted dictionary)))
+  reject "no-type" (O.resolve table b (O.Link (O.Exposed k)))
+  let ports = [O.Alias "x" field,O.Grant wrapper,O.Grant sup,O.Grant defaultSlot]
+      members = [shared field 1,service wrapper (typed 2),service sup (typed 3),service defaultSlot (typed 4)]
+  second <- right (O.assemble [O.Scope a [] ports,O.Scope c (S.map (\p -> (a,p)) ports) []]
+                    [O.Block c [],O.Block a members])
+  w <- right (O.resolve second c (O.Link (O.Restricted wrapper)))
+  s <- right (O.resolve second c (O.Link (O.Restricted sup)))
+  d <- right (O.resolve second c (O.Link (O.Restricted defaultSlot)))
+  expect "separate" (exact 2 True w && exact 3 True s && exact 4 True d)
+  reject "constructor" (O.resolve second c (O.Link (O.Exposed ctor)))
+  reject "method" (O.resolve second c (O.Link (O.Exposed method)))
+  reject "layout" (O.resolve second c (O.Link (O.Restricted layout)))
+  reject "superclass" (O.resolve second c (O.Link (O.Restricted (O.Superclass (key "C" F.Class) 1))))
+
+malformed :: IO ()
+malformed = do
+  let one ports members = O.assemble [O.Scope a [] ports] [O.Block a members]
+      own = O.Scope a [] [given]
+      bind = shared f 70
+      bad label role = reject label (one [O.Grant role] [])
+      imported label port = reject label (O.assemble [own,O.Scope b [(a,port)] []] [base,O.Block b []])
+  reject "invalid" (O.assemble [] [O.Block (O.Owner "" "A") []])
+  reject "duplicate" (O.assemble [own] [base,base])
+  reject "absent" (O.assemble [own] [])
+  reject "extra" (O.assemble [] [base])
+  reject "scopes" (O.assemble [own,own] [base])
+  reject "empty-name" (one [] [O.Private 0 "" XBot False])
+  reject "hole" (one [] [O.Private 1 "h" XBot False])
+  reject "repeat-slot" (one [] [helper,helper])
+  reject "repeat-name" (one [] [helper,O.Private 1 "helper" XBot False])
+  reject "shadow" (one [renamed] [O.Private 0 "f" XBot True,bind])
+  reject "two-entries" (O.assemble [O.Scope a [] [],O.Scope b [] []]
+    [O.Block a [O.Entry XBot True],O.Block b [O.Entry XBot True]])
+  reject "owner" (one [other] [shared g 70])
+  reject "invisible" (one [] [bind])
+  reject "duplicate-symbol" (one [given] [bind,bind])
+  reject "namespace" (one [given,O.Alias "f" field] [])
+  reject "repeat-grant" (one [O.Grant layout,O.Grant layout] [])
+  reject "empty-alias" (one [O.Alias "" f] [])
+  reject "parent" (one [O.Alias "m" (key "m" (F.Method ""))] [])
+  reject "nominal-value" (one [given] [O.Shared (O.Exposed f) O.Nominal])
+  reject "type-value" (one [O.Alias "D" k] [shared k 3])
+  reject "promote" (one [given] [O.Private 0 "f" XBot True])
+  bad "wrong-layout" (O.Layout ctor)
+  bad "wrong-wrapper" (O.Wrapper field)
+  bad "wrong-default" (O.DefaultMethod f)
+  bad "wrong-super" (O.Superclass k 0)
+  bad "negative-super" (O.Superclass (key "C" F.Class) (0 - 1))
+  bad "empty-key" (O.Dictionary a "")
+  imported "wrong-alias" renamed
+  imported "other-package" (O.Alias "f" (O.Key "Q" (F.Entity "A" "f" F.Value)))
+  imported "other-role" (O.Alias "f" (key "f" (F.Method "C")))
+  reject "wrong-parent" (O.assemble
+    [O.Scope a [] [O.Alias "x" field],O.Scope b [(a,O.Alias "x" (key "x" (F.FieldSelector "Y")))] []]
+    [O.Block a [shared field 2],O.Block b []])
+  reject "provider" (O.assemble [O.Scope a [(q,given)] []] [O.Block a []])
+  reject "cycle" (O.assemble [own,O.Scope b [(c,given)] [given],O.Scope c [(b,given)] [given]]
+                    [base,O.Block b [],O.Block c []])
+
+wide :: IO ()
+wide = do
+  let label i = O.Owner "P" (showInt i)
+      step i = O.Scope (label i) [(if i == 1 then a else label (i - 1),given)] [given]
+      order = S.reverse (S.range 1 4096)
+      members = S.map (\i -> O.Private i (showInt i) XBot False) (S.range 0 8191)
+  table <- right (O.assemble (O.Scope a [] [given] : S.map step order)
+                   (O.Block a (shared f 70 : members) : S.map (\i -> O.Block (label i) []) order))
+  last <- right (O.resolve table (label 4096) (O.Link (O.Exposed f)))
+  _ <- right (O.resolve table a (O.Local a 8191))
+  expect "deep" (exact 70 True last)
+
+value name = O.Link (O.Exposed name)
+local i = O.Local a i
+constant root = G.Body root [] (XIntTerm 1) []
+use root target =
+  let n = XName 7 "dep"
+   in G.Body root [(n,target)] (XVarTerm n) [n]
+
+groups :: IO ()
+groups = do
+  let fa = G.Bound (value f)
+      gb = G.Bound (value g)
+      ha = G.Bound (local 0)
+      hb = G.Bound (O.Local b 0)
+      defs = [ha,fa,gb,hb]
+      scopes = [O.Scope a [(b,other)] [given],O.Scope b [(a,given)] [other]]
+      blocks = [O.Block b [shared g 70,helper],base]
+      leaf = constant fa
+      mid = use gb (value f)
+      end = use ha (value g)
+      isolated = use hb (O.Local b 0)
+      h = use fa (local 0)
+      chain = [isolated,mid,end,leaf]
+      cycle = [end,isolated,h,mid]
+      singles = S.map G.Single
+      rec = G.Recursive
+  table <- right (O.assemble scopes blocks)
+  let schedule = G.verify table "P" defs
+      read = G.plan table "P" defs
+  right (schedule chain [G.Single 1,G.Single 2,G.Single 0,rec [3]])
+  right (schedule cycle [rec [0,1,2],rec [3]])
+  putStrLn "interleaving"
+  reject "split" (schedule cycle [G.Single 1,G.Single 2,G.Single 0,rec [3]])
+  reject "merge" (schedule cycle [rec [0,1,2,3]])
+  reject "backwards" (schedule chain [G.Single 0,G.Single 2,G.Single 1,rec [3]])
+  reject "reorder" (schedule cycle [rec [1,0,2],rec [3]])
+  reject "loop" (schedule cycle [rec [0,1,2],G.Single 3])
+  reject "tie" (schedule cycle [rec [3],rec [0,1,2]])
+  reject "incomplete" (schedule cycle [rec [0,1,2]])
+  reject "extra-group" (schedule cycle [rec [0,1,2],rec [3],G.Single 4])
+  reject "missing-private" (G.plan table "P" [fa,gb,ha] [])
+  reject "duplicate-root" (G.plan table "P" [fa,fa] [])
+  reject "not-local" (G.plan table "P" [G.Bound (O.Local q 0)] [])
+  reject "missing-entry" (G.plan table "P" [G.Program a] [])
+  reject "missing-body" (read [end,h,mid])
+  reject "duplicate-body" (read (leaf : chain))
+  reject "unexpected-body" (read (constant (G.Program b) : chain))
+  reject "private-use" (read [end,h,use gb (local 0),isolated])
+  let x = XName 0 "head"
+      y = XName 1 "arg"
+      z = XName 0 "other"
+      term = XInstantiationSpine x [("u",True,XVarTerm y),("v",False,XVarTerm z)]
+      params = [(x,local 0),(y,value g)]
+      probe args names = [G.Body fa args term names,constant ha,constant gb,constant hb]
+      bound = XLetRec [(x,XBot,XVarTerm z)] (XAbs y XBot term)
+      u = XName 2 "u"
+      v = XName 3 "v"
+      defsXY = [(u,XBot,XApp (XVarTerm v) (XVarTerm x)),(v,XBot,XApp (XVarTerm u) (XVarTerm y))]
+      rhs names = [G.Body fa params (XLetRec defsXY (XVarTerm z)) names,constant ha,constant gb,constant hb]
+  right (schedule (probe params [x,y,z]) (singles [0,2,1,3]))
+  right (schedule [G.Body fa [] bound [],constant ha,constant gb,constant hb] (singles [0,1,2,3]))
+  right (schedule (rhs [x,y,z]) (singles [0,2,1,3]))
+  putStrLn "scope-and-first-use"
+  reject "spine-order" (read (probe params [x,z,y]))
+  reject "rhs-order" (read (rhs [y,x,z]))
+  reject "multiplicity" (read (probe params [x,y]))
+  reject "hint" (read (probe params [x,y,x]))
+  reject "order" (read (probe (S.reverse params) [x,y,z]))
+  reject "omitted" (read (probe [(x,local 0)] [x,y,z]))
+  reject "repeated" (read (probe (S.append params params) [x,y,z]))
+  reject "first-hint" (read (probe [(z,local 0),(y,value g)] [x,y,z]))
+
+services :: IO ()
+services = do
+  let foreignKey = O.Key "Q" (F.Entity "A" "f" F.Value)
+      imported = O.Alias "f" foreignKey
+      service s = O.Shared (O.Restricted s)
+      ref s = O.Link (O.Restricted s)
+      symbols = [method,field,f]
+      supportRows = [dictionary,wrapper,sup,defaultSlot]
+      direct = [ctor,key "True" (F.Boolean True),key "put" (F.Primitive PPutStr)]
+      expose n@(O.Key _ entity) = O.Alias (F.spelling entity) n
+      names = S.append symbols direct
+      ports = S.append (S.map expose names) (S.map O.Grant (layout : supportRows))
+      members = S.append (S.map (\n -> shared n 5) names) (S.map (\s -> service s (typed 5)) supportRows)
+      scopes = [O.Scope q [] [imported],O.Scope a [(q,imported)] ports]
+      blocks = [O.Block a (O.Entry XBot False : service layout O.Nominal : members),O.Block q [shared foreignKey 5]]
+      targets = S.append (S.map value symbols) (S.map ref supportRows)
+      defs = G.Program a : S.map G.Bound targets
+      rows = S.zipWith use defs (S.append targets [value foreignKey])
+  table <- right (O.assemble scopes blocks)
+  right (G.verify table "P" defs (S.reverse rows) (S.map G.Single (S.reverse (S.range 0 7))))
+  putStrLn "support-and-external"
+  reject "entry-owner" (G.plan table "P" [G.Program b] [])
+  reject "layout-body" (G.plan table "P" [G.Bound (ref layout)] [])
+  reject "ctor-body" (G.plan table "P" [G.Bound (value ctor)] [])
+  reject "supply-ctor" (G.plan table "P" defs (S.zipWith use defs (value ctor : targets)))
+  reject "supply-layout" (G.plan table "P" defs (S.zipWith use defs (ref layout : targets)))
+  reject "private-dep" (G.plan table "P" defs (S.zipWith use defs (O.Local q 0 : targets)))
+
+privateTable n =
+  let members = S.map (\i -> O.Private i (showInt i) XBot False) (S.range 0 (n - 1))
+   in right (O.assemble [O.Scope a [] []] [O.Block a members])
+
+-- One long chain and one genuinely recursive component of the same size.
+large :: IO ()
+large = do
+  let end = 8191
+      ids = S.range 0 end
+      root i = G.Bound (local i)
+      path = S.map (\i -> use (root i) (local (i + 1))) (S.range 0 (end - 1))
+  table <- privateTable (end + 1)
+  let check last = G.verify table "P" (S.map root ids) (last : path)
+  right (check (constant (root end)) (S.map G.Single (S.reverse ids)))
+  right (check (use (root end) (local 0)) [G.Recursive ids])
+  putStrLn "large-groups"
+
+-- A decoded XT can reach depth 16,384 before the first occurrence.
+nested :: IO ()
+nested = do
+  table <- privateTable 1
+  let root = G.Bound (local 0)
+      name i = XName i "v"
+      term = S.foldlStrict (\t i -> XAbs (name i) XBot t) (XVarTerm (name 0)) (S.range 0 16382)
+  right (G.verify table "P" [root] [G.Body root [] term []] [G.Single 0])
+  putStrLn "deep-binding"
+
+-- The last row references every still-open vertex, including itself.
+backlinks :: Int -> IO ()
+backlinks end = do
+  table <- privateTable (end + 1)
+  let ids = S.range 0 end
+      root i = G.Bound (local i)
+      name i = XName i "v"
+      path = S.map (\i -> use (root i) (local (i + 1))) (S.range 0 (end - 1))
+      params = S.map (\i -> (name i,local i)) ids
+      rows = S.map (\i -> ("arg",False,XVarTerm (name i))) (S.range 1 end)
+      term = XInstantiationSpine (name 0) rows
+      body = G.Body (root end) params term (S.map name ids)
+  right (G.verify table "P" (S.map root ids) (body : path) [G.Recursive ids])
+  putStrLn ("backlinks-" ++ showInt (end + 1))
+
+-- Every directed graph on three definitions, including all self edges.
+-- Print the actual groups for the independent reachability oracle.
+exhaustive :: IO ()
+exhaustive = do
+  table <- privateTable 3
+  let ids = [0,1,2]
+      root i = G.Bound (local i)
+      describe group = case group of
+        G.Single i -> " s" ++ showInt i
+        G.Recursive members -> " r" ++ concatStringList (S.map showInt members)
+      node mask i =
+        let deps = S.filter (\j -> andInt mask (shiftLInt 1 (3 * i + j)) /= 0) ids
+            names = S.map (\j -> XName j "ref") deps
+            body = S.foldlStrict (\t n -> XApp t (XVarTerm n)) (XIntTerm 0) names
+         in G.Body (root i) (S.zip names (S.map local deps)) body names
+      run mask =
+        if mask > 511 then ioReturn ()
+        else do
+          result <- right (G.plan table "P" (S.map root ids) (S.map (node mask) [2,0,1]))
+          putStrLn (showInt mask ++ concatStringList (S.map describe result))
+          run (mask + 1)
+  run 0
+
+main :: IO ()
+main = do
+  none <- right (O.assemble [] [])
+  _ <- right (G.verify none "P" [] [] [])
+  let named = O.Alias "D" k
+  both <- right (O.assemble [O.Scope a [] [named,O.Alias "D" f]] [O.Block a [shared f 2,O.Shared (O.Exposed k) O.Nominal]])
+  rows <- right (O.project both a)
+  expect "namespaces" (S.length rows == 2 && S.isNothing (O.entry both "P"))
+  only <- right (O.assemble [O.Scope a [] []] [O.Block a []])
+  right (G.verify only "P" [] [] [])
+  reject "unknown-package" (G.plan only "Q" [] [])
+  reject "empty-package" (G.plan none "" [] [])
+  routes
+  support
+  malformed
+  wide
+  groups
+  services
+  large
+  nested
+  backlinks 8191
+  backlinks 32767
+  exhaustive
