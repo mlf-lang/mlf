@@ -452,7 +452,9 @@ keyScopes root initial =
           KeyForm _ fields -> go known (ScopeWorkList fields rest)
         ScopeWorkList fields rest -> case fields of
           [] -> go known rest
-          field : more -> go known (ScopeWorkOne field (case more of [] -> rest; _ -> ScopeWorkList more rest))
+          -- Pop empty tails here, not through a deferred test per ancestor.
+          -- The next sibling must remain lazy until the child is visited.
+          field : more -> go known (ScopeWorkOne field (ScopeWorkList more rest))
    in go initial (ScopeWorkOne root ScopeWorkDone)
 
 -- A frame keeps only its pending siblings and the chunks already written,
@@ -1082,9 +1084,22 @@ canonicalModuleScopes rank root =
         _ -> next seen rest
    in visit emptyScopeOwnerTable root []
 
-canonicalExpressionIn derived observable slots projected givens rank env depth types typeDepth expression =
-  canonicalExpressionWithScopes
-    (if projected then canonicalModuleScopes rank expression else emptyScopeOwnerTable)
+-- Only compiler-owned keys can force the whole scope as they descend.
+-- Public projections and bounded keys may stop before reading a binder,
+-- an annotation or the tail of a recursive group.
+atKeyStrict :: forall a b. Bool -> a -> b -> b
+atKeyStrict strict value rest = if strict then seq value rest else rest
+
+atKeyScope strict slots env depth types typeDepth rest =
+  atKeyStrict strict (seq depth (seq typeDepth (seq slots (seq env types)))) rest
+
+canonicalExpressionIn = canonicalExpressionWithDepth False False
+
+canonicalExpressionFor = canonicalExpressionWithDepth True
+
+canonicalExpressionWithDepth strict indexed derived observable slots projected givens rank env depth types typeDepth expression =
+  canonicalScopedExpression
+    (strict, indexed, if projected then canonicalModuleScopes rank expression else emptyScopeOwnerTable)
     derived
     observable
     slots
@@ -1097,15 +1112,17 @@ canonicalExpressionIn derived observable slots projected givens rank env depth t
     typeDepth
     expression
 
-canonicalExpressionWithScopes sharedScopes derived observable slots projected givens rank env depth types typeDepth expression =
+canonicalExpressionWithScopes modules = canonicalScopedExpression (False, False, modules)
+
+canonicalScopedExpression sharedScopes@(strict, indexed, modules) derived observable slots projected givens rank env depth types typeDepth expression =
   let go activeSlots activeGivens activeEnv activeDepth =
-        canonicalExpressionWithScopes sharedScopes derived observable activeSlots projected activeGivens rank activeEnv activeDepth types typeDepth
+        canonicalScopedExpression sharedScopes derived observable activeSlots projected activeGivens rank activeEnv activeDepth types typeDepth
       child = go slots givens env depth
       -- planReference uses the occurrence spelling when no source site is active.
       reference display canonical = if observable then SCallSite display fallbackSpan (SVar canonical) else SVar canonical
       signedBody activeSlots activeEnv level annotation body =
         let names = case annotation of SAnnotation [] ty -> leadingTypes ty; _ -> []
-         in canonicalExpressionWithScopes
+         in canonicalScopedExpression
               sharedScopes
               derived
               observable
@@ -1122,18 +1139,20 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
         SSignature
           (signedBody activeSlots activeEnv level annotation body)
           (canonicalAnnotation types typeDepth annotation)
+      bindings nextSlots nextEnv hints count =
+        atKeyStrict strict (seq count (seq nextSlots (seq nextEnv hints))) (nextSlots, nextEnv, hints, count)
       bindSlot (activeSlots, activeEnv, seenHints, ordinal) (Binder i hint) =
         case M.lookup compareString hint seenHints of
-          Just existing -> (IM.insert (V.toInt i) existing activeSlots, activeEnv, seenHints, ordinal)
+          Just existing -> bindings (IM.insert (V.toInt i) existing activeSlots) activeEnv seenHints ordinal
           Nothing ->
             let token = "local:" ++ showInt ordinal
-             in (IM.insert (V.toInt i) token activeSlots, activeEnv, M.insert compareString hint token seenHints, ordinal + 1)
+             in bindings (IM.insert (V.toInt i) token activeSlots) activeEnv (M.insert compareString hint token seenHints) (ordinal + 1)
       bindName (activeSlots, activeEnv, seenHints, ordinal) name =
         case M.lookup compareString name seenHints of
-          Just existing -> (activeSlots, M.insert compareString name existing activeEnv, seenHints, ordinal)
+          Just existing -> bindings activeSlots (M.insert compareString name existing activeEnv) seenHints ordinal
           Nothing ->
             let token = "local:" ++ showInt ordinal
-             in (activeSlots, M.insert compareString name token activeEnv, M.insert compareString name token seenHints, ordinal + 1)
+             in bindings activeSlots (M.insert compareString name token activeEnv) (M.insert compareString name token seenHints) (ordinal + 1)
       bindPattern state pattern = case pattern of
         SLocalAsPattern binder inner -> bindPattern (bindSlot state binder) inner
         SAsPattern name inner -> bindPattern (bindName state name) inner
@@ -1158,7 +1177,7 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
             (go insideSlots givens insideEnv nextDepth body)
       equationRow (patterns, body) = case bindPatterns patterns of
         (insideSlots, insideEnv, _, nextDepth) -> (map (canonicalPatternIn observable slots env insideSlots rank insideEnv types typeDepth) patterns, go insideSlots givens insideEnv nextDepth body)
-   in case expression of
+   in case atKeyScope strict slots env depth types typeDepth expression of
         SGivenScope names body ->
           let resolved = map (canonicalLexical env) names
               ordered = nubBy eqString resolved
@@ -1171,7 +1190,7 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
                     else SGivenScope ordered inner
         SWantedScope dictionary base@(CandidateEnvironment owner refs) ->
           if projected
-            then case Dependency.lookupScopeOwner owner sharedScopes of
+            then case Dependency.lookupScopeOwner owner modules of
               Just (origRefs, sharedRefs) ->
                 if eqValidModuleRefs refs origRefs
                   then SGivenScope givens (SWantedScope dictionary (CandidateEnvironment owner sharedRefs))
@@ -1207,7 +1226,10 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
                             (map canonical refs)
                         )
         SLocalRec defs body ->
-          let bind (seen, n) (Binder i _, _, _) = (IM.insert (V.toInt i) ("local:" ++ showInt n) seen, n + 1)
+          let bind (seen, n) (Binder i _, _, _) =
+                let inside = IM.insert (V.toInt i) ("local:" ++ showInt n) seen
+                    next = n + 1
+                 in atKeyStrict strict (seq next inside) (inside, next)
               nest inside next (b, mode, rhs) = case mode of
                 InferRecursive -> (localName inside b, mode, go inside givens env next rhs)
                 CheckRecursive annotation -> (localName inside b, CheckRecursive (canonicalAnnotation types typeDepth annotation), signedBody inside env next annotation rhs)
@@ -1259,17 +1281,20 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
                 refs
             )
         SVar n -> reference n (canonicalReference env n)
+        -- Indexed source lambdas have slots (SLocalLambda). Lowering adds
+        -- lexical dictionary lambdas, including inside checked local terms.
+        -- Raw XAbs hints retain their exact spelling. Keep it at the binder
+        -- while references continue to identify the lexical slot by depth.
         SLam n annotation body ->
           let name = "local:" ++ showInt depth
            in SLam
-                name
+                (if indexed then seq depth ("lexical:" ++ n) else name)
                 (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
                 (go slots givens (M.insert compareString n name env) (depth + 1) body)
         SBindDictionaries names body ->
           let nextDepth = depth + length names
-              binders = map (\i -> "local:" ++ showInt i) (range depth (nextDepth - 1))
               scope = canonicalScope "local:" env depth names
-           in SBindDictionaries binders (go slots givens scope nextDepth body)
+           in SBindDictionaries (seq nextDepth names) (go slots givens scope nextDepth body)
         SApp a b -> SApp (child a) (child b)
         SApplyDictionaries f names ->
           SApplyDictionaries
@@ -1287,7 +1312,7 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
           SCallSite
             (fileSiteLabel derived (\i -> IM.lookup i slots) label body)
             span
-            (canonicalExpressionWithScopes sharedScopes derived False slots projected givens rank env depth types typeDepth body)
+            (canonicalScopedExpression sharedScopes derived False slots projected givens rank env depth types typeDepth body)
         SSharedBind pattern action continuation bindMethod failure -> case arm (SAlternative pattern continuation) of
           SAlternative canonicalPat canonicalCont ->
             SSharedBind canonicalPat (child action) canonicalCont (child bindMethod) (child failure)
@@ -1310,13 +1335,14 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
         SGuard cond body fallback -> SGuard (child cond) (child body) (child fallback)
         SGuardFail -> SGuardFail
         SFixityScope fixities body ->
-          let spine scope d expr =
-                case expr of
+          let result table tree = atKeyStrict strict table (table, tree)
+              spine scope d expr =
+                case atKeyStrict strict (seq d scope) expr of
                   SLet n a b ->
                     let name = ("local:" ++ showInt d)
                      in case spine (M.insert compareString n name scope) (d + 1) b of
                           (renamed, y) ->
-                            (M.insert compareString n name renamed, SLet name (go slots givens scope d a) y)
+                            result (M.insert compareString n name renamed) (SLet name (go slots givens scope d a) y)
                   SLetRec definitions b ->
                     let names = map (\(n, _, _) -> n) definitions
                         inner = canonicalScope "local:" scope d names
@@ -1325,11 +1351,12 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
                           (renamed, y) ->
                             let renamed' =
                                   foldlStrict (\m n -> M.insert compareString n (canonicalLexical inner n) m) renamed names
-                             in ( renamed',
-                                  SLetRec
-                                    (map (canonicalRecursiveWithScopes sharedScopes derived observable slots projected givens rank inner nextDepth types typeDepth) definitions)
-                                    y
-                                )
+                             in result
+                                  renamed'
+                                  ( SLetRec
+                                      (map (canonicalScopedRecursive sharedScopes derived observable slots projected givens rank inner nextDepth types typeDepth) definitions)
+                                      y
+                                  )
                   _ -> (M.empty, go slots givens scope d expr)
            in case spine env depth body of
                 (renamed, b) ->
@@ -1346,7 +1373,7 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
               scope = canonicalScope "local:" env depth names
               nextDepth = depth + length names
            in SLetRec
-                (map (canonicalRecursiveWithScopes sharedScopes derived observable slots projected givens rank scope nextDepth types typeDepth) definitions)
+                (map (canonicalScopedRecursive sharedScopes derived observable slots projected givens rank scope nextDepth types typeDepth) definitions)
                 (go slots givens scope nextDepth body)
         SWanted dictionary candidates ->
           SWanted
@@ -1356,7 +1383,7 @@ canonicalExpressionWithScopes sharedScopes derived observable slots projected gi
           let names = leadingTypes ty
            in SChecked
                 (canonicalTypeIn types typeDepth ty)
-                ( canonicalExpressionWithScopes
+                ( canonicalScopedExpression
                     sharedScopes
                     derived
                     observable
@@ -1402,10 +1429,12 @@ canonicalRecursiveIn derived observable slots projected givens rank env depth ty
     typeDepth
     member
 
-canonicalRecursiveWithScopes sharedScopes derived observable slots projected givens rank env depth types typeDepth (n, mode, body) =
-  case mode of
+canonicalRecursiveWithScopes modules = canonicalScopedRecursive (False, False, modules)
+
+canonicalScopedRecursive sharedScopes@(strict, _, _) derived observable slots projected givens rank env depth types typeDepth (n, mode, body) =
+  case atKeyScope strict slots env depth types typeDepth mode of
     InferRecursive ->
-      (canonicalLexical env n, InferRecursive, canonicalExpressionWithScopes sharedScopes derived observable slots projected givens rank env depth types typeDepth body)
+      (canonicalLexical env n, InferRecursive, canonicalScopedExpression sharedScopes derived observable slots projected givens rank env depth types typeDepth body)
     CheckRecursive annotation ->
       let names =
             case annotation of
@@ -1413,7 +1442,7 @@ canonicalRecursiveWithScopes sharedScopes derived observable slots projected giv
               _ -> []
        in ( canonicalLexical env n,
             CheckRecursive (canonicalAnnotation types typeDepth annotation),
-            canonicalExpressionWithScopes
+            canonicalScopedExpression
               sharedScopes
               derived
               observable
@@ -1443,13 +1472,21 @@ canonicalMemberReading = canonicalFileMember False
 memberObservesStack (_, annotation, body) =
   evidenceAnnotation isStackType annotation || evidenceExpression isStackType body
 
-canonicalFileMember derived projected rank globals owner member@(n, annotation, body) =
+canonicalFileMember = canonicalMemberWithDepth False False
+
+canonicalKeyMember = canonicalKeyMemberWith False
+
+canonicalKeyMemberWith strict = canonicalMemberWithDepth strict False False False (\i -> i) M.empty (\n -> n)
+
+canonicalMemberWithDepth strict indexed derived projected rank globals owner member@(n, annotation, body) =
   ( owner n,
     Separate.mapMaybeValue (canonicalAnnotation M.empty 0) annotation,
     memberTypeScope
       annotation
       ( \types typeDepth ->
-          canonicalExpressionIn
+          canonicalExpressionWithDepth
+            strict
+            indexed
             derived
             (memberObservesStack member)
             IM.empty
@@ -1478,12 +1515,18 @@ referenceToken (ReferenceTable _ names _) name = M.findWithDefault compareString
 
 referenceMember = referenceMemberReading False
 
+slotMember strict slots = referenceFileMemberWithDepth strict (Source.usesIndexedTerms (Source.slotScope slots)) False False
+
 referenceMemberReading = referenceFileMember False
 
 referenceFileMember = referenceFileMemberIn False
 
-referenceFileMemberIn indexed derived projected table@(ReferenceTable _ names ranks) =
-  canonicalFileMember
+referenceFileMemberIn = referenceFileMemberWithDepth False
+
+referenceFileMemberWithDepth strict indexed derived projected table@(ReferenceTable _ names ranks) =
+  canonicalMemberWithDepth
+    strict
+    indexed
     derived
     projected
     (\i -> M.get Source.compareDecl i ranks)
@@ -1774,7 +1817,7 @@ encodeDatatypeContext datatypes = list encodeDatatype (append D.builtinDeclarati
 queryKey crateId compilerHash members bindings datatypes =
   node
     "MLF-CRATE-QUERY-4"
-    [crateId, compilerHash, list (\member -> encodeMember (canonicalMember member)) members, list encodeBinding bindings, encodeDatatypeContext datatypes]
+    [crateId, compilerHash, list (\member -> encodeMember (canonicalKeyMember member)) members, list encodeBinding bindings, encodeDatatypeContext datatypes]
 
 dependencyInterface bindings =
   Separate.UnitInterface "QueryInputs" [] [] [] [] [] bindings "parameters"
@@ -2713,7 +2756,9 @@ namedLoweredQuery crateId compilerHash values available names =
             (\object -> foldM Inference.mergeExternal available (Separate.unitBindings (Separate.objectInterface object)))
         )
 
-indexedLoweredQuery crateId compilerHash values checked ids = do
+indexedLoweredQuery = indexedLoweredQueryWith False
+
+indexedLoweredQueryWith strict crateId compilerHash values checked ids = do
   let scope = Source.checkedScope checked; names = map (Source.declName scope) ids; name = groupName crateId names
   members <-
     traverseEither
@@ -2736,7 +2781,7 @@ indexedLoweredQuery crateId compilerHash values checked ids = do
           [ crateId,
             compilerHash,
             list id (referenceDefinitions table),
-            list (compose encodeMember (referenceMember table)) members,
+            list (compose encodeMember (slotMember strict slots table)) members,
             list encodeBinding external,
             encodeDatatypeContext ds
           ]
@@ -2862,7 +2907,7 @@ compileLoweredFileGroups crateId directory imports lowered = case Inference.lowe
               imports
               (Inference.loweredData lowered)
               initial
-              (\digest -> indexedLoweredQuery crateId digest values)
+              (\digest -> indexedLoweredQueryWith True crateId digest values)
               groups
 
 compileLoweredFile directory imports datatypes initialize prepare groups = case do
@@ -2899,7 +2944,7 @@ encodeSourceContract (name, contract) =
 encodeSourceGroup prepared =
   node
     "prepared-source-group"
-    (list (\member -> encodeMember (canonicalMember member)) (Source.groupOriginal prepared) : sourceGroupMetadata prepared)
+    (list (\member -> encodeMember (canonicalKeyMember member)) (Source.groupOriginal prepared) : sourceGroupMetadata prepared)
 
 sourceGroupMetadata :: Source.PreparedGroup -> [String]
 sourceGroupMetadata = sourceGroupMetadataUsing encodeTypedCandidate
@@ -3013,10 +3058,12 @@ sourceGroupMetadataWithRegistry registryMetadata token candidateEncoding prepare
 sourceGroupKey :: Source.PreparedGroup -> SourceKey
 sourceGroupKey = sourceGroupKeyUsing encodeTypedCandidate
 
-sourceGroupKeyUsing candidateEncoding prepared =
+sourceGroupKeyUsing = sourceGroupKeyWith canonicalKeyMember
+
+sourceGroupKeyWith project candidateEncoding prepared =
   keyNode
     "prepared-source-group"
-    (keyList (\member -> memberKey KeyScope (canonicalMember member)) (Source.groupOriginal prepared) : map KeyText (sourceGroupMetadataUsing candidateEncoding prepared))
+    (keyList (\member -> memberKey KeyScope (project member)) (Source.groupOriginal prepared) : map KeyText (sourceGroupMetadataUsing candidateEncoding prepared))
 
 sourceQueryKey crateId compilerHash prepared contracts datatypes =
   sourceQueryKeyWithContext crateId compilerHash prepared contracts (encodeSourceDatatypes datatypes)
@@ -3053,7 +3100,9 @@ cachedObservedContracts (SourceContractEncodings entries) observed contracts =
         (S.toList observed)
     )
 
-sourceQueryKeyWithSelection bindingEncoding candidateEncoding observedContractEncoding crateId compilerHash prepared contracts datatypeContext =
+sourceQueryKeyWithSelection = sourceQueryKeyWithStrict False
+
+sourceQueryKeyWithStrict strict bindingEncoding candidateEncoding observedContractEncoding crateId compilerHash prepared contracts datatypeContext =
   let observed =
         S.fromList
           compareString
@@ -3078,10 +3127,12 @@ sourceQueryKeyWithSelection bindingEncoding candidateEncoding observedContractEn
               KeyText (observedContractEncoding observed contracts)
             ]
        in case Source.preparedSlots prepared of
-            Nothing -> pooledSourceKey (fields canonicalMember (sourceGroupKeyUsing candidateEncoding prepared))
+            Nothing ->
+              let member = canonicalKeyMemberWith strict
+               in pooledSourceKey (fields member (sourceGroupKeyWith member candidateEncoding prepared))
             Just slots ->
               let table = referenceTable slots prepared
-                  member = referenceMember table
+                  member = slotMember strict slots table
                   group =
                     keyNode
                       "prepared-declarations-1"
@@ -3095,8 +3146,10 @@ sourceQueryKeyWithSelection bindingEncoding candidateEncoding observedContractEn
                       )
                in pooledSourceKey (fields member group)
 
-sourceQueryKeyWithContractEncodings encodings =
-  sourceQueryKeyWithSelection (cachedBinding encodings) (cachedTypedCandidate encodings) (cachedObservedContracts encodings)
+sourceQueryKeyWithContractEncodings = sourceQueryKeyCached False
+
+sourceQueryKeyCached strict encodings =
+  sourceQueryKeyWithStrict strict (cachedBinding encodings) (cachedTypedCandidate encodings) (cachedObservedContracts encodings)
 
 -- Raw checked inference payloads retain their established validator.
 compilePreparedUnit fallback encodings prepared name datatypes = case Source.preparedSlots prepared of
@@ -3559,9 +3612,10 @@ runSourceGroupsPublishingWithFiles
                 Nothing -> (encodeSourceDatatypesWithPool pool datatypes, Nothing)
                 Just previous -> case reuseDatatypeContext pool previous datatypes of
                   (text, next) -> (text, Just next)
-            key = case contractEncodings of
-              Nothing -> sourceQueryKeyWithContext crateId compilerHash prepared contracts (fst context)
-              Just pool -> sourceQueryKeyWithContractEncodings pool crateId compilerHash prepared contracts (fst context)
+            buildKey = case contractEncodings of
+              Nothing -> sourceQueryKeyWithStrict True encodeBinding encodeTypedCandidate (encodeObservedContracts encodeSourceContract)
+              Just pool -> sourceQueryKeyCached True pool
+            key = buildKey crateId compilerHash prepared contracts (fst context)
         digest <- sourceLookupHash cacheDir key
         if not (validSourceContextDigest digest)
           then ioReturn (Left "cannot fingerprint source inference inputs")

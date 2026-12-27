@@ -132,13 +132,16 @@ data DirectCheckedStep
 -- replaced: the first occurrence still uses ordinary MLF inference.
 templateExpression = templateExpressionIn IM.empty
 
-templateExpressionIn locals globals names depth expression =
-  let child = templateExpressionIn locals globals names depth
+templateExpressionIn = templateExpressionFor False
+
+templateExpressionFor indexed locals globals names depth expression =
+  let descend = templateExpressionFor indexed
+      child = descend locals globals names depth
       variable slot = Right (Q.node "variable" [showInt slot])
       lambda scope name body =
         mapEither
           (\text -> Q.node "lambda" [text])
-          (templateExpressionIn locals scope (M.insert compareString name depth names) (depth + 1) body)
+          (descend locals scope (M.insert compareString name depth names) (depth + 1) body)
    in case expression of
         SLocalUse (Binder i _) -> case IM.lookup (V.toInt i) locals of
           Just slot -> variable slot
@@ -146,7 +149,7 @@ templateExpressionIn locals globals names depth expression =
         SLocalLambda (Binder i _) Nothing body ->
           mapEither
             (\text -> Q.node "lambda" [text])
-            (templateExpressionIn (IM.insert (V.toInt i) depth locals) globals names (depth + 1) body)
+            (descend (IM.insert (V.toInt i) depth locals) globals names (depth + 1) body)
         SGlobal identity _ -> case M.lookup compareInt (V.toInt identity) globals of
           Just slot -> variable slot
           Nothing -> Left "template has an unknown declaration reference"
@@ -157,8 +160,11 @@ templateExpressionIn locals globals names depth expression =
           ensure (not (M.member compareInt (V.toInt identity) globals)) "template binder identity is already in scope"
           mapEither
             (\text -> Q.node "lambda" [text])
-            (templateExpressionIn locals (M.insert compareInt (V.toInt identity) depth globals) names (depth + 1) body)
-        SLam name Nothing body -> lambda globals name body
+            (descend locals (M.insert compareInt (V.toInt identity) depth globals) names (depth + 1) body)
+        -- Reattachment renames the owner and parameters only. A lexical
+        -- evidence binder would keep the first implementation's XAbs hint.
+        SLam name Nothing body ->
+          if indexed then Left "template has a lexical lambda" else lambda globals name body
         SApp function argument -> do
           f <- child function
           a <- child argument
@@ -173,7 +179,9 @@ templateExpressionIn locals globals names depth expression =
         SStringLit _ -> Right (Q.encodeExpression expression)
         _ -> Left "expression is outside the inference-template grammar"
 
-inferenceTemplateKey context parameters members = case members of
+inferenceTemplateKey = inferenceTemplateKeyFor False
+
+inferenceTemplateKeyFor indexed context parameters members = case members of
   [(owner, (_, annotation, body))] -> do
     signature <- case annotation of
       Nothing -> do
@@ -191,7 +199,7 @@ inferenceTemplateKey context parameters members = case members of
       "duplicate template parameter"
     ensure (not (M.member compareInt (V.toInt owner) globals)) "template imports its own owner"
     _ <- foldM Inference.mergeExternal M.empty (map (\(_, name, ty) -> (name, ty)) parameters)
-    source <- templateExpression globals M.empty (length parameters) body
+    source <- templateExpressionFor indexed IM.empty globals M.empty (length parameters) body
     let fields = [context, Q.list (\(_, _, ty) -> Q.encodeXType (Separate.normalType ty)) parameters, source]
     Right
       ( case signature of
@@ -232,7 +240,7 @@ attachInferenceTemplate declarations parameters members template = case (members
 
 compileIndexedMemo context templates group parameters declarations members =
   compileIndexedMemoWithKey
-    (inferenceTemplateKey context parameters members)
+    (inferenceTemplateKeyFor True context parameters members)
     templates
     group
     parameters
@@ -297,7 +305,7 @@ retainedTemplateKey context parameters members = do
   case members of
     [(_, (_, _, body))] -> ensure (templateNodesLeft 257 body > 0) "inference template exceeds the retained node budget"
     _ -> Left "template requires one nonrecursive definition"
-  identity <- inferenceTemplateKey context parameters members
+  identity <- inferenceTemplateKeyFor True context parameters members
   ensure (stringUtf8Length identity <= 65536) "inference template exceeds the retained key budget"
   Right identity
 
@@ -938,7 +946,11 @@ locationFragment cached = case cached of
 simplePackedOrigin scope origin bytes budget input header =
   if evidenceExpression isStackType input then Nothing else simplePackedFile False scope origin bytes budget input header
 
-simplePackedFile derived scope origin originBytes budget input header = case (scope, origin) of
+simplePackedFile = simplePackedFileWithDepth False False
+
+simplePackedFileFor = simplePackedFileWithDepth True
+
+simplePackedFileWithDepth strict indexed derived scope origin originBytes budget input header = case (scope, origin) of
   (SourceOrigin rank globals initialDepth _ _, SourceSpan pkg mod file _ _ _ _) ->
     let digit n = V.at coordinateAlphabet (V.fromInt n)
         emitNumber n rest =
@@ -970,8 +982,18 @@ simplePackedFile derived scope origin originBytes budget input header = case (sc
                         rest
                  in case term of
                       SApp f a -> step 25 ("a" : reversed) ((f, locals, depth) : next a)
-                      SLam name Nothing body -> lambda (M.insert compareString name depth bound, slots) body
-                      SLocalLambda (Binder i _) Nothing body -> lambda (bound, IM.insert (V.toInt i) depth slots) body
+                      -- P6 has no spelling field for a lambda.
+                      SLam name Nothing body ->
+                        if indexed
+                          then Nothing
+                          else
+                            let childEnv = M.insert compareString name depth bound
+                                descend = lambda (childEnv, slots) body
+                             in if strict then seq childEnv descend else descend
+                      SLocalLambda (Binder i _) Nothing body ->
+                        let childSlots = IM.insert (V.toInt i) depth slots
+                            descend = lambda (bound, childSlots) body
+                         in if strict then seq childSlots descend else descend
                       SLocalUse (Binder i _) -> case IM.lookup (V.toInt i) slots of
                         Just index -> use index
                         Nothing -> Nothing
@@ -1030,7 +1052,11 @@ packedOriginReading projected scope origin bytes budget body header = case scope
       else packedFileOrigin False projected scope origin bytes budget body header
   WrittenOrigin -> packedFileOrigin False projected scope origin bytes budget body header
 
-packedFileOrigin derived projected initialScope origin originBytes initialBudget tree header =
+packedFileOrigin = packedFileOriginWithDepth False False
+
+packedFileOriginFor = packedFileOriginWithDepth True
+
+packedFileOriginWithDepth strict indexed derived projected initialScope origin originBytes initialBudget tree header =
   let sharedScopes = case initialScope of
         SourceOrigin rank _ _ _ _ -> if projected then Q.canonicalModuleScopes rank tree else emptyScopeOwnerTable
         WrittenOrigin -> emptyScopeOwnerTable
@@ -1056,7 +1082,9 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
               0 -> "=" : tail
               1 -> "+" : tail
               _ -> if delta == (-1) then "-" : tail else "I" : coordinate delta tail
-      scan scope localSlots outer =
+      -- Saturate both scan and enter. Returning a partially applied writer
+      -- at each binder retains one native apply frame per lambda.
+      scan scope localSlots outer available items0 chunks0 pages0 slots0 line0 column0 names0 locations0 constructors0 previous0 =
         let collect budget pending chunks pages slots line column names locations constructors previousInteger =
               if budget < 0
                 then Nothing
@@ -1111,29 +1139,31 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                                       saved = M.insert compareString name (PreparedConstructor cost code ("a" ++ code) ("aa" ++ code)) constructors
                                                    in emit cost (withPrefix ("C" ++ Separate.pack [name])) saved
                                 )
-                            enter nested nestedSlots = scan nested nestedSlots (case rest of [] -> outer; _ -> (scope, localSlots, rest) : outer)
+                            -- Drop an empty continuation before descending a lambda spine.
+                            enter nested nestedSlots nextBudget items emit remaining = case rest of
+                              [] -> scan nested nestedSlots outer nextBudget items emit pages remaining line column names locations constructors previousInteger
+                              _ -> scan nested nestedSlots ((scope, localSlots, rest) : outer) nextBudget items emit pages remaining line column names locations constructors previousInteger
+                            -- A canonical let may still contain a deep lambda spine.
+                            -- Use the iterative writer with the same inline scope bytes.
                             ordinary value =
-                              let text = Q.encodeExpression value
+                              let text =
+                                    if strict
+                                      then Q.renderKey M.empty (Q.expressionKey Q.inlineScopeKey value)
+                                      else Q.encodeExpression value
                                in next (stringUtf8Length text) (\tail -> "x" : Separate.pack [text] : tail) rest
                             -- The general writer must choose its page breaks and interned names
                             -- on the same stream as the spelling-based representation.
-                            localFunction = case scope of
+                            canonical written = case scope of
                               SourceOrigin rank env depth types typeDepth ->
                                 enter
                                   WrittenOrigin
                                   IM.empty
                                   budget
-                                  [Q.canonicalExpressionWithScopes sharedScopes derived False localSlots projected [] rank env depth types typeDepth expr]
+                                  [Q.canonicalScopedExpression (strict, indexed, sharedScopes) derived False localSlots projected [] rank env depth types typeDepth expr]
                                   chunks
-                                  pages
                                   slots
-                                  line
-                                  column
-                                  names
-                                  locations
-                                  constructors
-                                  previousInteger
-                              WrittenOrigin -> namedFunction
+                              WrittenOrigin -> written
+                            localFunction = canonical namedFunction
                             namedFunction =
                               collect
                                 budget
@@ -1155,20 +1185,8 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                       fields = Separate.pack [local, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
                                       child = SourceOrigin rank env (depth + 1) types typeDepth
                                       childSlots = IM.insert (V.toInt i) local localSlots
-                                   in enter
-                                        child
-                                        childSlots
-                                        (budget - 17 - stringUtf8Length fields)
-                                        [b]
-                                        (\tail -> chunks ("l" : fields : tail))
-                                        pages
-                                        (slots - 1)
-                                        line
-                                        column
-                                        names
-                                        locations
-                                        constructors
-                                        previousInteger
+                                      descend = enter child childSlots (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ("l" : fields : tail)) (slots - 1)
+                                   in if strict then seq childSlots descend else descend
                               SLocalLet _ _ _ -> localFunction
                               SLocalRec _ _ -> localFunction
                               SLocalUse (Binder i _) -> case scope of
@@ -1249,22 +1267,12 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                    in next (17 + stringUtf8Length fields) (\tail -> "l" : fields : tail) (b : rest)
                                 SourceOrigin rank env depth types typeDepth ->
                                   let local = "local:" ++ showInt depth
-                                      fields = Separate.pack [local, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
-                                      child = SourceOrigin rank (M.insert compareString n local env) (depth + 1) types typeDepth
-                                   in enter
-                                        child
-                                        localSlots
-                                        (budget - 17 - stringUtf8Length fields)
-                                        [b]
-                                        (\tail -> chunks ("l" : fields : tail))
-                                        pages
-                                        (slots - 1)
-                                        line
-                                        column
-                                        names
-                                        locations
-                                        constructors
-                                        previousInteger
+                                      binder = if indexed then seq depth ("lexical:" ++ n) else local
+                                      fields = Separate.pack [binder, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
+                                      childEnv = M.insert compareString n local env
+                                      child = SourceOrigin rank childEnv (depth + 1) types typeDepth
+                                      descend = enter child localSlots (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ("l" : fields : tail)) (slots - 1)
+                                   in if strict then seq childEnv descend else descend
                               SCallSite label span@(SourceSpan pkg mod file sl sc el ec) body ->
                                 let display = case scope of
                                       SourceOrigin _ _ _ _ _ -> Q.fileSiteLabel derived (\i -> IM.lookup i localSlots) label body
@@ -1461,24 +1469,8 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                   locations
                                   constructors
                                   (Just n)
-                              _ -> case scope of
-                                WrittenOrigin -> ordinary expr
-                                SourceOrigin rank env depth types typeDepth ->
-                                  enter
-                                    WrittenOrigin
-                                    IM.empty
-                                    budget
-                                    [Q.canonicalExpressionWithScopes sharedScopes derived False localSlots projected [] rank env depth types typeDepth expr]
-                                    chunks
-                                    pages
-                                    slots
-                                    line
-                                    column
-                                    names
-                                    locations
-                                    constructors
-                                    previousInteger
-         in collect
+                              _ -> canonical (ordinary expr)
+         in collect available items0 chunks0 pages0 slots0 line0 column0 names0 locations0 constructors0 previous0
    in scan initialScope IM.empty [] initialBudget [tree] id [] pageNodes 0 0 M.empty IM.empty M.empty Nothing
 
 matchingSourceMembers original lowered = case (original, lowered) of
@@ -1560,7 +1552,7 @@ preparedReadingWithRegistry registryMetadata owned readTable create previous slo
           && indexed
           && isJust (Source.preparedSlots prepared)
           && not stackSites
-      member = Q.referenceFileMemberIn indexed derived owned table
+      member = Q.referenceFileMemberWithDepth owned indexed derived owned table
       token = Q.referenceToken table
       candidate protected =
         let protectedSet = Set.fromList compareString protected
@@ -1591,14 +1583,15 @@ preparedReadingWithRegistry registryMetadata owned readTable create previous slo
                           types
                           typeDepth
                    in \origin bytes budget _ header ->
-                        if stackSites
-                          then Nothing
-                          else
-                            if owned
-                              then case simplePackedFile derived scope origin bytes budget raw header of
-                                Just text -> Just text
-                                Nothing -> packedFileOrigin derived True scope origin bytes budget raw header
-                              else packedOriginIn scope origin bytes budget raw header
+                        let general = packedFileOriginWithDepth owned indexed derived owned scope origin bytes budget raw header
+                         in if stackSites
+                              then Nothing
+                              else
+                                if owned
+                                  then case simplePackedFileFor indexed derived scope origin bytes budget raw header of
+                                    Just text -> Just text
+                                    Nothing -> general
+                                  else general
               )
         _ -> packedOrigin
    in case relativePreparedLocated pack location sameSource original lowered names metadata of
