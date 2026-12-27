@@ -87,7 +87,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Kind as K
 import qualified Bootstrap.Map as M
-import qualified Bootstrap.QueryGraph as QueryGraph
+import qualified Bootstrap.QuerySupport as Support
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as S
 import qualified Bootstrap.SourceEquality as E
@@ -1263,7 +1263,7 @@ compactCheckedBody term = case term of
   _ -> False
 
 rawReadsDigestKey :: String
-rawReadsDigestKey = QueryGraph.key "RawReadsDigest" ""
+rawReadsDigestKey = Support.key "RawReadsDigest" ""
 
 encodeRawWith spines references stage name fragment =
   let envelope record = W.VNode 425 [references, record]
@@ -1388,7 +1388,7 @@ decodeTrustedIdsWithModeFrom expectedDigest acquire expected references stage na
                           [(k, d)] ->
                             if eqString k rawReadsDigestKey
                               then
-                                QueryGraph.validHash d
+                                Support.validHash d
                                   && case expectedDigest of
                                     Just want -> eqString d want
                                     Nothing -> False
@@ -1541,7 +1541,7 @@ data MetadataReceipt = MetadataReceipt [W.Value] [(String, XType)] [W.Value] Str
 
 makeMetadataReceipt fields = case Structure.crateMetadataParts fields of
   (value, before, bindings, after) -> do
-    hashed <- QueryGraph.encodeHashed value
+    hashed <- Storage.encodeHashed value
     ioReturn (mapEither (\(digest, _) -> MetadataReceipt before bindings after digest) hashed)
 
 metadataReceiptHash (MetadataReceipt _ _ _ digest) = digest

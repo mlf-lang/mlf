@@ -14,6 +14,10 @@ import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
 
+data StrictInt = StrictInt !Int
+
+data Strict2 = Strict2 !Int !Int
+
 -- INSERT_ACTUAL_PACKED_WRITERS
 dump bytes index =
   if index == 16

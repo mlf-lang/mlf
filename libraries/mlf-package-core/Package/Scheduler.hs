@@ -11,7 +11,7 @@
 module Package.Scheduler where
 
 import qualified Bootstrap.ArtifactStorage as Storage
-import qualified Bootstrap.Bitstream as Bytes
+import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Dependency as D
 import qualified Bootstrap.Host as Host

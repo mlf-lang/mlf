@@ -14,7 +14,7 @@ module Bootstrap.ArtifactTerms (encode, decode) where
 
 import qualified Bootstrap.ArtifactDeclarations as D
 import qualified Bootstrap.ArtifactTypes as T
-import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Std as S
 import Bootstrap.Types

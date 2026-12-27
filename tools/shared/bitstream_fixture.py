@@ -30,10 +30,10 @@ def packed_writers(source):
 
 
 def symbol_writers(source):
-    bits, text, state, refs, sizes, cursor = _positions(
+    bits, text, state, refs, sizes, reader = _positions(
         source, 'putBits ::', 'putText ::', 'packWriterState ::',
-        'packedRefs ::', 'putOwnedSymbolSizes ::', 'data Cursor ')
-    return '\n'.join((source[bits:text], source[state:refs], source[sizes:cursor]))
+        'packedRefs ::', 'putOwnedSymbolSizes ::', 'readByteBitsIO ::')
+    return '\n'.join((source[bits:text], source[state:refs], source[sizes:reader]))
 
 
 def insert_writers(template, marker, writers):

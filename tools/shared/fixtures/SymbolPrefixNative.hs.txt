@@ -16,6 +16,10 @@ import MLF.Primitive
 
 data Symbol = Symbol String Int
 
+data StrictInt = StrictInt !Int
+
+data Strict2 = Strict2 !Int !Int
+
 -- INSERT_ACTUAL_SYMBOL_WRITERS
 copies count text =
   if count == 0

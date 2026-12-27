@@ -26,7 +26,7 @@ module Bootstrap.ArtifactTypes
 where
 
 import qualified Bootstrap.ArtifactReader as Reader
-import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M

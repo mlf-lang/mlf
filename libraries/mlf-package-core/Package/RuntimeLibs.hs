@@ -11,7 +11,7 @@
 module Package.RuntimeLibs where
 
 import qualified Bootstrap.ArtifactStorage as Storage
-import qualified Bootstrap.Bitstream as Bytes
+import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
