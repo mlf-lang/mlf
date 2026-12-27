@@ -12,7 +12,7 @@
 -- that can recover a checked package, even if every group was requested.
 module Bootstrap.ArtifactAdmission
   ( Environment (..), CheckedGroups, Package, Proof,
-    readSelected, readAll, readFinal, complete, selection, groups, source, checked, binding,
+    readSelected, readAll, readFinal, readSource, writeSource, complete, selection, groups, source, checked, binding,
   )
 where
 
@@ -277,10 +277,10 @@ checkGroups originals table schedule start =
 -- and the same decoded snapshot. No caller can substitute a second context
 -- after pair validation. The continuing budget covers contracts, imported
 -- layouts, permissions and each selected signature in addition to both file envelopes.
-readForCheck :: Maybe [G.Body] -> T.Budget -> M.Context -> [Environment] -> String -> String ->
+readForCheck :: Maybe M.Edges -> Maybe [G.Body] -> T.Budget -> M.Context -> [Environment] -> String -> String ->
                 IO (P.Complete,Table,T.Budget)
-readForCheck originals budget context environments ci co = do
-  (pair,next) <- P.readProjected originals budget context ci co >>= need
+readForCheck extra originals budget context environments ci co = do
+  (pair,next) <- P.readWith extra originals budget context ci co >>= need
   let parts = P.contents pair
   (rows,remaining) <- prepare next environments parts I.empty
   table <- need (indexRows context (P.inventory pair) rows)
@@ -289,14 +289,14 @@ readForCheck originals budget context environments ci co = do
 readSelected :: T.Budget -> M.Context -> [Environment] -> [G.Root] -> String -> String ->
                 IO (Either String (CheckedGroups,T.Budget))
 readSelected budget context environments requested ci co = attempt (do
-  (pair,table,next) <- readForCheck Nothing budget context environments ci co
+  (pair,table,next) <- readForCheck Nothing Nothing budget context environments ci co
   selected <- need (choose table (P.schedule pair) requested)
   checkGroups I.empty table selected next)
 
 readAll :: T.Budget -> M.Context -> [Environment] -> String -> String ->
            IO (Either String (Package,T.Budget))
 readAll budget context environments ci co = attempt (do
-  (pair,table,next) <- readForCheck Nothing budget context environments ci co
+  (pair,table,next) <- readForCheck Nothing Nothing budget context environments ci co
   (result,after) <- checkGroups I.empty table (P.schedule pair) next
   ioReturn (Package pair result,after))
 
@@ -318,8 +318,33 @@ compareProjection projection table@(Table inventory _ rows) = do
 
 readFinal :: F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
              IO (Either String (Package,T.Budget))
-readFinal projection budget context environments ci co = attempt (do
-  (pair,table,next) <- readForCheck (Just (F.bodies projection)) budget context environments ci co
+readFinal = readSource Nothing
+
+readSource :: Maybe M.Edges -> F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
+              IO (Either String (Package,T.Budget))
+readSource extra projection budget context environments ci co = attempt (do
+  (pair,table,next) <- readForCheck extra (Just (F.bodies projection)) budget context environments ci co
   originals <- need (compareProjection projection table)
   (result,after) <- checkGroups originals table (P.schedule pair) next
   ioReturn (Package pair result,after))
+
+-- Only the opaque source projection supplies executable rows. Keep their
+-- original ordinals when bucketing by physical owner. A missing owner or
+-- any duplicate block must still fail complete assembly.
+writeSource :: Maybe M.Edges -> F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
+               IO (Either String ((String,String),Int,T.Budget))
+writeSource extra projection budget context environments ci co = attempt (do
+  let add acc row@(_,G.Body root _ _ _) =
+        Map.insertWith O.compareOwner append (G.rootOwner root) [row] acc
+      byOwner = foldlStrict add Map.empty (mapIndexed (,) (F.bodies projection))
+      part (Environment block@(O.Block owner _) dc _ _ _) =
+        M.Part block dc (reverse (Map.findWithDefault O.compareOwner [] owner byOwner))
+      parts = map part environments
+      verify inventory schedule next = do
+        (rows,remaining) <- prepare next environments parts I.empty
+        table <- need (indexRows context inventory rows)
+        originals <- need (compareProjection projection table)
+        (result,after) <- checkGroups originals table schedule remaining
+        let count = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (groups result)
+        seq count (ioReturn (count,after))
+  P.writeResolved extra budget context parts ci co verify)

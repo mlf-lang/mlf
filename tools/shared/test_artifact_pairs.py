@@ -234,6 +234,30 @@ def fixture(views=VIEWS, parts=PARTS, groups=GROUPS, paths=PATHS, index=0, pin=N
     return ci, co
 
 
+def edge_pair(stamp=b'direct', path=b'deps/Q.mlfci', version=2):
+    # The header has its own text slots. Q is already in slot 1. The
+    # interface has three extra slots for the dependency path and pins.
+    def edges(start, tag):
+        return (op(tag, 1, 1) + fresh(start, stamp) + op(3) +
+                fresh(start + 1, b'A') + op(2) + fresh(start + 2, b'B') + op(1) +
+                op(start + 2, 1, start + 1) + fresh(start + 3, b'C') + op(0, 0))
+
+    logical = P + op(1) + Q + var(len(VIEWS))
+    logical += b''.join(fresh(i, digest(row)) for i, row in enumerate(VIEWS, 3))
+    co = envelope(1, [logical + GROUPS + edges(6, 2), *PARTS])
+    header = logical + PATHS.replace(b'deps/Q.mlfci', path) + fresh(8, digest(co))
+    return envelope(2, [header + edges(9, version), *VIEWS]), co
+
+
+EDGES = b"""relocated
+contract
+stale artifact interface manifest
+standalone binary section length/count mismatch
+swapped artifact object pin
+version artifact edges version
+"""
+
+
 def zero():
     logical = P + op(0, 0)
     co = envelope(1, [logical + op(0)])
@@ -367,6 +391,22 @@ rebinding term binder already in scope
 # Explicit source declarations survive even if the new dependency graph
 # splits the two recursive bindings into singleton components. Bytes must
 # match the source group as well as the independently inferred result.
+def verify_writes(prefix):
+    for ext in ('.mlfci', '.mlfco'):
+        def data(key):
+            return Path(str(prefix) + key + ext)
+        for before, after in [('-exact', '-new'), ('provider-16', 'provider-16-new'),
+                              ('-control', '-new-edges')]:
+            tools.require(data(before).read_bytes() == data(after).read_bytes(), 'source bytes ' + after)
+        for key in ('provider-17-new', '-new-short', '-new-missing', '-new-extra', '-new-plain',
+                    '-new-both', '-new-view', '-early'):
+            tools.require(not data(key).exists(), 'rejected write ' + key)
+
+    require_match = Path(str(prefix) + '-control.mlfco').read_bytes()
+    tools.require(Path(str(prefix) + '-incomplete.mlfco').read_bytes() == require_match,
+                  'incomplete object staging bytes')
+
+
 FINAL = b"""declared-rhs
 final-budget type package work
 annotation final artifact recursive type
@@ -381,6 +421,15 @@ provider-17 final artifact parameter type
 ordinary-binder duplicate final artifact binder
 extra-empty final artifact coverage
 extra-one final artifact coverage
+source-write
+write-budget type package work
+write-missing missing artifact body
+write-extra artifact definition index
+write-plain artifact checked type
+write-both type package work
+write-view artifact interface projection
+write-edges
+write-incomplete
 """
 
 
@@ -406,11 +455,23 @@ def qualify(output, scratch, binaries):
                 target = scratch / f'{name}-{stack}-{mode}'
                 check('-' + mode, [mode, target], (mode + '\n').encode())
                 verify_pair(target, golden)
+            limited = scratch / f'{name}-{stack}-limits'
+            partial = Path(str(limited) + '-partial.mlfco')
+            tools.require(partial.read_bytes() == files[1], 'partial object before byte exhaustion')
+            tools.require(not Path(str(limited) + '-denied.mlfci').exists(), 'unexpected interface')
             rejected = check('-bad', ['bad', *paths, 'end'], rejection)
             admitted = check('-admit', ['admit', scratch / f'{name}-{stack}-admit'], ADMISSION)
             ring = check('-ring', ['ring', scratch / f'{name}-{stack}-ring'], b'ring\n')
-            projected = check('-final', ['final', scratch / f'{name}-{stack}-final'], FINAL)
-            runs.append(dict(engine=name, stack_mib=stack, stdout=original,
+            final_prefix = scratch / f'{name}-{stack}-final'
+            projected = check('-final', ['final', final_prefix], FINAL)
+            verify_writes(final_prefix)
+            root = output / f'{name}-{stack}-edges'
+            Path(str(root) + '-version.mlfci').write_bytes(edge_pair(version=3)[0])
+            edges = check('-edges', ['edges', root], EDGES)
+            verify_pair(root, edge_pair())
+            verify_pair(Path(str(root) + '-moved'), edge_pair(path=b'next/Q.mlfci'))
+            verify_pair(Path(str(root) + '-edited'), edge_pair(stamp=b'edited'))
+            runs.append(dict(engine=name, stack_mib=stack, stdout=original, edges=edges,
                              write=generated, bad=rejected, admit=admitted, ring=ring, final=projected))
             writers.append((name, stack, base))
     for writer, stack, base in writers:

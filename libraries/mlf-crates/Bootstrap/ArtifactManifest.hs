@@ -13,7 +13,7 @@
 -- Neither a directory nor the body naming a root establishes its owner.
 module Bootstrap.ArtifactManifest
   ( Context (..), Definition (..), Dependency (..), Part (..), Surface (..),
-    objectHeader, interfaceHeader, part, surface, assemble, assembleResolved, checkView, validDigest,
+    Edges (..), header, providerPaths, objectHeader, interfaceHeader, part, surface, assemble, assembleResolved, checkView, validDigest,
   )
 where
 
@@ -197,21 +197,63 @@ portSymbol p = case p of
   O.Alias _ k -> O.Exposed k
   O.Grant s -> O.Restricted s
 
+-- Direct dependency order is distinct from the transitive provider table.
+-- A direct edge carries the existing semantic fingerprint. Paths come only
+-- from the interface's physical inventory, never from the object header.
+-- Trusted ordered input from the resolver. The codec binds these values
+-- to both files. It does not derive visibility, grants or entry authority
+-- from a metadata read. Check reads against independent resolver inputs.
+data Edges = Edges [(String,String)] [(String,[String])] (Maybe (String,XType,Bool))
+
+edges :: Codec Edges
+edges = via lower raise (triple (list (pair name name)) (list (pair name (list name)))
+                            (choice unit (triple name scheme flag)))
+  where
+    lower (Edges deps reach entry) = (deps,reach,maybe (Left ()) Right entry)
+    raise (deps,reach,entry) = Edges deps reach (either (const Nothing) Just entry)
+
+-- Standalone headers end after the original fields. Production headers
+-- require a tagged extension on both sides. A decoder consumes its whole
+-- bounded section, so neither form is a prefix accepted by the other.
+header :: forall a. Bool -> Codec a -> Codec (a,Maybe Edges)
+header extended base = Codec write read
+  where
+    write (value,extra) out = do
+      next <- put base value out
+      case extra of
+        Nothing -> if extended then ioError (userError (textToChars "missing artifact edges")) else ioReturn next
+        Just row -> do
+          if extended then T.putWord 2 next >>= put edges row
+            else ioError (userError (textToChars "unexpected artifact edges"))
+    read input = do
+      (value,next) <- get base input
+      if extended
+        then do
+          (tag,more) <- T.getWord next
+          W.checkRead (tag == 2) "artifact edges version"
+          (extra,final) <- get edges more
+          W.returnRead ((value,Just extra),final)
+        else W.returnRead ((value,Nothing),next)
+
+providerPaths pkg deps = do
+  ensure (stringLength pkg > 0) "empty artifact package"
+  let add names (Dependency p logicalId path pin) = do
+        ensure (stringLength p > 0 && p /= pkg && M.notMember compareString p names) "artifact dependency"
+        ensure (stringLength path > 0 && validDigest logicalId && validDigest pin) "artifact dependency pin"
+        let updated = M.insert compareString p path names
+        seq updated (Right updated)
+  foldEither add M.empty deps
+
 -- Scope order determines stable storage order. A dependency is addressed
 -- by package, never by its path. Empty imports still require a provider.
 inventory :: Context -> [O.Block] -> Either String O.Inventory
 inventory (Context pkg deps scopes providers _ _) blocks = do
-  ensure (stringLength pkg > 0) "empty artifact package"
   let current (O.Scope o _ _) = localTo pkg o
       expected = map (\(O.Scope o _ _) -> o) (filter current scopes)
-      add names (Dependency p logicalId path pin) = do
-        ensure (stringLength p > 0 && p /= pkg && M.notMember compareString p names) "artifact dependency"
-        ensure (stringLength path > 0 && validDigest logicalId && validDigest pin) "artifact dependency pin"
-        Right (M.insert compareString p () names)
       addProvider names (O.Block (O.Owner p _) _) = M.insert compareString p () names
   ensure (eqList sameOwner expected (map ownerOf blocks)) "artifact module order"
   ensure (null providers || not (null blocks)) "artifact providers without local module"
-  declared <- foldEither add M.empty deps
+  declared <- providerPaths pkg deps
   let supplied = foldlStrict addProvider M.empty providers
   ensure (eqList eqString (M.keys declared) (M.keys supplied)) "artifact provider set"
   O.assemble scopes (append providers blocks)
