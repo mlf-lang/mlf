@@ -11,7 +11,7 @@
 
 module Bootstrap.InferenceUnit where
 
-import qualified Bootstrap.Bitstream as Wire
+import qualified Bootstrap.BinaryCodec as Wire
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CompilerCore as Compiler
 import qualified Bootstrap.Constraint as Constraint

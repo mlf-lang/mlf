@@ -11,7 +11,7 @@
 module Package.NativeArtifact where
 
 import qualified Bootstrap.ArtifactStorage as Storage
-import qualified Bootstrap.Bitstream as Bytes
+import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.LLVM as LLVM

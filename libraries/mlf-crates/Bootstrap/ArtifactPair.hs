@@ -22,7 +22,7 @@ import qualified Bootstrap.ArtifactManifest as M
 import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.ArtifactReader as R
 import qualified Bootstrap.ArtifactTypes as T
-import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.IntMap as I
 import Bootstrap.Std
 import Bootstrap.Types

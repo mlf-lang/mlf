@@ -11,7 +11,7 @@
 module Package.Manifest where
 
 import qualified Bootstrap.ArtifactStorage as Storage
-import qualified Bootstrap.Bitstream as Bytes
+import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.Dependency as D
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.Layout as Layout

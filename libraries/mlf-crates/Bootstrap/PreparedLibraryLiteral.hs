@@ -11,7 +11,7 @@
 module Bootstrap.PreparedLibraryLiteral (rawLibrary, rawLibraryPieces) where
 
 import qualified Bootstrap.Module as Modules
-import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.BuiltinPreludeLiteral as L
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.OpenFragment as Open

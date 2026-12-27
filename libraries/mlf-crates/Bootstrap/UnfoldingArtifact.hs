@@ -59,7 +59,7 @@ module Bootstrap.UnfoldingArtifact
 where
 
 import qualified Bootstrap.ArtifactStorage as Storage
-import qualified Bootstrap.Bitstream as Bytes
+import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M

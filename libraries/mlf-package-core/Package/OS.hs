@@ -10,7 +10,7 @@
 
 module Package.OS where
 
-import qualified Bootstrap.Bitstream as Bytes
+import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Std as S
 import Bootstrap.Types

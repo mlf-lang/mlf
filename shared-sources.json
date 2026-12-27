@@ -109,6 +109,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.BinaryCodec",
+      "path": "libraries/mlf-crates/Bootstrap/BinaryCodec.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.Bitstream",
       "path": "libraries/mlf-crates/Bootstrap/Bitstream.hs",
       "role": "implementation"
@@ -726,6 +731,11 @@
     {
       "module": "Bootstrap.QueryGraph",
       "path": "libraries/mlf-crates/Bootstrap/QueryGraph.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.QuerySupport",
+      "path": "libraries/mlf-crates/Bootstrap/QuerySupport.hs",
       "role": "implementation"
     },
     {

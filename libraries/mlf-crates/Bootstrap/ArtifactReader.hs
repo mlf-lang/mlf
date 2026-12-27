@@ -18,7 +18,7 @@ module Bootstrap.ArtifactReader
   )
 where
 
-import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.BinaryCodec as W
 import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive

@@ -10,6 +10,7 @@
 
 module Bootstrap.ArtifactStorage where
 
+import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
@@ -18,6 +19,7 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Primitive as P
+import qualified Bootstrap.QuerySupport as Support
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.SourceEquality as Equality
@@ -65,6 +67,23 @@ read schema path = do
 
 encode :: Int -> [W.Value] -> IO (Either String ByteArray)
 encode schema roots = W.encode W.defaultLimits schema roots
+
+-- Legacy schema-6 value bridge. Retire with the structural atom encoder.
+encodeHashed = encodeHashedUsing W.defaultLimits
+
+encodeHashedUsing limits value = do
+  result <- W.encodeAtoms Structure.termAtomShapes limits 6 [value]
+  case result of
+    Left e -> ioReturn (Left e)
+    Right bytes -> do
+      digest <- byteArrayDigest bytes
+      ioReturn (if Support.validHash digest then Right (digest, bytes) else Left "query result SHA failed")
+
+hashValue = hashValueUsing W.defaultLimits
+
+hashValueUsing limits value = do
+  encoded <- encodeHashedUsing limits value
+  ioReturn (mapEither fst encoded)
 
 writeRaw :: String -> ByteArray -> IO (Either String ())
 writeRaw path bytes = do

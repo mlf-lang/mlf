@@ -21,7 +21,7 @@ module Bootstrap.ArtifactDeclarations
 where
 
 import qualified Bootstrap.ArtifactTypes as T
-import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.Module as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Std as S

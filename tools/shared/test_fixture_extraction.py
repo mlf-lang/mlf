@@ -36,19 +36,26 @@ class FixtureExtraction(unittest.TestCase):
         source = ('putBits :: T\nputText :: T\npackedBits :: T\npackedByte bytes x = x\n'
                   'packedVar bytes x = x\npackWriterState :: T\npackedRefs :: T\n'
                   'packedFinish bytes x = x\nencodeTables :: T\nputOwnedSymbolSizes :: T\n'
-                  'data Cursor = Cursor\n')
+                  'readByteBitsIO :: T\n')
         self.assertEqual(wire.packed_writers(source),
                          'packedBits :: T\npackedByte bytes x = x\npackedVar bytes x = x\n'
                          'packWriterState :: T\npackedFinish bytes x = x\n')
         self.assertEqual(wire.symbol_writers(source),
                          'putBits :: T\n\npackWriterState :: T\n\nputOwnedSymbolSizes :: T\n')
 
+    def test_actual_symbol_writers(self):
+        source = (ROOT / 'libraries/mlf-crates/Bootstrap/Bitstream.hs').read_text()
+        writers = wire.symbol_writers(source)
+        for name in ('putBits', 'packWriterState', 'putOwnedSymbolSizes', 'putOwnedSymbols'):
+            self.assertIn(name + ' ::', writers)
+        self.assertNotIn('readByteBitsIO', writers)
+
     def test_reject_missing_duplicate_and_reversed_boundaries(self):
         for extract, lines in [
                 (wire.packed_writers, ['packedBits ::', 'packedByte bytes x', 'packedVar bytes y',
                                        'packedRefs ::', 'packedFinish bytes z', 'encodeTables ::']),
                 (wire.symbol_writers, ['putBits ::', 'putText ::', 'packWriterState ::',
-                                       'packedRefs ::', 'putOwnedSymbolSizes ::', 'data Cursor = C'])]:
+                                       'packedRefs ::', 'putOwnedSymbolSizes ::', 'readByteBitsIO ::'])]:
             for i, line in enumerate(lines):
                 for replacement in ([], [line, line]):
                     with self.subTest(line=line, count=len(replacement)), self.assertRaises(ValueError):

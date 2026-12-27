@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.CrateArtifact where
 
@@ -27,7 +27,6 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Parser as Parser
-import qualified Bootstrap.QueryGraph as QueryGraph
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.SourceEquality as Equality
@@ -5624,7 +5623,7 @@ openMetadataFields iface =
 
 openMetadataValue iface = Structure.toCrateInterfaceFields (openMetadataFields iface)
 
-openMetadata iface = QueryGraph.hashValue (openMetadataValue iface)
+openMetadata iface = Storage.hashValue (openMetadataValue iface)
 
 -- The root receipt owns all of its bindings. Importers depend on the
 -- exported contracts; each used binding and declaration is also checked
