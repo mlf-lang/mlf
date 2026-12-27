@@ -12,10 +12,15 @@ module MLF.Tests.ClassDemand where
 
 import qualified Bootstrap.ClassDemand as Q
 import qualified Bootstrap.Classes as C
+import qualified Bootstrap.Data as D
+import qualified Bootstrap.Dependency as Dependency
 import qualified Bootstrap.Fresh as F
+import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Set as S
+import qualified Bootstrap.SourceEquality as SE
 import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
@@ -442,6 +447,267 @@ buildDoStmts n acc =
         )
     )
 
+buildLeftAppSpine :: Int -> SExpr -> SExpr
+buildLeftAppSpine n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildLeftAppSpine (n - 1) (SApp acc (SVar "x"))
+        )
+    )
+
+localBinder :: Int -> Binder
+localBinder n = Binder (V.fromInt n) ("x" ++ showInt n)
+
+buildLocalLambdaChain :: Int -> SExpr -> SExpr
+buildLocalLambdaChain n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildLocalLambdaChain (n - 1) (SLocalLambda (localBinder n) Nothing acc)
+        )
+    )
+
+buildGivenChain :: Int -> SExpr -> SExpr
+buildGivenChain n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildGivenChain (n - 1) (SGivenScope ["g"] acc)
+        )
+    )
+
+buildWideSeedCase :: Int -> [SAlternative] -> [SAlternative]
+buildWideSeedCase n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildWideSeedCase (n - 1) (SAlternative (SDefaultPattern Nothing) (SApp (SVar "inspect") (SIntLit n)) : acc)
+        )
+    )
+
+buildVarList :: Int -> [SExpr] -> [SExpr]
+buildVarList n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildVarList (n - 1) (SVar "d" : acc)
+        )
+    )
+
+testClassInfos :: Map String C.Info
+testClassInfos =
+  M.fromList
+    compareString
+    [ ("Inspect", C.Info (SClassDecl "Inspect" [] [] []) "dictInspect" "Inspect" [] [])
+    ]
+
+testClassEnv :: Map String (String, [String])
+testClassEnv =
+  M.fromList
+    compareString
+    [ ("inspect", ("inspect", ["Inspect"])),
+      ("plain", ("plain", [])),
+      ("id", ("id", [])),
+      ("f", ("f", [])),
+      ("stackOp", ("stackOp", [stackPredicateName]))
+    ]
+
+testNamedScopes :: Dependency.ValueScopes C.WantedScope
+testNamedScopes = Dependency.NamedScopes M.empty
+
+testEmptyWanted :: C.WantedScope
+testEmptyWanted = C.NamedEvidence []
+
+workerUsePoly :: forall d. V.Index d -> Int -> C.QualifiedExpr -> Bool
+workerUsePoly = C.qualifiedWorkerUses
+
+buildWideBinderPattern :: Int -> [Maybe Binder] -> SPattern
+buildWideBinderPattern n acc =
+  if n <= 0
+    then SLocalConstructorPattern "Wide" acc
+    else
+      let next = Just (localBinder (n + 10)) : acc
+       in seq next (buildWideBinderPattern (n - 1) next)
+
+assertCompactParity :: String -> Bool -> Bool -> Int -> Set String -> SExpr -> Either String ()
+assertCompactParity label expectSuccess directLocal startCount reserved expr =
+  let runFull = do
+        (planned, plan, frames) <-
+          C.prepareQualifiedUsing
+            directLocal
+            (\_ -> Nothing)
+            Nothing
+            testNamedScopes
+            D.emptyDataEnv
+            testClassInfos
+            testClassEnv
+            testEmptyWanted
+            expr
+        (lowered, wants) <- C.renderWithWants False testClassInfos planned plan frames
+        probe <- F.freshName "wantedDictionary"
+        F.freshPure (lowered, wants, probe)
+      runCompact = do
+        (lowered, wants) <-
+          C.lowerExprUsing
+            directLocal
+            False
+            (\_ -> Nothing)
+            Nothing
+            testNamedScopes
+            D.emptyDataEnv
+            testClassInfos
+            testClassEnv
+            testEmptyWanted
+            expr
+        probe <- F.freshName "wantedDictionary"
+        F.freshPure (lowered, wants, probe)
+      sameWants xs ys =
+        eqList (\(a, b) (c, d) -> eqString a c && eqString b d) xs ys
+      sameSet s1 s2 =
+        eqList eqString (S.toAscList s1) (S.toAscList s2)
+   in case (F.runFreshState runFull startCount reserved, F.runFreshState runCompact startCount reserved) of
+        (Left e1, Left e2) ->
+          if expectSuccess
+            then Left (label ++ (": unexpected failure on both paths: " ++ e1))
+            else ensure (eqString e1 e2) (label ++ (": first error mismatch: " ++ (e1 ++ (" vs " ++ e2))))
+        (Right ((expr1, wants1, probe1), c1, u1), Right ((expr2, wants2, probe2), c2, u2)) ->
+          if not expectSuccess
+            then Left (label ++ ": expected failure on both paths")
+            else
+              ensure
+                ( SE.eqSExprBits expr1 expr2
+                    && sameWants wants1 wants2
+                    && eqString probe1 probe2
+                    && eqInt c1 c2
+                    && sameSet u1 u2
+                )
+                (label ++ ": compact lowering diverged from full preparation")
+        _ -> Left (label ++ ": full and compact disagreed on success/failure")
+
+compactLoweringDifferentialParity :: Either String ()
+compactLoweringDifferentialParity =
+  let reserved = F.reservedNames ["wantedDictionary6", "wantedDictionary7", "givenDictionary0"]
+      inspectX = SApp (SVar "inspect") (SVar "x")
+      deadSignedRhs =
+        SLet
+          "dead"
+          (SSignature inspectX (SAnnotation [] (SQualified [SPredicate "Inspect" []] (SCon "Int" []))))
+          (SIntLit 42)
+      deadUnsignedRhs =
+        SLet "dead" inspectX (SIntLit 42)
+      seedlessRec =
+        SLocalRec
+          [(localBinder 1, InferRecursive, SLocalLambda (localBinder 2) Nothing (SApp (SLocalUse (localBinder 1)) (SLocalUse (localBinder 2))))]
+          (SApp (SLocalUse (localBinder 1)) (SIntLit 0))
+      seedlessManaged =
+        SApp (SVar "stackOp") (SIntLit 1)
+      mixedEmptyCycle =
+        SLocalRec
+          [ ( localBinder 1,
+              InferRecursive,
+              SLocalLambda
+                (localBinder 2)
+                Nothing
+                (SApp (SApp (SVar "plain") (SApp (SLocalUse (localBinder 1)) (SLocalUse (localBinder 2)))) inspectX)
+            )
+          ]
+          (SApp (SLocalUse (localBinder 1)) (SIntLit 0))
+      deepUnary = buildLocalLambdaChain 64 (buildGivenChain 16 inspectX)
+      deepFnGiven = SApp (buildGivenChain 32 (SVar "inspect")) (SVar "x")
+      deepLeft = buildLeftAppSpine 64 (SApp (SVar "f") inspectX)
+      deepRight = buildAppSpine 64 inspectX
+      plainLocalRhs = SLocalLet (localBinder 1) (buildLocalLambdaChain 64 (SLocalUse (localBinder 1))) inspectX
+      wideCase = SCase (SVar "x") (buildWideSeedCase 64 [])
+      wideBinderCase =
+        SCase
+          inspectX
+          [SAlternative (buildWideBinderPattern 64 []) (SLocalLambda (localBinder 1) Nothing (SBoolLit True))]
+      deepZeroSeedCollapse = buildLocalLambdaChain 64 seedlessManaged
+      cases =
+        [ ("deep unary lambdas and givens", True, False, 0, reserved, deepUnary),
+          ("deep function-position givens", True, False, 0, reserved, deepFnGiven),
+          ("deep left application with seed", True, False, 0, reserved, deepLeft),
+          ("deep right application with seed", True, False, 0, reserved, deepRight),
+          ("plain local lambda RHS reserveLocalNodes", True, False, 0, reserved, plainLocalRhs),
+          ("wide flat case with seeds", True, False, 0, reserved, wideCase),
+          ("wide binder case with constant lambda", True, False, 0, reserved, wideBinderCase),
+          ("dead signed RHS with seed", True, False, 0, reserved, deadSignedRhs),
+          ("dead unsigned RHS with seed", True, False, 0, reserved, deadUnsignedRhs),
+          ("zero-seed local recursion", True, False, 0, reserved, seedlessRec),
+          ("zero-seed managed call stack", True, False, 0, reserved, seedlessManaged),
+          ("deep zero-seed collapse around stackOp", True, False, 0, reserved, deepZeroSeedCollapse),
+          ("mixed-empty recursive copy cycle", True, False, 0, reserved, mixedEmptyCycle),
+          ("negative initial supply fallback", False, False, (-1), reserved, deepLeft),
+          ("directLocal rejection parity", False, True, 0, reserved, SIntLit 7)
+        ]
+   in do
+        ensure
+          (workerUsePoly (V.fromInt 0 :: V.Index LocalBinder) 0 (C.QualifiedExpr 0 (C.QualifiedPlain (SIntLit 0))))
+          "qualifiedWorkerUses rejected non-Declaration index domain"
+        foldM (\_ (label, expectSuccess, directLocal, startCount, used, expr) -> assertCompactParity label expectSuccess directLocal startCount used expr) () cases
+
+compactLoweringConstantStack :: Either String ()
+compactLoweringConstantStack =
+  let inspectX = SApp (SVar "inspect") (SLocalUse (localBinder 1))
+      run expr =
+        F.runFresh
+          []
+          ( C.lowerExprUsing
+              False
+              False
+              (\_ -> Nothing)
+              Nothing
+              testNamedScopes
+              D.emptyDataEnv
+              testClassInfos
+              testClassEnv
+              testEmptyWanted
+              expr
+          )
+      expectWants label count expr = case run expr of
+        Left err -> Left (label ++ (": unexpected error: " ++ err))
+        Right (lowered, wants) ->
+          seq lowered (ensure (length wants == count) (label ++ ": unexpected wanted count"))
+   in do
+        expectWants "4096 local lambdas with seed" 1 (buildLocalLambdaChain 4096 inspectX)
+        expectWants "4096 local lambdas seedless" 0 (buildLocalLambdaChain 4096 (SLocalUse (localBinder 1)))
+        expectWants "4096 plain local RHS reserveLocalNodes" 1 (SLocalLet (localBinder 1) (buildLocalLambdaChain 4096 (SLocalUse (localBinder 1))) inspectX)
+        expectWants "4096 given scopes in value position" 1 (buildGivenChain 4096 inspectX)
+        expectWants "4096 given scopes in function position" 1 (SApp (buildGivenChain 4096 (SVar "inspect")) (SIntLit 0))
+        expectWants "4096 left-nested application with seed" 1 (buildLeftAppSpine 4096 (SApp (SVar "f") inspectX))
+        expectWants "4096 right-nested application with seed" 1 (buildAppSpine 4096 inspectX)
+        expectWants "4096 left-nested application seedless" 0 (buildLeftAppSpine 4096 (SApp (SVar "f") (SLocalUse (localBinder 1))))
+        expectWants "4096 local lambdas wrapping stackOp (deep CollapseFrame)" 0 (buildLocalLambdaChain 4096 (SApp (SVar "stackOp") (SIntLit 1)))
+        expectWants "4096 left-nested apps wrapping stackOp (deep CollapseFrame)" 0 (buildLeftAppSpine 4096 (SApp (SVar "f") (SApp (SVar "stackOp") (SIntLit 1))))
+        expectWants "2048 wide flat case with seeds" 2048 (SCase (SIntLit 0) (buildWideSeedCase 2048 []))
+        expectWants
+          "2048 single-branch pattern binders with constant lambda"
+          1
+          (SCase inspectX [SAlternative (buildWideBinderPattern 2048 []) (SLocalLambda (localBinder 1) Nothing (SBoolLit True))])
+        let wideVars = buildVarList 2048 []
+            wideApplied = C.applyQualifiedContext (Just (LexicalRef "callee")) (SVar "callee") wideVars
+            wideFallback = C.applyQualifiedContext (Just (LexicalRef "callee")) (SVar "callee") (SIntLit 0 : wideVars)
+        case (wideApplied, wideFallback) of
+          (SApplyDictionaries _ names, SApp _ _) ->
+            ensure (length names == 2048) "wide applyQualifiedContext dropped dictionaries"
+          _ -> Left "wide applyQualifiedContext returned unexpected expression"
+
 activeInstanceMaskConstantStack :: Either String ()
 activeInstanceMaskConstantStack =
   let entries =
@@ -486,7 +752,9 @@ checks =
       ("plain applications and evidence boundaries", plainApplication),
       ("inherited uses share fixed-point input sets", inheritedExact),
       ("one copying instantiation preserves breadth-first origin order", singleCopyOrder),
-      ("active instance mask stays constant-stack on deep AST and do chains", activeInstanceMaskConstantStack)
+      ("active instance mask stays constant-stack on deep AST and do chains", activeInstanceMaskConstantStack),
+      ("compact lowering matches full preparation across evidence shapes", compactLoweringDifferentialParity),
+      ("compact lowering stays constant-stack on deep chains and wide cases", compactLoweringConstantStack)
     ]
     ( append
         [("slot supply independent of cardinality", independentSupply), ("seedless exact plan across all demand forms", emptyDemandKinds), ("seedless exact validation and error order", emptyValidation)]
