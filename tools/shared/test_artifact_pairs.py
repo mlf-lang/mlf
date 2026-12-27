@@ -364,6 +364,25 @@ kind invalid type constructor arity: a type of kind * cannot be applied
 rebinding term binder already in scope
 """
 
+# Explicit source declarations survive even if the new dependency graph
+# splits the two recursive bindings into singleton components. Bytes must
+# match the source group as well as the independently inferred result.
+FINAL = b"""declared-rhs
+final-budget type package work
+annotation final artifact recursive type
+slot final artifact slot type
+missing-last final artifact definition
+extra-last final artifact coverage
+plain artifact checked type
+rhs final artifact body
+equal-swap final artifact body
+provider-16 accepted
+provider-17 final artifact parameter type
+ordinary-binder duplicate final artifact binder
+extra-empty final artifact coverage
+extra-one final artifact coverage
+"""
+
 
 def qualify(output, scratch, binaries):
     files = fixture()
@@ -390,8 +409,9 @@ def qualify(output, scratch, binaries):
             rejected = check('-bad', ['bad', *paths, 'end'], rejection)
             admitted = check('-admit', ['admit', scratch / f'{name}-{stack}-admit'], ADMISSION)
             ring = check('-ring', ['ring', scratch / f'{name}-{stack}-ring'], b'ring\n')
+            projected = check('-final', ['final', scratch / f'{name}-{stack}-final'], FINAL)
             runs.append(dict(engine=name, stack_mib=stack, stdout=original,
-                             write=generated, bad=rejected, admit=admitted, ring=ring))
+                             write=generated, bad=rejected, admit=admitted, ring=ring, final=projected))
             writers.append((name, stack, base))
     for writer, stack, base in writers:
         for reader, binary in binaries.items():

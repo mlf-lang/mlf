@@ -12,11 +12,12 @@
 -- that can recover a checked package, even if every group was requested.
 module Bootstrap.ArtifactAdmission
   ( Environment (..), CheckedGroups, Package, Proof,
-    readSelected, readAll, complete, selection, groups, source, checked, binding,
+    readSelected, readAll, readFinal, complete, selection, groups, source, checked, binding,
   )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
+import qualified Bootstrap.ArtifactFinal as F
 import qualified Bootstrap.ArtifactGroups as G
 import qualified Bootstrap.ArtifactManifest as M
 import qualified Bootstrap.ArtifactOwners as O
@@ -33,6 +34,7 @@ import qualified Bootstrap.Set as Set
 import Bootstrap.Std
 import Bootstrap.Types
 import qualified Bootstrap.X.Check as Check
+import qualified Bootstrap.X.Type as Type
 import qualified Bootstrap.X.Checked as X
 import MLF.Primitive
 
@@ -214,11 +216,17 @@ freshName params =
       find i = if S.member i taken then find (i + 1) else XName i "result"
    in find 0
 
-checkRow :: Table -> IntSet -> T.Budget -> Int -> IO (Proof,T.Budget)
-checkRow table@(Table inventory _ _) available budget i = do
+checkRow :: IntMap ([XType],Maybe XType) -> Table -> IntSet -> T.Budget -> Int -> IO (Proof,T.Budget)
+checkRow originals table@(Table inventory _ _) available budget i = do
   Row scope@(Scope layouts pool _ _) body@(G.Body root ports term _) <- need (fetch table i)
   let owner = G.rootOwner root
-  (expected,flag) <- need (declared inventory owner root)
+  (annotation,flag) <- need (declared inventory owner root)
+  let original = I.lookup i originals
+  expected <- case original of
+    Just (_,Just ty) -> do
+      R.require (Type.alphaEq annotation ty) "artifact recursive annotation"
+      ioReturn ty
+    _ -> ioReturn annotation
   params <- need (traverseEither (parameter table available owner) ports)
   need (permissions scope term)
   let binder@(XName tag _) = freshName params
@@ -231,6 +239,11 @@ checkRow table@(Table inventory _ _) available budget i = do
   -- Bound the full parameter spine before checking. Then compare both
   -- actual results with exact TY bytes, including all bound IDs.
   (bytes,next) <- T.encode budget [signature,expected] >>= need
+  -- The inferred result need not mention a parameter. Tie the complete
+  -- charged spine to the types of the actual uses in the source group.
+  case original of
+    Nothing -> ioReturn ()
+    Just (types,_) -> R.require (eqList F.exact types (map snd params)) "final artifact parameter type"
   witness <- need (X.checkWithContexts pool (XWithData layouts closed))
   bindings <- need (X.declarationBindings witness)
   case bindings of
@@ -241,12 +254,12 @@ checkRow table@(Table inventory _ _) available budget i = do
       ioReturn (Proof body witness (name,actual,flag),next)
     _ -> need (Left "artifact checked inventory")
 
-checkGroups :: Table -> [G.Group] -> T.Budget -> IO (CheckedGroups,T.Budget)
-checkGroups table schedule start =
+checkGroups :: IntMap ([XType],Maybe XType) -> Table -> [G.Group] -> T.Budget -> IO (CheckedGroups,T.Budget)
+checkGroups originals table schedule start =
   let check available budget members acc = case members of
         [] -> ioReturn (reverse acc,budget)
         i : rest -> do
-          (proof,next) <- checkRow table available budget i
+          (proof,next) <- checkRow originals table available budget i
           check available next rest (proof : acc)
       loop installed budget pending acc = case pending of
         [] -> ioReturn (CheckedGroups (reverse acc),budget)
@@ -264,10 +277,10 @@ checkGroups table schedule start =
 -- and the same decoded snapshot. No caller can substitute a second context
 -- after pair validation. The continuing budget covers contracts, imported
 -- layouts, permissions and each selected signature in addition to both file envelopes.
-readForCheck :: T.Budget -> M.Context -> [Environment] -> String -> String ->
+readForCheck :: Maybe [G.Body] -> T.Budget -> M.Context -> [Environment] -> String -> String ->
                 IO (P.Complete,Table,T.Budget)
-readForCheck budget context environments ci co = do
-  (pair,next) <- P.readPair budget context ci co >>= need
+readForCheck originals budget context environments ci co = do
+  (pair,next) <- P.readProjected originals budget context ci co >>= need
   let parts = P.contents pair
   (rows,remaining) <- prepare next environments parts I.empty
   table <- need (indexRows context (P.inventory pair) rows)
@@ -276,13 +289,37 @@ readForCheck budget context environments ci co = do
 readSelected :: T.Budget -> M.Context -> [Environment] -> [G.Root] -> String -> String ->
                 IO (Either String (CheckedGroups,T.Budget))
 readSelected budget context environments requested ci co = attempt (do
-  (pair,table,next) <- readForCheck budget context environments ci co
+  (pair,table,next) <- readForCheck Nothing budget context environments ci co
   selected <- need (choose table (P.schedule pair) requested)
-  checkGroups table selected next)
+  checkGroups I.empty table selected next)
 
 readAll :: T.Budget -> M.Context -> [Environment] -> String -> String ->
            IO (Either String (Package,T.Budget))
 readAll budget context environments ci co = attempt (do
-  (pair,table,next) <- readForCheck budget context environments ci co
-  (result,after) <- checkGroups table (P.schedule pair) next
+  (pair,table,next) <- readForCheck Nothing budget context environments ci co
+  (result,after) <- checkGroups I.empty table (P.schedule pair) next
+  ioReturn (Package pair result,after))
+
+-- Projection came from the resolved groups before scheduling. Their
+-- members may now be in different SCCs. P.readProjected has compared the
+-- complete terms and ordered references, including each local binder.
+compareProjection :: F.Projection -> Table -> Either String (IntMap ([XType],Maybe XType))
+compareProjection projection table@(Table inventory _ rows) = do
+  let check checked (i,(G.Body expected _ _ _,ty,result)) = do
+        Row _ (G.Body actual _ _ _) <- fetch table i
+        ensure (G.compareRoot actual expected == 0) "final artifact definition"
+        (annotation,_) <- declared inventory (G.rootOwner actual) actual
+        ensure (F.exact ty annotation) "final artifact annotation"
+        let updated = I.insert i result checked
+        seq updated (Right updated)
+      originals = F.originals projection
+  ensure (length originals == I.size rows) "final artifact coverage"
+  foldEither check I.empty (mapIndexed (,) originals)
+
+readFinal :: F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
+             IO (Either String (Package,T.Budget))
+readFinal projection budget context environments ci co = attempt (do
+  (pair,table,next) <- readForCheck (Just (F.bodies projection)) budget context environments ci co
+  originals <- need (compareProjection projection table)
+  (result,after) <- checkGroups originals table (P.schedule pair) next
   ioReturn (Package pair result,after))
