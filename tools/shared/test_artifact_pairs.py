@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Run the owner, re-export and value group controls under resource_watchdog.py.
+"""Check owners, value groups and standalone file pairs under resource_watchdog.py.
 
 python3 -B tools/testing/run.py --inherit-process-group artifact-pairs -- \
   --build-receipt .mlf-build/shared-ghc/receipt.json --output "$out"
 """
 import argparse
+import hashlib
+import struct
 import json
 from pathlib import Path
 import resource
@@ -141,18 +143,233 @@ def oracle(mask):
 EXPECTED += ''.join(oracle(mask) for mask in range(512)).encode('ascii')
 
 
-def check(output, binary, name, stack):
+
+def var(n):
+    return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + var(n >> 7)
+
+
+def frame(data):
+    return var(len(data)) + data
+
+
+def op(*xs):
+    return bytes(xs)
+
+
+def fresh(slot, name):
+    return var(slot) + frame(name)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest().encode()
+
+
+def envelope(kind, blocks, index=0):
+    header = (b'MLFCOB\r\n' if kind == 1 else b'MLFCIB\r\n') + struct.pack('<II', 1, kind)
+    contents = bytearray(header)
+    directory = bytearray(var(len(blocks)))
+    for i, block in enumerate(blocks, index):
+        directory += var(len(contents)) + var(len(block)) + frame(f'{i:08d}'.encode())
+        directory += hashlib.sha256(b'MLF.BLOCK.1\n' + header + block).digest()
+        contents += block
+    locator = b'MLFEND\r\n' + struct.pack('<IIQQ', 1, kind, len(contents), len(directory))
+    seal = hashlib.sha256(b'MLF.DIR.1\n' + header + locator + directory).digest()
+    return bytes(contents + directory + locator + seal)
+
+
+def scheme(i):
+    x = struct.pack('<q', i)
+    return frame(b'TY\x01\x01' + op(41, 40) + x + op(40) + x + op(43, 46) + x + op(0))
+
+
+def private_row(index, binder):
+    # Rows contain no references to the enclosing text slots. Exchanging
+    # these exact slices keeps both local zeroes and the value graph valid.
+    x = struct.pack('<q', binder)
+    xt = frame(b'XT\x01' + op(70, 0) + x + op(0, 0))
+    return op(index, 0, 0, 0, 1) + x + op(0, 0, 0) + xt + op(1) + x + op(0)
+
+
+def linked_row(index, source_slot, hint_slot, module, name):
+    x = struct.pack('<q', 7)
+    xt = frame(b'XT\x01' + op(70, 0) + x + op(1) + fresh(0, b'dep') + op(0))
+    target = op(1, 0, 0) + fresh(hint_slot + 1, module) + fresh(hint_slot + 2, name) + var(180)
+    return (op(index, 0, 1, 0, 0, 1, source_slot) + var(180) + op(1) +
+            x + op(1) + fresh(hint_slot, b'dep') + target + xt + op(1) + x + op(1, hint_slot))
+
+
+# Independent wire table, including exact symbol slots, schemes, hidden
+# declarations, re-export, layout grant and a module with no bindings.
+P = op(1) + fresh(0, b'P')
+A, B, C = [P + fresh(1, n) for n in (b'A', b'B', b'C')]
+Q = fresh(1, b'Q') + fresh(2, b'0123456789abcdef' * 4)
+PATHS = op(1) + fresh(6, b'deps/Q.mlfci') + fresh(7, b'fedcba9876543210' * 4)
+SCHEME = op(1) + scheme(70) + op(1)
+DECL = op(26) + fresh(0, b'D') + op(0, 1) + fresh(1, b'Mk') + op(0)
+PRIVATE = frame(b'DC\x01' + op(2) + DECL + op(26) + fresh(2, b'Hidden') + bytes(11))
+PUBLIC = frame(b'DC\x01' + op(1) + DECL + bytes(9))
+EMPTY = frame(b'DC\x01' + bytes(10))
+VA = (A + op(2, 0) + fresh(2, b'f') + op(0, 1, 2) + var(180) + SCHEME +
+      op(1, 0, 0, 1) + fresh(3, b'D') + var(181) + op(0) + PUBLIC)
+VB = (B + op(2, 0) + fresh(2, b'g') + op(0, 1, 2) + var(180) + SCHEME +
+      op(0) + fresh(3, b'alias') + op(0) + fresh(4, b'A') + fresh(5, b'f') + var(180) + SCHEME)
+VIEWS = [VA, VB + EMPTY, C + op(0) + EMPTY]
+A0, B0 = private_row(0, 11), private_row(3, 12)
+A1, B1 = linked_row(1, 3, 5, b'B', b'g'), linked_row(2, 2, 4, b'A', b'f')
+MA = (A + op(3, 1, 0, 0) + fresh(2, b'helper') + scheme(16) + op(0, 0, 0, 0, 1) +
+      fresh(3, b'f') + var(180) + SCHEME + op(0, 1, 0, 0, 1) + fresh(4, b'D') + var(181) + op(0))
+MB = (B + op(2, 0, 0, 0, 1) + fresh(2, b'g') + var(180) + SCHEME +
+      op(1, 0, 0) + fresh(3, b'helper') + scheme(16) + op(0))
+PARTS = [MA + PRIVATE + op(2) + A0 + A1, MB + EMPTY + op(2) + B0 + B1, C + op(0) + EMPTY + op(0)]
+GROUPS = op(3, 1, 1, 0, 1, 2, 1, 2, 1, 1, 3)
+COST = b'1959 59 785 305 381 1119 3103\n'
+
+
+def fixture(views=VIEWS, parts=PARTS, groups=GROUPS, paths=PATHS, index=0, pin=None,
+            object_logical=None, interface_logical=None):
+    logical = P + op(1) + Q + var(len(views))
+    logical += b''.join(fresh(i, digest(row)) for i, row in enumerate(views, 3))
+    co = envelope(1, [(object_logical or logical) + groups, *parts], index)
+    ci = envelope(2, [(interface_logical or logical) + paths + fresh(8, pin or digest(co)), *views])
+    return ci, co
+
+
+def zero():
+    logical = P + op(0, 0)
+    co = envelope(1, [logical + op(0)])
+    return envelope(2, [logical + op(0) + fresh(1, digest(co))]), co
+
+
+
+def bad_pairs():
+    ci, co = fixture()
+    a, b, c = PARTS
+    va, vb, vc = VIEWS
+    # For each semantic rejection the directory, digests and full-file
+    # object pin match the altered input. Never rely on a stale checksum.
+    yield 'swap-private-zero', fixture(parts=[a.replace(A0, B0), b.replace(B0, A0), c]), 'pair artifact body owner'
+    yield 'ordinal', fixture(parts=[a.replace(A0, op(4) + A0[1:]), b, c]), 'pair artifact definition index'
+    yield 'parameter', fixture(parts=[a.replace(A0, private_row(0, 12)), b, c]), 'pair artifact parameter target'
+    yield 'target', fixture(parts=[a.replace(A0, A0[:15] + op(1) + A0[16:]), b, c]), 'pair artifact parameter target'
+    bad_name = A0[:-9] + struct.pack('<q', 99) + op(0)
+    yield 'occurrence', fixture(parts=[a.replace(A0, bad_name), b, c]), 'pair artifact occurrence mismatch'
+    yield 'missing-body', fixture(parts=[a, MB + EMPTY + op(1) + B1, c]), 'pair missing artifact body'
+    yield 'repeat-body', fixture(parts=[a, MB + EMPTY + op(3) + B0 + B0 + B1, c]), 'pair duplicate artifact body'
+    yield 'scope-order', fixture(parts=[b, a, c]), 'pair artifact module order'
+    yield 'missing-module', fixture(parts=[a, b]), 'pair artifact module order'
+    yield 'repeat-module', fixture(parts=[a, b, c, c]), 'pair artifact module order'
+    yield 'scc-order', fixture(groups=GROUPS[:6] + op(2, 1) + GROUPS[8:]), 'pair artifact object manifest'
+    yield 'logical', fixture(object_logical=P + op(0, 0)), 'pair artifact object manifest'
+    yield 'path', fixture(paths=PATHS.replace(b'deps', b'else')), 'interface artifact interface manifest'
+    yield 'prerequisite', fixture(paths=PATHS[:-1] + b'1'), 'interface artifact interface manifest'
+    yield 'object-pin', fixture(pin=b'0' * 64), 'pair artifact object pin'
+    yield 'pin-form', fixture(pin=b'A' * 64), 'interface artifact object pin'
+    yield 'index', fixture(index=1), 'pair artifact block index'
+    yield 'dc', fixture(parts=[a.replace(b'Mk', b'Mm'), b, c]), 'pair artifact interface projection'
+    yield 'disclose', fixture(views=[va.replace(PUBLIC, PRIVATE), vb, vc]), 'interface artifact interface projection'
+    yield 'alias', fixture(views=[va, vb.replace(b'alias', b'other'), vc]), 'interface artifact interface projection'
+    yield 'reexport', fixture(views=[va, VB[:-len(SCHEME)] + op(1) + scheme(71) + op(1) + EMPTY, vc]), 'interface artifact interface projection'
+    yield 'ty', fixture(parts=[a.replace(scheme(70), scheme(71)), b, c]), 'pair artifact interface projection'
+    yield 'protection', fixture(parts=[a.replace(SCHEME, SCHEME[:-1] + op(0)), b, c]), 'pair artifact interface projection'
+    yield 'version', fixture(parts=[op(2) + a[1:], b, c]), 'pair artifact payload version'
+    yield 'flag', fixture(parts=[a.replace(SCHEME, SCHEME[:-1] + op(2)), b, c]), 'pair manifest tag'
+    yield 'nested', fixture(parts=[a.replace(b'XT\x01', b'XT\x02'), b, c]), 'pair term version'
+    yield 'length', fixture(parts=[a, b, c.replace(EMPTY, op(127) + EMPTY[1:])]), 'pair artifact section length'
+    yield 'trailer', fixture(parts=[a, b, c + op(0)]), 'pair binary section length/count mismatch'
+    yield 'no-manifest', (envelope(2, []), co), 'interface missing artifact manifest'
+    yield 'wrong-kind', (co, ci), 'interface header magic'
+    yield 'other-object', (ci, zero()[1]), 'pair artifact object pin'
+    yield 'absent-object', (ci, None), 'pair cannot open byte reader'
+    yield 'corrupt-directory', (ci, co[:-1] + op(co[-1] ^ 1)), 'pair directory digest'
+    yield 'corrupt-block', (ci[:16] + op(2) + ci[17:], co), 'interface block digest'
+
+
+def save(base, files):
+    for ext, data in zip(('.mlfci', '.mlfco'), files):
+        if data is not None:
+            base.with_suffix(ext).write_bytes(data)
+
+
+def bad_inputs(directory, cases):
+    paths, errors = [], {}
+    for name, files, error in cases:
+        base = directory / name
+        save(base, files)
+        paths.append(str(base))
+        errors[name] = error
+    return paths, errors
+
+
+def prefixes():
+    ci, co = fixture()
+    for kind, data in [('interface', ci), ('pair', co)]:
+        for n in range(len(data)):
+            files = (ci[:n], None) if kind == 'interface' else (ci, co[:n])
+            error = 'short envelope' if n < 80 else 'footer magic'
+            yield f'{kind}-{n}', files, kind + ' ' + error
+
+
+def execute(output, binary, stack, label, lines, expected):
     def limit():
         resource.setrlimit(resource.RLIMIT_STACK, (stack * 2**20, stack * 2**20))
 
-    result = subprocess.run([binary], stdin=subprocess.DEVNULL, capture_output=True,
-                            preexec_fn=limit, timeout=90)
-    transcript = output / f'{name}-{stack}.stdout'
+    request = ''.join(str(x) + '\n' for x in lines).encode()
+    result = subprocess.run([binary], input=request, capture_output=True,
+                            preexec_fn=limit, timeout=180)
+    transcript = output / f'{label}-{stack}.stdout'
     transcript.write_bytes(result.stdout)
-    tools.require(result.returncode == 0 and not result.stderr and result.stdout == EXPECTED,
-                  f'{name} at {stack} MiB failed, exit {result.returncode}, '
-                  f'{result.stderr[:512]!r}, see {transcript}')
-    return dict(engine=name, stack_mib=stack, stdout=tools.sha(transcript))
+    if result.returncode or result.stderr or result.stdout != expected:
+        n = next((i for i, (x, y) in enumerate(zip(result.stdout, expected)) if x != y),
+                 min(len(result.stdout), len(expected)))
+        raise ValueError(f'{label} at {stack} MiB failed, exit {result.returncode}, '
+                         f'{result.stderr[:512]!r}, byte {n}, {result.stdout[n:n+80]!r} '
+                         f'expected {expected[n:n+80]!r}, see {transcript}')
+    return tools.sha(transcript)
+
+
+def verify_pair(base, files):
+    for ext, expected in zip(('.mlfci', '.mlfco'), files):
+        path = base.with_suffix(ext)
+        tools.require(path.read_bytes() == expected, 'different bytes ' + str(path))
+
+
+def qualify(output, scratch, binaries):
+    files = fixture()
+    save(output / 'expected', files)
+    failures = list(bad_pairs())
+    paths, errors = bad_inputs(scratch, failures + list(prefixes()))
+    rejection = ''.join(e + '\n' for e in errors.values()).encode()
+    runs, writers, reads = [], [], []
+    write = (b'exchange artifact body owner\ntargets artifact parameter target\n'
+             b'alias-path artifact path collision\n' + b' '.join(map(digest, files)) + b'\n' + COST)
+    for name, binary in binaries.items():
+        for stack in tools.STACKS:
+            def check(label, lines, expected):
+                return execute(output, binary, stack, name + label, lines, expected)
+
+            original = check('', ['owners'], EXPECTED)
+            base = output / f'{name}-{stack}'
+            generated = check('-write', ['write', base], write)
+            verify_pair(base, files)
+            for mode, golden in [('zero', zero()), ('limits', files)]:
+                target = scratch / f'{name}-{stack}-{mode}'
+                check('-' + mode, [mode, target], (mode + '\n').encode())
+                verify_pair(target, golden)
+            rejected = check('-bad', ['bad', *paths, 'end'], rejection)
+            runs.append(dict(engine=name, stack_mib=stack, stdout=original,
+                             write=generated, bad=rejected))
+            writers.append((name, stack, base))
+    for writer, stack, base in writers:
+        for reader, binary in binaries.items():
+            if writer == reader:
+                continue
+            transcript = execute(output, binary, stack, writer + '-to-' + reader,
+                                 ['read', base], b'surface\ngroups\nparts\n' + COST)
+            reads.append(dict(writer=writer, reader=reader, stack_mib=stack, stdout=transcript))
+        verify_pair(base, files)
+    return dict(runs=runs, reads=reads, golden=[digest(b).decode() for b in files],
+                rejects={k: e for k, _, e in failures}, prefixes=len(errors) - len(failures),
+                bad_stdout=hashlib.sha256(rejection).hexdigest())
 
 
 def main():
@@ -171,15 +388,15 @@ def main():
         binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE)
         images = {name: tools.sha(path) for name, path in binaries.items()}
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
-        runs = [check(output, path, name, stack)
-                for name, path in binaries.items() for stack in (2, 8)]
+        results = qualify(output, Path(directory), binaries)
         tools.require(images == {n: tools.sha(p) for n, p in binaries.items()}, 'changed fixture')
     authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     tools.require(all(tools.sha(Path(p)) == h for p, h in inputs.items()), 'changed test input')
-    record = dict(complete=True, inputs=inputs, binaries=images, runs=runs,
-                  expected=EXPECTED.decode().splitlines())
+    record = dict(complete=True, inputs=inputs, binaries=images,
+                  expected=EXPECTED.decode().splitlines(), **results)
     (output / 'receipt.json').write_text(json.dumps(record, indent=2) + '\n')
-    print('PASS artifact-pairs/owners', len(runs), len(record['expected']))
+    print('PASS artifact-pairs/owners', len(record['runs']), len(record['expected']),
+          len(record['reads']), len(record['rejects']), record['prefixes'])
 
 
 if __name__ == '__main__':

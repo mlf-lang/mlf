@@ -14,6 +14,7 @@ module Bootstrap.ArtifactDeclarations
   ( Declarations (..),
     InstanceHead (..),
     Codec (..), put, get, pair, triple, via, list, name, declaration,
+    entity,
     encode,
     decode,
   )
@@ -338,6 +339,9 @@ role = Codec write read
         191 -> named M.FieldSelector
         _ -> W.failRead "declaration role"
 
+entity :: Codec M.Entity
+entity = via (\(M.Entity a b c) -> (a,b,c)) (\(a,b,c) -> M.Entity a b c) (triple name name role)
+
 metadata :: Codec M.FrontendMetadata
 metadata = via
   (\(M.FrontendMetadata a b c d e f) -> ((a,b,c),(d,e,f)))
@@ -346,7 +350,6 @@ metadata = via
         (triple (list (triple name name (list name))) names (list (triple name (list boolean) name))))
   where
     names = list (triple name name name)
-    entity = via (\(M.Entity a b c) -> (a,b,c)) (\(a,b,c) -> M.Entity a b c) (triple name name role)
     synonym = via (\(TypeSynonymDecl n xs t) -> (n,xs,t)) (\(n,xs,t) -> TypeSynonymDecl n xs t)
                 (triple name params types)
 

@@ -59,8 +59,18 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ArtifactManifest",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactManifest.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.ArtifactOwners",
       "path": "libraries/mlf-crates/Bootstrap/ArtifactOwners.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.ArtifactPair",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactPair.hs",
       "role": "implementation"
     },
     {

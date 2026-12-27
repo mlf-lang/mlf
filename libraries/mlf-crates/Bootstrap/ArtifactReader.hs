@@ -13,7 +13,7 @@
 module Bootstrap.ArtifactReader
   ( FileKind (..),
     Block (..),
-    readDirectory,
+    readDirectory, readImage, signature, withDigest, checked, require,
     withinLimits,
   )
 where
@@ -29,7 +29,7 @@ data FileKind = ObjectFile | InterfaceFile
 -- Strictly increasing UTF-8 keys. Payloads are still opaque at this layer.
 data Block = Block String !Int !Int String
 
-data Source = Source !Int !Int
+data Source = Source !Int !Int | Image ByteArray
 
 -- File, digest (zero for fixed fields), absolute position, exclusive end,
 -- current window, local index and number of unconsumed buffered bytes.
@@ -72,15 +72,21 @@ remaining (Cursor _ _ pos end _ _ _) = end - pos
 -- Each byte belongs to exactly one refill. Hash the very buffers consumed
 -- by the parser, including when a length or text field straddles refills.
 refill :: Cursor -> IO Cursor
-refill cursor@(Cursor source@(Source file width) h pos end _ _ available) =
+refill cursor@(Cursor source h pos end _ _ available) =
   if available > 0
     then ioReturn cursor
     else do
       require (pos < end) "truncated directory"
-      let n = min width (end - pos)
-      bytes <- checked (readByteRangeOrError file pos n)
-      if h == 0 then ioReturn () else feed h bytes n
-      ioReturn (Cursor source h pos end bytes 0 n)
+      (bytes, start, n) <- case source of
+        Source file width -> do
+          let count = min width (end - pos)
+          window <- checked (readByteRangeOrError file pos count)
+          ioReturn (window, 0, count)
+        Image image -> ioReturn (image, pos, end - pos)
+      if h == 0 then ioReturn () else do
+        message <- sha256FeedOrError h bytes (start,n)
+        require (eqString message "") message
+      ioReturn (Cursor source h pos end bytes start n)
 
 advance :: Int -> Cursor -> Cursor
 advance n (Cursor source h pos end bytes i available) =
@@ -205,6 +211,11 @@ magicAt bytes magic i =
       byte <- readByteArray bytes i
       if byte == stringCodeAt magic i then magicAt bytes magic (i + 1) else ioReturn False
 
+signature :: FileKind -> (String, Int)
+signature kind = case kind of
+  ObjectFile -> ("MLFCOB\r\n", 1)
+  InterfaceFile -> ("MLFCIB\r\n", 2)
+
 -- Version 1. Object = ("MLFCOB\r\n", 1), interface = ("MLFCIB\r\n", 2).
 -- Header = magic[8], version:u32le, kind:u32le. Footer at EOF-64
 -- = magic[8], version:u32le, kind:u32le, offset:u64le, length:u64le,
@@ -223,9 +234,7 @@ parse kind limits budget source size = do
   empty <- newByteArray 0 0
   header <- fixed source empty 0 16
   let trailer = size - 64
-      (magic, role) = case kind of
-        ObjectFile -> ("MLFCOB\r\n", 1)
-        InterfaceFile -> ("MLFCIB\r\n", 2)
+      (magic, role) = signature kind
   matches <- magicAt header magic 0
   require matches "header magic"
   prefix <- W.runSection header 8 8 fields
@@ -300,3 +309,17 @@ readDirectory kind limits budget width path =
           case parsed of
             Left _ -> ioReturn parsed
             Right _ -> ioReturn (if eqString closed "" then parsed else Left closed)
+
+-- Pair readers need the same snapshot for the full-file pin, the directory,
+-- block hashes and decoding. The streaming directory-only API stays bounded
+-- by its caller's window. No handle or path escapes into a decoded value.
+readImage :: FileKind -> W.Limits -> Int -> String -> IO (ByteArray,[Block])
+readImage kind limits budget path = do
+  require (withinLimits limits && budget >= 0 && budget <= 268435456) "invalid reader limits"
+  (file,size) <- checked (openByteReaderOrError path (min budget (W.maxBytes limits)))
+  (message,bytes) <- readByteRangeOrError file 0 size
+  closed <- closeByteHandleOrError file
+  require (eqString message "") message
+  blocks <- parse kind limits budget (Image bytes) size
+  require (eqString closed "") closed
+  ioReturn (bytes,blocks)

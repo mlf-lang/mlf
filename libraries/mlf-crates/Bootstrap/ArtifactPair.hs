@@ -1,0 +1,278 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+-- Standalone physical pair. No cache or publication path is involved.
+-- Both output paths must be fresh private staging names. On any failure
+-- discard both, even when a close error follows a successful write.
+module Bootstrap.ArtifactPair
+  ( Interface, Complete, surfaces, contents, schedule, writePair, readInterface, readPair )
+where
+
+import qualified Bootstrap.ArtifactDeclarations as D
+import qualified Bootstrap.ArtifactGroups as G
+import qualified Bootstrap.ArtifactManifest as M
+import qualified Bootstrap.ArtifactReader as R
+import qualified Bootstrap.ArtifactTypes as T
+import qualified Bootstrap.Bitstream as W
+import Bootstrap.Std
+import Bootstrap.Types
+import MLF.Primitive
+
+-- An interface grants no right to use bodies. Even Complete only attests
+-- to the pairing and structure. Independent X checking is a later step.
+data Interface = Interface [M.Surface]
+data Complete = Complete Interface [M.Part] [G.Group]
+
+surfaces (Interface rows) = rows
+contents (Complete _ parts _) = parts
+schedule (Complete _ _ groups) = groups
+
+need :: forall a. Either String a -> IO a
+need = either (\e -> ioError (userError (textToChars e))) (\x -> seq x (ioReturn x))
+
+attempt :: forall a. IO a -> IO (Either String a)
+attempt act = catchIOError (act >>= \v -> ioReturn (Right v))
+               (\err -> ioReturn (Left (textFromChars (ioeGetErrorString err))))
+
+buffer :: Int -> (Int -> IO ()) -> IO ByteArray
+buffer cap fill = do
+  buf <- R.checked (newByteBufOrError 0 cap)
+  catchIOError
+    (do
+        fill buf
+        actual <- R.checked (byteBufLengthOrError buf)
+        R.require (actual == cap) "artifact envelope accounting"
+        R.checked (byteBufFinishOrError buf))
+    (\err -> do
+        byteBufAbort buf
+        ioError err)
+
+little :: Int -> Int -> Int -> IO ()
+little buf n left =
+  if left == 0 then ioReturn () else do
+    byteBufPutU8 buf (andInt n 255)
+    little buf (unsignedShiftRInt n 8) (left - 1)
+
+rawHash :: Int -> String -> IO ()
+rawHash buf digest = do
+  R.require (M.validDigest digest) "artifact digest"
+  let digit i = let c = stringCodeAt digest i in if c <= 57 then c - 48 else c - 87
+      emit i = if i == 64 then ioReturn () else do
+        byteBufPutU8 buf (16 * digit i + digit (i + 1))
+        emit (i + 2)
+  emit 0
+
+feed h bytes n = do
+  message <- sha256FeedOrError h bytes (0,n)
+  R.require (eqString message "") message
+
+-- Position 0 is the package manifest. Positions 1..N follow scope order.
+-- Fixed width keeps UTF-8 key order identical to numeric order. The
+-- document's symbol cap is smaller than the eight-digit index space.
+rowKey :: Int -> String
+rowKey i =
+  let digits = showInt i
+   in textFromChars (replicate (8 - stringLength digits) (charFromCode 48)) ++ digits
+
+writeEnvelope :: R.FileKind -> String -> T.Budget -> [ByteArray] -> IO (String,T.Budget)
+writeEnvelope kind path budget pieces = do
+  let (magic,role) = R.signature kind
+      count = length pieces
+      prefix buf text = do
+        byteBufPutUtf8 buf text
+        little buf 1 4
+        little buf role 4
+  initial <- need (T.frame (80 + W.varBytes count) budget)
+  header <- buffer 16 (\buf -> prefix buf magic)
+  let collect pos index remaining acc blobs = case blobs of
+        [] -> ioReturn (pos,reverse acc,remaining)
+        bytes : rest -> do
+          n <- lengthByteArray bytes
+          let key = rowKey index
+          next <- need (T.directoryKey key remaining >>= T.frame (W.varBytes pos + W.varBytes n + 41))
+          (_,digest) <- R.withDigest "MLF.BLOCK.1\n" header (\h -> feed h bytes n)
+          let row = R.Block key pos n digest
+          seq row (collect (pos + n) (index + 1) next (row : acc) rest)
+  (start,rows,final) <- collect 16 0 initial [] pieces
+  let putRows buf pending = case pending of
+        [] -> ioReturn ()
+        R.Block key pos n digest : rest -> do
+          byteBufPutVarInt buf pos
+          byteBufPutVarInt buf n
+          byteBufPutVarInt buf 8
+          byteBufPutUtf8 buf key
+          rawHash buf digest
+          putRows buf rest
+      (before,_) = T.allowance budget
+      (after,_) = T.allowance final
+      size = W.maxBytes before - W.maxBytes after - 80
+      location buf = do
+        prefix buf "MLFEND\r\n"
+        little buf start 8
+        little buf size 8
+  directory <- buffer size (\buf -> byteBufPutVarInt buf count >>= \_ -> putRows buf rows)
+  locator <- buffer 32 location
+  (_,digest) <- R.withDigest "MLF.DIR.1\n" header (\h -> feed h locator 32 >>= \_ -> feed h directory size)
+  footer <- buffer 64 (\buf -> location buf >>= \_ -> rawHash buf digest)
+  file <- R.checked (openByteWriterOrError path)
+  let send h parts = case parts of
+        [] -> R.checked (sha256FinishOrError h)
+        bytes : rest -> do
+          n <- lengthByteArray bytes
+          feed h bytes n
+          err <- writeByteSliceOrError file bytes (0,n)
+          R.require (eqString err "") err
+          send h rest
+  result <- attempt (do
+    h <- R.checked sha256StartOrError
+    catchIOError (send h (header : append pieces [directory,footer]))
+                 (\err -> sha256Abort h >>= \_ -> ioError err))
+  closed <- closeByteHandleOrError file
+  pin <- need result
+  R.require (eqString closed "") closed
+  ioReturn (pin,final)
+
+-- Reserve exactly the outer overhead. The section decoders themselves
+-- prepay their slices. No budgets are reset between modules or files.
+readEnvelope :: R.FileKind -> String -> Maybe String -> T.Budget -> IO ([ByteArray],T.Budget)
+readEnvelope kind path expected budget = do
+  let (limits,work) = T.allowance budget
+  R.require (W.maxBytes limits >= 80 && work >= 80) "artifact envelope limit"
+  (image,rows) <- R.readImage kind limits work path
+  case expected of
+    Nothing -> ioReturn ()
+    Just pin -> do
+      actual <- byteArrayDigest image
+      R.require (M.validDigest pin && eqString actual pin) "artifact object pin"
+  size <- lengthByteArray image
+  let payload = foldlStrict (\n (R.Block _ _ len _) -> n + len) 0 rows
+      takeRows i left acc blocks = case blocks of
+        [] -> ioReturn (reverse acc,left)
+        R.Block key pos n _ : rest -> do
+          R.require (eqString key (rowKey i)) "artifact block index"
+          next <- need (T.directoryKey key left)
+          raw <- newByteArray n 0
+          message <- copyByteArraySliceOrError (raw,0) (image,pos) n
+          R.require (eqString message "") message
+          takeRows (i + 1) next (raw : acc) rest
+  initial <- need (T.frame (size - payload) budget)
+  takeRows 0 initial [] rows
+
+-- A flat sequence of independently bounded, versioned payloads. The
+-- directory distinguishes file kind. Each module gets fresh local slots.
+encode :: forall a. D.Codec a -> T.Budget -> a -> IO (ByteArray,T.Budget)
+encode codec budget value =
+  T.writePayload budget (\out -> T.putWord 1 out >>= D.put codec value) >>= need
+
+decode :: forall a. D.Codec a -> T.Budget -> ByteArray -> IO (a,T.Budget)
+decode codec budget bytes =
+  T.readPayload budget bytes (\input -> do
+    (version,next) <- T.getWord input
+    W.checkRead (version == 1) "artifact payload version"
+    D.get codec next) >>= need
+
+many :: forall a b. (T.Budget -> a -> IO (b,T.Budget)) -> T.Budget -> [a] -> IO ([b],T.Budget)
+many action start items =
+  let walk budget acc xs = case xs of
+        [] -> ioReturn (reverse acc,budget)
+        x : rest -> do
+          (v,next) <- action budget x
+          seq next (walk next (v : acc) rest)
+   in walk start [] items
+
+-- Retain a comparison allowance for exactly the bytes and logical work
+-- charged to each part of this file. Reprojection cannot mint quota.
+data Saved = Saved ByteArray T.Budget [ByteArray] T.Budget
+
+load :: forall a b. R.FileKind -> D.Codec a -> D.Codec b -> String -> Maybe String ->
+                    T.Budget -> IO ((a,[b]),Saved,T.Budget)
+load kind metadata item path pin start = do
+  (blocks,initial) <- readEnvelope kind path pin start
+  case blocks of
+    [] -> need (Left "missing artifact manifest")
+    header : rest -> do
+      (value,next) <- decode metadata initial header
+      (rows,final) <- many (decode item) next rest
+      let saved = Saved header (T.replayLimit initial next) rest (T.replayLimit next final)
+      ioReturn ((value,rows),saved,final)
+
+compareRow :: forall a. D.Codec a -> String -> T.Budget -> ByteArray -> a -> IO T.Budget
+compareRow codec message budget raw value = do
+  result <- attempt (encode codec budget value)
+  case result of
+    Left _ -> need (Left message)
+    Right (actual,after) -> do
+      same <- byteArrayEqual actual raw
+      R.require same message
+      ioReturn after
+
+compareViews :: Saved -> [M.Surface] -> IO ()
+compareViews (Saved _ _ raw budget) projected =
+  let message = "artifact interface projection"
+      walk remaining xs ys = case (xs,ys) of
+        ([],[]) -> ioReturn ()
+        (bytes : rest,row : rows) -> do
+          next <- compareRow M.surface message remaining bytes row
+          walk next rest rows
+        _ -> need (Left message)
+   in walk budget raw projected
+
+contract (M.Context pkg deps _ _ _ _) images = do
+  let dep (M.Dependency p identity _ _) = (p,identity)
+      collect acc pending = case pending of
+        [] -> ioReturn (reverse acc)
+        bytes : rest -> do
+          digest <- byteArrayDigest bytes
+          seq digest (collect (digest : acc) rest)
+  ids <- collect [] images
+  ioReturn (pkg,map dep deps,ids)
+
+locations (M.Context _ deps _ _ _ _) = map (\(M.Dependency _ _ path pin) -> (path,pin)) deps
+
+-- Path arguments and returned digests are in interface, object order.
+-- Only the final interface records physical locations and the object pin.
+writePair :: T.Budget -> M.Context -> [M.Part] -> String -> String -> IO (Either String ((String,String),T.Budget))
+writePair budget context parts ci co = attempt (do
+  R.require (ci /= co) "artifact path collision"
+  (bodies,b1) <- many (encode M.part) budget parts
+  (views,groups) <- need (M.assemble context parts)
+  (public,b2) <- many (encode M.surface) b1 views
+  logical <- contract context public
+  (object,b3) <- encode M.objectHeader b2 (logical,groups)
+  (pin,b4) <- writeEnvelope R.ObjectFile co b3 (object : bodies)
+  (header,b5) <- encode M.interfaceHeader b4 (logical,locations context,pin)
+  (digest,final) <- writeEnvelope R.InterfaceFile ci b5 (header : public)
+  ioReturn ((digest,pin),final))
+
+inspect :: T.Budget -> M.Context -> String -> IO ((Interface,String),Saved,T.Budget)
+inspect budget context path = do
+  (((_,_,pin),views),saved@(Saved header cap raw _),final) <-
+    load R.InterfaceFile M.interfaceHeader M.surface path Nothing budget
+  R.require (M.validDigest pin) "artifact object pin"
+  logical <- contract context raw
+  _ <- compareRow M.interfaceHeader "artifact interface manifest" cap header (logical,locations context,pin)
+  projected <- need (M.checkView context views)
+  compareViews saved projected
+  ioReturn ((Interface projected,pin),saved,final)
+
+readInterface :: T.Budget -> M.Context -> String -> IO (Either String (Interface,T.Budget))
+readInterface budget context path = attempt (do
+  ((view,_),_,final) <- inspect budget context path
+  ioReturn (view,final))
+
+readPair :: T.Budget -> M.Context -> String -> String -> IO (Either String (Complete,T.Budget))
+readPair budget context ci co = attempt (do
+  ((view,pin),saved@(Saved _ _ raw _),next) <- inspect budget context ci
+  ((_,parts),Saved header cap _ _,final) <- load R.ObjectFile M.objectHeader M.part co (Just pin) next
+  (projected,groups) <- need (M.assemble context parts)
+  logical <- contract context raw
+  _ <- compareRow M.objectHeader "artifact object manifest" cap header (logical,groups)
+  compareViews saved projected
+  ioReturn (Complete view parts groups,final))

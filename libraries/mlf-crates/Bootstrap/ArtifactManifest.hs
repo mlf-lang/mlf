@@ -1,0 +1,270 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+-- Package assembly for the standalone pair codec. Resolution, declaration
+-- projection, definition order and argument targets come from the caller.
+-- Neither a directory nor the body naming a root establishes its owner.
+module Bootstrap.ArtifactManifest
+  ( Context (..), Definition (..), Dependency (..), Part (..), Surface (..),
+    objectHeader, interfaceHeader, part, surface, assemble, checkView, validDigest,
+  )
+where
+
+import Bootstrap.ArtifactDeclarations (Codec (..), via, name, pair, triple, list, get, put)
+import qualified Bootstrap.ArtifactDeclarations as D
+import qualified Bootstrap.ArtifactGroups as G
+import qualified Bootstrap.ArtifactOwners as O
+import qualified Bootstrap.ArtifactTerms as X
+import qualified Bootstrap.ArtifactTypes as T
+import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.IntMap as I
+import qualified Bootstrap.Map as M
+import Bootstrap.Std
+import Bootstrap.Types
+import MLF.Primitive
+
+-- Dependency package, logical contract digest, location and file digest.
+-- Projection must be idempotent on the declaration surface.
+-- External scopes and blocks are supplied by already admitted providers.
+data Dependency = Dependency String String String String
+data Definition = Definition G.Root [(XName,O.Reference)]
+data Context = Context String [Dependency] [O.Scope] [O.Block] [Definition]
+                       (O.Owner -> D.Declarations -> Either String D.Declarations)
+
+-- Body ordinals index the independent definition order. Storage order is
+-- local to the module. Private slots are never written to a package table.
+data Part = Part O.Block D.Declarations [(Int,G.Body)]
+data Surface = Surface O.Owner [(O.Port,O.Contract)] D.Declarations
+
+word = Codec T.putWord T.getWord
+flag :: Codec Bool
+flag = Codec (\yes -> T.putWord (if yes then 1 else 0)) (\input -> do
+  (n,next) <- T.getWord input
+  W.checkRead (n <= 1) "manifest tag"
+  W.returnRead (n == 1,next))
+
+choice :: forall a b. Codec a -> Codec b -> Codec (Either a b)
+choice left right = Codec write read
+  where
+    write value out = case value of
+      Left x -> T.putWord 0 out >>= put left x
+      Right y -> T.putWord 1 out >>= put right y
+    read input = do
+      (second,next) <- get flag input
+      case second of
+        True -> do
+          (y,after) <- get right next
+          W.returnRead (Right y,after)
+        False -> do
+          (x,after) <- get left next
+          W.returnRead (Left x,after)
+
+unit :: Codec ()
+unit = Codec (\() out -> ioReturn out) (\input -> W.returnRead ((),input))
+
+section :: forall a. (T.Budget -> a -> IO (Either String (ByteArray,T.Budget))) ->
+                     (T.Budget -> ByteArray -> IO (Either String (a,T.Budget))) -> Codec a
+section encode decode = Codec (\v -> T.putSection (\budget -> encode budget v)) (T.getSection decode)
+
+-- Preserve exact binder IDs in TY and exact hints even for repeated IDs.
+scheme :: Codec XType
+scheme = Codec (\ty -> T.putSection (\budget -> T.encode budget [ty])) (\input -> do
+  (types,next) <- T.getSection T.decode input
+  case types of
+    [ty] -> W.returnRead (ty,next)
+    _ -> W.failRead "manifest scheme count")
+
+hint = via (\n -> if eqString n "" then Left () else Right n) (either (const "") id) (choice unit name)
+binder = via (\(XName i n) -> (i,n)) (\(i,n) -> XName i n) (pair (Codec T.putFixed T.getFixed) hint)
+owner = via (\(O.Owner p m) -> (p,m)) (\(p,m) -> O.Owner p m) (pair name name)
+key = via (\(O.Key p e) -> (p,e)) (\(p,e) -> O.Key p e) (pair name D.entity)
+
+support :: Codec O.Support
+support = Codec write read
+  where
+    write value out = case value of
+      O.Layout k -> T.putWord 0 out >>= put key k
+      O.Wrapper k -> T.putWord 1 out >>= put key k
+      O.DefaultMethod k -> T.putWord 2 out >>= put key k
+      O.Superclass k n -> T.putWord 3 out >>= put key k >>= T.putWord n
+      O.Dictionary o s -> T.putWord 4 out >>= put owner o >>= put name s
+    read input = do
+      (tag,next) <- T.getWord input
+      let simple build = do
+            (k,after) <- get key next
+            W.returnRead (build k,after)
+      case tag of
+        0 -> simple O.Layout
+        1 -> simple O.Wrapper
+        2 -> simple O.DefaultMethod
+        3 -> do
+          ((k,n),after) <- get (pair key word) next
+          W.returnRead (O.Superclass k n,after)
+        4 -> do
+          ((o,s),after) <- get (pair owner name) next
+          W.returnRead (O.Dictionary o s,after)
+        _ -> W.failRead "manifest support"
+
+symbol = via (\v -> case v of
+  O.Exposed k -> Left k
+  O.Restricted s -> Right s) (either O.Exposed O.Restricted) (choice key support)
+
+port = via (\v -> case v of
+  O.Alias n k -> Left (n,k)
+  O.Grant s -> Right s) (either (uncurry O.Alias) O.Grant) (choice (pair name key) support)
+
+binding = pair scheme flag
+contract = via (\v -> case v of
+  O.Nominal -> Left ()
+  O.Scheme t b -> Right (t,b)) (either (const O.Nominal) (uncurry O.Scheme)) (choice unit binding)
+
+member :: Codec O.Member
+member = via lower raise (choice (pair symbol contract) (choice (triple word name binding) binding))
+  where
+    lower v = case v of
+      O.Shared k c -> Left (k,c)
+      O.Private i n t b -> Right (Left (i,n,(t,b)))
+      O.Entry t b -> Right (Right (t,b))
+    raise = either (uncurry O.Shared) (either (\(i,n,(t,b)) -> O.Private i n t b) (uncurry O.Entry))
+
+reference :: O.Owner -> Codec O.Reference
+reference who = Codec write read
+  where
+    wire = choice word symbol
+    write ref out = case ref of
+      O.Link sym -> put wire (Right sym) out
+      O.Local actual i ->
+        if O.compareOwner who actual == 0 then put wire (Left i) out
+        else ioError (userError (textToChars "foreign artifact private slot"))
+    read input = do
+      (value,next) <- get wire input
+      W.returnRead (either (O.Local who) O.Link value,next)
+
+body :: O.Owner -> Codec G.Body
+body who = via (\(G.Body r ps x ns) -> ((r,ps),(x,ns)))
+               (\((r,ps),(x,ns)) -> G.Body r ps x ns)
+               (pair (pair root (list (pair binder (reference who)))) (pair (section X.encode X.decode) (list binder)))
+  where
+    root = via (\v -> case v of
+      G.Bound ref -> Left ref
+      G.Program o -> Right o) (either G.Bound G.Program) (choice (reference who) owner)
+
+declarations = section D.encode D.decode
+
+part :: Codec Part
+part = Codec write read
+  where
+    fields o = triple (list member) declarations (list (pair word (body o)))
+    write (Part (O.Block o ms) dc xs) out = put owner o out >>= put (fields o) (ms,dc,xs)
+    read input = do
+      (o,next) <- get owner input
+      ((ms,dc,xs),after) <- get (fields o) next
+      W.returnRead (Part (O.Block o ms) dc xs,after)
+
+surface :: Codec Surface
+surface = via (\(Surface o ps dc) -> (o,ps,dc)) (\(o,ps,dc) -> Surface o ps dc)
+              (triple owner (list (pair port contract)) declarations)
+
+group = via (\v -> case v of
+  G.Single i -> Left i
+  G.Recursive is -> Right is) (either G.Single G.Recursive) (choice word (list word))
+
+-- The object commits to the ordered logical contracts only. The interface
+-- additionally pins the complete object and the real prerequisite files.
+logical = triple name (list (pair name name)) (list name)
+objectHeader = pair logical (list group)
+interfaceHeader = triple logical (list (pair name name)) name
+
+validDigest :: String -> Bool
+validDigest s =
+  let digit c = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+   in stringLength s == 64 && all (\i -> digit (stringCodeAt s i)) (range 0 63)
+
+sameOwner a b = O.compareOwner a b == 0
+localTo p (O.Owner q _) = eqString p q
+ownerOf (O.Block o _) = o
+partBlock (Part block _ _) = block
+portSymbol p = case p of
+  O.Alias _ k -> O.Exposed k
+  O.Grant s -> O.Restricted s
+
+-- Scope order determines stable storage order. A dependency is addressed
+-- by package, never by its path. Empty imports still require a provider.
+inventory :: Context -> [O.Block] -> Either String O.Inventory
+inventory (Context pkg deps scopes providers _ _) blocks = do
+  ensure (stringLength pkg > 0) "empty artifact package"
+  let current (O.Scope o _ _) = localTo pkg o
+      expected = map (\(O.Scope o _ _) -> o) (filter current scopes)
+      add names (Dependency p logicalId path pin) = do
+        ensure (stringLength p > 0 && p /= pkg && M.notMember compareString p names) "artifact dependency"
+        ensure (stringLength path > 0 && validDigest logicalId && validDigest pin) "artifact dependency pin"
+        Right (M.insert compareString p () names)
+      addProvider names (O.Block (O.Owner p _) _) = M.insert compareString p () names
+  ensure (eqList sameOwner expected (map ownerOf blocks)) "artifact module order"
+  declared <- foldEither add M.empty deps
+  let supplied = foldlStrict addProvider M.empty providers
+  ensure (eqList eqString (M.keys declared) (M.keys supplied)) "artifact provider set"
+  O.assemble scopes (append providers blocks)
+
+-- Recover only definitions offered by their original owner. Multiple local
+-- aliases may name one definition. The caller compares *all* projected
+-- rows, including any second alias and any re-export, to the encoded bytes.
+checkView :: Context -> [Surface] -> Either String [Surface]
+checkView context@(Context _ _ _ _ _ expose) views = do
+  let block (Surface o rows _) =
+        let add table (p,c) =
+              let s = portSymbol p
+               in if sameOwner o (O.origin s) then M.insert O.compareSymbol s (O.Shared s c) table else table
+         in O.Block o (M.elems (foldlStrict add M.empty rows))
+  table <- inventory context (map block views)
+  let project (Surface o _ dc) = do
+        ports <- O.project table o
+        visible <- expose o dc
+        Right (Surface o ports visible)
+  traverseEither project views
+
+sameRef a b = case (a,b) of
+  (O.Local x i,O.Local y j) -> i == j && sameOwner x y
+  (O.Link x,O.Link y) -> O.compareSymbol x y == 0
+  _ -> False
+
+sameParam (XName i a,x) (XName j b,y) = i == j && eqString a b && sameRef x y
+
+-- Before flattening, require three independent owners to agree: enclosing
+-- module, body root, and definition at this ordinal. Local 0 is not global.
+bindBody :: O.Owner -> IntMap Definition -> (Int,G.Body) -> Either String G.Body
+bindBody o definitions (index,row@(G.Body actual ps _ _)) =
+  case I.lookup index definitions of
+    Nothing -> Left "artifact definition index"
+    Just (Definition expected targets) -> do
+      let matches = case (actual,expected) of
+            (G.Program x,G.Program y) -> sameOwner o x && sameOwner x y
+            (G.Bound a,G.Bound b) ->
+              let who = case a of
+                    O.Local x _ -> x
+                    O.Link s -> O.origin s
+               in sameOwner o who && sameRef a b
+            _ -> False
+      ensure matches "artifact body owner"
+      ensure (eqList sameParam ps targets) "artifact parameter target"
+      Right row
+
+assemble :: Context -> [Part] -> Either String ([Surface],[G.Group])
+assemble context@(Context pkg _ _ _ defs expose) parts = do
+  table <- inventory context (map partBlock parts)
+  let indexed = I.fromList (mapIndexed (\i d -> (i,d)) defs)
+      one (Part (O.Block o _) dc rows) = do
+        bound <- traverseEither (bindBody o indexed) rows
+        ports <- O.project table o
+        visible <- expose o dc
+        Right (Surface o ports visible,bound)
+  regions <- traverseEither one parts
+  groups <- G.plan table pkg (map (\(Definition r _) -> r) defs) (concatMap snd regions)
+  Right (map fst regions,groups)
