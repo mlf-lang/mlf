@@ -35,6 +35,7 @@ extern uintptr_t mlf_nursery_span;
 extern void mlf_nursery_collect_for_test(void);
 extern void mlf_nursery_limit_stack_for_test(void *main_frame);
 extern void mlf_gc_collect(void);
+extern void mlf_oldgen_collect_no_pre_minor_for_test(void);
 extern size_t mlf_gc_live_bytes(void);
 
 typedef struct MlfStackMapStats {
@@ -56,6 +57,8 @@ typedef struct MlfStackMapStats {
 
 extern int mlf_sm_test_load_buffer(const void *buf, size_t len);
 extern void mlf_sm_test_clear(void);
+extern int mlf_sm_test_is_loaded(void);
+extern unsigned mlf_sm_test_section_loads(void);
 extern int mlf_sm_test_is_active(void);
 extern size_t mlf_sm_test_func_count(void);
 extern int mlf_sm_test_lookup(uintptr_t pc, uint32_t *out_frame_bytes, uint16_t *out_saved_mask,
@@ -412,6 +415,7 @@ static void test_win64_activation(void) {
     require(mlf_sm_test_load_buffer(buf, n) == expected && mlf_sm_test_is_active() == expected &&
             mlf_sm_test_lookup(0x50004u, NULL, NULL, NULL, NULL, NULL) == expected,
             "Win64 host admission and stack map switches");
+    require(mlf_sm_test_is_loaded(), "test buffer owns the index");
     mlf_sm_test_clear();
 }
 
@@ -1622,15 +1626,35 @@ static void test3_verify2_missing_root_hardware_oracle(void) {
 #endif /* Tier-1 x86_64 SysV64 / Arm64 */
 
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
     mlf_require_runtime_v10_abi();
     mlf_register_roots(&g_roots[0], &g_roots[16]);
     mlf_nursery_limit_stack_for_test(&argc);
 
-    test_win64_activation();
     const char *sm_env = getenv("MLF_STACKMAP");
-    if (sm_env && sm_env[0] == '0') {
+    int disabled = sm_env && sm_env[0] == '0';
+    require(mlf_sm_test_is_loaded() == disabled && !mlf_sm_test_section_loads() &&
+            !mlf_sm_test_is_active() && !mlf_sm_test_func_count(), "no discovery at startup");
+
+    /* Run each first collector in a fresh process without a linked section. */
+    if (argc == 2) {
+        void (*collect)(void) = mlf_gc_collect;
+        unsigned expected = disabled ? 0u : 1u;
+        if (!strcmp(argv[1], "minor")) collect = mlf_nursery_collect_for_test;
+        else if (!strcmp(argv[1], "direct")) collect = mlf_oldgen_collect_no_pre_minor_for_test;
+        else if (!strcmp(argv[1], "clear")) {
+            mlf_sm_test_clear();
+            expected = 0u;
+        } else require(!strcmp(argv[1], "major"), "unknown first collector");
+        for (int i = 0; i < 2; ++i) {
+            collect();
+            require(mlf_sm_test_is_loaded() && mlf_sm_test_section_loads() == expected &&
+                    !mlf_sm_test_is_active() && !mlf_sm_test_func_count(), "one-shot discovery");
+        }
+        return 0;
+    }
+
+    test_win64_activation();
+    if (disabled) {
         uint16_t abi = host_abi_code();
         if (abi != 0u) {
             uint8_t valid_buf[256];

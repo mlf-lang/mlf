@@ -583,6 +583,15 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
             )
         checks += 1
         if profile == "compact":
+            for first, disable_nursery, stackmap in (
+                ("minor", "0", None), ("major", "0", None), ("major", "1", None),
+                ("direct", "0", None), ("clear", "0", None), ("major", "1", "0"),
+            ):
+                run_probe(sm_bin, [first], profile, strip_gc=True, overrides={
+                    "MLF_GC_VERIFY": "2", "MLF_STACKMAP": stackmap,
+                    "MLF_NURSERY": "1", "MLF_NURSERY_DISABLE": disable_nursery,
+                })
+                checks += 1
             # Also verify explicit non-VERIFY production compact (MLF_STACKMAP=1)
             # and MLF_STACKMAP=0 kill-switch.
             for ov in ({"MLF_STACKMAP": "1"}, {"MLF_STACKMAP": "0"}):
