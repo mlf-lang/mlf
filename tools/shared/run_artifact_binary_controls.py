@@ -253,13 +253,26 @@ def main():
         shared_expected=(('int',-(1<<63)),('int',(1<<63)-1),('bits',-(1<<63)),('bits',9221120237041090561),
                          ('text','α😀\0'),('node',31,(('int',-7),('text','hint'))),('node',31,(('int',-7),('text','hint'))))
         shared_results={}
+        # Charge the same immutable inputs once under the retained-tree cap.
+        if wants('shared-ghc','shared-native'):
+            frames=output/'envelopes';frames.mkdir()
+            requests,envelope_lines=cases.envelope_cases(frames)
+            frame_hashes={path:sha(path) for path in frames.iterdir()}
+            for path in frame_hashes:
+                path.chmod(0o444)
         for backend in ('shared-ghc','shared-native'):
             if not wants(backend, backend+'-typed'):
                 continue
             directory=output/backend;directory.mkdir()
             if wants(backend):
-                result=run(backend,[fixtures[backend]],('raw\n'+str(directory)+'\n'+str(sink)+'\n').encode())
+                request=f'raw\n{directory}\n{sink}\n{frames}\n'+requests
+                result=run(backend,[fixtures[backend]],request.encode())
+                require({path:sha(path) for path in frames.iterdir()}==frame_hashes,'envelope inputs changed')
                 lines=result.decode('utf-8').splitlines()
+                for index,want in enumerate(envelope_lines):
+                    require(lines[index:index+1]==[want],
+                            f'{backend} envelope expected {want}, got {lines[index:index+1]}')
+                lines=lines[len(envelope_lines):]
                 digest_names=['empty.bin','allbytes.bin','changed.bin',*['sha-'+str(n)+'.bin' for n in (1,55,56,63,64,65,127,128,129,4095,4096,4097)]]
                 require(len(lines)==len(digest_names)+1 and lines[-1]=='PASS shared-raw-binary','shared fixture exact markers')
                 for line,expected_name in zip(lines[:-1],digest_names):

@@ -164,3 +164,121 @@ def corpus():
     bad('invalid-limits-single-total',empty,limits=replace(limits,symbol_bytes=9,total_symbol_bytes=8))
     bad('invalid-limits-total-file',empty,limits=replace(limits,total_symbol_bytes=limits.bytes+1))
     return tuple(cases)
+
+
+def envelope_cases(directory):
+    """Frame opaque blocks independently. Seal malformed directories too."""
+    from hashlib import sha256
+
+    def natural(value):
+        writer = Writer()
+        writer.varuint(value)
+        return writer.bytes()
+
+    def header(role):
+        return (b'MLFCOB\r\n' if role == 1 else b'MLFCIB\r\n') + struct.pack('<II', 1, role)
+
+    def seal(body, index, role=1, *, offset=None, length=None, version=1, tag=None):
+        head = header(role)
+        foot = b'MLFEND\r\n' + struct.pack('<IIQQ', version, role if tag is None else tag,
+            len(head + body) if offset is None else offset, len(index) if length is None else length)
+        return head + body + index + foot + sha256(b'MLF.DIR.1\n' + head + foot + index).digest()
+
+    def frame(parts, role=1):
+        body, index, rows = bytearray(), bytearray(natural(len(parts))), []
+        for key, payload in parts:
+            start = 16 + len(body)
+            digest = sha256(b'MLF.BLOCK.1\n' + header(role) + payload).digest()
+            index.extend(natural(start) + natural(len(payload)) + natural(len(key)) + key + digest)
+            body.extend(payload)
+            rows.append(f'BLOCK {sha256(key).hexdigest()} {start} {len(payload)} {digest.hex()}')
+        return seal(body, index, role), rows
+
+    requests, expected = [], []
+
+    def case(label, data, result, *, role=1, width=1, budget=268435456, limits=Limits()):
+        name = 'frame-' + label
+        with (directory/name).open('xb') as stream:
+            stream.write(data)
+        requests.extend((name, role, width, budget, limits.bytes, limits.symbols, limits.symbol_bytes,
+                         limits.total_symbol_bytes, limits.nodes, limits.edges, limits.depth, limits.work))
+        if isinstance(result, str):
+            expected.append(name + ' error ' + result)
+        else:
+            expected.append(name + ' ok')
+            expected.extend(result)
+
+    empty, _ = frame([])
+    pair, rows = frame([(b'A', b'x'), (b'\xc2\xa2', b'y')], 2)
+    if (sha256(empty).hexdigest() != '4dda74db5224cb58eadae18c957661f15d2a700d83a23e58ae6247b1697b447d'
+            or sha256(pair).hexdigest() != 'ebf894a175fb36ae349aff4468c26914c39d37d886a777132b3bbf5d7c716252'):
+        raise ValueError('independent zero and two-block golden bytes changed')
+    case('empty', empty, [], limits=Limits(81, 0, 0, 0, 0, 0, 1, 0), budget=81)
+    exact = Limits(156, 2, 2, 3, 2, 2, 1, 5)
+    case('pair', pair, rows, role=2, limits=exact, budget=161)
+    for field, error in [('bytes', 'byte file exceeds limit'), ('symbols', 'symbol count'),
+                         ('symbol_bytes', 'key limit'), ('total_symbol_bytes', 'total key bytes'),
+                         ('nodes', 'node count'), ('edges', 'edge count'),
+                         ('depth', 'invalid reader limits'), ('work', 'expanded work')]:
+        case(field, pair, error, role=2, limits=replace(exact, **{field: getattr(exact, field) - 1}))
+    case('package', pair, 'package work', role=2, budget=160)
+    case('physical', empty, 'package work', budget=80)
+    case('rows', pair, 'package work', role=2, budget=157)
+    case('package-cap', empty, 'invalid reader limits', budget=268435457)
+    case('cap', empty, 'invalid reader limits', limits=replace(Limits(), bytes=268435457))
+    case('zero-window', b'', 'invalid reader limits', width=0)
+    case('large-window', b'', 'invalid reader limits', width=65537)
+
+    text = 'A\0¢€😀\U0010ffff'.encode()
+    wide, blocks = frame([(text, b'x'*127), (b'B'*128, b'y'*128), (b'C', b'z'*16384)])
+    for width in (1, 2, 3, 7, 64, 65536):
+        case('window-' + str(width), wide, blocks, width=width)
+    case('scalar-at-4095', *frame([(b'Q'*4095 + '😀'.encode(), b'x')]), width=4096)
+    for i, key in enumerate([b'\x80', b'\xc0\x80', b'\xe0\x80\x80', b'\xed\xa0\x80',
+                             b'\xf4\x90\x80\x80', b'\xf0\x90\x80', b'\xc2A']):
+        case('utf8-' + str(i), frame([(key, b'x')])[0], 'key UTF-8')
+    for label, a, b in [('duplicate', b'a', b'a'), ('unordered', b'b', b'a')]:
+        case(label, frame([(a, b'x'), (b, b'y')])[0], 'key order')
+
+    case('empty-file', b'', 'short envelope')
+    case('short', empty[:79], 'short envelope')
+    case('no-directory', seal(b'', b''), 'directory offset')
+    case('truncated', empty[:-1], 'footer magic')
+    case('appended', empty + b'!', 'footer magic')
+    case('wrong-role', pair, 'header magic')
+    case('version-before-kind', empty[:8] + struct.pack('<II', 2, 2) + empty[16:], 'header version')
+    case('kind', empty[:12] + struct.pack('<I', 2) + empty[16:], 'header kind')
+    case('footer-version', seal(b'', b'\0', version=2, tag=2), 'footer version')
+    case('footer-kind', seal(b'', b'\0', tag=2), 'footer kind')
+    for n in (0, 15, 17, 1 << 32, 1 << 63, (1 << 64) - 1):
+        case('offset-' + str(n), seal(b'', b'\0', offset=n), 'directory offset')
+        case('length-' + str(n), seal(b'', b'\0', length=n), 'directory length')
+    case('empty-body-gap', seal(b'!', b'\0'), 'incomplete coverage')
+    case('directory-junk', seal(b'', b'\0!'), 'directory trailing bytes')
+    # The first row uses 36 bytes. Reseal to isolate adjacency, truncation
+    # and cross-kind substitution from accidental directory corruption.
+    index = pair[18:-64]
+    for offset in (16, 18):
+        altered = index[:37] + bytes([offset]) + index[38:]
+        case('adjacent-' + str(offset), seal(b'xy', altered, 2), 'block offset', role=2)
+    case('short-hash', seal(b'xy', index[:-1], 2), 'key length', role=2)
+    case('swapped-domain', seal(b'xy', index), 'block digest')
+    case('uncovered', seal(b'xyz', index, 2), 'incomplete coverage', role=2)
+    case('unterminated', seal(b'', b'\x80'), 'truncated directory')
+    case('max-count', seal(b'', natural(MAX_I)), 'directory count')
+    case('overflow', seal(b'', natural(MAX_I + 1)), 'varint overflow')
+    case('long-zero', seal(b'', b'\x80\0'), 'nonminimal varint')
+    for label, prefix, error in [
+            ('hole', b'\x11', 'block offset'), ('overlap', b'\x0f', 'block offset'),
+            ('high-offset', natural(MAX_I), 'block offset'), ('empty-block', b'\x10\0', 'block length'),
+            ('huge-block', b'\x10' + natural(MAX_I), 'block length'),
+            ('empty-key', b'\x10\1\0', 'key length'),
+            ('huge-key', b'\x10\1' + natural(MAX_I), 'key length'),
+            ('long-offset', b'\x90\0', 'nonminimal varint'),
+            ('long-size', b'\x10\x81\0', 'nonminimal varint'),
+            ('long-key', b'\x10\1\x81\0', 'nonminimal varint')]:
+        case(label, seal(b'x', b'\1' + prefix + bytes(36)), error)
+    case('changed-body', pair[:17] + b'X' + pair[18:], 'block digest', role=2)
+    case('dir-before-body', pair[:-65] + bytes([pair[-65] ^ 1]) + pair[-64:], 'directory digest', role=2)
+    case('structure-before-dir', pair[:19] + b'\x11' + pair[20:], 'block offset', role=2)
+    return '\n'.join(map(str, requests)) + '\nend\n', expected

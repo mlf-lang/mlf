@@ -24,6 +24,7 @@
   },
   "library": {
     "modules": {
+      "Bootstrap.ArtifactReader": "Bootstrap/ArtifactReader.hs",
       "Bootstrap.ArtifactStorage": "Bootstrap/ArtifactStorage.hs",
       "Bootstrap.ArtifactStructure": "Bootstrap/ArtifactStructure.hs",
       "Bootstrap.Bitstream": "Bootstrap/Bitstream.hs",

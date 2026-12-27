@@ -49,6 +49,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ArtifactReader",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactReader.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.ArtifactStorage",
       "path": "libraries/mlf-crates/Bootstrap/ArtifactStorage.hs",
       "role": "implementation"
