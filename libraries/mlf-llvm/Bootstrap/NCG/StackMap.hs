@@ -598,6 +598,11 @@ immediateInputs contract defs blocks =
             _ -> prior
           _ -> prior
         _ -> prior
+      -- Only tested and missed introduce proofs. Without either, even
+      -- the unique-predecessor and heap meets can only produce [].
+      noMiss (LowBlock _ _ _ term) = case term of
+        LBranch c _ _ -> L.null (missed c [])
+        _ -> True
       collect record incoming known (LowBlock label _ body term) =
         let prior = L.filter persistent incoming
             persistent g = case g of
@@ -611,9 +616,8 @@ immediateInputs contract defs blocks =
          in case term of
               LBranch c yes no -> record (missed c prior) (record (L.append (IM.findWithDefault [] label taken) (success c)) known yes) no
               _ -> L.foldlStrict (record prior) known (NativeVerify.edges term)
-   in case blocks of
-        [] -> Guards taken IM.empty
-        LowBlock entry _ _ _ : _ ->
+   in case (blocks, IM.null taken && L.all noMiss blocks) of
+        (LowBlock entry _ _ _ : _, False) ->
           let unique gs table (LowEdge target _) = IM.insertWith (\_ _ -> []) target gs table
               pass prior =
                 let step acc block@(LowBlock i _ _ _) = collect unique (IM.findWithDefault [] i prior) acc block
@@ -646,6 +650,7 @@ immediateInputs contract defs blocks =
                     Specialized _ _ -> IM.foldlWithKey extend local (loop (IM.singleton entry IM.empty))
                     _ -> local
                 )
+        _ -> Guards taken IM.empty
 
 -- Effects.indexValue shifts before checking the tag. Match the whole
 -- suffix, including the unsigned bound on that same result. No call or
@@ -894,11 +899,11 @@ data Scan = Scan !IntSet ![IntSet]
 
 ssaSites :: IntMap Prov -> [LowBlock] -> IntMap [IntSet]
 ssaSites facts blocks =
-  let risk (_, p) = case p of
-        POpaque -> True
-        PRaw True -> True
-        PDerivedGc _ -> True
-        _ -> False
+  let safe _ p = case p of
+        POpaque -> False
+        PRaw True -> False
+        PDerivedGc _ -> False
+        _ -> True
       use acc x = case x of
         LReg v -> IS.insert v acc
         _ -> acc
@@ -912,7 +917,7 @@ ssaSites facts blocks =
          in case inst of
               LCall _ _ _ -> Scan next (through : calls)
               _ -> Scan next calls
-      block (Live table sites changed) (LowBlock label ps body term) =
+      block first (Live table sites changed) (LowBlock label ps body term) =
         let inputs b = IM.findWithDefault IS.empty b table
             edge acc (LowEdge b xs) = L.foldlStrict use (IS.union acc (inputs b)) xs
             start = case term of
@@ -921,19 +926,28 @@ ssaSites facts blocks =
               LSwitch _ x _ _ -> use IS.empty x
               LTail fn args -> L.foldlStrict (\acc pair -> use acc (L.snd pair)) (use IS.empty fn) args
               _ -> IS.empty
-            out = L.foldlStrict edge start (NativeVerify.edges term)
+            edges = NativeVerify.edges term
+            out = L.foldlStrict edge start edges
+            known (LowEdge b _) = IM.member b table
          in case L.foldlStrict step (Scan out []) (L.reverse body) of
               Scan live calls ->
                 let next = L.foldlStrict kill live ps
                     more = if L.null calls then sites else IM.insert label calls sites
-                 in if IS.size next == IS.size (inputs label)
-                      then Live table more changed
-                      else Live (IM.insert label next table) more True
+                    -- In reverse topological order every successor is
+                    -- already final. Keep empty entries to distinguish them
+                    -- from unresolved edges. Revisit loops and duplicate labels.
+                    complete = L.all known edges
+                 in case IM.lookup label table of
+                      Nothing -> Live (IM.insert label next table) more (changed || L.not complete)
+                      Just prior ->
+                        if IS.size next == IS.size prior
+                          then Live table more (changed || first)
+                          else Live (IM.insert label next table) more True
       reverseBlocks = L.reverse blocks
-      loop table = case L.foldlStrict block (Live table IM.empty False) reverseBlocks of
-        Live more _ True -> loop more
+      loop first table = case L.foldlStrict (block first) (Live table IM.empty False) reverseBlocks of
+        Live more _ True -> loop False more
         Live _ sites False -> sites
-   in if L.any risk (IM.toList facts) then loop IM.empty else IM.empty
+   in if IM.allWithKey safe facts then IM.empty else loop True IM.empty
 
 -- A one-capture env is an exact handle if converted in the entry
 -- prefix, with no raw uses except an identical eliminated self tail.

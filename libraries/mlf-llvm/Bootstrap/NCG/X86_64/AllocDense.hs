@@ -26,7 +26,7 @@ import MLF.Primitive
 -- graph verifier/allocator when control flow or id bounds exceed limits.
 data Dense = Dense Ranges Ordered (IntMap [Int])
 
-data DenseWithPeers = DenseWithPeers !Ranges !Ordered !(IntMap [Int]) !Peers
+data DenseWithPeers = DenseWithPeers !Ranges !Ordered !(IntMap [Int]) !Peers (Maybe (IntMap [IntSet]))
 
 -- Reverse execution timeline within a block.
 -- Crossing carries the clobber bitmask (clobberCall | clobberDiv | clobberRcx).
@@ -266,15 +266,17 @@ outline cc policy returns (Outline (Bounds pos low high) rev) (MachineBlock labe
        in seq nextRev (Right (Outline bounds nextRev))
     Nothing -> Left "unsupported control flow"
 
-data DenseCross = DenseCross !Live !Live !Live
+-- Walking backwards, Crossing is after killing call results and before
+-- adding argument uses. Keep that exact snapshot for each machine call.
+data DenseCross = DenseCross !Live !Live !Live !(IntMap [IntSet])
 
 emptyDenseCross :: Int -> Int -> DenseCross
 emptyDenseCross low high =
   let e = emptyLive low high
-   in DenseCross e e e
+   in DenseCross e e e IM.empty
 
 toCrossings :: Int -> DenseCross -> Crossings
-toCrossings low (DenseCross c d r) = Crossings (members low c) (members low d) (members low r)
+toCrossings low (DenseCross c d r _) = Crossings (members low c) (members low d) (members low r)
 
 data Walk = Walk !Int !Live !DenseCross [Event]
 
@@ -331,9 +333,9 @@ recordPeer low high peerCells d s =
                   )
       _ -> stReturn ()
 
-walk :: forall s. Table s -> STArray s Int -> Walk -> Ops -> ST s (Maybe Walk)
-walk table@(Table low high _) peerCells (Walk start inputs crossed prior) ops =
-  let go live dc@(DenseCross cc cd cr) events rev = case rev of
+walk :: forall s. Table s -> STArray s Int -> Walk -> Block -> ST s (Maybe Walk)
+walk table@(Table low high _) peerCells (Walk start inputs crossed prior) (Block label _ ops _ _) =
+  let go live dc@(DenseCross cc cd cr sites) events rev = case rev of
         Done -> stReturn (Just (Walk start live dc events))
         Link d s more ->
           stBind (recordPeer low high peerCells d s) (\_ -> go live dc events more)
@@ -341,13 +343,19 @@ walk table@(Table low high _) peerCells (Walk start inputs crossed prior) ops =
           let c1 = if andInt clob clobberCall /= 0 then merge low cc live else cc
               d1 = if andInt clob clobberDiv /= 0 then merge low cd live else cd
               r1 = if andInt clob clobberRcx /= 0 then merge low cr live else cr
-              next = seq c1 (seq d1 (seq r1 (DenseCross c1 d1 r1)))
+              calls =
+                if andInt clob clobberCall == 0
+                  then sites
+                  else
+                    let later = IM.findWithDefault [] label sites
+                     in seq later (IM.insert label (members low live : later) sites)
+              next = DenseCross c1 d1 r1 calls
            in seq next (go live next events more)
         MarkRcx reg more -> case virtualId reg of
           Nothing -> stReturn Nothing
           Just v ->
             let r1 = insertLive low v cr
-                next = seq r1 (DenseCross cc cd r1)
+                next = DenseCross cc cd r1 sites
              in seq next (go live next events more)
         Read pos hint reg more -> case virtualId reg of
           Nothing -> stReturn Nothing
@@ -376,14 +384,14 @@ walk table@(Table low high _) peerCells (Walk start inputs crossed prior) ops =
               )
    in go inputs crossed prior ops
 
-collect :: forall s. IntMap [Int] -> Table s -> STArray s Int -> Crossings -> [Event] -> ST s (Maybe DenseWithPeers)
-collect preds table@(Table low high _) peerCells crossings events =
+collect :: forall s. (IntMap [Int], Maybe (IntMap [IntSet])) -> Table s -> STArray s Int -> Crossings -> [Event] -> ST s (Maybe DenseWithPeers)
+collect (preds, sites) table@(Table low high _) peerCells crossings events =
   stBind
     (collectDense table [] events)
     ( \(regs, ord) ->
         stBind
           (freezeSTArray peerCells)
-          (\readPeer -> stReturn (Just (DenseWithPeers (Ranges regs crossings) ord preds (DensePeers low high readPeer))))
+          (\readPeer -> stReturn (Just (DenseWithPeers (Ranges regs crossings) ord preds (DensePeers low high readPeer) sites)))
     )
 
 data Traversal = Traversal CallingConv MachineFunction !Int [Block]
@@ -475,7 +483,7 @@ finishLoops (DenseWalkCtx table peerCells (Traversal _ (MachineFunction _ _ _ _ 
                 else
                   stBind
                     (stretchEdges table live (IM.toList ends))
-                    (\_ -> collect preds table peerCells crossed events)
+                    (\_ -> collect (preds, Nothing) table peerCells crossed events)
 
 blocks :: forall s. DenseWalkCtx s -> IntMap Live -> IntSet -> [Backedge] -> Walk -> [Block] -> ST s (Maybe DenseWithPeers)
 blocks ctx@(DenseWalkCtx table@(Table low high _) peerCells fn) known reached omitted current pending =
@@ -500,17 +508,20 @@ blocks ctx@(DenseWalkCtx table@(Table low high _) peerCells fn) known reached om
                             ( \valid ->
                                 if valid
                                   then case omitted of
-                                    [] -> collect IM.empty table peerCells (toCrossings low crossed) allEvents
+                                    -- With any omitted edge the snapshots are provisional:
+                                    -- use the full CFG site solver after loop resolution.
+                                    [] -> case crossed of
+                                      DenseCross _ _ _ sites -> collect (IM.empty, Just sites) table peerCells (toCrossings low crossed) allEvents
                                     _ -> finishLoops ctx (IM.map (members low) known) inputs omitted (toCrossings low crossed) allEvents
                                   else stReturn Nothing
                             )
-              Block label start body switchDefs successors : more ->
+              block@(Block label start _ switchDefs successors) : more ->
                 let scan live labels delayed =
                       if L.not (IS.null switchDefs) && L.not (IS.null (IS.intersection switchDefs (members low live)))
                         then stReturn Nothing
                         else
                           stBind
-                            (walk table peerCells (Walk start live crossed events) body)
+                            (walk table peerCells (Walk start live crossed events) block)
                             ( \result -> case result of
                                 Nothing -> stReturn Nothing
                                 Just next@(Walk _ before _ _) ->
@@ -567,4 +578,4 @@ prepareWithPeers cc policy fn@(MachineFunction name isPublic params returns body
 prepare :: CallingConv -> V.ReturnPolicy -> MachineFunction -> Maybe Dense
 prepare cc policy fn = case prepareWithPeers cc policy fn of
   Nothing -> Nothing
-  Just (DenseWithPeers live sorted preds _) -> Just (Dense live sorted preds)
+  Just (DenseWithPeers live sorted preds _ _) -> Just (Dense live sorted preds)

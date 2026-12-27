@@ -280,11 +280,11 @@ profileInput cc policy profile input = case SM.inputFunction input of
     case selection of
       Left err -> failAt err
       Right machine -> do
-        allocation <- Host.phaseValue profile "allocate_ms" (Host.phaseEither assigned) (Lower.assignMachineWith cc policy machine)
+        allocation <- Host.phaseValue profile "allocate_ms" (Host.phaseEither (\a -> assigned (L.fst a))) (Lower.assignForEmission cc policy machine)
         case allocation of
           Left err -> failAt err
-          Right plan -> do
-            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitInput input machine plan)
+          Right (plan, emit) -> do
+            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (emit input)
             finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
             case finished of
               Left err -> failAt err

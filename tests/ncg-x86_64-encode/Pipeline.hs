@@ -2388,20 +2388,60 @@ checkPr6cContracts =
           && hasAnyTest (Layout.fallthrough [XAndI (E 0) (0 - 1), XTest (R 0) (R 0), XJcc CE 1])
           && hasAnyTest (Layout.fallthrough [XAndI (E 0) (0 - 1), XTest (R 0) (R 0), XJcc CS 1])
           && hasAnyTest (Layout.fallthrough [XAdd (R 0) (R 1), XTest (R 0) (R 0), XJcc CE 1])
+      -- At the three calls, the live-through values are {0}, {2} and {}.
+      -- In particular, neither a result nor an argument-only use crosses
+      -- its own call. Compare the dense snapshots with the CFG oracle too.
+      calls =
+        LowFunction
+          "site_order"
+          True
+          [(0, LI64), (1, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LCall [(2, LI64)] (LSymbol "first") [(LI64, LReg 1)],
+                LCall [(3, LI64)] (LSymbol "second") [(LI64, LReg 0)],
+                LCall [(4, LI64)] (LSymbol "third") [(LI64, LReg 2), (LI64, LReg 3)],
+                LBin 5 LI64 LAdd (LReg 4) (LImm 1)
+              ]
+              (LRet [LReg 5])
+          ]
+      sameSites xs ys = case (xs, ys) of
+        ([], []) -> True
+        (a : more, b : rest) -> IS.size a == IS.size b && IS.isSubsetOf a b && sameSites more rest
+        _ -> False
+      checkSites cc fn loop = case Select.selectFunction fn of
+        Left _ -> False
+        Right mfn -> case Dense.prepareWithPeers cc strictPol mfn of
+          Just (Dense.DenseWithPeers _ _ _ _ Nothing) -> loop
+          Just (Dense.DenseWithPeers _ _ _ _ (Just sites)) ->
+            let oracle = Alloc.callSiteLiveThrough mfn
+                same label xs = case IM.lookup label oracle of
+                  Just ys -> sameSites xs ys
+                  Nothing -> False
+                expected = [IS.singleton 0, IS.singleton 2, IS.empty]
+             in L.not loop
+                  && IM.size sites
+                  == IM.size oracle
+                  && IM.allWithKey same sites
+                  && sameSites (IM.findWithDefault [] 0 sites) expected
+          Nothing -> False
       -- 7. Dense prepareWithPeers + allocateOrderedWithPeers verified valid on both ABIs.
       checkPeersValid cc fn = case Select.selectFunction fn of
         Left _ -> False
         Right mfn -> case Dense.prepareWithPeers cc strictPol mfn of
           Nothing -> False
-          Just (Dense.DenseWithPeers live@(Alloc.Ranges _ cross) sorted _ peers) ->
+          Just (Dense.DenseWithPeers live@(Alloc.Ranges _ cross) sorted _ peers _) ->
             let aDense = Alloc.allocateOrderedWithPeers cc sorted cross peers
                 aSparse = Alloc.allocateOrderedWithPeers cc sorted cross (Alloc.collectSparsePeers mfn)
              in L.not (isLeft (Verify.verifyAllocation cc live aDense))
                   && L.not (isLeft (Verify.verifyAllocation cc live aSparse))
       peersOk =
-        L.all
-          (\fn -> checkPeersValid ABISysV64 fn && checkPeersValid ABIWin64 fn)
-          [fnPr6cTwoTierHints, fnPr6cLoopCoalesce, fnPr6cWarHazard, fnPr6cSwapHazard, fnPr6cOvfImmOr1]
+        L.all (\cc -> checkSites cc calls False && checkSites cc fnLoopCrossings True) [ABISysV64, ABIWin64]
+          && L.all
+            (\fn -> checkPeersValid ABISysV64 fn && checkPeersValid ABIWin64 fn)
+            [fnPr6cTwoTierHints, fnPr6cLoopCoalesce, fnPr6cWarHazard, fnPr6cSwapHazard, fnPr6cOvfImmOr1]
    in if L.not twoTierOk
         then Left "PR-6C twoTierOk failed"
         else

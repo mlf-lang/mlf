@@ -59,6 +59,7 @@ module Bootstrap.NCG.X86_64.Lower
     planFunction,
     Assigned (..),
     assignMachineWith,
+    assignForEmission,
     emitAssigned,
     emitAssignedWithStackMap,
     positionMachineWith,
@@ -1795,8 +1796,8 @@ hasCallSiteInBlocks frame blocks = case blocks of
       Tail _ args : rest -> if L.not (canTail frame args) then True else hasCallInInsts rest
       _ : rest -> hasCallInInsts rest
 
-emitCore :: Maybe SM.Input -> Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
-emitCore maybeLow live@(Ranges _ (Crossings acrossCall _ _)) fn@(MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ base offsets _ hasFP) transientMap =
+emitCore :: Maybe (SM.Input, IntMap [IntSet]) -> Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
+emitCore maybeLow live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ base offsets _ hasFP) transientMap =
   let hasDeferred = L.not (IM.null transientMap)
       env = Env cc alloc frame Nothing
       start = L.reverse (L.append (prologue frame) (receiveParams env params))
@@ -1811,7 +1812,7 @@ emitCore maybeLow live@(Ranges _ (Crossings acrossCall _ _)) fn@(MachineFunction
       normFrameBytes = frameSize frame + 8
       normSavedMask = saved
       maybeSmMapRes = case maybeLow of
-        Just low ->
+        Just (low, siteLives) ->
           -- A true tail call can export an invalid address even when
           -- this function needs no stack-map records of its own.
           case SM.rootKindsForInput (Just siteLives) low offsets of
@@ -1824,8 +1825,6 @@ emitCore maybeLow live@(Ranges _ (Crossings acrossCall _ _)) fn@(MachineFunction
                       smCtx = SiteBuildCtx rk normFrameBytes normSavedMask hasFP allocaRange
                    in Right (Just (smCtx, siteLives))
         Nothing -> Right Nothing
-      -- Share exact CFG liveness between provenance checks and emission.
-      siteLives = if IS.null acrossCall then emptySiteLives blocks else callSiteLiveThrough fn
    in case maybeSmMapRes of
         Left err -> Left err
         Right maybeSmMap ->
@@ -1849,7 +1848,7 @@ emit :: Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Ei
 emit = emitCore Nothing
 
 emitWithStackMap :: LowFunction -> Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
-emitWithStackMap low = emitCore (Just (SM.ordinaryInput low))
+emitWithStackMap low live@(Ranges _ crossings) fn = emitCore (Just (SM.ordinaryInput low, machineSites crossings fn)) live fn
 
 data DeferPre = DeferPre !Int !Int !Bool !Bool !Bool
 
@@ -2026,8 +2025,12 @@ emptySiteLives blocks =
               else seq sites (IM.insert label sites acc)
    in L.foldlStrict addBlock IM.empty blocks
 
-planFunctionWithPeers :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Peers -> Either String (Plan, IntMap [IntSet])
-planFunctionWithPeers cc fn@(MachineFunction _ _ params _ blocks) _ sorted crossings@(Crossings acrossCall _ _) peers =
+machineSites :: Crossings -> MachineFunction -> IntMap [IntSet]
+machineSites (Crossings acrossCall _ _) fn@(MachineFunction _ _ _ _ blocks) =
+  if IS.null acrossCall then emptySiteLives blocks else callSiteLiveThrough fn
+
+planFunctionWithPeers :: CallingConv -> MachineFunction -> IntMap [IntSet] -> Ordered -> Crossings -> Peers -> Either String (Plan, IntMap [IntSet])
+planFunctionWithPeers cc fn@(MachineFunction _ _ params _ blocks) sites sorted crossings@(Crossings acrossCall _ _) peers =
   let calls = callsIn cc fn
       alloc = allocateOrderedWithPeers cc sorted crossings peers
       normal = case buildPlanned cc calls fn alloc of
@@ -2049,7 +2052,7 @@ planFunctionWithPeers cc fn@(MachineFunction _ _ params _ blocks) _ sorted cross
           Just candidate@(Allocation homes 0 0) ->
             let siteLives = case kind of
                   DeferSingle singleSite -> IM.singleton singleSite [acrossCall]
-                  _ -> if IS.null acrossCall then emptySiteLives blocks else callSiteLiveThrough fn
+                  _ -> sites
                 record mask v =
                   if mask < 0
                     then mask
@@ -2099,8 +2102,8 @@ planFunctionWithPeers cc fn@(MachineFunction _ _ params _ blocks) _ sorted cross
           _ -> normal
 
 planFunctionWithSites :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Either String (Plan, IntMap [IntSet])
-planFunctionWithSites cc fn preds sorted crossings =
-  planFunctionWithPeers cc fn preds sorted crossings NoPeers
+planFunctionWithSites cc fn _ sorted crossings =
+  planFunctionWithPeers cc fn (machineSites crossings fn) sorted crossings NoPeers
 
 planFunction :: CallingConv -> MachineFunction -> IntMap [Int] -> Ordered -> Crossings -> Either String Plan
 planFunction cc fn preds sorted crossings =
@@ -2109,19 +2112,25 @@ planFunction cc fn preds sorted crossings =
 data Assigned = Assigned Ranges Plan
 
 assignMachineWith :: CallingConv -> Verify.ReturnPolicy -> MachineFunction -> Either String Assigned
-assignMachineWith cc policy fn =
-  let finish live@(Ranges _ crossings) predecessors sorted peers = case planFunctionWithPeers cc fn predecessors sorted crossings peers of
-        Left err -> Left err
-        Right (plan, siteLives) -> case plan of
-          Plan alloc frame _ transientMap ->
-            case Verify.verifyDeferredCallsWith cc fn siteLives live sorted alloc frame transientMap of
+assignMachineWith cc policy fn = L.mapEither L.fst (assignForEmission cc policy fn)
+
+-- Bind the site table to the exact machine function that produced it.
+-- Callers supplying a separate Assigned value still recompute its sites.
+assignForEmission :: CallingConv -> Verify.ReturnPolicy -> MachineFunction -> Either String (Assigned, SM.Input -> Either String F.Positioned)
+assignForEmission cc policy fn =
+  let finish live@(Ranges _ crossings) sorted peers cached =
+        let sites = L.fromMaybe (machineSites crossings fn) cached
+         in case planFunctionWithPeers cc fn sites sorted crossings peers of
               Left err -> Left err
-              Right () -> Right (Assigned live plan)
+              Right (plan@(Plan alloc frame _ transientMap), deferred) ->
+                case Verify.verifyDeferredCallsWith cc fn deferred live sorted alloc frame transientMap of
+                  Left err -> Left err
+                  Right () -> Right (Assigned live plan, \input -> emitCore (Just (input, sites)) live fn alloc frame transientMap)
    in case Dense.prepareWithPeers cc policy fn of
-        Just (Dense.DenseWithPeers live sorted predecessors peers) -> finish live predecessors sorted peers
+        Just (Dense.DenseWithPeers live sorted _ peers sites) -> finish live sorted peers sites
         Nothing -> case Verify.verifyAnalysis cc policy fn of
           Left err -> Left err
-          Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live) (collectSparsePeers fn)
+          Right (Analysis live _ _ _ _) -> finish live (orderIntervals live) (collectSparsePeers fn) Nothing
 
 emitAssigned :: MachineFunction -> Assigned -> Either String F.Positioned
 emitAssigned fn (Assigned live (Plan alloc frame _ transient)) =
@@ -2131,8 +2140,8 @@ emitAssignedWithStackMap :: LowFunction -> MachineFunction -> Assigned -> Either
 emitAssignedWithStackMap low = emitInput (SM.ordinaryInput low)
 
 emitInput :: SM.Input -> MachineFunction -> Assigned -> Either String F.Positioned
-emitInput input fn (Assigned live (Plan alloc frame _ transient)) =
-  emitCore (Just input) live fn alloc frame transient
+emitInput input fn (Assigned live@(Ranges _ crossings) (Plan alloc frame _ transient)) =
+  emitCore (Just (input, machineSites crossings fn)) live fn alloc frame transient
 
 positionMachineWith :: CallingConv -> Verify.ReturnPolicy -> MachineFunction -> Either String F.Positioned
 positionMachineWith cc policy fn = L.bindEither (assignMachineWith cc policy fn) (emitAssigned fn)
@@ -2145,7 +2154,7 @@ lowerInput cc policy input = case SM.inputFunction input of
   fn@(LowFunction name _ _ _ _) ->
     L.mapLeft
       (\msg -> "native function " ++ name ++ ": " ++ msg)
-      (L.bindEither (Select.selectFunction fn) (\m -> L.bindEither (assignMachineWith cc policy m) (emitInput input m)))
+      (L.bindEither (Select.selectFunction fn) (\m -> L.bindEither (assignForEmission cc policy m) (\(_, finish) -> finish input)))
 
 -- Production entrypoints enforce StrictReturns on BOTH ABISysV64 and ABIWin64:
 -- public functions have <= 1 return; private dual-return definitions, calls
