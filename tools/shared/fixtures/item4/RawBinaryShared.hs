@@ -6,6 +6,7 @@ module Main where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Bitstream as W;
+  import qualified Bootstrap.ArtifactReader as Reader;
   import qualified Bootstrap.ArtifactStructure as A;
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.Separate as Separate;
@@ -59,10 +60,41 @@ module Main where {
       digestBoundaries root rest
     }
   };
+  printBlocks :: [Reader.Block] -> IO ();
+  printBlocks blocks = case blocks of {
+    [] -> return ();
+    Reader.Block key offset size digest : rest -> do {
+      keyHash <- byteArrayFromString key >>= byteArrayDigest;
+      putStrLn ("BLOCK " ++ keyHash ++ " " ++ showInt offset ++ " " ++ showInt size ++ " " ++ digest);
+      printBlocks rest
+    }
+  };
+  number :: IO Int;
+  number = do { line <- getLine; return (readInt line) };
+  -- Only requests cross stdin. The independent oracle checks the transcript.
+  envelopes :: String -> IO ();
+  envelopes root = do {
+    name <- getLine;
+    if name == "end" then return () else do {
+      role <- number; width <- number; budget <- number;
+      bytes <- number; symbols <- number; single <- number; total <- number;
+      nodes <- number; edges <- number; depth <- number; work <- number;
+      let { kind = if role == 1 then Reader.ObjectFile else Reader.InterfaceFile;
+            limits = W.Limits bytes symbols single total nodes edges depth work };
+      parsed <- Reader.readDirectory kind limits budget width (root ++ "/" ++ name);
+      case parsed of {
+        Left message -> putStrLn (name ++ " error " ++ message);
+        Right blocks -> do { putStrLn (name ++ " ok"); printBlocks blocks }
+      };
+      envelopes root
+    }
+  };
   rawMain :: IO ();
   rawMain = do {
     root <- getLine;
     sink <- getLine;
+    inputs <- getLine;
+    envelopes inputs;
     let { allPath = root ++ "/allbytes.bin" };
     let { emptyPath = root ++ "/empty.bin" };
     empty <- newByteArray 0 0;
