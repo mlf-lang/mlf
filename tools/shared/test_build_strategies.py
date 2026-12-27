@@ -760,6 +760,331 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
         require(out_path.read_text() == '', f'failed in_session stdout should be empty: {out_path}')
         require(err_path.read_text().strip() != '', f'failed in_session stderr should be non-empty: {err_path}')
 
+    # 10. Direct `emlf build --emit checked --steps PLAN SPEC -o PREFIX` parity & fail-closed controls.
+    check_checked_plan_steps(compiler, case / 'checked-plan-steps')
+
+
+def check_checked_plan_steps(compiler, work):
+    shared_dir = str(Path(__file__).resolve().parent)
+    if shared_dir not in sys.path:
+        sys.path.insert(0, shared_dir)
+    from artifact_binary_reference import read_document, tree_document
+    from artifact_binary_typed import list_values, l, n, s, text, unpack, value_node
+    import query_generation
+
+    work.mkdir()
+    work = work.resolve()
+
+    def pack(fields):
+        return ''.join(f'{len(field)}:{field}' for field in fields)
+
+    def posix(path):
+        return Path(path).as_posix()
+
+    def write_spec(spec_path, crate_id, entry, modules, deps, cache_dir, builtin_prefix):
+        packed_mods = pack([pack([name, posix(path)]) for name, path in modules])
+        packed_deps = pack([posix(dep) for dep in deps])
+        spec_path.write_text(
+            pack(['MLF-CRATE-1', crate_id, entry, 'false', packed_mods, packed_deps,
+                  posix(cache_dir), posix(builtin_prefix)]),
+            encoding='utf-8',
+        )
+
+    def digest_tree(paths, query_dirs):
+        snap = {}
+        for p in paths:
+            snap[p.relative_to(work).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        for qdir in query_dirs:
+            qfiles = sorted(f for f in qdir.rglob('*.mlfqr') if f.is_file())
+            require(bool(qfiles), f'expected non-empty .mlfqr inventory under {qdir}')
+            for qf in qfiles:
+                snap[qf.relative_to(work).as_posix()] = hashlib.sha256(qf.read_bytes()).hexdigest()
+        return snap
+
+    def repin_legacy_infer_scc(cache_dir):
+        """Rewrite InferScc payloads to an alternate wire record tag accepted by
+        the reader (445->400, 444->443, 400->445) and repin CURRENT so ordinary
+        warm builds reuse them while ICH verification rejects them and forces
+        re-inference."""
+        qdir = query_generation.cache_directory(cache_dir)
+        pointer = qdir / 'CURRENT'
+        current = text(read_document(pointer.read_bytes(), 6).values()[0])
+        gen_path = qdir / 'generations' / (current + '.mlfqg')
+        wire = query_generation.Generation(gen_path.read_bytes(), expected_hash=current)
+        repin_map = {}
+        for key, entry in wire.nodes.items():
+            if unpack(key)[0] != 'InferScc':
+                continue
+            payload = entry['payload']
+            require(bool(payload), f'expected InferScc payload in {cache_dir}')
+            res_path = qdir / 'results' / (payload + '.mlfqr')
+            env_node = read_document(res_path.read_bytes(), 6).values()[0]
+            refs, rec = value_node(env_node, 425, 2)
+            require(rec[0] == 'node' and rec[1] in (400, 444, 445) and len(rec[2]) == 7,
+                    f'expected InferScc 400/444/445 record in {cache_dir}, got {rec[1] if rec[0] == "node" else rec[0]}')
+            stage, name, saved, ps, term, bs, uses = rec[2]
+            if rec[1] in (444, 445):
+                alt_tag = 443 if rec[1] == 444 else 400
+                alt_ps = l(*(n(2, xn, value_node(xn, 31, 2)[1]) for xn in list_values(ps)))
+            else:
+                alt_tag = 445
+                alt_ps = l(*(value_node(pair, 2, 2)[0] for pair in list_values(ps)))
+            alt_env = n(425, refs, n(alt_tag, stage, name, saved, alt_ps, term, bs, uses))
+            raw = tree_document([alt_env], schema=6)
+            forged_hash = hashlib.sha256(raw).hexdigest()
+            require(forged_hash != payload, f'alternate-tag repin did not change digest for {cache_dir}')
+            (qdir / 'results' / (forged_hash + '.mlfqr')).write_bytes(raw)
+            repin_map[key] = forged_hash
+        require(bool(repin_map), f'no InferScc nodes found in {cache_dir}')
+        rows = []
+        for row in wire.rows:
+            name, result, reads, location = value_node(row, 410, 4)
+            edges = []
+            for edge in list_values(reads):
+                dep, observed = value_node(edge, 2, 2)
+                dep_key = text(dep)
+                edges.append(n(2, dep, s(repin_map[dep_key]) if dep_key in repin_map else observed))
+            row_key = text(name)
+            if row_key in repin_map:
+                result = s(repin_map[row_key])
+                location = n(5, result)
+            rows.append(n(410, name, result, l(*edges), location))
+        encoded = wire.encode_rows(rows)
+        forged_gen = hashlib.sha256(encoded).hexdigest()
+        (qdir / 'generations' / (forged_gen + '.mlfqg')).write_bytes(encoded)
+        pointer.write_bytes(tree_document([s(forged_gen)], schema=6))
+
+    # Help text advertises checked|llvm --steps.
+    tools_help = run([compiler, '--help', 'tools'], work).stdout
+    require(b'emlf build --emit checked|llvm --steps PLAN SPEC -o PREFIX' in tools_help,
+            'emlf --help tools must document build --emit checked --steps')
+
+    # Three-crate chain: base -> mid -> app (with entry Main).
+    src = work / 'src'
+    src.mkdir()
+    base_src = src / 'Base.emlf'
+    mid_src = src / 'Mid.emlf'
+    app_src = src / 'Main.emlf'
+    base_src.write_text('module Base (seed) where\nseed :: Int\nseed = 39\n', encoding='utf-8')
+    mid_src.write_text('module Mid (bump) where\nimport Base (seed)\nbump :: Int -> Int\nbump x = seed + x\n', encoding='utf-8')
+    app_src.write_text('module Main where\nimport Mid (bump)\nmain = printInt (bump 3)\n', encoding='utf-8')
+
+    out = work / 'crates'
+    out.mkdir()
+    builtin_prefix = work / 'builtin/unit'
+    base_dir, mid_dir, app_dir = out / 'base', out / 'mid', out / 'app'
+    for d in (base_dir, mid_dir, app_dir):
+        d.mkdir()
+    base_q, mid_q, app_q = base_dir / 'queries', mid_dir / 'queries', app_dir / 'queries'
+    base_pre, mid_pre, app_pre = base_dir / 'unit', mid_dir / 'unit', app_dir / 'unit'
+    base_spec, mid_spec, app_spec = base_dir / 'crate.spec', mid_dir / 'crate.spec', app_dir / 'crate.spec'
+
+    write_spec(base_spec, 'p0-base/0.1.0/library', '', [('Base', base_src)],
+               [], base_q, builtin_prefix)
+    write_spec(mid_spec, 'p0-mid/0.1.0/library', '', [('Mid', mid_src)],
+               [f'{posix(base_pre)}.mlfci'], mid_q, builtin_prefix)
+    write_spec(app_spec, 'p0-app/0.1.0/target-main', 'Main', [('Main', app_src)],
+               [f'{posix(mid_pre)}.mlfci'], app_q, builtin_prefix)
+
+    plan_file = out / 'build.plan'
+    plan_file.write_text(
+        pack(['MLF-CRATE-PLAN-1', pack([pack([posix(base_spec), posix(base_pre)]),
+                                        pack([posix(mid_spec), posix(mid_pre)])])]),
+        encoding='utf-8',
+    )
+    artifact_paths = [
+        Path(f'{pre}{ext}')
+        for pre in (base_pre, mid_pre, app_pre)
+        for ext in ('.mlfci', '.mlfco', '.queries')
+    ]
+    query_dirs = [base_q, mid_q, app_q]
+
+    def clean_outputs(clear_caches):
+        for p in artifact_paths:
+            if p.exists():
+                p.unlink()
+        if clear_caches:
+            for qd in query_dirs:
+                if qd.exists():
+                    shutil.rmtree(qd)
+            if (work / 'builtin').exists():
+                shutil.rmtree(work / 'builtin')
+
+    # 1. Standalone 3-process cold + warm baselines at identical paths.
+    run([compiler, 'build', '--emit', 'checked', base_spec, '-o', base_pre], work)
+    run([compiler, 'build', '--emit', 'checked', mid_spec, '-o', mid_pre], work)
+    run([compiler, 'build', '--emit', 'checked', app_spec, '-o', app_pre], work)
+    for pre in (base_pre, mid_pre, app_pre):
+        rep = json.loads(Path(f'{pre}.queries').read_bytes())
+        require(rep['inferred_groups'] > 0 and rep['reused_groups'] == 0,
+                f'expected cold standalone queries for {pre}: {rep}')
+    cold_standalone = digest_tree(artifact_paths, query_dirs)
+
+    clean_outputs(clear_caches=False)
+    run([compiler, 'build', '--emit', 'checked', base_spec, '-o', base_pre], work)
+    run([compiler, 'build', '--emit', 'checked', mid_spec, '-o', mid_pre], work)
+    run([compiler, 'build', '--emit', 'checked', app_spec, '-o', app_pre], work)
+    for pre in (base_pre, mid_pre, app_pre):
+        rep = json.loads(Path(f'{pre}.queries').read_bytes())
+        require(rep['inferred_groups'] == 0 and rep['reused_groups'] > 0,
+                f'expected warm standalone queries for {pre}: {rep}')
+    warm_standalone = digest_tree(artifact_paths, query_dirs)
+
+    # 2. Cold 1-process `--emit checked --steps`: 100% byte parity with cold standalone.
+    clean_outputs(clear_caches=True)
+    run([compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre], work)
+    cold_planned = digest_tree(artifact_paths, query_dirs)
+    require(cold_planned == cold_standalone,
+            'cold `build --emit checked --steps` artifacts/queries differ from standalone `build --emit checked`')
+    require(run([compiler, '--run-crate', f'{app_pre}.mlfci'], work).stdout == b'42\n',
+            'planned checked root did not execute to 42')
+
+    # 3. Warm 1-process `--emit checked --steps`: 100% byte parity (including .queries & .mlfqr) with warm standalone.
+    clean_outputs(clear_caches=False)
+    run([compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre], work)
+    for pre in (base_pre, mid_pre, app_pre):
+        rep = json.loads(Path(f'{pre}.queries').read_bytes())
+        require(rep['inferred_groups'] == 0 and rep['reused_groups'] > 0,
+                f'expected warm planned queries for {pre}: {rep}')
+    warm_planned = digest_tree(artifact_paths, query_dirs)
+    require(warm_planned == warm_standalone,
+            'warm `build --emit checked --steps` artifacts/queries differ from warm standalone `build --emit checked`')
+
+    # 4. `-Zincremental-verify-ich` observably verifies ICH on both plan steps and root
+    #    across all three flag positions, while non-ICH warm runs reuse legacy 400/443 payloads.
+    for qd in query_dirs:
+        repin_legacy_infer_scc(qd)
+    clean_outputs(clear_caches=False)
+    run([compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre], work)
+    for pre in (base_pre, mid_pre, app_pre):
+        rep = json.loads(Path(f'{pre}.queries').read_bytes())
+        require(rep['inferred_groups'] == 0 and rep['reused_groups'] > 0,
+                f'ordinary warm planned build did not reuse legacy 400/443 payload for {pre}: {rep}')
+
+    verify_argvs = (
+        [compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre],
+        [compiler, 'build', '--emit', 'checked', '-Zincremental-verify-ich', '--steps', plan_file, app_spec, '-o', app_pre],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre, '-Zincremental-verify-ich'],
+    )
+    for idx, argv in enumerate(verify_argvs):
+        if idx > 0:
+            for qd in query_dirs:
+                repin_legacy_infer_scc(qd)
+        clean_outputs(clear_caches=False)
+        run(argv, work)
+        for pre in (base_pre, mid_pre, app_pre):
+            rep = json.loads(Path(f'{pre}.queries').read_bytes())
+            require(rep['inferred_groups'] > 0 and rep['reused_groups'] == 0,
+                    f'verify-ich did not reject legacy payload and re-infer {pre} for {argv}: {rep}')
+            for ext in ('.mlfci', '.mlfco'):
+                rel = Path(f'{pre}{ext}').relative_to(work).as_posix()
+                require(hashlib.sha256(Path(f'{pre}{ext}').read_bytes()).hexdigest() == cold_standalone[rel],
+                        f'verify-ich re-inferred {rel} diverged from baseline')
+        require(run([compiler, '--run-crate', f'{app_pre}.mlfci'], work).stdout == b'42\n',
+                f'verify-ich planned run failed: {argv}')
+
+    # Restored canonical caches reuse cleanly under `-Zincremental-verify-ich`.
+    clean_outputs(clear_caches=False)
+    run(verify_argvs[0], work)
+    for pre in (base_pre, mid_pre, app_pre):
+        rep = json.loads(Path(f'{pre}.queries').read_bytes())
+        require(rep['inferred_groups'] == 0 and rep['reused_groups'] > 0,
+                f'verify-ich did not reuse canonical warm cache for {pre}: {rep}')
+        for ext in ('.mlfci', '.mlfco', '.queries'):
+            rel = Path(f'{pre}{ext}').relative_to(work).as_posix()
+            require(hashlib.sha256(Path(f'{pre}{ext}').read_bytes()).hexdigest() == warm_standalone[rel],
+                    f'canonical warm verify-ich {rel} diverged from warm standalone baseline')
+
+    # 5. Empty plan (0 steps) compiles the root crate cleanly.
+    empty_plan = out / 'empty.plan'
+    empty_plan.write_text(pack(['MLF-CRATE-PLAN-1', pack([])]), encoding='utf-8')
+    solo_dir = work / 'solo'
+    solo_dir.mkdir()
+    solo_spec = solo_dir / 'crate.spec'
+    solo_pre = solo_dir / 'unit'
+    write_spec(solo_spec, 'p0-solo/0.1.0/library', '', [('Base', base_src)],
+               [], solo_dir / 'queries', builtin_prefix)
+    run([compiler, 'build', '--emit', 'checked', '--steps', empty_plan, solo_spec, '-o', solo_pre], work)
+    require(Path(f'{solo_pre}.mlfci').is_file() and Path(f'{solo_pre}.mlfco').is_file(),
+            'empty plan did not emit checked artifacts for root spec')
+
+    # 6. Fail-closed negative controls: malformed plan, bad CLI arity/flags/empty args,
+    #    missing/directory plan, and failing step.
+    bad_plan = out / 'bad.plan'
+    for label, content, expect_err in (
+        ('bad-framing', 'not-a-plan', b'malformed module artifact framing'),
+        ('bad-header', pack(['WRONG-PLAN-HEADER', pack([])]), b'invalid crate plan'),
+        ('bad-row', pack(['MLF-CRATE-PLAN-1', pack([pack([posix(base_spec)])])]), b'invalid crate plan row'),
+        ('empty-field', pack(['MLF-CRATE-PLAN-1', pack([pack(['', posix(base_pre)])])]),
+         b'empty crate plan specification or output'),
+    ):
+        bad_plan.write_text(content, encoding='utf-8')
+        rej = run([compiler, 'build', '--emit', 'checked', '--steps', bad_plan, app_spec, '-o', app_pre],
+                  work, success=False)
+        require(expect_err in rej.stderr, f'{label}: expected {expect_err!r}, got {rej.stderr!r}')
+
+    clean_outputs(clear_caches=False)
+    for bad_argv in (
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec],
+        [compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked',
+         '-Zincremental-verify-ich', '--steps', plan_file, app_spec, '-o', app_pre],
+        [compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked',
+         '--steps', plan_file, app_spec, '-o', app_pre, '-Zincremental-verify-ich'],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', '-Zincremental-verify-ich'],
+        [compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked',
+         '--steps', plan_file, app_spec, '-o', '-Zincremental-verify-ich'],
+        [compiler, 'build', '--emit', 'checked', '-Zincremental-verify-ich',
+         '--steps', plan_file, app_spec, '-o', '-Zincremental-verify-ich'],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', ''],
+        [compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked',
+         '--steps', plan_file, app_spec, '-o', ''],
+        [compiler, 'build', '--emit', 'checked', '--steps', '', app_spec, '-o', app_pre],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, '', '-o', app_pre],
+        [compiler, 'build', '--emit', 'checked', '--steps', '-Zincremental-verify-ich', app_spec, '-o', app_pre],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, '-Zincremental-verify-ich', '-o', app_pre],
+        [compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', '--steps'],
+    ):
+        rej = run(bad_argv, work, success=False)
+        require(b'Crate compilation' in rej.stderr, f'bad checked --steps args did not emit usage: {bad_argv}')
+        require(not any(p.exists() for p in artifact_paths),
+                f'bad checked --steps args must not start plan steps: {bad_argv}')
+        require(not any((work / ext).exists() for ext in ('.mlfci', '.mlfco', '.queries')),
+                f'bad checked --steps args wrote empty-prefix artifacts in cwd: {bad_argv}')
+
+    missing_plan = out / 'missing.plan'
+    for label, plan_arg in (('missing', missing_plan), ('directory', out)):
+        rej_missing = run([compiler, 'build', '--emit', 'checked', '--steps', plan_arg, app_spec, '-o', app_pre],
+                          work, success=False)
+        require(b'crate plan does not exist:' in rej_missing.stderr,
+                f'{label} plan gave wrong stderr: {rej_missing.stderr!r}')
+
+    fail_dir = work / 'fail-step'
+    fail_dir.mkdir()
+    bad_src = fail_dir / 'Bad.emlf'
+    bad_src.write_text('module Bad where\nbroken :: Int\nbroken = True\n', encoding='utf-8')
+    bad_spec = fail_dir / 'bad.spec'
+    bad_pre = fail_dir / 'bad'
+    skipped_spec = fail_dir / 'skipped.spec'
+    skipped_pre = fail_dir / 'skipped'
+    root_fail_pre = fail_dir / 'root'
+    write_spec(bad_spec, 'p0-bad/0.1.0/library', '', [('Bad', bad_src)],
+               [], fail_dir / 'bad-q', builtin_prefix)
+    write_spec(skipped_spec, 'p0-skip/0.1.0/library', '', [('Base', base_src)],
+               [], fail_dir / 'skip-q', builtin_prefix)
+    fail_plan = fail_dir / 'fail.plan'
+    fail_plan.write_text(
+        pack(['MLF-CRATE-PLAN-1', pack([pack([posix(bad_spec), posix(bad_pre)]),
+                                        pack([posix(skipped_spec), posix(skipped_pre)])])]),
+        encoding='utf-8',
+    )
+    rej_step = run([compiler, 'build', '--emit', 'checked', '--steps', fail_plan, base_spec, '-o', root_fail_pre],
+                   work, success=False)
+    require(bool(rej_step.stderr.strip())
+            and not Path(f'{skipped_pre}.mlfci').exists()
+            and not Path(f'{root_fail_pre}.mlfci').exists(),
+            'failing step in checked plan did not abort before subsequent steps and root')
+
 
 def check_case(identity, function, *args):
     events.start(identity)
