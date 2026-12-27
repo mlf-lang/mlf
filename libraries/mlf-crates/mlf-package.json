@@ -26,6 +26,7 @@
     "modules": {
       "Bootstrap.ArtifactAdmission": "Bootstrap/ArtifactAdmission.hs",
       "Bootstrap.ArtifactDeclarations": "Bootstrap/ArtifactDeclarations.hs",
+      "Bootstrap.ArtifactFinal": "Bootstrap/ArtifactFinal.hs",
       "Bootstrap.ArtifactGroups": "Bootstrap/ArtifactGroups.hs",
       "Bootstrap.ArtifactManifest": "Bootstrap/ArtifactManifest.hs",
       "Bootstrap.ArtifactOwners": "Bootstrap/ArtifactOwners.hs",

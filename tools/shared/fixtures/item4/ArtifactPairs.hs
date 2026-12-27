@@ -12,6 +12,8 @@ module Main where
 
 import qualified Bootstrap.ArtifactAdmission as A
 import qualified Bootstrap.ArtifactDeclarations as D
+import qualified Bootstrap.ArtifactFinal as Final
+import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.ArtifactTypes as T
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.ArtifactGroups as G
@@ -717,11 +719,143 @@ demandRing path = do
       S.eqList (\x y -> G.compareRoot x y == 0) (S.map root ids) (S.map proved proofs)
     _ -> False)
 
+-- Changing only the external provider's binder number leaves the local
+-- Int result unchanged. The port type must still match the original final.
+providerTypes :: String -> IO ()
+providerTypes path = do
+  (ds,_) <- right (X.singleContext [])
+  let key = O.Key "Q" (F.Entity "A" "h" F.Value)
+      port = O.Alias "h" key
+      p = XName 0 "p"
+      f = XName 1 "f"
+      rhs = XLet (XName 2 "tmp") (XVarTerm p) (XIntTerm 1)
+      term = XLet f rhs (XConstructor "()" [])
+      own = O.Block a [O.Private 0 "f" intType False]
+      input = Final.Input ds [(p,ty 16)] term [(f,intType)] [V.fromInt 0] [V.fromInt 1]
+      signature i = Right (if V.toInt i == 0 then intType else ty 16)
+      locate i = Right (if V.toInt i == 0 then ha else G.Bound (value key))
+      probe original k digest = do
+        let dep = M.Dependency "Q" digest "deps/Q.mlfci" digest
+            provider = O.Block q [O.Shared (O.Exposed key) (O.Scheme (ty k) True)]
+            scopes = [O.Scope q [] [port],O.Scope a [(q,port)] []]
+            ctx = M.Context "P" [dep] scopes [provider] [M.Definition ha [(p,value key)]] project
+            env = [A.Environment own empty [] [] []]
+            part = M.Part own empty (S.mapIndexed (,) (Final.bodies original))
+            label = "provider-" ++ showInt k
+            prefix = path ++ label
+            ci = prefix ++ ".mlfci"
+            co = prefix ++ ".mlfco"
+        _ <- Pair.writePair budget ctx [part] ci co >>= right
+        _ <- A.readAll budget ctx env ci co >>= right
+        result <- A.readFinal original budget ctx env ci co
+        case result of
+          Right _ -> putStrLn (label ++ " accepted")
+          Left message -> putStrLn (label ++ (" " ++ message))
+  group <- right (Final.split signature input)
+  original <- right (Final.project locate [group])
+  probe original 16 pinA
+  probe original 17 pinB
+
+-- A source letrec need not be an SCC. The annotation of f flows to g
+-- and that of g to h. Each witness must retain its own inferred type.
+finalGroups :: String -> IO ()
+finalGroups path = do
+  (ds,_) <- right (X.singleContext [])
+  let n = XName 4 "f"
+      m = XName 5 "g"
+      h = XName 6 "h"
+      u = XConstructor "()" []
+      slot = V.fromInt
+      locate i = Right (G.Bound (local (V.toInt i)))
+      signature i = Right (ty (if V.toInt i == 0 then 78 else 99))
+      identity k =
+        let x = XName 10 "x"
+            v = XTyVar k
+         in XTypeAbs v XBot (XAbs x (XVar v) (XVarTerm x))
+      first k = XTypeApp (XTypeAbs (XTyVar 47) XBot (identity k)) XElim
+      recursiveRows annotation =
+        let defs = [(n,ty annotation,first 15),(m,ty 99,XVarTerm n)]
+         in Final.split signature (Final.Input ds [] (XLetRec defs u)
+              [(n,ty 78),(m,ty 99)] [slot 0,slot 1] [])
+      following k = Final.split signature (Final.Input ds [(m,ty k)] (XLet h (XVarTerm m) u)
+                 [(h,ty 99)] [slot 2] [slot 1])
+      ordinary = Final.split signature (Final.Input ds [] (XLet n (first 15) u)
+                   [(n,ty 78)] [slot 0] [])
+      block = O.Block a [O.Private 0 "f" (ty 78) False,O.Private 1 "g" (ty 99) False,
+                        O.Private 2 "h" (ty 99) False]
+      definition (G.Body root ps _ _) = M.Definition root ps
+      makePair file region terms = do
+        let ctx = M.Context "P" [] [O.Scope a [] []] [] (S.map definition terms) project
+            part = M.Part region empty (S.mapIndexed (,) terms)
+            ci = path ++ (file ++ ".mlfci")
+            co = path ++ (file ++ ".mlfco")
+        _ <- Pair.writePair budget ctx [part] ci co >>= right
+        ioReturn (\origin allowance -> A.readFinal origin allowance ctx [A.Environment region empty [] [] []] ci co)
+  group <- right (recursiveRows 78)
+  successor <- right (following 99)
+  original <- right (Final.project locate [group,successor])
+  let terms = Final.bodies original
+  load <- makePair "-exact" block terms
+  (result,after) <- load original budget >>= right
+  expect "declared-rhs" (case A.groups (A.selection result) of
+    [(G.Single 0,[p]),(G.Single 1,[q]),(G.Single 2,[r])] ->
+      actual p 15 && actual q 78 && actual r 99
+    _ -> False)
+  let (_,spent) = T.allowance (T.replayLimit budget after)
+      cap count = S.either panic S.id (T.start W.defaultLimits count)
+  _ <- load original (cap spent) >>= right
+  load original (cap (spent - 1)) >>= reject "final-budget"
+  reject "annotation" (recursiveRows 79)
+  reject "slot" (following 98)
+  missing <- right (Final.project locate [group])
+  load missing budget >>= reject "missing-last"
+  extra <- right (Final.project locate [group,successor,successor])
+  load extra budget >>= reject "extra-last"
+  one <- right ordinary
+  let single = O.Block a [O.Private 0 "f" (ty 78) False]
+  plain <- right (Final.project locate [one])
+  simple <- makePair "-plain" single (Final.bodies plain)
+  simple plain budget >>= reject "plain"
+  let change (G.Body root ps _ names) = G.Body root ps (first 16) names
+  case terms of
+    body : rest -> do
+      wrong <- makePair "-rhs" block (change body : rest)
+      wrong original budget >>= reject "rhs"
+    [] -> panic "missing f"
+  let two = O.Block a [O.Private 0 "x" intType False,O.Private 1 "y" intType False]
+      pair = XLetRec [(n,intType,XIntTerm 1),(m,intType,XIntTerm 2)] u
+      build = Final.Input ds [] pair [(n,intType),(m,intType)] [slot 0,slot 1] []
+      swapped i k = G.Body (G.Bound (local i)) [] (XIntTerm k) []
+  equal <- right (Final.split (\_ -> Right intType) build)
+  both <- right (Final.project locate [equal])
+  exchange <- makePair "-exchange" two [swapped 0 2,swapped 1 1]
+  exchange both budget >>= reject "equal-swap"
+  providerTypes path
+  let reused = Final.Input ds [(XName 4 "unused",intType)] (XLet n (XIntTerm 1) u)
+                 [(n,intType)] [slot 0] [slot 1]
+      extraRow = swapped 0 1
+      checkExtra file ctx parts rows = do
+        let ci = path ++ (file ++ ".mlfci")
+            co = path ++ (file ++ ".mlfco")
+        _ <- Pair.writePair budget ctx parts ci co >>= right
+        _ <- Pair.readProjected (Just rows) budget ctx ci co >>= right
+        Pair.readProjected (Just (S.append rows [extraRow])) budget ctx ci co >>= reject file
+      lone = M.Context "P" [] [O.Scope a [] []] [] [M.Definition ha []] project
+      region = O.Block a [O.Private 0 "x" intType False]
+  reject "ordinary-binder" (Final.split (\_ -> Right intType) reused)
+  checkExtra "extra-empty" (M.Context "P" [] [] [] [] project) [] []
+  checkExtra "extra-one" lone [M.Part region empty [(0,extraRow)]] [extraRow]
+  where
+    actual proof i =
+      let (_,t,flag) = A.binding proof
+       in exact i False (O.Scheme t flag)
+
 main :: IO ()
 main = do
   mode <- getLine
   case mode of
     "admit" -> getLine >>= admit
+    "final" -> getLine >>= finalGroups
     "ring" -> getLine >>= demandRing
     "owners" -> owners
     "write" -> getLine >>= produce

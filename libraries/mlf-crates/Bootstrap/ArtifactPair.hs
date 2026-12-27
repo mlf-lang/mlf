@@ -13,7 +13,7 @@
 -- discard both, even when a close error follows a successful write.
 module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
-    writePair, readInterface, readPair )
+    writePair, readInterface, readPair, readProjected )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
@@ -23,6 +23,7 @@ import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.ArtifactReader as R
 import qualified Bootstrap.ArtifactTypes as T
 import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.IntMap as I
 import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
@@ -271,11 +272,37 @@ readInterface budget context path = attempt (do
   ioReturn (view,final))
 
 readPair :: T.Budget -> M.Context -> String -> String -> IO (Either String (Complete,T.Budget))
-readPair budget context ci co = attempt (do
+readPair = readProjected Nothing
+
+-- Reconstruct the original rows in physical order, independently of
+-- their claimed contents. Replay against the same snapshot and only
+-- within the allowance debited by its decoder.
+matchBodies :: [G.Body] -> [M.Part] -> Saved -> IO ()
+matchBodies bodies parts (Saved _ _ chunks budget) =
+  let source = I.fromList (mapIndexed (,) bodies)
+      original (i,_) = case I.lookup i source of
+        Nothing -> Left "final artifact definition"
+        Just body -> Right (i,body)
+      loop left count pending bytes = case (pending,bytes) of
+        ([],[]) -> R.require (count == I.size source) "final artifact coverage"
+        (M.Part owner dc rows : rest,raw : more) -> do
+          expected <- need (traverseEither original rows)
+          next <- compareRow M.part "final artifact body" left raw (M.Part owner dc expected)
+          let total = count + length rows
+          seq total (loop next total rest more)
+        _ -> need (Left "final artifact coverage")
+   in loop budget 0 parts chunks
+
+readProjected :: Maybe [G.Body] -> T.Budget -> M.Context -> String -> String ->
+                 IO (Either String (Complete,T.Budget))
+readProjected originals budget context ci co = attempt (do
   ((view,pin),saved@(Saved _ _ raw _),next) <- inspect budget context ci
-  ((_,parts),Saved header cap _ _,final) <- load R.ObjectFile M.objectHeader M.part co (Just pin) next
+  ((_,parts),object@(Saved header cap _ _),final) <- load R.ObjectFile M.objectHeader M.part co (Just pin) next
   (projected,groups,table) <- need (M.assembleResolved context parts)
   logical <- contract context raw
   _ <- compareRow M.objectHeader "artifact object manifest" cap header (logical,groups)
   compareViews saved projected
+  case originals of
+    Nothing -> ioReturn ()
+    Just bodies -> matchBodies bodies parts object
   ioReturn (Complete view parts groups table,final))
