@@ -20,6 +20,381 @@ import MLF.Primitive
 -- cell needs no counter or extra allocation for each consumed token.
 data ParseState = ParseState String [Token] Token SourceSyntax Bool String String [Token]
 
+-- Static per-module parser context shared across direct-style cursors.
+-- Keep fields lazy so directToParser matches ParseState laziness on unused fields.
+data ParseEnv = ParseEnv String Token SourceSyntax Bool String String
+
+-- Direct-style parser result carrying only the advancing cursor and
+-- strict consumed flag, avoiding per-token 8-field ParseState copies.
+data CResult a
+  = COk a [Token] [Token] !Bool
+  | CErr String [Token] [Token] !Bool
+
+envWithModule :: String -> ParseEnv -> ParseEnv
+envWithModule name (ParseEnv file finish syntax allowTupleSections _ packageName) =
+  ParseEnv file finish syntax allowTupleSections name packageName
+
+peSyntax :: ParseEnv -> SourceSyntax
+peSyntax (ParseEnv _ _ syntax _ _ _) = syntax
+
+peAllowTupleSections :: ParseEnv -> Bool
+peAllowTupleSections (ParseEnv _ _ _ allow _ _) = allow
+
+cursorToken :: ParseEnv -> [Token] -> Token
+cursorToken (ParseEnv _ finish _ _ _ _) tokens =
+  case tokens of
+    [] -> finish
+    t : _ -> t
+
+cursorOffset :: ParseEnv -> [Token] -> Int
+cursorOffset env tokens =
+  let token = cursorToken env tokens
+   in ((tokenLine token * 1000000) + tokenColumn token)
+
+cursorError :: ParseEnv -> [Token] -> String -> String
+cursorError (ParseEnv file finish _ _ _ _) tokens message =
+  let token =
+        case tokens of
+          [] -> finish
+          t : _ -> t
+   in ( file
+          ++ ( ":"
+                 ++ (showInt (tokenLine token) ++ (":" ++ (showInt (tokenColumn token) ++ (": " ++ message))))
+             )
+      )
+
+directToParser :: forall a. (ParseEnv -> [Token] -> [Token] -> CResult a) -> Parser a
+directToParser run =
+  Parser
+    ( \state -> case state of
+        ParseState file tokens finish syntax allowTupleSections owner packageName previous ->
+          let env = ParseEnv file finish syntax allowTupleSections owner packageName
+           in case run env tokens previous of
+                COk value rest endPrev used ->
+                  PSuccess value (ParseState file rest finish syntax allowTupleSections owner packageName endPrev) used
+                CErr message rest endPrev used ->
+                  PFailure message (ParseState file rest finish syntax allowTupleSections owner packageName endPrev) used
+    )
+
+parserToDirect :: forall a. Parser a -> ParseEnv -> [Token] -> [Token] -> CResult a
+parserToDirect parser (ParseEnv file finish syntax allowTupleSections owner packageName) tokens previous =
+  case pRun parser (ParseState file tokens finish syntax allowTupleSections owner packageName previous) of
+    PSuccess value (ParseState _ rest _ _ _ _ _ endPrev) used -> COk value rest endPrev used
+    PFailure message (ParseState _ rest _ _ _ _ _ endPrev) used -> CErr message rest endPrev used
+
+cToken :: String -> ParseEnv -> [Token] -> [Token] -> CResult String
+cToken spelling _ tokens previous =
+  case tokens of
+    [] -> CErr ("unexpected end of input; expected " ++ spelling) tokens previous False
+    t : rest ->
+      if eqString spelling (tokenText t)
+        then COk (tokenText t) rest tokens True
+        else CErr ("unexpected " ++ (tokenText t ++ ("; expected " ++ spelling))) tokens previous False
+
+cSymbolPrefix :: String -> ParseEnv -> [Token] -> [Token] -> CResult String
+cSymbolPrefix symbol _ tokens previous =
+  case tokens of
+    Token text line column endLine endColumn : rest ->
+      let size = stringLength symbol
+       in if ((stringLength text >= size) && eqString symbol (stringSlice text 0 size))
+            then
+              if stringLength text == size
+                then COk symbol rest tokens True
+                else
+                  COk
+                    symbol
+                    ( Token
+                        (stringSlice text size (stringLength text - size))
+                        line
+                        (column + size)
+                        endLine
+                        endColumn
+                        : rest
+                    )
+                    previous
+                    True
+            else CErr ("expected " ++ symbol) tokens previous False
+    [] -> CErr ("expected " ++ symbol) tokens previous False
+
+cTry :: forall a. (ParseEnv -> [Token] -> [Token] -> CResult a) -> ParseEnv -> [Token] -> [Token] -> CResult a
+cTry run env tokens previous =
+  case run env tokens previous of
+    CErr message rest endPrev _ -> CErr message rest endPrev False
+    result -> result
+
+cChoice ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult a
+cChoice first second env tokens previous =
+  case first env tokens previous of
+    a@(CErr _ firstTokens _ False) ->
+      case second env tokens previous of
+        b@(CErr _ secondTokens _ False) ->
+          if cursorOffset env firstTokens > cursorOffset env secondTokens
+            then a
+            else b
+        result -> result
+    result -> result
+
+cSpanStartingAt ::
+  forall a.
+  [Token] ->
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult (SourceSpan, a)
+cSpanStartingAt originalTokens run env tokens previous =
+  case run env tokens [] of
+    CErr message rest endPrev used ->
+      let restored = case endPrev of [] -> previous; _ -> endPrev
+       in CErr message rest restored used
+    COk value rest endPrev used ->
+      case env of
+        ParseEnv path eof _ _ name pkg ->
+          case originalTokens of
+            Token _ sl sc el1 ec1 : _ ->
+              case endPrev of
+                Token _ _ _ el ec : _ ->
+                  let loc = SourceSpan pkg name path sl sc el ec
+                   in seq loc (COk (loc, value) rest endPrev used)
+                [] ->
+                  let loc = SourceSpan pkg name path sl sc el1 ec1
+                   in seq loc (COk (loc, value) rest previous used)
+            [] ->
+              case endPrev of
+                Token _ _ _ el ec : _ ->
+                  let loc = SourceSpan pkg name path (tokenLine eof) (tokenColumn eof) el ec
+                   in seq loc (COk (loc, value) rest endPrev used)
+                [] ->
+                  let loc = SourceSpan pkg name path (tokenLine eof) (tokenColumn eof) (tokenEndLine eof) (tokenEndColumn eof)
+                   in seq loc (COk (loc, value) rest previous used)
+
+cWithSpan ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult (SourceSpan, a)
+cWithSpan run env tokens previous = cSpanStartingAt tokens run env tokens previous
+
+cDelimited ::
+  forall a.
+  String ->
+  String ->
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult a
+cDelimited open close run env tokens previous =
+  case tokens of
+    [] -> CErr ("unexpected end of input; expected " ++ open) tokens previous False
+    t : rest ->
+      if eqString open (tokenText t)
+        then case run env rest tokens of
+          CErr message endTokens endPrev _ -> CErr message endTokens endPrev True
+          COk value s2 prev2 _ ->
+            case s2 of
+              [] -> CErr ("unexpected end of input; expected " ++ close) s2 prev2 True
+              t2 : rest2 ->
+                if eqString close (tokenText t2)
+                  then COk value rest2 s2 True
+                  else CErr ("unexpected " ++ (tokenText t2 ++ ("; expected " ++ close))) s2 prev2 True
+        else CErr ("unexpected " ++ (tokenText t ++ ("; expected " ++ open))) tokens previous False
+
+cParens ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult a
+cParens = cDelimited "(" ")"
+
+cBraces ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult a
+cBraces = cDelimited "{" "}"
+
+cManyLoop ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [a] ->
+  [Token] ->
+  [Token] ->
+  Bool ->
+  CResult [a]
+cManyLoop run env acc tokens previous consumed =
+  case run env tokens previous of
+    COk value next nextPrev step ->
+      let acc' = value : acc
+          consumed' = consumed || step
+       in seq acc' (seq consumed' (cManyLoop run env acc' next nextPrev consumed'))
+    CErr message endTokens endPrev True -> CErr message endTokens endPrev True
+    CErr _ _ _ False ->
+      let out = reverse acc
+       in seq out (COk out tokens previous consumed)
+
+cMany ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [a]
+cMany run env tokens previous = cManyLoop run env [] tokens previous False
+
+cSome ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [a]
+cSome run env tokens previous =
+  case run env tokens previous of
+    CErr message endTokens endPrev consumed -> CErr message endTokens endPrev consumed
+    COk value next nextPrev consumed -> cManyLoop run env [value] next nextPrev consumed
+
+cSepByToken1 ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [a]
+cSepByToken1 run sep env tokens previous =
+  case run env tokens previous of
+    CErr message endTokens endPrev consumed -> CErr message endTokens endPrev consumed
+    COk first next nextPrev consumed -> cSepByTokenTail run sep env [first] next nextPrev consumed
+
+cSepByToken ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [a]
+cSepByToken run sep env tokens previous =
+  case run env tokens previous of
+    COk first next nextPrev consumed -> cSepByTokenTail run sep env [first] next nextPrev consumed
+    CErr _ _ _ False -> COk [] tokens previous False
+    CErr message endTokens endPrev True -> CErr message endTokens endPrev True
+
+cSepByTokenTail ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  ParseEnv ->
+  [a] ->
+  [Token] ->
+  [Token] ->
+  Bool ->
+  CResult [a]
+cSepByTokenTail run sep env acc tokens previous consumed =
+  case tokens of
+    t : rest ->
+      if eqString sep (tokenText t)
+        then case run env rest tokens of
+          COk value next nextPrev _ ->
+            let acc' = value : acc
+             in seq acc' (cSepByTokenTail run sep env acc' next nextPrev True)
+          CErr message endTokens endPrev _ -> CErr message endTokens endPrev True
+        else
+          let out = reverse acc
+           in seq out (COk out tokens previous consumed)
+    [] ->
+      let out = reverse acc
+       in seq out (COk out tokens previous consumed)
+
+cSepEndByToken1 ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [a]
+cSepEndByToken1 run sep env tokens previous =
+  case run env tokens previous of
+    CErr message endTokens endPrev consumed -> CErr message endTokens endPrev consumed
+    COk first next nextPrev consumed -> cSepEndByTokenTail run sep env [first] next nextPrev consumed
+
+cSepEndByToken ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [a]
+cSepEndByToken run sep env tokens previous =
+  case run env tokens previous of
+    COk first next nextPrev consumed -> cSepEndByTokenTail run sep env [first] next nextPrev consumed
+    CErr _ _ _ False -> COk [] tokens previous False
+    CErr message endTokens endPrev True -> CErr message endTokens endPrev True
+
+cSepEndByTokenTail ::
+  forall a.
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  ParseEnv ->
+  [a] ->
+  [Token] ->
+  [Token] ->
+  Bool ->
+  CResult [a]
+cSepEndByTokenTail run sep env acc tokens previous consumed =
+  case tokens of
+    t : rest ->
+      if eqString sep (tokenText t)
+        then case run env rest tokens of
+          COk value next nextPrev _ ->
+            let acc' = value : acc
+             in seq acc' (cSepEndByTokenTail run sep env acc' next nextPrev True)
+          CErr _ _ _ False ->
+            let out = reverse acc
+             in seq out (COk out rest tokens True)
+          CErr message endTokens endPrev True -> CErr message endTokens endPrev True
+        else
+          let out = reverse acc
+           in seq out (COk out tokens previous consumed)
+    [] ->
+      let out = reverse acc
+       in seq out (COk out tokens previous consumed)
+
+runDirectWithProfileAndTupleSectionsInPackage ::
+  forall a.
+  String ->
+  SourceSyntax ->
+  Bool ->
+  (ParseEnv -> [Token] -> [Token] -> CResult a) ->
+  String ->
+  Scanned ->
+  Either String a
+runDirectWithProfileAndTupleSectionsInPackage sourcePackage syntax allowTupleSections run file (Scanned tokens finish) =
+  let env = ParseEnv file finish syntax allowTupleSections "Main" sourcePackage
+   in case run env tokens [] of
+        CErr message endTokens _ _ -> Left (cursorError env endTokens message)
+        COk value rest _ _ ->
+          case rest of
+            [] -> Right value
+            t : _ -> Left (cursorError env rest ("unexpected " ++ (tokenText t ++ "; expected end of input")))
+
 initialParseState :: String -> [Token] -> Token -> SourceSyntax -> String -> String -> ParseState
 initialParseState file tokens finish syntax owner packageName =
   initialParseStateWithTupleSections file tokens finish syntax True owner packageName
@@ -51,13 +426,37 @@ pBind parser next =
     )
 
 pMap :: forall a b. (a -> b) -> Parser a -> Parser b
-pMap f parser = pBind parser (\a -> pPure (f a))
+pMap f parser =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PSuccess value end consumed -> PSuccess (f value) end consumed
+          PFailure message end consumed -> PFailure message end consumed
+    )
 
 pThen :: forall a b. Parser a -> Parser b -> Parser b
-pThen first second = pBind first (\ignored -> second)
+pThen first second =
+  Parser
+    ( \state ->
+        case pRun first state of
+          PFailure message end consumed -> PFailure message end consumed
+          PSuccess _ middle consumed ->
+            case pRun second middle of
+              PSuccess result end consumedNext -> PSuccess result end (consumed || consumedNext)
+              PFailure message end consumedNext -> PFailure message end (consumed || consumedNext)
+    )
 
 pBefore :: forall a b. Parser a -> Parser b -> Parser a
-pBefore first second = pBind first (\a -> pThen second (pPure a))
+pBefore first second =
+  Parser
+    ( \state ->
+        case pRun first state of
+          PFailure message end consumed -> PFailure message end consumed
+          PSuccess a middle consumed ->
+            case pRun second middle of
+              PSuccess _ end consumedNext -> PSuccess a end (consumed || consumedNext)
+              PFailure message end consumedNext -> PFailure message end (consumed || consumedNext)
+    )
 
 pFail :: forall a. String -> Parser a
 pFail message = Parser (\state -> PFailure message state False)
@@ -82,7 +481,38 @@ pChoices parsers =
   case parsers of
     [] -> pFail "no matching alternative"
     [parser] -> parser
-    parser : rest -> pChoice parser (pChoices rest)
+    _ ->
+      Parser
+        ( \state ->
+            let pick best failed =
+                  case failed of
+                    [] -> best
+                    prev : rest ->
+                      case best of
+                        b@(PFailure _ secondState False) ->
+                          case prev of
+                            a@(PFailure _ firstState False) ->
+                              let chosen =
+                                    if stateOffset firstState > stateOffset secondState
+                                      then a
+                                      else b
+                               in seq chosen (pick chosen rest)
+                            _ -> pick best rest
+                        _ -> best
+                go failed remaining =
+                  case remaining of
+                    [] ->
+                      case failed of
+                        lastFail : rest -> pick lastFail rest
+                        [] -> PFailure "no matching alternative" state False
+                    next : more ->
+                      case pRun next state of
+                        f@(PFailure _ _ False) ->
+                          let failed' = f : failed
+                           in seq failed' (go failed' more)
+                        result -> result
+             in go [] parsers
+        )
 
 pTry :: forall a. Parser a -> Parser a
 pTry parser =
@@ -111,45 +541,153 @@ pNot parser =
           PFailure _ _ _ -> PSuccess () state False
     )
 
+pManyLoop :: forall a. Parser a -> [a] -> ParseState -> Bool -> PResult [a]
+pManyLoop parser acc state consumed =
+  case pRun parser state of
+    PSuccess value next step ->
+      let acc' = value : acc
+          consumed' = consumed || step
+       in seq acc' (pManyLoop parser acc' next consumed')
+    PFailure message end True -> PFailure message end True
+    PFailure _ _ False -> PSuccess (reverse acc) state consumed
+
 pMany :: forall a. Parser a -> Parser [a]
-pMany parser = pChoice (pBind parser (\a -> pMap (a :) (pMany parser))) (pPure [])
+pMany parser = Parser (\initial -> pManyLoop parser [] initial False)
 
 pSome :: forall a. Parser a -> Parser [a]
-pSome parser = pBind parser (\a -> pMap (a :) (pMany parser))
+pSome parser =
+  Parser
+    ( \initial ->
+        case pRun parser initial of
+          PFailure message end consumed -> PFailure message end consumed
+          PSuccess value next consumed -> pManyLoop parser [value] next consumed
+    )
 
 pOptional :: forall a. Parser a -> Parser (Maybe a)
-pOptional parser = pChoice (pMap Just parser) (pPure Nothing)
+pOptional parser =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PSuccess value end consumed -> PSuccess (Just value) end consumed
+          PFailure _ _ False -> PSuccess Nothing state False
+          PFailure message end True -> PFailure message end True
+    )
 
 pOption :: forall a. a -> Parser a -> Parser a
-pOption value parser = pChoice parser (pPure value)
+pOption value parser =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PFailure _ _ False -> PSuccess value state False
+          result -> result
+    )
+
+pSepByTail :: forall a b. Parser a -> Parser b -> [a] -> ParseState -> Bool -> PResult [a]
+pSepByTail parser separator acc state consumed =
+  case pRun separator state of
+    PFailure _ _ False -> PSuccess (reverse acc) state consumed
+    PFailure message end True -> PFailure message end True
+    PSuccess _ afterSep sepConsumed ->
+      case pRun parser afterSep of
+        PSuccess value next itemConsumed ->
+          let acc' = value : acc
+              consumed' = consumed || sepConsumed || itemConsumed
+           in seq acc' (pSepByTail parser separator acc' next consumed')
+        PFailure message end itemConsumed ->
+          if sepConsumed || itemConsumed
+            then PFailure message end True
+            else PSuccess (reverse acc) state consumed
 
 pSepBy :: forall a b. Parser a -> Parser b -> Parser [a]
-pSepBy parser separator = pChoice (pSepBy1 parser separator) (pPure [])
+pSepBy parser separator =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PSuccess first next consumed -> pSepByTail parser separator [first] next consumed
+          PFailure _ _ False -> PSuccess [] state False
+          PFailure message end True -> PFailure message end True
+    )
 
 pSepBy1 :: forall a b. Parser a -> Parser b -> Parser [a]
-pSepBy1 parser separator = pBind parser (\a -> pMap (a :) (pMany (pThen separator parser)))
+pSepBy1 parser separator =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PSuccess first next consumed -> pSepByTail parser separator [first] next consumed
+          PFailure message end consumed -> PFailure message end consumed
+    )
+
+pSepEndByTail :: forall a b. Parser a -> Parser b -> [a] -> ParseState -> Bool -> PResult [a]
+pSepEndByTail parser separator acc state consumed =
+  case pRun separator state of
+    PFailure _ _ False -> PSuccess (reverse acc) state consumed
+    PFailure message end True -> PFailure message end True
+    PSuccess _ afterSep sepConsumed ->
+      let consumed1 = consumed || sepConsumed
+       in case pRun parser afterSep of
+            PSuccess value next itemConsumed ->
+              let acc' = value : acc
+                  consumed2 = consumed1 || itemConsumed
+               in seq acc' (pSepEndByTail parser separator acc' next consumed2)
+            PFailure _ _ False -> PSuccess (reverse acc) afterSep consumed1
+            PFailure message end True -> PFailure message end True
 
 pSepEndBy :: forall a b. Parser a -> Parser b -> Parser [a]
-pSepEndBy parser separator = pChoice (pSepEndBy1 parser separator) (pPure [])
+pSepEndBy parser separator =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PSuccess first next consumed -> pSepEndByTail parser separator [first] next consumed
+          PFailure _ _ False -> PSuccess [] state False
+          PFailure message end True -> PFailure message end True
+    )
 
 pSepEndBy1 :: forall a b. Parser a -> Parser b -> Parser [a]
 pSepEndBy1 parser separator =
-  pBind
-    parser
-    ( \a ->
-        pChoice
-          (pThen separator (pMap (a :) (pSepEndBy parser separator)))
-          (pPure [a])
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PSuccess first next consumed -> pSepEndByTail parser separator [first] next consumed
+          PFailure message end consumed -> PFailure message end consumed
     )
 
 pBetween :: forall a b c. Parser a -> Parser b -> Parser c -> Parser c
-pBetween begin end parser = pThen begin (pBefore parser end)
+pBetween begin end parser =
+  Parser
+    ( \state ->
+        case pRun begin state of
+          PFailure message s1 c1 -> PFailure message s1 c1
+          PSuccess _ s1 c1 ->
+            case pRun parser s1 of
+              PFailure message s2 c2 -> PFailure message s2 (c1 || c2)
+              PSuccess a s2 c2 ->
+                let c12 = c1 || c2
+                 in case pRun end s2 of
+                      PSuccess _ s3 c3 -> PSuccess a s3 (c12 || c3)
+                      PFailure message s3 c3 -> PFailure message s3 (c12 || c3)
+    )
+
+pDelimited :: forall a. String -> String -> Parser a -> Parser a
+pDelimited open close parser =
+  Parser
+    ( \state ->
+        case pTokenState open state of
+          PFailure message s1 c1 -> PFailure message s1 c1
+          PSuccess _ s1 c1 ->
+            case pRun parser s1 of
+              PFailure message s2 c2 -> PFailure message s2 (c1 || c2)
+              PSuccess a s2 c2 ->
+                let c12 = c1 || c2
+                 in case pTokenState close s2 of
+                      PSuccess _ s3 c3 -> PSuccess a s3 (c12 || c3)
+                      PFailure message s3 c3 -> PFailure message s3 (c12 || c3)
+    )
 
 pParens :: forall a. Parser a -> Parser a
-pParens parser = pBetween (pToken "(") (pToken ")") parser
+pParens parser = pDelimited "(" ")" parser
 
 pBraces :: forall a. Parser a -> Parser a
-pBraces parser = pBetween (pToken "{") (pToken "}") parser
+pBraces parser = pDelimited "{" "}" parser
 
 pState :: Parser ParseState
 pState = Parser (\state -> PSuccess state state False)
@@ -289,28 +827,80 @@ runParserWithProfileAndTupleSectionsInPackage sourcePackage syntax allowTupleSec
     PFailure message state _ -> Left (stateError state message)
     PSuccess a _ _ -> Right a
 
+pChainlLoop :: forall a. Parser a -> Parser (a -> a -> a) -> a -> ParseState -> Bool -> PResult a
+pChainlLoop parser operator acc state consumed =
+  case pRun operator state of
+    PFailure _ _ False -> PSuccess acc state consumed
+    PFailure message end True -> PFailure message end True
+    PSuccess f afterOp opConsumed ->
+      case pRun parser afterOp of
+        PSuccess b next itemConsumed ->
+          let consumed' = consumed || opConsumed || itemConsumed
+           in pChainlLoop parser operator (f acc b) next consumed'
+        PFailure message end itemConsumed ->
+          if opConsumed || itemConsumed
+            then PFailure message end True
+            else PSuccess acc state consumed
+
 pChainl :: forall a. Parser a -> Parser (a -> a -> a) -> Parser a
-pChainl parser operator = pBind parser (\a -> pChainlRest parser operator a)
+pChainl parser operator =
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PFailure message end consumed -> PFailure message end consumed
+          PSuccess first next consumed -> pChainlLoop parser operator first next consumed
+    )
 
 pChainlRest :: forall a. Parser a -> Parser (a -> a -> a) -> a -> Parser a
-pChainlRest parser operator a =
-  pChoice
-    (pBind operator (\f -> pBind parser (\b -> pChainlRest parser operator (f a b))))
-    (pPure a)
+pChainlRest parser operator a = Parser (\state -> pChainlLoop parser operator a state False)
+
+pChainrFold :: forall a. a -> [(a -> a -> a, a)] -> a
+pChainrFold acc frames =
+  case frames of
+    [] -> acc
+    (op, left) : rest -> pChainrFold (op left acc) rest
+
+pChainrLoop :: forall a. Parser a -> Parser (a -> a -> a) -> [(a -> a -> a, a)] -> a -> ParseState -> Bool -> PResult a
+pChainrLoop parser operator frames current state consumed =
+  case pRun operator state of
+    PFailure _ _ False ->
+      PSuccess (pChainrFold current frames) state consumed
+    PFailure message end True -> PFailure message end True
+    PSuccess f afterOp opConsumed ->
+      case pRun parser afterOp of
+        PSuccess nextVal next itemConsumed ->
+          let frames' = (f, current) : frames
+              consumed' = consumed || opConsumed || itemConsumed
+           in seq frames' (pChainrLoop parser operator frames' nextVal next consumed')
+        PFailure message end itemConsumed ->
+          if opConsumed || itemConsumed
+            then PFailure message end True
+            else PSuccess (pChainrFold current frames) state consumed
 
 pChainr :: forall a. Parser a -> Parser (a -> a -> a) -> Parser a
 pChainr parser operator =
-  pBind
-    parser
-    (\a -> pChoice (pBind operator (\f -> pMap (f a) (pChainr parser operator))) (pPure a))
+  Parser
+    ( \state ->
+        case pRun parser state of
+          PFailure message end consumed -> PFailure message end consumed
+          PSuccess first next consumed -> pChainrLoop parser operator [] first next consumed
+    )
 
 instance Functor Parser where
-  fmap function action = pBind action (\value -> pPure (function value))
+  fmap = pMap
 
 instance Applicative Parser where
   pure = pPure
   (<*>) action argument =
-    pBind action (\function -> pBind argument (\value -> pPure (function value)))
+    Parser
+      ( \state ->
+          case pRun action state of
+            PFailure message end consumed -> PFailure message end consumed
+            PSuccess function middle consumed ->
+              case pRun argument middle of
+                PSuccess value end consumedNext -> PSuccess (function value) end (consumed || consumedNext)
+                PFailure message end consumedNext -> PFailure message end (consumed || consumedNext)
+      )
 
 instance Monad Parser where
   (>>=) = pBind
@@ -420,7 +1010,12 @@ pBySyntax shared other =
 
 byProfile :: forall a. (SourceSyntax -> Bool) -> Parser a -> Parser a -> Parser a
 byProfile predicate yes no =
-  pBind pSourceSyntax (\syntax -> if predicate syntax then yes else no)
+  Parser
+    ( \state ->
+        case state of
+          ParseState _ _ _ syntax _ _ _ _ ->
+            pRun (if predicate syntax then yes else no) state
+    )
 
 byMlfHaskell :: forall a. Parser a -> Parser a -> Parser a
 byMlfHaskell = byProfile isMlfHaskellSyntax

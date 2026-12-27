@@ -713,5 +713,143 @@ moduleHeaderChecks = do
     tailsStr [] = [[]]
     tailsStr xs@(_:ys) = xs : tailsStr ys
 
+directCursorEquivalenceChecks :: IO ()
+directCursorEquivalenceChecks = do
+  let zeroSpan (T.SourceSpan pkg owner _ _ _ _ _) = T.SourceSpan pkg owner "" 0 0 0 0
+      normItem (T.SInfixItem op backtick mloc) = T.SInfixItem op backtick (case mloc of T.Just loc -> T.Just (zeroSpan loc); T.Nothing -> T.Nothing)
+      normExpr e = case e of
+        T.SCallSite label loc inner -> T.SCallSite label (zeroSpan loc) (normExpr inner)
+        T.SApp f a -> T.SApp (normExpr f) (normExpr a)
+        T.SLam x ann body -> T.SLam x ann (normExpr body)
+        T.SLet x rhs body -> T.SLet x (normExpr rhs) (normExpr body)
+        T.SAnn inner ann -> T.SAnn (normExpr inner) ann
+        T.SInfixChain first items -> T.SInfixChain (normExpr first) (map (\(it, rhs) -> (normItem it, normExpr rhs)) items)
+        T.SUnaryNeg inner -> T.SUnaryNeg (normExpr inner)
+        T.SGuard c y n -> T.SGuard (normExpr c) (normExpr y) (normExpr n)
+        other -> other
+      sameParsed label lhs rhs =
+        case (Parser.parseExpr "Direct.emlf" (H.literal lhs), Parser.parseExpr "Direct.emlf" (H.literal rhs)) of
+          (T.Right a, T.Right b) -> check label (Equality.eqSExpr (normExpr a) (normExpr b))
+          (T.Left e, _) -> fail (label ++ " lhs parse failed: " ++ H.unpack e)
+          (_, T.Left e) -> fail (label ++ " rhs parse failed: " ++ H.unpack e)
+  -- P0-1: guard-if in ordinary else keeps trailing infix inside the else branch.
+  sameParsed "guarded else keeps trailing infix"
+    "if True then 1 else if { | otherwise -> 2 } + 3"
+    "if True then 1 else 2 + 3"
+  sameParsed "nested guarded else keeps trailing infix"
+    "if a then 1 else if b then 2 else if { | otherwise -> 3 } + 4"
+    "if a then 1 else if b then 2 else 3 + 4"
+  -- P1-1: chained lambda / let / if preserve per-layer annotation and post-annotation infix tails.
+  sameParsed "chained lambda second annotation binds inner lambda"
+    "\\x -> \\y -> y :: Int :: Int -> Int"
+    "\\x -> ((\\y -> (y :: Int)) :: Int -> Int)"
+  sameParsed "chained lambda post-annotation infix binds inside outer body"
+    "\\x -> \\y -> y :: Int + 1"
+    "\\x -> (\\y -> (y :: Int)) + 1"
+  sameParsed "chained let second annotation binds inner let"
+    "let a = 1 in let b = 2 in b :: Int :: Int"
+    "let a = 1 in ((let b = 2 in (b :: Int)) :: Int)"
+  sameParsed "chained let post-annotation infix binds inside outer body"
+    "let a = 1 in let b = 2 in b :: Int + 1"
+    "let a = 1 in (let b = 2 in (b :: Int)) + 1"
+  sameParsed "chained if second annotation binds inner if"
+    "if a then 1 else if b then 2 else 3 :: Int :: Int"
+    "if a then 1 else ((if b then 2 else (3 :: Int)) :: Int)"
+  sameParsed "chained if post-annotation infix binds inside outer else"
+    "if a then 1 else if b then 2 else 3 :: Int + 1"
+    "if a then 1 else (if b then 2 else (3 :: Int)) + 1"
+  -- P1-2: first-error parity on reserved type variable and EOF context.
+  case Parser.parseAnnotation "a -> exists" of
+    T.Left err -> check ("parseAnnotation exists error: " ++ H.unpack err) (H.unpack err == "<type>:1:6: unexpected exists; expected False")
+    T.Right _ -> fail "parseAnnotation \"a -> exists\" unexpectedly succeeded"
+  case Parsec.pRun Parser.context (stateFor T.MlfHaskellV1 []) of
+    Parsec.PFailure msg _ False -> check ("context EOF error: " ++ H.unpack msg) (H.unpack msg == "unexpected end of input; expected False")
+    _ -> fail "context EOF did not preserve expected False diagnostic"
+  -- P1-3: bare mlfQualifier preserves consumed=True after consuming M before non-adjacent x.
+  let qualToks = [Lexer.Token "M" 1 1 1 2, Lexer.Token "x" 1 3 1 4]
+      qualState = Parsec.initialParseState "Qual.emlf" qualToks (Lexer.Token "<end>" 1 5 1 5) T.MlfHaskellV1 "Qual" "pkg"
+  case Parsec.pRun (Parsec.pChoice Parser.mlfQualifier (Parsec.pPure "fallback")) qualState of
+    Parsec.PFailure msg _ True -> check ("mlfQualifier consumed error: " ++ H.unpack msg) (H.unpack msg == "expected an adjacent qualifier dot")
+    _ -> fail "bare mlfQualifier lost consumed=True commit on non-adjacent token"
+  -- P1-4: public collectionItems preserves ParseState owner updates across subsequent elements and final state.
+  let elemParser =
+        Parsec.pChoice
+          (Parsec.pThen (Parsec.pSetSourceModule "NewMod") (Parsec.pToken "x"))
+          (Parsec.pBind Parsec.pState (\(Parsec.ParseState _ _ _ _ _ owner _ _) -> Parsec.pThen (Parsec.pToken "y") (Parsec.pPure owner)))
+      colState = stateFor T.SharedHaskellV1 ["x", ",", "y", ")"]
+  case Parsec.pRun (Parser.collectionItems ")" elemParser) colState of
+    Parsec.PSuccess [a, b] (Parsec.ParseState _ _ _ _ _ owner _ _) True ->
+      check "collectionItems preserves owner state across elements" (H.unpack a == "x" && H.unpack b == "NewMod" && H.unpack owner == "NewMod")
+    _ -> fail "collectionItems lost ParseState owner update across elements"
+  -- P1-5: combinator and adapter laziness parity.
+  let bottomEofState = Parsec.initialParseState "Lazy.hs" [] (error "lazy EOF") T.SharedHaskellV1 "Lazy" "pkg"
+  case Parsec.pRun (Parsec.pChoices [Parsec.pFail "a", Parsec.pFail "b", Parsec.pPure ()]) bottomEofState of
+    Parsec.PSuccess () _ False -> pure ()
+    _ -> fail "pChoices forced EOF before trying succeeding alternative"
+  let chainState = stateFor T.SharedHaskellV1 ["a", "+", "b", "+", "b"]
+      chainItem = Parsec.pChoice (Parsec.pMap (const (1 :: Int)) (Parsec.pToken "a")) (Parsec.pMap (const (error "forced mid")) (Parsec.pToken "b"))
+      chainOp = Parsec.pMap (const (\x _ -> x)) (Parsec.pToken "+")
+  case Parsec.pRun (Parsec.pChainr chainItem chainOp) chainState of
+    Parsec.PSuccess v _ True -> check "pChainr stays lazy in ignored right operand" (v == 1)
+    _ -> fail "pChainr failed or forced ignored right operand"
+  let partialEnvState =
+        Parsec.ParseState (error "file") [Lexer.Token "x" 1 1 1 2] (error "eof") T.SharedHaskellV1 (error "allow") (error "owner") (error "pkg") []
+  case Parsec.pRun Parser.lowerIdentifier partialEnvState of
+    Parsec.PSuccess name _ True -> check "lowerIdentifier keeps unused ParseState fields lazy" (H.unpack name == "x")
+    _ -> fail "lowerIdentifier forced unused ParseState fields"
+  let lazyEnv = Parsec.ParseEnv "Lazy.hs" (error "lazy EOF") T.SharedHaskellV1 True "Lazy" "pkg"
+  case Parsec.cSpanStartingAt [] (\_ ts ps -> Parsec.COk () ts ps False) lazyEnv [] [] of
+    Parsec.COk (_, ()) [] [] False -> pure ()
+    _ -> fail "cSpanStartingAt forced EOF on empty span"
+  -- P2-1: deeply nested parenthesized type avoids quadratic lookahead.
+  let nestedType = concat (replicate 200 "(") ++ "a" ++ concat (replicate 200 ")")
+  case Parser.parseAnnotation (H.literal nestedType) of
+    T.Right _ -> pure ()
+    T.Left err -> fail ("nested parenthesized type failed: " ++ H.unpack err)
+  -- R2 P1-1: parenthesized pattern first-error parity on comma.
+  case Parser.parseExpr "P.emlf" "\\(,x) -> x" of
+    T.Left err -> check ("paren pattern error: " ++ H.unpack err) (H.unpack err == "P.emlf:1:3: unexpected ,; expected (")
+    T.Right _ -> fail "paren pattern \\(,x) -> x unexpectedly succeeded"
+  -- R2 P1-2: patternArguments stops without forcing tail on non-pattern punctuation delimiters.
+  forM_ [T.SharedHaskellV1, T.MlfHaskellV1, T.MetadataSyntax] $ \syntax ->
+    forM_ [",", "]", "}", ";", "|"] $ \tok -> do
+      let stopState =
+            Parsec.initialParseState
+              "Manual"
+              (Lexer.Token tok 3 1 (error "end line") (error "end column") : error "suffix")
+              (error "EOF")
+              syntax
+              "Manual"
+              "pkg"
+      case Parsec.pRun Parser.patternArguments stopState of
+        Parsec.PSuccess [] _ False -> pure ()
+        _ -> fail ("patternArguments forced suffix at " ++ H.unpack tok)
+  -- R2 P1-3: top-level entrypoints keep unused filename and package name lazy.
+  case Parser.parseExpr (error "file") "1" of
+    T.Right (T.SIntLit 1) -> pure ()
+    _ -> fail "parseExpr forced unused filename on integer literal"
+  case Parser.parseModuleInPackage (error "pkg") "M.emlf" "module M where {}" of
+    T.Right (T.SourceModule _ (T.Just name) _ _ _ _ _ _ _ _ _) -> check "parseModuleInPackage lazy pkg" (H.unpack name == "M")
+    _ -> fail "parseModuleInPackage forced unused package name on empty module"
+  -- R2 P2-2: chained duplicate-parameter lambdas stay O(1)-stack and keep exact error position.
+  case Parser.parseExpr "Dup.emlf" "\\x x -> \\y -> y :: Int + 1" of
+    T.Left err -> check ("outer dup lambda error: " ++ H.unpack err) (H.unpack err == "Dup.emlf:1:27: duplicate pattern variable")
+    T.Right _ -> fail "outer dup lambda unexpectedly succeeded"
+  let deepDupLam = concat (replicate 500 "\\x x -> ") ++ "1"
+  case Parser.parseExpr "Dup.emlf" (H.literal deepDupLam) of
+    T.Left err -> check ("deep dup lambda error: " ++ H.unpack err) (H.unpack err == "Dup.emlf:1:4002: duplicate pattern variable")
+    T.Right _ -> fail "deep dup lambda unexpectedly succeeded"
+  -- R2 P2-3: pMany keeps custom callback consumed flag lazy when caller ignores it.
+  let lazyUsedParser =
+        Parsec.Parser
+          ( \st@(Parsec.ParseState f ts eof syn allow owner pkg _) ->
+              case ts of
+                _ : rest -> Parsec.PSuccess (1 :: Int) (Parsec.ParseState f rest eof syn allow owner pkg ts) (error "used")
+                [] -> Parsec.PFailure "done" st False
+          )
+  case Parsec.pRun (Parsec.pMany lazyUsedParser) (stateFor T.SharedHaskellV1 ["a"]) of
+    Parsec.PSuccess [1] _ _ -> pure ()
+    _ -> fail "pMany forced lazy consumed flag on success"
+
 run :: IO ()
-run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks >> moduleHeaderChecks
+run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks >> moduleHeaderChecks >> directCursorEquivalenceChecks
