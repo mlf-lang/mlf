@@ -459,6 +459,63 @@ static MLF_NOINLINE MlfValue *mlf_process_request(MlfValue *request) {
     } else if (!strcmp(op,"copy-file") && count==4) {
         if (!*fields[2] || !*fields[3]) goto finished;
         status = mlf_ps_copy_file_one(fields[2], fields[3]) == 0 ? MLF_PROCESS_OK : MLF_PROCESS_SYSTEM_ERROR;
+    } else if (!strcmp(op,"path-kind")) {
+        if (count!=3 || !*fields[2]) goto finished;
+        const char *kind="missing";
+        status=MLF_PROCESS_SYSTEM_ERROR;
+#if defined(_WIN32)
+        wchar_t *w=mlf_wide(fields[2]);
+        if (!w) goto finished;
+        DWORD attr=GetFileAttributesW(w), error=GetLastError();
+        free(w);
+        if (attr!=INVALID_FILE_ATTRIBUTES)
+            kind=(attr & FILE_ATTRIBUTE_REPARSE_POINT) ? "other" :
+                 (attr & FILE_ATTRIBUTE_DIRECTORY) ? "directory" : "regular";
+        else if (error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND) goto finished;
+#else
+        struct stat st;
+        if (lstat(fields[2],&st)==0)
+            kind=S_ISREG(st.st_mode) ? "regular" : S_ISDIR(st.st_mode) ? "directory" : "other";
+        else if (errno!=ENOENT && errno!=ENOTDIR) goto finished;
+#endif
+        status=MLF_PROCESS_OK; mlf_ps_reply_int(&reply,status); mlf_ps_reply_field(&reply,kind);
+    } else if (!strcmp(op,"same-file")) {
+        if (count!=4 || !*fields[2] || !*fields[3]) goto finished;
+        /* A missing operand must never hide an error on its peer. */
+        int missing=0, failed=0;
+        status=MLF_PROCESS_SYSTEM_ERROR;
+#if defined(_WIN32)
+        BY_HANDLE_FILE_INFORMATION info[2];
+        for (int i=0; i<2; ++i) {
+            wchar_t *w=mlf_wide(fields[2+i]);
+            if (!w) { failed=1; continue; }
+            HANDLE h=CreateFileW(w,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                 NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+            DWORD error=GetLastError();
+            free(w);
+            if (h==INVALID_HANDLE_VALUE) {
+                if (error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND) missing=1;
+                else failed=1;
+                continue;
+            }
+            BOOL ok=GetFileInformationByHandle(h,&info[i]);
+            if (!CloseHandle(h) || !ok) failed=1;
+        }
+        if (failed) goto finished;
+        int same=!missing && info[0].dwVolumeSerialNumber==info[1].dwVolumeSerialNumber &&
+                 info[0].nFileIndexHigh==info[1].nFileIndexHigh && info[0].nFileIndexLow==info[1].nFileIndexLow;
+#else
+        /* Closing any descriptor on a locked inode drops POSIX process locks. */
+        struct stat info[2];
+        for (int i=0; i<2; ++i) {
+            if (stat(fields[2+i],&info[i])==0) continue;
+            if (errno==ENOENT || errno==ENOTDIR) missing=1;
+            else failed=1;
+        }
+        if (failed) goto finished;
+        int same=!missing && info[0].st_dev==info[1].st_dev && info[0].st_ino==info[1].st_ino;
+#endif
+        status=MLF_PROCESS_OK; mlf_ps_reply_int(&reply,status); mlf_ps_reply_int(&reply,same);
     } else if (!strcmp(op,"acquire-file-lock") && count==3) {
         intptr_t handle=os_file_lock(fields[2]);
         status=handle < 0 ? MLF_PROCESS_SYSTEM_ERROR : MLF_PROCESS_OK;

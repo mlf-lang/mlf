@@ -11,6 +11,7 @@
 module MLF.Tests.Async.ProcessMain where
 
 import Async.Process
+import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive hiding (fail)
@@ -339,6 +340,60 @@ events helper work =
     assert (eqString cpReply ("0" ++ nul)) "copy-file failed"
     copied <- readFile (createdDir ++ "/dst.txt")
     assert (eqString copied "native-copy-ok\n") "copy-file content mismatch"
+    let src = createdDir ++ "/src.txt"
+        missing = createdDir ++ "/missing"
+        query op fields = processSupervisor (packFields ("MLF-PROCESS-1" : op : fields))
+        check op fields expected = do
+          reply <- query op fields
+          assert (eqString reply (packFields ["0", expected])) (op ++ " unexpected result")
+        reject op fields code = do
+          reply <- query op fields
+          assert (eqString (stringSlice reply 0 (stringLength code + 1)) (code ++ nul)) (op ++ " unexpected status")
+        checkIdentity = check "same-file"
+        checkKind path = check "path-kind" [path]
+    checkKind src "regular"
+    checkKind createdDir "directory"
+    checkKind missing "missing"
+    reject "path-kind" [] "1"
+    reject "path-kind" [""] "1"
+    reject "path-kind" [src, src] "1"
+    checkIdentity [src, src] "1"
+    checkIdentity [src, createdDir ++ "/dst.txt"] "0"
+    checkIdentity [missing, src] "0"
+    reject "same-file" [src] "1"
+    reject "same-file" [src, src, src] "1"
+    reject "same-file" [src, ""] "1"
+    reject "same-file" ["", src] "1"
+    -- The async-process fixture runs on POSIX. Win32 link creation is
+    -- covered directly in windows_runtime.c.
+    windows <- Host.isWindows
+    if windows
+      then ioReturn ()
+      else do
+        let link args = do
+              result <- runProcess createdDir (packFields (L.append ["10", "", "", "", "/bin/ln"] args))
+              assert (result == 0) "link setup"
+            loop = createdDir ++ "/loop"
+        link ["src.txt", "hard"]
+        link ["-s", "src.txt", "soft"]
+        link ["-s", "missing", "dangling"]
+        link ["-s", "loop", "loop"]
+        checkKind (createdDir ++ "/soft") "other"
+        checkKind (createdDir ++ "/dangling") "other"
+        checkKind "/dev/null" "other"
+        setup <- runProcess createdDir (packFields ["10", "", "", "", "/bin/sh", "-c", "mkfifo pipe && mkdir blocked && chmod 000 blocked"])
+        assert (setup == 0) "special file setup"
+        checkKind (createdDir ++ "/pipe") "other"
+        canSearch <- runProcess createdDir (packFields ["10", "", "", "", "/bin/sh", "-c", "test -x blocked"])
+        if canSearch == 0 then ioReturn () else reject "path-kind" [createdDir ++ "/blocked/child"] "12"
+        restored <- runProcess createdDir (packFields ["10", "", "", "", "/bin/chmod", "700", "blocked"])
+        assert (restored == 0) "restore directory access"
+        checkKind (src ++ "/child") "missing"
+        reject "path-kind" [loop ++ "/child"] "12"
+        reject "same-file" [loop, missing] "12"
+        reject "same-file" [missing, loop] "12"
+        checkIdentity [src, createdDir ++ "/hard"] "1"
+        checkIdentity [createdDir ++ "/soft", src] "1"
     rmReply <- processSupervisor (packFields ["MLF-PROCESS-1", "remove-tree", createdDir])
     assert (eqString rmReply ("0" ++ nul)) "remove-tree failed"
     dirGone <- directoryExists createdDir

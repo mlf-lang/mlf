@@ -237,12 +237,11 @@ runEmitLibraryCompiled ::
   String ->
   IO (Either String ())
 runEmitLibraryCompiled mode retainObjects pendingSlot session spec prefix request report output = do
-  Native.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <-
-    Native.libraryRequest request
-  compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
+  parsed@(Native.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables) <- Native.libraryRequest request
+  compiledRes <- Session.compileForEmit mode session False Prepared.installCompilerPrelude Nothing spec prefix (output : Native.libraryOutputs parsed report)
   case compiledRes of
     Left message -> ioReturn (Left message)
-    Right compiled -> do
+    Right (_, compiled) -> do
       metadata <- canonicalPath (prefix ++ ".mlfci")
       let root = Session.compiledObject compiled
           rows = S.snoc (Session.compiledInterfaces compiled) (metadata, Artifact.objectInterface root)
@@ -384,11 +383,11 @@ runEmitLLVMInterface fullArgs rest output = case rest of
 runEmitLLVMSpec :: Session.IncrementalMode -> Session.CompilationSession -> [String] -> String -> String -> [String] -> String -> IO (Either String ())
 runEmitLLVMSpec mode session fullArgs spec prefix opts output = case opts of
   ["--native-request", request] -> do
-    compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
+    (plan, report) <- Native.programRequest request
+    compiledRes <- Session.compileForEmit mode session False Prepared.installCompilerPrelude Nothing spec prefix [output, report]
     case compiledRes of
       Left message -> ioReturn (Left message)
-      Right compiled -> do
-        (plan, report) <- Native.programRequest request
+      Right (_, compiled) -> do
         chunks <-
           Native.emitRetained
             plan
@@ -401,10 +400,10 @@ runEmitLLVMSpec mode session fullArgs spec prefix opts output = case opts of
         writeOutputChunks output chunks
         ioReturn (Right ())
   ["--codegen-cache", cache, "--query-report", report] -> do
-    compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
+    compiledRes <- Session.compileForEmit mode session False Prepared.installCompilerPrelude Nothing spec prefix [output, report]
     case compiledRes of
       Left message -> ioReturn (Left message)
-      Right compiled -> do
+      Right (_, compiled) -> do
         linked <- Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled
         case linked of
           Left message -> ioReturn (Left message)
@@ -515,16 +514,15 @@ runObjectCommand hookNoInc seenInArgs retain pending session verify kind args = 
               then O.fatal "invalid direct object emission arguments"
               else do
                 Native.protectObject output [plan]
-                active <- ioBind (Session.loadPlanWithMode mode True verify Prepared.installCompilerPrelude plan) requireResult
-                emitObjectStage cliNoInc mode target retain pending active verify False output context rest
-      _ -> emitObjectStage cliNoInc mode target retain pending session verify False output context arguments
+                emitObjectStage cliNoInc mode target retain pending session (Just plan) verify False output context rest
+      _ -> emitObjectStage cliNoInc mode target retain pending session Nothing verify False output context arguments
     else
       if eqString kind "library-object"
-        then emitObjectStage cliNoInc mode target retain pending session verify True output context arguments
+        then emitObjectStage cliNoInc mode target retain pending session Nothing verify True output context arguments
         else O.fatal "unknown native object stage"
   ioReturn (Right ())
 
-emitObjectStage cliNoInc mode target retain pending session verify library output context args =
+emitObjectStage cliNoInc mode target retain pending session steps verify library output context args =
   let invalid = O.fatal "invalid direct object emission arguments"
       publish checked strictRows newtypeRows compiler cache report = do
         _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
@@ -538,8 +536,7 @@ emitObjectStage cliNoInc mode target retain pending session verify library outpu
               Just path -> O.writeAtomic path (CrateCodegen.reportObjectFor target cached)
             ioReturn (CrateCodegen.objectBytes cached)
         Native.writeObject output bytes
-      libraryOutput emit request closure = do
-        Native.LibraryRequest identity contract supplied providers unfoldingsOut tables <- Native.libraryRequest request
+      libraryOutput emit (Native.LibraryRequest identity contract supplied providers unfoldingsOut tables) closure = do
         proof <- case closure of
           Nothing -> ioReturn supplied
           Just (report, metadata, rows) -> Native.recordedLibraryProof report metadata rows supplied providers tables
@@ -554,24 +551,25 @@ emitObjectStage cliNoInc mode target retain pending session verify library outpu
       reportPaths report = case report of
         Nothing -> []
         Just path -> [path, path ++ ".new"]
-      compile spec prefix extra = do
+      compile spec prefix extra outputs = do
         Native.protectObject
           output
           (spec : (prefix ++ ".mlfci") : (prefix ++ ".mlfco") : (prefix ++ ".queries") : extra)
-        compiled <- ioBind (Session.compileInSessionWithMode mode session verify Prepared.installCompilerPrelude spec prefix) requireResult
+        (active, compiled) <- ioBind (Session.compileForEmit mode session verify Prepared.installCompilerPrelude steps spec prefix (output : outputs)) requireResult
         let rows = Session.compiledInterfaces compiled
         protectClosure (Session.compiledSourcePaths compiled) rows
-        ioReturn compiled
+        ioReturn (active, compiled)
       librarySpec spec prefix request report = do
-        compiled <- compile spec prefix (request : reportPaths report)
+        parsed <- Native.libraryRequest request
+        (_, compiled) <- compile spec prefix (request : reportPaths report) (Native.libraryOutputs parsed report)
         metadata <- canonicalPath (prefix ++ ".mlfci")
         let rows = Session.compiledInterfacesWithRoot compiled metadata
             closure = case report of Nothing -> Nothing; Just path -> Just (path, metadata, rows)
-        libraryOutput (Native.emitCompiledLibraryObjectFor target (NCG.emitObjectFor target) output metadata compiled) request closure
+        libraryOutput (Native.emitCompiledLibraryObjectFor target (NCG.emitObjectFor target) output metadata compiled) parsed closure
         savePendingCrate retain pending compiled
       fromSpec spec prefix cache report = do
-        compiled <- compile spec prefix (reportPaths report)
-        checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled) requireResult
+        (active, compiled) <- compile spec prefix (reportPaths report) (S.mapMaybe S.id [report])
+        checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects active) compiled) requireResult
         publish checked (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (Session.compiledCompilerDigestIO compiled) cache report
         savePendingCrate retain pending compiled
    in if library
@@ -581,7 +579,8 @@ emitObjectStage cliNoInc mode target retain pending session verify library outpu
           [metadata, "--native-request", request] -> do
             O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
             Native.protectObject output [metadata, request]
-            libraryOutput (Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output (CrateCodegen.loadNativeFileSnapshot metadata)) request Nothing
+            parsed <- Native.libraryRequest request
+            libraryOutput (Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output (CrateCodegen.loadNativeFileSnapshot metadata)) parsed Nothing
           _ -> invalid
         else case args of
           ["--interface", metadata] -> do
@@ -601,8 +600,8 @@ emitObjectStage cliNoInc mode target retain pending session verify library outpu
           [spec, "-o", prefix] -> fromSpec spec prefix Nothing Nothing
           [spec, "-o", prefix, "--codegen-cache", cache, "--query-report", report] -> fromSpec spec prefix (Just cache) (Just report)
           [spec, "-o", prefix, "--native-request", request] -> do
-            compiled <- compile spec prefix [request]
             (plan, report) <- Native.programRequest request
+            (active, compiled) <- compile spec prefix [request] [report]
             Native.emitCompiledObjectFor
               target
               (NCG.emitObjectFor target)
@@ -610,7 +609,7 @@ emitObjectStage cliNoInc mode target retain pending session verify library outpu
               plan
               report
               prefix
-              (Session.sessionObjects session)
+              (Session.sessionObjects active)
               compiled
             savePendingCrate retain pending compiled
           _ -> invalid

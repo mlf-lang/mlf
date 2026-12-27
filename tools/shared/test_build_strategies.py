@@ -85,6 +85,7 @@ def compile_case(compiler, plan, layout, schedule, link, backend='llvm'):
     for key, value in strategy.items():
         argv.extend(['--' + key, value])
     run(argv, case)
+    check_artifact_locks(case / 'cache')
     program = run([executable], case)
     require((program.stdout, program.stderr) == (b'42\n', b''), f'{case}: incorrect native result')
     observed = json.loads(report.read_bytes())
@@ -264,6 +265,7 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
              '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
              '--build-dir', pbuild, '--cache-dir', pcache, '--build-report', preport, '-o', pexe],
             pcase, env=env)
+        check_artifact_locks(pcache)
         prog = run([pexe], pcase, env=clean_env)
         require((prog.stdout, prog.stderr) == (b'42\n', b''), f'{label}: wrong executable output')
         obs = json.loads(preport.read_bytes())
@@ -291,6 +293,7 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
              '--build-dir', s_build, '--cache-dir', shared_cache, '--build-report', s_rep, '-o', s_exe],
             shared_case, env=clean_env)
         require(run([s_exe], shared_case, env=clean_env).stdout == b'42\n', f'{step_name}: wrong output')
+        check_artifact_locks(shared_cache)
         s_obs = json.loads(s_rep.read_bytes())
         require(s_obs.get('complete') is True, f'{step_name}: incomplete build report')
         crate_rows = s_obs.get('crates', [])
@@ -342,6 +345,7 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
         require(rep_tc1['complete'] is True
                 and rep_tc1['scheduler'][0].get('execution') == 'in-process-concurrent',
                 f'split-tc step1 did not use in-process-concurrent: {rep_tc1.get("scheduler")}')
+        check_artifact_locks(tc_cache)
         tcs1 = rep_tc1.get('target_checks', [])
         require(len(tcs1) == 1 and tcs1[0].get('outer_cached') is False and tcs1[0].get('query_report') == ''
                 and tcs1[0].get('queries', {}).get('cache_source') == 'non-incremental',
@@ -364,6 +368,7 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
             tc_case, env=tc_noinc_env)
         require(run([b_tc2 / f'bin/hello{exe}'], tc_case, env=clean_env).stdout == b'42\n', 'split-tc step2 wrong output')
         rep_tc2 = json.loads((b_tc2 / 'build-report.json').read_bytes())
+        check_artifact_locks(tc_cache)
         tcs2 = rep_tc2.get('target_checks', [])
         root_rows2 = [r for r in rep_tc2.get('crates', []) if r.get('crate') == 'tc-app/0.1.0/target-hello']
         require(len(tcs2) == 1 and tcs2[0].get('outer_cached') is True and tcs2[0].get('query_report') == ''
@@ -384,6 +389,7 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
             tc_case, env=tc_inc_env)
         require(run([b_tc3 / f'bin/hello{exe}'], tc_case, env=clean_env).stdout == b'42\n', 'split-tc step3 wrong output')
         rep_tc3 = json.loads((b_tc3 / 'build-report.json').read_bytes())
+        check_artifact_locks(tc_cache)
         tcs3 = rep_tc3.get('target_checks', [])
         require(len(tcs3) == 1 and tcs3[0].get('outer_cached') is False
                 and bool(tcs3[0].get('query_report')) and Path(tcs3[0]['query_report']).is_file(),
@@ -946,6 +952,454 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
     check_checked_plan_steps(compiler, case / 'checked-plan-steps')
 
 
+def check_artifact_locks(cache):
+    # The cache root also holds real scheduler and private query locks. Only
+    # published artifact trees and their recursive stamps are lock-free.
+    stamps = list(cache.rglob('artifact.json'))
+    require(stamps, f'no artifact stamps under {cache}')
+    for stamp in stamps:
+        files = json.loads(stamp.read_bytes())['files']
+        leaked = [name for name in files if name.endswith('.lock')]
+        on_disk = list(stamp.parent.rglob('*.lock'))
+        require(not leaked and not on_disk, f'{stamp}: lock in stamp {leaked} or on disk {on_disk}')
+
+
+def check_reserved_outputs(compiler, work, root_spec, plan):
+    """Use real emit grammars. Reject aliases before even the first step."""
+    emit = [compiler, 'build', '--emit']
+    output = work / 'result.o'
+    request = work / 'native.json'
+    spec = [root_spec, '-o', 'root']
+    steps = ['--steps', plan, *spec]
+    dep, root = work / 'dep.lock', work / 'root.lock'
+    reports = ['--codegen-cache', 'cg', '--query-report']
+
+    def rejected(*args, profile='', reason=b'reserved crate lock'):
+        result = run([*emit, *args], work, success=False, env=base_env(MLF_CRATE_PROFILE=str(profile)))
+        require(reason in result.stderr, f'{args}: unexpected diagnostic {result.stderr!r}')
+        for path in (dep, root, output, work / '-o', work / 'dep.mlfci', work / 'root.mlfco'):
+            require(not path.exists(), f'{args}: preflight wrote {path}')
+
+    for target in (root, dep):
+        for obj in (output, '-o'):
+            rejected('object', '--object', obj, *steps, *reports, target)
+        rejected('object', *steps, *reports, target, '--object', output)
+        rejected('object', '--object', target, *steps)
+        rejected('object', *steps, '--object', target)
+        rejected('llvm', *steps, *reports, target)
+        rejected('llvm', *steps, profile=target)
+        request.write_text(json.dumps(dict(format='mlf-native-request-v1', kind='program',
+                                           dependencies='deps', sha256='a' * 64, target='target',
+                                           report=target.as_posix())))
+        rejected('llvm', *steps, '--native-request', request)
+        rejected('object', '--object', output, *steps, '--native-request', request)
+    rejected('object', '--object', '-o', *spec, *reports, root)
+    rejected('llvm', *spec, profile=root)
+    rejected('llvm', *steps, profile='dep.mlfci')
+    rejected('llvm', *steps, *reports, 'dep.mlfci')
+    rejected('llvm', '--no-incremental', *steps, profile='root.queries')
+    require(not (work / 'root.queries').exists(), 'direct preflight created a query report')
+    for stage in (['library-object', '--object', output], ['library-llvm']):
+        for field in ('contract', 'unfoldings', 'closure'):
+            row = dict(format='mlf-native-request-v1', kind='library', identity='b' * 64,
+                       contract='contract', unfoldings='table')
+            flags = []
+            if field == 'closure':
+                flags = ['--closure-report', root]
+            else:
+                row[field] = root.as_posix()
+            request.write_text(json.dumps(row))
+            rejected(*stage, *spec, '--native-request', request, *flags)
+    # No raw -o/--object scan may steal a syntax error from the parser.
+    rejected('bogus', *spec, '--object', root, reason=b'Crate compilation')
+    rejected('object', '--object', root, *spec, 'extra', reason=b'invalid direct object emission arguments')
+    rejected('llvm', *spec, *reports, root, '--no-incremental', '--no-incremental',
+             reason=b'Crate compilation')
+    rejected('llvm', *spec, *reports, root, '--object', '-Zincremental-verify-ich',
+             reason=b'Crate compilation')
+    if os.name == 'nt':
+        rejected('llvm', *spec, profile='ROOT.LOCK')
+    else:
+        raw = r'raw\name'
+        rejected('llvm', root_spec, '-o', raw, *reports, work / (raw + '.lock'))
+        require(not (work / (raw + '.lock')).exists(), 'cold POSIX alias reached checked writer')
+
+
+def check_output_locks(compiler, work, write_spec, builtin, pack):
+    """Compare quiescent publications against independent serial triples."""
+    from contextlib import ExitStack, contextmanager
+    import time
+
+    work.mkdir()
+    prefix = work / 'unit'
+    lock = work / 'unit.lock'
+    cache = work / 'q'
+    private = cache / '.lock'
+    checked = [compiler, 'build', '--emit', 'checked']
+
+    def spec(tag, directory, value):
+        source = work / f'{tag}.emlf'
+        source.write_text(f'module {tag} where\nvalue{tag} :: Int\nvalue{tag} = {value}\n')
+        path = work / f'{tag}.spec'
+        write_spec(path, tag, '', [(tag, source)], [], directory, builtin)
+        return path
+
+    a, b, c = spec('Alpha', cache, 10), spec('Beta', cache, 20), spec('Gamma', work / 'q2', 30)
+    plan = work / 'pair.plan'
+    plan.write_text(pack(['MLF-CRATE-PLAN-1', pack([pack([a.as_posix(), 'dep'])])]))
+    check_reserved_outputs(compiler, work, c, plan)
+
+    def command(path, *options, dest=prefix):
+        return [*checked, *options, path, '-o', dest]
+
+    # A cache is known only after decoding its spec. Compare relative
+    # spellings before even creating Q, then exercise the same warm cache.
+    emit = [compiler, 'build', '--emit']
+    names = ['q/.lock']
+    if os.name == 'posix':
+        (work / 'through').symlink_to(work, target_is_directory=True)
+        names.append('through/q/.lock')
+    for warm in (False, True):
+        if warm:
+            run(command(a, dest='seed'), work)
+        for name in names:
+            args = [a, '-o', 'reserved']
+            for flags, profile in [(['llvm', *args], name),
+                                   (['llvm', *args, '--codegen-cache', 'cg', '--query-report', name], ''),
+                                   (['object', '--object', name, *args], '')]:
+                error = run([*emit, *flags], work, success=False, env=base_env(MLF_CRATE_PROFILE=profile))
+                require(b'cannot acquire query cache lock' in error.stderr and private.exists() == warm
+                        and not (work / 'reserved.mlfco').exists() and not (work / 'reserved.mlfci').exists(),
+                        f'published over a reserved cache lock: {flags} {error.stderr!r}')
+                if warm:
+                    require(not private.stat().st_size, 'modified warm lock')
+    if os.name == 'posix':
+        (work / 'through').unlink()
+
+    # Do not compare checked publications against each other. Two steps
+    # may re-use a cache and may even deliberately recompile one prefix.
+    run(command(b, '--steps', plan, dest='shared'), work)
+    run(command(b, '--steps', plan, dest='dep'), work)
+    require((work / 'dep.mlfci').read_bytes() == (work / 'shared.mlfci').read_bytes(),
+            'sequential recompile lost the second publication')
+    existing = work / 'dep.mlfci'
+    before = existing.read_bytes()
+    for extra, profile in [([], 'dep.mlfci'), (['--codegen-cache', 'cg', '--query-report', 'dep.mlfci'], ''),
+                           (['--no-incremental'], 'root.queries')]:
+        result = run([*emit, 'llvm', '--steps', plan, c, '-o', 'root', *extra], work, success=False,
+                     env=base_env(MLF_CRATE_PROFILE=profile))
+        require(b'reserved crate lock' in result.stderr and existing.read_bytes() == before
+                and not (work / 'root.queries').exists(), 'preflight changed a checked publication')
+    if os.name == 'posix':
+        for target in ('later', 'later.new'):
+            alias = work / target
+            os.link(existing, alias)
+            result = run([*emit, 'llvm', '--steps', plan, c, '-o', 'root'], work, success=False,
+                         env=base_env(MLF_CRATE_PROFILE='later'))
+            require(b'reserved crate lock' in result.stderr and existing.read_bytes() == before
+                    and existing.samefile(alias), 'post-compile alias of a checked file was accepted')
+            alias.unlink()
+        report = work / 'root.queries'
+        os.link(private, report)
+        result = run(command(c, '--steps', plan, dest='root'), work, success=False)
+        require(b'cannot acquire query cache lock' in result.stderr and report.samefile(private)
+                and not private.stat().st_size and existing.read_bytes() == before, 'missed cross-cache alias')
+        report.unlink()
+        for original, suffix in [(a, '.queries'), (work / 'Alpha.emlf', '.mlfco.new')]:
+            target = work / ('unit' + suffix)
+            original_bytes = original.read_bytes()
+            os.link(original, target)
+            for mode in ([], ['--no-incremental']):
+                result = run(command(a, *mode), work, success=False)
+                require(b'unsafe crate output path' in result.stderr and target.samefile(original)
+                        and original.read_bytes() == original_bytes and not (work / 'unit.mlfci').exists(),
+                        f'aliased input was modified: {original}')
+            target.unlink()
+
+    def triple():
+        report = prefix.with_suffix('.queries')
+        return (prefix.with_suffix('.mlfco').read_bytes(), prefix.with_suffix('.mlfci').read_bytes(),
+                report.read_bytes() if report.exists() else None)
+
+    def reference(argv):
+        run(argv, work)
+        cold = triple()
+        run(argv, work)
+        return {cold, triple()}
+
+    first, second = command(a), command(b, dest='./unit')
+    direct, other = command(b, '--no-incremental'), command(c)
+    expected = [reference(cmd) for cmd in (first, second, direct, other)]
+    require(all(len({next(iter(rows))[i] for rows in (expected[0], expected[1], expected[3])}) == 3
+                for i in (0, 1)), 'writer references must distinguish both object and interface')
+    require(expected[2] == {(co, ci, None) for co, ci, _ in expected[1]},
+            'direct reference must drop the previous report')
+    inode = lock.stat()
+
+    @contextmanager
+    def child(argv, rendezvous=False, env=None):
+        # The parent releases both ready processes together through stdin.
+        if rendezvous:
+            argv = [sys.executable, '-c', 'import os,sys; print("ready",flush=True); '
+                    'sys.stdin.read(1); os.execv(sys.argv[1],sys.argv[1:])', *argv]
+        proc = subprocess.Popen(argv, env=base_env() if env is None else env, cwd=work, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            if rendezvous:
+                require(proc.stdout.readline().rstrip(b'\r\n') == b'ready', f'writer barrier failed: {argv}')
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.communicate()
+
+    def finish(proc):
+        stdout, stderr = proc.communicate(timeout=45)
+        require(proc.returncode == 0, f'{proc.args}: {stdout!r} {stderr!r}')
+
+    for i, rival in enumerate((second, direct, other), 1):
+        with child(first, True) as left, child(rival, True) as right:
+            for proc in (left, right):
+                proc.stdin.write(b'x')
+                proc.stdin.flush()
+            finish(left)
+            finish(right)
+        require(triple() in expected[0] | expected[i], f'mixed final publication for writer {i}')
+        require(os.path.samestat(lock.stat(), inode), 'prefix lock was replaced')
+
+    (work / 'occupied').mkdir()
+    for invalid in ('', 'missing/unit', '.', '..', 'occupied/', 'occupied/.', 'occupied/..'):
+        run(command(a, dest=invalid), work, success=False)
+    require(not (work / 'missing').exists() and not (work / 'occupied/.lock').exists(),
+            'missing parent created or empty leaf accepted')
+    # Bare PREFIX is never written by --emit checked: callers may place
+    # PREFIX/inference-cache (existing directory) or --object PREFIX beside it.
+    occupied_spec = spec('Occupied', work / 'occupied' / 'inference-cache', 77)
+    run(command(occupied_spec, dest='occupied'), work)
+    require((work / 'occupied.lock').is_file() and (work / 'occupied.mlfci').is_file()
+            and (work / 'occupied.mlfco').is_file() and (work / 'occupied.queries').is_file()
+            and (work / 'occupied' / 'inference-cache' / '.lock').is_file(),
+            'existing directory at bare PREFIX must allow checked publication')
+    bare_main_src = work / 'BareMain.emlf'
+    bare_main_src.write_text('module Main where\nmain :: IO ()\nmain = putStrLn "42"\n')
+    bare_main_spec = work / 'BareMain.spec'
+    write_spec(bare_main_spec, 'BareMain', 'Main', [('Main', bare_main_src)], [], cache, builtin)
+    run([compiler, 'build', '--emit', 'object', '--object', work / 'bare-obj',
+         bare_main_spec, '-o', work / 'bare-obj'], work)
+    require((work / 'bare-obj').is_file() and (work / 'bare-obj.lock').is_file()
+            and (work / 'bare-obj.mlfci').is_file(), 'bare PREFIX object output was rejected')
+    rejected = run([compiler, 'build', '--emit', 'object', '--object', lock, a, '-o', prefix],
+                   work, success=False)
+    require(b'native object output would replace' in rejected.stderr
+            and os.path.samestat(lock.stat(), inode), 'did not protect P from object output')
+    stale = work / 'blocked.queries'
+    stale.write_bytes(b'previous')
+    (work / 'blocked.mlfci').mkdir()
+    run(command(a, '--no-incremental', dest='blocked'), work, success=False)
+    require(stale.read_bytes() == b'previous', 'failed publication deleted a previous report')
+    for name, path in [('public', work / 'public.lock'), ('private', work / 'private-q/.lock')]:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'not a lock')
+        source = a if name == 'public' else spec('Private', path.parent, 9)
+        run(command(source, dest=name), work, success=False)
+        require(path.read_bytes() == b'not a lock' and not (work / (name + '.mlfco')).exists(),
+                f'borrowed nonempty lock {path}')
+    for name, source in [('manifest', a), ('source', work / 'Alpha.emlf')]:
+        reserved = work / (name + '.lock')
+        shutil.copyfile(source, reserved)
+        path = reserved
+        if name == 'source':
+            path = work / 'source.spec'
+            write_spec(path, 'Alpha', '', [('Alpha', reserved)], [], cache, builtin)
+        run(command(path, dest=name), work, success=False)
+        require(reserved.read_bytes() == source.read_bytes(), f'overwrote {reserved}')
+    if os.name != 'posix':
+        return
+
+    import fcntl
+
+    @contextmanager
+    def held(path):
+        with path.open('r+b') as handle:
+            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    observe_wait = sys.platform.startswith('linux') and Path('/proc/locks').is_file()
+
+    def waiting(proc, path):
+        # Only an observed wait on this inode proves that the child has
+        # advanced past preflight. A fixed sleep cannot establish that.
+        st = path.stat()
+        key = f'{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}'
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and proc.poll() is None:
+            for line in Path('/proc/locks').read_text().splitlines():
+                if line.split()[1:7] == ['->', 'POSIX', 'ADVISORY', 'WRITE', str(proc.pid), key]:
+                    return line
+            time.sleep(.01)
+        raise AssertionError(f'{proc.pid} did not wait for {path}')
+
+    root = work / 'root.lock'
+    root.touch()
+    dep = work / 'dep.lock'
+    if observe_wait:
+        # Observe explicit release before exit: block the same child on its
+        # next P, then take both locks from the completed dependency step.
+        with ExitStack() as children:
+            with held(root):
+                writer = children.enter_context(child(command(c, '--steps', plan, dest='root')))
+                row = waiting(writer, root)
+                require((work / 'dep.mlfci').is_file(), 'second step started before the first publication')
+                with held(dep), held(private):
+                    require(writer.poll() is None, 'cannot infer explicit release from process exit')
+                    evidence = dict(wait=row, child=writer.pid, parent=os.getpid(),
+                                    paths=[str(p) for p in (root, dep, private)],
+                                    inodes=[p.stat().st_ino for p in (root, dep, private)])
+                    evidence['held'] = [l for l in Path('/proc/locks').read_text().splitlines()
+                                        if l.split()[1:5] == ['POSIX', 'ADVISORY', 'WRITE', str(os.getpid())]
+                                        and int(l.split()[5].split(':')[-1]) in evidence['inodes']]
+                    require(len(evidence['held']) == 3 and writer.poll() is None, 'missing live lock evidence')
+                    (work / 'live-release.json').write_text(json.dumps(evidence, indent=2))
+            finish(writer)
+
+        # After the first Q was released, create a link while the next
+        # step waits on P. Its independent cache must not hide the alias.
+        late_report = work / 'root.queries'
+        late_report.unlink()
+        with ExitStack() as children:
+            with held(root):
+                writer = children.enter_context(child(command(c, '--steps', plan, dest='root')))
+                waiting(writer, root)
+                os.link(private, late_report)
+            _, error = writer.communicate(timeout=45)
+            require(writer.returncode and b'unsafe crate output path' in error and late_report.samefile(private)
+                    and not private.stat().st_size, f'missed previously resolved Q: {error!r}')
+        late_report.unlink()
+
+        # Introduce an alias only after preflight and P acquisition. The
+        # post-compile check must reject it before dispatching the next writer.
+        late = work / 'later.json'
+        root_q = work / 'q2/.lock'
+        for source, target in ((dep, late), (dep, work / 'later.json.new'), (private, late), (existing, late),
+                               (root_q, late)):
+            with ExitStack() as children:
+                with held(root_q):
+                    writer = children.enter_context(child([compiler, 'build', '--emit', 'llvm', '--steps',
+                                                           plan, c, '-o', 'root', '--codegen-cache', 'cg',
+                                                           '--query-report', late]))
+                    waiting(writer, root_q)
+                    # Closing a second descriptor for root_q would release
+                    # our POSIX lock before the alias has been installed.
+                    saved = b'' if source == root_q else source.read_bytes()
+                    os.link(source, target)
+                _, error = writer.communicate(timeout=45)
+                reason = b'cannot acquire query cache lock' if source == root_q else b'reserved crate lock'
+                require(writer.returncode and reason in error and target.samefile(source)
+                        and source.read_bytes() == saved, f'missed late alias: {error!r}')
+            target.unlink()
+
+    # The library contract can be written even when code generation is
+    # unsupported. Guard it, the optional table and the closure proof,
+    # including the temporary file of each atomic writer.
+    native_request = work / 'library.json'
+    native_request.write_text(json.dumps(dict(format='mlf-native-request-v1', kind='library',
+                                              identity='c' * 64, contract='contract', unfoldings='table')))
+    for path in ('contract.new', 'table.new', 'closure.new', 'library.o.new'):
+        link = work / path
+        os.link(root, link)
+        result = run([compiler, 'build', '--emit', 'library-object', '--object', 'library.o',
+                      a, '-o', 'root', '--native-request', native_request, '--closure-report', 'closure'],
+                     work, success=False)
+        require(b'reserved crate lock' in result.stderr and link.samefile(root)
+                and not root.stat().st_size, f'library staging alias {link}: {result.stderr!r}')
+        link.unlink()
+
+    for suffix in ('.mlfco', '.mlfci', '.mlfco.new', '.mlfci.new', '.queries', '.query-profile'):
+        target = work / ('q-alias' + suffix)
+        os.link(private, target)
+        result = run(command(a, dest='q-alias'), work, success=False)
+        require(b'cannot acquire query cache lock' in result.stderr and target.samefile(private)
+                and not private.stat().st_size, f'Q alias was not rejected: {suffix}')
+        target.unlink()
+    for fifo in (work / 'pipe.lock', work / 'pipe-q/.lock'):
+        fifo.parent.mkdir(exist_ok=True)
+        os.mkfifo(fifo)
+        source = a if fifo.parent == work else spec('Pipe', fifo.parent, 42)
+        run(command(source, dest='pipe' if source == a else 'pipe-private'), work, success=False)
+        require(fifo.is_fifo(), 'borrowed a FIFO as lock')
+    if observe_wait:
+        alias = work / 'alias'
+        alias.symlink_to(work, target_is_directory=True)
+        with ExitStack() as children:
+            with held(lock):
+                writer = children.enter_context(child(command(a, dest=alias / 'unit')))
+                waiting(writer, lock)
+                with held(private), held(builtin.with_suffix('.lock')):
+                    pass
+            finish(writer)
+        alias.unlink()
+        with ExitStack() as children:
+            with held(private):
+                for cmd, env in [(direct, base_env()), (second, base_env(MLF_INCREMENTAL='0'))]:
+                    bypass = children.enter_context(child(cmd, env=env))
+                    finish(bypass)
+                    require(triple() in expected[2], 'direct writer used Q or left queries')
+                writer = children.enter_context(child(first))
+                waiting(writer, private)
+                with held(builtin.with_suffix('.lock')):
+                    pass
+                follower = children.enter_context(child(direct))
+                waiting(follower, lock)
+                require(triple() in expected[2], 'blocked writers modified the previous publication')
+            finish(writer)
+            finish(follower)
+            require(triple() in expected[2], 'last direct writer did not clean up under P')
+    with held(lock), held(private):
+        pass
+    run(first, work)
+    require(triple() in expected[0] and os.path.samestat(inode, lock.stat()), 'cannot re-enter P')
+
+    # The final component is never followed. Check both alias directions,
+    # dangling entries, staging paths and a non-separator POSIX backslash.
+    before = triple()
+    for suffix in ('.lock', '.mlfco', '.mlfci', '.mlfco.new', '.mlfci.new', '.queries', '.query-profile'):
+        stem = 'bad-' + suffix
+        link = work / (stem + suffix)
+        link.symlink_to(private if suffix == '.lock' else lock)
+        run(command(a, dest=stem), work, success=False)
+        require(link.is_symlink(), f'overwrote alias {link}')
+        link.unlink()
+    (work / 'dangling.lock').symlink_to(work / 'absent')
+    run(command(a, dest='dangling'), work, success=False)
+    require(not (work / 'absent').exists(), 'followed a dangling lock')
+    linked = work / 'linked.lock'
+    linked.touch()
+    os.link(linked, work / 'linked.queries')
+    run(command(a, dest='linked'), work, success=False)
+    require(linked.read_bytes() == b'' and not (work / 'linked.mlfco').exists(),
+            'hard-linked report was not rejected before publication')
+    if os.geteuid() != 0:
+        readonly = work / 'readonly'
+        readonly.mkdir(mode=0o500)
+        try:
+            run(command(a, dest=readonly / 'unit'), work, success=False)
+            require(not list(readonly.iterdir()), 'wrote into read-only output parent')
+        finally:
+            readonly.chmod(0o700)
+    for hard in (False, True):
+        q = work / ('hard' if hard else 'soft')
+        q.mkdir()
+        if hard:
+            os.link(lock, q / '.lock')
+        else:
+            (q / '.lock').symlink_to(lock)
+        run(command(spec(q.name.title(), q, 40)), work, success=False)
+        require(triple() == before, 'P/Q alias mutated the live output')
+    run(command(a, dest=r'raw\name'), work)
+    require((work / r'raw\name.lock').is_file(), 'backslash split a POSIX leaf')
+
+
 def check_checked_plan_steps(compiler, work):
     shared_dir = str(Path(__file__).resolve().parent)
     if shared_dir not in sys.path:
@@ -1456,6 +1910,9 @@ def check_checked_plan_steps(compiler, work):
     require(dir_q.is_dir() and not (dash_dir / 'dir-q.mlfci').exists() and not (dash_dir / 'dir-q.mlfco').exists(),
             'directory at PREFIX.queries must stay intact and prevent artifact publication')
 
+    require((dash_dir / '-unit.lock').is_file(), 'relative leading-dash lock was deleted')
+    check_output_locks(compiler, work / 'prefix-locks', write_spec, builtin_prefix, pack)
+
     # 7e. Standalone execution, `--emit llvm --interface` under MLF_INCREMENTAL=0 (P1-5 positive),
     #     and `--emit object --interface` after deleting ALL sources & query caches.
     clean_outputs(clear_caches=True)
@@ -1618,6 +2075,7 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
              *backend_args, '--jobs', str(jobs_arg), '--cache-dir', shared_abs_cache,
              '--build-dir', bdir, 'build', *extra_flags], case, env=clean_env)
         rep = json.loads((bdir / 'build-report.json').read_bytes())
+        check_artifact_locks(shared_abs_cache)
         _, outcome = check_evidence_common(rep, jobs_arg, expect_external_runner=False)
         require(0 < outcome['maximum_parallel_jobs'] <= jobs_arg,
                 f'{label}: maximum_parallel_jobs out of range: {outcome}')
@@ -1659,6 +2117,7 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
         run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
              *backend_args, '--jobs', str(opp_jobs), '--cache-dir', shared_abs_cache,
              '--build-dir', wbdir, 'build'], case, env=clean_env)
+        check_artifact_locks(shared_abs_cache)
         wrep = json.loads((wbdir / 'build-report.json').read_bytes())
         _, wout = check_evidence_common(wrep, opp_jobs, expect_external_runner=False)
         require(all(row['cached'] for row in wrep['builds']),

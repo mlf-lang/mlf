@@ -1258,7 +1258,7 @@ checkedInputChecks dir = do
       stamps = map (\(Crate.SourceStamp name raw canonical digest) ->
         map H.unpack [name, raw, canonical, digest])
       expected name raw = do
-        canonical <- canonicalizePath (H.unpack raw)
+        canonical <- H.unpack <$> P.canonicalPath raw
         digest <- P.fileDigest raw
         pure [name, H.unpack raw, canonical, H.unpack digest]
       names = map (H.unpack . Modules.moduleIdentity)
@@ -1288,7 +1288,7 @@ checkedInputChecks dir = do
   removeFile (H.unpack specFile)
   (updated, parsed, deps, T.Just current) <-
     succeed (Crate.loadDecodedSpec True (pure . T.Right) spec)
-  canonical <- canonicalizePath (H.unpack dependency)
+  canonical <- H.unpack <$> P.canonicalPath dependency
   need "decoded spec lost canonical dependency or used the old probe"
     (map H.unpack deps == [canonical] && map H.unpack (Crate.specDependencies updated) == [canonical]
       && names parsed == names ordinary && stamps current == stamps changed)
@@ -1361,6 +1361,10 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
         sameArtifacts label t1 t2
         eqQr <- P.byteArrayEqual qr1 qr2
         need (label ++ " .queries mismatch") eqQr
+      released name = do
+        exists <- doesFileExist (dir ++ "/" ++ name)
+        need ("missing permanent lock " ++ name) exists
+        bracket (P.acquireFileLock (path name)) P.releaseFileLock (const (pure ()))
       removeIfExists f = doesFileExist f >>= \e -> if e then removeFile f else pure ()
       removeDirIfExists d = doesDirectoryExist d >>= \e -> if e then removeDirectoryRecursive d else pure ()
   bytes <- succeed (Literal.openCompilerImage Builtin.interfaceOctets)
@@ -1430,9 +1434,7 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
     action
     snapshot "dep" >>= sameTriplet (label ++ " warm dep") depWarmBase
     snapshot "root" >>= sameTriplet (label ++ " warm root") rootWarmBase
-    forM_ ["dep.lock", "root.lock"] $ \lock -> do
-      exists <- doesFileExist (dir ++ "/" ++ lock)
-      need (label ++ " created an output lock") (not exists)
+    mapM_ released ["dep.lock", "root.lock", "dep.cache/.lock", "root.cache/.lock"]
     clearOutputs
     removeDirIfExists depCache
     removeDirIfExists rootCache
@@ -1496,6 +1498,7 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
   need "failing plan step must return Left" (case failRes of T.Left _ -> True; T.Right _ -> False)
   afterExists <- doesFileExist (H.unpack afterFailPrefix ++ ".mlfci")
   need "failing plan step must not compile later steps" (not afterExists)
+  mapM_ released ["bad.lock", "bad.cache/.lock"]
   -- 8. NonIncremental mode produces byte-identical .mlfci/.mlfco without creating
   --    .queries or touching query cache directories, and rejects verifyAll conflict.
   let noIncDepCache = dir ++ "/blocked-dep-cache"
@@ -1572,6 +1575,22 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
   dirQueriesCi <- doesFileExist (dir ++ "/dir-queries-dep.mlfci")
   dirQueriesCo <- doesFileExist (dir ++ "/dir-queries-dep.mlfco")
   need "directory at PREFIX.queries must remain intact and block publication" (dirQueriesStillDir && not dirQueriesCi && not dirQueriesCo)
+  mapM_ released ["dir-queries-dep.lock", "dep.lock", "root.lock"]
+  -- Embedded NUL cannot be passed through OS argv. Both programmatic
+  -- entry points must reject it before opening the truncated lock path.
+  (dep, sources, interfaces) <- succeed (Crate.loadSpecFile Artifact.loadInterfaces depSpec)
+  let nul = path "truncated\0suffix"
+  expectLeft "direct prefix NUL" "file path contains NUL"
+    (Session.runCheckedFile Session.NonIncremental False noInstall noIncDepSpec nul)
+  expectLeft "source prefix NUL" "file path contains NUL"
+    (Session.compileSources dep sources interfaces nul)
+  doesFileExist (dir ++ "/truncated") >>= need "NUL truncated the lock path" . not
+  forM_ ["", dir ++ "/", dir ++ "/.", dir ++ "/.."] $ \bad ->
+    expectLeft ("empty leaf " ++ bad) "invalid crate output prefix"
+      (Session.runCheckedFile Session.Incremental False noInstall depSpec (H.literal bad))
+  succeed (Session.compileSources dep sources interfaces (path "from-sources"))
+  released "from-sources.lock"
+  snapshot "from-sources" >>= sameArtifacts "direct source publication" depBase
   -- P2-2: A RetainedSession opened by loadPlanWithMode NonIncremental can still
   -- execute a subsequent incremental compileInSession without an empty compiler digest.
   _ <- succeed (Session.compileInSessionWithMode Session.Incremental sessionNoInc False noInstall rootSpec rootPrefix)
