@@ -13,7 +13,7 @@
 -- owner's environment. Neither spelling nor binder IDs are normalized.
 module Bootstrap.ArtifactTypes
   ( Budget,
-    start,
+    start, allowance, replayLimit, frame, directoryKey, putSection, getSection,
     encode,
     decode,
     Output, Input,
@@ -54,6 +54,35 @@ start limits package =
                  (W.maxTotalSymbolBytes limits) (W.maxNodes limits) (W.maxEdges limits)
                  (W.maxDepth limits) (W.maxExpandedWork limits) package)
     else Left "invalid type limits"
+
+-- Remaining document limits for the next physical envelope. A symbol's
+-- per-item ceiling never needs to exceed the remaining pool or file size.
+allowance :: Budget -> (W.Limits,Int)
+allowance (Budget bytes count single total nodes edges depth work package) =
+  let pool = min total bytes
+   in (W.Limits bytes count (min single pool) pool nodes edges depth work,package)
+
+-- An independent comparison may reproduce at most what was already
+-- admitted. The result is a scratch limit, never the continuing budget.
+replayLimit :: Budget -> Budget -> Budget
+replayLimit (Budget b n s t v e d w p) (Budget b1 n1 _ t1 v1 e1 _ w1 p1) =
+  let delta x y = if y > x then 0 else x - y
+   in Budget (delta b b1) (delta n n1) s (delta t t1) (delta v v1) (delta e e1) d (delta w w1) (delta p p1)
+
+frame :: Int -> Budget -> Either String Budget
+frame n budget = do
+  ensure (n >= 0) "artifact framing"
+  charge budget n (Roots 0)
+
+-- One directory row is a single node with an incoming edge, and a key.
+-- Charge that edge once. Key storage and key expansion are both cumulative.
+directoryKey :: String -> Budget -> Either String Budget
+directoryKey key (Budget bytes count single total nodes edges depth work package) = do
+  let n = stringUtf8Length key
+  ensure (count > 0 && n > 0 && n <= single && n <= total) "artifact directory symbols"
+  ensure (nodes > 0 && edges > 0) "artifact directory rows"
+  ensure (n < work && n < package) "artifact directory work"
+  Right (Budget bytes (count - 1) single (total - n) (nodes - 1) (edges - 1) depth (work - n - 1) (package - n - 1))
 
 data Cost = Roots !Int | TypeNode !Int | Name !Bool !Int
 
@@ -456,3 +485,32 @@ getNested :: forall a. (Input -> W.Read (a, Input)) -> Input -> W.Read (a, Int, 
 getNested action (Input budget names slots ids old) = do
   (value, Input final more table used h) <- action (Input budget names slots ids 0)
   W.returnRead (value, h, Input final more table used old)
+
+-- A length-delimited typed payload owns fresh slots. The enclosing reader
+-- already paid for all physical bytes. Lend exactly n to the nested decoder
+-- and reclaim its exhausted byte column, retaining every logical charge.
+putSection :: (Budget -> IO (Either String (ByteArray,Budget))) -> Output -> IO Output
+putSection encodeOne (Output buf budget names slots) = do
+  (bytes,after) <- encodeOne budget >>= demand
+  n <- lengthByteArray bytes
+  final <- demand (charge after (W.varBytes n) (TypeNode 1))
+  byteBufPutVarInt buf n
+  byteBufPutSlice buf bytes (0,n)
+  ioReturn (Output buf final names slots)
+
+getSection :: forall a. (Budget -> ByteArray -> IO (Either String (a,Budget))) -> Input -> W.Read (a,Input)
+getSection decodeOne (Input budget names slots ids h) = do
+  n <- W.getNat (W.maxBytes W.defaultLimits)
+  bits <- W.remainingBits
+  W.checkRead (remInt bits 8 == 0 && n > 0 && n <= quotInt bits 8) "artifact section length"
+  Budget left count single total nodes edges depth work package <- W.liftEither (charge budget 0 (TypeNode 1))
+  W.Read (\(W.Cursor bytes pos end) -> do
+    raw <- newByteArray n 0
+    message <- copyByteArraySliceOrError (raw,0) (bytes,quotInt pos 8) n
+    if not (eqString message "") then ioReturn (Left message) else do
+      result <- decodeOne (Budget n count single total nodes edges depth work (package+n)) raw
+      ioReturn (do
+        (value,Budget remaining c s t v e d w p) <- result
+        ensure (remaining == 0 && p <= package) "artifact section accounting"
+        let next = Input (Budget left c s t v e d w p) names slots ids h
+        Right ((value,next),W.Cursor bytes (pos + n * 8) end)))

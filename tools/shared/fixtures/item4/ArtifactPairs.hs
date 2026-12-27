@@ -10,7 +10,12 @@
 
 module Main where
 
+import qualified Bootstrap.ArtifactDeclarations as D
+import qualified Bootstrap.ArtifactTypes as T
+import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.ArtifactGroups as G
+import qualified Bootstrap.ArtifactManifest as M
+import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.Module as F
 import qualified Bootstrap.Std as S
@@ -347,8 +352,8 @@ exhaustive = do
           run (mask + 1)
   run 0
 
-main :: IO ()
-main = do
+owners :: IO ()
+owners = do
   none <- right (O.assemble [] [])
   _ <- right (G.verify none "P" [] [] [])
   let named = O.Alias "D" k
@@ -370,3 +375,142 @@ main = do
   backlinks 8191
   backlinks 32767
   exhaustive
+
+-- Independent resolution order, targets and projection. Both private
+-- roots have the same short number, scheme and self-edge.
+pinA = concatStringList (S.replicate 4 "0123456789abcdef")
+pinB = concatStringList (S.replicate 4 "fedcba9876543210")
+empty = D.Declarations [] [] [] [] F.emptyFrontendMetadata
+dataD = DataDecl "D" [] [ConstructorDecl "Mk" []]
+privateD = D.Declarations [dataD,DataDecl "Hidden" [] []] [] [] [] F.emptyFrontendMetadata
+
+project _ (D.Declarations xs cs ins ds meta) =
+  let visible d = case d of
+        DataDecl n _ _ -> n /= "Hidden"
+        DataDeclK n _ _ -> n /= "Hidden"
+   in Right (D.Declarations (S.filter visible xs) cs ins ds meta)
+
+target owner = O.Local owner 0
+ha = G.Bound (target a)
+hb = G.Bound (target b)
+fa = G.Bound (value f)
+gb = G.Bound (value g)
+-- These whole rows use no module symbol slots. The independent writer
+-- can exchange their raw bytes without introducing a slot error first.
+self owner i =
+  let x = XName i ""
+   in G.Body (G.Bound (target owner)) [(x,target owner)] (XVarTerm x) [x]
+a0 = (0,self a 11)
+b0 = (3,self b 12)
+a1 = (1,use fa (value g))
+b1 = (2,use gb (value f))
+definition root ref = M.Definition root [(XName 7 "dep",ref)]
+context = M.Context "P" [M.Dependency "Q" pinA "deps/Q.mlfci" pinB]
+  [O.Scope q [] [],O.Scope a [(b,other)] [given,O.Grant layout],
+   O.Scope b [(a,given)] [other,renamed],O.Scope c [] []] [O.Block q []]
+  [M.Definition ha [(XName 11 "",target a)],definition fa (value g),
+   definition gb (value f),M.Definition hb [(XName 12 "",target b)]] project
+mkParts x y = [M.Part (O.Block a [helper,shared f 70,O.Shared (O.Restricted layout) O.Nominal]) privateD [x,a1],
+               M.Part (O.Block b [shared g 70,helper]) empty [y,b1],M.Part (O.Block c []) empty []]
+parts = mkParts a0 b0
+
+budget = S.either panic S.id (T.start W.defaultLimits 268435456)
+
+cost :: T.Budget -> String
+cost remaining =
+  let (r,p) = T.allowance (T.replayLimit budget remaining)
+      out f = " " ++ showInt (f r)
+   in showInt (W.maxBytes r) ++ out W.maxSymbols ++ out W.maxTotalSymbolBytes ++
+      out W.maxNodes ++ out W.maxEdges ++ out W.maxExpandedWork ++ " " ++ showInt p
+
+produce :: String -> IO ()
+produce path = do
+  let ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+  reject "exchange" (M.assemble context (mkParts b0 a0))
+  reject "targets" (M.assemble context (mkParts (0,use ha (value f)) b0))
+  Pair.writePair budget context parts co co >>= reject "alias-path"
+  ((x,y),remaining) <- Pair.writePair budget context parts ci co >>= right
+  putStrLn (x ++ " " ++ y)
+  putStrLn (cost remaining)
+
+consume :: String -> IO ()
+consume path = do
+  let ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+  (intf,_) <- Pair.readInterface budget context ci >>= right
+  expect "surface" (case Pair.surfaces intf of
+    [M.Surface _ [(_,t),(_,O.Nominal)] (D.Declarations [DataDecl n [] _] [] [] [] _),
+     M.Surface _ [(_,u),(_,v)] _,M.Surface _ [] _] ->
+      n == "D" && exact 70 True t && exact 70 True u && exact 70 True v
+    _ -> False)
+  (pair,remaining) <- Pair.readPair budget context ci co >>= right
+  expect "groups" (case Pair.schedule pair of
+    [G.Recursive [0],G.Recursive [1,2],G.Recursive [3]] -> True
+    _ -> False)
+  expect "parts" (case Pair.contents pair of
+    [M.Part _ (D.Declarations [_,DataDecl n _ _] _ _ _ _) [(0,_),(1,_)],
+     M.Part _ _ [(3,_),(2,_)],M.Part _ _ []] -> n == "Hidden"
+    _ -> False)
+  putStrLn (cost remaining)
+
+-- One manifest and three modules in each envelope. The package adds
+-- 25 roots to the physical bytes and expanded work across both files.
+limit :: Int -> T.Budget
+limit i =
+  let cap k n = if i == k then n - 1 else n
+      caps = W.Limits (cap 1 1959) (cap 2 59) (cap 3 64) (cap 4 785) (cap 5 305)
+                      (cap 6 381) (cap 7 3) (cap 8 1119)
+   in S.either panic S.id (T.start caps (cap 9 3103))
+
+limits :: String -> IO ()
+limits base = do
+  let ci = base ++ ".mlfci"
+      co = base ++ ".mlfco"
+      denied result = case result of
+        Left _ -> ioReturn ()
+        Right _ -> panic "accepted short allowance"
+      short i = if i == 10 then ioReturn () else do
+        let path = base ++ showInt i
+        Pair.readPair (limit i) context ci co >>= denied
+        Pair.writePair (limit i) context parts (path ++ ".mlfci") (path ++ ".mlfco") >>= denied
+        short (i + 1)
+  _ <- Pair.writePair (limit 0) context parts ci co >>= right
+  _ <- Pair.readPair (limit 0) context ci co >>= right
+  Pair.writePair budget context parts ci co >>= denied
+  short 1
+  putStrLn "limits"
+
+zero :: String -> IO ()
+zero path = do
+  let ctx = M.Context "P" [] [] [] [] project
+      ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+  _ <- Pair.writePair budget ctx [] ci co >>= right
+  (v,_) <- Pair.readInterface budget ctx ci >>= right
+  (p,_) <- Pair.readPair budget ctx ci co >>= right
+  expect "zero" (S.null (Pair.surfaces v) && S.null (Pair.contents p) && S.null (Pair.schedule p))
+
+bad :: IO ()
+bad = do
+  path <- getLine
+  if path == "end" then ioReturn () else do
+    let ci = path ++ ".mlfci"
+        co = path ++ ".mlfco"
+    visible <- Pair.readInterface budget context ci
+    case visible of
+      Left e -> putStrLn ("interface " ++ e)
+      Right _ -> Pair.readPair budget context ci co >>= reject "pair"
+    bad
+
+main :: IO ()
+main = do
+  mode <- getLine
+  case mode of
+    "owners" -> owners
+    "write" -> getLine >>= produce
+    "read" -> getLine >>= consume
+    "limits" -> getLine >>= limits
+    "zero" -> getLine >>= zero
+    "bad" -> bad
+    _ -> panic mode
