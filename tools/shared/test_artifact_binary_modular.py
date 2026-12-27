@@ -479,7 +479,7 @@ class ModularControls(unittest.TestCase):
         self.assertEqual(sorted(all_modules), sorted(row['module'] for row in self.rows))
         self.assertEqual(len(all_modules), len(set(all_modules)))
         expected_dependencies = [[], names[:1], names[:2], names[:3], names[:4], names[:5],
-                                 ['mlf-crates', 'mlf-foundation', 'mlf-xmlf']]
+                                 ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-xmlf']]
         paths = {row['module']: row['path'] for row in self.rows}
         finished = {}
         for component, dependencies in zip(plan, expected_dependencies):

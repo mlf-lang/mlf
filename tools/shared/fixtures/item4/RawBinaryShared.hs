@@ -8,6 +8,9 @@ module Main where {
   import qualified Bootstrap.Bitstream as W;
   import qualified Bootstrap.ArtifactReader as Reader;
   import qualified Bootstrap.ArtifactTypes as Types;
+  import qualified Bootstrap.ArtifactDeclarations as D;
+  import qualified Bootstrap.Module as M;
+  import qualified Bootstrap.SourceEquality as E;
   import qualified Bootstrap.ArtifactStructure as A;
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.Separate as Separate;
@@ -98,6 +101,8 @@ module Main where {
     envelopes inputs;
     (block, _) <- Types.encode typeBudget typeRoots >>= right;
     writeOkay (root ++ "/closed.types") block;
+    (dc, _) <- D.encode typeBudget declarations >>= right;
+    writeOkay (root ++ "/decls.bin") dc;
     let { allPath = root ++ "/allbytes.bin" };
     let { emptyPath = root ++ "/empty.bin" };
     empty <- newByteArray 0 0;
@@ -220,6 +225,7 @@ module Main where {
   };
   checkTypes :: IO ();
   checkTypes = do {
+    seq (Types.encode typeBudget (XBot : panic "forced type roots before IO")) (ioReturn ());
     peer <- getLine;
     input <- Storage.readRaw peer >>= right;
     (decoded, _) <- Types.decode typeBudget input >>= right;
@@ -229,6 +235,16 @@ module Main where {
           two = twice [c, c]; exact = W.Limits 90 2 32 64 4 8 1 132;
           i = XTyVar 8; deep = Std.foldlStrict (\acc _ -> XArrow acc XBot)
             XBot (Std.replicate 16383 ()) };
+    -- Compare first errors across engines at the same entry point.
+    both <- right (Types.start (W.Limits 90 2 32 64 2 8 1 132) 226);
+    (arrow, _) <- Types.encode typeBudget [XArrow XBot XBot] >>= right;
+    Types.encode both [XArrow XBot XBot] >>= expectType "type depth";
+    Types.decode both arrow >>= expectType "type nodes";
+    small <- right (Types.start (W.Limits 89 1 32 64 4 8 1 132) 226);
+    (block, w) <- Types.encode small [c,c] >>= right;
+    (_, r) <- Types.decode small block >>= right;
+    Types.encode w [c,c] >>= expectType "type symbols";
+    Types.decode r block >>= expectType "type bytes";
     two exact 226 "";
     two exact 225 "type package work";
     two (W.Limits 89 2 32 64 4 8 1 132) 226 "type bytes";
@@ -249,6 +265,93 @@ module Main where {
     roundTypes [];
     roundTypes [XCon (concatStringList (Std.replicate 4095 "Q") ++ "😀") [], XBot];
     roundTypes [deep, XCon "Wide" (Std.replicate 8192 XBot)]
+  };
+  declarations :: D.Declarations;
+  declarations =
+    let { a = STVar "a"; z = STVar "z"; params = [("a", Star)];
+          predicate = SPredicate "P" [a,SBottom];
+          rightSide = STypeApp (SCon "D" [SBottom,z]) a;
+          method = SForall Flexible "a" (SBottomKind Star)
+            (SForall Rigid "z" SBottom (SQualified [predicate] (SArrow a rightSide)));
+          field = Quantified "z" (KArrow Star Star) (Function (Parameter "a")
+            (Application (Applied "D" [Parameter "z",Parameter "a"]) (Parameter "z")));
+          fix role f = (M.Entity "Ω" "m" role, f);
+          entries = [fix M.Value (InfixLeft 0),fix M.Datatype (InfixRight 9),
+            fix M.Class (InfixNone 3),fix (M.Constructor "D") (InfixLeft 1),
+            fix (M.Method "C") (InfixLeft 2),fix M.BuiltinType (InfixLeft 3),
+            fix (M.Primitive PAddInt) (InfixLeft 4),fix (M.Boolean True) (InfixLeft 5),
+            fix M.ManagedConstraint (InfixLeft 6),fix M.TypeSynonym (InfixLeft 7),
+            fix (M.FieldSelector "D") (InfixLeft 8)];
+          meta = M.FrontendMetadata entries [TypeSynonymDecl "T" params (SCon "D" [a])]
+            [("D","Mk","w")] [("D","Mk",["n","m"])] [("C","m","n")]
+            [("Mk",[True,False],"w")] } in
+      D.Declarations [DataDecl "D" ["a"] [ConstructorDecl "Mk" [field]]]
+        [SClassDecl "C" params [predicate] [("m",method)]]
+        [D.InstanceHead "inst" params [predicate] "C" [SCon "D" [a]] ["m","n"]]
+        [DataDeclK "D" params [ConstructorDecl "Mk" [Applied "D" []]]] meta;
+  sameHead (D.InstanceHead a b c d e f) (D.InstanceHead g h i j k l) =
+    a == g && Std.eqList (Std.eqPair eqString Std.eqKind) b h &&
+    Std.eqList E.eqSPredicate c i && d == j && Std.eqList E.eqSType e k && Std.eqList eqString f l;
+  sameDecls (D.Declarations a b c d e) (D.Declarations f g h i j) =
+    Std.eqList E.eqDataDecl a f && Std.eqList E.eqSClassDecl b g && Std.eqList sameHead c h &&
+      Std.eqList E.eqDataDecl d i && Crate.eqFrontendMetadata e j;
+  badDecls :: IO ();
+  badDecls = do {
+    path <- getLine;
+    if path == "end" then return () else do {
+      bytes <- Storage.readRaw path >>= right;
+      result <- D.decode typeBudget bytes;
+      case result of { Left message -> putStrLn message; Right _ -> panic "bad declarations accepted" };
+      badDecls
+    }
+  };
+  -- TY costs 45 bytes + 66 work + 2 roots. DC costs 50 bytes + 48 work
+  -- + 1 root. Its 16 words and one fresh name consume 17 more edges.
+  mixed :: W.Limits -> Int -> String -> IO ();
+  mixed limits package reason = do {
+    let { n = "0123456789abcdef0123456789abcdef"; c = XCon n [];
+          dc = D.Declarations [DataDecl n [] []] [] [] [] M.emptyFrontendMetadata };
+    initial <- right (Types.start limits package);
+    (first, w) <- Types.encode initial [c,c] >>= right;
+    (_, r) <- Types.decode initial first >>= right;
+    (second, _) <- D.encode typeBudget dc >>= right;
+    D.encode w dc >>= expectType reason;
+    D.decode r second >>= expectType reason
+  };
+  roundDecls :: D.Declarations -> IO ();
+  roundDecls value = do {
+    (bytes, _) <- D.encode typeBudget value >>= right;
+    (restored, _) <- D.decode typeBudget bytes >>= right;
+    (again, _) <- D.encode typeBudget restored >>= right;
+    first <- byteArrayDigest bytes; second <- byteArrayDigest again;
+    require "exact declaration block" (first == second)
+  };
+  checkDeclarations :: IO ();
+  checkDeclarations = do {
+    peer <- getLine;
+    input <- Storage.readRaw peer >>= right;
+    (decoded, _) <- D.decode typeBudget input >>= right;
+    require "declaration fields and order" (sameDecls declarations decoded);
+    badDecls;
+    let { exact = W.Limits 95 2 32 64 18 21 1 114;
+          example k fs = D.Declarations [DataDeclK "T" [("a",k)] [ConstructorDecl "C" fs]]
+            [] [] [] M.emptyFrontendMetadata;
+          deep = Std.foldlStrict (\k _ -> KArrow k Star) Star (Std.replicate 16383 ()) };
+    mixed exact 212 "";
+    mixed exact 211 "type package work";
+    mixed (W.Limits 94 2 32 64 18 21 1 114) 212 "type bytes";
+    mixed (W.Limits 95 1 32 64 18 21 1 114) 212 "type symbols";
+    mixed (W.Limits 95 2 32 63 18 21 1 114) 212 "type total symbol bytes";
+    mixed (W.Limits 95 2 32 64 17 21 1 114) 212 "type nodes";
+    mixed (W.Limits 95 2 32 64 18 20 1 114) 212 "type edges";
+    mixed (W.Limits 95 2 32 64 18 21 1 113) 212 "type work";
+    roundDecls (D.Declarations [] [] [] [] M.emptyFrontendMetadata);
+    roundDecls (example deep [Applied "T" (Std.replicate 8192 (Parameter "a"))]);
+    roundDecls (example Star (Std.replicate 8192 (Parameter "a")));
+    D.encode typeBudget (example (KArrow deep Star) []) >>= expectType "declaration depth";
+    D.encode typeBudget (D.Declarations [] [] [] []
+      (M.FrontendMetadata [(M.Entity "M" "x" M.Value,InfixRight 10)] [] [] [] [] []))
+      >>= expectType "declaration fixity"
   };
   binaryGraph :: Int -> String -> IO W.Graph;
   binaryGraph schema path = Storage.read schema path >>= right;
@@ -515,7 +618,7 @@ module Main where {
   main = do {
     mode <- getLine;
     if mode == "raw" then rawMain else if mode == "typed" then do {
-      root <- getLine; checkTypes; typedMain root
+      root <- getLine; checkTypes; checkDeclarations; typedMain root
     } else if mode == "scalar" then do {
       input <- getLine; output <- getLine; scalarMain input output
     } else if mode == "retired-interface" then do {
