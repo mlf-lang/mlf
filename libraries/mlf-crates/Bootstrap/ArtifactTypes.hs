@@ -1,0 +1,327 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+-- Closed XType payloads, independent of the outer file and its directory.
+-- Closure here is lexical. Kinding and checked admission still need the
+-- owner's environment. Neither spelling nor binder IDs are normalized.
+module Bootstrap.ArtifactTypes
+  ( Budget,
+    start,
+    encode,
+    decode,
+  )
+where
+
+import qualified Bootstrap.ArtifactReader as Reader
+import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Map as M
+import Bootstrap.Std
+import Bootstrap.Types
+import MLF.Primitive
+
+-- TY, byte version 1, root count. Each root is a postorder program ending
+-- in 0 with exactly one type on its stack. Kinds use 10/11, types 40..46
+-- as in ArtifactStructure. Variables and forall carry the exact signed LE64
+-- identity. Con carries arity and block-local slot. The next unused slot
+-- defines a nonempty length-prefixed UTF-8 name, all earlier slots refer
+-- back to the first occurrence. All counts and slots are minimal ULEB128.
+--
+-- Carry the returned budget across blocks. Only symbol numbering restarts.
+-- Each node has one incoming edge (including a root) and consumes one visit.
+-- Constructor references cost one more edge and the referenced UTF-8 size
+-- on every occurrence. Package work adds physical bytes and root count.
+data Budget = Budget !Int !Int !Int !Int !Int !Int !Int !Int !Int
+
+start :: W.Limits -> Int -> Either String Budget
+start limits package =
+  if Reader.withinLimits limits && package >= 0 && package <= 268435456
+    then Right (Budget (W.maxBytes limits) (W.maxSymbols limits) (W.maxSymbolBytes limits)
+                 (W.maxTotalSymbolBytes limits) (W.maxNodes limits) (W.maxEdges limits)
+                 (W.maxDepth limits) (W.maxExpandedWork limits) package)
+    else Left "invalid type limits"
+
+data Cost = Roots !Int | TypeNode !Int | Name !Bool !Int
+
+-- The reader pays for its whole slice up front. The writer reserves the
+-- exact wire bytes before each append, including delayed postorder tags.
+charge :: Budget -> Int -> Cost -> Either String Budget
+charge (Budget bytes symbols single total nodes edges depth work package) size cost = do
+  ensure (size <= bytes) "type bytes"
+  ensure (size <= package) "type package work"
+  let left = bytes - size
+      rest = package - size
+  case cost of
+    Roots count -> do
+      ensure (count <= nodes) "type nodes"
+      ensure (count <= edges) "type edges"
+      ensure (count <= work) "type work"
+      ensure (count <= rest) "type package work"
+      Right (Budget left symbols single total nodes edges depth work (rest - count))
+    TypeNode level -> do
+      ensure (nodes > 0) "type nodes"
+      ensure (edges > 0) "type edges"
+      ensure (level <= depth) "type depth"
+      ensure (work > 0) "type work"
+      ensure (rest > 0) "type package work"
+      Right (Budget left symbols single total (nodes - 1) (edges - 1) depth (work - 1) (rest - 1))
+    Name fresh n -> do
+      ensure (not fresh || symbols > 0) "type symbols"
+      ensure (n > 0 && n <= single) "type symbol bytes"
+      ensure (not fresh || n <= total) "type total symbol bytes"
+      ensure (edges > 0) "type edges"
+      ensure (n <= work) "type work"
+      ensure (n <= rest) "type package work"
+      Right (Budget left (if fresh then symbols - 1 else symbols) single
+               (if fresh then total - n else total) nodes (edges - 1) depth (work - n) (rest - n))
+
+-- Keep siblings in their original list. A wide constructor needs only one
+-- pending frame, and a forall introduces its binder in the body alone.
+data Task
+  = Visit !Int !IntSet XType
+  | VisitKind !Int Kind
+  | Args !Int !IntSet String !Int [XType]
+  | Emit !Int
+  | Bind !Int
+
+demand :: forall a. Either String a -> IO a
+demand result = case result of
+  Left message -> ioError (userError (textToChars message))
+  Right value -> seq value (ioReturn value)
+
+checked :: forall a. IO (String, a) -> IO a
+checked action = do
+  (message, value) <- action
+  if eqString message "" then ioReturn value else demand (Left message)
+
+putId :: Int -> Int -> Int -> IO ()
+putId buf value shift =
+  if shift == 64
+    then ioReturn ()
+    else do
+      byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value shift))
+      putId buf value (shift + 8)
+
+putRoots :: Int -> Budget -> Map String Int -> [XType] -> IO Budget
+putRoots buf budget names roots = case roots of
+  [] -> ioReturn budget
+  root : rest -> put buf budget names [Visit 1 IS.empty root] rest
+
+put :: Int -> Budget -> Map String Int -> [Task] -> [XType] -> IO Budget
+put buf budget names tasks roots = case tasks of
+  [] -> do
+    byteBufPutU8 buf 0
+    putRoots buf budget names roots
+  task : more -> case task of
+    Emit tag -> do
+      byteBufPutU8 buf tag
+      put buf budget names more roots
+    Bind i -> do
+      byteBufPutU8 buf 46
+      putId buf i 0
+      put buf budget names more roots
+    VisitKind level kind -> do
+      next <- demand (charge budget 1 (TypeNode level))
+      case kind of
+        Star -> put buf next names (Emit 10 : more) roots
+        KArrow a b -> put buf next names (VisitKind (level + 1) a : VisitKind (level + 1) b : Emit 11 : more) roots
+    Visit level scope ty -> do
+      let width = case ty of
+            XVar _ -> 9
+            XForall _ _ _ -> 9
+            _ -> 1
+          visit = Visit (level + 1) scope
+      next <- demand (charge budget width (TypeNode level))
+      case ty of
+        XVar (XTyVar i) ->
+          if IS.member i scope
+            then do
+              byteBufPutU8 buf 40
+              putId buf i 0
+              put buf next names more roots
+            else demand (Left "free type variable")
+        XBot -> put buf next names (Emit 41 : more) roots
+        XBotKind k -> put buf next names (VisitKind (level + 1) k : Emit 42 : more) roots
+        XArrow a b -> put buf next names (visit a : visit b : Emit 43 : more) roots
+        XCon name args -> put buf next names (Args (level + 1) scope name 0 args : more) roots
+        XApply a b -> put buf next names (visit a : visit b : Emit 45 : more) roots
+        XForall (XTyVar i) bound body ->
+          put buf next names (visit bound : Visit (level + 1) (IS.insert i scope) body : Bind i : more) roots
+    Args level scope name count args -> case args of
+      arg : rest ->
+        put buf budget names (Visit level scope arg : Args level scope name (count + 1) rest : more) roots
+      [] -> do
+        let available = M.size names
+            slot = fromMaybe available (M.lookup compareString name names)
+            fresh = slot == available
+            n = stringUtf8Length name
+            size = W.varBytes count + W.varBytes slot + (if fresh then W.varBytes n + n else 0)
+        next <- demand (charge budget size (Name fresh n))
+        byteBufPutU8 buf 44
+        byteBufPutVarInt buf count
+        byteBufPutVarInt buf slot
+        if fresh
+          then do
+            byteBufPutVarInt buf n
+            byteBufPutUtf8 buf name
+            let updated = M.insert compareString name slot names
+            seq updated (put buf next updated more roots)
+          else put buf next names more roots
+
+encode :: Budget -> [XType] -> IO (Either String (ByteArray, Budget))
+encode budget@(Budget bytes _ _ _ nodes _ _ _ package) roots =
+  catchIOError
+    (do
+        count <- case W.boundedLength nodes roots of
+          Left _ -> demand (Left "type nodes")
+          Right n -> ioReturn n
+        initial <- demand (charge budget (3 + W.varBytes count + count) (Roots count))
+        buf <- checked (newByteBufOrError 0 (min bytes package))
+        catchIOError
+          (do
+              byteBufPutUtf8 buf "TY"
+              byteBufPutU8 buf 1
+              byteBufPutVarInt buf count
+              final@(Budget left _ _ _ _ _ _ _ _) <- putRoots buf initial M.empty roots
+              written <- checked (byteBufLengthOrError buf)
+              if written /= bytes - left
+                then demand (Left "type byte accounting")
+                else do
+                  blob <- checked (byteBufFinishOrError buf)
+                  ioReturn (Right (blob, final))
+          )
+          (\err -> do
+              byteBufAbort buf
+              ioError err
+          )
+    )
+    (\err -> ioReturn (Left (textFromChars (ioeGetErrorString err))))
+
+-- The decoder computes free variables bottom up. In particular the
+-- binder cannot remove a free occurrence from its own bound.
+data Operand = K !Int !Kind | T !Int !IntSet !XType
+
+data Names = Names !(Map String ()) !(IntMap (String, Int))
+
+-- Keep the small-name path in place. For larger names isolate exactly
+-- the charged field for the chunked decoder. A final partial scalar must
+-- never consume a byte from the next instruction.
+readText :: Int -> W.Read String
+readText size = do
+  remaining <- W.remainingBits
+  W.checkRead (size <= quotInt remaining 8) "truncated type symbol"
+  if size <= 4096
+    then W.getUtf8 size
+    else W.Read (\(W.Cursor bytes position end) -> do
+      raw <- newByteArray size 0
+      message <- copyByteArraySliceOrError (raw, 0) (bytes, quotInt position 8) size
+      if eqString message ""
+        then do
+          text <- W.strictUtf8 size raw
+          ioReturn (mapEither (\value -> (value, W.Cursor bytes (position + size * 8) end)) text)
+        else ioReturn (Left message))
+
+readName :: Budget -> Names -> W.Read (Budget, Names, String)
+readName budget names@(Names used slots) = do
+  let fresh = IM.size slots
+  slot <- W.getNat fresh
+  case IM.lookup slot slots of
+    Just (name, size) -> do
+      next <- W.liftEither (charge budget 0 (Name False size))
+      W.returnRead (next, names, name)
+    Nothing -> do
+      size <- W.getNat (W.maxSymbolBytes W.defaultLimits)
+      next <- W.liftEither (charge budget 0 (Name True size))
+      name <- readText size
+      W.checkRead (not (M.member compareString name used)) "duplicate type symbol"
+      let more = Names (M.insert compareString name () used) (IM.insert slot (name, size) slots)
+      seq more (W.returnRead (next, more, name))
+
+-- Pop only already-checked type operands, restoring argument order.
+popArgs :: Int -> [Operand] -> [XType] -> Int -> IntSet -> Either String (([XType], Int, IntSet), [Operand])
+popArgs count stack args height free =
+  if count == 0
+    then Right ((args, height, free), stack)
+    else case stack of
+      T level vars arg : rest ->
+        let taller = max height level
+            allVars = IS.union vars free
+            more = arg : args
+         in seq taller (seq allVars (seq more (popArgs (count - 1) rest more taller allVars)))
+      _ -> Left "type arguments"
+
+readNodes :: Budget -> Names -> Int -> [Operand] -> [XType] -> W.Read ([XType], Budget)
+readNodes budget names count stack roots =
+  if count == 0
+    then W.returnRead (reverse roots, budget)
+    else do
+      tag <- W.getBits 8
+      let push level value rest = do
+            next <- W.liftEither (charge budget 0 (TypeNode level))
+            seq value (readNodes next names count (value : rest) roots)
+      case tag of
+        0 -> case stack of
+          [T _ vars ty] -> do
+            W.checkRead (IS.null vars) "free type variable"
+            let more = ty : roots
+            seq more (readNodes budget names (count - 1) [] more)
+          _ -> W.failRead "type root"
+        10 -> push 1 (K 1 Star) stack
+        11 -> case stack of
+          K r b : K l a : rest ->
+            let level = 1 + max l r
+             in push level (K level (KArrow a b)) rest
+          _ -> W.failRead "kind operands"
+        40 -> do
+          i <- W.getBits 64
+          push 1 (T 1 (IS.singleton i) (XVar (XTyVar i))) stack
+        41 -> push 1 (T 1 IS.empty XBot) stack
+        42 -> case stack of
+          K depth kind : rest -> push (depth + 1) (T (depth + 1) IS.empty (XBotKind kind)) rest
+          _ -> W.failRead "bottom kind"
+        44 -> do
+          arity <- W.getNat (W.maxNodes W.defaultLimits)
+          ((args, height, free), rest) <- W.liftEither (popArgs arity stack [] 0 IS.empty)
+          next <- W.liftEither (charge budget 0 (TypeNode (height + 1)))
+          (paid, updated, name) <- readName next names
+          let value = T (height + 1) free (XCon name args)
+          seq value (readNodes paid updated count (value : rest) roots)
+        _ ->
+          if tag == 43 || tag == 45 || tag == 46
+            then case stack of
+              T r ys b : T l xs a : rest ->
+                let level = 1 + max l r
+                 in if tag == 46
+                      then do
+                        i <- W.getBits 64
+                        push level (T level (IS.union xs (IS.delete i ys)) (XForall (XTyVar i) a b)) rest
+                      else push level (T level (IS.union xs ys) (if tag == 43 then XArrow a b else XApply a b)) rest
+              _ -> W.failRead "type operands"
+            else W.failRead "type tag"
+
+readBlock :: Budget -> W.Read ([XType], Budget)
+readBlock budget = do
+  magic <- W.getBits 16
+  W.checkRead (magic == 22868) "type magic"
+  version <- W.getBits 8
+  W.checkRead (version == 1) "type version"
+  count <- W.getNat (W.maxNodes W.defaultLimits)
+  remaining <- W.remainingBits
+  W.checkRead (count <= quotInt remaining 16) "type root count"
+  initial <- W.liftEither (charge budget 0 (Roots count))
+  readNodes initial (Names M.empty IM.empty) count [] []
+
+decode :: Budget -> ByteArray -> IO (Either String ([XType], Budget))
+decode budget bytes = do
+  size <- lengthByteArray bytes
+  case charge budget size (Roots 0) of
+    Left message -> ioReturn (Left message)
+    Right next -> W.runSection bytes 0 size (readBlock next)

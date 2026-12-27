@@ -253,6 +253,7 @@ def main():
         shared_expected=(('int',-(1<<63)),('int',(1<<63)-1),('bits',-(1<<63)),('bits',9221120237041090561),
                          ('text','α😀\0'),('node',31,(('int',-7),('text','hint'))),('node',31,(('int',-7),('text','hint'))))
         shared_results={}
+        golden,invalid=cases.closed_type_cases()
         # Charge the same immutable inputs once under the retained-tree cap.
         if wants('shared-ghc','shared-native'):
             frames=output/'envelopes';frames.mkdir()
@@ -281,8 +282,28 @@ def main():
                 require(not (directory/'nul-created').exists(),'shared NUL path not truncated')
                 raw=(directory/'shared-wire.bin').read_bytes();require(raw==ref.tree_document(shared_expected,7),'shared backend independent golden exact')
                 require(ref.read_document(raw,7).values()==shared_expected,'shared backend decoded full scalar/name roots')
+                require((directory/'closed.types').read_bytes()==golden,'closed type writer bytes')
+        # Exchange the actual files once both producers have run. An isolated
+        # typed test uses the same independently authored bytes as its peer.
+        if wants('shared-ghc-typed','shared-native-typed'):
+            samples=output/'types';samples.mkdir()
+            for i,(raw,_) in enumerate(invalid):
+                (samples/str(i)).write_bytes(raw)
+            if selection is not None:
+                (samples/'golden').write_bytes(golden)
+        for backend,other in [('shared-ghc','shared-native'),('shared-native','shared-ghc')]:
+            if not wants(backend,backend+'-typed'):
+                continue
+            directory=output/backend
             if wants(backend+'-typed'):
-                require(run(backend+'-typed',[fixtures[backend]],('typed\n'+str(directory)+'\n').encode())==b'PASS shared-typed-graph-and-admission\n','shared typed/admission exact marker')
+                peer=output/other/'closed.types' if selection is None else samples/'golden'
+                paths=[samples/str(i) for i in range(len(invalid))]
+                request='\n'.join(map(str,['typed',directory,peer,*paths,'end']))+'\n'
+                expected=''.join(error+'\n' for _,error in invalid)+'PASS shared-typed-graph-and-admission\n'
+                require(run(backend+'-typed',[fixtures[backend]],request.encode())==expected.encode(),
+                        'shared typed rejections and admission')
+                require(peer.read_bytes()==golden and all(p.read_bytes()==raw for p,(raw,_) in zip(paths,invalid)),
+                        'closed type inputs changed')
                 graph=ref.read_document((directory/'typed-raw.bin').read_bytes(),7)
                 require(len(graph.roots)==2,'native typed root inventory')
                 typed.validate_type(graph,graph.roots[0],'Kind');typed.validate_type(graph,graph.roots[1],'RawUnitObject')

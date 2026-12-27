@@ -14,6 +14,7 @@ module Bootstrap.ArtifactReader
   ( FileKind (..),
     Block (..),
     readDirectory,
+    withinLimits,
   )
 where
 
