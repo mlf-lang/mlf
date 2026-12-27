@@ -54,6 +54,16 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ArtifactGroups",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactGroups.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.ArtifactOwners",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactOwners.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.ArtifactReader",
       "path": "libraries/mlf-crates/Bootstrap/ArtifactReader.hs",
       "role": "implementation"

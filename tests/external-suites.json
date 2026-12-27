@@ -17,6 +17,17 @@
       "--framework-list"
     ]
   },
+  "artifact-pairs": {
+    "kind": "exit",
+    "ids": [
+      "artifact-pairs/owners"
+    ],
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_artifact_pairs.py"
+    ]
+  },
   "artifact-terms": {
     "kind": "exit",
     "ids": [

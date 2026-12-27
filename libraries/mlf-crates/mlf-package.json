@@ -25,6 +25,8 @@
   "library": {
     "modules": {
       "Bootstrap.ArtifactDeclarations": "Bootstrap/ArtifactDeclarations.hs",
+      "Bootstrap.ArtifactGroups": "Bootstrap/ArtifactGroups.hs",
+      "Bootstrap.ArtifactOwners": "Bootstrap/ArtifactOwners.hs",
       "Bootstrap.ArtifactReader": "Bootstrap/ArtifactReader.hs",
       "Bootstrap.ArtifactStorage": "Bootstrap/ArtifactStorage.hs",
       "Bootstrap.ArtifactStructure": "Bootstrap/ArtifactStructure.hs",
