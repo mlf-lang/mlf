@@ -1114,6 +1114,72 @@ canonicalExpressionWithDepth strict indexed derived observable slots projected g
 
 canonicalExpressionWithScopes modules = canonicalScopedExpression (False, False, modules)
 
+-- A public projection can ignore an entire scope. When a lookup finally
+-- needs it, fold the original prefix in order instead of forcing a chain
+-- of deferred inserts. Only the relative offset is strict: an outer lookup
+-- can demand the keys without reading the starting depth or any value.
+canonicalNames env depth offset term =
+  let add n body =
+        let inside = M.insert compareString n ("local:" ++ showInt (depth + offset)) env
+            next = offset + 1
+         in seq inside (seq next (canonicalNames inside depth next body))
+   in case term of
+        SLam n _ body -> add n body
+        SLet n _ body -> add n body
+        _ -> env
+
+canonicalSlots slots depth offset term =
+  let add i body =
+        let inside = IM.insert (V.toInt i) ("local:" ++ showInt (depth + offset)) slots
+            next = offset + 1
+         in seq inside (seq next (canonicalSlots inside depth next body))
+   in case term of
+        SLocalLambda (Binder i _) _ body -> add i body
+        SLocalLet (Binder i _) _ body -> add i body
+        _ -> slots
+
+-- Let RHSs see the preceding bindings. Compiler-owned keys force each
+-- insertion before inspecting the body, so they already have its scope.
+canonicalLexicalBody sharedScopes@(strict, indexed, _) derived observable slots projected givens rank env depth types typeDepth source =
+  let step scope offset term = case term of
+        SLam n annotation body ->
+          let level = depth + offset
+              name = "local:" ++ showInt level
+              next = offset + 1
+              inside = M.insert compareString n name scope
+           in SLam
+                (if indexed then seq level ("lexical:" ++ n) else name)
+                (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
+                (seq next (atKeyStrict strict inside (step inside next body)))
+        SLet n rhs body ->
+          let level = depth + offset
+              name = "local:" ++ showInt level
+              next = offset + 1
+              inside = M.insert compareString n name scope
+           in SLet name (canonicalScopedExpression sharedScopes derived observable slots projected givens rank scope level types typeDepth rhs) (seq next (atKeyStrict strict inside (step inside next body)))
+        _ -> canonicalScopedExpression sharedScopes derived observable slots projected givens rank (if strict then scope else canonicalNames env depth 0 source) (depth + offset) types typeDepth term
+   in step env 0 source
+
+canonicalLocalBody sharedScopes@(strict, _, _) derived observable slots projected givens rank env depth types typeDepth source =
+  let step scope offset term = case term of
+        SLocalLambda (Binder i _) annotation body ->
+          let level = depth + offset
+              name = "local:" ++ showInt level
+              next = offset + 1
+              inside = IM.insert (V.toInt i) name scope
+           in SLam
+                name
+                (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
+                (seq next (atKeyStrict strict inside (step inside next body)))
+        SLocalLet (Binder i _) rhs body ->
+          let level = depth + offset
+              name = "local:" ++ showInt level
+              next = offset + 1
+              inside = IM.insert (V.toInt i) name scope
+           in SLet name (canonicalScopedExpression sharedScopes derived observable scope projected givens rank env level types typeDepth rhs) (seq next (atKeyStrict strict inside (step inside next body)))
+        _ -> canonicalScopedExpression sharedScopes derived observable (if strict then scope else canonicalSlots slots depth 0 source) projected givens rank env (depth + offset) types typeDepth term
+   in step slots 0 source
+
 canonicalScopedExpression sharedScopes@(strict, indexed, modules) derived observable slots projected givens rank env depth types typeDepth expression =
   let go activeSlots activeGivens activeEnv activeDepth =
         canonicalScopedExpression sharedScopes derived observable activeSlots projected activeGivens rank activeEnv activeDepth types typeDepth
@@ -1235,15 +1301,8 @@ canonicalScopedExpression sharedScopes@(strict, indexed, modules) derived observ
                 CheckRecursive annotation -> (localName inside b, CheckRecursive (canonicalAnnotation types typeDepth annotation), signedBody inside env next annotation rhs)
            in case foldlStrict bind (slots, depth) defs of
                 (inside, next) -> SLetRec (map (nest inside next) defs) (go inside givens env next body)
-        SLocalLambda (Binder i _) annotation body ->
-          let name = "local:" ++ showInt depth
-           in SLam
-                name
-                (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
-                (go (IM.insert (V.toInt i) name slots) givens env (depth + 1) body)
-        SLocalLet (Binder i _) rhs body ->
-          let name = "local:" ++ showInt depth
-           in SLet name (child rhs) (go (IM.insert (V.toInt i) name slots) givens env (depth + 1) body)
+        SLocalLambda _ _ _ -> canonicalLocalBody sharedScopes derived observable slots projected givens rank env depth types typeDepth expression
+        SLocalLet _ _ _ -> canonicalLocalBody sharedScopes derived observable slots projected givens rank env depth types typeDepth expression
         SLocalUse binder@(Binder i hint) -> case IM.lookup (V.toInt i) slots of
           Just name -> reference hint name
           Nothing -> if observable then SCallSite hint fallbackSpan (SLocalUse binder) else SLocalUse binder
@@ -1285,12 +1344,7 @@ canonicalScopedExpression sharedScopes@(strict, indexed, modules) derived observ
         -- lexical dictionary lambdas, including inside checked local terms.
         -- Raw XAbs hints retain their exact spelling. Keep it at the binder
         -- while references continue to identify the lexical slot by depth.
-        SLam n annotation body ->
-          let name = "local:" ++ showInt depth
-           in SLam
-                (if indexed then seq depth ("lexical:" ++ n) else name)
-                (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
-                (go slots givens (M.insert compareString n name env) (depth + 1) body)
+        SLam _ _ _ -> canonicalLexicalBody sharedScopes derived observable slots projected givens rank env depth types typeDepth expression
         SBindDictionaries names body ->
           let nextDepth = depth + length names
               scope = canonicalScope "local:" env depth names
@@ -1300,9 +1354,7 @@ canonicalScopedExpression sharedScopes@(strict, indexed, modules) derived observ
           SApplyDictionaries
             (canonicalEvidenceRef slots rank env f)
             (map (canonicalLexical env) names)
-        SLet n a b ->
-          let name = "local:" ++ showInt depth
-           in SLet name (child a) (go slots givens (M.insert compareString n name env) (depth + 1) b)
+        SLet _ _ _ -> canonicalLexicalBody sharedScopes derived observable slots projected givens rank env depth types typeDepth expression
         SAnn a annotation -> SAnn (child a) (canonicalAnnotation types typeDepth annotation)
         SSignature a annotation -> signature slots env depth a annotation
         SCase a branches -> SCase (child a) (map arm branches)
