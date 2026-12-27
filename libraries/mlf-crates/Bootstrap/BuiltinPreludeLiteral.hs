@@ -797,20 +797,37 @@ termPieces value serial =
                 (L.snoc (pieceDefinitions result) definition)
                 ("(" ++ label ++ " ())")
 
--- The installer consumes a compiler-owned literal. Rebuild and compare
--- the whole linked witness as well as checking the formal split object.
-checkedCrateObject prepared encoded = do
-  L.ensure (stringLength encoded <= 4194304) "prepared Prelude object exceeds literal limit"
-  object <- Artifact.decodeObject (Context.interface prepared) encoded
-  L.ensure
-    (eqString (Artifact.encodeObject object) encoded)
-    "noncanonical prepared Prelude object"
-  let expected = Context.preparedRaw prepared
-  rebuilt <- Context.prepareObject (Context.inputIdentity expected) object
-  L.ensure
-    (eqString (rawPrelude rebuilt) (rawPrelude expected))
-    "prepared Prelude object differs from its checked linked witness"
-  Right object
+-- Use the existing canonical binary object image also on cache misses.
+-- Check the physical representation and the complete linked witness.
+checkedCrateImage prepared encoded =
+  if stringLength encoded > 2796204
+    then ioReturn (Left "prepared Prelude object exceeds literal limit")
+    else do
+      raw <- Storage.decodeBase64 encoded
+      case raw of
+        Left message -> ioReturn (Left message)
+        Right bytes -> do
+          size <- lengthByteArray bytes
+          if size > 2097152
+            then ioReturn (Left "prepared Prelude object exceeds literal limit")
+            else do
+              decoded <- Storage.decode 4 bytes
+              case decoded of
+                Left message -> ioReturn (Left message)
+                Right graph -> case Artifact.decodeBinaryObject (Context.interface prepared) graph of
+                  Left message -> ioReturn (Left message)
+                  Right object -> do
+                    canonical <- imageTexts object
+                    ioReturn (do
+                        (_, body) <- canonical
+                        L.ensure (eqString body encoded) "noncanonical prepared Prelude object"
+                        let expected = Context.preparedRaw prepared
+                        rebuilt <- Context.prepareObject (Context.inputIdentity expected) object
+                        L.ensure
+                          (eqString (rawPrelude rebuilt) (rawPrelude expected))
+                          "prepared Prelude object differs from its checked linked witness"
+                        Right object
+                      )
 
 -- Keep string literals in the generated shared module bounded even when
 -- the complete split object is large.

@@ -19,10 +19,10 @@ module MLF.Entry.BuiltinPrelude where {
     Left message -> ioReturn (Left message);
     Right (object, raw) -> do {
       images <- Literal.imageFields Literal.literalImage object;
-      ioReturn (do { pair <- images; Right (renderSource raw object pair) })
+      ioReturn (do { pair <- images; Right (renderSource raw pair) })
     }
   };
-  renderSource raw object ((interfaceImage, ifields), (objectImage, ofields)) =
+  renderSource raw ((interfaceImage, ifields), (objectImage, ofields)) =
     let { pieces = Literal.rawPreludePieces raw;
       fields (low, patches) = "(" ++ Literal.objectLiteral low ++ ", " ++ Literal.objectLiteral patches ++ ")"
     } in
@@ -32,16 +32,14 @@ module MLF.Entry.BuiltinPrelude where {
        "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n",
        "             KindSignatures, FlexibleContexts, FlexibleInstances,\n",
        "             MultiParamTypeClasses, OverloadedStrings #-}\n",
-       "module MLF.BuiltinPreludeData (builtin, builtinObject, interfaceImage, objectImage, interfaceOctets, objectOctets) where {\n",
+       "module MLF.BuiltinPreludeData (builtin, interfaceImage, objectImage, interfaceOctets, objectOctets) where {\n",
        "  import MLF.Primitive; import Bootstrap.Types;\n",
        "  import Bootstrap.CrateArtifact (CrateInterface(..));\n",
        "  import Bootstrap.Module (Role(..), Entity(..), ModuleSpace(..), Interface(..), Names(..), FrontendMetadata(..));\n",
        "  import Bootstrap.SourceInference (SourceContract(..));\n",
        "  import Bootstrap.BuiltinPreludeContext (RawPrelude(..));\n",
        "  builtin :: RawPrelude;\n  builtin = ", snd pieces, ";\n", fst pieces,
-       "\n  builtinObject :: String;\n  builtinObject = ",
-       Literal.objectLiteral (Artifact.encodeObject object),
-       ";\n  interfaceImage :: String;\n  interfaceImage = ", Literal.objectLiteral interfaceImage,
+       "\n  interfaceImage :: String;\n  interfaceImage = ", Literal.objectLiteral interfaceImage,
        ";\n  objectImage :: String;\n  objectImage = ", Literal.objectLiteral objectImage,
        ";\n  interfaceOctets :: (String, String);\n  interfaceOctets = ", fields ifields,
        ";\n  objectOctets :: (String, String);\n  objectOctets = ", fields ofields, "\n}\n"];

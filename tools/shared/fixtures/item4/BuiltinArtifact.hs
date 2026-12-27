@@ -20,13 +20,18 @@ check label ok = if ok then putStrLn ("PASS " ++ label) else error label
 main = do
   object <- expect "compile builtin Prelude" A.builtinPrelude
   witness <- expect "prepare checked compiler witness" (Context.checkCompilerPrelude Builtin.builtin)
-  split <- expect "admit compiler split object" (Literal.checkedCrateObject witness Builtin.builtinObject)
-  check "split object equals fresh canonical object" (A.encodeObject split == A.encodeObject object)
-  check "damaged split encoding is rejected" (case Literal.checkedCrateObject witness "broken" of
+  split <- Literal.checkedCrateImage witness Builtin.objectImage >>= expect "admit compiler split object"
+  pair <- Literal.imageTexts split >>= expect "render split object"
+  fresh <- Literal.imageTexts object >>= expect "render fresh builtin object"
+  check "split object equals fresh canonical object"
+    (fresh == pair && pair == (Builtin.interfaceImage, Builtin.objectImage))
+  damaged <- Literal.checkedCrateImage witness "broken"
+  check "damaged split encoding is rejected" (case damaged of
     T.Left _ -> True; T.Right _ -> False)
   modified <- expect "well typed witness with same identity and interface"
     (Context.checkCompilerPrelude (alterWitness Builtin.builtin))
-  check "installed object must match the complete linked witness" (case Literal.checkedCrateObject modified Builtin.builtinObject of
+  mismatch <- Literal.checkedCrateImage modified Builtin.objectImage
+  check "installed object must match the complete linked witness" (case mismatch of
     T.Left message -> message == "prepared Prelude object differs from its checked linked witness"; T.Right _ -> False)
   iface <- expect "decode builtin interface" (A.decodeInterface (A.encodeInterface (A.objectInterface object)))
   let exports name = S.fromMaybe [] (S.lookup P.eqString name (A.crateExports iface))

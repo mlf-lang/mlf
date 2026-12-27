@@ -785,17 +785,21 @@ ensureBuiltinWith witness prefix =
             result <-
               if valid
                 then ioReturn (Right ())
-                else case builtinForInstall witness of
-                  Left message -> ioReturn (Left message)
-                  Right builtin -> Artifact.writeObjectAtomicEither prefix builtin
+                else do
+                  candidate <- builtinForInstall witness
+                  case candidate of
+                    Left message -> ioReturn (Left message)
+                    Right builtin -> Artifact.writeObjectAtomicEither prefix builtin
             releaseFileLock lock
             ioReturn (mapEither (\_ -> metadata) result)
 
 builtinForInstall witness = case witness of
-  Just (checked, encoded) -> case Literal.checkedCrateObject checked encoded of
-    Right object -> Right object
-    Left _ -> Artifact.builtinPrelude
-  Nothing -> Artifact.builtinPrelude
+  Just (checked, encoded) -> do
+    candidate <- Literal.checkedCrateImage checked encoded
+    case candidate of
+      Right object -> ioReturn (Right object)
+      Left _ -> ioReturn Artifact.builtinPrelude
+  Nothing -> ioReturn Artifact.builtinPrelude
 
 withPrelude = withPreludeUsing ensureBuiltin
 
