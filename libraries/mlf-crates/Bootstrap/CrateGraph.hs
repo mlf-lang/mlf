@@ -988,12 +988,12 @@ simplePackedFileWithDepth strict indexed derived scope origin originBytes budget
                           then Nothing
                           else
                             let childEnv = M.insert compareString name depth bound
-                                descend = lambda (childEnv, slots) body
-                             in if strict then seq childEnv descend else descend
+                             in case (if strict then seq childEnv () else ()) of
+                                  () -> lambda (childEnv, slots) body
                       SLocalLambda (Binder i _) Nothing body ->
                         let childSlots = IM.insert (V.toInt i) depth slots
-                            descend = lambda (bound, childSlots) body
-                         in if strict then seq childSlots descend else descend
+                         in case (if strict then seq childSlots () else ()) of
+                              () -> lambda (bound, childSlots) body
                       SLocalUse (Binder i _) -> case IM.lookup (V.toInt i) slots of
                         Just index -> use index
                         Nothing -> Nothing
@@ -1060,6 +1060,21 @@ packedFileOriginWithDepth strict indexed derived projected initialScope origin o
   let sharedScopes = case initialScope of
         SourceOrigin rank _ _ _ _ -> if projected then Q.canonicalModuleScopes rank tree else emptyScopeOwnerTable
         WrittenOrigin -> emptyScopeOwnerTable
+      ordinaryExpressionText value =
+        if strict
+          then Q.renderKey M.empty (Q.expressionKey Q.inlineScopeKey value)
+          else Q.encodeExpression value
+      pushOriginScope scope localSlots rest outer = case rest of
+        [] -> outer
+        _ -> (scope, localSlots, rest) : outer
+      localBinding expr = case expr of
+        SLocalLet _ _ _ -> True
+        SLocalRec _ _ -> True
+        _ -> False
+      canonicalOriginExpr localSlots scope expr = case scope of
+        SourceOrigin rank env depth types typeDepth ->
+          Q.canonicalScopedExpression (strict, indexed, sharedScopes) derived False localSlots projected [] rank env depth types typeDepth expr
+        WrittenOrigin -> expr
       -- Joining bounded pages releases framed source locations as soon as their
       -- ordinary byte costs have been charged. Keep the initial fields lazy
       -- until all nodes have been admitted.
@@ -1082,396 +1097,389 @@ packedFileOriginWithDepth strict indexed derived projected initialScope origin o
               0 -> "=" : tail
               1 -> "+" : tail
               _ -> if delta == (-1) then "-" : tail else "I" : coordinate delta tail
-      -- Saturate both scan and enter. Returning a partially applied writer
-      -- at each binder retains one native apply frame per lambda.
-      scan scope localSlots outer available items0 chunks0 pages0 slots0 line0 column0 names0 locations0 constructors0 previous0 =
-        let collect budget pending chunks pages slots line column names locations constructors previousInteger =
-              if budget < 0
-                then Nothing
-                else case pending of
-                  [] -> case outer of
-                    (previous, previousSlots, items) : more -> scan previous previousSlots more budget items chunks pages slots line column names locations constructors previousInteger
-                    [] ->
-                      let finalPages = if slots == pageNodes then pages else concatStringList (chunks []) : pages
-                          version = case previousInteger of
-                            Just _ -> "P5"
-                            Nothing -> if M.size constructors == 0 then "P3" else "P4"
-                       in Just (concatStringList (version : header : reverse finalPages))
-                  expr : rest ->
-                    if slots == 0
-                      then
-                        let page = concatStringList (chunks [])
-                         in seq page (collect budget pending id (page : pages) pageNodes line column names locations constructors previousInteger)
-                      else
-                        let next cost emit items = collect (budget - cost) items (compose chunks emit) pages (slots - 1) line column names locations constructors previousInteger
-                            named tag spelling overhead = case positionSymbol spelling names of
-                              (code, bytes, table) ->
-                                collect (budget - overhead - bytes) rest (\tail -> chunks (tag : code : tail)) pages (slots - 1) line column table locations constructors previousInteger
-                            -- An application and its constructor occupy consecutive preorder nodes.
-                            -- Keep the ordinary charge for each and reuse their encoded prefix.
-                            constructor name leading items =
-                              seq
-                                scope
-                                ( let charge = 25 * leading
-                                      withPrefix text = case leading of 0 -> text; 1 -> "a" ++ text; _ -> "aa" ++ text
-                                      emit cost field saved =
-                                        collect
-                                          (budget - charge - cost)
-                                          items
-                                          (\tail -> chunks (field : tail))
-                                          pages
-                                          (slots - leading - 1)
-                                          line
-                                          column
-                                          names
-                                          locations
-                                          saved
-                                          previousInteger
-                                   in case M.lookup compareString name constructors of
-                                        Just (PreparedConstructor cost bare unary binary) ->
-                                          emit cost (case leading of 0 -> bare; 1 -> unary; _ -> binary) constructors
-                                        Nothing ->
-                                          let text = Q.encodeExpression (SConstructor name); cost = stringUtf8Length text
-                                           in if M.size constructors >= 32 || stringLength name > 4096
-                                                then emit cost (withPrefix ("x" ++ Separate.pack [text])) constructors
-                                                else
-                                                  let code = "c" ++ V.at coordinateAlphabet (V.fromInt (M.size constructors))
-                                                      saved = M.insert compareString name (PreparedConstructor cost code ("a" ++ code) ("aa" ++ code)) constructors
-                                                   in emit cost (withPrefix ("C" ++ Separate.pack [name])) saved
-                                )
-                            -- Drop an empty continuation before descending a lambda spine.
-                            enter nested nestedSlots nextBudget items emit remaining = case rest of
-                              [] -> scan nested nestedSlots outer nextBudget items emit pages remaining line column names locations constructors previousInteger
-                              _ -> scan nested nestedSlots ((scope, localSlots, rest) : outer) nextBudget items emit pages remaining line column names locations constructors previousInteger
-                            -- A canonical let may still contain a deep lambda spine.
-                            -- Use the iterative writer with the same inline scope bytes.
-                            ordinary value =
-                              let text =
-                                    if strict
-                                      then Q.renderKey M.empty (Q.expressionKey Q.inlineScopeKey value)
-                                      else Q.encodeExpression value
-                               in next (stringUtf8Length text) (\tail -> "x" : Separate.pack [text] : tail) rest
-                            -- The general writer must choose its page breaks and interned names
-                            -- on the same stream as the spelling-based representation.
-                            canonical written = case scope of
-                              SourceOrigin rank env depth types typeDepth ->
-                                enter
-                                  WrittenOrigin
-                                  IM.empty
-                                  budget
-                                  [Q.canonicalScopedExpression (strict, indexed, sharedScopes) derived False localSlots projected [] rank env depth types typeDepth expr]
-                                  chunks
-                                  slots
-                              WrittenOrigin -> written
-                            localFunction = canonical namedFunction
-                            namedFunction =
-                              collect
-                                budget
-                                (Desugar.namedLocalFunction expr : rest)
-                                chunks
-                                pages
-                                slots
-                                line
-                                column
-                                names
-                                locations
-                                constructors
-                                previousInteger
-                         in case expr of
-                              SLocalLambda (Binder i _) ann b -> case scope of
-                                WrittenOrigin -> namedFunction
-                                SourceOrigin rank env depth types typeDepth ->
-                                  let local = "local:" ++ showInt depth
-                                      fields = Separate.pack [local, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
-                                      child = SourceOrigin rank env (depth + 1) types typeDepth
-                                      childSlots = IM.insert (V.toInt i) local localSlots
-                                      descend = enter child childSlots (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ("l" : fields : tail)) (slots - 1)
-                                   in if strict then seq childSlots descend else descend
-                              SLocalLet _ _ _ -> localFunction
-                              SLocalRec _ _ -> localFunction
-                              SLocalUse (Binder i _) -> case scope of
-                                SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of
-                                  Just name -> named "v" name 10
-                                  Nothing -> ordinary expr
-                                WrittenOrigin -> ordinary expr
-                              SApp f a ->
-                                let single = next 25 ("a" :) (f : a : rest)
-                                    -- The original writer consumes the first application before it
-                                    -- inspects the function. Stay within that page and budget.
-                                    applied prefix spelling overhead = case positionSymbol spelling names of
-                                      (code, bytes, table) ->
-                                        collect
-                                          (budget - 25 - overhead - bytes)
-                                          (a : rest)
-                                          (\tail -> chunks (prefix : code : tail))
-                                          pages
-                                          (slots - 2)
-                                          line
-                                          column
-                                          table
-                                          locations
-                                          constructors
-                                          previousInteger
-                                 in if slots < 2 || budget < 25
-                                      then single
-                                      else case f of
-                                        SApp g b ->
-                                          let args = b : a : rest
-                                              pair =
-                                                collect
-                                                  (budget - 50)
-                                                  (g : args)
-                                                  (\tail -> chunks ("aa" : tail))
-                                                  pages
-                                                  (slots - 2)
-                                                  line
-                                                  column
-                                                  names
-                                                  locations
-                                                  constructors
-                                                  previousInteger
-                                           in if slots < 3 || budget < 50
-                                                then pair
-                                                else case g of
-                                                  SConstructor name -> constructor name 2 args
-                                                  _ -> pair
-                                        SConstructor name -> constructor name 1 (a : rest)
-                                        SVar name ->
-                                          applied
-                                            "av"
-                                            ( case scope of
-                                                WrittenOrigin -> name
-                                                SourceOrigin _ env _ _ _ -> Q.canonicalReference env name
-                                            )
-                                            10
-                                        SLocalUse (Binder i _) -> case scope of
-                                          SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of
-                                            Just name -> applied "av" name 10
-                                            Nothing -> single
-                                          WrittenOrigin -> single
-                                        SGlobal i _ ->
-                                          applied
-                                            "ag"
-                                            ( Q.ordinalToken
-                                                ( case scope of
-                                                    SourceOrigin rank _ _ _ _ -> rank i
-                                                    WrittenOrigin -> i
-                                                )
-                                            )
-                                            10
-                                        SPrimitive p -> applied "ap" (Primitive.primitiveName p) 11
-                                        _ -> single
-                              SLam n ann b -> case scope of
-                                WrittenOrigin ->
-                                  let fields = Separate.pack [n, Q.optional Q.encodeAnnotation ann]
-                                   in next (17 + stringUtf8Length fields) (\tail -> "l" : fields : tail) (b : rest)
-                                SourceOrigin rank env depth types typeDepth ->
-                                  let local = "local:" ++ showInt depth
-                                      binder = if indexed then seq depth ("lexical:" ++ n) else local
-                                      fields = Separate.pack [binder, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
-                                      childEnv = M.insert compareString n local env
-                                      child = SourceOrigin rank childEnv (depth + 1) types typeDepth
-                                      descend = enter child localSlots (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ("l" : fields : tail)) (slots - 1)
-                                   in if strict then seq childEnv descend else descend
-                              SCallSite label span@(SourceSpan pkg mod file sl sc el ec) body ->
-                                let display = case scope of
-                                      SourceOrigin _ _ _ _ _ -> Q.fileSiteLabel derived (\i -> IM.lookup i localSlots) label body
-                                      WrittenOrigin -> label
-                                 in case origin of
-                                      SourceSpan p m f _ _ _ _ ->
-                                        if eqString pkg p && eqString mod m && eqString file f
-                                          then case positionSymbol display names of
-                                            (code, nameBytes, table) ->
-                                              let short = line == sl && sl == el
-                                                  complete tail =
-                                                    let width = coordinate (ec - sc) tail
-                                                        endLine = if short then width else coordinate (el - sl) width
-                                                        startColumn = coordinate (sc - column) endLine
-                                                        startLine = if short then startColumn else coordinate (sl - line) startColumn
-                                                     in (if short then "d" else "D") : code : startLine
-                                                  cost =
-                                                    29
-                                                      + originBytes
-                                                      + nameBytes
-                                                      + positionBytes sl
-                                                      + positionBytes sc
-                                                      + positionBytes el
-                                                      + positionBytes ec
-                                                  next emit known = collect (budget - cost) (body : rest) (compose chunks emit) pages (slots - 1) sl sc table known constructors previousInteger
-                                                  offset = sc - column
-                                                  width = ec - sc
-                                                  -- Only back-references have a one-scalar spelling. Definitions
-                                                  -- include their framed text and always go through the general path.
-                                                  small =
-                                                    short
-                                                      && offset
-                                                      >= (0 - 64)
-                                                      && offset
-                                                      < 64
-                                                      && width
-                                                      >= (0 - 64)
-                                                      && width
-                                                      < 64
-                                                      && stringLength code
-                                                      == 1
-                                                  key = (stringCodeAt code 0 * 128 + offset + 64) * 128 + width + 64
-                                                  -- A resolved leaf immediately following this location has a stable
-                                                  -- code once its spelling is interned. Keep at most one such pair
-                                                  -- per existing location. Binders still supply their current name.
-                                                  reuse cached =
-                                                    let single = next (locationFragment cached :) locations
-                                                        both leafCost fragment withApps saved =
-                                                          let remaining = budget - cost - leafCost
-                                                              resume =
-                                                                collect
-                                                                  remaining
-                                                                  rest
-                                                                  (\tail -> chunks (fragment : tail))
-                                                                  pages
-                                                                  (slots - 2)
-                                                                  sl
-                                                                  sc
-                                                                  table
-                                                                  saved
-                                                                  constructors
-                                                                  previousInteger
-                                                           in if slots < 3 || remaining < 0
-                                                                then resume
-                                                                else case rest of
-                                                                  -- A literal argument follows its function or an earlier argument
-                                                                  -- in preorder. Keep the page boundary and the ordinary node cost.
-                                                                  SIntLit n : more ->
-                                                                    collect
-                                                                      (remaining - integerCost n)
-                                                                      more
-                                                                      (\tail -> chunks (fragment : integerField previousInteger n tail))
-                                                                      pages
-                                                                      (slots - 3)
-                                                                      sl
-                                                                      sc
-                                                                      table
-                                                                      saved
-                                                                      constructors
-                                                                      (Just n)
-                                                                  -- A cached located reference can precede a curried application.
-                                                                  -- Preserve the page and the two ordinary application charges,
-                                                                  -- including the point where the ordinary writer inspects its head.
-                                                                  SApp function argument : more ->
-                                                                    if slots < 4 || remaining < 25
-                                                                      then resume
-                                                                      else case function of
-                                                                        SApp head first ->
-                                                                          let pair =
-                                                                                collect
-                                                                                  (remaining - 50)
-                                                                                  (head : first : argument : more)
-                                                                                  (\tail -> chunks (withApps : tail))
-                                                                                  pages
-                                                                                  (slots - 4)
-                                                                                  sl
-                                                                                  sc
-                                                                                  table
-                                                                                  saved
-                                                                                  constructors
-                                                                                  previousInteger
-                                                                           in if slots < 5 || remaining < 50
-                                                                                then pair
-                                                                                else case head of
-                                                                                  SConstructor _ -> resume
-                                                                                  _ -> pair
-                                                                        _ -> resume
-                                                                  _ -> resume
-                                                        leaf tag spelling overhead = case cached of
-                                                          CachedLocationLeaf _ previous name leafCost field withApps ->
-                                                            if eqString tag previous && eqString spelling name then both leafCost field withApps locations else single
-                                                          CachedLocation site -> case M.lookup compareString spelling table of
-                                                            Nothing -> single
-                                                            Just (leafCode, bytes) ->
-                                                              let leafCost = overhead + bytes
-                                                                  field = concatStringList [site, tag, leafCode]
-                                                                  withApps = field ++ "aa"
-                                                                  saved = IM.insert key (CachedLocationLeaf site tag spelling leafCost field withApps) locations
-                                                               in both leafCost field withApps saved
-                                                     in if slots < 2 || budget < cost
-                                                          then single
-                                                          else case body of
-                                                            SVar name ->
-                                                              leaf
-                                                                "v"
-                                                                ( case scope of
-                                                                    WrittenOrigin -> name
-                                                                    SourceOrigin _ env _ _ _ -> Q.canonicalReference env name
-                                                                )
-                                                                10
-                                                            SLocalUse (Binder i _) -> case scope of
-                                                              SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of
-                                                                Just name -> leaf "v" name 10
-                                                                Nothing -> single
-                                                              WrittenOrigin -> single
-                                                            SPrimitive primitive -> leaf "p" (Primitive.primitiveName primitive) 11
-                                                            SGlobal i _ ->
-                                                              leaf
-                                                                "g"
-                                                                ( Q.ordinalToken
-                                                                    ( case scope of
-                                                                        SourceOrigin rank _ _ _ _ -> rank i
-                                                                        WrittenOrigin -> i
-                                                                    )
-                                                                )
-                                                                10
-                                                            _ -> single
-                                               in if not small
-                                                    then next complete locations
-                                                    else case IM.lookup key locations of
-                                                      Just cached -> reuse cached
-                                                      Nothing ->
-                                                        if IM.size locations >= 256
-                                                          then next complete locations
-                                                          else
-                                                            let fragment = concatStringList (complete [])
-                                                             in next (fragment :) (IM.insert key (CachedLocation fragment) locations)
+      -- Keep a single flat self-recursive writer so every branch tail-calls
+      -- directly without duplicating nested captures or forcing lazy thunks.
+      collect scope localSlots outer budget pending chunks pages slots line column names locations constructors previousInteger =
+        if budget < 0
+          then Nothing
+          else case pending of
+            [] -> case outer of
+              (previous, previousSlots, items) : more -> collect previous previousSlots more budget items chunks pages slots line column names locations constructors previousInteger
+              [] ->
+                let finalPages = if slots == pageNodes then pages else concatStringList (chunks []) : pages
+                    version = case previousInteger of
+                      Just _ -> "P5"
+                      Nothing -> if M.size constructors == 0 then "P3" else "P4"
+                 in Just (concatStringList (version : header : reverse finalPages))
+            expr : rest ->
+              if slots == 0
+                then
+                  let page = concatStringList (chunks [])
+                   in seq page (collect scope localSlots outer budget pending id (page : pages) pageNodes line column names locations constructors previousInteger)
+                else
+                  let next cost emit items = collect scope localSlots outer (budget - cost) items (compose chunks emit) pages (slots - 1) line column names locations constructors previousInteger
+                      named tag spelling overhead = case positionSymbol spelling names of
+                        (code, bytes, table) ->
+                          collect scope localSlots outer (budget - overhead - bytes) rest (\tail -> chunks (tag : code : tail)) pages (slots - 1) line column table locations constructors previousInteger
+                      -- An application and its constructor occupy consecutive preorder nodes.
+                      -- Keep the ordinary charge for each and reuse their encoded prefix.
+                      constructor name leading items =
+                        seq
+                          scope
+                          ( let charge = 25 * leading
+                                withPrefix text = case leading of 0 -> text; 1 -> "a" ++ text; _ -> "aa" ++ text
+                                emit cost field saved =
+                                  collect
+                                    scope
+                                    localSlots
+                                    outer
+                                    (budget - charge - cost)
+                                    items
+                                    (\tail -> chunks (field : tail))
+                                    pages
+                                    (slots - leading - 1)
+                                    line
+                                    column
+                                    names
+                                    locations
+                                    saved
+                                    previousInteger
+                             in case M.lookup compareString name constructors of
+                                  Just (PreparedConstructor cost bare unary binary) ->
+                                    emit cost (case leading of 0 -> bare; 1 -> unary; _ -> binary) constructors
+                                  Nothing ->
+                                    let text = Q.encodeExpression (SConstructor name); cost = stringUtf8Length text
+                                     in if M.size constructors >= 32 || stringLength name > 4096
+                                          then emit cost (withPrefix ("x" ++ Separate.pack [text])) constructors
                                           else
-                                            let fields = Separate.pack [display, Q.encodeSourceSpan span]
-                                             in next (20 + stringUtf8Length fields) (\tail -> "S" : fields : tail) (body : rest)
-                              SVar n ->
-                                named
-                                  "v"
-                                  ( case scope of
-                                      WrittenOrigin -> n
-                                      SourceOrigin _ env _ _ _ -> Q.canonicalReference env n
-                                  )
-                                  10
-                              SGlobal i _ ->
-                                named
-                                  "g"
-                                  ( Q.ordinalToken
+                                            let code = "c" ++ V.at coordinateAlphabet (V.fromInt (M.size constructors))
+                                                saved = M.insert compareString name (PreparedConstructor cost code ("a" ++ code) ("aa" ++ code)) constructors
+                                             in emit cost (withPrefix ("C" ++ Separate.pack [name])) saved
+                          )
+                      -- Force the continuation only when entering a child scope.
+                      -- Calls that resume collect must stay in tail position even
+                      -- when the native compiler does not inline a local helper.
+                      nextOuter = pushOriginScope scope localSlots rest outer
+                      -- Keep ordinary small so it inlines into collect without
+                      -- allocating a thunk or non-tail helper frame per node.
+                      ordinary value =
+                        let text = ordinaryExpressionText value
+                         in next (stringUtf8Length text) (\tail -> "x" : Separate.pack [text] : tail) rest
+                   in case expr of
+                        SLocalLambda (Binder i _) ann b -> case scope of
+                          WrittenOrigin -> collect scope localSlots outer budget (Desugar.namedLocalFunction expr : rest) chunks pages slots line column names locations constructors previousInteger
+                          SourceOrigin rank env depth types typeDepth ->
+                            let local = "local:" ++ showInt depth
+                                fields = Separate.pack [local, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
+                                child = SourceOrigin rank env (depth + 1) types typeDepth
+                                childSlots = IM.insert (V.toInt i) local localSlots
+                             in case (if strict then seq childSlots () else ()) of
+                                  () -> seq nextOuter (collect child childSlots nextOuter (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ("l" : fields : tail)) pages (slots - 1) line column names locations constructors previousInteger)
+                        SLocalUse (Binder i _) -> case scope of
+                          SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of
+                            Just name -> named "v" name 10
+                            Nothing -> ordinary expr
+                          WrittenOrigin -> ordinary expr
+                        SApp f a ->
+                          let single = next 25 ("a" :) (f : a : rest)
+                              -- The original writer consumes the first application before it
+                              -- inspects the function. Stay within that page and budget.
+                              applied prefix spelling overhead = case positionSymbol spelling names of
+                                (code, bytes, table) ->
+                                  collect
+                                    scope
+                                    localSlots
+                                    outer
+                                    (budget - 25 - overhead - bytes)
+                                    (a : rest)
+                                    (\tail -> chunks (prefix : code : tail))
+                                    pages
+                                    (slots - 2)
+                                    line
+                                    column
+                                    table
+                                    locations
+                                    constructors
+                                    previousInteger
+                           in if slots < 2 || budget < 25
+                                then single
+                                else case f of
+                                  SApp g b ->
+                                    let args = b : a : rest
+                                        pair =
+                                          collect
+                                            scope
+                                            localSlots
+                                            outer
+                                            (budget - 50)
+                                            (g : args)
+                                            (\tail -> chunks ("aa" : tail))
+                                            pages
+                                            (slots - 2)
+                                            line
+                                            column
+                                            names
+                                            locations
+                                            constructors
+                                            previousInteger
+                                     in if slots < 3 || budget < 50
+                                          then pair
+                                          else case g of
+                                            SConstructor name -> constructor name 2 args
+                                            _ -> pair
+                                  SConstructor name -> constructor name 1 (a : rest)
+                                  SVar name ->
+                                    applied
+                                      "av"
                                       ( case scope of
-                                          SourceOrigin rank _ _ _ _ -> rank i
-                                          WrittenOrigin -> i
+                                          WrittenOrigin -> name
+                                          SourceOrigin _ env _ _ _ -> Q.canonicalReference env name
                                       )
-                                  )
-                                  10
-                              SConstructor name -> constructor name 0 rest
-                              SPrimitive p -> named "p" (Primitive.primitiveName p) 11
-                              -- The previous literal follows preorder across page and scope boundaries.
-                              -- Modular subtraction is reversible across both signed Int endpoints.
-                              -- Charge its ordinary decimal field before admitting the next node.
-                              SIntLit n ->
-                                collect
-                                  (budget - integerCost n)
-                                  rest
-                                  (compose chunks (integerField previousInteger n))
-                                  pages
-                                  (slots - 1)
-                                  line
-                                  column
-                                  names
-                                  locations
-                                  constructors
-                                  (Just n)
-                              _ -> canonical (ordinary expr)
-         in collect available items0 chunks0 pages0 slots0 line0 column0 names0 locations0 constructors0 previous0
-   in scan initialScope IM.empty [] initialBudget [tree] id [] pageNodes 0 0 M.empty IM.empty M.empty Nothing
+                                      10
+                                  SLocalUse (Binder i _) -> case scope of
+                                    SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of
+                                      Just name -> applied "av" name 10
+                                      Nothing -> single
+                                    WrittenOrigin -> single
+                                  SGlobal i _ ->
+                                    applied
+                                      "ag"
+                                      ( Q.ordinalToken
+                                          ( case scope of
+                                              SourceOrigin rank _ _ _ _ -> rank i
+                                              WrittenOrigin -> i
+                                          )
+                                      )
+                                      10
+                                  SPrimitive p -> applied "ap" (Primitive.primitiveName p) 11
+                                  _ -> single
+                        SLam n ann b -> case scope of
+                          WrittenOrigin ->
+                            let fields = Separate.pack [n, Q.optional Q.encodeAnnotation ann]
+                             in next (17 + stringUtf8Length fields) (\tail -> "l" : fields : tail) (b : rest)
+                          SourceOrigin rank env depth types typeDepth ->
+                            let local = "local:" ++ showInt depth
+                                binder = if indexed then seq depth ("lexical:" ++ n) else local
+                                fields = Separate.pack [binder, Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)]
+                                childEnv = M.insert compareString n local env
+                                child = SourceOrigin rank childEnv (depth + 1) types typeDepth
+                             in case (if strict then seq childEnv () else ()) of
+                                  () -> seq nextOuter (collect child localSlots nextOuter (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ("l" : fields : tail)) pages (slots - 1) line column names locations constructors previousInteger)
+                        SCallSite label span@(SourceSpan pkg mod file sl sc el ec) body ->
+                          let display = case scope of
+                                SourceOrigin _ _ _ _ _ -> Q.fileSiteLabel derived (\i -> IM.lookup i localSlots) label body
+                                WrittenOrigin -> label
+                           in case origin of
+                                SourceSpan p m f _ _ _ _ ->
+                                  if eqString pkg p && eqString mod m && eqString file f
+                                    then case positionSymbol display names of
+                                      (code, nameBytes, table) ->
+                                        let short = line == sl && sl == el
+                                            complete tail =
+                                              let width = coordinate (ec - sc) tail
+                                                  endLine = if short then width else coordinate (el - sl) width
+                                                  startColumn = coordinate (sc - column) endLine
+                                                  startLine = if short then startColumn else coordinate (sl - line) startColumn
+                                               in (if short then "d" else "D") : code : startLine
+                                            cost =
+                                              29
+                                                + originBytes
+                                                + nameBytes
+                                                + positionBytes sl
+                                                + positionBytes sc
+                                                + positionBytes el
+                                                + positionBytes ec
+                                            next emit known = collect scope localSlots outer (budget - cost) (body : rest) (compose chunks emit) pages (slots - 1) sl sc table known constructors previousInteger
+                                            offset = sc - column
+                                            width = ec - sc
+                                            -- Only back-references have a one-scalar spelling. Definitions
+                                            -- include their framed text and always go through the general path.
+                                            small =
+                                              short
+                                                && offset
+                                                >= (0 - 64)
+                                                && offset
+                                                < 64
+                                                && width
+                                                >= (0 - 64)
+                                                && width
+                                                < 64
+                                                && stringLength code
+                                                == 1
+                                            key = (stringCodeAt code 0 * 128 + offset + 64) * 128 + width + 64
+                                            -- A resolved leaf immediately following this location has a stable
+                                            -- code once its spelling is interned. Keep at most one such pair
+                                            -- per existing location. Binders still supply their current name.
+                                            reuse cached =
+                                              let single = next (locationFragment cached :) locations
+                                                  both leafCost fragment withApps saved =
+                                                    let remaining = budget - cost - leafCost
+                                                        resume =
+                                                          collect
+                                                            scope
+                                                            localSlots
+                                                            outer
+                                                            remaining
+                                                            rest
+                                                            (\tail -> chunks (fragment : tail))
+                                                            pages
+                                                            (slots - 2)
+                                                            sl
+                                                            sc
+                                                            table
+                                                            saved
+                                                            constructors
+                                                            previousInteger
+                                                     in if slots < 3 || remaining < 0
+                                                          then resume
+                                                          else case rest of
+                                                            -- A literal argument follows its function or an earlier argument
+                                                            -- in preorder. Keep the page boundary and the ordinary node cost.
+                                                            SIntLit n : more ->
+                                                              collect
+                                                                scope
+                                                                localSlots
+                                                                outer
+                                                                (remaining - integerCost n)
+                                                                more
+                                                                (\tail -> chunks (fragment : integerField previousInteger n tail))
+                                                                pages
+                                                                (slots - 3)
+                                                                sl
+                                                                sc
+                                                                table
+                                                                saved
+                                                                constructors
+                                                                (Just n)
+                                                            -- A cached located reference can precede a curried application.
+                                                            -- Preserve the page and the two ordinary application charges,
+                                                            -- including the point where the ordinary writer inspects its head.
+                                                            SApp function argument : more ->
+                                                              if slots < 4 || remaining < 25
+                                                                then resume
+                                                                else case function of
+                                                                  SApp head first ->
+                                                                    let pair =
+                                                                          collect
+                                                                            scope
+                                                                            localSlots
+                                                                            outer
+                                                                            (remaining - 50)
+                                                                            (head : first : argument : more)
+                                                                            (\tail -> chunks (withApps : tail))
+                                                                            pages
+                                                                            (slots - 4)
+                                                                            sl
+                                                                            sc
+                                                                            table
+                                                                            saved
+                                                                            constructors
+                                                                            previousInteger
+                                                                     in if slots < 5 || remaining < 50
+                                                                          then pair
+                                                                          else case head of
+                                                                            SConstructor _ -> resume
+                                                                            _ -> pair
+                                                                  _ -> resume
+                                                            _ -> resume
+                                                  leaf tag spelling overhead = case cached of
+                                                    CachedLocationLeaf _ previous name leafCost field withApps ->
+                                                      if eqString tag previous && eqString spelling name then both leafCost field withApps locations else single
+                                                    CachedLocation site -> case M.lookup compareString spelling table of
+                                                      Nothing -> single
+                                                      Just (leafCode, bytes) ->
+                                                        let leafCost = overhead + bytes
+                                                            field = concatStringList [site, tag, leafCode]
+                                                            withApps = field ++ "aa"
+                                                            saved = IM.insert key (CachedLocationLeaf site tag spelling leafCost field withApps) locations
+                                                         in both leafCost field withApps saved
+                                               in if slots < 2 || budget < cost
+                                                    then single
+                                                    else case body of
+                                                      SVar name ->
+                                                        leaf
+                                                          "v"
+                                                          ( case scope of
+                                                              WrittenOrigin -> name
+                                                              SourceOrigin _ env _ _ _ -> Q.canonicalReference env name
+                                                          )
+                                                          10
+                                                      SLocalUse (Binder i _) -> case scope of
+                                                        SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of
+                                                          Just name -> leaf "v" name 10
+                                                          Nothing -> single
+                                                        WrittenOrigin -> single
+                                                      SPrimitive primitive -> leaf "p" (Primitive.primitiveName primitive) 11
+                                                      SGlobal i _ ->
+                                                        leaf
+                                                          "g"
+                                                          ( Q.ordinalToken
+                                                              ( case scope of
+                                                                  SourceOrigin rank _ _ _ _ -> rank i
+                                                                  WrittenOrigin -> i
+                                                              )
+                                                          )
+                                                          10
+                                                      _ -> single
+                                         in if not small
+                                              then next complete locations
+                                              else case IM.lookup key locations of
+                                                Just cached -> reuse cached
+                                                Nothing ->
+                                                  if IM.size locations >= 256
+                                                    then next complete locations
+                                                    else
+                                                      let fragment = concatStringList (complete [])
+                                                       in next (fragment :) (IM.insert key (CachedLocation fragment) locations)
+                                    else
+                                      let fields = Separate.pack [display, Q.encodeSourceSpan span]
+                                       in next (20 + stringUtf8Length fields) (\tail -> "S" : fields : tail) (body : rest)
+                        SVar n ->
+                          named
+                            "v"
+                            ( case scope of
+                                WrittenOrigin -> n
+                                SourceOrigin _ env _ _ _ -> Q.canonicalReference env n
+                            )
+                            10
+                        SGlobal i _ ->
+                          named
+                            "g"
+                            ( Q.ordinalToken
+                                ( case scope of
+                                    SourceOrigin rank _ _ _ _ -> rank i
+                                    WrittenOrigin -> i
+                                )
+                            )
+                            10
+                        SConstructor name -> constructor name 0 rest
+                        SPrimitive p -> named "p" (Primitive.primitiveName p) 11
+                        -- The previous literal follows preorder across page and scope boundaries.
+                        -- Modular subtraction is reversible across both signed Int endpoints.
+                        -- Charge its ordinary decimal field before admitting the next node.
+                        SIntLit n ->
+                          collect
+                            scope
+                            localSlots
+                            outer
+                            (budget - integerCost n)
+                            rest
+                            (compose chunks (integerField previousInteger n))
+                            pages
+                            (slots - 1)
+                            line
+                            column
+                            names
+                            locations
+                            constructors
+                            (Just n)
+                        _ -> case scope of
+                          SourceOrigin _ _ _ _ _ -> seq nextOuter (collect WrittenOrigin IM.empty nextOuter budget [canonicalOriginExpr localSlots scope expr] chunks pages slots line column names locations constructors previousInteger)
+                          WrittenOrigin ->
+                            if localBinding expr
+                              then collect scope localSlots outer budget (Desugar.namedLocalFunction expr : rest) chunks pages slots line column names locations constructors previousInteger
+                              else ordinary expr
+   in collect initialScope IM.empty [] initialBudget [tree] id [] pageNodes 0 0 M.empty IM.empty M.empty Nothing
 
 matchingSourceMembers original lowered = case (original, lowered) of
   ([(name, annotation, body)], [(other, next, candidate)]) ->
