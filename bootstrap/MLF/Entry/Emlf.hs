@@ -240,7 +240,7 @@ compileCratePlanCheckedCommand cliNoInc cliVerify plan file prefix =
 compileCrateLLVMCommand noIncremental verifyAll arguments = case stripCheckedFlags noIncremental verifyAll arguments of
   Left message -> fatal message
   Right (cliNoInc, cliVerify, rest) ->
-    crateLLVMArguments (compileCrateLLVMInSession cliNoInc CrateSession.freshSession cliVerify) rest
+    crateLLVMArguments (compileCrateLLVMInSession cliNoInc Nothing cliVerify) rest
 
 compileCratePlanCommand noIncremental verifyAll plan rest =
   if invalidCheckedPlanArg plan
@@ -248,15 +248,7 @@ compileCratePlanCommand noIncremental verifyAll plan rest =
     else case stripNoIncremental noIncremental rest of
       Left message -> fatal message
       Right (cliNoInc, cleanRest) ->
-        crateLLVMArguments
-          ( \file prefix report -> do
-              mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc verifyAll) requireResult
-              result <- CrateSession.loadPlanWithMode mode True verifyAll Prepared.installCompilerPrelude plan
-              case result of
-                Left message -> fatal message
-                Right session -> compileCrateLLVMInSession cliNoInc session verifyAll file prefix report
-          )
-          cleanRest
+        crateLLVMArguments (compileCrateLLVMInSession cliNoInc (Just plan) verifyAll) cleanRest
 
 data CrateEmission = DirectLLVM | CachedLLVM String String | NativeLLVM NativeCommand.Plan String
 
@@ -278,16 +270,24 @@ requireResult result = case result of
   Left message -> fatal message
   Right value -> ioReturn value
 
-compileCrateLLVMInSession cliNoInc session verifyAll file prefix emission = do
+compileCrateLLVMInSession cliNoInc steps verifyAll file prefix emission = do
   mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc verifyAll) requireResult
-  compiled <- ioBind (CrateSession.compileInSessionWithMode mode session verifyAll Prepared.installCompilerPrelude file prefix) requireResult
+  profilePath <- case emission of
+    DirectLLVM -> getEnv "MLF_CRATE_PROFILE"
+    _ -> ioReturn ""
+  let outputs = case emission of
+        DirectLLVM -> [profilePath]
+        CachedLLVM _ report -> [report]
+        NativeLLVM _ report -> [report]
+  (session, compiled) <- ioBind (CrateSession.compileForEmit mode CrateSession.freshSession verifyAll Prepared.installCompilerPrelude steps file prefix outputs) requireResult
   let retained = CrateSession.sessionObjects session
       strictRows = Prepared.compiledStrictFields compiled
       newtypeRows = Prepared.compiledNewtypes compiled
       link = ioBind (Prepared.linkCompiledCrateRetaining retained compiled) requireResult
   case emission of
     DirectLLVM -> do
-      path <- getEnv "MLF_CRATE_PROFILE"
+      -- Both error and success paths use the exact preflighted destination.
+      let path = profilePath
       if eqString path ""
         then do checked <- link; printLLVM (emitExecutableWithFacts strictRows newtypeRows checked)
         else do
@@ -341,17 +341,10 @@ emitLLVMStage noIncremental verifyAll arguments = case stripCheckedFlags noIncre
 
 emitCheckedLibrary cliNoInc spec prefix request report = do
   mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc False) requireResult
-  NativeCommand.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <- NativeCommand.libraryRequest request
-  compiled <-
+  parsed@(NativeCommand.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables) <- NativeCommand.libraryRequest request
+  (_, compiled) <-
     ioBind
-      ( CrateSession.compileInSessionWithMode
-          mode
-          CrateSession.freshSession
-          False
-          Prepared.installCompilerPrelude
-          spec
-          prefix
-      )
+      (CrateSession.compileForEmit mode CrateSession.freshSession False Prepared.installCompilerPrelude Nothing spec prefix (NativeCommand.libraryOutputs parsed report))
       requireResult
   metadata <- canonicalPath (prefix ++ ".mlfci")
   let root = CrateSession.compiledObject compiled

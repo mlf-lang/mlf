@@ -47,6 +47,9 @@ module Bootstrap.CrateSession
     loadPlanWithMode,
     compileInSession,
     compileInSessionWithMode,
+    compileForEmit,
+    canonicalTargetPath,
+    sameTargetName,
     sessionObjects,
     QueryStorage (..),
     SourceRoot,
@@ -227,7 +230,8 @@ compilerImageDigest = ioBind getExecutablePath fileDigest
 -- metadata path. The artifact readers still validate the current bytes.
 data CompilationSession
   = FreshSession
-  | RetainedSession PlanInputs (Map String Artifact.CrateObject) (STArray IOWorld (Map String Artifact.DependencyReceipt))
+  | -- Keep the plan as a protected input, never a lock or an output lease.
+    RetainedSession [String] PlanInputs (Map String Artifact.CrateObject) (STArray IOWorld (Map String Artifact.DependencyReceipt))
 
 freshSession = FreshSession
 
@@ -236,12 +240,12 @@ newRetainedSession = do
   compiler <- compilerImageDigest
   prelude <- Artifact.newPlanPrelude
   receipts <- stToIO (newSTArray 1 M.empty)
-  ioReturn (RetainedSession (PlanInputs compiler M.empty prelude) M.empty receipts)
+  ioReturn (RetainedSession [] (PlanInputs compiler M.empty prelude) M.empty receipts)
 
 recordCompiled :: Bool -> CompilationSession -> String -> CompiledCrate -> IO CompilationSession
 recordCompiled retainObject session metadataPath compiled = case session of
   FreshSession -> ioReturn FreshSession
-  RetainedSession (PlanInputs compiler headers prelude) objects receipts -> do
+  RetainedSession plans (PlanInputs compiler headers prelude) objects receipts -> do
     present <- fileExists metadataPath
     if not present
       then ioReturn session
@@ -260,23 +264,23 @@ recordCompiled retainObject session metadataPath compiled = case session of
                   nextHeaders
                   ( seq
                       nextObjects
-                      (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) nextObjects receipts))
+                      (ioReturn (RetainedSession plans (PlanInputs compiler nextHeaders prelude) nextObjects receipts))
                   )
 
 recordPublishedMetadata :: CompilationSession -> String -> Artifact.PublishedMetadata -> IO CompilationSession
 recordPublishedMetadata session metadataPath header = case session of
   FreshSession -> ioReturn FreshSession
-  RetainedSession (PlanInputs compiler headers prelude) objects receipts -> do
+  RetainedSession plans (PlanInputs compiler headers prelude) objects receipts -> do
     present <- fileExists metadataPath
     if not present
       then ioReturn session
       else do
         path <- canonicalPath metadataPath
         let nextHeaders = M.insert compareString path header headers
-        seq nextHeaders (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) objects receipts))
+        seq nextHeaders (ioReturn (RetainedSession plans (PlanInputs compiler nextHeaders prelude) objects receipts))
 
 sessionObjects FreshSession = M.empty
-sessionObjects (RetainedSession _ objects _) = objects
+sessionObjects (RetainedSession _ _ objects _) = objects
 
 -- Keep the last canonical public metadata encoding of each dependency
 -- only in this plan. The ID locates a candidate. The artifact writer
@@ -313,9 +317,55 @@ compileInSessionWithMode ::
   String ->
   IO (Either String CompiledCrate)
 compileInSessionWithMode mode session verifyAll install file prefix =
-  compileStep Ordinary mode session verifyAll install (Step file prefix)
+  compileStep noOutputs Ordinary mode session verifyAll install (Step file prefix)
+
+-- Only paths cross a step boundary. A plan is decoded once before any
+-- checked writer runs, including when the root emits native code.
+-- All public locks, checked destinations and post-compile writers are
+-- known up front. Private lock names become known as specs are loaded.
+-- Keep only their names, never a handle or a snapshot of file identity.
+data OutputGuard = OutputGuard [String] [String] [String] (Maybe (STArray IOWorld [String]))
+
+noOutputs = OutputGuard [] [] [] Nothing
+
+resolvedQs :: Maybe (STArray IOWorld [String]) -> IO [String]
+resolvedQs Nothing = ioReturn []
+resolvedQs (Just slot) = stToIO (readSTArray slot 0)
+
+rememberQ :: Maybe (STArray IOWorld [String]) -> String -> IO ()
+rememberQ Nothing _ = ioReturn ()
+rememberQ (Just slot) path = do
+  paths <- stToIO (readSTArray slot 0)
+  if elem eqString path paths then ioReturn () else stToIO (writeSTArray slot 0 (path : paths))
+
+compileForEmit ::
+  IncrementalMode ->
+  CompilationSession ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  Maybe String ->
+  String ->
+  String ->
+  [String] ->
+  IO (Either String (CompilationSession, CompiledCrate))
+compileForEmit mode session verify install plan file prefix outputs = do
+  active <- case plan of
+    Nothing -> prepareOutputs mode [prefix] outputs (\guard -> ioReturn (Right (session, guard)))
+    Just path -> loadPlanWithPolicy Ordinary mode True verify install path [prefix] outputs
+  case active of
+    Left message -> ioReturn (Left message)
+    Right (current, guard) -> do
+      result <- compileStep guard Ordinary mode current verify install (Step file prefix)
+      case result of
+        Left message -> ioReturn (Left message)
+        Right compiled -> do
+          -- P now exists. Follow aliases again before giving *any* output
+          -- writer the checked result, including unsupported/profile paths.
+          checked <- checkOutputs guard
+          ioReturn (mapEither (\_ -> (current, compiled)) checked)
 
 compileStep ::
+  OutputGuard ->
   ReusePolicy ->
   IncrementalMode ->
   CompilationSession ->
@@ -323,9 +373,9 @@ compileStep ::
   (String -> IO (Either String String)) ->
   Step ->
   IO (Either String CompiledCrate)
-compileStep policy mode session = case session of
-  FreshSession -> compileSpecFileRetainedForWithMode policy mode Artifact.makeOpenObject Nothing
-  RetainedSession inputs _ receipts -> compileSpecFileRetainedForWithMode policy mode (makeRetainedObject receipts) (Just inputs)
+compileStep guard policy mode session = case session of
+  FreshSession -> compileSpecFileRetainedForWithMode guard policy mode [] Artifact.makeOpenObject Nothing
+  RetainedSession plans inputs _ receipts -> compileSpecFileRetainedForWithMode guard policy mode plans (makeRetainedObject receipts) (Just inputs)
 
 runCheckedFile ::
   IncrementalMode ->
@@ -336,7 +386,7 @@ runCheckedFile ::
   IO (Either String ())
 runCheckedFile mode verifyAll install file prefix = do
   policy <- reusePolicy mode verifyAll
-  result <- compileStep policy mode freshSession verifyAll install (Step file prefix)
+  result <- compileStep noOutputs policy mode freshSession verifyAll install (Step file prefix)
   ioReturn (mapEither (\_ -> ()) result)
 
 runCheckedPlan ::
@@ -349,11 +399,11 @@ runCheckedPlan ::
   IO (Either String ())
 runCheckedPlan mode verifyAll install plan file prefix = do
   policy <- reusePolicy mode verifyAll
-  loaded <- loadPlanWithPolicy policy mode False verifyAll install plan
+  loaded <- loadPlanWithPolicy policy mode False verifyAll install plan [prefix] []
   case loaded of
     Left message -> ioReturn (Left message)
-    Right session -> do
-      result <- compileStep policy mode session verifyAll install (Step file prefix)
+    Right (session, guard) -> do
+      result <- compileStep guard policy mode session verifyAll install (Step file prefix)
       ioReturn (mapEither (\_ -> ()) result)
 
 loadPlan ::
@@ -377,7 +427,9 @@ loadPlanWithMode ::
   (String -> IO (Either String String)) ->
   String ->
   IO (Either String CompilationSession)
-loadPlanWithMode = loadPlanWithPolicy Ordinary
+loadPlanWithMode mode retainObjects verifyAll install path = do
+  loaded <- loadPlanWithPolicy Ordinary mode retainObjects verifyAll install path [] []
+  ioReturn (mapEither fst loaded)
 
 loadPlanWithPolicy ::
   ReusePolicy ->
@@ -386,22 +438,31 @@ loadPlanWithPolicy ::
   Bool ->
   (String -> IO (Either String String)) ->
   String ->
-  IO (Either String CompilationSession)
-loadPlanWithPolicy policy mode retainObjects verifyAll install path =
+  [String] ->
+  [String] ->
+  IO (Either String (CompilationSession, OutputGuard))
+loadPlanWithPolicy policy mode retainObjects verifyAll install path roots outputs =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
       decoded <- readPlanEntries path
       case decoded of
         Left message -> ioReturn (Left message)
-        Right entries -> do
-          compiler <-
-            if isNonIncremental mode && not retainObjects
-              then ioReturn ""
-              else compilerImageDigest
-          prelude <- Artifact.newPlanPrelude
-          receipts <- stToIO (newSTArray 1 M.empty)
-          loadPlanEntries policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+        Right entries ->
+          prepareOutputs
+            mode
+            (append roots (map (\(Step _ prefix) -> prefix) entries))
+            outputs
+            ( \guard -> do
+                compiler <-
+                  if isNonIncremental mode && not retainObjects
+                    then ioReturn ""
+                    else compilerImageDigest
+                prelude <- Artifact.newPlanPrelude
+                receipts <- stToIO (newSTArray 1 M.empty)
+                loaded <- loadPlanEntries guard [path] policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+                ioReturn (mapEither (\session -> (session, guard)) loaded)
+            )
 
 readPlanEntries :: String -> IO (Either String [Step])
 readPlanEntries path = do
@@ -430,12 +491,12 @@ planEntries contents = do
         rows
     _ -> Left "invalid crate plan"
 
-loadPlanEntries policy mode retainObjects verifyAll install compiler prelude receipts headers objects entries =
-  let session = RetainedSession (PlanInputs compiler headers prelude) objects receipts
+loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler prelude receipts headers objects entries =
+  let session = RetainedSession plans (PlanInputs compiler headers prelude) objects receipts
    in case entries of
         [] -> ioReturn (Right session)
         step@(Step _ prefix) : rest -> do
-          result <- compileStep policy mode session verifyAll install step
+          result <- compileStep guard policy mode session verifyAll install step
           case result of
             Left message -> ioReturn (Left message)
             Right compiled -> case compiledMetadata compiled of
@@ -452,6 +513,8 @@ loadPlanEntries policy mode retainObjects verifyAll install compiler prelude rec
                   ( seq
                       nextObjects
                       ( loadPlanEntries
+                          guard
+                          plans
                           policy
                           mode
                           retainObjects
@@ -525,9 +588,9 @@ compileSourcesRetainedLoading load = compileSourcesRetainedWith (withPreludeLoad
 
 compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Artifact.makeOpenObject Nothing Artifact.contractRows
 
-compileSourcesRetainedUsingPlan = compileSourcesRetainedUsingPlanWithMode Incremental
+compileSourcesRetainedUsingPlan = compileSourcesRetainedUsingPlanWithMode noOutputs Incremental []
 
-compileSourcesRetainedUsingPlanWithMode mode makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
+compileSourcesRetainedUsingPlanWithMode guard mode paths makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
@@ -544,7 +607,8 @@ compileSourcesRetainedUsingPlanWithMode mode makeObject planInputs contractsFor 
         Left message -> ioReturn (Left message)
         Right (updated, rows, prepared) ->
           do
-            result <- compileGraphSourcesWithMode mode makeObject planInputs verifyAll updated rows prepared prefix
+            let inputs = append paths (append (map snd (Crate.specSources updated)) (concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
+            result <- compileGraphSourcesWithMode guard mode inputs makeObject planInputs verifyAll updated rows prepared prefix
             case result of
               Left message ->
                 let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) (Artifact.contractInterfaces rows) sources (fileModules prepared)
@@ -655,13 +719,22 @@ withSourceQueries storage use =
         if not created
           then unavailable "cannot create source query cache"
           else do
-            reply <- processSupervisor ("MLF-PROCESS-1\0acquire-file-lock\0" ++ directory ++ "/.lock" ++ stringFromCode 0)
-            if stringLength reply < 4 || not (eqString (stringSlice reply 0 2) "0\0")
-              then unavailable "cannot acquire source query cache lock"
-              else
+            -- A traversable cache need not be listable. Treat an unknown
+            -- kind as unavailable, never as permission to create a file.
+            let lockPath = directory ++ "/.lock"
+            kind <- pathKind lockPath
+            acquired <- case kind of
+              Right "missing" -> requestLock lockPath
+              Right "regular" -> do
+                empty <- emptyLock lockPath
+                if empty then requestLock lockPath else ioReturn Nothing
+              _ -> ioReturn Nothing
+            case acquired of
+              Nothing -> unavailable "cannot acquire source query cache lock"
+              Just lock ->
                 runLockedQueries
                   (QueryGraph.openPrepared graph)
-                  (readInt (stringSlice reply 2 (stringLength reply - 3)))
+                  lock
                   Nothing
                   sourceStorageError
                   use
@@ -670,21 +743,336 @@ withSourceQueries storage use =
         FileQueries path -> disk False path
         DefaultFileQueries path -> disk True path
 
-runLockedQueries begin lock planInputs storageError use = do
-  result <-
-    catchIOError
-      ( do
-          compiler <- case planInputs of
-            Nothing -> compilerImageDigest
-            Just (PlanInputs image _ _) ->
-              if eqString image "" then compilerImageDigest else ioReturn image
-          if Query.validSourceContextDigest compiler
-            then use begin compiler
-            else ioReturn (Left (storageError "cannot fingerprint query graph compiler"))
+-- The supervisor reports open/lock failures as data. A failing host
+-- primitive is not necessarily an IOError caught by catchIOError.
+requestLock :: String -> IO (Maybe Int)
+requestLock path =
+  if Host.hasNul path 0
+    then ioReturn Nothing
+    else do
+      reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "acquire-file-lock", path])
+      let size = stringLength reply
+          width = size - 3
+          field = stringSlice reply 2 width
+      if width
+        > 0
+        && width
+        <= 19
+        && eqString (stringSlice reply 0 2) "0\0"
+        && stringCodeAt reply (size - 1)
+        == 0
+        && Separate.digitEnd field 0
+        == width
+        && (width < 19 || compareString field "9223372036854775807" <= 0)
+        && eqString (showInt (readInt field)) field
+        then ioReturn (Just (readInt field))
+        else ioReturn Nothing
+
+-- A successful acquisition has one owner. Close once, including on Left.
+-- An inner cleanup error must still return through the outer cleanup.
+withHeldLock :: forall a. Int -> (String -> String) -> IO (Either String a) -> IO (Either String a)
+withHeldLock lock storageError action = do
+  let failed err = storageError (textFromChars (ioeGetErrorString err))
+  result <- catchIOError action (\err -> ioReturn (Left (failed err)))
+  released <- catchIOError (ioBind (releaseFileLock lock) (\_ -> ioReturn Nothing)) (\err -> ioReturn (Just (failed err)))
+  ioReturn
+    ( case released of
+        Nothing -> result
+        Just cleanup -> case result of
+          Left message -> Left (message ++ "\n" ++ cleanup)
+          Right _ -> Left cleanup
+    )
+
+runLockedQueries begin lock planInputs storageError use =
+  withHeldLock
+    lock
+    storageError
+    ( do
+        compiler <- case planInputs of
+          Nothing -> compilerImageDigest
+          Just (PlanInputs image _ _) ->
+            if eqString image "" then compilerImageDigest else ioReturn image
+        if Query.validSourceContextDigest compiler
+          then use begin compiler
+          else ioReturn (Left (storageError "cannot fingerprint query graph compiler"))
+    )
+
+-- Only split at native separators. Keep the trailing separator of the
+-- parent, including /, drive roots and UNC shares. Never realpath a
+-- not-yet-created PREFIX or replace its last component with a link target.
+outputParts :: Bool -> String -> Either String (String, String)
+outputParts windows path =
+  let size = stringLength path
+      start :: Int -> Int
+      start i =
+        if i == 0
+          then 0
+          else
+            let c = stringCodeAt path (i - 1)
+             in if c == 47 || (windows && c == 92) then i else start (i - 1)
+      driveRelative = windows && size >= 2 && stringCodeAt path 1 == 58 && start size == 0
+      at = if driveRelative then 2 else start size
+      leaf = stringSlice path at (size - at)
+      parent = if at == 0 then "." else if driveRelative then stringSlice path 0 2 ++ "." else stringSlice path 0 at
+   in do
+        ensure (not (Host.hasNul path 0)) "file path contains NUL"
+        ensure (not (elem eqString leaf ["", ".", ".."])) "invalid crate output prefix"
+        -- Win32 strips trailing dots/spaces and interprets colons as streams.
+        let lastCode = stringCodeAt leaf (stringLength leaf - 1)
+        ensure (not windows || (lastCode /= 32 && lastCode /= 46 && not (any (\i -> stringCodeAt leaf i == 58) (range 0 (stringLength leaf - 1))))) "invalid crate output prefix"
+        Right (parent, leaf)
+
+childPath :: String -> String -> String
+childPath parent leaf =
+  if stringCodeAt parent (stringLength parent - 1) == 47 then parent ++ leaf else parent ++ "/" ++ leaf
+
+-- Probe the leaf itself. fileExists follows links and cannot distinguish
+-- dangling links, FIFOs or an inaccessible parent from absence.
+pathKind :: String -> IO (Either String String)
+pathKind path =
+  let failed = Left ("cannot inspect path: " ++ path)
+   in if Host.hasNul path 0
+        then ioReturn failed
+        else do
+          reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "path-kind", path])
+          ioReturn
+            ( case reply of
+                "0\0regular\0" -> Right "regular"
+                "0\0missing\0" -> Right "missing"
+                "0\0directory\0" -> Right "directory"
+                "0\0other\0" -> Right "other"
+                _ -> failed
+            )
+
+-- Return the existing regular files for the physical input checks.
+plainOrAbsent :: String -> IO (Either String [String])
+plainOrAbsent path = do
+  kind <- pathKind path
+  let unsafe = Left ("unsafe crate output path: " ++ path)
+  case kind of
+    Right "missing" -> ioReturn (Right [])
+    Right "regular" -> do
+      actual <- canonicalPath path
+      ioReturn (if eqString actual path then Right [path] else unsafe)
+    _ -> ioReturn unsafe
+
+-- Inputs may themselves be symlinks. Keep the canonical name check for
+-- absent targets, then compare only existing files against the inputs.
+overlapsInput :: Bool -> [String] -> [String] -> [String] -> IO Bool
+overlapsInput windows names existing paths =
+  let visit remaining = case remaining of
+        [] -> ioBind (apartFrom existing paths) (\ok -> ioReturn (not ok))
+        path : rest ->
+          if Host.hasNul path 0
+            then ioReturn True
+            else do
+              present <- fileExists path
+              actual <- if present then canonicalPath path else coldTargetPath windows path
+              if elem (sameTargetName windows) actual names then ioReturn True else visit rest
+   in visit paths
+
+outputWindows :: IO Bool
+outputWindows = do
+  executable <- getExecutablePath
+  ioReturn (Host.driveRoot executable || Host.uncRoot executable)
+
+-- Realpath the parent of a cold output, without turning a POSIX
+-- backslash into a separator. Keep the spelling for the actual write.
+canonicalTargetPath :: String -> IO String
+canonicalTargetPath path = do
+  windows <- outputWindows
+  exists <- if Host.hasNul path 0 then ioReturn False else fileExists path
+  if exists then canonicalPath path else coldTargetPath windows path
+
+-- Staging files can be renamed by a previous writer between fileExists
+-- and canonicalPath. Compare names by parent and identities by stat.
+coldTargetPath :: Bool -> String -> IO String
+coldTargetPath windows path =
+  case outputParts windows path of
+    Left _ -> ioReturn path
+    Right (parent, leaf) -> do
+      present <- directoryExists parent
+      if present then ioBind (canonicalPath parent) (\dir -> ioReturn (childPath dir leaf)) else ioReturn path
+
+-- On Windows reject ambiguous cold names. There is no Unicode case-fold
+-- primitive, so treat non-ASCII code points as potentially equivalent.
+sameTargetName :: Bool -> String -> String -> Bool
+sameTargetName windows left right =
+  let foldCode c = if c == 92 then 47 else if c >= 65 && c <= 90 then c + 32 else c
+      loop :: Int -> Bool
+      loop i =
+        if i == stringLength left
+          then True
+          else
+            let x = stringCodeAt left i
+                y = stringCodeAt right i
+             in (x >= 128 || y >= 128 || foldCode x == foldCode y) && loop (i + 1)
+   in eqString left right || (windows && stringLength left == stringLength right && loop 0)
+
+-- Compare identities without opening another descriptor on a POSIX lock.
+-- An unknown operation, an error or a malformed reply is never a miss.
+differentFiles :: String -> String -> IO Bool
+differentFiles left right =
+  if eqString left right || Host.hasNul left 0 || Host.hasNul right 0
+    then ioReturn False
+    else do
+      reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "same-file", left, right])
+      ioReturn (eqString reply (Host.packProcessFields ["0", "0"]))
+
+uniquePaths :: [String] -> [String]
+uniquePaths paths = Set.toList (Set.fromList compareString paths)
+
+-- Never cache these observations across lock waits. Drop missing operands
+-- before the cross product, but propagate real probe errors.
+existingPaths :: [String] -> IO (Either String [String])
+existingPaths paths = do
+  rows <-
+    mapM
+      ( \path -> do
+          kind <- pathKind path
+          ioReturn (mapEither (\k -> if eqString k "missing" then [] else [path]) kind)
       )
-      (\error -> ioReturn (Left (storageError (textFromChars (ioeGetErrorString error)))))
-  releaseFileLock lock
-  ioReturn result
+      (uniquePaths paths)
+  ioReturn (mapEither concat (sequenceEither rows))
+
+apartFrom :: [String] -> [String] -> IO Bool
+apartFrom [] _ = ioReturn True
+apartFrom _ [] = ioReturn True
+apartFrom left right = do
+  let visit remaining paths = case remaining of
+        [] -> ioReturn True
+        lock : rest -> do
+          distinct <- mapM (differentFiles lock) paths
+          if all id distinct then visit rest paths else ioReturn False
+  first <- existingPaths left
+  case first of
+    Left _ -> ioReturn False
+    Right [] -> ioReturn True
+    Right files -> do
+      second <- existingPaths right
+      case second of
+        Left _ -> ioReturn False
+        Right [] -> ioReturn True
+        Right paths -> visit files paths
+
+-- Use canonical parents even for relative destinations whose final
+-- component does not exist yet. Check physical aliases independently.
+distinctTargets :: Bool -> [String] -> [String] -> IO Bool
+distinctTargets _ [] _ = ioReturn True
+distinctTargets _ _ [] = ioReturn True
+distinctTargets windows left right = do
+  let invalid p = case outputParts windows p of Left _ -> True; Right _ -> False
+  if any invalid (append left right)
+    then ioReturn False
+    else do
+      reserved <- mapM (coldTargetPath windows) left
+      destinations <- mapM (coldTargetPath windows) right
+      if any (\p -> elem (sameTargetName windows) p reserved) destinations
+        then ioReturn False
+        else apartFrom reserved destinations
+
+-- Checked publication only writes suffixed files, never the bare PREFIX.
+-- Callers legitimately place a sibling directory (e.g. PREFIX/inference-cache)
+-- or an emitted object at bare PREFIX alongside PREFIX.{mlfco,mlfci,lock}.
+checkedFiles prefix = map (\suffix -> prefix ++ suffix) [".mlfco", ".mlfci", ".mlfco.new", ".mlfci.new", ".queries", ".query-profile"]
+
+reservedOutput :: Either String ()
+reservedOutput = Left "native object output would replace a compilation input or report (reserved crate lock)"
+
+checkOutputs :: OutputGuard -> IO (Either String ())
+checkOutputs (OutputGuard _ _ [] _) = ioReturn (Right ())
+checkOutputs (OutputGuard locks reservedChecked outputs slot) = do
+  windows <- outputWindows
+  qs <- resolvedQs slot
+  distinct <- distinctTargets windows outputs (append qs (append locks reservedChecked))
+  ioReturn (if distinct then Right () else reservedOutput)
+
+prepareOutputs :: forall a. IncrementalMode -> [String] -> [String] -> (OutputGuard -> IO (Either String a)) -> IO (Either String a)
+prepareOutputs mode prefixes outputs use = do
+  windows <- outputWindows
+  case sequenceEither (map (outputParts windows) prefixes) of
+    Left message -> ioReturn (Left message)
+    Right _ -> do
+      let allPrefixes = uniquePaths prefixes
+          locks = map (\p -> p ++ ".lock") allPrefixes
+          reservedChecked = uniquePaths (concatMap checkedFiles allPrefixes)
+          paths = uniquePaths (concatMap (\p -> if eqString p "" then [] else [p, p ++ ".new"]) outputs)
+      slot <- if isNonIncremental mode then ioReturn Nothing else ioBind (stToIO (newSTArray 1 [])) (\s -> ioReturn (Just s))
+      let guard = OutputGuard locks reservedChecked paths slot
+      -- Different steps may intentionally recompile the same prefix.
+      separate <- case allPrefixes of
+        _ : _ : _ -> distinctTargets windows locks reservedChecked
+        _ -> ioReturn True
+      checked <- if separate then checkOutputs guard else ioReturn reservedOutput
+      case checked of
+        Left message -> ioReturn (Left message)
+        Right () -> use guard
+
+-- A zero bound is checked using the file size, without reading a byte
+-- covered by an existing Windows range lock. Always close a live reader.
+emptyLock :: String -> IO Bool
+emptyLock path = do
+  (message, reader) <- openByteReaderOrError path 0
+  if not (eqString message "")
+    then ioReturn False
+    else do
+      closed <- closeByteHandleOrError (fst reader)
+      ioReturn (snd reader == 0 && eqString closed "")
+
+-- Outer package/release lock -> one stable public prefix P -> private Q.
+-- Only the owner of an unpublished, exclusive work directory may retire P.
+-- Like the builtin installer this assumes cooperating writers, stable
+-- directories and dedicated lock files (no hostile path substitution).
+withOutputLock :: forall a. OutputGuard -> String -> [String] -> (String -> IO (Either String a)) -> IO (Either String a)
+withOutputLock (OutputGuard locks _ outputs slot) prefix inputs use = do
+  windows <- outputWindows
+  case outputParts windows prefix of
+    Left message -> ioReturn (Left message)
+    Right (parent, leaf) -> do
+      exists <- directoryExists parent
+      if not exists
+        then ioReturn (Left "IO error: byte file write failed")
+        else do
+          directory <- canonicalPath parent
+          qs <- resolvedQs slot
+          let target = childPath directory leaf
+              lockPath = target ++ ".lock"
+              files = checkedFiles target
+              unsafe = ioReturn (Left ("unsafe crate output path: " ++ prefix))
+              publish previous = do
+                current <- canonicalPath parent
+                -- Examine staging files only after waiting for the last writer.
+                allowed <- mapM plainOrAbsent files
+                objectDir <- directoryExists (target ++ ".mlfco")
+                interfaceDir <- directoryExists (target ++ ".mlfci")
+                reportDir <- directoryExists (target ++ ".queries")
+                if objectDir || interfaceDir
+                  then ioReturn (Left "artifact destination is a directory")
+                  else
+                    if reportDir
+                      then ioReturn (Left ("stale query report path is a directory: " ++ prefix ++ ".queries"))
+                      else case sequenceEither allowed of
+                        Left _ -> unsafe
+                        Right present -> do
+                          -- A freshly created P cannot alias an existing input.
+                          -- Recheck existing files by identity under the lock.
+                          collision <- overlapsInput windows (lockPath : files) (append previous (concat present)) inputs
+                          separate <- distinctTargets windows (uniquePaths (lockPath : locks)) (append files outputs)
+                          private <- distinctTargets windows qs (lockPath : files)
+                          if eqString current directory && not collision && separate && private then use target else unsafe
+          safe <- plainOrAbsent lockPath
+          case safe of
+            Right previous -> do
+              distinct <- distinctTargets windows qs [lockPath]
+              if not distinct
+                then unsafe
+                else do
+                  empty <- if null previous then ioReturn True else emptyLock lockPath
+                  held <- if empty then requestLock lockPath else ioReturn Nothing
+                  case held of
+                    Nothing -> ioReturn (Left ("cannot acquire crate output lock: " ++ lockPath))
+                    Just lock -> withHeldLock lock id (publish previous)
+            _ -> unsafe
 
 staleQueriesPath :: String -> String
 staleQueriesPath queriesPath =
@@ -707,35 +1095,104 @@ removeStaleQueriesReport queriesPath =
               code <- Query.cacheCommand ["/bin/rm", "-f", target]
               ioReturn (if code == 0 then Right () else Left ("cannot remove stale query report: " ++ queriesPath))
 
--- Non-incremental compilation skips all private query-cache directory setup
--- and locking; output publication delegates to CrateArtifact, which publishes
--- .mlfco before .mlfci under the existing single-writer-per-output-prefix contract.
--- A directory at PREFIX.queries fails closed before publication; any stale
--- regular PREFIX.queries from an earlier incremental compile is removed only
--- after publication succeeds.
-compileGraphSourcesWithMode mode makeObject planInputs verify spec interfaces prepared prefix = case mode of
-  Incremental -> compileGraphSources makeObject planInputs verify spec interfaces prepared prefix
+-- addPrelude has completed (and released its own lock) before either
+-- branch. Only v3 may prepare a cache directory, even if that preparation
+-- happens to create the output parent. No step carries a lock to the next.
+compileGraphSourcesWithMode guard mode inputs makeObject planInputs verify spec interfaces prepared output = case mode of
+  Incremental -> do
+    let directory = Query.cachePath (specCache spec)
+    if Host.hasNul directory 0
+      then ioReturn (Left "file path contains NUL")
+      else do
+        created <- Query.cacheCommand ["/bin/mkdir", "-p", directory]
+        if created /= 0
+          then ioReturn (Left "cannot create query graph cache directory")
+          else withOutputLock guard output inputs (compileGraphSources guard directory inputs makeObject planInputs verify spec interfaces prepared)
   NonIncremental ->
     if verify
       then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
       else
-        let compiler = case planInputs of
-              Nothing -> ""
-              Just (PlanInputs image _ _) -> image
-            queriesPath = prefix ++ ".queries"
-         in checkCrateGroupsDirect
-              makeObject
-              spec
-              interfaces
-              prepared
-              ( \object statistics outputStarted -> do
-                  isQueriesDir <-
-                    if Host.hasNul queriesPath 0
-                      then ioReturn False
-                      else directoryExists (staleQueriesPath queriesPath)
-                  if isQueriesDir
-                    then ioReturn (Left ("stale query report path is a directory: " ++ queriesPath))
-                    else do
+        withOutputLock
+          guard
+          output
+          inputs
+          ( \prefix ->
+              let compiler = case planInputs of
+                    Nothing -> ""
+                    Just (PlanInputs image _ _) -> image
+                  queriesPath = prefix ++ ".queries"
+               in checkCrateGroupsDirect
+                    makeObject
+                    spec
+                    interfaces
+                    prepared
+                    ( \object statistics outputStarted -> do
+                        written <- case planInputs of
+                          Nothing -> do
+                            result <- Artifact.writeObjectEither prefix object
+                            ioReturn (mapEither (\_ -> Nothing) result)
+                          Just _ -> do
+                            result <- Artifact.writeOpenObjectRetaining prefix object
+                            ioReturn (mapEither Just result)
+                        case written of
+                          Left message -> ioReturn (Left message)
+                          Right metadata -> do
+                            cleaned <- removeStaleQueriesReport queriesPath
+                            case cleaned of
+                              Left message -> ioReturn (Left message)
+                              Right () -> do
+                                QueryGraph.elapsed statistics 4 outputStarted
+                                QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
+                                ioReturn (Right (object, metadata, compiler))
+                    )
+          )
+
+compileGraphSources (OutputGuard locks reservedChecked outputs slot) directory inputs makeObject planInputs verify spec interfaces prepared prefix = do
+  parent <- canonicalPath directory
+  windows <- outputWindows
+  let path = childPath parent ".lock"
+      allCheckedFiles = if null reservedChecked then checkedFiles prefix else reservedChecked
+      writers = append outputs allCheckedFiles
+      public = if null locks then [prefix ++ ".lock"] else locks
+      unavailable = Left ("cannot acquire query cache lock: " ++ path)
+  safe <- plainOrAbsent path
+  -- Check P/Q identity BEFORE opening Q even for the size probe. A
+  -- close on an alias of P would drop the process's record lock.
+  acquired <- case safe of
+    Left _ -> ioReturn Nothing
+    Right previous -> do
+      collision <- overlapsInput windows [path] previous inputs
+      distinct <- distinctTargets windows [path] (append public writers)
+      if collision || not distinct
+        then ioReturn Nothing
+        else do
+          empty <- if null previous then ioReturn True else emptyLock path
+          if empty then requestLock path else ioReturn Nothing
+  case acquired of
+    Nothing -> ioReturn unavailable
+    Just lock ->
+      runLockedQueries
+        (CrateGraph.openFileQueries directory)
+        lock
+        planInputs
+        id
+        ( \begin compiler -> do
+            -- A writer alias can appear while waiting for Q. Recheck
+            -- inside withHeldLock, before opening the graph or publishing.
+            distinct <- apartFrom [path] writers
+            if not distinct
+              then ioReturn unavailable
+              else do
+                rememberQ slot path
+                checkCrateGroups
+                  makeObject
+                  begin
+                  compiler
+                  verify
+                  spec
+                  interfaces
+                  prepared
+                  ( \object report session statistics outputStarted -> do
                       written <- case planInputs of
                         Nothing -> do
                           result <- Artifact.writeObjectEither prefix object
@@ -746,61 +1203,20 @@ compileGraphSourcesWithMode mode makeObject planInputs verify spec interfaces pr
                       case written of
                         Left message -> ioReturn (Left message)
                         Right metadata -> do
-                          cleaned <- removeStaleQueriesReport queriesPath
-                          case cleaned of
-                            Left message -> ioReturn (Left message)
-                            Right () -> do
-                              QueryGraph.elapsed statistics 4 outputStarted
-                              QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
-                              ioReturn (Right (object, metadata, compiler))
-              )
-
-compileGraphSources makeObject planInputs verify spec interfaces prepared prefix = do
-  let directory = Query.cachePath (specCache spec)
-  created <- Query.cacheCommand ["/bin/mkdir", "-p", directory]
-  if created /= 0
-    then ioReturn (Left "cannot create query graph cache directory")
-    else do
-      lock <- acquireFileLock (directory ++ "/.lock")
-      runLockedQueries
-        (CrateGraph.openFileQueries directory)
-        lock
-        planInputs
-        (\message -> message)
-        ( \begin compiler ->
-            checkCrateGroups
-              makeObject
-              begin
-              compiler
-              verify
-              spec
-              interfaces
-              prepared
-              ( \object report session statistics outputStarted -> do
-                  written <- case planInputs of
-                    Nothing -> do
-                      result <- Artifact.writeObjectEither prefix object
-                      ioReturn (mapEither (\_ -> Nothing) result)
-                    Just _ -> do
-                      result <- Artifact.writeOpenObjectRetaining prefix object
-                      ioReturn (mapEither Just result)
-                  case written of
-                    Left message -> ioReturn (Left message)
-                    Right metadata -> do
-                      writeFile
-                        (prefix ++ ".queries")
-                        ( Query.reportJSON
-                            (specIdentity spec)
-                            (Artifact.semanticFingerprint (Artifact.objectInterface object))
-                            report
-                        )
-                      QueryGraph.elapsed statistics 4 outputStarted
-                      publishStarted <- QueryGraph.clock statistics
-                      published <- finishCheckedPublish session
-                      QueryGraph.elapsed statistics 5 publishStarted
-                      QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
-                      ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
-              )
+                          writeFile
+                            (prefix ++ ".queries")
+                            ( Query.reportJSON
+                                (specIdentity spec)
+                                (Artifact.semanticFingerprint (Artifact.objectInterface object))
+                                report
+                            )
+                          QueryGraph.elapsed statistics 4 outputStarted
+                          publishStarted <- QueryGraph.clock statistics
+                          published <- finishCheckedPublish session
+                          QueryGraph.elapsed statistics 5 publishStarted
+                          QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
+                          ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
+                  )
         )
 
 auditPlanRoute crate input = case input of
@@ -1141,7 +1557,7 @@ compileSpecFileUsingMode mode verifyAll install file prefix = do
 compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 
 compileSpecFileRetainedInPlan inputs verifyAll install file prefix =
-  compileSpecFileRetainedForWithMode Ordinary Incremental Artifact.makeOpenObject (Just inputs) verifyAll install (Step file prefix)
+  compileSpecFileRetainedForWithMode noOutputs Ordinary Incremental [] Artifact.makeOpenObject (Just inputs) verifyAll install (Step file prefix)
 
 loadStepInputs ::
   forall a.
@@ -1161,7 +1577,7 @@ loadStepInputs policy step@(Step file _) load = do
         Left message -> ioReturn (Left message)
         Right NeedRed -> Crate.loadDecodedSpec False load spec
 
-compileSpecFileRetainedForWithMode policy mode makeObject planInputs verifyAll install step@(Step _ prefix) =
+compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs verifyAll install step@(Step file prefix) =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
@@ -1178,7 +1594,9 @@ compileSpecFileRetainedForWithMode policy mode makeObject planInputs verifyAll i
         Right (spec, sources, interfaces, _) -> do
           result <-
             compileSourcesRetainedUsingPlanWithMode
+              guard
               mode
+              (file : plans)
               makeObject
               planInputs
               id

@@ -20,6 +20,26 @@ static MlfValue *packed(const char **fields) {
     }
     return mlf_string(data,n);
 }
+static void check_file_query(const char *op, const char *a, const char *b, const char *expected) {
+    const char *fields[]={"MLF-PROCESS-1",op,a,b,NULL};
+    const MlfObj *o=mlf_untag_const(mlf_process_request(packed(fields)));
+    if (!strcmp(expected, "invalid") || !strcmp(expected, "error")) {
+        const char *code = !strcmp(expected, "invalid") ? "1" : "12";
+        require(o->as.string.length >= strlen(code) + 1 && !memcmp(o->as.string.bytes, code, strlen(code) + 1),
+                "file query status");
+    } else {
+        require(o->as.string.length == strlen(expected) + 3 && !memcmp(o->as.string.bytes, "0\0", 2) &&
+                !memcmp(o->as.string.bytes + 2, expected, strlen(expected) + 1), "file query result");
+    }
+}
+
+static void check_kind(const char *path, const char *expected) {
+    check_file_query("path-kind", path, NULL, expected);
+}
+
+static void check_same_file(const char *left, const char *right, const char *expected) {
+    check_file_query("same-file", left, right, expected);
+}
 static void host_command(const char *operation, const char *a, const char *b) {
     const char *helper=getenv("MLF_WINDOWS_HOST");
     require(helper && *helper,"native filesystem helper required");
@@ -60,13 +80,27 @@ static void long_paths(MlfValue *self) {
     require(eq(read_file(canonical),"abc"),"long canonical path roundtrip");
     /* A relative directory link must keep its target identity, and deleting
      * the link must never traverse the referenced directory. */
+    check_kind(directory, "directory");
+    check_kind(file, "regular");
+    check_kind(alias, "missing");
+    check_kind(NULL, "invalid");
+    check_kind("", "invalid");
+    check_file_query("path-kind", file, copied, "invalid");
+    check_kind("bad*name", "error");
+    check_same_file(alias, "bad*name", "error");
+    check_same_file("bad*name", alias, "error");
     host_command("link",".",alias);
+    check_kind(alias, "other");
     require(eq(canonical_path(text(alias)),mlf_untag_const(canonical_path(text(directory)))->as.string.bytes),"long junction identity");
     host_command("remove",alias,NULL);
     require(mlf_truth(file_exists(text(file))),"junction removal traversed target");
     host_command("link","data \xce\xbb.mlfq",alias);
     require(eq(canonical_path(text(alias)),canonical_obj->as.string.bytes),"long file symlink identity");
+    check_kind(alias, "other");
+    check_same_file(file,alias, "1");
+    check_same_file(file,copied, "0");
     host_command("remove",alias,NULL);
+    check_same_file(alias,file, "0");
     const char *fields[]={"10","",output,errors,mlf_untag_const(self)->as.string.bytes,"--echo","long path \xce\xbb",NULL};
     require(small_value(os_runProcess(text(""),packed(fields)))==0,"long process redirects");
     require(eq(read_file(text(output)),"long path \xce\xbb\n") && eq(read_file(text(errors)),"error\n"),"long redirect contents");
@@ -153,6 +187,12 @@ int main(int argc, char **argv) {
     Sleep(2300);
     require(!mlf_truth(file_exists(text("windows-descendant.txt"))),"timed-out descendant survived");
     MlfValue *lock=os_acquireFileLock(text("windows-test.lock"));
+    check_same_file("windows-test.lock","windows-test.lock", "1");
+    check_same_file("windows-test.lock",NULL, "invalid");
+    check_same_file("windows-test.lock","", "invalid");
+    check_same_file("","windows-test.lock", "invalid");
+    require(CreateHardLinkW(L"windows-hard.lock",L"windows-test.lock",NULL),"create hard link");
+    check_same_file("windows-hard.lock","windows-test.lock", "1");
     char *lockargs[]={(char *)self_bytes,"--lock","windows-test.lock","windows-lock.out",NULL};
     wchar_t *line=mlf_windows_command(lockargs); STARTUPINFOW startup={0}; startup.cb=sizeof(startup); PROCESS_INFORMATION child={0};
     require(CreateProcessW(NULL,line,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child),"spawn lock contender"); free(line);
@@ -161,6 +201,7 @@ int main(int argc, char **argv) {
     require(WaitForSingleObject(child.hProcess,5000)==WAIT_OBJECT_0,"lock contender remained blocked");
     DWORD status; require(GetExitCodeProcess(child.hProcess,&status) && !status,"lock contender failed");
     CloseHandle(child.hThread); CloseHandle(child.hProcess);
+    require(DeleteFileW(L"windows-hard.lock"),"remove hard link");
     require(eq(read_file(text("windows-lock.out")),"acquired"),"file lock handoff");
     long_paths(self);
     native_fs_ops();

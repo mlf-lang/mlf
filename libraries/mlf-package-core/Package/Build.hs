@@ -3064,7 +3064,16 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                                           ("group_count", J.num 0)
                                         ]
                                     )
-                              if S.isJust checkedTarget then ioReturn () else O.remove (work ++ "/crate.spec")
+                              -- Only this action owns the unpublished work directory.
+                              -- The compiler has returned and released its prefix lock.
+                              -- Staging a checked target never opens that prefix.
+                              case checkedTarget of
+                                Just _ -> ioReturn ()
+                                Nothing -> do
+                                  O.remove (work ++ "/crate.spec")
+                                  let lock = work ++ "/unit.lock"
+                                  present <- fileExists lock
+                                  if present then O.remove lock else ioReturn ()
                               ioReturn (StepDone ())
                           )
                       )

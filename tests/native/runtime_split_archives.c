@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* Primitive IDs from runtime/mlf_runtime_internal.h (MLF.LLVM primitiveCode). */
 enum {
@@ -69,6 +73,36 @@ static MlfValue *run_io_capture(MlfValue *action) {
     MlfValue *bound = mlf_prim2(PRIM_IO_BIND, action, mlf_closure(capture_cb, NULL));
     require(mlf_run(bound, 1) == 0, "mlf_run failed");
     return captured_result;
+}
+
+static void check_file_query(const char *op, const char *left, const char *right, const char *expected) {
+    char buf[4096];
+    const char *fields[] = {"MLF-PROCESS-1", op, left, right, NULL};
+    size_t used = 0;
+    for (int i = 0; fields[i]; ++i) {
+        size_t n = strlen(fields[i]) + 1;
+        require(n <= sizeof(buf) - used, "file query fixture too large");
+        memcpy(buf + used, fields[i], n);
+        used += n;
+    }
+    MlfValue *reply = run_io_capture(mlf_prim1(PRIM_PROCESS_SUPERVISOR, mlf_string(buf, used)));
+    const MlfObj *o = mlf_untag_const(reply);
+    if (!strcmp(expected, "invalid") || !strcmp(expected, "error")) {
+        const char *code = !strcmp(expected, "invalid") ? "1" : "12";
+        require(o->as.string.length >= strlen(code) + 1 && !memcmp(o->as.string.bytes, code, strlen(code) + 1),
+                "file query status");
+    } else {
+        require(o->as.string.length == strlen(expected) + 3 && !memcmp(o->as.string.bytes, "0\0", 2) &&
+                !memcmp(o->as.string.bytes + 2, expected, strlen(expected) + 1), "file query result");
+    }
+}
+
+static void check_kind(const char *path, const char *expected) {
+    check_file_query("path-kind", path, NULL, expected);
+}
+
+static void check_same_file(const char *left, const char *right, const char *expected) {
+    check_file_query("same-file", left, right, expected);
 }
 
 static void run_core_only(void) {
@@ -144,6 +178,50 @@ static void run_full_sys(const char *work_dir) {
     require(mlf_truth(run_io_capture(mlf_prim1(PRIM_FILE_EXISTS, exe))), "executablePath");
 
     MlfValue *lock_handle = run_io_capture(mlf_prim1(PRIM_ACQUIRE_FILE_LOCK, s_str(lock_path)));
+    check_same_file(lock_path, lock_path, "1");
+    check_same_file(file_path, lock_path, "0");
+    check_same_file(file_path, "", "invalid");
+    check_same_file("", file_path, "invalid");
+    check_same_file(file_path, NULL, "invalid");
+    char alias[1024];
+    snprintf(alias, sizeof(alias), "%s/sample.alias", work_dir);
+    check_same_file(alias, lock_path, "0");
+    check_kind(file_path, "regular");
+    check_kind(work_dir, "directory");
+    check_kind(alias, "missing");
+    check_kind("", "invalid");
+    check_kind(NULL, "invalid");
+    check_file_query("path-kind", alias, file_path, "invalid");
+#if !defined(_WIN32)
+    char below_file[1024];
+    snprintf(below_file, sizeof(below_file), "%s/sample.txt/child", work_dir);
+    check_same_file(file_path, below_file, "0");
+    check_kind(below_file, "missing");
+    require(link(lock_path, alias) == 0, "hard link");
+    check_same_file(lock_path, alias, "1");
+    require(unlink(alias) == 0 && symlink("sample.lock", alias) == 0, "symbolic link");
+    check_same_file(alias, lock_path, "1");
+    check_kind(alias, "other");
+    require(unlink(alias) == 0 && symlink("absent", alias) == 0, "dangling link");
+    check_kind(alias, "other");
+    require(unlink(alias) == 0 && symlink("sample.alias", alias) == 0, "link loop");
+    check_kind(alias, "other");
+    check_same_file(alias, below_file, "error");
+    check_same_file(below_file, alias, "error");
+    require(unlink(alias) == 0 && mkfifo(alias, 0600) == 0, "create FIFO");
+    check_kind(alias, "other");
+    check_kind("/dev/null", "other");
+    require(unlink(alias) == 0, "unlink FIFO");
+    if (geteuid() != 0) {
+        char denied[1024];
+        snprintf(denied, sizeof(denied), "%s/sample.alias/child", work_dir);
+        require(mkdir(alias, 0000) == 0, "create inaccessible directory");
+        check_kind(denied, "error");
+        check_same_file(denied, below_file, "error");
+        check_same_file(below_file, denied, "error");
+        require(rmdir(alias) == 0, "remove inaccessible directory");
+    }
+#endif
     (void)run_io_capture(mlf_prim1(PRIM_RELEASE_FILE_LOCK, lock_handle));
 
     /* Process supervisor version query ("MLF-PROCESS-1\0version\0" -> "0\0" "1\0") */

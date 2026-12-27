@@ -269,6 +269,26 @@ def check_source_root(runner, compiler):
         implicit = {'MLF_SOURCE_CACHE_DIR': ''}
         runner.run('default-first', [*argv, '--run', entry], overrides=implicit, expected=b'42\n')
         graph, = default_build.rglob('query-graph-v3')
+        # Keep a complete, traversable graph. Only listing the scope and
+        # creating its lock are forbidden. Both policies use the same scope.
+        if os.geteuid() != 0:
+            scope = graph.parent
+            lock = scope / '.lock'
+            lock.unlink()
+            for name in ('results', 'generations', 'staging'):
+                (graph / name).mkdir(exist_ok=True)
+            mode = scope.stat().st_mode & 0o777
+            scope.chmod(0o111)
+            try:
+                require(not os.access(scope, os.R_OK) and not os.access(scope, os.W_OK) and os.access(scope, os.X_OK),
+                        'source cache fixture must only allow traversal')
+                runner.run('default-search-only', [*argv, '--run', entry], overrides=implicit, expected=b'42\n')
+                error = runner.run('explicit-search-only', [*argv, '--run', entry], status=1, expected=b'',
+                                   overrides={'MLF_SOURCE_CACHE_DIR': str(scope.parent)})
+                require(b'cannot acquire source query cache lock' in error.stderr and not lock.exists(),
+                        'explicit source cache silently fell back or created a lock')
+            finally:
+                scope.chmod(mode)
         graph.rename(work / 'saved-graph')
         (graph / 'generations').mkdir(parents=True)
         blocked = graph / 'staging'

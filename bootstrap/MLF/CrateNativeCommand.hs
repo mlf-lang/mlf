@@ -5,15 +5,16 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module MLF.CrateNativeCommand
   ( Plan,
     LibraryRequest (..),
     programRequest,
     libraryRequest,
+    libraryOutputs,
     emitLibrary,
     emitLibraryUsing,
     emitLibraryRetaining,
@@ -48,6 +49,7 @@ import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.CrateSession as Session
+import qualified Bootstrap.Host as Host
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as SourceMap
@@ -143,6 +145,12 @@ libraryRequest path = do
               tables
           )
     )
+
+-- This same parsed request drives the checked preflight and every later
+-- writer, including the unsupported-library contract and closure proof.
+libraryOutputs :: LibraryRequest -> Maybe String -> [String]
+libraryOutputs (LibraryRequest _ contract _ _ unfoldingsOut _) closure =
+  contract : L.mapMaybe L.id [unfoldingsOut, closure]
 
 nativeContractHeader owner identity =
   J.object
@@ -373,21 +381,7 @@ verifyAdmittedInterfaceDigest snapshots metadata iface expected proof = do
     )
 
 canonicalTargetPath :: String -> IO String
-canonicalTargetPath path = do
-  exists <- fileExists path
-  if exists
-    then canonicalPath path
-    else
-      let norm = OS.normalize path
-          dir = OS.parent norm
-          name = OS.base norm
-       in do
-            dirExists <- directoryExists dir
-            if dirExists
-              then do
-                canonDir <- canonicalPath dir
-                ioReturn (canonDir ++ ("/" ++ name))
-              else ioReturn norm
+canonicalTargetPath = Session.canonicalTargetPath
 
 loadUnfoldings snapshots proof unfoldingTables retained rows root =
   let wanted = NativeCrate.unfoldingRequests root
@@ -548,15 +542,16 @@ writeObject path bytes = do
 protectObject output paths = do
   _ <- requireResult (L.ensure (L.not (eqString output "" || OS.starts "--" output || Storage.hasNul output 0)) "invalid --object path")
   compiler <- getExecutablePath
+  let same = Session.sameTargetName (Host.driveRoot compiler || Host.uncRoot compiler)
   destination <- canonicalTargetPath output
   scratch <- canonicalTargetPath (output ++ ".new")
   targets <- L.mapM canonicalTargetPath (compiler : paths)
   _ <-
     requireResult
       ( L.ensure
-          ( L.not (eqString destination scratch)
-              && L.not (L.elem eqString destination targets)
-              && L.not (L.elem eqString scratch targets)
+          ( L.not (same destination scratch)
+              && L.not (L.elem same destination targets)
+              && L.not (L.elem same scratch targets)
           )
           "native object output would replace a compilation input or report"
       )
