@@ -475,7 +475,27 @@ constructorTests = sequence [
   checkCase "PByteArrayCRC32" A.toPrimitive A.fromPrimitive T.PByteArrayCRC32 (W.VNode 32 [W.VInt 134]),
   checkCase "PPackStringFields" A.toPrimitive A.fromPrimitive T.PPackStringFields (W.VNode 32 [W.VInt 135]),
   checkCase "PStringUtf8Length" A.toPrimitive A.fromPrimitive T.PStringUtf8Length (W.VNode 32 [W.VInt 136]),
-  checkCase "PByteArrayEqual" A.toPrimitive A.fromPrimitive T.PByteArrayEqual (W.VNode 32 [W.VInt 137])
+  checkCase "PByteArrayEqual" A.toPrimitive A.fromPrimitive T.PByteArrayEqual (W.VNode 32 [W.VInt 137]),
+  checkCase "POpenByteReaderOrError" A.toPrimitive A.fromPrimitive T.POpenByteReaderOrError (W.VNode 32 [W.VInt 138]),
+  checkCase "PReadByteRangeOrError" A.toPrimitive A.fromPrimitive T.PReadByteRangeOrError (W.VNode 32 [W.VInt 139]),
+  checkCase "POpenByteWriterOrError" A.toPrimitive A.fromPrimitive T.POpenByteWriterOrError (W.VNode 32 [W.VInt 140]),
+  checkCase "PWriteByteSliceOrError" A.toPrimitive A.fromPrimitive T.PWriteByteSliceOrError (W.VNode 32 [W.VInt 141]),
+  checkCase "PCloseByteHandleOrError" A.toPrimitive A.fromPrimitive T.PCloseByteHandleOrError (W.VNode 32 [W.VInt 142]),
+  checkCase "PSha256StartOrError" A.toPrimitive A.fromPrimitive T.PSha256StartOrError (W.VNode 32 [W.VInt 143]),
+  checkCase "PSha256FeedOrError" A.toPrimitive A.fromPrimitive T.PSha256FeedOrError (W.VNode 32 [W.VInt 144]),
+  checkCase "PSha256FeedByteBufOrError" A.toPrimitive A.fromPrimitive T.PSha256FeedByteBufOrError (W.VNode 32 [W.VInt 145]),
+  checkCase "PSha256FinishOrError" A.toPrimitive A.fromPrimitive T.PSha256FinishOrError (W.VNode 32 [W.VInt 146]),
+  checkCase "PSha256Abort" A.toPrimitive A.fromPrimitive T.PSha256Abort (W.VNode 32 [W.VInt 147]),
+  checkCase "PNewByteBufOrError" A.toPrimitive A.fromPrimitive T.PNewByteBufOrError (W.VNode 32 [W.VInt 148]),
+  checkCase "PByteBufPutU8" A.toPrimitive A.fromPrimitive T.PByteBufPutU8 (W.VNode 32 [W.VInt 149]),
+  checkCase "PByteBufPutVarInt" A.toPrimitive A.fromPrimitive T.PByteBufPutVarInt (W.VNode 32 [W.VInt 150]),
+  checkCase "PByteBufPutUtf8" A.toPrimitive A.fromPrimitive T.PByteBufPutUtf8 (W.VNode 32 [W.VInt 151]),
+  checkCase "PByteBufPutSlice" A.toPrimitive A.fromPrimitive T.PByteBufPutSlice (W.VNode 32 [W.VInt 152]),
+  checkCase "PByteBufLengthOrError" A.toPrimitive A.fromPrimitive T.PByteBufLengthOrError (W.VNode 32 [W.VInt 153]),
+  checkCase "PByteBufFinishOrError" A.toPrimitive A.fromPrimitive T.PByteBufFinishOrError (W.VNode 32 [W.VInt 154]),
+  checkCase "PByteBufAbort" A.toPrimitive A.fromPrimitive T.PByteBufAbort (W.VNode 32 [W.VInt 155]),
+  checkCase "PWriteByteBufOrError" A.toPrimitive A.fromPrimitive T.PWriteByteBufOrError (W.VNode 32 [W.VInt 156]),
+  checkCase "PCopyByteArraySliceOrError" A.toPrimitive A.fromPrimitive T.PCopyByteArraySliceOrError (W.VNode 32 [W.VInt 157])
   ]
 
 graphChecks = [
@@ -771,7 +791,27 @@ graphChecks = [
   \g root -> checkGraph "PByteArrayCRC32" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 134]),
   \g root -> checkGraph "PPackStringFields" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 135]),
   \g root -> checkGraph "PStringUtf8Length" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 136]),
-  \g root -> checkGraph "PByteArrayEqual" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 137])
+  \g root -> checkGraph "PByteArrayEqual" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 137]),
+  \g root -> checkGraph "POpenByteReaderOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 138]),
+  \g root -> checkGraph "PReadByteRangeOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 139]),
+  \g root -> checkGraph "POpenByteWriterOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 140]),
+  \g root -> checkGraph "PWriteByteSliceOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 141]),
+  \g root -> checkGraph "PCloseByteHandleOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 142]),
+  \g root -> checkGraph "PSha256StartOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 143]),
+  \g root -> checkGraph "PSha256FeedOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 144]),
+  \g root -> checkGraph "PSha256FeedByteBufOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 145]),
+  \g root -> checkGraph "PSha256FinishOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 146]),
+  \g root -> checkGraph "PSha256Abort" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 147]),
+  \g root -> checkGraph "PNewByteBufOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 148]),
+  \g root -> checkGraph "PByteBufPutU8" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 149]),
+  \g root -> checkGraph "PByteBufPutVarInt" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 150]),
+  \g root -> checkGraph "PByteBufPutUtf8" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 151]),
+  \g root -> checkGraph "PByteBufPutSlice" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 152]),
+  \g root -> checkGraph "PByteBufLengthOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 153]),
+  \g root -> checkGraph "PByteBufFinishOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 154]),
+  \g root -> checkGraph "PByteBufAbort" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 155]),
+  \g root -> checkGraph "PWriteByteBufOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 156]),
+  \g root -> checkGraph "PCopyByteArraySliceOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 157])
   ]
 
 checkGraph label encode decode graph root expected = do
@@ -811,7 +851,7 @@ semanticEdges directory = do
     need "IEEE exact signed bits; not numeric equality" (P.doubleToBits value == bits && same (A.toDouble value) (W.VBits bits))
     term <- expect "IEEE term decode" (A.fromXTerm (W.VNode 78 [W.VBits bits]))
     case term of T.XDoubleTerm d -> need "IEEE term exact" (P.doubleToBits d == bits); _ -> error "IEEE wrong constructor"
-  forM_ [-1,138,2147483647] $ \code -> do
+  forM_ [-1,158,2147483647] $ \code -> do
     let value=W.VNode 32 [W.VInt code]
     reject "unknown primitive ABI code" (A.fromPrimitive value)
     bytes <- W.encode W.defaultLimits 7 [value] >>= expect "unknown primitive is valid wire"

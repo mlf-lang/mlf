@@ -1,4 +1,4 @@
-{-# LANGUAGE ForeignFunctionInterface, ScopedTypeVariables, ImplicitParams, CPP, MagicHash, UnboxedTuples #-}
+{-# LANGUAGE ForeignFunctionInterface, ScopedTypeVariables, ImplicitParams, CPP, MagicHash, UnboxedTuples, UnliftedFFITypes #-}
 module MLF.Host.IO where
 
 import Prelude hiding (Int, String)
@@ -24,7 +24,7 @@ import qualified Data.Map.Lazy as M
 import Data.IORef
 import Data.Int (Int64)
 import Data.Word (Word8, Word32, Word64)
-import Foreign.Marshal.Alloc (mallocBytes)
+import Foreign.Marshal.Alloc (mallocBytes, allocaBytes)
 import Foreign.Marshal.Utils (copyBytes, fillBytes)
 import Foreign (alloca, peek, peekElemOff, pokeElemOff, nullPtr, free, castPtr, plusPtr)
 import Foreign.C
@@ -371,6 +371,166 @@ v_writeByteFileOrError name array =
         B.useAsCStringLen (utf8 name) $ \(pathBytes,pathLength) -> do
           message <- c_writeByteFile pathBytes (fromIntegral pathLength) bytes (fromIntegral size)
           B.packCString message >>= evaluate . fromUtf8
+
+-- The C adapter serializes the private table across safe and unsafe
+-- calls. Evaluate operands before entering C. Mask ownership transfers
+-- until the token is returned or the malloc buffer is under bracket.
+byteMessage :: IO CString -> IO String
+byteMessage call = call >>= B.packCString >>= evaluate . fromUtf8
+
+byteNumber :: (Ptr Int64 -> IO CString) -> IO (String,Int)
+byteNumber call = alloca $ \out -> do
+  message <- byteMessage (call out)
+  n <- peek out
+  pure (message,n)
+
+-- The FFI transfers a malloc buffer (or NULL on error), never a heap pointer.
+byteOutput :: (Ptr (Ptr Word8) -> Ptr CSize -> IO CString) -> IO (String,ByteArray)
+byteOutput call = alloca $ \out -> alloca $ \len -> mask_ $ do
+  err <- call out len
+  bracket (peek out) free $ \bytes -> do
+    message <- byteMessage (pure err)
+    size <- peek len
+    array <- copyByteArray bytes (fromIntegral size)
+    pure (message,array)
+
+foreign import ccall safe "mlf_bytes_reader" c_reader :: CString -> CSize -> Int64 -> Ptr Int64 -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_range" c_range :: Int64 -> Int64 -> Int64 -> Ptr (Ptr Word8) -> Ptr CSize -> IO CString
+foreign import ccall safe "mlf_bytes_writer" c_writer :: CString -> CSize -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_close" c_closeBytes :: Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_sha_start" c_shaStart :: Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_sha_finish" c_shaFinish :: Int64 -> CString -> IO CString
+foreign import ccall safe "mlf_bytes_sha_abort" c_shaAbort :: Int64 -> IO ()
+foreign import ccall safe "mlf_bytes_new_buffer" c_newBuffer :: Int64 -> Int64 -> Ptr Int64 -> IO CString
+foreign import ccall unsafe "mlf_bytes_u8" c_u8 :: Int64 -> Int64 -> IO ()
+foreign import ccall unsafe "mlf_bytes_varint" c_varInt :: Int64 -> Int64 -> IO ()
+foreign import ccall unsafe "mlf_bytes_utf8_slice" c_utf8 :: Int64 -> G.ByteArray# -> CSize -> CSize -> IO ()
+foreign import ccall safe "mlf_bytes_length" c_bufLength :: Int64 -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_finish" c_finish :: Int64 -> Ptr (Ptr Word8) -> Ptr CSize -> IO CString
+foreign import ccall safe "mlf_bytes_abort" c_bufAbort :: Int64 -> IO ()
+foreign import ccall safe "mlf_bytes_feed_buffer" c_feedBuffer :: Int64 -> Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_write_buffer" c_writeBuffer :: Int64 -> Int64 -> IO CString
+foreign import ccall safe "mlf_bytes_copy" c_copySlice :: Ptr Word8 -> CSize -> Int64 -> Ptr Word8 -> CSize -> Int64 -> Int64 -> IO CString
+type ByteSliceCall a = Int64 -> Ptr Word8 -> CSize -> Int64 -> Int64 -> IO a
+foreign import ccall safe "mlf_bytes_write" c_writeSlice :: ByteSliceCall CString
+foreign import ccall safe "mlf_bytes_feed" c_feedSlice :: ByteSliceCall CString
+foreign import ccall unsafe "mlf_bytes_append" c_appendSlice :: Int64 -> G.MutableByteArray# G.RealWorld -> CSize -> Int64 -> Int64 -> IO ()
+
+v_openByteReaderOrError :: String -> Int -> IO (String,(Int,Int))
+v_openByteReaderOrError name limit =
+  B.useAsCStringLen (utf8 name) $ \(path,n) -> do
+    bound <- evaluate limit
+    alloca $ \out -> alloca $ \size -> mask_ $ do
+      message <- byteMessage (c_reader path (fromIntegral n) bound out size)
+      h <- peek out
+      bytes <- peek size
+      pure (message,(h,bytes))
+
+v_readByteRangeOrError :: Int -> Int -> Int -> IO (String,ByteArray)
+v_readByteRangeOrError reader offset count = do
+  h <- evaluate reader
+  i <- evaluate offset
+  n <- evaluate count
+  byteOutput (c_range h i n)
+
+v_openByteWriterOrError :: String -> IO (String,Int)
+v_openByteWriterOrError name =
+  B.useAsCStringLen (utf8 name) $ \(path,n) -> mask_ $ byteNumber (c_writer path (fromIntegral n))
+
+byteSlice :: ByteSliceCall a -> Int -> ByteArray -> (Int,Int) -> IO a
+byteSlice call handle array slice = do
+  h <- evaluate handle
+  ByteArray size storage <- evaluate array
+  (offset,count) <- evaluate slice
+  i <- evaluate offset
+  n <- evaluate count
+  withByteStorage storage $ \p -> call h p (fromIntegral size) i n
+
+v_writeByteSliceOrError, v_sha256FeedOrError :: Int -> ByteArray -> (Int,Int) -> IO String
+v_writeByteSliceOrError h a s = byteMessage (byteSlice c_writeSlice h a s)
+v_sha256FeedOrError h a s = byteMessage (byteSlice c_feedSlice h a s)
+
+v_byteBufPutSlice :: Int -> ByteArray -> (Int,Int) -> IO ()
+{-# INLINE v_byteBufPutSlice #-}
+v_byteBufPutSlice handle array slice = do
+  h <- evaluate handle
+  ByteArray size (AI.IOUArray (AB.STUArray _ _ _ bytes)) <- evaluate array
+  (offset,count) <- evaluate slice
+  i <- evaluate offset
+  n <- evaluate count
+  c_appendSlice h bytes (fromIntegral size) i n
+
+v_closeByteHandleOrError :: Int -> IO String
+v_closeByteHandleOrError handle = do
+  h <- evaluate handle
+  byteMessage (c_closeBytes h)
+
+v_sha256StartOrError :: IO (String,Int)
+v_sha256StartOrError = mask_ $ byteNumber c_shaStart
+
+v_sha256FinishOrError :: Int -> IO (String,String)
+v_sha256FinishOrError handle = do
+  h <- evaluate handle
+  allocaBytes 65 $ \hex -> do
+    message <- byteMessage (c_shaFinish h hex)
+    digest <- byteMessage (pure hex)
+    pure (message,digest)
+
+v_sha256Abort, v_byteBufAbort :: Int -> IO ()
+v_sha256Abort handle = evaluate handle >>= c_shaAbort
+v_byteBufAbort handle = evaluate handle >>= c_bufAbort
+
+v_newByteBufOrError :: Int -> Int -> IO (String,Int)
+v_newByteBufOrError initial limit = do
+  n <- evaluate initial
+  bound <- evaluate limit
+  mask_ $ byteNumber (c_newBuffer n bound)
+
+{-# INLINE byteBinary #-}
+byteBinary :: (Int64 -> Int64 -> IO a) -> Int -> Int -> IO a
+byteBinary call first second = do
+  a <- evaluate first
+  b <- evaluate second
+  call a b
+
+v_byteBufPutU8, v_byteBufPutVarInt :: Int -> Int -> IO ()
+{-# INLINE v_byteBufPutU8 #-}
+v_byteBufPutU8 = byteBinary c_u8
+{-# INLINE v_byteBufPutVarInt #-}
+v_byteBufPutVarInt = byteBinary c_varInt
+
+v_sha256FeedByteBufOrError, v_writeByteBufOrError :: Int -> Int -> IO String
+v_sha256FeedByteBufOrError h b = byteMessage (byteBinary c_feedBuffer h b)
+v_writeByteBufOrError h b = byteMessage (byteBinary c_writeBuffer h b)
+
+v_byteBufPutUtf8 :: Int -> String -> IO ()
+{-# INLINE v_byteBufPutUtf8 #-}
+v_byteBufPutUtf8 handle text = do
+  h <- evaluate handle
+  TI.Text (TA.ByteArray bytes) off len <- evaluate (stringText text)
+  -- No GC or callbacks during unsafe FFI. Pass the backing UTF-8 bytes
+  -- directly, including embedded NUL and nonzero offsets into movable Text.
+  let size = G.I# (G.sizeofByteArray# bytes)
+      start = if off < 0 || len < 0 || off > size - len then maxBound else fromIntegral off
+  c_utf8 h bytes start (fromIntegral len)
+
+v_byteBufLengthOrError :: Int -> IO (String,Int)
+v_byteBufLengthOrError handle = evaluate handle >>= byteNumber . c_bufLength
+
+v_byteBufFinishOrError :: Int -> IO (String,ByteArray)
+v_byteBufFinishOrError handle = evaluate handle >>= byteOutput . c_finish
+
+v_copyByteArraySliceOrError :: (ByteArray,Int) -> (ByteArray,Int) -> Int -> IO String
+v_copyByteArraySliceOrError dst src count = do
+  (target,dstStart) <- evaluate dst
+  ByteArray dn ds <- evaluate target
+  i <- evaluate dstStart
+  (source,srcStart) <- evaluate src
+  ByteArray sn ss <- evaluate source
+  j <- evaluate srcStart
+  n <- evaluate count
+  withByteStorage ds $ \d -> withByteStorage ss $ \s ->
+    byteMessage (c_copySlice d (fromIntegral dn) i s (fromIntegral sn) j n)
 
 foreign import ccall safe "mlf_ghc_byte_array_digest" c_byteArrayDigest :: Ptr Word8 -> CSize -> CString -> IO ()
 foreign import ccall safe "mlf_ghc_byte_array_equal" c_byteArrayEqual :: Ptr Word8 -> Ptr Word8 -> CSize -> IO CInt

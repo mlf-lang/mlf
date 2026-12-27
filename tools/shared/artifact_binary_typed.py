@@ -27,8 +27,8 @@ SCHEMAS['Bool'] = {6: (), 7: ()}
 def frozen(value):
     return tuple(frozen(x) for x in value) if isinstance(value,(list,tuple)) else value
 
-def validate_type(document, root, family, *, primitive_max=137):
-    require(primitive_max in (131, 137), 'supported primitive declaration domain')
+def validate_type(document, root, family, *, primitive_max=157):
+    require(primitive_max in (131, 137, 157), 'supported primitive declaration domain')
     pending, seen = [(root,frozen(family))], set()
     while pending:
         index, typ = pending.pop()

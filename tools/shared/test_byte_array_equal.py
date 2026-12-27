@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -11,6 +12,7 @@ import sys
 
 from default_stdlib import configuration
 from test_direct import CommandRunner, authenticate_build, compile_runtime, sha, verify_file
+from test_native_string_index import local_c_closure
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'tools/shared/fixtures/byte-array-equal'
@@ -62,9 +64,10 @@ def main():
                 objects.append(path)
         inputs = [*FIXTURES.glob('*.hs'), receipt, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/default_stdlib.py',
+                  ROOT / 'tools/shared/test_native_string_index.py',
                   ROOT / 'host/ghc/MLF/Host/IO.hs', ROOT / 'host/ghc/cbits/host.c',
                   ROOT / 'tests/native/runtime_byte_array_equal.c',
-                  ROOT / 'runtime/mlf_process_supervisor.c', ROOT / 'runtime/mlf_runtime.c',
+                  ROOT / 'runtime/mlf_process_supervisor.c', *local_c_closure(ROOT / 'runtime/mlf_runtime.c'),
                   *sorted((ROOT / 'runtime').glob('*.h')), Path(sys.executable).resolve(),
                   Path(native['clang']), Path(producer['cc']['path']),
                   Path(shutil.which('pkg-config')).resolve()]
@@ -103,7 +106,7 @@ def main():
                    '-i' + str(build / 'objects'), injected, '-o', output / 'EqualGC.o',
                    '-ohi', output / 'EqualGC.hi'])
         for label, fixture, extra in [('oracle', 'Host.hs', [output / 'EqualGC.o']),
-                                      ('host', 'Equal.hs', [])]:
+                                      ('host', 'Equal.hs', []), ('streams', 'Streams.hs', [])]:
             runner.run('compile-' + label, [ghc, '-c', *flags, '-i', '-i' + str(output),
                        '-i' + str(build / 'objects'), FIXTURES / fixture,
                        '-o', output / (label + '-Main.o'), '-ohi', output / (label + '-Main.hi')])
@@ -185,6 +188,45 @@ def main():
                 if message not in text or (mode == 'left' and 'right-demand' in text):
                     raise ValueError('incorrect IO demand diagnostic: ' + lane + '/' + mode)
         record['demand_checks_per_lane'] = 4
+        # One fixture shares the wire format, lazy action and failure controls
+        # across GHC, the interpreter and both native optimization levels.
+        source = FIXTURES / 'Streams.hs'
+        emit = [build / 'bin/emlf', '-i', ROOT / 'libraries/mlf-foundation']
+        ir, xml = output / 'streams.ll', output / 'streams.xmlf'
+        ir.write_bytes(runner.run('emit-streams-llvm', [*emit, '--emit-llvm-gc', source]).stdout)
+        xml.write_bytes(runner.run('emit-streams-xmlf', [*emit, source]).stdout)
+        artifact(ir)
+        artifact(xml)
+        streams = {'host': [output / 'streams'],
+                   'interpreter': [build / 'bin/emlf', '--run-xmlf', xml, '--']}
+        for opt in ('0', '2'):
+            exe = output / ('streams-O' + opt)
+            runner.run('link-streams-O' + opt, [native['clang'], '-O' + opt, '-Wno-override-module',
+                       ir, output / ('runtime-O' + opt + '.o'), *native['link_args'], '-lpthread', '-ldl', '-o', exe])
+            artifact(exe)
+            streams['native-O' + opt] = [exe]
+        wire = bytes.fromhex('ff007f8001ff7f808001ffffffffffffffff7f4100c3a9e99baa6263')
+        digest = hashlib.sha256(wire).hexdigest()
+        record['byte_streams'] = {}
+        for lane, argv in streams.items():
+            target = output / ('bytes-雪-' + lane)
+            count = '33000' if lane.startswith('native') else '0'
+            controls = {'MLF_GC_VERIFY': '2', 'MLF_NURSERY_MB': '1', 'GC_INITIAL_HEAP_SIZE': '4M'}
+            runner.run('streams-' + lane, [*argv, target, count], expected=(digest + '\n').encode(),
+                       overrides=controls)
+            if target.read_bytes() != b'bc':
+                raise ValueError('incorrect stream contents: ' + lane)
+            artifact(target)
+            error = runner.run('streams-order-' + lane, [*argv, 'order', '0'], expected=b'', status=1)
+            if b'first' not in error.stderr or any(x in error.stderr for x in (b'second', b'third', b'fourth')):
+                raise ValueError('incorrect copy operand order: ' + lane)
+            for mode, first, other in [('put-order', b'left-put', b'right-put'),
+                                       ('put-right', b'right-put', b'left-put')]:
+                error = runner.run('streams-' + mode + '-' + lane, [*argv, mode, '0'], expected=b'', status=1)
+                if first not in error.stderr or other in error.stderr:
+                    raise ValueError('incorrect byte buffer operand order: ' + lane + '/' + mode)
+            record['byte_streams'][lane] = digest
+        print('PASS byte streams: ' + ', '.join(streams) + ' ' + digest)
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             if sha(path) != digest:
                 raise ValueError('input or artifact changed: ' + path)

@@ -23,7 +23,7 @@ observe action = do
     Right () -> Right ()
 
 metadata = do
-  need "append-only primitive inventory" (map Meta.primitiveCode Meta.allPrimitives == [0..137])
+  need "append-only primitive inventory" (map Meta.primitiveCode Meta.allPrimitives == [0..157])
   need "existing opcode retained" (Meta.primitiveCode T.PStringUtf8Length == 136)
   need "binary IO primitive metadata" (Meta.primitiveCode T.PByteArrayEqual == 137 &&
     Meta.primitiveArity T.PByteArrayEqual == 2 && not (Meta.primitiveStrict T.PByteArrayEqual))

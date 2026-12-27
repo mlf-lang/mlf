@@ -121,6 +121,12 @@ primitiveActionResultHint p =
     PFileExists -> Just HintBool
     PDirectoryExists -> Just HintBool
     PByteArrayEqual -> Just HintBool
+    PSha256Abort -> Just HintImmCtor
+    PByteBufPutU8 -> Just HintImmCtor
+    PByteBufPutVarInt -> Just HintImmCtor
+    PByteBufPutUtf8 -> Just HintImmCtor
+    PByteBufPutSlice -> Just HintImmCtor
+    PByteBufAbort -> Just HintImmCtor
     PPutStr -> Just HintImmCtor
     PPutStrLn -> Just HintImmCtor
     PPrintInt -> Just HintImmCtor

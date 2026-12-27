@@ -17,6 +17,13 @@ module MLF.Primitive
   , newIntTable, readIntTable, writeIntTable, andInt, stringLength, stringUtf8Length, stringCodeAt, stringSlice
   , stringFromCode, compareString, readDouble, doubleToBits, doubleFromBits, seq, panic
   , readByteFileOrError, writeByteFileOrError, byteArrayDigest, byteArrayCRC32, byteArrayEqual
+  , openByteReaderOrError, readByteRangeOrError, openByteWriterOrError
+  , writeByteSliceOrError, closeByteHandleOrError, sha256StartOrError
+  , sha256FeedOrError, sha256FeedByteBufOrError, sha256FinishOrError
+  , sha256Abort, newByteBufOrError, byteBufPutU8
+  , byteBufPutVarInt, byteBufPutUtf8, byteBufPutSlice
+  , byteBufLengthOrError, byteBufFinishOrError, byteBufAbort
+  , writeByteBufOrError, copyByteArraySliceOrError
   , readFile, writeFile, fileExists, canonicalPath, getArgCount, getArg, putErr
   , exitWith, getExecutablePath, getContents, stReturn, stBind, runST, stToIO, newSTArray
   , readSTArray, writeSTArray, lengthSTArray, freezeSTArray, getEnv, setEnv, unsetEnv, runProcess
@@ -262,6 +269,83 @@ byteArrayCRC32 = IO.v_byteArrayCRC32
 -- Compare current contents exactly when the action runs, left operand first.
 byteArrayEqual :: ByteArray -> ByteArray -> IO Bool
 byteArrayEqual = IO.v_byteArrayEqual
+
+-- A single native executor owns the handles. GHC serializes table access
+-- with a C mutex. Stale or wrong-kind tokens never affect a live resource.
+-- Close and finish consume valid handles even on late errors. A physical
+-- write error disables further writes. Close and discard the partial file.
+-- Both aborts are safe for exception cleanup and ignore repeated, stale,
+-- zero and wrong-kind tokens.
+openByteReaderOrError :: String -> Int -> IO (String, (Int, Int))
+openByteReaderOrError = IO.v_openByteReaderOrError
+
+readByteRangeOrError :: Int -> Int -> Int -> IO (String, ByteArray)
+readByteRangeOrError = IO.v_readByteRangeOrError
+
+openByteWriterOrError :: String -> IO (String, Int)
+openByteWriterOrError = IO.v_openByteWriterOrError
+
+writeByteSliceOrError :: Int -> ByteArray -> (Int, Int) -> IO String
+writeByteSliceOrError = IO.v_writeByteSliceOrError
+
+closeByteHandleOrError :: Int -> IO String
+closeByteHandleOrError = IO.v_closeByteHandleOrError
+
+sha256StartOrError :: IO (String, Int)
+sha256StartOrError = IO.v_sha256StartOrError
+
+sha256FeedOrError :: Int -> ByteArray -> (Int, Int) -> IO String
+sha256FeedOrError = IO.v_sha256FeedOrError
+
+-- sha -> buf. Borrow the current prefix without consuming the buffer.
+sha256FeedByteBufOrError :: Int -> Int -> IO String
+sha256FeedByteBufOrError = IO.v_sha256FeedByteBufOrError
+
+sha256FinishOrError :: Int -> IO (String, String)
+sha256FinishOrError = IO.v_sha256FinishOrError
+
+sha256Abort :: Int -> IO ()
+sha256Abort = IO.v_sha256Abort
+
+newByteBufOrError :: Int -> Int -> IO (String, Int)
+newByteBufOrError = IO.v_newByteBufOrError
+
+-- Puts latch the first failure on a live buffer. Subsequent puts are inert.
+-- Length, feed and write report the error without consuming the buffer.
+-- Finish consumes it even on failure. Puts to invalid handles do nothing.
+{-# INLINE byteBufPutU8 #-}
+byteBufPutU8 :: Int -> Int -> IO ()
+byteBufPutU8 = IO.v_byteBufPutU8
+
+{-# INLINE byteBufPutVarInt #-}
+byteBufPutVarInt :: Int -> Int -> IO ()
+byteBufPutVarInt = IO.v_byteBufPutVarInt
+
+{-# INLINE byteBufPutUtf8 #-}
+byteBufPutUtf8 :: Int -> String -> IO ()
+byteBufPutUtf8 = IO.v_byteBufPutUtf8
+
+{-# INLINE byteBufPutSlice #-}
+byteBufPutSlice :: Int -> ByteArray -> (Int, Int) -> IO ()
+byteBufPutSlice = IO.v_byteBufPutSlice
+
+byteBufLengthOrError :: Int -> IO (String, Int)
+byteBufLengthOrError = IO.v_byteBufLengthOrError
+
+byteBufFinishOrError :: Int -> IO (String, ByteArray)
+byteBufFinishOrError = IO.v_byteBufFinishOrError
+
+byteBufAbort :: Int -> IO ()
+byteBufAbort = IO.v_byteBufAbort
+
+-- writer -> buf. Borrow the current prefix without consuming the buffer.
+writeByteBufOrError :: Int -> Int -> IO String
+writeByteBufOrError = IO.v_writeByteBufOrError
+
+-- Destination first. Only mutate a caller-owned mutable ByteArray.
+-- Never write to an array already published as immutable.
+copyByteArraySliceOrError :: (ByteArray, Int) -> (ByteArray, Int) -> Int -> IO String
+copyByteArraySliceOrError = IO.v_copyByteArraySliceOrError
 
 readFile :: String -> IO String
 readFile = IO.v_readFile

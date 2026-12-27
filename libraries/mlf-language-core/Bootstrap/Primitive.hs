@@ -156,6 +156,26 @@ primitiveCode p =
     PPackStringFields -> 135
     PStringUtf8Length -> 136
     PByteArrayEqual -> 137
+    POpenByteReaderOrError -> 138
+    PReadByteRangeOrError -> 139
+    POpenByteWriterOrError -> 140
+    PWriteByteSliceOrError -> 141
+    PCloseByteHandleOrError -> 142
+    PSha256StartOrError -> 143
+    PSha256FeedOrError -> 144
+    PSha256FeedByteBufOrError -> 145
+    PSha256FinishOrError -> 146
+    PSha256Abort -> 147
+    PNewByteBufOrError -> 148
+    PByteBufPutU8 -> 149
+    PByteBufPutVarInt -> 150
+    PByteBufPutUtf8 -> 151
+    PByteBufPutSlice -> 152
+    PByteBufLengthOrError -> 153
+    PByteBufFinishOrError -> 154
+    PByteBufAbort -> 155
+    PWriteByteBufOrError -> 156
+    PCopyByteArraySliceOrError -> 157
 
 primitiveName :: Primitive -> String
 primitiveName p =
@@ -298,6 +318,26 @@ primitiveName p =
     PPackStringFields -> "packStringFields"
     PStringUtf8Length -> "stringUtf8Length"
     PByteArrayEqual -> "byteArrayEqual"
+    POpenByteReaderOrError -> "openByteReaderOrError"
+    PReadByteRangeOrError -> "readByteRangeOrError"
+    POpenByteWriterOrError -> "openByteWriterOrError"
+    PWriteByteSliceOrError -> "writeByteSliceOrError"
+    PCloseByteHandleOrError -> "closeByteHandleOrError"
+    PSha256StartOrError -> "sha256StartOrError"
+    PSha256FeedOrError -> "sha256FeedOrError"
+    PSha256FeedByteBufOrError -> "sha256FeedByteBufOrError"
+    PSha256FinishOrError -> "sha256FinishOrError"
+    PSha256Abort -> "sha256Abort"
+    PNewByteBufOrError -> "newByteBufOrError"
+    PByteBufPutU8 -> "byteBufPutU8"
+    PByteBufPutVarInt -> "byteBufPutVarInt"
+    PByteBufPutUtf8 -> "byteBufPutUtf8"
+    PByteBufPutSlice -> "byteBufPutSlice"
+    PByteBufLengthOrError -> "byteBufLengthOrError"
+    PByteBufFinishOrError -> "byteBufFinishOrError"
+    PByteBufAbort -> "byteBufAbort"
+    PWriteByteBufOrError -> "writeByteBufOrError"
+    PCopyByteArraySliceOrError -> "copyByteArraySliceOrError"
 
 legacyPrimitives :: [Primitive]
 legacyPrimitives =
@@ -307,7 +347,7 @@ allPrimitives :: [Primitive]
 allPrimitives =
   S.append
     legacyPrimitives
-    [PTextToChars, PTextFromChars, PCharCode, PCharFromCode, PUserError, PIOError, PCatchIOError, PIOErrorString, PEmptyCallStack, PPushCallStack, PPrettyCallStack, PIOErrorWithStack, PConcatStringList, POrInt, PXorInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt, PCountLeadingZerosInt, PCountTrailingZerosInt, PPopCountInt, PIntToInteger, PIntegerToInt, PAddInteger, PSubInteger, PMulInteger, PQuotInteger, PRemInteger, PEqInteger, PLtInteger, PShowInteger, PReadInteger, PIntegerToDouble, PUnsignedLtInt, PReadByteFileOrError, PWriteByteFileOrError, PByteArrayDigest, PFreezeSTArray, PSTToIO, PByteArrayCRC32, PPackStringFields, PStringUtf8Length, PByteArrayEqual]
+    [PTextToChars, PTextFromChars, PCharCode, PCharFromCode, PUserError, PIOError, PCatchIOError, PIOErrorString, PEmptyCallStack, PPushCallStack, PPrettyCallStack, PIOErrorWithStack, PConcatStringList, POrInt, PXorInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt, PCountLeadingZerosInt, PCountTrailingZerosInt, PPopCountInt, PIntToInteger, PIntegerToInt, PAddInteger, PSubInteger, PMulInteger, PQuotInteger, PRemInteger, PEqInteger, PLtInteger, PShowInteger, PReadInteger, PIntegerToDouble, PUnsignedLtInt, PReadByteFileOrError, PWriteByteFileOrError, PByteArrayDigest, PFreezeSTArray, PSTToIO, PByteArrayCRC32, PPackStringFields, PStringUtf8Length, PByteArrayEqual, POpenByteReaderOrError, PReadByteRangeOrError, POpenByteWriterOrError, PWriteByteSliceOrError, PCloseByteHandleOrError, PSha256StartOrError, PSha256FeedOrError, PSha256FeedByteBufOrError, PSha256FinishOrError, PSha256Abort, PNewByteBufOrError, PByteBufPutU8, PByteBufPutVarInt, PByteBufPutUtf8, PByteBufPutSlice, PByteBufLengthOrError, PByteBufFinishOrError, PByteBufAbort, PWriteByteBufOrError, PCopyByteArraySliceOrError]
 
 lookupTargetPrimitive :: String -> Maybe Primitive
 lookupTargetPrimitive name = S.find (\p -> eqString (primitiveName p) name) allPrimitives
@@ -550,6 +590,26 @@ primitiveSignature p =
           (Applied "ByteArray" [])
           (Function (Applied "ByteArray" []) (Applied "IO" [Applied "Bool" []]))
       )
+    POpenByteReaderOrError -> ([], Function (Applied "String" []) (Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "(,)" [Applied "Int" [], Applied "Int" []]]])))
+    PReadByteRangeOrError -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "ByteArray" []]]))))
+    POpenByteWriterOrError -> ([], Function (Applied "String" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]]))
+    PWriteByteSliceOrError -> ([], Function (Applied "Int" []) (Function (Applied "ByteArray" []) (Function (Applied "(,)" [Applied "Int" [], Applied "Int" []]) (Applied "IO" [Applied "String" []]))))
+    PCloseByteHandleOrError -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "String" []]))
+    PSha256StartOrError -> ([], Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]])
+    PSha256FeedOrError -> ([], Function (Applied "Int" []) (Function (Applied "ByteArray" []) (Function (Applied "(,)" [Applied "Int" [], Applied "Int" []]) (Applied "IO" [Applied "String" []]))))
+    PSha256FeedByteBufOrError -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "String" []])))
+    PSha256FinishOrError -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "String" []]]))
+    PSha256Abort -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "()" []]))
+    PNewByteBufOrError -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]])))
+    PByteBufPutU8 -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "()" []])))
+    PByteBufPutVarInt -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "()" []])))
+    PByteBufPutUtf8 -> ([], Function (Applied "Int" []) (Function (Applied "String" []) (Applied "IO" [Applied "()" []])))
+    PByteBufPutSlice -> ([], Function (Applied "Int" []) (Function (Applied "ByteArray" []) (Function (Applied "(,)" [Applied "Int" [], Applied "Int" []]) (Applied "IO" [Applied "()" []]))))
+    PByteBufLengthOrError -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]]))
+    PByteBufFinishOrError -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "ByteArray" []]]))
+    PByteBufAbort -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "()" []]))
+    PWriteByteBufOrError -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "String" []])))
+    PCopyByteArraySliceOrError -> ([], Function (Applied "(,)" [Applied "ByteArray" [], Applied "Int" []]) (Function (Applied "(,)" [Applied "ByteArray" [], Applied "Int" []]) (Function (Applied "Int" []) (Applied "IO" [Applied "String" []]))))
     PByteArrayCRC32 ->
       ( [],
         Function
@@ -969,6 +1029,32 @@ primitiveArity p =
     PPackStringFields -> 1
     PStringUtf8Length -> 1
     PByteArrayEqual -> 2
+    POpenByteReaderOrError -> 2
+    PReadByteRangeOrError -> 3
+    POpenByteWriterOrError -> 1
+    PWriteByteSliceOrError -> 3
+    PCloseByteHandleOrError -> 1
+    PSha256StartOrError -> 0
+    PSha256FeedOrError -> 3
+    PSha256FeedByteBufOrError -> 2
+    PSha256FinishOrError -> 1
+    PSha256Abort -> 1
+    PNewByteBufOrError -> 2
+    PByteBufPutU8 -> 2
+    PByteBufPutVarInt -> 2
+    PByteBufPutUtf8 -> 2
+    PByteBufPutSlice -> 3
+    PByteBufLengthOrError -> 1
+    PByteBufFinishOrError -> 1
+    PByteBufAbort -> 1
+    PWriteByteBufOrError -> 2
+    PCopyByteArraySliceOrError -> 3
+
+-- Contiguous wire codes dispatched by the native mlf_io_exec family.
+isByteIOPrimitive :: Primitive -> Bool
+isByteIOPrimitive p =
+  let n = primitiveCode p
+   in n >= 138 && n <= 157
 
 fieldArity :: Field -> Int
 fieldArity field =

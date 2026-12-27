@@ -174,6 +174,7 @@ KHASH_INIT(mlf_tagged, MlfValue *, MlfValue *, 1, tagged_hash, tagged_equal)
 /* A demanded closure application in generated code uses this ABI. */
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
 _Static_assert(CLOSURE_MULTI == 41, "compact multi-argument closure tag ABI");
+_Static_assert(PRIMITIVE_COUNT <= UINT16_MAX, "IO_ACTION3 opcode width");
 _Static_assert(offsetof(MlfObj, as.action.operation) == 8u &&
                offsetof(MlfObj, as.action.first) == 16u &&
                offsetof(MlfObj, as.action.second) == 24u, "compact action 32B layout");
@@ -1983,6 +1984,7 @@ static void trace_value_common(void *owner, MlfObj *v) {
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
+    case IO_ACTION3:
         trace_value_slot(owner, &v->as.array_write.array);
         trace_value_slot(owner, &v->as.array_write.index);
         trace_value_slot(owner, &v->as.array_write.entry);
@@ -2194,7 +2196,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
                  * actively read the owner's tag so 0xDD poison (VERIFY=1) or PROT_NONE
                  * (VERIFY=2) immediately traps any unpruned dead Old-Gen owner. */
                 MlfObj *v = (MlfObj *)f.owner;
-                if ((unsigned)v->tag > (unsigned)CLOSURE_MULTI) {
+                if ((unsigned)v->tag > (unsigned)IO_ACTION3) {
                     fprintf(stderr, "MLF_GC_VERIFY FAIL: corrupted FRESH_OLD_VALUE owner %p (tag=%u)\n",
                             f.owner, (unsigned)v->tag);
                     abort();
@@ -2331,7 +2333,7 @@ static MLF_NOINLINE MLF_COLD MlfValue *selector_field(MlfValue *v, const void *p
                 bytes < 16u || ++forwards > LIMIT) return NULL;
             v = (MlfValue *)nursery_read_ptr(raw + 8);
         } else if (is_whnf_fast(v) != (tag >= CLOSURE) || tag <= BUSY ||
-                   tag > CLOSURE_MULTI || tag == CONSTRUCTOR_2_RESERVED ||
+                   tag > IO_ACTION3 || tag == CONSTRUCTOR_2_RESERVED ||
                    tag == ST_ACTION_RESERVED) {
             return NULL;
         } else if (tag == INDIRECT) {
@@ -3261,6 +3263,7 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
+    case IO_ACTION3:
         old_mark_val_slot_outline(&v->as.array_write.array);
         old_mark_val_slot_outline(&v->as.array_write.index);
         old_mark_val_slot_outline(&v->as.array_write.entry);
@@ -4608,7 +4611,7 @@ MlfValue *mlf_primitive(int64_t identity) {
     if (identity < 0 || identity >= PRIMITIVE_COUNT) fail("unknown primitive");
     if (identity == EMPTY_CALL_STACK) return mlf_tag_whnf(value(CALL_STACK));
     if (identity == GET_LINE || identity == GET_BYTE_LINE || identity == NEW_INT_TABLE || identity == GET_ARG_COUNT ||
-        identity == GET_EXECUTABLE_PATH || identity == GET_CONTENTS)
+        identity == GET_EXECUTABLE_PATH || identity == GET_CONTENTS || identity == SHA256_START_OR_ERROR)
         return action((Primitive)identity, NULL, NULL);
     if (MLF_UNLIKELY(!static_primitives_initialized)) init_static_primitives();
     return mlf_tag_whnf(&static_primitives[identity]);
@@ -5924,6 +5927,11 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case NEW_BYTE_ARRAY: case READ_BYTE_ARRAY: case LENGTH_BYTE_ARRAY: case BYTE_ARRAY_FROM_STRING:
     case GET_BYTE_LINE: case NEW_INT_TABLE: case READ_INT_TABLE:
     case READ_BYTE_FILE_OR_ERROR: case WRITE_BYTE_FILE_OR_ERROR: case BYTE_ARRAY_DIGEST: case BYTE_ARRAY_EQUAL:
+    case OPEN_BYTE_READER_OR_ERROR: case OPEN_BYTE_WRITER_OR_ERROR: case CLOSE_BYTE_HANDLE_OR_ERROR:
+    case SHA256_START_OR_ERROR: case SHA256_FEED_BYTE_BUF_OR_ERROR: case SHA256_FINISH_OR_ERROR:
+    case SHA256_ABORT: case NEW_BYTE_BUF_OR_ERROR: case BYTE_BUF_PUT_U8:
+    case BYTE_BUF_PUT_VAR_INT: case BYTE_BUF_PUT_UTF8: case BYTE_BUF_LENGTH_OR_ERROR:
+    case BYTE_BUF_FINISH_OR_ERROR: case BYTE_BUF_ABORT: case WRITE_BYTE_BUF_OR_ERROR:
     case READ_FILE: case WRITE_FILE: case FILE_EXISTS: case CANONICAL_PATH:
     case GET_ARG_COUNT: case GET_ARG: case PUT_ERR: case EXIT_WITH:
     case GET_EXECUTABLE_PATH: case GET_CONTENTS:
@@ -5935,6 +5943,12 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case PUT_BYTES: return array_write_action(PUT_BYTES_ACTION,a,b,c);
     case WRITE_INT_TABLE: return array_write_action(WRITE_TABLE_ACTION,a,b,c);
     case BYTE_ARRAY_CRC32: return array_write_action(CRC32_ACTION,a,b,c);
+    case READ_BYTE_RANGE_OR_ERROR: case WRITE_BYTE_SLICE_OR_ERROR: case SHA256_FEED_OR_ERROR:
+    case BYTE_BUF_PUT_SLICE: case COPY_BYTE_ARRAY_SLICE_OR_ERROR: {
+        MlfValue *op = array_write_action(IO_ACTION3, a, b, c);
+        mlf_untag(op)->aux = (uint16_t)p;
+        return op;
+    }
     case EMPTY_CALL_STACK: return mlf_tag_whnf(value(CALL_STACK));
     case PUSH_CALL_STACK: return push_call_stack(a, b);
     case PRETTY_CALL_STACK: return pretty_call_stack(a);
@@ -6017,7 +6031,8 @@ static const size_t primitive_arities[] = {
     1,2,3,1,2,1,1,1,2,1,1,2,1,1,0,1,1,1,0,0,
     1,2,1,2,2,3,1,
     1,2,1,2,1,1,1,1,1,1, 2,1,3,2,3,2,1,1,1,2,3,2, 1,1,1,1,1,1,2,1, 0,2,1,2, 1,
-    2,2,2,2,2,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,2,2,2,1,1,1,3,1,1,2
+    2,2,2,2,2,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,2,2,2,1,1,1,3,1,1,2,
+    2,3,1,3,1,0,3,2,1,1,2,2,2,2,3,1,1,1,2,3
 };
 _Static_assert(sizeof(primitive_arities) / sizeof(primitive_arities[0]) == PRIMITIVE_COUNT,
                "primitive arity inventory mismatch");
@@ -6401,6 +6416,9 @@ MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
  * IO actions; only the ordinary strict primitives demand their operands. */
 MlfValue *mlf_prim1(int64_t p, MlfValue *a) {
     switch (p) {
+    case OPEN_BYTE_WRITER_OR_ERROR: case CLOSE_BYTE_HANDLE_OR_ERROR: case SHA256_FINISH_OR_ERROR:
+    case SHA256_ABORT: case BYTE_BUF_LENGTH_OR_ERROR: case BYTE_BUF_FINISH_OR_ERROR:
+    case BYTE_BUF_ABORT:
     case COUNT_LEADING_ZEROS_INT: case COUNT_TRAILING_ZEROS_INT: case POP_COUNT_INT: case INT_TO_INTEGER: case INTEGER_TO_INT: case SHOW_INTEGER: case READ_INTEGER: case INTEGER_TO_DOUBLE:
     case TEXT_TO_CHARS: case TEXT_FROM_CHARS: case CHAR_CODE: case CHAR_FROM_CODE: case CONCAT_STRING_LIST: case PACK_STRING_FIELDS:
     case USER_ERROR: case IO_ERROR: case IO_ERROR_STRING: case PRETTY_CALL_STACK:
@@ -6419,6 +6437,9 @@ MlfValue *mlf_prim1(int64_t p, MlfValue *a) {
 }
 MlfValue *mlf_prim2(int64_t p, MlfValue *a, MlfValue *b) {
     switch (p) {
+    case OPEN_BYTE_READER_OR_ERROR: case SHA256_FEED_BYTE_BUF_OR_ERROR: case NEW_BYTE_BUF_OR_ERROR:
+    case BYTE_BUF_PUT_U8: case BYTE_BUF_PUT_VAR_INT: case BYTE_BUF_PUT_UTF8:
+    case WRITE_BYTE_BUF_OR_ERROR:
     case OR_INT: case XOR_INT: case SHIFT_LINT: case SHIFT_RINT: case UNSIGNED_SHIFT_RINT: case ADD_INTEGER: case SUB_INTEGER: case MUL_INTEGER: case QUOT_INTEGER: case REM_INTEGER: case EQ_INTEGER: case LT_INTEGER: case UNSIGNED_LT_INT:
     case CATCH_IO_ERROR: case PUSH_CALL_STACK: case IO_ERROR_WITH_STACK:
     case IO_BIND: case CONCAT_STRING: case ADD_INT: case SUB_INT: case EQ_INT: case LT_INT: case EQ_STRING:
@@ -6438,12 +6459,37 @@ MlfValue *mlf_prim2(int64_t p, MlfValue *a, MlfValue *b) {
 
 MlfValue *mlf_prim3(int64_t p, MlfValue *a, MlfValue *b, MlfValue *c) {
     switch (p) {
+    case READ_BYTE_RANGE_OR_ERROR: case WRITE_BYTE_SLICE_OR_ERROR: case SHA256_FEED_OR_ERROR:
+    case BYTE_BUF_PUT_SLICE: case COPY_BYTE_ARRAY_SLICE_OR_ERROR:
     case IF_THEN_ELSE: case WRITE_INT_ARRAY: case WRITE_DOUBLE_ARRAY: case WRITE_BYTE_ARRAY: case PUT_BYTES: case WRITE_INT_TABLE: case STRING_SLICE:
     case ASYNC_NEW_COMPLETION: case ASYNC_READ_COMPLETION: case ASYNC_DELAY:
     case WRITE_ST_ARRAY: case BYTE_ARRAY_CRC32:
         return primitive_result((Primitive)p,a,b,c);
     default: fail("ternary primitive arity mismatch");
     }
+}
+
+static MlfValue *exec_byte_io(int64_t p, size_t arity, MlfValue *a, MlfValue *b, MlfValue *c) {
+    if (p < OPEN_BYTE_READER_OR_ERROR || p > COPY_BYTE_ARRAY_SLICE_OR_ERROR ||
+        primitive_arities[p] != arity)
+        fail("direct IO primitive arity mismatch");
+    return mlf_sys_exec_byte_op((Primitive)p, a, b, c);
+}
+
+MlfValue *mlf_io_exec0(int64_t primitive) {
+    return exec_byte_io(primitive, 0, NULL, NULL, NULL);
+}
+
+MlfValue *mlf_io_exec1(int64_t primitive, MlfValue *a) {
+    return exec_byte_io(primitive, 1, a, NULL, NULL);
+}
+
+MlfValue *mlf_io_exec2(int64_t primitive, MlfValue *a, MlfValue *b) {
+    return exec_byte_io(primitive, 2, a, b, NULL);
+}
+
+MlfValue *mlf_io_exec3(int64_t primitive, MlfValue *a, MlfValue *b, MlfValue *c) {
+    return exec_byte_io(primitive, 3, a, b, c);
 }
 
 static void cleanup(void) {
@@ -6909,6 +6955,8 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
                                    operation->as.array_write.entry);
         } else if (operation && operation->tag == CRC32_ACTION) {
             result = mlf_sys_run_crc32(operation);
+        } else if (operation && operation->tag == IO_ACTION3) {
+            if (!mlf_sys_run_action(operation, &result)) fail("invalid ternary IO action");
         } else if (operation && operation->tag == WRITE_TABLE_ACTION) {
             result = mlf_write_int_table(operation->as.array_write.array,operation->as.array_write.index,
                                          operation->as.array_write.entry);

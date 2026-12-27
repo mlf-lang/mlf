@@ -74,7 +74,30 @@ static int valid_utf8(const unsigned char *bytes, size_t length) {
 }
 
 #include "mlf_system.h"
+/* A safe FFI call can be concurrent with short unsafe puts. Never
+ * call into the RTS or retain a borrowed pointer while holding this lock. */
+#ifdef _WIN32
+static SRWLOCK byte_lock = SRWLOCK_INIT;
+#define MLF_BYTE_LOCK() AcquireSRWLockExclusive(&byte_lock)
+#define MLF_BYTE_UNLOCK() ReleaseSRWLockExclusive(&byte_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t byte_lock = PTHREAD_MUTEX_INITIALIZER;
+#define MLF_BYTE_LOCK() do { if (pthread_mutex_lock(&byte_lock)) abort(); } while (0)
+#define MLF_BYTE_UNLOCK() do { if (pthread_mutex_unlock(&byte_lock)) abort(); } while (0)
+#endif
+#define MLF_BYTE_API /* External linkage only in the private GHC adapter. */
 #include "mlf_byte_file.h"
+
+/* The Text owner checks the backing array size before the unsafe call.
+ * Reuse append's bounds check and avoid pointer arithmetic on empty text. */
+void mlf_bytes_utf8_slice(int64_t token, const unsigned char *base, size_t off, size_t len) {
+    if (off > PTRDIFF_MAX || len > PTRDIFF_MAX - off)
+        mlf_bytes_append(token, base, 0, -1, 0);
+    else
+        mlf_bytes_append(token, base, off + len, (int64_t)off, (int64_t)len);
+}
+
 /* Filesystem strings use native UTF-8 bytes, including validation during the
  * action even if its returned String is discarded. Directory.doesFileExist
  * accepts non-directory special files, unlike the native regular-file test. */
@@ -218,7 +241,7 @@ int mlf_ghc_host(int operation,const char *a,size_t na,const char *b,size_t nb,
   else *result=value->as.integer;
   free(value); return 0;
 }
-void mlf_ghc_shutdown(void) { mlf_process_shutdown();mlf_process_binding_clear(); }
+void mlf_ghc_shutdown(void) { mlf_bytes_cleanup(); mlf_process_shutdown();mlf_process_binding_clear(); }
 /* The native contract uses the initial C locale and snprintf binary64 rounding. */
 int mlf_ghc_format(int places,double n,char *buffer) {
   return snprintf(buffer,384,"%.*f",places,n);
@@ -235,7 +258,6 @@ const char *mlf_ghc_write_byte_file(const char *path, size_t path_length,
     return mlf_byte_file_write(path, path_length, bytes, length);
 }
 
-#include "mlf_build_runner_hash.h"
 void mlf_ghc_byte_array_digest(const unsigned char *bytes, size_t length, char hex[65]) {
     build_hash(bytes, length, hex);
 }

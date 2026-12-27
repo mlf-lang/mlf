@@ -85,44 +85,100 @@ static size_t build_sha_full_blocks(uint32_t h[8], const unsigned char *bytes, s
     return complete;
 }
 
-static void build_hash_internal(const unsigned char *bytes,size_t length,char hex[65]) {
-    uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-    size_t pos = build_sha_full_blocks(h, bytes, length);
-    unsigned char tail[128]={0}; size_t remaining=length-pos, size=remaining<56?64:128;
-    memcpy(tail,bytes+pos,remaining); tail[remaining]=128;
-    uint64_t bits=(uint64_t)length*8;
-    for(int i=0;i<8;++i) tail[size-1-i]=(unsigned char)(bits>>(8*i));
-    build_sha_block(h,tail); if(size==128) build_sha_block(h,tail+64);
-    for(int i=0;i<8;++i) snprintf(hex+8*i,9,"%08" PRIx32,h[i]);
-}
 #if defined(__APPLE__) && !defined(MLF_TEST_FORCE_PORTABLE_SHA256)
 #include <CommonCrypto/CommonDigest.h>
+#define MLF_SHA_COMMON_CRYPTO 1
 #endif
-static void build_hash(const unsigned char *bytes,size_t length,char hex[65]) {
-#if defined(__APPLE__) && !defined(MLF_TEST_FORCE_PORTABLE_SHA256)
-    /* The same system SHA-256 used by fileDigest, also for in-memory bytes.
-     * Chunking avoids narrowing a size_t length to CommonCrypto's CC_LONG. */
-    CC_SHA256_CTX context;
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    size_t offset=0;
-    int ok=CC_SHA256_Init(&context);
-    while(ok && offset<length) {
-        size_t count=length-offset;
-        if(count>65536)count=65536;
-        ok=CC_SHA256_Update(&context,bytes+offset,(CC_LONG)count);
-        offset+=count;
-    }
-    if(ok && CC_SHA256_Final(digest,&context)) {
-        static const char digits[]="0123456789abcdef";
-        for(size_t i=0;i<sizeof(digest);++i) {
-            hex[2*i]=digits[digest[i]>>4];
-            hex[2*i+1]=digits[digest[i]&15];
+
+typedef struct {
+    uint64_t total;
+    uint32_t h[8];
+    unsigned char tail[64];
+#ifdef MLF_SHA_COMMON_CRYPTO
+    CC_SHA256_CTX apple;
+    int use_apple;
+#endif
+} MlfSha256Ctx;
+
+static void mlf_sha256_init(MlfSha256Ctx *ctx) {
+    *ctx = (MlfSha256Ctx){.h = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                               0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}};
+#ifdef MLF_SHA_COMMON_CRYPTO
+    ctx->use_apple = CC_SHA256_Init(&ctx->apple);
+#endif
+}
+
+/* Retain at most one partial block. Reject length overflow before mutating
+ * the context, including when a caller feeds the same slice repeatedly. */
+static int mlf_sha256_update(MlfSha256Ctx *ctx, const unsigned char *bytes, size_t length) {
+    if (!length) return 1;
+    if (length > UINT64_MAX / 8 - ctx->total) return 0;
+#ifdef MLF_SHA_COMMON_CRYPTO
+    if (ctx->use_apple) {
+        CC_SHA256_CTX next = ctx->apple;
+        for (size_t offset = 0; offset < length;) {
+            size_t count = length - offset;
+            if (count > 65536) count = 65536;
+            if (!CC_SHA256_Update(&next, bytes + offset, (CC_LONG)count)) return 0;
+            offset += count;
         }
-        hex[64]=0;
-        return;
+        ctx->apple = next;
+        ctx->total += length;
+        return 1;
     }
 #endif
-    build_hash_internal(bytes,length,hex);
+    size_t used = (size_t)(ctx->total % 64);
+    ctx->total += length;
+    if (used) {
+        size_t take = length < 64 - used ? length : 64 - used;
+        memcpy(ctx->tail + used, bytes, take);
+        if (take < 64 - used) return 1;
+        build_sha_block(ctx->h, ctx->tail);
+        bytes += take;
+        length -= take;
+    }
+    size_t complete = build_sha_full_blocks(ctx->h, bytes, length);
+    if (complete < length) memcpy(ctx->tail, bytes + complete, length - complete);
+    return 1;
+}
+
+static int mlf_sha256_final(MlfSha256Ctx *ctx, char hex[65]) {
+#ifdef MLF_SHA_COMMON_CRYPTO
+    if (ctx->use_apple) {
+        static const char digits[] = "0123456789abcdef";
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        if (!CC_SHA256_Final(digest, &ctx->apple)) return 0;
+        for (size_t i = 0; i < sizeof(digest); ++i) {
+            hex[2*i] = digits[digest[i] >> 4];
+            hex[2*i+1] = digits[digest[i] & 15];
+        }
+        hex[64] = 0;
+        return 1;
+    }
+#endif
+    size_t used = (size_t)(ctx->total % 64), size = used < 56 ? 64 : 128;
+    unsigned char tail[128] = {0};
+    memcpy(tail, ctx->tail, used);
+    tail[used] = 128;
+    uint64_t bits = ctx->total * 8;
+    for (int i = 0; i < 8; ++i) tail[size-1-i] = (unsigned char)(bits >> (8*i));
+    build_sha_block(ctx->h, tail);
+    if (size == 128) build_sha_block(ctx->h, tail + 64);
+    for (int i = 0; i < 8; ++i) snprintf(hex + 8*i, 9, "%08" PRIx32, ctx->h[i]);
+    return 1;
+}
+
+static void build_hash(const unsigned char *bytes, size_t length, char hex[65]) {
+    MlfSha256Ctx ctx;
+    mlf_sha256_init(&ctx);
+    if (mlf_sha256_update(&ctx, bytes, length) && mlf_sha256_final(&ctx, hex)) return;
+#ifdef MLF_SHA_COMMON_CRYPTO
+    /* A one-shot caller still owns the input and can retry in software. */
+    mlf_sha256_init(&ctx);
+    ctx.use_apple = 0;
+    if (mlf_sha256_update(&ctx, bytes, length) && mlf_sha256_final(&ctx, hex)) return;
+#endif
+    abort(); /* An in-memory object cannot exceed SHA-256's bit length limit. */
 }
 #ifndef MLF_CRC32_H
 #define MLF_CRC32_H

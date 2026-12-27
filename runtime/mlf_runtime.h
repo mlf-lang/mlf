@@ -141,6 +141,11 @@ MlfValue *mlf_st_freeze_array(MlfValue *array);
 MlfValue *mlf_prim1(int64_t primitive, MlfValue *a);
 MlfValue *mlf_prim2(int64_t primitive, MlfValue *a, MlfValue *b);
 MlfValue *mlf_prim3(int64_t primitive, MlfValue *a, MlfValue *b, MlfValue *c);
+/* Execute a saturated byte IO operation. Use mlf_prim* for deferred actions. */
+MlfValue *mlf_io_exec0(int64_t primitive);
+MlfValue *mlf_io_exec1(int64_t primitive, MlfValue *a);
+MlfValue *mlf_io_exec2(int64_t primitive, MlfValue *a, MlfValue *b);
+MlfValue *mlf_io_exec3(int64_t primitive, MlfValue *a, MlfValue *b, MlfValue *c);
 int64_t mlf_tag(MlfValue *value);
 MlfValue *mlf_field(MlfValue *value, uint64_t index);
 _Noreturn void mlf_match_failure(void);

@@ -954,6 +954,26 @@ primitiveCode primitive = case primitive of
   PPackStringFields -> 135
   PStringUtf8Length -> 136
   PByteArrayEqual -> 137
+  POpenByteReaderOrError -> 138
+  PReadByteRangeOrError -> 139
+  POpenByteWriterOrError -> 140
+  PWriteByteSliceOrError -> 141
+  PCloseByteHandleOrError -> 142
+  PSha256StartOrError -> 143
+  PSha256FeedOrError -> 144
+  PSha256FeedByteBufOrError -> 145
+  PSha256FinishOrError -> 146
+  PSha256Abort -> 147
+  PNewByteBufOrError -> 148
+  PByteBufPutU8 -> 149
+  PByteBufPutVarInt -> 150
+  PByteBufPutUtf8 -> 151
+  PByteBufPutSlice -> 152
+  PByteBufLengthOrError -> 153
+  PByteBufFinishOrError -> 154
+  PByteBufAbort -> 155
+  PWriteByteBufOrError -> 156
+  PCopyByteArraySliceOrError -> 157
 
 primitiveFromCode :: Int -> Either String Primitive
 primitiveFromCode code =
@@ -1370,7 +1390,31 @@ primitiveFromCode code =
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     else
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       if code == 137
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         then Right PByteArrayEqual
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        else malformed "primitive code"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        else bytePrimitiveFromCode code
+
+bytePrimitiveFromCode :: Int -> Either String Primitive
+bytePrimitiveFromCode code = case code of
+  138 -> Right POpenByteReaderOrError
+  139 -> Right PReadByteRangeOrError
+  140 -> Right POpenByteWriterOrError
+  141 -> Right PWriteByteSliceOrError
+  142 -> Right PCloseByteHandleOrError
+  143 -> Right PSha256StartOrError
+  144 -> Right PSha256FeedOrError
+  145 -> Right PSha256FeedByteBufOrError
+  146 -> Right PSha256FinishOrError
+  147 -> Right PSha256Abort
+  148 -> Right PNewByteBufOrError
+  149 -> Right PByteBufPutU8
+  150 -> Right PByteBufPutVarInt
+  151 -> Right PByteBufPutUtf8
+  152 -> Right PByteBufPutSlice
+  153 -> Right PByteBufLengthOrError
+  154 -> Right PByteBufFinishOrError
+  155 -> Right PByteBufAbort
+  156 -> Right PWriteByteBufOrError
+  157 -> Right PCopyByteArraySliceOrError
+  _ -> malformed "primitive code"
 
 toPrimitive :: Primitive -> W.Value
 toPrimitive value = W.VNode 32 [toInt (primitiveCode value)]

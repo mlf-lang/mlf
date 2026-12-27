@@ -185,7 +185,27 @@ module Bootstrap.Types where {
     PByteArrayCRC32 |
     PPackStringFields |
     PStringUtf8Length |
-    PByteArrayEqual;
+    PByteArrayEqual |
+    POpenByteReaderOrError |
+    PReadByteRangeOrError |
+    POpenByteWriterOrError |
+    PWriteByteSliceOrError |
+    PCloseByteHandleOrError |
+    PSha256StartOrError |
+    PSha256FeedOrError |
+    PSha256FeedByteBufOrError |
+    PSha256FinishOrError |
+    PSha256Abort |
+    PNewByteBufOrError |
+    PByteBufPutU8 |
+    PByteBufPutVarInt |
+    PByteBufPutUtf8 |
+    PByteBufPutSlice |
+    PByteBufLengthOrError |
+    PByteBufFinishOrError |
+    PByteBufAbort |
+    PWriteByteBufOrError |
+    PCopyByteArraySliceOrError;
   data SType =
     STVar String |
     SBottom |

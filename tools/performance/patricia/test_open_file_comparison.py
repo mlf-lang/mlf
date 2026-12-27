@@ -608,6 +608,31 @@ class FrozenSessionControls(unittest.TestCase):
         with self.assertRaisesRegex(C.ComparisonError, 'schema-8 writer'):
             self.compare(retired_pair())
 
+    def test_builtin_fingerprint_projection_is_exact(self):
+        import json
+        def project(deps):
+            fs = list(C.fields(iface('')))
+            fs[1] = L(deps)
+            return C.current_reference_interface(json.loads(json.dumps(N(242, *fs))))
+        key = S('mlf:builtin-shared-haskell-v1:16')
+        old = N(3, key, S(''), S('2068103862-2055615327'))
+        new = N(3, key, S(''), S('827088222-887571957'))
+        self.assertEqual(C.fields(project([old]))[1], L([new]))
+        for deps in ([old, old], [N(3, key, S(''), S('561929200-1275822825'))],
+                     [N(3, S('other'), S(''), C.fields(old)[2])]):
+            self.assertEqual(C.fields(project(deps))[1], L(deps))
+
+    def test_wrong_builtin_stamp_is_rejected(self):
+        import json
+        fs = list(C.fields(C.decoded(self.opened['.mlfci'], 3)))
+        key = S('mlf:builtin-shared-haskell-v1:16')
+        frozen = L([N(3, key, S(''), S('2068103862-2055615327'))])
+        self.reference['interface'][2][1] = json.loads(json.dumps(frozen))
+        for stamp in ['2068103862-2055615327', '827088222-887571958']:
+            fs[1] = L([N(3, key, S('path'), S(stamp))])
+            with self.assertRaisesRegex(C.ComparisonError, 'complete interface content changed'):
+                self.compare({**self.opened, '.mlfci': C.tree_document([N(242, *fs)], 3)})
+
     def test_dependency_location_only_exact_pinned_builtin(self):
         fs = list(C.fields(iface('')))
         fs[1] = L([N(3, S('builtin'), S('/p/Builtin.mlfci'), S('stamp'))])
@@ -671,10 +696,31 @@ class GroupIdentityControls(unittest.TestCase):
                 C.fragment_equal([(X(3, 'input'), TY)], [X(0, 'input')], old, bad)
 
 
-class CurrentDependencyV13Controls(unittest.TestCase):
+class CurrentDependencyV14Controls(unittest.TestCase):
     expected = {132: ('Prelude', 'freezeSTArray'), 133: ('Prelude', 'stToIO'),
                 134: ('Prelude', 'byteArrayCRC32'), 135: ('Prelude', 'packStringFields'),
-                136: ('Prelude', 'stringUtf8Length'), 137: ('Prelude', 'byteArrayEqual')}
+                136: ('Prelude', 'stringUtf8Length'), 137: ('Prelude', 'byteArrayEqual'),
+                138: ('Prelude', 'openByteReaderOrError'),
+                139: ('Prelude', 'readByteRangeOrError'),
+                140: ('Prelude', 'openByteWriterOrError'),
+                141: ('Prelude', 'writeByteSliceOrError'),
+                142: ('Prelude', 'closeByteHandleOrError'),
+                143: ('Prelude', 'sha256StartOrError'),
+                144: ('Prelude', 'sha256FeedOrError'),
+                145: ('Prelude', 'sha256FeedByteBufOrError'),
+                146: ('Prelude', 'sha256FinishOrError'),
+                147: ('Prelude', 'sha256Abort'),
+                148: ('Prelude', 'newByteBufOrError'),
+                149: ('Prelude', 'byteBufPutU8'),
+                150: ('Prelude', 'byteBufPutVarInt'),
+                151: ('Prelude', 'byteBufPutUtf8'),
+                152: ('Prelude', 'byteBufPutSlice'),
+                153: ('Prelude', 'byteBufLengthOrError'),
+                154: ('Prelude', 'byteBufFinishOrError'),
+                155: ('Prelude', 'byteBufAbort'),
+                156: ('Prelude', 'writeByteBufOrError'),
+                157: ('Prelude', 'copyByteArraySliceOrError'),
+                }
 
     def entity(self, code, owner=None, spelling=None, role=None):
         correct = self.expected.get(code, ('Prelude', 'unknown'))
@@ -694,7 +740,7 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         self.assertEqual(C.tree_document([C.current_dependency_decoded(raw)], 3), raw)
         for code in self.expected:
             C.current_dependency_decoded(self.dependency([('Some.Reexport', [self.entity(code)])]))
-        # Do not conflate legitimate type/constructor namespaces with the six
+        # Do not conflate legitimate type/constructor namespaces with the
         # newly admitted primitive identities.
         same_spelling = [N(189, S('User'), S('Box'), N(181)),
                          N(189, S('User'), S('Box'), N(183, S('Box')))]
@@ -704,6 +750,10 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         for code in self.expected:
             raw = self.dependency([('MLF.Primitive', [self.entity(code)])])
             C.current_dependency_decoded(raw)
+            if code >= 138:
+                doc = C.read_document(raw, 3)
+                with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
+                    C._typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=137)
             with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
                 C.decoded(raw, 3, 'CrateInterfaceFields')
             interface = C.decoded(raw, 3)
@@ -715,12 +765,12 @@ class CurrentDependencyV13Controls(unittest.TestCase):
                 C.decoded(term, 6, 'XTerm')
 
     def test_negative_unknown_and_huge_codes_remain_closed(self):
-        for code in (-1, 138, 2147483647):
+        for code in (-1, 158, 2147483647):
             with self.subTest(code=code), self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
                 C.current_dependency_decoded(self.dependency([('MLF.Primitive', [self.entity(code)])]))
 
-    def test_138_is_rejected_by_every_layer(self):
-        raw = self.dependency([('MLF.Primitive', [self.entity(138)])])
+    def test_158_is_rejected_by_every_layer(self):
+        raw = self.dependency([('MLF.Primitive', [self.entity(158)])])
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
             C.current_dependency_decoded(raw)
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
@@ -729,7 +779,7 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
             C.decoded(C.tree_document([N(243, N(6), root, L([]))], 4), 4, 'CrateObjectFields')
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
-            C.decoded(C.tree_document([N(81, N(32, I(138)), L([]))], 6), 6, 'XTerm')
+            C.decoded(C.tree_document([N(81, N(32, I(158)), L([]))], 6), 6, 'XTerm')
 
     def test_every_forward_identity_owner_name_and_code_swap(self):
         for code in self.expected:
@@ -764,7 +814,7 @@ class CurrentDependencyV13Controls(unittest.TestCase):
     def test_unreviewed_primitive_domain_rejected(self):
         raw = self.dependency([('MLF.Primitive', [self.entity(136)])])
         document = C.read_document(raw, 3)
-        for maximum in (133, 138, -1, 2147483647):
+        for maximum in (133, 138, 158, -1, 2147483647):
             with self.subTest(maximum=maximum), self.assertRaisesRegex(C.Invalid, 'supported primitive declaration domain'):
                 C._typed.validate_type(document, document.roots[0], 'CrateInterfaceFields', primitive_max=maximum)
 
