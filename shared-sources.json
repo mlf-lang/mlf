@@ -69,6 +69,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ArtifactTerms",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactTerms.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.ArtifactTypes",
       "path": "libraries/mlf-crates/Bootstrap/ArtifactTypes.hs",
       "role": "implementation"

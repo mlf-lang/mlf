@@ -18,8 +18,10 @@ module Bootstrap.ArtifactTypes
     decode,
     Output, Input,
     writePayload, readPayload,
+    putFixed, getFixed, putLocal, getLocal,
     putWord, getWord, putSymbol, getSymbol,
     outputDepth, inputDepth, outputCount,
+    putNested, getNested, recordHeight,
   )
 where
 
@@ -163,14 +165,14 @@ put buf budget names tasks roots = case tasks of
       arg : rest ->
         put buf budget names (Visit level scope arg : Args level scope name (count + 1) rest : more) roots
       [] -> do
-        Output _ next updated <- emitName (Just count) name (Output buf budget names)
+        Output _ next updated _ <- emitName (Just count) name (Output buf budget names IM.empty)
         put buf next updated more roots
 
-data Output = Output !Int !Budget !(Map String Int)
-data Input = Input !Budget !Names
+data Output = Output !Int !Budget !(Map String Int) !(IntMap Int)
+data Input = Input !Budget !Names !(IntMap Int) !IntSet !Int
 
 emitName :: Maybe Int -> String -> Output -> IO Output
-emitName arity name (Output buf budget names) = do
+emitName arity name (Output buf budget names slots) = do
   let available = M.size names
       slot = fromMaybe available (M.lookup compareString name names)
       fresh = slot == available
@@ -190,9 +192,9 @@ emitName arity name (Output buf budget names) = do
     then do
       byteBufPutVarInt buf n
       byteBufPutUtf8 buf name
-      let updated = Output buf next (M.insert compareString name slot names)
+      let updated = Output buf next (M.insert compareString name slot names) slots
       seq updated (ioReturn updated)
-    else ioReturn (Output buf next names)
+    else ioReturn (Output buf next names slots)
 
 encode :: Budget -> [XType] -> IO (Either String (ByteArray, Budget))
 encode budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
@@ -355,7 +357,7 @@ decode budget bytes = do
 -- same reference and text costs as constructor symbols in TY.
 writePayload :: Budget -> (Output -> IO Output) -> IO (Either String (ByteArray, Budget))
 writePayload budget action = withBuffer budget 0 1 (\buf initial -> do
-  Output _ final _ <- action (Output buf initial M.empty)
+  Output _ final _ _ <- action (Output buf initial M.empty IM.empty)
   ioReturn final)
 
 readPayload :: forall a. Budget -> ByteArray -> (Input -> W.Read (a, Input)) -> IO (Either String (a, Budget))
@@ -364,39 +366,93 @@ readPayload budget bytes action = do
   case charge budget size (Roots 1) of
     Left message -> ioReturn (Left message)
     Right next -> W.runSection bytes 0 size (do
-      (value, Input final _) <- action (Input next (Names M.empty IM.empty))
+      (value, Input final _ _ _ _) <- action (Input next (Names M.empty IM.empty) IM.empty IS.empty 0)
       W.returnRead (value, final))
 
 putWord :: Int -> Output -> IO Output
-putWord value (Output buf budget names) = do
+putWord value (Output buf budget names slots) = do
   demand (ensure (value >= 0 && value <= W.maxEdges W.defaultLimits) "declaration word")
   next <- demand (charge budget (W.varBytes value) (TypeNode 1))
   byteBufPutVarInt buf value
-  ioReturn (Output buf next names)
+  ioReturn (Output buf next names slots)
 
 getWord :: Input -> W.Read (Int, Input)
-getWord (Input budget names) = do
+getWord (Input budget names slots ids height) = do
   -- A flat list of symbol references can have more edges than nodes.
   value <- W.getNat (W.maxEdges W.defaultLimits)
   next <- W.liftEither (charge budget 0 (TypeNode 1))
-  W.returnRead (value, Input next names)
+  W.returnRead (value, Input next names slots ids height)
 
 putSymbol :: String -> Output -> IO Output
 putSymbol = emitName Nothing
 
 getSymbol :: Input -> W.Read (String, Input)
-getSymbol (Input budget names) = do
+getSymbol (Input budget names slots ids height) = do
   (next, more, name) <- readName budget names
-  W.returnRead (name, Input next more)
+  W.returnRead (name, Input next more slots ids height)
 
-outputDepth :: Int -> Output -> IO ()
-outputDepth level (Output _ (Budget _ _ _ _ _ _ depth _ _) _) =
-  demand (ensure (level <= depth) "declaration depth")
+outputDepth :: String -> Int -> Output -> IO ()
+outputDepth message level (Output _ (Budget _ _ _ _ _ _ depth _ _) _ _) =
+  demand (ensure (level <= depth) message)
 
-inputDepth :: Int -> Input -> W.Read ()
-inputDepth level (Input (Budget _ _ _ _ _ _ depth _ _) _) =
-  W.checkRead (level <= depth) "declaration depth"
+inputDepth :: String -> Int -> Input -> W.Read ()
+inputDepth message level (Input (Budget _ _ _ _ _ _ depth _ _) _ _ _ _) =
+  W.checkRead (level <= depth) message
 
 outputCount :: forall a. [a] -> Output -> IO Int
-outputCount values (Output _ (Budget bytes _ _ _ _ edges _ work package) _) =
+outputCount values (Output _ (Budget bytes _ _ _ _ edges _ work package) _ _) =
   demand (W.boundedLength (min (min bytes edges) (min work package)) values)
+
+-- Signed integers and IEEE bit patterns use the same LE64 representation.
+putFixed :: Int -> Output -> IO Output
+putFixed n (Output buf budget names slots) = do
+  next <- demand (charge budget 8 (TypeNode 1))
+  putId buf n 0
+  ioReturn (Output buf next names slots)
+
+getFixed :: Input -> W.Read (Int, Input)
+getFixed (Input budget names slots ids height) = do
+  value <- W.getBits 64
+  next <- W.liftEither (charge budget 0 (TypeNode 1))
+  W.returnRead (value, Input next names slots ids height)
+
+-- Term identities are local to one payload. An occurrence's spelling is
+-- encoded separately, even if its numeric ID has already been seen.
+putLocal :: Int -> Output -> IO Output
+putLocal i out@(Output _ _ _ slots) = case IM.lookup i slots of
+  Just slot -> putWord slot out
+  Nothing -> do
+    let slot = IM.size slots
+    next <- putWord slot out
+    Output buf budget names _ <- putFixed i next
+    ioReturn (Output buf budget names (IM.insert i slot slots))
+
+getLocal :: Input -> W.Read (Int, Input)
+getLocal input = do
+  (slot, next@(Input _ _ slots ids _)) <- getWord input
+  case IM.lookup slot slots of
+    Just i -> W.returnRead (i, next)
+    Nothing -> do
+      W.checkRead (slot == IM.size slots) "term local slot"
+      (i, Input budget names _ _ height) <- getFixed next
+      W.checkRead (not (IS.member i ids)) "duplicate term identity"
+      W.returnRead (i, Input budget names (IM.insert slot i slots) (IS.insert i ids) height)
+
+-- A nested sequence of declaration programs is a child of XWithData.
+-- On descent lend it only the remaining depth, restoring the ceiling but
+-- keeping all spent resources. On reduction use the tallest completed root.
+putNested :: Int -> (Output -> IO Output) -> Output -> IO Output
+putNested level action (Output buf budget@(Budget _ _ _ _ _ _ depth _ _) names slots) = do
+  let at d (Budget bytes count single total nodes edges _ work package) =
+        Budget bytes count single total nodes edges d work package
+  demand (ensure (level >= 0 && level < depth) "term depth")
+  Output target final more ids <- action (Output buf (at (depth - level) budget) names slots)
+  ioReturn (Output target (at depth final) more ids)
+
+recordHeight :: Int -> Input -> Input
+recordHeight h (Input budget names slots ids old) = Input budget names slots ids (max old h)
+
+getNested :: forall a. (Input -> W.Read (a, Input)) -> Input -> W.Read (a, Int, Input)
+getNested action (Input budget names slots ids old) = do
+  (value, Input final more table used h) <- action (Input budget names slots ids 0)
+  W.returnRead (value, h, Input final more table used old)
