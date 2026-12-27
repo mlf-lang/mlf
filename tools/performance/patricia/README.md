@@ -178,7 +178,10 @@ its interface and fragment tree with the independent reader there, and retain
 its publicly linked schema-6 XTerm. Only physical dependency paths and the
 reference object checksum are removed from the interface comparison; the
 actual current wire checksum, pinned builtin path, complete dependency bytes,
-and dependency association are checked separately. The frozen Query_ labels
+and dependency association are checked separately. For the sole builtin
+dependency, v14 maps the frozen export fingerprint `2068103862-2055615327`
+to `827088222-887571957` because byte streams extend the public exports.
+The comparison still requires that exact fingerprint. The frozen Query_ labels
 are reference data; only current v3 group owners are accepted in live results.
 
 Keep complete ordered parameter, owner, used-reference and datatype inventories,
@@ -200,7 +203,7 @@ are unchanged. Source paths in the reference use named placeholders; each
 one is resolved to that case's exact path, including the missing source. The
 receipts pin the snapshot, source and independent reader plus toolchain
 artifacts. Dependency view checks keep the exact
-additional Prelude identities 132–137, and own/linked views use 0–131.
+additional Prelude identities 132–157, and own/linked views use 0–131.
 
 ## Performance
 

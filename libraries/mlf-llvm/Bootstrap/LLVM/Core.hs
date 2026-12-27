@@ -501,7 +501,7 @@ isDirectIOPrimitive p arity =
     PNewIntTable -> arity == 0
     PReadIntTable -> arity == 2
     PWriteIntTable -> arity == 3
-    _ -> False
+    _ -> P.isByteIOPrimitive p && arity == P.primitiveArity p
 
 isDirectIOAction :: CoreExpr -> Bool
 isDirectIOAction expr =

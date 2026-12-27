@@ -675,7 +675,7 @@ bigIntegerDivide f a b = do
 
 isAction primitive =
   let n = P.primitiveCode primitive
-   in ( (n == 137)
+   in ( (n >= 137 && n <= 157)
           || (n == 134)
           || (n == 133)
           || ( ((n == 129) || (n == 131))
@@ -1161,6 +1161,23 @@ runAction args ds thunk =
           )
     )
 
+bytePair :: forall a b. (Either String RValue -> Either String a) -> (Either String RValue -> Either String b) -> Either String RValue -> Either String (a, b)
+bytePair first second thunk = do
+  value <- thunk
+  case value of
+    RConstructor name [left, right] ->
+      if eqString name "(,)"
+        then do
+          x <- first left
+          y <- second right
+          Right (x, y)
+        else Left "runtime primitive expected pair"
+    _ -> Left "runtime primitive expected pair"
+
+byteResult :: forall a b. (a -> RValue) -> (b -> RValue) -> (a, b) -> RValue
+byteResult first second pair = case pair of
+  (x, y) -> RConstructor "(,)" [Right (first x), Right (second y)]
+
 perform ::
   [String] ->
   DataEnv ->
@@ -1386,6 +1403,46 @@ perform args ds primitive arguments =
                             Right (left, right)
                         )
                         (\(left, right) -> wrapIO (byteArrayEqual left right) RBoolean)
+                    POpenByteReaderOrError ->
+                      checkedIO (do x <- string a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (openByteReaderOrError x y) (byteResult RString (byteResult RInteger RInteger)))
+                    PReadByteRangeOrError ->
+                      checkedIO (do x <- integer a; y <- integer b; z <- integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (readByteRangeOrError x y z) (byteResult RString RByteArray))
+                    POpenByteWriterOrError ->
+                      checkedIO (string a) (\x -> wrapIO (openByteWriterOrError x) (byteResult RString RInteger))
+                    PWriteByteSliceOrError ->
+                      checkedIO (do x <- integer a; y <- byteArray b; z <- bytePair integer integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (writeByteSliceOrError x y z) RString)
+                    PCloseByteHandleOrError ->
+                      checkedIO (integer a) (\x -> wrapIO (closeByteHandleOrError x) RString)
+                    PSha256StartOrError ->
+                      wrapIO (sha256StartOrError) (byteResult RString RInteger)
+                    PSha256FeedOrError ->
+                      checkedIO (do x <- integer a; y <- byteArray b; z <- bytePair integer integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (sha256FeedOrError x y z) RString)
+                    PSha256FeedByteBufOrError ->
+                      checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (sha256FeedByteBufOrError x y) RString)
+                    PSha256FinishOrError ->
+                      checkedIO (integer a) (\x -> wrapIO (sha256FinishOrError x) (byteResult RString RString))
+                    PSha256Abort ->
+                      checkedIO (integer a) (\x -> finishIO (sha256Abort x))
+                    PNewByteBufOrError ->
+                      checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (newByteBufOrError x y) (byteResult RString RInteger))
+                    PByteBufPutU8 ->
+                      checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> finishIO (byteBufPutU8 x y))
+                    PByteBufPutVarInt ->
+                      checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> finishIO (byteBufPutVarInt x y))
+                    PByteBufPutUtf8 ->
+                      checkedIO (do x <- integer a; y <- string b; Right (x, y)) (\(x, y) -> finishIO (byteBufPutUtf8 x y))
+                    PByteBufPutSlice ->
+                      checkedIO (do x <- integer a; y <- byteArray b; z <- bytePair integer integer c; Right (x, y, z)) (\(x, y, z) -> finishIO (byteBufPutSlice x y z))
+                    PByteBufLengthOrError ->
+                      checkedIO (integer a) (\x -> wrapIO (byteBufLengthOrError x) (byteResult RString RInteger))
+                    PByteBufFinishOrError ->
+                      checkedIO (integer a) (\x -> wrapIO (byteBufFinishOrError x) (byteResult RString RByteArray))
+                    PByteBufAbort ->
+                      checkedIO (integer a) (\x -> finishIO (byteBufAbort x))
+                    PWriteByteBufOrError ->
+                      checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (writeByteBufOrError x y) RString)
+                    PCopyByteArraySliceOrError ->
+                      checkedIO (do x <- bytePair byteArray integer a; y <- bytePair byteArray integer b; z <- integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (copyByteArraySliceOrError x y z) RString)
                     PByteArrayCRC32 ->
                       checkedIO
                         (byteArray a)

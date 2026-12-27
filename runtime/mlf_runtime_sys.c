@@ -43,7 +43,6 @@ static inline void push(Stack *stack, MlfValue *item) { mlf_rt_stack_push(stack,
 #endif
 
 #include "mlf_byte_file.h"
-#include "mlf_build_runner_hash.h"
 static MlfValue *byte_array_crc32(MlfValue *bytes, MlfValue *zero_start, MlfValue *zero_count) {
     MlfObj *b = expect(bytes, BYTE_ARRAY);
     size_t length = b->as.byte_array.length;
@@ -259,6 +258,7 @@ static MlfCompletionStatus async_subscription_status(MlfValue *entry) {
 }
 
 void mlf_sys_cleanup(void) {
+    mlf_bytes_cleanup();
     mlf_process_shutdown();
     mlf_process_binding_clear();
 }
@@ -429,7 +429,147 @@ MlfValue *mlf_sys_run_crc32(MlfObj *operation) {
                             operation->as.array_write.entry);
 }
 
+/* Only the operands in r[] cross a force/allocation. Take raw borrows after
+ * the last force and finish with them before allocating the IO result. */
+MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *c) {
+    MlfValue *r[6] = {a, b, c, NULL, NULL, NULL};
+    MlfRoots frame;
+    mlf_roots_enter(&frame, 6, r);
+    const char *error = "";
+    int64_t h, x, y, out = 0, size = 0;
+    unsigned char *owned = NULL;
+    size_t length = 0;
+    char hex[65];
+    MlfObj *obj;
+    switch (p) {
+    case OPEN_BYTE_READER_OR_ERROR:
+        r[0] = expect_value(r[0], STRING);
+        x = unbox_integer(r[1]);
+        obj = mlf_untag(r[0]);
+        error = mlf_bytes_reader(obj->as.string.bytes, obj->as.string.length, x, &out, &size);
+        r[3] = mlf_box_int64(size);
+        r[4] = mlf_constructor2(4, small(out), r[3]);
+        break;
+    case OPEN_BYTE_WRITER_OR_ERROR:
+        obj = expect(r[0], STRING);
+        error = mlf_bytes_writer(obj->as.string.bytes, obj->as.string.length, &out);
+        r[4] = small(out);
+        break;
+    case READ_BYTE_RANGE_OR_ERROR:
+        h = unbox_integer(r[0]);
+        x = unbox_integer(r[1]);
+        y = unbox_integer(r[2]);
+        error = mlf_bytes_range(h, x, y, &owned, &length);
+        break;
+    case CLOSE_BYTE_HANDLE_OR_ERROR:
+        error = mlf_bytes_close(unbox_integer(r[0]));
+        break;
+    case SHA256_START_OR_ERROR:
+        error = mlf_bytes_sha_start(&out);
+        r[4] = small(out);
+        break;
+    case SHA256_FINISH_OR_ERROR:
+        error = mlf_bytes_sha_finish(unbox_integer(r[0]), hex);
+        r[4] = mlf_string(hex, strlen(hex));
+        break;
+    case SHA256_ABORT:
+        mlf_bytes_sha_abort(unbox_integer(r[0]));
+        break;
+    case NEW_BYTE_BUF_OR_ERROR:
+        x = unbox_integer(r[0]);
+        y = unbox_integer(r[1]);
+        error = mlf_bytes_new_buffer(x, y, &out);
+        r[4] = small(out);
+        break;
+    case BYTE_BUF_LENGTH_OR_ERROR:
+        error = mlf_bytes_length(unbox_integer(r[0]), &out);
+        r[4] = small(out);
+        break;
+    case BYTE_BUF_FINISH_OR_ERROR:
+        error = mlf_bytes_finish(unbox_integer(r[0]), &owned, &length);
+        break;
+    case BYTE_BUF_ABORT:
+        mlf_bytes_abort(unbox_integer(r[0]));
+        break;
+    case BYTE_BUF_PUT_UTF8:
+        h = unbox_integer(r[0]);
+        obj = expect(r[1], STRING);
+        mlf_bytes_utf8(h, obj->as.string.bytes, obj->as.string.length);
+        break;
+    case BYTE_BUF_PUT_U8:
+    case BYTE_BUF_PUT_VAR_INT:
+    case WRITE_BYTE_BUF_OR_ERROR:
+    case SHA256_FEED_BYTE_BUF_OR_ERROR:
+        h = unbox_integer(r[0]);
+        x = unbox_integer(r[1]);
+        if (p == BYTE_BUF_PUT_U8) mlf_bytes_u8(h, x);
+        else if (p == BYTE_BUF_PUT_VAR_INT) mlf_bytes_varint(h, x);
+        else if (p == WRITE_BYTE_BUF_OR_ERROR) error = mlf_bytes_write_buffer(h, x);
+        else error = mlf_bytes_feed_buffer(h, x);
+        break;
+    case WRITE_BYTE_SLICE_OR_ERROR:
+    case SHA256_FEED_OR_ERROR:
+    case BYTE_BUF_PUT_SLICE: {
+        h = unbox_integer(r[0]);
+        r[1] = expect_value(r[1], BYTE_ARRAY);
+        x = unbox_integer(mlf_field(r[2], 0));
+        y = unbox_integer(mlf_field(r[2], 1));
+        obj = mlf_untag(r[1]);
+        unsigned char *data = obj->as.byte_array.cells;
+        size_t n = obj->as.byte_array.length;
+        if (p == WRITE_BYTE_SLICE_OR_ERROR) error = mlf_bytes_write(h, data, n, x, y);
+        else if (p == SHA256_FEED_OR_ERROR) error = mlf_bytes_feed(h, data, n, x, y);
+        else mlf_bytes_append(h, data, n, x, y);
+        break;
+    }
+    case COPY_BYTE_ARRAY_SLICE_OR_ERROR: {
+        r[3] = expect_value(mlf_field(r[0], 0), BYTE_ARRAY);
+        x = unbox_integer(mlf_field(r[0], 1));
+        r[4] = expect_value(mlf_field(r[1], 0), BYTE_ARRAY);
+        y = unbox_integer(mlf_field(r[1], 1));
+        int64_t count = unbox_integer(r[2]);
+        MlfObj *dst = mlf_untag(r[3]), *src = mlf_untag(r[4]);
+        error = mlf_bytes_copy(dst->as.byte_array.cells, dst->as.byte_array.length, x,
+                               src->as.byte_array.cells, src->as.byte_array.length, y, count);
+        r[4] = NULL;
+        break;
+    }
+    default: fail("invalid byte IO operation");
+    }
+
+    if (p == READ_BYTE_RANGE_OR_ERROR || p == BYTE_BUF_FINISH_OR_ERROR) {
+        r[4] = mlf_tag_whnf(value(BYTE_ARRAY));
+        unsigned char *cells = allocate_raw_uninit(length ? length : 1);
+        if (length) memcpy(cells, owned, length);
+        else cells[0] = 0;
+        free(owned);
+        obj = mlf_untag(r[4]);
+        obj->as.byte_array.cells = cells;
+        obj->as.byte_array.length = length;
+    }
+    MlfValue *result;
+    if (p == SHA256_ABORT || p == BYTE_BUF_ABORT ||
+        (p >= BYTE_BUF_PUT_U8 && p <= BYTE_BUF_PUT_SLICE))
+        result = mlf_constructor(1, 0);
+    else {
+        r[5] = mlf_string(error, strlen(error));
+        result = r[4] ? mlf_constructor2(4, r[5], r[4]) : r[5];
+    }
+    mlf_roots_leave(&frame);
+    return result;
+}
+
 int mlf_sys_run_action(MlfObj *operation, MlfValue **out_result) {
+    Primitive p = operation->tag == IO_ACTION3 ? (Primitive)operation->aux : operation->as.action.operation;
+    if (p >= OPEN_BYTE_READER_OR_ERROR && p <= COPY_BYTE_ARRAY_SLICE_OR_ERROR) {
+        if (operation->tag == IO_ACTION3)
+            *out_result = mlf_sys_exec_byte_op(p, operation->as.array_write.array,
+                                               operation->as.array_write.index, operation->as.array_write.entry);
+        else
+            *out_result = mlf_sys_exec_byte_op(p, operation->as.action.first, operation->as.action.second, NULL);
+        return 1;
+    }
+    if (operation->tag == IO_ACTION3) return 0;
     MlfValue *result = NULL;
     switch (operation->as.action.operation) {
     case BYTE_ARRAY_DIGEST: result = byte_array_digest(operation->as.action.first); break;

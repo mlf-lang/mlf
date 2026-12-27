@@ -293,8 +293,14 @@ checkStatic = do
 
 checkPrimitives :: IO ()
 checkPrimitives = do
-  check "primitive id gap" (sort [i | (_, P.PrimitivePlan i _ _ _) <- P.primitiveCoverage] == [0 .. 137])
+  check "primitive id gap" (sort [i | (_, P.PrimitivePlan i _ _ _) <- P.primitiveCoverage] == [0 .. 157])
   forM_ P.primitiveCoverage $ \(p, P.PrimitivePlan code arity strict entry) -> do
+    check "direct byte IO range" (B.isByteIOPrimitive p == (code >= 138 && code <= 157))
+    if B.isByteIOPrimitive p
+      then do
+        let name = M.textFromChars ("mlf_io_exec" ++ show arity)
+        checkEntry R.checkedRuntimeCall (name, R.Signature (LI64 : replicate (fromIntegral arity) LGc) [LGc])
+      else pure ()
     row ["primitive", show code, M.textToChars (B.primitiveName p), show arity, show strict, M.textToChars entry]
     let values = replicate (fromIntegral arity) (LImm 1)
     case P.primitiveCall 1 p values of

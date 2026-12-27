@@ -115,7 +115,7 @@ typedef enum {
     ASYNC_SCOPE, COMPLETION, ASYNC_SUBSCRIPTION, ASYNC_ACTION,
     IO_ERROR_VALUE, IO_CATCH_FRAME, IO_ASYNC_FINISH_FRAME,
     CALL_STACK, IO_HANDLER_FRAME, BIG_INTEGER, NATIVE_IO_VALUE, CRC32_ACTION,
-    CLOSURE_MULTI
+    CLOSURE_MULTI, IO_ACTION3
 } Tag;
 
 /* These numbers are shared with primitiveCode in MLF.LLVM. */
@@ -145,6 +145,13 @@ typedef enum {
     CONCAT_STRING_LIST,
     OR_INT, XOR_INT, SHIFT_LINT, SHIFT_RINT, UNSIGNED_SHIFT_RINT, COUNT_LEADING_ZEROS_INT, COUNT_TRAILING_ZEROS_INT, POP_COUNT_INT, INT_TO_INTEGER, INTEGER_TO_INT, ADD_INTEGER, SUB_INTEGER, MUL_INTEGER, QUOT_INTEGER, REM_INTEGER, EQ_INTEGER, LT_INTEGER, SHOW_INTEGER, READ_INTEGER, INTEGER_TO_DOUBLE, UNSIGNED_LT_INT,
     READ_BYTE_FILE_OR_ERROR, WRITE_BYTE_FILE_OR_ERROR, BYTE_ARRAY_DIGEST, FREEZE_ST_ARRAY, ST_TO_IO, BYTE_ARRAY_CRC32, PACK_STRING_FIELDS, STRING_UTF8_LENGTH, BYTE_ARRAY_EQUAL,
+    OPEN_BYTE_READER_OR_ERROR, READ_BYTE_RANGE_OR_ERROR, OPEN_BYTE_WRITER_OR_ERROR,
+    WRITE_BYTE_SLICE_OR_ERROR, CLOSE_BYTE_HANDLE_OR_ERROR, SHA256_START_OR_ERROR,
+    SHA256_FEED_OR_ERROR, SHA256_FEED_BYTE_BUF_OR_ERROR, SHA256_FINISH_OR_ERROR,
+    SHA256_ABORT, NEW_BYTE_BUF_OR_ERROR, BYTE_BUF_PUT_U8,
+    BYTE_BUF_PUT_VAR_INT, BYTE_BUF_PUT_UTF8, BYTE_BUF_PUT_SLICE,
+    BYTE_BUF_LENGTH_OR_ERROR, BYTE_BUF_FINISH_OR_ERROR, BYTE_BUF_ABORT,
+    WRITE_BYTE_BUF_OR_ERROR, COPY_BYTE_ARRAY_SLICE_OR_ERROR,
     PRIMITIVE_COUNT
 } Primitive;
 
@@ -157,11 +164,11 @@ typedef struct MlfObj MlfObj;
 
 /* ABI v10 unified 8-byte little-endian header (bit 63 == 0 ALWAYS for all MlfObj):
  *   Non-constructor MlfObj:
- *     offset 0:    uint8_t  tag    (0..41)
+ *     offset 0:    uint8_t  tag    (0..42)
  *     offset 1:    uint8_t  flags  (normally 0; THUNK with aux == 1 may use
  *                  0x80 | k for a pure field selector, 0 <= k < 64; bit 6
  *                  reserved. BUSY may retain these bits during evaluation.)
- *     offset 2..3: uint16_t aux    (THUNK/BUSY/CLOSURE inline capture width 0..65535; else 0)
+ *     offset 2..3: uint16_t aux    (THUNK/BUSY/CLOSURE inline capture width; IO_ACTION3 opcode; else 0)
  *     offset 4..7: uint32_t pad0   (0; bit 63 == 0)
  *   CONSTRUCTOR_PACKED (tag = 12, arity 1..255):
  *     bits  0..7 : u8  tag = 12
@@ -307,6 +314,10 @@ static inline MlfValue *small(int64_t n) { return (MlfValue *)(uintptr_t)(((uint
 
 /* Core -> Sys strong boundary (implemented by mlf_runtime_sys.c or mlf_runtime_sys_stub.c). */
 void mlf_sys_cleanup(void);
+#if defined(MLF_RUNTIME_SINGLE_TU) && !defined(MLF_RUNTIME_EXTERNAL_SYS)
+static
+#endif
+MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *c);
 void mlf_sys_trace_completion(void *ptr, uint32_t ckind);
 int mlf_sys_run_async_action(MlfObj *operation, Stack *continuations,
                              MlfValue **current, MlfValue **result);

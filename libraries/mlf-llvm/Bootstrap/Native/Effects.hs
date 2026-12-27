@@ -135,6 +135,7 @@ ioOperation p strict lazy =
   let invoke name prefix args = do
         values <- L.mapM (\a -> a) args
         runtime name (L.append prefix values)
+      byteIO = invoke ("mlf_io_exec" ++ showInt (Prim.primitiveArity p)) [LImm (Prim.primitiveCode p)]
       new = invoke "mlf_new_array" [LImm (Prim.primitiveCode p)] lazy
    in case p of
         PIOReturn -> case lazy of
@@ -149,4 +150,6 @@ ioOperation p strict lazy =
         PPutBytes -> invoke "mlf_put_bytes" [] lazy
         PReadIntTable -> invoke "mlf_read_int_table" [] lazy
         PWriteIntTable -> invoke "mlf_write_int_table" [] lazy
-        _ -> arrayOperation p strict
+        -- Copy must force both fields of the destination before the source.
+        PCopyByteArraySliceOrError -> byteIO lazy
+        _ -> if Prim.isByteIOPrimitive p then byteIO strict else arrayOperation p strict

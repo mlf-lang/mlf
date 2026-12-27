@@ -28,9 +28,23 @@ MlfValue *mlf_sys_run_crc32(MlfObj *operation) {
     mlf_rt_fail("system runtime not linked");
 }
 
+MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *c) {
+    (void)p;
+    (void)a;
+    (void)b;
+    (void)c;
+    mlf_rt_fail("system runtime not linked");
+}
+
 int mlf_sys_run_action(MlfObj *operation, MlfValue **result) {
     (void)result;
+    if (operation->tag == IO_ACTION3) mlf_rt_fail("system runtime not linked");
     switch (operation->as.action.operation) {
+    case OPEN_BYTE_READER_OR_ERROR: case OPEN_BYTE_WRITER_OR_ERROR: case CLOSE_BYTE_HANDLE_OR_ERROR:
+    case SHA256_START_OR_ERROR: case SHA256_FEED_BYTE_BUF_OR_ERROR: case SHA256_FINISH_OR_ERROR:
+    case SHA256_ABORT: case NEW_BYTE_BUF_OR_ERROR: case BYTE_BUF_PUT_U8:
+    case BYTE_BUF_PUT_VAR_INT: case BYTE_BUF_PUT_UTF8: case BYTE_BUF_LENGTH_OR_ERROR:
+    case BYTE_BUF_FINISH_OR_ERROR: case BYTE_BUF_ABORT: case WRITE_BYTE_BUF_OR_ERROR:
     case BYTE_ARRAY_DIGEST:
     case READ_BYTE_FILE_OR_ERROR:
     case WRITE_BYTE_FILE_OR_ERROR:

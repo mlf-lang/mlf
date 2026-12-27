@@ -52,23 +52,44 @@ def decoded(raw, schema, family=None):
     return values[0]
 
 # Fixed append-only identities: 132/133 from ABI134-v9, 134..136 from
-# ABI137-v12, and 137 from the byteArrayEqual ABI extension. This is not a dynamic registry maximum.
+# ABI137-v12, 137 from byteArrayEqual and 138..157 from byte streams.
+# Review each extension independently of the compiler registry.
 CURRENT_DEPENDENCY_PRIMITIVES = {
     132: ('Prelude', 'freezeSTArray'), 133: ('Prelude', 'stToIO'),
     134: ('Prelude', 'byteArrayCRC32'), 135: ('Prelude', 'packStringFields'),
     136: ('Prelude', 'stringUtf8Length'), 137: ('Prelude', 'byteArrayEqual'),
+    138: ('Prelude', 'openByteReaderOrError'),
+    139: ('Prelude', 'readByteRangeOrError'),
+    140: ('Prelude', 'openByteWriterOrError'),
+    141: ('Prelude', 'writeByteSliceOrError'),
+    142: ('Prelude', 'closeByteHandleOrError'),
+    143: ('Prelude', 'sha256StartOrError'),
+    144: ('Prelude', 'sha256FeedOrError'),
+    145: ('Prelude', 'sha256FeedByteBufOrError'),
+    146: ('Prelude', 'sha256FinishOrError'),
+    147: ('Prelude', 'sha256Abort'),
+    148: ('Prelude', 'newByteBufOrError'),
+    149: ('Prelude', 'byteBufPutU8'),
+    150: ('Prelude', 'byteBufPutVarInt'),
+    151: ('Prelude', 'byteBufPutUtf8'),
+    152: ('Prelude', 'byteBufPutSlice'),
+    153: ('Prelude', 'byteBufLengthOrError'),
+    154: ('Prelude', 'byteBufFinishOrError'),
+    155: ('Prelude', 'byteBufAbort'),
+    156: ('Prelude', 'writeByteBufOrError'),
+    157: ('Prelude', 'copyByteArraySliceOrError'),
 }
 
 def current_dependency_decoded(raw):
-    """Whole canonical dependency bytes plus exact bidirectional v13 identities.
+    """Whole canonical dependency bytes plus exact bidirectional v14 identities.
 
     Own artifacts and linked terms retain the original 0..131 domain.
-    This entry point alone allows the explicitly named 132..137 declarations.
+    This entry point alone allows the explicitly named 132..157 declarations.
     """
     require(isinstance(raw, bytes), 'comparison input must be original bytes')
     doc = read_document(raw, 3)
     require(len(doc.roots) == 1, 'exactly one dependency interface root')
-    _typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=137)
+    _typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=157)
     values = doc.values()
     require(tree_document(values, 3) == raw, 'canonical whole dependency bytes')
     reverse = {identity: code for code, identity in CURRENT_DEPENDENCY_PRIMITIVES.items()}
@@ -616,9 +637,21 @@ def portable_interface(iface):
     return node(242, *fs)
 
 
+def current_reference_interface(value):
+    """Project the frozen builtin export fingerprint to the reviewed ABI."""
+    fs = list(fields(independent_reference(value), 242, 14))
+    # The public exports contribute to CrateArtifact.semanticFingerprint.
+    # Pin both ends independently of the observed file. All other fields,
+    # dependency keys, multiplicities and the path check remain exact.
+    key = string('mlf:builtin-shared-haskell-v1:16')
+    if fs[1] == sequence([node(3, key, string(''), string('2068103862-2055615327'))]):
+        fs[1] = sequence([node(3, key, string(''), string('827088222-887571957'))])
+    return node(242, *fs)
+
+
 def compare_frozen_file(oracle, open_files, dependency_interfaces, audited_open_files, open_linked_bytes):
     try:
-        return compare_semantics(independent_reference(oracle['interface']),
+        return compare_semantics(current_reference_interface(oracle['interface']),
                                  independent_reference(oracle['units']),
                                  independent_reference(oracle['linked']),
                                  open_files, dependency_interfaces, audited_open_files, open_linked_bytes,

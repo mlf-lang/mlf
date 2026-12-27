@@ -21,8 +21,9 @@ from test_direct import CommandRunner, sha
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'tools/shared/fixtures/concat'
 REFERENCE_REVISION = '2957dd08321c38dbf94a75cb275a5f48e897f58e'
-REFERENCE_SHA256 = '308a131b9dd34dba11d816d5c26d08c05147296332ab5ee05f13bec9d3d94cfd'
-REFERENCE_BODY_SHA256 = 'b0a5d2a2b997e629a96290786fc5173d575921e0b35e8e219c362a55e392167d'
+# The frozen reference has used list syntax and infix cons since 06a8402f.
+REFERENCE_SHA256 = '1afef67584b2cc3ece82bb4254c4a96189b6abec72e656146b564c907690cbd7'
+REFERENCE_BODY_SHA256 = '3e303794bbaf16b0d6c0f05dc9acd1d9fc76bbccaea3711fa3f94214f097235d'
 HOST_EXPECTED = (
     b'PASS concat-engines 3\n'
     b'PASS concat-metadata 9\n'
