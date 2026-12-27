@@ -151,6 +151,57 @@ def execute(binary, argv, *, env=None, success=True):
 HEADER = '-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\nmodule App where {\nimport MLF.Primitive;\n'
 def source_text(body):
     return HEADER + ';\n'.join(line for line in body.strip().splitlines() if line.strip()) + '\n}\n'
+
+
+def recursive_prefix(method='x', extra='', mutual=False, local=False):
+    # Keep the recursive declarations at the same locations as the evidence names shift.
+    peer = 'mate' if mutual else 'loop'
+    signature = 'loop :: Int -> Int -> Int\n' if local else ''
+    result = r'let { go = ((\y -> pass y) :: forall a. Pass a => a -> a) } in go x' if local else 'pass x'
+    return ('class Pass a where { pass :: a -> a }\n'
+            f'instance Pass Int where {{ pass x = {method} }}\n'
+            f'class Extra a where {{ extra :: a -> a }}{extra}\n'
+            f'{signature}loop n x = if eqInt n 0 then {result} else {peer} (subInt n 1) x\n'
+            'untouched x = x\n'
+            + ('mate n x = if eqInt n 0 then pass x else loop (subInt n 1) x\n' if mutual else ''))
+
+
+def check_prefix_edit(case, report, cache, previous):
+    def group_for(name):
+        matches = [g for g in report['groups']
+                   if any(m.endswith(f'z3az{name}5z3azvalue0z3az') for m in g['members'])]
+        require(len(matches) == 1, f'{case}: expected one SCC for {name}')
+        return matches[0]
+
+    target = group_for('loop')
+    untouched = group_for('untouched')
+    if case == 'mutual-prefix':
+        require(group_for('mate') == target, 'loop and mate must remain mutually recursive')
+    # Inspect XAbs binders in this raw fragment. A reference or another
+    # group's symbol table cannot establish that the evidence labels moved.
+    payload = cache_directory(cache) / 'results' / (target['query_key'] + '.mlfqr')
+    _, raw = node(read(payload, 6), 425, 2)
+    pending = [node(raw, raw[1], 7)[4]]
+    prefix = 'givenDictionary' if case == 'local-prefix' else 'wantedDictionary'
+    labels = []
+    while pending:
+        term = pending.pop()
+        if term[0] == 'node':
+            if term[1] == 71:
+                hint = text(node(node(term, 71, 3)[0], 31, 2)[1])
+                if hint.startswith(prefix) and hint[len(prefix):].isdigit():
+                    labels.append(hint)
+            pending.extend(reversed(term[2]))
+    require(labels, f'{case}: missing {prefix} binder')
+    if previous is not None:
+        owner, old_labels, old_key = previous
+        require(target['id'] == owner and labels != old_labels, f'{case}: expected evidence label drift')
+        require(target['cached'] is False, f'{case}: reused changed SCC')
+        require(untouched['cached'] is True and untouched['query_key'] == old_key,
+                f'{case}: lost reuse of untouched SCC')
+    return target['id'], labels, untouched['query_key']
+
+
 CASES = {
     'body': ['getName x = addInt x 1\ngreeting x = getName x\nuntouched x = x\n',
              'getName x = addInt x 2\ngreeting x = getName x\nuntouched x = x\n'],
@@ -172,6 +223,11 @@ CASES = {
                     'class Tag a where { tag :: a -> Int }\ninstance Tag Bool where { tag x = 7 }\ninstance Tag Int where { tag x = x }\nf = tag True\n'],
     'recursive-dictionary': ['class Tag a where { tag :: a -> Int }\ninstance Tag Int where { tag x = getName x }\ngetName :: Int -> Int\ngetName x = tag x\nuntouched x = x\n',
                          'class Tag a where { tag :: a -> Int }\ninstance Tag Int where { tag x = addInt (getName x) 1 }\ngetName :: Int -> Int\ngetName x = tag x\nuntouched x = x\n'],
+    'recursive-prefix-body': [recursive_prefix(), recursive_prefix('addInt x 0')],
+    'recursive-prefix-instance': [
+        recursive_prefix(), recursive_prefix(extra='; instance Extra Bool where { extra x = x }')],
+    'mutual-prefix': [recursive_prefix(mutual=True), recursive_prefix('addInt x 0', mutual=True)],
+    'local-prefix': [recursive_prefix(local=True), recursive_prefix('addInt x 0', local=True)],
     'finish-receipts': [
         'f x = g x\ng x = f x\nh x = j x\nj x = h x\nuntouched x = x\n'],
     'signed-template-rebind': [
@@ -248,12 +304,15 @@ def main():
             prefix.with_suffix('.stdout').write_bytes(result.stdout)
             prefix.with_suffix('.stderr').write_bytes(result.stderr)
             return prefix
+        previous_prefix = None
         for version, body in enumerate(versions):
             source.write_text(source_text(body))
             inc = compile(f'{version}-incremental')
             report = json.loads(inc.with_suffix('.queries').read_text())
             current, nodes = graph(cache)
             receipts = check_receipts(inc, cache, nodes)
+            if name in ('recursive-prefix-body', 'recursive-prefix-instance', 'mutual-prefix', 'local-prefix'):
+                previous_prefix = check_prefix_edit(name, report, cache, previous_prefix)
             if name in ('template-rebind', 'signed-template-rebind'):
                 template_hashes = [g['query_key'] for g in report['groups'] if g['id'] in receipts['template_groups']]
                 require(len(template_hashes) == 2 and len(set(template_hashes)) == 1,

@@ -479,6 +479,9 @@ inferredDictionaryPrefixChecks = do
       right (T.Right value) = pure value
       right (T.Left message) = fail (H.unpack message)
       compact second = right (EvidenceBoundary.compactInferredPrefix registry labels (scheme second) (rhs second))
+  case EvidenceBoundary.compactInferredPrefix registry (reverse labels) (scheme first) (rhs first) of
+    T.Left message -> check "swapped evidence labels" "inferred evidence prefix changed source identity" (H.unpack message)
+    T.Right _ -> fail "accepted swapped labels for identical inferred predicates"
   shared <- compact first
   case shared of
     T.Nothing -> fail "identical inferred predicates retained two dictionary parameters"

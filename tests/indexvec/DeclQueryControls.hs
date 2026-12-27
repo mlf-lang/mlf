@@ -173,11 +173,275 @@ main = do
       expectedReads
       directFinishReads
       inferredDictionaryPrefixWith shared (directory ++ "/dictionary-prefix")
+      indexedEvidenceChecks (directory ++ "/indexed-evidence")
+      indexedTemplateChecks
+      mapM_ indexedDepthChecks [35000, 105000]
+      recursiveScopeApiCheck
+      projectionChecks
+      packedDepthChecks
       groundRecursiveScopeWith shared (directory ++ "/ground-scc")
       recursiveStringArmsWith shared (directory ++ "/string-arms")
       p0AuditRegressions (directory ++ "/p0-audit")
     _ -> fail "expected a fresh cache directory"
   putStrLn "PASS declaration readers, sparse publication, local shadowing, ABI order and contract fields"
+
+-- The same lowered binder is observable through both the raw query graph
+-- and the older file cache. Each identity application adds three nodes.
+indexedEvidenceChecks directory = do
+  let owner = V.fromInt 0
+      symbols = D.symbols [("f", False)]
+      generation = D.generatedTable symbols [owner] [] [] M.empty
+      indexed = Source.loweredScope generation [owner]
+      named = Source.declarationScope symbols [owner] [] []
+      box = T.DataDecl "Box" [] [T.ConstructorDecl "Box" [T.Applied "Int" []]]
+      member body = ("f", T.Nothing, body)
+      lowered body = Inference.IndexedDeclarations [box] generation [(owner, member body)] M.empty
+      old = "wantedDictionary7"
+      new = "wantedDictionary8"
+      pad count body = foldr (\i e -> let b = fixtureBinder i "x" in T.SApp (T.SLocalLambda b T.Nothing (T.SLocalUse b)) e) body [1 .. count]
+      large count d = T.SLam d T.Nothing (T.SApp (T.SConstructor "Box") (pad count (T.SVar d)))
+      graph path body = do
+        state <- CG.compileLoweredIn (lowered body) False "box" "compiler" (fromString path) [] >>= expect
+        let (_, report, _, session) = CG.checkedResult state
+        _ <- G.publish session >>= expect
+        pure report
+      file path body = snd <$> (Q.compileLoweredFileGroups "box" (fromString path) [] (lowered body) >>= expect)
+      edit path run body = do
+        before <- run path (body old)
+        after <- run path (body new)
+        clean <- run (path ++ "-clean") (body new)
+        repeated <- run path (body new)
+        check
+          ("indexed lexical edit must miss once and reproduce the clean result " ++ path)
+          ( map Q.reusedCount [before, after, clean, repeated] == [0, 0, 0, 1]
+              && Q.queryKeys before /= Q.queryKeys after
+              && Q.queryKeys after == Q.queryKeys clean
+              && Q.queryKeys repeated == Q.queryKeys clean
+          )
+      keys scope body = do
+        checked <- expect (Source.installContracts scope M.empty)
+        let members = [member body]
+        (slots, group) <- expect (Source.slotPrepared checked [owner] (Source.PreparedGroup members members [] M.empty [] T.Nothing []))
+        let prepared owned = fst (CG.preparedReading owned Q.referenceTableUsing (\_ a b _ -> (a, b)) T.Nothing slots group)
+        pure (prepared False, prepared True, Q.sourceQueryKey "box" "compiler" group M.empty [])
+      identity d = T.SLam d T.Nothing (T.SVar d)
+  forM_ [84, 85] $ \n -> do
+    let nodes = 4 + 3 * n
+    check "indexed relative key threshold" (CG.templateNodesLeft (nodes + 1) (large n old) == 1)
+    edit (directory ++ "/graph-" ++ show nodes) graph (large n)
+  edit (directory ++ "/file") file (large 0)
+  let local = fixtureBinder 100 "inner"
+      wrapped e = T.SApp (T.SConstructor "Box") (pad 85 e)
+  forM_
+    [ large 85,
+      \d -> T.SBindDictionaries ["outer"] (large 85 d),
+      \d -> wrapped (T.SLocalLet local (identity d) (T.SLocalUse local))
+    ]
+    $ \body -> do
+      (a, b, _) <- keys indexed (body old)
+      (x, y, _) <- keys indexed (body new)
+      check "relative source and owned encoders preserve lexical lambdas" (a /= x && b /= y)
+  let slot d = let b = fixtureBinder 99 d in T.SLocalLambda b T.Nothing (wrapped (T.SLocalUse b))
+  (firstSlot, firstFile, firstKey) <- keys indexed (slot "a")
+  (nextSlot, nextFile, nextKey) <- keys indexed (slot "b")
+  check
+    "an indexed slot rename keeps the compact file spelling and all three keys"
+    (take 2 (HostText.unpack (fst firstFile)) == "P6" && (firstSlot, firstFile, firstKey) == (nextSlot, nextFile, nextKey))
+  forM_ [(indexed, True), (named, False)] $ \(scope, changes) -> do
+    (_, _, first) <- keys scope (identity old)
+    (_, _, second) <- keys scope (identity new)
+    check "legacy source key follows the slot origin" ((first /= second) == changes)
+
+indexedTemplateChecks = do
+  let int = T.SCon "Int" []
+      signature = T.Just (T.SAnnotation [] (T.SArrow int int))
+      xt = T.XCon "Int" []
+      h = V.fromInt 0
+      params = [(h, "h", T.XArrow xt xt)]
+      apply = T.SApp (T.SGlobal h "h")
+      lexical _ d = T.SLam d T.Nothing (apply (T.SVar d))
+      local i d = let b = fixtureBinder i d in T.SLocalLambda b T.Nothing (apply (T.SLocalUse b))
+      rows make i n d = [(V.fromInt i, (n, signature, make i d))]
+  forM_ [(lexical, False), (local, True)] $ \(make, eligible) -> do
+    let first = rows make 1 "f" "wantedDictionary7"
+        second = rows make 2 "g" "wantedDictionary8"
+        memo = CG.compileIndexedMemo "ctx"
+        retained = case CG.retainedTemplateKey "ctx" params first of
+          T.Left _ -> False
+          T.Right _ -> True
+    (_, cache) <- expect (memo M.empty "first" params [] first)
+    let key = CG.inferenceTemplateKeyFor True "ctx" params second
+        reject _ _ _ _ = T.Left "slot template was recompiled"
+        compile = if eligible then CG.compileIndexedMemoUsing reject key else memo
+    (fragment, next) <- expect (compile cache "second" params [] second)
+    check
+      "only slot lambdas can reuse a checked template"
+      (retained == eligible && M.size cache == (if eligible then 1 else 0) && M.size next == M.size cache)
+    unless eligible $ case Open.body fragment of
+      T.XLet _ (T.XAbs binder _ _) _ -> check "second lexical binder retained its own spelling" (X.nameHint binder == "wantedDictionary8")
+      _ -> fail "expected a checked lambda"
+
+indexedDepthChecks n = do
+  let lastBinder = T.SLocalLambda (fixtureBinder 1 "x") T.Nothing (T.SIntLit 0)
+      lexical = T.SLam "evidence" T.Nothing
+      dictionaries = T.SBindDictionaries ["evidence"]
+      innermost (T.SLam name _ (T.SIntLit _)) = name
+      innermost (T.SLam _ _ body) = innermost body
+      innermost (T.SBindDictionaries _ body) = innermost body
+      innermost _ = error "missing canonical slot"
+  forM_ [lexical, dictionaries] $ \wrap -> do
+    let chain = foldr ($) lastBinder (replicate n wrap)
+        result = Q.canonicalExpressionFor True False False IM.empty False [] id M.empty 0 M.empty 0 chain
+    check "deep indexed evidence before a slot" (HostText.unpack (innermost result) == "local:" ++ show n)
+  let dictChain = foldr ($) lastBinder (replicate n dictionaries)
+      lexChain = foldr ($) lastBinder (replicate n lexical)
+      body = T.SApp (T.SConstructor "Box") lexChain
+      members = [("f", T.Nothing, body)]
+      owner = V.fromInt 0
+      generation = D.generatedTable (D.symbols [("f", False)]) [owner] [] [] M.empty
+      slots = Source.GroupSlots (Source.loweredScope generation [owner]) [owner] [] []
+      group = Source.SlotPrepared slots (Source.PreparedGroup members members [] M.empty [] T.Nothing []) T.Nothing
+      readTable = Q.referenceTableReading (const [])
+      (text, descriptor) = fst (CG.preparedReading False readTable (\_ a b _ -> (a, b)) T.Nothing slots group)
+  case Q.frameKeyFast maxBound (groupKey dictChain) of
+    T.Just key -> check "public dictionary frame advances depth" (P.stringLength key > fromIntegral n)
+    T.Nothing -> fail "public dictionary frame rejected"
+  check "public lexical pair advances depth" (descriptor == "D1i" && P.stringLength text > fromIntegral n && P.stringSlice text 0 2 /= "P6")
+  mixedDepthCheck n
+
+groupKey body =
+  let members = [("f", T.Nothing, body)]
+   in Q.sourceGroupKey (Source.PreparedGroup members members [] M.empty [] T.Nothing [])
+
+-- Pooling walks past the first scope and skips the names in the let
+-- headers before the writer needs them. A lazy depth then grows unchecked.
+mixedDepthCheck n = do
+  let leaf = T.SLam "d" T.Nothing (T.SIntLit 1)
+      chain = foldr (\i -> T.SLocalLet (fixtureBinder (fromIntegral i) "b") (T.SIntLit 0)) leaf [1 .. n]
+      canonical = Q.canonicalExpressionFor True False False IM.empty False [] id M.empty 0 M.empty 0 chain
+      key = Q.pooledSourceKey [Q.KeyScope [], Q.expressionKey Q.KeyScope canonical]
+  check "pooled let chain followed by a lexical lambda" (P.stringLength key > fromIntegral n)
+
+-- P6 admits a slot spine, but a final lexical lambda needs a spelling.
+-- Force the complete relative pair, including a use of the outermost slot.
+packedDepthChecks :: IO ()
+packedDepthChecks = do
+  let owner = V.fromInt 0
+      generation = D.generatedTable (D.symbols [("f", False)]) [owner] [] [] M.empty
+      slots = Source.GroupSlots (Source.loweredScope generation [owner]) [owner] [] []
+      binder i = fixtureBinder i "b"
+      chain n hint leaf = foldr (\i -> T.SLocalLambda (fixtureBinder i hint) T.Nothing) leaf [0 .. n - 1]
+      key = keyWith (D.fileLastValueOccurrences True)
+      keyWith refs body =
+        let members = [("f", T.Nothing, body)]
+            group = Source.SlotPrepared slots (Source.PreparedGroup members members [] M.empty [] T.Nothing []) T.Nothing
+            readTable = Q.referenceTableReading refs
+         in fst (CG.preparedReading True readTable (\_ a b _ -> (a, b)) T.Nothing slots group)
+      version (a, b) =
+        if P.stringLength a > 35000 && b == "D1i"
+          then P.stringSlice a 0 2
+          else error "missing relative key"
+      use = T.SLocalUse (binder 0)
+  forM_ [35000, 65535] $ \n -> check "pure slot spine keeps P6" (version (key (chain n "b" use)) == "P6")
+  forM_ [T.SIntLit 1, use] $ \leaf -> do
+    let a = key (chain 35000 "b" (T.SLam "d1" T.Nothing leaf))
+        b = key (chain 35000 "b" (T.SLam "d2" T.Nothing leaf))
+    check "deep lexical fallback retains spelling" (version a /= "P6" && version b /= "P6" && a /= b)
+  let wrapped d hint = T.SLam d T.Nothing (chain 35000 hint (T.SLocalUse (fixtureBinder 0 hint)))
+      outer = key (wrapped "d1" "b")
+      other = key (wrapped "d2" "b")
+      named = foldr (\i -> T.SLam (fromString ("d" ++ show i)) T.Nothing) (T.SVar "d0") [0 .. 34999 :: Int]
+      local = T.SLocalLet (binder 35000) (T.SIntLit 0) (chain 35000 "b" use)
+      canonical = Q.canonicalExpressionFor True True False IM.empty True [] id M.empty 0 M.empty 0
+      pooled body = Q.pooledSourceKey [Q.KeyScope [], Q.expressionKey Q.KeyScope (canonical body)]
+      scope = CG.SourceOrigin id M.empty 0 M.empty 0
+      loc = T.SourceSpan "p" "M" "file" 1 1 1 1
+  check "outer lexical spelling and inner slot identity" (version outer /= "P6" && version other /= "P6" && outer /= other && outer == key (wrapped "d1" "renamed"))
+  -- The named chain is closed. Isolate the writer from the separate dependency walk.
+  check "deep lexical lookup in both writers" (version (keyWith (const []) named) /= "P6" && P.stringLength (pooled named) > 35000)
+  let padded = foldr (\i -> T.SLocalLambda (binder i) T.Nothing) local [35001 .. 35256]
+  check "ordinary local let in a relative file key" (version (key padded) /= "P6")
+  let lit = T.SIntLit 1
+      shallow =
+        [ T.SLet "x" lit (T.SVar "x"),
+          T.SLam "x" T.Nothing lit,
+          T.SApp (T.SVar "f") lit,
+          T.SWantedRefs "Eq" [(T.GivenEvidence, T.LexicalRef "d")],
+          T.SCase lit [T.SAlternative (T.SLocalVariablePattern (binder 0)) use],
+          T.SLocalLet (binder 0) lit use
+        ]
+  forM_ shallow $ \e ->
+    check "ordinary inline encoding agrees with the recursive encoder" (Q.renderKey M.empty (Q.expressionKey Q.inlineScopeKey e) == Q.encodeExpression e)
+  forM_ [wrapped "d1" "b", named, local] $ \body ->
+    case CG.packedFileOriginFor True True True scope loc 0 CG.preparedFieldLimit body "" of
+      T.Just raw -> case CG.packedFileOriginFor False False True CG.WrittenOrigin loc 0 CG.preparedFieldLimit (canonical body) "" of
+        T.Just written -> check "streamed and canonical deep keys agree" (P.stringLength raw > 35000 && raw == written)
+        T.Nothing -> fail "canonical key rejected"
+      T.Nothing -> fail "streamed key rejected"
+
+projectionChecks :: IO ()
+projectionChecks = do
+  let m = ("f", T.Nothing, T.SLam (errorWithoutStackTrace "unused binder") T.Nothing (T.SIntLit 1))
+      group = Source.PreparedGroup [m] [m] [("a", errorWithoutStackTrace "binding first")] M.empty [] T.Nothing []
+      owner = V.fromInt 0
+      generation = D.generatedTable (D.symbols [("f", False)]) [owner] [] [] M.empty
+      slots = Source.GroupSlots (Source.loweredScope generation [owner]) [owner] [] []
+      unused = T.Binder (errorWithoutStackTrace "unused slot") "b"
+      values = [("f", T.Nothing, T.SLocalLambda unused T.Nothing (T.SIntLit 1))]
+      prepared = Source.SlotPrepared slots (Source.PreparedGroup values values [] M.empty [] T.Nothing []) T.Nothing
+  check "public keys leave unused binders lazy" (all ((> 0) . P.stringLength) [Q.queryKey "c" "v" [m] [] [], Q.encodeSourceGroup group, Q.pooledSourceKey [Q.sourceGroupKey group]])
+  first <- try (evaluate (P.stringLength (Q.sourceQueryKeyWithContext "c" "v" group M.empty "context")))
+  case first of
+    Left (ErrorCall "binding first") -> pure ()
+    _ -> fail "public binding error order changed"
+  case CG.preparedValue slots prepared of
+    Wire.VNode 421 [_, _, Wire.VText original, _, _] -> check "public prepared value leaves unused slot lazy" (P.stringLength original > 0)
+    _ -> fail "missing prepared original"
+  let bounded limit body = case Q.frameKeyFast limit (groupKey body) of
+        T.Nothing -> True
+        T.Just _ -> False
+      signature body = T.SSignature body (errorWithoutStackTrace "ann")
+      recursive = T.SLetRec (("x", T.InferRecursive, T.SIntLit 1) : errorWithoutStackTrace "tail") (T.SIntLit 0)
+  check "short frame leaves signature annotation lazy" (bounded 54 (signature (T.SIntLit 1)))
+  check "short frame leaves recursive tail lazy" (bounded 51 recursive)
+  check "short frame leaves fixity recursive tail lazy" (bounded 51 (T.SFixityScope [] recursive))
+  forM_ [T.InferRecursive, T.CheckRecursive (T.SAnnotation [] (T.SCon "Int" []))] $ \mode -> do
+    let rhs = T.SLetRec (("x", mode, errorWithoutStackTrace "rhs") : errorWithoutStackTrace "tail") (T.SIntLit 0)
+    rhsFirst <- try (evaluate (P.stringLength (Q.pooledSourceKey [Q.KeyScope [], groupKey rhs])))
+    case rhsFirst of
+      Left (ErrorCall "rhs") -> pure ()
+      _ -> fail "recursive RHS must precede the group tail"
+  bodyFirst <- try (evaluate (P.stringLength (Q.queryKey "c" "v" [("f", T.Nothing, signature (errorWithoutStackTrace "body"))] [] [])))
+  case bodyFirst of
+    Left (ErrorCall "body") -> pure ()
+    _ -> fail "signature body must precede annotation"
+  let project = Q.canonicalExpressionIn False False IM.empty False [] id M.empty (error "unused depth") M.empty 0
+      scoped = Q.canonicalExpressionWithScopes T.emptyScopeOwnerTable False False IM.empty False [] id M.empty 0 M.empty 0
+  case project (T.SLam "x" T.Nothing (T.SIntLit 1)) of
+    T.SLam _ _ (T.SIntLit 1) -> pure ()
+    _ -> fail "unexpected lambda projection"
+  case scoped (T.SBindDictionaries (error "names") (T.SIntLit 1)) of
+    T.SBindDictionaries _ (T.SIntLit 1) -> pure ()
+    _ -> fail "unexpected dictionary projection"
+  let member = Q.referenceFileMemberIn False False False (Q.ReferenceTable [] M.empty M.empty)
+      scope = CG.SourceOrigin id M.empty (error "unused depth") M.empty 0
+      loc = T.SourceSpan "p" "M" "file" 1 1 1 1
+      packed (T.Just text) = P.stringLength text > 0
+      packed T.Nothing = False
+  case member ("f", error "ann", T.SIntLit 1) of
+    (_, _, T.SIntLit 1) -> pure ()
+    _ -> fail "unexpected member projection"
+  case member ("f", T.Nothing, T.SBindDictionaries (error "names") (T.SIntLit 1)) of
+    (_, _, T.SBindDictionaries _ (T.SIntLit 1)) -> pure ()
+    _ -> fail "unexpected member dictionary projection"
+  check "packed origin ignores unused depth" (packed (CG.packedOriginIn scope loc 0 4096 (T.SBoolLit True) ""))
+  check "packed stack evidence ignores unused depth" (packed (CG.packedOriginReading True scope loc 0 4096 (T.SVar "$MLF.Stack.callStack") ""))
+
+recursiveScopeApiCheck = do
+  let entry = Q.canonicalRecursiveWithScopes T.emptyScopeOwnerTable False False IM.empty False [] id M.empty (error "unused depth") M.empty 0
+  case entry ("f", T.InferRecursive, T.SIntLit 1) of
+    (_, T.InferRecursive, T.SIntLit 1) -> pure ()
+    _ -> fail "unexpected recursive scope projection"
 
 -- Both definitions share a spelling and every occurrence carries a wrong
 -- hint. Only the slot distinguishes the recursive edges and exports.
