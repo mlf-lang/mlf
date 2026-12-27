@@ -13,6 +13,7 @@
 module Bootstrap.ArtifactDeclarations
   ( Declarations (..),
     InstanceHead (..),
+    Codec (..), put, get, pair, triple, via, list, name, declaration,
     encode,
     decode,
   )
@@ -121,7 +122,7 @@ emit tasks out = case tasks of
       [] -> emit (Tag 107 : Tag count : rest) out
       x : xs -> emit (Visit d (P x) : Predicates d (count + 1) xs : rest) out
     Visit level value -> do
-      T.outputDepth level out
+      T.outputDepth "declaration depth" level out
       let d = level + 1
           child = Visit d
           binary tag a b = emit (child a : child b : Tag tag : rest) out
@@ -180,7 +181,7 @@ readTerm :: [Operand] -> T.Input -> W.Read (Term, T.Input)
 readTerm stack input = do
   (tag, next) <- T.getWord input
   let push h value rest cursor = do
-        T.inputDepth (h + 1) cursor
+        T.inputDepth "declaration depth" (h + 1) cursor
         let top = Operand (h + 1) value
         seq top (readTerm (top : rest) cursor)
       named h build rest cursor = do
@@ -188,7 +189,7 @@ readTerm stack input = do
         push h (build n) rest after
   case tag of
     0 -> case stack of
-      [Operand _ value] -> W.returnRead (value, next)
+      [Operand height value] -> W.returnRead (value, T.recordHeight height next)
       _ -> W.failRead "declaration root"
     10 -> push 0 (K Star) stack next
     20 -> named 0 (\n -> F (Parameter n)) stack next

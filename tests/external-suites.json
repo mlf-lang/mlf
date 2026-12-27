@@ -17,6 +17,17 @@
       "--framework-list"
     ]
   },
+  "artifact-terms": {
+    "kind": "exit",
+    "ids": [
+      "artifact-terms/cross-engine-blocks"
+    ],
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_artifact_terms.py"
+    ]
+  },
   "batch-replacement": {
     "command": [
       "python3",
