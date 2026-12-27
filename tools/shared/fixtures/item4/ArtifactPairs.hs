@@ -10,6 +10,7 @@
 
 module Main where
 
+import qualified Bootstrap.ArtifactAdmission as A
 import qualified Bootstrap.ArtifactDeclarations as D
 import qualified Bootstrap.ArtifactTypes as T
 import qualified Bootstrap.Bitstream as W
@@ -19,6 +20,7 @@ import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.Module as F
 import qualified Bootstrap.Std as S
+import qualified Bootstrap.X.Checked as X
 import Bootstrap.Types
 import MLF.Primitive
 
@@ -489,7 +491,9 @@ zero path = do
   _ <- Pair.writePair budget ctx [] ci co >>= right
   (v,_) <- Pair.readInterface budget ctx ci >>= right
   (p,_) <- Pair.readPair budget ctx ci co >>= right
-  expect "zero" (S.null (Pair.surfaces v) && S.null (Pair.contents p) && S.null (Pair.schedule p))
+  (package,_) <- A.readAll budget ctx [] ci co >>= right
+  expect "zero" (S.null (Pair.surfaces v) && S.null (Pair.contents p) && S.null (Pair.schedule p) &&
+    S.null (A.groups (A.selection package)))
 
 bad :: IO ()
 bad = do
@@ -503,10 +507,222 @@ bad = do
       Right _ -> Pair.readPair budget context ci co >>= reject "pair"
     bad
 
+-- Expectations come from the resolver, never from Pair.contents.
+resolved private flag =
+  [A.Environment (O.Block a [O.Private 0 "helper" (ty private) flag,shared f 70,
+                   O.Shared (O.Restricted layout) O.Nominal]) privateD [] [] [],
+   A.Environment (O.Block b [shared g 70,helper]) empty [] [] [],
+   A.Environment (O.Block c []) empty [] [] []]
+
+proofResult :: Int -> Bool -> A.Proof -> Bool
+proofResult expected protected proof =
+  let (XName n hint,t,p) = A.binding proof
+      good = exact expected protected
+      witness = A.checked proof
+   in hint == "result" && p == protected && good (O.Scheme t p) &&
+      case (X.typeOf witness,X.declarationBindings witness) of
+        (XArrow _ (XCon "()" []),Right [(XName i label,actual)]) ->
+          n == i && hint == label && good (O.Scheme actual protected)
+        _ -> False
+
+admit :: String -> IO ()
+admit path = do
+  let ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+      env = resolved 16 False
+      select roots = A.readSelected budget context env roots ci co
+  _ <- Pair.writePair budget context parts ci co >>= right
+  let repeated = S.replicate 32768 fa
+  (selected,_) <- select repeated >>= right
+  expect "mutual" (case A.groups selected of
+    [(G.Recursive [1,2],[u,v])] -> proofResult 70 True u && proofResult 70 True v
+    _ -> False)
+  (nothing,_) <- select [] >>= right
+  expect "none" (S.null (A.groups nothing))
+  select (S.append repeated [G.Program a,panic "past unknown demand"]) >>= reject "missing"
+  (package,after) <- A.readAll budget context env ci co >>= right
+  expect "whole" (S.length (Pair.contents (A.complete package)) == 3 &&
+    case A.groups (A.selection package) of
+      [(G.Recursive [0],[x]),(G.Recursive [1,2],[u,v]),(G.Recursive [3],[y])] ->
+        proofResult 16 False x && proofResult 16 False y && proofResult 70 True u && proofResult 70 True v
+      _ -> False)
+  A.readAll budget context (resolved 17 False) ci co >>= reject "private-type"
+  A.readAll budget context (resolved 16 True) ci co >>= reject "protection"
+  A.readAll budget context [] ci co >>= reject "modules"
+  let (_,spent) = T.allowance (T.replayLimit budget after)
+      cap n = S.either panic S.id (T.start W.defaultLimits n)
+  _ <- A.readAll (cap spent) context env ci co >>= right
+  A.readAll (cap (spent - 1)) context env ci co >>= reject "cumulative"
+  let orphan = M.Context "P" [M.Dependency "Q" pinA "deps/Q.mlfci" pinB]
+                 [O.Scope q [] []] [O.Block q []] [] project
+  reject "orphan-interface" (M.checkView orphan [])
+  reject "orphan-pair" (M.assemble orphan [])
+  elimination (path ++ "-elim") 16
+  elimination (path ++ "-alpha") 17
+  coverage (path ++ "-coverage")
+  rights (path ++ "-rights")
+  recursive (path ++ "-recursive")
+  closedChecks (path ++ "-closed")
+
+-- A type application with XElim removes 70. Its returned result must
+-- have exactly the three 16s from the provider, not an alpha variant.
+elimination :: String -> Int -> IO ()
+elimination path claim = do
+  let outer = XTyVar 70
+      provider = O.Key "Q" (F.Entity "A" "h" F.Value)
+      port = O.Alias "h" provider
+      dependency = value provider
+      input = XForall outer (ty 16) (XVar outer)
+      exported = O.Block q [O.Shared (O.Exposed provider) (O.Scheme input True)]
+      n = XName 0 "p"
+      ps = [(n,dependency)]
+      body = G.Body ha ps (XTypeApp (XVarTerm n) XElim) [n]
+      ctx = M.Context "P" [M.Dependency "Q" pinA "deps/Q.mlfci" pinB]
+              [O.Scope q [] [port],O.Scope a [(q,port)] []] [exported] [M.Definition ha ps] project
+      block = O.Block a [O.Private 0 "result" (ty claim) True]
+      env = [A.Environment block empty [] [] []]
+      ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+  _ <- Pair.writePair budget ctx [M.Part block empty [(0,body)]] ci co >>= right
+  _ <- Pair.readPair budget ctx ci co >>= right
+  result <- A.readAll budget ctx env ci co
+  if claim == 16
+    then do
+      (package,_) <- right result
+      expect "elim-16" (case A.groups (A.selection package) of
+        [(G.Single 0,[proof])] -> proofResult 16 True proof &&
+          case (A.source proof,X.term (A.checked proof)) of
+            (G.Body _ _ (XTypeApp (XVarTerm (XName 0 "p")) XElim) _,
+              XWithData [] (XAbs (XName 0 "p") _ (XLet (XName 1 _) (XTypeApp _ XElim) _))) -> True
+            _ -> False
+        _ -> False)
+    else reject "elim-alpha" result
+
+intType = XCon "Int" []
+
+-- Storage order and definition order both disagree with link order.
+-- The entry needs both private predecessors. The unrelated third
+-- private slot passes pairing but its projection is ill scoped.
+coverage :: String -> IO ()
+coverage path = do
+  let root = G.Program a
+      one = G.Bound (local 1)
+      dead = G.Bound (local 2)
+      ctx = M.Context "P" [] [O.Scope a [] []] []
+              [definition root (local 0),definition ha (local 1),M.Definition dead [],M.Definition one []] project
+      block = O.Block a [O.Entry intType True,O.Private 0 "first" intType False,
+                O.Private 1 "second" intType False,O.Private 2 "dead" (ty 16) False]
+      invalid = XProjection [(XName 0 "x",XTyVar 16,Nothing)] (XName 1 "y")
+      rows = [(2,G.Body dead [] invalid []),(0,use root (local 0)),(3,constant one),(1,use ha (local 1))]
+      env = [A.Environment block empty [] [] []]
+      ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+  _ <- Pair.writePair budget ctx [M.Part block empty rows] ci co >>= right
+  _ <- Pair.readPair budget ctx ci co >>= right
+  (selected,_) <- A.readSelected budget ctx env [root] ci co >>= right
+  expect "closure" (case A.groups selected of
+    [(G.Single 3,[_]),(G.Single 1,[_]),(G.Single 0,[proof])] -> case A.binding proof of
+      (_,XCon "Int" [],True) -> True
+      _ -> False
+    _ -> False)
+  A.readSelected budget ctx env [dead] ci co >>= reject "selected-invalid"
+  A.readAll budget ctx env ci co >>= reject "whole-invalid"
+
+rights :: String -> IO ()
+rights path = do
+  let ctx = M.Context "P" [] [O.Scope a [] []] [] [M.Definition ha []] project
+      ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+      block = O.Block a [O.Private 0 "compute" intType False]
+      dc = D.Declarations [] [] [] [dataD] F.emptyFrontendMetadata
+      run names prims = A.readAll budget ctx [A.Environment block dc [] names prims] ci co
+      add = XApp (XApp (XPrimitive PAddInt []) (XIntTerm 1)) (XIntTerm 2)
+      expr = XCase (XConstructor "Mk" []) intType [XAlternative (XConstructorPattern "Mk" []) add]
+  _ <- Pair.writePair budget ctx [M.Part block dc [(0,G.Body ha [] expr [])]] ci co >>= right
+  run [] [PAddInt] >>= reject "hidden-pattern"
+  run ["Mk"] [] >>= reject "hidden-primitive"
+  _ <- run ["Mk"] [PAddInt] >>= right
+  putStrLn "rights"
+  A.readAll budget ctx [A.Environment block empty [dataD] ["Mk"] [PAddInt]] ci co >>= reject "layout"
+
+-- The requested member is valid in the assumed environment. The peer
+-- still has to prove its contract before the group can be returned.
+recursive :: String -> IO ()
+recursive path = do
+  let one = G.Bound (local 1)
+      ctx = M.Context "P" [] [O.Scope a [] []] [] [definition ha (local 1),definition one (local 0)] project
+      block = O.Block a [O.Private 0 "first" intType False,O.Private 1 "second" intType False]
+      n = XName 7 "dep"
+      wrong = XLet (XName 1 "arg") (XVarTerm n) (XBoolTerm True)
+      two = G.Body one [(n,local 0)] wrong [n]
+      rows = [(0,use ha (local 1)),(1,two)]
+      env = [A.Environment block empty [] [] []]
+      ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+  _ <- Pair.writePair budget ctx [M.Part block empty rows] ci co >>= right
+  _ <- Pair.readPair budget ctx ci co >>= right
+  A.readSelected budget ctx env [ha] ci co >>= reject "peer"
+  A.readAll budget ctx env ci co >>= reject "peer-whole"
+
+closedChecks :: String -> IO ()
+closedChecks base = do
+  let here = [O.Scope a [] []]
+      ctx = M.Context "P" [] here [] [M.Definition ha []] project
+      run label ty term = do
+        let ci = base ++ label ++ ".mlfci"
+            co = base ++ label ++ ".mlfco"
+            block = O.Block a [O.Private 0 "f" ty False]
+            env = [A.Environment block empty [] [] []]
+            part = M.Part block empty [(0,G.Body ha [] term [])]
+        _ <- Pair.writePair budget ctx [part] ci co >>= right
+        _ <- Pair.readPair budget ctx ci co >>= right
+        A.readAll budget ctx env ci co >>= reject label
+      n = XName 1 "x"
+      ctx0 = M.Context "P" [] here [] [] project
+      b0 = O.Block a []
+      ci = base ++ ".mlfci"
+      co = base ++ ".mlfco"
+  _ <- Pair.writePair budget ctx0 [M.Part b0 empty []] ci co >>= right
+  (zero,_) <- A.readAll budget ctx0 [A.Environment b0 empty [] [] []] ci co >>= right
+  expect "empty-module" (S.null (A.groups (A.selection zero)))
+  run "hidden-constructor" (XCon "()" []) (XConstructor "()" [])
+  run "nested" intType (XWithData [] (XIntTerm 0))
+  run "evidence" intType (XTypeApp (XIntTerm 0) (XHyp (XTyVar 1)))
+  run "kind" (XCon "Int" [intType]) (XIntTerm 0)
+  run "rebinding" intType (XLet n (XIntTerm 1) (XLet n (XIntTerm 2) (XVarTerm n)))
+
+-- One demand must admit the entire cycle once in definition order.
+-- Every member contributes a parameter, even the final back edge.
+demandRing :: String -> IO ()
+demandRing path = do
+  let count = 32768
+      ids = S.range 0 (count - 1)
+      root i = G.Bound (local i)
+      next i = local (if i + 1 == count then 0 else i + 1)
+      defs = S.map (\i -> definition (root i) (next i)) ids
+      rows = S.map (\i -> (i,use (root i) (next i))) ids
+      members = S.map (\i -> O.Private i ("x" ++ showInt i) intType False) ids
+      block = O.Block a members
+      ctx = M.Context "P" [] [O.Scope a [] []] [] defs project
+      env = [A.Environment block empty [] [] []]
+      ci = path ++ ".mlfci"
+      co = path ++ ".mlfco"
+      proved proof = case A.source proof of
+        G.Body r _ _ _ -> r
+  _ <- Pair.writePair budget ctx [M.Part block empty rows] ci co >>= right
+  (selected,_) <- A.readSelected budget ctx env [ha] ci co >>= right
+  expect "ring" (case A.groups selected of
+    [(G.Recursive order,proofs)] ->
+      S.eqList (\i j -> i == j) ids order &&
+      S.eqList (\x y -> G.compareRoot x y == 0) (S.map root ids) (S.map proved proofs)
+    _ -> False)
+
 main :: IO ()
 main = do
   mode <- getLine
   case mode of
+    "admit" -> getLine >>= admit
+    "ring" -> getLine >>= demandRing
     "owners" -> owners
     "write" -> getLine >>= produce
     "read" -> getLine >>= consume

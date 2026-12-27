@@ -333,6 +333,38 @@ def verify_pair(base, files):
         tools.require(path.read_bytes() == expected, 'different bytes ' + str(path))
 
 
+# Keep the first error for each negative. In particular the projection
+# and peer cases must pass structural reading before independent checking.
+ADMISSION = b"""mutual
+none
+missing unknown artifact demand
+whole
+private-type artifact checking environment
+protection artifact checking environment
+modules artifact checking modules
+cumulative type package work
+orphan-interface artifact providers without local module
+orphan-pair artifact providers without local module
+elim-16
+elim-alpha artifact checked type
+closure
+selected-invalid projection does not return one of its parameters
+whole-invalid projection does not return one of its parameters
+hidden-pattern artifact pattern permission
+hidden-primitive artifact primitive permission
+rights
+layout artifact checking environment
+peer artifact checked type
+peer-whole artifact checked type
+empty-module
+hidden-constructor artifact constructor permission
+nested artifact nested declarations
+evidence Inst-Hyp unbound variable
+kind invalid type constructor arity: a type of kind * cannot be applied
+rebinding term binder already in scope
+"""
+
+
 def qualify(output, scratch, binaries):
     files = fixture()
     save(output / 'expected', files)
@@ -356,8 +388,10 @@ def qualify(output, scratch, binaries):
                 check('-' + mode, [mode, target], (mode + '\n').encode())
                 verify_pair(target, golden)
             rejected = check('-bad', ['bad', *paths, 'end'], rejection)
+            admitted = check('-admit', ['admit', scratch / f'{name}-{stack}-admit'], ADMISSION)
+            ring = check('-ring', ['ring', scratch / f'{name}-{stack}-ring'], b'ring\n')
             runs.append(dict(engine=name, stack_mib=stack, stdout=original,
-                             write=generated, bad=rejected))
+                             write=generated, bad=rejected, admit=admitted, ring=ring))
             writers.append((name, stack, base))
     for writer, stack, base in writers:
         for reader, binary in binaries.items():
@@ -385,7 +419,7 @@ def main():
     inputs = {str(path): tools.sha(path) for path in files}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE)
+        binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE, ('mlf-xmlf',))
         images = {name: tools.sha(path) for name, path in binaries.items()}
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)

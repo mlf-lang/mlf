@@ -13,7 +13,7 @@
 -- Neither a directory nor the body naming a root establishes its owner.
 module Bootstrap.ArtifactManifest
   ( Context (..), Definition (..), Dependency (..), Part (..), Surface (..),
-    objectHeader, interfaceHeader, part, surface, assemble, checkView, validDigest,
+    objectHeader, interfaceHeader, part, surface, assemble, assembleResolved, checkView, validDigest,
   )
 where
 
@@ -33,6 +33,8 @@ import MLF.Primitive
 -- Dependency package, logical contract digest, location and file digest.
 -- Projection must be idempotent on the declaration surface.
 -- External scopes and blocks are supplied by already admitted providers.
+-- Providers require a local module. A completely empty package with no
+-- providers and a local module with no bindings are both supported.
 data Dependency = Dependency String String String String
 data Definition = Definition G.Root [(XName,O.Reference)]
 data Context = Context String [Dependency] [O.Scope] [O.Block] [Definition]
@@ -208,6 +210,7 @@ inventory (Context pkg deps scopes providers _ _) blocks = do
         Right (M.insert compareString p () names)
       addProvider names (O.Block (O.Owner p _) _) = M.insert compareString p () names
   ensure (eqList sameOwner expected (map ownerOf blocks)) "artifact module order"
+  ensure (null providers || not (null blocks)) "artifact providers without local module"
   declared <- foldEither add M.empty deps
   let supplied = foldlStrict addProvider M.empty providers
   ensure (eqList eqString (M.keys declared) (M.keys supplied)) "artifact provider set"
@@ -257,7 +260,13 @@ bindBody o definitions (index,row@(G.Body actual ps _ _)) =
       Right row
 
 assemble :: Context -> [Part] -> Either String ([Surface],[G.Group])
-assemble context@(Context pkg _ _ _ defs expose) parts = do
+assemble context parts = do
+  (views,groups,_) <- assembleResolved context parts
+  Right (views,groups)
+
+-- Keep the exact resolution already used by the pair reader for X.Check.
+assembleResolved :: Context -> [Part] -> Either String ([Surface],[G.Group],O.Inventory)
+assembleResolved context@(Context pkg _ _ _ defs expose) parts = do
   table <- inventory context (map partBlock parts)
   let indexed = I.fromList (mapIndexed (\i d -> (i,d)) defs)
       one (Part (O.Block o _) dc rows) = do
@@ -267,4 +276,4 @@ assemble context@(Context pkg _ _ _ defs expose) parts = do
         Right (Surface o ports visible,bound)
   regions <- traverseEither one parts
   groups <- G.plan table pkg (map (\(Definition r _) -> r) defs) (concatMap snd regions)
-  Right (map fst regions,groups)
+  Right (map fst regions,groups,table)
