@@ -110,6 +110,17 @@
       "tools/release/pr-smoke-packages.sh"
     ]
   },
+  "cgu-workproduct": {
+    "kind": "exit",
+    "ids": [
+      "cgu-workproduct/plan-and-admission"
+    ],
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_cgu_workproduct.py"
+    ]
+  },
   "checked-generations": {
     "kind": "exit",
     "ids": [
