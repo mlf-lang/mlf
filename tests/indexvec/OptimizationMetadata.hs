@@ -3,6 +3,7 @@ module OptimizationMetadata (run) where
 
 import Control.Exception (ErrorCall (..), IOException, bracket, catch, displayException, evaluate, try)
 import Control.Monad (forM_, unless)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (intercalate)
 import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, doesFileExist, getTemporaryDirectory,
                          removeDirectoryRecursive, removeFile)
@@ -14,9 +15,11 @@ import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.BuiltinPreludeLiteral as Literal
+import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as Codegen
 import qualified Bootstrap.CrateGraph as CrateGraph
+import qualified Bootstrap.CrateQuery as Query
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.LLVM.Codegen as LLVM
@@ -107,6 +110,7 @@ run = bracket temporary cleanup $ \path -> do
   slotChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
+  reusePolicyChecks
   loadPlanCheckedChecks (path ++ ".checked-plan")
   objectCacheChecks (path ++ ".objects")
   track4b1Checks
@@ -1213,6 +1217,107 @@ planPreludeChecks scratch = bracket (createDirectory scratch >> canonicalizePath
   actual <- missing (compile "missing")
   need "plan changed the ordinary missing-file diagnostic" (actual == expected)
 
+-- Run against the real environment lookup, restoring the caller even on failure.
+reusePolicyChecks :: IO ()
+reusePolicyChecks = do
+  let auditFlags = ["MLF_QUERY_SEMANTIC_AUDIT", "MLF_RENAME_AUDIT", "MLF_QUERY_PROFILE"]
+      failpoint = "MLF_QUERY_FAILPOINT"
+      flags = failpoint : auditFlags
+      check label mode verify expected = do
+        policy <- Session.reusePolicy mode verify
+        let actual = case policy of Session.Ordinary -> False; Session.TryGeneration -> True
+        need ("wrong checked reuse policy: " ++ label) (actual == expected)
+      restore values = forM_ (zip flags values) $ \(name, value) -> maybe (unsetEnv name) (setEnv name) value
+  bracket (mapM lookupEnv flags) restore $ \_ -> do
+    mapM_ unsetEnv flags
+    check "default" Session.Incremental False True
+    check "direct" Session.NonIncremental False False
+    check "ICH" Session.Incremental True False
+    check "conflict" Session.NonIncremental True False
+    forM_ flags $ \name -> do
+      forM_ ["", "0", "1", "other"] $ \value -> do
+        setEnv name value
+        let eligible = if name == failpoint then null value else value /= "1"
+        check (name ++ "=" ++ value) Session.Incremental False eligible
+      unsetEnv name
+
+checkedInputChecks :: FilePath -> IO ()
+checkedInputChecks dir = do
+  let path name = H.literal (dir ++ "/" ++ name)
+      specFile = path "inputs.spec"
+      a = path "./Alpha.emlf"
+      b = path "Beta.emlf"
+      dependency = path "./builtin.mlfci"
+      source name value = "module " ++ name ++ " where\n-- \955\nf = " ++ value ++ "\n"
+      manifest = Separate.pack ["MLF-CRATE-1", "inputs", "", "true",
+        Separate.pack [Separate.pack ["Beta", b], Separate.pack ["Alpha", a]],
+        Separate.pack [dependency], path "unopened-cache", path "builtin"]
+      succeed action = action >>= \r -> case r of
+        T.Left msg -> fail (H.unpack msg)
+        T.Right v -> pure v
+      stamps = map (\(Crate.SourceStamp name raw canonical digest) ->
+        map H.unpack [name, raw, canonical, digest])
+      expected name raw = do
+        canonical <- canonicalizePath (H.unpack raw)
+        digest <- P.fileDigest raw
+        pure [name, H.unpack raw, canonical, H.unpack digest]
+      names = map (H.unpack . Modules.moduleIdentity)
+  -- Decoding does not require existing sources and preserves the exact spec text.
+  P.writeFile specFile manifest
+  Crate.SpecRead spec text <- succeed (Crate.readSpec specFile)
+  need "readSpec lost original framing" (P.eqString text manifest)
+  let paths = Crate.specSources spec
+  need "spec order" (map (H.unpack . fst) paths == ["Alpha", "Beta"])
+  absent <- Crate.probeSources spec
+  need "probe did not reject the first missing source" (case absent of
+    T.Left msg -> H.unpack msg == "crate source does not exist: " ++ H.unpack a
+    _ -> False)
+  P.writeFile b (H.literal (source "Beta" "2"))
+  P.writeFile a (H.literal (source "Alpha" "1"))
+  want <- sequence [expected "Alpha" a, expected "Beta" b]
+  probe <- succeed (Crate.probeSources spec)
+  need "probe source order, path or digest" (stamps probe == want)
+  (ordinary, T.Nothing) <- succeed (Crate.loadSourcesObserved False "inputs" paths)
+  (observed, T.Just actual) <- succeed (Crate.loadSourcesObserved True "inputs" paths)
+  need "observed source order or parser bytes"
+    (names ordinary == ["Alpha", "Beta"] && names observed == names ordinary && stamps actual == want)
+  P.writeFile a (H.literal (source "Alpha" "3"))
+  changed <- succeed (Crate.probeSources spec)
+  revised <- sequence [expected "Alpha" a, expected "Beta" b]
+  need "equal-length edit was ignored" (revised /= want && stamps changed == revised)
+  removeFile (H.unpack specFile)
+  (updated, parsed, deps, T.Just current) <-
+    succeed (Crate.loadDecodedSpec True (pure . T.Right) spec)
+  canonical <- canonicalizePath (H.unpack dependency)
+  need "decoded spec lost canonical dependency or used the old probe"
+    (map H.unpack deps == [canonical] && map H.unpack (Crate.specDependencies updated) == [canonical]
+      && names parsed == names ordinary && stamps current == stamps changed)
+  -- A valid digest does not admit a mismatched module. Dependency effects
+  -- still run, but the first source diagnostic must win over both later errors.
+  P.writeFile specFile manifest
+  P.writeFile a (H.literal (source "Wrong" "3"))
+  _ <- succeed (Crate.probeSources spec)
+  removeFile (H.unpack b)
+  called <- newIORef False
+  let load _ = writeIORef called True >> pure (T.Left "dependency error")
+  result <- Crate.loadSpecFile load specFile
+  readIORef called >>= need "dependency loading skipped on source error"
+  need "wrong error precedence in loadSpecFile" (case result of
+    T.Left msg -> H.unpack msg == "crate source declares Wrong, expected Alpha"
+    _ -> False)
+
+-- Project the actual cold report, then compare serialized bytes to the
+-- compiler's next ordinary warm publication, including the final newline.
+projectWarmReport :: P.String -> IO P.ByteArray
+projectWarmReport file = do
+  report <- PJson.read file
+  let field key = PJson.text . PJson.get key
+      row group = Query.GroupResult (field "id" group) (PJson.getStrings "members" group)
+        (PJson.bool (PJson.get "cached" group)) (field "semantic_fingerprint" group) (field "query_key" group)
+      rows = map row (PJson.values (PJson.get "groups" report))
+      warm = Session.warmReport (Query.QueryReport (Std.length rows) 0 rows)
+  P.byteArrayFromString (Query.reportJSON (field "crate" report) (field "semantic_fingerprint" report) warm)
+
 -- Verify loadPlanWith retainObjects=False drops upstream CrateObjects while
 -- producing byte-identical .mlfci/.mlfco/.queries artifacts to standalone builds.
 loadPlanCheckedChecks :: FilePath -> IO ()
@@ -1275,17 +1380,30 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
   writeSpec depSpec "dep/0.1.0/library" "Dep" depSrc [preludeFile] (H.literal depCache)
   writeSpec rootSpec "root/0.1.0/library" "Root" rootSrc [preludeFile, path "dep.mlfci"] (H.literal rootCache)
   writeSpec badSpec "bad/0.1.0/library" "Bad" badSrc [preludeFile] (H.literal badCache)
+  checkedInputChecks dir
   -- 1. Standalone baseline compilation (cold + warm) at exact paths.
   succeed (Session.compileSpecFileUsingInstaller False noInstall depSpec depPrefix)
   succeed (Session.compileSpecFileUsingInstaller False noInstall rootSpec rootPrefix)
   depBase <- snapshot "dep"
   rootBase <- snapshot "root"
+  expectedDep <- projectWarmReport (path "dep.queries")
+  expectedRoot <- projectWarmReport (path "root.queries")
   forM_ ["dep.mlfci", "dep.mlfco", "dep.queries", "root.mlfci", "root.mlfco", "root.queries"] $ \f ->
     removeIfExists (dir ++ "/" ++ f)
   succeed (Session.compileSpecFileUsingInstaller False noInstall depSpec depPrefix)
   succeed (Session.compileSpecFileUsingInstaller False noInstall rootSpec rootPrefix)
   depWarmBase <- snapshot "dep"
   rootWarmBase <- snapshot "root"
+  let checkReport label expected (_, _, qr) =
+        P.byteArrayEqual expected qr >>= need (label ++ " projected warm report differs")
+  checkReport "dep" expectedDep depWarmBase
+  checkReport "root" expectedRoot rootWarmBase
+  let first = Query.GroupResult "second" ["b", "a"] False "s1" "k1"
+      lastGroup = Query.GroupResult "first" ["z"] True "s2" "k2"
+      projected = Session.warmReport (Query.QueryReport 1 1 [first, lastGroup])
+      expectedRows = [Query.GroupResult "second" ["b", "a"] True "s1" "k1", lastGroup]
+  need "warm projection reordered or changed a mixed report"
+    (P.eqString (Query.reportJSON "c" "s" projected) (Query.reportJSON "c" "s" (Query.QueryReport 0 2 expectedRows)))
   forM_ ["dep.queries", "root.queries"] $ \qf -> do
     rep <- PJson.read (path qf)
     need (qf ++ " standalone warm inferred_groups /= 0") (PJson.equal (PJson.get "inferred_groups" rep) (PJson.num 0))
@@ -1298,6 +1416,26 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
   --    and produce byte-identical .mlfci/.mlfco/.queries for every crate.
   let planFile = path "build.plan"
   P.writeFile planFile $ Separate.pack ["MLF-CRATE-PLAN-1", Separate.pack [Separate.pack [depSpec, depPrefix]]]
+  let standalone = do
+        succeed (Session.runCheckedFile Session.Incremental False noInstall depSpec depPrefix)
+        succeed (Session.runCheckedFile Session.Incremental False noInstall rootSpec rootPrefix)
+      planned = succeed (Session.runCheckedPlan Session.Incremental False noInstall planFile rootSpec rootPrefix)
+      clearOutputs = forM_ ["dep", "root"] $ \stem ->
+        forM_ [".mlfci", ".mlfco", ".queries"] $ \suffix -> removeIfExists (dir ++ "/" ++ stem ++ suffix)
+  forM_ [("runCheckedFile", standalone), ("runCheckedPlan", planned)] $ \(label, action) -> do
+    action
+    snapshot "dep" >>= sameTriplet (label ++ " cold dep") depBase
+    snapshot "root" >>= sameTriplet (label ++ " cold root") rootBase
+    clearOutputs
+    action
+    snapshot "dep" >>= sameTriplet (label ++ " warm dep") depWarmBase
+    snapshot "root" >>= sameTriplet (label ++ " warm root") rootWarmBase
+    forM_ ["dep.lock", "root.lock"] $ \lock -> do
+      exists <- doesFileExist (dir ++ "/" ++ lock)
+      need (label ++ " created an output lock") (not exists)
+    clearOutputs
+    removeDirIfExists depCache
+    removeDirIfExists rootCache
   sessionNoObj <- succeed (Session.loadPlanWith False False noInstall planFile)
   need "loadPlanWith False must not retain upstream CrateObjects" (M.null (Session.sessionObjects sessionNoObj))
   _ <- succeed (Session.compileInSession sessionNoObj False noInstall rootSpec rootPrefix)

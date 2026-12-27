@@ -16,6 +16,11 @@ module Bootstrap.CrateSession
     compileSpecFileWithVerification,
     compileSpecFileUsingInstaller,
     compileSpecFileUsingMode,
+    runCheckedFile,
+    runCheckedPlan,
+    ReusePolicy (..),
+    reusePolicy,
+    warmReport,
     IncrementalMode (..),
     isNonIncremental,
     resolveIncrementalMode,
@@ -168,6 +173,45 @@ resolveIncrementalMode cliNoIncremental cliVerifyIch =
                 then ioReturn (Right Incremental)
                 else ioReturn (Left ("invalid MLF_INCREMENTAL value (expected 0 or 1): " ++ setting))
 
+-- Only the file-only checked commands may request whole-crate reuse.
+-- Neither policy changes the incremental mode of ordinary compilation.
+data ReusePolicy = Ordinary | TryGeneration
+
+reusePolicy :: IncrementalMode -> Bool -> IO ReusePolicy
+reusePolicy mode verifyAll =
+  if isNonIncremental mode || verifyAll
+    then ioReturn Ordinary
+    else do
+      audit <- getEnv "MLF_QUERY_SEMANTIC_AUDIT"
+      rename <- getEnv "MLF_RENAME_AUDIT"
+      profile <- getEnv "MLF_QUERY_PROFILE"
+      failpoint <- getEnv "MLF_QUERY_FAILPOINT"
+      ioReturn
+        ( if eqString audit "1" || eqString rename "1" || eqString profile "1" || not (eqString failpoint "")
+            then Ordinary
+            else TryGeneration
+        )
+
+data Step = Step String String
+
+-- v3 cannot attest the complete set of reachable payloads before parsing.
+-- Keep the decision private and the ordinary publication as the only commit.
+data StepDecision = NeedRed
+
+tryCheckedReuse :: Step -> Crate.SpecRead -> IO (Either String StepDecision)
+tryCheckedReuse _ _ = ioReturn (Right NeedRed)
+
+finishCheckedPublish :: QueryGraph.Session -> IO (Either String Bool)
+finishCheckedPublish = QueryGraph.publish
+
+warmReport :: Query.QueryReport -> Query.QueryReport
+warmReport (Query.QueryReport _ _ groups) =
+  let cached row = case row of
+        Query.GroupResult name members _ semantic key ->
+          Query.GroupResult name members True semantic key
+      total = L.length groups
+   in seq total (Query.QueryReport 0 total (L.map cached groups))
+
 -- Scope these admissions to this compilation. Native consumers still read
 -- the current file and compare the complete bytes before reusing one.
 compiledHeaders (CompiledCrate _ _ metadata _ headers _) rootPath = case metadata of
@@ -268,9 +312,49 @@ compileInSessionWithMode ::
   String ->
   String ->
   IO (Either String CompiledCrate)
-compileInSessionWithMode mode session = case session of
-  FreshSession -> compileSpecFileRetainedForWithMode mode Artifact.makeOpenObject Nothing
-  RetainedSession inputs _ receipts -> compileSpecFileRetainedForWithMode mode (makeRetainedObject receipts) (Just inputs)
+compileInSessionWithMode mode session verifyAll install file prefix =
+  compileStep Ordinary mode session verifyAll install (Step file prefix)
+
+compileStep ::
+  ReusePolicy ->
+  IncrementalMode ->
+  CompilationSession ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  Step ->
+  IO (Either String CompiledCrate)
+compileStep policy mode session = case session of
+  FreshSession -> compileSpecFileRetainedForWithMode policy mode Artifact.makeOpenObject Nothing
+  RetainedSession inputs _ receipts -> compileSpecFileRetainedForWithMode policy mode (makeRetainedObject receipts) (Just inputs)
+
+runCheckedFile ::
+  IncrementalMode ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  String ->
+  IO (Either String ())
+runCheckedFile mode verifyAll install file prefix = do
+  policy <- reusePolicy mode verifyAll
+  result <- compileStep policy mode freshSession verifyAll install (Step file prefix)
+  ioReturn (mapEither (\_ -> ()) result)
+
+runCheckedPlan ::
+  IncrementalMode ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  String ->
+  String ->
+  IO (Either String ())
+runCheckedPlan mode verifyAll install plan file prefix = do
+  policy <- reusePolicy mode verifyAll
+  loaded <- loadPlanWithPolicy policy mode False verifyAll install plan
+  case loaded of
+    Left message -> ioReturn (Left message)
+    Right session -> do
+      result <- compileStep policy mode session verifyAll install (Step file prefix)
+      ioReturn (mapEither (\_ -> ()) result)
 
 loadPlan ::
   (String -> IO (Either String String)) ->
@@ -293,25 +377,40 @@ loadPlanWithMode ::
   (String -> IO (Either String String)) ->
   String ->
   IO (Either String CompilationSession)
-loadPlanWithMode mode retainObjects verifyAll install path =
+loadPlanWithMode = loadPlanWithPolicy Ordinary
+
+loadPlanWithPolicy ::
+  ReusePolicy ->
+  IncrementalMode ->
+  Bool ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  IO (Either String CompilationSession)
+loadPlanWithPolicy policy mode retainObjects verifyAll install path =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
-      present <- fileExists path
-      if not present
-        then ioReturn (Left ("crate plan does not exist: " ++ path))
-        else do
-          contents <- readFile path
-          case planEntries contents of
-            Left message -> ioReturn (Left message)
-            Right entries -> do
-              compiler <-
-                if isNonIncremental mode && not retainObjects
-                  then ioReturn ""
-                  else compilerImageDigest
-              prelude <- Artifact.newPlanPrelude
-              receipts <- stToIO (newSTArray 1 M.empty)
-              loadPlanEntries mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+      decoded <- readPlanEntries path
+      case decoded of
+        Left message -> ioReturn (Left message)
+        Right entries -> do
+          compiler <-
+            if isNonIncremental mode && not retainObjects
+              then ioReturn ""
+              else compilerImageDigest
+          prelude <- Artifact.newPlanPrelude
+          receipts <- stToIO (newSTArray 1 M.empty)
+          loadPlanEntries policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+
+readPlanEntries :: String -> IO (Either String [Step])
+readPlanEntries path = do
+  present <- fileExists path
+  if not present
+    then ioReturn (Left ("crate plan does not exist: " ++ path))
+    else do
+      contents <- readFile path
+      ioReturn (planEntries contents)
 
 planEntries contents = do
   fields <- Separate.unpack contents
@@ -325,18 +424,18 @@ planEntries contents = do
               [spec, prefix] ->
                 if eqString spec "" || eqString prefix ""
                   then Left "empty crate plan specification or output"
-                  else Right (spec, prefix)
+                  else Right (Step spec prefix)
               _ -> Left "invalid crate plan row"
         )
         rows
     _ -> Left "invalid crate plan"
 
-loadPlanEntries mode retainObjects verifyAll install compiler prelude receipts headers objects entries =
+loadPlanEntries policy mode retainObjects verifyAll install compiler prelude receipts headers objects entries =
   let session = RetainedSession (PlanInputs compiler headers prelude) objects receipts
    in case entries of
         [] -> ioReturn (Right session)
-        (spec, prefix) : rest -> do
-          result <- compileInSessionWithMode mode session verifyAll install spec prefix
+        step@(Step _ prefix) : rest -> do
+          result <- compileStep policy mode session verifyAll install step
           case result of
             Left message -> ioReturn (Left message)
             Right compiled -> case compiledMetadata compiled of
@@ -353,6 +452,7 @@ loadPlanEntries mode retainObjects verifyAll install compiler prelude receipts h
                   ( seq
                       nextObjects
                       ( loadPlanEntries
+                          policy
                           mode
                           retainObjects
                           verifyAll
@@ -696,7 +796,7 @@ compileGraphSources makeObject planInputs verify spec interfaces prepared prefix
                         )
                       QueryGraph.elapsed statistics 4 outputStarted
                       publishStarted <- QueryGraph.clock statistics
-                      published <- QueryGraph.publish session
+                      published <- finishCheckedPublish session
                       QueryGraph.elapsed statistics 5 publishStarted
                       QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
                       ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
@@ -1040,11 +1140,28 @@ compileSpecFileUsingMode mode verifyAll install file prefix = do
 
 compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 
-compileSpecFileRetainedInPlan inputs = compileSpecFileRetainedFor Artifact.makeOpenObject (Just inputs)
+compileSpecFileRetainedInPlan inputs verifyAll install file prefix =
+  compileSpecFileRetainedForWithMode Ordinary Incremental Artifact.makeOpenObject (Just inputs) verifyAll install (Step file prefix)
 
-compileSpecFileRetainedFor = compileSpecFileRetainedForWithMode Incremental
+loadStepInputs ::
+  forall a.
+  ReusePolicy ->
+  Step ->
+  ([String] -> IO (Either String a)) ->
+  IO (Either String (CrateSpec, [SourceModule], a, Maybe [Crate.SourceStamp]))
+loadStepInputs policy step@(Step file _) load = do
+  decoded <- Crate.readSpec file
+  case decoded of
+    Left message -> ioReturn (Left message)
+    Right input@(Crate.SpecRead spec _) -> do
+      decision <- case policy of
+        Ordinary -> ioReturn (Right NeedRed)
+        TryGeneration -> tryCheckedReuse step input
+      case decision of
+        Left message -> ioReturn (Left message)
+        Right NeedRed -> Crate.loadDecodedSpec False load spec
 
-compileSpecFileRetainedForWithMode mode makeObject planInputs verifyAll install file prefix =
+compileSpecFileRetainedForWithMode policy mode makeObject planInputs verifyAll install step@(Step _ prefix) =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
@@ -1055,10 +1172,10 @@ compileSpecFileRetainedForWithMode mode makeObject planInputs verifyAll install 
             Nothing -> M.empty
             Just (PlanInputs _ previous _) -> previous
           load = Artifact.loadGraphWithPreludeContracts (Just prelude) retained
-      loaded <- Crate.loadSpecFile (load [] []) file
+      loaded <- loadStepInputs policy step (load [] [])
       case loaded of
         Left message -> ioReturn (Left message)
-        Right (spec, sources, interfaces) -> do
+        Right (spec, sources, interfaces, _) -> do
           result <-
             compileSourcesRetainedUsingPlanWithMode
               mode
