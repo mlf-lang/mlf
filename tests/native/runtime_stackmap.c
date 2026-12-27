@@ -397,6 +397,24 @@ static size_t build_single_func_unit(uint8_t *buf, size_t cap, uint16_t abi,
     return hdr.unit_bytes;
 }
 
+/* Exercise host admission separately from the platform-independent decoder. */
+static void test_win64_activation(void) {
+    uint8_t buf[128];
+    TestSite site = { 0x04u, (4u << 16) | 1u }; /* First slot after the home area. */
+    size_t n = build_single_func_unit(buf, sizeof buf, MSM1_ABI_WIN64, 64u, MSM1_FUNC_HAS_FP,
+                                      0u, &site, 1u, NULL, 0u);
+    int expected = 0;
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (!defined(MLF_WIN64_STACKMAP_SEH) || MLF_WIN64_STACKMAP_SEH != 0)
+    const char *setting = getenv("MLF_STACKMAP");
+    expected = !setting || setting[0] != '0';
+#endif
+    require(mlf_sm_test_load_buffer(buf, n) == expected && mlf_sm_test_is_active() == expected &&
+            mlf_sm_test_lookup(0x50004u, NULL, NULL, NULL, NULL, NULL) == expected,
+            "Win64 host admission and stack map switches");
+    mlf_sm_test_clear();
+}
+
 static void test6_negative_parser_and_bounds_guards(void) {
     uint16_t abi = host_abi_code();
     if (abi == 0u) return;
@@ -1610,6 +1628,7 @@ int main(int argc, char **argv) {
     mlf_register_roots(&g_roots[0], &g_roots[16]);
     mlf_nursery_limit_stack_for_test(&argc);
 
+    test_win64_activation();
     const char *sm_env = getenv("MLF_STACKMAP");
     if (sm_env && sm_env[0] == '0') {
         uint16_t abi = host_abi_code();

@@ -49,7 +49,7 @@ try {
     }
     Build-StackMapObject 'check' "$PSScriptRoot/check.c" @('-fomit-frame-pointer')
     Build-StackMapObject 'default' "$root/runtime/mlf_runtime.c" @()
-    Build-StackMapObject 'seh' "$root/runtime/mlf_runtime.c" @('-DMLF_WIN64_STACKMAP_SEH=1','-fno-omit-frame-pointer')
+    Build-StackMapObject 'disabled' "$root/runtime/mlf_runtime.c" @('-DMLF_WIN64_STACKMAP_SEH=0')
     Build-StackMapObject 'bridge' "$PSScriptRoot/gap.c" @()
     Build-StackMapObject 'gap' "$PSScriptRoot/gap.c" @('-fno-unwind-tables','-fno-asynchronous-unwind-tables')
 
@@ -62,7 +62,7 @@ try {
         foreach ($part in 'outer','inner') {
             $null = Invoke-ReleaseCommand $Clang ($defines + @('-c',"$PSScriptRoot/$part.S",'-o',"$Output/sm-$part-$mode.o")) "$Output/sm-$part-$mode-build.log" $root
         }
-        foreach ($runtime in 'default','seh') {
+        foreach ($runtime in 'default','disabled') {
             $name = "sm-$runtime-$mode"
             $exe = "$Output/$name.exe"
             $link = @("$Output/sm-check.o","$Output/sm-$runtime.o","$Output/sm-$bridge.o",
@@ -73,8 +73,9 @@ try {
             $binaries[$name] = Get-ReleaseHash $exe
             foreach ($major in 0,1) {
                 foreach ($switch in 0,1) {
-                    $env:MLF_STACKMAP = "$switch"
-                    $active = [int]($runtime -eq 'seh' -and $switch -eq 1)
+                    $active = [int]($runtime -eq 'default' -and $switch -eq 1)
+                    # Exercise the production default with no environment override.
+                    $env:MLF_STACKMAP = if ($active) { $null } else { "$switch" }
                     $id = "$name-$major-$switch"
                     $text = Invoke-ReleaseCommand $exe @("$major","$mode","$active") "$Output/$id.log" $Output
                     Assert-StackMapStats $text $mode $major $active $id

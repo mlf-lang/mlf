@@ -165,7 +165,7 @@ RUNTIME_ERROR_CASES = (
     "shared-partial", "shared-uninitialized", "shared-index",
     "branch-type", "text-negative", "text-upper", "text-big", "text-index-type", "text-type",
     "text-empty", "text-invalid", "bad-utf8", "bad-unicode",
-    "masked-left-error", "masked-right-error",
+    "masked-left-error", "masked-right-error", "apply1-nonfn",
 )
 
 
@@ -1710,6 +1710,26 @@ def resolve_windows_toolchain(args) -> tuple[str, str, str, str, list[str], list
     return clang, clang_ver, triple, linker_ver, gmp_cflags, gmp_libs, ld_flags, run_env
 
 
+def check_stackmap(cmd: list[str], expected: bytes, run_env: dict[str, str]) -> None:
+    """Check a live NCG frame with the production default and the runtime switch."""
+    env = dict(run_env, MLF_GC_VERIFY="2", MLF_STACKMAP_STATS="1", MLF_NURSERY="1",
+               MLF_NURSERY_DISABLE="0", MLF_NURSERY_MB="1", MLF_NURSERY_BLOCK_KB="2")
+    env.pop("MLF_STACKMAP", None)
+    for active in (1, 0):
+        if not active:
+            env["MLF_STACKMAP"] = "0"
+        res = subprocess.run(cmd, env=env, capture_output=True, timeout=60, check=True)
+        require(res.stdout == expected, (cmd, res.stdout))
+        lines = [line for line in res.stderr.splitlines() if line.startswith(b"MLF_STACKMAP_STATS: ")]
+        require(len(lines) == 1, (cmd, res.stderr))
+        line = lines[0].decode("ascii")
+        stats = {k: int(v) for k, v in re.findall(r"\b(\w+)=(\d+)\b", line)}
+        frames = stats.get("mlf_frames", -1)
+        require(stats.get("active") == active and stats.get("fallback_tails") == 0
+                and (frames > 0 if active else frames == 0), (cmd, line))
+        print(f"PASS {Path(cmd[0]).name} {line}")
+
+
 def check_runtime_errors(exe: Path, run_env: dict[str, str]) -> dict[str, int]:
     error_codes: dict[str, int] = {}
     for case in RUNTIME_ERROR_CASES:
@@ -1955,6 +1975,7 @@ def run_windows(args):
                 require(res.stdout == "curried workers passed\n", res.stdout)
                 if size:
                     require(bool(re.search(r"\bminor_gcs=[1-9]", res.stderr)), res.stderr)
+            check_stackmap([str(exe)], b"curried workers passed\n", run_env)
             results["suites"]["ncg-curry"] = {"status": "PASS", "objects": ["ncg-curry/workers.o"]}
             completed_suites.append("ncg-curry")
             flush_results()
@@ -2067,6 +2088,8 @@ def run_windows(args):
                     (res.returncode, res.stdout, res.stderr) == (int(bool(error)), expected, error),
                     f"State object mismatch for {n}: {res}",
                 )
+                if n == 30000:
+                    check_stackmap([str(state_exe), str(n)], expected, run_env)
             eff_cases["State"] = f"PASS ({len(state_cases)} cases)"
 
             # 5.4 Repeat
