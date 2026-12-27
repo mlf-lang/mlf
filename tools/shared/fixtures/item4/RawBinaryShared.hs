@@ -7,6 +7,7 @@ module Main where {
   import Bootstrap.Types;
   import qualified Bootstrap.Bitstream as W;
   import qualified Bootstrap.ArtifactReader as Reader;
+  import qualified Bootstrap.ArtifactTypes as Types;
   import qualified Bootstrap.ArtifactStructure as A;
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.Separate as Separate;
@@ -95,6 +96,8 @@ module Main where {
     sink <- getLine;
     inputs <- getLine;
     envelopes inputs;
+    (block, _) <- Types.encode typeBudget typeRoots >>= right;
+    writeOkay (root ++ "/closed.types") block;
     let { allPath = root ++ "/allbytes.bin" };
     let { emptyPath = root ++ "/empty.bin" };
     empty <- newByteArray 0 0;
@@ -166,6 +169,87 @@ module Main where {
 
   right :: forall a. Either String a -> IO a;
   right value = case value of { Left message -> panic message; Right result -> return result };
+  typeBudget :: Types.Budget;
+  typeBudget = Std.either panic (\b -> b) (Types.start W.defaultLimits 268435456);
+  typeRoots :: [XType];
+  typeRoots =
+    let { a = XTyVar (-9223372036854775808); b = XTyVar 9223372036854775807;
+          x = XTyVar (-7); leaf = XCon "Tree" [] } in
+    [XForall a (XBotKind (KArrow Star Star))
+      (XForall b XBot (XArrow (XApply (XVar a) (XVar b))
+        (XCon ("P" ++ stringFromCode 0 ++ "δ😀") [XVar b, leaf]))),
+     leaf, XForall x XBot (XForall x (XVar x) (XVar x))];
+  sameTypes :: [XType] -> [XType] -> Bool;
+  sameTypes = Std.eqList A.sameEncodedXType;
+  expectType :: forall a. String -> Either String a -> IO ();
+  expectType reason result = case result of {
+    Left message -> require ("unexpected type error: " ++ message) (message == reason);
+    Right _ -> require ("missing type error: " ++ reason) (reason == "")
+  };
+  -- Each block uses 45 bytes, one 32-byte name, two nodes, four edges,
+  -- 66 expanded visits/bytes and 113 package units. The slot resets.
+  twice :: [XType] -> W.Limits -> Int -> String -> IO ();
+  twice roots limits package reason = do {
+    initial <- right (Types.start limits package);
+    (bytes, w) <- Types.encode initial roots >>= right;
+    (decoded, r) <- Types.decode initial bytes >>= right;
+    require "first type block" (sameTypes roots decoded);
+    Types.encode w roots >>= expectType reason;
+    Types.decode r bytes >>= expectType reason
+  };
+  roundTypes :: [XType] -> IO ();
+  roundTypes roots = do {
+    (bytes, _) <- Types.encode typeBudget roots >>= right;
+    (restored, _) <- Types.decode typeBudget bytes >>= right;
+    (again, _) <- Types.encode typeBudget restored >>= right;
+    first <- byteArrayDigest bytes; second <- byteArrayDigest again;
+    require "exact type block" (first == second)
+  };
+  badTypes :: IO ();
+  badTypes = do {
+    path <- getLine;
+    if path == "end" then return () else do {
+      bytes <- Storage.readRaw path >>= right;
+      parsed <- Types.decode typeBudget bytes;
+      case parsed of {
+        Left message -> putStrLn message;
+        Right _ -> panic "bad type accepted"
+      };
+      badTypes
+    }
+  };
+  checkTypes :: IO ();
+  checkTypes = do {
+    peer <- getLine;
+    input <- Storage.readRaw peer >>= right;
+    (decoded, _) <- Types.decode typeBudget input >>= right;
+    require "peer closed type identities" (sameTypes typeRoots decoded);
+    badTypes;
+    let { c = XCon "0123456789abcdef0123456789abcdef" [];
+          two = twice [c, c]; exact = W.Limits 90 2 32 64 4 8 1 132;
+          i = XTyVar 8; deep = Std.foldlStrict (\acc _ -> XArrow acc XBot)
+            XBot (Std.replicate 16383 ()) };
+    two exact 226 "";
+    two exact 225 "type package work";
+    two (W.Limits 89 2 32 64 4 8 1 132) 226 "type bytes";
+    two (W.Limits 90 1 32 64 4 8 1 132) 226 "type symbols";
+    two (W.Limits 90 2 32 63 4 8 1 132) 226 "type total symbol bytes";
+    two (W.Limits 90 2 32 64 3 8 1 132) 226 "type nodes";
+    two (W.Limits 90 2 32 64 4 7 1 132) 226 "type edges";
+    two (W.Limits 90 2 32 64 4 8 1 131) 226 "type work";
+    narrow <- right (Types.start (W.Limits 90 2 31 64 4 8 1 132) 226);
+    (one, _) <- Types.encode typeBudget [c] >>= right;
+    Types.encode narrow [c] >>= expectType "type symbol bytes";
+    Types.decode narrow one >>= expectType "type symbol bytes";
+    expectType "invalid type limits" (Types.start W.defaultLimits 268435457);
+    expectType "invalid type limits" (Types.start (W.Limits 90 2 32 64 4 8 16385 132) 226);
+    Types.encode typeBudget [XForall i (XVar i) XBot] >>= expectType "free type variable";
+    Types.encode typeBudget [XForall i XBot (XVar i), XVar i] >>= expectType "free type variable";
+    Types.encode typeBudget [XArrow deep XBot] >>= expectType "type depth";
+    roundTypes [];
+    roundTypes [XCon (concatStringList (Std.replicate 4095 "Q") ++ "😀") [], XBot];
+    roundTypes [deep, XCon "Wide" (Std.replicate 8192 XBot)]
+  };
   binaryGraph :: Int -> String -> IO W.Graph;
   binaryGraph schema path = Storage.read schema path >>= right;
   oneRoot :: W.Graph -> Int;
@@ -431,7 +515,7 @@ module Main where {
   main = do {
     mode <- getLine;
     if mode == "raw" then rawMain else if mode == "typed" then do {
-      root <- getLine; typedMain root
+      root <- getLine; checkTypes; typedMain root
     } else if mode == "scalar" then do {
       input <- getLine; output <- getLine; scalarMain input output
     } else if mode == "retired-interface" then do {

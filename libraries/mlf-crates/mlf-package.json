@@ -27,6 +27,7 @@
       "Bootstrap.ArtifactReader": "Bootstrap/ArtifactReader.hs",
       "Bootstrap.ArtifactStorage": "Bootstrap/ArtifactStorage.hs",
       "Bootstrap.ArtifactStructure": "Bootstrap/ArtifactStructure.hs",
+      "Bootstrap.ArtifactTypes": "Bootstrap/ArtifactTypes.hs",
       "Bootstrap.Bitstream": "Bootstrap/Bitstream.hs",
       "Bootstrap.BuiltinPreludeContext": "Bootstrap/BuiltinPreludeContext.hs",
       "Bootstrap.BuiltinPreludeLiteral": "Bootstrap/BuiltinPreludeLiteral.hs",

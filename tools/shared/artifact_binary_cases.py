@@ -234,6 +234,11 @@ def envelope_cases(directory):
     for width in (1, 2, 3, 7, 64, 65536):
         case('window-' + str(width), wide, blocks, width=width)
     case('scalar-at-4095', *frame([(b'Q'*4095 + '😀'.encode(), b'x')]), width=4096)
+    # Five directory bytes precede the key. Place the lead at refill offset
+    # 4095, with the first continuation (or its replacement) in the next read.
+    prefix = b'Q'*4090 + b'\xf0'
+    case('refill-scalar', *frame([(prefix + b'\x9f\x98\x80', b'x')]), width=4096)
+    case('refill-invalid', frame([(prefix + b'A\x98\x80', b'x')])[0], 'key UTF-8', width=4096)
     for i, key in enumerate([b'\x80', b'\xc0\x80', b'\xe0\x80\x80', b'\xed\xa0\x80',
                              b'\xf4\x90\x80\x80', b'\xf0\x90\x80', b'\xc2A']):
         case('utf8-' + str(i), frame([(key, b'x')])[0], 'key UTF-8')
@@ -282,3 +287,49 @@ def envelope_cases(directory):
     case('dir-before-body', pair[:-65] + bytes([pair[-65] ^ 1]) + pair[-64:], 'directory digest', role=2)
     case('structure-before-dir', pair[:19] + b'\x11' + pair[20:], 'block offset', role=2)
     return '\n'.join(map(str, requests)) + '\nend\n', expected
+
+
+def closed_type_cases():
+    """Literal postorder programs. The decoder must preserve shadowing and signed IDs."""
+    def ident(tag, value):
+        return struct.pack('<Bq', tag, value)
+
+    start = b'TY\x01'
+    nil, stop = bytes([41]), bytes([0])
+    leaf = bytes([44, 0, 0, 4]) + b'Tree'
+    bounds = bytes([10, 10, 11, 42, 41])
+    app = ident(40, MIN_I) + ident(40, MAX_I) + bytes([45])
+    result = ident(40, MAX_I) + leaf + bytes([44, 2, 1, 8]) + 'P\0δ😀'.encode()
+    nested = bounds + app + result + bytes([43]) + ident(46, MAX_I) + ident(46, MIN_I)
+    shadow = nil + ident(40, -7)*2 + ident(46, -7)*2
+    golden = start + b'\x03' + nested + stop + bytes([44, 0, 0, 0]) + shadow + stop
+    one = start + b'\x01'
+    # 4,099 bytes straddle a decoder chunk. In the second case the field
+    # ends after two of the four bytes, even though more input follows.
+    large = one + bytes([44, 0, 0]) + b'\x83\x20' + b'Q'*4095
+    invalid = [
+        (b'XT\x01\0', 'type magic'),
+        (b'TY\x02\0', 'type version'),
+        (start + b'\x80\0', 'noncanonical binary varint'),
+        (start + b'\x02' + nil + stop, 'type root count'),
+        (golden + stop, 'binary section length/count mismatch'),
+        (one + b'\xff\0', 'type tag'),
+        (one + nil*2 + stop, 'type root'),
+        (one + bytes([10, 0]), 'type root'),
+        (one + bytes([41, 10, 11, 42, 0]), 'kind operands'),
+        (one + bytes([41, 42, 0]), 'bottom kind'),
+        (one + bytes([10, 41, 43, 0]), 'type operands'),
+        (one + bytes([44, 1, 0, 1, 65, 0]), 'type arguments'),
+        (one + bytes([44, 0, 1, 0]), 'binary unsigned quantity exceeds its limit'),
+        (one + bytes([44, 0, 0, 0, 0]), 'type symbol bytes'),
+        (one + bytes([44, 0, 0, 3, 65, 0]), 'truncated type symbol'),
+        (one + bytes([44, 0, 0, 3, 237, 160, 128, 0]), 'noncanonical binary UTF-8 scalar'),
+        (large + b'\xf0A\x98\x80\0', 'invalid binary UTF-8 continuation'),
+        (large + b'QQ\xf0\x9f\x98\x80\0', 'truncated binary UTF-8 scalar'),
+        (one + leaf + bytes([44, 1, 1, 4]) + b'Tree\0', 'duplicate type symbol'),
+        (one + bytes([44, 128, 0, 0]), 'noncanonical binary varint'),
+        (one + ident(40, -7) + nil + ident(46, -7) + stop, 'free type variable'),
+        (start + b'\x02' + shadow + stop + ident(40, -7) + stop, 'free type variable'),
+        (one + nil*16385 + bytes([43])*16384 + stop, 'type depth'),
+    ]
+    return golden, invalid
