@@ -5518,6 +5518,18 @@ checkStackMapContracts = do
               ]
       loadBox = [LLoad 7 LI64 (LReg 1) 0]
   checkInput True (SM.ordinaryInput (verified deadAlias))
+  -- Machine sites witness the owner, never replace the SSA cursor check.
+  -- The same use comes after the call in the CFG in either block order.
+  let entry = LowBlock 0 [] [] (LJump (LowEdge 1 []))
+      cross = LowBlock 1 [] [LUnary 1 LPtr (LBitcast LGc) (LReg 0), LBin 2 LPtr LAdd (LReg 1) (LImm 8), collect] (LJump (LowEdge 2 []))
+      use = LowBlock 2 [] [LLoad 3 LI64 (LReg 2) 0] (LRet [LReg 3])
+      checkOwner blocks =
+        let fn = verified (LowFunction "sm_live_owner" True [(0, LGc)] [LI64] blocks)
+            denied table = rejects (SM.rootKindsForSites (Just table) fn IM.empty)
+         in denied IM.empty && denied (IM.singleton 1 [IS.empty]) && L.not (denied (IM.singleton 1 [IS.singleton 0]))
+  if checkOwner [entry, cross, use] && checkOwner [entry, use, cross]
+    then ioReturn ()
+    else panic "stackmap lost a cross-block SSA cursor or its owner"
   checkHandle True (coldBox 1 1 3 4 loadBox)
   checkHandle False (coldBox 0 1 3 4 loadBox)
   checkHandle False (coldBox 1 3 1 4 loadBox)
