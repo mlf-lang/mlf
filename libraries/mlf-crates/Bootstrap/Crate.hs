@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Crate where
 
@@ -193,37 +193,85 @@ loadSources :: [(String, String)] -> IO (Either String [SourceModule])
 loadSources = loadSourcesInPackage "main"
 
 loadSourcesInPackage :: String -> [(String, String)] -> IO (Either String [SourceModule])
-loadSourcesInPackage sourcePackage paths =
-  case paths of
-    [] -> ioReturn (Right [])
-    (name, path) : rest ->
-      do
-        present <- fileExists path
-        if not present
-          then ioReturn (Left ("crate source does not exist: " ++ path))
-          else do
-            text <- readFile path
-            case Parser.parseModuleInPackage sourcePackage path text of
-              Left message -> ioReturn (Left message)
-              Right source ->
-                case do
-                  ensure
-                    (eqString name (Parser.moduleIdentity source))
-                    ( "crate source declares "
-                        ++ (Parser.moduleIdentity source ++ (", expected " ++ name))
-                    )
-                  Separate.cleanParsedReserving
-                    ( not (Lexer.isSharedSyntax (Modules.sourceSyntax source))
-                        || stringLength text
-                        /= stringUtf8Length text
-                        || Separate.sourceHasHygienePrefix text
-                    )
-                    source of
-                  Left message -> ioReturn (Left message)
-                  Right clean ->
-                    do
-                      remaining <- loadSourcesInPackage sourcePackage rest
-                      ioReturn (mapEither (clean :) remaining)
+loadSourcesInPackage sourcePackage paths = do
+  result <- loadSourcesObserved False sourcePackage paths
+  ioReturn (mapEither fst result)
+
+-- Keep the spelling that selected the input as well as its canonical location.
+-- A source observation is not a proof that any compilation has succeeded.
+data SourceStamp = SourceStamp String String String String
+
+sourceStamp :: String -> String -> IO String -> IO (Either String SourceStamp)
+sourceStamp name path digest =
+  catchIOError
+    ( do
+        canonical <- canonicalPath path
+        hash <- digest
+        ioReturn
+          ( if Query.validSourceContextDigest hash
+              then Right (SourceStamp name path canonical hash)
+              else Left ("cannot fingerprint crate source: " ++ path)
+          )
+    )
+    (\err -> ioReturn (Left (textFromChars (ioeGetErrorString err))))
+
+-- Only an eligible probe should pay for a separate digest pass. decodeSpec
+-- has already established the ordering and uniqueness of the module names.
+probeSources :: CrateSpec -> IO (Either String [SourceStamp])
+probeSources spec =
+  let go acc paths = case paths of
+        [] -> ioReturn (Right (reverse acc))
+        (name, path) : rest -> do
+          present <- fileExists path
+          if not present
+            then ioReturn (Left ("crate source does not exist: " ++ path))
+            else do
+              result <- sourceStamp name path (fileDigest path)
+              case result of
+                Left message -> ioReturn (Left message)
+                Right stamp -> go (stamp : acc) rest
+   in go [] (specSources spec)
+
+loadSourcesObserved ::
+  Bool ->
+  String ->
+  [(String, String)] ->
+  IO (Either String ([SourceModule], Maybe [SourceStamp]))
+loadSourcesObserved observe sourcePackage paths =
+  let go sources stamps remaining = case remaining of
+        [] -> ioReturn (Right (reverse sources, mapOptional reverse stamps))
+        (name, path) : rest -> do
+          present <- fileExists path
+          if not present
+            then ioReturn (Left ("crate source does not exist: " ++ path))
+            else do
+              text <- readFile path
+              case Parser.parseModuleInPackage sourcePackage path text of
+                Left message -> ioReturn (Left message)
+                Right source ->
+                  case do
+                    ensure
+                      (eqString name (Parser.moduleIdentity source))
+                      ( "crate source declares "
+                          ++ (Parser.moduleIdentity source ++ (", expected " ++ name))
+                      )
+                    Separate.cleanParsedReserving
+                      ( not (Lexer.isSharedSyntax (Modules.sourceSyntax source))
+                          || stringLength text
+                          /= stringUtf8Length text
+                          || Separate.sourceHasHygienePrefix text
+                      )
+                      source of
+                    Left message -> ioReturn (Left message)
+                    Right clean -> case stamps of
+                      Nothing -> go (clean : sources) Nothing rest
+                      Just previous -> do
+                        -- Observe exactly the parser input, never reopen the file.
+                        stamp <- sourceStamp name path (ioBind (byteArrayFromString text) byteArrayDigest)
+                        case stamp of
+                          Left _ -> go (clean : sources) Nothing rest
+                          Right value -> go (clean : sources) (Just (value : previous)) rest
+   in go [] (if observe then Just [] else Nothing) paths
 
 -- Only direct dependency namespaces are source-visible. The transitive
 -- metadata closure supplies their nominal identities and implementation ABI.
@@ -790,21 +838,45 @@ withPreludeMetadataUsing project existing load install spec sources interfaces =
             ioReturn (mapEither (updated,) loaded)
     else ioReturn (Right (spec, interfaces))
 
-loadSpecFile load file = do
+data SpecRead = SpecRead CrateSpec String
+
+readSpec :: String -> IO (Either String SpecRead)
+readSpec file = do
   present <- fileExists file
   if not present
     then ioReturn (Left ("crate specification does not exist: " ++ file))
     else do
       text <- readFile file
-      case decodeSpec text of
-        Left message -> ioReturn (Left message)
-        Right spec -> do
-          sourceResult <- loadSourcesInPackage (specIdentity spec) (specSources spec)
-          paths <- mapM canonicalPath (specDependencies spec)
-          dependencies <- load paths
-          ioReturn
-            ( do
-                sources <- sourceResult
-                interfaces <- dependencies
-                Right (withDependencies spec paths, sources, interfaces)
-            )
+      ioReturn (mapEither (\spec -> SpecRead spec text) (decodeSpec text))
+
+loadDecodedSpec ::
+  forall a.
+  Bool ->
+  ([String] -> IO (Either String a)) ->
+  CrateSpec ->
+  IO (Either String (CrateSpec, [SourceModule], a, Maybe [SourceStamp]))
+loadDecodedSpec observe load spec = do
+  sourceResult <- loadSourcesObserved observe (specIdentity spec) (specSources spec)
+  -- Preserve the original effect order even when parsing returned Left.
+  paths <- mapM canonicalPath (specDependencies spec)
+  dependencies <- load paths
+  ioReturn
+    ( do
+        parsed <- sourceResult
+        interfaces <- dependencies
+        case parsed of
+          (sources, stamps) -> Right (withDependencies spec paths, sources, interfaces, stamps)
+    )
+
+loadSpecFile ::
+  forall a.
+  ([String] -> IO (Either String a)) ->
+  String ->
+  IO (Either String (CrateSpec, [SourceModule], a))
+loadSpecFile load file = do
+  decoded <- readSpec file
+  case decoded of
+    Left message -> ioReturn (Left message)
+    Right (SpecRead spec _) -> do
+      result <- loadDecodedSpec False load spec
+      ioReturn (mapEither (\(updated, sources, interfaces, _) -> (updated, sources, interfaces)) result)

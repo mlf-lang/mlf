@@ -201,8 +201,7 @@ compileCrateCommand noIncremental verifyAll arguments = case stripCheckedFlags n
                 if cliVerify
                   then Crate.ensureBuiltinWith Prepared.cratePrelude
                   else Prepared.installCompilerPrelude
-          result <- CrateSession.compileSpecFileUsingMode mode cliVerify install file prefix
-          case result of { Left message -> fatal message; Right () -> ioReturn () }
+          ioBind (CrateSession.runCheckedFile mode cliVerify install file prefix) requireResult
     _ -> fatal crateUsage
 
 invalidCheckedPlanArg :: String -> Bool
@@ -236,14 +235,7 @@ compileCratePlanCheckedCommand cliNoInc cliVerify plan file prefix =
             if cliVerify
               then Crate.ensureBuiltinWith Prepared.cratePrelude
               else Prepared.installCompilerPrelude
-      loaded <- CrateSession.loadPlanWithMode mode False cliVerify install plan
-      case loaded of
-        Left message -> fatal message
-        Right session -> do
-          result <- CrateSession.compileInSessionWithMode mode session cliVerify install file prefix
-          case result of
-            Left message -> fatal message
-            Right _ -> ioReturn ()
+      ioBind (CrateSession.runCheckedPlan mode cliVerify install plan file prefix) requireResult
 
 compileCrateLLVMCommand noIncremental verifyAll arguments = case stripCheckedFlags noIncremental verifyAll arguments of
   Left message -> fatal message
@@ -913,8 +905,8 @@ usage =
     ++
     -- Package managers and benchmark tools probe these exact words.
     "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1 unified-dag-session-v1 "
-      ++ Target.capabilitiesText
-      ++ "\n"
+    ++ Target.capabilitiesText
+    ++ "\n"
 
 toolsUsage :: String
 toolsUsage =
