@@ -118,22 +118,92 @@ options mode paths arguments =
                             else runArgs mode paths arguments
         [] -> runArgs mode paths arguments
 
-compileCrateCommand verifyAll arguments = case arguments of
-  ["-Zincremental-verify-ich", file, "-o", prefix] -> compileCrateCommand True [file, "-o", prefix]
-  [file, "-o", prefix, "-Zincremental-verify-ich"] -> compileCrateCommand True [file, "-o", prefix]
-  ["-Zincremental-verify-ich", "--steps", plan, file, "-o", prefix] ->
-    if verifyAll then fatal crateUsage else compileCratePlanCheckedCommand True plan file prefix
-  ["--steps", plan, file, "-o", prefix, "-Zincremental-verify-ich"] ->
-    if verifyAll then fatal crateUsage else compileCratePlanCheckedCommand True plan file prefix
-  ["--steps", plan, file, "-o", prefix] ->
-    compileCratePlanCheckedCommand verifyAll plan file prefix
-  [file, "-o", prefix] -> do
-    result <-
-      if verifyAll
-        then CrateSession.compileSpecFileWithVerification True Prepared.cratePrelude file prefix
-        else CrateSession.compileSpecFileUsingInstaller False Prepared.installCompilerPrelude file prefix
-    case result of { Left message -> fatal message; Right () -> ioReturn () }
-  _ -> fatal crateUsage
+isReservedIncrementalFlag :: String -> Bool
+isReservedIncrementalFlag value =
+  eqString value "--no-incremental" || eqString value "-Zincremental-verify-ich"
+
+isCheckedValueOption :: String -> Bool
+isCheckedValueOption option =
+  L.elem
+    eqString
+    option
+    [ "-o",
+      "--steps",
+      "--codegen-cache",
+      "--query-report",
+      "--native-request",
+      "--closure-report",
+      "--cache",
+      "--object",
+      "--interface",
+      "--target",
+      "--object-context",
+      "--plan"
+    ]
+
+stripCheckedFlags :: Bool -> Bool -> [String] -> Either String (Bool, Bool, [String])
+stripCheckedFlags noIncremental verifyAll = go noIncremental verifyAll []
+  where
+    go noInc verify acc remaining = case remaining of
+      [] -> Right (noInc, verify, L.reverse acc)
+      "--no-incremental" : rest ->
+        if noInc
+          then Left crateUsage
+          else go True verify acc rest
+      "-Zincremental-verify-ich" : rest ->
+        if verify
+          then Left crateUsage
+          else go noInc True acc rest
+      opt : val : rest ->
+        if isCheckedValueOption opt
+          then
+            if isReservedIncrementalFlag val
+              then Left crateUsage
+              else go noInc verify (val : opt : acc) rest
+          else go noInc verify (opt : acc) (val : rest)
+      single : rest ->
+        go noInc verify (single : acc) rest
+
+stripNoIncremental :: Bool -> [String] -> Either String (Bool, [String])
+stripNoIncremental noIncremental = go noIncremental []
+  where
+    go noInc acc remaining = case remaining of
+      [] -> Right (noInc, L.reverse acc)
+      "--no-incremental" : rest ->
+        if noInc
+          then Left crateUsage
+          else go True acc rest
+      "-Zincremental-verify-ich" : _ ->
+        if noInc
+          then Left "--no-incremental cannot be combined with -Zincremental-verify-ich"
+          else Left crateUsage
+      opt : val : rest ->
+        if isCheckedValueOption opt
+          then
+            if isReservedIncrementalFlag val
+              then Left crateUsage
+              else go noInc (val : opt : acc) rest
+          else go noInc (opt : acc) (val : rest)
+      single : rest ->
+        go noInc (single : acc) rest
+
+compileCrateCommand noIncremental verifyAll arguments = case stripCheckedFlags noIncremental verifyAll arguments of
+  Left message -> fatal message
+  Right (cliNoInc, cliVerify, rest) -> case rest of
+    ["--steps", plan, file, "-o", prefix] ->
+      compileCratePlanCheckedCommand cliNoInc cliVerify plan file prefix
+    [file, "-o", prefix] ->
+      if invalidCheckedPlanArg file || invalidCheckedPlanArg prefix
+        then fatal crateUsage
+        else do
+          mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc cliVerify) requireResult
+          let install =
+                if cliVerify
+                  then Crate.ensureBuiltinWith Prepared.cratePrelude
+                  else Prepared.installCompilerPrelude
+          result <- CrateSession.compileSpecFileUsingMode mode cliVerify install file prefix
+          case result of { Left message -> fatal message; Right () -> ioReturn () }
+    _ -> fatal crateUsage
 
 invalidCheckedPlanArg :: String -> Bool
 invalidCheckedPlanArg value =
@@ -144,6 +214,7 @@ invalidCheckedPlanArg value =
       value
       [ "-o",
         "--steps",
+        "--no-incremental",
         "-Zincremental-verify-ich",
         "--emit",
         "--codegen-cache",
@@ -156,56 +227,68 @@ invalidCheckedPlanArg value =
         "--plan"
       ]
 
-compileCratePlanCheckedCommand verifyAll plan file prefix =
+compileCratePlanCheckedCommand cliNoInc cliVerify plan file prefix =
   if invalidCheckedPlanArg plan || invalidCheckedPlanArg file || invalidCheckedPlanArg prefix
     then fatal crateUsage
     else do
+      mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc cliVerify) requireResult
       let install =
-            if verifyAll
+            if cliVerify
               then Crate.ensureBuiltinWith Prepared.cratePrelude
               else Prepared.installCompilerPrelude
-      loaded <- CrateSession.loadPlanWith False verifyAll install plan
+      loaded <- CrateSession.loadPlanWithMode mode False cliVerify install plan
       case loaded of
         Left message -> fatal message
         Right session -> do
-          result <- CrateSession.compileInSession session verifyAll install file prefix
+          result <- CrateSession.compileInSessionWithMode mode session cliVerify install file prefix
           case result of
             Left message -> fatal message
             Right _ -> ioReturn ()
 
-compileCrateLLVMCommand verifyAll arguments = case arguments of
-  ["-Zincremental-verify-ich", file, "-o", prefix] -> compileCrateLLVMCommand True [file, "-o", prefix]
-  [file, "-o", prefix, "-Zincremental-verify-ich"] -> compileCrateLLVMCommand True [file, "-o", prefix]
-  _ -> crateLLVMArguments (compileCrateLLVMInSession CrateSession.freshSession verifyAll) arguments
+compileCrateLLVMCommand noIncremental verifyAll arguments = case stripCheckedFlags noIncremental verifyAll arguments of
+  Left message -> fatal message
+  Right (cliNoInc, cliVerify, rest) ->
+    crateLLVMArguments (compileCrateLLVMInSession cliNoInc CrateSession.freshSession cliVerify) rest
 
-compileCratePlanCommand plan =
-  crateLLVMArguments
-    ( \file prefix report -> do
-        result <- CrateSession.loadPlan Prepared.installCompilerPrelude plan
-        case result of
-          Left message -> fatal message
-          Right session -> compileCrateLLVMInSession session False file prefix report
-    )
+compileCratePlanCommand noIncremental verifyAll plan rest =
+  if invalidCheckedPlanArg plan
+    then fatal crateUsage
+    else case stripNoIncremental noIncremental rest of
+      Left message -> fatal message
+      Right (cliNoInc, cleanRest) ->
+        crateLLVMArguments
+          ( \file prefix report -> do
+              mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc verifyAll) requireResult
+              result <- CrateSession.loadPlanWithMode mode True verifyAll Prepared.installCompilerPrelude plan
+              case result of
+                Left message -> fatal message
+                Right session -> compileCrateLLVMInSession cliNoInc session verifyAll file prefix report
+          )
+          cleanRest
 
 data CrateEmission = DirectLLVM | CachedLLVM String String | NativeLLVM NativeCommand.Plan String
 
 crateLLVMArguments :: (String -> String -> CrateEmission -> IO ()) -> [String] -> IO ()
-crateLLVMArguments compile arguments = case arguments of
-  [file, "-o", prefix] -> compile file prefix DirectLLVM
-  [file, "-o", prefix, "--codegen-cache", cache, "--query-report", report] ->
-    compile file prefix (CachedLLVM cache report)
-  [file, "-o", prefix, "--native-request", request] -> do
-    (plan, report) <- NativeCommand.programRequest request
-    compile file prefix (NativeLLVM plan report)
-  _ -> fatal crateUsage
+crateLLVMArguments compile arguments =
+  if L.any isReservedIncrementalFlag arguments
+    then fatal crateUsage
+    else case arguments of
+      [file, "-o", prefix] -> compile file prefix DirectLLVM
+      [file, "-o", prefix, "--codegen-cache", cache, "--query-report", report] ->
+        compile file prefix (CachedLLVM cache report)
+      [file, "-o", prefix, "--native-request", request] -> do
+        (plan, report) <- NativeCommand.programRequest request
+        compile file prefix (NativeLLVM plan report)
+      _ -> fatal crateUsage
 
 requireResult :: forall a. Either String a -> IO a
 requireResult result = case result of
   Left message -> fatal message
   Right value -> ioReturn value
 
-compileCrateLLVMInSession session verifyAll file prefix emission = do
-  compiled <- ioBind (CrateSession.compileInSession session verifyAll Prepared.installCompilerPrelude file prefix) requireResult
+compileCrateLLVMInSession cliNoInc session verifyAll file prefix emission = do
+  mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc verifyAll) requireResult
+  compiled <- ioBind (CrateSession.compileInSessionWithMode mode session verifyAll Prepared.installCompilerPrelude file prefix) requireResult
   let retained = CrateSession.sessionObjects session
       strictRows = Prepared.compiledStrictFields compiled
       newtypeRows = Prepared.compiledNewtypes compiled
@@ -226,7 +309,7 @@ compileCrateLLVMInSession session verifyAll file prefix emission = do
     CachedLLVM cache report -> do
       checked <- link
       emitCachedCrateUsing
-        (CrateCodegen.emitCrateCheckedWithFactsUsing strictRows newtypeRows (ioReturn (CrateSession.compiledCompilerDigest compiled)))
+        (CrateCodegen.emitCrateCheckedWithFactsUsing strictRows newtypeRows (CrateSession.compiledCompilerDigestIO compiled))
         cache
         (Just report)
         checked
@@ -249,16 +332,28 @@ emitInterfaceStage arguments = case arguments of
     ioBind (NativeCommand.emitFile plan report file) printChunks
   _ -> emitCheckedCrate arguments
 
-emitLLVMStage arguments = case arguments of
-  "--steps" : plan : rest -> compileCratePlanCommand plan rest
-  "--interface" : rest -> emitInterfaceStage rest
-  _ -> compileCrateLLVMCommand False arguments
+emitLLVMStage noIncremental verifyAll arguments = case stripCheckedFlags noIncremental verifyAll arguments of
+  Left message -> fatal message
+  Right (cliNoInc, cliVerify, cleanArgs) -> case cleanArgs of
+    "--steps" : plan : rest ->
+      if cliVerify && L.not verifyAll
+        then fatal crateUsage
+        else compileCratePlanCommand cliNoInc cliVerify plan rest
+    "--interface" : rest ->
+      if cliNoInc || cliVerify || L.any isReservedIncrementalFlag rest
+        then fatal crateUsage
+        else do
+          _ <- ioBind (CrateSession.resolveIncrementalMode False False) requireResult
+          emitInterfaceStage rest
+    _ -> compileCrateLLVMCommand cliNoInc cliVerify cleanArgs
 
-emitCheckedLibrary spec prefix request report = do
+emitCheckedLibrary cliNoInc spec prefix request report = do
+  mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc False) requireResult
   NativeCommand.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <- NativeCommand.libraryRequest request
   compiled <-
     ioBind
-      ( CrateSession.compileInSession
+      ( CrateSession.compileInSessionWithMode
+          mode
           CrateSession.freshSession
           False
           Prepared.installCompilerPrelude
@@ -277,40 +372,62 @@ emitCheckedLibrary spec prefix request report = do
     Just path -> NativeCommand.recordedLibraryProof path metadata rows supplied providers unfoldingTables
   ioBind (NativeCommand.emitLibraryRetaining (CrateSession.compiledHeaders compiled metadata) (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables) printChunks
 
-emitLibraryStage arguments = case arguments of
-  [spec, "-o", prefix, "--native-request", request] ->
-    emitCheckedLibrary spec prefix request Nothing
-  [spec, "-o", prefix, "--native-request", request, "--closure-report", report] ->
-    emitCheckedLibrary spec prefix request (Just report)
-  [file, "--native-request", request] -> do
-    NativeCommand.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <- NativeCommand.libraryRequest request
-    ioBind (NativeCommand.emitLibrary file identity contract proof providers unfoldingsOut unfoldingTables) printChunks
-  _ -> fatal crateUsage
+emitLibraryStage noIncremental arguments = case stripNoIncremental noIncremental arguments of
+  Left message -> fatal message
+  Right (cliNoInc, rest) -> case rest of
+    [spec, "-o", prefix, "--native-request", request] ->
+      emitCheckedLibrary cliNoInc spec prefix request Nothing
+    [spec, "-o", prefix, "--native-request", request, "--closure-report", report] ->
+      emitCheckedLibrary cliNoInc spec prefix request (Just report)
+    [file, "--native-request", request] ->
+      if cliNoInc
+        then fatal crateUsage
+        else do
+          _ <- ioBind (CrateSession.resolveIncrementalMode False False) requireResult
+          NativeCommand.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <- NativeCommand.libraryRequest request
+          ioBind (NativeCommand.emitLibrary file identity contract proof providers unfoldingsOut unfoldingTables) printChunks
+    _ -> fatal crateUsage
 
-emitStage :: String -> [String] -> IO ()
-emitStage kind arguments = case kind of
-  "checked" -> compileCrateCommand False arguments
-  "llvm" -> emitLLVMStage arguments
-  "library-llvm" -> emitLibraryStage arguments
-  "object" -> ioBind (PlanBuild.objectCommand False kind arguments) requireResult
-  "library-object" -> ioBind (PlanBuild.objectCommand False kind arguments) requireResult
+emitStage :: Bool -> String -> [String] -> IO ()
+emitStage noIncremental kind arguments = case kind of
+  "checked" -> compileCrateCommand noIncremental False arguments
+  "llvm" -> emitLLVMStage noIncremental False arguments
+  "library-llvm" -> emitLibraryStage noIncremental arguments
+  "object" -> ioBind (PlanBuild.objectCommandWith noIncremental False kind arguments) requireResult
+  "library-object" -> ioBind (PlanBuild.objectCommandWith noIncremental False kind arguments) requireResult
   _ -> fatal crateUsage
 
 buildCommand mode paths arguments = case arguments of
-  "--emit" : kind : rest -> emitStage kind rest
-  ["--execute-dag", contextPath, invocation, resultFile, reportFile] ->
-    PlanBuild.runDag contextPath invocation resultFile reportFile
+  "--no-incremental" : rest -> buildCommandWith True mode paths rest
+  _ -> buildCommandWith False mode paths arguments
+
+buildCommandWith noIncremental mode paths arguments = case arguments of
+  "--emit" : kind : rest -> emitStage noIncremental kind rest
+  "--execute-dag" : rest ->
+    if noIncremental || L.elem eqString "--no-incremental" rest
+      then fatal "--no-incremental is not supported with --execute-dag"
+      else
+        if L.elem eqString "-Zincremental-verify-ich" rest
+          then fatal "-Zincremental-verify-ich is not supported with --execute-dag"
+          else case rest of
+            [contextPath, invocation, resultFile, reportFile] ->
+              PlanBuild.runDag contextPath invocation resultFile reportFile
+            _ -> fatal crateUsage
   _ ->
     if L.elem eqString "--plan" arguments
-      then PlanBuild.run emitExecutableWithFacts arguments
-      else NativeBuild.run mode paths arguments
+      then PlanBuild.run emitExecutableWithFacts (if noIncremental then "--no-incremental" : arguments else arguments)
+      else
+        if noIncremental
+          then fatal crateUsage
+          else NativeBuild.run mode paths arguments
 
 verifiedBuild arguments = case arguments of
+  "build" : "--no-incremental" : _ -> fatal "--no-incremental cannot be combined with -Zincremental-verify-ich"
   "build" : "--emit" : kind : rest ->
     if eqString kind "checked"
-      then compileCrateCommand True rest
+      then compileCrateCommand False True rest
       else case kind of
-        "llvm" -> compileCrateLLVMCommand True rest
+        "llvm" -> emitLLVMStage False True rest
         "object" -> ioBind (PlanBuild.objectCommand True kind rest) requireResult
         "library-object" -> ioBind (PlanBuild.objectCommand True kind rest) requireResult
         _ -> fatal crateUsage
@@ -828,8 +945,9 @@ crateUsage =
     ++ "  emlf build --emit object --object PATH [--steps PLAN] SPEC -o PREFIX [--codegen-cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
-    ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--codegen-cache DIR --query-report FILE]\n"
-    ++ "  emlf build --emit checked|llvm --steps PLAN SPEC -o PREFIX\n"
+    ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--no-incremental] [--codegen-cache DIR --query-report FILE]\n"
+    ++ "  emlf build --emit checked|llvm --steps PLAN SPEC -o PREFIX [--no-incremental]\n"
+    ++ "  (Set MLF_INCREMENTAL=0 or pass --no-incremental to bypass incremental query caches; CLI flags override MLF_INCREMENTAL.)\n"
     ++ "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n"
     ++ "  emlf build --emit library-llvm FILE.mlfci --native-request FILE\n"
     ++ "  emlf build --emit library-llvm SPEC -o PREFIX --native-request FILE [--closure-report FILE]\n"

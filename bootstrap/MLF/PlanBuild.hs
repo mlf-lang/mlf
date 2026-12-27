@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module MLF.PlanBuild (run, runDag, objectCommand) where
+module MLF.PlanBuild (run, runDag, objectCommand, objectCommandWith) where
 
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
@@ -33,11 +33,16 @@ import qualified Package.Scheduler as Scheduler
 
 options acc args = case args of
   flag : rest ->
-    if O.starts "--backend=" flag
+    if eqString flag "--no-incremental"
       then do
-        updated <- B.chooseBackend acc (O.drop 10 flag)
-        options updated rest
-      else buildOptions acc args
+        O.require (S.not (J.has "--no-incremental" acc)) "duplicate build option: --no-incremental"
+        options (J.set "--no-incremental" (J.Boolean True) acc) rest
+      else
+        if O.starts "--backend=" flag
+          then do
+            updated <- B.chooseBackend acc (O.drop 10 flag)
+            options updated rest
+          else buildOptions acc args
   [] -> ioReturn acc
 
 buildOptions acc args = case args of
@@ -58,7 +63,13 @@ buildOptions acc args = case args of
           ]
       )
       ("unknown build option: " ++ key)
-    O.require (S.not (J.has key acc) && S.not (eqString value "")) ("duplicate or empty build option: " ++ key)
+    O.require
+      ( S.not (J.has key acc)
+          && S.not (eqString value "")
+          && S.not (eqString value "--no-incremental")
+          && S.not (eqString value "-Zincremental-verify-ich")
+      )
+      ("duplicate, empty or reserved build option value: " ++ key)
     options (J.set key (J.str value) acc) rest
   _ -> O.fatal "missing value for build option"
 
@@ -69,7 +80,7 @@ choose key allowed value = do
 requireResult :: forall a. Either String a -> IO a
 requireResult = S.either O.fatal ioReturn
 
-crateSpec b path identity entry modules imports noPrelude = do
+crateSpec noIncremental b path identity entry modules imports noPrelude = do
   let key = J.getText "sha256" "" (J.get "compiler" (B.tools b))
       queries = B.cacheDirectory b ++ "/.queries/" ++ identity ++ "/" ++ key
       builtin = B.cacheDirectory b ++ "/.queries/builtin-prelude/" ++ key ++ "/unit"
@@ -78,7 +89,7 @@ crateSpec b path identity entry modules imports noPrelude = do
           (\m -> B.packPair (M.moduleName m, M.moduleSource m))
           (S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules)
   O.mkdir path
-  O.mkdir queries
+  if noIncremental then ioReturn () else O.mkdir queries
   O.mkdir (O.parent builtin)
   writeFile
     (path ++ "/crate.spec")
@@ -95,15 +106,16 @@ crateSpec b path identity entry modules imports noPrelude = do
     )
 
 -- Checked releases retain their admitted on-disk interfaces in either schedule.
-prepareLibraries b fused noPrelude packages done steps = case packages of
+prepareLibraries noIncremental b fused noPrelude packages done steps = case packages of
   [] -> ioReturn (done, S.reverse steps)
   pkg : rest -> do
     let deps = B.directLibraries pkg done; name = M.packageName pkg
     if fused && S.not (M.isRelease pkg)
       then do
         let dir = B.directory b ++ "/libraries/" ++ name
-        crateSpec b dir (M.crateIdentity pkg "library") "" (M.packageModules pkg) deps noPrelude
+        crateSpec noIncremental b dir (M.crateIdentity pkg "library") "" (M.packageModules pkg) deps noPrelude
         prepareLibraries
+          noIncremental
           b
           fused
           noPrelude
@@ -112,7 +124,7 @@ prepareLibraries b fused noPrelude packages done steps = case packages of
           (B.pack [dir ++ "/crate.spec", dir ++ "/unit"] : steps)
       else do
         result <- B.checkedLibraryResult b pkg deps noPrelude
-        prepareLibraries b fused noPrelude rest ((name, B.importPath result) : done) steps
+        prepareLibraries noIncremental b fused noPrelude rest ((name, B.importPath result) : done) steps
 
 timed b name action = do
   start <- Host.phaseClock
@@ -121,13 +133,13 @@ timed b name action = do
   B.record b "stages" (J.object [("name", J.str name), ("wall_ms", J.num (end - start))])
   ioReturn value
 
-emitFused emit b session native root deps = do
+emitFused mode emit b session native root deps = do
   let prefix = root ++ "/unit"
       metadata = prefix ++ ".mlfci"
       spec = root ++ "/crate.spec"
       dir = B.directory b
       report = dir ++ "/native-report.json"
-  compiled <- ioBind (Session.compileInSession session False Prepared.installCompilerPrelude spec prefix) requireResult
+  compiled <- ioBind (Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix) requireResult
   rows <-
     if native
       then do
@@ -214,6 +226,7 @@ emitCachedOutput generate cache report checked output =
               ioReturn (Right ())
 
 runEmitLibraryCompiled ::
+  Session.IncrementalMode ->
   Bool ->
   STArray IOWorld (Maybe PendingPublication) ->
   Session.CompilationSession ->
@@ -223,10 +236,10 @@ runEmitLibraryCompiled ::
   Maybe String ->
   String ->
   IO (Either String ())
-runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request report output = do
+runEmitLibraryCompiled mode retainObjects pendingSlot session spec prefix request report output = do
   Native.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <-
     Native.libraryRequest request
-  compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix
+  compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
   case compiledRes of
     Left message -> ioReturn (Left message)
     Right compiled -> do
@@ -245,24 +258,78 @@ unsupportedCommand :: [String] -> IO (Either String ())
 unsupportedCommand args =
   ioReturn (Left ("unsupported in-session compiler command: " ++ S.intercalate " " args))
 
+isPlanValueOption :: String -> Bool
+isPlanValueOption option =
+  S.elem
+    eqString
+    option
+    [ "-o",
+      "--steps",
+      "--object",
+      "--target",
+      "--object-context",
+      "--codegen-cache",
+      "--query-report",
+      "--native-request",
+      "--closure-report",
+      "--cache",
+      "--interface"
+    ]
+
+isReservedPlanIncrementalFlag :: String -> Bool
+isReservedPlanIncrementalFlag value =
+  eqString value "--no-incremental" || eqString value "-Zincremental-verify-ich"
+
+stripPlanNoIncremental :: Bool -> [String] -> Either String (Bool, [String])
+stripPlanNoIncremental seen = go seen []
+  where
+    go hasFlag acc remaining = case remaining of
+      [] -> Right (hasFlag, S.reverse acc)
+      "--no-incremental" : rest ->
+        if hasFlag
+          then Left "duplicate --no-incremental"
+          else go True acc rest
+      "-Zincremental-verify-ich" : _ ->
+        Left "unexpected -Zincremental-verify-ich"
+      opt : val : rest ->
+        if isPlanValueOption opt
+          then
+            if isReservedPlanIncrementalFlag val
+              then Left ("invalid option value for " ++ opt ++ ": " ++ val)
+              else go hasFlag (val : opt : acc) rest
+          else go hasFlag (opt : acc) (val : rest)
+      single : rest ->
+        go hasFlag (single : acc) rest
+
 runEmitChecked ::
+  Bool ->
+  Bool ->
   Bool ->
   STArray IOWorld (Maybe PendingPublication) ->
   Session.CompilationSession ->
   [String] ->
   [String] ->
   IO (Either String ())
-runEmitChecked retainObjects pendingSlot session fullArgs rest = case rest of
-  [spec, "-o", prefix] -> do
-    compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix
-    case compiledRes of
-      Left message -> ioReturn (Left message)
-      Right compiled -> do
-        savePendingCrate retainObjects pendingSlot compiled
-        ioReturn (Right ())
-  _ -> unsupportedCommand fullArgs
+runEmitChecked hookNoInc seenInArgs retainObjects pendingSlot session fullArgs rest =
+  case stripPlanNoIncremental seenInArgs rest of
+    Left message -> ioReturn (Left message)
+    Right (cliNoInc, cleanRest) -> case cleanRest of
+      [spec, "-o", prefix] -> do
+        modeRes <- Session.resolveIncrementalMode (hookNoInc || cliNoInc) False
+        case modeRes of
+          Left message -> ioReturn (Left message)
+          Right mode -> do
+            compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
+            case compiledRes of
+              Left message -> ioReturn (Left message)
+              Right compiled -> do
+                savePendingCrate retainObjects pendingSlot compiled
+                ioReturn (Right ())
+      _ -> unsupportedCommand fullArgs
 
 runEmitLibrary ::
+  Bool ->
+  Bool ->
   Bool ->
   STArray IOWorld (Maybe PendingPublication) ->
   Session.CompilationSession ->
@@ -270,20 +337,34 @@ runEmitLibrary ::
   [String] ->
   String ->
   IO (Either String ())
-runEmitLibrary retainObjects pendingSlot session fullArgs rest output = case rest of
-  [metadataFile, "--native-request", request] -> do
-    Native.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <-
-      Native.libraryRequest request
-    chunks <- Native.emitLibrary metadataFile identity contract proof providers unfoldingsOut unfoldingTables
-    writeOutputChunks output chunks
-    ioReturn (Right ())
-  spec : "-o" : prefix : opts -> case opts of
-    ["--native-request", request] ->
-      runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request Nothing output
-    ["--native-request", request, "--closure-report", report] ->
-      runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request (Just report) output
-    _ -> unsupportedCommand fullArgs
-  _ -> unsupportedCommand fullArgs
+runEmitLibrary hookNoInc seenInArgs retainObjects pendingSlot session fullArgs rest output =
+  case stripPlanNoIncremental seenInArgs rest of
+    Left message -> ioReturn (Left message)
+    Right (cliNoInc, cleanRest) -> case cleanRest of
+      [metadataFile, "--native-request", request] ->
+        if cliNoInc
+          then unsupportedCommand fullArgs
+          else do
+            modeRes <- Session.resolveIncrementalMode hookNoInc False
+            case modeRes of
+              Left message -> ioReturn (Left message)
+              Right _ -> do
+                Native.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <-
+                  Native.libraryRequest request
+                chunks <- Native.emitLibrary metadataFile identity contract proof providers unfoldingsOut unfoldingTables
+                writeOutputChunks output chunks
+                ioReturn (Right ())
+      spec : "-o" : prefix : opts -> do
+        modeRes <- Session.resolveIncrementalMode (hookNoInc || cliNoInc) False
+        case modeRes of
+          Left message -> ioReturn (Left message)
+          Right mode -> case opts of
+            ["--native-request", request] ->
+              runEmitLibraryCompiled mode retainObjects pendingSlot session spec prefix request Nothing output
+            ["--native-request", request, "--closure-report", report] ->
+              runEmitLibraryCompiled mode retainObjects pendingSlot session spec prefix request (Just report) output
+            _ -> unsupportedCommand fullArgs
+      _ -> unsupportedCommand fullArgs
 
 runEmitLLVMInterface :: [String] -> [String] -> String -> IO (Either String ())
 runEmitLLVMInterface fullArgs rest output = case rest of
@@ -300,10 +381,10 @@ runEmitLLVMInterface fullArgs rest output = case rest of
         emitCachedOutput (CrateCodegen.emitCrateCheckedWithFacts strictRows newtypeRows) cache report checked output
   _ -> unsupportedCommand fullArgs
 
-runEmitLLVMSpec :: Session.CompilationSession -> [String] -> String -> String -> [String] -> String -> IO (Either String ())
-runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of
+runEmitLLVMSpec :: Session.IncrementalMode -> Session.CompilationSession -> [String] -> String -> String -> [String] -> String -> IO (Either String ())
+runEmitLLVMSpec mode session fullArgs spec prefix opts output = case opts of
   ["--native-request", request] -> do
-    compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix
+    compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
     case compiledRes of
       Left message -> ioReturn (Left message)
       Right compiled -> do
@@ -320,7 +401,7 @@ runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of
         writeOutputChunks output chunks
         ioReturn (Right ())
   ["--codegen-cache", cache, "--query-report", report] -> do
-    compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix
+    compiledRes <- Session.compileInSessionWithMode mode session False Prepared.installCompilerPrelude spec prefix
     case compiledRes of
       Left message -> ioReturn (Left message)
       Right compiled -> do
@@ -329,28 +410,46 @@ runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of
           Left message -> ioReturn (Left message)
           Right checked ->
             emitCachedOutput
-              (CrateCodegen.emitCrateCheckedWithFactsUsing (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)))
+              (CrateCodegen.emitCrateCheckedWithFactsUsing (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (Session.compiledCompilerDigestIO compiled))
               cache
               report
               checked
               output
   _ -> unsupportedCommand fullArgs
 
-runEmitLLVM :: Session.CompilationSession -> [String] -> [String] -> String -> IO (Either String ())
-runEmitLLVM session fullArgs rest output = case rest of
-  "--interface" : tailArgs -> runEmitLLVMInterface fullArgs tailArgs output
-  spec : "-o" : prefix : opts -> runEmitLLVMSpec session fullArgs spec prefix opts output
-  _ -> unsupportedCommand fullArgs
+runEmitLLVM :: Bool -> Bool -> Session.CompilationSession -> [String] -> [String] -> String -> IO (Either String ())
+runEmitLLVM hookNoInc seenInArgs session fullArgs rest output =
+  case stripPlanNoIncremental seenInArgs rest of
+    Left message -> ioReturn (Left message)
+    Right (cliNoInc, cleanRest) -> case cleanRest of
+      "--interface" : tailArgs ->
+        if cliNoInc
+          then unsupportedCommand fullArgs
+          else do
+            modeRes <- Session.resolveIncrementalMode hookNoInc False
+            case modeRes of
+              Left message -> ioReturn (Left message)
+              Right _ -> runEmitLLVMInterface fullArgs tailArgs output
+      spec : "-o" : prefix : opts -> do
+        modeRes <- Session.resolveIncrementalMode (hookNoInc || cliNoInc) False
+        case modeRes of
+          Left message -> ioReturn (Left message)
+          Right mode -> runEmitLLVMSpec mode session fullArgs spec prefix opts output
+      _ -> unsupportedCommand fullArgs
 
 -- The compiler CLI and the in-process DAG use identical parsing,
 -- preparation and publication for object jobs. The command output stream
 -- remains diagnostic-only. -o continues to name the metadata prefix.
-objectCommand verify kind args = do
+objectCommand verify kind args = objectCommandWith False verify kind args
+
+objectCommandWith noIncremental verify kind args = do
   pending <- stToIO (newSTArray 1 Nothing)
-  runObjectCommand False pending Session.freshSession verify kind args
+  runObjectCommand False noIncremental False pending Session.freshSession verify kind args
 
 runObjectCommand ::
   forall e.
+  Bool ->
+  Bool ->
   Bool ->
   STArray IOWorld (Maybe PendingPublication) ->
   Session.CompilationSession ->
@@ -358,48 +457,74 @@ runObjectCommand ::
   String ->
   [String] ->
   IO (Either e ())
-runObjectCommand retain pending session verify kind args = do
+runObjectCommand hookNoInc seenInArgs retain pending session verify kind args = do
   let invalid = O.fatal "expected build --emit object|library-object --object PATH followed by the crate arguments"
-  (output, fields) <- case args of
+  (cliNoInc0, stripped) <- case stripPlanNoIncremental seenInArgs args of
+    Left message -> O.fatal message
+    Right parsed -> ioReturn parsed
+  (output, fields) <- case stripped of
     "--object" : path : rest -> ioReturn (path, rest)
-    _ -> case S.reverse args of
+    _ -> case S.reverse stripped of
       path : "--object" : rest -> ioReturn (path, S.reverse rest)
       _ -> invalid
   O.require
     (S.not (eqString output "" || O.starts "--" output || S.elem eqString "--object" fields))
     "invalid or duplicate --object"
-  let parseOptions mTarget mContext rest = case rest of
+  let parseOptions cliNoInc mTarget mContext rest = case rest of
+        "--no-incremental" : more ->
+          if cliNoInc
+            then O.fatal "duplicate --no-incremental"
+            else parseOptions True mTarget mContext more
         "--object-context" : digest : more -> case mContext of
           Just _ -> O.fatal "duplicate --object-context"
           Nothing -> do
             O.require (CrateCodegen.validDigest digest) "invalid native object context digest"
-            parseOptions mTarget (Just digest) more
+            parseOptions cliNoInc mTarget (Just digest) more
         "--object-context" : [] -> O.fatal "invalid native object context digest"
         "--target" : triple : more -> case mTarget of
           Just _ -> O.fatal "duplicate --target"
           Nothing -> case Target.parseTriple triple of
             Nothing -> O.fatal (Target.unsupportedTripleMessage triple)
-            Just selected -> parseOptions (Just selected) mContext more
+            Just selected -> parseOptions cliNoInc (Just selected) mContext more
         "--target" : [] -> O.fatal "missing --target triple"
         _ -> do
           O.require (S.not (S.elem eqString "--target" rest)) "unexpected --target position"
           O.require (S.not (S.elem eqString "--object-context" rest)) "unexpected --object-context position"
-          ioReturn (case mTarget of Nothing -> Target.defaultTarget; Just selected -> selected, case mContext of Nothing -> ""; Just d -> d, rest)
-  (target, context, arguments) <- parseOptions Nothing Nothing fields
+          O.require (S.not (S.elem eqString "--no-incremental" rest)) "unexpected --no-incremental position"
+          ioReturn (cliNoInc, case mTarget of Nothing -> Target.defaultTarget; Just selected -> selected, case mContext of Nothing -> ""; Just d -> d, rest)
+  (cliNoInc, target, context, arguments) <- parseOptions cliNoInc0 Nothing Nothing fields
+  mode <- ioBind (Session.resolveIncrementalMode (hookNoInc || cliNoInc) verify) requireResult
   if eqString kind "object"
     then case arguments of
       "--steps" : plan : rest -> do
-        Native.protectObject output [plan]
-        active <- ioBind (Session.loadPlan Prepared.installCompilerPrelude plan) requireResult
-        emitObjectStage target retain pending active verify False output context rest
-      _ -> emitObjectStage target retain pending session verify False output context arguments
+        let validStepsTail = case rest of
+              [_, "-o", _] -> True
+              [_, "-o", _, "--codegen-cache", _, "--query-report", _] -> True
+              [_, "-o", _, "--native-request", _] -> True
+              _ -> False
+        -- Reject undocumented `--steps PLAN --interface FILE` before executing
+        -- any plan steps in both default and non-incremental modes, matching
+        -- the split `crateUsage` grammar in `MLF.Entry.Emlf`.
+        case rest of
+          "--interface" : _ ->
+            if cliNoInc
+              then O.fatal "--no-incremental is only valid when compiling from a crate spec"
+              else O.fatal "invalid direct object emission arguments"
+          _ ->
+            if S.not validStepsTail
+              then O.fatal "invalid direct object emission arguments"
+              else do
+                Native.protectObject output [plan]
+                active <- ioBind (Session.loadPlanWithMode mode True verify Prepared.installCompilerPrelude plan) requireResult
+                emitObjectStage cliNoInc mode target retain pending active verify False output context rest
+      _ -> emitObjectStage cliNoInc mode target retain pending session verify False output context arguments
     else
       if eqString kind "library-object"
-        then emitObjectStage target retain pending session verify True output context arguments
+        then emitObjectStage cliNoInc mode target retain pending session verify True output context arguments
         else O.fatal "unknown native object stage"
   ioReturn (Right ())
 
-emitObjectStage target retain pending session verify library output context args =
+emitObjectStage cliNoInc mode target retain pending session verify library output context args =
   let invalid = O.fatal "invalid direct object emission arguments"
       publish checked strictRows newtypeRows compiler cache report = do
         _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
@@ -433,7 +558,7 @@ emitObjectStage target retain pending session verify library output context args
         Native.protectObject
           output
           (spec : (prefix ++ ".mlfci") : (prefix ++ ".mlfco") : (prefix ++ ".queries") : extra)
-        compiled <- ioBind (Session.compileInSession session verify Prepared.installCompilerPrelude spec prefix) requireResult
+        compiled <- ioBind (Session.compileInSessionWithMode mode session verify Prepared.installCompilerPrelude spec prefix) requireResult
         let rows = Session.compiledInterfaces compiled
         protectClosure (Session.compiledSourcePaths compiled) rows
         ioReturn compiled
@@ -447,21 +572,29 @@ emitObjectStage target retain pending session verify library output context args
       fromSpec spec prefix cache report = do
         compiled <- compile spec prefix (reportPaths report)
         checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled) requireResult
-        publish checked (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)) cache report
+        publish checked (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (Session.compiledCompilerDigestIO compiled) cache report
         savePendingCrate retain pending compiled
    in if library
         then case args of
           [spec, "-o", prefix, "--native-request", request] -> librarySpec spec prefix request Nothing
           [spec, "-o", prefix, "--native-request", request, "--closure-report", report] -> librarySpec spec prefix request (Just report)
           [metadata, "--native-request", request] -> do
+            O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
             Native.protectObject output [metadata, request]
             libraryOutput (Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output (CrateCodegen.loadNativeFileSnapshot metadata)) request Nothing
           _ -> invalid
         else case args of
-          ["--interface", metadata] -> fromDisk metadata Nothing Nothing
-          ["--interface", metadata, "--cache", cache] -> fromDisk metadata (Just cache) Nothing
-          ["--interface", metadata, "--cache", cache, "--query-report", report] -> fromDisk metadata (Just cache) (Just report)
+          ["--interface", metadata] -> do
+            O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
+            fromDisk metadata Nothing Nothing
+          ["--interface", metadata, "--cache", cache] -> do
+            O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
+            fromDisk metadata (Just cache) Nothing
+          ["--interface", metadata, "--cache", cache, "--query-report", report] -> do
+            O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
+            fromDisk metadata (Just cache) (Just report)
           ["--interface", metadata, "--native-request", request] -> do
+            O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
             Native.protectObject output [metadata, request]
             (plan, report) <- Native.programRequest request
             Native.emitObjectFileFor target (NCG.emitObjectFor target) output plan report metadata
@@ -484,23 +617,29 @@ emitObjectStage target retain pending session verify library output context args
 
 dispatchCompilerCommand ::
   Bool ->
+  Bool ->
+  Bool ->
   STArray IOWorld (Maybe PendingPublication) ->
   Session.CompilationSession ->
   [String] ->
   String ->
   IO (Either String ())
-dispatchCompilerCommand retainObjects pendingSlot session args output = case args of
+dispatchCompilerCommand hookNoInc seenInArgs retainObjects pendingSlot session args output = case args of
+  "build" : "--no-incremental" : more ->
+    if seenInArgs
+      then ioReturn (Left "duplicate --no-incremental")
+      else dispatchCompilerCommand hookNoInc True retainObjects pendingSlot session ("build" : more) output
   "build" : "--emit" : kind : rest -> case kind of
-    "checked" -> runEmitChecked retainObjects pendingSlot session args rest
-    "object" -> runObjectCommand retainObjects pendingSlot session False kind rest
-    "library-object" -> runObjectCommand retainObjects pendingSlot session False kind rest
-    "library-llvm" -> runEmitLibrary retainObjects pendingSlot session args rest output
-    "llvm" -> runEmitLLVM session args rest output
+    "checked" -> runEmitChecked hookNoInc seenInArgs retainObjects pendingSlot session args rest
+    "object" -> runObjectCommand hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
+    "library-object" -> runObjectCommand hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
+    "library-llvm" -> runEmitLibrary hookNoInc seenInArgs retainObjects pendingSlot session args rest output
+    "llvm" -> runEmitLLVM hookNoInc seenInArgs session args rest output
     _ -> unsupportedCommand args
   _ -> unsupportedCommand args
 
-makeCompilerHook :: Bool -> IO B.CompilerHook
-makeCompilerHook retainObjects = do
+makeCompilerHook :: Bool -> Bool -> IO B.CompilerHook
+makeCompilerHook noIncremental retainObjects = do
   initial <- Session.newRetainedSession
   sessionSlot <- stToIO (newSTArray 1 initial)
   pendingSlot <- stToIO (newSTArray 1 Nothing)
@@ -510,7 +649,7 @@ makeCompilerHook retainObjects = do
             ( do
                 stToIO (writeSTArray pendingSlot 0 Nothing)
                 session <- stToIO (readSTArray sessionSlot 0)
-                dispatchCompilerCommand retainObjects pendingSlot session args output
+                dispatchCompilerCommand noIncremental False retainObjects pendingSlot session args output
             )
         case caught of
           Right res -> ioReturn res
@@ -533,34 +672,36 @@ makeCompilerHook retainObjects = do
 
 runDag :: String -> String -> String -> String -> IO ()
 runDag contextPath invocation resultFile reportFile =
-  Scheduler.executeDagWithHook makeCompilerHook contextPath invocation resultFile reportFile
+  Scheduler.executeDagWithHook (makeCompilerHook False) contextPath invocation resultFile reportFile
 
 compileTarget emit b pkg name target strategy =
-  if eqString (J.getText "crate-layout" "" strategy) "multi"
-    then do
-      let native = eqString (J.getText "link-mode" "" strategy) "native"
-          fused = eqString (J.getText "schedule" "" strategy) "fused"
-          profile = B.pgoForTarget b pkg name
-      O.require (S.not native || B.supportsNativeCrates b) "native crate target unavailable"
-      O.require (S.not native || S.null (J.items profile)) "native library linking is incompatible with whole-program PGO"
-      if fused && (B.supportsUnifiedDagSession b && S.not (J.has "timeout" (B.config b)))
+  let noIncremental = J.has "incremental" (B.config b) && S.not (J.getBool "incremental" True (B.config b))
+   in if eqString (J.getText "crate-layout" "" strategy) "multi"
         then do
-          selfDigest <- Session.compilerImageDigest
-          let configuredDigest = J.getText "sha256" "" (J.get "compiler" (B.tools b))
-          if eqString selfDigest configuredDigest
-            then
-              timed
-                b
-                "fused-dag-build"
-                ( do
-                    hook <- makeCompilerHook (S.not native)
-                    Scheduler.executeSplitTargetWithHook b hook name target native
-                )
+          let native = eqString (J.getText "link-mode" "" strategy) "native"
+              fused = eqString (J.getText "schedule" "" strategy) "fused"
+              profile = B.pgoForTarget b pkg name
+          O.require (S.not native || B.supportsNativeCrates b) "native crate target unavailable"
+          O.require (S.not native || S.null (J.items profile)) "native library linking is incompatible with whole-program PGO"
+          if fused && (B.supportsUnifiedDagSession b && S.not (J.has "timeout" (B.config b)))
+            then do
+              selfDigest <- Session.compilerImageDigest
+              let configuredDigest = J.getText "sha256" "" (J.get "compiler" (B.tools b))
+              if eqString selfDigest configuredDigest
+                then
+                  timed
+                    b
+                    "fused-dag-build"
+                    ( do
+                        hook <- makeCompilerHook noIncremental (S.not native)
+                        Scheduler.executeSplitTargetWithHook b hook name target native
+                    )
+                else timed b "split-build" (Scheduler.executeSplitTarget b name target native)
             else timed b "split-build" (Scheduler.executeSplitTarget b name target native)
-        else timed b "split-build" (Scheduler.executeSplitTarget b name target native)
-    else compileInPlan emit b pkg name target strategy
+        else compileInPlan noIncremental emit b pkg name target strategy
 
 compileInPlan ::
+  Bool ->
   ([(String, [Bool], String)] -> [(String, String, String)] -> Checked.CheckedTerm -> Either String [String]) ->
   B.Builder ->
   M.Package ->
@@ -568,8 +709,10 @@ compileInPlan ::
   J.Json ->
   J.Json ->
   IO J.Json
-compileInPlan emit b pkg name target strategy = do
-  let graph = B.graph b
+compileInPlan cliNoInc emit b pkg name target strategy = do
+  mode <- ioBind (Session.resolveIncrementalMode cliNoInc False) requireResult
+  let noInc = Session.isNonIncremental mode
+      graph = B.graph b
       dir = B.directory b
       root = dir ++ "/root"
       single = eqString (J.getText "crate-layout" "" strategy) "single"
@@ -594,6 +737,7 @@ compileInPlan emit b pkg name target strategy = do
       b
       "dependency-specifications"
       ( prepareLibraries
+          noInc
           b
           fused
           noPrelude
@@ -607,9 +751,9 @@ compileInPlan emit b pkg name target strategy = do
   session <-
     if retainedLLVM
       then do
-        crateSpec b root (M.crateIdentity pkg ("target-" ++ name)) entry rootModules deps noPrelude
+        crateSpec noInc b root (M.crateIdentity pkg ("target-" ++ name)) entry rootModules deps noPrelude
         writeFile plan (B.pack ["MLF-CRATE-PLAN-1", B.pack steps])
-        timed b "dependency-compilation" (ioBind (Session.loadPlan Prepared.installCompilerPrelude plan) requireResult)
+        timed b "dependency-compilation" (ioBind (Session.loadPlanWithMode mode True False Prepared.installCompilerPrelude plan) requireResult)
       else ioReturn Session.freshSession
   if native
     then
@@ -631,7 +775,7 @@ compileInPlan emit b pkg name target strategy = do
       then do
         self <- Session.compilerImageDigest
         if eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))
-          then ioBind (makeCompilerHook (S.not native)) (B.withCompilerHook b)
+          then ioBind (makeCompilerHook cliNoInc (S.not native)) (B.withCompilerHook b)
           else ioReturn b
       else ioReturn b
   (crate, emitted) <-
@@ -640,7 +784,7 @@ compileInPlan emit b pkg name target strategy = do
       (if direct then "root-to-object" else "root-to-llvm")
       ( if retainedLLVM
           then do
-            emitFused emit b session native root deps
+            emitFused mode emit b session native root deps
             ioReturn (root, dir)
           else emitSplit producer pkg name entry rootModules deps noPrelude native profile
       )
@@ -942,7 +1086,11 @@ run emit arguments = do
   strategy <- strategyFor args settings
   (configured, inputs) <- protectInputs request graph settings
   (work, cache, report) <- workingPaths request settings
-  let config = J.set "cache-dir" (J.str cache) (J.set "compiler" (J.str configured) settings)
+  let baseConfig = J.set "cache-dir" (J.str cache) (J.set "compiler" (J.str configured) settings)
+      config =
+        if J.getBool "--no-incremental" False args
+          then J.set "incremental" (J.Boolean False) baseConfig
+          else baseConfig
   b <- B.create graph config work
   protected <- startBuild b name strategy (reportClaim path destination report) inputs
   O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan"
