@@ -427,6 +427,24 @@ loadRaw info declarations readBytes digest references group env slots prepared o
             Right canonical
         )
 
+-- A template reloads with normalized parameter schemes. Rechecking an
+-- application can therefore renumber quantifiers in its result. Validate the
+-- saved bindings and first uses against the independent check, but keep the
+-- local IDs committed by the raw SHA for finish and publication.
+auditRaw :: Open.Fragment -> Either String Open.Fragment
+auditRaw fragment = do
+  checked <- Open.audit fragment
+  let sameType a b =
+        A.sameEncodedXType a b
+          || (T.alphaEq a b && A.sameEncodedXType (Separate.normalType a) (Separate.normalType b))
+  ensure
+    (eqList (eqPair sameEvidenceName sameType) (Open.bindings checked) (Open.bindings fragment))
+    "open fragment binding audit mismatch"
+  ensure
+    (eqList sameEvidenceName (Open.usedParameters checked) (Open.usedParameters fragment))
+    "open fragment use audit mismatch"
+  Right fragment
+
 bindingKey scope i = G.key "Binding" (Source.declStable scope i)
 
 -- In-memory SCC queries use the full ordered member list. Packing its
@@ -2367,7 +2385,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                     ensure (eqString actual digest) "source query ICH verification failed"
                                                     if audit
                                                       then do
-                                                        checked <- Open.audit fragment
+                                                        checked <- auditRaw fragment
                                                         Source.validatePreparedOpen slots prepared checked
                                                         Right checked
                                                       else Right fragment
