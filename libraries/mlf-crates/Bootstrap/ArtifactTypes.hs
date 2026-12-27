@@ -16,6 +16,10 @@ module Bootstrap.ArtifactTypes
     start,
     encode,
     decode,
+    Output, Input,
+    writePayload, readPayload,
+    putWord, getWord, putSymbol, getSymbol,
+    outputDepth, inputDepth, outputCount,
   )
 where
 
@@ -159,38 +163,58 @@ put buf budget names tasks roots = case tasks of
       arg : rest ->
         put buf budget names (Visit level scope arg : Args level scope name (count + 1) rest : more) roots
       [] -> do
-        let available = M.size names
-            slot = fromMaybe available (M.lookup compareString name names)
-            fresh = slot == available
-            n = stringUtf8Length name
-            size = W.varBytes count + W.varBytes slot + (if fresh then W.varBytes n + n else 0)
-        next <- demand (charge budget size (Name fresh n))
-        byteBufPutU8 buf 44
-        byteBufPutVarInt buf count
-        byteBufPutVarInt buf slot
-        if fresh
-          then do
-            byteBufPutVarInt buf n
-            byteBufPutUtf8 buf name
-            let updated = M.insert compareString name slot names
-            seq updated (put buf next updated more roots)
-          else put buf next names more roots
+        Output _ next updated <- emitName (Just count) name (Output buf budget names)
+        put buf next updated more roots
+
+data Output = Output !Int !Budget !(Map String Int)
+data Input = Input !Budget !Names
+
+emitName :: Maybe Int -> String -> Output -> IO Output
+emitName arity name (Output buf budget names) = do
+  let available = M.size names
+      slot = fromMaybe available (M.lookup compareString name names)
+      fresh = slot == available
+      n = stringUtf8Length name
+      prefix = case arity of
+        Nothing -> 0
+        Just count -> W.varBytes count
+      size = prefix + W.varBytes slot + (if fresh then W.varBytes n + n else 0)
+  next <- demand (charge budget size (Name fresh n))
+  case arity of
+    Nothing -> ioReturn ()
+    Just count -> do
+      byteBufPutU8 buf 44
+      byteBufPutVarInt buf count
+  byteBufPutVarInt buf slot
+  if fresh
+    then do
+      byteBufPutVarInt buf n
+      byteBufPutUtf8 buf name
+      let updated = Output buf next (M.insert compareString name slot names)
+      seq updated (ioReturn updated)
+    else ioReturn (Output buf next names)
 
 encode :: Budget -> [XType] -> IO (Either String (ByteArray, Budget))
-encode budget@(Budget bytes _ _ _ nodes _ _ _ package) roots =
+encode budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
+  -- Keep the spine traversal inside the action, before buffer acquisition.
+  ioBind (ioReturn ()) (\_ ->
+    case W.boundedLength nodes roots of
+      Left _ -> ioReturn (Left "type nodes")
+      Right count -> withBuffer budget (3 + W.varBytes count + count) count (\buf initial -> do
+        byteBufPutUtf8 buf "TY"
+        byteBufPutU8 buf 1
+        byteBufPutVarInt buf count
+        putRoots buf initial M.empty roots))
+
+withBuffer :: Budget -> Int -> Int -> (Int -> Budget -> IO Budget) -> IO (Either String (ByteArray, Budget))
+withBuffer budget@(Budget bytes _ _ _ _ _ _ _ package) size count action =
   catchIOError
     (do
-        count <- case W.boundedLength nodes roots of
-          Left _ -> demand (Left "type nodes")
-          Right n -> ioReturn n
-        initial <- demand (charge budget (3 + W.varBytes count + count) (Roots count))
+        initial <- demand (charge budget size (Roots count))
         buf <- checked (newByteBufOrError 0 (min bytes package))
         catchIOError
           (do
-              byteBufPutUtf8 buf "TY"
-              byteBufPutU8 buf 1
-              byteBufPutVarInt buf count
-              final@(Budget left _ _ _ _ _ _ _ _) <- putRoots buf initial M.empty roots
+              final@(Budget left _ _ _ _ _ _ _ _) <- action buf initial
               written <- checked (byteBufLengthOrError buf)
               if written /= bytes - left
                 then demand (Left "type byte accounting")
@@ -325,3 +349,54 @@ decode budget bytes = do
   case charge budget size (Roots 0) of
     Left message -> ioReturn (Left message)
     Right next -> W.runSection bytes 0 size (readBlock next)
+
+-- Other typed sections share the remaining quotas, never the local slots.
+-- Charge every structural word as one node, edge and visit. Names pay the
+-- same reference and text costs as constructor symbols in TY.
+writePayload :: Budget -> (Output -> IO Output) -> IO (Either String (ByteArray, Budget))
+writePayload budget action = withBuffer budget 0 1 (\buf initial -> do
+  Output _ final _ <- action (Output buf initial M.empty)
+  ioReturn final)
+
+readPayload :: forall a. Budget -> ByteArray -> (Input -> W.Read (a, Input)) -> IO (Either String (a, Budget))
+readPayload budget bytes action = do
+  size <- lengthByteArray bytes
+  case charge budget size (Roots 1) of
+    Left message -> ioReturn (Left message)
+    Right next -> W.runSection bytes 0 size (do
+      (value, Input final _) <- action (Input next (Names M.empty IM.empty))
+      W.returnRead (value, final))
+
+putWord :: Int -> Output -> IO Output
+putWord value (Output buf budget names) = do
+  demand (ensure (value >= 0 && value <= W.maxEdges W.defaultLimits) "declaration word")
+  next <- demand (charge budget (W.varBytes value) (TypeNode 1))
+  byteBufPutVarInt buf value
+  ioReturn (Output buf next names)
+
+getWord :: Input -> W.Read (Int, Input)
+getWord (Input budget names) = do
+  -- A flat list of symbol references can have more edges than nodes.
+  value <- W.getNat (W.maxEdges W.defaultLimits)
+  next <- W.liftEither (charge budget 0 (TypeNode 1))
+  W.returnRead (value, Input next names)
+
+putSymbol :: String -> Output -> IO Output
+putSymbol = emitName Nothing
+
+getSymbol :: Input -> W.Read (String, Input)
+getSymbol (Input budget names) = do
+  (next, more, name) <- readName budget names
+  W.returnRead (name, Input next more)
+
+outputDepth :: Int -> Output -> IO ()
+outputDepth level (Output _ (Budget _ _ _ _ _ _ depth _ _) _) =
+  demand (ensure (level <= depth) "declaration depth")
+
+inputDepth :: Int -> Input -> W.Read ()
+inputDepth level (Input (Budget _ _ _ _ _ _ depth _ _) _) =
+  W.checkRead (level <= depth) "declaration depth"
+
+outputCount :: forall a. [a] -> Output -> IO Int
+outputCount values (Output _ (Budget bytes _ _ _ _ edges _ work package) _) =
+  demand (W.boundedLength (min (min bytes edges) (min work package)) values)

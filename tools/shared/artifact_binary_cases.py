@@ -333,3 +333,60 @@ def closed_type_cases():
         (one + nil*16385 + bytes([43])*16384 + stop, 'type depth'),
     ]
     return golden, invalid
+
+
+def declaration_cases():
+    """DC v1, fixed slots D a Mk z C P m inst n Ω T w. No production encoder."""
+    start = b'DC\1'
+    kind = bytes([10, 10, 11])
+    field = kind + bytes([20, 1, 20, 3, 1]) + b'z' + bytes([20, 1, 22, 2, 0, 20, 3, 23, 21, 24, 3, 0])
+    source = b'\1\x1a\0\1D\1\1\1a\1\2\2Mk\1' + field
+    params = bytes([1, 1, 10, 0])
+    pred = bytes([100, 1, 101, 0xaa, 1, 2, 5])
+    context = b'\1' + pred + b'\0'
+    body = bytes([100, 1, 101, 100, 3, 104, 2, 0, 100, 1, 105, 103])
+    method = bytes([10, 102, 101]) + body + pred + bytes([107, 1, 108, 3, 106, 1, 0])
+    classes = b'\1\4\1C' + params + b'\1' + pred + b'\1P\0\1\6\1m' + method
+    con = bytes([100, 1, 104, 1, 0, 0])
+    instances = b'\1\7\4inst' + params + context + b'\4\1' + con + b'\2\6\x08\1n'
+    layout = b'\1\x1b\0' + params + bytes([1, 2, 1, 22, 0, 0, 0])
+    roles = [(180, 1, 0), (181, 1, 19), (182, 1, 23), (183, 1, 0, 1), (184, 1, 4, 2),
+             (185, 1, 3), (186, 1, 8, 4), (187, 1, 1, 5), (188, 1, 6), (190, 1, 7), (191, 1, 0, 8)]
+    fixities = b'\x0b\t\2\xce\xa9\6' + bytes(roles[0]) + b''.join(b'\t\6'+bytes(r) for r in roles[1:])
+    synonyms = b'\1\n\1T' + params + con
+    frontend = b'\1\0\2\x0b\1w\1\0\2\2\x08\6\1\4\6\x08\1\2\2\1\0\x0b'
+    golden = start + source + classes + instances + layout + fixities + synonyms + frontend
+    field_start = start + b'\1\x1a\0\1D\0\1\1\1C\1'
+    role_start = start + bytes(4) + b'\1\0\1A\1\1x'
+    alias = start + bytes(5) + b'\1\0\1A\0'
+    invalid = [
+        (b'TY\1', 'declaration magic'),
+        (b'DC\2', 'declaration version'),
+        (start + b'\x80\0', 'noncanonical binary varint'),
+        (start + b'\x02\0', 'declaration count'),
+        # A name list can exceed the node ceiling. Its physical minimum
+        # still applies, and anything past the edge ceiling fails earlier.
+        (start + b'\x01\x1a\0\1D\x81\x80\x80\x02', 'declaration count'),
+        (start + b'\x01\x1a\0\1D\x81\x80\x80\x08', 'binary unsigned quantity exceeds its limit'),
+        (start + b'\1\x19', 'declaration data'),
+        (start + b'\1\x1a\1', 'binary unsigned quantity exceeds its limit'),
+        (start + b'\1\x1a\0\1D\1\1\1D', 'duplicate type symbol'),
+        (start + b'\1\x1b\0\1D\1\0\x65\0', 'declaration kind'),
+        (field_start + b'\0', 'declaration root'),
+        (field_start + bytes([10, 0]), 'declaration field'),
+        (field_start + bytes([10, 20, 0, 21]), 'declaration operands'),
+        (field_start + bytes([20, 0, 22, 2]), 'declaration arity'),
+        (field_start + bytes([20, 0, 20, 1, 0]), 'declaration root'),
+        (alias + bytes([10, 0]), 'declaration type'),
+        (alias + bytes([101, 102]), 'declaration bottom kind'),
+        (alias + bytes([101, 107, 1]), 'declaration predicate'),
+        (alias + bytes([107, 0]), 'declaration qualified body'),
+        (alias + bytes([101])*16385 + bytes([103])*16384 + b'\0', 'declaration depth'),
+        (role_start + bytes([189, 1]), 'declaration role'),
+        (role_start + bytes([186, 1, 255, 127]), 'declaration primitive'),
+        (role_start + bytes([187, 1, 2]), 'declaration boolean'),
+        (role_start + bytes([180, 1, 30]), 'declaration fixity'),
+        (golden[:-2] + b'\2\x0b', 'declaration boolean'),
+        (golden + b'\0', 'binary section length/count mismatch'),
+    ]
+    return golden, invalid
