@@ -13,7 +13,7 @@
 module Bootstrap.ArtifactReader
   ( FileKind (..),
     Block (..),
-    readDirectory, readImage, signature, withDigest, checked, require,
+    readDirectory, readImage, readSnapshot, matches, signature, withDigest, checked, require,
     withinLimits,
   )
 where
@@ -211,6 +211,11 @@ magicAt bytes magic i =
       byte <- readByteArray bytes i
       if byte == stringCodeAt magic i then magicAt bytes magic (i + 1) else ioReturn False
 
+matches :: FileKind -> ByteArray -> IO Bool
+matches kind bytes = do
+  size <- lengthByteArray bytes
+  if size < 8 then ioReturn False else magicAt bytes (fst (signature kind)) 0
+
 signature :: FileKind -> (String, Int)
 signature kind = case kind of
   ObjectFile -> ("MLFCOB\r\n", 1)
@@ -309,6 +314,15 @@ readDirectory kind limits budget width path =
           case parsed of
             Left _ -> ioReturn parsed
             Right _ -> ioReturn (if eqString closed "" then parsed else Left closed)
+
+-- A plan already owns the bytes used for its file digest. Apply the
+-- same size gate as openByteReaderOrError before parsing that snapshot.
+readSnapshot :: FileKind -> W.Limits -> Int -> ByteArray -> IO [Block]
+readSnapshot kind limits budget bytes = do
+  require (withinLimits limits && budget >= 0 && budget <= 268435456) "invalid reader limits"
+  size <- lengthByteArray bytes
+  require (size <= min budget (W.maxBytes limits)) "byte file exceeds limit"
+  parse kind limits budget (Image bytes) size
 
 -- Pair readers need the same snapshot for the full-file pin, the directory,
 -- block hashes and decoding. The streaming directory-only API stays bounded

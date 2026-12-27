@@ -438,11 +438,25 @@ produce path = do
   putStrLn (x ++ " " ++ y)
   putStrLn (cost remaining)
 
+-- Compare the two admission paths for every valid and malformed input.
+-- The snapshot must give the same first error or consume the same budget.
+fromSnapshot :: M.Context -> String -> IO (Either String (Pair.Interface,T.Budget))
+fromSnapshot ctx path = do
+  (message,bytes) <- readByteFileOrError path 268435456
+  if message /= "" then panic message else do
+    saved <- Pair.readInterfaceBytes budget ctx bytes
+    fresh <- Pair.readInterface budget ctx path
+    let same = case (saved,fresh) of
+          (Left x,Left y) -> x == y
+          (Right (_,x),Right (_,y)) -> cost x == cost y
+          _ -> False
+    if same then ioReturn saved else panic "snapshot admission disagrees"
+
 consume :: String -> IO ()
 consume path = do
   let ci = path ++ ".mlfci"
       co = path ++ ".mlfco"
-  (intf,_) <- Pair.readInterface budget context ci >>= right
+  (intf,_) <- fromSnapshot context ci >>= right
   expect "surface" (case Pair.surfaces intf of
     [M.Surface _ [(_,t),(_,O.Nominal)] (D.Declarations [DataDecl n [] _] [] [] [] _),
      M.Surface _ [(_,u),(_,v)] _,M.Surface _ [] _] ->
@@ -481,8 +495,27 @@ limits base = do
         short (i + 1)
   _ <- Pair.writePair (limit 0) context parts ci co >>= right
   _ <- Pair.readPair (limit 0) context ci co >>= right
+  (error,bytes) <- readByteFileOrError ci 910
+  if error == "" then ioReturn () else panic error
+  let allowance n = S.either panic S.id (T.frame (1959 - n) (limit 0))
+  _ <- Pair.readInterfaceBytes (allowance 910) context bytes >>= right
+  Pair.readInterfaceBytes (allowance 909) context bytes >>= denied
+  Pair.readInterfaceBytes (S.either panic S.id (T.start W.defaultLimits 909)) context bytes >>= denied
   Pair.writePair budget context parts ci co >>= denied
   short 1
+  -- A missing object directory must fail before the last byte of the
+  -- interface is charged. Compare the actual platform error verbatim.
+  let badCo = base ++ "-missing/object.mlfco"
+      extraCi = base ++ "-denied.mlfci"
+  (message,_) <- openByteWriterOrError badCo
+  deniedPair <- Pair.writePair (limit 1) context parts extraCi badCo
+  case deniedPair of
+    Left first -> if message /= "" && first == message then ioReturn () else panic first
+    Right _ -> panic "accepted missing object directory"
+  writable <- Pair.writePair (limit 1) context parts extraCi (base ++ "-partial.mlfco")
+  case writable of
+    Left first -> if first == "type bytes" then ioReturn () else panic first
+    Right _ -> panic "accepted short pair"
   putStrLn "limits"
 
 zero :: String -> IO ()
@@ -491,7 +524,7 @@ zero path = do
       ci = path ++ ".mlfci"
       co = path ++ ".mlfco"
   _ <- Pair.writePair budget ctx [] ci co >>= right
-  (v,_) <- Pair.readInterface budget ctx ci >>= right
+  (v,_) <- fromSnapshot ctx ci >>= right
   (p,_) <- Pair.readPair budget ctx ci co >>= right
   (package,_) <- A.readAll budget ctx [] ci co >>= right
   expect "zero" (S.null (Pair.surfaces v) && S.null (Pair.contents p) && S.null (Pair.schedule p) &&
@@ -503,7 +536,7 @@ bad = do
   if path == "end" then ioReturn () else do
     let ci = path ++ ".mlfci"
         co = path ++ ".mlfco"
-    visible <- Pair.readInterface budget context ci
+    visible <- fromSnapshot context ci
     case visible of
       Left e -> putStrLn ("interface " ++ e)
       Right _ -> Pair.readPair budget context ci co >>= reject "pair"
@@ -748,6 +781,12 @@ providerTypes path = do
         _ <- Pair.writePair budget ctx [part] ci co >>= right
         _ <- A.readAll budget ctx env ci co >>= right
         result <- A.readFinal original budget ctx env ci co
+        written <- A.writeSource Nothing original budget ctx env
+                     (prefix ++ "-new.mlfci") (prefix ++ "-new.mlfco")
+        case (result,written) of
+          (Right (_,spent),Right (_,1,after)) -> if k == 16 && cost spent == cost after then ioReturn () else panic "source budget"
+          (Left x,Left y) -> if k == 17 && x == y then ioReturn () else panic "source provider"
+          _ -> panic "source admission"
         case result of
           Right _ -> putStrLn (label ++ " accepted")
           Left message -> putStrLn (label ++ (" " ++ message))
@@ -845,15 +884,100 @@ finalGroups path = do
   reject "ordinary-binder" (Final.split (\_ -> Right intType) reused)
   checkExtra "extra-empty" (M.Context "P" [] [] [] [] project) [] []
   checkExtra "extra-one" lone [M.Part region empty [(0,extraRow)]] [extraRow]
+  -- A new write takes rows only from the source projection. Compare it
+  -- against the independently decoded pair, including all eight limits
+  -- and cumulative package work. No file should exist for a rejected row.
+  let emit file allowance projection region defs dc expose =
+        let ctx = M.Context "P" [] [O.Scope a [] []] [] (S.map definition defs) expose
+            env = [A.Environment region dc [] [] []]
+         in A.writeSource Nothing projection allowance ctx env
+              (path ++ (file ++ ".mlfci")) (path ++ (file ++ ".mlfco"))
+      save file allowance projection region defs =
+        emit file allowance projection region defs empty project
+      shrink _ (D.Declarations xs cs ins ds meta) = case xs of
+        [] -> Right empty
+        _ : rest -> Right (D.Declarations rest cs ins ds meta)
+      readPin suffix = do
+        (message,bytes) <- readByteFileOrError (path ++ suffix) 268435456
+        if message == "" then byteArrayDigest bytes else panic message
+  ((ciPin,coPin),number,rest) <- save "-new" (cap spent) original block terms >>= right
+  oldCi <- readPin "-exact.mlfci"
+  oldCo <- readPin "-exact.mlfco"
+  let (_,remaining) = T.allowance rest
+  expect "source-write" (ciPin == oldCi && coPin == oldCo && number == 3 && remaining == 0)
+  save "-new-short" (cap (spent - 1)) original block terms >>= reject "write-budget"
+  save "-new-missing" budget missing block terms >>= reject "write-missing"
+  save "-new-extra" budget extra block terms >>= reject "write-extra"
+  save "-new-plain" budget plain single (Final.bodies plain) >>= reject "write-plain"
+  save "-new-both" (cap 0) plain single (Final.bodies plain) >>= reject "write-both"
+  emit "-new-view" budget original block terms privateD shrink >>= reject "write-view"
+  let links = Just (M.Edges [] [("A",[])] Nothing)
+      ctx = M.Context "P" [] [O.Scope a [] []] [] (S.map definition terms) project
+      env = [A.Environment block empty [] [] []]
+      ci = path ++ "-new-edges.mlfci"
+      co = path ++ "-new-edges.mlfco"
+      lonely = path ++ "-incomplete.mlfco"
+  ((i,o),checked,left) <- A.writeSource links original budget ctx env ci co >>= right
+  (_,seen) <- A.readSource links original budget ctx env ci co >>= right
+  ((i0,o0),_) <- Pair.writeWith links budget ctx [M.Part block empty (S.mapIndexed (,) terms)]
+                   (path ++ "-control.mlfci") (path ++ "-control.mlfco") >>= right
+  expect "write-edges" (i == i0 && o == o0 && checked == 3 && cost left == cost seen)
+  early <- A.writeSource Nothing original (cap (spent - 1)) ctx env
+             (path ++ "-early.mlfci") (path ++ "-absent/out.mlfco")
+  case early of
+    Left first -> if first == "type package work" then ioReturn () else panic first
+    Right _ -> panic "opened unverified source output"
+  late <- A.writeSource links original budget ctx env (path ++ "-absent/saved.mlfci") lonely
+  expect "write-incomplete" (case late of
+    Left _ -> True
+    Right _ -> False)
   where
     actual proof i =
       let (_,t,flag) = A.binding proof
        in exact i False (O.Scheme t flag)
 
+-- The extended header belongs to both logical halves. Only physical
+-- addresses and pins are allowed to change when the pair is moved.
+edgeFiles :: String -> IO ()
+edgeFiles path = do
+  let links stamp = Just (M.Edges [("Q",stamp)] [("A",["B","Q"]),("B",["A"]),("C",[])] Nothing)
+      relocated (M.Context p _ scopes providers defs expose) =
+        M.Context p [M.Dependency "Q" pinA "next/Q.mlfci" pinB] scopes providers defs expose
+      write prefix ctx stamp = do
+        let ci = prefix ++ ".mlfci"
+            co = prefix ++ ".mlfco"
+            edges = links stamp
+        ((i,o),rest) <- Pair.writeWith edges budget ctx parts ci co >>= right
+        (_,after) <- Pair.readWith edges Nothing budget ctx ci co >>= right
+        (msg,bytes) <- readByteFileOrError ci 268435456
+        if msg /= "" then panic msg else ioReturn ()
+        (Pair.Metadata pkg ds extra saved views,_) <- Pair.readMetadata budget bytes >>= right
+        let same = case extra of
+              M.Edges [(who,actual)] [(x,[y,z]),(u,[v]),(w,[])] Nothing ->
+                who == "Q" && actual == stamp && x == "A" && y == "B" && z == "Q" && u == "B" && v == "A" && w == "C"
+              _ -> False
+        if same && pkg == "P" && S.length ds == 1 && S.length views == 3 &&
+             saved == o && cost after == cost rest
+          then ioReturn (i,o)
+          else panic "edge metadata"
+  (ci,co) <- write path context "direct"
+  (ci2,co2) <- write (path ++ "-moved") (relocated context) "direct"
+  (ci3,co3) <- write (path ++ "-edited") context "edited"
+  expect "relocated" (ci /= ci2 && co == co2)
+  expect "contract" (ci /= ci3 && co /= co3)
+  let ip = path ++ ".mlfci"
+      op = path ++ ".mlfco"
+  Pair.readWith (links "edited") Nothing budget context ip op >>= reject "stale"
+  Pair.readPair budget context ip op >>= reject "standalone"
+  Pair.readWith (links "direct") Nothing budget context ip (path ++ "-edited.mlfco") >>= reject "swapped"
+  (message,broken) <- readByteFileOrError (path ++ "-version.mlfci") 268435456
+  if message /= "" then panic message else Pair.readMetadata budget broken >>= reject "version"
+
 main :: IO ()
 main = do
   mode <- getLine
   case mode of
+    "edges" -> getLine >>= edgeFiles
     "admit" -> getLine >>= admit
     "final" -> getLine >>= finalGroups
     "ring" -> getLine >>= demandRing
