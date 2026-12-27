@@ -66,7 +66,6 @@ module Bootstrap.CrateSession
 where
 
 import qualified Bootstrap.BuiltinPreludeContext as Builtin
-import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CompilerCore as Compiler
 import qualified Bootstrap.Constraint as C
 import Bootstrap.Crate
@@ -104,13 +103,9 @@ import qualified Bootstrap.ST as ST
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.SourceInference as Source
-import qualified Bootstrap.SourceUnit as Unit
 import Bootstrap.Std
 import qualified Bootstrap.Std as L
-import qualified Bootstrap.Surface as Surface
 import Bootstrap.Types
-import qualified Bootstrap.X.Checked as Checked
-import qualified Bootstrap.X.Pretty as Pretty
 import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.X.Type as T
 import MLF.Primitive
@@ -1817,9 +1812,6 @@ solvePreparedGraphWith unifyGraph prepared constraints =
           )
     )
 
-evaluateStep :: forall s. Session s -> SolveStep -> ST s (Either String (Session s))
-evaluateStep = evaluateStepUsing G.unify
-
 evaluateStepUsing ::
   forall s.
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -1829,9 +1821,6 @@ evaluateStepUsing ::
 evaluateStepUsing unifyGraph state step = case step of
   Instantiate edge -> instantiateClosedUsing unifyGraph (C.fromGen edge) (C.toNode edge) state
   ProjectCase fields -> projectCaseFields fields state
-
-evaluateSteps :: forall s. Session s -> [SolveStep] -> ST s (Either String (Session s))
-evaluateSteps = evaluateStepsUsing G.unify
 
 evaluateStepsUsing ::
   forall s.
@@ -1983,15 +1972,6 @@ componentVisitWork state seen scopes pending = case pending of
                   (IM.insert identity node seen)
                   (if boundary then IS.insert identity scopes else scopes)
                   connected
-
-unifyProjection ::
-  [(Int, Int)] ->
-  Graph ->
-  ScopeIndex ->
-  IntMap Node ->
-  IntSet ->
-  Either String ([(Int, Node)], Rank.MapIndex Node, Int, Graph)
-unifyProjection = unifyProjectionUsing G.unify
 
 unifyProjectionUsing ::
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -2155,9 +2135,6 @@ restoreProjection state originals backward count solved =
           (patchIndexedNodes state removed changed)
           (\indexed -> ST.pureE (withGraph patched indexed))
     )
-
-unifyDistinct :: forall s. [(Int, Int)] -> Session s -> ST s (Either String (Session s))
-unifyDistinct = unifyDistinctUsing G.unify
 
 unifyDistinctUsing ::
   forall s.
@@ -2852,16 +2829,6 @@ expansionBottomGraft first target root frontier state =
 -- The owned expansion is connected through its copied root and has no Gen
 -- boundary. Visit old components using their complete old Store, then add
 -- fresh nodes directly to the same ascending projection used by solverUnify.
-expandedFallbackPlan ::
-  forall s.
-  [(Int, Int)] ->
-  Session s ->
-  Graph ->
-  Int ->
-  [(Int, Node)] ->
-  ST s (Either String (Graph, [(Int, Node)], [(Int, Node)]))
-expandedFallbackPlan = expandedFallbackPlanUsing G.unify
-
 expandedFallbackPlanUsing ::
   forall s.
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -2950,16 +2917,6 @@ changedFreshFromDelta identity fresh removed changed = case changed of
           then entry : survivingFreshFromDelta fresh removed rest
           else survivingFreshFromDelta fresh removed changed
 
-unifyExpandedFallback ::
-  forall s.
-  [(Int, Int)] ->
-  Session s ->
-  Graph ->
-  Int ->
-  [(Int, Node)] ->
-  ST s (Either String (Session s))
-unifyExpandedFallback = unifyExpandedFallbackUsing G.unify
-
 unifyExpandedFallbackUsing ::
   forall s.
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -3001,9 +2958,6 @@ unifyExpandedFallbackUsing unifyGraph equations state current first fresh =
                   )
             )
     )
-
-instantiateWithFreshBottom :: forall s. Int -> Int -> Session s -> ST s (Either String (Session s))
-instantiateWithFreshBottom = instantiateWithFreshBottomUsing G.unify
 
 instantiateWithFreshBottomUsing ::
   forall s.
