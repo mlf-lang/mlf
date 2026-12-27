@@ -9,6 +9,8 @@ comparator using separately authored closed-family terms.
 from pathlib import Path
 import hashlib
 
+import c4_typed
+
 import sys
 
 READER_DIRECTORY = Path(__file__).resolve().parents[2] / 'shared'
@@ -649,19 +651,31 @@ def current_reference_interface(value):
     return node(242, *fs)
 
 
-def compare_frozen_file(oracle, open_files, dependency_interfaces, audited_open_files, open_linked_bytes):
+def decode_linked(raw, linked_format):
+    # Selection is out of band. A malformed XT block never falls back to schema 6.
+    if linked_format == 'schema6':
+        return decoded(raw, 6, 'XTerm')
+    require(linked_format == 'xt-v1', 'unknown linked view')
+    try:
+        return c4_typed.linked(raw)
+    except c4_typed.Invalid as exc:
+        raise ComparisonError(str(exc)) from exc
+
+
+def compare_frozen_file(oracle, open_files, dependency_interfaces, audited_open_files, open_linked_bytes,
+                        *, linked_format="schema6"):
     try:
         return compare_semantics(current_reference_interface(oracle['interface']),
                                  independent_reference(oracle['units']),
                                  independent_reference(oracle['linked']),
                                  open_files, dependency_interfaces, audited_open_files, open_linked_bytes,
-                                 entry_selection=True)
+                                 entry_selection=True, linked_format=linked_format)
     except Invalid as error:
         raise ComparisonError(str(error)) from error
 
 
 def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
-                      audited_open_files, open_linked_bytes, *, entry_selection):
+                      audited_open_files, open_linked_bytes, *, entry_selection, linked_format="schema6"):
     suffixes = {'.mlfci', '.mlfco'}
     require(set(open_files) == suffixes and set(audited_open_files) == suffixes,
             'complete exact artifact file inventory')
@@ -777,7 +791,7 @@ def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
     # interface. The helper must retain Open.audit's returned checked fragments.
     require(all(audited_open_files[k] == open_files[k] for k in suffixes),
             'native audited rebuild differs from original complete open bytes')
-    new_linked = decoded(open_linked_bytes, 6, 'XTerm')
+    new_linked = decode_linked(open_linked_bytes, linked_format)
     selection = None
     if entry_selection:
         old_linked, selection = select_original_linked(old_linked, fragments, text(of[10]))

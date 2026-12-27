@@ -56,7 +56,7 @@ class FileCaseControls(unittest.TestCase):
             _, prefix, target = argv
             for suffix in F.SUFFIXES:
                 (target / ('audited-open' + suffix)).write_bytes(Path(str(prefix) + suffix).read_bytes())
-            (target / 'session.xterm-v6.bin').write_bytes(b'linked')
+            (target / 'session.xt-v1.bin').write_bytes(b'linked')
             (target / 'dependency-0.mlfci').write_bytes(self.builtin.with_suffix('.mlfci').read_bytes())
             (log / 'stdout').write_bytes(b'PASS C4 public views 1 1\n')
             self.control('viewer', target, log)

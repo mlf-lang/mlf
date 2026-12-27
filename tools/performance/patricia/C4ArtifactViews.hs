@@ -10,7 +10,9 @@ import qualified Bootstrap.Types as T
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.ArtifactStorage as Storage
-import qualified Bootstrap.ArtifactStructure as Structure
+import qualified Bootstrap.ArtifactTerms as XT
+import qualified Bootstrap.ArtifactTypes as Types
+import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.X.Checked as Checked
 
 right :: String -> T.Either B.String a -> IO a
@@ -24,9 +26,11 @@ readObject prefix = do
   Artifact.readObject (B.literal (prefix ++ ".mlfco")) iface >>= right "read object"
 
 saveLinked :: FilePath -> String -> Checked.CheckedTerm -> IO ()
-saveLinked directory name checked =
-  Storage.write 6 (B.literal (directory ++ "/" ++ (name ++ ".xterm-v6.bin")))
-    [Structure.toXTerm (Checked.term checked)] >>= right "save complete linked XTerm"
+saveLinked directory name checked = do
+  budget <- right "linked limits" (Types.start W.defaultLimits 268435456)
+  (raw, _) <- XT.encode budget (Checked.term checked) >>= right "encode complete linked XT"
+  Storage.writeRawAtomic (B.literal (directory ++ "/" ++ name ++ ".xt-v1.bin")) raw
+    >>= right "save complete linked XT"
 
 main :: IO ()
 main = do
