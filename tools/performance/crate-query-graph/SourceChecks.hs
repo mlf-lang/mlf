@@ -8,6 +8,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe)
 import qualified Data.ByteString as BS
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.IntSet as IS
@@ -107,6 +108,7 @@ observe definitions (name,_,expected,_) = case expected of
    case actual of R.RInteger n -> assert ("runtime "++B.unpack name) (n==wanted); _ -> error "integer expected"
 
 sourceChecks root = do
+ templateAuditChecks
  let scopes=M.fromList P.compareString [(n,IS.fromList (if n=="partialScope"||n=="sameDeps" then [0] else [0,1]))|(n,_,_,_)<-roots]
  candidate<-expect "source plan" (SI.prepareSourcePlan M.empty [] [cls] [("tagInt",instInt),("tagBool",instBool)] scopes
    [IS.fromList [0,1],IS.fromList [0,1]] [(n,T.Nothing,e)|(n,e,_,_)<-roots])
@@ -183,6 +185,54 @@ sourceChanges root selected = do
    (requested label versions)) cases
 
 changeLabel label version = "source change " ++ label ++ " " ++ show (version :: Int)
+
+-- Eliminating the outer quantifier exposes the dependency's inner binder.
+-- The cold result names it 16, but the normalized template parameter uses 0.
+templateAuditChecks = do
+ env <- expect "template environment" (O.environment [])
+ let dep = T.XName 2 "templateParameter0"
+     owner = T.XName 48 "templateOwner"
+     a = T.XTyVar 16
+     r = T.XTyVar 70
+     identity v = T.XForall v T.XBot (T.XArrow (T.XVar v) (T.XVar v))
+     result = identity a
+     scheme = T.XForall r result (T.XArrow (T.XCon "Int" []) (T.XVar r))
+     rhs = T.XApp (T.XTypeApp (T.XVarTerm dep) T.XElim) (T.XIntTerm 1)
+     member = (V.fromInt 1,("templateOwner",T.Nothing,T.SApp (T.SGlobal (V.fromInt 0) "templateParameter0") (T.SIntLit 1)))
+ info@(CG.TemplateInfo key _ _ params _) <- expect "template key"
+   (CG.templateInfoFor "audit" (T.Right [member]) [(V.fromInt 0,"templateParameter0",scheme)])
+ cold <- expect "cold template" (O.check env [(dep,scheme)] (T.XLet owner rhs (T.XConstructor "()" [])))
+ value <- expect "template payload" (CG.templateValue [] info cold)
+ let load payload = do
+       (digest,bytes) <- G.encodeHashedUsing W.indexedTextLimits payload >>= expect "encode template"
+       raw <- O.decodeTrustedIdsFrom (pure (T.Right bytes)) digest (CG.templateReferences key) "raw" "template"
+                env params [(fst member,"templateOwner")] >>= expect "reload template"
+       pure (digest,raw)
+ (digest,raw) <- load value
+ let node = G.QueryNode "raw" digest [] (T.Just digest)
+     finish f = CG.finishContentHashFor True (T.Right info) [] "group" SI.KeepRawBody f node [] []
+ fresh <- expect "independent template check" (O.audit raw)
+ let exports t f = case O.bindings f of [(_,ty)] -> A.sameEncodedXType t ty; _ -> False
+ assert "template recheck renumbers the inner binder" (exports result raw && exports (identity (T.XTyVar 0)) fresh)
+ wrong <- finish fresh
+ assert "replacing the local scheme must fail exact SHA verification"
+   (case wrong of T.Left "retained final fragment SHA mismatch" -> True; _ -> False)
+ audited <- expect "audit local scheme" (CG.auditRaw raw)
+ actual <- finish audited >>= expect "audited retained template"
+ assert "audit preserves the committed bytes" (actual == digest)
+ -- Keep the stamp and authenticate each edited payload with its own SHA.
+ let reject label name ty uses = case value of
+       W.VNode 425 [refs,W.VNode 400 [s,n,h,ps,body,_,_]] -> do
+         let bs = A.toList (A.toPair A.toXName A.toStoredXType) [(name,ty)]
+         (_,bad) <- load (W.VNode 425 [refs,W.VNode 400 [s,n,h,ps,body,bs,A.toList A.toXName uses]])
+         _ <- expect "unchanged body and logical stamp" (O.audit bad)
+         assert label (case CG.auditRaw bad of T.Left _ -> True; _ -> False)
+       _ -> error "expected raw template"
+ reject "wrong owner id" (T.XName 47 "templateOwner") result [dep]
+ reject "wrong scheme" owner (T.XCon "Bool" []) [dep]
+ reject "alpha-equivalent but different bound tag" owner (T.XForall a (T.XBotKind T.Star) (T.XArrow (T.XVar a) (T.XVar a))) [dep]
+ reject "free variable hidden by normalization" owner (T.XForall a T.XBot (T.XArrow (T.XVar (T.XTyVar 0)) (T.XVar a))) [dep]
+ reject "missing parameter use" owner result []
 
 finishHashChecks group fragment = do
  let refs = [("a","version-a"),("b","version-b")]
