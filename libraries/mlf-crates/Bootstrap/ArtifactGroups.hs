@@ -12,7 +12,7 @@
 -- Caller-supplied definition order is independent of physical block order
 -- and of the proposed link schedule. Indices live only in this assembly.
 module Bootstrap.ArtifactGroups
-  ( Root (..), Body (..), Group (..), plan, verify )
+  ( Root (..), Body (..), Group (..), rootOwner, compareRoot, groupMembers, plan, verify )
 where
 
 import qualified Bootstrap.ArtifactOwners as O

@@ -12,12 +12,14 @@
 -- Both output paths must be fresh private staging names. On any failure
 -- discard both, even when a close error follows a successful write.
 module Bootstrap.ArtifactPair
-  ( Interface, Complete, surfaces, contents, schedule, writePair, readInterface, readPair )
+  ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
+    writePair, readInterface, readPair )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
 import qualified Bootstrap.ArtifactGroups as G
 import qualified Bootstrap.ArtifactManifest as M
+import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.ArtifactReader as R
 import qualified Bootstrap.ArtifactTypes as T
 import qualified Bootstrap.Bitstream as W
@@ -28,11 +30,12 @@ import MLF.Primitive
 -- An interface grants no right to use bodies. Even Complete only attests
 -- to the pairing and structure. Independent X checking is a later step.
 data Interface = Interface [M.Surface]
-data Complete = Complete Interface [M.Part] [G.Group]
+data Complete = Complete Interface [M.Part] [G.Group] O.Inventory
 
 surfaces (Interface rows) = rows
-contents (Complete _ parts _) = parts
-schedule (Complete _ _ groups) = groups
+contents (Complete _ parts _ _) = parts
+schedule (Complete _ _ groups _) = groups
+inventory (Complete _ _ _ table) = table
 
 need :: forall a. Either String a -> IO a
 need = either (\e -> ioError (userError (textToChars e))) (\x -> seq x (ioReturn x))
@@ -271,8 +274,8 @@ readPair :: T.Budget -> M.Context -> String -> String -> IO (Either String (Comp
 readPair budget context ci co = attempt (do
   ((view,pin),saved@(Saved _ _ raw _),next) <- inspect budget context ci
   ((_,parts),Saved header cap _ _,final) <- load R.ObjectFile M.objectHeader M.part co (Just pin) next
-  (projected,groups) <- need (M.assemble context parts)
+  (projected,groups,table) <- need (M.assembleResolved context parts)
   logical <- contract context raw
   _ <- compareRow M.objectHeader "artifact object manifest" cap header (logical,groups)
   compareViews saved projected
-  ioReturn (Complete view parts groups,final))
+  ioReturn (Complete view parts groups table,final))
