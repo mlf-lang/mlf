@@ -178,6 +178,7 @@ main = do
       mapM_ indexedDepthChecks [35000, 105000]
       recursiveScopeApiCheck
       projectionChecks
+      canonicalBindingChecks
       packedDepthChecks
       groundRecursiveScopeWith shared (directory ++ "/ground-scc")
       recursiveStringArmsWith shared (directory ++ "/string-arms")
@@ -395,6 +396,68 @@ packedDepthChecks = do
     case CG.packedFileOriginFor True True True originScope loc 0 CG.preparedFieldLimit body "" of
       T.Just written -> check "deep ordinary fallback stays flat" (P.stringLength written > 35000)
       T.Nothing -> fail "deep ordinary fallback rejected"
+
+-- Ignore the headers until a lookup needs the whole prefix. The initial
+-- depth is nonzero, and the last reference is outside the new bindings.
+canonicalBindingChecks :: IO ()
+canonicalBindingChecks = do
+  let n = 32768
+      name i = P.showInt i
+      binder i = fixtureBinder i "x"
+      slot = T.SLocalUse . binder
+      lexUse = T.SVar . name
+      readsOf use outer = T.SApp (T.SApp (use 1) (use n)) outer
+      project strict depth =
+        Q.canonicalExpressionWithDepth strict True False False (IM.singleton 0 "outer") False [] id (M.singleton "origin" "outer") depth M.empty 0
+      walk 0 term = term
+      walk k (T.SLam _ _ body) = walk (k - 1) body
+      walk k (T.SLet _ _ body) = walk (k - 1) body
+      walk _ _ = error "wrong canonical binding depth"
+      deep wrap body = do
+        let chain = foldr wrap body [1 .. n]
+        case walk n (project False 9 chain) of
+          T.SApp (T.SApp (T.SVar a) (T.SVar b)) (T.SVar c) ->
+            check "canonical outer, inner and external references" (a == "local:9" && b == "local:32776" && c == "outer")
+          _ -> fail "missing canonical references"
+      lam key = T.SLam key T.Nothing
+      local i = T.SLocalLambda (binder i) T.Nothing
+      rhs = T.SIntLit 1
+      names = readsOf lexUse (T.SVar "origin")
+      slots = readsOf slot (slot 0)
+  let repeated = foldr (\_ -> lam "x") (T.SVar "x") [1 .. n]
+  case walk n (Q.canonicalExpression M.empty 0 M.empty 0 repeated) of
+    T.SVar v -> check "canonical shadowing at depth 32768" (v == "local:32767")
+    _ -> fail "missing innermost reference"
+  deep (lam . name) names
+  deep (\i -> T.SLet (name i) rhs) names
+  deep local slots
+  deep (\i -> T.SLocalLet (binder i) rhs) slots
+
+  let lazy = project False (error "unused depth")
+      unused = errorWithoutStackTrace "binder"
+      origin = T.SVar "origin"
+      readUse (T.SVar v) = P.stringLength v
+      readUse _ = 0
+      first term = do
+        result <- try (evaluate (readUse (walk 2 term)))
+        case result of
+          Left (ErrorCall "binder") -> pure ()
+          _ -> fail "canonical binder must fail first"
+  case lazy (lam unused (local unused rhs)) of
+    T.SLam _ _ (T.SLam _ _ (T.SIntLit 1)) -> pure ()
+    _ -> fail "unused lexical and slot keys"
+  forM_ [lam "x" origin, local 1 (slot 0)] $ \term ->
+    case walk 1 (lazy term) of
+      T.SVar v -> check "outer lookup leaves depth lazy" (v == "outer")
+      _ -> fail "missing outer name"
+  forM_ [False, True] $ \strict -> do
+    let canonical = project strict 9
+    case walk 3 (canonical (lam "origin" (lam "origin" (lam "y" origin)))) of
+      T.SVar v -> check "nearest shadow in the preceding scope" (v == "local:10")
+      _ -> fail "missing shadowed name"
+    first (canonical (lam unused (lam "x" (T.SVar "x"))))
+    first (canonical (local unused (local 1 (slot 1))))
+  first (project True 9 (lam unused (errorWithoutStackTrace "body")))
 
 projectionChecks :: IO ()
 projectionChecks = do
