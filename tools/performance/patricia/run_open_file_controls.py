@@ -169,7 +169,7 @@ def native_negative_controls(H, output, folder, viewer, source, oracle, open_fil
             try:
                 Comparison.compare_frozen_file(oracle, case['files'],
                     dependency_snapshots(H, views, int(match[2])), audited,
-                    (views / 'session.xterm-v6.bin').read_bytes())
+                    (views / 'session.xt-v1.bin').read_bytes(), linked_format='xt-v1')
             except Comparison.ComparisonError as error:
                 H.require('used-name inventory' in str(error),
                           'independent used-name rejection is the intended failure')
@@ -244,7 +244,7 @@ def run_session_files(H, output, record, inputs, binary, producer, source,
     H.require(cases, 'at least one authored case selected')
     reader_inputs = [Comparison.READER_DIRECTORY / name for name in
                      ('artifact_binary_reference.py', 'artifact_binary_typed.py', 'artifact_structure_contract.json')]
-    for path in [*reader_inputs, Path(__file__), HERE / 'open_file_comparison.py',
+    for path in [*reader_inputs, Path(__file__), HERE / 'open_file_comparison.py', HERE / 'c4_typed.py',
                  HERE / 'file_cases.py', FIXTURE, FROZEN]:
         inputs[str(path)] = H.sha(path)
     rows = {'complete': False, 'scope': 'independent frozen semantics and diagnostics; '
@@ -252,6 +252,7 @@ def run_session_files(H, output, record, inputs, binary, producer, source,
             'frozen_reference_revision': FROZEN_REVISION, 'frozen_reference_sha256': inputs[str(FROZEN)],
             'file_cases': [], 'commands': []}
     record['routes']['session'] = rows
+    rows['linked_view'] = 'xt-v1'
     rows['independent_dependency_schema'] = {
         'source_sha256': inputs[str(Comparison.READER_DIRECTORY / 'artifact_binary_typed.py')],
         'active_route': 'current_dependency_decoded',
@@ -383,7 +384,7 @@ def run_session_files(H, output, record, inputs, binary, producer, source,
             H.require(dependencies == [Path(str(builtin) + '.mlfci').read_bytes()],
                       'the actual dependency snapshot is the pinned builtin')
             row['comparison'] = Comparison.compare_frozen_file(expected, cold_files,
-                dependencies, audited, (views / 'session.xterm-v6.bin').read_bytes())
+                dependencies, audited, (views / 'session.xt-v1.bin').read_bytes(), linked_format='xt-v1')
             H.require(row['comparison']['open_wire_schema'] == 8 and
                       row['comparison']['fragment_count'] == fragments,
                       'current schema-8 fixture and complete independent/public fragment inventory')
