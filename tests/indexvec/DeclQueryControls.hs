@@ -378,6 +378,23 @@ packedDepthChecks = do
         T.Just written -> check "streamed and canonical deep keys agree" (P.stringLength raw > 35000 && raw == written)
         T.Nothing -> fail "canonical key rejected"
       T.Nothing -> fail "streamed key rejected"
+  -- Independent lambdas re-enter the named writer at every element without
+  -- making capture avoidance scan a long chain of shadowing binders.
+  let buildWritten headExpr element n =
+        foldr (\i acc -> T.SApp (T.SApp headExpr (element i)) acc) (T.SConstructor "[]") [1 .. n :: P.Int]
+      literal _ = T.SStringLit "x"
+      writtenLiterals = buildWritten (T.SConstructor ":") literal 35000
+      writtenLocals = buildWritten (T.SConstructor ":") (\i -> T.SLocalLambda (binder i) T.Nothing (T.SIntLit 1)) 35000
+      -- A non-constructor head takes the paired application path across a page.
+      paired = buildWritten (T.SVar "f") literal 33
+      encode strict = CG.packedFileOriginWithDepth strict True True True CG.WrittenOrigin loc 0 CG.preparedFieldLimit paired ""
+  case (encode True, encode False) of
+    (T.Just a, T.Just b) -> check "paired applications retain ordinary bytes" (a == b)
+    _ -> fail "paired applications rejected"
+  forM_ [(CG.WrittenOrigin, writtenLiterals), (scope, writtenLiterals), (CG.WrittenOrigin, writtenLocals)] $ \(originScope, body) ->
+    case CG.packedFileOriginFor True True True originScope loc 0 CG.preparedFieldLimit body "" of
+      T.Just written -> check "deep ordinary fallback stays flat" (P.stringLength written > 35000)
+      T.Nothing -> fail "deep ordinary fallback rejected"
 
 projectionChecks :: IO ()
 projectionChecks = do
