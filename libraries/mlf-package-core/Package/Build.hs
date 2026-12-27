@@ -2849,9 +2849,12 @@ checkedCrateInputs b identity entry modules dependencies noPrelude = do
               )
       )
       dependencies
-  let checkedInputs =
+  noInc <- nonIncrementalCrateMode b
+  let baseInputs =
         info
           [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
+      checkedInputs =
+        if noInc then J.set "incremental" (J.Boolean False) baseInputs else baseInputs
   ioReturn (ordered, checkedInputs)
 
 -- Bind the check to this target even when the retained object is a cache hit.
@@ -2874,16 +2877,36 @@ verifyCheckedTarget b pkg identity inputs receipt = do
   O.require (J.equal inputs (J.get "inputs" stamp) && J.equal (J.get "files" stamp) (J.get "files" receipt)) "checked target inputs changed"
 
 -- Hash the actual copies. Source digests may already be cached.
-stageCheckedTarget :: J.Json -> String -> IO ()
-stageCheckedTarget receipt work =
+stageCheckedTarget :: Bool -> J.Json -> String -> IO ()
+stageCheckedTarget noInc receipt work = do
+  let files = J.get "files" receipt
+      expectQueries = S.not noInc
+  O.require (J.has "unit.queries" files == expectQueries) "checked target query report mode mismatch"
+  let names =
+        if expectQueries
+          then ["unit.mlfci", "unit.mlfco", "unit.queries"]
+          else ["unit.mlfci", "unit.mlfco"]
   S.mapM_
     ( \name -> do
         let dest = work ++ "/" ++ name
         O.copy (artifactPath receipt ++ "/" ++ name) dest
         actual <- fileDigest dest
-        O.require (J.equal (J.str actual) (J.get name (J.get "files" receipt))) ("checked target changed: " ++ name)
+        O.require (J.equal (J.str actual) (J.get name files)) ("checked target changed: " ++ name)
     )
-    ["unit.mlfci", "unit.mlfco", "unit.queries"]
+    names
+
+nonIncrementalCrateMode :: Builder -> IO Bool
+nonIncrementalCrateMode b =
+  if J.has "incremental" (config b) && S.not (J.getBool "incremental" True (config b))
+    then ioReturn True
+    else do
+      setting <- getEnv "MLF_INCREMENTAL"
+      if eqString setting "0"
+        then ioReturn True
+        else
+          if eqString setting "" || eqString setting "1"
+            then ioReturn False
+            else O.fatal ("invalid MLF_INCREMENTAL value (expected 0 or 1): " ++ setting)
 
 compileCrateResultWithLibraryStep = compileCrateStep Nothing
 
@@ -2905,6 +2928,7 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                   then generated
                   else J.set "native-plan" (J.Array (S.map nativeChoiceKey rows)) generated
               )
+        noInc <- nonIncrementalCrateMode b
         let queries =
               ( cacheDirectory b
                   ++ ( "/.queries/"
@@ -2917,7 +2941,7 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                          ++ (J.getText "sha256" "" (J.get "compiler" (tools b)) ++ "/unit")
                      )
               )
-        O.mkdir queries
+        if noInc then ioReturn () else O.mkdir queries
         O.mkdir (O.parent builtin)
         let buildAction work =
               StepIO
@@ -2940,12 +2964,13 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                               queries,
                               builtin
                             ]
+                    let extraInc = if noInc && S.not (S.isJust checkedTarget) then ["--no-incremental"] else []
                     rootArgs <- case checkedTarget of
                       Nothing -> do
                         writeFile (work ++ "/crate.spec") spec
-                        ioReturn [work ++ "/crate.spec", "-o", work ++ "/unit"]
+                        ioReturn (S.append extraInc [work ++ "/crate.spec", "-o", work ++ "/unit"])
                       Just receipt -> do
-                        stageCheckedTarget receipt work
+                        stageCheckedTarget noInc receipt work
                         ioReturn ["--interface", work ++ "/unit.mlfci"]
                     let compileStep =
                           case codegenIdentity of
@@ -3012,11 +3037,33 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                                       present <- fileExists (work ++ ("/unit" ++ extension))
                                       O.require present ("compiler did not produce crate artifact " ++ extension)
                                 )
-                                (O.words ".mlfci .mlfco .queries")
+                                (O.words ".mlfci .mlfco")
+                              hasQueries <- fileExists (work ++ "/unit.queries")
+                              O.require
+                                (hasQueries == S.not noInc)
+                                ( if noInc
+                                    then "non-incremental compilation unexpectedly produced .queries"
+                                    else "compiler did not produce crate artifact .queries"
+                                )
                               evictCachePrefix b (O.parent builtin)
                               saveCrateClosureWith b work dependencies
-                              detailed <- J.read (work ++ "/unit.queries")
-                              J.write (work ++ "/unit.query-summary.json") (crateQuerySummary detailed)
+                              if hasQueries
+                                then do
+                                  detailed <- J.read (work ++ "/unit.queries")
+                                  J.write (work ++ "/unit.query-summary.json") (crateQuerySummary detailed)
+                                else
+                                  J.write
+                                    (work ++ "/unit.query-summary.json")
+                                    ( info
+                                        [ ("format", J.num 1),
+                                          ("crate", J.str identity),
+                                          ("incremental", J.Boolean False),
+                                          ("query_tracking", J.str "disabled"),
+                                          ("inferred_groups", J.num 0),
+                                          ("reused_groups", J.num 0),
+                                          ("group_count", J.num 0)
+                                        ]
+                                    )
                               if S.isJust checkedTarget then ioReturn () else O.remove (work ++ "/crate.spec")
                               ioReturn (StepDone ())
                           )
@@ -3053,7 +3100,18 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                           (J.Boolean reused)
                           ( J.set
                               "cache_source"
-                              (J.str (if reused then "crate-artifact" else if S.isJust checkedTarget then "checked-target" else "inference-queries"))
+                              ( J.str
+                                  ( if reused
+                                      then "crate-artifact"
+                                      else
+                                        if S.isJust checkedTarget
+                                          then "checked-target"
+                                          else
+                                            if S.not (J.getBool "incremental" True saved)
+                                              then "non-incremental"
+                                              else "inference-queries"
+                                  )
+                              )
                               current
                           )
                   let validationNow =
@@ -3076,9 +3134,13 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                                   else validation
                               )
                           )
+                  let queryReportPath =
+                        if J.has "unit.queries" (J.get "files" result)
+                          then artifact ++ "/unit.queries"
+                          else ""
                   let row =
                         info
-                          [("crate", J.str identity), ("outer_cached", J.Boolean reused), ("metadata", J.str (artifact ++ "/unit.mlfci")), ("query_report", J.str (artifact ++ "/unit.queries")), ("queries", queriesNow), ("validation_report", J.str (artifact ++ "/unit.validation.json")), ("validation", validationNow)]
+                          [("crate", J.str identity), ("outer_cached", J.Boolean reused), ("metadata", J.str (artifact ++ "/unit.mlfci")), ("query_report", J.str queryReportPath), ("queries", queriesNow), ("validation_report", J.str (artifact ++ "/unit.validation.json")), ("validation", validationNow)]
                   record b "crates" row
                   ioReturn
                     ( StepDone

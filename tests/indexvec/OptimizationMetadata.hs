@@ -1358,6 +1358,87 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
   need "failing plan step must return Left" (case failRes of T.Left _ -> True; T.Right _ -> False)
   afterExists <- doesFileExist (H.unpack afterFailPrefix ++ ".mlfci")
   need "failing plan step must not compile later steps" (not afterExists)
+  -- 8. NonIncremental mode produces byte-identical .mlfci/.mlfco without creating
+  --    .queries or touching query cache directories, and rejects verifyAll conflict.
+  let noIncDepCache = dir ++ "/blocked-dep-cache"
+      noIncRootCache = dir ++ "/blocked-root-cache"
+      noIncDepSpec = path "noinc-dep.spec"
+      noIncRootSpec = path "noinc-root.spec"
+      noIncPlan = path "noinc.plan"
+  -- Put regular files at the query cache paths so any accidental mkdir fails.
+  writeFile noIncDepCache "not-a-directory"
+  writeFile noIncRootCache "not-a-directory"
+  writeSpec noIncDepSpec "dep/0.1.0/library" "Dep" depSrc [preludeFile] (H.literal noIncDepCache)
+  writeSpec noIncRootSpec "root/0.1.0/library" "Root" rootSrc [preludeFile, path "dep.mlfci"] (H.literal noIncRootCache)
+  P.writeFile noIncPlan $ Separate.pack ["MLF-CRATE-PLAN-1", Separate.pack [Separate.pack [noIncDepSpec, depPrefix]]]
+  forM_ ["dep.mlfci", "dep.mlfco", "dep.queries", "root.mlfci", "root.mlfco", "root.queries"] $ \f ->
+    removeIfExists (dir ++ "/" ++ f)
+  removeDirIfExists depCache
+  removeDirIfExists rootCache
+  succeed (Session.compileSpecFileUsingMode Session.NonIncremental False noInstall noIncDepSpec depPrefix)
+  succeed (Session.compileSpecFileUsingMode Session.NonIncremental False noInstall noIncRootSpec rootPrefix)
+  depNoIncCi <- succeed (Storage.readRaw (path "dep.mlfci"))
+  depNoIncCo <- succeed (Storage.readRaw (path "dep.mlfco"))
+  rootNoIncCi <- succeed (Storage.readRaw (path "root.mlfci"))
+  rootNoIncCo <- succeed (Storage.readRaw (path "root.mlfco"))
+  sameArtifacts "dep standalone incremental vs NonIncremental" depBase (depNoIncCi, depNoIncCo, depNoIncCi)
+  sameArtifacts "root standalone incremental vs NonIncremental" rootBase (rootNoIncCi, rootNoIncCo, rootNoIncCi)
+  forM_ ["dep.queries", "root.queries"] $ \qf -> do
+    exists <- doesFileExist (dir ++ "/" ++ qf)
+    need (qf ++ " must not be created in NonIncremental standalone mode") (not exists)
+  forM_ ["dep.mlfci", "dep.mlfco", "root.mlfci", "root.mlfco"] $ \f ->
+    removeIfExists (dir ++ "/" ++ f)
+  sessionNoInc <- succeed (Session.loadPlanWithMode Session.NonIncremental False False noInstall noIncPlan)
+  need "loadPlanWithMode NonIncremental False must not retain CrateObjects" (M.null (Session.sessionObjects sessionNoInc))
+  _ <- succeed (Session.compileInSessionWithMode Session.NonIncremental sessionNoInc False noInstall noIncRootSpec rootPrefix)
+  depPlanNoIncCi <- succeed (Storage.readRaw (path "dep.mlfci"))
+  depPlanNoIncCo <- succeed (Storage.readRaw (path "dep.mlfco"))
+  rootPlanNoIncCi <- succeed (Storage.readRaw (path "root.mlfci"))
+  rootPlanNoIncCo <- succeed (Storage.readRaw (path "root.mlfco"))
+  sameArtifacts "dep planned NonIncremental vs baseline" depBase (depPlanNoIncCi, depPlanNoIncCo, depPlanNoIncCi)
+  sameArtifacts "root planned NonIncremental vs baseline" rootBase (rootPlanNoIncCi, rootPlanNoIncCo, rootPlanNoIncCi)
+  forM_ ["dep.queries", "root.queries"] $ \qf -> do
+    exists <- doesFileExist (dir ++ "/" ++ qf)
+    need (qf ++ " must not be created in NonIncremental planned mode") (not exists)
+  expectLeft
+    "NonIncremental + verifyAll conflict in loadPlanWithMode"
+    "--no-incremental cannot be combined with -Zincremental-verify-ich"
+    (Session.loadPlanWithMode Session.NonIncremental False True noInstall noIncPlan)
+  expectLeft
+    "NonIncremental + verifyAll conflict in compileSpecFileUsingMode"
+    "--no-incremental cannot be combined with -Zincremental-verify-ich"
+    (Session.compileSpecFileUsingMode Session.NonIncremental True noInstall noIncDepSpec depPrefix)
+  expectLeft
+    "resolveIncrementalMode CLI conflict"
+    "--no-incremental cannot be combined with -Zincremental-verify-ich"
+    (Session.resolveIncrementalMode True True)
+  -- P2-1: Overwriting an existing incremental prefix with NonIncremental without
+  -- pre-cleaning removes the stale PREFIX.queries only after publication succeeds,
+  -- and rejects a directory at PREFIX.queries before publishing artifacts.
+  succeed (Session.compileSpecFileUsingInstaller False noInstall depSpec depPrefix)
+  staleBefore <- doesFileExist (dir ++ "/dep.queries")
+  need "incremental compile must create dep.queries before NonIncremental overwrite" staleBefore
+  succeed (Session.compileSpecFileUsingMode Session.NonIncremental False noInstall noIncDepSpec depPrefix)
+  staleAfter <- doesFileExist (dir ++ "/dep.queries")
+  need "NonIncremental overwrite must remove stale dep.queries" (not staleAfter)
+  depOverwriteCi <- succeed (Storage.readRaw (path "dep.mlfci"))
+  depOverwriteCo <- succeed (Storage.readRaw (path "dep.mlfco"))
+  sameArtifacts "dep NonIncremental overwrite vs baseline" depBase (depOverwriteCi, depOverwriteCo, depOverwriteCi)
+  let dirQueriesPrefix = path "dir-queries-dep"
+  createDirectory (dir ++ "/dir-queries-dep.queries")
+  expectLeft
+    "NonIncremental directory at PREFIX.queries fails closed"
+    ("stale query report path is a directory: " ++ dir ++ "/dir-queries-dep.queries")
+    (Session.compileSpecFileUsingMode Session.NonIncremental False noInstall noIncDepSpec dirQueriesPrefix)
+  dirQueriesStillDir <- doesDirectoryExist (dir ++ "/dir-queries-dep.queries")
+  dirQueriesCi <- doesFileExist (dir ++ "/dir-queries-dep.mlfci")
+  dirQueriesCo <- doesFileExist (dir ++ "/dir-queries-dep.mlfco")
+  need "directory at PREFIX.queries must remain intact and block publication" (dirQueriesStillDir && not dirQueriesCi && not dirQueriesCo)
+  -- P2-2: A RetainedSession opened by loadPlanWithMode NonIncremental can still
+  -- execute a subsequent incremental compileInSession without an empty compiler digest.
+  _ <- succeed (Session.compileInSessionWithMode Session.Incremental sessionNoInc False noInstall rootSpec rootPrefix)
+  rootAfterMixedQueries <- doesFileExist (dir ++ "/root.queries")
+  need "Incremental compileInSession on NonIncremental retained session must emit root.queries" rootAfterMixedQueries
 
 -- The cache consumes a header and a digest, independent of lowering. Use a
 -- minimal LC_BUILD_VERSION object and inject generation failures on hits.

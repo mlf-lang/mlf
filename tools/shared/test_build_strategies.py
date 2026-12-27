@@ -22,7 +22,17 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def base_env(*, drop=(), **overrides):
+    env = {k: v for k, v in os.environ.items() if k != 'MLF_INCREMENTAL'}
+    for key in drop:
+        env.pop(key, None)
+    env.update(overrides)
+    return env
+
+
 def run(argv, directory, *, success=True, stdin=b'', env=None):
+    if env is None:
+        env = base_env()
     result = subprocess.run(list(map(str, argv)), cwd=directory, input=stdin, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     if (result.returncode == 0) != success:
@@ -120,7 +130,7 @@ def compile_case(compiler, plan, layout, schedule, link, backend='llvm'):
 
 
 
-def check_rejections(compiler, manager, plans, output):
+def check_rejections(compiler, manager, plans, output, backend='llvm'):
     # Test-target profiles use the same manifest check as executable profiles.
     target = {'main': 'Main.emlf', 'stdout': '42\n'}
     path = manifest(output / 'profiles', 'profiles', tests={'hello': target})
@@ -209,6 +219,179 @@ def check_rejections(compiler, manager, plans, output):
     finally:
         edited.write_bytes(prior_source)
     require(preserved.read_bytes() == b'previous successful output', 'stale plan replaced the old executable')
+
+    # Full `--plan` + `--execute-dag` + `Package/Build.hs` end-to-end under `--no-incremental` and `MLF_INCREMENTAL=0`,
+    # plus P1-1 (`--plan -o --no-incremental`), P1-3 (`--execute-dag` reserved flags in any position),
+    # and P1-4 same-cache bidirectional mode switching (`--no-incremental` <-> default incremental).
+    clean_env = base_env()
+    env_noinc = base_env(MLF_INCREMENTAL='0')
+    for bad_plan_argv, expect_err in (
+        ([compiler, 'build', '--plan', plans['multi'], '--target', 'hello', '-o', '--no-incremental'],
+         b'reserved build option value'),
+        ([compiler, 'build', '--plan', plans['multi'], '--target', 'hello', '-o', '-Zincremental-verify-ich'],
+         b'reserved build option value'),
+        ([compiler, 'build', '--no-incremental', '--execute-dag', 'ctx.json', 'inv', 'res.json', 'rep.json'],
+         b'not supported with --execute-dag'),
+        ([compiler, 'build', '--execute-dag', '--no-incremental', 'inv', 'res.json', 'rep.json'],
+         b'not supported with --execute-dag'),
+        ([compiler, 'build', '--execute-dag', 'ctx.json', '--no-incremental', 'res.json', 'rep.json'],
+         b'not supported with --execute-dag'),
+        ([compiler, 'build', '--execute-dag', 'ctx.json', 'inv', '--no-incremental', 'rep.json'],
+         b'not supported with --execute-dag'),
+        ([compiler, 'build', '--execute-dag', 'ctx.json', 'inv', 'res.json', '--no-incremental'],
+         b'not supported with --execute-dag'),
+        ([compiler, 'build', '--execute-dag', 'ctx.json', 'inv', 'res.json', '-Zincremental-verify-ich'],
+         b'not supported with --execute-dag'),
+        ([compiler, 'build', '--execute-dag', 'ctx.json', 'inv', '-Zincremental-verify-ich', 'rep.json'],
+         b'not supported with --execute-dag'),
+    ):
+        rej_p = run(bad_plan_argv, output, success=False, env=clean_env)
+        require(expect_err in rej_p.stderr, f'expected {expect_err!r} for {bad_plan_argv}, got {rej_p.stderr!r}')
+        require(not (output / '--no-incremental').exists() and not (output / '-Zincremental-verify-ich').exists(),
+                f'rejected plan command created reserved-flag output: {bad_plan_argv}')
+
+    for label, extra_args, env in (
+        ('plan-cli-noinc', ['--no-incremental'], clean_env),
+        ('plan-env-noinc', [], env_noinc),
+    ):
+        pcase = output / label
+        pcase.mkdir()
+        pexe = pcase / 'hello'
+        pbuild = pcase / 'work'
+        pcache = pcase / 'cache'
+        preport = pcase / 'report.json'
+        run([compiler, 'build', *extra_args, '--plan', plans['multi'], '--target', 'hello',
+             '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
+             '--build-dir', pbuild, '--cache-dir', pcache, '--build-report', preport, '-o', pexe],
+            pcase, env=env)
+        prog = run([pexe], pcase, env=clean_env)
+        require((prog.stdout, prog.stderr) == (b'42\n', b''), f'{label}: wrong executable output')
+        obs = json.loads(preport.read_bytes())
+        require(obs.get('complete') is True, f'{label}: build report not complete')
+        require(not list(pcache.rglob('query-graph-v3')), f'{label}: unexpected query-graph-v3 created')
+        require(not list(pcache.rglob('*.mlfqr')), f'{label}: unexpected .mlfqr created')
+        require(not list(pcache.rglob('unit.queries')), f'{label}: unexpected unit.queries created')
+
+    # P1-4: Same shared cache directory switching non-incremental -> default incremental -> non-incremental
+    # under `--plan --schedule fused` (exercises library + fused root `crates` key isolation and `query_report`).
+    shared_case = output / 'plan-shared-cache-switch'
+    shared_case.mkdir()
+    shared_cache = shared_case / 'shared-cache'
+    for step_name, extra_args, link_mode, expect_queries in (
+        ('step1-noinc-native', ['--no-incremental'], 'native', False),
+        ('step2-inc-native', [], 'native', True),
+        ('step3-inc-ir', [], 'ir', True),
+        ('step4-noinc-ir', ['--no-incremental'], 'ir', False),
+    ):
+        s_exe = shared_case / f'{step_name}-hello'
+        s_build = shared_case / f'{step_name}-work'
+        s_rep = shared_case / f'{step_name}-report.json'
+        run([compiler, 'build', *extra_args, '--plan', plans['multi'], '--target', 'hello',
+             '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', link_mode,
+             '--build-dir', s_build, '--cache-dir', shared_cache, '--build-report', s_rep, '-o', s_exe],
+            shared_case, env=clean_env)
+        require(run([s_exe], shared_case, env=clean_env).stdout == b'42\n', f'{step_name}: wrong output')
+        s_obs = json.loads(s_rep.read_bytes())
+        require(s_obs.get('complete') is True, f'{step_name}: incomplete build report')
+        crate_rows = s_obs.get('crates', [])
+        require(bool(crate_rows), f'{step_name}: missing crates rows in build report')
+        for row in crate_rows:
+            qr = row.get('query_report', '')
+            if expect_queries:
+                require(bool(qr) and Path(qr).is_file(),
+                        f'{step_name}: default incremental build must produce existing query_report, got {row!r}')
+            else:
+                require(qr == '',
+                        f'{step_name}: non-incremental build must report empty query_report, got {row!r}')
+                meta_parent = Path(row['metadata']).parent
+                require(not (meta_parent / 'unit.queries').exists(),
+                        f'{step_name}: non-incremental artifact must not contain unit.queries')
+
+    # P2-1: Real `--schedule split` cold multi-module `target_checks` fixture under direct backend (`mlf-ncg`):
+    # exercises `target_checks` emission, `target_checks` hit + root target object miss, and shared-cache
+    # mode switching (`MLF_INCREMENTAL=0` -> default incremental) without cross-mode key collisions.
+    if backend == 'mlf-ncg':
+        tc_case = output / 'split-target-checks-switch'
+        tc_case.mkdir()
+        exe = '.exe' if sys.platform == 'win32' else ''
+        manifest(tc_case / 'library', 'tc-lib', library={'modules': {'TcLib': 'TcLib.emlf'}})
+        (tc_case / 'library' / 'TcLib.emlf').write_text('module TcLib (baseVal) where\nbaseVal = 40\n')
+        tc_root = manifest(
+            tc_case / 'app', 'tc-app',
+            dependencies={'tc-lib': {'path': '../library'}},
+            executables={'hello': {'main': 'Main.emlf', 'modules': {'Helper': 'Helper.emlf'}}},
+        )
+        (tc_case / 'app' / 'Helper.emlf').write_text('module Helper (bump) where\nbump x = addInt x 2\n')
+        (tc_case / 'app' / 'Main.emlf').write_text(
+            'module Main where\nimport TcLib (baseVal)\nimport Helper (bump)\nmain = printInt (bump baseVal)\n'
+        )
+        run([manager, '--manifest', tc_root, '--offline', 'lock'], tc_case, env=clean_env)
+        tc_cache = tc_case / 'shared-cache'
+        tc_common = [manager, '--manifest', tc_root, '--compiler', compiler, '--offline', '--jobs', '2',
+                     '--backend=mlf-ncg', '--locked', '--cache-dir', tc_cache]
+        tc_noinc_env = base_env(drop=('MLF_BUILD_RUNNER',), MLF_INCREMENTAL='0')
+        tc_inc_env = base_env(drop=('MLF_BUILD_RUNNER',))
+
+        # Step 1: Cold non-incremental split build triggers `pipelineColdTargets` and emits `target_checks`.
+        b_tc1 = tc_case / 'build-noinc-cold'
+        run([*tc_common, '--build-dir', b_tc1, 'build',
+             '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native', '--target', 'hello'],
+            tc_case, env=tc_noinc_env)
+        require(run([b_tc1 / f'bin/hello{exe}'], tc_case, env=clean_env).stdout == b'42\n', 'split-tc step1 wrong output')
+        rep_tc1 = json.loads((b_tc1 / 'build-report.json').read_bytes())
+        require(rep_tc1['complete'] is True
+                and rep_tc1['scheduler'][0].get('execution') == 'in-process-concurrent',
+                f'split-tc step1 did not use in-process-concurrent: {rep_tc1.get("scheduler")}')
+        tcs1 = rep_tc1.get('target_checks', [])
+        require(len(tcs1) == 1 and tcs1[0].get('outer_cached') is False and tcs1[0].get('query_report') == ''
+                and tcs1[0].get('queries', {}).get('cache_source') == 'non-incremental',
+                f'split-tc step1 expected cold non-incremental target_checks, got {tcs1!r}')
+        tc1_dir = Path(tcs1[0]['metadata']).parent
+        require(not (tc1_dir / 'unit.queries').exists(), 'split-tc step1 non-incremental target_check wrote unit.queries')
+
+        # Step 2: Evict only the root target object entry (and `.queries` dir so cold speculation runs again)
+        # while retaining the cached `target_checks` artifact -> `target_checks` HIT + root target MISS.
+        root_rows1 = [r for r in rep_tc1.get('crates', []) if r.get('crate') == 'tc-app/0.1.0/target-hello']
+        require(len(root_rows1) == 1, f'split-tc step1 missing root crate row: {rep_tc1.get("crates")}')
+        root1_dir = Path(root_rows1[0]['metadata']).parent
+        require(root1_dir != tc1_dir, 'split-tc target_check and target object must use distinct cache entries')
+        shutil.rmtree(root1_dir)
+        if (tc_cache / '.queries').exists():
+            shutil.rmtree(tc_cache / '.queries')
+        b_tc2 = tc_case / 'build-noinc-check-hit'
+        run([*tc_common, '--build-dir', b_tc2, 'build',
+             '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native', '--target', 'hello'],
+            tc_case, env=tc_noinc_env)
+        require(run([b_tc2 / f'bin/hello{exe}'], tc_case, env=clean_env).stdout == b'42\n', 'split-tc step2 wrong output')
+        rep_tc2 = json.loads((b_tc2 / 'build-report.json').read_bytes())
+        tcs2 = rep_tc2.get('target_checks', [])
+        root_rows2 = [r for r in rep_tc2.get('crates', []) if r.get('crate') == 'tc-app/0.1.0/target-hello']
+        require(len(tcs2) == 1 and tcs2[0].get('outer_cached') is True and tcs2[0].get('query_report') == ''
+                and tcs2[0].get('queries', {}).get('cache_source') == 'crate-artifact'
+                and tcs2[0].get('queries', {}).get('incremental') is False
+                and tcs2[0].get('queries', {}).get('query_tracking') == 'disabled',
+                f'split-tc step2 expected cached non-incremental target_checks hit, got {tcs2!r}')
+        require(len(root_rows2) == 1 and root_rows2[0].get('outer_cached') is False and root_rows2[0].get('query_report') == '',
+                f'split-tc step2 expected root object miss after eviction, got {root_rows2!r}')
+
+        # Step 3: Switch same shared cache to default incremental (removing `.queries` so `pipelineColdTargets` runs)
+        # -> isolated key misses non-incremental `target_checks` and writes real `query_report` on disk.
+        if (tc_cache / '.queries').exists():
+            shutil.rmtree(tc_cache / '.queries')
+        b_tc3 = tc_case / 'build-inc-after-noinc'
+        run([*tc_common, '--build-dir', b_tc3, 'build',
+             '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native', '--target', 'hello'],
+            tc_case, env=tc_inc_env)
+        require(run([b_tc3 / f'bin/hello{exe}'], tc_case, env=clean_env).stdout == b'42\n', 'split-tc step3 wrong output')
+        rep_tc3 = json.loads((b_tc3 / 'build-report.json').read_bytes())
+        tcs3 = rep_tc3.get('target_checks', [])
+        require(len(tcs3) == 1 and tcs3[0].get('outer_cached') is False
+                and bool(tcs3[0].get('query_report')) and Path(tcs3[0]['query_report']).is_file(),
+                f'split-tc step3 default incremental target_checks must miss non-incremental cache and write query_report, got {tcs3!r}')
+        for row in rep_tc3.get('crates', []):
+            qr = row.get('query_report', '')
+            require(bool(qr) and Path(qr).is_file(),
+                    f'split-tc step3 default incremental crate must have existing query_report, got {row!r}')
 
 
 def check_transport_receipts(manager, case, root, bundle, pins):
@@ -477,10 +660,9 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
 
     # 5a. Independent COLD parallel -j 2 --schedule fused with MLF_BUILD_RUNNER unset
     #     -> deterministically hits pipelined in-process-concurrent (13 jobs: 12 + native-prelude-shared-lib).
-    clean_fused_env = dict(os.environ)
-    clean_fused_env.pop('MLF_BUILD_RUNNER', None)
+    clean_fused_env = base_env(drop=('MLF_BUILD_RUNNER',))
     real_runner_fused = Path(os.environ.get('MLF_BUILD_RUNNER') or str(manager.parent / f'mlf-build-runner{exe}'))
-    explicit_fused_env = dict(os.environ, MLF_BUILD_RUNNER=str(real_runner_fused))
+    explicit_fused_env = base_env(MLF_BUILD_RUNNER=str(real_runner_fused))
     expected_native_id = 'native-' + lib_jobs[0]['id'][len('library-'):]
     expected_pipelined_ids = []
     for jid in cold_job_ids:
@@ -675,7 +857,7 @@ def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
                 'PY\n'
             )
             tamper_runner.chmod(tamper_runner.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            tamper_env = dict(os.environ, MLF_BUILD_RUNNER=str(tamper_runner))
+            tamper_env = base_env(MLF_BUILD_RUNNER=str(tamper_runner))
             rej = run([manager, '--manifest', root, '--compiler', compiler, '--offline',
                        '--jobs', jobs_arg, *extra_args, *backend_args, '--locked',
                        '--cache-dir', case / f'tamper-cache-{mode}', '--build-dir', b_timeout,
@@ -1085,6 +1267,213 @@ def check_checked_plan_steps(compiler, work):
             and not Path(f'{root_fail_pre}.mlfci').exists(),
             'failing step in checked plan did not abort before subsequent steps and root')
 
+    # 7. Wave 2A `--no-incremental` / `MLF_INCREMENTAL=0`: exact `.mlfci`/`.mlfco` byte parity,
+    #    zero `.queries` and zero query-graph directory/lock creation, CLI > env precedence,
+    #    delete-source + delete-cache standalone `--run-crate` & `--emit object --interface`,
+    #    and fail-closed conflict / duplicate / invalid-env controls.
+    clean_env = base_env()
+    env_noinc = base_env(MLF_INCREMENTAL='0')
+    env_inc = base_env(MLF_INCREMENTAL='1')
+    env_bad = base_env(MLF_INCREMENTAL='false')
+
+    require(b'--no-incremental' in tools_help and b'MLF_INCREMENTAL=0' in tools_help,
+            'emlf --help tools must document --no-incremental and MLF_INCREMENTAL=0')
+
+    # Put regular files where query caches would live to prove --no-incremental never touches them.
+    noinc_dir = work / 'noinc'
+    noinc_dir.mkdir()
+    nb_pre, nm_pre, na_pre = noinc_dir / 'base', noinc_dir / 'mid', noinc_dir / 'app'
+    nb_blk, nm_blk, na_blk = noinc_dir / 'base-q-file', noinc_dir / 'mid-q-file', noinc_dir / 'app-q-file'
+    for blk in (nb_blk, nm_blk, na_blk):
+        blk.write_text('blocked-cache-sentinel', encoding='utf-8')
+    nb_spec, nm_spec, na_spec = noinc_dir / 'base.spec', noinc_dir / 'mid.spec', noinc_dir / 'app.spec'
+    write_spec(nb_spec, 'p0-base/0.1.0/library', '', [('Base', base_src)], [], nb_blk, builtin_prefix)
+    write_spec(nm_spec, 'p0-mid/0.1.0/library', '', [('Mid', mid_src)], [f'{posix(nb_pre)}.mlfci'], nm_blk, builtin_prefix)
+    write_spec(na_spec, 'p0-app/0.1.0/target-main', 'Main', [('Main', app_src)], [f'{posix(nm_pre)}.mlfci'], na_blk, builtin_prefix)
+    noinc_plan = noinc_dir / 'build.plan'
+    noinc_plan.write_text(
+        pack(['MLF-CRATE-PLAN-1', pack([pack([posix(nb_spec), posix(nb_pre)]),
+                                        pack([posix(nm_spec), posix(nm_pre)])])]),
+        encoding='utf-8',
+    )
+
+    def clear_noinc():
+        for pre in (nb_pre, nm_pre, na_pre):
+            for ext in ('.mlfci', '.mlfco', '.queries', '.query-profile'):
+                p = Path(f'{pre}{ext}')
+                if p.exists():
+                    p.unlink()
+
+    def verify_noinc_outputs(label):
+        pairs = ((base_pre, nb_pre), (mid_pre, nm_pre), (app_pre, na_pre))
+        for ref_pre, got_pre in pairs:
+            require(not Path(f'{got_pre}.queries').exists(),
+                    f'{label}: unexpected .queries written at {got_pre}.queries')
+            for ext in ('.mlfci', '.mlfco'):
+                got_path = Path(f'{got_pre}{ext}')
+                require(got_path.is_file(), f'{label}: missing {got_path}')
+                ref_rel = Path(f'{ref_pre}{ext}').relative_to(work).as_posix()
+                got_sha = hashlib.sha256(got_path.read_bytes()).hexdigest()
+                # Note: mid/app embed upstream .mlfci path strings, so verify exact bytes on base
+                # and verify at identical base_pre/mid_pre/app_pre paths below.
+                if ref_pre == base_pre:
+                    require(got_sha == cold_standalone[ref_rel], f'{label}: base {ext} hash mismatch')
+        for blk in (nb_blk, nm_blk, na_blk):
+            require(blk.is_file() and blk.read_text(encoding='utf-8') == 'blocked-cache-sentinel',
+                    f'{label}: cache path was unexpectedly modified: {blk}')
+
+    # 7a. Blocked cache paths prove zero QueryGraph/mkdir/lock touches across CLI + env variants.
+    for label, argv, env in (
+        ('steps --no-incremental prefix', [compiler, 'build', '--emit', 'checked', '--no-incremental', '--steps', noinc_plan, na_spec, '-o', na_pre], clean_env),
+        ('steps --no-incremental mid', [compiler, 'build', '--emit', 'checked', '--steps', noinc_plan, '--no-incremental', na_spec, '-o', na_pre], clean_env),
+        ('steps --no-incremental suffix', [compiler, 'build', '--emit', 'checked', '--steps', noinc_plan, na_spec, '-o', na_pre, '--no-incremental'], clean_env),
+        ('build --no-incremental --emit', [compiler, 'build', '--no-incremental', '--emit', 'checked', '--steps', noinc_plan, na_spec, '-o', na_pre], clean_env),
+        ('steps MLF_INCREMENTAL=0', [compiler, 'build', '--emit', 'checked', '--steps', noinc_plan, na_spec, '-o', na_pre], env_noinc),
+        ('CLI --no-incremental overrides MLF_INCREMENTAL=1', [compiler, 'build', '--emit', 'checked', '--no-incremental', '--steps', noinc_plan, na_spec, '-o', na_pre], env_inc),
+    ):
+        clear_noinc()
+        run(argv, work, env=env)
+        verify_noinc_outputs(label)
+
+    # 7b. Identical-path 6/6 `.mlfci`/`.mlfco` byte parity vs cold_standalone (standalone & --steps).
+    for label, mode_cmds, env in (
+        ('standalone --no-incremental',
+         [[compiler, 'build', '--emit', 'checked', '--no-incremental', base_spec, '-o', base_pre],
+          [compiler, 'build', '--emit', 'checked', mid_spec, '-o', mid_pre, '--no-incremental'],
+          [compiler, 'build', '--no-incremental', '--emit', 'checked', app_spec, '-o', app_pre]],
+         clean_env),
+        ('steps --no-incremental identical paths',
+         [[compiler, 'build', '--emit', 'checked', '--no-incremental', '--steps', plan_file, app_spec, '-o', app_pre]],
+         clean_env),
+        ('steps MLF_INCREMENTAL=0 identical paths',
+         [[compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre]],
+         env_noinc),
+    ):
+        clean_outputs(clear_caches=True)
+        for cmd in mode_cmds:
+            run(cmd, work, env=env)
+        for qd in query_dirs:
+            require(not qd.exists(), f'{label}: query cache directory must not be created: {qd}')
+        for pre in (base_pre, mid_pre, app_pre):
+            require(not Path(f'{pre}.queries').exists(), f'{label}: unexpected {pre}.queries')
+            for ext in ('.mlfci', '.mlfco'):
+                rel = Path(f'{pre}{ext}').relative_to(work).as_posix()
+                got_sha = hashlib.sha256(Path(f'{pre}{ext}').read_bytes()).hexdigest()
+                require(got_sha == cold_standalone[rel], f'{label}: {rel} bytes differ from incremental cold baseline')
+
+    # 7c. CLI `-Zincremental-verify-ich` overrides `MLF_INCREMENTAL=0` and runs incremental mode.
+    clean_outputs(clear_caches=True)
+    run([compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre],
+        work, env=env_noinc)
+    for pre in (base_pre, mid_pre, app_pre):
+        require(Path(f'{pre}.queries').is_file(), f'-Zincremental-verify-ich under MLF_INCREMENTAL=0 must emit {pre}.queries')
+    for qd in query_dirs:
+        require((qd / 'query-graph-v3' / 'CURRENT').is_file(),
+                f'-Zincremental-verify-ich under MLF_INCREMENTAL=0 must publish query graph in {qd}')
+
+    # 7d. Fail-closed negative controls: conflict with -Zincremental-verify-ich, duplicate, bad position, invalid env.
+    clean_outputs(clear_caches=True)
+    for bad_argv, env, expect_sub in (
+        ([compiler, 'build', '--emit', 'checked', '--no-incremental', '-Zincremental-verify-ich', '--steps', plan_file, app_spec, '-o', app_pre],
+         clean_env, b'cannot be combined'),
+        ([compiler, '-Zincremental-verify-ich', 'build', '--emit', 'checked', '--no-incremental', '--steps', plan_file, app_spec, '-o', app_pre],
+         clean_env, b'cannot be combined'),
+        ([compiler, '-Zincremental-verify-ich', 'build', '--no-incremental', '--emit', 'checked', base_spec, '-o', base_pre],
+         clean_env, b'cannot be combined'),
+        ([compiler, 'build', '--no-incremental', '--emit', 'checked', '--no-incremental', base_spec, '-o', base_pre],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'checked', '--no-incremental', base_spec, '-o', base_pre, '--no-incremental'],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'checked', '--steps', '--no-incremental', app_spec, '-o', app_pre],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'llvm', base_spec, '-o', '--no-incremental'],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'llvm', '--steps', '--no-incremental', app_spec, '-o', app_pre],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'llvm', '--interface', f'{na_pre}.mlfci', '--no-incremental'],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'object', '--no-incremental', '--object', out / 'bad.o', '--interface', f'{na_pre}.mlfci'],
+         clean_env, b'only valid when compiling from a crate spec'),
+        ([compiler, 'build', '--emit', 'object', '--no-incremental', '--object', out / 'bad.o', '--steps', plan_file, '--interface', f'{na_pre}.mlfci'],
+         clean_env, b'only valid when compiling from a crate spec'),
+        ([compiler, 'build', '--emit', 'object', '--object', out / 'bad.o', '--steps', plan_file, '--interface', f'{na_pre}.mlfci'],
+         clean_env, b'invalid direct object emission arguments'),
+        ([compiler, 'build', '--no-incremental', '--emit', 'object', '--object', out / 'bad.o', base_spec, '-o', '-Zincremental-verify-ich'],
+         clean_env, b'invalid option value'),
+        ([compiler, 'build', '--emit', 'checked', '--steps', plan_file, '--no-incremental', '-o', app_pre],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', '--no-incremental'],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'checked', '--no-incremental', '-o', base_pre],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'checked', base_spec, '-o', '--no-incremental'],
+         clean_env, b'Crate compilation'),
+        ([compiler, 'build', '--emit', 'checked', '--steps', plan_file, app_spec, '-o', app_pre],
+         env_bad, b'invalid MLF_INCREMENTAL'),
+        ([compiler, 'build', '--emit', 'llvm', '--interface', f'{na_pre}.mlfci'],
+         env_bad, b'invalid MLF_INCREMENTAL'),
+        ([compiler, 'build', '--emit', 'object', '--object', out / 'bad-env.o', '--interface', f'{na_pre}.mlfci'],
+         env_bad, b'invalid MLF_INCREMENTAL'),
+    ):
+        rej = run(bad_argv, work, success=False, env=env)
+        require(expect_sub in rej.stderr, f'expected {expect_sub!r} for {bad_argv}, got {rej.stderr!r}')
+        require(not any(p.exists() for p in artifact_paths), f'rejected command wrote artifacts: {bad_argv}')
+        require(not (work / '--no-incremental.mlfci').exists()
+                and not (work / '--no-incremental.queries').exists()
+                and not (work / '-Zincremental-verify-ich.mlfci').exists(),
+                f'rejected command wrote reserved-flag artifacts: {bad_argv}')
+
+    # P2-1 & R2 P1-2: Overwriting an existing incremental prefix with --no-incremental without pre-cleaning
+    # removes stale PREFIX.queries after publishing the updated .mlfci/.mlfco (including relative leading-dash
+    # prefixes like `-unit`), and fails closed before publishing if PREFIX.queries is a directory.
+    clean_outputs(clear_caches=True)
+    run([compiler, 'build', '--emit', 'checked', base_spec, '-o', base_pre], work, env=clean_env)
+    require(Path(f'{base_pre}.queries').is_file(), 'incremental baseline must write base.queries')
+    run([compiler, 'build', '--emit', 'checked', '--no-incremental', base_spec, '-o', base_pre], work, env=clean_env)
+    require(not Path(f'{base_pre}.queries').exists(),
+            '--no-incremental overwrite of existing prefix must remove stale .queries')
+    for ext in ('.mlfci', '.mlfco'):
+        rel = Path(f'{base_pre}{ext}').relative_to(work).as_posix()
+        require(hashlib.sha256(Path(f'{base_pre}{ext}').read_bytes()).hexdigest() == cold_standalone[rel],
+                f'--no-incremental overwrite {rel} bytes differ from baseline')
+    dash_dir = work / 'dash-prefix'
+    dash_dir.mkdir()
+    run([compiler, 'build', '--emit', 'checked', base_spec, '-o', '-unit'], dash_dir, env=clean_env)
+    require((dash_dir / '-unit.queries').is_file(), 'incremental compile with relative -unit prefix must write -unit.queries')
+    run([compiler, 'build', '--emit', 'checked', '--no-incremental', base_spec, '-o', '-unit'], dash_dir, env=clean_env)
+    require(not (dash_dir / '-unit.queries').exists(),
+            '--no-incremental overwrite of relative -unit prefix must remove stale -unit.queries')
+    for ext in ('.mlfci', '.mlfco'):
+        rel = Path(f'{base_pre}{ext}').relative_to(work).as_posix()
+        require(hashlib.sha256((dash_dir / f'-unit{ext}').read_bytes()).hexdigest() == cold_standalone[rel],
+                f'--no-incremental overwrite of -unit{ext} bytes differ from baseline')
+    dir_q = dash_dir / 'dir-q.queries'
+    dir_q.mkdir()
+    rej_dir_q = run([compiler, 'build', '--emit', 'checked', '--no-incremental', base_spec, '-o', 'dir-q'],
+                    dash_dir, success=False, env=clean_env)
+    require(b'stale query report path is a directory' in rej_dir_q.stderr,
+            f'expected directory-at-.queries failure, got {rej_dir_q.stderr!r}')
+    require(dir_q.is_dir() and not (dash_dir / 'dir-q.mlfci').exists() and not (dash_dir / 'dir-q.mlfco').exists(),
+            'directory at PREFIX.queries must stay intact and prevent artifact publication')
+
+    # 7e. Standalone execution, `--emit llvm --interface` under MLF_INCREMENTAL=0 (P1-5 positive),
+    #     and `--emit object --interface` after deleting ALL sources & query caches.
+    clean_outputs(clear_caches=True)
+    run([compiler, 'build', '--emit', 'checked', '--no-incremental', '--steps', plan_file, app_spec, '-o', app_pre],
+        work, env=clean_env)
+    shutil.rmtree(src)
+    for qd in query_dirs:
+        require(not qd.exists(), f'unexpected query dir before delete-source check: {qd}')
+    require(run([compiler, '--run-crate', f'{app_pre}.mlfci'], work, env=clean_env).stdout == b'42\n',
+            'non-incremental checked artifacts failed --run-crate after deleting sources')
+    llvm_env_res = run([compiler, 'build', '--emit', 'llvm', '--interface', f'{app_pre}.mlfci'], work, env=env_noinc)
+    require(b'define ' in llvm_env_res.stdout, 'MLF_INCREMENTAL=0 must allow --emit llvm --interface')
+    obj_out = work / 'noinc-app.o'
+    run([compiler, 'build', '--emit', 'object', '--object', obj_out, '--interface', f'{app_pre}.mlfci'],
+        work, env=clean_env)
+    require(obj_out.is_file() and obj_out.stat().st_size > 0,
+            'non-incremental checked artifacts failed --emit object --interface after deleting sources')
+
 
 def check_case(identity, function, *args):
     events.start(identity)
@@ -1112,11 +1501,10 @@ def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
 
     # Unset MLF_BUILD_RUNNER explicitly so CI environments that export it still
     # force execution through the new in-process concurrent scheduler.
-    clean_env = dict(os.environ)
-    clean_env.pop('MLF_BUILD_RUNNER', None)
+    clean_env = base_env(drop=('MLF_BUILD_RUNNER',))
     real_runner = Path(os.environ.get('MLF_BUILD_RUNNER') or str(manager.parent / f'mlf-build-runner{exe}'))
     require(real_runner.is_file(), f'missing mlf-build-runner beside manager: {real_runner}')
-    explicit_runner_env = dict(os.environ, MLF_BUILD_RUNNER=str(real_runner))
+    explicit_runner_env = base_env(MLF_BUILD_RUNNER=str(real_runner))
 
     # Build a multi-library diamond workspace with two targets that share
     # identical Main.emlf (so their LLVM object cache keys collide under IR
@@ -2983,7 +3371,7 @@ def exercise(manager, compiler, output, backend='llvm'):
     check_case('build-strategies/unified-dag-fused', check_unified_dag_fused, compiler, manager, output, backend)
     check_case('build-strategies/in-process-concurrent', check_inproc_concurrent, compiler, manager, output, backend)
     check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output, backend)
-    check_case('build-strategies/rejected-inputs', check_rejections, compiler, manager, plans, output)
+    check_case('build-strategies/rejected-inputs', check_rejections, compiler, manager, plans, output, backend)
 
 
 def main():

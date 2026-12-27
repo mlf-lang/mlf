@@ -23,6 +23,7 @@ import qualified Bootstrap.EvidenceBoundary as Boundary
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Primitive as Primitive
@@ -96,6 +97,33 @@ data State
       Int
       [Q.GroupResult]
       (Maybe IntArray)
+
+data DirectCaches
+  = DirectCaches
+      !Open.DeclarationInventory
+      !Open.ParameterInventory
+      !IntSet
+      !(Map [String] Open.Environment)
+
+data DirectState
+  = DirectState
+      !Source.CheckedContracts
+      !DirectCaches
+      [(String, Open.Fragment, [V.Index Declaration])]
+      !Int
+      (Maybe IntArray)
+
+data DirectResult
+  = DirectResult
+      [(String, Open.Fragment, [V.Index Declaration])]
+      Source.CheckedContracts
+      !Int
+      (Maybe IntArray)
+
+data DirectCheckedStep
+  = DirectReplayOrdinary
+  | DirectRefinedSteps [([V.Index Declaration], Source.CheckedContracts -> Either String Source.PreparedGroup)]
+  | DirectCheckedStep DirectState
 
 -- This bounded memo belongs to one compilation. A template is an abstract,
 -- already checked implementation, not a saved result for a declaration ID.
@@ -1989,6 +2017,42 @@ compileFileQueriesWithFiles memberFile begin =
     Dependency.fileDeclarationOccurrences
     Q.requiredFileDataIn
 
+compileFileDirectWithFiles memberFile crateId imports protected originalPlan =
+  compileGroupsDirectWithFiles
+    memberFile
+    True
+    Dependency.fileLastValueOccurrences
+    Dependency.fileDeclarationOccurrences
+    Q.requiredFileDataIn
+    crateId
+    imports
+    protected
+    originalPlan
+
+compileGroupsDirectWithFiles memberFile owned occurrences declarationReads selectData crateId imports protected originalPlan =
+  case do
+    (plan, open) <- Source.protectedQueryPlanReading declarationReads originalPlan protected
+    inventory <- Q.prepareData (Source.planData plan)
+    types <- foldM Inference.mergeExternal M.empty (concatMap Separate.unitBindings imports)
+    contracts <- Source.initialContracts plan types protected
+    (checked, steps) <- open contracts
+    Right (plan, inventory, checked, steps) of
+    Left e -> ioReturn (Left e)
+    Right (plan, inventory, checked, steps) ->
+      startDirectWithFiles
+        memberFile
+        (Source.planNewtypes plan)
+        Nothing
+        owned
+        occurrences
+        declarationReads
+        selectData
+        crateId
+        inventory
+        (Source.planData plan)
+        checked
+        steps
+
 compileWithData = compileUsing (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False)
 
 compileUsing = compileReading False
@@ -2099,6 +2163,92 @@ compileLoweredQueriesWithFiles memberFile begin lowered verify crateId compilerH
               compilerHash
               imports
               (Inference.loweredData lowered)
+
+compileLoweredDirectWithFiles memberFile lowered crateId imports = case Inference.loweredDeclarationTable lowered of
+  Nothing ->
+    compileNamedDirectWithFiles
+      memberFile
+      (case lowered of Inference.ScriptDeclarations entry _ -> Just entry; _ -> Nothing)
+      crateId
+      imports
+      (Inference.loweredData lowered)
+      (Inference.loweredValues lowered)
+  Just generation ->
+    let entries = Inference.loweredIdValues lowered
+        scope = Source.loweredScope generation (map fst entries)
+     in case Surface.indexedMemberGroups entries of
+          Left e -> ioReturn (Left e)
+          Right grouped ->
+            startLoweredDirectWithFiles
+              memberFile
+              Nothing
+              scope
+              entries
+              grouped
+              crateId
+              imports
+              (Inference.loweredData lowered)
+
+compileNamedDirectWithFiles memberFile scriptEntry crateId imports datatypes members =
+  case Dependency.declarationGroups members of
+    Left e -> ioReturn (Left e)
+    Right groups ->
+      let names = map Source.sourceName members
+          base = Dependency.symbols (map (\n -> (n, False)) names)
+          ids = V.indices (Dependency.symbolNodes base)
+          scope = Source.declarationScope base ids [] (concatMap (compose (map fst) Separate.unitBindings) imports)
+       in case traverseEither (traverseEither (Source.requireDecl scope)) groups of
+            Left e -> ioReturn (Left e)
+            Right grouped ->
+              startLoweredDirectWithFiles
+                memberFile
+                scriptEntry
+                scope
+                (zip ids members)
+                grouped
+                crateId
+                imports
+                datatypes
+
+startLoweredDirectWithFiles memberFile scriptEntry scope entries grouped crateId imports datatypes = case do
+  inventory <- Q.prepareData datatypes
+  types <- foldM Inference.mergeExternal M.empty (concatMap Separate.unitBindings imports)
+  checked <- Source.installContracts scope (M.map (\ty -> Source.SourceContract ty [] True) types)
+  let values = M.fromList Source.compareDecl entries
+      prepare ids _ = do
+        members <-
+          traverseEither
+            ( \i -> case M.lookup Source.compareDecl i values of
+                Just member -> Right member
+                Nothing -> Left "lowered query member disappeared"
+            )
+            ids
+        Right
+          ( Source.PreparedGroup
+              members
+              members
+              []
+              M.empty
+              (map (\i -> (Source.declName scope i, [], True)) ids)
+              Nothing
+              []
+          )
+  Right (inventory, checked, map (\ids -> (ids, prepare ids)) grouped) of
+  Left e -> ioReturn (Left e)
+  Right (inventory, checked, steps) ->
+    startDirectWithFiles
+      memberFile
+      Set.empty
+      scriptEntry
+      False
+      (Dependency.valueOccurrences True)
+      (Dependency.valueOccurrences True False)
+      Q.requiredDataIn
+      crateId
+      inventory
+      datatypes
+      checked
+      steps
 
 startLowered scope entries grouped verify crateId compilerHash directory =
   startLoweredQueries Nothing (openFileQueries directory) scope entries grouped verify crateId compilerHash
@@ -2537,6 +2687,246 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                               )
                                                                           )
                                                                       )
+
+-- Non-incremental checking runs the exact same trial routing, inference,
+-- independent X.Check, evidence resolution, and contract publication without
+-- creating or touching any QueryGraph, SourceKey, or .mlfqr cache state.
+startDirectWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData crateId inventory datatypes contracts groups = do
+  statistics <- G.profile
+  let initial = Source.checkedIndexed contracts
+      caches = DirectCaches (Open.declarationInventory datatypes) Open.emptyParameterInventory IS.empty M.empty
+  runCheckedGroupsDirect
+    memberFile
+    newtypes
+    scriptEntry
+    owned
+    occurrences
+    declarationReads
+    selectData
+    (Separate.compactOpenGroupName crateId)
+    inventory
+    initial
+    groups
+    (DirectState contracts caches [] 0 statistics)
+
+updateParameterInventory scope initial seen params ids = case ids of
+  [] -> (seen, params)
+  identity : rest ->
+    let slotId = V.toInt identity
+     in if IS.member slotId seen
+          then updateParameterInventory scope initial seen params rest
+          else
+            let nextSeen = IS.insert slotId seen
+                nextParams = case M.lookup Source.compareDecl identity initial of
+                  Just contract -> Open.insertParameterInventory (Source.declName scope identity) (Source.contractType contract) params
+                  Nothing -> params
+             in seq nextSeen (seq nextParams (updateParameterInventory scope initial nextSeen nextParams rest))
+
+resolveRequestsDirect ::
+  Bool ->
+  Open.Environment ->
+  Source.GroupSlots ->
+  Boundary.RequestBatch ->
+  Either String [(Int, Maybe XTerm)]
+resolveRequestsDirect trial env slots (Boundary.RequestBatch candidates requests) =
+  case requests of
+    [] -> Right []
+    _ -> case evidenceNames slots candidates of
+      Left e -> Left e
+      Right _ ->
+        let resolver =
+              Evidence.indexedResolver
+                (Open.dataEnvironment env)
+                M.empty
+                (map Boundary.candidateTriple candidates)
+            walk acc remaining = case remaining of
+              [] -> Right (reverse acc)
+              (ordinal, goal) : rest -> case resolver goal of
+                Left (Evidence.NoEntailment _) -> walk ((ordinal, Nothing) : acc) rest
+                Left (Evidence.InvalidEvidence message) ->
+                  if trial then walk ((ordinal, Nothing) : acc) rest else Left message
+                Right proof -> walk ((ordinal, Just proof) : acc) rest
+         in walk [] requests
+
+rejectedDirectStep trial message = if trial then ioReturn (Right DirectReplayOrdinary) else ioReturn (Left message)
+
+runCheckedGroupsDirect memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial groups state = case groups of
+  [] -> case state of
+    DirectState contracts _ objects inferred statistics ->
+      ioReturn (Right (DirectResult (reverse objects) contracts inferred statistics))
+  (owners, prepare) : rest -> case state of
+    DirectState contracts _ _ _ _ ->
+      let readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners)
+          step = runOneCheckedGroupDirect memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state
+          try route candidate fallback = do
+            result <- step route candidate
+            case result of { Right DirectReplayOrdinary -> fallback; _ -> ioReturn result }
+          canonical = case readGroup contracts of
+            Left e -> ioReturn (Left e)
+            Right preparedGroup@(slots, prepared) ->
+              let ordinary = step OrdinaryCheck preparedGroup
+                  indexed = owned && Source.usesIndexedTerms (Source.slotScope slots)
+                  arguments =
+                    if indexed && Source.sharedArgumentCandidate contracts slots prepared
+                      then case readGroup (Source.TrialChecked contracts) of
+                        Right actual ->
+                          if Source.sharedArgumentReduction prepared (snd actual)
+                            then try SharedArgumentCheck actual ordinary
+                            else ordinary
+                        Left _ -> ordinary
+                      else ordinary
+               in case Source.refineInferredMixed (occurrences False) slots prepared of
+                    Left e -> ioReturn (Left e)
+                    Right (Just steps) -> ioReturn (Right (DirectRefinedSteps steps))
+                    Right Nothing ->
+                      if indexed
+                        then case Source.groupedPreparedRoot prepared of
+                          Just compact -> try GroupedRootCheck (slots, compact) arguments
+                          Nothing -> arguments
+                        else arguments
+          indexedOwned = owned && Source.usesIndexedTerms (Source.checkedScope contracts)
+          localCandidate =
+            if indexedOwned
+              then case readGroup (Source.LocalEvidenceChecked contracts) of
+                Right candidate -> try LocalEvidenceCheck candidate canonical
+                Left _ -> canonical
+              else canonical
+          selected =
+            if indexedOwned && length owners == 1
+              then case readGroup (Source.GroundDispatchChecked contracts) of
+                Right candidate -> try GroundDispatchCheck candidate localCandidate
+                Left _ -> localCandidate
+              else localCandidate
+       in do
+            result <- selected
+            case result of
+              Left e -> ioReturn (Left e)
+              Right DirectReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay")
+              Right (DirectRefinedSteps steps) ->
+                runCheckedGroupsDirect memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial (append steps rest) state
+              Right (DirectCheckedStep next) ->
+                runCheckedGroupsDirect memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial rest next
+
+runOneCheckedGroupDirect memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state route (slots, prepared) =
+  let trial = case route of OrdinaryCheck -> False; _ -> True
+      grouped = case route of GroupedRootCheck -> True; _ -> False
+      argumentTrial = case route of SharedArgumentCheck -> True; _ -> False
+      unsignedLocalTrial = case route of
+        LocalEvidenceCheck -> isJust (Source.groupAuthority prepared)
+        _ -> False
+      compareNames = compareList compareString
+   in case state of
+        DirectState contracts (DirectCaches declarationFields parameterFields seenParams contexts) objects inferred statistics ->
+          let scope = Source.checkedScope contracts
+              names = map (Source.declName scope) owners
+              group = groupName names
+              rejectDiagnostic msg = rejectedDirectStep trial (if trial then msg else attachDiagnosticLocation memberFile scriptEntry prepared msg)
+           in do
+                graphStarted <- G.clock statistics
+                let declarations =
+                      selectData
+                        inventory
+                        (Source.groupMembers prepared)
+                        (append (Source.groupBindings prepared) (Source.groupCandidateBindings prepared))
+                case updateParameterInventory scope initial seenParams parameterFields (Source.candidateIds slots) of
+                  (seen1, params1) ->
+                    case updateParameterInventory scope initial seen1 params1 (Source.parameterIds slots) of
+                      (seen2, params2) -> do
+                        let dataKey = map D.datatypeName declarations
+                            environment = case M.lookup compareNames dataKey contexts of
+                              Just baseEnv -> Right (Open.withParameterInventory params2 baseEnv, contexts)
+                              Nothing ->
+                                mapEither
+                                  (\baseEnv -> (Open.withParameterInventory params2 baseEnv, M.insert compareNames dataKey baseEnv contexts))
+                                  (Open.environmentFrom declarationFields declarations)
+                        seq environment (G.elapsed statistics 0 graphStarted)
+                        case environment of
+                          Left e -> ioReturn (Left e)
+                          Right (env, currentContexts) -> do
+                            inferStarted <- G.clock statistics
+                            let bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads)
+                                compileOwned =
+                                  if unsignedLocalTrial
+                                    then Inference.compileLocalFileTrialWithNewtypes newtypes
+                                    else Inference.compileFileGroupWithNewtypes newtypes False
+                                compiler =
+                                  if owned
+                                    then compileOwned env (bind Dependency.fileLastDeclarationOccurrences)
+                                    else Inference.compileOpenGroupIndexedWithNewtypes newtypes (bind declarationReads)
+                                raw = do
+                                  inferredFragment <-
+                                    if Source.usesIndexedTerms scope
+                                      then do
+                                        members <- Source.indexedMembers slots prepared
+                                        compiler group (Source.expectedParameters slots prepared) declarations members
+                                      else
+                                        Inference.compileNamedOpenGroupWithNewtypes
+                                          newtypes
+                                          scriptEntry
+                                          group
+                                          [Q.dependencyInterface (Source.groupBindings prepared)]
+                                          declarations
+                                          (Source.groupMembers prepared)
+                                  restored <-
+                                    if grouped
+                                      then Source.restoreRootDictionarySpine prepared inferredFragment
+                                      else Right inferredFragment
+                                  canonical <- Source.canonicalCheckedOpen restored
+                                  Source.validatePreparedOpen slots prepared canonical
+                                  Right canonical
+                            seq raw (G.elapsed statistics 2 inferStarted)
+                            case raw of
+                              Left e -> rejectDiagnostic e
+                              Right fragment -> do
+                                finishStarted <- G.clock statistics
+                                case Source.prepareOpenFinish slots contracts prepared fragment of
+                                  Left e -> rejectDiagnostic e
+                                  Right finish ->
+                                    case resolveRequestsDirect trial env slots (Source.openFinishRequestBatch finish) of
+                                      Left e -> ioReturn (Left (if trial then e else attachDiagnosticLocation memberFile scriptEntry prepared e))
+                                      Right answers ->
+                                        case Source.completeOpenFinish contracts finish answers of
+                                          Left e -> rejectDiagnostic e
+                                          Right completed@(Source.OpenFinalGroup body delta) ->
+                                            if (argumentTrial && not (Source.fullyDischarged completed))
+                                              || (unsignedLocalTrial && not (Source.localUnsignedDischarged completed))
+                                              then ioReturn (Right DirectReplayOrdinary)
+                                              else do
+                                                let final = Source.openFinalObject fragment body
+                                                case Source.finalParameterIds slots contracts final of
+                                                  Left e -> ioReturn (Left e)
+                                                  Right ids ->
+                                                    case updateParameterInventory scope initial seen2 params2 ids of
+                                                      (seen3, params3) -> do
+                                                        G.elapsed statistics 3 finishStarted
+                                                        let nextContracts = Source.publishContracts contracts delta
+                                                            ownerIds = map fst delta
+                                                            nextInferred = inferred + 1
+                                                            nextCaches = DirectCaches declarationFields params3 seen3 currentContexts
+                                                        seq
+                                                          nextContracts
+                                                          ( seq
+                                                              (length ownerIds)
+                                                              ( seq
+                                                                  nextInferred
+                                                                  ( seq
+                                                                      nextCaches
+                                                                      ( ioReturn
+                                                                          ( Right
+                                                                              ( DirectCheckedStep
+                                                                                  ( DirectState
+                                                                                      nextContracts
+                                                                                      nextCaches
+                                                                                      ((group, final, ownerIds) : objects)
+                                                                                      nextInferred
+                                                                                      statistics
+                                                                                  )
+                                                                              )
+                                                                          )
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
 
 -- One canonical content address for a fragment and its ordered environment,
 -- regardless of how it was produced. KeepRawBody proves the body is exactly

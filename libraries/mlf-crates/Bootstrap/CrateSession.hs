@@ -15,6 +15,10 @@ module Bootstrap.CrateSession
     compileSpecFileWithPrelude,
     compileSpecFileWithVerification,
     compileSpecFileUsingInstaller,
+    compileSpecFileUsingMode,
+    IncrementalMode (..),
+    isNonIncremental,
+    resolveIncrementalMode,
     compileSources,
     CompiledCrate,
     compiledObject,
@@ -25,6 +29,7 @@ module Bootstrap.CrateSession
     compiledHeaders,
     compiledMetadata,
     compiledCompilerDigest,
+    compiledCompilerDigestIO,
     PlanInputs (..),
     compilerImageDigest,
     CompilationSession,
@@ -34,7 +39,9 @@ module Bootstrap.CrateSession
     recordPublishedMetadata,
     loadPlan,
     loadPlanWith,
+    loadPlanWithMode,
     compileInSession,
+    compileInSessionWithMode,
     sessionObjects,
     QueryStorage (..),
     SourceRoot,
@@ -128,6 +135,39 @@ compiledMetadata (CompiledCrate _ _ metadata _ _ _) = metadata
 
 compiledCompilerDigest (CompiledCrate _ _ _ digest _ _) = digest
 
+compiledCompilerDigestIO compiled =
+  let digest = compiledCompilerDigest compiled
+   in if eqString digest "" then compilerImageDigest else ioReturn digest
+
+data IncrementalMode = Incremental | NonIncremental
+
+isNonIncremental :: IncrementalMode -> Bool
+isNonIncremental mode = case mode of
+  Incremental -> False
+  NonIncremental -> True
+
+-- CLI flags take precedence over MLF_INCREMENTAL. Combining --no-incremental
+-- with -Zincremental-verify-ich fails closed; explicit -Zincremental-verify-ich
+-- overrides MLF_INCREMENTAL=0.
+resolveIncrementalMode :: Bool -> Bool -> IO (Either String IncrementalMode)
+resolveIncrementalMode cliNoIncremental cliVerifyIch =
+  if cliNoIncremental
+    then
+      if cliVerifyIch
+        then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
+        else ioReturn (Right NonIncremental)
+    else
+      if cliVerifyIch
+        then ioReturn (Right Incremental)
+        else do
+          setting <- getEnv "MLF_INCREMENTAL"
+          if eqString setting "0"
+            then ioReturn (Right NonIncremental)
+            else
+              if eqString setting "" || eqString setting "1"
+                then ioReturn (Right Incremental)
+                else ioReturn (Left ("invalid MLF_INCREMENTAL value (expected 0 or 1): " ++ setting))
+
 -- Scope these admissions to this compilation. Native consumers still read
 -- the current file and compare the complete bytes before reusing one.
 compiledHeaders (CompiledCrate _ _ metadata _ headers _) rootPath = case metadata of
@@ -218,9 +258,19 @@ compileInSession ::
   String ->
   String ->
   IO (Either String CompiledCrate)
-compileInSession session = case session of
-  FreshSession -> compileSpecFileRetainedFor Artifact.makeOpenObject Nothing
-  RetainedSession inputs _ receipts -> compileSpecFileRetainedFor (makeRetainedObject receipts) (Just inputs)
+compileInSession = compileInSessionWithMode Incremental
+
+compileInSessionWithMode ::
+  IncrementalMode ->
+  CompilationSession ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  String ->
+  IO (Either String CompiledCrate)
+compileInSessionWithMode mode session = case session of
+  FreshSession -> compileSpecFileRetainedForWithMode mode Artifact.makeOpenObject Nothing
+  RetainedSession inputs _ receipts -> compileSpecFileRetainedForWithMode mode (makeRetainedObject receipts) (Just inputs)
 
 loadPlan ::
   (String -> IO (Either String String)) ->
@@ -234,19 +284,34 @@ loadPlanWith ::
   (String -> IO (Either String String)) ->
   String ->
   IO (Either String CompilationSession)
-loadPlanWith retainObjects verifyAll install path = do
-  present <- fileExists path
-  if not present
-    then ioReturn (Left ("crate plan does not exist: " ++ path))
+loadPlanWith = loadPlanWithMode Incremental
+
+loadPlanWithMode ::
+  IncrementalMode ->
+  Bool ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  IO (Either String CompilationSession)
+loadPlanWithMode mode retainObjects verifyAll install path =
+  if isNonIncremental mode && verifyAll
+    then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
-      contents <- readFile path
-      case planEntries contents of
-        Left message -> ioReturn (Left message)
-        Right entries -> do
-          compiler <- compilerImageDigest
-          prelude <- Artifact.newPlanPrelude
-          receipts <- stToIO (newSTArray 1 M.empty)
-          loadPlanEntries retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+      present <- fileExists path
+      if not present
+        then ioReturn (Left ("crate plan does not exist: " ++ path))
+        else do
+          contents <- readFile path
+          case planEntries contents of
+            Left message -> ioReturn (Left message)
+            Right entries -> do
+              compiler <-
+                if isNonIncremental mode && not retainObjects
+                  then ioReturn ""
+                  else compilerImageDigest
+              prelude <- Artifact.newPlanPrelude
+              receipts <- stToIO (newSTArray 1 M.empty)
+              loadPlanEntries mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
 
 planEntries contents = do
   fields <- Separate.unpack contents
@@ -266,12 +331,12 @@ planEntries contents = do
         rows
     _ -> Left "invalid crate plan"
 
-loadPlanEntries retainObjects verifyAll install compiler prelude receipts headers objects entries =
+loadPlanEntries mode retainObjects verifyAll install compiler prelude receipts headers objects entries =
   let session = RetainedSession (PlanInputs compiler headers prelude) objects receipts
    in case entries of
         [] -> ioReturn (Right session)
         (spec, prefix) : rest -> do
-          result <- compileInSession session verifyAll install spec prefix
+          result <- compileInSessionWithMode mode session verifyAll install spec prefix
           case result of
             Left message -> ioReturn (Left message)
             Right compiled -> case compiledMetadata compiled of
@@ -288,6 +353,7 @@ loadPlanEntries retainObjects verifyAll install compiler prelude receipts header
                   ( seq
                       nextObjects
                       ( loadPlanEntries
+                          mode
                           retainObjects
                           verifyAll
                           install
@@ -359,35 +425,39 @@ compileSourcesRetainedLoading load = compileSourcesRetainedWith (withPreludeLoad
 
 compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Artifact.makeOpenObject Nothing Artifact.contractRows
 
-compileSourcesRetainedUsingPlan makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
-  do
-    dependencies <- addPrelude install spec sources interfaces
-    case do
-      boundValueShared20 <- dependencies
-      case boundValueShared20 of
-        (packageSpec, loaded) ->
+compileSourcesRetainedUsingPlan = compileSourcesRetainedUsingPlanWithMode Incremental
+
+compileSourcesRetainedUsingPlanWithMode mode makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
+  if isNonIncremental mode && verifyAll
+    then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
+    else do
+      dependencies <- addPrelude install spec sources interfaces
+      case do
+        boundValueShared20 <- dependencies
+        case boundValueShared20 of
+          (packageSpec, loaded) ->
+            do
+              updated <- Crate.bindSourceEntry packageSpec sources
+              let rows = contractsFor loaded
+              prepared <- Crate.prepareFileCrate preparedFileCrate updated (Artifact.contractInterfaces rows) sources
+              Right (updated, rows, prepared) of
+        Left message -> ioReturn (Left message)
+        Right (updated, rows, prepared) ->
           do
-            updated <- Crate.bindSourceEntry packageSpec sources
-            let rows = contractsFor loaded
-            prepared <- Crate.prepareFileCrate preparedFileCrate updated (Artifact.contractInterfaces rows) sources
-            Right (updated, rows, prepared) of
-      Left message -> ioReturn (Left message)
-      Right (updated, rows, prepared) ->
-        do
-          result <- compileGraphSources makeObject planInputs verifyAll updated rows prepared prefix
-          case result of
-            Left message ->
-              let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) (Artifact.contractInterfaces rows) sources (fileModules prepared)
-               in let diagnostics =
-                        M.union
-                          compareString
-                          ( M.map
-                              (Modules.displayNames names)
-                              (fileNames prepared)
-                          )
-                          names
-                   in ioReturn (Left (Modules.displayNames diagnostics message))
-            Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object rows metadata compiler M.empty (map snd (Crate.specSources spec))))
+            result <- compileGraphSourcesWithMode mode makeObject planInputs verifyAll updated rows prepared prefix
+            case result of
+              Left message ->
+                let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) (Artifact.contractInterfaces rows) sources (fileModules prepared)
+                 in let diagnostics =
+                          M.union
+                            compareString
+                            ( M.map
+                                (Modules.displayNames names)
+                                (fileNames prepared)
+                            )
+                            names
+                     in ioReturn (Left (Modules.displayNames diagnostics message))
+              Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object rows metadata compiler M.empty (map snd (Crate.specSources spec))))
 
 data QueryStorage = MemoryQueries | FileQueries String | DefaultFileQueries String
 
@@ -506,7 +576,8 @@ runLockedQueries begin lock planInputs storageError use = do
       ( do
           compiler <- case planInputs of
             Nothing -> compilerImageDigest
-            Just (PlanInputs image _ _) -> ioReturn image
+            Just (PlanInputs image _ _) ->
+              if eqString image "" then compilerImageDigest else ioReturn image
           if Query.validSourceContextDigest compiler
             then use begin compiler
             else ioReturn (Left (storageError "cannot fingerprint query graph compiler"))
@@ -514,6 +585,75 @@ runLockedQueries begin lock planInputs storageError use = do
       (\error -> ioReturn (Left (storageError (textFromChars (ioeGetErrorString error)))))
   releaseFileLock lock
   ioReturn result
+
+staleQueriesPath :: String -> String
+staleQueriesPath queriesPath =
+  if Host.absolutePath queriesPath then queriesPath else "./" ++ queriesPath
+
+removeStaleQueriesReport :: String -> IO (Either String ())
+removeStaleQueriesReport queriesPath =
+  if Host.hasNul queriesPath 0
+    then ioReturn (Left "file path contains NUL")
+    else do
+      let target = staleQueriesPath queriesPath
+      isDir <- directoryExists target
+      if isDir
+        then ioReturn (Left ("stale query report path is a directory: " ++ queriesPath))
+        else do
+          present <- fileExists target
+          if not present
+            then ioReturn (Right ())
+            else do
+              code <- Query.cacheCommand ["/bin/rm", "-f", target]
+              ioReturn (if code == 0 then Right () else Left ("cannot remove stale query report: " ++ queriesPath))
+
+-- Non-incremental compilation skips all private query-cache directory setup
+-- and locking; output publication delegates to CrateArtifact, which publishes
+-- .mlfco before .mlfci under the existing single-writer-per-output-prefix contract.
+-- A directory at PREFIX.queries fails closed before publication; any stale
+-- regular PREFIX.queries from an earlier incremental compile is removed only
+-- after publication succeeds.
+compileGraphSourcesWithMode mode makeObject planInputs verify spec interfaces prepared prefix = case mode of
+  Incremental -> compileGraphSources makeObject planInputs verify spec interfaces prepared prefix
+  NonIncremental ->
+    if verify
+      then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
+      else
+        let compiler = case planInputs of
+              Nothing -> ""
+              Just (PlanInputs image _ _) -> image
+            queriesPath = prefix ++ ".queries"
+         in checkCrateGroupsDirect
+              makeObject
+              spec
+              interfaces
+              prepared
+              ( \object statistics outputStarted -> do
+                  isQueriesDir <-
+                    if Host.hasNul queriesPath 0
+                      then ioReturn False
+                      else directoryExists (staleQueriesPath queriesPath)
+                  if isQueriesDir
+                    then ioReturn (Left ("stale query report path is a directory: " ++ queriesPath))
+                    else do
+                      written <- case planInputs of
+                        Nothing -> do
+                          result <- Artifact.writeObjectEither prefix object
+                          ioReturn (mapEither (\_ -> Nothing) result)
+                        Just _ -> do
+                          result <- Artifact.writeOpenObjectRetaining prefix object
+                          ioReturn (mapEither Just result)
+                      case written of
+                        Left message -> ioReturn (Left message)
+                        Right metadata -> do
+                          cleaned <- removeStaleQueriesReport queriesPath
+                          case cleaned of
+                            Left message -> ioReturn (Left message)
+                            Right () -> do
+                              QueryGraph.elapsed statistics 4 outputStarted
+                              QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
+                              ioReturn (Right (object, metadata, compiler))
+              )
 
 compileGraphSources makeObject planInputs verify spec interfaces prepared prefix = do
   let directory = Query.cachePath (specCache spec)
@@ -577,6 +717,44 @@ memberFileLookup identity sources (Crate.CompilationModules _ units _) =
     identity
     sources
     (map (\(Crate.CompilationModule modName renamed _ _ _) -> (modName, renamed)) units)
+
+checkCrateGroupsDirect makeObject spec rows prepared complete = do
+  auditPlanRoute (specIdentity spec) (fileInput prepared)
+  let interfaces = Artifact.contractInterfaces rows
+      imported =
+        map
+          ( \(_, iface) ->
+              Separate.UnitInterface
+                (Artifact.crateId iface)
+                []
+                []
+                []
+                []
+                []
+                (Artifact.crateBindings iface)
+                "metadata"
+          )
+          interfaces
+      protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces)
+      memberFile = memberFileLookup (specIdentity spec) (Crate.specSources spec) (fileModules prepared)
+  compiled <- case fileInput prepared of
+    PlannedCrate source -> CrateGraph.compileFileDirectWithFiles memberFile (specIdentity spec) imported protected source
+    LoweredScript lowered -> CrateGraph.compileLoweredDirectWithFiles memberFile lowered (specIdentity spec) imported
+  case compiled of
+    Left message -> ioReturn (Left message)
+    Right (CrateGraph.DirectResult fragments contracts _ stats) ->
+      seq
+        stats
+        ( let linked = pruneCheckedProjections prepared (simplifyCheckedProjections fragments)
+           in case graphInterface spec rows prepared linked contracts of
+                Left message -> ioReturn (Left message)
+                Right iface -> do
+                  started <- QueryGraph.clock stats
+                  made <- makeObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
+                  case made of
+                    Left message -> ioReturn (Left message)
+                    Right object -> complete object stats started
+        )
 
 checkCrateGroups makeObject begin compiler verify spec rows prepared complete = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
@@ -846,46 +1024,62 @@ compileSpecFileWithPrelude = compileSpecFileWithVerification False
 compileSpecFileWithVerification :: Bool -> Maybe (Builtin.PreparedPrelude, String) -> String -> String -> IO (Either String ())
 compileSpecFileWithVerification verifyAll witness = compileSpecFileUsingInstaller verifyAll (ensureBuiltinWith witness)
 
-compileSpecFileUsingInstaller verifyAll install file prefix = do
-  result <- compileSpecFileRetainedUsingInstaller verifyAll install file prefix
+compileSpecFileUsingInstaller verifyAll install file prefix =
+  compileSpecFileUsingMode Incremental verifyAll install file prefix
+
+compileSpecFileUsingMode ::
+  IncrementalMode ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  String ->
+  IO (Either String ())
+compileSpecFileUsingMode mode verifyAll install file prefix = do
+  result <- compileInSessionWithMode mode freshSession verifyAll install file prefix
   ioReturn (mapEither (\_ -> ()) result)
 
 compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 
 compileSpecFileRetainedInPlan inputs = compileSpecFileRetainedFor Artifact.makeOpenObject (Just inputs)
 
-compileSpecFileRetainedFor makeObject planInputs verifyAll install file prefix = do
-  prelude <- case planInputs of
-    Nothing -> Artifact.newPlanPrelude
-    Just (PlanInputs _ _ previous) -> ioReturn previous
-  let retained = case planInputs of
-        Nothing -> M.empty
-        Just (PlanInputs _ previous _) -> previous
-      load = Artifact.loadGraphWithPreludeContracts (Just prelude) retained
-  loaded <- Crate.loadSpecFile (load [] []) file
-  case loaded of
-    Left message -> ioReturn (Left message)
-    Right (spec, sources, interfaces) -> do
-      result <-
-        compileSourcesRetainedUsingPlan
-          makeObject
-          planInputs
-          id
-          (Crate.withPreludeMetadataUsing fst (compose Right fst) (load [] interfaces))
-          verifyAll
-          install
-          True
-          spec
-          sources
-          interfaces
-          prefix
-      case result of
+compileSpecFileRetainedFor = compileSpecFileRetainedForWithMode Incremental
+
+compileSpecFileRetainedForWithMode mode makeObject planInputs verifyAll install file prefix =
+  if isNonIncremental mode && verifyAll
+    then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
+    else do
+      prelude <- case planInputs of
+        Nothing -> Artifact.newPlanPrelude
+        Just (PlanInputs _ _ previous) -> ioReturn previous
+      let retained = case planInputs of
+            Nothing -> M.empty
+            Just (PlanInputs _ previous _) -> previous
+          load = Artifact.loadGraphWithPreludeContracts (Just prelude) retained
+      loaded <- Crate.loadSpecFile (load [] []) file
+      case loaded of
         Left message -> ioReturn (Left message)
-        Right (CompiledCrate object rows metadata compiler _ paths) -> case prelude of
-          Artifact.PlanPrelude slot -> do
-            admitted <- stToIO (readSTArray slot 0)
-            let headers = M.union compareString retained admitted
-            ioReturn (Right (CompiledCrate object rows metadata compiler headers paths))
+        Right (spec, sources, interfaces) -> do
+          result <-
+            compileSourcesRetainedUsingPlanWithMode
+              mode
+              makeObject
+              planInputs
+              id
+              (Crate.withPreludeMetadataUsing fst (compose Right fst) (load [] interfaces))
+              verifyAll
+              install
+              True
+              spec
+              sources
+              interfaces
+              prefix
+          case result of
+            Left message -> ioReturn (Left message)
+            Right (CompiledCrate object rows metadata compiler _ paths) -> case prelude of
+              Artifact.PlanPrelude slot -> do
+                admitted <- stToIO (readSTArray slot 0)
+                let headers = M.union compareString retained admitted
+                ioReturn (Right (CompiledCrate object rows metadata compiler headers paths))
 
 -- Named script bindings retain their lexical source spelling. Only the
 -- outer declaration spine is split: nested lets and lambdas stay in the RHS.
