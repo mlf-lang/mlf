@@ -33,6 +33,7 @@
   },
   "library": {
     "modules": {
+      "Bootstrap.CguPlan": "Bootstrap/CguPlan.hs",
       "Bootstrap.Compiler": "Bootstrap/Compiler.hs",
       "Bootstrap.Crate": "Bootstrap/Crate.hs",
       "Bootstrap.CrateCodegen": "Bootstrap/CrateCodegen.hs",
@@ -47,7 +48,8 @@
       "Bootstrap.PreparedLibraryLiteral": "Bootstrap/PreparedLibraryLiteral.hs",
       "Bootstrap.QueryGraph": "Bootstrap/QueryGraph.hs",
       "Bootstrap.SourceCrate": "Bootstrap/SourceCrate.hs",
-      "Bootstrap.UnfoldingArtifact": "Bootstrap/UnfoldingArtifact.hs"
+      "Bootstrap.UnfoldingArtifact": "Bootstrap/UnfoldingArtifact.hs",
+      "Bootstrap.WorkProduct": "Bootstrap/WorkProduct.hs"
     }
   },
   "source-syntax": "shared-haskell-v1"
