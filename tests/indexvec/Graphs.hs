@@ -7498,6 +7498,126 @@ groundSccAndLocalChecks = do
         check "3C-C P2 nested XTypeAbs binder disjoint from outer proof" True (all (/= XT.tyVarId outerV) innerVs)
       _ -> fail "3C-C P2 expected outer XTypeAbs on polymorphic GroundLetRec RHS"
 
+-- Exercise both file drivers with the same indexed class plan and a cold
+-- in-memory query graph. Duplicating p15 through the canonical lowering
+-- would demand 32,768 root dictionaries for one ground occurrence.
+localTrialChecks :: IO ()
+localTrialChecks = do
+  let right (T.Left err) = fail (H.unpack err)
+      right (T.Right value) = pure value
+      primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.SharedHaskellV1 T.emptySourceFrontendDecls
+      name = Artifact.definitionName "trial" (Modules.Entity "Example" "hot" Modules.Value)
+      build rhs = do
+        source <- right (Parser.parseModule "Example.hs" (H.literal (unlines
+          [ "-- mlf:syntax shared-haskell-v1"
+          , "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}"
+          , "module Example where"
+          , "import MLF.Primitive"
+          , "class Score a where { score :: a -> Int }"
+          , "instance Score Bool where { score _ = 1 }"
+          , "hot = " ++ rhs
+          ])))
+        right (Crate.prepareFileCrate (\_ _ _ _ plan _ _ -> plan)
+          (Crate.CrateSpec "trial" "" T.NoImplicitPrelude [] [] "" "") [] [primitive, source])
+      cold = CrateGraph.compileFileQueries Q.beginMemory False "trial" "cold" [] M.empty
+      direct = CrateGraph.compileFileDirectWithFiles CrateGraph.noMemberFile "trial" [] M.empty
+      twice i = let p = "p" ++ show (i - 1) in "let p" ++ show i ++ " = addInt " ++ p ++ " " ++ p ++ " in "
+      hot = "let { ident :: forall a. a -> a; ident z = z } in let p0 = score True in "
+        ++ concatMap twice [1..15 :: Int] ++ "addInt (ident 0) p15"
+      trial plan contracts = do
+        (_, start) <- right (Source.protectedQueryPlanReading D.fileDeclarationOccurrences plan M.empty)
+        (_, steps) <- right (start M.empty)
+        let scope = Source.checkedScope contracts
+        [(owners, prepare)] <- pure [(ids, step) | (ids, step) <- steps, map (H.unpack . Source.declName scope) ids == [H.unpack name]]
+        prior <- right (Source.installContracts scope (M.delete Prim.compareString name (Source.checkedNamed contracts)))
+        candidate <- right (prepare (Source.LocalEvidenceChecked prior))
+        (slots, group) <- right (Source.slotPreparedWith (D.fileLastValueOccurrences False) prior owners candidate)
+        T.Just _ <- pure (Source.groupAuthority group)
+        members <- right (Source.indexedMembers slots group)
+        let ds = Source.planData plan
+            ps = Source.expectedParameters slots group
+            bind = Surface.bindIndexedMembersWith (D.occurrenceGlobalIds D.fileLastDeclarationOccurrences)
+        env <- right (Open.environment ds)
+        _ <- right (Inference.compileFileGroupWithNewtypes S.empty False env bind name ps ds members)
+        (_, lowered) <- right (Inference.prepareIndexedGroupInWithNewtypes S.empty (T.Just env) bind ps ds members)
+        pure (Inference.unsignedGroundIndexedWith True (T.Just env) ps members lowered,
+              Inference.compileLocalFileTrialWithNewtypes S.empty env bind name ps ds members)
+  plan <- build hot
+  state <- cold plan >>= right
+  let (_, report, indexed, _) = CrateGraph.checkedResult state
+  check "hot cold inference" True (CQ.inferredCount report > 0 && CQ.reusedCount report == 0)
+  CrateGraph.DirectResult _ plain _ _ <- direct plan >>= right
+  forM_ [indexed, plain] $ \contracts -> do
+    slot <- right (Source.requireDecl (Source.checkedScope contracts) name)
+    Source.SourceContract ty classes _ <- right (Source.checkedBinding contracts slot)
+    check "hot result" True (XT.alphaEq ty (T.XCon "Int" []))
+    check "hot residual constraints" [] (map H.unpack classes)
+  (_, hotResult) <- trial plan indexed
+  local <- right hotResult
+  check "hot ground local trial" True (case Open.bindings local of
+    [(_, ty)] -> XT.alphaEq ty (T.XCon "Int" [])
+    _ -> False)
+  let openRhs = "\\x -> let p0 = score True in addInt p0 p0"
+  open <- build openRhs
+  openState <- cold open >>= right
+  let (_, _, openContracts, _) = CrateGraph.checkedResult openState
+  (decision, result) <- trial open openContracts
+  case decision of
+    T.Right T.Nothing -> pure ()
+    T.Right (T.Just _) -> fail "open root specialized"
+    T.Left err -> fail ("open root did not reach the typed decline: " ++ H.unpack err)
+  case result of
+    T.Left e -> check "open argument with local score" "non-ground local evidence" (H.unpack e)
+    T.Right _ -> fail "accepted open local trial"
+  let score = Artifact.definitionName "trial" (Modules.Entity "Example" "Score" Modules.Class)
+      missing = "Resolution: Example.hs:9:9: no instance or given constraint for Dict_"
+        ++ H.unpack score ++ " Int; ambiguous uses need a type annotation"
+      mismatch = "Inference: Example.hs:7:15: type constructor mismatch: Bool versus Int"
+      expectError expected (T.Left msg) = check "canonical first error" expected (H.unpack msg)
+      expectError _ (T.Right _) = fail "invalid class program accepted"
+  forced <- build (openRhs ++ "\nforce :: Bool -> Bool\nforce = hot")
+  let forceError = "Inference: Example.hs:9:9: type constructor mismatch: Int versus Bool"
+  cold forced >>= expectError forceError
+  direct forced >>= expectError forceError
+  forM_ [ ("let p = score (1 :: Int) in addInt p p", missing)
+        , ("let p = score True in if True then p else False", mismatch)
+        ] $ \(rhs, expected) -> do
+    bad <- build (rhs ++ "\nforce :: Int\nforce = hot")
+    cold bad >>= expectError expected
+    direct bad >>= expectError expected
+  -- Keep the input shallow and force every slot and lambda in the result.
+  let klass = T.SClassDecl "C" [("a", T.Star)] [] [("method", T.SArrow (T.STVar "a") (T.STVar "a"))]
+      tree 0 = T.SVar "method"
+      tree n = let half = tree (n - 1) in T.SApp half half
+      lower = Classes.withClassScopes M.empty [] (D.NamedScopes (M.singleton "wide" I.empty)) []
+        (T.SClassProgram [] [klass] [] (T.SConstructor "()")) $ \inv ->
+          Classes.lowerUnsignedSourceRoot inv M.empty "wide" (tree (15 :: Int))
+      prefix (T.SLam binder T.Nothing rest) = H.unpack binder : prefix rest
+      prefix _ = []
+  Classes.SourceRootLowering lowered labels _ _ <- right lower
+  let names = [H.unpack b | (b, _, _) <- labels]
+  check "deep root width" 32768 (length names)
+  check "deep root distinct binders" 32768 (Set.size (Set.fromList names))
+  check "deep root labels match lambda order" True (prefix lowered == names)
+  -- Exercise the mapper separately. The real label lookup consumes no
+  -- fresh names, so matching labels alone cannot detect reversed effects.
+  let infos = M.singleton "C" (Classes.Info klass "Dict_C" "MkDict_C" [] [])
+      allocate (binder, cls) =
+        Fresh.freshBind (Fresh.freshLift (Classes.lookupInfo infos cls)) $ \_ ->
+          Fresh.freshName binder
+      run mapper xs = case Fresh.runFreshState (mapper allocate xs) 7 (Fresh.reservedNames ["a7"]) of
+        T.Left err -> Left (H.unpack err)
+        T.Right (labels, count, used) -> Right (map H.unpack labels, count, map H.unpack (S.toList used))
+      valid = [("a", "C"), ("b", "C"), ("c", "C")]
+      invalid = [("a", "C"), ("b", "Missing"), ("c", "Later")]
+  check "fresh order and reservations" (Right (["a8", "b9", "c10"], 11, ["a7", "a8", "b9", "c10"]))
+    (run Classes.mapFreshStrict valid)
+  check "fresh sequence matches mapM" (run Std.mapM valid) (run Classes.mapFreshStrict valid)
+  check "first missing class" (Left "unknown class: Missing") (run Classes.mapFreshStrict invalid)
+  check "fresh failure matches mapM" (run Std.mapM invalid) (run Classes.mapFreshStrict invalid)
+  check "failed lookup leaves tail unevaluated" (Left "unknown class: Missing")
+    (run Classes.mapFreshStrict (take 2 invalid ++ [error "visited a slot after failure"]))
+
 wave3GroundChecks :: IO ()
 wave3GroundChecks = do
   let checkedAt ctx (T.Right x) = pure x
@@ -7885,6 +8005,20 @@ wave3GroundChecks = do
           )
         )
       ])
+  let expectOpen label ps rhs = do
+        let members = [(V.fromInt 113, ("trialOpen", T.Nothing, rhs))]
+        (_, low) <- checkedAt label (Inference.prepareIndexedGroupIn (T.Just openEnv) bindTrial ps ds members)
+        case Inference.unsignedGroundIndexedWith True (T.Just openEnv) ps members low of
+          T.Right T.Nothing -> pure ()
+          _ -> fail (label ++ " did not decline the open root")
+        case Inference.compileLocalFileTrialWithNewtypes S.empty openEnv bindTrial "open" ps ds members of
+          T.Left err -> check label "non-ground local evidence" (H.unpack err)
+          T.Right _ -> fail (label ++ " admitted a non-ground local trial")
+        _ <- checkedAt label (Inference.compileFileGroupWithNewtypes S.empty False openEnv bindTrial "open" ps ds members)
+        pure ()
+  expectOpen "open argument" baseParams (lam "x" (app (app gConst2 (var "x")) emptyCell))
+  expectOpen "projection" [] (lam "x" (lam "y" (var "x")))
+  localTrialChecks
   -- === W3-B1: groundRootHeadSafe with GroundQuantifiedUse partial / eta-reduced apps ===
   _ <- verifyUnsigned "w3b1-eta-reduced-multi-forall-import" True baseParams
     [(V.fromInt 120, ("w3b1Eta", T.Nothing, lam "x" (app gConst2 (var "x"))))]
