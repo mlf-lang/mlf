@@ -156,6 +156,11 @@ static const uint64_t mlf_sm_coff_stop __attribute__((section(".mlfsm$z"), used)
  * ============================================================================ */
 
 static int mlf_sm_initialized;
+/* Discovery is final even when the image has no usable stack maps. */
+static int mlf_sm_loaded;
+#ifdef MLF_STACKMAP_TEST_HOOKS
+static unsigned mlf_sm_section_loads;
+#endif
 static int mlf_sm_active;
 static int mlf_sm_stats_enabled;
 static MlfSmFuncIndex *mlf_sm_funcs;
@@ -769,10 +774,17 @@ static void mlf_sm_init(void) {
 
     const char *env = getenv("MLF_STACKMAP");
     if (env && env[0] == '0') {
+        mlf_sm_loaded = 1;
         mlf_sm_active = 0;
-        return;
     }
+}
 
+/* Keep section discovery and index allocation out of the stack scan. */
+static MLF_NOINLINE void mlf_sm_load_section(void) {
+    mlf_sm_loaded = 1;
+#ifdef MLF_STACKMAP_TEST_HOOKS
+    ++mlf_sm_section_loads;
+#endif
     const uint8_t *sec_start = NULL;
     size_t sec_len = 0u;
 
@@ -805,6 +817,10 @@ static void mlf_sm_init(void) {
     if (sec_start && sec_len >= sizeof(MlfStackMapUnitHeader)) {
         (void)mlf_sm_parse_buffer(sec_start, sec_len);
     }
+}
+
+static inline void mlf_sm_ensure_loaded(void) {
+    if (MLF_UNLIKELY(!mlf_sm_loaded)) mlf_sm_load_section();
 }
 
 /* ============================================================================
@@ -1548,11 +1564,12 @@ static MLF_NOINLINE int old_scan_stack_hook(uintptr_t lo, uintptr_t hi, uintptr_
 }
 
 /* ============================================================================
- * Test-Only Hooks (NEVER exported in production mlf_runtime.o -> 137==137 ABI)
+ * Test-Only Hooks (never exported in production mlf_runtime.o)
  * ============================================================================ */
 #ifdef MLF_STACKMAP_TEST_HOOKS
 int mlf_sm_test_load_buffer(const void *buf, size_t len) {
     gc_start();
+    mlf_sm_loaded = 1;
     const char *env = getenv("MLF_STACKMAP");
     if (env && env[0] == '0') {
         mlf_sm_reset_index();
@@ -1562,8 +1579,17 @@ int mlf_sm_test_load_buffer(const void *buf, size_t len) {
 }
 
 void mlf_sm_test_clear(void) {
+    mlf_sm_loaded = 1;
     mlf_sm_reset_index();
     memset(&mlf_sm_stats, 0, sizeof mlf_sm_stats);
+}
+
+int mlf_sm_test_is_loaded(void) {
+    return mlf_sm_loaded;
+}
+
+unsigned mlf_sm_test_section_loads(void) {
+    return mlf_sm_section_loads;
 }
 
 int mlf_sm_test_is_active(void) {

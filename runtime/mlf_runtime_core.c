@@ -101,6 +101,7 @@ static size_t old_pending_max_heap_bytes;
 static void gc_verify_static_alignment(void);
 static void nursery_init(void);
 static void mlf_sm_init(void);
+static inline void mlf_sm_ensure_loaded(void);
 static void oldgen_setup_hooks(int verify_level);
 static void *raw_malloc(size_t size) { return malloc(size ? size : 1); }
 static void *raw_calloc(size_t count, size_t size) { return calloc(count ? count : 1, size ? size : 1); }
@@ -2575,6 +2576,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     } else {
         MLF_CAPTURE_X86_64_RBP(caller_rbp);
     }
+    mlf_sm_ensure_loaded();
     double t0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
 
     nursery_in_gc = 1;
@@ -3507,6 +3509,7 @@ static void old_verify_after_sweep_hook(void) {
 }
 
 static void old_pre_major_gc_hook(void) {
+    mlf_sm_ensure_loaded();
     if (nursery_enabled && !nursery_in_gc &&
         (nursery_active_idx != SIZE_MAX || nursery_next_free_scan > 0u)) {
         nursery_minor_gc_impl(1);
@@ -3866,6 +3869,7 @@ uint64_t mlf_oldgen_mark_overflows_for_test(void) {
 
 void mlf_oldgen_collect_no_pre_minor_for_test(void) {
     gc_start();
+    mlf_sm_ensure_loaded();
     old_collect_internal();
 }
 
