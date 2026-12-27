@@ -564,8 +564,9 @@ compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known f
             Left recErr ->
               if shortCircuitLocal && eqString recErr "evidence depends on a quantified local type"
                 then Left "non-ground local evidence"
-                else case unsignedGroundIndexedIn known parameters members lowered of
-                  Right fragment -> Right (report IndexedSpecialized fragment)
+                else case unsignedGroundIndexedWith shortCircuitLocal known parameters members lowered of
+                  Right (Just fragment) -> Right (report IndexedSpecialized fragment)
+                  Right Nothing -> Left "non-ground local evidence"
                   Left ugErr ->
                     if shortCircuitLocal && eqString ugErr "evidence depends on a quantified local type"
                       then Left "non-ground local evidence"
@@ -4702,7 +4703,23 @@ groundPrincipalImport name ty =
 -- Keep the declared source binding and all use sites; the root is
 -- admitted only if its result and its complete checked term are solved
 -- without any expected type. Every admitted import has rank one.
-unsignedGroundIndexedIn known parameters members lowered = case (members, lowered) of
+unsignedGroundIndexedIn known parameters members lowered = do
+  result <- unsignedGroundIndexedWith False known parameters members lowered
+  case result of
+    Just fragment -> Right fragment
+    Nothing -> Left "non-ground local evidence"
+
+-- Only the speculative local trial can decline a proven open root.
+-- Failure to infer it here still permits ordinary inference to solve it.
+unsignedGroundIndexedWith ::
+  forall a b c d.
+  Bool ->
+  Maybe Open.Environment ->
+  [(V.Index a, String, XType)] ->
+  [(V.Index b, (String, Maybe c, SExpr))] ->
+  (SProgram, d) ->
+  Either String (Maybe Open.Fragment)
+unsignedGroundIndexedWith groundOnly known parameters members lowered = case (members, lowered) of
   ([(identity, (name, Nothing, _))], (SProgram declarations expression, _)) -> do
     let indexed = zip parameters (range 0 (length parameters - 1))
         admitted =
@@ -4727,7 +4744,16 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
       _ -> Left "unsigned ground requires a singleton nonrecursive binding"
     env <- Open.environmentUsing known declarations
     let datatypes = Open.dataEnvironment env; count = length parameters
-    let infer = do
+    let checked (expected, implementation) = do
+          fragment <- Open.check env ps (groundCheckGroup members (XLet (XName count name) implementation (XConstructor "()" [])))
+          ensure
+            ( case Open.bindings fragment of
+                [(actual, ty)] -> eqString (X.nameHint actual) name && T.alphaEq expected ty
+                _ -> False
+            )
+            "unsigned ground export mismatch"
+          Right (Just fragment)
+        infer = do
           (template, ty, solved) <-
             groundInferIn
               (groundModuleContextWith GroundExactGeneralizeLets datatypes globals rhs)
@@ -4739,7 +4765,7 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
             Right closed -> case groundSeal solved template of
               Right sealed -> do
                 groundDeclarationRep ExistingDeclaration solved template template
-                Right (closed, sealed)
+                checked (closed, sealed)
               Left _ ->
                 let peelTop node = case node of
                       GroundLambda _ _ _ body -> peelTop body
@@ -4747,25 +4773,24 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
                  in do
                       ensure (groundPlainUnsignedBody rhs) "ground specialization requires plain body"
                       groundDeclarationRep InferredDeclaration solved template (peelTop template)
-                      mapEither (closed,) (groundSealStandalone True M.empty solved template)
+                      sealed <- groundSealStandalone True M.empty solved template
+                      checked (closed, sealed)
             Left _ ->
-              let parameterized = groundParameterSpineIn True datatypes ps solved rhs ty template
-               in if null parameters
-                    then case groundProjection solved template of
-                      Right proof -> Right proof
-                      Left _ -> parameterized
-                    else parameterized
-    (expected, implementation) <- case (if null parameters then sourceProjection 1 rhs else Nothing) of
-      Just proof -> Right proof
+              if groundOnly
+                then Right Nothing
+                else
+                  let parameterized = groundParameterSpineIn True datatypes ps solved rhs ty template
+                   in do
+                        proof <-
+                          if null parameters
+                            then case groundProjection solved template of
+                              Right projection -> Right projection
+                              Left _ -> parameterized
+                            else parameterized
+                        checked proof
+    case (if null parameters then sourceProjection 1 rhs else Nothing) of
+      Just proof -> if groundOnly then Right Nothing else checked proof
       Nothing -> infer
-    fragment <- Open.check env ps (groundCheckGroup members (XLet (XName count name) implementation (XConstructor "()" [])))
-    ensure
-      ( case Open.bindings fragment of
-          [(actual, ty)] -> eqString (X.nameHint actual) name && T.alphaEq expected ty
-          _ -> False
-      )
-      "unsigned ground export mismatch"
-    Right fragment
   _ -> Left "unsigned ground requires an inferred binding"
 
 -- Each member of a fully signed recursive group can be checked against the

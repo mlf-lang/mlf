@@ -1712,7 +1712,7 @@ lowerPreparedRoot
       case lowered of
         (rhs, wanted) -> do
           labels <-
-            mapM
+            mapFreshStrict
               ( \(binder, classIdentity) -> do
                   info <- freshLift (lookupInfo infos classIdentity)
                   case info of
@@ -1722,7 +1722,7 @@ lowerPreparedRoot
               wanted
           freshPure
             ( SourceRootLowering
-                (foldr (\(binder, _) rest -> SLam binder Nothing rest) rhs wanted)
+                (foldlStrict (\rest (binder, _) -> SLam binder Nothing rest) rhs (reverse wanted))
                 labels
                 candidates
                 usesManaged
