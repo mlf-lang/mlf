@@ -118,6 +118,13 @@ objects enter the same linker, including its Prelude admission checks.
 | `PREFIX.mlfco` | Independently checked SCC fragments and their import parameters |
 | `PREFIX.queries` | Inferred/reused groups, stable member inventories and query fingerprints |
 
+`emlf build --emit checked --steps PLAN SPEC -o PREFIX` compiles each ordered
+`(spec, prefix)` step in `PLAN` (`MLF-CRATE-PLAN-1`) followed by `SPEC` in one
+retained compiler session. It writes the same `.mlfci`, `.mlfco`, `.queries`,
+and query-cache artifacts for every crate while reusing admitted upstream
+metadata and dropping upstream implementation objects once published.
+`-Zincremental-verify-ich` is supported across all plan steps and `SPEC`.
+
 `emlf build --emit llvm SPEC -o PREFIX > program.ll` writes the same
 artifacts and publishes the query generation, then links the retained checked
 root and emits LLVM in the same invocation. Dependency implementation objects

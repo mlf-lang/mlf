@@ -4,7 +4,7 @@ module OptimizationMetadata (run) where
 import Control.Exception (ErrorCall (..), IOException, bracket, catch, displayException, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.List (intercalate)
-import System.Directory (canonicalizePath, createDirectory, doesFileExist, getTemporaryDirectory,
+import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, doesFileExist, getTemporaryDirectory,
                          removeDirectoryRecursive, removeFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.IO (IOMode (WriteMode), hClose, hPutChar, openBinaryFile, openBinaryTempFile)
@@ -107,6 +107,7 @@ run = bracket temporary cleanup $ \path -> do
   slotChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
+  loadPlanCheckedChecks (path ++ ".checked-plan")
   objectCacheChecks (path ++ ".objects")
   track4b1Checks
   where
@@ -1211,6 +1212,152 @@ planPreludeChecks scratch = bracket (createDirectory scratch >> canonicalizePath
   expected <- missing (compileWith fresh "missing-fresh")
   actual <- missing (compile "missing")
   need "plan changed the ordinary missing-file diagnostic" (actual == expected)
+
+-- Verify loadPlanWith retainObjects=False drops upstream CrateObjects while
+-- producing byte-identical .mlfci/.mlfco/.queries artifacts to standalone builds.
+loadPlanCheckedChecks :: FilePath -> IO ()
+loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalizePath scratch) removeDirectoryRecursive $ \dir -> do
+  let path name = H.literal (dir ++ "/" ++ name)
+      preludeFile = path "builtin.mlfci"
+      depSrc = path "Dep.emlf"
+      rootSrc = path "Root.emlf"
+      badSrc = path "Bad.emlf"
+      save bytes = P.writeByteFileOrError preludeFile bytes >>= \err -> need "failed to write checked-plan Prelude" (H.unpack err == "")
+      succeed action = action >>= \r -> case r of
+        T.Left msg -> fail (H.unpack msg)
+        T.Right v -> pure v
+      expectLeft label want action = action >>= \r -> case r of
+        T.Left msg -> need (label ++ ": got " ++ H.unpack msg) (H.unpack msg == want)
+        T.Right _ -> fail (label ++ ": expected Left " ++ want)
+      noInstall _ = fail "explicit Prelude unexpectedly required installation"
+      writeSpec specPath identity srcMod srcPath deps cacheDir =
+        P.writeFile specPath $
+          Separate.pack
+            [ "MLF-CRATE-1",
+              identity,
+              "",
+              "true",
+              Separate.pack [Separate.pack [srcMod, srcPath]],
+              Separate.pack deps,
+              cacheDir,
+              path "builtin"
+            ]
+      snapshot stem = do
+        ci <- succeed (Storage.readRaw (path (stem ++ ".mlfci")))
+        co <- succeed (Storage.readRaw (path (stem ++ ".mlfco")))
+        qr <- succeed (Storage.readRaw (path (stem ++ ".queries")))
+        pure (ci, co, qr)
+      sameArtifacts label (ci1, co1, _) (ci2, co2, _) = do
+        eqCi <- P.byteArrayEqual ci1 ci2
+        eqCo <- P.byteArrayEqual co1 co2
+        need (label ++ " .mlfci mismatch") eqCi
+        need (label ++ " .mlfco mismatch") eqCo
+      sameTriplet label t1@(_, _, qr1) t2@(_, _, qr2) = do
+        sameArtifacts label t1 t2
+        eqQr <- P.byteArrayEqual qr1 qr2
+        need (label ++ " .queries mismatch") eqQr
+      removeIfExists f = doesFileExist f >>= \e -> if e then removeFile f else pure ()
+      removeDirIfExists d = doesDirectoryExist d >>= \e -> if e then removeDirectoryRecursive d else pure ()
+  bytes <- succeed (Literal.openCompilerImage Builtin.interfaceOctets)
+  save bytes
+  writeFile (H.unpack depSrc) "module Dep (answer) where\nimport MLF.Primitive\nanswer :: Int\nanswer = 40\n"
+  writeFile (H.unpack rootSrc) "module Root (total) where\nimport MLF.Primitive\nimport Dep (answer)\ntotal :: Int\ntotal = addInt answer 2\n"
+  writeFile (H.unpack badSrc) "module Bad where\nimport MLF.Primitive\nbroken :: Int\nbroken = True\n"
+  let depSpec = path "dep.spec"
+      rootSpec = path "root.spec"
+      badSpec = path "bad.spec"
+      depPrefix = path "dep"
+      rootPrefix = path "root"
+      badPrefix = path "bad"
+      depCache = dir ++ "/dep.cache"
+      rootCache = dir ++ "/root.cache"
+      badCache = dir ++ "/bad.cache"
+  writeSpec depSpec "dep/0.1.0/library" "Dep" depSrc [preludeFile] (H.literal depCache)
+  writeSpec rootSpec "root/0.1.0/library" "Root" rootSrc [preludeFile, path "dep.mlfci"] (H.literal rootCache)
+  writeSpec badSpec "bad/0.1.0/library" "Bad" badSrc [preludeFile] (H.literal badCache)
+  -- 1. Standalone baseline compilation (cold + warm) at exact paths.
+  succeed (Session.compileSpecFileUsingInstaller False noInstall depSpec depPrefix)
+  succeed (Session.compileSpecFileUsingInstaller False noInstall rootSpec rootPrefix)
+  depBase <- snapshot "dep"
+  rootBase <- snapshot "root"
+  forM_ ["dep.mlfci", "dep.mlfco", "dep.queries", "root.mlfci", "root.mlfco", "root.queries"] $ \f ->
+    removeIfExists (dir ++ "/" ++ f)
+  succeed (Session.compileSpecFileUsingInstaller False noInstall depSpec depPrefix)
+  succeed (Session.compileSpecFileUsingInstaller False noInstall rootSpec rootPrefix)
+  depWarmBase <- snapshot "dep"
+  rootWarmBase <- snapshot "root"
+  forM_ ["dep.queries", "root.queries"] $ \qf -> do
+    rep <- PJson.read (path qf)
+    need (qf ++ " standalone warm inferred_groups /= 0") (PJson.equal (PJson.get "inferred_groups" rep) (PJson.num 0))
+    need (qf ++ " standalone warm reused_groups /= 1") (PJson.equal (PJson.get "reused_groups" rep) (PJson.num 1))
+  forM_ ["dep.mlfci", "dep.mlfco", "dep.queries", "root.mlfci", "root.mlfco", "root.queries"] $ \f ->
+    removeIfExists (dir ++ "/" ++ f)
+  removeDirIfExists depCache
+  removeDirIfExists rootCache
+  -- 2. Retained plan compilation with retainObjects = False must keep sessionObjects empty
+  --    and produce byte-identical .mlfci/.mlfco/.queries for every crate.
+  let planFile = path "build.plan"
+  P.writeFile planFile $ Separate.pack ["MLF-CRATE-PLAN-1", Separate.pack [Separate.pack [depSpec, depPrefix]]]
+  sessionNoObj <- succeed (Session.loadPlanWith False False noInstall planFile)
+  need "loadPlanWith False must not retain upstream CrateObjects" (M.null (Session.sessionObjects sessionNoObj))
+  _ <- succeed (Session.compileInSession sessionNoObj False noInstall rootSpec rootPrefix)
+  depPlanned <- snapshot "dep"
+  rootPlanned <- snapshot "root"
+  sameTriplet "dep standalone vs loadPlanWith False" depBase depPlanned
+  sameTriplet "root standalone vs loadPlanWith False" rootBase rootPlanned
+  -- 3. Warm rerun with verifyAll = True still keeps sessionObjects empty,
+  --    matches the warm standalone .mlfci/.mlfco/.queries triplet, and reuses all cached groups.
+  forM_ ["dep.mlfci", "dep.mlfco", "dep.queries", "root.mlfci", "root.mlfco", "root.queries"] $ \f ->
+    removeIfExists (dir ++ "/" ++ f)
+  sessionVerify <- succeed (Session.loadPlanWith False True noInstall planFile)
+  need "loadPlanWith False True must not retain upstream CrateObjects" (M.null (Session.sessionObjects sessionVerify))
+  _ <- succeed (Session.compileInSession sessionVerify True noInstall rootSpec rootPrefix)
+  depWarm <- snapshot "dep"
+  rootWarm <- snapshot "root"
+  sameTriplet "dep warm standalone vs loadPlanWith False True" depWarmBase depWarm
+  sameTriplet "root warm standalone vs loadPlanWith False True" rootWarmBase rootWarm
+  forM_ ["dep.queries", "root.queries"] $ \qf -> do
+    rep <- PJson.read (path qf)
+    need (qf ++ " warm inferred_groups /= 0") (PJson.equal (PJson.get "inferred_groups" rep) (PJson.num 0))
+    need (qf ++ " warm reused_groups /= 1") (PJson.equal (PJson.get "reused_groups" rep) (PJson.num 1))
+  -- 4. Default loadPlan retains Dep's CrateObject by canonical path.
+  sessionWithObj <- succeed (Session.loadPlan noInstall planFile)
+  depMetaCanon <- P.canonicalPath (path "dep.mlfci")
+  need "loadPlan must retain upstream CrateObject"
+    (M.member P.compareString depMetaCanon (Session.sessionObjects sessionWithObj))
+  -- 5. Empty plan succeeds with empty sessionObjects.
+  let emptyPlan = path "empty.plan"
+  P.writeFile emptyPlan $ Separate.pack ["MLF-CRATE-PLAN-1", Separate.pack []]
+  sessionEmpty <- succeed (Session.loadPlanWith False False noInstall emptyPlan)
+  need "empty plan must have empty sessionObjects" (M.null (Session.sessionObjects sessionEmpty))
+  -- 6. Missing, directory, and malformed plans fail closed with the exact crate plan diagnostics.
+  let missingPlan = path "missing.plan"
+  expectLeft "missing plan file" ("crate plan does not exist: " ++ H.unpack missingPlan)
+    (Session.loadPlanWith False False noInstall missingPlan)
+  expectLeft "directory plan path" ("crate plan does not exist: " ++ dir)
+    (Session.loadPlanWith False False noInstall (H.literal dir))
+  let badPlan = path "malformed.plan"
+  P.writeFile badPlan "not-a-plan"
+  expectLeft "unframed plan" "malformed module artifact framing" (Session.loadPlanWith False False noInstall badPlan)
+  P.writeFile badPlan $ Separate.pack ["WRONG-PLAN-HEADER", Separate.pack []]
+  expectLeft "invalid plan header" "invalid crate plan" (Session.loadPlanWith False False noInstall badPlan)
+  P.writeFile badPlan $ Separate.pack ["MLF-CRATE-PLAN-1", Separate.pack [Separate.pack ["only-spec"]]]
+  expectLeft "invalid plan row" "invalid crate plan row" (Session.loadPlanWith False False noInstall badPlan)
+  P.writeFile badPlan $ Separate.pack ["MLF-CRATE-PLAN-1", Separate.pack [Separate.pack ["", depPrefix]]]
+  expectLeft "empty plan field" "empty crate plan specification or output" (Session.loadPlanWith False False noInstall badPlan)
+  -- 7. A failing step aborts the plan before executing subsequent steps.
+  let afterFailPrefix = path "after-fail"
+      afterFailSpec = path "after-fail.spec"
+  writeSpec afterFailSpec "after/0.1.0/library" "Dep" depSrc [preludeFile] (H.literal (dir ++ "/after.cache"))
+  P.writeFile badPlan $
+    Separate.pack
+      [ "MLF-CRATE-PLAN-1",
+        Separate.pack [Separate.pack [badSpec, badPrefix], Separate.pack [afterFailSpec, afterFailPrefix]]
+      ]
+  failRes <- Session.loadPlanWith False False noInstall badPlan
+  need "failing plan step must return Left" (case failRes of T.Left _ -> True; T.Right _ -> False)
+  afterExists <- doesFileExist (H.unpack afterFailPrefix ++ ".mlfci")
+  need "failing plan step must not compile later steps" (not afterExists)
 
 -- The cache consumes a header and a digest, independent of lowering. Use a
 -- minimal LC_BUILD_VERSION object and inject generation failures on hits.

@@ -33,6 +33,7 @@ module Bootstrap.CrateSession
     recordCompiled,
     recordPublishedMetadata,
     loadPlan,
+    loadPlanWith,
     compileInSession,
     sessionObjects,
     QueryStorage (..),
@@ -225,15 +226,27 @@ loadPlan ::
   (String -> IO (Either String String)) ->
   String ->
   IO (Either String CompilationSession)
-loadPlan install path = do
-  contents <- readFile path
-  case planEntries contents of
-    Left message -> ioReturn (Left message)
-    Right entries -> do
-      compiler <- compilerImageDigest
-      prelude <- Artifact.newPlanPrelude
-      receipts <- stToIO (newSTArray 1 M.empty)
-      loadPlanEntries install compiler prelude receipts M.empty M.empty entries
+loadPlan = loadPlanWith True False
+
+loadPlanWith ::
+  Bool ->
+  Bool ->
+  (String -> IO (Either String String)) ->
+  String ->
+  IO (Either String CompilationSession)
+loadPlanWith retainObjects verifyAll install path = do
+  present <- fileExists path
+  if not present
+    then ioReturn (Left ("crate plan does not exist: " ++ path))
+    else do
+      contents <- readFile path
+      case planEntries contents of
+        Left message -> ioReturn (Left message)
+        Right entries -> do
+          compiler <- compilerImageDigest
+          prelude <- Artifact.newPlanPrelude
+          receipts <- stToIO (newSTArray 1 M.empty)
+          loadPlanEntries retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
 
 planEntries contents = do
   fields <- Separate.unpack contents
@@ -253,26 +266,39 @@ planEntries contents = do
         rows
     _ -> Left "invalid crate plan"
 
-loadPlanEntries install compiler prelude receipts headers objects entries =
+loadPlanEntries retainObjects verifyAll install compiler prelude receipts headers objects entries =
   let session = RetainedSession (PlanInputs compiler headers prelude) objects receipts
    in case entries of
         [] -> ioReturn (Right session)
         (spec, prefix) : rest -> do
-          result <- compileInSession session False install spec prefix
+          result <- compileInSession session verifyAll install spec prefix
           case result of
             Left message -> ioReturn (Left message)
             Right compiled -> case compiledMetadata compiled of
               Nothing -> ioReturn (Left "crate plan publication lacks metadata")
               Just header -> do
                 path <- canonicalPath (prefix ++ ".mlfci")
-                loadPlanEntries
-                  install
-                  compiler
-                  prelude
-                  receipts
-                  (M.insert compareString path header headers)
-                  (M.insert compareString path (compiledObject compiled) objects)
-                  rest
+                let nextHeaders = M.insert compareString path header headers
+                    nextObjects =
+                      if retainObjects
+                        then M.insert compareString path (compiledObject compiled) objects
+                        else objects
+                seq
+                  nextHeaders
+                  ( seq
+                      nextObjects
+                      ( loadPlanEntries
+                          retainObjects
+                          verifyAll
+                          install
+                          compiler
+                          prelude
+                          receipts
+                          nextHeaders
+                          nextObjects
+                          rest
+                      )
+                  )
 
 -- Loaded source producers use the same checked declaration groups and
 -- publication lifecycle as compileSpecFile. No closed-object compiler is

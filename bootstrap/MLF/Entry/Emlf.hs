@@ -121,6 +121,12 @@ options mode paths arguments =
 compileCrateCommand verifyAll arguments = case arguments of
   ["-Zincremental-verify-ich", file, "-o", prefix] -> compileCrateCommand True [file, "-o", prefix]
   [file, "-o", prefix, "-Zincremental-verify-ich"] -> compileCrateCommand True [file, "-o", prefix]
+  ["-Zincremental-verify-ich", "--steps", plan, file, "-o", prefix] ->
+    if verifyAll then fatal crateUsage else compileCratePlanCheckedCommand True plan file prefix
+  ["--steps", plan, file, "-o", prefix, "-Zincremental-verify-ich"] ->
+    if verifyAll then fatal crateUsage else compileCratePlanCheckedCommand True plan file prefix
+  ["--steps", plan, file, "-o", prefix] ->
+    compileCratePlanCheckedCommand verifyAll plan file prefix
   [file, "-o", prefix] -> do
     result <-
       if verifyAll
@@ -128,6 +134,44 @@ compileCrateCommand verifyAll arguments = case arguments of
         else CrateSession.compileSpecFileUsingInstaller False Prepared.installCompilerPrelude file prefix
     case result of { Left message -> fatal message; Right () -> ioReturn () }
   _ -> fatal crateUsage
+
+invalidCheckedPlanArg :: String -> Bool
+invalidCheckedPlanArg value =
+  stringLength value
+    == 0
+    || L.elem
+      eqString
+      value
+      [ "-o",
+        "--steps",
+        "-Zincremental-verify-ich",
+        "--emit",
+        "--codegen-cache",
+        "--query-report",
+        "--interface",
+        "--cache",
+        "--object",
+        "--native-request",
+        "--closure-report",
+        "--plan"
+      ]
+
+compileCratePlanCheckedCommand verifyAll plan file prefix =
+  if invalidCheckedPlanArg plan || invalidCheckedPlanArg file || invalidCheckedPlanArg prefix
+    then fatal crateUsage
+    else do
+      let install =
+            if verifyAll
+              then Crate.ensureBuiltinWith Prepared.cratePrelude
+              else Prepared.installCompilerPrelude
+      loaded <- CrateSession.loadPlanWith False verifyAll install plan
+      case loaded of
+        Left message -> fatal message
+        Right session -> do
+          result <- CrateSession.compileInSession session verifyAll install file prefix
+          case result of
+            Left message -> fatal message
+            Right _ -> ioReturn ()
 
 compileCrateLLVMCommand verifyAll arguments = case arguments of
   ["-Zincremental-verify-ich", file, "-o", prefix] -> compileCrateLLVMCommand True [file, "-o", prefix]
@@ -785,7 +829,7 @@ crateUsage =
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--codegen-cache DIR --query-report FILE]\n"
-    ++ "  emlf build --emit llvm --steps PLAN SPEC -o PREFIX\n"
+    ++ "  emlf build --emit checked|llvm --steps PLAN SPEC -o PREFIX\n"
     ++ "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n"
     ++ "  emlf build --emit library-llvm FILE.mlfci --native-request FILE\n"
     ++ "  emlf build --emit library-llvm SPEC -o PREFIX --native-request FILE [--closure-report FILE]\n"
