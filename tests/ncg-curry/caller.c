@@ -16,6 +16,8 @@ static int count, order[MAX_ARGS];
 
 static MlfValue *enter(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
+    /* Collect inside the generated worker's first demand, while its frame is live. */
+    if (count == 0) mlf_gc_collect();
     MlfValue *value = mlf_env_get(env, 0);
     assert(count < MAX_ARGS);
     order[count++] = (int)mlf_int_to_double(value);

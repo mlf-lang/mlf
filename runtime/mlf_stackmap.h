@@ -1,4 +1,4 @@
-/* Precise .rodata stack-map parser, SysV64, Arm64 and opt-in Win64 interleaved
+/* Precise .rodata stack-map parser, SysV64, Arm64 and Win64 interleaved
  * C<->MLF stack unwinder, and dual-track MLF_GC_VERIFY=2 verification gate
  * (#495 Phase 2).
  *
@@ -200,16 +200,16 @@ static inline uint16_t mlf_sm_host_abi(void) {
 }
 
 /* Win64 C frames need SEH unwind metadata even when Clang keeps RBP.
- * Keep the production walker off until native Win64 NCG qualification. */
+ * Build with MLF_WIN64_STACKMAP_SEH=0 to omit the walker entirely. */
 #if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)) && \
-    defined(MLF_WIN64_STACKMAP_SEH) && (MLF_WIN64_STACKMAP_SEH == 1)
+    (!defined(MLF_WIN64_STACKMAP_SEH) || (MLF_WIN64_STACKMAP_SEH != 0))
 #define MLF_SM_WIN64_SEH 1
 #else
 #define MLF_SM_WIN64_SEH 0
 #endif
 
 /* Other production targets never admit Win64 units. Keep the additional
- * decoding rules in the opt-in walker and cross-platform parser tests. */
+ * decoding rules in the SEH walker and cross-platform parser tests. */
 #if MLF_SM_WIN64_SEH || defined(MLF_STACKMAP_TEST_HOOKS)
 #define MLF_SM_WIN64_SITES 1
 #else
