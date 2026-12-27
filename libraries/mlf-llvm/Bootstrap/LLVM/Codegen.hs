@@ -652,6 +652,7 @@ generateWorkerProgramWithLintFacts codegenFacts runLint static families directPr
                               needCurryEnvStep,
                             writeBarrierDefinition,
                             forceDefinition,
+                            tailApplicationDefinitions needs,
                             if needs forcedApplicationSymbol then forcedApplicationDefinition else []
                           ]
                    in Right
@@ -1512,7 +1513,7 @@ callbackFresh private captured argument body = case (private, argument, body) of
                 else callbackFreshWith evaluate private captured argument body
       else callbackFreshWith evaluate private captured argument body
   (True, Nothing, _) -> callbackFreshWith evaluateSuspension private captured argument body
-  (False, Just _, _) -> callbackFreshWith continuationClosure private captured argument body
+  (False, Just _, _) -> callbackFreshBody (continuationClosure 2) private captured argument body
   _ -> callbackFreshWith evaluate private captured argument body
 
 closureChainPolicy :: String
@@ -1630,7 +1631,8 @@ sharedCurryOrder state name f =
     /= 0
     || L.length (A.captures f)
     >= 16
-    || L.length (A.captures f) + L.length (A.parameters f)
+    || L.length (A.captures f)
+    + L.length (A.parameters f)
     > 62
     || L.null (A.parameters f)
     then Nothing
@@ -2030,7 +2032,7 @@ multiLambdaPair captures params firstParam firstBody inner = do
                   M.fromList
                     O.compareName
                     (L.zipWith (\v reg -> (v, CGBinding reg False)) params argRegs)
-            definition bodySym ("ptr %env" : L.map pointer argRegs) (continuationClosure bodyScope inner)
+            definitionBody bodySym ("ptr %env" : L.map pointer argRegs) (continuationClosure (arity + 1) bodyScope inner)
             termSym <- sharedCurryTerminal True arity []
             curryDesc <- curryDescriptor bodySym termSym arity
             let code0 = sharedCurryStep0 arity termSym
@@ -2045,7 +2047,7 @@ multiLambdaPair captures params firstParam firstBody inner = do
                   M.fromList
                     O.compareName
                     (L.zipWith (\v reg -> (v, CGBinding reg False)) allNames allRegs)
-            definition bodySym (L.map pointer allRegs) (continuationClosure bodyScope inner)
+            definitionBody bodySym (L.map pointer allRegs) (continuationClosure (width + arity) bodyScope inner)
             termSym <- sharedCurryTerminal False (width + arity) []
             curryDesc <- curryDescriptor bodySym termSym (width + arity)
             code0 <- fresh "@mlf.code."
@@ -2136,10 +2138,16 @@ optionalFrameCallback captures body = do
               modify (\current -> withCallbacks (M.insert compareString key found (callbacks current)) current)
               cgPure found
 
-callbackFreshWith finish private captures argument body =
+returnValue generate scope body = do
+  value <- generate scope body
+  retTyped "ptr" value
+
+callbackFreshWith generate = callbackFreshBody (returnValue generate)
+
+callbackFreshBody finish private captures argument body =
   do
     name <- fresh "@mlf.code."
-    definition
+    definitionBody
       name
       (args2 "ptr %env" "ptr %arg")
       ( do
@@ -4454,7 +4462,7 @@ emitWorkerEntry deferred symbol name f =
                     finishWorkerSized (logical, logical + extra) scope (A.functionBody f)
               Just parameter ->
                 finishTransfer
-                  (Just (name, parameter, symbol))
+                  (ResumeWorker name parameter symbol)
                   (logical, logical + extra)
                   Nothing
                   scope
@@ -5773,6 +5781,8 @@ boxedTailTarget state name args = case M.lookup O.compareName name (functions st
 
 data WorkerResume = ReturnParameter XName | ReturnApplication
 
+data ReturnMode = ReturnWHNF | ResumeWorker XName WorkerResume String | ReturnClosure Bool
+
 -- The function and argument stay rooted in an ordinary lazy application.
 -- Its consumer already owns the iterative force loop and the update chain.
 returnApplication scope function argument = do
@@ -5781,6 +5791,8 @@ returnApplication scope function argument = do
   callPrivateHelper "@mlf.application.inline" (args2 (pointer f) (pointer a))
 
 dynamicResult state expression = case O.applications expression of
+  -- A class method selected from a dictionary is a computed function.
+  (IR.CCase _ _ _ _, _ : _) -> closureChainsEnabled state && L.not (IR.hasJoin expression)
   (IR.CVar name, args) ->
     L.not (L.null args)
       && ( case lookupDirectWorker state name of
@@ -5791,44 +5803,40 @@ dynamicResult state expression = case O.applications expression of
          )
   _ -> False
 
-continuationClosure scope expression = do
-  state <- get
-  let selectable branch = case branch of
-        IR.CVar _ -> True
-        IR.CApp _ _ -> dynamicResult state branch
+-- Unlike a boxed worker, a closure callback may return a deferred value.
+-- Its caller owns the final force. Keep that boundary across case arms and
+-- lets instead of forcing each continuation on the way back out.
+continuationClosure :: Int -> Map XName CGBinding -> IR.CoreExpr -> Build ()
+continuationClosure arity scope expression =
+  let selected = case expression of
+        IR.CCase _ _ _ _ -> L.not (L.isJust (IR.isSeqCore expression))
         _ -> False
-  let branch local body = case body of
-        IR.CVar n -> do binding <- lookupName local n; bindingOperand binding
-        IR.CApp _ _ ->
-          if dynamicResult state body
-            then case splitLastApp body of
-              Just (f, a) -> returnApplication local f a
-              Nothing -> evaluate local body
-            else evaluate local body
-        _ -> evaluate local body
-  if hasTailJoin expression
-    then evaluate scope expression
-    else case expression of
-      IR.CCase subject mb _ alts ->
-        case IR.isSeqCore expression of
-          Just _ -> evaluate scope expression
-          Nothing ->
-            if L.any (\(IR.CoreAlt _ body) -> selectable body) alts
-              then evaluateCase branch scope subject mb alts
-              else evaluate scope expression
-      IR.CApp _ _ -> case splitLastApp expression of
-        Just (f, a) -> case O.applications a of
-          (IR.CVar next, args) -> case boxedTailTarget state next args of
-            Just target ->
-              if dynamicResult state expression
+   in finishTransfer (ReturnClosure selected) (arity, arity) Nothing scope expression
+
+finishClosureApplication :: (Int, Bool) -> Map XName CGBinding -> IR.CoreExpr -> [IR.CoreExpr] -> Build ()
+finishClosureApplication mode scope expression args = do
+  state <- get
+  case splitLastApp expression of
+    Just (f, a) ->
+      if dynamicResult state expression
+        then do
+          resume <- case O.applications a of
+            (IR.CVar next, fields) -> do
+              target <- recursiveApplicationTarget state next fields
+              cgPure (L.isJust target)
+            _ -> cgPure False
+          -- Preserve selected alternatives and recursive continuations
+          -- that use the force loop. Other unsupported spines stay demanded.
+          if closureChainsEnabled state && L.length args <= 2 && L.not resume && L.not (liveWorkerSlot scope)
+            then returnValue (multiGenericApplicationWith (tailApplication (L.fst mode))) scope expression
+            else
+              if L.snd mode || resume
                 then do
-                  resumes <- applicationResume state next target
-                  if resumes then returnApplication scope f a else evaluate scope expression
-                else evaluate scope expression
-            Nothing -> evaluate scope expression
-          _ -> evaluate scope expression
-        Nothing -> evaluate scope expression
-      _ -> evaluate scope expression
+                  value <- returnApplication scope f a
+                  retTyped "ptr" value
+                else finishOrdinaryValue scope expression
+        else finishOrdinaryValue scope expression
+    Nothing -> finishOrdinaryValue scope expression
 
 -- A worker can pass a recursive call under a higher-order tail continuation.
 -- Entering that call from a memoizing thunk can return the next application
@@ -5847,6 +5855,15 @@ hasRecursiveContinuation state self expression =
           (IR.CPrim PIfThenElse, [_, yes, no]) -> look yes || look no
           (IR.CPrim PSeq, [_, next]) -> look next
           _ -> dynamicResult state expression && O.occurrences 1 self expression > 0
+
+recursiveApplicationTarget state name args = case boxedTailTarget state name args of
+  Just f -> do
+    yields <- applicationResume state name f
+    if yields then cgPure (Just f) else cgPure Nothing
+  Nothing -> cgPure Nothing
+
+applicationResumeEntry state name f =
+  emitWorkerEntry (Just ReturnApplication) (canonicalWorkerSymbol state name ++ ".application.resume") name f
 
 applicationResume state name f =
   let symbol = canonicalWorkerSymbol state name
@@ -5893,7 +5910,7 @@ hasOrdinaryTailTransfer state arity expression = case expression of
 finishOrdinarySized :: (Int, Int) -> Map XName CGBinding -> IR.CoreExpr -> Build ()
 finishOrdinarySized arity = finishOrdinaryWithDemandsSized arity Nothing
 
-finishOrdinaryWithDemandsSized = finishTransfer Nothing
+finishOrdinaryWithDemandsSized = finishTransfer ReturnWHNF
 
 finishTransfer deferred arity demands scope expression = do
   prior <- gets emittedCount
@@ -5902,7 +5919,7 @@ finishTransfer deferred arity demands scope expression = do
     < 0
     && prior
     >= 4097
-    && L.not (L.isJust deferred)
+    && (case deferred of ReturnWHNF -> True; _ -> False)
     && L.not (IR.hasJoin expression)
     && L.not (Core.hasJumpTo (joinTargetIds state) expression)
     && L.not (hasOrdinaryTailTransfer state (L.snd arity) expression)
@@ -5918,6 +5935,19 @@ finishOrdinaryValue scope expression = do
 
 finishTransferBody deferred arity demands scope expression =
   let finish = finishTransfer deferred arity Nothing
+      finishApplication args = case deferred of
+        ReturnClosure selected -> finishClosureApplication (L.snd arity, selected) scope expression args
+        ResumeWorker _ ReturnApplication _ -> do
+          state <- get
+          case splitLastApp expression of
+            Just (f, a) ->
+              if dynamicResult state expression
+                then do
+                  value <- returnApplication scope f a
+                  retTyped "ptr" value
+                else finishOrdinaryValue scope expression
+            Nothing -> finishOrdinaryValue scope expression
+        _ -> finishOrdinaryValue scope expression
    in case expression of
         IR.CJoin IR.JoinPure j params rhs body -> do
           saved <- get
@@ -5972,14 +6002,14 @@ finishTransferBody deferred arity demands scope expression =
           failure "LLVM internal error: JoinRec IO outside PIOBind continuation"
         IR.CJump j args -> emitCoreJump scope j args
         IR.CVar name -> case deferred of
-          Just (_, ReturnParameter parameter, _) ->
+          ResumeWorker _ (ReturnParameter parameter) _ ->
             if O.eqName name parameter
               then do
                 value <- thunk scope expression
                 emit ("  ret ptr " ++ value)
               else finishOrdinaryValue scope expression
-          Just (_, ReturnApplication, _) -> do value <- thunk scope expression; emit ("  ret ptr " ++ value)
-          Nothing -> finishOrdinaryValue scope expression
+          ReturnWHNF -> finishOrdinaryValue scope expression
+          _ -> returnValue thunk scope expression
         IR.CLet n _ rhs body -> do
           state <- get
           let fs = functions state
@@ -6046,27 +6076,37 @@ finishTransferBody deferred arity demands scope expression =
                 finish scope' next
           (IR.CVar name, args) -> do
             state <- get
-            case ordinaryTailTarget state (L.snd arity) name args of
-              Just f ->
-                if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope
-                  then finishOrdinaryValue scope expression
-                  else do
-                    symbol <- case deferred of
-                      Just (self, _, entry) -> if O.eqName name self then cgPure entry else worker name f
-                      Nothing -> worker name f
-                    prepared <- workerArguments scope f args
-                    value <- mustTailPointer symbol (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))))
-                    emit ("  ret ptr " ++ value)
-              Nothing -> case deferred of
-                Just (_, ReturnApplication, _) -> case splitLastApp expression of
-                  Just (f, a) ->
-                    if dynamicResult state expression
-                      then do
-                        value <- returnApplication scope f a
-                        emit ("  ret ptr " ++ value)
-                      else finishOrdinaryValue scope expression
-                  Nothing -> finishOrdinaryValue scope expression
-                _ -> finishOrdinaryValue scope expression
+            let width = L.snd arity
+                transfer symbol f = do
+                  prepared <- workerArguments scope f args
+                  let operands = padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared)))
+                  value <- tailPointer width symbol operands
+                  retTyped "ptr" value
+            -- A callback may re-enter a worker that passes itself under a
+            -- higher-order continuation (foldM). Its ordinary entry forces
+            -- each bind result before returning. Use the same private resume
+            -- entry as a suspension so the caller can run the force loop.
+            resume <- case deferred of
+              ReturnClosure _ ->
+                if closureChainsEnabled state && L.not (liveWorkerSlot scope)
+                  then recursiveApplicationTarget state name args
+                  else cgPure Nothing
+              _ -> cgPure Nothing
+            case resume of
+              Just f -> do
+                entry <- applicationResumeEntry state name f
+                transfer entry f
+              Nothing -> case ordinaryTailTarget state width name args of
+                Just f ->
+                  if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope
+                    then finishOrdinaryValue scope expression
+                    else do
+                      symbol <- case deferred of
+                        ResumeWorker self _ entry -> if O.eqName name self then cgPure entry else worker name f
+                        _ -> worker name f
+                      transfer symbol f
+                Nothing -> finishApplication args
+          (IR.CCase _ _ _ _, args) -> finishApplication args
           _ -> finishOrdinaryValue scope expression
 
 wrapper :: XName -> A.WorkerFunction -> Build String
@@ -6382,15 +6422,15 @@ evaluateSuspension scope expression = case O.applications expression of
     state <- get
     case boxedTailTarget state name args of
       Just f ->
-        let enter mode suffix = do
-              entry <- emitWorkerEntry (Just mode) (canonicalWorkerSymbol state name ++ suffix) name f
+        let enter buildEntry = do
+              entry <- buildEntry
               prepared <- workerArguments scope f args
               call entry (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))))
          in case deferredResultParameter name f of
-              Just parameter -> enter (ReturnParameter parameter) ".resume"
+              Just parameter -> enter (emitWorkerEntry (Just (ReturnParameter parameter)) (canonicalWorkerSymbol state name ++ ".resume") name f)
               Nothing -> do
                 yields <- applicationResume state name f
-                if yields then enter ReturnApplication ".application.resume" else evaluate scope expression
+                if yields then enter (applicationResumeEntry state name f) else evaluate scope expression
       Nothing -> evaluate scope expression
   _ -> evaluate scope expression
 
@@ -7223,8 +7263,10 @@ dispatchCase value fallback labelled = do
               if complete
                 then emitExhaustiveSwitch key choices
                 else emitArmSwitch key fallback choices
-         in if distinct /= L.length arms
-              || distinct > width
+         in if distinct
+              /= L.length arms
+              || distinct
+              > width
               || L.not (L.all member rest)
               || (L.not complete && L.not (L.isJust (caseFallback labelled)))
               then generic
@@ -8482,7 +8524,9 @@ ordinaryGenericApplication scope expression = do
   case planned of { Just result -> cgPure result; Nothing -> genericOperands scope expression }
 
 multiGenericApplication :: Map XName CGBinding -> IR.CoreExpr -> Build String
-multiGenericApplication scope expression =
+multiGenericApplication = multiGenericApplicationWith applyChunks
+
+multiGenericApplicationWith applyValues scope expression =
   case O.applications expression of
     (head, args) ->
       if L.null args
@@ -8508,7 +8552,96 @@ multiGenericApplication scope expression =
                 IR.CVar _ -> thunk scope prefix
                 _ -> evaluate scope prefix
               vals <- L.mapM (thunk scope) extra
-              applyChunks fn vals
+              applyValues fn vals
+
+tailPointer :: Int -> String -> [String] -> Build String
+tailPointer arity target operands =
+  if L.length operands == arity
+    then mustTailPointer target operands
+    else tailCallTyped "ptr" target operands
+
+tailApplication :: Int -> String -> [String] -> Build String
+tailApplication arity fn vals =
+  let operands = L.map pointer (fn : vals)
+      transfer target = do
+        modify (\state -> withWorkers (S.insert compareString target (workers state)) state)
+        tailPointer arity target operands
+   in case vals of
+        [_] -> transfer "@mlf.apply.1"
+        [_, _] -> transfer "@mlf.apply.2"
+        _ -> applyChunks fn vals
+
+-- These entries are only for the last application returned by a closure.
+-- Force the function before inspecting it. The final code/enter result,
+-- like a returned argument, can itself be deferred. Non-tail calls still
+-- use the runtime's WHNF-returning mlf_applyN. Only tag 5 can use the
+-- compact object itself as its environment. Tag 41 always stores an
+-- environment plus a descriptor, with a unary code entry for currying.
+tailApplicationDefinitions :: (String -> Bool) -> [String]
+tailApplicationDefinitions needs =
+  let pair = needs "@mlf.apply.2"
+      helper binary =
+        let symbol = if binary then "@mlf.apply.2" else "@mlf.apply.1"
+            args = if binary then ", ptr %a0, ptr %a1" else ", ptr %a0"
+            fallback = if binary then "@mlf_apply2" else "@mlf_apply1"
+         in L.concat
+              [ [ "define private ptr " ++ symbol ++ "(ptr %fn" ++ args ++ ") noinline {",
+                  "entry:",
+                  "  %ready = call ptr @mlf.force(ptr %fn)",
+                  "  %bits = ptrtoint ptr %ready to i64",
+                  "  %kind = and i64 %bits, 15",
+                  "  %heap = icmp eq i64 %kind, 8",
+                  "  br i1 %heap, label %tagged, label %other",
+                  "tagged:",
+                  "  %header = getelementptr inbounds i8, ptr %ready, i64 -8",
+                  "  %tag = load i8, ptr %header, align 1",
+                  "  switch i8 %tag, label %other [ i8 5, label %closure i8 41, label %multi ]",
+                  "closure:",
+                  "  %aux.slot = getelementptr inbounds i8, ptr %ready, i64 -6",
+                  "  %aux = load i16, ptr %aux.slot, align 2",
+                  "  %compact = icmp ne i16 %aux, 0",
+                  "  %slot = getelementptr inbounds i8, ptr %ready, i64 8",
+                  "  %stored = load ptr, ptr %slot, align 8",
+                  "  %ordinary = select i1 %compact, ptr %ready, ptr %stored",
+                  "  br label %single",
+                  "multi:",
+                  "  %env.slot = getelementptr inbounds i8, ptr %ready, i64 8",
+                  "  %shared = load ptr, ptr %env.slot, align 8"
+                ],
+                if binary
+                  then
+                    [ "  %desc.slot = getelementptr inbounds i8, ptr %ready, i64 16",
+                      "  %desc = load ptr, ptr %desc.slot, align 8",
+                      "  %arity = load i64, ptr %desc, align 8",
+                      "  %exact = icmp eq i64 %arity, 2",
+                      "  br i1 %exact, label %saturated, label %single",
+                      "saturated:",
+                      "  %enter.slot = getelementptr inbounds i8, ptr %desc, i64 8",
+                      "  %enter = load ptr, ptr %enter.slot, align 8",
+                      "  %both = musttail call ptr %enter(ptr %shared, ptr %a0, ptr %a1)",
+                      "  ret ptr %both"
+                    ]
+                  else ["  br label %single"],
+                [ "single:",
+                  "  %env = phi ptr [ %ordinary, %closure ], [ %shared, %multi ]",
+                  "  %code = load ptr, ptr %ready, align 8"
+                ],
+                if binary
+                  then
+                    [ "  %next = call ptr %code(ptr %env, ptr %a0)",
+                      "  %result = tail call ptr @mlf.apply.1(ptr %next, ptr %a1)"
+                    ]
+                  else ["  %result = musttail call ptr %code(ptr %env, ptr %a0)"],
+                [ "  ret ptr %result",
+                  "other:",
+                  "  %slow = musttail call ptr " ++ fallback ++ "(ptr %ready" ++ args ++ ")",
+                  "  ret ptr %slow",
+                  "}"
+                ]
+              ]
+   in L.append
+        (if pair || needs "@mlf.apply.1" then helper False else [])
+        (if pair then helper True else [])
 
 applyChunks :: String -> [String] -> Build String
 applyChunks fn vals = case vals of
@@ -8736,11 +8869,71 @@ runtimeDeclarations =
 
 runtimeBaseDeclarations :: [String]
 runtimeBaseDeclarations =
-  ["declare dso_local ptr @mlf_io_exec0(i64)",
-   "declare dso_local ptr @mlf_io_exec1(i64, ptr)",
-   "declare dso_local ptr @mlf_io_exec2(i64, ptr, ptr)",
-   "declare dso_local ptr @mlf_io_exec3(i64, ptr, ptr, ptr)",
-   "declare dso_local ptr @mlf_execute_st_lazy(ptr)", "declare dso_local ptr @mlf_st_new_array(ptr, ptr)", "declare dso_local ptr @mlf_st_read_array(ptr, ptr)", "declare dso_local ptr @mlf_st_write_array(ptr, ptr, ptr)", "declare dso_local ptr @mlf_st_length_array(ptr)", "declare dso_local void @mlf_set_args(i32, ptr)", "declare dso_local ptr @mlf_env_new(i64)", "declare dso_local void @mlf_env_set(ptr, i64, ptr)", "declare dso_local ptr @mlf_env_get(ptr, i64)", "declare dso_local ptr @mlf_thunk(ptr, ptr)", "declare dso_local ptr @mlf_closure(ptr, ptr)", "declare dso_local ptr @mlf_application(ptr, ptr)", "declare dso_local ptr @mlf_hole()", "declare dso_local void @mlf_fill(ptr, ptr)", "declare dso_local ptr @mlf_integer(ptr)", "declare dso_local ptr @mlf_string(ptr, i64)", "declare dso_local ptr @mlf_double(double)", "declare double @llvm.sqrt.f64(double)", "declare dso_local double @mlf_int_to_double(ptr)", "declare dso_local ptr @mlf_read_int_table(ptr, ptr)", "declare dso_local ptr @mlf_write_int_table(ptr, ptr, ptr)", "declare dso_local ptr @mlf_add_int_table(ptr, ptr, ptr)", "declare dso_local void @mlf_roots_enter(ptr, i64, ptr)", "declare dso_local void @mlf_roots_leave(ptr)", "declare dso_local void @mlf_gc_check(i64, ptr)", "declare dso_local ptr @mlf_get_byte_line()", "declare dso_local ptr @mlf_new_array(i64, ptr, ptr)", "declare dso_local ptr @mlf_bytes_from_string(ptr)", "declare dso_local ptr @mlf_put_bytes(ptr, ptr, ptr)", "declare dso_local ptr @mlf_new_int_table()", "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)", "declare dso_local i8 @mlf_byte(ptr)", "declare dso_local ptr @mlf_peek(ptr)", "declare dso_local ptr @mlf_native_io(ptr, ptr)\ndeclare dso_local ptr @mlf_native_io_value(ptr, ptr)", "declare dso_local void @mlf_bounds_failure() noreturn", "declare dso_local ptr @mlf_primitive(i64)", "declare dso_local ptr @mlf_prim1(i64, ptr)", "declare dso_local ptr @mlf_prim2(i64, ptr, ptr)", "declare dso_local i64 @mlf_truth(ptr)", "declare dso_local ptr @mlf_prim3(i64, ptr, ptr, ptr)", "declare dso_local ptr @mlf_force(ptr)", "declare dso_local ptr @mlf_add_int(ptr, ptr)", "declare dso_local ptr @mlf_sub_int(ptr, ptr)", "declare dso_local ptr @mlf_eq_int(ptr, ptr)", "declare dso_local ptr @mlf_lt_int(ptr, ptr)", "declare dso_local ptr @mlf_constructor(i64, i64)", "declare dso_local ptr @mlf_constructor1(i64, ptr)", "declare dso_local ptr @mlf_constructor2(i64, ptr, ptr)", "declare dso_local ptr @mlf_constructor_fields(i64, ptr)", "declare dso_local ptr @mlf_constructor_new(i64, i64)", "declare dso_local ptr @mlf_field(ptr, i64)", "declare dso_local void @mlf_match_failure() noreturn", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)", "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)", "declare i64 @llvm.ctlz.i64(i64, i1)", "declare i64 @llvm.cttz.i64(i64, i1)", "declare i64 @llvm.ctpop.i64(i64)", "declare dso_local i32 @mlf_run(ptr, i64)", ""]
+  [ "declare dso_local ptr @mlf_io_exec0(i64)",
+    "declare dso_local ptr @mlf_io_exec1(i64, ptr)",
+    "declare dso_local ptr @mlf_io_exec2(i64, ptr, ptr)",
+    "declare dso_local ptr @mlf_io_exec3(i64, ptr, ptr, ptr)",
+    "declare dso_local ptr @mlf_execute_st_lazy(ptr)",
+    "declare dso_local ptr @mlf_st_new_array(ptr, ptr)",
+    "declare dso_local ptr @mlf_st_read_array(ptr, ptr)",
+    "declare dso_local ptr @mlf_st_write_array(ptr, ptr, ptr)",
+    "declare dso_local ptr @mlf_st_length_array(ptr)",
+    "declare dso_local void @mlf_set_args(i32, ptr)",
+    "declare dso_local ptr @mlf_env_new(i64)",
+    "declare dso_local void @mlf_env_set(ptr, i64, ptr)",
+    "declare dso_local ptr @mlf_env_get(ptr, i64)",
+    "declare dso_local ptr @mlf_thunk(ptr, ptr)",
+    "declare dso_local ptr @mlf_closure(ptr, ptr)",
+    "declare dso_local ptr @mlf_application(ptr, ptr)",
+    "declare dso_local ptr @mlf_hole()",
+    "declare dso_local void @mlf_fill(ptr, ptr)",
+    "declare dso_local ptr @mlf_integer(ptr)",
+    "declare dso_local ptr @mlf_string(ptr, i64)",
+    "declare dso_local ptr @mlf_double(double)",
+    "declare double @llvm.sqrt.f64(double)",
+    "declare dso_local double @mlf_int_to_double(ptr)",
+    "declare dso_local ptr @mlf_read_int_table(ptr, ptr)",
+    "declare dso_local ptr @mlf_write_int_table(ptr, ptr, ptr)",
+    "declare dso_local ptr @mlf_add_int_table(ptr, ptr, ptr)",
+    "declare dso_local void @mlf_roots_enter(ptr, i64, ptr)",
+    "declare dso_local void @mlf_roots_leave(ptr)",
+    "declare dso_local void @mlf_gc_check(i64, ptr)",
+    "declare dso_local ptr @mlf_get_byte_line()",
+    "declare dso_local ptr @mlf_new_array(i64, ptr, ptr)",
+    "declare dso_local ptr @mlf_bytes_from_string(ptr)",
+    "declare dso_local ptr @mlf_put_bytes(ptr, ptr, ptr)",
+    "declare dso_local ptr @mlf_new_int_table()",
+    "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)",
+    "declare dso_local i8 @mlf_byte(ptr)",
+    "declare dso_local ptr @mlf_peek(ptr)",
+    "declare dso_local ptr @mlf_native_io(ptr, ptr)\ndeclare dso_local ptr @mlf_native_io_value(ptr, ptr)",
+    "declare dso_local void @mlf_bounds_failure() noreturn",
+    "declare dso_local ptr @mlf_primitive(i64)",
+    "declare dso_local ptr @mlf_prim1(i64, ptr)",
+    "declare dso_local ptr @mlf_prim2(i64, ptr, ptr)",
+    "declare dso_local i64 @mlf_truth(ptr)",
+    "declare dso_local ptr @mlf_prim3(i64, ptr, ptr, ptr)",
+    "declare dso_local ptr @mlf_force(ptr)",
+    "declare dso_local ptr @mlf_add_int(ptr, ptr)",
+    "declare dso_local ptr @mlf_sub_int(ptr, ptr)",
+    "declare dso_local ptr @mlf_eq_int(ptr, ptr)",
+    "declare dso_local ptr @mlf_lt_int(ptr, ptr)",
+    "declare dso_local ptr @mlf_constructor(i64, i64)",
+    "declare dso_local ptr @mlf_constructor1(i64, ptr)",
+    "declare dso_local ptr @mlf_constructor2(i64, ptr, ptr)",
+    "declare dso_local ptr @mlf_constructor_fields(i64, ptr)",
+    "declare dso_local ptr @mlf_constructor_new(i64, i64)",
+    "declare dso_local ptr @mlf_field(ptr, i64)",
+    "declare dso_local void @mlf_match_failure() noreturn",
+    "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)",
+    "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)",
+    "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)",
+    "declare i64 @llvm.ctlz.i64(i64, i1)",
+    "declare i64 @llvm.cttz.i64(i64, i1)",
+    "declare i64 @llvm.ctpop.i64(i64)",
+    "declare dso_local i32 @mlf_run(ptr, i64)",
+    ""
+  ]
 
 -- Share allocation and constructor initialization instead of duplicating
 -- them at each construction site. Managed field parameters remain live
