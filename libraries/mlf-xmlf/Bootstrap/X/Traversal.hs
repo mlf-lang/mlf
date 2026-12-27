@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.X.Traversal (names, freeNames, freeNamesOnto, rewriteGuardedChildren) where
+module Bootstrap.X.Traversal (names, freeNames, freeNamesOnto, freeNamesDecoded, rewriteGuardedChildren) where
 
 import qualified Bootstrap.IntSet as IS
 import Bootstrap.Std
@@ -71,6 +71,43 @@ occurrences includeBinders allowed root suffix =
               XPrimitive _ _ -> rest
               XConstructor _ _ -> rest
    in go IS.empty root suffix
+
+-- Only for fully decoded terms. Use an explicit stack for siblings and
+-- force the scope on entry. The general traversal above must stay lazy
+-- in unused binders and in the suffix of an occurrence stream.
+freeNamesDecoded :: XTerm -> [XName]
+freeNamesDecoded root =
+  let extend bound ns = foldlStrict (\scope n -> IS.insert (X.nameId n) scope) bound ns
+      go pending = case pending of
+        [] -> []
+        (bound, term) : rest ->
+          case seq bound term of
+            XVarTerm n -> if IS.member (X.nameId n) bound then go rest else n : go rest
+            XAbs n _ body -> go ((IS.insert (X.nameId n) bound, body) : rest)
+            XApp f a -> go ((bound, f) : (bound, a) : rest)
+            XTypeAbs _ _ body -> go ((bound, body) : rest)
+            XTypeApp body _ -> go ((bound, body) : rest)
+            XProjection _ _ -> go rest
+            XInstantiationSpine n rows ->
+              let args = foldlStrict (\more (_, _, a) -> (bound, a) : more) rest (reverse rows)
+               in seq args (go ((bound, XVarTerm n) : args))
+            XLet n rhs body -> go ((bound, rhs) : (IS.insert (X.nameId n) bound, body) : rest)
+            XLetRec defs body ->
+              let inner = extend bound (map (\(n, _, _) -> n) defs)
+                  push more (_, _, rhs) = (inner, rhs) : more
+               in go (foldlStrict push ((inner, body) : rest) (reverse defs))
+            XCase subject _ branches ->
+              let push more (XAlternative pat body) = (extend bound (X.patternNames pat), body) : more
+                  alternatives = foldlStrict push rest (reverse branches)
+               in seq alternatives (go ((bound, subject) : alternatives))
+            XWithData _ body -> go ((bound, body) : rest)
+            XIntTerm _ -> go rest
+            XDoubleTerm _ -> go rest
+            XBoolTerm _ -> go rest
+            XStringTerm _ -> go rest
+            XPrimitive _ _ -> go rest
+            XConstructor _ _ -> go rest
+   in go [(IS.empty, root)]
 
 -- A substitution may decline a binder or a declaration boundary.
 rewriteGuardedChildren safe visit value = case value of

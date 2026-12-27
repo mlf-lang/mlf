@@ -722,14 +722,10 @@ scanComponents rows marks serial pending open boundaries groups = case pending o
                      in seq next (scanComponents rows marks next tasks (i : open) ((i, serial) : boundaries) groups)
                 )
             else
-              scanComponents
-                rows
-                marks
-                serial
-                rest
-                open
-                (if mark < 0 then boundaries else dropWhile (\entry -> snd entry > mark) boundaries)
-                groups
+              -- Consume each back edge now. Deferring a whole row of
+              -- boundary updates until Leave can exhaust the native stack.
+              let next = if mark < 0 then boundaries else dropWhile (\entry -> snd entry > mark) boundaries
+               in seq next (scanComponents rows marks serial rest open next groups)
       )
   Leave i : rest -> case boundaries of
     (root, _) : older ->
