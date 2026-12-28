@@ -13,7 +13,7 @@
 -- Neither a directory nor the body naming a root establishes its owner.
 module Bootstrap.ArtifactManifest
   ( Context (..), Definition (..), Dependency (..), Part (..), Surface (..),
-    Edges (..), header, providerPaths, objectHeader, interfaceHeader, part, surface, recordingPart, sameSurface, assemble, assembleResolved, checkView, checkIdentity, validDigest,
+    Edges (..), header, versioned, word, flag, symbol, choice, unit, providerPaths, objectHeader, interfaceHeader, part, surface, recordingPart, sameSurface, assemble, assembleResolved, checkView, checkIdentity, validDigest,
   )
 where
 
@@ -259,13 +259,16 @@ edges = via lower raise (triple (list (pair name name)) (list (pair name (list n
 -- identity. Check it even for an interface-only read. Standalone headers
 -- end before the extension and still consume their entire bounded section.
 header :: forall a. Maybe String -> Codec a -> Codec (a,Maybe Edges)
-header checker base = Codec write read
+header = versioned 3
+
+versioned :: forall a. Int -> Maybe String -> Codec a -> Codec (a,Maybe Edges)
+versioned version checker base = Codec write read
   where
     write (value,extra) out = do
       next <- put base value out
       case (checker,extra) of
         (Nothing,Nothing) -> ioReturn next
-        (Just expected,Just row) -> T.putWord 3 next >>= put edges row >>= put name expected
+        (Just expected,Just row) -> T.putWord version next >>= put edges row >>= put name expected
         (Just _,Nothing) -> ioError (userError (textToChars "missing artifact edges"))
         _ -> ioError (userError (textToChars "unexpected artifact edges"))
     read input = do
@@ -274,7 +277,7 @@ header checker base = Codec write read
         Nothing -> W.returnRead ((value,Nothing),next)
         Just expected -> do
           (tag,more) <- T.getWord next
-          W.checkRead (tag == 3) "artifact edges version"
+          W.checkRead (tag == version) "artifact edges version"
           (extra,after) <- get edges more
           (actual,final) <- get name after
           W.checkRead (eqString expected actual) "artifact checker identity"

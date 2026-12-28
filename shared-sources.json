@@ -74,6 +74,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ArtifactIndex",
+      "path": "libraries/mlf-crates/Bootstrap/ArtifactIndex.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.ArtifactManifest",
       "path": "libraries/mlf-crates/Bootstrap/ArtifactManifest.hs",
       "role": "implementation"

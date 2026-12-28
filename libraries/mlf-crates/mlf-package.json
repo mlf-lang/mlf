@@ -29,6 +29,7 @@
       "Bootstrap.ArtifactFinal": "Bootstrap/ArtifactFinal.hs",
       "Bootstrap.ArtifactGraph": "Bootstrap/ArtifactGraph.hs",
       "Bootstrap.ArtifactGroups": "Bootstrap/ArtifactGroups.hs",
+      "Bootstrap.ArtifactIndex": "Bootstrap/ArtifactIndex.hs",
       "Bootstrap.ArtifactManifest": "Bootstrap/ArtifactManifest.hs",
       "Bootstrap.ArtifactOwners": "Bootstrap/ArtifactOwners.hs",
       "Bootstrap.ArtifactPair": "Bootstrap/ArtifactPair.hs",

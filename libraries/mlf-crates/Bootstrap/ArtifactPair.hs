@@ -15,11 +15,13 @@ module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
+    writeIndexed, Indexed, openIndexed, indexParts, meterIndexed, readIndexed, snapshot,
     Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
 import qualified Bootstrap.ArtifactGroups as G
+import qualified Bootstrap.ArtifactIndex as Index
 import qualified Bootstrap.ArtifactManifest as M
 import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.ArtifactReader as R
@@ -286,7 +288,7 @@ interfaceCodec checker = M.header checker M.interfaceHeader
 writeWith :: Maybe M.Edges -> T.Budget -> M.Context -> [M.Part] -> String -> String ->
              IO (Either String ((String,String),T.Budget))
 writeWith extra budget context parts ci co = attempt (do
-  (pins,_,_,after) <- buildPair False extra budget context parts ci co Nothing
+  (pins,_,_,after) <- buildPair False Nothing extra budget context parts ci co Nothing
   ioReturn (pins,after))
 
 -- The callback sees the same inventory and schedule as the encoder. Its
@@ -298,7 +300,7 @@ writeResolved extra budget context parts ci co verify = do
 -- Only the checked same-process writer can reuse this projection. A
 -- future reader still has to admit its own complete snapshot.
 writeViews extra budget context parts ci co verify = do
-  (pins,(count,_),views,after) <- buildPair False extra budget context parts ci co (Just (\_ -> verify))
+  (pins,(count,_),views,after) <- buildPair False Nothing extra budget context parts ci co (Just (\_ -> verify))
   ioReturn (pins,count,views,after)
 
 -- Identity is fixed here. The private source path uses exactly the same
@@ -312,7 +314,10 @@ writeFresh extra budget shape parts ci co verify =
   writeRecorded extra budget shape parts ci co (\_ -> verify)
 
 writeRecorded extra budget shape parts ci co verify =
-  buildPair True extra budget (identityContext shape) parts ci co (Just verify)
+  buildPair True Nothing extra budget (identityContext shape) parts ci co (Just verify)
+
+writeIndexed index extra budget shape parts ci co verify =
+  buildPair True (Just index) extra budget (identityContext shape) parts ci co (Just verify)
 
 -- Record the successful declaration sections in physical module order.
 -- The only consumer is the identity projection of these very parts.
@@ -340,10 +345,10 @@ recordViews budget children views =
         _ -> need (Left "artifact declaration coverage")
    in loop budget [] children views
 
-buildPair :: Bool -> Maybe M.Edges -> T.Budget -> M.Context -> [M.Part] -> String -> String ->
+buildPair :: Bool -> Maybe Index.Source -> Maybe M.Edges -> T.Budget -> M.Context -> [M.Part] -> String -> String ->
              Maybe ([T.CostRecord] -> O.Inventory -> [G.Group] -> T.Budget -> IO (Int,T.Budget)) ->
              IO ((String,String),(Int,Int),[M.Surface],T.Budget)
-buildPair fresh extra budget context parts ci co verify = do
+buildPair fresh index extra budget context parts ci co verify = do
   R.require (ci /= co) "artifact path collision"
   (bodies,costs,children,b1) <- if fresh then recordParts budget parts else do
     (files,next) <- many (encode M.part) budget parts
@@ -352,8 +357,17 @@ buildPair fresh extra budget context parts ci co verify = do
   (public,b2) <- if fresh then recordViews b1 children views else many (encode M.surface) b1 views
   logical <- contract context public
   checker <- checkerFor extra
-  (object,b3) <- encode (objectCodec checker) b2 ((logical,groups),extra)
-  (dataFile@(Image pin _),b4) <- envelope R.ObjectFile b3 (object : bodies)
+  (pieces,b3) <- case index of
+    Nothing -> do
+      (object,next) <- encode (objectCodec checker) b2 ((logical,groups),extra)
+      ioReturn (object : bodies,next)
+    Just source@(Index.Source rows _ _ _) -> do
+      R.require (isJust checker) "artifact object checker"
+      (object,next) <- encode (M.versioned 4 checker M.objectHeader) b2 ((logical,groups),extra)
+      (indices,after) <- encode Index.codec next rows
+      charged <- need (Index.charge rows after) >>= Index.meter source
+      ioReturn (object : indices : bodies,charged)
+  (dataFile@(Image pin _),b4) <- envelope R.ObjectFile b3 pieces
   -- Preserve the original first error, including an object I/O failure
   -- combined with insufficient remaining allowance for the interface.
   case verify of
@@ -391,8 +405,17 @@ interfacePin :: Pending -> String
 interfacePin (Pending digest _ _ _ _) = digest
 
 discover :: T.Budget -> String -> IO (Either String Pending)
-discover budget path = attempt (do
-  (image,blocks,initial) <- readEnvelope R.InterfaceFile (File path) Nothing budget
+discover budget path = discoverFrom budget (File path)
+
+snapshot budget bytes pin name = attempt (do
+  actual <- byteArrayDigest bytes
+  R.require (eqString pin actual) ("installed artifact pin " ++ name)
+  (_,blocks,initial) <- readEnvelope R.InterfaceFile (Snapshot bytes) Nothing budget
+  (candidate,saved,final,checker) <- readCandidate blocks initial
+  ioReturn (Pending pin candidate saved final checker))
+
+discoverFrom budget input = attempt (do
+  (image,blocks,initial) <- readEnvelope R.InterfaceFile input Nothing budget
   digest <- byteArrayDigest image
   (candidate,saved,final,checker) <- readCandidate blocks initial
   ioReturn (Pending digest candidate saved final checker))
@@ -485,11 +508,55 @@ readPending edges bodies shape (Pending _ (Metadata _ _ _ pin views) saved next 
   inspected <- inspectSaved (Just checker) (Just edges) context pin views saved next
   readObject (Just checker) (Just edges) (Just bodies) context inspected co)
 
-readObject checker extra originals context ((view,pin),saved@(Saved _ _ raw _),next) co = do
-  ((_,parts),object@(Saved header cap _ _),final) <- load R.ObjectFile (objectCodec checker) M.part (File co) (Just pin) next
+readObject checker extra originals context ((view,pin),saved,next) co = do
+  ((_,parts),object,final) <- load R.ObjectFile (objectCodec checker) M.part (File co) (Just pin) next
+  finishRead (objectCodec checker) extra originals context view saved parts object final
+
+-- Keep the complete checked input extent private until the caller has
+-- supplied its contexts. No reopen, even when resolving an installed pair.
+data Indexed = Indexed Pending Index.Index ByteArray T.Budget [M.Part] Saved T.Budget
+
+indexParts (Indexed _ index _ _ parts _ _) = (index,parts)
+
+openIndexed pending@(Pending _ (Metadata _ _ _ pin _) _ next checker) co = attempt (do
+  (_,blocks,initial) <- readEnvelope R.ObjectFile (File co) (Just pin) next
+  case blocks of
+    header : raw : rest -> do
+      (_,after) <- decode (M.versioned 4 (Just checker) M.objectHeader) initial header
+      (index,left) <- decode Index.codec after raw
+      charged <- need (Index.charge index left)
+      (parts,final) <- many (decode M.part) charged rest
+      let saved = Saved header (T.replayLimit initial after) rest (T.replayLimit charged final)
+      ioReturn (Indexed pending index raw (T.replayLimit after left) parts saved final)
+    _ -> need (Left "missing artifact object index"))
+
+meterIndexed sizes layouts types (Indexed pending index bytes cap parts saved left) = do
+  next <- Index.meter (Index.Source index layouts types sizes) left
+  ioReturn (Indexed pending index bytes cap parts saved next)
+
+-- A source-backed reader already knows the complete context. Check
+-- that CI before any CO I/O, even if the object is missing. The installed
+-- reader needs the object to derive its context and reuses that snapshot.
+readIndexed expected edges bodies shape input = attempt (do
+    let context = identityContext shape
+        (Pending _ (Metadata _ _ _ pin views) saved next checker,open) = case input of
+          Left (pending,co) -> (pending,\() -> openIndexed pending co >>= need)
+          Right indexed@(Indexed pending _ _ _ _ _ _) -> (pending,\() -> ioReturn indexed)
+    ((view,_),_,_) <- inspectSaved (Just checker) (Just edges) context pin views saved next
+    indexed@(Indexed _ _ bytes budget parts object final) <- open ()
+    left <- case expected of
+      Nothing -> ioReturn final
+      Just source@(Index.Source rows _ _ _) -> do
+        _ <- compareRow Index.codec "artifact original index" budget bytes rows
+        Index.meter source final
+    result <- finishRead (M.versioned 4 (Just checker) M.objectHeader) (Just edges) (Just bodies)
+                context view saved parts object left
+    ioReturn (result,indexed))
+
+finishRead codec extra originals context view saved@(Saved _ _ raw _) parts object@(Saved header cap _ _) final = do
   (projected,groups,table) <- need (M.assembleResolved context parts)
   logical <- contract context raw
-  _ <- compareRow (objectCodec checker) "artifact object manifest" cap header ((logical,groups),extra)
+  _ <- compareRow codec "artifact object manifest" cap header ((logical,groups),extra)
   compareViews saved projected
   case originals of
     Nothing -> ioReturn ()

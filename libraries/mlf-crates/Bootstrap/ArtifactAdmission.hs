@@ -12,7 +12,7 @@
 -- that can recover a checked package, even if every group was requested.
 module Bootstrap.ArtifactAdmission
   ( Environment (..), Update (..), Rebuild (..), CheckedGroups, Package, Proof,
-    readSelected, readAll, readFinal, readSource, readIdentity, readPending,
+    readSelected, readAll, readFinal, readSource, readIdentity, readPending, readIndexed, writeIndexed,
     writeSource, writeResolvedViews, writeIdentityViews, complete, selection, groups, source, checked, binding,
   )
 where
@@ -554,6 +554,12 @@ readPending layouts edges projection shape environments pending co = attempt (do
   inputs <- preparePair (Just layouts) (P.identityContext shape) environments pair left
   checkProjection projection inputs)
 
+readIndexed expected layouts edges projection shape environments object = attempt (do
+  ((pair,left),indexed) <- P.readIndexed expected edges (F.bodies projection) shape object >>= need
+  inputs <- preparePair (Just layouts) (P.identityContext shape) environments pair left
+  result <- checkProjection projection inputs
+  ioReturn (result,indexed))
+
 checkProjection projection (pair,table,next) = do
   originals <- need (compareProjection projection table)
   (result,after) <- checkGroups originals table (P.schedule pair) next
@@ -585,6 +591,8 @@ writeResolvedViews = writeOriginals (\_ -> FromSource) (\c -> c) writeOrdinary (
 
 -- Does not accept an arbitrary projection or issue a checked package.
 writeIdentityViews = writeOriginals Fresh P.identityContext P.writeRecorded (checkPorts True)
+
+writeIndexed index = writeOriginals Fresh P.identityContext (P.writeIndexed index) (checkPorts True)
 
 writeOrdinary extra budget context parts ci co verify =
   P.writeViews extra budget context parts ci co (verify [])

@@ -24,6 +24,7 @@ import qualified Bootstrap.ArtifactManifest as M
 import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.Module as F
+import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.X.Checked as X
 import Bootstrap.Types
@@ -1383,6 +1384,11 @@ graphFiles path = do
   read [x,y 2,pair "P" ["Y","X"] (constant "P" 3 ["Y","X"])] ["P"] >>= reject "order"
   Graph.readGraph budget [prelude,x] (Graph.Imports [Graph.Ref (graphPackage "X") (ci "Y")] Nothing)
     >>= reject "location"
+  -- The independent CI must fail before reading a swapped CO.
+  let wrong inputs = do
+        Graph.Inputs ds _ entry projection scopes blocks env offers select <- constant "X" 1 [] inputs
+        Right (Graph.Inputs ds [("X",["X"])] entry projection scopes blocks env offers select)
+  read [Graph.Pair (ref "X") (co "changed") (imports []) wrong] ["X"] >>= reject "interface-first"
   -- R is not a graph input here. Load Y2 first, then check P1's own
   -- edge to Y, even though Y has already been admitted this invocation.
   replace (co "changed") (co "Y")
@@ -1423,10 +1429,32 @@ graphFiles path = do
         _ -> False
   expect "A.seed" original
 
+-- The resolver listing is the only input apart from the named files.
+-- No source declarations or prior results are supplied by this fixture.
+objects :: IO ()
+objects = do
+  rows <- getLine >>= \line -> right (Separate.unpack line)
+  let parse row = do
+        fields <- Separate.unpack row
+        case fields of
+          [request,co] -> do
+            installed <- Graph.installed request
+            Right (installed,if co == "" then Nothing else Just co)
+          _ -> Left "object fixture row"
+      count p = case Graph.checked p of
+        Nothing -> 0
+        Just (package,_) -> S.length (A.groups (A.selection package))
+  inputs <- right (S.traverseEither parse rows)
+  result <- Graph.loadObjects budget (\() -> Nothing) inputs
+  case result of
+    Left reason -> putStrLn ("rejected " ++ reason)
+    Right providers -> putStrLn ("checked" ++ concatStringList (S.map (\p -> " " ++ showInt (count p)) providers))
+
 main :: IO ()
 main = do
   mode <- getLine
   case mode of
+    "objects" -> objects
     "graph" -> getLine >>= graphFiles
     "different-builtin" -> do
       path <- getLine

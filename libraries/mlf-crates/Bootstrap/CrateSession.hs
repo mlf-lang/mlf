@@ -98,6 +98,7 @@ where
 import qualified Bootstrap.ArtifactAdmission as AA
 import qualified Bootstrap.ArtifactDeclarations as AD
 import qualified Bootstrap.ArtifactGraph as ArtifactGraph
+import qualified Bootstrap.ArtifactIndex as Index
 import qualified Bootstrap.ArtifactManifest as AM
 import qualified Bootstrap.ArtifactPair as AP
 import qualified Bootstrap.ArtifactStorage as Storage
@@ -4515,23 +4516,13 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   -- Qualification changes lookup keys. For authority only the original
   -- entity matters, including qualified imports and aliases. With no
   -- local bindings, the ordinary and qualified views have the same set.
-  let indexed env = (env,Modules.visible env)
-      available = M.map indexed (M.union compareString (M.fromList compareString publicRows) providers)
-      selected source = do
-        let imported entry =
-              let name = Modules.importedModule entry
-               in case M.lookup compareString name available of
-                    Nothing -> Left ("unknown imported module " ++ name)
-                    Just (env,whole) -> case Modules.importSelection entry of
-                      Everything -> Right whole
-                      selection -> if Modules.isBuiltinModule (Modules.moduleIdentity source)
-                        then Right (Modules.visible (Modules.partialImport env selection))
-                        else mapEither Modules.visible (Modules.selectImport env selection)
-        sets <- traverseEither imported (Modules.importsFor (Crate.specMode spec) source)
-        Right (Modules.moduleIdentity source,Set.unions Modules.compareEntity sets)
-  rights <- traverseEither selected sources
-  let visible = M.fromList compareString rights
-      selections who (AO.Key origin e) =
+  let selectionsFor source =
+        let entry row = (Modules.importedModule row,Modules.importSelection row)
+         in (Modules.moduleIdentity source,map entry (Modules.importsFor (Crate.specMode spec) source))
+      imports = map selectionsFor sources
+  let namespaces = M.union compareString (M.fromList compareString publicRows) providers
+  visible <- ArtifactGraph.selected namespaces imports
+  let selections who (AO.Key origin e) =
         eqString origin (pkg e) && Set.member Modules.compareEntity e (M.findWithDefault compareString Set.empty who visible)
       check who (_,target) = case target of
         AO.Local _ _ -> Right ()
@@ -4614,7 +4605,6 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
       dictionaryConstructor (AD.InstanceHead _ _ _ cls _ _) = case M.lookup compareString cls infos of
         Just (Classes.Info _ _ ctor _ _) -> Right ctor
         Nothing -> Left ("missing artifact dictionary " ++ cls)
-      ctorNames ds = concatMap (\d -> map D.constructorName (D.datatypeConstructors d)) ds
       -- These are the resolver's own names. Do not reconstruct the
       -- same qualified constructor for every consumer's authority list.
       resolvedName e = case input of
@@ -4622,29 +4612,8 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
           Just (Modules.OtherName name) -> name
           _ -> Artifact.definitionName (pkg e) e
         LoweredScript _ -> Artifact.definitionName (pkg e) e
-      constructor e = case Modules.role e of
-        Modules.Constructor _ -> Just (resolvedName e)
-        _ -> Nothing
-      primitive e = case Modules.role e of
-        Modules.Primitive p -> Just p
-        _ -> Nothing
       fronts = append (map Crate.compilationFrontend units) (map (compose Artifact.crateFrontend snd) interfaces)
-      newtypes = Set.fromList compareString (map (\(_,c,_) -> c) (concatMap Modules.frontendNewtypes fronts))
-      stricts = Set.fromList compareString (map (\(c,_,_) -> c) (concatMap Modules.frontendStrictFields fronts))
-      records = M.fromListWith compareString append
-        (map (\(t,c,fs) -> (t,[(c,fs)])) (concatMap Modules.frontendRecords fronts))
-      field e = case e of
-        Modules.Entity who f (Modules.FieldSelector parent) ->
-          Just ((resolvedName (Modules.Entity who parent Modules.Datatype),parent),[f])
-        _ -> Nothing
-      updates ((t,parent),fs) =
-        let selected = Set.fromList compareString fs
-            one (c,names) =
-              let slots = map (\n -> (n,Set.member compareString n selected)) names
-                  kind = if Set.member compareString c newtypes then AA.Newtype
-                           else if Set.member compareString c stricts then AA.Strict else AA.Plain
-               in if any snd slots then Just (AA.Update c parent kind slots) else Nothing
-         in mapMaybe one (M.findWithDefault compareString [] t records)
+      access = ArtifactGraph.authority fronts resolvedName visible
       piece (unit,(block@(AO.Block (AO.Owner _ who) _),_)) = do
         ensure (eqString who (Crate.compilationName unit)) "artifact module order"
         let renamed = Crate.compilationContents unit
@@ -4658,13 +4627,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
             local d = Set.member compareString (D.datatypeName d) localTypes
             layouts = filter local allLayouts
             dc = AD.Declarations ds cs heads layouts (Crate.compilationFrontend unit)
-            seen = Set.toList (M.findWithDefault compareString Set.empty who visible)
-            recognized = mapMaybe constructor seen
-            builtins = ctorNames D.builtinDeclarations
-            constructors = concat [builtins,ctorNames layouts,recognized,instanceConstructors]
-            operations = mapMaybe primitive seen
-            fields = M.fromListWith (comparePair compareString compareString) append (mapMaybe field seen)
-        Right (AA.Environment block dc [] constructors operations (concatMap updates (M.toList fields)))
+        Right (access block dc instanceConstructors)
       origin (AO.Block o _) = o
       provider (o,present) = if Set.member AO.compareOwner o present then [] else [AO.Block o []]
       present = Set.fromList AO.compareOwner (map origin external)
@@ -4758,8 +4721,9 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
       root = case concatMap program environments of
         [] -> Nothing
         e : _ -> Just e
+  index <- Index.capture (ArtifactGraph.widths namespaces) imports allLayouts (Source.declName scope) locate observations
   Right (ArtifactGraph.Inputs allLayouts (map reaches units) root originals
-    (append (map emptyScope absent) scopes) (append absent external) environments offeredRows selections)
+    (append (map emptyScope absent) scopes) (append absent external) environments offeredRows selections,index)
 
 -- The caller holds the canonical output prefix lock. Prepare both files
 -- privately. The interface is the commit point. A failed rollback must
@@ -4842,7 +4806,7 @@ providerLogical slot path bytes fingerprint Nothing compute = do
   seq next (stToIO (writeSTArray slot 0 next))
   ioReturn logical
 
-writeDirect (audit,published,memo,pins) private spec rows inputs = AP.attempt (do
+writeDirect (audit,published,memo,pins) private spec rows (inputs,index) = AP.attempt (do
   let ArtifactGraph.Inputs allLayouts reach entry originals _ _ environments offeredRows _ = inputs
       known = specIdentity spec
       paths = specDependencies spec
@@ -4862,7 +4826,7 @@ writeDirect (audit,published,memo,pins) private spec rows inputs = AP.attempt (d
   let context = ArtifactGraph.inputIdentity known dependencies inputs
       edges = AM.Edges directRows reach entry
   limit <- AP.need (AT.start W.defaultLimits 268435456)
-  ((a,b),(count,groupCount),views,remaining) <- AA.writeIdentityViews (Just allLayouts) (Just edges) originals limit context environments ci co >>= AP.need
+  ((a,b),(count,groupCount),views,remaining) <- AA.writeIndexed index (Just allLayouts) (Just edges) originals limit context environments ci co >>= AP.need
   result <- if audit
     then do
       let supply (path,pair) row = case M.lookup compareString path published of
@@ -4873,7 +4837,7 @@ writeDirect (audit,published,memo,pins) private spec rows inputs = AP.attempt (d
                 else Left "unverified artifact provider"
               Just _ -> Right (pair,row,prior)
       providers <- AP.need (traverseEither id (zipWith supply rows dependencies))
-      (iface,summary,(checked,after)) <- ArtifactGraph.verifyStep limit ci co a known paths providers inputs >>= AP.need
+      (iface,summary,(checked,after)) <- ArtifactGraph.verifyStep limit ci co a known paths providers inputs index >>= AP.need
       let total = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (AA.groups (AA.selection checked))
       AP.need (ensure (total == count && length (AA.groups (AA.selection checked)) == groupCount && AT.sameBudget after remaining) "artifact verification mismatch")
       ioReturn (Just (iface,summary))

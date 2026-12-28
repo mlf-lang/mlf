@@ -650,6 +650,7 @@ noncanonical artifact graph noncanonical path
 cycle cyclic artifact dependency fixture-X/0.1.0/library
 order artifact provider location fixture-P/0.1.0/library -> fixture-Y/0.1.0/library
 location artifact graph location fixture-X/0.1.0/library
+interface-first artifact interface manifest
 object artifact object pin
 new Y
 physical only
@@ -757,13 +758,14 @@ readDefault = use (3 :: Int)""", ['Api'])
     build('Top', top, both)
     build('Forward', forward_age, both)
     build('Upper', upper, [*both, (mid, 'Mid')])
+    dormant = spec('Dormant', 'dormant', 'hidden :: Int\nhidden = 73\nanswer = 1', exports=' (answer)')
+    build('Dormant', dormant)
     quiet.unlink()
     old = {name: images(name) for name in ('Top', 'Forward', 'Client')}
-    for source in ('api', 'relay', 'mid', 'upper'):
+    for source in ('api', 'relay', 'mid', 'upper', 'dormant'):
         for ext in ('.emlf', '.spec'):
             (base / (source + ext)).unlink()
-    for name in ('Api', 'Relay', 'Mid', 'Upper', 'builtin'):
-        (base / (name + '.mlfco')).unlink()
+    (base / 'builtin.mlfco').unlink()
 
     def row(name, deps=(), implicit=True, pin=None):
         path = (base / (name + '.mlfci')).resolve()
@@ -776,6 +778,55 @@ readDefault = use (3 :: Int)""", ['Api'])
     builtin = row('builtin', implicit=False)
     inputs = [builtin, row('Api')]
     chain = [*inputs, row('Relay', ['Api'])]
+    # No provider source or builtin object remains. Give each new process
+    # only the resolver rows, including a package with an unused private RHS.
+    object_runs = []
+
+    def objects(tag, rows, expected):
+        request = pack(pack([request, (base / (n + '.mlfco')).resolve() if n else ''])
+                       for n, request in [('', builtin), *rows])
+        for engine, binary in binaries.items():
+            for stack in tools.STACKS:
+                transcript = execute(output, binary, stack, engine + '-objects-' + tag,
+                                     ['objects', request], expected)
+                object_runs.append(dict(engine=engine, stack_mib=stack, case=tag, stdout=transcript))
+
+    objects('valid', [('Api', inputs[1]), ('Relay', chain[2]), ('Mid', row('Mid', ['Relay'])),
+                      ('Upper', row('Upper', ['Mid'])), ('Dormant', row('Dormant'))],
+            b'checked 0 10 2 1 1 2\n')
+
+    # Re-pin the changed object at both levels. A pin or directory failure
+    # cannot satisfy the semantic failures below. Split the one-module pair
+    # at its checker identity and first block boundary, checking the result
+    # against the complete independent encodings.
+    ci, co = images('Dormant')
+    checker = compatibility_identity().encode()
+    header = co.index(checker) + len(checker)
+    view = ci.index(checker) + len(checker)
+    start = co.index(frame(b'fixture-Dormant/0.1.0/library'), header) - 2
+    body = co[start:struct.unpack_from('<Q', co, len(co) - 48)[0]]
+    index = co[header:start]
+    surface = ci[view:struct.unpack_from('<Q', ci, len(ci) - 48)[0]]
+    tools.require(envelope(1, [co[16:header], index, body]) == co and
+                  envelope(2, [ci[16:view], surface]) == ci, 'Dormant block boundaries')
+
+    def edited(tag, rows, part, reason):
+        image = envelope(1, [co[16:header], rows, part])
+        head = ci[16:view].replace(digest(co), digest(image))
+        tools.require(head != ci[16:view], 'unchanged object control')
+        install('Dormant', [envelope(2, [head, surface]), image])
+        try:
+            objects(tag, [('Dormant', row('Dormant'))], b'rejected ' + reason + b'\n')
+        finally:
+            install('Dormant', [ci, co])
+
+    edited('binder', index.replace(b'hidden', b'absent'), body, b'artifact original binder')
+    integer = b'XT\x01' + op(77) + struct.pack('<q', 73)
+    double = b'XT\x01' + op(78) + struct.pack('<q', 73)
+    edited('private', index, body.replace(integer, double), b'final artifact slot type')
+    for name in ('Api', 'Relay', 'Mid', 'Upper'):
+        (base / (name + '.mlfco')).unlink()
+
     for name, root, providers in [('Client', consumer, inputs), ('Top', top, chain),
                                   ('Forward', forward_age, chain)]:
         for audit in (False, True):
@@ -921,7 +972,7 @@ readDefault = use (3 :: Int)""", ['Api'])
             install('B', initial[0])
             install('C', initial[1])
             cases.append(dict(engine=engine, stack_mib=stack, stdout=transcript))
-    return dict(runs=cases, diagnostics=[digest(v).decode() for v in (syntax, typing, gone, absent, hidden)],
+    return dict(runs=cases, objects=object_runs, diagnostics=[digest(v).decode() for v in (syntax, typing, gone, absent, hidden)],
                 pairs={k: [digest(b).decode() for b in images(k)]
                        for k in ('X', 'Y', 'changed', 'P', 'R', 'reverse', 'repeat', 'UV', 'Other', 'A', 'B', 'C', 'forward', 'using')})
 

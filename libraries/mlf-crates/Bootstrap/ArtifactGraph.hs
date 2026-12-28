@@ -13,14 +13,15 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Installed (..), installed, loadInterfaces, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible )
+    Installed (..), installed, loadInterfaces, loadObjects, Provider, interface, dependency, edge, checked, readGraph,
+    Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
 import qualified Bootstrap.ArtifactDeclarations as AD
 import qualified Bootstrap.ArtifactFinal as Final
 import qualified Bootstrap.ArtifactGroups as AG
+import qualified Bootstrap.ArtifactIndex as Index
 import qualified Bootstrap.ArtifactManifest as AM
 import qualified Bootstrap.ArtifactOwners as AO
 import qualified Bootstrap.ArtifactPair as AP
@@ -30,6 +31,7 @@ import qualified Bootstrap.BuiltinPreludeContext as Builtin
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
+import qualified Bootstrap.IntMap as I
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.NameEncoding as Encoding
@@ -198,7 +200,7 @@ readGraph budget files imports = AP.attempt (do
           direct <- AP.need (traverseEither (lookupProvider done) (expanded children))
           local <- AP.need (traverseEither (lookupProvider done) (roots children))
           let providers = ordered local
-          (iface,summary,pair) <- admit name co (map supply direct) (map supply providers) (\() -> resolve providers) pending
+          (iface,summary,pair) <- admit (Left (direct,providers)) name co (map supply direct) (map supply providers) (\() -> resolve providers) pending
           provider <- complete direct path (AP.interfacePin pending) iface (Just pair) (Admitted summary)
           finish active done name provider rest
         Close (Builtin _) _ : _ -> AP.need (Left "unexpected builtin pair")
@@ -267,7 +269,7 @@ inputIdentity name dependencies (Inputs _ _ _ projection scopes blocks _ _ _) =
 
 -- Dependencies were read from the current files, in this step's own
 -- postorder. Use a previous step's summary only for that exact snapshot.
-verifyStep limit ci co pin name paths rows inputs = AP.attempt (do
+verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
   let owners ((iface,_),_,_) = map (\who -> (who,Artifact.crateId iface)) (Artifact.crateModules iface)
       names = M.fromList compareString (concatMap owners rows)
       packageOf e = case M.lookup compareString (Modules.owner e) names of
@@ -292,7 +294,7 @@ verifyStep limit ci co pin name paths rows inputs = AP.attempt (do
   selected <- AP.need (traverseEither (direct providers) paths)
   pending <- AP.discover limit ci >>= AP.need
   AP.need (ensure (eqString pin (AP.interfacePin pending)) "artifact interface moved")
-  admit name co selected providers (\() -> Right inputs) pending)
+  admit (Right index) name co selected providers (\() -> Right inputs) pending)
 
 checkGraph name direct providers metadata = do
   let AP.Metadata actual saved (AM.Edges fingerprints _ _) _ views = metadata
@@ -315,16 +317,22 @@ finishInterface pin direct (AP.Metadata _ _ _ _ views) iface = do
   let summary = Summary pin (M.fromList AO.compareSymbol (concatMap offered views))
   seq summary (ioReturn summary)
 
-admit name co direct providers resolved pending = do
+admit index name co direct providers resolved pending = do
   let metadata = AP.pendingMetadata pending
   (expected,required) <- checkGraph name direct providers metadata
   inputs@(Inputs layouts reach entry projection scopes blocks environments offers selections) <- AP.need (resolved ())
   let edges = AM.Edges required reach entry
       shape = inputIdentity name expected inputs
   AP.need (checkImports name direct providers reach scopes blocks selections)
-  pair <- AA.readPending layouts edges projection shape environments pending co >>= AP.need
+  let expectedIndex = either (const Nothing) Just index
+  (checked,object) <- AA.readIndexed expectedIndex layouts edges projection shape environments (Left (pending,co)) >>= AP.need
   iface <- AP.need (frontendView offers metadata)
   summary <- finishInterface (AP.interfacePin pending) direct metadata iface
+  -- A generic graph resolver supplies a sparse projection but no original
+  -- index. Qualify that same object independently, including unused slots.
+  pair <- case index of
+    Right _ -> ioReturn checked
+    Left (children,all) -> admitObject children all iface metadata object
   ioReturn (iface,summary,pair)
 
 symbolOf port = case port of
@@ -343,17 +351,13 @@ supportVisible selected support = case support of
 -- Sparse imports refer to original owners, even after a re-export.
 -- Require both a direct offering and the consumer's independent scope.
 -- Reaching a module only authorizes the separate restricted support test.
-checkImports name direct providers reach scopes blocks selections = do
+importPermission name direct reach selections =
   let offered symbol (_,_,access) = case access of
         Legacy ports -> Set.member AO.compareSymbol symbol ports
         Admitted (Summary _ ports) -> M.member AO.compareSymbol symbol ports
-      owners ((iface,_),_,access) =
-        map (\who -> (AO.Owner (Artifact.crateId iface) who,(iface,access))) (Artifact.crateModules iface)
-      allOwners = M.fromList AO.compareOwner (concatMap owners providers)
       moduleReach = M.fromList compareString reach
-      checkPort who () (_,port) =
-        let symbol = symbolOf port
-            AO.Owner pkg source = AO.origin symbol
+      allow who symbol =
+        let AO.Owner pkg source = AO.origin symbol
          in if eqString pkg name && eqString who source then Right () else case symbol of
               AO.Exposed key -> do
                 ensure (eqString pkg name || any (offered symbol) direct) "artifact direct visibility"
@@ -361,6 +365,14 @@ checkImports name direct providers reach scopes blocks selections = do
               AO.Restricted support -> do
                 supportVisible (selections who) support
                 ensure (elem eqString source (M.findWithDefault compareString [] who moduleReach)) "artifact support visibility"
+   in allow
+
+checkImports name direct providers reach scopes blocks selections = do
+  let allow = importPermission name direct reach selections
+      checkPort who () (_,port) = allow who (symbolOf port)
+      owners ((iface,_),_,access) =
+        map (\who -> (AO.Owner (Artifact.crateId iface) who,(iface,access))) (Artifact.crateModules iface)
+      allOwners = M.fromList AO.compareOwner (concatMap owners providers)
       checkScope () (AO.Scope (AO.Owner pkg who) imports _) =
         if eqString pkg name then foldEither (checkPort who) () imports
           else ensure (null imports) "artifact provider scope"
@@ -617,12 +629,20 @@ installed raw = do
 -- Each image is a bounded snapshot. Return only the interface, its
 -- provider pins and the contracts that a downstream source may request.
 -- Nothing here has checked (or even read) a provider's object.
-loadInterfaces budget witness inputs = AP.attempt (do
+loadInterfaces budget witness inputs =
+  let retain _ row = row
+   in loadInstalled budget witness retain False (map (\row -> (row,Nothing)) inputs)
+
+-- A separate, explicit object qualification. The resolver supplies all
+-- object locations. No implicit read of a sibling of a candidate path.
+loadObjects budget witness = loadInstalled budget witness (\provider _ -> provider) True
+
+loadInstalled budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
         Nothing -> Left ("missing earlier artifact interface " ++ path)
         Just provider -> Right (Ref (identity provider) path)
       walk _ _ acc [] = ioReturn (reverse acc)
-      walk seen done acc (Installed name path pin requests implicit : rest) = do
+      walk seen done acc ((Installed name path pin requests implicit,co) : rest) = do
         AP.need (ensure (M.notMember compareString name done) "duplicate installed package")
         AP.need (ensure (Host.absolutePath path && not (Host.hasNul path 0) &&
                          M.notMember compareString path seen) "artifact graph path")
@@ -638,28 +658,48 @@ loadInterfaces budget witness inputs = AP.attempt (do
         direct <- AP.need (traverseEither (lookupProvider done) (expanded children))
         first <- AP.need (traverseEither (lookupProvider done) (roots children))
         bytes <- Storage.readRaw path >>= AP.need
-        digest <- byteArrayDigest bytes
-        AP.need (ensure (eqString pin digest) ("installed artifact pin " ++ name))
-        (iface,dependencies,summary,access) <- if eqString name Artifact.builtinCrateIdentity
+        (iface,dependencies,summary,access,result) <- if eqString name Artifact.builtinCrateIdentity
           then do
-            AP.need (ensure (null first) "artifact builtin dependencies")
+            digest <- byteArrayDigest bytes
+            AP.need (ensure (eqString pin digest) ("installed artifact pin " ++ name))
+            AP.need (ensure (null first && isNothing co) "artifact builtin dependencies")
             builtin <- Artifact.decodeInterfaceBytes bytes >>= AP.need
             AP.need (verifyBuiltin (witness ()) builtin)
             available <- AP.need (legacyAccess (const (Right name)) builtin)
-            ioReturn (builtin,[],Nothing,available)
+            ioReturn (builtin,[],Nothing,available,Nothing)
           else do
-            (metadata,_) <- AP.readMetadata budget bytes >>= AP.need
-            let providers = ordered first
+            pending <- AP.snapshot budget bytes pin name >>= AP.need
+            let metadata = AP.pendingMetadata pending
+                providers = ordered first
                 directRows = map supply direct
             (dependencies,_) <- checkGraph name directRows (map supply providers) metadata
             view <- AP.need (interfaceOnly direct providers metadata)
             summary <- finishInterface pin directRows metadata view
-            ioReturn (view,dependencies,Just summary,Admitted summary)
-        provider <- complete direct path pin iface Nothing access
+            result <- case co of
+              Nothing -> do
+                AP.need (ensure (not objects) "missing installed object")
+                ioReturn Nothing
+              Just file -> do
+                object <- AP.openIndexed pending file >>= AP.need
+                verified <- admitObject direct providers view metadata object
+                ioReturn (Just verified)
+            ioReturn (view,dependencies,Just summary,Admitted summary,result)
+        provider <- complete direct path pin iface result access
         let ready = M.insert compareString name provider done
             locations = M.insert compareString path provider seen
-            row = (path,bytes,iface,dependencies,summary)
+            row = retain provider (path,bytes,iface,dependencies,summary)
         seq ready (seq locations (walk locations ready (row : acc) rest))
+      paths seen files = case files of
+        [] -> ioReturn ()
+        file : rest -> do
+          AP.need (ensure (Host.absolutePath file && not (Host.hasNul file 0) &&
+                           Set.notMember compareString file seen) "artifact object location")
+          real <- canonicalPath file
+          AP.need (ensure (eqString file real) "artifact graph noncanonical path")
+          let more = Set.insert compareString file seen
+          seq more (paths more rest)
+  if objects then paths Set.empty (concatMap (\(Installed _ path _ _ _,file) -> path : maybe [] (\f -> [f]) file) inputs)
+    else ioReturn ()
   walk M.empty M.empty [] inputs)
 
 -- A trusted resolver pin identifies the declaration and public surface
@@ -797,3 +837,301 @@ declarations view owner@(AO.Owner pkg who) (AD.Declarations ds cs heads _ front)
   dictionaries <- traverseEither dictionary heads
   extras <- auxiliary pkg front
   Right (concat [dictionaries,concat selectors,map snd extras])
+
+-- Reuse the resolver's selection semantics on admitted interfaces. A
+-- qualified alias changes lookup syntax, not the original owner or role.
+widths namespaces = M.map (compose Set.size Modules.visible) namespaces
+
+selected namespaces imports = mapEither visibility (selectedSites namespaces imports)
+
+visibility sites = M.map (\rows -> Set.unions Modules.compareEntity (map snd rows)) sites
+
+selectedSites namespaces imports = do
+  let available = M.map (\env -> (env,Modules.visible env)) namespaces
+      -- One visible set per site. Fold even a long member list in
+      -- source order without building a suspended chain of unions.
+      pick who env hiding =
+        let add seen e = do
+              one <- if Modules.isBuiltinModule who
+                then Right (Modules.partialSelectItem hiding env e)
+                else Modules.selectItem hiding env e
+              let next = Set.union Modules.compareEntity seen (Modules.visible one)
+              seq next (Right next)
+            step seen e = case e of
+              ExportType n (Members names@(_ : _)) ->
+                foldEither (\acc child -> add acc (ExportType n (Members [child]))) seen names
+              _ -> add seen e
+         in foldEither step Set.empty
+      from who (name,selection) =
+        case M.lookup compareString name available of
+          Nothing -> Left ("unknown imported module " ++ name)
+          Just (env,whole) -> case selection of
+            Everything -> Right whole
+            Only items -> pick who env False items
+            Hiding items -> mapEither (Set.difference Modules.compareEntity whole) (pick who env True items)
+      choose (who,rows) = do
+        sets <- traverseEither (from who) rows
+        Right (who,zip (map fst rows) sets)
+  rows <- traverseEither choose imports
+  Right (M.fromList compareString rows)
+
+-- Materialize constructor, primitive and record permissions only from
+-- the selected entities and declarations. Merely seeing a type in an
+-- original checking context does not grant the right to use its layout.
+authority fronts resolvedName visible =
+  let ctorNames ds = concatMap (\d -> map D.constructorName (D.datatypeConstructors d)) ds
+      constructor e = case Modules.role e of
+        Modules.Constructor _ -> Just (resolvedName e)
+        _ -> Nothing
+      primitive e = case Modules.role e of
+        Modules.Primitive p -> Just p
+        _ -> Nothing
+      newtypes = Set.fromList compareString (map (\(_,c,_) -> c) (concatMap Modules.frontendNewtypes fronts))
+      stricts = Set.fromList compareString (map (\(c,_,_) -> c) (concatMap Modules.frontendStrictFields fronts))
+      records = M.fromListWith compareString append
+        (map (\(t,c,fs) -> (t,[(c,fs)])) (concatMap Modules.frontendRecords fronts))
+      field e = case e of
+        Modules.Entity who f (Modules.FieldSelector parent) ->
+          Just ((resolvedName (Modules.Entity who parent Modules.Datatype),parent),[f])
+        _ -> Nothing
+      updates ((t,parent),fs) =
+        let selected = Set.fromList compareString fs
+            one (c,names) =
+              let slots = map (\n -> (n,Set.member compareString n selected)) names
+                  kind = if Set.member compareString c newtypes then AA.Newtype
+                           else if Set.member compareString c stricts then AA.Strict else AA.Plain
+               in if any snd slots then Just (AA.Update c parent kind slots) else Nothing
+         in mapMaybe one (M.findWithDefault compareString [] t records)
+      access block@(AO.Block (AO.Owner _ who) _) dc@(AD.Declarations _ _ _ layouts _) instanceConstructors =
+        let seen = Set.toList (M.findWithDefault compareString Set.empty who visible)
+            recognized = mapMaybe constructor seen
+            builtins = ctorNames D.builtinDeclarations
+            constructors = concat [builtins,ctorNames layouts,recognized,instanceConstructors]
+            operations = mapMaybe primitive seen
+            fields = M.fromListWith (comparePair compareString compareString) append (mapMaybe field seen)
+         in AA.Environment block dc [] constructors operations (concatMap updates (M.toList fields))
+   in access
+
+-- A forwarding cycle is not a source of values. Propagate each
+-- original entity only along import sites which actually selected it,
+-- starting at its defining module or a direct, already admitted supplier.
+groundExports sites exports = do
+  let cmp = comparePair compareString Modules.compareEntity
+      claims = concatMap (\(who,es) -> map (\e -> (who,e)) es) exports
+      paths (seeds,edges) claim@(who,e) =
+        let selected (supplier,visible) = if Set.member Modules.compareEntity e visible
+              then Just supplier else Nothing
+            sources = mapMaybe selected (M.findWithDefault compareString [] who sites)
+            link table source = M.insertWith cmp append (source,e) [claim] table
+         in if eqString who (Modules.owner e) || any (\n -> M.notMember compareString n sites) sources
+              then (claim : seeds,edges)
+              else let more = foldlStrict link edges sources
+                    in seq more (seeds,more)
+      (seeds,edges) = foldlStrict paths ([],M.empty) claims
+      walk seen [] = seen
+      walk seen (claim : more) =
+        if Set.member cmp claim seen then walk seen more else
+          let next = Set.insert cmp claim seen
+              later = M.findWithDefault cmp [] claim edges
+           in seq next (walk next (append later more))
+      live = walk Set.empty seeds
+  ensure (all (\claim -> Set.member cmp claim live) claims) "unresolved artifact forwarding"
+
+-- Rebuild visibility and module reach from the import sites, not the
+-- traffic in the object. Transitive providers supply definitions but
+-- only direct modules (or the builtin) can be selected by a source.
+objectNamespaces direct providers view =
+  let accessible = Set.fromList compareString (concatMap Artifact.crateModules (view : direct))
+      available (name,_) = Modules.isBuiltinModule name || Set.member compareString name accessible
+      rows = filter available (concatMap Artifact.crateExports (view : providers))
+   in M.fromList compareString (map (\(n,es) -> (n,Modules.interface es)) rows)
+
+objectScopes namespaces providers view imports = do
+  let pkg = Artifact.crateId view
+      all = view : providers
+      owners = M.fromList compareString (concatMap (\iface -> map (\n -> (n,Artifact.crateId iface))
+                    (Artifact.crateModules iface)) all)
+      origin e = M.findWithDefault compareString pkg (Modules.owner e) owners
+      names = map fst imports
+      expected = Artifact.crateImports view
+      edge (who,rows) = (who,Set.fromList compareString (map fst rows))
+      directEdges = M.fromList compareString (map edge imports)
+      outside = M.fromList compareString (map (\(who,rs) -> (who,Set.fromList compareString rs))
+                  (concatMap Artifact.crateImports providers))
+      closure = Modules.moduleReach (M.union compareString directEdges outside)
+      check (who,targets) =
+        ensure (eqList eqString targets (Set.toList (M.findWithDefault compareString Set.empty who closure)))
+          "artifact import closure"
+  ensure (M.size directEdges == length names &&
+          eqList eqString (M.keys directEdges) (sortBy compareString (Artifact.crateModules view)))
+    "artifact import sites"
+  sites <- selectedSites namespaces imports
+  groundExports sites (Artifact.crateExports view)
+  let visible = visibility sites
+  _ <- traverseEither check expected
+  let allowed who (AO.Key p e) = eqString (origin e) p &&
+        Set.member Modules.compareEntity e (M.findWithDefault compareString Set.empty who visible)
+      fronts = map Artifact.crateFrontend all
+      resolved e = Artifact.definitionName (origin e) e
+  Right (allowed,authority fronts resolved visible)
+
+-- Only the legacy builtin has declarations whose original star binders
+-- can be represented using either layout constructor. Resolve everything
+-- else from the exact lowered declaration, in the saved order.
+objectLayouts view providers views keys = do
+  let supplied iface =
+        let dicts = Set.fromList compareString (map (\c -> "Dict_" ++ Modules.className c) (Artifact.crateClasses iface))
+            builtin = eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
+            row d =
+              let n = D.datatypeName d
+               in (n,(builtin && Set.member compareString n dicts,d))
+         in map row (Artifact.crateLoweredData iface)
+      rows = concatMap supplied (view : providers)
+      available = M.fromList compareString rows
+      use (n,kinded) = case M.lookup compareString n available of
+        Just (legacy,d@(DataDecl _ vs cs)) ->
+          if kinded && legacy then Right (DataDeclK n (map (\v -> (v,Star)) vs) cs)
+          else if not kinded then Right d else Left "artifact layout kind"
+        Just (_,d@(DataDeclK _ _ _)) -> if kinded then Right d else Left "artifact layout kind"
+        Nothing -> Left "unknown artifact layout"
+      present = M.fromList compareString (mapIndexed (\i (n,_) -> (n,i)) keys)
+      position last d = case M.lookup compareString (D.datatypeName d) present of
+        Nothing -> Left "missing artifact layout"
+        Just i -> if i > last then Right i else Left "artifact layout order"
+      ordered (AM.Surface _ _ (AD.Declarations _ _ _ ds _)) = foldEither position (-1) ds
+  ensure (M.size available == length rows && M.size present == length keys) "duplicate artifact layout"
+  _ <- traverseEither ordered views
+  traverseEither use keys
+
+-- Associate each physical module with the same CI declarations. The
+-- local value members precede non-binding entries in definition order.
+-- Check the entry against its separate CI contract, never against a
+-- guessed or externally visible name in another module.
+objectDefinitions pkg entry names (AM.Part (AO.Block who@(AO.Owner owner moduleName) members) _ rows) = do
+  let value member = case member of
+        AO.Shared sym _ -> AO.hasBinding sym
+        _ -> True
+      declarations = filter value members
+      add (member,(i,AG.Body _ _ term _)) = do
+        (root,name,t) <- case member of
+          AO.Shared s (AO.Scheme t _) -> do
+            name <- objectName names s
+            Right (AG.Bound (AO.Link s),name,t)
+          AO.Shared _ _ -> Left "artifact object scheme"
+          AO.Private slot n t _ -> Right (AG.Bound (AO.Local who slot),n,t)
+          AO.Entry t flag -> case entry of
+            Just (n,ty,b) -> do
+              let key = Artifact.definitionName pkg (Modules.Entity moduleName "<crate-entry>" Modules.Value)
+              ensure (eqString n key && Final.exact t ty && flag == b) "artifact object entry"
+              Right (AG.Program who,n,t)
+            Nothing -> Left "unexpected artifact object entry"
+        Right (i,(root,name,t,term))
+      increasing items = case items of
+        (i,_) : more@((j,_) : _) -> i < j && increasing more
+        _ -> True
+  ensure (eqString owner pkg && length declarations == length rows && increasing rows)
+    "artifact module definition order"
+  traverseEither add (zip declarations rows)
+
+objectName names symbol = case symbol of
+  AO.Restricted (AO.MethodSelector k) -> Right ("select_" ++ label k)
+  _ -> bound names symbol
+
+-- Only original owners may supply an imported target. A forwarding
+-- module contributes a selection, never a second binding.
+objectProvider providers symbol = do
+  let AO.Owner pkg _ = AO.origin symbol
+  case M.lookup compareString pkg providers of
+    Nothing -> Left "missing artifact object provider"
+    Just (Provider _ (iface,_) _ _ access) -> case access of
+      Legacy offered -> do
+        ensure (Set.member AO.compareSymbol symbol offered) "artifact builtin symbol"
+        builtinContract iface symbol
+      Admitted (Summary _ table) -> case M.lookup AO.compareSymbol symbol table of
+        Nothing -> Left "unknown artifact object symbol"
+        Just t -> Right t
+
+-- The independently pinned interface and its admitted providers are the
+-- only roots of authority. Derive the sparse resolution again after the
+-- original fragment checker has rediscovered the actual uses.
+admitObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edges _ reach entry) _ views) object = do
+  let (index@(Index.Index imports keys _ remote groups),parts) = AP.indexParts object
+      ifaces = map interface providers
+      byName = M.fromList compareString (map (\p -> (identity p,p)) providers)
+      extras iface = auxiliary (Artifact.crateId iface) (Artifact.crateFrontend iface)
+      external sym = case AO.origin sym of
+        AO.Owner p _ -> not (eqString pkg p)
+      forwarded (AM.Surface who ports _) =
+        let foreignOwner s = AO.compareOwner who (AO.origin s) /= 0
+         in (who,filter foreignOwner (map (compose symbolOf fst) ports))
+      -- Non-binding exports occur in the owner's block even though no
+      -- original group defines them. Derive those slots from the CI.
+      nominal (AM.Surface who ports _) =
+        let add (port,t) =
+              let s = symbolOf port
+               in if AO.compareOwner who (AO.origin s) == 0 && not (AO.hasBinding s)
+                    then Just (s,t) else Nothing
+         in mapMaybe add ports
+      surfaces = map forwarded views
+      required = Set.fromList AO.compareSymbol (append remote (filter external (concatMap snd surfaces)))
+      provide s = do
+        t <- objectProvider byName s
+        Right (s,t)
+      executable member = case member of
+        AO.Shared sym _ -> AO.hasBinding sym
+        _ -> True
+      declared (AM.Part (AO.Block _ members) _ rows) =
+        zip (map fst rows) (filter executable members)
+      roles = M.fromList compareInt (concatMap declared parts)
+      match (i,body) = case M.lookup compareInt i roles of
+        Nothing -> Left "missing artifact object member"
+        Just member -> Right (body,member)
+      moduleOwners iface = map (AO.Owner (Artifact.crateId iface)) (Artifact.crateModules iface)
+      environment access (AM.Part block dc@(AD.Declarations _ _ heads _ _) _) =
+        let dictionary (AD.InstanceHead _ _ _ cls _ _) = "Make_" ++ cls
+         in access block dc (map dictionary heads)
+  layouts <- AP.need (objectLayouts view ifaces views keys)
+  names <- AP.need (mapEither (compose supportIndex concat) (traverseEither extras (view : ifaces)))
+  supplies <- AP.need (traverseEither provide (Set.toList required))
+  let contracts = M.fromList AO.compareSymbol supplies
+      parameter s = do
+        ensure (AO.hasBinding s) "artifact non-value parameter"
+        n <- objectName names s
+        case M.lookup AO.compareSymbol s contracts of
+          Just (AO.Scheme t _) -> Right (n,t)
+          _ -> Left "missing artifact object parameter"
+  AP.need (ensure (Set.size (Set.fromList AO.compareSymbol remote) == length remote) "duplicate artifact external key")
+  supplied <- AP.need (traverseEither parameter remote)
+  local <- AP.need (mapEither concat (traverseEither (objectDefinitions pkg entry names) parts))
+  let program (_, (AG.Program _,_,_,_)) = True
+      program _ = False
+  AP.need (ensure (isJust entry == any program local) "artifact object entry coverage")
+  let count = length local
+      expected = foldlStrict (\n (Index.Group _ _ _ bs) -> n + length bs) 0 groups
+      types = I.fromList (append (map (\(i,(_,_,t,_)) -> (i,t)) local)
+                (mapIndexed (\i (_,t) -> (count + i,t)) supplied))
+      namespaces = objectNamespaces (map interface direct) ifaces view
+  AP.need (ensure (count == expected && M.size roles == count && all (\(i,_) -> i < count) local)
+    "artifact index coverage")
+  metered <- AP.meterIndexed (widths namespaces) layouts types object
+  (allowed,access) <- AP.need (objectScopes namespaces ifaces view imports)
+  let allow = importPermission pkg (map supply direct) reach allowed
+      permitted (AO.Owner p who) target = case target of
+        AG.Bound (AO.Local owner _) -> AO.compareOwner owner (AO.Owner p who) == 0
+        AG.Bound (AO.Link symbol) -> case allow who symbol of
+          Right () -> True
+          Left _ -> False
+        AG.Program _ -> False
+  projection <- AP.need (Index.replay permitted index layouts local supplied)
+  let bodies = Final.bodies projection
+      define (AG.Body root ps _ _) = AM.Definition root ps
+  bindings <- AP.need (traverseEither match (mapIndexed (,) bodies))
+  let (used,externalBlocks,_) = Final.arrangeValues pkg surfaces bindings (append supplies (concatMap nominal views))
+      present = Set.fromList AO.compareOwner (map (\(AO.Block who _) -> who) externalBlocks)
+      others = filter (\who -> Set.notMember AO.compareOwner who present) (concatMap moduleOwners ifaces)
+      scopes = append (map (\o -> AO.Scope o [] []) others) used
+      blocks = append (map (\o -> AO.Block o []) others) externalBlocks
+      shape = AP.Identity pkg dependencies scopes blocks (map define bodies)
+  AP.need (checkImports pkg (map supply direct) (map supply providers) reach scopes blocks allowed)
+  (checked,_) <- AA.readIndexed Nothing layouts edges projection shape (map (environment access) parts) (Right metered) >>= AP.need
+  ioReturn checked
