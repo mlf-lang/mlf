@@ -197,7 +197,7 @@ object and reports the staging path if recovery fails. A failure during
 cleanup, reporting or unlock after commit can leave a new pair on disk.
 The plan stops on error. Earlier successful steps remain committed.
 
-### Reporting modules and restoring a whole typed pair
+### Reporting modules and checking changed import components
 
 Use `checked-modules` to produce the same typed artifacts with a module
 report. It accepts the spec and optional plans described above. Use a
@@ -225,32 +225,59 @@ the same strongly connected component share a representative name.
 imports count as one edge for this calculation only. The object index
 preserves the original import sites and their selections.
 
-The decision applies to the entire package. The compiler still reads and
-parses source, loads dependencies and prepares the crate before reuse.
-It checks the trusted record, image, interface and object pin. A change
-to the package's own source requires a full check. This mode has no
-per-module cutoff.
+The compiler still parses all sources, loads dependencies and prepares
+the crate. It checks the private record, image, interface and object pin.
+For a local edit it compares the saved source sizes and digests with the
+bytes it parsed. It checks every module in each changed import component.
+For example, if A and B import each other, changing A checks both. Other
+modules can reuse their original typed groups if the following checks pass.
+
+* The ordered imports and selections match. Each original group belongs
+  to one module. A group spanning modules requires a full check.
+* The checker follows its usual group and trial order. Reuse requires the
+  same preparation and route, matching predecessor contracts and the full
+  parameter and evidence candidate lists, including unused entries.
+* The final roots retain their owners, roles and slots. A rechecked
+  private definition can change type only if no reused group depends on
+  that type. All module interface views must match.
+
+The compiler rebuilds the package index and directory, verifies the staged
+pair independently, and checks that every reused module body matches its
+saved block. A block can move when an earlier module changes size. If a
+reuse check fails, the compiler checks the whole package. Errors writing
+or independently verifying the staged pair, publishing it, or acquiring
+or releasing a lock fail the build.
 
 A dependency can change its implementation while keeping the same
 public contract. To reuse the consumer, the compiler reconstructs the
-saved input key from the old interface and the unchanged local inputs.
+saved input key from the old interface and recorded source stamps,
+using the current local paths and spec.
 It compares the entire ordered provider list, including transitive rows.
 Package identities, semantic fingerprints and resolved paths must match.
 Each changed pin must name a non-builtin interface admitted by this plan
 at its current digest. A legacy interface alone cannot authorize a change.
 
-The compiler updates the physical pins in the consumer interface, checks
-the resulting interface against the current providers and publishes it
-with the unchanged object in a new generation. A subsequent build with
-identical inputs can use that generation directly. If the evidence is
-insufficient, the compiler checks the package from source. Publication
-and lock errors fail the build.
+If local sources match, the compiler updates the physical pins in the
+consumer interface, checks it against the current providers and publishes
+it with the unchanged object. A local edit can also coincide with a pin
+change. In that case a successful partial check reports `repinned: true`.
+A subsequent build with identical inputs can use the new generation directly.
 
 | Report reason | Module action | Interface and implementation | Each public file |
 | --- | --- | --- | --- |
 | `exact` | `reuse` | `same` | `retained` if present or `restored` if missing |
 | `resealed` | `reuse` | `same` | `written` |
+| `partial` | `check` in changed components and `reuse` elsewhere | `unknown` for checked modules and `same` for reused modules | `written` |
+| `full-fallback` | `check` after abandoning a partial check | `unknown` | `written` |
 | `unmanaged`, `no-exact-generation`, `damaged-generation` or `invalid-interface` | `check` | `unknown` | `written` |
+
+Reports for a partial or full check include `work` for the final pass and
+`discarded` for any abandoned partial pass. Each counts actual calls to
+inference (`inference_calls`), newly inferred groups accepted in that pass
+(`accepted`), restored groups (`reused`) and rejected trials
+(`rejected_trials`). A trial can return successfully and still be rejected.
+A later route can reuse that group, so a reuse count alone does not tell
+you how many groups avoided inference entirely.
 
 The report describes this invocation. Only the private commit record can
 authorize reuse. See [prefix recovery](#recovering-a-checked-output-prefix)
@@ -352,9 +379,11 @@ The publisher holds the output lock and then the query directory lock.
 It writes a self-contained image to one of two slots per prefix in the
 query directory. The test suite exercises an image containing the final
 query index and reachable payloads, the checked pair, its interface record
-and a report basis. The separate `MLF-MODULES-1` image contains the typed
-pair and its input binding. It omits the declaration graph. The two
-readers reject each other's images. Each image and public file to back up
+and a report basis. The separate `MLF-MODULES-2` image stores the typed
+pair, its input binding, per-source byte counts and digests, and group
+route digests and class labels. It omits the declaration graph. Older
+module images require a fresh check. The two readers reject each other's
+images. Each image and public file to back up
 must fit in 256 MiB. Control records are bounded to 8 MiB. A trusted record
 binds the prefix, query directory, slot, generation, compiler inputs and
 complete image. Neither a v3 `CURRENT` file nor an output transaction

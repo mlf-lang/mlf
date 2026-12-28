@@ -146,6 +146,7 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.ModuleCut as Cut
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.OutputTransaction as Transaction
 import qualified Bootstrap.QueryGraph as QueryGraph
@@ -333,7 +334,9 @@ ruleFields (ObservationRules image builtinSource configuration dictionary) =
 -- the input record, outside the logical dependency projection.
 data LocalInputs = LocalInputs CrateSpec String String String String String String [Crate.SourceInput]
 
-localFields (LocalInputs spec file location prefix raw rawHash normalizedHash sources) =
+localFields local@(LocalInputs _ _ _ _ _ _ _ sources) = localWith local sources
+
+localWith (LocalInputs spec file location prefix raw rawHash normalizedHash _) sources =
   let source (Crate.SourceInput (Crate.SourceStamp name spelling path hash) size dialect) =
         Separate.pack [name, spelling, path, dialect, showInt size, hash]
    in Separate.pack
@@ -2580,7 +2583,9 @@ memberFileLookup identity sources (Crate.CompilationModules _ units _) =
     sources
     (map (\(Crate.CompilationModule modName renamed _ _ _) -> (modName, renamed)) units)
 
-compileDirectGroups indexed spec rows prepared = do
+compileDirectGroups = compileObservedGroups Nothing
+
+compileObservedGroups run indexed spec rows prepared = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
   let interfaces = Artifact.contractInterfaces rows
       imported =
@@ -2601,7 +2606,7 @@ compileDirectGroups indexed spec rows prepared = do
       memberFile = memberFileLookup (specIdentity spec) (Crate.specSources spec) (fileModules prepared)
   case fileInput prepared of
     PlannedCrate source ->
-      let compile = if indexed then CrateGraph.compileArtifactFile else CrateGraph.compileFileDirectWithFiles
+      let compile = if indexed then CrateGraph.compileModuleFile run else CrateGraph.compileFileDirectWithFiles
        in compile memberFile (specIdentity spec) imported protected source
     LoweredScript lowered -> CrateGraph.compileLoweredDirectWithFiles memberFile lowered (specIdentity spec) imported
 
@@ -4654,10 +4659,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   -- Qualification changes lookup keys. For authority only the original
   -- entity matters, including qualified imports and aliases. With no
   -- local bindings, the ordinary and qualified views have the same set.
-  let selectionsFor source =
-        let entry row = (Modules.importedModule row,Modules.importSelection row)
-         in (Modules.moduleIdentity source,map entry (Modules.importsFor (Crate.specMode spec) source))
-      imports = map selectionsFor sources
+  let imports = Cut.sites spec sources
   let namespaces = M.union compareString (M.fromList compareString publicRows) providers
   visible <- ArtifactGraph.selected namespaces imports
   let selections who (AO.Key origin e) =
@@ -4881,51 +4883,6 @@ installModulePrelude (OutputGuard _ locks checked outputs slot) files output spe
 moduleInputs files spec rows =
   append files (append (map snd (Crate.specSources spec)) (concatMap (compose dependencyFiles fst) rows))
 
-data ModuleDecision = ModuleChecked String | ModuleExact | ModuleResealed
-
--- Only compute SCCs on a checked local domain. Selection and repeated
--- import sites still belong to the original object index. Only here, for
--- the topology report, can we discard external ends and parallel edges.
-moduleReport spec sources (Publication _ iface _ _) decision = do
-  let owners = map Modules.moduleIdentity sources
-      local = Set.fromList compareString owners
-      admitted = Artifact.crateModules iface
-      known name = Set.member compareString name local
-      neighbors source =
-        let imports = map Modules.importedModule (Modules.importsFor (Crate.specMode spec) source)
-         in (Modules.moduleIdentity source,Set.toList (Set.fromList compareString (filter known imports)))
-  ensure (length owners == Set.size local && eqList eqString (sortBy compareString admitted) (Set.toList local))
-    "checked module coverage"
-  let edges = map neighbors sources
-      groups = Dependency.groupNames (Dependency.moduleGraph edges)
-      memberships = M.fromList compareString (concatMap (\names -> map (\name -> (name,headName names)) names) groups)
-      headName names = case names of
-        [] -> ""
-        first : _ -> first
-      (reason,reused,exact) = case decision of
-        ModuleChecked message -> (message,False,False)
-        ModuleExact -> ("exact",True,True)
-        ModuleResealed -> ("resealed",True,False)
-      action = if reused then "reuse" else "check"
-      comparison = if reused then "same" else "unknown"
-      status kept = Query.jsonString (if exact then (if kept then "retained" else "restored") else "written")
-      unit (who,imports) = do
-        component <- case M.lookup compareString who memberships of
-          Nothing -> Left "missing checked component"
-          Just name -> Right name
-        Right (concatStringList
-          [ "{\"module\":",Query.jsonString who,",\"component\":",Query.jsonString component,
-            ",\"self_import\":",if elem eqString who imports then "true" else "false",
-            ",\"action\":",Query.jsonString action,",\"interface\":",Query.jsonString comparison,
-            ",\"implementation\":",Query.jsonString comparison,"}" ])
-  entries <- traverseEither unit edges
-  Right (\keptObject keptInterface -> concatStringList
-    [ "{\"format\":\"MLF-MODULE-REPORT-1\",\"crate\":",Query.jsonString (specIdentity spec),
-      ",\"reason\":",Query.jsonString reason,",\"interface_file\":",status keptInterface,
-      ",\"object_file\":",status keptObject,",\"checked_modules\":",showInt (if reused then 0 else length owners),
-      ",\"reused_modules\":",showInt (if reused then length owners else 0),
-      ",\"modules\":",Query.jsonArray entries,"}\n" ])
-
 moduleKey context resolved dependencies =
   let location (AM.Dependency pkg semantic path digest) = Separate.pack [pkg,semantic,path,digest]
    in Separate.pack [context,Crate.canonicalSpec resolved,Separate.pack (map location dependencies)]
@@ -4937,7 +4894,8 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
   local@(LocalInputs spec _ _ prefix text _ _ inputs) <- observeLocalGuarded guard file output >>= AP.need
   AP.need (ensure (eqString raw text && maybe False (sameStamps inputs) stamps) "checked module inputs changed")
   dependencies <- physicalRows memo pins rows
-  let context = Separate.pack ["MLF-MODULES-1",ruleFields rules,localFields local]
+  let contextWith values = Separate.pack ["MLF-MODULES-2",ruleFields rules,localWith local values]
+      context = contextWith inputs
       expected = moduleKey context resolved dependencies
       providers = M.fromList compareString (map (\(path,(iface,hash)) -> (Artifact.crateId iface,(path,hash))) rows)
       edges = concatMap (\(_,(iface,_)) -> Artifact.crateDependencies iface) rows
@@ -4964,7 +4922,7 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
           (Right after,Right paths,Right _) -> valid && builtin && all id matches && eqList eqString paths (specDependencies original)
             && eqString (localFields after) (localFields local)
           _ -> False)
-  ioReturn (prefix,context,expected,dependencies,current)
+  ioReturn (prefix,context,expected,dependencies,current,contextWith,inputs)
 
 -- The hot branch cannot publish a provider until both lock brackets
 -- have succeeded. Only cache content failures can select a full rebuild.
@@ -4977,28 +4935,64 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
     Right (spec,prepared) -> do
       let directory = Query.cachePath (specCache spec)
           inputs = moduleInputs files spec rows
-          build prefix publish reason = do
-            result <- AP.attempt (do
-              compiled <- compileDirectGroups True spec rows prepared >>= AP.need
-              let CrateGraph.DirectResult observations contracts _ stats = compiled
-              started <- QueryGraph.clock stats
-              finals <- AP.need (projectFinals spec (Artifact.contractInterfaces rows) sources prepared observations contracts)
-              header <- Transaction.scratch (prefix ++ ".seal-") (\dir -> do
-                let private = dir ++ "/unit"
-                header@(Publication ci iface _ _) <- writeDirect snapshot private spec rows finals >>= AP.need
-                co <- Storage.readRaw (private ++ ".mlfco") >>= AP.need
-                physical <- byteArrayDigest co
-                Transaction.check (eqString physical (Artifact.crateObjectFingerprint iface)) "checked object changed"
-                render <- AP.need (moduleReport spec sources header (ModuleChecked reason))
-                publish dir ci co (render False False)
-                ioReturn header)
-              QueryGraph.elapsed stats 4 started
-              QueryGraph.writeProfile (prefix ++ ".query-profile") stats
-              ioReturn (HeaderOnly header))
-            ioReturn (mapLeft (displayCrateError spec rows sources prepared) result)
-          plain prefix = build prefix (\_ ci co report -> do
+          imports = Cut.sites spec sources
+          render (Publication _ iface _ _) = Cut.report (specIdentity spec) imports (Artifact.crateModules iface)
+          display = displayCrateError spec rows sources prepared
+          build ::
+            String ->
+            (String -> String -> ByteArray -> ByteArray -> String -> IO ()) ->
+            [Crate.SourceInput] ->
+            (Cut.Plan,[Cut.Slot]) ->
+            String ->
+            Cut.Count ->
+            IO (Either (String,Cut.Count) (StepProduct CompiledCrate))
+          build prefix publish sourceInputs trial reason wasted = do
+            run@(Cut.Run plan _) <- Cut.begin trial
+            let abandon :: forall a. String -> IO (Either (String,Cut.Count) a)
+                abandon e = case plan of
+                  Cut.Fresh -> AP.need (Left (display e))
+                  Cut.Edit _ _ _ _ -> do
+                    spent <- Cut.count run
+                    ioReturn (Left ("full-fallback",spent))
+            result <- compileObservedGroups (Just run) True spec rows prepared
+            case result of
+              Left e -> abandon e
+              Right (CrateGraph.DirectResult observations contracts inferred stats) -> do
+                started <- QueryGraph.clock stats
+                case projectFinals spec (Artifact.contractInterfaces rows) sources prepared observations contracts of
+                  Left e -> abandon e
+                  Right finals@(ArtifactGraph.Inputs _ _ _ projection _ _ _ _ _,_) -> do
+                    completed <- Cut.finish run sourceInputs projection
+                    case completed of
+                      Left e -> abandon e
+                      Right (receipt,counts@(Cut.Count _ accepted _ _)) -> do
+                        Transaction.check (inferred == accepted) "module inference count"
+                        header <- Transaction.scratch (prefix ++ ".seal-") (\dir -> do
+                          let private = dir ++ "/unit"
+                              writer = case plan of
+                                Cut.Fresh -> snapshot
+                                Cut.Edit _ _ _ _ -> ArtifactSnapshot True published memo pins
+                          value@(Publication ci iface _ _) <- writeDirect writer private spec rows finals >>= AP.need
+                          co <- Storage.readRaw (private ++ ".mlfco") >>= AP.need
+                          physical <- byteArrayDigest co
+                          Transaction.check (eqString physical (Artifact.crateObjectFingerprint iface)) "checked object changed"
+                          budget <- AP.need (AT.start W.defaultLimits 268435456)
+                          stable <- Cut.stable run budget ci co
+                          if not stable then abandon Cut.invalid else do
+                            format <- AP.need (render value (Cut.Built reason plan counts wasted))
+                            publish receipt dir ci co (format False False)
+                            ioReturn (Right (HeaderOnly value)))
+                        QueryGraph.elapsed stats 4 started
+                        QueryGraph.writeProfile (prefix ++ ".query-profile") stats
+                        ioReturn header
+          full prefix publish sourceInputs reason wasted = AP.attempt (do
+            header <- build prefix publish sourceInputs (Cut.Fresh,[]) reason wasted
+            case header of
+              Left _ -> AP.need (Left Cut.invalid)
+              Right result -> ioReturn result)
+          plain prefix = full prefix (\_ _ ci co report -> do
             text <- byteArrayFromString report
-            installReported prefix ci co (prefix ++ ".queries") text) "unmanaged"
+            installReported prefix ci co (prefix ++ ".queries") text) [] "unmanaged" Cut.empty
       case (managed,files) of
         (Just (store,rules),file : _) -> do
           plan <- stToIO (readSTArray slot 0)
@@ -5009,52 +5003,71 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
             moduleSnapshot guard plan rules file output raw stamps original spec rows memo pins implicit)
           case prepared of
             Left e -> ioReturn (Left e)
-            Right (target,local,expected,dependencies,current) -> do
+            Right (target,local,expected,dependencies,current,contextWith,sourceInputs) -> do
               let validate prefix q = do
                     Transaction.check (eqString target prefix) "crate output parent changed"
                     (_,_,_) <- generationTargets guard inputs prefix q store
                     stable <- current
                     Transaction.check stable "checked module inputs changed"
+                  seal prefix q = sealModules guard inputs store prefix q current local expected
+                  miss reason = ioReturn (Left (reason,Cut.empty))
                   reuse prefix q = AP.attempt (do
                     validate prefix q
-                    saved <- readGeneration Image.openModules store prefix q local expected (\_ _ -> True)
+                    saved <- readGeneration Image.openModules store prefix q local expected (\_ _ _ -> True)
                     case saved of
-                      Right (Just (old,(ci,co,_,_))) -> do
+                      Right (Just (old,(ci,co,_,receipt))) -> do
                         providers <- stepRows published rows dependencies
                         budget <- AP.need (AT.start W.defaultLimits 268435456)
-                        let matches key previous = do
-                              digest <- generationDigest (moduleKey local spec previous)
-                              ioReturn (eqString digest key)
-                            publish bytes decision = do
-                              result <- ArtifactGraph.restoreStep budget bytes co (specIdentity spec) (specDependencies spec) providers
+                        let name = specIdentity spec
+                            paths = specDependencies spec
+                            publish bytes changed = do
+                              result <- ArtifactGraph.restoreStep budget bytes co name paths providers
                               case result of
-                                Left _ -> ioReturn (Left "invalid-interface")
+                                Left _ -> miss "invalid-interface"
                                 Right (iface,closure,summary) -> do
                                   let header = Publication bytes iface closure (Just summary)
-                                  render <- AP.need (moduleReport spec sources header decision)
-                                  case old of
-                                    Nothing -> do
-                                      _ <- restoreGenerationWith guard inputs store prefix q bytes co render
+                                  format <- AP.need (render header (Cut.Whole changed))
+                                  if changed
+                                    then Transaction.scratch (prefix ++ ".seal-") (\dir ->
+                                      seal prefix q receipt dir bytes co (format False False))
+                                    else do
+                                      _ <- restoreGenerationWith guard inputs store prefix q bytes co format
                                       ioReturn ()
-                                    Just _ -> Transaction.scratch (prefix ++ ".seal-") (\dir ->
-                                      sealModules guard inputs store prefix q current local expected dir bytes co (render False False))
                                   stable <- current
                                   Transaction.check stable "checked module inputs changed during restoration"
                                   ioReturn (Right (HeaderOnly header))
-                        case old of
-                          Nothing -> publish ci ModuleExact
-                          Just key -> do
-                            candidate <- ArtifactGraph.resealStep budget ci (specIdentity spec) providers (matches key)
-                            case candidate of
-                              Left _ -> ioReturn (Left "no-exact-generation")
-                              Right bytes -> publish bytes ModuleResealed
-                      Right Nothing -> ioReturn (Left "no-exact-generation")
-                      Left _ -> ioReturn (Left "damaged-generation"))
-                  rebuild reason prefix q = do
+                        case Cut.previous sourceInputs receipt of
+                          Left _ -> miss "damaged-generation"
+                          Right Nothing -> case old of
+                            Nothing -> miss "damaged-generation"
+                            Just _ -> miss "no-exact-generation"
+                          Right (Just (before,dirty,proofs)) -> case old of
+                            Nothing -> if Set.null dirty then publish ci False else miss "damaged-generation"
+                            Just (origin,key) -> do
+                              let prior = contextWith before
+                                  matches previous = do
+                                    digest <- generationDigest (moduleKey prior spec previous)
+                                    context <- generationDigest prior
+                                    ioReturn (eqString digest key && eqString context origin)
+                              candidate <- ArtifactGraph.resealStep budget ci name providers matches
+                              case candidate of
+                                Left _ -> miss "no-exact-generation"
+                                Right (changed,bytes) ->
+                                  if Set.null dirty then
+                                    if changed then publish bytes True else miss "no-exact-generation"
+                                  else if Set.size dirty >= length sourceInputs then miss "no-exact-generation"
+                                  else do
+                                    verified <- ArtifactGraph.resumeStep budget bytes co name paths providers
+                                    case bindEither verified (\value -> Cut.align dirty imports proofs value changed) of
+                                      Left _ -> miss "no-exact-generation"
+                                      Right trial -> build prefix (seal prefix q) sourceInputs trial "partial" Cut.empty
+                      Right Nothing -> miss "no-exact-generation"
+                      Left _ -> miss "damaged-generation")
+                  rebuild (reason,spent) prefix q = do
                     ready <- AP.attempt (validate prefix q)
                     case ready of
                       Left e -> ioReturn (Left e)
-                      Right () -> build prefix (sealModules guard inputs store prefix q current local expected) reason
+                      Right () -> full prefix (seal prefix q) sourceInputs reason spent
               found <- withModuleLocks guard output inputs directory reuse
               case found of
                 Left e -> ioReturn (Left e)
@@ -5065,9 +5078,9 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
 withModuleLocks guard output inputs directory use =
   withOutputLock guard output inputs (\prefix -> withGraphLock guard directory inputs prefix (use prefix))
 
-sealModules guard inputs store prefix q current local expected dir ci co report = do
+sealModules guard inputs store prefix q current local expected receipt dir ci co report = do
   (commit,intent,_) <- generationTargets guard inputs prefix q store
-  payload <- prepareImage dir store prefix q local expected "" ci co (\key -> Image.packModules key ci co)
+  payload <- prepareImage dir store prefix q local expected "" ci co (\key -> Image.packModules key ci co receipt)
   (_,record) <- stageImage store prefix report (replaceSnapshot intent) current payload
   replaceSnapshot commit record
 
@@ -5438,7 +5451,7 @@ matchesMirror path expected = do
 
 verifyGeneration guard paths store prefix q local expected pin = do
   _ <- generationTargets guard paths prefix q store
-  result <- readGeneration Image.open store prefix q local expected (\current exact -> exact && eqString pin current)
+  result <- readGeneration Image.open store prefix q local expected (\current exact same -> same && exact && eqString pin current)
   ioReturn (mapEither (mapOptional snd) result)
 
 readGeneration decode store prefix q local expected matches = do
@@ -5451,8 +5464,8 @@ readGeneration decode store prefix q local expected matches = do
       source <- generationDigest local
       key <- generationDigest expected
       let exact = eqString inputs key
-          previous = if exact then Nothing else Just inputs
-      if not (matches current exact && eqString owner address && eqString context source)
+          previous = if exact && eqString context source then Nothing else Just (context,inputs)
+      if not (matches current exact (eqString context source) && eqString owner address)
         then ioReturn (Right Nothing)
         else do
           file <- generationSlot prefix q slot

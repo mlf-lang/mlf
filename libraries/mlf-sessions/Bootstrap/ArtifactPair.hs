@@ -15,7 +15,7 @@ module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
-    writeIndexed, Indexed, openIndexed, indexParts, meterIndexed, readIndexed, snapshot, reseal,
+    writeIndexed, Indexed, openIndexed, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal,
     Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
@@ -540,8 +540,31 @@ data Indexed = Indexed Pending Index.Index ByteArray T.Budget [M.Part] Saved T.B
 
 indexParts (Indexed _ index _ _ parts _ _) = (index,parts)
 
-openIndexed pending@(Pending _ (Metadata _ _ _ pin _) _ next checker) co = attempt (do
-  (_,blocks,initial) <- readEnvelope R.ObjectFile (File co) (Just pin) next
+openIndexed pending co = indexedInput pending (File co)
+
+snapshotIndexed pending co = indexedInput pending (Snapshot co)
+
+-- Both pairs have passed admission. Compare the ordered interface surfaces
+-- and the untouched module payloads, independently of the rebuilt directory,
+-- the global object index, and the two headers.
+sameBlocks (Indexed (Pending _ _ (Saved _ _ views _) _ _) _ _ _ parts (Saved _ _ bodies _) _) keep limit ci co = do
+  (_,interfaces,_) <- readEnvelope R.InterfaceFile (Snapshot ci) Nothing limit
+  (_,objects,_) <- readEnvelope R.ObjectFile (Snapshot co) Nothing limit
+  let unchanged (M.Part (O.Block (O.Owner _ who) _) _ _) = keep who
+      selected xs = map snd (filter (compose unchanged fst) (zip parts xs))
+      same before after = do
+        old <- blockHashes before
+        new <- blockHashes after
+        ioReturn (eqList eqString old new)
+  case (interfaces,objects) of
+    (_ : current,_ : _ : fresh) -> do
+      equal <- same views current
+      stable <- same (selected bodies) (selected fresh)
+      ioReturn (equal && stable && length parts == length fresh && length parts == length bodies)
+    _ -> ioReturn False
+
+indexedInput pending@(Pending _ (Metadata _ _ _ pin _) _ next checker) source = attempt (do
+  (_,blocks,initial) <- readEnvelope R.ObjectFile source (Just pin) next
   case blocks of
     header : raw : rest -> do
       (_,after) <- decode (M.versioned 4 (Just checker) M.objectHeader) initial header

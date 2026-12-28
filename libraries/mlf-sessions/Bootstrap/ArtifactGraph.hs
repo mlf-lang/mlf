@@ -14,7 +14,7 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, restoreStep, resealStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
+    Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -308,13 +308,13 @@ verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
 resealStep ::
   AT.Budget -> ByteArray -> String ->
   [((Artifact.CrateInterface,String),AM.Dependency,Maybe Summary)] ->
-  ([AM.Dependency] -> IO Bool) -> IO (Either String ByteArray)
+  ([AM.Dependency] -> IO Bool) -> IO (Either String (Bool,ByteArray))
 resealStep limit ci name rows matches = AP.attempt (do
   pin <- byteArrayDigest ci
   pending <- AP.snapshot limit ci pin name >>= AP.need
   let AP.Metadata pkg saved _ _ _ = AP.pendingMetadata pending
       walk changed pins previous current = case (previous,current) of
-        ([],[]) -> if changed then Right (reverse pins) else Left "unchanged artifact pins"
+        ([],[]) -> Right (changed,reverse pins)
         (AM.Dependency a b c old : more,(_,AM.Dependency p stamp path actual,prior) : rest) -> do
           ensure (eqString a p && eqString b stamp && eqString c path) "artifact dependency changed"
           let same = eqString old actual
@@ -326,15 +326,29 @@ resealStep limit ci name rows matches = AP.attempt (do
           seq next (walk next (actual : pins) more rest)
         _ -> Left "artifact dependency coverage"
   AP.need (ensure (eqString pkg name) "artifact generation identity")
-  pins <- AP.need (walk False [] saved rows)
+  (changed,pins) <- AP.need (walk False [] saved rows)
   valid <- matches saved
   AP.need (ensure valid "artifact generation inputs")
-  AP.reseal limit ci pending pins)
+  bytes <- if changed then AP.reseal limit ci pending pins else ioReturn ci
+  ioReturn (changed,bytes))
 
 -- A verified generation binds the implementation. Rebuild its public
 -- view from the exact interface snapshot and this invocation's admitted
 -- closure. No paths or authority are taken from the generation.
 restoreStep limit ci co name paths rows = AP.attempt (do
+  (header,_,_,_) <- restoreHeader limit ci co name paths rows
+  ioReturn header)
+
+-- Source reuse additionally needs every original group, including private
+-- ordinals and unused parameters. Neither half may be reopened by path.
+resumeStep limit ci co name paths rows = AP.attempt (do
+  ((view,_,_),direct,providers,pending) <- restoreHeader limit ci co name paths rows
+  object <- AP.snapshotIndexed pending co >>= AP.need
+  ((_,bindings),roots) <- originalObject direct providers view (AP.pendingMetadata pending) object
+  (flags,fragments) <- AP.need bindings
+  ioReturn (object,roots,flags,fragments))
+
+restoreHeader limit ci co name paths rows = do
   (selected,providers) <- stepProviders paths rows
   pin <- byteArrayDigest ci
   object <- byteArrayDigest co
@@ -345,7 +359,7 @@ restoreStep limit ci co name paths rows = AP.attempt (do
   view <- AP.need (interfaceOnly (map asProvider selected) (map asProvider providers) metadata)
   AP.need (ensure (eqString object (Artifact.crateObjectFingerprint view)) "wrong generation object")
   summary <- finishInterface pin selected metadata view
-  ioReturn (view,dependencies,summary))
+  ioReturn ((view,dependencies,summary),map asProvider selected,map asProvider providers,pending)
 
 checkGraph name direct providers metadata = do
   let AP.Metadata actual saved (AM.Edges fingerprints _ _) _ views = metadata
@@ -1124,7 +1138,12 @@ objectProvider providers symbol = do
 -- The independently pinned interface and its admitted providers are the
 -- only roots of authority. Derive the sparse resolution again after the
 -- original fragment checker has rediscovered the actual uses.
-admitObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edges _ reach entry) _ views) object = do
+admitObject direct providers view metadata object =
+  do
+    (result,_) <- originalObject direct providers view metadata object
+    ioReturn result
+
+originalObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edges _ reach entry) _ views) object = do
   let (index@(Index.Index imports keys _ remote groups),parts) = AP.indexParts object
       ifaces = map interface providers
       byName = M.fromList compareString (map (\p -> (identity p,p)) providers)
@@ -1204,7 +1223,7 @@ admitObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edges 
       shape = AP.Identity pkg dependencies scopes blocks (map define bodies)
   AP.need (checkImports pkg (map supply direct) (map supply providers) reach scopes blocks allowed)
   (checked,_) <- AA.readIndexed Nothing layouts edges projection shape (map (environment access) parts) (Right metered) >>= AP.need
-  ioReturn (checked,linkBindings pkg bindings fragments)
+  ioReturn ((checked,linkBindings pkg bindings fragments),map (\(AG.Body root _ _ _) -> root) bodies)
 
 -- A private ordinal is local to its owner. Before a native link uses a
 -- name as a global key, require the canonical encoding of that owner's

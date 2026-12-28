@@ -696,8 +696,9 @@ def checked_modules(scratch, compiler):
                       (error in result.stderr if error else not result.stderr),
                       f'{emit} {args}: {result.returncode} {result.stderr[:512]!r}')
 
-    a = spec('alpha', dict(A='import B ()\nseed :: Int\nseed = 42', B='import A (seed)\nrelay = seed',
-                           Empty='', Self='import Self ()\nlocal = 5'))
+    alpha = dict(A='import B ()\nseed :: Int\nseed = 42', B='import A (seed)\nrelay = seed',
+                 Empty='', Self='import Self ()\nlocal = 5')
+    a = spec('alpha', alpha)
     b = spec('beta', dict(Client='import B (relay)\nresult = relay'), [work / 'alpha.mlfci'])
     plan = write('steps', pack(['MLF-CRATE-PLAN-1', pack([pack([a, work / 'alpha'])])]))
     args = ['--steps', plan, b, '-o', work / 'beta']
@@ -717,6 +718,9 @@ def checked_modules(scratch, compiler):
     groups = [[('A', 'A', False), ('B', 'A', False), ('Empty', 'Empty', False), ('Self', 'Self', True)],
               [('Client', 'Client', False)]]
 
+    def counts(inferred=0, reused=0):
+        return dict(inference_calls=inferred, accepted=inferred, reused=reused, rejected_trials=0)
+
     def check(reasons, statuses, *flags):
         invoke(*flags, *args)
         for report, rows, reason, (ci, co) in zip(reports, groups, reasons, statuses, strict=True):
@@ -727,6 +731,8 @@ def checked_modules(scratch, compiler):
                             checked_modules=0 if exact else len(rows), reused_modules=len(rows) if exact else 0,
                             modules=[dict(module=m, component=c, self_import=s, action='reuse' if exact else 'check',
                                           interface=comparison, implementation=comparison) for m, c, s in rows])
+            if not exact:
+                expected.update(repinned=False, work=counts(3 if report.stem == 'alpha' else 1), discarded=counts())
             tools.require(json.loads(report.read_bytes()) == expected, f'wrong {reason} report for {report}')
         tools.require(all(p.read_bytes() == raw for p, raw in pairs.items()), 'typed pair changed')
 
@@ -745,6 +751,55 @@ def checked_modules(scratch, compiler):
     check(['unmanaged'] * 2, [written] * 2, '--verify-artifacts')
     invoke('--no-incremental', *args)
     tools.require(not any(p.exists() for p in reports), 'stale module report')
+    check(['exact'] * 2, [retained] * 2)
+
+    # Changing either member of the import cycle checks both. The self
+    # edge in the other component must not turn into a package-wide miss.
+    def edit(file, before, after, dirty, inferred):
+        path = work / file
+        original = path.read_text(encoding='utf-8')
+        tools.require(original.count(before) == 1, file)
+        for content in (original.replace(before, after), original):
+            write(file, content)
+            invoke(*args)
+            report = json.loads(reports[0].read_bytes())
+            changed = {r['module'] for r in report['modules'] if r['action'] == 'check'}
+            tools.require(report['reason'] == 'partial' and changed == dirty and not report['repinned']
+                          and report['work'] == counts(inferred, 3 - inferred) and report['discarded'] == counts(),
+                          f'wrong cutoff after editing {file}: {report}')
+            partial = {p: p.read_bytes() for p in pairs}
+            invoke('--no-incremental', '--verify-artifacts', *args, emit='checked-artifacts')
+            tools.require(all(p.read_bytes() == raw for p, raw in partial.items()), 'partial pair differs')
+        check(['exact'] * 2, [retained] * 2)
+
+    edit('A.emlf', 'seed = 42', 'seed = 43', {'A', 'B'}, 2)
+    edit('Self.emlf', 'local = 5', 'local = 6', {'Self'}, 1)
+
+    # An inferred public type change invalidates the attempted cut.
+    # Keep the failed work separate from the final check.
+    path = work / 'Self.emlf'
+    original = path.read_text(encoding='utf-8')
+    for content in (original.replace('local = 5', 'local = True'), original):
+        write(path.name, content)
+        invoke(*args)
+        report = json.loads(reports[0].read_bytes())
+        tools.require(report['reason'] == 'full-fallback' and report['work'] == counts(3)
+                      and report['discarded']['inference_calls'] == 1 and report['checked_modules'] == 4,
+                      f'wrong public change fallback: {report}')
+        fresh = {p: p.read_bytes() for p in pairs}
+        invoke('--no-incremental', '--verify-artifacts', *args, emit='checked-artifacts')
+        tools.require(all(p.read_bytes() == raw for p, raw in fresh.items()), 'fallback differs')
+    check(['exact'] * 2, [retained] * 2)
+
+    # A valid prior table with different members is a miss, even on shrink.
+    renamed = {('Other' if key == 'Empty' else key): value for key, value in alpha.items()}
+    for sources in (renamed, dict(alpha, Other=''), alpha):
+        spec('alpha', sources)
+        invoke(*args)
+        report = json.loads(reports[0].read_bytes())
+        tools.require(report['reason'] == 'no-exact-generation' and report['reused_modules'] == 0,
+                      f'wrong module table miss: {report}')
+    (work / 'Other.emlf').unlink()
     check(['exact'] * 2, [retained] * 2)
 
     # A saved consumer still needs this invocation's installed interface pins.
