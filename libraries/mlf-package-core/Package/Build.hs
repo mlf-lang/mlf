@@ -2488,10 +2488,27 @@ compileCrateResult ::
 -- can reuse checked declaration groups. Compiler identities isolate schemas.
 compileCrateResult = compileCrateResultUsing Nothing
 
+compileCrateResultFor ::
+  Maybe J.Json ->
+  Builder ->
+  M.Package ->
+  String ->
+  String ->
+  [M.Module] ->
+  [String] ->
+  Bool ->
+  IO J.Json
+compileCrateResultFor maybeTarget b p kind entry modules dependencies noPrelude =
+  runBuildStepSerial
+    b
+    (compileCrateForTargetStep maybeTarget Nothing Nothing Nothing b p kind entry modules dependencies noPrelude)
+
 -- Executables and tests retain their LLVM inside the checked artifact.
 -- A native library transfers its LLVM to a separately admitted provider.
-compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies noPrelude =
-  compileCrateResultWithLibraryStep
+compileTargetCrateResultStepFor maybeTarget b p kind codegenIdentity entry modules dependencies noPrelude =
+  compileCrateForTargetStep
+    maybeTarget
+    Nothing
     Nothing
     ( if J.getBool "compiler-fused-codegen" False (tools b) && S.not (eqString entry "")
         then Just (codegenIdentity, [])
@@ -2505,17 +2522,30 @@ compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies
     dependencies
     noPrelude
 
-compilePackageTargetStep checkedTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
+compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies noPrelude =
+  compileTargetCrateResultStepFor
+    (M.packageTargetForCrate p kind codegenIdentity)
+    b
+    p
+    kind
+    codegenIdentity
+    entry
+    modules
+    dependencies
+    noPrelude
+
+compilePackageTargetStepFor maybeTarget checkedTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
   if S.not (supportsNativeCrates b && J.getBool "compiler-fused-codegen" False (tools b))
     || S.null dependencies
     || S.not (S.null (J.items profile))
-    then compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies noPrelude
+    then compileTargetCrateResultStepFor maybeTarget b p kind codegenIdentity entry modules dependencies noPrelude
     else
       StepIO
         ( do
             rows <- nativeChoices b profile (S.map (\path -> path ++ "/unit.mlfci") dependencies)
             ioReturn
-              ( compileCrateStep
+              ( compileCrateForTargetStep
+                  maybeTarget
                   checkedTarget
                   Nothing
                   (Just (codegenIdentity, S.filter eligibleNative rows))
@@ -2529,8 +2559,28 @@ compilePackageTargetStep checkedTarget b p kind codegenIdentity entry modules de
               )
         )
 
+compilePackageTargetStep checkedTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
+  compilePackageTargetStepFor
+    (M.packageTargetForCrate p kind codegenIdentity)
+    checkedTarget
+    b
+    p
+    kind
+    codegenIdentity
+    entry
+    modules
+    dependencies
+    noPrelude
+    profile
+
+compileTargetCrateResultFor maybeTarget b p kind codegenIdentity entry modules dependencies noPrelude =
+  runBuildStepSerial b (compileTargetCrateResultStepFor maybeTarget b p kind codegenIdentity entry modules dependencies noPrelude)
+
 compileTargetCrateResult b p kind codegenIdentity entry modules dependencies noPrelude =
   runBuildStepSerial b (compileTargetCrateResultStep b p kind codegenIdentity entry modules dependencies noPrelude)
+
+compilePackageTargetFor maybeTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
+  runBuildStepSerial b (compilePackageTargetStepFor maybeTarget Nothing b p kind codegenIdentity entry modules dependencies noPrelude profile)
 
 compilePackageTarget b p kind codegenIdentity entry modules dependencies noPrelude profile =
   runBuildStepSerial b (compilePackageTargetStep Nothing b p kind codegenIdentity entry modules dependencies noPrelude profile)
@@ -2878,23 +2928,90 @@ linkInstallation (Installation scope _ rows _ objects root) = do
 -- The producer and receipt verifier must agree on the exact ordering and
 -- encoding of the scheduled sources and predecessor artifacts. Neither path
 -- takes any input from the artifact being addressed.
-checkedCrateInputs :: Builder -> String -> String -> [M.Module] -> [String] -> Bool -> IO ([M.Module], J.Json)
-checkedCrateInputs b identity entry modules dependencies noPrelude = do
+prepareCrateSource :: Builder -> M.SourceProfileSpec -> String -> IO M.PreparedSource
+prepareCrateSource b profile path =
+  if eqString (M.profileExpectedSyntax profile) "shared-haskell-v1"
+    then do
+      (hash, syntax) <- cachedSourceMeta b path
+      ioReturn (M.PreparedSource hash syntax False "" False [] hash "")
+    else M.prepareSourceForProfile (clang b) profile path
+
+stagePreparedSources :: String -> [(M.Module, M.PreparedSource)] -> IO [(String, String)]
+stagePreparedSources work items =
+  if S.any (\(_, prep) -> M.preparedNeedsStaging prep) items
+    then do
+      let guestDir = work ++ "/.guest-sources"
+      O.mkdir guestDir
+      S.mapM
+        ( \(m, prep) ->
+            if M.preparedNeedsStaging prep
+              then do
+                let staged = guestDir ++ ("/" ++ (M.moduleName m ++ ".emlf"))
+                writeFile staged (M.preparedStagedText prep)
+                ioReturn (M.moduleName m, staged)
+              else ioReturn (M.moduleName m, M.moduleSource m)
+        )
+        items
+    else ioReturn (S.map (\(m, _) -> (M.moduleName m, M.moduleSource m)) items)
+
+stageCrateSources :: Builder -> M.Package -> Maybe J.Json -> String -> [M.Module] -> IO [(String, String)]
+stageCrateSources b pkg maybeTarget work modules = do
   let ordered = S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules
-  sources <-
+      profile = M.crateSourceProfile (graph b) pkg maybeTarget
+  prepared <-
     S.mapM
-      ( \m ->
-          do
-            (hash, syntax) <- cachedSourceMeta b (M.moduleSource m)
-            ioReturn
-              ( M.moduleName m,
-                J.set
-                  "syntax"
-                  (J.str syntax)
-                  (obj2 "path" (J.str (M.moduleSource m)) "sha256" (J.str hash))
-              )
+      ( \m -> do
+          prep <- prepareCrateSource b profile (M.moduleSource m)
+          ioReturn (m, prep)
       )
       ordered
+  stagePreparedSources work prepared
+
+checkedCrateInputsFor ::
+  Builder ->
+  M.Package ->
+  Maybe J.Json ->
+  String ->
+  String ->
+  [M.Module] ->
+  [String] ->
+  Bool ->
+  IO ([M.Module], J.Json, [(M.Module, M.PreparedSource)])
+checkedCrateInputsFor b pkg maybeTarget identity entry modules dependencies noPrelude = do
+  let ordered = S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules
+      profile = M.crateSourceProfile (graph b) pkg maybeTarget
+  prepared <-
+    S.mapM
+      ( \m -> do
+          prep <- prepareCrateSource b profile (M.moduleSource m)
+          ioReturn (m, prep)
+      )
+      ordered
+  let sourceEntry (m, prep) =
+        let base =
+              J.set
+                "syntax"
+                (J.str (M.preparedSyntax prep))
+                (obj2 "path" (J.str (M.moduleSource m)) "sha256" (J.str (M.preparedRawDigest prep)))
+            withGuest =
+              if eqString (M.preparedGuestProfile prep) ""
+                then base
+                else J.set "guest_profile" (J.str (M.preparedGuestProfile prep)) base
+            finalEntry =
+              if M.preparedUsesCpp prep
+                then
+                  J.set
+                    "cpp"
+                    ( info
+                        [ ("clang", J.get "clang" (tools b)),
+                          ("defines", M.cppDefinesJson (M.preparedCppDefines prep)),
+                          ("preprocessed_sha256", J.str (M.preparedStagedDigest prep))
+                        ]
+                    )
+                    withGuest
+                else withGuest
+         in (M.moduleName m, finalEntry)
+      sources = S.map sourceEntry prepared
   imports <-
     S.mapM
       ( \artifact ->
@@ -2913,7 +3030,7 @@ checkedCrateInputs b identity entry modules dependencies noPrelude = do
           [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
       checkedInputs =
         if noInc then J.set "incremental" (J.Boolean False) baseInputs else baseInputs
-  ioReturn (ordered, checkedInputs)
+  ioReturn (ordered, checkedInputs, prepared)
 
 -- Bind the check to this target even when the retained object is a cache hit.
 verifyCheckedTarget :: Builder -> M.Package -> String -> J.Json -> J.Json -> IO ()
@@ -2969,11 +3086,26 @@ nonIncrementalCrateMode b =
 compileCrateResultWithLibraryStep = compileCrateStep Nothing
 
 compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules dependencies noPrelude =
+  compileCrateForTargetStep
+    (M.packageTargetForCrate p kind (S.maybe "" S.fst codegenIdentity))
+    checkedTarget
+    retained
+    codegenIdentity
+    b
+    p
+    kind
+    entry
+    modules
+    dependencies
+    noPrelude
+
+compileCrateForTargetStep maybeTarget checkedTarget retained codegenIdentity b p kind entry modules dependencies noPrelude =
   StepIO
     ( do
         let identity = M.crateIdentity p kind
             direct = directCrate b identity
-        (ordered, checkedInputs) <- checkedCrateInputs b identity entry modules dependencies noPrelude
+        (_, checkedInputs, preparedSources) <-
+          checkedCrateInputsFor b p maybeTarget identity entry modules dependencies noPrelude
         case checkedTarget of
           Nothing -> ioReturn ()
           Just receipt -> verifyCheckedTarget b p identity checkedInputs receipt
@@ -3004,27 +3136,22 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
         let buildAction work =
               StepIO
                 ( do
-                    let spec =
-                          pack
-                            [ "MLF-CRATE-1",
-                              identity,
-                              entry,
-                              if noPrelude then "true" else "false",
-                              pack
-                                ( S.map
-                                    ( \m ->
-                                        packPair (M.moduleName m, M.moduleSource m)
-                                    )
-                                    ordered
-                                ),
-                              pack
-                                (S.map (\path -> (path ++ "/unit.mlfci")) dependencies),
-                              queries,
-                              builtin
-                            ]
                     let extraInc = if noInc && S.not (S.isJust checkedTarget) then ["--no-incremental"] else []
                     rootArgs <- case checkedTarget of
                       Nothing -> do
+                        specPairs <- stagePreparedSources work preparedSources
+                        let spec =
+                              pack
+                                [ "MLF-CRATE-1",
+                                  identity,
+                                  entry,
+                                  if noPrelude then "true" else "false",
+                                  pack (S.map packPair specPairs),
+                                  pack
+                                    (S.map (\path -> (path ++ "/unit.mlfci")) dependencies),
+                                  queries,
+                                  builtin
+                                ]
                         writeFile (work ++ "/crate.spec") spec
                         ioReturn (S.append extraInc [work ++ "/crate.spec", "-o", work ++ "/unit"])
                       Just receipt -> do
@@ -3129,6 +3256,9 @@ compileCrateStep checkedTarget retained codegenIdentity b p kind entry modules d
                                 Just _ -> ioReturn ()
                                 Nothing -> do
                                   O.remove (work ++ "/crate.spec")
+                                  let guestDir = work ++ "/.guest-sources"
+                                  hasGuest <- directoryExists guestDir
+                                  if hasGuest then O.remove guestDir else ioReturn ()
                                   let lock = work ++ "/unit.lock"
                                   present <- fileExists lock
                                   if present then O.remove lock else ioReturn ()
@@ -5450,7 +5580,7 @@ verifyCheckedLibraryReceipt b lookupReceipt pkg expectedNoPrelude maybeRep libRe
           ioReturn (importPath depRes)
       )
       (libraryDependencyIds (graph b) pkg expectedNoPrelude)
-  (_, expectedInputs) <- checkedCrateInputs b expectedCrate "" (M.packageModules pkg) dependencies expectedNoPrelude
+  (_, expectedInputs, _) <- checkedCrateInputsFor b pkg Nothing expectedCrate "" (M.packageModules pkg) dependencies expectedNoPrelude
   expectedLibKey <- fingerprint b (obj2 "kind" (J.str ("crate " ++ expectedCrate)) "inputs" expectedInputs)
   O.require
     ( scheduledSourcesMatch b pkg expectedInputs

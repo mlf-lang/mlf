@@ -446,8 +446,9 @@ for `.hs` files shared with GHC. See the
 [shared implementation source guide](shared-source/README.md#contract)
 for that profile's constraints.
 
-The optional manifest field `"source-syntax"` checks the selected syntax;
-it does not select it. Valid values are `"mlf-haskell-v1"` and
+The optional manifest field `"source-syntax"` configures and validates the
+source syntax profile for a package or target. Valid values are
+`"mlf-haskell-v1"`, `"haskell2010"` (alias of `"mlf-haskell-v1"`), and
 `"shared-haskell-v1"`. At package level it is validated immediately (even if
 overridden by targets or used in a command-test-only package), applies to
 library modules, and serves as the default for executable and native test
@@ -455,6 +456,29 @@ targets. A target can override it for its main file and private modules. If
 the expectation and the file's actual profile differ, the package manager
 rejects that source. The runtime `"profile"` field is independent of source
 syntax.
+
+When `"source-syntax"` is omitted or set to `"shared-haskell-v1"`, `.hs`
+files keep the strict `shared-haskell-v1` contract (requiring an explicit
+`-- mlf:syntax shared-haskell-v1` marker and the exact approved extension
+set). Opting into `"mlf-haskell-v1"` or `"haskell2010"` enables guest `.hs`
+mode for `.hs` modules in that scope: files do not require a `-- mlf:syntax`
+header, may declare standard allowlisted GHC `LANGUAGE` extensions, and may
+include skippable GHC pragmas (`OPTIONS_GHC`, `MINIMAL`, `INLINE`,
+`INLINABLE`, `INLINEABLE`, `NOINLINE`).
+
+For non-`shared-haskell-v1` modules that declare `{-# LANGUAGE CPP #-}` in
+their prologue, the package manager preprocesses the source with host
+`clang -E -P -traditional-cpp -x c -undef -nostdinc` before lexing and
+parsing. External header inclusion directives (`#include`, `#include_next`,
+`#import`, and digraph equivalents) are explicitly rejected fail-closed.
+Effective CPP macros are assembled in lowest-to-highest precedence order:
+built-in `MIN_VERSION_base(a,b,c)` (`4.17.0`), direct dependency
+`MIN_VERSION_<dep>(a,b,c)` macros (with `-` mapped to `_` and each numeric
+version component bounded to 9 digits), package-level `"cpp-defines"`, and
+target-level `"cpp-defines"`. The optional `"cpp-defines"` object maps valid
+macro names or function-like macro signatures to single-line string values,
+is forbidden under `"shared-haskell-v1"`, and is bound together with the
+`clang` tool identity and preprocessed source SHA-256 into crate cache keys.
 
 ## Caching and locks
 

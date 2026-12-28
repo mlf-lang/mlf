@@ -509,19 +509,31 @@ runCompileJobStep b selected dependencies checkedTarget =
         else
           if eqString kind "target" || eqString kind "target-check"
             then
-              let compile =
+              let pkg = M.rootPackage graph
+                  targetKind = "target-" ++ J.getText "name" "" selected
+                  identity = J.getText "codegen-identity" "" selected
+                  maybeTarget = M.packageTargetForCrate pkg targetKind identity
+                  compile =
                     if eqString kind "target-check"
-                      then \builder pkg targetKind _ -> B.compileCrateResultWithLibraryStep Nothing Nothing builder pkg targetKind
+                      then \builder p tk _ ->
+                        B.compileCrateForTargetStep
+                          maybeTarget
+                          Nothing
+                          Nothing
+                          Nothing
+                          builder
+                          p
+                          tk
                       else
                         if closed || ir
-                          then B.compileTargetCrateResultStep
-                          else \builder pkg targetKind identity entry modules deps mode ->
-                            B.compilePackageTargetStep checkedTarget builder pkg targetKind identity entry modules deps mode profile
+                          then B.compileTargetCrateResultStepFor maybeTarget
+                          else \builder p tk cid entry modules deps mode ->
+                            B.compilePackageTargetStepFor maybeTarget checkedTarget builder p tk cid entry modules deps mode profile
                in compile
                     b
-                    (M.rootPackage graph)
-                    ("target-" ++ J.getText "name" "" selected)
-                    (J.getText "codegen-identity" "" selected)
+                    pkg
+                    targetKind
+                    identity
                     (J.getText "entry" "" selected)
                     (S.map moduleFrom (J.values (J.get "modules" selected)))
                     dependencies

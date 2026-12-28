@@ -81,17 +81,15 @@ choose key allowed value = do
 requireResult :: forall a. Either String a -> IO a
 requireResult = S.either O.fatal ioReturn
 
-crateSpec noIncremental b path identity entry modules imports noPrelude = do
+crateSpec noIncremental b pkg maybeTarget path identity entry modules imports noPrelude = do
   let key = J.getText "sha256" "" (J.get "compiler" (B.tools b))
       queries = B.cacheDirectory b ++ "/.queries/" ++ identity ++ "/" ++ key
       builtin = B.cacheDirectory b ++ "/.queries/builtin-prelude/" ++ key ++ "/unit"
-      mapping =
-        S.map
-          (\m -> B.packPair (M.moduleName m, M.moduleSource m))
-          (S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules)
   O.mkdir path
   if noIncremental then ioReturn () else O.mkdir queries
   O.mkdir (O.parent builtin)
+  staged <- B.stageCrateSources b pkg maybeTarget path modules
+  let mapping = S.map B.packPair staged
   writeFile
     (path ++ "/crate.spec")
     ( B.pack
@@ -114,7 +112,7 @@ prepareLibraries noIncremental b fused noPrelude packages done steps = case pack
     if fused && S.not (M.isRelease pkg)
       then do
         let dir = B.directory b ++ "/libraries/" ++ name
-        crateSpec noIncremental b dir (M.crateIdentity pkg "library") "" (M.packageModules pkg) deps noPrelude
+        crateSpec noIncremental b pkg Nothing dir (M.crateIdentity pkg "library") "" (M.packageModules pkg) deps noPrelude
         prepareLibraries
           noIncremental
           b
@@ -172,15 +170,15 @@ emitFused mode emit b session native root deps = do
   J.write (dir ++ "/native-dependencies.json") inventory
   B.saveCrateClosure root deps
 
-emitSplit b pkg name entry modules deps noPrelude native profile = do
+emitSplit b pkg name target entry modules deps noPrelude native profile = do
   let kind = "target-" ++ name; identity = M.crateIdentity pkg kind
   compilation <-
     if B.directCrate b identity
       then
         if native
-          then B.compilePackageTarget b pkg kind identity entry modules deps noPrelude profile
-          else B.compileTargetCrateResult b pkg kind identity entry modules deps noPrelude
-      else B.compileCrateResult b pkg kind entry modules deps noPrelude
+          then B.compilePackageTargetFor (Just target) b pkg kind identity entry modules deps noPrelude profile
+          else B.compileTargetCrateResultFor (Just target) b pkg kind identity entry modules deps noPrelude
+      else B.compileCrateResultFor (Just target) b pkg kind entry modules deps noPrelude
   let crate = B.artifactPath compilation
   metaHash <- fileDigest (crate ++ "/unit.mlfci")
   objHash <- fileDigest (crate ++ "/unit.mlfco")
@@ -746,6 +744,12 @@ compileTarget emit b pkg name target strategy =
             else timed b "split-build" (Scheduler.executeSplitTarget b name target native)
         else compileInPlan noIncremental emit b pkg name target strategy
 
+removeGuestStaging :: String -> IO ()
+removeGuestStaging crateDir = do
+  let guestDir = crateDir ++ "/.guest-sources"
+  present <- directoryExists guestDir
+  if present then O.remove guestDir else ioReturn ()
+
 compileInPlan ::
   Bool ->
   ([(String, [Bool], String)] -> [(String, String, String)] -> Checked.CheckedTerm -> Either String [String]) ->
@@ -775,65 +779,91 @@ compileInPlan cliNoInc emit b pkg name target strategy = do
   O.require
     (S.not single || S.all (\p -> eqString (M.packageName p) (M.packageName pkg)) libs)
     "single crate layout cannot merge distinct package boundaries"
+  O.require
+    ( S.not single
+        || S.null (M.packageModules pkg)
+        || eqString
+          (M.sourceProfileCompatibilityKey (M.crateSourceProfile graph pkg Nothing))
+          (M.sourceProfileCompatibilityKey (M.crateSourceProfile graph pkg (Just target)))
+    )
+    "single crate layout cannot merge distinct source profiles"
   O.require (S.not native || B.supportsNativeCrates b) "native crate target unavailable"
   O.require (S.not native || S.null (J.items profile)) "native library linking is incompatible with whole-program PGO"
   (entry, modules) <- M.targetCrateModules graph pkg target
-  (built, steps) <-
-    timed
-      b
-      "dependency-specifications"
-      ( prepareLibraries
-          noInc
-          b
-          fused
-          noPrelude
-          (if single then [] else libs)
-          []
-          []
-      )
-  let deps = S.mapMaybe (\n -> S.lookup eqString n built) names
-      rootModules = if single then S.append (M.packageModules pkg) modules else modules
-      plan = dir ++ "/build.plan"
-  session <-
-    if retainedLLVM
-      then do
-        crateSpec noInc b root (M.crateIdentity pkg ("target-" ++ name)) entry rootModules deps noPrelude
-        writeFile plan (B.pack ["MLF-CRATE-PLAN-1", B.pack steps])
-        timed b "dependency-compilation" (ioBind (Session.loadPlanWithMode mode True False Prepared.installCompilerPrelude plan) requireResult)
-      else ioReturn Session.freshSession
-  if native
-    then
-      timed
-        b
-        "native-libraries"
-        ( S.mapM_
-            ( \p -> case S.lookup eqString (M.packageName p) built of
-                Just path -> if M.isRelease p then ioReturn () else B.primeNativeLibrary b (path ++ "/unit.mlfci")
-                Nothing -> ioReturn ()
+  let stagedDirs =
+        root
+          : S.map (\p -> dir ++ "/libraries/" ++ M.packageName p) (if single then [] else libs)
+      cleanupGuestDirs = S.mapM_ removeGuestStaging stagedDirs
+  emittedOutcome <-
+    O.catchAnyFatal
+      ( do
+          (built, steps) <-
+            timed
+              b
+              "dependency-specifications"
+              ( prepareLibraries
+                  noInc
+                  b
+                  fused
+                  noPrelude
+                  (if single then [] else libs)
+                  []
+                  []
+              )
+          let deps = S.mapMaybe (\n -> S.lookup eqString n built) names
+              rootModules = if single then S.append (M.packageModules pkg) modules else modules
+              plan = dir ++ "/build.plan"
+          session <-
+            if retainedLLVM
+              then do
+                crateSpec noInc b pkg (Just target) root (M.crateIdentity pkg ("target-" ++ name)) entry rootModules deps noPrelude
+                writeFile plan (B.pack ["MLF-CRATE-PLAN-1", B.pack steps])
+                timed b "dependency-compilation" (ioBind (Session.loadPlanWithMode mode True False Prepared.installCompilerPrelude plan) requireResult)
+              else ioReturn Session.freshSession
+          if native
+            then
+              timed
+                b
+                "native-libraries"
+                ( S.mapM_
+                    ( \p -> case S.lookup eqString (M.packageName p) built of
+                        Just path -> if M.isRelease p then ioReturn () else B.primeNativeLibrary b (path ++ "/unit.mlfci")
+                        Nothing -> ioReturn ()
+                    )
+                    libs
+                )
+            else ioReturn ()
+          -- Single-crate direct plans use the same object job and receipts as
+          -- package DAGs. Run in-process only if this is the designated producer.
+          producer <-
+            if direct && fused && B.supportsUnifiedDagSession b
+              then do
+                self <- Session.compilerImageDigest
+                if eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))
+                  then ioBind (makeCompilerHook cliNoInc (S.not native)) (B.withCompilerHook b)
+                  else ioReturn b
+              else ioReturn b
+          timed
+            b
+            (if direct then "root-to-object" else "root-to-llvm")
+            ( if retainedLLVM
+                then do
+                  emitFused mode emit b session native root deps
+                  ioReturn (root, dir)
+                else emitSplit producer pkg name target entry rootModules deps noPrelude native profile
             )
-            libs
-        )
-    else ioReturn ()
-  -- Single-crate direct plans use the same object job and receipts as
-  -- package DAGs. Run in-process only if this is the designated producer.
-  producer <-
-    if direct && fused && B.supportsUnifiedDagSession b
-      then do
-        self <- Session.compilerImageDigest
-        if eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))
-          then ioBind (makeCompilerHook cliNoInc (S.not native)) (B.withCompilerHook b)
-          else ioReturn b
-      else ioReturn b
-  (crate, emitted) <-
-    timed
-      b
-      (if direct then "root-to-object" else "root-to-llvm")
-      ( if retainedLLVM
-          then do
-            emitFused mode emit b session native root deps
-            ioReturn (root, dir)
-          else emitSplit producer pkg name entry rootModules deps noPrelude native profile
       )
+  (crate, emitted) <-
+    case emittedOutcome of
+      Right result -> do
+        cleanupGuestDirs
+        ioReturn result
+      Left (O.FatalError msg) -> do
+        _ <- O.catchAnyFatal cleanupGuestDirs
+        O.fatal msg
+      Left (O.RawIOError err) -> do
+        _ <- O.catchAnyFatal cleanupGuestDirs
+        ioError err
   object <- timed b (if direct then "object-admission" else "llvm-to-object") (B.nativeLLVMObjectWithPgo b emitted profile)
   runtime <- timed b "runtime" (B.runtimeObjectWithPgo b profile)
   linked <- timed b "native-link" (B.linkPackageResult b object runtime emitted profile)
@@ -1031,7 +1061,7 @@ strategyFor args settings = do
 protectInputs (Request _ path destination compiler explicit) graph settings = do
   (configured, compilerChain) <- O.whichWithLaunchers (J.getText "compiler" compiler settings)
   toolPaths <- S.mapM O.which [J.getText "clang" "clang" settings, J.getText "pkg-config" "pkg-config" settings]
-  sources <- S.mapM M.sourceFiles (M.packages graph)
+  sources <- S.mapM (M.validatedSourceFiles graph) (M.packages graph)
   let pkg = M.rootPackage graph
       specified = S.filter (\v -> S.not (eqString v "")) (S.map (\k -> J.getText k "" settings) ["runtime", "pgo-use"])
       inputs =

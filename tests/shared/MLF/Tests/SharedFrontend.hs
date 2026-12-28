@@ -7846,6 +7846,121 @@ module MLF.Tests.SharedFrontend where {
        isLeft (P.parseModule "T.emlf" (mlfHeader ++ "{-# LANGUAGE TupleSections #-}\n{-# LANGUAGE TupleSections #-}\nmain = 1\n")) &&
        isRight (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# LANGUAGE RankNTypes, RankNTypes #-}\nmain = 1\n")) &&
        isRight (P.parseModule "T.emlf" (mlfHeader ++ "{-# LANGUAGE RankNTypes, RankNTypes #-}\nmain = 1\n")));
+    check "guest LANGUAGE pragma allowlist accepted in mlf-haskell-v1 and rejected in shared-haskell-v1"
+      (let {
+        openPragma = "{-# ";
+        guestExts = [
+          "Safe", "Trustworthy", "FunctionalDependencies", "UndecidableInstances",
+          "ScopedTypeVariables", "PolyKinds", "QuantifiedConstraints", "DerivingVia",
+          "StandaloneDeriving", "GeneralizedNewtypeDeriving", "DeriveGeneric",
+          "AutoDeriveTypeable", "DeriveDataTypeable", "EmptyDataDecls", "CPP"];
+        forbiddenExts = ["GADTs", "TypeFamilies", "TemplateHaskell", "MagicHash", "<guest pragma>", "invalidLower", "123Bad"];
+        allCombined = openPragma ++ "LANGUAGE " ++ intercalate ", " guestExts ++ " #-}\nmodule G where\nval = 1\n";
+        cppAfterOpt = openPragma ++ "OPTIONS_GHC -Wall #-}\n" ++ openPragma ++ "LANGUAGE Safe, CPP #-}\n#if 1\nmodule G where\n#endif\n";
+        sharedTabLang = "-- mlf:syntax shared-haskell-v1\n" ++ openPragma ++ "LANGUAGE\tNoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\nmodule T where\nmain = 1\n";
+        mlfTabLang = openPragma ++ "LANGUAGE\tSafe #-}\nmodule G where\nval = 1\n";
+        mlfSentinelExt = openPragma ++ "LANGUAGE Safe, <guest pragma> #-}\nmodule G where\nval = 1\n"
+      } in
+        all (\ext ->
+          let { hdr = openPragma ++ "LANGUAGE " ++ ext ++ " #-}\nmodule G where\nval = 1\n" } in
+            isRight (Lexer.sourceSyntax "G.emlf" hdr) &&
+            isRight (Lexer.sourceSyntaxFor True "G.hs" hdr) &&
+            isLeft (Lexer.sourceSyntax "G.hs" hdr) &&
+            isRight (P.parseModule "G.emlf" hdr) &&
+            isLeft (Lexer.sourceSyntax "T.hs" (openPragma ++ "LANGUAGE " ++ ext ++ " #-}\n" ++ source "main = 1"))
+        ) guestExts &&
+        isRight (Lexer.sourceSyntax "G.emlf" allCombined) &&
+        isRight (Lexer.sourceSyntaxFor True "G.hs" allCombined) &&
+        isRight (P.parseModule "G.emlf" allCombined) &&
+        all (\ext ->
+          let { hdr = openPragma ++ "LANGUAGE " ++ ext ++ " #-}\nmodule G where\nval = 1\n" } in
+            isLeft (Lexer.sourceSyntax "G.emlf" hdr) &&
+            isLeft (Lexer.sourceSyntaxFor True "G.hs" hdr) &&
+            isLeft (P.parseModule "G.emlf" hdr)
+        ) forbiddenExts &&
+        isLeft (Lexer.sourceSyntax "T.hs" sharedTabLang) &&
+        isLeft (Lexer.sourceSyntaxFor True "T.hs" sharedTabLang) &&
+        isLeft (P.parseModule "T.hs" sharedTabLang) &&
+        isLeft (Lexer.sourceSyntax "G.emlf" mlfTabLang) &&
+        isLeft (Lexer.sourceSyntaxFor True "G.hs" mlfTabLang) &&
+        isLeft (P.parseModule "G.emlf" mlfTabLang) &&
+        isLeft (Lexer.sourceSyntax "G.emlf" mlfSentinelExt) &&
+        isLeft (Lexer.sourceSyntaxFor True "G.hs" mlfSentinelExt) &&
+        isLeft (P.parseModule "G.emlf" mlfSentinelExt) &&
+        (case Lexer.sourceSyntaxFor True "G.hs" "module G where\nval = 1\n" of {
+           Right MlfHaskellV1 -> True; _ -> False
+         }) &&
+        (case Lexer.sourceSyntaxFor True "G.hs" (source "main = 1") of {
+           Right SharedHaskellV1 -> True; _ -> False
+         }) &&
+        (case Lexer.sourceDeclaresCpp "G.hs" cppAfterOpt of { Right True -> True; _ -> False }) &&
+        (case Lexer.sourceDeclaresCpp "G.hs" (openPragma ++ "LANGUAGE\tCPP #-}\nmodule G where\n") of { Right False -> True; _ -> False }) &&
+        (case Lexer.sourceDeclaresCpp "G.hs" (openPragma ++ "LANGUAGE Safe #-}\nmodule G where\n") of { Right False -> True; _ -> False }) &&
+        (case Lexer.sourceDeclaresCpp "G.hs" (source "main = 1") of { Right False -> True; _ -> False }));
+    check "guest skippable pragmas preserve spans in mlf-haskell-v1 and stay rejected in shared-haskell-v1"
+      (let {
+        openPragma = "{-# ";
+        skippables = [
+          openPragma ++ "OPTIONS_GHC -Wall -Wno-unused-imports #-}",
+          openPragma ++ "MINIMAL (>>=), return | join #-}",
+          openPragma ++ "INLINE f #-}",
+          openPragma ++ "INLINE[1] f #-}",
+          openPragma ++ "INLINE~[0] f #-}",
+          openPragma ++ "INLINABLE f #-}",
+          openPragma ++ "INLINEABLE f #-}",
+          openPragma ++ "NOINLINE[2] f #-}",
+          openPragma ++ "OPTIONS_GHC\n  {- nested -}\n  -fno-warn-orphans #-}",
+          openPragma ++ "INLINE f {- comment -} #-}"];
+        badPragmas = [
+          openPragma ++ "INLINE f -}",
+          openPragma ++ "OPTIONS_GHC -Wall -}",
+          "{-#-}",
+          "{-# #-}",
+          openPragma ++ "INLINE_EXTRA f #-}",
+          openPragma ++ "SPECIALIZE f :: Int -> Int #-}"];
+        spanSrc = "module G where\n" ++ openPragma ++ "OPTIONS_GHC -Wall\n  -fno-warn-orphans #-}\n  x = " ++ openPragma ++ "INLINE[1] f #-} 1\n";
+        spanOk = case Lexer.scanMlfTokens "G.emlf" spanSrc of {
+          Right (Lexer.Scanned toks _) ->
+            let {
+              findTok want xs = case xs of {
+                [] -> Nothing;
+                t : ts -> if eqString (Lexer.tokenText t) want then Just t else findTok want ts
+              }
+            } in case (findTok "x" toks, findTok "1" toks) of {
+              (Just tx, Just t1) ->
+                Lexer.tokenLine tx == 4 && Lexer.tokenColumn tx == 3 &&
+                Lexer.tokenLine t1 == 4 && Lexer.tokenColumn t1 == 27;
+              _ -> False
+            };
+          Left _ -> False
+        }
+      } in
+        all (\p ->
+          let {
+            inPrologue = p ++ "\nmodule G where\nf x = x\n";
+            inBody = "module G where\n" ++ p ++ "\nf x = " ++ p ++ " x\n";
+            sharedProl = p ++ "\n" ++ source "main = 1";
+            sharedBody = source (p ++ "\nmain = 1")
+          } in
+            isRight (Lexer.sourceSyntax "G.emlf" inPrologue) &&
+            isRight (Lexer.sourceSyntaxFor True "G.hs" inPrologue) &&
+            isRight (P.parseModule "G.emlf" inPrologue) &&
+            isRight (Lexer.sourceSyntax "G.emlf" inBody) &&
+            isRight (Lexer.sourceSyntaxFor True "G.hs" inBody) &&
+            isRight (P.parseModule "G.emlf" inBody) &&
+            isLeft (Lexer.sourceSyntax "T.hs" sharedProl) &&
+            isLeft (Lexer.sourceSyntax "T.hs" sharedBody)
+        ) skippables &&
+        all (\p ->
+          isLeft (Lexer.sourceSyntax "G.emlf" (p ++ "\nmodule G where\nf = 1\n")) &&
+          isLeft (Lexer.sourceSyntax "G.emlf" ("module G where\n" ++ p ++ "\nf = 1\n")) &&
+          isLeft (P.parseModule "G.emlf" ("module G where\n" ++ p ++ "\nf = 1\n"))
+        ) badPragmas &&
+        isLeft (Lexer.sourceSyntax "G.emlf" ("module G where\n" ++ openPragma ++ "LANGUAGE Safe #-}\nf = 1\n")) &&
+        isLeft (Lexer.sourceSyntax "G.emlf" ("module G where\n" ++ openPragma ++ "LANGUAGE CPP #-}\nf = 1\n")) &&
+        isLeft (Lexer.sourceSyntax "G.emlf" ("module G where\n" ++ openPragma ++ "INLINE f")) &&
+        isLeft (P.parseModule "G.emlf" ("module G where\n" ++ openPragma ++ "INLINE f")) &&
+        spanOk);
     check "shared module without TupleSections pragma rejects mixed-slot tuple sections while preserving constructors and fragments"
       ((case P.parseModule "NoPragma.hs" (sharedModWith basePragmas "main = (1,) 2") of {
           Left msg -> recursiveContains "{-# LANGUAGE TupleSections #-}" msg; _ -> False
