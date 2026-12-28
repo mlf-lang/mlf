@@ -255,28 +255,30 @@ edges = via lower raise (triple (list (pair name name)) (list (pair name (list n
     lower (Edges deps reach entry) = (deps,reach,maybe (Left ()) Right entry)
     raise (deps,reach,entry) = Edges deps reach (either (const Nothing) Just entry)
 
--- Standalone headers end after the original fields. Production headers
--- require a tagged extension on both sides. A decoder consumes its whole
--- bounded section, so neither form is a prefix accepted by the other.
-header :: forall a. Bool -> Codec a -> Codec (a,Maybe Edges)
-header extended base = Codec write read
+-- Both production headers carry the same checker and builtin dictionary
+-- identity. Check it even for an interface-only read. Standalone headers
+-- end before the extension and still consume their entire bounded section.
+header :: forall a. Maybe String -> Codec a -> Codec (a,Maybe Edges)
+header checker base = Codec write read
   where
     write (value,extra) out = do
       next <- put base value out
-      case extra of
-        Nothing -> if extended then ioError (userError (textToChars "missing artifact edges")) else ioReturn next
-        Just row -> do
-          if extended then T.putWord 2 next >>= put edges row
-            else ioError (userError (textToChars "unexpected artifact edges"))
+      case (checker,extra) of
+        (Nothing,Nothing) -> ioReturn next
+        (Just expected,Just row) -> T.putWord 3 next >>= put edges row >>= put name expected
+        (Just _,Nothing) -> ioError (userError (textToChars "missing artifact edges"))
+        _ -> ioError (userError (textToChars "unexpected artifact edges"))
     read input = do
       (value,next) <- get base input
-      if extended
-        then do
+      case checker of
+        Nothing -> W.returnRead ((value,Nothing),next)
+        Just expected -> do
           (tag,more) <- T.getWord next
-          W.checkRead (tag == 2) "artifact edges version"
-          (extra,final) <- get edges more
+          W.checkRead (tag == 3) "artifact edges version"
+          (extra,after) <- get edges more
+          (actual,final) <- get name after
+          W.checkRead (eqString expected actual) "artifact checker identity"
           W.returnRead ((value,Just extra),final)
-        else W.returnRead ((value,Nothing),next)
 
 providerPaths pkg deps = do
   ensure (stringLength pkg > 0) "empty artifact package"

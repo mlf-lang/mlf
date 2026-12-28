@@ -144,10 +144,36 @@ both files, checks each body against the source context and compares the
 group count, body count and remaining budget with the writer's results.
 
 A later step can use a typed interface published by this invocation after
-checking its current bytes and dependency pins. It does not load the
-upstream object. A separate invocation cannot import that typed interface.
-Keep the default format for incremental checking, linking and release
-consumers.
+checking its current bytes and dependency pins. To import a typed interface
+from an earlier run, pass a version 2 plan. The caller supplies the complete
+installed input list. Each installed input needs only its `.mlfci`. The
+compiler reads source for the new steps and the root as usual.
+
+Use the crate spec's length-prefixed string encoding for each list below,
+including nested rows. Each field starts with its decimal character count
+and a colon. An empty list is the empty string.
+
+- The plan fields are `MLF-CRATE-PLAN-2`, the list of installed rows,
+  and the usual list of steps. Each step contains a spec path and output
+  prefix. Both lists may be empty.
+- Each installed row contains the package identity, canonical absolute
+  interface path, lowercase SHA-256 of the file, list of original direct
+  interface paths in spec order, and the implicit builtin interface path
+  (empty if the producer did not add it). Use the canonical paths from
+  earlier rows for every reference. List each package and path once,
+  dependencies first.
+- Include the compiler's builtin interface when needed. Give it its own
+  row with no dependencies. A version 2 plan never installs or repairs
+  the builtin pair. Use the original plan for legacy imports.
+
+The caller selects the package graph and pins the exact files it trusts.
+Regenerate typed pairs written before the version 3 edge header, which
+carries the checker identity. The reader checks that identity, the pinned
+dependency graph, module reach, re-exports, declarations and binding
+contracts. These checks establish interface consistency for downstream
+inference. They cannot recover the intent of missing source. They grant
+no object or link qualification. Keep the default format for incremental
+checking, linking and release consumers.
 
 Publication replaces the object first. Replacing the interface commits the
 pair. If that replacement fails, the writer attempts to restore the previous
