@@ -12,7 +12,8 @@
 -- that can recover a checked package, even if every group was requested.
 module Bootstrap.ArtifactAdmission
   ( Environment (..), CheckedGroups, Package, Proof,
-    readSelected, readAll, readFinal, readSource, readIdentity, writeSource, writeResolvedViews, writeIdentityViews, complete, selection, groups, source, checked, binding,
+    readSelected, readAll, readFinal, readSource, readIdentity, readPending,
+    writeSource, writeResolvedViews, writeIdentityViews, complete, selection, groups, source, checked, binding,
   )
 where
 
@@ -349,6 +350,9 @@ readForCheck = readUsing Nothing
 
 readUsing shared extra originals budget context environments ci co = do
   (pair,next) <- P.readWith extra originals budget context ci co >>= need
+  preparePair shared context environments pair next
+
+preparePair shared context environments pair next = do
   let parts = P.contents pair
   (layouts,start) <- prepareLayouts FromPair shared next
   (rows,remaining) <- prepare FromPair layouts start environments parts I.empty
@@ -401,10 +405,23 @@ readIdentity layouts edges projection budget shape =
   readAgainst (Just layouts) (Just edges) projection budget (P.identityContext shape)
 
 readAgainst shared extra projection budget context environments ci co = attempt (do
-  (pair,table,next) <- readUsing shared extra (Just (F.bodies projection)) budget context environments ci co
+  inputs <- readUsing shared extra (Just (F.bodies projection)) budget context environments ci co
+  checkProjection projection inputs)
+
+-- As for readIdentity, all five resolver inputs must come from the same
+-- independent source. Discovery supplies only the interface snapshot and
+-- its remaining budget. Check every group, including unreachable ones.
+readPending :: [DataDecl] -> M.Edges -> F.Projection -> P.Identity -> [Environment] -> P.Pending -> String ->
+               IO (Either String (Package,T.Budget))
+readPending layouts edges projection shape environments pending co = attempt (do
+  (pair,left) <- P.readPending edges (F.bodies projection) shape pending co >>= need
+  inputs <- preparePair (Just layouts) (P.identityContext shape) environments pair left
+  checkProjection projection inputs)
+
+checkProjection projection (pair,table,next) = do
   originals <- need (compareProjection projection table)
   (result,after) <- checkGroups originals table (P.schedule pair) next
-  ioReturn (Package pair result,after))
+  ioReturn (Package pair result,after)
 
 -- Only the opaque source projection supplies executable rows. Keep their
 -- original ordinals when bucketing by physical owner. A missing owner or

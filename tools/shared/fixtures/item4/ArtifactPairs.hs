@@ -958,10 +958,181 @@ finalGroups path = do
   expect "write-incomplete" (case late of
     Left _ -> True
     Right _ -> False)
+  entryFiles True path
   where
     actual proof i =
       let (_,t,flag) = A.binding proof
        in exact i False (O.Scheme t flag)
+
+-- Rebuild the source groups in the reader process. The file's three
+-- singletons alone cannot supply the recursive group or its actuals.
+pendingGroups :: String -> IO ()
+pendingGroups path = do
+  (ds,_) <- right (X.singleContext [])
+  let n = XName 4 "f"
+      m = XName 5 "g"
+      h = XName 6 "h"
+      x = XName 10 "x"
+      v = XTyVar 15
+      inner = XTypeAbs v XBot (XAbs x (XVar v) (XVarTerm x))
+      first = XTypeApp (XTypeAbs (XTyVar 47) XBot inner) XElim
+      unit = XConstructor "()" []
+      split ps term bs os ts = Final.split (\i -> Right (ty (if V.toInt i == 0 then 78 else 99)))
+        (Final.Input ds ps term bs (S.map V.fromInt os) (S.map V.fromInt ts))
+      projectRows = Final.project (\i -> Right (G.Bound (local (V.toInt i))))
+      shape = Pair.Identity "P" [] [O.Scope a [] []] []
+      edge = M.Edges [] [("A",[])] Nothing
+      annotation = O.Private 0 "f" (ty 78) False
+      environment members = [A.Environment (O.Block a members) empty [] [] []]
+      env = environment [annotation,O.Private 1 "g" (ty 99) False,O.Private 2 "h" (ty 99) False]
+      image = shape [M.Definition ha [],M.Definition (G.Bound (local 1)) [(n,local 0)],
+                     M.Definition (G.Bound (local 2)) [(m,local 1)]]
+      ci = path ++ "-identity.mlfci"
+      co = path ++ "-identity.mlfco"
+      check proof i = case A.binding proof of
+        (_,t,flag) -> exact i False (O.Scheme t flag)
+      complete package = case (Pair.contents (A.complete package),A.groups (A.selection package)) of
+        ([M.Part _ _ [(0,_),(1,_),(2,_)]],[(G.Single 0,[p]),(G.Single 1,[q]),(G.Single 2,[r])]) ->
+          check p 15 && check q 78 && check r 99
+        _ -> False
+  pair <- right (split [] (XLetRec [(n,ty 78,first),(m,ty 99,XVarTerm n)] unit)
+                  [(n,ty 78),(m,ty 99)] [0,1] [])
+  last <- right (split [(m,ty 99)] (XLet h (XVarTerm m) unit) [(h,ty 99)] [2] [1])
+  source <- right (projectRows [pair,last])
+  let resume allowance = do
+        pending <- Pair.discover allowance ci >>= right
+        A.readPending [] edge source image env pending co
+      compare allowance = do
+        (old,expected) <- A.readIdentity [] edge source allowance image env ci co >>= right
+        (new,remaining) <- resume allowance >>= right
+        expect "recursive" (complete old && complete new && T.sameBudget expected remaining)
+        ioReturn remaining
+      cap count = S.either panic S.id (T.start W.defaultLimits count)
+  after <- compare budget
+  let (_,used) = T.allowance (T.replayLimit budget after)
+  end <- compare (cap used)
+  expect "exact" (S.snd (T.allowance end) == 0)
+  resume (cap (used - 1)) >>= reject "short"
+  -- No demand points at this private definition. Structural comparison
+  -- can succeed, but the ordinary let must prove its exact declared type.
+  plain <- right (split [] (XLet n first unit) [(n,ty 78)] [0] [])
+  one <- right (projectRows [plain])
+  candidate <- Pair.discover budget (path ++ "-untrusted.mlfci") >>= right
+  A.readPending [] edge one (shape [M.Definition ha []]) (environment [annotation])
+    candidate (path ++ "-untrusted.mlfco") >>= reject "unreachable"
+  Pair.discover budget (path ++ "-exact.mlfci") >>= reject "standalone"
+  entryFiles False path
+
+-- Every variant is independently well typed. Re-export j, import h
+-- privately, and use one numeric binder twice with different hints.
+entryFiles :: Bool -> String -> IO ()
+entryFiles writing path = do
+  (ds,_) <- right (X.singleContext [])
+  let foreignKey name = O.Key "Q" (F.Entity "A" name F.Value)
+      h = foreignKey "h"
+      j = foreignKey "j"
+      hp = O.Alias "h" h
+      jp = O.Alias "j" j
+      dep = M.Dependency "Q" pinA "deps/Q.mlfci" pinB
+      p = XName 7 "param"
+      root = G.Program a
+      shape dependency imports binder protected target =
+        Pair.Identity "P" [dependency] [O.Scope q [] [hp,jp],O.Scope a imports [jp]]
+          [O.Block q [shared h binder,O.Shared (O.Exposed j) (O.Scheme (ty 16) protected)]]
+          [M.Definition root [(p,value target)]]
+      imports = [(q,hp),(q,jp)]
+      normal = shape dep imports 16 True
+      edges flag = M.Edges [("Q","direct")] [("A",["Q"])] (Just ("A",intType,flag))
+      edge = edges True
+      environment flag ps = [A.Environment (O.Block a [O.Entry intType flag]) empty [] [] ps]
+      env = environment True [PAddInt]
+      source target hint literal = do
+        let name = XName 1 "main"
+            sum = XApp (XApp (XPrimitive PAddInt []) (XIntTerm 1)) (XIntTerm literal)
+            rhs = XLet (XName 2 "x") (XVarTerm p)
+                    (XLet (XName 3 "y") (XVarTerm (XName 7 hint)) sum)
+            inputs = Final.Input ds [(p,ty 16)] (XLet name rhs (XConstructor "()" []))
+                       [(name,intType)] [V.fromInt 0] [V.fromInt 1]
+            local i = V.toInt i == 0
+        group <- Final.split (\i -> Right (if local i then intType else ty 16)) inputs
+        Final.project (\i -> Right (if local i then root else G.Bound (value target))) [group]
+      ci label = path ++ (label ++ ".mlfci")
+      co label = path ++ (label ++ ".mlfco")
+      check label target projection = do
+        let image = normal target
+        if writing
+          then do
+            _ <- A.writeIdentityViews (Just []) (Just edge) projection budget image env (ci label) (co label) >>= right
+            ioReturn ()
+          else do
+            (_,expected) <- A.readIdentity [] edge projection budget image env (ci label) (co label) >>= right
+            candidate <- Pair.discover budget (ci label) >>= right
+            (verified,actual) <- A.readPending [] edge projection image env candidate (co label) >>= right
+            if T.sameBudget expected actual then ioReturn () else panic "entry allowance"
+            case A.groups (A.selection verified) of
+              [(G.Single 0,[proof])] -> case A.binding proof of
+                (_,XCon "Int" [],True) -> ioReturn ()
+                _ -> panic "entry type"
+              _ -> panic "entry schedule"
+  original <- right (source h "again" 2)
+  changed <- right (source h "again" 3)
+  hinted <- right (source h "other" 2)
+  moved <- right (source j "again" 2)
+  check "-entry" h original
+  check "-changed" h changed
+  check "-hint" h hinted
+  check "-moved" j moved
+  if writing then ioReturn () else do
+    scratch <- getLine
+    let fetch file = Pair.discover budget file >>= right
+        read = A.readPending [] edge original (normal h) env
+        object = co "-entry"
+        absent = co "-absent"
+        wrong label = do
+          other <- fetch (ci label)
+          read other (co label) >>= reject label
+        pins pending = case Pair.pendingMetadata pending of
+          Pair.Metadata pkg [M.Dependency provider logical location physical]
+            (M.Edges [(who,stamp)] [(name,[reach])] (Just (entry,XCon "Int" [],True))) digest
+            [M.Surface owner [(_,contract)] _] ->
+              if pkg == "P" && provider == "Q" && logical == pinA && location == "deps/Q.mlfci" &&
+                 physical == pinB && who == "Q" && stamp == "direct" && name == "A" && reach == "Q" &&
+                 entry == "A" && O.compareOwner owner a == 0 && exact 16 True contract
+                then putStrLn (Pair.interfacePin pending ++ " " ++ digest) else panic "metadata"
+          _ -> panic "discovery"
+    before <- fetch scratch
+    pins before
+    (message,bytes) <- readByteFileOrError (ci "-changed") 268435456
+    if message == "" then ioReturn () else panic message
+    written <- writeByteFileOrError scratch bytes
+    if written == "" then ioReturn () else panic written
+    after <- fetch scratch
+    pins after
+    _ <- read before object >>= right
+    _ <- A.readPending [] edge changed (normal h) env after (co "-changed") >>= right
+    read after object >>= reject "new-old"
+    read before (co "-changed") >>= reject "old-new"
+    read after (co "-changed") >>= reject "literal"
+    wrong "-hint"
+    wrong "-moved"
+    let different = M.Dependency "Q" pinA "deps/Q.mlfci" pinA
+        stale = M.Edges [("Q","edited")] [("A",["Q"])] (Just ("A",intType,True))
+        resume image = A.readPending [] edge original image env before
+    resume (shape different imports 16 True h) absent >>= reject "dependency"
+    resume (shape dep imports 16 False h) absent >>= reject "provider"
+    A.readPending [] stale original (normal h) env before absent >>= reject "edges"
+    A.readPending [] (edges False) original (normal h) env before absent >>= reject "entry"
+    resume (shape dep [(q,jp)] 16 True h) object >>= reject "import"
+    resume (shape dep imports 17 True h) object >>= reject "parameter"
+    A.readPending [] edge original (normal h) (environment False [PAddInt]) before object >>= reject "scope"
+    A.readPending [] edge original (normal h) (environment True []) before object >>= reject "primitive"
+    let mixed = [A.Environment (O.Block a [O.Entry intType True]) empty [dataD] [] [PAddInt]]
+    A.readPending [] edge original (normal h) mixed before object >>= reject "layout"
+    Pair.discover budget (ci "-short") >>= reject "short-ci"
+    read before (co "-short") >>= reject "short-co"
+    Pair.discover budget (ci "-version") >>= reject "version"
+    _ <- read before object >>= right
+    putStrLn "retained"
 
 -- The extended header belongs to both logical halves. Only physical
 -- addresses and pins are allowed to change when the pair is moved.
@@ -1023,6 +1194,7 @@ main = do
     "edges" -> getLine >>= edgeFiles
     "admit" -> getLine >>= admit
     "final" -> getLine >>= finalGroups
+    "pending" -> getLine >>= pendingGroups
     "ring" -> getLine >>= demandRing
     "owners" -> owners
     "write" -> getLine >>= produce
