@@ -1740,29 +1740,50 @@ validateSurfaceToken mlf file token rest = do
         )
     )
   case rest of
-    next : following -> do
-      when
-        (not mlf && first >= 65 && first <= 90 && (eqString (tokenText next) "." || sharedQualifiedOperator (tokenText next)))
-        ( do
-            unless (tokenEndLine token == tokenLine next && tokenEndColumn token == tokenColumn next) (Left (file ++ ": qualified names must not contain whitespace before the dot"))
+    next : following ->
+      let nextText = tokenText next
+       in do
             when
-              (eqString (tokenText next) ".")
-              ( case following of
-                  final : _ -> unless (tokenEndLine next == tokenLine final && tokenEndColumn next == tokenColumn final) (Left (file ++ ": qualified names must not contain whitespace after the dot"))
-                  [] -> Left (file ++ ": incomplete qualified name")
+              (first >= 65 && first <= 90)
+              ( if not mlf
+                  then
+                    when
+                      (eqString nextText "." || sharedQualifiedOperator nextText)
+                      ( do
+                          unless (adjacentTokens token next) (Left (file ++ ": qualified names must not contain whitespace before the dot"))
+                          when
+                            (eqString nextText ".")
+                            ( case following of
+                                final : _ -> unless (adjacentTokens next final) (Left (file ++ ": qualified names must not contain whitespace after the dot"))
+                                [] -> Left (file ++ ": incomplete qualified name")
+                            )
+                      )
+                  else
+                    when
+                      (eqString nextText ".")
+                      ( if adjacentTokens token next
+                          then case following of
+                            final : _ -> unless (adjacentTokens next final) (Left (file ++ ": qualified names must not contain whitespace after the dot"))
+                            [] -> Left (file ++ ": incomplete qualified name")
+                          else case following of
+                            final : _ ->
+                              when
+                                (adjacentTokens next final && sharedIdentifier (tokenText final))
+                                (Left (file ++ ": qualified names must not contain whitespace before the dot"))
+                            [] -> Right ()
+                      )
               )
-        )
-      when
-        ( isDigit first
-            && adjacentTokens token next
-            && (sharedIdentifier (tokenText next) || (not mlf && eqString (tokenText next) "."))
-        )
-        (Left (file ++ ": malformed numeric token boundary"))
+            when
+              ( isDigit first
+                  && adjacentTokens token next
+                  && (sharedIdentifier nextText || eqString nextText ".")
+              )
+              (Left (file ++ ": malformed numeric token boundary"))
     _ -> Right ()
 
 -- Cache consumers must bind this semantic identity as well as raw source bytes.
 frontendSemanticVersion :: String
-frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/14"
+frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/15"
 
 builtinInterfaceVersion :: String
 builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/20"

@@ -21,12 +21,12 @@ check count offset mode = do
  let before = L.map (\n -> (offset + n * 13, node offset mode n)) (L.range 0 (count - 1))
  let kept = L.filter (\n -> remInt (n + mode) 3 /= 0) (L.range 0 (count - 1))
  let after = L.map (\n -> (offset + n * 13, if remInt mode 2 == 0 then node offset (mode + 1) n else G.mkNode (G.tag (node offset mode n)) (G.binder (node offset mode n)) Flexible)) (L.append kept [count])
- L.mapM_ (\pair -> case pair of { (first, second) -> do
+ L.mapM_ (\(first, second) -> do
   let graph = G.mkGraph (IM.fromList first) IM.empty (offset + (count + 2) * 13)
   let initial = S.mkSolver graph (reference True first) (reference False first) (ScopeIndex IM.empty [])
   let full = S.patchIndexedNodes initial first second
   let changed = case S.projectionChanges first second of (removed, added, deleted) -> S.patchIndexedNodes initial removed added
-  L.mapM_ (\result -> if same (S.structuralParents result) (reference True second) && same (S.bindingChildren result) (reference False second) then return () else panic "incremental edge patches disagree with independent reverse-edge enumeration") [full, changed] }) [(before, after), (after, before)]
+  L.mapM_ (\result -> if same (S.structuralParents result) (reference True second) && same (S.bindingChildren result) (reference False second) then return () else panic "incremental edge patches disagree with independent reverse-edge enumeration") [full, changed]) [(before, after), (after, before)]
 transitions = do
  L.mapM_ (\count -> L.mapM_ (\offset -> L.mapM_ (check count offset) (L.range 0 7)) [(-1152921504606846976), (-7), 0, 1152921504606846976]) [0, 1, 2, 5]
  L.mapM_ (\count -> L.mapM_ (check count 0) (L.range 0 7)) [17, 33]

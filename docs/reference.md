@@ -570,7 +570,7 @@ A separate signature such as `x, y :: Int` precedes its definitions and can
 cover several bindings in the same group. Parameters may have annotations, for
 example `apply (f :: forall a. a -> a) = f f`. Function parameters also work in
 local bindings (`let inc x = x + 1 in inc 41`), `do` declarations
-(`do { let inc x = x + 1; printInt (inc 41) }`), and instance methods.
+(`do { let { inc x = x + 1 }; printInt (inc 41) }`), and instance methods.
 
 Declaration signatures retain their own checking mode independently of class
 declarations, so a known higher-rank argument interface can guide the function
@@ -623,7 +623,9 @@ move direction (Position x y) =
 
 A `let` followed by a newline introduces an aligned group of
 local declarations, ending at `in` or the next `do` statement. Inline
-`let x = value in body` and `do { let x = value; action }` remain available.
+`let x = value in body` and braced `do { let { x = value }; action }`
+remain available (inside an explicit `do { ... }` block, wrap `let`
+declarations in explicit braces rather than relying on layout).
 Explicit braces and semicolons can be mixed with layout; use braces for
 multiple declarations on one line. Parentheses suspend surrounding layout,
 while an implicit block opened inside parentheses still follows indentation.

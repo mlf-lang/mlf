@@ -108,7 +108,7 @@ arrange syntax frames pending previous tokens finish =
     t : ts ->
       case pending of
         Just (AfterLet line) ->
-          if not (isMlfHaskellSyntax syntax) && eqString (tokenText t) "rec"
+          if not (isHaskellSurfaceSyntax syntax) && eqString (tokenText t) "rec"
             then t : arrange syntax frames (Just (AfterLet (tokenEndLine t))) (Just t) ts finish
             else
               if eqString (tokenText t) "{"
@@ -119,17 +119,7 @@ arrange syntax frames pending previous tokens finish =
                     else normal syntax frames previous t ts finish
         Just (Open kind) ->
           if eqString (tokenText t) "{"
-            then
-              t
-                : nextToken
-                  syntax
-                  t
-                  ts
-                  finish
-                  ( case kind of
-                      LayoutDo -> Explicit "do" : frames
-                      _ -> Explicit "{" : frames
-                  )
+            then t : nextToken syntax t ts finish (Explicit "{" : frames)
             else opened syntax kind frames previous t ts finish
         Nothing -> normal syntax frames previous t ts finish
 
@@ -226,7 +216,7 @@ normalLayout syntax stack previous token rest finish =
           Just old -> ((tokenEndLine old < tokenLine token) && not (eqString (tokenText old) "{"))
    in let closing =
             if isHaskellSurfaceSyntax syntax && eqString text "where"
-              then closeRhsBlocks (isMlfHaskellSyntax syntax) newLine (tokenColumn token) stack
+              then closeRhsBlocks newLine (tokenColumn token) stack
               else
                 if (isHaskellSurfaceSyntax syntax && eqString text "of")
                   then closeMark CaseMark False stack
@@ -253,7 +243,7 @@ normalLayout syntax stack previous token rest finish =
                                               then closeExplicit "{" stack
                                               else
                                                 if eqString text ";"
-                                                  then writtenSeparator syntax stack rest
+                                                  then writtenSeparator stack
                                                   else ("", stack)
        in case closing of
             (ending, closed) ->
@@ -314,24 +304,24 @@ dropFixity frames = case frames of
   _ -> frames
 
 -- An equation's where can immediately follow the final statement or
--- alternative of an implicit RHS block. In shared-haskell-v1, a where on the
--- same line or indented deeper than a case block belongs to that alternative
--- in Haskell 2010 rather than the enclosing equation, so only close an
--- implicit case layout once where appears on a new line at or left of its
--- alternative indent.
-closeRhsBlocks :: Bool -> Bool -> Int -> [Frame] -> (String, [Frame])
-closeRhsBlocks mlf newLine column frames =
+-- alternative of an implicit RHS block. A where on the same line or indented
+-- deeper than a case block belongs to that alternative in Haskell 2010 rather
+-- than the enclosing equation, so only close an implicit case layout once
+-- where appears on a new line at or left of its alternative indent.
+closeRhsBlocks :: Bool -> Int -> [Frame] -> (String, [Frame])
+closeRhsBlocks newLine column frames =
   let cleaned = dropFixity frames
    in case cleaned of
         Layout LayoutExpression indent : rest ->
-          if mlf || (newLine && column <= indent)
-            then closeRhsBlock mlf newLine column rest
+          if newLine && column <= indent
+            then closeRhsBlock newLine column rest
             else ("", cleaned)
-        Layout LayoutDo _ : rest -> closeRhsBlock mlf newLine column rest
-        Layout LayoutGuards _ : rest -> closeRhsBlock mlf newLine column rest
+        Layout LayoutDo _ : rest -> closeRhsBlock newLine column rest
+        Layout LayoutGuards _ : rest -> closeRhsBlock newLine column rest
         _ -> ("", cleaned)
 
-closeRhsBlock mlf newLine column rest = case closeRhsBlocks mlf newLine column rest of
+closeRhsBlock :: Bool -> Int -> [Frame] -> (String, [Frame])
+closeRhsBlock newLine column rest = case closeRhsBlocks newLine column rest of
   (prefix, outer) -> ("}" ++ prefix, outer)
 
 keyword :: SourceSyntax -> Token -> Maybe Pending
@@ -381,68 +371,8 @@ guardSeparator kind text = case kind of
   LayoutGuards -> eqString text "|"
   _ -> False
 
-writtenSeparator syntax frames following = case dropFixity frames of
-  Layout LayoutBindings _ : Marker LetMark _ : outer ->
-    if isMlfHaskellSyntax syntax && inDoBlock outer && not (nextLocalDeclaration following)
-      then ("}", outer)
-      else closeGuardSeparator (dropFixity frames)
-  cleaned -> closeGuardSeparator cleaned
-
-inDoBlock frames = case frames of
-  Layout LayoutDo _ : _ -> True
-  Explicit "do" : _ -> True
-  _ -> False
-
--- In an implicit do-let a written semicolon can introduce another local
--- declaration or the next statement. Inspect only the following LHS,
--- skipping balanced pattern delimiters and stopping at the next offside.
-nextLocalDeclaration tokens = case tokens of
-  [] -> False
-  first : _ ->
-    if elem eqString (tokenText first) ["infix", "infixl", "infixr"]
-      then True
-      else
-        let headTokens depth input = case input of
-              [] -> False
-              t : rest ->
-                let s = tokenText t
-                 in if depth == 0 && tokenLine t > tokenLine first && tokenColumn t <= tokenColumn first
-                      then False
-                      else
-                        if eqString s "(" || eqString s "["
-                          then headTokens (depth + 1) rest
-                          else
-                            if eqString s ")" || eqString s "]"
-                              then depth > 0 && headTokens (depth - 1) rest
-                              else
-                                if depth > 0
-                                  then headTokens depth rest
-                                  else
-                                    if eqString s "::"
-                                      then signatureTail rest
-                                      else
-                                        if eqString s "=" || eqString s "|"
-                                          then True
-                                          else
-                                            if elem eqString s [";", "{", "}", "let", "do", "case", "if", "in", "where", "<-", "->"]
-                                              then False
-                                              else headTokens depth rest
-            -- A final annotated do expression also begins with a name and ::.
-            -- A local signature needs a definition in the following declarations.
-            signatureTail input = case input of
-              [] -> False
-              t : rest ->
-                let s = tokenText t
-                 in if eqString s ";"
-                      then nextLocalDeclaration rest
-                      else
-                        if elem eqString s ["}", "in", "<-"]
-                          then False
-                          else
-                            if tokenLine t > tokenLine first && tokenColumn t <= tokenColumn first
-                              then nextLocalDeclaration input
-                              else signatureTail rest
-         in headTokens 0 tokens
+writtenSeparator :: [Frame] -> (String, [Frame])
+writtenSeparator frames = closeGuardSeparator (dropFixity frames)
 
 -- A written separator in the enclosing block ends a layout guard RHS.
 closeGuardSeparator frames = case dropInline frames of
@@ -495,7 +425,7 @@ searchMark wanted keep frames =
         Just (prefix, remaining) -> Just ("}" ++ prefix, remaining)
     _ -> Nothing
 
-closesDelimiter actual wanted = eqString actual wanted || ((eqString actual "do" || eqString actual "record") && eqString wanted "{")
+closesDelimiter actual wanted = eqString actual wanted || (eqString actual "record" && eqString wanted "{")
 
 closeExplicit :: String -> [Frame] -> (String, [Frame])
 closeExplicit wanted frames =
@@ -559,7 +489,7 @@ layoutTokensWithProfile syntax program file source =
     then do
       -- Even an explicit module can contain an implicit guarded if.
       arranged <- layoutTokensUsing syntax scanMlfTokens program file source
-      case arranged of { Scanned ordered _ -> validateArranged True file [] Nothing ordered }
+      case arranged of { Scanned ordered _ -> validateArranged file [] Nothing ordered }
       Right arranged
     else
       if not (isSharedSyntax syntax)
@@ -572,7 +502,7 @@ layoutTokensWithProfile syntax program file source =
                       then Right scanned
                       else do
                         arranged <- layoutTokensUsing SharedHaskellV1 (\_ _ -> Right scanned) program file source
-                        case arranged of { Scanned ordered _ -> validateArranged False file [] Nothing ordered }
+                        case arranged of { Scanned ordered _ -> validateArranged file [] Nothing ordered }
                         Right arranged
             )
             file
@@ -582,17 +512,25 @@ virtualToken :: Token -> Bool
 virtualToken token =
   ((tokenLine token == tokenEndLine token) && (tokenColumn token == tokenEndColumn token))
 
-validateArranged mlf file frames previous tokens =
+validateArranged file frames previous tokens =
   case tokens of
     [] -> Right ()
     token : rest ->
       do
         let text = tokenText token
         let virtual = virtualToken token
+        let lineBreak =
+              case previous of
+                Nothing -> False
+                Just old -> tokenEndLine old < tokenLine token
         let newLine =
               case previous of
                 Nothing -> False
                 Just old -> ((tokenEndLine old < tokenLine token) && not (eqString (tokenText old) ";" || eqString (tokenText old) "{"))
+        let closedByDedent =
+              case frames of
+                Layout _ indent : _ -> lineBreak && tokenColumn token < indent
+                _ -> False
         case frames of
           Layout _ indent : _ ->
             when
@@ -604,7 +542,7 @@ validateArranged mlf file frames previous tokens =
               )
           _ -> Right ()
         when
-          (not mlf && virtual && (eqString text "}" && closedByExplicitBrace token rest))
+          (virtual && (eqString text "}" && (not closedByDedent && closedByExplicitBrace token rest)))
           ( Left
               ( file
                   ++ ": an explicit brace cannot close an implicit shared layout block; use explicit braces for the nested block"
@@ -626,7 +564,6 @@ validateArranged mlf file frames previous tokens =
         -- a same-line token. Keep the preceding real token until a genuine
         -- separator is seen, so `of`/`in` at declaration indent still fail.
         validateArranged
-          mlf
           file
           nextFrames
           (if virtual && eqString text "}" then previous else Just token)
@@ -733,9 +670,9 @@ prevTokenNeedsLookahead syntax revTokens tok =
           pfirst = if psize > 0 then stringCodeAt ptext 0 else 0 - 1
           ntext = tokenText tok
           mlf = isMlfHaskellSyntax syntax
-       in (not mlf && pfirst >= 65 && pfirst <= 90 && (eqString ntext "." || sharedQualifiedOperator ntext))
-            || (not mlf && eqString ptext ".")
-            || (isDigit pfirst && adjacentTokens prev tok && (sharedIdentifier ntext || (not mlf && eqString ntext ".")))
+       in (pfirst >= 65 && pfirst <= 90 && (eqString ntext "." || (not mlf && sharedQualifiedOperator ntext)))
+            || eqString ptext "."
+            || (isDigit pfirst && adjacentTokens prev tok && (sharedIdentifier ntext || eqString ntext "."))
 
 scanFullProfileTokens :: SourceSyntax -> String -> String -> Either String Scanned
 scanFullProfileTokens syntax file source =
@@ -953,7 +890,7 @@ layoutModuleHeaderScanned syntax file source ordered finish =
         arranged <- layoutTokensUsing syntax (\_ _ -> Right scanned) True file source
         when
           (isHaskellSurfaceSyntax syntax)
-          (case arranged of Scanned layoutOrdered _ -> validateArranged (isMlfHaskellSyntax syntax) file [] Nothing layoutOrdered)
+          (case arranged of Scanned layoutOrdered _ -> validateArranged file [] Nothing layoutOrdered)
         Right arranged
 
 layoutModuleHeaderTokens ::
