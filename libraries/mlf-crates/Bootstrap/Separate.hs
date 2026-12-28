@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Separate where
 
@@ -645,7 +645,7 @@ sourceHasHygienePrefix =
 
 cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax (SourceFrontendDecls fixities syns newtypes stricts records defaults)) =
   do
-    values <- traverseEither (\(n, a, e) -> mapEither (n, a,) (clean e)) vs
+    values <- traverseEither (\(n, a, e) -> mapEither (n,a,) (clean e)) vs
     instances <-
       traverseEither
         ( \(SInstanceDecl vars context klass head methods) ->
@@ -658,7 +658,7 @@ cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body s
       case body of
         Nothing -> Right Nothing
         Just e -> mapEither Just (clean e)
-    defaults2 <- traverseEither (\(cls, m, e) -> mapEither (cls, m,) (clean e)) defaults
+    defaults2 <- traverseEither (\(cls, m, e) -> mapEither (cls,m,) (clean e)) defaults
     Right
       ( SourceModule
           path
@@ -1608,6 +1608,9 @@ decodeEntity text =
           Right (Modules.Entity owner name role)
       _ -> Left "malformed interface entity"
 
+prettySourceConName :: String -> String
+prettySourceConName c = if eqString c "->" then "(->)" else c
+
 prettySourceType :: SType -> String
 prettySourceType ty =
   case ty of
@@ -1616,7 +1619,7 @@ prettySourceType ty =
     SBottomKind k -> ("bot[" ++ (K.prettyKind k ++ "]"))
     SArrow a b -> ("(" ++ (prettySourceType a ++ (" -> " ++ (prettySourceType b ++ ")"))))
     STypeApp a b -> ("(" ++ (prettySourceType a ++ (" " ++ (prettySourceType b ++ ")"))))
-    SCon c ts -> ("(" ++ (intercalate " " (c : map prettySourceType ts) ++ ")"))
+    SCon c ts -> ("(" ++ (intercalate " " (prettySourceConName c : map prettySourceType ts) ++ ")"))
     SForall flag n bound body ->
       ( "(forall ("
           ++ ( n

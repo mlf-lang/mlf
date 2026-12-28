@@ -3576,8 +3576,10 @@ substSTypeBasic subst ty =
   case ty of
     STVar v -> M.findWithDefault compareString ty v subst
     SArrow a b -> SArrow (substSTypeBasic subst a) (substSTypeBasic subst b)
-    SCon n as -> SCon n (map (substSTypeBasic subst) as)
-    STypeApp f a -> STypeApp (substSTypeBasic subst f) (substSTypeBasic subst a)
+    SCon n as -> D.applySTypeCon n (map (substSTypeBasic subst) as)
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) -> D.applySTypeArgs (substSTypeBasic subst hd) (map (substSTypeBasic subst) spine)
     SForall fl v b body ->
       let s' = M.delete compareString v subst
        in SForall fl v (substSTypeBasic subst b) (substSTypeBasic s' body)

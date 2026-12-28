@@ -143,7 +143,112 @@ sourceBuiltinDeclarations = sourceUnitDeclaration : sourceListDeclaration : map 
 -- Both expression and pattern resolution ask about this fixed inventory.
 -- Build the source-only indexes directly from the wired declarations.
 sourceBuiltinTypes :: Set String
-sourceBuiltinTypes = Set.fromList compareString (map datatypeName sourceBuiltinDeclarations)
+sourceBuiltinTypes =
+  Set.insert compareString "->" (Set.fromList compareString (map datatypeName sourceBuiltinDeclarations))
+
+applySType :: SType -> SType -> SType
+applySType f a =
+  case f of
+    SCon n args ->
+      if eqString n "->"
+        then case args of
+          [domain] -> SArrow domain a
+          domain : codomain : extra -> foldlStrict STypeApp (SArrow domain codomain) (append extra [a])
+          _ -> SCon n [a]
+        else SCon n (append args [a])
+    _ -> STypeApp f a
+
+applySTypeCon :: String -> [SType] -> SType
+applySTypeCon name args =
+  if eqString name "->"
+    then case args of
+      domain : codomain : extra -> foldlStrict STypeApp (SArrow domain codomain) extra
+      _ -> SCon name args
+    else SCon name args
+
+applySTypeArgs :: SType -> [SType] -> SType
+applySTypeArgs fn extra =
+  case extra of
+    [] -> fn
+    _ -> case fn of
+      SCon name args ->
+        if eqString name "->"
+          then case args of
+            [] -> applySTypeCon name extra
+            [domain] -> case extra of
+              codomain : more -> foldlStrict STypeApp (SArrow domain codomain) more
+              [] -> fn
+            _ -> applySTypeCon name (append args extra)
+          else SCon name (append args extra)
+      _ -> foldlStrict STypeApp fn extra
+
+applyArrowSTypeArgs :: SType -> [SType] -> SType
+applyArrowSTypeArgs fn extra =
+  case extra of
+    [] -> fn
+    _ -> case fn of
+      SCon name args ->
+        if eqString name "->"
+          then case args of
+            [] -> applySTypeCon name extra
+            [domain] -> case extra of
+              codomain : more -> foldlStrict STypeApp (SArrow domain codomain) more
+              [] -> fn
+            _ -> applySTypeCon name (append args extra)
+          else foldlStrict STypeApp fn extra
+      _ -> foldlStrict STypeApp fn extra
+
+collectSTypeSpine :: SType -> [SType] -> (SType, [SType])
+collectSTypeSpine ty acc =
+  case ty of
+    STypeApp f a -> collectSTypeSpine f (a : acc)
+    _ -> (ty, acc)
+
+applyFieldCon :: String -> [Field] -> Field
+applyFieldCon name args =
+  if eqString name "->"
+    then case args of
+      domain : codomain : extra -> foldlStrict Application (Function domain codomain) extra
+      _ -> Applied name args
+    else Applied name args
+
+applyFieldArgs :: Field -> [Field] -> Field
+applyFieldArgs fn extra =
+  case extra of
+    [] -> fn
+    _ -> case fn of
+      Applied name args ->
+        if eqString name "->"
+          then case args of
+            [] -> applyFieldCon name extra
+            [domain] -> case extra of
+              codomain : more -> foldlStrict Application (Function domain codomain) more
+              [] -> fn
+            _ -> applyFieldCon name (append args extra)
+          else Applied name (append args extra)
+      _ -> foldlStrict Application fn extra
+
+applyArrowFieldArgs :: Field -> [Field] -> Field
+applyArrowFieldArgs fn extra =
+  case extra of
+    [] -> fn
+    _ -> case fn of
+      Applied name args ->
+        if eqString name "->"
+          then case args of
+            [] -> applyFieldCon name extra
+            [domain] -> case extra of
+              codomain : more -> foldlStrict Application (Function domain codomain) more
+              [] -> fn
+            _ -> applyFieldCon name (append args extra)
+          else foldlStrict Application fn extra
+      _ -> foldlStrict Application fn extra
+
+collectFieldSpine :: Field -> [Field] -> (Field, [Field])
+collectFieldSpine field acc =
+  case field of
+    Application f a -> collectFieldSpine f (a : acc)
+    _ -> (field, acc)
 
 sourceBuiltinConstructors :: Set String
 sourceBuiltinConstructors =
@@ -170,7 +275,8 @@ primitiveKinds =
         scalarPrimitiveKinds
         ( M.fromList
             compareString
-            ( ("IOError", Star)
+            ( ("->", KArrow Star (KArrow Star Star))
+                : ("IOError", Star)
                 : ("Char", Star)
                 : map
                   (\d -> (datatypeName d, foldr (\_ k -> KArrow Star k) Star (datatypeParameters d)))
@@ -586,12 +692,15 @@ prettyParameter :: (String, Kind) -> String
 prettyParameter (name, Star) = name
 prettyParameter (name, kind) = ("(" ++ (name ++ (" : " ++ (K.prettyKind kind ++ ")"))))
 
+prettyFieldConName :: String -> String
+prettyFieldConName c = if eqString c "->" then "(->)" else c
+
 prettyField :: Int -> Field -> String
 prettyField p field =
   case field of
     Parameter a -> a
-    Applied c [] -> c
-    Applied c args -> par (p > 1) (intercalate " " (c : map (prettyField 2) args))
+    Applied c [] -> prettyFieldConName c
+    Applied c args -> par (p > 1) (intercalate " " (prettyFieldConName c : map (prettyField 2) args))
     Function a b -> par (p > 0) (prettyField 1 a ++ (" -> " ++ prettyField 0 b))
     Application a b -> par (p > 1) (prettyField 1 a ++ (" " ++ prettyField 2 b))
     Quantified n k b ->

@@ -1581,8 +1581,10 @@ substSType avoid subst ty =
       SBottom -> SBottom
       SBottomKind k -> SBottomKind k
       SArrow a b -> SArrow (substSType avoid subst a) (substSType avoid subst b)
-      SCon c args -> SCon c (map (substSType avoid subst) args)
-      STypeApp f a -> Parser.applyType (substSType avoid subst f) (substSType avoid subst a)
+      SCon c args -> D.applySTypeCon c (map (substSType avoid subst) args)
+      STypeApp _ _ ->
+        case D.collectSTypeSpine ty [] of
+          (hd, spine) -> D.applySTypeArgs (substSType avoid subst hd) (map (substSType avoid subst) spine)
       SQualified ps body ->
         SQualified
           (map (\(SPredicate c args) -> SPredicate c (map (substSType avoid subst) args)) ps)
@@ -1710,7 +1712,7 @@ resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty =
         case headTy of
           SCon constructor [] ->
             if D.sourceBuiltinType constructor
-              then Right (SCon constructor args', exp1)
+              then Right (D.applySTypeCon constructor args', exp1)
               else case trustedPrimitiveType constructor of
                 Just entity -> do
                   renamed <- bindingSpelling bindings entity
@@ -1770,14 +1772,14 @@ resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty =
                                                 compareString
                                                 (zip (map fst params) usedArgs)
                                             substituted = substSType avoid subst rhs
-                                         in Right (foldl Parser.applyType substituted extraArgs, exp2)
+                                         in Right (D.applySTypeArgs substituted extraArgs, exp2)
                         else do
                           renamed <- bindingSpelling bindings entity
                           Right (SCon renamed args', exp1)
           _ ->
             do
               (head', exp2) <- resolveTypeDfs bindings rawLocals env avoid visiting exp1 headTy
-              Right (foldl Parser.applyType head' args', exp2)
+              Right (D.applySTypeArgs head' args', exp2)
 
 resolveType :: Bindings -> Interface -> SType -> Either String SType
 resolveType names env ty =
@@ -1800,12 +1802,14 @@ resolveType names env ty =
                   then Left ("class used as a type constructor: " ++ constructor)
                   else bindingSpelling names entity
         arguments' <- mapM (resolveType names env) arguments
-        Right (SCon name arguments')
-    STypeApp f a ->
-      do
-        f' <- resolveType names env f
-        a' <- resolveType names env a
-        Right (STypeApp f' a')
+        Right (D.applySTypeCon name arguments')
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) ->
+          do
+            hd' <- resolveType names env hd
+            spine' <- mapM (resolveType names env) spine
+            Right (D.applyArrowSTypeArgs hd' spine')
     SForall flag variable bound body ->
       do
         bound' <- resolveType names env bound
@@ -2983,12 +2987,14 @@ stypeToField ty =
         a' <- stypeToField a
         b' <- stypeToField b
         Right (Function a' b')
-    SCon c args -> mapEither (Applied c) (mapM stypeToField args)
-    STypeApp f a ->
-      do
-        f' <- stypeToField f
-        a' <- stypeToField a
-        Right (Application f' a')
+    SCon c args -> mapEither (D.applyFieldCon c) (mapM stypeToField args)
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) ->
+          do
+            hd' <- stypeToField hd
+            spine' <- mapM stypeToField spine
+            Right (D.applyArrowFieldArgs hd' spine')
     SForall Flexible v SBottom body -> mapEither (Quantified v Star) (stypeToField body)
     SForall Flexible v (SBottomKind k) body -> mapEither (Quantified v k) (stypeToField body)
     SForall Rigid _ _ _ -> Left "rigid quantifier from type synonym is not allowed in datatype field"
@@ -3008,18 +3014,20 @@ resolveField names env field =
           SCon renamed _ ->
             do
               fields' <- mapM (resolveField names env) fields
-              Right (Applied renamed fields')
+              Right (D.applyFieldCon renamed fields')
           _ -> Left "invalid field type"
     Function a b ->
       do
         a' <- resolveField names env a
         b' <- resolveField names env b
         Right (Function a' b')
-    Application f a ->
-      do
-        f' <- resolveField names env f
-        a' <- resolveField names env a
-        Right (Application f' a')
+    Application _ _ ->
+      case D.collectFieldSpine field [] of
+        (hd, spine) ->
+          do
+            hd' <- resolveField names env hd
+            spine' <- mapM (resolveField names env) spine
+            Right (D.applyArrowFieldArgs hd' spine')
     Quantified variable kind body ->
       do
         body' <- resolveField names env body

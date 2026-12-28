@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Elaborate where
 
@@ -619,6 +619,15 @@ structuralPairs (GCon c xs) (GCon d ys) =
   if (eqString c d && (length xs == length ys)) then zip xs ys else []
 structuralPairs _ _ = []
 
+structuralPairsIn :: Graph -> GTag -> GTag -> [(Int, Int)]
+structuralPairsIn graph left right =
+  case structuralPairs left right of
+    [] ->
+      case (G.arrowParts graph left, G.arrowParts graph right) of
+        (Just (a, b), Just (c, d)) -> [(a, c), (b, d)]
+        _ -> []
+    pairs -> pairs
+
 correspondence :: Graph -> IntSet -> IntMap Int -> [(Int, Int)] -> IntMap Int
 correspondence _ _ images [] = images
 correspondence graph seen images ((original, target) : rest) =
@@ -627,7 +636,7 @@ correspondence graph seen images ((original, target) : rest) =
        in if IS.member a seen
             then correspondence graph seen images rest
             else
-              let pairs = structuralPairs (G.tag (G.nodeAtRepresentative graph a a)) (G.tag (G.nodeAtRepresentative graph b b))
+              let pairs = structuralPairsIn graph (G.tag (G.nodeAtRepresentative graph a a)) (G.tag (G.nodeAtRepresentative graph b b))
                in correspondence graph (IS.insert a seen) (IM.insert a b images) (append pairs rest)
 
 -- Every fast correspondence is checked. Failed candidates use the final
@@ -1222,7 +1231,7 @@ checkedPositions graph seen images ((source, target) : rest) =
                         case G.tag (G.nodeAtRepresentative graph a a) of
                           GSkolem identity _ -> IM.insert identity b inserted
                           _ -> inserted
-                   in let pairs = structuralPairs (G.tag (G.nodeAtRepresentative graph a a)) (G.tag (G.nodeAtRepresentative graph b b))
+                   in let pairs = structuralPairsIn graph (G.tag (G.nodeAtRepresentative graph a a)) (G.tag (G.nodeAtRepresentative graph b b))
                        in checkedPositions graph (IS.insert a seen) withSkolem (append pairs rest)
 
 -- Public compatibility entry points used by graph-level callers.

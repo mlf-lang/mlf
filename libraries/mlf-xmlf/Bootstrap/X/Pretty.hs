@@ -24,12 +24,15 @@ name (XName i hint) = (hint ++ ("_" ++ showInt i))
 
 parenthesize condition s = if condition then ("(" ++ (s ++ ")")) else s
 
+prettyConName :: String -> String
+prettyConName c = if eqString c "->" then "(->)" else c
+
 prettyType :: XType -> String
 prettyType t =
   case t of
     XVar a -> variable a
     XBot -> "bot"
-    XCon c [] -> c
+    XCon c [] -> prettyConName c
     _ -> concatStringList (typeChunks 0 t [])
 
 typeAt :: Int -> XType -> String
@@ -39,8 +42,8 @@ typeAt p t =
     XBot -> "bot"
     XBotKind k -> ("bot[" ++ (prettyKind k ++ "]"))
     XArrow a b -> parenthesize (p > 1) (typeAt 2 a ++ (" -> " ++ typeAt 1 b))
-    XCon c [] -> c
-    XCon c ts -> parenthesize (p > 2) (L.intercalate " " (c : L.map (typeAt 3) ts))
+    XCon c [] -> prettyConName c
+    XCon c ts -> parenthesize (p > 2) (L.intercalate " " (prettyConName c : L.map (typeAt 3) ts))
     XApply f a -> parenthesize (p > 2) (typeAt 2 f ++ (" " ++ typeAt 3 a))
     XForall a XBot b -> parenthesize (p > 0) ("forall " ++ (variable a ++ (". " ++ typeAt 0 b)))
     XForall a bound b ->
@@ -163,8 +166,8 @@ typeChunks p t rest = case t of
   XBot -> "bot" : rest
   XBotKind k -> "bot[" : prettyKind k : "]" : rest
   XArrow a b -> parenthesized (p > 1) (\tail -> typeChunks 2 a (" -> " : typeChunks 1 b tail)) rest
-  XCon c [] -> c : rest
-  XCon c ts -> parenthesized (p > 2) (\tail -> c : separatedTail " " (typeChunks 3) ts tail) rest
+  XCon c [] -> prettyConName c : rest
+  XCon c ts -> parenthesized (p > 2) (\tail -> prettyConName c : separatedTail " " (typeChunks 3) ts tail) rest
   XApply f a -> parenthesized (p > 2) (\tail -> typeChunks 2 f (" " : typeChunks 3 a tail)) rest
   XForall a XBot b -> parenthesized (p > 0) (\tail -> "forall " : variable a : ". " : typeChunks 0 b tail) rest
   XForall a bound b -> parenthesized (p > 0) (\tail -> "forall (" : variable a : " >= " : typeChunks 0 bound ("). " : typeChunks 0 b tail)) rest

@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.X.Parser where
 
@@ -75,6 +75,12 @@ builtinConstructorName =
             )
         )
     )
+
+builtinTypeConstructorName :: Parser String
+builtinTypeConstructorName =
+  pChoice
+    (pTry (pParens (pThen (pToken "->") (pPure "->"))))
+    builtinConstructorName
 
 ordinaryUpperIdentifier :: Parser String
 ordinaryUpperIdentifier =
@@ -159,7 +165,7 @@ typeApplicationP =
 typeAtom :: Parser XType
 typeAtom =
   pChoice
-    (pTry (pMap (\c -> XCon c []) builtinConstructorName))
+    (pTry (pMap (\c -> XCon c []) builtinTypeConstructorName))
     ( pChoice
         (pParens typ)
         ( pChoice
@@ -523,13 +529,18 @@ fieldApplication =
     rest <- pMany fieldAtom
     pPure (L.foldl applyField first rest)
 
-applyField (Applied c args) a = Applied c (L.append args [a])
+applyField (Applied c args) a =
+  if eqString c "->"
+    then case args of
+      [domain] -> Function domain a
+      _ -> Applied c (L.append args [a])
+    else Applied c (L.append args [a])
 applyField f a = Application f a
 
 fieldAtom :: Parser Field
 fieldAtom =
   pChoice
-    (pTry (pMap (\c -> Applied c []) builtinConstructorName))
+    (pTry (pMap (\c -> Applied c []) builtinTypeConstructorName))
     ( pChoice
         (pParens fieldType)
         (pChoice (pMap (\c -> Applied c []) upperDataName) (pMap Parameter lowerDataName))

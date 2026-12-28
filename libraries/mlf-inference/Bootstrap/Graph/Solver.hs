@@ -198,7 +198,9 @@ initialDenseSolver graph scopes entries low high = do
 prepare :: Graph -> Either String Solver
 prepare input = do
   G.validateGraph input
-  let nodes = G.nodes input; links = G.links input; fresh = G.nextId input
+  let nodes = G.nodes input
+      links = G.links input
+      fresh = G.nextId input
       noAliases = IM.null links
   G.check
     (noAliases || IM.allWithKey (\n _ -> IM.notMember n links) nodes)
@@ -1297,7 +1299,7 @@ unifyCompactIdentitiesUsing pretty equations solver old scopes selected =
                                                   IM.empty
                                                   (count + L.length hiddenRoots)
                                            in G.bindE
-                                                ( (if pretty then G.unifyPretty else G.unify)
+                                                ( (if pretty then G.unifyRawPretty else G.unifyRaw)
                                                     ( L.map
                                                         ( \entry ->
                                                             case entry of
@@ -1369,7 +1371,7 @@ unifyDenseIdentitiesUsing pretty equations solver scopes selected = do
           stubs
       local = G.mkGraph (IM.union existing placeholders) IM.empty (firstStub + L.length hidden)
   let canonical = L.map (\(a, b) -> (G.resolve old a, G.resolve old b)) equations
-  solved <- (if pretty then G.unifyPretty else G.unify) canonical local
+  solved <- (if pretty then G.unifyRawPretty else G.unifyRaw) canonical local
   _ <-
     G.mapE_
       ( \stub ->
@@ -1445,6 +1447,92 @@ unifyFileTypes pretty pending solver =
           _ -> ordinary
         else ordinary
 
+expandArrowInSolver :: Int -> Solver -> Maybe Solver
+expandArrowInSolver rawId solver =
+  let old = graph solver
+      identity = G.resolve old rawId
+   in case IM.lookup identity (G.nodes old) of
+        Nothing -> Nothing
+        Just oldNode ->
+          case G.expandArrowNode identity old of
+            Nothing -> Nothing
+            Just (nextGraph, updatedArr, addedNodes) ->
+              let patched = patchIndexedNodes solver [(identity, oldNode)] [updatedArr]
+                  indexed = L.foldlStrict addNode patched addedNodes
+               in Just (withGraph nextGraph indexed)
+
+expandArrowsInSolverVisit :: [Int] -> Solver -> Bool -> Maybe Solver
+expandArrowsInSolverVisit pending current changed =
+  case pending of
+    [] -> if changed then Just current else Nothing
+    rawId : rest ->
+      case expandArrowInSolver rawId current of
+        Nothing -> expandArrowsInSolverVisit rest current changed
+        Just nextSolver -> seq nextSolver (expandArrowsInSolverVisit rest nextSolver True)
+
+expandArrowsInSolver :: [Int] -> Solver -> Maybe Solver
+expandArrowsInSolver arrIds solver = expandArrowsInSolverVisit arrIds solver False
+
+reverseOnto :: forall a. [a] -> [a] -> [a]
+reverseOnto acc items =
+  case items of
+    [] -> acc
+    first : rest -> reverseOnto (first : acc) rest
+
+replaceExpandedFreshMapVisit :: IntMap Node -> [(Int, Node)] -> [(Int, Node)] -> [(Int, Node)]
+replaceExpandedFreshMapVisit replacements acc entries =
+  case entries of
+    [] -> acc
+    entry@(n, _) : rest ->
+      let item = case IM.lookup n replacements of
+            Nothing -> entry
+            Just replacement -> (n, replacement)
+       in seq item (replaceExpandedFreshMapVisit replacements (item : acc) rest)
+
+replaceExpandedFreshMap :: IntMap Node -> [(Int, Node)] -> [(Int, Node)] -> [(Int, Node)]
+replaceExpandedFreshMap replacements extra entries =
+  reverseOnto extra (replaceExpandedFreshMapVisit replacements [] entries)
+
+expandArrowsInFreshVisit ::
+  [Int] ->
+  Graph ->
+  IntMap Node ->
+  [(Int, Node)] ->
+  Bool ->
+  [(Int, Node)] ->
+  Maybe (Graph, [(Int, Node)])
+expandArrowsInFreshVisit pending currentGraph replaced revAdded changed currentFresh =
+  case pending of
+    [] ->
+      if changed
+        then Just (currentGraph, replaceExpandedFreshMap replaced (reverseOnto [] revAdded) currentFresh)
+        else Nothing
+    rawId : rest ->
+      case G.expandArrowNode rawId currentGraph of
+        Nothing -> expandArrowsInFreshVisit rest currentGraph replaced revAdded changed currentFresh
+        Just (nextG, (arrId, newArrNode), addedNodes) ->
+          let nextReplaced = IM.insert arrId newArrNode replaced
+              nextRevAdded = reverseOnto revAdded addedNodes
+           in seq
+                (G.strictGraph nextG)
+                ( seq
+                    (G.forceIntMap nextReplaced)
+                    (seq nextRevAdded (expandArrowsInFreshVisit rest nextG nextReplaced nextRevAdded True currentFresh))
+                )
+
+expandArrowsInFresh :: [Int] -> Graph -> [(Int, Node)] -> Maybe (Graph, [(Int, Node)])
+expandArrowsInFresh arrIds currentGraph currentFresh =
+  expandArrowsInFreshVisit arrIds currentGraph IM.empty [] False currentFresh
+
+partitionArrowIds :: Int -> [Int] -> [Int] -> [Int] -> ([Int], [Int])
+partitionArrowIds first oldAcc freshAcc items =
+  case items of
+    [] -> (reverseOnto [] oldAcc, reverseOnto [] freshAcc)
+    arrId : rest ->
+      if arrId < first
+        then partitionArrowIds first (arrId : oldAcc) freshAcc rest
+        else partitionArrowIds first oldAcc (arrId : freshAcc) rest
+
 unifyEquationsWith ::
   (Bool -> [(Int, Int)] -> Solver -> Either String Solver) ->
   Bool ->
@@ -1475,8 +1563,68 @@ unifyEquationsWith distinct pretty equations solver =
                         canonical
                  in case pending of
                       [] -> Right solver
-                      first : rest -> distinct pretty pending solver
+                      _ ->
+                        case unifyEquationsBatch distinct pretty pending False solver of
+                          Right solved -> Right solved
+                          Left (usedBatch, message) ->
+                            if usedBatch
+                              then unifyEquationsWithSingle distinct pretty pending solver
+                              else Left message
             )
+
+unifyEquationsBatch ::
+  (Bool -> [(Int, Int)] -> Solver -> Either String Solver) ->
+  Bool ->
+  [(Int, Int)] ->
+  Bool ->
+  Solver ->
+  Either (Bool, String) Solver
+unifyEquationsBatch distinct pretty pending usedBatch solver =
+  case distinct pretty pending solver of
+    Right solved -> Right solved
+    Left message ->
+      let old = graph solver
+       in case G.findArrowAppConflicts old pending of
+            [] -> Left (usedBatch, message)
+            [singleId] ->
+              if usedBatch && L.not (G.canSupplyArrowSteps old 1)
+                then Left (True, message)
+                else case expandArrowInSolver singleId solver of
+                  Nothing -> Left (usedBatch, message)
+                  Just expandedSolver ->
+                    unifyEquationsBatch distinct pretty pending usedBatch expandedSolver
+            firstId : moreIds ->
+              let batch = firstId : moreIds
+               in if G.canSupplyArrowBatch old batch
+                    then case expandArrowsInSolver batch solver of
+                      Nothing -> Left (usedBatch, message)
+                      Just expandedSolver ->
+                        unifyEquationsBatch distinct pretty pending True expandedSolver
+                    else
+                      if usedBatch && L.not (G.canSupplyArrowSteps old 1)
+                        then Left (True, message)
+                        else case expandArrowInSolver firstId solver of
+                          Nothing -> Left (usedBatch, message)
+                          Just expandedSolver ->
+                            unifyEquationsBatch distinct pretty pending usedBatch expandedSolver
+
+unifyEquationsWithSingle ::
+  (Bool -> [(Int, Int)] -> Solver -> Either String Solver) ->
+  Bool ->
+  [(Int, Int)] ->
+  Solver ->
+  Either String Solver
+unifyEquationsWithSingle distinct pretty pending solver =
+  case distinct pretty pending solver of
+    Right solved -> Right solved
+    Left message ->
+      case G.findArrowAppConflicts (graph solver) pending of
+        [] -> Left message
+        firstId : _ ->
+          case expandArrowInSolver firstId solver of
+            Nothing -> Left message
+            Just expandedSolver ->
+              unifyEquationsWithSingle distinct pretty pending expandedSolver
 
 unify :: [(Int, Int)] -> Solver -> Either String Solver
 unify equations solver = solverUnify equations solver
@@ -2417,9 +2565,17 @@ equalGround current seen pending =
        in let b = G.resolve current y
            in if ((a == b) || pairSeen a b seen)
                 then equalGround current seen rest
-                else case sameGroundShape (G.tag (G.nodeAtRepresentative current a a)) (G.tag (G.nodeAtRepresentative current b b)) of
-                  Nothing -> False
-                  Just pairs -> equalGround current (insertPair a b seen) (L.append pairs rest)
+                else
+                  let leftTag = G.tag (G.nodeAtRepresentative current a a)
+                      rightTag = G.tag (G.nodeAtRepresentative current b b)
+                      matched = case sameGroundShape leftTag rightTag of
+                        Just pairs -> Just pairs
+                        Nothing -> case (G.arrowParts current leftTag, G.arrowParts current rightTag) of
+                          (Just (p, q), Just (r, s)) -> Just [(p, r), (q, s)]
+                          _ -> Nothing
+                   in case matched of
+                        Nothing -> False
+                        Just pairs -> equalGround current (insertPair a b seen) (L.append pairs rest)
 
 groundInstanceVisit :: Graph -> Int -> IntMap IntSet -> IntMap Int -> [(Int, Int)] -> Bool
 groundInstanceVisit current source seen images pending =
@@ -2441,15 +2597,22 @@ groundInstanceVisit current source seen images pending =
                           GBotK kind ->
                             groundInstanceVariable current source seen images rest a b left kind
                           _ ->
-                            case sameGroundShape (G.tag left) (G.tag right) of
-                              Nothing -> False
-                              Just pairs ->
-                                groundInstanceVisit
-                                  current
-                                  source
-                                  (insertPair a b seen)
-                                  images
-                                  (L.append pairs rest)
+                            let leftTag = G.tag left
+                                rightTag = G.tag right
+                                matched = case sameGroundShape leftTag rightTag of
+                                  Just pairs -> Just pairs
+                                  Nothing -> case (G.arrowParts current leftTag, G.arrowParts current rightTag) of
+                                    (Just (p, q), Just (r, s)) -> Just [(p, r), (q, s)]
+                                    _ -> Nothing
+                             in case matched of
+                                  Nothing -> False
+                                  Just pairs ->
+                                    groundInstanceVisit
+                                      current
+                                      source
+                                      (insertPair a b seen)
+                                      images
+                                      (L.append pairs rest)
 
 groundInstanceVariable ::
   Graph ->
@@ -2918,7 +3081,7 @@ solveProjected ::
   [(Int, Int)] ->
   Graph ->
   Either String (Graph, UnificationCache)
-solveProjected = solveProjectedUsing G.unify
+solveProjected = solveProjectedUsing G.unifyRaw
 
 solveProjectedUsing ::
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -3629,7 +3792,7 @@ unifyPreparedFallbackWith ::
   Int ->
   [(Int, Node)] ->
   Either String (Solver, UnificationCache)
-unifyPreparedFallbackWith = unifyPreparedFallbackUsing G.unify
+unifyPreparedFallbackWith = unifyPreparedFallbackUsing G.unifyRaw
 
 unifyPreparedFallbackUsing ::
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -3701,7 +3864,7 @@ unifyPreparedComponentUsing ::
       (Graph, [(Int, Int)], [(Int, Node)], (Rank.MapIndex Node, IntMap (Maybe Int), IntMap Int))
   ) ->
   Either String (Solver, UnificationCache)
-unifyPreparedComponentUsing = unifyPreparedComponentWithUnify G.unify
+unifyPreparedComponentUsing = unifyPreparedComponentWithUnify G.unifyRaw
 
 unifyPreparedComponentWithUnify ::
   ([(Int, Int)] -> Graph -> Either String Graph) ->
@@ -3986,7 +4149,7 @@ data InstantiationInput = Supplied Solver | Generated Solver SurvivorDemand
 runInstantiation = runInstantiationUsing False
 
 runInstantiationUsing pretty request =
-  let unifyGraph = if pretty then G.unifyPretty else G.unify
+  let unifyGraph = if pretty then G.unifyRawPretty else G.unifyRaw
       current input = case input of Supplied s -> s; Generated s _ -> s
       closed input cache source target =
         let solver = current input
@@ -4009,6 +4172,117 @@ runInstantiationUsing pretty request =
             Left message -> Left message
             Right next -> advance demand next cache rest
       expanded input cache source target =
+        case expandedBatch False input cache source target of
+          Right solved -> Right solved
+          Left (usedBatch, message) ->
+            if usedBatch
+              then expandedSingle input cache source target
+              else Left message
+      expandedBatch usedBatch input cache source target =
+        expandedCore
+          Right
+          (\msg -> Left (usedBatch, msg))
+          (retryFreshArrowBatch usedBatch input cache source target)
+          input
+          cache
+          source
+          target
+      expandedSingle input cache source target =
+        expandedCore
+          Right
+          Left
+          (retryFreshArrowSingle input cache source target)
+          input
+          cache
+          source
+          target
+      retryFreshArrowSingle input cache source target solver first equations currentGraph currentFresh message =
+        case G.findArrowAppConflicts currentGraph equations of
+          [] -> Left message
+          firstId : _ ->
+            if firstId < first
+              then case expandArrowInSolver firstId solver of
+                Nothing -> Left message
+                Just nextSolver ->
+                  let nextInput = case input of
+                        Supplied _ -> Supplied nextSolver
+                        Generated _ known -> Generated nextSolver known
+                   in expandedSingle nextInput cache source target
+              else case expandArrowsInFresh [firstId] currentGraph currentFresh of
+                Nothing -> Left message
+                Just (nextCurrent, nextFresh) ->
+                  case unifyPreparedFallbackUsing unifyGraph cache equations solver nextCurrent first nextFresh of
+                    Right solved -> Right solved
+                    Left nextMessage -> retryFreshArrowSingle input cache source target solver first equations nextCurrent nextFresh nextMessage
+      retryFreshArrowBatch usedBatch input cache source target solver first equations currentGraph currentFresh message =
+        case G.findArrowAppConflicts currentGraph equations of
+          [] -> Left (usedBatch, message)
+          [singleId] ->
+            if singleId < first
+              then
+                if usedBatch && L.not (G.canSupplyArrowSteps currentGraph 2)
+                  then Left (True, message)
+                  else case expandArrowInSolver singleId solver of
+                    Nothing -> Left (usedBatch, message)
+                    Just nextSolver ->
+                      let nextInput = case input of
+                            Supplied _ -> Supplied nextSolver
+                            Generated _ known -> Generated nextSolver known
+                       in expandedBatch usedBatch nextInput cache source target
+              else
+                if usedBatch && L.not (G.canSupplyArrowSteps currentGraph 1)
+                  then Left (True, message)
+                  else case expandArrowsInFresh [singleId] currentGraph currentFresh of
+                    Nothing -> Left (usedBatch, message)
+                    Just (nextCurrent, nextFresh) ->
+                      case unifyPreparedFallbackUsing unifyGraph cache equations solver nextCurrent first nextFresh of
+                        Right solved -> Right solved
+                        Left nextMessage -> retryFreshArrowBatch usedBatch input cache source target solver first equations nextCurrent nextFresh nextMessage
+          firstId : moreIds ->
+            let stepSingle =
+                  if firstId < first
+                    then
+                      if usedBatch && L.not (G.canSupplyArrowSteps currentGraph 2)
+                        then Left (True, message)
+                        else case expandArrowInSolver firstId solver of
+                          Nothing -> Left (usedBatch, message)
+                          Just nextSolver ->
+                            let nextInput = case input of
+                                  Supplied _ -> Supplied nextSolver
+                                  Generated _ known -> Generated nextSolver known
+                             in expandedBatch usedBatch nextInput cache source target
+                    else
+                      if usedBatch && L.not (G.canSupplyArrowSteps currentGraph 1)
+                        then Left (True, message)
+                        else case expandArrowsInFresh [firstId] currentGraph currentFresh of
+                          Nothing -> Left (usedBatch, message)
+                          Just (nextCurrent, nextFresh) ->
+                            case unifyPreparedFallbackUsing unifyGraph cache equations solver nextCurrent first nextFresh of
+                              Right solved -> Right solved
+                              Left nextMessage -> retryFreshArrowBatch usedBatch input cache source target solver first equations nextCurrent nextFresh nextMessage
+             in case partitionArrowIds first [] [] (firstId : moreIds) of
+                  (oldIds, freshIds) ->
+                    if L.not (L.null oldIds)
+                      then
+                        if G.canSupplyArrowSteps currentGraph (2 * L.length oldIds)
+                          then case expandArrowsInSolver oldIds solver of
+                            Nothing -> Left (usedBatch, message)
+                            Just nextSolver ->
+                              let nextInput = case input of
+                                    Supplied _ -> Supplied nextSolver
+                                    Generated _ known -> Generated nextSolver known
+                               in expandedBatch True nextInput cache source target
+                          else stepSingle
+                      else
+                        if G.canSupplyArrowBatch currentGraph freshIds
+                          then case expandArrowsInFresh freshIds currentGraph currentFresh of
+                            Nothing -> Left (usedBatch, message)
+                            Just (nextCurrent, nextFresh) ->
+                              case unifyPreparedFallbackUsing unifyGraph cache equations solver nextCurrent first nextFresh of
+                                Right solved -> Right solved
+                                Left nextMessage -> retryFreshArrowBatch True input cache source target solver first equations nextCurrent nextFresh nextMessage
+                          else stepSingle
+      expandedCore ok failDirect onRetry input cache source target =
         let solver = current input
             checkedKinds = case input of Supplied _ -> False; Generated _ _ -> True
             demand = case input of Supplied _ -> CompareSurvivors; Generated _ known -> known
@@ -4016,49 +4290,50 @@ runInstantiationUsing pretty request =
               if checkedKinds
                 then expandUsing (G.expandPreparedRetaining G.preparedFrontierKinds)
                 else expandPrepared
-         in G.bindE
-              (expansion source target solver)
-              ( \(G.PreparedExpansion root _ frontier fresh current) ->
-                  let first = G.nextId (graph solver)
-                      fragmentCheck = preparedFragmentCheck first
-                      scopeLift = case input of Supplied _ -> noScopeLift; Generated s _ -> scopeContains (scopeIndex s)
-                      prepared = checkedKinds
-                      binders = IS.fromList (L.mapMaybe (\(_, node) -> G.binder node) fresh)
-                      graftIndex = if prepared then PendingGraft fresh binders else IndexedGraft
-                      indexed = L.foldlStrict addNode (withGraph current solver) (indexedRows graftIndex fresh)
-                      equations = L.append frontier [(root, target)]
-                      oldTarget = G.resolve current target
-                      targetIsScope = G.isGen (G.tag (G.nodeAtRepresentative current oldTarget oldTarget))
-                      scope = G.binder (G.nodeAt current root)
-                      -- A certified copy under an old type binder fails the original
-                      -- graph validation: that binder has no structural path to fresh IDs.
-                      invalidTypeBinder = case scope of
-                        Just destination ->
-                          destination
-                            < first
-                            && L.not (G.isGen (G.tag (G.nodeAt current destination)))
-                            && fragmentCheck root scope fresh (G.nextId current)
-                        Nothing -> False
-                      component = unifyPreparedFallbackUsing unifyGraph cache equations solver current first fresh
-                      -- Admission is decided before any equation is processed. In an
-                      -- admitted copy both the root and structural frontier are types:
-                      -- prepare has already ruled out Gen nodes as structural children.
-                      plan destination =
-                        if L.not (localExpansionAdmissible fragmentCheck current destination fresh root)
-                          then component
-                          else do
-                            result <- solveLocalExpansionDemandUsing pretty demand checkedKinds scopeLift True equations solver current fresh
-                            case result of
-                              LocalRejected message -> Left message
-                              LocalSolved solved -> Right (solved, cache)
-                              LocalNeedsComponent _ quotient ->
-                                unifyPreparedFromQuotient cache equations solver current first fresh quotient
-                      ordinary = case expansionBottomGraftUsing graftIndex fragmentCheck first target root frontier indexed of
-                        Just grafted -> Right (grafted, cache)
-                        Nothing -> case scope of
-                          Nothing -> component
-                          Just destination -> plan destination
-                   in seq
+         in case expansion source target solver of
+              Left msg -> failDirect msg
+              Right (G.PreparedExpansion root _ frontier fresh current) ->
+                let first = G.nextId (graph solver)
+                    fragmentCheck = preparedFragmentCheck first
+                    scopeLift = case input of Supplied _ -> noScopeLift; Generated s _ -> scopeContains (scopeIndex s)
+                    prepared = checkedKinds
+                    binders = IS.fromList (L.mapMaybe (\(_, node) -> G.binder node) fresh)
+                    graftIndex = if prepared then PendingGraft fresh binders else IndexedGraft
+                    indexed = L.foldlStrict addNode (withGraph current solver) (indexedRows graftIndex fresh)
+                    equations = L.append frontier [(root, target)]
+                    oldTarget = G.resolve current target
+                    targetIsScope = G.isGen (G.tag (G.nodeAtRepresentative current oldTarget oldTarget))
+                    scope = G.binder (G.nodeAt current root)
+                    -- A certified copy under an old type binder fails the original
+                    -- graph validation: that binder has no structural path to fresh IDs.
+                    invalidTypeBinder = case scope of
+                      Just destination ->
+                        destination
+                          < first
+                          && L.not (G.isGen (G.tag (G.nodeAt current destination)))
+                          && fragmentCheck root scope fresh (G.nextId current)
+                      Nothing -> False
+                    component = unifyPreparedFallbackUsing unifyGraph cache equations solver current first fresh
+                    -- Admission is decided before any equation is processed. In an
+                    -- admitted copy both the root and structural frontier are types:
+                    -- prepare has already ruled out Gen nodes as structural children.
+                    plan destination =
+                      if L.not (localExpansionAdmissible fragmentCheck current destination fresh root)
+                        then component
+                        else do
+                          result <- solveLocalExpansionDemandUsing pretty demand checkedKinds scopeLift True equations solver current fresh
+                          case result of
+                            LocalRejected message -> Left message
+                            LocalSolved solved -> Right (solved, cache)
+                            LocalNeedsComponent _ quotient ->
+                              unifyPreparedFromQuotient cache equations solver current first fresh quotient
+                    ordinary = case expansionBottomGraftUsing graftIndex fragmentCheck first target root frontier indexed of
+                      Just grafted -> Right (grafted, cache)
+                      Nothing -> case scope of
+                        Nothing -> component
+                        Just destination -> plan destination
+                    attempt =
+                      seq
                         (G.strictGraph current)
                         ( if invalidTypeBinder
                             then Left G.typeBinderContainmentError
@@ -4091,7 +4366,12 @@ runInstantiationUsing pretty request =
                                         )
                                     else ordinary
                         )
-              )
+                 in case attempt of
+                      Right solved -> ok solved
+                      Left message ->
+                        if invalidTypeBinder || targetIsScope
+                          then failDirect message
+                          else onRetry solver first equations current fresh message
       generated unifyInitial demandFor input equations steps = do
         prepared <- prepare input
         initial <- unifyInitial pretty equations prepared
