@@ -113,6 +113,7 @@ def validate(bench, report, config):
             or not all(item['ncg'] == a['seed_ncg'] and item['output_backend'] == bench.arm64.CPP
                        for item in (a, b, ghc))
             or any(a[k] != b[k] for k in ('hosted_compiler', 'runtime', 'clang', 'source_commit'))
+            or a.get('seed_library_count') != b.get('seed_library_count')
             or any(a['input_sha256'][p] != b['input_sha256'][p]
                    for p in a['input_sha256'].keys() & b['input_sha256'].keys())
             or any(a['tools'][k]['path'] == b['tools'][k]['path'] for k in ('emlf', 'mlfpkg'))):

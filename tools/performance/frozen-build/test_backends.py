@@ -23,7 +23,7 @@ def flags(backend):
             audit.DIRECT: ['--backend=mlf-ncg']}[backend]
 
 
-def objects(root, compiler, backend, programs, *, target='darwin-arm64'):
+def objects(root, compiler, backend, programs, *, target='darwin-arm64', libraries=9):
     commands, units, libs = [], [], []
     cache = str(root) + '/cache'
     target_flags = audit.target_args(target)
@@ -35,10 +35,10 @@ def objects(root, compiler, backend, programs, *, target='darwin-arm64'):
         commands.append(dict(argv=list(args), cwd=cache, exit_code=0))
 
     command('/clang', '-O2', '-std=c11', *runtime_flags, '-c', '/runtime', '-o', cache + '/runtime.o')
-    for i in range(9 + programs):
+    for i in range(libraries + programs):
         key = f'{i:064x}'
         folder = cache + '/' + key
-        lib = i < 9
+        lib = i < libraries
         obj = folder + ('/unit.o' if lib else '/program.o')
         kind = 'library-object' if lib else 'object'
         if backend == audit.DIRECT:
@@ -66,7 +66,7 @@ def objects(root, compiler, backend, programs, *, target='darwin-arm64'):
         return dict(commands=commands, cache=cache, units=units, probes=[probe],
                     producer=dict(path=compiler, sha256=digest))
     report = dict(commands=commands, toolchain={'ncg': NCG if backend == audit.CPP else None})
-    return matrix.object_actions(report, report['toolchain']['ncg'], '/clang', programs)
+    return matrix.object_actions(report, report['toolchain']['ncg'], '/clang', programs, libraries=libraries)
 
 
 def _populate_side(report, side, seed, output, target, cpu_pinned):
@@ -643,6 +643,19 @@ class BackendTests(unittest.TestCase):
         (repo / 'tools/shared').mkdir(parents=True)
         (repo / 'tools/shared/build_native_seed.py').write_text('# stub\n')
         (repo / 'tools/shared/arm64_audit.py').write_text('# stub\n')
+        (repo / 'libraries/lib-0').mkdir(parents=True)
+        (repo / 'libraries/lib-0/mlf-package.json').write_text(json.dumps({
+            'format': 1, 'name': 'lib-0', 'version': '0.3.0',
+            'dependencies': {}, 'library': {'modules': {}},
+        }))
+        (repo / 'mlf-package.json').write_text(json.dumps({
+            'format': 1, 'name': 'stub', 'version': '0.3.0',
+            'dependencies': {'lib-0': {'path': 'libraries/lib-0'}},
+            'executables': {
+                'emlf': {'dependencies': ['lib-0']},
+                'mlfpkg': {'dependencies': ['lib-0']},
+            },
+        }))
         producer = (self.root / 'producer').resolve()
         (producer / 'bin').mkdir(parents=True)
         for rel in ('receipt.json', 'bin/emlf', 'bin/mlfpkg'):
@@ -747,6 +760,7 @@ class BackendTests(unittest.TestCase):
                     'system': system, 'machine': machine,
                 },
                 'probes': [probe],
+                'scheduler': [{'jobs': [{'kind': 'library'}]}],
                 'codegen': units,
                 'commands': commands,
             }
@@ -798,6 +812,7 @@ class BackendTests(unittest.TestCase):
                 bench, repo, producer, setup_dir, clang, cfg, 0,
                 seed_backend=audit.DIRECT, output_backend=audit.DIRECT)
         self.assertEqual(len(res['seed_object_actions']['units']), 3)
+        self.assertEqual(res['seed_library_count'], 1)
         self.assertEqual(res['seed_object_actions'], json.loads(receipt_path.read_text())['object_trace'])
 
         # Negative mismatch: report toolchain claims Darwin/arm64 or Linux/aarch64 on linux-x86_64 host.
@@ -981,6 +996,170 @@ class BackendTests(unittest.TestCase):
                 '--seed-backend', 'llvm', '--output-backend', 'llvm',
                 '--producer', str(self.root), '--output', str(self.root / 'bad-out'),
             ]))
+
+    def test_seed_library_count_dynamic_9_and_10_and_cross_split_compare(self):
+        import native as native_mod
+        import subprocess
+        # Verify real repo mlf-package.json closure gives 9 at #593 (0e29a2a7) and 10 at #595 (47a599a5).
+        repo = Path(__file__).resolve().parents[3]
+        self.assertEqual(native_mod.seed_library_manifests(bench, repo)[0], 10)
+        # Extract 0e29a2a7 (pre-#595) and 47a599a5 (#595) manifests to verify both closures when available.
+        for commit, expected in (('0e29a2a7', 9), ('47a599a5', 10)):
+            probe = subprocess.run(
+                ['git', '-C', str(repo), 'cat-file', '-e', f'{commit}^{{commit}}'],
+                capture_output=True,
+            )
+            if probe.returncode != 0:
+                continue
+            dest = self.root / f'manifests-{commit}'
+            dest.mkdir()
+            archive = subprocess.check_output(
+                ['git', '-C', str(repo), 'archive', commit, 'mlf-package.json', 'libraries']
+            )
+            import io as _io, tarfile
+            with tarfile.open(fileobj=_io.BytesIO(archive)) as tf:
+                tf.extractall(dest, filter='data')
+            count, paths = native_mod.seed_library_manifests(bench, dest)
+            self.assertEqual(count, expected, f'{commit} seed library closure')
+            self.assertEqual(len(paths), expected + 1)
+
+        # Cross-#595 compare report: base has 9-lib seed, head has 10-lib seed, frozen workload stays 9 libs / 10 crates.
+        for seed, output in ((audit.DIRECT, audit.DIRECT), (audit.LLVM, audit.LLVM)):
+            rep = fixture(self.root / f'cross-{seed}', seed, output,
+                          os_name='linux', machine='x86_64', compare=True)
+            if seed == audit.DIRECT:
+                _populate_side(rep, 'base', seed, output, 'linux-x86_64', 0)
+            rep['base_native_producer']['seed_library_count'] = 9
+            rep['base_native_producer']['seed_object_actions'] = objects(
+                '/seed-base-' + seed, '/emlf', seed, 2, target='linux-x86_64', libraries=9)
+            rep['native_producer']['seed_library_count'] = 10
+            rep['native_producer']['seed_object_actions'] = objects(
+                '/seed-head-' + seed, '/emlf', seed, 2, target='linux-x86_64', libraries=10)
+            matrix.validate(bench, rep, CONFIG)
+
+            # Negative: claiming 9 libs with a 10-lib seed trace must fail.
+            bad_count = deepcopy(rep)
+            bad_count['native_producer']['seed_library_count'] = 9
+            with self.subTest(seed=seed, case='count-9-on-10'), self.assertRaises(ValueError):
+                matrix.validate(bench, bad_count, CONFIG)
+
+            # Negative: claiming 10 libs with a 9-lib seed trace must fail.
+            bad_count2 = deepcopy(rep)
+            bad_count2['base_native_producer']['seed_library_count'] = 10
+            with self.subTest(seed=seed, case='count-10-on-9'), self.assertRaises(ValueError):
+                matrix.validate(bench, bad_count2, CONFIG)
+
+            # Negative: invalid seed_library_count types/values fail closed.
+            for bad_val in (True, False, 0, -1, '10', None):
+                bad_type = deepcopy(rep)
+                bad_type['native_producer']['seed_library_count'] = bad_val
+                with self.subTest(seed=seed, bad_val=bad_val), self.assertRaises(ValueError):
+                    matrix.validate(bench, bad_type, CONFIG)
+
+            # Negative: frozen split lane must STILL reject a 10-lib trace (frozen remains 9 libs!).
+            bad_frozen = deepcopy(rep)
+            bad_frozen['matrix']['rounds'][0]['head']['native_split']['object_actions'] = objects(
+                bad_frozen['matrix']['rounds'][0]['head']['native_split']['cold_dir'],
+                bad_frozen['native_producer']['tools']['emlf']['path'],
+                output, 1, target='linux-x86_64', libraries=10)
+            with self.subTest(seed=seed, case='frozen-10-rejected'), self.assertRaises(ValueError):
+                matrix.validate(bench, bad_frozen, CONFIG)
+
+        # Negative: seed_library_manifests rejects path escaping repo_root and conflicting aliases.
+        esc_repo = self.root / 'esc-repo'
+        (esc_repo / 'libraries/real').mkdir(parents=True)
+        outside = self.root / 'outside-lib'
+        outside.mkdir()
+        (outside / 'mlf-package.json').write_text('{"name":"esc","library":{"modules":{}}}')
+        (esc_repo / 'mlf-package.json').write_text(
+            '{"dependencies":{"esc":{"path":"../outside-lib"}},'
+            '"executables":{"emlf":{"dependencies":["esc"]},"mlfpkg":{"dependencies":["esc"]}}}')
+        with self.assertRaisesRegex(ValueError, 'escapes repository root'):
+            native_mod.seed_library_manifests(bench, esc_repo)
+
+        # Negative: seed_library_manifests rejects non-library dependency and non-dict dependencies.
+        bad_lib = self.root / 'bad-lib-repo'
+        (bad_lib / 'libraries/notlib').mkdir(parents=True)
+        (bad_lib / 'libraries/notlib/mlf-package.json').write_text('{"name":"notlib","dependencies":{}}')
+        (bad_lib / 'mlf-package.json').write_text(
+            '{"dependencies":{"notlib":{"path":"libraries/notlib"}},'
+            '"executables":{"emlf":{"dependencies":["notlib"]},"mlfpkg":{"dependencies":["notlib"]}}}')
+        with self.assertRaisesRegex(ValueError, 'not a valid library manifest'):
+            native_mod.seed_library_manifests(bench, bad_lib)
+        bad_deps = self.root / 'bad-deps-repo'
+        (bad_deps / 'libraries/liba').mkdir(parents=True)
+        (bad_deps / 'libraries/liba/mlf-package.json').write_text(
+            '{"name":"liba","library":{"modules":{}},"dependencies":[]}')
+        (bad_deps / 'mlf-package.json').write_text(
+            '{"dependencies":{"liba":{"path":"libraries/liba"}},'
+            '"executables":{"emlf":{"dependencies":["liba"]},"mlfpkg":{"dependencies":["liba"]}}}')
+        with self.assertRaisesRegex(ValueError, 'Invalid dependencies map'):
+            native_mod.seed_library_manifests(bench, bad_deps)
+
+    def test_prepare_native_producer_rejects_scheduler_library_mismatch(self):
+        import json
+        import native as native_mod
+        head = 'b' * 40
+        repo = (self.root / 'repo-sched').resolve()
+        (repo / 'runtime').mkdir(parents=True)
+        (repo / 'runtime/mlf_runtime.c').write_text('int x;\n')
+        (repo / 'tools/shared').mkdir(parents=True)
+        (repo / 'tools/shared/build_native_seed.py').write_text('# stub\n')
+        (repo / 'libraries/lib-0').mkdir(parents=True)
+        (repo / 'libraries/lib-0/mlf-package.json').write_text(json.dumps({
+            'format': 1, 'name': 'lib-0', 'version': '0.3.0',
+            'dependencies': {}, 'library': {'modules': {}},
+        }))
+        (repo / 'mlf-package.json').write_text(json.dumps({
+            'format': 1, 'name': 'stub', 'version': '0.3.0',
+            'dependencies': {'lib-0': {'path': 'libraries/lib-0'}},
+            'executables': {
+                'emlf': {'dependencies': ['lib-0']},
+                'mlfpkg': {'dependencies': ['lib-0']},
+            },
+        }))
+        producer = (self.root / 'producer-sched').resolve()
+        (producer / 'bin').mkdir(parents=True)
+        for rel in ('receipt.json', 'bin/emlf', 'bin/mlfpkg'):
+            (producer / rel).write_text(rel)
+        clang = (self.root / 'clang-sched').resolve()
+        clang.write_text('# clang\n')
+        setup_dir = self.root / 'setup-sched'
+        seed_bin = setup_dir / 'seed/bin'
+        stage_report = setup_dir / 'seed/build-report.json'
+        receipt_path = setup_dir / 'seed/bootstrap.json'
+
+        def fake_run(_bench, _label, _argv, **_kwargs):
+            seed_bin.mkdir(parents=True, exist_ok=True)
+            for name in ('emlf', 'mlfpkg', 'mlf-build-runner'):
+                (seed_bin / name).write_text(name)
+            stage_report.write_text(json.dumps({
+                'complete': True,
+                'toolchain': {'ncg': None},
+                'scheduler': [{'jobs': [{'kind': 'library'}, {'kind': 'library'}]}],
+                'commands': [],
+            }))
+            receipt_path.write_text(json.dumps({
+                'complete': True, 'source': head, 'backend': audit.LLVM,
+                'route': 'ghc-to-native', 'ncg': None,
+                'stage0': {'receipt': {'sha256': bench.sha256_file(producer / 'receipt.json')}},
+                'stage1': {
+                    'identity': native_mod.NATIVE_IDENTITY,
+                    'tools': {n: {'sha256': bench.sha256_file(seed_bin / n)} for n in ('emlf', 'mlfpkg')},
+                    'runner': {'sha256': bench.sha256_file(seed_bin / 'mlf-build-runner')},
+                    'report': {'path': str(stage_report), 'sha256': bench.sha256_file(stage_report)},
+                },
+            }))
+            return {'wall_seconds': 1.0}
+
+        with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+              mock.patch.object(bench, 'supported_native_cpu', return_value=True),
+              mock.patch.object(bench, 'git_output', return_value=head),
+              mock.patch.object(native_mod, '_run', side_effect=fake_run)):
+            with self.assertRaisesRegex(ValueError, 'scheduler library count mismatch: 2 != 1'):
+                native_mod.prepare_native_producer(
+                    bench, repo, producer, setup_dir, clang, deepcopy(CONFIG), 0,
+                    seed_backend=audit.LLVM, output_backend=audit.LLVM)
 
 
 if __name__ == '__main__':
