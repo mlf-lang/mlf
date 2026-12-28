@@ -10,6 +10,7 @@ import struct
 import json
 from pathlib import Path
 import resource
+import shutil
 import subprocess
 import tempfile
 
@@ -664,7 +665,7 @@ A.seed
 """
 
 
-def installed_links(scratch, compiler):
+def installed_links(scratch, compiler, producer):
     """The old reader supplies the code generation oracle for the same sources."""
     work = (scratch / 'installed').resolve()
     work.mkdir()
@@ -750,7 +751,80 @@ main = printInt value''', [api], 'Main')
     contract = json.loads((work / 'contract.json').read_bytes())
     tools.require(llvm and contract['status'] == 'eligible' and contract['crate_id'] == lib,
                   'missing installed provider contract')
-    return dict(llvm=expected[0], object=expected[1], library=digest(llvm).decode())
+    # The same resolver identity addresses distinct physical factories.
+    # Neither the library nor the caller may use the private identity worker.
+    def save(name, value):
+        return write(name, json.dumps(value, default=str))
+
+    def pin(path):
+        return dict(path=path, sha256=tools.sha(path))
+
+    isolated = write('isolated.plan', pack(['MLF-CRATE-LINK-2', pack(rows)]))
+    provider = write('provider.plan', pack(['MLF-CRATE-LINK-2', pack(rows[:-1])]))
+    invoke('llvm', '--interface', main, '--installed', isolated,
+           error=b'isolated link requires a native request')
+    args = ['library-llvm', api, '--installed', provider, '--native-request']
+    invoke(*args, save('table.json', dict(request, unfoldings='table.mlfu')),
+           error=b'cannot publish unfoldings')
+    direct = [dict(crate_id=lib, identity=request['identity'], workers=[])]
+    invoke(*args, save('direct.json', dict(request, direct_providers=direct)),
+           error=b'cannot use direct providers')
+    tools.require(not (work / 'table.mlfu').exists() and
+                  json.loads((work / 'contract.json').read_bytes()) == contract,
+                  'rejected request published output')
+    target = 'x86_64-unknown-linux-gnu'
+    obj = work / 'api.o'
+    invoke('library-object', '--object', obj, '--target', target, *args[1:], valid)
+    public = json.loads((work / 'contract.json').read_bytes())
+    abi = 'mlf-crate-boxed/3'
+    identity = digest((abi + '\n' + request['identity']).encode()).decode()
+    seed = next(r for r in contract['exports'] if 'seed' in r['key'])
+    tools.require(len(contract['exports']) == 2 and public['exports'] == [dict(seed, slot=0)]
+                  and public['identity'] == identity and public['export_abi'] == abi
+                  and 'direct_workers' not in public and 'direct_imports' not in public,
+                  'unexpected isolated factory layout')
+
+    clang = Path(shutil.which('clang')).resolve()
+    probe = subprocess.check_output([clang, '--target=' + target, '-S', '-x', 'c', '-',
+                                     '-emit-llvm', '-o', '-'], input=b'')
+    layout = probe.split(b'target datalayout = "')[1].split(b'"')[0].decode()
+    machine = save('target.json', dict(target_triple=target, data_layout=layout,
+                   primitive_abi=producer['primitive_abi'], runtime_abi=public['runtime_abi'],
+                   builtin_interface=producer['builtin_interface'], export_abi=abi,
+                   clang=pin(clang), compiler=pin(compiler)))
+    signatures = [dict(crate_id=key, sha256=tools.sha(path)) for key, path in
+                  [('mlf:builtin-shared-haskell-v1:16', work / 'builtin.mlfci'), (lib, api)]]
+
+    def consume(record, expected, error=None, **extra):
+        dep = dict(crate_id=lib, identity=request['identity'], interfaces=signatures,
+                   contract=pin(save('provider.json', record)), object=pin(obj),
+                   checked=pin(api.with_suffix('.mlfco')), **extra)
+        plan = save('deps.json', dict(format='MLF-PINNED-NATIVE-DEPENDENCIES-1',
+                    target_sha256=tools.sha(machine), dependencies=[dep]))
+        report = work / 'modes.json'
+        report.unlink(missing_ok=True)
+        req = save('program.json', dict(format=request['format'], kind='program',
+                   dependencies=plan, sha256=tools.sha(plan), target=machine, report=report))
+        path = work / 'program.o'
+        path.unlink(missing_ok=True)
+        invoke('object', '--object', path, '--target', target, '--interface', main,
+               '--installed', isolated, '--native-request', req, error=error)
+        if error:
+            tools.require(not path.exists() and not report.exists(), 'unexpected publication')
+            return
+        result = json.loads(report.read_bytes())
+        tools.require(path.stat().st_size and not result['direct_references']
+                      and result['selected'] == expected, 'wrong isolated provider selection')
+        return tools.sha(path)
+
+    linked = consume(public, [lib])
+    fallback = consume(contract, [])
+    tools.require(consume(dict(public, direct_workers=[]), []) == fallback
+                  and consume(dict(public, direct_imports=None), []) == fallback,
+                  'direct metadata bypassed the isolated ABI')
+    consume(public, [], b'cannot use unfoldings', unfoldings=None)
+    return dict(llvm=expected[0], object=expected[1], library=digest(llvm).decode(),
+                isolated=linked, fallback=fallback)
 
 
 def graph_artifacts(output, scratch, compiler, binaries):
@@ -1140,7 +1214,7 @@ def main():
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)
         results['plan'] = checked_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
-        results['installed'] = installed_links(Path(directory), receipt.parent / 'bin/emlf')
+        results['installed'] = installed_links(Path(directory), receipt.parent / 'bin/emlf', producer)
         results['graph'] = graph_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
         tools.require(images == {n: tools.sha(p) for n, p in binaries.items()}, 'changed fixture')
     authenticate_build(receipt, receipt.parent / 'bin', ROOT)

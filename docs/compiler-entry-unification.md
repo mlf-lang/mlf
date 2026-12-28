@@ -240,6 +240,31 @@ require downstream native code to be rebuilt. The default checked and
 incremental builds must not use these outputs as proof that another
 module can reuse code after a private change.
 
+### Isolated installed factories
+
+Use `MLF-CRATE-LINK-2` with the same rows and a `--native-request` for
+each library and program. Set the target's `export_abi` to
+`mlf-crate-boxed/3`. Keep the resolver's installation identity in the
+library request and the dependency row. Both sides derive the physical
+identity by hashing the UTF-8 bytes of the ABI string, one LF and the
+lowercase identity with SHA-256. The emitted contract records this new
+identity. Keep all input pins, including the object and contract, tied
+to the same implementation.
+
+This mode orders boxed slots by checked interface key. It numbers type
+variables separately for each binding. Restricted support retains its
+original permissions. Local helpers stay in the checked implementation
+and do not acquire factory slots. Omit direct providers, unfolding
+table inputs and table outputs. The compiler skips template discovery
+from checked objects too. A contract with direct workers, direct imports
+or a different ABI cannot supply native code.
+
+A matching checked object can still provide a fallback in the final
+program. Track all implementations used by that link. A private edit
+can change the provider's required imports or the final program even
+when downstream interfaces stay the same. The isolated plan does not
+enable incremental reuse or change the default artifact format.
+
 ### Recovering a checked output prefix
 
 The compiler's checked file writers take `PREFIX.lock` before using the

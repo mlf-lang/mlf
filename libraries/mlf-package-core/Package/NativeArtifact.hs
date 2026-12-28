@@ -319,11 +319,13 @@ validDirectImports importCount value =
         _ -> False
 
 validateContract :: String -> String -> String -> J.Json -> Either String J.Json
-validateContract runtime identity symbol contract = case contract of
+validateContract = validateContractFor NativeCrate.compatible
+
+validateContractFor scope runtime identity symbol contract = case contract of
   J.Object _ -> do
     let expected =
           [ ("format", crateFormat),
-            ("export_abi", exportAbi),
+            ("export_abi", NativeCrate.exportABI scope),
             ("runtime_abi", runtime),
             ("crate_id", identity),
             ("identity", symbol)
@@ -337,6 +339,8 @@ validateContract runtime identity symbol contract = case contract of
             expected
       )
       "native compiler contract identity or ABI mismatch"
+    S.ensure (S.not (NativeCrate.isIsolated scope && (J.has "direct_workers" contract || J.has "direct_imports" contract)))
+      "isolated native contract cannot use direct workers"
     case J.get "status" contract of
       J.String "eligible" ->
         S.ensure
@@ -547,7 +551,9 @@ activeTarget :: String -> String -> IO (Either String ())
 activeTarget = activeTargetFor Nothing
 
 activeTargetFor :: Maybe Target.Target -> String -> String -> IO (Either String ())
-activeTargetFor directTarget path expected = do
+activeTargetFor = activeTargetUsing NativeCrate.compatible
+
+activeTargetUsing scope directTarget path expected = do
   result <- pinnedJson path expected
   case S.bindEither
     result
@@ -568,7 +574,7 @@ activeTargetFor directTarget path expected = do
               [ ("runtime_abi", LLVM.runtimeAbi),
                 ("primitive_abi", Lexer.primitiveAbi),
                 ("builtin_interface", Lexer.builtinInterfaceVersion),
-                ("export_abi", exportAbi)
+                ("export_abi", NativeCrate.exportABI scope)
               ]
         S.ensure (S.all (\(key, value) -> J.equal (J.get key target) (J.str value)) abi) "pinned native target ABI mismatch"
         _ <- pinHash (J.get "clang" target)
@@ -704,16 +710,25 @@ verifyObject expectedTarget (path, expected) = do
         then ioReturn (Left ("native object SHA-256 mismatch: " ++ path))
         else checkProviderObject expectedTarget bytes size
 
+-- Requests and dependency rows carry the resolver's logical identity.
+-- The physical factory symbol is in a separate domain for each layout.
+factoryIdentity :: NativeCrate.Scope -> String -> IO String
+factoryIdentity scope key =
+  if NativeCrate.isIsolated scope && Release.validDigest key
+    then ioBind (byteArrayFromString (NativeCrate.exportABI scope ++ "\n" ++ key)) byteArrayDigest
+    else ioReturn key
+
 readProvider ::
+  NativeCrate.Scope ->
   Maybe Target.Target ->
   Either String () ->
   Map String Artifact.CrateInterface ->
   Map String (Either String String) ->
   (String, J.Json) ->
   IO Pinned
-readProvider expectedTarget target graph hashes (owner, row) = do
-  let symbol = S.either (\_ -> "") S.id (pinText "identity" row)
-      checked = if J.has "checked" row then S.either (\_ -> Nothing) Just (filePin (J.get "checked" row)) else Nothing
+readProvider scope expectedTarget target graph hashes (owner, row) = do
+  symbol <- factoryIdentity scope (S.either (\_ -> "") S.id (pinText "identity" row))
+  let checked = if J.has "checked" row then S.either (\_ -> Nothing) Just (filePin (J.get "checked" row)) else Nothing
       ownerInterfaceDigest = case S.find
         (\entry -> eqString (J.getText "crate_id" "" entry) owner)
         (J.values (J.get "interfaces" row)) of
@@ -737,7 +752,7 @@ readProvider expectedTarget target graph hashes (owner, row) = do
     Left message -> ioReturn (Left message)
     Right ((path, hash), object, _) -> do
       saved <- pinnedJson path hash
-      case S.bindEither saved (validateContract LLVM.runtimeAbi owner symbol) of
+      case S.bindEither saved (validateContractFor scope LLVM.runtimeAbi owner symbol) of
         Left message -> ioReturn (Left message)
         Right contract ->
           if S.not (J.equal (J.get "status" contract) (J.str "eligible"))
@@ -760,14 +775,14 @@ readPinnedPlanWith = readPinnedPlanFor Nothing
 readPinnedPlanFor = readPinnedPlanGuarded (\_ -> ioReturn ())
 
 readPinnedPlanGuarded protect directTarget headers =
-  readPinnedPlanUsing protect directTarget pinnedFiles (Artifact.decodeInterfaceSnapshot headers)
+  readPinnedPlanUsing NativeCrate.compatible protect directTarget pinnedFiles (Artifact.decodeInterfaceSnapshot headers)
 
 pinnedFiles fields row =
   S.mapMaybe
     (\field -> S.either (\_ -> Nothing) (S.compose Just S.fst) (filePin (J.get field row)))
     fields
 
-readPinnedPlanUsing protect directTarget inputs decode path digest target rows = do
+readPinnedPlanUsing scope protect directTarget inputs decode path digest target rows = do
   plan <- pinnedJson path digest
   let graph = Artifact.interfaceMap (S.map S.snd rows)
       parse value = do
@@ -778,11 +793,13 @@ readPinnedPlanUsing protect directTarget inputs decode path digest target rows =
           J.Array entries -> S.traverseEither (\row -> S.mapEither (\owner -> (owner, row)) (pinText "crate_id" row)) entries
           _ -> Left "expected pinned native dependency array"
         S.ensure (M.size (M.fromList compareString providers) == S.length providers) "duplicate pinned native dependency"
+        S.ensure (S.not (NativeCrate.isIsolated scope && S.any (S.compose (J.has "unfoldings") S.snd) providers))
+          "isolated native plan cannot use unfoldings"
         Right (targetHash, providers)
   case S.bindEither plan parse of
     Left message -> ioReturn (Left message)
     Right (targetHash, providers) -> do
-      current <- activeTargetFor directTarget target targetHash
+      current <- activeTargetUsing scope directTarget target targetHash
       let admit = do
             let fields :: [String]
                 fields = ["contract", "object", "unfoldings", "checked"]
@@ -792,11 +809,11 @@ readPinnedPlanUsing protect directTarget inputs decode path digest target rows =
                 required = S.bindEither current (\_ -> Artifact.dependencyClosure graph [] [] owners)
                 wanted = Set.fromList compareString (S.either (\_ -> []) (S.map Artifact.crateId) required)
             proofs <- S.mapM (headerProofUsing decode) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
-            admitted <- S.mapM (readProvider directTarget current graph (M.fromList compareString proofs)) providers
+            admitted <- S.mapM (readProvider scope directTarget current graph (M.fromList compareString proofs)) providers
             ioReturn (Right admitted)
       -- Legacy LLVM requests may fall back to checked dependencies when a
       -- target is unavailable. A direct object is tied to one target and
       -- cannot be emitted against an unauthenticated or incompatible plan.
       case current of
-        Left message -> if S.isJust directTarget then ioReturn (Left message) else admit
+        Left message -> if S.isJust directTarget || NativeCrate.isIsolated scope then ioReturn (Left message) else admit
         Right () -> admit

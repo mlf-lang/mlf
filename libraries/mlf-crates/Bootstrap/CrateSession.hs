@@ -2784,7 +2784,7 @@ loadInstalledObjects witness root inputs = AP.attempt (do
             Artifact.makeTransientOpenObject full [] (map (\(key,f,_) -> (key,f)) kept) >>= AP.need
         ioReturn (path,bytes,object)
   objects <- foldM (collect materialize) [] (zip rows (reverse verified))
-  ioReturn (reverse objects))
+  ioReturn (views,reverse objects))
 
 graphInterface spec rows prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances ownEntry reachByModule _) fragments contracts = do
   let modules = map Crate.compilationName resolved
