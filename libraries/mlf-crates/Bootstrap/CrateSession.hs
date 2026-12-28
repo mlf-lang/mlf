@@ -72,7 +72,9 @@ import qualified Bootstrap.ArtifactManifest as AM
 import qualified Bootstrap.ArtifactPair as AP
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactTypes as AT
+import qualified Bootstrap.BinaryCodec as Binary
 import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.GenerationImage as Image
 import qualified Bootstrap.ArtifactFinal as Final
 import qualified Bootstrap.ArtifactGroups as AG
 import qualified Bootstrap.ArtifactOwners as AO
@@ -109,6 +111,7 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.OpenFragment as Open
+import qualified Bootstrap.OutputTransaction as Transaction
 import qualified Bootstrap.QueryGraph as QueryGraph
 import qualified Bootstrap.Resolved as R
 import qualified Bootstrap.ST as ST
@@ -889,35 +892,11 @@ childPath :: String -> String -> String
 childPath parent leaf =
   if stringCodeAt parent (stringLength parent - 1) == 47 then parent ++ leaf else parent ++ "/" ++ leaf
 
--- Probe the leaf itself. fileExists follows links and cannot distinguish
--- dangling links, FIFOs or an inaccessible parent from absence.
 pathKind :: String -> IO (Either String String)
-pathKind path =
-  let failed = Left ("cannot inspect path: " ++ path)
-   in if Host.hasNul path 0
-        then ioReturn failed
-        else do
-          reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "path-kind", path])
-          ioReturn
-            ( case reply of
-                "0\0regular\0" -> Right "regular"
-                "0\0missing\0" -> Right "missing"
-                "0\0directory\0" -> Right "directory"
-                "0\0other\0" -> Right "other"
-                _ -> failed
-            )
+pathKind = Transaction.pathKind
 
--- Return the existing regular files for the physical input checks.
 plainOrAbsent :: String -> IO (Either String [String])
-plainOrAbsent path = do
-  kind <- pathKind path
-  let unsafe = Left ("unsafe crate output path: " ++ path)
-  case kind of
-    Right "missing" -> ioReturn (Right [])
-    Right "regular" -> do
-      actual <- canonicalPath path
-      ioReturn (if eqString actual path then Right [path] else unsafe)
-    _ -> ioReturn unsafe
+plainOrAbsent = Transaction.plainOrAbsent
 
 -- Inputs may themselves be symlinks. Keep the canonical name check for
 -- absent targets, then compare only existing files against the inputs.
@@ -1037,7 +1016,7 @@ distinctTargets windows left right = do
 -- Checked publication only writes suffixed files, never the bare PREFIX.
 -- Callers legitimately place a sibling directory (e.g. PREFIX/inference-cache)
 -- or an emitted object at bare PREFIX alongside PREFIX.{mlfco,mlfci,lock}.
-checkedFiles prefix = map (\suffix -> prefix ++ suffix) [".mlfco", ".mlfci", ".mlfco.new", ".mlfci.new", ".queries", ".query-profile"]
+checkedFiles prefix = map (\suffix -> prefix ++ suffix) (append [".mlfco", ".mlfci", ".mlfco.new", ".mlfci.new", ".queries", ".query-profile"] Transaction.reserved)
 
 reservedOutput :: Either String ()
 reservedOutput = Left "native object output would replace a compilation input or report (reserved crate lock)"
@@ -1122,7 +1101,11 @@ withOutputLock (OutputGuard locks _ outputs slot) prefix inputs use = do
                           collision <- overlapsInput windows (lockPath : files) (append previous (concat present)) inputs
                           separate <- distinctTargets windows (uniquePaths (lockPath : locks)) (append files outputs)
                           private <- distinctTargets windows qs (lockPath : files)
-                          if eqString current directory && not collision && separate && private then use target else unsafe
+                          if eqString current directory && not collision && separate && private
+                            then do
+                              Transaction.recover target
+                              use target
+                            else unsafe
           safe <- plainOrAbsent lockPath
           case safe of
             Right previous -> do
@@ -1214,7 +1197,7 @@ compileGraphSourcesWithMode readPins guard mode inputs makeObject planInputs ver
                     )
           )
 
-compileGraphSources (OutputGuard locks reservedChecked outputs slot) directory inputs makeObject planInputs verify spec interfaces prepared prefix = do
+withCheckedDirectory (OutputGuard locks reservedChecked outputs slot) directory inputs prefix planInputs use = do
   parent <- canonicalPath directory
   windows <- outputWindows
   let path = childPath parent ".lock"
@@ -1239,52 +1222,64 @@ compileGraphSources (OutputGuard locks reservedChecked outputs slot) directory i
     Nothing -> ioReturn unavailable
     Just lock ->
       runLockedQueries
-        (CrateGraph.openFileQueries directory)
+        parent
         lock
         planInputs
         id
-        ( \begin compiler -> do
+        ( \current compiler -> do
             -- A writer alias can appear while waiting for Q. Recheck
             -- inside withHeldLock, before opening the graph or publishing.
             distinct <- apartFrom [path] writers
-            if not distinct
+            resolved <- canonicalPath directory
+            if not (distinct && eqString current resolved)
               then ioReturn unavailable
               else do
                 rememberQ slot path
-                checkCrateGroups
-                  makeObject
-                  begin
-                  compiler
-                  verify
-                  spec
-                  interfaces
-                  prepared
-                  ( \object report session statistics outputStarted -> do
-                      written <- case planInputs of
-                        Nothing -> do
-                          result <- Artifact.writeObjectEither prefix object
-                          ioReturn (mapEither (\_ -> Nothing) result)
-                        Just _ -> do
-                          result <- Artifact.writeOpenObjectRetaining prefix object
-                          ioReturn (mapEither Just result)
-                      case written of
-                        Left message -> ioReturn (Left message)
-                        Right metadata -> do
-                          writeFile
-                            (prefix ++ ".queries")
-                            ( Query.reportJSON
-                                (specIdentity spec)
-                                (Artifact.semanticFingerprint (Artifact.objectInterface object))
-                                report
-                            )
-                          QueryGraph.elapsed statistics 4 outputStarted
-                          publishStarted <- QueryGraph.clock statistics
-                          published <- finishCheckedPublish session
-                          QueryGraph.elapsed statistics 5 publishStarted
-                          QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
-                          ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
-                  )
+                use current compiler
         )
+
+compileGraphSources guard directory inputs makeObject planInputs verify spec interfaces prepared prefix =
+  withCheckedDirectory
+    guard
+    directory
+    inputs
+    prefix
+    planInputs
+    ( \_ compiler ->
+        checkCrateGroups
+          makeObject
+          (CrateGraph.openFileQueries directory)
+          compiler
+          verify
+          spec
+          interfaces
+          prepared
+          ( \object report session statistics outputStarted -> do
+              written <- case planInputs of
+                Nothing -> do
+                  result <- Artifact.writeObjectEither prefix object
+                  ioReturn (mapEither (\_ -> Nothing) result)
+                Just _ -> do
+                  result <- Artifact.writeOpenObjectRetaining prefix object
+                  ioReturn (mapEither Just result)
+              case written of
+                Left message -> ioReturn (Left message)
+                Right metadata -> do
+                  writeFile
+                    (prefix ++ ".queries")
+                    ( Query.reportJSON
+                        (specIdentity spec)
+                        (Artifact.semanticFingerprint (Artifact.objectInterface object))
+                        report
+                    )
+                  QueryGraph.elapsed statistics 4 outputStarted
+                  publishStarted <- QueryGraph.clock statistics
+                  published <- finishCheckedPublish session
+                  QueryGraph.elapsed statistics 5 publishStarted
+                  QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
+                  ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
+          )
+    )
 
 auditPlanRoute crate input = case input of
   LoweredScript _ -> ioReturn ()
@@ -3748,3 +3743,393 @@ builtinLayout = do
         _ -> d
   lowered <- traverseEither (Classes.dictionaryDecl table) (M.elems table)
   Right (Artifact.sortData (map old ds),Artifact.sortClasses cs,Artifact.sortData (map old (append ds lowered)))
+
+-- All operations on the authority, and all generation snapshots, are
+-- private to the checked compiler. Call the locked operations in P, Q order.
+data GenerationAuthority = GenerationAuthority String
+
+-- The driver calls this only for eligible checked commands. The root
+-- must already exist. Never create trust from a directory under Q.
+discoverAuthority :: IO (Maybe GenerationAuthority)
+discoverAuthority = do
+  path <- getEnv "MLF_CHECKED_STORE"
+  if eqString path "" || Host.hasNul path 0
+    then ioReturn Nothing
+    else do
+      kind <- Transaction.pathKind path
+      case kind of
+        Right "directory" -> do
+          absolute <- canonicalPath path
+          ioReturn (if eqString path absolute then Just (GenerationAuthority absolute) else Nothing)
+        _ -> ioReturn Nothing
+
+authorityRoot (GenerationAuthority root) = root
+
+generationDigest text = do
+  digest <- byteArrayFromString text >>= byteArrayDigest
+  Transaction.check (QueryGraph.validHash digest) "generation digest"
+  ioReturn digest
+
+controlBase (GenerationAuthority root) prefix = do
+  key <- generationDigest prefix
+  ioReturn (root ++ "/checked-" ++ key)
+
+imageBase prefix q = do
+  key <- generationDigest prefix
+  ioReturn (q ++ "/checked-" ++ key)
+
+controlFiles store prefix = do
+  base <- controlBase store prefix
+  ioReturn [base ++ ".commit",base ++ ".intent"]
+
+imageFiles prefix q = do
+  base <- imageBase prefix q
+  ioReturn [base ++ ".0.mlfgen",base ++ ".1.mlfgen"]
+
+-- The only selector is one of two literal slots in the *current*
+-- locked Q. A control record is never interpreted as a pathname.
+generationSlot prefix q slot = do
+  Transaction.check (eqString slot "0" || eqString slot "1") "invalid generation slot"
+  base <- imageBase prefix q
+  ioReturn (base ++ "." ++ slot ++ ".mlfgen")
+
+hasGenerationFile path = do
+  paths <- Transaction.plainOrAbsent path >>= AP.need
+  ioReturn (not (null paths))
+
+requireSnapshot path expected = do
+  raw <- Storage.readRaw path >>= AP.need
+  same <- Storage.sameBytes raw expected
+  Transaction.check same ("generation file changed: " ++ path)
+
+stageBytes path raw = do
+  Storage.writeRaw path raw >>= AP.need
+  requireSnapshot path raw
+
+replaceSnapshot target bytes = Transaction.scratch (target ++ ".stage-") (\dir -> do
+  let file = dir ++ "/bytes"
+  _ <- Transaction.plainOrAbsent target >>= AP.need
+  stageBytes file bytes
+  Transaction.replace file target)
+
+-- The fence contains the digest of the intended commit. Installing it
+-- invalidates the old head before changing the public CO. A failed
+-- report or commit cannot reactivate an earlier pin after deletion of
+-- either formal output. A previous candidate must still compare its pin
+-- after both locks are acquired, even after two rotations of the slot.
+data GenerationHead = GenerationHead String String String String String String String
+
+generationVersion :: String
+generationVersion = "MLF-CHECKED-1"
+
+generationHeader owner address slot epoch local inputs blob =
+  Separate.pack [generationVersion,owner,address,slot,epoch,local,inputs,blob]
+
+controlLimit :: Int
+controlLimit = 8388608
+
+-- The fixed, small ASCII header is followed by one opaque text hint.
+-- The hint is authenticated by the pin and decoded only by the driver.
+controlBytes descriptor hint = do
+  Transaction.check (stringUtf8Length descriptor <= 512 && stringUtf8Length hint <= controlLimit - 520) "generation control limit"
+  byteArrayFromString (Separate.pack [descriptor] ++ hint)
+
+-- The size probe and byte read use one open file. A malformed regular
+-- file can be replaced by a checked rebuild. Open, read and close errors
+-- must not get folded into that branch.
+readControl path bound = do
+  (message,(handle,size)) <- openByteReaderOrError path 9223372036854775807
+  Transaction.check (eqString message "") ("cannot open generation record: " ++ path)
+  (problem,raw) <- readByteRangeOrError handle 0 (if size > bound then 0 else size)
+  closed <- closeByteHandleOrError handle
+  Transaction.check (eqString problem "" && eqString closed "") ("cannot read generation record: " ++ path)
+  ioReturn (if size > bound then Nothing else Just raw)
+
+scanGenerationHead store prefix = do
+  base <- controlBase store prefix
+  let committed = base ++ ".commit"
+      intent = base ++ ".intent"
+  exists <- hasGenerationFile committed
+  fenced <- hasGenerationFile intent
+  if not exists
+    then ioReturn ("",Right Nothing)
+    else do
+      raw <- readControl committed controlLimit
+      case raw of
+        Nothing -> ioReturn ("",Left "oversized generation control")
+        Just bytes -> do
+          -- Track the physical record even after an interrupted handoff.
+          -- The new intent must never authorize this record by itself.
+          pin <- byteArrayDigest bytes
+          Transaction.check (QueryGraph.validHash pin) "cannot identify previous generation"
+          if not fenced
+            then ioReturn (pin,Right Nothing)
+            else do
+              ticket <- readControl intent 64
+              case ticket of
+                Nothing -> ioReturn (pin,Left "oversized generation control")
+                Just expected -> do
+                  owner <- generationDigest prefix
+                  value <- AP.attempt (decodeGenerationHead owner bytes pin expected)
+                  ioReturn (pin,value)
+
+decodeGenerationHead expected raw pin ticket = do
+  let bad = "damaged generation control"
+  actual <- Binary.strictUtf8 64 ticket >>= AP.need
+  Transaction.check (QueryGraph.validHash actual && QueryGraph.validHash pin) bad
+  if not (eqString actual pin)
+    then ioReturn Nothing
+    else do
+      text <- Binary.strictUtf8 controlLimit raw >>= AP.need
+      let colon = Separate.digitEnd text 0
+      Transaction.check (colon > 0 && colon <= 3 && colon < stringLength text && stringCodeAt text colon == 58) bad
+      let n = readInt (stringSlice text 0 colon)
+          start = colon + 1
+          end = start + n
+      Transaction.check (n > 0 && n <= 512 && end <= stringLength text) bad
+      let descriptor = stringSlice text start n
+          hint = stringSlice text end (stringLength text - end)
+      case Separate.unpack descriptor of
+        Right [tag,owner,address,slot,epoch,local,inputs,blob] -> do
+          Transaction.check (eqString owner expected && QueryGraph.validHash address && QueryGraph.validHash local && QueryGraph.validHash inputs
+            && (eqString slot "0" || eqString slot "1") && QueryGraph.validHash epoch) bad
+          if eqString tag generationVersion
+            then ioReturn (Just (GenerationHead pin address slot local inputs descriptor hint))
+            else ioReturn Nothing
+        _ -> AP.need (Left bad)
+
+-- This is an unlocked hint. Neither it nor an old, syntactically valid
+-- commit is a receipt for current inputs.
+generationCandidate guard inputs store prefix directory local = do
+  exists <- directoryExists directory
+  if not exists
+    then ioReturn (Right Nothing)
+    else do
+      q <- canonicalPath directory
+      _ <- generationTargets guard inputs prefix q store
+      (_,scanned) <- scanGenerationHead store prefix
+      key <- generationDigest local
+      let match result = case result of
+            Just (GenerationHead pin _ _ recorded _ _ hint) -> if eqString key recorded then Just (pin,hint) else Nothing
+            Nothing -> Nothing
+      ioReturn (mapEither match scanned)
+
+-- Reopening is a write-side check. A mismatch here is terminal.
+checkMirror path expected = do
+  exists <- hasGenerationFile path
+  if exists then requireSnapshot path expected else ioReturn ()
+  ioReturn exists
+
+-- Only the bounded-content checks here may request a cold rebuild.
+-- Preserve open, read and close errors for the owner of the lock.
+matchesMirror path expected = do
+  exists <- hasGenerationFile path
+  if not exists
+    then ioReturn True
+    else do
+      size <- lengthByteArray expected
+      found <- readControl path size
+      case found of
+        Nothing -> ioReturn False
+        Just bytes -> Storage.sameBytes bytes expected
+
+verifyGeneration guard paths store prefix q local expected pin = do
+  _ <- generationTargets guard paths prefix q store
+  (_,scanned) <- scanGenerationHead store prefix
+  case scanned of
+    Left message -> ioReturn (Left message)
+    Right Nothing -> ioReturn (Right Nothing)
+    Right (Just (GenerationHead current owner slot context inputs descriptor _)) -> do
+      address <- generationDigest q
+      source <- generationDigest local
+      key <- generationDigest expected
+      if not (eqString current pin && eqString owner address && eqString context source && eqString inputs key)
+        then ioReturn (Right Nothing)
+        else do
+          file <- generationSlot prefix q slot
+          exists <- hasGenerationFile file
+          raw <- if exists then readControl file Storage.maxBytes else ioReturn Nothing
+          case (raw,Separate.unpack descriptor) of
+            (Nothing,_) -> ioReturn (Left "missing or oversized generation image")
+            (Just bytes,Right [_,p,_,_,epoch,_,_,blob]) -> do
+              let identity = generationHeader p address slot epoch context inputs ""
+              decoded <- AP.attempt (Image.open identity blob bytes)
+              case decoded of
+                Left message -> ioReturn (Left message)
+                Right result@(ci,co,_,_) -> do
+                  ciOk <- matchesMirror (prefix ++ ".mlfci") ci
+                  coOk <- matchesMirror (prefix ++ ".mlfco") co
+                  ioReturn (if ciOk && coOk then Right (Just result) else Left "generation mirror changed")
+            _ -> ioReturn (Left "damaged generation control")
+
+-- Return the actual work at the two existing mirror paths. A missing
+-- file can be filled independently when the other one already matches.
+-- Never replace an unexpected pair with a cached one.
+restoreGeneration guard inputs store prefix q ci co report = do
+  _ <- generationTargets guard inputs prefix q store
+  let object = prefix ++ ".mlfco"
+      interface = prefix ++ ".mlfci"
+      path = prefix ++ ".queries"
+  started <- Host.phaseClock
+  first <- checkMirror object co
+  second <- checkMirror interface ci
+  checked <- Host.phaseClock
+  let count = length (filter id [first,second])
+  case (first,second) of
+    (False,False) -> Transaction.install prefix ci co
+    (False,True) -> replaceSnapshot object co
+    (True,False) -> replaceSnapshot interface ci
+    _ -> ioReturn ()
+  bytes <- byteArrayFromString report
+  replaceSnapshot path bytes
+  requireSnapshot object co
+  requireSnapshot interface ci
+  requireSnapshot path bytes
+  finished <- Host.phaseClock
+  ioReturn ((count,(checked - started) * 1000),(2 - count,(finished - checked) * 1000))
+
+-- Use the regular checked writer, including its independent admission
+-- of the exact serialized interface. No paths supplied by cached data
+-- are used when extracting this row.
+encodeGenerationPair dir prefix object = do
+  let path = dir ++ "/unit"
+  result <- Artifact.writeOpenObjectRetaining path object >>= AP.need
+  case result of
+    Artifact.PublishedMetadata ci admitted -> do
+      iface <- AP.need admitted
+      Transaction.check (Artifact.sameAdmittedInterface iface (Artifact.objectInterface object)) "generation interface changed"
+      co <- case object of
+        Artifact.OpenCrateObject _ package -> AP.need (Open.packageBytesChecked package)
+        _ -> AP.need (Left "generation requires open object")
+      requireSnapshot (path ++ ".mlfci") ci
+      requireSnapshot (path ++ ".mlfco") co
+      physical <- byteArrayDigest co
+      Transaction.check (eqString physical (Artifact.crateObjectFingerprint iface)) "generation object digest"
+      metadata <- Artifact.openMetadata iface >>= AP.need
+      size <- lengthByteArray ci
+      digest <- byteArrayDigest ci
+      let edges = Separate.pack (map Artifact.encodeDependency (Artifact.crateDependencies iface))
+          row = Separate.pack [Artifact.crateId iface,Artifact.semanticFingerprint iface,metadata,prefix ++ ".mlfci",showInt size,digest,edges]
+      ioReturn (ci,co,row)
+
+-- Prepare data only. This function has no authority to write a head,
+-- install outputs or mint a checked receipt. Only CrateSession's private
+-- checked producer publishes, under P and Q after checking fresh inputs.
+prepareGeneration :: GenerationAuthority -> String -> String -> String -> String -> String -> Artifact.CrateObject -> String -> QueryGraph.Session -> IO (String,ByteArray,ByteArray,ByteArray,ByteArray)
+prepareGeneration store prefix q local expected hint object groups session =
+  Transaction.scratch (prefix ++ ".seal-") (\dir -> do
+    (ci,co,row) <- encodeGenerationPair dir prefix object
+    -- Only invalid content or an absent/mismatched head means neither
+    -- slot is active. Unsafe paths and failed reads abort publication.
+    (last,scanned) <- scanGenerationHead store prefix
+    let prior = either (\_ -> Nothing) id scanned
+    let slot = case prior of
+          Just (GenerationHead _ _ "0" _ _ _ _) -> "1"
+          _ -> "0"
+        nonce = stringSlice dir (stringLength dir - 12) 12
+    epoch <- generationDigest (Separate.pack [last,nonce])
+    file <- generationSlot prefix q slot
+    owner <- generationDigest prefix
+    address <- generationDigest q
+    context <- generationDigest local
+    input <- generationDigest expected
+    let descriptor = generationHeader owner address slot epoch context input
+    bytes <- Image.pack (descriptor "") ci co row groups session
+    blob <- Transaction.stamp bytes
+    record <- controlBytes (descriptor blob) hint
+    next <- byteArrayDigest record
+    Transaction.check (QueryGraph.validHash next && not (eqString next last)) "repeated generation pin"
+    ioReturn (file,bytes,record,ci,co))
+
+-- A public file above the transaction bound cannot be journalled.
+-- Report that as an output error before invalidating a usable head.
+checkRollbackSize path = do
+  exists <- hasGenerationFile path
+  if exists
+    then do
+      (message,(handle,_)) <- openByteReaderOrError path Storage.maxBytes
+      Transaction.check (eqString message "") ("cannot snapshot checked output: " ++ path)
+      closed <- closeByteHandleOrError handle
+      Transaction.check (eqString closed "") ("cannot close checked output: " ++ path)
+    else ioReturn ()
+
+-- Invalidate the previous head before the public pair can change.
+stageGeneration ::
+  GenerationAuthority -> String -> String -> String -> String -> String ->
+  Artifact.CrateObject -> String -> QueryGraph.Session -> String ->
+  (ByteArray -> IO ()) -> IO Bool -> IO (String,ByteArray)
+stageGeneration store prefix q local expected hint object groups session report fence current = do
+  (file,image,record,ci,co) <- prepareGeneration store prefix q local expected hint object groups session
+  let reportPath = prefix ++ ".queries"
+      stable = do
+        ok <- current
+        Transaction.check ok "checked inputs changed during generation publication"
+  text <- byteArrayFromString report
+  pin <- byteArrayDigest record
+  Transaction.check (QueryGraph.validHash pin) "generation record digest"
+  checkRollbackSize (prefix ++ ".mlfci")
+  checkRollbackSize (prefix ++ ".mlfco")
+  replaceSnapshot file image
+  stable
+  intent <- byteArrayFromString pin
+  fence intent
+  base <- controlBase store prefix
+  requireSnapshot (base ++ ".intent") intent
+  Transaction.install prefix ci co
+  replaceSnapshot reportPath text
+  requireSnapshot reportPath text
+  requireSnapshot (prefix ++ ".mlfco") co
+  requireSnapshot (prefix ++ ".mlfci") ci
+  requireSnapshot file image
+  requireSnapshot (base ++ ".intent") intent
+  stable
+  ioReturn (pin,record)
+
+-- Only a checked compilation may construct this value. Only this module
+-- can name the internal publication state.
+data SealedGeneration = SealedGeneration String String String Artifact.CrateObject String QueryGraph.Session String
+
+-- The caller holds P then Q. Check every new leaf before opening any
+-- of them, including the control record used for the final rename.
+generationTargets (OutputGuard locks reserved outputs slot) inputs prefix q store = do
+  controls <- controlFiles store prefix
+  images <- imageFiles prefix q
+  windows <- outputWindows
+  known <- resolvedQs slot
+  let private = append controls images
+      checked = append (checkedFiles prefix) reserved
+      held = (prefix ++ ".lock") : childPath q ".lock" : append known locks
+      protected = append held (append checked outputs)
+      root = authorityRoot store
+      separator code = code == 47 || (windows && code == 92)
+      within base path =
+        let n = stringLength base
+         in n > 0 && stringLength path >= n && sameTargetName windows base (stringSlice path 0 n)
+              && (stringLength path == n || separator (stringCodeAt base (n - 1)) || separator (stringCodeAt path n))
+      safe paths = case paths of
+        [] -> ioReturn True
+        path : rest -> do
+          ok <- distinctTargets windows [path] rest
+          if ok then safe rest else ioReturn False
+  _ <- AP.need (outputParts windows root)
+  _ <- AP.need (outputParts windows q)
+  targets <- mapM (coldTargetPath windows) (append inputs protected)
+  Transaction.check (not (within q root || any (within root) targets)) "checked store must be a dedicated directory"
+  leaves <- mapM plainOrAbsent private
+  existing <- AP.need (sequenceEither leaves)
+  separate <- distinctTargets windows private protected
+  distinct <- safe private
+  overlap <- overlapsInput windows private (concat existing) inputs
+  Transaction.check (separate && distinct && not overlap) "unsafe checked generation path"
+  case controls of
+    [commit,intent] -> ioReturn (commit,intent)
+    _ -> AP.need (Left "invalid generation control paths")
+
+-- The public CI rename, the trusted commit rename, and the return
+-- from the enclosing locks are three different milestones.
+publishCheckedGeneration guard inputs store prefix q current (SealedGeneration local expected hint object basis session report) =
+  AP.attempt (do
+    (commit,intent) <- generationTargets guard inputs prefix q store
+    (pin,record) <- stageGeneration store prefix q local expected hint object basis session report (replaceSnapshot intent) current
+    replaceSnapshot commit record
+    ioReturn pin)

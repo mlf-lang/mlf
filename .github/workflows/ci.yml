@@ -757,6 +757,10 @@ jobs:
         if: matrix.optimizer_shard == 'graphs'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 2400 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 2048 --disk-free-mib 4096 .mlf-build/artifact-pairs-guard python3 -B tools/testing/run.py --inherit-process-group artifact-pairs -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/artifact-pairs-guard/results
+      - name: Check generation publication and interrupted output recovery
+        if: matrix.optimizer_shard == 'graphs'
+        run: |
+          python3 -B tools/shared/resource_watchdog.py --seconds 600 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 1024 --disk-free-mib 4096 .mlf-build/checked-generations-guard python3 -B tools/testing/run.py --inherit-process-group checked-generations -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/checked-generations-guard/results
       - name: Build the default installed standard library
         if: matrix.optimizer_shard == 'stdlib'
         run: |
@@ -838,6 +842,9 @@ jobs:
             .mlf-build/shared-ghc/ghc-info.txt
             .mlf-build/shared-ghc/builtin-verification/
             .mlf-build/builtin-generation-guard/
+            .mlf-build/checked-generations-guard/bounded-receipt.json
+            .mlf-build/checked-generations-guard/build.log
+            .mlf-build/checked-generations-guard/results/receipt.json
             .mlf-build/artifact-pairs-guard/bounded-receipt.json
             .mlf-build/artifact-pairs-guard/build.log
             .mlf-build/artifact-pairs-guard/results/**/*.json
