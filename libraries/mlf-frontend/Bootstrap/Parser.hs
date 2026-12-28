@@ -5179,6 +5179,13 @@ lookupSharedFixity (SInfixItem op isCon _) =
       Just f -> Right f
       Nothing -> Left ("operator is outside shared-haskell-v1: " ++ op)
 
+-- Only pending operators need a frame. Reduce a completed operand before
+-- consuming the next item, keeping lookahead and section boundaries intact.
+data InfixPending
+  = InfixDone
+  | InfixNegate Fixity InfixPending
+  | InfixBinary Fixity SExpr InfixPending
+
 resolveInfixChainWith ::
   Bool ->
   (SInfixItem -> Either String Fixity) ->
@@ -5188,35 +5195,47 @@ resolveInfixChainWith ::
   SExpr ->
   [(SInfixItem, SExpr)] ->
   Either String (SExpr, Maybe Fixity, [(SInfixItem, SExpr)])
-resolveInfixChainWith allowUnaryNeg lookupFixity itemExpr resolveSub =
-  let headStep enclosing first rest =
+resolveInfixChainWith allowUnaryNeg lookupFixity itemExpr resolveSub initial firstHead items =
+  let headStep pending enclosing first rest =
         case first of
           SUnaryNeg inner ->
             if not allowUnaryNeg
               then Left "unary negation is outside shared-haskell-v1"
               else
                 if precedence enclosing < 6
-                  then do
-                    (value, _, remaining) <- headStep (InfixLeft 6) inner rest
-                    tailStep enclosing (negateOperand value) (Just (InfixLeft 6)) remaining
+                  then headStep (InfixNegate enclosing pending) (InfixLeft 6) inner rest
                   else Left "prefix minus requires parentheses after this operator"
-          _ ->
-            do
-              first' <- resolveSub first
-              tailStep enclosing first' Nothing rest
-      tailStep enclosing left topFixity rest =
-        case rest of
-          [] -> Right (left, topFixity, [])
-          (item, nextHead) : more ->
-            do
-              fixity <- lookupFixity item
-              shift <- bindsToRight enclosing fixity
-              if shift
-                then do
-                  (right, _, after) <- headStep fixity nextHead more
-                  tailStep enclosing (SApp (SApp (itemExpr item) left) right) (Just fixity) after
-                else Right (left, topFixity, rest)
-   in headStep
+          _ -> case resolveSub first of
+            Left message -> Left message
+            Right value -> case rest of
+              [] -> finish pending enclosing value
+              (item, nextHead) : more -> case lookupFixity item of
+                Left message -> Left message
+                Right fixity -> shift pending enclosing value Nothing item fixity nextHead more rest
+      shift pending enclosing left top item fixity nextHead more rest =
+        case bindsToRight enclosing fixity of
+          Left message -> Left message
+          Right True ->
+            let operator = SApp (itemExpr item) left
+                frame = InfixBinary enclosing operator pending
+             in seq operator (seq frame (headStep frame fixity nextHead more))
+          Right False -> case pending of
+            InfixDone -> Right (left, top, rest)
+            InfixNegate outer prior ->
+              shift prior outer (negateOperand left) (Just enclosing) item fixity nextHead more rest
+            InfixBinary outer operator prior ->
+              let applied = SApp operator left
+               in seq applied (shift prior outer applied (Just enclosing) item fixity nextHead more rest)
+      finish pending enclosing value = case pending of
+        InfixDone -> Right (value, Nothing, [])
+        InfixNegate outer prior -> restore prior enclosing outer (negateOperand value)
+        InfixBinary outer operator prior ->
+          let applied = SApp operator value
+           in seq applied (restore prior enclosing outer applied)
+      restore prior fixity outer result = case prior of
+        InfixDone -> Right (result, Just fixity, [])
+        _ -> finish prior outer result
+   in headStep InfixDone initial firstHead items
 
 checkLeftSectionTop :: Fixity -> Maybe Fixity -> Either String ()
 checkLeftSectionTop secFixity mTop =

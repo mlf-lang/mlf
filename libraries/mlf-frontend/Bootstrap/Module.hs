@@ -2351,6 +2351,30 @@ resolveFixityExpr env entityFixities expression =
           )
           (local, pending)
           names
+      -- A lambda resets pending declarations. Defer building the local
+      -- fixity map until an operator actually inspects it, then extend it
+      -- strictly in lexical order. Reuse the input on unchanged leaves.
+      parameterScope local expr = case expr of
+        SLam n _ b ->
+          -- An immediately shadowed default cannot affect the body.
+          let shadowed = case b of
+                SLam m _ _ -> eqString n m
+                _ -> False
+           in if shadowed
+                then parameterScope local b
+                else let next = insertDefault local n in seq next (parameterScope next b)
+        _ -> local
+      restore expr value = case expr of
+        SLam n a b -> SLam n a (restore b value)
+        _ -> value
+      parameters local root expr = case expr of
+        SLam _ _ b -> parameters local root b
+        SVar _ -> Right root
+        SIntLit _ -> Right root
+        SConstructor _ -> Right root
+        _ -> case walk (parameterScope local root) M.empty expr of
+          Left message -> Left message
+          Right value -> Right (restore root value)
       walk local pending expr =
         let sub = walk local M.empty
             parseInfixHead =
@@ -2385,10 +2409,12 @@ resolveFixityExpr env entityFixities expression =
                           defs
                       body' <- walk local' pending' body
                       Right (SLetRec defs' body')
-              SLam n a b ->
-                do
-                  b' <- walk (insertDefault local n) M.empty b
-                  Right (SLam n a b')
+              SLam n a b -> case b of
+                SLam _ _ _ -> parameters local expr b
+                SVar _ -> Right expr
+                SIntLit _ -> Right expr
+                SConstructor _ -> Right expr
+                _ -> mapEither (SLam n a) (walk (insertDefault local n) M.empty b)
               SApp f a ->
                 do
                   f' <- sub f
@@ -2625,6 +2651,37 @@ resolveBound bindings env names expression =
 
 resolveBoundUsing = resolveBoundUsingWith emptyFrontendContext
 
+-- Allocate slots in source order. Pending parameters only carry the
+-- resolved annotation and binder. Materialize a lexical environment on
+-- demand, so an unused prefix never forces its keys or the outer scope.
+data ResolvedParameters = NoParameters | MoreParameters Binder (Maybe SAnnotation) ResolvedParameters
+
+resolveParameters ctx bindings env walk bound root =
+  Fresh.Fresh
+    ( \start used ->
+        let scope index local term = case term of
+              SLam n _ body ->
+                let next = M.insert compareString n (Binder (V.fromInt index) n) local
+                    following = index + 1
+                 in seq next (seq following (scope following next body))
+              _ -> local
+            restore frames body = case frames of
+              NoParameters -> body
+              MoreParameters b a rest ->
+                let value = R.Lam b a body in seq value (restore rest value)
+            loop frames index term = case term of
+              SLam n a body -> case resolveOptionalAnnotationIn ctx Set.empty bindings env a of
+                Left message -> Left message
+                Right ann ->
+                  let next = advanceIdentity index 1
+                      more = MoreParameters (Binder (V.fromInt index) n) ann frames
+                   in seq next (loop more next body)
+              _ -> case Fresh.runFreshState (walk (scope start bound root) term) index used of
+                Left message -> Left message
+                Right (value, next, names) -> Right (restore frames value, next, names)
+         in loop NoParameters start root
+    )
+
 resolveBoundUsingWith ctx application bindings env bound expression =
   let walk = resolveBoundUsingWith ctx application bindings env
       child = walk bound
@@ -2666,10 +2723,7 @@ resolveBoundUsingWith ctx application bindings env bound expression =
         SStringLit s -> return (R.StringLit s)
         SBoolLit b -> return (R.BoolLit b)
         SPrimitive p -> return (R.Prim p)
-        SLam n a b -> do
-          ty <- Fresh.freshLift (resolveOptionalAnnotationIn ctx Set.empty bindings env a)
-          binder <- newBinder n
-          fmap (R.Lam binder ty) (walk (extendBinders bound [binder]) b)
+        SLam _ _ _ -> resolveParameters ctx bindings env walk bound expression
         SApp a b -> application child a b
         SApplyDictionaries _ _ -> Fresh.freshFail "dictionary applications are reserved for class translation"
         SBindDictionaries _ _ -> Fresh.freshFail "dictionary binders are reserved for class translation"

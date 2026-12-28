@@ -30,10 +30,8 @@ freeNamesOnto = occurrences False
 occurrences includeBinders allowed root suffix =
   let go bound term rest =
         let visit = go bound
-            emit n pending =
-              if (includeBinders || not (IS.member (X.nameId n) bound)) && allowed n
-                then n : pending
-                else pending
+            visible n = (includeBinders || not (IS.member (X.nameId n) bound)) && allowed n
+            emit n pending = if visible n then n : pending else pending
             binders ns pending = if includeBinders then append ns pending else pending
             under ns =
               if includeBinders
@@ -43,8 +41,29 @@ occurrences includeBinders allowed root suffix =
                    in go inner
          in case term of
               XVarTerm n -> emit n rest
-              XAbs n _ body -> binders [n] (under [n] body rest)
-              XApp f a -> visit f (visit a rest)
+              -- Delay the whole mask until a name needs it. A literal
+              -- body must not demand any of the binder identities.
+              XAbs n _ body ->
+                if includeBinders
+                  then n : visit body rest
+                  else
+                    let extend scope value = case value of
+                          XAbs name _ inner ->
+                            let next = IS.insert (X.nameId name) scope in seq next (extend next inner)
+                          _ -> scope
+                        skip value = case value of
+                          XAbs _ _ inner -> skip inner
+                          _ -> go (extend bound term) value rest
+                     in skip body
+              XApp f a -> case f of
+                XVarTerm n -> if visible n then n : visit a rest else go bound a rest
+                XIntTerm _ -> visit a rest
+                XDoubleTerm _ -> visit a rest
+                XBoolTerm _ -> visit a rest
+                XStringTerm _ -> visit a rest
+                XPrimitive _ _ -> visit a rest
+                XConstructor _ _ -> visit a rest
+                _ -> visit f (visit a rest)
               XTypeAbs _ _ body -> visit body rest
               XTypeApp body _ -> visit body rest
               XProjection rows selected -> if includeBinders then append (map (\(n, _, _) -> n) rows) (selected : rest) else rest

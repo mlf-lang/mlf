@@ -2711,6 +2711,24 @@ resolvedLetPolicy policy = case policy of
   GroundSingleUseLets -> GroundGeneralizeLets
   _ -> policy
 
+-- The first two operands own specialized binding paths. Peel only
+-- later operands and consume them in their original order.
+groundApplicationPrefix rescan context globals names state term pending = case term of
+  SApp op@(SApp (SApp _ _) _) operand ->
+    let rest = operand : pending
+     in seq rest (groundApplicationPrefix rescan context globals names state op rest)
+  _ -> groundMoreOperands context globals names (groundInferApplication rescan context globals names state term) pending
+
+groundMoreOperands context globals names result pending = case pending of
+  [] -> result
+  operand : rest -> case result of
+    Left message -> Left message
+    Right (function, functionType, next) ->
+      case groundInferIn context globals names next operand of
+        Left message -> Left message
+        Right (argument, argumentType, following) ->
+          groundMoreOperands context globals names (groundApplyCall function functionType argument argumentType following) rest
+
 groundInferWith inspect context localLets datatypes givens select globals names state expression = case expression of
   SLocalUse (Binder i _) -> groundUse state (IM.lookup (V.toInt i) (groundLocalSlots context))
   SLocalLambda binder annotation body ->
@@ -2728,22 +2746,8 @@ groundInferWith inspect context localLets datatypes givens select globals names 
   SGlobal identity _ -> groundUse state (M.lookup compareInt (V.toInt identity) globals)
   SDeclScope [identity] (SLam name annotation body) -> groundLambda context globals names state (Just identity) name annotation body
   SLam name annotation body -> groundLambda context globals names state Nothing name annotation body
-  SLocalLet binder@(Binder i hint) rhs body ->
-    groundLetIn
-      (Just binder)
-      ( case Desugar.localUsesWith True (V.toInt i) body of
-          [_] -> not (null (Desugar.localUsesWith False (V.toInt i) body))
-          _ -> False
-      )
-      context
-      (resolvedLetPolicy localLets)
-      globals
-      names
-      state
-      Nothing
-      hint
-      rhs
-      body
+  SLocalLet binder rhs body ->
+    groundResolvedLet GroundLetEnd context localLets (groundLocalLets context) globals names state binder rhs body
   SDeclScope [identity] (SLet name rhs body) -> groundLet context localLets globals names state (Just identity) name rhs body
   SLet name rhs body -> groundLet context localLets globals names state Nothing name rhs body
   SLocalRec [(binder, InferRecursive, value)] body ->
@@ -2755,7 +2759,7 @@ groundInferWith inspect context localLets datatypes givens select globals names 
   SBindDictionaries parameters body -> do
     ensure (not (null parameters)) "missing inferred dictionary binders"
     groundInferIn context globals names state (foldr (\name -> SLam name Nothing) body parameters)
-  SApplyDictionaries function arguments -> let head = referenceExpr function in groundInferApplication inspect context globals names state (foldlStrict SApp head (map SVar arguments))
+  SApplyDictionaries function arguments -> let head = referenceExpr function in groundInferApplication inspect context globals names state (foldlStrict (\fn n -> SApp fn (SVar n)) head arguments)
   SApp f a ->
     let apply = groundApplyCall
         ordinary = ordinaryOn a
@@ -2820,6 +2824,7 @@ groundInferWith inspect context localLets datatypes givens select globals names 
           SApp operator operand -> case operator of
             SGlobal i _ -> pair (M.lookup compareInt (V.toInt i) globals) operand
             SVar name -> pair (M.lookup compareString name names) operand
+            SApp _ _ -> groundApplicationPrefix rescan context globals names state f [a]
             _ -> ordinary (groundInferApplication rescan context globals names state f)
           _ -> ordinary (groundInferApplication rescan context globals names state f)
         -- The complete source application owns this selector attempt. Head/shape
@@ -2975,24 +2980,80 @@ groundAnnotated context globals names state body annotation = do
 groundLambda context globals names state identity name annotation body =
   groundLambdaIn Nothing context globals names state identity name annotation body
 
-groundLambdaIn slot context globals names state identity name annotation body = case annotation of
-  Nothing -> do
-    let (ty, next) = groundFresh state
-    GroundBound binder within scope locals following <-
-      groundBindSlot context globals names next slot identity name ty
-    (value, result, final) <- groundInferIn within scope locals following body
-    let knownScalar = groundIsScalar final ty
-     in seq knownScalar (Right (GroundLambda binder knownScalar ty value, GroundArrow ty result, final))
-  Just written -> do
-    ty <- monomorphicAnnotation written >>= groundType M.empty
-    let (param, afterParam) = groundName state name
-        (coerceName, afterCoerce) = groundName afterParam "coerce"
-    GroundBound coerced within scope locals following <-
-      groundBindSlot context globals names afterCoerce slot identity name ty
-    (value, result, final) <- groundInferIn within scope locals following body
-    let knownScalar = groundIsScalar final ty
-        coercedTerm = GroundCoerce coerceName ty (GroundLiteral (XVarTerm param))
-     in seq knownScalar (Right (GroundLambda param knownScalar ty (GroundLet coerced ty coercedTerm value), GroundArrow ty result, final))
+-- Solve the body once. Keep only the data needed to restore each
+-- parameter with its final scalar flag, never the enclosing scopes.
+data GroundLambdaFrames
+  = GroundEnd
+  | GroundPlainLambda XName GroundType GroundLambdaFrames
+  | GroundWrittenLambda XName XName XName GroundType GroundLambdaFrames
+
+-- Parameter allocation advances only the two identity supplies. Keeping
+-- offsets from the entry state avoids both a chain of deferred states
+-- and forcing an unused supply before a later annotation fails.
+groundParameterState start variables names = case start of
+  GroundState count known ranks serial ->
+    let after = advanceIdentity serial names
+        result n = seq after (GroundState n known ranks after)
+     in if eqInt variables 0 then result count else let n = advanceIdentity count variables in seq n (result n)
+
+groundLambdaIn slot context globals names state identity name annotation body =
+  groundLambdaSpine GroundEnd context globals names state 0 0 [] [] slot identity name annotation body
+
+groundLambdaSpine pending context globals names start variables serial lexical slots slot identity name annotation body =
+  let state = if eqInt serial 0 then start else groundParameterState start variables serial
+      descend frame scope vars ids named local following =
+        let more nextSlot nextId hint ann inner =
+              seq frame (seq vars (seq ids (groundLambdaSpine frame context scope names start vars ids named local nextSlot nextId hint ann inner)))
+         in case body of
+              SLam hint ann inner -> more Nothing Nothing hint ann inner
+              SLocalLambda binder ann inner -> more (Just binder) Nothing (binderSpelling binder) ann inner
+              SDeclScope [i] (SLam hint ann inner) -> more Nothing (Just i) hint ann inner
+              _ ->
+                -- Unused keys remain lazy. Construct each requested
+                -- environment once, in the original shadowing order.
+                let locals = foldlStrict (\env (key, value) -> M.insert compareString key value env) names (reverse named)
+                    within = case local of
+                      [] -> context
+                      _ ->
+                        let active = foldlStrict (\env (Binder i _, value) -> IM.insert (V.toInt i) value env) (groundLocalSlots context) (reverse local)
+                            outer = case context of GroundLocals _ base -> base; _ -> context
+                         in GroundLocals active outer
+                 in case groundInferIn within scope locals following body of
+                      Left message -> Left message
+                      Right (value, result, final) -> groundFinishParameters final frame value result
+      bind ty next vars ids wrap = case groundBindSlot context globals names next slot identity name ty of
+        Left message -> Left message
+        Right (GroundBound binder _ scope _ following) ->
+          let value = GroundLocal binder ty
+              frame = wrap binder
+           in case slot of
+                Just local@(Binder _ _) -> descend frame scope vars ids lexical ((local, value) : slots) following
+                Nothing -> case identity of
+                  Just _ -> descend frame scope vars ids lexical slots following
+                  Nothing -> descend frame scope vars ids ((name, value) : lexical) slots following
+   in case annotation of
+        Nothing ->
+          let (ty, next) = groundFresh state
+           in bind ty next (variables + 1) (serial + 1) (\binder -> GroundPlainLambda binder ty pending)
+        Just written -> case monomorphicAnnotation written >>= groundType M.empty of
+          Left message -> Left message
+          Right ty ->
+            let (param, afterParam) = groundName state name
+                (coerceName, afterCoerce) = groundName afterParam "coerce"
+             in bind ty afterCoerce variables (serial + 3) (\coerced -> GroundWrittenLambda param coerceName coerced ty pending)
+
+groundFinishParameters final pending value result =
+  let wrap param ty enclosed rest =
+        let knownScalar = groundIsScalar final ty
+            term = GroundLambda param knownScalar ty enclosed
+            answer = GroundArrow ty result
+         in seq knownScalar (seq term (seq answer (groundFinishParameters final rest term answer)))
+   in case pending of
+        GroundEnd -> Right (value, result, final)
+        GroundPlainLambda param ty rest -> wrap param ty value rest
+        GroundWrittenLambda param coerceName coerced ty rest ->
+          let enclosed = GroundLet coerced ty (GroundCoerce coerceName ty (GroundLiteral (XVarTerm param))) value
+           in seq enclosed (wrap param ty enclosed rest)
 
 groundIsScalar state ty = case groundDeref state ty of
   GroundCon name [] -> eqString name "Int" || eqString name "Double" || eqString name "Bool"
@@ -3236,26 +3297,103 @@ groundLocalAdmission context state@(GroundState next known ranks serial) ty term
 groundLet context localLets globals names state identity hint rhs body =
   groundLetIn Nothing (groundSingleUse identity hint body) context localLets globals names state identity hint rhs body
 
-groundLetIn slot singleUse context localLets globals names state identity hint rhs body = do
-  let rhsContext = case identity of
+-- Each RHS is checked before its binder enters scope. The body determines
+-- the final state. Only the let nodes need rebuilding on the return path.
+data GroundPendingLets
+  = GroundLetEnd
+  | GroundPendingLet XName GroundType GroundTerm GroundPendingLets
+  | GroundPendingRhs
+      (Maybe Binder)
+      Bool
+      GroundContext
+      GroundLetPolicy
+      (Map Int GroundBinding)
+      (Map String GroundBinding)
+      (Maybe (V.Index Declaration))
+      String
+      SExpr
+      GroundPendingLets
+
+groundLocalLets context = case context of
+  GroundLocals _ outer -> groundLocalLets outer
+  GroundRigids _ _ outer -> groundLocalLets outer
+  GroundLocalScopeRoot outer -> groundLocalLets outer
+  GroundContext policy _ _ -> policy
+  GroundModuleContext policy _ _ _ -> policy
+
+-- The public entry point already receives the current binder's policy.
+-- Children inherit the context even when the caller supplied an override.
+groundLetIn slot singleUse context currentPolicy globals names state identity hint rhs body =
+  groundLetSpine GroundLetEnd slot singleUse context currentPolicy (groundLocalLets context) globals names state identity hint rhs body
+
+groundResolvedLet pending context currentPolicy childPolicy globals names state binder@(Binder i hint) rhs body =
+  let once = case Desugar.localUsesWith True (V.toInt i) body of
+        [_] -> not (null (Desugar.localUsesWith False (V.toInt i) body))
+        _ -> False
+   in groundLetSpine pending (Just binder) once context (resolvedLetPolicy currentPolicy) childPolicy globals names state Nothing hint rhs body
+
+groundLetBody frame within childPolicy scope locals next body =
+  let more key name value inner =
+        let once = groundSingleUse key name inner
+         in seq frame (groundLetSpine frame Nothing once within childPolicy childPolicy scope locals next key name value inner)
+      finish rest term ty final = case rest of
+        GroundLetEnd -> Right (term, ty, final)
+        GroundPendingLet name binding value previous ->
+          let wrapped = GroundLet name binding value term
+           in seq wrapped (finish previous wrapped ty final)
+        GroundPendingRhs slot once outer currentPolicy global names key hint inner previous ->
+          groundLetResult previous slot once outer currentPolicy childPolicy global names key hint inner term ty final
+   in seq
+        within
+        ( case body of
+            SLet n value inner -> more Nothing n value inner
+            SDeclScope [i] (SLet n value inner) -> more (Just i) n value inner
+            SLocalLet binder value inner ->
+              seq frame (groundResolvedLet frame within childPolicy childPolicy scope locals next binder value inner)
+            SIntLit n -> finish frame (GroundLiteral (XIntTerm n)) (GroundCon "Int" []) next
+            _ -> case groundInferIn within scope locals next body of
+              Left message -> Left message
+              Right (value, result, final) -> finish frame value result final
+        )
+
+-- Only nested right-hand sides require a saved scope. Finish the
+-- inner expression, including its body, before admitting the outer name.
+groundLetSpine pending slot singleUse context currentPolicy childPolicy globals names state identity hint rhs body =
+  let within = case identity of
         Nothing -> groundEnterLocalWanted context
         Just _ -> context
-  (rhsTerm, ty, inferred) <- groundInferIn rhsContext globals names state rhs
-  let rawGeneric = groundLocalVariables context globals names inferred ty
-      canSpecialize = case localLets of GroundMonomorphicLets -> False; _ -> singleUse
+      saved = GroundPendingRhs slot singleUse context currentPolicy globals names identity hint body pending
+      descend key n value inner =
+        seq within (groundLetSpine saved Nothing (groundSingleUse key n inner) within childPolicy childPolicy globals names state key n value inner)
+   in case rhs of
+        SLet n value inner -> descend Nothing n value inner
+        SDeclScope [i] (SLet n value inner) -> descend (Just i) n value inner
+        SLocalLet binder value inner ->
+          seq within (groundResolvedLet saved within childPolicy childPolicy globals names state binder value inner)
+        _ -> case groundInferIn within globals names state rhs of
+          Left message -> Left message
+          Right (term, ty, next) ->
+            groundLetResult pending slot singleUse context currentPolicy childPolicy globals names identity hint body term ty next
+
+groundLetResult pending slot singleUse context currentPolicy childPolicy globals names identity hint body rhsTerm ty inferred = do
+  let rawGeneric = case ty of
+        GroundCon _ [] -> []
+        _ -> groundLocalVariables context globals names inferred ty
+      canSpecialize = case currentPolicy of GroundMonomorphicLets -> False; _ -> singleUse
       (generic, following, value) = groundLocalAdmission context inferred ty rhsTerm rawGeneric canSpecialize
-      ordinary = do
-        GroundBound name within scope locals next <-
-          groundBindSlot context globals names following slot identity hint ty
-        (enclosed, result, done) <- groundInferIn within scope locals next body
-        Right (GroundLet name ty value enclosed, result, done)
+      enterLocal active binding =
+        case groundBindSlot context globals names active slot identity hint ty of
+          Left message -> Left message
+          Right (GroundBound name within scope locals next) ->
+            groundLetBody (GroundPendingLet name ty binding pending) within childPolicy scope locals next body
+      ordinary = enterLocal following value
       generalize = do
         let (name, next) = groundName following hint
             binding = GroundGeneric name generic ty
-            enter within scope locals = do
-              (enclosed, result, done) <- groundInferIn within scope locals next body
+            enter within scope locals =
               let parameters = groundGenericKinds context following ty generic
-              Right (GroundLet name ty (GroundAbstract parameters value) enclosed, result, done)
+                  frame = GroundPendingLet name ty (GroundAbstract parameters value) pending
+               in groundLetBody frame within childPolicy scope locals next body
         case slot of
           Just binder -> enter (groundLocalScope context binder binding) globals names
           Nothing -> case identity of
@@ -3263,23 +3401,28 @@ groundLetIn slot singleUse context localLets globals names state identity hint r
             Just i -> do
               ensure (not (M.member compareInt (V.toInt i) globals)) "ground binder identity already in scope"
               enter context (M.insert compareInt (V.toInt i) binding globals) names
-  needsRigid <- groundLocalEvidenceIn context following ty generic value
-  if null generic
-    then ordinary
-    else case localLets of
-      GroundMonomorphicLets -> Left "generalized ground local"
-      GroundSingleUseLets ->
-        if singleUse && not needsRigid
-          then ordinary
-          else
-            if needsRigid
-              then Left "evidence depends on a quantified local type"
-              else Left "multiple uses of a generalized local"
-      GroundGeneralizeLets ->
-        if singleUse && not needsRigid
-          then ordinary
-          else generalize
-      GroundExactGeneralizeLets -> generalize
+  -- The empty inventory cannot admit a type variable or depend on
+  -- quantified evidence. Enter the unchanged binding directly.
+  if null rawGeneric
+    then seq inferred (enterLocal inferred rhsTerm)
+    else do
+      needsRigid <- groundLocalEvidenceIn context following ty generic value
+      if null generic
+        then ordinary
+        else case currentPolicy of
+          GroundMonomorphicLets -> Left "generalized ground local"
+          GroundSingleUseLets ->
+            if singleUse && not needsRigid
+              then ordinary
+              else
+                if needsRigid
+                  then Left "evidence depends on a quantified local type"
+                  else Left "multiple uses of a generalized local"
+          GroundGeneralizeLets ->
+            if singleUse && not needsRigid
+              then ordinary
+              else generalize
+          GroundExactGeneralizeLets -> generalize
 
 -- A singleton recursive function has a monotype in its own body. When
 -- generalizing locals, a variable captured from outside may stay open,
@@ -3299,15 +3442,9 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
         GroundModuleContext GroundExactGeneralizeLets _ _ _ -> True
         GroundModuleContext GroundSingleUseLets _ _ _ -> case slot of Just _ -> True; Nothing -> False
         _ -> False
-      rawPolicy scope = case scope of
-        GroundLocals _ outer -> rawPolicy outer
-        GroundRigids _ _ outer -> rawPolicy outer
-        GroundLocalScopeRoot outer -> rawPolicy outer
-        GroundContext policy _ _ -> policy
-        GroundModuleContext policy _ _ _ -> policy
       policy = case slot of
-        Just _ -> resolvedLetPolicy (rawPolicy context)
-        Nothing -> rawPolicy context
+        Just _ -> resolvedLetPolicy (groundLocalLets context)
+        Nothing -> groundLocalLets context
       extended = generalizing context
       function value = case value of
         SLam _ _ _ -> True

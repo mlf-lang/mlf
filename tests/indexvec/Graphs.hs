@@ -8570,7 +8570,110 @@ wave3GroundChecks = do
       _ -> fail "Wave3 instantiateLocalPeers lazy XCase pattern changed shape"
   pure ()
 
+-- Exercise the observable ends of the frontend walks. In particular,
+-- neither an unused binder nor a later operand may hide a first error.
+frontendSpineChecks :: IO ()
+frontendSpineChecks = do
+  let lit = T.SIntLit 0
+      repeatNode n f z = if n == (0 :: Int) then z else let next = f z in next `seq` repeatNode (n - 1) f next
+      chain f z = repeatNode 4096 f z
+      lam name = T.SLam name T.Nothing
+      unused = error "forced unused binder"
+      plus = T.SInfixItem "+" False T.Nothing
+      refs e = D.valueRefs (D.observeSyntax True False e)
+      infer = Inference.groundInfer M.empty M.empty (Inference.GroundState 0 IntMap.empty IntMap.empty 0)
+      left e = case e of
+        T.Left err -> H.unpack err
+        T.Right _ -> error "expected a frontend diagnostic"
+      bad = T.SVar "missing"
+  check "shadowed outer name" True (null (refs (lam unused (lam "x" (T.SVar "x")))))
+  check "unused let name" True (null (D.fileLastValueOccurrences False (T.SLet unused lit lit)))
+  check "right-group operator count" 1024 (length (refs (repeatNode 1024 (\r -> T.SInfixChain lit [(plus, r)]) lit)))
+  check "annotation before unused name" "existential monomorphic annotation" (left (infer (lam unused (T.SLam "x" (T.Just (T.SAnnotation ["a"] T.SBottom)) bad))))
+  check "function before arguments" "unknown ground variable" (left (infer (chain (\f -> T.SApp f (error "forced argument")) bad)))
+  check "nested RHS before body" "unknown ground variable" (left (infer (chain (\r -> T.SLet "x" r (error "forced body")) bad)))
+  let cons = T.SInfixItem ":" True T.Nothing
+      items = chain ((cons, lit) :) [(T.SInfixItem "???" False T.Nothing, error "forced operand")]
+  check "late fixity before operand" "operator is outside shared-haskell-v1: ???" (left (Parser.resolveSharedInfix (T.SInfixChain lit items)))
+  let name = T.XName 1 "x"
+  check "free name under abstractions" 1 (length (Traversal.freeNames (chain (T.XAbs name T.XBot) (T.XVarTerm (T.XName 2 "y")))))
+  case Modules.resolveBound (Modules.Bindings (D.symbols []) M.empty) Modules.emptyInterface S.empty (chain (lam "x") (T.SVar "x")) of
+    T.Left reason -> error (H.unpack reason)
+    T.Right tree -> do
+      let target (R.Lam _ _ body) = target body
+          target (R.Local (T.Binder i _)) = V.toInt i
+          target _ = -1
+      check "nearest resolved binder" 4095 (target tree)
+  let arm a b = (R.CustomStringPattern (T.ScalarString "s") (R.PrimitiveHook a) (R.PrimitiveHook b), R.IntLit 0)
+      a = arm T.PPutStr T.PGetLine
+      b = arm T.PGetLine T.PPutStrLn
+      tree = R.Case (R.IntLit 1) (chain (b :) [a, b]) :: R.Expr T.Declaration
+  case R.namedExpr (const "global") tree of
+    T.SLet _ (T.SPrimitive T.PPutStr) (T.SLet _ (T.SPrimitive T.PGetLine) (T.SLet _ (T.SPrimitive T.PPutStrLn) (T.SCase _ arms))) -> check "last-use alias order" 4098 (length arms)
+    _ -> error "primitive hook order"
+  check "reference prefix" [7] (map V.toInt (take 1 (R.references (R.Case (R.IntLit 0) ((R.DefaultPattern T.Nothing, R.Global (V.fromInt 7)) : error "forced arms")))))
+  let times = T.SInfixItem "*" False T.Nothing
+      mul = T.SInfixChain lit [(times, T.SIntLit 1)]
+      section = T.SRightSection plus mul
+      mixed = T.SInfixChain (T.SIntLit 2) [(plus, lit), (times, T.SIntLit 1)]
+  case (Parser.resolveSharedInfix mixed, Parser.resolveSharedInfix section) of
+    (T.Right (T.SApp (T.SApp (T.SVar p) (T.SIntLit 2)) product1), T.Right (T.SLam n T.Nothing (T.SApp (T.SApp (T.SVar q) (T.SVar arg)) product2))) -> do
+      check "section binder" (H.unpack n) (H.unpack arg)
+      let operator (T.SApp (T.SApp (T.SVar op) (T.SIntLit 0)) (T.SIntLit 1)) = H.unpack op
+          operator _ = error "mixed operand order"
+      check "section and chain precedence" ["$MLF.Infix.+", "$MLF.Infix.+", "$MLF.Infix.*", "$MLF.Infix.*"] [H.unpack p, H.unpack q, operator product1, operator product2]
+    _ -> error "mixed operators and section"
+  let binder = T.Binder (V.fromInt 0) "outer"
+      single = Inference.GroundSingleUseLets
+      ctx = Inference.GroundContext single Data.emptyDataEnv []
+      direct = slotLet binder
+      slotLet slot policy = Inference.groundLetIn (T.Just slot) False ctx policy M.empty M.empty (Inference.GroundState 0 IntMap.empty IntMap.empty 0) T.Nothing "outer"
+      ident = lam "x" (T.SVar "x")
+      denied = "multiple uses of a generalized local"
+  check "nested lexical policy" denied (left (direct (Inference.resolvedLetPolicy single) lit (T.SLet "id" ident lit)))
+  check "explicit slot policy" denied (left (direct single ident lit))
+  case infer (T.SLet "x" (T.SLet "y" lit (T.SIntLit 1)) (T.SIntLit 2)) of
+    T.Right (Inference.GroundLet _ _ (Inference.GroundLet _ _ _ (Inference.GroundLiteral (T.XIntTerm 1))) (Inference.GroundLiteral (T.XIntTerm 2)), _, _) -> pure ()
+    _ -> error "nested RHS reconstruction"
+  let g = R.Global (V.fromInt 7) :: R.Expr T.Declaration
+      wrap e = R.Case g [(R.IntPattern 0, e), (R.DefaultPattern T.Nothing, g)]
+      defs = R.references (chain (\e -> R.LetRec [(binder, T.InferRecursive, e)] g) (R.Global (V.fromInt 1)))
+      leaf = R.Case g [(R.CustomStringPattern (T.ScalarString "s") (R.PrimitiveHook T.PPutStr) (R.GlobalHook (V.fromInt 1)), g)]
+  check "nested case references" (3 * 4096 + 1) (length (R.references (chain (wrap . R.App g) g)))
+  check "recursive RHS prefix" [1] (map V.toInt (take 1 defs))
+  check "recursive RHS references" 4097 (length defs)
+  case R.namedExpr (\i -> if V.toInt i == 1 then "$MLF.PrimHook.0" else "g") (chain wrap leaf) of
+    T.SLet alias (T.SPrimitive T.PPutStr) _ -> check "deep reserved spelling" "$MLF.PrimHook.1" (H.unpack alias)
+    _ -> error "missing hook alias"
+  let negative = T.SUnaryNeg (T.SIntLit 1)
+      parse sub start head1 = Parser.resolveInfixChainWith True (const (T.Right (T.InfixLeft 5))) (const (T.SVar "+")) sub (T.InfixLeft start) head1
+      partial (T.SIntLit 1) = T.Right (error "forced rhs")
+      partial value = T.Right value
+  case parse partial (-1) lit [(plus, negative)] of
+    T.Right (T.SApp _ _, T.Just (T.InfixLeft 5), []) -> pure ()
+    _ -> error "negated right operand"
+  case (parse T.Right (-1) negative [], parse T.Right 5 negative [(plus, unused)]) of
+    (T.Right (T.SIntLit (-1), T.Just (T.InfixLeft 6), []), T.Right (T.SIntLit (-1), T.Just (T.InfixLeft 6), [_])) -> pure ()
+    _ -> error "prefix minus or section boundary"
+  let withSlot slot rhs = slotLet slot single rhs (T.SIntLit 2)
+      absent = error "binder"
+  result <- try (evaluate (withSlot absent (T.SIntLit 1)) >> pure ()) :: IO (Either ErrorCall ())
+  case result of
+    Left err -> check "slot constructor" "binder" (takeWhile (/= '\n') (displayException err))
+    Right _ -> error "unchecked slot constructor"
+  case withSlot (T.Binder (error "i") (error "hint")) (T.SIntLit 1) of
+    T.Right _ -> pure ()
+    _ -> error "unused slot fields"
+  check "RHS before slot" "unknown ground variable" (left (withSlot absent bad))
+  let root f = R.namedExpr (const "g") (repeatNode 32768 f (R.IntLit 0 :: R.Expr T.Declaration))
+      subject e = R.Case e [(R.DefaultPattern T.Nothing, g)]
+      recursive e = R.LetRec [(binder, T.InferRecursive, e)] g
+  case (root subject, root (\e -> R.Let binder e g), root recursive) of
+    (T.SCase _ _, T.SLet _ _ _, T.SLetRec _ _) -> pure ()
+    _ -> error "deep primitive hook traversal"
+
 main = do
+  frontendSpineChecks
   unsignedParameterSpineChecks
   groundSccAndLocalChecks
   wave3GroundChecks

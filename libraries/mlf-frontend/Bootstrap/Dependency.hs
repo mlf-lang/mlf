@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Dependency where
 
@@ -208,7 +208,7 @@ valueOccurrences includeCandidates inventory expression =
               SBoolLit _ -> rest
               SStringLit _ -> rest
               SDoubleLit _ -> rest
-              _ -> case observeScopedIn givens (child givens) includeCandidates inventory body of
+              _ -> case observeSpineIn givens (child givens) includeCandidates inventory body of
                 Observation values _ _ _ -> before values rest
    in refsOf (collect [] expression NoValueOccurrences)
 
@@ -294,6 +294,28 @@ fileLastOccurrencesWith lexical inventory expression =
       reads = fileOccurrencesUsing lexical inventory saveRead saveGroup [] expression
    in snd (foldlStrict (\state action -> action state) (emptyScopeOwnerTable, []) (reverse reads))
 
+-- Revisit only when a lexical reference needs the mask. Forcing
+-- intermediate maps during the scan would inspect unused binder names.
+fileBinders names term = case term of
+  SLam n _ body -> let next = S.insert compareString n names in seq next (fileBinders next body)
+  SLet n (SIntLit _) body -> let next = S.insert compareString n names in seq next (fileBinders next body)
+  _ -> names
+
+fileBody term = case term of
+  SLam _ _ body -> fileBody body
+  SLet _ (SIntLit _) body -> fileBody body
+  _ -> term
+
+declarationBinders ids term = case term of
+  SDeclScope owners (SLam _ _ body) ->
+    let next = foldlStrict (\prior i -> IS.insert (V.toInt i) prior) ids owners
+     in seq next (declarationBinders next body)
+  _ -> ids
+
+declarationBody term = case term of
+  SDeclScope _ (SLam _ _ body) -> declarationBody body
+  _ -> term
+
 fileOccurrencesUsing lexical inventory one groupReads empty expression =
   let walk givens names ids term rest =
         let visible ref = case ref of
@@ -324,12 +346,20 @@ fileOccurrencesUsing lexical inventory one groupReads empty expression =
                   within = walk givens names hidden
                   addOwners hints result = if inventory then foldr emit result (zipWith DeclRef owners hints) else result
                in case group of
-                    SLam n _ body -> addOwners [n] (within body rest)
+                    SLam n _ body ->
+                      if inventory
+                        then addOwners [n] (visit body rest)
+                        else walk givens names (declarationBinders ids term) (declarationBody body) rest
                     SLet n rhs body -> addOwners [n] (visit rhs (within body rest))
                     SLetRec defs body -> addOwners (defNames defs) (recursive within defs body)
                     _ -> visit group rest
          in case term of
-              SApp f a -> visit f (visit a rest)
+              SApp f a -> case f of
+                SVar n ->
+                  let ref = LexicalRef (lexicalValueName n)
+                   in if visible ref then one ref (visit a rest) else walk givens names ids a rest
+                SIntLit _ -> walk givens names ids a rest
+                _ -> visit f (visit a rest)
               SApplyDictionaries f arguments -> visit (referenceExpr f) (dictionaryReads arguments rest)
               SVar n -> if lexical then emit (LexicalRef (lexicalValueName n)) rest else rest
               SLocalLambda _ _ inner -> visit inner rest
@@ -341,9 +371,16 @@ fileOccurrencesUsing lexical inventory one groupReads empty expression =
               SSignature body _ -> visit body rest
               SAnn body _ -> visit body rest
               SChecked _ body -> visit body rest
-              SLam n _ body -> bind [n] body rest
+              SLam _ _ body -> walk givens (if lexical then fileBinders names term else names) ids (fileBody body) rest
               SBindDictionaries names body -> bind names body rest
-              SLet n rhs body -> visit rhs (bind [n] body rest)
+              SLet n rhs body -> case rhs of
+                SIntLit _ -> walk givens (if lexical then fileBinders names term else names) ids (fileBody body) rest
+                SVar name ->
+                  let ref = LexicalRef (lexicalValueName name)
+                   in if visible ref
+                        then one ref (bind [n] body rest)
+                        else walk givens (if lexical then S.insert compareString n names else names) ids body rest
+                _ -> visit rhs (bind [n] body rest)
               SDeclScope owners group -> scoped owners group
               SLocalRec defs body -> foldr (\(_, _, rhs) -> visit rhs) (visit body rest) defs
               SLetRec defs body -> recursive (bind (defNames defs)) defs body
@@ -353,16 +390,32 @@ fileOccurrencesUsing lexical inventory one groupReads empty expression =
               SSharedBind p action body binding failure ->
                 row [p] body (visit action (visit binding (visit failure rest)))
               SInfixChain first items ->
-                visit
-                  first
-                  ( foldr
-                      ( \(SInfixItem op isCon _, rhs) acc ->
-                          let withOp = if not isCon && lexical then emit (LexicalRef (lexicalValueName op)) acc else acc
-                           in visit rhs withOp
-                      )
-                      rest
-                      items
-                  )
+                -- This projection reads each operator after its RHS. Only
+                -- nested groups suspend a suffix of the enclosing chain.
+                let start value group pending = case value of
+                      SInfixChain inner prefix ->
+                        let stack = (Nothing, group) : pending
+                         in seq stack (start inner prefix stack)
+                      SIntLit _ -> scan group pending
+                      _ -> visit value (scan group pending)
+                    scan group pending = case group of
+                      [] -> case pending of
+                        [] -> rest
+                        (Nothing, later) : prior -> scan later prior
+                        (Just op, later) : prior -> finish op later prior
+                      (op@(SInfixItem _ _ _), rhs) : later -> case rhs of
+                        SInfixChain inner prefix ->
+                          let stack = (Just op, later) : pending
+                           in seq stack (start inner prefix stack)
+                        SIntLit _ -> finish op later pending
+                        _ -> visit rhs (finish op later pending)
+                    finish (SInfixItem op isCon _) later pending =
+                      if not isCon && lexical
+                        then
+                          let ref = LexicalRef (lexicalValueName op)
+                           in if visible ref then one ref (scan later pending) else scan later pending
+                        else scan later pending
+                 in start first items []
               SLeftSection e (SInfixItem op isCon _) ->
                 visit e (if not isCon && lexical then emit (LexicalRef (lexicalValueName op)) rest else rest)
               SRightSection (SInfixItem op isCon _) e ->
@@ -410,12 +463,65 @@ observeBeforeIn givens includeCandidates inventory expression rest =
         SBoolLit _ -> rest
         SStringLit _ -> rest
         SDoubleLit _ -> rest
-        _ -> merge (observeScopedIn givens (\body -> visit body emptyObservation) includeCandidates inventory expression) rest
+        _ -> merge (observeSpineIn givens (\body -> visit body emptyObservation) includeCandidates inventory expression) rest
 
 observeScoped includeCandidates inventory =
   observeScopedWith (observeSyntax includeCandidates inventory) includeCandidates inventory
 
 observeScopedWith = observeScopedIn []
+
+-- Only the two recursive projections may skip intermediate nodes.
+-- A caller-supplied child function still sees its immediate operand.
+observeSpineIn givens child includeCandidates inventory expression = case expression of
+  SInfixChain first items ->
+    -- Demand the first operand, then each item in source order. Fold
+    -- their observations back from the right so each list is copied once.
+    let save pending items groups = case items of
+          [] -> case groups of
+            [] -> pending
+            next : more -> save pending next more
+          (item@(SInfixItem op isCon _), rhs) : later ->
+            case seq isCon rhs of
+              -- The outer operator precedes the entire inner chain.
+              SInfixChain first suffix ->
+                save pending ((item, first) : suffix) (later : groups)
+              _ -> case child rhs of
+                Observation vs ts cs ks ->
+                  let piece =
+                        if isCon
+                          then Observation vs ts (op : cs) ks
+                          else Observation (LexicalRef (lexicalValueName op) : vs) ts cs ks
+                      next = piece : pending
+                   in seq piece (seq next (save next later groups))
+        collect head groups = case head of
+          SInfixChain inner suffix -> collect inner (suffix : groups)
+          _ ->
+            let initial = child head
+                reversed = save [] [] groups
+                later = foldlStrict (\rest piece -> merge piece rest) emptyObservation reversed
+             in seq initial (merge initial later)
+     in collect first [items]
+  SLam n annotation b ->
+    -- Check lexical binders from the inside out. A shadowed name is
+    -- never forced, and a type-only projection never scans names.
+    let visible key names = case names of
+          [] -> True
+          name : more -> if eqString key name then False else visible key more
+        keep names ref = case ref of
+          LexicalRef key -> visible key names
+          _ -> True
+        hide names written ann body =
+          let descend pending = case body of
+                SLam name next inner -> hide (name : names) pending next inner
+                _ -> case child body of
+                  Observation vs ts cs ks ->
+                    let result = Observation (filter (keep names) vs) ts cs ks
+                     in foldlStrict (\rest types -> observeTypeBefore types rest) result pending
+           in case ann of
+                Nothing -> descend written
+                Just a -> let types = observeAnnotation a in seq types (descend (types : written))
+     in hide [n] [] annotation b
+  _ -> observeScopedIn givens child includeCandidates inventory expression
 
 observeScopedIn givens child includeCandidates inventory expression = case expression of
   SGivenScope locals body -> observeBeforeIn locals includeCandidates inventory body emptyObservation
