@@ -21,6 +21,7 @@ module Bootstrap.CrateSession
     runCheckedFile,
     runCheckedPlan,
     runCheckedArtifacts,
+    runCheckedModules,
     loadInstalledObjects,
     ReusePolicy (..),
     reusePolicy,
@@ -228,7 +229,7 @@ data ReusePolicy = Ordinary | TryGeneration
 
 -- Only checked-only jobs discard the in-memory object. The legacy native
 -- and link paths still need their original, pruned package.
-data StepPolicy = ForEmit | CheckOnly | CheckedArtifacts Bool (() -> Maybe Builtin.PreparedPrelude) (STArray IOWorld Publications) (STArray IOWorld (Map String (ByteArray,String,String)))
+data StepPolicy = ForEmit | CheckOnly | CheckedArtifacts ArtifactOutput Bool (() -> Maybe Builtin.PreparedPrelude) (STArray IOWorld Publications) (STArray IOWorld (Map String (ByteArray,String,String)))
 
 -- Only the successful private staging path can supply this value. Keep
 -- its dependency pins separate from ordinary retained interface metadata.
@@ -237,7 +238,21 @@ data StepPolicy = ForEmit | CheckOnly | CheckedArtifacts Bool (() -> Maybe Built
 -- so a bad source in the first step still wins.
 data Publications = Publications Bool (Map String Publication) (Maybe String)
 
+-- Only the module entry protects every spec (including the root) even
+-- when incremental checking is disabled. Preserve the legacy command.
+data ArtifactOutput = PairsOnly | ModulePairs String (Maybe ModuleRun)
+
+-- A module run always audits the new pair. Only an explicit private store
+-- can authorize reuse. Record the plan at the point where it is decoded.
+data ModuleRun = ModuleRun (Maybe (GenerationAuthority,ObservationRules)) (STArray IOWorld PlanSnapshot)
+
 data Publication = Publication ByteArray Artifact.CrateInterface [AM.Dependency] !(Maybe ArtifactGraph.Summary)
+
+-- The verified writer and module recovery consume the same observed
+-- bytes. Bind that boundary once, including the memo's logical keys.
+data ArtifactSnapshot = ArtifactSnapshot Bool (Map String Publication)
+    (STArray IOWorld (Map String (ByteArray,String,String)))
+    (Map String (String,ByteArray,Maybe (String,String)))
 
 -- A fresh checked-only step publishes metadata. Its caller cannot ask for
 -- the transient fragments, or pass a stand-in object to a later emitter.
@@ -1642,10 +1657,30 @@ runCheckedPlan mode verifyAll install plan file prefix = do
 -- use only exact images of previous successful steps and the selected
 -- plan's installed inputs. Version 1 also accepts legacy imports.
 runCheckedArtifacts :: Bool -> (() -> Maybe Builtin.PreparedPrelude) -> (String -> IO (Either String String)) -> Maybe String -> String -> String -> IO (Either String ())
-runCheckedArtifacts audit witness install plan file prefix = do
+runCheckedArtifacts = runArtifactSteps PairsOnly
+
+runCheckedModules mode verify witness install plan file prefix =
+  if isNonIncremental mode then runArtifactSteps (ModulePairs file Nothing) True witness install plan file prefix
+  else do
+    policy <- reusePolicy mode verify
+    store <- case policy of
+      Ordinary -> ioReturn Nothing
+      TryGeneration -> discoverAuthority
+    managed <- case store of
+      Nothing -> ioReturn Nothing
+      Just authority -> do
+        let builtin = case witness () of
+              Just context -> Builtin.inputIdentity (Builtin.preparedRaw context)
+              Nothing -> Artifact.builtinCrateIdentity
+        rules <- observationRules FreshSession builtin "checked-modules/1"
+        ioReturn (either (const Nothing) (\r -> Just (authority,r)) rules)
+    snapshot <- stToIO (newSTArray 1 NoPlan)
+    runArtifactSteps (ModulePairs file (Just (ModuleRun managed snapshot))) True witness install plan file prefix
+
+runArtifactSteps output audit witness install plan file prefix = do
   published <- stToIO (newSTArray 1 (Publications False M.empty Nothing))
   memo <- stToIO (newSTArray 1 M.empty)
-  let policy = CheckedArtifacts audit witness published memo
+  let policy = CheckedArtifacts output audit witness published memo
   loaded <- case plan of
     Nothing -> ioReturn (Right (freshSession,noOutputs))
     Just path -> loadPlanWithPolicy policy NonIncremental False False install path [prefix] []
@@ -1683,6 +1718,10 @@ loadPlanWithMode mode retainObjects verifyAll install path = do
   loaded <- loadPlanWithPolicy ForEmit mode retainObjects verifyAll install path [] []
   ioReturn (mapEither fst loaded)
 
+artifactGuard policy mode = case policy of
+  CheckedArtifacts (ModulePairs _ (Just (ModuleRun (Just _) _))) _ _ _ _ -> Incremental
+  _ -> mode
+
 loadPlanWithPolicy ::
   StepPolicy ->
   IncrementalMode ->
@@ -1702,7 +1741,7 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
         Left message -> ioReturn (Left message)
         Right (inputs,entries) ->
           prepareOutputs
-            mode
+            (artifactGuard policy mode)
             (append roots (map (\(Step _ prefix) -> prefix) entries))
             outputs
             ( \guard -> do
@@ -1712,16 +1751,25 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
                     else compilerImageDigest
                 prelude <- Artifact.newPlanPrelude
                 receipts <- stToIO (newSTArray 1 M.empty)
-                loaded <- loadPlanEntries guard (path : inputs) policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+                let specs = case policy of
+                      CheckedArtifacts (ModulePairs root _) _ _ _ _ -> root : map (\(Step file _) -> file) entries
+                      _ -> []
+                loaded <- loadPlanEntries guard (path : append inputs specs) policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
                 ioReturn (mapEither (\session -> (session, guard)) loaded)
             )
 
 readPlanEntries policy path = do
   contents <- readPlanText path
+  case (policy,contents) of
+    (CheckedArtifacts (ModulePairs _ (Just (ModuleRun (Just _) slot))) _ _ _ _,Right text) -> do
+      actual <- canonicalPath path
+      digest <- Query.sourceInputHash text
+      stToIO (writeSTArray slot 0 (PlanSnapshot path actual digest []))
+    _ -> ioReturn ()
   let decode raw = do
         fields <- Separate.unpack raw
         case (policy,fields) of
-          (CheckedArtifacts _ _ _ _,["MLF-CRATE-PLAN-2",files,steps]) -> do
+          (CheckedArtifacts _ _ _ _ _,["MLF-CRATE-PLAN-2",files,steps]) -> do
             names <- Separate.unpack files
             inputs <- traverseEither ArtifactGraph.installed names
             entries <- planRows steps
@@ -1732,7 +1780,7 @@ readPlanEntries policy path = do
     Left e -> ioReturn (Left e)
     Right (Nothing,entries) -> ioReturn (Right ([],entries))
     Right (Just inputs,entries) -> case policy of
-      CheckedArtifacts _ witness slot _ -> do
+      CheckedArtifacts _ _ witness slot _ -> do
         discovery <- case AT.start W.defaultLimits 268435456 of
           Left e -> ioReturn (Left e)
           Right budget -> ArtifactGraph.loadInterfaces budget witness inputs
@@ -1782,7 +1830,7 @@ loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler
           case result of
             Left message -> ioReturn (Left message)
             Right (HeaderOnly published) -> case policy of
-              CheckedArtifacts _ _ slot _ -> do
+              CheckedArtifacts _ _ _ slot _ -> do
                 path <- canonicalPath (prefix ++ ".mlfci")
                 Publications strict table _ <- stToIO (readSTArray slot 0)
                 let next = M.insert compareString path published table
@@ -2532,7 +2580,7 @@ memberFileLookup identity sources (Crate.CompilationModules _ units _) =
     sources
     (map (\(Crate.CompilationModule modName renamed _ _ _) -> (modName, renamed)) units)
 
-checkCrateGroupsDirect readPins prefix sources makeObject spec rows prepared complete = do
+compileDirectGroups indexed spec rows prepared = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
   let interfaces = Artifact.contractInterfaces rows
       imported =
@@ -2551,13 +2599,15 @@ checkCrateGroupsDirect readPins prefix sources makeObject spec rows prepared com
           interfaces
       protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces)
       memberFile = memberFileLookup (specIdentity spec) (Crate.specSources spec) (fileModules prepared)
-  compiled <- case fileInput prepared of
+  case fileInput prepared of
     PlannedCrate source ->
-      let compile = case readPins of
-            Nothing -> CrateGraph.compileFileDirectWithFiles
-            Just _ -> CrateGraph.compileArtifactFile
+      let compile = if indexed then CrateGraph.compileArtifactFile else CrateGraph.compileFileDirectWithFiles
        in compile memberFile (specIdentity spec) imported protected source
     LoweredScript lowered -> CrateGraph.compileLoweredDirectWithFiles memberFile lowered (specIdentity spec) imported
+
+checkCrateGroupsDirect readPins prefix sources makeObject spec rows prepared complete = do
+  let interfaces = Artifact.contractInterfaces rows
+  compiled <- compileDirectGroups (maybe False (const True) readPins) spec rows prepared
   case compiled of
     Left message -> ioReturn (Left message)
     Right (CrateGraph.DirectResult observations contracts _ stats) -> do
@@ -2929,7 +2979,7 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
         Nothing -> Artifact.newPlanPrelude
         Just (PlanInputs _ _ previous) -> ioReturn previous
       snapshot <- case policy of
-        CheckedArtifacts audit witness slot cache -> do
+        CheckedArtifacts _ audit witness slot cache -> do
           previous <- stToIO (readSTArray slot 0)
           pins <- stToIO (newSTArray 1 M.empty)
           ioReturn (Just (audit,witness,previous,cache,pins))
@@ -2945,17 +2995,20 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
             seq next (stToIO (writeSTArray pins 0 next))
           capture (audit,_,Publications _ published _,memo,pins) = do
             seen <- stToIO (readSTArray pins 0)
-            ioReturn (audit,published,memo,seen)
+            ioReturn (ArtifactSnapshot audit published memo seen)
           -- In a closed plan the Prelude is an input too. Do not let
           -- the old installer repair an absent object or create a pair.
-          resolver = case snapshot of
+          resolver spec interfaces = case snapshot of
             Just (_,_,Publications True table _,_,_) ->
               let builtin (_,Publication _ iface _ _) =
                     eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
                in \_ -> ioReturn (case find builtin (M.toList table) of
                     Just (path,_) -> Right path
                     Nothing -> Left "missing installed builtin")
-            _ -> install
+            _ -> case policy of
+              CheckedArtifacts (ModulePairs _ _) _ _ _ _ ->
+                installModulePrelude guard (file : plans) prefix spec interfaces install
+              _ -> install
           load = case snapshot of
             Just (_,_,Publications _ _ (Just e),_,_) -> \_ _ _ -> ioReturn (Left e)
             Just (audit,witness,Publications strict published Nothing,memo,pins) ->
@@ -3001,29 +3054,47 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
                in checked
             Nothing -> Artifact.loadGraphWithPreludeContracts (Just prelude) retained
       decoded <- Crate.readSpec file
+      let modules = case policy of
+            CheckedArtifacts (ModulePairs _ run) _ _ _ _ -> run
+            _ -> Nothing
+          stamp = case modules of
+            Just (ModuleRun (Just _) _) -> True
+            _ -> False
       loaded <- case decoded of
         Left e -> ioReturn (Left e)
-        Right (Crate.SpecRead spec _) -> Crate.loadDecodedSpec False (load [] []) spec
+        Right (Crate.SpecRead spec _) -> Crate.loadDecodedSpec stamp (load [] []) spec
       case loaded of
         Left message -> ioReturn (Left message)
-        Right (spec, sources, interfaces, _) -> do
-          result <-
-            compileSourcesRetainedUsingPlanWithMode
-              (mapOptional capture snapshot)
-              guard
-              mode
-              (file : plans)
-              makeObject
-              planInputs
-              id
-              (Crate.withPreludeMetadataUsing fst (compose Right fst) (load [] interfaces))
-              verifyAll
-              resolver
-              True
-              spec
-              sources
-              interfaces
-              prefix
+        Right (spec, sources, interfaces, stamps) -> do
+          let addPrelude = Crate.withPreludeMetadataUsing fst (compose Right fst) (load [] interfaces)
+          result <- case (modules,snapshot,decoded) of
+            (Just run,Just current,Right (Crate.SpecRead _ raw)) -> do
+              dependencies <- addPrelude (resolver spec interfaces) spec sources interfaces
+              case dependencies of
+                Left e -> ioReturn (Left e)
+                Right (resolved,rows) -> do
+                  pins <- capture current
+                  let implicit = case current of
+                        (_,_,Publications strict _ _,_,_) ->
+                          not strict && Crate.needsBuiltin (Crate.specMode spec) sources
+                            && maybe True (const False) (Crate.builtinProvider fst interfaces)
+                  compileModules run guard (file : plans) prefix raw stamps spec sources resolved rows pins implicit
+            _ -> compileSourcesRetainedUsingPlanWithMode
+                (mapOptional capture snapshot)
+                guard
+                mode
+                (file : plans)
+                makeObject
+                planInputs
+                id
+                addPrelude
+                verifyAll
+                (resolver spec interfaces)
+                True
+                spec
+                sources
+                interfaces
+                prefix
           case result of
             Left message -> ioReturn (Left message)
             Right (HeaderOnly header) -> ioReturn (Right (HeaderOnly header))
@@ -4792,6 +4863,189 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   Right (ArtifactGraph.Inputs allLayouts (map reaches units) root originals
     (append (map emptyScope absent) scopes) (append absent external) environments offeredRows selections,index)
 
+-- The implicit installer can replace either member before the output
+-- lock. Check its three names only when it is actually needed. An
+-- installed plan or an explicit Prelude must not probe this location.
+installModulePrelude ::
+  forall a.
+  OutputGuard -> [String] -> String -> CrateSpec -> [(String, a)] ->
+  (String -> IO (Either String String)) -> String -> IO (Either String String)
+installModulePrelude (OutputGuard _ locks checked outputs slot) files output spec rows install prefix = do
+  queries <- resolvedQs slot
+  let writers = map (\ext -> prefix ++ ext) [".lock",".mlfci",".mlfco"]
+      public = if null locks then (output ++ ".lock") : checkedFiles output else append locks checked
+      inputs = moduleInputs files spec rows
+  safe <- separateWriters writers (append inputs (append public (append queries outputs)))
+  if safe then install prefix else ioReturn (Left "unsafe implicit Prelude path")
+
+moduleInputs files spec rows =
+  append files (append (map snd (Crate.specSources spec)) (concatMap (compose dependencyFiles fst) rows))
+
+-- Only compute SCCs on a checked local domain. Selection and repeated
+-- import sites still belong to the original object index. Only here, for
+-- the topology report, can we discard external ends and parallel edges.
+moduleReport spec sources (Publication _ iface _ _) reason exact = do
+  let owners = map Modules.moduleIdentity sources
+      local = Set.fromList compareString owners
+      admitted = Artifact.crateModules iface
+      known name = Set.member compareString name local
+      neighbors source =
+        let imports = map Modules.importedModule (Modules.importsFor (Crate.specMode spec) source)
+         in (Modules.moduleIdentity source,Set.toList (Set.fromList compareString (filter known imports)))
+  ensure (length owners == Set.size local && eqList eqString (sortBy compareString admitted) (Set.toList local))
+    "checked module coverage"
+  let edges = map neighbors sources
+      groups = Dependency.groupNames (Dependency.moduleGraph edges)
+      memberships = M.fromList compareString (concatMap (\names -> map (\name -> (name,headName names)) names) groups)
+      headName names = case names of
+        [] -> ""
+        first : _ -> first
+      action = if exact then "reuse" else "check"
+      comparison = if exact then "same" else "unknown"
+      status kept = Query.jsonString (if exact then (if kept then "retained" else "restored") else "written")
+      unit (who,imports) = do
+        component <- case M.lookup compareString who memberships of
+          Nothing -> Left "missing checked component"
+          Just name -> Right name
+        Right (concatStringList
+          [ "{\"module\":",Query.jsonString who,",\"component\":",Query.jsonString component,
+            ",\"self_import\":",if elem eqString who imports then "true" else "false",
+            ",\"action\":",Query.jsonString action,",\"interface\":",Query.jsonString comparison,
+            ",\"implementation\":",Query.jsonString comparison,"}" ])
+  entries <- traverseEither unit edges
+  Right (\keptObject keptInterface -> concatStringList
+    [ "{\"format\":\"MLF-MODULE-REPORT-1\",\"crate\":",Query.jsonString (specIdentity spec),
+      ",\"reason\":",Query.jsonString reason,",\"interface_file\":",status keptInterface,
+      ",\"object_file\":",status keptObject,",\"checked_modules\":",showInt (if exact then 0 else length owners),
+      ",\"reused_modules\":",showInt (if exact then length owners else 0),
+      ",\"modules\":",Query.jsonArray entries,"}\n" ])
+
+-- We still parse the spec and source and load the entire closure on an
+-- exact hit. Bind the actual parser inputs, including their spellings,
+-- rather than trusting two independent reads of the same paths.
+moduleSnapshot guard plan rules file output raw stamps original resolved rows memo pins implicit = do
+  local@(LocalInputs spec _ _ prefix text _ _ inputs) <- observeLocalGuarded guard file output >>= AP.need
+  AP.need (ensure (eqString raw text && maybe False (sameStamps inputs) stamps) "checked module inputs changed")
+  dependencies <- physicalRows memo pins rows
+  let location (AM.Dependency pkg semantic path digest) = Separate.pack [pkg,semantic,path,digest]
+      context = Separate.pack ["MLF-MODULES-1",ruleFields rules,localFields local]
+      expected = Separate.pack [context,Crate.canonicalSpec resolved,Separate.pack (map location dependencies)]
+      providers = M.fromList compareString (map (\(path,(iface,hash)) -> (Artifact.crateId iface,(path,hash))) rows)
+      edges = concatMap (\(_,(iface,_)) -> Artifact.crateDependencies iface) rows
+      checkBuiltin = if implicit then do
+          path <- observedPath (Crate.specPrelude spec ++ ".mlfci")
+          ioReturn (case (path,specDependencies resolved) of
+            (Right actual,first : _) -> eqString actual first
+            _ -> False)
+        else ioReturn True
+      same (AM.Dependency _ _ path digest) = case M.lookup compareString path pins of
+        Nothing -> ioReturn False
+        Just (_,bytes,_) -> do
+          size <- lengthByteArray bytes
+          sameInputFile path path size digest
+      current = do
+        fresh <- observeLocalGuarded guard file output
+        valid <- samePlan plan
+        direct <- mapM observedPath (specDependencies spec)
+        matches <- mapM same dependencies
+        -- Resolve each original spelling again after waiting for P and Q.
+        links <- mapM (checkObservedEdge providers) edges
+        builtin <- checkBuiltin
+        ioReturn (case (fresh,sequenceEither direct,sequenceEither links) of
+          (Right after,Right paths,Right _) -> valid && builtin && all id matches && eqList eqString paths (specDependencies original)
+            && eqString (localFields after) (localFields local)
+          _ -> False)
+  ioReturn (prefix,context,expected,dependencies,current)
+
+-- The hot branch cannot publish a provider until both lock brackets
+-- have succeeded. Only cache content failures can select a full rebuild.
+compileModules (ModuleRun managed slot) guard files output raw stamps original sources resolved rows snapshot@(ArtifactSnapshot _ published memo pins) implicit =
+  case do
+    spec <- Crate.bindSourceEntry resolved sources
+    prepared <- Crate.prepareFileCrate preparedFileCrate spec (Artifact.contractInterfaces rows) sources
+    Right (spec,prepared) of
+    Left e -> ioReturn (Left e)
+    Right (spec,prepared) -> do
+      let directory = Query.cachePath (specCache spec)
+          inputs = moduleInputs files spec rows
+          build prefix publish reason = do
+            result <- AP.attempt (do
+              compiled <- compileDirectGroups True spec rows prepared >>= AP.need
+              let CrateGraph.DirectResult observations contracts _ stats = compiled
+              started <- QueryGraph.clock stats
+              finals <- AP.need (projectFinals spec (Artifact.contractInterfaces rows) sources prepared observations contracts)
+              header <- Transaction.scratch (prefix ++ ".seal-") (\dir -> do
+                let private = dir ++ "/unit"
+                header@(Publication ci iface _ _) <- writeDirect snapshot private spec rows finals >>= AP.need
+                co <- Storage.readRaw (private ++ ".mlfco") >>= AP.need
+                physical <- byteArrayDigest co
+                Transaction.check (eqString physical (Artifact.crateObjectFingerprint iface)) "checked object changed"
+                render <- AP.need (moduleReport spec sources header reason False)
+                publish dir ci co (render False False)
+                ioReturn header)
+              QueryGraph.elapsed stats 4 started
+              QueryGraph.writeProfile (prefix ++ ".query-profile") stats
+              ioReturn (HeaderOnly header))
+            ioReturn (mapLeft (displayCrateError spec rows sources prepared) result)
+          plain prefix = build prefix (\_ ci co report -> do
+            text <- byteArrayFromString report
+            installReported prefix ci co (prefix ++ ".queries") text) "unmanaged"
+      case (managed,files) of
+        (Just (store,rules),file : _) -> do
+          plan <- stToIO (readSTArray slot 0)
+          prepared <- AP.attempt (do
+            Transaction.check (not (Host.hasNul directory 0)) "file path contains NUL"
+            created <- Host.mkdirNative [directory]
+            Transaction.check created "cannot create query graph cache directory"
+            moduleSnapshot guard plan rules file output raw stamps original spec rows memo pins implicit)
+          case prepared of
+            Left e -> ioReturn (Left e)
+            Right (target,local,expected,dependencies,current) -> do
+              let validate prefix q = do
+                    Transaction.check (eqString target prefix) "crate output parent changed"
+                    (_,_,_) <- generationTargets guard inputs prefix q store
+                    stable <- current
+                    Transaction.check stable "checked module inputs changed"
+                  reuse prefix q = AP.attempt (do
+                    validate prefix q
+                    saved <- readGeneration Image.openModules store prefix q local expected (const True)
+                    case saved of
+                      Right (Just (ci,co,_,_)) -> do
+                        providers <- stepRows published rows dependencies
+                        budget <- AP.need (AT.start W.defaultLimits 268435456)
+                        result <- ArtifactGraph.restoreStep budget ci co (specIdentity spec) (specDependencies spec) providers
+                        case result of
+                          Left _ -> ioReturn (Left "invalid-interface")
+                          Right (iface,closure,summary) -> do
+                            let header = Publication ci iface closure (Just summary)
+                            render <- AP.need (moduleReport spec sources header "exact" True)
+                            _ <- restoreGenerationWith guard inputs store prefix q ci co render
+                            stable <- current
+                            Transaction.check stable "checked module inputs changed during restoration"
+                            ioReturn (Right (HeaderOnly header))
+                      Right Nothing -> ioReturn (Left "no-exact-generation")
+                      Left _ -> ioReturn (Left "damaged-generation"))
+                  rebuild reason prefix q = do
+                    ready <- AP.attempt (validate prefix q)
+                    case ready of
+                      Left e -> ioReturn (Left e)
+                      Right () -> build prefix (sealModules guard inputs store prefix q current local expected) reason
+              found <- withModuleLocks guard output inputs directory reuse
+              case found of
+                Left e -> ioReturn (Left e)
+                Right (Left reason) -> withModuleLocks guard output inputs directory (rebuild reason)
+                Right (Right result) -> ioReturn (Right result)
+        _ -> withOutputLock guard output inputs plain
+
+withModuleLocks guard output inputs directory use =
+  withOutputLock guard output inputs (\prefix -> withGraphLock guard directory inputs prefix (use prefix))
+
+sealModules guard inputs store prefix q current local expected dir ci co report = do
+  (commit,intent,_) <- generationTargets guard inputs prefix q store
+  payload <- prepareImage dir store prefix q local expected "" ci co (\key -> Image.packModules key ci co)
+  (_,record) <- stageImage store prefix report (replaceSnapshot intent) current payload
+  replaceSnapshot commit record
+
 -- The caller holds the canonical output prefix lock. Prepare both files
 -- privately. The interface is the commit point. A failed rollback must
 -- preserve its backup, even if the caller reports an output error.
@@ -4873,22 +5127,35 @@ providerLogical slot path bytes fingerprint Nothing compute = do
   seq next (stToIO (writeSTArray slot 0 next))
   ioReturn logical
 
-writeDirect (audit,published,memo,pins) private spec rows (inputs,index) = AP.attempt (do
-  let ArtifactGraph.Inputs allLayouts reach entry originals _ _ environments offeredRows _ = inputs
-      known = specIdentity spec
-      paths = specDependencies spec
-  let direct path = case find (\p -> eqString (fst p) path) rows of
-        Nothing -> Left "missing direct artifact metadata"
-        Just (_,(iface,fingerprint)) -> Right (Artifact.crateId iface,fingerprint)
+physicalRows memo pins rows = do
   let pin (path,(parsed,fingerprint)) = do
         (actual,bytes,previous) <- case M.lookup compareString path pins of
           Nothing -> AP.need (Left "missing artifact dependency snapshot")
           Just digest -> ioReturn digest
         logical <- providerLogical memo path bytes fingerprint previous (ArtifactGraph.logicalDigest parsed)
         ioReturn (AM.Dependency (Artifact.crateId parsed) logical path actual)
-      ci = private ++ ".mlfci"
+  mapM pin rows
+
+stepRows published rows dependencies = do
+  let supply (path,pair) row = case M.lookup compareString path published of
+        Nothing -> Right (pair,row,Nothing)
+        Just (Publication _ iface _ prior) -> case prior of
+          Nothing -> if eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
+            then Right (pair,row,Nothing)
+            else Left "unverified artifact provider"
+          Just _ -> Right (pair,row,prior)
+  AP.need (traverseEither id (zipWith supply rows dependencies))
+
+writeDirect (ArtifactSnapshot audit published memo pins) private spec rows (inputs,index) = AP.attempt (do
+  let ArtifactGraph.Inputs allLayouts reach entry originals _ _ environments offeredRows _ = inputs
+      known = specIdentity spec
+      paths = specDependencies spec
+  let direct path = case find (\p -> eqString (fst p) path) rows of
+        Nothing -> Left "missing direct artifact metadata"
+        Just (_,(iface,fingerprint)) -> Right (Artifact.crateId iface,fingerprint)
+  let ci = private ++ ".mlfci"
       co = private ++ ".mlfco"
-  dependencies <- mapM pin rows
+  dependencies <- physicalRows memo pins rows
   directRows <- AP.need (traverseEither direct paths)
   let context = ArtifactGraph.inputIdentity known dependencies inputs
       edges = AM.Edges directRows reach entry
@@ -4896,14 +5163,7 @@ writeDirect (audit,published,memo,pins) private spec rows (inputs,index) = AP.at
   ((a,b),(count,groupCount),views,remaining) <- AA.writeIndexed index (Just allLayouts) (Just edges) originals limit context environments ci co >>= AP.need
   result <- if audit
     then do
-      let supply (path,pair) row = case M.lookup compareString path published of
-            Nothing -> Right (pair,row,Nothing)
-            Just (Publication _ iface _ prior) -> case prior of
-              Nothing -> if eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
-                then Right (pair,row,Nothing)
-                else Left "unverified artifact provider"
-              Just _ -> Right (pair,row,prior)
-      providers <- AP.need (traverseEither id (zipWith supply rows dependencies))
+      providers <- stepRows published rows dependencies
       (iface,summary,(checked,after)) <- ArtifactGraph.verifyStep limit ci co a known paths providers inputs index >>= AP.need
       let total = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (AA.groups (AA.selection checked))
       AP.need (ensure (total == count && length (AA.groups (AA.selection checked)) == groupCount && AT.sameBudget after remaining) "artifact verification mismatch")
@@ -5153,6 +5413,9 @@ matchesMirror path expected = do
 
 verifyGeneration guard paths store prefix q local expected pin = do
   _ <- generationTargets guard paths prefix q store
+  readGeneration Image.open store prefix q local expected (eqString pin)
+
+readGeneration decode store prefix q local expected matches = do
   (_,scanned) <- scanGenerationHead store prefix
   case scanned of
     Left message -> ioReturn (Left message)
@@ -5161,7 +5424,7 @@ verifyGeneration guard paths store prefix q local expected pin = do
       address <- generationDigest q
       source <- generationDigest local
       key <- generationDigest expected
-      if not (eqString current pin && eqString owner address && eqString context source && eqString inputs key)
+      if not (matches current && eqString owner address && eqString context source && eqString inputs key)
         then ioReturn (Right Nothing)
         else do
           file <- generationSlot prefix q slot
@@ -5171,7 +5434,7 @@ verifyGeneration guard paths store prefix q local expected pin = do
             (Nothing,_) -> ioReturn (Left "missing or oversized generation image")
             (Just bytes,Right [_,p,_,_,epoch,_,_,blob]) -> do
               let identity = generationHeader p address slot epoch context inputs ""
-              decoded <- AP.attempt (Image.open identity blob bytes)
+              decoded <- AP.attempt (decode identity blob bytes)
               case decoded of
                 Left message -> ioReturn (Left message)
                 Right result@(ci,co,_,_) -> do
@@ -5183,7 +5446,10 @@ verifyGeneration guard paths store prefix q local expected pin = do
 -- Return the actual work at the two existing mirror paths. A missing
 -- file can be filled independently when the other one already matches.
 -- Never replace an unexpected pair with a cached one.
-restoreGeneration guard inputs store prefix q ci co report = do
+restoreGeneration guard inputs store prefix q ci co report =
+  restoreGenerationWith guard inputs store prefix q ci co (\_ _ -> report)
+
+restoreGenerationWith guard inputs store prefix q ci co render = do
   _ <- generationTargets guard inputs prefix q store
   let object = prefix ++ ".mlfco"
       interface = prefix ++ ".mlfci"
@@ -5198,7 +5464,7 @@ restoreGeneration guard inputs store prefix q ci co report = do
     (False,True) -> replaceSnapshot object co
     (True,False) -> replaceSnapshot interface ci
     _ -> ioReturn ()
-  bytes <- byteArrayFromString report
+  bytes <- byteArrayFromString (render first second)
   replaceSnapshot path bytes
   requireSnapshot object co
   requireSnapshot interface ci
@@ -5237,27 +5503,31 @@ prepareGeneration :: GenerationAuthority -> String -> String -> String -> String
 prepareGeneration store prefix q local expected hint object groups session =
   Transaction.scratch (prefix ++ ".seal-") (\dir -> do
     (ci,co,row) <- encodeGenerationPair dir prefix object
-    -- Only invalid content or an absent/mismatched head means neither
-    -- slot is active. Unsafe paths and failed reads abort publication.
-    (last,scanned) <- scanGenerationHead store prefix
-    let prior = either (\_ -> Nothing) id scanned
-    let slot = case prior of
-          Just (GenerationHead _ _ "0" _ _ _ _) -> "1"
-          _ -> "0"
-        nonce = stringSlice dir (stringLength dir - 12) 12
-    epoch <- generationDigest (Separate.pack [last,nonce])
-    file <- generationSlot prefix q slot
-    owner <- generationDigest prefix
-    address <- generationDigest q
-    context <- generationDigest local
-    input <- generationDigest expected
-    let descriptor = generationHeader owner address slot epoch context input
-    bytes <- Image.pack (descriptor "") ci co row groups session
-    blob <- Transaction.stamp bytes
-    record <- controlBytes (descriptor blob) hint
-    next <- byteArrayDigest record
-    Transaction.check (QueryGraph.validHash next && not (eqString next last)) "repeated generation pin"
-    ioReturn (file,bytes,record,ci,co))
+    prepareImage dir store prefix q local expected hint ci co
+      (\key -> Image.pack key ci co row groups session))
+
+prepareImage dir store prefix q local expected hint ci co encode = do
+  -- Only invalid content or an absent/mismatched head means neither
+  -- slot is active. Unsafe paths and failed reads abort publication.
+  (last,scanned) <- scanGenerationHead store prefix
+  let prior = either (\_ -> Nothing) id scanned
+  let slot = case prior of
+        Just (GenerationHead _ _ "0" _ _ _ _) -> "1"
+        _ -> "0"
+      nonce = stringSlice dir (stringLength dir - 12) 12
+  epoch <- generationDigest (Separate.pack [last,nonce])
+  file <- generationSlot prefix q slot
+  owner <- generationDigest prefix
+  address <- generationDigest q
+  context <- generationDigest local
+  input <- generationDigest expected
+  let descriptor = generationHeader owner address slot epoch context input
+  bytes <- encode (descriptor "")
+  blob <- Transaction.stamp bytes
+  record <- controlBytes (descriptor blob) hint
+  next <- byteArrayDigest record
+  Transaction.check (QueryGraph.validHash next && not (eqString next last)) "repeated generation pin"
+  ioReturn (file,bytes,record,ci,co)
 
 -- A public file above the transaction bound cannot be journalled.
 -- Report that as an output error before invalidating a usable head.
@@ -5277,7 +5547,10 @@ stageGeneration ::
   Artifact.CrateObject -> String -> QueryGraph.Session -> String ->
   (ByteArray -> IO ()) -> IO Bool -> IO (String,ByteArray)
 stageGeneration store prefix q local expected hint object groups session report fence current = do
-  (file,image,record,ci,co) <- prepareGeneration store prefix q local expected hint object groups session
+  payload <- prepareGeneration store prefix q local expected hint object groups session
+  stageImage store prefix report fence current payload
+
+stageImage store prefix report fence current (file,image,record,ci,co) = do
   let reportPath = prefix ++ ".queries"
       stable = do
         ok <- current
@@ -5293,15 +5566,18 @@ stageGeneration store prefix q local expected hint object groups session report 
   fence intent
   base <- controlBase store prefix
   requireSnapshot (base ++ ".intent") intent
+  installReported prefix ci co reportPath text
+  requireSnapshot file image
+  requireSnapshot (base ++ ".intent") intent
+  stable
+  ioReturn (pin,record)
+
+installReported prefix ci co reportPath text = do
   Transaction.install prefix ci co
   replaceSnapshot reportPath text
   requireSnapshot reportPath text
   requireSnapshot (prefix ++ ".mlfco") co
   requireSnapshot (prefix ++ ".mlfci") ci
-  requireSnapshot file image
-  requireSnapshot (base ++ ".intent") intent
-  stable
-  ioReturn (pin,record)
 
 -- Only a checked compilation may construct this value. Only this module
 -- can name the internal publication state.

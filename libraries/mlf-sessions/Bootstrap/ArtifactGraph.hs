@@ -14,7 +14,7 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
+    Summary, verifyStep, restoreStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -271,7 +271,7 @@ inputIdentity name dependencies (Inputs _ _ _ projection scopes blocks _ _ _) =
 
 -- Dependencies were read from the current files, in this step's own
 -- postorder. Use a previous step's summary only for that exact snapshot.
-verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
+stepProviders paths rows = do
   let owners ((iface,_),_,_) = map (\who -> (who,Artifact.crateId iface)) (Artifact.crateModules iface)
       names = M.fromList compareString (concatMap owners rows)
       packageOf e = case M.lookup compareString (Modules.owner e) names of
@@ -294,9 +294,29 @@ verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
               Nothing -> Left "missing direct artifact metadata"
   providers <- AP.need (traverseEither supply rows)
   selected <- AP.need (traverseEither (direct providers) paths)
+  ioReturn (selected,providers)
+
+verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
+  (selected,providers) <- stepProviders paths rows
   pending <- AP.discover limit ci >>= AP.need
   AP.need (ensure (eqString pin (AP.interfacePin pending)) "artifact interface moved")
   admit (Right index) name co selected providers (\() -> Right inputs) pending)
+
+-- A verified generation binds the implementation. Rebuild its public
+-- view from the exact interface snapshot and this invocation's admitted
+-- closure. No paths or authority are taken from the generation.
+restoreStep limit ci co name paths rows = AP.attempt (do
+  (selected,providers) <- stepProviders paths rows
+  pin <- byteArrayDigest ci
+  object <- byteArrayDigest co
+  pending <- AP.snapshot limit ci pin name >>= AP.need
+  let metadata = AP.pendingMetadata pending
+      asProvider (pair,row,access) = Provider [] pair row Nothing access
+  (dependencies,_) <- checkGraph name selected providers metadata
+  view <- AP.need (interfaceOnly (map asProvider selected) (map asProvider providers) metadata)
+  AP.need (ensure (eqString object (Artifact.crateObjectFingerprint view)) "wrong generation object")
+  summary <- finishInterface pin selected metadata view
+  ioReturn (view,dependencies,summary))
 
 checkGraph name direct providers metadata = do
   let AP.Metadata actual saved (AM.Edges fingerprints _ _) _ views = metadata
