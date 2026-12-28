@@ -203,24 +203,31 @@ compileCrateCommand noIncremental verifyAll arguments = case stripCheckedFlags n
 
 -- Keep legacy consumers on their established format until they can
 -- independently check every part of the new interface and object.
-emitArtifacts noIncremental arguments = case stripCheckedFlags noIncremental False arguments of
+emitArtifacts modules noIncremental arguments = case stripCheckedFlags noIncremental False arguments of
   Left message -> fatal message
-  Right (True, False, options) ->
+  Right (disabled, verifyIch, options) ->
     let invalid arg = invalidCheckedPlanArg arg || isCheckedValueOption arg || eqString arg "--verify-artifacts"
         run verify plan file prefix =
           if invalid file || invalid prefix
             then fatal crateUsage
-            else ioBind (CrateSession.runCheckedArtifacts verify (\() -> L.mapOptional L.fst Prepared.cratePrelude)
-                           Prepared.installCompilerPrelude plan file prefix) requireResult
+            else do
+              let witness () = L.mapOptional L.fst Prepared.cratePrelude
+              mode <- if modules then ioBind (CrateSession.resolveIncrementalMode disabled False) requireResult
+                else ioReturn CrateSession.NonIncremental
+              let run = if modules then CrateSession.runCheckedModules mode verify
+                        else CrateSession.runCheckedArtifacts verify
+              ioBind (run witness Prepared.installCompilerPrelude plan file prefix) requireResult
         select verify args = case args of
           ["--steps", path, file, "-o", prefix] ->
             if invalid path then fatal crateUsage else run verify (Just path) file prefix
           [file, "-o", prefix] -> run verify Nothing file prefix
           _ -> fatal crateUsage
-     in case options of
-          "--verify-artifacts" : rest -> select True rest
-          _ -> select False options
-  _ -> fatal "checked-artifacts requires --no-incremental and does not support -Zincremental-verify-ich"
+     in if verifyIch || L.not (modules || disabled)
+          then if modules then fatal "checked-modules does not support -Zincremental-verify-ich"
+               else fatal "checked-artifacts requires --no-incremental and does not support -Zincremental-verify-ich"
+          else case options of
+            "--verify-artifacts" : rest -> select True rest
+            _ -> select False options
 
 invalidCheckedPlanArg :: String -> Bool
 invalidCheckedPlanArg value =
@@ -412,7 +419,8 @@ emitLibraryStage noIncremental arguments = case stripNoIncremental noIncremental
 emitStage :: Bool -> String -> [String] -> IO ()
 emitStage noIncremental kind arguments = case kind of
   "checked" -> compileCrateCommand noIncremental False arguments
-  "checked-artifacts" -> emitArtifacts noIncremental arguments
+  "checked-artifacts" -> emitArtifacts False noIncremental arguments
+  "checked-modules" -> emitArtifacts True noIncremental arguments
   "llvm" -> emitLLVMStage noIncremental False arguments
   "library-llvm" -> emitLibraryStage noIncremental arguments
   "object" -> ioBind (PlanBuild.objectCommandWith noIncremental False kind arguments) requireResult
@@ -968,6 +976,7 @@ crateUsage =
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--no-incremental] [--codegen-cache DIR --query-report FILE]\n"
+    ++ "  emlf build --emit checked-modules [--no-incremental] [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
     ++ "  emlf build --emit checked-artifacts --no-incremental [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
     ++ "  emlf build --emit llvm|object [--object PATH] --interface FILE.mlfci --installed PLAN [--native-request FILE]\n"
     ++ "  emlf build --emit library-llvm|library-object [--object PATH] FILE.mlfci --installed PLAN --native-request FILE\n"

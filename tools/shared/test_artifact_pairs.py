@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import struct
 import json
+import os
 from pathlib import Path
 import resource
 import shutil
@@ -665,6 +666,117 @@ A.seed
 """
 
 
+def checked_modules(scratch, compiler):
+    """Exercise exact package reuse on the host, including missing and changed mirrors."""
+    work = (scratch / 'modules').resolve()
+    work.mkdir()
+    store = work / 'store'
+    store.mkdir(mode=0o700)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('MLF_')}
+    env['MLF_CHECKED_STORE'] = str(store)
+
+    def pack(fields):
+        return ''.join(f'{len(str(f))}:{f}' for f in fields)
+
+    def write(name, text):
+        path = work / name
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def spec(name, sources, deps=()):
+        entries = pack(pack([key, write(key + '.emlf', f'module {key} where\n{body}\n')])
+                       for key, body in sources.items())
+        return write(name + '.spec', pack(['MLF-CRATE-1', f'test-{name}/1.0.0/library', '', 'false',
+                                           entries, pack(deps), work / (name + '-cache'), work / 'builtin']))
+
+    def invoke(*args, emit='checked-modules', error=None):
+        result = subprocess.run([compiler, 'build', '--emit', emit, *args], cwd=work,
+                                capture_output=True, timeout=120, env=env)
+        tools.require(result.returncode == int(error is not None) and not result.stdout and
+                      (error in result.stderr if error else not result.stderr),
+                      f'{emit} {args}: {result.returncode} {result.stderr[:512]!r}')
+
+    a = spec('alpha', dict(A='import B ()\nseed :: Int\nseed = 42', B='import A (seed)\nrelay = seed',
+                           Empty='', Self='import Self ()\nlocal = 5'))
+    b = spec('beta', dict(Client='import B (relay)\nresult = relay'), [work / 'alpha.mlfci'])
+    plan = write('steps', pack(['MLF-CRATE-PLAN-1', pack([pack([a, work / 'alpha'])])]))
+    args = ['--steps', plan, b, '-o', work / 'beta']
+    # The installer and the first step must preserve even a later, as yet unread spec.
+    for path, error in [('builtin.mlfci', b'unsafe implicit Prelude path'),
+                        ('alpha.queries', b'unsafe crate output path')]:
+        target = write(path, b.read_text())
+        invoke('--steps', plan, target, '-o', work / 'beta', error=error)
+        tools.require(target.read_bytes() == b.read_bytes() and not (work / 'beta.mlfci').exists(), path)
+        target.unlink()
+    invoke('--no-incremental', 'missing.spec', '-o', '.', emit='checked-artifacts',
+           error=b'crate specification does not exist')
+    invoke('--no-incremental', '--verify-artifacts', *args, emit='checked-artifacts')
+    pairs = {p: p.read_bytes() for name in ('alpha', 'beta')
+             for p in [work / (name + '.mlfci'), work / (name + '.mlfco')]}
+    reports = [work / (name + '.queries') for name in ('alpha', 'beta')]
+    groups = [[('A', 'A', False), ('B', 'A', False), ('Empty', 'Empty', False), ('Self', 'Self', True)],
+              [('Client', 'Client', False)]]
+
+    def check(reasons, statuses, *flags):
+        invoke(*flags, *args)
+        for report, rows, reason, (ci, co) in zip(reports, groups, reasons, statuses, strict=True):
+            exact = reason == 'exact'
+            comparison = 'same' if exact else 'unknown'
+            expected = dict(format='MLF-MODULE-REPORT-1', crate=f'test-{report.stem}/1.0.0/library',
+                            reason=reason, interface_file=ci, object_file=co,
+                            checked_modules=0 if exact else len(rows), reused_modules=len(rows) if exact else 0,
+                            modules=[dict(module=m, component=c, self_import=s, action='reuse' if exact else 'check',
+                                          interface=comparison, implementation=comparison) for m, c, s in rows])
+            tools.require(json.loads(report.read_bytes()) == expected, f'wrong {reason} report for {report}')
+        tools.require(all(p.read_bytes() == raw for p, raw in pairs.items()), 'typed pair changed')
+
+    written = ('written', 'written')
+    retained = ('retained', 'retained')
+    check(['no-exact-generation'] * 2, [written] * 2)
+    check(['exact'] * 2, [retained] * 2)
+    (work / 'alpha.mlfci').unlink()
+    (work / 'beta.mlfco').unlink()
+    check(['exact'] * 2, [('restored', 'retained'), ('retained', 'restored')])
+    for path in [*pairs, *reports]:
+        path.unlink()
+    check(['exact'] * 2, [('restored', 'restored')] * 2)
+    (work / 'alpha.mlfco').write_bytes(b'wrong object')
+    check(['damaged-generation', 'exact'], [written, retained])
+    check(['unmanaged'] * 2, [written] * 2, '--verify-artifacts')
+    invoke('--no-incremental', *args)
+    tools.require(not any(p.exists() for p in reports), 'stale module report')
+    check(['exact'] * 2, [retained] * 2)
+
+    # A saved consumer still needs this invocation's installed interface pins.
+    builtin = work / 'builtin.mlfci'
+    provider = work / 'alpha.mlfci'
+    for path in [a, work / 'alpha.mlfco', work / 'builtin.mlfco',
+                 *(work / (name + '.emlf') for name, _, _ in groups[0])]:
+        path.unlink()
+
+    def installed(pin):
+        rows = pack([pack(['mlf:builtin-shared-haskell-v1:16', builtin, digest(builtin.read_bytes()).decode(), '', '']),
+                     pack(['test-alpha/1.0.0/library', provider, pin, '', builtin])])
+        return write('installed', pack(['MLF-CRATE-PLAN-2', rows, '']))
+
+    steps = installed(digest(pairs[provider]).decode())
+    client_args = ['--steps', steps, b, '-o', work / 'client']
+    invoke(*client_args)
+    for ext in ('.mlfci', '.mlfco'):
+        (work / ('client' + ext)).unlink()
+    installed('0' * 64)
+    invoke(*client_args, error=b'installed artifact pin')
+    tools.require(not (work / 'client.mlfci').exists() and not (work / 'client.mlfco').exists(),
+                  'restored with a stale provider pin')
+    installed(digest(pairs[provider]).decode())
+    invoke(*client_args)
+    report = json.loads((work / 'client.queries').read_bytes())
+    tools.require(report['reason'] == 'exact' and report['reused_modules'] == 1 and
+                  all((work / ('client' + ext)).read_bytes() == pairs[work / ('beta' + ext)]
+                      for ext in ('.mlfci', '.mlfco')), 'installed consumer restoration')
+    return {p.name: digest(raw).decode() for p, raw in pairs.items()}
+
+
 def installed_links(scratch, compiler, producer):
     """The old reader supplies the code generation oracle for the same sources."""
     work = (scratch / 'installed').resolve()
@@ -1214,6 +1326,7 @@ def main():
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)
         results['plan'] = checked_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
+        results['modules'] = checked_modules(Path(directory), receipt.parent / 'bin/emlf')
         results['installed'] = installed_links(Path(directory), receipt.parent / 'bin/emlf', producer)
         results['graph'] = graph_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
         tools.require(images == {n: tools.sha(p) for n, p in binaries.items()}, 'changed fixture')

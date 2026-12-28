@@ -12,7 +12,7 @@
 -- length and digest in a trusted directory. There is no lookup of loose
 -- payload files, including when preparing the first generation.
 module Bootstrap.GenerationImage
-  ( pack, open )
+  ( pack, open, packModules, openModules )
 where
 
 import Bootstrap.ArtifactPair (need)
@@ -92,13 +92,20 @@ putGraph h session@(G.Session store config previous old nodes _) = do
 pack :: String -> ByteArray -> ByteArray -> String -> String -> G.Session -> IO ByteArray
 pack identity ci co row groups session = do
   graph <- buffer (\h -> putGraph h session)
+  frame identity ci co row groups (\h -> putFrame h graph)
+
+-- Exact whole-package snapshots have no declaration cache. The tag is
+-- inside the separately committed image and the section must end here.
+packModules identity ci co = frame identity ci co "MLF-MODULES-1" "" (\_ -> ioReturn ())
+
+frame identity ci co row groups finish =
   buffer (\h -> do
     putText h identity
     putFrame h ci
     putFrame h co
     putText h row
     putText h groups
-    putFrame h graph)
+    finish h)
 
 -- Accumulate field spans without creating views into a writable array.
 spanOf :: W.Read (Int,Int)
@@ -122,7 +129,11 @@ textFrame raw span = do
 -- Only the separately committed stamp permits skipping graph decoding.
 -- Rehash the exact snapshot from which we extract the replay fields.
 open :: String -> String -> ByteArray -> IO (ByteArray,ByteArray,String,String)
-open identity expected raw = do
+open = openImage False
+
+openModules = openImage True
+
+openImage modules identity expected raw = do
   actual <- stamp raw
   check (eqString actual expected) "generation image changed"
   size <- lengthByteArray raw
@@ -132,8 +143,9 @@ open identity expected raw = do
         co <- spanOf
         row <- spanOf
         groups <- spanOf
-        graph <- spanOf
-        W.checkRead (snd graph > 0) "empty generation graph"
+        if modules then W.returnRead () else do
+          graph <- spanOf
+          W.checkRead (snd graph > 0) "empty generation graph"
         W.returnRead (binding,ci,co,row,groups)
   (binding,ci,co,row,groups) <- W.runSection raw 0 size layout >>= need
   recorded <- textFrame raw binding
@@ -142,4 +154,5 @@ open identity expected raw = do
   o <- readFrame raw co
   r <- textFrame raw row
   g <- textFrame raw groups
+  check (not modules || (eqString r "MLF-MODULES-1" && eqString g "")) "invalid module generation"
   ioReturn (i,o,r,g)

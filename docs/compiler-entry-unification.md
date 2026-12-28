@@ -197,6 +197,50 @@ object and reports the staging path if recovery fails. A failure during
 cleanup, reporting or unlock after commit can leave a new pair on disk.
 The plan stops on error. Earlier successful steps remain committed.
 
+### Reporting modules and restoring a whole typed pair
+
+Use `checked-modules` to produce the same typed artifacts with a module
+report. It accepts the spec and optional plans described above. Use a
+dedicated prefix and query directory for each step.
+
+```sh
+mkdir -m 700 checked-store
+export MLF_CHECKED_STORE="$PWD/checked-store"
+emlf build --emit checked-modules --steps PLAN SPEC -o PREFIX
+```
+
+Use the canonical absolute path of an existing private directory for the
+store. Without an eligible store the compiler checks every step from source.
+A fresh check verifies the staged pair against the source projection
+before publishing it. Add `--verify-artifacts` to force this path without
+reading or sealing a generation. Audit and profiling modes also bypass
+generation reuse. With `--no-incremental` or `MLF_INCREMENTAL=0`, a
+successful step clears its report. Neither typed mode accepts
+`-Zincremental-verify-ich`.
+
+Each incremental step writes `PREFIX.queries` in `MLF-MODULE-REPORT-1`
+format. The report lists the modules in source table order. Modules in
+the same strongly connected component share a representative name.
+`self_import` records a direct import of the module itself. Repeated
+imports count as one edge for this calculation only. The object index
+preserves the original import sites and their selections.
+
+The decision applies to the entire package. The compiler still reads and
+parses source, loads dependencies and prepares the crate on an exact hit.
+It checks the trusted record, image, interface and object pin before
+reusing the verified implementation. Changed source or a different
+physical dependency pin requires a full check, even if the public
+interface would be unchanged. This mode has no per-module cutoff.
+
+| Report reason | Module action | Interface and implementation | Each public file |
+| --- | --- | --- | --- |
+| `exact` | `reuse` | `same` | `retained` if present or `restored` if missing |
+| `unmanaged`, `no-exact-generation`, `damaged-generation` or `invalid-interface` | `check` | `unknown` | `written` |
+
+The report describes this invocation. Only the private commit record can
+authorize reuse. See [prefix recovery](#recovering-a-checked-output-prefix)
+for the publication order and failure behavior.
+
 ### Linking installed typed pairs
 
 Use a separate link plan for a complete installation. For example, a
@@ -284,19 +328,18 @@ This assumes cooperating writers, stable directories and atomic renames.
 It covers process interruption. A kill can leave unused scratch directories.
 There is no guarantee of persistence across power loss.
 
-The storage protocol is exercised by the `checked-generations` suite.
-It uses a pre-existing, canonical, dedicated directory selected by
-`MLF_CHECKED_STORE` for trusted records. Keep the directory private and
-stable for all writers to a prefix. The suite invokes the compiler's
-private storage operations in a test build. The command-line driver
-continues to use its existing query path. Setting the variable alone
-does not enable whole-crate reuse.
+The `checked-generations` suite and the explicit `checked-modules`
+command use the same publication protocol. Keep `MLF_CHECKED_STORE`
+private and stable for all writers to a prefix. Setting it alone leaves
+the default artifact format and query behavior unchanged.
 
 The publisher holds the output lock and then the query directory lock.
-It builds a fresh in-memory query graph and writes a self-contained image
-to one of two slots per prefix in the query directory. The image contains
-the final index and reachable payloads, the checked pair, its interface
-record and a report basis. Each image and each public file to be backed up
+It writes a self-contained image to one of two slots per prefix in the
+query directory. The test suite exercises an image containing the final
+query index and reachable payloads, the checked pair, its interface record
+and a report basis. The separate `MLF-MODULES-1` image contains the typed
+pair and its input binding. It omits the declaration graph. The two
+readers reject each other's images. Each image and public file to back up
 must fit in 256 MiB. Control records are bounded to 8 MiB. A trusted record
 binds the prefix, query directory, slot, generation, compiler inputs and
 complete image. Neither a v3 `CURRENT` file nor an output transaction
