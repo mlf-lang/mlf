@@ -43,7 +43,17 @@ tokensFor = snd . mapAccumL token 5
       let end = column + fromIntegral (length spelling)
       in (end+1, Lexer.Token (H.literal spelling) 3 column 3 end)
 
+adjacentTokensFor :: [String] -> [Lexer.Token]
+adjacentTokensFor = snd . mapAccumL token 5
+  where
+    token column spelling =
+      let end = column + fromIntegral (length spelling)
+      in (end, Lexer.Token (H.literal spelling) 3 column 3 end)
+
 stateFor syntax spellings = Parsec.initialParseState "Operators.hs" (tokensFor spellings)
+  (Lexer.Token "<end>" 9 7 9 7) syntax "Operators" "span-package"
+
+adjacentStateFor syntax spellings = Parsec.initialParseState "Operators.hs" (adjacentTokensFor spellings)
   (Lexer.Token "<end>" 9 7 9 7) syntax "Operators" "span-package"
 
 -- Reconstruct spans from the consumed prefix as the original parser did.
@@ -137,22 +147,31 @@ operatorChecks = do
       inputs = errors ++ [reference ++ [")"] ++ replicate n "tail"
         | reference <- references, n <- [0,1,256]]
   forM_ [T.SharedHaskellV1,T.MetadataSyntax, T.MlfHaskellV1] $ \syntax ->
-    forM_ inputs $ \input -> do
-      let state = stateFor syntax input
-      forM_ [id,Parsec.pTry] $ \attempt ->
-        check ("operator prefix preserves full parse result: " ++ show (take 8 input))
-          (sameResult (Parsec.pRun (attempt oldPrefix) state)
-            (Parsec.pRun (attempt Parser.parenthesizedOperatorReference) state))
-      let applied parser = Parsec.pMap Parser.infixItemExpr parser
-      check ("infix endpoints preserve item spans: " ++ show (take 8 input))
-        (sameResult (Parsec.pRun (applied oldInfix) state)
-          (Parsec.pRun (applied Parser.mlfInfixItem) state))
+    forM_ [stateFor syntax, adjacentStateFor syntax] $ \mkState ->
+      forM_ inputs $ \input -> do
+        let state = mkState input
+        forM_ [id,Parsec.pTry] $ \attempt ->
+          check ("operator prefix preserves full parse result: " ++ show (take 8 input))
+            (sameResult (Parsec.pRun (attempt oldPrefix) state)
+              (Parsec.pRun (attempt Parser.parenthesizedOperatorReference) state))
+        let applied parser = Parsec.pMap Parser.infixItemExpr parser
+        check ("infix endpoints preserve item spans: " ++ show (take 8 input))
+          (sameResult (Parsec.pRun (applied oldInfix) state)
+            (Parsec.pRun (applied Parser.mlfInfixItem) state))
 
   -- Independently pin the original whole-token endpoint when pSymbolPrefix
   -- splits a qualifier's dot from the final '.++' token.
-  let state = stateFor T.SharedHaskellV1 ["M",".","N",".++",")","tail"]
+  let adjacentQual =
+        [ Lexer.Token "M" 3 5 3 6
+        , Lexer.Token "." 3 6 3 7
+        , Lexer.Token "N" 3 7 3 8
+        , Lexer.Token ".++" 3 8 3 11
+        , Lexer.Token ")" 3 11 3 12
+        , Lexer.Token "tail" 3 13 3 17
+        ]
+      state = Parsec.initialParseState "Operators.hs" adjacentQual (Lexer.Token "<end>" 9 7 9 7) T.SharedHaskellV1 "Operators" "span-package"
       expected = T.SCallSite "++"
-        (T.SourceSpan "span-package" "Operators" "Operators.hs" 3 5 3 14)
+        (T.SourceSpan "span-package" "Operators" "Operators.hs" 3 5 3 11)
         (T.SVar "M.N.++")
   case Parsec.pRun Parser.parenthesizedOperatorReference state of
     Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _ _ _) True -> do
@@ -161,6 +180,11 @@ operatorChecks = do
       check "prefix leaves closing delimiter and continuation untouched"
         (map (H.unpack . Lexer.tokenText) rest == [")","tail"])
     _ -> fail "qualified prefix did not parse"
+  -- Spaced qualifiers are rejected uniformly across profiles even without lexer validation.
+  forM_ [T.SharedHaskellV1, T.MlfHaskellV1] $ \syntax ->
+    case Parsec.pRun Parser.parenthesizedOperatorReference (stateFor syntax ["M",".","N",".++",")","tail"]) of
+      Parsec.PFailure _ _ _ -> pure ()
+      Parsec.PSuccess _ _ _ -> fail "spaced qualified operator unexpectedly parsed"
 
 atomChecks :: IO ()
 atomChecks = do
@@ -174,16 +198,17 @@ atomChecks = do
                  , ["if","x","then","a","else","b"], ["case","x","of"], ["let"], ["\\","x","->"]
                  , ["do","{"], ["("], ["-","1"], ["x","::","Int"] ]
       endings = [[x] | x <- ["in","of","then","else","where",";",")","}","]",","] ++ map H.unpack Lexer.sharedValueOperators]
-  forM_ [T.SharedHaskellV1,T.MlfHaskellV1,T.MetadataSyntax] $ \syntax -> do
-    let compareParsers reference actual input =
-          let state = stateFor syntax input
-          in check ("direct atom dispatch " ++ show input)
-               (sameResult (Parsec.pRun reference state) (Parsec.pRun actual state))
-    forM_ examples $ \input -> do
-      compareParsers Parser.sharedAtomChoices Parser.sharedAtom input
-      compareParsers operands Parser.operand input
-      compareParsers Parser.mlfParenthesizedAtomChoices Parser.mlfParenthesizedAtom (input ++ [")","tail"])
-    forM_ endings $ \ending -> compareParsers args Parser.application ("Node" : "x" : ending)
+  forM_ [T.SharedHaskellV1,T.MlfHaskellV1,T.MetadataSyntax] $ \syntax ->
+    forM_ [stateFor syntax, adjacentStateFor syntax] $ \mkState -> do
+      let compareParsers reference actual input =
+            let state = mkState input
+            in check ("direct atom dispatch " ++ show input)
+                 (sameResult (Parsec.pRun reference state) (Parsec.pRun actual state))
+      forM_ examples $ \input -> do
+        compareParsers Parser.sharedAtomChoices Parser.sharedAtom input
+        compareParsers operands Parser.operand input
+        compareParsers Parser.mlfParenthesizedAtomChoices Parser.mlfParenthesizedAtom (input ++ [")","tail"])
+      forM_ endings $ \ending -> compareParsers args Parser.application ("Node" : "x" : ending)
   let manual tokens end = Parsec.initialParseState "Rows.hs" tokens end T.SharedHaskellV1 "Rows" "rows"
       eof = Lexer.Token (error "operand inspected EOF text") 1 1 1 1
       qualifiedOp = Lexer.Token "M" 1 1 1 2 : Lexer.Token ".+" 1 2 1 4 : error "forced operator suffix"
@@ -193,6 +218,116 @@ atomChecks = do
   case Parsec.pRun Parser.sharedAtom (manual qualifiedOp eof) of
     Parsec.PFailure _ _ False -> pure ()
     _ -> fail "a qualified operator is not an ordinary atom"
+  forM_ [T.MlfHaskellV1, T.SharedHaskellV1] $ \syntax -> do
+    let manualProfile tokens = Parsec.initialParseState "Rows.hs" tokens eof syntax "Rows" "rows"
+        lazyTrue = Lexer.Token "True" 1 1 1 5 : error "forced True suffix"
+        lazyFalse = Lexer.Token "False" 1 1 1 6 : error "forced False suffix"
+        lazyQualTrue =
+          Lexer.Token "M" 1 1 1 2
+            : Lexer.Token "." 1 2 1 3
+            : Lexer.Token "True" 1 3 1 7
+            : error "forced M.True suffix"
+        lazyNodeEnd =
+          [ Lexer.Token "Node" 1 1 (error "forced Node endLine") 5
+          , Lexer.Token ";" 1 5 1 6
+          ]
+        lazyParenNodeEnd =
+          [ Lexer.Token "Node" 1 1 (error "forced paren Node endLine") 5
+          , Lexer.Token ")" 1 5 1 6
+          ]
+    case Parsec.pRun Parser.sharedAtom (manualProfile qualifiedOp) of
+      Parsec.PFailure _ _ False -> pure ()
+      _ -> fail "a qualified operator is not an ordinary atom"
+    case Parsec.pRun Parser.sharedAtom (manualProfile lazyNodeEnd) of
+      Parsec.PSuccess value _ True ->
+        check "sharedAtom constructor keeps endLine lazy before non-dot" (Equality.eqSExpr value (T.SConstructor "Node"))
+      _ -> fail "sharedAtom failed on lazy Node endLine"
+    case Parsec.pRun Parser.mlfParenthesizedAtom (manualProfile lazyParenNodeEnd) of
+      Parsec.PSuccess value _ True ->
+        check "mlfParenthesizedAtom constructor keeps endLine lazy before )" (Equality.eqSExpr value (T.SConstructor "Node"))
+      _ -> fail "mlfParenthesizedAtom failed on lazy Node endLine"
+    case Parsec.pRun Parser.upperReference (manualProfile lazyTrue) of
+      Parsec.PSuccess name _ True -> check "upperReference True stays lazy" (H.unpack name == "True")
+      _ -> fail "upperReference failed on lazy True"
+    case Parsec.pRun Parser.upperReference (manualProfile lazyFalse) of
+      Parsec.PSuccess name _ True -> check "upperReference False stays lazy" (H.unpack name == "False")
+      _ -> fail "upperReference failed on lazy False"
+    case Parsec.pRun Parser.upperReference (manualProfile lazyQualTrue) of
+      Parsec.PSuccess name _ True -> check "upperReference M.True stays lazy" (H.unpack name == "M.True")
+      _ -> fail "upperReference failed on lazy M.True"
+  let sharedLazyNode =
+        [ Lexer.Token "Node" 1 1 (error "forced Shared Node endLine") 5
+        , Lexer.Token ";" 1 5 1 6
+        ]
+      sharedLazyParenNode =
+        [ Lexer.Token "Node" 1 1 (error "forced Shared paren Node endLine") 5
+        , Lexer.Token ")" 1 5 1 6
+        ]
+      sharedLazyQualNode =
+        [ Lexer.Token "M" 1 1 1 2
+        , Lexer.Token "." 1 2 1 3
+        , Lexer.Token "Node" 1 3 (error "forced Shared M.Node endLine") 7
+        , Lexer.Token ";" 1 7 1 8
+        ]
+      sharedLazyQualParenNode =
+        [ Lexer.Token "M" 1 1 1 2
+        , Lexer.Token "." 1 2 1 3
+        , Lexer.Token "Node" 1 3 (error "forced Shared paren M.Node endLine") 7
+        , Lexer.Token ")" 1 7 1 8
+        ]
+      mlfNonAdjacentText =
+        [ Lexer.Token "Node" 1 1 1 5
+        , Lexer.Token (error "forced non-adjacent token text") 1 7 1 8
+        ]
+      metaOpTokens =
+        [ Lexer.Token "M" 1 1 1 2
+        , Lexer.Token ".+" 1 2 1 4
+        ]
+      metaSpacedDot =
+        [ Lexer.Token "M" 1 1 1 2
+        , Lexer.Token "." 1 3 1 4
+        , Lexer.Token "X" 1 4 1 5
+        ]
+  case Parsec.pRun Parser.upperReference (manual sharedLazyNode eof) of
+    Parsec.PSuccess name _ True -> check "Shared upperReference keeps endLine lazy before non-dot" (H.unpack name == "Node")
+    _ -> fail "Shared upperReference failed on lazy Node endLine"
+  case Parsec.pRun Parser.sharedAtom (manual sharedLazyQualNode eof) of
+    Parsec.PSuccess value _ True ->
+      check "Shared sharedAtom M.Node keeps endLine lazy before non-dot" (Equality.eqSExpr value (T.SConstructor "M.Node"))
+    _ -> fail "Shared sharedAtom failed on lazy M.Node endLine"
+  case Parsec.pRun Parser.sharedAtomChoices (manual sharedLazyNode eof) of
+    Parsec.PSuccess value _ True ->
+      check "Shared sharedAtomChoices Node keeps endLine lazy before non-dot" (Equality.eqSExpr value (T.SConstructor "Node"))
+    _ -> fail "Shared sharedAtomChoices failed on lazy Node endLine"
+  case Parsec.pRun Parser.sharedAtomChoices (manual sharedLazyQualNode eof) of
+    Parsec.PSuccess value _ True ->
+      check "Shared sharedAtomChoices M.Node keeps endLine lazy before non-dot" (Equality.eqSExpr value (T.SConstructor "M.Node"))
+    _ -> fail "Shared sharedAtomChoices failed on lazy M.Node endLine"
+  case Parsec.pRun Parser.mlfParenthesizedAtomChoices (manual sharedLazyParenNode eof) of
+    Parsec.PSuccess value _ True ->
+      check "Shared mlfParenthesizedAtomChoices Node keeps endLine lazy before )" (Equality.eqSExpr value (T.SConstructor "Node"))
+    _ -> fail "Shared mlfParenthesizedAtomChoices failed on lazy Node endLine"
+  case Parsec.pRun Parser.mlfParenthesizedAtomChoices (manual sharedLazyQualParenNode eof) of
+    Parsec.PSuccess value _ True ->
+      check "Shared mlfParenthesizedAtomChoices M.Node keeps endLine lazy before )" (Equality.eqSExpr value (T.SConstructor "M.Node"))
+    _ -> fail "Shared mlfParenthesizedAtomChoices failed on lazy M.Node endLine"
+  case Parsec.pRun (Parser.qualified Parser.upperIdentifier) (manual sharedLazyNode eof) of
+    Parsec.PSuccess name _ True -> check "Shared qualified upperIdentifier Node keeps endLine lazy" (H.unpack name == "Node")
+    _ -> fail "Shared qualified upperIdentifier failed on lazy Node endLine"
+  case Parsec.pRun (Parser.qualified Parser.upperIdentifier) (manual sharedLazyQualNode eof) of
+    Parsec.PSuccess name _ True -> check "Shared qualified upperIdentifier M.Node keeps endLine lazy" (H.unpack name == "M.Node")
+    _ -> fail "Shared qualified upperIdentifier failed on lazy M.Node endLine"
+  case Parsec.pRun Parser.upperReference (Parsec.initialParseState "Rows.hs" mlfNonAdjacentText eof T.MlfHaskellV1 "Rows" "rows") of
+    Parsec.PSuccess name _ True -> check "MLF upperReference keeps non-adjacent token text lazy" (H.unpack name == "Node")
+    _ -> fail "MLF upperReference failed on lazy non-adjacent text"
+  case Parsec.pRun Parser.upperReference (Parsec.initialParseState "Meta.hs" metaOpTokens eof T.MetadataSyntax "Meta" "meta") of
+    Parsec.PSuccess name (Parsec.ParseState _ (restTok : _) _ _ _ _ _ _) True ->
+      check "MetadataSyntax upperReference does not split adjacent .+" (H.unpack name == "M" && H.unpack (Lexer.tokenText restTok) == ".+")
+    _ -> fail "MetadataSyntax upperReference failed on adjacent .+"
+  case Parsec.pRun Parser.upperReference (Parsec.initialParseState "Meta.hs" metaSpacedDot eof T.MetadataSyntax "Meta" "meta") of
+    Parsec.PSuccess name (Parsec.ParseState _ (restTok : _) _ _ _ _ _ _) True ->
+      check "MetadataSyntax upperReference keeps spaced dot unconsumed" (H.unpack name == "M" && H.unpack (Lexer.tokenText restTok) == ".")
+    _ -> fail "MetadataSyntax upperReference failed on spaced dot"
   -- A constructor table combines string decoding, nested application
   -- and repeated parenthesized expressions. Construct its tree directly.
   let rowText i = "Row \"k" ++ show i ++ "\" (Just (Pair " ++ show (i+11) ++ " " ++ show (2*i+3) ++ "))"
@@ -508,6 +643,7 @@ moduleHeaderChecks = do
         , ("MlfInfixLazyBraces.emlf", "module A where { ~x %% y = y }\n")
         , ("MlfInfixLazyLayout.emlf", "module A where\n~x %% y = y\n")
         , ("MlfInfixLazyAfterImport.emlf", "module A where\nimport B\n~x %% y = y\n")
+        , ("MlfComposeBody.emlf", "module A where\nimport B\nf = Just . g\n")
         ]
   forM_ validCases $ \(file, src) -> do
     let expected = fullSummary file src
@@ -566,6 +702,10 @@ moduleHeaderChecks = do
         , ("SameIndentSemiAfterImport.hs", sharedPrologue ++ "module A where\nimport B\n; import C\n", "shared continuation lines must be indented")
         , ("MlfSemiAfterWhere.emlf", "module A where ; import B\n", "unexpected ;")
         , ("MlfBraceAfterWhere.emlf", "module A where }", "unexpected }")
+        , ("MlfDotNextLineAfterImport.emlf", "module A where\nimport B\n.C\n", "qualified names must not contain whitespace before the dot")
+        , ("MlfTrailingDotBeforeBody.emlf", "module A where\nimport B.\nx = 1\n", "qualified names must not contain whitespace after the dot")
+        , ("MlfIncompleteDot.emlf", "module A where\nimport B.", "incomplete qualified name")
+        , ("MlfSpaceDot.emlf", "module A where\nimport B . C\nx = 1\n", "unexpected .")
         -- v4 SSOT: embedded '--' in operators and deferred token errors match full parser.
         , ("EmbedDashTab.hs", sharedPrologue ++ "module A where\nimport B (+-- \tx\n  )\n", "token is outside shared-haskell-v1: +--")
         , ("EmbedDashAscii.hs", sharedPrologue ++ "module A where\nimport B (+-- --x\n  )\n", "token is outside shared-haskell-v1: +--")

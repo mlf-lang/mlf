@@ -753,7 +753,7 @@ module MLF.Tests.SharedFrontend where {
       "do { let { use :: (forall a. a -> a) -> Bool; use = \\g -> let n = g 1 in g True }; use (\\x -> x) }"
       recursiveBool;
     recursiveRejected "raw do expression annotation preserves inference"
-      "do { let use = ((\\g -> let n = g 1 in g True) :: (forall a. a -> a) -> Bool); use (\\x -> x) }"
+      "do { let { use = ((\\g -> let n = g 1 in g True) :: (forall a. a -> a) -> Bool) }; use (\\x -> x) }"
       "type constructor mismatch";
     recursiveAccepted "shared top declaration preserves rank two checking"
       (source sharedDeclaration) recursiveBool;
@@ -2875,9 +2875,18 @@ module MLF.Tests.SharedFrontend where {
     fullRef = Parsing.pChainr reference (at ["$"]);
     remaining = \(Parsing.ParseState _ tokens _ _ _ _ _ _) -> map Lexer.tokenText tokens;
     sameState = \a b -> Parsing.stateOffset a == Parsing.stateOffset b && eqList eqString (remaining a) (remaining b);
+    isUpperStart s = stringLength s > 0 && stringCodeAt s 0 >= 65 && stringCodeAt s 0 <= 90;
+    placeTokens col prev words = case words of {
+      [] -> [];
+      word : rest -> let {
+        attach = eqString prev "." ||
+          (isUpperStart prev && stringLength word > 0 && stringCodeAt word 0 == 46);
+        startCol = if attach then col else col + 1;
+        endCol = startCol + stringLength word
+      } in Lexer.Token word 3 startCol 3 endCol : placeTokens endCol word rest
+    };
     agrees = \spellings -> let {
-      tokens = zipWith (\index word -> Lexer.Token word 3 (index * 5) 3 (index * 5 + stringLength word))
-        (range 1 (length spellings)) spellings;
+      tokens = placeTokens 1 "" spellings;
       start = Parsing.initialParseState "Prec.hs" tokens (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg"
     } in case (Parsing.pRun fullRef start, Parsing.pRun P.surfaceInfixExpr start) of {
       (Parsing.PSuccess a end used, Parsing.PSuccess b next more) ->
@@ -2898,6 +2907,14 @@ module MLF.Tests.SharedFrontend where {
     mapM_ (\s -> check ("shared infix precedence, associativity, spans, residual tokens and errors: " ++ intercalate " " s) (agrees s))
       (append examples combinations);
     check "trailing dot fails infix parse"
+      (case Parsing.pRun P.surfaceInfixExpr
+         (Parsing.initialParseState "Prec.hs"
+            [Lexer.Token "x" 3 5 3 6, Lexer.Token "M" 3 10 3 11, Lexer.Token "." 3 11 3 12]
+            (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg") of {
+         Parsing.PFailure _ _ _ -> True;
+         _ -> False
+       });
+    check "spaced trailing dot fails infix parse"
       (case Parsing.pRun P.surfaceInfixExpr
          (Parsing.initialParseState "Prec.hs"
             [Lexer.Token "x" 3 5 3 6, Lexer.Token "M" 3 10 3 11, Lexer.Token "." 3 15 3 16]
@@ -3024,7 +3041,7 @@ module MLF.Tests.SharedFrontend where {
     mlfInt "f x\n  | ok = y\n  | otherwise = 0\n  where\n    y = twice x\n    ok = y > 0\n    twice a = a + a\nf 21" 42;
     mlfInt "f True = y where { y = 2 }\nf False = y where { y = 40 }\nf True + f False" 42;
     mlfInt "f n = yes n where { yes k = if k == 0 then 42 else no (k-1); no k = yes k }\nf 2" 42;
-    mlfInt "f x = case x of _ -> y where { y = g where { g = 42 } }\nf True" 42;
+    mlfInt "f x = case x of { _ -> y } where { y = g where { g = 42 } }\nf True" 42;
     mlfInt "class Test a where { test :: a -> Int }\ninstance Test Int where { test n = twice n where { twice k = k + k } }\ntest (21 :: Int)" 42;
     check "where closes the final implicit do" (isRight (mlfParse
       "f n = do\n  ioReturn y\n  where\n    y = n"));
@@ -3061,9 +3078,9 @@ module MLF.Tests.SharedFrontend where {
           Left message -> eqString "Irrefutable pattern failed" message; _ -> False })
       }
     };
-    mlfInt "data Box a = Box a\ndata Maybe a = Nothing | Just a\ncase do { let Just x = Nothing; Box 42 } of { Box n -> n }" 42;
-    mlfInt "case do { let (a,b) = (q,2); q = 40; [a+b] } of { [n] -> n; _ -> 0 }" 42;
-    mlfInt "case do { let (_,x) = (1,42); [x] :: [Int] } of { [n] -> n; _ -> 0 }" 42;
+    mlfInt "data Box a = Box a\ndata Maybe a = Nothing | Just a\ncase do { let { Just x = Nothing }; Box 42 } of { Box n -> n }" 42;
+    mlfInt "case do { let { (a,b) = (q,2); q = 40 }; [a+b] } of { [n] -> n; _ -> 0 }" 42;
+    mlfInt "case do { let { (_,x) = (1,42) }; [x] :: [Int] } of { [n] -> n; _ -> 0 }" 42;
     let { constrained = "import MLF.Primitive\nf :: forall a. a -> Int\nf x = let { \"a\" = x } in 7\nf True" };
     constraint <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ constrained);
     check "unused pattern retains its dictionary obligations" (case constraint of {
@@ -3083,7 +3100,7 @@ module MLF.Tests.SharedFrontend where {
             }
           } };
     mapM_ missing ["main = let _ = f () in 7","main = let ~_ = f () in 7",
-      "main = do { let _ = f (); printInt 7 }","main = 7 where { _ = f () }",
+      "main = do { let { _ = f () }; printInt 7 }","main = 7 where { _ = f () }",
       "main = [7 | let { _ = f () }]"];
     mlfInt (classDecl ++ "instance C () where { f u = 3 }\nlet _ = f () in 7") 7;
     mlfInt "let _ = (panic \"unused\" :: Int) in 7" 7;
@@ -3092,7 +3109,43 @@ module MLF.Tests.SharedFrontend where {
     check "invalid local pattern declarations" (all (\s -> isLeft (mlfParse s))
       ["let { (a,a) = (1,2) } in a","let { (a,b) = (1,2); a z = z } in b",
        "let { (a,b) = (1,2); (b,c) = (2,3) } in a","let { a :: Int; (b,c) = (1,2) } in b",
-       "module M where { (x,y) = (1,2) }"]);
+       "module M where { (x,y) = (1,2) }",
+       "main = case (do { let (a, b) = (40, 2); [a + b] }) of { [n] -> n; _ -> 0 }",
+       "main = case (do { let x = 1; [x] }) of { [n] -> n; _ -> 0 }"]);
+    check "mlf layout enforces unified Haskell 2010 offside rules"
+      (all (\s -> case mlfParse s of {
+        Left msg -> recursiveContains "an explicit brace cannot close" msg;
+        Right _ -> False
+      })
+        ["main = do { ioReturn 1; do\n  ioReturn 2 }",
+         "main = case True of { True -> case False of\n  False -> 1 }",
+         "main = do {\n  case True of\n    True -> ioReturn 1\n    False -> ioReturn 0\n    }",
+         "main = do {\n  case True of\n    True -> ioReturn 1\n    False -> ioReturn 0\n      }",
+         "main = do {\n  case True of\n    True -> do\n      ioReturn 1\n     }",
+         "main = do {\n  case True of\n    True -> do\n      ioReturn 1\n    }"] &&
+       all (\s -> case P.parseModule "Example.hs" (source s) of {
+        Left msg -> recursiveContains "an explicit brace cannot close" msg;
+        Right _ -> False
+      })
+        ["main = do { ioReturn 1; do\n  ioReturn 2 }",
+         "main = do {\n  case True of\n    True -> ioReturn 1\n    False -> ioReturn 0\n    }",
+         "main = do {\n  case True of\n    True -> ioReturn 1\n    False -> ioReturn 0\n      }",
+         "main = do {\n  case True of\n    True -> do\n      ioReturn 1\n     }",
+         "main = do {\n  case True of\n    True -> do\n      ioReturn 1\n    }"] &&
+       all (\s -> isLeft (mlfParse s))
+        ["f x = case x of True -> y where y = 1",
+         "f x = case x of\n  True -> y\n    where y = 1",
+         "main = let rec { x :: Int; x = x } in 1"] &&
+       all (\s -> isRight (mlfParse s) && accept s)
+        ["main = do {\n  case True of\n    True -> ioReturn 1\n    False -> ioReturn 0\n}",
+         "main = do {\n  case True of\n    True -> do\n      ioReturn 1\n}",
+         "main = do {\n  case True of\n    True -> do\n      ioReturn 1\n    False -> ioReturn 0\n}",
+         "main = do {\n  case True of\n    True -> ioReturn 1;\n    False -> ioReturn 0;\n}"] &&
+       all (\s -> isRight (mlfParse s))
+        ["f x = case x of\n  True -> y\n  where y = 1",
+         "main = do { let { x = 1 }; ioReturn x }",
+         "module A where { data Flag = On; On .+ x = x }"] &&
+       isLeft (mlfParse "module A where { data Flag = On; On.+ x = x }"));
     check "shared local pattern bindings accept let, do-let, and where" (all accept
       ["main = let { (a,b) = (1,2) } in a","main = do { let { (a,b) = (1,2) }; ioReturn a }",
        "main = [a | let { (a,b) = (1,2) }]","main = a where { (a,b) = (1,2) }"])
@@ -3164,16 +3217,20 @@ module MLF.Tests.SharedFrontend where {
     mlfInt "case ((: []) 2, (1 :) []) of { ([a],[b]) -> a+b; _ -> 0 }" 3;
     mlfInt "(1 * 2 +) 40" 42;
     mlfInt "let { x - 1 = x; x - y = addInt x y } in 10 - 1" 10;
-    mlfInt "let { (.) a b = addInt a b; x = 4 } in (1.x) + (1. x) + (1.) x" 15;
-    mlfInt "let { (.) a b = if eqDouble a 1.5 then b else 0; x = 4 } in 1.5.x" 4;
-    check "standalone points after numbers retain independent token boundaries"
-      (case Lexer.scanMlfTokens "script.emlf" "1.5 1..10 1.5.x (1.)" of {
+    mlfInt "let { (.) a b = addInt a b; x = 4 } in (1 . x) + (1 . x)" 10;
+    mlfInt "let { (.) a b = if eqDouble a 1.5 then b else 0; x = 4 } in 1.5 . x" 4;
+    check "spaced points after numbers retain independent token boundaries"
+      (case Lexer.scanMlfTokens "script.emlf" "1.5 1..10 (1 . x)" of {
         Right (Lexer.Scanned ts _) -> eqList eqString (map Lexer.tokenText ts)
-          ["1.5","1","..","10","1.5",".","x","(","1",".",")"];
+          ["1.5","1","..","10","(","1",".","x",")"];
         _ -> False });
-    check "number-dot adjacency stays confined to MLF"
-      (all (\s -> isLeft (Lexer.scanValidatedSharedTokens "Example.hs" s))
-         ["1.x","1. x","(1.)","1.5.x"] && isLeft (mlfParse "main = 1x"));
+    check "numeric-dot boundary checks are unified across shared and MLF profiles"
+      (all (\s -> isLeft (Lexer.scanValidatedSharedTokens "Example.hs" s) &&
+                  (case Lexer.scanMlfTokens "Example.emlf" s of {
+                    Left msg -> recursiveContains "malformed numeric token boundary" msg;
+                    Right _ -> False
+                  }))
+         ["1.x","1. x","(1.)","1.5.x","1x"]);
     let {
       parseExpr = P.parseExprWithProfile MlfHaskellV1 "p";
       primScope = case Modules.standaloneBuiltinScope [] of {
@@ -3205,7 +3262,16 @@ module MLF.Tests.SharedFrontend where {
     check "prefix and section preserve the actual operator spelling" (case (parseExpr "(A.B.<.>)", resolveExpr "(M.%% 3)") of {
       (Right (SCallSite "<.>" (SourceSpan _ _ _ 1 2 1 9) (SVar "A.B.<.>")), Right (SLam _ _ (SApp (SApp (SCallSite "%%" (SourceSpan _ _ _ 1 2 1 6) (SVar "M.%%")) _) _))) -> True; _ -> False });
     check "ordinary and qualified dots" (all (\s -> isRight (parseExpr s))
-      ["Just . f", "M.f", "(M.<$>)","(M..)","x M.<$> y","(1 M.%%)","((1+2) *)"]);
+      ["Just . f", "(Just .)", "Just .+ x", "M.f", "(M.<$>)","(M..)","x M.<$> y","(1 M.%%)","((1+2) *)"]);
+    check "malformed qualified dot adjacency rejected in MLF"
+      ((case Lexer.scanMlfTokens "Q.emlf" "M. f" of { Left msg -> recursiveContains "whitespace after the dot" msg; Right _ -> False }) &&
+       (case Lexer.scanMlfTokens "Q.emlf" "M." of { Left msg -> recursiveContains "incomplete qualified name" msg; Right _ -> False }) &&
+       (case Lexer.scanMlfTokens "Q.emlf" "M .x" of { Left msg -> recursiveContains "whitespace before the dot" msg; Right _ -> False }) &&
+       all (\s -> isLeft (mlfParse s))
+         ["module A where\nimport B . C\nmain = 1",
+          "module A where\nimport B\n.C\nmain = 1",
+          "module A where\nimport B.\nmain = 1",
+          "main = (Just.)"]);
     check "ambiguous operators and malformed sections"
       (all (\s -> isLeft (resolveExpr s))
          ["a <> b + c","a + b <> c","a < b < c","a <$> b == c","a . b %% c",
@@ -3247,7 +3313,19 @@ module MLF.Tests.SharedFrontend where {
           Left msg -> Lexer.textStartsAt msg 0 "Eq.hs:"; _ -> False
         }) &&
        (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-1)" of {
-          Right (SInfixChain (SUnaryNeg (SIntLit 1)) []) -> True; _ -> False
+          Right (SIntLit (-1)) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-0x20)" of {
+          Right (SIntLit (-32)) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-9223372036854775808)" of {
+          Right (SIntLit n) -> n == (0 - 9223372036854775807 - 1); _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-x)" of {
+          Right (SInfixChain (SUnaryNeg _) []) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-1 + 2)" of {
+          Right (SInfixChain (SInfixChain (SUnaryNeg (SIntLit 1)) [_]) []) -> True; _ -> False
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "(1 +)" of {
           Right (SLam arg Nothing (SApp (SApp (SCallSite "+" _ (SVar "$MLF.Infix.+")) (SIntLit 1)) (SVar v))) -> eqString arg v; _ -> False
@@ -3272,6 +3350,24 @@ module MLF.Tests.SharedFrontend where {
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(Q./= 1)" of {
           Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix.Q./=") (SVar v)) (SIntLit 1))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Q.hs" "M.+" of {
+          Left msg -> eqString msg "Q.hs:1:1: unexpected token"; Right _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Q.emlf" "M.+" of {
+          Left msg -> eqString msg "Q.emlf:1:3: unexpected +; expected variable name"; Right _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Q.hs" "(M.+)" of {
+          Right (SCallSite "+" (SourceSpan "main" "Main" "Q.hs" 1 2 1 5) (SVar "M.+")) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Q.emlf" "(M.+)" of {
+          Right (SCallSite "+" (SourceSpan "main" "Main" "Q.emlf" 1 2 1 5) (SVar "M.+")) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Q.hs" "x M.+ y" of {
+          Right (SApp (SApp (SCallSite "+" (SourceSpan "main" "Main" "Q.hs" 1 3 1 6) (SVar "$MLF.Infix.M.+")) _) _) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Q.emlf" "x M.+ y" of {
+          Right (SInfixChain _ [(SInfixItem op False (Just (SourceSpan "main" "Main" "Q.emlf" 1 3 1 6)), _)]) -> eqString op "M.+"; _ -> False
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "x < y == z && q" of {
           Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
@@ -3402,10 +3498,10 @@ module MLF.Tests.SharedFrontend where {
       "main = case True of { True | False -> 0 | otherwise -> 1; False -> 2 }",
       "main = if True then\n  if | True -> 1\n     | otherwise -> 2\n  else 3",
       "main = case (if | otherwise -> True) of\n  True -> 1\n  False -> 0",
-      "module Main where { main = if | False -> do { ioReturn 0 }\n                              | otherwise -> do { ioReturn 1 } }",
+      "module Main where { main = (if | False -> do { ioReturn 0 }\n                                     | otherwise -> do { ioReturn 1 }) }",
       "main = if | case True of { True -> True; _ -> False } -> 1\n          | otherwise -> 0",
       "main = case if | otherwise -> True of { True -> 1; False -> 2 }",
-      "main = let { x = if | otherwise -> 1 } in x",
+      "main = let { x = (if | otherwise -> 1) } in x",
       "main = if\n  | False -> do\n      ioReturn 0\n  | otherwise -> do\n      ioReturn 1",
       "main = if True then if { | otherwise -> 1 } else 2",
       "let true = 1 in true", "false = 1\nfalse", "rec = 1\nrec", "data Value = Unit\nUnit"];
@@ -3423,6 +3519,8 @@ module MLF.Tests.SharedFrontend where {
       "if { | (otherwise) -> 1 }", "if { | otherwise x -> 1 }",
       "if { | otherwise -> 1; | otherwise -> 2 }", "if | True -> 1",
       "main = if | True -> 1\n        | otherwise -> 2",
+      "module Main where { main = if | False -> do { ioReturn 0 }\n                              | otherwise -> do { ioReturn 1 } }",
+      "main = let { x = if | otherwise -> 1 } in x",
       "f (:) = 1", "\\(%%) (%%) -> 1", "let { ((%%),(%%)) = (addInt,addInt) } in 1",
       "\\(->) -> 1", "\\(%% :: Int -> Int -> Int) -> 1",
       "f = 1\n{-# LANGUAGE GADTs #-}", "import Prelude\n1", "import MLF.Host.Base\n1", "main = 1\n-- mlf:syntax mlf-haskell-v1"];
@@ -3456,7 +3554,7 @@ module MLF.Tests.SharedFrontend where {
         "class C a where { m :: a -> Int }\ninstance C Int where { infixl 6 + }\nmain = 1",
         "f :: bot -> bot\nf x = x\nmain = 1",
         "f :: forall (a >= bot). a -> a\nf x = x\nmain = 1",
-        "main = let rec = 1 in rec",
+        "main = let rec { x = 1 } in x",
         "main = case 1 of { x | x == 1 -> 1; _ -> 0 }"] &&
        all (\e -> isLeft (P.parseExprWithProfile SharedHaskellV1 "Expr.hs" e))
          ["R { a = 1 }", "case 1 of { x | x == 1 -> 1 }", "\\(+) -> 1", "\\(x :: Int) -> x"] &&
@@ -3466,7 +3564,8 @@ module MLF.Tests.SharedFrontend where {
        all (\a -> isRight (P.parseAnnotationWithProfile SharedHaskellV1 a))
          ["forall bot. bot -> bot", "forall exists. exists -> exists", "forall (a :: *). a -> a"] &&
        all (\s -> isRight (P.parseModule "Shared.hs" (source s)))
-         ["data Box bot = Box bot\ndata T exists = T exists\nf :: forall bot. bot -> bot\nf x = x\nmain = let { rec = 1 } in if rec >= 1 then 42 else 0"] &&
+         ["data Box bot = Box bot\ndata T exists = T exists\nf :: forall bot. bot -> bot\nf x = x\nmain = let { rec = 1 } in if rec >= 1 then 42 else 0",
+          "main = let rec = 1 in rec"] &&
        all (\a -> isLeft (P.parseAnnotationWithProfile MlfHaskellV1 a))
          ["forall bot. bot -> bot", "forall exists. exists -> exists"] &&
        isRight (P.parseAnnotationWithProfile MlfHaskellV1 "forall (a >= bot). a -> a") &&

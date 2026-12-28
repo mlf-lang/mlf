@@ -83,8 +83,8 @@ captureBoundarySource count independent =
  let names = S.map (\i -> "a" ++ showInt i) (S.range 1 count) in
  let values = S.intercalate " " (S.map (\i -> if i == 0 then "base" else "(base + " ++ showInt i ++ ")") (S.range 0 (count - 1))) in
  siblingFrameDeclarations count independent ++ "data Box = Box Int Int; make " ++ S.intercalate " " names ++
- " = let value = " ++ S.intercalate " + " names ++ " in Box value value; main = do { input <- getLine; let base = readInt input; let box = make " ++
- values ++ "; case box of { Box first second -> do { printInt first; printInt second } }; observePair (build (Fields " ++ values ++ ")) };"
+ " = let value = " ++ S.intercalate " + " names ++ " in Box value value; main = do { input <- getLine; let { base = readInt input }; let { box = make " ++
+ values ++ " }; case box of { Box first second -> do { printInt first; printInt second } }; observePair (build (Fields " ++ values ++ ")) };"
 
 -- A private thunk can also receive a single captured value in %env. Only
 -- count calls whose destination reads the last slot of the tested frame.

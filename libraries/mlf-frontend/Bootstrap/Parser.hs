@@ -195,45 +195,105 @@ cMlfQualifier env tokens previous =
    in case cUpperIdent env tokens previous of
         CErr msg eTokens ePrev u -> CErr msg eTokens ePrev u
         COk prefix r1 p1 _ ->
-          let dot = cursorToken env r1
-           in if not (adjacentTokens start dot)
-                then CErr "expected an adjacent qualifier dot" r1 p1 True
-                else case cSymbolPrefix "." env r1 p1 of
-                  CErr msg eTokens ePrev _ -> CErr msg eTokens ePrev True
-                  COk _ r2 p2 _ ->
-                    let leaf = cursorToken env r2
-                     in if tokenLine dot == tokenLine leaf && tokenColumn dot + 1 == tokenColumn leaf
-                          then COk prefix r2 p2 True
-                          else CErr "expected an adjacent qualified name" r2 p2 True
+          let mlf = isMlfHaskellSyntax (peSyntax env)
+           in case r1 of
+                [] -> CErr "expected ." r1 p1 True
+                dot : rest2 ->
+                  let checkDot =
+                        if mlf
+                          then
+                            if not (adjacentTokens start dot)
+                              then CErr "expected an adjacent qualifier dot" r1 p1 True
+                              else cSymbolPrefix "." env r1 p1
+                          else
+                            if not (eqString (tokenText dot) ".")
+                              then CErr "expected ." r1 p1 True
+                              else
+                                if not (adjacentTokens start dot)
+                                  then CErr "expected an adjacent qualifier dot" r1 p1 True
+                                  else COk "." rest2 r1 True
+                   in case checkDot of
+                        CErr msg eTokens ePrev _ -> CErr msg eTokens ePrev True
+                        COk _ r2 p2 _ ->
+                          let leaf = cursorToken env r2
+                           in if tokenLine dot == tokenLine leaf && tokenColumn dot + 1 == tokenColumn leaf
+                                then COk prefix r2 p2 True
+                                else CErr "expected an adjacent qualified name" r2 p2 True
+
+startsWithDot :: String -> Bool
+startsWithDot text = stringLength text > 0 && stringCodeAt text 0 == 46
+
+validQualifierName :: SourceSyntax -> String -> Bool
+validQualifierName syntax name =
+  let len = stringLength name
+      c0 = if len > 0 then stringCodeAt name 0 else (-1)
+      okStart =
+        if c0 >= 65 && c0 <= 90
+          then True
+          else c0 >= 128 && U.isUpper c0
+   in okStart
+        && not (Set.member compareString name (reservedSetFor syntax))
+        && (not (isHaskellSurfaceSyntax syntax) || sharedIdentifier name)
+
+cQualifiers :: Bool -> Bool -> ParseEnv -> [String] -> [Token] -> [Token] -> Bool -> ([String], [Token], [Token], Bool)
+cQualifiers adjacentFirst allowSplit env acc tokens previous consumed =
+  case tokens of
+    t1 : rest1 ->
+      let s1 = tokenText t1
+       in if validQualifierName (peSyntax env) s1
+            then case rest1 of
+              t2 : rest2 ->
+                let finishWhole =
+                      let leaf = cursorToken env rest2
+                       in if tokenLine t2 == tokenLine leaf && tokenColumn t2 + 1 == tokenColumn leaf
+                            then
+                              let acc' = s1 : acc
+                               in seq acc' (cQualifiers adjacentFirst allowSplit env acc' rest2 rest1 True)
+                            else (reverse acc, tokens, previous, consumed)
+                    finishSplit =
+                      case cSymbolPrefix "." env rest1 tokens of
+                        COk _ next nextPrev _ ->
+                          let leaf = cursorToken env next
+                           in if tokenLine t2 == tokenLine leaf && tokenColumn t2 + 1 == tokenColumn leaf
+                                then
+                                  let acc' = s1 : acc
+                                   in seq acc' (cQualifiers adjacentFirst allowSplit env acc' next nextPrev True)
+                                else (reverse acc, tokens, previous, consumed)
+                        CErr _ _ _ _ -> (reverse acc, tokens, previous, consumed)
+                 in if adjacentFirst
+                      then
+                        if adjacentTokens t1 t2
+                          then
+                            let s2 = tokenText t2
+                             in if eqString s2 "."
+                                  then finishWhole
+                                  else
+                                    if allowSplit && startsWithDot s2
+                                      then finishSplit
+                                      else (reverse acc, tokens, previous, consumed)
+                          else (reverse acc, tokens, previous, consumed)
+                      else
+                        let s2 = tokenText t2
+                         in if eqString s2 "."
+                              then
+                                if adjacentTokens t1 t2
+                                  then finishWhole
+                                  else (reverse acc, tokens, previous, consumed)
+                              else
+                                if allowSplit && startsWithDot s2 && adjacentTokens t1 t2
+                                  then finishSplit
+                                  else (reverse acc, tokens, previous, consumed)
+              [] -> (reverse acc, tokens, previous, consumed)
+            else (reverse acc, tokens, previous, consumed)
+    [] -> (reverse acc, tokens, previous, consumed)
 
 cIdentQualifiers :: ParseEnv -> [String] -> [Token] -> [Token] -> Bool -> ([String], [Token], [Token], Bool)
-cIdentQualifiers env acc tokens previous consumed =
-  if isMlfHaskellSyntax (peSyntax env)
-    then case cMlfQualifier env tokens previous of
-      COk prefix next nextPrev _ ->
-        let acc' = prefix : acc
-         in seq acc' (cIdentQualifiers env acc' next nextPrev True)
-      CErr _ _ _ _ -> (reverse acc, tokens, previous, consumed)
-    else case tokens of
-      t1 : rest1 ->
-        let s1 = tokenText t1
-            c0 = if stringLength s1 > 0 then stringCodeAt s1 0 else (-1)
-         in if (c0 >= 65 && c0 <= 90) || c0 >= 128
-              then case rest1 of
-                t2 : _ ->
-                  if eqString (tokenText t2) "."
-                    then case cUpperIdent env tokens previous of
-                      COk prefix r1 p1 _ ->
-                        case r1 of
-                          _ : r2 ->
-                            let acc' = prefix : acc
-                             in seq acc' (cIdentQualifiers env acc' r2 r1 True)
-                          [] -> (reverse acc, tokens, previous, consumed)
-                      CErr _ _ _ _ -> (reverse acc, tokens, previous, consumed)
-                    else (reverse acc, tokens, previous, consumed)
-                [] -> (reverse acc, tokens, previous, consumed)
-              else (reverse acc, tokens, previous, consumed)
-      [] -> (reverse acc, tokens, previous, consumed)
+cIdentQualifiers env =
+  let mlf = isMlfHaskellSyntax (peSyntax env)
+   in cQualifiers mlf mlf env
+
+cOpQualifiers :: ParseEnv -> [String] -> [Token] -> [Token] -> Bool -> ([String], [Token], [Token], Bool)
+cOpQualifiers env = cQualifiers (isMlfHaskellSyntax (peSyntax env)) True env
 
 cUpperLeaf :: ParseEnv -> [Token] -> [Token] -> CResult String
 cUpperLeaf env tokens previous =
@@ -354,24 +414,30 @@ cLowerReference env tokens previous =
 qualified :: Parser String -> Parser String
 qualified = qualifiedWith qualifiedName
 
-qualifiedName prefixes name = foldr (\prefix suffix -> prefix ++ ("." ++ suffix)) name prefixes
+qualifiedName :: [String] -> String -> String
+qualifiedName prefixes name =
+  case prefixes of
+    [] -> name
+    _ -> concatStrings (qualifiedParts prefixes name)
+
+qualifiedParts :: [String] -> String -> [String]
+qualifiedParts prefixes name =
+  case prefixes of
+    [] -> [name]
+    prefix : rest -> prefix : "." : qualifiedParts rest name
 
 qualifiedWith build final = do
-  prefixes <- pMany (pTry (byMlfHaskell mlfQualifier (pBefore upperIdentifier (pToken "."))))
+  prefixes <- pMany (pTry mlfQualifier)
   item <- final
   pPure (build prefixes item)
 
 cModuleName :: ParseEnv -> [Token] -> [Token] -> CResult String
 cModuleName env tokens previous =
-  if isMlfHaskellSyntax (peSyntax env)
-    then case cIdentQualifiers env [] tokens previous False of
-      (prefixes, rest, prev1, used1) ->
-        case cUpperIdent env rest prev1 of
-          COk leaf rest2 prev2 used2 -> COk (qualifiedName prefixes leaf) rest2 prev2 (used1 || used2)
-          CErr msg eTokens ePrev used2 -> CErr msg eTokens ePrev (used1 || used2)
-    else case cSepByToken1 cUpperIdent "." env tokens previous of
-      COk parts rest endPrev used -> COk (intercalate "." parts) rest endPrev used
-      CErr msg eTokens ePrev used -> CErr msg eTokens ePrev used
+  case cIdentQualifiers env [] tokens previous False of
+    (prefixes, rest, prev1, used1) ->
+      case cUpperIdent env rest prev1 of
+        COk leaf rest2 prev2 used2 -> COk (qualifiedName prefixes leaf) rest2 prev2 (used1 || used2)
+        CErr msg eTokens ePrev used2 -> CErr msg eTokens ePrev (used1 || used2)
 
 moduleName :: Parser String
 moduleName = directToParser cModuleName
@@ -2090,7 +2156,7 @@ cAppArgs env function tokens previous used =
                                 && not (nextIsExplicitBrace syntax more)
                                 && ( case more of
                                        [] -> True
-                                       Token nextT _ _ _ _ : _ -> not (textStartsAt nextT 0 ".")
+                                       Token nextT _ _ _ _ : _ -> not (startsWithDot nextT)
                                    )
                                 then
                                   let fn' = SApp function (SConstructor text)
@@ -2963,7 +3029,7 @@ atom = surfaceAtom
 cSharedAtom :: ParseEnv -> [Token] -> [Token] -> CResult SExpr
 cSharedAtom env tokens previous =
   case tokens of
-    Token text sl sc el ec : rest ->
+    token@(Token text sl sc el ec) : rest ->
       let syntax = peSyntax env
           len = stringLength text
           first = if len > 0 then stringCodeAt text 0 else (-1)
@@ -3008,15 +3074,15 @@ cSharedAtom env tokens previous =
                                       if first >= 65 && first <= 90 && sharedIdentifier text
                                         then case rest of
                                           [] -> COk (SConstructor text) rest tokens True
-                                          Token next _ _ _ _ : more ->
-                                            if not (textStartsAt next 0 ".")
+                                          nextTok@(Token next _ _ _ _) : more ->
+                                            if not (startsWithDot next) || not (adjacentTokens token nextTok)
                                               then COk (SConstructor text) rest tokens True
                                               else
-                                                if isSharedSyntax syntax && eqString next "."
+                                                if eqString next "."
                                                   then case more of
-                                                    Token leaf _ _ _ _ : _ ->
+                                                    leafTok@(Token leaf _ _ _ _) : _ ->
                                                       let c = if stringLength leaf > 0 then stringCodeAt leaf 0 else (-1)
-                                                       in if c >= 97 && c <= 122
+                                                       in if c >= 97 && c <= 122 && adjacentTokens nextTok leafTok
                                                             then case cLocatedLowerReference env tokens previous of
                                                               ok@(COk _ _ _ _) -> ok
                                                               _ -> cSharedAtomChoices env tokens previous
@@ -3054,26 +3120,27 @@ sharedAtom = directToParser cSharedAtom
 -- qualifier before a lower-case identifier selects the located reference
 -- parser, which still checks adjacency and the active profile. A dot
 -- prefix such as ".+" or a longer path needs the full grammar.
-directUpperAtom :: SourceSyntax -> String -> [Token] -> Maybe (Parser SExpr)
-directUpperAtom syntax text rest =
-  let first = stringCodeAt text 0
+directUpperAtom :: Token -> [Token] -> Maybe (Parser SExpr)
+directUpperAtom token rest =
+  let text = tokenText token
+      first = if stringLength text > 0 then stringCodeAt text 0 else (-1)
       constructor = Just (pMap (\name -> SConstructor (sharedSourceName name)) upperIdentifier)
       reserved = eqString text "True" || eqString text "False"
    in if stringLength text == 0 || first < 65 || first > 90 || reserved || not (sharedIdentifier text)
         then Nothing
         else case rest of
           [] -> constructor
-          Token next _ _ _ _ : more ->
-            -- Only inspect the leaf after a whole dot in shared source.
+          nextTok@(Token next _ _ _ _) : more ->
+            -- Only inspect the leaf after an adjacent whole dot.
             -- A split operator never needs the following token.
-            if not (textStartsAt next 0 ".")
+            if not (startsWithDot next) || not (adjacentTokens token nextTok)
               then constructor
               else
-                if isSharedSyntax syntax && eqString next "."
+                if eqString next "."
                   then case more of
-                    Token leaf _ _ _ _ : _ ->
-                      let c = stringCodeAt leaf 0
-                       in if stringLength leaf > 0 && c >= 97 && c <= 122
+                    leafTok@(Token leaf _ _ _ _) : _ ->
+                      let c = if stringLength leaf > 0 then stringCodeAt leaf 0 else (-1)
+                       in if c >= 97 && c <= 122 && adjacentTokens nextTok leafTok
                             then Just locatedLowerReference
                             else Nothing
                     [] -> Nothing
@@ -4945,35 +5012,6 @@ operatorName = directToParser cOperatorName
 
 mlfOperatorName = operatorName
 
-cOpQualifiers :: ParseEnv -> [String] -> [Token] -> [Token] -> Bool -> ([String], [Token], [Token], Bool)
-cOpQualifiers env acc tokens previous consumed =
-  if isMlfHaskellSyntax (peSyntax env)
-    then case cMlfQualifier env tokens previous of
-      COk prefix next nextPrev _ ->
-        let acc' = prefix : acc
-         in seq acc' (cOpQualifiers env acc' next nextPrev True)
-      CErr _ _ _ _ -> (reverse acc, tokens, previous, consumed)
-    else case tokens of
-      t1 : rest1 ->
-        let s1 = tokenText t1
-            c0 = if stringLength s1 > 0 then stringCodeAt s1 0 else (-1)
-         in if (c0 >= 65 && c0 <= 90) || c0 >= 128
-              then case rest1 of
-                t2 : _ ->
-                  if textStartsAt (tokenText t2) 0 "."
-                    then case cUpperIdent env tokens previous of
-                      COk prefix r1 p1 _ ->
-                        case cSymbolPrefix "." env r1 p1 of
-                          COk _ r2 p2 _ ->
-                            let acc' = prefix : acc
-                             in seq acc' (cOpQualifiers env acc' r2 p2 True)
-                          CErr _ _ _ _ -> (reverse acc, tokens, previous, consumed)
-                      CErr _ _ _ _ -> (reverse acc, tokens, previous, consumed)
-                    else (reverse acc, tokens, previous, consumed)
-                [] -> (reverse acc, tokens, previous, consumed)
-              else (reverse acc, tokens, previous, consumed)
-      [] -> (reverse acc, tokens, previous, consumed)
-
 cOperatorRef :: ParseEnv -> [Token] -> [Token] -> CResult String
 cOperatorRef env tokens previous =
   case tokens of
@@ -5352,7 +5390,7 @@ canStartInfixItem tokens =
                   c0 = if len > 0 then stringCodeAt s 0 else (-1)
                in (c0 >= 65 && c0 <= 90 || c0 >= 128)
                     && case rest of
-                      Token next _ _ _ _ : _ -> textStartsAt next 0 "."
+                      Token next _ _ _ _ : _ -> startsWithDot next
                       [] -> False
 
 cFinishSurfaceInfix :: ParseEnv -> SExpr -> [Token] -> [Token] -> Bool -> CResult SExpr
@@ -5581,7 +5619,7 @@ cParenAtom env tokens previous =
        in if len == 1 && first == 41
             then COk (SConstructor "()") tokens previous False
             else
-              if len > 0 && (simple || isJust (directUpperAtom (peSyntax env) text rest))
+              if len > 0 && (simple || isJust (directUpperAtom token rest))
                 then cParenExpr env tokens previous
                 else cParenAtomChoices env tokens previous
     [] -> cParenAtomChoices env tokens previous
@@ -5619,23 +5657,21 @@ cParenAtomChoices env tokens previous =
                   then COk (infixItemExpr item) r1 p1 True
                   else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r1 p1 False
               [] -> CErr "unexpected end of input; expected )" r1 p1 False
-      sharedNegLit e ts ps =
-        if not (isSharedSyntax (peSyntax e))
-          then CErr "not shared" ts ps False
-          else case ts of
-            t : rest ->
-              if eqString (tokenText t) "-"
-                then case cNaturalLiteral e rest ts of
-                  CErr msg et ep _ -> CErr msg et ep False
-                  COk n r1 p1 _ ->
-                    case r1 of
-                      tClose : _ ->
-                        if eqString (tokenText tClose) ")"
-                          then COk (SIntLit (0 - n)) r1 p1 True
-                          else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r1 p1 False
-                      [] -> CErr "unexpected end of input; expected )" r1 p1 False
-                else CErr ("unexpected " ++ (tokenText t ++ "; expected -")) ts ps False
-            [] -> CErr "unexpected end of input; expected -" ts ps False
+      parenNegLit e ts ps =
+        case ts of
+          t : rest ->
+            if eqString (tokenText t) "-"
+              then case cNaturalLiteral e rest ts of
+                CErr msg et ep _ -> CErr msg et ep False
+                COk n r1 p1 _ ->
+                  case r1 of
+                    tClose : _ ->
+                      if eqString (tokenText tClose) ")"
+                        then COk (SIntLit (0 - n)) r1 p1 True
+                        else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r1 p1 False
+                    [] -> CErr "unexpected end of input; expected )" r1 p1 False
+              else CErr ("unexpected " ++ (tokenText t ++ "; expected -")) ts ps False
+          [] -> CErr "unexpected end of input; expected -" ts ps False
       rightSection e ts ps =
         let parseSec =
               case cTry cInfixItem e ts ps of
@@ -5666,7 +5702,7 @@ cParenAtomChoices env tokens previous =
         unitCase
         ( cChoice
             commaTuple
-            (cChoice bareOp (cChoice sharedNegLit (cChoice rightSection cParenExpr)))
+            (cChoice bareOp (cChoice parenNegLit (cChoice rightSection cParenExpr)))
         )
         env
         tokens
