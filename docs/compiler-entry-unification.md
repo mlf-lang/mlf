@@ -82,7 +82,7 @@ The root adapter closes checked fragments for printing, interpreting, or
 ordinary LLVM emission. Native code generation can keep selected values as
 typed parameters supplied by native crate objects.
 
-`Bootstrap.Compiler` lives in `mlf-crates` and delegates its public APIs to
+`Bootstrap.Compiler` lives in `mlf-sessions` and delegates its public APIs to
 `SourceCrate.compileClosed` and `CrateSession`. Its result exposes the checked
 term and rendered source type. It no longer supplies a whole-program
 `presolution`; a declaration-group build has several independent inference
@@ -91,10 +91,10 @@ results. Solver inspection uses the explicit frontend and solver APIs.
 diagnostic rendering. `CompilerCore` remains the lower inference/checking
 kernel used by crate groups and builtin preparation.
 
-[Public source and AST API](../libraries/mlf-crates/Bootstrap/Compiler.hs) ·
-[Source root adapter](../libraries/mlf-crates/Bootstrap/SourceCrate.hs) ·
-[crate session](../libraries/mlf-crates/Bootstrap/CrateSession.hs) ·
-[group inference](../libraries/mlf-crates/Bootstrap/CrateGraph.hs)
+[Public source and AST API](../libraries/mlf-sessions/Bootstrap/Compiler.hs) ·
+[Source root adapter](../libraries/mlf-sessions/Bootstrap/SourceCrate.hs) ·
+[crate session](../libraries/mlf-sessions/Bootstrap/CrateSession.hs) ·
+[group inference](../libraries/mlf-sessions/Bootstrap/CrateGraph.hs)
 
 ## Lifetime of compiled results
 
@@ -123,7 +123,7 @@ objects across multiple compilations. These paths share the checks for the
 declared interfaces, object contents, and builtin Prelude. The backend test
 drivers are package targets with their own runtime and link requirements.
 
-[Query storage](../libraries/mlf-crates/Bootstrap/QueryGraph.hs) ·
+[Query storage](../libraries/mlf-sessions/Bootstrap/QueryGraph.hs) ·
 [package scheduler](../libraries/mlf-package-core/Package/Scheduler.hs) ·
 [backend driver targets](../bootstrap/mlf-package.json)
 

@@ -22,7 +22,7 @@ from test_artifact_terms import compile_host, require, sha
 from test_direct import authenticate_build
 
 ROOT = Path(__file__).resolve().parents[2]
-LIB = ROOT / 'libraries/mlf-crates/Bootstrap'
+LIB = ROOT / 'libraries/mlf-sessions/Bootstrap'
 CS = LIB / 'CrateSession.hs'
 OT = LIB / 'OutputTransaction.hs'
 DRIVER = ROOT / 'tools/shared/fixtures/item4/CheckedGeneration.inc'

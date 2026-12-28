@@ -319,6 +319,13 @@ finishInterface pin direct (AP.Metadata _ _ _ _ views) iface = do
   let summary = Summary pin (M.fromList AO.compareSymbol (concatMap offered views))
   seq summary (ioReturn summary)
 
+admit ::
+  Either ([Provider],[Provider]) Index.Source ->
+  String -> String ->
+  [((Artifact.CrateInterface,String),AM.Dependency,Access)] ->
+  [((Artifact.CrateInterface,String),AM.Dependency,Access)] ->
+  (() -> Either String Inputs) -> AP.Pending ->
+  IO (Artifact.CrateInterface,Summary,(AA.Package,AT.Budget))
 admit index name co direct providers resolved pending = do
   let metadata = AP.pendingMetadata pending
   (expected,required) <- checkGraph name direct providers metadata

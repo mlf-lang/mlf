@@ -31,6 +31,9 @@
     "mlf-crates": {
       "path": "../../libraries/mlf-crates"
     },
+    "mlf-sessions": {
+      "path": "../../libraries/mlf-sessions"
+    },
     "mlf-test": {
       "path": "../../testing"
     }
@@ -46,6 +49,7 @@
         "mlf-interpreter",
         "mlf-xmlf",
         "mlf-crates",
+        "mlf-sessions",
         "mlf-language-core",
         "mlf-test"
       ],
@@ -116,7 +120,8 @@
         "mlf-xmlf",
         "mlf-language-core",
         "mlf-test",
-        "mlf-crates"
+        "mlf-crates",
+        "mlf-sessions"
       ],
       "modules": {
         "Tests.IndependentCheck": "Tests/IndependentCheck.hs",

@@ -30,6 +30,9 @@
     "mlf-package-core": {
       "path": "../libraries/mlf-package-core"
     },
+    "mlf-sessions": {
+      "path": "../libraries/mlf-sessions"
+    },
     "mlf-test": {
       "path": "../testing"
     },

@@ -141,7 +141,7 @@ def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()
     # Each native build uses its own offline project and the checked-in runtime.
     runtime = ROOT / 'runtime'
     binaries = {'ghc': compile_host(work, receipt, producer, fixture)}
-    packages = ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-language-core', *extra_packages]
+    packages = ['mlf-crates', 'mlf-sessions', 'mlf-foundation', 'mlf-frontend', 'mlf-language-core', *extra_packages]
     project = {
         'format': 1, 'name': 'term-blocks', 'version': '0.1.0',
         'dependencies': {p: {'path': os.path.relpath(ROOT / 'libraries' / p, work)} for p in packages},

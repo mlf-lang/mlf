@@ -13,7 +13,7 @@ from test_direct import CommandRunner, authenticate_build, compile_runtime, sha,
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / 'tests/shared-host/QueryJsonProbe.hs'
 TEMPLATE = ROOT / 'tools/shared/fixtures/QueryJson.hs.txt'
-SOURCE = ROOT / 'libraries/mlf-crates/Bootstrap/CrateQuery.hs'
+SOURCE = ROOT / 'libraries/mlf-sessions/Bootstrap/CrateQuery.hs'
 
 
 def quote(text):

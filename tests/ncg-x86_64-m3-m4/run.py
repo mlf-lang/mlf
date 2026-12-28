@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M3 (10-crate bidirectional mixed linking) and M4 (cold self-host fixed point)."""
+"""Verify M3 (bidirectional mixed linking) and M4 (cold self-host fixed point)."""
 import argparse
 import hashlib
 import json
@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-EXPECTED_CRATE_COUNT = 10
+EXPECTED_CRATE_COUNT = 11
 ROOT_CRATE_ID = "mlf-compiler/0.3.0/target-emlf"
 NATIVE_IDENTITY = "MLF/shared-haskell-v1 native-MLF"
 GHC_IDENTITY = "MLF/shared-haskell-v1 GHC"
@@ -511,7 +511,7 @@ def verify_build_provenance(
         require(commands == [],
                 f"{label}: warm rerun executed commands: {len(commands)}")
 
-    # 1. Verify all 9 library crates from immutable cache stamps ("native crate library").
+    # 1. Verify all library crates from immutable cache stamps ("native crate library").
     lib_rows = [r for r in builds if r["kind"] == "native crate library"]
     require(len(lib_rows) == EXPECTED_CRATE_COUNT - 1,
             f"{label}: expected {EXPECTED_CRATE_COUNT - 1} native crate library rows, got {len(lib_rows)}")
@@ -617,7 +617,7 @@ def verify_build_provenance(
     require(len(artifacts) == EXPECTED_CRATE_COUNT,
             f"{label}: expected {EXPECTED_CRATE_COUNT} total crates, got {len(artifacts)}")
 
-    # 3. Verify native-dependencies.json (all 9 selected native) AND "native link" stamp (1+9).
+    # 3. Verify native-dependencies.json and the "native link" stamp for the executable and all libraries.
     require(native_deps_path.is_file(), f"{label}: missing {native_deps_path}")
     inventory = json.loads(native_deps_path.read_text())
     dep_modes = inventory.get("dependency_modes", [])
@@ -676,7 +676,7 @@ def verify_build_provenance(
                 f"{label}: clang link program.o disagrees with root object")
         expected_units = {Path(artifacts[c]["path"]).resolve() for c in artifacts if c != ROOT_CRATE_ID}
         require(unit_args == expected_units,
-                f"{label}: clang link unit.o set disagrees with 9 library objects")
+                f"{label}: clang link unit.o set disagrees with the selected library objects")
 
     # 4. Cross-check report["codegen"] according to directBackend vs pure LLVM protocol.
     codegen = report.get("codegen", [])
@@ -1200,7 +1200,7 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None, m4_worker
         f"M4 ncg_split fixed-point failure: binary S1 {stages['ncg_split_s1']['binary_sha256']} "
         f"!= S2 {stages['ncg_split_s2']['binary_sha256']}",
     )
-    print(f"  FIXED-POINT VERIFIED (native_split): S1 == S2 == {stages['ncg_split_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
+    print(f"  FIXED-POINT VERIFIED (native_split): S1 == S2 == {stages['ncg_split_s2']['binary_sha256']} (all {EXPECTED_CRATE_COUNT} crates identical)", flush=True)
 
     require(stages["ncg_fused_s2"]["compiler_sha256"] == stages["ncg_fused_s1"]["binary_sha256"],
             "M4 ncg_fused S2 compiler_sha256 != S1 binary_sha256")
@@ -1221,7 +1221,7 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None, m4_worker
         stages["ncg_split_s2"]["binary_sha256"] == stages["ncg_fused_s2"]["binary_sha256"],
         "M4 cross-schedule mismatch: ncg_split_s2 binary != ncg_fused_s2 binary",
     )
-    print(f"  FIXED-POINT VERIFIED (native_fused): S1 == S2 == split == {stages['ncg_fused_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
+    print(f"  FIXED-POINT VERIFIED (native_fused): S1 == S2 == split == {stages['ncg_fused_s2']['binary_sha256']} (all {EXPECTED_CRATE_COUNT} crates identical)", flush=True)
 
     # 3. LLVM controls on the exact same machine in full mode (each with a fresh empty cache):
     #    split L1 || fused (L1 -> L2 self-host fixed point).
@@ -1262,7 +1262,7 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None, m4_worker
         )
         llvm_fixed_point = True
         llvm_binary_sha = stages["llvm_fused_s2"]["binary_sha256"]
-        print(f"  FIXED-POINT VERIFIED (llvm_fused): L1 == L2 == {llvm_binary_sha} (10/10 crates identical)", flush=True)
+        print(f"  FIXED-POINT VERIFIED (llvm_fused): L1 == L2 == {llvm_binary_sha} (all {EXPECTED_CRATE_COUNT} crates identical)", flush=True)
 
     report["m4"] = {
         "mode": args.mode,
@@ -1284,7 +1284,7 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None, m4_worker
 
 def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None, coordinator=None):
     coord = coordinator if coordinator is not None else _ProcessCoordinator()
-    print(f"=== M3 ({args.mode}): 10-crate bidirectional mixed linking ===", flush=True)
+    print(f"=== M3 ({args.mode}): {EXPECTED_CRATE_COUNT}-crate bidirectional mixed linking ===", flush=True)
     m3_dir = work / "m3"
     stages_dir = work / "stages"
     log_dir = work / "logs"
@@ -1380,7 +1380,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None, 
             coordinator=coord,
         )
         require(set(res["artifacts"].keys()) == set(crate_ids),
-                f"{label}: artifact crate set disagrees with target 10 crates")
+                f"{label}: artifact crate set disagrees with target {EXPECTED_CRATE_COUNT} crates")
         require(res["link_cached"] is False,
                 f"{label}: first build of unique mixed link unexpectedly skipped link")
         # Cross-verify every actually linked crate object against the two pure baselines.
@@ -1423,7 +1423,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None, 
                          if len(overrides) == 1 else f"{len(overrides)} crates={overrides[0][1]}")
         print(
             f"  PASS {direction} [{case_idx+1:2d}/{len(cases)}] {override_desc} "
-            f"({res['metrics']['wall_seconds']:.2f}s, cached_libs={cached_libs}/9, "
+            f"({res['metrics']['wall_seconds']:.2f}s, cached_libs={cached_libs}/{EXPECTED_CRATE_COUNT - 1}, "
             f"root_emit_cached={res['artifacts'][ROOT_CRATE_ID]['emit_cached']}, bin={res['binary_sha256'][:12]})",
             flush=True,
         )
@@ -1500,7 +1500,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None, 
         save_report(work, report)
 
     shutil.rmtree(m3_cache, ignore_errors=True)
-    print(f"M3 ({args.mode}) PASSED: all {len(results)} bidirectional 10-crate mixed-link combinations + "
+    print(f"M3 ({args.mode}) PASSED: all {len(results)} bidirectional {EXPECTED_CRATE_COUNT}-crate mixed-link combinations + "
           f"{len(warm_reruns)} warm reruns verified", flush=True)
     return report["m3"]
 
@@ -1557,11 +1557,11 @@ def render_summary(report):
         lines.append(f"- **GHC**: `{host['ghc_version']}` (from `shared-ghc/receipt.json`)")
     m3 = report.get("m3")
     if m3 and m3.get("combinations_verified"):
-        expected_combos = m3.get("expected_combinations", 20)
+        expected_combos = m3.get("expected_combinations", 2 * len(m3["crate_ids"]))
         lines.append(
             f"- **M3 bidirectional mixed linking (`{m3.get('mode', mode)}`)**: PASS ({m3['combinations_verified']}/{expected_combos} combinations + "
             f"{len(m3.get('warm_reruns', []))} warm reruns across {len(m3['crate_ids'])} crates; "
-            f"1+9 link inputs & pure baselines verified; identical `Parts.o` `{m3['reference_parts_object_sha256'][:12]}`)"
+            f"1+{len(m3['crate_ids']) - 1} link inputs & pure baselines verified; identical `Parts.o` `{m3['reference_parts_object_sha256'][:12]}`)"
         )
     m4 = report.get("m4")
     if m4 and m4.get("stages"):
