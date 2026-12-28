@@ -20,6 +20,8 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.QueryGraph as QueryGraph;
   import qualified Bootstrap.Bitstream as Wire;
   import qualified Bootstrap.ArtifactStructure as Structure;
+  import qualified Bootstrap.ArtifactTypes as ArtifactTypes;
+  import qualified Bootstrap.BinaryCodec as BinaryCodec;
   import qualified Bootstrap.InferenceUnit as Inference;
   import qualified Bootstrap.SourceInference as Source;
   import qualified Bootstrap.IntSet as IntSet;
@@ -8033,6 +8035,1054 @@ module MLF.Tests.SharedFrontend where {
         ("unparenthesized (1 +,)", "main = (1 +,)"),
         ("unparenthesized (, + 1)", "main = (, + 1)")]
   };
+  mlfArrowAndTypeSynonymChecks :: IO ();
+  mlfArrowAndTypeSynonymChecks = let {
+    intT = XCon "Int" [];
+    boolT = XCon "Bool" [];
+    arrKind = KArrow Star (KArrow Star Star);
+    unaryKind = KArrow Star Star;
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    compileMlf mode libs text =
+      C.compileModulesWithPrelude mode libs "ArrowSyn.emlf" (mlfHeader ++ text);
+    checkCompiledInt label mode libs text expected = do {
+      compiledRes <- compileMlf mode libs text;
+      compiled <- recursiveRight label (mapLeft C.prettyError compiledRes);
+      let { term = C.compiledTerm compiled };
+      checkedCur <- recursiveRight (label ++ " X.Check") (Check.checkClosed term);
+      checkedInd <- recursiveRight (label ++ " IndependentCheck") (Independent.checkClosed term);
+      check (label ++ " X.Check vs IndependentCheck alphaEq")
+        (XT.alphaEq checkedCur (C.inferredType compiled) &&
+         IndependentType.alphaEq checkedInd (C.inferredType compiled) &&
+         IndependentType.alphaEq checkedCur checkedInd);
+      parsed <- recursiveRight (label ++ " xMLF round-trip parse") (XP.parseTerm "<arrow-xmlf>" (Pretty.prettyTerm term));
+      rtCur <- recursiveRight (label ++ " xMLF round-trip X.Check") (Check.checkClosed parsed);
+      rtInd <- recursiveRight (label ++ " xMLF round-trip IndependentCheck") (Independent.checkClosed parsed);
+      check (label ++ " xMLF round-trip type and erasure")
+        (XT.alphaEq rtCur checkedCur &&
+         IndependentType.alphaEq rtInd checkedInd &&
+         X.equalErased (X.erase term) (X.erase parsed));
+      groundLocalInt label term expected
+    };
+    expectReject label mode libs text expectedPhase needle = do {
+      res <- compileMlf mode libs text;
+      check label (case res of {
+        Left (CompileError actual msg) ->
+          eqString (C.prettyPhase actual) expectedPhase &&
+          (eqString needle "" || containsText needle msg);
+        Right _ -> False
+      })
+    };
+    roundTripXType ty = case XP.parseType (Pretty.prettyType ty) of {
+      Right parsed -> XT.alphaEq parsed ty && IndependentType.alphaEq parsed ty;
+      Left _ -> False
+    };
+    isRightKind expected res = case res of {
+      Right actual -> Graph.equalKind actual expected;
+      Left _ -> False
+    };
+    tyVar0 = XTyVar 0;
+    tyVar1 = XTyVar 1
+  } in do {
+    -- 1. Mirror checks: Bootstrap.X.Type and Tests.IndependentType agree on (->)
+    check "X.Type and IndependentType apply normalizes (->) a b to XArrow"
+      (case (XT.apply (XCon "->" [intT]) boolT, IndependentType.apply (XCon "->" [intT]) boolT) of {
+        (XArrow (XCon "Int" []) (XCon "Bool" []), XArrow (XCon "Int" []) (XCon "Bool" [])) -> True;
+        _ -> False
+      });
+    check "X.Type and IndependentType applicationView exposes XCon -> [a] for XArrow"
+      (case (XT.applicationView (XArrow intT boolT), IndependentType.applicationView (XArrow intT boolT)) of {
+        (Just (XCon "->" [XCon "Int" []], XCon "Bool" []), Just (XCon "->" [XCon "Int" []], XCon "Bool" [])) -> True;
+        _ -> False
+      });
+    check "X.Type and IndependentType alphaEq equates XArrow with XApply/XCon arrow spines"
+      (let {
+        arrow = XArrow intT boolT;
+        app1 = XApply (XCon "->" [intT]) boolT;
+        app2 = XApply (XApply (XCon "->" []) intT) boolT;
+        con2 = XCon "->" [intT, boolT];
+        con3 = XCon "->" [intT, boolT, intT]
+      } in
+        XT.alphaEq arrow app1 && IndependentType.alphaEq arrow app1 &&
+        XT.alphaEq arrow app2 && IndependentType.alphaEq arrow app2 &&
+        XT.alphaEq arrow con2 && IndependentType.alphaEq arrow con2 &&
+        not (XT.alphaEq arrow con3) && not (IndependentType.alphaEq arrow con3));
+    check "X.Type and IndependentType substitute and instantiateField normalize XCon -> [x, y]"
+      (let {
+        s1 = XT.substitute tyVar0 intT (XCon "->" [XVar tyVar0, boolT]);
+        s2 = IndependentType.substitute tyVar0 intT (XCon "->" [XVar tyVar0, boolT]);
+        env = M.fromList compareString [("a", intT), ("b", boolT)];
+        f1 = XT.instantiateField env (Applied "->" [Parameter "a", Parameter "b"]);
+        f2 = IndependentType.instantiateField env (Applied "->" [Parameter "a", Parameter "b"])
+      } in
+        case (s1, s2, f1, f2) of {
+          (XArrow _ _, XArrow _ _, Right (XArrow _ _), Right (XArrow _ _)) ->
+            XT.alphaEq s1 (XArrow intT boolT) && IndependentType.alphaEq s2 (XArrow intT boolT);
+          _ -> False
+        });
+    check "X.Type and IndependentType kindOf agrees on (->) valid and invalid arities/kinds"
+      (let {
+        ds = Data.emptyDataEnv;
+        b0 = M.empty;
+        ok0 = isRightKind arrKind (XT.kindOf ds b0 (XCon "->" [])) &&
+              isRightKind arrKind (IndependentType.kindOf ds b0 (XCon "->" []));
+        ok1 = isRightKind unaryKind (XT.kindOf ds b0 (XCon "->" [intT])) &&
+              isRightKind unaryKind (IndependentType.kindOf ds b0 (XCon "->" [intT]));
+        ok2 = isRightKind Star (XT.kindOf ds b0 (XArrow intT boolT)) &&
+              isRightKind Star (IndependentType.kindOf ds b0 (XArrow intT boolT));
+        badNested = isLeft (XT.kindOf ds b0 (XCon "->" [XCon "->" [intT]])) &&
+                    isLeft (IndependentType.kindOf ds b0 (XCon "->" [XCon "->" [intT]]));
+        badArity = isLeft (XT.kindOf ds b0 (XCon "->" [intT, boolT, intT])) &&
+                   isLeft (IndependentType.kindOf ds b0 (XCon "->" [intT, boolT, intT]));
+        badArrowDom = isLeft (XT.kindOf ds b0 (XArrow (XCon "->" [intT]) boolT)) &&
+                      isLeft (IndependentType.kindOf ds b0 (XArrow (XCon "->" [intT]) boolT));
+        badVar = isLeft (XT.kindOf ds (M.singleton tyVar1 (XBotKind unaryKind)) (XArrow (XVar tyVar1) boolT)) &&
+                 isLeft (IndependentType.kindOf ds (M.singleton tyVar1 (XBotKind unaryKind)) (XArrow (XVar tyVar1) boolT))
+      } in ok0 && ok1 && ok2 && badNested && badArity && badArrowDom && badVar);
+
+    -- 2. X.Pretty / X.Parser / Data.prettyDeclaration round-trips for (->)
+    check "X.Pretty and X.Parser round-trip (->), (->) Int, DictFunctor ((->) Int), and Int -> Bool"
+      (roundTripXType (XCon "->" []) &&
+       roundTripXType (XCon "->" [intT]) &&
+       roundTripXType (XCon "DictFunctor" [XCon "->" [intT]]) &&
+       roundTripXType (XArrow intT boolT));
+    check "X.Parser rejects (->) as value, pattern, or datatype constructor"
+      (isLeft (XP.parseTerm "<bad-arrow-ctor>" "construct (->)()") &&
+       isLeft (XP.parseTerm "<bad-arrow-data>" "data (->) = Mk;\n1") &&
+       isLeft (XP.parseTerm "<bad-arrow-pat>" "case 1 return Int of { (->) -> 1 }"));
+    check "Data.prettyDeclaration and X.Parser round-trip datatype field with Applied -> [r]"
+      (let {
+        decls = [ DataDeclK "Wrap" [("f", unaryKind), ("a", Star)] [ConstructorDecl "Wrap" [Application (Parameter "f") (Parameter "a")]]
+                , DataDecl "FnWrap" ["r", "a"] [ConstructorDecl "FnWrap" [Applied "Wrap" [Applied "->" [Parameter "r"], Parameter "a"]]]
+                ];
+        term = XWithData decls (XIntTerm 42)
+      } in case XP.parseTerm "<data-arrow>" (Pretty.prettyTerm term) of {
+        Right parsed ->
+          isRight (Check.checkClosed parsed) && isRight (Independent.checkClosed parsed);
+        Left _ -> False
+      });
+
+    -- 3. ArtifactTypes (TY v1) lossless binary round-trip with 0 wire-format changes
+    do {
+      let {
+        roots = [ XCon "->" []
+                , XCon "->" [intT]
+                , XCon "->" [intT, boolT]
+                , XCon "DictFunctor" [XCon "->" [intT]]
+                , XArrow intT boolT
+                ]
+      };
+      budget <- recursiveRight "ArtifactTypes budget" (ArtifactTypes.start BinaryCodec.defaultLimits 1048576);
+      encRes <- ArtifactTypes.encode budget roots;
+      encoded <- recursiveRight "ArtifactTypes encode (->)" encRes;
+      decRes <- ArtifactTypes.decode budget (fst encoded);
+      decoded <- recursiveRight "ArtifactTypes decode (->)" decRes;
+      check "ArtifactTypes TY v1 preserves raw (->) shapes losslessly"
+        (eqList XT.alphaEq roots (fst decoded) &&
+         eqList IndependentType.alphaEq roots (fst decoded) &&
+         case fst decoded of {
+           [XCon "->" [], XCon "->" [XCon "Int" []], XCon "->" [XCon "Int" [], XCon "Bool" []], XCon "DictFunctor" [XCon "->" [XCon "Int" []]], XArrow (XCon "Int" []) (XCon "Bool" [])] -> True;
+           _ -> False
+         })
+    };
+
+    -- 4. Elaborate.structuralPairs public signature, Graph.unify / Graph.unifyPretty controls (P1-1, P1-2, P1-3, P2-2)
+    check "Elaborate.structuralPairs preserves its public 2-argument signature"
+      (case Elaborate.structuralPairs (GArr 1 2) (GArr 3 4) of {
+        [(1, 3), (2, 4)] -> True;
+        _ -> False
+      });
+    check "Graph.unify arrow expansion, missing-node guard, higher-order kind guard, scope escape, and batch stress"
+      (let {
+        -- 4a: GArr Int Bool unified with GTyApp (GBotK (* -> *)) Bool -> f resolves to (->) Int
+        gExpand = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 5) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                       , (4, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                       , (5, Graph.mkNode (GTyApp 4 2) (Just 0) Flexible)
+                       ])
+          IM.empty 6;
+        okExpand = case Graph.unify [(3, 5)] gExpand of {
+          Right solved ->
+            XT.alphaEq (Elaborate.typeAt solved 4) (XCon "->" [intT]) &&
+            XT.alphaEq (Elaborate.typeAt solved 3) (XArrow intT boolT);
+          Left _ -> False
+        };
+        -- 4b: Missing equation endpoints must fail BEFORE any arrow expansion (both orders, IDs 6 and 7)
+        expectMissing expected res = case res of {
+          Left msg -> eqString msg expected;
+          Right _ -> False
+        };
+        okMissing =
+          expectMissing "missing graph node 6" (Graph.unify [(3, 5), (6, 6)] gExpand) &&
+          expectMissing "missing graph node 6" (Graph.unify [(6, 6), (3, 5)] gExpand) &&
+          expectMissing "missing graph node 7" (Graph.unify [(3, 5), (7, 7)] gExpand) &&
+          expectMissing "missing graph node 7" (Graph.unify [(7, 7), (3, 5)] gExpand) &&
+          expectMissing "missing graph node 6" (Graph.unifyPretty [(3, 5), (6, 6)] gExpand) &&
+          expectMissing "missing graph node 6" (Graph.unifyPretty [(6, 6), (3, 5)] gExpand) &&
+          expectMissing "missing graph node 7" (Graph.unifyPretty [(3, 5), (7, 7)] gExpand) &&
+          expectMissing "missing graph node 7" (Graph.unifyPretty [(7, 7), (3, 5)] gExpand);
+        -- 4c: Maybe Bool vs Int -> Bool keeps exact mismatch without expanding GArr
+        gMismatch = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 5) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Rigid)
+                       , (4, Graph.mkNode (GTyCon "Maybe" unaryKind) (Just 5) Rigid)
+                       , (5, Graph.mkNode (GTyApp 4 2) (Just 0) Rigid)
+                       ])
+          IM.empty 6;
+        okMismatch = case Graph.unifyPretty [(5, 3)] gMismatch of {
+          Left msg -> eqString msg "type constructor mismatch: Maybe Bool versus Int -> Bool";
+          Right _ -> False
+        };
+        -- 4d: Higher-order f :: (* -> *) -> * applied to Maybe must NOT expand GArr (exact baseline diagnostic)
+        gHoKind = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 5) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                       , (4, Graph.mkNode (GBotK (KArrow unaryKind Star)) (Just 0) Flexible)
+                       , (5, Graph.mkNode (GTyApp 4 6) (Just 0) Flexible)
+                       , (6, Graph.mkNode (GTyCon "Maybe" unaryKind) (Just 5) Rigid)
+                       ])
+          IM.empty 7;
+        okHoKind = case Graph.unifyPretty [(5, 3)] gHoKind of {
+          Left msg -> eqString msg "type constructor mismatch: a Maybe versus Int -> Bool";
+          Right _ -> False
+        };
+        -- 4e: 3-layer GTyApp head (h :: * -> * -> * -> *) must NOT expand GArr
+        gDeep3 = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 7) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                       , (4, Graph.mkNode (GBotK (KArrow Star arrKind)) (Just 0) Flexible)
+                       , (5, Graph.mkNode (GTyApp 4 1) (Just 6) Rigid)
+                       , (6, Graph.mkNode (GTyApp 5 1) (Just 7) Rigid)
+                       , (7, Graph.mkNode (GTyApp 6 2) (Just 0) Flexible)
+                       ])
+          IM.empty 8;
+        okDeep3 = case Graph.unifyPretty [(7, 3)] gDeep3 of {
+          Left msg -> containsText "type constructor mismatch" msg;
+          Right _ -> False
+        };
+        -- 4f: Left-to-right diagnostic precedence: earlier non-arrow mismatch wins without expanding later arrow
+        okLeftToRight = case Graph.unifyPretty [(1, 2), (3, 5)] gExpand of {
+          Left msg -> eqString msg "type constructor mismatch: Int versus Bool";
+          Right _ -> False
+        };
+        -- 4g: GTyApp (f :: * -> *) (a :: *) vs rigid (forall x. x -> x) must reject raising protected x
+        gEscape = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 5) Nothing Flexible)
+                       , (1, Graph.mkNode (GArr 2 2) (Just 0) Rigid)
+                       , (2, Graph.mkNode GBot (Just 1) Flexible)
+                       , (3, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                       , (4, Graph.mkNode GBot (Just 0) Flexible)
+                       , (5, Graph.mkNode (GTyApp 3 4) (Just 0) Flexible)
+                       ])
+          IM.empty 6;
+        okEscape = case Graph.unify [(1, 5)] gEscape of {
+          Left msg -> containsText "cannot raise a protected type variable" msg;
+          Right _ -> False
+        };
+        -- 4h: Batch stress: 32 independent GArr vs GTyApp pairs solved in a single unify batch
+        batchCount = 32;
+        batchNodes =
+          IM.fromList
+            ( (0, Graph.mkNode (GGen 3) Nothing Flexible)
+            : (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+            : (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+            : concatMap
+                (\i ->
+                  let { base = 3 + i * 3 }
+                   in [ (base, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                      , (base + 1, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                      , (base + 2, Graph.mkNode (GTyApp (base + 1) 2) (Just 0) Flexible)
+                      ])
+                (range 0 (batchCount - 1))
+            );
+        batchEqs = map (\i -> let { base = 3 + i * 3 } in (base, base + 2)) (range 0 (batchCount - 1));
+        gBatch = Graph.mkGraph batchNodes IM.empty (3 + batchCount * 3);
+        okBatch = case Graph.unify batchEqs gBatch of {
+          Right solved ->
+            all (\i -> XT.alphaEq (Elaborate.typeAt solved (3 + i * 3 + 1)) (XCon "->" [intT]))
+              (range 0 (batchCount - 1));
+          Left _ -> False
+        };
+        -- 4i (P0-1): Simple deep GArr chain preserves fast path without non-tail kindsAt recursion
+        deepN = 256;
+        gDeepSimple = Graph.mkGraph
+          (IM.fromList
+            ( (0, Graph.mkNode (GGen 1) Nothing Flexible)
+            : (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+            : (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+            : map (\i -> (i, Graph.mkNode (GArr 1 (i - 1)) (Just 0) Flexible)) (range 3 deepN)
+            ))
+          IM.empty (deepN + 1);
+        okDeepSimple =
+          (case Graph.unifyPretty [(1, 2), (deepN, deepN)] gDeepSimple of {
+            Left msg -> eqString msg "type constructor mismatch: Int versus Bool";
+            Right _ -> False
+          }) &&
+          (case Solver.solveGeneratedPretty gDeepSimple [(1, 2), (deepN, deepN - 1)] [] of {
+            Left msg -> eqString msg "type constructor mismatch: Int versus Bool";
+            Right _ -> False
+          });
+        -- 4j (P0-2): Fresh-area wide GCon batch expansion through Solver.runInstantiation + shared GArr dedup
+        wideK = 32;
+        -- 0=GGen tBase (outer scope), 1=GGen 3 (inner source scope), 2=GCon Int (at 0),
+        -- 3=GCon Wide [4..4+wideK-1] (at 1), 4..4+wideK-1=GArr 2 2 (at 3),
+        -- tBase=4+wideK: tBase=GCon Wide [apps...] (at 0), f_i = GBotK unaryKind (at 0), app_i = GTyApp f_i 2 (at 0)
+        srcArrIds = map (\i -> 4 + i) (range 0 (wideK - 1));
+        tBase = 4 + wideK;
+        tgtAppIds = map (\i -> tBase + 1 + i * 2 + 1) (range 0 (wideK - 1));
+        gWideFresh = Graph.mkGraph
+          (IM.fromList
+            ( (0, Graph.mkNode (GGen tBase) Nothing Flexible)
+            : (1, Graph.mkNode (GGen 3) (Just 0) Flexible)
+            : (2, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+            : (3, Graph.mkNode (GCon "Wide" srcArrIds) (Just 1) Flexible)
+            : (tBase, Graph.mkNode (GCon "Wide" tgtAppIds) (Just 0) Flexible)
+            : append
+                (map (\i -> (4 + i, Graph.mkNode (GArr 2 2) (Just 3) Flexible)) (range 0 (wideK - 1)))
+                (concatMap
+                  (\i ->
+                    let { fId = tBase + 1 + i * 2; aId = fId + 1 }
+                     in [ (fId, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                        , (aId, Graph.mkNode (GTyApp fId 2) (Just 0) Flexible)
+                        ])
+                  (range 0 (wideK - 1)))
+            ))
+          IM.empty (tBase + 1 + wideK * 2);
+        okWideFresh = case Solver.prepare gWideFresh of {
+          Right s0 -> case Solver.runInstantiation (Solver.ExpandOne Solver.emptyUnificationCache 1 tBase s0) of {
+            Right (s1, _) ->
+              let { gSolved = Solver.solverGraph s1 }
+               in all (\i -> XT.alphaEq (Elaborate.typeAt gSolved (tBase + 1 + i * 2)) (XCon "->" [intT]))
+                    (range 0 (wideK - 1));
+            Left _ -> False
+          };
+          Left _ -> False
+        };
+        -- 4k (P2-1): Reverse-shared batch (32 distinct GArr 1 2 paired with ONE GTyApp f 2) + 32 GTyApp vs ONE GArr
+        gRevBatch = Graph.mkGraph
+          (IM.fromList
+            ( (0, Graph.mkNode (GGen 4) Nothing Flexible)
+            : (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+            : (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+            : (3, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+            : (4, Graph.mkNode (GTyApp 3 2) (Just 0) Flexible)
+            : map (\i -> (5 + i, Graph.mkNode (GArr 1 2) (Just 0) Flexible)) (range 0 (batchCount - 1))
+            ))
+          IM.empty (5 + batchCount);
+        okRevBatch = case Graph.unify (map (\i -> (5 + i, 4)) (range 0 (batchCount - 1))) gRevBatch of {
+          Right solved -> XT.alphaEq (Elaborate.typeAt solved 3) (XCon "->" [intT]);
+          Left _ -> False
+        };
+        -- 4l (P0-3): Wrong-kind GTyCon "->" (* -> * -> * -> *) rejected by Graph.unify, groundInstance, instantiateClosed, instantiateClosedPrepared
+        gBadArrowKind = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 3) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Rigid)
+                       , (4, Graph.mkNode (GTyCon "->" (KArrow Star arrKind)) (Just 0) Rigid)
+                       , (5, Graph.mkNode (GTyApp 4 1) (Just 0) Rigid)
+                       , (6, Graph.mkNode (GTyApp 5 2) (Just 0) Rigid)
+                       ])
+          IM.empty 7;
+        okBadArrowKind =
+          isLeft (Graph.unify [(3, 6)] gBadArrowKind) &&
+          not (Solver.groundInstance gBadArrowKind 0 6) &&
+          (case Solver.prepare gBadArrowKind of {
+            Right s0 ->
+              isLeft (Solver.instantiateClosed 0 6 s0) &&
+              isLeft (Solver.instantiateClosedPrepared 0 6 s0);
+            Left _ -> False
+          });
+        -- 4m (P1-1): Trailing equation (3, 12) must NEVER perturb failing prefix [(9, 7), (10, 8)] diagnostic
+        gDrift = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 9) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                       , (4, Graph.mkNode (GTyCon "Maybe" unaryKind) (Just 5) Rigid)
+                       , (5, Graph.mkNode (GTyApp 4 2) (Just 0) Flexible)
+                       , (6, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                       , (7, Graph.mkNode (GTyApp 6 2) (Just 0) Flexible)
+                       , (8, Graph.mkNode (GTyApp 6 2) (Just 0) Flexible)
+                       , (9, Graph.mkNode (GArr 3 2) (Just 0) Flexible)
+                       , (10, Graph.mkNode (GArr 5 2) (Just 0) Flexible)
+                       , (11, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                       , (12, Graph.mkNode (GTyApp 11 2) (Just 0) Flexible)
+                       ])
+          IM.empty 13;
+        wantDrift = "type constructor mismatch: Maybe Bool versus Int -> Bool";
+        okDrift =
+          (case Graph.unifyPretty [(9, 7), (10, 8)] gDrift of {
+            Left msg -> eqString msg wantDrift;
+            Right _ -> False
+          }) &&
+          (case Graph.unifyPretty [(9, 7), (10, 8), (3, 12)] gDrift of {
+            Left msg -> eqString msg wantDrift;
+            Right _ -> False
+          }) &&
+          (case Solver.solveGeneratedPretty gDrift [(9, 7), (10, 8), (3, 12)] [] of {
+            Left msg -> eqString msg wantDrift;
+            Right _ -> False
+          });
+        -- 4n (R3 P0-1): Multi-round 2-chain batch expansion (strictly tail-recursive) — success and trailing conflict
+        -- Chain A: 3..3+chainN-1, fA = 3+chainN, tA = 4+chainN
+        -- Chain B: 5+chainN..5+2*chainN-1, fB = 5+2*chainN, tB = 6+2*chainN
+        chainN = 12;
+        aStart = 3;
+        fA = aStart + chainN;
+        tA = fA + 1;
+        bStart = tA + 1;
+        fB = bStart + chainN;
+        tB = fB + 1;
+        gMultiRound = Graph.mkGraph
+          (IM.fromList
+            ( (0, Graph.mkNode (GGen aStart) Nothing Flexible)
+            : (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+            : (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+            : (fA, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+            : (tA, Graph.mkNode (GTyApp fA 2) (Just 0) Flexible)
+            : (fB, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+            : (tB, Graph.mkNode (GTyApp fB 2) (Just 0) Flexible)
+            : append
+                (map (\i -> (aStart + i, Graph.mkNode (GArr 1 2) (Just 0) Flexible)) (range 0 (chainN - 1)))
+                (map (\i -> (bStart + i, Graph.mkNode (GArr 1 2) (Just 0) Flexible)) (range 0 (chainN - 1)))
+            ))
+          IM.empty (tB + 1);
+        chainEqs start tNode =
+          append
+            (map (\i -> (start + i, start + i - 1)) (range 1 (chainN - 1)))
+            [(start + chainN - 1, tNode)];
+        multiEqs = append (chainEqs aStart tA) (chainEqs bStart tB);
+        multiFailEqs = append multiEqs [(1, 2)];
+        okMultiRound =
+          (case Graph.unify multiEqs gMultiRound of {
+            Right solved ->
+              XT.alphaEq (Elaborate.typeAt solved fA) (XCon "->" [intT]) &&
+              XT.alphaEq (Elaborate.typeAt solved fB) (XCon "->" [intT]);
+            Left _ -> False
+          }) &&
+          (case Graph.unifyPretty multiFailEqs gMultiRound of {
+            Left msg -> eqString msg "type constructor mismatch: Int versus Bool";
+            Right _ -> False
+          }) &&
+          (case Solver.solveGeneratedPretty gMultiRound multiEqs [] of {
+            Right solved ->
+              let { gS = Solver.solverGraph solved }
+               in XT.alphaEq (Elaborate.typeAt gS fA) (XCon "->" [intT]) &&
+                  XT.alphaEq (Elaborate.typeAt gS fB) (XCon "->" [intT]);
+            Left _ -> False
+          }) &&
+          (case Solver.solveGeneratedPretty gMultiRound multiFailEqs [] of {
+            Left msg -> eqString msg "type constructor mismatch: Int versus Bool";
+            Right _ -> False
+          });
+        -- 4o (R3 P0-1): Multi-round instantiation through Solver.runInstantiation (fresh-region & old-region, success & trailing conflict)
+        instN = 6;
+        -- Fresh-region multi-round: two chains in source (under GGen 1), paired against X_i / T in target (under GGen 0)
+        -- 0=GGen tgtRoot, 1=GGen srcRoot (at 0), 2=Int (at 0), 3=Bool (at 0), 4=srcRoot (at 1), 5=tgtRoot (at 0)
+        -- Chain A arrows: 6..6+instN-1 (at 4), Chain B arrows: 6+instN..6+2*instN-1 (at 4)
+        -- X_A: xBase..xBase+instN-2 (at 0), fA, tA; X_B: ... fB, tB
+        mA0 = 6;
+        mB0 = mA0 + instN;
+        xA0 = mB0 + instN;
+        mfA = xA0 + instN - 1;
+        mtA = mfA + 1;
+        xB0 = mtA + 1;
+        mfB = xB0 + instN - 1;
+        mtB = mfB + 1;
+        chainSrcIds start =
+          append
+            (concatMap (\i -> [start + i, start + i + 1]) (range 0 (instN - 2)))
+            [start + instN - 1];
+        chainTgtIds x0 tId =
+          append
+            (concatMap (\i -> [x0 + i, x0 + i]) (range 0 (instN - 2)))
+            [tId];
+        mkInstMultiGraph trailSrc trailTgt =
+          Graph.mkGraph
+            (IM.fromList
+              ( (0, Graph.mkNode (GGen 5) Nothing Flexible)
+              : (1, Graph.mkNode (GGen 4) (Just 0) Flexible)
+              : (2, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+              : (3, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+              : (4, Graph.mkNode (GCon "Wide" (append (append (chainSrcIds mA0) (chainSrcIds mB0)) trailSrc)) (Just 1) Flexible)
+              : (5, Graph.mkNode (GCon "Wide" (append (append (chainTgtIds xA0 mtA) (chainTgtIds xB0 mtB)) trailTgt)) (Just 0) Flexible)
+              : (mfA, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+              : (mtA, Graph.mkNode (GTyApp mfA 3) (Just 0) Flexible)
+              : (mfB, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+              : (mtB, Graph.mkNode (GTyApp mfB 3) (Just 0) Flexible)
+              : append
+                  (append
+                    (map (\i -> (mA0 + i, Graph.mkNode (GArr 2 3) (Just 4) Flexible)) (range 0 (instN - 1)))
+                    (map (\i -> (mB0 + i, Graph.mkNode (GArr 2 3) (Just 4) Flexible)) (range 0 (instN - 1))))
+                  (append
+                    (map (\i -> (xA0 + i, Graph.mkNode GBot (Just 0) Flexible)) (range 0 (instN - 2)))
+                    (map (\i -> (xB0 + i, Graph.mkNode GBot (Just 0) Flexible)) (range 0 (instN - 2))))
+              ))
+            IM.empty (mtB + 1);
+        -- Old-region multi-round: arrows in target (old region at 0), X_i / T in source (at 4)
+        chainOldSrcIds x0 tId =
+          append
+            (concatMap (\i -> [x0 + i, x0 + i]) (range 0 (instN - 2)))
+            [tId];
+        chainOldTgtIds start =
+          append
+            (concatMap (\i -> [start + i + 1, start + i]) (range 0 (instN - 2)))
+            [start + instN - 1];
+        mkInstMultiOldGraph trailSrc trailTgt =
+          Graph.mkGraph
+            (IM.fromList
+              ( (0, Graph.mkNode (GGen 5) Nothing Flexible)
+              : (1, Graph.mkNode (GGen 4) (Just 0) Flexible)
+              : (2, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+              : (3, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+              : (4, Graph.mkNode (GCon "Wide" (append (append (chainOldSrcIds xA0 mtA) (chainOldSrcIds xB0 mtB)) trailSrc)) (Just 1) Flexible)
+              : (5, Graph.mkNode (GCon "Wide" (append (append (chainOldTgtIds mA0) (chainOldTgtIds mB0)) trailTgt)) (Just 0) Flexible)
+              : (mfA, Graph.mkNode (GBotK unaryKind) (Just 4) Flexible)
+              : (mtA, Graph.mkNode (GTyApp mfA 3) (Just 4) Flexible)
+              : (mfB, Graph.mkNode (GBotK unaryKind) (Just 4) Flexible)
+              : (mtB, Graph.mkNode (GTyApp mfB 3) (Just 4) Flexible)
+              : append
+                  (append
+                    (map (\i -> (mA0 + i, Graph.mkNode (GArr 2 3) (Just 0) Flexible)) (range 0 (instN - 1)))
+                    (map (\i -> (mB0 + i, Graph.mkNode (GArr 2 3) (Just 0) Flexible)) (range 0 (instN - 1))))
+                  (append
+                    (map (\i -> (xA0 + i, Graph.mkNode GBot (Just 4) Flexible)) (range 0 (instN - 2)))
+                    (map (\i -> (xB0 + i, Graph.mkNode GBot (Just 4) Flexible)) (range 0 (instN - 2))))
+              ))
+            IM.empty (mtB + 1);
+        runExpandOk g = case Solver.prepare g of {
+          Right s0 -> case Solver.runInstantiation (Solver.ExpandOne Solver.emptyUnificationCache 1 5 s0) of {
+            Right _ -> True;
+            Left _ -> False
+          };
+          Left _ -> False
+        };
+        runExpandFailPretty g = case Solver.prepare g of {
+          Right s0 -> case Solver.runInstantiationUsing True (Solver.ExpandOne Solver.emptyUnificationCache 1 5 s0) of {
+            Left msg -> eqString msg "type constructor mismatch: Int versus Bool";
+            Right _ -> False
+          };
+          Left _ -> False
+        };
+        okInstMulti =
+          runExpandOk (mkInstMultiGraph [] []) &&
+          runExpandFailPretty (mkInstMultiGraph [2] [3]) &&
+          runExpandOk (mkInstMultiOldGraph [] []) &&
+          runExpandFailPretty (mkInstMultiOldGraph [2] [3]);
+        -- 4p (R3 P2-1): Near-maxInt nextId supply must not panic on speculative multi-arrow batch
+        gNearMax = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 3) Nothing Flexible)
+                       , (1, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (2, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                       , (4, Graph.mkNode (GBotK arrKind) (Just 0) Flexible)
+                       , (5, Graph.mkNode (GTyApp 4 1) (Just 0) Flexible)
+                       , (6, Graph.mkNode (GTyApp 5 2) (Just 0) Flexible)
+                       , (7, Graph.mkNode (GTyCon "Pair" arrKind) (Just 0) Rigid)
+                       , (8, Graph.mkNode (GArr 1 2) (Just 0) Flexible)
+                       , (9, Graph.mkNode (GBotK unaryKind) (Just 0) Flexible)
+                       , (10, Graph.mkNode (GTyApp 9 2) (Just 0) Flexible)
+                       ])
+          IM.empty 9223372036854775805;
+        okNearMax = case Graph.unifyPretty [(3, 6), (4, 7), (8, 10)] gNearMax of {
+          Left msg -> containsText "Pair" msg && containsText "(->)" msg;
+          Right _ -> False
+        };
+        -- 4q (R4 P2-1): Mixed [fresh, single old] must still replay cleanly on failure (exact raw diagnostic)
+        gMixedOrder = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 5) Nothing Flexible)
+                       , (1, Graph.mkNode (GGen 4) (Just 0) Flexible)
+                       , (2, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (4, Graph.mkNode (GCon "Wide" [6, 10, 12]) (Just 1) Flexible)
+                       , (5, Graph.mkNode (GCon "Wide" [15, 15, 16]) (Just 0) Flexible)
+                       , (6, Graph.mkNode (GArr 2 3) (Just 4) Flexible)
+                       , (7, Graph.mkNode (GTyCon "K" (KArrow Star arrKind)) (Just 4) Rigid)
+                       , (8, Graph.mkNode (GTyApp 7 2) (Just 4) Flexible)
+                       , (9, Graph.mkNode (GTyApp 8 2) (Just 4) Flexible)
+                       , (10, Graph.mkNode (GTyApp 9 3) (Just 4) Flexible)
+                       , (11, Graph.mkNode (GBotK unaryKind) (Just 4) Flexible)
+                       , (12, Graph.mkNode (GTyApp 11 3) (Just 4) Flexible)
+                       , (13, Graph.mkNode (GBotK arrKind) (Just 0) Flexible)
+                       , (14, Graph.mkNode (GTyApp 13 2) (Just 0) Flexible)
+                       , (15, Graph.mkNode (GTyApp 14 3) (Just 0) Flexible)
+                       , (16, Graph.mkNode (GArr 2 3) (Just 0) Flexible)
+                       ])
+          IM.empty 17;
+        gMixedPrefix = Graph.mkGraph
+          (IM.insert 16 (Graph.mkNode GBot (Just 0) Flexible) (Graph.nodes gMixedOrder))
+          IM.empty 17;
+        okMixedOrder = case (Solver.prepare gMixedOrder, Solver.prepare gMixedPrefix) of {
+          (Right sFull, Right sPref) ->
+            case ( Solver.runInstantiation (Solver.ExpandOne Solver.emptyUnificationCache 1 5 sFull)
+                 , Solver.runInstantiation (Solver.ExpandOne Solver.emptyUnificationCache 1 5 sPref) ) of {
+              (Left mFull, Left mPref) -> eqString mFull mPref;
+              _ -> False
+            };
+          _ -> False
+        };
+        -- 4r (R4 P2-2a): Direct & Solver multi-round near-maxInt (nextId = M-4) replay cleanly without exhausting supply
+        gNearMax2 = Graph.mkGraph
+          (IM.insert 11 (Graph.mkNode (GArr 1 2) (Just 0) Flexible) (Graph.nodes gNearMax))
+          IM.empty 9223372036854775803;
+        okNearMax2 =
+          (case Graph.unifyPretty [(3, 11), (3, 6), (4, 7), (8, 10)] gNearMax2 of {
+            Left msg -> containsText "Pair" msg && containsText "(->)" msg;
+            Right _ -> False
+          }) &&
+          (case Solver.prepare gNearMax2 of {
+            Right s0 -> case Solver.solverUnifyPretty [(3, 11), (3, 6), (4, 7), (8, 10)] s0 of {
+              Left msg -> containsText "Pair" msg && containsText "(->)" msg;
+              Right _ -> False
+            };
+            Left _ -> False
+          });
+        -- 4s (R4 P2-2b): Instantiation near-maxInt (nextId = M-10) accounts for re-copy budget
+        gNearMaxInst = Graph.mkGraph
+          (IM.fromList [ (0, Graph.mkNode (GGen 5) Nothing Flexible)
+                       , (1, Graph.mkNode (GGen 4) (Just 0) Flexible)
+                       , (2, Graph.mkNode (GCon "Int" []) (Just 0) Rigid)
+                       , (3, Graph.mkNode (GCon "Bool" []) (Just 0) Rigid)
+                       , (4, Graph.mkNode (GCon "Wide" [8, 8, 10]) (Just 1) Flexible)
+                       , (5, Graph.mkNode (GCon "Wide" [11, 14, 15]) (Just 0) Flexible)
+                       , (6, Graph.mkNode (GBotK arrKind) (Just 4) Flexible)
+                       , (7, Graph.mkNode (GTyApp 6 2) (Just 4) Flexible)
+                       , (8, Graph.mkNode (GTyApp 7 3) (Just 4) Flexible)
+                       , (9, Graph.mkNode (GBotK unaryKind) (Just 4) Flexible)
+                       , (10, Graph.mkNode (GTyApp 9 3) (Just 4) Flexible)
+                       , (11, Graph.mkNode (GArr 2 3) (Just 0) Flexible)
+                       , (12, Graph.mkNode (GTyCon "Pair" arrKind) (Just 0) Rigid)
+                       , (13, Graph.mkNode (GTyApp 12 2) (Just 0) Flexible)
+                       , (14, Graph.mkNode (GTyApp 13 3) (Just 0) Flexible)
+                       , (15, Graph.mkNode (GArr 2 3) (Just 0) Flexible)
+                       ])
+          IM.empty 9223372036854775797;
+        okNearMaxInst = case Solver.prepare gNearMaxInst of {
+          Right s0 -> case Solver.runInstantiationUsing True (Solver.ExpandOne Solver.emptyUnificationCache 1 5 s0) of {
+            Left msg -> containsText "Pair" msg && containsText "(->)" msg;
+            Right _ -> False
+          };
+          Left _ -> False
+        }
+      } in okExpand && okMissing && okMismatch && okHoKind && okDeep3 && okLeftToRight && okEscape && okBatch && okDeepSimple && okWideFresh && okRevBatch && okBadArrowKind && okDrift && okMultiRound && okInstMulti && okNearMax && okMixedOrder && okNearMax2 && okNearMaxInst);
+
+    -- 5. Full end-to-end ((->) r) Functor/Applicative/Monad/MonadReader + Category (->) + oversaturated synonyms
+    checkCompiledInt "((->) r) Prelude Functor/Applicative/Monad + custom MonadReader r + Category (->)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "class Monad m => MonadReader r (m :: * -> *) where"
+        , "  ask :: m r"
+        , "  local :: forall a. (r -> r) -> m a -> m a"
+        , "instance Functor ((->) r) where"
+        , "  fmap f g = \\r -> f (g r)"
+        , "instance Applicative ((->) r) where"
+        , "  pure x = \\_ -> x"
+        , "  (<*>) mf mx = \\r -> mf r (mx r)"
+        , "instance Monad ((->) r) where"
+        , "  (>>=) m k = \\r -> k (m r) r"
+        , "instance MonadReader r ((->) r) where"
+        , "  ask = \\r -> r"
+        , "  local f m = \\r -> m (f r)"
+        , "class Category (cat :: * -> * -> *) where"
+        , "  idCat :: forall a. cat a a"
+        , "  compCat :: forall a b c. cat b c -> cat a b -> cat a c"
+        , "instance Category (->) where"
+        , "  idCat = \\x -> x"
+        , "  compCat f g = \\x -> f (g x)"
+        , "readerProg :: forall (m :: * -> *). MonadReader Int m => m Int"
+        , "readerProg = do"
+        , "  a <- ask"
+        , "  b <- local (\\r -> r * 2) ask"
+        , "  c <- fmap (\\x -> x + 2) (pure 5)"
+        , "  pure (a + b + c)"
+        , "data Wrap (f :: * -> *) a = Wrap (f a)"
+        , "data FnWrap r a = FnWrap (Wrap ((->) r) a)"
+        , "data ArrBox a b = ArrBox ((->) a b)"
+        , "runFnWrap :: forall r a. FnWrap r a -> r -> a"
+        , "runFnWrap (FnWrap (Wrap f)) r = f r"
+        , "runArrBox :: forall a b. ArrBox a b -> a -> b"
+        , "runArrBox (ArrBox f) x = f x"
+        , "main :: Int"
+        , "main = let"
+        , "  v1 = readerProg 5"
+        , "  v2 = (compCat (\\x -> x + 3) idCat) 4"
+        , "  v3 = runFnWrap (FnWrap (Wrap (\\x -> x + 1))) 5"
+        , "  v4 = runArrBox (ArrBox (\\x -> x * 2)) 3"
+        , "  in v1 + v2 + v3 + v4"
+        ]) 41;
+
+    checkCompiledInt "oversaturated higher-order type synonyms (State s a, CallCC m (t m a) b, ReaderFn r, Arr, App)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "data Identity a = Identity a"
+        , "runIdentity (Identity x) = x"
+        , "data StateT s (m :: * -> *) a = StateT (s -> m (a, s))"
+        , "runStateT (StateT f) s = f s"
+        , "type State s = StateT s Identity"
+        , "data Machine s a = Machine (State s a)"
+        , "runState :: forall s a. State s a -> s -> (a, s)"
+        , "runState st s = runIdentity (runStateT st s)"
+        , "type CallCC m a b = ((a -> m b) -> m a) -> m a"
+        , "liftCallCC :: forall (t :: (* -> *) -> * -> *) (m :: * -> *) a b."
+        , "  (forall x. m (t m x) -> t m x) ->"
+        , "  (forall x. t m x -> m (t m x)) ->"
+        , "  (forall x. m x -> t m x) ->"
+        , "  (forall x. x -> t m x) ->"
+        , "  CallCC m (t m a) b -> CallCC (t m) a b"
+        , "liftCallCC wrap unwrap lift pureT cc f ="
+        , "  wrap (cc (\\c -> unwrap (f (\\a -> lift (c (pureT a))))))"
+        , "liftCallCCState :: forall (m :: * -> *) s a b. CallCC m (a, s) (b, s) -> CallCC (StateT s m) a b"
+        , "liftCallCCState cc f ="
+        , "  StateT (\\s -> cc (\\c -> runStateT (f (\\a -> StateT (\\s' -> c (a, s')))) s))"
+        , "type ReaderFn r = (->) r"
+        , "type Arr = (->)"
+        , "type App f a = f a"
+        , "class LocalMap (f :: * -> *) where { lmap :: forall a b. (a -> b) -> f a -> f b }"
+        , "instance LocalMap ((->) r) where { lmap f g = \\r -> f (g r) }"
+        , "applyReaderFn :: ReaderFn Int Int -> Int -> Int"
+        , "applyReaderFn f x = f x"
+        , "applyArr :: Arr Int Int -> Int -> Int"
+        , "applyArr f x = f x"
+        , "applyAppFn :: App ((->) Int) Int -> Int -> Int"
+        , "applyAppFn f x = f x"
+        , "applyAppState :: App (State Int) Int -> Int -> Int"
+        , "applyAppState st s = case runState st s of { (a, s') -> a + s' }"
+        , "main :: Int"
+        , "main = let"
+        , "  m = Machine (StateT (\\s -> Identity (s + 4, s + 1)))"
+        , "  a1 = case m of { Machine st -> applyAppState st 3 }"
+        , "  a2 = applyReaderFn (applyArr (lmap (\\x -> x + 2) (\\r -> r * 3))) 2"
+        , "  a3 = applyAppFn (\\x -> x + 5) 4"
+        , "  stCC = liftCallCCState (\\k -> k (\\p -> Identity p)) (\\exit -> StateT (\\s -> runStateT (exit (s + 10)) (s + 2)))"
+        , "  a4 = case runState stCC 1 of { (x, y) -> x + y }"
+        , "  in a1 + a2 + a3 + a4"
+        ]) 42;
+
+    -- 6. shared-haskell-v1 syntax support for (->)
+    checkIO "shared-haskell-v1 supports (->) type constructor in signatures and fields"
+      (evaluatesInt
+        (unlines
+          [ "data Wrap (f :: * -> *) a = Wrap (f a)"
+          , "applyFn :: (->) Int Int -> Int -> Int"
+          , "applyFn f x = f x"
+          , "unwrapFn :: Wrap ((->) Int) Int -> Int -> Int"
+          , "unwrapFn (Wrap f) x = f x"
+          , "main = addInt (applyFn (\\x -> addInt x 10) 10) (unwrapFn (Wrap (\\x -> addInt x 12)) 10)"
+          ])
+        42);
+
+    -- 7. Cross-crate sealed MLFCI wire, text, and V2 envelope round-trip with ((->) r), (->), datatype field, and oversaturated State s a
+    do {
+      pBuiltin <- recursiveRight "prepare builtin prelude for M1-D crates" Artifact.builtinPrelude;
+      let {
+        pBase = [("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
+        libSrc = unlines
+          [ "module Trans (Identity(..), runIdentity, StateT(..), runStateT, State, runState, ReaderFn, Wrap(..), FnWrap(..), runFnWrap, LocalCategory(..), MonadReader(..)) where"
+          , "class Monad m => MonadReader r (m :: * -> *) where"
+          , "  ask :: m r"
+          , "  local :: forall a. (r -> r) -> m a -> m a"
+          , "class LocalCategory (k :: * -> * -> *) where"
+          , "  idCat :: forall a. k a a"
+          , "  compCat :: forall a b c. k b c -> k a b -> k a c"
+          , "instance Functor ((->) r) where"
+          , "  fmap f g = \\r -> f (g r)"
+          , "instance Applicative ((->) r) where"
+          , "  pure x = \\_ -> x"
+          , "  (<*>) mf mx = \\r -> mf r (mx r)"
+          , "instance Monad ((->) r) where"
+          , "  (>>=) m k = \\r -> k (m r) r"
+          , "instance MonadReader r ((->) r) where"
+          , "  ask = \\r -> r"
+          , "  local f m = \\r -> m (f r)"
+          , "instance LocalCategory (->) where"
+          , "  idCat = \\x -> x"
+          , "  compCat f g = \\x -> f (g x)"
+          , "data Wrap (f :: * -> *) a = Wrap (f a)"
+          , "data FnWrap r a = FnWrap (Wrap ((->) r) a)"
+          , "runFnWrap :: forall r a. FnWrap r a -> r -> a"
+          , "runFnWrap (FnWrap (Wrap f)) r = f r"
+          , "type ReaderFn r = (->) r"
+          , "data Identity a = Identity a"
+          , "runIdentity (Identity x) = x"
+          , "data StateT s (m :: * -> *) a = StateT (s -> m (a, s))"
+          , "runStateT (StateT f) s = f s"
+          , "type State s = StateT s Identity"
+          , "runState :: forall s a. State s a -> s -> (a, s)"
+          , "runState st s = runIdentity (runStateT st s)"
+          ];
+        appSrc = unlines
+          [ "module Main where"
+          , "import Trans"
+          , "prog :: forall (m :: * -> *). MonadReader Int m => m Int"
+          , "prog = do { a <- ask; b <- local (\\r -> r + 4) ask; pure (a + b) }"
+          , "useReader :: ReaderFn Int Int -> Int -> Int"
+          , "useReader f x = f x"
+          , "st :: State Int Int"
+          , "st = StateT (\\s -> Identity (s * 2, s + 3))"
+          , "main :: Int"
+          , "main = prog 5 + (case runState st 5 of { (a, s) -> a + s }) + useReader (compCat (\\x -> x + 1) idCat) 4 + runFnWrap (FnWrap (Wrap (\\r -> r + 2))) 3"
+          ]
+      };
+      modLib <- recursiveRight "parse M1-D Trans crate" (parseMod "Trans" libSrc);
+      builtLib <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "m1dTrans" "" [modLib] pBase;
+      rootLib <- recursiveRight "compile M1-D Trans crate" (mapLeft C.prettyError builtLib);
+      let { objLib = Session.rootObject rootLib; ifaceLib = Artifact.objectInterface objLib };
+      wireEnc <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceLib)];
+      wireBytes <- recursiveRight "wire encode M1-D Trans interface" wireEnc;
+      wireDec <- Artifact.decodeInterfaceBytes wireBytes;
+      admittedLib <- recursiveRight "wire decode M1-D Trans interface" wireDec;
+      check "M1-D Trans MLFCI wire round-trip matches" (Artifact.sameInterface ifaceLib admittedLib);
+      textAdmitted <- recursiveRight "text decode M1-D Trans interface" (Artifact.decodeInterface (Artifact.encodeInterface ifaceLib));
+      check "M1-D Trans MLFCI text round-trip matches" (Artifact.sameInterface ifaceLib textAdmitted);
+      envDigest <- recursiveRight "V2 envelope semantic fingerprint for M1-D Trans"
+        (Artifact.envelopeSemanticFingerprint Artifact.crateEnvelopeLimits Artifact.envelopeEmptyRenderBudget ifaceLib);
+      check "M1-D Trans V2 envelope semantic fingerprint matches legacy semanticFingerprint"
+        (eqString (snd envDigest) (Artifact.semanticFingerprint ifaceLib));
+      modApp <- recursiveRight "parse M1-D App crate" (parseMod "Main" appSrc);
+      builtApp <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "m1dApp" "Main" [modApp]
+        (("/m1dTrans.mlfci", admittedLib) : pBase);
+      rootApp <- recursiveRight "compile M1-D App crate" (mapLeft C.prettyError builtApp);
+      linked <- recursiveRight "link M1-D cross-crate app"
+        (Artifact.linkObjects [Session.rootObject rootApp, objLib, pBuiltin] "m1dApp");
+      _ <- recursiveRight "M1-D cross-crate IndependentCheck" (Independent.checkClosed linked);
+      groundLocalInt "M1-D cross-crate ((->) r), (->), FnWrap, ReaderFn, State s a round-trip" linked 42;
+
+      -- 7b. P1-4 / P2-2 / P2-3: Wire and text admission reject noncanonical saturated/layered (->) across XType, Field, SType, and TypeSynonymDecl RHS
+      let {
+        rejectWire label expectedSub mutated = do {
+          enc <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields mutated)];
+          bytes <- recursiveRight ("encode noncanonical " ++ label) enc;
+          dec <- Artifact.decodeInterfaceBytes bytes;
+          check ("MLFCI wire admission rejects " ++ label ++ " with " ++ expectedSub) (case dec of {
+            Left msg -> containsText expectedSub msg;
+            Right _ -> False
+          })
+        };
+        replaceFirstBinding ty iface = case Artifact.crateBindings iface of {
+          (bName, _) : rest ->
+            Artifact.CrateInterface
+              (Artifact.crateId iface) (Artifact.crateDependencies iface) (Artifact.crateModules iface)
+              (Artifact.crateExports iface) (Artifact.crateImports iface) (Artifact.crateData iface)
+              (Artifact.crateClasses iface) (Artifact.crateInstances iface) (Artifact.crateLoweredData iface)
+              ((bName, ty) : rest) (Artifact.crateEntry iface) (Artifact.crateObjectFingerprint iface)
+              (Artifact.crateProtection iface) (Artifact.crateFrontend iface);
+          [] -> iface
+        };
+        withBadData field iface =
+          let { badDecl = DataDecl "BadArrowField" ["a", "b"] [ConstructorDecl "MkBadArrowField" [field]] }
+           in Artifact.CrateInterface
+                (Artifact.crateId iface) (Artifact.crateDependencies iface) (Artifact.crateModules iface)
+                (Artifact.crateExports iface) (Artifact.crateImports iface) (badDecl : Artifact.crateData iface)
+                (Artifact.crateClasses iface) (Artifact.crateInstances iface) (badDecl : Artifact.crateLoweredData iface)
+                (Artifact.crateBindings iface) (Artifact.crateEntry iface) (Artifact.crateObjectFingerprint iface)
+                (Artifact.crateProtection iface) (Artifact.crateFrontend iface);
+        withBadInst headTy iface = case Artifact.crateInstances iface of {
+          (iName, SInstanceDecl vars ctx cls _ methods) : rest ->
+            Artifact.CrateInterface
+              (Artifact.crateId iface) (Artifact.crateDependencies iface) (Artifact.crateModules iface)
+              (Artifact.crateExports iface) (Artifact.crateImports iface) (Artifact.crateData iface)
+              (Artifact.crateClasses iface) ((iName, SInstanceDecl vars ctx cls [headTy] methods) : rest) (Artifact.crateLoweredData iface)
+              (Artifact.crateBindings iface) (Artifact.crateEntry iface) (Artifact.crateObjectFingerprint iface)
+              (Artifact.crateProtection iface) (Artifact.crateFrontend iface);
+          [] -> iface
+        };
+        withBadSynonym rhs iface = case Artifact.crateFrontend iface of {
+          Modules.FrontendMetadata fixities syns newtypes records defaults stricts ->
+            let { badSyn = TypeSynonymDecl "BadArrowSyn" [] rhs }
+             in Artifact.CrateInterface
+                  (Artifact.crateId iface) (Artifact.crateDependencies iface) (Artifact.crateModules iface)
+                  (Artifact.crateExports iface) (Artifact.crateImports iface) (Artifact.crateData iface)
+                  (Artifact.crateClasses iface) (Artifact.crateInstances iface) (Artifact.crateLoweredData iface)
+                  (Artifact.crateBindings iface) (Artifact.crateEntry iface) (Artifact.crateObjectFingerprint iface)
+                  (Artifact.crateProtection iface)
+                  (Modules.FrontendMetadata fixities (badSyn : syns) newtypes records defaults stricts)
+        }
+      };
+      rejectWire "XCon -> [Int, Bool]" "noncanonical saturated arrow type constructor" (replaceFirstBinding (XCon "->" [intT, boolT]) ifaceLib);
+      rejectWire "XApply (XCon -> []) Int" "noncanonical arrow type application" (replaceFirstBinding (XApply (XCon "->" []) intT) ifaceLib);
+      rejectWire "XApply (XCon -> [Int]) Bool" "noncanonical arrow type application" (replaceFirstBinding (XApply (XCon "->" [intT]) boolT) ifaceLib);
+      rejectWire "XApply (XApply (XCon -> []) Int) Bool" "noncanonical arrow type application" (replaceFirstBinding (XApply (XApply (XCon "->" []) intT) boolT) ifaceLib);
+      rejectWire "Applied -> [a, b]" "noncanonical saturated arrow field constructor" (withBadData (Applied "->" [Parameter "a", Parameter "b"]) ifaceLib);
+      rejectWire "Application (Applied -> []) a" "noncanonical arrow field application" (withBadData (Application (Applied "->" []) (Parameter "a")) ifaceLib);
+      rejectWire "Application (Applied -> [a]) b" "noncanonical arrow field application" (withBadData (Application (Applied "->" [Parameter "a"]) (Parameter "b")) ifaceLib);
+      rejectWire "SCon -> [a, b]" "noncanonical saturated arrow surface type constructor" (withBadInst (SCon "->" [STVar "a", STVar "b"]) ifaceLib);
+      rejectWire "STypeApp (SCon -> []) a" "noncanonical arrow surface type application" (withBadInst (STypeApp (SCon "->" []) (STVar "a")) ifaceLib);
+      rejectWire "STypeApp (SCon -> [a]) b" "noncanonical arrow surface type application" (withBadInst (STypeApp (SCon "->" [STVar "a"]) (STVar "b")) ifaceLib);
+      let {
+        badSynSat = withBadSynonym (SCon "->" [SCon "Int" [], SCon "Bool" []]) ifaceLib;
+        badSynApp = withBadSynonym (STypeApp (SCon "->" []) (SCon "Int" [])) ifaceLib
+      };
+      rejectWire "FrontendMetadata TypeSynonymDecl SCon -> [Int, Bool]" "noncanonical saturated arrow surface type constructor" badSynSat;
+      rejectWire "FrontendMetadata TypeSynonymDecl STypeApp (SCon -> []) Int" "noncanonical arrow surface type application" badSynApp;
+      check "MLFCI text admission rejects FrontendMetadata TypeSynonymDecl noncanonical arrows"
+        ((case Artifact.decodeInterface (Artifact.encodeInterface badSynSat) of {
+            Left msg -> containsText "noncanonical saturated arrow surface type constructor" msg;
+            Right _ -> False
+          }) &&
+         (case Artifact.decodeInterface (Artifact.encodeInterface badSynApp) of {
+            Left msg -> containsText "noncanonical arrow surface type application" msg;
+            Right _ -> False
+          }))
+    };
+
+    -- 7c. P0-1 controls: wide deriving head, deep left-nested variable head, and saturated (->) + extra arg
+    check "Data.applySTypeCon and Data.applySTypeArgs normalize saturated (->) + overflow arg"
+      (let {
+        sInt = SCon "Int" [];
+        sBool = SCon "Bool" [];
+        deepVar = foldlStrict STypeApp (STVar "f") (replicate 20 sInt)
+      } in
+        (case Data.applySTypeCon "->" [sInt, sBool, sInt] of {
+          STypeApp (SArrow (SCon "Int" []) (SCon "Bool" [])) (SCon "Int" []) -> True;
+          _ -> False
+        }) &&
+        (case Data.applySTypeArgs (SCon "->" [sInt]) [sBool, sInt] of {
+          STypeApp (SArrow (SCon "Int" []) (SCon "Bool" [])) (SCon "Int" []) -> True;
+          _ -> False
+        }) &&
+        (case Data.collectSTypeSpine deepVar [] of {
+          (STVar "f", xs) -> length xs == 20;
+          _ -> False
+        }) &&
+        (case Data.applyArrowSTypeArgs (SCon "Box" []) [sInt] of {
+          STypeApp (SCon "Box" []) (SCon "Int" []) -> True;
+          _ -> False
+        }) &&
+        (case Data.applyArrowSTypeArgs (SCon "->" [sInt]) [sBool] of {
+          SArrow (SCon "Int" []) (SCon "Bool" []) -> True;
+          _ -> False
+        }) &&
+        (case Data.applyArrowFieldArgs (Applied "Box" []) [Parameter "a"] of {
+          Application (Applied "Box" []) (Parameter "a") -> True;
+          _ -> False
+        }) &&
+        (case Data.applyArrowFieldArgs (Applied "->" [Parameter "a"]) [Parameter "b"] of {
+          Function (Parameter "a") (Parameter "b") -> True;
+          _ -> False
+        }) &&
+        (case Classes.substitute "m" (SCon "Box" [])
+                (SQualified [SPredicate "MLFHasCallStack" []] (STypeApp (STVar "m") (STVar "a"))) of {
+          SQualified _ (STypeApp (SCon "Box" []) (STVar "a")) -> True;
+          _ -> False
+        }) &&
+        (case Classes.substitute "f" (SCon "->" [STVar "r"])
+                (STypeApp (STVar "f") (STVar "a")) of {
+          SArrow (STVar "r") (STVar "a") -> True;
+          _ -> False
+        }));
+    checkCompiledInt "wide deriving Eq head (32 type parameters) without quadratic rebuild" ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "data WideProxy " ++ unwords (map (\i -> "a" ++ showInt i) (range 1 32)) ++ " = WideProxy deriving Eq"
+        , "p :: WideProxy " ++ unwords (replicate 32 "Int")
+        , "p = WideProxy"
+        , "main :: Int"
+        , "main = if p == p then 42 else 0"
+        ]) 42;
+    checkCompiledInt "deep left-nested variable type application spine in synonym and signature" ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "data T8 a b c d e f g h = T8 Int"
+        , "type Apply8 k a b c d e f g h = k a b c d e f g h"
+        , "unT8 :: Apply8 T8 Int Int Int Int Int Int Int Int -> Int"
+        , "unT8 (T8 n) = n"
+        , "main :: Int"
+        , "main = unT8 (T8 42)"
+        ]) 42;
+
+    -- 8. Negative rejections: overlap, arity, kinding, higher-order probe, saturated+extra, under-saturated synonym, primitive redefinition
+    expectReject "higher-order f :: (* -> *) -> * probe rejects arrow value" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "data Maybe a = Nothing | Just a"
+        , "probe :: forall (f :: (* -> *) -> *). f Maybe -> Int"
+        , "probe _ = 1"
+        , "main = probe (\\x -> x)"
+        ]) "Inference" "";
+    expectReject "oversaturated Arr Int Bool Int rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type Arr = (->)"
+        , "f :: Arr Int Bool Int"
+        , "f = 1"
+        , "main = 1"
+        ]) "Inference" "kind * cannot be applied";
+    expectReject "Apply3 (->) Int Bool Int rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type Apply3 f a b c = f a b c"
+        , "f :: Apply3 (->) Int Bool Int"
+        , "f = 1"
+        , "main = 1"
+        ]) "Inference" "kind * cannot be applied";
+    expectReject "overlap between instance C (a -> b) and instance C ((->) a b)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class Tag a where { tag :: a -> Int }"
+        , "instance Tag (a -> b) where { tag _ = 1 }"
+        , "instance Tag ((->) a b) where { tag _ = 2 }"
+        , "main = 1"
+        ]) "Inference" "overlapping instances";
+    expectReject "overlap between instance Functor ((->) r) and instance Functor ((->) Int)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "instance Functor ((->) r) where { fmap f g = \\r -> f (g r) }"
+        , "instance Functor ((->) Int) where { fmap f g = \\r -> f (g r) }"
+        , "main = 1"
+        ]) "Inference" "overlapping instances";
+    expectReject "over-applied (->) Int Bool Int rejected" ImplicitPrelude M.empty
+      "module Bad where\nf :: (->) Int Bool Int\nf = 1\nmain = 1\n"
+      "Inference" "kind * cannot be applied";
+    expectReject "under-applied (->) Int in term annotation rejected" ImplicitPrelude M.empty
+      "module Bad where\nf :: (->) Int\nf = \\x -> x\nmain = 1\n"
+      "Inference" "invalid type constructor arity: -> expects 2, got 1";
+    expectReject "ill-kinded ((->) Int) -> Bool rejected" ImplicitPrelude M.empty
+      "module Bad where\nf :: ((->) Int) -> Bool\nf _ = True\nmain = 1\n"
+      "Inference" "invalid type constructor arity: -> expects 2, got 1";
+    expectReject "ill-kinded (->) ((->) Int) Bool rejected" ImplicitPrelude M.empty
+      "module Bad where\nf :: (->) ((->) Int) Bool\nf _ = True\nmain = 1\n"
+      "Inference" "invalid type constructor arity: -> expects 2, got 1";
+    expectReject "under-saturated type synonym State rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "data Identity a = Identity a"
+        , "data StateT s (m :: * -> *) a = StateT (s -> m (a, s))"
+        , "type State s = StateT s Identity"
+        , "f :: State -> Int"
+        , "f _ = 1"
+        , "main = 1"
+        ]) "ModuleResolution" "partially applied type synonym";
+    expectReject "redefining primitive data (->) rejected" ImplicitPrelude M.empty
+      "module Bad where\ndata (->) a b = MkArr a b\nmain = 1\n"
+      "Parsing" "";
+    expectReject "type synonym as outermost instance head remains rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type ReaderFn r = (->) r"
+        , "class LocalMap (f :: * -> *) where { lmap :: forall a b. (a -> b) -> f a -> f b }"
+        , "instance LocalMap (ReaderFn r) where { lmap f g = \\r -> f (g r) }"
+        , "main = 1"
+        ]) "ModuleResolution" "type synonym is not allowed as outermost instance head"
+  };
+
   frontendChecks :: IO ();
   frontendChecks = do { frontendGrammarChecks; recursiveInferenceChecks; frontendPassed };
   frontendPassed :: IO ();
@@ -8051,6 +9101,7 @@ module MLF.Tests.SharedFrontend where {
       mlfOperatorChecks;
       mlfOperatorInterfaceChecks;
       mlfWaveF1aChecks;
+      mlfArrowAndTypeSynonymChecks;
       mlfWaveF1bGuardChecks;
       mlfWaveF4aPatternGuardChecks;
       mlfWaveF2Pr1Checks;
@@ -8412,7 +9463,9 @@ module MLF.Tests.SharedFrontend where {
       (do { CallStack.structuralChecks; CallStack.sourceChecks }),
     frontendCase "recursive-inference" "focused recursive inference" recursiveInferenceChecks,
     frontendCase "formatter" "formatter grammar"
-      (do { formatterChecks; putStrLn "shared frontend: formatter checks passed" })
+      (do { formatterChecks; putStrLn "shared frontend: formatter checks passed" }),
+    frontendCase "arrow-type-synonym" "partial (->) constructor and oversaturated higher-order type synonyms"
+      (do { mlfArrowAndTypeSynonymChecks; putStrLn "shared frontend: arrow constructor and oversaturated type synonym checks passed" })
   ];
   argumentsFrom index count =
     if index >= count then ioReturn []

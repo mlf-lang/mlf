@@ -1253,23 +1253,39 @@ prettyNodes graph visited depth prec state items =
 
 prettyConApp :: Graph -> IntSet -> Int -> Int -> PrettyState -> String -> [Int] -> (String, PrettyState)
 prettyConApp graph visited depth prec state name args =
-  if eqString name "[]" && L.length args == 1
+  if eqString name "->"
     then case args of
-      elemId : _ ->
-        case prettyNode graph visited depth 0 state elemId of
-          (elemStr, s1) -> ("[" ++ (elemStr ++ "]"), s1)
-      [] -> ("[]", state)
+      [] -> ("(->)", state)
+      [dom, cod] ->
+        case prettyNode graph visited depth 1 state dom of
+          (domStr, s1) ->
+            case prettyNode graph visited depth 0 s1 cod of
+              (codStr, s2) ->
+                let rendered = domStr ++ (" -> " ++ codStr)
+                 in (if prec >= 1 then "(" ++ (rendered ++ ")") else rendered, s2)
+      _ ->
+        case prettyNodes graph visited depth 2 state args of
+          (argStrs, s1) ->
+            let rendered = "(->) " ++ L.intercalate " " argStrs
+             in (if prec >= 2 then "(" ++ (rendered ++ ")") else rendered, s1)
     else
-      if isTupleCon name && L.length args == stringLength name - 1
-        then case prettyNodes graph visited depth 0 state args of
-          (elemStrs, s1) -> ("(" ++ (L.intercalate ", " elemStrs ++ ")"), s1)
+      if eqString name "[]" && L.length args == 1
+        then case args of
+          elemId : _ ->
+            case prettyNode graph visited depth 0 state elemId of
+              (elemStr, s1) -> ("[" ++ (elemStr ++ "]"), s1)
+          [] -> ("[]", state)
         else
-          if L.null args
-            then (name, state)
-            else case prettyNodes graph visited depth 2 state args of
-              (argStrs, s1) ->
-                let rendered = name ++ (" " ++ L.intercalate " " argStrs)
-                 in (if prec >= 2 then "(" ++ (rendered ++ ")") else rendered, s1)
+          if isTupleCon name && L.length args == stringLength name - 1
+            then case prettyNodes graph visited depth 0 state args of
+              (elemStrs, s1) -> ("(" ++ (L.intercalate ", " elemStrs ++ ")"), s1)
+            else
+              if L.null args
+                then (name, state)
+                else case prettyNodes graph visited depth 2 state args of
+                  (argStrs, s1) ->
+                    let rendered = name ++ (" " ++ L.intercalate " " argStrs)
+                     in (if prec >= 2 then "(" ++ (rendered ++ ")") else rendered, s1)
 
 prettyNode :: Graph -> IntSet -> Int -> Int -> PrettyState -> Int -> (String, PrettyState)
 prettyNode graph visited depth prec state rawId =
@@ -1301,7 +1317,7 @@ prettyNode graph visited depth prec state rawId =
                                 (codStr, s2) ->
                                   let rendered = domStr ++ (" -> " ++ codStr)
                                    in (if prec >= 1 then "(" ++ (rendered ++ ")") else rendered, s2)
-                        GTyCon name _ -> (name, nextState)
+                        GTyCon name _ -> (if eqString name "->" then "(->)" else name, nextState)
                         GCon name args -> prettyConApp graph nextVisited nextDepth prec nextState name args
                         GTyApp fn arg ->
                           case collectTyAppSpine graph nextVisited nextDepth fn [arg] of
@@ -1596,23 +1612,436 @@ firstOrderKindsCore mismatch formatKind lookupKind original graph (left, right) 
 checkedFirstOrder :: [(Int, Int)] -> Graph -> Either String Graph
 checkedFirstOrder = checkedFirstOrderUsing False
 
+checkedFirstOrderSimple :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
+checkedFirstOrderSimple pretty equations before =
+  bindE
+    ( mapE_
+        (\n -> bindE (require before n) (\ignored -> Right ()))
+        (L.concatMap equationNodes equations)
+    )
+    (\checked -> foldE (if pretty then firstOrderValidatedPretty before else firstOrderValidated before) before equations)
+
+checkedFirstOrderGeneral :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
+checkedFirstOrderGeneral pretty equations before =
+  bindE
+    (kindsAt before (L.concatMap equationNodes equations))
+    (\kinds -> foldE (if pretty then firstOrderPretty kinds else firstOrder kinds) before equations)
+
 checkedFirstOrderUsing :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
 -- The preceding eager kind traversal checks every input identity before
 -- any merge. Preserve that error priority even when an earlier pair would
 -- fail constructor/kind equality. All structural premises were validated.
 checkedFirstOrderUsing pretty equations before =
   if (IM.null (links before) && simpleKinds (nodes before))
-    then
-      bindE
-        ( mapE_
-            (\n -> bindE (require before n) (\ignored -> Right ()))
-            (L.concatMap equationNodes equations)
-        )
-        (\checked -> foldE (if pretty then firstOrderValidatedPretty before else firstOrderValidated before) before equations)
-    else
-      bindE
-        (kindsAt before (L.concatMap equationNodes equations))
-        (\kinds -> foldE (if pretty then firstOrderPretty kinds else firstOrder kinds) before equations)
+    then checkedFirstOrderSimple pretty equations before
+    else checkedFirstOrderGeneral pretty equations before
+
+unaryArrowKind :: Kind
+unaryArrowKind = KArrow Star Star
+
+arrowKind :: Kind
+arrowKind = KArrow Star unaryArrowKind
+
+arrowParts :: Graph -> GTag -> Maybe (Int, Int)
+arrowParts graph current =
+  case current of
+    GArr domain codomain -> Just (domain, codomain)
+    GTyApp applied codomain ->
+      case IM.lookup (resolve graph applied) (nodes graph) of
+        Just appliedNode ->
+          case tag appliedNode of
+            GTyApp constructor domain ->
+              case IM.lookup (resolve graph constructor) (nodes graph) of
+                Just conNode ->
+                  case tag conNode of
+                    GTyCon name kind ->
+                      if eqString name "->" && equalKind kind arrowKind
+                        then Just (domain, codomain)
+                        else Nothing
+                    _ -> Nothing
+                Nothing -> Nothing
+            _ -> Nothing
+        Nothing -> Nothing
+    _ -> Nothing
+
+dropKindArrows :: Int -> Kind -> Maybe Kind
+dropKindArrows count kind =
+  if count <= 0
+    then Just kind
+    else case kind of
+      KArrow _ result -> dropKindArrows (count - 1) result
+      Star -> Nothing
+
+nodeKindSpine :: Graph -> IntSet -> Int -> Int -> Maybe Kind
+nodeKindSpine graph seen drops rawId =
+  let identity = resolve graph rawId
+   in if IS.member identity seen
+        then Nothing
+        else case IM.lookup identity (nodes graph) of
+          Nothing -> Nothing
+          Just node ->
+            case tag node of
+              GBot -> dropKindArrows drops Star
+              GBotK k -> dropKindArrows drops k
+              GArr _ _ -> dropKindArrows drops Star
+              GCon _ _ -> dropKindArrows drops Star
+              GTyCon _ k -> dropKindArrows drops k
+              GSkolem _ k -> dropKindArrows drops k
+              GTyApp fn _ ->
+                let nextDrops = drops + 1
+                 in seq nextDrops (nodeKindSpine graph (IS.insert identity seen) nextDrops fn)
+              GGen _ -> Nothing
+
+nodeKind :: Graph -> Int -> Maybe Kind
+nodeKind graph rawId = nodeKindSpine graph IS.empty 0 rawId
+
+expandArrowNode :: Int -> Graph -> Maybe (Graph, (Int, Node), [(Int, Node)])
+expandArrowNode rawId graph =
+  let identity = resolve graph rawId
+   in case IM.lookup identity (nodes graph) of
+        Nothing -> Nothing
+        Just old ->
+          case tag old of
+            GArr domain codomain ->
+              let conId = nextId graph
+                  appId = L.advanceIdentity conId 1
+                  nextFresh = L.advanceIdentity appId 1
+               in if IM.member conId (nodes graph)
+                    || IM.member conId (links graph)
+                    || IM.member appId (nodes graph)
+                    || IM.member appId (links graph)
+                    then Nothing
+                    else
+                      let conNode = mkNode (GTyCon "->" arrowKind) (Just appId) Rigid
+                          appNode = mkNode (GTyApp conId domain) (Just identity) Rigid
+                          newArrNode = mkNode (GTyApp appId codomain) (binder old) (flag old)
+                          updatedNodes =
+                            insertNodeMap
+                              appId
+                              appNode
+                              ( insertNodeMap
+                                  conId
+                                  conNode
+                                  (insertNodeMap identity newArrNode (nodes graph))
+                              )
+                          updated = mkGraph updatedNodes (links graph) nextFresh
+                       in Just (updated, (identity, newArrNode), [(conId, conNode), (appId, appNode)])
+            _ -> Nothing
+
+expandArrowNodesVisit :: [Int] -> Graph -> Bool -> Maybe Graph
+expandArrowNodesVisit pending current changed =
+  case pending of
+    [] -> if changed then Just current else Nothing
+    rawId : rest ->
+      case expandArrowNode rawId current of
+        Nothing -> expandArrowNodesVisit rest current changed
+        Just (nextG, _, _) ->
+          seq (strictGraph nextG) (expandArrowNodesVisit rest nextG True)
+
+expandArrowNodes :: [Int] -> Graph -> Maybe Graph
+expandArrowNodes arrIds before = expandArrowNodesVisit arrIds before False
+
+canSupplyArrowSteps :: Graph -> Int -> Bool
+canSupplyArrowSteps graph count =
+  let current = nextId graph
+   in current <= 0 || count <= quotInt (9223372036854775807 - current) 2
+
+canSupplyArrowBatch :: Graph -> [Int] -> Bool
+canSupplyArrowBatch graph arrIds = canSupplyArrowSteps graph (L.length arrIds)
+
+repInMap :: IntMap Int -> Int -> Int
+repInMap parents identity =
+  case IM.lookup identity parents of
+    Nothing -> identity
+    Just next -> repInMap parents next
+
+canMatchArrowApp :: Graph -> IntMap Int -> Int -> Maybe (Int, Maybe Int)
+canMatchArrowApp graph parents fn =
+  let identity = repInMap parents (resolve graph fn)
+   in case IM.lookup identity (nodes graph) of
+        Nothing -> Nothing
+        Just node ->
+          case tag node of
+            GBotK kind ->
+              if equalKind kind unaryArrowKind
+                then Just (identity, Nothing)
+                else Nothing
+            GTyApp innerFn innerArg ->
+              let headId = repInMap parents (resolve graph innerFn)
+               in case IM.lookup headId (nodes graph) of
+                    Nothing -> Nothing
+                    Just headNode ->
+                      case tag headNode of
+                        GTyCon name kind ->
+                          if eqString name "->" && equalKind kind arrowKind
+                            then Just (identity, Just innerArg)
+                            else Nothing
+                        GBotK kind ->
+                          if equalKind kind arrowKind
+                            then Just (identity, Just innerArg)
+                            else Nothing
+                        _ -> Nothing
+            _ -> Nothing
+
+reverseArrowIds :: [Int] -> [Int] -> [Int]
+reverseArrowIds acc items =
+  case items of
+    [] -> acc
+    first : rest -> reverseArrowIds (first : acc) rest
+
+findArrowAppConflicts :: Graph -> [(Int, Int)] -> [Int]
+findArrowAppConflicts graph equations =
+  reverseArrowIds [] (findArrowAppConflictsVisit graph IM.empty IM.empty IS.empty [] equations)
+
+findArrowAppConflictsVisit ::
+  Graph ->
+  IntMap Int ->
+  IntMap Int ->
+  IntSet ->
+  [Int] ->
+  [(Int, Int)] ->
+  [Int]
+findArrowAppConflictsVisit graph parents headDoms seen found pending =
+  case pending of
+    [] -> found
+    (left, right) : rest ->
+      let a = repInMap parents (resolve graph left)
+          b = repInMap parents (resolve graph right)
+       in if a == b
+            then findArrowAppConflictsVisit graph parents headDoms seen found rest
+            else case (IM.lookup a (nodes graph), IM.lookup b (nodes graph)) of
+              (Just nodeA, Just nodeB) ->
+                let ta = tag nodeA
+                    tb = tag nodeB
+                 in if isGen ta || isGen tb
+                      then found
+                      else case (nodeKind graph a, nodeKind graph b) of
+                        (Just ka, Just kb) ->
+                          if L.not (equalKind ka kb)
+                            then found
+                            else
+                              if isBottom ta
+                                then
+                                  let nextParents = IM.insert a b parents
+                                   in case IM.lookup a headDoms of
+                                        Nothing ->
+                                          seq
+                                            (forceIntMap nextParents)
+                                            (findArrowAppConflictsVisit graph nextParents headDoms seen found rest)
+                                        Just domA ->
+                                          case tb of
+                                            GTyApp innerFn domB ->
+                                              let headId = repInMap nextParents (resolve graph innerFn)
+                                               in case IM.lookup headId (nodes graph) of
+                                                    Just headNode ->
+                                                      case tag headNode of
+                                                        GTyCon name kind ->
+                                                          if eqString name "->" && equalKind kind arrowKind
+                                                            then
+                                                              seq
+                                                                (forceIntMap nextParents)
+                                                                (findArrowAppConflictsVisit graph nextParents headDoms seen found ((domA, domB) : rest))
+                                                            else found
+                                                        GBotK kind ->
+                                                          if equalKind kind arrowKind
+                                                            then
+                                                              seq
+                                                                (forceIntMap nextParents)
+                                                                (findArrowAppConflictsVisit graph nextParents headDoms seen found ((domA, domB) : rest))
+                                                            else found
+                                                        _ -> found
+                                                    Nothing -> found
+                                            GBotK _ ->
+                                              case IM.lookup b headDoms of
+                                                Nothing ->
+                                                  let nextHeadDoms = IM.insert b domA headDoms
+                                                   in seq
+                                                        (forceIntMap nextParents)
+                                                        (seq (forceIntMap nextHeadDoms) (findArrowAppConflictsVisit graph nextParents nextHeadDoms seen found rest))
+                                                Just domB ->
+                                                  seq
+                                                    (forceIntMap nextParents)
+                                                    (findArrowAppConflictsVisit graph nextParents headDoms seen found ((domA, domB) : rest))
+                                            _ -> found
+                                else
+                                  if isBottom tb
+                                    then
+                                      let nextParents = IM.insert b a parents
+                                       in case IM.lookup b headDoms of
+                                            Nothing ->
+                                              seq
+                                                (forceIntMap nextParents)
+                                                (findArrowAppConflictsVisit graph nextParents headDoms seen found rest)
+                                            Just domB ->
+                                              case ta of
+                                                GTyApp innerFn domA ->
+                                                  let headId = repInMap nextParents (resolve graph innerFn)
+                                                   in case IM.lookup headId (nodes graph) of
+                                                        Just headNode ->
+                                                          case tag headNode of
+                                                            GTyCon name kind ->
+                                                              if eqString name "->" && equalKind kind arrowKind
+                                                                then
+                                                                  seq
+                                                                    (forceIntMap nextParents)
+                                                                    (findArrowAppConflictsVisit graph nextParents headDoms seen found ((domA, domB) : rest))
+                                                                else found
+                                                            GBotK kind ->
+                                                              if equalKind kind arrowKind
+                                                                then
+                                                                  seq
+                                                                    (forceIntMap nextParents)
+                                                                    (findArrowAppConflictsVisit graph nextParents headDoms seen found ((domA, domB) : rest))
+                                                                else found
+                                                            _ -> found
+                                                        Nothing -> found
+                                                _ -> found
+                                    else case ta of
+                                      GArr x y -> case tb of
+                                        GArr z w ->
+                                          let nextParents = IM.insert b a parents
+                                           in seq
+                                                (forceIntMap nextParents)
+                                                (findArrowAppConflictsVisit graph nextParents headDoms seen found ((x, z) : (y, w) : rest))
+                                        GTyApp fn w -> case canMatchArrowApp graph parents fn of
+                                          Nothing -> found
+                                          Just (fnRep, extraDom) ->
+                                            let nextParents = IM.insert a b parents
+                                                nextSeen = IS.insert a seen
+                                                nextFound = if IS.member a seen then found else a : found
+                                             in case extraDom of
+                                                  Just d ->
+                                                    seq
+                                                      (forceIntMap nextParents)
+                                                      ( seq
+                                                          nextSeen
+                                                          ( seq
+                                                              nextFound
+                                                              (findArrowAppConflictsVisit graph nextParents headDoms nextSeen nextFound ((x, d) : (y, w) : rest))
+                                                          )
+                                                      )
+                                                  Nothing ->
+                                                    case IM.lookup fnRep headDoms of
+                                                      Nothing ->
+                                                        let nextHeadDoms = IM.insert fnRep x headDoms
+                                                         in seq
+                                                              (forceIntMap nextParents)
+                                                              ( seq
+                                                                  (forceIntMap nextHeadDoms)
+                                                                  ( seq
+                                                                      nextSeen
+                                                                      ( seq
+                                                                          nextFound
+                                                                          (findArrowAppConflictsVisit graph nextParents nextHeadDoms nextSeen nextFound ((y, w) : rest))
+                                                                      )
+                                                                  )
+                                                              )
+                                                      Just prevDom ->
+                                                        seq
+                                                          (forceIntMap nextParents)
+                                                          ( seq
+                                                              nextSeen
+                                                              ( seq
+                                                                  nextFound
+                                                                  (findArrowAppConflictsVisit graph nextParents headDoms nextSeen nextFound ((x, prevDom) : (y, w) : rest))
+                                                              )
+                                                          )
+                                        _ -> found
+                                      GTyApp fn x -> case tb of
+                                        GArr y w -> case canMatchArrowApp graph parents fn of
+                                          Nothing -> found
+                                          Just (fnRep, extraDom) ->
+                                            let nextParents = IM.insert b a parents
+                                                nextSeen = IS.insert b seen
+                                                nextFound = if IS.member b seen then found else b : found
+                                             in case extraDom of
+                                                  Just d ->
+                                                    seq
+                                                      (forceIntMap nextParents)
+                                                      ( seq
+                                                          nextSeen
+                                                          ( seq
+                                                              nextFound
+                                                              (findArrowAppConflictsVisit graph nextParents headDoms nextSeen nextFound ((d, y) : (x, w) : rest))
+                                                          )
+                                                      )
+                                                  Nothing ->
+                                                    case IM.lookup fnRep headDoms of
+                                                      Nothing ->
+                                                        let nextHeadDoms = IM.insert fnRep y headDoms
+                                                         in seq
+                                                              (forceIntMap nextParents)
+                                                              ( seq
+                                                                  (forceIntMap nextHeadDoms)
+                                                                  ( seq
+                                                                      nextSeen
+                                                                      ( seq
+                                                                          nextFound
+                                                                          (findArrowAppConflictsVisit graph nextParents nextHeadDoms nextSeen nextFound ((x, w) : rest))
+                                                                      )
+                                                                  )
+                                                              )
+                                                      Just prevDom ->
+                                                        seq
+                                                          (forceIntMap nextParents)
+                                                          ( seq
+                                                              nextSeen
+                                                              ( seq
+                                                                  nextFound
+                                                                  (findArrowAppConflictsVisit graph nextParents headDoms nextSeen nextFound ((prevDom, y) : (x, w) : rest))
+                                                              )
+                                                          )
+                                        GTyApp gn y ->
+                                          let nextParents = IM.insert b a parents
+                                           in seq
+                                                (forceIntMap nextParents)
+                                                (findArrowAppConflictsVisit graph nextParents headDoms seen found ((fn, gn) : (x, y) : rest))
+                                        _ -> found
+                                      GCon c xs -> case tb of
+                                        GCon d ys ->
+                                          if eqString c d && L.length xs == L.length ys
+                                            then
+                                              let nextParents = IM.insert b a parents
+                                               in seq
+                                                    (forceIntMap nextParents)
+                                                    (findArrowAppConflictsVisit graph nextParents headDoms seen found (L.append (L.zip xs ys) rest))
+                                            else found
+                                        _ -> found
+                                      GTyCon c k -> case tb of
+                                        GTyCon d l ->
+                                          if eqString c d && equalKind k l
+                                            then
+                                              let nextParents = IM.insert b a parents
+                                               in seq
+                                                    (forceIntMap nextParents)
+                                                    (findArrowAppConflictsVisit graph nextParents headDoms seen found rest)
+                                            else found
+                                        _ -> found
+                                      GSkolem c k -> case tb of
+                                        GSkolem d l ->
+                                          if c == d && equalKind k l
+                                            then
+                                              let nextParents = IM.insert b a parents
+                                               in seq
+                                                    (forceIntMap nextParents)
+                                                    (findArrowAppConflictsVisit graph nextParents headDoms seen found rest)
+                                            else found
+                                        _ -> found
+                                      _ -> found
+                        _ -> found
+              _ -> found
+
+unifyRaw :: [(Int, Int)] -> Graph -> Either String Graph
+unifyRaw = unifyRawUsing False
+
+unifyRawPretty :: [(Int, Int)] -> Graph -> Either String Graph
+unifyRawPretty = unifyRawUsing True
+
+unifyRawUsing :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
+unifyRawUsing pretty equations before =
+  bindE
+    (validateGraph before)
+    (\ignored -> bindE (checkedFirstOrderUsing pretty equations before) (finishUnification before))
 
 unify :: [(Int, Int)] -> Graph -> Either String Graph
 unify = unifyUsing False
@@ -1624,7 +2053,67 @@ unifyUsing :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
 unifyUsing pretty equations before =
   bindE
     (validateGraph before)
-    (\ignored -> bindE (checkedFirstOrderUsing pretty equations before) (finishUnification before))
+    ( \_ ->
+        if IM.null (links before) && simpleKinds (nodes before)
+          then bindE (checkedFirstOrderSimple pretty equations before) (finishUnification before)
+          else
+            bindE
+              ( mapE_
+                  (\n -> bindE (require before n) (\_ -> Right ()))
+                  (L.concatMap equationNodes equations)
+              )
+              (\_ -> unifyExpandingArrows pretty equations before)
+    )
+
+unifyExpandingArrows :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
+unifyExpandingArrows pretty equations before =
+  case unifyExpandingArrowsBatch pretty equations False before of
+    Right solved -> Right solved
+    Left (usedBatch, message) ->
+      if usedBatch
+        then unifyExpandingArrowsSingle pretty equations before
+        else Left message
+
+unifyExpandingArrowsBatch :: Bool -> [(Int, Int)] -> Bool -> Graph -> Either (Bool, String) Graph
+unifyExpandingArrowsBatch pretty equations usedBatch before =
+  case checkedFirstOrderGeneral pretty equations before of
+    Right skeleton ->
+      case finishUnification before skeleton of
+        Right solved -> Right solved
+        Left message -> Left (usedBatch, message)
+    Left message ->
+      case findArrowAppConflicts before equations of
+        [] -> Left (usedBatch, message)
+        [singleId] ->
+          if usedBatch && L.not (canSupplyArrowSteps before 1)
+            then Left (True, message)
+            else case expandArrowNode singleId before of
+              Nothing -> Left (usedBatch, message)
+              Just (expanded, _, _) -> unifyExpandingArrowsBatch pretty equations usedBatch expanded
+        firstId : moreIds ->
+          let batch = firstId : moreIds
+           in if canSupplyArrowBatch before batch
+                then case expandArrowNodes batch before of
+                  Nothing -> Left (usedBatch, message)
+                  Just expanded -> unifyExpandingArrowsBatch pretty equations True expanded
+                else
+                  if usedBatch && L.not (canSupplyArrowSteps before 1)
+                    then Left (True, message)
+                    else case expandArrowNode firstId before of
+                      Nothing -> Left (usedBatch, message)
+                      Just (expanded, _, _) -> unifyExpandingArrowsBatch pretty equations usedBatch expanded
+
+unifyExpandingArrowsSingle :: Bool -> [(Int, Int)] -> Graph -> Either String Graph
+unifyExpandingArrowsSingle pretty equations before =
+  case checkedFirstOrderGeneral pretty equations before of
+    Right skeleton -> finishUnification before skeleton
+    Left message ->
+      case findArrowAppConflicts before equations of
+        [] -> Left message
+        firstId : _ ->
+          case expandArrowNode firstId before of
+            Nothing -> Left message
+            Just (expanded, _, _) -> unifyExpandingArrowsSingle pretty equations expanded
 
 finishUnification :: Graph -> Graph -> Either String Graph
 finishUnification before skeleton =

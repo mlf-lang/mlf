@@ -11,6 +11,7 @@
 
 module Bootstrap.Parser where
 
+import qualified Bootstrap.Data as D
 import qualified Bootstrap.Desugar as Desugar
 import Bootstrap.Fresh
 import Bootstrap.Layout
@@ -3849,9 +3850,9 @@ metadataTypeBinder =
 
 cTypeApp :: ParseEnv -> [Token] -> [Token] -> CResult SType
 cTypeApp env tokens previous =
-  let loop acc cur curPrev used =
+  let loop first revArgs cur curPrev used =
         case cur of
-          [] -> COk acc cur curPrev used
+          [] -> COk (D.applySTypeArgs first (reverse revArgs)) cur curPrev used
           Token s _ _ _ _ : _ ->
             if eqString s "->"
               || eqString s "=>"
@@ -3867,23 +3868,20 @@ cTypeApp env tokens previous =
               || eqString s "then"
               || eqString s "else"
               || eqString s "of"
-              then COk acc cur curPrev used
+              then COk (D.applySTypeArgs first (reverse revArgs)) cur curPrev used
               else case cTypeAtom env cur curPrev of
                 COk arg r1 p1 step ->
-                  let acc' = applyType acc arg
+                  let nextArgs = arg : revArgs
                       used' = used || step
-                   in seq acc' (seq used' (loop acc' r1 p1 used'))
+                   in seq nextArgs (seq used' (loop first nextArgs r1 p1 used'))
                 CErr msg et ep True -> CErr msg et ep True
-                CErr _ _ _ False -> COk acc cur curPrev used
+                CErr _ _ _ False -> COk (D.applySTypeArgs first (reverse revArgs)) cur curPrev used
    in case cTypeAtom env tokens previous of
         CErr msg et ep u -> CErr msg et ep u
-        COk first r1 p1 u1 -> loop first r1 p1 u1
+        COk first r1 p1 u1 -> loop first [] r1 p1 u1
 
 applyType :: SType -> SType -> SType
-applyType f a =
-  case f of
-    SCon n args -> SCon n (append args [a])
-    _ -> STypeApp f a
+applyType = D.applySType
 
 cTypeAtom :: ParseEnv -> [Token] -> [Token] -> CResult SType
 cTypeAtom env tokens previous =
@@ -3979,25 +3977,28 @@ cSourceTupleTypeAtom =
                     Left err -> CErr err r p u
                     Right val -> COk val r p u
          in case tokens of
-              t : _ ->
-                if eqString (tokenText t) ","
-                  then
-                    let countCommas n cur curPrev =
-                          case cur of
-                            tc : r ->
-                              if eqString (tokenText tc) ","
-                                then
-                                  let n' = n + 1
-                                   in seq n' (countCommas n' r cur)
-                                else case sourceTupleNameEither (1 + n) of
-                                  Right name -> COk (SCon name []) cur curPrev True
-                                  Left err -> CErr err cur curPrev True
-                            [] ->
-                              case sourceTupleNameEither (1 + n) of
-                                Right name -> COk (SCon name []) cur curPrev True
-                                Left err -> CErr err cur curPrev True
-                     in countCommas 0 tokens previous
-                  else parseItems
+              t : r0 ->
+                if eqString (tokenText t) "->"
+                  then COk (SCon "->" []) r0 tokens True
+                  else
+                    if eqString (tokenText t) ","
+                      then
+                        let countCommas n cur curPrev =
+                              case cur of
+                                tc : r ->
+                                  if eqString (tokenText tc) ","
+                                    then
+                                      let n' = n + 1
+                                       in seq n' (countCommas n' r cur)
+                                    else case sourceTupleNameEither (1 + n) of
+                                      Right name -> COk (SCon name []) cur curPrev True
+                                      Left err -> CErr err cur curPrev True
+                                [] ->
+                                  case sourceTupleNameEither (1 + n) of
+                                    Right name -> COk (SCon name []) cur curPrev True
+                                    Left err -> CErr err cur curPrev True
+                         in countCommas 0 tokens previous
+                      else parseItems
               [] -> parseItems
     )
 
@@ -4498,15 +4499,12 @@ fieldApplication =
     ( \fields ->
         case fields of
           [] -> Parameter ""
-          first : rest -> foldl applyField first rest
+          first : rest -> D.applyFieldArgs first rest
     )
     (pSome fieldAtom)
 
 applyField :: Field -> Field -> Field
-applyField f a =
-  case f of
-    Applied n fields -> Applied n (append fields [a])
-    _ -> Application f a
+applyField f a = D.applyFieldArgs f [a]
 
 fieldAtom :: Parser Field
 fieldAtom =
@@ -4518,7 +4516,8 @@ ordinaryFieldAtom :: Parser Field
 ordinaryFieldAtom =
   sourceOrMetadata
     ( pChoices
-        [ pParens
+        [ pTry (pParens (pThen (pToken "->") (pPure (Applied "->" [])))),
+          pParens
             ( pBind
                 (collectionItems ")" fieldType)
                 (sourceTupleValue (Applied "()" []) Applied)
@@ -4535,7 +4534,8 @@ ordinaryFieldAtom =
 metadataFieldAtom :: Parser Field
 metadataFieldAtom =
   pChoices
-    [ pParens (pBind (collectionItems ")" fieldType) (sourceTupleValue (Applied "()" []) Applied)),
+    [ pTry (pParens (pThen (pToken "->") (pPure (Applied "->" [])))),
+      pParens (pBind (collectionItems ")" fieldType) (sourceTupleValue (Applied "()" []) Applied)),
       pMap
         (\ty -> Applied "[]" [ty])
         (pThen (pToken "[") (pBefore fieldType (pToken "]"))),

@@ -971,10 +971,11 @@ validateFrontendMetadata iface bindingSet =
               fixities
             uniqueNames "type synonym" (map (\(TypeSynonymDecl n _ _) -> n) syns)
             traverseEither
-              ( \(TypeSynonymDecl n params _) -> do
+              ( \(TypeSynonymDecl n params rhs) -> do
                   ensure (stringLength n > 0) "empty crate type synonym name"
                   traverseEither (\(p, _) -> ensure (stringLength p > 0) "empty crate type synonym parameter") params
                   uniqueNames ("type synonym parameter for " ++ n) (map fst params)
+                  Storage.admitCanonicalArrowSurface rhs
               )
               syns
             uniqueNames "newtype" (map (\(ty, _, _) -> ty) newtypes)

@@ -193,8 +193,50 @@ builtinSyntax name =
                && commasOnly name 1 (count - 1)
        )
 
+builtinTypeSyntax :: String -> Bool
+builtinTypeSyntax name = eqString name "->" || builtinSyntax name
+
+isArrowTypeName :: String -> Bool
+isArrowTypeName name = eqString name "->"
+
+canonicalArrowArgs :: forall a. String -> [a] -> Bool
+canonicalArrowArgs name arguments =
+  not (isArrowTypeName name)
+    || case arguments of
+      [] -> True
+      [_] -> True
+      _ -> False
+
+admitCanonicalArrowSurface :: SType -> Either String ()
+admitCanonicalArrowSurface root = admitCanonicalArrowSurfaceWork [root]
+
+admitCanonicalArrowSurfaceWork :: [SType] -> Either String ()
+admitCanonicalArrowSurfaceWork tasks =
+  case tasks of
+    [] -> Right ()
+    ty : rest ->
+      case ty of
+        SArrow a b -> admitCanonicalArrowSurfaceWork (a : b : rest)
+        STypeApp a b ->
+          case a of
+            SCon name _ ->
+              if isArrowTypeName name
+                then syntaxFailure "noncanonical arrow surface type application"
+                else admitCanonicalArrowSurfaceWork (a : b : rest)
+            _ -> admitCanonicalArrowSurfaceWork (a : b : rest)
+        SCon name arguments ->
+          if canonicalArrowArgs name arguments
+            then admitCanonicalArrowSurfaceWork (append arguments rest)
+            else syntaxFailure "noncanonical saturated arrow surface type constructor"
+        SForall _ _ bound body -> admitCanonicalArrowSurfaceWork (bound : body : rest)
+        SQualified predicates body ->
+          admitCanonicalArrowSurfaceWork
+            (foldr (\(SPredicate _ args) acc -> append args acc) (body : rest) predicates)
+        _ -> admitCanonicalArrowSurfaceWork rest
+
 metadataBuiltinSyntax :: String -> Bool
-metadataBuiltinSyntax name = not (eqString name ":") && builtinSyntax name
+metadataBuiltinSyntax name =
+  eqString name "->" || (not (eqString name ":") && builtinSyntax name)
 
 commasOnly :: String -> Int -> Int -> Bool
 commasOnly name index end =
@@ -239,10 +281,19 @@ admit tasks = case tasks of
       XBot -> admit rest
       XBotKind _ -> admit rest
       XArrow a b -> admit (AdmitType a : AdmitType b : rest)
-      XApply a b -> admit (AdmitType a : AdmitType b : rest)
+      XApply a b ->
+        case a of
+          XCon name _ ->
+            if isArrowTypeName name
+              then syntaxFailure "noncanonical arrow type application"
+              else admit (AdmitType a : AdmitType b : rest)
+          _ -> admit (AdmitType a : AdmitType b : rest)
       XCon name arguments ->
-        if builtinSyntax name || upperSyntax name
-          then admit (AdmitTypes arguments : rest)
+        if builtinTypeSyntax name || upperSyntax name
+          then
+            if canonicalArrowArgs name arguments
+              then admit (AdmitTypes arguments : rest)
+              else syntaxFailure "noncanonical saturated arrow type constructor"
           else syntaxFailure "invalid xMLF type constructor"
       XForall variable bound body -> admit (AdmitVariable variable : AdmitType bound : AdmitType body : rest)
     AdmitTypes values -> case values of
@@ -348,13 +399,22 @@ admit tasks = case tasks of
     AdmitField metadata field -> case field of
       Parameter name -> if binderSyntax metadata name then admit rest else syntaxFailure "invalid field parameter"
       Function a b -> admit (AdmitField metadata a : AdmitField metadata b : rest)
-      Application a b -> admit (AdmitField metadata a : AdmitField metadata b : rest)
+      Application a b ->
+        case a of
+          Applied name _ ->
+            if isArrowTypeName name
+              then syntaxFailure "noncanonical arrow field application"
+              else admit (AdmitField metadata a : AdmitField metadata b : rest)
+          _ -> admit (AdmitField metadata a : AdmitField metadata b : rest)
       Applied name arguments ->
         if ( if metadata
                then metadataBuiltinSyntax name || upperReferenceSyntax name
-               else builtinSyntax name || D.identifier U.isUpper name
+               else builtinTypeSyntax name || D.identifier U.isUpper name
            )
-          then admit (AdmitFields metadata arguments : rest)
+          then
+            if canonicalArrowArgs name arguments
+              then admit (AdmitFields metadata arguments : rest)
+              else syntaxFailure "noncanonical saturated arrow field constructor"
           else syntaxFailure "invalid field constructor"
       Quantified name _ body ->
         if binderSyntax metadata name
@@ -395,10 +455,19 @@ admit tasks = case tasks of
       SBottom -> admit rest
       SBottomKind _ -> admit rest
       SArrow a b -> admit (AdmitSurface a : AdmitSurface b : rest)
-      STypeApp a b -> admit (AdmitSurface a : AdmitSurface b : rest)
+      STypeApp a b ->
+        case a of
+          SCon name _ ->
+            if isArrowTypeName name
+              then syntaxFailure "noncanonical arrow surface type application"
+              else admit (AdmitSurface a : AdmitSurface b : rest)
+          _ -> admit (AdmitSurface a : AdmitSurface b : rest)
       SCon name arguments ->
         if metadataBuiltinSyntax name || upperReferenceSyntax name
-          then admit (AdmitSurfaces arguments : rest)
+          then
+            if canonicalArrowArgs name arguments
+              then admit (AdmitSurfaces arguments : rest)
+              else syntaxFailure "noncanonical saturated arrow surface type constructor"
           else syntaxFailure "invalid surface type constructor"
       SForall _ name bound body ->
         if lowerSyntax name
@@ -945,6 +1014,9 @@ v2Run measuring retain bounds tasks state = case tasks of
       parts <- v2Parts task
       v2Run measuring retain bounds (V2Many parts : rest) state
 
+v2ConName :: String -> String
+v2ConName name = if eqString name "->" then "(->)" else name
+
 v2TypeParts :: Int -> XType -> [V2RenderTask]
 v2TypeParts p ty = case ty of
   XVar variable -> [V2Variable variable]
@@ -952,9 +1024,10 @@ v2TypeParts p ty = case ty of
   XBotKind kind -> [V2Text "bot[", V2Kind False kind, V2Text "]"]
   XArrow a b -> v2Par (p > 1) [V2Type 2 a, V2Text " -> ", V2Type 1 b]
   XCon name arguments ->
-    if null arguments
-      then [V2Text name]
-      else v2Par (p > 2) [V2Text name, V2Separated " " False (map (V2Type 3) arguments)]
+    let rendered = v2ConName name
+     in if null arguments
+          then [V2Text rendered]
+          else v2Par (p > 2) [V2Text rendered, V2Separated " " False (map (V2Type 3) arguments)]
   XApply a b -> v2Par (p > 2) [V2Type 2 a, V2Text " ", V2Type 3 b]
   XForall variable XBot body ->
     v2Par
@@ -972,11 +1045,12 @@ v2NormalParts p environment ty = case ty of
   XBotKind kind -> Right [V2Text "bot[", V2Kind False kind, V2Text "]"]
   XArrow a b -> Right (v2Par (p > 1) [V2NormalType 2 environment a, V2Text " -> ", V2NormalType 1 environment b])
   XCon name arguments ->
-    Right
-      ( if null arguments
-          then [V2Text name]
-          else v2Par (p > 2) [V2Text name, V2Separated " " False (map (V2NormalType 3 environment) arguments)]
-      )
+    let rendered = v2ConName name
+     in Right
+          ( if null arguments
+              then [V2Text rendered]
+              else v2Par (p > 2) [V2Text rendered, V2Separated " " False (map (V2NormalType 3 environment) arguments)]
+          )
   XApply a b -> Right (v2Par (p > 2) [V2NormalType 2 environment a, V2Text " ", V2NormalType 3 environment b])
   XForall _ _ _ -> Left "v2 normalized forall task invariant failure"
 
@@ -1051,9 +1125,10 @@ v2FieldParts :: Int -> Field -> [V2RenderTask]
 v2FieldParts p field = case field of
   Parameter name -> [V2Text name]
   Applied name arguments ->
-    if null arguments
-      then [V2Text name]
-      else v2Par (p > 1) [V2Text name, V2Separated " " False (map (V2Field 2) arguments)]
+    let rendered = v2ConName name
+     in if null arguments
+          then [V2Text rendered]
+          else v2Par (p > 1) [V2Text rendered, V2Separated " " False (map (V2Field 2) arguments)]
   Function a b -> v2Par (p > 0) [V2Field 1 a, V2Text " -> ", V2Field 0 b]
   Application a b -> v2Par (p > 1) [V2Field 1 a, V2Text " ", V2Field 2 b]
   Quantified name kind body ->
@@ -1070,7 +1145,7 @@ v2SurfaceParts ty = case ty of
   STypeApp a b -> [V2Text "(", V2Surface a, V2Text " ", V2Surface b, V2Text ")"]
   SCon name arguments ->
     [ V2Text "(",
-      V2Text name,
+      V2Text (v2ConName name),
       V2Separated " " False (map V2Surface arguments),
       V2Text ")"
     ]

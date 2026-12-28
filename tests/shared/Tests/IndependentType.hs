@@ -61,7 +61,13 @@ substitute a replacement ty =
     XBot -> XBot
     XBotKind k -> XBotKind k
     XArrow x y -> XArrow (substitute a replacement x) (substitute a replacement y)
-    XCon c ts -> XCon c (L.map (substitute a replacement) ts)
+    XCon c ts ->
+      let mapped = L.map (substitute a replacement) ts
+       in if eqString c "->"
+            then case mapped of
+              x : y : more -> L.foldlStrict XApply (XArrow x y) more
+              _ -> XCon c mapped
+            else XCon c mapped
     XApply f x -> apply (substitute a replacement f) (substitute a replacement x)
     XForall b bound body ->
       if (equalTyVar a b || L.not (S.member compareTyVar a (freeVars body)))
@@ -155,10 +161,17 @@ alphaApplications l r depth a b =
         Just (g, y) -> (alphaIn l r depth f g && alphaIn l r depth x y)
 
 apply :: XType -> XType -> XType
-apply (XCon c xs) x = XCon c (L.append xs [x])
+apply (XCon c xs) x =
+  if eqString c "->"
+    then case xs of
+      [domain] -> XArrow domain x
+      domain : codomain : more -> L.foldlStrict XApply (XArrow domain codomain) (L.append more [x])
+      _ -> XCon c [x]
+    else XCon c (L.append xs [x])
 apply f x = XApply f x
 
 applicationView :: XType -> Maybe (XType, XType)
+applicationView (XArrow a b) = Just (XCon "->" [a], b)
 applicationView (XApply f x) = Just (f, x)
 applicationView (XCon c xs) =
   case L.reverse xs of
@@ -245,7 +258,11 @@ instantiateField env field =
     Applied c args ->
       do
         ts <- L.mapM (instantiateField env) args
-        return (XCon c ts)
+        if eqString c "->"
+          then case ts of
+            x : y : more -> return (L.foldlStrict XApply (XArrow x y) more)
+            _ -> return (XCon c ts)
+          else return (XCon c ts)
     Application f a ->
       do
         ft <- instantiateField env f

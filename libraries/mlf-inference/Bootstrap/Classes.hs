@@ -226,8 +226,10 @@ canonicalSourceType :: SType -> SType
 canonicalSourceType ty =
   case ty of
     SArrow a b -> SArrow (canonicalSourceType a) (canonicalSourceType b)
-    STypeApp a b -> STypeApp (canonicalSourceType a) (canonicalSourceType b)
-    SCon name arguments -> SCon name (map canonicalSourceType arguments)
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) -> D.applyArrowSTypeArgs (canonicalSourceType hd) (map canonicalSourceType spine)
+    SCon name arguments -> D.applySTypeCon name (map canonicalSourceType arguments)
     SQualified predicates body ->
       SQualified (map canonicalSourcePredicate predicates) (canonicalSourceType body)
     SForall flag name bound body ->
@@ -424,12 +426,14 @@ fieldType ty =
         x <- fieldType a
         y <- fieldType b
         Right (Function x y)
-    STypeApp f a ->
-      do
-        x <- fieldType f
-        y <- fieldType a
-        Right (Application x y)
-    SCon c args -> mapEither (Applied c) (traverseEither fieldType args)
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) ->
+          do
+            hd' <- fieldType hd
+            spine' <- traverseEither fieldType spine
+            Right (D.applyArrowFieldArgs hd' spine')
+    SCon c args -> mapEither (D.applyFieldCon c) (traverseEither fieldType args)
     SForall Flexible a SBottom body -> mapEither (Quantified a Star) (fieldType body)
     SForall Flexible a (SBottomKind k) body -> mapEither (Quantified a k) (fieldType body)
     _ ->
@@ -2547,6 +2551,7 @@ validateInstance ds infos inst =
           checkPredicate ds infos scope (SPredicate (instanceClass inst) arguments)
           case arguments of
             [SCon _ _] -> Right ()
+            [SArrow _ _] -> Right ()
             [_] -> Left "instance head must start with a named type constructor"
             _ -> Right ()
           traverseEither (headType "") arguments
@@ -2603,7 +2608,7 @@ headType prefix ty =
       do
         x <- headType prefix a
         y <- headType prefix b
-        Right (HCon "->" [x, y])
+        Right (HCon "@" [HCon "@" [HCon "->" [], x], y])
     _ -> Left "instance heads must be monotypes"
 
 checkOverlapPair name left right = do
@@ -5321,15 +5326,17 @@ instantiateMethod arguments ty =
         x <- instantiateMethod arguments a
         y <- instantiateMethod arguments b
         freshPure (SArrow x y)
-    STypeApp f a ->
-      do
-        x <- instantiateMethod arguments f
-        y <- instantiateMethod arguments a
-        freshPure (STypeApp x y)
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) ->
+          do
+            hd' <- instantiateMethod arguments hd
+            spine' <- mapM (instantiateMethod arguments) spine
+            freshPure (D.applyArrowSTypeArgs hd' spine')
     SCon c types ->
       do
         ts <- mapM (instantiateMethod arguments) types
-        freshPure (SCon c ts)
+        freshPure (D.applySTypeCon c ts)
     SQualified predicates body ->
       do
         ps <-
@@ -5360,8 +5367,10 @@ substitute name replacement ty =
         (substitute name replacement bound)
         (if eqString a name then body else substitute name replacement body)
     SArrow a b -> SArrow (substitute name replacement a) (substitute name replacement b)
-    STypeApp f a -> STypeApp (substitute name replacement f) (substitute name replacement a)
-    SCon c types -> SCon c (map (substitute name replacement) types)
+    STypeApp _ _ ->
+      case D.collectSTypeSpine ty [] of
+        (hd, spine) -> D.applyArrowSTypeArgs (substitute name replacement hd) (map (substitute name replacement) spine)
+    SCon c types -> D.applySTypeCon c (map (substitute name replacement) types)
     SQualified predicates body ->
       SQualified
         (map (\(SPredicate c ts) -> SPredicate c (map (substitute name replacement) ts)) predicates)
