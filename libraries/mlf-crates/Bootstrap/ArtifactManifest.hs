@@ -96,6 +96,7 @@ supportFields value rest = case value of
   O.DefaultMethod k -> T.CodeField 2 (keyFields k rest)
   O.Superclass k n -> T.CodeField 3 (keyFields k (T.CodeField n rest))
   O.Dictionary o s -> T.CodeField 4 (ownerFields o (T.LabelField s rest))
+  O.MethodSelector k -> T.CodeField 5 (keyFields k rest)
   where
     ownerFields (O.Owner p m) more = T.LabelField p (T.LabelField m more)
 
@@ -118,6 +119,7 @@ support = Codec write read
         4 -> do
           ((o,s),after) <- get (pair owner name) next
           W.returnRead (O.Dictionary o s,after)
+        5 -> simple O.MethodSelector
         _ -> W.failRead "manifest support"
 
 symbol = via (\v -> case v of

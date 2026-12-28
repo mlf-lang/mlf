@@ -14,7 +14,7 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest )
+    Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -32,6 +32,7 @@ import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NameEncoding as Encoding
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
 import Bootstrap.Std
@@ -319,6 +320,15 @@ symbolOf port = case port of
   AO.Alias _ key -> AO.Exposed key
   AO.Grant support -> AO.Restricted support
 
+-- A hidden selector supplies a slot in the defining class environment.
+-- A default implementation is for an instance of the selected class.
+supportVisible :: (AO.Key -> Bool) -> AO.Support -> Either String ()
+supportVisible selected support = case support of
+  AO.MethodSelector _ -> Left "artifact hidden selector"
+  AO.DefaultMethod (AO.Key p (Modules.Entity who _ (Modules.Method parent))) ->
+    ensure (selected (AO.Key p (Modules.Entity who parent Modules.Class))) "artifact default selection"
+  _ -> Right ()
+
 -- Sparse imports refer to original owners, even after a re-export.
 -- Require both a direct offering and the consumer's independent scope.
 -- Reaching a module only authorizes the separate restricted support test.
@@ -337,7 +347,8 @@ checkImports name direct providers reach scopes blocks selections = do
               AO.Exposed key -> do
                 ensure (eqString pkg name || any (offered symbol) direct) "artifact direct visibility"
                 ensure (selections who key) "artifact module selection"
-              AO.Restricted _ ->
+              AO.Restricted support -> do
+                supportVisible (selections who) support
                 ensure (elem eqString source (M.findWithDefault compareString [] who moduleReach)) "artifact support visibility"
       checkScope () (AO.Scope (AO.Owner pkg who) imports _) =
         if eqString pkg name then foldEither (checkPort who) () imports
@@ -369,15 +380,63 @@ checkMember (iface,access) owner () member = case member of
 
 label (AO.Key p e) = Artifact.definitionName p e
 
-bound :: AO.Symbol -> Either String String
-bound symbol = case symbol of
+-- The constructor can be hidden behind an exported record field. The
+-- method of an exported class may likewise be absent from the namespace.
+-- Recover the original entity, then regenerate both names from it. The
+-- wrapper's spelling alone never grants access to a generated definition.
+auxiliary :: String -> Modules.FrontendMetadata -> Either String [(String,AO.Symbol)]
+auxiliary pkg front = do
+  let encoded = Separate.compactName pkg
+      canonical = Artifact.definitionNameEncoded encoded
+      entity prefix name = do
+        let start = prefix ++ encoded ++ "_"
+            n = stringLength start
+        ensure (Artifact.startsWith start name) "artifact auxiliary package"
+        case Encoding.decodeCompactName (stringSlice name n (stringLength name - n)) of
+          Nothing -> Left "artifact auxiliary identity"
+          Just raw -> do
+            e <- Separate.decodeEntity raw
+            ensure (eqString name (canonical e)) "artifact auxiliary entity"
+            Right e
+      support e name spelling role = do
+        ensure (eqString name (canonical (Modules.Entity (Modules.owner e) spelling Modules.Value)))
+               "artifact auxiliary binding"
+        Right (name,AO.Restricted (role (AO.Key pkg e)))
+      wrapper prefix parent ctor name = do
+        e <- entity "Module_c1_" ctor
+        case e of
+          Modules.Entity who raw (Modules.Constructor ty) -> do
+            case parent of
+              Nothing -> Right ()
+              Just t -> ensure (eqString t (canonical (Modules.Entity who ty Modules.Datatype))) "artifact newtype owner"
+            support e name (prefix ++ raw) AO.Wrapper
+          _ -> Left "artifact wrapper constructor"
+      strict (ctor,bits,name) = do
+        ensure (any id bits) "artifact strict mask"
+        wrapper "$strict$" Nothing ctor name
+      method (cls,m,name) = do
+        e <- entity "module_c1_" m
+        case e of
+          Modules.Entity who raw (Modules.Method parent) -> do
+            ensure (eqString cls (canonical (Modules.Entity who parent Modules.Class))) "artifact method owner"
+            support e name ("$dm$" ++ parent ++ "$" ++ raw) AO.DefaultMethod
+          _ -> Left "artifact default method"
+  ns <- traverseEither (\(t,c,w) -> wrapper "$newtype$" (Just t) c w) (Modules.frontendNewtypes front)
+  ss <- traverseEither strict (Modules.frontendStrictFields front)
+  ds <- traverseEither method (Modules.frontendClassDefaults front)
+  Right (append ns (append ss ds))
+
+bound :: Map AO.Symbol String -> AO.Symbol -> Either String String
+bound extras symbol = case symbol of
   AO.Exposed k@(AO.Key _ e) -> case Modules.role e of
     Modules.Method _ -> Right ("select_" ++ label k)
     _ -> Right (label k)
   AO.Restricted support -> case support of
     AO.Dictionary _ n -> Right n
     AO.Superclass k i -> Right ("super_" ++ label k ++ ("_" ++ showInt i))
-    _ -> Left "unresolved artifact support"
+    _ -> case M.lookup AO.compareSymbol symbol extras of
+      Just n -> Right n
+      Nothing -> Left "unresolved artifact support"
 
 -- Derive support from the admitted declarations. An ordinary binding
 -- with the same text and type is never evidence of a dictionary.
@@ -400,12 +459,17 @@ builtinSupport iface = do
               _ -> []
   instances <- traverseEither dictionary (Artifact.crateInstances iface)
   ensure (Set.size (Set.fromList AO.compareSymbol instances) == length instances) "duplicate artifact builtin instance"
-  Right (append instances (concatMap supports (concatMap snd (Artifact.crateExports iface))))
+  extras <- auxiliary pkg (Artifact.crateFrontend iface)
+  Right (concat [instances,map snd extras,concatMap supports (concatMap snd (Artifact.crateExports iface))])
 
 builtinContract iface symbol =
   if AO.hasBinding symbol
     then do
-      name <- bound symbol
+      extras <- case symbol of
+        AO.Restricted (AO.Wrapper _) -> index
+        AO.Restricted (AO.DefaultMethod _) -> index
+        _ -> Right M.empty
+      name <- bound extras symbol
       case (lookup eqString name (Artifact.crateBindings iface),lookup eqString name (Artifact.crateProtection iface)) of
         (Just t,Just flag) -> Right (AO.Scheme t flag)
         _ -> Left "artifact builtin binding"
@@ -416,6 +480,10 @@ builtinContract iface symbol =
          in Final.signature inventory (label key) entity
       AO.Restricted (AO.Layout _) -> Right AO.Nominal
       _ -> Left "artifact builtin support"
+  where
+    index = mapEither supportIndex (auxiliary (Artifact.crateId iface) (Artifact.crateFrontend iface))
+
+supportIndex rows = M.fromList AO.compareSymbol (map (\(n,s) -> (s,n)) rows)
 
 
 -- Match the independent slot inventory rather than the old public names.
@@ -458,22 +526,45 @@ frontendView offers (AP.Metadata package providers (AM.Edges direct imports entr
         let method n = (n,SApp (SPrimitive PPanic) (SStringLit "interface method"))
          in (key,SInstanceDecl vs ps cls args (map method ms))
       local (AO.Owner p _) = eqString p package
-      collect owner acc (port,contract) = do
+      aliases (AM.Surface _ ports _) =
+        let alias (AO.Alias _ k@(AO.Key _ (Modules.Entity _ _ (Modules.Method _))),_) = Just (AO.Exposed k)
+            alias _ = Nothing
+         in mapMaybe alias ports
+      public = Set.fromList AO.compareSymbol (concatMap aliases rows)
+      collect owner declarations extras acc (port,contract) = do
         target <- case port of
           AO.Alias alias key@(AO.Key _ e) -> do
             ensure (eqString alias (Modules.spelling e)) "unrepresentable artifact alias"
             Right (AO.Exposed key)
+          AO.Grant grant@(AO.MethodSelector k) -> do
+            let symbol = AO.Restricted grant
+            ensure (AO.compareOwner owner (AO.origin symbol) == 0 &&
+                    Set.notMember AO.compareSymbol (AO.Exposed k) public) "artifact selector role"
+            Right symbol
           AO.Grant grant -> Right (AO.Restricted grant)
         if AO.compareOwner owner (AO.origin target) /= 0 || not (AO.hasBinding target)
           then Right acc
           else case contract of
             AO.Nominal -> Left "missing artifact binding type"
             AO.Scheme ty flag -> do
-              name <- bound target
+              name <- case target of
+                AO.Restricted (AO.MethodSelector k@(AO.Key _ (Modules.Entity who _ (Modules.Method parent)))) -> do
+                  let cls = Artifact.definitionName package (Modules.Entity who parent Modules.Class)
+                      original = label k
+                  ensure (Set.member (comparePair compareString compareString) (cls,original) declarations)
+                         "artifact selector declaration"
+                  Right ("select_" ++ original)
+                _ -> bound extras target
               Right ((name,(ty,flag)) : acc)
-      bindings (AM.Surface owner ports _) = do
+      bindings row@(AM.Surface owner ports _) = do
         ensure (local owner) "foreign artifact interface"
-        foldEither (collect owner) [] ports
+        extras <- auxiliary package (frontend row)
+        let index = supportIndex extras
+            declared c = map (\(m,_) -> (Modules.className c,m)) (Modules.classMethods c)
+            methods = Set.fromList (comparePair compareString compareString) (concatMap declared (classes row))
+        ensure (all (\(_,s) -> AO.compareOwner owner (AO.origin s) == 0) extras &&
+                M.size index == length extras) "artifact auxiliary inventory"
+        foldEither (collect owner methods index) [] ports
   owned <- traverseEither bindings rows
   let (program,items) = case entry of
         Nothing -> ("",concat owned)

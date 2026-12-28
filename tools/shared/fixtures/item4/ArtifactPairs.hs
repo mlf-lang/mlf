@@ -548,9 +548,9 @@ bad = do
 -- Expectations come from the resolver, never from Pair.contents.
 resolved private flag =
   [A.Environment (O.Block a [O.Private 0 "helper" (ty private) flag,shared f 70,
-                   O.Shared (O.Restricted layout) O.Nominal]) privateD [] [] [],
-   A.Environment (O.Block b [shared g 70,helper]) empty [] [] [],
-   A.Environment (O.Block c []) empty [] [] []]
+                   O.Shared (O.Restricted layout) O.Nominal]) privateD [] [] [] [],
+   A.Environment (O.Block b [shared g 70,helper]) empty [] [] [] [],
+   A.Environment (O.Block c []) empty [] [] [] []]
 
 proofResult :: Int -> Bool -> A.Proof -> Bool
 proofResult expected protected proof =
@@ -599,6 +599,7 @@ admit path = do
   elimination (path ++ "-alpha") 17
   coverage (path ++ "-coverage")
   rights (path ++ "-rights")
+  recordUpdates (path ++ "-updates")
   recursive (path ++ "-recursive")
   closedChecks (path ++ "-closed")
 
@@ -618,7 +619,7 @@ elimination path claim = do
       ctx = M.Context "P" [M.Dependency "Q" pinA "deps/Q.mlfci" pinB]
               [O.Scope q [] [port],O.Scope a [(q,port)] []] [exported] [M.Definition ha ps] project
       block = O.Block a [O.Private 0 "result" (ty claim) True]
-      env = [A.Environment block empty [] [] []]
+      env = [A.Environment block empty [] [] [] []]
       ci = path ++ ".mlfci"
       co = path ++ ".mlfco"
   _ <- Pair.writePair budget ctx [M.Part block empty [(0,body)]] ci co >>= right
@@ -652,7 +653,7 @@ coverage path = do
                 O.Private 1 "second" intType False,O.Private 2 "dead" (ty 16) False]
       invalid = XProjection [(XName 0 "x",XTyVar 16,Nothing)] (XName 1 "y")
       rows = [(2,G.Body dead [] invalid []),(0,use root (local 0)),(3,constant one),(1,use ha (local 1))]
-      env = [A.Environment block empty [] [] []]
+      env = [A.Environment block empty [] [] [] []]
       ci = path ++ ".mlfci"
       co = path ++ ".mlfco"
   _ <- Pair.writePair budget ctx [M.Part block empty rows] ci co >>= right
@@ -673,7 +674,7 @@ rights path = do
       co = path ++ ".mlfco"
       block = O.Block a [O.Private 0 "compute" intType False]
       dc = D.Declarations [] [] [] [dataD] F.emptyFrontendMetadata
-      run names prims = A.readAll budget ctx [A.Environment block dc [] names prims] ci co
+      run names prims = A.readAll budget ctx [A.Environment block dc [] names prims []] ci co
       add = XApp (XApp (XPrimitive PAddInt []) (XIntTerm 1)) (XIntTerm 2)
       expr = XCase (XConstructor "Mk" []) intType [XAlternative (XConstructorPattern "Mk" []) add]
   _ <- Pair.writePair budget ctx [M.Part block dc [(0,G.Body ha [] expr [])]] ci co >>= right
@@ -681,7 +682,50 @@ rights path = do
   run ["Mk"] [] >>= reject "hidden-primitive"
   _ <- run ["Mk"] [PAddInt] >>= right
   putStrLn "rights"
-  A.readAll budget ctx [A.Environment block empty [dataD] ["Mk"] [PAddInt]] ci co >>= reject "layout"
+  A.readAll budget ctx [A.Environment block empty [dataD] ["Mk"] [PAddInt] []] ci co >>= reject "layout"
+
+-- An ordinary update is well typed even if it overwrites a second
+-- private field or copies the wrong one. Test authority independently
+-- of source resolution. Both constructors have the same field types.
+recordUpdates :: String -> IO ()
+recordUpdates path = do
+  let record = XCon "Record" []
+      ctorD name = ConstructorDecl name (S.replicate 3 (Applied "Int" []))
+      dataR = DataDecl "Record" [] [ctorD "L",ctorD "R"]
+      dc = D.Declarations [] [] [] [dataR] F.emptyFrontendMetadata
+      ctx = M.Context "P" [] [O.Scope a [] []] [] [M.Definition ha []] project
+      block = O.Block a [O.Private 0 "update" (XArrow record record) False]
+      permit name = A.Update name "Record" A.Plain [("a",True),("b",False),("c",False)]
+      env = [A.Environment block dc [] [] [] [permit "L",permit "R"]]
+      input = XName 0 "r"
+      fresh = XName 1 "x"
+      old = XName 2 "x"
+      other = XName 3 "x"
+      alt name out slots args = XAlternative (XConstructorPattern name slots)
+        (S.foldl XApp (XConstructor out []) (S.map XVarTerm args))
+      typed name x y = XAlternative (XConstructorPattern name keep)
+        (S.foldl XApp (XConstructor name []) [x,y,XVarTerm other])
+      keep = [Nothing,Just old,Just other]
+      args = [fresh,old,other]
+      l = alt "L" "L" keep args
+      r = alt "R" "R" keep args
+      run suffix branches = do
+        let ci = path ++ (suffix ++ ".mlfci")
+            co = path ++ (suffix ++ ".mlfco")
+            rhs = XAbs input record (XLet fresh (XIntTerm 7) (XCase (XVarTerm input) record branches))
+        _ <- Pair.writePair budget ctx [M.Part block dc [(0,G.Body ha [] rhs [])]] ci co >>= right
+        A.readAll budget ctx env ci co
+  _ <- run "-ok" [l,r] >>= right
+  putStrLn "update"
+  run "-binder" [alt "L" "L" keep [fresh,other,old],r] >>= reject "update-binder"
+  let inst x = XTypeApp (XVarTerm x) XRefl
+  run "-old" [typed "L" (XVarTerm fresh) (inst old),r] >>= reject "update-old"
+  run "-proof" [typed "L" (inst fresh) (XVarTerm old),r] >>= reject "update-proof"
+  run "-escape" [alt "L" "L" keep [old,old,other],r] >>= reject "update-escape"
+  run "-field" [alt "L" "L" [Nothing,Nothing,Just other] [fresh,fresh,other],r] >>= reject "update-field"
+  run "-ctor" [alt "L" "R" keep args,r] >>= reject "update-ctor"
+  run "-omit" [l,XAlternative (XDefaultPattern Nothing) (XVarTerm input)] >>= reject "update-omit"
+  run "-default" [l,r,XAlternative (XDefaultPattern Nothing) (XVarTerm input)] >>= reject "update-default"
 
 -- The requested member is valid in the assumed environment. The peer
 -- still has to prove its contract before the group can be returned.
@@ -694,7 +738,7 @@ recursive path = do
       wrong = XLet (XName 1 "arg") (XVarTerm n) (XBoolTerm True)
       two = G.Body one [(n,local 0)] wrong [n]
       rows = [(0,use ha (local 1)),(1,two)]
-      env = [A.Environment block empty [] [] []]
+      env = [A.Environment block empty [] [] [] []]
       ci = path ++ ".mlfci"
       co = path ++ ".mlfco"
   _ <- Pair.writePair budget ctx [M.Part block empty rows] ci co >>= right
@@ -710,7 +754,7 @@ closedChecks base = do
         let ci = base ++ label ++ ".mlfci"
             co = base ++ label ++ ".mlfco"
             block = O.Block a [O.Private 0 "f" ty False]
-            env = [A.Environment block empty [] [] []]
+            env = [A.Environment block empty [] [] [] []]
             part = M.Part block empty [(0,G.Body ha [] term [])]
         _ <- Pair.writePair budget ctx [part] ci co >>= right
         _ <- Pair.readPair budget ctx ci co >>= right
@@ -721,7 +765,7 @@ closedChecks base = do
       ci = base ++ ".mlfci"
       co = base ++ ".mlfco"
   _ <- Pair.writePair budget ctx0 [M.Part b0 empty []] ci co >>= right
-  (zero,_) <- A.readAll budget ctx0 [A.Environment b0 empty [] [] []] ci co >>= right
+  (zero,_) <- A.readAll budget ctx0 [A.Environment b0 empty [] [] [] []] ci co >>= right
   expect "empty-module" (S.null (A.groups (A.selection zero)))
   run "hidden-constructor" (XCon "()" []) (XConstructor "()" [])
   run "nested" intType (XWithData [] (XIntTerm 0))
@@ -742,7 +786,7 @@ demandRing path = do
       members = S.map (\i -> O.Private i ("x" ++ showInt i) intType False) ids
       block = O.Block a members
       ctx = M.Context "P" [] [O.Scope a [] []] [] defs project
-      env = [A.Environment block empty [] [] []]
+      env = [A.Environment block empty [] [] [] []]
       ci = path ++ ".mlfci"
       co = path ++ ".mlfco"
       proved proof = case A.source proof of
@@ -775,7 +819,7 @@ providerTypes path = do
             provider = O.Block q [O.Shared (O.Exposed key) (O.Scheme (ty k) True)]
             scopes = [O.Scope q [] [port],O.Scope a [(q,port)] []]
             ctx = M.Context "P" [dep] scopes [provider] [M.Definition ha [(p,value key)]] project
-            env = [A.Environment own empty [] [] []]
+            env = [A.Environment own empty [] [] [] []]
             part = M.Part own empty (S.mapIndexed (,) (Final.bodies original))
             label = "provider-" ++ showInt k
             prefix = path ++ label
@@ -832,7 +876,7 @@ finalGroups path = do
             ci = path ++ (file ++ ".mlfci")
             co = path ++ (file ++ ".mlfco")
         _ <- Pair.writePair budget ctx [part] ci co >>= right
-        ioReturn (\origin allowance -> A.readFinal origin allowance ctx [A.Environment region empty [] [] []] ci co)
+        ioReturn (\origin allowance -> A.readFinal origin allowance ctx [A.Environment region empty [] [] [] []] ci co)
   group <- right (recursiveRows 78)
   successor <- right (following 99)
   original <- right (Final.project locate [group,successor])
@@ -892,7 +936,7 @@ finalGroups path = do
   -- and cumulative package work. No file should exist for a rejected row.
   let emit file allowance projection region defs dc expose =
         let ctx = M.Context "P" [] [O.Scope a [] []] [] (S.map definition defs) expose
-            env = [A.Environment region dc [] [] []]
+            env = [A.Environment region dc [] [] [] []]
          in A.writeSource Nothing projection allowance ctx env
               (path ++ (file ++ ".mlfci")) (path ++ (file ++ ".mlfco"))
       save file allowance projection region defs =
@@ -917,7 +961,7 @@ finalGroups path = do
   let edge = M.Edges [] [("A",[])] Nothing
       links = Just edge
       ctx = M.Context "P" [] [O.Scope a [] []] [] (S.map definition terms) project
-      env = [A.Environment block empty [] [] []]
+      env = [A.Environment block empty [] [] [] []]
       ci = path ++ "-new-edges.mlfci"
       co = path ++ "-new-edges.mlfco"
       lonely = path ++ "-incomplete.mlfco"
@@ -945,7 +989,7 @@ finalGroups path = do
   read (cap (used - 1)) >>= reject "identity-read-budget"
   write (cap (used - 1)) (path ++ "-short-id.mlfci") (path ++ "-short-id.mlfco") >>= reject "identity-write-budget"
   -- A projection alone cannot establish the checked type of a nonrecursive RHS.
-  let wrongEnv = [A.Environment single empty [] [] []]
+  let wrongEnv = [A.Environment single empty [] [] [] []]
       wrongShape = shape (Final.bodies plain)
       tmp = path ++ "-untrusted.mlfci"
       obj = path ++ "-untrusted.mlfco"
@@ -985,7 +1029,7 @@ pendingGroups path = do
       shape = Pair.Identity "P" [] [O.Scope a [] []] []
       edge = M.Edges [] [("A",[])] Nothing
       annotation = O.Private 0 "f" (ty 78) False
-      environment members = [A.Environment (O.Block a members) empty [] [] []]
+      environment members = [A.Environment (O.Block a members) empty [] [] [] []]
       env = environment [annotation,O.Private 1 "g" (ty 99) False,O.Private 2 "h" (ty 99) False]
       image = shape [M.Definition ha [],M.Definition (G.Bound (local 1)) [(n,local 0)],
                      M.Definition (G.Bound (local 2)) [(m,local 1)]]
@@ -1046,7 +1090,7 @@ entryFiles writing path = do
       normal = shape dep imports 16 True
       edges flag = M.Edges [("Q","direct")] [("A",["Q"])] (Just ("A",intType,flag))
       edge = edges True
-      environment flag ps = [A.Environment (O.Block a [O.Entry intType flag]) empty [] [] ps]
+      environment flag ps = [A.Environment (O.Block a [O.Entry intType flag]) empty [] [] ps []]
       env = environment True [PAddInt]
       source target hint literal = do
         let name = XName 1 "main"
@@ -1128,7 +1172,7 @@ entryFiles writing path = do
     resume (shape dep imports 17 True h) object >>= reject "parameter"
     A.readPending [] edge original (normal h) (environment False [PAddInt]) before object >>= reject "scope"
     A.readPending [] edge original (normal h) (environment True []) before object >>= reject "primitive"
-    let mixed = [A.Environment (O.Block a [O.Entry intType True]) empty [dataD] [] [PAddInt]]
+    let mixed = [A.Environment (O.Block a [O.Entry intType True]) empty [dataD] [] [PAddInt] []]
     A.readPending [] edge original (normal h) mixed before object >>= reject "layout"
     Pair.discover budget (ci "-short") >>= reject "short-ci"
     read before (co "-short") >>= reject "short-co"
@@ -1224,7 +1268,7 @@ moduleInputs pkg who name term forwarded selected closure providers = do
         (S.map own (Final.bodies projection)) credentials
       unused o = S.not (S.any (\(O.Block other _) -> O.compareOwner o other == 0) external)
       extra = S.map (\o -> O.Block o []) (S.filter unused (S.concatMap imported providers))
-      env (block,_) = A.Environment block empty [] [] []
+      env (block,_) = A.Environment block empty [] [] [] []
   Right (Graph.Inputs (S.concatMap (S.compose Artifact.crateLoweredData Graph.interface) providers)
     [(who,modules)] Nothing projection (S.append (S.map absent extra) scopes)
     (S.append extra external) (S.map env local) [(graphName root,(intType,False))] (\m k -> m == who && S.any (\e -> O.compareSymbol (O.Exposed k) (O.Exposed e) == 0) selected))
@@ -1244,7 +1288,7 @@ twoModules allow providers = do
               (Final.Input ds ps (XLet binder term (XConstructor "()" [])) [(binder,intType)] [V.fromInt slot] ts)
       locate i = Right (G.Bound (value (if V.toInt i == 0 then seed else result)))
       member key body = (body,O.Shared (O.Exposed key) (O.Scheme intType False))
-      env (block,_) = A.Environment block empty [] [] []
+      env (block,_) = A.Environment block empty [] [] [] []
       offer key = (graphName key,(intType,False))
   (ds,_) <- X.singleContext []
   one <- group ds 0 seed [] [] (XIntTerm 1)

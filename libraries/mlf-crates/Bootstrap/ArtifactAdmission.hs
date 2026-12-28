@@ -11,7 +11,7 @@
 -- Standalone independent checking. A selected closure has no operation
 -- that can recover a checked package, even if every group was requested.
 module Bootstrap.ArtifactAdmission
-  ( Environment (..), CheckedGroups, Package, Proof,
+  ( Environment (..), Update (..), Rebuild (..), CheckedGroups, Package, Proof,
     readSelected, readAll, readFinal, readSource, readIdentity, readPending,
     writeSource, writeResolvedViews, writeIdentityViews, complete, selection, groups, source, checked, binding,
   )
@@ -26,6 +26,7 @@ import Bootstrap.ArtifactPair (need, attempt)
 import qualified Bootstrap.ArtifactPair as P
 import qualified Bootstrap.ArtifactReader as R
 import qualified Bootstrap.ArtifactTypes as T
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.IntMap as I
 import qualified Bootstrap.IntSet as S
@@ -43,7 +44,12 @@ import MLF.Primitive
 -- describe the complete local contract. Imported lowered layouts extend
 -- its kind environment. Presence of a layout never grants constructor use.
 -- As for M.Context, providers must already have been admitted separately.
-data Environment = Environment O.Block D.Declarations [DataDecl] [String] [Primitive]
+data Environment = Environment O.Block D.Declarations [DataDecl] [String] [Primitive] [Update]
+
+-- Field selection permits one particular reconstruction, never arbitrary
+-- elimination or construction. Keep this authority outside the layout.
+data Rebuild = Plain | Strict | Newtype
+data Update = Update String String Rebuild [(String,Bool)]
 
 -- A proof retains the original open body, the checker's closed witness
 -- and its actual declaration result, with the authorized protection bit.
@@ -58,7 +64,7 @@ groups (CheckedGroups rows) = rows
 complete (Package pair _) = pair
 selection (Package _ result) = result
 
-data Scope = Scope [DataDecl] (Maybe X.ContextPool) !(Set String) !IntSet
+data Scope = Scope [DataDecl] (Maybe X.ContextPool) !(Set String) !IntSet !(Map String (Update,DataDecl))
 data Row = Row Scope G.Body
 data Table = Table O.Inventory !(Map G.Root Int) !(IntMap Row)
 
@@ -90,7 +96,7 @@ prepareLayouts origin (Just declarations) budget = do
       ioReturn (PackageLayouts declarations ds (Just pool),after)
 
 validateScope :: Layouts -> Environment -> Either String Scope
-validateScope layouts (Environment (O.Block _ members) (D.Declarations _ _ _ own _) imported cs ps) = do
+validateScope layouts (Environment (O.Block _ members) (D.Declarations _ _ _ own _) imported cs ps updates) = do
   (declarations,ds,pool) <- case layouts of
     PerModule -> do
       let declarations = append imported own
@@ -106,7 +112,16 @@ validateScope layouts (Environment (O.Block _ members) (D.Declarations _ _ _ own
         O.Entry ty _ -> Check.termType ds Map.empty ty
   _ <- traverseEither validate members
   _ <- traverseEither (Data.lookupConstructor ds) cs
-  let scope = Scope declarations pool (Set.fromList compareString cs) (S.fromList (map Prim.primitiveCode ps))
+  let add index u@(Update name _ kind bits) = do
+        (d,ctor) <- Data.lookupConstructor ds name
+        ensure (not (Map.member compareString name index) && any snd bits &&
+                length bits == length (Data.constructorFields ctor)) "artifact record authority"
+        case kind of
+          Newtype -> ensure (length bits == 1) "artifact newtype fields"
+          _ -> Right ()
+        Right (Map.insert compareString name (u,d) index)
+  index <- foldEither add Map.empty updates
+  let scope = Scope declarations pool (Set.fromList compareString cs) (S.fromList (map Prim.primitiveCode ps)) index
   seq scope (Right scope)
 
 data Origin = FromPair | FromSource | Fresh [T.CostRecord]
@@ -121,7 +136,7 @@ prepare origin layouts budget environments parts rows = case (environments,parts
   ([],[]) -> case origin of
     Fresh (_ : _) -> need (Left "artifact prefix coverage")
     _ -> ioReturn (rows,budget)
-  (env@(Environment expected dc imported cs ps) : more,M.Part block saved bodies : rest) -> do
+  (env@(Environment expected dc imported cs ps updates) : more,M.Part block saved bodies : rest) -> do
     next <- case origin of
       FromPair -> do
         (bytes,after) <- contract budget block saved >>= need
@@ -138,7 +153,18 @@ prepare origin layouts budget environments parts rows = case (environments,parts
       FromSource -> account origin budget (D.put M.part (M.Part block saved []))
     let authorities = D.triple (D.list D.declaration) (D.list D.name) (D.list (D.Codec T.putWord T.getWord))
         inputs = (imported,cs,map Prim.primitiveCode ps)
-    after <- account origin next (D.put authorities inputs)
+    charged <- account origin next (D.put authorities inputs)
+    let word = D.Codec T.putWord T.getWord
+        slots = D.list (D.pair D.name word)
+        rules = D.list (D.triple (D.pair D.name D.name) word slots)
+        code (Update name parent kind bits) =
+          let tag = case kind of
+                Plain -> 0
+                Strict -> 1
+                Newtype -> 2
+           in ((name,parent),tag,map (\(n,b) -> (n,if b then 1 else 0)) bits)
+    after <- if null updates then ioReturn charged
+      else account origin charged (D.put rules (map code updates))
     scope <- need (validateScope layouts env)
     let add acc (i,body) = I.insert i (Row scope body) acc
         current = foldlStrict add rows bodies
@@ -150,28 +176,138 @@ prepare origin layouts budget environments parts rows = case (environments,parts
 
 -- Walk direct constructor and primitive uses, including patterns and
 -- operands of packed forms. X.Check checks kinds, arities and evidence.
-permissions :: Scope -> XTerm -> Either String ()
-permissions (Scope _ _ constructors primitives) term =
+permissions :: Scope -> [(XName,O.Reference)] -> XTerm -> Either String ()
+permissions (Scope _ _ constructors primitives updates) ports term =
   let visible name = Set.member compareString name constructors
-      patternAllowed (XAlternative pat _) = case pat of
+      wrapper (XName i _,O.Link (O.Restricted (O.Wrapper (O.Key pkg e)))) =
+        Just (i,Artifact.definitionName pkg e)
+      wrapper _ = Nothing
+      wrappers = I.fromList (mapMaybe wrapper ports)
+      blocked (XName i _) = maybe False (compose not visible) (I.lookup i wrappers)
+      same (XName i _) (XName j _) = i == j
+      -- Follow type applications to the actual port, never its hint.
+      -- X.Check enforces fresh binders throughout the enclosing scope.
+      rebuild (Update name _ kind fields) slots excluded rhs = do
+        let old = S.fromList (map (\(XName i _) -> i) (append excluded (catMaybes slots)))
+            -- The update let can generalize a replacement. Only the new
+            -- field may instantiate it. Keep every type application for
+            -- comparison across all arms, even for equal result types.
+            replacement label allowed value proofs = case value of
+              XTypeApp x proof -> replacement label allowed x (proof : proofs)
+              XVarTerm arg@(XName i _) -> do
+                ensure (allowed && not (blocked arg || S.member i old)) "artifact update field"
+                Right (Just (label,(i,proofs)))
+              _ -> Left "artifact update field"
+            field ((label,allowed),(slot,arg)) = case slot of
+              Just n -> case arg of
+                XVarTerm v -> do
+                  ensure (same n v) "artifact update binder"
+                  Right Nothing
+                _ -> Left "artifact update binder"
+              Nothing -> replacement label allowed arg []
+            headOK t = case t of
+              XTypeApp x _ -> headOK x
+              XConstructor c _ -> case kind of
+                Plain -> eqString c name
+                _ -> False
+              XVarTerm (XName i _) -> case kind of
+                Plain -> False
+                _ -> maybe False (eqString name) (I.lookup i wrappers)
+              _ -> False
+            spine t args = case t of
+              XApp f x -> spine f (x : args)
+              _ -> do
+                ensure (headOK t && length fields == length args) "artifact update constructor"
+                traverseEither field (zip fields (zip slots args))
+            prefix t binders = case t of
+              XTypeAbs v bound body -> prefix body ((v,bound) : binders)
+              _ -> do
+                changes <- spine t []
+                Right (reverse binders,sortBy (\a b -> compareString (fst a) (fst b)) (catMaybes changes))
+        ensure (length fields == length slots && any isNothing slots) "artifact update shape"
+        prefix rhs []
+      -- Newtype matching extracts a single field, then applies a witness
+      -- lambda. Neither the payload nor the witness may supply the update.
+      rewrap n name field result body = case (Map.lookup compareString name updates,body) of
+        (Just (u@(Update _ _ Newtype _),_),XApp (XAbs w _ rhs) (XVarTerm use)) ->
+          same field result && same n use && isRight (rebuild u [Nothing] [n,w] rhs)
+        _ -> False
+      allowed (XAlternative pat _) = case pat of
         XDefaultPattern _ -> True
         XConstructorPattern name _ -> visible name
+      arm (XAlternative pat rhs) = case pat of
+        XConstructorPattern name slots -> case Map.lookup compareString name updates of
+          Just (u@(Update _ parent kind _),d) -> do
+            case kind of
+              Newtype -> Left "artifact pattern permission"
+              _ -> Right ()
+            changes <- rebuild u slots [] rhs
+            Right (name,parent,d,changes)
+          _ -> Left "artifact pattern permission"
+        _ -> Left "artifact update branch"
+      -- A polymorphic failure can abstract and instantiate the panic
+      -- primitive and its result. No term-level wrappers are permitted.
+      termHead t = case t of
+        XTypeAbs _ _ x -> termHead x
+        XTypeApp x _ -> termHead x
+        _ -> t
+      failure parent t = case termHead t of
+        XApp f (XStringTerm msg) -> case termHead f of
+          XPrimitive PPanic _ -> eqString msg ("record update failed for " ++ parent)
+          _ -> False
+        _ -> False
+      -- A hidden constructor must not be testable by adding, removing
+      -- or changing one branch. Match all constructors sharing the fields.
+      update alts = do
+        let (arms,rest) = span (\(XAlternative pat _) -> case pat of
+              XConstructorPattern _ _ -> True
+              _ -> False) alts
+        rows <- traverseEither arm arms
+        case rows of
+          [] -> Left "artifact pattern permission"
+          (_,parent,d,(binders,changes)) : others -> do
+            let equal (_,_,_,(bs,xs)) = case O.matchBinders binders bs of
+                  Nothing -> False
+                  Just proof ->
+                    let match (i,ps) (j,qs) = i == j && eqList proof ps qs
+                     in eqList (eqPair eqString match) changes xs
+                present name = case Map.lookup compareString name updates of
+                  Nothing -> False
+                  Just (Update _ _ _ fs,_) -> all (\(f,_) -> fromMaybe False (lookup eqString f fs)) changes
+                constructorsOf = map Data.constructorName (Data.datatypeConstructors d)
+                wanted = filter present constructorsOf
+                actual = map (\(name,_,_,_) -> name) rows
+            ensure (all equal others && eqList eqString (sortBy compareString wanted) (sortBy compareString actual))
+                   "artifact update coverage"
+            if length wanted == length constructorsOf then ensure (null rest) "artifact update default"
+              else case rest of
+                [XAlternative (XDefaultPattern Nothing) t] -> do
+                  ensure (failure parent t) "artifact update failure"
+                  ensure (S.member (Prim.primitiveCode PPanic) primitives) "artifact primitive permission"
+                _ -> Left "artifact update failure"
       pending xs = case xs of
         [] -> Right ()
         t : rest -> case t of
-          XVarTerm _ -> pending rest
+          XVarTerm n -> if blocked n then Left "artifact wrapper permission" else pending rest
           XAbs _ _ body -> pending (body : rest)
           XApp f arg -> pending (f : arg : rest)
           XTypeAbs _ _ body -> pending (body : rest)
           XTypeApp body _ -> pending (body : rest)
           XProjection _ _ -> pending rest
-          XInstantiationSpine _ args -> pending (append (map (\(_,_,x) -> x) args) rest)
-          XLet _ rhs body -> pending (rhs : body : rest)
+          XInstantiationSpine n args ->
+            if blocked n then Left "artifact wrapper permission" else pending (append (map (\(_,_,x) -> x) args) rest)
+          XLet n rhs body -> case rhs of
+            XCase subject _ [XAlternative (XConstructorPattern c [Just f]) (XVarTerm value)] ->
+              if not (visible c) && rewrap n c f value body then pending (subject : rest)
+                else pending (rhs : body : rest)
+            _ -> pending (rhs : body : rest)
           XLetRec defs body -> pending (append (map (\(_,_,x) -> x) defs) (body : rest))
           XCase subject _ alts ->
-            if all patternAllowed alts
+            if all allowed alts
               then pending (subject : append (map (\(XAlternative _ x) -> x) alts) rest)
-              else Left "artifact pattern permission"
+              else do
+                update alts
+                pending (subject : rest)
           XWithData _ _ -> Left "artifact nested declarations"
           XIntTerm _ -> pending rest
           XDoubleTerm _ -> pending rest
@@ -262,7 +398,7 @@ freshName params =
    in find 0
 
 prepareRow meter originals table@(Table inventory _ _) available budget i = do
-  Row scope@(Scope layouts pool _ _) body@(G.Body root ports term _) <- need (fetch table i)
+  Row scope@(Scope layouts pool _ _ _) body@(G.Body root ports term _) <- need (fetch table i)
   let owner = G.rootOwner root
   (annotation,flag) <- need (declared inventory owner root)
   let original = I.lookup i originals
@@ -272,7 +408,7 @@ prepareRow meter originals table@(Table inventory _ _) available budget i = do
       ioReturn ty
     _ -> ioReturn annotation
   params <- need (traverseEither (parameter table available owner) ports)
-  need (permissions scope term)
+  need (permissions scope ports term)
   let binder@(XName tag _) = freshName params
       wrap (expr,result) (name,ty) =
         let next = XAbs name ty expr
@@ -457,7 +593,7 @@ writeOriginals choose resolve write validate shared extra projection budget cont
   let add acc row@(_,G.Body root _ _ _) =
         Map.insertWith O.compareOwner append (G.rootOwner root) [row] acc
       byOwner = foldlStrict add Map.empty (mapIndexed (,) (F.bodies projection))
-      part (Environment block@(O.Block owner _) dc _ _ _) =
+      part (Environment block@(O.Block owner _) dc _ _ _ _) =
         M.Part block dc (reverse (Map.findWithDefault O.compareOwner [] owner byOwner))
       parts = map part environments
       verify costs inventory schedule next = do
