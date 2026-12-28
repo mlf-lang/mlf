@@ -404,6 +404,29 @@ class FrozenMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires --full-matrix'):
             benchmark.cmd_run(args)
 
+    def test_validate_object_actions_rejects_invalid_or_mismatched_library_count(self):
+        def make_actions(num_libs, targets=2):
+            libs = [f'/cache/{i:064x}' for i in range(num_libs)]
+            rows = [['/bin/clang', '-O2', '-Wno-override-module', '-c',
+                     d + '.work-XX/library.ll', '-o', d + '.work-XX/unit.o'] for d in libs]
+            for i in range(targets):
+                d = f'/cache/{100 + i:064x}'
+                rows.append(['/bin/clang', '-O2', '-Wno-override-module', '-c',
+                             d + '/program.ll', '-o', d + '.work-XX/program.o'])
+                rows.append(['/bin/clang', '-O2', d + '/program.o', *[l + '/unit.o' for l in libs],
+                             '/cache/runtime.o', '-o', d + '/program'])
+            return rows
+
+        matrix.validate_object_actions(make_actions(9), None, '/bin/clang', 2)
+        matrix.validate_object_actions(make_actions(10), None, '/bin/clang', 2, libraries=10)
+        with self.assertRaisesRegex(ValueError, 'Incomplete IR object coverage'):
+            matrix.validate_object_actions(make_actions(10), None, '/bin/clang', 2, libraries=9)
+        with self.assertRaisesRegex(ValueError, 'Incomplete IR object coverage'):
+            matrix.validate_object_actions(make_actions(9), None, '/bin/clang', 2, libraries=10)
+        for bad in (True, False, 0, -1, '10'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Invalid IR object library or target count'):
+                matrix.validate_object_actions(make_actions(10), None, '/bin/clang', 2, libraries=bad)
+
 
 if __name__ == '__main__':
     unittest.main()

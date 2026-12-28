@@ -84,6 +84,60 @@ def _verify_pins(benchmark: Any, pins: dict[str, str]) -> None:
                  'Benchmark input changed: ' + name)
 
 
+def seed_library_manifests(benchmark: Any, repo_root: Path,
+                           targets: tuple[str, ...] = ('emlf', 'mlfpkg')) -> tuple[int, list[Path]]:
+    """Derive the two-tool seed's shared library closure from repo_root/mlf-package.json."""
+    root = repo_root.resolve(strict=True)
+    root_manifest = (root / 'mlf-package.json').resolve(strict=True)
+    _require(root_manifest.is_relative_to(root), 'Root manifest escapes repository root')
+    data = benchmark.load_json_unique(root_manifest)
+    declared = data.get('dependencies')
+    executables = data.get('executables')
+    _require(isinstance(declared, dict) and isinstance(executables, dict),
+             'Invalid root mlf-package.json schema for seed library closure')
+    manifests: list[Path] = [root_manifest]
+    seen: dict[Path, str] = {}
+    stack: list[tuple[str, Path]] = []
+
+    def enqueue(owner_dir: Path, dep_name: str, entry: Any) -> None:
+        _require(isinstance(dep_name, str) and bool(dep_name)
+                 and isinstance(entry, dict) and isinstance(entry.get('path'), str)
+                 and not Path(entry['path']).is_absolute(),
+                 f'Invalid seed dependency declaration: {dep_name!r}')
+        dep_manifest = (owner_dir / entry['path'] / 'mlf-package.json').resolve(strict=True)
+        _require(dep_manifest.is_relative_to(root),
+                 f'Seed dependency manifest escapes repository root: {dep_name}')
+        if dep_manifest in seen:
+            _require(seen[dep_manifest] == dep_name,
+                     f'Conflicting seed dependency aliases for {dep_manifest}')
+            return
+        seen[dep_manifest] = dep_name
+        stack.append((dep_name, dep_manifest))
+
+    for target in targets:
+        exe = executables.get(target)
+        _require(isinstance(exe, dict) and isinstance(exe.get('dependencies'), list),
+                 f'Missing executable dependency list for seed target: {target}')
+        for dep_name in exe['dependencies']:
+            _require(dep_name in declared, f'Undeclared seed dependency {dep_name!r} for {target}')
+            enqueue(root, dep_name, declared[dep_name])
+
+    while stack:
+        dep_name, dep_manifest = stack.pop()
+        manifests.append(dep_manifest)
+        dep_data = benchmark.load_json_unique(dep_manifest)
+        _require(dep_data.get('name') == dep_name and isinstance(dep_data.get('library'), dict),
+                 f'Seed dependency {dep_name!r} is not a valid library manifest: {dep_manifest}')
+        subdeps = dep_data.get('dependencies', {})
+        _require(isinstance(subdeps, dict),
+                 f'Invalid dependencies map in seed library {dep_name!r}: {dep_manifest}')
+        for sub_name, sub_entry in subdeps.items():
+            enqueue(dep_manifest.parent, sub_name, sub_entry)
+
+    _require(bool(seen), 'Seed dependency closure must include at least one shared library')
+    return len(seen), sorted(manifests)
+
+
 def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
                             setup_dir: Path, clang: Path, config: dict[str, Any],
                             pin_cpu: int | None, *, ncg=None, seed_ncg=None,
@@ -106,6 +160,8 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     verifier = repo_root / 'tools/shared/arm64_audit.py'
     if verifier.is_file():
         inputs.append(verifier)
+    seed_libs, seed_manifests = seed_library_manifests(benchmark, repo_root)
+    inputs.extend(seed_manifests)
     pins = {str(p.resolve()): benchmark.sha256_file(p) for p in inputs}
     for selected in (ncg, seed_ncg):
         if selected:
@@ -142,21 +198,29 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     pins.update({tool['path']: tool['sha256'] for tool in tools.values()})
     pins[str(receipt_path)] = benchmark.sha256_file(receipt_path)
     pins[stage1['report']['path']] = stage1['report']['sha256']
+    stage1_report = benchmark.load_json_unique(Path(stage1['report']['path']))
+    scheduler = stage1_report.get('scheduler')
+    _require(isinstance(scheduler, list) and bool(scheduler),
+             'Native seed report lacks scheduler library inventory')
+    scheduled_libs = sum(j.get('kind') == 'library' for s in scheduler for j in s.get('jobs', []))
+    _require(scheduled_libs == seed_libs,
+             f'Native seed scheduler library count mismatch: {scheduled_libs} != {seed_libs}')
     seed_actions = None
     if seed_backend == audit.DIRECT:
         target = benchmark.direct_ncg_target()
         _require(target is not None, 'mlf-ncg seed requires a supported direct target')
         seed_actions = audit.pack_trace(
-            benchmark.load_json_unique(Path(stage1['report']['path'])), str(producer / 'bin/emlf'),
+            stage1_report, str(producer / 'bin/emlf'),
             str(clang), str(repo_root / 'runtime/mlf_runtime.c'),
-            libraries=config['frozen_source']['crate_count'] - 1, programs=2, target=target)
+            libraries=seed_libs, programs=2, target=target)
         _require(seed_actions == receipt['object_trace'], 'Native seed object trace mismatch')
     else:
         _verify_pins(benchmark, pins)
         seed_actions = benchmark.matrix.object_actions(
-            benchmark.load_json_unique(Path(stage1['report']['path'])), seed_ncg, str(clang), 2)
+            stage1_report, seed_ncg, str(clang), 2, libraries=seed_libs)
     result = {
         'ncg': ncg, 'seed_ncg': seed_ncg, 'seed_object_actions': seed_actions,
+        'seed_library_count': seed_libs,
         'seed_backend': seed_backend, 'output_backend': output_backend,
         'source_commit': head, 'identity': NATIVE_IDENTITY, 'tools': tools, 'endpoint': ENDPOINT,
         'bootstrap_receipt': _file(benchmark, receipt_path),
@@ -475,7 +539,9 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
                                              split_setup['runtime'], libraries=len(crate_rows)-1, programs=1,
                                              target=target)
     else:
-        actions = benchmark.matrix.object_actions(report, split_setup.get('ncg'), split_setup['clang'], 1)
+        actions = benchmark.matrix.object_actions(
+            report, split_setup.get('ncg'), split_setup['clang'], 1,
+            libraries=len(crate_rows) - 1)
     evidence = benchmark.split_run.report_evidence(
         report, ['emlf'], 'cold', tools['runner']['sha256'], 'native',
         wall_seconds=measured['wall_seconds'], cpu_seconds=measured['cpu_seconds'])

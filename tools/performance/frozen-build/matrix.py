@@ -183,7 +183,7 @@ def split_costs(bench, run):
     return costs
 
 
-def object_actions(report, compiler, clang, targets):
+def object_actions(report, compiler, clang, targets, *, libraries=9):
     """Keep all IR-to-object and final link commands for independent replay."""
     if report['toolchain'].get('ncg') != compiler:
         raise ValueError('Unrecorded native IR compiler')
@@ -191,15 +191,18 @@ def object_actions(report, compiler, clang, targets):
         (compiler and row['argv'][0] == compiler['path']) or
         (any(a.endswith('.ll') for a in row['argv']) and '-o' in row['argv']) or
         (row['argv'][0] == clang and '-c' not in row['argv'] and '-o' in row['argv']))]
-    validate_object_actions(actions, compiler, clang, targets)
+    validate_object_actions(actions, compiler, clang, targets, libraries=libraries)
     return actions
 
 
-def validate_object_actions(actions, compiler, clang, targets):
-    """The frozen build and its two-tool seed each have nine shared libraries."""
+def validate_object_actions(actions, compiler, clang, targets, *, libraries=9):
+    """Validate IR object and final link coverage for the expected library/target counts."""
+    if (type(libraries) is not int or libraries < 1
+            or type(targets) is not int or targets < 1):
+        raise ValueError('Invalid IR object library or target count')
     if not actions:
         raise ValueError('Missing IR object evidence')
-    compiled, programs, libraries, linked = set(), set(), set(), set()
+    compiled, programs, libs, linked = set(), set(), set(), set()
     links = 0
     target_flags = None
     for args in actions:
@@ -236,9 +239,9 @@ def validate_object_actions(actions, compiler, clang, targets):
             raise ValueError('Repeated IR object')
         compiled.add(obj)
         if obj.endswith('/unit.o'):
-            libraries.add(obj)
-    if (links != targets or len(libraries) != 9 or len(compiled) != 9 + targets or
-            linked != compiled or compiled != programs | libraries):
+            libs.add(obj)
+    if (links != targets or len(libs) != libraries or len(compiled) != libraries + targets or
+            linked != compiled or compiled != programs | libs):
         raise ValueError('Incomplete IR object coverage')
 
 
@@ -302,18 +305,26 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
     setup = native.get('setup_measurement', {}).get('argv', [])
     if not selected(setup, source, seed):
         raise ValueError(f'{key} used a different seed IR compiler')
+    frozen_libs = config['frozen_source']['crate_count'] - 1
+    if 'seed_library_count' in native:
+        seed_libs = native['seed_library_count']
+        if type(seed_libs) is not int or seed_libs < 1:
+            raise ValueError(f'{key} has invalid seed_library_count')
+    else:
+        seed_libs = frozen_libs
     if source == audit.DIRECT:
         seed_dir = str(PurePosixPath(native['seed_object_actions']['cache']).parent)
         if (len(setup) != 7 or setup[1] != '-B' or not setup[2].endswith('/tools/shared/build_native_seed.py')
                 or setup[3:] != [seed_dir, '--ghc-build-dir', hosted['path'], '--backend=mlf-ncg']):
             raise ValueError(f'{key} changed the direct bootstrap command')
         audit.validate_pack_trace(native['seed_object_actions'], native['hosted_compiler'], native['clang'],
-                                  native['runtime'], libraries=9, programs=2, target=target)
+                                  native['runtime'], libraries=seed_libs, programs=2, target=target)
         if (native['seed_object_actions']['producer']['sha256']
                 != native['input_sha256'][native['hosted_compiler']]):
             raise ValueError(f'{key} changed the hosted bootstrap compiler')
     elif seed or 'seed_backend' in native:
-        validate_object_actions(native.get('seed_object_actions'), seed, native['clang'], 2)
+        validate_object_actions(native.get('seed_object_actions'), seed, native['clang'], 2,
+                                libraries=seed_libs)
     if 'output_backend' in hosted:
         compiler = native['tools']['emlf']['path'] if lane.startswith('native') else hosted['emlf_rts']
         argv = run['stages'][0]['argv']
@@ -342,7 +353,7 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
                         'multi', '--schedule', 'split', '--link-mode', 'native']:
                 raise ValueError(f'{key} changed the direct split command or cache')
             audit.validate_pack_trace(trace, compiler, native['clang'], native['runtime'],
-                                      libraries=9, programs=1, target=target)
+                                      libraries=frozen_libs, programs=1, target=target)
             objects = run['artifacts']['objects']
             if (trace['cache'] != str(PurePosixPath(run['cold_dir']) / 'cache')
                     or trace['producer']['sha256'] != run['producer_sha256']
@@ -351,7 +362,8 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
                     or {r['crate_id'] for r in trace['units']} != {r['id'] for r in run['crates']}):
                 raise ValueError(f'{key} produced a different split object inventory')
         elif ncg or 'output_backend' in run:
-            validate_object_actions(run.get('object_actions'), ncg, native['clang'], 1)
+            validate_object_actions(run.get('object_actions'), ncg, native['clang'], 1,
+                                    libraries=frozen_libs)
     elif output == audit.DIRECT:
         obj = run['artifacts']['program_o']
         unit = {'kind': 'object', 'backend': output, 'emitted_path': obj['path'], 'object': obj}
