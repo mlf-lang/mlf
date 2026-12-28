@@ -9,6 +9,7 @@ import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Parsec as Parsec
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Set as Set
@@ -1198,6 +1199,127 @@ directCursorEquivalenceChecks = do
   case Parsec.pRun (Parsec.pMany lazyUsedParser) (stateFor T.SharedHaskellV1 ["a"]) of
     Parsec.PSuccess [1] _ _ -> pure ()
     _ -> fail "pMany forced lazy consumed flag on success"
+  -- #584 M2-B: backtick infix span laziness and profile isolation for optional where / backticks.
+  let btToks =
+        [ Lexer.Token "`" 3 5 3 6,
+          Lexer.Token "op" 3 6 3 8,
+          Lexer.Token "`" 3 8 3 9,
+          Lexer.Token "x" (error "tail line") (error "tail col") (error "tail endL") (error "tail endC")
+        ]
+      btState = Parsec.initialParseState "Backtick.emlf" btToks (error "lazy EOF") T.MlfHaskellV1 "Backtick" "pkg"
+  case Parsec.pRun Parser.mlfInfixItem btState of
+    Parsec.PSuccess (T.SInfixItem name False (T.Just (T.SourceSpan _ _ _ 3 5 3 9))) _ True ->
+      check "backtick infix item keeps trailing token coordinates lazy" (H.unpack name == "op")
+    _ -> fail "backtick infix item failed or forced trailing token coordinates"
+  let sharedBtState = Parsec.initialParseState "Shared.hs" [Lexer.Token "a" 1 1 1 2, Lexer.Token "`" 1 3 1 4, Lexer.Token "op" 1 4 1 6, Lexer.Token "`" 1 6 1 7, Lexer.Token "b" 1 8 1 9] (Lexer.Token "<end>" 1 9 1 9) T.SharedHaskellV1 "Shared" "pkg"
+  case Parsec.pRun Parser.expr sharedBtState of
+    Parsec.PSuccess _ (Parsec.ParseState _ (Lexer.Token next _ _ _ _ : _) _ _ _ _ _ _) True ->
+      check "SharedHaskellV1 expr stops before backtick token" (H.unpack next == "`")
+    _ -> fail "SharedHaskellV1 expr unexpectedly consumed backtick token"
+  let hasSubstr needle hay = any (\i -> take (length needle) (drop i hay) == needle) [0 .. length hay]
+  case Parser.parseModuleWithProfile T.SharedHaskellV1 "Bodyless.hs" (H.literal (sharedModHeader ++ "class Empty a\n")) of
+    T.Left err -> check ("SharedHaskellV1 requires class where: " ++ H.unpack err) (hasSubstr "expected where" (H.unpack err))
+    T.Right _ -> fail "SharedHaskellV1 unexpectedly accepted where-less class"
+  case Parser.parseModuleWithProfile T.SharedHaskellV1 "BodylessInst.hs" (H.literal (sharedModHeader ++ "instance Empty Int\n")) of
+    T.Left err -> check ("SharedHaskellV1 requires instance where: " ++ H.unpack err) (hasSubstr "expected where" (H.unpack err))
+    T.Right _ -> fail "SharedHaskellV1 unexpectedly accepted where-less instance"
+  case Parser.parseModuleWithProfile T.MlfHaskellV1 "Bodyless.emlf" "-- mlf:syntax mlf-haskell-v1\nmodule Bodyless where\nclass Empty a\ninstance Empty Int\n" of
+    T.Right (T.SourceModule _ _ _ _ _ [T.SClassDecl cls _ [] []] [T.SInstanceDecl [] [] inst _ []] _ _ _ _) ->
+      check "MlfHaskellV1 parses where-less class and instance" (H.unpack cls == "Empty" && H.unpack inst == "Empty")
+    _ -> fail "MlfHaskellV1 failed to parse where-less class and instance"
+  -- #584 M2-B R2 P1-3: linear-time deep parenthesized patterns, multi-arg funlhs, and unclosed parens.
+  let deepTupleSrc =
+        "-- mlf:syntax mlf-haskell-v1\nmodule DeepTuple where\nmain = let { "
+          ++ replicate 120 '('
+          ++ "a, b"
+          ++ replicate 120 ')'
+          ++ " = (1, 2) } in a + b\n"
+  case Parser.parseModuleWithProfile T.MlfHaskellV1 "DeepTuple.emlf" (H.literal deepTupleSrc) of
+    T.Right _ -> pure ()
+    T.Left err -> fail ("deep nested tuple pattern failed: " ++ H.unpack err)
+  let deepFunArgs = [1 .. (60 :: Int)]
+      deepFunLhs =
+        foldl (\acc i -> "(" ++ acc ++ " a" ++ show i ++ ")") "(x `f` y)" deepFunArgs ++ " z = x\n"
+      deepFunSrc = "-- mlf:syntax mlf-haskell-v1\nmodule DeepFun where\n" ++ deepFunLhs
+      expectedDeepNames = "x" : "y" : map (\i -> "a" ++ show i) deepFunArgs ++ ["z"]
+      collectLams expr = case expr of
+        T.SLam n T.Nothing inner -> H.unpack n : collectLams inner
+        _ -> []
+  case Parser.parseModuleWithProfile T.MlfHaskellV1 "DeepFun.emlf" (H.literal deepFunSrc) of
+    T.Right (T.SourceModule _ _ _ _ _ _ _ [(fnName, T.Nothing, fnBody)] _ _ _) ->
+      check "deep parenthesized multi-arg funlhs preserves all 63 args in order"
+        (H.unpack fnName == "f" && collectLams fnBody == expectedDeepNames)
+    T.Right _ -> fail "deep parenthesized multi-arg funlhs produced unexpected module shape"
+    T.Left err -> fail ("deep parenthesized multi-arg funlhs failed: " ++ H.unpack err)
+  let deepUnclosedSrc = "-- mlf:syntax mlf-haskell-v1\nmodule DeepUnclosed where\n" ++ replicate 120 '(' ++ "a, b\n"
+  case Parser.parseModuleWithProfile T.MlfHaskellV1 "DeepUnclosed.emlf" (H.literal deepUnclosedSrc) of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "deep unclosed parens unexpectedly succeeded"
+  let deepZeroArgSrc =
+        "-- mlf:syntax mlf-haskell-v1\nmodule DeepZeroArg where\n"
+          ++ replicate 120 '('
+          ++ "a `op` b"
+          ++ replicate 120 ')'
+          ++ " c = a\n"
+  case Parser.parseModuleWithProfile T.MlfHaskellV1 "DeepZeroArg.emlf" (H.literal deepZeroArgSrc) of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "deep zero-arg nested parenthesized funlhs unexpectedly succeeded"
+  -- #584 M2-B R2/R3 P1-4 + P2-2: committed backtick errors preserve used=True, remaining token, column, and exact message.
+  let expectBacktickErr src expectedTok expectedCol expectedMsg =
+        case Layout.layoutTokensWithProfile T.MlfHaskellV1 False "P14.emlf" (H.literal src) of
+          T.Left err -> fail ("P1-4 layout failed for " ++ src ++ ": " ++ H.unpack err)
+          T.Right (Lexer.Scanned toks finish) ->
+            let st = Parsec.initialParseState "P14.emlf" toks finish T.MlfHaskellV1 "P14" "pkg"
+             in case Parsec.pRun Parser.expr st of
+                  Parsec.PFailure msg end used -> do
+                    let tok = Parsec.stateToken end
+                        tokTxt = H.unpack (Lexer.tokenText tok)
+                        tokCol = Lexer.tokenColumn tok
+                    check
+                      ("P1-4 " ++ src ++ ": got msg=" ++ show (H.unpack msg) ++ " used=" ++ show used ++ " tok=" ++ show tokTxt ++ " col=" ++ show tokCol)
+                      (used && tokTxt == expectedTok && tokCol == expectedCol && H.unpack msg == expectedMsg)
+                  Parsec.PSuccess _ _ _ -> fail ("P1-4 unexpectedly succeeded: " ++ src)
+  expectBacktickErr "a `op b" "b" 7 "unexpected b; expected `"
+  expectBacktickErr "a `op" "" 6 "unexpected end of input; expected `"
+  expectBacktickErr "a `M.+` b" "+" 6 "unexpected +; expected False"
+  expectBacktickErr "a `M.` b" "`" 6 "unexpected `; expected False"
+  expectBacktickErr "a `data` b" "data" 4 "unexpected reserved word data"
+  expectBacktickErr "a `M.data` b" "data" 6 "unexpected reserved word data"
+  expectBacktickErr "(a `op b)" "b" 8 "unexpected b; expected `"
+  expectBacktickErr "(`op b)" "b" 6 "unexpected b; expected `"
+  expectBacktickErr "(`M.+` b)" "+" 5 "unexpected +; expected False"
+  expectBacktickErr "(`op`)" ")" 6 "unexpected ); expected False"
+  -- #584 M2-B R2 P2-1: iterative resolveFixityPattern handles 2500-deep right-associative backtick and mixed ':' chains under 2 MiB stack.
+  let ctorEntity = Modules.Entity "M" "R" (Modules.Constructor "Tree")
+      patEnv = Modules.interface [ctorEntity]
+      patFixities = Map.fromList Modules.compareEntity [(ctorEntity, T.InfixRight 6)]
+      deepRightChain =
+        T.SInfixPatternChain
+          (T.SDefaultPattern (T.Just "x0"))
+          [("R", T.SDefaultPattern (T.Just (H.literal ("x" ++ show i)))) | i <- [1 .. (2500 :: Int)]]
+      rightSpineDepth pat =
+        let go acc cur = case cur of
+              T.SNestedPattern _ [_, r] -> let next = acc + (1 :: Int) in seq next (go next r)
+              T.SConstructorPattern _ [_, _] -> acc + (1 :: Int)
+              _ -> acc
+         in go 0 pat
+  case Modules.resolveFixityPattern patEnv patFixities deepRightChain of
+    T.Right resolved ->
+      check "deep right-associative backtick pattern chain resolves iteratively" (rightSpineDepth resolved == 2500)
+    T.Left err -> fail ("deep right-associative pattern chain failed: " ++ H.unpack err)
+  let mixedChain =
+        T.SInfixPatternChain
+          (T.SDefaultPattern (T.Just "a"))
+          [(":", T.SDefaultPattern (T.Just "b")), ("R", T.SDefaultPattern (T.Just "c")), (":", T.SDefaultPattern (T.Just "d"))]
+  case Modules.resolveFixityPattern patEnv patFixities mixedChain of
+    T.Right (T.SNestedPattern c1 [T.SDefaultPattern (T.Just _), T.SNestedPattern c2 [T.SConstructorPattern r [T.Just _, T.Just _], T.SDefaultPattern (T.Just _)]]) ->
+      check "mixed ':' (infixr 5) and 'R' (infixr 6) pattern chain respects precedence"
+        (H.unpack c1 == ":" && H.unpack c2 == ":" && H.unpack r == "R")
+    T.Right _ -> fail "mixed ':' and 'R' pattern chain produced unexpected tree"
+    T.Left err -> fail ("mixed ':' and 'R' pattern chain failed: " ++ H.unpack err)
+  -- #584 M2-B R2 P2-5: canStartInfixItem backward-compatible 1-arg signature still works.
+  check "canStartInfixItem preserves 1-arg SharedHaskellV1 signature"
+    (Parser.canStartInfixItem [Lexer.Token "+" 1 1 1 2] && not (Parser.canStartInfixItem [Lexer.Token "`" 1 1 1 2]))
 
 run :: IO ()
 run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks >> moduleHeaderChecks >> directCursorEquivalenceChecks

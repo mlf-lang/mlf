@@ -1117,6 +1117,31 @@ cTopDeclarationWith rhsDirect env tokens previous =
             CErr _ _ _ False -> cTopDeclarationChoices rhsDirect env tokens previous
             _ -> res
 
+cBacktickFixityOp :: ParseEnv -> [Token] -> [Token] -> CResult String
+cBacktickFixityOp env tokens previous =
+  case tokens of
+    tOpen : r1 ->
+      if eqString (tokenText tOpen) "`"
+        then case cChoice cLowerIdent cUpperIdent env r1 tokens of
+          CErr msg et ep _ -> CErr msg et ep True
+          COk name r2 p2 _ ->
+            case r2 of
+              tClose : r3 ->
+                if eqString (tokenText tClose) "`"
+                  then COk name r3 r2 True
+                  else CErr ("unexpected " ++ (tokenText tClose ++ "; expected `")) r2 p2 True
+              [] -> CErr "unexpected end of input; expected `" r2 p2 True
+        else CErr ("unexpected " ++ (tokenText tOpen ++ "; expected `")) tokens previous False
+    [] -> CErr "unexpected end of input; expected `" tokens previous False
+
+fixityOperator :: Parser String
+fixityOperator =
+  do
+    syntax <- pSourceSyntax
+    if isMlfHaskellSyntax syntax
+      then pChoice mlfOperatorName (pChoice (pToken ":") (directToParser cBacktickFixityOp))
+      else pChoice mlfOperatorName (pToken ":")
+
 fixityDeclaration :: Parser FixityDecl
 fixityDeclaration =
   do
@@ -1134,7 +1159,7 @@ fixityDeclaration =
               then pPure n
               else pFail "fixity precedence must be between 0 and 9"
         )
-    ops <- pSepBy1 (pChoice mlfOperatorName (pToken ":")) (pToken ",")
+    ops <- pSepBy1 fixityOperator (pToken ",")
     pLook (pChoice (pToken ";") (pToken "}"))
     pPure (FixityDecl (assoc prec) ops)
 
@@ -1267,42 +1292,240 @@ cEquationWhere env body tokens previous used =
         else COk body tokens previous used
     [] -> COk body tokens previous used
 
+cInfixBindingOp :: ParseEnv -> [Token] -> [Token] -> CResult String
+cInfixBindingOp env tokens previous =
+  case tokens of
+    tOpen : r1 ->
+      if isMlfHaskellSyntax (peSyntax env) && eqString (tokenText tOpen) "`"
+        then case cLowerIdent env r1 tokens of
+          CErr msg et ep _ -> CErr msg et ep False
+          COk name r2 p2 _ ->
+            case r2 of
+              tClose : r3 ->
+                if eqString (tokenText tClose) "`"
+                  then COk name r3 r2 True
+                  else CErr ("unexpected " ++ (tokenText tClose ++ "; expected `")) r2 p2 True
+              [] -> CErr "unexpected end of input; expected `" r2 p2 True
+        else cOperatorName env tokens previous
+    [] -> cOperatorName env tokens previous
+
+data ParenHeadResult
+  = ParenPattern SPattern
+  | ParenOpPattern String
+  | ParenFunLhs String [SPattern]
+
+revAppend :: forall a. [a] -> [a] -> [a]
+revAppend xs acc =
+  case xs of
+    [] -> acc
+    x : rest ->
+      let next = x : acc
+       in seq next (revAppend rest next)
+
+parenthesizePattern :: SPattern -> SPattern
+parenthesizePattern pat =
+  case pat of
+    SInfixPatternChain _ (_ : _) -> SInfixPatternChain pat []
+    _ -> pat
+
+startsWithCanonicalParenCtor :: [Token] -> Bool
+startsWithCanonicalParenCtor tokens =
+  case tokens of
+    t1 : t2 : _ ->
+      eqString (tokenText t1) "(" && (eqString (tokenText t2) ":" || eqString (tokenText t2) ",")
+    _ -> False
+
+cParenHead :: ParseEnv -> [Token] -> [Token] -> CResult ParenHeadResult
+cParenHead env tokens previous =
+  let parseTupleRest acc e ts ps =
+        case ts of
+          t : r1 ->
+            let s = tokenText t
+             in if eqString s ","
+                  then case cPattern e r1 ts of
+                    CErr msg et ep _ -> CErr msg et ep False
+                    COk nextPat r2 p2 _ ->
+                      let acc' = nextPat : acc
+                       in seq acc' (parseTupleRest acc' e r2 p2)
+                  else
+                    if eqString s ")"
+                      then case sourceTupleValueEither (SConstructorPattern "()" []) constructorPattern (reverse acc) of
+                        Left err -> CErr err ts ps False
+                        Right val -> COk (ParenPattern val) r1 ts True
+                      else CErr ("unexpected " ++ (s ++ "; expected )")) ts ps False
+          [] -> CErr "unexpected end of input; expected )" ts ps False
+      finishFromPat allowVarAnn pat e ts ps =
+        case ts of
+          t : r1 ->
+            let s = tokenText t
+             in if eqString s ")"
+                  then COk (ParenPattern (parenthesizePattern pat)) r1 ts True
+                  else
+                    if eqString s ","
+                      then parseTupleRest [pat] e ts ps
+                      else
+                        if allowVarAnn && eqString s "::"
+                          then case pat of
+                            SDefaultPattern (Just v) ->
+                              case cAnnotation e r1 ts of
+                                CErr msg et ep _ -> CErr msg et ep False
+                                COk ann r2 p2 _ ->
+                                  case r2 of
+                                    tClose : r3 ->
+                                      if eqString (tokenText tClose) ")"
+                                        then COk (ParenPattern (SAnnotatedPattern v ann)) r3 r2 True
+                                        else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r2 p2 False
+                                    [] -> CErr "unexpected end of input; expected )" r2 p2 False
+                            _ -> CErr ("unexpected " ++ (s ++ "; expected )")) ts ps False
+                          else case cInfixBindingOp e ts ps of
+                            CErr msg et ep _ -> CErr msg et ep False
+                            COk op rOp pOp _ ->
+                              case cInfixHeadPattern e rOp pOp of
+                                CErr msg et ep _ -> CErr msg et ep False
+                                COk rightPat rRight pRight _ ->
+                                  case rRight of
+                                    tClose : r3 ->
+                                      if eqString (tokenText tClose) ")"
+                                        then COk (ParenFunLhs op [rightPat, pat]) r3 rRight True
+                                        else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) rRight pRight False
+                                    [] -> CErr "unexpected end of input; expected )" rRight pRight False
+          [] -> CErr "unexpected end of input; expected )" ts ps False
+      continueFromAtom atomPat e ts ps =
+        case cInfixHeadPatternTail atomPat e ts ps True of
+          CErr msg et ep _ -> CErr msg et ep False
+          COk pat rTail pTail _ -> finishFromPat False pat e rTail pTail
+      continueFromOp op e ts ps =
+        case ts of
+          t : r1 ->
+            let s = tokenText t
+             in if eqString s "::"
+                  then case cAnnotation e r1 ts of
+                    CErr msg et ep _ -> CErr msg et ep False
+                    COk ann r2 p2 _ ->
+                      case r2 of
+                        tClose : r3 ->
+                          if eqString (tokenText tClose) ")"
+                            then COk (ParenPattern (SAnnotatedPattern op ann)) r3 r2 True
+                            else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r2 p2 False
+                        [] -> CErr "unexpected end of input; expected )" r2 p2 False
+                  else
+                    if eqString s "@"
+                      then case cPatternAtom e r1 ts of
+                        CErr msg et ep _ -> CErr msg et ep False
+                        COk inner r2 p2 _ -> continueFromAtom (SAsPattern op inner) e r2 p2
+                      else continueFromAtom (SDefaultPattern (Just op)) e ts ps
+          [] -> continueFromAtom (SDefaultPattern (Just op)) e ts ps
+      tryBareOp e ts ps =
+        case cOperatorName e ts ps of
+          CErr msg et ep _ -> CErr msg et ep False
+          COk op r1 p1 _ ->
+            case r1 of
+              tClose : r2 ->
+                if eqString (tokenText tClose) ")"
+                  then COk (ParenOpPattern op) r2 r1 True
+                  else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r1 p1 False
+              [] -> CErr "unexpected end of input; expected )" r1 p1 False
+   in case tokens of
+        tOpen : r1 ->
+          if eqString (tokenText tOpen) "("
+            then case r1 of
+              tNext : r2 ->
+                let sNext = tokenText tNext
+                 in if eqString sNext ")"
+                      then COk (ParenPattern (SConstructorPattern "()" [])) r2 r1 True
+                      else
+                        if eqString sNext "("
+                          then
+                            if startsWithCanonicalParenCtor r1
+                              then case cInfixHeadPattern env r1 tokens of
+                                CErr msg et ep _ -> CErr msg et ep False
+                                COk pat rPat pPat _ -> finishFromPat False pat env rPat pPat
+                              else case cParenHead env r1 tokens of
+                                CErr msg et ep _ -> CErr msg et ep False
+                                COk (ParenFunLhs name revArgs) rInner pInner _ ->
+                                  case cNonemptyPatternArgs env rInner pInner of
+                                    CErr msg et ep _ -> CErr msg et ep False
+                                    COk extra rExtra pExtra _ ->
+                                      case rExtra of
+                                        tClose : r3 ->
+                                          if eqString (tokenText tClose) ")"
+                                            then
+                                              let nextArgs = revAppend extra revArgs
+                                               in seq nextArgs (COk (ParenFunLhs name nextArgs) r3 rExtra True)
+                                            else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) rExtra pExtra False
+                                        [] -> CErr "unexpected end of input; expected )" rExtra pExtra False
+                                COk (ParenOpPattern op) rInner pInner _ -> continueFromOp op env rInner pInner
+                                COk (ParenPattern innerPat) rInner pInner _ -> continueFromAtom innerPat env rInner pInner
+                          else case tryBareOp env r1 tokens of
+                            ok@(COk _ _ _ _) -> ok
+                            CErr _ _ _ _ ->
+                              case cInfixHeadPattern env r1 tokens of
+                                CErr msg et ep _ -> CErr msg et ep False
+                                COk pat rPat pPat _ -> finishFromPat True pat env rPat pPat
+              [] -> CErr "unexpected end of input; expected )" r1 tokens False
+            else CErr ("unexpected " ++ (tokenText tOpen ++ "; expected (")) tokens previous False
+        [] -> CErr "unexpected end of input; expected (" tokens previous False
+
 cBindingHead :: ParseEnv -> [Token] -> [Token] -> CResult (String, [SPattern], Maybe SAnnotation)
 cBindingHead env tokens previous =
-  let prefixHead e ts ps =
+  let checkEqOrGuard name args rEnd pEnd =
+        case rEnd of
+          tNext : _ ->
+            let s = tokenText tNext
+             in if eqString s "=" || eqString s "|"
+                  then COk (name, args, Nothing) rEnd pEnd True
+                  else CErr ("unexpected " ++ (s ++ "; expected |")) rEnd pEnd False
+          [] -> CErr "unexpected end of input; expected |" rEnd pEnd False
+      prefixHead e ts ps =
         case cBindingName e ts ps of
           CErr msg et ep _ -> CErr msg et ep False
           COk name r1 p1 _ ->
             case cPatternArgs e r1 p1 of
               CErr msg et ep _ -> CErr msg et ep False
-              COk args r2 p2 _ ->
-                case r2 of
-                  tNext : _ ->
-                    let s = tokenText tNext
-                     in if eqString s "=" || eqString s "|"
-                          then COk (name, args, Nothing) r2 p2 True
-                          else CErr ("unexpected " ++ (s ++ "; expected |")) r2 p2 False
-                  [] -> CErr "unexpected end of input; expected |" r2 p2 False
-      infixHead e ts ps =
+              COk args r2 p2 _ -> checkEqOrGuard name args r2 p2
+      finishInfixFromLeft leftPat e ts ps =
+        case cInfixBindingOp e ts ps of
+          CErr msg et ep _ -> CErr msg et ep False
+          COk name r2 p2 _ ->
+            case cInfixHeadPattern e r2 p2 of
+              CErr msg et ep _ -> CErr msg et ep False
+              COk rightPat r3 p3 _ -> checkEqOrGuard name [leftPat, rightPat] r3 p3
+      infixOrParenHead e ts ps =
         if isMlfHaskellSyntax (peSyntax e)
-          then case cPattern e ts ps of
-            CErr msg et ep _ -> CErr msg et ep False
-            COk left r1 p1 _ ->
-              case cOperatorName e r1 p1 of
-                CErr msg et ep _ -> CErr msg et ep False
-                COk name r2 p2 _ ->
-                  case cPattern e r2 p2 of
-                    CErr msg et ep _ -> CErr msg et ep False
-                    COk right r3 p3 _ ->
-                      case r3 of
-                        tNext : _ ->
-                          let s = tokenText tNext
-                           in if eqString s "=" || eqString s "|"
-                                then COk (name, [left, right], Nothing) r3 p3 True
-                                else CErr ("unexpected " ++ (s ++ "; expected |")) r3 p3 False
-                        [] -> CErr "unexpected end of input; expected |" r3 p3 False
+          then case ts of
+            t : _ ->
+              if eqString (tokenText t) "(" && not (startsWithCanonicalParenCtor ts)
+                then case cParenHead e ts ps of
+                  CErr msg et ep _ -> CErr msg et ep False
+                  COk (ParenFunLhs name revArgs) r1 p1 _ ->
+                    case cNonemptyPatternArgs e r1 p1 of
+                      CErr msg et ep _ -> CErr msg et ep False
+                      COk extra r2 p2 _ ->
+                        let allArgs = reverse (revAppend extra revArgs)
+                         in seq allArgs (checkEqOrGuard name allArgs r2 p2)
+                  COk (ParenOpPattern op) r1 p1 _ ->
+                    let afterAtom atom rA pA =
+                          case cInfixHeadPatternTail atom e rA pA True of
+                            CErr msg et ep _ -> CErr msg et ep False
+                            COk leftPat rTail pTail _ -> finishInfixFromLeft leftPat e rTail pTail
+                     in case r1 of
+                          tAt : r2 ->
+                            if eqString (tokenText tAt) "@"
+                              then case cPatternAtom e r2 r1 of
+                                CErr msg et ep _ -> CErr msg et ep False
+                                COk inner r3 p3 _ -> afterAtom (SAsPattern op inner) r3 p3
+                              else afterAtom (SDefaultPattern (Just op)) r1 p1
+                          [] -> afterAtom (SDefaultPattern (Just op)) r1 p1
+                  COk (ParenPattern leftAtom) r1 p1 _ ->
+                    case cInfixHeadPatternTail leftAtom e r1 p1 True of
+                      CErr msg et ep _ -> CErr msg et ep False
+                      COk leftPat rTail pTail _ -> finishInfixFromLeft leftPat e rTail pTail
+                else case cInfixHeadPattern e ts ps of
+                  CErr msg et ep _ -> CErr msg et ep False
+                  COk leftPat r1 p1 _ -> finishInfixFromLeft leftPat e r1 p1
+            [] -> CErr "expected a binding head" ts ps False
           else CErr "expected a binding head" ts ps False
-   in case cChoice prefixHead infixHead env tokens previous of
+   in case cChoice prefixHead infixOrParenHead env tokens previous of
         CErr msg et ep u -> CErr msg et ep u
         COk result@(_, args, _) rEnd pEnd u ->
           let names = concatMap Surface.patternVariables args
@@ -1769,19 +1992,23 @@ checkContiguousClassDefaults seen active list =
 classDeclaration :: Parser (SClassDecl, [FixityDecl], [(String, String, SExpr)])
 classDeclaration =
   do
+    syntax <- pSourceSyntax
     pToken "class"
     supers <- pOption [] context
     name <- upperIdentifier
     params <- pSome parameter
-    pToken "where"
-    items <-
-      pBraces
-        ( pSepEndBy
-            ( pChoices
-                [pMap ClassFixityItem fixityDeclaration, pTry (pMap ClassSigItem classMethodGroup), pMap ClassDefaultItem valueDeclaration]
+    let classBody =
+          pBraces
+            ( pSepEndBy
+                ( pChoices
+                    [pMap ClassFixityItem fixityDeclaration, pTry (pMap ClassSigItem classMethodGroup), pMap ClassDefaultItem valueDeclaration]
+                )
+                (pToken ";")
             )
-            (pToken ";")
-        )
+    items <-
+      if isMlfHaskellSyntax syntax
+        then pOption [] (pThen (pToken "where") classBody)
+        else pThen (pToken "where") classBody
     let methods = concat (concatMap (\item -> case item of ClassSigItem ms -> [ms]; _ -> []) items)
         fixities = concatMap (\item -> case item of ClassFixityItem f -> [f]; _ -> []) items
         defaultValues = concatMap (\item -> case item of ClassDefaultItem v -> [v]; _ -> []) items
@@ -1832,19 +2059,22 @@ instanceDeclaration =
     givens <- pOption [] context
     name <- upperReference
     headType <- pSome typeAtom
-    pToken "where"
-    declarations <-
-      pBraces
-        ( pSepEndBy
-            ( pChoice
-                ( do
-                    pSatisfy (\word -> elem eqString word ["infix", "infixl", "infixr"]) "fixity declaration"
-                    pFail "fixity declarations are not allowed in instance declarations"
+    let instanceBody =
+          pBraces
+            ( pSepEndBy
+                ( pChoice
+                    ( do
+                        pSatisfy (\word -> elem eqString word ["infix", "infixl", "infixr"]) "fixity declaration"
+                        pFail "fixity declarations are not allowed in instance declarations"
+                    )
+                    valueDeclaration
                 )
-                valueDeclaration
+                (pToken ";")
             )
-            (pToken ";")
-        )
+    declarations <-
+      if isMlfHaskellSyntax syntax
+        then pOption [] (pThen (pToken "where") instanceBody)
+        else pThen (pToken "where") instanceBody
     pBySyntax
       ( if any
           ( \declaration ->
@@ -2120,7 +2350,7 @@ cAppArgs env function tokens previous used =
         else
           let len = stringLength text
               c0 = if len > 0 then stringCodeAt text 0 else (-1)
-           in if len > 0 && isOperator c0
+           in if len > 0 && (isOperator c0 || (isMlfHaskellSyntax (peSyntax env) && c0 == 96))
                 then COk function tokens previous used
                 else
                   let syntax = peSyntax env
@@ -2435,26 +2665,115 @@ cPatternTerm env tokens previous =
       [] -> cPatternApp env tokens previous
     else cPatternApp env tokens previous
 
-cPattern :: ParseEnv -> [Token] -> [Token] -> CResult SPattern
-cPattern env tokens previous =
-  let loop frames current cur curPrev used =
+cBacktickCtorOp :: ParseEnv -> [Token] -> [Token] -> CResult String
+cBacktickCtorOp env tokens previous =
+  if not (isMlfHaskellSyntax (peSyntax env))
+    then CErr "expected :" tokens previous False
+    else case tokens of
+      tOpen : r1 ->
+        if eqString (tokenText tOpen) "`"
+          then case cUpperReference env r1 tokens of
+            CErr msg et ep _ -> CErr msg et ep False
+            COk name r2 p2 _ ->
+              case r2 of
+                tClose : r3 ->
+                  if eqString (tokenText tClose) "`"
+                    then COk name r3 r2 True
+                    else CErr ("unexpected " ++ (tokenText tClose ++ "; expected `")) r2 p2 True
+                [] -> CErr "unexpected end of input; expected `" r2 p2 True
+          else CErr ("unexpected " ++ (tokenText tOpen ++ "; expected `")) tokens previous False
+      [] -> CErr "unexpected end of input; expected `" tokens previous False
+
+cInfixHeadPatternTail ::
+  SPattern ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  Bool ->
+  CResult SPattern
+cInfixHeadPatternTail firstPat env tokens previous used0 =
+  let mlf = isMlfHaskellSyntax (peSyntax env)
+      finish revItems cur curPrev used =
+        let res =
+              case revItems of
+                [] -> firstPat
+                _ -> SInfixPatternChain firstPat (reverse revItems)
+         in seq res (COk res cur curPrev used)
+      loop revItems cur curPrev used =
         case cur of
           t : rest ->
-            if eqString (tokenText t) ":"
-              then case cPatternTerm env rest cur of
-                CErr msg et ep _ -> CErr msg et ep True
-                COk nextVal r2 p2 _ ->
-                  let frames' = current : frames
-                   in seq frames' (loop frames' nextVal r2 p2 True)
-              else
-                let res = foldlStrict (\right left -> constructorPattern ":" [left, right]) current frames
-                 in seq res (COk res cur curPrev used)
-          [] ->
-            let res = foldlStrict (\right left -> constructorPattern ":" [left, right]) current frames
-             in seq res (COk res cur curPrev used)
+            let s = tokenText t
+             in if eqString s ":"
+                  then case cPatternTerm env rest cur of
+                    CErr msg et ep _ -> CErr msg et ep True
+                    COk nextVal r2 p2 _ ->
+                      let nextItems = (":", nextVal) : revItems
+                       in seq nextItems (loop nextItems r2 p2 True)
+                  else
+                    if mlf && eqString s "`"
+                      then case cBacktickCtorOp env cur curPrev of
+                        COk op r1 p1 _ ->
+                          case cPatternTerm env r1 p1 of
+                            CErr msg et ep _ -> CErr msg et ep True
+                            COk nextVal r2 p2 _ ->
+                              let nextItems = (op, nextVal) : revItems
+                               in seq nextItems (loop nextItems r2 p2 True)
+                        CErr msg et ep True -> CErr msg et ep True
+                        CErr _ _ _ False -> finish revItems cur curPrev used
+                      else finish revItems cur curPrev used
+          [] -> finish revItems cur curPrev used
+   in loop [] tokens previous used0
+
+cInfixHeadPattern :: ParseEnv -> [Token] -> [Token] -> CResult SPattern
+cInfixHeadPattern env tokens previous =
+  case cPatternTerm env tokens previous of
+    CErr msg et ep u -> CErr msg et ep u
+    COk first r1 p1 u1 -> cInfixHeadPatternTail first env r1 p1 u1
+
+cPattern :: ParseEnv -> [Token] -> [Token] -> CResult SPattern
+cPattern env tokens previous =
+  let mlf = isMlfHaskellSyntax (peSyntax env)
+      finish first revItems hasBacktick cur curPrev used =
+        let foldColon right items =
+              case items of
+                [] -> constructorPattern ":" [first, right]
+                (_, left) : more ->
+                  let combined = constructorPattern ":" [left, right]
+                   in seq combined (foldColon combined more)
+            res =
+              case revItems of
+                [] -> first
+                (_, lastPat) : more ->
+                  if hasBacktick
+                    then SInfixPatternChain first (reverse revItems)
+                    else foldColon lastPat more
+         in seq res (COk res cur curPrev used)
+      loop first revItems hasBacktick cur curPrev used =
+        case cur of
+          t : rest ->
+            let s = tokenText t
+             in if eqString s ":"
+                  then case cPatternTerm env rest cur of
+                    CErr msg et ep _ -> CErr msg et ep True
+                    COk nextVal r2 p2 _ ->
+                      let nextItems = (":", nextVal) : revItems
+                       in seq nextItems (loop first nextItems hasBacktick r2 p2 True)
+                  else
+                    if mlf && eqString s "`"
+                      then case cBacktickCtorOp env cur curPrev of
+                        COk op r1 p1 _ ->
+                          case cPatternTerm env r1 p1 of
+                            CErr msg et ep _ -> CErr msg et ep True
+                            COk nextVal r2 p2 _ ->
+                              let nextItems = (op, nextVal) : revItems
+                               in seq nextItems (loop first nextItems True r2 p2 True)
+                        CErr msg et ep True -> CErr msg et ep True
+                        CErr _ _ _ False -> finish first revItems hasBacktick cur curPrev used
+                      else finish first revItems hasBacktick cur curPrev used
+          [] -> finish first revItems hasBacktick cur curPrev used
    in case cPatternTerm env tokens previous of
         CErr msg et ep u -> CErr msg et ep u
-        COk first r1 p1 u1 -> loop [] first r1 p1 u1
+        COk first r1 p1 u1 -> loop first [] False r1 p1 u1
 
 patternP :: Parser SPattern
 patternP = directToParser cPattern
@@ -2734,7 +3053,7 @@ cSharedBasicPatternAtom env tokens previous =
                             COk items r1 pr1 u1 ->
                               case sourceTupleValueEither (SConstructorPattern "()" []) constructorPattern items of
                                 Left err -> CErr err r1 pr1 u1
-                                Right val -> COk val r1 pr1 u1
+                                Right val -> COk (parenthesizePattern val) r1 pr1 u1
                         tryMain e1 t1 p1 =
                           case cChoice negCase (cChoice opCase tupleCase) e1 t1 p1 of
                             CErr msg et ep _ -> CErr msg et ep False
@@ -5088,8 +5407,8 @@ bindsToRight enclosing next =
       (InfixRight _, InfixRight _) -> Right True
       _ -> Left "ambiguous operators of equal precedence; add parentheses"
 
-cInfixItem :: ParseEnv -> [Token] -> [Token] -> CResult SInfixItem
-cInfixItem env tokens previous =
+cSymbolicInfixItem :: ParseEnv -> [Token] -> [Token] -> CResult SInfixItem
+cSymbolicInfixItem env tokens previous =
   case tokens of
     Token s sl sc el ec : rest ->
       if eqString s ":"
@@ -5105,6 +5424,66 @@ cInfixItem env tokens previous =
               COk (location, name) r p u -> COk (SInfixItem name False (Just location)) r p u
               CErr msg et ep u -> CErr msg et ep u
     [] -> CErr "unexpected end of input; expected value operator" tokens previous False
+
+cBacktickInfixItem :: ParseEnv -> [Token] -> [Token] -> CResult SInfixItem
+cBacktickInfixItem env tokens previous =
+  case tokens of
+    Token s sl sc _ _ : r1 ->
+      if eqString s "`"
+        then
+          let finishBacktick isCon name r2 p2 =
+                case r2 of
+                  Token closeText _ _ el ec : r3 ->
+                    if eqString closeText "`"
+                      then
+                        if isCon
+                          then COk (SInfixItem name True Nothing) r3 r2 True
+                          else case env of
+                            ParseEnv file _ _ _ owner pkg ->
+                              let loc = SourceSpan pkg owner file sl sc el ec
+                                  item = SInfixItem name False (Just loc)
+                               in seq loc (seq item (COk item r3 r2 True))
+                      else CErr ("unexpected " ++ (closeText ++ "; expected `")) r2 p2 True
+                  [] -> CErr "unexpected end of input; expected `" r2 p2 True
+           in case cIdentQualifiers env [] r1 tokens False of
+                (prefixes, rest, prev1, _) ->
+                  case cLowerIdent env rest prev1 of
+                    COk name r2 p2 _ ->
+                      let qn = case prefixes of [] -> name; _ -> qualifiedName prefixes name
+                       in seq qn (finishBacktick False qn r2 p2)
+                    CErr _ _ _ _ ->
+                      case cUpperLeaf env rest prev1 of
+                        COk name r2 p2 _ ->
+                          let qn = case prefixes of [] -> name; _ -> qualifiedName prefixes name
+                           in seq qn (finishBacktick True qn r2 p2)
+                        CErr msg et ep _ ->
+                          case rest of
+                            t : _ ->
+                              let w = tokenText t
+                               in if Set.member compareString w (reservedSetFor (peSyntax env))
+                                    then CErr ("unexpected reserved word " ++ w) rest prev1 True
+                                    else CErr msg et ep True
+                            [] -> CErr msg et ep True
+        else CErr ("unexpected " ++ (s ++ "; expected `")) tokens previous False
+    [] -> CErr "unexpected end of input; expected `" tokens previous False
+
+cInfixItem :: ParseEnv -> [Token] -> [Token] -> CResult SInfixItem
+cInfixItem env tokens previous =
+  case tokens of
+    Token s _ _ _ _ : _ ->
+      if isMlfHaskellSyntax (peSyntax env) && eqString s "`"
+        then cBacktickInfixItem env tokens previous
+        else cSymbolicInfixItem env tokens previous
+    [] -> cSymbolicInfixItem env tokens previous
+
+cNextInfixItem :: ParseEnv -> [Token] -> [Token] -> CResult SInfixItem
+cNextInfixItem env tokens previous =
+  case tokens of
+    Token s _ _ _ _ : _ ->
+      if isMlfHaskellSyntax (peSyntax env) && eqString s "`"
+        then cBacktickInfixItem env tokens previous
+        else cTry cSymbolicInfixItem env tokens previous
+    [] -> cTry cSymbolicInfixItem env tokens previous
 
 mlfInfixItem :: Parser SInfixItem
 mlfInfixItem = directToParser cInfixItem
@@ -5136,7 +5515,7 @@ findQualifierDot name i size =
 infixItemExpr :: SInfixItem -> SExpr
 infixItemExpr (SInfixItem name isCon span) =
   if isCon
-    then SConstructor name
+    then SConstructor (if eqString name ":" then ":" else sharedSourceName name)
     else case span of
       Nothing -> SVar name
       Just location -> SCallSite (operatorLeaf name) location (SVar name)
@@ -5329,15 +5708,15 @@ parenthesizeInfix value =
     SInfixChain _ (_ : _) -> SInfixChain value []
     _ -> value
 
-canStartInfixItem :: [Token] -> Bool
-canStartInfixItem tokens =
+canStartInfixItemFor :: SourceSyntax -> [Token] -> Bool
+canStartInfixItemFor syntax tokens =
   case tokens of
     [] -> False
     Token s _ _ _ _ : rest ->
       if closesExpression s
         then False
         else
-          if eqString s ":" || mlfValueOperator s
+          if eqString s ":" || mlfValueOperator s || (isMlfHaskellSyntax syntax && eqString s "`")
             then True
             else
               let len = stringLength s
@@ -5347,9 +5726,12 @@ canStartInfixItem tokens =
                       Token next _ _ _ _ : _ -> startsWithDot next
                       [] -> False
 
+canStartInfixItem :: [Token] -> Bool
+canStartInfixItem = canStartInfixItemFor SharedHaskellV1
+
 cFinishSurfaceInfix :: ParseEnv -> SExpr -> [Token] -> [Token] -> Bool -> CResult SExpr
 cFinishSurfaceInfix env first tokens previous used =
-  if not (canStartInfixItem tokens)
+  if not (canStartInfixItemFor (peSyntax env) tokens)
     then COk first tokens previous used
     else case cFlatInfixLoop first [] env tokens previous used of
       CErr msg et ep u -> CErr msg et ep u
@@ -5369,13 +5751,14 @@ cFlatInfixLoop ::
   Bool ->
   CResult SExpr
 cFlatInfixLoop first acc env cur curPrev used =
-  if not (canStartInfixItem cur)
+  if not (canStartInfixItemFor (peSyntax env) cur)
     then
       let rev = reverse acc
           res = buildInfixChain first rev
        in seq rev (seq res (COk res cur curPrev used))
-    else case cTry cInfixItem env cur curPrev of
-      CErr _ _ _ _ ->
+    else case cNextInfixItem env cur curPrev of
+      CErr msg et ep True -> CErr msg et ep True
+      CErr _ _ _ False ->
         let rev = reverse acc
             res = buildInfixChain first rev
          in seq rev (seq res (COk res cur curPrev used))
@@ -5391,7 +5774,7 @@ cFlatInfix env tokens previous =
   case cSignedOperand env tokens previous of
     CErr msg et ep u -> CErr msg et ep u
     COk first r1 p1 u1 ->
-      if not (canStartInfixItem r1)
+      if not (canStartInfixItemFor (peSyntax env) r1)
         then COk first r1 p1 u1
         else cFlatInfixLoop first [] env r1 p1 u1
 
@@ -5404,13 +5787,14 @@ cFlatInfixTailWithSection ::
   Bool ->
   CResult (Either SExpr SExpr)
 cFlatInfixTailWithSection first acc env tokens previous used =
-  if not (canStartInfixItem tokens)
+  if not (canStartInfixItemFor (peSyntax env) tokens)
     then
       let rev = reverse acc
           res = buildInfixChain first rev
        in seq rev (seq res (COk (Right res) tokens previous used))
-    else case cTry cInfixItem env tokens previous of
-      CErr _ _ _ _ ->
+    else case cNextInfixItem env tokens previous of
+      CErr msg et ep True -> CErr msg et ep True
+      CErr _ _ _ False ->
         let rev = reverse acc
             res = buildInfixChain first rev
          in seq rev (seq res (COk (Right res) tokens previous used))
@@ -5602,7 +5986,7 @@ cParenAtomChoices env tokens previous =
               else CErr ("unexpected " ++ (tokenText t ++ "; expected ,")) ts ps False
           [] -> CErr "unexpected end of input; expected ," ts ps False
       bareOp e ts ps =
-        case cInfixItem e ts ps of
+        case cSymbolicInfixItem e ts ps of
           CErr msg et ep _ -> CErr msg et ep False
           COk item r1 p1 _ ->
             case r1 of
@@ -5628,8 +6012,9 @@ cParenAtomChoices env tokens previous =
           [] -> CErr "unexpected end of input; expected -" ts ps False
       rightSection e ts ps =
         let parseSec =
-              case cTry cInfixItem e ts ps of
-                CErr msg et ep _ -> CErr msg et ep False
+              case cNextInfixItem e ts ps of
+                CErr msg et ep True -> CErr msg et ep True
+                CErr msg et ep False -> CErr msg et ep False
                 COk item r1 p1 _ ->
                   case cFlatInfix e r1 p1 of
                     CErr msg et ep _ -> CErr msg et ep True

@@ -65,7 +65,7 @@ target; its existing Core entry still runs the same sorted-list oracle and all
 276 distinct inputs. `test-framework` checks failure continuation, selection,
 inventory validation, JSON diagnostics and legacy adapters. The root `unit`
 group runs both the library and CLI contract checks in addition to the current
-747 Core checks, including first-declaration precedence for overlapping instances. The separately reviewed duplicate consolidation below accounts
+757 Core checks, including first-declaration precedence for overlapping instances. The separately reviewed duplicate consolidation below accounts
 for the reduction from the original 686 to 684 checks; the guards amendment adds
 55 checks and eight interpreter/LLVM runtime rows. These cover first-match
 selection, skipped guards and results, contextual `otherwise`, pattern scope,
@@ -74,9 +74,12 @@ independently checked target round trips. The inventory additions are transcribe
 from the authored assertions in `Tests.Guards`, without changing existing oracles.
 Subsequently, `#589` Phase S2-A retired legacy braced/layout `if { | ... }` / `if | ...`
 guards from `mlf-haskell-v1`, narrowing `core/guards` to 41 checks (734 named Core
-actions across `core-crates`/`core-solver`/`core-language`/`core-modules`, plus 13
-`core/substring-adapter` checks = 747 total Core checks) while preserving all eight
-`backends/guards` runtime rows and expected outputs unchanged.
+actions, 747 total Core checks) while preserving all eight `backends/guards`
+runtime rows and expected outputs unchanged; `#584` M2-B then added 10 Core
+checks (`core/surface-syntax` +7, `core/do-notation` +3) for optional `where`,
+backtick infix, general sections, and lazy `~pat` semantics, bringing the
+inventory to 744 named Core actions plus 13 `core/substring-adapter` checks =
+757 total Core checks.
 
 The current [Core descriptor contract](golden/core-registry-contract.json)
 records the public IDs, labels, families and discovery order, independently of
@@ -122,7 +125,7 @@ projection. It then checks the disjoint family union and combines only validated
 completed-event bodies. Only the full `unit` campaign produces a full aggregate
 `core.coverage.jsonl` and `core.families.jsonl`; an explicit selection of all Core
 families remains partial. The aggregate is revalidated against the reviewed
-747-check golden inventory and binds all child receipts rather than claiming a
+757-check golden inventory and binds all child receipts rather than claiming a
 single Core binary.
 
 `verification.json` retains every physical binary in `prepared_suite_targets`,
@@ -205,7 +208,7 @@ wrapper chooses 4 for port on hosts with at most 8 GiB RAM, while preserving the
 
 | Root group | MLF entry | Preserved coverage |
 | --- | --- | --- |
-| unit | CoreCratesMain, CoreSolverMain, CoreLanguageMain, CoreModulesMain, Figure12SuiteMain, HarnessMain, TestFrameworkMain, RegexMain | framework API/CLI contracts; 747 compiler checks; 6712 Algorithm W cases represented by 6703 executions; annotations, crate resolution, SCC queries and codegen caching, POSIX/Windows crate paths and native cache commands, indexed optimizer and legacy differential checks; all 43 Figure 12 labels with 41 distinct executions and 36 controls; 73 benchmark/bootstrap/release/cache harness observations including three cache regression families; 56 regex actions |
+| unit | CoreCratesMain, CoreSolverMain, CoreLanguageMain, CoreModulesMain, Figure12SuiteMain, HarnessMain, TestFrameworkMain, RegexMain | framework API/CLI contracts; 757 compiler checks; 6712 Algorithm W cases represented by 6703 executions; annotations, crate resolution, SCC queries and codegen caching, POSIX/Windows crate paths and native cache commands, indexed optimizer and legacy differential checks; all 43 Figure 12 labels with 41 distinct executions and 36 controls; 73 benchmark/bootstrap/release/cache harness observations including three cache regression families; 56 regex actions |
 | packages | PackagesMain | 79 completed cases: 22 resolver checks; 29 compiler integration cases, including native PGO isolation, shared cache survival, corruption recovery and source invalidation; 28 checked-release cases covering source-free builds, relocation, shared dependencies, compatibility, pins, damaged artifacts, GitHub fetching, offline cache repair and packed asset validation; target dependency/instance selection; scheduler diamond and variant deduplication, jobs 1/2/4 equivalence, concurrent cache publication, failure recovery, empty graphs and target-name collisions; 22 native runner lifecycle and protocol checks |
 | backends | BackendSuiteMain | 541 fixtures and 599 execution rows on interpreter and LLVM, compact-GC layout |
 | port | PortMain, ReferencesMain | 25 LLVM fixtures with compact-GC, six reference programs, generated inference input equality |
@@ -650,7 +653,11 @@ source as a type-only `XBot` positive in both module and separately linked crate
 checks. It never enters the runtime program inventory. The subsequent qualified cross-module fixture adds two checks, bringing the
 earlier reviewed Core inventory to 742 cases; the separately reviewed canonical
 cutover above brought the inventory to 746. Registering the ordered instance-overlap
-diagnostic adds one Core Language check, for a total of 747.
+diagnostic and `#589` Phase S2-A's narrowing of `core/guards` to 41 checks left
+the inventory at 747 total Core checks (734 named Core actions plus 13
+`core/substring-adapter` checks); `#584` M2-B then added 10 surface/do checks
+(`core/surface-syntax` +7, `core/do-notation` +3) for a current total of 757
+(744 named Core actions plus 13 `core/substring-adapter` checks).
 `tests/recursive-inference/RecursiveInventoryDiscovery.emlf` checks actual
 retained test lists against registry/catalog labels and partition totals without
 executing native or other test actions.
