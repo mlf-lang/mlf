@@ -21,6 +21,7 @@ module Bootstrap.CrateSession
     runCheckedFile,
     runCheckedPlan,
     runCheckedArtifacts,
+    loadInstalledObjects,
     ReusePolicy (..),
     reusePolicy,
     ObservationRules (..),
@@ -79,6 +80,7 @@ module Bootstrap.CrateSession
     compileInSessionWithMode,
     compileForEmit,
     canonicalTargetPath,
+    separateWriters,
     sameTargetName,
     sessionObjects,
     QueryStorage (..),
@@ -2226,6 +2228,23 @@ distinctTargets windows left right = do
         then ioReturn False
         else apartFrom reserved destinations
 
+-- Check each writer (including its staging name) against all other
+-- writers and inputs before starting an installed native emission.
+separateWriters writers inputs = do
+  windows <- outputWindows
+  compiler <- getExecutablePath
+  let check remaining = case remaining of
+        [] -> ioReturn True
+        path : rest -> do
+          target <- coldTargetPath windows path
+          file <- plainOrAbsent target
+          case file of
+            Left _ -> ioReturn False
+            Right _ -> do
+              separate <- distinctTargets windows [path] (compiler : append rest inputs)
+              if separate then check rest else ioReturn False
+  check writers
+
 -- Checked publication only writes suffixed files, never the bare PREFIX.
 -- Callers legitimately place a sibling directory (e.g. PREFIX/inference-cache)
 -- or an emitted object at bare PREFIX alongside PREFIX.{mlfco,mlfci,lock}.
@@ -2671,14 +2690,7 @@ pruneCheckedProjections
       CrateEntry _ main ->
         if null instances
           then
-            let candidates (_, fragment, ids) = case (ids, Open.bindings fragment, Open.body fragment) of
-                  ([i], [(name, ty)], XLet binder (XProjection _ _) _) ->
-                    if X.equalName binder name && null (Artifact.entrySignatures "" [(X.nameHint name, ty)])
-                      then Just (V.toInt i, X.nameHint name)
-                      else Nothing
-                  _ -> Nothing
-                projections = mapMaybe candidates fragments
-                visible =
+            let visible =
                   concatMap
                     ( \part -> case Crate.compilationExports part of
                         Right exports -> Set.toList (Modules.visible exports)
@@ -2687,37 +2699,92 @@ pruneCheckedProjections
                     modules
                 root entity = case Modules.termId terms entity of Right i -> Just (V.toInt i); Left _ -> Nothing
                 roots = IS.fromList (V.toInt main : mapMaybe root visible)
-                references =
-                  Set.fromList
-                    compareString
-                    ( concatMap
-                        ( \(_, f, _) ->
-                            map (compose X.nameHint fst) (Open.parameters f)
-                        )
-                        fragments
-                    )
-                removable =
-                  IS.fromList
-                    ( map
-                        fst
-                        ( filter
-                            ( \(i, name) ->
-                                not (IS.member i roots) && not (Set.member compareString name references)
-                            )
-                            projections
-                        )
-                    )
-             in if null projections
-                  then fragments
-                  else
-                    filter
-                      ( \(_, _, ids) -> case ids of
-                          [i] -> not (IS.member (V.toInt i) removable)
-                          _ -> True
-                      )
-                      fragments
+             in pruneProjections (\i -> IS.member (V.toInt i) roots) fragments
           else fragments
       _ -> fragments
+
+pruneProjections public fragments =
+  let candidate (_, fragment, ids) = case (ids, Open.bindings fragment, Open.body fragment) of
+        ([i], [(name, ty)], XLet binder (XProjection _ _) _) ->
+          X.equalName binder name && null (Artifact.entrySignatures "" [(X.nameHint name, ty)]) &&
+          not (public i) && not (Set.member compareString (X.nameHint name) references)
+        _ -> False
+      references = Set.fromList compareString
+        (concatMap (\(_, f, _) -> map (compose X.nameHint fst) (Open.parameters f)) fragments)
+   in filter (\f -> not (candidate f)) fragments
+
+-- Installed native links own a fresh, complete inventory. These transient
+-- objects must never become downstream source interfaces or disk images.
+-- A resolver row binds both locations and both physical digests.
+loadInstalledObjects witness root inputs = AP.attempt (do
+  let resolve (item@(ArtifactGraph.Installed name path _ _ _),file,pin) = do
+        let n = stringLength path
+        ensure (n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci" &&
+                eqString file (Artifact.objectPath path) && AM.validDigest pin) "installed object location"
+        Right (item,if eqString name Artifact.builtinCrateIdentity then Nothing else Just file)
+      closure (_,_,iface,_) = iface
+      binding (name,ty) = (X.nameHint name,Separate.normalType ty)
+      keys (_,_,iface,originals) = case originals of
+        Nothing -> map fst (Artifact.crateBindings iface)
+        Just (flags,_) -> map fst flags
+  locations <- AP.need (traverseEither resolve inputs)
+  budget <- AP.need (AT.start W.defaultLimits 268435456)
+  rows <- ArtifactGraph.loadOriginals budget witness locations >>= AP.need
+  rootName <- AP.need (case reverse rows of
+    (path,_,iface,Just _) : _ -> do
+      ensure (eqString path root) "installed artifact root"
+      Right (Artifact.crateId iface)
+    _ -> Left "missing installed artifact root")
+  let views = map closure rows
+      names = concatMap keys rows
+      domain = Set.fromList compareString names
+      certify f = do
+        let ps = map (compose X.nameHint fst) (Open.parameters f)
+        ensure (length ps == Set.size (Set.fromList compareString ps) &&
+                all (\key -> Set.member compareString key domain) ps) "installed artifact parameter keys"
+      before ((path,_,view,originals),(_,file,pin)) = case originals of
+        Nothing -> do
+          real <- canonicalPath file
+          AP.need (ensure (eqString file real) "artifact graph noncanonical path")
+          builtin <- Artifact.readPinnedObjectWithInterfaces [] file pin view >>= AP.need
+          ioReturn (Left builtin)
+        Just (flags,fs) -> do
+          AP.need (ensure (eqString (Artifact.crateObjectFingerprint view) pin) "installed object pin")
+          AP.need (mapM_ certify fs)
+          ioReturn (Right (flags,fs))
+  ordered <- AP.need (Artifact.dependencyClosure (Artifact.interfaceMap views) [] [] [rootName])
+  AP.need (ensure (length ordered == length rows) "unused installed package")
+  AP.need (ensure (Set.size domain == length names) "duplicate installed artifact key")
+  -- Complete the entire closure, including the legacy Prelude object,
+  -- before allowing a projection to replace a call or disappear.
+  let collect f acc x = do
+        value <- f x
+        let next = value : acc
+        seq next (ioReturn next)
+  verified <- foldM (collect before) [] (zip rows inputs)
+  let materialize ((path,bytes,view,_),result) = do
+        object <- case result of
+          Left builtin -> ioReturn builtin
+          Right (flags,fs) -> do
+            let Artifact.CrateInterface pkg deps ms es reach ds cs instances ls _ entry _ _ front = view
+                exposed = Set.fromList compareString (map fst (Artifact.crateBindings view))
+                tag f =
+                  let owned = map (compose X.nameHint fst) (Open.bindings f)
+                   in (Separate.compactOpenGroupName pkg owned,f,owned)
+                simple = simplifyCheckedProjections (map tag fs)
+                kept = if eqString entry "" || not (null instances) then simple
+                       else pruneProjections (\key -> Set.member compareString key exposed) simple
+                definitions = concatMap (\(_,f,_) -> map binding (Open.bindings f)) kept
+                selected = Set.fromList compareString (map fst definitions)
+                protection = filter (\row -> Set.member compareString (fst row) selected) flags
+                full = Artifact.CrateInterface pkg deps ms es reach ds cs instances ls definitions entry "pending" protection front
+            AP.need (Artifact.validateInterface full)
+            AP.need (ensure (eqString (Artifact.semanticFingerprint view) (Artifact.semanticFingerprint full))
+                     "installed link changed the public interface")
+            Artifact.makeTransientOpenObject full [] (map (\(key,f,_) -> (key,f)) kept) >>= AP.need
+        ioReturn (path,bytes,object)
+  objects <- foldM (collect materialize) [] (zip rows (reverse verified))
+  ioReturn (reverse objects))
 
 graphInterface spec rows prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances ownEntry reachByModule _) fragments contracts = do
   let modules = map Crate.compilationName resolved

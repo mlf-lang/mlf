@@ -664,6 +664,95 @@ A.seed
 """
 
 
+def installed_links(scratch, compiler):
+    """The old reader supplies the code generation oracle for the same sources."""
+    work = (scratch / 'installed').resolve()
+    work.mkdir()
+
+    def pack(fields):
+        return ''.join(f'{len(str(f))}:{f}' for f in fields)
+
+    def write(name, text):
+        file = work / name
+        file.write_text(text, encoding='utf-8')
+        return file
+
+    def invoke(*args, error=None):
+        p = subprocess.run([compiler, 'build', '--emit', *args], cwd=work,
+                           capture_output=True, timeout=120)
+        ok = (p.returncode == 0 and not p.stderr if error is None else
+              p.returncode == 1 and not p.stdout and error in p.stderr)
+        tools.require(ok, f'installed {args}: {p.returncode} {p.stderr[:512]!r}')
+        return p.stdout
+
+    def package(name, body, deps, entry=''):
+        exports = 'main' if entry else 'seed'
+        source = write(name + '.emlf', f'module {name} ({exports}) where\n{body}\n')
+        identity = f'sample-{name}/1.0.0/' + ('app' if entry else 'library')
+        spec = write(name + '.spec', pack(['MLF-CRATE-1', identity, entry, 'false',
+                                          pack([pack([name, source])]), pack(deps),
+                                          work / (name + '-cache'), work / 'builtin']))
+        return identity, source, spec
+
+    def row(identity, key, deps=()):
+        ci, co = [work / (key + ext) for ext in ('.mlfci', '.mlfco')]
+        implicit = '' if key == 'builtin' else work / 'builtin.mlfci'
+        installed = pack([identity, ci, tools.sha(ci), pack(deps), implicit])
+        return pack([installed, co, tools.sha(co)])
+
+    def program(label, *options):
+        path = work / (label + '.o')
+        ir = invoke('llvm', '--interface', main, *options)
+        invoke('object', '--object', path, '--interface', main, *options)
+        tools.require(ir and path.stat().st_size, 'missing program output')
+        return digest(ir).decode(), tools.sha(path)
+
+    api, main = work / 'Api.mlfci', work / 'Main.mlfci'
+    lib, a, first = package('Api', 'hidden x = x\nseed :: Int\nseed = hidden 42', [])
+    # Keep the projection and its use in different original groups.
+    app, b, last = package('Main', '''import MLF.Primitive
+import Api (seed)
+choose a b c = b
+value = choose 1 seed 3
+main :: IO ()
+main = printInt value''', [api], 'Main')
+    steps = write('steps', pack(['MLF-CRATE-PLAN-1', pack([pack([first, work / 'Api'])])]))
+    build = ['--steps', steps, last, '-o', work / 'Main']
+    invoke('checked', '--no-incremental', *build)
+    expected = program('old')
+    invoke('checked-artifacts', '--no-incremental', '--verify-artifacts', *build)
+    for path in (a, b, first, last, steps):
+        path.unlink()
+    tools.require(not list(work.glob('*.queries')), 'unexpected queries')
+    rows = [row('mlf:builtin-shared-haskell-v1:16', 'builtin'), row(lib, 'Api'),
+            row(app, 'Main', [api])]
+    plan = write('link.plan', pack(['MLF-CRATE-LINK-1', pack(rows)]))
+    tools.require(expected == program('new', '--installed', plan), 'installed program differs')
+    invoke('llvm', '--interface', api, '--installed', plan, error=b'installed artifact root')
+    bad = write('stale.plan', pack(['MLF-CRATE-LINK-1', pack([*rows[:-1], rows[-1][:-64] + '0' * 64])]))
+    invoke('llvm', '--interface', main, '--installed', bad, error=b'installed object pin')
+
+    library = write('lib.plan', pack(['MLF-CRATE-LINK-1', pack(rows[:-1])]))
+    request = dict(format='mlf-native-request-v1', kind='library', identity='b' * 64,
+                   contract='contract.json')
+    args = ['library-llvm', api, '--installed', library, '--native-request']
+    malformed = write('invalid.json', json.dumps(dict(request, checked_closure=[])))
+    invoke(*args, malformed, error=b'expected installed proof object')
+    valid = write('valid.json', json.dumps(request))
+    before = tools.sha(api)
+    alias = work / 'contract.json.new'
+    alias.hardlink_to(api)
+    invoke(*args, valid, error=b'installed output overlaps')
+    tools.require(alias.samefile(api) and tools.sha(api) == before and not (work / 'contract.json').exists(),
+                  'failed link modified a checked input or published a contract')
+    alias.unlink()
+    llvm = invoke(*args, valid)
+    contract = json.loads((work / 'contract.json').read_bytes())
+    tools.require(llvm and contract['status'] == 'eligible' and contract['crate_id'] == lib,
+                  'missing installed provider contract')
+    return dict(llvm=expected[0], object=expected[1], library=digest(llvm).decode())
+
+
 def graph_artifacts(output, scratch, compiler, binaries):
     """Feed real checked-artifacts pairs to fresh independent readers."""
     base = scratch / 'graph'
@@ -1051,6 +1140,7 @@ def main():
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)
         results['plan'] = checked_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
+        results['installed'] = installed_links(Path(directory), receipt.parent / 'bin/emlf')
         results['graph'] = graph_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
         tools.require(images == {n: tools.sha(p) for n, p in binaries.items()}, 'changed fixture')
     authenticate_build(receipt, receipt.parent / 'bin', ROOT)

@@ -8,12 +8,13 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module MLF.PlanBuild (run, runDag, objectCommand, objectCommandWith) where
+module MLF.PlanBuild (run, runDag, installedLLVM, installedNative, objectCommand, objectCommandWith) where
 
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Host as Host
+import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Std as S
@@ -272,7 +273,8 @@ isPlanValueOption option =
       "--native-request",
       "--closure-report",
       "--cache",
-      "--interface"
+      "--interface",
+      "--installed"
     ]
 
 isReservedPlanIncrementalFlag :: String -> Bool
@@ -340,6 +342,14 @@ runEmitLibrary hookNoInc seenInArgs retainObjects pendingSlot session fullArgs r
   case stripPlanNoIncremental seenInArgs rest of
     Left message -> ioReturn (Left message)
     Right (cliNoInc, cleanRest) -> case cleanRest of
+      [metadata, "--installed", plan, "--native-request", request] ->
+        if cliNoInc
+          then unsupportedCommand fullArgs
+          else do
+            _ <- ioBind (Session.resolveIncrementalMode hookNoInc False) requireResult
+            chunks <- installedNative Native.installedLibrary metadata plan request output Nothing
+            writeOutputChunks output chunks
+            ioReturn (Right ())
       [metadataFile, "--native-request", request] ->
         if cliNoInc
           then unsupportedCommand fullArgs
@@ -365,8 +375,31 @@ runEmitLibrary hookNoInc seenInArgs retainObjects pendingSlot session fullArgs r
             _ -> unsupportedCommand fullArgs
       _ -> unsupportedCommand fullArgs
 
+-- This consumer has no spec, source compiler, or incremental store.
+installed plan metadata =
+  ioBind (B.installedClosure (\() -> S.mapOptional S.fst Prepared.cratePrelude) plan metadata) requireResult
+
+installedLLVM plan metadata output = do
+  closure <- installed plan metadata
+  if eqString output "" then ioReturn () else Native.protectOutputs [output] (plan : B.installationFiles closure)
+  (checked, strictRows, newtypeRows) <- requireResult (B.linkInstallation closure)
+  _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
+  requireResult (LLVM.emitCheckedChunksWithFacts strictRows newtypeRows False checked)
+
+installedNative emit metadata plan request output target = do
+  closure <- installed plan metadata
+  emit closure plan request output target
+
 runEmitLLVMInterface :: [String] -> [String] -> String -> IO (Either String ())
 runEmitLLVMInterface fullArgs rest output = case rest of
+  [metadata, "--installed", plan] -> do
+    chunks <- installedLLVM plan metadata output
+    writeOutputChunks output chunks
+    ioReturn (Right ())
+  [metadata, "--installed", plan, "--native-request", request] -> do
+    chunks <- installedNative Native.installedProgram metadata plan request output Nothing
+    writeOutputChunks output chunks
+    ioReturn (Right ())
   [metadataFile, "--native-request", request] -> do
     (plan, report) <- Native.programRequest request
     chunks <- Native.emitFile plan report metadataFile
@@ -541,6 +574,10 @@ emitObjectStage cliNoInc mode target retain pending session steps verify library
           Nothing -> ioReturn supplied
           Just (report, metadata, rows) -> Native.recordedLibraryProof report metadata rows supplied providers tables
         emit identity contract proof providers unfoldingsOut tables
+      native emit metadata plan request = do
+        O.require (S.not cliNoInc && S.not verify && S.isNothing steps) "invalid installed object arguments"
+        _ <- installedNative emit metadata plan request output (Just target)
+        ioReturn ()
       protectClosure extra rows =
         Native.protectObject output (S.append extra (S.concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
       fromDisk metadata cache report = do
@@ -576,6 +613,8 @@ emitObjectStage cliNoInc mode target retain pending session steps verify library
         then case args of
           [spec, "-o", prefix, "--native-request", request] -> librarySpec spec prefix request Nothing
           [spec, "-o", prefix, "--native-request", request, "--closure-report", report] -> librarySpec spec prefix request (Just report)
+          [metadata, "--installed", plan, "--native-request", request] ->
+            native Native.installedLibrary metadata plan request
           [metadata, "--native-request", request] -> do
             O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
             Native.protectObject output [metadata, request]
@@ -583,6 +622,14 @@ emitObjectStage cliNoInc mode target retain pending session steps verify library
             libraryOutput (Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output (CrateCodegen.loadNativeFileSnapshot metadata)) parsed Nothing
           _ -> invalid
         else case args of
+          ["--interface", metadata, "--installed", plan, "--native-request", request] ->
+            native Native.installedProgram metadata plan request
+          ["--interface", metadata, "--installed", plan] -> do
+            O.require (S.not cliNoInc && S.not verify && S.isNothing steps) "invalid installed object arguments"
+            closure <- installed plan metadata
+            Native.protectOutputs [output] (plan : B.installationFiles closure)
+            (checked, strictRows, newtypeRows) <- requireResult (B.linkInstallation closure)
+            publish checked strictRows newtypeRows Session.compilerImageDigest Nothing Nothing
           ["--interface", metadata] -> do
             O.require (S.not cliNoInc) "--no-incremental is only valid when compiling from a crate spec"
             fromDisk metadata Nothing Nothing

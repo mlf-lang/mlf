@@ -173,7 +173,7 @@ dependency graph, module reach, re-exports, declarations and binding
 contracts. These checks establish interface consistency for downstream
 inference. They cannot recover the intent of missing source. They grant
 no object or link qualification. Keep the default format for incremental
-checking, linking and release consumers.
+checking and release consumers.
 
 The opt-in writer keeps the version 3 interface header. Its version 4
 object has a second block for import selections and original checking
@@ -196,6 +196,49 @@ pair. If that replacement fails, the writer attempts to restore the previous
 object and reports the staging path if recovery fails. A failure during
 cleanup, reporting or unlock after commit can leave a new pair on disk.
 The plan stops on error. Earlier successful steps remain committed.
+
+### Linking installed typed pairs
+
+Use a separate link plan for a complete installation. For example, a
+program and its libraries can be compiled in separate processes after
+removing the sources, crate specs and query store.
+
+```sh
+emlf build --emit llvm --interface MAIN.mlfci --installed MAIN.plan
+emlf build --emit object --object MAIN.o --interface MAIN.mlfci --installed MAIN.plan
+emlf build --emit library-llvm LIB.mlfci --installed LIB.plan --native-request LIB.json
+emlf build --emit library-object --object LIB.o LIB.mlfci --installed LIB.plan --native-request LIB.json
+```
+
+Use the length-prefixed encoding above. A plan has two fields,
+`MLF-CRATE-LINK-1` and a list of rows. Each row contains the entire
+version 2 installed interface row as one field, the canonical absolute
+path of the sibling `.mlfco`, and the lowercase SHA-256 of that file.
+Include the builtin object whenever the graph imports the builtin.
+Use a dependency-first order with exactly the requested closure and the
+requested interface last. Give the same canonical path on the command
+line. The resolver supplies trusted digests for both files on each call.
+
+Each process rechecks the closure before simplifying projections. The
+in-memory link view includes private definitions needed to distinguish
+local bindings from external references. It adds no source imports and
+never replaces a published interface. Rewrites require a fresh type
+check and unchanged binding names and types.
+
+Append `--native-request FILE` to either program command to use pinned
+providers. The usual target, ABI, native object and optional unfolding
+table checks apply. A checked fallback must match the resolver's object
+path and digest. A failed native pin still reserves its declared input
+path against output writes. Keep reports, tables, objects and their
+staging files separate from each other and all inputs. Keep the files
+stable during a call. The plan provides no cross-process validation cache.
+
+Use this opt-in path only with a fixed set of implementations. It keeps
+the existing native ABI. Factory contracts and optional unfolding tables
+can include private helpers. A change to a private helper can therefore
+require downstream native code to be rebuilt. The default checked and
+incremental builds must not use these outputs as proof that another
+module can reuse code after a private change.
 
 ### Recovering a checked output prefix
 

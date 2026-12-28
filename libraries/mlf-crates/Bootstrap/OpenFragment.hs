@@ -20,6 +20,7 @@ module Bootstrap.OpenFragment
     parameterInventory,
     withParameterInventory,
     environmentFrom,
+    environmentFromChecks,
     checkClosedIn,
     declarations,
     dataEnvironment,
@@ -138,12 +139,21 @@ selectedEnvironment values encoded = do
   (env, proof) <- Checked.selectedContext checks
   Right (Environment (map Checked.checkedDeclaration checks) env proof encoded (ParameterInventory M.empty))
 
+-- The object index selects immutable checks by ordinal. Derive the
+-- fingerprint from those same declarations and validate the selected
+-- kinds together, even when other vectors use the same checks.
+environmentFromChecks :: [Checked.DeclarationCheck] -> Either String Environment
+environmentFromChecks checks =
+  let entry c = (c, framedDeclaration (Checked.checkedDeclaration c))
+   in environmentEntries (map entry checks)
+
+environmentEntries values = selectedEnvironment values (Separate.encodingConcat (map snd values))
+
 environmentFrom (DeclarationInventory table) ds =
   let select d = case M.lookup compareString (D.datatypeName d) table of
         Just item -> if E.eqDataDecl (Checked.checkedDeclaration (fst item)) d then item else declarationEntry d
         Nothing -> declarationEntry d
-      values = map select ds
-   in selectedEnvironment values (Separate.encodingConcat (map snd values))
+   in environmentEntries (map select ds)
 
 -- An imported scheme can occur in many overlapping candidate scopes. Its
 -- parameter record has one fragment-local field (the binder ID) and a suffix

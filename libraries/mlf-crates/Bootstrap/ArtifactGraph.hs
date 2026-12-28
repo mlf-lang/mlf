@@ -13,7 +13,7 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Installed (..), installed, loadInterfaces, loadObjects, Provider, interface, dependency, edge, checked, readGraph,
+    Installed (..), installed, loadInterfaces, loadObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
     Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
 where
 
@@ -38,6 +38,8 @@ import qualified Bootstrap.NameEncoding as Encoding
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.X.Check as Check
+import qualified Bootstrap.X.Syntax as X
+import qualified Bootstrap.OpenFragment as Open
 import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
@@ -332,7 +334,9 @@ admit index name co direct providers resolved pending = do
   -- index. Qualify that same object independently, including unused slots.
   pair <- case index of
     Right _ -> ioReturn checked
-    Left (children,all) -> admitObject children all iface metadata object
+    Left (children,all) -> do
+      (verified,_) <- admitObject children all iface metadata object
+      ioReturn verified
   ioReturn (iface,summary,pair)
 
 symbolOf port = case port of
@@ -630,12 +634,22 @@ installed raw = do
 -- provider pins and the contracts that a downstream source may request.
 -- Nothing here has checked (or even read) a provider's object.
 loadInterfaces budget witness inputs =
-  let retain _ row = row
+  let retain _ row _ = Right row
    in loadInstalled budget witness retain False (map (\row -> (row,Nothing)) inputs)
 
 -- A separate, explicit object qualification. The resolver supplies all
 -- object locations. No implicit read of a sibling of a candidate path.
-loadObjects budget witness = loadInstalled budget witness (\provider _ -> provider) True
+loadObjects budget witness = loadInstalled budget witness (\provider _ _ -> Right provider) True
+
+-- Preserve the full body inventory only for a native consumer. Do not
+-- expose private names to downstream source or admit them as offers.
+loadOriginals budget witness =
+  let retain _ (path,bytes,iface,_,_) originals = case originals of
+        Nothing -> Right (path,bytes,iface,Nothing)
+        Just result -> do
+          ready <- result
+          Right (path,bytes,iface,Just ready)
+   in loadInstalled budget witness retain True
 
 loadInstalled budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
@@ -684,10 +698,10 @@ loadInstalled budget witness retain objects inputs = AP.attempt (do
                 verified <- admitObject direct providers view metadata object
                 ioReturn (Just verified)
             ioReturn (view,dependencies,Just summary,Admitted summary,result)
-        provider <- complete direct path pin iface result access
+        provider <- complete direct path pin iface (mapOptional fst result) access
         let ready = M.insert compareString name provider done
             locations = M.insert compareString path provider seen
-            row = retain provider (path,bytes,iface,dependencies,summary)
+        row <- AP.need (retain provider (path,bytes,iface,dependencies,summary) (mapOptional snd result))
         seq ready (seq locations (walk locations ready (row : acc) rest))
       paths seen files = case files of
         [] -> ioReturn ()
@@ -1122,7 +1136,7 @@ admitObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edges 
           Right () -> True
           Left _ -> False
         AG.Program _ -> False
-  projection <- AP.need (Index.replay permitted index layouts local supplied)
+  (projection,fragments) <- AP.need (Index.replay permitted index layouts local supplied)
   let bodies = Final.bodies projection
       define (AG.Body root ps _ _) = AM.Definition root ps
   bindings <- AP.need (traverseEither match (mapIndexed (,) bodies))
@@ -1134,4 +1148,30 @@ admitObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edges 
       shape = AP.Identity pkg dependencies scopes blocks (map define bodies)
   AP.need (checkImports pkg (map supply direct) (map supply providers) reach scopes blocks allowed)
   (checked,_) <- AA.readIndexed Nothing layouts edges projection shape (map (environment access) parts) (Right metered) >>= AP.need
-  ioReturn checked
+  ioReturn (checked,linkBindings pkg bindings fragments)
+
+-- A private ordinal is local to its owner. Before a native link uses a
+-- name as a global key, require the canonical encoding of that owner's
+-- value. Shared and entry keys were reconstructed by objectDefinitions.
+linkBindings pkg bindings fragments = do
+  let binding ((AG.Body root _ _ _,member),(name,_)) = do
+        let key = X.nameHint name
+        flag <- case member of
+          AO.Shared _ (AO.Scheme _ protected) -> Right protected
+          AO.Entry _ protected -> Right protected
+          AO.Private _ _ _ protected -> do
+            entity <- original pkg "module_c1_" key
+            let AO.Owner _ owner = AG.rootOwner root
+                value = case Modules.role entity of
+                  Modules.Value -> True
+                  Modules.FieldSelector _ -> True
+                  _ -> False
+            ensure (value && eqString (Modules.owner entity) owner &&
+                    not (eqString (Modules.spelling entity) "<crate-entry>")) "artifact private binding owner"
+            Right protected
+          _ -> Left "artifact link binding"
+        Right (key,flag)
+      owned = concatMap Open.bindings fragments
+  ensure (length bindings == length owned) "artifact link inventory"
+  protection <- traverseEither binding (zip bindings owned)
+  Right (protection,fragments)
