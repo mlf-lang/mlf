@@ -15,7 +15,7 @@
 module Bootstrap.ArtifactOwners
   ( Owner (..), Key (..), Support (..), Symbol (..), Port (..),
     Contract (..), Member (..), Scope (..), Block (..), Reference (..),
-    Inventory, assemble, project, resolve, entry, exact, matchBinders,
+    Inventory, assemble, validatePorts, project, resolve, entry, exact, matchBinders,
     compareOwner, compareSymbol, origin, valueCount, hasBinding, resolveValue,
   )
 where
@@ -277,6 +277,18 @@ addMember owner (Surface _ own) (Building (Locals slots shared root) names) memb
         Exposed (Key _ entity) -> addName names (F.space entity,F.spelling entity)
         Restricted _ -> Right names
       Right (Building (Locals slots (M.insert compareSymbol symbol contract shared) root) next)
+
+-- Interface-only reads have no local slots or body inventory. Still
+-- enforce the same namespaces and contract kinds at the defining owner.
+validatePorts owner rows = do
+  surface <- foldEither addPort (Surface M.empty Set.empty) (map fst rows)
+  let check seen (port,contract) =
+        let symbol = symbolOf port
+         in if compareOwner owner (origin symbol) == 0
+              then addMember owner surface seen (Shared symbol contract)
+              else Right seen
+  _ <- foldEither check (Building (Locals I.empty M.empty Nothing) Set.empty) rows
+  Right ()
 
 data Region = Region !Locals !Surface
 data PackageValues = PackageValues !Int !(Maybe (Owner,Contract))

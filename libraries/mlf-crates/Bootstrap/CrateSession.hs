@@ -225,10 +225,15 @@ data ReusePolicy = Ordinary | TryGeneration
 
 -- Only checked-only jobs discard the in-memory object. The legacy native
 -- and link paths still need their original, pruned package.
-data StepPolicy = ForEmit | CheckOnly | CheckedArtifacts Bool (() -> Maybe Builtin.PreparedPrelude) (STArray IOWorld (Map String Publication)) (STArray IOWorld (Map String (ByteArray,String,String)))
+data StepPolicy = ForEmit | CheckOnly | CheckedArtifacts Bool (() -> Maybe Builtin.PreparedPrelude) (STArray IOWorld Publications) (STArray IOWorld (Map String (ByteArray,String,String)))
 
 -- Only the successful private staging path can supply this value. Keep
 -- its dependency pins separate from ordinary retained interface metadata.
+-- Version 2 is closed over the resolver catalogue and local outputs.
+-- Carry discovery failures to the normal dependency diagnostic position,
+-- so a bad source in the first step still wins.
+data Publications = Publications Bool (Map String Publication) (Maybe String)
+
 data Publication = Publication ByteArray Artifact.CrateInterface [AM.Dependency] !(Maybe ArtifactGraph.Summary)
 
 -- A fresh checked-only step publishes metadata. Its caller cannot ask for
@@ -1631,10 +1636,11 @@ runCheckedPlan mode verifyAll install plan file prefix = do
 
 -- This opt-in command never imports a caller's retained session or exposes
 -- its publication table. Each step keeps the current graph checks and can
--- use only exact images of previous successful steps, or legacy imports.
+-- use only exact images of previous successful steps and the selected
+-- plan's installed inputs. Version 1 also accepts legacy imports.
 runCheckedArtifacts :: Bool -> (() -> Maybe Builtin.PreparedPrelude) -> (String -> IO (Either String String)) -> Maybe String -> String -> String -> IO (Either String ())
 runCheckedArtifacts audit witness install plan file prefix = do
-  published <- stToIO (newSTArray 1 M.empty)
+  published <- stToIO (newSTArray 1 (Publications False M.empty Nothing))
   memo <- stToIO (newSTArray 1 M.empty)
   let policy = CheckedArtifacts audit witness published memo
   loaded <- case plan of
@@ -1688,10 +1694,10 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
-      decoded <- readPlanEntries path
+      decoded <- readPlanEntries policy path
       case decoded of
         Left message -> ioReturn (Left message)
-        Right entries ->
+        Right (inputs,entries) ->
           prepareOutputs
             mode
             (append roots (map (\(Step _ prefix) -> prefix) entries))
@@ -1703,12 +1709,38 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
                     else compilerImageDigest
                 prelude <- Artifact.newPlanPrelude
                 receipts <- stToIO (newSTArray 1 M.empty)
-                loaded <- loadPlanEntries guard [path] policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
+                loaded <- loadPlanEntries guard (path : inputs) policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
                 ioReturn (mapEither (\session -> (session, guard)) loaded)
             )
 
-readPlanEntries :: String -> IO (Either String [Step])
-readPlanEntries path = ioBind (readPlanText path) (\text -> ioReturn (bindEither text planEntries))
+readPlanEntries policy path = do
+  contents <- readPlanText path
+  let decode raw = do
+        fields <- Separate.unpack raw
+        case (policy,fields) of
+          (CheckedArtifacts _ _ _ _,["MLF-CRATE-PLAN-2",files,steps]) -> do
+            names <- Separate.unpack files
+            inputs <- traverseEither ArtifactGraph.installed names
+            entries <- planRows steps
+            Right (Just inputs,entries)
+          (_,["MLF-CRATE-PLAN-1",steps]) -> mapEither (\entries -> (Nothing,entries)) (planRows steps)
+          _ -> Left "invalid crate plan"
+  case bindEither contents decode of
+    Left e -> ioReturn (Left e)
+    Right (Nothing,entries) -> ioReturn (Right ([],entries))
+    Right (Just inputs,entries) -> case policy of
+      CheckedArtifacts _ witness slot _ -> do
+        discovery <- case AT.start W.defaultLimits 268435456 of
+          Left e -> ioReturn (Left e)
+          Right budget -> ArtifactGraph.loadInterfaces budget witness inputs
+        let item (file,bytes,iface,dependencies,summary) = (file,Publication bytes iface dependencies summary)
+            resolved = case discovery of
+              Left e -> Publications True M.empty (Just e)
+              Right rows -> Publications True (M.fromList compareString (map item rows)) Nothing
+            location (ArtifactGraph.Installed _ file _ _ _) = file
+        stToIO (writeSTArray slot 0 resolved)
+        ioReturn (Right (map location inputs,entries))
+      _ -> ioReturn (Left "invalid crate plan")
 
 readPlanText path = do
   present <- fileExists path
@@ -1721,20 +1753,22 @@ readPlanText path = do
 planEntries contents = do
   fields <- Separate.unpack contents
   case fields of
-    ["MLF-CRATE-PLAN-1", entries] -> do
-      rows <- Separate.unpack entries
-      traverseEither
-        ( \row -> do
-            fields <- Separate.unpack row
-            case fields of
-              [spec, prefix] ->
-                if eqString spec "" || eqString prefix ""
-                  then Left "empty crate plan specification or output"
-                  else Right (Step spec prefix)
-              _ -> Left "invalid crate plan row"
-        )
-        rows
+    ["MLF-CRATE-PLAN-1", entries] -> planRows entries
     _ -> Left "invalid crate plan"
+
+planRows entries = do
+  rows <- Separate.unpack entries
+  traverseEither
+    ( \row -> do
+        fields <- Separate.unpack row
+        case fields of
+          [spec, prefix] ->
+            if eqString spec "" || eqString prefix ""
+              then Left "empty crate plan specification or output"
+              else Right (Step spec prefix)
+          _ -> Left "invalid crate plan row"
+    )
+    rows
 
 loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler prelude receipts headers objects entries =
   let session = RetainedSession plans (PlanInputs compiler headers prelude) objects receipts
@@ -1747,9 +1781,9 @@ loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler
             Right (HeaderOnly published) -> case policy of
               CheckedArtifacts _ _ slot _ -> do
                 path <- canonicalPath (prefix ++ ".mlfci")
-                table <- stToIO (readSTArray slot 0)
+                Publications strict table _ <- stToIO (readSTArray slot 0)
                 let next = M.insert compareString path published table
-                seq next (stToIO (writeSTArray slot 0 next))
+                seq next (stToIO (writeSTArray slot 0 (Publications strict next Nothing)))
                 loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler prelude receipts headers objects rest
               _ -> ioReturn (Left "unexpected artifact publication")
             Right product -> case stepMetadata retainObjects product of
@@ -2841,11 +2875,22 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
             previous <- providerHit memo path bytes
             let next = M.insert compareString path (digest,bytes,previous) seen
             seq next (stToIO (writeSTArray pins 0 next))
-          capture (audit,_,published,memo,pins) = do
+          capture (audit,_,Publications _ published _,memo,pins) = do
             seen <- stToIO (readSTArray pins 0)
             ioReturn (audit,published,memo,seen)
+          -- In a closed plan the Prelude is an input too. Do not let
+          -- the old installer repair an absent object or create a pair.
+          resolver = case snapshot of
+            Just (_,_,Publications True table _,_,_) ->
+              let builtin (_,Publication _ iface _ _) =
+                    eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
+               in \_ -> ioReturn (case find builtin (M.toList table) of
+                    Just (path,_) -> Right path
+                    Nothing -> Left "missing installed builtin")
+            _ -> install
           load = case snapshot of
-            Just (audit,witness,published,memo,pins) ->
+            Just (_,_,Publications _ _ (Just e),_,_) -> \_ _ _ -> ioReturn (Left e)
+            Just (audit,witness,Publications strict published Nothing,memo,pins) ->
               let readImage path = case M.lookup compareString path published of
                     Just (Publication expected iface _ _) -> do
                       current <- Storage.readRaw path
@@ -2858,7 +2903,9 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
                               observe memo pins path bytes
                               ioReturn (Right iface)
                             else ioReturn (Left (path ++ ": checked artifact changed"))
-                    Nothing -> readLegacyDependency prelude (observe memo pins) path
+                    Nothing -> if strict
+                      then ioReturn (Left ("unlisted artifact interface " ++ path))
+                      else readLegacyDependency prelude (observe memo pins) path
                   contract path = do
                     result <- readImage path
                     observed <- stToIO (readSTArray pins 0)
@@ -2903,7 +2950,7 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
               id
               (Crate.withPreludeMetadataUsing fst (compose Right fst) (load [] interfaces))
               verifyAll
-              install
+              resolver
               True
               spec
               sources
@@ -4820,8 +4867,10 @@ writeDirect (audit,published,memo,pins) private spec rows inputs = AP.attempt (d
     then do
       let supply (path,pair) row = case M.lookup compareString path published of
             Nothing -> Right (pair,row,Nothing)
-            Just (Publication _ _ _ prior) -> case prior of
-              Nothing -> Left "unverified artifact provider"
+            Just (Publication _ iface _ prior) -> case prior of
+              Nothing -> if eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
+                then Right (pair,row,Nothing)
+                else Left "unverified artifact provider"
               Just _ -> Right (pair,row,prior)
       providers <- AP.need (traverseEither id (zipWith supply rows dependencies))
       (iface,summary,(checked,after)) <- ArtifactGraph.verifyStep limit ci co a known paths providers inputs >>= AP.need

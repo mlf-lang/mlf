@@ -13,6 +13,7 @@ import resource
 import subprocess
 import tempfile
 
+from artifact_binary_open import compatibility_identity
 import test_artifact_terms as tools
 from test_direct import authenticate_build
 
@@ -234,17 +235,18 @@ def fixture(views=VIEWS, parts=PARTS, groups=GROUPS, paths=PATHS, index=0, pin=N
     return ci, co
 
 
-def edge_pair(stamp=b'direct', path=b'deps/Q.mlfci', version=2):
+def edge_pair(stamp=b'direct', path=b'deps/Q.mlfci', version=3):
     # The header has its own text slots. Q is already in slot 1. The
     # interface has three extra slots for the dependency path and pins.
     def edges(start, tag):
         return (op(tag, 1, 1) + fresh(start, stamp) + op(3) +
                 fresh(start + 1, b'A') + op(2) + fresh(start + 2, b'B') + op(1) +
-                op(start + 2, 1, start + 1) + fresh(start + 3, b'C') + op(0, 0))
+                op(start + 2, 1, start + 1) + fresh(start + 3, b'C') + op(0, 0) +
+                fresh(start + 4, compatibility_identity().encode()))
 
     logical = P + op(1) + Q + var(len(VIEWS))
     logical += b''.join(fresh(i, digest(row)) for i, row in enumerate(VIEWS, 3))
-    co = envelope(1, [logical + GROUPS + edges(6, 2), *PARTS])
+    co = envelope(1, [logical + GROUPS + edges(6, 3), *PARTS])
     header = logical + PATHS.replace(b'deps/Q.mlfci', path) + fresh(8, digest(co))
     return envelope(2, [header + edges(9, version), *VIEWS]), co
 
@@ -462,7 +464,7 @@ def pending_read(output, scratch, writer, reader, binary, stack):
     live.write_bytes(file('entry', 'mlfci').read_bytes())
     for ext in ('mlfci', 'mlfco'):
         file('short', ext).write_bytes(file('entry', ext).read_bytes()[:79])
-    file('version', 'mlfci').write_bytes(edge_pair(version=3)[0])
+    file('version', 'mlfci').write_bytes(edge_pair(version=2)[0])
     before, after = pins('entry'), pins('changed')
     tools.require(all(x != y for x, y in zip(before.split(), after.split())), 'unchanged pair')
     expected = b"""recursive
@@ -674,19 +676,22 @@ def graph_artifacts(output, scratch, compiler, binaries):
         path.write_text(text, encoding='utf-8')
         return path
 
-    def spec(name, tag, declarations, deps=(), exports=''):
+    def spec(name, tag, declarations, deps=(), exports='', others=()):
         source = write(tag + '.emlf', f'module {name}{exports} where\n{declarations}\n')
+        modules = [(name, source), *others]
         return write(tag + '.spec', pack(['MLF-CRATE-1', f'fixture-{name}/0.1.0/library',
-                                          '', 'false', pack([pack([name, source])]),
+                                          '', 'false', pack(map(pack, modules)),
                                           pack(base / (dep + '.mlfci') for dep in deps),
                                           base / (tag + '-queries'), base / 'builtin']))
 
-    def build(prefix, root, steps=(), error=False, verify=True):
+    def build(prefix, root, steps=(), error=False, verify=True, installed=None):
         command = [compiler, 'build', '--emit', 'checked-artifacts', '--no-incremental']
         if verify:
             command.append('--verify-artifacts')
-        if steps:
-            plan = pack(['MLF-CRATE-PLAN-1', pack(pack([file, base / key]) for file, key in steps)])
+        if steps or installed is not None:
+            rows = pack(pack([file, base / key]) for file, key in steps)
+            plan = (pack(['MLF-CRATE-PLAN-1', rows]) if installed is None else
+                    pack(['MLF-CRATE-PLAN-2', pack(installed), rows]))
             command.extend(['--steps', write(prefix + '.plan', plan)])
         result = subprocess.run([*command, root, '-o', base / prefix], cwd=base,
                                 capture_output=True, timeout=120)
@@ -737,6 +742,110 @@ readDefault = use (3 :: Int)""", ['Api'])
         reason = build(label, denied, prerequisites, error=True)
         tools.require(reason.endswith(f'name is not in scope: {name}\n'.encode()) and
                       images('Api') == first[0], f'unexpected support rejection {reason!r}')
+
+    # A new process gets a pinned interface, never the producer's source,
+    # object or slot inventory. Preserve even the empty import of an orphan.
+    quiet = write('quiet.emlf', 'module Quiet where\nimport Api ()\nquiet = 1\n')
+    relay = spec('Relay', 'relay', 'import Api (Score, age)\ninstance Score Int where {}',
+                 ['Api'], ' (age)', [('Quiet', quiet)])
+    top = spec('Top', 'top', 'import Api (use)\nimport Relay ()\nvalue = use (3 :: Int)',
+               ['Api', 'Relay'])
+    forward_age = spec('Forward', 'forward-age', 'import Relay (age)\ncopy x = age x', ['Relay'], ' (age, copy)')
+    mid = spec('Mid', 'mid', 'value = 1', ['Relay'])
+    upper = spec('Upper', 'upper', 'import Mid ()\nitem = 2', ['Mid'])
+    both = [*prerequisites, (relay, 'Relay')]
+    build('Top', top, both)
+    build('Forward', forward_age, both)
+    build('Upper', upper, [*both, (mid, 'Mid')])
+    quiet.unlink()
+    old = {name: images(name) for name in ('Top', 'Forward', 'Client')}
+    for source in ('api', 'relay', 'mid', 'upper'):
+        for ext in ('.emlf', '.spec'):
+            (base / (source + ext)).unlink()
+    for name in ('Api', 'Relay', 'Mid', 'Upper', 'builtin'):
+        (base / (name + '.mlfco')).unlink()
+
+    def row(name, deps=(), implicit=True, pin=None):
+        path = (base / (name + '.mlfci')).resolve()
+        identity = ('mlf:builtin-shared-haskell-v1:16' if name == 'builtin'
+                    else f'fixture-{name}/0.1.0/library')
+        return pack([identity, path, pin or digest(path.read_bytes()).decode(),
+                     pack((base / (d + '.mlfci')).resolve() for d in deps),
+                     (base / 'builtin.mlfci').resolve() if implicit else ''])
+
+    builtin = row('builtin', implicit=False)
+    inputs = [builtin, row('Api')]
+    chain = [*inputs, row('Relay', ['Api'])]
+    for name, root, providers in [('Client', consumer, inputs), ('Top', top, chain),
+                                  ('Forward', forward_age, chain)]:
+        for audit in (False, True):
+            for ext in extensions:
+                (base / (name + ext)).unlink()
+            build(name, root, verify=audit, installed=providers)
+            tools.require(images(name) == old[name], f'installed output changed for {name}')
+
+    def rejected(tag, providers, expected, root=consumer):
+        reason = build(tag, root, error=True, installed=providers)
+        tools.require(expected in reason, f'{tag} admission: {reason!r}')
+
+    rejected('unlisted', [builtin], b'unlisted artifact interface')
+    rejected('backwards', inputs[::-1], b'missing earlier artifact interface')
+    rejected('duplicate', [*inputs, row('Api')], b'duplicate installed package')
+    rejected('missing-edge', [*inputs, row('Relay')], b'artifact provider coverage')
+    wrong = [builtin, row('Api', pin='0' * 64)]
+    rejected('bad-pin', wrong, b'installed artifact pin')
+    rejected('parse-first', wrong, b'parse-free.emlf', spec('Bad', 'parse-free', 'bad = (', ['Api']))
+    rejected('selector', inputs, b'name is not in scope: score', base / 'private3.spec')
+    # No transitive provider or installed object to satisfy needsBuiltin.
+    bare = spec('Bare', 'bare', 'value = 3')
+    before = (base / 'builtin.mlfci').stat()
+    rejected('missing-builtin', [], b'missing installed builtin', bare)
+    build('Bare', bare, installed=[builtin])
+    after = (base / 'builtin.mlfci').stat()
+    tools.require((before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns) and
+                  not (base / 'builtin.mlfco').exists(), 'installed builtin was rewritten')
+    # Replace a single-module CI in place, reseal both its manifest and
+    # its directory, then pin those exact bytes in a fresh caller plan.
+    def changed(name, deps, providers, edit, expected):
+        path = base / (name + '.mlfci')
+        original = path.read_bytes()
+        checker = compatibility_identity().encode()
+        end = original.index(checker) + len(checker)
+        directory = struct.unpack_from('<Q', original, len(original) - 48)[0]
+        head, view = original[16:end], original[end:directory]
+        tools.require(envelope(2, [head, view]) == original, f'unexpected {name} envelope')
+        updated, surface = edit(head, view)
+        sealed = updated.replace(digest(view), digest(surface))
+        replacement = envelope(2, [sealed, surface])
+        tools.require(replacement != original, f'unchanged {name} control')
+        path.write_bytes(replacement)
+        try:
+            rejected('reject-' + name, [*providers, row(name, deps)], expected, bare)
+        finally:
+            path.write_bytes(original)
+
+    changed('Api', [], [builtin], lambda h, v: (h[:-64] + b'0' * 64, v), b'artifact checker identity')
+    # Keep the public selector but change the defining record's field.
+    changed('Api', [], [builtin], lambda h, v: (h, b'other'.join(v.rsplit(b'years', 1))),
+            b'artifact field declaration')
+    # Quiet imports Api but only its sibling Relay forwards age.
+    changed('Forward', ['Relay'], chain,
+            lambda h, v: (h.replace(frame(b'Relay'), frame(b'Quiet')), v),
+            b'artifact alias outside module reach')
+
+    def add_orphan(head, view):
+        # Mid lists Relay as a package dependency, but imports nothing.
+        # The inserted names form a sorted, transitively closed reach row.
+        slot = head.index(frame(b'Upper')) - 1
+        i = head[slot]
+        reach = (fresh(i, b'Upper') + op(5) + fresh(i+1, b'Api') + fresh(i+2, b'MLF.Primitive') +
+                 fresh(i+3, b'Mid') + fresh(i+4, b'Relay') + op(i, 0, i+5))
+        return head[:slot] + reach + frame(compatibility_identity().encode()), view
+
+    changed('Upper', ['Mid'], [*chain, row('Mid', ['Relay'])], add_orphan,
+            b'unreachable artifact dependency')
+    tools.require(not any((base / (name + '.mlfco')).exists() for name in ('Api', 'Relay', 'Mid', 'Upper', 'builtin')),
+                  'interface read restored an upstream object')
 
     x = spec('X', 'x', 'item = 1')
     y = spec('Y', 'y', 'item = 2')
@@ -850,7 +959,7 @@ def qualify(output, scratch, binaries):
             projected = check('-final', ['final', final_prefix], FINAL)
             verify_writes(final_prefix)
             root = output / f'{name}-{stack}-edges'
-            Path(str(root) + '-version.mlfci').write_bytes(edge_pair(version=3)[0])
+            Path(str(root) + '-version.mlfci').write_bytes(edge_pair(version=2)[0])
             edges = check('-edges', ['edges', root], EDGES)
             verify_pair(root, edge_pair())
             verify_pair(Path(str(root) + '-moved'), edge_pair(path=b'next/Q.mlfci'))
