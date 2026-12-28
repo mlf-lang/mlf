@@ -4372,6 +4372,9 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   locals <- traverseEither (\(owner,row) -> instanceSlot package owner row) (zip localOwners instances)
   externs <- traverseEither remote interfaces
   packages <- Crate.moduleOwners package sources interfaces
+  localSlots <- traverseEither (compose (ArtifactGraph.auxiliary package) Crate.compilationFrontend) units
+  remoteSlots <- traverseEither
+    (\(_,iface) -> ArtifactGraph.auxiliary (Artifact.crateId iface) (Artifact.crateFrontend iface)) interfaces
   let pkg e = M.findWithDefault compareString package (Modules.owner e) packages
       key entity = AO.Key (pkg entity) entity
       selectors (e,n) =
@@ -4390,7 +4393,8 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
             Just (Classes.Info _ _ _ _ supers) ->
               mapIndexed (\i name -> (name,AO.Restricted (AO.Superclass (key e) i))) supers
           _ -> []
-      supports = M.fromList compareString (append locals (append (concat externs) (concatMap selectors (M.toList table))))
+      supports = M.fromList compareString (concat [locals,concat externs,concatMap selectors (M.toList table),concat remoteSlots])
+      auxiliary = M.fromList compareString (concat localSlots)
       program i = case entry of
         Crate.NoEntry -> False
         Crate.CrateEntry _ j -> V.toInt i == V.toInt j
@@ -4403,7 +4407,10 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
               Nothing -> Left ("unresolved artifact definition " ++ label)
               Just target -> Right target
       pick i = case IM.lookup (V.toInt i) entities of
-        Just entity -> Right (AO.Exposed (key entity))
+        Just entity ->
+          let ordinary = AO.Exposed (key entity)
+           in if M.size auxiliary == 0 then Right ordinary
+                else Right (M.findWithDefault compareString ordinary (Dependency.symbolKey symbols i) auxiliary)
         Nothing -> generated i
       allocate (counts,roots) (Final.Row i name ty _ _ _) = do
         ensure (eqString (X.nameHint name) (Source.declName scope i)) "artifact definition differs from checked slot"
@@ -4411,8 +4418,16 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
         (next,root) <- if program i
           then Right (counts,AG.Program (AO.Owner package (Crate.specEntry spec)))
           else do
-            target <- pick i
-            let owner@(AO.Owner p who) = AO.origin target
+            selected <- pick i
+            -- Class lowering generates selectors for all declared methods
+            -- absent from the imported environment. Supply even the hidden
+            -- slots, without putting them in any source namespace.
+            let target = case selected of
+                  AO.Exposed k@(AO.Key _ e@(Modules.Entity _ _ (Modules.Method _))) ->
+                    if Set.member Modules.compareEntity e exposed then selected
+                      else AO.Restricted (AO.MethodSelector k)
+                  _ -> selected
+                owner@(AO.Owner p who) = AO.origin target
                 visible = case target of
                   AO.Exposed k -> case k of
                     AO.Key _ e -> Set.member Modules.compareEntity e exposed
@@ -4474,12 +4489,13 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
       check who (_,target) = case target of
         AO.Local _ _ -> Right ()
         AO.Link symbol ->
-          let AO.Owner _ owner = AO.origin symbol
-           in if eqString owner who then Right () else case symbol of
+          let origin@(AO.Owner _ owner) = AO.origin symbol
+           in if AO.compareOwner origin (AO.Owner package who) == 0 then Right () else case symbol of
                 AO.Exposed k@(AO.Key _ e) ->
                   ensure (selections who k)
                          ("unauthorized artifact port " ++ who ++ (" -> " ++ Modules.label e))
-                AO.Restricted _ ->
+                AO.Restricted support -> do
+                  ArtifactGraph.supportVisible (selections who) support
                   ensure (Set.member compareString owner (M.findWithDefault compareString Set.empty who reach))
                          ("unauthorized artifact support " ++ who ++ (" -> " ++ owner))
       verifyBody (AG.Body root ps _ _) =
@@ -4565,6 +4581,23 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
       primitive e = case Modules.role e of
         Modules.Primitive p -> Just p
         _ -> Nothing
+      fronts = append (map Crate.compilationFrontend units) (map (compose Artifact.crateFrontend snd) interfaces)
+      newtypes = Set.fromList compareString (map (\(_,c,_) -> c) (concatMap Modules.frontendNewtypes fronts))
+      stricts = Set.fromList compareString (map (\(c,_,_) -> c) (concatMap Modules.frontendStrictFields fronts))
+      records = M.fromListWith compareString append
+        (map (\(t,c,fs) -> (t,[(c,fs)])) (concatMap Modules.frontendRecords fronts))
+      field e = case e of
+        Modules.Entity who f (Modules.FieldSelector parent) ->
+          Just ((resolvedName (Modules.Entity who parent Modules.Datatype),parent),[f])
+        _ -> Nothing
+      updates ((t,parent),fs) =
+        let selected = Set.fromList compareString fs
+            one (c,names) =
+              let slots = map (\n -> (n,Set.member compareString n selected)) names
+                  kind = if Set.member compareString c newtypes then AA.Newtype
+                           else if Set.member compareString c stricts then AA.Strict else AA.Plain
+               in if any snd slots then Just (AA.Update c parent kind slots) else Nothing
+         in mapMaybe one (M.findWithDefault compareString [] t records)
       piece (unit,(block@(AO.Block (AO.Owner _ who) _),_)) = do
         ensure (eqString who (Crate.compilationName unit)) "artifact module order"
         let renamed = Crate.compilationContents unit
@@ -4583,7 +4616,8 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
             builtins = ctorNames D.builtinDeclarations
             constructors = concat [builtins,ctorNames layouts,recognized,instanceConstructors]
             operations = mapMaybe primitive seen
-        Right (AA.Environment block dc [] constructors operations)
+            fields = M.fromListWith (comparePair compareString compareString) append (mapMaybe field seen)
+        Right (AA.Environment block dc [] constructors operations (concatMap updates (M.toList fields)))
       origin (AO.Block o _) = o
       provider (o,present) = if Set.member AO.compareOwner o present then [] else [AO.Block o []]
       present = Set.fromList AO.compareOwner (map origin external)
@@ -4651,7 +4685,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
           _ -> Left ("ambiguous artifact layout " ++ name)
         let next = Set.insert compareString name seen
         seq next (seq more (Right (next,more)))
-      checkOwner byOwner (AA.Environment (AO.Block (AO.Owner _ who) _) (AD.Declarations _ _ _ own _) _ _ _) =
+      checkOwner byOwner (AA.Environment (AO.Block (AO.Owner _ who) _) (AD.Declarations _ _ _ own _) _ _ _ _) =
         let expected = reverse (M.findWithDefault compareString [] who byOwner)
          in ensure (eqList Equality.eqDataDecl own expected) ("artifact layout order " ++ who)
   (takenLayouts,layoutBuckets) <- foldEither collect (Set.empty,M.empty) allLayouts
@@ -4669,7 +4703,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
         info <- Source.checkedBinding contracts i
         Right (Dependency.symbolKey symbols i,(Source.contractType info,Source.contractProtected info))
   offeredRows <- traverseEither contract (mapMaybe offered (zip rows bodies))
-  let program (AA.Environment (AO.Block (AO.Owner _ who) ms) _ _ _ _) =
+  let program (AA.Environment (AO.Block (AO.Owner _ who) ms) _ _ _ _ _) =
         let extract member = case member of
               AO.Entry ty flag -> Just (Artifact.definitionName package (Modules.Entity who "<crate-entry>" Modules.Value),ty,flag)
               _ -> Nothing

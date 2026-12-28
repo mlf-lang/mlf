@@ -15,7 +15,7 @@
 module Bootstrap.ArtifactOwners
   ( Owner (..), Key (..), Support (..), Symbol (..), Port (..),
     Contract (..), Member (..), Scope (..), Block (..), Reference (..),
-    Inventory, assemble, project, resolve, entry, exact,
+    Inventory, assemble, project, resolve, entry, exact, matchBinders,
     compareOwner, compareSymbol, origin, valueCount, hasBinding, resolveValue,
   )
 where
@@ -38,6 +38,7 @@ data Support
   | DefaultMethod Key
   | Superclass Key !Int
   | Dictionary Owner String
+  | MethodSelector Key
 
 data Symbol = Exposed Key | Restricted Support
 data Port = Alias String Key | Grant Support
@@ -79,6 +80,7 @@ origin symbol = case symbol of
     DefaultMethod key -> keyOwner key
     Superclass key _ -> keyOwner key
     Dictionary owner _ -> owner
+    MethodSelector key -> keyOwner key
 
 supportCode :: Support -> Int
 supportCode support = case support of
@@ -87,6 +89,7 @@ supportCode support = case support of
   DefaultMethod _ -> 2
   Superclass _ _ -> 3
   Dictionary _ _ -> 4
+  MethodSelector _ -> 5
 
 compareSupport :: Support -> Support -> Int
 compareSupport a b = case (a,b) of
@@ -95,6 +98,7 @@ compareSupport a b = case (a,b) of
   (DefaultMethod x, DefaultMethod y) -> compareKey x y
   (Superclass x i, Superclass y j) -> comparePair compareKey compareInt (x,i) (y,j)
   (Dictionary x s, Dictionary y t) -> comparePair compareOwner compareString (x,s) (y,t)
+  (MethodSelector x, MethodSelector y) -> compareKey x y
   _ -> compareInt (supportCode a) (supportCode b)
 
 compareSymbol :: Symbol -> Symbol -> Int
@@ -131,11 +135,14 @@ validSupport support = case support of
   Wrapper key@(Key _ e) -> validKey key && (case F.role e of
     F.Constructor _ -> True
     _ -> False)
-  DefaultMethod key@(Key _ e) -> validKey key && (case F.role e of
-    F.Method _ -> True
-    _ -> False)
+  DefaultMethod key -> methodKey key
+  MethodSelector key -> methodKey key
   Superclass key@(Key _ e) slot -> validKey key && F.isRole F.Class e && slot >= 0
   Dictionary owner name -> validOwner owner && stringLength name > 0
+  where
+    methodKey key@(Key _ e) = validKey key && (case F.role e of
+      F.Method _ -> True
+      _ -> False)
 
 validPort port = case port of
   Alias name key -> stringLength name > 0 && validKey key
@@ -155,35 +162,81 @@ data Compare
   | Types XType XType Compare
   | Kinds Kind Kind Compare
   | Arguments [XType] [XType] Compare
+  | Proofs XComputation XComputation Compare
+  | Restore Names Compare
+  | Under Int XType XType Compare
+
+-- Only leading type abstractions of corresponding update arms
+-- may choose different binder IDs. Everything else stays literal.
+data Names = Literal | Paired !(IntMap Int) !(IntMap Int)
+
+variable Literal i j = i == j
+variable (Paired left right) i j = case (I.lookup i left,I.lookup j right) of
+  (Nothing,Nothing) -> i == j
+  (Just a,Just b) -> a == j && b == i
+  _ -> False
+
+bindName Literal i j = Paired (I.insert i j I.empty) (I.insert j i I.empty)
+bindName (Paired left right) i j = Paired (I.insert i j left) (I.insert j i right)
 
 exact :: XType -> XType -> Bool
-exact a b = sameType a b Done
+exact a b = sameType Literal a b Done
 
-resume work = case work of
+resume names work = case work of
   Done -> True
-  Types x y rest -> sameType x y rest
-  Kinds x y rest -> sameKind x y rest
-  Arguments xs ys rest -> sameArgs xs ys rest
+  Types x y rest -> sameType names x y rest
+  Kinds x y rest -> sameKind names x y rest
+  Arguments xs ys rest -> sameArgs names xs ys rest
+  Proofs x y rest -> sameProof names x y rest
+  Restore outer rest -> resume outer rest
+  Under i x y rest -> sameType (bindName names i i) x y (Restore names rest)
 
-sameArgs xs ys rest = case (xs,ys) of
-  ([],[]) -> resume rest
-  (x : us,y : vs) -> sameType x y (Arguments us vs rest)
+sameArgs names xs ys rest = case (xs,ys) of
+  ([],[]) -> resume names rest
+  (x : us,y : vs) -> sameType names x y (Arguments us vs rest)
   _ -> False
 
-sameKind x y rest = case (x,y) of
-  (Star,Star) -> resume rest
-  (KArrow l r,KArrow u v) -> sameKind l u (Kinds r v rest)
+sameKind names x y rest = case (x,y) of
+  (Star,Star) -> resume names rest
+  (KArrow l r,KArrow u v) -> sameKind names l u (Kinds r v rest)
   _ -> False
 
-sameType x y rest = case (x,y) of
-  (XVar (XTyVar i),XVar (XTyVar j)) -> i == j && resume rest
-  (XBot,XBot) -> resume rest
-  (XBotKind k,XBotKind l) -> sameKind k l rest
-  (XArrow l r,XArrow u v) -> sameType l u (Types r v rest)
-  (XApply l r,XApply u v) -> sameType l u (Types r v rest)
-  (XCon n xs,XCon m ys) -> eqString n m && sameArgs xs ys rest
+sameType names x y rest = case (x,y) of
+  (XVar (XTyVar i),XVar (XTyVar j)) -> variable names i j && resume names rest
+  (XBot,XBot) -> resume names rest
+  (XBotKind k,XBotKind l) -> sameKind names k l rest
+  (XArrow l r,XArrow u v) -> sameType names l u (Types r v rest)
+  (XApply l r,XApply u v) -> sameType names l u (Types r v rest)
+  (XCon n xs,XCon m ys) -> eqString n m && sameArgs names xs ys rest
   (XForall (XTyVar i) t z,XForall (XTyVar j) u w) ->
-    i == j && sameType t u (Types z w rest)
+    i == j && sameType names t u (case names of
+      Literal -> Types z w rest
+      Paired _ _ -> Under i z w rest)
+  _ -> False
+
+-- Compare each bound before extending its scope. Use the resulting
+-- correspondence for every instantiation of the same update, never
+-- for a term binder or for the package's TY contracts.
+matchBinders :: [(XTyVar,XType)] -> [(XTyVar,XType)] -> Maybe (XComputation -> XComputation -> Bool)
+matchBinders = walk Literal
+  where
+    walk names xs ys = case (xs,ys) of
+      ([],[]) -> Just (\p q -> sameProof names p q Done)
+      ((XTyVar i,t) : us,(XTyVar j,u) : vs) ->
+        if sameType names t u Done then walk (bindName names i j) us vs else Nothing
+      _ -> Nothing
+
+sameProof names x y rest = case (x,y) of
+  (XRefl,XRefl) -> resume names rest
+  (XBottom t,XBottom u) -> sameType names t u rest
+  (XHyp (XTyVar i),XHyp (XTyVar j)) -> variable names i j && resume names rest
+  (XInner a,XInner b) -> sameProof names a b rest
+  (XOuter (XTyVar i) a,XOuter (XTyVar j) b) ->
+    i == j && sameProof (bindName names i i) a b (Restore names rest)
+  (XElim,XElim) -> resume names rest
+  (XIntro (XTyVar i),XIntro (XTyVar j)) -> i == j && resume names rest
+  (XIntroKind (XTyVar i) k,XIntroKind (XTyVar j) l) -> i == j && sameKind names k l rest
+  (XThen a b,XThen c d) -> sameProof names a c (Proofs b d rest)
   _ -> False
 
 data Surface = Surface !(Map Port Symbol) !(Set Symbol)

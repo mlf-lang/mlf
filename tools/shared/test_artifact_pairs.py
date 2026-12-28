@@ -378,6 +378,15 @@ hidden-pattern artifact pattern permission
 hidden-primitive artifact primitive permission
 rights
 layout artifact checking environment
+update
+update-binder artifact update binder
+update-old artifact update binder
+update-proof artifact update coverage
+update-escape artifact update field
+update-field artifact update field
+update-ctor artifact update constructor
+update-omit artifact update coverage
+update-default artifact update default
 peer artifact checked type
 peer-whole artifact checked type
 empty-module
@@ -672,8 +681,10 @@ def graph_artifacts(output, scratch, compiler, binaries):
                                           pack(base / (dep + '.mlfci') for dep in deps),
                                           base / (tag + '-queries'), base / 'builtin']))
 
-    def build(prefix, root, steps=(), error=False):
-        command = [compiler, 'build', '--emit', 'checked-artifacts', '--verify-artifacts', '--no-incremental']
+    def build(prefix, root, steps=(), error=False, verify=True):
+        command = [compiler, 'build', '--emit', 'checked-artifacts', '--no-incremental']
+        if verify:
+            command.append('--verify-artifacts')
         if steps:
             plan = pack(['MLF-CRATE-PLAN-1', pack(pack([file, base / key]) for file, key in steps)])
             command.extend(['--steps', write(prefix + '.plan', plan)])
@@ -696,6 +707,36 @@ def graph_artifacts(output, scratch, compiler, binaries):
     def install(name, pair):
         for ext, blob in zip(extensions, pair):
             (base / (name + ext)).write_bytes(blob)
+
+    # Field update, dictionary construction and method selection all need
+    # slots absent from the source namespace. Exercise the actual plan in
+    # both modes. A bad consumer must leave only its provider published.
+    api = spec('Api', 'api', """newtype Age a = Age { years :: a }
+data Row a = Row { public :: !(a -> a), secret :: Int }
+           | Other { secret :: Int, public :: a -> a } | Empty
+age x = Age x
+row x = Row (\\z -> z) x
+class Score a where { score :: a -> Int; score _ = 7 }
+use :: forall a. Score a => a -> Int
+use x = score x""", exports=' (Age(years), Row(public), age, row, Score, use)')
+    imports = 'import Api\ninstance Score Int where {}\n'
+    consumer = spec('Client', 'client', imports + """readAge = years ((age 1) { years = 9 })
+readRow :: forall a. a -> a
+readRow x = public ((row 2) { public = \\y -> y }) x
+readDefault = use (3 :: Int)""", ['Api'])
+    prerequisites = [(api, 'Api')]
+    build('Client', consumer, prerequisites, verify=False)
+    first = images('Api'), images('Client')
+    build('Client', consumer, prerequisites)
+    tools.require(first == (images('Api'), images('Client')), 'support bytes changed during audit')
+    for i, (name, body) in enumerate((('Age', 'bad = Age 4'), ('Row', 'bad (Row x y) = y'),
+                                      ('secret', 'bad = (row 2) { secret = 3 }'),
+                                      ('score', 'bad = score (3 :: Int)'))):
+        label = f'private{i}'
+        denied = spec('Client', label, imports + body, ['Api'])
+        reason = build(label, denied, prerequisites, error=True)
+        tools.require(reason.endswith(f'name is not in scope: {name}\n'.encode()) and
+                      images('Api') == first[0], f'unexpected support rejection {reason!r}')
 
     x = spec('X', 'x', 'item = 1')
     y = spec('Y', 'y', 'item = 2')
