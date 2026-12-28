@@ -209,7 +209,8 @@ emitArtifacts noIncremental arguments = case stripCheckedFlags noIncremental Fal
         run verify plan file prefix =
           if invalid file || invalid prefix
             then fatal crateUsage
-            else ioBind (CrateSession.runCheckedArtifacts verify Prepared.installCompilerPrelude plan file prefix) requireResult
+            else ioBind (CrateSession.runCheckedArtifacts verify (\() -> L.mapOptional L.fst Prepared.cratePrelude)
+                           Prepared.installCompilerPrelude plan file prefix) requireResult
         select verify args = case args of
           ["--steps", path, file, "-o", prefix] ->
             if invalid path then fatal crateUsage else run verify (Just path) file prefix

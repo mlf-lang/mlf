@@ -562,6 +562,29 @@ def checked_artifacts(output, scratch, compiler, binaries):
     build([*mode, '--verify-artifacts'], same, good)
     tools.require(snapshot() == reference, 'audited and direct artifacts disagree')
 
+    # An explicit Prelude bypasses installation. A well-formed legacy
+    # interface must still match the independent builtin, even when unused.
+    explicit = crate('E', 'explicit', 'seed = 1', [builtin])
+    invalid = crate('E', 'invalid', 'seed =', [builtin])
+    verify = [*mode, '--verify-artifacts']
+    invoke([*verify, explicit, '-o', c], True)
+    syntax = invoke([*verify, invalid, '-o', c], False)
+    tools.require(b'invalid.emlf' in syntax, 'explicit builtin syntax control')
+    alternate = work / 'alternate'
+    different = crate('E', 'different', 'seed = 1', [alternate])
+    for engine, binary in binaries.items():
+        for stack in tools.STACKS:
+            for target in files[-2:]:
+                target.unlink(missing_ok=True)
+            path = alternate.with_suffix('.mlfci')
+            execute(output, binary, stack, engine + '-builtin',
+                    ['different-builtin', path], b'different-builtin\n')
+            invalid = crate('E', 'invalid', 'seed =', [alternate])
+            tools.require(invoke([*verify, invalid, '-o', c], False) == syntax, 'lost syntax priority')
+            reason = invoke([*verify, different, '-o', c], False)
+            tools.require(b'artifact builtin interface' in reason and bytes(path) in reason and
+                          not any(p.exists() for p in files[-2:]), 'accepted different builtin')
+
     # An external CI cannot acquire authority from a previous process.
     for kind in ('checked-artifacts', 'checked'):
         for p in files[-2:]:
