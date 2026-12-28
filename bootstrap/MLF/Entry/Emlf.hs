@@ -197,11 +197,7 @@ compileCrateCommand noIncremental verifyAll arguments = case stripCheckedFlags n
         then fatal crateUsage
         else do
           mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc cliVerify) requireResult
-          let install =
-                if cliVerify
-                  then Crate.ensureBuiltinWith Prepared.cratePrelude
-                  else Prepared.installCompilerPrelude
-          ioBind (CrateSession.runCheckedFile mode cliVerify install file prefix) requireResult
+          ioBind (runChecked mode cliVerify Nothing file prefix) requireResult
     _ -> fatal crateUsage
 
 -- Keep legacy consumers on their established format until they can
@@ -251,11 +247,20 @@ compileCratePlanCheckedCommand cliNoInc cliVerify plan file prefix =
     then fatal crateUsage
     else do
       mode <- ioBind (CrateSession.resolveIncrementalMode cliNoInc cliVerify) requireResult
+      ioBind (runChecked mode cliVerify (Just plan) file prefix) requireResult
+
+runChecked mode verify plan file prefix = do
+  result <- Prepared.tryCheckedCommand mode verify plan file prefix
+  case result of
+    Just value -> ioReturn value
+    Nothing ->
       let install =
-            if cliVerify
+            if verify
               then Crate.ensureBuiltinWith Prepared.cratePrelude
               else Prepared.installCompilerPrelude
-      ioBind (CrateSession.runCheckedPlan mode cliVerify install plan file prefix) requireResult
+       in case plan of
+            Nothing -> CrateSession.runCheckedFile mode verify install file prefix
+            Just path -> CrateSession.runCheckedPlan mode verify install path file prefix
 
 compileCrateLLVMCommand noIncremental verifyAll arguments = case stripCheckedFlags noIncremental verifyAll arguments of
   Left message -> fatal message

@@ -17,7 +17,7 @@ fixtureRun command file output directory requested = do
       Crate.SpecRead initial original <- Crate.readSpec file >>= AP.need
       let paths = file : append (map snd (Crate.specSources initial)) (Crate.specDependencies initial)
           acquire guard action = withOutputLock guard output paths (\prefix ->
-            withCheckedDirectory guard directory paths prefix Nothing (action prefix))
+            withGraphLock guard directory paths prefix (\q -> ioBind compilerImageDigest (action prefix q)))
           publish guard prefix q compiler = do
             local <- fixtureSnapshot paths compiler
             Crate.SpecRead decoded text <- Crate.readSpec file >>= AP.need
@@ -45,7 +45,7 @@ fixtureRun command file output directory requested = do
             case answer of
               Left message -> ioReturn (Right ("damaged " ++ message))
               Right Nothing -> ioReturn (Right "miss")
-              Right (Just (pin,hint)) -> do
+              Right (Just (pin,hint,_)) -> do
                 Transaction.check (eqString hint "A") "test source hint"
                 let wanted = if eqString requested "" then pin else requested
                 fixtureCut "candidate"

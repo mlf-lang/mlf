@@ -1222,7 +1222,8 @@ reusePolicyChecks :: IO ()
 reusePolicyChecks = do
   let auditFlags = ["MLF_QUERY_SEMANTIC_AUDIT", "MLF_RENAME_AUDIT", "MLF_QUERY_PROFILE"]
       failpoint = "MLF_QUERY_FAILPOINT"
-      flags = failpoint : auditFlags
+      profile = "MLF_CRATE_PROFILE"
+      flags = profile : failpoint : auditFlags
       check label mode verify expected = do
         policy <- Session.reusePolicy mode verify
         let actual = case policy of Session.Ordinary -> False; Session.TryGeneration -> True
@@ -1237,12 +1238,20 @@ reusePolicyChecks = do
     forM_ flags $ \name -> do
       forM_ ["", "0", "1", "other"] $ \value -> do
         setEnv name value
-        let eligible = if name == failpoint then null value else value /= "1"
+        let eligible = if name == failpoint || name == profile then null value else value /= "1"
         check (name ++ "=" ++ value) Session.Incremental False eligible
       unsetEnv name
 
 checkedInputChecks :: FilePath -> IO ()
 checkedInputChecks dir = do
+  -- Fully unwind a deep chain before consulting active/seen at the
+  -- second root. A lazy series of deletes or inserts overflows small stacks.
+  let chain = map (H.literal . show) [1 .. 16384 :: Int]
+      paths = chain ++ ["second"]
+      edges = [] : map (:[]) (init chain) ++ [[head chain]]
+      roots = [last chain, "second"]
+  need "deep dependency closure rejected" (Session.orderedClosure roots paths edges)
+  need "unreachable second root accepted" (not (Session.orderedClosure [last chain] paths edges))
   let path name = H.literal (dir ++ "/" ++ name)
       specFile = path "inputs.spec"
       a = path "./Alpha.emlf"
@@ -1274,6 +1283,7 @@ checkedInputChecks dir = do
     _ -> False)
   P.writeFile b (H.literal (source "Beta" "2"))
   P.writeFile a (H.literal (source "Alpha" "1"))
+  observationChecks specFile (path "inputs") manifest a
   want <- sequence [expected "Alpha" a, expected "Beta" b]
   probe <- succeed (Crate.probeSources spec)
   need "probe source order, path or digest" (stamps probe == want)
@@ -1306,17 +1316,125 @@ checkedInputChecks dir = do
     T.Left msg -> H.unpack msg == "crate source declares Wrong, expected Alpha"
     _ -> False)
 
--- Project the actual cold report, then compare serialized bytes to the
--- compiler's next ordinary warm publication, including the final newline.
-projectWarmReport :: P.String -> IO P.ByteArray
-projectWarmReport file = do
+-- The result of an unsuccessful read must travel through Either on both
+-- hosts. A padded frame is legal in decodeSpec and canonicalizes away.
+observationChecks :: P.String -> P.String -> P.String -> P.String -> IO ()
+observationChecks file prefix raw source = do
+  let succeed action = action >>= eitherMLF
+      eitherMLF result = case result of
+        T.Left e -> fail (H.unpack e)
+        T.Right value -> pure value
+      local = succeed (Session.observeLocal file prefix)
+      rules = Session.ObservationRules "tool" "builtin" "checked" "compat"
+      choice = Session.SourceChoice True "" "source"
+      dep path semantic digest = Session.DependencyInput "unit" semantic "full" path 10 digest [("p","/p","x")]
+      graph path semantic digest = Session.DependencyInputs Session.ProvidedBuiltin
+        [("unit",path),("p","/p")] [Session.DependencyInput "p" "x" "meta" "/p" 1 "pbytes" [],dep path semantic digest]
+      deps = graph "/a" "s" "ci"
+      encode cfg inputs selection rows = Session.expectedFields (Session.ExpectedInputs cfg inputs selection rows)
+      different reason before after = do
+        h <- Query.sourceInputHash before
+        h' <- Query.sourceInputHash after
+        need (reason ++ " was ignored") (not (P.eqString before after || P.eqString h h'))
+      same reason a b = need reason (P.eqString a b)
+      fromLocal x = encode rules x choice deps
+  first@(Session.LocalInputs spec name path target _ rawHash canonicalHash inputs) <- local
+  let original = fromLocal first
+      changes = [Session.ObservationRules "tool2" "builtin" "checked" "compat",
+                 Session.ObservationRules "tool" "builtin2" "checked" "compat",
+                 Session.ObservationRules "tool" "builtin" "verify" "compat",
+                 Session.ObservationRules "tool" "builtin" "checked" "new-abi"]
+  local >>= same "observation changed on identical bytes" original . fromLocal
+  forM_ changes $ \cfg -> different "rule/config/image change" original (encode cfg first choice deps)
+  forM_ [Session.SourceChoice False "" "source", Session.SourceChoice True "Main" "source",
+         Session.SourceChoice True "" "lowered"] $ \selection ->
+    different "source selection" original (encode rules first selection deps)
+  case inputs of
+    Crate.SourceInput stamp n _ : rest -> different "dialect" original
+      (fromLocal (Session.LocalInputs spec name path target raw rawHash canonicalHash (Crate.SourceInput stamp n "other" : rest)))
+    _ -> fail "empty source fixture"
+  let (logical, physical) = Session.dependencyFields deps
+      (relocated, moved) = Session.dependencyFields (graph "/b" "s" "ci")
+      (changed, rewritten) = Session.dependencyFields (graph "/a" "new" "ci2")
+      (sameContract, newBytes) = Session.dependencyFields (graph "/a" "s" "ci2")
+      Session.DependencyInputs origin direct closure = deps
+  same "path leaked into the dependency contract" logical relocated
+  same "file checksum leaked into the dependency contract" logical sameContract
+  different "relocation" physical moved
+  different "body edit" physical newBytes
+  different "contract change" logical changed
+  different "interface file change" physical rewritten
+  forM_ [Session.DependencyInputs origin (reverse direct) closure,
+         Session.DependencyInputs origin direct (reverse closure)] $ \reordered ->
+    different "dependency order" original (encode rules first choice reordered)
+  P.writeFile file ("0" P.++ raw)
+  padded@(Session.LocalInputs _ _ _ _ _ otherHash normalized _) <- local
+  same "padded spec changed normalization" normalized canonicalHash
+  different "raw framing digest" rawHash otherHash
+  different "raw frame" original (fromLocal padded)
+  let Crate.CrateSpec ident entry mode table edges cache builtin = spec
+  P.writeFile file (Crate.canonicalSpec (Crate.CrateSpec ident entry mode table edges (cache P.++ " ") builtin))
+  edited@(Session.LocalInputs _ _ _ _ _ _ changedHash _) <- local
+  different "significant spec whitespace" canonicalHash changedHash
+  different "spec field" original (fromLocal edited)
+  P.writeFile file raw
+  before <- P.readFile source
+  P.writeFile source (H.literal (init (H.unpack before) ++ " "))
+  local >>= different "one source byte" original . fromLocal
+  P.writeFile source before
+  local >>= same "restored inputs differ" original . fromLocal
+
+-- Read counts from the actual invocation. No projected all-hit flags.
+readCheckedReport :: P.String -> IO (Session.ReportBasis, Session.RunFacts)
+readCheckedReport file = do
   report <- PJson.read file
   let field key = PJson.text . PJson.get key
+      count key = case PJson.get key report of
+        PJson.Number n -> P.readInt n
+        _ -> error "missing measured count"
       row group = Query.GroupResult (field "id" group) (PJson.getStrings "members" group)
         (PJson.bool (PJson.get "cached" group)) (field "semantic_fingerprint" group) (field "query_key" group)
       rows = map row (PJson.values (PJson.get "groups" report))
-      warm = Session.warmReport (Query.QueryReport (Std.length rows) 0 rows)
-  P.byteArrayFromString (Query.reportJSON (field "crate" report) (field "semantic_fingerprint" report) warm)
+      actual = Query.QueryReport (count "inferred_groups") (count "reused_groups") rows
+      unknown = Session.RunCosts T.Nothing T.Nothing T.Nothing T.Nothing T.Nothing T.Nothing
+      owner = field "crate" report
+      fingerprint = field "semantic_fingerprint" report
+  pure (Session.reportBasis owner fingerprint actual,Session.runFacts owner fingerprint unknown actual)
+
+reportChecks :: IO ()
+reportChecks = do
+  let first = Query.GroupResult "second" ["b", "a"] False "s1" "k1"
+      lastGroup = Query.GroupResult "first" ["z"] True "s2" "k2"
+      cold = Query.QueryReport 2 0 [first,Query.GroupResult "first" ["z"] False "s2" "k2"]
+      basis = Session.reportBasis "c" "s" cold
+      mixed = Query.QueryReport 1 1 [first,lastGroup]
+      work n t = T.Just (Session.Work n t)
+      costs = Session.RunCosts (work 3 700) T.Nothing (work 1 900) (work 2 300) (work 1 5) (work 1 6)
+      facts@(Session.RunFacts _ _ _ _ _ outcomes _) = Session.runFacts "c" "s" costs mixed
+      rejected result = case result of T.Left _ -> True; _ -> False
+  let warm = Query.QueryReport 0 2 [Query.GroupResult "second" ["b","a"] True "s1" "k1",lastGroup]
+      packed = Session.packedBasis basis
+  case Session.replayReport "c" "s" packed of
+    T.Right (json,_) -> need "whole hit report changed" (P.eqString json (Query.reportJSON "c" "s" warm))
+    _ -> fail "whole hit report rejected"
+  need "wrong owner accepted" (rejected (Session.replayReport "x" "s" packed))
+  need "wrong semantic accepted" (rejected (Session.replayReport "c" "x" packed))
+  need "wrong count accepted" (rejected (Session.assembleReport packed (Session.ReuseAll 3 costs)))
+  need "mixed replay accepted" (rejected (Session.assembleReport packed facts))
+  need "detached all-reused count accepted" (rejected (Session.assembleReport basis (Session.ReuseAll 2 costs)))
+  case Session.assembleReport basis facts of
+    T.Right (encoded, Session.RunCosts (T.Just (Session.Work 3 700)) T.Nothing (T.Just (Session.Work 1 900))
+                       (T.Just (Session.Work 2 300)) (T.Just (Session.Work 1 5)) (T.Just (Session.Work 1 6))) ->
+      need "mixed warm report changed" (P.eqString encoded (Query.reportJSON "c" "s" mixed))
+    _ -> fail "current work measurements were lost"
+  let other members digest = Session.reportBasis "c" "s" (Query.QueryReport 1 1
+        [Query.GroupResult "second" members False digest "k1",lastGroup])
+  forM_ [Session.reportBasis "other" "s" cold, Session.reportBasis "c" "other" cold,
+         other ["a","b"] "s1", other ["b","a"] "changed"] $ \differentBasis ->
+    need "accepted mixed facts from a different basis" (rejected (Session.assembleReport differentBasis facts))
+  forM_ [Session.RunFacts "c" "s" 0 2 2 outcomes costs,Session.RunFacts "c" "s" 1 1 3 outcomes costs,
+         Session.RunFacts "c" "s" 1 1 2 (reverse outcomes) costs] $ \bad ->
+    need "accepted inconsistent report" (rejected (Session.assembleReport basis bad))
 
 -- Verify loadPlanWith retainObjects=False drops upstream CrateObjects while
 -- producing byte-identical .mlfci/.mlfco/.queries artifacts to standalone builds.
@@ -1390,24 +1508,43 @@ loadPlanCheckedChecks scratch = bracket (createDirectory scratch >> canonicalize
   succeed (Session.compileSpecFileUsingInstaller False noInstall rootSpec rootPrefix)
   depBase <- snapshot "dep"
   rootBase <- snapshot "root"
-  expectedDep <- projectWarmReport (path "dep.queries")
-  expectedRoot <- projectWarmReport (path "root.queries")
+  (expectedDep,_) <- readCheckedReport (path "dep.queries")
+  (expectedRoot,_) <- readCheckedReport (path "root.queries")
   forM_ ["dep.mlfci", "dep.mlfco", "dep.queries", "root.mlfci", "root.mlfco", "root.queries"] $ \f ->
     removeIfExists (dir ++ "/" ++ f)
   succeed (Session.compileSpecFileUsingInstaller False noInstall depSpec depPrefix)
   succeed (Session.compileSpecFileUsingInstaller False noInstall rootSpec rootPrefix)
   depWarmBase <- snapshot "dep"
   rootWarmBase <- snapshot "root"
-  let checkReport label expected (_, _, qr) =
+  let checkReport label basis (_, _, qr) = do
+        (_,actual) <- readCheckedReport (path (label ++ ".queries"))
+        (encoded,_) <- succeed (pure (Session.assembleReport basis actual))
+        expected <- P.byteArrayFromString encoded
         P.byteArrayEqual expected qr >>= need (label ++ " projected warm report differs")
   checkReport "dep" expectedDep depWarmBase
   checkReport "root" expectedRoot rootWarmBase
-  let first = Query.GroupResult "second" ["b", "a"] False "s1" "k1"
-      lastGroup = Query.GroupResult "first" ["z"] True "s2" "k2"
-      projected = Session.warmReport (Query.QueryReport 1 1 [first, lastGroup])
-      expectedRows = [Query.GroupResult "second" ["b", "a"] True "s1" "k1", lastGroup]
-  need "warm projection reordered or changed a mixed report"
-    (P.eqString (Query.reportJSON "c" "s" projected) (Query.reportJSON "c" "s" (Query.QueryReport 0 2 expectedRows)))
+  reportChecks
+  let observeGraph admissions = do
+        Crate.SpecRead spec _ <- succeed (Crate.readSpec rootSpec)
+        sources <- succeed (Crate.loadSources (Crate.specSources spec))
+        choice <- succeed (pure (Session.sourceChoice spec sources))
+        succeed (Session.observeGraph admissions spec choice)
+  (graph,admissions) <- observeGraph Session.emptyAdmissions
+  (again,_) <- observeGraph admissions
+  let projection rows = case Session.dependencyFields rows of (a,b) -> map H.unpack [a,b]
+  need "admitted graph changed on reread" (projection graph == projection again)
+  let metadata = path "dep.mlfci"
+  disk <- succeed (Storage.readRaw metadata)
+  initial <- P.readByteArray disk 0
+  P.writeByteArray disk 0 (if initial == 0 then 1 else 0)
+  P.writeByteFileOrError metadata disk >>= need "cannot replace observed interface" . (== "") . H.unpack
+  Crate.SpecRead rootInput _ <- succeed (Crate.readSpec rootSpec)
+  altered <- Session.observeGraph admissions rootInput (Session.SourceChoice False "" "source")
+  need "stale admission bypassed disk bytes" (case altered of T.Left _ -> True; _ -> False)
+  P.writeByteArray disk 0 initial
+  P.writeByteFileOrError metadata disk >>= need "cannot restore observed interface" . (== "") . H.unpack
+  (restored,_) <- observeGraph admissions
+  need "valid interface not readmitted" (projection graph == projection restored)
   forM_ ["dep.queries", "root.queries"] $ \qf -> do
     rep <- PJson.read (path qf)
     need (qf ++ " standalone warm inferred_groups /= 0") (PJson.equal (PJson.get "inferred_groups" rep) (PJson.num 0))

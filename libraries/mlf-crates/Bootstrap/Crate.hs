@@ -11,6 +11,9 @@
 
 module Bootstrap.Crate where
 
+import qualified Bootstrap.ArtifactPair as AP
+import qualified Bootstrap.ArtifactStorage as Storage
+import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.BuiltinPreludeContext as Builtin
 import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.Classes as Classes
@@ -24,6 +27,7 @@ import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.NameEncoding as NameEncoding
+import qualified Bootstrap.OutputTransaction as Transaction
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Resolved as R
 import qualified Bootstrap.Separate as Separate
@@ -215,22 +219,82 @@ sourceStamp name path digest =
     )
     (\err -> ioReturn (Left (textFromChars (ioeGetErrorString err))))
 
--- Only an eligible probe should pay for a separate digest pass. decodeSpec
--- has already established the ordering and uniqueness of the module names.
-probeSources :: CrateSpec -> IO (Either String [SourceStamp])
-probeSources spec =
+-- File observations are local to one probe. Only the length and SHA of
+-- the captured bytes may leave it, never a mutable byte array or handle.
+-- readFile/fileDigest failures on native hosts need not be IOErrors.
+data SourceInput = SourceInput SourceStamp Int String
+
+observedText path = do
+  raw <- Storage.readRaw path
+  case raw of
+    Left message -> ioReturn (Left (path ++ ": " ++ message))
+    Right bytes -> do
+      text <- Wire.strictUtf8 Storage.maxBytes bytes
+      digest <- byteArrayDigest bytes
+      ioReturn
+        ( do
+            value <- text
+            ensure (Query.validSourceContextDigest digest) "cannot fingerprint crate input"
+            Right (value, digest)
+        )
+
+-- Reconstruct the parsed, sorted table. No directory is searched in
+-- MLF-CRATE-1. A failed lookup rejects the observation instead of dropping
+-- the missing row. An empty entry is the protocol's library bit.
+canonicalSpec (CrateSpec identity entry mode sources dependencies cache prelude) =
+  Separate.pack
+    [ "MLF-CRATE-1",
+      identity,
+      entry,
+      case mode of NoImplicitPrelude -> "true"; ImplicitPrelude -> "false",
+      Separate.pack (map (\(name, path) -> Separate.pack [name, path]) sources),
+      Separate.pack dependencies,
+      cache,
+      prelude
+    ]
+
+-- .hs has exactly one admissible dialect. For other suffixes read the
+-- selector from the same bytes. Neither branch certifies a valid module.
+sourceDialect path bytes =
+  if Lexer.sourceHasSuffix path ".hs"
+    then ioReturn (Right (Lexer.sourceSyntaxName SharedHaskellV1))
+    else do
+      text <- Wire.strictUtf8 Storage.maxBytes bytes
+      ioReturn
+        ( do
+            source <- text
+            syntax <- Lexer.selectSourcePrologue path source
+            Right (Lexer.sourceSyntaxName syntax)
+        )
+
+observeSources :: CrateSpec -> IO (Either String [SourceInput])
+observeSources spec =
   let go acc paths = case paths of
         [] -> ioReturn (Right (reverse acc))
         (name, path) : rest -> do
-          present <- fileExists path
+          present <- if Host.hasNul path 0 then ioReturn False else fileExists path
           if not present
             then ioReturn (Left ("crate source does not exist: " ++ path))
             else do
-              result <- sourceStamp name path (fileDigest path)
-              case result of
-                Left message -> ioReturn (Left message)
-                Right stamp -> go (stamp : acc) rest
+              raw <- Storage.readRaw path
+              case raw of
+                Left message -> ioReturn (Left (path ++ ": " ++ message))
+                Right bytes -> do
+                  size <- lengthByteArray bytes
+                  result <- sourceStamp name path (byteArrayDigest bytes)
+                  syntax <- sourceDialect path bytes
+                  case do
+                    stamp <- result
+                    dialect <- syntax
+                    Right (SourceInput stamp size dialect) of
+                    Left message -> ioReturn (Left message)
+                    Right row -> go (row : acc) rest
    in go [] (specSources spec)
+
+probeSources :: CrateSpec -> IO (Either String [SourceStamp])
+probeSources spec = do
+  rows <- observeSources spec
+  ioReturn (mapEither (map (\(SourceInput stamp _ _) -> stamp)) rows)
 
 loadSourcesObserved ::
   Bool ->
@@ -752,7 +816,153 @@ memberFileLookupFrom identity sources units =
 
 parentDirectory path = Host.parentDirectory path
 
+hostWindows :: IO Bool
+hostWindows = do
+  executable <- getExecutablePath
+  ioReturn (Host.driveRoot executable || Host.uncRoot executable)
+
+-- Only split at native separators. Keep the trailing separator of the
+-- parent, including /, drive roots and UNC shares. Never realpath a
+-- not-yet-created PREFIX or replace its last component with a link target.
+hostPathParts :: Bool -> String -> (String, String)
+hostPathParts windows path =
+  let size = stringLength path
+      start :: Int -> Int
+      start i =
+        if i == 0
+          then 0
+          else
+            let c = stringCodeAt path (i - 1)
+             in if c == 47 || (windows && c == 92) then i else start (i - 1)
+      driveRelative = windows && size >= 2 && stringCodeAt path 1 == 58 && start size == 0
+      at = if driveRelative then 2 else start size
+      leaf = stringSlice path at (size - at)
+      parent = if at == 0 then "." else if driveRelative then stringSlice path 0 2 ++ "." else stringSlice path 0 at
+   in (parent, leaf)
+
+hostParentDirectory :: String -> IO String
+hostParentDirectory prefix = do
+  windows <- hostWindows
+  ioReturn (fst (hostPathParts windows prefix))
+
 ensureBuiltin = ensureBuiltinWith Nothing
+
+-- Library-only policy for a compiler without a generated image. The
+-- CLI uses the verified image policy in CrateSession.
+builtinImageFields = Literal.imageFields (Literal.imageWith (\bytes _ -> ioReturn (Right bytes)))
+
+installCheckedPrelude :: String -> IO (Either String (Maybe BuiltinInstallReceipt))
+installCheckedPrelude prefix =
+  let fallback _ = ioReturn (Right Nothing)
+   in case Artifact.builtinPrelude of
+        Left _ -> fallback prefix
+        Right object -> do
+          images <- builtinImageFields object
+          case images of
+            Left _ -> fallback prefix
+            Right (ci, co) -> installCheckedImages ci co prefix
+
+-- These helpers are public. The managed entry in CrateSession fixes
+-- both the installer and the receipt consumer internally.
+installCheckedImages ci co prefix =
+  let fallback _ = ioReturn (Right Nothing)
+      accept target iface body _ = ioBind (builtinInstallReceipt target iface body) (\receipt -> ioReturn (Right receipt))
+   in withBuiltinImages fallback accept prefix ci co
+
+-- The lock is released on normal return, Left and caught IOErrors.
+-- Fatal HostError and process termination are outside catchIOError.
+
+withBuiltinImages fallback accept prefix iface body = do
+  directory <- hostParentDirectory prefix
+  code <- Query.cacheCommand ["/bin/mkdir", "-p", directory]
+  if code /= 0
+    then ioReturn (Left "cannot create shared Prelude directory")
+    else do
+      lock <- acquireFileLock (prefix ++ ".lock")
+      result <-
+        catchIOError
+          ( do
+              installed <- installedImages prefix iface body
+              case installed of
+                Nothing -> ioReturn Nothing
+                Just (Left message) -> ioReturn (Just (Left message))
+                Just (Right metadata) -> ioBind (accept prefix iface body metadata) (\value -> ioReturn (Just value))
+          )
+          (\err -> ioReturn (Just (Left (textFromChars (ioeGetErrorString err)))))
+      releaseFileLock lock
+      case result of { Nothing -> fallback prefix; Just outcome -> ioReturn outcome }
+
+installedImages prefix iface body = do
+  let metadata = prefix ++ ".mlfci"; executable = prefix ++ ".mlfco"
+  hasInterface <- fileExists metadata
+  hasObject <- fileExists executable
+  if not hasInterface && not hasObject
+    then do
+      written <- writeBuiltinImages prefix iface body
+      ioReturn (Just (mapEither (\_ -> metadata) written))
+    else
+      if not (hasInterface && hasObject)
+        then ioReturn Nothing
+        else do
+          sameInterface <- exactImage metadata iface
+          sameObject <- if sameInterface then exactImage executable body else ioReturn False
+          ioReturn (if sameInterface && sameObject then Just (Right metadata) else Nothing)
+
+-- A fixed .new leaf can already alias a live generation. Open only
+-- fresh files in an exclusive directory on the destination filesystem.
+-- Publish the object first and the matching interface last.
+writeBuiltinImages prefix iface body =
+  AP.attempt (do
+    -- As in writeRawAtomic, follow symlinks to directories. Reject
+    -- either destination before replacing even the first member.
+    objectDirectory <- directoryExists (prefix ++ ".mlfco")
+    interfaceDirectory <- directoryExists (prefix ++ ".mlfci")
+    Transaction.check (not (objectDirectory || interfaceDirectory)) "artifact destination is a directory"
+    directory <- hostParentDirectory prefix
+    parent <- canonicalPath directory
+    Transaction.scratch (parent ++ "/.mlf-prelude-") (\dir -> do
+      let publish suffix bytes = do
+            let staged = dir ++ "/builtin" ++ suffix
+            Storage.writeRaw staged bytes >>= AP.need
+            same <- exactImage staged bytes
+            Transaction.check same "changed staged Prelude image"
+            Transaction.replace staged (prefix ++ suffix)
+      publish ".mlfco" body
+      publish ".mlfci" iface))
+
+exactImage = exactImageProfiled Nothing
+
+exactImageProfiled profile path expected =
+  Host.phaseIO
+    profile
+    "validate_ms"
+    ( do
+        limit <- lengthByteArray expected
+        acquired <- Host.phaseIO profile "read_ms" (readByteFileOrError path limit)
+        case acquired of
+          (message, bytes) ->
+            if eqString message ""
+              then Storage.sameBytes bytes expected
+              else ioReturn False
+    )
+
+-- This public value is not a capability. The private managed driver
+-- accepts no external receipt. It hashes the exact images accepted
+-- under the builtin lock, never a later read of either file.
+data BuiltinInstallReceipt = BuiltinInstallReceipt String Int String String Int String
+
+builtinInstallReceipt prefix iface body = do
+  ci <- canonicalPath (prefix ++ ".mlfci")
+  co <- canonicalPath (prefix ++ ".mlfco")
+  ni <- lengthByteArray iface
+  no <- lengthByteArray body
+  hi <- byteArrayDigest iface
+  ho <- byteArrayDigest body
+  ioReturn
+    ( if Query.validSourceContextDigest hi && Query.validSourceContextDigest ho
+        then Just (BuiltinInstallReceipt ci ni hi co no ho)
+        else Nothing
+    )
 
 -- Both formal readers and exact interface equality guard disk hits. A
 -- miss can install the split object generated with the checked compiler
@@ -764,34 +974,44 @@ ensureBuiltinWith witness prefix =
        ) of
     Left message -> ioReturn (Left message)
     Right expected ->
-      do
-        let metadata = (prefix ++ ".mlfci")
-        code <-
-          Query.cacheCommand ["/bin/mkdir", "-p", parentDirectory prefix]
-        if (code /= 0)
-          then ioReturn (Left "cannot create shared Prelude directory")
-          else do
-            lock <- acquireFileLock (prefix ++ ".lock")
-            existing <- Artifact.readInterface metadata
-            object <-
-              case existing of
+      ensureBuiltinMatching expected prefix (Left witness)
+
+-- A differing physical representation can still be a valid ordinary
+-- installation. Preserve it and never mint a managed receipt for it.
+ensureBuiltinMatching expected prefix source = do
+  let metadata = (prefix ++ ".mlfci")
+  directory <- hostParentDirectory prefix
+  code <- Query.cacheCommand ["/bin/mkdir", "-p", directory]
+  if (code /= 0)
+    then ioReturn (Left "cannot create shared Prelude directory")
+    else do
+      lock <- acquireFileLock (prefix ++ ".lock")
+      existing <- Artifact.readInterface metadata
+      object <-
+        case existing of
+          Left message -> ioReturn (Left message)
+          Right iface -> Artifact.readObject (prefix ++ ".mlfco") iface
+      let valid =
+            case object of
+              Left _ -> False
+              Right prior ->
+                Artifact.sameAdmittedInterface expected (Artifact.objectInterface prior)
+      result <-
+        if valid
+          then ioReturn (Right ())
+          else case source of
+            Right (ci, co) -> writeBuiltinImages prefix ci co
+            Left witness -> do
+              candidate <- builtinForInstall witness
+              case candidate of
                 Left message -> ioReturn (Left message)
-                Right iface -> Artifact.readObject (prefix ++ ".mlfco") iface
-            let valid =
-                  case object of
-                    Left _ -> False
-                    Right prior ->
-                      Artifact.sameAdmittedInterface expected (Artifact.objectInterface prior)
-            result <-
-              if valid
-                then ioReturn (Right ())
-                else do
-                  candidate <- builtinForInstall witness
-                  case candidate of
+                Right builtin -> do
+                  images <- builtinImageFields builtin
+                  case images of
                     Left message -> ioReturn (Left message)
-                    Right builtin -> Artifact.writeObjectAtomicEither prefix builtin
-            releaseFileLock lock
-            ioReturn (mapEither (\_ -> metadata) result)
+                    Right (ci, co) -> writeBuiltinImages prefix ci co
+      releaseFileLock lock
+      ioReturn (mapEither (\_ -> metadata) result)
 
 builtinForInstall witness = case witness of
   Just (checked, encoded) -> do
@@ -821,26 +1041,33 @@ needsBuiltin mode =
 
 withPreludeMetadata = withPreludeMetadataUsing id
 
+builtinProvider project =
+  find (\(_, value) -> elem eqString "MLF.Primitive" (Artifact.crateModules (project value)))
+
 withPreludeMetadataUsing project existing load install spec sources interfaces =
   if needsBuiltin (specMode spec) sources
     then do
       builtin <-
-        case find
-          ( \(_, value) ->
-              elem eqString "MLF.Primitive" (Artifact.crateModules (project value))
-          )
-          interfaces of
+        case builtinProvider project interfaces of
           Just entry -> ioReturn (existing entry)
-          Nothing -> install (specPrelude spec)
+          Nothing -> do
+            result <- install (specPrelude spec)
+            case result of
+              Left message -> ioReturn (Left message)
+              Right path -> do
+                -- The ordinary loader also indexes its rows by real path.
+                -- Keep absent-file diagnostics with the loader.
+                present <- fileExists path
+                if present then ioBind (canonicalPath path) (\actual -> ioReturn (Right actual)) else ioReturn (Right path)
       case builtin of
         Left message -> ioReturn (Left message)
-        Right metadata ->
-          do
-            let updated =
-                  withDependencies spec (nubBy eqString (metadata : specDependencies spec))
-            loaded <- load (specDependencies updated)
-            ioReturn (mapEither (updated,) loaded)
+        Right metadata -> loadWithBuiltin load spec metadata
     else ioReturn (Right (spec, interfaces))
+
+loadWithBuiltin load spec metadata = do
+  let updated = withDependencies spec (nubBy eqString (metadata : specDependencies spec))
+  loaded <- load (specDependencies updated)
+  ioReturn (mapEither (updated,) loaded)
 
 data SpecRead = SpecRead CrateSpec String
 
