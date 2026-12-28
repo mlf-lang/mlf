@@ -21,6 +21,7 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.NCG.Target as Target
+import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
@@ -2825,6 +2826,7 @@ objectEvidence b result owner library emitted contract extra = do
 -- receipts and build caches. The resolver lists children before parents.
 -- The last package must be the independently requested metadata path.
 data Installation = Installation
+  NativeCrate.Scope
   (Map String Artifact.PublishedMetadata)
   [(String,Artifact.CrateInterface)]
   (Map String (String,Artifact.CrateObject))
@@ -2842,13 +2844,18 @@ installedClosure witness plan root = Pair.attempt (do
       decode raw = do
         fields <- Separate.unpack raw
         case fields of
-          ["MLF-CRATE-LINK-1",records] -> do
+          [version,records] -> do
+            scope <- case version of
+              "MLF-CRATE-LINK-1" -> Right (\_ _ -> NativeCrate.compatible)
+              "MLF-CRATE-LINK-2" -> Right NativeCrate.isolated
+              _ -> Left "invalid installed link plan"
             items <- Separate.unpack records
-            S.traverseEither row items
+            inputs <- S.traverseEither row items
+            Right (scope,inputs)
           _ -> Left "invalid installed link plan"
   contents <- readFile plan
-  inputs <- Pair.need (decode contents)
-  rows <- Session.loadInstalledObjects witness root inputs >>= Pair.need
+  (scope,inputs) <- Pair.need (decode contents)
+  (views,rows) <- Session.loadInstalledObjects witness root inputs >>= Pair.need
   let metadata (path,bytes,object) = (path,Artifact.PublishedMetadata bytes (Right (Artifact.objectInterface object)))
       address (path,_,object) = (path,Artifact.objectInterface object)
       body ((_,_,object),(_,path,pin)) = (path,(pin,object))
@@ -2856,13 +2863,14 @@ installedClosure witness plan root = Pair.attempt (do
   result <- Pair.need (case S.reverse objects of
     [] -> Left "empty installed closure"
     object : _ -> Right object)
-  ioReturn (Installation (Map.fromList compareString (S.map metadata rows)) (S.map address rows)
+  ioReturn (Installation (scope views objects) (Map.fromList compareString (S.map metadata rows)) (S.map address rows)
     (Map.fromList compareString (S.map body (S.zip rows inputs))) objects result))
 
-installationFiles (Installation _ rows _ _ _) =
+installationFiles (Installation _ _ rows _ _ _) =
   S.concatMap (\(path,_) -> [path,Artifact.objectPath path]) rows
 
-linkInstallation (Installation _ rows _ objects root) = do
+linkInstallation (Installation scope _ rows _ objects root) = do
+  S.ensure (S.not (NativeCrate.isIsolated scope)) "isolated link requires a native request"
   let ifaces = S.map S.snd rows
   checked <- Artifact.linkCheckedObjects objects (Artifact.crateId (Artifact.objectInterface root))
   Right (checked,Codegen.closureStrictRows ifaces,Codegen.closureNewtypeRows ifaces)

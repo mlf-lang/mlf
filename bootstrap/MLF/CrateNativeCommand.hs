@@ -157,16 +157,20 @@ libraryOutputs :: LibraryRequest -> Maybe String -> [String]
 libraryOutputs (LibraryRequest _ contract _ _ unfoldingsOut _) closure =
   contract : L.mapMaybe L.id [unfoldingsOut, closure]
 
-nativeContractHeader owner identity =
+nativeContractHeader = contractHeaderFor NativeCrate.compatible
+
+contractHeaderFor scope owner identity =
   J.object
     [ ("format", J.str NativeArtifact.crateFormat),
-      ("export_abi", J.str NativeCrate.nativeABI),
+      ("export_abi", J.str (NativeCrate.exportABI scope)),
       ("runtime_abi", J.str LLVM.runtimeAbi),
       ("crate_id", J.str owner),
       ("identity", J.str identity)
     ]
 
-nativeContract contract =
+nativeContract = nativeContractFor NativeCrate.compatible
+
+nativeContractFor scope contract =
   let binding slot (key, ty) =
         J.object
           [ ("key", J.str key),
@@ -195,7 +199,7 @@ nativeContract contract =
             ("slot", J.num slot),
             ("strict_order", J.array (L.map J.num order))
           ]
-      header = nativeContractHeader (NativeCrate.contractCrate contract) (NativeCrate.contractIdentity contract)
+      header = contractHeaderFor scope (NativeCrate.contractCrate contract) (NativeCrate.contractIdentity contract)
       base =
         J.set
           "status"
@@ -363,11 +367,15 @@ symbolsWithinLimit limit bytes size =
 -- An installed request must stay within the admitted pairs, even on fallback.
 data Bodies
   = Ordinary (Map String Artifact.CrateObject)
-  | Installed (Map String (String,Artifact.CrateObject))
+  | Installed NativeCrate.Scope (Map String (String,Artifact.CrateObject))
+
+scopeOf bodies = case bodies of
+  Ordinary _ -> NativeCrate.compatible
+  Installed scope _ -> scope
 
 snapshot bodies headers file bytes = case bodies of
   Ordinary _ -> Artifact.decodeInterfaceSnapshot headers file bytes
-  Installed _ -> case SourceMap.lookup compareString file headers of
+  Installed _ _ -> case SourceMap.lookup compareString file headers of
     Nothing -> ioReturn (Left "missing installed interface")
     Just (Artifact.PublishedMetadata saved result) -> do
       same <- Storage.sameBytes bytes saved
@@ -391,7 +399,7 @@ readBody bodies headers row@(metadata,iface) expected = case bodies of
   Ordinary retained -> case expected of
     Nothing -> Artifact.readClosureObject Nothing retained headers row
     Just (path,digest) -> Artifact.readPinnedObjectWithInterfaces headers path digest iface
-  Installed objects -> case expected of
+  Installed _ objects -> case expected of
     Nothing -> ioReturn (installedBody objects row (Artifact.objectPath metadata) Nothing)
     Just (file,pin) -> ioReturn (installedBody objects row file (Just pin))
 
@@ -425,7 +433,16 @@ verifyAdmittedInterfaceDigest bodies snapshots metadata iface expected proof = d
 canonicalTargetPath :: String -> IO String
 canonicalTargetPath = Session.canonicalTargetPath
 
+-- Check both directions before discovering candidates, including the
+-- implicit pool derived from checked objects without any table pins.
 loadUnfoldings snapshots proof unfoldingTables bodies rows root =
+  if NativeCrate.isIsolated (scopeOf bodies)
+    then do
+      _ <- requireResult (L.ensure (L.null (J.items unfoldingTables)) "isolated native request cannot use unfolding tables")
+      ioReturn (SourceMap.empty, SourceMap.empty)
+    else loadCompatibleUnfoldings snapshots proof unfoldingTables bodies rows root
+
+loadCompatibleUnfoldings snapshots proof unfoldingTables bodies rows root =
   let wanted = NativeCrate.unfoldingRequests root
       tailWanted = NativeCrate.tailUnfoldingRequests root
       selectKeys = Set.union compareString wanted (NativeCrate.crateForeignKeys root)
@@ -509,7 +526,7 @@ loadUnfoldings snapshots proof unfoldingTables bodies rows root =
                               else do
                                 object <- case bodies of
                                   Ordinary _ -> decodeVerified bytes iface
-                                  Installed objects -> requireResult (installedBody objects row path (Just digest))
+                                  Installed _ objects -> requireResult (installedBody objects row path (Just digest))
                                 case collectLegacy isBuiltin iface object known poolKnown of
                                   (nextKnown, nextPool) ->
                                     seq (SourceMap.size nextKnown) (seq (SourceMap.size nextPool) (ioReturn (nextKnown, nextPool)))
@@ -574,7 +591,7 @@ recordedLibraryProof report metadata rows supplied providers unfoldingTables = d
 
 -- The installed closure is already complete. A request can constrain it
 -- further, but cannot substitute a different checked interface or body.
-checkProof (B.Installation headers _ objects _ _) proof =
+checkProof (B.Installation _ headers _ objects _ _) proof =
   let verify (file,value) = do
         expected <- case value of
           J.String text -> ioReturn text
@@ -600,34 +617,35 @@ protectOutputs outputs inputs = do
   separate <- Session.separateWriters (L.concatMap names outputs) inputs
   requireResult (L.ensure separate "installed output overlaps another output or input")
 
-installedLibrary closure@(B.Installation headers rows objects _ root) plan request output target = do
-  parsed@(LibraryRequest identity report proof providers unfoldings tables) <- libraryRequest request
+installedLibrary closure@(B.Installation scope headers rows objects _ root) plan request output target = do
+  parsed@(LibraryRequest key report proof providers unfoldings tables) <- libraryRequest request
+  identity <- NativeArtifact.factoryIdentity scope key
   let inputs = L.map (\(_,row) -> J.getText "path" "" row) (J.items tables)
       outputs = if eqString output "" then [] else [output]
       load = ioReturn (Right (headers,(rows,root)))
-      bodies = Installed objects
+      bodies = Installed scope objects
   protectOutputs (L.append outputs (libraryOutputs parsed Nothing))
     (plan : request : L.append inputs (B.installationFiles closure))
   checkProof closure proof
   case target of
     Nothing -> libraryUsing bodies load identity report proof providers unfoldings tables
     Just selected -> do
-      emitLibraryObjectUsing bodies NativeCrate.prepareLibraryWithDirect selected (NCG.emitObjectFor selected)
+      emitLibraryObjectUsing bodies (NativeCrate.prepareLibraryFor scope) selected (NCG.emitObjectFor selected)
         output load identity report proof providers unfoldings tables
       ioReturn []
 
-installedProgram closure@(B.Installation headers rows objects _ root) plan request output target = do
+installedProgram closure@(B.Installation scope headers rows objects _ root) plan request output target = do
   (native@(Plan path _ targetFile proof _),report) <- programRequest request
   let outputs = if eqString output "" then [report] else [output,report]
-      bodies = Installed objects
+      bodies = Installed scope objects
   protectOutputs outputs (plan : request : path : targetFile : B.installationFiles closure)
   checkProof closure proof
   case target of
     Nothing -> do
-      generated <- buildPinned (protectOutputs outputs) Nothing emitDependenciesUsing native headers bodies rows root
+      generated <- buildPinned (protectOutputs outputs) Nothing (emitDependenciesFor scope) native headers bodies rows root
       saveProgram report generated
     Just selected -> do
-      emitObjectPinnedUsing (protectOutputs outputs) prepareDependenciesUsing selected (NCG.emitObjectFor selected)
+      emitObjectPinnedUsing (protectOutputs outputs) (prepareDependenciesFor scope) selected (NCG.emitObjectFor selected)
         output native report headers bodies rows root
       ioReturn []
 
@@ -668,12 +686,14 @@ emitLibrarySnapshot = libraryUsing (Ordinary SourceMap.empty)
 
 libraryUsing bodies =
   libraryRetaining bodies
-    (\templates providers identity headers root -> ioReturn (NativeCrate.emitLibraryWithDirect templates providers identity headers root))
+    (\templates providers identity headers root -> ioReturn (NativeCrate.emitLibraryFor (scopeOf bodies) templates providers identity headers root))
     (\_ -> ioReturn [])
 
 -- Both package builds and sealed installations lower a checked provider
 -- through this gate before publishing any native bytes.
-lowerLibraryObjectFor target lower symbol prepared = case prepared of
+lowerLibraryObjectFor = lowerLibraryFor NativeCrate.compatible
+
+lowerLibraryFor scope target lower symbol prepared = case prepared of
   Left message -> ioReturn (Left message)
   Right (Left reason) -> ioReturn (Right (Left reason))
   Right (Right (unit, confirm)) -> do
@@ -682,7 +702,7 @@ lowerLibraryObjectFor target lower symbol prepared = case prepared of
       ( do
           Prepare.NativeObject bytes exported references <- generated
           contract <- confirm exported references
-          _ <- NativeArtifact.validateContract Prepare.runtimeAbi (NativeCrate.contractCrate contract) symbol (nativeContract contract)
+          _ <- NativeArtifact.validateContractFor scope Prepare.runtimeAbi (NativeCrate.contractCrate contract) symbol (nativeContractFor scope contract)
           Right (Right (bytes, contract))
       )
 
@@ -706,7 +726,7 @@ emitLibraryObjectUsing bodies prepare target lower output load identity report p
               Right (Right (unit, _)) -> LLVM.demandNativeUnit unit
               _ -> ()
         ready <- CrateCodegen.nativePhase "prepare_library_ms" demand (ioReturn prepared)
-        lowerLibraryObjectFor target lower symbol ready
+        lowerLibraryFor (scopeOf bodies) target lower symbol ready
   let inputs = L.map (\(_, row) -> J.getText "path" "" row) (J.items tables)
       protected = report : (report ++ ".new") : (case unfoldingsOut of Nothing -> inputs; Just path -> path : (path ++ ".new") : inputs)
       guarded = do
@@ -723,6 +743,12 @@ emitLibraryObjectRetaining = emitLibraryObjectRetainingFor Target.defaultTarget
 
 libraryRetaining bodies generate unsupported load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
   if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity"
+  let scope = scopeOf bodies
+  _ <- requireResult (L.ensure (L.not (NativeCrate.isIsolated scope && L.isJust unfoldingsOut))
+         "isolated native request cannot publish unfoldings")
+  _ <- requireResult (L.ensure (L.not (NativeCrate.isIsolated scope) ||
+        (case providersJson of J.Null -> True; J.Array [] -> True; _ -> False))
+        "isolated native request cannot use direct providers")
   providers <- requireResult (parseDirectProviders providersJson)
   (snapshots, (rows, root)) <- ioBind load requireResult
   let owner = Artifact.crateId (Artifact.objectInterface root)
@@ -735,7 +761,7 @@ libraryRetaining bodies generate unsupported load identity report proof provider
         ( J.set
             "status"
             (J.str "unsupported")
-            (J.set "reason" (J.str reason) (nativeContractHeader owner identity))
+            (J.set "reason" (J.str reason) (contractHeaderFor scope owner identity))
         )
       unsupported reason
     Right (chunks, contract) -> do
@@ -791,7 +817,7 @@ libraryRetaining bodies generate unsupported load identity report proof provider
           encodedBytes <- byteArrayFromString (UT.encodeTable table)
           _ <- ioBind (Storage.writeRawAtomic outPath encodedBytes) requireResult
           ioReturn ()
-      J.write report (nativeContract contract)
+      J.write report (nativeContractFor scope contract)
       ioReturn chunks
 
 data Program output = Program output [J.Json] [DependencyMode.Decision]
@@ -862,7 +888,7 @@ emitCompiledObjectFor target lower output plan report prefix retained compiled =
   let root = Session.compiledObject compiled
       rows = Session.compiledInterfacesWithRoot compiled metadata
       produce templates verify requests _ = NativeCrate.prepareCompiledProgramWithDirect compiled templates verify requests
-  emitObjectPinnedUsing (\_ -> ioReturn ()) (buildDependenciesUsing produce) target lower output plan report (Session.compiledHeaders compiled metadata) (Ordinary retained) rows root
+  emitObjectPinnedUsing (\_ -> ioReturn ()) (buildDependenciesUsing NativeCrate.compatible produce) target lower output plan report (Session.compiledHeaders compiled metadata) (Ordinary retained) rows root
 
 emitObjectPinnedFor target lower output plan report snapshots retained =
   emitObjectPinnedUsing (\_ -> ioReturn ()) prepareDependenciesUsing target lower output plan report snapshots (Ordinary retained)
@@ -888,7 +914,7 @@ emitObjectPinnedUsing guard generate target lower output plan@(Plan path _ targe
 -- report and output must not overwrite any file named by the provider.
 providerFiles bodies fields row = case bodies of
   Ordinary _ -> NativeArtifact.pinnedFiles fields row
-  Installed _ ->
+  Installed _ _ ->
     let path (name,value) = case value of
           J.String text -> if eqString name "path" && stringLength text > 0 then Just text else Nothing
           _ -> Nothing
@@ -898,7 +924,7 @@ providerFiles bodies fields row = case bodies of
      in L.concatMap paths (J.items row)
 
 buildPinned protect directTarget generate (Plan path digest target proof unfoldingTables) snapshots bodies rows initial = do
-  pins <- ioBind (NativeArtifact.readPinnedPlanUsing protect directTarget (providerFiles bodies) (snapshot bodies snapshots) path digest target rows) requireResult
+  pins <- ioBind (NativeArtifact.readPinnedPlanUsing (scopeOf bodies) protect directTarget (providerFiles bodies) (snapshot bodies snapshots) path digest target rows) requireResult
   let byCrate = SourceMap.fromList compareString (L.map (\pin -> (NativeArtifact.pinnedCrate pin, pin)) pins)
       findPin crate = SourceMap.lookup compareString crate byCrate
       headers = L.map L.snd rows
@@ -953,11 +979,15 @@ prepareDependencies ::
   IO (Either String (Program Prepare.PreparedNativeUnit))
 prepareDependencies = prepareDependenciesUsing SourceMap.empty
 
-prepareDependenciesUsing = buildDependenciesUsing NativeCrate.prepareProgramFromInterfacesWithDirect
+prepareDependenciesUsing = prepareDependenciesFor NativeCrate.compatible
 
-emitDependenciesUsing = buildDependenciesUsing NativeCrate.emitProgramFromInterfacesWithDirect
+emitDependenciesUsing = emitDependenciesFor NativeCrate.compatible
 
-buildDependenciesUsing produce templates pins headers load initial =
+prepareDependenciesFor scope = buildDependenciesUsing scope (NativeCrate.prepareProgramFor scope)
+
+emitDependenciesFor scope = buildDependenciesUsing scope (NativeCrate.emitProgramFor scope)
+
+buildDependenciesUsing scope produce templates pins headers load initial =
   let root = Artifact.crateId (Artifact.objectInterface initial)
       -- A request can still be considered for checked fallback if its
       -- direct metadata is invalid. Keep both parse results for verification
@@ -995,6 +1025,7 @@ buildDependenciesUsing produce templates pins headers load initial =
                 rows
             )
         other -> other
+      comparable contract = if NativeCrate.isIsolated scope then contract else stripDirect contract
       verify expected = case SourceMap.lookup compareString (NativeCrate.contractCrate expected) byCrate of
         Nothing -> Left "missing native provider pin"
         Just (pin, workers, imports) -> do
@@ -1002,7 +1033,7 @@ buildDependenciesUsing produce templates pins headers load initial =
           _ <- workers
           _ <- imports
           L.ensure
-            (J.equal (stripDirect contract) (stripDirect (nativeContract expected)))
+            (J.equal (comparable contract) (comparable (nativeContractFor scope expected)))
             "native producer contract differs from checked interface layouts"
       -- A combined ABI failure may admit several fallback choices. Load
       -- one available body, then let reachability and compatibility settle

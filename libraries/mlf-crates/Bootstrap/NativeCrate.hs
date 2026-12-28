@@ -12,6 +12,15 @@
 module Bootstrap.NativeCrate
   ( Contract,
     nativeABI,
+    Scope,
+    compatible,
+    isolated,
+    isIsolated,
+    exportABI,
+    emitLibraryFor,
+    prepareLibraryFor,
+    emitProgramFor,
+    prepareProgramFor,
     contractIdentity,
     contractCrate,
     contractImports,
@@ -120,24 +129,58 @@ requireKey key table = maybe (Left ("missing checked crate binding: " ++ key)) R
 
 declarations closure = concatMap A.crateLoweredData closure
 
-describe byName object identity = do
-  let crate = A.crateId (A.objectInterface object)
-  fragments <- case object of
-    A.OpenCrateObject _ package -> Right (map snd (Open.packageFragments package))
-    _ -> Left "native producer requires checked declaration groups"
-  let own = M.fromList compareString (A.crateBindings (A.objectInterface object))
-      foreignKeys =
-        S.fromList
-          compareString
-          ( concatMap
-              ( \f ->
-                  map
-                    (compose X.nameHint fst)
-                    (Open.parameters f)
-              )
-              fragments
-          )
-  describeInterface byName crate identity (filter (\key -> not (M.member compareString key own)) (S.toList foreignKeys))
+-- The complete object describes implementation ownership, including
+-- private parameters between local groups. Only the original admitted
+-- interfaces describe slots that can cross a factory boundary.
+data Scope
+  = Compatible
+  | Isolated (Map String A.CrateInterface) (Map String A.CrateObject)
+
+compatible = Compatible
+
+-- CI preserves binder identities. Number type variables independently
+-- for each factory signature, as for the checked implementation. Keep
+-- the existing builtin interface and the admitted snapshots unchanged.
+isolated views objects =
+  let header view@(A.CrateInterface pkg deps ms es reach ds cs instances layouts bindings entry digest flags front) =
+        if eqString pkg A.builtinCrateIdentity
+          then view
+          else
+            let stable (key, ty) = (key, Separate.normalType ty)
+             in A.CrateInterface pkg deps ms es reach ds cs instances layouts (map stable bindings) entry digest flags front
+      body o = (A.crateId (A.objectInterface o), o)
+   in Isolated (A.interfaceMap (map header views)) (M.fromList compareString (map body objects))
+
+isIsolated scope = case scope of
+  Compatible -> False
+  Isolated _ _ -> True
+
+exportABI scope = if isIsolated scope then "mlf-crate-boxed/3" else nativeABI
+
+factoryHeaders scope full = case scope of
+  Compatible -> full
+  Isolated views _ -> views
+
+factoryImports :: A.CrateObject -> Either String [String]
+factoryImports object = case object of
+  A.OpenCrateObject iface _ ->
+    let own = M.fromList compareString (A.crateBindings iface)
+     in Right (filter (\key -> not (M.member compareString key own)) (S.toList (crateForeignKeys object)))
+  _ -> Left "native producer requires checked declaration groups"
+
+describe scope byName object identity = do
+  keys <- factoryImports object
+  describeInterface (factoryHeaders scope byName) (A.crateId (A.objectInterface object)) identity keys
+
+-- A pinned provider cannot widen the checked imports of its own body.
+-- The isolated ABI uses boxed slots only, even for restricted helpers.
+checkFactory scope crate keys workers direct = case scope of
+  Compatible -> Right ()
+  Isolated _ objects -> do
+    ensure (null workers && null direct) "isolated native factory cannot use direct workers"
+    object <- requireKey crate objects
+    expected <- factoryImports object
+    ensure (eqList eqString expected keys) "native imports differ from checked implementation"
 
 -- The body's required keys are certified by its producer. Reconstruct every
 -- slot and type from the actual checked interface closure before using them.
@@ -1804,8 +1847,10 @@ emitLibraryWithUnfoldings templates = emitLibraryWithDirect templates M.empty
 
 -- Discover the certified factory and its typed direct import slots once.
 -- The backend reports which candidate exports and imports were emitted.
-emitLibraryWithDirect templates directProviders identity headers object = do
-  result <- libraryWithDirect ABI.emitClosedCrateLibraryWithDirectAndFacts templates directProviders identity (map A.dependencyContract headers) object
+emitLibraryWithDirect = emitLibraryFor Compatible
+
+emitLibraryFor scope templates directProviders identity headers object = do
+  result <- libraryWithDirect scope ABI.emitClosedCrateLibraryWithDirectAndFacts templates directProviders identity (map A.dependencyContract headers) object
   case result of
     Left reason -> Right (Left reason)
     Right ((chunks, exported, declarations), contract, matched) ->
@@ -1820,14 +1865,16 @@ confirmedContract contract matched exported used =
   let imports = mapMaybe (\(_, dw, use) -> if used dw then Just use else Nothing) matched
    in withContractDirect exported imports contract
 
-prepareLibraryWithDirect templates directProviders identity headers =
-  prepareLibraryWithContracts templates directProviders identity (map A.dependencyContract headers)
+prepareLibraryWithDirect = prepareLibraryFor Compatible
+
+prepareLibraryFor scope templates directProviders identity headers =
+  prepareLibraryWithContracts scope templates directProviders identity (map A.dependencyContract headers)
 
 prepareCompiledLibraryWithDirect compiled templates directProviders identity =
-  prepareLibraryWithContracts templates directProviders identity (Session.compiledContracts compiled) (Session.compiledObject compiled)
+  prepareLibraryWithContracts Compatible templates directProviders identity (Session.compiledContracts compiled) (Session.compiledObject compiled)
 
-prepareLibraryWithContracts templates directProviders identity contracts object = do
-  result <- libraryWithDirect ABI.prepareClosedCrateLibraryWithDirectAndFacts templates directProviders identity contracts object
+prepareLibraryWithContracts scope templates directProviders identity contracts object = do
+  result <- libraryWithDirect scope ABI.prepareClosedCrateLibraryWithDirectAndFacts templates directProviders identity contracts object
   case result of
     Left reason -> Right (Left reason)
     Right (unit, contract, matched) ->
@@ -1842,13 +1889,14 @@ prepareLibraryWithContracts templates directProviders identity contracts object 
             Right (confirmedContract contract matched exported used)
        in Right (Right (unit, confirm))
 
-libraryWithDirect produce templates directProviders identity contracts object = do
+libraryWithDirect scope produce templates directProviders identity contracts object = do
+  ensure (not (isIsolated scope) || (M.null templates && M.null directProviders)) "isolated native library cannot use templates or direct workers"
   let target = A.objectInterface object; crate = A.crateId target
   context <- prepareContext contracts [object] crate
   case context of
     A.EnvelopeKnownObjects ordered byName _ _ layouts -> do
       index <- A.openIndex ordered [object]
-      case describe byName object identity of
+      case describe scope byName object identity of
         Left reason -> Right (Left reason)
         Right c -> do
           let imports = numberImports (contractImports c)
@@ -1880,7 +1928,11 @@ libraryWithDirect produce templates directProviders identity contracts object = 
           spine <- closeBodies state (XConstructor "()" [])
           let lowered = lowerBuiltinPrimitives (builtinOps byName imports) IS.empty spine
               inlined = withUnfoldings templates True IS.empty (A.fragmentSerial state) imports lowered
-              split = splitExportedWrappers (A.fragmentBindings state) (fst inlined) (snd inlined)
+              visible row = mapEither (fst row,) (requireKey (fst row) (A.fragmentBindings state))
+          slots <- case scope of
+            Compatible -> Right (A.fragmentBindings state)
+            Isolated _ _ -> mapEither M.fromDistinctAscList (traverseEither visible (contractExports c))
+          let split = splitExportedWrappers slots (fst inlined) (snd inlined)
           product <- ABI.exportProduct (products c) (snd (snd split))
           body <- Separate.graft (fst (snd split)) product
           let factory = bindParameters templates (fst split) imports body
@@ -1902,7 +1954,9 @@ libraryWithDirect produce templates directProviders identity contracts object = 
                   importKeys
                   localKeyIds
                   (length imports)
-                  (length (contractExports c))
+                  -- Zero disables lifting logical leaves to direct worker
+                  -- symbols. The checked factory product is unchanged.
+                  (if isIsolated scope then 0 else length (contractExports c))
                   (null imports)
                   directByImport
                   closed
@@ -2350,24 +2404,29 @@ emitProgramFromInterfacesWithDirect ::
   [A.CrateObject] ->
   String ->
   Either String (Either [(String, String)] ([String], [(String, String, String)]))
-emitProgramFromInterfacesWithDirect templates verify requests headers =
-  programFromContractsWithDirect LLVM.emitCheckedChunksWithFacts ABI.emitCrateExecutableWithDirectWorkersAndFacts templates verify requests (map A.dependencyContract headers)
+emitProgramFromInterfacesWithDirect = emitProgramFor Compatible
+
+emitProgramFor scope templates verify requests headers =
+  programFromContractsWithDirect scope LLVM.emitCheckedChunksWithFacts ABI.emitCrateExecutableWithDirectWorkersAndFacts templates verify requests (map A.dependencyContract headers)
 
 -- Selection can retry a checked implementation when linking a candidate
 -- fails. Lower only the selected plan, so backend failures never cause a
 -- provider retry or a change of code generator.
-prepareProgramFromInterfacesWithDirect templates verify requests headers =
-  prepareProgramWithContracts templates verify requests (map A.dependencyContract headers)
+prepareProgramFromInterfacesWithDirect = prepareProgramFor Compatible
+
+prepareProgramFor scope templates verify requests headers =
+  prepareProgramWithContracts scope templates verify requests (map A.dependencyContract headers)
 
 prepareCompiledProgramWithDirect compiled templates verify requests =
-  prepareProgramWithContracts templates verify requests (Session.compiledContracts compiled)
+  prepareProgramWithContracts Compatible templates verify requests (Session.compiledContracts compiled)
 
-prepareProgramWithContracts =
+prepareProgramWithContracts scope =
   let fused strictRows newtypeRows requireIO checked =
         mapEither LLVM.preparedNativeUnit (LLVM.prepareCheckedWithFacts strictRows newtypeRows requireIO checked)
-   in programFromContractsWithDirect fused ABI.prepareCrateExecutableWithDirectWorkersAndFacts
+   in programFromContractsWithDirect scope fused ABI.prepareCrateExecutableWithDirectWorkersAndFacts
 
-programFromContractsWithDirect fused executable templates verify requests contracts objects root = do
+programFromContractsWithDirect scope fused executable templates verify requests contracts objects root = do
+  ensure (not (isIsolated scope) || M.null templates) "isolated native program cannot use templates"
   context <- prepareContext contracts objects root
   case context of
     A.EnvelopeKnownObjects ordered byName objectMap _ _ -> do
@@ -2381,7 +2440,8 @@ programFromContractsWithDirect fused executable templates verify requests contra
               (not (eqString crate root) && S.member compareString crate closure)
               "candidate is outside the root's dependencies"
             uniqueRequest crate identity ownerCounts identities
-            base <- describeInterface byName crate identity keys
+            checkFactory scope crate keys directWorkers directImports
+            base <- describeInterface (factoryHeaders scope byName) crate identity keys
             let c = withContractDirect directWorkers directImports base
             verify c
             Right c
