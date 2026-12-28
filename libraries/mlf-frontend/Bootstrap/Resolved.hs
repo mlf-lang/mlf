@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Resolved
   ( Expr
@@ -145,36 +145,63 @@ fileCallSite name span value = case value of
   SlotFree body -> SlotFree (SCallSite name span body)
   _ -> CallSite name span value
 
--- Only global leaves (including implicit pattern operations) contribute
--- declaration edges. Thread the tail to avoid copying application spines.
+-- The pending siblings are work, not lists of already computed edges.
+-- Resume directly when a subtree is empty. A cons must not inspect its tail.
+data ReferenceTail d
+  = ReferenceEnd [V.Index d]
+  | AfterExpr (Expr d) (ReferenceTail d)
+  | MoreDefs [(Binder, RecursiveMode, Expr d)] (ReferenceTail d)
+  | MoreArms [(Pattern d, Expr d)] (ReferenceTail d)
+  | MoreRows [([Pattern d], Expr d)] (ReferenceTail d)
+  | MoreFields [Pattern d] (ReferenceTail d)
+
 references :: forall d. Expr d -> [V.Index d]
 references term = exprRefs term []
 
 exprRefs :: forall d. Expr d -> [V.Index d] -> [V.Index d]
-exprRefs term rest = case term of
-  SlotFree _ -> rest
-  Global i -> i : rest
-  Local _ -> rest
-  CallStack -> rest
-  Constructor _ -> rest
-  Prim _ -> rest
-  IntLit _ -> rest
-  DoubleLit _ -> rest
-  BoolLit _ -> rest
-  StringLit _ -> rest
-  Lam _ _ body -> exprRefs body rest
-  App a b -> exprRefs a (exprRefs b rest)
-  Let _ a b -> exprRefs a (exprRefs b rest)
-  Ann a _ -> exprRefs a rest
-  Signature a _ -> exprRefs a rest
-  Case a arms -> exprRefs a (foldr (\(p, b) more -> patternRefs p (exprRefs b more)) rest arms)
-  Equations rows -> foldr (\(ps, b) more -> foldr patternRefs (exprRefs b more) ps) rest rows
-  LetRec defs b -> foldr (\(_, _, x) more -> exprRefs x more) (exprRefs b rest) defs
-  SourceDefinition b -> exprRefs b rest
-  CallSite _ _ b -> exprRefs b rest
-  SharedBind p a b bind fail -> patternRefs p (exprRefs a (exprRefs b (exprRefs bind (exprRefs fail rest))))
-  Guard cond body fallback -> exprRefs cond (exprRefs body (exprRefs fallback rest))
-  GuardFail -> rest
+exprRefs term rest = exprRefsIn (ReferenceEnd rest) term
+
+resumeRefs pending = case pending of
+  ReferenceEnd rest -> rest
+  AfterExpr body outer -> exprRefsIn outer body
+  MoreDefs defs outer -> definitionRefs outer defs
+  MoreArms arms outer -> armRefs outer arms
+  MoreRows rows outer -> equationRefs outer rows
+  MoreFields fields outer -> fieldRefs outer fields
+
+exprRefsIn :: forall d. ReferenceTail d -> Expr d -> [V.Index d]
+exprRefsIn rest term = case term of
+  Global i -> i : resumeRefs rest
+  Lam _ _ body -> exprRefsIn rest body
+  App a b -> exprRefsIn (AfterExpr b rest) a
+  Let _ a b -> exprRefsIn (AfterExpr b rest) a
+  Ann a _ -> exprRefsIn rest a
+  Signature a _ -> exprRefsIn rest a
+  Case a arms -> exprRefsIn (MoreArms arms rest) a
+  Equations rows -> equationRefs rest rows
+  LetRec defs b -> definitionRefs (AfterExpr b rest) defs
+  SourceDefinition b -> exprRefsIn rest b
+  CallSite _ _ b -> exprRefsIn rest b
+  SharedBind p a b bind fail ->
+    patternFields (AfterExpr a (AfterExpr b (AfterExpr bind (AfterExpr fail rest)))) [] p
+  Guard cond body fallback -> exprRefsIn (AfterExpr body (AfterExpr fallback rest)) cond
+  _ -> resumeRefs rest
+
+definitionRefs rest defs = case defs of
+  [] -> resumeRefs rest
+  (_, _, rhs) : more -> exprRefsIn (MoreDefs more rest) rhs
+
+equationRefs pending rows = case rows of
+  [] -> resumeRefs pending
+  (ps, body) : more -> fieldRefs (AfterExpr body (MoreRows more pending)) ps
+
+armRefs pending arms = case arms of
+  [] -> resumeRefs pending
+  (p, body) : more -> case p of
+    DefaultPattern _ -> case body of
+      Global i -> i : armRefs pending more
+      _ -> exprRefsIn (MoreArms more pending) body
+    _ -> patternFields (AfterExpr body (MoreArms more pending)) [] p
 
 patternBinders pattern = case pattern of
   AsPattern binder p -> binder : patternBinders p
@@ -185,22 +212,26 @@ patternBinders pattern = case pattern of
   AnnotatedPattern binder _ -> [binder]
   _ -> []
 
-hookRefs :: forall d. StringHook d -> [V.Index d] -> [V.Index d]
-hookRefs hook rest = case hook of GlobalHook i -> i : rest; LocalHook _ -> rest; PrimitiveHook _ -> rest
+hookRefs rest ps hook = case hook of
+  GlobalHook i -> i : fieldRefs rest ps
+  _ -> fieldRefs rest ps
 
 patternRefs :: forall d. Pattern d -> [V.Index d] -> [V.Index d]
-patternRefs pattern rest = case pattern of
-  OverloadedStringPattern _ eq from -> eq : from : rest
-  CustomStringPattern _ eq from -> hookRefs eq (hookRefs from rest)
-  AsPattern _ p -> patternRefs p rest
-  LazyPattern p -> patternRefs p rest
-  NestedPattern _ ps -> foldr patternRefs rest ps
-  ConstructorPattern _ _ -> rest
-  DefaultPattern _ -> rest
-  AnnotatedPattern _ _ -> rest
-  IntPattern _ -> rest
-  StringPattern _ -> rest
-  BoolPattern _ -> rest
+patternRefs pattern rest = patternFields (ReferenceEnd rest) [] pattern
+
+fieldRefs rest fields = case fields of
+  [] -> resumeRefs rest
+  p : ps -> patternFields rest ps p
+
+patternFields rest ps pattern = case pattern of
+  OverloadedStringPattern _ eq from -> eq : from : fieldRefs rest ps
+  CustomStringPattern _ eq from -> case eq of
+    GlobalHook i -> i : hookRefs rest ps from
+    _ -> hookRefs rest ps from
+  AsPattern _ p -> patternFields rest ps p
+  LazyPattern p -> patternFields rest ps p
+  NestedPattern _ children -> fieldRefs (MoreFields ps rest) children
+  _ -> fieldRefs rest ps
 
 -- The caller combines independently resolved roots in one lexical domain.
 -- Translate each root's slots by a single offset, retaining aliasing even
@@ -250,7 +281,7 @@ relocateExpr base term =
       pattern = relocatePattern base
       arm (p, body) = do q <- pattern p; fmap (q,) (visit body)
       equation (patterns, body) = do ps <- mapM pattern patterns; fmap (ps,) (visit body)
-      definition (n, mode, rhs) = do binder <- bind n; fmap (binder, mode,) (visit rhs)
+      definition (n, mode, rhs) = do binder <- bind n; fmap (binder,mode,) (visit rhs)
    in case term of
         Local n -> fmap Local (bind n)
         Lam n ty body -> do binder <- bind n; fmap (Lam binder ty) (visit body)
@@ -279,51 +310,100 @@ relocateExpr base term =
 samePrimitive :: Primitive -> Primitive -> Bool
 samePrimitive a b = eqInt (Primitive.primitiveCode a) (Primitive.primitiveCode b)
 
+-- Traverse the syntax in source order. Postponing the membership tests
+-- until the reverse pass preserves the last-use order of the aliases.
+exprPrimitiveHooks :: forall d. Expr d -> [Primitive] -> [Primitive]
+exprPrimitiveHooks term acc = foldlStrict recordPattern acc (collectPrimitives [] PrimitiveDone term)
+
 addPrimitiveHook :: forall d. StringHook d -> [Primitive] -> [Primitive]
 addPrimitiveHook hook acc = case hook of
   PrimitiveHook p -> if elem samePrimitive p acc then acc else p : acc
   _ -> acc
 
-patternPrimitiveHooks :: forall d. Pattern d -> [Primitive] -> [Primitive]
-patternPrimitiveHooks pattern acc = case pattern of
-  CustomStringPattern _ eq from -> addPrimitiveHook eq (addPrimitiveHook from acc)
-  AsPattern _ inner -> patternPrimitiveHooks inner acc
-  LazyPattern inner -> patternPrimitiveHooks inner acc
-  NestedPattern _ fields -> foldr patternPrimitiveHooks acc fields
-  _ -> acc
+recordPattern found pattern = case pattern of
+  CustomStringPattern _ eq from -> addPrimitiveHook eq (addPrimitiveHook from found)
+  _ -> found
 
-exprPrimitiveHooks :: forall d. Expr d -> [Primitive] -> [Primitive]
-exprPrimitiveHooks term acc = case term of
-  Lam _ _ body -> exprPrimitiveHooks body acc
-  App f x -> exprPrimitiveHooks f (exprPrimitiveHooks x acc)
-  Let _ rhs body -> exprPrimitiveHooks rhs (exprPrimitiveHooks body acc)
-  Ann body _ -> exprPrimitiveHooks body acc
-  Signature body _ -> exprPrimitiveHooks body acc
-  Case subject arms ->
-    exprPrimitiveHooks
-      subject
-      (foldr (\(p, body) rest -> patternPrimitiveHooks p (exprPrimitiveHooks body rest)) acc arms)
-  Equations rows ->
-    foldr
-      ( \(ps, body) rest ->
-          foldr patternPrimitiveHooks (exprPrimitiveHooks body rest) ps
-      )
-      acc
-      rows
-  LetRec defs body ->
-    foldr
-      (\(_, _, rhs) rest -> exprPrimitiveHooks rhs rest)
-      (exprPrimitiveHooks body acc)
-      defs
-  SourceDefinition body -> exprPrimitiveHooks body acc
-  CallSite _ _ body -> exprPrimitiveHooks body acc
+-- Each frame describes the unvisited suffix. Keep list tails unopened
+-- while visiting a pattern, a branch body or a recursive right-hand side.
+data PrimitiveWork d
+  = PrimitiveDone
+  | PrimitiveNext (Expr d) (PrimitiveWork d)
+  | PrimitiveArms [(Pattern d, Expr d)] (PrimitiveWork d)
+  | PrimitiveRows [([Pattern d], Expr d)] (PrimitiveWork d)
+  | PrimitiveDefs [(Binder, RecursiveMode, Expr d)] (PrimitiveWork d)
+  | PrimitiveFields [Pattern d] (PrimitiveWork d)
+
+resumePrimitives acc work = case work of
+  PrimitiveDone -> acc
+  PrimitiveNext term rest -> collectPrimitives acc rest term
+  PrimitiveArms arms rest -> collectPrimitiveArms acc rest arms
+  PrimitiveRows rows rest -> collectPrimitiveRows acc rest rows
+  PrimitiveDefs defs rest -> collectPrimitiveDefs acc rest defs
+  PrimitiveFields fields rest -> collectPrimitiveFields acc rest fields
+
+collectPrimitiveArms acc rest arms = case arms of
+  [] -> resumePrimitives acc rest
+  (p, body) : more -> case p of
+    DefaultPattern _ -> collectArmBody acc rest body more
+    CustomStringPattern _ _ from -> seq from (collectArmBody (p : acc) rest body more)
+    _ -> collectPatternPrimitives acc (PrimitiveNext body (PrimitiveArms more rest)) p
+
+-- A leaf body has no hooks. Resume the remaining arms only after the
+-- pattern and body have both been inspected.
+collectArmBody acc rest body more = case body of
+  IntLit _ -> collectPrimitiveArms acc rest more
+  Global _ -> collectPrimitiveArms acc rest more
+  _ -> collectPrimitives acc (PrimitiveArms more rest) body
+
+collectPrimitiveRows acc rest rows = case rows of
+  [] -> resumePrimitives acc rest
+  (ps, body) : more -> collectPrimitiveFields acc (PrimitiveNext body (PrimitiveRows more rest)) ps
+
+collectPrimitiveDefs acc rest defs = case defs of
+  [] -> resumePrimitives acc rest
+  (_, _, rhs) : more -> collectPrimitives acc (PrimitiveDefs more rest) rhs
+
+collectPrimitiveFields acc rest fields = case fields of
+  [] -> resumePrimitives acc rest
+  p : more -> case p of
+    DefaultPattern _ -> collectPrimitiveFields acc rest more
+    IntPattern _ -> collectPrimitiveFields acc rest more
+    _ -> collectPatternPrimitives acc (PrimitiveFields more rest) p
+
+collectPatternPrimitives acc rest pattern = case pattern of
+  -- Inspect the inner hook now. Replay the outer hook only after the suffix.
+  CustomStringPattern _ _ from -> seq from (resumePrimitives (pattern : acc) rest)
+  AsPattern _ inner -> collectPatternPrimitives acc rest inner
+  LazyPattern inner -> collectPatternPrimitives acc rest inner
+  NestedPattern _ fields -> collectPrimitiveFields acc rest fields
+  _ -> resumePrimitives acc rest
+
+-- Keep one argument in hand. Common heads have no hooks and need no frame.
+collectPrimitivePair acc rest first second = case first of
+  App f x -> collectPrimitivePair acc (PrimitiveNext second rest) f x
+  Global _ -> collectPrimitives acc rest second
+  Local _ -> collectPrimitives acc rest second
+  SlotFree _ -> collectPrimitives acc rest second
+  IntLit _ -> collectPrimitives acc rest second
+  _ -> collectPrimitives acc (PrimitiveNext second rest) first
+
+collectPrimitives :: forall d. [Pattern d] -> PrimitiveWork d -> Expr d -> [Pattern d]
+collectPrimitives acc rest term = case term of
+  Lam _ _ body -> collectPrimitives acc rest body
+  App f x -> collectPrimitivePair acc rest f x
+  Let _ rhs body -> collectPrimitivePair acc rest rhs body
+  Ann body _ -> collectPrimitives acc rest body
+  Signature body _ -> collectPrimitives acc rest body
+  Case subject arms -> collectPrimitives acc (PrimitiveArms arms rest) subject
+  Equations rows -> collectPrimitiveRows acc rest rows
+  LetRec defs body -> collectPrimitiveDefs acc (PrimitiveNext body rest) defs
+  SourceDefinition body -> collectPrimitives acc rest body
+  CallSite _ _ body -> collectPrimitives acc rest body
   SharedBind p a b bind fail ->
-    patternPrimitiveHooks
-      p
-      (exprPrimitiveHooks a (exprPrimitiveHooks b (exprPrimitiveHooks bind (exprPrimitiveHooks fail acc))))
-  Guard cond body fallback -> exprPrimitiveHooks cond (exprPrimitiveHooks body (exprPrimitiveHooks fallback acc))
-  GuardFail -> acc
-  _ -> acc
+    collectPatternPrimitives acc (PrimitiveNext a (PrimitiveNext b (PrimitiveNext bind (PrimitiveNext fail rest)))) p
+  Guard cond body fallback -> collectPrimitivePair acc (PrimitiveNext fallback rest) cond body
+  _ -> resumePrimitives acc rest
 
 hookSpellings :: forall d. (V.Index d -> String) -> StringHook d -> [String] -> [String]
 hookSpellings name hook acc = case hook of
@@ -331,58 +411,91 @@ hookSpellings name hook acc = case hook of
   LocalHook binder -> binderSpelling binder : acc
   PrimitiveHook p -> Primitive.primitiveName p : acc
 
-patternSpellings :: forall d. (V.Index d -> String) -> Pattern d -> [String] -> [String]
-patternSpellings name pattern acc = case pattern of
-  ConstructorPattern _ fields -> foldr (\entry rest -> maybe rest (\b -> binderSpelling b : rest) entry) acc fields
-  DefaultPattern entry -> maybe acc (\b -> binderSpelling b : acc) entry
-  NestedPattern _ fields -> foldr (patternSpellings name) acc fields
-  AnnotatedPattern binder _ -> binderSpelling binder : acc
-  OverloadedStringPattern _ eq from -> name eq : name from : acc
-  CustomStringPattern _ eq from -> hookSpellings name eq (hookSpellings name from acc)
-  AsPattern binder inner -> binderSpelling binder : patternSpellings name inner acc
-  LazyPattern inner -> patternSpellings name inner acc
-  _ -> acc
+-- Spelling inventory follows the same source order as references but
+-- includes local binders. Leave siblings untouched until the next demand.
+data SpellingTail d
+  = SpellingEnd [String]
+  | SpellExpr (Expr d) (SpellingTail d)
+  | SpellDefs [(Binder, RecursiveMode, Expr d)] (SpellingTail d)
+  | SpellArms [(Pattern d, Expr d)] (SpellingTail d)
+  | SpellRows [([Pattern d], Expr d)] (SpellingTail d)
+  | SpellFields [Pattern d] (SpellingTail d)
+  | SpellClosed SExpr (SpellingTail d)
+
+resumeSpellings name pending = case pending of
+  SpellingEnd rest -> rest
+  SpellExpr term outer -> exprSpellingsIn name outer term
+  SpellDefs defs outer -> definitionSpellings name outer defs
+  SpellArms arms outer -> armSpellings name outer arms
+  SpellRows rows outer -> rowSpellings name outer rows
+  SpellFields fields outer -> fieldSpellings name outer fields
+  SpellClosed value outer -> closedSpellings name outer value
+
+-- SlotFree holds only file leaves, applications and call sites.
+closedSpellings name rest value = case value of
+  SConstructor n -> n : resumeSpellings name rest
+  SCallSite _ _ body -> closedSpellings name rest body
+  SApp f x -> closedSpellings name (SpellClosed x rest) f
+  _ -> resumeSpellings name rest
+
+definitionSpellings name rest defs = case defs of
+  [] -> resumeSpellings name rest
+  (binder, _, rhs) : more -> binderSpelling binder : exprSpellingsIn name (SpellDefs more rest) rhs
+
+armSpellings name rest arms = case arms of
+  [] -> resumeSpellings name rest
+  (p, body) : more -> patternSpellings name (SpellExpr body (SpellArms more rest)) p
+
+rowSpellings name rest rows = case rows of
+  [] -> resumeSpellings name rest
+  (ps, body) : more -> fieldSpellings name (SpellExpr body (SpellRows more rest)) ps
+
+fieldSpellings name rest fields = case fields of
+  [] -> resumeSpellings name rest
+  p : more -> patternSpellings name (SpellFields more rest) p
+
+binderSpellings name rest fields = case fields of
+  [] -> resumeSpellings name rest
+  Nothing : more -> binderSpellings name rest more
+  Just b : more -> binderSpelling b : binderSpellings name rest more
+
+patternSpellings :: forall d. (V.Index d -> String) -> SpellingTail d -> Pattern d -> [String]
+patternSpellings name rest pattern = case pattern of
+  ConstructorPattern _ fields -> binderSpellings name rest fields
+  DefaultPattern entry -> case entry of
+    Nothing -> resumeSpellings name rest
+    Just b -> binderSpelling b : resumeSpellings name rest
+  NestedPattern _ fields -> fieldSpellings name rest fields
+  AnnotatedPattern binder _ -> binderSpelling binder : resumeSpellings name rest
+  OverloadedStringPattern _ eq from -> name eq : name from : resumeSpellings name rest
+  CustomStringPattern _ eq from -> hookSpellings name eq (hookSpellings name from (resumeSpellings name rest))
+  AsPattern binder inner -> binderSpelling binder : patternSpellings name rest inner
+  LazyPattern inner -> patternSpellings name rest inner
+  _ -> resumeSpellings name rest
 
 exprSpellings :: forall d. (V.Index d -> String) -> Expr d -> [String] -> [String]
-exprSpellings name term acc = case term of
-  SlotFree value -> scopeExprNames value acc
-  Global i -> name i : acc
-  Local binder -> binderSpelling binder : acc
-  CallStack -> "$MLF.Stack.callStack" : acc
-  Lam binder _ body -> binderSpelling binder : exprSpellings name body acc
-  App f x -> exprSpellings name f (exprSpellings name x acc)
-  Let binder rhs body -> binderSpelling binder : exprSpellings name rhs (exprSpellings name body acc)
-  Ann body _ -> exprSpellings name body acc
-  Signature body _ -> exprSpellings name body acc
-  Case subject arms ->
-    exprSpellings
-      name
-      subject
-      (foldr (\(p, body) rest -> patternSpellings name p (exprSpellings name body rest)) acc arms)
-  Equations rows ->
-    foldr
-      ( \(ps, body) rest ->
-          foldr (patternSpellings name) (exprSpellings name body rest) ps
-      )
-      acc
-      rows
-  LetRec defs body ->
-    foldr
-      ( \(binder, _, rhs) rest ->
-          binderSpelling binder : exprSpellings name rhs rest
-      )
-      (exprSpellings name body acc)
-      defs
-  SourceDefinition body -> exprSpellings name body acc
-  CallSite _ _ body -> exprSpellings name body acc
+exprSpellings name term acc = exprSpellingsIn name (SpellingEnd acc) term
+
+exprSpellingsIn :: forall d. (V.Index d -> String) -> SpellingTail d -> Expr d -> [String]
+exprSpellingsIn name rest term = case term of
+  SlotFree value -> closedSpellings name rest value
+  Global i -> name i : resumeSpellings name rest
+  Local binder -> binderSpelling binder : resumeSpellings name rest
+  CallStack -> "$MLF.Stack.callStack" : resumeSpellings name rest
+  Lam binder _ body -> binderSpelling binder : exprSpellingsIn name rest body
+  App f x -> exprSpellingsIn name (SpellExpr x rest) f
+  Let binder rhs body -> binderSpelling binder : exprSpellingsIn name (SpellExpr body rest) rhs
+  Ann body _ -> exprSpellingsIn name rest body
+  Signature body _ -> exprSpellingsIn name rest body
+  Case subject arms -> exprSpellingsIn name (SpellArms arms rest) subject
+  Equations rows -> rowSpellings name rest rows
+  LetRec defs body -> definitionSpellings name (SpellExpr body rest) defs
+  SourceDefinition body -> exprSpellingsIn name rest body
+  CallSite _ _ body -> exprSpellingsIn name rest body
   SharedBind p a b bind fail ->
-    patternSpellings
-      name
-      p
-      (exprSpellings name a (exprSpellings name b (exprSpellings name bind (exprSpellings name fail acc))))
-  Guard cond body fallback -> exprSpellings name cond (exprSpellings name body (exprSpellings name fallback acc))
-  GuardFail -> acc
-  _ -> acc
+    patternSpellings name (SpellExpr a (SpellExpr b (SpellExpr bind (SpellExpr fail rest)))) p
+  Guard cond body fallback -> exprSpellingsIn name (SpellExpr body (SpellExpr fallback rest)) cond
+  _ -> resumeSpellings name rest
 
 binderSlot :: Binder -> Int
 binderSlot (Binder i _) = V.toInt i
@@ -394,9 +507,9 @@ hookUsedSlots hook acc = case hook of
 
 patternUsedSlots :: forall d. Pattern d -> IntSet -> IntSet
 patternUsedSlots pattern acc = case pattern of
-  ConstructorPattern _ fields -> foldr (\entry rest -> maybe rest (\b -> IS.insert (binderSlot b) rest) entry) acc fields
+  ConstructorPattern _ fields -> foldlStrict (\slots entry -> maybe slots (\b -> IS.insert (binderSlot b) slots) entry) acc fields
   DefaultPattern entry -> maybe acc (\b -> IS.insert (binderSlot b) acc) entry
-  NestedPattern _ fields -> foldr patternUsedSlots acc fields
+  NestedPattern _ fields -> foldlStrict (\slots p -> patternUsedSlots p slots) acc fields
   AnnotatedPattern binder _ -> IS.insert (binderSlot binder) acc
   CustomStringPattern _ eq from -> hookUsedSlots eq (hookUsedSlots from acc)
   AsPattern binder inner -> IS.insert (binderSlot binder) (patternUsedSlots inner acc)
@@ -412,23 +525,20 @@ exprUsedSlots term acc = case term of
   Ann body _ -> exprUsedSlots body acc
   Signature body _ -> exprUsedSlots body acc
   Case subject arms ->
-    exprUsedSlots
-      subject
-      (foldr (\(p, body) rest -> patternUsedSlots p (exprUsedSlots body rest)) acc arms)
+    let start = exprUsedSlots subject acc
+        branch slots (p, body) =
+          let next = patternUsedSlots p slots in seq next (exprUsedSlots body next)
+     in seq start (foldlStrict branch start arms)
   Equations rows ->
-    foldr
-      ( \(ps, body) rest ->
-          foldr patternUsedSlots (exprUsedSlots body rest) ps
-      )
-      acc
-      rows
+    let row slots (ps, body) =
+          let next = foldlStrict (\used p -> patternUsedSlots p used) slots ps
+           in seq next (exprUsedSlots body next)
+     in foldlStrict row acc rows
   LetRec defs body ->
-    foldr
-      ( \(binder, _, rhs) rest ->
-          IS.insert (binderSlot binder) (exprUsedSlots rhs rest)
-      )
-      (exprUsedSlots body acc)
-      defs
+    let member slots (binder, _, rhs) =
+          let next = IS.insert (binderSlot binder) slots in seq next (exprUsedSlots rhs next)
+        found = foldlStrict member acc defs
+     in seq found (exprUsedSlots body found)
   SourceDefinition body -> exprUsedSlots body acc
   CallSite _ _ body -> exprUsedSlots body acc
   SharedBind p a b bind fail ->
@@ -646,6 +756,17 @@ indexedLocal name types term =
                   (\inner -> foldr (\(p, binder) rest -> SLocalLet binder (SPrimitive p) rest) inner assigned)
                   (indexedLocalWith refFor name types term)
 
+-- Preserve the left-to-right failure order. Only reverse the accumulated
+-- prefix once all members have been projected successfully.
+projectMany :: forall a b. (a -> Maybe b) -> [a] -> Maybe [b]
+projectMany project items =
+  let loop values xs = case xs of
+        [] -> Just (reverse values)
+        x : rest -> case project x of
+          Nothing -> Nothing
+          Just y -> loop (y : values) rest
+   in loop [] items
+
 indexedLocalWith refFor name types term =
   let -- Resolved occurrences carry their binding identity through every child.
       -- The pattern and annotation conversions determine the supported syntax.
@@ -660,7 +781,7 @@ indexedLocalWith refFor name types term =
                 else SConstructorPattern tag (map (mapOptional binderSpelling) fields)
             )
         DefaultPattern optional -> Just (maybe (SDefaultPattern Nothing) SLocalVariablePattern optional)
-        NestedPattern tag fields -> fmap (SNestedPattern tag) (mapM matrixPattern fields)
+        NestedPattern tag fields -> fmap (SNestedPattern tag) (projectMany matrixPattern fields)
         OverloadedStringPattern _ _ _ -> Just (stringPat p)
         CustomStringPattern _ _ _ -> Just (stringPat p)
         AnnotatedPattern binder ann -> if annotationInScope (Just ann) then Just (SLocalAnnotatedPattern binder ann) else Nothing
@@ -670,7 +791,7 @@ indexedLocalWith refFor name types term =
       -- Resolution assigns local slots. Inference checks which slots a binder
       -- installed, including for malformed occurrences in otherwise indexed syntax.
       equation (ps, body) = do
-        patterns <- mapM matrixPattern ps
+        patterns <- projectMany matrixPattern ps
         fmap (patterns,) (local body)
       branch (p, body) = do
         pattern <- matrixPattern p
@@ -707,14 +828,14 @@ indexedLocalWith refFor name types term =
                               then indexedLocalWith refFor name (memberScope (Just annotation) types) rhs
                               else Nothing
                       )
-               in do values <- mapM member defs; fmap (SLocalRec values) (local body)
+               in do values <- projectMany member defs; fmap (SLocalRec values) (local body)
         Let binder rhs body -> case local rhs of
           Nothing -> Nothing
           Just value -> mapOptional (SLocalLet binder value) (local body)
-        Equations rows -> fmap SEquations (mapM equation rows)
+        Equations rows -> fmap SEquations (projectMany equation rows)
         Case subject arms -> do
           value <- local subject
-          alternatives <- mapM branch arms
+          alternatives <- projectMany branch arms
           return (SCase value alternatives)
         SharedBind p action body method failure -> do
           pattern <- matrixPattern p
