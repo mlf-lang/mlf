@@ -205,7 +205,7 @@ class ManifestParity(unittest.TestCase):
         prologue, header, _ = source.read_bytes().partition(b'\nmodule MLF.Entry.Emlf where\n')
         self.assertTrue(header)
         source.write_bytes(prologue + header + b'\nimport Bootstrap.Crate\n')
-        self.mutate_json('libraries/mlf-crates/mlf-package.json',
+        self.mutate_json('libraries/mlf-sessions/mlf-package.json',
                          lambda x: x.update(executables={'local-library-probe': {
                              'main': '../../bootstrap/MLF/Entry/Emlf.hs', 'dependencies': []}}))
         self.check()

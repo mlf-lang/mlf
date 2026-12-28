@@ -100,7 +100,11 @@ not establish a faster default or claim a measured speedup.
 
 The compiler libraries retain the `Bootstrap.*` module names across
 `mlf-foundation`, `mlf-language-core`, `mlf-frontend`, `mlf-xmlf`,
-`mlf-inference`, `mlf-interpreter`, `mlf-llvm`, and `mlf-crates`.
+`mlf-inference`, `mlf-interpreter`, `mlf-llvm`, `mlf-crates`, and `mlf-sessions`.
+`mlf-crates` contains the modules needed to build the builtin prelude.
+Targets that import `Bootstrap.Compiler`, `Bootstrap.CrateSession` or the
+artifact graph must select `mlf-sessions` directly. Targets that also import
+modules such as `Bootstrap.CrateArtifact` need both libraries.
 `Package.*` modules live in `mlf-package-core` and `mlf-developer-tools`.
 Each library declares its direct dependencies and contains its own sources.
 The root `emlf` target explicitly selects compiler libraries, so it can finish

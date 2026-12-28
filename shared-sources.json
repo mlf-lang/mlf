@@ -14,6 +14,7 @@
     "libraries/mlf-language-core",
     "libraries/mlf-llvm",
     "libraries/mlf-package-core",
+    "libraries/mlf-sessions",
     "libraries/mlf-xmlf",
     "bootstrap",
     "package",
@@ -50,52 +51,52 @@
     },
     {
       "module": "Bootstrap.ArtifactAdmission",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactAdmission.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactAdmission.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactDeclarations",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactDeclarations.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactDeclarations.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactFinal",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactFinal.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactFinal.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactGraph",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactGraph.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactGraph.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactGroups",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactGroups.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactGroups.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactIndex",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactIndex.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactIndex.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactManifest",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactManifest.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactManifest.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactOwners",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactOwners.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactOwners.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactPair",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactPair.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactPair.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactReader",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactReader.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactReader.hs",
       "role": "implementation"
     },
     {
@@ -110,12 +111,12 @@
     },
     {
       "module": "Bootstrap.ArtifactTerms",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactTerms.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactTerms.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactTypes",
-      "path": "libraries/mlf-crates/Bootstrap/ArtifactTypes.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/ArtifactTypes.hs",
       "role": "implementation"
     },
     {
@@ -150,7 +151,7 @@
     },
     {
       "module": "Bootstrap.Compiler",
-      "path": "libraries/mlf-crates/Bootstrap/Compiler.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/Compiler.hs",
       "role": "implementation"
     },
     {
@@ -175,7 +176,7 @@
     },
     {
       "module": "Bootstrap.Crate",
-      "path": "libraries/mlf-crates/Bootstrap/Crate.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/Crate.hs",
       "role": "implementation"
     },
     {
@@ -185,27 +186,27 @@
     },
     {
       "module": "Bootstrap.CrateCodegen",
-      "path": "libraries/mlf-crates/Bootstrap/CrateCodegen.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/CrateCodegen.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.CrateGraph",
-      "path": "libraries/mlf-crates/Bootstrap/CrateGraph.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/CrateGraph.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.CrateQuery",
-      "path": "libraries/mlf-crates/Bootstrap/CrateQuery.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/CrateQuery.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.CrateSession",
-      "path": "libraries/mlf-crates/Bootstrap/CrateSession.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/CrateSession.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.GenerationImage",
-      "path": "libraries/mlf-crates/Bootstrap/GenerationImage.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/GenerationImage.hs",
       "role": "implementation"
     },
     {
@@ -700,7 +701,7 @@
     },
     {
       "module": "Bootstrap.NativeCrate",
-      "path": "libraries/mlf-crates/Bootstrap/NativeCrate.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/NativeCrate.hs",
       "role": "implementation"
     },
     {
@@ -710,7 +711,7 @@
     },
     {
       "module": "Bootstrap.OutputTransaction",
-      "path": "libraries/mlf-crates/Bootstrap/OutputTransaction.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/OutputTransaction.hs",
       "role": "implementation"
     },
     {
@@ -730,12 +731,12 @@
     },
     {
       "module": "Bootstrap.PreparedLibraries",
-      "path": "libraries/mlf-crates/Bootstrap/PreparedLibraries.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/PreparedLibraries.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.PreparedLibraryLiteral",
-      "path": "libraries/mlf-crates/Bootstrap/PreparedLibraryLiteral.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/PreparedLibraryLiteral.hs",
       "role": "implementation"
     },
     {
@@ -750,7 +751,7 @@
     },
     {
       "module": "Bootstrap.QueryGraph",
-      "path": "libraries/mlf-crates/Bootstrap/QueryGraph.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/QueryGraph.hs",
       "role": "implementation"
     },
     {
@@ -790,7 +791,7 @@
     },
     {
       "module": "Bootstrap.SourceCrate",
-      "path": "libraries/mlf-crates/Bootstrap/SourceCrate.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/SourceCrate.hs",
       "role": "implementation"
     },
     {
@@ -815,7 +816,7 @@
     },
     {
       "module": "Bootstrap.UnfoldingArtifact",
-      "path": "libraries/mlf-crates/Bootstrap/UnfoldingArtifact.hs",
+      "path": "libraries/mlf-sessions/Bootstrap/UnfoldingArtifact.hs",
       "role": "implementation"
     },
     {

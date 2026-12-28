@@ -31,8 +31,9 @@ CRATES = [
     "mlf-inference/0.3.0/library",
     "mlf-crates/0.3.0/library",
     "mlf-llvm/0.3.0/library",
-    "mlf-ncg/0.3.0/library",
-    "mlf-package/0.3.0/library",
+    "mlf-sessions/0.3.0/library",
+    "mlf-interpreter/0.3.0/library",
+    "mlf-package-core/0.3.0/library",
     m3m4.ROOT_CRATE_ID,
 ]
 

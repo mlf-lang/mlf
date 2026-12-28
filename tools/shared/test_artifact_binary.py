@@ -217,7 +217,7 @@ def crate_fields(values):
 
 
 NATIVE_LIBRARIES = frozenset(('mlf-foundation', 'mlf-language-core', 'mlf-frontend',
-                              'mlf-xmlf', 'mlf-inference', 'mlf-crates'))
+                              'mlf-xmlf', 'mlf-inference', 'mlf-crates', 'mlf-sessions'))
 
 
 def native_crate_plan(rows, directory, source):

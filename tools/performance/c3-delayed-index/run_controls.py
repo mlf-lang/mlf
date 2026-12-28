@@ -9,7 +9,7 @@ import types
 
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
-OWNER='libraries/mlf-crates/Bootstrap/CrateSession.hs'
+OWNER='libraries/mlf-sessions/Bootstrap/CrateSession.hs'
 MODEL = HERE / 'SessionModel.hs'
 EXPECTED=('PASS 63 physical graph/index/scope traces and legacy failure epochs\n'
           'PASS retained expansion descriptors and exact full component selection\n'

@@ -9,7 +9,7 @@ _sources = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_sources)
 private_module_view = _sources.private_module_view
 
-OWNER = 'libraries/mlf-crates/Bootstrap/CrateSession.hs'
+OWNER = 'libraries/mlf-sessions/Bootstrap/CrateSession.hs'
 GRAPH_SOURCES = {'AdmissionTests.hs': 'tools/performance/patricia/controls/graph/AdmissionTests.hs',
  'C4Fixtures.hs': 'tools/performance/patricia/controls/graph/C4Fixtures.hs',
  'C4ProjectionOracle.hs': 'tools/performance/patricia/controls/graph/C4ProjectionOracle.hs',

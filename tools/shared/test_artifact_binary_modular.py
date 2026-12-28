@@ -473,13 +473,14 @@ class ModularControls(unittest.TestCase):
         directory = Path('/fresh/binary gate/π😀')
         plan = M.native_crate_plan(self.rows, directory, SOURCE)
         names = ['mlf-foundation', 'mlf-language-core', 'mlf-frontend',
-                 'mlf-xmlf', 'mlf-inference', 'mlf-crates', 'fixture']
+                 'mlf-xmlf', 'mlf-inference', 'mlf-crates', 'mlf-sessions', 'fixture']
         self.assertEqual([p['name'] for p in plan], names)
         all_modules = [name for p in plan for name in p['modules']]
         self.assertEqual(sorted(all_modules), sorted(row['module'] for row in self.rows))
         self.assertEqual(len(all_modules), len(set(all_modules)))
         expected_dependencies = [[], names[:1], names[:2], names[:3], names[:4], names[:5],
-                                 ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-xmlf']]
+                                 ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-language-core'],
+                                 ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-sessions', 'mlf-xmlf']]
         paths = {row['module']: row['path'] for row in self.rows}
         finished = {}
         for component, dependencies in zip(plan, expected_dependencies):

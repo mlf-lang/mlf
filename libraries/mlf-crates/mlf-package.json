@@ -15,58 +15,29 @@
     "mlf-language-core": {
       "path": "../mlf-language-core"
     },
-    "mlf-llvm": {
-      "path": "../mlf-llvm"
-    },
     "mlf-xmlf": {
       "path": "../mlf-xmlf"
     }
   },
   "library": {
     "modules": {
-      "Bootstrap.ArtifactAdmission": "Bootstrap/ArtifactAdmission.hs",
-      "Bootstrap.ArtifactDeclarations": "Bootstrap/ArtifactDeclarations.hs",
-      "Bootstrap.ArtifactFinal": "Bootstrap/ArtifactFinal.hs",
-      "Bootstrap.ArtifactGraph": "Bootstrap/ArtifactGraph.hs",
-      "Bootstrap.ArtifactGroups": "Bootstrap/ArtifactGroups.hs",
-      "Bootstrap.ArtifactIndex": "Bootstrap/ArtifactIndex.hs",
-      "Bootstrap.ArtifactManifest": "Bootstrap/ArtifactManifest.hs",
-      "Bootstrap.ArtifactOwners": "Bootstrap/ArtifactOwners.hs",
-      "Bootstrap.ArtifactPair": "Bootstrap/ArtifactPair.hs",
-      "Bootstrap.ArtifactReader": "Bootstrap/ArtifactReader.hs",
       "Bootstrap.ArtifactStorage": "Bootstrap/ArtifactStorage.hs",
       "Bootstrap.ArtifactStructure": "Bootstrap/ArtifactStructure.hs",
-      "Bootstrap.ArtifactTerms": "Bootstrap/ArtifactTerms.hs",
-      "Bootstrap.ArtifactTypes": "Bootstrap/ArtifactTypes.hs",
       "Bootstrap.BinaryCodec": "Bootstrap/BinaryCodec.hs",
       "Bootstrap.Bitstream": "Bootstrap/Bitstream.hs",
       "Bootstrap.BuiltinPreludeContext": "Bootstrap/BuiltinPreludeContext.hs",
       "Bootstrap.BuiltinPreludeLiteral": "Bootstrap/BuiltinPreludeLiteral.hs",
-      "Bootstrap.Compiler": "Bootstrap/Compiler.hs",
-      "Bootstrap.Crate": "Bootstrap/Crate.hs",
       "Bootstrap.CrateArtifact": "Bootstrap/CrateArtifact.hs",
-      "Bootstrap.CrateCodegen": "Bootstrap/CrateCodegen.hs",
-      "Bootstrap.CrateGraph": "Bootstrap/CrateGraph.hs",
-      "Bootstrap.CrateQuery": "Bootstrap/CrateQuery.hs",
-      "Bootstrap.CrateSession": "Bootstrap/CrateSession.hs",
-      "Bootstrap.GenerationImage": "Bootstrap/GenerationImage.hs",
       "Bootstrap.GroundProofEdit": "Bootstrap/GroundProofEdit.hs",
       "Bootstrap.ImportParameters": "Bootstrap/ImportParameters.hs",
       "Bootstrap.ImportedRoot": "Bootstrap/ImportedRoot.hs",
       "Bootstrap.InferenceUnit": "Bootstrap/InferenceUnit.hs",
-      "Bootstrap.NativeCrate": "Bootstrap/NativeCrate.hs",
       "Bootstrap.OpenFragment": "Bootstrap/OpenFragment.hs",
-      "Bootstrap.OutputTransaction": "Bootstrap/OutputTransaction.hs",
-      "Bootstrap.PreparedLibraries": "Bootstrap/PreparedLibraries.hs",
-      "Bootstrap.PreparedLibraryLiteral": "Bootstrap/PreparedLibraryLiteral.hs",
-      "Bootstrap.QueryGraph": "Bootstrap/QueryGraph.hs",
       "Bootstrap.QuerySupport": "Bootstrap/QuerySupport.hs",
       "Bootstrap.Separate": "Bootstrap/Separate.hs",
-      "Bootstrap.SourceCrate": "Bootstrap/SourceCrate.hs",
       "Bootstrap.SourceEquality": "Bootstrap/SourceEquality.hs",
       "Bootstrap.SourceInference": "Bootstrap/SourceInference.hs",
-      "Bootstrap.SourceUnit": "Bootstrap/SourceUnit.hs",
-      "Bootstrap.UnfoldingArtifact": "Bootstrap/UnfoldingArtifact.hs"
+      "Bootstrap.SourceUnit": "Bootstrap/SourceUnit.hs"
     }
   },
   "source-syntax": "shared-haskell-v1"
