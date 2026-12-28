@@ -645,6 +645,8 @@ moduleHeaderChecks = do
         , ("MlfInfixLazyLayout.emlf", "module A where\n~x %% y = y\n")
         , ("MlfInfixLazyAfterImport.emlf", "module A where\nimport B\n~x %% y = y\n")
         , ("MlfComposeBody.emlf", "module A where\nimport B\nf = Just . g\n")
+        , ("GuestPragmasHeader.emlf", "{-# OPTIONS_GHC -Wall #-}\n{-# LANGUAGE Safe, CPP, FunctionalDependencies, DeriveDataTypeable #-}\n{-# INLINE[1] f #-}\nmodule GuestPragmasHeader where\n{-# MINIMAL f | g #-}\nimport A\n{-# NOINLINE[~0] f #-}\nimport qualified B as C\n{-# INLINEABLE f #-}\n{-# INLINABLE f #-}\nf = 1\n")
+        , ("GuestNestedPragma.emlf", "{-# OPTIONS_GHC {- nested -}\n  -Wall #-}\nmodule GuestNestedPragma where\nimport A\n{-# INLINE f {- note -} #-}\nf = 1\n")
         ]
   forM_ validCases $ \(file, src) -> do
     let expected = fullSummary file src
@@ -716,6 +718,12 @@ moduleHeaderChecks = do
         , ("EmbedDashLateMarker.hs", sharedPrologue ++ "module A where\nimport B (+-- -- mlf:syntax x\n  )\n", "source syntax marker must occur in the prologue")
         , ("EmbedDashUnparenQuote.hs", sharedPrologue ++ "module A where\nimport B +-- \"\n", "unescaped non-printable character in source string")
         , ("MlfUnterminatedQuote.emlf", "module A where { import \"", "unterminated string")
+        , ("MlfLateLanguageSafe.emlf", "module A where\n{-# LANGUAGE Safe #-}\nimport B\n", "source pragma must occur in the prologue")
+        , ("MlfBadCloseInline.emlf", "module A where\n{-# INLINE f -}\nimport B\n", "source pragma must occur in the prologue")
+        , ("MlfUnknownPragmaBody.emlf", "module A where\n{-# SPECIALIZE f :: Int -> Int #-}\nimport B\n", "source pragma must occur in the prologue")
+        , ("MlfUnterminatedInline.emlf", "module A where\n{-# INLINE f\nimport B\n", "unterminated comment")
+        , ("SharedOptionsGhcPrologue.hs", "{-# OPTIONS_GHC -Wall #-}\n" ++ sharedPrologue ++ "module A where\nx = 1\n", "shared-haskell-v1 requires exactly the approved LANGUAGE extension set")
+        , ("SharedInlineBody.hs", sharedPrologue ++ "module A where\n{-# INLINE x #-}\nx = 1\n", "shared pragmas must occur in the prologue")
         ]
   forM_ mustFail $ \(file, src, needle) -> do
     let actual = headerSummary file src
@@ -846,6 +854,120 @@ moduleHeaderChecks = do
     Right ("shared-haskell-v1", "StressHeader", imps) ->
       check "stress header import count" (length imps == 2500)
     other -> fail ("stress header failed: " ++ show other)
+  -- 2 MiB stack stress for guest skippable pragmas (1500 in-body INLINE pragmas + 200-deep nested pragma comment).
+  let deepPragma = "{-# INLINE f " ++ concat (replicate 200 "{- ") ++ "ok" ++ concat (replicate 200 " -}") ++ " #-}\n"
+      guestStressSrc =
+        "{-# OPTIONS_GHC -Wall #-}\n{-# LANGUAGE Safe, CPP #-}\nmodule GuestStress where\n"
+          ++ deepPragma
+          ++ "import A\n"
+          ++ concat (replicate 1500 "{-# INLINE[1] g #-}\n")
+          ++ "g x = x\n"
+  case Lexer.sourceSyntaxFor True "GuestStress.hs" (H.literal guestStressSrc) of
+    T.Right T.MlfHaskellV1 -> pure ()
+    other -> fail ("guest stress sourceSyntaxFor failed: " ++ show (case other of { T.Left e -> H.unpack e; _ -> "unexpected" }))
+  case partialSummary 4096 "GuestStress.emlf" guestStressSrc of
+    Right ("mlf-haskell-v1", "GuestStress", imps) ->
+      check "guest stress header import count" (length imps == 1)
+    other -> fail ("guest stress header failed: " ++ show other)
+  -- P1-3: Full and chunked header rejection parity for tab-separated LANGUAGE,
+  -- sentinel-spoofed LANGUAGE, and guest skippable pragmas in shared-haskell-v1.
+  let prologueRejectCases =
+        [ ( "SharedTabLang.hs",
+            "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE\tNoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\nmodule SharedTabLang where\n",
+            "shared-haskell-v1 requires exactly the approved LANGUAGE extension set"
+          ),
+          ( "SharedSkipPrologue.hs",
+            "{-# OPTIONS_GHC -Wall #-}\n" ++ sharedPrologue ++ "module SharedSkipPrologue where\n",
+            "shared-haskell-v1 requires exactly the approved LANGUAGE extension set"
+          ),
+          ( "MlfTabLang.emlf",
+            "{-# LANGUAGE\tSafe #-}\nmodule MlfTabLang where\n",
+            "unsupported LANGUAGE pragma in mlf-haskell-v1"
+          ),
+          ( "MlfSentinelLang.emlf",
+            "{-# LANGUAGE <guest pragma> #-}\nmodule MlfSentinelLang where\n",
+            "unsupported LANGUAGE pragma in mlf-haskell-v1"
+          )
+        ]
+  forM_ prologueRejectCases $ \(file, src, needle) -> do
+    case Lexer.sourceSyntax (H.literal file) (H.literal src) of
+      T.Left err -> check ("full prologue reject " ++ file) (needle `isInfixOfStr` H.unpack err)
+      T.Right _ -> fail ("full prologue reject unexpectedly passed: " ++ file)
+    forM_ [1, 7, 64, 4096] $ \chunk ->
+      case partialSummary chunk file src of
+        Left err -> check ("partial prologue reject " ++ file ++ " chunk=" ++ show chunk) (needle `isInfixOfStr` err)
+        Right ok -> fail ("partial prologue reject unexpectedly passed: " ++ file ++ " -> " ++ show ok)
+  -- P1-4: 2 MiB hard-stack pre-module high-density prologue (2000 OPTIONS_GHC
+  -- + 2000 LANGUAGE Safe) and 2500-entry comma-separated LANGUAGE list.
+  let densePreModuleSrc =
+        concat (replicate 2000 "{-# OPTIONS_GHC -Wall #-}\n")
+          ++ concat (replicate 2000 "{-# LANGUAGE Safe #-}\n")
+          ++ "module DensePrologue where\nimport A\nval = 1\n"
+      longCommaExts =
+        concat (replicate 2499 "Safe, ") ++ "Safe"
+      longCommaSrc =
+        "{-# LANGUAGE " ++ longCommaExts ++ " #-}\nmodule LongCommaPrologue where\nimport A\nval = 1\n"
+      dupOptionalSrc =
+        "{-# LANGUAGE " ++ concat (replicate 2499 "TupleSections, ") ++ "TupleSections #-}\nmodule DupOpt where\nval = 1\n"
+  case Lexer.sourceSyntaxFor True "DensePrologue.hs" (H.literal densePreModuleSrc) of
+    T.Right T.MlfHaskellV1 -> pure ()
+    other -> fail ("dense pre-module sourceSyntaxFor failed: " ++ show (case other of { T.Left e -> H.unpack e; _ -> "unexpected" }))
+  case partialSummary 4096 "DensePrologue.emlf" densePreModuleSrc of
+    Right ("mlf-haskell-v1", "DensePrologue", imps) ->
+      check "dense pre-module prologue import count" (length imps == 1)
+    other -> fail ("dense pre-module prologue header failed: " ++ show other)
+  case Lexer.sourceSyntaxFor True "LongCommaPrologue.hs" (H.literal longCommaSrc) of
+    T.Right T.MlfHaskellV1 -> pure ()
+    other -> fail ("long comma LANGUAGE sourceSyntaxFor failed: " ++ show (case other of { T.Left e -> H.unpack e; _ -> "unexpected" }))
+  case partialSummary 4096 "LongCommaPrologue.emlf" longCommaSrc of
+    Right ("mlf-haskell-v1", "LongCommaPrologue", imps) ->
+      check "long comma LANGUAGE header import count" (length imps == 1)
+    other -> fail ("long comma LANGUAGE header failed: " ++ show other)
+  case Lexer.sourceSyntaxFor True "DupOpt.hs" (H.literal dupOptionalSrc) of
+    T.Left err -> check "long duplicate TupleSections rejected in O(1) stack" ("duplicate optional LANGUAGE pragma" `isInfixOfStr` H.unpack err)
+    T.Right _ -> fail "long duplicate TupleSections unexpectedly passed"
+  -- R3 P1: Legacy exported inspectPrologue -> validateSourceProfile / validateSourcePrologueExtensions
+  -- compatibility path still rejects guest skippable pragmas in shared-haskell-v1 while accepting
+  -- pure shared-haskell-v1 and guest mlf-haskell-v1.
+  let legacySharedSkipSrc =
+        "{-# OPTIONS_GHC -Wall #-}\n" ++ sharedPrologue ++ "module SharedSkipLegacy where\n"
+      legacyUnmarkedSharedSkipSrc =
+        "{-# OPTIONS_GHC -Wall #-}\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\nmodule UnmarkedSharedSkip where\n"
+      legacyPureSharedSrc = sharedPrologue ++ "module PureSharedLegacy where\n"
+      legacyGuestSrc = "{-# OPTIONS_GHC -Wall #-}\n{-# LANGUAGE Safe #-}\nmodule GuestLegacy where\nval = 1\n"
+  case Lexer.inspectPrologue "SharedSkipLegacy.hs" (H.literal legacySharedSkipSrc) of
+    T.Right prol@(Lexer.SourcePrologue _ exts _) -> do
+      case Lexer.validateSourceProfile T.SharedHaskellV1 "SharedSkipLegacy.hs" (H.literal legacySharedSkipSrc) prol of
+        T.Left err -> check "legacy validateSourceProfile rejects shared guest skip" ("shared-haskell-v1 requires exactly the approved LANGUAGE extension set" `isInfixOfStr` H.unpack err)
+        T.Right () -> fail "legacy validateSourceProfile unexpectedly accepted shared guest skip"
+      case Lexer.validateSourcePrologueExtensions T.SharedHaskellV1 "SharedSkipLegacy.hs" exts of
+        T.Left err -> check "legacy validateSourcePrologueExtensions rejects shared guest skip" ("shared-haskell-v1 requires exactly the approved LANGUAGE extension set" `isInfixOfStr` H.unpack err)
+        T.Right () -> fail "legacy validateSourcePrologueExtensions unexpectedly accepted shared guest skip"
+    T.Left err -> fail ("inspectPrologue failed on SharedSkipLegacy: " ++ H.unpack err)
+  case Lexer.inspectPrologue "UnmarkedSharedSkip.hs" (H.literal legacyUnmarkedSharedSkipSrc) of
+    T.Right prol ->
+      case Lexer.validateSourceProfile T.SharedHaskellV1 "UnmarkedSharedSkip.hs" (H.literal legacyUnmarkedSharedSkipSrc) prol of
+        T.Left err -> check "legacy validateSourceProfile rejects unmarked shared guest skip" ("shared-haskell-v1 requires exactly the approved LANGUAGE extension set" `isInfixOfStr` H.unpack err)
+        T.Right () -> fail "legacy validateSourceProfile unexpectedly accepted unmarked shared guest skip"
+    T.Left err -> fail ("inspectPrologue failed on UnmarkedSharedSkip: " ++ H.unpack err)
+  case Lexer.inspectPrologue "PureSharedLegacy.hs" (H.literal legacyPureSharedSrc) of
+    T.Right prol ->
+      case Lexer.validateSourceProfile T.SharedHaskellV1 "PureSharedLegacy.hs" (H.literal legacyPureSharedSrc) prol of
+        T.Right () -> pure ()
+        T.Left err -> fail ("legacy validateSourceProfile rejected pure shared: " ++ H.unpack err)
+    T.Left err -> fail ("inspectPrologue failed on PureSharedLegacy: " ++ H.unpack err)
+  case Lexer.inspectPrologue "GuestLegacy.emlf" (H.literal legacyGuestSrc) of
+    T.Right prol ->
+      case Lexer.validateSourceProfile T.MlfHaskellV1 "GuestLegacy.emlf" (H.literal legacyGuestSrc) prol of
+        T.Right () -> pure ()
+        T.Left err -> fail ("legacy validateSourceProfile rejected guest mlf: " ++ H.unpack err)
+    T.Left err -> fail ("inspectPrologue failed on GuestLegacy: " ++ H.unpack err)
+  -- R3 P2-1: Full tokenization under leading whitespace + dense pre-module pragmas stays linear (O(N), 2 MiB stack).
+  let leadingSpaceDenseSrc = "\n  \n" ++ densePreModuleSrc
+  case Lexer.scanMlfTokens "LeadingSpaceDense.emlf" (H.literal leadingSpaceDenseSrc) of
+    T.Right (Lexer.Scanned toks _) ->
+      check "leading-space dense prologue full tokenization succeeds" (not (null toks))
+    T.Left err -> fail ("leading-space dense prologue scanMlfTokens failed: " ++ H.unpack err)
   where
     isInfixOfStr needle haystack = any (startsWith needle) (tailsStr haystack)
     startsWith [] _ = True

@@ -473,7 +473,443 @@ nonEntryBodyCase parent = do
  H.assert (J.getBool "complete" False restored) "corrected library declaration did not complete the build"
  runBinary named "42\n"
  manifestAdmissionCases parent
+ guestHsCppCases parent
  passed "library expressions cannot be silently discarded during crate compilation"
+
+guestHsCppCases :: Context -> IO ()
+guestHsCppCases parent = do
+ let directory = work parent ++ "/guest-hs-cpp"
+ let depDir = directory ++ "/dep-lib"
+ let appDir = directory ++ "/app"
+ let cppTmp = directory ++ "/cpp-tmp"
+ O.mkdir depDir
+ O.mkdir appDir
+ O.mkdir cppTmp
+ prevTmpDir <- getEnv "TMPDIR"
+ prevTemp <- getEnv "TEMP"
+ prevTmp <- getEnv "TMP"
+ setEnv "TMPDIR" cppTmp
+ setEnv "TEMP" cppTmp
+ setEnv "TMP" cppTmp
+ let restoreTmp = do
+      if eqString prevTmpDir "" then unsetEnv "TMPDIR" else setEnv "TMPDIR" prevTmpDir
+      if eqString prevTemp "" then unsetEnv "TEMP" else setEnv "TEMP" prevTemp
+      if eqString prevTmp "" then unsetEnv "TMP" else setEnv "TMP" prevTmp
+ let assertNoLeakedCppTmp label = do
+      names <- O.entries cppTmp
+      let leaked = S.filter (\n -> O.starts "mlf-cpp-" n) names
+      H.assert (S.null leaked) (label ++ ": leaked CPP temp directories: " ++ S.intercalate ", " leaked)
+ -- Dependency crate: guest .hs with source-syntax "mlf-haskell-v1", zero -- mlf:syntax headers,
+ -- exercising all guest LANGUAGE pragmas, skippable pragmas, and default MIN_VERSION_base(4,17,0).
+ let writeDepManifest ver =
+      J.write (depDir ++ "/mlf-package.json")
+        (obj
+          [ field "format" (J.num 1)
+          , field "name" (text "dep-lib")
+          , field "version" (text ver)
+          , field "source-syntax" (text "mlf-haskell-v1")
+          , field "library" (obj [field "modules" (obj [field "Dep" (text "Dep.hs")])])
+          ])
+ writeDepManifest "1.2.3"
+ writeFile (depDir ++ "/Dep.hs")
+   ( "{-# OPTIONS_GHC -Wall -Wno-unused-imports #-}\n"
+   ++ "{-# LANGUAGE Safe, FunctionalDependencies, UndecidableInstances, ScopedTypeVariables, PolyKinds, QuantifiedConstraints, DerivingVia, StandaloneDeriving, GeneralizedNewtypeDeriving, DeriveGeneric, AutoDeriveTypeable, DeriveDataTypeable, EmptyDataDecls, CPP #-}\n"
+   ++ "module Dep (depBase) where\n"
+   ++ "{-# MINIMAL depBase #-}\n"
+   ++ "{-# INLINE[1] depBase #-}\n"
+   ++ "depBase :: Int\n"
+   ++ "#if MIN_VERSION_base(4,17,0) && !MIN_VERSION_base(4,18,0)\n"
+   ++ "depBase = 12\n"
+   ++ "#else\n"
+   ++ "depBase = 999\n"
+   ++ "#endif\n"
+   ++ "{-# INLINABLE depBase #-}\n"
+   ++ "{-# INLINEABLE depBase #-}\n"
+   ++ "{-# NOINLINE[~0] depUnused #-}\n"
+   ++ "depUnused :: Int\n"
+   ++ "depUnused = 0\n"
+   )
+ -- Root guest crate: "source-syntax": "haskell2010", multi-module .hs (Helper.hs + Main.hs),
+ -- package + target cpp-defines, MIN_VERSION_dep_lib, same-name exe/test with distinct macros,
+ -- and coexisting executable "test-x" vs test "x" with distinct macros.
+ let makeAppManifest pkgBonus altExtra =
+      let helloExec = obj [field "main" (text "Main.hs"), field "cpp-defines" (obj [field "ROLE_OFFSET" (text "100")])]
+          altExec = obj [field "main" (text "Main.hs"), field "cpp-defines" (obj [field "ROLE_OFFSET" (text "200"), field "TARGET_EXTRA" (text altExtra)])]
+          testXExec = obj [field "main" (text "Role.hs"), field "cpp-defines" (obj [field "ROLE_VAL" (text "11")])]
+          helloTest = obj [field "main" (text "Main.hs"), field "cpp-defines" (obj [field "ROLE_OFFSET" (text "500")]), field "stdout" (text "542\n")]
+          xTest = obj [field "main" (text "Role.hs"), field "cpp-defines" (obj [field "ROLE_VAL" (text "22")]), field "stdout" (text "22\n")]
+       in obj
+            [ field "format" (J.num 1)
+            , field "name" (text "guest-app")
+            , field "version" (text "0.1.0")
+            , field "source-syntax" (text "haskell2010")
+            , field "dependencies" (obj [field "dep-lib" (obj [field "path" (text "../dep-lib")])])
+            , field "cpp-defines" (obj [field "FEATURE_BONUS" (text pkgBonus), field "SCALE(x)" (text "((x)*2)")])
+            , field "library" (obj [field "modules" (obj [field "Helper" (text "Helper.hs")])])
+            , field "executables" (obj [field "hello" helloExec, field "alt" altExec, field "test-x" testXExec])
+            , field "tests" (obj [field "hello" helloTest, field "x" xTest])
+            ]
+ J.write (appDir ++ "/mlf-package.json") (makeAppManifest "10" "100")
+ writeFile (appDir ++ "/Helper.hs")
+   ( "{-# OPTIONS_GHC\n  {- nested note -}\n  -Wno-orphans #-}\n"
+   ++ "{-# LANGUAGE Trustworthy, CPP #-}\n"
+   ++ "module Helper (helperValue, incLiteral) where\n"
+   ++ "-- #include \"local.h\"\n"
+   ++ "#if MIN_VERSION_dep_lib(1,2,0)\n"
+   ++ "import Dep\n"
+   ++ "#endif\n"
+   ++ "{-# INLINE helperValue #-}\n"
+   ++ "incLiteral :: String\n"
+   ++ "incLiteral = \"#include \\\"local.h\\\"\"\n"
+   ++ "helperValue :: Int\n"
+   ++ "#if MIN_VERSION_dep_lib(1,2,0)\n"
+   ++ "#ifdef FEATURE_BONUS\n"
+   ++ "helperValue = depBase + FEATURE_BONUS + SCALE(10)\n"
+   ++ "#else\n"
+   ++ "helperValue = depBase\n"
+   ++ "#endif\n"
+   ++ "#else\n"
+   ++ "helperValue = 7\n"
+   ++ "#endif\n"
+   )
+ writeFile (appDir ++ "/Main.hs")
+   ( "{-# LANGUAGE CPP, Safe #-}\n"
+   ++ "module Main where\n"
+   ++ "import Helper\n"
+   ++ "{-# NOINLINE main #-}\n"
+   ++ "extra :: Int\n"
+   ++ "#ifdef TARGET_EXTRA\n"
+   ++ "extra = TARGET_EXTRA\n"
+   ++ "#else\n"
+   ++ "extra = 0\n"
+   ++ "#endif\n"
+   ++ "roleOffset :: Int\n"
+   ++ "#ifdef ROLE_OFFSET\n"
+   ++ "roleOffset = ROLE_OFFSET\n"
+   ++ "#else\n"
+   ++ "roleOffset = 0\n"
+   ++ "#endif\n"
+   ++ "main = printInt (helperValue + extra + roleOffset)\n"
+   )
+ writeFile (appDir ++ "/Role.hs")
+   ( "{-# LANGUAGE CPP, Safe #-}\n"
+   ++ "module Main where\n"
+   ++ "roleVal :: Int\n"
+   ++ "#ifdef ROLE_VAL\n"
+   ++ "roleVal = ROLE_VAL\n"
+   ++ "#else\n"
+   ++ "roleVal = 0\n"
+   ++ "#endif\n"
+   ++ "main = printInt roleVal\n"
+   )
+ let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
+ let runExe name expected = do
+      let bin = exe c (output c ++ "/bin/" ++ name)
+      code <- O.exec directory [bin] "" (directory ++ "/" ++ name ++ ".out") (directory ++ "/" ++ name ++ ".err") 60
+      out <- readFile (directory ++ "/" ++ name ++ ".out")
+      err <- readFile (directory ++ "/" ++ name ++ ".err")
+      H.assert (code == 0 && eqString out expected && eqString err "") ("guest binary " ++ name ++ " mismatch: " ++ out ++ err)
+ -- 1. Plan, build, and test (interpreter + native LLVM; also NCG when supported).
+ (planJson, _) <- expect c ["plan"] True ""
+ expect c ["build"] True ""
+ expect c ["test"] True ""
+ runExe "hello" "142\n"
+ runExe "alt" "342\n"
+ runExe "test-x" "11\n"
+ assertNoLeakedCppTmp "after positive build/test"
+ initial <- report c
+ -- Verify artifact.json files have no .guest-sources leakage and inputs bind guest_profile + cpp.
+ let helperCrate = crateRow "guest-app/0.1.0/library" initial
+ let helperArtDir = O.parent (J.getText "metadata" "" helperCrate)
+ helperStamp <- J.read (helperArtDir ++ "/artifact.json")
+ H.assert (S.all (\(k, _) -> S.not (H.contains ".guest-sources" k)) (J.items (J.get "files" helperStamp))) "guest staging directory leaked into published artifact.json files"
+ let helperSrcInput = J.get "Helper" (J.get "sources" (J.get "inputs" helperStamp))
+ let helperCppInput = J.get "cpp" helperSrcInput
+ H.assert
+   ( eqString (J.getText "guest_profile" "" helperSrcInput) "haskell2010"
+       && eqString (J.getText "syntax" "" helperSrcInput) "mlf-haskell-v1"
+       && stringLength (J.getText "preprocessed_sha256" "" helperCppInput) == 64
+       && J.has "clang" helperCppInput
+       && J.has "FEATURE_BONUS" (J.get "defines" helperCppInput)
+       && J.has "MIN_VERSION_dep_lib(a,b,c)" (J.get "defines" helperCppInput)
+   )
+   ("guest CPP provenance missing from crate inputs: " ++ J.render helperSrcInput)
+ -- Also verify emlf build --plan works on guest .hs + CPP packages (both hello and exe test-x).
+ let planPath = directory ++ "/guest.plan.json"
+ let planOut = exe c (directory ++ "/plan-hello")
+ let planTestXOut = exe c (directory ++ "/plan-test-x")
+ writeFile planPath planJson
+ pCode <- O.exec directory [compiler c, "build", "--plan", planPath, "--target", "hello", "-o", planOut] "" (directory ++ "/plan-build.out") (directory ++ "/plan-build.err") 1800
+ pErr <- readFile (directory ++ "/plan-build.err")
+ H.assert (pCode == 0) ("emlf build --plan failed on guest .hs + CPP package: " ++ pErr)
+ pRunCode <- O.exec directory [planOut] "" (directory ++ "/plan-run.out") (directory ++ "/plan-run.err") 60
+ pRunOut <- readFile (directory ++ "/plan-run.out")
+ H.assert (pRunCode == 0 && eqString pRunOut "142\n") ("emlf build --plan guest output mismatch: " ++ pRunOut)
+ pXCode <- O.exec directory [compiler c, "build", "--plan", planPath, "--target", "test-x", "-o", planTestXOut] "" (directory ++ "/plan-test-x.out") (directory ++ "/plan-test-x.err") 1800
+ pXErr <- readFile (directory ++ "/plan-test-x.err")
+ H.assert (pXCode == 0) ("emlf build --plan --target test-x failed: " ++ pXErr)
+ pXRunCode <- O.exec directory [planTestXOut] "" (directory ++ "/plan-test-x-run.out") (directory ++ "/plan-test-x-run.err") 60
+ pXRunOut <- readFile (directory ++ "/plan-test-x-run.out")
+ H.assert (pXRunCode == 0 && eqString pXRunOut "11\n") ("emlf build --plan --target test-x output mismatch: " ++ pXRunOut)
+ -- 1b. Standalone exe literally named "test-solo" with NO test "solo" and omitted package-level source-syntax,
+ -- verifying both mlfpkg build and PlanBuild split/non-direct LLVM (no codegenIdentity) preserve target profile/macros.
+ let soloDir = directory ++ "/solo-test-exe"
+ O.mkdir (soloDir ++ "/app")
+ J.write (soloDir ++ "/app/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "solo-test-exe")
+     , field "version" (text "01.08.009")
+     , field "executables"
+         (obj
+           [ field "test-solo"
+               (obj
+                 [ field "main" (text "Solo.hs")
+                 , field "source-syntax" (text "haskell2010")
+                 , field "cpp-defines" (obj [field "SOLO_VAL" (text "77")])
+                 ])
+           ])
+     ])
+ writeFile (soloDir ++ "/app/Solo.hs")
+   ( "{-# LANGUAGE CPP, Safe #-}\n"
+   ++ "module Main where\n"
+   ++ "val :: Int\n"
+   ++ "#ifdef SOLO_VAL\n"
+   ++ "val = SOLO_VAL\n"
+   ++ "#else\n"
+   ++ "val = 0\n"
+   ++ "#endif\n"
+   ++ "main = printInt val\n"
+   )
+ let soloCtx = Context soloDir (manager parent) (compiler parent) (soloDir ++ "/build") (windows parent)
+ (soloPlanJson, _) <- expect soloCtx ["plan"] True ""
+ expect soloCtx ["build"] True ""
+ let soloBin = exe soloCtx (output soloCtx ++ "/bin/test-solo")
+ sRunCode <- O.exec soloDir [soloBin] "" (soloDir ++ "/solo.out") (soloDir ++ "/solo.err") 60
+ sRunOut <- readFile (soloDir ++ "/solo.out")
+ H.assert (sRunCode == 0 && eqString sRunOut "77\n") ("standalone test-solo exe output mismatch: " ++ sRunOut)
+ let soloPlanPath = soloDir ++ "/solo.plan.json"
+ let soloSplitOut = exe soloCtx (soloDir ++ "/solo-split-llvm")
+ writeFile soloPlanPath soloPlanJson
+ sSplitCode <- O.exec soloDir [compiler soloCtx, "build", "--plan", soloPlanPath, "--target", "test-solo", "--crate-layout", "single", "--schedule", "split", "--link-mode", "ir", "--backend=llvm", "-o", soloSplitOut] "" (soloDir ++ "/split.out") (soloDir ++ "/split.err") 1800
+ sSplitErr <- readFile (soloDir ++ "/split.err")
+ H.assert (sSplitCode == 0) ("emlf build single/split/llvm for test-solo failed: " ++ sSplitErr)
+ sSplitRunCode <- O.exec soloDir [soloSplitOut] "" (soloDir ++ "/split-run.out") (soloDir ++ "/split-run.err") 60
+ sSplitRunOut <- readFile (soloDir ++ "/split-run.out")
+ H.assert (sSplitRunCode == 0 && eqString sSplitRunOut "77\n") ("emlf build single/split/llvm test-solo output mismatch: " ++ sSplitRunOut)
+ -- 1c. Single-crate fused LLVM guest build (no cross-package deps):
+ -- verifies P2-1 alias compatibility (haskell2010 library + mlf-haskell-v1 target),
+ -- leading-zero MIN_VERSION stripping, and P1-5 zero .guest-sources leakage on both success and failure.
+ let fusedDir = directory ++ "/fused-single"
+ O.mkdir (fusedDir ++ "/app")
+ J.write (fusedDir ++ "/app/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "fused-single")
+     , field "version" (text "0.1.0")
+     , field "source-syntax" (text "haskell2010")
+     , field "cpp-defines" (obj [field "FUSED_BASE" (text "80")])
+     , field "library" (obj [field "modules" (obj [field "Lib" (text "Lib.hs")])])
+     , field "executables"
+         (obj
+           [ field "fused-app"
+               (obj
+                 [ field "main" (text "Main.hs")
+                 , field "source-syntax" (text "mlf-haskell-v1")
+                 ])
+           ])
+     ])
+ writeFile (fusedDir ++ "/app/Lib.hs")
+   ( "{-# LANGUAGE CPP, Safe #-}\n"
+   ++ "module Lib (libVal) where\n"
+   ++ "libVal :: Int\n"
+   ++ "#ifdef FUSED_BASE\n"
+   ++ "libVal = FUSED_BASE\n"
+   ++ "#else\n"
+   ++ "libVal = 0\n"
+   ++ "#endif\n"
+   )
+ writeFile (fusedDir ++ "/app/Main.hs")
+   ( "{-# LANGUAGE CPP, Safe #-}\n"
+   ++ "module Main where\n"
+   ++ "import Lib\n"
+   ++ "delta :: Int\n"
+   ++ "#if MIN_VERSION_base(4,17,0)\n"
+   ++ "delta = 8\n"
+   ++ "#else\n"
+   ++ "delta = 0\n"
+   ++ "#endif\n"
+   ++ "main = printInt (libVal + delta)\n"
+   )
+ let fusedCtx = Context fusedDir (manager parent) (compiler parent) (fusedDir ++ "/build") (windows parent)
+ (fusedPlanJson, _) <- expect fusedCtx ["plan"] True ""
+ let fusedPlanPath = fusedDir ++ "/fused.plan.json"
+ let fusedWork = fusedDir ++ "/fused-work"
+ let fusedOut = exe fusedCtx (fusedDir ++ "/fused-app")
+ writeFile fusedPlanPath fusedPlanJson
+ fCode <- O.exec fusedDir [compiler fusedCtx, "build", "--plan", fusedPlanPath, "--target", "fused-app", "--crate-layout", "single", "--schedule", "fused", "--link-mode", "ir", "--backend=llvm", "--build-dir", fusedWork, "-o", fusedOut] "" (fusedDir ++ "/fused.out") (fusedDir ++ "/fused.err") 1800
+ fErr <- readFile (fusedDir ++ "/fused.err")
+ H.assert (fCode == 0) ("emlf build single/fused/llvm guest build failed: " ++ fErr)
+ fRunCode <- O.exec fusedDir [fusedOut] "" (fusedDir ++ "/fused-run.out") (fusedDir ++ "/fused-run.err") 60
+ fRunOut <- readFile (fusedDir ++ "/fused-run.out")
+ H.assert (fRunCode == 0 && eqString fRunOut "88\n") ("single/fused/llvm guest output mismatch: " ++ fRunOut)
+ fusedHasGuest <- directoryExists (fusedWork ++ "/root/.guest-sources")
+ H.assert (S.not fusedHasGuest) "single/fused/llvm retained root/.guest-sources after success"
+ fusedRep <- J.read (fusedWork ++ "/build-report.json")
+ let fusedArtDir = J.getText "artifact" "" fusedRep
+ fusedArtStamp <- J.read (fusedArtDir ++ "/artifact.json")
+ H.assert (S.all (\(k, _) -> S.not (H.contains ".guest-sources" k)) (J.items (J.get "files" fusedArtStamp))) "single/fused/llvm leaked .guest-sources into published artifact.json"
+ -- Failing single/fused/llvm build must also clean root/.guest-sources and keep compiler error.
+ writeFile (fusedDir ++ "/app/Main.hs")
+   ( "{-# LANGUAGE CPP, Safe #-}\n"
+   ++ "module Main where\n"
+   ++ "import Lib\n"
+   ++ "main = printInt True\n"
+   )
+ (fusedFailPlanJson, _) <- expect fusedCtx ["plan"] True ""
+ let fusedFailPlanPath = fusedDir ++ "/fused-fail.plan.json"
+ let fusedFailWork = fusedDir ++ "/fused-fail-work"
+ let fusedFailOut = exe fusedCtx (fusedDir ++ "/fused-fail-app")
+ writeFile fusedFailPlanPath fusedFailPlanJson
+ ffCode <- O.exec fusedDir [compiler fusedCtx, "build", "--plan", fusedFailPlanPath, "--target", "fused-app", "--crate-layout", "single", "--schedule", "fused", "--link-mode", "ir", "--backend=llvm", "--build-dir", fusedFailWork, "-o", fusedFailOut] "" (fusedDir ++ "/fused-fail.out") (fusedDir ++ "/fused-fail.err") 1800
+ fusedFailErr <- readFile (fusedDir ++ "/fused-fail.err")
+ H.assert (ffCode /= 0) "failing single/fused/llvm guest build unexpectedly succeeded"
+ fusedFailHadSpec <- fileExists (fusedFailWork ++ "/root/crate.spec")
+ H.assert fusedFailHadSpec ("failing single/fused/llvm did not reach root crateSpec staging: " ++ fusedFailErr)
+ H.assert (H.contains "Bool" fusedFailErr && H.contains "Int" fusedFailErr) ("failing single/fused/llvm lost original type error diagnostic: " ++ fusedFailErr)
+ fusedFailHasGuest <- directoryExists (fusedFailWork ++ "/root/.guest-sources")
+ H.assert (S.not fusedFailHasGuest) "failing single/fused/llvm retained root/.guest-sources"
+ -- 2. Warm rebuild is 100% cached.
+ expect c ["build"] True ""
+ warm <- report c
+ H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" warm))) "unchanged guest .hs + CPP build missed cache"
+ -- 3. Changing cpp-defines without touching .hs triggers cache miss and updates output; dep-lib stays cached.
+ J.write (appDir ++ "/mlf-package.json") (makeAppManifest "20" "100")
+ expect c ["build"] True ""
+ changedDefine <- report c
+ H.assert (J.getBool "cached" False (buildRow "crate dep-lib/1.2.3/library" changedDefine)) "root cpp-defines change unnecessarily rebuilt dep-lib"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate guest-app/0.1.0/library" changedDefine))) "cpp-defines change reused stale guest library cache"
+ runExe "hello" "152\n"
+ runExe "alt" "352\n"
+ -- 4. Changing dependency version (including leading-zero octal-hazard 01.08.009) updates MIN_VERSION cleanly.
+ writeDepManifest "01.08.009"
+ expect c ["build"] True ""
+ changedDepVerZero <- report c
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate guest-app/0.1.0/library" changedDepVerZero))) "dependency version 01.08.009 change reused stale cache"
+ runExe "hello" "152\n"
+ writeDepManifest "1.1.0"
+ expect c ["build"] True ""
+ changedDepVer <- report c
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate guest-app/0.1.0/library" changedDepVer))) "dependency version change reused stale MIN_VERSION cache"
+ runExe "hello" "107\n"
+ runExe "alt" "307\n"
+ -- 5. Restoring original manifest + dep version hits warm cache and restores 142 / 342.
+ writeDepManifest "1.2.3"
+ J.write (appDir ++ "/mlf-package.json") (makeAppManifest "10" "100")
+ expect c ["build"] True ""
+ restored <- report c
+ H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" restored))) "restored guest .hs + CPP build missed cache"
+ runExe "hello" "142\n"
+ runExe "alt" "342\n"
+ assertNoLeakedCppTmp "after cache invalidation checks"
+ -- 6. CPP preprocessing failures and explicit #include contract rejections fail closed
+ -- without clobbering prior working binary or leaking temp dirs.
+ beforeFailDigest <- fileDigest (program c)
+ origMain <- readFile (appDir ++ "/Main.hs")
+ -- Place local.h in BOTH cwd (directory) and appDir so local/abs includes would be found if not blocked!
+ writeFile (directory ++ "/local.h") "#define BAD_INC 1\n"
+ writeFile (appDir ++ "/local.h") "#define BAD_INC 1\n"
+ let checkCppFail label expectedErr badMain = do
+      writeFile (appDir ++ "/Main.hs") badMain
+      expect c ["build"] False expectedErr
+      afterFailDigest <- fileDigest (program c)
+      H.assert (eqString beforeFailDigest afterFailDigest) ("CPP failure (" ++ label ++ ") clobbered prior binary")
+      assertNoLeakedCppTmp ("after CPP failure " ++ label)
+ checkCppFail "syntax-error" "CPP preprocessing failed" "{-# LANGUAGE CPP #-}\n#if 1 +\nmodule Main where\nmain = printInt 1\n#endif\n"
+ checkCppFail "unterminated-ifdef" "CPP preprocessing failed" "{-# LANGUAGE CPP #-}\n#ifdef FEATURE_BONUS\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "system-include" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n#include <stdio.h>\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "local-include-in-cwd" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n#include \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "abs-include" "CPP include directives are not allowed" ("{-# LANGUAGE CPP #-}\n#include \"" ++ directory ++ "/local.h\"\nmodule Main where\nmain = printInt 1\n")
+ checkCppFail "include-next" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n#include_next \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "import-directive" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n#import \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "spliced-include" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n#\\\ninclude \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "digraph-include" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n%:include \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ checkCppFail "hs-comment-include" "CPP include directives are not allowed" "{-# LANGUAGE CPP #-}\n{-\n#include \"local.h\"\n-}\nmodule Main where\nmain = printInt 1\n"
+ writeFile (appDir ++ "/Main.hs") origMain
+ -- 6b. Oversized dependency version component (>9 digits) fails closed when CPP MIN_VERSION is built (P2-2).
+ let bigVerDir = directory ++ "/big-ver"
+ O.mkdir (bigVerDir ++ "/huge-dep")
+ O.mkdir (bigVerDir ++ "/app")
+ J.write (bigVerDir ++ "/huge-dep/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "huge-dep")
+     , field "version" (text "1.2.1000000000")
+     , field "library" (obj [field "modules" (obj [field "Huge" (text "Huge.emlf")])])
+     ])
+ writeFile (bigVerDir ++ "/huge-dep/Huge.emlf") "module Huge (h) where\nh :: Int\nh = 1\n"
+ J.write (bigVerDir ++ "/app/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "big-ver-app")
+     , field "version" (text "0.1.0")
+     , field "source-syntax" (text "mlf-haskell-v1")
+     , field "dependencies" (obj [field "huge-dep" (obj [field "path" (text "../huge-dep")])])
+     , field "executables" (obj [field "hello" (obj [field "main" (text "Main.hs")])])
+     ])
+ writeFile (bigVerDir ++ "/app/Main.hs") "{-# LANGUAGE CPP #-}\nmodule Main where\nmain = printInt 1\n"
+ let bigVerCtx = Context bigVerDir (manager parent) (compiler parent) (bigVerDir ++ "/build") (windows parent)
+ expect bigVerCtx ["plan"] False "CPP MIN_VERSION component exceeds supported 9-digit range"
+ -- 7. Negative profile, pragma, and cpp-defines validation cases (shared-haskell-v1 stays 100% strict).
+ let negDir = directory ++ "/neg"
+ O.mkdir (negDir ++ "/app")
+ let neg = Context negDir (manager parent) (compiler parent) (negDir ++ "/build") (windows parent)
+ let sharedHdr = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
+ let writeNegManifest fields =
+      J.write (negDir ++ "/app/mlf-package.json")
+        (obj (S.append [field "format" (J.num 1), field "name" (text "neg-pkg"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" (obj [field "main" (text "Main.hs")])])] fields))
+ -- shared-haskell-v1 rejects cpp-defines.
+ writeFile (negDir ++ "/app/Main.hs") (sharedHdr ++ "module Main where\nimport MLF.Primitive\nmain = printInt 1\n")
+ writeNegManifest [field "source-syntax" (text "shared-haskell-v1"), field "cpp-defines" (obj [field "A" (text "1")])]
+ expect neg ["plan"] False "cpp-defines is not allowed under shared-haskell-v1"
+ -- shared-haskell-v1 rejects guest pragmas & CPP & unmarked .hs.
+ writeNegManifest [field "source-syntax" (text "shared-haskell-v1")]
+ writeFile (negDir ++ "/app/Main.hs") ("{-# LANGUAGE CPP #-}\n" ++ sharedHdr ++ "module Main where\nimport MLF.Primitive\nmain = printInt 1\n")
+ expect neg ["plan"] False "shared-haskell-v1 requires exactly the approved LANGUAGE extension set"
+ writeFile (negDir ++ "/app/Main.hs") ("{-# OPTIONS_GHC -Wall #-}\n" ++ sharedHdr ++ "module Main where\nimport MLF.Primitive\nmain = printInt 1\n")
+ expect neg ["plan"] False "shared-haskell-v1 requires exactly the approved LANGUAGE extension set"
+ writeFile (negDir ++ "/app/Main.hs") (sharedHdr ++ "module Main where\nimport MLF.Primitive\n{-# INLINE main #-}\nmain = printInt 1\n")
+ expect neg ["plan"] False "shared pragmas must occur in the prologue"
+ writeFile (negDir ++ "/app/Main.hs") "module Main where\nmain = printInt 1\n"
+ expect neg ["plan"] False ".hs source requires -- mlf:syntax shared-haskell-v1"
+ -- Default omitted source-syntax still rejects unmarked .hs (even with CPP).
+ writeNegManifest []
+ writeFile (negDir ++ "/app/Main.hs") "{-# LANGUAGE CPP #-}\nmodule Main where\nmain = printInt 1\n"
+ expect neg ["plan"] False ".hs source requires -- mlf:syntax shared-haskell-v1"
+ -- haskell2010 rejects shared-haskell-v1 source marker, unsupported GADTs, late LANGUAGE, and unknown body pragma.
+ writeNegManifest [field "source-syntax" (text "haskell2010")]
+ writeFile (negDir ++ "/app/Main.hs") (sharedHdr ++ "module Main where\nimport MLF.Primitive\nmain = printInt 1\n")
+ expect neg ["plan"] False "source-syntax does not match source marker"
+ writeFile (negDir ++ "/app/Main.hs") "{-# LANGUAGE GADTs #-}\nmodule Main where\nmain = printInt 1\n"
+ expect neg ["plan"] False "unsupported LANGUAGE pragma in mlf-haskell-v1"
+ writeFile (negDir ++ "/app/Main.hs") "module Main where\n{-# LANGUAGE Safe #-}\nmain = printInt 1\n"
+ expect neg ["plan"] False "source pragma must occur in the prologue"
+ writeFile (negDir ++ "/app/Main.hs") "module Main where\n{-# SPECIALIZE main :: IO () #-}\nmain = printInt 1\n"
+ expect neg ["plan"] False "source pragma must occur in the prologue"
+ -- Malformed cpp-defines rejected fail-closed.
+ writeFile (negDir ++ "/app/Main.hs") "module Main where\nmain = printInt 1\n"
+ writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (list [text "A"])]
+ expect neg ["plan"] False "cpp-defines must be a JSON object"
+ writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "A" (J.num 1)])]
+ expect neg ["plan"] False "cpp-defines value must be a string"
+ writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "-I/etc" (text "1")])]
+ expect neg ["plan"] False "invalid cpp-defines macro name"
+ writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "A" (text "1\n2")])]
+ expect neg ["plan"] False "cpp-defines value must be a single-line string"
+ writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "FOO" (text "1"), field "FOO(x)" (text "x")])]
+ expect neg ["plan"] False "duplicate cpp-defines macro"
+ assertNoLeakedCppTmp "after negative validation checks"
+ restoreTmp
 checkManifestDrift :: String -> String -> String -> IO ()
 checkManifestDrift mode manifestPath mutatePath = do
  graph <- M.load manifestPath

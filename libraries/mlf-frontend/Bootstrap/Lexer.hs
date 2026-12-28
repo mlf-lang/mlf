@@ -141,12 +141,20 @@ skipWhite file source size cursor =
 -- A fast scan can consume leading spaces before handing off a comment.
 -- The prologue boundary distinguishes that case from a late declaration.
 skipWhiteFrom checkPosition file source size cursor =
-  let i = cursorIndex cursor
+  skipWhiteFromCached checkPosition Nothing file source size cursor
+
+skipWhiteFromCached :: Bool -> Maybe SourcePrologue -> String -> String -> Int -> Cursor -> Either String Cursor
+skipWhiteFromCached checkPosition cached file source size cursor =
+  let getPrologue =
+        case cached of
+          Just prologue -> Right prologue
+          Nothing -> inspectPrologue file source
+      i = cursorIndex cursor
    in if (i >= size)
         then Right cursor
         else
           if U.isSpace (codeAt source size i)
-            then skipWhiteFrom checkPosition file source size (advance (codeAt source size i) cursor)
+            then skipWhiteFromCached checkPosition cached file source size (advance (codeAt source size i) cursor)
             else
               if (starts source size i 45 && starts source size (i + 1) 45)
                 then
@@ -159,36 +167,28 @@ skipWhiteFrom checkPosition file source size cursor =
                               size
                               (advance 45 (advance 45 cursor))
                           )
-                   in do
-                        when
-                          (checkPosition && textStartsAt source start "mlf:syntax")
-                          ( do
-                              SourcePrologue selected _ boundary <- inspectPrologue file source
-                              let marker =
-                                    trimSourceSpace
-                                      ( stringSlice
-                                          source
-                                          (start + 10)
-                                          (cursorIndex end - start - 10)
-                                      )
-                              when
-                                (i >= cursorIndex boundary)
-                                (Left (lexError file cursor "source syntax marker must occur in the prologue"))
-                          )
-                        skipWhiteFrom checkPosition file source size end
+                   in if checkPosition && textStartsAt source start "mlf:syntax"
+                        then do
+                          prologue@(SourcePrologue _ _ boundary) <- getPrologue
+                          when
+                            (i >= cursorIndex boundary)
+                            (Left (lexError file cursor "source syntax marker must occur in the prologue"))
+                          skipWhiteFromCached checkPosition (Just prologue) file source size end
+                        else skipWhiteFromCached checkPosition cached file source size end
                 else
                   if (starts source size i 123 && starts source size (i + 1) 45)
                     then do
-                      when
-                        (checkPosition && starts source size (i + 2) 35)
-                        ( do
-                            SourcePrologue selected _ boundary <- inspectPrologue file source
-                            when
-                              (i >= cursorIndex boundary && maybe True isMlfHaskellSyntax selected)
-                              (Left (lexError file cursor "source pragma must occur in the prologue"))
-                        )
                       next <- skipComment file source size 1 (advance 45 (advance 123 cursor))
-                      skipWhiteFrom checkPosition file source size next
+                      if checkPosition
+                        && starts source size (i + 2) 35
+                        && not (isGuestSkippablePragma source i (cursorIndex next))
+                        then do
+                          prologue@(SourcePrologue selected _ boundary) <- getPrologue
+                          when
+                            (i >= cursorIndex boundary && maybe True isMlfHaskellSyntax selected)
+                            (Left (lexError file cursor "source pragma must occur in the prologue"))
+                          skipWhiteFromCached checkPosition (Just prologue) file source size next
+                        else skipWhiteFromCached checkPosition cached file source size next
                     else Right cursor
 
 consumeWhile :: (Int -> Bool) -> String -> Int -> Cursor -> Cursor
@@ -944,10 +944,18 @@ sourceProfile name =
             else Left ("unknown source syntax profile: " ++ name)
 
 sourceSyntax :: String -> String -> Either String SourceSyntax
-sourceSyntax file source = do
-  (syntax, end) <- selectSourcePrologueWithEnd file source
+sourceSyntax = sourceSyntaxFor False
+
+sourceSyntaxFor :: Bool -> String -> String -> Either String SourceSyntax
+sourceSyntaxFor allowGuestHs file source = do
+  (syntax, _, end) <- selectSourcePrologueDetailsFor allowGuestHs file source
   checkSourceDirectives syntax file source end
   Right syntax
+
+sourceDeclaresCpp :: String -> String -> Either String Bool
+sourceDeclaresCpp file source = do
+  PrologueDetails declared extensions _ _ <- inspectPrologueDetails file source
+  Right (not (maybe False isSharedSyntax declared) && elem eqString "CPP" extensions)
 
 checkSourceDirectives :: SourceSyntax -> String -> String -> Cursor -> Either String ()
 checkSourceDirectives syntax file source end =
@@ -966,24 +974,24 @@ selectSourcePrologueWithEnd file source =
   mapEither (\(syntax, _, end) -> (syntax, end)) (selectSourcePrologueDetails file source)
 
 selectSourcePrologueDetails :: String -> String -> Either String (SourceSyntax, [String], Cursor)
-selectSourcePrologueDetails file source =
+selectSourcePrologueDetails = selectSourcePrologueDetailsFor False
+
+selectSourcePrologueDetailsFor :: Bool -> String -> String -> Either String (SourceSyntax, [String], Cursor)
+selectSourcePrologueDetailsFor allowGuestHs file source =
   do
-    prologue <- inspectPrologue file source
-    case prologue of
-      SourcePrologue declared extensions end ->
-        do
-          syntax <-
-            case declared of
-              Just syntax -> Right syntax
-              Nothing ->
-                if sourceHasSuffix file ".hs"
-                  then Left (file ++ ": .hs source requires -- mlf:syntax shared-haskell-v1")
-                  else Right MlfHaskellV1
-          when
-            (sourceHasSuffix file ".hs" && not (isSharedSyntax syntax))
-            (Left (file ++ ": .hs sources require shared-haskell-v1"))
-          validateSourceProfile syntax file source prologue
-          Right (syntax, extensions, end)
+    PrologueDetails declared extensions seenGuestSkip end <- inspectPrologueDetails file source
+    syntax <-
+      case declared of
+        Just syntax -> Right syntax
+        Nothing ->
+          if sourceHasSuffix file ".hs" && not allowGuestHs
+            then Left (file ++ ": .hs source requires -- mlf:syntax shared-haskell-v1")
+            else Right MlfHaskellV1
+    when
+      (sourceHasSuffix file ".hs" && not allowGuestHs && not (isSharedSyntax syntax))
+      (Left (file ++ ": .hs sources require shared-haskell-v1"))
+    validateSourceProfileDetails syntax file source extensions seenGuestSkip end
+    Right (syntax, extensions, end)
 
 mlfSyntaxPrefix :: String
 mlfSyntaxPrefix = "mlf:syntax"
@@ -1019,16 +1027,41 @@ validateNonSharedSource syntax file source size startIndex =
             if i >= limit || stringCodeAt source i /= stringCodeAt target k
               then False
               else matchAt (i + 1) limit target (k + 1) targetSize
+      skipBlockEnd depth j =
+        if depth <= 0 || j >= size
+          then Left (lexError file (cursorAt source j) "unterminated comment")
+          else
+            let c = stringCodeAt source j
+             in if c == 123 && (j + 1) < size && stringCodeAt source (j + 1) == 45
+                  then
+                    let nextDepth = depth + 1
+                     in seq nextDepth (skipBlockEnd nextDepth (j + 2))
+                  else
+                    if c == 45 && (j + 1) < size && stringCodeAt source (j + 1) == 125
+                      then
+                        if depth == 1
+                          then Right (j + 2)
+                          else
+                            let nextDepth = depth - 1
+                             in seq nextDepth (skipBlockEnd nextDepth (j + 2))
+                      else skipBlockEnd depth (j + 1)
       skipBlock depth j =
         if depth <= 0 || j >= size
           then Left (lexError file (cursorAt source j) "unterminated comment")
           else
             let c = stringCodeAt source j
              in if c == 123 && (j + 1) < size && stringCodeAt source (j + 1) == 45
-                  then skipBlock (depth + 1) (j + 2)
+                  then
+                    let nextDepth = depth + 1
+                     in seq nextDepth (skipBlock nextDepth (j + 2))
                   else
                     if c == 45 && (j + 1) < size && stringCodeAt source (j + 1) == 125
-                      then if depth == 1 then go (j + 2) else skipBlock (depth - 1) (j + 2)
+                      then
+                        if depth == 1
+                          then go (j + 2)
+                          else
+                            let nextDepth = depth - 1
+                             in seq nextDepth (skipBlock nextDepth (j + 2))
                       else skipBlock depth (j + 1)
       scanString j =
         if j >= size
@@ -1072,7 +1105,12 @@ validateNonSharedSource syntax file source size startIndex =
                     if c == 123 && (i + 1) < size && stringCodeAt source (i + 1) == 45
                       then
                         if mlf && (i + 2) < size && stringCodeAt source (i + 2) == 35
-                          then Left (lexError file (cursorAt source i) "source pragma must occur in the prologue")
+                          then case skipBlockEnd 1 (i + 2) of
+                            Left err -> Left err
+                            Right endIdx ->
+                              if isGuestSkippablePragma source i endIdx
+                                then go endIdx
+                                else Left (lexError file (cursorAt source i) "source pragma must occur in the prologue")
                           else skipBlock 1 (i + 2)
                       else
                         if c == 45 && (i + 1) < size && stringCodeAt source (i + 1) == 45
@@ -1103,28 +1141,124 @@ sharedOptionalExtensions = ["TupleSections"]
 sharedAllowedExtensions :: [String]
 sharedAllowedExtensions = append sharedExtensions sharedOptionalExtensions
 
+guestExtraExtensions :: [String]
+guestExtraExtensions =
+  [ "Safe",
+    "Trustworthy",
+    "FunctionalDependencies",
+    "UndecidableInstances",
+    "ScopedTypeVariables",
+    "PolyKinds",
+    "QuantifiedConstraints",
+    "DerivingVia",
+    "StandaloneDeriving",
+    "GeneralizedNewtypeDeriving",
+    "DeriveGeneric",
+    "AutoDeriveTypeable",
+    "DeriveDataTypeable",
+    "EmptyDataDecls",
+    "CPP"
+  ]
+
+mlfAllowedExtensions :: [String]
+mlfAllowedExtensions = append sharedAllowedExtensions guestExtraExtensions
+
+data ProloguePragma
+  = PrologueLanguage [String]
+  | PrologueGuestSkip
+  | PrologueInvalid String
+
+data PrologueDetails
+  = PrologueDetails (Maybe SourceSyntax) [String] Bool Cursor
+
+guestSpacePragmas :: [String]
+guestSpacePragmas = ["OPTIONS_GHC", "MINIMAL"]
+
+guestPhasePragmas :: [String]
+guestPhasePragmas = ["INLINE", "INLINABLE", "INLINEABLE", "NOINLINE"]
+
+pragmaHeadEnd :: String -> Int -> Int -> Int
+pragmaHeadEnd text i size =
+  if i < size
+    then
+      let c = stringCodeAt text i
+       in if U.isAlphaNum c || c == 95 then pragmaHeadEnd text (i + 1) size else i
+    else i
+
+isGuestSkippablePragmaBody :: String -> Bool
+isGuestSkippablePragmaBody body =
+  let size = stringLength body
+      end = pragmaHeadEnd body 0 size
+      headWord = stringSlice body 0 end
+   in if elem eqString headWord guestSpacePragmas
+        then end == size || U.isSpace (stringCodeAt body end)
+        else
+          if elem eqString headWord guestPhasePragmas
+            then
+              end == size
+                || let next = stringCodeAt body end
+                    in U.isSpace next || next == 91 || next == 126
+            else False
+
+isGuestSkippablePragma :: String -> Int -> Int -> Bool
+isGuestSkippablePragma source start end =
+  if end - start < 6
+    then False
+    else
+      let raw = stringSlice source start (end - start)
+       in sourceHasSuffix raw "#-}"
+            && isGuestSkippablePragmaBody (trimSourceSpace (stringSlice raw 3 (stringLength raw - 6)))
+
+classifyProloguePragma :: String -> ProloguePragma
+classifyProloguePragma raw =
+  if stringLength raw < 6 || not (sourceHasSuffix raw "#-}")
+    then PrologueInvalid "<invalid pragma>"
+    else
+      let body = trimSourceSpace (stringSlice raw 3 (stringLength raw - 6))
+       in if textStartsAt body 0 "LANGUAGE " || textStartsAt body 0 "LANGUAGE\n"
+            then case pragmaExtensions (stringSlice body 8 (stringLength body - 8)) of
+              Left _ -> PrologueInvalid "<invalid LANGUAGE pragma>"
+              Right ns -> PrologueLanguage ns
+            else
+              if isGuestSkippablePragmaBody body
+                then PrologueGuestSkip
+                else PrologueInvalid "<invalid pragma>"
+
 noDuplicateStrings :: [String] -> Bool
 noDuplicateStrings xs =
   case xs of
     [] -> True
     x : rest -> not (elem eqString x rest) && noDuplicateStrings rest
 
-validateSourcePrologueExtensions :: SourceSyntax -> String -> [String] -> Either String ()
-validateSourcePrologueExtensions syntax file extensions =
+atMostOne :: String -> [String] -> Bool
+atMostOne target =
+  let loop seen xs =
+        case xs of
+          [] -> True
+          x : rest ->
+            if eqString x target
+              then if seen then False else loop True rest
+              else loop seen rest
+   in loop False
+
+validateSourcePrologueDetails :: SourceSyntax -> String -> [String] -> Bool -> Either String ()
+validateSourcePrologueDetails syntax file extensions seenGuestSkip =
   if isMlfHaskellSyntax syntax
     then do
       unless
-        (all (\extension -> elem eqString extension sharedAllowedExtensions) extensions)
+        (all (\extension -> elem eqString extension mlfAllowedExtensions) extensions)
         (Left (file ++ ": unsupported LANGUAGE pragma in mlf-haskell-v1"))
       unless
-        (all (\extension -> length (filter (eqString extension) extensions) <= 1) sharedOptionalExtensions)
+        (all (\extension -> atMostOne extension extensions) sharedOptionalExtensions)
         (Left (file ++ ": duplicate optional LANGUAGE pragma in mlf-haskell-v1"))
     else
       if not (isSharedSyntax syntax)
         then Right ()
         else
           unless
-            ( noDuplicateStrings extensions
+            ( not seenGuestSkip
+                && length extensions <= length sharedAllowedExtensions
+                && noDuplicateStrings extensions
                 && all (\extension -> elem eqString extension extensions) sharedExtensions
                 && all (\extension -> elem eqString extension sharedAllowedExtensions) extensions
             )
@@ -1134,13 +1268,25 @@ validateSourcePrologueExtensions syntax file extensions =
                 )
             )
 
-validateSourceProfile :: SourceSyntax -> String -> String -> SourcePrologue -> Either String ()
-validateSourceProfile syntax file source (SourcePrologue _ extensions end) =
+validateSourcePrologueExtensions :: SourceSyntax -> String -> [String] -> Either String ()
+validateSourcePrologueExtensions syntax file extensions =
+  validateSourcePrologueDetails syntax file extensions False
+
+validateSourceProfileDetails :: SourceSyntax -> String -> String -> [String] -> Bool -> Cursor -> Either String ()
+validateSourceProfileDetails syntax file source extensions seenGuestSkip end =
   do
-    validateSourcePrologueExtensions syntax file extensions
+    validateSourcePrologueDetails syntax file extensions seenGuestSkip
     when
       (isSharedSyntax syntax)
       (validateSharedSource file source (stringLength source) (Cursor 0 1 1) (cursorIndex end))
+
+validateSourceProfile :: SourceSyntax -> String -> String -> SourcePrologue -> Either String ()
+validateSourceProfile syntax file source (SourcePrologue _ extensions end) =
+  if isSharedSyntax syntax
+    then do
+      PrologueDetails _ _ seenGuestSkip _ <- inspectPrologueDetails file source
+      validateSourceProfileDetails syntax file source extensions seenGuestSkip end
+    else validateSourceProfileDetails syntax file source extensions False end
 
 data PartialPrologue
   = PrologueNeedMore
@@ -1152,35 +1298,59 @@ data NextHeaderToken
   | HeaderTokFound Cursor Token Cursor
 
 selectSourcePrologueHeader :: Bool -> String -> String -> Either String PartialPrologue
-selectSourcePrologueHeader isPartial file source =
-  case inspectProloguePartial isPartial file source of
+selectSourcePrologueHeader = selectSourcePrologueHeaderFor False
+
+selectSourcePrologueHeaderFor :: Bool -> Bool -> String -> String -> Either String PartialPrologue
+selectSourcePrologueHeaderFor allowGuestHs isPartial file source =
+  case inspectPrologueDetailsPartial isPartial file source of
     Left err -> Left err
     Right Nothing -> Right PrologueNeedMore
-    Right (Just (SourcePrologue declared extensions end)) ->
+    Right (Just (PrologueDetails declared extensions seenGuestSkip end)) ->
       do
         syntax <-
           case declared of
             Just syntax -> Right syntax
             Nothing ->
-              if sourceHasSuffix file ".hs"
+              if sourceHasSuffix file ".hs" && not allowGuestHs
                 then Left (file ++ ": .hs source requires -- mlf:syntax shared-haskell-v1")
                 else Right MlfHaskellV1
         when
-          (sourceHasSuffix file ".hs" && not (isSharedSyntax syntax))
+          (sourceHasSuffix file ".hs" && not allowGuestHs && not (isSharedSyntax syntax))
           (Left (file ++ ": .hs sources require shared-haskell-v1"))
-        validateSourcePrologueExtensions syntax file extensions
+        validateSourcePrologueDetails syntax file extensions seenGuestSkip
         Right (PrologueReady syntax extensions end)
+
+inspectPrologueDetails :: String -> String -> Either String PrologueDetails
+inspectPrologueDetails file source =
+  case inspectPrologueDetailsPartial False file source of
+    Left err -> Left err
+    Right Nothing -> Left (lexError file (Cursor 0 1 1) "unexpected incomplete prologue")
+    Right (Just details) -> Right details
+
+inspectPrologueDetailsPartial :: Bool -> String -> String -> Either String (Maybe PrologueDetails)
+inspectPrologueDetailsPartial isPartial file source =
+  prologueDetailsAtPartial isPartial file source (stringLength source) (Cursor 0 1 1) Nothing [] False
+
+projectSourcePrologue :: PrologueDetails -> SourcePrologue
+projectSourcePrologue (PrologueDetails declared extensions seenGuestSkip end) =
+  let projected =
+        if seenGuestSkip && maybe False isSharedSyntax declared
+          then "<invalid pragma>" : extensions
+          else extensions
+   in SourcePrologue declared projected end
 
 inspectPrologue :: String -> String -> Either String SourcePrologue
 inspectPrologue file source =
-  case inspectProloguePartial False file source of
+  case inspectPrologueDetails file source of
     Left err -> Left err
-    Right Nothing -> Left (lexError file (Cursor 0 1 1) "unexpected incomplete prologue")
-    Right (Just prologue) -> Right prologue
+    Right details -> Right (projectSourcePrologue details)
 
 inspectProloguePartial :: Bool -> String -> String -> Either String (Maybe SourcePrologue)
 inspectProloguePartial isPartial file source =
-  prologueAtPartial isPartial file source (stringLength source) (Cursor 0 1 1) Nothing []
+  case inspectPrologueDetailsPartial isPartial file source of
+    Left err -> Left err
+    Right Nothing -> Right Nothing
+    Right (Just details) -> Right (Just (projectSourcePrologue details))
 
 prologueAt ::
   String ->
@@ -1205,27 +1375,45 @@ prologueAtPartial ::
   Maybe SourceSyntax ->
   [String] ->
   Either String (Maybe SourcePrologue)
--- Collect prologue directives and LANGUAGE pragmas permissively here;
--- validateSourceProfile enforces each profile's pragma contract.
 prologueAtPartial isPartial file source size cursor declared extensions =
-  let i = cursorIndex cursor
+  case prologueDetailsAtPartial isPartial file source size cursor declared (reverse extensions) False of
+    Left err -> Left err
+    Right Nothing -> Right Nothing
+    Right (Just details) -> Right (Just (projectSourcePrologue details))
+
+prependReversed :: [String] -> [String] -> [String]
+prependReversed = foldlStrict (\acc item -> item : acc)
+
+prologueDetailsAtPartial ::
+  Bool ->
+  String ->
+  String ->
+  Int ->
+  Cursor ->
+  Maybe SourceSyntax ->
+  [String] ->
+  Bool ->
+  Either String (Maybe PrologueDetails)
+-- Collect prologue directives and LANGUAGE pragmas permissively in strict
+-- reverse order; validateSourcePrologueDetails enforces each profile contract.
+prologueDetailsAtPartial isPartial file source size cursor declared revExtensions seenGuestSkip =
+  let finish = Right (Just (PrologueDetails declared (reverse revExtensions) seenGuestSkip cursor))
+      i = cursorIndex cursor
    in if (i >= size)
-        then
-          if isPartial
-            then Right Nothing
-            else Right (Just (SourcePrologue declared extensions cursor))
+        then if isPartial then Right Nothing else finish
         else
           let c = stringCodeAt source i
            in if U.isSpace c
                 then
-                  prologueAtPartial
+                  prologueDetailsAtPartial
                     isPartial
                     file
                     source
                     size
                     (advance c cursor)
                     declared
-                    extensions
+                    revExtensions
+                    seenGuestSkip
                 else
                   if c == 45
                     then
@@ -1247,9 +1435,9 @@ prologueAtPartial isPartial file source size cursor declared extensions =
                                                   (trimSourceSpace (stringSlice text 10 (stringLength text - 10))) of
                                                   Left err -> Left err
                                                   Right syntax ->
-                                                    prologueAtPartial isPartial file source size end (Just syntax) extensions
-                                            else prologueAtPartial isPartial file source size end declared extensions
-                            else Right (Just (SourcePrologue declared extensions cursor))
+                                                    prologueDetailsAtPartial isPartial file source size end (Just syntax) revExtensions seenGuestSkip
+                                            else prologueDetailsAtPartial isPartial file source size end declared revExtensions seenGuestSkip
+                            else finish
                     else
                       if c == 123
                         then
@@ -1269,30 +1457,48 @@ prologueAtPartial isPartial file source size cursor declared extensions =
                                               if isPragma
                                                 then
                                                   let raw = stringSlice source i (cursorIndex end - i)
-                                                      text =
-                                                        if sourceHasSuffix raw "#-}"
-                                                          then trimSourceSpace (stringSlice raw 3 (stringLength raw - 6))
-                                                          else "<invalid pragma>"
-                                                      names =
-                                                        if ( textStartsAt text 0 "LANGUAGE "
-                                                               || textStartsAt text 0 "LANGUAGE\n"
-                                                           )
-                                                          then case pragmaExtensions
-                                                            (stringSlice text 8 (stringLength text - 8)) of
-                                                            Left _ -> ["<invalid LANGUAGE pragma>"]
-                                                            Right ns -> ns
-                                                          else ["<invalid pragma>"]
-                                                   in prologueAtPartial
-                                                        isPartial
-                                                        file
-                                                        source
-                                                        size
-                                                        end
-                                                        declared
-                                                        (append extensions names)
-                                                else prologueAtPartial isPartial file source size end declared extensions
-                                else Right (Just (SourcePrologue declared extensions cursor))
-                        else Right (Just (SourcePrologue declared extensions cursor))
+                                                   in case classifyProloguePragma raw of
+                                                        PrologueLanguage names ->
+                                                          let nextRev = prependReversed revExtensions names
+                                                           in seq
+                                                                nextRev
+                                                                ( prologueDetailsAtPartial
+                                                                    isPartial
+                                                                    file
+                                                                    source
+                                                                    size
+                                                                    end
+                                                                    declared
+                                                                    nextRev
+                                                                    seenGuestSkip
+                                                                )
+                                                        PrologueGuestSkip ->
+                                                          prologueDetailsAtPartial
+                                                            isPartial
+                                                            file
+                                                            source
+                                                            size
+                                                            end
+                                                            declared
+                                                            revExtensions
+                                                            True
+                                                        PrologueInvalid tag ->
+                                                          let nextRev = tag : revExtensions
+                                                           in seq
+                                                                nextRev
+                                                                ( prologueDetailsAtPartial
+                                                                    isPartial
+                                                                    file
+                                                                    source
+                                                                    size
+                                                                    end
+                                                                    declared
+                                                                    nextRev
+                                                                    seenGuestSkip
+                                                                )
+                                                else prologueDetailsAtPartial isPartial file source size end declared revExtensions seenGuestSkip
+                                else finish
+                        else finish
 
 partialEscapeIncomplete :: String -> Int -> Int -> Bool
 partialEscapeIncomplete source j size =
@@ -1432,13 +1638,16 @@ scanOneHeaderToken isPartial syntax prologueEndIndex file source size initial =
                                       then
                                         if isPartial && i + 2 >= size
                                           then Right HeaderTokNeedMore
-                                          else
-                                            if isMlfHaskellSyntax syntax && i >= prologueEndIndex && starts source size (i + 2) 35
-                                              then Left (lexError file cursor "source pragma must occur in the prologue")
-                                              else case skipCommentPartial isPartial file source size 1 (advance 45 (advance 123 cursor)) of
-                                                Left err -> Left err
-                                                Right Nothing -> Right HeaderTokNeedMore
-                                                Right (Just next) -> skipWhiteLoop next
+                                          else case skipCommentPartial isPartial file source size 1 (advance 45 (advance 123 cursor)) of
+                                            Left err -> Left err
+                                            Right Nothing -> Right HeaderTokNeedMore
+                                            Right (Just next) ->
+                                              if isMlfHaskellSyntax syntax
+                                                && i >= prologueEndIndex
+                                                && starts source size (i + 2) 35
+                                                && not (isGuestSkippablePragma source i (cursorIndex next))
+                                                then Left (lexError file cursor "source pragma must occur in the prologue")
+                                                else skipWhiteLoop next
                                       else scanTokenAt cursor i c
                               else scanTokenAt cursor i c
       finishToken begin@(Cursor i line col) c end@(Cursor j lastLine lastCol) =
@@ -1485,21 +1694,36 @@ pragmaEnd file source size cursor =
             then Right (advance 125 (advance 45 (advance 35 cursor)))
             else pragmaEnd file source size (advance (codeAt source size i) cursor)
 
-pragmaExtensions :: String -> Either String [String]
-pragmaExtensions text = pragmaExtensionsAt text 0 0
+validExtensionName :: String -> Bool
+validExtensionName name =
+  let size = stringLength name
+      isHead c = c >= 65 && c <= 90
+      isTail c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || isDigit c || c == 95
+      loop i =
+        if i >= size
+          then True
+          else isTail (stringCodeAt name i) && loop (i + 1)
+   in size > 0 && isHead (stringCodeAt name 0) && loop 1
 
-pragmaExtensionsAt :: String -> Int -> Int -> Either String [String]
-pragmaExtensionsAt text begin i =
-  if ((i >= stringLength text) || (stringCodeAt text i == 44))
+pragmaExtensions :: String -> Either String [String]
+pragmaExtensions text = pragmaExtensionsAt text (stringLength text) 0 0 []
+
+pragmaExtensionsAt :: String -> Int -> Int -> Int -> [String] -> Either String [String]
+pragmaExtensionsAt text size begin i revAcc =
+  if (i >= size) || (stringCodeAt text i == 44)
     then
       let name = trimSourceSpace (stringSlice text begin (i - begin))
        in if eqString name ""
             then Left "empty LANGUAGE extension"
             else
-              if (i >= stringLength text)
-                then Right [name]
-                else mapEither (name :) (pragmaExtensionsAt text (i + 1) (i + 1))
-    else pragmaExtensionsAt text begin (i + 1)
+              if not (validExtensionName name)
+                then Left ("invalid LANGUAGE extension: " ++ name)
+                else
+                  let nextAcc = name : revAcc
+                   in if i >= size
+                        then Right (reverse nextAcc)
+                        else seq nextAcc (pragmaExtensionsAt text size (i + 1) (i + 1) nextAcc)
+    else pragmaExtensionsAt text size begin (i + 1) revAcc
 
 -- Printable ASCII with no quote or comment opener stays on the same line.
 -- Walk a run with a scalar index and advance the source column once.
