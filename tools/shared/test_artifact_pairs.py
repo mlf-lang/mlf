@@ -437,6 +437,58 @@ write-incomplete
 """
 
 
+def pending_read(output, scratch, writer, reader, binary, stack):
+    """Give a fresh process the writer's files and an independent source description."""
+    prefix = scratch / f'{writer}-{stack}-final'
+    live = scratch / f'{writer}-{reader}-{stack}.mlfci'
+
+    def file(name, ext):
+        return Path(f'{prefix}-{name}.{ext}')
+
+    def pins(name):
+        return b' '.join(digest(file(name, ext).read_bytes()) for ext in ('mlfci', 'mlfco'))
+
+    # Both intact pairs must work with their own source. The reader
+    # replaces the live CI after discovery and retries both pairings.
+    live.write_bytes(file('entry', 'mlfci').read_bytes())
+    for ext in ('mlfci', 'mlfco'):
+        file('short', ext).write_bytes(file('entry', ext).read_bytes()[:79])
+    file('version', 'mlfci').write_bytes(edge_pair(version=3)[0])
+    before, after = pins('entry'), pins('changed')
+    tools.require(all(x != y for x, y in zip(before.split(), after.split())), 'unchanged pair')
+    expected = b"""recursive
+recursive
+exact
+short type package work
+unreachable artifact checked type
+standalone truncated binary bitstream
+%s
+%s
+new-old artifact object pin
+old-new artifact object pin
+literal final artifact body
+-hint final artifact body
+-moved artifact parameter target
+dependency artifact interface manifest
+provider artifact interface projection
+edges artifact interface manifest
+entry artifact interface manifest
+import unavailable artifact symbol
+parameter final artifact parameter type
+scope artifact checking environment
+primitive artifact primitive permission
+layout mixed artifact layout scopes
+short-ci short envelope
+short-co short envelope
+version artifact edges version
+retained
+""" % (before, after)
+    transcript = execute(output, binary, stack, writer + '-pending-' + reader,
+                         ['pending', prefix, live], expected)
+    tools.require(live.read_bytes() == file('changed', 'mlfci').read_bytes(), 'CI not replaced')
+    return transcript
+
+
 def checked_artifacts(output, scratch, compiler, binaries):
     """Use the production plan driver, including a repeated output prefix."""
     work = scratch / 'plan'
@@ -593,7 +645,9 @@ def qualify(output, scratch, binaries):
                 continue
             transcript = execute(output, binary, stack, writer + '-to-' + reader,
                                  ['read', base], b'surface\ngroups\nparts\n' + COST)
-            reads.append(dict(writer=writer, reader=reader, stack_mib=stack, stdout=transcript))
+            pending = pending_read(output, scratch, writer, reader, binary, stack)
+            reads.append(dict(writer=writer, reader=reader, stack_mib=stack, stdout=transcript,
+                              pending=pending))
         verify_pair(base, files)
     return dict(runs=runs, reads=reads, golden=[digest(b).decode() for b in files],
                 rejects={k: e for k, _, e in failures}, prefixes=len(errors) - len(failures),

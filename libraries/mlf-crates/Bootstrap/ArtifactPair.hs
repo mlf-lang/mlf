@@ -13,7 +13,9 @@
 -- discard both, even when a close error follows a successful write.
 module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
-    writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded, readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected )
+    writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
+    readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
+    Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
@@ -159,7 +161,7 @@ data Input = File String | Snapshot ByteArray
 
 -- Reserve exactly the outer overhead. The section decoders themselves
 -- prepay their slices. No budgets are reset between modules or files.
-readEnvelope :: R.FileKind -> Input -> Maybe String -> T.Budget -> IO ([ByteArray],T.Budget)
+readEnvelope :: R.FileKind -> Input -> Maybe String -> T.Budget -> IO (ByteArray,[ByteArray],T.Budget)
 readEnvelope kind source expected budget = do
   let (limits,work) = T.allowance budget
   R.require (W.maxBytes limits >= 80 && work >= 80) "artifact envelope limit"
@@ -176,7 +178,7 @@ readEnvelope kind source expected budget = do
   size <- lengthByteArray image
   let payload = foldlStrict (\n (R.Block _ _ len _) -> n + len) 0 rows
       takeRows i left acc blocks = case blocks of
-        [] -> ioReturn (reverse acc,left)
+        [] -> ioReturn (image,reverse acc,left)
         R.Block key pos n _ : rest -> do
           R.require (eqString key (rowKey i)) "artifact block index"
           next <- need (T.directoryKey key left)
@@ -216,7 +218,12 @@ data Saved = Saved ByteArray T.Budget [ByteArray] T.Budget
 load :: forall a b. R.FileKind -> D.Codec a -> D.Codec b -> Input -> Maybe String ->
                     T.Budget -> IO ((a,[b]),Saved,T.Budget)
 load kind metadata item source pin start = do
-  (blocks,initial) <- readEnvelope kind source pin start
+  (_,blocks,initial) <- readEnvelope kind source pin start
+  decodeBlocks metadata item blocks initial
+
+-- The envelope has copied the blocks. Decoding never needs the whole
+-- file, even when discovery must also retain its digest.
+decodeBlocks metadata item blocks initial =
   case blocks of
     [] -> need (Left "missing artifact manifest")
     header : rest -> do
@@ -359,14 +366,38 @@ buildPair fresh extra budget context parts ci co verify = do
   ioReturn ((digest,pin),(count,length groups),views,final)
 
 -- Candidate metadata has no authority over bodies or dependency grants.
--- It is sufficient for discovering the dependency graph. Only inspect,
--- supplied with the independent context, can return an Interface.
+-- It is sufficient for discovering the dependency graph. Its digest
+-- field names the object. The interface itself has a separate pin.
 data Metadata = Metadata String [M.Dependency] M.Edges String [M.Surface]
+
+-- The independent resolver can take time to supply the actual context.
+-- Keep the decoded candidate, private comparison blocks and their limits,
+-- and the one remaining allowance. We never reopen the source path or
+-- expose the buffers used for comparison.
+data Pending = Pending String Metadata Saved T.Budget
+
+pendingMetadata :: Pending -> Metadata
+pendingMetadata (Pending _ candidate _ _) = candidate
+
+interfacePin :: Pending -> String
+interfacePin (Pending digest _ _ _) = digest
+
+discover :: T.Budget -> String -> IO (Either String Pending)
+discover budget path = attempt (do
+  (image,blocks,initial) <- readEnvelope R.InterfaceFile (File path) Nothing budget
+  digest <- byteArrayDigest image
+  (candidate,saved,final) <- readCandidate blocks initial
+  ioReturn (Pending digest candidate saved final))
 
 readMetadata :: T.Budget -> ByteArray -> IO (Either String (Metadata,T.Budget))
 readMetadata budget bytes = attempt (do
-  (((((pkg,ids,hashes),paths,pin),extra),views),Saved _ _ raw _,final) <-
-    load R.InterfaceFile (M.header True M.interfaceHeader) M.surface (Snapshot bytes) Nothing budget
+  (_,blocks,initial) <- readEnvelope R.InterfaceFile (Snapshot bytes) Nothing budget
+  (candidate,_,final) <- readCandidate blocks initial
+  ioReturn (candidate,final))
+
+readCandidate blocks initial = do
+  (((((pkg,ids,hashes),paths,pin),extra),views),saved@(Saved _ _ raw _),final) <-
+    decodeBlocks (M.header True M.interfaceHeader) M.surface blocks initial
   R.require (M.validDigest pin) "artifact object pin"
   R.require (length ids == length paths) "artifact dependency locations"
   let combine (p,identity) (path,file) = M.Dependency p identity path file
@@ -376,13 +407,16 @@ readMetadata budget bytes = attempt (do
   R.require (eqList eqString hashes actual) "artifact interface manifest"
   case extra of
     Nothing -> need (Left "missing artifact edges")
-    Just edges -> ioReturn (Metadata pkg deps edges pin views,final))
+    Just edges -> ioReturn (Metadata pkg deps edges pin views,saved,final)
 
 inspect :: Maybe M.Edges -> T.Budget -> M.Context -> Input -> IO ((Interface,String),Saved,T.Budget)
 inspect extra budget context source = do
-  ((((_,_,pin),_),views),saved@(Saved header cap raw _),final) <-
+  ((((_,_,pin),_),views),saved,final) <-
     load R.InterfaceFile (interfaceCodec extra) M.surface source Nothing budget
   R.require (M.validDigest pin) "artifact object pin"
+  inspectSaved extra context pin views saved final
+
+inspectSaved extra context pin views saved@(Saved header cap raw _) final = do
   logical <- contract context raw
   _ <- compareRow (interfaceCodec extra) "artifact interface manifest" cap header ((logical,locations context,pin),extra)
   projected <- need (M.checkView context views)
@@ -429,7 +463,19 @@ readProjected = readWith Nothing
 readWith :: Maybe M.Edges -> Maybe [G.Body] -> T.Budget -> M.Context -> String -> String ->
             IO (Either String (Complete,T.Budget))
 readWith extra originals budget context ci co = attempt (do
-  ((view,pin),saved@(Saved _ _ raw _),next) <- inspect extra budget context (File ci)
+  inspected <- inspect extra budget context (File ci)
+  readObject extra originals context inspected co)
+
+-- Each call validates the original snapshot, even if the path now names
+-- another interface. Reusing a Pending repeats the work from its saved
+-- allowance. Only the higher-level reader checks all the terms.
+readPending :: M.Edges -> [G.Body] -> Identity -> Pending -> String -> IO (Either String (Complete,T.Budget))
+readPending edges bodies shape (Pending _ (Metadata _ _ _ pin views) saved next) co = attempt (do
+  let context = identityContext shape
+  inspected <- inspectSaved (Just edges) context pin views saved next
+  readObject (Just edges) (Just bodies) context inspected co)
+
+readObject extra originals context ((view,pin),saved@(Saved _ _ raw _),next) co = do
   ((_,parts),object@(Saved header cap _ _),final) <- load R.ObjectFile (objectCodec extra) M.part (File co) (Just pin) next
   (projected,groups,table) <- need (M.assembleResolved context parts)
   logical <- contract context raw
@@ -438,4 +484,4 @@ readWith extra originals budget context ci co = attempt (do
   case originals of
     Nothing -> ioReturn ()
     Just bodies -> matchBodies bodies parts object
-  ioReturn (Complete view parts groups table,final))
+  ioReturn (Complete view parts groups table,final)
