@@ -447,7 +447,15 @@ prepareNamedBodyWithNewtypes newtypes dependencies datatypes members body = do
   let -- Members already contain explicit evidence applications. Recovering
       -- source qualifications here would insert the managed argument twice.
       externals = M.map (Separate.sourceSchemeIn M.empty False) externalTypes
-  lowered <- Classes.lowerSeparateClassesUsing (Surface.lowerSurfaceWithNewtypes newtypes) M.empty externals [] (SProgram datatypes body)
+  dataEnv <- Data.validateDeclarations datatypes
+  lowered <-
+    Classes.lowerSeparateClassesInEnv
+      dataEnv
+      (Surface.lowerSurfaceInWithNewtypes newtypes dataEnv)
+      M.empty
+      externals
+      []
+      (SProgram datatypes body)
   Right (externalTypes, lowered)
 
 compileOpenGroupIndexed = compileOpenGroupIndexedWith Surface.bindIndexedMembers
@@ -5758,12 +5766,17 @@ prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatype
     "inference group also imports its own binding"
   body <- bindMembers (map (factorUnaryMember parameters) members) (SConstructor "()")
   let externals = M.map (Separate.sourceSchemeIn M.empty False) externalTypes
-  let lower program = case known of
-        Nothing -> Surface.lowerSurfaceWithNewtypes newtypes program
-        Just _ -> do
-          env <- Open.environmentUsing known datatypes
-          Surface.lowerSurfaceInWithNewtypes newtypes (Open.dataEnvironment env) program
-  lowered <- Classes.lowerSeparateClassesUsing lower M.empty externals [] (SProgram datatypes body)
+  dataEnv <- case known of
+    Nothing -> Data.validateDeclarations datatypes
+    Just _ -> mapEither Open.dataEnvironment (Open.environmentUsing known datatypes)
+  lowered <-
+    Classes.lowerSeparateClassesInEnv
+      dataEnv
+      (Surface.lowerSurfaceInWithNewtypes newtypes dataEnv)
+      M.empty
+      externals
+      []
+      (SProgram datatypes body)
   let attached = case lowered of
         (SProgram ds (SLetRec defs rest), registry) ->
           if M.null externalTypes
