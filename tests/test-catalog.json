@@ -1131,7 +1131,10 @@
           "do rejection: pattern binder duplicates",
           "do: parser preserves statement forms",
           "do: lowering preserves binding order and the final action",
-          "do: multiparameter MonadState example"
+          "do: multiparameter MonadState example",
+          "do: irrefutable lazy pattern bind does not require MonadFail",
+          "do: lazy writer pattern avoids premature tuple forcing",
+          "do: lazy StateT infinite stream evalState avoids premature tuple forcing"
         ],
         "aliases": {},
         "metrics": {}
@@ -1216,7 +1219,14 @@
           "surface rejection: duplicate signatures",
           "surface rejection: signature without equation",
           "surface rejection: reserved conditional word",
-          "surface rejection: reserved word in datatype parameter"
+          "surface rejection: reserved word in datatype parameter",
+          "surface checking: bodyless class and instance omit where",
+          "surface checking: backtick infix equation, call, and sections",
+          "surface checking: backtick infix constructor expression, section, and pattern",
+          "surface checking: general left and right operator sections",
+          "surface rejection: bare parenthesized backtick operator is rejected",
+          "surface rejection: qualified backtick binding head is rejected",
+          "surface rejection: unclosed backtick infix operator is rejected"
         ],
         "aliases": {},
         "metrics": {}

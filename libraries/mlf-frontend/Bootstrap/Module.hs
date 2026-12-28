@@ -2297,40 +2297,151 @@ lookupOpFixity env entityFixities localFixities (SInfixItem op isCon _) =
           entity <- lookupEntity Terms op env
           Right (M.findWithDefault compareEntity (InfixLeft 9) entity entityFixities)
 
+data PatPending
+  = PatDone
+  | PatBinary Fixity String SPattern PatPending
+
+lookupPatternOpFixity :: Interface -> Map Entity Fixity -> String -> Either String Fixity
+lookupPatternOpFixity env entityFixities op =
+  if eqString op ":"
+    then Right (InfixRight 5)
+    else do
+      entity <- lookupEntity Terms op env
+      Right (M.findWithDefault compareEntity (InfixLeft 9) entity entityFixities)
+
+isClosedHelperDef :: SExpr -> Bool
+isClosedHelperDef expr =
+  case expr of
+    SSourceDefinition _ -> True
+    SSignature (SSourceDefinition _) _ -> True
+    _ -> False
+
+peelClosedInstanceMethod :: SExpr -> SExpr
+peelClosedInstanceMethod expr =
+  case expr of
+    SLet _ rhs body ->
+      if isClosedHelperDef rhs
+        then peelClosedInstanceMethod body
+        else expr
+    SLetRec defs body ->
+      if not (null defs) && all (\(_, _, rhs) -> isClosedHelperDef rhs) defs
+        then peelClosedInstanceMethod body
+        else expr
+    _ -> expr
+
+hasLeadingEquationsInfixHead :: SExpr -> Bool
+hasLeadingEquationsInfixHead expr =
+  let hasRowInfix (ps, _) =
+        case ps of
+          leftPat : rightPat : _ ->
+            (case leftPat of SInfixPatternChain _ (_ : _) -> True; _ -> False)
+              || (case rightPat of SInfixPatternChain _ (_ : _) -> True; _ -> False)
+          _ -> False
+   in case expr of
+        SSourceDefinition inner -> hasLeadingEquationsInfixHead inner
+        SSignature inner _ -> hasLeadingEquationsInfixHead inner
+        SEquations rows -> any hasRowInfix rows
+        _ -> False
+
+validateEquationsInfixHead ::
+  Interface ->
+  Map Entity Fixity ->
+  Fixity ->
+  String ->
+  SExpr ->
+  Either String ()
+validateEquationsInfixHead env entityFixities opFixity op expr =
+  let checkLeft c =
+        do
+          cFix <- lookupPatternOpFixity env entityFixities c
+          shift <- Parser.bindsToRight cFix opFixity
+          if shift
+            then Left ("infix binding head for " ++ (op ++ (" is not the outermost operator with left constructor " ++ (c ++ "; add parentheses around the left operand"))))
+            else Right ()
+      checkRight d =
+        do
+          dFix <- lookupPatternOpFixity env entityFixities d
+          shift <- Parser.bindsToRight opFixity dFix
+          if shift
+            then Right ()
+            else Left ("infix binding head for " ++ (op ++ (" is not the outermost operator with right constructor " ++ (d ++ "; add parentheses around the right operand"))))
+      checkRow (ps, _) =
+        case ps of
+          leftPat : rightPat : _ ->
+            do
+              case leftPat of
+                SInfixPatternChain _ items@(_ : _) -> mapM_ (\(c, _) -> checkLeft c) items
+                _ -> Right ()
+              case rightPat of
+                SInfixPatternChain _ items@(_ : _) -> mapM_ (\(d, _) -> checkRight d) items
+                _ -> Right ()
+          _ -> Right ()
+      peel e =
+        case e of
+          SSourceDefinition inner -> peel inner
+          SSignature inner _ -> peel inner
+          SEquations rows -> mapM_ checkRow rows
+          _ -> Right ()
+   in peel expr
+
+validateDefiningInfixHead ::
+  FrontendContext ->
+  Interface ->
+  Entity ->
+  String ->
+  SExpr ->
+  Either String ()
+validateDefiningInfixHead ctx env defEntity defName expr =
+  if not (hasLeadingEquationsInfixHead expr)
+    then Right ()
+    else
+      let entityFixities = contextFixities ctx
+          defFix =
+            M.findWithDefault
+              compareEntity
+              (M.findWithDefault compareEntity (InfixLeft 9) defEntity builtinEntityFixities)
+              defEntity
+              entityFixities
+       in validateEquationsInfixHead env entityFixities defFix defName expr
+
 resolveFixityPattern :: Interface -> Map Entity Fixity -> SPattern -> Either String SPattern
 resolveFixityPattern env entityFixities pattern =
   let walk = resolveFixityPattern env entityFixities
-      lookupPat op =
-        if eqString op ":"
-          then Right (InfixRight 5)
-          else do
-            entity <- lookupEntity Terms op env
-            Right (M.findWithDefault compareEntity (InfixLeft 9) entity entityFixities)
-      parsePatHead enclosing first rest =
-        do
-          first' <- walk first
-          parsePatTail enclosing first' rest
-      parsePatTail enclosing left rest =
-        case rest of
-          [] -> Right (left, [])
-          (op, nextHead) : more ->
-            do
-              fixity <- lookupPat op
-              shift <- Parser.bindsToRight enclosing fixity
-              if shift
-                then do
-                  (right, after) <- parsePatHead fixity nextHead more
-                  parsePatTail enclosing (Parser.constructorPattern op [left, right]) after
-                else Right (left, rest)
+      lookupPat = lookupPatternOpFixity env entityFixities
+      headStep pending enclosing first rest =
+        case walk first of
+          Left err -> Left err
+          Right value ->
+            case rest of
+              [] -> finish pending value
+              (op, nextHead) : more ->
+                case lookupPat op of
+                  Left err -> Left err
+                  Right fixity -> shift pending enclosing value op fixity nextHead more
+      shift pending enclosing left op fixity nextHead more =
+        case Parser.bindsToRight enclosing fixity of
+          Left err -> Left err
+          Right True ->
+            let frame = PatBinary enclosing op left pending
+             in seq frame (headStep frame fixity nextHead more)
+          Right False ->
+            case pending of
+              PatDone -> Left "malformed infix pattern chain"
+              PatBinary outer prevOp prevLeft prior ->
+                let combined = Parser.constructorPattern prevOp [prevLeft, left]
+                 in seq combined (shift prior outer combined op fixity nextHead more)
+      finish pending value =
+        case pending of
+          PatDone -> Right value
+          PatBinary _ prevOp prevLeft prior ->
+            let combined = Parser.constructorPattern prevOp [prevLeft, value]
+             in seq combined (finish prior combined)
    in case pattern of
         SNestedPattern name patterns -> mapEither (SNestedPattern name) (mapM walk patterns)
         SAsPattern name inner -> mapEither (SAsPattern name) (walk inner)
         SLazyPattern inner -> mapEither SLazyPattern (walk inner)
-        SInfixPatternChain first items ->
-          do
-            (result, leftover) <- parsePatHead (InfixLeft (-1)) first items
-            unless (null leftover) (Left "malformed infix pattern chain")
-            Right result
+        SInfixPatternChain first [] -> walk first
+        SInfixPatternChain first items -> headStep PatDone (InfixLeft (-1)) first items
         SRecordPattern con fields ->
           mapEither (SRecordPattern con) (mapM (\(f, p) -> mapEither (f,) (walk p)) fields)
         _ -> Right pattern
@@ -2392,13 +2503,15 @@ resolveFixityExpr env entityFixities expression =
                         (concatMap (\(FixityDecl f ops) -> map (\op -> (op, f)) ops) decls)
                  in walk local newPending body
               SLet name rhs body ->
-                do
-                  rhs' <- sub rhs
-                  case consumePending pending local [name] of
-                    (local', pending') ->
-                      do
-                        body' <- walk local' pending' body
-                        Right (SLet name rhs' body')
+                case consumePending pending local [name] of
+                  (local', pending') ->
+                    do
+                      when
+                        (hasLeadingEquationsInfixHead rhs)
+                        (validateEquationsInfixHead env entityFixities (M.findWithDefault compareString (InfixLeft 9) name local') name rhs)
+                      rhs' <- sub rhs
+                      body' <- walk local' pending' body
+                      Right (SLet name rhs' body')
               SLetRec defs body ->
                 case consumePending pending local (map (\(n, _, _) -> n) defs) of
                   (local', pending') ->
@@ -2407,6 +2520,9 @@ resolveFixityExpr env entityFixities expression =
                         mapM
                           ( \(n, mode, rhs) ->
                               do
+                                when
+                                  (hasLeadingEquationsInfixHead rhs)
+                                  (validateEquationsInfixHead env entityFixities (M.findWithDefault compareString (InfixLeft 9) n local') n rhs)
                                 rhs' <- walk local' M.empty rhs
                                 Right (n, mode, rhs')
                           )
@@ -3127,8 +3243,9 @@ renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
       mapM
         ( \method ->
             do
-              name <-
-                termId names (Entity (owner klass) (fst method) (Method (spelling klass)))
+              let methodEntity = Entity (owner klass) (fst method) (Method (spelling klass))
+              name <- termId names methodEntity
+              validateDefiningInfixHead ctx env methodEntity (fst method) (snd method)
               body <- readExpr names env (snd method)
               Right (name, body)
         )
@@ -3380,7 +3497,17 @@ buildModuleClassDefaults ::
   SourceModule ->
   [R.Class Declaration] ->
   Either String [Dependency.Bound]
-buildModuleClassDefaults readExpr names env source resolvedClasses =
+buildModuleClassDefaults = buildModuleClassDefaultsIn emptyFrontendContext
+
+buildModuleClassDefaultsIn ::
+  FrontendContext ->
+  (Bindings -> Interface -> SExpr -> Either String (R.Expr Declaration)) ->
+  Bindings ->
+  Interface ->
+  SourceModule ->
+  [R.Class Declaration] ->
+  Either String [Dependency.Bound]
+buildModuleClassDefaultsIn ctx readExpr names env source resolvedClasses =
   let defs = sourceClassDefaults (sourceFrontendDecls source)
    in if null defs
         then Right []
@@ -3406,7 +3533,9 @@ buildModuleClassDefaults readExpr names env source resolvedClasses =
                       Nothing -> Left ("default method for undeclared class method: " ++ (origClsName ++ ("." ++ origMethodName)))
                       Just (canonicalCls, clsParams, resolvedMethodTy) ->
                         do
+                          let methodEntity = Entity modName origMethodName (Method origClsName)
                           dmSlot <- termId names (Entity modName ("$dm$" ++ (origClsName ++ ("$" ++ origMethodName))) Value)
+                          validateDefiningInfixHead ctx env methodEntity origMethodName defaultExpr
                           dmBody <- readExpr names env defaultExpr
                           let dmAnn = buildClassDefaultAnnotation canonicalCls clsParams resolvedMethodTy
                           Right (Dependency.Bound dmSlot (Just dmAnn) dmBody)
@@ -3430,12 +3559,13 @@ renameModuleIn ctx readExprFor names local env source = do
           entity <- lookupEntity Terms original local
           i <- termId names entity
           a <- resolveOptionalAnnotationIn ctx Set.empty names env annotation
+          validateDefiningInfixHead ctx env entity original expression
           mapEither (Dependency.Bound i a) (readExpr names env expression)
       )
       (sourceValues source)
   wrappers <- buildModuleWrappers names source ds
   selectors <- buildModuleSelectors names source ds
-  defaults <- buildModuleClassDefaults readExpr names env source cs
+  defaults <- buildModuleClassDefaultsIn ctx readExpr names env source cs
   body <- case sourceBody source of
     Nothing -> Right Nothing
     Just expression -> mapEither Just (readExpr names env expression)

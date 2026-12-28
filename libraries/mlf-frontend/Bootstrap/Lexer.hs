@@ -1949,7 +1949,7 @@ validateSurfaceToken mlf file token rest = do
       size = stringLength text
       first = if size > 0 then stringCodeAt text 0 else (0 - 1)
   unless
-    (sharedTokenAllowed text size first || (mlf && mlfValueOperator text))
+    (sharedTokenAllowed text size first || (mlf && (mlfValueOperator text || eqString text "`")))
     ( Left
         ( file
             ++ ( ":"
@@ -2007,7 +2007,7 @@ validateSurfaceToken mlf file token rest = do
 
 -- Cache consumers must bind this semantic identity as well as raw source bytes.
 frontendSemanticVersion :: String
-frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/16"
+frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/17"
 
 builtinInterfaceVersion :: String
 builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/20"

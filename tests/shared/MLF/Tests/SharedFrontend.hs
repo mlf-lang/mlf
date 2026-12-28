@@ -3281,12 +3281,114 @@ module MLF.Tests.SharedFrontend where {
        all (\s -> isRight (resolveExpr s))
          ["((1 + 2) *)","(* (1 + 2))","((- x) *)","(- x +)","(* (- x))","($ - x)","(+ 1 * 2)","(++ \"a\" ++ \"b\")","(1 * 2 +)"] &&
        all (\s -> isLeft (parseExpr s))
-         ["(->)","(=>)","(..)","(:+:)","a `mod` b"]);
+         ["(->)","(=>)","(..)","(:+:)","(`mod`)","(`Pair`)","a `M.+` b","a `M.` b","a `mod b"]);
+    check "backtick infix expressions, qualified spans, fixity, and sections"
+      ((case P.parseExprWithProfile MlfHaskellV1 "p" "a `M.mod` b" of {
+          Right (SInfixChain _ [(SInfixItem "M.mod" False (Just (SourceSpan _ _ "p" 1 3 1 10)), _)]) -> True; _ -> False
+        }) &&
+       all (\s -> isRight (parseExpr s))
+         ["a `mod` b","a `M.mod` b","a `Pair` b","a `M.Pair` b",
+          "(a `mod`)","(`mod` b)","(a `M.mod`)","(`M.mod` b)",
+          "(a `Pair`)","(`Pair` b)","(Just `mod`)","(M.. x)","(x M..)","(M.f .)",
+          "($ \\k -> k)","(. g . h)"]);
+    mlfInt "let { infixl 1 `pick`; a `pick` b = a + b * 10 } in 1 + 2 `pick` 3 + 4" 73;
+    mlfInt "let { (a `add3` b) c = a + b + c; ((a `add4` b) c) d = a + b + c + d } in (1 `add3` 2) 3 + ((10 `add4` 20) 3) 3" 42;
+    mlfInt "data Pair a b = Pair a b\nlet { swap (a `Pair` b) = b `Pair` a; p = (40 `Pair`) 2 } in case swap p of { b `Pair` a -> a + b }" 42;
+    mlfInt "data Pair a b = Pair a b\nlet { a `Pair` b = 40 `Pair` 2 } in a + b" 42;
+    mlfInt "let { (~(a, ~(b, c))) = (10, (20, 12)); ~() = (panic \"unused\" :: ()); p@ ~(x, _) = (40, panic \"unused\" :: Int); ~q@(y, _) = (2, panic \"unused\" :: Int) } in a + b + c + x - 40 + y - 2" 42;
+    check "parenthesized funlhs requires nonempty trailing args while pattern fallback stays intact"
+      (all (\s -> isLeft (mlfParse s))
+         ["(a `op` b) = a", "((a `op` b)) c = a", "(a + b) = a", "((a + b)) c = a",
+          "((x) :: Int) %% z = x", "(((+)) :: Int -> Int -> Int) %% z = z",
+          "z %% ((x) :: Int) = x"] &&
+       all (\s -> isRight (mlfParse s))
+         ["(a `op` b) c = a", "((a `op` b) c) d = a",
+          "(:) x xs %% z = x", "z %% (:) x xs = x",
+          "(,) x y %% z = x", "z %% (,) x y = x",
+          "((:) x xs `op` z) w = x", "((,) x y `op` z) w = x",
+          "(((:) x xs `op` z) w) u = x", "(((:) x xs) `op` z) w = x",
+          "(x :: Int) %% z = x", "((+) :: Int -> Int -> Int) %% z = z",
+          "main = let { (a : b) = [1, 2]; ((x, y)) = (3, 4); ((:) h t) = [5, 6] } in a + x + y + h"]);
+    check "mixed infix binding head precedence and parenthesized controls"
+      (let {
+        linkOne src = case P.parseModule "Mixed.emlf" ("-- mlf:syntax mlf-haskell-v1\nmodule Mixed where\n" ++ src) of {
+          Left _ -> False;
+          Right m -> isRight (Modules.linkModules ImplicitPrelude [m])
+        };
+        pairDecl = "data Pair a b = Pair a b\n";
+        qLib = "-- mlf:syntax mlf-haskell-v1\nmodule QLib where\ndata Pair a b = Pair a b\ninfixr 4 `Pair`\n";
+        linkWithQ body = case (P.parseModule "QLib.emlf" qLib, P.parseModule "QMain.emlf" ("-- mlf:syntax mlf-haskell-v1\nmodule QMain where\nimport qualified QLib\n" ++ body)) of {
+          (Right lm, Right mm) -> isRight (Modules.linkModules ImplicitPrelude [lm, mm]);
+          _ -> False
+        }
+      } in
+        not (linkOne (pairDecl ++ "infixr 4 `Pair`\ninfixl 7 `op`\nx `Pair` y `op` z = x\nmain = 1\n")) &&
+        not (linkOne (pairDecl ++ "infixr 4 `Pair`\ninfixl 7 `op`\nx `op` y `Pair` z = x\nmain = 1\n")) &&
+        not (linkOne (pairDecl ++ "infixl 6 `Pair`\ninfixr 6 `op`\nx `Pair` y `op` z = x\nmain = 1\n")) &&
+        not (linkOne (pairDecl ++ "infixr 6 `Pair`\ninfixr 6 `op`\nx `Pair` y `op` z = x\nmain = 1\n")) &&
+        not (linkOne (pairDecl ++ "infixl 6 `Pair`\ninfixl 6 `op`\nx `op` y `Pair` z = x\nmain = 1\n")) &&
+        not (linkOne (pairDecl ++ "infix 6 `Pair`\ninfix 6 `op`\nx `Pair` y `op` z = x\nmain = 1\n")) &&
+        not (linkOne "main = let { infixl 7 `op`; x : y `op` z = x } in [1] `op` 2\n") &&
+        not (linkOne "infixl 7 `op`\n(:) x xs : ys `op` z = x\nmain = 1\n") &&
+        not (linkWithQ "infixl 7 `op`\nx `QLib.Pair` y `op` z = x\nmain = 1\n") &&
+        linkOne (pairDecl ++ "infixr 4 `Pair`\ninfixl 7 `op`\n(x `Pair` y) `op` z = x\nmain = 1\n") &&
+        linkOne (pairDecl ++ "infixr 4 `Pair`\ninfixl 7 `op`\nx `op` (y `Pair` z) = x\nmain = 1\n") &&
+        linkOne (pairDecl ++ "infixl 7 `Pair`\ninfixl 4 `op`\nx `Pair` y `op` z = x\nmain = 1\n") &&
+        linkOne (pairDecl ++ "infixl 7 `Pair`\ninfixl 4 `op`\nx `op` y `Pair` z = x\nmain = 1\n") &&
+        linkOne (pairDecl ++ "infixl 6 `Pair`\ninfixl 6 `op`\nx `Pair` y `op` z = x\nmain = 1\n") &&
+        linkOne (pairDecl ++ "infixr 6 `Pair`\ninfixr 6 `op`\nx `op` y `Pair` z = x\nmain = 1\n") &&
+        linkOne "main = let { infixl 4 `op`; x : y `op` z = x } in [1] `op` 2\n" &&
+        linkOne "infixl 7 `op`\n(:) x xs `op` z = x\nmain = 1\n" &&
+        linkWithQ "infixl 7 `op`\n(x `QLib.Pair` y) `op` z = x\nmain = 1\n");
+    let {
+      standaloneClassHdr = "class Pick a where { pickHead :: [a] -> a -> a }\n";
+      standaloneMain = "main = pickHead [1] (2 :: Int)\n";
+      scriptDirectBad = standaloneClassHdr ++ "instance Pick Int where { x : xs `pickHead` y = x; [] `pickHead` y = y }\n" ++ standaloneMain;
+      scriptDirectOk = standaloneClassHdr ++ "instance Pick Int where { (x : xs) `pickHead` y = x; [] `pickHead` y = y }\n" ++ standaloneMain;
+      scriptHelperBad = standaloneClassHdr ++ "helper t = t\ninstance Pick Int where { x : xs `pickHead` y = helper x; [] `pickHead` y = y }\n" ++ standaloneMain;
+      scriptHelperOk = standaloneClassHdr ++ "helper t = t\ninstance Pick Int where { (x : xs) `pickHead` y = helper x; [] `pickHead` y = y }\n" ++ standaloneMain;
+      scriptRecHdr = standaloneClassHdr ++ "evenH :: Int -> Int\nevenH n = if n == 0 then 0 else oddH (n - 1)\noddH :: Int -> Int\noddH n = if n == 0 then 1 else evenH (n - 1)\n";
+      scriptRecBad = scriptRecHdr ++ "instance Pick Int where { x : xs `pickHead` y = evenH x; [] `pickHead` y = y }\n" ++ standaloneMain;
+      scriptRecOk = scriptRecHdr ++ "instance Pick Int where { (x : xs) `pickHead` y = evenH x; [] `pickHead` y = y }\n" ++ standaloneMain
+    };
+    sdBad <- C.compile "ScriptDirectBad.emlf" scriptDirectBad;
+    sdOk <- C.compile "ScriptDirectOk.emlf" scriptDirectOk;
+    shBad <- C.compile "ScriptHelperBad.emlf" scriptHelperBad;
+    shOk <- C.compile "ScriptHelperOk.emlf" scriptHelperOk;
+    srBad <- C.compile "ScriptRecBad.emlf" scriptRecBad;
+    srOk <- C.compile "ScriptRecOk.emlf" scriptRecOk;
+    check "standalone script instance methods validate mixed infix heads across direct, helper, and recursive-helper closures"
+      (isLeft sdBad && isRight sdOk && isLeft shBad && isRight shOk && isLeft srBad && isRight srOk);
+    let {
+      optIdHdr =
+        "data Opt a = None | Some a\n" ++
+        "newtype Identity a = Identity { runIdentity :: a }\n" ++
+        "instance Functor Identity where { fmap f (Identity a) = Identity (f a) }\n" ++
+        "instance Applicative Identity where { pure = Identity; Identity f <*> Identity a = Identity (f a) }\n" ++
+        "instance Monad Identity where { Identity a >>= k = k a }\n"
+    };
+    noTildeRes <- C.compile "NoTilde.emlf"
+      (optIdHdr ++ "runIdentity (do { Some _ <- Identity (None :: Opt Int); return 42 })\n");
+    withTildeRes <- C.compile "WithTilde.emlf"
+      (optIdHdr ++ "runIdentity (do { ~(Some _) <- Identity (None :: Opt Int); return 42 })\n");
+    check "refutable two-constructor do-bind requires MonadFail without tilde"
+      (isLeft noTildeRes && isRight withTildeRes);
+    check "multi-module where-less class/instance, backtick fixity, and infix constructor pattern"
+      (let {
+        libSrc = "-- mlf:syntax mlf-haskell-v1\nmodule Lib where\ndata Pair a b = Pair a b\ninfixr 4 `Pair`\ninfixl 1 `pick`\nclass Inspect a where\n  inspect :: a -> Int\nclass Inspect a => Tag a\ninstance Inspect Int where\n  inspect x = x\ninstance Tag Int\nx `pick` y = x + y * 10\n";
+        mainSrc = "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport qualified Lib\nimport Lib (Tag, inspect, Pair(..))\nuseTag :: forall a. Tag a => a -> Int\nuseTag x = inspect x\nmain = case 1 `Lib.Pair` 2 : [] of\n  (a `Lib.Pair` (b : _)) -> useTag (a `Lib.pick` b)\n  _ -> 0\n"
+      } in case (P.parseModule "Lib.emlf" libSrc, P.parseModule "Main.emlf" mainSrc) of {
+        (Right libM, Right mainM) -> isRight (Modules.linkModules ImplicitPrelude [libM, mainM]);
+        _ -> False
+      });
     check "operator layout continuations" (all (\s -> isRight (mlfParse s))
-      ["f a = a\n  %% 2", "f a = a %%\n  2"] &&
-      all (\s -> isLeft (mlfParse s)) ["f a = a\n%% 2","f a = a %%\n2"]);
+      ["f a = a\n  %% 2", "f a = a %%\n  2", "f a = a\n  `op` 2", "f a = a `op`\n  2",
+       "infixl 1 `op`\nf x = x", "class C a\ninstance C Int\nmain = 1"] &&
+      all (\s -> isLeft (mlfParse s))
+        ["f a = a\n%% 2","f a = a %%\n2","f a = a\n`op` 2","f a = a `op`\n2"]);
     check "source-only declaration boundary"
-      (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N { unN :: Int }"]);
+      (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N { unN :: Int }",
+                   "class Empty a","instance Empty Int","main = 1 `addInt` 2","main = (1 `addInt`) 2","main = (`addInt` 2) 1"]);
     check "shared operators and fixities stay fixed" (all reject
       ["main = (1 %%)","main = (%% 1)","main = (f .)","main = (. g)","main = (a <>)","main = (<$> x)",
        "a %% b = a","a + b = a","main = f . g","main = a <> b","main = a <$> b",

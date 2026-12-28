@@ -244,7 +244,20 @@ resolveStandaloneFixity mode env program =
       fixInstance (SInstanceDecl vars ctx cls headTy methods) =
         mapEither
           (SInstanceDecl vars ctx cls headTy)
-          (mapM (\(name, rhs) -> mapEither (name,) (fixExpr rhs)) methods)
+          ( mapM
+              ( \(name, rhs) ->
+                  do
+                    let methodCore = Modules.peelClosedInstanceMethod rhs
+                    when
+                      (Modules.hasLeadingEquationsInfixHead methodCore)
+                      ( do
+                          opFixity <- Modules.lookupOpFixity fixityEnv Modules.builtinEntityFixities M.empty (SInfixItem name False Nothing)
+                          Modules.validateEquationsInfixHead fixityEnv Modules.builtinEntityFixities opFixity name methodCore
+                      )
+                    mapEither (name,) (fixExpr rhs)
+              )
+              methods
+          )
    in case program of
         SProgram datatypes' body -> mapEither (SProgram datatypes') (fixExpr body)
         SClassProgram datatypes' classes' instances body -> do

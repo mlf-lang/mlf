@@ -146,6 +146,7 @@ syntaxContinuation syntax token previous =
                   || (mlfValueOperator token && not (eqString token "-"))
               )
        )
+    || (isMlfHaskellSyntax syntax && (eqString previous "`" || eqString token "`"))
 
 continuationTokens :: [String]
 continuationTokens =

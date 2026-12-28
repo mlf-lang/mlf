@@ -337,7 +337,14 @@ program ::= (declaration ";")* e
 declaration ::= data-declaration | newtype-declaration | type-declaration
               | class-declaration | instance-declaration | fixity-declaration
               | value-declaration
-value-declaration ::= [x ("," x)* "::" annotation ";"] x pattern-atom ... rhs
+value-declaration ::= [x ("," x)* "::" annotation ";"] fun-lhs rhs
+fun-lhs ::= x pattern-atom ...
+          | infix-fun-lhs
+infix-fun-lhs ::= pattern infix-binding-op pattern
+                | "(" infix-fun-lhs ")" pattern-atom+
+infix-binding-op ::= operator | "`" x "`"
+fixity-declaration ::= ("infix" | "infixl" | "infixr") [0..9] fixity-op ("," fixity-op)*
+fixity-op ::= operator | ":" | "`" (x | Constructor) "`"
 rhs ::= = e | ("|" guard-qualifier ("," guard-qualifier)* = e)+
 guard-qualifier ::= e | pattern <- e
 binding-block ::= value-declaration | { value-declaration; ... }
@@ -345,24 +352,29 @@ binding-block ::= value-declaration | { value-declaration; ... }
 e ::= x | integer | double | string | True | False | ()
     | \pattern-atom ... -> e
     | e e | let binding-block in e | (e :: annotation)
-    | if e then e else e | e operator e | -e
+    | if e then e else e | e infix-op e | -e
+    | "(" e infix-op ")" | "(" infix-op e ")"
     | Constructor | case e of { pattern -> e; ... }
     | do { statement; ...; e }
     | (e, e, ...) | [e, ...] | e : e
+infix-op ::= operator | ":" | "`" (x | Constructor) "`"
 
 statement ::= pattern <- e | e | let binding-block
 
 data-declaration ::= data TypeName parameter ... = Constructor field ... | ...
 parameter ::= a | (a :: kind)
 kind ::= * | kind -> kind
-pattern ::= Constructor pattern-atom ... | pattern-atom | pattern : pattern
+pattern ::= Constructor pattern-atom ... | pattern-atom
+          | pattern (":" | "`" Constructor "`") pattern
 pattern-atom ::= x | _ | Constructor | integer | string | True | False | ()
+               | ~pattern-atom | x "@" pattern-atom
                | (pattern) | (x :: annotation)
                | (pattern, pattern, ...) | [pattern, ...]
 
-class-declaration ::= class [context =>] ClassName parameter ... where { method :: type; ... }
+class-declaration ::= class [context =>] ClassName parameter ...
+                      [where { method :: type; ... }]
 instance-declaration ::= instance [forall parameter ... .] [context =>]
-                         ClassName type-atom ... where { value-declaration; ... }
+                         ClassName type-atom ... [where { value-declaration; ... }]
 context ::= ClassName type-atom ... | (ClassName type-atom ..., ...)
 type-atom ::= a | Constructor | (type) | (type, type, ...) | [type]
 
@@ -375,6 +387,17 @@ type ::= a | bot | type -> type | type type
        | forall (a = type) ... . type
        | context => type
 ```
+
+In `mlf-haskell-v1`, bodyless `class` and `instance` declarations may omit
+`where`, backtick infix operators work in expressions, sections, fixity
+declarations, function binding heads (including parenthesized multi-argument
+infix heads ``(a `op` b) c = ...``, with Haskell 2010 precedence checks against
+unparenthesized constructor operators on either side), and constructor patterns
+(``a `Ctor` b``), general left/right operator sections follow Haskell 2010
+precedence rules, and irrefutable lazy patterns `~pat` defer matching
+(including in `do` bindings, which therefore require no `MonadFail` instance).
+Dual-host compiler modules in `shared-haskell-v1` keep `where` mandatory on
+`class`/`instance` and reject backticks.
 
 Use parentheses to group expressions and types. `\x y -> e` and
 `let { x :: annotation; x = e } in e` are accepted (`:` is reserved for list

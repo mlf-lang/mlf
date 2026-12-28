@@ -1732,6 +1732,21 @@
       "family": "core/do-notation"
     },
     {
+      "id": "core/do-notation/do-irrefutable-lazy-pattern-bind-does-not-require-monadfail",
+      "name": "do: irrefutable lazy pattern bind does not require MonadFail",
+      "family": "core/do-notation"
+    },
+    {
+      "id": "core/do-notation/do-lazy-writer-pattern-avoids-premature-tuple-forcing",
+      "name": "do: lazy writer pattern avoids premature tuple forcing",
+      "family": "core/do-notation"
+    },
+    {
+      "id": "core/do-notation/do-lazy-statet-infinite-stream-evalstate-avoids-premature-tuple-forcing",
+      "name": "do: lazy StateT infinite stream evalState avoids premature tuple forcing",
+      "family": "core/do-notation"
+    },
+    {
       "id": "core/surface-syntax/surface-parser-multiplication-binds-above-addition",
       "name": "surface parser: multiplication binds above addition",
       "family": "core/surface-syntax"
@@ -2024,6 +2039,41 @@
     {
       "id": "core/surface-syntax/surface-rejection-reserved-word-in-datatype-parameter",
       "name": "surface rejection: reserved word in datatype parameter",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-checking-bodyless-class-and-instance-omit-where",
+      "name": "surface checking: bodyless class and instance omit where",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-checking-backtick-infix-equation-call-and-sections",
+      "name": "surface checking: backtick infix equation, call, and sections",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-checking-backtick-infix-constructor-expression-section-and-pattern",
+      "name": "surface checking: backtick infix constructor expression, section, and pattern",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-checking-general-left-and-right-operator-sections",
+      "name": "surface checking: general left and right operator sections",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-rejection-bare-parenthesized-backtick-operator-is-rejected",
+      "name": "surface rejection: bare parenthesized backtick operator is rejected",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-rejection-qualified-backtick-binding-head-is-rejected",
+      "name": "surface rejection: qualified backtick binding head is rejected",
+      "family": "core/surface-syntax"
+    },
+    {
+      "id": "core/surface-syntax/surface-rejection-unclosed-backtick-infix-operator-is-rejected",
+      "name": "surface rejection: unclosed backtick infix operator is rejected",
       "family": "core/surface-syntax"
     },
     {
