@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check generation storage and recovery under real, independent processes.
 
-This is a storage test, not a warm build. The driver calls CrateSession's
-private checked compiler in a temporary host build. No production module
+The production CLI covers cold, warm and recovery paths. A temporary
+driver exercises private storage operations. No production module
 exports a pin constructor, a testing switch or a control-file writer.
 """
 import argparse
@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -74,7 +75,7 @@ fixtureCut name = do
     cs = once(cs, 'import qualified Bootstrap.OutputTransaction as Transaction',
               'import qualified TestTransaction as Transaction\nimport TestTransaction (fixtureCut)')
     cs = pauses(cs, {
-        'await-q': '  parent <- canonicalPath directory\n  windows <- outputWindows',
+        'await-q': '  parent <- canonicalPath directory\n  windows <- guardWindows guard',
         'slot': '  replaceSnapshot file image',
         'fence': '  fence intent',
         'pair': '  Transaction.install prefix ci co',
@@ -156,8 +157,8 @@ def corrupt(path):
 
 
 class Trial:
-    def __init__(self, work, driver, emlf):
-        self.work, self.driver, self.emlf = work, driver, emlf
+    def __init__(self, work, driver, emlf, external):
+        self.work, self.driver, self.emlf, self.external = work, driver, emlf, external
         self.p, self.q, self.root = (work / x for x in ('a', 'q', 'trust'))
         self.q.mkdir()
         self.root.mkdir()
@@ -180,8 +181,12 @@ class Trial:
         require(not list(self.root.iterdir()), 'bootstrap touched the private store')
 
     def cli(self, mode, prefix, *flags, error=None):
+        env = self.env.copy()
+        if mode == 'checked' and not flags:
+            # The unflagged writer in the interruption test runs outside the store.
+            env.pop('MLF_CHECKED_STORE')
         result = subprocess.run([self.emlf, 'build', '--emit', mode, *flags, self.spec, '-o', prefix],
-                                capture_output=True, env=self.env, timeout=60)
+                                capture_output=True, env=env, timeout=60)
         self.check('emlf ' + mode + ' ' + ' '.join(flags), result.returncode,
                    result.stdout, result.stderr, error)
 
@@ -269,6 +274,206 @@ class Trial:
     def expect(self, answer, **kw):
         got = self.run('open', **kw)
         require(got == answer or (answer == 'damaged' and got.startswith('damaged ')), (answer, got))
+
+
+def external_tempdir(out, producer_dir):
+    # Keep chmod(0) fixtures outside the guarded output tree so resource_watchdog
+    # output_bytes() does not hit EACCES while walking --output or its guard parent.
+    resolved_out = out.resolve()
+    resolved_producer = producer_dir.resolve()
+    candidates = [Path(tempfile.gettempdir()), Path('/tmp'), Path('/var/tmp')]
+    for guarded in ((resolved_out, resolved_out.parent, resolved_producer),
+                    (resolved_out, resolved_producer)):
+        for base in candidates:
+            try:
+                root = base.resolve(strict=True)
+            except OSError:
+                continue
+            if not root.is_dir() or any(root == g or root.is_relative_to(g) for g in guarded):
+                continue
+            try:
+                return tempfile.TemporaryDirectory(prefix='mlf-checked-gen-old-', dir=root)
+            except OSError:
+                continue
+    raise RuntimeError('no writable temporary directory outside output')
+
+
+def production(t):
+    """Use the unmodified CLI for candidate selection and implicit installation."""
+    work = t.work / 'production'
+    root, old, pre = work / 'trust', t.external / 'old', work / 'builtin'
+    root.mkdir(parents=True)
+    old.mkdir()
+    a, b, c = work / 'a', work / 'b', old / 'c'
+
+    def crate(name, body, deps=(), cache=None, builtin=pre):
+        src, spec = work / (name + '.emlf'), work / (name + '.spec')
+        src.write_text(f'module {name} where\n' + body)
+        spec.write_text(pack(['MLF-CRATE-1', 'fixture-' + name + '/0.1.0/library', '', 'false',
+                              pack([pack([name, src])]), pack([pair(p)[0] for p in deps]),
+                              cache or work / ('q' + name), builtin]))
+        return spec
+
+    def run(label, spec, prefix, *flags, error=None, managed=True):
+        env = clean_environment()
+        if managed:
+            env['MLF_CHECKED_STORE'] = str(root)
+        r = subprocess.run([t.emlf, 'build', '--emit', 'checked', *flags, spec, '-o', prefix],
+                           capture_output=True, env=env, timeout=60)
+        t.check(label, r.returncode, r.stdout, r.stderr, error)
+        return r.stderr
+
+    def pin(prefix):
+        base = 'checked-' + digest(os.fsencode(prefix))
+        value = sha(root / (base + '.commit'))
+        require((root / (base + '.intent')).read_text() == value, 'wrong fence')
+        return value
+
+    leaf = crate('C', 'seed :: Int\nseed = 1\n')
+    products = (*pair(c), c.with_suffix('.queries'))
+    run('production cold', leaf, c)
+    initial = pin(c)
+    require(json.loads(products[-1].read_bytes())['inferred_groups'] > 0, 'missing cold work')
+    run('production warm', leaf, c)
+    warm = snapshot(products)
+    report = json.loads(warm[-1])
+    require(pin(c) == initial and report['inferred_groups'] == 0 and report['reused_groups'] > 0,
+            'no production hit')
+    for path in products:
+        path.unlink()
+    run('production restore', leaf, c)
+    require(pin(c) == initial and snapshot(products) == warm, 'wrong restored generation')
+
+    # A separate output shares the implicit installation with the live C slot.
+    slot, = (work / 'qC').glob('*.mlfgen')
+    sealed, stamp = slot.read_bytes(), sha(slot)
+    ci, co = pair(pre)
+    images = snapshot((ci, co))
+    for image in (ci, co):
+        link = Path(str(image) + '.new')
+        os.link(slot, link)
+        for missing in ((ci, co), (image,)):
+            for path in missing:
+                path.unlink()
+            run(f'alias {image.suffix} missing {len(missing)}', leaf, work / 'repair')
+            require(link.samefile(slot) and slot.read_bytes() == sealed and sha(slot) == stamp
+                    and pin(c) == initial and snapshot((ci, co)) == images, 'changed live slot or images')
+        link.unlink()
+    require(not list(work.glob('.mlf-prelude-*')), 'unretired installation staging directory')
+
+    top = crate('A', 'import B\nfinalSeed = nextSeed\n', [b])
+    plan = work / 'plan'
+    # A can have yesterday's B both across commands and after today's
+    # B was a plan hit. In neither case is the stale C still an input.
+    for mode in ('red', 'standalone', 'warm'):
+        middle = crate('B', 'import C\nnextSeed = seed\n', [c])
+        plan.write_text(pack(['MLF-CRATE-PLAN-1', pack([pack([middle, b])])]))
+        run('seal A-B-C ' + mode, top, a, '--steps', plan)
+        before = (pin(a), pin(b))
+        old.chmod(0)
+        try:
+            # Privileged builders can still search a mode-000 directory.
+            if mode == 'red' and not os.access(old, os.X_OK):
+                run('live inaccessible C', top, a, error='unsafe checked generation path')
+                require((pin(a), pin(b)) == before, 'published despite inaccessible input')
+            crate('B', 'nextSeed :: Int\nnextSeed = 2\n')
+            if mode != 'red':
+                run('rebuild B ' + mode, middle, b)
+                rebuilt = pin(b)
+                require(rebuilt != before[1] and pin(a) == before[0], 'wrong standalone B head')
+            if mode == 'standalone':
+                run('drop inaccessible C standalone', top, a)
+            else:
+                run('drop inaccessible C ' + mode, top, a, '--steps', plan)
+            if mode == 'warm':
+                report = json.loads(b.with_suffix('.queries').read_bytes())
+                require(pin(b) == rebuilt and report['inferred_groups'] == 0
+                        and report['reused_groups'] > 0, 'expected warm B')
+            require(pin(a) != before[0] and pin(b) != before[1], 'stale plan head')
+        finally:
+            old.chmod(0o700)
+
+    # B records the regular file's name. Seal A after that name becomes
+    # a symlink, then change only its target, keeping both interfaces intact.
+    dep = work / 'deps' / 'c'
+    edge, target, moved = pair(dep)[0], pair(c)[0], work / 'new' / 'c.mlfci'
+    edge.parent.mkdir()
+    moved.parent.mkdir()
+    shutil.move(str(target), str(edge))
+    middle = crate('B', 'import C\nnextSeed = seed\n', [dep])
+    run('record edge in B', middle, b)
+    parent = snapshot(pair(b))
+    shutil.move(str(edge), str(target))
+    edge.symlink_to(target)
+    run('seal A via symlink', top, a)
+    before = pin(a)
+    moved.write_bytes(target.read_bytes())
+    old.chmod(0)
+    try:
+        if not os.access(old, os.X_OK):
+            run('live inaccessible symlink', top, a, error='unsafe checked generation path')
+            require(pin(a) == before, 'published with unreadable symlink target')
+        edge.unlink()
+        edge.symlink_to(moved)
+        run('retarget symlink', top, a)
+        after = pin(a)
+        require(after != before, 'accepted stale symlink target')
+        run('warm retargeted symlink', top, a)
+        report = json.loads(a.with_suffix('.queries').read_bytes())
+        require(pin(a) == after and report['inferred_groups'] == 0 and report['reused_groups'] > 0
+                and snapshot(pair(b)) == parent, 'expected warm A with unchanged B')
+    finally:
+        old.chmod(0o700)
+
+    for managed in (False, True):
+        lane = 'managed' if managed else 'ordinary'
+        directory = work / lane
+        directory.mkdir()
+        prefix = directory / 'builtin'
+        spec = crate('E', 'seed = 1\n', builtin=prefix)
+        for image in pair(prefix):
+            for kind in ('directory', 'symlink'):
+                if kind == 'symlink':
+                    image.symlink_to(old, target_is_directory=True)
+                else:
+                    image.mkdir()
+                identity = image.lstat()
+                run(f'{lane} {kind} {image.suffix}', spec, directory / 'out',
+                    error='artifact destination is a directory', managed=managed)
+                require(image.is_dir() and os.path.samestat(identity, image.lstat())
+                        and all(not p.exists() for p in pair(prefix) if p != image),
+                        'changed a directory destination or its peer')
+                if kind == 'symlink':
+                    require(image.is_symlink() and image.samefile(old), 'replaced directory link')
+                    image.unlink()
+                else:
+                    image.rmdir()
+        if os.name == 'posix':
+            decoy = directory / 'raw'
+            decoy.mkdir(mode=0o500)
+            try:
+                prefix = directory / r'raw\name'
+                spec = crate('E', 'seed = 1\n', builtin=prefix)
+                run(lane + ' backslash leaf', spec, directory / 'out', managed=managed)
+                require(snapshot(pair(prefix)) == images and not list(decoy.iterdir()),
+                        'wrong installation parent')
+            finally:
+                decoy.chmod(0o700)
+        require(not list(directory.rglob('.mlf-prelude-*')), 'leaked installation staging')
+
+    for bad in (False, True):
+        spec = crate('D', 'seed = 1\n', cache=str(work / 'qD') + '\0bad')
+        if bad:
+            (work / 'D.emlf').write_text(source(1))
+        error = 'crate source declares A, expected D' if bad else 'file path contains NUL'
+        ordinary = run('ordinary ' + error, spec, work / 'd', error=error, managed=False)
+        require(run('managed ' + error, spec, work / 'd', error=error) == ordinary, 'error precedence')
+    src = work / 'C.emlf'
+    src.rename(root / 'inside')
+    src.symlink_to(root / 'inside')
+    run('source alias into store', leaf, c, error='dedicated directory')
+    require(pin(c) == initial and sha(slot) == stamp, 'wrote through store alias')
+
 
 
 def rotation(t):
@@ -591,13 +796,13 @@ def main():
                       ROOT / 'tools/shared/test_artifact_terms.py')
     inputs = {str(p): sha(p) for p in paths_to_check}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
-    with tempfile.TemporaryDirectory(dir=out) as tmp:
+    with tempfile.TemporaryDirectory(dir=out) as tmp, external_tempdir(out, receipt.parent) as external:
         work = Path(tmp)
         binary = compile_driver(work, receipt, producer)
         copies = {name: sha(work / name) for name in ('Main.hs', 'TestTransaction.hs', binary.name)}
-        test = Trial(work, binary, receipt.parent / 'bin/emlf')
+        test = Trial(work, binary, receipt.parent / 'bin/emlf', Path(external).resolve())
         groups = {}
-        for suite in (rotation, recovery, damage, paths, competition):
+        for suite in (production, rotation, recovery, damage, paths, competition):
             start = len(test.events)
             suite(test)
             groups[suite.__name__] = test.events[start:]

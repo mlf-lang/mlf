@@ -16,12 +16,41 @@ module Bootstrap.CrateSession
     compileSpecFileWithVerification,
     compileSpecFileUsingInstaller,
     compileSpecFileUsingMode,
+    tryCheckedCommand,
+    tryCheckedCommandWithImages,
     runCheckedFile,
     runCheckedPlan,
     runCheckedArtifacts,
     ReusePolicy (..),
     reusePolicy,
-    warmReport,
+    ObservationRules (..),
+    observationRules,
+    ruleFields,
+    LocalInputs (..),
+    localFields,
+    observeLocal,
+    DependencyInput (..),
+    DependencyInputs (..),
+    dependencyFields,
+    SourceChoice (..),
+    sourceChoice,
+    BuiltinOrigin (..),
+    ExpectedInputs (..),
+    expectedFields,
+    Admissions,
+    emptyAdmissions,
+    observeGraph,
+    orderedClosure,
+    observationSteps,
+    ReportBasis,
+    reportBasis,
+    replayReport,
+    packedBasis,
+    Work (..),
+    RunCosts (..),
+    RunFacts (..),
+    runFacts,
+    assembleReport,
     IncrementalMode (..),
     isNonIncremental,
     resolveIncrementalMode,
@@ -79,6 +108,7 @@ import qualified Bootstrap.ArtifactFinal as Final
 import qualified Bootstrap.ArtifactGroups as AG
 import qualified Bootstrap.ArtifactOwners as AO
 import qualified Bootstrap.BuiltinPreludeContext as Builtin
+import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CompilerCore as Compiler
 import qualified Bootstrap.Constraint as C
@@ -108,6 +138,7 @@ import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntRank as Rank
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.OpenFragment as Open
@@ -193,7 +224,7 @@ data ReusePolicy = Ordinary | TryGeneration
 
 -- Only checked-only jobs discard the in-memory object. The legacy native
 -- and link paths still need their original, pruned package.
-data StepPolicy = ForEmit | CheckOnly ReusePolicy | CheckedArtifacts Bool (STArray IOWorld (Map String Publication)) (STArray IOWorld (Map String (ByteArray,String,String)))
+data StepPolicy = ForEmit | CheckOnly | CheckedArtifacts Bool (STArray IOWorld (Map String Publication)) (STArray IOWorld (Map String (ByteArray,String,String)))
 
 -- Only the successful private staging path can supply this value. Keep
 -- its dependency pins separate from ordinary retained interface metadata.
@@ -227,31 +258,341 @@ reusePolicy mode verifyAll =
       rename <- getEnv "MLF_RENAME_AUDIT"
       profile <- getEnv "MLF_QUERY_PROFILE"
       failpoint <- getEnv "MLF_QUERY_FAILPOINT"
+      crateProfile <- getEnv "MLF_CRATE_PROFILE"
       ioReturn
-        ( if eqString audit "1" || eqString rename "1" || eqString profile "1" || not (eqString failpoint "")
+        ( if eqString audit "1" || eqString rename "1" || eqString profile "1" || not (eqString failpoint "" && eqString crateProfile "")
             then Ordinary
             else TryGeneration
         )
 
 data Step = Step String String
 
--- v3 cannot attest the complete set of reachable payloads before parsing.
--- Keep the decision private and the ordinary publication as the only commit.
-data StepDecision = NeedRed
-
-tryCheckedReuse :: Step -> Crate.SpecRead -> IO (Either String StepDecision)
-tryCheckedReuse _ _ = ioReturn (Right NeedRed)
-
 finishCheckedPublish :: QueryGraph.Session -> IO (Either String Bool)
 finishCheckedPublish = QueryGraph.publish
 
-warmReport :: Query.QueryReport -> Query.QueryReport
-warmReport (Query.QueryReport _ _ groups) =
-  let cached row = case row of
-        Query.GroupResult name members _ semantic key ->
-          Query.GroupResult name members True semantic key
-      total = L.length groups
-   in seq total (Query.QueryReport 0 total (L.map cached groups))
+-- These values describe inputs, not authority to skip a check or publish.
+-- The caller supplies the builtin source identity from its compiler literal
+-- and the checked configuration (including target and installer policy).
+data ObservationRules = ObservationRules String String String String
+
+observationRules :: CompilationSession -> String -> String -> IO (Either String ObservationRules)
+observationRules session builtinSource configuration = do
+  image <- case session of
+    FreshSession -> compilerImageDigest
+    RetainedSession _ (PlanInputs digest _ _) _ _ -> ioReturn digest
+  compatibility <- Open.compatibilityIdentity
+  ioReturn
+    ( do
+        dictionary <- compatibility
+        ensure (Query.validSourceContextDigest image && Query.validSourceContextDigest dictionary) "invalid compiler observation"
+        Right (ObservationRules image builtinSource configuration dictionary)
+    )
+
+ruleFields (ObservationRules image builtinSource configuration dictionary) =
+  Separate.pack
+    [ "checked-file/1",
+      image,
+      Lexer.sourceSyntaxName SharedHaskellV1,
+      Lexer.frontendSemanticVersion,
+      Lexer.primitiveAbi,
+      Lexer.builtinInterfaceVersion,
+      builtinSource,
+      Artifact.builtinCrateIdentity,
+      dictionary,
+      Query.sourceQueryFormat,
+      "open-fragment-checker-1/finish-receipt-1",
+      "queries/1",
+      configuration
+    ]
+
+-- Raw text and canonical text each retain their own SHA. Paths remain in
+-- the input record, outside the logical dependency projection.
+data LocalInputs = LocalInputs CrateSpec String String String String String String [Crate.SourceInput]
+
+localFields (LocalInputs spec file location prefix raw rawHash normalizedHash sources) =
+  let source (Crate.SourceInput (Crate.SourceStamp name spelling path hash) size dialect) =
+        Separate.pack [name, spelling, path, dialect, showInt size, hash]
+   in Separate.pack
+        [ file,
+          location,
+          prefix,
+          raw,
+          rawHash,
+          Crate.canonicalSpec spec,
+          normalizedHash,
+          if eqString (Crate.specEntry spec) "" then "library" else "entry",
+          "explicit-module-table/1",
+          Separate.pack (map source sources)
+        ]
+
+observedPath name = do
+  present <- if Host.hasNul name 0 then ioReturn False else fileExists name
+  if present
+    then ioBind (canonicalPath name) (\path -> ioReturn (Right path))
+    else ioReturn (Left ("missing crate input: " ++ name))
+
+observationSteps path = do
+  raw <- Crate.observedText path
+  ioReturn
+    ( do
+        (text, _) <- raw
+        steps <- planEntries text
+        Right (map (\(Step file prefix) -> (file, prefix)) steps)
+    )
+
+observeLocal :: String -> String -> IO (Either String LocalInputs)
+observeLocal = observeLocalGuarded noOutputs
+
+observeLocalGuarded guard file prefix = do
+  windows <- guardWindows guard
+  case outputParts windows prefix of
+    Left message -> ioReturn (Left message)
+    Right (parent, leaf) -> do
+      exists <- directoryExists parent
+      if not exists
+        then ioReturn (Left ("missing output parent: " ++ parent))
+        else do
+          directory <- canonicalPath parent
+          location <- observedPath file
+          input <- Crate.observedText file
+          case do
+            path <- location
+            (raw, hash) <- input
+            spec <- Crate.decodeSpec raw
+            Right (spec, path, raw, hash) of
+            Left message -> ioReturn (Left message)
+            Right (spec, path, raw, hash) -> do
+              normalized <- Query.sourceInputHash (Crate.canonicalSpec spec)
+              sources <- Crate.observeSources spec
+              ioReturn
+                ( do
+                    ensure (Query.validSourceContextDigest normalized) "invalid spec digest"
+                    mapEither (LocalInputs spec file path (childPath directory leaf) raw hash normalized) sources
+                )
+
+-- No path, object association, or file checksum is a logical contract.
+-- Each closure row carries the full open metadata digest in addition to
+-- the public semantic fingerprint required by incoming edges.
+data DependencyInput = DependencyInput String String String String Int String [(String, String, String)]
+
+-- An explicit interface has no object prerequisite. An implicit install
+-- would additionally require evidence of a trusted pair before any reuse.
+data BuiltinOrigin = NoBuiltin | ProvidedBuiltin | InstalledBuiltin String Int String
+
+data DependencyInputs = DependencyInputs BuiltinOrigin [(String, String)] [DependencyInput]
+
+dependencyFields (DependencyInputs origin direct closure) =
+  let provider = case origin of
+        NoBuiltin -> "unused"
+        ProvidedBuiltin -> "provided"
+        InstalledBuiltin _ _ _ -> "installed"
+      installation = case origin of
+        InstalledBuiltin path size hash -> Separate.pack [path, showInt size, hash]
+        _ -> ""
+      contract (DependencyInput identity semantic full _ _ _ children) =
+        Separate.pack
+          [ identity,
+            semantic,
+            full,
+            Separate.pack (map (\(name, _, required) -> Separate.pack [name, required]) children)
+          ]
+      physical (DependencyInput _ _ _ path size digest children) =
+        Separate.pack [path, showInt size, digest, Separate.pack (map Artifact.dependencyPath children)]
+   in ( Separate.pack [provider, Separate.pack (map fst direct), Separate.pack (map contract closure)],
+        Separate.pack [installation, Separate.pack (map snd direct), Separate.pack (map physical closure)]
+      )
+
+-- Derived choices only come from the ordinary source preparation, or
+-- later, from a separately authenticated exact match of its raw inputs.
+data SourceChoice = SourceChoice Bool String String
+
+sourceChoice spec sources = do
+  bound <- Crate.bindSourceEntry spec sources
+  Right (SourceChoice (Crate.needsBuiltin (Crate.specMode spec) sources) (Crate.specEntry bound) "source")
+
+data ExpectedInputs = ExpectedInputs ObservationRules LocalInputs SourceChoice DependencyInputs
+
+expectedFields (ExpectedInputs rules inputs (SourceChoice needs entry flavor) dependencies) =
+  case dependencyFields dependencies of
+    (logical, physical) ->
+      Separate.pack
+        [ "checked-observation/1",
+          ruleFields rules,
+          localFields inputs,
+          if needs then "uses-builtin" else "no-builtin",
+          entry,
+          flavor,
+          logical,
+          physical
+        ]
+
+-- An exact match can share decoding, semanticFingerprint and openMetadata
+-- within the plan. A later graph still reads its own bytes and revalidates
+-- every edge. Never store a graph success or retain a failed decode.
+data Admission = Admission ByteArray (Artifact.CrateInterface, String) DependencyInput
+
+data Admissions = Admissions (Map String Admission)
+
+emptyAdmissions = Admissions M.empty
+
+readAdmission measure slot path = do
+  raw <- Storage.readRaw path
+  case raw of
+    Left message -> ioReturn (Left (path ++ ": " ++ message))
+    Right bytes -> do
+      previous <- stToIO (readSTArray slot 0)
+      let admit = do
+            decoded <- measure (Artifact.decodeInterfaceBytes bytes)
+            case decoded of
+              Left message -> ioReturn (Left (path ++ ": " ++ message))
+              Right iface -> do
+                size <- lengthByteArray bytes
+                digest <- byteArrayDigest bytes
+                full <- Artifact.openMetadata iface
+                case full of
+                  Left message -> ioReturn (Left message)
+                  Right metadata -> do
+                    let contract = Artifact.dependencyContract iface
+                        row = DependencyInput (Artifact.crateId iface) (snd contract) metadata path size digest (Artifact.crateDependencies iface)
+                        next = M.insert compareString path (Admission bytes contract row) previous
+                    seq next (stToIO (writeSTArray slot 0 next))
+                    ioReturn (Right contract)
+      case M.lookup compareString path previous of
+        Nothing -> admit
+        Just (Admission prior contract _) -> do
+          same <- byteArrayEqual bytes prior
+          if same then ioReturn (Right contract) else admit
+
+-- Check the actual target of each path as well as the ordinary graph's
+-- identity-indexed validation. A different path into the same graph must
+-- not silently substitute a sibling provider.
+edgeProvider byName (name, _, required) =
+  case M.lookup compareString name byName of
+    Just (provider, digest) -> do
+      ensure (eqString digest required) "crate dependency path or version changed"
+      Right provider
+    Nothing -> Left "missing observed provider"
+
+checkObservedEdge byName edge@(_, path, _) = do
+  resolved <- observedPath path
+  ioReturn
+    ( do
+        actual <- resolved
+        provider <- edgeProvider byName edge
+        ensure (eqString provider actual) "crate dependency path or version changed"
+        Right actual
+    )
+
+observeGraph :: Admissions -> CrateSpec -> SourceChoice -> IO (Either String (DependencyInputs, Admissions))
+observeGraph = observeGraphUsing id
+
+observeGraphUsing measure (Admissions previous) spec (SourceChoice needs _ _) = do
+  slot <- stToIO (newSTArray 1 previous)
+  let load done = Artifact.loadGraphContractRows Nothing (readAdmission measure slot) [] done
+      collect origin direct rows = do
+        current <- stToIO (readSTArray slot 0)
+        let byName = M.fromList compareString (map (\(path, (iface, digest)) -> (Artifact.crateId iface, (path, digest))) rows)
+            lookupRow (path, _) = case M.lookup compareString path current of
+              Nothing -> Left "missing admitted interface"
+              Just (Admission _ _ row) -> Right row
+            edge path = case M.lookup compareString path current of
+              Nothing -> Left "missing direct interface"
+              Just (Admission _ (iface, _) _) -> Right (Artifact.crateId iface, path)
+        edges <- mapM (checkObservedEdge byName) (concatMap (\(_, (iface, _)) -> Artifact.crateDependencies iface) rows)
+        ioReturn
+          ( do
+              _ <- sequenceEither edges
+              entries <- traverseEither edge direct
+              closure <- traverseEither lookupRow rows
+              Right (DependencyInputs origin entries closure, Admissions current)
+          )
+  paths <- mapM observedPath (specDependencies spec)
+  case sequenceEither paths of
+    Left message -> ioReturn (Left message)
+    Right direct -> do
+      first <- load [] direct
+      case first of
+        Left message -> ioReturn (Left message)
+        Right rows ->
+          if not needs
+            then collect NoBuiltin direct rows
+            else case Crate.builtinProvider fst rows of
+              Just (path, _) -> collect ProvidedBuiltin (nubBy eqString (path : direct)) rows
+              Nothing -> do
+                -- Observe only, never install or confer trust on this pair.
+                implicit <- observedPath (Crate.specPrelude spec ++ ".mlfci")
+                case implicit of
+                  Left message -> ioReturn (Left message)
+                  Right path -> do
+                    loaded <- load rows [path]
+                    case loaded of
+                      Left message -> ioReturn (Left message)
+                      Right allRows ->
+                        if any (\(file, (iface, _)) -> eqString file path && eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity && elem eqString "MLF.Primitive" (Artifact.crateModules iface)) allRows
+                          then do
+                            object <- observedPath (Crate.specPrelude spec ++ ".mlfco")
+                            case object of
+                              Left message -> ioReturn (Left message)
+                              Right location -> do
+                                raw <- Storage.readRaw location
+                                case raw of
+                                  Left message -> ioReturn (Left message)
+                                  Right bytes -> do
+                                    size <- lengthByteArray bytes
+                                    hash <- byteArrayDigest bytes
+                                    collect (InstalledBuiltin location size hash) (nubBy eqString (path : direct)) allRows
+                          else ioReturn (Left "missing implicit builtin interface")
+
+-- Report format 1 persists immutable identity, group order and metadata.
+-- Take the actual counts and per-group outcomes from this invocation.
+-- Every diagnostic is optional, so absent instrumentation is not a zero.
+data ReportBasis
+  = ReportBasis String String [(String, [String], String, String)]
+  | CachedRows String String Int String
+
+data Work = Work Int Int
+
+data RunCosts = RunCosts (Maybe Work) (Maybe Work) (Maybe Work) (Maybe Work) (Maybe Work) (Maybe Work)
+
+data RunFacts = RunFacts String String Int Int Int [Query.GroupResult] RunCosts | ReuseAll Int RunCosts
+
+reportBasis identity semantic (Query.QueryReport _ _ rows) =
+  ReportBasis identity semantic (map (\(Query.GroupResult name members _ digest key) -> (name, members, digest, key)) rows)
+
+-- Work is count and elapsed microseconds. The independent slots are Di,
+-- P, G, Dq, retained files and restored files, in that order.
+runFacts identity semantic costs (Query.QueryReport inferred reused rows) =
+  RunFacts identity semantic inferred reused (length rows) rows costs
+
+assembleReport :: ReportBasis -> RunFacts -> Either String (String, RunCosts)
+assembleReport (ReportBasis identity semantic groups) (RunFacts owner fingerprint inferred reused total outcomes costs) = do
+  let matched ((name, members, digest, key), Query.GroupResult actual names _ hash query) =
+        eqString name actual && eqString key query && eqString digest hash && eqList eqString members names
+  ensure (eqString identity owner && eqString semantic fingerprint) "query report basis mismatch"
+  ensure (total == length groups && total == length outcomes) "query report count mismatch"
+  ensure (all matched (zip groups outcomes)) "query report group mismatch"
+  ensure (reused == length (filter (\(Query.GroupResult _ _ cached _ _) -> cached) outcomes) && inferred == total - reused) "query report outcome mismatch"
+  Right (Query.reportJSON identity semantic (Query.QueryReport inferred reused outcomes), costs)
+assembleReport (CachedRows identity semantic count body) (ReuseAll total costs) = do
+  ensure (count == total && count >= 0) "whole-crate report count mismatch"
+  let empty = Query.reportJSON identity semantic (Query.QueryReport 0 count [])
+  Right (stringSlice empty 0 (stringLength empty - 3) ++ body ++ "]}\n", costs)
+assembleReport _ _ = Left "query report evidence mismatch"
+
+-- A sealed group vector has exactly one representation for whole-crate
+-- replay. Cache only that immutable body, never the old run's counters.
+packedBasis basis = case basis of
+  CachedRows _ _ _ _ -> basis
+  ReportBasis name semantic groups ->
+    let encode (key, members, digest, query) = Query.groupJSON (Query.GroupResult key members True digest query)
+     in CachedRows name semantic (length groups) (intercalate "," (map encode groups))
+
+replayReport identity semantic basis =
+  case packedBasis basis of
+    packed@(CachedRows name digest count _) -> do
+      ensure (eqString name identity && eqString digest semantic) "query report contract mismatch"
+      assembleReport packed (ReuseAll count (RunCosts Nothing Nothing Nothing Nothing Nothing Nothing))
+    _ -> Left "unsealed query groups"
 
 -- Scope these admissions to this compilation. Native consumers still read
 -- the current file and compare the complete bytes before reusing one.
@@ -274,11 +615,13 @@ data CompilationSession
 freshSession = FreshSession
 
 newRetainedSession :: IO CompilationSession
-newRetainedSession = do
+newRetainedSession = newRetainedSessionFor []
+
+newRetainedSessionFor plans = do
   compiler <- compilerImageDigest
   prelude <- Artifact.newPlanPrelude
   receipts <- stToIO (newSTArray 1 M.empty)
-  ioReturn (RetainedSession [] (PlanInputs compiler M.empty prelude) M.empty receipts)
+  ioReturn (RetainedSession plans (PlanInputs compiler M.empty prelude) M.empty receipts)
 
 recordCompiled :: Bool -> CompilationSession -> String -> CompiledCrate -> IO CompilationSession
 recordCompiled retainObject session metadataPath compiled = case session of
@@ -357,14 +700,857 @@ compileInSessionWithMode ::
 compileInSessionWithMode mode session verifyAll install file prefix =
   requireProduct (compileStep noOutputs ForEmit mode session verifyAll install (Step file prefix))
 
+-- Only a compiler-owned checked command can start this driver. In
+-- particular an arbitrary install callback cannot be replaced with a hit.
+-- A candidate supplies hints; its pin never confers publication authority.
+data MissReason = NotSupported | ChangedInputs | ChangedGeneration
+
+data StorageError = Corrupt String | OutputFailure String
+
+data Lookup a = Hit a | Miss MissReason | Damaged StorageError
+
+data GenerationPin = GenerationPin String
+
+data Candidate = Candidate GenerationPin SourceChoice DependencyInputs GenerationInputs
+
+data CheckedPublication = CheckedPublication ExpectedInputs Artifact.CrateObject ReportBasis String QueryGraph.Session
+
+data VerifiedPair = VerifiedPair ByteArray ByteArray DependencyInput ReportBasis Work Work
+
+-- The implementation owns both immutable snapshots and all writes. No
+-- store operation, pin, byte buffer or lock escapes to the public API.
+data GenerationStore
+  = GenerationStore
+      (ObservationRules -> LocalInputs -> IO (Lookup Candidate))
+      (LockedStore -> ExpectedInputs -> GenerationPin -> IO (Lookup VerifiedPair))
+      (LockedStore -> VerifiedPair -> String -> IO (Either StorageError (Work, Work)))
+      (LockedStore -> CheckedPublication -> IO (Either StorageError GenerationPin))
+      (String -> String -> RunCosts -> IO ())
+
+data LockedStore = LockedStore GenerationStore String String
+
+-- Only the authenticated control record supplies a tentative closure.
+-- The caller must independently admit it under the current inputs.
+localKey rules local = Separate.pack [ruleFields rules,localFields local]
+
+encodeInputRow (DependencyInput name semantic full path size hash edges) =
+  Separate.pack [name,semantic,full,path,showInt size,hash,Separate.pack (map Artifact.encodeDependency edges)]
+
+generationCount value = do
+  let n = stringLength value
+      decimal i = i == n || (stringCodeAt value i >= 48 && stringCodeAt value i <= 57 && decimal (i+1))
+  ensure (n > 0 && n <= 9 && decimal 0) "invalid generation count"
+  let count = readInt value
+  ensure (count <= Storage.maxBytes && eqString (showInt count) value) "invalid generation count"
+  Right count
+
+decodeInputRow raw = do
+  fields <- Separate.unpack raw
+  case fields of
+    [name,semantic,full,path,size,hash,children] -> do
+      n <- generationCount size
+      edges <- bindEither (Separate.unpack children) (traverseEither Artifact.decodeDependency)
+      ensure (n > 0 && Host.absolutePath path && QueryGraph.validHash hash) "invalid generation interface"
+      Right (DependencyInput name semantic full path n hash edges)
+    _ -> Left "invalid generation dependency"
+
+encodeHint (SourceChoice needs entry flavor) (DependencyInputs origin roots rows) =
+  let mode = case origin of
+        NoBuiltin -> "unused"
+        ProvidedBuiltin -> "provided"
+        InstalledBuiltin path n digest -> Separate.pack [path,showInt n,digest]
+      pair (name,path) = Separate.pack [name,path]
+   in Separate.pack [if needs then "1" else "0",entry,flavor,mode,Separate.pack (map pair roots),Separate.pack (map encodeInputRow rows)]
+
+decodeHint pin raw targets = do
+  fields <- Separate.unpack raw
+  let bad = "invalid generation hint"
+      direct text = do
+        values <- Separate.unpack text
+        case values of
+          [name,path] -> Right (name,path)
+          _ -> Left bad
+  case fields of
+    [use,entry,flavor,mode,roots,rows] -> do
+      ensure (eqString use "0" || eqString use "1") bad
+      kind <- case mode of
+        "unused" -> Right NoBuiltin
+        "provided" -> Right ProvidedBuiltin
+        _ -> do
+          installed <- Separate.unpack mode
+          case installed of
+            [path,size,hash] -> do
+              n <- generationCount size
+              ensure (n > 0 && Host.absolutePath path && QueryGraph.validHash hash) bad
+              Right (InstalledBuiltin path n hash)
+            _ -> Left bad
+      directRows <- bindEither (Separate.unpack roots) (traverseEither direct)
+      closure <- bindEither (Separate.unpack rows) (traverseEither decodeInputRow)
+      Right (Candidate (GenerationPin pin) (SourceChoice (eqString use "1") entry flavor) (DependencyInputs kind directRows closure) targets)
+    _ -> Left bad
+
+encodeBasis :: ReportBasis -> Either String String
+encodeBasis basis = case packedBasis basis of
+  CachedRows name semantic count body -> Right (Separate.pack [name,semantic,showInt count,body])
+  _ -> Left "unsealed query groups"
+
+decodePair (ci,co,row,groups) = do
+  admitted <- decodeInputRow row
+  fields <- Separate.unpack groups
+  case fields of
+    [name,semantic,n,body] -> do
+      count <- generationCount n
+      Right (VerifiedPair co ci admitted (CachedRows name semantic count body) (Work 0 0) (Work 0 0))
+    _ -> Left "invalid generation report basis"
+
+-- A plan reserves all known specification names without reading later
+-- sources. A locked operation captures the full inputs of this step.
+data StoreScope = StoreScope GenerationStore ([String] -> GenerationStore)
+
+classifyLookup parse result = case result of
+  Left failure -> Damaged (OutputFailure failure)
+  Right (Left problem) -> Damaged (Corrupt problem)
+  Right (Right Nothing) -> Miss ChangedGeneration
+  Right (Right (Just value)) -> case parse value of
+    Left message -> Damaged (Corrupt message)
+    Right admitted -> Hit admitted
+
+candidateInputs plan spec file =
+  append (file : snapshotFiles plan) (append (map snd (Crate.specSources spec)) (specDependencies spec))
+
+makeGenerationStore authority guard plan inputs =
+  let lookupCandidate rules local@(LocalInputs spec file _ prefix _ _ _ _) = do
+        let directory = Query.cachePath (specCache spec)
+            known = candidateInputs plan spec file
+        result <- AP.attempt (generationCandidate guard known authority prefix directory (localKey rules local))
+        ioReturn (classifyLookup (\(pin,text,targets) -> decodeHint pin text targets) result)
+      verify (LockedStore _ prefix q) expected@(ExpectedInputs rules local _ _) (GenerationPin pin) = do
+        result <- AP.attempt (verifyGeneration guard inputs authority prefix q (localKey rules local) (expectedFields expected) pin)
+        ioReturn (classifyLookup decodePair result)
+      restore (LockedStore _ prefix q) (VerifiedPair co ci _ _ _ _) report = do
+        result <- AP.attempt (restoreGeneration guard inputs authority prefix q ci co report)
+        ioReturn (case result of
+          Left e -> Left (OutputFailure e)
+          Right ((a,b),(c,d)) -> Right (Work a b,Work c d))
+      publish (LockedStore _ prefix q) (CheckedPublication expected@(ExpectedInputs rules local choice deps) object basis report graph) =
+        case encodeBasis basis of
+          Left message -> ioReturn (Left (OutputFailure message))
+          Right groups -> do
+            let sealed = SealedGeneration (localKey rules local) (expectedFields expected) (encodeHint choice deps) object groups graph report
+            result <- publishCheckedGeneration guard inputs authority prefix q (currentSnapshot guard plan expected) sealed
+            ioReturn (case result of Left e -> Left (OutputFailure e); Right pin -> Right (GenerationPin pin))
+   in GenerationStore lookupCandidate verify restore publish (\_ _ _ -> ioReturn ())
+
+-- Discovery selects a trusted directory, never a generation. Defer
+-- construction until the caller has computed all protected outputs.
+withGenerationScope authority guard plan use = do
+  let scope = makeGenerationStore authority guard plan
+      generationStore :: IO (Lookup GenerationStore)
+      generationStore = do
+        windows <- guardWindows guard
+        ioReturn (case outputParts windows (authorityRoot authority) of
+          Left e -> Damaged (OutputFailure e)
+          Right _ -> Hit (scope (snapshotFiles plan)))
+  selected <- generationStore
+  case selected of
+    Hit store -> use (StoreScope store scope)
+    Damaged (OutputFailure message) -> ioReturn (Left message)
+    _ -> ioReturn (Left "invalid checked generation store")
+
+publishGeneration :: LockedStore -> CheckedPublication -> IO (Either StorageError GenerationPin)
+publishGeneration locked@(LockedStore (GenerationStore _ _ _ commit _) _ _) = commit locked
+
+-- Finish every fallible operation here. The sole continuation is a total
+-- projection to an immutable receipt; even a failed report is never a Hit.
+withGeneration :: forall a. LockedStore -> ExpectedInputs -> GenerationPin -> (VerifiedPair -> IO a) -> IO (Lookup a)
+withGeneration locked@(LockedStore (GenerationStore _ verify restore _ _) prefix _) expected pin use = do
+  checked <- verify locked expected pin
+  case checked of
+    Miss reason -> ioReturn (Miss reason)
+    Damaged err -> ioReturn (Damaged err)
+    Hit pair@(VerifiedPair object metadata row@(DependencyInput identity semantic _ path _ _ _) basis _ _) ->
+      case replayReport identity semantic basis of
+        Left message -> ioReturn (Damaged (Corrupt message))
+        Right (text, _) ->
+          if not (eqString path (prefix ++ ".mlfci"))
+            then ioReturn (Damaged (Corrupt "generation receipt path mismatch"))
+            else do
+              written <- restore locked pair text
+              case written of
+                Left err -> ioReturn (Damaged err)
+                Right (retained, restored) -> do
+                  result <- use (VerifiedPair object metadata row basis retained restored)
+                  ioReturn (Hit result)
+
+-- Count actual admissions, including a failed admission. The process
+-- supervisor clock is in milliseconds, whereas Work records microseconds.
+
+timedAdmission :: IntArray -> IO (Either String Artifact.CrateInterface) -> IO (Either String Artifact.CrateInterface)
+timedAdmission meter action = do
+  start <- Host.phaseClock
+  result <- action
+  stop <- Host.phaseClock
+  count <- readIntArray meter 0
+  total <- readIntArray meter 1
+  writeIntArray meter 0 (count + 1)
+  writeIntArray meter 1 (total + (stop - start) * 1000)
+  ioReturn result
+
+admissionWork meter = do
+  count <- readIntArray meter 0
+  total <- readIntArray meter 1
+  ioReturn (Work count total)
+
+-- Retain only immutable evidence from *this* successful plan. A body or
+-- spec edit can require rebinding even if the public fingerprint survived.
+data CheckedPlan = CheckedPlan CompilationSession Admissions (Map String DependencyInput) [String]
+
+data PlanSnapshot = NoPlan | PlanSnapshot String String String [String]
+
+snapshotFiles NoPlan = []
+snapshotFiles (PlanSnapshot name _ _ specs) = name : specs
+
+samePlan NoPlan = ioReturn True
+samePlan (PlanSnapshot name path digest _) = do
+  current <- observedPath name
+  input <- Crate.observedText name
+  ioReturn
+    ( case (current, input) of
+        (Right now, Right (_, hash)) -> eqString now path && eqString hash digest
+        _ -> False
+    )
+
+rowPath (DependencyInput _ _ _ path _ _ _) = path
+
+rowEdges (DependencyInput _ _ _ _ _ _ edges) = edges
+
+sameRow (DependencyInput name semantic full path size digest edges) (DependencyInput n s f p bytes hash children) =
+  let equalEdge (a, b, c) (x, y, z) = eqString a x && eqString b y && eqString c z
+   in eqString name n && eqString semantic s && eqString full f && eqString path p && size == bytes && eqString digest hash && eqList equalEdge edges children
+
+sameDependencies left right = case (dependencyFields left, dependencyFields right) of
+  ((a, b), (x, y)) -> eqString a x && eqString b y
+
+dependencyFiles path = [path, Artifact.objectPath path]
+
+dependencyPaths (DependencyInputs origin _ rows) =
+  append (case origin of InstalledBuiltin path _ _ -> [path]; _ -> []) (concatMap (compose dependencyFiles rowPath) rows)
+
+-- Each path resolves again and every file is read, even for a retained
+-- predecessor. No timestamp, serialized digest or graph-wide success bit
+-- can replace this check.
+sameInputFile name expected size digest = do
+  current <- observedPath name
+  case current of
+    Right path ->
+      if eqString path expected
+        then do
+          raw <- Storage.readRaw path
+          case raw of
+            Right bytes -> do
+              n <- lengthByteArray bytes
+              hash <- byteArrayDigest bytes
+              ioReturn (size == n && eqString digest hash)
+            Left _ -> ioReturn False
+        else ioReturn False
+    Left _ -> ioReturn False
+
+-- Reconstruct loadGraphContractRows' postorder from today's roots and
+-- resolved edges. Shared children finish once. Never start a walk at a
+-- candidate-only row or let a duplicate disappear into the lookup table.
+data ClosureVisit = EnterPath String | FinishPath String
+
+orderedClosure :: [String] -> [String] -> [[String]] -> Bool
+orderedClosure roots paths children =
+  let graph = M.fromList compareString (zip paths children)
+      visit active seen remaining pending = case pending of
+        [] -> null remaining
+        EnterPath path : rest ->
+          if Set.member compareString path active
+            then False
+            else
+              if Set.member compareString path seen
+                then visit active seen remaining rest
+                else case M.lookup compareString path graph of
+                  Nothing -> False
+                  Just edges ->
+                    let entered = Set.insert compareString path active
+                     in seq entered (visit entered seen remaining (append (map EnterPath edges) (FinishPath path : rest)))
+        FinishPath path : rest -> case remaining of
+          [] -> False
+          next : after ->
+            let outside = Set.delete compareString path active
+                finished = Set.insert compareString path seen
+             in eqString path next && seq outside (seq finished (visit outside finished after rest))
+   in M.size graph == length paths && visit Set.empty Set.empty paths (map EnterPath roots)
+
+checkGraphSnapshot :: Maybe GenerationInputs -> CrateSpec -> SourceChoice -> DependencyInputs -> IO Bool
+checkGraphSnapshot targets spec (SourceChoice needs _ _) (DependencyInputs origin direct rows) = do
+  let byName = M.fromList compareString (map (\(DependencyInput name semantic _ path _ _ _) -> (name, (path, semantic))) rows)
+      bound (name, path) = case M.lookup compareString name byName of
+        Nothing -> False
+        Just (actual, _) -> eqString path actual
+      paths = map snd direct
+      readRow (DependencyInput _ _ _ path size hash _) = sameInputFile path path size hash
+      children row = sequenceEither (map (edgeProvider byName) (rowEdges row))
+      matches ordered = case (needs, origin, paths) of
+        (False, NoBuiltin, _) -> eqList eqString ordered paths
+        (True, ProvidedBuiltin, first : _) -> eqList eqString (nubBy eqString (first : ordered)) paths
+        (True, InstalledBuiltin _ _ _, first : _) -> eqList eqString (nubBy eqString (first : ordered)) paths
+        _ -> False
+      -- Implicit installation follows the original roots in the load
+      -- order, although it is prepended to the direct dependencies.
+      starts ordered = case (origin, paths) of
+        (InstalledBuiltin _ _ _, first : _) -> snoc ordered first
+        _ -> ordered
+      complete ordered resolved =
+        matches ordered && all bound direct && M.size byName == length rows
+          && orderedClosure (starts ordered) (map rowPath rows) resolved
+      protect names = case targets of
+        Nothing -> ioReturn ()
+        Just inputs -> protectGenerationInputs inputs names
+      verifyBuiltin = case (origin, paths) of
+        (InstalledBuiltin object size hash, first : _) -> do
+          let ci = Crate.specPrelude spec ++ ".mlfci"
+              co = Crate.specPrelude spec ++ ".mlfco"
+          protect [ci, co]
+          valid <- sameInputFile co object size hash
+          path <- observedPath ci
+          ioReturn (case path of Right file -> valid && eqString file first; Left _ -> False)
+        _ -> ioReturn True
+      verifyEdges parents = do
+        edges <- mapM (checkObservedEdge byName) (concatMap rowEdges parents)
+        ioReturn (case sequenceEither edges of Left _ -> False; Right _ -> True)
+      -- A hint describes yesterday's edges. Check every parent in this
+      -- layer before even probing the names of its unvisited children.
+      walk remaining layer = case layer of
+        [] -> ioReturn (M.null remaining)
+        _ -> do
+          let entries = mapMaybe (\path -> M.lookup compareString path remaining) layer
+              parents = map fst entries
+          present <- mapM readRow parents
+          if length entries /= length layer || not (all id present)
+            then ioReturn False
+            else do
+              -- An unchanged parent can name a retargeted symlink.
+              -- Check its live spelling before probing any old target.
+              let edgePaths = uniquePaths (map Artifact.dependencyPath (concatMap rowEdges parents))
+              protect edgePaths
+              valid <- verifyEdges parents
+              if not valid
+                then ioReturn False
+                else do
+                  let rest = L.foldlStrict (\m path -> M.delete compareString path m) remaining layer
+                      next = uniquePaths (filter (\path -> M.member compareString path rest) (concatMap snd entries))
+                      extra = filter (\path -> not (elem eqString path edgePaths)) (concatMap dependencyFiles next)
+                  protect extra
+                  walk rest next
+      verifyFiles ordered resolved = do
+        builtin <- verifyBuiltin
+        if not builtin
+          then ioReturn False
+          else case targets of
+            -- P/Q already cover the complete set. Re-read all files and
+            -- edges without retaining any pre-lock observations.
+            Nothing -> do
+              edges <- verifyEdges rows
+              present <- mapM readRow rows
+              ioReturn (edges && all id present)
+            Just _ -> do
+              let roots = uniquePaths (starts ordered)
+                  graph = M.fromList compareString (zip (map rowPath rows) (zip rows resolved))
+              protect (concatMap dependencyFiles roots)
+              walk graph roots
+  -- Resolve only the declared roots before checking the complete ordered
+  -- closure. Never open spare candidate rows or follow their edges.
+  roots <- mapM observedPath (specDependencies spec)
+  case (sequenceEither roots, sequenceEither (map children rows)) of
+    (Right ordered, Right resolved) -> if complete ordered resolved then verifyFiles ordered resolved else ioReturn False
+    _ -> ioReturn False
+
+-- The admitted export boundary is reusable only with the exact same
+-- complete predecessor graph. Unknown non-leaves require the ordinary
+-- graph reader (including export checks). A separate explicit builtin
+-- or other external leaf still needs full interface admission.
+resolveGraph targets meter (CheckedPlan _ prior@(Admissions previous) verified red) spec choice saved@(DependencyInputs _ _ rows) = do
+  let changed row =
+        elem eqString (rowPath row) red
+          || case M.lookup compareString (rowPath row) verified of
+            Just old -> not (sameRow row old)
+            Nothing -> False
+      unknown = filter (\row -> not (M.member compareString (rowPath row) verified)) rows
+      complete = do
+        observed <- observeGraphUsing (timedAdmission meter) prior spec choice
+        ioReturn
+          ( case observed of
+              Right (current, next) -> if sameDependencies current saved then Just next else Nothing
+              Left _ -> Nothing
+          )
+  if any changed rows
+    then ioReturn Nothing
+    else do
+      valid <- checkGraphSnapshot (Just targets) spec choice saved
+      if not valid
+        then ioReturn Nothing
+        else
+          if any (\row -> not (null (rowEdges row))) unknown
+            then complete
+            else do
+              slot <- stToIO (newSTArray 1 previous)
+              admitted <- Artifact.loadGraphContractRows Nothing (readAdmission (timedAdmission meter) slot) [] [] (map rowPath unknown)
+              current <- stToIO (readSTArray slot 0)
+              let matches row = case M.lookup compareString (rowPath row) current of
+                    Just (Admission _ _ actual) -> sameRow row actual
+                    Nothing -> False
+              ioReturn
+                ( case admitted of
+                    Right _ -> if all matches unknown then Just (Admissions current) else Nothing
+                    Left _ -> Nothing
+                )
+
+-- The physical plan is protected from aliases, not folded into a crate's
+-- identity. Independent steps can be reordered without changing any key.
+currentSnapshot guard plan (ExpectedInputs _ before@(LocalInputs spec file _ prefix _ _ _ _) choice deps) = do
+  stable <- samePlan plan
+  observed <- observeLocalGuarded guard file prefix
+  case observed of
+    Left _ -> ioReturn False
+    Right after ->
+      if stable && eqString (localFields before) (localFields after)
+        then checkGraphSnapshot Nothing spec choice deps
+        else ioReturn False
+
+-- Left is always terminal, including release/close and publication errors.
+-- Only a successful lock bracket can return a retryable observation.
+data StepResult a = StepDone a | StepInputsChanged String | StepOrdinary
+
+-- The installer and both checks under P/Q have to agree on the same
+-- pair. If that proof is lost during preparation, never seal this step.
+snapshotChanged receipt message = case receipt of
+  Nothing -> StepInputsChanged message
+  Just _ -> StepOrdinary
+
+withSnapshotLocks ::
+  forall a.
+  OutputGuard ->
+  StoreScope ->
+  PlanSnapshot ->
+  Step ->
+  ExpectedInputs ->
+  Maybe Crate.BuiltinInstallReceipt ->
+  (LockedStore -> IO (Either String (StepResult a))) ->
+  IO (Either String (StepResult a))
+withSnapshotLocks guard (StoreScope _ scoped) plan (Step file output) expected@(ExpectedInputs _ (LocalInputs spec _ _ prefix _ _ _ _) _ deps) receipt use = do
+  let directory = Query.cachePath (specCache spec)
+      inputs = append (file : snapshotFiles plan) (append (map snd (Crate.specSources spec)) (dependencyPaths deps))
+  created <- Host.mkdirNative [directory]
+  if not created
+    then ioReturn (Left "cannot create query graph cache directory")
+    else
+      withOutputLock
+        guard
+        output
+        inputs
+        ( \target ->
+            if not (eqString target prefix)
+              then ioReturn (Right (snapshotChanged receipt "crate output parent changed"))
+              else
+                withGraphLock
+                  guard
+                  directory
+                  inputs
+                  prefix
+                  ( \parent -> do
+                      current <- currentSnapshot guard plan expected
+                      if current then use (LockedStore (scoped inputs) prefix parent) else ioReturn (Right (snapshotChanged receipt "checked inputs changed while waiting for publication"))
+                  )
+        )
+
+-- Only this projection survives the bracket. A corrupt or stale generation
+-- returns to the caller *after* both locks have been released.
+tryCheckedReuse guard store@(StoreScope (GenerationStore resolve _ _ _ notify) _) plan rules meter state@(CheckedPlan session _ verified red) step local@(LocalInputs spec _ _ prefix _ _ _ _) = do
+  candidate <- resolve rules local
+  let fallback reason = do
+        work <- admissionWork meter
+        notify prefix reason (RunCosts (Just work) Nothing Nothing Nothing Nothing Nothing)
+        ioReturn (Right (StepDone Nothing))
+      failed err = case err of
+        OutputFailure message -> ioReturn (Left message)
+        Corrupt message -> fallback ("Damaged " ++ message)
+  case candidate of
+    Miss NotSupported -> fallback "NotSupported"
+    Miss _ -> fallback "Miss"
+    Damaged err -> failed err
+    Hit (Candidate pin choice deps targets) -> do
+      observed <- AP.attempt (resolveGraph targets meter state spec choice deps)
+      case observed of
+        Left message -> failed (OutputFailure message)
+        Right Nothing -> fallback "ChangedInputs"
+        Right (Just admitted) -> do
+          let expected = ExpectedInputs rules local choice deps
+          decision <-
+            withSnapshotLocks
+              guard
+              store
+              plan
+              step
+              expected
+              Nothing
+              ( \locked ->
+                  ioBind (withGeneration locked expected pin verifiedReceipt) (\result -> ioReturn (Right (StepDone result)))
+              )
+          case decision of
+            Left message -> ioReturn (Left message)
+            Right StepOrdinary -> ioReturn (Right StepOrdinary)
+            Right (StepInputsChanged message) -> ioReturn (Right (StepInputsChanged message))
+            Right (StepDone (Miss _)) -> fallback "Miss"
+            Right (StepDone (Damaged err)) -> failed err
+            Right (StepDone (Hit (row, retained, restored))) -> do
+              work <- admissionWork meter
+              let skipped = Just (Work 0 0)
+                  receipts = M.insert compareString (rowPath row) row verified
+              notify prefix "Hit" (RunCosts (Just work) skipped skipped skipped (Just retained) (Just restored))
+              ioReturn (Right (StepDone (Just (CheckedPlan session admitted receipts red))))
+
+verifiedReceipt (VerifiedPair _ _ row _ retained restored) = ioReturn (row, retained, restored)
+
+-- A newly parsed source must be byte-for-byte the source we observed.
+-- Reopening a source after checking, without this comparison, can sign
+-- the wrong inputs when a writer does A -> B -> A.
+sameStamps inputs stamps =
+  let stamp (Crate.SourceInput value _ _) = value
+      equal (Crate.SourceStamp name path actual hash) (Crate.SourceStamp n p a h) =
+        eqString name n && eqString path p && eqString actual a && eqString hash h
+   in eqList equal (map stamp inputs) stamps
+
+-- Explicit interfaces are complete inputs by themselves. For an implicit
+-- installation, feed the lock holder's canonical metadata path to the
+-- graph loader. The original spelling stays in the raw spec observation.
+checkedPrelude install slot load spec sources rows =
+  let supplied path = do
+        loaded <- Crate.loadWithBuiltin load spec path
+        ioReturn (mapEither (\pair -> StepDone (pair, Nothing)) loaded)
+   in if not (Crate.needsBuiltin (Crate.specMode spec) sources)
+        then ioReturn (Right (StepDone ((spec, rows), Nothing)))
+        else case Crate.builtinProvider fst rows of
+          Just (path, _) -> supplied path
+          Nothing -> do
+            installed <- install (Crate.specPrelude spec)
+            case installed of
+              Left message -> ioReturn (Left message)
+              Right Nothing -> ioReturn (Right StepOrdinary)
+              Right receipt@(Just (Crate.BuiltinInstallReceipt path size digest _ _ _)) -> do
+                loaded <- Crate.loadWithBuiltin load spec path
+                snapshot <- stToIO (readSTArray slot 0)
+                ioReturn
+                  ( Right
+                      ( case (loaded, M.lookup compareString path snapshot) of
+                          (Right pair, Just (Admission _ _ (DependencyInput _ _ _ file n hash _))) ->
+                            if eqString path file && size == n && eqString digest hash then StepDone (pair, receipt) else StepOrdinary
+                          _ -> StepOrdinary
+                      )
+                  )
+
+-- Require the row actually admitted for compilation and the subsequent
+-- physical observation to match the installer. currentSnapshot repeats
+-- the same path, length and digest comparisons under both locks.
+acceptedBuiltin receipt (DependencyInputs origin direct closure) =
+  case (receipt, origin, direct) of
+    (Nothing, NoBuiltin, _) -> True
+    (Nothing, ProvidedBuiltin, _) -> True
+    (Just (Crate.BuiltinInstallReceipt ci ni hi co no ho), InstalledBuiltin object size digest, (_, first) : _) ->
+      eqString object co
+        && size
+        == no
+        && eqString digest ho
+        && eqString first ci
+        && case find (\row -> eqString ci (rowPath row)) closure of
+          Just (DependencyInput _ _ _ _ n hash _) ->
+            n == ni && eqString hash hi
+          Nothing -> False
+    _ -> False
+
+-- This is the sole producer of CheckedPublication. Use the actual checked
+-- snapshot (including the provider chosen by the compiler's installer).
+-- No install, recursive preparation or dependency load runs inside P/Q.
+compileCheckedRed guard store@(StoreScope (GenerationStore _ _ _ _ notify) _) plan rules@(ObservationRules compiler _ _ _) meter (CheckedPlan session (Admissions previous) verified red) install step local@(LocalInputs spec _ _ prefix _ _ _ inputs) = do
+  slot <- stToIO (newSTArray 1 previous)
+  let load done = Artifact.loadGraphContractRows Nothing (readAdmission (timedAdmission meter) slot) [] done
+      maker = case session of
+        FreshSession -> Artifact.makeOpenObject
+        RetainedSession _ _ _ receipts -> makeRetainedObject receipts
+      commit expected receipt locked updated rows prepared =
+        checkCrateGroups
+          maker
+          QueryGraph.beginMemory
+          compiler
+          False
+          updated
+          rows
+          prepared
+          ( \object report graph _ _ -> do
+              let identity = specIdentity updated
+                  semantic = Artifact.semanticFingerprint (Artifact.objectInterface object)
+                  basis = reportBasis identity semantic report
+                  publication = CheckedPublication expected object basis (Query.reportJSON identity semantic report) graph
+              stable <- currentSnapshot guard plan expected
+              if not stable
+                then ioReturn (Right (snapshotChanged receipt "checked inputs changed during compilation"))
+                else do
+                  result <- publishGeneration locked publication
+                  ioReturn
+                    ( case result of
+                        Left (Corrupt message) -> Left message
+                        Left (OutputFailure message) -> Left message
+                        Right _ -> Right (StepDone ())
+                    )
+          )
+  loaded <- Crate.loadDecodedSpec True (load []) spec
+  case loaded of
+    Left message -> ioReturn (Left message)
+    Right (_, _, _, Nothing) -> ioReturn (Right StepOrdinary)
+    Right (parsed, sources, interfaces, Just stamps) ->
+      if not (sameStamps inputs stamps)
+        then ioReturn (Right (StepInputsChanged "checked sources changed during preparation"))
+        else do
+          dependencies <- checkedPrelude install slot (load interfaces) parsed sources interfaces
+          case dependencies of
+            Left message -> ioReturn (Left message)
+            Right StepOrdinary -> ioReturn (Right StepOrdinary)
+            Right (StepInputsChanged message) -> ioReturn (Right (StepInputsChanged message))
+            Right (StepDone ((packageSpec, rows), receipt)) ->
+              case do
+                choice <- sourceChoice spec sources
+                updated <- Crate.bindSourceEntry packageSpec sources
+                prepared <- Crate.prepareFileCrate preparedFileCrate updated (Artifact.contractInterfaces rows) sources
+                Right (updated, choice, prepared) of
+                Left message -> ioReturn (Left message)
+                Right (updated, choice, prepared) -> do
+                  snapshot <- stToIO (readSTArray slot 0)
+                  observed <- observeGraphUsing (timedAdmission meter) (Admissions snapshot) spec choice
+                  case observed of
+                    Left _ -> ioReturn (Right StepOrdinary)
+                    Right (deps@(DependencyInputs _ direct closure), next) -> do
+                      let matches row = case M.lookup compareString (rowPath row) snapshot of
+                            Just (Admission _ _ original) -> sameRow row original
+                            Nothing -> False
+                          expected = ExpectedInputs rules local choice deps
+                      if not (acceptedBuiltin receipt deps && eqList eqString (map snd direct) (specDependencies updated) && eqList eqString (map rowPath closure) (map fst rows) && all matches closure)
+                        then ioReturn (Right (snapshotChanged receipt "checked dependencies changed during preparation"))
+                        else do
+                          result <- withSnapshotLocks guard store plan step expected receipt (\locked -> commit expected receipt locked updated rows prepared)
+                          case result of
+                            Left message -> ioReturn (Left (displayCrateError updated rows sources prepared message))
+                            Right StepOrdinary -> ioReturn (Right StepOrdinary)
+                            Right (StepInputsChanged message) -> ioReturn (Right (StepInputsChanged message))
+                            Right (StepDone ()) -> do
+                              work <- admissionWork meter
+                              notify prefix "NeedRed" (RunCosts (Just work) Nothing Nothing Nothing Nothing Nothing)
+                              ioReturn (Right (StepDone (CheckedPlan session next verified ((prefix ++ ".mlfci") : red))))
+
+-- A preflight miss defers just this step to the ordinary reader. It
+-- owns source error precedence, directory creation and the same guard.
+ordinaryStep guard (StoreScope (GenerationStore _ _ _ _ notify) _) snapshot install (CheckedPlan session prior verified red) step@(Step _ prefix) = do
+  stable <- samePlan snapshot
+  if not stable
+    then ioReturn (Left "crate plan changed during compilation")
+    else do
+      result <- requireProduct (compileStep guard CheckOnly Incremental session False install step)
+      case result of
+        Left message -> ioReturn (Left message)
+        Right compiled -> do
+          path <- canonicalPath (prefix ++ ".mlfci")
+          next <- recordCompiled False session path compiled
+          notify prefix "NeedRed" (RunCosts Nothing Nothing Nothing Nothing Nothing Nothing)
+          ioReturn (Right (CheckedPlan next prior verified (path : red)))
+
+checkedEntries guard store snapshot rules installers state entries =
+  checkedAttempt guard store snapshot rules installers state entries True
+
+checkedAttempt guard store snapshot rules installers@(install, checked) state entries retry = case entries of
+  [] -> ioReturn (Right ())
+  step@(Step file prefix) : rest -> do
+    local <- observeLocalGuarded guard file prefix
+    next <- case local of
+      Left _ -> ioReturn (Right StepOrdinary)
+      -- Preserve the ordinary reader's source-error precedence. Never
+      -- submit a NUL-bearing cache or Prelude path to a storage probe.
+      Right observed@(LocalInputs spec _ _ _ _ _ _ _) ->
+        if Host.hasNul (Query.cachePath (specCache spec)) 0 || Host.hasNul (Crate.specPrelude spec) 0
+          then ioReturn (Right StepOrdinary)
+          else do
+            meter <- newIntArray 2 0
+            result <- tryCheckedReuse guard store snapshot rules meter state step observed
+            case result of
+              Left message -> ioReturn (Left message)
+              Right StepOrdinary -> ioReturn (Right StepOrdinary)
+              Right (StepInputsChanged message) -> ioReturn (Right (StepInputsChanged message))
+              Right (StepDone (Just reused)) -> ioReturn (Right (StepDone reused))
+              Right (StepDone Nothing) -> compileCheckedRed guard store snapshot rules meter state checked step observed
+    let advance current = checkedEntries guard store snapshot rules installers current rest
+    case next of
+      Left message -> ioReturn (Left message)
+      Right (StepDone current) -> advance current
+      Right StepOrdinary -> do
+        ordinary <- ordinaryStep guard store snapshot install state step
+        case ordinary of
+          Left message -> ioReturn (Left message)
+          Right current -> advance current
+      Right (StepInputsChanged message) ->
+        if retry
+          then checkedAttempt guard store snapshot rules installers state entries False
+          else ioReturn (Left message)
+
+checkedSteps plan root = case plan of
+  Nothing -> ioReturn (Right (NoPlan, [root]))
+  Just name -> do
+    contents <- readPlanText name
+    case contents of
+      Left message -> ioReturn (Left message)
+      Right text -> do
+        path <- canonicalPath name
+        digest <- Query.sourceInputHash text
+        ioReturn (mapEither (\entries -> (PlanSnapshot name path digest (map (\(Step f _) -> f) (snoc entries root)), snoc entries root)) (planEntries text))
+
+-- Nothing returns the command to the caller's ordinary installation
+-- policy. Once selected, even a one-step fallback uses the internal
+-- installer. No arbitrary callback can be bypassed by a cache hit.
+tryCheckedCommand ::
+  String ->
+  IncrementalMode ->
+  Bool ->
+  Maybe String ->
+  String ->
+  String ->
+  IO (Maybe (Either String ()))
+tryCheckedCommand builtin = selectCheckedCommand builtin Nothing
+
+-- No callback, witness, mutable buffer or receipt crosses this boundary.
+-- Only the two opened octet sequences and the source identity can affect
+-- installation, and all three participate in the observation key.
+tryCheckedCommandWithImages ::
+  String ->
+  (String, String) ->
+  (String, String) ->
+  IncrementalMode ->
+  Bool ->
+  Maybe String ->
+  String ->
+  String ->
+  IO (Maybe (Either String ()))
+tryCheckedCommandWithImages builtin ci co = selectCheckedCommand builtin (Just (ci, co))
+
+-- Admit both bounded encodings before either can be written. The object
+-- decoder requires sameAdmittedInterface and the object fingerprint.
+-- prepareObject reconstructs the witness and runs checkCompilerPrelude.
+-- No decode or re-encoding is needed for a managed hit.
+admitCheckedImages builtin ci co = do
+  decoded <- Artifact.decodeInterfaceBytes ci
+  case decoded of
+    Left message -> ioReturn (Left message)
+    Right iface -> do
+      body <- Storage.decode 4 co
+      ioReturn
+        ( do
+            graph <- body
+            object <- Artifact.decodeBinaryObject iface graph
+            _ <- Builtin.prepareObject builtin object
+            Right iface
+        )
+
+checkedInstallers builtin images = case images of
+  Nothing -> ioReturn (Right ("checked/ordinary-prelude-v2", (Crate.ensureBuiltin, Crate.installCheckedPrelude)))
+  Just (metadata, object) -> do
+    first <- Literal.openCompilerImage metadata
+    second <- Literal.openCompilerImage object
+    case (first, second) of
+      (Right ci, Right co) -> do
+        ni <- lengthByteArray ci
+        no <- lengthByteArray co
+        hi <- byteArrayDigest ci
+        ho <- byteArrayDigest co
+        -- Cache only the admission of the two private, immutable images
+        -- for this command. A partial pair can require both installers.
+        -- File observations and lock-protected receipts are never cached.
+        slot <- stToIO (newSTArray 1 Nothing)
+        let configuration = "checked/compiler-prelude-v2:" ++ showInt ni ++ ":" ++ hi ++ ":" ++ showInt no ++ ":" ++ ho
+            admit = do
+              saved <- stToIO (readSTArray slot 0)
+              case saved of
+                Just iface -> ioReturn (Right iface)
+                Nothing -> do
+                  checked <- admitCheckedImages builtin ci co
+                  case checked of
+                    Left message -> ioReturn (Left message)
+                    Right iface -> do
+                      stToIO (writeSTArray slot 0 (Just iface))
+                      ioReturn (Right iface)
+            repair prefix = do
+              checked <- admit
+              case checked of
+                Left message -> ioReturn (Left message)
+                Right iface -> Crate.ensureBuiltinMatching iface prefix (Right (ci, co))
+            install prefix = do
+              checked <- admit
+              case checked of
+                Left message -> ioReturn (Left message)
+                Right _ -> Crate.installCheckedImages ci co prefix
+        ioReturn
+          ( do
+              ensure (Query.validSourceContextDigest hi && Query.validSourceContextDigest ho) "invalid compiler Prelude digest"
+              Right (configuration, (repair, install))
+          )
+      (Left message, _) -> ioReturn (Left message)
+      (_, Left message) -> ioReturn (Left message)
+
+selectCheckedCommand builtin images mode verify plan file prefix =
+  if isNonIncremental mode || verify
+    then ioReturn Nothing
+    else do
+      selected <- discoverAuthority
+      case selected of
+        Nothing -> ioReturn Nothing
+        Just authority -> do
+          policy <- reusePolicy mode verify
+          case policy of
+            Ordinary -> ioReturn Nothing
+            TryGeneration -> ioBind (selectedSteps authority) (\value -> ioReturn (Just value))
+  where
+    selectedSteps authority = do
+      decoded <- checkedSteps plan (Step file prefix)
+      case decoded of
+        Left message -> ioReturn (Left message)
+        Right (snapshot, steps) ->
+          prepareOutputs
+            mode
+            (map (\(Step _ output) -> output) steps)
+            []
+            ( \guard -> do
+                session <- newRetainedSessionFor (snapshotFiles snapshot)
+                selected <- checkedInstallers builtin images
+                case selected of
+                  Left message -> ioReturn (Left message)
+                  Right (configuration, installers) -> do
+                    rules <- observationRules session builtin configuration
+                    case rules of
+                      Left message -> ioReturn (Left message)
+                      Right inputs -> withGenerationScope authority guard snapshot (\store -> checkedEntries guard store snapshot inputs installers (CheckedPlan session emptyAdmissions M.empty []) steps)
+            )
+
 -- Only paths cross a step boundary. A plan is decoded once before any
 -- checked writer runs, including when the root emits native code.
 -- All public locks, checked destinations and post-compile writers are
 -- known up front. Private lock names become known as specs are loaded.
 -- Keep only their names, never a handle or a snapshot of file identity.
-data OutputGuard = OutputGuard [String] [String] [String] (Maybe (STArray IOWorld [String]))
+data OutputGuard = OutputGuard (Maybe Bool) [String] [String] [String] (Maybe (STArray IOWorld [String]))
 
-noOutputs = OutputGuard [] [] [] Nothing
+noOutputs = OutputGuard Nothing [] [] [] Nothing
+
+-- The executable's platform is constant across a plan. Standalone
+-- helpers without a prepared plan retain the original query.
+guardWindows (OutputGuard platform _ _ _ _) = case platform of
+  Just windows -> ioReturn windows
+  Nothing -> outputWindows
 
 resolvedQs :: Maybe (STArray IOWorld [String]) -> IO [String]
 resolvedQs Nothing = ioReturn []
@@ -423,8 +1609,7 @@ runCheckedFile ::
   String ->
   IO (Either String ())
 runCheckedFile mode verifyAll install file prefix = do
-  policy <- reusePolicy mode verifyAll
-  result <- compileStep noOutputs (CheckOnly policy) mode freshSession verifyAll install (Step file prefix)
+  result <- compileStep noOutputs CheckOnly mode freshSession verifyAll install (Step file prefix)
   ioReturn (mapEither (\_ -> ()) result)
 
 runCheckedPlan ::
@@ -436,12 +1621,11 @@ runCheckedPlan ::
   String ->
   IO (Either String ())
 runCheckedPlan mode verifyAll install plan file prefix = do
-  policy <- reusePolicy mode verifyAll
-  loaded <- loadPlanWithPolicy (CheckOnly policy) mode False verifyAll install plan [prefix] []
+  loaded <- loadPlanWithPolicy CheckOnly mode False verifyAll install plan [prefix] []
   case loaded of
     Left message -> ioReturn (Left message)
     Right (session, guard) -> do
-      result <- compileStep guard (CheckOnly policy) mode session verifyAll install (Step file prefix)
+      result <- compileStep guard CheckOnly mode session verifyAll install (Step file prefix)
       ioReturn (mapEither (\_ -> ()) result)
 
 -- This opt-in command never imports a caller's retained session or exposes
@@ -523,13 +1707,15 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
             )
 
 readPlanEntries :: String -> IO (Either String [Step])
-readPlanEntries path = do
+readPlanEntries path = ioBind (readPlanText path) (\text -> ioReturn (bindEither text planEntries))
+
+readPlanText path = do
   present <- fileExists path
   if not present
     then ioReturn (Left ("crate plan does not exist: " ++ path))
     else do
       contents <- readFile path
-      ioReturn (planEntries contents)
+      ioReturn (Right contents)
 
 planEntries contents = do
   fields <- Separate.unpack contents
@@ -689,6 +1875,11 @@ compileSourcesRetainedUsingPlanWithMode readPins guard mode paths makeObject pla
               Right (HeaderOnly header) -> ioReturn (Right (HeaderOnly header))
               Right (Produced (object, metadata, compiler)) -> ioReturn (Right (Produced (CompiledCrate object rows metadata compiler M.empty (map snd (Crate.specSources spec)))))
 
+displayCrateError updated rows sources prepared message =
+  let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) (Artifact.contractInterfaces rows) sources (fileModules prepared)
+      diagnostics = M.union compareString (M.map (Modules.displayNames names) (fileNames prepared)) names
+   in Modules.displayNames diagnostics message
+
 data QueryStorage = MemoryQueries | FileQueries String | DefaultFileQueries String
 
 data SourceRoot = SourceRoot Artifact.CrateObject (Map String String) (Map String String) Modules.Names
@@ -834,7 +2025,8 @@ requestLock path =
         then ioReturn (Just (readInt field))
         else ioReturn Nothing
 
--- A successful acquisition has one owner. Close once, including on Left.
+-- One owner closes on normal return, Left and catchable IOErrors.
+-- Fatal HostError and process termination are outside catchIOError.
 -- An inner cleanup error must still return through the outer cleanup.
 withHeldLock :: forall a. Int -> (String -> String) -> IO (Either String a) -> IO (Either String a)
 withHeldLock lock storageError action = do
@@ -863,30 +2055,16 @@ runLockedQueries begin lock planInputs storageError use =
           else ioReturn (Left (storageError "cannot fingerprint query graph compiler"))
     )
 
--- Only split at native separators. Keep the trailing separator of the
--- parent, including /, drive roots and UNC shares. Never realpath a
--- not-yet-created PREFIX or replace its last component with a link target.
 outputParts :: Bool -> String -> Either String (String, String)
 outputParts windows path =
-  let size = stringLength path
-      start :: Int -> Int
-      start i =
-        if i == 0
-          then 0
-          else
-            let c = stringCodeAt path (i - 1)
-             in if c == 47 || (windows && c == 92) then i else start (i - 1)
-      driveRelative = windows && size >= 2 && stringCodeAt path 1 == 58 && start size == 0
-      at = if driveRelative then 2 else start size
-      leaf = stringSlice path at (size - at)
-      parent = if at == 0 then "." else if driveRelative then stringSlice path 0 2 ++ "." else stringSlice path 0 at
-   in do
-        ensure (not (Host.hasNul path 0)) "file path contains NUL"
-        ensure (not (elem eqString leaf ["", ".", ".."])) "invalid crate output prefix"
-        -- Win32 strips trailing dots/spaces and interprets colons as streams.
-        let lastCode = stringCodeAt leaf (stringLength leaf - 1)
-        ensure (not windows || (lastCode /= 32 && lastCode /= 46 && not (any (\i -> stringCodeAt leaf i == 58) (range 0 (stringLength leaf - 1))))) "invalid crate output prefix"
-        Right (parent, leaf)
+  case Crate.hostPathParts windows path of
+    (parent, leaf) -> do
+      ensure (not (Host.hasNul path 0)) "file path contains NUL"
+      ensure (not (elem eqString leaf ["", ".", ".."])) "invalid crate output prefix"
+      -- Win32 strips trailing dots/spaces and interprets colons as streams.
+      let lastCode = stringCodeAt leaf (stringLength leaf - 1)
+      ensure (not windows || (lastCode /= 32 && lastCode /= 46 && not (any (\i -> stringCodeAt leaf i == 58) (range 0 (stringLength leaf - 1))))) "invalid crate output prefix"
+      Right (parent, leaf)
 
 childPath :: String -> String -> String
 childPath parent leaf =
@@ -914,9 +2092,7 @@ overlapsInput windows names existing paths =
    in visit paths
 
 outputWindows :: IO Bool
-outputWindows = do
-  executable <- getExecutablePath
-  ioReturn (Host.driveRoot executable || Host.uncRoot executable)
+outputWindows = Crate.hostWindows
 
 -- Realpath the parent of a cold output, without turning a POSIX
 -- backslash into a separator. Keep the spelling for the actual write.
@@ -981,11 +2157,6 @@ apartFrom :: [String] -> [String] -> IO Bool
 apartFrom [] _ = ioReturn True
 apartFrom _ [] = ioReturn True
 apartFrom left right = do
-  let visit remaining paths = case remaining of
-        [] -> ioReturn True
-        lock : rest -> do
-          distinct <- mapM (differentFiles lock) paths
-          if all id distinct then visit rest paths else ioReturn False
   first <- existingPaths left
   case first of
     Left _ -> ioReturn False
@@ -995,7 +2166,13 @@ apartFrom left right = do
       case second of
         Left _ -> ioReturn False
         Right [] -> ioReturn True
-        Right paths -> visit files paths
+        Right paths -> distinctFiles files paths
+
+distinctFiles files paths = case files of
+  [] -> ioReturn True
+  file : rest -> do
+    distinct <- mapM (differentFiles file) paths
+    if all id distinct then distinctFiles rest paths else ioReturn False
 
 -- Use canonical parents even for relative destinations whose final
 -- component does not exist yet. Check physical aliases independently.
@@ -1022,9 +2199,9 @@ reservedOutput :: Either String ()
 reservedOutput = Left "native object output would replace a compilation input or report (reserved crate lock)"
 
 checkOutputs :: OutputGuard -> IO (Either String ())
-checkOutputs (OutputGuard _ _ [] _) = ioReturn (Right ())
-checkOutputs (OutputGuard locks reservedChecked outputs slot) = do
-  windows <- outputWindows
+checkOutputs (OutputGuard _ _ _ [] _) = ioReturn (Right ())
+checkOutputs guard@(OutputGuard _ locks reservedChecked outputs slot) = do
+  windows <- guardWindows guard
   qs <- resolvedQs slot
   distinct <- distinctTargets windows outputs (append qs (append locks reservedChecked))
   ioReturn (if distinct then Right () else reservedOutput)
@@ -1040,7 +2217,7 @@ prepareOutputs mode prefixes outputs use = do
           reservedChecked = uniquePaths (concatMap checkedFiles allPrefixes)
           paths = uniquePaths (concatMap (\p -> if eqString p "" then [] else [p, p ++ ".new"]) outputs)
       slot <- if isNonIncremental mode then ioReturn Nothing else ioBind (stToIO (newSTArray 1 [])) (\s -> ioReturn (Just s))
-      let guard = OutputGuard locks reservedChecked paths slot
+      let guard = OutputGuard (Just windows) locks reservedChecked paths slot
       -- Different steps may intentionally recompile the same prefix.
       separate <- case allPrefixes of
         _ : _ : _ -> distinctTargets windows locks reservedChecked
@@ -1066,8 +2243,8 @@ emptyLock path = do
 -- Like the builtin installer this assumes cooperating writers, stable
 -- directories and dedicated lock files (no hostile path substitution).
 withOutputLock :: forall a. OutputGuard -> String -> [String] -> (String -> IO (Either String a)) -> IO (Either String a)
-withOutputLock (OutputGuard locks _ outputs slot) prefix inputs use = do
-  windows <- outputWindows
+withOutputLock guard@(OutputGuard _ locks _ outputs slot) prefix inputs use = do
+  windows <- guardWindows guard
   case outputParts windows prefix of
     Left message -> ioReturn (Left message)
     Right (parent, leaf) -> do
@@ -1197,9 +2374,10 @@ compileGraphSourcesWithMode readPins guard mode inputs makeObject planInputs ver
                     )
           )
 
-withCheckedDirectory (OutputGuard locks reservedChecked outputs slot) directory inputs prefix planInputs use = do
+withGraphLock :: forall a. OutputGuard -> String -> [String] -> String -> (String -> IO (Either String a)) -> IO (Either String a)
+withGraphLock guard@(OutputGuard _ locks reservedChecked outputs slot) directory inputs prefix use = do
   parent <- canonicalPath directory
-  windows <- outputWindows
+  windows <- guardWindows guard
   let path = childPath parent ".lock"
       allCheckedFiles = if null reservedChecked then checkedFiles prefix else reservedChecked
       writers = append outputs allCheckedFiles
@@ -1221,64 +2399,67 @@ withCheckedDirectory (OutputGuard locks reservedChecked outputs slot) directory 
   case acquired of
     Nothing -> ioReturn unavailable
     Just lock ->
-      runLockedQueries
-        parent
+      withHeldLock
         lock
-        planInputs
         id
-        ( \current compiler -> do
-            -- A writer alias can appear while waiting for Q. Recheck
-            -- inside withHeldLock, before opening the graph or publishing.
+        ( do
             distinct <- apartFrom [path] writers
-            resolved <- canonicalPath directory
-            if not (distinct && eqString current resolved)
+            current <- canonicalPath directory
+            if not (distinct && eqString current parent)
               then ioReturn unavailable
               else do
                 rememberQ slot path
-                use current compiler
+                use parent
         )
 
 compileGraphSources guard directory inputs makeObject planInputs verify spec interfaces prepared prefix =
-  withCheckedDirectory
+  withGraphLock
     guard
     directory
     inputs
     prefix
-    planInputs
-    ( \_ compiler ->
-        checkCrateGroups
-          makeObject
-          (CrateGraph.openFileQueries directory)
-          compiler
-          verify
-          spec
-          interfaces
-          prepared
-          ( \object report session statistics outputStarted -> do
-              written <- case planInputs of
-                Nothing -> do
-                  result <- Artifact.writeObjectEither prefix object
-                  ioReturn (mapEither (\_ -> Nothing) result)
-                Just _ -> do
-                  result <- Artifact.writeOpenObjectRetaining prefix object
-                  ioReturn (mapEither Just result)
-              case written of
-                Left message -> ioReturn (Left message)
-                Right metadata -> do
-                  writeFile
-                    (prefix ++ ".queries")
-                    ( Query.reportJSON
-                        (specIdentity spec)
-                        (Artifact.semanticFingerprint (Artifact.objectInterface object))
-                        report
-                    )
-                  QueryGraph.elapsed statistics 4 outputStarted
-                  publishStarted <- QueryGraph.clock statistics
-                  published <- finishCheckedPublish session
-                  QueryGraph.elapsed statistics 5 publishStarted
-                  QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
-                  ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
-          )
+    ( \_ -> do
+        image <- case planInputs of
+          Nothing -> compilerImageDigest
+          Just (PlanInputs digest _ _) -> if eqString digest "" then compilerImageDigest else ioReturn digest
+        if not (Query.validSourceContextDigest image)
+          then ioReturn (Left "cannot fingerprint query graph compiler")
+          else do
+            let begin = CrateGraph.openFileQueries directory
+                compiler = image
+            checkCrateGroups
+              makeObject
+              begin
+              compiler
+              verify
+              spec
+              interfaces
+              prepared
+              ( \object report session statistics outputStarted -> do
+                  written <- case planInputs of
+                    Nothing -> do
+                      result <- Artifact.writeObjectEither prefix object
+                      ioReturn (mapEither (\_ -> Nothing) result)
+                    Just _ -> do
+                      result <- Artifact.writeOpenObjectRetaining prefix object
+                      ioReturn (mapEither Just result)
+                  case written of
+                    Left message -> ioReturn (Left message)
+                    Right metadata -> do
+                      writeFile
+                        (prefix ++ ".queries")
+                        ( Query.reportJSON
+                            (specIdentity spec)
+                            (Artifact.semanticFingerprint (Artifact.objectInterface object))
+                            report
+                        )
+                      QueryGraph.elapsed statistics 4 outputStarted
+                      publishStarted <- QueryGraph.clock statistics
+                      published <- finishCheckedPublish session
+                      QueryGraph.elapsed statistics 5 publishStarted
+                      QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
+                      ioReturn (mapEither (\_ -> (object, metadata, compiler)) published)
+              )
     )
 
 auditPlanRoute crate input = case input of
@@ -1637,25 +2818,7 @@ compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 compileSpecFileRetainedInPlan inputs verifyAll install file prefix =
   requireProduct (compileSpecFileRetainedForWithMode noOutputs ForEmit Incremental [] Artifact.makeOpenObject (Just inputs) verifyAll install (Step file prefix))
 
-loadStepInputs ::
-  forall a.
-  StepPolicy ->
-  Step ->
-  ([String] -> IO (Either String a)) ->
-  IO (Either String (CrateSpec, [SourceModule], a, Maybe [Crate.SourceStamp]))
-loadStepInputs policy step@(Step file _) load = do
-  decoded <- Crate.readSpec file
-  case decoded of
-    Left message -> ioReturn (Left message)
-    Right input@(Crate.SpecRead spec _) -> do
-      decision <- case policy of
-        CheckOnly TryGeneration -> tryCheckedReuse step input
-        _ -> ioReturn (Right NeedRed)
-      case decision of
-        Left message -> ioReturn (Left message)
-        Right NeedRed -> Crate.loadDecodedSpec False load spec
-
-compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs verifyAll install step@(Step file prefix) =
+compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs verifyAll install (Step file prefix) =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
@@ -1714,7 +2877,10 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
                         ioReturn (mapEither (\_ -> rows) (checkProviderPins published seen))
                in checked
             Nothing -> Artifact.loadGraphWithPreludeContracts (Just prelude) retained
-      loaded <- loadStepInputs policy step (load [] [])
+      decoded <- Crate.readSpec file
+      loaded <- case decoded of
+        Left e -> ioReturn (Left e)
+        Right (Crate.SpecRead spec _) -> Crate.loadDecodedSpec False (load [] []) spec
       case loaded of
         Left message -> ioReturn (Left message)
         Right (spec, sources, interfaces, _) -> do
@@ -3906,11 +5072,11 @@ generationCandidate guard inputs store prefix directory local = do
     then ioReturn (Right Nothing)
     else do
       q <- canonicalPath directory
-      _ <- generationTargets guard inputs prefix q store
+      (_,_,targets) <- generationTargets guard inputs prefix q store
       (_,scanned) <- scanGenerationHead store prefix
       key <- generationDigest local
       let match result = case result of
-            Just (GenerationHead pin _ _ recorded _ _ hint) -> if eqString key recorded then Just (pin,hint) else Nothing
+            Just (GenerationHead pin _ _ recorded _ _ hint) -> if eqString key recorded then Just (pin,hint,targets) else Nothing
             Nothing -> Nothing
       ioReturn (mapEither match scanned)
 
@@ -4089,47 +5255,120 @@ stageGeneration store prefix q local expected hint object groups session report 
 -- can name the internal publication state.
 data SealedGeneration = SealedGeneration String String String Artifact.CrateObject String QueryGraph.Session String
 
--- The caller holds P then Q. Check every new leaf before opening any
--- of them, including the control record used for the final rename.
-generationTargets (OutputGuard locks reserved outputs slot) inputs prefix q store = do
+-- Share only parent observations within a single path check. Never
+-- retain a name or a physical observation across calls or lock waits.
+generationNames windows private protected inputs = do
+  parents <- stToIO (newSTArray 1 M.empty)
+  let resolve path = case outputParts windows path of
+        Left _ -> ioReturn path
+        Right (parent, leaf) -> do
+          known <- stToIO (readSTArray parents 0)
+          let target directory = case directory of
+                Nothing -> path
+                Just dir -> childPath dir leaf
+          case M.lookup compareString parent known of
+            Just directory -> ioReturn (target directory)
+            Nothing -> do
+              present <- directoryExists parent
+              directory <- if present then ioBind (canonicalPath parent) (\dir -> ioReturn (Just dir)) else ioReturn Nothing
+              stToIO (writeSTArray parents 0 (M.insert compareString parent directory known))
+              ioReturn (target directory)
+  names <- mapM resolve private
+  public <- mapM resolve protected
+  sources <- mapM resolve inputs
+  ioReturn (names, public, sources)
+
+-- Compare private pairs and all private-to-public physical aliases.
+-- plainOrAbsent already probed every private leaf. Keep original input
+-- spellings for same-file, including input symlinks.
+generationFiles existing others = case existing of
+  [] -> ioReturn True
+  _ -> do
+    present <- existingPaths others
+    let visit files paths = case files of
+          [] -> ioReturn True
+          file : rest -> do
+            ok <- distinctFiles [file] (append rest paths)
+            if ok then visit rest paths else ioReturn False
+    case present of
+      Left _ -> ioReturn False
+      Right paths -> visit existing paths
+
+-- A candidate can extend this single unlocked check only until it
+-- takes P. It carries no file handles or authority to verify or publish.
+data GenerationInputs = GenerationInputs Bool String [String] [String]
+
+withinGeneration windows base path =
+  let n = stringLength base
+      separator code = code == 47 || (windows && code == 92)
+   in n > 0 && stringLength path >= n && sameTargetName windows base (stringSlice path 0 n)
+        && (stringLength path == n || separator (stringCodeAt base (n - 1)) || separator (stringCodeAt path n))
+
+generationCollision windows names paths = any (\p -> elem (sameTargetName windows) p names) paths
+
+checkGenerationNames windows root names public sources cold = do
+  let inputName (path, target) = do
+        present <- fileExists path
+        if present then canonicalPath path else ioReturn target
+  actual <- mapM inputName (zip sources cold)
+  Transaction.check (not (any (withinGeneration windows root) (append cold (append actual public)))) "checked store must be a dedicated directory"
+  Transaction.check (not (generationCollision windows names (append public actual))) "unsafe checked generation path"
+
+-- All private pairs and known plan paths were checked at discovery.
+-- Add only the new private-to-input comparisons for each live layer.
+protectGenerationInputs (GenerationInputs windows root names existing) paths = case paths of
+  [] -> ioReturn ()
+  _ -> do
+    let sources = uniquePaths paths
+        unsafe = "unsafe checked generation path"
+    Transaction.check (not (any (\p -> Host.hasNul p 0) sources)) unsafe
+    (_,_,cold) <- generationNames windows [] [] sources
+    checkGenerationNames windows root names [] sources cold
+    present <- existingPaths sources
+    separate <- case present of
+      Left _ -> ioReturn False
+      Right files -> distinctFiles existing files
+    Transaction.check separate unsafe
+
+-- Discovery starts a fresh check. Each operation under P then Q also
+-- checks every leaf afresh, including the final control record.
+generationTargets guard@(OutputGuard _ locks reserved outputs slot) inputs prefix q store = do
   controls <- controlFiles store prefix
   images <- imageFiles prefix q
-  windows <- outputWindows
+  windows <- guardWindows guard
   known <- resolvedQs slot
   let private = append controls images
       checked = append (checkedFiles prefix) reserved
       held = (prefix ++ ".lock") : childPath q ".lock" : append known locks
-      protected = append held (append checked outputs)
+      protected = uniquePaths (append held (append checked outputs))
+      sources = uniquePaths inputs
       root = authorityRoot store
-      separator code = code == 47 || (windows && code == 92)
-      within base path =
-        let n = stringLength base
-         in n > 0 && stringLength path >= n && sameTargetName windows base (stringSlice path 0 n)
-              && (stringLength path == n || separator (stringCodeAt base (n - 1)) || separator (stringCodeAt path n))
-      safe paths = case paths of
-        [] -> ioReturn True
-        path : rest -> do
-          ok <- distinctTargets windows [path] rest
-          if ok then safe rest else ioReturn False
+      invalid path = case outputParts windows path of Left _ -> True; Right _ -> False
+      distinct names = case names of
+        [] -> True
+        path : rest -> not (generationCollision windows [path] rest) && distinct rest
+      unsafe = "unsafe checked generation path"
   _ <- AP.need (outputParts windows root)
   _ <- AP.need (outputParts windows q)
-  targets <- mapM (coldTargetPath windows) (append inputs protected)
-  Transaction.check (not (within q root || any (within root) targets)) "checked store must be a dedicated directory"
+  Transaction.check (not (any invalid (append private protected) || any (\p -> Host.hasNul p 0) sources)) unsafe
+  (names, public, cold) <- generationNames windows private protected sources
+  Transaction.check (not (withinGeneration windows q root)) "checked store must be a dedicated directory"
+  checkGenerationNames windows root names public sources cold
   leaves <- mapM plainOrAbsent private
   existing <- AP.need (sequenceEither leaves)
-  separate <- distinctTargets windows private protected
-  distinct <- safe private
-  overlap <- overlapsInput windows private (concat existing) inputs
-  Transaction.check (separate && distinct && not overlap) "unsafe checked generation path"
+  Transaction.check (distinct names) unsafe
+  let files = concat existing
+  separate <- generationFiles files (append public sources)
+  Transaction.check separate unsafe
   case controls of
-    [commit,intent] -> ioReturn (commit,intent)
+    [commit,intent] -> ioReturn (commit,intent,GenerationInputs windows root names files)
     _ -> AP.need (Left "invalid generation control paths")
 
 -- The public CI rename, the trusted commit rename, and the return
 -- from the enclosing locks are three different milestones.
 publishCheckedGeneration guard inputs store prefix q current (SealedGeneration local expected hint object basis session report) =
   AP.attempt (do
-    (commit,intent) <- generationTargets guard inputs prefix q store
+    (commit,intent,_) <- generationTargets guard inputs prefix q store
     (pin,record) <- stageGeneration store prefix q local expected hint object basis session report (replaceSnapshot intent) current
     replaceSnapshot commit record
     ioReturn pin)

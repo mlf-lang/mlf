@@ -28,6 +28,7 @@ module MLF.PreparedCompiler
     verifyBuiltin,
     verifyBuiltinImages,
     installCompilerPrelude,
+    tryCheckedCommand,
     cratePrelude,
     linkCrateFile,
     linkCrateFileProfiled,
@@ -543,27 +544,29 @@ verifyBuiltinImages = case Artifact.builtinPrelude of
                       ioReturn (do _ <- checked; Right ())
                   else ioReturn (Left error)
 
+-- The generator verifies both encodings against fresh preparation above.
+-- Keep this entry closed: no caller-supplied image or installer. The
+-- library opens these immutable fields only after selecting a store.
+tryCheckedCommand =
+  Session.tryCheckedCommandWithImages
+    (Context.inputIdentity Builtin.builtin)
+    Builtin.interfaceOctets
+    Builtin.objectOctets
+
 -- Only the fixed generator's physically verified images enter this route.
 -- The build compares both byte encodings against fresh ordinary preparation.
 -- At runtime a hit requires every byte of both bounded files to match.
 -- Caller-provided witnesses and differing installed formats use full admission.
-installCompilerPrelude prefix =
-  let fallback = \_ -> Crate.ensureBuiltinWith cratePrelude prefix
-   in case prepared of
-        Left _ -> fallback ()
-        Right _ -> do
-          images <- compilerPreludeImages
-          case images of
-            Left _ -> fallback ()
-            Right (iface, body) -> do
-              code <- Query.cacheCommand ["/bin/mkdir", "-p", Crate.parentDirectory prefix]
-              if code /= 0
-                then ioReturn (Left "cannot create shared Prelude directory")
-                else do
-                  lock <- acquireFileLock (prefix ++ ".lock")
-                  result <- installedImages prefix iface body
-                  releaseFileLock lock
-                  case result of { Nothing -> fallback (); Just outcome -> ioReturn outcome }
+installCompilerPrelude = installPreludeUsing (Crate.ensureBuiltinWith cratePrelude) (\_ _ _ metadata -> ioReturn (Right metadata))
+
+installPreludeUsing fallback accept prefix =
+  case prepared of
+    Left _ -> fallback prefix
+    Right _ -> do
+      images <- compilerPreludeImages
+      case images of
+        Left _ -> fallback prefix
+        Right (iface, body) -> Crate.withBuiltinImages fallback accept prefix iface body
 
 compilerPreludeImages = do
   first <- Literal.openCompilerImage Builtin.interfaceOctets
@@ -574,42 +577,6 @@ decodeCompilerImage text =
   if stringLength text > 2796204
     then ioReturn (Left "prepared Prelude binary image exceeds its limit")
     else Storage.decodeBase64 text
-
-installedImages prefix iface body = do
-  let metadata = prefix ++ ".mlfci"; executable = prefix ++ ".mlfco"
-  hasInterface <- fileExists metadata
-  hasObject <- fileExists executable
-  if not hasInterface && not hasObject
-    then do
-      written <- Storage.writeRawAtomic executable body
-      case written of
-        Left message -> ioReturn (Just (Left message))
-        Right () -> do
-          published <- Storage.writeRawAtomic metadata iface
-          ioReturn (Just (mapEither (\_ -> metadata) published))
-    else
-      if not (hasInterface && hasObject)
-        then ioReturn Nothing
-        else do
-          sameInterface <- exactImage metadata iface
-          sameObject <- if sameInterface then exactImage executable body else ioReturn False
-          ioReturn (if sameInterface && sameObject then Just (Right metadata) else Nothing)
-
-exactImage = exactImageProfiled Nothing
-
-exactImageProfiled profile path expected =
-  Host.phaseIO
-    profile
-    "validate_ms"
-    ( do
-        limit <- lengthByteArray expected
-        acquired <- Host.phaseIO profile "read_ms" (readByteFileOrError path limit)
-        case acquired of
-          (message, bytes) ->
-            if eqString message ""
-              then Storage.sameBytes bytes expected
-              else ioReturn False
-    )
 
 -- The fixed literal is independently checked at runtime and both physical
 -- images are verified against fresh preparation by the producer build. A
@@ -685,10 +652,10 @@ admitLinkedPrelude profile metadata iface = do
           ( case images of
               Left _ -> ioReturn False
               Right (header, body) -> do
-                matches <- exactImageProfiled profile metadata header
+                matches <- Crate.exactImageProfiled profile metadata header
                 matchesBody <-
                   if matches
-                    then exactImageProfiled profile (Artifact.objectPath metadata) body
+                    then Crate.exactImageProfiled profile (Artifact.objectPath metadata) body
                     else ioReturn False
                 ioReturn (matchesBody && Artifact.sameAdmittedInterface iface (Context.interface witness))
           )
