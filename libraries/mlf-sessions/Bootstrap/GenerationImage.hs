@@ -94,9 +94,8 @@ pack identity ci co row groups session = do
   graph <- buffer (\h -> putGraph h session)
   frame identity ci co row groups (\h -> putFrame h graph)
 
--- Exact whole-package snapshots have no declaration cache. The tag is
--- inside the separately committed image and the section must end here.
-packModules identity ci co = frame identity ci co "MLF-MODULES-1" "" (\_ -> ioReturn ())
+-- This private module receipt is independent of both public wire formats.
+packModules identity ci co receipt = frame identity ci co "MLF-MODULES-2" receipt (\_ -> ioReturn ())
 
 frame identity ci co row groups finish =
   buffer (\h -> do
@@ -154,5 +153,5 @@ openImage modules identity expected raw = do
   o <- readFrame raw co
   r <- textFrame raw row
   g <- textFrame raw groups
-  check (not modules || (eqString r "MLF-MODULES-1" && eqString g "")) "invalid module generation"
+  check (not modules || (eqString r "MLF-MODULES-2" && not (eqString g ""))) "invalid module generation"
   ioReturn (i,o,r,g)

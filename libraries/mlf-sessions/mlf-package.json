@@ -46,6 +46,7 @@
       "Bootstrap.CrateQuery": "Bootstrap/CrateQuery.hs",
       "Bootstrap.CrateSession": "Bootstrap/CrateSession.hs",
       "Bootstrap.GenerationImage": "Bootstrap/GenerationImage.hs",
+      "Bootstrap.ModuleCut": "Bootstrap/ModuleCut.hs",
       "Bootstrap.NativeCrate": "Bootstrap/NativeCrate.hs",
       "Bootstrap.OutputTransaction": "Bootstrap/OutputTransaction.hs",
       "Bootstrap.PreparedLibraries": "Bootstrap/PreparedLibraries.hs",

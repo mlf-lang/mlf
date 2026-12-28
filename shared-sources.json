@@ -210,6 +210,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ModuleCut",
+      "path": "libraries/mlf-sessions/Bootstrap/ModuleCut.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.Data",
       "path": "libraries/mlf-language-core/Bootstrap/Data.hs",
       "role": "implementation"
