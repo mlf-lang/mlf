@@ -100,12 +100,13 @@ def bad_programs():
         yield HEADER + bytes(program), 'term instruction or operands'
 
 
-def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()):
-    # Use the authenticated host objects, the checked-in runtime and a new
-    # offline project for each native build. Never use an installed fixture.
-    def run(command, *, env=None):
-        subprocess.run(command, cwd=work, env=env, check=True, timeout=1200)
+def run_compiler(work, command, *, env=None):
+    subprocess.run(command, cwd=work, env=env, check=True, timeout=1200)
 
+
+def compile_host(work, receipt, producer, fixture, helpers=()):
+    # Link authenticated host objects. Helpers are private modules in the
+    # new work directory and are built in dependency order.
     directory = receipt.parent
     flags = ['-XHaskell2010', '-package-env', '-', '-clear-package-db', '-global-package-db',
              '-no-user-package-db', '-hide-all-packages', '-O' + producer['optimization'],
@@ -121,13 +122,25 @@ def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()
     runtime = ROOT / 'runtime'
     for src in (ROOT / 'host/ghc/cbits/host.c', runtime / 'mlf_process_supervisor.c'):
         obj = work / (src.stem + '.o')
-        run([producer['cc']['path'], '-O2', '-std=c11', '-I' + str(runtime), '-c', src, '-o', obj])
+        run_compiler(work, [producer['cc']['path'], '-O2', '-std=c11', '-I' + str(runtime), '-c', src, '-o', obj])
         links.append(obj)
     ghc = producer['ghc']['path']
-    run([ghc, '-c', *flags, *build.EXHAUSTIVENESS_FLAGS, '-i', '-i' + str(directory / 'objects'),
-         '-o', 'Main.o', '-ohi', 'Main.hi', fixture])
-    run([ghc, *flags, '-rtsopts=ignoreAll', 'Main.o', *links, '-o', 'host-fixture'])
-    binaries = {'ghc': work / 'host-fixture'}
+    search = ['-i' + str(work)] if helpers else []
+    for source in (*helpers, fixture):
+        name = 'Main' if source == fixture else source.stem
+        run_compiler(work, [ghc, '-c', *flags, *build.EXHAUSTIVENESS_FLAGS, '-i', *search,
+                            '-i' + str(directory / 'objects'), '-o', name + '.o',
+                            '-ohi', name + '.hi', source])
+    run_compiler(work, [ghc, *flags, '-rtsopts=ignoreAll', 'Main.o', *(p.stem + '.o' for p in helpers),
+                        *links, '-o', 'host-fixture'])
+    return work / 'host-fixture'
+
+
+def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()):
+    directory = receipt.parent
+    # Each native build uses its own offline project and the checked-in runtime.
+    runtime = ROOT / 'runtime'
+    binaries = {'ghc': compile_host(work, receipt, producer, fixture)}
     packages = ['mlf-crates', 'mlf-foundation', 'mlf-frontend', 'mlf-language-core', *extra_packages]
     project = {
         'format': 1, 'name': 'term-blocks', 'version': '0.1.0',
@@ -142,11 +155,11 @@ def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()
     # Keep the helper private to this fixture, including on optimizer shards.
     clang = Path(shutil.which('clang')).resolve()
     runner = work / 'mlf-build-runner'
-    run([clang, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror', RUNNER, '-o', runner])
+    run_compiler(work, [clang, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror', RUNNER, '-o', runner])
     native_env = dict(os.environ, MLF_BUILD_RUNNER=str(runner))
     for backend in ('mlf-ncg', 'llvm'):
         product = work / backend
-        run([directory / 'bin/mlfpkg', '--offline', '--locked', '--manifest', manifest,
+        run_compiler(work, [directory / 'bin/mlfpkg', '--offline', '--locked', '--manifest', manifest,
              '--backend=' + backend, '--compiler', directory / 'bin/emlf',
              '--runtime', runtime / 'mlf_runtime.c', '--clang', clang,
              '--cache-dir', work / ('cache-' + backend), '--build-dir', product, '--jobs', '2',

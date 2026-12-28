@@ -155,6 +155,53 @@ object and reports the staging path if recovery fails. A failure during
 cleanup, reporting or unlock after commit can leave a new pair on disk.
 The plan stops on error. Earlier successful steps remain committed.
 
+### Recovering a checked output prefix
+
+The compiler's checked file writers take `PREFIX.lock` before using the
+output pair. They reserve `PREFIX.mlf-txn`, `PREFIX.mlf-next` and
+`PREFIX.mlf-previous` for recovery, including ordinary, verification and
+non-incremental writes. A writer checks these names even when generation
+storage is disabled. It rejects orphaned staging files and conflicting
+snapshots without replacing the public files.
+
+During a managed installation, the transaction records the prefix and
+the sizes and hashes of the old and new files. The object moves first.
+Renaming `.mlf-next` to `.mlfci` commits the public pair even when the
+old and new interfaces have identical bytes. After interruption the next
+writer restores the old object or removes an uncommitted object if the
+interface rename is still pending. Otherwise it keeps the complete pair.
+This assumes cooperating writers, stable directories and atomic renames.
+It covers process interruption. A kill can leave unused scratch directories.
+There is no guarantee of persistence across power loss.
+
+The storage protocol is exercised by the `checked-generations` suite.
+It uses a pre-existing, canonical, dedicated directory selected by
+`MLF_CHECKED_STORE` for trusted records. Keep the directory private and
+stable for all writers to a prefix. The suite invokes the compiler's
+private storage operations in a test build. The command-line driver
+continues to use its existing query path. Setting the variable alone
+does not enable whole-crate reuse.
+
+The publisher holds the output lock and then the query directory lock.
+It builds a fresh in-memory query graph and writes a self-contained image
+to one of two slots per prefix in the query directory. The image contains
+the final index and reachable payloads, the checked pair, its interface
+record and a report basis. Each image and each public file to be backed up
+must fit in 256 MiB. Control records are bounded to 8 MiB. A trusted record
+binds the prefix, query directory, slot, generation, compiler inputs and
+complete image. Neither a v3 `CURRENT` file nor an output transaction
+establishes that binding.
+
+The publisher replaces the intent before installing the public files.
+It replaces the trusted commit only after verifying the pair, report,
+image, intent and current inputs. A mismatch between intent and commit
+prevents reuse. Under the locks, the reader checks the current pin, input
+binding, entire image and remaining public files before restoring missing
+files. Invalid cache contents can require a fresh compilation. File I/O,
+restoration and lock failures terminate the operation. A late error can
+leave a committed pair or record on disk without producing a successful
+result for this invocation.
+
 ## Choosing dependency implementations
 
 For a native executable the builder chooses an implementation for each crate.

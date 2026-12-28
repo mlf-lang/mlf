@@ -110,6 +110,17 @@
       "tools/release/pr-smoke-packages.sh"
     ]
   },
+  "checked-generations": {
+    "kind": "exit",
+    "ids": [
+      "checked-generations/recovery"
+    ],
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_checked_generations.py"
+    ]
+  },
   "contract-context": {
     "command": [
       "python3",
