@@ -870,6 +870,20 @@ def checked_modules(scratch, compiler):
     invoke(*chain_args)
     for name in ('origin', 'relay', 'top'):
         decision(name, 'no-exact-generation')
+
+    # Bare deriving in the guest syntax uses the intrinsic class even
+    # when the source import supplies only Int. The selector stays hidden.
+    shown = spec('shown', dict(Shown='import MLF.Primitive (Int)\ndata Tag = T Int deriving Show'))
+    args = [shown, '-o', work / 'shown']
+    invoke('--no-incremental', '--verify-artifacts', *args, emit='checked-artifacts')
+    reference = {work / ('shown' + ext) for ext in ('.mlfci', '.mlfco')}
+    expected = {path: path.read_bytes() for path in reference}
+    for reason in ('no-exact-generation', 'exact'):
+        invoke(*args)
+        decision('shown', reason)
+        tools.require(all(p.read_bytes() == b for p, b in expected.items()), 'derived Show output')
+    denied = spec('denied', dict(Denied='import MLF.Primitive\nbad = showsPrec'))
+    invoke(denied, '-o', work / 'denied', error=b'name is not in scope: showsPrec\n')
     return {p.name: digest(raw).decode() for p, raw in pairs.items()}
 
 
@@ -1131,9 +1145,17 @@ readDefault = use (3 :: Int)""", ['Api'])
     build('Upper', upper, [*both, (mid, 'Mid')])
     dormant = spec('Dormant', 'dormant', 'hidden :: Int\nhidden = 73\nanswer = 1', exports=' (answer)')
     build('Dormant', dormant)
+    # Only Palette defines a Show instance. Client code using the public
+    # show method in the same package gets no access to the hidden selector.
+    plain = write('plain.emlf', 'module Plain where\nimport MLF.Primitive\nimport Palette (color)\n'
+                  'alpha = show True\nbeta = color\n')
+    palette = spec('Palette', 'palette', 'import MLF.Primitive\ndata Color = Blue | White deriving Show\n'
+                   'color = show Blue', others=[('Plain', plain)])
+    build('Palette', palette)
+    plain.unlink()
     quiet.unlink()
     old = {name: images(name) for name in ('Top', 'Forward', 'Client')}
-    for source in ('api', 'relay', 'mid', 'upper', 'dormant'):
+    for source in ('api', 'relay', 'mid', 'upper', 'dormant', 'palette'):
         for ext in ('.emlf', '.spec'):
             (base / (source + ext)).unlink()
     (base / 'builtin.mlfco').unlink()
@@ -1166,35 +1188,57 @@ readDefault = use (3 :: Int)""", ['Api'])
                       ('Upper', row('Upper', ['Mid'])), ('Dormant', row('Dormant'))],
             b'checked 0 10 2 1 1 2\n')
 
-    # Re-pin the changed object at both levels. A pin or directory failure
-    # cannot satisfy the semantic failures below. Split the one-module pair
-    # at its checker identity and first block boundary, checking the result
-    # against the complete independent encodings.
-    ci, co = images('Dormant')
-    checker = compatibility_identity().encode()
-    header = co.index(checker) + len(checker)
-    view = ci.index(checker) + len(checker)
-    start = co.index(frame(b'fixture-Dormant/0.1.0/library'), header) - 2
-    body = co[start:struct.unpack_from('<Q', co, len(co) - 48)[0]]
-    index = co[header:start]
-    surface = ci[view:struct.unpack_from('<Q', ci, len(ci) - 48)[0]]
-    tools.require(envelope(1, [co[16:header], index, body]) == co and
-                  envelope(2, [ci[16:view], surface]) == ci, 'Dormant block boundaries')
+    # Use the block directory to edit only the intended block. Reconstruct
+    # the complete envelope before editing to check every boundary.
+    def blocks(blob, kind):
+        offset = struct.unpack_from('<Q', blob, len(blob) - 48)[0]
 
-    def edited(tag, rows, part, reason):
-        image = envelope(1, [co[16:header], rows, part])
-        head = ci[16:view].replace(digest(co), digest(image))
-        tools.require(head != ci[16:view], 'unchanged object control')
-        install('Dormant', [envelope(2, [head, surface]), image])
+        def number():
+            nonlocal offset
+            value = shift = 0
+            while True:
+                byte = blob[offset]
+                offset += 1
+                value |= (byte & 127) << shift
+                if byte < 128:
+                    return value
+                shift += 7
+
+        result = []
+        for _ in range(number()):
+            start, length = number(), number()
+            result.append(blob[start:start+length])
+            width = number()
+            offset += width + 32
+        tools.require(envelope(kind, result) == blob, 'object control block boundaries')
+        return result
+
+    def edited(name, tag, block, before, after, reason):
+        ci, co = images(name)
+        parts = blocks(co, 1)
+        views = blocks(ci, 2)
+        tools.require(parts[block].count(before) == 1, f'{name} {tag} edit target')
+        parts[block] = parts[block].replace(before, after)
+        image = envelope(1, parts)
+        # Re-pin at both levels so a stale digest cannot satisfy the test.
+        tools.require(views[0].count(digest(co)) == 1, 'object reference')
+        views[0] = views[0].replace(digest(co), digest(image))
+        install(name, [envelope(2, views), image])
         try:
-            objects(tag, [('Dormant', row('Dormant'))], b'rejected ' + reason + b'\n')
+            objects(tag, [(name, row(name))], b'rejected ' + reason + b'\n')
         finally:
-            install('Dormant', [ci, co])
+            install(name, [ci, co])
 
-    edited('binder', index.replace(b'hidden', b'absent'), body, b'artifact original binder')
+    edited('Dormant', 'binder', 1, b'hidden', b'absent', b'artifact original binder')
     integer = b'XT\x01' + op(77) + struct.pack('<q', 73)
     double = b'XT\x01' + op(78) + struct.pack('<q', 73)
-    edited('private', index, body.replace(integer, double), b'final artifact slot type')
+    edited('Dormant', 'private', 2, integer, double, b'final artifact slot type')
+
+    objects('show', [('Palette', row('Palette'))], b'checked 0 4\n')
+    # In Plain.alpha's two-parameter group, redirect show (20) to the
+    # already indexed showsPrec (15). Keep the Bool instance and body.
+    edited('Palette', 'selector', 1, op(0, 0, 2, 0, 20, 3, 4, 1, 1),
+           op(0, 0, 2, 0, 15, 3, 4, 1, 1), b'artifact original parameter scope')
     for name in ('Api', 'Relay', 'Mid', 'Upper'):
         (base / (name + '.mlfco')).unlink()
 

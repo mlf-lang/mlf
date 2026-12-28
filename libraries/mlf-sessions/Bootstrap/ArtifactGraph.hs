@@ -14,7 +14,7 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
+    Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -390,12 +390,12 @@ admit ::
   (() -> Either String Inputs) -> AP.Pending ->
   IO (Artifact.CrateInterface,Summary,(AA.Package,AT.Budget))
 admit index name co direct providers resolved pending = do
-  let metadata = AP.pendingMetadata pending
+  let metadata@(AP.Metadata _ _ _ _ views) = AP.pendingMetadata pending
   (expected,required) <- checkGraph name direct providers metadata
   inputs@(Inputs layouts reach entry projection scopes blocks environments offers selections) <- AP.need (resolved ())
   let edges = AM.Edges required reach entry
       shape = inputIdentity name expected inputs
-  AP.need (checkImports name direct providers reach scopes blocks selections)
+  AP.need (checkImports name direct providers reach scopes blocks selections views)
   let expectedIndex = either (const Nothing) Just index
   (checked,object) <- AA.readIndexed expectedIndex layouts edges projection shape environments (Left (pending,co)) >>= AP.need
   iface <- AP.need (frontendView offers metadata)
@@ -413,11 +413,31 @@ symbolOf port = case port of
   AO.Alias _ key -> AO.Exposed key
   AO.Grant support -> AO.Restricted support
 
--- A hidden selector supplies a slot in the defining class environment.
--- A default implementation is for an instance of the selected class.
-supportVisible :: (AO.Key -> Bool) -> AO.Support -> Either String ()
-supportVisible selected support = case support of
-  AO.MethodSelector _ -> Left "artifact hidden selector"
+-- The compiler lowers derived Show with a selector hidden from source.
+-- Its intrinsic import supplies the class even without an ordinary Prelude.
+showClass = AO.Key Artifact.builtinCrateIdentity (Modules.Entity "MLF.Primitive" "Show" Modules.Class)
+showClassName = label showClass
+showsPrecKey = AO.Key Artifact.builtinCrateIdentity (Modules.Entity "MLF.Primitive" "showsPrec" (Modules.Method "Show"))
+
+sameKey a b = AO.compareSymbol (AO.Exposed a) (AO.Exposed b) == 0
+
+methodSymbol key =
+  if sameKey key showsPrecKey
+    then AO.Restricted (AO.MethodSelector key)
+    else AO.Exposed key
+
+-- The intrinsic edge alone does not establish that the importing module
+-- defines a Show instance. Check its own declarations on independent reads.
+showOwners views =
+  let owner (AM.Surface (AO.Owner _ who) _ (AD.Declarations _ _ heads _ _)) =
+        if any (\(AD.InstanceHead _ _ _ cls _ _) -> eqString cls showClassName) heads
+          then Just who else Nothing
+   in Set.fromList compareString (mapMaybe owner views)
+
+supportVisible :: (AO.Key -> Bool) -> Bool -> AO.Support -> Either String ()
+supportVisible selected definesShow support = case support of
+  AO.MethodSelector key ->
+    ensure (sameKey key showsPrecKey && definesShow && selected showClass) "artifact hidden selector"
   AO.DefaultMethod (AO.Key p (Modules.Entity who _ (Modules.Method parent))) ->
     ensure (selected (AO.Key p (Modules.Entity who parent Modules.Class))) "artifact default selection"
   _ -> Right ()
@@ -425,11 +445,12 @@ supportVisible selected support = case support of
 -- Sparse imports refer to original owners, even after a re-export.
 -- Require both a direct offering and the consumer's independent scope.
 -- Reaching a module only authorizes the separate restricted support test.
-importPermission name direct reach selections =
+importPermission name direct reach selections views =
   let offered symbol (_,_,access) = case access of
         Legacy ports -> Set.member AO.compareSymbol symbol ports
         Admitted (Summary _ ports) -> M.member AO.compareSymbol symbol ports
       moduleReach = M.fromList compareString reach
+      instances = showOwners views
       allow who symbol =
         let AO.Owner pkg source = AO.origin symbol
          in if eqString pkg name && eqString who source then Right () else case symbol of
@@ -437,12 +458,12 @@ importPermission name direct reach selections =
                 ensure (eqString pkg name || any (offered symbol) direct) "artifact direct visibility"
                 ensure (selections who key) "artifact module selection"
               AO.Restricted support -> do
-                supportVisible (selections who) support
+                supportVisible (selections who) (Set.member compareString who instances) support
                 ensure (elem eqString source (M.findWithDefault compareString [] who moduleReach)) "artifact support visibility"
    in allow
 
-checkImports name direct providers reach scopes blocks selections = do
-  let allow = importPermission name direct reach selections
+checkImports name direct providers reach scopes blocks selections views = do
+  let allow = importPermission name direct reach selections views
       checkPort who () (_,port) = allow who (symbolOf port)
       owners ((iface,_),_,access) =
         map (\who -> (AO.Owner (Artifact.crateId iface) who,(iface,access))) (Artifact.crateModules iface)
@@ -552,7 +573,7 @@ builtinSupport iface = do
         ensure (eqString n (Artifact.instanceName pkg who inst)) "artifact builtin instance"
         Right (AO.Restricted (AO.Dictionary (AO.Owner pkg who) n))
       layouts = Set.fromList compareString (map D.datatypeName (Artifact.crateLoweredData iface))
-      classes = M.fromList compareString (map (\(SClassDecl n _ supers _) -> (n,supers)) (Artifact.crateClasses iface))
+      classes = M.fromList compareString (map (\(SClassDecl n _ supers methods) -> (n,(supers,methods))) (Artifact.crateClasses iface))
       supports entity =
         let key = AO.Key pkg entity
          in case Modules.role entity of
@@ -560,7 +581,11 @@ builtinSupport iface = do
                 if Set.member compareString (label key) layouts then [AO.Restricted (AO.Layout key)] else []
               Modules.Class -> case M.lookup compareString (label key) classes of
                 Nothing -> []
-                Just supers -> mapIndexed (\i _ -> AO.Restricted (AO.Superclass key i)) supers
+                Just (supers,methods) ->
+                  let selectors = if sameKey key showClass &&
+                                     isJust (lookup eqString (label showsPrecKey) methods)
+                        then [AO.Restricted (AO.MethodSelector showsPrecKey)] else []
+                   in append selectors (mapIndexed (\i _ -> AO.Restricted (AO.Superclass key i)) supers)
               _ -> []
   instances <- traverseEither dictionary (Artifact.crateInstances iface)
   ensure (Set.size (Set.fromList AO.compareSymbol instances) == length instances) "duplicate artifact builtin instance"
@@ -574,7 +599,7 @@ builtinContract iface symbol =
         AO.Restricted (AO.Wrapper _) -> index
         AO.Restricted (AO.DefaultMethod _) -> index
         _ -> Right M.empty
-      name <- bound extras symbol
+      name <- objectName extras symbol
       case (lookup eqString name (Artifact.crateBindings iface),lookup eqString name (Artifact.crateProtection iface)) of
         (Just t,Just flag) -> Right (AO.Scheme t flag)
         _ -> Left "artifact builtin binding"
@@ -1204,7 +1229,7 @@ originalObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edg
     "artifact index coverage")
   metered <- AP.meterIndexed (widths namespaces) layouts types object
   (allowed,access) <- AP.need (objectScopes namespaces ifaces view imports)
-  let allow = importPermission pkg (map supply direct) reach allowed
+  let allow = importPermission pkg (map supply direct) reach allowed views
       permitted (AO.Owner p who) target = case target of
         AG.Bound (AO.Local owner _) -> AO.compareOwner owner (AO.Owner p who) == 0
         AG.Bound (AO.Link symbol) -> case allow who symbol of
@@ -1221,7 +1246,7 @@ originalObject direct providers view (AP.Metadata pkg dependencies edges@(AM.Edg
       scopes = append (map (\o -> AO.Scope o [] []) others) used
       blocks = append (map (\o -> AO.Block o []) others) externalBlocks
       shape = AP.Identity pkg dependencies scopes blocks (map define bodies)
-  AP.need (checkImports pkg (map supply direct) (map supply providers) reach scopes blocks allowed)
+  AP.need (checkImports pkg (map supply direct) (map supply providers) reach scopes blocks allowed views)
   (checked,_) <- AA.readIndexed Nothing layouts edges projection shape (map (environment access) parts) (Right metered) >>= AP.need
   ioReturn ((checked,linkBindings pkg bindings fragments),map (\(AG.Body root _ _ _) -> root) bodies)
 

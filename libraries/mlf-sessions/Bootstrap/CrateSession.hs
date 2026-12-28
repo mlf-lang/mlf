@@ -4578,7 +4578,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
                 Nothing -> []
                 Just (Classes.Info _ _ _ methods _) -> case lookup eqString (Dependency.symbolName original slot) methods of
                   Nothing -> []
-                  Just selector -> [(selector,AO.Exposed (key e))]
+                  Just selector -> [(selector,ArtifactGraph.methodSymbol (key e))]
           Modules.Class -> case M.lookup compareString (Modules.bindingText original n) infos of
             Nothing -> []
             Just (Classes.Info _ _ _ _ supers) ->
@@ -4599,7 +4599,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
               Just target -> Right target
       pick i = case IM.lookup (V.toInt i) entities of
         Just entity ->
-          let ordinary = AO.Exposed (key entity)
+          let ordinary = ArtifactGraph.methodSymbol (key entity)
            in if M.size auxiliary == 0 then Right ordinary
                 else Right (M.findWithDefault compareString ordinary (Dependency.symbolKey symbols i) auxiliary)
         Nothing -> generated i
@@ -4664,6 +4664,9 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   visible <- ArtifactGraph.selected namespaces imports
   let selections who (AO.Key origin e) =
         eqString origin (pkg e) && Set.member Modules.compareEntity e (M.findWithDefault compareString Set.empty who visible)
+      definesShow (who,(_,inst)) =
+        if eqString (Modules.instanceClass inst) ArtifactGraph.showClassName then Just who else Nothing
+      showOwners = Set.fromList compareString (mapMaybe definesShow (zip localOwners instances))
       check who (_,target) = case target of
         AO.Local _ _ -> Right ()
         AO.Link symbol ->
@@ -4673,7 +4676,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
                   ensure (selections who k)
                          ("unauthorized artifact port " ++ who ++ (" -> " ++ Modules.label e))
                 AO.Restricted support -> do
-                  ArtifactGraph.supportVisible (selections who) support
+                  ArtifactGraph.supportVisible (selections who) (Set.member compareString who showOwners) support
                   ensure (Set.member compareString owner (M.findWithDefault compareString Set.empty who reach))
                          ("unauthorized artifact support " ++ who ++ (" -> " ++ owner))
       verifyBody (AG.Body root ps _ _) =
