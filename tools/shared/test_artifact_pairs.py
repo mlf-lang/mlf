@@ -598,6 +598,161 @@ def checked_artifacts(output, scratch, compiler, binaries):
     return dict(runs=cases, pairs=[digest(b).decode() for b in reference])
 
 
+GRAPH = b"""Y P
+P Y
+X X Y
+repeat-path artifact graph location fixture-X/0.1.0/library
+spoof artifact graph builtin
+instance
+dictionary artifact builtin symbol
+same-package
+same-package-denied artifact module selection
+one owner
+ambiguous artifact dependency module conflict
+missing missing artifact package fixture-Y/0.1.0/library
+duplicate artifact graph identity
+role artifact graph path
+noncanonical artifact graph noncanonical path
+cycle cyclic artifact dependency fixture-X/0.1.0/library
+order artifact provider location fixture-P/0.1.0/library -> fixture-Y/0.1.0/library
+location artifact graph location fixture-X/0.1.0/library
+object artifact object pin
+new Y
+physical only
+stale artifact provider pin fixture-P/0.1.0/library -> fixture-Y/0.1.0/library
+answer
+not-exported artifact direct visibility
+protection artifact provider protection
+not-selected artifact module selection
+re-export
+A.seed
+"""
+
+
+def graph_artifacts(output, scratch, compiler, binaries):
+    """Feed real checked-artifacts pairs to fresh independent readers."""
+    base = scratch / 'graph'
+    base.mkdir()
+
+    def pack(fields):
+        return ''.join(f'{len(str(f))}:{f}' for f in fields)
+
+    def write(name, text):
+        path = base / name
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def spec(name, tag, declarations, deps=(), exports=''):
+        source = write(tag + '.emlf', f'module {name}{exports} where\n{declarations}\n')
+        return write(tag + '.spec', pack(['MLF-CRATE-1', f'fixture-{name}/0.1.0/library',
+                                          '', 'false', pack([pack([name, source])]),
+                                          pack(base / (dep + '.mlfci') for dep in deps),
+                                          base / (tag + '-queries'), base / 'builtin']))
+
+    def build(prefix, root, steps=(), error=False):
+        command = [compiler, 'build', '--emit', 'checked-artifacts', '--verify-artifacts', '--no-incremental']
+        if steps:
+            plan = pack(['MLF-CRATE-PLAN-1', pack(pack([file, base / key]) for file, key in steps)])
+            command.extend(['--steps', write(prefix + '.plan', plan)])
+        result = subprocess.run([*command, root, '-o', base / prefix], cwd=base,
+                                capture_output=True, timeout=120)
+        if error:
+            tools.require(result.returncode > 0 and result.stderr and
+                          not any((base / (prefix + ext)).exists() for ext in extensions),
+                          f'unexpected publication for {prefix}')
+        else:
+            tools.require(result.returncode == 0 and not result.stderr,
+                          f'building {prefix}: {result.stderr[:512]!r}')
+        return result.stderr
+
+    extensions = ('.mlfci', '.mlfco')
+
+    def images(name):
+        return [(base / (name + ext)).read_bytes() for ext in extensions]
+
+    def install(name, pair):
+        for ext, blob in zip(extensions, pair):
+            (base / (name + ext)).write_bytes(blob)
+
+    x = spec('X', 'x', 'item = 1')
+    y = spec('Y', 'y', 'item = 2')
+    change = spec('Y', 'y2', 'item = 9')
+    p = spec('P', 'p', 'import qualified X\nimport qualified Y\nitem = 3', ['X', 'Y'])
+    imports = 'import qualified Y\nimport qualified P\n'
+    r = spec('R', 'r', imports + 'item = 4', ['Y', 'P'])
+    reverse = spec('R', 'other', imports + 'item = 4', ['P', 'Y'])
+    steps = [(x, 'X'), (y, 'Y'), (p, 'P')]
+    build('R', r, steps)
+    original = [images(name) for name in ('X', 'Y', 'P')]
+    build('reverse', reverse, steps)
+    tools.require(original == [images(name) for name in ('X', 'Y', 'P')] and
+                  images('R') != images('reverse'), 'dependency order control')
+    twice = spec('P', 'twice', 'import qualified X\nimport qualified Y\nitem = 3', ['X', 'X', 'Y'])
+    build('repeat', twice, steps[:2])
+    tools.require(images('repeat') == original[2], 'repeat changed the pair')
+    other = write('other-x.spec', pack(['MLF-CRATE-1', 'fixture-Other/0.1.0/library', '', 'false',
+                                        pack([pack(['X', base / 'x.emlf'])]), '',
+                                        base / 'other-x-queries', base / 'builtin']))
+    build('Other', other)
+    build('changed', change)
+    tools.require(all(a != b for a, b in zip(images('Y'), images('changed'))), 'Y change')
+    install('original', images('Y'))
+
+    # In the plan driver, syntax retains priority over a stale child.
+    # Do not count these failures as calls to the standalone graph reader.
+    broken = spec('R', 'broken', imports + 'item =', ['Y', 'P'])
+    bad = spec('R', 'bad', imports + 'item :: Bool\nitem = 4', ['Y', 'P'])
+    stale = [*steps, (change, 'Y')]
+    syntax = build('syntax', broken, steps, True)
+    typing = build('typing', bad, steps, True)
+    tools.require(b'broken.emlf' in syntax and syntax == build('syntax2', broken, stale, True),
+                  'graph parse priority')
+    gone = build('stale', r, stale, True)
+    tools.require(b'bad.emlf' in typing and b'changed artifact dependency' in gone and
+                  bytes(base / 'Y.mlfci') in gone and gone == build('stale2', bad, stale, True),
+                  'graph dependency priority')
+    install('Y', original[1])
+
+    u = write('u.emlf', 'module U where\nseed :: Int\nseed = 1\n')
+    v = write('v.emlf', 'module V where\nimport U (seed)\nresult = seed\n')
+    uv = write('uv.spec', pack(['MLF-CRATE-1', 'fixture-UV/0.1.0/library', '', 'false',
+                                pack([pack(['U', u]), pack(['V', v])]), '',
+                                base / 'uv-queries', base / 'builtin']))
+    build('UV', uv)
+
+    a = spec('A', 'a', 'seed :: Int\nseed = 1')
+    b = spec('B', 'b', 'import A (seed)\nanswer = seed', ['A'])
+    forward = spec('B', 'both', 'import A (seed)\nanswer = seed', ['A'], ' (answer, seed)')
+    c = spec('C', 'c', 'import B (answer)\nresult = answer', ['B'])
+    using = spec('C', 'use', 'import B (seed)\nresult = seed', ['B'])
+    omitted = spec('C', 'omit', 'import B (answer)\nresult = seed', ['B'])
+    ordinary = [(a, 'A'), (b, 'B')]
+    exports = [(a, 'A'), (forward, 'B')]
+    build('C', c, ordinary)
+    initial = images('B'), images('C')
+    absent = build('absent', using, ordinary, True)
+    hidden = build('hidden', omitted, exports, True)
+    tools.require(absent == b'name is not in scope: seed\n' and
+                  hidden == bytes(base / 'omit.emlf') + b': name is not in scope: seed\n', 'frontend selection controls')
+    build('using', using, exports)
+    install('forward', images('B'))
+    install('B', initial[0])
+
+    cases = []
+    for engine, binary in binaries.items():
+        for stack in tools.STACKS:
+            transcript = execute(output, binary, stack, engine + '-graph', ['graph', base], GRAPH)
+            tools.require(images('Y') == original[1] and images('P') == original[2] and
+                          images('B') == images('forward') and images('C') == images('using'),
+                          'graph snapshot replacement')
+            install('B', initial[0])
+            install('C', initial[1])
+            cases.append(dict(engine=engine, stack_mib=stack, stdout=transcript))
+    return dict(runs=cases, diagnostics=[digest(v).decode() for v in (syntax, typing, gone, absent, hidden)],
+                pairs={k: [digest(b).decode() for b in images(k)]
+                       for k in ('X', 'Y', 'changed', 'P', 'R', 'reverse', 'repeat', 'UV', 'Other', 'A', 'B', 'C', 'forward', 'using')})
+
+
 def qualify(output, scratch, binaries):
     files = fixture()
     save(output / 'expected', files)
@@ -672,6 +827,7 @@ def main():
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)
         results['plan'] = checked_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
+        results['graph'] = graph_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
         tools.require(images == {n: tools.sha(p) for n, p in binaries.items()}, 'changed fixture')
     authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     tools.require(all(tools.sha(Path(p)) == h for p, h in inputs.items()), 'changed test input')
