@@ -36,17 +36,25 @@ parseWith (Config bound directory destination helper selectors _) args = case ar
   "--list" : rest -> parseWith (Config bound directory destination helper (S.snoc selectors "--list") []) rest
   flag : value : rest -> do
     ensure (stringLength value > 0) "empty supervisor option"
-    if
-      | eqString flag "--timeout" -> do
-          ensure (natural value) "timeout must be a positive integer number of seconds"
-          let seconds = readInt value
-          ensure (seconds > 0 && seconds <= 2147483587) "timeout must be between 1 and 2147483587 seconds"
-          parseWith (Config seconds directory destination helper selectors []) rest
-      | eqString flag "--work-dir" -> parseWith (Config bound value destination helper selectors []) rest
-      | eqString flag "--report" -> parseWith (Config bound directory value helper selectors []) rest
-      | eqString flag "--host-tool" -> parseWith (Config bound directory destination value selectors []) rest
-      | S.elem eqString flag (O.words "--filter --exact --tag --format") -> parseWith (Config bound directory destination helper (S.append selectors [flag, value]) []) rest
-      | otherwise -> Left usage
+    if eqString flag "--timeout"
+      then do
+        ensure (natural value) "timeout must be a positive integer number of seconds"
+        let seconds = readInt value
+        ensure (seconds > 0 && seconds <= 2147483587) "timeout must be between 1 and 2147483587 seconds"
+        parseWith (Config seconds directory destination helper selectors []) rest
+      else
+        if eqString flag "--work-dir"
+          then parseWith (Config bound value destination helper selectors []) rest
+          else
+            if eqString flag "--report"
+              then parseWith (Config bound directory value helper selectors []) rest
+              else
+                if eqString flag "--host-tool"
+                  then parseWith (Config bound directory destination value selectors []) rest
+                  else
+                    if S.elem eqString flag (O.words "--filter --exact --tag --format")
+                      then parseWith (Config bound directory destination helper (S.append selectors [flag, value]) []) rest
+                      else Left usage
   _ -> Left usage
 
 -- Validate untrusted protocol shapes before using the partial JSON accessors.

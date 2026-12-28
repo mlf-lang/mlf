@@ -3488,22 +3488,7 @@ module MLF.Tests.SharedFrontend where {
       "exists bot = bot\nmain = exists 2",
       "main = let { x = y; y = 1 } in x",
       "f x | x > 0 = 1 | otherwise = 0\nmain = f 2",
-      "main = if { | False -> 0; | otherwise -> 1; }",
-      "main = if { | False -> 0; | otherwise -> 1 }",
-      "main = if | True -> 31 | otherwise -> 0",
-      "main = if | True -> 1\n            | otherwise -> 2",
-      "main = if\n  | False -> 0\n  | otherwise -> 1",
-      "main = [if | otherwise -> 1, 2]",
-      "main = (if | otherwise -> 1, if | otherwise -> 2)",
       "main = case True of { True | False -> 0 | otherwise -> 1; False -> 2 }",
-      "main = if True then\n  if | True -> 1\n     | otherwise -> 2\n  else 3",
-      "main = case (if | otherwise -> True) of\n  True -> 1\n  False -> 0",
-      "module Main where { main = (if | False -> do { ioReturn 0 }\n                                     | otherwise -> do { ioReturn 1 }) }",
-      "main = if | case True of { True -> True; _ -> False } -> 1\n          | otherwise -> 0",
-      "main = case if | otherwise -> True of { True -> 1; False -> 2 }",
-      "main = let { x = (if | otherwise -> 1) } in x",
-      "main = if\n  | False -> do\n      ioReturn 0\n  | otherwise -> do\n      ioReturn 1",
-      "main = if True then if { | otherwise -> 1 } else 2",
       "let true = 1 in true", "false = 1\nfalse", "rec = 1\nrec", "data Value = Unit\nUnit"];
     mapM_ negative [
       "main : Int\nmain = 2", "f x :: Int = x", "main = \\x . x",
@@ -3518,16 +3503,37 @@ module MLF.Tests.SharedFrontend where {
       "if { | True -> 1 }", "if { | otherwise -> 1; | True -> 2 }",
       "if { | (otherwise) -> 1 }", "if { | otherwise x -> 1 }",
       "if { | otherwise -> 1; | otherwise -> 2 }", "if | True -> 1",
+      "main = if { | False -> 0; | otherwise -> 1; }",
+      "main = if { | False -> 0; | otherwise -> 1 }",
+      "main = if | True -> 31 | otherwise -> 0",
+      "main = if | True -> 1\n            | otherwise -> 2",
+      "main = if\n  | False -> 0\n  | otherwise -> 1",
+      "main = [if | otherwise -> 1, 2]",
+      "main = (if | otherwise -> 1, if | otherwise -> 2)",
+      "main = if True then\n  if | True -> 1\n     | otherwise -> 2\n  else 3",
+      "main = case (if | otherwise -> True) of\n  True -> 1\n  False -> 0",
+      "module Main where { main = (if | False -> do { ioReturn 0 }\n                                     | otherwise -> do { ioReturn 1 }) }",
+      "main = if | case True of { True -> True; _ -> False } -> 1\n          | otherwise -> 0",
+      "main = case if | otherwise -> True of { True -> 1; False -> 2 }",
+      "main = let { x = (if | otherwise -> 1) } in x",
+      "main = if\n  | False -> do\n      ioReturn 0\n  | otherwise -> do\n      ioReturn 1",
+      "main = if True then if { | otherwise -> 1 } else 2",
       "main = if | True -> 1\n        | otherwise -> 2",
       "module Main where { main = if | False -> do { ioReturn 0 }\n                              | otherwise -> do { ioReturn 1 } }",
       "main = let { x = if | otherwise -> 1 } in x",
       "f (:) = 1", "\\(%%) (%%) -> 1", "let { ((%%),(%%)) = (addInt,addInt) } in 1",
       "\\(->) -> 1", "\\(%% :: Int -> Int -> Int) -> 1",
       "f = 1\n{-# LANGUAGE GADTs #-}", "import Prelude\n1", "import MLF.Host.Base\n1", "main = 1\n-- mlf:syntax mlf-haskell-v1"];
-    check "empty guard-if reports missing otherwise" (case mlfParse "if {}" of {
-      Left message -> recursiveEndsWith "guard block requires a final otherwise branch" message;
-      Right _ -> False
-    });
+    check "mlf-haskell-v1 rejects retired braced and layout guard-if"
+      (all (\s -> isLeft (mlfParse s)) [
+        "if {}",
+        "main = if { | True -> 31; | otherwise -> 0 }",
+        "main = if | True -> 31 | otherwise -> 0",
+        "main = if\n  | False -> 0\n  | otherwise -> 1"] &&
+       all (\e -> isLeft (P.parseExprWithProfile MlfHaskellV1 "Expr.emlf" e)) [
+        "if {}",
+        "if { | True -> 31; | otherwise -> 0 }",
+        "if | True -> 31 | otherwise -> 0"]);
     check "shared syntax rejects guard-if and symbolic variable patterns"
       (all reject [
         "main = if | True -> 31 | otherwise -> 0",
@@ -3601,8 +3607,8 @@ module MLF.Tests.SharedFrontend where {
        });
     mlfInt "let { true = 10; false = 20; rec = 12 } in true + false + rec" 42;
     mlfScriptInt "data Unit = Unit\ncase Unit of { Unit -> 42 }" 42;
-    mlfInt "if | True -> 31 | otherwise -> 0" 31;
-    mlfInt "if | False -> 1 | True -> 31 | otherwise -> 0" 31;
+    mlfInt "case (1 :: Int) of { n | n == 1 -> 31 | otherwise -> 0 }" 31;
+    mlfInt "case (2 :: Int) of { n | n == 1 -> 1 | n == 2 -> 31 | otherwise -> 0 }" 31;
     mlfInt "let { ((%%), n) = (addInt, 17) } in 14 %% n" 31;
     mlfInt "(\\(%%) -> 14 %% 17) addInt" 31;
     mlfScriptInt "f (%%) = 14 %% 17\nf addInt" 31;
@@ -3768,7 +3774,7 @@ module MLF.Tests.SharedFrontend where {
     });
     typed ImplicitPrelude "class Identity a where { exists :: a -> a }\ninstance Identity Int where { exists n = n }\nexists (7 :: Int)" "Int";
     let { lazy = "f n | n == 1 = 7 | otherwise = 1 / 0\n" ++
-            "case 1 of { n | False -> 1 / 0 | otherwise -> if { | True -> f n; | otherwise -> 1 / 0 } }" };
+            "case 1 of { n | False -> 1 / 0 | otherwise -> case n of { m | m == 1 -> f m | otherwise -> 1 / 0 } }" };
     guardedResult <- compile ImplicitPrelude (mlfHeader ++ lazy);
     case guardedResult of {
       Right compiled -> groundLocalInt "MLF guards evaluate only the first selected RHS" (C.compiledTerm compiled) 7;
@@ -7393,6 +7399,10 @@ module MLF.Tests.SharedFrontend where {
       "y = 40\nf b = case b of\n  True -> [y]\n  False -> do\n    a <- [1]\n    [a + y]\n  where\n    y = 2\nmain = case f True of { [n] -> n; _ -> 0 }" 2;
     sharedInt "shared where closes implicit do"
       "f n = do\n  let k = 2\n  [y + k]\n  where\n    y = n\nmain = case f 40 of { [v] -> v; _ -> 0 }" 42;
+    sharedInt "shared semicolon clears inner let mark before outer in"
+      "main = let a = do let { x = 42 }; [x] in case a of { [v] -> v; _ -> 0 }" 42;
+    sharedInt "shared semicolon clears inner let mark before equation where"
+      "f n = do\n  let { k = 2 }; [y + k]\n  where\n    y = n\nmain = case f 40 of { [v] -> v; _ -> 0 }" 42;
     sharedInt "shared instance method where"
       "class Twice a where\n  twice :: a -> Int\ninstance Twice Int where\n  twice n = helper n\n    where\n      helper k = k + k\nmain = twice (21 :: Int)" 42;
     sharedRejected "shared where does not escape sibling equation" "ModuleResolution"

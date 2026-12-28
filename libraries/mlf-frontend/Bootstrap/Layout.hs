@@ -16,7 +16,7 @@ import Bootstrap.Types
 import qualified Bootstrap.Unicode as U
 import MLF.Primitive
 
-data LayoutKind = LayoutTop | LayoutBlock | LayoutBindings | LayoutGuards | LayoutExpression | LayoutDo
+data LayoutKind = LayoutTop | LayoutBlock | LayoutBindings | LayoutExpression | LayoutDo
 
 data LayoutMark = LetMark | IfMark | CaseMark | FixityMark
 
@@ -124,18 +124,8 @@ arrange syntax frames pending previous tokens finish =
         Nothing -> normal syntax frames previous t ts finish
 
 nextToken :: SourceSyntax -> Token -> [Token] -> Token -> [Frame] -> [Token]
--- A braced guard-if closes at }, so it must not intercept an enclosing
--- ordinary if's then/else (which may also close an implicit do block).
 nextToken syntax token rest finish stack =
-  case (stack, rest) of
-    (Marker IfMark _ : outer, next : _) ->
-      if eqString (tokenText token) "if" && eqString (tokenText next) "{"
-        then arrange syntax outer Nothing (Just token) rest finish
-        else
-          if isHaskellSurfaceSyntax syntax && eqString (tokenText token) "if" && eqString (tokenText next) "|"
-            then arrange syntax outer (Just (Open LayoutGuards)) (Just token) rest finish
-            else arrange syntax stack (keyword syntax token) (Just token) rest finish
-    _ -> arrange syntax stack (keyword syntax token) (Just token) rest finish
+  arrange syntax stack (keyword syntax token) (Just token) rest finish
 
 previousText :: Maybe Token -> String
 previousText previous =
@@ -170,7 +160,6 @@ opened syntax kind stack previous token rest finish =
   let column = tokenColumn token
    in if (not (isTop kind) && not (deeper column stack))
         then case offside
-          (tokenText token)
           column
           (syntaxContinuation syntax (tokenText token) (previousText previous))
           (previousText previous)
@@ -257,7 +246,6 @@ normalLayout syntax stack previous token rest finish =
                             Explicit _ : _ -> ("", closed)
                             _ ->
                               offside
-                                text
                                 (tokenColumn token)
                                 (syntaxContinuation syntax text (previousText previous))
                                 (previousText previous)
@@ -303,6 +291,11 @@ dropFixity frames = case frames of
   Marker FixityMark _ : rest -> dropFixity rest
   _ -> frames
 
+dropInline :: [Frame] -> [Frame]
+dropInline frames = case frames of
+  Marker _ _ : rest -> dropInline rest
+  _ -> frames
+
 -- An equation's where can immediately follow the final statement or
 -- alternative of an implicit RHS block. A where on the same line or indented
 -- deeper than a case block belongs to that alternative in Haskell 2010 rather
@@ -317,7 +310,6 @@ closeRhsBlocks newLine column frames =
             then closeRhsBlock newLine column rest
             else ("", cleaned)
         Layout LayoutDo _ : rest -> closeRhsBlock newLine column rest
-        Layout LayoutGuards _ : rest -> closeRhsBlock newLine column rest
         _ -> ("", cleaned)
 
 closeRhsBlock :: Bool -> Int -> [Frame] -> (String, [Frame])
@@ -344,47 +336,31 @@ deeper column frames =
     Marker _ _ : rest -> deeper column rest
     _ -> True
 
-offside :: String -> Int -> Bool -> String -> [Frame] -> (String, [Frame])
-offside text column continued previous frames =
+offside :: Int -> Bool -> String -> [Frame] -> (String, [Frame])
+offside column continued previous frames =
   case frames of
-    Layout kind indent : rest ->
+    Layout _ indent : rest ->
       if (column < indent)
-        then case offside text column continued "}" rest of
+        then case offside column continued "}" rest of
           (prefix, remaining) -> ("}" ++ prefix, remaining)
         else
           if ( (column == indent)
-                 && ((not continued || guardSeparator kind text) && not (eqString previous ";" || eqString previous "{"))
+                 && (not continued && not (eqString previous ";" || eqString previous "{"))
              )
             then (";", frames)
             else ("", frames)
     Marker FixityMark indent : rest ->
       if ((column <= indent) && not (eqString previous ","))
-        then offside text column False previous rest
+        then offside column False previous rest
         else ("", frames)
     Marker _ indent : rest ->
       if ((column <= indent) && not continued)
-        then offside text column continued previous rest
+        then offside column continued previous rest
         else ("", frames)
     _ -> ("", frames)
 
-guardSeparator kind text = case kind of
-  LayoutGuards -> eqString text "|"
-  _ -> False
-
 writtenSeparator :: [Frame] -> (String, [Frame])
-writtenSeparator frames = closeGuardSeparator (dropFixity frames)
-
--- A written separator in the enclosing block ends a layout guard RHS.
-closeGuardSeparator frames = case dropInline frames of
-  Layout LayoutGuards _ : outer -> case closeGuardSeparator outer of
-    (prefix, rest) -> ("}" ++ prefix, rest)
-  rest -> ("", rest)
-
-dropInline :: [Frame] -> [Frame]
-dropInline frames =
-  case frames of
-    Marker _ _ : rest -> dropInline rest
-    _ -> frames
+writtenSeparator frames = ("", dropInline frames)
 
 eqMark :: LayoutMark -> LayoutMark -> Bool
 eqMark a b =
@@ -487,7 +463,6 @@ layoutTokensWithProfile :: SourceSyntax -> Bool -> String -> String -> Either St
 layoutTokensWithProfile syntax program file source =
   if isMlfHaskellSyntax syntax
     then do
-      -- Even an explicit module can contain an implicit guarded if.
       arranged <- layoutTokensUsing syntax scanMlfTokens program file source
       case arranged of { Scanned ordered _ -> validateArranged file [] Nothing ordered }
       Right arranged

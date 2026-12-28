@@ -7,6 +7,7 @@ import Data.List (intercalate, mapAccumL)
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.Map as Map
+import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Parsec as Parsec
 import qualified Bootstrap.Parser as Parser
@@ -857,11 +858,21 @@ directCursorEquivalenceChecks :: IO ()
 directCursorEquivalenceChecks = do
   let zeroSpan (T.SourceSpan pkg owner _ _ _ _ _) = T.SourceSpan pkg owner "" 0 0 0 0
       normItem (T.SInfixItem op backtick mloc) = T.SInfixItem op backtick (case mloc of T.Just loc -> T.Just (zeroSpan loc); T.Nothing -> T.Nothing)
+      normStmt s = case s of
+        T.SDoBind p e -> T.SDoBind p (normExpr e)
+        T.SDoThen e -> T.SDoThen (normExpr e)
+        T.SDoLet n ann e -> T.SDoLet n ann (normExpr e)
+        T.SDoLetRec ds -> T.SDoLetRec (map (\(n, m, e) -> (n, m, normExpr e)) ds)
       normExpr e = case e of
         T.SCallSite label loc inner -> T.SCallSite label (zeroSpan loc) (normExpr inner)
         T.SApp f a -> T.SApp (normExpr f) (normExpr a)
         T.SLam x ann body -> T.SLam x ann (normExpr body)
         T.SLet x rhs body -> T.SLet x (normExpr rhs) (normExpr body)
+        T.SLetRec ds body -> T.SLetRec (map (\(n, m, v) -> (n, m, normExpr v)) ds) (normExpr body)
+        T.SCase scrut alts -> T.SCase (normExpr scrut) (map (\(T.SAlternative p b) -> T.SAlternative p (normExpr b)) alts)
+        T.SDo stmts endExpr -> T.SDo (map normStmt stmts) (normExpr endExpr)
+        T.SSourceDefinition inner -> T.SSourceDefinition (normExpr inner)
+        T.SSharedBind p a b f e' -> T.SSharedBind p (normExpr a) (normExpr b) (normExpr f) (normExpr e')
         T.SAnn inner ann -> T.SAnn (normExpr inner) ann
         T.SInfixChain first items -> T.SInfixChain (normExpr first) (map (\(it, rhs) -> (normItem it, normExpr rhs)) items)
         T.SUnaryNeg inner -> T.SUnaryNeg (normExpr inner)
@@ -872,13 +883,88 @@ directCursorEquivalenceChecks = do
           (T.Right a, T.Right b) -> check label (Equality.eqSExpr (normExpr a) (normExpr b))
           (T.Left e, _) -> fail (label ++ " lhs parse failed: " ++ H.unpack e)
           (_, T.Left e) -> fail (label ++ " rhs parse failed: " ++ H.unpack e)
-  -- P0-1: guard-if in ordinary else keeps trailing infix inside the else branch.
-  sameParsed "guarded else keeps trailing infix"
-    "if True then 1 else if { | otherwise -> 2 } + 3"
-    "if True then 1 else 2 + 3"
-  sameParsed "nested guarded else keeps trailing infix"
-    "if a then 1 else if b then 2 else if { | otherwise -> 3 } + 4"
-    "if a then 1 else if b then 2 else 3 + 4"
+  -- P0-1: chained ordinary else keeps trailing infix inside the inner else branch; legacy guard-if is retired.
+  sameParsed "chained else keeps trailing infix"
+    "if True then 1 else if False then 2 else 3 + 4"
+    "if True then 1 else (if False then 2 else 3 + 4)"
+  sameParsed "nested chained else keeps trailing infix"
+    "if a then 1 else if b then 2 else if c then 3 else 4 + 5"
+    "if a then 1 else (if b then 2 else (if c then 3 else 4 + 5))"
+  forM_
+    [ ("retired braced guard-if", "if { | otherwise -> 2 }")
+    , ("retired layout guard-if", "if | otherwise -> 2")
+    , ("retired guard-if in else", "if True then 1 else if { | otherwise -> 2 } + 3")
+    ]
+    $ \(label, src) ->
+      case Parser.parseExpr "Direct.emlf" (H.literal src) of
+        T.Left _ -> check label True
+        T.Right _ -> fail (label ++ " unexpectedly parsed: " ++ src)
+  -- S2-A P2-1: direct ifExpr cursor, consumed flag, and first-error parity across all three syntax profiles.
+  forM_
+    [ ("SharedHaskellV1", T.SharedHaskellV1)
+    , ("MlfHaskellV1", T.MlfHaskellV1)
+    , ("MetadataSyntax", T.MetadataSyntax)
+    ]
+    $ \(profileName, syntax) -> do
+      let expectIfErr label toks expectedMsg expectedUsed expectedTok =
+            case Parsec.pRun Parser.ifExpr (stateFor syntax toks) of
+              Parsec.PFailure msg end used -> do
+                let cursorText = H.unpack (Lexer.tokenText (Parsec.stateToken end))
+                check
+                  (profileName ++ " " ++ label ++ ": got msg=" ++ H.unpack msg ++ " used=" ++ show used ++ " cursor=" ++ cursorText)
+                  (H.unpack msg == expectedMsg && used == expectedUsed && cursorText == expectedTok)
+              Parsec.PSuccess _ _ _ -> fail (profileName ++ " " ++ label ++ " unexpectedly succeeded")
+      expectIfErr "braced guard-if" ["if", "{", "|", "otherwise", "->", "1", "}"] "unexpected {; expected False" True "{"
+      expectIfErr "layout guard-if" ["if", "|", "otherwise", "->", "1"] "unexpected |; expected False" True "|"
+      expectIfErr "non-if token" ["x"] "unexpected x; expected if" False "x"
+      expectIfErr "missing then" ["if", "True", "else", "2"] "unexpected else; expected then" True "else"
+      expectIfErr "missing then EOF" ["if", "True"] "unexpected end of input; expected then" True "<end>"
+      expectIfErr "missing else" ["if", "True", "then", "1"] "unexpected end of input; expected else" True "<end>"
+  -- S2-A P1-1: written semicolon clears inline LetMark so enclosing in / equation where closes implicit blocks in both profiles.
+  let isVirtualClose (Lexer.Token txt sl sc el ec) = H.unpack txt == "}" && sl == el && sc == ec
+      virtualClosesBeforeLast keyword toks =
+        let go revBefore best rest = case rest of
+              [] -> best
+              t : more ->
+                let nextBest =
+                      if H.unpack (Lexer.tokenText t) == keyword
+                        then length (takeWhile isVirtualClose revBefore)
+                        else best
+                 in go (t : revBefore) nextBest more
+         in go [] (-1) toks
+      sharedModHeader =
+        "-- mlf:syntax shared-haskell-v1\n"
+          ++ "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
+          ++ "module M where\n"
+      mlfModHeader = "-- mlf:syntax mlf-haskell-v1\nmodule M where\n"
+  forM_
+    [ ("SharedHaskellV1", T.SharedHaskellV1, "M.hs", sharedModHeader)
+    , ("MlfHaskellV1", T.MlfHaskellV1, "M.emlf", mlfModHeader)
+    ]
+    $ \(profileName, syntax, modFile, modHeader) -> do
+      let letImplicit = "let a = do let { x = 42 }; ioReturn x in a"
+          letExplicit = "let { a = do { let { x = 42 }; ioReturn x } } in a"
+      case Layout.layoutTokensWithProfile syntax False (H.literal modFile) (H.literal letImplicit) of
+        T.Right (Lexer.Scanned toks _) ->
+          check (profileName ++ " two virtual } before in") (virtualClosesBeforeLast "in" toks == 2)
+        T.Left err -> fail (profileName ++ " layout let-semi-in failed: " ++ H.unpack err)
+      case (Parser.parseExprWithProfile syntax (H.literal modFile) (H.literal letImplicit), Parser.parseExprWithProfile syntax (H.literal modFile) (H.literal letExplicit)) of
+        (T.Right a, T.Right b) -> check (profileName ++ " let-semi-in AST equivalence") (Equality.eqSExpr (normExpr a) (normExpr b))
+        (T.Left e, _) -> fail (profileName ++ " let-semi-in implicit parse failed: " ++ H.unpack e)
+        (_, T.Left e) -> fail (profileName ++ " let-semi-in explicit parse failed: " ++ H.unpack e)
+      let whereImplicit = modHeader ++ "f n = do\n  let { k = 2 }; [y + k]\n  where\n    y = n\n"
+          whereExplicit = modHeader ++ "f n = do { let { k = 2 }; [y + k] } where { y = n }\n"
+      case Layout.layoutTokensWithProfile syntax True (H.literal modFile) (H.literal whereImplicit) of
+        T.Right (Lexer.Scanned toks _) ->
+          check (profileName ++ " one virtual } before where") (virtualClosesBeforeLast "where" toks == 1)
+        T.Left err -> fail (profileName ++ " layout where-semi failed: " ++ H.unpack err)
+      case (Parser.parseModuleWithProfile syntax (H.literal modFile) (H.literal whereImplicit), Parser.parseModuleWithProfile syntax (H.literal modFile) (H.literal whereExplicit)) of
+        (T.Right a, T.Right b) ->
+          check
+            (profileName ++ " where-semi module AST equivalence")
+            (Equality.eqSourceModuleWith (\x y -> Equality.eqSExpr (normExpr x) (normExpr y)) a b)
+        (T.Left e, _) -> fail (profileName ++ " where-semi implicit parse failed: " ++ H.unpack e)
+        (_, T.Left e) -> fail (profileName ++ " where-semi explicit parse failed: " ++ H.unpack e)
   -- P1-1: chained lambda / let / if preserve per-layer annotation and post-annotation infix tails.
   sameParsed "chained lambda second annotation binds inner lambda"
     "\\x -> \\y -> y :: Int :: Int -> Int"

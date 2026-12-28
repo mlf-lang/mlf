@@ -346,7 +346,6 @@ e ::= x | integer | double | string | True | False | ()
     | \pattern-atom ... -> e
     | e e | let binding-block in e | (e :: annotation)
     | if e then e else e | e operator e | -e
-    | if { ("|" e -> e;)* "|" otherwise -> e [;] }
     | Constructor | case e of { pattern -> e; ... }
     | do { statement; ...; e }
     | (e, e, ...) | [e, ...] | e : e
@@ -730,24 +729,6 @@ every qualifier is a literal `True`, resolves to `MLF.Primitive.otherwise`, or
 is an irrefutable pattern guard (a refutable pattern guard is never
 unconditional). The compiler statically rejects incomplete matches and
 unreachable branches/equations.
-
-Guarded `if` expressions accept a single Boolean condition per branch and use
-either layout or explicit braces and semicolons with `->`:
-
-```haskell
-printInt (if { | score >= 90 -> 3; | score >= 70 -> 2; | otherwise -> 1 })
-
-grade score = if
-  | score >= 90 -> 3
-  | score >= 70 -> 2
-  | otherwise -> 1
-```
-
-In a guarded `if` expression, conditions have type `Bool` and are tested in
-source order; results follow lazy evaluation, and every branch result must have
-a compatible type. Every guarded `if` requires a final `otherwise` branch
-(bare `| otherwise ->` is contextual syntax in guarded `if`, cannot be shadowed
-there, and an `otherwise`-only block is allowed).
 
 Operators have the following precedence, from highest to lowest:
 

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "source_syntax": "shared-haskell-v1",
-  "frontend_semantics": "mlf-frontend/shared-haskell-v1/15",
+  "frontend_semantics": "mlf-frontend/shared-haskell-v1/16",
   "primitive_abi": "mlf-primitive-158-v14",
   "source_roots": [
     "libraries/mlf-async",
