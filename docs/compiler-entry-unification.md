@@ -226,15 +226,30 @@ imports count as one edge for this calculation only. The object index
 preserves the original import sites and their selections.
 
 The decision applies to the entire package. The compiler still reads and
-parses source, loads dependencies and prepares the crate on an exact hit.
-It checks the trusted record, image, interface and object pin before
-reusing the verified implementation. Changed source or a different
-physical dependency pin requires a full check, even if the public
-interface would be unchanged. This mode has no per-module cutoff.
+parses source, loads dependencies and prepares the crate before reuse.
+It checks the trusted record, image, interface and object pin. A change
+to the package's own source requires a full check. This mode has no
+per-module cutoff.
+
+A dependency can change its implementation while keeping the same
+public contract. To reuse the consumer, the compiler reconstructs the
+saved input key from the old interface and the unchanged local inputs.
+It compares the entire ordered provider list, including transitive rows.
+Package identities, semantic fingerprints and resolved paths must match.
+Each changed pin must name a non-builtin interface admitted by this plan
+at its current digest. A legacy interface alone cannot authorize a change.
+
+The compiler updates the physical pins in the consumer interface, checks
+the resulting interface against the current providers and publishes it
+with the unchanged object in a new generation. A subsequent build with
+identical inputs can use that generation directly. If the evidence is
+insufficient, the compiler checks the package from source. Publication
+and lock errors fail the build.
 
 | Report reason | Module action | Interface and implementation | Each public file |
 | --- | --- | --- | --- |
 | `exact` | `reuse` | `same` | `retained` if present or `restored` if missing |
+| `resealed` | `reuse` | `same` | `written` |
 | `unmanaged`, `no-exact-generation`, `damaged-generation` or `invalid-interface` | `check` | `unknown` | `written` |
 
 The report describes this invocation. Only the private commit record can

@@ -4881,10 +4881,12 @@ installModulePrelude (OutputGuard _ locks checked outputs slot) files output spe
 moduleInputs files spec rows =
   append files (append (map snd (Crate.specSources spec)) (concatMap (compose dependencyFiles fst) rows))
 
+data ModuleDecision = ModuleChecked String | ModuleExact | ModuleResealed
+
 -- Only compute SCCs on a checked local domain. Selection and repeated
 -- import sites still belong to the original object index. Only here, for
 -- the topology report, can we discard external ends and parallel edges.
-moduleReport spec sources (Publication _ iface _ _) reason exact = do
+moduleReport spec sources (Publication _ iface _ _) decision = do
   let owners = map Modules.moduleIdentity sources
       local = Set.fromList compareString owners
       admitted = Artifact.crateModules iface
@@ -4900,8 +4902,12 @@ moduleReport spec sources (Publication _ iface _ _) reason exact = do
       headName names = case names of
         [] -> ""
         first : _ -> first
-      action = if exact then "reuse" else "check"
-      comparison = if exact then "same" else "unknown"
+      (reason,reused,exact) = case decision of
+        ModuleChecked message -> (message,False,False)
+        ModuleExact -> ("exact",True,True)
+        ModuleResealed -> ("resealed",True,False)
+      action = if reused then "reuse" else "check"
+      comparison = if reused then "same" else "unknown"
       status kept = Query.jsonString (if exact then (if kept then "retained" else "restored") else "written")
       unit (who,imports) = do
         component <- case M.lookup compareString who memberships of
@@ -4916,9 +4922,13 @@ moduleReport spec sources (Publication _ iface _ _) reason exact = do
   Right (\keptObject keptInterface -> concatStringList
     [ "{\"format\":\"MLF-MODULE-REPORT-1\",\"crate\":",Query.jsonString (specIdentity spec),
       ",\"reason\":",Query.jsonString reason,",\"interface_file\":",status keptInterface,
-      ",\"object_file\":",status keptObject,",\"checked_modules\":",showInt (if exact then 0 else length owners),
-      ",\"reused_modules\":",showInt (if exact then length owners else 0),
+      ",\"object_file\":",status keptObject,",\"checked_modules\":",showInt (if reused then 0 else length owners),
+      ",\"reused_modules\":",showInt (if reused then length owners else 0),
       ",\"modules\":",Query.jsonArray entries,"}\n" ])
+
+moduleKey context resolved dependencies =
+  let location (AM.Dependency pkg semantic path digest) = Separate.pack [pkg,semantic,path,digest]
+   in Separate.pack [context,Crate.canonicalSpec resolved,Separate.pack (map location dependencies)]
 
 -- We still parse the spec and source and load the entire closure on an
 -- exact hit. Bind the actual parser inputs, including their spellings,
@@ -4927,9 +4937,8 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
   local@(LocalInputs spec _ _ prefix text _ _ inputs) <- observeLocalGuarded guard file output >>= AP.need
   AP.need (ensure (eqString raw text && maybe False (sameStamps inputs) stamps) "checked module inputs changed")
   dependencies <- physicalRows memo pins rows
-  let location (AM.Dependency pkg semantic path digest) = Separate.pack [pkg,semantic,path,digest]
-      context = Separate.pack ["MLF-MODULES-1",ruleFields rules,localFields local]
-      expected = Separate.pack [context,Crate.canonicalSpec resolved,Separate.pack (map location dependencies)]
+  let context = Separate.pack ["MLF-MODULES-1",ruleFields rules,localFields local]
+      expected = moduleKey context resolved dependencies
       providers = M.fromList compareString (map (\(path,(iface,hash)) -> (Artifact.crateId iface,(path,hash))) rows)
       edges = concatMap (\(_,(iface,_)) -> Artifact.crateDependencies iface) rows
       checkBuiltin = if implicit then do
@@ -4980,7 +4989,7 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
                 co <- Storage.readRaw (private ++ ".mlfco") >>= AP.need
                 physical <- byteArrayDigest co
                 Transaction.check (eqString physical (Artifact.crateObjectFingerprint iface)) "checked object changed"
-                render <- AP.need (moduleReport spec sources header reason False)
+                render <- AP.need (moduleReport spec sources header (ModuleChecked reason))
                 publish dir ci co (render False False)
                 ioReturn header)
               QueryGraph.elapsed stats 4 started
@@ -5008,21 +5017,37 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
                     Transaction.check stable "checked module inputs changed"
                   reuse prefix q = AP.attempt (do
                     validate prefix q
-                    saved <- readGeneration Image.openModules store prefix q local expected (const True)
+                    saved <- readGeneration Image.openModules store prefix q local expected (\_ _ -> True)
                     case saved of
-                      Right (Just (ci,co,_,_)) -> do
+                      Right (Just (old,(ci,co,_,_))) -> do
                         providers <- stepRows published rows dependencies
                         budget <- AP.need (AT.start W.defaultLimits 268435456)
-                        result <- ArtifactGraph.restoreStep budget ci co (specIdentity spec) (specDependencies spec) providers
-                        case result of
-                          Left _ -> ioReturn (Left "invalid-interface")
-                          Right (iface,closure,summary) -> do
-                            let header = Publication ci iface closure (Just summary)
-                            render <- AP.need (moduleReport spec sources header "exact" True)
-                            _ <- restoreGenerationWith guard inputs store prefix q ci co render
-                            stable <- current
-                            Transaction.check stable "checked module inputs changed during restoration"
-                            ioReturn (Right (HeaderOnly header))
+                        let matches key previous = do
+                              digest <- generationDigest (moduleKey local spec previous)
+                              ioReturn (eqString digest key)
+                            publish bytes decision = do
+                              result <- ArtifactGraph.restoreStep budget bytes co (specIdentity spec) (specDependencies spec) providers
+                              case result of
+                                Left _ -> ioReturn (Left "invalid-interface")
+                                Right (iface,closure,summary) -> do
+                                  let header = Publication bytes iface closure (Just summary)
+                                  render <- AP.need (moduleReport spec sources header decision)
+                                  case old of
+                                    Nothing -> do
+                                      _ <- restoreGenerationWith guard inputs store prefix q bytes co render
+                                      ioReturn ()
+                                    Just _ -> Transaction.scratch (prefix ++ ".seal-") (\dir ->
+                                      sealModules guard inputs store prefix q current local expected dir bytes co (render False False))
+                                  stable <- current
+                                  Transaction.check stable "checked module inputs changed during restoration"
+                                  ioReturn (Right (HeaderOnly header))
+                        case old of
+                          Nothing -> publish ci ModuleExact
+                          Just key -> do
+                            candidate <- ArtifactGraph.resealStep budget ci (specIdentity spec) providers (matches key)
+                            case candidate of
+                              Left _ -> ioReturn (Left "no-exact-generation")
+                              Right bytes -> publish bytes ModuleResealed
                       Right Nothing -> ioReturn (Left "no-exact-generation")
                       Left _ -> ioReturn (Left "damaged-generation"))
                   rebuild reason prefix q = do
@@ -5413,7 +5438,8 @@ matchesMirror path expected = do
 
 verifyGeneration guard paths store prefix q local expected pin = do
   _ <- generationTargets guard paths prefix q store
-  readGeneration Image.open store prefix q local expected (eqString pin)
+  result <- readGeneration Image.open store prefix q local expected (\current exact -> exact && eqString pin current)
+  ioReturn (mapEither (mapOptional snd) result)
 
 readGeneration decode store prefix q local expected matches = do
   (_,scanned) <- scanGenerationHead store prefix
@@ -5424,7 +5450,9 @@ readGeneration decode store prefix q local expected matches = do
       address <- generationDigest q
       source <- generationDigest local
       key <- generationDigest expected
-      if not (matches current && eqString owner address && eqString context source && eqString inputs key)
+      let exact = eqString inputs key
+          previous = if exact then Nothing else Just inputs
+      if not (matches current exact && eqString owner address && eqString context source)
         then ioReturn (Right Nothing)
         else do
           file <- generationSlot prefix q slot
@@ -5440,7 +5468,7 @@ readGeneration decode store prefix q local expected matches = do
                 Right result@(ci,co,_,_) -> do
                   ciOk <- matchesMirror (prefix ++ ".mlfci") ci
                   coOk <- matchesMirror (prefix ++ ".mlfco") co
-                  ioReturn (if ciOk && coOk then Right (Just result) else Left "generation mirror changed")
+                  ioReturn (if ciOk && coOk then Right (Just (previous,result)) else Left "generation mirror changed")
             _ -> ioReturn (Left "damaged generation control")
 
 -- Return the actual work at the two existing mirror paths. A missing

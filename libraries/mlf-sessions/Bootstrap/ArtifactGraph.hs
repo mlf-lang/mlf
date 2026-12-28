@@ -14,7 +14,7 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, restoreStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
+    Summary, verifyStep, restoreStep, resealStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -301,6 +301,35 @@ verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
   pending <- AP.discover limit ci >>= AP.need
   AP.need (ensure (eqString pin (AP.interfacePin pending)) "artifact interface moved")
   admit (Right index) name co selected providers (\() -> Right inputs) pending)
+
+-- An old header is evidence for the saved input key only. A changed
+-- location needs this plan's admission of the exact replacement, even
+-- for a transitive edge. Recheck the new bytes through restoreStep.
+resealStep ::
+  AT.Budget -> ByteArray -> String ->
+  [((Artifact.CrateInterface,String),AM.Dependency,Maybe Summary)] ->
+  ([AM.Dependency] -> IO Bool) -> IO (Either String ByteArray)
+resealStep limit ci name rows matches = AP.attempt (do
+  pin <- byteArrayDigest ci
+  pending <- AP.snapshot limit ci pin name >>= AP.need
+  let AP.Metadata pkg saved _ _ _ = AP.pendingMetadata pending
+      walk changed pins previous current = case (previous,current) of
+        ([],[]) -> if changed then Right (reverse pins) else Left "unchanged artifact pins"
+        (AM.Dependency a b c old : more,(_,AM.Dependency p stamp path actual,prior) : rest) -> do
+          ensure (eqString a p && eqString b stamp && eqString c path) "artifact dependency changed"
+          let same = eqString old actual
+              admitted = case prior of
+                Nothing -> False
+                Just (Summary expected _) -> eqString actual expected && not (eqString p Artifact.builtinCrateIdentity)
+          ensure (same || admitted) "unverified artifact replacement"
+          let next = changed || not same
+          seq next (walk next (actual : pins) more rest)
+        _ -> Left "artifact dependency coverage"
+  AP.need (ensure (eqString pkg name) "artifact generation identity")
+  pins <- AP.need (walk False [] saved rows)
+  valid <- matches saved
+  AP.need (ensure valid "artifact generation inputs")
+  AP.reseal limit ci pending pins)
 
 -- A verified generation binds the implementation. Rebuild its public
 -- view from the exact interface snapshot and this invocation's admitted

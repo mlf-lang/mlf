@@ -15,7 +15,7 @@ module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
-    writeIndexed, Indexed, openIndexed, indexParts, meterIndexed, readIndexed, snapshot,
+    writeIndexed, Indexed, openIndexed, indexParts, meterIndexed, readIndexed, snapshot, reseal,
     Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
@@ -413,6 +413,28 @@ snapshot budget bytes pin name = attempt (do
   (_,blocks,initial) <- readEnvelope R.InterfaceFile (Snapshot bytes) Nothing budget
   (candidate,saved,final,checker) <- readCandidate blocks initial
   ioReturn (Pending pin candidate saved final checker))
+
+-- Re-encode only the location pins of a bounded snapshot. Keep its
+-- ordered identities, paths, surface blocks, edges and object pin. The
+-- new frame must fit the original size and the header's replay limit.
+-- This produces bytes, never an admission.
+reseal limit bytes (Pending _ (Metadata pkg deps edges object _) (Saved _ cap raw _) after checker) pins = do
+  R.require (length pins == length deps && all M.validDigest pins) "artifact replacement pins"
+  hashes <- blockHashes raw
+  let logical (M.Dependency p stamp _ _) = (p,stamp)
+      locate (M.Dependency _ _ path _) pin = (path,pin)
+      row = ((pkg,map logical deps,hashes),zipWith locate deps pins,object)
+  (header,_) <- encode (interfaceCodec (Just checker)) cap (row,Just edges)
+  (Image _ chunks,_) <- envelope R.InterfaceFile (T.replayLimit limit after) (header : raw)
+  size <- lengthByteArray bytes
+  buffer size (\buf -> do
+    let copy pending = case pending of
+          [] -> ioReturn ()
+          block : more -> do
+            n <- lengthByteArray block
+            byteBufPutSlice buf block (0,n)
+            copy more
+    copy chunks)
 
 discoverFrom budget input = attempt (do
   (image,blocks,initial) <- readEnvelope R.InterfaceFile input Nothing budget
