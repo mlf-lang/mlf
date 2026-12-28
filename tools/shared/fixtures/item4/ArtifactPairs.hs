@@ -13,6 +13,8 @@ module Main where
 import qualified Bootstrap.ArtifactAdmission as A
 import qualified Bootstrap.ArtifactDeclarations as D
 import qualified Bootstrap.ArtifactFinal as Final
+import qualified Bootstrap.ArtifactGraph as Graph
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.ArtifactTypes as T
@@ -1185,10 +1187,203 @@ checkedPlan changed = do
       _ <- right result
       putStrLn "checked-plan"
 
+-- The CLI writes ordinary checked-artifacts plans. Rebuild these small
+-- source groups independently, before consulting any candidate interface.
+graphPackage name = "fixture-" ++ (name ++ "/0.1.0/library")
+graphSymbol who name = O.Key (graphPackage who) (F.Entity who name F.Value)
+graphName (O.Key p entity) = Artifact.definitionName p entity
+
+data GraphBody = Constant Int | Imported O.Key Bool
+
+graphInputs who name term forwarded selected closure providers =
+  moduleInputs (graphPackage who) who name term forwarded selected closure providers
+
+moduleInputs pkg who name term forwarded selected closure providers = do
+  let root = O.Key pkg (F.Entity who name F.Value)
+      owner = O.Owner pkg who
+      symbol = O.Exposed root
+      output = XName 2 (graphName root)
+      (params,targets,rhs,source,credentials) = case term of
+        Constant literal -> ([],[],XIntTerm literal,root,[])
+        Imported original flag ->
+          let x = XName 0 (graphName original)
+           in ([(x,intType)],[V.fromInt 1],XVarTerm x,original,[(O.Exposed original,O.Scheme intType flag)])
+      locate i = Right (G.Bound (value (if V.toInt i == 0 then root else source)))
+      hidden = O.Scheme intType False
+      modules = S.sortBy compareString ("MLF.Primitive" : who : closure)
+      absent (O.Block o _) = O.Scope o [] []
+      imported p = S.map (O.Owner (Artifact.crateId (Graph.interface p))) (Artifact.crateModules (Graph.interface p))
+  S.ensure (S.eqList eqString (S.map (S.compose S.fst Graph.edge) providers)
+               (Artifact.builtinCrateIdentity : S.map graphPackage closure)) "graph local postorder"
+  (ds,_) <- X.singleContext []
+  group <- Final.split (\_ -> Right intType)
+    (Final.Input ds params (XLet output rhs (XConstructor "()" [])) [(output,intType)] [V.fromInt 0] targets)
+  projection <- Final.project locate [group]
+  let own body = (body,O.Shared symbol hidden)
+      (scopes,external,local) = Final.arrangeValues pkg [(owner,S.map O.Exposed forwarded)]
+        (S.map own (Final.bodies projection)) credentials
+      unused o = S.not (S.any (\(O.Block other _) -> O.compareOwner o other == 0) external)
+      extra = S.map (\o -> O.Block o []) (S.filter unused (S.concatMap imported providers))
+      env (block,_) = A.Environment block empty [] [] []
+  Right (Graph.Inputs (S.concatMap (S.compose Artifact.crateLoweredData Graph.interface) providers)
+    [(who,modules)] Nothing projection (S.append (S.map absent extra) scopes)
+    (S.append extra external) (S.map env local) [(graphName root,(intType,False))] [(who,selected)])
+
+-- U and V share a package, but only V needs the cross-module grant.
+twoModules allow providers = do
+  let pkg = graphPackage "UV"
+      u = O.Owner pkg "U"
+      v = O.Owner pkg "V"
+      seed = O.Key pkg (F.Entity "U" "seed" F.Value)
+      result = O.Key pkg (F.Entity "V" "result" F.Value)
+      pre = O.Owner Artifact.builtinCrateIdentity "MLF.Primitive"
+      name = XName 0 (graphName seed)
+      group ds slot key ps ts term =
+        let binder = XName 2 (graphName key)
+         in Final.split (\_ -> Right intType)
+              (Final.Input ds ps (XLet binder term (XConstructor "()" [])) [(binder,intType)] [V.fromInt slot] ts)
+      locate i = Right (G.Bound (value (if V.toInt i == 0 then seed else result)))
+      member key body = (body,O.Shared (O.Exposed key) (O.Scheme intType False))
+      env (block,_) = A.Environment block empty [] [] []
+      offer key = (graphName key,(intType,False))
+  (ds,_) <- X.singleContext []
+  one <- group ds 0 seed [] [] (XIntTerm 1)
+  two <- group ds 1 result [(name,intType)] [V.fromInt 0] (XVarTerm name)
+  projection <- Final.project locate [one,two]
+  let (scopes,external,local) = Final.arrangeValues pkg [(u,[]),(v,[])]
+        (S.zipWith member [seed,result] (Final.bodies projection)) []
+  Right (Graph.Inputs (S.concatMap (S.compose Artifact.crateLoweredData Graph.interface) providers)
+    [("U",["MLF.Primitive","U"]),("V",["MLF.Primitive","U","V"])] Nothing projection
+    (O.Scope pre [] [] : scopes) (O.Block pre [] : external) (S.map env local)
+    [offer seed,offer result] [("U",[]),("V",if allow then [seed] else [])])
+
+-- Advertise one unused dictionary without granting it to X. Keep the
+-- exact type and protection even when claiming callStack as an instance.
+sparseDictionary genuine providers = do
+  let owner = O.Owner Artifact.builtinCrateIdentity "MLF.Primitive"
+  origin <- case providers of
+    [p] -> Right (Graph.interface p)
+    _ -> Left "wrong fixture providers"
+  name <- case Artifact.crateInstances origin of
+    [] -> Left "no builtin instance"
+    (key,_) : _ -> Right (if genuine then key else "mlfCallStack")
+  let key = O.Dictionary owner name
+      advertise scope@(O.Scope from _ _) =
+        if O.compareOwner owner from == 0 then O.Scope owner [] [O.Grant key] else scope
+  contract <- case (S.lookup eqString name (Artifact.crateBindings origin),S.lookup eqString name (Artifact.crateProtection origin)) of
+    (Just ty,Just flag) -> Right (O.Scheme ty flag)
+    _ -> Left "missing fixture binding"
+  Graph.Inputs ds reach entry projection scopes _ env offers selected <-
+    graphInputs "X" "item" (Constant 1) [] [] [] providers
+  Right (Graph.Inputs ds reach entry projection (S.map advertise scopes)
+    [O.Block owner [O.Shared (O.Restricted key) contract]] env offers selected)
+
+graphFiles :: String -> IO ()
+graphFiles path = do
+  let file base suffix = path ++ ("/" ++ (base ++ suffix))
+      ci base = file base ".mlfci"
+      co base = file base ".mlfco"
+      builtin = ci "builtin"
+      prelude = Graph.Builtin builtin
+      ref who = Graph.Ref (graphPackage (if who == "reverse" then "R" else who)) (ci who)
+      imports names = Graph.Imports (S.map ref names) (Just builtin)
+      pair who deps = Graph.Pair (ref who) (co who) (imports deps)
+      read files names = Graph.readGraph budget (prelude : files) (Graph.Imports (S.map ref names) Nothing)
+      load title files names sequence = do
+        rows <- read files names >>= right
+        let verified p = case Graph.checked p of
+              Nothing -> S.fst (Graph.edge p) == Artifact.builtinCrateIdentity
+              Just (package,_) -> S.length (A.groups (A.selection package)) ==
+                (if S.fst (Graph.edge p) == graphPackage "UV" then 2 else 1)
+        expect title (S.all verified rows && S.eqList eqString (S.map (S.compose S.fst Graph.edge) rows)
+          (Artifact.builtinCrateIdentity : S.map graphPackage sequence))
+        ioReturn rows
+      constant who n = graphInputs who "item" (Constant n) [] []
+      x = pair "X" [] (constant "X" 1 [])
+      y n = pair "Y" [] (constant "Y" n [])
+      p = pair "P" ["X","Y"] (constant "P" 3 ["X","Y"])
+      r = pair "R" ["Y","P"] (constant "R" 4 ["Y","X","P"])
+      order = [x,y 2,p]
+      alternate = pair "reverse" ["P","Y"] (constant "R" 4 ["X","Y","P"])
+      yOnly rows = case S.find (\node -> S.fst (Graph.edge node) == graphPackage "Y") rows of
+        Just node -> node
+        Nothing -> panic "missing Y"
+      replace from to = do
+        (err,bytes) <- readByteFileOrError from 268435456
+        if err == "" then ioReturn () else panic err
+        result <- writeByteFileOrError to bytes
+        if result == "" then ioReturn () else panic result
+  first <- load "Y P" (r : order) ["R"] ["Y","X","P","R"]
+  _ <- load "P Y" (alternate : order) ["reverse"] ["X","Y","P","R"]
+  let repeated = pair "P" ["X","X","Y"] (constant "P" 3 ["X","Y"])
+      mismatch = Graph.Imports [ref "X", Graph.Ref (graphPackage "X") (ci "Y"),ref "Y"] (Just builtin)
+      clash = Graph.Pair (ref "P") (co "P") mismatch (constant "P" 3 ["X","Y"])
+      uv yes = pair "UV" [] (twoModules yes)
+      other = pair "Other" [] (moduleInputs (graphPackage "Other") "X" "item" (Constant 1) [] [] [])
+  _ <- load "X X Y" [x,y 2,repeated] ["X","P"] ["X","Y","P"]
+  read [x,y 2,clash] ["X","P"] >>= reject "repeat-path"
+  Graph.readGraph budget [Graph.Pair (Graph.Ref Artifact.builtinCrateIdentity (ci "X")) (co "X") (imports []) (sparseDictionary False)]
+    (imports []) >>= reject "spoof"
+  _ <- load "instance" [pair "X" [] (sparseDictionary True)] ["X"] ["X"]
+  read [pair "X" [] (sparseDictionary False)] ["X"] >>= reject "dictionary"
+  _ <- load "same-package" [uv True] ["UV"] ["UV"]
+  read [uv False] ["UV"] >>= reject "same-package-denied"
+  _ <- load "one owner" [other] ["Other"] ["Other"]
+  read [x,other] ["X","Other"] >>= reject "ambiguous"
+  read [x] ["Y"] >>= reject "missing"
+  read [x,x] ["X"] >>= reject "duplicate"
+  read [Graph.Pair (ref "X") (ci "X") (imports []) (constant "X" 1 [])] ["X"] >>= reject "role"
+  read [Graph.Pair (Graph.Ref (graphPackage "X") (ci "./X")) (co "X") (imports []) (constant "X" 1 [])]
+    ["X"] >>= reject "noncanonical"
+  read [pair "X" ["P"] (constant "X" 1 []),p,y 2] ["X"] >>= reject "cycle"
+  read [x,y 2,pair "P" ["Y","X"] (constant "P" 3 ["Y","X"])] ["P"] >>= reject "order"
+  Graph.readGraph budget [prelude,x] (Graph.Imports [Graph.Ref (graphPackage "X") (ci "Y")] Nothing)
+    >>= reject "location"
+  -- R is not a graph input here. Load Y2 first, then check P1's own
+  -- edge to Y, even though Y has already been admitted this invocation.
+  replace (co "changed") (co "Y")
+  read [y 2] ["Y"] >>= reject "object"
+  replace (ci "changed") (ci "Y")
+  second <- load "new Y" [y 9] ["Y"] ["Y"]
+  let M.Dependency _ logical _ pin = Graph.dependency (yOnly first)
+      M.Dependency _ other _ newPin = Graph.dependency (yOnly second)
+  expect "physical only" (logical == other && pin /= newPin &&
+    S.snd (Graph.edge (yOnly first)) == S.snd (Graph.edge (yOnly second)))
+  read [x,y 9,p] ["Y","P"] >>= reject "stale"
+  replace (ci "original") (ci "Y")
+  replace (co "original") (co "Y")
+  let seed = graphSymbol "A" "seed"
+      answer = graphSymbol "B" "answer"
+      source = pair "A" [] (graphInputs "A" "seed" (Constant 1) [] [] [])
+      middle exports flag = pair "B" ["A"] (graphInputs "B" "answer" (Imported seed flag) exports [seed] ["A"])
+      last key selection = pair "C" ["B"] (graphInputs "C" "result" (Imported key False) [] selection ["A","B"])
+      abc = ["A","B","C"]
+      private = [source,middle [] False]
+      public = [source,middle [seed] False]
+  _ <- load "answer" (last answer [answer] : private) ["C"] abc
+  read (last seed [seed] : private) ["C"] >>= reject "not-exported"
+  read [source,middle [] True] ["B"] >>= reject "protection"
+  let restore ext = do
+        replace (ext "forward") (ext "B")
+        replace (ext "using") (ext "C")
+  restore ci
+  restore co
+  read (last seed [answer] : public) ["C"] >>= reject "not-selected"
+  rows <- load "re-export" (last seed [seed] : public) ["C"] abc
+  let original = case S.reverse rows of
+        current : _ -> case Graph.checked current of
+          Just (package,_) -> case Pair.contents (A.complete package) of
+            [M.Part _ _ [(_,G.Body _ [(_,O.Link actual)] _ _)]] -> O.compareSymbol actual (O.Exposed seed) == 0
+            _ -> False
+          Nothing -> False
+        _ -> False
+  expect "A.seed" original
+
 main :: IO ()
 main = do
   mode <- getLine
   case mode of
+    "graph" -> getLine >>= graphFiles
     "checked-plan" -> checkedPlan False
     "changed-plan" -> checkedPlan True
     "edges" -> getLine >>= edgeFiles
