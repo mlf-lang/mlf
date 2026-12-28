@@ -667,7 +667,7 @@ A.seed
 
 
 def checked_modules(scratch, compiler):
-    """Exercise exact package reuse on the host, including missing and changed mirrors."""
+    """Exercise package reuse, mirror recovery and dependency changes on the host."""
     work = (scratch / 'modules').resolve()
     work.mkdir()
     store = work / 'store'
@@ -774,6 +774,47 @@ def checked_modules(scratch, compiler):
     tools.require(report['reason'] == 'exact' and report['reused_modules'] == 1 and
                   all((work / ('client' + ext)).read_bytes() == pairs[work / ('beta' + ext)]
                       for ext in ('.mlfci', '.mlfco')), 'installed consumer restoration')
+    # A private edit in Origin changes two physical pins in Top's
+    # postorder, even though Top imports only Relay.
+    origin = spec('origin', dict(Origin='seed :: Int\nseed = 42'))
+    relay = spec('relay', dict(Relay='import Origin (seed)\nforward = seed'), [work / 'origin.mlfci'])
+    top = spec('top', dict(Top='import Relay (forward)\nvalue = forward'), [work / 'relay.mlfci'])
+    chain = write('chain', pack(['MLF-CRATE-PLAN-1', pack([pack([origin, work / 'origin']),
+                                                          pack([relay, work / 'relay'])])]))
+    chain_args = ['--steps', chain, top, '-o', work / 'top']
+
+    def products():
+        return {name + ext: (work / (name + ext)).read_bytes()
+                for name in ('origin', 'relay', 'top') for ext in ('.mlfci', '.mlfco')}
+
+    def decision(name, reason):
+        report = json.loads((work / (name + '.queries')).read_bytes())
+        reuse = reason in ('exact', 'resealed')
+        status = 'retained' if reason == 'exact' else 'written'
+        tools.require(report['reason'] == reason and report['checked_modules'] == int(not reuse)
+                      and report['reused_modules'] == int(reuse)
+                      and report['interface_file'] == report['object_file'] == status,
+                      f'{name} expected {reason}, got {report}')
+
+    invoke(*chain_args)
+    original = products()
+    write('Origin.emlf', 'module Origin (seed) where\nhidden = 43\nseed :: Int\nseed = hidden\n')
+    invoke(*chain_args)
+    decision('origin', 'no-exact-generation')
+    edited = products()
+    for name in ('relay', 'top'):
+        decision(name, 'resealed')
+        tools.require(edited[name + '.mlfci'] != original[name + '.mlfci'] and
+                      edited[name + '.mlfco'] == original[name + '.mlfco'], f'wrong reseal for {name}')
+    invoke('--no-incremental', '--verify-artifacts', *chain_args, emit='checked-artifacts')
+    tools.require(products() == edited, 'resealed output differs from full verification')
+    invoke(*chain_args)
+    for name in ('origin', 'relay', 'top'):
+        decision(name, 'exact')
+    write('Origin.emlf', 'module Origin where\nhidden = 43\nseed :: Int\nseed = hidden\n')
+    invoke(*chain_args)
+    for name in ('origin', 'relay', 'top'):
+        decision(name, 'no-exact-generation')
     return {p.name: digest(raw).decode() for p, raw in pairs.items()}
 
 
