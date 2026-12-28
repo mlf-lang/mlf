@@ -14,7 +14,7 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Provider, interface, dependency, edge, checked, readGraph,
-    frontendView, logicalDigest )
+    Summary, verifyStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -26,6 +26,7 @@ import qualified Bootstrap.ArtifactOwners as AO
 import qualified Bootstrap.ArtifactPair as AP
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactTypes as AT
+import qualified Bootstrap.BuiltinPreludeContext as Builtin
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
@@ -48,12 +49,17 @@ data File = Builtin String | Pair Ref String Imports ([Provider] -> Either Strin
 -- No expected path, digest or scope is taken from the file under review.
 data Inputs = Inputs [DataDecl] [(String,[String])] (Maybe (String,XType,Bool))
                              Final.Projection [AO.Scope] [AO.Block] [AA.Environment]
-                             [(String,(XType,Bool))] [(String,[AO.Key])]
+                             [(String,(XType,Bool))] (String -> AO.Key -> Bool)
 
 -- Children are in expanded direct order. The legacy builtin supplies
 -- only its interface. In particular it does not confer a checked object.
 data Provider = Provider [Provider] (Artifact.CrateInterface,String) AM.Dependency
-                         (Maybe (AA.Package,AT.Budget)) (Set AO.Symbol)
+                         (Maybe (AA.Package,AT.Budget)) Access
+
+-- Retained between verified plan steps. Force the index while the admitted
+-- surfaces are in scope. No pending images, bodies or proofs escape here.
+data Summary = Summary !String !(Map AO.Symbol AO.Contract)
+data Access = Legacy !(Set AO.Symbol) | Verified !Summary
 
 interface (Provider _ (iface,_) _ _ _) = iface
 dependency (Provider _ _ row _ _) = row
@@ -139,7 +145,7 @@ validateImports table imports =
 -- Reach is keyed by unqualified module identity. Check uniqueness even
 -- for the last list returned to a consumer which has not been built yet.
 moduleNames providers =
-  let names = concatMap (compose Artifact.crateModules interface) providers
+  let names = concatMap Artifact.crateModules providers
       unique = Set.fromList compareString names
    in do
      ensure (length names == Set.size unique) "artifact dependency module conflict"
@@ -167,7 +173,7 @@ readGraph budget files imports = AP.attempt (do
         [] -> do
           refs <- AP.need (traverseEither (lookupProvider done) start)
           let providers = ordered refs
-          _ <- AP.need (moduleNames providers)
+          _ <- AP.need (moduleNames (map interface providers))
           ioReturn providers
         Open ref@(Ref name path) : rest -> do
           file <- AP.need (request table ref)
@@ -189,25 +195,43 @@ readGraph budget files imports = AP.attempt (do
         Close (Pair (Ref name path) co children resolve) pending : rest -> do
           direct <- AP.need (traverseEither (lookupProvider done) (expanded children))
           local <- AP.need (traverseEither (lookupProvider done) (roots children))
-          provider <- admit name path co direct (ordered local) resolve pending
+          let providers = ordered local
+              supply (Provider _ pair row _ access) = (pair,row,access)
+          (iface,summary,pair) <- admit name co (map supply direct) (map supply providers) (\() -> resolve providers) pending
+          provider <- complete direct path (AP.interfacePin pending) iface (Just pair) (Verified summary)
           finish active done name provider rest
         Close (Builtin _) _ : _ -> AP.need (Left "unexpected builtin pair")
   walk Set.empty M.empty (map Open start))
 
+-- Only the compiler's checked Prelude or independent fresh preparation
+-- can supply the reference, including for an explicitly provided file.
+verifyBuiltin witness iface = do
+  expected <- case witness of
+    Just checked -> Right (Builtin.interface checked)
+    Nothing -> mapEither Artifact.objectInterface Artifact.builtinPrelude
+  ensure (eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity &&
+          null (Artifact.crateDependencies iface) && Artifact.sameAdmittedInterface expected iface)
+         "artifact builtin interface"
+
 readBuiltin path = do
   bytes <- Storage.readRaw path >>= AP.need
   iface <- Artifact.decodeInterfaceBytes bytes >>= AP.need
-  expected <- AP.need (mapEither Artifact.objectInterface Artifact.builtinPrelude)
-  AP.need (ensure (eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity &&
-                   null (Artifact.crateDependencies iface) && Artifact.sameAdmittedInterface expected iface)
-                  "artifact builtin interface")
+  AP.need (verifyBuiltin Nothing iface)
   pin <- byteArrayDigest bytes
-  let expose entity = AO.Exposed (AO.Key Artifact.builtinCrateIdentity entity)
-      offered = map expose (concatMap snd (Artifact.crateExports iface))
-  support <- AP.need (builtinSupport iface)
-  complete [] path pin iface Nothing (append support offered)
+  access <- AP.need (legacyAccess (const (Right Artifact.builtinCrateIdentity)) iface)
+  complete [] path pin iface Nothing access
 
--- Keep the ordered dependency identities and semantic fingerprints.
+-- Legacy imports already passed their own interface and graph checks.
+-- Re-exports still name the original package, not the forwarding package.
+legacyAccess packageOf iface = do
+  let expose e = do
+        pkg <- packageOf e
+        Right (AO.Exposed (AO.Key pkg e))
+  offered <- traverseEither expose (concatMap snd (Artifact.crateExports iface))
+  support <- builtinSupport iface
+  Right (Legacy (Set.fromList AO.compareSymbol (append support offered)))
+
+-- Keep dependency identities and semantic fingerprints in canonical package order.
 -- Paths and the object's physical fingerprint belong to the snapshot.
 logicalDigest :: Artifact.CrateInterface -> IO String
 logicalDigest iface =
@@ -217,10 +241,10 @@ logicalDigest iface =
       stripped = Artifact.CrateInterface pkg (map scrub deps) ms es reaches ds cs ins ls bs entryName "" flags front
    in ioBind (byteArrayFromString (Separate.pack (Artifact.interfaceFields stripped))) byteArrayDigest
 
-complete direct path pin iface result offered = do
+complete direct path pin iface result access = do
   logical <- logicalDigest iface
   let row = AM.Dependency (Artifact.crateId iface) logical path pin
-  ioReturn (Provider direct (Artifact.dependencyContract iface) row result (Set.fromList AO.compareSymbol offered))
+  ioReturn (Provider direct (Artifact.dependencyContract iface) row result access)
 
 -- Diagnose the referring package and the particular failed edge. Header
 -- replay in readPending still compares the complete ordered encoding.
@@ -234,29 +258,62 @@ checkRows name expected actual = case (expected,actual) of
     checkRows name more rest
   _ -> Left ("artifact provider coverage " ++ name)
 
-admit name path co direct providers resolve pending = do
-  let metadata@(AP.Metadata _ saved (AM.Edges fingerprints _ _) _ views) = AP.pendingMetadata pending
-      expected = map dependency providers
-      required = map edge direct
-      definition (AG.Body root ports _ _) = AM.Definition root ports
-      contract (Provider _ pair _ _ _) = pair
-      table = Artifact.contractMap (map contract direct)
-      offered (AM.Surface _ ports _) = map (compose symbolOf fst) ports
+inputIdentity name dependencies (Inputs _ _ _ projection scopes blocks _ _ _) =
+  let definition (AG.Body root ports _ _) = AM.Definition root ports
+   in AP.Identity name dependencies scopes blocks (map definition (Final.bodies projection))
+
+-- Dependencies were read from the current files, in this step's own
+-- postorder. Use a previous step's summary only for that exact snapshot.
+verifyStep limit ci co pin name paths rows inputs = AP.attempt (do
+  let owners ((iface,_),_,_) = map (\who -> (who,Artifact.crateId iface)) (Artifact.crateModules iface)
+      names = M.fromList compareString (concatMap owners rows)
+      packageOf e = case M.lookup compareString (Modules.owner e) names of
+        Just pkg -> Right pkg
+        Nothing -> if Artifact.isPrimitiveEntity e
+          then Right Artifact.builtinCrateIdentity
+          else Left "missing artifact export owner"
+      supply (pair@(iface,_),row@(AM.Dependency pkg _ _ actual),prior) = do
+        ensure (eqString pkg (Artifact.crateId iface)) "artifact provider identity"
+        access <- case prior of
+          Nothing -> legacyAccess packageOf iface
+          Just summary@(Summary expected _) -> do
+            ensure (eqString actual expected) "artifact provider snapshot"
+            Right (Verified summary)
+        Right (pair,row,access)
+      direct providers path =
+        let located (_,AM.Dependency _ _ file _,_) = eqString path file
+         in case find located providers of
+              Just provider -> Right provider
+              Nothing -> Left "missing direct artifact metadata"
+  providers <- AP.need (traverseEither supply rows)
+  selected <- AP.need (traverseEither (direct providers) paths)
+  pending <- AP.discover limit ci >>= AP.need
+  AP.need (ensure (eqString pin (AP.interfacePin pending)) "artifact interface moved")
+  admit name co selected providers (\() -> Right inputs) pending)
+
+admit name co direct providers resolved pending = do
+  let metadata@(AP.Metadata actual saved (AM.Edges fingerprints _ _) _ views) = AP.pendingMetadata pending
+      expected = map (\(_,row,_) -> row) providers
+      required = map (\((iface,stamp),_,_) -> (Artifact.crateId iface,stamp)) direct
+      table = Artifact.contractMap (map (\(pair,_,_) -> pair) direct)
+      offered (AM.Surface _ ports _) = map (\(port,t) -> (symbolOf port,t)) ports
+  AP.need (ensure (eqString name actual) ("artifact package identity " ++ name))
   AP.need (checkRows name expected saved)
   AP.need (ensure (eqList (eqPair eqString eqString) required fingerprints) ("artifact direct edges " ++ name))
-  names <- AP.need (moduleNames providers)
+  names <- AP.need (moduleNames (map (\((iface,_),_,_) -> iface) providers))
   let fresh (AM.Surface (AO.Owner _ who) _ _) =
         not (Modules.isBuiltinModule who || Set.member compareString who names)
   AP.need (ensure (all fresh views) "artifact local module conflict")
-  Inputs layouts reach entry projection scopes blocks environments offers selections <- AP.need (resolve providers)
+  inputs@(Inputs layouts reach entry projection scopes blocks environments offers selections) <- AP.need (resolved ())
   let edges = AM.Edges required reach entry
-      shape = AP.Identity name expected scopes blocks (map definition (Final.bodies projection))
+      shape = inputIdentity name expected inputs
   AP.need (checkImports name direct providers reach scopes blocks selections)
   pair <- AA.readPending layouts edges projection shape environments pending co >>= AP.need
   iface <- AP.need (frontendView offers metadata)
   _ <- AP.need (Artifact.validateDependencyContracts table iface)
   _ <- AP.need (Artifact.validateExportBoundaryWith (\p -> mapOptional fst (M.lookup compareString p table)) iface)
-  complete direct path (AP.interfacePin pending) iface (Just pair) (concatMap offered views)
+  let summary = Summary (AP.interfacePin pending) (M.fromList AO.compareSymbol (concatMap offered views))
+  seq summary (ioReturn (iface,summary,pair))
 
 symbolOf port = case port of
   AO.Alias _ key -> AO.Exposed key
@@ -266,21 +323,20 @@ symbolOf port = case port of
 -- Require both a direct offering and the consumer's independent scope.
 -- Reaching a module only authorizes the separate restricted support test.
 checkImports name direct providers reach scopes blocks selections = do
-  let offered (Provider _ _ _ _ ports) = ports
-      visible = Set.unions AO.compareSymbol (map offered direct)
-      owners p = map (\who -> (AO.Owner (identity p) who,p)) (Artifact.crateModules (interface p))
+  let offered symbol (_,_,access) = case access of
+        Legacy ports -> Set.member AO.compareSymbol symbol ports
+        Verified (Summary _ ports) -> M.member AO.compareSymbol symbol ports
+      owners ((iface,_),_,access) =
+        map (\who -> (AO.Owner (Artifact.crateId iface) who,(iface,access))) (Artifact.crateModules iface)
       allOwners = M.fromList AO.compareOwner (concatMap owners providers)
       moduleReach = M.fromList compareString reach
-      chosen = M.fromList compareString
-        (map (\(who,keys) -> (who,Set.fromList AO.compareSymbol (map AO.Exposed keys))) selections)
       checkPort who () (_,port) =
         let symbol = symbolOf port
             AO.Owner pkg source = AO.origin symbol
          in if eqString pkg name && eqString who source then Right () else case symbol of
-              AO.Exposed _ -> do
-                ensure (eqString pkg name || Set.member AO.compareSymbol symbol visible) "artifact direct visibility"
-                ensure (Set.member AO.compareSymbol symbol (M.findWithDefault compareString Set.empty who chosen))
-                       "artifact module selection"
+              AO.Exposed key -> do
+                ensure (eqString pkg name || any (offered symbol) direct) "artifact direct visibility"
+                ensure (selections who key) "artifact module selection"
               AO.Restricted _ ->
                 ensure (elem eqString source (M.findWithDefault compareString [] who moduleReach)) "artifact support visibility"
       checkScope () (AO.Scope (AO.Owner pkg who) imports _) =
@@ -293,14 +349,16 @@ checkImports name direct providers reach scopes blocks selections = do
   foldEither checkBlock () blocks
   foldEither checkScope () scopes
 
-checkMember provider@(Provider _ _ _ _ offered) owner () member = case member of
+checkMember (iface,access) owner () member = case member of
   AO.Shared symbol expected -> do
     ensure (AO.compareOwner owner (AO.origin symbol) == 0) "artifact provider owner"
-    actual <- case checked provider of
-      Nothing -> do
+    actual <- case access of
+      Legacy offered -> do
         ensure (Set.member AO.compareSymbol symbol offered) "artifact builtin symbol"
-        builtinContract (interface provider) symbol
-      Just (package,_) -> AO.resolve (AP.inventory (AA.complete package)) owner (AO.Link symbol)
+        builtinContract iface symbol
+      Verified (Summary _ contracts) -> case M.lookup AO.compareSymbol symbol contracts of
+        Just t -> Right t
+        Nothing -> Left "unavailable artifact symbol"
     case (actual,expected) of
       (AO.Nominal,AO.Nominal) -> Right ()
       (AO.Scheme t protected,AO.Scheme u flag) -> do

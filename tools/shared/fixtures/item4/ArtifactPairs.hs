@@ -1181,7 +1181,7 @@ checkedPlan changed = do
   spec <- getLine
   prefix <- getLine
   install <- getLine
-  result <- Session.runCheckedArtifacts True (\_ -> ioReturn (Right install)) (Just plan) spec prefix
+  result <- Session.runCheckedArtifacts True (\() -> Nothing) (\_ -> ioReturn (Right install)) (Just plan) spec prefix
   if changed then reject "stale" result
     else do
       _ <- right result
@@ -1227,7 +1227,7 @@ moduleInputs pkg who name term forwarded selected closure providers = do
       env (block,_) = A.Environment block empty [] [] []
   Right (Graph.Inputs (S.concatMap (S.compose Artifact.crateLoweredData Graph.interface) providers)
     [(who,modules)] Nothing projection (S.append (S.map absent extra) scopes)
-    (S.append extra external) (S.map env local) [(graphName root,(intType,False))] [(who,selected)])
+    (S.append extra external) (S.map env local) [(graphName root,(intType,False))] (\m k -> m == who && S.any (\e -> O.compareSymbol (O.Exposed k) (O.Exposed e) == 0) selected))
 
 -- U and V share a package, but only V needs the cross-module grant.
 twoModules allow providers = do
@@ -1255,7 +1255,7 @@ twoModules allow providers = do
   Right (Graph.Inputs (S.concatMap (S.compose Artifact.crateLoweredData Graph.interface) providers)
     [("U",["MLF.Primitive","U"]),("V",["MLF.Primitive","U","V"])] Nothing projection
     (O.Scope pre [] [] : scopes) (O.Block pre [] : external) (S.map env local)
-    [offer seed,offer result] [("U",[]),("V",if allow then [seed] else [])])
+    [offer seed,offer result] (\m k -> m == "V" && allow && O.compareSymbol (O.Exposed k) (O.Exposed seed) == 0))
 
 -- Advertise one unused dictionary without granting it to X. Keep the
 -- exact type and protection even when claiming callStack as an instance.
@@ -1384,6 +1384,13 @@ main = do
   mode <- getLine
   case mode of
     "graph" -> getLine >>= graphFiles
+    "different-builtin" -> do
+      path <- getLine
+      original <- right Artifact.builtinPrelude
+      let changed = Artifact.withObjectFingerprint (Artifact.objectInterface original) "other-object"
+      Artifact.PublishedMetadata _ admitted <- Artifact.publishMetadata path changed >>= right
+      actual <- right admitted
+      expect "different-builtin" (Artifact.sameAdmittedInterface changed actual)
     "checked-plan" -> checkedPlan False
     "changed-plan" -> checkedPlan True
     "edges" -> getLine >>= edgeFiles
