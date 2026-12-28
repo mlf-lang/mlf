@@ -1713,15 +1713,15 @@ requiredDataIn inventory members schemes =
 requiredFileDataIn inventory members schemes = case fileMemberDataRoots members of
   (types, constructors) -> selectDataRoots inventory types constructors schemes
 
-selectDataRoots (TypeInventory graph owners closures) types constructors schemes =
-  let -- Dependency.reachTable closes each component transitively. A root
-      -- already reached through another root has its entire closure here.
-      include reached name = case Dependency.graphId graph name of
-        Nothing -> reached
-        Just i -> if IS.member (V.toInt i) reached then reached else IS.union reached (V.at closures i)
-      constructor reached name = case M.lookup compareString name owners of
-        Nothing -> reached
-        Just owner -> include reached owner
+selectDataRoots inventory types constructors schemes =
+  selectLayouts inventory types constructors
+    (\owned -> foldlStrict (\reached (_, ty) -> schemeLayouts inventory reached ty) owned schemes)
+
+-- The graph is fixed by prepareData for this compilation. Each reachable
+-- set is transitively closed, so the union of the sets for the member,
+-- parameters and candidates equals a single traversal of their roots.
+schemeLayouts inventory initial root =
+  let include = includeLayout inventory
       visit reached ty pending = case ty of
         XArrow a b -> visit reached a (b : pending)
         XApply a b -> visit reached a (b : pending)
@@ -1733,9 +1733,20 @@ selectDataRoots (TypeInventory graph owners closures) types constructors schemes
       resume reached pending = case pending of
         [] -> reached
         ty : rest -> visit reached ty rest
+   in visit initial root []
+
+includeLayout (TypeInventory graph _ closures) reached name = case Dependency.graphId graph name of
+  Nothing -> reached
+  Just i -> if IS.member (V.toInt i) reached then reached else IS.union reached (V.at closures i)
+
+selectLayouts inventory@(TypeInventory graph owners _) types constructors combine =
+  let include = includeLayout inventory
+      constructor reached name = case M.lookup compareString name owners of
+        Nothing -> reached
+        Just owner -> include reached owner
       named = foldlStrict include IS.empty types
       owned = seq named (foldlStrict constructor named constructors)
-      needed = seq owned (foldlStrict (\reached (_, ty) -> visit reached ty []) owned schemes)
+      needed = seq owned (combine owned)
       nodes = Dependency.graphNodes graph
    in map (\i -> V.at nodes (V.fromInt i)) (IS.toAscList needed)
 

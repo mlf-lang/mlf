@@ -12,7 +12,7 @@
 -- that can recover a checked package, even if every group was requested.
 module Bootstrap.ArtifactAdmission
   ( Environment (..), CheckedGroups, Package, Proof,
-    readSelected, readAll, readFinal, readSource, writeSource, complete, selection, groups, source, checked, binding,
+    readSelected, readAll, readFinal, readSource, readIdentity, writeSource, writeResolvedViews, writeIdentityViews, complete, selection, groups, source, checked, binding,
   )
 where
 
@@ -57,7 +57,7 @@ groups (CheckedGroups rows) = rows
 complete (Package pair _) = pair
 selection (Package _ result) = result
 
-data Scope = Scope [DataDecl] X.ContextPool !(Set String) !IntSet
+data Scope = Scope [DataDecl] (Maybe X.ContextPool) !(Set String) !IntSet
 data Row = Row Scope G.Body
 data Table = Table O.Inventory !(Map G.Root Int) !(IntMap Row)
 
@@ -66,17 +66,38 @@ data Table = Table O.Inventory !(Map G.Root Int) !(IntMap Row)
 -- Replaying the same contract has only its own measured allowance.
 contract :: T.Budget -> O.Block -> D.Declarations -> IO (Either String (ByteArray,T.Budget))
 contract budget block dc =
-  T.writePayload budget (D.put M.part (M.Part block dc []))
+  T.writeLinear budget (D.put M.part (M.Part block dc []))
 
 compareBytes :: String -> ByteArray -> Either String (ByteArray,T.Budget) -> IO ()
 compareBytes message original candidate = case candidate of
   Left _ -> need (Left message)
   Right (actual,_) -> byteArrayEqual original actual >>= \ok -> R.require ok message
 
-validateScope :: Environment -> Either String Scope
-validateScope (Environment (O.Block _ members) (D.Declarations _ _ _ own _) imported cs ps) = do
-  let declarations = append imported own
-  (ds,pool) <- X.singleContext declarations
+data Layouts = PerModule | PackageLayouts [DataDecl] DataEnv (Maybe X.ContextPool)
+
+-- One complete checked layout environment for the entire compilation
+-- unit. Constructor and primitive authority stays local to each module.
+prepareLayouts _ Nothing budget = ioReturn (PerModule,budget)
+prepareLayouts origin (Just declarations) budget = do
+  after <- account origin budget (D.put (D.list D.declaration) declarations)
+  case origin of
+    Fresh _ -> do
+      ds <- need (Data.validateDeclarations declarations)
+      ioReturn (PackageLayouts declarations ds Nothing,after)
+    _ -> do
+      (ds,pool) <- need (X.singleContext declarations)
+      ioReturn (PackageLayouts declarations ds (Just pool),after)
+
+validateScope :: Layouts -> Environment -> Either String Scope
+validateScope layouts (Environment (O.Block _ members) (D.Declarations _ _ _ own _) imported cs ps) = do
+  (declarations,ds,pool) <- case layouts of
+    PerModule -> do
+      let declarations = append imported own
+      (ds,pool) <- X.singleContext declarations
+      Right (declarations,ds,Just pool)
+    PackageLayouts all ds pool -> do
+      ensure (null imported) "mixed artifact layout scopes"
+      Right (all,ds,pool)
   let validate item = case item of
         O.Shared _ O.Nominal -> Right ()
         O.Shared _ (O.Scheme ty _) -> Check.termType ds Map.empty ty
@@ -87,20 +108,43 @@ validateScope (Environment (O.Block _ members) (D.Declarations _ _ _ own _) impo
   let scope = Scope declarations pool (Set.fromList compareString cs) (S.fromList (map Prim.primitiveCode ps))
   seq scope (Right scope)
 
-prepare :: T.Budget -> [Environment] -> [M.Part] -> IntMap Row -> IO (IntMap Row,T.Budget)
-prepare budget environments parts rows = case (environments,parts) of
-  ([],[]) -> ioReturn (rows,budget)
+data Origin = FromPair | FromSource | Fresh [T.CostRecord]
+
+account (Fresh _) budget writer = T.measurePayload budget writer
+account _ budget writer = do
+  (_,after) <- T.writeLinear budget writer >>= need
+  ioReturn after
+
+prepare :: Origin -> Layouts -> T.Budget -> [Environment] -> [M.Part] -> IntMap Row -> IO (IntMap Row,T.Budget)
+prepare origin layouts budget environments parts rows = case (environments,parts) of
+  ([],[]) -> case origin of
+    Fresh (_ : _) -> need (Left "artifact prefix coverage")
+    _ -> ioReturn (rows,budget)
   (env@(Environment expected dc imported cs ps) : more,M.Part block saved bodies : rest) -> do
-    (bytes,next) <- contract budget block saved >>= need
-    match <- contract (T.replayLimit budget next) expected dc
-    compareBytes "artifact checking environment" bytes match
+    next <- case origin of
+      FromPair -> do
+        (bytes,after) <- contract budget block saved >>= need
+        match <- contract (T.replayLimit budget after) expected dc
+        compareBytes "artifact checking environment" bytes match
+        ioReturn after
+      -- The object prefix includes Roots 1 and its one-byte v1 tag.
+      -- The no-version checking payload has the same Roots and ends with
+      -- the one-byte count 0 instead. No body count was visited at capture.
+      Fresh [] -> need (Left "missing artifact prefix")
+      Fresh (cost : _) -> case T.repeatCost cost budget of
+        Just remaining -> ioReturn remaining
+        Nothing -> account origin budget (D.put M.part (M.Part block saved []))
+      FromSource -> account origin budget (D.put M.part (M.Part block saved []))
     let authorities = D.triple (D.list D.declaration) (D.list D.name) (D.list (D.Codec T.putWord T.getWord))
         inputs = (imported,cs,map Prim.primitiveCode ps)
-    (_,after) <- T.writePayload next (D.put authorities inputs) >>= need
-    scope <- need (validateScope env)
+    after <- account origin next (D.put authorities inputs)
+    scope <- need (validateScope layouts env)
     let add acc (i,body) = I.insert i (Row scope body) acc
         current = foldlStrict add rows bodies
-    seq current (prepare after more rest current)
+    let following = case origin of
+          Fresh (_ : costs) -> Fresh costs
+          _ -> origin
+    seq current (prepare following layouts after more rest current)
   _ -> need (Left "artifact checking modules")
 
 -- Walk direct constructor and primitive uses, including patterns and
@@ -216,8 +260,7 @@ freshName params =
       find i = if S.member i taken then find (i + 1) else XName i "result"
    in find 0
 
-checkRow :: IntMap ([XType],Maybe XType) -> Table -> IntSet -> T.Budget -> Int -> IO (Proof,T.Budget)
-checkRow originals table@(Table inventory _ _) available budget i = do
+prepareRow meter originals table@(Table inventory _ _) available budget i = do
   Row scope@(Scope layouts pool _ _) body@(G.Body root ports term _) <- need (fetch table i)
   let owner = G.rootOwner root
   (annotation,flag) <- need (declared inventory owner root)
@@ -235,34 +278,44 @@ checkRow originals table@(Table inventory _ _) available budget i = do
             arrow = XArrow ty result
          in seq next (seq arrow (next,arrow))
       core = XLet binder term (XConstructor "()" [])
-      (closed,signature) = foldlStrict wrap (core,XCon "()" []) (reverse params)
-  -- Bound the full parameter spine before checking. Then compare both
-  -- actual results with exact TY bytes, including all bound IDs.
-  (bytes,next) <- T.encode budget [signature,expected] >>= need
+      (closed,signature) = if meter
+        then (term,foldlStrict (\acc (_,ty) -> let t = XArrow ty acc in seq t t) (XCon "()" []) (reverse params))
+        else foldlStrict wrap (core,XCon "()" []) (reverse params)
+  -- Charge the full spine once. The canonical TY program is injective
+  -- on valid inputs. Check both outputs against this already bounded
+  -- shape, including all binder IDs and every type representation tag.
+  next <- if meter then T.measureTypes budget [signature,expected] else do
+    (_,after) <- T.encode budget [signature,expected] >>= need
+    ioReturn after
   -- The inferred result need not mention a parameter. Tie the complete
   -- charged spine to the types of the actual uses in the source group.
   case original of
     Nothing -> ioReturn ()
     Just (types,_) -> R.require (eqList F.exact types (map snd params)) "final artifact parameter type"
-  witness <- need (X.checkWithContexts pool (XWithData layouts closed))
+  ioReturn ((layouts,pool,closed,signature,tag,expected,body,flag),next)
+
+checkRow originals table available budget i = do
+  ((layouts,pool,closed,signature,tag,expected,body,flag),next) <- prepareRow False originals table available budget i
+  contexts <- case pool of
+    Just p -> ioReturn p
+    Nothing -> need (Left "missing artifact checking context")
+  witness <- need (X.checkWithContexts contexts (XWithData layouts closed))
   bindings <- need (X.declarationBindings witness)
   case bindings of
     [(name@(XName n hint),actual)] -> do
       R.require (n == tag && eqString hint "result") "artifact checked name"
-      replay <- T.encode (T.replayLimit budget next) [X.typeOf witness,actual]
-      compareBytes "artifact checked type" bytes replay
+      R.require (F.exact signature (X.typeOf witness) && F.exact expected actual) "artifact checked type"
       ioReturn (Proof body witness (name,actual,flag),next)
     _ -> need (Left "artifact checked inventory")
 
-checkGroups :: IntMap ([XType],Maybe XType) -> Table -> [G.Group] -> T.Budget -> IO (CheckedGroups,T.Budget)
-checkGroups originals table schedule start =
+walkGroups visit finish initial schedule start =
   let check available budget members acc = case members of
         [] -> ioReturn (reverse acc,budget)
         i : rest -> do
-          (proof,next) <- checkRow originals table available budget i
-          check available next rest (proof : acc)
+          (item,next) <- visit available budget i
+          check available next rest (item : acc)
       loop installed budget pending acc = case pending of
-        [] -> ioReturn (CheckedGroups (reverse acc),budget)
+        [] -> ioReturn (acc,budget)
         group : rest -> do
           let members = G.groupMembers group
               next = foldlStrict (\s i -> S.insert i s) installed members
@@ -270,8 +323,21 @@ checkGroups originals table schedule start =
                 G.Single _ -> installed
                 G.Recursive _ -> next
           (proofs,after) <- check available budget members []
-          seq next (loop next after rest ((group,proofs) : acc))
-   in loop S.empty start schedule []
+          let saved = finish acc group proofs
+          seq next (seq saved (loop next after rest saved))
+   in loop S.empty start schedule initial
+
+checkGroups originals table schedule start = do
+  (rev,next) <- walkGroups (checkRow originals table) (\acc group proofs -> (group,proofs) : acc) [] schedule start
+  ioReturn (CheckedGroups (reverse rev),next)
+
+-- Structural validation of the encoding of already checked source.
+-- No CheckedGroups, Proof or Package can be made by this traversal.
+checkPorts meter originals table schedule start =
+  let visit available budget i = do
+        (_,after) <- prepareRow meter originals table available budget i
+        ioReturn ((),after)
+   in walkGroups visit (\total _ units -> total + length units) 0 schedule start
 
 -- Checking and structural admission must use the same trusted resolution
 -- and the same decoded snapshot. No caller can substitute a second context
@@ -279,10 +345,13 @@ checkGroups originals table schedule start =
 -- layouts, permissions and each selected signature in addition to both file envelopes.
 readForCheck :: Maybe M.Edges -> Maybe [G.Body] -> T.Budget -> M.Context -> [Environment] -> String -> String ->
                 IO (P.Complete,Table,T.Budget)
-readForCheck extra originals budget context environments ci co = do
+readForCheck = readUsing Nothing
+
+readUsing shared extra originals budget context environments ci co = do
   (pair,next) <- P.readWith extra originals budget context ci co >>= need
   let parts = P.contents pair
-  (rows,remaining) <- prepare next environments parts I.empty
+  (layouts,start) <- prepareLayouts FromPair shared next
+  (rows,remaining) <- prepare FromPair layouts start environments parts I.empty
   table <- need (indexRows context (P.inventory pair) rows)
   ioReturn (pair,table,remaining)
 
@@ -322,8 +391,17 @@ readFinal = readSource Nothing
 
 readSource :: Maybe M.Edges -> F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
               IO (Either String (Package,T.Budget))
-readSource extra projection budget context environments ci co = attempt (do
-  (pair,table,next) <- readForCheck extra (Just (F.bodies projection)) budget context environments ci co
+readSource = readAgainst Nothing
+
+-- All arguments except the file names come from the same independent
+-- source resolution. A decoded metadata candidate supplies none of them.
+readIdentity :: [DataDecl] -> M.Edges -> F.Projection -> T.Budget -> P.Identity -> [Environment] -> String -> String ->
+                IO (Either String (Package,T.Budget))
+readIdentity layouts edges projection budget shape =
+  readAgainst (Just layouts) (Just edges) projection budget (P.identityContext shape)
+
+readAgainst shared extra projection budget context environments ci co = attempt (do
+  (pair,table,next) <- readUsing shared extra (Just (F.bodies projection)) budget context environments ci co
   originals <- need (compareProjection projection table)
   (result,after) <- checkGroups originals table (P.schedule pair) next
   ioReturn (Package pair result,after))
@@ -333,18 +411,43 @@ readSource extra projection budget context environments ci co = attempt (do
 -- any duplicate block must still fail complete assembly.
 writeSource :: Maybe M.Edges -> F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
                IO (Either String ((String,String),Int,T.Budget))
-writeSource extra projection budget context environments ci co = attempt (do
+writeSource extra projection budget context environments ci co = do
+  result <- writeSourceViews Nothing extra projection budget context environments ci co
+  ioReturn (mapEither (\(pins,count,_,after) -> (pins,count,after)) result)
+
+writeSourceViews :: Maybe [DataDecl] -> Maybe M.Edges -> F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
+                    IO (Either String ((String,String),Int,[M.Surface],T.Budget))
+writeSourceViews = writeOriginals (\_ -> FromSource) (\c -> c) writeOrdinary audit
+  where
+    audit originals table schedule remaining = do
+      (result,after) <- checkGroups originals table schedule remaining
+      let count = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (groups result)
+      seq count (ioReturn (count,after))
+
+-- A structural writer only. The caller owns the original Open.check.
+-- Candidate metadata is never a body certificate.
+writeResolvedViews :: Maybe [DataDecl] -> Maybe M.Edges -> F.Projection -> T.Budget -> M.Context -> [Environment] -> String -> String ->
+                      IO (Either String ((String,String),Int,[M.Surface],T.Budget))
+writeResolvedViews = writeOriginals (\_ -> FromSource) (\c -> c) writeOrdinary (checkPorts False)
+
+-- Does not accept an arbitrary projection or issue a checked package.
+writeIdentityViews = writeOriginals Fresh P.identityContext P.writeRecorded (checkPorts True)
+
+writeOrdinary extra budget context parts ci co verify =
+  P.writeViews extra budget context parts ci co (verify [])
+
+writeOriginals choose resolve write validate shared extra projection budget context environments ci co = attempt (do
   let add acc row@(_,G.Body root _ _ _) =
         Map.insertWith O.compareOwner append (G.rootOwner root) [row] acc
       byOwner = foldlStrict add Map.empty (mapIndexed (,) (F.bodies projection))
       part (Environment block@(O.Block owner _) dc _ _ _) =
         M.Part block dc (reverse (Map.findWithDefault O.compareOwner [] owner byOwner))
       parts = map part environments
-      verify inventory schedule next = do
-        (rows,remaining) <- prepare next environments parts I.empty
-        table <- need (indexRows context inventory rows)
+      verify costs inventory schedule next = do
+        let origin = choose costs
+        (layouts,start) <- prepareLayouts origin shared next
+        (rows,remaining) <- prepare origin layouts start environments parts I.empty
+        table <- need (indexRows (resolve context) inventory rows)
         originals <- need (compareProjection projection table)
-        (result,after) <- checkGroups originals table schedule remaining
-        let count = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (groups result)
-        seq count (ioReturn (count,after))
-  P.writeResolved extra budget context parts ci co verify)
+        validate originals table schedule remaining
+  write extra budget context parts ci co verify)

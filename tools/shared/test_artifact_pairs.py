@@ -396,10 +396,10 @@ def verify_writes(prefix):
         def data(key):
             return Path(str(prefix) + key + ext)
         for before, after in [('-exact', '-new'), ('provider-16', 'provider-16-new'),
-                              ('-control', '-new-edges')]:
+                              ('-control', '-new-edges'), ('-new-edges', '-identity')]:
             tools.require(data(before).read_bytes() == data(after).read_bytes(), 'source bytes ' + after)
         for key in ('provider-17-new', '-new-short', '-new-missing', '-new-extra', '-new-plain',
-                    '-new-both', '-new-view', '-early'):
+                    '-new-both', '-new-view', '-early', '-short-id'):
             tools.require(not data(key).exists(), 'rejected write ' + key)
 
     require_match = Path(str(prefix) + '-control.mlfco').read_bytes()
@@ -429,8 +429,121 @@ write-plain artifact checked type
 write-both type package work
 write-view artifact interface projection
 write-edges
+identity
+identity-read-budget type package work
+identity-write-budget type package work
+identity-type artifact checked type
 write-incomplete
 """
+
+
+def checked_artifacts(output, scratch, compiler, binaries):
+    """Use the production plan driver, including a repeated output prefix."""
+    work = scratch / 'plan'
+    work.mkdir()
+    builtin = work / 'builtin'
+    prefixes = [work / name for name in ('a', 'b', 'c')]
+
+    def pack(fields):
+        return ''.join(f'{len(str(field))}:{field}' for field in fields)
+
+    def write(name, text):
+        path = work / name
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def crate(name, tag, declarations, deps):
+        source = write(tag + '.emlf', f'module {name} where\n{declarations}\n')
+        return write(tag + '.spec', pack(['MLF-CRATE-1', f'fixture-{name.lower()}/0.1.0/library',
+                                          '', 'false', pack([pack([name, source])]),
+                                          pack(str(p) + '.mlfci' for p in deps),
+                                          work / (tag + '-queries'), builtin]))
+
+    a, b, c = prefixes
+    original = crate('A', 'one', 'seed :: Int\nseed = 1', [])
+    changed = crate('A', 'two', 'seed :: Int\nseed = 2', [])
+    middle = crate('B', 'middle', 'import A (seed)\nanswer = seed', [a])
+    good = crate('C', 'good', 'import B (answer)\nfinal = answer', [b])
+    bad = crate('C', 'bad', 'import B (answer)\nfinal :: Bool\nfinal = answer', [b])
+    broken = crate('C', 'broken', 'import B (answer)\nfinal =', [b])
+
+    def plan(label, last):
+        rows = [(original, a), (middle, b), (last, a)]
+        return write(label, pack(['MLF-CRATE-PLAN-1', pack(pack(row) for row in rows)]))
+
+    same = plan('same', original)
+    stale = plan('stale', changed)
+    command = [compiler, 'build', '--emit', 'checked-artifacts']
+    mode = [*command, '--no-incremental']
+    files = [p.with_suffix(ext) for p in prefixes for ext in ('.mlfci', '.mlfco')]
+
+    def invoke(args, success):
+        r = subprocess.run(args, cwd=work, capture_output=True, timeout=120)
+        tools.require((r.returncode == 0) == success and (not success or not r.stderr),
+                      f'unexpected status {r.returncode} for {args}: {r.stderr[:512]!r}')
+        if not success:
+            tools.require(r.returncode > 0 and r.stderr, 'missing ordinary compiler error')
+        return r.stderr
+
+    def build(args, steps, spec, success=True):
+        return invoke([*args, '--steps', steps, spec, '-o', c], success)
+
+    def clear():
+        for path in files:
+            path.unlink(missing_ok=True)
+
+    def snapshot():
+        tools.require(not list(work.rglob('*.mlfqr')) and not list(work.rglob('*.observed')),
+                      'unexpected query or diagnostic publication')
+        return [p.read_bytes() for p in files]
+
+    tools.require(b'checked-artifacts requires --no-incremental' in build(command, same, good, False),
+                  'missing explicit mode gate')
+    tools.require(not any(p.exists() for p in files), 'wrote without --no-incremental')
+    for args in ([good, '-o', '--target'], ['--steps', '--object-context', good, '-o', c],
+                 [good, '-o', '--verify-artifacts']):
+        tools.require(b'build --emit checked-artifacts' in invoke([*mode, *args], False),
+                      'accepted an option as a plan path or prefix')
+    build(mode, same, good)
+    reference = snapshot()
+    clear()
+    build([*mode, '--verify-artifacts'], same, good)
+    tools.require(snapshot() == reference, 'audited and direct artifacts disagree')
+
+    # An external CI cannot acquire authority from a previous process.
+    for kind in ('checked-artifacts', 'checked'):
+        for p in files[-2:]:
+            p.unlink(missing_ok=True)
+        reason = invoke([compiler, 'build', '--emit', kind, '--no-incremental',
+                         good, '-o', c], False)
+        tools.require(b'binary magic mismatch' in reason, 'unrelated external failure')
+        tools.require(not any(p.exists() for p in files[-2:]), 'external metadata trusted')
+
+    # The public signature remains Int, but B requires the original pin.
+    syntax = build(mode, same, broken, False)
+    tools.require(b'broken.emlf' in syntax and build(mode, stale, broken, False) == syntax, 'lost parse error priority')
+    for spec in (good, bad):
+        reason = build(mode, stale, spec, False)
+        tools.require(b'changed artifact dependency' in reason and bytes(a.with_suffix('.mlfci')) in reason,
+                      f'stale dependency reached C: {reason[:512]!r}')
+        tools.require(not any(p.exists() for p in files[-2:]), 'published stale consumer')
+        tools.require(files[0].read_bytes() != reference[0] and files[1].read_bytes() != reference[1]
+                      and files[2].read_bytes() == reference[2], 'wrong repeated-prefix fixture')
+
+    cases = []
+    for engine, binary in binaries.items():
+        for stack in tools.STACKS:
+            clear()
+            stdout = execute(output, binary, stack, engine + '-plan',
+                             ['checked-plan', same, good, c, builtin.with_suffix('.mlfci')], b'checked-plan\n')
+            tools.require(snapshot() == reference, 'plan changed across compilers or stack sizes')
+            clear()
+            changed = execute(output, binary, stack, engine + '-changed',
+                                  ['changed-plan', stale, bad, c, builtin.with_suffix('.mlfci')],
+                                  b'stale changed artifact dependency ' + bytes(files[0]) + b'\n')
+            tools.require(not any(p.exists() for p in files[-2:]), 'wrote on stale graph')
+            cases.append(dict(engine=engine, stack_mib=stack, stdout=stdout, stale=changed))
+    return dict(runs=cases, pairs=[digest(b).decode() for b in reference])
 
 
 def qualify(output, scratch, binaries):
@@ -496,7 +609,7 @@ def main():
     output = args.output.resolve()
     tools.require(not output.is_relative_to(receipt.parent), 'output overlaps producer')
     output.mkdir()
-    files = (receipt, FIXTURE, Path(__file__), Path(tools.__file__), ROOT / 'runtime/mlf_runtime.c')
+    files = (receipt, FIXTURE, Path(__file__), Path(tools.__file__), tools.RUNNER, ROOT / 'runtime/mlf_runtime.c')
     inputs = {str(path): tools.sha(path) for path in files}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     with tempfile.TemporaryDirectory(dir=output) as directory:
@@ -504,6 +617,7 @@ def main():
         images = {name: tools.sha(path) for name, path in binaries.items()}
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)
+        results['plan'] = checked_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
         tools.require(images == {n: tools.sha(p) for n, p in binaries.items()}, 'changed fixture')
     authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     tools.require(all(tools.sha(Path(p)) == h for p, h in inputs.items()), 'changed test input')

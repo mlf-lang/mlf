@@ -15,8 +15,8 @@
 module Bootstrap.ArtifactOwners
   ( Owner (..), Key (..), Support (..), Symbol (..), Port (..),
     Contract (..), Member (..), Scope (..), Block (..), Reference (..),
-    Inventory, assemble, project, resolve, entry,
-    compareOwner, compareSymbol, origin, valueCount, resolveValue,
+    Inventory, assemble, project, resolve, entry, exact,
+    compareOwner, compareSymbol, origin, valueCount, hasBinding, resolveValue,
   )
 where
 
@@ -145,6 +145,46 @@ termSymbol symbol = case symbol of
   Exposed (Key _ entity) -> F.compareSpace (F.space entity) F.Terms == 0
   Restricted (Layout _) -> False
   Restricted _ -> True
+
+-- Equality of the TY programs. In particular, retain literal binder IDs,
+-- the representation of bottom and the distinction between Con and Apply.
+-- Descend into the next child directly. Only a right sibling or the
+-- remaining arguments need a frame, even on very deep arrow chains.
+data Compare
+  = Done
+  | Types XType XType Compare
+  | Kinds Kind Kind Compare
+  | Arguments [XType] [XType] Compare
+
+exact :: XType -> XType -> Bool
+exact a b = sameType a b Done
+
+resume work = case work of
+  Done -> True
+  Types x y rest -> sameType x y rest
+  Kinds x y rest -> sameKind x y rest
+  Arguments xs ys rest -> sameArgs xs ys rest
+
+sameArgs xs ys rest = case (xs,ys) of
+  ([],[]) -> resume rest
+  (x : us,y : vs) -> sameType x y (Arguments us vs rest)
+  _ -> False
+
+sameKind x y rest = case (x,y) of
+  (Star,Star) -> resume rest
+  (KArrow l r,KArrow u v) -> sameKind l u (Kinds r v rest)
+  _ -> False
+
+sameType x y rest = case (x,y) of
+  (XVar (XTyVar i),XVar (XTyVar j)) -> i == j && resume rest
+  (XBot,XBot) -> resume rest
+  (XBotKind k,XBotKind l) -> sameKind k l rest
+  (XArrow l r,XArrow u v) -> sameType l u (Types r v rest)
+  (XApply l r,XApply u v) -> sameType l u (Types r v rest)
+  (XCon n xs,XCon m ys) -> eqString n m && sameArgs xs ys rest
+  (XForall (XTyVar i) t z,XForall (XTyVar j) u w) ->
+    i == j && sameType t u (Types z w rest)
+  _ -> False
 
 data Surface = Surface !(Map Port Symbol) !(Set Symbol)
 

@@ -14,8 +14,8 @@ module Bootstrap.ArtifactDeclarations
   ( Declarations (..),
     InstanceHead (..),
     Codec (..), put, get, pair, triple, via, list, name, declaration,
-    entity,
-    encode,
+    entity, entityFields,
+    encode, measure,
     decode,
   )
 where
@@ -295,24 +295,31 @@ fixity = Codec write read
       let build = if n < 10 then InfixLeft else if n < 20 then InfixRight else InfixNone
       W.returnRead (build (remInt n 10), next)
 
+entityFields :: M.Entity -> T.Fields -> T.Fields
+entityFields (M.Entity a b c) rest =
+  T.LabelField a (T.LabelField b (roleFields c rest))
+
+roleFields :: M.Role -> T.Fields -> T.Fields
+roleFields value rest =
+  let send tag = T.CodeField tag rest
+      named tag n = T.CodeField tag (T.LabelField n rest)
+   in case value of
+        M.Value -> send 180
+        M.Datatype -> send 181
+        M.Class -> send 182
+        M.Constructor n -> named 183 n
+        M.Method n -> named 184 n
+        M.BuiltinType -> send 185
+        M.Primitive p -> T.CodeField 186 (send (P.primitiveCode p))
+        M.Boolean b -> T.CodeField 187 (send (if b then 1 else 0))
+        M.ManagedConstraint -> send 188
+        M.TypeSynonym -> send 190
+        M.FieldSelector n -> named 191 n
+
 role :: Codec M.Role
 role = Codec write read
   where
-    write value out =
-      let send tag = T.putWord tag out
-          named tag n = send tag >>= T.putSymbol n
-       in case value of
-            M.Value -> send 180
-            M.Datatype -> send 181
-            M.Class -> send 182
-            M.Constructor n -> named 183 n
-            M.Method n -> named 184 n
-            M.BuiltinType -> send 185
-            M.Primitive p -> send 186 >>= T.putWord (P.primitiveCode p)
-            M.Boolean b -> send 187 >>= put boolean b
-            M.ManagedConstraint -> send 188
-            M.TypeSynonym -> send 190
-            M.FieldSelector n -> named 191 n
+    write value = T.putFields (roleFields value T.EndFields)
     read input = do
       (tag, next) <- T.getWord input
       let simple value = W.returnRead (value, next)
@@ -360,9 +367,12 @@ payload = via
   (pair (triple (list declaration) (list classDecl) (list instanceHead)) (pair (list declaration) metadata))
 
 encode :: T.Budget -> Declarations -> IO (Either String (ByteArray, T.Budget))
-encode budget value = T.writePayload budget (\out -> do
+encode budget value = T.writeLinear budget (writeDeclarations value)
+measure budget value = T.measurePayload budget (writeDeclarations value)
+
+writeDeclarations value out = do
   next <- T.putWord 68 out >>= T.putWord 67 >>= T.putWord 1
-  put payload value next)
+  put payload value next
 
 decode :: T.Budget -> ByteArray -> IO (Either String (Declarations, T.Budget))
 decode budget bytes = T.readPayload budget bytes (\input -> do

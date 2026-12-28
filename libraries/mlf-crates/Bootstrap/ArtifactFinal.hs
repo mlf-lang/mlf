@@ -11,15 +11,20 @@
 -- The declaration IDs supplied by finish are transient. Only references
 -- resolved against their defining modules may cross the file boundary.
 module Bootstrap.ArtifactFinal
-  ( Input (..), Group, split, members, exact, Row (..), Projection, project, bodies, originals )
+  ( Input (..), Group, split, members, exact, Row (..), Projection, project, bodies, originals,
+    Values (..), planValues, arrangeValues, signature )
 where
 
 import qualified Bootstrap.ArtifactGroups as G
 import qualified Bootstrap.ArtifactOwners as O
+import qualified Bootstrap.Data as D
+import qualified Bootstrap.Primitive as Prim
 import qualified Bootstrap.EvidenceBoundary as Boundary
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as I
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as F
+import qualified Bootstrap.Set as S
 import Bootstrap.Std
 import Bootstrap.Types
 import qualified Bootstrap.X.Check as Check
@@ -44,34 +49,8 @@ data Projection = Projection [(G.Body,XType,([XType],Maybe XType))]
 originals (Projection xs) = xs
 bodies (Projection xs) = map (\(body,_,_) -> body) xs
 
--- Equality of the TY programs. In particular, retain literal binder IDs,
--- the representation of bottom and the distinction between Con and Apply.
-data Compare = Types XType XType | Kinds Kind Kind | Arguments [XType] [XType]
-
 exact :: XType -> XType -> Bool
-exact a b =
-  let loop work = case work of
-        [] -> True
-        job : rest -> case job of
-          Kinds x y -> case (x,y) of
-            (Star,Star) -> loop rest
-            (KArrow l r,KArrow u v) -> loop (Kinds l u : Kinds r v : rest)
-            _ -> False
-          Arguments xs ys -> case (xs,ys) of
-            ([],[]) -> loop rest
-            (x : us,y : vs) -> loop (Types x y : Arguments us vs : rest)
-            _ -> False
-          Types x y -> case (x,y) of
-            (XVar (XTyVar i),XVar (XTyVar j)) -> i == j && loop rest
-            (XBot,XBot) -> loop rest
-            (XBotKind k,XBotKind l) -> loop (Kinds k l : rest)
-            (XArrow l r,XArrow u v) -> loop (Types l u : Types r v : rest)
-            (XApply l r,XApply u v) -> loop (Types l u : Types r v : rest)
-            (XCon n xs,XCon m ys) -> eqString n m && loop (Arguments xs ys : rest)
-            (XForall (XTyVar i) t z,XForall (XTyVar j) u w) ->
-              i == j && loop (Types t u : Types z w : rest)
-            _ -> False
-   in loop [Types a b]
+exact = O.exact
 
 sameBinder (XName i x) (XName j y) = i == j && eqString x y
 
@@ -80,9 +59,13 @@ sameBinder (XName i x) (XName j y) = i == j && eqString x y
 -- Local XName numbers have meaning only inside this particular fragment.
 split :: (V.Index Declaration -> Either String XType) -> Input -> Either String Group
 split signatureOf (Input ds parameters term binders owners targets) = do
-  let confirm (i,(_,ty)) = do
-        supplied <- signatureOf i
-        ensure (exact ty supplied) "final artifact slot type"
+  let confirm xs ys = case (xs,ys) of
+        (i : is, (_,ty) : ts) -> do
+          supplied <- signatureOf i
+          ensure (exact ty supplied) "final artifact slot type"
+          confirm is ts
+        ([],[]) -> Right ()
+        _ -> Left "final artifact slot count"
       slot i (name,ty) = (X.nameId name,(i,ty))
       external = zipWith slot targets parameters
       names = zip owners binders
@@ -110,8 +93,8 @@ split signatureOf (Input ds parameters term binders owners targets) = do
         traverseEither (member ids) (zip names defs)
   ensure (length targets == length parameters) "final artifact parameter count"
   ensure (length owners == length binders) "final artifact owner count"
-  _ <- traverseEither confirm (zip targets parameters)
-  _ <- traverseEither confirm names
+  confirm targets parameters
+  confirm owners binders
   case term of
     XLet binder rhs (XConstructor "()" []) -> do
       values <- rows False [(binder,Nothing,rhs)]
@@ -154,3 +137,78 @@ resolve locate (Row i _ _ rhs uses occurrences) = do
             O.Link _ -> Right (name,ref)
   ports <- traverseEither argument uses
   Right (G.Body root ports rhs occurrences)
+
+-- Keep declarations in their independent definition order while grouping
+-- physical rows by their defining module. Every local block is present,
+-- including modules with no value definitions.
+data Values = Values [O.Scope] [O.Block] [(O.Block,[(Int,G.Body)])] [G.Group]
+
+port :: O.Symbol -> O.Port
+port symbol = case symbol of
+  O.Exposed key@(O.Key _ entity) -> O.Alias (F.spelling entity) key
+  O.Restricted support -> O.Grant support
+
+-- Constructors and primitives have no checked value definition. Materialize
+-- their contracts from the layout or ABI, in declaration-parameter order.
+signature :: Map String (DataDecl,ConstructorDecl) -> String -> F.Entity -> Either String O.Contract
+signature constructors name entity =
+  let instantiate params fields = do
+        let binders = mapIndexed (\i (n,k) -> (n,(XTyVar i,k))) params
+            env = M.fromList compareString (map (\(n,(v,_)) -> (n,XVar v)) binders)
+            close (_,(v,k)) t = XForall v (T.bottomKind k) t
+        body <- T.instantiateField env fields
+        Right (O.Scheme (foldr close body binders) False)
+   in case F.role entity of
+        F.Primitive p -> uncurry instantiate (Prim.primitiveSignature p)
+        F.Boolean _ -> Right (O.Scheme (XCon "Bool" []) False)
+        F.Constructor _ -> case M.lookup compareString name constructors of
+          Nothing -> Left ("missing artifact constructor " ++ name)
+          Just (d,c) ->
+            let result = Applied (D.datatypeName d) (map Parameter (D.datatypeParameters d))
+             in instantiate (D.datatypeBinders d) (foldr Function result (D.constructorFields c))
+        _ -> Right O.Nominal
+
+planValues :: String -> [(O.Owner,[O.Symbol])] -> [(G.Body,O.Member)] ->
+              [(O.Symbol,O.Contract)] -> Either String Values
+planValues package surfaces entries dependencies = do
+  let (scopes,external,local) = arrangeValues package surfaces entries dependencies
+      bodies = map fst entries
+      roots = map (\(G.Body root _ _ _) -> root) bodies
+  inventory <- O.assemble scopes (append external (map fst local))
+  schedule <- G.plan inventory package roots bodies
+  Right (Values scopes external local schedule)
+
+arrangeValues package surfaces entries dependencies =
+  let add table (i,(body@(G.Body root _ _ _),item)) =
+        M.insertWith O.compareOwner append (G.rootOwner root) [(item,(i,body))] table
+      index = foldlStrict add M.empty (mapIndexed (,) entries)
+      provider table (target,contract) =
+        M.insertWith O.compareOwner append (O.origin target) [O.Shared target contract] table
+      supplied = M.fromList O.compareSymbol dependencies
+      additional = foldlStrict provider M.empty (M.toList supplied)
+      block (owner,_) =
+        let rows = reverse (M.findWithDefault O.compareOwner [] owner index)
+            other = reverse (M.findWithDefault O.compareOwner [] owner additional)
+         in (O.Block owner (append (map fst rows) other),map snd rows)
+      local = map block surfaces
+      remote (O.Owner p _,_) = not (eqString p package)
+      external = map (\(o,ms) -> O.Block o (reverse ms)) (filter remote (M.toList additional))
+      outgoing member = case member of
+        O.Shared symbol _ -> Just symbol
+        _ -> Nothing
+      demand who acc symbol =
+        if O.compareOwner who (O.origin symbol) == 0 then acc
+        else S.insert O.compareSymbol symbol acc
+      visit who set (_,G.Body _ params _ _) =
+        let use acc (_,ref) = case ref of
+              O.Local _ _ -> acc
+              O.Link symbol -> demand who acc symbol
+         in foldlStrict use set params
+      scope (O.Block who members,rows) forwarded =
+        let used = foldlStrict (visit who) S.empty rows
+            required = foldlStrict (demand who) used forwarded
+            rights = map (\s -> (O.origin s,port s)) (S.toList required)
+            offers = append (mapMaybe outgoing members) forwarded
+         in O.Scope who rights (map port offers)
+      scopes = append (map (\b -> scope (b,[]) []) external) (zipWith scope local (map snd surfaces))
+   in (scopes,external,local)
