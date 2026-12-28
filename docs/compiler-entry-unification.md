@@ -182,6 +182,17 @@ parameter targets (even unused ones) and recursion. Groups share equal
 layout vectors. Each right-hand side still occurs once, in its defining
 module. Regenerate older typed objects before using the object reader.
 
+A candidate component can lower to several ordered declaration layers.
+The index keeps one group with its original parameters and binder order.
+The group tag is 0 for one sequential binding or 1 for one recursive
+layer, including singleton recursion. These encodings are unchanged.
+Tag 2 introduces a list of at least two widths, outermost first. Zero
+consumes one sequential binder. A positive width consumes that many
+recursive peers. The widths must consume exactly the group's binders.
+Each right-hand side sees the parameters and earlier layers. Only a
+recursive layer also sees its own members. Older version 4 readers reject
+tag 2. Upgrade the reader before using objects with multiple layers.
+
 The independent object reader takes an explicit object path alongside
 each installed interface except the builtin. It checks the exact object
 pinned by that interface. It reconstructs the selected imports and

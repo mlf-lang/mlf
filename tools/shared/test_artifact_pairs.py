@@ -1154,6 +1154,36 @@ readDefault = use (3 :: Int)""", ['Api'])
     build('Palette', palette)
     plain.unlink()
     quiet.unlink()
+    # Client may use Provider.helper, but it cannot use Kernel.minus.
+    # The candidate cycle includes bounce, which lowers to an earlier let.
+    provider = write('layer-provider.emlf', """module Provider (R(..), helper) where
+import MLF.Primitive (Bool(..))
+import Kernel (K(..))
+import Client (bounce)
+helper :: Bool -> Bool
+helper x = minus (bounce x)
+class R a where
+  readOne :: a -> Bool
+  readTwo :: a -> Bool
+  readTwo x = helper (readOne x)
+""")
+    client = write('layer-client.emlf', """module Client where
+import MLF.Primitive (Bool(..))
+import Provider (R(..), helper)
+data Box = Box Bool
+instance R Box where
+  readOne (Box x) = helper x
+bounce :: Bool -> Bool
+bounce x = x
+""")
+    kernel = spec('Kernel', 'kernel', """import MLF.Primitive (Bool(..))
+class K a where
+  minus :: a -> a
+instance K Bool where
+  minus x = x""", exports=' (K(..))', others=[('Provider', provider), ('Client', client)])
+    build('Kernel', kernel)
+    for path in (provider, client, kernel, kernel.with_suffix('.emlf')):
+        path.unlink()
     old = {name: images(name) for name in ('Top', 'Forward', 'Client')}
     for source in ('api', 'relay', 'mid', 'upper', 'dormant', 'palette'):
         for ext in ('.emlf', '.spec'):
@@ -1239,6 +1269,21 @@ readDefault = use (3 :: Int)""", ['Api'])
     # already indexed showsPrec (15). Keep the Bool instance and body.
     edited('Palette', 'selector', 1, op(0, 0, 2, 0, 20, 3, 4, 1, 1),
            op(0, 0, 2, 0, 15, 3, 4, 1, 1), b'artifact original parameter scope')
+
+    objects('layers', [('Kernel', row('Kernel'))], b'checked 0 8\n')
+    # A plain binder followed by three recursive peers. Reject redundant
+    # single layers, empty tables and widths that cannot partition the group.
+    layers = op(2, 2, 0, 3)
+    for tag, widths in [('empty', []), ('single', [4]), ('short', [0, 2]), ('long', [0, 4])]:
+        edited('Kernel', 'layers-' + tag, 1, layers, op(2, len(widths), *widths),
+               b'artifact original layers')
+    edited('Kernel', 'layers-varint', 1, layers, op(2, 130, 0, 0, 3),
+           b'noncanonical binary varint')
+    # The width sum alone is insufficient. Removing the recursive scope
+    # leaves a forward reference to helper in the dictionary.
+    edited('Kernel', 'layers-forward', 1, layers, op(2, 4, 0, 0, 0, 0),
+           b'unbound term variable module_c1_fixturez2dzKernelz2fz0z2ez1z2ez0z2fzlibrary_'
+           b'8z3azProvider6z3azhelper5z3azvalue0z3az')
     for name in ('Api', 'Relay', 'Mid', 'Upper'):
         (base / (name + '.mlfco')).unlink()
 

@@ -104,11 +104,18 @@ spellings separate from both transient slots and persistent keys:
   deferred to a follow-up PR under open issue `#42`.
 - **`DefiningScope` (`CandidateEnvironment`, `ScopeOwner`, `SDeclScope`)**:
   Associates a declaration or copied helper with the instance and superclass
-  candidates visible at its defining module. Copying a helper closure into an
-  instance method shifts the method and helper local slots into disjoint ranges
-  for both binders and uses while preserving the helper's defining `DeclId` and
-  `DefiningScope` so evidence resolution observes definition-site visibility
-  rather than call-site visibility.
+  candidates visible at its defining module. A local instance method can
+  absorb helpers defined in the same module. Their binders and uses move to
+  disjoint local slot ranges and keep their defining `DeclId` and
+  `DefiningScope`. Calls to imported helpers remain references, including
+  calls reached through a local helper. The provider resolves the evidence
+  and checks the imports used by its own body. For example, in the
+  `candidateError` case, `Provider.helper` calls `Kernel.minus`. A
+  `K Bool` instance visible only in `Client` cannot supply the missing
+  evidence. The missing instance is the same, but the diagnostic moves
+  from the instance in `Client` to the call in `Provider.helper`.
+  The changed closure can also change group membership and ordinary
+  checked object bytes.
 - **Solver `NodeId` (and `Fresh` name allocation)**: Constraint graph nodes
   belong to an independent solver domain. `Fresh` is a collision-free
   name-allocation mechanism (not a separate semantic identity domain) used where
@@ -254,12 +261,14 @@ See `DeclQueryControls.hs` (including `--p0-audit`), `SeparateCrates.hs`,
 top-level user declaration RHS unchanged to the resolver; only instance-method
 closure attaches `SSourceDefinition`, and only inside instance method bodies:
 inherited instances run through `Surface.closeSourceInstance`, while local
-instances run through `Surface.closeIndexedInstance (Surface.helperEdgeScope edges)`
-(and named compatibility plans use `Separate.closeInstance`). Because
-`closeIndexedInstance` recursively absorbs reachable local helpers into the
-instance method body, ordinary parsed top-level user definitions never carry
-top-level `copied` markers, and absorbed local helpers leave no back-edge into a
-mutual SCC with the instance dictionary. In `DeclQueryControls.hs`, the parsed
+instances run through `Surface.closeIndexedInstance` (and named compatibility
+plans use `Separate.closeInstance`). In `Crate.prepareCratePhasedUsing`, the
+instances of a module share a `Surface.helperScope` built with the package
+symbol slots and that module's bindings. Both helper discovery and the
+component traversal stay inside the module. The package graph still includes
+cross-module edges. Absorbed helpers leave no back-edge to the dictionary.
+An imported helper can still be in a mixed component with that dictionary.
+In `DeclQueryControls.hs`, the parsed
 recursive-instance file test compiles, links, and runs to `35` across 6
 single-member SCCs (cold and warm, re-inferring 1 group on a `main` edit), while
 the multi-member `f,g,dictionary` genuine mixed-SCC positive control is verified
@@ -272,6 +281,15 @@ recursive helpers, or conservative dictionary edges), ordinary file compilation
 single indexed pipeline without whole-crate fallback, retaining member IDs,
 conservative protection, deferred evidence edges, and post-inference
 `SourceInference.refineInferredMixed` refinement within the component.
+
+The candidate graph may keep a group together even when lowering splits
+its declaration spine into several layers. The typed object index retains
+one parameter list and the original binder order. For example, a
+sequential `bounce` followed by three mutually recursive definitions uses
+widths `[0, 3]`. Each layer can refer to its predecessors, and recursive
+peers can refer to one another. The reader reconstructs these scopes
+before checking the group. Final free references alone cannot recover
+the original layers. See the [object encoding](compiler-entry-unification.md).
 
 **Remaining follow-up work under open issue `#42`:**
 
