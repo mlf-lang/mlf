@@ -675,15 +675,14 @@ prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
         let allClasses =
               append (concatMap (\p -> Artifact.crateClasses (snd p)) interfaces) ownClasses
         inheritedInstances <- sequenceEither (externalInstanceOwners interfaces)
-        let localRows =
-              concatMap
-                ( \unit ->
-                    map
-                      (\inst -> (compilationName unit, inst))
-                      (Modules.resolvedInstances (compilationContents unit))
-                )
-                resolved
-            localNamed = map (\(owner, row) -> (owner, R.namedInstance (Dependency.symbolName symbols) row)) localRows
+        -- Keep package IDs, but close methods only over their own module.
+        -- Imported helpers must remain references to their defining module.
+        let instanceRows unit =
+              let scope = Surface.helperScope (Dependency.BoundValues symbols (compilationBindings unit))
+                  row inst = (compilationName unit, scope, inst)
+               in map row (Modules.resolvedInstances (compilationContents unit))
+            localRows = concatMap instanceRows resolved
+            localNamed = map (\(owner, _, row) -> (owner, R.namedInstance (Dependency.symbolName symbols) row)) localRows
         localSimplified <-
           Surface.simplifyDerivedInstances
             allClasses
@@ -745,12 +744,11 @@ prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
                         mapEither (name,) (Surface.closeSourceInstance members memberMap inst)
                     )
                     inheritedInstances
-                let closeLocal = Surface.closeIndexedInstance (Surface.helperEdgeScope edges)
-                    replaceContext (SInstanceDecl _ ctx _ _ _) (R.Instance vs _ c h ms) = R.Instance vs ctx c h ms
+                let replaceContext (SInstanceDecl _ ctx _ _ _) (R.Instance vs _ c h ms) = R.Instance vs ctx c h ms
                 local <-
                   traverseEither
-                    ( \(metadata, row) ->
-                        mapEither (fst (snd metadata),) (closeLocal (replaceContext (snd (snd metadata)) (snd row)))
+                    ( \((_, (name, inst)), (_, scope, row)) ->
+                        mapEither (name,) (Surface.closeIndexedInstance scope (replaceContext inst row))
                     )
                     (zip localInstances localRows)
                 buildPlan

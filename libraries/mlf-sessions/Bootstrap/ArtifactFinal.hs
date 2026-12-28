@@ -69,7 +69,6 @@ split signatureOf (Input ds parameters term binders owners targets) = do
       slot i (name,ty) = (X.nameId name,(i,ty))
       external = zipWith slot targets parameters
       names = zip owners binders
-      peers = zipWith slot owners binders
       select ids name =
         case I.lookup (X.nameId name) ids of
           Nothing -> Left "unbound final artifact parameter"
@@ -82,35 +81,69 @@ split signatureOf (Input ds parameters term binders owners targets) = do
         let occurrences = Traverse.freeNamesDecoded rhs
         used <- traverseEither (select ids) (Boundary.nubNames occurrences)
         Right (Row i name ty rhs used occurrences)
-      rows recursive defs = do
-        ensure (length defs == length owners) "final artifact binding count"
-        let ids = I.fromList (if recursive then append peers external else external)
-            expected = length targets + (if recursive then length owners else 0)
-        ensure (I.size ids == expected) "duplicate final artifact binder"
-        -- A plain binder must be fresh but cannot scope over its own RHS.
-        ensure (recursive || all (\(name,_) -> not (I.member (X.nameId name) ids)) binders)
-          "duplicate final artifact binder"
-        traverseEither (member ids) (zip names defs)
+      -- Extend a plain binding only after its RHS. For a recursive
+      -- layer, install exactly its peers before resolving any RHS.
+      extend ids (owner,pair) = do
+        let (key,entry) = slot owner pair
+        ensure (not (I.member key ids)) "duplicate final artifact binder"
+        Right (I.insert key entry ids)
+      declare (ids,left,acc) (binder,ty,rhs) = case left of
+        [] -> Left "final artifact binding count"
+        entry : more -> do
+          next <- extend ids entry
+          seq next (Right (next,more,(entry,(binder,Just ty,rhs)) : acc))
+      infer ids scope (values,results) pair@(_,(_,signature,rhs)) = do
+        row <- member ids pair
+        actual <- Check.inferIn ds scope rhs
+        case signature of
+          Nothing -> Left "final artifact recursive type"
+          Just ty -> ensure (T.alphaEq ty actual) "final artifact recursive result"
+        Right (row : values,Just actual : results)
+      plain ids env checked entry@(_,(_,ty)) rest binder rhs = do
+        next <- extend ids entry
+        row <- member ids (entry,(binder,Nothing,rhs))
+        if checked then Check.termType ds M.empty ty else Right ()
+        -- A last plain declaration has no successor. In particular, a
+        -- single let needs only the ID table, never the checker map.
+        if null rest
+          then Right (ids,env,row)
+          else
+            let terms = M.insert X.compareName binder ty (Check.termEnv env)
+             in seq next (seq terms (Right (next,XEnv M.empty terms,row)))
+      recursive ids env checked left values results defs = do
+        (next,rest,rev) <- foldEither declare (ids,left,[]) defs
+        scope <- Check.recursiveScope ds env defs
+        -- Validate the starting environment once. recursiveScope
+        -- and the sequential case check every subsequent addition.
+        if checked then Right () else do
+          _ <- Check.checkerIn ds scope
+          Right ()
+        (rows,types) <- foldEither (infer next scope) (values,results) (reverse rev)
+        Right (next,scope,rest,rows,types)
+      -- Keep the tail calls outside Either continuations on long spines.
+      walk ids env checked left values results source = case source of
+        XLet binder rhs body -> case left of
+          [] -> Left "final artifact binding count"
+          entry : rest -> case plain ids env checked entry rest binder rhs of
+            Left err -> Left err
+            Right (next,scope,row) ->
+              walk next scope checked rest (row : values) (Nothing : results) body
+        XLetRec [] _ -> Left "empty artifact recursion"
+        XLetRec defs body -> case recursive ids env checked left values results defs of
+          Left err -> Left err
+          Right (next,scope,rest,rows,types) -> walk next scope True rest rows types body
+        XConstructor "()" [] -> do
+          ensure (null left && not (null values)) "final artifact binding count"
+          Right (Group (reverse values) (reverse results))
+        _ -> Left "final artifact group shape"
   ensure (length targets == length parameters) "final artifact parameter count"
   ensure (length owners == length binders) "final artifact owner count"
   confirm targets parameters
   confirm owners binders
-  case term of
-    XLet binder rhs (XConstructor "()" []) -> do
-      values <- rows False [(binder,Nothing,rhs)]
-      Right (Group values [Nothing])
-    XLetRec defs (XConstructor "()" []) -> do
-      values <- rows True (map (\(binder,ty,rhs) -> (binder,Just ty,rhs)) defs)
-      let params = M.fromList X.compareName parameters
-          infer check (_,ty,rhs) = do
-            actual <- check rhs
-            ensure (T.alphaEq ty actual) "final artifact recursive result"
-            Right (Just actual)
-      env <- Check.recursiveScope ds (XEnv M.empty params) defs
-      check <- Check.checkerIn ds env
-      results <- traverseEither (infer check) defs
-      Right (Group values results)
-    _ -> Left "final artifact group shape"
+  let ids = I.fromList external
+      env = XEnv M.empty (M.fromList X.compareName parameters)
+  ensure (I.size ids == length targets) "duplicate final artifact binder"
+  walk ids env False names [] [] term
 
 project :: (V.Index Declaration -> Either String G.Root) -> [Group] -> Either String Projection
 project locate groups = do

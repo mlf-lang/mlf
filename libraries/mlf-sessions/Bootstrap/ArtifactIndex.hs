@@ -41,7 +41,12 @@ import MLF.Primitive
 -- when no source-level name from this module occurs in any term.
 -- Layout keys include the distinction between DataDecl and DataDeclK.
 data Index = Index [(String,[(String,Selection)])] [(String,Bool)] [[Int]] [O.Symbol] [Group]
-data Group = Group !Bool !Int [(Int,Int)] [XName]
+data Group = Group Spine !Int [(Int,Int)] [XName]
+
+-- The candidate SCC used to prepare a group can split after lowering.
+-- Keep its one parameter vector and record only the lexical boundaries.
+-- Zero binds one non-recursive value. A positive width is a letrec.
+data Spine = Single Bool | Layers [Int]
 
 -- Only the ordinal and the target key cross the wire. For accounting
 -- use the same types which have already passed the source slot checks.
@@ -77,9 +82,26 @@ localId = Codec T.putLocal T.getLocal
 
 binder = via (\(XName i n) -> (i,n)) (uncurry XName) (pair localId name)
 
-group = via (\(Group recursive context ps bs) -> ((recursive,context),ps,bs))
-            (\((recursive,context),ps,bs) -> Group recursive context ps bs)
-            (triple (pair flag word) (list (pair localId word)) (list binder))
+-- The original 0 and 1 encodings, including singleton recursion, are
+-- unchanged. Only this word admits 2. Older flag readers reject it.
+spine :: Codec Spine
+spine = Codec write read
+  where
+    write form out = case form of
+      Single recursive -> AD.put flag recursive out
+      Layers widths -> T.putWord 2 out >>= AD.put (list word) widths
+    read input = do
+      (tag,next) <- T.getWord input
+      W.checkRead (tag <= 2) "manifest tag"
+      if tag < 2
+        then W.returnRead (Single (tag == 1),next)
+        else do
+          (widths,after) <- AD.get (list word) next
+          W.returnRead (Layers widths,after)
+
+group = via (\(Group form context ps bs) -> ((form,context),ps,bs))
+            (\((form,context),ps,bs) -> Group form context ps bs)
+            (triple (pair spine word) (list (pair localId word)) (list binder))
 
 codec :: Codec Index
 codec = via (\(Index imports layouts pool remote groups) -> ((imports,layouts,pool),remote,groups))
@@ -91,6 +113,21 @@ item :: forall a. IntMap a -> Int -> Either String a
 item table i = case I.lookup i table of
   Just x -> Right x
   Nothing -> Left "artifact object index"
+
+shape :: XTerm -> Either String Spine
+shape = walk []
+  where
+    walk acc term = case term of
+      XLet _ _ rest -> walk (0 : acc) rest
+      XLetRec [] _ -> Left "empty artifact recursion"
+      XLetRec defs rest ->
+        let n = length defs
+         in seq n (walk (n : acc) rest)
+      XConstructor "()" [] -> case acc of
+        [] -> Left "empty artifact group"
+        [n] -> Right (Single (n /= 0))
+        _ -> Right (Layers (reverse acc))
+      _ -> Left "final artifact group shape"
 
 -- Target slots are local ordinals followed by external keys in first
 -- occurrence order. The latter include unused environment parameters.
@@ -129,12 +166,10 @@ capture sizes imports layouts nameOf locate observations = do
               _ -> Left "artifact external parameter"
       collect (pool,remote,groups) ((_,fragment,_),ids) = do
         ds <- traverseEither slot (Open.declarations (Open.context fragment))
+        form <- shape (Open.body fragment)
         let (i,more) = intern (compareList compareInt) ds pool
-            recursive = case Open.body fragment of
-              XLetRec _ _ -> True
-              _ -> False
         (rest,ps) <- foldEither parameter (remote,[]) (zip (Open.parameters fragment) ids)
-        let row = Group recursive i (reverse ps) (map fst (Open.bindings fragment))
+        let row = Group form i (reverse ps) (map fst (Open.bindings fragment))
         seq row (Right (more,rest,row : groups))
       key d = (D.datatypeName d,case d of DataDecl _ _ _ -> False; DataDeclK _ _ _ -> True)
   ((_,pool),(_,remote),groups) <- foldEither collect ((M.empty,[]),(M.empty,[]),[]) observations
@@ -163,15 +198,25 @@ charge (Index _ keys vectors remote groups) initial = do
         if i >= count then first count seen i else do
           ensure (i < start) "artifact original predecessor"
           Right seen
-      debit (left,start,used,seen) (Group recursive i ps bs) = do
+      consume remaining widths = case widths of
+        [] -> remaining == 0
+        w : rest ->
+          let n = if w == 0 then 1 else w
+              after = remaining - n
+           in if n <= 0 || n > remaining then False else seq after (consume after rest)
+      debit (left,start,used,seen) (Group form i ps bs) = do
         n <- item sizes i
-        let slots = n + length ps + length bs
+        let bindings = length bs
+            extra = case form of Single _ -> 0; Layers ws -> length ws
+            slots = n + length ps + bindings + extra
         next <- T.expand (slots,slots) left
-        ensure (not (null bs) && (recursive || length bs == 1)) "artifact original group"
+        case form of
+          Single recursive -> ensure (bindings > 0 && (recursive || bindings == 1)) "artifact original group"
+          Layers ws -> ensure (extra >= 2 && extra <= bindings && consume bindings ws) "artifact original layers"
         selected <- first 0 used i
         ensure (distinct (map snd ps)) "duplicate artifact parameter target"
         taken <- foldEither (parameter start) seen ps
-        let end = start + length bs
+        let end = start + bindings
         seq end (Right (next,end,selected,taken))
   foldEither vector () vectors
   ensure (M.size (M.fromList (compareList compareInt) (map (\xs -> (xs,())) vectors)) == length vectors)
@@ -224,6 +269,29 @@ meter (Source (Index imports _ vectors _ groups) layouts types sizes) initial = 
   table <- weigh False scheme I.empty (map (\i -> (i,i)) targets)
   demand (foldEither (\b g -> chargeAll table b (slots g)) left groups)
 
+-- Prepend layers from the end. Take recursive definitions in reverse
+-- order so each layer and the whole spine retain declaration order.
+rebuild :: Spine -> [(XName,XType,XTerm)] -> Either String XTerm
+rebuild form defs =
+  let end = XConstructor "()" []
+      invalid = Left "artifact original layers"
+      wrap widths rows body = case (widths,rows) of
+        ([],[]) -> Right body
+        (0 : more,(name,_,rhs) : rest) -> wrap more rest (XLet name rhs body)
+        (n : more,_ : _) -> collect n [] rows more body
+        _ -> invalid
+      collect n acc rows more body =
+        if n == 0
+          then wrap more rows (XLetRec acc body)
+          else case rows of
+            [] -> invalid
+            row : rest -> collect (n - 1) (row : acc) rest more body
+   in case (form,defs) of
+        (Single False,[(name,_,rhs)]) -> Right (XLet name rhs end)
+        (Single True,_ : _) -> Right (XLetRec defs end)
+        (Layers ws,_) -> wrap (reverse ws) (reverse defs) end
+        _ -> invalid
+
 -- Resolve slots against the independently admitted contracts. The saved
 -- definition hints witness the original names. Lookup uses only slots.
 -- Only earlier definitions can supply parameters. Recursive peers enter
@@ -262,7 +330,7 @@ replay permitted (Index _ _ vectors remote groups) layouts local supplied = do
         (_,name,t,rhs) <- item definitions i
         ensure (eqString name (X.nameHint n)) "artifact original binder"
         Right (n,t,rhs)
-      check contexts (start,result,fragments) (Group recursive i ps bs) = do
+      check contexts (start,result,fragments) (Group form i ps bs) = do
         env <- item contexts i
         let slots = mapIndexed (\j n -> (start + j,n)) bs
             ids = map snd ps
@@ -270,11 +338,7 @@ replay permitted (Index _ _ vectors remote groups) layouts local supplied = do
         let owners = Set.toList (Set.fromList O.compareOwner (map G.rootOwner roots))
         parameters <- traverseEither (parameter owners) ps
         defs <- traverseEither member slots
-        let unitTerm = XConstructor "()" []
-        term <- if recursive then Right (XLetRec defs unitTerm)
-          else case defs of
-            [(binder,_,rhs)] -> Right (XLet binder rhs unitTerm)
-            _ -> Left "artifact plain group"
+        term <- rebuild form defs
         fragment <- Open.check env parameters term
         original <- Final.split signature
           (Final.Input (Open.dataEnvironment env) parameters term (Open.bindings fragment)
