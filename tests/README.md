@@ -72,6 +72,11 @@ selection, skipped guards and results, contextual `otherwise`, pattern scope,
 required fallbacks, existing conditional/layout compatibility, diagnostics, and
 independently checked target round trips. The inventory additions are transcribed
 from the authored assertions in `Tests.Guards`, without changing existing oracles.
+Subsequently, `#589` Phase S2-A retired legacy braced/layout `if { | ... }` / `if | ...`
+guards from `mlf-haskell-v1`, narrowing `core/guards` to 41 checks (734 named Core
+actions across `core-crates`/`core-solver`/`core-language`/`core-modules`, plus 13
+`core/substring-adapter` checks = 747 total Core checks) while preserving all eight
+`backends/guards` runtime rows and expected outputs unchanged.
 
 The current [Core descriptor contract](golden/core-registry-contract.json)
 records the public IDs, labels, families and discovery order, independently of

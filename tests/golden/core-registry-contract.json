@@ -3532,51 +3532,6 @@
       "family": "core/example-files"
     },
     {
-      "id": "core/guards/guards-parser-ordered-expression-arms",
-      "name": "guards parser: ordered expression arms",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-fallback-only-expression",
-      "name": "guards parser: fallback-only expression",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-expression-trailing-separator",
-      "name": "guards parser: expression trailing separator",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-nested-expression-arms",
-      "name": "guards parser: nested expression arms",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-ordinary-if-inside-guarded-branches",
-      "name": "guards parser: ordinary if inside guarded branches",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-arithmetic-and-boolean-precedence",
-      "name": "guards parser: arithmetic and Boolean precedence",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-otherwise-call-remains-a-condition",
-      "name": "guards parser: otherwise call remains a condition",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-qualified-otherwise-remains-a-condition",
-      "name": "guards parser: qualified otherwise remains a condition",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-parser-parenthesized-otherwise-remains-a-condition",
-      "name": "guards parser: parenthesized otherwise remains a condition",
-      "family": "core/guards"
-    },
-    {
       "id": "core/guards/guards-program-function-guard-layout",
       "name": "guards program: function guard layout",
       "family": "core/guards"
@@ -3587,8 +3542,8 @@
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-program-expression-guard-inside-ordinary-then-do-layout",
-      "name": "guards program: expression guard inside ordinary then-do layout",
+      "id": "core/guards/guards-program-case-guard-inside-ordinary-then-do-layout",
+      "name": "guards program: case guard inside ordinary then-do layout",
       "family": "core/guards"
     },
     {
@@ -3642,8 +3597,8 @@
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-checking-guard-condition-can-contain-an-expression-guard",
-      "name": "guards checking: guard condition can contain an expression guard",
+      "id": "core/guards/guards-checking-guard-condition-can-contain-a-case-guard",
+      "name": "guards checking: guard condition can contain a case guard",
       "family": "core/guards"
     },
     {
@@ -3657,8 +3612,8 @@
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-expression-condition-requires-bool",
-      "name": "guards rejection: expression condition requires Bool",
+      "id": "core/guards/guards-rejection-case-guard-condition-requires-bool",
+      "name": "guards rejection: case guard condition requires Bool",
       "family": "core/guards"
     },
     {
@@ -3702,18 +3657,8 @@
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-expression-fallback-required",
-      "name": "guards rejection: expression fallback required",
-      "family": "core/guards"
-    },
-    {
       "id": "core/guards/guards-rejection-function-fallback-required",
       "name": "guards rejection: function fallback required",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-rejection-expression-fallback-must-be-last",
-      "name": "guards rejection: expression fallback must be last",
       "family": "core/guards"
     },
     {
@@ -3722,23 +3667,8 @@
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-duplicate-expression-fallback",
-      "name": "guards rejection: duplicate expression fallback",
-      "family": "core/guards"
-    },
-    {
       "id": "core/guards/guards-rejection-duplicate-function-fallback",
       "name": "guards rejection: duplicate function fallback",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-rejection-empty-expression-block",
-      "name": "guards rejection: empty expression block",
-      "family": "core/guards"
-    },
-    {
-      "id": "core/guards/guards-rejection-expression-arm-requires-arrow",
-      "name": "guards rejection: expression arm requires arrow",
       "family": "core/guards"
     },
     {
@@ -3747,23 +3677,23 @@
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-expression-arm-requires-result",
-      "name": "guards rejection: expression arm requires result",
+      "id": "core/guards/guards-rejection-braced-guarded-if-is-retired",
+      "name": "guards rejection: braced guarded if is retired",
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-comma-guards-are-not-accepted",
-      "name": "guards rejection: comma guards are not accepted",
+      "id": "core/guards/guards-rejection-layout-guarded-if-is-retired",
+      "name": "guards rejection: layout guarded if is retired",
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-pattern-guards-are-not-accepted",
-      "name": "guards rejection: pattern guards are not accepted",
+      "id": "core/guards/guards-rejection-multiline-layout-guarded-if-is-retired",
+      "name": "guards rejection: multiline layout guarded if is retired",
       "family": "core/guards"
     },
     {
-      "id": "core/guards/guards-rejection-expression-guard-block-needs-braces",
-      "name": "guards rejection: expression guard block needs braces",
+      "id": "core/guards/guards-rejection-empty-braced-if-is-rejected",
+      "name": "guards rejection: empty braced if is rejected",
       "family": "core/guards"
     },
     {

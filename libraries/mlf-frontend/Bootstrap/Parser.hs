@@ -2206,89 +2206,43 @@ cIfExpr env tokens previous =
         case cur of
           t : rest ->
             if eqString (tokenText t) "if"
-              then
-                let parsePlainIf =
-                      case cExpr env rest cur of
-                        CErr msg et ep _ -> CErr msg et ep True
-                        COk cond r1 p1 _ ->
-                          case r1 of
-                            tThen : r2 ->
-                              if eqString (tokenText tThen) "then"
-                                then case cExpr env r2 r1 of
-                                  CErr msg et ep _ -> CErr msg et ep True
-                                  COk yes r3 p3 _ ->
-                                    case r3 of
-                                      tElse : r4 ->
-                                        if eqString (tokenText tElse) "else"
-                                          then
-                                            let parseElseExpr =
-                                                  case cExpr env r4 r3 of
-                                                    CErr msg et ep _ -> CErr msg et ep True
-                                                    COk no r5 p5 _ ->
-                                                      let wrapped = conditional cond yes no
-                                                       in seq wrapped (unwind frames wrapped r5 p5)
-                                             in case r4 of
-                                                  tNext : r5 ->
-                                                    if eqString (tokenText tNext) "if"
-                                                      then
-                                                        let isGuardNext =
-                                                              not (isSharedSyntax (peSyntax env))
-                                                                && case r5 of
-                                                                  tBrace : _ -> eqString (tokenText tBrace) "{"
-                                                                  [] -> False
-                                                         in if isGuardNext
-                                                              then parseElseExpr
-                                                              else
-                                                                let frames' = (r4, cond, yes) : frames
-                                                                 in seq frames' (loop frames' r4 r3)
-                                                      else parseElseExpr
-                                                  [] -> parseElseExpr
-                                          else CErr ("unexpected " ++ (tokenText tElse ++ "; expected else")) r3 p3 True
-                                      [] -> CErr "unexpected end of input; expected else" r3 p3 True
-                                else CErr ("unexpected " ++ (tokenText tThen ++ "; expected then")) r1 p1 True
-                            [] -> CErr "unexpected end of input; expected then" r1 p1 True
-                 in case rest of
-                      tNext : _ ->
-                        if not (isSharedSyntax (peSyntax env)) && eqString (tokenText tNext) "{"
-                          then case parserToDirect (pBraces (pMany (pBefore (guardBranch "->") (pOptional (pToken ";"))))) env rest cur of
-                            CErr _ _ _ False -> parsePlainIf
-                            CErr msg et ep True -> CErr msg et ep True
-                            COk rows r2 p2 _ ->
-                              case guarded rows of
-                                Left err -> CErr err r2 p2 True
-                                Right e -> unwind frames e r2 p2
-                          else parsePlainIf
-                      [] -> parsePlainIf
+              then case cExpr env rest cur of
+                CErr msg et ep _ -> CErr msg et ep True
+                COk cond r1 p1 _ ->
+                  case r1 of
+                    tThen : r2 ->
+                      if eqString (tokenText tThen) "then"
+                        then case cExpr env r2 r1 of
+                          CErr msg et ep _ -> CErr msg et ep True
+                          COk yes r3 p3 _ ->
+                            case r3 of
+                              tElse : r4 ->
+                                if eqString (tokenText tElse) "else"
+                                  then
+                                    let parseElseExpr =
+                                          case cExpr env r4 r3 of
+                                            CErr msg et ep _ -> CErr msg et ep True
+                                            COk no r5 p5 _ ->
+                                              let wrapped = conditional cond yes no
+                                               in seq wrapped (unwind frames wrapped r5 p5)
+                                     in case r4 of
+                                          tNext : _ ->
+                                            if eqString (tokenText tNext) "if"
+                                              then
+                                                let frames' = (r4, cond, yes) : frames
+                                                 in seq frames' (loop frames' r4 r3)
+                                              else parseElseExpr
+                                          [] -> parseElseExpr
+                                  else CErr ("unexpected " ++ (tokenText tElse ++ "; expected else")) r3 p3 True
+                              [] -> CErr "unexpected end of input; expected else" r3 p3 True
+                        else CErr ("unexpected " ++ (tokenText tThen ++ "; expected then")) r1 p1 True
+                    [] -> CErr "unexpected end of input; expected then" r1 p1 True
               else CErr ("unexpected " ++ (tokenText t ++ "; expected if")) cur curPrev (not (null frames))
           [] -> CErr "unexpected end of input; expected if" cur curPrev (not (null frames))
    in loop [] tokens previous
 
 ifExpr :: Parser SExpr
 ifExpr = directToParser cIfExpr
-
--- Guards are total Boolean decisions within one RHS, not pattern-matrix rows.
--- Recognize otherwise only immediately before the delimiter: existing names
--- and applications such as otherwise x remain ordinary Boolean expressions.
-guardBranch :: String -> Parser (Maybe SExpr, SExpr)
-guardBranch delimiter =
-  do
-    pToken "|"
-    condition <-
-      pChoice
-        (pMap (\_ -> Nothing) (pTry (pBefore (pToken "otherwise") (pLook (pToken delimiter)))))
-        (pMap Just expr)
-    pSatisfy (eqString delimiter) (delimiter ++ " after guard condition")
-    body <- expr
-    pPure (condition, body)
-
-guarded :: [(Maybe SExpr, SExpr)] -> Either String SExpr
-guarded rows =
-  case rows of
-    [] -> Left "guard block requires a final otherwise branch"
-    [(Nothing, body)] -> Right body
-    (Nothing, _) : _ -> Left "otherwise must be the final guard branch"
-    (Just condition, body) : rest ->
-      mapEither (conditional condition body) (guarded rest)
 
 data GuardQualifier
   = GuardPattern SPattern SExpr

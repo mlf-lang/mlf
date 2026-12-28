@@ -2,8 +2,10 @@
 
 `RecursiveInventoryDiscovery.emlf` inspects the actual retained Typeclasses, Modules,
 Separate, Readability and CoreSolver test-list spines and labels. It compares
-these with the registry/catalog and verifies all 747 Core labels against the
-preserved golden inventory, including unique stable IDs and partition totals.
+these with the registry/catalog and verifies all 734 named registered Core labels
+against the preserved golden inventory (the 13 `core/substring-adapter` checks are
+counted separately by `CoreRunner`, yielding 747 executed Core checks), including
+unique stable IDs and partition totals.
 It **does not execute** any test action, fixture program, LLVM/native campaign,
 or security campaign.
 
@@ -21,13 +23,13 @@ compilation cases, nine provenance assertions, finite-origin planner checks,
 and current plus frozen target/evidence checks. One new compilation case
 explicitly preserves a known constructor-side rejection rather than claiming
 that residual fixed. The discovery harness does not substitute
-for those checks or claim that all 747 Core actions have been executed.
+for those checks or claim that all 734 named Core actions (747 checks including the 13 substring-adapter checks) have been executed.
 
 `runtime/*.emlf` are three terminating host-interpreter checks. Run each with
 `emlf --run FILE` and compare exact stdout with its `.stdout` sibling. They
 exercise factorial, a mutual recursive knot, and explicit inferred dictionary
-arguments over repeated recursive calls. They are separate from the 747-case
-Core inventory and require no LLVM/GC/native compilation.
+arguments over repeated recursive calls. They are separate from the 734-action
+(747-check) Core inventory and require no LLVM/GC/native compilation.
 
 ## Exact saved-crate host compatibility
 

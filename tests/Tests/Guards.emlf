@@ -13,12 +13,6 @@ import Bootstrap.X.Pretty (prettyTerm)
 import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.X.Type as T
 
-sameExpr :: String -> String -> String -> (String, A.Test ())
-sameExpr label guarded ordinary = ("guards parser: " ++ label, (do
-  actual <- A.right H.show (parseExpr "<guards expression>" guarded)
-  expected <- A.right H.show (parseExpr "<ordinary conditional>" ordinary)
-  A.assert (H.eq (H.layoutExpr actual) (H.layoutExpr expected)) ("guard lowering changed AST: " ++ H.show actual)))
-
 sameProgram :: String -> String -> String -> (String, A.Test ())
 sameProgram label guarded ordinary = ("guards program: " ++ label, (do
   actual <- A.right H.show (parseProgram "<guards program>" guarded)
@@ -34,9 +28,6 @@ programAST label source expected = ("guards parser: " ++ label, (do
 -- are normalized by the comparison; labels and owners remain explicit.
 sourceReference :: String -> SExpr
 sourceReference name = SCallSite name (SourceSpan "main" "Main" "" 0 0 0 0) (SVar name)
-
-conditional :: SExpr -> SExpr -> SExpr -> SExpr
-conditional condition yes no = SApp (SApp (SApp (SPrimitive PIfThenElse) condition) yes) no
 
 hasType :: String -> String -> XType -> (String, A.Test ())
 hasType label source expected = ("guards checking: " ++ label, (do
@@ -67,18 +58,9 @@ guardTests = S.append parserTests (S.append checkingTests (S.append rejectionTes
   (S.map (\(label, source, _, _) -> hasType label source ioUnit) guardPrograms)))
 
 parserTests :: [(String, A.Test ())]
-parserTests = [ sameExpr "ordered expression arms" "if { | a -> x; | b -> y; | otherwise -> z }" "if a then x else if b then y else z"
-  , sameExpr "fallback-only expression" "if { | otherwise -> 42 }" "42"
-  , sameExpr "expression trailing separator" "if { | False -> 0; | otherwise -> 42; }" "if False then 0 else 42"
-  , sameExpr "nested expression arms" "if { | a -> if { | b -> x; | otherwise -> y }; | otherwise -> z }" "if a then if b then x else y else z"
-  , sameExpr "ordinary if inside guarded branches" "if { | a -> if b then x else y; | otherwise -> if c then z else w }" "if a then if b then x else y else if c then z else w"
-  , sameExpr "arithmetic and Boolean precedence" "1 + if { | a || b && c -> 2 * x; | otherwise -> y + 3 }" "1 + if a || b && c then 2 * x else y + 3"
-  , sameExpr "otherwise call remains a condition" "if { | otherwise x -> 42; | otherwise -> 0 }" "if otherwise x then 42 else 0"
-  , sameExpr "qualified otherwise remains a condition" "if { | M.otherwise x -> 42; | otherwise -> 0 }" "if M.otherwise x then 42 else 0"
-  , sameExpr "parenthesized otherwise remains a condition" "if { | (otherwise) -> 42; | otherwise -> 0 }" "if otherwise then 42 else 0"
-  , sameProgram "function guard layout" "choose x\n  | x < 0 = 0\n  | x == 0 = 1\n  | otherwise = x\nmain = choose 42\n" "choose x | x < 0 = 0 | x == 0 = 1 | otherwise = x; main = choose 42;"
+parserTests = [ sameProgram "function guard layout" "choose x\n  | x < 0 = 0\n  | x == 0 = 1\n  | otherwise = x\nmain = choose 42\n" "choose x | x < 0 = 0 | x == 0 = 1 | otherwise = x; main = choose 42;"
   , sameProgram "function guard nested block layout" "choose x\n  | x > 0 = case x of\n      n -> n\n  | otherwise = 0\nmain = choose 42\n" "choose x | x > 0 = case x of { n -> n } | otherwise = 0; main = choose 42;"
-  , sameProgram "expression guard inside ordinary then-do layout" "main = if True then do\n  if { | True -> printInt 42; | otherwise -> printInt 0 }\n else printInt 1\n" "main = if True then do { if True then printInt 42 else printInt 0 } else printInt 1;"
+  , sameProgram "case guard inside ordinary then-do layout" "main = if True then do\n  case () of\n    _ | True -> printInt 42\n      | otherwise -> printInt 0\n else printInt 1\n" "main = if True then do { case () of { _ | True -> printInt 42 | otherwise -> printInt 0 } } else printInt 1;"
   , sameProgram "ordinary if identifier compatibility" "otherwise = False; otherwiseValue = True; main = if otherwise then 0 else if otherwiseValue then 42 else 1;" "otherwise = False; otherwiseValue = True; main = if otherwise then 0 else if otherwiseValue then 42 else 1;"
   , programAST "legacy annotation in RHS before bar" "f x | True = x :: Int | otherwise = 0; f 42"
     (SLet "f" (SLam "x" Nothing (SGuard (SConstructor "$MLF.Source.True")
@@ -90,8 +72,8 @@ parserTests = [ sameExpr "ordered expression arms" "if { | a -> x; | b -> y; | o
       (SAnn (sourceReference "flag") (SAnnotation [] (SCon "Bool" []))) (SIntLit 1)
       (SGuard (sourceReference "otherwise") (SIntLit 0) SGuardFail)))
       (SApp (sourceReference "g") (SConstructor "$MLF.Source.True")))
-  , ("guards parser: diagnostics keep original line and column", (case parseExpr "guards-position.emlf" "if {\n  | True -> 1;\n  | otherwise -> )\n}" of
-    Left err -> A.assert (H.contains "guards-position.emlf:3:18:" err) err
+  , ("guards parser: diagnostics keep original line and column", (case parseExpr "guards-position.emlf" "case () of {\n  _ | True -> 1\n    | otherwise -> )\n}" of
+    Left err -> A.assert (H.contains "guards-position.emlf:3:20:" err) err
     Right parsed -> A.fail (H.show parsed)))
   ]
 
@@ -102,36 +84,31 @@ checkingTests = [ hasType "guarded values generalize" "pick | True = (\\x -> x);
   , hasType "annotated parameter" "apply (f :: forall a. a -> a) | True = f 42; main = apply (\\x -> x);" int
   , hasType "local guard sees outer binding" "let offset = 2 in let choose x | x > 0 = x + offset | otherwise = offset in choose 40" int
   , hasType "pattern binders scope over guards and results" "data Maybe a = Nothing | Just a; choose (Just n) | n > 0 = n | otherwise = 0; choose Nothing = -1; main = choose (Just 42);" int
-  , hasType "guard condition can contain an expression guard" "if { | if { | False -> False; | otherwise -> True } -> 42; | otherwise -> 0 }" int
-  , hasType "unselected branches preserve polymorphism" "id x = x; main = (if { | False -> id; | otherwise -> id }) 42;" int
+  , hasType "guard condition can contain a case guard" "case () of { _ | (case () of { _ | False -> False | otherwise -> True }) -> 42 | otherwise -> 0 }" int
+  , hasType "unselected branches preserve polymorphism" "id x = x; main = (case () of { _ | False -> id | otherwise -> id }) 42;" int
   , ("guards checking: no implicit prelude required", (do
-    result <- A.andThen (A.liftIO (compileWithPrelude NoImplicitPrelude "<guards without prelude>" "import MLF.Primitive\nchoose x | x > 0 = x | otherwise = 0\nmain = if { | True -> choose 42; | otherwise -> 0 }\n")) (A.right H.show)
+    result <- A.andThen (A.liftIO (compileWithPrelude NoImplicitPrelude "<guards without prelude>" "import MLF.Primitive\nchoose x | x > 0 = x | otherwise = 0\nmain = case 42 of { n | n > 0 -> choose n | otherwise -> 0 }\n")) (A.right H.show)
     A.assert (T.alphaEq (inferredType result) int) (sourceType result)))
   ]
 
 rejectionTests :: [(String, A.Test ())]
-rejectionTests = [ rejects "expression condition requires Bool" "if { | 1 -> 42; | otherwise -> 0 }" Inference "type constructor mismatch"
+rejectionTests = [ rejects "case guard condition requires Bool" "case () of { _ | 1 -> 42 | otherwise -> 0 }" Inference "type constructor mismatch"
   , rejects "function condition requires Bool" "choose x | x = 42 | otherwise = 0; main = choose 1;" Inference "type constructor mismatch"
-  , rejects "all result types agree" "if { | True -> 42; | otherwise -> False }" Inference "type constructor mismatch"
-  , rejects "unselected condition is checked" "if { | True -> 42; | 1 -> 0; | otherwise -> 0 }" Inference "type constructor mismatch"
+  , rejects "all result types agree" "f flag = case () of { _ | flag -> 42 | otherwise -> False }; main = f True;" Inference "type constructor mismatch"
+  , rejects "unselected condition is checked" "f flag = case () of { _ | flag -> 42 | 1 -> 0 | otherwise -> 0 }; main = f True;" Inference "type constructor mismatch"
   , rejects "pattern coverage remains exhaustive" "data Maybe a = Nothing | Just a; choose (Just n) | n > 0 = n | otherwise = 0; main = choose (Just 42);" Inference "non-exhaustive"
   , rejects "total guards do not fall through to another equation" "choose x = 1; choose y = 3; main = choose 0;" Inference "unreachable"
   , rejects "pattern binder does not enter sibling equation" "data Maybe a = Nothing | Just a; choose (Just n) | n > 0 = n | otherwise = 0; choose Nothing | n > 0 = 1 | otherwise = 2; main = choose Nothing;" ModuleResolution "not in scope: n"
   , rejects "pattern binder does not escape function" "data Box = Box Int; choose (Box n) | n > 0 = n | otherwise = 0; main = n;" ModuleResolution "not in scope: n"
-  , rejects "branch binding does not enter sibling guard" "if { | False -> let n = 1 in n; | n > 0 -> 2; | otherwise -> 0 }" ModuleResolution "not in scope: n"
-  , rejects "expression fallback required" "if { | True -> 42 }" Parsing "guard block requires a final otherwise branch"
+  , rejects "branch binding does not enter sibling guard" "case () of { _ | False -> let n = 1 in n | n > 0 -> 2 | otherwise -> 0 }" ModuleResolution "not in scope: n"
   , rejects "function fallback required" "choose x | x > 0 = x; main = choose 42;" Inference "non-exhaustive"
-  , rejects "expression fallback must be last" "if { | otherwise -> 42; | True -> 0 }" Parsing "otherwise must be the final guard branch"
   , rejects "function fallback must be last" "choose x | otherwise = 42 | x > 0 = 0; main = choose 1;" Inference "unreachable"
-  , rejects "duplicate expression fallback" "if { | False -> 0; | otherwise -> 42; | otherwise -> 1 }" Parsing "otherwise must be the final guard branch"
   , rejects "duplicate function fallback" "choose x | False = 0 | otherwise = 42 | otherwise = 1; main = choose 1;" Inference "unreachable"
-  , rejects "empty expression block" "if {}" Parsing "guard block requires a final otherwise branch"
-  , rejects "expression arm requires arrow" "if { | True = 42; | otherwise -> 0 }" Parsing "-> after guard condition"
   , rejects "function arm requires equals" "choose x | True -> 42 | otherwise = 0; main = choose 1;" Parsing "= after guard condition"
-  , rejects "expression arm requires result" "if { | True -> ; | otherwise -> 0 }" Parsing ""
-  , rejects "comma guards are not accepted" "if { | True, False -> 42; | otherwise -> 0 }" Parsing ""
-  , rejects "pattern guards are not accepted" "data Maybe a = Nothing | Just a; main = if { | Just n <- Just 42 -> n; | otherwise -> 0 };" Parsing ""
-  , rejects "expression guard block needs braces" "if | True -> 42; | otherwise -> 0" Parsing ""
+  , rejects "braced guarded if is retired" "if { | True -> 42; | otherwise -> 0 }" Parsing ""
+  , rejects "layout guarded if is retired" "if | True -> 42 | otherwise -> 0" Parsing ""
+  , rejects "multiline layout guarded if is retired" "main = if\n  | False -> 0\n  | otherwise -> 1\n" Parsing ""
+  , rejects "empty braced if is rejected" "if {}" Parsing ""
   ]
 
 guardPrograms :: [(String, String, [String], String)]
@@ -141,11 +118,12 @@ guardPrograms = [ ("guards runtime: first match and short circuit", S.unlines [ 
     , "spinBool = spinBool"
     , "choose n | n >= 0 = 10 | n > 10 = 20 | otherwise = 30"
     , "main = do"
+    , "  let ok = True"
     , "  printInt (choose 20)"
     , "  printInt (choose (-1))"
-    , "  printInt (if { | True -> 42; | spinBool -> 0; | otherwise -> 1 })"
-    , "  printInt (if { | False && spinBool -> 0; | True || spinBool -> 7; | otherwise -> spinInt })"
-    , "  printInt (if { | False -> spinInt; | otherwise -> 9 })"
+    , "  printInt (case () of { _ | ok -> 42 | spinBool -> 0 | otherwise -> 1 })"
+    , "  printInt (case () of { _ | False && spinBool -> 0 | True || spinBool -> 7 | otherwise -> spinInt })"
+    , "  printInt (case () of { _ | False -> spinInt | otherwise -> 9 })"
     ], [], "10\n30\n42\n7\n9\n")
   , ("guards runtime: only selected IO executes", S.unlines [ "choose flag"
     , "  | flag = do"
@@ -155,8 +133,9 @@ guardPrograms = [ ("guards runtime: first match and short circuit", S.unlines [ 
     , "      putStrLn \"fallback\""
     , "      printInt 7"
     , "main = do"
+    , "  let ok = True"
     , "  choose True"
-    , "  if { | False -> putStrLn \"wrong\"; | True -> putStrLn \"yes\"; | otherwise -> putStrLn \"wrong fallback\" }"
+    , "  case () of { _ | False -> putStrLn \"wrong\" | ok -> putStrLn \"yes\" | otherwise -> putStrLn \"wrong fallback\" }"
     , "  choose False"
     ], [], "selected\n42\nyes\nfallback\n7\n")
   , ("guards runtime: local and recursive bindings", S.unlines [ "fact :: Int -> Int"
@@ -188,20 +167,25 @@ guardPrograms = [ ("guards runtime: first match and short circuit", S.unlines [ 
     , "  printInt (classify (Nothing :: Maybe Int))"
     ], [], "42\n0\n-1\n")
   , ("guards runtime: nested ordinary and guarded conditionals", S.unlines [ "main = do"
+    , "  let ok = True"
     , "  if True then do"
-    , "    if { | False -> printInt 0; | otherwise -> printInt 42 }"
+    , "    case () of"
+    , "      _ | False -> printInt 0"
+    , "        | otherwise -> printInt 42"
     , "   else printInt 1"
-    , "  if (if { | False -> False; | otherwise -> True }) then printInt 7 else printInt 0"
-    , "  printInt (if { | True -> if False then 0 else 8; | otherwise -> 0 })"
-    , "  printInt (if { | False -> 0; | otherwise -> if { | False -> 1; | otherwise -> 9 } })"
-    , "  if if { | False -> False; | otherwise -> True } then do"
+    , "  if (case () of { _ | False -> False | otherwise -> True }) then printInt 7 else printInt 0"
+    , "  printInt (case () of { _ | ok -> if False then 0 else 8 | otherwise -> 0 })"
+    , "  printInt (case () of { _ | False -> 0 | otherwise -> case () of { _ | False -> 1 | otherwise -> 9 } })"
+    , "  if case () of { _ | False -> False | otherwise -> True } then do"
     , "    printInt 10"
     , "   else printInt 0"
     , "  if False then printInt 0 else do"
-    , "    if { | False -> printInt 0; | otherwise -> printInt 11 }"
+    , "    case () of"
+    , "      _ | False -> printInt 0"
+    , "        | otherwise -> printInt 11"
     , "    printInt 12"
-    , "  printInt (if True then 1 else if { | otherwise -> 2 } + 3)"
-    , "  printInt (if False then 1 else if { | otherwise -> 2 } + 3)"
+    , "  printInt (if True then 1 else (case () of { _ | otherwise -> 2 }) + 3)"
+    , "  printInt (if False then 1 else (case () of { _ | otherwise -> 2 }) + 3)"
     , "  printInt 13"
     ], [], "42\n7\n8\n9\n10\n11\n12\n1\n5\n13\n")
   , ("guards runtime: case bodies and lazy wildcard", S.unlines [ "data Box = Box Int"
@@ -232,7 +216,7 @@ guardPrograms = [ ("guards runtime: first match and short circuit", S.unlines [ 
     , "  line <- getLine"
     , "  let n = readInt line"
     , "  printInt (choose n)"
-    , "  if { | n < 0 -> do { ignored <- getLine; putStrLn ignored }; | n == 20 -> putStrLn \"selected\"; | 1 / 0 == 0 -> putStrLn \"wrong\"; | otherwise -> do { ignored <- getLine; putStrLn ignored } }"
+    , "  case () of { _ | n < 0 -> do { ignored <- getLine; putStrLn ignored } | n == 20 -> putStrLn \"selected\" | 1 / 0 == 0 -> putStrLn \"wrong\" | otherwise -> do { ignored <- getLine; putStrLn ignored } }"
     , "  printInt (ifThenElse True 42 0)"
     ], ["20"], "42\nselected\n0\n")
   ]
