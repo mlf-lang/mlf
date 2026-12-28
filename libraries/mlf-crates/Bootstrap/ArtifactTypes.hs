@@ -13,11 +13,16 @@
 -- owner's environment. Neither spelling nor binder IDs are normalized.
 module Bootstrap.ArtifactTypes
   ( Budget,
-    start, allowance, replayLimit, frame, directoryKey, putSection, getSection,
+    start, allowance, sameBudget, replayLimit, frame, directoryKey, putSection, getSection,
     encode,
     decode,
     Output, Input,
-    writePayload, readPayload,
+    writePayload, writeLinear, readPayload, measurePayload, measureTypes, sizedSection,
+    CostRecord, repeatCost, Child, rememberSection, repeatSection,
+    Fields (..), putFields,
+    Direct, runDirect, directSection, directWord, directFixed, directName, directLocal, directDepth, stopped,
+    Stream, writeProgram, streamWord, streamFixed, streamName, streamLocal,
+    streamDepth, streamSection,
     putFixed, getFixed, putLocal, getLocal,
     putWord, getWord, putSymbol, getSymbol,
     outputDepth, inputDepth, outputCount,
@@ -46,6 +51,10 @@ import MLF.Primitive
 -- Constructor references cost one more edge and the referenced UTF-8 size
 -- on every occurrence. Package work adds physical bytes and root count.
 data Budget = Budget !Int !Int !Int !Int !Int !Int !Int !Int !Int
+
+sameBudget :: Budget -> Budget -> Bool
+sameBudget (Budget a b c d e f g h i) (Budget j k l m n o p q r) =
+  a == j && b == k && c == l && d == m && e == n && f == o && g == p && h == q && i == r
 
 start :: W.Limits -> Int -> Either String Budget
 start limits package =
@@ -121,11 +130,12 @@ charge (Budget bytes symbols single total nodes edges depth work package) size c
 -- Keep siblings in their original list. A wide constructor needs only one
 -- pending frame, and a forall introduces its binder in the body alone.
 data Task
-  = Visit !Int !IntSet XType
-  | VisitKind !Int Kind
-  | Args !Int !IntSet String !Int [XType]
-  | Emit !Int
-  | Bind !Int
+  = MoreTypes [XType]
+  | Visit !Int !IntSet XType Task
+  | VisitKind !Int Kind Task
+  | Args !Int !IntSet String !Int [XType] Task
+  | Emit !Int Task
+  | Bind !Int Task
 
 demand :: forall a. Either String a -> IO a
 demand result = case result of
@@ -137,93 +147,148 @@ checked action = do
   (message, value) <- action
   if eqString message "" then ioReturn value else demand (Left message)
 
-putId :: Int -> Int -> Int -> IO ()
-putId buf value shift =
-  if shift == 64
-    then ioReturn ()
-    else do
-      byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value shift))
-      putId buf value (shift + 8)
+putId :: Int -> Int -> IO ()
+putId buf value = do
+  byteBufPutU8 buf (andInt 255 value)
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 8))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 16))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 24))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 32))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 40))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 48))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt value 56))
 
-putRoots :: Int -> Budget -> Map String Int -> [XType] -> IO Budget
-putRoots buf budget names roots = case roots of
-  [] -> ioReturn budget
-  root : rest -> put buf budget names [Visit 1 IS.empty root] rest
+-- Measurement traverses the same representation and preserves the same
+-- first error and all nine charges. There is no buffer in this mode.
+data Sink = Store !Int | Measure
 
-put :: Int -> Budget -> Map String Int -> [Task] -> [XType] -> IO Budget
-put buf budget names tasks roots = case tasks of
-  [] -> do
-    byteBufPutU8 buf 0
-    putRoots buf budget names roots
-  task : more -> case task of
-    Emit tag -> do
-      byteBufPutU8 buf tag
-      put buf budget names more roots
-    Bind i -> do
-      byteBufPutU8 buf 46
-      putId buf i 0
-      put buf budget names more roots
-    VisitKind level kind -> do
-      next <- demand (charge budget 1 (TypeNode level))
-      case kind of
-        Star -> put buf next names (Emit 10 : more) roots
-        KArrow a b -> put buf next names (VisitKind (level + 1) a : VisitKind (level + 1) b : Emit 11 : more) roots
-    Visit level scope ty -> do
-      let width = case ty of
-            XVar _ -> 9
-            XForall _ _ _ -> 9
-            _ -> 1
-          visit = Visit (level + 1) scope
-      next <- demand (charge budget width (TypeNode level))
-      case ty of
+writeByte (Store buf) n = byteBufPutU8 buf n
+writeByte Measure _ = ioReturn ()
+writeWord (Store buf) n = byteBufPutVarInt buf n
+writeWord Measure _ = ioReturn ()
+writeText (Store buf) s = byteBufPutUtf8 buf s
+writeText Measure _ = ioReturn ()
+writeId (Store buf) n = putId buf n
+writeId Measure n = seq n (ioReturn ())
+
+-- Both the real writer and the private meter consume this program.
+-- Charge a visit on descent, even though its opcode is written on ascent.
+-- A kind is inspected only after its one-byte visit has been admitted.
+putRoots :: Sink -> Budget -> [XType] -> IO Budget
+putRoots sink budget roots = do
+  a <- newIntArray 9 0
+  install a budget
+  done <- putTree sink a M.empty (MoreTypes roots)
+  case done of
+    Left message -> demand (Left message)
+    Right _ -> snapshot a
+
+typeFailure :: IntArray -> Int -> Cost -> IO (Either String ())
+typeFailure a size cost = do
+  before <- snapshot a
+  case charge before size cost of
+    Left message -> ioReturn (Left message)
+    Right _ -> ioReturn (Left "type byte accounting")
+
+putTree :: Sink -> IntArray -> Map String Int -> Task -> IO (Either String ())
+putTree sink a names task = case task of
+  MoreTypes roots -> case roots of
+    [] -> ioReturn (Right ())
+    root : rest -> putTree sink a names (Visit 1 IS.empty root (Emit 0 (MoreTypes rest)))
+  Emit tag more -> do
+    writeByte sink tag
+    putTree sink a names more
+  Bind i more -> do
+    writeByte sink 46
+    writeId sink i
+    putTree sink a names more
+  VisitKind level kind more -> do
+    ok <- tryNode a 1 level
+    if not ok then typeFailure a 1 (TypeNode level)
+      else case kind of
+        Star -> do
+          writeByte sink 10
+          putTree sink a names more
+        KArrow left right ->
+          putTree sink a names (VisitKind (level + 1) left (VisitKind (level + 1) right (Emit 11 more)))
+  Visit level scope ty more -> do
+    let width = case ty of
+          XVar _ -> 9
+          XForall _ _ _ -> 9
+          _ -> 1
+        deeper = level + 1
+    ok <- tryNode a width level
+    if not ok then typeFailure a width (TypeNode level)
+      else case ty of
         XVar (XTyVar i) ->
           if IS.member i scope
             then do
-              byteBufPutU8 buf 40
-              putId buf i 0
-              put buf next names more roots
-            else demand (Left "free type variable")
-        XBot -> put buf next names (Emit 41 : more) roots
-        XBotKind k -> put buf next names (VisitKind (level + 1) k : Emit 42 : more) roots
-        XArrow a b -> put buf next names (visit a : visit b : Emit 43 : more) roots
-        XCon name args -> put buf next names (Args (level + 1) scope name 0 args : more) roots
-        XApply a b -> put buf next names (visit a : visit b : Emit 45 : more) roots
+              writeByte sink 40
+              writeId sink i
+              putTree sink a names more
+            else ioReturn (Left "free type variable")
+        XBot -> do
+          writeByte sink 41
+          putTree sink a names more
+        XBotKind k -> putTree sink a names (VisitKind deeper k (Emit 42 more))
+        XArrow l r -> putTree sink a names (Visit deeper scope l (Visit deeper scope r (Emit 43 more)))
+        XCon name args -> putTree sink a names (Args deeper scope name 0 args more)
+        XApply l r -> putTree sink a names (Visit deeper scope l (Visit deeper scope r (Emit 45 more)))
         XForall (XTyVar i) bound body ->
-          put buf next names (visit bound : Visit (level + 1) (IS.insert i scope) body : Bind i : more) roots
-    Args level scope name count args -> case args of
-      arg : rest ->
-        put buf budget names (Visit level scope arg : Args level scope name (count + 1) rest : more) roots
-      [] -> do
-        Output _ next updated _ <- emitName (Just count) name (Output buf budget names IM.empty)
-        put buf next updated more roots
+          putTree sink a names (Visit deeper scope bound (Visit deeper (IS.insert i scope) body (Bind i more)))
+  Args level scope name count args more -> case args of
+    arg : rest ->
+      putTree sink a names (Visit level scope arg (Args level scope name (count + 1) rest more))
+    [] -> do
+      let available = M.size names
+          slot = fromMaybe available (M.lookup compareString name names)
+          fresh = slot == available
+          n = stringUtf8Length name
+          size = W.varBytes count + W.varBytes slot + (if fresh then W.varBytes n + n else 0)
+      ok <- tryName a size fresh n
+      if not ok then typeFailure a size (Name fresh n)
+        else do
+          writeByte sink 44
+          writeWord sink count
+          writeWord sink slot
+          if fresh
+            then do
+              writeWord sink n
+              writeText sink name
+              let updated = M.insert compareString name slot names
+              seq updated (putTree sink a updated more)
+            else putTree sink a names more
+
+data Slots = Sparse !(STArray IOWorld (IntMap Int)) | Dense !IntTable
 
 data Output = Output !Int !Budget !(Map String Int) !(IntMap Int)
+            | Linear !Sink !IntArray !(STArray IOWorld (Map String Int)) !Slots
 data Input = Input !Budget !Names !(IntMap Int) !IntSet !Int
 
-emitName :: Maybe Int -> String -> Output -> IO Output
-emitName arity name (Output buf budget names slots) = do
+emitName :: Sink -> Budget -> Map String Int -> String -> IO (Budget, Map String Int)
+emitName buf budget names name = do
   let available = M.size names
       slot = fromMaybe available (M.lookup compareString name names)
       fresh = slot == available
       n = stringUtf8Length name
-      prefix = case arity of
-        Nothing -> 0
-        Just count -> W.varBytes count
-      size = prefix + W.varBytes slot + (if fresh then W.varBytes n + n else 0)
+      size = W.varBytes slot + (if fresh then W.varBytes n + n else 0)
   next <- demand (charge budget size (Name fresh n))
-  case arity of
-    Nothing -> ioReturn ()
-    Just count -> do
-      byteBufPutU8 buf 44
-      byteBufPutVarInt buf count
-  byteBufPutVarInt buf slot
+  writeWord buf slot
   if fresh
     then do
-      byteBufPutVarInt buf n
-      byteBufPutUtf8 buf name
-      let updated = Output buf next (M.insert compareString name slot names) slots
-      seq updated (ioReturn updated)
-    else ioReturn (Output buf next names slots)
+      writeWord buf n
+      writeText buf name
+      let updated = M.insert compareString name slot names
+      seq updated (ioReturn (next,updated))
+    else ioReturn (next,names)
+
+measureTypes :: Budget -> [XType] -> IO Budget
+measureTypes budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
+  case W.boundedLength nodes roots of
+    Left _ -> demand (Left "type nodes")
+    Right count -> do
+      initial <- demand (charge budget (3 + W.varBytes count + count) (Roots count))
+      putRoots Measure initial roots
 
 encode :: Budget -> [XType] -> IO (Either String (ByteArray, Budget))
 encode budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
@@ -235,7 +300,7 @@ encode budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
         byteBufPutUtf8 buf "TY"
         byteBufPutU8 buf 1
         byteBufPutVarInt buf count
-        putRoots buf initial M.empty roots))
+        putRoots (Store buf) initial roots))
 
 withBuffer :: Budget -> Int -> Int -> (Int -> Budget -> IO Budget) -> IO (Either String (ByteArray, Budget))
 withBuffer budget@(Budget bytes _ _ _ _ _ _ _ package) size count action =
@@ -386,8 +451,73 @@ decode budget bytes = do
 -- same reference and text costs as constructor symbols in TY.
 writePayload :: Budget -> (Output -> IO Output) -> IO (Either String (ByteArray, Budget))
 writePayload budget action = withBuffer budget 0 1 (\buf initial -> do
-  Output _ final _ _ <- action (Output buf initial M.empty IM.empty)
-  ioReturn final)
+  result <- action (Output buf initial M.empty IM.empty)
+  case result of
+    Output _ final _ _ -> ioReturn final
+    Linear _ _ _ _ -> demand (Left "internal output mode"))
+
+-- One cursor for a closed, single-threaded encoder. The public callback
+-- above retains its immutable cursors even after subsequent output.
+-- Thread the current result through every call. On failure discard
+-- the entire stream. Never catch and resume or reuse an old handle.
+writeLinear :: Budget -> (Output -> IO Output) -> IO (Either String (ByteArray, Budget))
+writeLinear budget action = writeProgram budget (streamSection action)
+
+-- Programs pass this one handle unchanged. Only the generic codecs
+-- need the Output representation.
+data Stream = Stream !Sink !IntArray !(STArray IOWorld (Map String Int)) !(STArray IOWorld (IntMap Int))
+
+streamSection :: (Output -> IO Output) -> Stream -> IO ()
+streamSection action (Stream buf a names slots) = do
+  _ <- action (Linear buf a names (Sparse slots))
+  ioReturn ()
+
+writeProgram :: Budget -> (Stream -> IO ()) -> IO (Either String (ByteArray, Budget))
+writeProgram budget action = withBuffer budget 0 1 (\buf initial ->
+  withStream (Store buf) initial action)
+
+measurePayload :: Budget -> (Output -> IO Output) -> IO Budget
+measurePayload budget action = do
+  initial <- demand (charge budget 0 (Roots 1))
+  withStream Measure initial (streamSection action)
+
+withStream buf initial action = do
+  a <- newIntArray 9 0
+  install a initial
+  names <- stToIO (newSTArray 1 M.empty)
+  slots <- stToIO (newSTArray 1 IM.empty)
+  action (Stream buf a names slots)
+  snapshot a
+
+streamDepth :: Int -> Stream -> IO ()
+streamDepth level (Stream _ a _ _) = do
+  depth <- readIntArray a 6
+  if level <= depth then ioReturn () else demand (Left "term depth")
+
+install :: IntArray -> Budget -> IO ()
+install a (Budget b s k t n e d w p) = do
+  writeIntArray a 0 b
+  writeIntArray a 1 s
+  writeIntArray a 2 k
+  writeIntArray a 3 t
+  writeIntArray a 4 n
+  writeIntArray a 5 e
+  writeIntArray a 6 d
+  writeIntArray a 7 w
+  writeIntArray a 8 p
+
+snapshot :: IntArray -> IO Budget
+snapshot a = do
+  b <- readIntArray a 0
+  s <- readIntArray a 1
+  k <- readIntArray a 2
+  t <- readIntArray a 3
+  n <- readIntArray a 4
+  e <- readIntArray a 5
+  d <- readIntArray a 6
+  w <- readIntArray a 7
+  p <- readIntArray a 8
+  ioReturn (Budget b s k t n e d w p)
 
 readPayload :: forall a. Budget -> ByteArray -> (Input -> W.Read (a, Input)) -> IO (Either String (a, Budget))
 readPayload budget bytes action = do
@@ -398,12 +528,87 @@ readPayload budget bytes action = do
       (value, Input final _ _ _ _) <- action (Input next (Names M.empty IM.empty) IM.empty IS.empty 0)
       W.returnRead (value, final))
 
+-- On failure defer to the original checker for the precise first error.
+over :: IntArray -> Int -> Cost -> IO ()
+over a size cost = do
+  before <- snapshot a
+  _ <- demand (charge before size cost)
+  demand (Left "type byte accounting")
+
+scalar :: IntArray -> Int -> IO ()
+scalar a width = do
+  ok <- tryScalar a width
+  if ok then ioReturn () else over a width (TypeNode 1)
+
+tryScalar :: IntArray -> Int -> IO Bool
+tryScalar a width = tryNode a width 1
+
+tryNode :: IntArray -> Int -> Int -> IO Bool
+tryNode a width level = do
+  b <- readIntArray a 0
+  n <- readIntArray a 4
+  e <- readIntArray a 5
+  d <- readIntArray a 6
+  w <- readIntArray a 7
+  p <- readIntArray a 8
+  if width <= b && n > 0 && e > 0 && d >= level && w > 0 && p > width
+    then do
+      writeIntArray a 0 (b - width)
+      writeIntArray a 4 (n - 1)
+      writeIntArray a 5 (e - 1)
+      writeIntArray a 7 (w - 1)
+      writeIntArray a 8 (p - width - 1)
+      ioReturn True
+    else ioReturn False
+
+chargeName :: IntArray -> Int -> Bool -> Int -> IO ()
+chargeName a width fresh len = do
+  ok <- tryName a width fresh len
+  if ok then ioReturn () else over a width (Name fresh len)
+
+tryName :: IntArray -> Int -> Bool -> Int -> IO Bool
+tryName a width fresh len = do
+  b <- readIntArray a 0
+  s <- readIntArray a 1
+  k <- readIntArray a 2
+  t <- readIntArray a 3
+  e <- readIntArray a 5
+  w <- readIntArray a 7
+  p <- readIntArray a 8
+  if width <= b && (not fresh || (s > 0 && len <= t)) && len > 0 && len <= k && e > 0 && len <= w && width <= p && len <= p - width
+    then do
+      writeIntArray a 0 (b - width)
+      writeIntArray a 5 (e - 1)
+      writeIntArray a 7 (w - len)
+      writeIntArray a 8 (p - width - len)
+      if fresh
+        then do
+          writeIntArray a 1 (s - 1)
+          writeIntArray a 3 (t - len)
+        else ioReturn ()
+      ioReturn True
+    else ioReturn False
+
 putWord :: Int -> Output -> IO Output
 putWord value (Output buf budget names slots) = do
   demand (ensure (value >= 0 && value <= W.maxEdges W.defaultLimits) "declaration word")
   next <- demand (charge budget (W.varBytes value) (TypeNode 1))
   byteBufPutVarInt buf value
   ioReturn (Output buf next names slots)
+putWord value out@(Linear buf a _ _) = do
+  scalarWord buf a value
+  ioReturn out
+
+streamWord :: Int -> Stream -> IO ()
+streamWord value (Stream buf a _ _) = scalarWord buf a value
+
+scalarWord :: Sink -> IntArray -> Int -> IO ()
+scalarWord buf a value =
+  if value >= 0 && value <= W.maxEdges W.defaultLimits
+    then do
+      scalar a (W.varBytes value)
+      writeWord buf value
+    else demand (Left "declaration word")
 
 getWord :: Input -> W.Read (Int, Input)
 getWord (Input budget names slots ids height) = do
@@ -413,7 +618,33 @@ getWord (Input budget names slots ids height) = do
   W.returnRead (value, Input next names slots ids height)
 
 putSymbol :: String -> Output -> IO Output
-putSymbol = emitName Nothing
+putSymbol name (Output buf budget names slots) = do
+  (next,more) <- emitName (Store buf) budget names name
+  ioReturn (Output buf next more slots)
+putSymbol name out@(Linear buf a store _) = do
+  linearName name buf a store
+  ioReturn out
+
+streamName :: String -> Stream -> IO ()
+streamName name (Stream buf a store _) = linearName name buf a store
+
+linearName :: String -> Sink -> IntArray -> STArray IOWorld (Map String Int) -> IO ()
+linearName name buf a store = do
+  names <- stToIO (readSTArray store 0)
+  let available = M.size names
+      slot = fromMaybe available (M.lookup compareString name names)
+      fresh = slot == available
+      n = stringUtf8Length name
+      width = W.varBytes slot + (if fresh then W.varBytes n + n else 0)
+  chargeName a width fresh n
+  writeWord buf slot
+  if fresh
+    then do
+      writeWord buf n
+      writeText buf name
+      let more = M.insert compareString name slot names
+      seq more (stToIO (writeSTArray store 0 more))
+    else ioReturn ()
 
 getSymbol :: Input -> W.Read (String, Input)
 getSymbol (Input budget names slots ids height) = do
@@ -422,7 +653,10 @@ getSymbol (Input budget names slots ids height) = do
 
 outputDepth :: String -> Int -> Output -> IO ()
 outputDepth message level (Output _ (Budget _ _ _ _ _ _ depth _ _) _ _) =
-  demand (ensure (level <= depth) message)
+  if level <= depth then ioReturn () else demand (Left message)
+outputDepth message level (Linear _ a _ _) = do
+  depth <- readIntArray a 6
+  if level <= depth then ioReturn () else demand (Left message)
 
 inputDepth :: String -> Int -> Input -> W.Read ()
 inputDepth message level (Input (Budget _ _ _ _ _ _ depth _ _) _ _ _ _) =
@@ -431,13 +665,28 @@ inputDepth message level (Input (Budget _ _ _ _ _ _ depth _ _) _ _ _ _) =
 outputCount :: forall a. [a] -> Output -> IO Int
 outputCount values (Output _ (Budget bytes _ _ _ _ edges _ work package) _ _) =
   demand (W.boundedLength (min (min bytes edges) (min work package)) values)
+outputCount values (Linear _ a _ _) = do
+  b <- readIntArray a 0
+  e <- readIntArray a 5
+  w <- readIntArray a 7
+  p <- readIntArray a 8
+  demand (W.boundedLength (min (min b e) (min w p)) values)
 
 -- Signed integers and IEEE bit patterns use the same LE64 representation.
 putFixed :: Int -> Output -> IO Output
 putFixed n (Output buf budget names slots) = do
   next <- demand (charge budget 8 (TypeNode 1))
-  putId buf n 0
+  putId buf n
   ioReturn (Output buf next names slots)
+putFixed n out@(Linear buf a _ _) = do
+  scalar a 8
+  writeId buf n
+  ioReturn out
+
+streamFixed :: Int -> Stream -> IO ()
+streamFixed n (Stream buf a _ _) = do
+  scalar a 8
+  writeId buf n
 
 getFixed :: Input -> W.Read (Int, Input)
 getFixed (Input budget names slots ids height) = do
@@ -453,8 +702,35 @@ putLocal i out@(Output _ _ _ slots) = case IM.lookup i slots of
   Nothing -> do
     let slot = IM.size slots
     next <- putWord slot out
-    Output buf budget names _ <- putFixed i next
-    ioReturn (Output buf budget names (IM.insert i slot slots))
+    after <- putFixed i next
+    case after of
+      Output buf budget names _ -> ioReturn (Output buf budget names (IM.insert i slot slots))
+      Linear _ _ _ _ -> demand (Left "internal output mode")
+putLocal i out@(Linear (Store buf) a _ (Dense slots)) = do
+  next <- directLocal i (Live buf a M.empty (Dense slots))
+  case next of
+    Stopped reason -> demand (Left reason)
+    Live _ _ _ _ -> ioReturn out
+putLocal _ (Linear Measure _ _ (Dense _)) = demand (Left "invalid measurement")
+putLocal i out@(Linear buf a _ (Sparse store)) = do
+  linearLocal i buf a store
+  ioReturn out
+
+streamLocal :: Int -> Stream -> IO ()
+streamLocal i (Stream buf a _ store) = linearLocal i buf a store
+
+linearLocal :: Int -> Sink -> IntArray -> STArray IOWorld (IntMap Int) -> IO ()
+linearLocal i buf a store = do
+  slots <- stToIO (readSTArray store 0)
+  case IM.lookup i slots of
+    Just slot -> scalarWord buf a slot
+    Nothing -> do
+      let slot = IM.size slots
+      scalarWord buf a slot
+      scalar a 8
+      writeId buf i
+      let more = IM.insert i slot slots
+      seq more (stToIO (writeSTArray store 0 more))
 
 getLocal :: Input -> W.Read (Int, Input)
 getLocal input = do
@@ -475,8 +751,17 @@ putNested level action (Output buf budget@(Budget _ _ _ _ _ _ depth _ _) names s
   let at d (Budget bytes count single total nodes edges _ work package) =
         Budget bytes count single total nodes edges d work package
   demand (ensure (level >= 0 && level < depth) "term depth")
-  Output target final more ids <- action (Output buf (at (depth - level) budget) names slots)
-  ioReturn (Output target (at depth final) more ids)
+  result <- action (Output buf (at (depth - level) budget) names slots)
+  case result of
+    Output target final more ids -> ioReturn (Output target (at depth final) more ids)
+    Linear _ _ _ _ -> demand (Left "internal output mode")
+putNested level action out@(Linear _ a _ _) = do
+  depth <- readIntArray a 6
+  demand (ensure (level >= 0 && level < depth) "term depth")
+  writeIntArray a 6 (depth - level)
+  _ <- action out
+  writeIntArray a 6 depth
+  ioReturn out
 
 recordHeight :: Int -> Input -> Input
 recordHeight h (Input budget names slots ids old) = Input budget names slots ids (max old h)
@@ -486,17 +771,75 @@ getNested action (Input budget names slots ids old) = do
   (value, Input final more table used h) <- action (Input budget names slots ids 0)
   W.returnRead (value, h, Input final more table used old)
 
+-- Exact differences are usable only on the same successful path, with
+-- the same per-symbol and nesting limits. A failed attempt changes no
+-- column. The caller replays the original codec for its first diagnostic.
+data CostRecord = NoCost | Paid !Budget
+
+recordCost (Budget b n s t v e d w p) (Budget b1 n1 s1 t1 v1 e1 d1 w1 p1) =
+  if b1 <= b && n1 <= n && s1 == s && t1 <= t && v1 <= v &&
+     e1 <= e && d1 == d && w1 <= w && p1 <= p
+    then Paid (Budget (b - b1) (n - n1) s (t - t1) (v - v1) (e - e1) d (w - w1) (p - p1))
+    else NoCost
+
+repeatCost :: CostRecord -> Budget -> Maybe Budget
+repeatCost NoCost _ = Nothing
+repeatCost (Paid used) current = case recordCost current used of
+  NoCost -> Nothing
+  Paid left -> Just left
+
+-- The child has a fresh name table. Only the parent section length is
+-- charged after it, by the ordinary putSection implementation below.
+data Child = Child !ByteArray !CostRecord
+
+rememberSection start encodeOne remember out@(Linear (Store buf) a _ _) = do
+  before <- snapshot a
+  (bytes,after) <- encodeOne before >>= demand
+  final <- appendSection buf bytes after
+  install a final
+  remember (recordCost start final) (Child bytes (recordCost before after))
+  ioReturn out
+rememberSection _ encodeOne _ out = putSection encodeOne out
+
+repeatSection (Child bytes used) encodeOne = putSection send
+  where
+    send budget@(Budget b _ _ _ _ _ _ _ _) = case repeatCost used budget of
+      Nothing -> encodeOne budget
+      Just after@(Budget left _ _ _ _ _ _ _ _) -> do
+        n <- lengthByteArray bytes
+        if n == b - left then ioReturn (Right (bytes,after)) else encodeOne budget
+
+appendSection buf bytes after = do
+  n <- lengthByteArray bytes
+  final <- demand (charge after (W.varBytes n) (TypeNode 1))
+  byteBufPutVarInt buf n
+  byteBufPutSlice buf bytes (0,n)
+  ioReturn final
+
 -- A length-delimited typed payload owns fresh slots. The enclosing reader
 -- already paid for all physical bytes. Lend exactly n to the nested decoder
 -- and reclaim its exhausted byte column, retaining every logical charge.
 putSection :: (Budget -> IO (Either String (ByteArray,Budget))) -> Output -> IO Output
 putSection encodeOne (Output buf budget names slots) = do
   (bytes,after) <- encodeOne budget >>= demand
-  n <- lengthByteArray bytes
-  final <- demand (charge after (W.varBytes n) (TypeNode 1))
-  byteBufPutVarInt buf n
-  byteBufPutSlice buf bytes (0,n)
+  final <- appendSection buf bytes after
   ioReturn (Output buf final names slots)
+putSection _ (Linear Measure _ _ _) = demand (Left "unmetered nested section")
+putSection encodeOne out@(Linear (Store buf) a _ _) = do
+  left <- snapshot a
+  (bytes,after) <- encodeOne left >>= demand
+  final <- appendSection buf bytes after
+  install a final
+  ioReturn out
+
+sizedSection :: (Budget -> IO Budget) -> (Budget -> IO (Either String (ByteArray,Budget))) -> Output -> IO Output
+sizedSection meter _ out@(Linear Measure a _ _) = do
+  before@(Budget bytes _ _ _ _ _ _ _ _) <- snapshot a
+  after@(Budget left _ _ _ _ _ _ _ _) <- meter before
+  final <- demand (charge after (W.varBytes (bytes - left)) (TypeNode 1))
+  install a final
+  ioReturn out
+sizedSection _ encodeOne out = putSection encodeOne out
 
 getSection :: forall a. (Budget -> ByteArray -> IO (Either String (a,Budget))) -> Input -> W.Read (a,Input)
 getSection decodeOne (Input budget names slots ids h) = do
@@ -514,3 +857,142 @@ getSection decodeOne (Input budget names slots ids h) = do
         ensure (remaining == 0 && p <= package) "artifact section accounting"
         let next = Input (Budget left c s t v e d w p) names slots ids h
         Right ((value,next),W.Cursor bytes (pos + n * 8) end)))
+
+-- Internal single-use cursor for the XT encoder. Thread every returned
+-- value exactly once, stop on failure and discard the entire run. Never
+-- retain, replay, resume twice or pass a cursor between runs, including
+-- during a section callback. General writers must use writePayload.
+-- The closed XT loop has no arbitrary IO. Channel the first error to
+-- its driver. A suspended ordinary codec shares both numbering spaces.
+data Direct = Live !Int !IntArray !(Map String Int) !Slots | Stopped String
+
+runDirect :: Budget -> (Direct -> IO Direct) -> IO (Either String (ByteArray,Budget))
+runDirect budget action = withBuffer budget 0 1 (\buf initial -> do
+  a <- newIntArray 10 0
+  install a initial
+  slots <- newIntTable
+  result <- action (Live buf a M.empty (Dense slots))
+  case result of
+    Stopped reason -> demand (Left reason)
+    Live _ _ _ _ -> snapshot a)
+
+directSection :: (Output -> IO Output) -> Direct -> IO Direct
+directSection _ out@(Stopped _) = ioReturn out
+directSection action (Live buf a names slots) = do
+  store <- stToIO (newSTArray 1 names)
+  _ <- action (Linear (Store buf) a store slots)
+  more <- stToIO (readSTArray store 0)
+  ioReturn (Live buf a more slots)
+
+stopped (Stopped _) = True
+stopped _ = False
+
+directDepth :: Int -> Direct -> IO Direct
+directDepth _ out@(Stopped _) = ioReturn out
+directDepth level out@(Live _ a _ _) = do
+  d <- readIntArray a 6
+  if level <= d then ioReturn out else ioReturn (Stopped "term depth")
+
+exhausted :: IntArray -> Int -> Cost -> IO Direct
+exhausted a bytes cost = do
+  previous <- snapshot a
+  case charge previous bytes cost of
+    Left reason -> ioReturn (Stopped reason)
+    Right _ -> ioReturn (Stopped "type byte accounting")
+
+directWord :: Int -> Direct -> IO Direct
+directWord _ out@(Stopped _) = ioReturn out
+directWord n out@(Live buf a _ _) =
+  if n >= 0 && n <= W.maxEdges W.defaultLimits
+    then do
+      let size = W.varBytes n
+      ok <- tryScalar a size
+      if ok
+        then do
+          byteBufPutVarInt buf n
+          ioReturn out
+        else exhausted a size (TypeNode 1)
+    else ioReturn (Stopped "declaration word")
+
+directFixed :: Int -> Direct -> IO Direct
+directFixed _ out@(Stopped _) = ioReturn out
+directFixed n out@(Live buf a _ _) = do
+  ok <- tryScalar a 8
+  if ok
+    then do
+      putId buf n
+      ioReturn out
+    else exhausted a 8 (TypeNode 1)
+
+directName :: String -> Direct -> IO Direct
+directName _ out@(Stopped _) = ioReturn out
+directName name out@(Live buf a names slots) = do
+  let available = M.size names
+      slot = fromMaybe available (M.lookup compareString name names)
+      fresh = slot == available
+      n = stringUtf8Length name
+      width = W.varBytes slot + (if fresh then W.varBytes n + n else 0)
+  ok <- tryName a width fresh n
+  if ok
+    then do
+      byteBufPutVarInt buf slot
+      if fresh
+        then do
+          byteBufPutVarInt buf n
+          byteBufPutUtf8 buf name
+          ioReturn (Live buf a (M.insert compareString name slot names) slots)
+        else ioReturn out
+    else exhausted a width (Name fresh n)
+
+-- Values are one-based so both zero and negative XName IDs are ordinary keys.
+-- Counter 9 is separate from the nine remaining allowances (0..8).
+directLocal :: Int -> Direct -> IO Direct
+directLocal _ out@(Stopped _) = ioReturn out
+directLocal _ (Live _ _ _ (Sparse _)) = ioReturn (Stopped "internal local cursor")
+directLocal i out@(Live _ a _ (Dense table)) = do
+  index <- readIntArray a 9
+  old <- if index == 0 then ioReturn 0 else readIntTable table i
+  if old > 0 then directWord (old - 1) out else do
+    one <- directWord index out
+    next <- directFixed i one
+    if stopped next then ioReturn next else do
+      writeIntTable table i (index + 1)
+      writeIntArray a 9 (index + 1)
+      ioReturn next
+
+-- A flat sequence of scalar fields, with no local IDs or nested sections.
+-- The tail stays lazy so a rejected field never inspects its successor.
+data Fields = EndFields | CodeField Int Fields | FixedField Int Fields | LabelField String Fields | InvalidField String
+
+-- In a linear stream the symbol table is committed at the end of the
+-- sequence. A failing prefix cannot be used for recovery.
+putFields :: Fields -> Output -> IO Output
+putFields fields out@(Linear (Store buf) a names slots) = do
+  previous <- stToIO (readSTArray names 0)
+  result <- sendFields fields (Live buf a previous slots)
+  case result of
+    Stopped reason -> demand (Left reason)
+    Live _ _ current _ -> do
+      stToIO (writeSTArray names 0 current)
+      ioReturn out
+putFields fields out = case fields of
+  EndFields -> ioReturn out
+  CodeField n rest -> putWord n out >>= putFields rest
+  FixedField n rest -> putFixed n out >>= putFields rest
+  LabelField name rest -> putSymbol name out >>= putFields rest
+  InvalidField reason -> demand (Left reason)
+
+sendFields :: Fields -> Direct -> IO Direct
+sendFields _ out@(Stopped _) = ioReturn out
+sendFields fields out = case fields of
+  EndFields -> ioReturn out
+  CodeField n rest -> do
+    next <- directWord n out
+    sendFields rest next
+  FixedField n rest -> do
+    next <- directFixed n out
+    sendFields rest next
+  LabelField name rest -> do
+    next <- directName name out
+    sendFields rest next
+  InvalidField reason -> ioReturn (Stopped reason)

@@ -78,81 +78,228 @@ patternCodec = D.Codec write read
 -- syntax. Intermediate rows can only be consumed by the matching parent.
 data TermNode = K !Kind | Y !XType | E !XComputation | X !XTerm
           | Binding !(XName,XType,XTerm) | Alt !XAlternative | Row !(String,Bool,XTerm)
-data Task = Visit !Int !TermNode | Send (T.Output -> IO T.Output) | More (() -> [Task])
+-- A frame represents work after a child. Siblings stored here are
+-- intentionally lazy. Each list retains just its unexplored suffix.
+data Task
+  = End
+  | Code !Int Task
+  | Variable !Int XTyVar Task
+  | Local !Int XName Task
+  | ThenX XTerm Task
+  | ThenY !Int XType Task
+  | ThenKind Kind Task
+  | ThenProof !Int XComputation Task
+  | TermBody XTerm Task
+  | Pattern XPattern Task
+  | Declarations [DataDecl] Task
+  | Types !Int !Int [XType] String Task
+  | PrimArgs !Int [XType] Int Task
+  | Bindings !Int [(XName,XType,XTerm)] Task
+  | Alternatives !Int [XAlternative] Task
+  | Rows !Int [(String,Bool,XTerm)] XName Task
+  | RowEnd String Bool Task
+  | TermBound XType Task
 
-word :: Int -> Task
-word n = Send (T.putWord n)
+-- Only the driver enters declaration codecs. A pause retains the two
+-- slot tables and the remaining allowance of this same XT payload.
+data TermSection = TermBranch XPattern | TermLayouts [DataDecl] | TermFields [(XName,XTyVar,Maybe XTyVar)] XName
+data TermExit = TermDone T.Direct | TermPause !Int Task T.Direct TermSection
 
--- Suspend the tail so a wide list costs just one pending frame. Variadic
--- instructions carry the child count immediately after the opcode.
-series :: forall a. Int -> (a -> TermNode) -> Int -> Int -> [a] -> [Task] -> [Task]
-series depth wrap tag count xs rest = case xs of
-  [] -> word tag : word count : rest
-  v : vs ->
-    let n = count + 1
-     in seq n [Visit depth (wrap v), More (\_ -> series depth wrap tag n vs rest)]
+putText :: String -> T.Direct -> IO T.Direct
+putText value out =
+  if T.stopped out then ioReturn out else
+    if eqString value "" then T.directWord 0 out else do
+      next <- T.directWord 1 out
+      T.directName value next
 
-emit :: [Task] -> T.Output -> IO T.Output
-emit tasks out = case tasks of
-  [] -> T.putWord 0 out
-  task : rest -> case task of
-    More resume -> emit (resume ()) out
-    Send write -> do
-      next <- write out
-      seq next (emit rest next)
-    Visit level node -> do
-      T.outputDepth "term depth" level out
-      let d = level + 1
-          child = Visit d
-          leaf t = emit (word t : rest) out
-          unary t x = emit (child x : word t : rest) out
-          binary t a b = emit (child a : child b : word t : rest) out
-          payload t write = word t : Send write : rest
-          types tag xs lastField = emit (series d Y tag 0 xs (lastField : rest)) out
-      case node of
-        K Star -> leaf 10
-        K (KArrow a b) -> binary 11 (K a) (K b)
-        Y (XVar i) -> emit (payload 40 (D.put variable i)) out
-        Y XBot -> leaf 41
-        Y (XBotKind k) -> unary 42 (K k)
-        Y (XArrow a b) -> binary 43 (Y a) (Y b)
-        Y (XCon n xs) -> types 44 xs (Send (T.putSymbol n))
-        Y (XApply a b) -> binary 45 (Y a) (Y b)
-        Y (XForall i a b) -> emit (child (Y a) : child (Y b) : payload 46 (D.put variable i)) out
-        E XRefl -> leaf 50
-        E (XBottom a) -> unary 51 (Y a)
-        E (XHyp i) -> emit (payload 52 (D.put variable i)) out
-        E (XInner e) -> unary 53 (E e)
-        E (XOuter i e) -> emit (child (E e) : payload 54 (D.put variable i)) out
-        E XElim -> leaf 55
-        E (XIntro i) -> emit (payload 56 (D.put variable i)) out
-        E (XIntroKind i k) -> emit (child (K k) : payload 57 (D.put variable i)) out
-        E (XThen a b) -> binary 58 (E a) (E b)
-        X (XVarTerm x) -> emit (payload 70 (D.put local x)) out
-        X (XAbs x a b) -> emit (child (Y a) : child (X b) : payload 71 (D.put local x)) out
-        X (XApp a b) -> binary 72 (X a) (X b)
-        X (XTypeAbs i a b) -> emit (child (Y a) : child (X b) : payload 73 (D.put variable i)) out
-        X (XTypeApp x e) -> binary 74 (X x) (E e)
-        X (XLet x a b) -> emit (child (X a) : child (X b) : payload 75 (D.put local x)) out
-        X (XLetRec bs body) -> emit (child (X body) : series d Binding 76 0 bs rest) out
-        X (XIntTerm n) -> emit (payload 77 (T.putFixed n)) out
-        X (XDoubleTerm n) -> emit (payload 78 (T.putFixed (doubleToBits n))) out
-        X (XBoolTerm b) -> emit (payload 79 (D.put flag b)) out
-        X (XStringTerm s) -> emit (payload 80 (D.put text s)) out
-        X (XPrimitive p xs) -> types 81 xs (word (P.primitiveCode p))
-        X (XConstructor n xs) -> types 82 xs (Send (T.putSymbol n))
-        X (XCase x a alts) ->
-          emit (child (X x) : child (Y a) : series d Alt 83 0 alts rest) out
-        X (XWithData ds x) ->
-          emit (child (X x) : payload 84 (T.putNested level (D.put declarations ds))) out
-        X (XProjection ps x) -> emit (payload 94 (D.put projection (ps,x))) out
-        X (XInstantiationSpine x rs) -> emit (series d Row 95 0 rs (Send (D.put local x) : rest)) out
-        Alt (XAlternative p x) -> emit (child (X x) : payload 92 (D.put patternCodec p)) out
-        Binding (n,a,b) -> emit (child (Y a) : child (X b) : payload 96 (D.put local n)) out
-        Row (s,b,x) -> emit (child (X x) : payload 97 (D.put rowInfo (s,b))) out
+putName :: XName -> T.Direct -> IO T.Direct
+putName name out =
+  if T.stopped out then ioReturn out else case name of
+    XName i hint -> do
+      next <- T.directLocal i out
+      putText hint next
+
+variableId :: XTyVar -> Int
+variableId (XTyVar i) = i
+
+putVar :: Int -> XTyVar -> T.Direct -> IO T.Direct
+putVar tag v out = do
+  next <- T.directWord tag out
+  T.directFixed (variableId v) next
+
+-- level is the depth of the completed child. A zero tag means
+-- its payload has already been emitted. A real zero ends only the root.
+advance :: Int -> Int -> Task -> T.Direct -> IO TermExit
+advance level tag pending previous = do
+  out <- if tag == 0 then ioReturn previous else T.directWord tag previous
+  if T.stopped out then ioReturn (TermDone out) else case pending of
+    End -> do
+      final <- T.directWord 0 out
+      ioReturn (TermDone final)
+    Code n rest -> advance (level - 1) n rest out
+    Variable n v rest -> do
+      next <- putVar n v out
+      advance (level - 1) 0 rest next
+    Local n name rest -> do
+      one <- T.directWord n out
+      next <- putName name one
+      advance (level - 1) 0 rest next
+    ThenX b rest -> emitTerm level b (Code 72 rest) out
+    ThenY n b rest -> emitType level b (Code n rest) out
+    ThenKind b rest -> emitKind level b (Code 11 rest) out
+    ThenProof n b rest -> emitProof level b (Code n rest) out
+    TermBody b rest -> emitTerm level b rest out
+    TermBound b rest -> emitType level b rest out
+    RowEnd s b rest -> do
+      one <- T.directWord 97 out
+      two <- putText s one
+      next <- T.directWord (if b then 1 else 0) two
+      advance (level - 1) 0 rest next
+    Pattern p rest -> do
+      next <- T.directWord 92 out
+      ioReturn (TermPause (level - 1) rest next (TermBranch p))
+    Declarations ds rest -> do
+      next <- T.directWord 84 out
+      ioReturn (TermPause (level - 1) rest next (TermLayouts ds))
+    Types n count xs name rest -> case xs of
+      [] -> do
+        one <- T.directWord n out
+        two <- T.directWord count one
+        next <- T.directName name two
+        advance (level - 1) 0 rest next
+      a:more -> emitType level a (Types n (count + 1) more name rest) out
+    PrimArgs count xs op rest -> case xs of
+      [] -> do
+        one <- T.directWord 81 out
+        two <- T.directWord count one
+        next <- T.directWord op two
+        advance (level - 1) 0 rest next
+      a:more -> emitType level a (PrimArgs (count + 1) more op rest) out
+    Bindings count bs rest -> case bs of
+      [] -> do
+        one <- T.directWord 76 out
+        next <- T.directWord count one
+        advance (level - 1) 0 rest next
+      (n,a,b):more -> do
+        next <- T.directDepth level out
+        if T.stopped next then ioReturn (TermDone next) else emitType (level + 1) a (TermBody b (Local 96 n (Bindings (count + 1) more rest))) next
+    Alternatives count alts rest -> case alts of
+      [] -> do
+        one <- T.directWord 83 out
+        next <- T.directWord count one
+        advance (level - 1) 0 rest next
+      (XAlternative p term):more -> do
+        next <- T.directDepth level out
+        if T.stopped next then ioReturn (TermDone next) else emitTerm (level + 1) term (Pattern p (Alternatives (count + 1) more rest)) next
+    Rows count rs name rest -> case rs of
+      [] -> do
+        one <- T.directWord 95 out
+        two <- T.directWord count one
+        next <- putName name two
+        advance (level - 1) 0 rest next
+      (s,b,term):more -> do
+        next <- T.directDepth level out
+        if T.stopped next then ioReturn (TermDone next) else emitTerm (level + 1) term (RowEnd s b (Rows (count + 1) more name rest)) next
+
+emitKind :: Int -> Kind -> Task -> T.Direct -> IO TermExit
+emitKind level k rest previous = do
+  out <- if T.stopped previous then ioReturn previous else seq k (T.directDepth level previous)
+  if T.stopped out then ioReturn (TermDone out) else case k of
+    Star -> advance level 10 rest out
+    KArrow a b -> emitKind (level + 1) a (ThenKind b rest) out
+
+emitType :: Int -> XType -> Task -> T.Direct -> IO TermExit
+emitType level ty rest previous = do
+  out <- if T.stopped previous then ioReturn previous else seq ty (T.directDepth level previous)
+  let d = level + 1
+  if T.stopped out then ioReturn (TermDone out) else case ty of
+    XVar i -> do
+      next <- putVar 40 i out
+      advance level 0 rest next
+    XBot -> advance level 41 rest out
+    XBotKind k -> emitKind d k (Code 42 rest) out
+    XArrow a b -> emitType d a (ThenY 43 b rest) out
+    XCon n xs -> advance d 0 (Types 44 0 xs n rest) out
+    XApply a b -> emitType d a (ThenY 45 b rest) out
+    XForall i a b -> emitType d a (TermBound b (Variable 46 i rest)) out
+
+emitProof :: Int -> XComputation -> Task -> T.Direct -> IO TermExit
+emitProof level proof rest previous = do
+  out <- if T.stopped previous then ioReturn previous else seq proof (T.directDepth level previous)
+  let d = level + 1
+  if T.stopped out then ioReturn (TermDone out) else case proof of
+    XRefl -> advance level 50 rest out
+    XBottom a -> emitType d a (Code 51 rest) out
+    XHyp i -> do
+      next <- putVar 52 i out
+      advance level 0 rest next
+    XInner e -> emitProof d e (Code 53 rest) out
+    XOuter i e -> emitProof d e (Variable 54 i rest) out
+    XElim -> advance level 55 rest out
+    XIntro i -> do
+      next <- putVar 56 i out
+      advance level 0 rest next
+    XIntroKind i k -> emitKind d k (Variable 57 i rest) out
+    XThen a b -> emitProof d a (ThenProof 58 b rest) out
+
+emitTerm :: Int -> XTerm -> Task -> T.Direct -> IO TermExit
+emitTerm level term rest previous = do
+  out <- if T.stopped previous then ioReturn previous else seq term (T.directDepth level previous)
+  let d = level + 1
+  if T.stopped out then ioReturn (TermDone out) else case term of
+    XVarTerm name -> do
+      one <- T.directWord 70 out
+      next <- putName name one
+      advance level 0 rest next
+    XAbs name a b -> emitType d a (TermBody b (Local 71 name rest)) out
+    XApp a b -> emitTerm d a (ThenX b rest) out
+    XTypeAbs i a b -> emitType d a (TermBody b (Variable 73 i rest)) out
+    XTypeApp t e -> emitTerm d t (ThenProof 74 e rest) out
+    XLet name a b -> emitTerm d a (TermBody b (Local 75 name rest)) out
+    XLetRec bs t -> emitTerm d t (Bindings 0 bs rest) out
+    XIntTerm n -> do
+      one <- T.directWord 77 out
+      next <- T.directFixed n one
+      advance level 0 rest next
+    XDoubleTerm n -> do
+      one <- T.directWord 78 out
+      next <- T.directFixed (doubleToBits n) one
+      advance level 0 rest next
+    XBoolTerm b -> do
+      one <- T.directWord 79 out
+      next <- T.directWord (if b then 1 else 0) one
+      advance level 0 rest next
+    XStringTerm s -> do
+      one <- T.directWord 80 out
+      next <- putText s one
+      advance level 0 rest next
+    XPrimitive p xs -> advance d 0 (PrimArgs 0 xs (P.primitiveCode p) rest) out
+    XConstructor n xs -> advance d 0 (Types 82 0 xs n rest) out
+    XCase t a alts -> emitTerm d t (TermBound a (Alternatives 0 alts rest)) out
+    XWithData ds t -> emitTerm d t (Declarations ds rest) out
+    XProjection ps name -> do
+      next <- T.directWord 94 out
+      ioReturn (TermPause level rest next (TermFields ps name))
+    XInstantiationSpine name rs -> advance d 0 (Rows 0 rs name rest) out
+
+drive :: TermExit -> IO T.Direct
+drive (TermDone result) = ioReturn result
+drive (TermPause level rest out item) = do
+  let action = case item of
+        TermBranch p -> D.put patternCodec p
+        TermLayouts ds -> T.putNested level (D.put declarations ds)
+        TermFields ps name -> D.put projection (ps,name)
+  next <- T.directSection action out
+  step <- advance level 0 rest next
+  drive step
 
 encode :: T.Budget -> XTerm -> IO (Either String (ByteArray,T.Budget))
-encode budget root = T.writePayload budget (emit [word 88, word 84, word 1, Visit 1 (X root)])
+encode budget root = T.runDirect budget (\out -> do
+  x <- T.directWord 88 out
+  t <- T.directWord 84 x
+  v <- T.directWord 1 t
+  first <- emitTerm 1 root End v
+  drive first)
 
 data Operand = Operand !Int !TermNode
 

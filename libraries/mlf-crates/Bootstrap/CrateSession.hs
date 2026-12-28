@@ -18,6 +18,7 @@ module Bootstrap.CrateSession
     compileSpecFileUsingMode,
     runCheckedFile,
     runCheckedPlan,
+    runCheckedArtifacts,
     ReusePolicy (..),
     reusePolicy,
     warmReport,
@@ -65,7 +66,18 @@ module Bootstrap.CrateSession
   )
 where
 
+import qualified Bootstrap.ArtifactAdmission as AA
+import qualified Bootstrap.ArtifactDeclarations as AD
+import qualified Bootstrap.ArtifactManifest as AM
+import qualified Bootstrap.ArtifactPair as AP
+import qualified Bootstrap.ArtifactStorage as Storage
+import qualified Bootstrap.ArtifactTypes as AT
+import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.ArtifactFinal as Final
+import qualified Bootstrap.ArtifactGroups as AG
+import qualified Bootstrap.ArtifactOwners as AO
 import qualified Bootstrap.BuiltinPreludeContext as Builtin
+import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CompilerCore as Compiler
 import qualified Bootstrap.Constraint as C
 import Bootstrap.Crate
@@ -102,6 +114,7 @@ import qualified Bootstrap.Resolved as R
 import qualified Bootstrap.ST as ST
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
+import qualified Bootstrap.SourceEquality as Equality
 import qualified Bootstrap.SourceInference as Source
 import Bootstrap.Std
 import qualified Bootstrap.Std as L
@@ -174,6 +187,33 @@ resolveIncrementalMode cliNoIncremental cliVerifyIch =
 -- Only the file-only checked commands may request whole-crate reuse.
 -- Neither policy changes the incremental mode of ordinary compilation.
 data ReusePolicy = Ordinary | TryGeneration
+
+-- Only checked-only jobs discard the in-memory object. The legacy native
+-- and link paths still need their original, pruned package.
+data StepPolicy = ForEmit | CheckOnly ReusePolicy | CheckedArtifacts Bool (STArray IOWorld (Map String Publication)) (STArray IOWorld (Map String (ByteArray,String,String)))
+
+-- Only the successful private staging path can supply this value. Keep
+-- its dependency pins separate from ordinary retained interface metadata.
+data Publication = Publication ByteArray Artifact.CrateInterface [AM.Dependency]
+
+-- A fresh checked-only step publishes metadata. Its caller cannot ask for
+-- the transient fragments, or pass a stand-in object to a later emitter.
+data StepProduct a = Produced a | HeaderOnly Publication
+
+requireProduct :: forall a. IO (Either String (StepProduct a)) -> IO (Either String a)
+requireProduct action = do
+  result <- action
+  ioReturn (case result of
+    Left message -> Left message
+    Right (Produced value) -> Right value
+    Right (HeaderOnly _) -> Left "crate plan lacks retained object")
+
+stepMetadata :: Bool -> StepProduct CompiledCrate -> Either String (Artifact.PublishedMetadata, Maybe Artifact.CrateObject)
+stepMetadata retain product = case product of
+  HeaderOnly _ -> Left "unexpected artifact publication"
+  Produced compiled -> case compiledMetadata compiled of
+    Nothing -> Left "crate plan publication lacks metadata"
+    Just header -> Right (header,if retain then Just (compiledObject compiled) else Nothing)
 
 reusePolicy :: IncrementalMode -> Bool -> IO ReusePolicy
 reusePolicy mode verifyAll =
@@ -312,7 +352,7 @@ compileInSessionWithMode ::
   String ->
   IO (Either String CompiledCrate)
 compileInSessionWithMode mode session verifyAll install file prefix =
-  compileStep noOutputs Ordinary mode session verifyAll install (Step file prefix)
+  requireProduct (compileStep noOutputs ForEmit mode session verifyAll install (Step file prefix))
 
 -- Only paths cross a step boundary. A plan is decoded once before any
 -- checked writer runs, including when the root emits native code.
@@ -346,11 +386,11 @@ compileForEmit ::
 compileForEmit mode session verify install plan file prefix outputs = do
   active <- case plan of
     Nothing -> prepareOutputs mode [prefix] outputs (\guard -> ioReturn (Right (session, guard)))
-    Just path -> loadPlanWithPolicy Ordinary mode True verify install path [prefix] outputs
+    Just path -> loadPlanWithPolicy ForEmit mode True verify install path [prefix] outputs
   case active of
     Left message -> ioReturn (Left message)
     Right (current, guard) -> do
-      result <- compileStep guard Ordinary mode current verify install (Step file prefix)
+      result <- requireProduct (compileStep guard ForEmit mode current verify install (Step file prefix))
       case result of
         Left message -> ioReturn (Left message)
         Right compiled -> do
@@ -361,13 +401,13 @@ compileForEmit mode session verify install plan file prefix outputs = do
 
 compileStep ::
   OutputGuard ->
-  ReusePolicy ->
+  StepPolicy ->
   IncrementalMode ->
   CompilationSession ->
   Bool ->
   (String -> IO (Either String String)) ->
   Step ->
-  IO (Either String CompiledCrate)
+  IO (Either String (StepProduct CompiledCrate))
 compileStep guard policy mode session = case session of
   FreshSession -> compileSpecFileRetainedForWithMode guard policy mode [] Artifact.makeOpenObject Nothing
   RetainedSession plans inputs _ receipts -> compileSpecFileRetainedForWithMode guard policy mode plans (makeRetainedObject receipts) (Just inputs)
@@ -381,7 +421,7 @@ runCheckedFile ::
   IO (Either String ())
 runCheckedFile mode verifyAll install file prefix = do
   policy <- reusePolicy mode verifyAll
-  result <- compileStep noOutputs policy mode freshSession verifyAll install (Step file prefix)
+  result <- compileStep noOutputs (CheckOnly policy) mode freshSession verifyAll install (Step file prefix)
   ioReturn (mapEither (\_ -> ()) result)
 
 runCheckedPlan ::
@@ -394,12 +434,32 @@ runCheckedPlan ::
   IO (Either String ())
 runCheckedPlan mode verifyAll install plan file prefix = do
   policy <- reusePolicy mode verifyAll
-  loaded <- loadPlanWithPolicy policy mode False verifyAll install plan [prefix] []
+  loaded <- loadPlanWithPolicy (CheckOnly policy) mode False verifyAll install plan [prefix] []
   case loaded of
     Left message -> ioReturn (Left message)
     Right (session, guard) -> do
-      result <- compileStep guard policy mode session verifyAll install (Step file prefix)
+      result <- compileStep guard (CheckOnly policy) mode session verifyAll install (Step file prefix)
       ioReturn (mapEither (\_ -> ()) result)
+
+-- This opt-in command never imports a caller's retained session or exposes
+-- its publication table. Each step keeps the current graph checks and can
+-- use only exact images of previous successful steps, or legacy imports.
+runCheckedArtifacts :: Bool -> (String -> IO (Either String String)) -> Maybe String -> String -> String -> IO (Either String ())
+runCheckedArtifacts audit install plan file prefix = do
+  published <- stToIO (newSTArray 1 M.empty)
+  memo <- stToIO (newSTArray 1 M.empty)
+  let policy = CheckedArtifacts audit published memo
+  loaded <- case plan of
+    Nothing -> ioReturn (Right (freshSession,noOutputs))
+    Just path -> loadPlanWithPolicy policy NonIncremental False False install path [prefix] []
+  case loaded of
+    Left message -> ioReturn (Left message)
+    Right (session,guard) -> do
+      result <- compileStep guard policy NonIncremental session False install (Step file prefix)
+      ioReturn (case result of
+        Left message -> Left message
+        Right (HeaderOnly _) -> Right ()
+        Right (Produced _) -> Left "missing artifact publication")
 
 loadPlan ::
   (String -> IO (Either String String)) ->
@@ -423,11 +483,11 @@ loadPlanWithMode ::
   String ->
   IO (Either String CompilationSession)
 loadPlanWithMode mode retainObjects verifyAll install path = do
-  loaded <- loadPlanWithPolicy Ordinary mode retainObjects verifyAll install path [] []
+  loaded <- loadPlanWithPolicy ForEmit mode retainObjects verifyAll install path [] []
   ioReturn (mapEither fst loaded)
 
 loadPlanWithPolicy ::
-  ReusePolicy ->
+  StepPolicy ->
   IncrementalMode ->
   Bool ->
   Bool ->
@@ -494,15 +554,22 @@ loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler
           result <- compileStep guard policy mode session verifyAll install step
           case result of
             Left message -> ioReturn (Left message)
-            Right compiled -> case compiledMetadata compiled of
-              Nothing -> ioReturn (Left "crate plan publication lacks metadata")
-              Just header -> do
+            Right (HeaderOnly published) -> case policy of
+              CheckedArtifacts _ slot _ -> do
+                path <- canonicalPath (prefix ++ ".mlfci")
+                table <- stToIO (readSTArray slot 0)
+                let next = M.insert compareString path published table
+                seq next (stToIO (writeSTArray slot 0 next))
+                loadPlanEntries guard plans policy mode retainObjects verifyAll install compiler prelude receipts headers objects rest
+              _ -> ioReturn (Left "unexpected artifact publication")
+            Right product -> case stepMetadata retainObjects product of
+              Left message -> ioReturn (Left message)
+              Right (header,object) -> do
                 path <- canonicalPath (prefix ++ ".mlfci")
                 let nextHeaders = M.insert compareString path header headers
-                    nextObjects =
-                      if retainObjects
-                        then M.insert compareString path (compiledObject compiled) objects
-                        else objects
+                    nextObjects = case object of
+                      Nothing -> objects
+                      Just value -> M.insert compareString path value objects
                 seq
                   nextHeaders
                   ( seq
@@ -583,9 +650,9 @@ compileSourcesRetainedLoading load = compileSourcesRetainedWith (withPreludeLoad
 
 compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Artifact.makeOpenObject Nothing Artifact.contractRows
 
-compileSourcesRetainedUsingPlan = compileSourcesRetainedUsingPlanWithMode noOutputs Incremental []
+compileSourcesRetainedUsingPlan = compileSourcesRetainedUsingPlanWithMode Nothing noOutputs Incremental []
 
-compileSourcesRetainedUsingPlanWithMode guard mode paths makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
+compileSourcesRetainedUsingPlanWithMode readPins guard mode paths makeObject planInputs contractsFor addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
   if isNonIncremental mode && verifyAll
     then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
     else do
@@ -603,7 +670,7 @@ compileSourcesRetainedUsingPlanWithMode guard mode paths makeObject planInputs c
         Right (updated, rows, prepared) ->
           do
             let inputs = append paths (append (map snd (Crate.specSources updated)) (concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
-            result <- compileGraphSourcesWithMode guard mode inputs makeObject planInputs verifyAll updated rows prepared prefix
+            result <- compileGraphSourcesWithMode readPins guard mode inputs makeObject planInputs verifyAll updated rows sources prepared prefix
             case result of
               Left message ->
                 let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) (Artifact.contractInterfaces rows) sources (fileModules prepared)
@@ -616,7 +683,8 @@ compileSourcesRetainedUsingPlanWithMode guard mode paths makeObject planInputs c
                             )
                             names
                      in ioReturn (Left (Modules.displayNames diagnostics message))
-              Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object rows metadata compiler M.empty (map snd (Crate.specSources spec))))
+              Right (HeaderOnly header) -> ioReturn (Right (HeaderOnly header))
+              Right (Produced (object, metadata, compiler)) -> ioReturn (Right (Produced (CompiledCrate object rows metadata compiler M.empty (map snd (Crate.specSources spec)))))
 
 data QueryStorage = MemoryQueries | FileQueries String | DefaultFileQueries String
 
@@ -1093,7 +1161,7 @@ removeStaleQueriesReport queriesPath =
 -- addPrelude has completed (and released its own lock) before either
 -- branch. Only v3 may prepare a cache directory, even if that preparation
 -- happens to create the output parent. No step carries a lock to the next.
-compileGraphSourcesWithMode guard mode inputs makeObject planInputs verify spec interfaces prepared output = case mode of
+compileGraphSourcesWithMode readPins guard mode inputs makeObject planInputs verify spec interfaces sources prepared output = case mode of
   Incremental -> do
     let directory = Query.cachePath (specCache spec)
     if Host.hasNul directory 0
@@ -1102,7 +1170,9 @@ compileGraphSourcesWithMode guard mode inputs makeObject planInputs verify spec 
         created <- Query.cacheCommand ["/bin/mkdir", "-p", directory]
         if created /= 0
           then ioReturn (Left "cannot create query graph cache directory")
-          else withOutputLock guard output inputs (compileGraphSources guard directory inputs makeObject planInputs verify spec interfaces prepared)
+          else do
+            result <- withOutputLock guard output inputs (compileGraphSources guard directory inputs makeObject planInputs verify spec interfaces prepared)
+            ioReturn (mapEither Produced result)
   NonIncremental ->
     if verify
       then ioReturn (Left "--no-incremental cannot be combined with -Zincremental-verify-ich")
@@ -1116,29 +1186,31 @@ compileGraphSourcesWithMode guard mode inputs makeObject planInputs verify spec 
                     Nothing -> ""
                     Just (PlanInputs image _ _) -> image
                   queriesPath = prefix ++ ".queries"
-               in checkCrateGroupsDirect
+               in checkCrateGroupsDirect readPins prefix sources
                     makeObject
                     spec
                     interfaces
                     prepared
-                    ( \object statistics outputStarted -> do
-                        written <- case planInputs of
-                          Nothing -> do
-                            result <- Artifact.writeObjectEither prefix object
-                            ioReturn (mapEither (\_ -> Nothing) result)
-                          Just _ -> do
-                            result <- Artifact.writeOpenObjectRetaining prefix object
-                            ioReturn (mapEither Just result)
+                    ( \product statistics outputStarted -> do
+                        written <- case product of
+                          HeaderOnly header -> ioReturn (Right (HeaderOnly header))
+                          Produced object -> case planInputs of
+                            Nothing -> do
+                              result <- Artifact.writeObjectEither prefix object
+                              ioReturn (mapEither (\_ -> Produced (object,Nothing,compiler)) result)
+                            Just _ -> do
+                              result <- Artifact.writeOpenObjectRetaining prefix object
+                              ioReturn (mapEither (\h -> Produced (object,Just h,compiler)) result)
                         case written of
                           Left message -> ioReturn (Left message)
-                          Right metadata -> do
+                          Right outputResult -> do
                             cleaned <- removeStaleQueriesReport queriesPath
                             case cleaned of
                               Left message -> ioReturn (Left message)
                               Right () -> do
                                 QueryGraph.elapsed statistics 4 outputStarted
                                 QueryGraph.writeProfile (prefix ++ ".query-profile") statistics
-                                ioReturn (Right (object, metadata, compiler))
+                                ioReturn (Right outputResult)
                     )
           )
 
@@ -1229,7 +1301,7 @@ memberFileLookup identity sources (Crate.CompilationModules _ units _) =
     sources
     (map (\(Crate.CompilationModule modName renamed _ _ _) -> (modName, renamed)) units)
 
-checkCrateGroupsDirect makeObject spec rows prepared complete = do
+checkCrateGroupsDirect readPins prefix sources makeObject spec rows prepared complete = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
   let interfaces = Artifact.contractInterfaces rows
       imported =
@@ -1249,23 +1321,39 @@ checkCrateGroupsDirect makeObject spec rows prepared complete = do
       protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces)
       memberFile = memberFileLookup (specIdentity spec) (Crate.specSources spec) (fileModules prepared)
   compiled <- case fileInput prepared of
-    PlannedCrate source -> CrateGraph.compileFileDirectWithFiles memberFile (specIdentity spec) imported protected source
+    PlannedCrate source ->
+      let compile = case readPins of
+            Nothing -> CrateGraph.compileFileDirectWithFiles
+            Just _ -> CrateGraph.compileArtifactFile
+       in compile memberFile (specIdentity spec) imported protected source
     LoweredScript lowered -> CrateGraph.compileLoweredDirectWithFiles memberFile lowered (specIdentity spec) imported
   case compiled of
     Left message -> ioReturn (Left message)
-    Right (CrateGraph.DirectResult fragments contracts _ stats) ->
-      seq
-        stats
-        ( let linked = pruneCheckedProjections prepared (simplifyCheckedProjections fragments)
-           in case graphInterface spec rows prepared linked contracts of
-                Left message -> ioReturn (Left message)
-                Right iface -> do
-                  started <- QueryGraph.clock stats
-                  made <- makeObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
-                  case made of
+    Right (CrateGraph.DirectResult observations contracts _ stats) -> do
+      case readPins of
+        Just read -> do
+          started <- QueryGraph.clock stats
+          emitted <- withStagedPair prefix (\private -> do
+            pins <- read
+            plan <- AP.need (projectFinals spec interfaces sources prepared observations contracts)
+            writeDirect pins private rows plan >>= AP.need)
+          case emitted of
+            Left message -> ioReturn (Left message)
+            Right header -> complete (HeaderOnly header) stats started
+        Nothing ->
+          seq
+            stats
+            ( let fragments = map fst observations
+                  linked = pruneCheckedProjections prepared (simplifyCheckedProjections fragments)
+               in case graphInterface spec rows prepared linked contracts of
                     Left message -> ioReturn (Left message)
-                    Right object -> complete object stats started
-        )
+                    Right iface -> do
+                      started <- QueryGraph.clock stats
+                      made <- makeObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
+                      case made of
+                        Left message -> ioReturn (Left message)
+                        Right object -> complete (Produced object) stats started
+            )
 
 checkCrateGroups makeObject begin compiler verify spec rows prepared complete = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
@@ -1552,11 +1640,11 @@ compileSpecFileUsingMode mode verifyAll install file prefix = do
 compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 
 compileSpecFileRetainedInPlan inputs verifyAll install file prefix =
-  compileSpecFileRetainedForWithMode noOutputs Ordinary Incremental [] Artifact.makeOpenObject (Just inputs) verifyAll install (Step file prefix)
+  requireProduct (compileSpecFileRetainedForWithMode noOutputs ForEmit Incremental [] Artifact.makeOpenObject (Just inputs) verifyAll install (Step file prefix))
 
 loadStepInputs ::
   forall a.
-  ReusePolicy ->
+  StepPolicy ->
   Step ->
   ([String] -> IO (Either String a)) ->
   IO (Either String (CrateSpec, [SourceModule], a, Maybe [Crate.SourceStamp]))
@@ -1566,8 +1654,8 @@ loadStepInputs policy step@(Step file _) load = do
     Left message -> ioReturn (Left message)
     Right input@(Crate.SpecRead spec _) -> do
       decision <- case policy of
-        Ordinary -> ioReturn (Right NeedRed)
-        TryGeneration -> tryCheckedReuse step input
+        CheckOnly TryGeneration -> tryCheckedReuse step input
+        _ -> ioReturn (Right NeedRed)
       case decision of
         Left message -> ioReturn (Left message)
         Right NeedRed -> Crate.loadDecodedSpec False load spec
@@ -1579,16 +1667,65 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
       prelude <- case planInputs of
         Nothing -> Artifact.newPlanPrelude
         Just (PlanInputs _ _ previous) -> ioReturn previous
+      snapshot <- case policy of
+        CheckedArtifacts audit slot cache -> do
+          previous <- stToIO (readSTArray slot 0)
+          pins <- stToIO (newSTArray 1 M.empty)
+          ioReturn (Just (audit,previous,cache,pins))
+        _ -> ioReturn Nothing
       let retained = case planInputs of
             Nothing -> M.empty
             Just (PlanInputs _ previous _) -> previous
-          load = Artifact.loadGraphWithPreludeContracts (Just prelude) retained
+          observe memo pins path bytes = do
+            digest <- byteArrayDigest bytes
+            seen <- stToIO (readSTArray pins 0)
+            previous <- providerHit memo path bytes
+            let next = M.insert compareString path (digest,bytes,previous) seen
+            seq next (stToIO (writeSTArray pins 0 next))
+          capture (audit,_,memo,pins) = do
+            seen <- stToIO (readSTArray pins 0)
+            ioReturn (audit,memo,seen)
+          load = case snapshot of
+            Just (_,published,memo,pins) ->
+              let readImage path = case M.lookup compareString path published of
+                    Just (Publication expected iface _) -> do
+                      current <- Storage.readRaw path
+                      case current of
+                        Left e -> ioReturn (Left (path ++ ": " ++ e))
+                        Right bytes -> do
+                          exact <- Storage.sameBytes bytes expected
+                          if exact
+                            then do
+                              observe memo pins path bytes
+                              ioReturn (Right iface)
+                            else ioReturn (Left (path ++ ": checked artifact changed"))
+                    Nothing -> readLegacyDependency prelude (observe memo pins) path
+                  contract path = do
+                    result <- readImage path
+                    observed <- stToIO (readSTArray pins 0)
+                    let use iface = case M.lookup compareString path observed of
+                          Just (_,_,Just (_,fingerprint)) -> (iface,fingerprint)
+                          _ -> Artifact.dependencyContract iface
+                    ioReturn (mapEither use result)
+                  -- Check transitive pins before exposing the graph to inference.
+                  -- A later step may have rebuilt a provider at the same path
+                  -- without changing its public contract.
+                  checked trail done paths = do
+                    result <- Artifact.loadGraphContractRows Nothing contract trail done paths
+                    case result of
+                      Left message -> ioReturn (Left message)
+                      Right rows -> do
+                        seen <- stToIO (readSTArray pins 0)
+                        ioReturn (mapEither (\_ -> rows) (checkProviderPins published seen))
+               in checked
+            Nothing -> Artifact.loadGraphWithPreludeContracts (Just prelude) retained
       loaded <- loadStepInputs policy step (load [] [])
       case loaded of
         Left message -> ioReturn (Left message)
         Right (spec, sources, interfaces, _) -> do
           result <-
             compileSourcesRetainedUsingPlanWithMode
+              (mapOptional capture snapshot)
               guard
               mode
               (file : plans)
@@ -1605,11 +1742,12 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
               prefix
           case result of
             Left message -> ioReturn (Left message)
-            Right (CompiledCrate object rows metadata compiler _ paths) -> case prelude of
+            Right (HeaderOnly header) -> ioReturn (Right (HeaderOnly header))
+            Right (Produced (CompiledCrate object rows metadata compiler _ paths)) -> case prelude of
               Artifact.PlanPrelude slot -> do
                 admitted <- stToIO (readSTArray slot 0)
                 let headers = M.union compareString retained admitted
-                ioReturn (Right (CompiledCrate object rows metadata compiler headers paths))
+                ioReturn (Right (Produced (CompiledCrate object rows metadata compiler headers paths)))
 
 -- Named script bindings retain their lexical source spelling. Only the
 -- outer declaration spine is split: nested lets and lambdas stay in the RHS.
@@ -3034,3 +3172,579 @@ instantiateClosedUsing unifyGraph source target state =
             then ST.pureE state
             else instantiateWithFreshBottomUsing unifyGraph source target state
     )
+
+-- Project the final checked groups with their actual owners and slots.
+-- Compare the selected exports before legacy interface normalization.
+projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules (Modules.Bindings original table) units _) ownData ownClasses instances entry reach input) observations contracts = do
+  let package = specIdentity spec
+      symbols = Source.contractSymbols contracts
+      scope = Source.checkedScope contracts
+      owned unit = map (\b -> (V.toInt (Dependency.boundId b),Crate.compilationName unit)) (Crate.compilationBindings unit)
+      definitions = IM.fromList (concatMap owned units)
+      instanceOwners unit = map (\_ -> Crate.compilationName unit) (Modules.resolvedInstances (Crate.compilationContents unit))
+      localOwners = concatMap instanceOwners units
+      instanceSlot pkg who (key,inst) = do
+        ensure (eqString key (Artifact.instanceName pkg who inst)) "artifact instance key"
+        Right (key,AO.Restricted (AO.Dictionary (AO.Owner pkg who) key))
+      remote (_,iface) = traverseEither
+        (\row -> do
+          who <- Artifact.instanceOwner iface (fst row)
+          instanceSlot (Artifact.crateId iface) who row)
+        (Artifact.crateInstances iface)
+      binding (entity,slot) = case slot of
+        Modules.TermSlot i -> Just (V.toInt i,entity)
+        Modules.OtherName _ -> Nothing
+      entities = IM.fromList (mapMaybe binding (M.toList table))
+      infos = case input of
+        LoweredScript _ -> M.empty
+        PlannedCrate plan -> case Source.planInventory plan of
+          Classes.ClassInventory _ _ mappings _ _ _ _ _ _ -> mappings
+  ensure (length localOwners == length instances) "artifact instance count"
+  locals <- traverseEither (\(owner,row) -> instanceSlot package owner row) (zip localOwners instances)
+  externs <- traverseEither remote interfaces
+  packages <- Crate.moduleOwners package sources interfaces
+  let pkg e = M.findWithDefault compareString package (Modules.owner e) packages
+      key entity = AO.Key (pkg entity) entity
+      selectors (e,n) =
+        case Modules.role e of
+          Modules.Method _ -> case n of
+            Modules.OtherName _ -> []
+            Modules.TermSlot slot -> case Dependency.methodOwner original slot of
+              Nothing -> []
+              Just cls -> case M.lookup compareString cls infos of
+                Nothing -> []
+                Just (Classes.Info _ _ _ methods _) -> case lookup eqString (Dependency.symbolName original slot) methods of
+                  Nothing -> []
+                  Just selector -> [(selector,AO.Exposed (key e))]
+          Modules.Class -> case M.lookup compareString (Modules.bindingText original n) infos of
+            Nothing -> []
+            Just (Classes.Info _ _ _ _ supers) ->
+              mapIndexed (\i name -> (name,AO.Restricted (AO.Superclass (key e) i))) supers
+          _ -> []
+      supports = M.fromList compareString (append locals (append (concat externs) (concatMap selectors (M.toList table))))
+      program i = case entry of
+        Crate.NoEntry -> False
+        Crate.CrateEntry _ j -> V.toInt i == V.toInt j
+      exportSet unit = mapEither (\visible -> Modules.visible visible) (Crate.compilationExports unit)
+  exported <- traverseEither exportSet units
+  let exposed = Set.fromList Modules.compareEntity (concatMap Set.toList exported)
+      generated i =
+        let label = Dependency.symbolKey symbols i
+         in case M.lookup compareString label supports of
+              Nothing -> Left ("unresolved artifact definition " ++ label)
+              Just target -> Right target
+      pick i = case IM.lookup (V.toInt i) entities of
+        Just entity -> Right (AO.Exposed (key entity))
+        Nothing -> generated i
+      allocate (counts,roots) (Final.Row i name ty _ _ _) = do
+        ensure (eqString (X.nameHint name) (Source.declName scope i)) "artifact definition differs from checked slot"
+        ensure (not (IM.member (V.toInt i) roots)) "duplicate artifact definition"
+        (next,root) <- if program i
+          then Right (counts,AG.Program (AO.Owner package (Crate.specEntry spec)))
+          else do
+            target <- pick i
+            let owner@(AO.Owner p who) = AO.origin target
+                visible = case target of
+                  AO.Exposed k -> case k of
+                    AO.Key _ e -> Set.member Modules.compareEntity e exposed
+                  AO.Restricted _ -> True
+            ensure (eqString p package) "nonlocal artifact definition"
+            case IM.lookup (V.toInt i) definitions of
+              Just actual -> ensure (eqString actual who) "artifact definition scope"
+              Nothing -> Right ()
+            if visible
+              then Right (counts,AG.Bound (AO.Link target))
+              else do
+                let slot = M.findWithDefault compareString 0 who counts
+                Right (M.insert compareString who (slot + 1) counts,AG.Bound (AO.Local owner slot))
+        let current = IM.insert (V.toInt i) root roots
+        seq current (seq next (Right (next,current)))
+      signatureOf i = mapEither Source.contractType (Source.checkedBinding contracts i)
+      decompose ((_,fragment,ids),params) =
+        Final.split signatureOf
+          (Final.Input (Open.dataEnvironment (Open.context fragment))
+             (Open.parameters fragment) (Open.body fragment) (Open.bindings fragment) ids params)
+  fragments <- traverseEither decompose observations
+  let rows = concatMap Final.members fragments
+  (_,roots) <- foldEither allocate (M.empty,IM.empty) rows
+  let locate i = case IM.lookup (V.toInt i) roots of
+        Just root -> Right root
+        Nothing -> do
+          target <- pick i
+          let AO.Owner pkgName _ = AO.origin target
+          ensure (not (eqString pkgName package)) "absent local artifact target"
+          Right (AG.Bound (AO.Link target))
+  originals <- Final.project locate fragments
+  let bodies = Final.bodies originals
+      public unit = do
+        interface <- Crate.compilationExports unit
+        Right (Crate.compilationName unit,interface)
+  publicRows <- traverseEither public units
+  providers <- Crate.externalNamespaces (specDependencies spec) interfaces
+  -- Qualification changes lookup keys. For authority only the original
+  -- entity matters, including qualified imports and aliases. With no
+  -- local bindings, the ordinary and qualified views have the same set.
+  let indexed env = (env,Modules.visible env)
+      available = M.map indexed (M.union compareString (M.fromList compareString publicRows) providers)
+      selected source = do
+        let imported entry =
+              let name = Modules.importedModule entry
+               in case M.lookup compareString name available of
+                    Nothing -> Left ("unknown imported module " ++ name)
+                    Just (env,whole) -> case Modules.importSelection entry of
+                      Everything -> Right whole
+                      selection -> if Modules.isBuiltinModule (Modules.moduleIdentity source)
+                        then Right (Modules.visible (Modules.partialImport env selection))
+                        else mapEither Modules.visible (Modules.selectImport env selection)
+        sets <- traverseEither imported (Modules.importsFor (Crate.specMode spec) source)
+        Right (Modules.moduleIdentity source,Set.unions Modules.compareEntity sets)
+  rights <- traverseEither selected sources
+  let visible = M.fromList compareString rights
+      check who (_,target) = case target of
+        AO.Local _ _ -> Right ()
+        AO.Link symbol ->
+          let AO.Owner _ owner = AO.origin symbol
+           in if eqString owner who then Right () else case symbol of
+                AO.Exposed (AO.Key _ e) ->
+                  ensure (Set.member Modules.compareEntity e (M.findWithDefault compareString Set.empty who visible))
+                         ("unauthorized artifact port " ++ who ++ (" -> " ++ Modules.label e))
+                AO.Restricted _ ->
+                  ensure (Set.member compareString owner (M.findWithDefault compareString Set.empty who reach))
+                         ("unauthorized artifact support " ++ who ++ (" -> " ++ owner))
+      verifyBody (AG.Body root ps _ _) =
+        let AO.Owner _ who = AG.rootOwner root
+         in traverseEither (check who) ps
+  _ <- traverseEither verifyBody bodies
+  let materialize (Final.Row i name ty _ _ _,body@(AG.Body root _ _ _)) = do
+        checked <- Source.checkedBinding contracts i
+        let flag = Source.contractProtected checked
+            item = case root of
+              AG.Program _ -> AO.Entry ty flag
+              AG.Bound target -> case target of
+                AO.Local _ slot -> AO.Private slot (X.nameHint name) ty flag
+                AO.Link symbol -> AO.Shared symbol (AO.Scheme ty flag)
+        Right (body,item)
+      needed (Final.Row _ _ _ _ ps _) =
+        mapMaybe (\(_,i,_) -> if IM.member (V.toInt i) roots then Nothing else Just (V.toInt i,i)) ps
+      imported = M.fromList compareString (concatMap (compose Artifact.crateBindings snd) interfaces)
+      protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces)
+      supplied name = case (M.lookup compareString name imported,M.lookup compareString name protected) of
+        (Just ty,Just flag) -> Right (ty,flag)
+        _ -> Left ("missing artifact supply " ++ name)
+      remoteTarget (_,i) = do
+        target <- pick i
+        checked <- Source.checkedBinding contracts i
+        let keyName = Dependency.symbolKey symbols i
+        (ty,flag) <- supplied keyName
+        ensure (Final.exact ty (Source.contractType checked)) ("artifact parameter type " ++ keyName)
+        ensure (if flag then Source.contractProtected checked else not (Source.contractProtected checked))
+               ("artifact parameter protection " ++ keyName)
+        Right (target,AO.Scheme ty flag)
+      owners = map (\unit -> AO.Owner package (Crate.compilationName unit)) units
+  prepared <- traverseEither materialize (zip rows bodies)
+  dependencies <- traverseEither remoteTarget (IM.toAscList (IM.fromList (concatMap needed rows)))
+  let ownedSymbol (_,AO.Shared sym _) = Just sym
+      ownedSymbol _ = Nothing
+      presentSymbols = Set.fromList AO.compareSymbol (append (mapMaybe ownedSymbol prepared) (map fst dependencies))
+      views = zipWith (\owner view -> (owner,map (compose AO.Exposed key) (Set.toList view))) owners exported
+      forwarded (owner,syms) = (owner,filter (\s -> not (AO.compareOwner owner (AO.origin s) == 0)) syms)
+      constructorsOf d = map (\c -> (D.constructorName c,(d,c))) (D.datatypeConstructors d)
+      constructorTable = M.fromList compareString (concatMap constructorsOf (append (fileLayouts file) D.builtinDeclarations))
+      missing entity = not (Set.member AO.compareSymbol (AO.Exposed (key entity)) presentSymbols)
+      add entity = do
+        let symbol = AO.Exposed (key entity)
+            name = Artifact.definitionName (pkg entity) entity
+        contract <- if AO.hasBinding symbol
+          then do
+            let actual = case Modules.role entity of
+                  Modules.Method _ -> "select_" ++ name
+                  _ -> name
+            (ty,flag) <- supplied actual
+            Right (AO.Scheme ty flag)
+          else Final.signature constructorTable name entity
+        Right (symbol,contract)
+  additional <- traverseEither add (filter missing (Set.toList exposed))
+  let (scopes,external,blocks) = Final.arrangeValues package (map forwarded views) prepared (append dependencies additional)
+  let allLayouts = fileLayouts file
+      byData = M.fromList compareString (map (\d -> (D.datatypeName d,d)) ownData)
+      byClass = M.fromList compareString (map (\cl -> (Classes.className cl,cl)) ownClasses)
+      declared t n = case M.lookup compareString n t of
+        Nothing -> Left ("unowned declaration " ++ n)
+        Just value -> Right value
+      heading (keyName,SInstanceDecl vs ctx cls args methods) =
+        AD.InstanceHead keyName vs ctx cls args (map fst methods)
+      dictionaryNames cs = mapMaybe
+        (\cl -> case M.lookup compareString (Classes.className cl) infos of
+           Nothing -> Nothing
+           Just (Classes.Info _ n _ _ _) -> Just n) cs
+      dictionaryConstructor (AD.InstanceHead _ _ _ cls _ _) = case M.lookup compareString cls infos of
+        Just (Classes.Info _ _ ctor _ _) -> Right ctor
+        Nothing -> Left ("missing artifact dictionary " ++ cls)
+      ctorNames ds = concatMap (\d -> map D.constructorName (D.datatypeConstructors d)) ds
+      -- These are the resolver's own names. Do not reconstruct the
+      -- same qualified constructor for every consumer's authority list.
+      resolvedName e = case input of
+        PlannedCrate _ -> case M.lookup Modules.compareEntity e table of
+          Just (Modules.OtherName name) -> name
+          _ -> Artifact.definitionName (pkg e) e
+        LoweredScript _ -> Artifact.definitionName (pkg e) e
+      constructor e = case Modules.role e of
+        Modules.Constructor _ -> Just (resolvedName e)
+        _ -> Nothing
+      primitive e = case Modules.role e of
+        Modules.Primitive p -> Just p
+        _ -> Nothing
+      piece (unit,(block@(AO.Block owner@(AO.Owner _ who) _),contents)) = do
+        ensure (eqString who (Crate.compilationName unit)) "artifact module order"
+        let renamed = Crate.compilationContents unit
+            dataNames = map D.datatypeName (Modules.renamedDatatypes renamed)
+            classNames = map Classes.className (Modules.renamedClasses renamed)
+            heads = map (compose heading snd) (filter (\(name,_) -> eqString who name) (zip localOwners instances))
+        ds <- traverseEither (declared byData) dataNames
+        cs <- traverseEither (declared byClass) classNames
+        instanceConstructors <- traverseEither dictionaryConstructor heads
+        let localTypes = Set.fromList compareString (append dataNames (dictionaryNames cs))
+            local d = Set.member compareString (D.datatypeName d) localTypes
+            layouts = filter local allLayouts
+            dc = AD.Declarations ds cs heads layouts (Crate.compilationFrontend unit)
+            seen = Set.toList (M.findWithDefault compareString Set.empty who visible)
+            recognized = mapMaybe constructor seen
+            builtins = ctorNames D.builtinDeclarations
+            constructors = concat [builtins,ctorNames layouts,recognized,instanceConstructors]
+            operations = mapMaybe primitive seen
+        Right (AM.Part block dc contents,AA.Environment block dc [] constructors operations)
+      definition (AG.Body root ps _ _) = AM.Definition root ps
+      origin (AO.Block o _) = o
+      provider (o,present) = if Set.member AO.compareOwner o present then [] else [AO.Block o []]
+      present = Set.fromList AO.compareOwner (map origin external)
+      extra (_,iface) = concatMap (\name -> provider (AO.Owner (Artifact.crateId iface) name,present)) (Artifact.crateModules iface)
+      absent = concatMap extra interfaces
+      emptyScope (AO.Block o _) = AO.Scope o [] []
+      define deps = AP.Identity package deps (append (map emptyScope absent) scopes)
+                       (append absent external) (map definition bodies)
+  ensure (length units == length blocks) "artifact module coverage"
+  pairs <- traverseEither piece (zip units blocks)
+  -- Reconstruct the complete owner order directly from the renamed units.
+  -- The count alone cannot distinguish a duplicate from an omitted layout.
+  let claims unit =
+        let renamed = Crate.compilationContents unit
+            names = append (map D.datatypeName (Modules.renamedDatatypes renamed))
+                      (dictionaryNames (Modules.renamedClasses renamed))
+         in map (\name -> (name,Crate.compilationName unit)) names
+      unique table (name,value) = do
+        ensure (not (M.member compareString name table)) ("duplicate artifact layout " ++ name)
+        let updated = M.insert compareString name value table
+        seq updated (Right updated)
+      supplied (_,iface) =
+        let pinned = eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity &&
+                       (case builtinLayout of
+                          Left _ -> False
+                          Right (ds,cs,ls) ->
+                            eqList Equality.eqDataDecl ds (Artifact.crateData iface) &&
+                            eqList Equality.eqSClassDecl cs (Artifact.crateClasses iface) &&
+                            eqList Equality.eqDataDecl ls (Artifact.crateLoweredData iface))
+            dictionaries = Set.fromList compareString (dictionaryNames (Artifact.crateClasses iface))
+            tagged d =
+              let n = D.datatypeName d
+                  legacy = pinned && Set.member compareString n dictionaries
+               in (n,(legacy,d))
+         in map tagged (Artifact.crateLoweredData iface)
+      externalRows = concatMap supplied interfaces
+      shape decl = case decl of
+        DataDecl _ _ _ -> "D"
+        DataDeclK _ _ _ -> "K"
+      compareExternal provider originalLayout d =
+        if Equality.eqDataDecl d originalLayout then True
+        else if provider
+          then case originalLayout of
+            DataDecl n ps cs -> Equality.eqDataDecl d (DataDeclK n (map (\p -> (p,Star)) ps) cs)
+            _ -> False
+          else False
+  let compareFixed (_,iface) =
+        if eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity then do
+          (ds,cs,ls) <- builtinLayout
+          let given = Artifact.crateLoweredData iface
+              desc xs = unlines (map (\d -> shape d ++ " " ++ D.prettyDeclaration d) xs)
+          ensure (eqList Equality.eqDataDecl ls given) ("layout differs " ++ desc ls ++ "actual " ++ desc given)
+          ensure (eqList Equality.eqDataDecl ds (Artifact.crateData iface)) ("data differs " ++ desc ds ++ "actual " ++ desc (Artifact.crateData iface))
+          ensure (eqList Equality.eqSClassDecl cs (Artifact.crateClasses iface)) ("classes differ " ++ unlines (map Separate.prettyClass cs) ++ "actual " ++ unlines (map Separate.prettyClass (Artifact.crateClasses iface)))
+        else Right ()
+  traverseEither compareFixed interfaces
+  originByName <- foldEither unique M.empty (concatMap claims units)
+  suppliedByName <- foldEither unique M.empty externalRows
+  let collect (seen,byOwner) d = do
+        let name = D.datatypeName d
+        ensure (not (Set.member compareString name seen)) ("duplicate lowered declaration " ++ name)
+        more <- case (M.lookup compareString name originByName,M.lookup compareString name suppliedByName) of
+          (Just who,Nothing) -> Right (M.insertWith compareString append who [d] byOwner)
+          (Nothing,Just (provider,originalLayout)) -> do
+            ensure (compareExternal provider originalLayout d) ("external artifact layout " ++ name ++ (" " ++ shape originalLayout ++ shape d))
+            Right byOwner
+          _ -> Left ("ambiguous artifact layout " ++ name)
+        let next = Set.insert compareString name seen
+        seq next (seq more (Right (next,more)))
+      checkOwner byOwner (AM.Part (AO.Block (AO.Owner _ who) _) (AD.Declarations _ _ _ own _) _) =
+        let expected = reverse (M.findWithDefault compareString [] who byOwner)
+         in ensure (eqList Equality.eqDataDecl own expected) ("artifact layout order " ++ who)
+  (takenLayouts,layoutBuckets) <- foldEither collect (Set.empty,M.empty) allLayouts
+  ensure (all (\(name,_) -> Set.member compareString name takenLayouts) (M.toList originByName)) "missing owned layout"
+  _ <- traverseEither (checkOwner layoutBuckets) (map fst pairs)
+  let paths = specDependencies spec
+      reaches unit =
+        let who = Crate.compilationName unit
+         in (who,Set.toList (M.findWithDefault compareString Set.empty who reach))
+  let offered (Final.Row i _ _ _ _ _,AG.Body root _ _ _) =
+        let selected = case root of
+              AG.Bound (AO.Local _ _) -> False
+              _ -> True
+         in if selected then Just i else Nothing
+      contract i = do
+        info <- Source.checkedBinding contracts i
+        Right (Dependency.symbolKey symbols i,(Source.contractType info,Source.contractProtected info))
+  offeredRows <- traverseEither contract (mapMaybe offered (zip rows bodies))
+  Right (define,map fst pairs,map snd pairs,originals,paths,map reaches units,offeredRows,allLayouts)
+
+-- Match the independent slot inventory rather than the old public names.
+-- Check every flag even if the type or the legacy fingerprint is unchanged.
+checkOffers expected actual = do
+  let byName = M.fromList compareString expected
+      one names (key,(ty,flag)) = case M.lookup compareString key byName of
+        Nothing -> Left ("unexpected artifact binding " ++ key)
+        Just (t,protected) -> do
+          ensure (not (Set.member compareString key names)) "duplicate local artifact binding"
+          ensure (Final.exact ty t) ("artifact binding type " ++ key)
+          ensure (if flag then protected else not protected) "artifact binding protection"
+          let more = Set.insert compareString key names
+          seq more (Right more)
+  seen <- foldEither one Set.empty actual
+  ensure (Set.size seen == length expected) "artifact binding inventory"
+
+-- The caller holds the canonical output prefix lock. Prepare both files
+-- privately. The interface is the commit point. A failed rollback must
+-- preserve its backup, even if the caller reports an output error.
+-- Cleanup, reporting or unlock can fail after commit. Leave that pair
+-- in place and stop the plan without forwarding its publication.
+withStagedPair :: forall a. String -> (String -> IO a) -> IO (Either String a)
+withStagedPair prefix build = AP.attempt (do
+  let stem = prefix ++ ".stage-"
+      request args = processSupervisor (Host.packProcessFields ("MLF-PROCESS-1" : args))
+      ok test reason = AP.need (ensure test reason)
+      size = stringLength stem
+  raw <- request ["mkdtemp",stem]
+  let dir = stringSlice raw 2 (size + 12)
+      hex i = let n = stringCodeAt dir (size + i) in (n >= 48 && n <= 57) || (n >= 97 && n <= 102)
+  ok (stringLength raw == size + 15 && eqString (stringSlice raw 0 (size + 2)) ("0\0" ++ stem)
+      && stringCodeAt raw (size + 14) == 0 && all hex (range 0 11)) "cannot stage crate output"
+  let private = childPath dir "unit"
+      ci = prefix ++ ".mlfci"
+      co = prefix ++ ".mlfco"
+      backup = childPath dir "previous"
+      move src dst = do
+        moved <- Host.renameNative src dst
+        ok (eqString moved "") ("cannot replace " ++ dst)
+      finish outcome = do
+        removed <- request ["remove-tree",dir]
+        ok (eqString removed "0\0") ("cannot retire crate staging directory " ++ dir)
+        AP.need outcome
+  ready <- AP.attempt (do
+    value <- build private
+    old <- plainOrAbsent co >>= AP.need
+    _ <- plainOrAbsent ci >>= AP.need
+    if null old then ioReturn () else do
+      copied <- request ["copy-file",co,backup]
+      ok (eqString copied "0\0") "cannot back up crate object"
+    move (private ++ ".mlfco") co
+    ioReturn (value,null old))
+  case ready of
+    Left err -> finish (Left err)
+    Right (value,created) -> do
+      written <- AP.attempt (move (private ++ ".mlfci") ci)
+      case written of
+        Right () -> finish (Right value)
+        Left err -> do
+          rollback <- AP.attempt (if created then move co (private ++ ".mlfco") else move backup co)
+          case rollback of
+            Right () -> finish (Left err)
+            Left _ -> AP.need (Left (err ++ ". Cannot restore crate object. Staging retained at " ++ dir)))
+
+-- A current interface can still name an earlier image of its child.
+-- Inspect the expected pins captured by the producing step independently
+-- of this traversal. Ordinary legacy interfaces retain their own checks.
+checkProviderPins published seen =
+  let check () (AM.Dependency _ _ path expected) = case M.lookup compareString path seen of
+        Just (actual,_,_) -> ensure (eqString expected actual) ("changed artifact dependency " ++ path)
+        Nothing -> Left ("missing artifact dependency " ++ path)
+      visit () (path,_) = case M.lookup compareString path published of
+        Nothing -> Right ()
+        Just (Publication _ _ dependencies) -> foldEither check () dependencies
+   in foldEither visit () (M.toList seen)
+
+-- Private to one non-incremental plan, after the normal graph checks.
+-- The pin remains the observed byte digest even when the logical value is reused.
+-- Only reuse derived strings for an identical successful snapshot in
+-- this plan. The reader still returns its current interface, and every
+-- graph checks identities, version, visibility, paths and cycles again.
+providerHit slot path bytes = do
+  seen <- stToIO (readSTArray slot 0)
+  case M.lookup compareString path seen of
+    Nothing -> ioReturn Nothing
+    Just (previous,logical,fingerprint) -> do
+      exact <- Storage.sameBytes bytes previous
+      ioReturn (if exact then Just (logical,fingerprint) else Nothing)
+
+providerLogical _ _ _ _ (Just (logical,_)) _ = ioReturn logical
+providerLogical slot path bytes fingerprint Nothing compute = do
+  logical <- compute
+  seen <- stToIO (readSTArray slot 0)
+  let next = M.insert compareString path (bytes,logical,fingerprint) seen
+  seq next (stToIO (writeSTArray slot 0 next))
+  ioReturn logical
+
+writeDirect (audit,memo,pins) private rows (define,parts,environments,originals,paths,reach,offeredRows,allLayouts) = AP.attempt (do
+  let direct path = case find (\p -> eqString (fst p) path) rows of
+        Nothing -> Left "missing direct artifact metadata"
+        Just (_,(iface,fingerprint)) -> Right (Artifact.crateId iface,fingerprint)
+  let pin (path,(parsed,fingerprint)) = do
+        (actual,bytes,previous) <- case M.lookup compareString path pins of
+          Nothing -> AP.need (Left "missing artifact dependency snapshot")
+          Just digest -> ioReturn digest
+        let Artifact.CrateInterface pkg deps ms es reaches ds cs ins ls bs entryName _ flags front =
+              Artifact.publicDependencyInterface parsed
+            scrub (p,_,logical) = (p,"",logical)
+            stripped = Artifact.CrateInterface pkg (map scrub deps) ms es reaches ds cs ins ls bs entryName "" flags front
+        logical <- providerLogical memo path bytes fingerprint previous (ioBind (byteArrayFromString (Separate.pack (Artifact.interfaceFields stripped))) byteArrayDigest)
+        ioReturn (AM.Dependency pkg logical path actual)
+      ci = private ++ ".mlfci"
+      co = private ++ ".mlfco"
+  dependencies <- mapM pin rows
+  directRows <- AP.need (traverseEither direct paths)
+  let context = define dependencies
+      AP.Identity known _ _ _ _ = context
+      program (AM.Part (AO.Block (AO.Owner _ who) ms) _ _) =
+        let extract member = case member of
+              AO.Entry ty flag -> Just (Artifact.definitionName known (Modules.Entity who "<crate-entry>" Modules.Value),ty,flag)
+              _ -> Nothing
+         in mapMaybe extract ms
+      entry = case concatMap program parts of
+        [] -> Nothing
+        (e : _) -> Just e
+      edges = AM.Edges directRows reach entry
+  limit <- AP.need (AT.start W.defaultLimits 268435456)
+  ((a,b),(count,groupCount),views,remaining) <- AA.writeIdentityViews (Just allLayouts) (Just edges) originals limit context environments ci co >>= AP.need
+  if audit
+    then do
+      (checked,after) <- AA.readIdentity allLayouts edges originals limit context environments ci co >>= AP.need
+      let total = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (AA.groups (AA.selection checked))
+      AP.need (ensure (total == count && length (AA.groups (AA.selection checked)) == groupCount && AT.sameBudget after remaining) "artifact verification mismatch")
+    else ioReturn ()
+  (message,bytes) <- readByteFileOrError ci 268435456
+  if message == "" then ioReturn () else AP.need (Left message)
+  pin <- byteArrayDigest bytes
+  _ <- AP.need (ensure (eqString pin a) "artifact interface moved")
+  let candidate = AP.Metadata known dependencies edges b views
+  (restored,_) <- AP.need (fromArtifactViewWith (checkOffers offeredRows) candidate)
+  _ <- AP.need (ensure (eqString b (Artifact.crateObjectFingerprint restored)) "wrong object pin")
+  ioReturn (Publication bytes restored dependencies))
+
+-- A new-format publication never enters this cache. Decode only the
+-- legacy representation here, validating the current snapshot each time.
+readLegacyDependency (Artifact.PlanPrelude slot) observe path = do
+  raw <- Storage.readRaw path
+  result <- case raw of
+    Left message -> ioReturn (Left message)
+    Right bytes -> do
+      saved <- stToIO (readSTArray slot 0)
+      current <- Artifact.decodeInterfaceSnapshot saved path bytes
+      case current of
+        Left _ -> ioReturn ()
+        Right _ -> do
+          let next = M.insert compareString path (Artifact.PublishedMetadata bytes current) saved
+          seq next (stToIO (writeSTArray slot 0 next))
+          observe path bytes
+      ioReturn current
+  ioReturn (mapLeft (\e -> path ++ ": " ++ e) result)
+
+-- Preserve the exact type and protection of each provider. The legacy
+-- comparison normalizes only when computing the old public ABI.
+fromArtifactViewWith checkLocal (AP.Metadata package providers (AM.Edges direct imports entry) digest rows) = do
+  paths <- AM.providerPaths package providers
+  let edge (p,fingerprint) = case M.lookup compareString p paths of
+        Nothing -> Left "missing direct artifact dependency"
+        Just path -> Right (p,path,fingerprint)
+  deps <- traverseEither edge direct
+  let blockName (AM.Surface (AO.Owner _ n) _ _) = n
+      names = map blockName rows
+      expose (port,_) = case port of
+        AO.Grant _ -> Nothing
+        AO.Alias _ (AO.Key _ entity) -> Just entity
+      exports (AM.Surface (AO.Owner _ n) ports _) = (n,mapMaybe expose ports)
+      source (AM.Surface _ _ (AD.Declarations ds _ _ _ _)) = ds
+      classes (AM.Surface _ _ (AD.Declarations _ cs _ _ _)) = cs
+      layouts (AM.Surface _ _ (AD.Declarations _ _ _ ls _)) = ls
+      frontend (AM.Surface _ _ (AD.Declarations _ _ _ _ f)) = f
+      instances (AM.Surface _ _ (AD.Declarations _ _ is _ _)) = map headOf is
+      headOf (AD.InstanceHead key vs ps cls args ms) =
+        let method n = (n,SApp (SPrimitive PPanic) (SStringLit "interface method"))
+         in (key,SInstanceDecl vs ps cls args (map method ms))
+      local (AO.Owner p _) = eqString p package
+      label (AO.Key p e) = Artifact.definitionName p e
+      bound symbol = case symbol of
+        AO.Exposed k@(AO.Key _ e) -> case Modules.role e of
+          Modules.Method _ -> Right ("select_" ++ label k)
+          _ -> Right (label k)
+        AO.Restricted support -> case support of
+          AO.Dictionary _ n -> Right n
+          AO.Superclass k i -> Right ("super_" ++ label k ++ ("_" ++ showInt i))
+          _ -> Left "unresolved artifact support"
+      collect owner acc (port,contract) = do
+        target <- case port of
+          AO.Alias alias key@(AO.Key _ e) -> do
+            ensure (eqString alias (Modules.spelling e)) "unrepresentable artifact alias"
+            Right (AO.Exposed key)
+          AO.Grant grant -> Right (AO.Restricted grant)
+        if AO.compareOwner owner (AO.origin target) /= 0 || not (AO.hasBinding target)
+          then Right acc
+          else case contract of
+            AO.Nominal -> Left "missing artifact binding type"
+            AO.Scheme ty flag -> do
+              name <- bound target
+              Right ((name,(ty,flag)) : acc)
+      bindings (AM.Surface owner ports _) = do
+        ensure (local owner) "foreign artifact interface"
+        foldEither (collect owner) [] ports
+  owned <- traverseEither bindings rows
+  let (program,items) = case entry of
+        Nothing -> ("",concat owned)
+        Just (name,t,flag) -> (name,(name,(t,flag)) : concat owned)
+      assembled = Artifact.CrateInterface
+        package deps names (map exports rows) imports
+        (concatMap source rows) (concatMap classes rows) (concatMap instances rows)
+        (concatMap layouts rows) (map (\(n,(t,_)) -> (n,t)) items) program digest
+        (map (\(n,(_,flag)) -> (n,flag)) items)
+        (Modules.mergeFrontendMetadata (map frontend rows))
+  checkLocal items
+  admitted <- Artifact.fromBinaryInterfaceFields (Artifact.binaryInterfaceFields assembled)
+  Right (admitted,items)
+
+-- Reconstruct the three ordered builtin tables independently. The legacy
+-- producer erases explicit kinds when every parameter has kind Star.
+builtinLayout = do
+  resolution <- Modules.resolveCrateDefinitions NoImplicitPrelude M.empty
+    (Artifact.definitionName Artifact.builtinCrateIdentity) [Modules.primitiveSource]
+  let modules = Modules.resolvedCrateModules resolution
+  (ds,cs) <- Classes.canonicalSourceHeaders Set.empty [] []
+    (concatMap (compose Modules.renamedDatatypes Modules.resolvedContents) modules)
+    (concatMap (compose Modules.renamedClasses Modules.resolvedContents) modules)
+  let info cl =
+        let name = Classes.className cl
+         in (name,Classes.Info cl ("Dict_" ++ name) ("Make_" ++ name) [] [])
+      table = M.fromList compareString (map info cs)
+      star (_,k) = case k of
+        Star -> True
+        _ -> False
+      old d = case d of
+        DataDeclK name args fields ->
+          if all star args then DataDecl name (map fst args) fields else d
+        _ -> d
+  lowered <- traverseEither (Classes.dictionaryDecl table) (M.elems table)
+  Right (Artifact.sortData (map old ds),Artifact.sortClasses cs,Artifact.sortData (map old (append ds lowered)))

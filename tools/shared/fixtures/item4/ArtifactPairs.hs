@@ -13,6 +13,7 @@ module Main where
 import qualified Bootstrap.ArtifactAdmission as A
 import qualified Bootstrap.ArtifactDeclarations as D
 import qualified Bootstrap.ArtifactFinal as Final
+import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.ArtifactTypes as T
 import qualified Bootstrap.Bitstream as W
@@ -911,7 +912,8 @@ finalGroups path = do
   save "-new-plain" budget plain single (Final.bodies plain) >>= reject "write-plain"
   save "-new-both" (cap 0) plain single (Final.bodies plain) >>= reject "write-both"
   emit "-new-view" budget original block terms privateD shrink >>= reject "write-view"
-  let links = Just (M.Edges [] [("A",[])] Nothing)
+  let edge = M.Edges [] [("A",[])] Nothing
+      links = Just edge
       ctx = M.Context "P" [] [O.Scope a [] []] [] (S.map definition terms) project
       env = [A.Environment block empty [] [] []]
       ci = path ++ "-new-edges.mlfci"
@@ -922,6 +924,31 @@ finalGroups path = do
   ((i0,o0),_) <- Pair.writeWith links budget ctx [M.Part block empty (S.mapIndexed (,) terms)]
                    (path ++ "-control.mlfci") (path ++ "-control.mlfco") >>= right
   expect "write-edges" (i == i0 && o == o0 && checked == 3 && cost left == cost seen)
+  -- An identity write may only supply bytes. Read back using the independently
+  -- supplied source, including the original recursive result type.
+  let shape rows = Pair.Identity "P" [] [O.Scope a [] []] [] (S.map definition rows)
+      image = shape terms
+      header = path ++ "-identity.mlfci"
+      object = path ++ "-identity.mlfco"
+      write allowance = A.writeIdentityViews (Just []) links original allowance image env
+      read allowance = A.readIdentity [] edge original allowance image env header object
+  ((ic,oc),(size,_),_,end) <- write budget header object >>= right
+  (whole,tailBudget) <- read budget >>= right
+  let (_,used) = T.allowance (T.replayLimit budget end)
+  expect "identity" (ic == i && oc == o && size == 3 && T.sameBudget tailBudget end &&
+    case A.groups (A.selection whole) of
+      [(G.Single 0,[p]),(G.Single 1,[q]),(G.Single 2,[r])] -> actual p 15 && actual q 78 && actual r 99
+      _ -> False)
+  _ <- read (cap used) >>= right
+  read (cap (used - 1)) >>= reject "identity-read-budget"
+  write (cap (used - 1)) (path ++ "-short-id.mlfci") (path ++ "-short-id.mlfco") >>= reject "identity-write-budget"
+  -- A projection alone cannot establish the checked type of a nonrecursive RHS.
+  let wrongEnv = [A.Environment single empty [] [] []]
+      wrongShape = shape (Final.bodies plain)
+      tmp = path ++ "-untrusted.mlfci"
+      obj = path ++ "-untrusted.mlfco"
+  _ <- A.writeIdentityViews (Just []) links plain budget wrongShape wrongEnv tmp obj >>= right
+  A.readIdentity [] edge plain budget wrongShape wrongEnv tmp obj >>= reject "identity-type"
   early <- A.writeSource Nothing original (cap (spent - 1)) ctx env
              (path ++ "-early.mlfci") (path ++ "-absent/out.mlfco")
   case early of
@@ -973,10 +1000,26 @@ edgeFiles path = do
   (message,broken) <- readByteFileOrError (path ++ "-version.mlfci") 268435456
   if message /= "" then panic message else Pair.readMetadata budget broken >>= reject "version"
 
+-- The CLI has installed the ordinary builtin pair in this directory.
+-- Every invocation starts a new plan and private table.
+checkedPlan :: Bool -> IO ()
+checkedPlan changed = do
+  plan <- getLine
+  spec <- getLine
+  prefix <- getLine
+  install <- getLine
+  result <- Session.runCheckedArtifacts True (\_ -> ioReturn (Right install)) (Just plan) spec prefix
+  if changed then reject "stale" result
+    else do
+      _ <- right result
+      putStrLn "checked-plan"
+
 main :: IO ()
 main = do
   mode <- getLine
   case mode of
+    "checked-plan" -> checkedPlan False
+    "changed-plan" -> checkedPlan True
     "edges" -> getLine >>= edgeFiles
     "admit" -> getLine >>= admit
     "final" -> getLine >>= finalGroups

@@ -204,6 +204,26 @@ compileCrateCommand noIncremental verifyAll arguments = case stripCheckedFlags n
           ioBind (CrateSession.runCheckedFile mode cliVerify install file prefix) requireResult
     _ -> fatal crateUsage
 
+-- Keep legacy consumers on their established format until they can
+-- independently check every part of the new interface and object.
+emitArtifacts noIncremental arguments = case stripCheckedFlags noIncremental False arguments of
+  Left message -> fatal message
+  Right (True, False, options) ->
+    let invalid arg = invalidCheckedPlanArg arg || isCheckedValueOption arg || eqString arg "--verify-artifacts"
+        run verify plan file prefix =
+          if invalid file || invalid prefix
+            then fatal crateUsage
+            else ioBind (CrateSession.runCheckedArtifacts verify Prepared.installCompilerPrelude plan file prefix) requireResult
+        select verify args = case args of
+          ["--steps", path, file, "-o", prefix] ->
+            if invalid path then fatal crateUsage else run verify (Just path) file prefix
+          [file, "-o", prefix] -> run verify Nothing file prefix
+          _ -> fatal crateUsage
+     in case options of
+          "--verify-artifacts" : rest -> select True rest
+          _ -> select False options
+  _ -> fatal "checked-artifacts requires --no-incremental and does not support -Zincremental-verify-ich"
+
 invalidCheckedPlanArg :: String -> Bool
 invalidCheckedPlanArg value =
   stringLength value
@@ -376,6 +396,7 @@ emitLibraryStage noIncremental arguments = case stripNoIncremental noIncremental
 emitStage :: Bool -> String -> [String] -> IO ()
 emitStage noIncremental kind arguments = case kind of
   "checked" -> compileCrateCommand noIncremental False arguments
+  "checked-artifacts" -> emitArtifacts noIncremental arguments
   "llvm" -> emitLLVMStage noIncremental False arguments
   "library-llvm" -> emitLibraryStage noIncremental arguments
   "object" -> ioBind (PlanBuild.objectCommandWith noIncremental False kind arguments) requireResult
@@ -931,6 +952,7 @@ crateUsage =
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--no-incremental] [--codegen-cache DIR --query-report FILE]\n"
+    ++ "  emlf build --emit checked-artifacts --no-incremental [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
     ++ "  emlf build --emit checked|llvm --steps PLAN SPEC -o PREFIX [--no-incremental]\n"
     ++ "  (Set MLF_INCREMENTAL=0 or pass --no-incremental to bypass incremental query caches; CLI flags override MLF_INCREMENTAL.)\n"
     ++ "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n"

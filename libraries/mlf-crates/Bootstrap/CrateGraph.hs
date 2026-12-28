@@ -109,13 +109,13 @@ data DirectState
   = DirectState
       !Source.CheckedContracts
       !DirectCaches
-      [(String, Open.Fragment, [V.Index Declaration])]
+      [((String, Open.Fragment, [V.Index Declaration]), [V.Index Declaration])]
       !Int
       (Maybe IntArray)
 
 data DirectResult
   = DirectResult
-      [(String, Open.Fragment, [V.Index Declaration])]
+      [((String, Open.Fragment, [V.Index Declaration]), [V.Index Declaration])]
       Source.CheckedContracts
       !Int
       (Maybe IntArray)
@@ -2018,8 +2018,33 @@ compileFileQueriesWithFiles memberFile begin =
     Dependency.fileDeclarationOccurrences
     Q.requiredFileDataIn
 
-compileFileDirectWithFiles memberFile crateId imports protected originalPlan =
-  compileGroupsDirectWithFiles
+compileFileDirectWithFiles = compileDirectFile Nothing
+
+compileArtifactFile = compileDirectFile (Just layoutSelector)
+  where
+    -- slotPreparedWith resolves both columns against the current contract
+    -- map. Only the file entry constructs this selector for its inventory.
+    layoutSelector inventory =
+      let reachable contract = Q.schemeLayouts inventory IS.empty (Source.contractType contract)
+          select table slots source members schemes =
+            let add reached ids = case ids of
+                  [] -> Just reached
+                  i : remaining -> case M.lookup Source.compareDecl i table of
+                    Nothing -> Nothing
+                    Just uses -> let next = IS.union reached uses in seq next (add next remaining)
+                combine owned =
+                  let fallback = foldlStrict (\r (_,ty) -> Q.schemeLayouts source r ty) owned schemes
+                   in case add owned (Source.parameterIds slots) of
+                        Nothing -> fallback
+                        Just ps -> case add ps (Source.candidateIds slots) of
+                          Nothing -> fallback
+                          Just result -> result
+             in case Q.fileMemberDataRoots members of
+                  (ts, cs) -> Q.selectLayouts source ts cs combine
+       in (reachable,select)
+
+compileDirectFile share memberFile crateId imports protected originalPlan =
+  compileDirectGroups share
     memberFile
     True
     Dependency.fileLastValueOccurrences
@@ -2030,7 +2055,9 @@ compileFileDirectWithFiles memberFile crateId imports protected originalPlan =
     protected
     originalPlan
 
-compileGroupsDirectWithFiles memberFile owned occurrences declarationReads selectData crateId imports protected originalPlan =
+compileGroupsDirectWithFiles = compileDirectGroups Nothing
+
+compileDirectGroups share memberFile owned occurrences declarationReads selectData crateId imports protected originalPlan =
   case do
     (plan, open) <- Source.protectedQueryPlanReading declarationReads originalPlan protected
     inventory <- Q.prepareData (Source.planData plan)
@@ -2040,7 +2067,7 @@ compileGroupsDirectWithFiles memberFile owned occurrences declarationReads selec
     Right (plan, inventory, checked, steps) of
     Left e -> ioReturn (Left e)
     Right (plan, inventory, checked, steps) ->
-      startDirectWithFiles
+      startDirectGroups share
         memberFile
         (Source.planNewtypes plan)
         Nothing
@@ -2692,11 +2719,13 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
 -- Non-incremental checking runs the exact same trial routing, inference,
 -- independent X.Check, evidence resolution, and contract publication without
 -- creating or touching any QueryGraph, SourceKey, or .mlfqr cache state.
-startDirectWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData crateId inventory datatypes contracts groups = do
+startDirectWithFiles = startDirectGroups Nothing
+
+startDirectGroups share memberFile newtypes scriptEntry owned occurrences declarationReads selectData crateId inventory datatypes contracts groups = do
   statistics <- G.profile
   let initial = Source.checkedIndexed contracts
       caches = DirectCaches (Open.declarationInventory datatypes) Open.emptyParameterInventory IS.empty M.empty
-  runCheckedGroupsDirect
+  runDirectGroups share
     memberFile
     newtypes
     scriptEntry
@@ -2751,62 +2780,85 @@ resolveRequestsDirect trial env slots (Boundary.RequestBatch candidates requests
 
 rejectedDirectStep trial message = if trial then ioReturn (Right DirectReplayOrdinary) else ioReturn (Left message)
 
-runCheckedGroupsDirect memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial groups state = case groups of
-  [] -> case state of
-    DirectState contracts _ objects inferred statistics ->
-      ioReturn (Right (DirectResult (reverse objects) contracts inferred statistics))
-  (owners, prepare) : rest -> case state of
-    DirectState contracts _ _ _ _ ->
-      let readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners)
-          step = runOneCheckedGroupDirect memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state
-          try route candidate fallback = do
-            result <- step route candidate
-            case result of { Right DirectReplayOrdinary -> fallback; _ -> ioReturn result }
-          canonical = case readGroup contracts of
-            Left e -> ioReturn (Left e)
-            Right preparedGroup@(slots, prepared) ->
-              let ordinary = step OrdinaryCheck preparedGroup
-                  indexed = owned && Source.usesIndexedTerms (Source.slotScope slots)
-                  arguments =
-                    if indexed && Source.sharedArgumentCandidate contracts slots prepared
-                      then case readGroup (Source.TrialChecked contracts) of
-                        Right actual ->
-                          if Source.sharedArgumentReduction prepared (snd actual)
-                            then try SharedArgumentCheck actual ordinary
+runCheckedGroupsDirect = runDirectGroups Nothing
+
+runDirectGroups share memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial tasks first =
+  let seed = case share of
+        Nothing -> Nothing
+        Just setup -> case setup inventory of
+          (reachable,select) -> Just (reachable,select,M.map reachable initial)
+      advance Nothing _ = Nothing
+      advance (Just (reachable,select,table)) (DirectState contracts _ objects _ _) = case objects of
+        ((_, _, ids), _) : _ ->
+          let install acc i = case M.lookup Source.compareDecl i (Source.checkedIndexed contracts) of
+                Nothing -> M.delete Source.compareDecl i acc
+                Just contract -> M.insert Source.compareDecl i (reachable contract) acc
+              updated = foldlStrict install table ids
+           in seq updated (Just (reachable,select,updated))
+        [] -> Nothing
+      go cached groups state = case groups of
+        [] -> case state of
+          DirectState contracts _ objects inferred statistics ->
+            ioReturn (Right (DirectResult (reverse objects) contracts inferred statistics))
+        (owners, prepare) : rest -> case state of
+          DirectState contracts _ _ _ _ ->
+            let readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners)
+                step route candidate@(slots, _) =
+                  let select = case cached of
+                        Nothing -> selectData
+                        Just (_,choose,table) -> choose table slots
+                   in runOneCheckedGroupDirect memberFile newtypes scriptEntry owned declarationReads select groupName inventory initial owners state route candidate
+                try route candidate fallback = do
+                  result <- step route candidate
+                  case result of { Right DirectReplayOrdinary -> fallback; _ -> ioReturn result }
+                canonical = case readGroup contracts of
+                  Left e -> ioReturn (Left e)
+                  Right preparedGroup@(slots, prepared) ->
+                    let ordinary = step OrdinaryCheck preparedGroup
+                        indexed = owned && Source.usesIndexedTerms (Source.slotScope slots)
+                        arguments =
+                          if indexed && Source.sharedArgumentCandidate contracts slots prepared
+                            then case readGroup (Source.TrialChecked contracts) of
+                              Right actual ->
+                                if Source.sharedArgumentReduction prepared (snd actual)
+                                  then try SharedArgumentCheck actual ordinary
+                                  else ordinary
+                              Left _ -> ordinary
                             else ordinary
-                        Left _ -> ordinary
-                      else ordinary
-               in case Source.refineInferredMixed (occurrences False) slots prepared of
+                     in case Source.refineInferredMixed (occurrences False) slots prepared of
+                          Left e -> ioReturn (Left e)
+                          Right (Just steps) -> ioReturn (Right (DirectRefinedSteps steps))
+                          Right Nothing ->
+                            if indexed
+                              then case Source.groupedPreparedRoot prepared of
+                                Just compact -> try GroupedRootCheck (slots, compact) arguments
+                                Nothing -> arguments
+                              else arguments
+                indexedOwned = owned && Source.usesIndexedTerms (Source.checkedScope contracts)
+                localCandidate =
+                  if indexedOwned
+                    then case readGroup (Source.LocalEvidenceChecked contracts) of
+                      Right candidate -> try LocalEvidenceCheck candidate canonical
+                      Left _ -> canonical
+                    else canonical
+                selected =
+                  if indexedOwned && length owners == 1
+                    then case readGroup (Source.GroundDispatchChecked contracts) of
+                      Right candidate -> try GroundDispatchCheck candidate localCandidate
+                      Left _ -> localCandidate
+                    else localCandidate
+             in do
+                  result <- selected
+                  case result of
                     Left e -> ioReturn (Left e)
-                    Right (Just steps) -> ioReturn (Right (DirectRefinedSteps steps))
-                    Right Nothing ->
-                      if indexed
-                        then case Source.groupedPreparedRoot prepared of
-                          Just compact -> try GroupedRootCheck (slots, compact) arguments
-                          Nothing -> arguments
-                        else arguments
-          indexedOwned = owned && Source.usesIndexedTerms (Source.checkedScope contracts)
-          localCandidate =
-            if indexedOwned
-              then case readGroup (Source.LocalEvidenceChecked contracts) of
-                Right candidate -> try LocalEvidenceCheck candidate canonical
-                Left _ -> canonical
-              else canonical
-          selected =
-            if indexedOwned && length owners == 1
-              then case readGroup (Source.GroundDispatchChecked contracts) of
-                Right candidate -> try GroundDispatchCheck candidate localCandidate
-                Left _ -> localCandidate
-              else localCandidate
-       in do
-            result <- selected
-            case result of
-              Left e -> ioReturn (Left e)
-              Right DirectReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay")
-              Right (DirectRefinedSteps steps) ->
-                runCheckedGroupsDirect memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial (append steps rest) state
-              Right (DirectCheckedStep next) ->
-                runCheckedGroupsDirect memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial rest next
+                    Right DirectReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay")
+                    Right (DirectRefinedSteps steps) ->
+                      go cached (append steps rest) state
+                    Right (DirectCheckedStep next) ->
+                      case rest of
+                        [] -> go cached rest next
+                        _ : _ -> let updated = advance cached next in seq updated (go updated rest next)
+   in go seed tasks first
 
 runOneCheckedGroupDirect memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state route (slots, prepared) =
   let trial = case route of OrdinaryCheck -> False; _ -> True
@@ -2894,40 +2946,53 @@ runOneCheckedGroupDirect memberFile newtypes scriptEntry owned declarationReads 
                                               then ioReturn (Right DirectReplayOrdinary)
                                               else do
                                                 let final = Source.openFinalObject fragment body
-                                                case Source.finalParameterIds slots contracts final of
+                                                    -- prepareOpenFinish checked every raw name and type
+                                                    -- against these IDs, including unused parameters.
+                                                    -- A changed body or a competing name needs resolution.
+                                                    ordered pairs = case pairs of
+                                                      (a,_) : more@((b,_) : _) ->
+                                                        compareString (X.nameHint a) (X.nameHint b) < 0 && ordered more
+                                                      _ -> True
+                                                    resolve = Source.finalParameterIds slots contracts final
+                                                    targets = case body of
+                                                      Source.AdaptedBody _ -> resolve
+                                                      Source.KeepRawBody ->
+                                                        if null (Source.candidateIds slots) && ordered (Open.parameters final)
+                                                          then Right (Source.parameterIds slots)
+                                                          else resolve
+                                                case targets of
                                                   Left e -> ioReturn (Left e)
-                                                  Right ids ->
-                                                    case updateParameterInventory scope initial seen2 params2 ids of
-                                                      (seen3, params3) -> do
-                                                        G.elapsed statistics 3 finishStarted
-                                                        let nextContracts = Source.publishContracts contracts delta
-                                                            ownerIds = map fst delta
-                                                            nextInferred = inferred + 1
-                                                            nextCaches = DirectCaches declarationFields params3 seen3 currentContexts
-                                                        seq
-                                                          nextContracts
+                                                  Right ids -> do
+                                                    -- Both possible ID sets were installed before inference.
+                                                    G.elapsed statistics 3 finishStarted
+                                                    let nextContracts = Source.publishContracts contracts delta
+                                                        ownerIds = map fst delta
+                                                        nextInferred = inferred + 1
+                                                        nextCaches = DirectCaches declarationFields params2 seen2 currentContexts
+                                                    seq
+                                                      nextContracts
+                                                      ( seq
+                                                          (length ownerIds)
                                                           ( seq
-                                                              (length ownerIds)
+                                                              nextInferred
                                                               ( seq
-                                                                  nextInferred
-                                                                  ( seq
-                                                                      nextCaches
-                                                                      ( ioReturn
-                                                                          ( Right
-                                                                              ( DirectCheckedStep
-                                                                                  ( DirectState
-                                                                                      nextContracts
-                                                                                      nextCaches
-                                                                                      ((group, final, ownerIds) : objects)
-                                                                                      nextInferred
-                                                                                      statistics
-                                                                                  )
+                                                                  nextCaches
+                                                                  ( ioReturn
+                                                                      ( Right
+                                                                          ( DirectCheckedStep
+                                                                              ( DirectState
+                                                                                  nextContracts
+                                                                                  nextCaches
+                                                                                  (((group, final, ownerIds), ids) : objects)
+                                                                                  nextInferred
+                                                                                  statistics
                                                                               )
                                                                           )
                                                                       )
                                                                   )
                                                               )
                                                           )
+                                                      )
 
 -- One canonical content address for a fragment and its ordered environment,
 -- regardless of how it was produced. KeepRawBody proves the body is exactly

@@ -13,7 +13,7 @@
 -- discard both, even when a close error follows a successful write.
 module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
-    writeWith, writeResolved, readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected )
+    writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded, readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
@@ -191,7 +191,7 @@ readEnvelope kind source expected budget = do
 -- directory distinguishes file kind. Each module gets fresh local slots.
 encode :: forall a. D.Codec a -> T.Budget -> a -> IO (ByteArray,T.Budget)
 encode codec budget value =
-  T.writePayload budget (\out -> T.putWord 1 out >>= D.put codec value) >>= need
+  T.writeLinear budget (\out -> T.putWord 1 out >>= D.put codec value) >>= need
 
 decode :: forall a. D.Codec a -> T.Budget -> ByteArray -> IO (a,T.Budget)
 decode codec budget bytes =
@@ -272,22 +272,70 @@ interfaceCodec extra = M.header (isJust extra) M.interfaceHeader
 writeWith :: Maybe M.Edges -> T.Budget -> M.Context -> [M.Part] -> String -> String ->
              IO (Either String ((String,String),T.Budget))
 writeWith extra budget context parts ci co = attempt (do
-  (pins,_,after) <- buildPair extra budget context parts ci co Nothing
+  (pins,_,_,after) <- buildPair False extra budget context parts ci co Nothing
   ioReturn (pins,after))
 
 -- The callback sees the same inventory and schedule as the encoder. Its
 -- result is a count, never a Complete or a certificate for a file on disk.
-writeResolved extra budget context parts ci co verify =
-  buildPair extra budget context parts ci co (Just verify)
+writeResolved extra budget context parts ci co verify = do
+  (pins,count,_,after) <- writeViews extra budget context parts ci co verify
+  ioReturn (pins,count,after)
 
-buildPair :: Maybe M.Edges -> T.Budget -> M.Context -> [M.Part] -> String -> String ->
-             Maybe (O.Inventory -> [G.Group] -> T.Budget -> IO (Int,T.Budget)) ->
-             IO ((String,String),Int,T.Budget)
-buildPair extra budget context parts ci co verify = do
+-- Only the checked same-process writer can reuse this projection. A
+-- future reader still has to admit its own complete snapshot.
+writeViews extra budget context parts ci co verify = do
+  (pins,(count,_),views,after) <- buildPair False extra budget context parts ci co (Just (\_ -> verify))
+  ioReturn (pins,count,views,after)
+
+-- Identity is fixed here. The private source path uses exactly the same
+-- ordered surfaces, original DCs and resolved owners for hashes and output.
+data Identity = Identity String [M.Dependency] [O.Scope] [O.Block] [M.Definition]
+
+identityContext (Identity pkg deps rights providers defs) =
+  M.Context pkg deps rights providers defs (\_ dc -> Right dc)
+
+writeFresh extra budget shape parts ci co verify =
+  writeRecorded extra budget shape parts ci co (\_ -> verify)
+
+writeRecorded extra budget shape parts ci co verify =
+  buildPair True extra budget (identityContext shape) parts ci co (Just verify)
+
+-- Record the successful declaration sections in physical module order.
+-- The only consumer is the identity projection of these very parts.
+-- The checker needs costs, never a saved declaration image.
+recordParts budget parts =
+  let loop left files costs children xs = case xs of
+        [] -> ioReturn (reverse files,reverse costs,reverse children,left)
+        x : rest -> do
+          cell <- stToIO (newSTArray 1 Nothing)
+          let savePart cost child = stToIO (writeSTArray cell 0 (Just (cost,child)))
+          (bytes,next) <- encode (M.recordingPart left savePart) left x
+          result <- stToIO (readSTArray cell 0)
+          case result of
+            Nothing -> need (Left "missing artifact declaration section")
+            Just (cost,child) ->
+              seq cost (seq child (loop next (bytes : files) (cost : costs) (child : children) rest))
+   in loop budget [] [] [] parts
+
+recordViews budget children views =
+  let loop left files cs xs = case (cs,xs) of
+        ([],[]) -> ioReturn (reverse files,left)
+        (child : rest,x : more) -> do
+          (bytes,next) <- encode (M.sameSurface child) left x
+          seq next (loop next (bytes : files) rest more)
+        _ -> need (Left "artifact declaration coverage")
+   in loop budget [] children views
+
+buildPair :: Bool -> Maybe M.Edges -> T.Budget -> M.Context -> [M.Part] -> String -> String ->
+             Maybe ([T.CostRecord] -> O.Inventory -> [G.Group] -> T.Budget -> IO (Int,T.Budget)) ->
+             IO ((String,String),(Int,Int),[M.Surface],T.Budget)
+buildPair fresh extra budget context parts ci co verify = do
   R.require (ci /= co) "artifact path collision"
-  (bodies,b1) <- many (encode M.part) budget parts
+  (bodies,costs,children,b1) <- if fresh then recordParts budget parts else do
+    (files,next) <- many (encode M.part) budget parts
+    ioReturn (files,[],[],next)
   (views,groups,table) <- need (M.assembleResolved context parts)
-  (public,b2) <- many (encode M.surface) b1 views
+  (public,b2) <- if fresh then recordViews b1 children views else many (encode M.surface) b1 views
   logical <- contract context public
   (object,b3) <- encode (objectCodec extra) b2 ((logical,groups),extra)
   (dataFile@(Image pin _),b4) <- envelope R.ObjectFile b3 (object : bodies)
@@ -301,13 +349,14 @@ buildPair extra budget context parts ci co verify = do
   (count,final) <- case verify of
     Nothing -> ioReturn (0,next)
     Just check -> do
-      projected <- need (M.checkView context views)
-      compareViews (Saved header (T.replayLimit b4 b5) public (T.replayLimit b1 b2)) projected
-      result <- check table groups next
+      if fresh then need (M.checkIdentity context table parts views) else do
+        projected <- need (M.checkView context views)
+        compareViews (Saved header (T.replayLimit b4 b5) public (T.replayLimit b1 b2)) projected
+      result <- check costs table groups next
       save co dataFile
       ioReturn result
   save ci surfaceFile
-  ioReturn ((digest,pin),count,final)
+  ioReturn ((digest,pin),(count,length groups),views,final)
 
 -- Candidate metadata has no authority over bodies or dependency grants.
 -- It is sufficient for discovering the dependency graph. Only inspect,

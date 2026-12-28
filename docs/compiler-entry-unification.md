@@ -127,6 +127,34 @@ drivers are package targets with their own runtime and link requirements.
 [package scheduler](../libraries/mlf-package-core/Package/Scheduler.hs) ·
 [backend driver targets](../bootstrap/mlf-package.json)
 
+### Checking a plan with typed artifact pairs
+
+Use a separate output directory for the opt-in format. The command accepts
+the same crate spec and optional sequence of prerequisite steps as
+`--emit checked`.
+
+```sh
+emlf build --emit checked-artifacts --no-incremental --steps PLAN SPEC -o PREFIX
+```
+
+Each step checks its source and stages a typed `.mlfco` and `.mlfci` under
+the prefix lock. To check the staged bytes independently, add
+`--verify-artifacts` immediately before `--steps` or the spec. This reads
+both files, checks each body against the source context and compares the
+group count, body count and remaining budget with the writer's results.
+
+A later step can use a typed interface published by this invocation after
+checking its current bytes and dependency pins. It does not load the
+upstream object. A separate invocation cannot import that typed interface.
+Keep the default format for incremental checking, linking and release
+consumers.
+
+Publication replaces the object first. Replacing the interface commits the
+pair. If that replacement fails, the writer attempts to restore the previous
+object and reports the staging path if recovery fails. A failure during
+cleanup, reporting or unlock after commit can leave a new pair on disk.
+The plan stops on error. Earlier successful steps remain committed.
+
 ## Choosing dependency implementations
 
 For a native executable the builder chooses an implementation for each crate.

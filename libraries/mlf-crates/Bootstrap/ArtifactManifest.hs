@@ -13,7 +13,7 @@
 -- Neither a directory nor the body naming a root establishes its owner.
 module Bootstrap.ArtifactManifest
   ( Context (..), Definition (..), Dependency (..), Part (..), Surface (..),
-    Edges (..), header, providerPaths, objectHeader, interfaceHeader, part, surface, assemble, assembleResolved, checkView, validDigest,
+    Edges (..), header, providerPaths, objectHeader, interfaceHeader, part, surface, recordingPart, sameSurface, assemble, assembleResolved, checkView, checkIdentity, validDigest,
   )
 where
 
@@ -77,7 +77,7 @@ section encode decode = Codec (\v -> T.putSection (\budget -> encode budget v)) 
 
 -- Preserve exact binder IDs in TY and exact hints even for repeated IDs.
 scheme :: Codec XType
-scheme = Codec (\ty -> T.putSection (\budget -> T.encode budget [ty])) (\input -> do
+scheme = Codec (\ty -> T.sizedSection (\budget -> T.measureTypes budget [ty]) (\budget -> T.encode budget [ty])) (\input -> do
   (types,next) <- T.getSection T.decode input
   case types of
     [ty] -> W.returnRead (ty,next)
@@ -88,15 +88,21 @@ binder = via (\(XName i n) -> (i,n)) (\(i,n) -> XName i n) (pair (Codec T.putFix
 owner = via (\(O.Owner p m) -> (p,m)) (\(p,m) -> O.Owner p m) (pair name name)
 key = via (\(O.Key p e) -> (p,e)) (\(p,e) -> O.Key p e) (pair name D.entity)
 
+keyFields (O.Key p e) rest = T.LabelField p (D.entityFields e rest)
+
+supportFields value rest = case value of
+  O.Layout k -> T.CodeField 0 (keyFields k rest)
+  O.Wrapper k -> T.CodeField 1 (keyFields k rest)
+  O.DefaultMethod k -> T.CodeField 2 (keyFields k rest)
+  O.Superclass k n -> T.CodeField 3 (keyFields k (T.CodeField n rest))
+  O.Dictionary o s -> T.CodeField 4 (ownerFields o (T.LabelField s rest))
+  where
+    ownerFields (O.Owner p m) more = T.LabelField p (T.LabelField m more)
+
 support :: Codec O.Support
 support = Codec write read
   where
-    write value out = case value of
-      O.Layout k -> T.putWord 0 out >>= put key k
-      O.Wrapper k -> T.putWord 1 out >>= put key k
-      O.DefaultMethod k -> T.putWord 2 out >>= put key k
-      O.Superclass k n -> T.putWord 3 out >>= put key k >>= T.putWord n
-      O.Dictionary o s -> T.putWord 4 out >>= put owner o >>= put name s
+    write value = T.putFields (supportFields value T.EndFields)
     read input = do
       (tag,next) <- T.getWord input
       let simple build = do
@@ -136,34 +142,63 @@ member = via lower raise (choice (pair symbol contract) (choice (triple word nam
       O.Entry t b -> Right (Right (t,b))
     raise = either (uncurry O.Shared) (either (\(i,n,(t,b)) -> O.Private i n t b) (uncurry O.Entry))
 
+referenceFields who ref rest = case ref of
+  O.Link sym -> T.CodeField 1 (symbolFields sym)
+  O.Local actual i ->
+    if O.compareOwner who actual == 0 then T.CodeField 0 (T.CodeField i rest)
+    else T.InvalidField "foreign artifact private slot"
+  where
+    symbolFields sym = case sym of
+      O.Exposed k -> T.CodeField 0 (keyFields k rest)
+      O.Restricted s -> T.CodeField 1 (supportFields s rest)
+
 reference :: O.Owner -> Codec O.Reference
 reference who = Codec write read
   where
     wire = choice word symbol
-    write ref out = case ref of
-      O.Link sym -> put wire (Right sym) out
-      O.Local actual i ->
-        if O.compareOwner who actual == 0 then put wire (Left i) out
-        else ioError (userError (textToChars "foreign artifact private slot"))
+    write ref = T.putFields (referenceFields who ref T.EndFields)
     read input = do
       (value,next) <- get wire input
       W.returnRead (either (O.Local who) O.Link value,next)
 
+-- Fixed IDs and optional hints belong to the enclosing module. Count each
+-- list at its own position, with the ordinary reader and remaining limits.
+binderFields (XName i n) rest =
+  T.FixedField i (if eqString n "" then T.CodeField 0 rest else T.CodeField 1 (T.LabelField n rest))
+
+fieldList :: forall a. (a -> T.Fields -> T.Fields) -> Codec a -> Codec [a]
+fieldList lower item = Codec write (get (list item))
+  where
+    fields xs = case xs of
+      [] -> T.EndFields
+      v : vs -> lower v (fields vs)
+    write xs out = do
+      count <- T.outputCount xs out
+      T.putFields (T.CodeField count (fields xs)) out
+
+portRows who = fieldList (\(n,r) rest -> binderFields n (referenceFields who r rest)) (pair binder (reference who))
+occurrences = fieldList binderFields binder
+
 body :: O.Owner -> Codec G.Body
 body who = via (\(G.Body r ps x ns) -> ((r,ps),(x,ns)))
                (\((r,ps),(x,ns)) -> G.Body r ps x ns)
-               (pair (pair root (list (pair binder (reference who)))) (pair (section X.encode X.decode) (list binder)))
+               (pair (pair root (portRows who)) (pair (section X.encode X.decode) occurrences))
   where
     root = via (\v -> case v of
       G.Bound ref -> Left ref
       G.Program o -> Right o) (either G.Bound G.Program) (choice (reference who) owner)
 
-declarations = section D.encode D.decode
+declarations = Codec (\dc -> T.sizedSection (\b -> D.measure b dc) (\b -> D.encode b dc)) (T.getSection D.decode)
 
 part :: Codec Part
-part = Codec write read
+part = partUsing declarations
+
+-- Record only during this ordered assembly, before writing the body count.
+recordingPart start remember = partUsing (Codec (\dc -> T.rememberSection start (\b -> D.encode b dc) remember) (T.getSection D.decode))
+
+partUsing section = Codec write read
   where
-    fields o = triple (list member) declarations (list (pair word (body o)))
+    fields o = triple (list member) section (list (pair word (body o)))
     write (Part (O.Block o ms) dc xs) out = put owner o out >>= put (fields o) (ms,dc,xs)
     read input = do
       (o,next) <- get owner input
@@ -171,8 +206,14 @@ part = Codec write read
       W.returnRead (Part (O.Block o ms) dc xs,after)
 
 surface :: Codec Surface
-surface = via (\(Surface o ps dc) -> (o,ps,dc)) (\(o,ps,dc) -> Surface o ps dc)
-              (triple owner (list (pair port contract)) declarations)
+surface = surfaceUsing declarations
+
+-- Only for the unchanged DC value of the corresponding Part from the
+-- same assembly. Neither owner identity nor length establishes this.
+sameSurface child = surfaceUsing (Codec (\dc -> T.repeatSection child (\b -> D.encode b dc)) (T.getSection D.decode))
+
+surfaceUsing section = via (\(Surface o ps dc) -> (o,ps,dc)) (\(o,ps,dc) -> Surface o ps dc)
+              (triple owner (list (pair port contract)) section)
 
 group = via (\v -> case v of
   G.Single i -> Left i
@@ -274,6 +315,40 @@ checkView context@(Context _ _ _ _ _ expose) views = do
         visible <- expose o dc
         Right (Surface o ports visible)
   traverseEither project views
+
+-- Only for the identity projection returned directly by assembleResolved.
+-- Every Shared member has a local export and a unique defining symbol.
+-- Removing private slots and entries cannot change any seed or import edge.
+-- Match the original ordered scopes, including aliases and empty modules,
+-- and resolve each export at its consumer against the full inventory.
+checkIdentity :: Context -> O.Inventory -> [Part] -> [Surface] -> Either String ()
+checkIdentity (Context pkg _ scopes _ _ _) table parts views = do
+  let current (O.Scope o _ _) = localTo pkg o
+  walk (filter current scopes) parts views
+  where
+    walk [] [] [] = Right ()
+    walk (O.Scope o _ exports : more) (Part block _ _ : rest) (Surface actual rows _ : later) = do
+      ensure (sameOwner o (ownerOf block) && sameOwner o actual) "artifact module order"
+      check o exports rows
+      walk more rest later
+    walk _ _ _ = Left "artifact module order"
+
+    check _ [] [] = Right ()
+    check o (p : ps) ((q,c) : qs) = do
+      let sym = portSymbol p
+      ensure (alias p q && O.compareSymbol sym (portSymbol q) == 0) "artifact export identity"
+      expected <- O.resolve table o (O.Link sym)
+      ensure (same expected c) "artifact export contract"
+      check o ps qs
+    check _ _ _ = Left "artifact export coverage"
+
+    alias (O.Alias a _) (O.Alias b _) = eqString a b
+    alias (O.Grant _) (O.Grant _) = True
+    alias _ _ = False
+
+    same O.Nominal O.Nominal = True
+    same (O.Scheme a x) (O.Scheme b y) = x == y && O.exact a b
+    same _ _ = False
 
 sameRef a b = case (a,b) of
   (O.Local x i,O.Local y j) -> i == j && sameOwner x y

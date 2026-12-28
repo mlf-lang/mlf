@@ -22,6 +22,7 @@ from test_direct import authenticate_build
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/item4/TermBlocks.hs'
+RUNNER = ROOT / 'runtime/mlf_build_runner.c'
 STACKS = (2, 8)
 HEADER = b'XT\x01'
 
@@ -102,8 +103,8 @@ def bad_programs():
 def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()):
     # Use the authenticated host objects, the checked-in runtime and a new
     # offline project for each native build. Never use an installed fixture.
-    def run(command):
-        subprocess.run(command, cwd=work, check=True, timeout=1200)
+    def run(command, *, env=None):
+        subprocess.run(command, cwd=work, env=env, check=True, timeout=1200)
 
     directory = receipt.parent
     flags = ['-XHaskell2010', '-package-env', '-', '-clear-package-db', '-global-package-db',
@@ -137,14 +138,20 @@ def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()
     shutil.copyfile(fixture, work / fixture.name)
     manifest = work / 'mlf-package.json'
     manifest.write_text(json.dumps(project))
+    # The shared GHC snapshot does not ship the native package scheduler.
+    # Keep the helper private to this fixture, including on optimizer shards.
+    clang = Path(shutil.which('clang')).resolve()
+    runner = work / 'mlf-build-runner'
+    run([clang, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror', RUNNER, '-o', runner])
+    native_env = dict(os.environ, MLF_BUILD_RUNNER=str(runner))
     for backend in ('mlf-ncg', 'llvm'):
         product = work / backend
         run([directory / 'bin/mlfpkg', '--offline', '--locked', '--manifest', manifest,
              '--backend=' + backend, '--compiler', directory / 'bin/emlf',
-             '--runtime', runtime / 'mlf_runtime.c', '--clang', Path(shutil.which('clang')).resolve(),
+             '--runtime', runtime / 'mlf_runtime.c', '--clang', clang,
              '--cache-dir', work / ('cache-' + backend), '--build-dir', product, '--jobs', '2',
              '--timeout', '1200', 'build', '--target', 'terms', '--crate-layout', 'multi',
-             '--link-mode', 'native'])
+             '--link-mode', 'native'], env=native_env)
         binaries[backend] = product / 'bin/terms'
     return binaries
 
@@ -215,7 +222,7 @@ def main():
     out = args.output.resolve()
     require(not out.is_relative_to(receipt.parent), 'output overlaps producer')
     out.mkdir()
-    inputs = {str(p): sha(p) for p in (receipt, FIXTURE, Path(__file__), ROOT / 'runtime/mlf_runtime.c')}
+    inputs = {str(p): sha(p) for p in (receipt, FIXTURE, Path(__file__), RUNNER, ROOT / 'runtime/mlf_runtime.c')}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         binaries = compile_fixtures(Path(tmp), receipt, producer)
