@@ -175,6 +175,22 @@ inference. They cannot recover the intent of missing source. They grant
 no object or link qualification. Keep the default format for incremental
 checking, linking and release consumers.
 
+The opt-in writer keeps the version 3 interface header. Its version 4
+object has a second block for import selections and original checking
+groups. The index records ordered layout vectors, binding identities,
+parameter targets (even unused ones) and recursion. Groups share equal
+layout vectors. Each right-hand side still occurs once, in its defining
+module. Regenerate older typed objects before using the object reader.
+
+The independent object reader takes an explicit object path alongside
+each installed interface except the builtin. It checks the exact object
+pinned by that interface. It reconstructs the selected imports and
+declaration environments, checks every original group with the X type
+checker, then verifies the rescheduled bodies and their permissions.
+This includes private bindings unreachable from any export. A successful
+read applies only to those snapshots. The installed plan above continues
+to read interfaces alone.
+
 Publication replaces the object first. Replacing the interface commits the
 pair. If that replacement fails, the writer attempts to restore the previous
 object and reports the staging path if recovery fails. A failure during

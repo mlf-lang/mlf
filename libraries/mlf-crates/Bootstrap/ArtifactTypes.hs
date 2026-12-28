@@ -13,7 +13,7 @@
 -- owner's environment. Neither spelling nor binder IDs are normalized.
 module Bootstrap.ArtifactTypes
   ( Budget,
-    start, allowance, sameBudget, replayLimit, frame, directoryKey, putSection, getSection,
+    start, allowance, sameBudget, replayLimit, expand, expandBy, expandedWork, frame, directoryKey, putSection, getSection,
     encode,
     decode,
     Output, Input,
@@ -77,6 +77,26 @@ replayLimit :: Budget -> Budget -> Budget
 replayLimit (Budget b n s t v e d w p) (Budget b1 n1 _ t1 v1 e1 _ w1 p1) =
   let delta x y = if y > x then 0 else x - y
    in Budget (delta b b1) (delta n n1) s (delta t t1) (delta v v1) (delta e e1) d (delta w w1) (delta p p1)
+
+-- Index expansion visits already interned values, with no symbol or
+-- byte stream to decode. Pay one work unit per visited node or name
+-- reference, and the full expanded weight (including every UTF-8 name
+-- occurrence) from the aggregate package allowance. Never refund or
+-- replenish the decoder's own wire work.
+expandedWork :: Budget -> Budget -> (Int,Int)
+expandedWork (Budget _ _ _ _ _ edges _ w _) (Budget _ _ _ _ _ after _ left _) =
+  (edges - after,w - left)
+
+expand :: (Int,Int) -> Budget -> Either String Budget
+expand (visits,weight) (Budget b c s t v e d w p) = do
+  ensure (visits >= 0 && visits <= w && weight >= visits && weight <= p) "artifact expanded work"
+  Right (Budget b c s t v e d (w - visits) (p - weight))
+
+expandBy :: Int -> Int -> Budget -> Either String Budget
+expandBy n width left@(Budget _ _ _ _ _ _ _ work package) = do
+  ensure (width > 0 && n >= 0 && n <= quotInt (min work package) width) "artifact expanded work"
+  let cost = n * width
+  expand (cost,cost) left
 
 frame :: Int -> Budget -> Either String Budget
 frame n budget = do
