@@ -13,7 +13,8 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Provider, interface, dependency, edge, checked, readGraph )
+    Provider, interface, dependency, edge, checked, readGraph,
+    frontendView, logicalDigest )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -206,15 +207,19 @@ readBuiltin path = do
   support <- AP.need (builtinSupport iface)
   complete [] path pin iface Nothing (append support offered)
 
--- Preserve the distinction between semantic edges, path-free logical
--- contracts and the physical digest of the very image just admitted.
-complete direct path pin iface result offered = do
+-- Keep the ordered dependency identities and semantic fingerprints.
+-- Paths and the object's physical fingerprint belong to the snapshot.
+logicalDigest :: Artifact.CrateInterface -> IO String
+logicalDigest iface =
   let Artifact.CrateInterface pkg deps ms es reaches ds cs ins ls bs entryName _ flags front =
         Artifact.publicDependencyInterface iface
       scrub (p,_,semantic) = (p,"",semantic)
       stripped = Artifact.CrateInterface pkg (map scrub deps) ms es reaches ds cs ins ls bs entryName "" flags front
-  logical <- ioBind (byteArrayFromString (Separate.pack (Artifact.interfaceFields stripped))) byteArrayDigest
-  let row = AM.Dependency pkg logical path pin
+   in ioBind (byteArrayFromString (Separate.pack (Artifact.interfaceFields stripped))) byteArrayDigest
+
+complete direct path pin iface result offered = do
+  logical <- logicalDigest iface
+  let row = AM.Dependency (Artifact.crateId iface) logical path pin
   ioReturn (Provider direct (Artifact.dependencyContract iface) row result (Set.fromList AO.compareSymbol offered))
 
 -- Diagnose the referring package and the particular failed edge. Header
@@ -248,7 +253,7 @@ admit name path co direct providers resolve pending = do
       shape = AP.Identity name expected scopes blocks (map definition (Final.bodies projection))
   AP.need (checkImports name direct providers reach scopes blocks selections)
   pair <- AA.readPending layouts edges projection shape environments pending co >>= AP.need
-  (iface,_) <- AP.need (fromArtifactViewWith (checkOffers offers) metadata)
+  iface <- AP.need (frontendView offers metadata)
   _ <- AP.need (Artifact.validateDependencyContracts table iface)
   _ <- AP.need (Artifact.validateExportBoundaryWith (\p -> mapOptional fst (M.lookup compareString p table)) iface)
   complete direct path (AP.interfacePin pending) iface (Just pair) (concatMap offered views)
@@ -370,8 +375,11 @@ checkOffers expected actual = do
   seen <- foldEither one Set.empty actual
   ensure (Set.size seen == length expected) "artifact binding inventory"
 
--- Recover the checked frontend contract after validating the original rows.
-fromArtifactViewWith checkLocal (AP.Metadata package providers (AM.Edges direct imports entry) digest rows) = do
+-- Both the writer and reader supply their independently resolved slots.
+-- This projection checks the frontend view only. Pair admission and
+-- dependency checks remain with the caller.
+frontendView :: [(String,(XType,Bool))] -> AP.Metadata -> Either String Artifact.CrateInterface
+frontendView offers (AP.Metadata package providers (AM.Edges direct imports entry) digest rows) = do
   paths <- AM.providerPaths package providers
   let edge (p,fingerprint) = case M.lookup compareString p paths of
         Nothing -> Left "missing direct artifact dependency"
@@ -418,6 +426,5 @@ fromArtifactViewWith checkLocal (AP.Metadata package providers (AM.Edges direct 
         (concatMap layouts rows) (map (\(n,(t,_)) -> (n,t)) items) program digest
         (map (\(n,(_,flag)) -> (n,flag)) items)
         (Modules.mergeFrontendMetadata (map frontend rows))
-  checkLocal items
-  admitted <- Artifact.fromBinaryInterfaceFields (Artifact.binaryInterfaceFields assembled)
-  Right (admitted,items)
+  checkOffers offers items
+  Artifact.fromBinaryInterfaceFields (Artifact.binaryInterfaceFields assembled)

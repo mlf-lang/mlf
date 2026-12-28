@@ -97,6 +97,7 @@ where
 
 import qualified Bootstrap.ArtifactAdmission as AA
 import qualified Bootstrap.ArtifactDeclarations as AD
+import qualified Bootstrap.ArtifactGraph as ArtifactGraph
 import qualified Bootstrap.ArtifactManifest as AM
 import qualified Bootstrap.ArtifactPair as AP
 import qualified Bootstrap.ArtifactStorage as Storage
@@ -4665,21 +4666,6 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   offeredRows <- traverseEither contract (mapMaybe offered (zip rows bodies))
   Right (define,map fst pairs,map snd pairs,originals,paths,map reaches units,offeredRows,allLayouts)
 
--- Match the independent slot inventory rather than the old public names.
--- Check every flag even if the type or the legacy fingerprint is unchanged.
-checkOffers expected actual = do
-  let byName = M.fromList compareString expected
-      one names (key,(ty,flag)) = case M.lookup compareString key byName of
-        Nothing -> Left ("unexpected artifact binding " ++ key)
-        Just (t,protected) -> do
-          ensure (not (Set.member compareString key names)) "duplicate local artifact binding"
-          ensure (Final.exact ty t) ("artifact binding type " ++ key)
-          ensure (if flag then protected else not protected) "artifact binding protection"
-          let more = Set.insert compareString key names
-          seq more (Right more)
-  seen <- foldEither one Set.empty actual
-  ensure (Set.size seen == length expected) "artifact binding inventory"
-
 -- The caller holds the canonical output prefix lock. Prepare both files
 -- privately. The interface is the commit point. A failed rollback must
 -- preserve its backup, even if the caller reports an output error.
@@ -4769,12 +4755,8 @@ writeDirect (audit,memo,pins) private rows (define,parts,environments,originals,
         (actual,bytes,previous) <- case M.lookup compareString path pins of
           Nothing -> AP.need (Left "missing artifact dependency snapshot")
           Just digest -> ioReturn digest
-        let Artifact.CrateInterface pkg deps ms es reaches ds cs ins ls bs entryName _ flags front =
-              Artifact.publicDependencyInterface parsed
-            scrub (p,_,logical) = (p,"",logical)
-            stripped = Artifact.CrateInterface pkg (map scrub deps) ms es reaches ds cs ins ls bs entryName "" flags front
-        logical <- providerLogical memo path bytes fingerprint previous (ioBind (byteArrayFromString (Separate.pack (Artifact.interfaceFields stripped))) byteArrayDigest)
-        ioReturn (AM.Dependency pkg logical path actual)
+        logical <- providerLogical memo path bytes fingerprint previous (ArtifactGraph.logicalDigest parsed)
+        ioReturn (AM.Dependency (Artifact.crateId parsed) logical path actual)
       ci = private ++ ".mlfci"
       co = private ++ ".mlfco"
   dependencies <- mapM pin rows
@@ -4803,7 +4785,7 @@ writeDirect (audit,memo,pins) private rows (define,parts,environments,originals,
   pin <- byteArrayDigest bytes
   _ <- AP.need (ensure (eqString pin a) "artifact interface moved")
   let candidate = AP.Metadata known dependencies edges b views
-  (restored,_) <- AP.need (fromArtifactViewWith (checkOffers offeredRows) candidate)
+  restored <- AP.need (ArtifactGraph.frontendView offeredRows candidate)
   _ <- AP.need (ensure (eqString b (Artifact.crateObjectFingerprint restored)) "wrong object pin")
   ioReturn (Publication bytes restored dependencies))
 
@@ -4824,68 +4806,6 @@ readLegacyDependency (Artifact.PlanPrelude slot) observe path = do
           observe path bytes
       ioReturn current
   ioReturn (mapLeft (\e -> path ++ ": " ++ e) result)
-
--- Preserve the exact type and protection of each provider. The legacy
--- comparison normalizes only when computing the old public ABI.
-fromArtifactViewWith checkLocal (AP.Metadata package providers (AM.Edges direct imports entry) digest rows) = do
-  paths <- AM.providerPaths package providers
-  let edge (p,fingerprint) = case M.lookup compareString p paths of
-        Nothing -> Left "missing direct artifact dependency"
-        Just path -> Right (p,path,fingerprint)
-  deps <- traverseEither edge direct
-  let blockName (AM.Surface (AO.Owner _ n) _ _) = n
-      names = map blockName rows
-      expose (port,_) = case port of
-        AO.Grant _ -> Nothing
-        AO.Alias _ (AO.Key _ entity) -> Just entity
-      exports (AM.Surface (AO.Owner _ n) ports _) = (n,mapMaybe expose ports)
-      source (AM.Surface _ _ (AD.Declarations ds _ _ _ _)) = ds
-      classes (AM.Surface _ _ (AD.Declarations _ cs _ _ _)) = cs
-      layouts (AM.Surface _ _ (AD.Declarations _ _ _ ls _)) = ls
-      frontend (AM.Surface _ _ (AD.Declarations _ _ _ _ f)) = f
-      instances (AM.Surface _ _ (AD.Declarations _ _ is _ _)) = map headOf is
-      headOf (AD.InstanceHead key vs ps cls args ms) =
-        let method n = (n,SApp (SPrimitive PPanic) (SStringLit "interface method"))
-         in (key,SInstanceDecl vs ps cls args (map method ms))
-      local (AO.Owner p _) = eqString p package
-      label (AO.Key p e) = Artifact.definitionName p e
-      bound symbol = case symbol of
-        AO.Exposed k@(AO.Key _ e) -> case Modules.role e of
-          Modules.Method _ -> Right ("select_" ++ label k)
-          _ -> Right (label k)
-        AO.Restricted support -> case support of
-          AO.Dictionary _ n -> Right n
-          AO.Superclass k i -> Right ("super_" ++ label k ++ ("_" ++ showInt i))
-          _ -> Left "unresolved artifact support"
-      collect owner acc (port,contract) = do
-        target <- case port of
-          AO.Alias alias key@(AO.Key _ e) -> do
-            ensure (eqString alias (Modules.spelling e)) "unrepresentable artifact alias"
-            Right (AO.Exposed key)
-          AO.Grant grant -> Right (AO.Restricted grant)
-        if AO.compareOwner owner (AO.origin target) /= 0 || not (AO.hasBinding target)
-          then Right acc
-          else case contract of
-            AO.Nominal -> Left "missing artifact binding type"
-            AO.Scheme ty flag -> do
-              name <- bound target
-              Right ((name,(ty,flag)) : acc)
-      bindings (AM.Surface owner ports _) = do
-        ensure (local owner) "foreign artifact interface"
-        foldEither (collect owner) [] ports
-  owned <- traverseEither bindings rows
-  let (program,items) = case entry of
-        Nothing -> ("",concat owned)
-        Just (name,t,flag) -> (name,(name,(t,flag)) : concat owned)
-      assembled = Artifact.CrateInterface
-        package deps names (map exports rows) imports
-        (concatMap source rows) (concatMap classes rows) (concatMap instances rows)
-        (concatMap layouts rows) (map (\(n,(t,_)) -> (n,t)) items) program digest
-        (map (\(n,(_,flag)) -> (n,flag)) items)
-        (Modules.mergeFrontendMetadata (map frontend rows))
-  checkLocal items
-  admitted <- Artifact.fromBinaryInterfaceFields (Artifact.binaryInterfaceFields assembled)
-  Right (admitted,items)
 
 -- Reconstruct the three ordered builtin tables independently. The legacy
 -- producer erases explicit kinds when every parameter has kind Star.
