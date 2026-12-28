@@ -199,10 +199,17 @@ bottom k =
     _ -> SBottomKind k
 
 quantify :: [(String, Kind)] -> SType -> SType
-quantify variables ty = foldr (\(n, k) b -> SForall Flexible n (bottom k) b) ty variables
+quantify variables ty =
+  foldlStrict
+    ( \b (n, k) ->
+        let bound = bottom k
+         in seq bound (SForall Flexible n bound b)
+    )
+    ty
+    (reverse variables)
 
 freeType :: SType -> [String]
-freeType ty = sortBy compareString (nubBy eqString (freeTypeRaw ty))
+freeType = K.freeSTypeNames
 
 freeTypeRaw :: SType -> [String]
 freeTypeRaw ty =
@@ -256,20 +263,137 @@ canonicalSourceClass (SClassDecl name parameters supers methods) =
     (map canonicalSourcePredicate supers)
     (map (\(method, ty) -> (method, canonicalSourceType ty)) methods)
 
+validateDatatypeHeaders :: [DataDecl] -> Either String ()
+validateDatatypeHeaders ds =
+  mapEither
+    (\_ -> ())
+    ( D.validateDeclarationGroup
+        ds
+        ( \_ ->
+            mapM_
+              ( \d -> do
+                  D.validateDeclarationHeader d
+                  mapM_ D.validateConstructorHeader (D.datatypeConstructors d)
+              )
+              ds
+        )
+    )
+
+-- Shared iterative, 2 MiB stack-safe superclass cycle check (`O(V + E)` graph
+-- visits; `O((V + E) log V)` with balanced Map/Set) used by both header
+-- pre-validation and post-inference class validation.
+checkSuperclassCycles :: [SClassDecl] -> Either String ()
+checkSuperclassCycles declarations =
+  let classMap = M.fromList compareString (map (\d -> (className d, d)) declarations)
+      step done active stack =
+        case stack of
+          [] -> Right done
+          (name, []) : rest ->
+            let done1 = S.insert compareString name done
+                active1 = S.delete compareString name active
+             in seq done1 (seq active1 (step done1 active1 rest))
+          (name, next : more) : rest ->
+            if S.member compareString next active
+              then Left ("cyclic superclass hierarchy: " ++ next)
+              else
+                if S.member compareString next done
+                  then step done active ((name, more) : rest)
+                  else case M.lookup compareString next classMap of
+                    Nothing -> step done active ((name, more) : rest)
+                    Just decl ->
+                      let active1 = S.insert compareString next active
+                          supers = map (\(SPredicate c _) -> c) (superclasses decl)
+                       in seq active1 (step done active1 ((next, supers) : (name, more) : rest))
+      drive done remaining =
+        case remaining of
+          [] -> Right ()
+          name : rest ->
+            if S.member compareString name done
+              then drive done rest
+              else case M.lookup compareString name classMap of
+                Nothing -> drive done rest
+                Just decl ->
+                  let active0 = S.singleton name
+                      supers = map (\(SPredicate c _) -> c) (superclasses decl)
+                   in case step done active0 [(name, supers)] of
+                        Left err -> Left err
+                        Right done1 -> drive done1 rest
+   in drive S.empty (map className declarations)
+
+validateClassHeaders :: Set String -> [SClassDecl] -> Either String ()
+validateClassHeaders imported declarations = do
+  unique "class" (map className declarations)
+  unique
+    "class method"
+    ( concatMap
+        ( \d ->
+            if S.member compareString (className d) imported
+              then []
+              else map fst (classMethods d)
+        )
+        declarations
+    )
+  unique
+    "class method"
+    ( concatMap
+        ( \d ->
+            if S.member compareString (className d) imported
+              then map fst (classMethods d)
+              else []
+        )
+        declarations
+    )
+  traverseEither
+    ( \d -> do
+        ensure
+          (not (eqString (className d) callStackPredicate))
+          "HasCallStack is a compiler-managed constraint, not a class"
+        unique "class method" (map fst (classMethods d))
+        unique "class parameter" (map fst (classParameters d))
+        ensure (not (null (classParameters d))) "class must have at least one parameter"
+        ensure
+          (not (any isCallStackPredicate (superclasses d)))
+          "HasCallStack is not permitted as a superclass"
+    )
+    declarations
+  checkSuperclassCycles declarations
+
+infoClassKinds :: Map String Info -> Map String [Kind]
+infoClassKinds infos =
+  M.map (\(Info declaration _ _ _ _) -> map snd (classParameters declaration)) infos
+
 canonicalSourceClasses ::
   Set String ->
   [DataDecl] ->
   [SClassDecl] ->
   [SClassDecl] ->
   Either String [SClassDecl]
-canonicalSourceClasses importedNames datatypes checkedHeaders ownHeaders =
-  withValidatedClasses
+canonicalSourceClasses = canonicalSourceClassesIn False
+
+canonicalSourceClassesIn ::
+  Bool ->
+  Set String ->
+  [DataDecl] ->
+  [SClassDecl] ->
+  [SClassDecl] ->
+  Either String [SClassDecl]
+canonicalSourceClassesIn inferred importedNames datatypes checkedHeaders ownHeaders = do
+  inferredOwn <-
+    if inferred
+      then Right ownHeaders
+      else do
+        _ <- D.validateDeclarations datatypes
+        validateClassHeaders importedNames (append checkedHeaders ownHeaders)
+        (_, cls) <- K.inferHeaderKinds datatypes checkedHeaders [] ownHeaders
+        Right cls
+  withValidatedClassesIn
+    True
     Nothing
     importedNames
     M.empty
     Nothing
     datatypes
-    (append checkedHeaders ownHeaders)
+    (append checkedHeaders inferredOwn)
     []
     (SConstructor "()")
     ( \base declarations -> do
@@ -303,7 +427,7 @@ canonicalSourceClasses importedNames datatypes checkedHeaders ownHeaders =
               )
               declarations
           )
-        freshPure (map canonicalSourceClass ownHeaders)
+        freshPure (map canonicalSourceClass inferredOwn)
     )
 
 -- Only declarations owned by this compilation unit are normalized. Checked
@@ -316,20 +440,33 @@ canonicalSourceHeaders ::
   [SClassDecl] ->
   Either String ([DataDecl], [SClassDecl])
 canonicalSourceHeaders importedNames checkedData checkedClasses datatypes classes = do
-  ownData <- D.canonicalSourceDeclarations checkedData datatypes
-  ownClasses <- canonicalSourceClasses importedNames (append checkedData ownData) checkedClasses classes
+  _ <- D.validateDeclarations checkedData
+  validateDatatypeHeaders (append checkedData datatypes)
+  validateClassHeaders importedNames (append checkedClasses classes)
+  (inferredData, inferredClasses) <-
+    K.inferHeaderKinds checkedData checkedClasses datatypes classes
+  ownData <- D.canonicalSourceDeclarations checkedData inferredData
+  ownClasses <-
+    canonicalSourceClassesIn
+      True
+      importedNames
+      (append checkedData ownData)
+      checkedClasses
+      inferredClasses
   Right (ownData, ownClasses)
 
 canonicalSourceProgram :: Set String -> SProgram -> Either String SProgram
 canonicalSourceProgram importedNames original = case original of
-  SProgram _ _ -> D.canonicalSourceProgram original
+  SProgram datatypes body -> do
+    (ownData, _) <- canonicalSourceHeaders importedNames [] [] datatypes []
+    Right (SProgram ownData body)
   SClassProgram datatypes classes instances body -> do
     (ownData, ownClasses) <- canonicalSourceHeaders importedNames [] [] datatypes classes
     Right (SClassProgram ownData ownClasses instances body)
 
 unique :: String -> [String] -> Either String ()
 unique label names =
-  ensure (length names == length (nubBy eqString names)) ("duplicate " ++ label)
+  ensure (length names == S.size (S.fromList compareString names)) ("duplicate " ++ label)
 
 scheme :: SType -> ([(Flag, String, SType)], [SPredicate], SType)
 scheme ty =
@@ -352,31 +489,47 @@ qualified ty =
     _ -> False
 
 translateScheme :: DataEnv -> Map String Info -> SType -> Either String SType
-translateScheme ds infos ty =
-  case scheme ty of
-    (variables, predicates, body) ->
+translateScheme = translateSchemeIn True
+
+-- Rigid translation for imported/checked external schemes: never infers or
+-- widens recorded flexible `SBottom` quantifiers.
+translateRigidScheme :: DataEnv -> Map String Info -> SType -> Either String SType
+translateRigidScheme = translateSchemeIn False
+
+translateSchemeIn :: Bool -> DataEnv -> Map String Info -> SType -> Either String SType
+translateSchemeIn inferKinds ds infos rawTy =
+  case scheme rawTy of
+    (rawVars, _, rawBody) ->
       do
         ensure
-          (not (qualified body || any (\(_, _, bound) -> qualified bound) variables))
+          (not (qualified rawBody || any (\(_, _, bound) -> qualified bound) rawVars))
           "class constraints must occur at the outside of a type scheme"
-        scope <-
-          foldEither
-            ( \env (_, a, bound) ->
-                do
-                  kind <- K.kindOf ds env bound
-                  Right (M.insert compareString a kind env)
-            )
-            M.empty
-            variables
-        traverseEither (checkPredicate ds infos scope) predicates
-        args <- traverseEither (dictionary infos) predicates
-        let result =
-              foldr
-                (\(flag, a, bound) rest -> SForall flag a bound rest)
-                (foldr SArrow body args)
-                variables
-        K.annotationType ds M.empty result
-        Right result
+        ty <-
+          if inferKinds
+            then K.inferSchemeKinds ds (infoClassKinds infos) M.empty True rawTy
+            else Right rawTy
+        case scheme ty of
+          (variables, predicates, body) ->
+            do
+              scope <-
+                foldEither
+                  ( \env (_, a, bound) ->
+                      do
+                        kind <- K.kindOf ds env bound
+                        let env1 = M.insert compareString a kind env
+                         in seq kind (seq env1 (Right env1))
+                  )
+                  M.empty
+                  variables
+              traverseEither (checkPredicate ds infos scope) predicates
+              args <- traverseEither (dictionary infos) predicates
+              let result =
+                    foldr
+                      (\(flag, a, bound) rest -> SForall flag a bound rest)
+                      (foldr SArrow body args)
+                      variables
+              K.annotationType ds M.empty result
+              Right result
 
 -- Unqualified local types need no dictionary translation. Their variables
 -- may be scoped by an enclosing checked declaration, so retain that scope
@@ -440,6 +593,21 @@ fieldType ty =
       Left
         "class methods require ordinary forall signatures without bounded or nested class constraints"
 
+-- Standalone whole-program entrypoints infer kinds on raw source headers
+-- before `Surface.lowerSurface` validates datatype declarations.
+inferProgramHeaders :: Set String -> SProgram -> Either String SProgram
+inferProgramHeaders imported original =
+  case original of
+    SProgram ds body -> do
+      validateDatatypeHeaders ds
+      inferredDs <- K.inferDataDeclarations [] ds
+      Right (SProgram inferredDs body)
+    SClassProgram ds declarations instances body -> do
+      validateDatatypeHeaders ds
+      validateClassHeaders imported declarations
+      (inferredDs, inferredDecls) <- K.inferHeaderKinds [] [] ds declarations
+      Right (SClassProgram inferredDs inferredDecls instances body)
+
 lowerClasses :: SProgram -> Either String (SProgram, Map String String)
 lowerClasses original = lowerClassesWithImports S.empty original
 
@@ -449,8 +617,9 @@ lowerClassesWithImports ::
   Either String (SProgram, Map String String)
 lowerClassesWithImports imported original =
   do
-    program <- Surface.lowerSurface original
-    lowerCoreClasses imported M.empty Nothing program
+    inferred <- inferProgramHeaders imported original
+    program <- Surface.lowerSurface inferred
+    lowerCoreClassesIn True M.empty Nothing imported (Dependency.NamedScopes M.empty) Nothing program
 
 lowerClassesWithScopes ::
   Map String IntSet ->
@@ -461,8 +630,9 @@ lowerClassesWithScopes values = lowerClassesInScopes (Dependency.NamedScopes val
 
 lowerClassesInScopes values instances original =
   do
-    program <- Surface.lowerSurface original
-    lowerCoreClassesWith Nothing S.empty values (Just instances) program
+    inferred <- inferProgramHeaders S.empty original
+    program <- Surface.lowerSurface inferred
+    lowerCoreClassesIn True M.empty Nothing S.empty values (Just instances) program
 
 lowerCoreClasses ::
   Set String ->
@@ -477,11 +647,37 @@ managedImports conventions externals =
   any managedType (M.elems externals)
     || any (elem eqString callStackPredicate) (M.elems conventions)
 
+-- Separate/checked entrypoints (`lowerSeparateClasses*`, `withClassScopes*`,
+-- and `lowerCoreClassesWithImports` with `config = Just _`) operate on
+-- already-canonicalized or checked crate headers: they never re-infer or widen
+-- declared datatype/class parameter kinds (preserving `CrateArtifact` layout
+-- authenticity verification).
 lowerSeparateClasses = lowerSeparateClassesWithImports M.empty
 
-lowerSeparateClassesWithImports = lowerSeparateClassesUsing Surface.lowerSurface
+lowerSeparateClassesWithImports conventions externals instanceNames original = do
+  dataEnv <-
+    D.validateDeclarations
+      ( case original of
+          SProgram ds _ -> ds
+          SClassProgram ds _ _ _ -> ds
+      )
+  lowerSeparateClassesInEnv
+    dataEnv
+    (Surface.lowerSurfaceIn dataEnv)
+    conventions
+    externals
+    instanceNames
+    original
+
+-- Separate lowering when the caller already validated `ds` into `dataEnv` and
+-- `lower` preserves `ds` unchanged (e.g. `Surface.lowerSurfaceInWithNewtypes`).
+lowerSeparateClassesInEnv dataEnv lower conventions externals instanceNames original =
+  lowerSeparateClassesCore (Just dataEnv) lower conventions externals instanceNames original
 
 lowerSeparateClassesUsing lower conventions externals instanceNames original =
+  lowerSeparateClassesCore Nothing lower conventions externals instanceNames original
+
+lowerSeparateClassesCore knownEnv lower conventions externals instanceNames original =
   do
     program <-
       lower
@@ -492,34 +688,46 @@ lowerSeparateClassesUsing lower conventions externals instanceNames original =
     case program of
       SClassProgram ds [] [] body ->
         if needsClassTranslation body || managedImports conventions externals
-          then lowerCoreClassesWithImports conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
+          then lowerCoreClassesIn True conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
           else
-            let parameters =
-                  map
-                    ( \(n, ty) ->
-                        ( n,
-                          CheckRecursive (SAnnotation [] ty),
-                          SChecked
-                            ty
-                            (SApp (SPrimitive PPanic) (SStringLit "unlinked module parameter"))
-                        )
+            let erased = eraseCallSites body
+             in do
+                  inferredBody <-
+                    if K.hasInferableExprSignature erased
+                      then do
+                        dsEnv <-
+                          case knownEnv of
+                            Just env -> Right env
+                            Nothing -> D.validateDeclarations ds
+                        K.inferExpressionAnnotations dsEnv M.empty M.empty erased
+                      else Right erased
+                  let parameters =
+                        map
+                          ( \(n, ty) ->
+                              ( n,
+                                CheckRecursive (SAnnotation [] ty),
+                                SChecked
+                                  ty
+                                  (SApp (SPrimitive PPanic) (SStringLit "unlinked module parameter"))
+                              )
+                          )
+                          (M.toList externals)
+                  Right
+                    ( SProgram
+                        ds
+                        ( if null parameters
+                            then inferredBody
+                            else SLetRec parameters inferredBody
+                        ),
+                      M.empty
                     )
-                    (M.toList externals)
-             in Right
-                  ( SProgram
-                      ds
-                      ( if null parameters
-                          then eraseCallSites body
-                          else SLetRec parameters (eraseCallSites body)
-                      ),
-                    M.empty
-                  )
       _ ->
-        lowerCoreClassesWithImports conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
+        lowerCoreClassesIn True conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
 
 -- Crate lowering has a complete declaration/instance inventory, but candidate
 -- visibility remains that of each declaration's defining module. Stable
 -- dictionary names make the lowered declarations reusable inference queries.
+-- Headers must already be canonicalized (`Classes.canonicalSourceHeaders`).
 lowerSeparateClassesWithScopes ::
   Map String SType ->
   [String] ->
@@ -536,21 +744,28 @@ lowerSeparateClassesInScopes externals names scopes masks original =
 lowerSeparateClassesAndSlots = lowerSeparateClassesAndSlotsWithImports M.empty
 
 lowerSeparateClassesAndSlotsWithImports conventions externals names scopes masks original = do
-  surface <-
-    Surface.lowerSurface
-      ( case original of
+  let normalized =
+        case original of
           SProgram datatypes body -> SClassProgram datatypes [] [] body
           _ -> original
+  dataEnv <-
+    D.validateDeclarations
+      ( case normalized of
+          SProgram datatypes _ -> datatypes
+          SClassProgram datatypes _ _ _ -> datatypes
       )
+  surface <- Surface.lowerSurfaceIn dataEnv normalized
   case surface of
     SProgram _ _ -> Left "expected a class program"
     SClassProgram datatypes classes instances body ->
       if plainSeparateBody conventions externals classes instances body
-        then
+        then do
+          inferredBody <- K.inferExpressionAnnotations dataEnv M.empty M.empty body
           let generation = classSlots scopes [] externals M.empty M.empty
-           in Right (finishPlainSeparate datatypes externals generation body, generation)
+          Right (finishPlainSeparate datatypes externals generation inferredBody, generation)
         else
-          withValidatedClasses
+          withValidatedClassesIn
+            True
             (Just (externals, names))
             S.empty
             M.empty
@@ -629,36 +844,62 @@ lowerCoreClassesWith ::
 lowerCoreClassesWith = lowerCoreClassesWithImports M.empty
 
 lowerCoreClassesWithImports conventions config imported valueIndices instanceIndices program =
+  let rigidHeaders =
+        case config of
+          Just _ -> True
+          Nothing -> False
+   in lowerCoreClassesIn rigidHeaders conventions config imported valueIndices instanceIndices program
+
+lowerCoreClassesIn rigidHeaders conventions config imported valueIndices instanceIndices program =
   case program of
     SProgram ds body ->
       case config of
         Nothing ->
           if needsClassTranslation body
             then
-              lowerCoreClassesWithImports
+              lowerCoreClassesIn
+                rigidHeaders
                 conventions
                 config
                 imported
                 valueIndices
                 instanceIndices
                 (SClassProgram ds [] [] body)
-            else Right (SProgram ds (eraseCallSites body), M.empty)
+            else do
+              inferredDs <-
+                if rigidHeaders
+                  then Right ds
+                  else do
+                    validateDatatypeHeaders ds
+                    K.inferDataDeclarations [] ds
+              dsEnv <- D.validateDeclarations inferredDs
+              inferredBody <- K.inferExpressionAnnotations dsEnv M.empty M.empty (eraseCallSites body)
+              Right (SProgram inferredDs inferredBody, M.empty)
         Just _ ->
-          lowerCoreClassesWithImports
+          lowerCoreClassesIn
+            True
             conventions
             config
             imported
             valueIndices
             instanceIndices
             (SClassProgram ds [] [] body)
-    SClassProgram datatypes declarations instances body ->
-      withValidatedClasses
+    SClassProgram datatypes declarations instances body -> do
+      (inferredDs, inferredDecls) <-
+        if rigidHeaders
+          then Right (datatypes, declarations)
+          else do
+            validateDatatypeHeaders datatypes
+            validateClassHeaders imported declarations
+            K.inferHeaderKinds [] [] datatypes declarations
+      withValidatedClassesIn
+        True
         config
         imported
         M.empty
         instanceIndices
-        datatypes
-        declarations
+        inferredDs
+        inferredDecls
         instances
         body
         ( \base classes ->
@@ -668,7 +909,7 @@ lowerCoreClassesWithImports conventions config imported valueIndices instanceInd
               imported
               valueIndices
               instanceIndices
-              datatypes
+              inferredDs
               instances
               body
               base
@@ -687,12 +928,39 @@ withValidatedClasses ::
   SExpr ->
   (DataEnv -> [SClassDecl] -> Fresh a) ->
   Either String a
-withValidatedClasses config imported valueIndices instanceIndices datatypes declarations instances body action =
+withValidatedClasses config =
+  let rigidHeaders =
+        case config of
+          Just _ -> True
+          Nothing -> False
+   in withValidatedClassesIn rigidHeaders config
+
+withValidatedClassesIn ::
+  forall a.
+  Bool ->
+  Maybe (Map String SType, [String]) ->
+  Set String ->
+  Map String IntSet ->
+  Maybe [IntSet] ->
+  [DataDecl] ->
+  [SClassDecl] ->
+  [SInstanceDecl] ->
+  SExpr ->
+  (DataEnv -> [SClassDecl] -> Fresh a) ->
+  Either String a
+withValidatedClassesIn inferred config imported valueIndices instanceIndices rawDatatypes rawDeclarations instances body action =
   do
     case instanceIndices of
       Nothing -> Right ()
       Just scopes ->
         ensure (length scopes == length instances) "module instance scope count mismatch"
+    (datatypes, declarations) <-
+      if inferred
+        then Right (rawDatatypes, rawDeclarations)
+        else do
+          validateDatatypeHeaders rawDatatypes
+          validateClassHeaders imported rawDeclarations
+          K.inferHeaderKinds [] [] rawDatatypes rawDeclarations
     base <- D.validateDeclarations datatypes
     unique "class" (map className declarations)
     unique
@@ -726,7 +994,9 @@ withValidatedClasses config imported valueIndices instanceIndices datatypes decl
             ensure (not (null (classParameters d))) "class must have at least one parameter"
       )
       declarations
-    let classes = map implicitParameters declarations
+    let classParamKinds =
+          M.fromList compareString (map (\d -> (className d, map snd (classParameters d))) declarations)
+    classes <- traverseEither (K.inferMethodImplicitKinds base classParamKinds) declarations
     let used =
           Desugar.reservedExpressionNames
             body
@@ -806,7 +1076,8 @@ withClassScopesAndImportsWithNewtypes newtypes conventions externals instanceNam
         )
     case surface of
       SClassProgram ds declarations instances body ->
-        withValidatedClasses
+        withValidatedClassesIn
+          True
           (Just (externals, instanceNames))
           S.empty
           M.empty
@@ -844,7 +1115,7 @@ implicitParameters (SClassDecl name parameters supers methods) =
         ( \(n, ty) ->
             ( n,
               quantify
-                (map (\a -> (a, Star)) (Surface.without (freeType ty) (map fst parameters)))
+                (map (\a -> (a, Star)) (K.withoutNames (freeType ty) (map fst parameters)))
                 ty
             )
         )
@@ -1484,7 +1755,7 @@ finishClassesBody
         mapM
           ( \(n, ty) ->
               do
-                translated <- freshLift (translateScheme ds infos ty)
+                translated <- freshLift (translateRigidScheme ds infos ty)
                 freshPure
                   ( n,
                     CheckRecursive (SAnnotation [] translated),
@@ -2392,7 +2663,16 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
                         )
                         methodType
                     translatedType <- freshLift (methodEvidenceType expected)
-                    lowerSignedBodyIn (Dependency.nestedScopes valueScopes) ds infos candidates methodEnv original expected translatedType
+                    lowerSignedBodyInWithTypeScope
+                      (M.fromList compareString (instanceVariables inst))
+                      (Dependency.nestedScopes valueScopes)
+                      ds
+                      infos
+                      candidates
+                      methodEnv
+                      original
+                      expected
+                      translatedType
               )
               (classMethods declaration)
           superBodies <-
@@ -2434,7 +2714,7 @@ validateClasses ds infos =
             traverseEither
               ( \(name, ty) ->
                   do
-                    let missing = Surface.without (M.keys scope) (freeType ty)
+                    let missing = K.withoutNames (M.keys scope) (freeType ty)
                     ensure
                       (null missing)
                       ( "ambiguous class method: "
@@ -2451,22 +2731,7 @@ validateClasses ds infos =
             Right ()
       )
       (M.elems infos)
-    traverseEither (visitSuperclass infos []) (M.keys infos)
-    Right ()
-
-visitSuperclass :: Map String Info -> [String] -> String -> Either String ()
-visitSuperclass infos seen name =
-  if elem eqString name seen
-    then Left ("cyclic superclass hierarchy: " ++ name)
-    else do
-      boundValueShared7 <- lookupInfo infos name
-      case boundValueShared7 of
-        Info declaration _ _ _ _ ->
-          do
-            traverseEither
-              (\(SPredicate c _) -> visitSuperclass infos (name : seen) c)
-              (superclasses declaration)
-            Right ()
+    checkSuperclassCycles (map (\(Info declaration _ _ _ _) -> declaration) (M.elems infos))
 
 dictionaryDecl :: Map String Info -> Info -> Either String DataDecl
 dictionaryDecl infos (Info declaration name ctor _ _) =
@@ -2540,15 +2805,29 @@ validateInstance ds infos inst =
             )
           unique "instance type variable" (map fst (instanceVariables inst))
           let arguments = instanceHead inst
-          let free = sortBy compareString (nubBy eqString (concatMap freeType arguments))
+          let free = S.toList (S.fromList compareString (concatMap K.freeSTypeNamesInOrder arguments))
           let explicit = instanceVariables inst
-          let vars =
-                append explicit (map (\a -> (a, Star)) (Surface.without free (map fst explicit)))
-          let scope = M.fromList compareString vars
           ensure
-            (null (Surface.without (map fst vars) free))
+            (null (K.withoutNames (map fst explicit) free))
             "instance variables must occur in the instance head"
-          checkPredicate ds infos scope (SPredicate (instanceClass inst) arguments)
+          ensure
+            (length arguments == length (classParameters declaration))
+            ( "class argument arity mismatch: "
+                ++ ( instanceClass inst
+                       ++ ( " expects "
+                              ++ ( showInt (length (classParameters declaration))
+                                     ++ (", got " ++ showInt (length arguments))
+                                 )
+                          )
+                   )
+            )
+          (headVars, headState) <-
+            K.inferInstanceHeadKinds
+              ds
+              (infoClassKinds infos)
+              explicit
+              (instanceClass inst)
+              arguments
           case arguments of
             [SCon _ _] -> Right ()
             [SArrow _ _] -> Right ()
@@ -2556,13 +2835,26 @@ validateInstance ds infos inst =
             _ -> Right ()
           traverseEither (headType "") arguments
           traverseEither
+            ( \(SPredicate _ args) ->
+                ensure
+                  (null (K.withoutNames (concatMap K.freeSTypeNamesInOrder args) free))
+                  "instance context has a variable absent from the head"
+            )
+            (instanceContext inst)
+          vars <-
+            K.finishInstanceKinds
+              ds
+              (infoClassKinds infos)
+              headVars
+              headState
+              (instanceContext inst)
+          let scope = M.fromList compareString vars
+          checkPredicate ds infos scope (SPredicate (instanceClass inst) arguments)
+          traverseEither
             ( \predicate ->
                 case predicate of
                   SPredicate _ args ->
                     do
-                      ensure
-                        (null (Surface.without (concatMap freeType args) free))
-                        "instance context has a variable absent from the head"
                       checkPredicate ds infos scope predicate
                       ensure
                         ( (sumCounts (map typeSize args) < sumCounts (map typeSize arguments))
@@ -4935,8 +5227,10 @@ lowerExprInAtWith = lowerExprInAtWithOwner False
 
 lowerExprInAtWithOwner = lowerExprUsing False
 
-lowerExprUsing directLocal ordinaryOwners duplicates site valueScopes ds infos env candidates expression = do
-  result <- prepareForLowering True directLocal duplicates site valueScopes ds infos env candidates expression
+lowerExprUsing = lowerExprUsingWithTypeScope M.empty
+
+lowerExprUsingWithTypeScope typeScope directLocal ordinaryOwners duplicates site valueScopes ds infos env candidates expression = do
+  result <- prepareForLoweringWithTypeScope typeScope True directLocal duplicates site valueScopes ds infos env candidates expression
   case result of
     NoOrdinaryEvidence planned -> freshPure (collapseZeroSeedExpr planned, [])
     PlannedEvidence planned plan frames -> renderWithWants ordinaryOwners infos planned plan frames
@@ -4992,33 +5286,51 @@ prepareForLowering ::
   WantedScope ->
   SExpr ->
   Fresh PreparedEvidence
-prepareForLowering compact directLocal duplicates site valueScopes ds infos env candidates expression =
+prepareForLowering = prepareForLoweringWithTypeScope M.empty
+
+prepareForLoweringWithTypeScope ::
+  Map String Kind ->
+  Bool ->
+  Bool ->
+  (V.Index Declaration -> Maybe (Bool, [Int])) ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Map String (String, [String]) ->
+  WantedScope ->
+  SExpr ->
+  Fresh PreparedEvidence
+prepareForLoweringWithTypeScope typeScope compact directLocal duplicates site valueScopes ds infos env candidates rawExpression =
   Fresh
     ( \owner used ->
-        let start = owner + 1
-            env' = qualifiedEnvironmentWith duplicates valueScopes env
-         in case seq start (planAtCount directLocal False [] site valueScopes ds infos owner env' candidates expression start used) of
-              Left err -> Left err
-              Right (result, rank, reserved) ->
-                let planned = qualifiedExpression result
-                    build = EndRegion (Q.Frame owner Nothing rank) (pendingBuild result)
-                    next = rank + 1
-                    finish answer = seq next (Right (answer, next, reserved))
-                    solve complete = case complete of
-                      QualifiedBuild frames seeds uses nodes ->
-                        case Q.solve frames seeds uses (IM.fromList nodes) of
-                          Left err -> Left err
-                          Right plan -> finish (PlannedEvidence planned plan (IM.fromList (map (\frame -> (Q.frameId frame, frame)) frames)))
-                      _ -> Left "unfinished evidence equations"
-                 in if directLocal && not (hasDirectEvidence planned)
-                      then Left "local evidence trial rewrote no local class seeds"
-                      else
-                        if compact && owner >= 0 && next > owner
-                          then case evidenceShape build of
-                            NoSeeds -> finish (NoOrdinaryEvidence planned)
-                            Independent -> solve (independentEquations (qualifiedNode planned) build)
-                            Linked -> solve (allEquations True build)
-                          else solve (allEquations False build)
+        case K.inferExpressionAnnotations ds (infoClassKinds infos) typeScope rawExpression of
+          Left err -> Left err
+          Right expression ->
+            let start = owner + 1
+                env' = qualifiedEnvironmentWith duplicates valueScopes env
+             in case seq start (planAtCount directLocal False [] site valueScopes ds infos owner env' candidates expression start used) of
+                  Left err -> Left err
+                  Right (result, rank, reserved) ->
+                    let planned = qualifiedExpression result
+                        build = EndRegion (Q.Frame owner Nothing rank) (pendingBuild result)
+                        next = rank + 1
+                        finish answer = seq next (Right (answer, next, reserved))
+                        solve complete = case complete of
+                          QualifiedBuild frames seeds uses nodes ->
+                            case Q.solve frames seeds uses (IM.fromList nodes) of
+                              Left err -> Left err
+                              Right plan -> finish (PlannedEvidence planned plan (IM.fromList (map (\frame -> (Q.frameId frame, frame)) frames)))
+                          _ -> Left "unfinished evidence equations"
+                     in if directLocal && not (hasDirectEvidence planned)
+                          then Left "local evidence trial rewrote no local class seeds"
+                          else
+                            if compact && owner >= 0 && next > owner
+                              then case evidenceShape build of
+                                NoSeeds -> finish (NoOrdinaryEvidence planned)
+                                Independent -> solve (independentEquations (qualifiedNode planned) build)
+                                Linked -> solve (allEquations True build)
+                              else solve (allEquations False build)
     )
 
 qualifiedEnvironment = qualifiedEnvironmentWith (\_ -> Nothing)
@@ -5187,12 +5499,15 @@ lowerSignedBody ::
 lowerSignedBody valueScopes ds infos available =
   lowerSignedBodyIn (Dependency.mapScopes (wantedScope valueScopes) valueScopes) ds infos (wantedScope valueScopes available)
 
-lowerSignedBodyIn valueScopes ds infos available scope expression ty translated =
+lowerSignedBodyIn = lowerSignedBodyInWithTypeScope M.empty
+
+lowerSignedBodyInWithTypeScope outerTypeScope valueScopes ds infos available scope expression ty translated =
   case expression of
     -- A copied top-level definition keeps its original managed lexical scope.
     -- Peel provenance before installing this definition's own explicit givens.
     SSourceDefinition body ->
-      lowerSignedBodyIn
+      lowerSignedBodyInWithTypeScope
+        outerTypeScope
         valueScopes
         ds
         infos
@@ -5217,7 +5532,20 @@ lowerSignedBodyIn valueScopes ds infos available scope expression ty translated 
               )
               scope
               (zip predicates names)
-      boundValueShared20 <- lowerExprIn valueScopes ds infos stackScope local expression
+          bodyTypeScope = K.extendTypeScope ds outerTypeScope translated
+      boundValueShared20 <-
+        lowerExprUsingWithTypeScope
+          bodyTypeScope
+          False
+          False
+          (\_ -> Nothing)
+          Nothing
+          valueScopes
+          ds
+          infos
+          stackScope
+          local
+          expression
       case boundValueShared20 of
         (body, wants) ->
           do

@@ -1152,6 +1152,36 @@
       "family": "core/datatypes"
     },
     {
+      "id": "core/datatypes/data-higher-kinded-parameter-inferred-without-annotation",
+      "name": "data: higher-kinded parameter inferred without annotation",
+      "family": "core/datatypes"
+    },
+    {
+      "id": "core/datatypes/data-mutually-recursive-higher-kinded-datatype-scc",
+      "name": "data: mutually recursive higher-kinded datatype SCC",
+      "family": "core/datatypes"
+    },
+    {
+      "id": "core/datatypes/data-higher-kinded-newtype-with-record-selector-inferred-in-module",
+      "name": "data: higher-kinded newtype with record selector inferred in module",
+      "family": "core/datatypes"
+    },
+    {
+      "id": "core/datatypes/data-higher-kinded-datatype-with-polymorphic-field-inferred",
+      "name": "data: higher-kinded datatype with polymorphic field inferred",
+      "family": "core/datatypes"
+    },
+    {
+      "id": "core/datatypes/data-conflicting-kind-in-datatype-declaration",
+      "name": "data: conflicting kind in datatype declaration",
+      "family": "core/datatypes"
+    },
+    {
+      "id": "core/datatypes/data-infinite-kind-in-datatype-declaration",
+      "name": "data: infinite kind in datatype declaration",
+      "family": "core/datatypes"
+    },
+    {
       "id": "core/typeclasses/class-rejection-overlap-diagnostics-follow-the-first-declaration",
       "name": "class rejection: overlap diagnostics follow the first declaration",
       "family": "core/typeclasses"
@@ -1544,6 +1574,46 @@
     {
       "id": "core/typeclasses/class-evidence-superclass-projection-preserves-caller-variable-identities",
       "name": "class evidence: superclass projection preserves caller variable identities",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-class-parameter-kind-inferred-without-annotation",
+      "name": "class: class parameter kind inferred without annotation",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-higher-order-monadtrans-kind-and-implicit-method-variable-inferred",
+      "name": "class: higher-order MonadTrans kind and implicit method variable inferred",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-monadstate-lifting-instance-over-readert-without-kind-annotations",
+      "name": "class: MonadState lifting instance over ReaderT without kind annotations",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-out-of-order-higher-kinded-class-hierarchy-scc",
+      "name": "class: out-of-order higher-kinded class hierarchy SCC",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-explicit-signed-value-group-infers-higher-kinded-forall-variables",
+      "name": "class: explicit signed value group infers higher-kinded forall variables",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-qualified-signed-value-infers-higher-kinded-variable",
+      "name": "class: qualified signed value infers higher-kinded variable",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-conflicting-kind-in-class-method",
+      "name": "class rejection: conflicting kind in class method",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-inferred-higher-kinded-class-rejects-ill-kinded-instance",
+      "name": "class rejection: inferred higher-kinded class rejects ill-kinded instance",
       "family": "core/typeclasses"
     },
     {

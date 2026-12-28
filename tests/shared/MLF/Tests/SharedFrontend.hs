@@ -44,6 +44,8 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.Graph.Solver as Solver;
   import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.Data as Data;
+  import qualified Bootstrap.Kind as Kind;
+  import qualified Bootstrap.Kinding as Kinding;
   import qualified Bootstrap.Classes as Classes;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.X.Parser as XP;
@@ -1391,11 +1393,871 @@ module MLF.Tests.SharedFrontend where {
     frontendRepairSourceClassTypeChecks;
     frontendRepairSourceClassHeaderChecks
   };
+  frontendKindInferenceChecks :: IO ();
+  frontendKindInferenceChecks = do {
+    let {
+      starToStar = KArrow Star Star;
+      transKind = KArrow starToStar starToStar;
+      readerKind = KArrow Star (KArrow starToStar (KArrow Star Star));
+      buildDeepKind n =
+        let {
+          go i acc = if i <= 0 then acc else go (i - 1) (KArrow Star acc)
+        } in go n Star;
+      deepK = buildDeepKind 12000;
+      deepIK = Kind.fromKind deepK;
+      buildVarChain n st0 =
+        let {
+          alloc i acc cur =
+            if i < 0
+              then (acc, cur)
+              else case Kind.freshKindVar cur of {
+                (v, cur1) -> alloc (i - 1) (v : acc) cur1
+              };
+          link vars cur =
+            case vars of {
+              v1 : v2 : rest ->
+                case Kind.unifyKind v1 v2 cur of {
+                  Left err -> Left err;
+                  Right cur1 -> link (v2 : rest) cur1
+                };
+              _ -> Right cur
+            };
+          chainLen subst v acc =
+            case v of {
+              Kind.IKVar vid ->
+                case IM.lookup vid subst of {
+                  Just next@(Kind.IKVar _) -> chainLen subst next (acc + 1);
+                  _ -> acc
+                };
+              _ -> acc
+            }
+        } in case alloc n [] st0 of {
+          (descVars, st1) ->
+            case (descVars, reverse descVars) of {
+              (topVar : _, baseVar : _) ->
+                case link descVars st1 of {
+                  Left err -> Left err;
+                  Right stLinked ->
+                    let { rawLen = chainLen (Kind.kindSubst stLinked) topVar 0 } in
+                    case Kind.unifyKind baseVar (Kind.IKArrow 0 Kind.IKStar Kind.IKStar) stLinked of {
+                      Left err -> Left err;
+                      Right stDone ->
+                        Right (rawLen, Kind.defaultKind (Kind.kindSubst stDone) topVar)
+                    }
+                };
+              _ -> Left "empty variable chain"
+            }
+        };
+      buildDeclChain n =
+        let {
+          go i acc =
+            if i < 0
+              then acc
+              else
+                let {
+                  name = "Chain" ++ showInt i;
+                  field =
+                    if i == n
+                      then Application (Parameter "f") (Parameter "a")
+                      else Applied ("Chain" ++ showInt (i + 1)) [Parameter "f", Parameter "a"];
+                  decl = DataDecl name ["f", "a"] [ConstructorDecl ("Mk" ++ name) [field]]
+                } in go (i - 1) (decl : acc)
+        } in go n [];
+      buildCycleScc n =
+        let {
+          go i acc =
+            if i < 0
+              then acc
+              else
+                let {
+                  name = "Cycle" ++ showInt i;
+                  nextIdx = if i == n then 0 else i + 1;
+                  refNext = Applied ("Cycle" ++ showInt nextIdx) [Parameter "f", Parameter "a"];
+                  fields =
+                    if i == n
+                      then [refNext, Application (Parameter "f") (Parameter "a")]
+                      else [refNext];
+                  decl = DataDecl name ["f", "a"] [ConstructorDecl ("Mk" ++ name) fields]
+                } in go (i - 1) (decl : acc)
+        } in go n [];
+      buildDeepField n =
+        let {
+          intF = Applied "Int" [];
+          go i acc = if i <= 0 then acc else go (i - 1) (Function intF acc)
+        } in go n intF;
+      buildDeepArrow n =
+        let {
+          intT = SCon "Int" [];
+          go i acc = if i <= 0 then acc else go (i - 1) (SArrow intT acc)
+        } in SForall Flexible "a" SBottom (go n (STVar "a"));
+      buildDeepLambdas n =
+        let {
+          argB = Binder (Index.fromInt 9001) "x";
+          go i acc = if i <= 0 then acc else go (i - 1) (SLocalLambda argB Nothing acc)
+        } in go n (SIntLit 0);
+      buildDeepLeftApps n =
+        let {
+          go i acc = if i <= 0 then acc else go (i - 1) (SApp acc (SIntLit 1))
+        } in go n (SVar "f");
+      buildBombPrefix n =
+        let {
+          params = map (\i -> "f" ++ showInt i) (range 0 n);
+          lastF = "f" ++ showInt n;
+          intF = Applied "Int" [];
+          stepFields i acc =
+            if i <= 0
+              then acc
+              else
+                let {
+                  fi = Parameter ("f" ++ showInt i);
+                  fnext = Parameter ("f" ++ showInt (i + 1));
+                  fld = Application (Application fi fnext) fnext
+                } in stepFields (i - 1) (fld : acc)
+        } in (params, Application (Application (Parameter lastF) intF) intF : reverse (stepFields (n - 1) []));
+      buildBombDecl n =
+        case buildBombPrefix n of {
+          (params, prefixFields) ->
+            DataDecl "Bomb" params
+              [ConstructorDecl "Bomb"
+                (append prefixFields [Application (Application (Parameter "f0") (Parameter "f1")) (Parameter "f0")])]
+        };
+      buildSharedDagMismatchDecl n =
+        case buildBombPrefix n of {
+          (params, prefixFields) ->
+            DataDecl "SharedDagMismatch" params
+              [ConstructorDecl "SharedDagMismatch"
+                (append prefixFields
+                  [Application (Application (Parameter "f0") (Parameter "f1")) (Parameter "f1"),
+                   Application (Application (Parameter "f0") (Parameter "f1")) (Applied "Int" [])])]
+        };
+      buildSharedDagValidDecl n =
+        case buildBombPrefix n of {
+          (params, prefixFields) ->
+            DataDecl "SharedDagValid" params
+              [ConstructorDecl "SharedDagValid"
+                (append prefixFields
+                  [Application (Application (Parameter "f0") (Parameter "f1")) (Parameter "f1")])]
+        };
+      buildIsoDagPair n =
+        let {
+          mkDag st0 =
+            let {
+              alloc i acc cur =
+                if i < 0 then (acc, cur)
+                else case Kind.freshKindVar cur of { (v, cur1) -> alloc (i - 1) (v : acc) cur1 };
+              bindChain vars cur =
+                case vars of {
+                  [lastV] ->
+                    case Kind.mkArrow Kind.IKStar Kind.IKStar cur of {
+                      (k1, cur1) ->
+                        case Kind.mkArrow Kind.IKStar k1 cur1 of {
+                          (k2, cur2) -> Kind.unifyKind lastV k2 cur2
+                        }
+                    };
+                  v1 : v2 : rest ->
+                    case Kind.mkArrow v2 Kind.IKStar cur of {
+                      (k1, cur1) ->
+                        case Kind.mkArrow v2 k1 cur1 of {
+                          (k2, cur2) ->
+                            case Kind.unifyKind v1 k2 cur2 of {
+                              Left err -> Left err;
+                              Right cur3 -> bindChain (v2 : rest) cur3
+                            }
+                        }
+                    };
+                  [] -> Left "empty dag"
+                }
+            } in case alloc n [] st0 of {
+              (revVars, st1) ->
+                let { fwd = reverse revVars } in
+                case fwd of {
+                  v0 : _ ->
+                    case bindChain fwd st1 of {
+                      Left err -> Left err;
+                      Right st2 -> Right (v0, st2)
+                    };
+                  [] -> Left "empty dag"
+                }
+            }
+        } in case mkDag Kind.emptyKindState of {
+          Left err -> Left err;
+          Right (rootA, stA) ->
+            case mkDag stA of {
+              Left err -> Left err;
+              Right (rootB, stB) -> Kind.unifyKind rootA rootB stB
+            }
+        };
+      buildStaggeredUnify n =
+        let {
+          mkF x cur =
+            case Kind.mkArrow x Kind.IKStar cur of {
+              (k1, cur1) -> Kind.mkArrow x k1 cur1
+            };
+          mkFF x cur =
+            case mkF x cur of {
+              (fx, cur1) -> mkF fx cur1
+            };
+          step i aPrev bPrev cur =
+            if i <= 0
+              then
+                case mkF aPrev cur of {
+                  (fa, cur1) -> Kind.unifyKind fa bPrev cur1
+                }
+              else
+                case Kind.freshKindVar cur of {
+                  (ai, cur1) ->
+                    case Kind.freshKindVar cur1 of {
+                      (bi, cur2) ->
+                        case mkFF aPrev cur2 of {
+                          (ffa, cur3) ->
+                            case Kind.unifyKind ai ffa cur3 of {
+                              Left err -> Left err;
+                              Right cur4 ->
+                                case mkFF bPrev cur4 of {
+                                  (ffb, cur5) ->
+                                    case Kind.unifyKind bi ffb cur5 of {
+                                      Left err -> Left err;
+                                      Right cur6 -> step (i - 1) ai bi cur6
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+        } in case mkF Kind.IKStar Kind.emptyKindState of {
+          (b0, st0) -> step n Kind.IKStar b0 st0
+        };
+      buildStaggeredDeclGroup includeMismatch n =
+        let {
+          mkHelper name =
+            DataDecl name ["x", "y"]
+              [ConstructorDecl ("Mk" ++ name)
+                [Quantified "z" Star (Application (Parameter "z") (Applied "Root" []))]];
+          aDecls = map (\i -> mkHelper ("StagA" ++ showInt i)) (range 1 n);
+          bDecls = map (\i -> mkHelper ("StagB" ++ showInt i)) (range 1 n);
+          endDecl = mkHelper "StagEnd";
+          rootParams =
+            append
+              (map (\i -> "f" ++ showInt i) (range 0 n))
+              (append (map (\i -> "g" ++ showInt i) (range 0 n)) ["h"]);
+          pairStep i =
+            let {
+              j = i - 1;
+              ai = "StagA" ++ showInt i;
+              bi = "StagB" ++ showInt i;
+              fj = Parameter ("f" ++ showInt j);
+              fi = Parameter ("f" ++ showInt i);
+              gj = Parameter ("g" ++ showInt j);
+              gi = Parameter ("g" ++ showInt i)
+            } in
+              [ Applied ai [fj, fj]
+              , Application (Application fi (Applied ai [])) (Applied ai [])
+              , Applied bi [gj, gj]
+              , Application (Application gi (Applied bi [])) (Applied bi [])
+              ];
+          tailFields =
+            let {
+              baseTail =
+                [ Applied "StagEnd" [Parameter ("f" ++ showInt n), Parameter ("f" ++ showInt n)]
+                , Application (Parameter "h") (Applied "StagEnd" [])
+                , Application (Parameter "h") (Parameter ("g" ++ showInt n))
+                ]
+            } in if includeMismatch
+              then append baseTail [Application (Parameter "f0") (Applied "Int" [])]
+              else baseTail;
+          rootFields =
+            append
+              [ Parameter "f0"
+              , Application (Application (Parameter "g0") (Applied "Int" [])) (Applied "Int" [])
+              ]
+              (append (concatMap pairStep (range 1 n)) tailFields);
+          rootDecl = DataDecl "Root" rootParams [ConstructorDecl "MkRoot" rootFields]
+        } in append aDecls (append bDecls [endDecl, rootDecl]);
+      pad5 i =
+        let { s = showInt i } in
+        if i < 10 then "0000" ++ s
+        else if i < 100 then "000" ++ s
+        else if i < 1000 then "00" ++ s
+        else if i < 10000 then "0" ++ s
+        else s;
+      buildWideImplicitClass n =
+        let {
+          go i acc =
+            if i > n then SArrow (STVar "a") acc
+            else go (i + 1) (SArrow (STVar ("z" ++ pad5 i)) acc)
+        } in SClassDecl "WideImp" [("a", Star)] [] [("wideOp", go 1 (STVar "a"))];
+      checkStrictlyAscendingForalls ty =
+        let {
+          go prev count cur =
+            case cur of {
+              SForall Flexible v SBottom rest ->
+                case prev of {
+                  Nothing -> go (Just v) (count + 1) rest;
+                  Just p ->
+                    if compareString p v < 0
+                      then go (Just v) (count + 1) rest
+                      else (count, False)
+                };
+              _ -> (count, True)
+            }
+        } in go Nothing 0 ty;
+      checkStrictlyAscendingNames names =
+        let {
+          go prev count remaining =
+            case remaining of {
+              [] -> (count, True);
+              v : rest ->
+                case prev of {
+                  Nothing -> go (Just v) (count + 1) rest;
+                  Just p ->
+                    if compareString p v < 0
+                      then go (Just v) (count + 1) rest
+                      else (count, False)
+                }
+            }
+        } in go Nothing 0 names;
+      buildDeepForallSig n =
+        let {
+          go i acc =
+            if i <= 0 then acc
+            else go (i - 1) (SForall Flexible ("a" ++ showInt i) SBottom acc)
+        } in go n (SArrow (STVar "a1") (STVar "a1"));
+      buildCheckedSynChain n =
+        let {
+          go i acc =
+            if i > n then reverse acc
+            else
+              let {
+                rhs = if i == 0 then SCon "IO" [] else SCon ("SynChain" ++ showInt (i - 1)) []
+              } in go (i + 1) (TypeSynonymDecl ("SynChain" ++ showInt i) [] rhs : acc)
+        } in go 0 [];
+      countDeepField field =
+        let {
+          go acc f =
+            case f of {
+              Function (Applied "Int" []) rest -> go (acc + 1) rest;
+              Applied "Int" [] -> (acc, True);
+              _ -> (acc, False)
+            }
+        } in go 0 field;
+      buildFibSuperclasses n =
+        let {
+          go i acc =
+            if i > n
+              then reverse acc
+              else
+                let {
+                  cname = "FibC" ++ showInt i;
+                  supers =
+                    if i == 0 then []
+                    else if i == 1 then [SPredicate "FibC0" [STVar "a"]]
+                    else [SPredicate ("FibC" ++ showInt (i - 1)) [STVar "a"], SPredicate ("FibC" ++ showInt (i - 2)) [STVar "a"]];
+                  decl = SClassDecl cname [("a", Star)] supers [("fibm" ++ showInt i, SArrow (STVar "a") (SCon "Int" []))]
+                } in go (i + 1) (decl : acc)
+        } in go 0 [];
+      buildChainSuperclasses n =
+        let {
+          go i acc =
+            if i > n
+              then reverse acc
+              else
+                let {
+                  cname = "SupC" ++ showInt i;
+                  supers = if i == 0 then [] else [SPredicate ("SupC" ++ showInt (i - 1)) [STVar "a"]];
+                  decl = SClassDecl cname [("a", Star)] supers [("supm" ++ showInt i, SArrow (STVar "a") (SCon "Int" []))]
+                } in go (i + 1) (decl : acc)
+        } in go 0 [];
+      identityDecl = DataDecl "Identity" ["a"] [ConstructorDecl "Identity" [Parameter "a"]];
+      stateTDecl = DataDecl "StateT" ["s", "m", "a"]
+        [ConstructorDecl "StateT"
+          [Function (Parameter "s") (Application (Parameter "m") (Applied "(,)" [Parameter "a", Parameter "s"]))]];
+      callCCSyn = TypeSynonymDecl "CallCC" [("m", Star), ("a", Star), ("b", Star)]
+        (SArrow
+          (SArrow (SArrow (STVar "a") (STypeApp (STVar "m") (STVar "b"))) (STypeApp (STVar "m") (STVar "a")))
+          (STypeApp (STVar "m") (STVar "a")));
+      stateSyn = TypeSynonymDecl "State" [("s", Star)]
+        (SCon "StateT" [STVar "s", SCon "Identity" []]);
+      stateUseDecl = DataDecl "UseState" ["x"]
+        [ConstructorDecl "UseState" [Applied "State" [Parameter "x", Applied "Int" []]]];
+      badPartialSynDecl = DataDecl "BadPartial" ["x"]
+        [ConstructorDecl "BadPartial" [Applied "State" []]];
+      readerTDecl = DataDecl "ReaderT" ["r", "m", "a"]
+        [ConstructorDecl "ReaderT" [Function (Parameter "r") (Application (Parameter "m") (Parameter "a"))]];
+      monadTransDecl = SClassDecl "MonadTrans" [("t", Star)] []
+        [("lift", SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a")))];
+      badOccursSyn = TypeSynonymDecl "BadOccurs" [("m", Star)]
+        (STypeApp (STVar "m") (STVar "m"));
+      forgedCheckedParamClass = SClassDecl "ForgedParam" [("f", Star)] []
+        [("forgedOp", SArrow (STypeApp (STVar "f") (SCon "Int" [])) (SCon "Int" []))];
+      forgedCheckedForallClass = SClassDecl "ForgedForall" [("a", Star)] []
+        [("forgedForallOp", SForall Flexible "g" SBottom (SArrow (STypeApp (STVar "g") (STVar "a")) (SCon "Int" [])))];
+      legacyStarClass = SClassDecl "LegacyOrder" [("a", Star)] []
+        [("legacyOp", SArrow (STVar "a") (SArrow (STVar "z") (SArrow (STVar "b") (STVar "z"))))];
+      synA = TypeSynonymDecl "SynA" [] (SCon "IO" []);
+      synB = TypeSynonymDecl "SynB" [] (SCon "SynA" []);
+      useSynBGood = DataDecl "UseSynBGood" [] [ConstructorDecl "UseSynBGood" [Applied "SynB" [Applied "Int" []]]];
+      useSynBBad = DataDecl "UseSynBBad" [] [ConstructorDecl "UseSynBBad" [Applied "SynB" []]];
+      signedId = SSignature (SLam "x" Nothing (SVar "x"))
+        (SAnnotation [] (SForall Flexible "a" SBottom (SArrow (STVar "a") (STVar "a"))));
+      rawHigherData = DataDecl "RawHigher" ["f"] [ConstructorDecl "MkRawHigher" [Application (Parameter "f") (Applied "Int" [])]]
+    };
+    check "iterative deep kind conversion and defaulting are stack-safe"
+      (Kind.eqKind (Kind.defaultKind IM.empty deepIK) deepK);
+    check "iterative deep 8000-hop kind unification pointer chain resolves root kind"
+      (case buildVarChain 8000 Kind.emptyKindState of {
+        Right (rawLen, k) -> rawLen == 8000 && Kind.eqKind k starToStar;
+        Left _ -> False
+      });
+    check "kind unification rejects cyclic occurs check"
+      (case Kind.freshKindVar Kind.emptyKindState of {
+        (v0, st0) ->
+          case Kind.unifyKind v0 (Kind.IKArrow 0 v0 Kind.IKStar) st0 of {
+            Left msg -> Runner.contains "infinite kind" msg;
+            Right _ -> False
+          }
+      });
+    check "memoized occurs check rejects depth-40 exponential arrow DAG bomb"
+      (case Kinding.inferDataDeclarations [] [buildBombDecl 40] of {
+        Left msg -> Runner.contains "infinite kind" msg;
+        Right _ -> False
+      });
+    check "DAG-aware unifyKind rejects depth-40 shared-DAG mismatch without hitting size limit"
+      (case Kinding.inferDataDeclarations [] [buildSharedDagMismatchDecl 40] of {
+        Left msg -> Runner.contains "kind mismatch: expected" msg && not (Runner.contains "exceeds maximum size" msg);
+        Right _ -> False
+      });
+    check "DAG-aware unifyKind unifies two distinct depth-40 isomorphic arrow DAGs"
+      (case buildIsoDagPair 40 of {
+        Right _ -> True;
+        Left _ -> False
+      });
+    check "DAG-aware unifyKind unifies staggered 20-layer (2^41) variable/arrow DAGs"
+      (case buildStaggeredUnify 20 of {
+        Right _ -> True;
+        Left _ -> False
+      });
+    check "staggered 20-layer declaration-group SCC reaches real f0 Int mismatch while control without f0 Int hits size limit"
+      (case (Kinding.inferDataDeclarations [] (buildStaggeredDeclGroup True 20),
+             Kinding.inferDataDeclarations [] (buildStaggeredDeclGroup False 20)) of {
+        (Left msgBad, Left msgCtrl) ->
+          Runner.contains "kind mismatch: expected" msgBad &&
+          not (Runner.contains "exceeds maximum size" msgBad) &&
+          Runner.contains "exceeds maximum size" msgCtrl;
+        _ -> False
+      });
+    check "combined header kind size limit accepts n=15 and rejects n=16 and n=40"
+      (case (Kinding.inferDataDeclarations [] [buildSharedDagValidDecl 15],
+             Kinding.inferDataDeclarations [] [buildSharedDagValidDecl 16],
+             Kinding.inferDataDeclarations [] [buildSharedDagValidDecl 40]) of {
+        (Right [_], Left msg16, Left msg40) ->
+          Runner.contains "exceeds maximum size" msg16 &&
+          Runner.contains "exceeds maximum size" msg40;
+        _ -> False
+      });
+    check "kindOf on SCon evaluates all argument errors before constructor arity mismatch"
+      (case Kinding.kindOf Data.emptyDataEnv M.empty (SCon "Int" [SCon "Int" [], STVar "missing"]) of {
+        Left msg -> Runner.contains "unbound annotation type variable: missing" msg;
+        Right _ -> False
+      });
+    chainDecls <- recursiveRight "deep 2000-declaration SCC kind inference succeeds"
+      (Kinding.inferDataDeclarations [] (buildDeclChain 2000));
+    check "deep SCC chain propagates higher-kinded parameter to head"
+      (case chainDecls of {
+        DataDeclK "Chain0" [("f", kf), ("a", ka)] _ : _ ->
+          Kind.eqKind kf starToStar && Kind.eqKind ka Star;
+        _ -> False
+      });
+    cycleDecls <- recursiveRight "500-node mutual SCC cycle propagates higher kind across full cycle"
+      (Kinding.inferDataDeclarations [] (buildCycleScc 500));
+    check "500-node mutual SCC cycle infers higher-kinded parameter on Cycle0"
+      (case cycleDecls of {
+        DataDeclK "Cycle0" [("f", kf), ("a", ka)] _ : _ ->
+          Kind.eqKind kf starToStar && Kind.eqKind ka Star;
+        _ -> False
+      });
+    deepFieldDecls <- recursiveRight "20000-deep Function constructor field is stack-safe"
+      (Kinding.inferDataDeclarations [] [DataDecl "DeepField" [] [ConstructorDecl "MkDeepField" [buildDeepField 20000]]]);
+    check "20000-deep Function field forces full zonkInferField result to terminal Int"
+      (case deepFieldDecls of {
+        [DataDecl "DeepField" [] [ConstructorDecl "MkDeepField" [fld]]] ->
+          case countDeepField fld of { (depth, ok) -> depth == 20000 && ok };
+        _ -> False
+      });
+    emptyDataEnv <- recursiveRight "empty DataEnv validates" (Data.validateDeclarations []);
+    deepSchemeRes <- recursiveRight "20000-deep SArrow inferSchemeKinds is stack-safe"
+      (Kinding.inferSchemeKinds emptyDataEnv M.empty M.empty True (buildDeepArrow 20000));
+    check "20000-deep SArrow inferSchemeKinds returns SForall"
+      (case deepSchemeRes of {
+        SForall Flexible "a" SBottom (SArrow _ _) -> True;
+        _ -> False
+      });
+    check "tail-recursive kindArity handles 20000-arrow DataEnv constructor under 2 MiB stack"
+      (let { wideEnv = Data.withKinds [("Wide", buildDeepKind 20000)] } in
+       case Kinding.inferSchemeKinds wideEnv M.empty M.empty True (SCon "Wide" []) of {
+         Left msg -> Runner.contains "invalid type constructor arity" msg;
+         Right _ -> False
+       });
+    let {
+      innerLocalSig = SSignature (SLam "y" Nothing (SLam "z" Nothing (SVar "z")))
+        (SAnnotation [] (SForall Flexible "b" SBottom (SArrow (STVar "b") (SArrow (STVar "a1") (STVar "a1")))));
+      outerDeepForallExpr = SSignature (SLet "inner" innerLocalSig (SVar "inner"))
+        (SAnnotation [] (buildDeepForallSig 10000));
+      outerDeepBoundExpr = SSignature (SLet "inner" innerLocalSig (SVar "inner"))
+        (SAnnotation [] (SForall Rigid "a1" (buildDeepArrow 20000) (SArrow (STVar "a1") (STVar "a1"))))
+    };
+    deepForallScopeRes <- recursiveRight "10000-forall outer scope entering inner signature is stack-safe"
+      (Kinding.inferExpressionAnnotations emptyDataEnv M.empty M.empty outerDeepForallExpr);
+    deepBoundScopeRes <- recursiveRight "20000-arrow rigid SForall bound via iterative kindOf is stack-safe"
+      (Kinding.inferExpressionAnnotations emptyDataEnv M.empty M.empty outerDeepBoundExpr);
+    check "deep outer scope tests preserve SSignature structure"
+      (case (deepForallScopeRes, deepBoundScopeRes) of {
+        (SSignature (SLet "inner" _ _) _, SSignature (SLet "inner" _ _) _) -> True;
+        _ -> False
+      });
+    deepLamRes <- recursiveRight "20000-deep SLocalLambda inferExpressionAnnotations is stack-safe"
+      (Kinding.inferExpressionAnnotations emptyDataEnv M.empty M.empty (SLet "id" signedId (buildDeepLambdas 20000)));
+    deepAppRes <- recursiveRight "20000-deep left-nested SApp inferExpressionAnnotations is stack-safe"
+      (Kinding.inferExpressionAnnotations emptyDataEnv M.empty M.empty (SLet "id" signedId (buildDeepLeftApps 20000)));
+    check "deep SLocalLambda and SApp inferExpressionAnnotations preserve outer SLet"
+      (case (deepLamRes, deepAppRes) of {
+        (SLet "id" _ (SLocalLambda _ _ _), SLet "id" _ (SApp _ _)) -> True;
+        _ -> False
+      });
+    synGroup <- recursiveRight "higher-kinded type synonyms and datatypes infer together"
+      (Kinding.inferDeclarationGroup [] [] [] [identityDecl, stateTDecl, stateUseDecl] [callCCSyn, stateSyn] []);
+    check "type synonyms infer higher-kinded parameters and result kind"
+      (case synGroup of {
+        ([DataDecl "Identity" ["a"] _, DataDeclK "StateT" [("s", ks), ("m", km), ("a", ka)] _, DataDecl "UseState" ["x"] _],
+         [TypeSynonymDecl "CallCC" [("m", kmc), ("a", kac), ("b", kbc)] _, TypeSynonymDecl "State" [("s", kss)] _],
+         []) ->
+          Kind.eqKind ks Star && Kind.eqKind km starToStar && Kind.eqKind ka Star &&
+          Kind.eqKind kmc starToStar && Kind.eqKind kac Star && Kind.eqKind kbc Star &&
+          Kind.eqKind kss Star;
+        _ -> False
+      });
+    checkedSyns1 <- recursiveRight "higher-kinded chained synonyms infer via inferTypeSynonyms"
+      (Kinding.inferTypeSynonyms [] [] [synA, synB]);
+    checkedSynGood <- recursiveRight "checked chained synonyms retain higher-kinded result across groups (reverse order)"
+      (Kinding.inferDeclarationGroup [] (reverse checkedSyns1) [] [useSynBGood] [] []);
+    check "checked chained synonym accepts saturated application and rejects bare kind * -> *"
+      (case (checkedSynGood, Kinding.inferDeclarationGroup [] checkedSyns1 [] [useSynBBad] [] []) of {
+        (([DataDecl "UseSynBGood" [] _], [], []), Left _) -> True;
+        _ -> False
+      });
+    let {
+      longCheckedSyns = buildCheckedSynChain 5000;
+      useChainTip = DataDecl "UseChainTip" [] [ConstructorDecl "UseChainTip" [Applied "SynChain5000" [Applied "Int" []]]];
+      useIntOnly = DataDecl "UseIntOnly" [] [ConstructorDecl "UseIntOnly" [Applied "Int" []]]
+    };
+    longChainFwd <- recursiveRight "5000-link checked synonym chain (forward) evaluates strictly at tip"
+      (Kinding.inferDeclarationGroup [] longCheckedSyns [] [useChainTip] [] []);
+    longChainRev <- recursiveRight "5000-link checked synonym chain (reverse) evaluates strictly at tip"
+      (Kinding.inferDeclarationGroup [] (reverse longCheckedSyns) [] [useChainTip] [] []);
+    check "5000-link checked synonym chain succeeds in both forward and reverse orders"
+      (case (longChainFwd, longChainRev) of {
+        (([DataDecl "UseChainTip" [] _], [], []), ([DataDecl "UseChainTip" [] _], [], [])) -> True;
+        _ -> False
+      });
+    check "invalid or cyclic checked type synonym propagates exact error on independent own datatype"
+      (case (Kinding.inferDeclarationGroup [] [TypeSynonymDecl "BrokenSyn" [] (SArrow (SCon "IO" []) (SCon "Int" []))] [] [useIntOnly] [] [],
+             Kinding.inferDeclarationGroup [] [TypeSynonymDecl "CycA" [] (SCon "CycB" []), TypeSynonymDecl "CycB" [] (SCon "CycA" [])] [] [useIntOnly] [] []) of {
+        (Left msg1, Left msg2) ->
+          Runner.contains "invalid type constructor arity" msg1 &&
+          Runner.contains "cyclic type synonym" msg2;
+        _ -> False
+      });
+    check "partially applied type synonym is rejected during kind inference"
+      (case Kinding.inferDeclarationGroup [] [] [] [identityDecl, stateTDecl, badPartialSynDecl] [stateSyn] [] of {
+        Left msg -> Runner.contains "partially applied type synonym" msg;
+        Right _ -> False
+      });
+    check "occurs check rejects infinite kind in type synonym"
+      (case Kinding.inferTypeSynonyms [] [] [badOccursSyn] of {
+        Left msg -> Runner.contains "infinite kind" msg;
+        Right _ -> False
+      });
+    check "checked class header with recorded Star parameter is rejected by canonicalSourceHeaders and lowerSeparateClasses"
+      (case (Classes.canonicalSourceHeaders Set.empty [] [forgedCheckedParamClass] [] [],
+             Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [forgedCheckedParamClass] [] (SConstructor "()"))) of {
+        (Left _, Left _) -> True;
+        _ -> False
+      });
+    check "checked class method with recorded SBottom forall is not widened by canonicalSourceClasses or lowerSeparateClasses"
+      (case (Classes.canonicalSourceClasses Set.empty [] [forgedCheckedForallClass] [],
+             Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [forgedCheckedForallClass] [] (SConstructor "()"))) of {
+        (Left _, Left _) -> True;
+        _ -> False
+      });
+    check "imported external value signature with recorded SBottom forall is rejected while explicit * -> * passes"
+      (let {
+        forgedExt = SForall Flexible "g" SBottom (SArrow (STypeApp (STVar "g") (SCon "Int" [])) (SCon "Int" []));
+        validExt = SForall Flexible "g" (SBottomKind starToStar) (SArrow (STypeApp (STVar "g") (SCon "Int" [])) (SCon "Int" []))
+      } in case (Classes.lowerSeparateClasses (M.singleton "ext" forgedExt) [] (SClassProgram [] [legacyStarClass] [] (SConstructor "()")),
+                 Classes.lowerSeparateClasses (M.singleton "ext" validExt) [] (SClassProgram [] [legacyStarClass] [] (SConstructor "()"))) of {
+        (Left msg, Right _) -> Runner.contains "a type of kind * cannot be applied" msg;
+        _ -> False
+      });
+    wideMethodCls <- recursiveRight "10000 distinct all-Star implicit method variables sort stack-safely"
+      (Kinding.inferMethodImplicitKinds emptyDataEnv (M.singleton "WideImp" [Star]) (buildWideImplicitClass 10000));
+    check "10000 all-Star implicit method variables are quantified in strictly ascending order"
+      (case wideMethodCls of {
+        SClassDecl "WideImp" _ [] [("wideOp", mty)] ->
+          case checkStrictlyAscendingForalls mty of { (cnt, ok) -> cnt == 10000 && ok };
+        _ -> False
+      });
+    let {
+      wideTEnv = Data.withKinds [("WideT", buildDeepKind 10000)];
+      wideInstArgs = [SCon "WideT" (map (\i -> STVar ("z" ++ pad5 i)) (reverse (range 1 10000)))]
+    };
+    wideInstRes <- recursiveRight "10000 distinct instance variables sort stack-safely in inferInstanceHeadKinds"
+      (Kinding.inferInstanceHeadKinds wideTEnv (M.singleton "WideC" [Star]) [] "WideC" wideInstArgs);
+    check "10000 instance variables are returned in strictly ascending order"
+      (case wideInstRes of {
+        (vs, _) -> case checkStrictlyAscendingNames (map fst vs) of { (cnt, ok) -> cnt == 10000 && ok }
+      });
+    fibClasses <- recursiveRight "30-level Fibonacci superclass DAG validates in linear time"
+      (Classes.canonicalSourceClasses Set.empty [] [] (buildFibSuperclasses 30));
+    chainClasses <- recursiveRight "500-deep linear superclass chain validates through canonicalSourceClasses"
+      (Classes.canonicalSourceClasses Set.empty [] [] (buildChainSuperclasses 500));
+    deepCycleCheck <- recursiveRight "20000-deep reversed linear superclass chain is stack-safe in checkSuperclassCycles"
+      (Classes.checkSuperclassCycles (reverse (buildChainSuperclasses 20000)));
+    check "Fibonacci DAG and deep reversed superclass chain checks succeed"
+      (seq deepCycleCheck (length fibClasses == 31 && length chainClasses == 501));
+    legacyInferred <- recursiveRight "legacy all-Star implicit method variables stay sorted b then z"
+      (Kinding.inferMethodImplicitKinds emptyDataEnv (M.singleton "LegacyOrder" [Star]) legacyStarClass);
+    legacyLowered <- recursiveRight "lowerSeparateClasses preserves b then z dictionary layout for all-Star classes"
+      (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [legacyStarClass] [] (SConstructor "()")));
+    check "all-Star implicit method variables keep alphabetical b, z order in both inference and Dict_ layout"
+      (case (legacyInferred, legacyLowered) of {
+        (SClassDecl "LegacyOrder" _ [] [("legacyOp", SForall Flexible "b" SBottom (SForall Flexible "z" SBottom _))],
+         (SProgram [DataDeclK "Dict_LegacyOrder" _ [ConstructorDecl "Make_LegacyOrder" [Quantified "b" Star (Quantified "z" Star _)]]] _, _)) -> True;
+        _ -> False
+      });
+    check "managed method constraints preserve nested q (q (a -> a)), interleaved forall, and single [p, p] without merging while rejecting inner arrow/app/con/bound constraints"
+      (let {
+        p = SPredicate "MLFHasCallStack" [];
+        q = SQualified [p];
+        aa = SArrow (STVar "a") (STVar "a");
+        nestedCls = SClassDecl "C" [("a", Star)] [] [("op", q (q aa))];
+        interleavedCls = SClassDecl "CI" [("a", Star)] [] [("op", q (SForall Flexible "b" SBottom (q (SArrow (STVar "a") (SArrow (STVar "b") (STVar "b"))))))];
+        singleDupCls = SClassDecl "CD" [("a", Star)] [] [("op", SQualified [p, p] aa)];
+        innerArrowCls = SClassDecl "CBad1" [("a", Star)] [] [("op", SArrow (STVar "a") (q (STVar "a")))];
+        outerInnerArrowCls = SClassDecl "CBad2" [("a", Star)] [] [("op", q (SArrow (STVar "a") (q (STVar "a"))))];
+        innerAppCls = SClassDecl "CBad3" [("f", starToStar)] [] [("op", STypeApp (STVar "f") (q (SCon "Int" [])))];
+        innerConCls = SClassDecl "CBad4" [("a", Star)] [] [("op", SCon "Maybe" [q (STVar "a")])];
+        innerBoundCls = SClassDecl "CBad5" [("a", Star)] [] [("op", SForall Flexible "b" (q (STVar "a")) (SArrow (STVar "b") (STVar "a")))];
+        dualIntArityCls = SClassDecl "CDualInt" [("a", Star)] [] [("op", q (SArrow (SCon "Int" [STVar "a"]) (q (STVar "a"))))];
+        dualIOArityCls = SClassDecl "CDualIO" [("a", Star)] [] [("op", q (SArrow (SCon "IO" []) (q (STVar "a"))))];
+        dualBoundQualCls = SClassDecl "CDualBndQ" [("a", Star)] [] [("op", q (SForall Flexible "b" (q (STVar "a")) (SArrow (STVar "b") (q (STVar "a")))))];
+        dualBoundArityCls = SClassDecl "CDualBndA" [("a", Star)] [] [("op", q (SForall Flexible "b" (SCon "Int" [STVar "a"]) (SArrow (STVar "b") (q (STVar "a")))))];
+        buildDeepLeftArrowQual n =
+          let {
+            go i acc = if i <= 0 then acc else go (i - 1) (SArrow acc (STVar "a"))
+          } in q (go n (q (STVar "a")));
+        deepLeftQualCls = SClassDecl "CDeepBad" [("a", Star)] [] [("op", buildDeepLeftArrowQual 20000)];
+        maybeDecl = DataDecl "Maybe" ["x"] [ConstructorDecl "Nothing" [], ConstructorDecl "Just" [Parameter "x"]];
+        twoEvidenceField fld =
+          case fld of {
+            Function (Applied "MLFStackEvidence" []) (Function (Applied "MLFStackEvidence" []) (Function (Parameter "a") (Parameter "a"))) -> True;
+            _ -> False
+          };
+        okNestedHdr =
+          case Classes.canonicalSourceHeaders Set.empty [] [] [] [nestedCls] of {
+            Right ([], [SClassDecl "C" [("a", Star)] [] [("op", SQualified [SPredicate "MLFHasCallStack" []] (SQualified [SPredicate "MLFHasCallStack" []] (SArrow (STVar "a") (STVar "a"))))]]) -> True;
+            _ -> False
+          };
+        okNestedSep =
+          case Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [nestedCls] [] (SConstructor "()")) of {
+            Right (SProgram [DataDeclK "Dict_C" [("a", Star)] [ConstructorDecl "Make_C" [fld]]] _, _) -> twoEvidenceField fld;
+            _ -> False
+          };
+        okInterleaved =
+          case (Classes.canonicalSourceHeaders Set.empty [] [] [] [interleavedCls],
+                Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [interleavedCls] [] (SConstructor "()"))) of {
+            (Right ([], [SClassDecl "CI" [("a", Star)] [] [("op", SQualified [SPredicate "MLFHasCallStack" []] (SForall Flexible "b" SBottom (SQualified [SPredicate "MLFHasCallStack" []] (SArrow (STVar "a") (SArrow (STVar "b") (STVar "b"))))))]]),
+             Right (SProgram [DataDeclK "Dict_CI" [("a", Star)] [ConstructorDecl "Make_CI" [Function (Applied "MLFStackEvidence" []) (Quantified "b" Star (Function (Applied "MLFStackEvidence" []) (Function (Parameter "a") (Function (Parameter "b") (Parameter "b")))))]]] _, _)) -> True;
+            _ -> False
+          };
+        okSingleDupHdr =
+          case Classes.canonicalSourceHeaders Set.empty [] [] [] [singleDupCls] of {
+            Right ([], [SClassDecl "CD" [("a", Star)] [] [("op", SQualified [SPredicate "MLFHasCallStack" [], SPredicate "MLFHasCallStack" []] (SArrow (STVar "a") (STVar "a")))]]) -> True;
+            _ -> False
+          };
+        okSingleDupSep =
+          case Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [singleDupCls] [] (SConstructor "()")) of {
+            Right (SProgram [DataDeclK "Dict_CD" [("a", Star)] [ConstructorDecl "Make_CD" [fld]]] _, _) -> twoEvidenceField fld;
+            _ -> False
+          };
+        rejectsWith needle msgRes =
+          case msgRes of {
+            Left msg -> Runner.contains needle msg;
+            Right _ -> False
+          };
+        rejectsOuter = rejectsWith "managed method constraints must occur outside the method body type";
+        rejectsBound = rejectsWith "class constraints must be translated before kind checking";
+        okBad =
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [innerArrowCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [innerArrowCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [outerInnerArrowCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [outerInnerArrowCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [innerAppCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [innerAppCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [maybeDecl] [innerConCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [maybeDecl] [innerConCls] [] (SConstructor "()"))) &&
+          rejectsBound (Classes.canonicalSourceHeaders Set.empty [] [] [] [innerBoundCls]) &&
+          rejectsBound (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [innerBoundCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [dualIntArityCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [dualIntArityCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [dualIOArityCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [dualIOArityCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [dualBoundQualCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [dualBoundQualCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [dualBoundArityCls]) &&
+          rejectsOuter (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [dualBoundArityCls] [] (SConstructor "()"))) &&
+          rejectsOuter (Classes.canonicalSourceHeaders Set.empty [] [] [] [deepLeftQualCls]) &&
+          rejectsOuter (Kinding.inferMethodImplicitKinds emptyDataEnv (M.singleton "CDeepBad" [Star]) deepLeftQualCls)
+      } in okNestedHdr && okNestedSep && okInterleaved && okSingleDupHdr && okSingleDupSep && okBad);
+    directLower <- recursiveRight "lowerClasses accepts raw unannotated higher-kinded DataDecl directly"
+      (Classes.lowerClasses (SClassProgram [rawHigherData] [] [] (SConstructor "()")));
+    check "lowerClasses infers DataDeclK for raw higher-kinded datatype"
+      (case directLower of {
+        (SProgram [DataDeclK "RawHigher" [("f", kf)] _] _, _) -> Kind.eqKind kf starToStar;
+        _ -> False
+      });
+    check "instance C (Int -> Int) reports class parameter kind mismatch before head-shape error"
+      (let {
+        hkClass = SClassDecl "HK" [("f", starToStar)] [] [("hkOp", SArrow (STypeApp (STVar "f") (SCon "Int" [])) (SCon "Int" []))];
+        badInst = SInstanceDecl [] [] "HK" [SArrow (SCon "Int" []) (SCon "Int" [])] [("hkOp", SLam "x" Nothing (SIntLit 0))]
+      } in case Classes.lowerClasses (SClassProgram [] [hkClass] [badInst] (SConstructor "()")) of {
+        Left msg -> Runner.contains "class parameter kind mismatch" msg;
+        Right _ -> False
+      });
+    headers1 <- recursiveRight "canonicalSourceHeaders infers ReaderT and MonadTrans"
+      (Classes.canonicalSourceHeaders Set.empty [] [] [readerTDecl] [monadTransDecl]);
+    headers2 <- recursiveRight "canonicalSourceHeaders is idempotent on inferred higher-kinded headers"
+      (case headers1 of {
+        (ds1, cs1) -> Classes.canonicalSourceHeaders Set.empty [] [] ds1 cs1
+      });
+    check "canonicalSourceHeaders infers exact kinds and preserves idempotence"
+      (case (headers1, headers2) of {
+        (([DataDeclK "ReaderT" rParams _], [c1@(SClassDecl "MonadTrans" [("t", kt)] [] [("lift", SArrow _ _)])]),
+         ([DataDeclK "ReaderT" rParams2 _], [c2])) ->
+          Kind.eqKind (foldr (\(_, k) acc -> KArrow k acc) Star rParams) readerKind &&
+          Kind.eqKind (foldr (\(_, k) acc -> KArrow k acc) Star rParams2) readerKind &&
+          Kind.eqKind kt transKind &&
+          frontendEqualClass c1 c2;
+        _ -> False
+      });
+    inferredTrans <- recursiveRight "inferMethodImplicitKinds preserves first-occurrence order and higher kind"
+      (case headers1 of {
+        (ds1, [c1]) ->
+          case Data.validateDeclarations ds1 of {
+            Left err -> Left err;
+            Right dEnv ->
+              Kinding.inferMethodImplicitKinds dEnv (M.singleton "MonadTrans" [transKind]) c1
+          };
+        _ -> Left "unexpected canonicalSourceHeaders shape"
+      });
+    check "inferMethodImplicitKinds binds m :: * -> * before a :: * on MonadTrans.lift"
+      (case inferredTrans of {
+        SClassDecl "MonadTrans" [("t", kt)] []
+          [("lift", SForall Flexible "m" (SBottomKind km) (SForall Flexible "a" SBottom _))] ->
+          Kind.eqKind kt transKind && Kind.eqKind km starToStar;
+        _ -> False
+      });
+    let {
+      baseMod =
+        "-- mlf:syntax mlf-haskell-v1\n" ++
+        "module BaseM where\n" ++
+        "data Identity a = Identity a\n" ++
+        "runIdentity (Identity x) = x\n" ++
+        "newtype ReaderT r m a = ReaderT { runReaderT :: r -> m a }\n" ++
+        "newtype StateT s m a = StateT { runStateT :: s -> m (a, s) }\n" ++
+        "class Monad m => MonadState s m where\n" ++
+        "  get :: m s\n" ++
+        "  put :: s -> m ()\n" ++
+        "  state :: (s -> (a, s)) -> m a\n" ++
+        "  state f = do\n" ++
+        "    s <- get\n" ++
+        "    case f s of\n" ++
+        "      (a, s') -> do\n" ++
+        "        put s'\n" ++
+        "        return a\n" ++
+        "class MonadTrans t where\n" ++
+        "  lift :: m a -> t m a\n" ++
+        "instance Functor Identity where\n" ++
+        "  fmap f (Identity x) = Identity (f x)\n" ++
+        "instance Applicative Identity where\n" ++
+        "  pure x = Identity x\n" ++
+        "  Identity f <*> Identity x = Identity (f x)\n" ++
+        "instance Monad Identity where\n" ++
+        "  Identity x >>= f = f x\n" ++
+        "instance Functor m => Functor (ReaderT r m) where\n" ++
+        "  fmap f (ReaderT g) = ReaderT (\\r -> fmap f (g r))\n" ++
+        "instance Applicative m => Applicative (ReaderT r m) where\n" ++
+        "  pure x = ReaderT (\\_ -> pure x)\n" ++
+        "  ReaderT ff <*> ReaderT fx = ReaderT (\\r -> ff r <*> fx r)\n" ++
+        "instance Monad m => Monad (ReaderT r m) where\n" ++
+        "  ReaderT g >>= k = ReaderT (\\r -> g r >>= (\\a -> runReaderT (k a) r))\n" ++
+        "instance MonadTrans (ReaderT r) where\n" ++
+        "  lift ma = ReaderT (\\_ -> ma)\n" ++
+        "instance Functor m => Functor (StateT s m) where\n" ++
+        "  fmap f (StateT g) = StateT (\\s -> fmap (\\(a, s') -> (f a, s')) (g s))\n" ++
+        "instance Monad m => Applicative (StateT s m) where\n" ++
+        "  pure a = StateT (\\s -> return (a, s))\n" ++
+        "  StateT ff <*> StateT fx = StateT (\\s -> ff s >>= (\\(f, s1) -> fx s1 >>= (\\(x, s2) -> return (f x, s2))))\n" ++
+        "instance Monad m => Monad (StateT s m) where\n" ++
+        "  StateT g >>= k = StateT (\\s -> g s >>= (\\(a, s1) -> runStateT (k a) s1))\n" ++
+        "instance Monad m => MonadState s (StateT s m) where\n" ++
+        "  get = StateT (\\s -> return (s, s))\n" ++
+        "  put s = StateT (\\_ -> return ((), s))\n";
+      mainMod =
+        "-- mlf:syntax mlf-haskell-v1\n" ++
+        "module Main where\n" ++
+        "import BaseM\n" ++
+        "instance MonadState s m => MonadState s (ReaderT r m) where\n" ++
+        "  get = lift get\n" ++
+        "  put s = lift (put s)\n" ++
+        "mapReaderT :: forall m n r a b. (m a -> n b) -> ReaderT r m a -> ReaderT r n b\n" ++
+        "mapReaderT f (ReaderT g) = ReaderT (\\r -> f (g r))\n" ++
+        "ask :: forall m r. Monad m => ReaderT r m r\n" ++
+        "ask = ReaderT (\\r -> return r)\n" ++
+        "prog :: ReaderT Int (StateT Int Identity) Int\n" ++
+        "prog = do\n" ++
+        "  r <- ask\n" ++
+        "  s <- get\n" ++
+        "  put (s + r)\n" ++
+        "  s2 <- state (\\cur -> (cur * 2, cur + 1))\n" ++
+        "  return (s2 + r)\n" ++
+        "main = case runIdentity (runStateT (runReaderT prog 10) 5) of\n" ++
+        "  (res, st) -> res + st\n"
+    };
+    crossMod <- C.compileModulesWithPrelude ImplicitPrelude (M.singleton "BaseM" ("BaseM.emlf", baseMod)) "Main.emlf" mainMod;
+    compiled <- recursiveRight "cross-module higher-kinded inference compiles and checks"
+      (case crossMod of {
+        Left err -> Left (C.diagnostic err);
+        Right res -> Right res
+      });
+    check "cross-module higher-kinded transformer program has Int type"
+      (XT.alphaEq (C.inferredType compiled) recursiveInt);
+    evaluated <- recursiveRight "cross-module higher-kinded transformer program evaluates to 56"
+      (case Runtime.prepare False (C.compiledTerm compiled) of {
+        Left err -> Left err;
+        Right (env, _) ->
+          case Runtime.evaluate env (Runtime.REnv M.empty) (X.erase (C.compiledTerm compiled)) of {
+            Left err -> Left err;
+            Right (Runtime.RInteger n) -> if n == 56 then Right () else Left ("expected 56, got " ++ showInt n);
+            Right _ -> Left "unexpected non-integer evaluation result"
+          }
+      });
+    seq evaluated (ioReturn ())
+  };
   frontendRepairChecks :: IO ();
   frontendRepairChecks = do {
     frontendRepairSignatureChecks;
     frontendRepairFieldChecks;
     frontendRepairSourceClassChecks;
+    frontendKindInferenceChecks;
     putStrLn "shared frontend: declaration provenance and declared forall field checks passed"
   };
   recursiveInferenceChecks :: IO ();
