@@ -583,13 +583,15 @@ activeTargetFor directTarget path expected = do
 headerProof :: (String, Artifact.CrateInterface) -> IO (String, Either String String)
 headerProof = headerProofWith M.empty
 
-headerProofWith headers (path, admitted) = do
+headerProofWith headers = headerProofUsing (Artifact.decodeInterfaceSnapshot headers)
+
+headerProofUsing decode (path, admitted) = do
   raw <- Storage.readRaw path
   result <- case raw of
     Left message -> ioReturn (Left message)
     Right bytes -> do
       digest <- byteArrayDigest bytes
-      decoded <- Artifact.decodeInterfaceSnapshot headers path bytes
+      decoded <- decode path bytes
       ioReturn
         ( S.bindEither
             decoded
@@ -757,7 +759,15 @@ readPinnedPlanWith = readPinnedPlanFor Nothing
 
 readPinnedPlanFor = readPinnedPlanGuarded (\_ -> ioReturn ())
 
-readPinnedPlanGuarded protect directTarget headers path digest target rows = do
+readPinnedPlanGuarded protect directTarget headers =
+  readPinnedPlanUsing protect directTarget pinnedFiles (Artifact.decodeInterfaceSnapshot headers)
+
+pinnedFiles fields row =
+  S.mapMaybe
+    (\field -> S.either (\_ -> Nothing) (S.compose Just S.fst) (filePin (J.get field row)))
+    fields
+
+readPinnedPlanUsing protect directTarget inputs decode path digest target rows = do
   plan <- pinnedJson path digest
   let graph = Artifact.interfaceMap (S.map S.snd rows)
       parse value = do
@@ -774,15 +784,14 @@ readPinnedPlanGuarded protect directTarget headers path digest target rows = do
     Right (targetHash, providers) -> do
       current <- activeTargetFor directTarget target targetHash
       let admit = do
-            let paths (_, row) =
-                  S.mapMaybe
-                    (\field -> S.either (\_ -> Nothing) (S.compose Just S.fst) (filePin (J.get field row)))
-                    ["contract", "object", "unfoldings", "checked"]
+            let fields :: [String]
+                fields = ["contract", "object", "unfoldings", "checked"]
+                paths (_, row) = inputs fields row
             protect (S.concatMap paths providers)
             let owners = S.filter (\owner -> M.member compareString owner graph) (S.map S.fst providers)
                 required = S.bindEither current (\_ -> Artifact.dependencyClosure graph [] [] owners)
                 wanted = Set.fromList compareString (S.either (\_ -> []) (S.map Artifact.crateId) required)
-            proofs <- S.mapM (headerProofWith headers) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
+            proofs <- S.mapM (headerProofUsing decode) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
             admitted <- S.mapM (readProvider directTarget current graph (M.fromList compareString proofs)) providers
             ioReturn (Right admitted)
       -- Legacy LLVM requests may fall back to checked dependencies when a

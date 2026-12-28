@@ -33,7 +33,6 @@ import qualified Bootstrap.SourceEquality as Equality
 import qualified Bootstrap.Set as Set
 import Bootstrap.Std
 import Bootstrap.Types
-import qualified Bootstrap.X.Check as Check
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
 import MLF.Primitive
@@ -230,7 +229,7 @@ meter (Source (Index imports _ vectors _ groups) layouts types sizes) initial = 
 -- Only earlier definitions can supply parameters. Recursive peers enter
 -- through the group's own declaration spine, never as free parameters.
 replay :: (O.Owner -> G.Root -> Bool) -> Index -> [DataDecl] -> [(Int,(G.Root,String,XType,XTerm))] ->
-          [(String,XType)] -> Either String Final.Projection
+          [(String,XType)] -> Either String (Final.Projection,[Open.Fragment])
 replay permitted (Index _ _ vectors remote groups) layouts local supplied = do
   let definitions = I.fromList local
       count = I.size definitions
@@ -251,7 +250,7 @@ replay permitted (Index _ _ vectors remote groups) layouts local supplied = do
       dictionary = I.fromList (mapIndexed (\i d -> (i,Checked.declarationCheck d)) layouts)
       context ids = do
         ds <- traverseEither (item dictionary) ids
-        mapEither fst (Checked.selectedContext ds)
+        Open.environmentFromChecks ds
       parameter owners (n,i) = do
         (root,name,t) <- target i
         case root of
@@ -263,7 +262,7 @@ replay permitted (Index _ _ vectors remote groups) layouts local supplied = do
         (_,name,t,rhs) <- item definitions i
         ensure (eqString name (X.nameHint n)) "artifact original binder"
         Right (n,t,rhs)
-      check contexts (start,result) (Group recursive i ps bs) = do
+      check contexts (start,result,fragments) (Group recursive i ps bs) = do
         env <- item contexts i
         let slots = mapIndexed (\j n -> (start + j,n)) bs
             ids = map snd ps
@@ -276,20 +275,15 @@ replay permitted (Index _ _ vectors remote groups) layouts local supplied = do
           else case defs of
             [(binder,_,rhs)] -> Right (XLet binder rhs unitTerm)
             _ -> Left "artifact plain group"
-        -- Same scope and diagnostic order as Open.check. Only the binding
-        -- result is needed here, never a serialized open fragment.
-        let scope = M.fromList X.compareName parameters
-        ensure (M.size scope == length parameters) "duplicate open-fragment parameter"
-        foldEither (\() (_,t) -> Check.termType env M.empty t) () parameters
-        answer <- Check.inferDeclarationSpine env (XEnv M.empty scope) term
-        bindings <- snd answer
+        fragment <- Open.check env parameters term
         original <- Final.split signature
-          (Final.Input env parameters term bindings
+          (Final.Input (Open.dataEnvironment env) parameters term (Open.bindings fragment)
             (map (compose V.fromInt fst) slots) (map V.fromInt ids))
         let next = start + length bs
-        seq next (Right (next,original : result))
+        seq next (Right (next,original : result,fragment : fragments))
   ensure (count == length local && length remote == length supplied) "artifact index coverage"
   envs <- traverseEither context vectors
-  (total,results) <- foldEither (check (I.fromList (mapIndexed (,) envs))) (0,[]) groups
+  (total,results,fragments) <- foldEither (check (I.fromList (mapIndexed (,) envs))) (0,[],[]) groups
   ensure (total == count) "artifact index coverage"
-  Final.project locate (reverse results)
+  projection <- Final.project locate (reverse results)
+  Right (projection,reverse fragments)

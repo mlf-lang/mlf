@@ -136,6 +136,7 @@ isCheckedValueOption option =
       "--cache",
       "--object",
       "--interface",
+      "--installed",
       "--target",
       "--object-context",
       "--plan"
@@ -345,6 +346,9 @@ compileCrateLLVMInSession cliNoInc steps verifyAll file prefix emission = do
         printChunks
 
 emitInterfaceStage arguments = case arguments of
+  [file, "--installed", plan] -> ioBind (PlanBuild.installedLLVM plan file "") printChunks
+  [file, "--installed", plan, "--native-request", request] ->
+    ioBind (PlanBuild.installedNative NativeCommand.installedProgram file plan request "" Nothing) printChunks
   [file, "--native-request", request] -> do
     (plan, report) <- NativeCommand.programRequest request
     ioBind (NativeCommand.emitFile plan report file) printChunks
@@ -390,6 +394,12 @@ emitLibraryStage noIncremental arguments = case stripNoIncremental noIncremental
       emitCheckedLibrary cliNoInc spec prefix request Nothing
     [spec, "-o", prefix, "--native-request", request, "--closure-report", report] ->
       emitCheckedLibrary cliNoInc spec prefix request (Just report)
+    [file, "--installed", plan, "--native-request", request] ->
+      if cliNoInc
+        then fatal crateUsage
+        else do
+          _ <- ioBind (CrateSession.resolveIncrementalMode False False) requireResult
+          ioBind (PlanBuild.installedNative NativeCommand.installedLibrary file plan request "" Nothing) printChunks
     [file, "--native-request", request] ->
       if cliNoInc
         then fatal crateUsage
@@ -959,6 +969,8 @@ crateUsage =
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--no-incremental] [--codegen-cache DIR --query-report FILE]\n"
     ++ "  emlf build --emit checked-artifacts --no-incremental [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
+    ++ "  emlf build --emit llvm|object [--object PATH] --interface FILE.mlfci --installed PLAN [--native-request FILE]\n"
+    ++ "  emlf build --emit library-llvm|library-object [--object PATH] FILE.mlfci --installed PLAN --native-request FILE\n"
     ++ "  emlf build --emit checked|llvm --steps PLAN SPEC -o PREFIX [--no-incremental]\n"
     ++ "  (Set MLF_INCREMENTAL=0 or pass --no-incremental to bypass incremental query caches; CLI flags override MLF_INCREMENTAL.)\n"
     ++ "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n"

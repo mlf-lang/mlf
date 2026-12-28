@@ -10,14 +10,18 @@
 
 module Package.Build where
 
+import qualified Bootstrap.ArtifactGraph as Graph
+import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as Codegen
+import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.NCG.Target as Target
+import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import MLF.Primitive
@@ -2816,6 +2820,52 @@ objectEvidence b result owner library emitted contract extra = do
               (J.items extra)
           )
   ioReturn (if eqString emitted "" || S.not direct then proof else J.set "emitted_path" (J.str emitted) proof)
+
+-- A caller-selected installation, independent of source files, query
+-- receipts and build caches. The resolver lists children before parents.
+-- The last package must be the independently requested metadata path.
+data Installation = Installation
+  (Map String Artifact.PublishedMetadata)
+  [(String,Artifact.CrateInterface)]
+  (Map String (String,Artifact.CrateObject))
+  [Artifact.CrateObject]
+  Artifact.CrateObject
+
+installedClosure witness plan root = Pair.attempt (do
+  let row text = do
+        fields <- Separate.unpack text
+        case fields of
+          [record,file,pin] -> do
+            item <- Graph.installed record
+            Right (item,file,pin)
+          _ -> Left "invalid installed object record"
+      decode raw = do
+        fields <- Separate.unpack raw
+        case fields of
+          ["MLF-CRATE-LINK-1",records] -> do
+            items <- Separate.unpack records
+            S.traverseEither row items
+          _ -> Left "invalid installed link plan"
+  contents <- readFile plan
+  inputs <- Pair.need (decode contents)
+  rows <- Session.loadInstalledObjects witness root inputs >>= Pair.need
+  let metadata (path,bytes,object) = (path,Artifact.PublishedMetadata bytes (Right (Artifact.objectInterface object)))
+      address (path,_,object) = (path,Artifact.objectInterface object)
+      body ((_,_,object),(_,path,pin)) = (path,(pin,object))
+      objects = S.map (\(_,_,object) -> object) rows
+  result <- Pair.need (case S.reverse objects of
+    [] -> Left "empty installed closure"
+    object : _ -> Right object)
+  ioReturn (Installation (Map.fromList compareString (S.map metadata rows)) (S.map address rows)
+    (Map.fromList compareString (S.map body (S.zip rows inputs))) objects result))
+
+installationFiles (Installation _ rows _ _ _) =
+  S.concatMap (\(path,_) -> [path,Artifact.objectPath path]) rows
+
+linkInstallation (Installation _ rows _ objects root) = do
+  let ifaces = S.map S.snd rows
+  checked <- Artifact.linkCheckedObjects objects (Artifact.crateId (Artifact.objectInterface root))
+  Right (checked,Codegen.closureStrictRows ifaces,Codegen.closureNewtypeRows ifaces)
 
 -- The producer and receipt verifier must agree on the exact ordering and
 -- encoding of the scheduled sources and predecessor artifacts. Neither path
