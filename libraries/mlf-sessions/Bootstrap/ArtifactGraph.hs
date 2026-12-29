@@ -274,11 +274,12 @@ inputIdentity name dependencies (Inputs _ _ _ projection scopes blocks _ _ _) =
 stepProviders paths rows = do
   let owners ((iface,_),_,_) = map (\who -> (who,Artifact.crateId iface)) (Artifact.crateModules iface)
       names = M.fromList compareString (concatMap owners rows)
-      packageOf e = case M.lookup compareString (Modules.owner e) names of
-        Just pkg -> Right pkg
-        Nothing -> if Artifact.isPrimitiveEntity e
+      packageOf e =
+        if Artifact.isPrimitiveEntity e
           then Right Artifact.builtinCrateIdentity
-          else Left "missing artifact export owner"
+          else case M.lookup compareString (Modules.owner e) names of
+            Just pkg -> Right pkg
+            Nothing -> Left "missing artifact export owner"
       supply (pair@(iface,_),row@(AM.Dependency pkg _ _ actual),prior) = do
         ensure (eqString pkg (Artifact.crateId iface)) "artifact provider identity"
         access <- case prior of
@@ -814,7 +815,7 @@ loadInstalled budget witness retain objects inputs = AP.attempt (do
 -- A trusted resolver pin identifies the declaration and public surface
 -- claimed by this package. It cannot testify to the deleted source or to
 -- the implementation. Recheck the declarations and every forwarding edge.
-interfaceOnly direct providers metadata@(AP.Metadata pkg _ (AM.Edges _ reach _) _ views) = do
+interfaceOnly direct providers metadata@(AP.Metadata pkg _ (AM.Edges _ reach entry) _ views) = do
   let local = concatMap own views
       own (AM.Surface owner ports _) =
         mapMaybe (\(port,t) ->
@@ -873,8 +874,16 @@ interfaceOnly direct providers metadata@(AP.Metadata pkg _ (AM.Edges _ reach _) 
           sameContract contract t
       localRole _ roles () (symbol,_) =
         ensure (Set.member AO.compareSymbol symbol roles) "unexpected artifact support"
-      surface view (AM.Surface owner@(AO.Owner _ who) ports dc) = do
-        ensure (not (eqString who "Prelude")) "reserved artifact module"
+      surface view (AM.Surface owner@(AO.Owner ownerPkg who) ports dc) = do
+        let empty = case dc of
+              AD.Declarations [] [] [] [] front -> Modules.isEmptyFrontendMetadata front
+              _ -> False
+            forwarded (port, _) = AO.compareOwner owner (AO.origin (symbolOf port)) /= 0
+        ensure
+          ( not (eqString who "Prelude")
+              || (Artifact.isAuthorizedBaseLibraryIdentity ownerPkg && isNothing entry && empty && all forwarded ports)
+          )
+          "reserved artifact module"
         AO.validatePorts owner ports
         foldEither (permission view owner) () ports
         declarations view owner dc ports known
@@ -899,7 +908,7 @@ declarations view owner@(AO.Owner pkg who) (AD.Declarations ds cs heads _ front)
   let decode = original pkg
       owned prefix name = do
         e <- decode prefix name
-        ensure (eqString who (Modules.owner e)) "artifact declaration owner"
+        ensure (eqString who (Modules.supplyingModule e)) "artifact declaration owner"
         Right e
       datum d = do
         e <- owned "Module_c1_" (D.datatypeName d)
@@ -1032,7 +1041,7 @@ groundExports sites exports = do
               then Just supplier else Nothing
             sources = mapMaybe selected (M.findWithDefault compareString [] who sites)
             link table source = M.insertWith cmp append (source,e) [claim] table
-         in if eqString who (Modules.owner e) || any (\n -> M.notMember compareString n sites) sources
+         in if eqString who (Modules.supplyingModule e) || any (\n -> M.notMember compareString n sites) sources
               then (claim : seeds,edges)
               else let more = foldlStrict link edges sources
                     in seq more (seeds,more)
@@ -1060,7 +1069,7 @@ objectScopes namespaces providers view imports = do
       all = view : providers
       owners = M.fromList compareString (concatMap (\iface -> map (\n -> (n,Artifact.crateId iface))
                     (Artifact.crateModules iface)) all)
-      origin e = M.findWithDefault compareString pkg (Modules.owner e) owners
+      origin e = Artifact.entityPackage pkg owners e
       names = map fst imports
       expected = Artifact.crateImports view
       edge (who,rows) = (who,Set.fromList compareString (map fst rows))
@@ -1116,8 +1125,11 @@ objectLayouts view providers views keys = do
 -- local value members precede non-binding entries in definition order.
 -- Check the entry against its separate CI contract, never against a
 -- guessed or externally visible name in another module.
-objectDefinitions pkg entry names (AM.Part (AO.Block who@(AO.Owner owner moduleName) members) _ rows) = do
-  let value member = case member of
+objectDefinitions pkg entry names (AM.Part (AO.Block who@(AO.Owner owner moduleName) members) dc rows) = do
+  let emptyPrelude = case dc of
+        AD.Declarations [] [] [] [] front -> Modules.isEmptyFrontendMetadata front
+        _ -> False
+      value member = case member of
         AO.Shared sym _ -> AO.hasBinding sym
         _ -> True
       declarations = filter value members
@@ -1138,6 +1150,11 @@ objectDefinitions pkg entry names (AM.Part (AO.Block who@(AO.Owner owner moduleN
       increasing items = case items of
         (i,_) : more@((j,_) : _) -> i < j && increasing more
         _ -> True
+  ensure
+    ( not (eqString moduleName "Prelude")
+        || (Artifact.isAuthorizedBaseLibraryIdentity pkg && isNothing entry && null members && null rows && emptyPrelude)
+    )
+    "reserved artifact module"
   ensure (eqString owner pkg && length declarations == length rows && increasing rows)
     "artifact module definition order"
   traverseEither add (zip declarations rows)

@@ -1,0 +1,11 @@
+-- mlf:syntax mlf-haskell-v1
+module Main where
+import Prelude
+import Control.Exception (try, ioeGetErrorString)
+
+main :: IO ()
+main = do
+  r <- try (interact id)
+  case r of
+    Left e -> putStrLn (ioeGetErrorString e)
+    Right _ -> return ()

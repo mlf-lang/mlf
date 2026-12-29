@@ -1,0 +1,26 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Tuple
+  ( fst,
+    snd,
+    curry,
+    uncurry,
+    swap
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+fst :: forall a b. (a, b) -> a
+fst (x, _) = x
+
+snd :: forall a b. (a, b) -> b
+snd (_, y) = y
+
+curry :: forall a b c. ((a, b) -> c) -> a -> b -> c
+curry f x y = f (x, y)
+
+uncurry :: forall a b c. (a -> b -> c) -> (a, b) -> c
+uncurry f (x, y) = f x y
+
+swap :: forall a b. (a, b) -> (b, a)
+swap (x, y) = (y, x)

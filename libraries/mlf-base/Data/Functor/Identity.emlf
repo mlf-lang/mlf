@@ -1,0 +1,52 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Functor.Identity
+  ( Identity (..)
+  )
+where
+
+import Control.Applicative (Applicative (..))
+import Control.Monad (Monad (..))
+import Control.Monad.Fix (MonadFix (..), fix)
+import Control.Monad.Zip (MonadZip (..))
+import Data.Foldable (Foldable (..))
+import Data.Functor (Functor (..))
+import Data.Monoid (Monoid (..))
+import Data.Semigroup (Semigroup (..))
+import Data.Traversable (Traversable (..))
+import MLF.Base.ReadShow (Read (..), readRecord)
+import MLF.Primitive (Bool (..), Eq (..), Ord (..), Ordering (..), Show (..))
+
+newtype Identity a = Identity { runIdentity :: a } deriving (Eq, Ord, Show)
+
+instance Read a => Read (Identity a) where
+  readsPrec = readRecord "Identity" "runIdentity" Identity
+
+instance Semigroup a => Semigroup (Identity a) where
+  Identity a <> Identity b = Identity (a <> b)
+
+instance Monoid a => Monoid (Identity a) where
+  mempty = Identity mempty
+
+instance Functor Identity where
+  fmap f (Identity x) = Identity (f x)
+
+instance Applicative Identity where
+  pure = Identity
+  Identity f <*> Identity x = Identity (f x)
+
+instance Monad Identity where
+  Identity x >>= k = k x
+
+instance MonadFix Identity where
+  mfix f = Identity (fix (\x -> runIdentity (f x)))
+
+instance MonadZip Identity where
+  mzipWith f (Identity a) (Identity b) = Identity (f a b)
+
+instance Foldable Identity where
+  foldr f z (Identity x) = f x z
+  null _ = False
+  length _ = 1
+
+instance Traversable Identity where
+  traverseWith pureF apF f (Identity x) = apF (pureF Identity) (f x)

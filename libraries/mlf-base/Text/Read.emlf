@@ -1,0 +1,25 @@
+-- mlf:syntax mlf-haskell-v1
+module Text.Read
+  ( Read (..),
+    ReadS,
+    reads,
+    read,
+    readParen,
+    lex,
+    readMaybe,
+    readEither
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+import MLF.Base.ReadShow
+  ( Read (..),
+    ReadS,
+    lex,
+    read,
+    readEither,
+    readMaybe,
+    readParen,
+    reads
+  )

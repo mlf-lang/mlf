@@ -170,6 +170,8 @@ linkedInt label path = do
 withoutEntry spec = case spec of
   C.CrateSpec identity _ mode sources deps cache prelude ->
     C.CrateSpec identity "" mode sources deps (B.v_concatString cache "-library") prelude
+  C.AuthorizedBaseLibrary inner ->
+    C.AuthorizedBaseLibrary (withoutEntry inner)
 
 linkedLibrary label path expectedLayouts = do
   checked <- A.linkCheckedFile path >>= right (label ++ " exact library link")
@@ -435,9 +437,12 @@ producerChecks check selected base builtinPath savedBuiltin = do
   when (maybe True producerReplayCase selected) $ do
     -- Repeat in a second empty cache with the same crate identity, instead
     -- of forcing a retired lowering route that current source cannot select.
-    let replaySpec = case producerSpec of
+    let withReplay spec = case spec of
           C.CrateSpec identity entry mode sources deps cache prelude ->
             C.CrateSpec identity entry mode sources deps (B.v_concatString cache "-replay") prelude
+          C.AuthorizedBaseLibrary inner ->
+            C.AuthorizedBaseLibrary (withReplay inner)
+        replaySpec = withReplay producerSpec
     (replay,coldReplay,replayBytes) <- compile base "Producer-replay" replaySpec producerImports producerSources
     (replayWarm,warmReplay,replayWarmBytes) <- compile base "Producer-replay" replaySpec producerImports producerSources
     check "independent file-session replay is cold then warm"

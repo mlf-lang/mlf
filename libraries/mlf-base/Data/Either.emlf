@@ -1,0 +1,102 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Either
+  ( Either (..),
+    either,
+    lefts,
+    rights,
+    isLeft,
+    isRight,
+    fromLeft,
+    fromRight,
+    partitionEithers
+  )
+where
+
+import MLF.Primitive
+  ( Applicative (..),
+    Bool (..),
+    Eq (..),
+    Functor (..),
+    Monad (..),
+    Ord (..),
+    Ordering (..),
+    Show (..)
+  )
+
+data Either a b = Left a | Right b deriving (Eq, Ord, Show)
+
+instance Functor (Either e) where
+  fmap f e =
+    case e of
+      Left l -> Left l
+      Right r -> Right (f r)
+
+instance Applicative (Either e) where
+  pure = Right
+  ef <*> ex =
+    case ef of
+      Left l -> Left l
+      Right f ->
+        case ex of
+          Left l -> Left l
+          Right x -> Right (f x)
+
+instance Monad (Either e) where
+  e >>= k =
+    case e of
+      Left l -> Left l
+      Right r -> k r
+
+either :: forall a c b. (a -> c) -> (b -> c) -> Either a b -> c
+either fl fr e =
+  case e of
+    Left l -> fl l
+    Right r -> fr r
+
+lefts :: forall a b. [Either a b] -> [a]
+lefts es =
+  case es of
+    [] -> []
+    Left l : rest -> l : lefts rest
+    Right _ : rest -> lefts rest
+
+rights :: forall a b. [Either a b] -> [b]
+rights es =
+  case es of
+    [] -> []
+    Left _ : rest -> rights rest
+    Right r : rest -> r : rights rest
+
+isLeft :: forall a b. Either a b -> Bool
+isLeft e =
+  case e of
+    Left _ -> True
+    Right _ -> False
+
+isRight :: forall a b. Either a b -> Bool
+isRight e =
+  case e of
+    Left _ -> False
+    Right _ -> True
+
+fromLeft :: forall a b. a -> Either a b -> a
+fromLeft d e =
+  case e of
+    Left l -> l
+    Right _ -> d
+
+fromRight :: forall a b. b -> Either a b -> b
+fromRight d e =
+  case e of
+    Left _ -> d
+    Right r -> r
+
+partitionEithers :: forall a b. [Either a b] -> ([a], [b])
+partitionEithers es =
+  case es of
+    [] -> ([], [])
+    x : rest ->
+      let ~(ls, rs) = partitionEithers rest
+       in case x of
+            Left l -> (l : ls, rs)
+            Right r -> (ls, r : rs)

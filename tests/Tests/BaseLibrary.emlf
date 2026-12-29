@@ -1,0 +1,726 @@
+-- mlf:syntax mlf-haskell-v1
+module Tests.BaseLibrary (cases, runAll) where
+
+import Bootstrap.Types
+import qualified Bootstrap.Crate as Crate
+import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.NCG.Target as Target
+import qualified Bootstrap.Separate as Separate
+import MLF.Primitive
+import qualified Bootstrap.Std as S
+import qualified Package.Json as J
+import qualified Package.OS as O
+import qualified Test.Case as C
+import qualified Tests.Basic as H
+
+resolveRepoRoot :: IO String
+resolveRepoRoot = do
+  configured <- getEnv "MLF_TEST_SOURCE_ROOT"
+  if stringLength configured > 0
+    then canonicalPath configured
+    else do
+      hereHasBase <- fileExists "libraries/mlf-base/mlf-package.json"
+      if hereHasBase
+        then canonicalPath "."
+        else do
+          parentHasBase <- fileExists "../libraries/mlf-base/mlf-package.json"
+          if parentHasBase
+            then canonicalPath ".."
+            else O.fatal "cannot locate repository root containing libraries/mlf-base/mlf-package.json"
+
+withBaseScratch :: forall a. (String -> IO a) -> IO a
+withBaseScratch action = do
+  work <- getEnv "MLF_TEST_WORK"
+  if stringLength work > 0
+    then H.withScratch action
+    else do
+      repoRoot <- resolveRepoRoot
+      let fallback = repoRoot ++ "/.mlf-build/base-library-work"
+      O.mkdir fallback
+      setEnv "MLF_TEST_WORK" fallback
+      H.withScratch action
+
+resolveTool :: String -> [String] -> String -> IO String
+resolveTool envVar fallbacks defaultName = do
+  configured <- getEnv envVar
+  if stringLength configured > 0
+    then canonicalPath configured
+    else
+      let probe xs = case xs of
+            [] -> ioReturn defaultName
+            candidate : rest -> do
+              exists <- fileExists candidate
+              if exists then canonicalPath candidate else probe rest
+       in probe fallbacks
+
+resolveToolchain :: String -> IO (String, String)
+resolveToolchain repoRoot = do
+  compiler <-
+    resolveTool
+      "MLF_BOOTSTRAP_COMPILER"
+      [ repoRoot ++ "/.mlf-build/stage0-opt/bin/emlf",
+        repoRoot ++ "/.mlf-build/stage0/bin/emlf"
+      ]
+      "emlf"
+  manager <-
+    resolveTool
+      "MLF_PACKAGE_MANAGER"
+      [ repoRoot ++ "/.mlf-build/stage0-opt/bin/mlfpkg",
+        repoRoot ++ "/.mlf-build/stage0/bin/mlfpkg"
+      ]
+      "mlfpkg"
+  ioReturn (compiler, manager)
+
+requireHostNcg :: String -> String -> J.Json -> IO Bool
+requireHostNcg scratch compiler report = do
+  let tools = J.get "toolchain" report
+      system = J.getText "system" "" tools
+      machine = J.getText "machine" "" tools
+  H.assert (stringLength system > 0 && stringLength machine > 0) "missing host system or architecture"
+  (code, out, err) <- execCapture scratch [compiler, "--help"] (scratch ++ "/help")
+  H.assert (code == 0) ("emlf --help failed: " ++ err)
+  case Target.hostTarget system machine of
+    Just host -> do
+      let capability = Target.targetCapability host
+      H.assert (S.elem eqString capability (O.words out)) ("emlf --help lacks host capability " ++ capability)
+      putStrLn ("required " ++ capability)
+      ioReturn True
+    Nothing -> do
+      putStrLn ("mlf-ncg has no host target for " ++ system ++ "/" ++ machine)
+      ioReturn False
+
+copyFixture repoRoot app name =
+  O.copy (repoRoot ++ "/tests/fixtures/base-library/" ++ name ++ ".emlf") (app ++ "/" ++ name ++ ".emlf")
+
+writeConsumerProject :: String -> String -> IO String
+writeConsumerProject scratch repoRoot = do
+  let app = scratch ++ "/consumer"
+  O.mkdir app
+  let baseRel = repoRoot ++ "/libraries/mlf-base"
+  J.write
+    (app ++ "/mlf-package.json")
+    ( J.Object
+        [ ("format", J.num 1),
+          ("name", J.str "mlf-base-consumer"),
+          ("version", J.str "0.1.0"),
+          ("source-syntax", J.str "mlf-haskell-v1"),
+          ( "dependencies",
+            J.Object
+              [ ("mlf-base", J.Object [("path", J.str baseRel)])
+              ]
+          ),
+          ( "library",
+            J.Object
+              [ ( "modules",
+                  J.Object
+                    [ ("ImplicitSuite", J.str "ImplicitSuite.emlf"),
+                      ("ExplicitSuite", J.str "ExplicitSuite.emlf"),
+                      ("IOCases", J.str "IOCases.emlf")
+                    ]
+                )
+              ]
+          ),
+          ( "executables",
+            J.Object
+              [ ("parity-suite", J.Object [("main", J.str "Main.emlf")]),
+                ("lazy-ok", J.Object [("main", J.str "LazyMain.emlf")]),
+                ("strict-boom", J.Object [("main", J.str "StrictMain.emlf")]),
+                ("evaluate-boom", J.Object [("main", J.str "EvalMain.emlf")]),
+                ("strict-fold", J.Object [("main", J.str "StrictFold.emlf")]),
+                ("const-only", J.Object [("main", J.str "ConstOnly.emlf")]),
+                ("io-lines", J.Object [("main", J.str "LinesMain.emlf")]),
+                ("io-contents", J.Object [("main", J.str "ContentsMain.emlf")]),
+                ("laws", J.Object [("main", J.str "LawMain.emlf")])
+              ]
+          )
+        ]
+    )
+  S.mapM_ (copyFixture repoRoot app) ["IOCases", "EvalMain", "StrictFold", "ConstOnly", "LinesMain", "ContentsMain", "LawMain"]
+  -- ImplicitSuite omits explicit Prelude / MLF.Primitive imports to test implicit Prelude switching.
+  writeFile
+    (app ++ "/ImplicitSuite.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module ImplicitSuite (runImplicitChecks) where",
+          "",
+          "strictInc :: Int -> Int",
+          "strictInc n = (\\x -> x + 1) $! n",
+          "",
+          "lazyConst :: Int -> Int",
+          "lazyConst n = const n (error \"unforced lazy argument\")",
+          "",
+          "runImplicitChecks :: IO String",
+          "runImplicitChecks = do",
+          "  let greeting :: String",
+          "      greeting = unwords (words \"  hello   mlf-base  \")",
+          "  let nums = map (\\x -> x + 2) (filter even [1, 2, 3, 4, 5, 6])",
+          "  let total = foldl' (+) 0 nums + strictInc 41 + lazyConst 10",
+          "  let parsed = (read \"123\" :: Int) + (if null nums then 0 else length nums)",
+          "  let trav = traverse (\\n -> if n > 0 then Just (n * 2) else Nothing) [3, 4]",
+          "  return (greeting ++ \"|\" ++ show nums ++ \"|\" ++ show total ++ \"|\" ++ show parsed ++ \"|\" ++ show trav)"
+        ]
+    )
+  -- ExplicitSuite exercises Control.Exception, MonadFix, Monoid/Semigroup laws, Functor combinators, Data.Kind.Type.
+  writeFile
+    (app ++ "/ExplicitSuite.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module ExplicitSuite (runExplicitChecks) where",
+          "",
+          "import Prelude",
+          "import Control.Applicative (Alternative (..), ZipList (..))",
+          "import Control.Exception (IOException, bracket, catch, evaluate, finally, ioError, ioeGetErrorString, try, userError)",
+          "import Control.Monad (MonadPlus (..), ap, guard, join, liftM)",
+          "import Control.Monad.Fix (MonadFix (..), fix)",
+          "import Control.Monad.IO.Class (MonadIO (..))",
+          "import Control.Monad.Zip (MonadZip (..))",
+          "import Data.Bifoldable (Bifoldable (..))",
+          "import Data.Bifunctor (Bifunctor (..))",
+          "import Data.Bitraversable (bisequence, bitraverse)",
+          "import Data.Functor (($>), (<&>))",
+          "import Data.Functor.Classes (eq1, compare1, showsPrec1, readsPrec1)",
+          "import Data.Functor.Compose (Compose (..))",
+          "import Data.Functor.Const (Const (..))",
+          "import Data.Functor.Contravariant (Comparison (..), Contravariant (..), Equivalence (..), Op (..), Predicate (..), defaultComparison, defaultEquivalence)",
+          "import Data.Functor.Identity (Identity (..))",
+          "import Data.Functor.Product (Product (..))",
+          "import Data.Functor.Sum (Sum (..))",
+          "import Data.Kind (Type)",
+          "import qualified Data.Monoid as Mon",
+          "import Data.Proxy (Proxy (..))",
+          "import qualified Data.Semigroup as Semi",
+          "",
+          "applyKindAlias :: forall (f :: Type -> Type) a b. Functor f => (a -> b) -> f a -> f b",
+          "applyKindAlias = fmap",
+          "",
+          "checkMonoidLaws :: Bool",
+          "checkMonoidLaws =",
+          "  let s1 = Mon.Sum (3 :: Int)",
+          "      s2 = Mon.Sum 4",
+          "      s3 = Mon.Sum 5",
+          "      p1 = Mon.Product (2 :: Int)",
+          "      p2 = Mon.Product 3",
+          "      p3 = Mon.Product 5",
+          "      d1 = Mon.Dual (\"ab\" :: String)",
+          "      d2 = Mon.Dual (\"cd\" :: String)",
+          "      d3 = Mon.Dual (\"ef\" :: String)",
+          "      e1 = Mon.Endo (\\x -> x + 1 :: Int)",
+          "      e2 = Mon.Endo (\\x -> x * 3)",
+          "      assocSum = ((s1 <> s2) <> s3) == (s1 <> (s2 <> s3))",
+          "      idSum = (mempty <> s1 == s1) && (s1 <> mempty == s1)",
+          "      assocProd = ((p1 <> p2) <> p3) == (p1 <> (p2 <> p3))",
+          "      idProd = (mempty <> p2 == p2) && (p2 <> mempty == p2)",
+          "      assocDual = ((d1 <> d2) <> d3) == (d1 <> (d2 <> d3))",
+          "      idDual = (mempty <> d1 == d1) && (d1 <> mempty == d1)",
+          "      endoVal = Mon.appEndo (e1 <> e2 <> mempty) 10",
+          "      allAny = Mon.getAll (mconcat [Mon.All True, mempty, Mon.All True]) && Mon.getAny (mconcat [mempty, Mon.Any True])",
+          "      firstLast = (Mon.getFirst (Mon.First Nothing <> Mon.First (Just (9 :: Int))) == Just 9)",
+          "               && (Mon.getLast (Mon.Last (Just (1 :: Int)) <> Mon.Last (Just 8)) == Just 8)",
+          "      constMon = getConst (Const s1 <> mempty <> Const s2 :: Const (Mon.Sum Int) Bool) == Mon.Sum 7",
+          "      semiMinMax = (Semi.getMin (Semi.Min (5 :: Int) <> Semi.Min 2) == 2)",
+          "                && (Semi.getMax (Semi.Max (5 :: Int) <> Semi.Max 9) == 9)",
+          "   in assocSum && idSum && assocProd && idProd && assocDual && idDual && (endoVal == 31) && allAny && firstLast && constMon && semiMinMax",
+          "",
+          "checkMonadFix :: String",
+          "checkMonadFix =",
+          "  let fact = fix (\\rec n -> if n <= (1 :: Int) then 1 else n * rec (n - 1)) 5",
+          "      identKnot = runIdentity (mfix (\\p -> Identity (11 :: Int, fst p + 1)))",
+          "      maybeKnot = mfix (\\xs -> Just ((9 :: Int) : take 2 xs))",
+          "      maybeNothing = (mfix (\\_ -> Nothing) :: Maybe [Int])",
+          "      eitherKnot = (mfix (\\xs -> Right ((4 :: Int) : take 1 xs)) :: Either String [Int])",
+          "      listKnot = mfix (\\xs -> [[7 :: Int, 8], take 2 (9 : xs)])",
+          "   in show fact ++ \"|\" ++ show identKnot ++ \"|\" ++ show maybeKnot ++ \"|\" ++ show maybeNothing ++ \"|\" ++ show eitherKnot ++ \"|\" ++ show listKnot",
+          "",
+          "checkFunctors :: String",
+          "checkFunctors =",
+          "  let comp = applyKindAlias (\\n -> n + (10 :: Int)) (Compose (Just [1, 2]))",
+          "      prod = Pair (Just (3 :: Int)) [4, 5] <&> (\\n -> n * 2)",
+          "      sumV = (InL (Just (6 :: Int)) :: Sum Maybe [] Int) $> 99",
+          "      predEv = getPredicate (contramap (\\n -> n + (1 :: Int)) (Predicate even)) 3",
+          "      constRep = getPredicate ((True :: Bool) >$ Predicate (\\x -> x :: Bool)) (0 :: Int)",
+          "      cmpEv = getComparison (contramap (\\(x, _) -> x :: Int) defaultComparison) (2, True) (5, False)",
+          "      eqvEv = getEquivalence defaultEquivalence (4 :: Int) 4",
+          "      opEv = getOp (contramap (\\n -> n * (2 :: Int)) (Op (\\n -> n + 1))) 5",
+          "      bif = bimap (\\n -> n + (1 :: Int)) reverse (Right (\"cba\" :: String) :: Either Int String)",
+          "      bifol = bifoldr (+) (\\s acc -> length s + acc) (0 :: Int) (Left 12 :: Either Int String)",
+          "      bitrav = bitraverse (\\n -> Just (n + 1)) (\\s -> Just (length s)) (10 :: Int, (\"abcd\" :: String))",
+          "      zipL = getZipList ((+) <$> ZipList [1 :: Int, 2] <*> ZipList [10, 20, 30])",
+          "      altM = (Nothing <|> Just (42 :: Int))",
+          "      mzipV = mzip [1 :: Int, 2] [True, False]",
+          "      clsEq = eq1 (Compose (Just [1 :: Int, 2])) (Compose (Just [1, 2]))",
+          "      constRead = (read \"Const 42\" :: Const Int Bool)",
+          "   in show (getCompose comp) ++ \"|\" ++ show prod ++ \"|\" ++ show sumV ++ \"|\" ++ show [predEv, constRep, eqvEv, clsEq] ++ \"|\" ++ show (cmpEv, opEv) ++ \"|\" ++ show (bif, bifol) ++ \"|\" ++ show (bitrav, zipL) ++ \"|\" ++ show (altM, mzipV) ++ \"|\" ++ show (getConst constRead)",
+          "",
+          "checkExceptions :: IO String",
+          "checkExceptions = do",
+          "  caught <- catch (ioError (userError \"boom-catch\")) (\\e -> return (\"caught:\" ++ ioeGetErrorString e))",
+          "  triedLeft <- try (ioError (userError \"boom-try\") :: IO Int)",
+          "  triedRight <- try (evaluate (((\\x -> x * 6) $! (7 :: Int))))",
+          "  let bracketed =",
+          "        catch",
+          "          (bracket (return (\"open\" :: String)) (\\_ -> putStr \"[release-err]\") (\\_ -> ioError (userError \"in-bracket\")))",
+          "          (\\e -> return (\"recovered:\" ++ ioeGetErrorString e))",
+          "  bRes <- bracketed",
+          "  bOk <- bracket (return (10 :: Int)) (\\_ -> putStr \"[release-ok]\") (\\n -> liftIO (return (n + 5)))",
+          "  finOk <- finally (return (\"done\" :: String)) (putStr \"[finally]\")",
+          "  let renderTry r = case r of",
+          "        Left err -> \"L:\" ++ ioeGetErrorString err",
+          "        Right val -> \"R:\" ++ show val",
+          "  return (caught ++ \"|\" ++ renderTry triedLeft ++ \"|\" ++ renderTry triedRight ++ \"|\" ++ bRes ++ \"|\" ++ show bOk ++ \"|\" ++ finOk)",
+          "",
+          "runExplicitChecks :: IO String",
+          "runExplicitChecks = do",
+          "  exc <- checkExceptions",
+          "  return (\"monoid=\" ++ show checkMonoidLaws ++ \"\\nfix=\" ++ checkMonadFix ++ \"\\nfunctor=\" ++ checkFunctors ++ \"\\nexc=\" ++ exc)"
+        ]
+    )
+  writeFile
+    (app ++ "/Main.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module Main where",
+          "",
+          "import ImplicitSuite (runImplicitChecks)",
+          "import ExplicitSuite (runExplicitChecks)",
+          "",
+          "main :: IO ()",
+          "main = do",
+          "  imp <- runImplicitChecks",
+          "  putStrLn (\"implicit=\" ++ imp)",
+          "  expOut <- runExplicitChecks",
+          "  putStrLn expOut"
+        ]
+    )
+  writeFile
+    (app ++ "/LazyMain.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module Main where",
+          "",
+          "main :: IO ()",
+          "main = print ((\\_ -> (42 :: Int)) $ error \"unforced-lazy-rhs\")"
+        ]
+    )
+  writeFile
+    (app ++ "/StrictMain.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module Main where",
+          "",
+          "main :: IO ()",
+          "main = print ((\\_ -> (42 :: Int)) $! error \"forced-strict-rhs\")"
+        ]
+    )
+  ioReturn app
+
+findBuildArtifact :: J.Json -> String -> String -> IO String
+findBuildArtifact report buildDir kind =
+  case S.find (\row -> eqString (J.getText "kind" "" row) kind) (J.values (J.get "builds" report)) of
+    Nothing -> O.fatal ("missing build row for " ++ kind)
+    Just row -> ioReturn (buildDir ++ "/cache/" ++ J.getText "key" "" row)
+
+assertCheckedCrates :: String -> J.Json -> IO ()
+assertCheckedCrates backend report = do
+  let crates = J.values (J.get "crates" report)
+      packages = J.values (J.get "packages" (J.get "packages" report))
+      crate row = J.getText "crate" "" row
+      tools = J.get "toolchain" report
+  H.assert (eqString (J.getText "backend" "" tools) backend) ("unexpected backend for " ++ backend)
+  case S.filter (\p -> eqString (J.getText "name" "" p) "mlf-base") packages of
+    [base] -> H.assert (S.length (J.items (J.get "sources" base)) == 39) "expected 39 mlf-base sources"
+    _ -> H.fail "missing or duplicate mlf-base package"
+  H.assert (S.length (S.filter (\row -> O.starts "mlf-base/" (crate row)) crates) == 1) "missing mlf-base crate receipt"
+  S.mapM_
+    ( \row -> do
+        let validation = J.get "validation" row
+            positive key = case J.get key validation of { J.Number n -> readInt n > 0; _ -> False }
+        H.assert
+          ( S.not (J.getBool "outer_cached" True validation)
+              && J.getBool "root_checked" False validation
+              && positive "object_count" && positive "checked_objects"
+          )
+          ("expected an independent X.Check receipt for " ++ crate row)
+    )
+    crates
+  putStrLn (backend ++ " checked 39 mlf-base modules and " ++ showInt (S.length crates) ++ " crate roots")
+
+execCapture :: String -> [String] -> String -> IO (Int, String, String)
+execCapture cwd argv stem = execInput cwd argv "" stem
+
+execInput cwd argv input stem = do
+  let outFile = stem ++ ".out"
+  let errFile = stem ++ ".err"
+  code <- O.exec cwd argv input outFile errFile 600
+  out <- readFile outFile
+  err <- readFile errFile
+  ioReturn (code, out, err)
+
+writeBytes scratch (name, bytes) = do
+  arr <- newByteArray (S.length bytes) 0
+  let fill i xs = case xs of { [] -> ioReturn (); b : rest -> do { writeByteArray arr i b; fill (i + 1) rest } }
+  fill 0 bytes
+  err <- writeByteFileOrError (scratch ++ "/" ++ name) arr
+  H.assert (eqString err "") ("failed to write UTF-8 fixture " ++ name ++ ": " ++ err)
+
+buildProject scratch repoRoot compiler manager app backend dir = do
+  (code, out, err) <- execCapture scratch
+    [ manager, "--manifest", app ++ "/mlf-package.json", "--compiler", compiler,
+      "--runtime", repoRoot ++ "/runtime/mlf_runtime.c", "--backend=" ++ backend,
+      "--build-dir", dir, "build"
+    ] (dir ++ "-cmd")
+  H.assert (code == 0) (backend ++ " build failed: " ++ out ++ err)
+  report <- J.read (dir ++ "/build-report.json")
+  assertCheckedCrates backend report
+  ioReturn report
+
+parityCase :: IO ()
+parityCase =
+  withBaseScratch
+    ( \scratch -> do
+        repoRoot <- resolveRepoRoot
+        (compiler, manager) <- resolveToolchain repoRoot
+        windows <- O.isWindows
+        let exePath dir name = dir ++ "/bin/" ++ name ++ (if windows then ".exe" else "")
+        app <- writeConsumerProject scratch repoRoot
+        let llvmBuild = scratch ++ "/build-llvm"
+            ncgBuild = scratch ++ "/build-ncg"
+        llvmReport <- buildProject scratch repoRoot compiler manager app "llvm" llvmBuild
+        supportsNcg <- requireHostNcg scratch compiler llvmReport
+        if supportsNcg
+          then do
+            _ <- buildProject scratch repoRoot compiler manager app "mlf-ncg" ncgBuild
+            ioReturn ()
+          else ioReturn ()
+        writeFile (scratch ++ "/empty") ""
+        writeFile (scratch ++ "/lines") "\nab\r\né"
+        S.mapM_ (writeBytes scratch)
+          [ ("overlong", [192,128]), ("truncated", [226,130]), ("surrogate", [237,160,128]),
+            ("too-large", [244,144,128,128]), ("continuation", [195,32])
+          ]
+        let expectedOut =
+              S.unlines
+                [ "implicit=hello mlf-base|[4,6,8]|70|126|Just [6,8]",
+                  "[release-err][release-ok][finally]monoid=True",
+                  "fix=120|(11,12)|Just [9,9,9]|Nothing|Right [4,4]|[[7,8],[9,9]]",
+                  "functor=Just [11,12]|Pair (Just 6) [8,10]|InL (Just 99)|[True,True,True,True]|(LT,11)|(Right \"abc\",12)|(Just (11,4),[11,22])|(Just 42,[(1,True),(2,False)])|42",
+                  "exc=caught:boom-catch|L:boom-try|R:42|recovered:in-bracket|15|done"
+                ]
+        let expectedLaws =
+              S.unlines
+                [ "kinds", "()", "True", "read-clean write-clean True", "True", "body True",
+                  "quoted", "controls", "numeric", "rejections", "records", "lifted", "precedence", "float",
+                  "productive", "long"
+                ]
+        let run name input expected panicText = do
+              artifact <- findBuildArtifact llvmReport llvmBuild ("executable mlf-base-consumer:" ++ name)
+              let check backend argv = do
+                    let label = backend ++ "-" ++ name ++ "-" ++ input
+                    (code, out, err) <- execInput scratch argv (scratch ++ "/" ++ input) (scratch ++ "/" ++ label)
+                    let status = if eqString panicText ""
+                          then code == 0 && eqString err ""
+                          else code /= 0 && H.contains panicText err
+                    H.assert (status && eqString out expected)
+                      (label ++ " exit " ++ showInt code ++ "\nexpected: " ++ expected ++ "\nactual: " ++ out ++ "\nstderr: " ++ err)
+                    putStrLn ("PASS " ++ label)
+              check "interpreter" [compiler, "--run-crate", artifact ++ "/unit.mlfci"]
+              check "mlf-llvm" [exePath llvmBuild name]
+              if supportsNcg then check "mlf-ncg" [exePath ncgBuild name] else ioReturn ()
+        run "parity-suite" "empty" expectedOut ""
+        run "lazy-ok" "empty" "42\n" ""
+        run "strict-boom" "empty" "" "forced-strict-rhs"
+        run "evaluate-boom" "empty" "" "Prelude.undefined"
+        run "strict-fold" "empty" "" "forced-accumulator"
+        run "const-only" "empty" "42\nJust 42\n" ""
+        run "io-lines" "lines" "True\n" ""
+        run "io-contents" "lines" "\nab\r\né" ""
+        run "io-contents" "overlong" "IO error: invalid UTF-8\n" ""
+        run "laws" "empty" expectedLaws ""
+    )
+
+reservationAndNoPreludeCase :: IO ()
+reservationAndNoPreludeCase =
+  withBaseScratch
+    ( \scratch -> do
+        repoRoot <- resolveRepoRoot
+        (compiler, manager) <- resolveToolchain repoRoot
+        let runtimeC = repoRoot ++ "/runtime/mlf_runtime.c"
+        let baseRel = repoRoot ++ "/libraries/mlf-base"
+
+        -- 1. Non-mlf-base package attempting allow-prelude-module: true is rejected
+        let rogue1 = scratch ++ "/rogue-flag"
+        O.mkdir rogue1
+        J.write
+          (rogue1 ++ "/mlf-package.json")
+          ( J.Object
+              [ ("format", J.num 1),
+                ("name", J.str "not-mlf-base"),
+                ("version", J.str "0.1.0"),
+                ("allow-prelude-module", J.Boolean True),
+                ("library", J.Object [("modules", J.Object [("Prelude", J.str "Prelude.emlf")])])
+              ]
+          )
+        writeFile (rogue1 ++ "/Prelude.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Prelude where\nx = 1\n"
+        (c1, _, e1) <-
+          execCapture
+            scratch
+            [manager, "--manifest", rogue1 ++ "/mlf-package.json", "--compiler", compiler, "--build-dir", scratch ++ "/b1", "build"]
+            (scratch ++ "/rogue1")
+        H.assert
+          (c1 /= 0 && H.contains "allow-prelude-module is reserved for mlf-base" e1)
+          ("expected allow-prelude-module reservation failure, got: " ++ e1)
+
+        -- 2. Non-mlf-base package defining Prelude without flag is rejected
+        let rogue2 = scratch ++ "/rogue-mod"
+        O.mkdir rogue2
+        J.write
+          (rogue2 ++ "/mlf-package.json")
+          ( J.Object
+              [ ("format", J.num 1),
+                ("name", J.str "rogue-prelude"),
+                ("version", J.str "0.1.0"),
+                ("library", J.Object [("modules", J.Object [("Prelude", J.str "Prelude.emlf")])])
+              ]
+          )
+        writeFile (rogue2 ++ "/Prelude.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Prelude where\nx = 1\n"
+        (c2, _, e2) <-
+          execCapture
+            scratch
+            [manager, "--manifest", rogue2 ++ "/mlf-package.json", "--compiler", compiler, "--build-dir", scratch ++ "/b2", "build"]
+            (scratch ++ "/rogue2")
+        H.assert
+          (c2 /= 0 && H.contains "invalid or reserved module name: Prelude" e2)
+          ("expected reserved Prelude module failure, got: " ++ e2)
+
+        -- 3. no-prelude: true disables implicit mlf-base Prelude while allowing explicit import Prelude
+        let optOut = scratch ++ "/no-prelude-app"
+        O.mkdir optOut
+        J.write
+          (optOut ++ "/mlf-package.json")
+          ( J.Object
+              [ ("format", J.num 1),
+                ("name", J.str "main"),
+                ("version", J.str "0.1.0"),
+                ("dependencies", J.Object [("mlf-base", J.Object [("path", J.str baseRel)])]),
+                ( "executables",
+                  J.Object
+                    [ ("app", J.Object [("main", J.str "Main.emlf"), ("no-prelude", J.Boolean True)])
+                    ]
+                )
+              ]
+          )
+        let prefix = "-- mlf:syntax mlf-haskell-v1\nmodule Main where\n"
+            body = "main = putStrLn \"ok\"\n"
+            target = optOut ++ "/Main.emlf"
+            build = scratch ++ "/b3"
+            compile label extra = do
+              writeFile target (prefix ++ extra ++ body)
+              execCapture scratch
+                [manager, "--manifest", optOut ++ "/mlf-package.json", "--compiler", compiler,
+                 "--runtime", runtimeC, "--build-dir", build, "build"] (scratch ++ "/" ++ label)
+        (c3, _, e3) <- compile "noprelude-fail" ""
+        H.assert (c3 /= 0 && H.contains "name is not in scope: putStrLn" e3)
+          ("no-prelude target unexpectedly resolved implicit Prelude names: " ++ e3)
+        (c4, _, e4) <- compile "noprelude-ok" "import Prelude\n"
+        H.assert (c4 == 0) ("explicit Prelude import under no-prelude failed: " ++ e4)
+        windows <- O.isWindows
+        (code, out, err) <- execCapture scratch [build ++ (if windows then "/bin/app.exe" else "/bin/app")] (scratch ++ "/run")
+        H.assert (code == 0 && eqString err "" && eqString out "ok\n") ("main package failed: " ++ out ++ err)
+        putStrLn "PASS main package, no-prelude and explicit Prelude"
+        let reject label extra wanted = do
+              (status, _, diagnostic) <- compile label ("import Prelude\n" ++ extra ++ "\n")
+              H.assert (status /= 0 && H.contains wanted diagnostic) (label ++ ": expected " ++ wanted ++ ", got " ++ diagnostic)
+              putStrLn ("PASS " ++ label ++ ": " ++ wanted)
+        reject "unbound-Type" "data Box (a :: Type) = Box a" "name is not in scope: Type"
+        reject "unbound-qualified" "data Box (a :: Data.Kind.Type) = Box a" "name is not in scope: Data.Kind.Type"
+        reject "hidden-Type" "import Data.Kind hiding (Type)\ndata Box (a :: Type) = Box a" "name is not in scope: Type"
+        reject "wrong-alias" "import Data.Kind as K\ndata Box (a :: X.Type) = Box a" "name is not in scope: X.Type"
+        reject "shadowed-Type" "data Type = Local\ndata Box (a :: Type) = Box a" "expected Data.Kind.Type in kind annotation: Type"
+        reject "ambiguous-Type" "import Data.Kind (Type)\ndata Type = Here\ndata Box (a :: Type) = Box a"
+          "ambiguous name Type: Data.Kind.Type, Main.Type"
+        reject "spaced-dot" "import Data.Kind\ndata Box (a :: Data . Kind . Type) = Box a" "unexpected Data; expected ("
+        reject "wrong-kind" "import Data.Kind\ndata Box (a :: Int) = Box a" "unexpected Int; expected ("
+        reject "forall-kind" "f :: forall (a :: K.Type). a -> a\nf x = x" "name is not in scope: K.Type"
+        reject "arrow-kind" "import Data.Kind (Type)\nnewtype Box (f :: Type -> K.Type) = Box (f Int)" "name is not in scope: K.Type"
+        reject "type-kind" "type Id (a :: K.Type) = a" "name is not in scope: K.Type"
+        reject "class-kind" "class C (a :: K.Type) where { method :: a -> a }" "name is not in scope: K.Type"
+
+        let denied label manifest source wanted = do
+              let dir = scratch ++ "/" ++ label
+              O.mkdir dir
+              J.write (dir ++ "/mlf-package.json") manifest
+              writeFile (dir ++ "/Subject.emlf") ("-- mlf:syntax mlf-haskell-v1\n" ++ source)
+              (status, _, diagnostic) <- execCapture scratch
+                [manager, "--manifest", dir ++ "/mlf-package.json", "--compiler", compiler, "--runtime", runtimeC,
+                 "--build-dir", dir ++ "/build", "build"] (dir ++ "/cmd")
+              H.assert (status /= 0 && H.contains wanted diagnostic) (label ++ ": expected " ++ wanted ++ ", got " ++ diagnostic)
+              putStrLn ("PASS " ++ label ++ ": " ++ wanted)
+            library name modName = J.Object
+              [ ("format", J.num 1), ("name", J.str name), ("version", J.str "0.1.0"),
+                ("library", J.Object [("modules", J.Object [(modName, J.str "Subject.emlf")])])
+              ]
+            fake = "module MLF.Base.Internal where\nimport MLF.Primitive (Char)\ntype String = [Char]\n"
+            failure = "MLF.Base.Internal: cannot redefine a primitive type: String"
+        denied "fake-string" (library "other" "MLF.Base.Internal") fake failure
+        denied "unlicensed-string" (library "mlf-base" "MLF.Base.Internal") fake failure
+        -- The same canonical file has already passed library validation. The target
+        -- entry must lose the library's permission even on a LoadCache hit.
+        let targetApp = J.Object [("app", J.Object [("main", J.str "Subject.emlf")])]
+            reused = J.set "executables" targetApp (J.set "allow-prelude-module" (J.Boolean True) (library "mlf-base" "Prelude"))
+        denied "switch-role" reused "module Prelude (Int) where\nimport MLF.Primitive (Int)\n"
+          "Prelude is reserved for the legacy guest builtin"
+        specPermissionCase scratch compiler
+    )
+
+specPermissionCase scratch compiler = do
+  let raw identity entry name = Crate.CrateSpec identity entry NoImplicitPrelude [(name, scratch ++ "/P.emlf")] [] scratch (scratch ++ "/builtin")
+      base = "mlf-base/1.2.3/library"
+      ordinary = raw base "" "Other"
+      legacy = Crate.canonicalSpec ordinary
+      unprivilegedPrelude = Crate.canonicalSpec (raw base "" "Prelude")
+      permitted = Crate.canonicalSpec (Crate.AuthorizedBaseLibrary (raw base "" "Prelude"))
+      reject text expected = case Crate.decodeSpec text of
+        Left err -> H.assert (eqString err expected) ("unexpected crate spec error: " ++ err)
+        Right _ -> H.fail "accepted a forged base permission"
+      invalid identity entry = reject (Crate.canonicalSpec (Crate.AuthorizedBaseLibrary (raw identity entry "Other"))) "invalid base library permission"
+  old <- H.right (Crate.decodeSpec legacy)
+  unpriv <- H.right (Crate.decodeSpec unprivilegedPrelude)
+  fresh <- H.right (Crate.decodeSpec permitted)
+  H.assert (S.length (Crate.specFields old) == 8 && S.not (Crate.specAllowPrelude old) && eqString (Crate.canonicalSpec old) legacy)
+    "changed legacy MLF-CRATE-1"
+  H.assert (S.length (Crate.specFields unpriv) == 8 && S.not (Crate.specAllowPrelude unpriv))
+    "legacy 8-field Prelude spec must remain unprivileged"
+  H.assert (S.length (Crate.specFields fresh) == 9 && Crate.specAllowPrelude fresh && eqString (Crate.canonicalSpec fresh) permitted)
+    "lost authorized MLF-CRATE-1 bit"
+  writeFile (scratch ++ "/P.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Prelude (Int) where\nimport MLF.Primitive (Int)\n"
+  writeFile (scratch ++ "/unpriv-prelude.spec") unprivilegedPrelude
+  (uCode, _, uErr) <- execCapture scratch [compiler, "build", "--emit", "checked", "--no-incremental", scratch ++ "/unpriv-prelude.spec", "-o", scratch ++ "/unpriv-out"] (scratch ++ "/unpriv-prelude")
+  H.assert (uCode /= 0 && H.contains "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive" uErr)
+    ("expected unprivileged 8-field Prelude rejection, got: " ++ uErr)
+  reject (Separate.pack (S.append (Crate.specFields ordinary) ["allow-prelude-module=false"])) "invalid base library permission"
+  S.mapM_ (\identity -> invalid identity "")
+    ["other/1.2.3/library", "mlf-base/1.2/library", "mlf-base/1.2a.3/library", "mlf-base/1..3/library",
+     "mlf-base/1.2.3/target-app", "mlf-base/1.2.3/test", "mlf-base/1.2.3/library/extra", "mlf-base/1/2/3/library"]
+  invalid base "Other"
+  putStrLn "PASS eight/nine-field MLF-CRATE-1 permissions"
+
+-- A real 39-module legacy dependency and an all-pairs closure exercise
+-- different readers. Neither consumer imports the external Prelude.
+primitiveReexportCase :: IO ()
+primitiveReexportCase =
+  withBaseScratch
+    ( \dir -> do
+        scratch <- canonicalPath dir
+        repoRoot <- resolveRepoRoot
+        (compiler, manager) <- resolveToolchain repoRoot
+        let src = scratch ++ "/src"
+            app = src ++ "/consumer"
+            real = src ++ "/base"
+            baseRoot = repoRoot ++ "/libraries/mlf-base"
+            build = scratch ++ "/build"
+            invoke name args = do
+              (code, out, err) <- execCapture scratch (compiler : args) (scratch ++ "/" ++ name)
+              H.assert (code == 0 && eqString err "") (name ++ " failed: " ++ err)
+              ioReturn out
+        O.mkdir app
+        S.mapM_ (copyFixture repoRoot app) ["PrimitiveOnly", "ReexportMain"]
+        manifest <- J.read (baseRoot ++ "/mlf-package.json")
+        let files = J.items (J.get "modules" (J.get "library" manifest))
+            copy path = O.copy (baseRoot ++ "/" ++ path) (real ++ "/" ++ path)
+        copy "mlf-package.json"
+        S.mapM_ (\row -> copy (J.text (S.snd row))) files
+        J.write (app ++ "/mlf-package.json")
+          (J.Object
+            [ ("format", J.num 1), ("name", J.str "primitive-export"), ("version", J.str "1.0.0"),
+              ("dependencies", J.Object [("mlf-base", J.Object [("path", J.str "../base")])]),
+              ("library", J.Object [("modules", J.Object [("PrimitiveOnly", J.str "PrimitiveOnly.emlf")])]),
+              ("executables", J.Object [("app", J.Object [("main", J.str "ReexportMain.emlf"), ("no-prelude", J.Boolean True)])])
+            ])
+        report <- buildProject scratch repoRoot compiler manager app "llvm" build
+        exe <- findBuildArtifact report build "executable primitive-export:app"
+        let version = J.getText "version" "" manifest
+            baseId = "mlf-base/" ++ version ++ "/library"
+            libId = "primitive-export/1.0.0/library"
+            exeId = "primitive-export/1.0.0/target-app"
+            metadata identity = case S.find (\row -> eqString (J.getText "crate" "" row) identity) (J.values (J.get "crates" report)) of
+              Just row -> J.getText "metadata" "" row
+              Nothing -> panic ("missing crate " ++ identity)
+            oldBase = metadata baseId
+            oldBuiltin = build ++ "/cache/.queries/builtin-prelude/" ++ J.getText "sha256" "" (J.get "compiler" (J.get "toolchain" report)) ++ "/unit"
+            spec identity entry name file deps builtin =
+              Crate.CrateSpec identity entry NoImplicitPrelude [(name, file)] deps (scratch ++ "/cache") builtin
+            lib base builtin = spec libId "" "PrimitiveOnly" (app ++ "/PrimitiveOnly.emlf") [base] builtin
+            checked = ["build", "--emit", "checked-artifacts", "--verify-artifacts", "--no-incremental"]
+        writeFile (src ++ "/probe") (Crate.canonicalSpec (lib oldBase oldBuiltin))
+        _ <- invoke "legacy-step" (S.append checked [src ++ "/probe", "-o", scratch ++ "/probe"])
+        putStrLn "PASS verifyStep with real legacy mlf-base"
+
+        -- Keep only the collision in the all-pairs case. This facade
+        -- forwards Int and does not require any derived Show selectors.
+        let builtin = scratch ++ "/builtin"
+            base = scratch ++ "/base"
+            api = scratch ++ "/api"
+            root = scratch ++ "/main"
+            baseCI = base ++ ".mlfci"
+            apiCI = api ++ ".mlfci"
+            mainCI = root ++ ".mlfci"
+            facade = spec baseId "" "Prelude" (src ++ "/Prelude.emlf") [] builtin
+            mainSpec = spec exeId "Main" "Main" (app ++ "/ReexportMain.emlf") [baseCI, apiCI] builtin
+        writeFile (src ++ "/Prelude.emlf")
+          "-- mlf:syntax mlf-haskell-v1\nmodule Prelude (Int) where\nimport MLF.Primitive (Int)\n"
+        writeFile (src ++ "/base.spec") (Crate.canonicalSpec (Crate.AuthorizedBaseLibrary facade))
+        writeFile (src ++ "/api.spec") (Crate.canonicalSpec (lib baseCI builtin))
+        writeFile (src ++ "/main.spec") (Crate.canonicalSpec mainSpec)
+        let steps = Separate.pack [Separate.pack [src ++ "/base.spec", base], Separate.pack [src ++ "/api.spec", api]]
+            args = ["--no-incremental", "--steps", src ++ "/steps", src ++ "/main.spec", "-o", root]
+        writeFile (src ++ "/steps") (Separate.pack ["MLF-CRATE-PLAN-1", steps])
+        _ <- invoke "oracle-build" (S.append ["build", "--emit", "checked"] args)
+        let emit = ["build", "--emit", "llvm", "--interface", mainCI]
+        expected <- invoke "oracle" emit
+        _ <- invoke "pairs" (S.append ["build", "--emit", "checked-artifacts", "--verify-artifacts"] args)
+        O.remove src
+        remaining <- directoryExists src
+        H.assert (S.not remaining) "expected no sources or specs"
+        output <- invoke "legacy" ["--run-crate", exe ++ "/unit.mlfci"]
+        H.assert (eqString output "42\n") ("source-free primitive re-export: " ++ output)
+        putStrLn "PASS source-free --run-crate with 39-module mlf-base: 42"
+
+        let row identity prefix deps implicit = do
+              let ci = prefix ++ ".mlfci"
+                  co = prefix ++ ".mlfco"
+              ciPin <- fileDigest ci
+              coPin <- fileDigest co
+              let installed = Separate.pack [identity, ci, ciPin, Separate.pack deps, implicit]
+              ioReturn (Separate.pack [installed, co, coPin])
+            builtinCI = builtin ++ ".mlfci"
+        builtins <- row Artifact.builtinCrateIdentity builtin [] ""
+        forwarded <- row baseId base [] builtinCI
+        exported <- row libId api [baseCI] builtinCI
+        program <- row exeId root [baseCI, apiCI] builtinCI
+        let plan = scratch ++ "/installed"
+        writeFile plan (Separate.pack ["MLF-CRATE-LINK-1", Separate.pack [builtins, forwarded, exported, program]])
+        linked <- invoke "installed-link" (S.append emit ["--installed", plan])
+        H.assert (stringLength expected > 0 && eqString linked expected) "source-free installed LLVM differs from legacy"
+        putStrLn "PASS source-free --installed, four pinned pairs, identical LLVM"
+    )
+
+cases :: [C.Case]
+cases =
+  [ C.fromIO
+      "base-library/primitive-reexport"
+      ["family:base-library"]
+      ("Source-free primitive re-export with an external Prelude", primitiveReexportCase),
+    C.fromIO
+      "base-library/prelude-and-runtime-parity"
+      ["family:base-library"]
+      ("mlf-base 3-backend runtime parity (exceptions, MonadFix, Monoid laws, strict $!, HKT functors)", parityCase),
+    C.fromIO
+      "base-library/prelude-reservation-and-no-prelude"
+      ["family:base-library"]
+      ("mlf-base Prelude reservation and no-prelude opt-out controls", reservationAndNoPreludeCase)
+  ]
+
+runAll :: IO ()
+runAll = do
+  primitiveReexportCase
+  parityCase
+  reservationAndNoPreludeCase

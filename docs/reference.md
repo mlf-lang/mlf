@@ -363,7 +363,7 @@ statement ::= pattern <- e | e | let binding-block
 
 data-declaration ::= data TypeName parameter ... = Constructor field ... | ...
 parameter ::= a | (a :: kind)
-kind ::= * | kind -> kind
+kind ::= * | Type | [Module "."] Type | kind -> kind | (kind)
 pattern ::= Constructor pattern-atom ... | pattern-atom
           | pattern (":" | "`" Constructor "`") pattern
 pattern-atom ::= x | _ | Constructor | integer | string | True | False | ()
@@ -486,22 +486,28 @@ is checked using the instances visible in its defining module; importing it
 alongside another instance does not retroactively change that scope.
 Overlapping instances remain an error.
 
-Modules using `mlf-haskell-v1` implicitly import the built-in `MLF.Primitive`.
-Any explicit `import MLF.Primitive`, including `qualified`, selective, `hiding`,
-or `()`, suppresses that implicit import for that file. For example,
+Modules using `mlf-haskell-v1` implicitly import `Prelude` when the
+crate has a direct dependency on an authorized `mlf-base` library exporting
+that module. Otherwise they implicitly import the built-in `MLF.Primitive`.
+An explicit import of either module, including `qualified`, selective,
+`hiding` or `()`, suppresses the implicit import in that file. For example,
 `import MLF.Primitive hiding (return)` permits a local `return`.
-`MLF.Primitive` exports standard primitives, built-in types, `Eq`, `Ord`,
-`Show`, `IsString`, `Functor`, `Applicative`, `Monad`, `MonadFail`, and their
-built-in instances (including `IO` and `ST s`). `--no-prelude` disables the
-implicit `MLF.Primitive` import across the graph; explicit `import MLF.Primitive`
-imports still work (without an explicit import, names from `MLF.Primitive` such
-as `True`, `False`, `ioReturn`, `stReturn`, and `stBind` are not in scope).
-Literals (`Int`, `Double`, `String`), unit/list/tuple syntax (`()`, `[]`, `:`,
-tuples), and `if` remain built-in syntax. The module names `MLF.Primitive` and
-`Prelude` are reserved and cannot be defined by user code.
+`--no-prelude` disables implicit imports across the graph. Explicit imports
+still require a visible supplier. Bare source cannot import `Prelude`.
+Modules using `shared-haskell-v1` require explicit imports such as
+`import MLF.Primitive` and always reject `Prelude`.
 
-Modules using `shared-haskell-v1` bring standard names into scope with
-explicit imports such as `import MLF.Primitive`.
+`MLF.Primitive` exports standard primitives, built-in types, `Eq`, `Ord`,
+`Show`, `IsString`, `Functor`, `Applicative`, `Monad`, `MonadFail` and their
+built-in instances (including `IO` and `ST s`). Literals (`Int`, `Double`,
+`String`), unit, list and tuple syntax, and `if` remain built-in syntax.
+`MLF.Primitive` cannot be redefined. Only the authorized `mlf-base` library
+can define `Prelude` as a pure re-export.
+
+In `mlf-haskell-v1` kind annotations, `Type`, `Data.Kind.Type` and aliases
+such as `K.Type` after `import qualified Data.Kind as K` must resolve
+uniquely to the type exported by `Data.Kind`. The dots in a qualified
+name must be adjacent to its components. The `*` spelling needs no import.
 
 The loader maps `Foo.Bar` to `Foo/Bar.emlf` and `Foo/Bar.hs`. It searches
 beside the entry, then each `-i` directory in order, then the entry's inferred

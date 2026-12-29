@@ -1,0 +1,40 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Functor.Const
+  ( Const (..)
+  )
+where
+
+import Data.Functor (Functor (..))
+import Data.Functor.Contravariant (Contravariant (..))
+import Data.Monoid (Monoid (..))
+import Data.Semigroup (Semigroup (..))
+import MLF.Base.ReadShow (Read (..), readRecord)
+import MLF.Primitive
+  ( Applicative (..),
+    Bool (..),
+    Eq (..),
+    Ord (..),
+    Ordering (..),
+    Show (..)
+  )
+
+newtype Const a b = Const { getConst :: a } deriving (Eq, Ord, Show)
+
+instance Read a => Read (Const a b) where
+  readsPrec = readRecord "Const" "getConst" Const
+
+instance Semigroup a => Semigroup (Const a b) where
+  Const x <> Const y = Const (x <> y)
+
+instance Monoid a => Monoid (Const a b) where
+  mempty = Const mempty
+
+instance Functor (Const m) where
+  fmap _ (Const v) = Const v
+
+instance Contravariant (Const m) where
+  contramap _ (Const v) = Const v
+
+instance Monoid m => Applicative (Const m) where
+  pure _ = Const mempty
+  Const f <*> Const v = Const (f <> v)

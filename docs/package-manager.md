@@ -393,7 +393,19 @@ of the same package.
 Modules within a crate may import one another cyclically. Library modules are public to direct dependencies. Function/type visibility
 still follows MLF module export lists. Importing a transitive dependency directly
 requires adding it to `dependencies`. `MLF.Primitive` is built in and cannot be
-redefined (`Prelude` is also reserved). Module names in manifests use ASCII Haskell-style names, such as
+redefined. Only the `mlf-base` library can opt into the reserved `Prelude`
+module with the top-level boolean `"allow-prelude-module"`. The opt-in
+defaults to `false` and never applies to private modules, executables or
+tests. The module must use `mlf-haskell-v1` and only re-export imported
+names. The checked release of an authorized library records the opt-in
+as `"allow_prelude_module": true`. Other releases omit this field.
+
+Direct consumers using `mlf-haskell-v1` get that `Prelude` implicitly
+unless they explicitly import `Prelude` or `MLF.Primitive`, or select
+`no-prelude`. Explicit imports remain available with `no-prelude`.
+`shared-haskell-v1` always rejects `Prelude`.
+
+Module names in manifests use ASCII Haskell-style names, such as
 `Geometry.Point`. Source files, including symlink targets, must stay within their
 declaring package. Local dependency paths can point outside the root package.
 

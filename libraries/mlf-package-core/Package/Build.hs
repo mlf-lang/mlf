@@ -14,6 +14,7 @@ import qualified Bootstrap.ArtifactGraph as Graph
 import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.BinaryCodec as Bytes
+import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as Codegen
 import qualified Bootstrap.CrateSession as Session
@@ -2977,7 +2978,21 @@ checkedCrateInputsFor ::
   [String] ->
   Bool ->
   IO ([M.Module], J.Json, [(M.Module, M.PreparedSource)])
-checkedCrateInputsFor b pkg maybeTarget identity entry modules dependencies noPrelude = do
+checkedCrateInputsFor b pkg maybeTarget identity entry modules dependencies noPrelude =
+  checkedCrateInputsForWithPermission b pkg maybeTarget identity entry modules dependencies noPrelude False
+
+checkedCrateInputsForWithPermission ::
+  Builder ->
+  M.Package ->
+  Maybe J.Json ->
+  String ->
+  String ->
+  [M.Module] ->
+  [String] ->
+  Bool ->
+  Bool ->
+  IO ([M.Module], J.Json, [(M.Module, M.PreparedSource)])
+checkedCrateInputsForWithPermission b pkg maybeTarget identity entry modules dependencies noPrelude allowed = do
   let ordered = S.sortBy (\a c -> compareString (M.moduleName a) (M.moduleName c)) modules
       profile = M.crateSourceProfile (graph b) pkg maybeTarget
   prepared <-
@@ -3028,8 +3043,9 @@ checkedCrateInputsFor b pkg maybeTarget identity entry modules dependencies noPr
   let baseInputs =
         info
           [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
+      authorizedInputs = if allowed then J.set "allow-prelude-module" (J.Boolean True) baseInputs else baseInputs
       checkedInputs =
-        if noInc then J.set "incremental" (J.Boolean False) baseInputs else baseInputs
+        if noInc then J.set "incremental" (J.Boolean False) authorizedInputs else authorizedInputs
   ioReturn (ordered, checkedInputs, prepared)
 
 -- Bind the check to this target even when the retained object is a cache hit.
@@ -3104,8 +3120,9 @@ compileCrateForTargetStep maybeTarget checkedTarget retained codegenIdentity b p
     ( do
         let identity = M.crateIdentity p kind
             direct = directCrate b identity
+            allowed = M.allowPreludeModule p kind
         (_, checkedInputs, preparedSources) <-
-          checkedCrateInputsFor b p maybeTarget identity entry modules dependencies noPrelude
+          checkedCrateInputsForWithPermission b p maybeTarget identity entry modules dependencies noPrelude allowed
         case checkedTarget of
           Nothing -> ioReturn ()
           Just receipt -> verifyCheckedTarget b p identity checkedInputs receipt
@@ -3142,16 +3159,19 @@ compileCrateForTargetStep maybeTarget checkedTarget retained codegenIdentity b p
                         specPairs <- stagePreparedSources work preparedSources
                         let spec =
                               pack
-                                [ "MLF-CRATE-1",
-                                  identity,
-                                  entry,
-                                  if noPrelude then "true" else "false",
-                                  pack (S.map packPair specPairs),
-                                  pack
-                                    (S.map (\path -> (path ++ "/unit.mlfci")) dependencies),
-                                  queries,
-                                  builtin
-                                ]
+                                ( S.append
+                                    [ "MLF-CRATE-1",
+                                      identity,
+                                      entry,
+                                      if noPrelude then "true" else "false",
+                                      pack (S.map packPair specPairs),
+                                      pack
+                                        (S.map (\path -> (path ++ "/unit.mlfci")) dependencies),
+                                      queries,
+                                      builtin
+                                    ]
+                                    (if allowed then [Crate.basePermission] else [])
+                                )
                         writeFile (work ++ "/crate.spec") spec
                         ioReturn (S.append extraInc [work ++ "/crate.spec", "-o", work ++ "/unit"])
                       Just receipt -> do
@@ -3565,7 +3585,8 @@ releasePackage b destination =
     let artifact =
           S.fromMaybe (panic "missing release library") (S.lookup eqString (M.packageName p) built)
     verifyInputs b
-    R.publish
+    R.publishWithPermission
+      (M.allowPreludeModule p "library")
       (artifact ++ "/unit.mlfci")
       (J.getText "sha256" "" (J.get "compiler" (tools b)))
       False
@@ -5580,7 +5601,17 @@ verifyCheckedLibraryReceipt b lookupReceipt pkg expectedNoPrelude maybeRep libRe
           ioReturn (importPath depRes)
       )
       (libraryDependencyIds (graph b) pkg expectedNoPrelude)
-  (_, expectedInputs, _) <- checkedCrateInputsFor b pkg Nothing expectedCrate "" (M.packageModules pkg) dependencies expectedNoPrelude
+  (_, expectedInputs, _) <-
+    checkedCrateInputsForWithPermission
+      b
+      pkg
+      Nothing
+      expectedCrate
+      ""
+      (M.packageModules pkg)
+      dependencies
+      expectedNoPrelude
+      (M.allowPreludeModule pkg "library")
   expectedLibKey <- fingerprint b (obj2 "kind" (J.str ("crate " ++ expectedCrate)) "inputs" expectedInputs)
   O.require
     ( scheduledSourcesMatch b pkg expectedInputs

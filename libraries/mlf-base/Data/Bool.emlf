@@ -1,0 +1,18 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Bool
+  ( Bool (..),
+    (&&),
+    (||),
+    not,
+    otherwise,
+    bool
+  )
+where
+
+import MLF.Primitive (Bool (..), (&&), (||), otherwise)
+
+not :: Bool -> Bool
+not b = if b then False else True
+
+bool :: forall a. a -> a -> Bool -> a
+bool f t b = if b then t else f

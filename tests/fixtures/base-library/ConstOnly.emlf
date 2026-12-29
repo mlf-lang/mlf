@@ -1,0 +1,14 @@
+-- mlf:syntax mlf-haskell-v1
+module Main where
+import Prelude
+import Data.Functor.Const
+
+data Phantom = Phantom
+
+value :: Const Int Phantom
+value = Const 42
+
+main :: IO ()
+main = do
+  print (getConst (read (show value) :: Const Int Phantom))
+  print (fmap getConst (read (show (Just value)) :: Maybe (Const Int Phantom)))

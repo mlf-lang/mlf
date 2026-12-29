@@ -1,0 +1,126 @@
+-- mlf:syntax mlf-haskell-v1
+-- File errors, invalid UTF-8 and getLine EOF raise catchable IOErrors.
+-- The primitive stdout/stderr writers and low-level stdin device failures
+-- retain the runtime's OS error boundary. There is no atomic append primitive,
+-- so this module deliberately does not provide appendFile.
+module System.IO
+  ( IO,
+    FilePath,
+    putChar,
+    putStr,
+    putStrLn,
+    print,
+    getLine,
+    getContents,
+    interact,
+    readFile,
+    writeFile,
+    putErrStr
+  )
+where
+
+import Data.Bool ((&&), (||))
+import Data.Eq (Eq (..))
+import Data.List (reverse)
+import Data.Ord ((<), (>=), (>))
+import MLF.Base.Internal (String, Num (..), chr, seq)
+import MLF.Primitive (ByteArray, Char, Int, IO, Monad (..), Show (show))
+import qualified MLF.Primitive as Prim
+
+type FilePath = String
+
+putChar :: Char -> IO ()
+putChar c = Prim.putStr (Prim.textFromChars [c])
+
+putStr :: String -> IO ()
+putStr s = Prim.putStr (Prim.textFromChars s)
+
+putStrLn :: String -> IO ()
+putStrLn s = Prim.putStrLn (Prim.textFromChars s)
+
+print :: forall a. Show a => a -> IO ()
+print x = putStrLn (show x)
+
+failIO :: forall a. String -> IO a
+failIO message = Prim.ioError (Prim.userError message)
+
+-- Decode RFC 3629 scalars into a reversed accumulator. A line boundary
+-- cannot split a valid scalar because LF is never a continuation byte.
+decode :: ByteArray -> Int -> String -> IO String
+decode bytes end initial =
+  let invalid = failIO "IO error: invalid UTF-8"
+      loop i acc =
+        if i == end
+          then return acc
+          else do
+            b <- Prim.readByteArray bytes i
+            if b < 128
+              then emit (i + 1) acc b
+              else if b < 194 then invalid
+              else if b < 224 then more (i + 1) acc (b - 192) 1 128
+              else if b < 240 then more (i + 1) acc (b - 224) 2 2048
+              else if b < 245 then more (i + 1) acc (b - 240) 3 65536
+              else invalid
+      more i acc code left minimumCode =
+        if left == 0
+          then if code < minimumCode || (code >= 55296 && code < 57344) || code > 1114111
+            then invalid
+            else emit i acc code
+          else if i == end then invalid
+          else do
+            b <- Prim.readByteArray bytes i
+            if b < 128 || b >= 192 then invalid
+              else more (i + 1) acc (code * 64 + b - 128) (left - 1) minimumCode
+      emit next acc code =
+        let c = chr code
+            out = c : acc
+         in seq c (seq out (loop next out))
+   in loop 0 initial
+
+getLine :: IO String
+getLine = do
+  bytes <- Prim.getByteLine
+  n <- Prim.lengthByteArray bytes
+  if n == 0
+    then failIO "IO error: getLine reached EOF"
+    else do
+      lastByte <- Prim.readByteArray bytes (n - 1)
+      chars <- decode bytes (if lastByte == 10 then n - 1 else n) []
+      return (reverse chars)
+
+getContents :: IO String
+getContents =
+  let collect acc = do
+        bytes <- Prim.getByteLine
+        n <- Prim.lengthByteArray bytes
+        if n == 0 then return (reverse acc)
+          else do
+            chars <- decode bytes n acc
+            collect chars
+   in collect []
+
+interact :: (String -> String) -> IO ()
+interact f = do
+  s <- getContents
+  putStr (f s)
+
+readFile :: FilePath -> IO String
+readFile p = do
+  result <- Prim.readByteFileOrError (Prim.textFromChars p) 1152921504606846975
+  case result of
+    (message, bytes) ->
+      if Prim.stringLength message == 0
+        then do
+          n <- Prim.lengthByteArray bytes
+          chars <- decode bytes n []
+          return (reverse chars)
+        else failIO (Prim.textToChars message)
+
+writeFile :: FilePath -> String -> IO ()
+writeFile p s = do
+  bytes <- Prim.byteArrayFromString (Prim.textFromChars s)
+  message <- Prim.writeByteFileOrError (Prim.textFromChars p) bytes
+  if Prim.stringLength message == 0 then return () else failIO (Prim.textToChars message)
+
+putErrStr :: String -> IO ()
+putErrStr s = Prim.putErr (Prim.textFromChars s)

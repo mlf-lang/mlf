@@ -1,0 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
+module Main where
+import Prelude
+
+main :: IO ()
+main = print (foldl' (\_ n -> if n == 0 then error "forced-accumulator" else n) (0 :: Int) [0, 1])

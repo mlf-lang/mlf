@@ -1,0 +1,32 @@
+-- mlf:syntax mlf-haskell-v1
+module Control.Monad.Zip
+  ( MonadZip (..)
+  )
+where
+
+import Control.Applicative (liftA2)
+import Data.Functor (Functor (fmap))
+import Data.List (unzip, zip, zipWith)
+import Data.Maybe (Maybe (..))
+import Data.Proxy (Proxy (..))
+import Data.Tuple (fst, snd)
+import MLF.Primitive (Monad (..))
+
+class Monad m => MonadZip (m :: * -> *) where
+  mzip :: forall a b. m a -> m b -> m (a, b)
+  mzipWith :: forall a b c. (a -> b -> c) -> m a -> m b -> m c
+  munzip :: forall a b. m (a, b) -> (m a, m b)
+  mzip = mzipWith (\a b -> (a, b))
+  mzipWith f ma mb = fmap (\(a, b) -> f a b) (mzip ma mb)
+  munzip mab = (fmap fst mab, fmap snd mab)
+
+instance MonadZip [] where
+  mzip = zip
+  mzipWith = zipWith
+  munzip = unzip
+
+instance MonadZip Maybe where
+  mzipWith = liftA2
+
+instance MonadZip Proxy where
+  mzipWith _ _ _ = Proxy

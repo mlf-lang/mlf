@@ -69,7 +69,7 @@ compareKey (Key a e) (Key b f) =
   let order = compareString a b
    in if order == 0 then F.compareEntity e f else order
 
-keyOwner (Key package entity) = Owner package (F.owner entity)
+keyOwner (Key package entity) = Owner package (F.supplyingModule entity)
 
 origin :: Symbol -> Owner
 origin symbol = case symbol of
@@ -124,7 +124,7 @@ comparePort left right = case (left,right) of
 validOwner (Owner package name) = stringLength package > 0 && stringLength name > 0
 
 validKey (Key package entity) =
-  validOwner (Owner package (F.owner entity)) && stringLength (F.spelling entity) > 0 &&
+  validOwner (Owner package (F.supplyingModule entity)) && stringLength (F.spelling entity) > 0 &&
     case F.parent entity of
       Nothing -> True
       Just (_,name) -> stringLength name > 0

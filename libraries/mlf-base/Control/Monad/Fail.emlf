@@ -1,0 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
+module Control.Monad.Fail
+  ( MonadFail (..)
+  )
+where
+
+import MLF.Primitive (MonadFail (..))

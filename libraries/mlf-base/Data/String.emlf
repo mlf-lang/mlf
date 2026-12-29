@@ -1,0 +1,54 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.String
+  ( String,
+    IsString (..),
+    lines,
+    words,
+    unlines,
+    unwords
+  )
+where
+
+import Data.Bool (Bool (..), not)
+import Data.Eq ((==))
+import Data.List ((++), break, dropWhile, intercalate)
+import MLF.Base.Internal (String, chr, isSpaceChar)
+import MLF.Primitive (Char, IsString (..))
+
+newlineChar :: Char
+newlineChar = chr 10
+
+spaceChar :: Char
+spaceChar = chr 32
+
+lines :: String -> [String]
+lines s =
+  case s of
+    [] -> []
+    _ ->
+      let (l, s') = break (\c -> c == newlineChar) s
+       in l
+            : ( case s' of
+                  [] -> []
+                  _ : rest -> lines rest
+              )
+
+unlines :: [String] -> String
+unlines ls =
+  case ls of
+    [] -> []
+    l : rest -> l ++ (newlineChar : unlines rest)
+
+words :: String -> [String]
+words s =
+  case dropWhile isSpaceChar s of
+    [] -> []
+    s' ->
+      let (w, s'') = break isSpaceChar s'
+       in w : words s''
+
+unwords :: [String] -> String
+unwords ws =
+  case ws of
+    [] -> []
+    _ -> intercalate [spaceChar] ws

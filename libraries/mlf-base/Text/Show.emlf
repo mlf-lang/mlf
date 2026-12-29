@@ -1,0 +1,25 @@
+-- mlf:syntax mlf-haskell-v1
+module Text.Show
+  ( ShowS,
+    Show (..),
+    showsPrec,
+    shows,
+    showChar,
+    showString,
+    showParen,
+    showListWith
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+import MLF.Base.ReadShow
+  ( Show (..),
+    ShowS,
+    showChar,
+    showListWith,
+    showParen,
+    showString,
+    shows,
+    showsPrec
+  )

@@ -42,23 +42,39 @@ import MLF.Primitive
 -- Dependency paths designate generated metadata, never upstream sources.
 data CrateSpec
   = CrateSpec String String PreludeMode [(String, String)] [String] String String
+  | AuthorizedBaseLibrary CrateSpec
 
+specAllowPrelude (AuthorizedBaseLibrary spec) =
+  Parser.isAuthorizedBaseLibraryIdentity (specIdentity spec) && eqString (specEntry spec) ""
+specAllowPrelude _ = False
+
+specIdentity (AuthorizedBaseLibrary spec) = specIdentity spec
 specIdentity (CrateSpec identity _ _ _ _ _ _) = identity
 
+specEntry (AuthorizedBaseLibrary spec) = specEntry spec
 specEntry (CrateSpec _ entry _ _ _ _ _) = entry
 
+specMode (AuthorizedBaseLibrary spec) = specMode spec
 specMode (CrateSpec _ _ mode _ _ _ _) = mode
 
+specSources (AuthorizedBaseLibrary spec) = specSources spec
 specSources (CrateSpec _ _ _ sources _ _ _) = sources
 
+specDependencies (AuthorizedBaseLibrary spec) = specDependencies spec
 specDependencies (CrateSpec _ _ _ _ dependencies _ _) = dependencies
 
+specCache (AuthorizedBaseLibrary spec) = specCache spec
 specCache (CrateSpec _ _ _ _ _ cache _) = cache
 
+specPrelude (AuthorizedBaseLibrary spec) = specPrelude spec
 specPrelude (CrateSpec _ _ _ _ _ _ prelude) = prelude
 
 -- Manifests use Main as the public default for an unnamed entry. Bind
 -- that entry to the source owner without assigning the script a header.
+bindSourceEntry (AuthorizedBaseLibrary spec) sources = do
+  bound <- bindSourceEntry spec sources
+  ensure (eqString (specEntry bound) "") "authorized base library cannot have an entry"
+  Right (AuthorizedBaseLibrary bound)
 bindSourceEntry spec@(CrateSpec identity entry mode paths dependencies cache prelude) sources =
   case find (\source -> eqString (Modules.moduleIdentity source) Modules.scriptOwner) sources of
     Nothing -> Right spec
@@ -72,129 +88,61 @@ bindSourceEntry spec@(CrateSpec identity entry mode paths dependencies cache pre
         "an unnamed module must be the crate entry"
       Right (CrateSpec identity Modules.scriptOwner mode paths dependencies cache prelude)
 
+withDependencies (AuthorizedBaseLibrary spec) dependencies =
+  AuthorizedBaseLibrary (withDependencies spec dependencies)
 withDependencies (CrateSpec identity entry mode sources _ cache prelude) dependencies =
   CrateSpec identity entry mode sources dependencies cache prelude
 
-decodeSpec text =
-  do
-    fields <- Separate.unpack text
-    let matchValueShared2 = fields
-     in case matchValueShared2 of
-          matchValueShared3 : matchValueShared4 ->
-            if MLF.Primitive.eqString matchValueShared3 "MLF-CRATE-1"
-              then case matchValueShared4 of
-                matchValueShared5 : matchValueShared6 ->
-                  case matchValueShared6 of
-                    matchValueShared7 : matchValueShared8 ->
-                      case matchValueShared8 of
-                        matchValueShared9 : matchValueShared10 ->
-                          case matchValueShared10 of
-                            matchValueShared11 : matchValueShared12 ->
-                              case matchValueShared12 of
-                                matchValueShared13 : matchValueShared14 ->
-                                  case matchValueShared14 of
-                                    matchValueShared15 : matchValueShared16 ->
-                                      case matchValueShared16 of
-                                        matchValueShared17 : matchValueShared18 ->
-                                          case matchValueShared18 of
-                                            [] ->
-                                              let identity = matchValueShared5
-                                               in let entry = matchValueShared7
-                                                   in let noPrelude = matchValueShared9
-                                                       in let sources = matchValueShared11
-                                                           in let dependencies = matchValueShared13
-                                                               in let cache = matchValueShared15
-                                                                   in let prelude = matchValueShared17
-                                                                       in do
-                                                                            ensure
-                                                                              (stringLength identity > 0)
-                                                                              "crate identity is empty"
-                                                                            mode <-
-                                                                              let matchValueShared1 = noPrelude
-                                                                               in if MLF.Primitive.eqString
-                                                                                    matchValueShared1
-                                                                                    "true"
-                                                                                    then Right NoImplicitPrelude
-                                                                                    else
-                                                                                      if MLF.Primitive.eqString
-                                                                                        matchValueShared1
-                                                                                        "false"
-                                                                                        then Right ImplicitPrelude
-                                                                                        else Left "invalid crate prelude mode"
-                                                                            sourceFields <- Separate.unpack sources
-                                                                            paths <-
-                                                                              traverseEither Separate.decodePair sourceFields
-                                                                            deps <- Separate.unpack dependencies
-                                                                            ensure
-                                                                              (not (null paths))
-                                                                              "crate has no source modules"
-                                                                            ensure
-                                                                              ( length paths
-                                                                                  == length
-                                                                                    ( nubBy
-                                                                                        (\a b -> eqString (fst a) (fst b))
-                                                                                        paths
-                                                                                    )
-                                                                              )
-                                                                              "duplicate crate source module"
-                                                                            traverseEither
-                                                                              ( \(name, path) ->
-                                                                                  do
-                                                                                    Separate.validModuleName name
-                                                                                    ensure
-                                                                                      (Host.absolutePath path)
-                                                                                      "crate source path must be absolute"
-                                                                              )
-                                                                              paths
-                                                                            ensure
-                                                                              ( eqString entry ""
-                                                                                  || any (\p -> eqString (fst p) entry) paths
-                                                                              )
-                                                                              "crate entry module is outside its source inventory"
-                                                                            ensure
-                                                                              (Host.absolutePath cache)
-                                                                              "crate query cache path must be absolute"
-                                                                            ensure
-                                                                              (Host.absolutePath prelude)
-                                                                              "shared prelude artifact prefix must be absolute"
-                                                                            Right
-                                                                              ( CrateSpec
-                                                                                  identity
-                                                                                  entry
-                                                                                  mode
-                                                                                  ( sortBy
-                                                                                      (\a b -> compareString (fst a) (fst b))
-                                                                                      paths
-                                                                                  )
-                                                                                  deps
-                                                                                  cache
-                                                                                  prelude
-                                                                              )
-                                            _ ->
-                                              Left
-                                                "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                                        _ ->
-                                          Left
-                                            "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                                    _ ->
-                                      Left
-                                        "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                                _ ->
-                                  Left
-                                    "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                            _ ->
-                              Left
-                                "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                        _ ->
-                          Left
-                            "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                    _ -> Left "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-                _ -> Left "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-              else Left "unsupported or malformed crate specification (expected MLF-CRATE-1)"
-          _ -> Left "unsupported or malformed crate specification (expected MLF-CRATE-1)"
+-- Retain the original eight fields for every unprivileged producer.
+-- The ninth field is an explicit opt-in, never inferred from the name.
+basePermission :: String
+basePermission = "allow-prelude-module=true"
+
+decodeSpec text = do
+  fields <- Separate.unpack text
+  let malformed = Left "unsupported or malformed crate specification (expected MLF-CRATE-1)"
+  case fields of
+    tag : identity : entry : noPrelude : sources : dependencies : cache : prelude : extra ->
+      if not (eqString tag "MLF-CRATE-1")
+        then malformed
+        else do
+          ensure (stringLength identity > 0) "crate identity is empty"
+          authorized <- case extra of
+            [] -> Right False
+            [permission] -> do
+              ensure
+                (eqString permission basePermission && Parser.isAuthorizedBaseLibraryIdentity identity && eqString entry "")
+                "invalid base library permission"
+              Right True
+            _ -> malformed
+          mode <-
+            if eqString noPrelude "true"
+              then Right NoImplicitPrelude
+              else if eqString noPrelude "false" then Right ImplicitPrelude else Left "invalid crate prelude mode"
+          sourceFields <- Separate.unpack sources
+          paths <- traverseEither Separate.decodePair sourceFields
+          deps <- Separate.unpack dependencies
+          ensure (not (null paths)) "crate has no source modules"
+          ensure (length paths == length (nubBy (\a b -> eqString (fst a) (fst b)) paths)) "duplicate crate source module"
+          traverseEither
+            ( \(name, path) -> do
+                Separate.validModuleName name
+                ensure (Host.absolutePath path) "crate source path must be absolute"
+            )
+            paths
+          ensure
+            (eqString entry "" || any (\p -> eqString (fst p) entry) paths)
+            "crate entry module is outside its source inventory"
+          ensure (Host.absolutePath cache) "crate query cache path must be absolute"
+          ensure (Host.absolutePath prelude) "shared prelude artifact prefix must be absolute"
+          let spec = CrateSpec identity entry mode (sortBy (\a b -> compareString (fst a) (fst b)) paths) deps cache prelude
+          Right (if authorized then AuthorizedBaseLibrary spec else spec)
+    _ -> malformed
 
 loadSources :: [(String, String)] -> IO (Either String [SourceModule])
-loadSources = loadSourcesInPackage "main"
+loadSources paths = do
+  result <- loadSourcesObservedWith False Parser.BareSource paths
+  ioReturn (mapEither fst result)
 
 loadSourcesInPackage :: String -> [(String, String)] -> IO (Either String [SourceModule])
 loadSourcesInPackage sourcePackage paths = do
@@ -241,17 +189,19 @@ observedText path = do
 -- Reconstruct the parsed, sorted table. No directory is searched in
 -- MLF-CRATE-1. A failed lookup rejects the observation instead of dropping
 -- the missing row. An empty entry is the protocol's library bit.
-canonicalSpec (CrateSpec identity entry mode sources dependencies cache prelude) =
-  Separate.pack
-    [ "MLF-CRATE-1",
-      identity,
-      entry,
-      case mode of NoImplicitPrelude -> "true"; ImplicitPrelude -> "false",
-      Separate.pack (map (\(name, path) -> Separate.pack [name, path]) sources),
-      Separate.pack dependencies,
-      cache,
-      prelude
-    ]
+canonicalSpec spec = Separate.pack (specFields spec)
+
+specFields (AuthorizedBaseLibrary spec) = append (specFields spec) [basePermission]
+specFields (CrateSpec identity entry mode sources dependencies cache prelude) =
+  [ "MLF-CRATE-1",
+    identity,
+    entry,
+    case mode of NoImplicitPrelude -> "true"; ImplicitPrelude -> "false",
+    Separate.pack (map (\(name, path) -> Separate.pack [name, path]) sources),
+    Separate.pack dependencies,
+    cache,
+    prelude
+  ]
 
 -- .hs has exactly one admissible dialect. For other suffixes read the
 -- selector from the same bytes. Neither branch certifies a valid module.
@@ -301,7 +251,9 @@ loadSourcesObserved ::
   String ->
   [(String, String)] ->
   IO (Either String ([SourceModule], Maybe [SourceStamp]))
-loadSourcesObserved observe sourcePackage paths =
+loadSourcesObserved observe sourcePackage = loadSourcesObservedWith observe (Parser.PackageSource sourcePackage False)
+
+loadSourcesObservedWith observe origin paths =
   let go sources stamps remaining = case remaining of
         [] -> ioReturn (Right (reverse sources, mapOptional reverse stamps))
         (name, path) : rest -> do
@@ -310,7 +262,7 @@ loadSourcesObserved observe sourcePackage paths =
             then ioReturn (Left ("crate source does not exist: " ++ path))
             else do
               text <- readFile path
-              case Parser.parseModuleInPackage sourcePackage path text of
+              case Parser.parseSourceModuleWith origin Nothing path text of
                 Left message -> ioReturn (Left message)
                 Right source ->
                   case do
@@ -583,29 +535,40 @@ sourceCompilationNamesWithInterfaces entry interfaces sources modules =
     (sourceCompilationNames entry sources modules)
     (hiddenInterfaceDisplayNames interfaces)
 
-prepareFileCrate finish = prepareCrateUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish)
+prepareFileCrate finish = prepareCrateUsingWith Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrateWith finish)
 
-prepareFileCratePhased finish = prepareCratePhasedUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish)
+prepareFileCratePhased finish = prepareCratePhasedUsingWith Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrateWith finish)
 
-resolveFileCrate finish mode external externalFrontend externalData definition sources =
-  let capture bindings source env exported renamed frontend =
+resolveFileCrate finish = resolveFileCrateWith finish False
+
+resolveFileCrateWith finish allowed mode external externalFrontend externalData definition sources =
+  let customPrelude =
+        M.member compareString "Prelude" external
+          && not (any (\s -> eqString (Modules.moduleIdentity s) "Prelude") sources)
+      capture bindings source env exported renamed frontend =
         let owner = Modules.moduleIdentity source
             hasMain = any (\v -> eqString (Modules.valueName v) "main") (Modules.sourceValues source)
             entry = Modules.moduleEntryExpr bindings owner hasMain env renamed
          in seq owner (seq hasMain (Right (CompilationModule owner renamed entry (Right exported) frontend)))
       collect selected original bindings units _ newtypes =
-        let reach = Modules.crateReach selected original
+        let reach = Modules.crateReachWith customPrelude selected original
             result = CompilationModules bindings units reach
          in seq (M.foldlWithKeyStrict (\_ name reachable -> seq name (seq (Set.size reachable) ())) () reach) (result, newtypes, finish result)
       run = Modules.resolveModuleRowsWithFrontendData externalFrontend externalData (Modules.resolveFileModuleUsingWithFrontend capture) collect
-   in Modules.resolveWithTermKeyUsing run mode external definition definition sources
+   in Modules.resolveWithTermKeyUsingWith allowed run mode external definition definition sources
 
-prepareCrateUsing partsFor buildPlan resolve spec interfaces sources =
+prepareCrateUsing partsFor buildPlan resolve =
+  prepareCrateUsingWith partsFor buildPlan (\_ -> resolve)
+
+prepareCrateUsingWith partsFor buildPlan resolve spec interfaces sources =
   mapLeft
     (\(CompileError _ message) -> message)
-    (prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources)
+    (prepareCratePhasedUsingWith partsFor buildPlan resolve spec interfaces sources)
 
-prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
+prepareCratePhasedUsing partsFor buildPlan resolve =
+  prepareCratePhasedUsingWith partsFor buildPlan (\_ -> resolve)
+
+prepareCratePhasedUsingWith partsFor buildPlan resolve spec interfaces sources = do
   (inputs@(CompilationModules table resolved ownedReach), allNewtypes, complete) <-
     mapLeft
       (CompileError ModuleResolution)
@@ -632,9 +595,9 @@ prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
               mangle =
                 \entity ->
                   Artifact.definitionNameEncoded
-                    (M.findWithDefault compareString encodedDefault (Modules.owner entity) encodedOwners)
+                    (M.findWithDefault compareString encodedDefault (Modules.supplyingModule entity) encodedOwners)
                     entity
-          resolve (specMode spec) external externalFrontend externalData mangle sources
+          resolve (specAllowPrelude spec) (specMode spec) external externalFrontend externalData mangle sources
       )
   let symbols = Modules.bindingSymbols table
       ownBindings = Dependency.BoundValues symbols (concatMap compilationBindings resolved)
@@ -910,23 +873,28 @@ installedImages prefix iface body = do
 -- fresh files in an exclusive directory on the destination filesystem.
 -- Publish the object first and the matching interface last.
 writeBuiltinImages prefix iface body =
-  AP.attempt (do
-    -- As in writeRawAtomic, follow symlinks to directories. Reject
-    -- either destination before replacing even the first member.
-    objectDirectory <- directoryExists (prefix ++ ".mlfco")
-    interfaceDirectory <- directoryExists (prefix ++ ".mlfci")
-    Transaction.check (not (objectDirectory || interfaceDirectory)) "artifact destination is a directory"
-    directory <- hostParentDirectory prefix
-    parent <- canonicalPath directory
-    Transaction.scratch (parent ++ "/.mlf-prelude-") (\dir -> do
-      let publish suffix bytes = do
-            let staged = dir ++ "/builtin" ++ suffix
-            Storage.writeRaw staged bytes >>= AP.need
-            same <- exactImage staged bytes
-            Transaction.check same "changed staged Prelude image"
-            Transaction.replace staged (prefix ++ suffix)
-      publish ".mlfco" body
-      publish ".mlfci" iface))
+  AP.attempt
+    ( do
+        -- As in writeRawAtomic, follow symlinks to directories. Reject
+        -- either destination before replacing even the first member.
+        objectDirectory <- directoryExists (prefix ++ ".mlfco")
+        interfaceDirectory <- directoryExists (prefix ++ ".mlfci")
+        Transaction.check (not (objectDirectory || interfaceDirectory)) "artifact destination is a directory"
+        directory <- hostParentDirectory prefix
+        parent <- canonicalPath directory
+        Transaction.scratch
+          (parent ++ "/.mlf-prelude-")
+          ( \dir -> do
+              let publish suffix bytes = do
+                    let staged = dir ++ "/builtin" ++ suffix
+                    Storage.writeRaw staged bytes >>= AP.need
+                    same <- exactImage staged bytes
+                    Transaction.check same "changed staged Prelude image"
+                    Transaction.replace staged (prefix ++ suffix)
+              publish ".mlfco" body
+              publish ".mlfci" iface
+          )
+    )
 
 exactImage = exactImageProfiled Nothing
 
@@ -1085,7 +1053,7 @@ loadDecodedSpec ::
   CrateSpec ->
   IO (Either String (CrateSpec, [SourceModule], a, Maybe [SourceStamp]))
 loadDecodedSpec observe load spec = do
-  sourceResult <- loadSourcesObserved observe (specIdentity spec) (specSources spec)
+  sourceResult <- loadSourcesObservedWith observe (Parser.PackageSource (specIdentity spec) (specAllowPrelude spec)) (specSources spec)
   -- Preserve the original effect order even when parsing returned Left.
   paths <- mapM canonicalPath (specDependencies spec)
   dependencies <- load paths

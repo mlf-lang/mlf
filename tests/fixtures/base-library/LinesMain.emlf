@@ -1,0 +1,13 @@
+-- mlf:syntax mlf-haskell-v1
+module Main where
+import Prelude
+import Control.Exception (try, ioeGetErrorString)
+
+main :: IO ()
+main = do
+  first <- getLine
+  second <- getLine
+  third <- getLine
+  end <- try getLine
+  print (first == "" && second == "ab\r" && third == "é" &&
+    either (\e -> ioeGetErrorString e == "IO error: getLine reached EOF") (const False) end)

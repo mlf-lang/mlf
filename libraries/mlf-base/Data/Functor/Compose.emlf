@@ -1,0 +1,81 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Functor.Compose
+  ( Compose (..)
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+import Control.Applicative (Alternative (..), Applicative (..), liftA2)
+import Data.Eq (Eq (..))
+import Data.Foldable (Foldable (..))
+import Data.Function (($))
+import Data.Functor (Functor (..))
+import Data.Functor.Classes
+  ( Eq1 (..),
+    Ord1 (..),
+    Read1 (..),
+    Show1 (..),
+    compare1,
+    eq1,
+    readsData,
+    readsPrec1,
+    readsUnaryWith,
+    showsPrec1,
+    showsUnaryWith
+  )
+import Data.Functor.Contravariant (Contravariant (..))
+import Data.Ord (Ord (..))
+import Data.Traversable (Traversable (..))
+import MLF.Base.ReadShow (Read (..), Show (..))
+
+newtype Compose (f :: * -> *) (g :: * -> *) a = Compose { getCompose :: f (g a) }
+
+instance forall (f :: * -> *) (g :: * -> *). (Eq1 f, Eq1 g) => Eq1 (Compose f g) where
+  liftEq eq (Compose x) (Compose y) = liftEq (liftEq eq) x y
+
+instance forall (f :: * -> *) (g :: * -> *). (Ord1 f, Ord1 g) => Ord1 (Compose f g) where
+  liftCompare cmp (Compose x) (Compose y) = liftCompare (liftCompare cmp) x y
+
+instance forall (f :: * -> *) (g :: * -> *). (Read1 f, Read1 g) => Read1 (Compose f g) where
+  liftReadsPrec rp rl =
+    readsData $
+      readsUnaryWith (liftReadsPrec (liftReadsPrec rp rl) (liftReadList rp rl)) "Compose" Compose
+
+instance forall (f :: * -> *) (g :: * -> *). (Show1 f, Show1 g) => Show1 (Compose f g) where
+  liftShowsPrec sp sl d (Compose x) =
+    showsUnaryWith (liftShowsPrec (liftShowsPrec sp sl) (liftShowList sp sl)) "Compose" d x
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Eq1 f, Eq1 g, Eq a) => Eq (Compose f g a) where
+  (==) = eq1
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Ord1 f, Ord1 g, Ord a) => Ord (Compose f g a) where
+  compare = compare1
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Read1 f, Read1 g, Read a) => Read (Compose f g a) where
+  readsPrec = readsPrec1
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Show1 f, Show1 g, Show a) => Show (Compose f g a) where
+  show x = showsPrec1 0 x ""
+
+instance forall (f :: * -> *) (g :: * -> *). (Functor f, Functor g) => Functor (Compose f g) where
+  fmap f (Compose x) = Compose (fmap (fmap f) x)
+
+instance forall (f :: * -> *) (g :: * -> *). (Foldable f, Foldable g) => Foldable (Compose f g) where
+  foldr f z (Compose t) = foldr (\ga acc -> foldr f acc ga) z t
+
+instance forall (f :: * -> *) (g :: * -> *). (Traversable f, Traversable g) => Traversable (Compose f g) where
+  traverseWith pureF apF f (Compose t) =
+    apF (pureF Compose) (traverseWith pureF apF (traverseWith pureF apF f) t)
+
+instance forall (f :: * -> *) (g :: * -> *). (Applicative f, Applicative g) => Applicative (Compose f g) where
+  pure x = Compose (pure (pure x))
+  Compose f <*> Compose x = Compose (liftA2 (<*>) f x)
+  liftA2 f (Compose x) (Compose y) = Compose (liftA2 (liftA2 f) x y)
+
+instance forall (f :: * -> *) (g :: * -> *). (Alternative f, Applicative g) => Alternative (Compose f g) where
+  empty = Compose empty
+  Compose x <|> Compose y = Compose (x <|> y)
+
+instance forall (f :: * -> *) (g :: * -> *). (Functor f, Contravariant g) => Contravariant (Compose f g) where
+  contramap f (Compose fga) = Compose (fmap (contramap f) fga)

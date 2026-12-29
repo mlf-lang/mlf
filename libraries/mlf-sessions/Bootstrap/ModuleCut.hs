@@ -87,10 +87,13 @@ previous inputs receipt = do
       Right (walk [] [] inputs (reverse saved))
     _ -> Left invalid
 
-sites spec sources =
-  let unit source =
+sites spec sources external =
+  let customPrelude =
+        M.member compareString "Prelude" external
+          && not (any (\s -> eqString (Modules.moduleIdentity s) "Prelude") sources)
+      unit source =
         let row item = (Modules.importedModule item,Modules.importSelection item)
-         in (Modules.moduleIdentity source,map row (Modules.importsFor (Crate.specMode spec) source))
+         in (Modules.moduleIdentity source,map row (Modules.importsForWith customPrelude (Crate.specMode spec) source))
    in map unit sources
 
 -- Deduplicate only in the component projection. The full ordered import

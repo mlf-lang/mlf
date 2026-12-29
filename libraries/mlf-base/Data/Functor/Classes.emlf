@@ -1,0 +1,361 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Functor.Classes
+  ( Eq1 (..),
+    eq1,
+    Ord1 (..),
+    compare1,
+    Read1 (..),
+    readsPrec1,
+    Show1 (..),
+    showsPrec1,
+    Eq2 (..),
+    eq2,
+    Ord2 (..),
+    compare2,
+    Read2 (..),
+    readsPrec2,
+    Show2 (..),
+    showsPrec2,
+    readsData,
+    readsUnaryWith,
+    readsBinaryWith,
+    showsUnaryWith,
+    showsBinaryWith,
+    readsUnary,
+    readsUnary1,
+    readsBinary1,
+    showsUnary,
+    showsUnary1,
+    showsBinary1
+  )
+where
+
+import Control.Applicative (Const (..), ZipList (..))
+import Data.Bool (Bool (..), (&&))
+import Data.Either (Either (..))
+import Data.Eq (Eq (..))
+import Data.Function (($), (.))
+import Data.Functor.Identity (Identity (..))
+import Data.List ((++))
+import Data.Maybe (Maybe (..))
+import Data.Monoid (mappend)
+import Data.Ord (Ord (..), Ordering (..), (>))
+import Data.Proxy (Proxy (..))
+import MLF.Base.Internal (String, chr)
+import MLF.Base.ReadShow
+  ( Read (..),
+    ReadS,
+    Show (..),
+    ShowS,
+    lex,
+    readListWith,
+    readParen,
+    showChar,
+    showListWith,
+    showParen,
+    showString,
+    showsPrec
+  )
+import MLF.Primitive (Int)
+
+class Eq1 (f :: * -> *) where
+  liftEq :: forall a b. (a -> b -> Bool) -> f a -> f b -> Bool
+
+eq1 :: forall (f :: * -> *) a. (Eq1 f, Eq a) => f a -> f a -> Bool
+eq1 = liftEq (==)
+
+class Eq1 f => Ord1 (f :: * -> *) where
+  liftCompare :: forall a b. (a -> b -> Ordering) -> f a -> f b -> Ordering
+
+compare1 :: forall (f :: * -> *) a. (Ord1 f, Ord a) => f a -> f a -> Ordering
+compare1 = liftCompare compare
+
+class Read1 (f :: * -> *) where
+  liftReadsPrec :: forall a. (Int -> ReadS a) -> ReadS [a] -> Int -> ReadS (f a)
+  liftReadList :: forall a. (Int -> ReadS a) -> ReadS [a] -> ReadS [f a]
+  liftReadList rp rl = readListWith (liftReadsPrec rp rl 0)
+
+bindReads :: forall a b. [a] -> (a -> [b]) -> [b]
+bindReads xs f =
+  case xs of
+    [] -> []
+    x : rest -> f x ++ bindReads rest f
+
+readsPrec1 :: forall (f :: * -> *) a. (Read1 f, Read a) => Int -> ReadS (f a)
+readsPrec1 = liftReadsPrec readsPrec readList
+
+class Show1 (f :: * -> *) where
+  liftShowsPrec :: forall a. (Int -> a -> ShowS) -> ([a] -> ShowS) -> Int -> f a -> ShowS
+  liftShowList :: forall a. (Int -> a -> ShowS) -> ([a] -> ShowS) -> [f a] -> ShowS
+  liftShowList sp sl = showListWith (liftShowsPrec sp sl 0)
+
+showsPrec1 :: forall (f :: * -> *) a. (Show1 f, Show a) => Int -> f a -> ShowS
+showsPrec1 = liftShowsPrec showsPrec showList
+
+class Eq2 (f :: * -> * -> *) where
+  liftEq2 :: forall a b c d. (a -> b -> Bool) -> (c -> d -> Bool) -> f a c -> f b d -> Bool
+
+eq2 :: forall (f :: * -> * -> *) a b. (Eq2 f, Eq a, Eq b) => f a b -> f a b -> Bool
+eq2 = liftEq2 (==) (==)
+
+class Eq2 f => Ord2 (f :: * -> * -> *) where
+  liftCompare2 :: forall a b c d. (a -> b -> Ordering) -> (c -> d -> Ordering) -> f a c -> f b d -> Ordering
+
+compare2 :: forall (f :: * -> * -> *) a b. (Ord2 f, Ord a, Ord b) => f a b -> f a b -> Ordering
+compare2 = liftCompare2 compare compare
+
+class Read2 (f :: * -> * -> *) where
+  liftReadsPrec2 :: forall a b. (Int -> ReadS a) -> ReadS [a] -> (Int -> ReadS b) -> ReadS [b] -> Int -> ReadS (f a b)
+  liftReadList2 :: forall a b. (Int -> ReadS a) -> ReadS [a] -> (Int -> ReadS b) -> ReadS [b] -> ReadS [f a b]
+  liftReadList2 rp1 rl1 rp2 rl2 = readListWith (liftReadsPrec2 rp1 rl1 rp2 rl2 0)
+
+readsPrec2 :: forall (f :: * -> * -> *) a b. (Read2 f, Read a, Read b) => Int -> ReadS (f a b)
+readsPrec2 = liftReadsPrec2 readsPrec readList readsPrec readList
+
+class Show2 (f :: * -> * -> *) where
+  liftShowsPrec2 :: forall a b. (Int -> a -> ShowS) -> ([a] -> ShowS) -> (Int -> b -> ShowS) -> ([b] -> ShowS) -> Int -> f a b -> ShowS
+  liftShowList2 :: forall a b. (Int -> a -> ShowS) -> ([a] -> ShowS) -> (Int -> b -> ShowS) -> ([b] -> ShowS) -> [f a b] -> ShowS
+  liftShowList2 sp1 sl1 sp2 sl2 = showListWith (liftShowsPrec2 sp1 sl1 sp2 sl2 0)
+
+showsPrec2 :: forall (f :: * -> * -> *) a b. (Show2 f, Show a, Show b) => Int -> f a b -> ShowS
+showsPrec2 = liftShowsPrec2 showsPrec showList showsPrec showList
+
+readsData :: forall a. (String -> ReadS a) -> Int -> ReadS a
+readsData reader d =
+  readParen (d > 10) (\s -> bindReads (lex s) (\(name, rest) -> reader name rest))
+
+readsUnaryWith :: forall a t. (Int -> ReadS a) -> String -> (a -> t) -> String -> ReadS t
+readsUnaryWith rp name cons kw s =
+  if kw == name then bindReads (rp 11 s) (\(x, rest) -> [(cons x, rest)]) else []
+
+readsBinaryWith :: forall a b t. (Int -> ReadS a) -> (Int -> ReadS b) -> String -> (a -> b -> t) -> String -> ReadS t
+readsBinaryWith rp1 rp2 name cons kw s =
+  if kw == name
+    then bindReads (rp1 11 s) (\(x, rest) ->
+           bindReads (rp2 11 rest) (\(y, more) -> [(cons x y, more)]))
+    else []
+
+showsUnaryWith :: forall a. (Int -> a -> ShowS) -> String -> Int -> a -> ShowS
+showsUnaryWith sp name d x =
+  showParen (d > 10) $ showString name . showChar (chr 32) . sp 11 x
+
+showsBinaryWith :: forall a b. (Int -> a -> ShowS) -> (Int -> b -> ShowS) -> String -> Int -> a -> b -> ShowS
+showsBinaryWith sp1 sp2 name d x y =
+  showParen (d > 10) $ showString name . showChar (chr 32) . sp1 11 x . showChar (chr 32) . sp2 11 y
+
+readsUnary :: forall a t. Read a => String -> (a -> t) -> String -> ReadS t
+readsUnary = readsUnaryWith readsPrec
+
+readsUnary1 :: forall (f :: * -> *) a t. (Read1 f, Read a) => String -> (f a -> t) -> String -> ReadS t
+readsUnary1 = readsUnaryWith readsPrec1
+
+readsBinary1 :: forall (f :: * -> *) (g :: * -> *) a t. (Read1 f, Read1 g, Read a) => String -> (f a -> g a -> t) -> String -> ReadS t
+readsBinary1 = readsBinaryWith readsPrec1 readsPrec1
+
+showsUnary :: forall a. Show a => String -> Int -> a -> ShowS
+showsUnary name = showsUnaryWith showsPrec name
+
+showsUnary1 :: forall (f :: * -> *) a. (Show1 f, Show a) => String -> Int -> f a -> ShowS
+showsUnary1 name = showsUnaryWith showsPrec1 name
+
+showsBinary1 :: forall (f :: * -> *) (g :: * -> *) a. (Show1 f, Show1 g, Show a) => String -> Int -> f a -> g a -> ShowS
+showsBinary1 name = showsBinaryWith showsPrec1 showsPrec1 name
+
+instance Eq1 Maybe where
+  liftEq _ Nothing Nothing = True
+  liftEq _ Nothing (Just _) = False
+  liftEq _ (Just _) Nothing = False
+  liftEq eq (Just x) (Just y) = eq x y
+
+instance Ord1 Maybe where
+  liftCompare _ Nothing Nothing = EQ
+  liftCompare _ Nothing (Just _) = LT
+  liftCompare _ (Just _) Nothing = GT
+  liftCompare cmp (Just x) (Just y) = cmp x y
+
+instance Read1 Maybe where
+  liftReadsPrec rp _ d s =
+    readParen
+      False
+      (\r -> bindReads (lex r) (\(tok, r1) -> if tok == "Nothing" then [(Nothing, r1)] else []))
+      s
+      ++ readsData (readsUnaryWith rp "Just" Just) d s
+
+instance Show1 Maybe where
+  liftShowsPrec _ _ _ Nothing = showString "Nothing"
+  liftShowsPrec sp _ d (Just x) = showsUnaryWith sp "Just" d x
+
+instance Eq1 [] where
+  liftEq _ [] [] = True
+  liftEq _ [] (_ : _) = False
+  liftEq _ (_ : _) [] = False
+  liftEq eq (x : xs) (y : ys) = eq x y && liftEq eq xs ys
+
+instance Ord1 [] where
+  liftCompare _ [] [] = EQ
+  liftCompare _ [] (_ : _) = LT
+  liftCompare _ (_ : _) [] = GT
+  liftCompare cmp (x : xs) (y : ys) =
+    case cmp x y of
+      EQ -> liftCompare cmp xs ys
+      other -> other
+
+instance Read1 [] where
+  liftReadsPrec _ rl _ = rl
+
+instance Show1 [] where
+  liftShowsPrec _ sl _ = sl
+
+instance Eq1 Proxy where
+  liftEq _ _ _ = True
+
+instance Ord1 Proxy where
+  liftCompare _ _ _ = EQ
+
+instance Read1 Proxy where
+  liftReadsPrec _ _ _ =
+    readParen
+      False
+      (\s -> bindReads (lex s) (\(tok, s1) -> if tok == "Proxy" then [(Proxy, s1)] else []))
+
+instance Show1 Proxy where
+  liftShowsPrec _ _ _ _ = showString "Proxy"
+
+instance Eq1 Identity where
+  liftEq eq (Identity x) (Identity y) = eq x y
+
+instance Ord1 Identity where
+  liftCompare cmp (Identity x) (Identity y) = cmp x y
+
+instance Read1 Identity where
+  liftReadsPrec rp _ = readsData (readsUnaryWith rp "Identity" Identity)
+
+instance Show1 Identity where
+  liftShowsPrec sp _ d (Identity x) = showsUnaryWith sp "Identity" d x
+
+instance Eq1 ZipList where
+  liftEq eq (ZipList xs) (ZipList ys) = liftEq eq xs ys
+
+instance Ord1 ZipList where
+  liftCompare cmp (ZipList xs) (ZipList ys) = liftCompare cmp xs ys
+
+instance Read1 ZipList where
+  liftReadsPrec _ rl = readsData (readsUnaryWith (\_ -> rl) "ZipList" ZipList)
+
+instance Show1 ZipList where
+  liftShowsPrec _ sl d (ZipList xs) = showsUnaryWith (\_ -> sl) "ZipList" d xs
+
+instance Eq2 (,) where
+  liftEq2 e1 e2 (x1, y1) (x2, y2) = e1 x1 x2 && e2 y1 y2
+
+instance Ord2 (,) where
+  liftCompare2 c1 c2 (x1, y1) (x2, y2) =
+    case c1 x1 x2 of
+      EQ -> c2 y1 y2
+      other -> other
+
+instance Read2 (,) where
+  liftReadsPrec2 rp1 _ rp2 _ _ =
+    readParen
+      False
+      ( \r ->
+          bindReads
+            (lex r)
+            ( \(t1, s1) ->
+                if t1 == "("
+                  then
+                    bindReads
+                      (rp1 0 s1)
+                      ( \(x, s2) ->
+                          bindReads
+                            (lex s2)
+                            ( \(t2, s3) ->
+                                if t2 == ","
+                                  then
+                                    bindReads
+                                      (rp2 0 s3)
+                                      ( \(y, s4) ->
+                                          bindReads
+                                            (lex s4)
+                                            (\(t3, s5) -> if t3 == ")" then [((x, y), s5)] else [])
+                                      )
+                                  else []
+                            )
+                      )
+                  else []
+            )
+      )
+
+instance Show2 (,) where
+  liftShowsPrec2 sp1 _ sp2 _ _ (x, y) =
+    showChar (chr 40) . sp1 0 x . showChar (chr 44) . sp2 0 y . showChar (chr 41)
+
+instance Eq a => Eq1 ((,) a) where
+  liftEq = liftEq2 (==)
+
+instance Ord a => Ord1 ((,) a) where
+  liftCompare = liftCompare2 compare
+
+instance Read a => Read1 ((,) a) where
+  liftReadsPrec = liftReadsPrec2 readsPrec readList
+
+instance Show a => Show1 ((,) a) where
+  liftShowsPrec = liftShowsPrec2 showsPrec showList
+
+instance Eq2 Either where
+  liftEq2 e1 _ (Left x) (Left y) = e1 x y
+  liftEq2 _ _ (Left _) (Right _) = False
+  liftEq2 _ _ (Right _) (Left _) = False
+  liftEq2 _ e2 (Right x) (Right y) = e2 x y
+
+instance Ord2 Either where
+  liftCompare2 c1 _ (Left x) (Left y) = c1 x y
+  liftCompare2 _ _ (Left _) (Right _) = LT
+  liftCompare2 _ _ (Right _) (Left _) = GT
+  liftCompare2 _ c2 (Right x) (Right y) = c2 x y
+
+instance Read2 Either where
+  liftReadsPrec2 rp1 _ rp2 _ =
+    readsData (appendReads (readsUnaryWith rp1 "Left" Left) (readsUnaryWith rp2 "Right" Right))
+    where
+      appendReads f g name s = f name s ++ g name s
+
+instance Show2 Either where
+  liftShowsPrec2 sp1 _ _ _ d (Left x) = showsUnaryWith sp1 "Left" d x
+  liftShowsPrec2 _ _ sp2 _ d (Right y) = showsUnaryWith sp2 "Right" d y
+
+instance Eq a => Eq1 (Either a) where
+  liftEq = liftEq2 (==)
+
+instance Ord a => Ord1 (Either a) where
+  liftCompare = liftCompare2 compare
+
+instance Read a => Read1 (Either a) where
+  liftReadsPrec = liftReadsPrec2 readsPrec readList
+
+instance Show a => Show1 (Either a) where
+  liftShowsPrec = liftShowsPrec2 showsPrec showList
+
+instance Eq2 Const where
+  liftEq2 eq _ (Const x) (Const y) = eq x y
+
+instance Ord2 Const where
+  liftCompare2 cmp _ (Const x) (Const y) = cmp x y
+
+instance Read2 Const where
+  liftReadsPrec2 rp _ _ _ = readsData (readsUnaryWith rp "Const" Const)
+
+instance Show2 Const where
+  liftShowsPrec2 sp _ _ _ d (Const x) = showsUnaryWith sp "Const" d x
+
+instance Eq a => Eq1 (Const a) where
+  liftEq = liftEq2 (==)
+
+instance Ord a => Ord1 (Const a) where
+  liftCompare = liftCompare2 compare
+
+instance Read a => Read1 (Const a) where
+  liftReadsPrec = liftReadsPrec2 readsPrec readList
+
+instance Show a => Show1 (Const a) where
+  liftShowsPrec = liftShowsPrec2 showsPrec showList

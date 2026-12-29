@@ -1,0 +1,654 @@
+-- mlf:syntax mlf-haskell-v1
+module MLF.Base.ReadShow
+  ( Show (..),
+    ShowS,
+    showsPrec,
+    shows,
+    showChar,
+    showString,
+    showParen,
+    showListWith,
+    ReadS,
+    Read (..),
+    reads,
+    readParen,
+    readListWith,
+    readListDefault,
+    readRecord,
+    lex,
+    readMaybe,
+    readEither,
+    read
+  )
+where
+
+import Data.Bool (Bool (..), (&&), (||), not)
+import Data.Either (Either (..))
+import Data.Eq (Eq (..))
+import Data.Function ((.), id)
+import Data.Semigroup ((<>))
+import Data.Maybe (Maybe (..))
+import Data.Ord (Ordering (..), (<), (>), (<=), (>=))
+import Data.Proxy (Proxy (..))
+import MLF.Base.Internal
+  ( String,
+    Num (..),
+    chr,
+    dropWhile,
+    span,
+    reverse,
+    seq,
+    error,
+    isAlphaChar,
+    isAlphaNumChar,
+    isDigitChar,
+    isSpaceChar,
+    ord
+  )
+import MLF.Primitive
+  ( Char,
+    Double,
+    HasCallStack,
+    Int,
+    Integer,
+    Show (show, showList)
+  )
+import qualified MLF.Primitive as Prim
+
+infixr 5 ++
+
+(++) :: forall a. [a] -> [a] -> [a]
+(++) = (<>)
+
+type ShowS = String -> String
+
+showChar :: Char -> ShowS
+showChar c s = c : s
+
+showString :: String -> ShowS
+showString xs ys = xs ++ ys
+
+showParen :: Bool -> ShowS -> ShowS
+showParen b p =
+  if b
+    then showChar (chr 40) . p . showChar (chr 41)
+    else p
+
+-- The primitive method is private in M3-A. Until M3-B exposes the
+-- class method, protect signed numbers and prefix constructor applications
+-- in the public ShowS adapter. Quoted and delimited forms are atomic.
+showsPrec :: forall a. Show a => Int -> a -> ShowS
+showsPrec d x =
+  let text = show x
+      wrap = case text of
+        [] -> False
+        c : rest ->
+          if ord c == 45 then d > 6
+            else if d > 10 && isAlphaChar c
+              then case dropWhile isIdentTail rest of
+                sep : more -> isSpaceChar sep && hasArgument more
+                [] -> False
+              else False
+      hasArgument xs = case dropWhile isSpaceChar xs of
+        [] -> False
+        _ : _ -> True
+   in showParen wrap (showString text)
+
+shows :: forall a. Show a => a -> ShowS
+shows = showsPrec 0
+
+showListWith :: forall a. (a -> ShowS) -> [a] -> ShowS
+showListWith showElem xs s =
+  case xs of
+    [] -> "[]" ++ s
+    x : rest ->
+      let showTail ys =
+            case ys of
+              [] -> chr 93 : s
+              y : more -> chr 44 : showElem y (showTail more)
+       in chr 91 : showElem x (showTail rest)
+
+type ReadS a = String -> [(a, String)]
+
+isSymChar :: Char -> Bool
+isSymChar c =
+  let code = ord c
+   in code == 33
+        || code == 35
+        || code == 36
+        || code == 37
+        || code == 38
+        || code == 42
+        || code == 43
+        || code == 45
+        || code == 46
+        || code == 47
+        || code == 58
+        || code == 60
+        || code == 61
+        || code == 62
+        || code == 63
+        || code == 64
+        || code == 92
+        || code == 94
+        || code == 124
+        || code == 126
+
+isIdentTail :: Char -> Bool
+isIdentTail c =
+  let code = ord c
+   in isAlphaNumChar c || code == 95 || code == 39
+
+lexStringBody :: String -> String -> [(String, String)]
+lexStringBody revAcc xs =
+  case xs of
+    [] -> []
+    c : rest ->
+      let code = ord c
+       in if code == 34
+            then [(reverse (c : revAcc), rest)]
+            else
+              if code == 92
+                then
+                  case rest of
+                    [] -> []
+                    e : more -> lexStringBody (e : (c : revAcc)) more
+                else lexStringBody (c : revAcc) rest
+
+-- Consume the exponent only when it is complete. An invalid suffix must
+-- survive for readEither to reject as trailing input.
+lexNumber :: ReadS String
+lexNumber input =
+  let exponent base rest =
+        case rest of
+          e : more ->
+            if ord e == 69 || ord e == 101
+              then
+                let (sign, digits) = case more of
+                      c : cs -> if ord c == 43 || ord c == 45 then ([c], cs) else ([], more)
+                      [] -> ([], [])
+                    (power, after) = span isDigitChar digits
+                 in case power of
+                      [] -> [(base, rest)]
+                      _ : _ -> [(base ++ (e : (sign ++ power)), after)]
+              else [(base, rest)]
+          [] -> [(base, [])]
+      (whole, tailChars) = span isDigitChar input
+   in case tailChars of
+        dot : d : more ->
+          if ord dot == 46 && isDigitChar d
+            then
+              let (frac, rest) = span isDigitChar more
+               in exponent (whole ++ (dot : d : frac)) rest
+            else exponent whole tailChars
+        _ -> exponent whole tailChars
+
+lex :: ReadS String
+lex input =
+  case dropWhile isSpaceChar input of
+    [] -> [("", "")]
+    c : rest ->
+      let code = ord c
+       in if code == 40 || code == 41 || code == 91 || code == 93 || code == 44 || code == 59 || code == 123 || code == 125
+            then
+              if code == 40
+                then
+                  case rest of
+                    c2 : rest2 ->
+                      if ord c2 == 41
+                        then [("()", rest2)]
+                        else [([c], rest)]
+                    [] -> [([c], rest)]
+                else
+                  if code == 91
+                    then
+                      case rest of
+                        c2 : rest2 ->
+                          if ord c2 == 93
+                            then [("[]", rest2)]
+                            else [([c], rest)]
+                        [] -> [([c], rest)]
+                    else [([c], rest)]
+            else
+              if code == 34
+                then lexStringBody [c] rest
+                else
+                  if isAlphaChar c || code == 95
+                    then
+                      let (tailChars, after) = span isIdentTail rest
+                       in [(c : tailChars, after)]
+                    else
+                      if isDigitChar c
+                        then
+                          lexNumber (c : rest)
+                        else
+                          if isSymChar c
+                            then
+                              let (syms, after) = span isSymChar rest
+                               in [(c : syms, after)]
+                            else [([c], rest)]
+
+readParen :: forall a. Bool -> ReadS a -> ReadS a
+readParen required reader =
+  let close depth x input =
+        if depth == 0 then [(x, input)]
+          else case dropWhile isSpaceChar input of
+            c : rest -> if ord c == 41 then close (depth - 1) x rest else []
+            [] -> []
+      open depth input =
+        case lex input of
+          [(tok, rest)] ->
+            if tok == "(" then
+              let next = depth + 1
+               in seq next (go next rest)
+            else []
+          _ -> []
+      go depth input =
+        case reader input of
+          [] -> open depth input
+          parses -> concatReads parses (\(x, rest) -> close depth x rest) ++ open depth input
+   in if required then open 0 else go 0
+
+concatReads :: forall a b. [a] -> (a -> [b]) -> [b]
+concatReads xs f =
+  case xs of
+    [] -> []
+    x : rest -> f x ++ concatReads rest f
+
+readListWith :: forall a. ReadS a -> ReadS [a]
+readListWith readElem =
+  let items acc input =
+        case readElem input of
+          [] -> []
+          [(x, more)] -> step acc x more
+          choices -> concatReads choices (\(x, more) -> step acc x more)
+      step acc x more =
+        let next = x : acc
+         in case dropWhile isSpaceChar more of
+              [] -> []
+              c : rest ->
+                if ord c == 93 then [(reverse next, rest)]
+                  else if ord c == 44 then seq next (items next rest) else []
+      start input =
+        case dropWhile isSpaceChar input of
+          [] -> []
+          c : rest ->
+            if ord c == 91 then
+              case dropWhile isSpaceChar rest of
+                [] -> []
+                d : more -> if ord d == 93 then [([], more)] else items [] rest
+            else []
+   in readParen False start
+
+-- Record Show is derived, including its selector and application precedence.
+readRecord :: forall a b. Read a => String -> String -> (a -> b) -> Int -> ReadS b
+readRecord name field wrap d =
+  let match expected input k =
+        concatReads (lex input) (\(tok, rest) -> if tok == expected then k rest else [])
+      record s = match "{" s (\s2 ->
+        match field s2 (\s3 ->
+          match "=" s3 (\s4 ->
+            concatReads (readsPrec 0 s4) (\(x, s5) ->
+              match "}" s5 (\rest -> [(wrap x, rest)])))))
+      -- Accept the positional form used by Read1 and Haskell base as well.
+      parse s = match name s (\rest ->
+        record rest ++ concatReads (readsPrec 11 rest) (\(x, more) -> [(wrap x, more)]))
+   in readParen (d > 10) parse
+
+class Read a where
+  readsPrec :: Int -> ReadS a
+  readList :: ReadS [a]
+  readList = readListWith (readsPrec 0)
+
+readListDefault :: forall a. Read a => ReadS [a]
+readListDefault = readListWith (readsPrec 0)
+
+reads :: forall a. Read a => ReadS a
+reads = readsPrec 0
+
+allDigits :: String -> Bool
+allDigits xs =
+  case xs of
+    [] -> False
+    c : rest ->
+      let go ys =
+            case ys of
+              [] -> True
+              y : more -> isDigitChar y && go more
+       in isDigitChar c && go rest
+
+instance Read () where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            (\(tok, s1) -> if tok == "()" then [((), s1)] else [])
+      )
+
+instance Read Bool where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            ( \(tok, s1) ->
+                if tok == "True"
+                  then [(True, s1)]
+                  else if tok == "False" then [(False, s1)] else []
+            )
+      )
+
+instance Read Ordering where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            ( \(tok, s1) ->
+                if tok == "LT"
+                  then [(LT, s1)]
+                  else
+                    if tok == "EQ"
+                      then [(EQ, s1)]
+                      else if tok == "GT" then [(GT, s1)] else []
+            )
+      )
+
+instance Read Int where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            ( \(tok, s1) ->
+                if tok == "-"
+                  then
+                    concatReads
+                      (lex s1)
+                      ( \(numTok, s2) ->
+                          if allDigits numTok
+                            then [(Prim.subInt 0 (Prim.readInt (Prim.textFromChars numTok)), s2)]
+                            else []
+                      )
+                  else
+                    if allDigits tok
+                      then [(Prim.readInt (Prim.textFromChars tok), s1)]
+                      else []
+            )
+      )
+
+instance Read Integer where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            ( \(tok, s1) ->
+                if tok == "-"
+                  then
+                    concatReads
+                      (lex s1)
+                      ( \(numTok, s2) ->
+                          if allDigits numTok
+                            then
+                              [ ( Prim.subInteger
+                                    (Prim.intToInteger 0)
+                                    (Prim.readInteger (Prim.textFromChars numTok)),
+                                  s2
+                                )
+                              ]
+                            else []
+                      )
+                  else
+                    if allDigits tok
+                      then [(Prim.readInteger (Prim.textFromChars tok), s1)]
+                      else []
+            )
+      )
+
+instance Read Double where
+  readsPrec d =
+    let number tok rest =
+          if tok == "Infinity" then [(Prim.doubleFromBits 9218868437227405312, rest)]
+            else if tok == "NaN" then [(Prim.doubleFromBits 9221120237041090560, rest)]
+            else case tok of
+              c : _ -> if isDigitChar c then [(Prim.readDouble (Prim.textFromChars tok), rest)] else []
+              [] -> []
+        parse input =
+          concatReads (lex input) (\(tok, rest) ->
+            if tok == "-" then
+              concatReads (lex rest) (\(raw, more) ->
+                concatReads (number raw more) (\(value, tailChars) -> [(negate value, tailChars)]))
+            else number tok rest)
+     in readParen False parse
+
+-- Longest match matters for SOH vs SO. The numeric alternatives consume
+-- all their digits, and reject overflow before the next multiplication.
+namedEscape :: String -> Maybe (Char, String)
+namedEscape input =
+  let prefix name rest =
+        case name of
+          [] -> Just rest
+          x : xs -> case rest of
+            [] -> Nothing
+            c : cs -> if x == c then prefix xs cs else Nothing
+      search entries = case entries of
+        [] -> Nothing
+        (name, code) : rest -> case prefix name input of
+          Nothing -> search rest
+          Just more -> Just (chr code, more)
+   in search
+        [ ("a", 7), ("b", 8), ("f", 12), ("n", 10), ("r", 13), ("t", 9), ("v", 11),
+          ("NUL", 0), ("SOH", 1), ("STX", 2), ("ETX", 3), ("EOT", 4), ("ENQ", 5),
+          ("ACK", 6), ("BEL", 7), ("BS", 8), ("HT", 9), ("LF", 10), ("VT", 11),
+          ("FF", 12), ("CR", 13), ("SO", 14), ("SI", 15), ("DLE", 16), ("DC1", 17),
+          ("DC2", 18), ("DC3", 19), ("DC4", 20), ("NAK", 21), ("SYN", 22), ("ETB", 23),
+          ("CAN", 24), ("EM", 25), ("SUB", 26), ("ESC", 27), ("FS", 28), ("GS", 29),
+          ("RS", 30), ("US", 31), ("SP", 32), ("DEL", 127)
+        ]
+
+numericEscape :: Int -> String -> Maybe (Char, String)
+numericEscape base =
+  let digit n =
+        if n >= 48 && n <= 57 then n - 48
+          else if n >= 65 && n <= 70 then n - 55
+          else if n >= 97 && n <= 102 then n - 87
+          else 16
+      finish seen n rest =
+        if seen && (n < 55296 || n > 57343) then Just (chr n, rest) else Nothing
+      go seen n input = case input of
+        [] -> finish seen n []
+        c : rest ->
+          let v = digit (ord c)
+           in if v >= base
+                then finish seen n input
+                else
+                  let next = n * base + v
+                   in if next > 1114111 then Nothing else go True next rest
+   in go False 0
+
+escapeChar :: String -> Maybe (Char, String)
+escapeChar input =
+  case input of
+    [] -> Nothing
+    c : rest ->
+      let n = ord c
+       in if n == 92 || n == 34 || n == 39 then Just (c, rest)
+            else if n == 111 then numericEscape 8 rest
+            else if n == 120 then numericEscape 16 rest
+            else if isDigitChar c then numericEscape 10 input
+            else if n == 94 then
+              case rest of
+                [] -> Nothing
+                x : more ->
+                  let v = ord x
+                   in if v >= 64 && v <= 95 then Just (chr (v - 64), more) else Nothing
+            else namedEscape input
+
+literalChar :: Int -> String -> Maybe (Char, String)
+literalChar delimiter input = case input of
+  [] -> Nothing
+  c : rest ->
+    let code = ord c
+     in if code == 92 then escapeChar rest
+          else if code == delimiter || code < 32 || code == 127 then Nothing
+          else Just (c, rest)
+
+readQuotedString :: ReadS String
+readQuotedString input =
+  let one acc xs = case literalChar 34 xs of
+        Nothing -> []
+        Just (c, rest) ->
+          let next = c : acc
+           in seq c (seq next (loop next rest))
+      loop acc xs = case xs of
+        [] -> []
+        c : rest ->
+          if ord c == 34 then [(reverse acc, rest)]
+            else if ord c == 92 then
+              case rest of
+                [] -> []
+                e : more ->
+                  if ord e == 38 then loop acc more
+                    else if isSpaceChar e then
+                      case dropWhile isSpaceChar more of
+                        [] -> []
+                        end : tailChars -> if ord end == 92 then loop acc tailChars else []
+                    else one acc xs
+            else one acc xs
+   in case dropWhile isSpaceChar input of
+        [] -> []
+        q : rest -> if ord q == 34 then loop [] rest else []
+
+instance Read Char where
+  readsPrec _ =
+    readParen False (\input ->
+      case dropWhile isSpaceChar input of
+        [] -> []
+        q : rest ->
+          if ord q == 39 then
+            case literalChar 39 rest of
+              Just (c, end : more) -> if ord end == 39 then [(c, more)] else []
+              _ -> []
+          else [])
+  readList input = readParen False readQuotedString input ++ readListDefault input
+
+instance Read a => Read [a] where
+  readsPrec _ = readList
+
+instance (Read a, Read b) => Read (a, b) where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            ( \(t1, s1) ->
+                if t1 == "("
+                  then
+                    concatReads
+                      (readsPrec 0 s1)
+                      ( \(a, s2) ->
+                          concatReads
+                            (lex s2)
+                            ( \(t2, s3) ->
+                                if t2 == ","
+                                  then
+                                    concatReads
+                                      (readsPrec 0 s3)
+                                      ( \(b, s4) ->
+                                          concatReads
+                                            (lex s4)
+                                            (\(t3, s5) -> if t3 == ")" then [((a, b), s5)] else [])
+                                      )
+                                  else []
+                            )
+                      )
+                  else []
+            )
+      )
+
+instance Read a => Read (Maybe a) where
+  readsPrec d s =
+    readParen
+      False
+      ( \r ->
+          concatReads
+            (lex r)
+            (\(tok, r1) -> if tok == "Nothing" then [(Nothing, r1)] else [])
+      )
+      s
+      ++ readParen
+        (d > 10)
+        ( \r ->
+            concatReads
+              (lex r)
+              ( \(tok, r1) ->
+                  if tok == "Just"
+                    then concatReads (readsPrec 11 r1) (\(x, r2) -> [(Just x, r2)])
+                    else []
+              )
+        )
+        s
+
+instance (Read a, Read b) => Read (Either a b) where
+  readsPrec d s =
+    readParen
+      (d > 10)
+      ( \r ->
+          concatReads
+            (lex r)
+            ( \(tok, r1) ->
+                if tok == "Left"
+                  then concatReads (readsPrec 11 r1) (\(x, r2) -> [(Left x, r2)])
+                  else
+                    if tok == "Right"
+                      then concatReads (readsPrec 11 r1) (\(y, r2) -> [(Right y, r2)])
+                      else []
+            )
+      )
+      s
+
+instance Read (Proxy a) where
+  readsPrec _ =
+    readParen
+      False
+      ( \s ->
+          concatReads
+            (lex s)
+            (\(tok, s1) -> if tok == "Proxy" then [(Proxy, s1)] else [])
+      )
+
+readEither :: forall a. Read a => String -> Either String a
+readEither s =
+  let valid =
+        let filterBlank xs =
+              case xs of
+                [] -> []
+                (x, rest) : more ->
+                  case dropWhile isSpaceChar rest of
+                    [] -> x : filterBlank more
+                    _ : _ -> filterBlank more
+         in filterBlank (readsPrec 0 s)
+   in case valid of
+        [x] -> Right x
+        [] -> Left "Prelude.read: no parse"
+        _ -> Left "Prelude.read: ambiguous parse"
+
+readMaybe :: forall a. Read a => String -> Maybe a
+readMaybe s =
+  case readEither s of
+    Left _ -> Nothing
+    Right x -> Just x
+
+read :: forall a. (HasCallStack, Read a) => String -> a
+read s =
+  case readEither s of
+    Left msg -> error msg
+    Right x -> x
