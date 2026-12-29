@@ -1154,6 +1154,18 @@ readDefault = use (3 :: Int)""", ['Api'])
                    'color = show Blue', others=[('Plain', plain)])
     build('Palette', palette)
     plain.unlink()
+    # The derived dictionary has a constraint. Provider is in this package
+    # but is unreachable from Flag, even though its class has a superclass.
+    flag = write('flag.emlf', 'module Flag (Flag(..)) where\nimport MLF.Primitive (Eq(..), Bool(..))\n'
+                 'data Flag a = On a deriving (Eq)\n')
+    independent = spec('Provider', 'independent', 'import MLF.Primitive (Bool(..))\n'
+                       'class Base a where\n  ok :: a -> Bool\n'
+                       'class Base a => Derived a where\n  reset :: a -> a',
+                       others=[('Flag', flag)], no_prelude='true')
+    build('Provider', independent)
+    flag.unlink()
+    independent.unlink()
+    (base / 'independent.emlf').unlink()
     quiet.unlink()
     # Client may use Provider.helper, but it cannot use Kernel.minus.
     # The candidate cycle includes bounce, which lowers to an earlier let.
@@ -1272,6 +1284,7 @@ instance K Bool where
     double = b'XT\x01' + op(78) + struct.pack('<q', 73)
     edited('Dormant', 'private', 2, integer, double, b'final artifact slot type')
 
+    objects('disjoint-superclass', [('Provider', row('Provider'))], b'checked 0 4\n')
     objects('show', [('Palette', row('Palette'))], b'checked 0 4\n')
     # In Plain.alpha's two-parameter group, redirect show (20) to the
     # already indexed showsPrec (15). Keep the Bool instance and body.

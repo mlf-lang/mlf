@@ -2024,6 +2024,8 @@ filePlanFromBody = filePlanFromBodyWithNewtypes Set.empty
 
 filePlanFromBodyWithNewtypes newtypes = buildPlanFromBodyWithNewtypes newtypes (\_ _ _ _ plan graph -> plan graph)
 
+moduleFilePlan newtypes = buildPlanInScopes (\scope -> scope) newtypes (\_ _ _ _ plan graph -> plan graph)
+
 sourcePlanFromBody = sourcePlanFromBodyWithNewtypes Set.empty
 
 sourcePlanFromBodyWithNewtypes newtypes conventions body makeGraph externals datatypes classes instances closedInstances =
@@ -2039,9 +2041,12 @@ sourcePlanFromBodyWithNewtypes newtypes conventions body makeGraph externals dat
 
 buildPlanFromBody = buildPlanFromBodyWithNewtypes Set.empty
 
-buildPlanFromBodyWithNewtypes newtypes finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do
+buildPlanFromBodyWithNewtypes = buildPlanInScopes Classes.unrestrictedSupers
+
+buildPlanInScopes scopeOf newtypes finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do
   prepared <-
-    Classes.withClassScopesAndImportsWithNewtypes
+    Classes.withClassScopesBy
+      scopeOf
       newtypes
       conventions
       externals
