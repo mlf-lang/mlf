@@ -1065,7 +1065,9 @@ withClassScopes externals instanceNames valueScopes instanceScopes original acti
 withClassScopesAndImports conventions externals instanceNames valueScopes instanceScopes original action =
   withClassScopesAndImportsWithNewtypes S.empty conventions externals instanceNames valueScopes instanceScopes original action
 
-withClassScopesAndImportsWithNewtypes newtypes conventions externals instanceNames valueScopes instanceScopes original action =
+withClassScopesAndImportsWithNewtypes = withClassScopesBy unrestrictedSupers
+
+withClassScopesBy scopeOf newtypes conventions externals instanceNames valueScopes instanceScopes original action =
   do
     surface <-
       Surface.lowerSurfaceWithNewtypes
@@ -1088,7 +1090,8 @@ withClassScopesAndImportsWithNewtypes newtypes conventions externals instanceNam
           body
           ( \base classes -> do
               inventory <-
-                prepareClassesInBody
+                prepareClassesInScope
+                  scopeOf
                   newtypes
                   (Just body)
                   (declaredHeaders body)
@@ -1271,7 +1274,12 @@ prepareClassesWithHeaders = prepareClassesWithHeadersAndNewtypes S.empty
 
 prepareClassesWithHeadersAndNewtypes newtypes = prepareClassesInBody newtypes Nothing
 
-prepareClassesInBody newtypes bodyOpt signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
+-- Callers without a module graph retain the complete superclass tail.
+unrestrictedSupers mask = (mask, \_ -> True)
+
+prepareClassesInBody = prepareClassesInScope unrestrictedSupers
+
+prepareClassesInScope scopeOf newtypes bodyOpt signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
   seq
     signature
     ( do
@@ -1328,10 +1336,11 @@ prepareClassesInBody newtypes bodyOpt signature conventions config imported valu
                       "separate instance identity count mismatch"
                   )
                 freshPure ns
-        let supers =
+        let selectors =
               concatMap
-                (\(_, Info _ _ _ _ ns) -> map (\n -> (SuperclassEvidence, n)) ns)
+                (\(cls, Info _ _ _ _ ns) -> map (\n -> (cls, (SuperclassEvidence, n))) ns)
                 entries
+            supers = map snd selectors
         let globalCandidates = append (map (\n -> (InstanceEvidence, n)) names) supers
         let externalSchemes =
               case config of
@@ -1383,11 +1392,19 @@ prepareClassesInBody newtypes bodyOpt signature conventions config imported valu
                   else
                     let activeMask = activeInstanceMask entries checkedInstances names externalSchemes methodEnv generation context rootBody
                      in \mask -> I.intersection activeMask mask
-            select = \mask -> selectCandidates names supers (restrict mask)
+            -- Use the defining module for all three views. Keep reachable
+            -- selectors in declaration order, including unused parameters.
+            select row =
+              let (mask, visible) = scopeOf row
+                  allowed = compose visible fst
+                  tail = if all allowed selectors then Nothing else Just (map snd (filter allowed selectors))
+               in (restrict mask, tail)
+            selected = Dependency.mapScopes select valueIndices
+            named (indices, tail) = selectCandidates names (fromMaybe supers tail) indices
             instanceScopes =
               case instanceIndices of
                 Nothing -> replicate (length instances) globalCandidates
-                Just scopes -> map select scopes
+                Just scopes -> map (\mask -> selectCandidates names supers (restrict mask)) scopes
             -- Import contracts and declared source headers are available on
             -- the first pass. A deferred method adds solved source arities
             -- before its definition-site evidence is elaborated.
@@ -1414,13 +1431,13 @@ prepareClassesInBody newtypes bodyOpt signature conventions config imported valu
                       )
                 )
                 context
-            valueScopes = Dependency.withScopeContext context (Dependency.mapScopes select valueIndices)
+            valueScopes = Dependency.withScopeContext context (Dependency.mapScopes named selected)
             wantedScopes =
               Dependency.withScopeContext
                 context
                 ( Dependency.mapDefiningScopes
-                    (\identity mask -> wantedIn generation (mapOptional ModuleScope identity) (select mask))
-                    valueIndices
+                    (\identity available -> wantedIn generation (mapOptional ModuleScope identity) available)
+                    valueScopes
                 )
         let instancesWithScopes = zip (range 0 (length names - 1)) (zip (zip names checkedInstances) instanceScopes)
             localInstancesWithScopes = filter (\(_, ((name, _), _)) -> not (M.member compareString name externalSchemes)) instancesWithScopes
@@ -1486,12 +1503,15 @@ prepareClassesInBody newtypes bodyOpt signature conventions config imported valu
             -- role mapping. Every scope selects from these shared ID values.
             let ids = M.fromList compareString pairs
                 instanceIds = map (\name -> M.get compareString name ids) names
-                superIds = map (\(_, name) -> M.get compareString name ids) supers
-                selectValues = selectCandidateValues instanceIds superIds
+                superId (_, name) = M.get compareString name ids
+                selectValues = selectCandidateValues instanceIds (map superId supers)
+                indexed (indices, tail) = case tail of
+                  Nothing -> selectValues indices
+                  Just chosen -> selectValueOrdinals 0 instanceIds (I.toList indices) (map superId chosen)
             freshPure
               ( Dependency.withScopeContext
                   context
-                  (Dependency.mapScopes (\mask -> selectValues (restrict mask)) valueIndices)
+                  (Dependency.mapScopes indexed selected)
               )
         freshPure
           ( ClassInventory

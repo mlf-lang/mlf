@@ -447,6 +447,9 @@ unpackEntityQuad text =
 -- always take precedence so user identifiers are never rewritten by shape.
 hiddenInterfaceDisplayNames :: [(String, Artifact.CrateInterface)] -> Map String String
 hiddenInterfaceDisplayNames interfaces =
+  M.map Modules.displayEntity (hiddenInterfaceEntities interfaces)
+
+hiddenInterfaceEntities interfaces =
   let interfaceEntries (_, iface) =
         let encodedId = Separate.compactName (Artifact.crateId iface)
             typePrefix = "Module_c1_" ++ encodedId ++ "_"
@@ -490,13 +493,13 @@ hiddenInterfaceDisplayNames interfaces =
                                                         then
                                                           let ctorEntity = Modules.Entity cOwner cSpelling (Modules.Constructor cArg)
                                                            in if eqString (Artifact.definitionNameEncoded encodedId ctorEntity) ctorName
-                                                                then [(ctorName, Modules.displayEntity ctorEntity)]
+                                                                then [(ctorName, ctorEntity)]
                                                                 else []
                                                         else []
                                                     Nothing -> []
                                           )
                                           (D.datatypeConstructors decl)
-                                   in (dtName, Modules.displayEntity dtEntity) : ctorEntries
+                                   in (dtName, dtEntity) : ctorEntries
                                 else []
                         else []
                     Nothing -> []
@@ -514,7 +517,7 @@ hiddenInterfaceDisplayNames interfaces =
                         then
                           let clsEntity = Modules.Entity clsOwner clsSpelling Modules.Class
                            in if eqString (Artifact.definitionNameEncoded encodedId clsEntity) clsName
-                                then [(clsName, Modules.displayEntity clsEntity)]
+                                then [(clsName, clsEntity)]
                                 else []
                         else []
                     Nothing -> []
@@ -535,9 +538,25 @@ sourceCompilationNamesWithInterfaces entry interfaces sources modules =
     (sourceCompilationNames entry sources modules)
     (hiddenInterfaceDisplayNames interfaces)
 
-prepareFileCrate finish = prepareCrateUsingWith Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrateWith finish)
+-- Use the same class entities as selector projection, even for re-exports.
+-- A transitive class can have a nominal identity but no source-visible name.
+classOwners (Modules.Bindings symbols entries) interfaces =
+  let local (entity, slot) = case Modules.role entity of
+        Modules.Class -> Just (Modules.bindingText symbols slot, Modules.supplyingModule entity)
+        _ -> Nothing
+      owners = M.fromList compareString (mapMaybe local (M.toList entries))
+      hidden = hiddenInterfaceEntities interfaces
+   in \cls -> case M.lookup compareString cls owners of
+        Just owner -> Just owner
+        Nothing -> case M.lookup compareString cls hidden of
+          Just entity@(Modules.Entity _ _ Modules.Class) -> Just (Modules.supplyingModule entity)
+          _ -> Nothing
 
-prepareFileCratePhased finish = prepareCratePhasedUsingWith Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrateWith finish)
+prepareFileCrate finish spec interfaces sources =
+  mapLeft (\(CompileError _ message) -> message) (prepareFileCratePhased finish spec interfaces sources)
+
+prepareFileCratePhased finish =
+  prepareCrateInScopes (\mask visible -> (mask, visible)) Source.fileEdgePlanParts Source.moduleFilePlan (resolveFileCrateWith finish)
 
 resolveFileCrate finish = resolveFileCrateWith finish False
 
@@ -568,7 +587,9 @@ prepareCrateUsingWith partsFor buildPlan resolve spec interfaces sources =
 prepareCratePhasedUsing partsFor buildPlan resolve =
   prepareCratePhasedUsingWith partsFor buildPlan (\_ -> resolve)
 
-prepareCratePhasedUsingWith partsFor buildPlan resolve spec interfaces sources = do
+prepareCratePhasedUsingWith = prepareCrateInScopes (\mask _ -> mask)
+
+prepareCrateInScopes scope partsFor buildPlan resolve spec interfaces sources = do
   (inputs@(CompilationModules table resolved ownedReach), allNewtypes, complete) <-
     mapLeft
       (CompileError ModuleResolution)
@@ -661,6 +682,13 @@ prepareCratePhasedUsingWith partsFor buildPlan resolve spec interfaces sources =
               Modules.candidateScope
                 reach
                 (map (\(owner, value) -> (owner, snd value)) instances)
+        let declaredBy = classOwners table interfaces
+            moduleScope owner =
+              let reachable = M.findWithDefault compareString Set.empty owner reach
+                  visible cls = case declaredBy cls of
+                    Nothing -> False
+                    Just provider -> Set.member compareString provider reachable
+               in scope (candidates owner) visible
         let valueScopes = case bindings of
               Dependency.BoundValues symbols _ ->
                 let group unit =
@@ -669,7 +697,7 @@ prepareCratePhasedUsingWith partsFor buildPlan resolve spec interfaces sources =
                             CrateEntry _ i -> if eqString name (specEntry spec) then [i] else []
                             NoEntry -> []
                        in (name, append (map Dependency.boundId (compilationBindings unit)) extra)
-                 in Dependency.indexedModuleScopes symbols (map group resolved) (map fst instances) candidates
+                 in Dependency.indexedModuleScopes symbols (map group resolved) (map fst instances) moduleScope
         let dictionaries =
               M.fromList
                 compareString
