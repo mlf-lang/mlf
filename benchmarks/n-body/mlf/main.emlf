@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Five-body scalar simulation, matching nbody-gcc-1. Each body occupies
 -- seven contiguous DoubleArray cells: x,y,z,vx,vy,vz,mass. All integration,
 -- pair iteration, momentum correction and energy calculation are MLF code.

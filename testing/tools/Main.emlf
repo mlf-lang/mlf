@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module TestProcessMain where
 import Bootstrap.Types
 import qualified Package.OS as O

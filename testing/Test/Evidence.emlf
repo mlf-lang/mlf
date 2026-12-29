@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Test.Evidence where
 import Bootstrap.Types hiding (Binding)
 import qualified Bootstrap.Std as S

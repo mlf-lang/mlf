@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 useIdentity :: (forall a. a -> a) -> IO ()
 useIdentity identity = putStrLn (identity "wrong")
 main = do

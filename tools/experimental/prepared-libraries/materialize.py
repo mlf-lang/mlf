@@ -99,7 +99,7 @@ def main() -> None:
             return re.sub(r"\{\{([^{}]+)\}\}", replace, text)
 
         def write_module(path: Path, source: str) -> None:
-            path.write_text("-- mlf:syntax mlf-haskell-v1\n" + expand(source))
+            path.write_text(expand(source))
 
         write_module(root, fixture["source"])
         inputs.add(root)

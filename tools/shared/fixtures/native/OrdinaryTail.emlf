@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 import MLF.Primitive
 evenStep n total = if eqInt n 0 then total else let next = addInt total 1 in seq next (oddStep (subInt n 1) next)
 oddStep n total = if eqInt n 0 then total else let next = addInt total 1 in seq next (evenStep (subInt n 1) next)

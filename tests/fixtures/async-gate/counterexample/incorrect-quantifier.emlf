@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Type-only counterexample. NEVER run this fixture or provide this signature.
 -- IO returns an already polymorphic CELL, admitting unrelated instantiations.
 data ModelCompletion a = ModelCompletion (a -> IO ()) (IO a)

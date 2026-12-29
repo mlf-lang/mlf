@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Native C/MLF comparison. C transport supplies clocks and process isolation;
 -- MLF owns orchestration, provenance, independent oracles, and gate decisions.
 module Main where

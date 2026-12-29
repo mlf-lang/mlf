@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Reverse-complement every FASTA record, using a complement lookup table
 -- and reusable 60-column output chunks. All byte work is written in MLF.
 

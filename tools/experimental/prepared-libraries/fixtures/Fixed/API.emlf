@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Fixed.API (module C, module F, module T, module S) where
 import MLF.Primitive
 import Fixed.Class as C

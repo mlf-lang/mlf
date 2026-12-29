@@ -1,1 +1,1 @@
-Inference: tests/pr-smoke/monomorphic-mismatch.emlf:4:15: type constructor mismatch: Bool versus Int
+Inference: tests/pr-smoke/monomorphic-mismatch.emlf:3:15: type constructor mismatch: Bool versus Int

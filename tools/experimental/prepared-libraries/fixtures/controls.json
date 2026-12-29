@@ -127,7 +127,7 @@
       "name": "exact-managed-library-stack",
       "source": "module Root where\nimport Fixed.API\nmain = putStrLn (stackText 0)\n",
       "accepted": true, "reused": true,
-      "stdout": "CallStack (from HasCallStack):\n  leaf, called at {{Fixed.Stack}}:10:15 in main:Fixed.Stack\n  forward, called at {{Fixed.Stack}}:12:49 in main:Fixed.Stack\n  stackText, called at {{root}}:4:18 in main:Root\n"
+      "stdout": "CallStack (from HasCallStack):\n  leaf, called at {{Fixed.Stack}}:10:15 in main:Fixed.Stack\n  forward, called at {{Fixed.Stack}}:12:49 in main:Fixed.Stack\n  stackText, called at {{root}}:3:18 in main:Root\n"
     },
     {
       "name": "unsigned-library-stack-boundary",

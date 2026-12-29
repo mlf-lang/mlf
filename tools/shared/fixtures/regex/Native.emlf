@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Native controls use only the public regex API. Literal expected offsets,
 -- counts and replacements are independent of either matching implementation.
 module Main where

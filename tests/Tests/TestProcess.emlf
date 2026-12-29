@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Tests.TestProcess where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S

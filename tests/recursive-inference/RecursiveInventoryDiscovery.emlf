@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module RecursiveInventoryDiscovery where
 import MLF.Primitive
 import Bootstrap.Types

@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- File errors, invalid UTF-8 and getLine EOF raise catchable IOErrors.
 -- The primitive stdout/stderr writers and low-level stdin device failures
 -- retain the runtime's OS error boundary. There is no atomic append primitive,

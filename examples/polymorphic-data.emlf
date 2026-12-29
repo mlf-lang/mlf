@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 data Box a = Box a
 
 let boxed = Box (\x -> x) :: Box (forall a. a -> a)
