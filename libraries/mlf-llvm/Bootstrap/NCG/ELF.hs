@@ -24,8 +24,10 @@ module Bootstrap.NCG.ELF
     elfSymbolsFromTable,
     elfSymbols,
     objectBytes,
+    objectBytesWithStats,
     writeObject,
     x86_64ObjectBytes,
+    x86_64ObjectBytesWithStats,
     writeX86_64Object,
     emAArch64,
     emX86_64,
@@ -718,8 +720,16 @@ emitElf64Fast (ElfLayoutMeta machine emitArm64Mapping textAlign dataRelocType co
               ioReturn (Right out)
 
 objectBytes :: Object -> IO (Either String ByteArray)
-objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW) stackMaps) = do
+objectBytes obj@(Object _ _ _ _ stackMaps) = do
   encSmRes <- SM.encodeStackMapSection SM.smAbiLinuxAapcs64 stackMaps
+  writeEncodedObject obj encSmRes
+
+objectBytesWithStats :: Object -> IO (Either String (ByteArray, Int, Int))
+objectBytesWithStats obj@(Object _ _ _ _ stackMaps) =
+  SM.objectWithStats SM.smAbiLinuxAapcs64 stackMaps (writeEncodedObject obj)
+
+writeEncodedObject :: Object -> Either String SM.EncodedStackMap -> IO (Either String ByteArray)
+writeEncodedObject (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW) _) encSmRes =
   case encSmRes of
     Left err -> ioReturn (Left err)
     Right encSm@(SM.EncodedStackMap _ _ smRelocs smCount) -> do
@@ -764,8 +774,16 @@ objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO)
                               emitElf64Fast meta entries relocIds undefFinal (ElfArm64 words branches) ro rw encSm
 
 x86_64ObjectBytes :: X86_64Object -> IO (Either String ByteArray)
-x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW) stackMaps) = do
+x86_64ObjectBytes obj@(X86_64Object _ _ _ _ stackMaps) = do
   encSmRes <- SM.encodeStackMapSection SM.smAbiSysV64 stackMaps
+  writeEncodedX86_64Object obj encSmRes
+
+x86_64ObjectBytesWithStats :: X86_64Object -> IO (Either String (ByteArray, Int, Int))
+x86_64ObjectBytesWithStats obj@(X86_64Object _ _ _ _ stackMaps) =
+  SM.objectWithStats SM.smAbiSysV64 stackMaps (writeEncodedX86_64Object obj)
+
+writeEncodedX86_64Object :: X86_64Object -> Either String SM.EncodedStackMap -> IO (Either String ByteArray)
+writeEncodedX86_64Object (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW) _) encSmRes =
   case encSmRes of
     Left err -> ioReturn (Left err)
     Right encSm@(SM.EncodedStackMap _ _ smRelocs smCount) -> do

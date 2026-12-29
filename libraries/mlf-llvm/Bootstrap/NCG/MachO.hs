@@ -18,6 +18,7 @@ module Bootstrap.NCG.MachO
     Symbols (..),
     symbols,
     objectBytes,
+    objectBytesWithStats,
     writeObject,
   )
 where
@@ -289,8 +290,16 @@ fixupNodeCount count refs =
     )
 
 objectBytes :: Object -> IO (Either String ByteArray)
-objectBytes (Object defs (Code codeSize words branches) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) stackMaps) = do
+objectBytes obj@(Object _ _ _ _ stackMaps) = do
   encSmRes <- SM.encodeStackMapSection SM.smAbiDarwinArm64 stackMaps
+  writeEncodedObject obj encSmRes
+
+objectBytesWithStats :: Object -> IO (Either String (ByteArray, Int, Int))
+objectBytesWithStats obj@(Object _ _ _ _ stackMaps) =
+  SM.objectWithStats SM.smAbiDarwinArm64 stackMaps (writeEncodedObject obj)
+
+writeEncodedObject :: Object -> Either String SM.EncodedStackMap -> IO (Either String ByteArray)
+writeEncodedObject (Object defs (Code codeSize words branches) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) _) encSmRes =
   case encSmRes of
     Left err -> ioReturn (Left err)
     Right (SM.EncodedStackMap smBytes smSize smRelocs smCount) -> do

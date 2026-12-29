@@ -30,6 +30,7 @@ module Bootstrap.NCG.COFF
     objectBytes,
     writeObject,
     x86_64ObjectBytes,
+    x86_64ObjectBytesWithStats,
     writeX86_64Object,
     validateCOFF64,
     imageFileMachineAmd64,
@@ -936,8 +937,16 @@ emitX86CoffFast symCount strSize entries codeCount code@(X64F.Code codeSize _ co
               ioReturn (Right out)
 
 x86_64ObjectBytes :: X86_64Object -> IO (Either String ByteArray)
-x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ codeRelocs) roBlob@(Blob _ _ _ fieldsRO) rwBlob@(Blob _ _ _ fieldsRW) stackMaps) = do
+x86_64ObjectBytes obj@(X86_64Object _ _ _ _ stackMaps) = do
   encSmRes <- SM.encodeStackMapSection SM.smAbiWin64 stackMaps
+  writeEncodedX86_64Object obj encSmRes
+
+x86_64ObjectBytesWithStats :: X86_64Object -> IO (Either String (ByteArray, Int, Int))
+x86_64ObjectBytesWithStats obj@(X86_64Object _ _ _ _ stackMaps) =
+  SM.objectWithStats SM.smAbiWin64 stackMaps (writeEncodedX86_64Object obj)
+
+writeEncodedX86_64Object :: X86_64Object -> Either String SM.EncodedStackMap -> IO (Either String ByteArray)
+writeEncodedX86_64Object (X86_64Object defs code@(X64F.Code codeSize _ codeRelocs) roBlob@(Blob _ _ _ fieldsRO) rwBlob@(Blob _ _ _ fieldsRW) _) encSmRes =
   case encSmRes of
     Left err -> ioReturn (Left err)
     Right encSm@(SM.EncodedStackMap _ _ smRelocs smCount) -> do
