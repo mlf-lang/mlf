@@ -228,7 +228,7 @@ def check_loop_ir(ir):
 def run(args, out):
     source = HERE / "Main.hs"
     paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm",
-             ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-xmlf"]
+             ROOT / "libraries/mlf-llvm-core", ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-xmlf"]
     paths.extend(p.resolve() for p in args.include)
     sys_name = platform.system()
     if sys_name == "Linux":

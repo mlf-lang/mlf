@@ -18,7 +18,8 @@ def source_inventory():
     paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
     paths.update(ROOT.glob('libraries/*/mlf-package.json'))
     paths.update(ROOT.glob('runtime/*.[ch]'))
-    paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'VERSION',
+    paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'bootstrap/MLF/mlf-package.json',
+                  ROOT / 'VERSION',
                   ROOT / 'scripts/bootstrap-async.sh', Path(__file__).resolve()])
     return ''.join(identified(path)['sha256'] + '  ' + str(path.relative_to(ROOT)) + '\n'
                    for path in sorted(paths))

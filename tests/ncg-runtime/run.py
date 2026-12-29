@@ -123,7 +123,7 @@ def exercise(directory, obj):
 
 def run(args, directory):
     paths = [p.resolve() for p in args.include]
-    paths += [ROOT / "libraries" / name for name in ("mlf-foundation", "mlf-language-core", "mlf-llvm", "mlf-xmlf")]
+    paths += [ROOT / "libraries" / name for name in ("mlf-foundation", "mlf-language-core", "mlf-llvm", "mlf-llvm-core", "mlf-xmlf")]
     build = directory / "build"
     build.mkdir()
     sys_name = platform.system()

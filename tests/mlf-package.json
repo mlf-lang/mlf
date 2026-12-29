@@ -27,6 +27,9 @@
     "mlf-llvm": {
       "path": "../libraries/mlf-llvm"
     },
+    "mlf-llvm-core": {
+      "path": "../libraries/mlf-llvm-core"
+    },
     "mlf-package-core": {
       "path": "../libraries/mlf-package-core"
     },

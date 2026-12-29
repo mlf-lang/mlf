@@ -14,7 +14,8 @@ import types
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 SCRATCH = ROOT / '.mlf-build/batch-replacement-20261101'
-MODULE = 'libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs'
+MODULE = 'libraries/mlf-llvm-core/Bootstrap/LLVM/Optimize.hs'
+BASELINE_MODULE = 'libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs'
 BASELINE_REVISION = '7bf7ac6db5e3db2daff2e0a1c249e68ae0db2d0c'
 BASELINE_SHA256 = 'b1a1e81d21a81300e8df8be5c62d21c824496e77c8040e3ca5cc122c4334fee4'
 CHECKS = ['checked-iteration-algebra-and-scopes',
@@ -64,7 +65,7 @@ def main():
             originals = {'CandidateOptimize': ROOT / MODULE}
             authored_reference = 'exact-pass-optimize-seeds' in checks
             if authored_reference:
-                oracle = (args.baseline_source.resolve() / MODULE if args.baseline_source
+                oracle = (args.baseline_source.resolve() / BASELINE_MODULE if args.baseline_source
                           else HERE / 'oracles/Optimize.hs')
                 H.require(H.sha(oracle) == BASELINE_SHA256, 'exact authored IO reference required')
                 originals['LegacyOptimize'] = oracle

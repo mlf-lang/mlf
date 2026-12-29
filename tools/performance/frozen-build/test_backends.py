@@ -1000,9 +1000,20 @@ class BackendTests(unittest.TestCase):
     def test_seed_library_count_dynamic_9_and_10_and_cross_split_compare(self):
         import native as native_mod
         import subprocess
-        # Verify real repo mlf-package.json closure gives 9 at #593 (0e29a2a7) and 10 at #595 (47a599a5).
         repo = Path(__file__).resolve().parents[3]
-        self.assertEqual(native_mod.seed_library_manifests(bench, repo)[0], 10)
+        count, paths = native_mod.seed_library_manifests(bench, repo)
+        manifest = repo / 'mlf-package.json'
+        package = bench.load_json_unique(manifest)
+        targets = package['executables']
+        image = 'mlf-compiler-image'
+        self.assertEqual(package['dependencies'][image]['path'], 'bootstrap/MLF')
+        self.assertEqual([name for name, target in targets.items()
+                          if image in target.get('dependencies', package['dependencies'])], ['emlf'])
+        libraries = set(targets['emlf']['dependencies']) | set(targets['mlfpkg']['dependencies'])
+        self.assertTrue({'mlf-llvm', 'mlf-llvm-core', image} <= libraries)
+        self.assertEqual(count, len(libraries))
+        self.assertCountEqual(paths, [manifest] + [
+            repo / package['dependencies'][lib]['path'] / 'mlf-package.json' for lib in libraries])
         # Extract 0e29a2a7 (pre-#595) and 47a599a5 (#595) manifests to verify both closures when available.
         for commit, expected in (('0e29a2a7', 9), ('47a599a5', 10)):
             probe = subprocess.run(

@@ -100,19 +100,23 @@ not establish a faster default or claim a measured speedup.
 
 The compiler libraries retain the `Bootstrap.*` module names across
 `mlf-foundation`, `mlf-language-core`, `mlf-frontend`, `mlf-xmlf`,
-`mlf-inference`, `mlf-interpreter`, `mlf-llvm`, `mlf-crates`, and `mlf-sessions`.
+`mlf-inference`, `mlf-interpreter`, `mlf-llvm-core`, `mlf-llvm`, `mlf-crates`,
+and `mlf-sessions`. The LLVM emitter (`Bootstrap.LLVM` and its submodules)
+and `Bootstrap.Native.Prepare` live in `mlf-llvm-core`. The native code
+generator remains in `mlf-llvm` and depends on that library. Targets that
+import modules from both libraries must select both directly.
 `mlf-crates` contains the modules needed to build the builtin prelude.
 Targets that import `Bootstrap.Compiler`, `Bootstrap.CrateSession` or the
 artifact graph must select `mlf-sessions` directly. Targets that also import
 modules such as `Bootstrap.CrateArtifact` need both libraries.
 `Package.*` modules live in `mlf-package-core` and `mlf-developer-tools`.
 Each library declares its direct dependencies and contains its own sources.
-The root `emlf` target explicitly selects compiler libraries, so it can finish
-without building developer tooling. The `mlfpkg` target depends directly on
-`mlf-foundation` and `mlf-package-core`. Old `bootstrap/mlf-package.json` and
-`package/mlf-package.json` manifests have been replaced. Rebuild the manager
-using the current bootstrap script before building this layout with an older
-installed manager.
+Only the root `emlf` target selects [`mlf-compiler-image`](../bootstrap/MLF/mlf-package.json).
+This library owns the generated `MLF.BuiltinPreludeData` module at its existing
+path. The [backend drivers](../bootstrap/mlf-package.json) have a separate
+manifest. The `mlfpkg` target depends directly on `mlf-foundation` and
+`mlf-package-core` and builds without the image. If your installed manager
+predates this layout, rebuild it with the current bootstrap script.
 
 Compiler tests are written in MLF under `tests/` and built as the local
 `mlf-tests` package. The root's private `compiler-tests` executable starts at

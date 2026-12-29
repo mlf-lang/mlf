@@ -11,7 +11,7 @@ if [ "${1:-}" = --metadata-only ]; then
   grep -Eq "^[[:space:]]*version = \"$version\";?[[:space:]]*$" libraries/mlf-foundation/Bootstrap/Version.hs
   release_pass
   release_begin release/metadata/manifest-versions
-  for manifest in mlf-package.json libraries/*/mlf-package.json tests/mlf-package.json; do
+  for manifest in mlf-package.json bootstrap/MLF/mlf-package.json libraries/*/mlf-package.json tests/mlf-package.json; do
     test "$(jq -r .version "$manifest")" = "$version"
   done
   release_pass

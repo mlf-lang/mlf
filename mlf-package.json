@@ -3,6 +3,9 @@
   "name": "mlf-compiler",
   "version": "0.3.0",
   "dependencies": {
+    "mlf-compiler-image": {
+      "path": "bootstrap/MLF"
+    },
     "mlf-crates": {
       "path": "libraries/mlf-crates"
     },
@@ -29,6 +32,9 @@
     },
     "mlf-llvm": {
       "path": "libraries/mlf-llvm"
+    },
+    "mlf-llvm-core": {
+      "path": "libraries/mlf-llvm-core"
     },
     "mlf-package-core": {
       "path": "libraries/mlf-package-core"
@@ -66,6 +72,7 @@
       "main": "bootstrap/MLF/Entry/Emlf.hs",
       "profile": "compact-gc",
       "dependencies": [
+        "mlf-compiler-image",
         "mlf-crates",
         "mlf-sessions",
         "mlf-foundation",
@@ -73,13 +80,13 @@
         "mlf-inference",
         "mlf-interpreter",
         "mlf-llvm",
+        "mlf-llvm-core",
         "mlf-xmlf",
         "mlf-language-core",
         "mlf-package-core"
       ],
       "source-syntax": "shared-haskell-v1",
       "modules": {
-        "MLF.BuiltinPreludeData": "bootstrap/MLF/BuiltinPreludeData.hs",
         "MLF.PreparedCompiler": "bootstrap/MLF/PreparedCompiler.hs",
         "MLF.PreparedLibraryData": "bootstrap/MLF/PreparedLibraryData.hs",
         "MLF.PreparedNativeData": "bootstrap/MLF/PreparedNativeData.hs",

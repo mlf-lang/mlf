@@ -9,8 +9,8 @@
     "mlf-interpreter": {
       "path": "../libraries/mlf-interpreter"
     },
-    "mlf-llvm": {
-      "path": "../libraries/mlf-llvm"
+    "mlf-llvm-core": {
+      "path": "../libraries/mlf-llvm-core"
     },
     "mlf-xmlf": {
       "path": "../libraries/mlf-xmlf"
@@ -23,7 +23,7 @@
     },
     "llvm": {
       "main": "LLVMDriver.emlf",
-      "dependencies": ["mlf-foundation", "mlf-llvm", "mlf-xmlf"]
+      "dependencies": ["mlf-foundation", "mlf-llvm-core", "mlf-xmlf"]
     }
   }
 }

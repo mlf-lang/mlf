@@ -55,11 +55,16 @@ def verify_file(item, expected=None):
     return path
 
 
-def configuration_paths(root):
-    return [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.json',
-            *sorted(root.glob('libraries/*/mlf-package.json')), root / 'mlf-package.json',
+def native_manifests(root):
+    return [*sorted(root.glob('libraries/*/mlf-package.json')), root / 'mlf-package.json',
+            root / 'bootstrap/MLF/mlf-package.json',
             root / 'tests/mlf-package.json', root / 'tests/shared/mlf-package.json',
             root / 'testing/mlf-package.json', root / 'testing/tools/mlf-package.json']
+
+
+def configuration_paths(root):
+    return [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.json',
+            *native_manifests(root)]
 
 
 def input_snapshot(root, compiler, generator):

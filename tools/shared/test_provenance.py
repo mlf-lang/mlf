@@ -111,6 +111,7 @@ class ManifestParity(unittest.TestCase):
         manifest = json.loads((ROOT / 'shared-sources.json').read_text())
         paths = {x['path'] for x in manifest['modules']} | set(manifest['host_only'])
         paths |= {'shared-sources.json', 'mlf-shared.cabal', 'mlf-package.json',
+                  'bootstrap/MLF/mlf-package.json',
                   'tests/mlf-package.json', 'tests/shared/mlf-package.json',
                   'testing/mlf-package.json', 'testing/tools/mlf-package.json'}
         paths |= {str(p.relative_to(ROOT)) for p in ROOT.glob('libraries/*/mlf-package.json')}
@@ -165,11 +166,17 @@ class ManifestParity(unittest.TestCase):
             self.check()
 
     def test_target_transitive_only_frontend_import_rejected(self):
-        # Crates/inference still depend on frontend, but owned target modules
-        # cannot import it without a selected direct dependency. The generated
-        # builtin data is now the first owned module requiring frontend.
+        # The image depends on frontend, but the target must select it too.
         self.mutate_json('mlf-package.json',
                          lambda x: x['executables']['emlf']['dependencies'].remove('mlf-frontend'))
+        with self.assertRaisesRegex(RuntimeError,
+                r'^native direct dependency visibility omits imports for MLF\.PreparedCompiler: '
+                r'Bootstrap\.Lexer, Bootstrap\.Module, Bootstrap\.Parser, Bootstrap\.Prelude, Bootstrap\.Standalone$'):
+            self.check()
+
+    def test_image_requires_own_frontend_dependency(self):
+        self.mutate_json('bootstrap/MLF/mlf-package.json',
+                         lambda x: x['dependencies'].pop('mlf-frontend'))
         with self.assertRaisesRegex(RuntimeError,
                 r'^native direct dependency visibility omits imports for MLF\.BuiltinPreludeData: Bootstrap\.Module$'):
             self.check()
@@ -188,8 +195,8 @@ class ManifestParity(unittest.TestCase):
     def test_target_empty_selection_does_not_mean_all_dependencies(self):
         self.mutate_json('mlf-package.json', lambda x: x['executables']['emlf'].update(dependencies=[]))
         with self.assertRaisesRegex(RuntimeError,
-                r'^native direct dependency visibility omits imports for MLF\.BuiltinPreludeData: '
-                r'Bootstrap\.BuiltinPreludeContext, Bootstrap\.CrateArtifact, Bootstrap\.Module, Bootstrap\.SourceInference$'):
+                r'^native direct dependency visibility omits imports for MLF\.PreparedCompiler: '
+                r'Bootstrap\.ArtifactStorage, .*MLF\.BuiltinPreludeData, .*Package\.OS$'):
             self.check()
 
     def test_target_duplicate_dependency_rejected(self):
@@ -372,6 +379,7 @@ class DirectProducerReceipt(unittest.TestCase):
                                ('ghc_settings', 'installed/settings')]:
             self.receipt[name] = direct.identified(self.file(relative))
         configs = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf-package.json',
+                   'bootstrap/MLF/mlf-package.json',
                    'tests/mlf-package.json', 'tests/shared/mlf-package.json', 'testing/mlf-package.json',
                    'testing/tools/mlf-package.json']
         for relative in configs:

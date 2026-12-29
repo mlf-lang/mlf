@@ -132,6 +132,7 @@ class SharedTransferFixture:
 
         configs = [
             'cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf-package.json',
+            'bootstrap/MLF/mlf-package.json',
             'tests/mlf-package.json', 'tests/shared/mlf-package.json',
             'testing/mlf-package.json', 'testing/tools/mlf-package.json',
         ]

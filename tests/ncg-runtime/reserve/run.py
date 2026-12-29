@@ -21,7 +21,7 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True)
     gmp = args.gmp.resolve()
-    paths = [ROOT / "libraries" / name for name in ("mlf-foundation", "mlf-language-core", "mlf-llvm", "mlf-xmlf")]
+    paths = [ROOT / "libraries" / name for name in ("mlf-foundation", "mlf-language-core", "mlf-llvm", "mlf-llvm-core", "mlf-xmlf")]
     includes = [item for path in paths for item in ("-i", path)]
     env = dict(os.environ, PATH=str(root / "no-tools"))
     subprocess.run([args.emlf.resolve(), "--no-prelude", *includes, "--emit-object", "--object",

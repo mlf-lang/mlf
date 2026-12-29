@@ -16,7 +16,8 @@ ROOT = HERE.parents[1]
 def exercise(directory, compiler, fixture, source, reference, runtime, gmp):
     directory.mkdir()
     paths = [fixture, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm",
-             ROOT / "libraries/mlf-language-core"]
+             ROOT / "libraries/mlf-llvm-core", ROOT / "libraries/mlf-language-core",
+             ROOT / "libraries/mlf-xmlf"]
     flags = [item for path in paths for item in ("-i", path)]
     env = dict(clean_env(), PATH=str(directory / "no-tools"))
     obj = directory / "emit.o"

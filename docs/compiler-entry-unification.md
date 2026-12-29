@@ -511,6 +511,6 @@ digests; `link_objects` records those objects and the runtime actually linked.
 `runtime_reused`, `dependency_modes`, and `fallback_reason` describe the actual
 build. There is no separate fixed-library ABI, emitter, or reuse count.
 
-[Native crate ABI](../libraries/mlf-llvm/Bootstrap/LLVM/Library.hs) ·
+[Native crate ABI](../libraries/mlf-llvm-core/Bootstrap/LLVM/Library.hs) ·
 [package artifact admission](../libraries/mlf-package-core/Package/NativeArtifact.hs) ·
 [installed compiler](../tools/shared/prepared-build.md)
