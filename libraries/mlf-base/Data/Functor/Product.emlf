@@ -71,8 +71,7 @@ instance forall (f :: * -> *) (g :: * -> *). (Foldable f, Foldable g) => Foldabl
   foldr f z (Pair x y) = foldr f (foldr f z y) x
 
 instance forall (f :: * -> *) (g :: * -> *). (Traversable f, Traversable g) => Traversable (Product f g) where
-  traverseWith pureF apF f (Pair x y) =
-    apF (apF (pureF Pair) (traverseWith pureF apF f x)) (traverseWith pureF apF f y)
+  traverse f (Pair x y) = pure Pair <*> traverse f x <*> traverse f y
 
 instance forall (f :: * -> *) (g :: * -> *). (Applicative f, Applicative g) => Applicative (Product f g) where
   pure x = Pair (pure x) (pure x)

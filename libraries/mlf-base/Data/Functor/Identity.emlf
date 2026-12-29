@@ -48,4 +48,4 @@ instance Foldable Identity where
   length _ = 1
 
 instance Traversable Identity where
-  traverseWith pureF apF f (Identity x) = apF (pureF Identity) (f x)
+  traverse f (Identity x) = pure Identity <*> f x

@@ -5,6 +5,7 @@ where
 
 import qualified MLF.Primitive as Prim
 
+import Control.Applicative (Applicative (pure, (<*>)))
 import Data.Bool (Bool (..))
 import Data.Eq (Eq (..))
 import Data.Foldable (Foldable (..))
@@ -75,8 +76,8 @@ instance forall (f :: * -> *) (g :: * -> *). (Foldable f, Foldable g) => Foldabl
   foldr f z (InR y) = foldr f z y
 
 instance forall (f :: * -> *) (g :: * -> *). (Traversable f, Traversable g) => Traversable (Sum f g) where
-  traverseWith pureF apF f (InL x) = apF (pureF InL) (traverseWith pureF apF f x)
-  traverseWith pureF apF f (InR y) = apF (pureF InR) (traverseWith pureF apF f y)
+  traverse f (InL x) = pure InL <*> traverse f x
+  traverse f (InR y) = pure InR <*> traverse f y
 
 instance forall (f :: * -> *) (g :: * -> *). (Contravariant f, Contravariant g) => Contravariant (Sum f g) where
   contramap f (InL xs) = InL (contramap f xs)

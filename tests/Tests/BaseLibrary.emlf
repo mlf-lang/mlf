@@ -114,6 +114,7 @@ writeConsumerProject scratch repoRoot = do
                   J.Object
                     [ ("ImplicitSuite", J.str "ImplicitSuite.emlf"),
                       ("ExplicitSuite", J.str "ExplicitSuite.emlf"),
+                      ("PreludeMethods", J.str "PreludeMethods.emlf"),
                       ("IOCases", J.str "IOCases.emlf")
                     ]
                 )
@@ -136,7 +137,7 @@ writeConsumerProject scratch repoRoot = do
           )
         ]
     )
-  S.mapM_ (copyFixture repoRoot app) ["IOCases", "EvalMain", "StrictFold", "ConstOnly", "LinesMain", "ContentsMain", "LawMain"]
+  S.mapM_ (copyFixture repoRoot app) ["IOCases", "EvalMain", "StrictFold", "ConstOnly", "LinesMain", "ContentsMain", "LawMain", "PreludeMethods"]
   -- ImplicitSuite omits explicit Prelude / MLF.Primitive imports to test implicit Prelude switching.
   writeFile
     (app ++ "/ImplicitSuite.emlf")
@@ -423,7 +424,8 @@ parityCase =
               S.unlines
                 [ "kinds", "()", "True", "read-clean write-clean True", "True", "body True",
                   "quoted", "controls", "numeric", "rejections", "records", "lifted", "precedence", "float",
-                  "productive", "long", "arrows", "foldable1"
+                  "productive", "long", "arrows", "foldable1",
+                  "prelude-methods", "fold-defaults", "traverse-defaults", "bifold-defaults", "bitraverse"
                 ]
         let run name input expected panicText = do
               artifact <- findBuildArtifact llvmReport llvmBuild ("executable mlf-base-consumer:" ++ name)

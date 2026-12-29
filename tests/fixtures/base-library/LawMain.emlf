@@ -4,23 +4,33 @@ import Prelude
 import qualified MLF.Primitive as P
 import Control.Applicative (liftA2)
 import Control.Monad.Fix (mfix)
+import Data.Bifoldable (Bifoldable (..))
+import Data.Bifunctor (Bifunctor (..))
+import Data.Bitraversable (Bitraversable (..), bifoldMapDefault, bifor, bimapDefault, bisequenceA)
+import Data.Foldable (Foldable (foldMap, toList), fold)
 import Data.Functor.Classes (readsData, readsBinaryWith, showsPrec1, readsPrec1)
+import Data.Functor.Compose (Compose (..))
 import Data.Functor.Const (Const (..))
 import Data.Functor.Contravariant (Contravariant (..), Predicate (..))
 import Data.Functor.Identity (Identity (..))
+import Data.Functor.Product (Product (..))
+import Data.Functor.Sum (Sum (..))
 import Data.Kind (Type)
 import qualified Data.Kind as K
 import qualified Data.List as L
 import qualified Data.Monoid as Mon
-import Data.Traversable (mapAccumL, mapAccumR)
+import Data.Traversable (Traversable (traverse, sequenceA), fmapDefault, foldMapDefault, mapAccumL, mapAccumR)
 import Text.Read (readMaybe)
 import IOCases (checkIO)
+import PreludeMethods (dispatchOk)
 
 data KindBox (a :: Data.Kind.Type) = KindBox a
 data Higher (f :: K.Type -> Type) = Higher (f Bool)
 data RevBox a = RevBox [a]
-data DefaultBox a = DefaultBox [a]
+data DefaultBox a = DefaultBox [a] deriving (Eq)
 data ProbeBox a = ProbeBox a a
+data MapBox a = MapBox [a] deriving (Eq)
+data BiBox a b = BiBox a b deriving (Eq)
 
 instance Foldable RevBox where
   foldr f z (RevBox xs) = foldl (flip f) z xs
@@ -30,10 +40,63 @@ instance Foldable RevBox where
 instance Foldable DefaultBox where
   foldr f z (DefaultBox xs) = foldr f z xs
 
+instance Functor DefaultBox where
+  fmap f (DefaultBox xs) = DefaultBox (map f xs)
+
+instance Traversable DefaultBox where
+  sequenceA (DefaultBox xs) = fmap DefaultBox (sequenceA xs)
+
 instance Foldable ProbeBox where
   foldr _ _ _ = error "probe-foldr-unexpected"
   foldr1 f (ProbeBox x y) = f x y
   foldl1 f (ProbeBox x y) = f y x
+
+instance Functor MapBox where
+  fmap f (MapBox xs) = MapBox (map f xs)
+
+instance Foldable MapBox where
+  foldMap f (MapBox xs) = foldMap f xs
+
+instance Traversable MapBox where
+  traverse f (MapBox xs) = fmap MapBox (traverse f xs)
+
+instance Bifunctor BiBox where
+  bimap f g (BiBox x y) = BiBox (f x) (g y)
+
+instance Bifoldable BiBox where
+  bifoldMap f g (BiBox x y) = mappend (f x) (g y)
+
+instance Bitraversable BiBox where
+  bitraverse f g (BiBox x y) = liftA2 BiBox (f x) (g y)
+
+-- Matching the first argument makes even a partial appendGate strict in it.
+data Gate = Pass | Stop deriving (Eq)
+
+appendGate :: Gate -> Gate -> Gate
+appendGate Pass = id
+appendGate Stop = const Stop
+
+instance Semigroup Gate where
+  (<>) = appendGate
+
+instance Monoid Gate where
+  mempty = Pass
+  mappend = appendGate
+
+-- Force the second step as a function. Stop must still discard its result.
+forceSecondStep :: forall a. (a -> a) -> (a -> a) -> a -> a
+forceSecondStep h k z = seq k (h (k z))
+
+data Two a = Two a a
+
+instance Foldable Two where
+  foldr f z (Two x y) = forceSecondStep (f x) (f y) z
+
+data Bi a b = Bi a b | BiRev b a
+
+instance Bifoldable Bi where
+  bifoldr f g z (Bi x y) = forceSecondStep (f x) (g y) z
+  bifoldr f g z (BiRev y x) = forceSecondStep (g y) (f x) z
 
 unbox :: forall (a :: (K.Type)). KindBox a -> a
 unbox (KindBox x) = x
@@ -102,6 +165,7 @@ checkLists = do
     take 3 (fst (span id (repeat True))) == [True,True,True])
   check "long" ((read nested :: Int) == 1 && length (read many :: String) == size &&
     length (read (show xs) :: [Int]) == size && maximum xs == 1 && minimum xs == 1 &&
+    foldl' (+) 0 (MapBox xs) == size &&
     length (reverse xs) == size && null (snd (span (\x -> x == 1) xs)))
 
 checkArrows :: IO ()
@@ -167,6 +231,63 @@ checkFoldable1 = do
           && applyF1 foldl1 == 6
   check "foldable1" (revOk && probeOk && defOk && listOk)
 
+checkFoldDefaults :: IO ()
+checkFoldDefaults = do
+  let xs = MapBox [10 :: Int, 3, 1]
+      empty = MapBox ([] :: [Int])
+  check "fold-defaults" (
+    foldr (-) 0 xs == 8 && foldl (-) 0 xs == (-14) && foldl' (-) 0 xs == (-14)
+      && foldr1 (-) xs == 8 && foldl1 (-) xs == 6
+      && toList xs == [10, 3, 1] && not (null xs) && length xs == 3
+      && null empty && length empty == 0 && foldr (+) 7 empty == 7
+      && foldr (\x _ -> x) 0 (MapBox ((1 :: Int) : error "forced foldMap tail")) == 1
+      && foldMap (\x -> [x, x + 1]) (DefaultBox [1 :: Int, 3]) == [1, 2, 3, 4]
+      && foldMap id (Two Stop undefined) == Stop
+      && fold (RevBox [[1 :: Int], [2], [3]]) == [3, 2, 1])
+
+checkTraverseDefaults :: IO ()
+checkTraverseDefaults = do
+  let step :: Int -> Maybe Int
+      step x = Just (x + 1)
+      xs = MapBox [1 :: Int, 2]
+      ys = DefaultBox [3 :: Int, 4]
+      nested :: Compose [] (Sum Maybe Identity) Int
+      nested = Compose [InL (Just 1), InR (Identity 2)]
+  check "traverse-defaults" (
+    sequenceA (MapBox [Just (1 :: Int), Just 2]) == Just xs
+      && mapM step xs == Just (MapBox [2, 3])
+      && sequence (MapBox [Just (1 :: Int), Nothing]) == Nothing
+      && sequenceA ((Nothing :: Maybe Int) : error "forced traverse tail") == Nothing
+      && seq (fst (sequenceA (Just ((undefined :: ()), True)))) True
+      && seq (foldMapDefault id (Just (undefined :: ()))) True
+      && traverse step ys == Just (DefaultBox [4, 5])
+      && mapM step ys == Just (DefaultBox [4, 5])
+      && sequence (DefaultBox [Just (3 :: Int), Just 4]) == Just ys
+      && fmapDefault (\x -> x * 2) ys == DefaultBox [6, 8]
+      && foldMapDefault (\x -> [x, x]) xs == [1, 1, 2, 2]
+      && foldMapDefault (\x -> [x]) (Pair nested (Just 3)) == [1, 2, 3])
+
+checkBiDefaults :: IO ()
+checkBiDefaults = do
+  let pair = BiBox (2 :: Int) True
+      digit b = if b then (3 :: Int) else 0
+      left x = Just (x + (1 :: Int))
+      right b = Just (not b)
+  check "bifold-defaults" (
+    bifoldr (\x acc -> x : acc) (\b acc -> digit b : acc) [4] pair == [2, 3, 4]
+      && bifoldl (\acc x -> acc * 10 + x) (\acc b -> acc * 10 + digit b) 1 pair == 123
+      && bifold (BiBox [1 :: Int] [2, 3]) == [1, 2, 3]
+      && bifoldMap id id (Bi Stop undefined) == Stop
+      && bifoldMap id id (BiRev Stop undefined) == Stop
+      && bifoldMap (\x -> [x]) (\b -> [digit b]) (2 :: Int, True) == [2, 3])
+  check "bitraverse" (
+    bitraverse left right pair == Just (BiBox 3 False)
+      && bisequenceA (BiBox (Just (2 :: Int)) (Just True)) == Just pair
+      && bifor pair left right == Just (BiBox 3 False)
+      && bimapDefault (\x -> x * 2) digit pair == BiBox 4 3
+      && seq (bifoldMapDefault id id (Left undefined :: Either () ())) True
+      && bifoldMapDefault (\x -> [x]) (\b -> [digit b]) pair == [2, 3])
+
 main :: IO ()
 main = do
   check "kinds" (unbox (KindBox True))
@@ -177,3 +298,7 @@ main = do
   checkLists
   checkArrows
   checkFoldable1
+  check "prelude-methods" dispatchOk
+  checkFoldDefaults
+  checkTraverseDefaults
+  checkBiDefaults
