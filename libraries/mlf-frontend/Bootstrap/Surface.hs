@@ -3461,10 +3461,69 @@ literalMatrixWithNewtypesMode hint mode newtypes env column values rows defaults
 choose :: SExpr -> SExpr -> SExpr -> SExpr
 choose condition yes no = SApp (SApp (SApp (SPrimitive PIfThenElse) condition) yes) no
 
--- Simplify raw field constraints on derived instances (marked by the
--- explicit "$MLF.Derived" origin sentinel) against visible instances
--- (builtin, external, and co-derived local instances) to minimal
--- Haskell 2010 variable contexts.
+-- Internal origins are never predicates on the wire. A via instance
+-- carries its representation separately from the real context.
+reservedInstanceOrigin :: String -> Bool
+reservedInstanceOrigin name = eqString name "$MLF.Derived" || eqString name "$MLF.DerivingVia"
+
+viaOrigin :: SType -> SPredicate
+viaOrigin ty = SPredicate "$MLF.DerivingVia" [ty]
+
+viaType :: [SPredicate] -> Maybe SType
+viaType context = case context of
+  SPredicate name [ty] : _ -> if eqString name "$MLF.DerivingVia" then Just ty else Nothing
+  _ -> Nothing
+
+-- An attached clause can carry both markers before simplification.
+realContext :: [SPredicate] -> [SPredicate]
+realContext = filter (\p -> not (isDerivedOrigin p || isJust (viaType [p])))
+
+viaMethods :: SClassDecl -> [(String, SExpr)]
+viaMethods (SClassDecl _ _ _ methods) =
+  map (\(n, _) -> (n, SApp (SPrimitive PPanic) (SStringLit "interface method"))) methods
+
+fieldToSType :: Field -> SType
+fieldToSType field =
+  case field of
+    Parameter n -> STVar n
+    Function a b -> SArrow (fieldToSType a) (fieldToSType b)
+    Applied c fs -> SCon c (map fieldToSType fs)
+    Application f a -> STypeApp (fieldToSType f) (fieldToSType a)
+    Quantified v k body ->
+      SForall Flexible v (case k of Star -> SBottom; _ -> SBottomKind k) (fieldToSType body)
+
+-- Check one constructor in either direction. Complete both sides with
+-- the same fresh variables before comparing. A simultaneous substitution
+-- keeps a caller's variables distinct from same-named datatype binders.
+viaConstructor :: Map String DataDecl -> Set String -> SType -> SType -> Either String (String, Bool)
+viaConstructor types newtypes target via =
+  let normal = substSTypeBasic M.empty
+      wraps outer inner = case normal outer of
+        SCon name args -> case M.lookup compareString name types of
+          Just decl -> case D.datatypeConstructors decl of
+            [ConstructorDecl ctor [field]] ->
+              let vars = map fst (D.datatypeBinders decl)
+                  rest = drop (length args) vars
+                  fresh = map (\v -> STVar ("$viaEta$" ++ v)) rest
+                  subst = M.fromList compareString (zip vars (append args fresh))
+                  actual = substSTypeBasic subst (fieldToSType field)
+                  expected = normal (D.applyArrowSTypeArgs inner fresh)
+               in if Set.member compareString ctor newtypes && length args <= length vars && eqSTypeBasic actual expected
+                    then Just ctor
+                    else Nothing
+            _ -> Nothing
+          Nothing -> Nothing
+        _ -> Nothing
+   in if eqSTypeBasic (normal target) (normal via)
+        then Left "deriving via requires a distinct representation"
+        else case wraps target via of
+          Just ctor -> Right (ctor, True)
+          Nothing -> case wraps via target of
+            Just ctor -> Right (ctor, False)
+            Nothing -> Left "deriving via requires a single matching newtype constructor in scope"
+
+-- Stock fields and attached via representations request an inferred
+-- context. Standalone via clauses have only the via marker.
 isDerivedOrigin :: SPredicate -> Bool
 isDerivedOrigin pred = case pred of
   SPredicate cls args -> eqString cls "$MLF.Derived" && null args
@@ -3656,6 +3715,22 @@ substSPredUsing applyArgs subst pred =
             (vars', fullSubst) ->
               SQuantifiedPredicate vars' (map (substSPredUsing applyArgs fullSubst) ctx) c (map (substSTypeUsing applyArgs fullSubst) as)
 
+-- Compare application spines one way, with rigid goal variables, as in
+-- Evidence.matchApplication. Repack bindings before substituting them
+-- into predicates so later checks still see canonical constructors.
+viaSpine :: SType -> SType
+viaSpine ty = case ty of
+  SCon c args -> foldl STypeApp (SCon c []) (map viaSpine args)
+  SArrow a b -> viaSpine (SCon "->" [a, b])
+  STypeApp f a -> STypeApp (viaSpine f) (viaSpine a)
+  _ -> ty
+
+matchViaHead :: [SType] -> [SType] -> Maybe (Map String SType)
+matchViaHead patterns args =
+  mapOptional
+    (M.map (substSTypeBasic M.empty))
+    (matchHeadTypes M.empty (map viaSpine patterns) (map viaSpine args))
+
 substSTypeBasic :: Map String SType -> SType -> SType
 substSTypeBasic = substSTypeUsing D.applySTypeArgs
 
@@ -3682,23 +3757,30 @@ substSTypeUsing applyArgs subst ty =
         _ -> ty
 
 directSupers :: Map String SClassDecl -> SPredicate -> [SPredicate]
-directSupers classMap pred =
+directSupers classMap pred = map snd (directSuperSlots classMap pred)
+
+-- Quantified fields occupy dictionary slots too, but are not ordinary
+-- projections. Number before filtering to retain the constructor layout.
+directSuperSlots :: Map String SClassDecl -> SPredicate -> [(Int, SPredicate)]
+directSuperSlots classMap pred =
+  let (s, supers) = rawSuperFields classMap pred
+      project i sup = case sup of
+        SPredicate _ _ -> [(i, substSPredBasic s sup)]
+        SQuantifiedPredicate _ _ _ _ -> []
+   in concat (mapIndexed project supers)
+
+-- Keep fields uninstantiated until the caller needs each projection.
+rawSuperFields :: Map String SClassDecl -> SPredicate -> (Map String SType, [SPredicate])
+rawSuperFields classMap pred =
   case pred of
     SPredicate c args ->
       case M.lookup compareString c classMap of
         Just (SClassDecl _ params supers _) ->
           if length params == length args
-            then
-              let s = M.fromList compareString (zip (map fst params) args)
-               in concatMap
-                    ( \sup -> case sup of
-                        SPredicate sc sargs -> [SPredicate sc (map (substSTypeBasic s) sargs)]
-                        SQuantifiedPredicate _ _ _ _ -> []
-                    )
-                    supers
-            else []
-        Nothing -> []
-    SQuantifiedPredicate _ _ _ _ -> []
+            then (M.fromList compareString (zip (map fst params) args), supers)
+            else (M.empty, [])
+        Nothing -> (M.empty, [])
+    SQuantifiedPredicate _ _ _ _ -> (M.empty, [])
 
 strictSuperClosure :: Map String SClassDecl -> SPredicate -> [SPredicate]
 strictSuperClosure classMap seed =
@@ -3730,18 +3812,93 @@ pruneEntailedPredicates classMap preds =
               else go (p : kept) rest
    in go [] unique
 
+maxDerivedNodes :: Int
+maxDerivedNodes = 8192
+
+derivedSimplifyFuel :: Int
+derivedSimplifyFuel = 2000000
+
+data ExpandedWork = ExpandedTypes [SType] | ExpandedPredicates [SPredicate]
+
+-- Count occurrences before constructing the substitution. In particular,
+-- traverse a replacement once per occurrence, in the caller's scope (no
+-- second substitution). Keep the tail of a wide argument list unforced.
+expandedVolume :: String -> Int -> Map String SType -> ExpandedWork -> Either String Int
+expandedVolume message limit subst batch =
+  let visit count pending = case pending of
+        [] -> Right count
+        (s, work) : rest ->
+          let next = count + 1
+              more stack = if next > limit then Left message else visit next stack
+              push ts = (s, ExpandedTypes ts)
+              without vs = foldlStrict (\m (v, _) -> M.delete compareString v m) s vs
+           in case work of
+                ExpandedTypes (t : ts) ->
+                  let tail = push ts : rest
+                   in case t of
+                        STVar v -> case M.lookup compareString v s of
+                          Nothing -> more tail
+                          Just value -> visit count ((M.empty, ExpandedTypes [value]) : tail)
+                        SArrow a b -> more (push [a, b] : tail)
+                        SCon _ args -> more (push args : tail)
+                        STypeApp f x -> more (push [f, x] : tail)
+                        SForall _ v lower body -> more (push [lower] : (M.delete compareString v s, ExpandedTypes [body]) : tail)
+                        SQualified ctx body -> more ((s, ExpandedPredicates ctx) : push [body] : tail)
+                        _ -> more tail
+                ExpandedPredicates (p : ps) ->
+                  let tail = (s, ExpandedPredicates ps) : rest
+                   in case p of
+                        SPredicate _ args -> more (push args : tail)
+                        SQuantifiedPredicate vs ctx _ args ->
+                          let inner = without vs
+                           in more ((inner, ExpandedPredicates ctx) : (inner, ExpandedTypes args) : tail)
+                _ -> visit count rest
+   in visit 0 [(subst, batch)]
+
+derivedSizeLimit :: String
+derivedSizeLimit = "derived instance context simplification exceeded size/work limit"
+
+expandedTypeVolume :: Int -> Map String SType -> [SType] -> Either String Int
+expandedTypeVolume limit subst ts = expandedVolume derivedSizeLimit limit subst (ExpandedTypes ts)
+
+expandedPredVolume :: Int -> Map String SType -> [SPredicate] -> Either String Int
+expandedPredVolume limit subst ps = expandedVolume derivedSizeLimit limit subst (ExpandedPredicates ps)
+
 simplifyDerivedInstances ::
   [SClassDecl] ->
   [(String, SInstanceDecl)] ->
   Map String (Set String) ->
   [(String, SInstanceDecl)] ->
   Either String [(String, SInstanceDecl)]
-simplifyDerivedInstances classes externalInstances reach localInstances =
+simplifyDerivedInstances = simplifyDerivedInstancesWithBudget maxDerivedNodes derivedSimplifyFuel
+
+simplifyDerivedInstancesWithBudget ::
+  Int ->
+  Int ->
+  [SClassDecl] ->
+  [(String, SInstanceDecl)] ->
+  Map String (Set String) ->
+  [(String, SInstanceDecl)] ->
+  Either String [(String, SInstanceDecl)]
+simplifyDerivedInstancesWithBudget nodeLimit fuel classes externalInstances reach rows =
+  let needsMethods (_, SInstanceDecl _ ctx _ _ _) = isJust (viaType ctx)
+      classMap = M.fromList compareString (map (\d@(SClassDecl n _ _ _) -> (n, d)) classes)
+      fill row@(owner, SInstanceDecl vars ctx cls args _) =
+        case viaType ctx of
+          Nothing -> row
+          Just _ -> case M.lookup compareString cls classMap of
+            Nothing -> row
+            Just decl -> (owner, SInstanceDecl vars ctx cls args (viaMethods decl))
+      localInstances = if any needsMethods rows then map fill rows else rows
+   in simplifyInstanceContextsWithBudget nodeLimit fuel classMap externalInstances reach localInstances
+
+simplifyInstanceContexts = simplifyInstanceContextsWithBudget maxDerivedNodes derivedSimplifyFuel
+
+simplifyInstanceContextsWithBudget nodeLimit initialFuel classMap externalInstances reach localInstances =
   if not (any (\(_, inst) -> isDerivedInstance inst) localInstances)
     then Right localInstances
     else
-      let classMap = M.fromList compareString (map (\d@(SClassDecl n _ _ _) -> (n, d)) classes)
-          visible owner target =
+      let visible owner target =
             if M.null reach
               then True
               else Set.member compareString target (M.findWithDefault compareString (Set.singleton owner) owner reach)
@@ -3749,126 +3906,265 @@ simplifyDerivedInstances classes externalInstances reach localInstances =
             case ty of
               STVar v -> Set.member compareString v paramSet
               _ -> False
-          meta =
-            map
-              ( \(owner, inst@(SInstanceDecl _ ctx cls headArgs _)) ->
-                  let isDer = isDerivedInstance inst
-                   in ( owner,
-                        inst,
-                        isDer,
-                        if isDer
-                          then
-                            append
-                              (filter (\p -> not (isDerivedOrigin p)) ctx)
-                              (strictSuperClosure classMap (SPredicate cls headArgs))
-                          else []
-                      )
-              )
-              localInstances
-          initialCtxs =
-            map (\(_, SInstanceDecl _ ctx _ _ _, isDer, _) -> if isDer then [] else ctx) meta
-          findMatch avail cls args =
+          -- The node ceiling applies to one expansion. Work is shared by
+          -- all instances and rounds, including failed matches and pruning.
+          charge subst fuel pred = do
+            n <- expandedPredVolume (min nodeLimit fuel) subst [pred]
+            let left = fuel - n
+            seq left (Right left)
+          inspect = charge M.empty
+          sameHead p q = case (p, q) of
+            (SPredicate c xs, SPredicate d ys) -> eqString c d && length xs == length ys
+            (SQuantifiedPredicate vs _ c xs, SQuantifiedPredicate ws _ d ys) ->
+              eqString c d && length xs == length ys && length vs == length ws
+            _ -> False
+          equal fuel p q =
+            if sameHead p q
+              then do
+                f <- inspect fuel p
+                left <- inspect f q
+                Right (eqSPredBasic p q, left)
+              else do
+                ensure (fuel > 0) derivedSizeLimit
+                Right (False, fuel - 1)
+          member fuel p ps = case ps of
+            [] -> Right (False, fuel)
+            q : rest -> do
+              (same, left) <- equal fuel p q
+              if same then Right (True, left) else member left p rest
+          -- Each ordinary class is visited at most once per source class.
+          -- A name path is necessary, never sufficient, for a projection.
+          ordinaryName p = case p of
+            SPredicate name _ -> Just name
+            SQuantifiedPredicate _ _ _ _ -> Nothing
+          edges = M.map (\(SClassDecl _ _ supers _) -> mapMaybe ordinaryName supers) classMap
+          reachable seen work = case work of
+            [] -> seen
+            c : rest ->
+              if Set.member compareString c seen
+                then reachable seen rest
+                else
+                  let children = M.findWithDefault compareString [] c edges
+                   in reachable (Set.insert compareString c seen) (append children rest)
+          destinations = M.map (reachable Set.empty) edges
+          canReachClass goal (_, root) = case (root, goal) of
+            (SPredicate c _, SPredicate d _) ->
+              Set.member compareString d (M.findWithDefault compareString Set.empty c destinations)
+            _ -> False
+          -- A root owns its visited predicates, reverse projections and
+          -- uninstantiated slots. A hit leaves the next slot ready to resume.
+          fields = rawSuperFields classMap
+          initialRoot seed = (0, 256, [seed], [], [fields seed], [])
+          projections (_, _, _, acc, _, _) = acc
+          -- Stock drains one DFS in the original order. For attached via,
+          -- return to the scheduler before entering the next FIFO layer.
+          advance fifo target state fuel =
+            let walk layer budget seen acc ready pending f =
+                  if budget <= 0
+                    then Right (False, (layer, 0, seen, acc, [], []), f)
+                    else case ready of
+                      [] -> Right (False, (layer + 1, budget, seen, acc, reverse pending, []), f)
+                      (_, []) : rest -> walk layer budget seen acc rest pending f
+                      (s, raw : more) : rest ->
+                        let siblings = (s, more) : rest
+                         in case raw of
+                              SQuantifiedPredicate _ _ _ _ -> walk layer budget seen acc siblings pending f
+                              SPredicate _ _ -> do
+                                paid <- charge s f raw
+                                let p = substSPredBasic s raw
+                                (known, left) <- member paid p seen
+                                if known
+                                  then walk layer budget seen acc siblings pending left
+                                  else do
+                                    (hit, next) <- case target of
+                                      Nothing -> Right (False, left)
+                                      Just goal -> equal left p goal
+                                    let ready' = if fifo then siblings else fields p : siblings
+                                        pending' = if fifo then fields p : pending else pending
+                                        seen' = p : seen
+                                        acc' = p : acc
+                                    if hit
+                                      then Right (True, (layer, budget - 1, seen', acc', ready', pending'), next)
+                                      else walk layer (budget - 1) seen' acc' ready' pending' next
+             in case state of
+                  (layer, budget, seen, acc, ready, pending) -> walk layer budget seen acc ready pending fuel
+          prepare (rows, fuel) (owner, inst@(SInstanceDecl _ ctx cls args _)) = do
+            let derived = isDerivedInstance inst
+                seed = SPredicate cls args
+            (_, extra, left) <-
+              if derived && not (isJust (viaType ctx))
+                then do
+                  f <- inspect fuel seed
+                  (hit, root, rest) <- advance False Nothing (initialRoot seed) f
+                  Right (hit, projections root, rest)
+                else Right (False, [], fuel)
+            let wanted = if derived then append (realContext ctx) extra else []
+            Right ((owner, inst, derived, wanted) : rows, left)
+          findMatch match avail cls args fuel =
             case avail of
-              [] -> Nothing
-              SInstanceDecl _ cctx ccls chead _ : rest ->
+              [] -> Right (Nothing, fuel)
+              SInstanceDecl _ cctx ccls chead _ : rest -> do
+                ensure (fuel > 0) derivedSizeLimit
+                let remaining = fuel - 1
                 if eqString ccls cls && length chead == length args
-                  then case matchHeadTypes M.empty chead args of
-                    Just subst -> Just (cctx, subst)
-                    Nothing -> findMatch rest cls args
-                  else findMatch rest cls args
-          reduceWork stepsLeft paramSet avail seen acc work =
-            case work of
-              [] -> Right acc
-              (depth, p) : rest ->
-                case p of
-                  SQuantifiedPredicate _ _ _ _ ->
-                    reduceWork stepsLeft paramSet avail seen acc rest
-                  SPredicate cls args ->
-                    if elem eqSPredBasic p seen
-                      then reduceWork stepsLeft paramSet avail seen acc rest
-                      else
-                        if stepsLeft <= 0 || depth > 64
-                          then Left ("derived instance context simplification exceeded reduction limit for " ++ cls)
-                          else
-                            let seen' = p : seen
-                             in if not (null args) && all (isParamVar paramSet) args
-                                  then
-                                    let acc' = if elem eqSPredBasic p acc then acc else p : acc
-                                     in reduceWork stepsLeft paramSet avail seen' acc' rest
-                                  else case findMatch avail cls args of
-                                    Just (cctx, subst) ->
-                                      let expanded =
-                                            concatMap
-                                              ( \pr -> case pr of
-                                                  SPredicate pc pas -> [(depth + 1, SPredicate pc (map (substSTypeBasic subst) pas))]
-                                                  SQuantifiedPredicate _ _ _ _ -> []
-                                              )
-                                              cctx
-                                       in reduceWork (stepsLeft - 1) paramSet avail seen' acc (append expanded rest)
-                                    Nothing -> reduceWork stepsLeft paramSet avail seen' acc rest
-          orderPreds vars preds =
-            let pruned = pruneEntailedPredicates classMap (nubBy eqSPredBasic preds)
+                  then do
+                    f <- inspect remaining (SPredicate cls chead)
+                    left <- inspect f (SPredicate cls args)
+                    case match chead args of
+                      Just subst -> Right (Just (realContext cctx, subst), left)
+                      Nothing -> findMatch match rest cls args left
+                  else findMatch match rest cls args remaining
+          reduceWork keepOpen paramSet avail =
+            let match = if keepOpen then matchViaHead else matchHeadTypes M.empty
+                -- Each queue entry holds a raw premise. Never expand a
+                -- sibling, or even this entry, before paying for its tree.
+                go stepsLeft seen acc work fuel = case work of
+                  [] -> Right (acc, fuel)
+                  (depth, subst, raw) : rest -> do
+                    paid <- charge subst fuel raw
+                    let p = if depth == 0 then raw else substSPredBasic subst raw
+                        keep = if keepOpen then p : acc else acc
+                    case p of
+                      -- Keep a representation's whole premise for validation.
+                      SQuantifiedPredicate _ _ _ _ -> go stepsLeft seen keep rest paid
+                      SPredicate cls args -> do
+                        (known, left) <- member paid p seen
+                        if known
+                          then go stepsLeft seen acc rest left
+                          else do
+                            ensure
+                              (stepsLeft > 0 && depth <= 64)
+                              ("derived instance context simplification exceeded reduction limit for " ++ cls)
+                            let resume = go stepsLeft (p : seen)
+                            if not (null args) && all (isParamVar paramSet) args
+                              then do
+                                (present, f) <- member left p acc
+                                resume (if present then acc else p : acc) rest f
+                              else do
+                                (result, f) <- findMatch match avail cls args left
+                                case result of
+                                  Just (cctx, s) ->
+                                    let children = map (\pr -> (depth + 1, s, pr)) cctx
+                                     in go (stepsLeft - 1) (p : seen) acc (append children rest) f
+                                  -- A representation such as t m can be open.
+                                  Nothing -> resume keep rest f
+             in go
+          orderPreds via vars preds fuel =
+            let unique (seen, f) p = do
+                  (known, left) <- member f p seen
+                  Right (if known then seen else p : seen, left)
+                rootAt cache (i, seed) = M.findWithDefault compareInt (initialRoot seed) i cache
+                -- Check cached projections first. Resume stock roots in
+                -- order, but let all via roots compete at the shallowest
+                -- unfinished layer. Ties retain the current premise order.
+                entails p others cache f =
+                  let relevant = filter (canReachClass p) others
+                      resume roots saved left =
+                        let choose best row =
+                              case rootAt saved row of
+                                (layer, budget, _, _, ready, _) ->
+                                  if budget <= 0 || null ready
+                                    then best
+                                    else case best of
+                                      Just (depth, _) -> if layer < depth then Just (layer, row) else best
+                                      Nothing -> Just (layer, row)
+                         in case foldlStrict choose Nothing roots of
+                              Nothing -> Right (False, saved, left)
+                              Just (_, row@(i, _)) -> do
+                                (hit, state, next) <- advance via (Just p) (rootAt saved row) left
+                                let updated = M.insert compareInt i state saved
+                                if hit then Right (True, updated, next) else resume roots updated next
+                      lookupRoot rows saved left = case rows of
+                        [] -> if via then resume relevant saved left else Right (False, saved, left)
+                        row : rest -> do
+                          (found, next) <- member left p (projections (rootAt saved row))
+                          if found
+                            then Right (True, saved, next)
+                            else
+                              if via
+                                then lookupRoot rest saved next
+                                else do
+                                  (hit, updated, remaining) <- resume [row] saved next
+                                  if hit then Right (True, updated, remaining) else lookupRoot rest updated remaining
+                   in lookupRoot relevant cache f
+                prune kept remaining cache f = case remaining of
+                  [] -> Right (map snd (reverse kept), f)
+                  row@(_, p) : rest -> do
+                    (implied, updated, left) <- entails p (append kept rest) cache f
+                    prune (if implied then kept else row : kept) rest updated left
                 varOrder =
                   M.fromList
                     compareString
                     (zip (map fst vars) (if null vars then [] else range 0 (length vars - 1)))
                 varSet = Set.fromList compareString (map fst vars)
-                isSingleParam p =
-                  case p of
-                    SPredicate _ [STVar w] -> Set.member compareString w varSet
-                    _ -> False
-                forParam (v, _) =
-                  sortBy
-                    (compareSPredBasic varOrder)
-                    (filter (\p -> case p of SPredicate _ [STVar w] -> eqString v w; _ -> False) pruned)
-                multi =
-                  sortBy
-                    (compareSPredBasic varOrder)
-                    (filter (\p -> not (isSingleParam p)) pruned)
-             in append (concatMap forParam vars) multi
-          derivedCount = length (filter (\(_, _, isDer, _) -> isDer) meta)
-          varBudget =
-            sum (map (\(_, SInstanceDecl vs _ _ _ _, isDer, _) -> if isDer then max 1 (length vs) else 0) meta)
-          fixLimit = max 64 (varBudget * max 1 (length classes) * 4 + derivedCount * 4 + 16)
-          iterateFix limit currentCtxs =
-            do
-              let currentLocals =
-                    zipWith
-                      ( \(owner, SInstanceDecl vars _ cls headArgs methods, _, _) ctx ->
-                          (owner, SInstanceDecl vars ctx cls headArgs methods)
-                      )
-                      meta
-                      currentCtxs
-                  allPool = append externalInstances currentLocals
-              nextCtxs <-
-                traverseEither
-                  ( \((owner, SInstanceDecl vars _ _ _ _, isDer, rawWanted), oldCtx) ->
-                      if not isDer
-                        then Right oldCtx
-                        else do
-                          let paramSet = Set.fromList compareString (map fst vars)
-                              avail = map snd (filter (\(instOwner, _) -> visible owner instOwner) allPool)
-                              stepLimit = max 512 (length rawWanted * 16)
-                          reduced <- reduceWork stepLimit paramSet avail [] [] (map (\p -> (0, p)) rawWanted)
-                          Right (orderPreds vars reduced)
-                  )
-                  (zip meta currentCtxs)
-              if eqList (eqList eqSPredBasic) currentCtxs nextCtxs
-                then Right nextCtxs
-                else
-                  if limit <= 0
-                    then Left "derived instance context simplification did not converge"
-                    else iterateFix (limit - 1) nextCtxs
-       in mapEither
-            ( \finalCtxs ->
-                zipWith
-                  ( \(owner, SInstanceDecl vars _ cls headArgs methods, _, _) ctx ->
-                      (owner, SInstanceDecl vars ctx cls headArgs methods)
-                  )
-                  meta
-                  finalCtxs
-            )
-            (iterateFix fixLimit initialCtxs)
+                isSingleParam p = case p of
+                  SPredicate _ [STVar w] -> Set.member compareString w varSet
+                  _ -> False
+                -- An element can meet each other element at most once
+                -- during merge sort. Reserve both operands before sorting.
+                sortGroup (groups, f) group = do
+                  let comparisons = length group - 1
+                      reserve available p = do
+                        left <- inspect available p
+                        let n = available - left
+                        ensure (comparisons <= quotInt available n) derivedSizeLimit
+                        let remaining = available - comparisons * n
+                        seq remaining (Right remaining)
+                  left <- if comparisons > 0 then foldM reserve f group else Right f
+                  Right (sortBy (compareSPredBasic varOrder) group : groups, left)
+             in do
+                  (rev, f) <- foldM unique ([], fuel) preds
+                  case rev of
+                    [] -> Right ([], f)
+                    [_] -> Right (rev, f)
+                    _ -> do
+                      (pruned, left) <- prune [] (mapIndexed (\i p -> (i, p)) (reverse rev)) M.empty f
+                      let forParam (v, _) =
+                            filter (\p -> case p of SPredicate _ [STVar w] -> eqString v w; _ -> False) pruned
+                          multi = filter (\p -> not (isSingleParam p)) pruned
+                      (groups, remaining) <- foldM sortGroup ([], left) (append (map forParam vars) [multi])
+                      Right (concat (reverse groups), remaining)
+          update allPool (rows, fuel) ((owner, SInstanceDecl vars original _ _ _, isDer, wanted), oldCtx) =
+            if not isDer
+              then Right (oldCtx : rows, fuel)
+              else do
+                let paramSet = Set.fromList compareString (map fst vars)
+                    avail = map snd (filter (\(instOwner, _) -> visible owner instOwner) allPool)
+                    stepLimit = max 512 (length wanted * 16)
+                    via = viaType original
+                    work = map (\p -> (0, M.empty, p)) wanted
+                (reduced, left) <- reduceWork (isJust via) paramSet avail stepLimit [] [] work fuel
+                (ordered, remaining) <- orderPreds (isJust via) vars reduced left
+                Right (append (maybe [] (\ty -> [viaOrigin ty]) via) ordered : rows, remaining)
+          locals meta =
+            zipWith
+              ( \(owner, SInstanceDecl vars _ cls headArgs methods, _, _) ctx ->
+                  (owner, SInstanceDecl vars ctx cls headArgs methods)
+              )
+              meta
+          iterateFix meta limit currentCtxs fuel = do
+            let allPool = append externalInstances (locals meta currentCtxs)
+            (rev, f) <- foldM (update allPool) ([], fuel) (zip meta currentCtxs)
+            let nextCtxs = reverse rev
+            -- Charge both trees by occurrence, including the final stable
+            -- round. A context may contain many individually small premises.
+            left <- foldM (foldM inspect) f currentCtxs
+            remaining <- foldM (foldM inspect) left nextCtxs
+            if eqList (eqList eqSPredBasic) currentCtxs nextCtxs
+              then Right (locals meta nextCtxs)
+              else
+                if limit <= 0
+                  then Left "derived instance context simplification did not converge"
+                  else iterateFix meta (limit - 1) nextCtxs remaining
+       in do
+            (rev, fuel) <- foldM prepare ([], initialFuel) localInstances
+            let meta = reverse rev
+                initialCtxs = map (\(_, SInstanceDecl _ ctx _ _ _, isDer, _) -> if isDer then [] else ctx) meta
+                derivedCount = length (filter (\(_, _, isDer, _) -> isDer) meta)
+                varBudget =
+                  sum (map (\(_, SInstanceDecl vs _ _ _ _, isDer, _) -> if isDer then max 1 (length vs) else 0) meta)
+                fixLimit = max 64 (varBudget * max 1 (M.size classMap) * 4 + derivedCount * 4 + 16)
+            iterateFix meta fixLimit initialCtxs fuel
 
 simplifyProgramDerivedInstances :: [SClassDecl] -> [SInstanceDecl] -> Either String [SInstanceDecl]
 simplifyProgramDerivedInstances classes instances =

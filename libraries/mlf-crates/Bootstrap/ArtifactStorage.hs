@@ -24,6 +24,7 @@ import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.SourceEquality as Equality
 import Bootstrap.Std
+import qualified Bootstrap.Surface as Surface
 import Bootstrap.Types
 import qualified Bootstrap.Unicode as U
 import qualified Bootstrap.X.Checked as Checked
@@ -474,7 +475,12 @@ admit tasks = case tasks of
       [] -> admit rest
       (_, SInstanceDecl parameters predicates name arguments methods) : xs ->
         if upperReferenceSyntax name && not (null arguments)
-          then admit (AdmitParameters True parameters : AdmitPredicates predicates : AdmitSurfaces arguments : AdmitMethodNames methods : AdmitInstances xs : rest)
+          then
+            let tailTasks = AdmitSurfaces arguments : AdmitMethodNames methods : AdmitInstances xs : rest
+                context = case Surface.viaType predicates of
+                  Nothing -> AdmitPredicates predicates : tailTasks
+                  Just via -> AdmitMonotypes [via] : AdmitPredicates (drop 1 predicates) : tailTasks
+             in admit (AdmitParameters True parameters : context)
           else syntaxFailure "invalid instance class or empty head"
     AdmitMethods values -> case values of
       [] -> admit rest
@@ -546,7 +552,8 @@ admit tasks = case tasks of
     AdmitPredicates values -> case values of
       [] -> admit rest
       SPredicate name arguments : xs ->
-        if upperReferenceSyntax name
+        if not (Surface.reservedInstanceOrigin name)
+          && upperReferenceSyntax name
           && (not (null arguments) || isCallStackClassName name)
           then admit (AdmitSurfaces arguments : AdmitPredicates xs : rest)
           else syntaxFailure "invalid predicate class or empty arguments"
@@ -1391,7 +1398,11 @@ v2Parts task = case task of
       ]
   V2Instance (SInstanceDecl parameters predicates name arguments methods) ->
     Right
-      [ V2Text "instance ",
+      [ V2Many
+          ( case Surface.viaType predicates of
+              Nothing -> [V2Text "instance "]
+              Just via -> [V2Text "deriving via (", V2Surface via, V2Text ") instance "]
+          ),
         V2Many
           ( if null parameters
               then []
@@ -1401,7 +1412,7 @@ v2Parts task = case task of
                   V2Text ". "
                 ]
           ),
-        V2Context predicates,
+        V2Context (Surface.realContext predicates),
         V2Text name,
         V2Text " ",
         V2Separated " " True (map V2Surface arguments),

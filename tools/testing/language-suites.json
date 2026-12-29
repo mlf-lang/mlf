@@ -402,6 +402,26 @@
     },
     "exact": true
   },
+  "deriving-via": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_deriving_via.py"
+    ],
+    "kind": "receipt",
+    "prefix": "deriving-via/",
+    "receipt": {
+      "output": "--output",
+      "cases": "commands",
+      "inventory": [
+        "interpreter",
+        "llvm"
+      ],
+      "id": "label",
+      "verdict": "complete"
+    },
+    "exact": true
+  },
   "functional-dependencies": {
     "command": [
       "python3",

@@ -14,8 +14,9 @@ ALIASES = {'Modules.Role':'Role', 'Modules.Entity':'Entity', 'Modules.FrontendMe
 SCHEMAS = {}
 for family, tag, constructor, fields in CONTRACT['schema_fields']:
     SCHEMAS.setdefault(ALIASES.get(family,family), {})[tag] = tuple(fields)
-SCHEMAS['InterfaceInstance'] = {173: (['list',['pair','String','Kind']], ['list','SPredicate'],
-                                     'String',['list','SType'],['list','String'])}
+INSTANCE_FIELDS = (['list',['pair','String','Kind']], ['list','SPredicate'],
+                   'String',['list','SType'],['list','String'])
+SCHEMAS['InterfaceInstance'] = {173: INSTANCE_FIELDS, 175: (*INSTANCE_FIELDS, 'SType')}
 SCHEMAS['RawUnitObject'] = {241: ('UnitInterface','XTerm')}
 SCHEMAS['DataContext'] = {244: (['list','DataDecl'],)}
 SCHEMAS['Primitive'] = {32: ('PrimitiveCode',)}
@@ -29,11 +30,16 @@ def frozen(value):
 
 def validate_type(document, root, family, *, primitive_max=157):
     require(primitive_max in (131, 137, 157), 'supported primitive declaration domain')
-    pending, seen = [(root,frozen(family))], set()
+    # The same predicate node may appear both in lossless source syntax
+    # and in an interface. Admission depends on the path to the node.
+    pending, seen = [(root,frozen(family),False)], set()
     while pending:
-        index, typ = pending.pop()
-        if (index,typ) in seen: continue
-        seen.add((index,typ)); node = document.nodes[index]
+        index, typ, interface = pending.pop()
+        interface = interface or typ in ('CrateInterfaceFields', 'CrateObjectFields',
+                                         'UnitInterface', 'InterfaceInstance')
+        key = (index, typ, interface)
+        if key in seen: continue
+        seen.add(key); node = document.nodes[index]
         if typ in ('Int','PrimitiveCode'):
             require(node.kind == 0, 'typed integer leaf')
             if typ=='PrimitiveCode': require(0 <= node.data <= primitive_max, 'closed primitive ABI')
@@ -55,7 +61,11 @@ def validate_type(document, root, family, *, primitive_max=157):
                 require(typ in SCHEMAS and tag in SCHEMAS[typ], 'closed typed constructor tag: '+str(typ))
                 fields=SCHEMAS[typ][tag]
             require(len(children)==len(fields), 'typed constructor arity')
-            pending.extend((i,frozen(t)) for i,t in zip(children,fields))
+            if interface and typ == 'SPredicate' and tag in (170, 174):
+                name = document.nodes[children[0 if tag == 170 else 2]]
+                require(name.kind == 2 and document.symbols[name.data] not in
+                        ('$MLF.DerivingVia', '$MLF.Derived'), 'reserved instance origin')
+            pending.extend((i,frozen(t),interface) for i,t in zip(children,fields))
     return len(seen)
 
 
@@ -252,6 +262,11 @@ def cache_snapshot(root, active_hashes):
                 binary_details=details)
 
 
+def interface_instance_sample(variables, context, name, head, methods, via=None):
+    fields = variables, context, name, head, methods
+    return n(173, *fields) if via is None else n(175, *fields, via)
+
+
 def fixture_roots():
     first={}
     for row in CONTRACT['schema_fields']:first.setdefault(ALIASES.get(row[0],row[0]),row)
@@ -270,7 +285,7 @@ def fixture_roots():
         if typ=='Primitive':return n(32,('int',131))
         if typ=='RawUnitObject':return n(241,sample('UnitInterface',seed),sample('XTerm',seed+1))
         if typ=='InterfaceInstance':
-            return n(173,l(n(2,sample('String',seed),n(10))),l(),sample('String',seed+1),
+            return interface_instance_sample(l(n(2,sample('String',seed),n(10))),l(),sample('String',seed+1),
                      l(n(100,sample('String',seed+2))),l(sample('String',seed+3)))
         return ctor(first[typ],seed)
     def ctor(row,seed):return n(row[1],*(sample(t,seed*7+i+1) for i,t in enumerate(row[3])))

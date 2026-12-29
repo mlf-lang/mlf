@@ -567,18 +567,18 @@ checkedQuantifiedDictionaryPredicate dictionaries ty =
           if null vars || not distinct
             then Right Nothing
             else case collect [] premises of
-                Nothing -> Right Nothing
-                Just rows -> do
-                  checkQuantifiedWidth vars rows
-                  Right
-                    ( Just
-                        ( SQuantifiedPredicate
-                            (map (\(v, k) -> (varName v, Just k)) vars)
-                            (map (\(c, args) -> SPredicate c (sourceArgs args)) rows)
-                            headCls
-                            (sourceArgs headArgs)
-                        )
-                    )
+              Nothing -> Right Nothing
+              Just rows -> do
+                checkQuantifiedWidth vars rows
+                Right
+                  ( Just
+                      ( SQuantifiedPredicate
+                          (map (\(v, k) -> (varName v, Just k)) vars)
+                          (map (\(c, args) -> SPredicate c (sourceArgs args)) rows)
+                          headCls
+                          (sourceArgs headArgs)
+                      )
+                  )
 
 quantifiedDictionaryPredicate :: Map String String -> XType -> Maybe SPredicate
 quantifiedDictionaryPredicate dictionaries ty = case checkedQuantifiedDictionaryPredicate dictionaries ty of
@@ -842,10 +842,16 @@ closeInstance values inst =
     (M.fromList compareString (map (\v -> (Modules.valueName v, v)) values))
     inst
 
+-- Keep the exact representation across separate compilation. Derived
+-- inference markers and method bodies belong only to the source module.
+interfaceContext context = case Surface.viaType context of
+  Nothing -> Surface.realContext context
+  Just via -> Surface.viaOrigin via : Surface.realContext context
+
 stripInstance (SInstanceDecl vars context klass head methods) =
   SInstanceDecl
     vars
-    context
+    (interfaceContext context)
     klass
     head
     ( map
@@ -1823,7 +1829,10 @@ prettyClass c =
   )
 
 prettyInstance i =
-  ( "instance "
+  ( ( case Classes.instanceVia i of
+        Nothing -> "instance "
+        Just via -> "deriving via (" ++ prettySourceType via ++ ") instance "
+    )
       ++ ( ( if null (Classes.instanceVariables i)
                then ""
                else
@@ -1899,6 +1908,9 @@ decodePair text =
       [a, b] -> Right (a, b)
       _ -> Left "malformed interface pair"
 
+admitPredicateName name =
+  ensure (not (Surface.reservedInstanceOrigin name)) "invalid instance origin in predicate"
+
 admitQuantifiedInterfaceSurface :: SType -> Either String ()
 admitQuantifiedInterfaceSurface root =
   let loop stack = case stack of
@@ -1911,7 +1923,9 @@ admitQuantifiedInterfaceSurface root =
           SQualified ps body -> do
             traverseEither
               ( \p -> case p of
-                  SPredicate _ args -> loop args
+                  SPredicate name args -> do
+                    admitPredicateName name
+                    loop args
                   SQuantifiedPredicate _ _ _ _ -> Left "quantified predicate outside class superclass"
               )
               ps
@@ -1936,10 +1950,12 @@ admitInterfaceQuantifiedPredicates classes instances =
               let seen' = Set.insert compareString v seen
               seq seen' (admitVars seen' more)
       admitSuper pred = case pred of
-        SPredicate _ args -> do
+        SPredicate name args -> do
+          admitPredicateName name
           traverseEither admitQuantifiedInterfaceSurface args
           Right ()
         SQuantifiedPredicate vars ctx name args -> do
+          admitPredicateName name
           ensure (not (null vars)) "empty quantified predicate variables"
           checkQuantifiedWidth vars ctx
           admitVars Set.empty vars
@@ -1949,6 +1965,7 @@ admitInterfaceQuantifiedPredicates classes instances =
           traverseEither
             ( \p -> case p of
                 SPredicate pn pargs -> do
+                  admitPredicateName pn
                   ensure (not (isCallStackName pn)) "managed call-stack predicate in quantified constraint"
                   ensure (not (null pargs)) "invalid predicate class or empty arguments"
                   ensure (Classes.monotypeArguments pargs) "higher-rank type inside quantified constraint argument is not supported"
@@ -1962,14 +1979,23 @@ admitInterfaceQuantifiedPredicates classes instances =
         traverseEither (\(_, ty) -> admitQuantifiedInterfaceSurface ty) methods
         Right ()
       admitInst (_, SInstanceDecl _ ctx _ args _) = do
+        -- Drop only the validated prefix. Filtering the whole context
+        -- would silently accept a duplicate or misplaced origin.
+        givens <- case Surface.viaType ctx of
+          Nothing -> Right ctx
+          Just via -> do
+            admitQuantifiedInterfaceSurface via
+            ensure (Classes.monotypeArguments [via]) "invalid deriving via representation"
+            Right (drop 1 ctx)
         traverseEither
           ( \p -> case p of
-              SPredicate _ pargs -> do
+              SPredicate name pargs -> do
+                admitPredicateName name
                 traverseEither admitQuantifiedInterfaceSurface pargs
                 Right ()
               SQuantifiedPredicate _ _ _ _ -> Left "quantified predicate outside class superclass"
           )
-          ctx
+          givens
         traverseEither admitQuantifiedInterfaceSurface args
         Right ()
    in do

@@ -13,9 +13,19 @@
 module Bootstrap.ArtifactDeclarations
   ( Declarations (..),
     InstanceHead (..),
-    Codec (..), put, get, pair, triple, via, list, name, declaration,
-    entity, entityFields,
-    encode, measure,
+    Codec (..),
+    put,
+    get,
+    pair,
+    triple,
+    via,
+    list,
+    name,
+    declaration,
+    entity,
+    entityFields,
+    encode,
+    measure,
     decode,
   )
 where
@@ -25,6 +35,7 @@ import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.Module as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Std as S
+import qualified Bootstrap.Surface as Surface
 import Bootstrap.Types
 import MLF.Primitive
 
@@ -33,6 +44,7 @@ import MLF.Primitive
 -- placeholders. Source and layout may use the same name with different
 -- fields. Lists retain order, including the order of instance methods.
 data Declarations = Declarations [DataDecl] [SClassDecl] [InstanceHead] [DataDecl] M.FrontendMetadata
+
 data InstanceHead = InstanceHead String [(String, Kind)] [SPredicate] String [SType] [String]
 
 -- Each list starts with its minimal ULEB count. One local symbol table
@@ -63,12 +75,16 @@ pair l r = Codec write read
       W.returnRead ((a, b), final)
 
 via :: forall a b. (a -> b) -> (b -> a) -> Codec b -> Codec a
-via lower raise codec = Codec (\v -> put codec (lower v)) (\input -> do
-  (v, next) <- get codec input
-  W.returnRead (raise v, next))
+via lower raise codec =
+  Codec
+    (\v -> put codec (lower v))
+    ( \input -> do
+        (v, next) <- get codec input
+        W.returnRead (raise v, next)
+    )
 
 triple :: forall a b c. Codec a -> Codec b -> Codec c -> Codec (a, b, c)
-triple l m r = via (\(a,b,c) -> (a,(b,c))) (\(a,(b,c)) -> (a,b,c)) (pair l (pair m r))
+triple l m r = via (\(a, b, c) -> (a, (b, c))) (\(a, (b, c)) -> (a, b, c)) (pair l (pair m r))
 
 list :: forall a. Codec a -> Codec [a]
 list item = Codec write read
@@ -99,12 +115,18 @@ list item = Codec write read
 -- Variadic tags carry arity followed by name except for SQualified,
 -- which puts its body below its predicates and has no name.
 data Term = K !Kind | F !Field | S !SType | P !SPredicate
-data Task = Visit !Int !Term | Tag !Int | Symbol String | Symbols [String]
-          | Fields !Int String !Int [Field] | Args !Int !Int String !Int [SType]
-          | Predicates !Int !Int [SPredicate]
-          | QuantifiedKinds !Int [(String, Maybe Kind)] [SPredicate] String [SType] !Int [String]
-          | QuantifiedPremises !Int !Int [String] [SPredicate] String [SType] !Int
-          | QuantifiedArgs !Int !Int !Int [String] String [SType] !Int
+
+data Task
+  = Visit !Int !Term
+  | Tag !Int
+  | Symbol String
+  | Symbols [String]
+  | Fields !Int String !Int [Field]
+  | Args !Int !Int String !Int [SType]
+  | Predicates !Int !Int [SPredicate]
+  | QuantifiedKinds !Int [(String, Maybe Kind)] [SPredicate] String [SType] !Int [String]
+  | QuantifiedPremises !Int !Int [String] [SPredicate] String [SType] !Int
+  | QuantifiedArgs !Int !Int !Int [String] String [SType] !Int
 
 emit :: [Task] -> T.Output -> IO T.Output
 emit tasks out = case tasks of
@@ -174,9 +196,11 @@ emit tasks out = case tasks of
                 Rigid -> 108
            in emit (child (S a) : child (S b) : Tag tag : Symbol n : rest) out
         S (SQualified ps body) -> emit (child (S body) : Predicates d 0 ps : rest) out
-        P (SPredicate n xs) -> emit (Args d 170 n 0 xs : rest) out
+        P p@(SPredicate n xs) -> case Surface.viaType [p] of
+          Just ty -> if level == 1 then emit (child (S ty) : Tag 175 : rest) out else bad "nested declaration origin"
+          Nothing -> if Surface.reservedInstanceOrigin n then bad "invalid declaration predicate" else emit (Args d 170 n 0 xs : rest) out
         P (SQuantifiedPredicate vars ctx cls args) ->
-          if S.null vars
+          if S.null vars || Surface.reservedInstanceOrigin cls
             then bad "declaration quantified variables"
             else emit (QuantifiedKinds d vars ctx cls args 0 [] : rest) out
 
@@ -185,14 +209,17 @@ data Operand = Operand !Int !Term
 asKind :: Term -> Either String Kind
 asKind (K k) = Right k
 asKind _ = Left "declaration kind"
+
 asField :: Term -> Either String Field
 asField (F f) = Right f
 asField _ = Left "declaration field"
+
 asType :: Term -> Either String SType
 asType (S t) = Right t
 asType _ = Left "declaration type"
+
 asPredicate :: Term -> Either String SPredicate
-asPredicate (P p) = Right p
+asPredicate (P p) = if S.isJust (Surface.viaType [p]) then Left "unexpected declaration origin" else Right p
 asPredicate _ = Left "declaration predicate"
 
 pop :: forall a. (Term -> Either String a) -> Int -> [Operand] -> [a] -> Int -> Either String ([a], Int, [Operand])
@@ -239,6 +266,11 @@ readTerm stack input = do
       case left of
         Operand d (S body) : rest -> push (S.max h d) (S (SQualified ps body)) rest cursor
         _ -> W.failRead "declaration qualified body"
+    -- A representation is a unary postfix term at a predicate root.
+    -- It cannot be popped into a qualified type or a quantified premise.
+    175 -> case stack of
+      [Operand h (S ty)] -> push h (P (Surface.viaOrigin ty)) [] next
+      _ -> W.failRead "invalid declaration origin"
     174 -> do
       (varCount, c1) <- T.getWord next
       W.checkRead (varCount > 0) "declaration quantified variables"
@@ -250,29 +282,33 @@ readTerm stack input = do
       (ctx, hCtx, stack2) <- W.liftEither (pop asPredicate ctxCount stack1 [] 0)
       (kinds, hKinds, rest) <- W.liftEither (pop asKind varCount stack2 [] 0)
       (cls, c4) <- T.getSymbol c3
+      W.checkRead (S.not (Surface.reservedInstanceOrigin cls)) "invalid quantified predicate"
       (vars, c5) <- readQuantifiedVars kinds [] c4
       let h = S.max hKinds (S.max hCtx hArgs)
       push h (P (SQuantifiedPredicate vars ctx cls args)) rest c5
-    _ -> if tag == 104 || tag == 170
-      then do
-        (count, cursor) <- T.getWord next
-        (xs, h, rest) <- W.liftEither (pop asType count stack [] 0)
-        named h (\n -> if tag == 104 then S (SCon n xs) else P (SPredicate n xs)) rest cursor
-      else case stack of
-        Operand r b : Operand l a : rest ->
-          let h = S.max l r
-              finish x = push h x rest next
-           in case (tag, a, b) of
-                (11, K x, K y) -> finish (K (KArrow x y))
-                (21, F x, F y) -> finish (F (Function x y))
-                (23, F x, F y) -> finish (F (Application x y))
-                (24, K x, F y) -> named h (\n -> F (Quantified n x y)) rest next
-                (103, S x, S y) -> finish (S (SArrow x y))
-                (105, S x, S y) -> finish (S (STypeApp x y))
-                (106, S x, S y) -> named h (\n -> S (SForall Flexible n x y)) rest next
-                (108, S x, S y) -> named h (\n -> S (SForall Rigid n x y)) rest next
-                _ -> W.failRead "declaration operands"
-        _ -> W.failRead "declaration operands"
+    _ ->
+      if tag == 104 || tag == 170
+        then do
+          (count, cursor) <- T.getWord next
+          (xs, h, rest) <- W.liftEither (pop asType count stack [] 0)
+          (n, after) <- T.getSymbol cursor
+          W.checkRead (tag == 104 || S.not (Surface.reservedInstanceOrigin n)) "invalid declaration predicate"
+          push h (if tag == 104 then S (SCon n xs) else P (SPredicate n xs)) rest after
+        else case stack of
+          Operand r b : Operand l a : rest ->
+            let h = S.max l r
+                finish x = push h x rest next
+             in case (tag, a, b) of
+                  (11, K x, K y) -> finish (K (KArrow x y))
+                  (21, F x, F y) -> finish (F (Function x y))
+                  (23, F x, F y) -> finish (F (Application x y))
+                  (24, K x, F y) -> named h (\n -> F (Quantified n x y)) rest next
+                  (103, S x, S y) -> finish (S (SArrow x y))
+                  (105, S x, S y) -> finish (S (STypeApp x y))
+                  (106, S x, S y) -> named h (\n -> S (SForall Flexible n x y)) rest next
+                  (108, S x, S y) -> named h (\n -> S (SForall Rigid n x y)) rest next
+                  _ -> W.failRead "declaration operands"
+          _ -> W.failRead "declaration operands"
 
 readQuantifiedVars :: [Kind] -> [(String, Maybe Kind)] -> T.Input -> W.Read ([(String, Maybe Kind)], T.Input)
 readQuantifiedVars ks acc cursor = case ks of
@@ -284,16 +320,40 @@ readQuantifiedVars ks acc cursor = case ks of
     seq entry (seq more (readQuantifiedVars moreKs more after))
 
 term :: forall a. (a -> Term) -> (Term -> Either String a) -> Codec a
-term inject project = Codec (\value -> emit [Visit 1 (inject value)]) (\input -> do
-  (root, next) <- readTerm [] input
-  value <- W.liftEither (project root)
-  W.returnRead (value, next))
+term inject project =
+  Codec
+    (\value -> emit [Visit 1 (inject value)])
+    ( \input -> do
+        (root, next) <- readTerm [] input
+        value <- W.liftEither (project root)
+        W.returnRead (value, next)
+    )
 
 params = list (pair name (term K asKind))
+
 types = term S asType
-predicates = list (term P asPredicate)
-constructors = list (via (\(ConstructorDecl n xs) -> (n,xs)) (\(n,xs) -> ConstructorDecl n xs)
-                       (pair name (list (term F asField))))
+
+-- DC v2 keeps all six instance fields. Only its context may start with
+-- an origin. Class superclasses and all later predicates use tag 170/174.
+predicates instanceContext = Codec write read
+  where
+    raw = list (term P (\t -> case t of P p -> Right p; _ -> Left "declaration predicate"))
+    valid ps =
+      let givens = if instanceContext && S.isJust (Surface.viaType ps) then S.drop 1 ps else ps
+       in S.not (S.any (\p -> S.isJust (Surface.viaType [p])) givens)
+    write ps out = if valid ps then put raw ps out else bad "misplaced declaration origin"
+    read input = do
+      (ps, after) <- get raw input
+      W.checkRead (valid ps) "misplaced declaration origin"
+      W.returnRead (ps, after)
+
+constructors =
+  list
+    ( via
+        (\(ConstructorDecl n xs) -> (n, xs))
+        (\(n, xs) -> ConstructorDecl n xs)
+        (pair name (list (term F asField)))
+    )
 
 declaration :: Codec DataDecl
 declaration = Codec write read
@@ -301,36 +361,42 @@ declaration = Codec write read
     plain = triple name (list name) constructors
     kinded = triple name params constructors
     write decl out = case decl of
-      DataDecl n xs cs -> T.putWord 26 out >>= put plain (n,xs,cs)
-      DataDeclK n xs cs -> T.putWord 27 out >>= put kinded (n,xs,cs)
+      DataDecl n xs cs -> T.putWord 26 out >>= put plain (n, xs, cs)
+      DataDeclK n xs cs -> T.putWord 27 out >>= put kinded (n, xs, cs)
     read input = do
       (tag, next) <- T.getWord input
       case tag of
         26 -> do
-          ((n,xs,cs), after) <- get plain next
+          ((n, xs, cs), after) <- get plain next
           W.returnRead (DataDecl n xs cs, after)
         27 -> do
-          ((n,xs,cs), after) <- get kinded next
+          ((n, xs, cs), after) <- get kinded next
           W.returnRead (DataDeclK n xs cs, after)
         _ -> W.failRead "declaration data"
 
 classDecl :: Codec SClassDecl
-classDecl = via
-  (\(SClassDecl n xs ps ms) -> (n,xs,(ps,ms)))
-  (\(n,xs,(ps,ms)) -> SClassDecl n xs ps ms)
-  (triple name params (pair predicates (list (pair name types))))
+classDecl =
+  via
+    (\(SClassDecl n xs ps ms) -> (n, xs, (ps, ms)))
+    (\(n, xs, (ps, ms)) -> SClassDecl n xs ps ms)
+    (triple name params (pair (predicates False) (list (pair name types))))
 
 instanceHead :: Codec InstanceHead
-instanceHead = via
-  (\(InstanceHead key xs ps n ts ms) -> ((key,xs,ps),(n,ts,ms)))
-  (\((key,xs,ps),(n,ts,ms)) -> InstanceHead key xs ps n ts ms)
-  (pair (triple name params predicates) (triple name (list types) (list name)))
+instanceHead =
+  via
+    (\(InstanceHead key xs ps n ts ms) -> ((key, xs, ps), (n, ts, ms)))
+    (\((key, xs, ps), (n, ts, ms)) -> InstanceHead key xs ps n ts ms)
+    (pair (triple name params (predicates True)) (triple name (list types) (list name)))
 
 boolean :: Codec Bool
-boolean = Codec (\b -> T.putWord (if b then 1 else 0)) (\input -> do
-  (code, next) <- T.getWord input
-  W.checkRead (code <= 1) "declaration boolean"
-  W.returnRead (code == 1, next))
+boolean =
+  Codec
+    (\b -> T.putWord (if b then 1 else 0))
+    ( \input -> do
+        (code, next) <- T.getWord input
+        W.checkRead (code <= 1) "declaration boolean"
+        W.returnRead (code == 1, next)
+    )
 
 -- Fixity words are precedence plus 0 (left), 10 (right) or 20 (none).
 fixity :: Codec Fixity
@@ -400,29 +466,39 @@ role = Codec write read
         _ -> W.failRead "declaration role"
 
 entity :: Codec M.Entity
-entity = via (\(M.Entity a b c) -> (a,b,c)) (\(a,b,c) -> M.Entity a b c) (triple name name role)
+entity = via (\(M.Entity a b c) -> (a, b, c)) (\(a, b, c) -> M.Entity a b c) (triple name name role)
 
 metadata :: Codec M.FrontendMetadata
-metadata = via
-  (\(M.FrontendMetadata a b c d e f g) -> ((a,b,c),((d,e,f),g)))
-  (\((a,b,c),((d,e,f),g)) -> M.FrontendMetadata a b c d e f g)
-  (pair (triple (list (pair entity fixity)) (list synonym) names)
-        (pair (triple (list (triple name name (list name))) names (list (triple name (list boolean) name)))
-              (list (pair name (list (pair indices indices))))))
+metadata =
+  via
+    (\(M.FrontendMetadata a b c d e f g) -> ((a, b, c), ((d, e, f), g)))
+    (\((a, b, c), ((d, e, f), g)) -> M.FrontendMetadata a b c d e f g)
+    ( pair
+        (triple (list (pair entity fixity)) (list synonym) names)
+        ( pair
+            (triple (list (triple name name (list name))) names (list (triple name (list boolean) name)))
+            (list (pair name (list (pair indices indices))))
+        )
+    )
   where
     indices = list (Codec T.putWord T.getWord)
     names = list (triple name name name)
-    synonym = via (\(TypeSynonymDecl n xs t) -> (n,xs,t)) (\(n,xs,t) -> TypeSynonymDecl n xs t)
-                (triple name params types)
+    synonym =
+      via
+        (\(TypeSynonymDecl n xs t) -> (n, xs, t))
+        (\(n, xs, t) -> TypeSynonymDecl n xs t)
+        (triple name params types)
 
 payload :: Codec Declarations
-payload = via
-  (\(Declarations a b c d e) -> ((a,b,c),(d,e)))
-  (\((a,b,c),(d,e)) -> Declarations a b c d e)
-  (pair (triple (list declaration) (list classDecl) (list instanceHead)) (pair (list declaration) metadata))
+payload =
+  via
+    (\(Declarations a b c d e) -> ((a, b, c), (d, e)))
+    (\((a, b, c), (d, e)) -> Declarations a b c d e)
+    (pair (triple (list declaration) (list classDecl) (list instanceHead)) (pair (list declaration) metadata))
 
 encode :: T.Budget -> Declarations -> IO (Either String (ByteArray, T.Budget))
 encode budget value = T.writeLinear budget (writeDeclarations value)
+
 measure budget value = T.measurePayload budget (writeDeclarations value)
 
 writeDeclarations value out = do
@@ -430,13 +506,18 @@ writeDeclarations value out = do
   put payload value next
 
 decode :: T.Budget -> ByteArray -> IO (Either String (Declarations, T.Budget))
-decode budget bytes = T.readPayload budget bytes (\input -> do
-  (a, first) <- T.getWord input
-  (b, second) <- T.getWord first
-  W.checkRead (a == 68 && b == 67) "declaration magic"
-  (version, next) <- T.getWord second
-  W.checkRead (version == 2) "declaration version"
-  result@(Declarations _ classes _ _ meta, _) <- get payload next
-  case M.validateClassFunDeps classes (M.frontendClassFunDeps meta) of
-    Left message -> W.failRead message
-    Right _ -> W.returnRead result)
+decode budget bytes =
+  T.readPayload
+    budget
+    bytes
+    ( \input -> do
+        (a, first) <- T.getWord input
+        (b, second) <- T.getWord first
+        W.checkRead (a == 68 && b == 67) "declaration magic"
+        (version, next) <- T.getWord second
+        W.checkRead (version == 2) "declaration version"
+        result@(Declarations _ classes _ _ meta, _) <- get payload next
+        case M.validateClassFunDeps classes (M.frontendClassFunDeps meta) of
+          Left message -> W.failRead message
+          Right _ -> W.returnRead result
+    )

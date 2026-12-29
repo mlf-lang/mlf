@@ -1,7 +1,7 @@
 {
   "verification": "STATIC schema/constructor/tag audit only; no compiler or runtime test executed",
-  "source_sha256": "ca6382b86802324adbe500dac140809cf5b2c5b1f7cbbe23fbd4122d8b549bd8",
-  "bytes": 67718,
+  "source_sha256": "8ad41e17e18bc1d7425d983f352836214ac3a85cb86fef8fa2f06573b65d7b2a",
+  "bytes": 955390,
   "constructor_coverage": [
     {
       "type": "Kind",
@@ -903,6 +903,10 @@
     [
       174,
       "SQuantifiedPredicate"
+    ],
+    [
+      175,
+      "ViaInterfaceInstance"
     ],
     [
       180,

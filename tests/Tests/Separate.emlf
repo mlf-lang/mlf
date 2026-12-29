@@ -2,6 +2,7 @@ module Tests.Separate where
 -- Use standard classes for shared values and the test graph state action.
 import MLF.Primitive
 import Bootstrap.Types
+import qualified Bootstrap.Surface as Surface
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.IntSet as IS
@@ -15,6 +16,8 @@ import qualified Bootstrap.Separate as Fragment
 import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.ArtifactStructure as Structure
+import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.CrateQuery as Query
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.X.Check as Check
@@ -271,7 +274,50 @@ separateCases = S.append
     (S.append
       (S.map crateRejection moduleRejections)
       (S.map checkSeparateTyping moduleTypings))
-    [ pathCase
+    [ ("crate deriving via uses an imported constructor and exports its representation", A.liftIO viaCrates)
+    , ("crate deriving via rejects an imported context cycle and accepts a rooted instance", A.liftIO (viaContextCrates False))
+    , ("crate deriving via follows a projection in an imported representation", A.liftIO (viaContextCrates True))
+    , ("crate deriving via exports an attached instance with the exact representation", A.liftIO viaAttachedCrates)
+    , ("crate deriving via retains functional dependencies without exporting instance permissions", A.liftIO viaDependencyCrates)
+    , ("crate ordinary instance under a 24 level superclass diamond", A.liftIO (localDiamond ""))
+    , ("crate unrelated deriving via beside a 24 level superclass diamond", A.liftIO (localDiamond
+        "class Other a where {}\ninstance Other Int where {}\nnewtype W = W Int\nderiving via Int instance Other W\n"))
+    , ("crate deriving via at the leaf of a 24 level superclass diamond", A.liftIO (localDiamond
+        "instance A0 Int where {}\nnewtype W = W Int\nderiving via Int instance A0 W\n"))
+    , ("crate imported deriving via demands a projection through a 24 level superclass diamond", A.liftIO importedDiamond)
+    , ("crate deriving via follows an imported supplier to a local superclass cycle", A.liftIO viaIndirectCrates)
+    , ("crate ordinary imported dictionaries do not reject an unrelated local instance", A.liftIO ordinaryImportedCrates)
+    , ("crate deriving via follows a quantified representation through the same interface", A.liftIO viaQuantifiedCrates)
+    , ("crate deriving via follows a quantified reverse wrapper with a phantom parameter", A.liftIO viaPhantomCrates)
+    , ("crate deriving via retains a quantified wrapper head across an interface", A.liftIO (viaAppliedHead "Box" [] True))
+    , ("crate deriving via accepts a grounded quantified wrapper premise", A.liftIO (viaAppliedHead "Box" [] False))
+    , ("crate deriving via checks the second of two matching quantified wrappers", A.liftIO (viaAppliedHead "Box2" ["newtype Box1 t = Box1 (Rep t)", "instance Observe (Box1 t) where { see _ = 41 }", "instance P Box1 where {}"] True))
+    , ("crate deriving via rejects two imported adapters with a local subclass", A.liftIO (sizePair True (providerPair (viaN ++ viaB)) (markedClient "42")))
+    , ("crate deriving via accepts a grounded inner adapter", A.liftIO (sizePair False (providerPair (viaN ++ groundB)) (markedClient sizeMain)))
+    , ("crate deriving via accepts a grounded outer adapter", A.liftIO (sizePair False (providerPair ("instance Size (N a) where\n  size _ = 42\n" ++ viaB)) (markedClient "printInt (size (B (N (0 :: Int))))")))
+    , ("crate deriving via keeps two ordinary dictionaries with identical contexts", A.liftIO (sizePair False (providerPair ordinarySizes) (markedClient sizeMain)))
+    , ("crate deriving via keeps ordinary dictionaries under undecidable instances", A.liftIO (sizePair False (viaPragma ++ providerPair ordinarySizes) (markedClient sizeMain)))
+    , ("crate deriving via invalidates an ordinary client when its provider changes", A.liftIO (viaCacheChange))
+    , ("crate deriving via terminates a growing local cycle", A.liftIO (growingLocal))
+    , ("crate deriving via terminates a growing imported cycle", A.liftIO (growingClient))
+    , ("crate deriving via accepts ordinary growing wrappers", A.liftIO (sizePair False (growingSizes False) (markedClient recursiveMain)))
+    , ("crate deriving via accepts strictly decreasing reentry", A.liftIO (sizePair False decreasingSizes "import Provider\nmain = printInt (size (B (N (N (0 :: Int)))))\n"))
+    , ("crate deriving via rejects a cycle through four imported wrappers", A.liftIO (sizePair True (fourSizes True) (markedClient "42")))
+    , ("crate deriving via accepts a grounded chain through four imported wrappers", A.liftIO (sizePair False (fourSizes False) (markedClient recursiveMain)))
+    , ("crate deriving via rejects a cycle through a private wrapper", A.liftIO (sizePair True (privateSizes True) (markedClient "42")))
+    , ("crate deriving via accepts a grounded chain through a private wrapper", A.liftIO (sizePair False (privateSizes False) (markedClient sizeMain)))
+    , ("crate deriving via rejects a cycle through an imported subclass", A.liftIO (sizePair True (bridgeSizes True) (bridgeClient "42")))
+    , ("crate deriving via accepts a grounded chain through an imported subclass", A.liftIO (sizePair False (bridgeSizes False) (bridgeClient sizeMain)))
+    , ("crate deriving via rejects a cycle through a second phantom argument", A.liftIO (sizePair True (phantomSizes True) (phantomClient "42")))
+    , ("crate deriving via accepts a grounded chain through a second phantom argument", A.liftIO (sizePair False (phantomSizes False) (phantomClient "printInt (size (Rep (0 :: Int)))")))
+    , ("crate deriving via reuses a polymorphic adapter at the same size", A.liftIO (polymorphicReuse False))
+    , ("crate deriving via reuses a polymorphic adapter at a larger size", A.liftIO (polymorphicReuse True))
+    , ("crate deriving via rejects a cycle through a context only dependency", A.liftIO (dependencyCycle False))
+    , ("crate deriving via accepts a grounded context only dependency", A.liftIO (dependencyGround))
+    , ("crate deriving via follows a given dependency to its local supplier", A.liftIO (dependencyCycle True))
+    , ("crate deriving via accepts a given dependency without a local supplier", A.liftIO (dependencyGiven))
+    , ("crate deriving via bounds doubling context arguments before substitution", A.liftIO (viaExpansionLimit))
+    , pathCase
     , ("crate metadata version rejection", expect "MLFCI-7" (Artifact.decodeInterface "7:MLFCI-9"))
     , ("crate object binding schemes are independently checked", do
       checkedReceipts
@@ -409,6 +455,527 @@ checkedComposition = do
   harmless <- A.right H.show (Checked.finishSpine linked [] contextRoot)
   harmlessOracle <- A.right H.show (Checked.check (Checked.term harmless))
   A.assert (T.alphaEq (Checked.typeOf harmless) (Checked.typeOf harmlessOracle)) "composition rejected or mistyped harmless datatype extension"
+
+-- Compile against on-disk dependencies so a private derivation marker or
+-- missing method inventory cannot be masked by the source resolver.
+viaFixture :: String -> String -> String -> [String] -> String -> IO (Either String ())
+viaFixture directory name entry dependencies text =
+  viaModules directory name entry dependencies [(name, text)]
+
+viaModules :: String -> String -> String -> [String] -> [(String, String)] -> IO (Either String ())
+viaModules = viaModulesWith ""
+
+viaModulesWith :: String -> String -> String -> String -> [String] -> [(String, String)] -> IO (Either String ())
+viaModulesWith pragmas directory name entry dependencies modules =
+  viaSources directory name entry dependencies
+    (S.map (\(owner, text) -> (owner, pragmas ++ "module " ++ owner ++ " where\nimport MLF.Primitive\n" ++ text)) modules)
+
+viaSources :: String -> String -> String -> [String] -> [(String, String)] -> IO (Either String ())
+viaSources directory name entry dependencies modules = do
+  let prefix = directory ++ "/" ++ name
+  sources <- S.mapM (\(owner, text) -> do
+    let path = directory ++ "/" ++ owner ++ ".emlf"
+    let source = mlfSource text
+    writeFile path source
+    parsed <- H.right (parseModule path source)
+    return ((owner, path), parsed)) modules
+  loaded <- Artifact.loadInterfaces dependencies
+  interfaces <- H.right loaded
+  let spec = Crate.CrateSpec name entry NoImplicitPrelude (S.map S.fst sources) dependencies (directory ++ "/queries/" ++ name) (directory ++ "/builtin")
+  Session.compileSources spec (S.map S.snd sources) interfaces prefix
+
+viaCrates :: IO ()
+viaCrates = withScratch (\directory -> do
+  let provider = directory ++ "/ViaBox.mlfci"
+  let instances = directory ++ "/ViaInstances.mlfci"
+  box <- viaFixture directory "ViaBox" "" [] "newtype Box a = Box a\n"
+  H.right box
+  hidden <- viaFixture directory "ViaHidden" "" [provider]
+    "import ViaBox (Box)\nderiving via a instance forall a. Eq a => Eq (Box a)\n"
+  A.orExit (expect "newtype constructor in scope" hidden)
+  derived <- viaFixture directory "ViaInstances" "" [provider]
+    "import qualified ViaBox as B\nderiving via a instance forall a. Eq a => Eq (B.Box a)\n"
+  H.right derived
+  checkBoxInterface directory "ViaBox" "ViaInstances"
+  viaClient directory [provider, instances]
+    "import ViaBox\nimport ViaInstances ()\nmain = printInt (if Box (42 :: Int) == Box 42 then 42 else 0)\n")
+
+viaContextCrates :: Bool -> IO ()
+viaContextCrates project = withScratch (\directory -> do
+  let deps = [directory ++ "/ViaSupply.mlfci"]
+  let constraint = if project then "Marked" else "Size"
+  let supplier = if project then "class Size a => Marked a where\n  mark :: a -> Int" else ""
+  let client = if project then "instance Marked Int where\n  mark x = x\n" else ""
+  provider <- viaFixture directory "ViaSupply" "" [] (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , supplier
+    , "newtype N a = N a"
+    , "deriving via a instance " ++ constraint ++ " a => Size (N a)"
+    ])
+  H.right provider
+  cycle <- viaFixture directory "ViaLoop" "" deps
+    ("import ViaSupply\n" ++ client ++ "deriving via (N Int) instance Size Int\n")
+  A.orExit (expect "cyclic deriving via dictionary" cycle)
+  viaClient directory deps
+    ("import ViaSupply\n" ++ client ++ "instance Size Int where\n  size x = x\nmain = printInt (size (N (42 :: Int)))\n"))
+
+-- Only the checked Provider interface is available to the client. A
+-- demanded Marked field reaches the local Both instance through a second
+-- imported instance. Replacing the local adapter by a real method grounds it.
+viaIndirectCrates :: IO ()
+viaIndirectCrates = withScratch (\directory -> do
+  let compile name deps source = viaModulesWith "{-# LANGUAGE UndecidableInstances #-}\n" directory name "" deps [(name, source)]
+  let deps = [directory ++ "/Provider.mlfci"]
+  provider <- compile "Provider" [] (S.unlines
+    [ "class Size a where { size :: a -> Int }"
+    , "newtype N a = N a"
+    , "newtype B a = B (N a)"
+    , "class Size (B a) => Marked a where { mark :: a -> Int }"
+    , "class Size (B a) => Both a where {}"
+    , "deriving via (B a) instance Marked a => Size (N a)"
+    , "instance Both a => Marked a where { mark _ = 0 }"
+    ])
+  H.right provider
+  let client body = S.unlines
+        [ "import Provider"
+        , body
+        , "instance Both Int where {}"
+        , "main = size (B (N (0 :: Int)))"
+        ]
+  loop <- compile "Client" deps (client "deriving via (N a) instance Marked a => Size (B a)")
+  A.orExit (expect "cyclic deriving via dictionary" loop)
+  grounded <- compile "Grounded" deps (client "instance Size (B Int) where { size _ = 42 }")
+  H.right grounded)
+
+-- Both clients see the same provider interface. The adapter asks Uses
+-- for its quantified field, which selects the client's Observe instance.
+viaQuantifiedCrates :: IO ()
+viaQuantifiedCrates = viaRuleClients
+  [ "newtype Box a = Box (Rep a)"
+  , "class (forall x. Observe (f x)) => Uses (f :: * -> *) where {}"
+  , "deriving via (Rep a) instance Uses Rep => Observe (Box a)"
+  ]
+  "instance Uses Rep where {}"
+  "deriving via (Box a) instance Observe (Rep a)"
+  "instance Observe (Rep a) where { see _ = 42 }"
+  "Box (Rep (0 :: Int))"
+
+-- Reverse the wrapper. The field alone cannot reveal the second
+-- argument chosen by the provider, but the same physical slot is strict.
+viaPhantomCrates :: IO ()
+viaPhantomCrates = viaRuleClients
+  [ "newtype Box a b = Box (Rep a)"
+  , "class (forall x y. Observe (f x y)) => Uses (f :: * -> * -> *) where {}"
+  , "deriving via (Box a Int) instance Uses Box => Observe (Rep a)"
+  ]
+  "instance Uses Box where {}"
+  "deriving via (Rep a) instance Observe (Box a b)"
+  "instance Observe (Box a b) where { see _ = 42 }"
+  "Rep (0 :: Int)"
+
+viaRuleClients :: [String] -> String -> String -> String -> String -> IO ()
+viaRuleClients declarations uses reverseInstance ground value = withScratch (\directory -> do
+  let deps = [directory ++ "/Provider.mlfci"]
+  let body = "class Observe a where { see :: a -> Int }" : "data Rep a = Rep a" : declarations
+  provider <- viaModulesWith "{-# LANGUAGE UndecidableInstances #-}\n" directory "Provider" "" []
+    [("Provider", S.unlines body)]
+  H.right provider
+  let client target = S.unlines
+        [ "import Provider"
+        , uses
+        , target
+        , "main = printInt (see (" ++ value ++ "))"
+        ]
+  loop <- viaFixture directory "Loop" "" deps (client reverseInstance)
+  A.orExit (expect "cyclic deriving via dictionary" loop)
+  viaClient directory deps (client ground))
+
+-- The provider records the choice of f in Observe (f Int). For Box2 the
+-- first matching wrapper has a grounded premise, but the second loops.
+viaAppliedHead :: String -> [String] -> Bool -> IO ()
+viaAppliedHead box extra cyclic = withScratch (\directory -> do
+  let deps = [directory ++ "/Provider.mlfci"]
+  let body = S.unlines
+        [ "class Observe a where { see :: a -> Int }"
+        , "data Rep a = Rep a"
+        , "newtype " ++ box ++ " a = " ++ box ++ " (Rep a)"
+        , "class Observe (f Int) => P (f :: * -> *) where {}"
+        , "class (forall f. P f => Observe (f a)) => Uses a where {}"
+        , "instance Observe (" ++ box ++ " t) where { see _ = 42 }"
+        , S.unlines extra
+        , "instance " ++ (if cyclic then "Uses Int => " else "") ++ "P " ++ box ++ " where {}"
+        , "deriving via (" ++ box ++ " Int) instance Uses Int => Observe (Rep Int)"
+        ]
+  provider <- viaModulesWith "{-# LANGUAGE UndecidableInstances #-}\n" directory "Provider" "" [] [("Provider", body)]
+  H.right provider
+  let client = "import Provider\ninstance Uses Int where {}\nmain = printInt (see (Rep (0 :: Int)))\n"
+  if cyclic
+    then do
+      loop <- viaFixture directory "Loop" "" deps client
+      A.orExit (expect "cyclic deriving via dictionary" loop)
+    else viaClient directory deps client)
+
+-- All methods are ordinary. The erased context over-approximation alone
+-- would follow Marked back through both Size dictionaries.
+ordinaryImportedCrates :: IO ()
+ordinaryImportedCrates = withScratch (\directory -> do
+  provider <- viaModulesWith "{-# LANGUAGE UndecidableInstances #-}\n" directory "Provider" "" []
+    [("Provider", S.unlines
+      [ "class Size a where { size :: a -> Int }"
+      , "newtype N a = N a"
+      , "class Size a => Marked a where { mark :: a -> Int }"
+      , "instance Marked a => Size (N a) where { size _ = 1 }"
+      , "instance Size (N Int) => Size Int where { size _ = 2 }"
+      , "instance Marked Int where { mark _ = 0 }"
+      ])]
+  H.right provider
+  client <- viaFixture directory "Client" "" [directory ++ "/Provider.mlfci"] (S.unlines
+    [ "import Provider"
+    , "class Foo a where {}"
+    , "instance Foo Int where {}"
+    , "main = 42"
+    ])
+  H.right client)
+
+-- 51 classes, 98 direct edges and 67,108,862 distinct nonempty paths
+-- from Top. Neither of the two givens demands any further projection.
+diamondClasses :: String
+diamondClasses =
+  let level i =
+        let prev = showInt (i - 1)
+            declare name = "class (A" ++ prev ++ " a, B" ++ prev ++ " a) => " ++ name ++ showInt i ++ " a where {}"
+        in [declare "A", declare "B"]
+  in "class A0 a where {}\nclass B0 a where {}\n" ++ S.unlines (S.concatMap level (S.range 1 24))
+       ++ "class (A24 a, B24 a) => Top tag a where {}\n"
+
+diamondInstance :: String
+diamondInstance = "instance (A24 a, B24 a) => Top Bool a where {}\nmain = 42\n"
+
+localDiamond :: String -> IO ()
+localDiamond extra = withScratch (\directory -> do
+  result <- viaFixture directory "LocalDiamond" "" [] (diamondClasses ++ extra ++ diamondInstance)
+  H.right result)
+
+-- The client has no local adapter, but
+-- its Top dictionary can supply the provider's A0 through 25 projections.
+importedDiamond :: IO ()
+importedDiamond = withScratch (\directory -> do
+  let adapter = "newtype N a = N a\nderiving via a instance Top Bool a => A0 (N a)\n"
+  provider <- viaModulesWith "{-# LANGUAGE UndecidableInstances #-}\n" directory "Provider" "" []
+    [("Provider", diamondClasses ++ adapter)]
+  H.right provider
+  client <- viaFixture directory "Client" "" [directory ++ "/Provider.mlfci"] ("import Provider\n" ++ diamondInstance)
+  H.right client)
+
+viaAttachedCrates :: IO ()
+viaAttachedCrates = withScratch (\directory -> do
+  -- Unreachable superclass selectors must not enter Box's dictionary.
+  provider <- viaModules directory "ViaAttached" "" []
+    [ ("ViaAttached", "newtype Box a = Box a deriving Eq via a\n")
+    , ("Unrelated", "class Base a where\n  ok :: a -> Bool\nclass Base a => Derived a where\n  reset :: a -> a\n")
+    ]
+  H.right provider
+  checkBoxInterface directory "ViaAttached" "ViaAttached"
+  viaClient directory [directory ++ "/ViaAttached.mlfci"]
+    "import ViaAttached\nmain = printInt (if Box (42 :: Int) == Box 42 then 42 else 0)\n")
+
+viaDependencyCrates :: IO ()
+viaDependencyCrates = withScratch (\directory -> do
+  let deps = [directory ++ "/ViaEnv.mlfci"]
+  let pragma = "{-# LANGUAGE UndecidableInstances #-}\n"
+  provider <- viaModulesWith pragma directory "ViaEnv" "" [] [("ViaEnv", S.unlines
+    [ "class HasEnv r m | m -> r where"
+    , "  ask :: m r"
+    , "data Base a = Base a"
+    , "newtype Wrap a = Wrap (Base a)"
+    , "instance HasEnv Int Base where"
+    , "  ask = Base 42"
+    , "deriving via Base instance HasEnv Int Base => HasEnv Int Wrap"
+    ])]
+  H.right provider
+  let local = "import ViaEnv\nnewtype Next a = Next (Wrap a)\nderiving via Wrap instance HasEnv Int Wrap => HasEnv Int Next\n"
+  strict <- viaFixture directory "ViaStrict" "" deps local
+  A.orExit (expect "structurally smaller" strict)
+  liberal <- viaModulesWith pragma directory "ViaLiberal" "" deps [("ViaLiberal", local)]
+  H.right liberal
+  conflict <- viaFixture directory "ViaConflict" "" deps
+    "import ViaEnv\ninstance HasEnv Bool Wrap where\n  ask = Wrap (Base True)\n"
+  A.orExit (expect "functional dependencies conflict" conflict)
+  uncovered <- viaFixture directory "ViaCoverage" "" deps
+    "import ViaEnv\nnewtype Next a = Next (Wrap a)\nderiving via Wrap instance HasEnv r Next\n"
+  A.orExit (expect "coverage condition fails" uncovered)
+  viaClient directory deps
+    "import ViaEnv\nmain = case ask of { Wrap (Base n) -> printInt n }\n")
+
+-- A layout-only replay must still validate the marker before it discards
+-- the representation. Feed a separate malformed target through disk admission.
+checkBoxOrigins directory owner ifaces = do
+  let replace origin (key, SInstanceDecl vs ps cls args methods) = (key, SInstanceDecl vs (origin ps) cls args methods)
+  let amend origin (Artifact.CrateInterface a b c d e f g h i j k l m n) =
+        Artifact.CrateInterface a b c d e f g (S.map (replace origin) h) i j k l m n
+  let select origin iface = if eqString (Artifact.crateId iface) owner then amend origin iface else iface
+  let duplicate ps = S.append ps ps
+  A.orExit (expect "invalid interface instance origin" (Artifact.validateLayouts (S.map (select duplicate) ifaces)))
+  let unbound ps = Surface.viaOrigin (STVar "unboundAdapter") : Surface.realContext ps
+  case Artifact.validateLayouts (S.map (select unbound) ifaces) of
+    Left message -> H.assert (eqString message "unbound type variable in deriving via") message
+    Right _ -> H.fail "accepted an unbound representation in a layout"
+  case S.find (\iface -> eqString (Artifact.crateId iface) owner) ifaces of
+    Nothing -> H.assert False "missing adapter"
+    Just iface -> do
+      let path = directory ++ "/InvalidAdapter.mlfci"
+      let fields = Artifact.binaryInterfaceFields (amend unbound iface)
+      written <- Storage.writeAtomic 3 path [Structure.toStoredCrateInterfaceFields fields]
+      H.right written
+      result <- Artifact.loadInterfaces [path]
+      canonical <- canonicalPath path
+      case result of
+        Left message -> H.assert (eqString message (canonical ++ ": unstable crate instance identity")) message
+        Right _ -> H.fail "loaded a representation with the old instance identity"
+
+checkBoxInterface :: String -> String -> String -> IO ()
+checkBoxInterface directory owner instances = do
+  loaded <- Artifact.loadInterfaces [directory ++ "/" ++ instances ++ ".mlfci"]
+  dependencies <- H.right loaded
+  let entries = S.concatMap (\(_, iface) -> if eqString (Artifact.crateId iface) instances then Artifact.crateInstances iface else []) dependencies
+  let primitive spelling role = Artifact.definitionName Artifact.builtinCrateIdentity (Entity "MLF.Primitive" spelling role)
+  let eqName = primitive "Eq" Class
+  let boxName = Artifact.definitionName owner (Entity owner "Box" Datatype)
+  let eqMethods = S.map (\op -> primitive op (Method "Eq")) ["==", "/="]
+  H.right (Artifact.validateLayouts (S.map S.snd dependencies))
+  checkBoxOrigins directory instances (S.map S.snd dependencies)
+  case entries of
+    [(_, SInstanceDecl [(binder, Star)] ctx name [SCon box [STVar a]] methods)] -> do
+      case (Surface.viaType ctx, Surface.realContext ctx) of
+        (Just (STVar via), [SPredicate cls [STVar v]]) ->
+          H.assert (S.length ctx == 2 && eqString via binder && eqString cls eqName && eqString v binder) "expected the representation a and only the Eq a constraint"
+        _ -> H.assert False "missing representation or unexpected context"
+      H.assert (eqString name eqName && eqString box boxName && eqString binder "a" && eqString a binder) ("expected Eq (" ++ owner ++ ".Box a)")
+      H.assert (S.eqList eqString (S.sortBy compareString eqMethods) (S.sortBy compareString (S.map S.fst methods))) "wrong exported Eq method names"
+    _ -> H.assert False "wrong deriving via interface shape"
+
+viaClient :: String -> [String] -> String -> IO ()
+viaClient directory deps source = do
+  client <- viaFixture directory "Main" "Main" deps source
+  H.right client
+  checkViaLink directory "Main"
+
+checkViaLink :: String -> String -> IO ()
+checkViaLink directory name = do
+  linked <- readCrateObjects (directory ++ "/" ++ name ++ ".mlfci")
+  objects <- H.right linked
+  term <- H.right (Artifact.linkObjects objects name)
+  ty <- H.right (Check.checkClosed term)
+  H.assert (T.alphaEq ty (XCon "IO" [XCon "()" []])) "imported derived instance did not link"
+
+-- The two source pairs use the same instance heads and contexts. Only
+-- the origin distinguishes an adapter from an ordinary implementation.
+sizeHeader :: String
+sizeHeader = "class Size a where\n  size :: a -> Int\n"
+
+sizeTypes :: String
+sizeTypes = "newtype N a = N a\nnewtype B a = B (N a)\n"
+
+marked :: String
+marked = "class Size (N a) => Marked a where\n  mark :: a -> Int\n"
+
+viaN :: String
+viaN = "deriving via (B a) instance Marked a => Size (N a)\n"
+
+viaB :: String
+viaB = "deriving via (N a) instance Marked a => Size (B a)\n"
+
+groundB :: String
+groundB = "instance Size (B a) where\n  size _ = 42\n"
+
+ordinarySizes :: String
+ordinarySizes = "instance Marked a => Size (N a) where\n  size _ = 42\ninstance Marked a => Size (B a) where\n  size _ = 41\n"
+
+viaPragma :: String
+viaPragma = "{-# LANGUAGE UndecidableInstances #-}\n"
+
+sizeProvider :: String -> String -> String -> String
+sizeProvider pragma exports declarations =
+  pragma ++ "module Provider" ++ exports ++ " where\nimport MLF.Primitive\n" ++ sizeHeader ++ declarations
+
+providerPair :: String -> String
+providerPair declarations = sizeProvider "" "" (sizeTypes ++ marked ++ declarations)
+
+markedClient :: String -> String
+markedClient body = "import Provider\ninstance Marked Int where\n  mark x = x\nmain = " ++ body ++ "\n"
+
+sizeMain :: String
+sizeMain = "printInt (size (N (0 :: Int)))"
+
+-- The recursive wrappers have no finite constructor chain. Select the
+-- method from the grounded subclass without manufacturing a bottom.
+recursiveMain :: String
+recursiveMain = "printInt (mark (42 :: Int))"
+
+fourSizes :: Bool -> String
+fourSizes cyclic = sizeProvider "" "" (
+  "newtype N a = N (D a)\nnewtype D a = D (C a)\nnewtype C a = C (B a)\nnewtype B a = B (N a)\n" ++ marked ++ viaN ++
+  "deriving via (C a) instance Marked a => Size (B a)\nderiving via (D a) instance Marked a => Size (C a)\n" ++
+  (if cyclic then "deriving via (N a) instance Marked a => Size (D a)\n" else "instance Size (D a) where { size _ = 42 }\n"))
+
+privateSizes :: Bool -> String
+privateSizes cyclic = sizeProvider "" " (Size(..), Marked(..), N(..))"
+  (sizeTypes ++ marked ++ viaN ++ (if cyclic then viaB else groundB))
+
+bridgeSizes :: Bool -> String
+bridgeSizes cyclic = sizeProvider viaPragma "" (sizeTypes ++ marked ++
+  "class Size (N a) => Both a where {}\ninstance Both a => Marked a where { mark _ = 0 }\n" ++
+  viaN ++ (if cyclic then viaB else groundB))
+
+bridgeClient :: String -> String
+bridgeClient body = "import Provider\ninstance Both Int where {}\nmain = " ++ body ++ "\n"
+
+phantomSizes :: Bool -> String
+phantomSizes cyclic = sizeProvider viaPragma "" (
+  "data Rep a = Rep a\nnewtype Box a b = Box (Rep a)\nclass Size (Rep a) => Q b a where {}\n" ++
+  "deriving via (Box a Int) instance Q Int a => Size (Rep a)\n" ++
+  (if cyclic then "deriving via (Rep a) instance Q b a => Size (Box a b)\n" else "instance Size (Box a b) where { size _ = 42 }\n"))
+
+phantomClient :: String -> String
+phantomClient body = "import Provider\ninstance Q Int Int where {}\nmain = " ++ body ++ "\n"
+
+growingTypes :: String
+growingTypes = "newtype N a = N (B [a])\nnewtype B a = B (N a)\n"
+
+growingSizes :: Bool -> String
+growingSizes cyclic = sizeProvider viaPragma "" (growingTypes ++ marked ++
+  (if cyclic then "deriving via (B [a]) instance Marked [a] => Size (N a)\n" ++ viaB else ordinarySizes))
+
+decreasingSizes :: String
+decreasingSizes = sizeProvider "" "" (
+  "newtype N a = N a\nnewtype B a = B (N (N a))\ninstance Size Int where { size _ = 42 }\n" ++
+  "deriving via a instance Size a => Size (N a)\nderiving via (N (N Int)) instance Size (B Int)\n")
+
+growingLocal :: IO ()
+growingLocal = withScratch (\directory -> do
+  result <- viaModulesWith viaPragma directory "Local" "" [] [("Local", sizeHeader ++ growingTypes ++
+    "deriving via (B [a]) instance Size (N a)\nderiving via (N a) instance Size (B a)\nmain = 42\n")]
+  A.orExit (expect "cyclic deriving via dictionary" result))
+
+compileSizeProvider :: String -> String -> IO Artifact.CrateInterface
+compileSizeProvider directory source = do
+  made <- viaSources directory "Provider" "" [] [("Provider", source)]
+  H.right made
+  loaded <- Artifact.loadInterfaces [directory ++ "/Provider.mlfci"]
+  inputs <- H.right loaded
+  H.right (Artifact.validateLayouts (S.map S.snd inputs))
+  case S.find (\(_, iface) -> eqString (Artifact.crateId iface) "Provider") inputs of
+    Just (_, iface) -> return iface
+    Nothing -> H.fail "missing size provider"
+
+sizeClient :: String -> Bool -> String -> String -> IO ()
+sizeClient directory cyclic pragma body = do
+  let deps = [directory ++ "/Provider.mlfci"]
+  client <- viaModulesWith pragma directory "Client" (if cyclic then "" else "Client") deps [("Client", body)]
+  if cyclic
+    then A.orExit (expect "cyclic deriving via dictionary" client)
+    else do
+      H.right client
+      checkViaLink directory "Client"
+
+sizePair :: Bool -> String -> String -> IO ()
+sizePair cyclic provider client = withScratch (\directory -> do
+  compileSizeProvider directory provider
+  sizeClient directory cyclic "" client)
+
+-- Returning to the caller with Marked [a] asks the same supplier for
+-- Marked [[a]]. The active request must survive the given's return.
+growingClient :: IO ()
+growingClient = withScratch (\directory -> do
+  compileSizeProvider directory (growingSizes True)
+  sizeClient directory True viaPragma "import Provider\ninstance Marked a => Marked [a] where { mark _ = 0 }\nmain = 42\n")
+
+viaCacheChange :: IO ()
+viaCacheChange = withScratch (\directory -> do
+  let entries = Artifact.crateInstances
+  let matches exact (_, SInstanceDecl _ ctx _ _ _) =
+        S.isJust (Surface.viaType ctx) == exact &&
+        S.length ctx == (if exact then 2 else 1) && S.length (Surface.realContext ctx) == 1
+  let sameHead (_, SInstanceDecl _ xs c args _) (_, SInstanceDecl _ ys d targets _) =
+        eqString c d && S.eqList Surface.eqSTypeBasic args targets &&
+        S.eqList Surface.eqSPredBasic (Surface.realContext xs) (Surface.realContext ys)
+  let client = markedClient sizeMain
+  before <- compileSizeProvider directory (providerPair ordinarySizes)
+  sizeClient directory False "" client
+  after <- compileSizeProvider directory (providerPair (viaN ++ viaB))
+  H.assert (S.length (entries before) == 2 && S.all (matches False) (entries before) &&
+    S.all (matches True) (entries after) && S.all (\x -> S.any (sameHead x) (entries after)) (entries before))
+    "origin changed an instance premise or head"
+  H.assert (S.all (\(n, _) -> S.not (S.elem eqString n (S.map S.fst (entries after)))) (entries before) &&
+    S.not (eqString (Artifact.semanticFingerprint before) (Artifact.semanticFingerprint after)) &&
+    S.not (Artifact.sameAdmittedInterface before after)) "changed adapter reused an ordinary interface"
+  sizeClient directory True "" client)
+
+-- Token links two requests for N at distinct types. Its field makes
+-- both coercions one-hop, including the larger tuple representation.
+polymorphicReuse :: Bool -> IO ()
+polymorphicReuse larger =
+  let target = if larger then "(Int, Int)" else "Int"
+      value = if larger then "((20 :: Int), (22 :: Int))" else "(42 :: Int)"
+      provider = sizeProvider viaPragma "" (
+        "newtype N a = N a\nnewtype Token = Token (N " ++ target ++ ")\nnewtype K a = K (N a)\n" ++
+        "class Size (N " ++ target ++ ") => Wrap a where { wrap :: a -> Int }\n" ++
+        "instance Size " ++ target ++ " where { size _ = 42 }\ninstance Wrap Bool where { wrap _ = 0 }\n" ++
+        "deriving via a instance Size a => Size (N a)\nderiving via (N Token) instance Size (K Token)\n" ++
+        "deriving via (N " ++ target ++ ") instance Wrap Bool => Size Token\n")
+      client = "import Provider\nmain = printInt (size (K (N (Token (N " ++ value ++ ")))))\n"
+  in sizePair False provider client
+
+-- The second parameter occurs only in the context of Marked. Selecting
+-- the adapter needs the caller's evidence for Both, across the interface.
+dependencySizes :: String
+dependencySizes = sizeProvider viaPragma "" (S.unlines
+  [ "newtype N a = N a"
+  , "class Size a => Marked a where {}"
+  , "class Size a => Both a b | a -> b where {}"
+  , "deriving via a instance Marked a => Size (N a)"
+  , "instance Both a b => Marked a where {}"
+  ])
+
+rejectViaClient :: String -> String -> Either String () -> IO ()
+rejectViaClient directory reason result = do
+  A.orExit (expect reason result)
+  iface <- fileExists (directory ++ "/Client.mlfci")
+  object <- fileExists (directory ++ "/Client.mlfco")
+  H.assert (S.not iface && S.not object) "published a rejected via client"
+
+dependencyCycle :: Bool -> IO ()
+dependencyCycle given = withScratch (\directory -> do
+  compileSizeProvider directory dependencySizes
+  let premise = if given then "Both Int Bool => " else ""
+  let client = "import Provider\ninstance Both Int Bool where {}\nderiving via (N Int) instance " ++ premise ++ "Size Int\nmain = 42\n"
+  result <- viaModulesWith (if given then viaPragma else "") directory "Client" "" [directory ++ "/Provider.mlfci"] [("Client", client)]
+  rejectViaClient directory "cyclic deriving via dictionary for Provider.Both" result)
+
+dependencyGround :: IO ()
+dependencyGround = sizePair False dependencySizes
+  "import Provider\ninstance Both Int Bool where {}\ninstance Size Int where { size _ = 42 }\nmain = printInt (size (N (0 :: Int)))\n"
+
+-- Without a supplier the given already owns the Size dictionary.
+dependencyGiven :: IO ()
+dependencyGiven = withScratch (\directory -> do
+  compileSizeProvider directory dependencySizes
+  client <- viaModulesWith viaPragma directory "Client" "" [directory ++ "/Provider.mlfci"]
+    [("Client", "import Provider\nderiving via (N Int) instance Both Int Bool => Size Int\nmain = 42\n")]
+  H.right client)
+
+-- Each returned premise doubles the previous argument. Compile only.
+viaExpansionLimit :: IO ()
+viaExpansionLimit = withScratch (\directory -> do
+  result <- viaModulesWith viaPragma directory "Client" "" [] [("Client", sizeHeader ++ S.unlines
+    [ "newtype N a = N (N (a, a))"
+    , "newtype K = K (N Int)"
+    , "deriving via (N (a, a)) instance Size (N (a, a)) => Size (N a)"
+    , "deriving via (N Int) instance Size K"
+    , "main = 42"
+    ])]
+  rejectViaClient directory "deriving via dictionary check exceeded evidence size/work limit" result)
 
 pathCase :: (String, A.Test ())
 pathCase = ("crate paths and native cache commands", A.liftIO cratePaths)

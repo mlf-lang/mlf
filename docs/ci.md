@@ -63,8 +63,8 @@ The full gate requires an exact match for each of these output maps.
 - `routine-checks`, `parity-checks`, `llvm-control`, `ncg-x86_64-m3-m4` and
   `win64-ncg-qualify` each return `{"verified":"passed"}` (`parity-checks`
   covers the hosted parity corpus, native lifecycle contracts, native
-  core-solver suite, native base-library suite and the three-backend
-  `arrow-type-synonym` check).
+  core-solver suite, native base-library suite, the three-backend
+  `arrow-type-synonym` check and the `deriving-via` witnesses).
 - `native` returns `{"shard_1":"1","shard_2":"2","shard_3":"3"}`.
 - `optimizer` returns four `optimizer_<shard>` outputs, each equal to its
   shard name (`stdlib`, `patricia`, `graphs`, `shapes`).
@@ -243,8 +243,8 @@ On a fast PR, `ghc-o2` runs the CLI, package and language smoke tests itself.
 In the full suite, `routine-checks` runs the five-case `source-smoke` harness
 using the authenticated GHC `-O2` build. After the shared `ghc-o2` producer
 finishes, two preparation jobs run the routine checks (`routine-checks`) and
-the combined parity, native lifecycle, core-solver, base-library and
-`arrow-type-synonym` checks (`parity-checks`)
+the combined parity, native lifecycle, core-solver, base-library,
+`arrow-type-synonym` and `deriving-via` checks (`parity-checks`)
 alongside the shared backend suite build and four `optimizer` shards
 (`optimizer-stdlib`, `optimizer-patricia`, `optimizer-graphs`,
 `optimizer-shapes`). The routine, parity and optimizer jobs install the GHC SDK
@@ -280,6 +280,41 @@ When a timeout names `DeclQueryControls/probe` with the cache-directory
 argument, the linked probe was running. That is distinct from a timeout
 in the preceding GHC compile or link command.
 
+### Deriving via
+
+The shared frontend checks the public stock parser, instance builder and
+frontend context. The Core typeclass and separate compilation families
+exercise quantified superclass dictionaries and 24-level diamonds with
+local and imported adapters. They also distinguish a cycle through an imported
+supplier from unrelated ordinary imported dictionaries. Two clients use
+the same checked interface in each wrapper direction, including a phantom
+parameter. A reverse adapter must fail if it closes a
+quantified witness cycle. An independent implementation must link.
+For an adapter using a quantified head such as `f Int`, the checks
+cover both a grounded premise and a cycle through the second of two
+visible wrappers for the same representation.
+MLFI-4 stores ordinary instances with tag 173. Tag 175 adds a sixth field
+for the exact via type. DC v2 uses a unary tag 175 only at the beginning
+of an instance context. The type contributes to the dictionary name and
+semantic fingerprint. Changing an ordinary provider into an adapter must
+invalidate the unchanged client, including when the wrapper is private.
+Local cases check concrete premise arguments, nested projections and
+the laziness of unused fields. Quantified instance and class method
+premises remain outside the supported subset.
+
+The interpreter and LLVM each run four forced failures and two lazy successes
+from `tests/fixtures/deriving-via/Witness.emlf`. They also evaluate the lifted
+reader in `Reader.emlf` and require the result to be 42. Run the parity step
+with an authenticated shared build from the repository root.
+
+```sh
+python3 -B tools/testing/run.py deriving-via -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/deriving-via
+```
+
+Insert `--exact deriving-via/interpreter` or `--exact deriving-via/llvm`
+before the separator to isolate a stage. The parity artifact retains
+`.mlf-build/deriving-via/receipt.json` even on failure.
+
 ### Backend shards
 
 All three backend shards (`routine`, `backends-2`, `backends-3`) run in the
@@ -288,7 +323,7 @@ succeed, starting immediately without waiting on `routine-checks` or
 `parity-checks`. Each preparation job records its `verified=passed` receipt
 before uploading evidence; `parity-checks` requires hosted parity, native
 lifecycle contracts, the native core-solver suite, the native base-library
-suite and `arrow-type-synonym` to all succeed before emitting
+suite, `arrow-type-synonym` and `deriving-via` to all succeed before emitting
 `verified=passed`. Each backend and optimizer shard publishes its
 output only after verifying its selection.
 

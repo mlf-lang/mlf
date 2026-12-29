@@ -1177,7 +1177,7 @@ cTopDeclarationWith rhsDirect env tokens previous =
                         COk (decl, fs, defs, fds) r p u -> COk (ClassTop decl fs defs fds) r p u
                         CErr msg et ep u -> CErr msg et ep u
                       else
-                        if eqString s "instance"
+                        if eqString s "instance" || eqString s "deriving"
                           then case parserToDirect instanceDeclaration env tokens previous of
                             COk inst r p u -> COk (InstanceTop inst) r p u
                             CErr msg et ep u -> CErr msg et ep u
@@ -2360,6 +2360,17 @@ instanceDeclaration :: Parser SInstanceDecl
 instanceDeclaration =
   do
     syntax <- pSourceSyntax
+    let metadata = case syntax of
+          MetadataSyntax -> True
+          _ -> False
+    via <-
+      pOptional
+        ( do
+            pToken "deriving"
+            unless (metadata || isMlfHaskellSyntax syntax) (pFail "standalone deriving is outside shared-haskell-v1")
+            pChoice (pToken "via") (pFail "standalone deriving requires via")
+            directToParser cTypeApp
+        )
     pToken "instance"
     vars <- pOption [] (pThen (pToken "forall") (pBefore (pSome parameter) (pToken ".")))
     givens <- pOption [] context
@@ -2378,9 +2389,16 @@ instanceDeclaration =
                 (pToken ";")
             )
     declarations <-
-      if isMlfHaskellSyntax syntax
-        then pOption [] (pThen (pToken "where") instanceBody)
-        else pThen (pToken "where") instanceBody
+      case (metadata, via) of
+        (True, Just _) -> pThen (pToken "where") instanceBody
+        (False, Just _) -> do
+          state <- pState
+          when (eqString (tokenText (stateToken state)) "where") (pFail "deriving via instance cannot have a where clause")
+          pPure []
+        (_, Nothing) ->
+          if isMlfHaskellSyntax syntax
+            then pOption [] (pThen (pToken "where") instanceBody)
+            else pThen (pToken "where") instanceBody
     pBySyntax
       ( if any
           ( \declaration ->
@@ -2395,7 +2413,7 @@ instanceDeclaration =
       )
       (pPure ())
     methods <- pEither (instanceMethods (isMlfHaskellSyntax syntax) declarations)
-    pPure (SInstanceDecl vars givens name headType methods)
+    pPure (SInstanceDecl vars (maybe givens (\ty -> Surface.viaOrigin ty : givens) via) name headType methods)
 
 instanceMethods :: Bool -> [Value] -> Either String [(String, SExpr)]
 instanceMethods separated declarations =
@@ -5203,7 +5221,8 @@ dataDeclaration =
     let constructors = map (\(c, _, _) -> c) constructorRows
         strictFields = concatMap (\(_, s, _) -> s) constructorRows
         recordFields = concatMap (\(_, _, r) -> r) constructorRows
-    derivedNames <- derivingClause
+    (derivedNames, via) <- pOption ([], Nothing) derivingViaClause
+    when (isJust via) (pFail "deriving via requires a newtype declaration")
     sharedSyntax <- pMap isSharedSyntax pSourceSyntax
     let decl =
           if all
@@ -5251,9 +5270,11 @@ newtypeDeclaration =
     pChoice
       (pLook (pChoices [pToken "deriving", pToken ";", pToken "}"]))
       (pFail "newtype declarations must have exactly one constructor with one field")
-    derivedNames <- derivingClause
-    sharedSyntax <- pMap isSharedSyntax pSourceSyntax
-    let constructors = [ConstructorDecl ctor [field]]
+    syntax <- pSourceSyntax
+    clauses <- if isMlfHaskellSyntax syntax then pMany derivingViaClause else pOption [] (pMap singleton derivingViaClause)
+    let stock = concatMap (\(cs, via) -> if isJust via then [] else cs) clauses
+        vias = concatMap (\(cs, via) -> maybe [] (\ty -> map (\cls -> (cls, ty)) cs) via) clauses
+        constructors = [ConstructorDecl ctor [field]]
         decl =
           if all
             ( \(_, k) ->
@@ -5264,19 +5285,51 @@ newtypeDeclaration =
             parameters
             then DataDecl name (map (\(n, _) -> n) parameters) constructors
             else DataDeclK name parameters constructors
-    derived <- pEither (buildDerivedInstances sharedSyntax name parameters constructors recordFields derivedNames)
-    pPure (decl, derived, (name, ctor), recordFields)
+    derived <- pEither (buildDerivedInstances (isSharedSyntax syntax) name parameters constructors recordFields stock)
+    pPure (decl, append derived (map (attachedVia name parameters field) vias), (name, ctor), recordFields)
 
+-- The stock parser is optional. It deliberately leaves a trailing
+-- via clause for its caller (or the end-of-input check).
 derivingClause :: Parser [String]
-derivingClause =
-  pOption
-    []
-    ( do
-        pToken "deriving"
-        pChoice
-          (pParens (pSepBy upperReference (pToken ",")))
-          (pMap (\n -> [n]) upperReference)
-    )
+derivingClause = pOption [] derivingClassNames
+
+derivingClassNames :: Parser [String]
+derivingClassNames = do
+  pToken "deriving"
+  pChoice (pParens (pSepBy upperReference (pToken ","))) (pMap singleton upperReference)
+
+derivingViaClause :: Parser ([String], Maybe SType)
+derivingViaClause = do
+  classes <- derivingClassNames
+  via <-
+    pOptional
+      ( do
+          pToken "via"
+          syntax <- pSourceSyntax
+          unless (isMlfHaskellSyntax syntax) (pFail "deriving via is outside shared-haskell-v1")
+          when (null classes) (pFail "deriving via requires a class")
+          directToParser cTypeApp
+      )
+  pPure (classes, via)
+
+-- Only drop trailing parameters passed through to the field in order.
+-- The resolved, substituted representation is checked before lowering.
+attachedVia :: String -> [(String, Kind)] -> Field -> (String, SType) -> SInstanceDecl
+attachedVia name params field (cls, via) =
+  let free = freeTypeNames [] via
+      trim rev remaining = case (rev, remaining) of
+        ((v, _) : more, Parameter a : rest) ->
+          if eqString a v && not (elem eqString v free) then trim more rest else reverse rev
+        _ -> reverse rev
+      args = case D.collectFieldSpine field [] of
+        (Applied _ xs, ys) -> append xs ys
+        (Function a b, ys) -> a : b : ys
+        (_, ys) -> ys
+      kept = trim (reverse params) (reverse args)
+      -- Only attached clauses infer a context. A written standalone
+      -- context must pass the ordinary instance checks unchanged.
+      context = if null free then [] else [SPredicate "$MLF.Derived" [], SPredicate cls [via]]
+   in SInstanceDecl kept (Surface.viaOrigin via : context) cls [SCon name (map (\p -> STVar (fst p)) kept)] []
 
 buildDerivedInstances ::
   Bool ->

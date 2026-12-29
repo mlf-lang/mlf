@@ -1,0 +1,22 @@
+{-# LANGUAGE UndecidableInstances #-}
+-- The representation premise is larger than the derived head. Its dependency
+-- fixes r from m. The Core test demands an inferred Int before evaluation.
+class HasEnv r m | m -> r where
+  ask :: m r
+
+data Id a = Id a
+data T m a = T (m a)
+newtype Lifting t (m :: * -> *) a = Lift (t m a)
+
+instance HasEnv Int Id where
+  ask = Id 42
+
+instance HasEnv r m => HasEnv r (Lifting T m) where
+  ask = Lift (T ask)
+
+deriving via (Lifting T m) instance HasEnv r (Lifting T m) => HasEnv r (T m)
+
+unwrap :: T Id a -> a
+unwrap (T (Id x)) = x
+
+readerAnswer = unwrap ask

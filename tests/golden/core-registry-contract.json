@@ -1187,6 +1187,506 @@
       "family": "core/typeclasses"
     },
     {
+      "id": "core/typeclasses/class-deriving-via-attached-transformer-hierarchy",
+      "name": "class: deriving via attached transformer hierarchy",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-forward-higher-order-methods-and-target-superclasses",
+      "name": "class: deriving via forward higher order methods and target superclasses",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-synonyms-and-simultaneous-substitution",
+      "name": "class: deriving via synonyms and simultaneous substitution",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-repeated-clauses-and-closed-types",
+      "name": "class: deriving via repeated clauses and closed types",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-method-binder-shadows-an-instance-variable",
+      "name": "class: deriving via method binder shadows an instance variable",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-shared-rejects-attached-deriving-via",
+      "name": "class rejection: shared rejects attached deriving via",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-shared-rejects-standalone-deriving-via",
+      "name": "class rejection: shared rejects standalone deriving via",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-standalone-deriving-requires-via",
+      "name": "class rejection: standalone deriving requires via",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-with-a-method-body",
+      "name": "class rejection: deriving via with a method body",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-attached-deriving-via-on-data",
+      "name": "class rejection: attached deriving via on data",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-under-maybe",
+      "name": "class rejection: deriving via under Maybe",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-under-list",
+      "name": "class rejection: deriving via under list",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-under-tuple",
+      "name": "class rejection: deriving via under tuple",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-nested-application-of-class-parameter",
+      "name": "class rejection: deriving via nested application of class parameter",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-qualified-method",
+      "name": "class rejection: deriving via qualified method",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-ordinary-datatype",
+      "name": "class rejection: deriving via ordinary datatype",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-mismatched-field",
+      "name": "class rejection: deriving via mismatched field",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-does-not-capture-swapped-parameters",
+      "name": "class rejection: deriving via does not capture swapped parameters",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-cannot-drop-a-reordered-parameter",
+      "name": "class rejection: deriving via cannot drop a reordered parameter",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-cannot-chain-wrappers",
+      "name": "class rejection: deriving via cannot chain wrappers",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-unbound-variable",
+      "name": "class rejection: deriving via unbound variable",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-cannot-supply-its-own-dictionary",
+      "name": "class rejection: deriving via cannot supply its own dictionary",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-preserves-decreasing-context-check",
+      "name": "class rejection: deriving via preserves decreasing context check",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-needs-a-representation-instance",
+      "name": "class rejection: deriving via needs a representation instance",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-forces-a-demanded-newtype-result",
+      "name": "class: deriving via forces a demanded newtype result",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-forces-a-demanded-function",
+      "name": "class: deriving via forces a demanded function",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-forces-a-demanded-partial-application",
+      "name": "class: deriving via forces a demanded partial application",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-forces-a-demanded-callback",
+      "name": "class: deriving via forces a demanded callback",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-leaves-an-unused-result-lazy",
+      "name": "class: deriving via leaves an unused result lazy",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-leaves-unused-arguments-lazy",
+      "name": "class: deriving via leaves unused arguments lazy",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-reduces-an-inferred-representation-context",
+      "name": "class: deriving via reduces an inferred representation context",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-reduces-a-conditional-representation-context",
+      "name": "class: deriving via reduces a conditional representation context",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-coexists-with-stock-deriving",
+      "name": "class: deriving via coexists with stock deriving",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-allows-a-grounded-chain",
+      "name": "class: deriving via allows a grounded chain",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-uses-given-evidence-before-a-matching-instance",
+      "name": "class: deriving via uses given evidence before a matching instance",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-a-superclass-of-a-given",
+      "name": "class: deriving via accepts a superclass of a given",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-stops-at-the-first-ordinary-superclass",
+      "name": "class: deriving via stops at the first ordinary superclass",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-checks-a-sibling-before-a-growing-superclass",
+      "name": "class: deriving via checks a sibling before a growing superclass",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-takes-a-direct-given-before-a-growing-branch",
+      "name": "class: deriving via takes a direct given before a growing branch",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-takes-a-later-direct-given-before-projecting",
+      "name": "class: deriving via takes a later direct given before projecting",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-checks-older-givens-before-deeper-descendants",
+      "name": "class: deriving via checks older givens before deeper descendants",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-retains-an-open-attached-context",
+      "name": "class: deriving via retains an open attached context",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-bounds-attached-context-expansion",
+      "name": "class rejection: deriving via bounds attached context expansion",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-stock-deriving-skips-unrelated-projections",
+      "name": "class: stock deriving skips unrelated projections",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-stock-deriving-shares-projections-across-ten-show-premises",
+      "name": "class: stock deriving shares projections across ten Show premises",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-attached-deriving-via-skips-unrelated-projections",
+      "name": "class: attached deriving via skips unrelated projections",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-attached-deriving-via-shares-projections-across-seven-premises",
+      "name": "class: attached deriving via shares projections across seven premises",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-discharges-nested-representation-arguments",
+      "name": "class: deriving via discharges nested representation arguments",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-an-outermost-target-synonym",
+      "name": "class rejection: deriving via rejects an outermost target synonym",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-synonym-in-a-non-final-head-argument",
+      "name": "class rejection: deriving via rejects a synonym in a non-final head argument",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-checks-discarded-synonym-arguments",
+      "name": "class rejection: deriving via checks discarded synonym arguments",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-mutually-derived-dictionaries",
+      "name": "class rejection: deriving via rejects mutually derived dictionaries",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-longer-dictionary-cycle",
+      "name": "class rejection: deriving via rejects a longer dictionary cycle",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-growing-dictionary-cycle",
+      "name": "class rejection: deriving via rejects a growing dictionary cycle",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-retains-an-explicit-nondecreasing-context",
+      "name": "class rejection: deriving via retains an explicit nondecreasing context",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-cycle-through-a-supplied-dictionary",
+      "name": "class rejection: deriving via rejects a cycle through a supplied dictionary",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-cycle-through-a-projected-superclass",
+      "name": "class rejection: deriving via rejects a cycle through a projected superclass",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-cycle-through-successive-superclass-projections",
+      "name": "class rejection: deriving via rejects a cycle through successive superclass projections",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-returned-superclass-demand-through-an-outer-adapter",
+      "name": "class rejection: deriving via rejects a returned superclass demand through an outer adapter",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-returned-superclass-demand-from-an-ordinary-instance",
+      "name": "class rejection: deriving via rejects a returned superclass demand from an ordinary instance",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-cycle-in-the-target-superclass-of-a-derived-instance",
+      "name": "class rejection: deriving via rejects a cycle in the target superclass of a derived instance",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-a-target-superclass-with-an-independent-implementation",
+      "name": "class: deriving via accepts a target superclass with an independent implementation",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-cycle-through-the-right-arm-of-a-diamond",
+      "name": "class rejection: deriving via rejects a cycle through the right arm of a diamond",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-cycle-through-the-left-arm-of-a-diamond",
+      "name": "class rejection: deriving via rejects a cycle through the left arm of a diamond",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-a-grounded-diamond-with-l-first",
+      "name": "class: deriving via accepts a grounded diamond with L first",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-a-grounded-diamond-with-r-first",
+      "name": "class: deriving via accepts a grounded diamond with R first",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-ignores-unselected-superclass-fields",
+      "name": "class: deriving via ignores unselected superclass fields",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-matches-an-applied-higher-kinded-instance-head",
+      "name": "class: deriving via matches an applied higher-kinded instance head",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-restores-a-higher-kinded-context-after-matching",
+      "name": "class: deriving via restores a higher-kinded context after matching",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-infers-a-transformer-class-from-its-method",
+      "name": "class: deriving via infers a transformer class from its method",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-checks-phantom-kinds-after-synonym-expansion",
+      "name": "class rejection: deriving via checks phantom kinds after synonym expansion",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-keeps-implicit-signatures-polymorphic",
+      "name": "class: deriving via keeps implicit signatures polymorphic",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-prevents-implicit-method-binder-capture",
+      "name": "class rejection: deriving via prevents implicit method binder capture",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-improves-a-lifted-reader-result-through-a-functional-dependency",
+      "name": "class: deriving via improves a lifted reader result through a functional dependency",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-an-ungrounded-cycle-with-undecidableinstances",
+      "name": "class rejection: deriving via rejects an ungrounded cycle with UndecidableInstances",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-forwards-a-method-dictionary-through-a-fold",
+      "name": "class: deriving via forwards a method dictionary through a fold",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-requires-the-method-dictionary-at-the-call-site",
+      "name": "class rejection: deriving via requires the method dictionary at the call site",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-checks-the-omitted-representation-parameter",
+      "name": "class rejection: deriving via checks the omitted representation parameter",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-respects-a-method-binder-shadowing-a-determined-parameter",
+      "name": "class rejection: deriving via respects a method binder shadowing a determined parameter",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-reordered-method-quantifiers-under-an-instance-context",
+      "name": "class: deriving via accepts reordered method quantifiers under an instance context",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-implicitly-quantified-constrained-methods",
+      "name": "class: deriving via accepts implicitly quantified constrained methods",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-projects-a-quantified-superclass-from-the-target",
+      "name": "class: deriving via projects a quantified superclass from the target",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-cannot-borrow-a-missing-quantified-target-superclass",
+      "name": "class rejection: deriving via cannot borrow a missing quantified target superclass",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-orders-quantified-binders-after-substitution-beside-an-ordinary-superclass",
+      "name": "class: deriving via orders quantified binders after substitution beside an ordinary superclass",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-quantified-instance-premise",
+      "name": "class rejection: deriving via rejects a quantified instance premise",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-quantified-method-premise-independent-of-the-target",
+      "name": "class rejection: deriving via rejects a quantified method premise independent of the target",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-quantified-method-premise-mentioning-the-target",
+      "name": "class rejection: deriving via rejects a quantified method premise mentioning the target",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-managed-premise-inside-a-quantified-method",
+      "name": "class rejection: deriving via rejects a managed premise inside a quantified method",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-detects-a-quantified-representation-cycle",
+      "name": "class rejection: deriving via detects a quantified representation cycle",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-a-grounded-quantified-representation",
+      "name": "class: deriving via accepts a grounded quantified representation",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-follows-the-supplied-quantified-premise-field-at-int",
+      "name": "class rejection: deriving via follows the supplied quantified premise field at Int",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-distinguishes-premise-applications-at-int-and-bool",
+      "name": "class: deriving via distinguishes premise applications at Int and Bool",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-leaves-an-unused-quantified-premise-field-lazy",
+      "name": "class: deriving via leaves an unused quantified premise field lazy",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-falls-back-when-the-quantified-premise-is-unavailable",
+      "name": "class: deriving via falls back when the quantified premise is unavailable",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-follows-an-ordinary-projection-after-a-quantified-field",
+      "name": "class rejection: deriving via follows an ordinary projection after a quantified field",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-a-grounded-projection-after-a-quantified-field",
+      "name": "class: deriving via accepts a grounded projection after a quantified field",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-ignores-an-unselected-quantified-superclass",
+      "name": "class: deriving via ignores an unselected quantified superclass",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-deriving-via-follows-two-independently-bound-quantified-projections",
+      "name": "class rejection: deriving via follows two independently bound quantified projections",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-accepts-two-grounded-quantified-projections",
+      "name": "class: deriving via accepts two grounded quantified projections",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-deriving-via-keeps-the-outer-instance-parameter-rigid-in-a-rule",
+      "name": "class: deriving via keeps the outer instance parameter rigid in a rule",
+      "family": "core/typeclasses"
+    },
+    {
       "id": "core/typeclasses/class-concrete-method",
       "name": "class: concrete method",
       "family": "core/typeclasses"
@@ -3334,6 +3834,211 @@
     {
       "id": "core/separate-compilation/crate-typing-cross-module-qualified-recursion-generalizes-shared-exports",
       "name": "crate typing: cross-module qualified recursion generalizes shared exports",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-uses-an-imported-constructor-and-exports-its-representation",
+      "name": "crate deriving via uses an imported constructor and exports its representation",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-an-imported-context-cycle-and-accepts-a-rooted-instance",
+      "name": "crate deriving via rejects an imported context cycle and accepts a rooted instance",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-follows-a-projection-in-an-imported-representation",
+      "name": "crate deriving via follows a projection in an imported representation",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-exports-an-attached-instance-with-the-exact-representation",
+      "name": "crate deriving via exports an attached instance with the exact representation",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-retains-functional-dependencies-without-exporting-instance-permissions",
+      "name": "crate deriving via retains functional dependencies without exporting instance permissions",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-ordinary-instance-under-a-24-level-superclass-diamond",
+      "name": "crate ordinary instance under a 24 level superclass diamond",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-unrelated-deriving-via-beside-a-24-level-superclass-diamond",
+      "name": "crate unrelated deriving via beside a 24 level superclass diamond",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-at-the-leaf-of-a-24-level-superclass-diamond",
+      "name": "crate deriving via at the leaf of a 24 level superclass diamond",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-imported-deriving-via-demands-a-projection-through-a-24-level-superclass-diamond",
+      "name": "crate imported deriving via demands a projection through a 24 level superclass diamond",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-follows-an-imported-supplier-to-a-local-superclass-cycle",
+      "name": "crate deriving via follows an imported supplier to a local superclass cycle",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-ordinary-imported-dictionaries-do-not-reject-an-unrelated-local-instance",
+      "name": "crate ordinary imported dictionaries do not reject an unrelated local instance",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-follows-a-quantified-representation-through-the-same-interface",
+      "name": "crate deriving via follows a quantified representation through the same interface",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-follows-a-quantified-reverse-wrapper-with-a-phantom-parameter",
+      "name": "crate deriving via follows a quantified reverse wrapper with a phantom parameter",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-retains-a-quantified-wrapper-head-across-an-interface",
+      "name": "crate deriving via retains a quantified wrapper head across an interface",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-quantified-wrapper-premise",
+      "name": "crate deriving via accepts a grounded quantified wrapper premise",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-checks-the-second-of-two-matching-quantified-wrappers",
+      "name": "crate deriving via checks the second of two matching quantified wrappers",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-two-imported-adapters-with-a-local-subclass",
+      "name": "crate deriving via rejects two imported adapters with a local subclass",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-inner-adapter",
+      "name": "crate deriving via accepts a grounded inner adapter",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-outer-adapter",
+      "name": "crate deriving via accepts a grounded outer adapter",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-keeps-two-ordinary-dictionaries-with-identical-contexts",
+      "name": "crate deriving via keeps two ordinary dictionaries with identical contexts",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-keeps-ordinary-dictionaries-under-undecidable-instances",
+      "name": "crate deriving via keeps ordinary dictionaries under undecidable instances",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-invalidates-an-ordinary-client-when-its-provider-changes",
+      "name": "crate deriving via invalidates an ordinary client when its provider changes",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-terminates-a-growing-local-cycle",
+      "name": "crate deriving via terminates a growing local cycle",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-terminates-a-growing-imported-cycle",
+      "name": "crate deriving via terminates a growing imported cycle",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-ordinary-growing-wrappers",
+      "name": "crate deriving via accepts ordinary growing wrappers",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-strictly-decreasing-reentry",
+      "name": "crate deriving via accepts strictly decreasing reentry",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-a-cycle-through-four-imported-wrappers",
+      "name": "crate deriving via rejects a cycle through four imported wrappers",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-chain-through-four-imported-wrappers",
+      "name": "crate deriving via accepts a grounded chain through four imported wrappers",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-a-cycle-through-a-private-wrapper",
+      "name": "crate deriving via rejects a cycle through a private wrapper",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-chain-through-a-private-wrapper",
+      "name": "crate deriving via accepts a grounded chain through a private wrapper",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-a-cycle-through-an-imported-subclass",
+      "name": "crate deriving via rejects a cycle through an imported subclass",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-chain-through-an-imported-subclass",
+      "name": "crate deriving via accepts a grounded chain through an imported subclass",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-a-cycle-through-a-second-phantom-argument",
+      "name": "crate deriving via rejects a cycle through a second phantom argument",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-chain-through-a-second-phantom-argument",
+      "name": "crate deriving via accepts a grounded chain through a second phantom argument",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-reuses-a-polymorphic-adapter-at-the-same-size",
+      "name": "crate deriving via reuses a polymorphic adapter at the same size",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-reuses-a-polymorphic-adapter-at-a-larger-size",
+      "name": "crate deriving via reuses a polymorphic adapter at a larger size",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-rejects-a-cycle-through-a-context-only-dependency",
+      "name": "crate deriving via rejects a cycle through a context only dependency",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-grounded-context-only-dependency",
+      "name": "crate deriving via accepts a grounded context only dependency",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-follows-a-given-dependency-to-its-local-supplier",
+      "name": "crate deriving via follows a given dependency to its local supplier",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-accepts-a-given-dependency-without-a-local-supplier",
+      "name": "crate deriving via accepts a given dependency without a local supplier",
+      "family": "core/separate-compilation"
+    },
+    {
+      "id": "core/separate-compilation/crate-deriving-via-bounds-doubling-context-arguments-before-substitution",
+      "name": "crate deriving via bounds doubling context arguments before substitution",
       "family": "core/separate-compilation"
     },
     {
