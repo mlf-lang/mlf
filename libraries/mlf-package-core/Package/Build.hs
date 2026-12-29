@@ -23,6 +23,7 @@ import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.NativeCrate as NativeCrate
+import qualified Bootstrap.OutputTransaction as OutputTransaction
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
@@ -6149,10 +6150,30 @@ preparePublicationsAt base destinationDir files =
               O.require
                 (S.not isDirectory)
                 ("publication destination is a directory: " ++ destination)
+              destKindResult <- OutputTransaction.pathKind destination
+              destKind <-
+                case destKindResult of
+                  Right k -> do
+                    O.require
+                      (S.not (eqString k "directory"))
+                      ("publication destination is a directory: " ++ destination)
+                    ioReturn k
+                  Left message -> do
+                    O.require False message
+                    ioReturn ""
               O.copy (J.getText "source" "" row) (transaction ++ ("/new/" ++ name))
               staged <- fileDigest (transaction ++ ("/new/" ++ name))
               O.require (eqString staged expected) ("publication source changed: " ++ name)
               old <- publicationDigest destination
+              O.require
+                ( if eqString destKind "missing"
+                    then eqString old ""
+                    else
+                      if eqString destKind "regular"
+                        then S.not (eqString old "")
+                        else True
+                )
+                ("published file changed while staging: " ++ name)
               if eqString old ""
                 then ioReturn ()
                 else do
@@ -6161,7 +6182,12 @@ preparePublicationsAt base destinationDir files =
                   O.require
                     (eqString backup old)
                     ("published file changed while staging: " ++ name)
-              ioReturn (J.set "old" (J.str old) (obj2 "name" (J.str name) "new" (J.str expected)))
+              ioReturn
+                ( J.set
+                    "old_kind"
+                    (J.str destKind)
+                    (J.set "old" (J.str old) (obj2 "name" (J.str name) "new" (J.str expected)))
+                )
         )
         files
     J.write
@@ -6169,6 +6195,19 @@ preparePublicationsAt base destinationDir files =
       (obj2 "format" (J.num 1) "entries" (J.Array entries))
     writeFile (transaction ++ "/committed.new") "complete\n"
     ioReturn transaction
+
+validPublicationOldKind :: J.Json -> Bool
+validPublicationOldKind row =
+  if S.not (J.has "old_kind" row)
+    then True
+    else
+      let oldKind = J.getText "old_kind" "" row
+          old = J.getText "old" "" row
+       in J.equal (J.get "old_kind" row) (J.str oldKind)
+            && ( (eqString oldKind "missing" && eqString old "")
+                   || (eqString oldKind "regular" && validDigest (J.get "old" row))
+                   || (eqString oldKind "other" && (eqString old "" || validDigest (J.get "old" row)))
+               )
 
 publicationEntries :: String -> IO [J.Json]
 publicationEntries transaction =
@@ -6184,6 +6223,7 @@ publicationEntries transaction =
                           ( \row ->
                               ( validDigest (J.get "new" row)
                                   && (eqString (J.getText "old" "" row) "" || validDigest (J.get "old" row))
+                                  && validPublicationOldKind row
                               )
                           )
                           entries
@@ -6193,8 +6233,53 @@ publicationEntries transaction =
       "invalid publication recovery journal"
     ioReturn entries
 
+stagedPublicationUnconsumed :: String -> J.Json -> IO Bool
+stagedPublicationUnconsumed transaction row = do
+  let name = J.getText "name" "" row
+      staged = transaction ++ ("/new/" ++ name)
+  stagedKind <- OutputTransaction.pathKind staged
+  case stagedKind of
+    Right actualKind ->
+      if eqString actualKind "regular"
+        then do
+          digest <- publicationDigest staged
+          ioReturn (eqString digest (J.getText "new" "" row))
+        else ioReturn False
+    Left _ -> ioReturn False
+
+publicationRollbackRecoverable ::
+  String ->
+  String ->
+  String ->
+  Either String String ->
+  Bool ->
+  Bool
+publicationRollbackRecoverable oldKind old current kindResult unconsumed =
+  case kindResult of
+    Left _ -> False
+    Right actualKind ->
+      if eqString oldKind "other"
+        then eqString current old && eqString actualKind "other" && unconsumed
+        else
+          if eqString oldKind "missing"
+            then
+              if eqString current ""
+                then eqString actualKind "missing"
+                else eqString actualKind "regular"
+            else
+              if eqString old ""
+                then
+                  if eqString current ""
+                    then eqString actualKind "missing" || (eqString actualKind "other" && unconsumed)
+                    else eqString actualKind "regular"
+                else
+                  if eqString current old
+                    then eqString actualKind "regular" || (eqString oldKind "" && eqString actualKind "other" && unconsumed)
+                    else eqString actualKind "regular" || eqString actualKind "missing"
+
 -- Validate all backups and destinations before restoring anything. A changed
--- unrelated file is never overwritten by recovery; keep the journal instead.
+-- unrelated file or an already-overwritten symlink is never silently dropped
+-- by recovery; keep the journal instead.
 rollbackPublicationsAt destinationDir transaction entries =
   do
     checks <-
@@ -6203,6 +6288,7 @@ rollbackPublicationsAt destinationDir transaction entries =
             do
               let name = J.getText "name" "" row
               let old = J.getText "old" "" row
+              let oldKind = J.getText "old_kind" "" row
               let destination = (O.join destinationDir name)
               isDirectory <- directoryExists destination
               current <-
@@ -6211,11 +6297,14 @@ rollbackPublicationsAt destinationDir transaction entries =
                 if eqString old ""
                   then ioReturn ""
                   else publicationDigest (transaction ++ ("/old/" ++ name))
+              kind <- OutputTransaction.pathKind destination
+              unconsumed <- stagedPublicationUnconsumed transaction row
               ioReturn
                 ( eqString old backup
                     && ( eqString current ""
                            || (eqString current old || eqString current (J.getText "new" "" row))
                        )
+                    && publicationRollbackRecoverable oldKind old current kind unconsumed
                 )
         )
         entries
@@ -6228,16 +6317,10 @@ rollbackPublicationsAt destinationDir transaction entries =
                 do
                   let name = J.getText "name" "" row
                   let old = J.getText "old" "" row
+                  let oldKind = J.getText "old_kind" "" row
                   let destination = (O.join destinationDir name)
-                  current <- publicationDigest destination
-                  if eqString current old
-                    then ioReturn True
-                    else
-                      if eqString old ""
-                        then do
-                          code <- publicationRemove destination
-                          ioReturn (code == 0)
-                        else do
+                  let restoreFromBackup =
+                        do
                           let staged = (transaction ++ ("/restore/" ++ name))
                           copied <-
                             O.exec
@@ -6252,6 +6335,33 @@ rollbackPublicationsAt destinationDir transaction entries =
                             else do
                               code <- publicationMove staged destination
                               ioReturn (code == 0)
+                  current <- publicationDigest destination
+                  kind <- OutputTransaction.pathKind destination
+                  unconsumed <- stagedPublicationUnconsumed transaction row
+                  if S.not (publicationRollbackRecoverable oldKind old current kind unconsumed)
+                    then ioReturn False
+                    else
+                      if eqString current old
+                        then
+                          if eqString old ""
+                            then ioReturn True
+                            else case kind of
+                              Right actualKind ->
+                                if eqString actualKind "regular"
+                                  then do
+                                    execSame <- publicationExecMatches (transaction ++ ("/old/" ++ name)) destination
+                                    if execSame then ioReturn True else restoreFromBackup
+                                  else
+                                    if eqString actualKind "other" && unconsumed
+                                      then ioReturn True
+                                      else ioReturn False
+                              Left _ -> ioReturn False
+                        else
+                          if eqString old ""
+                            then do
+                              code <- publicationRemove destination
+                              ioReturn (code == 0)
+                            else restoreFromBackup
             )
             (S.reverse entries)
         ioReturn (S.and restored)
@@ -6296,6 +6406,47 @@ commitPublicationFiles ::
   IO Bool
 commitPublicationFiles buildDirectory = commitPublicationFilesAt (buildDirectory ++ "/bin")
 
+-- POSIX `test -x` exits 0 (executable), 1 (not executable), or >1 (error).
+-- Only exact (0,0) or (1,1) prove matching executability; any error code
+-- conservatively falls back to replacing or restoring the file.
+publicationExecStatusMatches :: Int -> Int -> Bool
+publicationExecStatusMatches left right =
+  (left == 0 && right == 0) || (left == 1 && right == 1)
+
+publicationExecMatches :: String -> String -> IO Bool
+publicationExecMatches left right = do
+  windows <- O.isWindows
+  if windows
+    then ioReturn True
+    else do
+      leftCode <- O.exec "" ["/bin/test", "-x", left] "" "" "" 1800
+      rightCode <- O.exec "" ["/bin/test", "-x", right] "" "" "" 1800
+      ioReturn (publicationExecStatusMatches leftCode rightCode)
+
+-- Skip replacing an existing plain regular file whose bytes (and POSIX
+-- executability) already match the staged replacement. Never skip symlinks or
+-- reparse points so publication always owns a plain regular destination file.
+publicationUnchanged :: String -> String -> J.Json -> IO Bool
+publicationUnchanged destinationDir transaction row =
+  let name = J.getText "name" "" row
+      old = J.getText "old" "" row
+      expected = J.getText "new" "" row
+   in if S.not (eqString old "") && eqString old expected
+        then do
+          let destination = O.join destinationDir name
+          kind <- OutputTransaction.pathKind destination
+          case kind of
+            Right actualKind ->
+              if eqString actualKind "regular"
+                then do
+                  current <- publicationDigest destination
+                  if S.not (eqString current expected)
+                    then ioReturn False
+                    else publicationExecMatches (transaction ++ ("/new/" ++ name)) destination
+                else ioReturn False
+            Left _ -> ioReturn False
+        else ioReturn False
+
 commitPublicationFilesAt :: String -> String -> (String -> String -> IO Int) -> [J.Json] -> IO Bool
 commitPublicationFilesAt destinationDir transaction move entries =
   case entries of
@@ -6306,10 +6457,14 @@ commitPublicationFilesAt destinationDir transaction move entries =
     row : rest ->
       do
         let name = J.getText "name" "" row
-        code <- move (transaction ++ ("/new/" ++ name)) (O.join destinationDir name)
-        if (code /= 0)
-          then ioReturn False
-          else commitPublicationFilesAt destinationDir transaction move rest
+        unchanged <- publicationUnchanged destinationDir transaction row
+        if unchanged
+          then commitPublicationFilesAt destinationDir transaction move rest
+          else do
+            code <- move (transaction ++ ("/new/" ++ name)) (O.join destinationDir name)
+            if (code /= 0)
+              then ioReturn False
+              else commitPublicationFilesAt destinationDir transaction move rest
 
 publishFilesUsing :: String -> (String -> String -> IO Int) -> [J.Json] -> IO Bool
 -- Cleanup failure does not turn a completed commit into a failed command.

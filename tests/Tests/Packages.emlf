@@ -7,6 +7,7 @@ import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.OutputTransaction as OutputTransaction
 import qualified Package.OS as O
 import qualified Package.Json as J
 import qualified Package.Build as B
@@ -217,6 +218,160 @@ publicationTransactions directory = do
   H.assert (eqString actual ("new " ++ name)) ("committed publication recovery reverted " ++ name)) (O.words "alpha beta companion.dll added")
  unrelated <- readFile (bin ++ "/unrelated")
  H.assert (eqString unrelated "old unrelated") "publication transaction changed an unrelated file"
+ -- Unchanged regular files skip redundant moves while changed files and
+ -- byte-identical symlinks still replace the destination with a regular file.
+ let sameSrc = source ++ "/same.dll"
+ let changedSrc = source ++ "/changed.bin"
+ let linkTarget = source ++ "/link-target.dll"
+ let linkedSrc = source ++ "/linked.dll"
+ writeFile sameSrc "identical bytes"
+ writeFile (bin ++ "/same.dll") "identical bytes"
+ writeFile changedSrc "v2 bytes"
+ writeFile (bin ++ "/changed.bin") "v1 bytes"
+ writeFile linkTarget "linked identical bytes"
+ writeFile linkedSrc "linked identical bytes"
+ O.run "" ["/bin/ln", "-s", linkTarget, bin ++ "/linked.dll"]
+ sameDigest <- fileDigest sameSrc
+ changedDigest <- fileDigest changedSrc
+ linkedDigest <- fileDigest linkedSrc
+ linkTargetCanonical <- canonicalPath linkTarget
+ let unchangedRows =
+      [ B.publicationFile "same.dll" sameSrc sameDigest
+      , B.publicationFile "changed.bin" changedSrc changedDigest
+      , B.publicationFile "linked.dll" linkedSrc linkedDigest
+      ]
+ -- Immediate recovery after prepare (before any move) must keep an untouched
+ -- pre-existing symlink intact as a symlink pointing to its original target.
+ _ <- B.preparePublications build unchangedRows
+ B.recoverPublications build
+ linkedKindAfterImmediate <- OutputTransaction.pathKind (bin ++ "/linked.dll")
+ linkedCanonicalAfterImmediate <- canonicalPath (bin ++ "/linked.dll")
+ linkedBytesAfterImmediate <- readFile (bin ++ "/linked.dll")
+ txAfterImmediate <- O.entries (B.publicationRoot build)
+ H.assert (eqString (S.either (\_ -> "") (\k -> k) linkedKindAfterImmediate) "other") "immediate recovery after prepare turned an untouched symlink into a regular file"
+ H.assert (eqString linkedCanonicalAfterImmediate linkTargetCanonical && eqString linkedBytesAfterImmediate "linked identical bytes") "immediate recovery after prepare altered an untouched symlink target or contents"
+ H.assert (S.null (S.filter (O.starts "transaction.") txAfterImmediate)) "immediate recovery after prepare left transaction directory behind"
+ -- If an earlier entry fails before reaching linked.dll, rollback must keep
+ -- the untouched pre-existing symlink intact and clean the transaction journal.
+ let failBeforeLink from to =
+      if eqString (O.base to) "changed.bin" then ioReturn 1 else B.publicationMove from to
+ failBeforeLinkOk <- B.publishFilesUsing build failBeforeLink [B.publicationFile "changed.bin" changedSrc changedDigest, B.publicationFile "linked.dll" linkedSrc linkedDigest]
+ H.assert (S.not failBeforeLinkOk) "publication accepted a failed move preceding a symlink entry"
+ linkedKindAfterEarlierFail <- OutputTransaction.pathKind (bin ++ "/linked.dll")
+ linkedCanonicalAfterEarlierFail <- canonicalPath (bin ++ "/linked.dll")
+ linkedBytesAfterEarlierFail <- readFile (bin ++ "/linked.dll")
+ changedBytesAfterEarlierFail <- readFile (bin ++ "/changed.bin")
+ txAfterEarlierFail <- O.entries (B.publicationRoot build)
+ H.assert (eqString (S.either (\_ -> "") (\k -> k) linkedKindAfterEarlierFail) "other") "rollback after earlier move failure turned an untouched symlink into a regular file"
+ H.assert (eqString linkedCanonicalAfterEarlierFail linkTargetCanonical && eqString linkedBytesAfterEarlierFail "linked identical bytes" && eqString changedBytesAfterEarlierFail "v1 bytes") "rollback after earlier move failure altered symlink target or earlier file"
+ H.assert (S.null (S.filter (O.starts "transaction.") txAfterEarlierFail)) "rollback after earlier move failure left transaction directory behind"
+ -- If a pre-existing symlink was already overwritten before interruption,
+ -- rollback cannot reconstruct the symlink and must refuse rather than drop the journal.
+ let overwrittenLinkSrc = source ++ "/overwritten-link.dll"
+ writeFile overwrittenLinkSrc "linked identical bytes"
+ O.run "" ["/bin/ln", "-s", linkTarget, bin ++ "/overwritten-link.dll"]
+ overwrittenLinkDigest <- fileDigest overwrittenLinkSrc
+ overwrittenTx <- B.preparePublications build [B.publicationFile "overwritten-link.dll" overwrittenLinkSrc overwrittenLinkDigest]
+ overwrittenEntries <- B.publicationEntries overwrittenTx
+ movedOverLink <- B.publicationMove (overwrittenTx ++ "/new/overwritten-link.dll") (bin ++ "/overwritten-link.dll")
+ H.assert (movedOverLink == 0) "failed to simulate overwritten symlink before rollback"
+ overwrittenRestored <- B.rollbackPublicationsAt bin overwrittenTx overwrittenEntries
+ H.assert (S.not overwrittenRestored) "rollback claimed success after a pre-existing symlink was already overwritten"
+ overwrittenJournalStillPresent <- fileExists (overwrittenTx ++ "/journal.json")
+ H.assert overwrittenJournalStillPresent "refused symlink rollback did not preserve transaction journal"
+ O.remove overwrittenTx
+ O.remove (bin ++ "/overwritten-link.dll")
+ let forbidSameMove from to = do
+      H.assert (S.not (eqString (O.base to) "same.dll")) "publication unnecessarily moved an unchanged regular file"
+      B.publicationMove from to
+ skippedOk <- B.publishFilesUsing build forbidSameMove unchangedRows
+ H.assert skippedOk "publication failed when skipping an unchanged regular file"
+ sameAfter <- readFile (bin ++ "/same.dll")
+ changedAfter <- readFile (bin ++ "/changed.bin")
+ linkedAfter <- readFile (bin ++ "/linked.dll")
+ linkedKind <- OutputTransaction.pathKind (bin ++ "/linked.dll")
+ H.assert (eqString sameAfter "identical bytes" && eqString changedAfter "v2 bytes" && eqString linkedAfter "linked identical bytes") "publication skip-unchanged corrupted destination contents"
+ H.assert (eqString (S.either (\_ -> "") (\k -> k) linkedKind) "regular") "publication failed to replace a byte-identical symlink with a regular file"
+ -- Rollback still succeeds when an unchanged regular file precedes a later move failure.
+ let changedSrc2 = source ++ "/changed2.bin"
+ writeFile changedSrc2 "v3 bytes"
+ writeFile (bin ++ "/changed2.bin") "old2 bytes"
+ changedDigest2 <- fileDigest changedSrc2
+ let rollbackUnchangedRows =
+      [ B.publicationFile "same.dll" sameSrc sameDigest
+      , B.publicationFile "changed2.bin" changedSrc2 changedDigest2
+      ]
+ let failSecond from to = do
+      H.assert (S.not (eqString (O.base to) "same.dll")) "rollback probe unexpectedly moved an unchanged regular file"
+      if eqString (O.base to) "changed2.bin" then ioReturn 1 else B.publicationMove from to
+ rollbackOk <- B.publishFilesUsing build failSecond rollbackUnchangedRows
+ H.assert (S.not rollbackOk) "publication accepted a failed move after an unchanged file"
+ sameAfterRb <- readFile (bin ++ "/same.dll")
+ changed2AfterRb <- readFile (bin ++ "/changed2.bin")
+ H.assert (eqString sameAfterRb "identical bytes" && eqString changed2AfterRb "old2 bytes") "rollback after an unchanged file corrupted destination contents"
+ -- POSIX `test -x` status pairing only accepts exact (0,0) or (1,1); any error
+ -- status (e.g. 124/126/127) must conservatively trigger replacement or restore.
+ H.assert (B.publicationExecStatusMatches 0 0 && B.publicationExecStatusMatches 1 1) "publicationExecStatusMatches rejected matching POSIX test -x statuses"
+ H.assert
+   ( S.not (B.publicationExecStatusMatches 0 1)
+       && S.not (B.publicationExecStatusMatches 1 0)
+       && S.not (B.publicationExecStatusMatches 1 127)
+       && S.not (B.publicationExecStatusMatches 127 1)
+       && S.not (B.publicationExecStatusMatches 126 126)
+       && S.not (B.publicationExecStatusMatches 124 124)
+       && S.not (B.publicationExecStatusMatches 0 127)
+   )
+   "publicationExecStatusMatches accepted mismatched or error POSIX test -x statuses"
+ -- On POSIX, a byte-identical regular file whose execute bit drifted must still
+ -- be replaced, and rollback/interrupted recovery must restore its old execute bit.
+ windows <- O.isWindows
+ if windows
+   then ioReturn ()
+   else do
+     let execSrc = source ++ "/exec-fix"
+     let execDst = bin ++ "/exec-fix"
+     writeFile execSrc "exec payload"
+     writeFile execDst "exec payload"
+     O.run "" ["/bin/chmod", "755", execSrc]
+     O.run "" ["/bin/chmod", "644", execDst]
+     execDigest <- fileDigest execSrc
+     execPublished <- B.publishFilesUsing build B.publicationMove [B.publicationFile "exec-fix" execSrc execDigest]
+     H.assert execPublished "publication failed to refresh POSIX execute bit on identical bytes"
+     execBit <- O.exec "" ["/bin/test", "-x", execDst] "" "" "" 60
+     H.assert (execBit == 0) "publication skipped replacing a non-executable POSIX destination"
+     -- Flipping 0755 -> 0644 on identical bytes before a later move failure must
+     -- restore the original 0755 execute bit and remove the transaction journal.
+     let execNonExecSrc = source ++ "/exec-nonexec"
+     let execFailSrc = source ++ "/exec-fail-second"
+     writeFile execNonExecSrc "exec payload"
+     O.run "" ["/bin/chmod", "644", execNonExecSrc]
+     writeFile execFailSrc "second new"
+     writeFile (bin ++ "/exec-fail-second") "second old"
+     execFailDigest <- fileDigest execFailSrc
+     let modeRollbackRows =
+          [ B.publicationFile "exec-fix" execNonExecSrc execDigest
+          , B.publicationFile "exec-fail-second" execFailSrc execFailDigest
+          ]
+     let failAfterModeFlip from to =
+          if eqString (O.base to) "exec-fail-second" then ioReturn 1 else B.publicationMove from to
+     modeRbOk <- B.publishFilesUsing build failAfterModeFlip modeRollbackRows
+     H.assert (S.not modeRbOk) "publication accepted a failed move after a mode-only replacement"
+     execBitAfterRb <- O.exec "" ["/bin/test", "-x", execDst] "" "" "" 60
+     secondAfterModeRb <- readFile (bin ++ "/exec-fail-second")
+     H.assert (execBitAfterRb == 0 && eqString secondAfterModeRb "second old") "rollback failed to restore POSIX execute bit on identical bytes"
+     txAfterModeRb <- O.entries (B.publicationRoot build)
+     H.assert (S.null (S.filter (O.starts "transaction.") txAfterModeRb)) "rollback left publication transaction directory behind after mode restore"
+     -- Interrupted recovery replay after a mode-only replacement must also restore 0755.
+     interruptedTx <- B.preparePublicationsAt (B.publicationRoot build) bin modeRollbackRows
+     movedOne <- B.publicationMove (interruptedTx ++ "/new/exec-fix") execDst
+     H.assert (movedOne == 0) "failed to simulate interrupted mode-only replacement"
+     execBitMid <- O.exec "" ["/bin/test", "-x", execDst] "" "" "" 60
+     H.assert (execBitMid == 1) "simulated interrupted mode-only replacement kept execute bit"
+     B.recoverPublications build
+     execBitRecovered <- O.exec "" ["/bin/test", "-x", execDst] "" "" "" 60
+     H.assert (execBitRecovered == 0) "interrupted publication recovery failed to restore POSIX execute bit on identical bytes"
+     txAfterReplay <- O.entries (B.publicationRoot build)
+     H.assert (S.null (S.filter (O.starts "transaction.") txAfterReplay)) "interrupted mode recovery left publication transaction directory behind"
 -- The control cases share one run directory. The distinct cold/warm,
 -- incremental, fresh and corruption sequences retain their original paths.
 withContext action = Sys.withScratch (\dir -> do
