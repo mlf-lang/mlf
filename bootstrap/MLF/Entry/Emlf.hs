@@ -432,6 +432,10 @@ buildCommand mode paths arguments = case arguments of
   _ -> buildCommandWith False mode paths arguments
 
 buildCommandWith noIncremental mode paths arguments = case arguments of
+  ["--emit", "checked-modules", "--print-module-pins", "--steps", plan, spec, "-o", prefix] ->
+    if L.any invalidCheckedPlanArg [plan,spec,prefix]
+      then fatal crateUsage
+      else ioBind (PlanBuild.moduleCommand noIncremental putStrLn plan spec prefix) requireResult
   "--emit" : kind : rest -> emitStage noIncremental kind rest
   "--execute-dag" : rest ->
     if noIncremental || L.elem eqString "--no-incremental" rest
@@ -445,7 +449,9 @@ buildCommandWith noIncremental mode paths arguments = case arguments of
             _ -> fatal crateUsage
   _ ->
     if L.elem eqString "--plan" arguments
-      then PlanBuild.run emitExecutableWithFacts (if noIncremental then "--no-incremental" : arguments else arguments)
+      then case (noIncremental,arguments) of
+        (True,"--check-modules" : rest) -> PlanBuild.run emitExecutableWithFacts ("--check-modules" : "--no-incremental" : rest)
+        _ -> PlanBuild.run emitExecutableWithFacts (if noIncremental then "--no-incremental" : arguments else arguments)
       else
         if noIncremental
           then fatal crateUsage
@@ -970,6 +976,7 @@ toolsUsage =
 crateUsage :: String
 crateUsage =
   "Crate compilation\n"
+    ++ "  emlf build --check-modules --plan FILE --build-dir DIR [--cache-dir DIR] [--target NAME] [--schedule split|fused] [--no-incremental]\n"
     ++ "  emlf build --plan FILE [--target NAME] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] -o OUTPUT\n"
     ++ "  emlf --emit-object --object PATH [--target TRIPLE] [FILE | --expr SOURCE]  Write a native NCG object.\n"
     ++ "  emlf build --emit object --object PATH [--steps PLAN] SPEC -o PREFIX [--codegen-cache DIR --query-report FILE | --native-request FILE]\n"

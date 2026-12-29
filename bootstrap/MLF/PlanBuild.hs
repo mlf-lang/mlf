@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module MLF.PlanBuild (run, runDag, installedLLVM, installedNative, objectCommand, objectCommandWith) where
+module MLF.PlanBuild (run, runDag, installedLLVM, installedNative, objectCommand, objectCommandWith, moduleCommand) where
 
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
@@ -659,6 +659,13 @@ emitObjectStage cliNoInc mode target retain pending session steps verify library
             savePendingCrate retain pending compiled
           _ -> invalid
 
+-- The split command emits the interface, request and optional report pins
+-- on stdout. The resident compiler writes that same receipt directly.
+moduleCommand noInc deliver plan spec prefix = do
+  mode <- ioBind (Session.resolveIncrementalMode noInc False) requireResult
+  Session.runCheckedModulesWithPins deliver mode False
+    (\() -> S.mapOptional S.fst Prepared.cratePrelude) Prepared.installCompilerPrelude (Just plan) spec prefix
+
 dispatchCompilerCommand ::
   Bool ->
   Bool ->
@@ -673,6 +680,8 @@ dispatchCompilerCommand hookNoInc seenInArgs retainObjects pendingSlot session a
     if seenInArgs
       then ioReturn (Left "duplicate --no-incremental")
       else dispatchCompilerCommand hookNoInc True retainObjects pendingSlot session ("build" : more) output
+  ["build", "--emit", "checked-modules", "--print-module-pins", "--steps", plan, spec, "-o", prefix] ->
+    moduleCommand (hookNoInc || seenInArgs) (\pin -> writeFile output (pin ++ "\n")) plan spec prefix
   "build" : "--emit" : kind : rest -> case kind of
     "checked" -> runEmitChecked hookNoInc seenInArgs retainObjects pendingSlot session args rest
     "object" -> runObjectCommand hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
@@ -1153,6 +1162,43 @@ finishBuild b name destination report protected result = do
   writeReports internal report complete
   putStrLn report
 
+-- Check a build plan without producing a native program. The same package
+-- jobs drive the resident hook and the separate compiler process.
+run _ ("--check-modules" : rest) = do
+  args <- options J.empty rest
+  O.require
+    (J.has "--plan" args && J.has "--build-dir" args &&
+      S.all (\name -> S.elem eqString name ["--plan","--target","--build-dir","--cache-dir","--schedule","--no-incremental"]) (M.keys args))
+    "module checks require --plan and a fresh --build-dir"
+  path <- canonicalPath (J.getText "--plan" "" args)
+  (plan,graph) <- loadPlan path
+  let settings = J.getObject "options" plan
+  let pkg = M.rootPackage graph
+      targets = J.getObject "executables" (M.packageData pkg)
+  requests <- if J.has "--target" args
+    then do
+      (name,target) <- targetFor args graph
+      ioReturn [Scheduler.request name target True]
+    else ioReturn (S.map (\name -> Scheduler.request name (J.get name targets) True) (M.keys targets))
+  O.require (S.not (S.null requests && S.null (M.packageModules pkg))) "no targets selected"
+  let schedule = option args settings "schedule" "fused"
+  _ <- choose "schedule" ["fused","split"] schedule
+  work <- Output.destinationPath (J.getText "--build-dir" "" args)
+  cache <- Output.destinationPath (option args settings "cache-dir" (O.join work "cache"))
+  O.require (S.not (within cache work)) "module check work overlaps artifact cache"
+  Output.freshDirectory work
+  self <- getExecutablePath
+  let base = J.set "cache-dir" (J.str cache) (J.set "compiler" (J.str self) settings)
+      noInc = J.getBool "--no-incremental" False args
+      config = if noInc then J.set "incremental" (J.Boolean False) base else base
+  b <- B.create graph config work
+  O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan"
+  caller <- if eqString schedule "fused"
+    then ioBind (makeCompilerHook noInc False) (B.withCompilerHook b)
+    else ioReturn b
+  Scheduler.checkModules caller requests
+  B.finish caller
+  putStrLn (B.reportPath caller)
 run emit arguments = do
   request@(Request args path destination _ _) <- readRequest arguments
   (plan, graph) <- loadPlan path

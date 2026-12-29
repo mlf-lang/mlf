@@ -232,6 +232,44 @@ libraryJobs graph p target =
                 )
                 (S.filter (\q -> S.not (S.null (M.packageModules q))) needed)
 
+-- Retain each producer's resolved request order and actual publication pins.
+-- The compiler never chooses dependencies by inspecting a candidate header.
+checkModules :: B.Builder -> [J.Json] -> IO ()
+checkModules b requests = do
+  let graph = B.graph b
+      p = M.rootPackage graph
+      libraries = case requests of
+        [] -> libraryJobs graph p J.empty
+        _ -> S.concatMap (\r -> libraryJobs graph p (J.get "target" r)) requests
+      jobs = S.foldl addJob [] libraries
+      lookupResult done key = case S.lookup eqString key done of
+        Nothing -> O.fatal ("missing module prerequisite: " ++ key)
+        Just result -> ioReturn result
+  O.require (S.not (S.any (\row -> M.isRelease (jobPackage graph row)) jobs))
+    "module checks require source dependencies"
+  builtin <- B.moduleBuiltin b
+  let runLibraries done remaining = case remaining of
+        [] -> ioReturn done
+        row : rest -> do
+          let q = jobPackage graph row
+          deps <- S.mapM (lookupResult done) (J.getStrings "dependencies" row)
+          result <- B.checkModuleCrate b builtin q Nothing "library" "" (M.packageModules q) deps (J.getBool "no-prelude" False row)
+          runLibraries ((jobId row,result) : done) rest
+      runTarget done selected = do
+        let target = J.get "target" selected
+            noPrelude = J.getBool "no-prelude" False target
+        deps <- S.mapM (lookupResult done) (targetLibraryIds graph p target noPrelude)
+        (entry,modules) <- M.targetCrateModules graph p target
+        _ <- B.checkModuleCrate b builtin p (Just target) ("target-" ++ requestKey selected) entry modules deps noPrelude
+        ioReturn ()
+  checked <- runLibraries [] jobs
+  S.mapM_ (runTarget checked) requests
+
+targetLibraryIds graph p target noPrelude =
+  let direct = S.append (M.targetDependencies graph p target) [p]
+      sources = S.filter (\q -> S.not (S.null (M.packageModules q))) direct
+   in S.nubBy eqString (S.map (\q -> B.libraryJobId q noPrelude) sources)
+
 planTarget b jobs selected =
   do
     let graph = B.graph b
@@ -240,12 +278,7 @@ planTarget b jobs selected =
     let label = requestKey selected
     let target = J.get "target" selected
     let noPrelude = J.getBool "no-prelude" False target
-    let own = if S.null (M.packageModules p) then [] else [p]
-    let direct =
-          S.filter
-            (\q -> S.not (S.null (M.packageModules q)))
-            (S.append (M.targetDependencies graph p target) own)
-    let deps = S.nubBy eqString (S.map (\q -> B.libraryJobId q noPrelude) direct)
+    let deps = targetLibraryIds graph p target noPrelude
     boundValueShared1 <- M.targetCrateModules graph p target
     case boundValueShared1 of
       (entry, modules) ->

@@ -22,6 +22,8 @@ module Bootstrap.CrateSession
     runCheckedPlan,
     runCheckedArtifacts,
     runCheckedModules,
+    runCheckedModulesWithPins,
+    moduleRequestDigest,
     loadInstalledObjects,
     ReusePolicy (..),
     reusePolicy,
@@ -241,11 +243,11 @@ data Publications = Publications Bool (Map String Publication) (Maybe String)
 
 -- Only the module entry protects every spec (including the root) even
 -- when incremental checking is disabled. Preserve the legacy command.
-data ArtifactOutput = PairsOnly | ModulePairs String (Maybe ModuleRun)
+data ArtifactOutput = PairsOnly | ModulePairs String (Maybe ModuleRun) (Maybe (STArray IOWorld String))
 
 -- A module run always audits the new pair. Only an explicit private store
 -- can authorize reuse. Record the plan at the point where it is decoded.
-data ModuleRun = ModuleRun (Maybe (GenerationAuthority,ObservationRules)) (STArray IOWorld PlanSnapshot)
+data ModuleRun = ModuleRun (Maybe (GenerationAuthority,ObservationRules)) (STArray IOWorld PlanSnapshot) (String -> IO ())
 
 data Publication = Publication ByteArray Artifact.CrateInterface [AM.Dependency] !(Maybe ArtifactGraph.Summary)
 
@@ -1660,10 +1662,36 @@ runCheckedPlan mode verifyAll install plan file prefix = do
 -- use only exact images of previous successful steps and the selected
 -- plan's installed inputs. Version 1 also accepts legacy imports.
 runCheckedArtifacts :: Bool -> (() -> Maybe Builtin.PreparedPrelude) -> (String -> IO (Either String String)) -> Maybe String -> String -> String -> IO (Either String ())
-runCheckedArtifacts = runArtifactSteps PairsOnly
+runCheckedArtifacts = runArtifactSteps (\_ -> ioReturn ()) PairsOnly
 
-runCheckedModules mode verify witness install plan file prefix =
-  if isNonIncremental mode then runArtifactSteps (ModulePairs file Nothing) True witness install plan file prefix
+runCheckedModules = runModuleSteps Nothing (\_ -> ioReturn ()) (\_ -> ioReturn ())
+
+-- Bind the caller's complete PLAN-2 and the root parser inputs, in order.
+-- The paths in the raw spec include the selected staging locations.
+moduleRequestDigest :: String -> String -> [(String,String,String,String)] -> IO String
+moduleRequestDigest plan spec rows =
+  let encode (name,path,syntax,digest) = Separate.pack [name,path,syntax,digest]
+   in Query.sourceInputHash (Separate.pack ["MLF-MODULE-REQUEST-1",plan,spec,Separate.pack (map encode rows)])
+
+-- A later exact restore can leave both artifacts unchanged but replace
+-- the report. Capture its text inside the transaction. Return the pins
+-- only once the final step and both lock releases have succeeded.
+runCheckedModulesWithPins deliver mode verify witness install plan file prefix = do
+  saved <- stToIO (newSTArray 1 "")
+  request <- stToIO (newSTArray 1 "")
+  let remember text = stToIO (writeSTArray saved 0 text)
+      complete bytes = do
+        iface <- byteArrayDigest bytes
+        digest <- stToIO (readSTArray request 0)
+        let pin = iface ++ ("\n" ++ digest)
+        if isNonIncremental mode then deliver pin else do
+          text <- stToIO (readSTArray saved 0)
+          report <- ioBind (byteArrayFromString text) byteArrayDigest
+          deliver (pin ++ ("\n" ++ report))
+  runModuleSteps (Just request) remember complete mode verify witness install plan file prefix
+
+runModuleSteps request remember complete mode verify witness install plan file prefix =
+  if isNonIncremental mode then runArtifactSteps complete (ModulePairs file Nothing request) True witness install plan file prefix
   else do
     policy <- reusePolicy mode verify
     store <- case policy of
@@ -1678,9 +1706,9 @@ runCheckedModules mode verify witness install plan file prefix =
         rules <- observationRules FreshSession builtin "checked-modules/1"
         ioReturn (either (const Nothing) (\r -> Just (authority,r)) rules)
     snapshot <- stToIO (newSTArray 1 NoPlan)
-    runArtifactSteps (ModulePairs file (Just (ModuleRun managed snapshot))) True witness install plan file prefix
+    runArtifactSteps complete (ModulePairs file (Just (ModuleRun managed snapshot remember)) request) True witness install plan file prefix
 
-runArtifactSteps output audit witness install plan file prefix = do
+runArtifactSteps complete output audit witness install plan file prefix = do
   published <- stToIO (newSTArray 1 (Publications False M.empty Nothing))
   memo <- stToIO (newSTArray 1 M.empty)
   let policy = CheckedArtifacts output audit witness published memo
@@ -1691,10 +1719,12 @@ runArtifactSteps output audit witness install plan file prefix = do
     Left message -> ioReturn (Left message)
     Right (session,guard) -> do
       result <- compileStep guard policy NonIncremental session False install (Step file prefix)
-      ioReturn (case result of
-        Left message -> Left message
-        Right (HeaderOnly _) -> Right ()
-        Right (Produced _) -> Left "missing artifact publication")
+      case result of
+        Left message -> ioReturn (Left message)
+        Right (HeaderOnly (Publication bytes _ _ _)) -> do
+          complete bytes
+          ioReturn (Right ())
+        Right (Produced _) -> ioReturn (Left "missing artifact publication")
 
 loadPlan ::
   (String -> IO (Either String String)) ->
@@ -1722,7 +1752,7 @@ loadPlanWithMode mode retainObjects verifyAll install path = do
   ioReturn (mapEither fst loaded)
 
 artifactGuard policy mode = case policy of
-  CheckedArtifacts (ModulePairs _ (Just (ModuleRun (Just _) _))) _ _ _ _ -> Incremental
+  CheckedArtifacts (ModulePairs _ (Just (ModuleRun (Just _) _ _)) _) _ _ _ _ -> Incremental
   _ -> mode
 
 loadPlanWithPolicy ::
@@ -1755,7 +1785,7 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
                 prelude <- Artifact.newPlanPrelude
                 receipts <- stToIO (newSTArray 1 M.empty)
                 let specs = case policy of
-                      CheckedArtifacts (ModulePairs root _) _ _ _ _ -> root : map (\(Step file _) -> file) entries
+                      CheckedArtifacts (ModulePairs root _ _) _ _ _ _ -> root : map (\(Step file _) -> file) entries
                       _ -> []
                 loaded <- loadPlanEntries guard (path : append inputs specs) policy mode retainObjects verifyAll install compiler prelude receipts M.empty M.empty entries
                 ioReturn (mapEither (\session -> (session, guard)) loaded)
@@ -1764,10 +1794,16 @@ loadPlanWithPolicy policy mode retainObjects verifyAll install path roots output
 readPlanEntries policy path = do
   contents <- readPlanText path
   case (policy,contents) of
-    (CheckedArtifacts (ModulePairs _ (Just (ModuleRun (Just _) slot))) _ _ _ _,Right text) -> do
-      actual <- canonicalPath path
-      digest <- Query.sourceInputHash text
-      stToIO (writeSTArray slot 0 (PlanSnapshot path actual digest []))
+    (CheckedArtifacts (ModulePairs _ run request) _ _ _ _,Right text) -> do
+      case request of
+        Just receipt -> stToIO (writeSTArray receipt 0 text)
+        Nothing -> ioReturn ()
+      case run of
+        Just (ModuleRun (Just _) slot _) -> do
+          actual <- canonicalPath path
+          digest <- Query.sourceInputHash text
+          stToIO (writeSTArray slot 0 (PlanSnapshot path actual digest []))
+        _ -> ioReturn ()
     _ -> ioReturn ()
   let decode raw = do
         fields <- Separate.unpack raw
@@ -3011,7 +3047,7 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
                     Just (path,_) -> Right path
                     Nothing -> Left "missing installed builtin")
             _ -> case policy of
-              CheckedArtifacts (ModulePairs _ _) _ _ _ _ ->
+              CheckedArtifacts (ModulePairs _ _ _) _ _ _ _ ->
                 installModulePrelude guard (file : plans) prefix spec interfaces install
               _ -> install
           load = case snapshot of
@@ -3060,14 +3096,28 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
             Nothing -> Artifact.loadGraphWithPreludeContracts (Just prelude) retained
       decoded <- Crate.readSpec file
       let modules = case policy of
-            CheckedArtifacts (ModulePairs _ run) _ _ _ _ -> run
+            CheckedArtifacts (ModulePairs _ run _) _ _ _ _ -> run
+            _ -> Nothing
+          receipt = case policy of
+            CheckedArtifacts (ModulePairs root _ slot) _ _ _ _ -> if eqString root file then slot else Nothing
             _ -> Nothing
           stamp = case modules of
-            Just (ModuleRun (Just _) _) -> True
-            _ -> False
+            Just (ModuleRun (Just _) _ _) -> True
+            _ -> maybe False (const True) receipt
       loaded <- case decoded of
         Left e -> ioReturn (Left e)
-        Right (Crate.SpecRead spec _) -> Crate.loadDecodedSpec stamp (load [] []) spec
+        Right (Crate.SpecRead spec raw) -> do
+          result <- Crate.loadDecodedSpec stamp (load [] []) spec
+          case (receipt,result) of
+            (Just slot,Right (_,parsed,_,Just stamps)) -> do
+              plan <- stToIO (readSTArray slot 0)
+              let row (src,Crate.SourceStamp name path _ hash) =
+                    (name,path,Lexer.sourceSyntaxName (Modules.sourceSyntax src),hash)
+              digest <- moduleRequestDigest plan raw (map row (zip parsed stamps))
+              stToIO (writeSTArray slot 0 digest)
+              ioReturn result
+            (Just _,Right _) -> ioReturn (Left "missing checked module input stamps")
+            _ -> ioReturn result
       case loaded of
         Left message -> ioReturn (Left message)
         Right (spec, sources, interfaces, stamps) -> do
@@ -4929,7 +4979,7 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
 
 -- The hot branch cannot publish a provider until both lock brackets
 -- have succeeded. Only cache content failures can select a full rebuild.
-compileModules (ModuleRun managed slot) guard files output raw stamps original sources resolved rows snapshot@(ArtifactSnapshot _ published memo pins) implicit =
+compileModules (ModuleRun managed slot remember) guard files output raw stamps original sources resolved rows snapshot@(ArtifactSnapshot _ published memo pins) implicit =
   case do
     spec <- Crate.bindSourceEntry resolved sources
     let interfaces = Artifact.contractInterfaces rows
@@ -4940,7 +4990,12 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
     Right (spec,prepared,imports) -> do
       let directory = Query.cachePath (specCache spec)
           inputs = moduleInputs files spec rows
-          render (Publication _ iface _ _) = Cut.report (specIdentity spec) imports (Artifact.crateModules iface)
+          render (Publication _ iface _ _) decision = do
+            format <- Cut.report (specIdentity spec) imports (Artifact.crateModules iface) decision
+            Right (\keptObject keptInterface -> do
+              let text = format keptObject keptInterface
+              remember text
+              ioReturn text)
           display = displayCrateError spec rows sources prepared
           build ::
             String ->
@@ -4984,7 +5039,8 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
                           stable <- Cut.stable run budget ci co
                           if not stable then abandon Cut.invalid else do
                             format <- AP.need (render value (Cut.Built reason plan counts wasted))
-                            publish receipt dir ci co (format False False)
+                            text <- format False False
+                            publish receipt dir ci co text
                             ioReturn (Right (HeaderOnly value)))
                         QueryGraph.elapsed stats 4 started
                         QueryGraph.writeProfile (prefix ++ ".query-profile") stats
@@ -5032,8 +5088,9 @@ compileModules (ModuleRun managed slot) guard files output raw stamps original s
                                   let header = Publication bytes iface closure (Just summary)
                                   format <- AP.need (render header (Cut.Whole changed))
                                   if changed
-                                    then Transaction.scratch (prefix ++ ".seal-") (\dir ->
-                                      seal prefix q receipt dir bytes co (format False False))
+                                    then Transaction.scratch (prefix ++ ".seal-") (\dir -> do
+                                      text <- format False False
+                                      seal prefix q receipt dir bytes co text)
                                     else do
                                       _ <- restoreGenerationWith guard inputs store prefix q bytes co format
                                       ioReturn ()
@@ -5492,7 +5549,7 @@ readGeneration decode store prefix q local expected matches = do
 -- file can be filled independently when the other one already matches.
 -- Never replace an unexpected pair with a cached one.
 restoreGeneration guard inputs store prefix q ci co report =
-  restoreGenerationWith guard inputs store prefix q ci co (\_ _ -> report)
+  restoreGenerationWith guard inputs store prefix q ci co (\_ _ -> ioReturn report)
 
 restoreGenerationWith guard inputs store prefix q ci co render = do
   _ <- generationTargets guard inputs prefix q store
@@ -5509,7 +5566,7 @@ restoreGenerationWith guard inputs store prefix q ci co render = do
     (False,True) -> replaceSnapshot object co
     (True,False) -> replaceSnapshot interface ci
     _ -> ioReturn ()
-  bytes <- byteArrayFromString (render first second)
+  bytes <- ioBind (render first second) byteArrayFromString
   replaceSnapshot path bytes
   requireSnapshot object co
   requireSnapshot interface ci
