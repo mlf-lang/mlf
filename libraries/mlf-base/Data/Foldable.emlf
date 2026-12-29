@@ -5,8 +5,6 @@ module Data.Foldable
     foldMap,
     foldMap',
     foldr',
-    foldr1,
-    foldl1,
     elem,
     notElem,
     maximum,
@@ -49,7 +47,7 @@ import Data.Semigroup
     Semigroup (..),
     Sum (..)
   )
-import MLF.Base.Internal (Num (..), error, seq)
+import MLF.Base.Internal (Num (..), error, errorWithoutStackTrace, seq)
 import MLF.Primitive (HasCallStack, Int, Monad (..))
 import qualified MLF.Primitive as Prim
 
@@ -57,11 +55,33 @@ class Foldable (t :: * -> *) where
   foldr :: forall a b. (a -> b -> b) -> b -> t a -> b
   foldl :: forall b a. (b -> a -> b) -> b -> t a -> b
   foldl' :: forall b a. (b -> a -> b) -> b -> t a -> b
+  foldr1 :: forall a. (a -> a -> a) -> t a -> a
+  foldl1 :: forall a. (a -> a -> a) -> t a -> a
   toList :: forall a. t a -> [a]
   null :: forall a. t a -> Bool
   length :: forall a. t a -> Int
   foldl f z t = foldr (\x k acc -> k (f acc x)) id t z
   foldl' f z t = foldr (\x k acc -> let next = f acc x in seq next (k next)) id t z
+  foldr1 f xs =
+    let mf x m =
+          Just
+            ( case m of
+                Nothing -> x
+                Just y -> f x y
+            )
+     in case foldr mf Nothing xs of
+          Nothing -> errorWithoutStackTrace "Data.Foldable.foldr1: empty structure"
+          Just r -> r
+  foldl1 f xs =
+    let mf m y =
+          Just
+            ( case m of
+                Nothing -> y
+                Just x -> f x y
+            )
+     in case foldl mf Nothing xs of
+          Nothing -> errorWithoutStackTrace "Data.Foldable.foldl1: empty structure"
+          Just r -> r
   toList t = foldr (\x xs -> x : xs) [] t
   null t = foldr (\_ _ -> False) True t
   length t = foldl' (\c _ -> Prim.addInt c 1) 0 t
@@ -87,6 +107,19 @@ instance Foldable [] where
               let next = f acc y
                in seq next (go next rest)
      in go z xs
+  foldr1 f xs =
+    case xs of
+      [] -> errorWithoutStackTrace "Data.Foldable.foldr1: empty structure"
+      x : rest ->
+        let go y ys =
+              case ys of
+                [] -> y
+                z : zs -> f y (go z zs)
+         in go x rest
+  foldl1 f xs =
+    case xs of
+      [] -> errorWithoutStackTrace "Data.Foldable.foldl1: empty structure"
+      x : rest -> foldl f x rest
   toList xs = xs
   null xs =
     case xs of
@@ -155,30 +188,6 @@ fold = foldMap id
 
 foldr' :: forall (t :: * -> *) a b. Foldable t => (a -> b -> b) -> b -> t a -> b
 foldr' f z0 xs = foldl (\k x z -> seq z (k (f x z))) id xs z0
-
-foldr1 :: forall (t :: * -> *) a. (HasCallStack, Foldable t) => (a -> a -> a) -> t a -> a
-foldr1 f xs =
-  let mf x m =
-        Just
-          ( case m of
-              Nothing -> x
-              Just y -> f x y
-          )
-   in case foldr mf Nothing xs of
-        Nothing -> error "Data.Foldable.foldr1: empty structure"
-        Just r -> r
-
-foldl1 :: forall (t :: * -> *) a. (HasCallStack, Foldable t) => (a -> a -> a) -> t a -> a
-foldl1 f xs =
-  let mf m y =
-        Just
-          ( case m of
-              Nothing -> y
-              Just x -> f x y
-          )
-   in case foldl mf Nothing xs of
-        Nothing -> error "Data.Foldable.foldl1: empty structure"
-        Just r -> r
 
 elem :: forall (t :: * -> *) a. (Foldable t, Eq a) => a -> t a -> Bool
 elem x = any (\y -> x == y)

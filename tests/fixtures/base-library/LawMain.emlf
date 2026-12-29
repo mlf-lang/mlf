@@ -3,17 +3,38 @@ module Main where
 
 import Prelude
 import qualified MLF.Primitive as P
+import Control.Applicative (liftA2)
+import Control.Monad.Fix (mfix)
 import Data.Functor.Classes (readsData, readsBinaryWith, showsPrec1, readsPrec1)
 import Data.Functor.Const (Const (..))
+import Data.Functor.Contravariant (Contravariant (..), Predicate (..))
 import Data.Functor.Identity (Identity (..))
 import Data.Kind (Type)
 import qualified Data.Kind as K
+import qualified Data.List as L
+import qualified Data.Monoid as Mon
 import Data.Traversable (mapAccumL, mapAccumR)
 import Text.Read (readMaybe)
 import IOCases (checkIO)
 
 data KindBox (a :: Data.Kind.Type) = KindBox a
 data Higher (f :: K.Type -> Type) = Higher (f Bool)
+data RevBox a = RevBox [a]
+data DefaultBox a = DefaultBox [a]
+data ProbeBox a = ProbeBox a a
+
+instance Foldable RevBox where
+  foldr f z (RevBox xs) = foldl (flip f) z xs
+  foldr1 f (RevBox xs) = foldl1 (flip f) xs
+  foldl1 f (RevBox xs) = foldr1 (flip f) xs
+
+instance Foldable DefaultBox where
+  foldr f z (DefaultBox xs) = foldr f z xs
+
+instance Foldable ProbeBox where
+  foldr _ _ _ = error "probe-foldr-unexpected"
+  foldr1 f (ProbeBox x y) = f x y
+  foldl1 f (ProbeBox x y) = f y x
 
 unbox :: forall (a :: (K.Type)). KindBox a -> a
 unbox (KindBox x) = x
@@ -84,6 +105,69 @@ checkLists = do
     length (read (show xs) :: [Int]) == size && maximum xs == 1 && minimum xs == 1 &&
     length (reverse xs) == size && null (snd (span (\x -> x == 1) xs)))
 
+checkArrows :: IO ()
+checkArrows = do
+  let readerContra :: (Int -> Predicate Int) -> (Int -> Predicate Int)
+      readerContra = fmap (contramap (\n -> n + 1))
+      functorOk =
+        fmap (\n -> n + (1 :: Int)) (\n -> n * 2) 5 == 11
+          && ((99 :: Int) <$ (\n -> n + (1 :: Int))) 5 == 99
+          && getPredicate (readerContra (\r -> Predicate (\x -> even (r + x))) 2) 3
+      applicativeOk =
+        (pure (7 :: Int) :: Int -> Int) 99 == 7
+          && ((\n x -> n + x) <*> (\n -> n * (2 :: Int))) 5 == 15
+          && liftA2 (\a b -> (a, b)) (\n -> n + (1 :: Int)) (\n -> n * 3) 4 == (5, 12)
+          && ((\n -> n + (1 :: Int)) *> (\n -> n * 2)) 6 == 12
+          && ((\n -> n + (1 :: Int)) <* (\n -> n * 2)) 6 == 7
+      monadOk =
+        ((\r -> r * (2 :: Int)) >>= (\x r -> x + r)) 5 == 15
+          && ((\r -> r + (1 :: Int)) >>= (\a -> (\r -> r * 3) >>= (\b -> return (a + b)))) 4 == 17
+      mfixPair = mfix (\p r -> (r + (1 :: Int), fst p * 2)) 10
+      mfixList = take 4 (mfix (\xs n -> n : take 3 xs) (7 :: Int))
+      mfixOk = mfixPair == (11, 22) && mfixList == [7, 7, 7, 7]
+      semiFn :: Int -> [Int]
+      semiFn = (\n -> [n]) <> (\n -> [n * 2])
+      monoidSumFn :: Int -> Mon.Sum Int
+      monoidSumFn = mempty <> (\n -> Mon.Sum n) <> (\n -> Mon.Sum (n + 1)) <> mempty
+      monoidListFn :: Int -> [Int]
+      monoidListFn = mconcat [\n -> [n], \n -> [n + 1], \n -> [n + 2]]
+      semigroupMonoidOk =
+        semiFn 5 == [5, 10]
+          && (mempty (42 :: Int) :: [Int]) == []
+          && monoidSumFn 4 == Mon.Sum 9
+          && monoidListFn 3 == [3, 4, 5]
+  check "arrows" (functorOk && applicativeOk && monadOk && mfixOk && semigroupMonoidOk)
+
+checkFoldable1 :: IO ()
+checkFoldable1 = do
+  let pairStr :: String -> String -> String
+      pairStr a b = "(" ++ a ++ "," ++ b ++ ")"
+      applyF1 :: ((Int -> Int -> Int) -> [Int] -> Int) -> Int
+      applyF1 g = g (-) [10, 3, 1]
+      revOk =
+        foldr1 pairStr (RevBox ["a", "b", "c"]) == "(c,(b,a))"
+          && foldl1 pairStr (RevBox ["a", "b", "c"]) == "((c,b),a)"
+          && foldr1 (-) (RevBox [1 :: Int, 2, 3]) == 2
+          && foldl1 (-) (RevBox [1 :: Int, 2, 3]) == 0
+          && foldl1 (\_ y -> y) (RevBox ((1 :: Int) : 2 : error "forced-rev-tail")) == 1
+      probeOk =
+        foldr1 pairStr (ProbeBox "L" "R") == "(L,R)"
+          && foldl1 pairStr (ProbeBox "L" "R") == "(R,L)"
+      defOk =
+        foldr1 pairStr (DefaultBox ["a", "b", "c"]) == "(a,(b,c))"
+          && foldl1 pairStr (DefaultBox ["a", "b", "c"]) == "((a,b),c)"
+      listOk =
+        foldr1 (-) ([1 :: Int, 2, 3]) == 2
+          && foldl1 (-) ([1 :: Int, 2, 3]) == (-4)
+          && L.foldr1 (-) ([1 :: Int, 2, 3]) == 2
+          && L.foldl1 (-) ([1 :: Int, 2, 3]) == (-4)
+          && foldr1 (\x _ -> x) ((1 :: Int) : 2 : error "unforced-foldr1-tail") == 1
+          && foldr1 (+) (Just (5 :: Int)) == 5
+          && foldl1 (+) (Just (5 :: Int)) == 5
+          && applyF1 foldr1 == 8
+          && applyF1 foldl1 == 6
+  check "foldable1" (revOk && probeOk && defOk && listOk)
+
 main :: IO ()
 main = do
   check "kinds" (unbox (KindBox True))
@@ -92,3 +176,5 @@ main = do
   checkClasses
   checkNumbers
   checkLists
+  checkArrows
+  checkFoldable1

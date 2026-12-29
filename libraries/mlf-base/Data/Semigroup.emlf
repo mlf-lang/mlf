@@ -1,5 +1,4 @@
 -- mlf:syntax mlf-haskell-v1
--- Pointwise function instances await arrow instance heads (M1-D/M3-B).
 module Data.Semigroup
   ( Semigroup (..),
     Dual (..),
@@ -100,6 +99,9 @@ instance (Semigroup a, Semigroup b, Semigroup c) => Semigroup (a, b, c) where
 
 instance Semigroup (Proxy a) where
   _ <> _ = Proxy
+
+instance Semigroup b => Semigroup (a -> b) where
+  f <> g = \x -> f x <> g x
 
 newtype Dual a = Dual { getDual :: a } deriving (Eq, Ord, Show)
 

@@ -1,5 +1,4 @@
 -- mlf:syntax mlf-haskell-v1
--- Pointwise function instances await arrow instance heads (M1-D/M3-B).
 module Data.Monoid
   ( Semigroup (..),
     Monoid (..),
@@ -64,6 +63,9 @@ instance (Monoid a, Monoid b, Monoid c) => Monoid (a, b, c) where
 
 instance Monoid (Proxy a) where
   mempty = Proxy
+
+instance Monoid b => Monoid (a -> b) where
+  mempty = \_ -> mempty
 
 instance Monoid a => Monoid (Dual a) where
   mempty = Dual mempty
