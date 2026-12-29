@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -59,6 +60,92 @@ def check_object(path, fmt=None):
     require(len(data) >= 32, f"truncated Mach-O object in {path}")
     magic, cpu, _, kind = struct.unpack_from("<4I", data, 0)
     require((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 1), f"wrong target or object type in {path}")
+
+
+def object_defined_symbols(data):
+    """Return [(name, is_local, is_code)] for defined symbols in ELF64, Mach-O64, or COFF64."""
+    def cstr(buf, off):
+        end = buf.find(b"\0", off)
+        return (buf[off:] if end < 0 else buf[off:end]).decode("utf-8", errors="replace")
+
+    if data[:4] == b"\x7fELF":
+        e_shoff = struct.unpack_from("<Q", data, 40)[0]
+        e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+        if e_shnum == 0:
+            e_shnum = struct.unpack_from("<Q", data, e_shoff + 32)[0]
+        sections = []
+        for i in range(e_shnum):
+            p = e_shoff + i * e_shentsize
+            sh_type = struct.unpack_from("<I", data, p + 4)[0]
+            sh_flags = struct.unpack_from("<Q", data, p + 8)[0]
+            sh_offset, sh_size = struct.unpack_from("<QQ", data, p + 24)
+            sh_link = struct.unpack_from("<I", data, p + 40)[0]
+            sh_entsize = struct.unpack_from("<Q", data, p + 56)[0]
+            sections.append((sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_entsize))
+        exec_secs = {i for i, sec in enumerate(sections) if i > 0 and (sec[1] & 0x4) != 0}
+        out = []
+        for sh_type, _, sh_offset, sh_size, sh_link, sh_entsize in sections:
+            if sh_type != 2 or sh_entsize == 0:
+                continue
+            str_off = sections[sh_link][2]
+            for off in range(sh_offset, sh_offset + sh_size, sh_entsize):
+                st_name, st_info, _, st_shndx = struct.unpack_from("<IBBH", data, off)
+                if st_shndx == 0 or st_shndx >= 0xff00:
+                    continue
+                out.append((cstr(data, str_off + st_name), (st_info >> 4) == 0, st_shndx in exec_secs))
+        return out
+
+    if data[:4] == b"\xcf\xfa\xed\xfe":
+        ncmds = struct.unpack_from("<I", data, 16)[0]
+        off = 32
+        sec_idx = 0
+        exec_secs = set()
+        symtab = None
+        for _ in range(ncmds):
+            cmd, cmdsize = struct.unpack_from("<II", data, off)
+            if cmd == 0x19:
+                nsects = struct.unpack_from("<I", data, off + 64)[0]
+                for i in range(nsects):
+                    sec_idx += 1
+                    s = off + 72 + i * 80
+                    sectname = data[s : s + 16].rstrip(b"\0")
+                    flags = struct.unpack_from("<I", data, s + 64)[0]
+                    if sectname == b"__text" or (flags & 0x80000000) != 0:
+                        exec_secs.add(sec_idx)
+            elif cmd == 0x2:
+                symtab = struct.unpack_from("<IIII", data, off + 8)
+            off += cmdsize
+        out = []
+        if symtab is not None:
+            symoff, nsyms, stroff, _ = symtab
+            for i in range(nsyms):
+                n_strx, n_type, n_sect = struct.unpack_from("<IBB", data, symoff + i * 16)
+                if (n_type & 0xe0) != 0 or (n_type & 0x0e) != 0x0e:
+                    continue
+                out.append((cstr(data, stroff + n_strx), (n_type & 0x01) == 0, n_sect in exec_secs))
+        return out
+
+    machine, nsecs = struct.unpack_from("<HH", data, 0)
+    require(machine == 0x8664, f"unsupported object format magic={data[:4]!r}")
+    sym_off, nsyms = struct.unpack_from("<II", data, 8)
+    opt_sz = struct.unpack_from("<H", data, 16)[0]
+    exec_secs = set()
+    for i in range(nsecs):
+        chars = struct.unpack_from("<I", data, 20 + opt_sz + i * 40 + 36)[0]
+        if (chars & 0x20000020) != 0:
+            exec_secs.add(i + 1)
+    str_off = sym_off + nsyms * 18
+    out = []
+    i = 0
+    while i < nsyms:
+        p = sym_off + i * 18
+        zero, name_off = struct.unpack_from("<II", data, p)
+        name = cstr(data, str_off + name_off) if zero == 0 else data[p : p + 8].rstrip(b"\0").decode("utf-8", errors="replace")
+        sec_num, _, sclass, naux = struct.unpack_from("<hHBB", data, p + 12)
+        if sec_num > 0:
+            out.append((name, sclass == 3, sec_num in exec_secs))
+        i += 1 + naux
+    return out
 
 
 def mutate_coff64_machine(valid_coff, machine):
@@ -404,6 +491,108 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
     require([x["mode"] for x in result["dependency_modes"] if x["dependency"] == owner] == ["unused"],
             result["dependency_modes"])
     require(not any(item["kind"] == "native crate library" for item in result["builds"]), result["builds"])
+
+    # Isolated boxed/3 libraries still lift anonymous multi-arg export leaves
+    # into local workers (including imported-factory shared-root captures)
+    # while publishing zero direct workers on both backends.
+    lift_base_root = work / "isolated-lift-base"
+    manifest(lift_base_root, "liftbase", library={"modules": {"Base": "Base.emlf"}})
+    (lift_base_root / "Base.emlf").write_text(
+        header + "module Base (step) where\nstep :: Int -> Int\nstep x = x + 1\n"
+    )
+    lift_root = work / "isolated-lift"
+    lift_manifest = manifest(
+        lift_root,
+        "liftdemo",
+        dependencies={"liftbase": {"path": "../isolated-lift-base"}},
+        library={"modules": {"Api": "Api.emlf"}},
+        executables={"demo": {"main": "Main.emlf"}},
+    )
+    (lift_root / "Api.emlf").write_text(
+        header
+        + "module Api (combine5) where\n"
+        + "import Base (step)\n"
+        + "bias :: Int\n"
+        + "bias = step 99\n"
+        + "combine5 :: Int -> Int -> Int -> Int -> Int -> Int\n"
+        + "combine5 a b c d e = bias + a + b + c + d + e\n"
+    )
+    (lift_root / "Main.emlf").write_text(
+        header + "module Main where\nimport Api (combine5)\nmain = printInt (combine5 1 2 3 4 5)\n"
+    )
+    worker_re = re.compile(r"^_?mlf\.worker\.\d+$")
+    for backend in (DIRECT, "llvm"):
+        lift_cache = work / ("isolated-lift-cache-" + backend)
+        lift_dir = work / ("isolated-lift-build-" + backend)
+        run(
+            manager,
+            "--backend=" + backend,
+            "--compiler",
+            emlf,
+            "--manifest",
+            lift_manifest,
+            "--runtime",
+            env["MLF_RUNTIME"],
+            "--clang",
+            clang,
+            "--cache-dir",
+            lift_cache,
+            "--build-dir",
+            lift_dir,
+            "build",
+            "--target",
+            "demo",
+            "--link-mode",
+            "installed",
+            "--crate-layout",
+            "multi",
+            "--schedule",
+            "split",
+            env_override=env,
+        )
+        lift_report = json.loads((lift_dir / "build-report.json").read_bytes())
+        lift_exe = lift_dir / "bin" / ("demo.exe" if os.name == "nt" else "demo")
+        require(lift_report["complete"] and run(lift_exe, env_override=env).splitlines() == [b"115"], (backend, lift_report))
+        lift_final = next(lift_cache / r["key"] for r in lift_report["builds"] if r["kind"] == "executable liftdemo:demo")
+        lift_lib_rows = [r for r in lift_report["builds"] if r["kind"] == "native crate library"]
+        require(len(lift_lib_rows) == 2, (backend, lift_lib_rows))
+        lift_providers = {
+            json.loads((lift_cache / r["key"] / "contract.json").read_bytes())["crate_id"]: lift_cache / r["key"]
+            for r in lift_lib_rows
+        }
+        require(set(lift_providers) == {"liftbase/0.1.0/library", "liftdemo/0.1.0/library"}, (backend, lift_providers))
+        linked_objs = json.loads((lift_final / "native-dependencies.json").read_bytes())["objects"]
+        linked_by_dep = {item["dependency"]: item for item in linked_objs}
+        require(
+            len(linked_objs) == len(linked_by_dep) == 2 and set(linked_by_dep) == set(lift_providers),
+            (backend, linked_objs),
+        )
+        for dep_id, lift_provider in lift_providers.items():
+            lift_contract_path = lift_provider / "contract.json"
+            lift_obj_path = lift_provider / "unit.o"
+            selected = linked_by_dep[dep_id]
+            require(
+                same_path(selected["path"], lift_obj_path)
+                and selected["sha256"] == sha(lift_obj_path)
+                and selected["contract_sha256"] == sha(lift_contract_path),
+                (backend, dep_id, selected),
+            )
+            lift_contract = json.loads(lift_contract_path.read_bytes())
+            require(
+                lift_contract["export_abi"] == "mlf-crate-boxed/3"
+                and "direct_workers" not in lift_contract
+                and "direct_imports" not in lift_contract
+                and not (lift_provider / "unfoldings.mlfu").exists(),
+                (backend, dep_id, lift_contract),
+            )
+            obj_bytes = lift_obj_path.read_bytes()
+            direct_prefix = "mlf_crate_" + lift_contract["identity"] + "_w_"
+            require(direct_prefix.encode() not in obj_bytes, (backend, dep_id, direct_prefix))
+            syms = object_defined_symbols(obj_bytes)
+            require(not any(direct_prefix in name for name, _, _ in syms), (backend, dep_id, syms))
+            if backend == DIRECT:
+                local_workers = [name for name, is_local, is_code in syms if is_local and is_code and worker_re.match(name)]
+                require(len(local_workers) == 1, (backend, dep_id, local_workers, syms))
 
 
 def exercise_module_release(run, emlf, manager, clang, work, env):

@@ -3209,6 +3209,11 @@ joinStrictOrder params rhs =
           _ -> ([], False)
    in L.fst (demand IM.empty rhs)
 
+-- Explicit frame stack for O(1)-stack top-level CLet/CLetRec optimization.
+data TopFrame
+  = TopLet XName RuntimeRep CoreExpr
+  | TopLetRec [(XName, RuntimeRep, CoreExpr)]
+
 -- Full M1 Mini-STG pipeline on a CoreExpr:
 -- Optimize each top-level CLet/CLetRec binding independently, skipping static data trees
 -- and skipping pass 2 whenever simplifyCore #1 made zero rewrites (s1 == s0).
@@ -3230,34 +3235,39 @@ optimizeCore protected expr =
                       else
                         let c2 = contifyCore insideFn JoinPure protected m1
                          in simplifyCoreWith strictReps JoinPure s1 c2
-      optimizeTop s0 term =
+      goDefs s accDefs ds =
+        case ds of
+          [] -> (s, L.reverse accDefs)
+          (n, rep, rhs) : rest ->
+            case optimizeUnit True s rhs of
+              (s1, rhs') -> goDefs s1 ((n, rep, rhs') : accDefs) rest
+      peel s acc term =
         case term of
           CLet n rep rhs body ->
-            case optimizeUnit True s0 rhs of
-              (s1, rhs') ->
-                case optimizeTop s1 body of
-                  (s2, body') ->
-                    case body' of
-                      CCase (CVar v) _ _ _ ->
-                        if X.nameId v == X.nameId n
-                          then simplifyCoreWith strictReps JoinPure s2 (CLet n rep rhs' body')
-                          else (s2, CLet n rep rhs' body')
-                      _ -> (s2, CLet n rep rhs' body')
+            case optimizeUnit True s rhs of
+              (s1, rhs') -> peel s1 (TopLet n rep rhs' : acc) body
           CLetRec defs body ->
-            let goDefs s ds =
-                  case ds of
-                    [] -> (s, [])
-                    (n, rep, rhs) : rest ->
-                      case optimizeUnit True s rhs of
-                        (s1, rhs') ->
-                          case goDefs s1 rest of
-                            (s2, rest') -> (s2, (n, rep, rhs') : rest')
-             in case goDefs s0 defs of
-                  (s1, defs') ->
-                    case optimizeTop s1 body of
-                      (s2, body') -> (s2, CLetRec defs' body')
-          _ -> optimizeUnit False s0 term
-   in L.snd (optimizeTop seed0 expr)
+            case goDefs s [] defs of
+              (s1, defs') -> peel s1 (TopLetRec defs' : acc) body
+          _ ->
+            case optimizeUnit False s term of
+              (s1, body') -> rebuild s1 body' acc
+      rebuild s body' frames =
+        case frames of
+          [] -> (s, body')
+          frame : rest ->
+            case frame of
+              TopLet n rep rhs' ->
+                case body' of
+                  CCase (CVar v) _ _ _ ->
+                    if X.nameId v == X.nameId n
+                      then case simplifyCoreWith strictReps JoinPure s (CLet n rep rhs' body') of
+                        (s2, merged) -> seq s2 (rebuild s2 merged rest)
+                      else rebuild s (CLet n rep rhs' body') rest
+                  _ -> rebuild s (CLet n rep rhs' body') rest
+              TopLetRec defs' ->
+                rebuild s (CLetRec defs' body') rest
+   in L.snd (peel seed0 [] expr)
 
 -- Entry point for optimizing a single worker body (already inside a function).
 optimizeWorkerBodyCore :: IntSet -> Int -> CoreExpr -> (Int, CoreExpr)

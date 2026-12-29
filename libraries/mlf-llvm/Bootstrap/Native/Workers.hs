@@ -582,10 +582,18 @@ exports prefix slots workers entryPrefix =
 -- This avoids keeping all short-lived entry temporaries live forever.
 sharedRoots :: IR.CoreExpr -> Map XName A.WorkerFunction -> IntMap Int
 sharedRoots term workers =
-  let spine found expr = case expr of
-        IR.CLet name _ _ body -> spine (IS.insert (IR.xNameId name) found) body
-        IR.CLetRec defs body -> spine (L.foldlStrict (\set (n, _, _) -> IS.insert (IR.xNameId n) set) found defs) body
-        _ -> found
+  let spine found expr =
+        seq
+          found
+          ( case expr of
+              IR.CLet name _ _ body ->
+                let next = IS.insert (IR.xNameId name) found
+                 in seq next (spine next body)
+              IR.CLetRec defs body ->
+                let next = L.foldlStrict (\set (n, _, _) -> IS.insert (IR.xNameId n) set) found defs
+                 in seq next (spine next body)
+              _ -> found
+          )
       add set f = L.foldlStrict (\acc n -> IS.insert (IR.xNameId n) acc) set (A.captures f)
       captured = L.foldlStrict add IS.empty (M.elems workers)
       shared = IS.intersection (spine IS.empty term) captured

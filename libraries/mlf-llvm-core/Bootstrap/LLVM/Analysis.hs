@@ -628,12 +628,26 @@ letBodyDemands :: Map XName WorkerFunction -> IR.CoreExpr -> LetDemands
 letBodyDemands = letBodyDemandsWith IS.empty M.empty IM.empty
 
 letBodyDemandsWith :: IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> IR.CoreExpr -> LetDemands
-letBodyDemandsWith staticWhnf families direct fs term = case term of
-  IR.CLet binder _ rhs body ->
-    let rest = letBodyDemandsWith staticWhnf families direct fs body
-        entry = case rest of LetDemands demand _ -> demand
-     in LetDemands (bindDemand binder (entryDemandWith staticWhnf families direct fs M.empty rhs) entry) (Just rest)
-  _ -> LetDemands (entryDemandWith staticWhnf families direct fs M.empty term) Nothing
+letBodyDemandsWith staticWhnf families direct fs term =
+  let peel acc expr = case expr of
+        IR.CLet binder _ rhs body -> peel ((binder, rhs) : acc) body
+        _ ->
+          let baseDemand = entryDemandWith staticWhnf families direct fs M.empty expr
+              base = seq baseDemand (LetDemands baseDemand Nothing)
+           in L.foldlStrict
+                ( \rest (binder, rhs) ->
+                    let entry = case rest of LetDemands demand _ -> demand
+                        bound = bindDemand binder (entryDemandWith staticWhnf families direct fs M.empty rhs) entry
+                     in seq bound (LetDemands bound (Just rest))
+                )
+                base
+                acc
+   in case term of
+        IR.CLet binder _ rhs body ->
+          let rest = peel [] body
+              entry = case rest of LetDemands demand _ -> demand
+           in LetDemands (bindDemand binder (entryDemandWith staticWhnf families direct fs M.empty rhs) entry) (Just rest)
+        _ -> LetDemands (entryDemandWith staticWhnf families direct fs M.empty term) Nothing
 
 -- Substitute at the first force. A partial RHS cuts off later forces,
 -- and appendDemand removes repeated names shared with either neighbor.
