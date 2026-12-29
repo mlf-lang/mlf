@@ -1617,6 +1617,81 @@
       "family": "core/typeclasses"
     },
     {
+      "id": "core/typeclasses/class-monadtrans-constrained-lift-on-identityt-and-readert",
+      "name": "class: MonadTrans constrained lift on IdentityT and ReaderT",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-statet-lift-uses-method-local-monad-constraint",
+      "name": "class: StateT lift uses method-local Monad constraint",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-polymorphic-function-calling-constrained-monadtrans-lift",
+      "name": "class: polymorphic function calling constrained MonadTrans lift",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-unsigned-polymorphic-let-calling-constrained-lift-at-distinct-stacks",
+      "name": "class: unsigned polymorphic let calling constrained lift at distinct stacks",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-point-free-constrained-lift-and-eta-reduced-instance",
+      "name": "class: point-free constrained lift and eta-reduced instance",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-method-with-multiple-ordinary-constraints",
+      "name": "class: method with multiple ordinary constraints",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-superclass-projection-from-method-local-constraint",
+      "name": "class: superclass projection from method-local constraint",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-prenex-multi-forall-and-ordinary-method-constraints",
+      "name": "class: prenex multi-forall and ordinary method constraints",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-mixed-hascallstack-and-ordinary-method-constraints",
+      "name": "class: mixed HasCallStack and ordinary method constraints",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-mutually-recursive-classes-via-method-constraints",
+      "name": "class: mutually recursive classes via method constraints",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-ambiguous-method-local-constraint-variable",
+      "name": "class rejection: ambiguous method-local constraint variable",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-class-parameter-only-in-method-constraint",
+      "name": "class rejection: class parameter only in method constraint",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-shadowed-class-parameter-in-constrained-method",
+      "name": "class rejection: shadowed class parameter in constrained method",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-nested-ordinary-constraint-in-method-body",
+      "name": "class rejection: nested ordinary constraint in method body",
+      "family": "core/typeclasses"
+    },
+    {
+      "id": "core/typeclasses/class-rejection-non-prenex-interleaved-ordinary-method-constraints",
+      "name": "class rejection: non-prenex interleaved ordinary method constraints",
+      "family": "core/typeclasses"
+    },
+    {
       "id": "core/do-notation/do-single-expression",
       "name": "do: single expression",
       "family": "core/do-notation"

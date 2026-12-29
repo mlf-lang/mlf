@@ -46,6 +46,24 @@ data List a = Nil | Cons a (List a) deriving (Eq)
 data Box a = Box a
 data Pair a b = Pair a b
 data State s a = State (s -> Pair a s)
+data IdentityT m a = IdentityT (m a)
+data ReaderT r m a = ReaderT (r -> m a)
+data StateT s m a = StateT (s -> m (Pair a s))
+
+class MonadTrans t where
+  lift :: Monad m => m a -> t m a
+
+instance MonadTrans IdentityT where
+  lift = IdentityT
+
+instance MonadTrans (ReaderT r) where
+  lift ma = ReaderT (\\_ -> ma)
+
+instance MonadTrans (StateT s) where
+  lift ma = StateT (\\s -> ma >>= (\\a -> return (Pair a s)))
+
+liftPoly :: forall t m a. (MonadTrans t, Monad m) => m a -> t m a
+liftPoly ma = lift ma
 
 class Score a where
   score :: a -> Int
@@ -115,10 +133,19 @@ main = do
         Box (Box b) -> if b then 1 else 0
       stVal = case runState stepState 5 of
         Pair v s -> v + s
-  printInt (rank2 + adtScore + eqOk + mpOk + stVal)
+  idVal <- case (liftPoly (return 11) :: IdentityT IO Int) of
+    IdentityT io -> io
+  rdVal <- case (liftPoly (return 19) :: ReaderT Int IO Int) of
+    ReaderT run -> run 0
+  stTVal <- case (liftPoly (return 23) :: StateT Int IO Int) of
+    StateT run -> do
+      p <- run 7
+      case p of
+        Pair v s -> return (v + s)
+  printInt (rank2 + adtScore + eqOk + mpOk + stVal + idVal + rdVal + stTVal)
 """
-# Expected: rank2(42) + adtScore(30) + eqOk(1) + mpOk(1) + stVal((5+10+3)+(5+10) = 18+15 = 33) = 107
-RUNTIME_MATRIX_EXPECTED = "107\n"
+# Expected: rank2(42) + adtScore(30) + eqOk(1) + mpOk(1) + stVal(33) + idVal(11) + rdVal(19) + stTVal(23+7=30) = 167
+RUNTIME_MATRIX_EXPECTED = "167\n"
 
 
 def emit_event(events_path, obj):

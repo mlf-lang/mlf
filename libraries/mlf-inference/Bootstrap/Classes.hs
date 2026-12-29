@@ -47,31 +47,231 @@ callStackScopeKey = "$managedCallStack"
 isCallStackPredicate :: SPredicate -> Bool
 isCallStackPredicate (SPredicate name _) = eqString name callStackPredicate
 
+data MethodPrefixFrame
+  = MPForall Flag String SType
+  | MPDicts [SType]
+
+data CanonForallFrame
+  = CFArrowLeft SType
+  | CFArrowRight SType
+  | CFAppLeft SType
+  | CFAppRight SType
+  | CFConArg String [SType] [SType]
+  | CFForalls [(Flag, String, SType)]
+
+isFlexibleBottom :: Flag -> SType -> Bool
+isFlexibleBottom flag bound =
+  case flag of
+    Flexible ->
+      case bound of
+        SBottom -> True
+        SBottomKind _ -> True
+        _ -> False
+    Rigid -> False
+
+-- Order flexible bottom quantifiers within each maximal contiguous `SForall`
+-- cluster to match `Constraint.embedType` + `Elaborate.localBoundOrder`
+-- (left-to-right first-occurrence order in the cluster body). Any shadowed or
+-- unused binders stay outside the live binders in their original order so raw
+-- imported layouts and `methodEvidenceSegments` binder counts remain intact.
+reorderForallCluster :: [(Flag, String, SType)] -> SType -> SType
+reorderForallCluster binders body =
+  let wrapRev bs inner =
+        foldlStrict
+          (\acc (flag, name, bound) -> SForall flag name bound acc)
+          inner
+          bs
+   in case binders of
+        [] -> body
+        [(flag, name, bound)] -> SForall flag name bound body
+        _ ->
+          if all (\(flag, _, bound) -> isFlexibleBottom flag bound) binders
+            then
+              let collect i revIndexed innermost remaining =
+                    case remaining of
+                      [] -> (revIndexed, innermost)
+                      b : rest ->
+                        case b of
+                          (_, name, _) ->
+                            let nextI = i + 1
+                                innermost1 = M.insert compareString name i innermost
+                             in seq nextI (seq innermost1 (collect nextI ((i, b) : revIndexed) innermost1 rest))
+               in case collect 0 [] M.empty binders of
+                    (revIndexed, innermost) ->
+                      let usedOrder = K.freeSTypeNamesInOrder body
+                          liveIndices =
+                            foldlStrict
+                              ( \acc name ->
+                                  case M.lookup compareString name innermost of
+                                    Just idx -> I.insert idx acc
+                                    Nothing -> acc
+                              )
+                              I.empty
+                              usedOrder
+                          revDead =
+                            foldlStrict
+                              (\acc (idx, b) -> if I.member idx liveIndices then acc else b : acc)
+                              []
+                              (reverse revIndexed)
+                          byIndex = IM.fromList revIndexed
+                          revLive =
+                            foldlStrict
+                              ( \acc name ->
+                                  case M.lookup compareString name innermost of
+                                    Just idx ->
+                                      case IM.lookup idx byIndex of
+                                        Just b -> b : acc
+                                        Nothing -> acc
+                                    Nothing -> acc
+                              )
+                              []
+                              usedOrder
+                       in wrapRev revDead (wrapRev revLive body)
+            else wrapRev (reverse binders) body
+
+canonicalizeForallClusters :: SType -> SType
+canonicalizeForallClusters root =
+  let peel revAcc ty =
+        case ty of
+          SForall flag name bound body ->
+            peel ((flag, name, bound) : revAcc) body
+          _ -> (reverse revAcc, ty)
+      down frames ty =
+        case ty of
+          SForall _ _ _ _ ->
+            case peel [] ty of
+              (binders, body) -> down (CFForalls binders : frames) body
+          SArrow a b -> down (CFArrowLeft b : frames) a
+          STypeApp f a -> down (CFAppLeft a : frames) f
+          SCon c args ->
+            case args of
+              [] -> up frames ty
+              firstArg : moreArgs -> down (CFConArg c [] moreArgs : frames) firstArg
+          _ -> up frames ty
+      up frames val =
+        case frames of
+          [] -> val
+          frame : rest ->
+            case frame of
+              CFArrowLeft b -> down (CFArrowRight val : rest) b
+              CFArrowRight a ->
+                let next = SArrow a val
+                 in seq next (up rest next)
+              CFAppLeft a -> down (CFAppRight val : rest) a
+              CFAppRight f ->
+                let next = STypeApp f val
+                 in seq next (up rest next)
+              CFConArg c revArgs remaining ->
+                let revArgs1 = val : revArgs
+                 in case remaining of
+                      [] ->
+                        let next = SCon c (reverse revArgs1)
+                         in seq next (up rest next)
+                      nextArg : moreArgs -> down (CFConArg c revArgs1 moreArgs : rest) nextArg
+              CFForalls binders ->
+                let next = reorderForallCluster binders val
+                 in seq next (up rest next)
+   in down [] root
+
 methodEvidenceType :: SType -> Either String SType
-methodEvidenceType ty =
-  case ty of
-    SForall flag name bound body ->
-      mapEither (SForall flag name bound) (methodEvidenceType body)
-    SQualified predicates body ->
-      do
-        traverseEither
-          ( \(SPredicate name arguments) ->
-              ensure
-                (eqString name callStackPredicate && null arguments)
-                "only managed HasCallStack constraints are supported in class methods"
+methodEvidenceType = methodEvidenceTypeIn M.empty
+
+-- Iterative translation of class method constraints (both managed
+-- `HasCallStack` and prenex ordinary typeclass predicates) into
+-- dictionary-arrow parameters inside the nominal dictionary field / selector.
+methodEvidenceTypeIn :: Map String Info -> SType -> Either String SType
+methodEvidenceTypeIn infos root =
+  let checkBody frames ty =
+        case K.findQualifiedIn ty of
+          Nothing -> Right (canonicalizeForallClusters (rebuild frames ty))
+          Just True -> Left "managed method constraints must occur outside the method body type"
+          Just False -> Left "method constraints must occur outside the method body type"
+      peel seenQual count frames ty =
+        case ty of
+          SForall flag name bound body ->
+            peel seenQual count (MPForall flag name bound : frames) body
+          SQualified predicates body ->
+            case K.addMethodConstraintCount count predicates of
+              Left err -> Left err
+              Right count1 ->
+                let managed = K.isManagedOnlyPreds predicates
+                 in if K.methodGroupAllowed managed seenQual body
+                      then do
+                        K.validateMethodPredicates predicates
+                        dictTypes <- traverseEither (dictionary infos) predicates
+                        let more = MPDicts dictTypes : frames
+                        if managed then peel True count1 more body else checkBody more body
+                      else Left "class constraints must occur at the outside of a type scheme"
+          _ -> checkBody frames ty
+      rebuild frames body =
+        foldlStrict
+          ( \acc frame ->
+              case frame of
+                MPForall flag name bound -> SForall flag name bound acc
+                MPDicts dictTypes -> foldlStrict (\rest d -> SArrow d rest) acc (reverse dictTypes)
           )
-          predicates
-        result <- methodEvidenceType body
-        Right (foldr (\_ rest -> SArrow callStackEvidenceType rest) result predicates)
-    _ -> do
-      ensure
-        (not (qualified ty))
-        "managed method constraints must occur outside the method body type"
-      Right ty
+          body
+          frames
+   in peel False 0 [] root
+
+data MethodEvidenceSegment
+  = MethodEvidenceSegment [SPredicate] SType
+
+-- Walk a validated method and its translation together. Each predicate
+-- consumes exactly one evidence arrow. Only a forall after actual evidence
+-- starts another check, including a final polymorphic result. Empty groups
+-- leave both the pending binders and the current segment intact.
+methodEvidenceSegments :: SType -> SType -> Either String [MethodEvidenceSegment]
+methodEvidenceSegments source translated =
+  let go done start revPreds ty cursor =
+        case ty of
+          SQualified preds body -> consume done start revPreds preds body cursor
+          SForall _ _ _ body ->
+            case cursor of
+              SForall _ _ _ rest ->
+                case revPreds of
+                  [] -> go done start [] body rest
+                  _ ->
+                    let segment = MethodEvidenceSegment (reverse revPreds) start
+                     in go (segment : done) cursor [] body rest
+              _ -> Left "missing forall in translated method type"
+          _ -> Right (reverse (MethodEvidenceSegment (reverse revPreds) start : done))
+      consume done start revPreds preds body cursor =
+        case preds of
+          [] -> go done start revPreds body cursor
+          p : more ->
+            case cursor of
+              SArrow _ rest -> consume done start (p : revPreds) more body rest
+              _ -> Left "missing evidence arrow in translated method type"
+   in go [] translated [] source translated
+
+methodPredicates :: SType -> [SPredicate]
+methodPredicates root =
+  let go revAcc ty =
+        case ty of
+          SForall _ _ _ body -> go revAcc body
+          SQualified predicates body ->
+            let revAcc1 = foldlStrict (\rs p -> p : rs) revAcc predicates
+             in seq revAcc1 (go revAcc1 body)
+          _ -> reverse revAcc
+   in go [] root
 
 -- Preserve the existing class-free MLF path unless managed evidence is used.
 managedType :: SType -> Bool
-managedType = isStackType
+managedType root =
+  let go work =
+        case work of
+          [] -> False
+          ty : rest ->
+            case ty of
+              SQualified predicates body ->
+                any isCallStackPredicate predicates || go (body : rest)
+              SForall _ _ bound body -> go (bound : body : rest)
+              SArrow a b -> go (a : b : rest)
+              STypeApp a b -> go (a : b : rest)
+              SCon _ args -> go (append args rest)
+              _ -> go rest
+   in go [root]
 
 -- An explicit top-level signature without managed call-stack evidence fixes
 -- the exported calling convention: callers cannot observe the body's call
@@ -189,8 +389,18 @@ dictionary infos (SPredicate name arguments) =
     else do
       boundValueShared1 <- lookupInfo infos name
       case boundValueShared1 of
-        Info _ ty _ _ _ ->
+        Info declaration ty _ _ _ ->
           do
+            let parameters = classParameters declaration
+            ensure
+              (length arguments == length parameters)
+              ( "class argument arity mismatch: "
+                  ++ ( name
+                         ++ ( " expects "
+                                ++ (showInt (length parameters) ++ (", got " ++ showInt (length arguments)))
+                            )
+                     )
+              )
             Right (SCon ty arguments)
 
 bottom :: Kind -> SType
@@ -427,7 +637,7 @@ canonicalSourceClassesInWithFunDeps deps inferred importedNames datatypes checke
           ( traverseEither
               ( \declaration ->
                   traverseEither
-                    (\predicate -> do ty <- dictionary infos predicate; field ty; Right ())
+                    (\predicate -> do ty <- dictionary infos predicate; fieldIn infos ty; Right ())
                     (superclasses declaration)
               )
               declarations
@@ -481,24 +691,16 @@ unique label names =
   ensure (length names == S.size (S.fromList compareString names)) ("duplicate " ++ label)
 
 scheme :: SType -> ([(Flag, String, SType)], [SPredicate], SType)
-scheme ty =
-  case ty of
-    SForall flag name bound body ->
-      case scheme body of
-        (variables, predicates, result) ->
-          ((flag, name, bound) : variables, predicates, result)
-    SQualified predicates body -> ([], predicates, body)
-    _ -> ([], [], ty)
+scheme root =
+  let go revVars ty =
+        case ty of
+          SForall flag name bound body -> go ((flag, name, bound) : revVars) body
+          SQualified predicates body -> (reverse revVars, predicates, body)
+          _ -> (reverse revVars, [], ty)
+   in go [] root
 
 qualified :: SType -> Bool
-qualified ty =
-  case ty of
-    SQualified _ _ -> True
-    SForall _ _ a b -> (qualified a || qualified b)
-    SArrow a b -> (qualified a || qualified b)
-    STypeApp a b -> (qualified a || qualified b)
-    SCon _ ts -> any qualified ts
-    _ -> False
+qualified = K.hasQualifiedIn
 
 translateScheme :: DataEnv -> Map String Info -> SType -> Either String SType
 translateScheme = translateSchemeIn True
@@ -536,10 +738,10 @@ translateSchemeIn inferKinds ds infos rawTy =
               traverseEither (checkPredicate ds infos scope) predicates
               args <- traverseEither (dictionary infos) predicates
               let result =
-                    foldr
-                      (\(flag, a, bound) rest -> SForall flag a bound rest)
-                      (foldr SArrow body args)
-                      variables
+                    foldlStrict
+                      (\rest (flag, a, bound) -> SForall flag a bound rest)
+                      (foldlStrict (\rest arg -> SArrow arg rest) body (reverse args))
+                      (reverse variables)
               K.annotationType ds M.empty result
               Right result
 
@@ -579,31 +781,59 @@ checkPredicate ds infos scope (SPredicate name arguments) =
               (eqList eqKind actual (map snd parameters))
               ("class parameter kind mismatch: " ++ name)
 
-field :: SType -> Either String Field
-field ty = do translated <- methodEvidenceType ty; fieldType translated
+fieldIn :: Map String Info -> SType -> Either String Field
+fieldIn infos ty = do translated <- methodEvidenceTypeIn infos ty; fieldType translated
 
+field :: SType -> Either String Field
+field = fieldIn M.empty
+
+data FieldTypeFrame
+  = FTArrowLeft SType
+  | FTArrowRight Field
+  | FTAppLeft SType
+  | FTAppRight Field
+  | FTConArg String [Field] [SType]
+  | FTQuant String Kind
+
+-- Iterative, stack-safe lowering from translated `SType` to nominal `Field`.
 fieldType :: SType -> Either String Field
-fieldType ty =
-  case ty of
-    STVar a -> Right (Parameter a)
-    SArrow a b ->
-      do
-        x <- fieldType a
-        y <- fieldType b
-        Right (Function x y)
-    STypeApp _ _ ->
-      case D.collectSTypeSpine ty [] of
-        (hd, spine) ->
-          do
-            hd' <- fieldType hd
-            spine' <- traverseEither fieldType spine
-            Right (D.applyArrowFieldArgs hd' spine')
-    SCon c args -> mapEither (D.applyFieldCon c) (traverseEither fieldType args)
-    SForall Flexible a SBottom body -> mapEither (Quantified a Star) (fieldType body)
-    SForall Flexible a (SBottomKind k) body -> mapEither (Quantified a k) (fieldType body)
-    _ ->
-      Left
-        "class methods require ordinary forall signatures without bounded or nested class constraints"
+fieldType root =
+  let down frames ty =
+        case ty of
+          STVar a -> up frames (Parameter a)
+          SArrow a b -> down (FTArrowLeft b : frames) a
+          STypeApp f a -> down (FTAppLeft a : frames) f
+          SCon c args ->
+            case args of
+              [] ->
+                let next = D.applyFieldCon c []
+                 in seq next (up frames next)
+              firstArg : moreArgs -> down (FTConArg c [] moreArgs : frames) firstArg
+          SForall Flexible a SBottom body -> down (FTQuant a Star : frames) body
+          SForall Flexible a (SBottomKind k) body -> down (FTQuant a k : frames) body
+          _ ->
+            Left
+              "class methods require ordinary forall signatures without bounded or nested class constraints"
+      up frames val =
+        case frames of
+          [] -> Right val
+          frame : rest ->
+            case frame of
+              FTArrowLeft b -> down (FTArrowRight val : rest) b
+              FTArrowRight x -> up rest (Function x val)
+              FTAppLeft a -> down (FTAppRight val : rest) a
+              FTAppRight x ->
+                let next = D.applyArrowFieldArgs x [val]
+                 in seq next (up rest next)
+              FTConArg c revArgs remaining ->
+                let revArgs1 = val : revArgs
+                 in case remaining of
+                      [] ->
+                        let next = D.applyFieldCon c (reverse revArgs1)
+                         in seq next (up rest next)
+                      nextArg : moreArgs -> down (FTConArg c revArgs1 moreArgs : rest) nextArg
+              FTQuant a k -> up rest (Quantified a k val)
+   in down [] root
 
 -- Standalone whole-program entrypoints infer kinds on raw source headers
 -- before `Surface.lowerSurface` validates datatype declarations.
@@ -1165,16 +1395,22 @@ implicitParameters (SClassDecl name parameters supers methods) =
     )
 
 typeNames :: SType -> [String]
-typeNames ty =
-  case ty of
-    STVar n -> [n]
-    SCon n ts -> n : concatMap typeNames ts
-    SForall _ n a b -> n : append (typeNames a) (typeNames b)
-    SArrow a b -> append (typeNames a) (typeNames b)
-    STypeApp a b -> append (typeNames a) (typeNames b)
-    SQualified ps t ->
-      append (concatMap (\(SPredicate n ts) -> n : concatMap typeNames ts) ps) (typeNames t)
-    _ -> []
+typeNames root =
+  let go revAcc work =
+        case work of
+          [] -> reverse revAcc
+          ty : rest ->
+            case ty of
+              STVar n -> go (n : revAcc) rest
+              SCon n ts -> go (n : revAcc) (append ts rest)
+              SForall _ n a b -> go (n : revAcc) (a : b : rest)
+              SArrow a b -> go revAcc (a : b : rest)
+              STypeApp a b -> go revAcc (a : b : rest)
+              SQualified ps t ->
+                let pushPred (SPredicate n ts) stk = STVar n : append ts stk
+                 in go revAcc (foldr pushPred (t : rest) ps)
+              _ -> go revAcc rest
+   in go [] [root]
 
 separateName config stable prefix =
   case config of
@@ -1407,7 +1643,7 @@ prepareClassesInScopeWith scopeOf deps localFlags newtypes bodyOpt signature con
                 (methodBindings imported False entries)
                 (methodBindings imported True entries)
         let methodEnv = withImportedOverloads conventions externalSchemes baseMethodEnv
-        selectorGroups <- mapM (\entry -> selectorDefinitions infos (snd entry)) entries
+        selectorGroups <- mapFreshStrict (\entry -> selectorDefinitions infos (snd entry)) entries
         let ownedMethods =
               M.fromList
                 Dependency.methodKeyCompare
@@ -1594,7 +1830,12 @@ activeInstanceMask entries checkedInstances names externalSchemes methodEnv gene
       slotClasses i name =
         let fromName = varClasses name
             fromSym = case generation of
-              Just table -> varClasses (Dependency.symbolName (Dependency.generatedSymbols table) i)
+              Just table ->
+                let bySym = varClasses (Dependency.symbolName (Dependency.generatedSymbols table) i)
+                    bySel = case Dependency.selectorEntry table i of
+                      Just (_, cs) -> cs
+                      Nothing -> []
+                 in append bySym bySel
               Nothing -> []
             fromCtx = case context of
               Just (Dependency.ClassContext _ _ read) -> case read i of
@@ -1606,13 +1847,22 @@ activeInstanceMask entries checkedInstances names externalSchemes methodEnv gene
         LexicalRef n -> varClasses n
         DeclRef i n -> slotClasses i n
         LocalRef _ -> []
-      typePredicates ty = case ty of
-        SArrow a b -> append (typePredicates a) (typePredicates b)
-        SCon _ ts -> concatMap typePredicates ts
-        STypeApp a b -> append (typePredicates a) (typePredicates b)
-        SForall _ _ b t -> append (typePredicates b) (typePredicates t)
-        SQualified ps t -> append (concatMap (\(SPredicate c ts) -> c : concatMap typePredicates ts) ps) (typePredicates t)
-        _ -> []
+      typePredicates rootTy =
+        let go revAcc work =
+              case work of
+                [] -> reverse revAcc
+                ty : rest ->
+                  case ty of
+                    SArrow a b -> go revAcc (a : b : rest)
+                    SCon _ ts -> go revAcc (append ts rest)
+                    STypeApp a b -> go revAcc (a : b : rest)
+                    SForall _ _ b t -> go revAcc (b : t : rest)
+                    SQualified ps t ->
+                      let pushPred (acc, stk) (SPredicate c ts) = (c : acc, append ts stk)
+                       in case foldlStrict pushPred (revAcc, t : rest) ps of
+                            (revAcc1, work1) -> go revAcc1 work1
+                    _ -> go revAcc rest
+         in go [] [rootTy]
       annPredicates (SAnnotation _ ty) = typePredicates ty
       maybeAnnPredicates ann = case ann of Nothing -> []; Just a -> annPredicates a
       modePredicates mode = case mode of InferRecursive -> []; CheckRecursive a -> annPredicates a
@@ -2702,7 +2952,7 @@ methodEntries (name, Info declaration _ _ methods _) =
     ( \(method, selector) ->
         let local = case lookup eqString method (classMethods declaration) of
               Nothing -> []
-              Just ty -> case scheme ty of (_, ps, _) -> map (\(SPredicate c _) -> c) ps
+              Just ty -> map (\(SPredicate c _) -> c) (methodPredicates ty)
          in (method, (selector, name : local))
     )
     methods
@@ -2722,10 +2972,10 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
     case boundValueShared6 of
       Info declaration _ ctor _ _ ->
         do
-          givenNames <- mapM (\p -> freshName "givenDictionary") (instanceContext inst)
+          givenNames <- mapFreshStrict (\_ -> freshName "givenDictionary") (instanceContext inst)
           let candidates = addGivens givenNames available
           methodBodies <-
-            mapM
+            mapFreshStrict
               ( \(method, methodType) ->
                   do
                     original <-
@@ -2741,8 +2991,9 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
                             (zip (map fst (classParameters declaration)) (instanceHead inst))
                         )
                         methodType
-                    translatedType <- freshLift (methodEvidenceType expected)
-                    lowerSignedBodyInWithTypeScope
+                    translatedType <- freshLift (methodEvidenceTypeIn infos expected)
+                    segments <- freshLift (methodEvidenceSegments expected translatedType)
+                    lowerSignedBodySegmentsWithTypeScope
                       (M.fromList compareString (instanceVariables inst))
                       (Dependency.nestedScopes valueScopes)
                       ds
@@ -2750,12 +3001,11 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
                       candidates
                       methodEnv
                       original
-                      expected
-                      translatedType
+                      segments
               )
               (classMethods declaration)
           superBodies <-
-            mapM
+            mapFreshStrict
               ( \(SPredicate c _) ->
                   do
                     boundValueShared5 <- freshLift (lookupInfo infos c)
@@ -2768,13 +3018,106 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
           contextTypes <- freshLift (traverseEither (dictionary infos) (instanceContext inst))
           resultType <-
             freshLift (dictionary infos (SPredicate (instanceClass inst) (instanceHead inst)))
-          let ty = quantify (instanceVariables inst) (foldr SArrow resultType contextTypes)
+          let ty =
+                quantify
+                  (instanceVariables inst)
+                  (foldlStrict (\rest arg -> SArrow arg rest) resultType (reverse contextTypes))
           let rhs =
-                foldr
-                  (\n b -> SLam n Nothing b)
-                  (foldl SApp (SConstructor ctor) (append superBodies methodBodies))
-                  givenNames
+                foldlStrict
+                  (\b n -> SLam n Nothing b)
+                  (foldlStrict SApp (SConstructor ctor) (append superBodies methodBodies))
+                  (reverse givenNames)
           freshPure (name, SAnnotation [] ty, rhs)
+
+data MethodPrefixStep
+  = MethodPrefixForall !Flag String SType
+  | MethodPrefixQual [SPredicate]
+
+validateMethodSignature ::
+  DataEnv ->
+  Map String Info ->
+  Map String Kind ->
+  String ->
+  SType ->
+  Either String SType
+validateMethodSignature = validateMethodSignatureWith (\_ -> False, \_ -> False)
+
+validateMethodSignatureWith determined ds infos scope methodName ty =
+  let peel revSteps cur =
+        case cur of
+          SForall flag v bound body -> peel (MethodPrefixForall flag v bound : revSteps) body
+          SQualified preds body -> peel (MethodPrefixQual preds : revSteps) body
+          _ -> (revSteps, cur)
+      annotate revSteps visible annotated =
+        case revSteps of
+          [] -> (visible, annotated)
+          step : rest ->
+            case step of
+              MethodPrefixForall flag v bound ->
+                let visible0 = S.delete compareString v visible
+                    visible1 =
+                      case bound of
+                        SBottom -> visible0
+                        SBottomKind _ -> visible0
+                        _ -> foldlStrict (\s n -> S.insert compareString n s) visible0 (K.freeUnconstrainedBodyNames bound)
+                 in seq visible1 (annotate rest visible1 (Left (flag, v, bound) : annotated))
+              MethodPrefixQual preds ->
+                annotate rest visible (Right (preds, visible) : annotated)
+      checkPred env bodyVarSet pred@(SPredicate cls args) = do
+        checkPredicate ds infos env pred
+        let unreachable =
+              filter
+                (\v -> not (S.member compareString v bodyVarSet || snd determined v))
+                (K.freeSTypeNamesInOrder (SCon "" args))
+        ensure
+          (null unreachable)
+          ( "ambiguous class method: "
+              ++ ( methodName
+                     ++ ( " constraint "
+                            ++ ( cls
+                                   ++ ( " mentions variables unreachable from method type: "
+                                          ++ intercalate ", " unreachable
+                                      )
+                               )
+                        )
+                 )
+          )
+      walk env innerBody steps =
+        case steps of
+          [] -> K.annotationType ds env innerBody
+          step : rest ->
+            case step of
+              Left (_, v, bound) -> do
+                k <-
+                  case bound of
+                    SBottom -> Right Star
+                    SBottomKind kind -> Right kind
+                    _ -> K.kindOf ds env bound
+                let env1 = M.insert compareString v k env
+                 in seq k (seq env1 (walk env1 innerBody rest))
+              Right (preds, bodyVarSet) -> do
+                traverseEither (checkPred env bodyVarSet) preds
+                walk env innerBody rest
+   in case peel [] ty of
+        (revPrefix, innerBody) ->
+          let innerVisible = S.fromList compareString (K.freeUnconstrainedBodyNames innerBody)
+           in case annotate revPrefix innerVisible [] of
+                (outerVisible, forwardSteps) -> do
+                  let missing =
+                        filter
+                          (\v -> not (S.member compareString v outerVisible || fst determined v))
+                          (M.keys scope)
+                  ensure
+                    (null missing)
+                    ( "ambiguous class method: "
+                        ++ ( methodName
+                               ++ (" does not mention class parameters " ++ intercalate ", " missing)
+                           )
+                    )
+                  translated <- methodEvidenceTypeIn infos ty
+                  walk scope innerBody forwardSteps
+                  fieldType translated
+                  Right translated
 
 validateClasses :: DataEnv -> Map String Info -> Either String ()
 validateClasses = validateClassesWith M.empty
@@ -2794,9 +3137,47 @@ projectDeps params deps =
 predicateDeps deps (SPredicate name args) =
   projectDeps (map freeType args) (M.findWithDefault compareString [] name deps)
 
+-- Class and method predicates improve one another. Only the unconstrained
+-- type seeds the closure. A shadowing forall must not inherit the owner's
+-- dependencies, even when both variables have the same spelling. The two
+-- lookups (owner, predicate) are demanded only for missing variables.
+methodDetermination :: Map String [([Int], [Int])] -> SClassDecl -> SType -> (String -> Bool, String -> Bool)
+methodDetermination deps declaration ty =
+  let owner v = "c" ++ v
+      ownerRules = projectDeps (map (\p -> [owner (fst p)]) (classParameters declaration)) (M.findWithDefault compareString [] (className declaration) deps)
+      outer = map owner (K.freeUnconstrainedBodyNames ty)
+      close local rules names =
+        let seeds = append outer names
+            improved = K.withoutNames (funDepClosure (append ownerRules rules) seeds) seeds
+            known = S.fromList compareString improved
+         in (\v -> S.member compareString (owner v) known, \v -> S.member compareString (local v) known)
+      -- Only a single prenex group may contain ordinary predicates. The
+      -- interleaved HasCallStack groups have no arguments or dependencies.
+      walk bound cur =
+        case cur of
+          SForall _ v _ body ->
+            let bound1 = S.insert compareString v bound
+             in seq bound1 (walk bound1 body)
+          SQualified preds body ->
+            if K.isManagedOnlyPreds preds
+              then walk bound body
+              else
+                let local v = if S.member compareString v bound then "m" ++ v else owner v
+                    -- The kind-error callback can see a partially applied class.
+                    rules (SPredicate cls args) =
+                      let positions = M.findWithDefault compareString [] cls deps
+                          arity = length args
+                          valid i = i >= 0 && i < arity
+                       in if all (\(xs, ys) -> all valid xs && all valid ys) positions
+                            then projectDeps (map (\arg -> map local (freeType arg)) args) positions
+                            else []
+                 in close local (concatMap rules preds) (map local (K.freeUnconstrainedBodyNames body))
+          _ -> close owner [] []
+   in if M.null deps then (\_ -> False, \_ -> False) else walk S.empty ty
+
 checkMethodParameters deps declaration scope (name, ty) = do
-  let rules = predicateDeps deps (SPredicate (className declaration) (map (\p -> STVar (fst p)) (classParameters declaration)))
-      missing = K.withoutNames (M.keys scope) (funDepClosure rules (freeType ty))
+  let (determined, _) = methodDetermination deps declaration ty
+      missing = filter (\v -> not (determined v)) (K.withoutNames (M.keys scope) (K.freeUnconstrainedBodyNames ty))
   ensure
     (null missing)
     ( "ambiguous class method: "
@@ -2819,13 +3200,9 @@ validateClassesWith deps ds infos =
               "HasCallStack is not permitted as a superclass"
             traverseEither (checkPredicate ds infos scope) (superclasses declaration)
             traverseEither
-              ( \(name, ty) ->
-                  do
-                    checkMethodParameters deps declaration scope (name, ty)
-                    translated <- methodEvidenceType ty
-                    K.annotationType ds scope translated
-                    field translated
-                    Right ()
+              ( \(name, ty) -> do
+                  _ <- validateMethodSignatureWith (methodDetermination deps declaration ty) ds infos scope name ty
+                  Right ()
               )
               (classMethods declaration)
             Right ()
@@ -2837,7 +3214,7 @@ dictionaryDecl :: Map String Info -> Info -> Either String DataDecl
 dictionaryDecl infos (Info declaration name ctor _ _) =
   do
     supers <- traverseEither (dictionary infos) (superclasses declaration)
-    fields <- traverseEither field (append supers (map snd (classMethods declaration)))
+    fields <- traverseEither (fieldIn infos) (append supers (map snd (classMethods declaration)))
     Right (DataDeclK name (classParameters declaration) [ConstructorDecl ctor fields])
 
 selectorDefinitions :: Map String Info -> Info -> Fresh [(String, SAnnotation, SExpr)]
@@ -2849,7 +3226,7 @@ selectorDefinitions infos (Info declaration dict ctor methods supers) =
             (zip supers superTypes)
             (zip (map snd methods) (map snd (classMethods declaration)))
     let parameters = classParameters declaration
-    mapM
+    mapFreshStrict
       ( \(selected, (name, ty)) ->
           do
             d <- freshName "dictionary"
@@ -2866,7 +3243,7 @@ selectorDefinitions infos (Info declaration dict ctor methods supers) =
                         (SVar d)
                         [SAlternative (SConstructorPattern ctor fields) (SVar value)]
                     )
-            resultType <- freshLift (methodEvidenceType ty)
+            resultType <- freshLift (methodEvidenceTypeIn infos ty)
             let signature =
                   quantify
                     parameters
@@ -5729,23 +6106,31 @@ applyEvidence ::
   SExpr ->
   [String] ->
   Fresh (SExpr, [(String, String)])
-applyEvidence site name scope expression classes =
-  case classes of
-    [] -> freshPure (expression, [])
-    predicate : rest ->
-      if eqString predicate callStackPredicate
-        then do
-          evidence <- callSiteEvidence site name scope
-          applyEvidence site name scope (SApp expression evidence) rest
-        else do
-          wanted <- freshName "wantedDictionary"
-          result <- applyEvidence site name scope (SApp expression (SVar wanted)) rest
-          case result of
-            (body, wants) -> freshPure (body, (wanted, predicate) : wants)
+applyEvidence site name scope initExpr initClasses =
+  Fresh
+    ( \startCount startUsed ->
+        let go expr revWants count used remaining =
+              case remaining of
+                [] -> Right ((expr, reverse revWants), count, used)
+                predicate : rest ->
+                  if eqString predicate callStackPredicate
+                    then case runFreshState (callSiteEvidence site name scope) count used of
+                      Left err -> Left err
+                      Right (evidence, count1, used1) ->
+                        let expr1 = SApp expr evidence
+                         in seq count1 (seq expr1 (go expr1 revWants count1 used1 rest))
+                    else case runFreshState (freshName "wantedDictionary") count used of
+                      Left err -> Left err
+                      Right (wanted, count1, used1) ->
+                        let expr1 = SApp expr (SVar wanted)
+                            revWants1 = (wanted, predicate) : revWants
+                         in seq count1 (seq expr1 (go expr1 revWants1 count1 used1 rest))
+         in go initExpr [] startCount startUsed initClasses
+    )
 
 wantedNames :: [String] -> Fresh [(String, String)]
 wantedNames classes =
-  mapM
+  mapFreshStrict
     ( \c ->
         do
           name <- freshName "wantedDictionary"
@@ -5780,14 +6165,56 @@ lowerSignedBody ::
 lowerSignedBody valueScopes ds infos available =
   lowerSignedBodyIn (Dependency.mapScopes (wantedScope valueScopes) valueScopes) ds infos (wantedScope valueScopes available)
 
+lowerSignedBodyIn ::
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  WantedScope ->
+  Map String (String, [String]) ->
+  SExpr ->
+  SType ->
+  SType ->
+  Fresh SExpr
 lowerSignedBodyIn = lowerSignedBodyInWithTypeScope M.empty
 
+lowerSignedBodyInWithTypeScope ::
+  Map String Kind ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  WantedScope ->
+  Map String (String, [String]) ->
+  SExpr ->
+  SType ->
+  SType ->
+  Fresh SExpr
 lowerSignedBodyInWithTypeScope outerTypeScope valueScopes ds infos available scope expression ty translated =
+  lowerSignedBodySegmentsWithTypeScope
+    outerTypeScope
+    valueScopes
+    ds
+    infos
+    available
+    scope
+    expression
+    [MethodEvidenceSegment (case scheme ty of (_, ps, _) -> ps) translated]
+
+lowerSignedBodySegmentsWithTypeScope ::
+  Map String Kind ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  WantedScope ->
+  Map String (String, [String]) ->
+  SExpr ->
+  [MethodEvidenceSegment] ->
+  Fresh SExpr
+lowerSignedBodySegmentsWithTypeScope outerTypeScope valueScopes ds infos available scope expression segments =
   case expression of
     -- A copied top-level definition keeps its original managed lexical scope.
     -- Peel provenance before installing this definition's own explicit givens.
     SSourceDefinition body ->
-      lowerSignedBodyInWithTypeScope
+      lowerSignedBodySegmentsWithTypeScope
         outerTypeScope
         valueScopes
         ds
@@ -5795,25 +6222,32 @@ lowerSignedBodyInWithTypeScope outerTypeScope valueScopes ds infos available sco
         available
         (M.delete compareString callStackScopeKey scope)
         body
-        ty
-        translated
+        segments
     _ -> do
-      let predicates =
-            case scheme ty of
-              (_, ps, _) -> ps
-      names <- mapM (\p -> freshName "givenDictionary") predicates
-      let ordinary = filter (\(p, _) -> not (isCallStackPredicate p)) (zip predicates names)
+      segBindings <-
+        mapFreshStrict
+          ( \(MethodEvidenceSegment preds segTy) -> do
+              ns <- mapFreshStrict (\_ -> freshName "givenDictionary") preds
+              freshPure (segTy, zip preds ns)
+          )
+          segments
+      let allPairs = concatMap snd segBindings
+          ordinary = filter (\(p, _) -> not (isCallStackPredicate p)) allPairs
           local = addGivens (map snd ordinary) available
           stackScope =
-            foldl
+            foldlStrict
               ( \env (predicate, name) ->
                   if isCallStackPredicate predicate
                     then M.insert compareString callStackScopeKey (name, []) env
                     else env
               )
               scope
-              (zip predicates names)
-          bodyTypeScope = K.extendTypeScope ds outerTypeScope translated
+              allPairs
+          bodyTypeScope =
+            foldlStrict
+              (\acc (segTy, _) -> K.extendTypeScope ds acc segTy)
+              outerTypeScope
+              segBindings
       boundValueShared20 <-
         lowerExprUsingWithTypeScope
           bodyTypeScope
@@ -5831,7 +6265,16 @@ lowerSignedBodyInWithTypeScope outerTypeScope valueScopes ds infos available sco
         (body, wants) ->
           do
             let closed = closePlannedWants infos local wants body
-            freshPure (SChecked translated (foldr (\n b -> SLam n Nothing b) closed names))
+                wrapped =
+                  foldlStrict
+                    ( \inner (segTy, pairs) ->
+                        SChecked
+                          segTy
+                          (foldlStrict (\b (_, n) -> SLam n Nothing b) inner (reverse pairs))
+                    )
+                    closed
+                    (reverse segBindings)
+            freshPure wrapped
 
 -- These wants come from qualifiedParameters after its fresh-name traversal.
 -- An empty plan substitutes no lexical variables and preserves the source.
@@ -5917,74 +6360,181 @@ closeWantedReading nested replacements candidates expression =
         (closeWantedReading nested replacements candidates body)
     _ -> expression
 
+data InstMethodFrame
+  = IMArrowLeft SType
+  | IMArrowRight SType
+  | IMAppLeft SType
+  | IMAppRight SType
+  | IMConArg String [SType] [SType]
+  | IMQualPredArg String [SType] [SType] [SPredicate] [SPredicate] SType
+  | IMQualBody [SPredicate]
+  | IMForallBound Flag String String SType (Map String SType)
+  | IMForallBody Flag String SType (Map String SType)
+
+-- Iterative, capture-avoiding method type instantiation (`O(N log N)` time and
+-- `O(1)` call stack even on wide/deep constrained method signatures).
 instantiateMethod :: Map String SType -> SType -> Fresh SType
-instantiateMethod arguments ty =
-  case ty of
-    STVar n -> freshPure (M.findWithDefault compareString ty n arguments)
-    SForall flag n bound body ->
-      do
-        fresh <-
-          freshAvoid
-            "methodType"
-            (append (concatMap typeNames (M.elems arguments)) (typeNames ty))
-        bound2 <- instantiateMethod arguments bound
-        body2 <- instantiateMethod arguments (substitute n (STVar fresh) body)
-        freshPure (SForall flag fresh bound2 body2)
-    SArrow a b ->
-      do
-        x <- instantiateMethod arguments a
-        y <- instantiateMethod arguments b
-        freshPure (SArrow x y)
-    STypeApp _ _ ->
-      case D.collectSTypeSpine ty [] of
-        (hd, spine) ->
-          do
-            hd' <- instantiateMethod arguments hd
-            spine' <- mapM (instantiateMethod arguments) spine
-            freshPure (D.applyArrowSTypeArgs hd' spine')
-    SCon c types ->
-      do
-        ts <- mapM (instantiateMethod arguments) types
-        freshPure (D.applySTypeCon c ts)
-    SQualified predicates body ->
-      do
-        ps <-
-          mapM
-            ( \(SPredicate c ts) -> do
-                args <- mapM (instantiateMethod arguments) ts
-                freshPure (SPredicate c args)
-            )
-            predicates
-        result <- instantiateMethod arguments body
-        freshPure (SQualified ps result)
-    _ -> freshPure ty
+instantiateMethod arguments root =
+  Fresh
+    ( \startCount startUsed ->
+        let forbidden0 =
+              foldlStrict
+                (\s n -> S.insert compareString n s)
+                (S.fromList compareString (typeNames root))
+                (concatMap typeNames (M.elems arguments))
+            allocFresh count used forbidden =
+              case runFreshState (freshName "methodType") count used of
+                Left err -> Left err
+                Right (name, nextCount, used1) ->
+                  if S.member compareString name forbidden
+                    then seq nextCount (seq used1 (allocFresh nextCount used1 forbidden))
+                    else
+                      let forb1 = S.insert compareString name forbidden
+                       in seq nextCount (seq used1 (seq forb1 (Right (name, nextCount, used1, forb1))))
+            drivePreds env frames count used forb revPreds remaining body =
+              case remaining of
+                [] -> down env (IMQualBody (reverse revPreds) : frames) count used forb body
+                SPredicate c ts : morePreds ->
+                  case ts of
+                    [] -> drivePreds env frames count used forb (SPredicate c [] : revPreds) morePreds body
+                    firstArg : moreArgs ->
+                      down env (IMQualPredArg c [] moreArgs revPreds morePreds body : frames) count used forb firstArg
+            down env frames count used forb ty =
+              case ty of
+                STVar n -> up env frames count used forb (M.findWithDefault compareString ty n env)
+                SForall flag n bound body ->
+                  case allocFresh count used forb of
+                    Left err -> Left err
+                    Right (fresh, count1, used1, forb1) ->
+                      down env (IMForallBound flag n fresh body env : frames) count1 used1 forb1 bound
+                SArrow a b -> down env (IMArrowLeft b : frames) count used forb a
+                STypeApp f a -> down env (IMAppLeft a : frames) count used forb f
+                SCon c types ->
+                  case types of
+                    [] ->
+                      let next = D.applySTypeCon c []
+                       in seq next (up env frames count used forb next)
+                    firstArg : moreArgs ->
+                      down env (IMConArg c [] moreArgs : frames) count used forb firstArg
+                SQualified predicates body ->
+                  drivePreds env frames count used forb [] predicates body
+                _ -> up env frames count used forb ty
+            up env frames count used forb val =
+              case frames of
+                [] -> Right (val, count, used)
+                frame : rest ->
+                  case frame of
+                    IMArrowLeft b -> down env (IMArrowRight val : rest) count used forb b
+                    IMArrowRight x -> up env rest count used forb (SArrow x val)
+                    IMAppLeft a -> down env (IMAppRight val : rest) count used forb a
+                    IMAppRight x ->
+                      let next = D.applyArrowSTypeArgs x [val]
+                       in seq next (up env rest count used forb next)
+                    IMConArg c revArgs remaining ->
+                      let revArgs1 = val : revArgs
+                       in case remaining of
+                            [] ->
+                              let next = D.applySTypeCon c (reverse revArgs1)
+                               in seq next (up env rest count used forb next)
+                            nextArg : moreArgs ->
+                              down env (IMConArg c revArgs1 moreArgs : rest) count used forb nextArg
+                    IMQualPredArg c revArgs moreArgs revPreds morePreds body ->
+                      let revArgs1 = val : revArgs
+                       in case moreArgs of
+                            [] -> drivePreds env rest count used forb (SPredicate c (reverse revArgs1) : revPreds) morePreds body
+                            nextArg : restArgs ->
+                              down env (IMQualPredArg c revArgs1 restArgs revPreds morePreds body : rest) count used forb nextArg
+                    IMQualBody ps -> up env rest count used forb (SQualified ps val)
+                    IMForallBound flag n fresh body oldEnv ->
+                      let env1 = M.insert compareString n (STVar fresh) oldEnv
+                       in seq env1 (down env1 (IMForallBody flag fresh val oldEnv : rest) count used forb body)
+                    IMForallBody flag fresh bound2 oldEnv ->
+                      up oldEnv rest count used forb (SForall flag fresh bound2 val)
+         in down arguments [] startCount startUsed forbidden0 root
+    )
 
 freshAvoid :: String -> [String] -> Fresh String
 freshAvoid prefix forbidden =
-  do
-    name <- freshName prefix
-    if elem eqString name forbidden then freshAvoid prefix forbidden else freshPure name
+  let forbiddenSet = S.fromList compareString forbidden
+   in Fresh
+        ( \startCount startUsed ->
+            let loop count used =
+                  case runFreshState (freshName prefix) count used of
+                    Left err -> Left err
+                    Right (name, nextCount, used1) ->
+                      if S.member compareString name forbiddenSet
+                        then seq nextCount (seq used1 (loop nextCount used1))
+                        else Right (name, nextCount, used1)
+             in loop startCount startUsed
+        )
 
+data SubSTypeFrame
+  = SubArrowLeft SType
+  | SubArrowRight SType
+  | SubAppLeft SType
+  | SubAppRight SType
+  | SubConArg String [SType] [SType]
+  | SubQualPredArg String [SType] [SType] [SPredicate] [SPredicate] SType
+  | SubQualBody [SPredicate]
+  | SubForallBound Flag String SType
+  | SubForallBody Flag String SType
+
+-- Iterative, 2 MiB stack-safe `SType` variable substitution.
 substitute :: String -> SType -> SType -> SType
-substitute name replacement ty =
-  case ty of
-    STVar a -> if eqString name a then replacement else ty
-    SForall flag a bound body ->
-      SForall
-        flag
-        a
-        (substitute name replacement bound)
-        (if eqString a name then body else substitute name replacement body)
-    SArrow a b -> SArrow (substitute name replacement a) (substitute name replacement b)
-    STypeApp _ _ ->
-      case D.collectSTypeSpine ty [] of
-        (hd, spine) -> D.applyArrowSTypeArgs (substitute name replacement hd) (map (substitute name replacement) spine)
-    SCon c types -> D.applySTypeCon c (map (substitute name replacement) types)
-    SQualified predicates body ->
-      SQualified
-        (map (\(SPredicate c ts) -> SPredicate c (map (substitute name replacement) ts)) predicates)
-        (substitute name replacement body)
-    _ -> ty
+substitute name replacement root =
+  let drivePreds frames revPreds remaining body =
+        case remaining of
+          [] -> down (SubQualBody (reverse revPreds) : frames) body
+          SPredicate c ts : morePreds ->
+            case ts of
+              [] -> drivePreds frames (SPredicate c [] : revPreds) morePreds body
+              firstArg : moreArgs ->
+                down (SubQualPredArg c [] moreArgs revPreds morePreds body : frames) firstArg
+      down frames ty =
+        case ty of
+          STVar a -> up frames (if eqString name a then replacement else ty)
+          SForall flag a bound body -> down (SubForallBound flag a body : frames) bound
+          SArrow a b -> down (SubArrowLeft b : frames) a
+          STypeApp f a -> down (SubAppLeft a : frames) f
+          SCon c types ->
+            case types of
+              [] ->
+                let next = D.applySTypeCon c []
+                 in seq next (up frames next)
+              firstArg : moreArgs -> down (SubConArg c [] moreArgs : frames) firstArg
+          SQualified predicates body -> drivePreds frames [] predicates body
+          _ -> up frames ty
+      up frames val =
+        case frames of
+          [] -> val
+          frame : rest ->
+            case frame of
+              SubArrowLeft b -> down (SubArrowRight val : rest) b
+              SubArrowRight x -> up rest (SArrow x val)
+              SubAppLeft a -> down (SubAppRight val : rest) a
+              SubAppRight x ->
+                let next = D.applyArrowSTypeArgs x [val]
+                 in seq next (up rest next)
+              SubConArg c revArgs remaining ->
+                let revArgs1 = val : revArgs
+                 in case remaining of
+                      [] ->
+                        let next = D.applySTypeCon c (reverse revArgs1)
+                         in seq next (up rest next)
+                      nextArg : moreArgs -> down (SubConArg c revArgs1 moreArgs : rest) nextArg
+              SubQualPredArg c revArgs moreArgs revPreds morePreds body ->
+                let revArgs1 = val : revArgs
+                 in case moreArgs of
+                      [] -> drivePreds rest (SPredicate c (reverse revArgs1) : revPreds) morePreds body
+                      nextArg : restArgs ->
+                        down (SubQualPredArg c revArgs1 restArgs revPreds morePreds body : rest) nextArg
+              SubQualBody ps -> up rest (SQualified ps val)
+              SubForallBound flag a body ->
+                if eqString a name
+                  then up rest (SForall flag a val body)
+                  else down (SubForallBody flag a val : rest) body
+              SubForallBody flag a bound2 -> up rest (SForall flag a bound2 val)
+   in down [] root
 
 prettyQualified :: Map String String -> XType -> String
 prettyQualified names ty =
