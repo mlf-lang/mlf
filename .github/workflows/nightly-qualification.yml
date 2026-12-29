@@ -18,7 +18,7 @@ jobs:
       source: ${{ github.sha }}
       build_packages: false
   ncg-x86_64-m3-m4-full:
-    name: Nightly Linux x86_64 NCG M3/M4 (full 26/26 + 7-stage)
+    name: Nightly Linux x86_64 NCG M3/M4 (full 28/28 + 7-stage)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -46,7 +46,7 @@ jobs:
           . tools/release/native-environment.sh
           jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
-      - name: Qualify full Linux x86_64 NCG M3 (26/26) and M4 (7-stage)
+      - name: Qualify full Linux x86_64 NCG M3 (28/28) and M4 (7-stage)
         run: |
           set -euo pipefail
           . tools/release/native-environment.sh
@@ -66,17 +66,17 @@ jobs:
           jq -e '
             .complete == true
             and .mode == "full"
-            and .m3.expected_combinations == 26
-            and .m3.combinations_verified == 26
-            and (.m3.cases | type == "array" and length == 26)
+            and .m3.expected_combinations == 28
+            and .m3.combinations_verified == 28
+            and (.m3.cases | type == "array" and length == 28)
             and (.m3.cases | all(
               (.label | type == "string" and length > 0)
               and (.link_key | type == "string" and length > 0)
               and (.binary_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
             ))
-            and ((.m3.cases | map(.label) | unique | length) == 26)
-            and ((.m3.cases | map(.root_backend) | map(select(. == "llvm")) | length) == 13)
-            and ((.m3.cases | map(.root_backend) | map(select(. == "mlf-ncg")) | length) == 13)
+            and ((.m3.cases | map(.label) | unique | length) == 28)
+            and ((.m3.cases | map(.root_backend) | map(select(. == "llvm")) | length) == 14)
+            and ((.m3.cases | map(.root_backend) | map(select(. == "mlf-ncg")) | length) == 14)
             and .m3.expected_warm_reruns == 4
             and (.m3.warm_reruns | type == "array" and length == 4)
             and ((.m3.warm_reruns | map(.label) | unique | length) == 4)

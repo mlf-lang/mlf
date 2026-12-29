@@ -3,6 +3,9 @@
   "name": "mlf-package-core",
   "version": "0.3.0",
   "dependencies": {
+    "mlf-artifacts": {
+      "path": "../mlf-artifacts"
+    },
     "mlf-crates": {
       "path": "../mlf-crates"
     },

@@ -4,6 +4,7 @@
   "frontend_semantics": "mlf-frontend/shared-haskell-v1/17",
   "primitive_abi": "mlf-primitive-158-v14",
   "source_roots": [
+    "libraries/mlf-artifacts",
     "libraries/mlf-async",
     "libraries/mlf-crates",
     "libraries/mlf-developer-tools",
@@ -52,52 +53,52 @@
     },
     {
       "module": "Bootstrap.ArtifactAdmission",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactAdmission.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactAdmission.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactDeclarations",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactDeclarations.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactDeclarations.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactFinal",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactFinal.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactFinal.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactGraph",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactGraph.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactGraph.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactGroups",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactGroups.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactGroups.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactIndex",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactIndex.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactIndex.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactManifest",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactManifest.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactManifest.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactOwners",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactOwners.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactOwners.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactPair",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactPair.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactPair.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactReader",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactReader.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactReader.hs",
       "role": "implementation"
     },
     {
@@ -112,12 +113,12 @@
     },
     {
       "module": "Bootstrap.ArtifactTerms",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactTerms.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactTerms.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.ArtifactTypes",
-      "path": "libraries/mlf-sessions/Bootstrap/ArtifactTypes.hs",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactTypes.hs",
       "role": "implementation"
     },
     {

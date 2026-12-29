@@ -101,14 +101,17 @@ not establish a faster default or claim a measured speedup.
 The compiler libraries retain the `Bootstrap.*` module names across
 `mlf-foundation`, `mlf-language-core`, `mlf-frontend`, `mlf-xmlf`,
 `mlf-inference`, `mlf-interpreter`, `mlf-llvm-core`, `mlf-llvm`, `mlf-crates`,
-and `mlf-sessions`. The LLVM emitter (`Bootstrap.LLVM` and its submodules)
+`mlf-artifacts`, and `mlf-sessions`. The LLVM emitter (`Bootstrap.LLVM` and its submodules)
 and `Bootstrap.Native.Prepare` live in `mlf-llvm-core`. The native code
 generator remains in `mlf-llvm` and depends on that library. Targets that
 import modules from both libraries must select both directly.
 `mlf-crates` contains the modules needed to build the builtin prelude.
-Targets that import `Bootstrap.Compiler`, `Bootstrap.CrateSession` or the
-artifact graph must select `mlf-sessions` directly. Targets that also import
-modules such as `Bootstrap.CrateArtifact` need both libraries.
+`mlf-artifacts` depends on `mlf-crates` and owns the checked artifact readers,
+writers and admission checks, including `Bootstrap.ArtifactGraph`.
+`Bootstrap.Compiler` and `Bootstrap.CrateSession` remain in `mlf-sessions`.
+Select each library whose modules the target imports directly. For example,
+a target importing both `Bootstrap.ArtifactPair` and `Bootstrap.CrateSession`
+needs both `mlf-artifacts` and `mlf-sessions`.
 `Package.*` modules live in `mlf-package-core` and `mlf-developer-tools`.
 Each library declares its direct dependencies and contains its own sources.
 Only the root `emlf` target selects [`mlf-compiler-image`](../bootstrap/MLF/mlf-package.json).
