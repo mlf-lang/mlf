@@ -406,6 +406,132 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
     require(not any(item["kind"] == "native crate library" for item in result["builds"]), result["builds"])
 
 
+def exercise_module_release(run, emlf, manager, clang, work, env):
+    producer, store = work / "producer", work / "release-store"
+    producer.mkdir()
+    store.mkdir(mode=0o700)
+    env = dict(env, MLF_CHECKED_STORE=store.resolve().as_posix(), MLF_INCREMENTAL="1")
+    header = "-- mlf:syntax mlf-haskell-v1\n"
+    tools = [manager, "--compiler", emlf, "--runtime", env["MLF_RUNTIME"], "--clang", clang]
+
+    def library(name, imports, expression):
+        root = producer / name.lower()
+        source = name + ".emlf"
+        spec = manifest(root, name.lower(), library={"modules": {name: source}},
+                        dependencies={i.lower(): {"path": "../" + i.lower()} for i in imports})
+        lines = "".join("import qualified " + i + "\n" for i in imports)
+        (root / source).write_text(header + f"module {name} (n) where\n{lines}n :: Int\nn = {expression}\n")
+        return spec
+
+    library("Leaf", [], "20")
+    library("Blue", ["Leaf"], "Leaf.n + 1")
+    library("Gold", ["Leaf"], "Leaf.n + 1")
+    spec = library("Top", ["Blue", "Gold"], "Blue.n + Gold.n")
+    bundle, moved = producer / "out", work / "relocated package"
+    export = [*tools, "--manifest", spec, "--build-dir", producer / "build",
+              "--cache-dir", producer / "cache", "release", bundle, "--link-mode", "installed"]
+    run(*export, env_override=env)
+    pin = sha(bundle / "release.json")
+    run(*export, error=b"occupied module release destination", env_override=env)
+    shutil.copytree(bundle, moved)
+    shutil.rmtree(producer)
+    release = json.loads((moved / "release.json").read_bytes())
+    require(release["format"] == 2 and release["compiler_sha256"] == sha(emlf), release)
+    rows = release["crates"]
+    require(len(rows) == 5 and release["root"] == rows[-1]["key"], rows)
+    names = {}
+    for row in rows:
+        key = row["key"]
+        prefix = moved / "crates" / key
+        require(key == sha(prefix / "unit.mlfci") + sha(prefix / "unit.mlfco"), row)
+        require(all(k in names for k in row["direct"]), row)
+        require(row["builtin"] == (rows[0]["key"] if names else ""), row)
+        names[key] = row["identity"].split("/")[0]
+    require([names[k] for k in rows[-1]["direct"]] == ["blue", "gold"], names)
+
+    # These declarations have the same deduplicated graph as the original.
+    # Packing must check the declared roles before merging any visits.
+    document = moved / "release.json"
+    original = document.read_bytes()
+    builtin = rows[0]["key"]
+    imports = rows[-1]["direct"]
+    for index, direct, implicit, error in [
+        (1, [builtin], "", b"artifact implicit builtin"),
+        (1, [builtin], builtin, b"invalid direct module providers"),
+        (-1, imports + imports[:1], builtin, b"invalid direct module providers"),
+    ]:
+        changed = json.loads(original)
+        changed["crates"][index].update(direct=direct, builtin=implicit)
+        document.write_text(json.dumps(changed) + "\n")
+        rejected = work / "invalid.mlfr"
+        run(manager, "pack", moved, rejected, error=error, env_override=env)
+        require(not rejected.exists(), "invalid release was packed")
+    document.write_bytes(original)
+
+    # Even a lock or a newly created parent would invalidate this bundle.
+    for output in (moved / "top.mlfr", moved / "new" / "dir" / "top.mlfr"):
+        run(manager, "pack", moved, output, error=b"outside the module bundle", env_override=env)
+        require({p.name for p in moved.iterdir()} == {"crates", "release.json"}, output)
+
+    app = work / "consumer"
+    dependency = {"release": "../" + moved.name, "sha256": pin}
+    request = manifest(app, "client", dependencies={"top": dependency},
+                       executables={"demo": {"main": "Main.emlf"},
+                                    "alone": {"main": "Alone.emlf", "dependencies": []}})
+    (app / "Main.emlf").write_text(header + "module Main where\nimport Top (n)\nmain = printInt n\n")
+    (app / "Alone.emlf").write_text(header + "module Main where\nmain = printInt 42\n")
+
+    # Plain checks still require sources, but only for the selected target.
+    checked = work / "check-alone"
+    check = [*tools, "--manifest", request, "--cache-dir", work / "check-cache"]
+    run(*check, "--build-dir", checked, "check", "--target", "alone", env_override=env)
+    result = json.loads((checked / "build-report.json").read_bytes())
+    require(result["complete"] and [r["crate"] for r in result["module_checks"]] ==
+            ["client/0.1.0/target-e-alone"], result)
+    run(*check, "--build-dir", work / "check-selected", "check", "--target", "demo",
+        error=b"module checks require source dependencies", env_override=env)
+
+    def consume(label, cache, schedule, *options, error=None):
+        dest = work / label
+        run(*tools, "--manifest", request, "--jobs", "1", "--backend=" + DIRECT,
+            "--build-dir", dest, "--cache-dir", cache, *options, "build", "--target", "demo",
+            "--link-mode", "installed", "--schedule", schedule, error=error, env_override=env)
+        exe = dest / "bin" / ("demo.exe" if os.name == "nt" else "demo")
+        if error is not None:
+            require(not exe.exists(), label)
+            return
+        report = json.loads((dest / "build-report.json").read_bytes())
+        require(report["complete"] and run(exe, env_override=env).splitlines() == [b"42"], label)
+        require([r["release"] for r in report["releases"]] == [pin], report["releases"])
+        require(len(report["module_checks"]) == 1, report["module_checks"])
+        require(sum(r["kind"] == "native crate library" for r in report["builds"]) == 4, label)
+
+    cache = work / "consumer-cache"
+    consume("relocated", cache, "split")
+    interface = moved / "crates" / rows[1]["key"] / "unit.mlfci"
+    original = interface.read_bytes()
+    interface.write_bytes(original[:-1])
+    consume("invalid-interface", cache, "split", error=b"installed artifact pin")
+    interface.write_bytes(original)
+    consume("recovered", cache, "fused")
+
+    asset = work / "top.mlfr"
+    pins = json.loads(run(manager, "pack", moved, asset, env_override=env))
+    require(pins == {"sha256": pin, "asset_sha256": sha(asset)}, pins)
+    offline = work / "offline-cache"
+    download = offline / ".downloads" / pins["asset_sha256"]
+    download.mkdir(parents=True)
+    shutil.copyfile(asset, download / "package.mlfr")
+    shutil.rmtree(moved)
+    spec = json.loads(request.read_bytes())
+    source = {"repository": "example/fixture", "tag": "v0.1.0", "asset": asset.name}
+    spec["dependencies"]["top"] = dict(github=source, **pins)
+    request.write_text(json.dumps(spec) + "\n")
+    consume("extracted", offline, "split", "--offline")
+    require(sha(download / "bundle" / "release.json") == pin, pins)
+    require(not list(store.iterdir()), "module releases must leave the private store empty")
+
+
 def check_scheduled_source(run, emlf, manager, clang, work, env):
     # Change a later input while the first library checks, then restore it
     # in the executable job. A final workspace check alone would miss this.
@@ -464,6 +590,7 @@ def exercise(tools, work):
 
     exercise_module_checks(run, emlf, manager, clang, work, env)
     exercise_installed_build(run, emlf, manager, clang, work, env)
+    exercise_module_release(run, emlf, manager, clang, work, env)
     if os.name == "posix":
         check_scheduled_source(run, emlf, manager, clang, work / "scheduled-inputs", env)
 

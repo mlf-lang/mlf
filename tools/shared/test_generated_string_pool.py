@@ -28,6 +28,15 @@ parseLibrary = ('"', '\\'', "雪", "雪");'''
         self.assertEqual((proof['bindings'], proof['references']), (3, 6))
         self.assertEqual(P['pool'](result)[0], result)
 
+    def test_checked_module_registry(self):
+        raw = source('libraries = ["x", "x"]; moduleLibrary = Nothing;').replace(
+            P['MODULE'], 'module MLF.PreparedLibraryData (libraries, parseLibrary, moduleLibrary) where {')
+        result, proof = P['pool'](raw)
+        self.assertEqual(proof['references'], 2)
+        self.assertIn('moduleLibrary = Nothing;', result)
+        with self.assertRaisesRegex(ValueError, 'not the compiler-owned'):
+            P['pool'](raw.replace('moduleLibrary) where', 'other) where'))
+
     def test_existing_names_are_not_captured(self):
         raw = source('mlfPreparedString0 = 7; foo\' = 8; libraries = ["x", "x"];')
         result, _ = P['pool'](raw)

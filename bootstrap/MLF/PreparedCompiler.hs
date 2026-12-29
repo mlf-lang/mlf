@@ -104,6 +104,7 @@ import qualified Package.DependencyMode as Mode
 import qualified Package.Json as Json
 import qualified Package.NativeArtifact as NativeArtifact
 import qualified Package.OS as OS
+import qualified Package.Release as Release
 
 -- Installation is an authenticated provider store. Its libraries use the
 -- same boxed crate contracts and factory emitter as package dependencies.
@@ -920,6 +921,68 @@ dependencyModes graph (CompiledRoot root dependencies admission input interfaces
                   else []
    in append (concatMap choose interfaces) (sourceRows input sourceReason)
 
+-- A prepared module release has its own checked-IR registration. Never
+-- offer its transient implementation inventories to the source compiler
+-- or to the legacy native installation. The directory moves with emlf;
+-- lexical paths in the registered source program do not move with it.
+preparedModulePlan mode graph = case (mode, LibraryData.moduleLibrary) of
+  (ImplicitPrelude, Just (pin, producer, owners, sources)) -> do
+    let entries = Modules.loadedEntries graph
+        match (name, path, expected) =
+          let same entry =
+                let src = Modules.loadedSource entry
+                 in eqString name (Modules.moduleIdentity src) && eqString path (Modules.sourcePath src)
+           in case find same entries of
+                Nothing -> ioReturn Nothing
+                Just entry -> do
+                  let text = Modules.loadedText entry
+                  actual <- ioBind (byteArrayFromString text) byteArrayDigest
+                  ioReturn
+                    ( if eqString expected actual
+                        then Just (Libraries.LibrarySource name path text actual (Modules.sourceSyntax (Modules.loadedSource entry)))
+                        else Nothing
+                    )
+    matches <- mapM match sources
+    let selected = catMaybes matches
+        root = Modules.moduleIdentity (last (Modules.loadedSources graph))
+    if null selected || length selected /= length sources || any (\entry -> eqString root (Libraries.sourceName entry)) selected
+      then ioReturn Nothing
+      else do
+        loaded <- OS.catchAnyFatal (readPreparedModules pin producer owners selected graph)
+        ioReturn (Just (case loaded of
+          Left (OS.FatalError message) -> Left (CompileError Verification message)
+          Left (OS.RawIOError _) -> Left (CompileError Verification "cannot read prepared module release")
+          Right plan -> plan))
+  _ -> ioReturn Nothing
+
+readPreparedModules pin producer owners sources graph = do
+  executable <- getExecutablePath
+  let directory = OS.join (OS.parent executable) "prepared-modules"
+      witness () = mapOptional fst cratePrelude
+  Release.ModuleSnapshot _ inputs views rows <- Release.readModuleRelease witness directory pin producer False
+  let record (pair@(Release.ModulePair _ _ _ digest), (path, _, object)) = do
+        let owner = Artifact.crateId (Artifact.objectInterface object)
+        OS.require
+          (eqString owner (Release.pairIdentity pair) && eqString path (Release.pairPath pair))
+          "prepared module provider mismatch"
+        ioReturn (Libraries.LibraryObject (Release.pairHeader pair) digest object)
+  OS.require
+    (eqList eqString (map Release.pairIdentity inputs) owners && length inputs == length rows)
+    "prepared module inventory mismatch"
+  recorded <- mapM record (zip inputs rows)
+  raw <- Libraries.prepareFresh pin ImplicitPrelude sources recorded >>= Release.checked
+  let available = map (\(_, _, object) -> object) rows
+      same (view, (_, full)) =
+        eqString (Artifact.crateId view) (Artifact.crateId full)
+          && eqString (Artifact.semanticFingerprint view) (Artifact.semanticFingerprint full)
+  ioReturn (do
+    (own, selected) <- Libraries.nativeCrateInputsUsing LibraryData.parseLibrary raw ImplicitPrelude graph
+    let matched = zip views selected
+    Core.atPhase Verification
+      (ensure (length views == length selected && all same matched) "prepared module selection changed")
+    let metadata = map (\(view, (label, _)) -> (label, view)) matched
+    Right (RootPlan (ModuleSources own) metadata (CheckedObjects available) (Right raw)))
+
 compileLoadedSource ::
   forall a.
   (Mode.Decision -> IO ()) ->
@@ -956,26 +1019,35 @@ compileLoadedSource report source mode paths installed graph use =
             next err = case remaining of [] -> ioReturn (Left err); _ : rest -> attempt rest err
          in case sourcePlan mode graph selection of
               Left err -> next err
-              Right (RootPlan input interfaces dependencies admission) -> do
+              Right plan@(RootPlan _ interfaces _ _) -> do
                 storage <- sourceStorage source mode paths defaults graph interfaces
-                compiled <- case input of
-                  ModuleSources sources -> SourceCrate.compile storage mode sources interfaces
-                  PreparedScript script witness ->
-                    SourceCrate.compileScriptWith
-                      storage
-                      script
-                      interfaces
-                      (lowerPreparedScript (Modules.sourceSyntax script) mode witness)
-                case compiled of
-                  Left err -> case (err, remaining) of
-                    (CompileError Verification _, _ : _) -> next err
-                    _ -> do mapM_ report (sourceRows input "no admitted dependency artifact"); ioReturn (Left err)
-                  Right root -> do
-                    used <- use (CompiledRoot root dependencies admission input interfaces)
-                    case used of
-                      Left err -> next err
-                      Right (result, rows) -> do mapM_ report rows; ioReturn (Right result)
-   in attempt candidates (CompileError Verification "no installed checked library")
+                run storage remaining next plan
+      run storage remaining next (RootPlan input interfaces dependencies admission) = do
+        compiled <- case input of
+          ModuleSources sources -> SourceCrate.compile storage mode sources interfaces
+          PreparedScript script witness ->
+            SourceCrate.compileScriptWith
+              storage
+              script
+              interfaces
+              (lowerPreparedScript (Modules.sourceSyntax script) mode witness)
+        case compiled of
+          Left err -> case (err, remaining) of
+            (CompileError Verification _, _ : _) -> next err
+            _ -> do mapM_ report (sourceRows input "no admitted dependency artifact"); ioReturn (Left err)
+          Right root -> do
+            used <- use (CompiledRoot root dependencies admission input interfaces)
+            case used of
+              Left err -> next err
+              Right (result, rows) -> do mapM_ report rows; ioReturn (Right result)
+   in do
+        registered <- case installed of
+          Nothing -> preparedModulePlan mode graph
+          Just _ -> ioReturn Nothing
+        case registered of
+          Nothing -> attempt candidates (CompileError Verification "no installed checked library")
+          Just (Left err) -> ioReturn (Left err)
+          Just (Right plan) -> run Session.MemoryQueries [] (\err -> ioReturn (Left err)) plan
 
 compileFileWithPrelude mode paths file = compileSource mode paths (SourceFile file)
 

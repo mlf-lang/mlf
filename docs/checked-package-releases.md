@@ -10,9 +10,8 @@ An unchanged imported crate is reused from a verified local store.
 This is a package-manager extension to the existing `.mlfci` / `.mlfco`
 boundary. It preserves independent xMLF checking and does not change inference,
 the compiler's artifact wire formats, or the whole-program LLVM optimizer.
-Native compilation still consumes the complete linked target. A later native
-library format would need explicit exported symbols, closure/constructor and
-runtime ABI contracts, target compatibility, and an optimization policy.
+The consumer builds any native library code locally for the selected
+toolchain and target. The release contains only checked files.
 
 ## User interface
 
@@ -51,6 +50,43 @@ dependency is the explicit fallback. `plan` and `lock` inspect the bundle withou
 executing a compiler. `--locked` pins the bundle inventory as well as source
 dependencies. Native tests and `run` retain their existing behavior.
 
+## Module releases
+
+Select the module path on both sides. Use the same compiler binary for
+export and import. Start with a fresh destination outside the build and
+cache directories.
+
+```sh
+mlfpkg --manifest greeting/mlf-package.json --compiler /tools/emlf release ./bundle --link-mode installed
+mlfpkg pack ./bundle ./greeting.mlfr
+```
+
+Use the printed `sha256` to pin `bundle/release.json` in the consumer's
+`release` dependency, or use both printed digests for a GitHub asset.
+For example, from the consumer directory run
+
+```sh
+mlfpkg --compiler /tools/emlf build --target app --crate-layout multi --link-mode installed
+```
+
+Each format-2 manifest row identifies the exact pair of files. The first
+row is the compiler builtin and has no dependencies. Every other row
+names that builtin in `builtin` and lists its direct dependencies once each
+in order in `direct`. The builtin cannot also appear in `direct`.
+Dependencies precede their users. The last row identifies the library.
+The exporter replaces installation paths in the interfaces with portable
+references and keeps object bytes unchanged. Copy the complete directory,
+including `release.json` and `crates/`. Extra files cause an error. Write
+the packed asset outside this directory so its lock and staging files
+also stay outside the bundle.
+
+The consumer checks both file digests, the provider graph, the linked
+objects and the compiler identity. It installs the pairs under the selected
+cache and checks the new references before using them. The producer's
+source, build tree and cache can be removed. The module release path does
+not use `MLF_CHECKED_STORE`. Select a single backend and a target without
+whole-program PGO. Use the default release command for legacy consumers.
+
 ## GitHub distribution
 
 Pack an exported directory without loading a source manifest or invoking a compiler:
@@ -78,7 +114,8 @@ The former format-1 **transport** is rejected. Repack a current, verified
 release directory; publish the new asset and update the consumer's asset digest
 and lock. Rebuild the directory first if its compiler or artifacts are stale,
 and update the manifest digest when its bytes change. The **release manifest**
-itself is still format 1. Fresh extraction receipts bind the asset and manifest
+uses format 1 by default and format 2 for explicit module releases. Both
+use transport format 2. Fresh extraction receipts bind the asset and manifest
 digests. A stale receipt causes offline re-extraction from an intact current
 download, not a code rebuild or a forced download.
 
@@ -166,7 +203,7 @@ required. Failed uploads leave the draft unpublished for inspection.
 
 ## Compiler compatibility
 
-Release manifest format 1 requires the exact producing compiler SHA-256 and the same
+Both manifest formats require the exact producing compiler SHA-256 and the same
 implicit-Prelude mode. Export currently uses the ordinary implicit-Prelude mode.
 The compiler path and package-manager path do not affect release compatibility.
 Exact compiler identity is intentionally conservative; cross-version or
@@ -188,8 +225,9 @@ in different bundles obtain the same local location. Distinct implementations
 of the same crate identity cannot coexist silently in one linked program.
 
 Import maps virtual references into a content-addressed local store under the
-selected cache. It rewrites both interface and object headers consistently and
-preserves semantic contracts and implementation fragments. The Prelude uses the
+selected cache. Format 1 rewrites both interface and object headers. Format 2
+rewrites the interface header and copies the complete object unchanged.
+Both preserve semantic contracts and implementation fragments. The Prelude uses the
 compiler's existing canonical shared location and must match the builtin
 definition. Source libraries and multiple releases can therefore share it.
 
@@ -207,10 +245,10 @@ reexports preserve their defining identities.
    private staging and verify the pinned snapshot before decoding and independently
    checking implementation objects and their semantic boundaries. Producer cache
    receipts are never accepted as proof of local validation.
-3. Materialize relocated artifacts under cache locks and publish complete results
-   atomically. Locally generated receipts bind exact installed bytes and the
-   validating package-manager binary; later reuse rehashes them. Corrupt local
-   entries are repaired from the verified bundle.
+3. Materialize relocated artifacts under cache locks. For format 1, local
+   receipts bind the installed bytes and the validating package-manager binary.
+   Later reuse rehashes them. Format 2 checks the complete provider graph and
+   installed pairs on each import, even when every native build job hits.
 4. Compile only local source crates, using imported metadata for inference. The
    final linker retains its independent linked-program check.
 

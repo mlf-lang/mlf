@@ -24,7 +24,7 @@ module Bootstrap.CrateSession
     runCheckedModules,
     runCheckedModulesWithPins,
     moduleRequestDigest,
-    loadInstalledObjects,
+    loadInstalledObjects, loadLocatedObjects,
     ReusePolicy (..),
     reusePolicy,
     ObservationRules (..),
@@ -2807,12 +2807,20 @@ pruneProjections public fragments =
 -- Installed native links own a fresh, complete inventory. These transient
 -- objects must never become downstream source interfaces or disk images.
 -- A resolver row binds both locations and both physical digests.
-loadInstalledObjects witness root inputs = AP.attempt (do
-  let resolve (item@(ArtifactGraph.Installed name path _ _ _),file,pin) = do
+loadInstalledObjects witness root inputs =
+  let same (row@(ArtifactGraph.Installed _ path _ _ _),file,pin) = (row,path,file,pin)
+   in loadLocatedObjects witness root (map same inputs)
+
+loadLocatedObjects witness root inputs = AP.attempt (do
+  let resolve (item@(ArtifactGraph.Installed name logical _ _ _),path,file,pin) = do
         let n = stringLength path
         ensure (n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci" &&
                 eqString file (Artifact.objectPath path) && AM.validDigest pin) "installed object location"
-        Right (item,if eqString name Artifact.builtinCrateIdentity then Nothing else Just file)
+        ensure (endsWithCI logical) "installed logical interface"
+        Right (item,path,if eqString name Artifact.builtinCrateIdentity then Nothing else Just file)
+      endsWithCI path =
+        let n = stringLength path
+         in n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci"
       closure (_,_,iface,_) = iface
       binding (name,ty) = (X.nameHint name,Separate.normalType ty)
       keys (_,_,iface,originals) = case originals of
@@ -2820,7 +2828,7 @@ loadInstalledObjects witness root inputs = AP.attempt (do
         Just (flags,_) -> map fst flags
   locations <- AP.need (traverseEither resolve inputs)
   budget <- AP.need (AT.start W.defaultLimits 268435456)
-  rows <- ArtifactGraph.loadOriginals budget witness locations >>= AP.need
+  rows <- ArtifactGraph.loadLocatedOriginals budget witness locations >>= AP.need
   rootName <- AP.need (case reverse rows of
     (path,_,iface,Just _) : _ -> do
       ensure (eqString path root) "installed artifact root"
@@ -2833,7 +2841,7 @@ loadInstalledObjects witness root inputs = AP.attempt (do
         let ps = map (compose X.nameHint fst) (Open.parameters f)
         ensure (length ps == Set.size (Set.fromList compareString ps) &&
                 all (\key -> Set.member compareString key domain) ps) "installed artifact parameter keys"
-      before ((path,_,view,originals),(_,file,pin)) = case originals of
+      before ((path,_,view,originals),(_,_,file,pin)) = case originals of
         Nothing -> do
           real <- canonicalPath file
           AP.need (ensure (eqString file real) "artifact graph noncanonical path")

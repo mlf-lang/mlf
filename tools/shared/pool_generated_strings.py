@@ -15,6 +15,7 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\[\s\S])*"|\'(?:[^\'\\]|\\[\s\S])*\'|--[^\n]*|\
 COMMENT = re.compile(r'\{-|-\}')
 PROFILE = '-- mlf:syntax shared-haskell-v1\n'
 MODULE = 'module MLF.PreparedLibraryData (libraries, parseLibrary) where {'
+MODULE_WITH_RELEASE = 'module MLF.PreparedLibraryData (libraries, parseLibrary, moduleLibrary) where {'
 
 
 def tokens(text):
@@ -122,7 +123,7 @@ def pool_leaves(text, string_names):
 
 
 def pool(text):
-    if not text.startswith(PROFILE) or MODULE not in text:
+    if not text.startswith(PROFILE) or (MODULE not in text and MODULE_WITH_RELEASE not in text):
         raise ValueError('not the compiler-owned prepared-library data module')
     end = text.rfind('}')
     if end < 0 or text[end:].strip() != '}':

@@ -15,7 +15,7 @@ module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
-    writeIndexed, Indexed, openIndexed, checkIndexedImage, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal,
+    writeIndexed, Indexed, openIndexed, checkIndexedImage, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal, relocate,
     Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
@@ -427,6 +427,33 @@ reseal limit bytes (Pending _ (Metadata pkg deps edges object _) (Saved _ cap ra
   (header,_) <- encode (interfaceCodec (Just checker)) cap (row,Just edges)
   (Image _ chunks,_) <- envelope R.InterfaceFile (T.replayLimit limit after) (header : raw)
   size <- lengthByteArray bytes
+  joinImage size chunks
+
+-- Release-only relocation, in a fresh *output* budget. A path can
+-- change length, unlike reseal. Consume the original surface blocks
+-- verbatim, charging their physical bytes before assembling the frame.
+-- Rewriting the header never supplies admission of either pair.
+relocate :: T.Budget -> Pending -> [(String,String)] -> IO ByteArray
+relocate limit (Pending _ (Metadata pkg deps edges object _) (Saved _ _ raw _) _ checker) locations = do
+  let logical (M.Dependency p stamp _ _) = (p,stamp)
+      valid (path,pin) = stringLength path > 0 && M.validDigest pin
+      account left chunks = case chunks of
+        [] -> ioReturn left
+        bytes : more -> do
+          size <- lengthByteArray bytes
+          next <- need (T.frame size left)
+          account next more
+  R.require (length deps == length locations && all valid locations) "artifact relocation rows"
+  afterViews <- account limit raw
+  hashes <- blockHashes raw
+  let row = ((pkg,map logical deps,hashes),locations,object)
+  (header,afterHeader) <- encode (interfaceCodec (Just checker)) afterViews (row,Just edges)
+  (Image _ chunks,final) <- envelope R.InterfaceFile afterHeader (header : raw)
+  let available left = W.maxBytes (fst (T.allowance left))
+  joinImage (available limit - available final) chunks
+
+joinImage :: Int -> [ByteArray] -> IO ByteArray
+joinImage size chunks =
   buffer size (\buf -> do
     let copy pending = case pending of
           [] -> ioReturn ()
