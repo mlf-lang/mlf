@@ -100,7 +100,7 @@ check('required-checks', () => {
   assert.equal(nightlyM3M4['runs-on'], 'ubuntu-24.04');
   const nightlyM3M4Step = commandStep(nightlyM3M4, 'tests/ncg-x86_64-m3-m4/run.py');
   assert.match(nightlyM3M4Step.run, /--mode\s+full\b/);
-  assert.ok(nightlyM3M4Step.run.includes('.m3.combinations_verified == 22')
+  assert.ok(nightlyM3M4Step.run.includes('.m3.combinations_verified == 26')
     && nightlyM3M4Step.run.includes('.command_count == 0')
     && nightlyM3M4Step.run.includes('.source_label')
     && nightlyM3M4Step.run.includes('.m4.fixed_point.llvm_fused_l1_eq_l2 == true'));

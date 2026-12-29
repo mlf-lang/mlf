@@ -90,7 +90,7 @@ historical runtime ABI matrix are archived at
 [0704d216](https://github.com/mlf-lang/mlf/tree/0704d216b8cf6d887d3737efa30a2eae3c152f0a).
 That tree also holds the removed execution logs and October benchmark reports.
 
-The [LLVM entry point](../libraries/mlf-llvm/Bootstrap/LLVM.hs) calls
+The [LLVM entry point](../libraries/mlf-llvm-core/Bootstrap/LLVM.hs) calls
 `mlf_require_runtime_v10_abi`. The [runtime](../runtime/mlf_runtime.h)
 exports that symbol, and the [native installer](../tools/shared/native_install.py)
 checks the same ABI in library manifests. Regenerate LLVM IR, native objects

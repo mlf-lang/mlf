@@ -9,6 +9,9 @@
     "mlf-language-core": {
       "path": "../mlf-language-core"
     },
+    "mlf-llvm-core": {
+      "path": "../mlf-llvm-core"
+    },
     "mlf-xmlf": {
       "path": "../mlf-xmlf"
     }
@@ -18,7 +21,6 @@
       "Bootstrap.NCG.Arm64.Physical": "Bootstrap/NCG/Arm64/Physical.hs",
       "Bootstrap.NCG.Object": "Bootstrap/NCG/Object.hs",
       "Bootstrap.Native.LowIR": "Bootstrap/Native/LowIR.hs",
-      "Bootstrap.Native.Prepare": "Bootstrap/Native/Prepare.hs",
       "Bootstrap.NCG.Arm64.Encode": "Bootstrap/NCG/Arm64/Encode.hs",
       "Bootstrap.NCG.Arm64.Fixup": "Bootstrap/NCG/Arm64/Fixup.hs",
       "Bootstrap.NCG.Machine": "Bootstrap/NCG/Machine.hs",
@@ -67,24 +69,7 @@
       "Bootstrap.NCG.X86_64.LowerMoves": "Bootstrap/NCG/X86_64/LowerMoves.hs",
       "Bootstrap.NCG.X86_64.Lower": "Bootstrap/NCG/X86_64/Lower.hs",
       "Bootstrap.NCG.X86_64.Profile": "Bootstrap/NCG/X86_64/Profile.hs",
-      "Bootstrap.Native.Case": "Bootstrap/Native/Case.hs",
-      "Bootstrap.LLVM": "Bootstrap/LLVM.hs",
-      "Bootstrap.LLVM.Analysis": "Bootstrap/LLVM/Analysis.hs",
-      "Bootstrap.LLVM.Build": "Bootstrap/LLVM/Build.hs",
-      "Bootstrap.LLVM.Core": "Bootstrap/LLVM/Core.hs",
-      "Bootstrap.LLVM.FunctionPolicy": "Bootstrap/LLVM/FunctionPolicy.hs",
-      "Bootstrap.LLVM.Codegen": "Bootstrap/LLVM/Codegen.hs",
-      "Bootstrap.LLVM.Kernel": "Bootstrap/LLVM/Kernel.hs",
-      "Bootstrap.LLVM.Native": "Bootstrap/LLVM/Native.hs",
-      "Bootstrap.LLVM.NewtypeErasure": "Bootstrap/LLVM/NewtypeErasure.hs",
-      "Bootstrap.LLVM.Optimize": "Bootstrap/LLVM/Optimize.hs",
-      "Bootstrap.LLVM.StrictFields": "Bootstrap/LLVM/StrictFields.hs",
-      "Bootstrap.LLVM.StrictWrappers": "Bootstrap/LLVM/StrictWrappers.hs",
-      "Bootstrap.LLVM.ConstructorFacts": "Bootstrap/LLVM/ConstructorFacts.hs",
-      "Bootstrap.LLVM.ScalarHint": "Bootstrap/LLVM/ScalarHint.hs",
-      "Bootstrap.LLVM.Demand": "Bootstrap/LLVM/Demand.hs",
-      "Bootstrap.LLVM.WorkerWrapper": "Bootstrap/LLVM/WorkerWrapper.hs",
-      "Bootstrap.LLVM.Library": "Bootstrap/LLVM/Library.hs"
+      "Bootstrap.Native.Case": "Bootstrap/Native/Case.hs"
     }
   },
   "source-syntax": "shared-haskell-v1"

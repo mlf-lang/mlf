@@ -99,7 +99,7 @@ points and compiler drivers. The root targets explicitly select their library
 dependencies, so `emlf` does not wait for developer tooling. Rebuild the manager
 with the current bootstrap script before using these manifests with an older
 installed manager. See the [package manager guide](package-manager.md) for
-the ten-library layout, dependency selection, and scheduling evidence.
+the library layout, dependency selection, and scheduling evidence.
 
 The separate [async utility](async-task.md) provides cold typed tasks,
 cooperative fibers, scoped cancellation, timers and bounded combinators.

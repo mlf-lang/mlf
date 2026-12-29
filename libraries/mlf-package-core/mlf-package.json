@@ -15,6 +15,9 @@
     "mlf-llvm": {
       "path": "../mlf-llvm"
     },
+    "mlf-llvm-core": {
+      "path": "../mlf-llvm-core"
+    },
     "mlf-sessions": {
       "path": "../mlf-sessions"
     }

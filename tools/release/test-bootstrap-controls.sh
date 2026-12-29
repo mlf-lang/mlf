@@ -183,6 +183,8 @@ TOOL
         printf '{"modules":[{"path":"fixture.hs"}]}\n' > "$project/shared-sources.json"
         printf 'module Fixture where\n' > "$project/fixture.hs"
         printf '{}\n' > "$project/mlf-package.json"
+        mkdir -p "$project/bootstrap/MLF"
+        printf '{}\n' > "$project/bootstrap/MLF/mlf-package.json"
         cp "$root/VERSION" "$project/VERSION"
         git -C "$project" init -q
         git -C "$project" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
@@ -191,6 +193,8 @@ TOOL
         export MLF_ASYNC_BOOTSTRAP_DIR="$work/source-retry"
         run="$project/scripts/bootstrap-async.sh"
         "$run" > "$work/before.out"
+        inputs=$(jq -er '.source_inputs.path' "$MLF_ASYNC_BOOTSTRAP_DIR/bootstrap.json")
+        grep -Eq '^[0-9a-f]{64}  bootstrap/MLF/mlf-package\.json$' "$inputs"
         original=$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/source-identity.txt")
         if TEST_MUTATE_SOURCE="$project/fixture.hs" "$run" > "$work/change.out" 2>&1; then
           exit 1

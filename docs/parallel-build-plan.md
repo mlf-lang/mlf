@@ -9,7 +9,7 @@ serializes the graph once, and launches one-action workers through
 `<build>/invocations/<nonce>/jobs/`; the coordinator validates them and the original
 inputs before publishing binaries. Test commands still execute serially.
 
-The ten libraries now live under `libraries/`. Targets may select an explicit
+The compiler and package libraries live under `libraries/`. Targets may select an explicit
 `dependencies` array; omission retains every direct package dependency.
 Compiler module names remain stable. The upstream test-framework change moves
 the three campaign/cache helpers into `Tests.*` and builds a separate

@@ -25,7 +25,7 @@ Assert-Release ($LASTEXITCODE -eq 0 -and $status.Count -eq 0) 'Commit release so
 $commit = (& git -C $root rev-parse HEAD).Trim()
 $version = (Get-Content "$root/VERSION" -Raw).Trim()
 Assert-Release ($version -match '^\d+\.\d+\.\d+$') 'Invalid release VERSION'
-foreach ($path in (@('mlf-package.json','tests/mlf-package.json') + @(Get-ChildItem "$root/libraries/*/mlf-package.json" | ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName) }))) {
+foreach ($path in (@('mlf-package.json','bootstrap/MLF/mlf-package.json','tests/mlf-package.json') + @(Get-ChildItem "$root/libraries/*/mlf-package.json" | ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName) }))) {
     Assert-Release ((Read-ReleaseJson "$root/$path").version -eq $version) "Version mismatch: $path"
 }
 Assert-Release ((Get-Content "$root/CHANGELOG.md" -Raw) -match "(?m)^## $([regex]::Escape($version)) ") 'Missing versioned changelog entry'

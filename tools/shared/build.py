@@ -509,9 +509,7 @@ def load_manifest():
     by_path = {(ROOT / item['path']).resolve(): item['module'] for item in modules}
     by_name = {item['module']: (ROOT / item['path']).resolve() for item in modules}
     native_paths, packages = set(), {}
-    manifests = [*sorted(ROOT.glob('libraries/*/mlf-package.json')), ROOT / 'mlf-package.json',
-                 ROOT / 'tests/mlf-package.json', ROOT / 'tests/shared/mlf-package.json', ROOT / 'testing/mlf-package.json', ROOT / 'testing/tools/mlf-package.json']
-    for path in manifests:
+    for path in builtin_verifier().native_manifests(ROOT):
         data = json.loads(path.read_text())
         packages[path.resolve()] = data
         maps = [data.get('library', {}).get('modules', {})]
@@ -1113,10 +1111,7 @@ def main():
         raise RuntimeError('GHC toolchain settings file is missing')
     toolchain = toolchain_inputs(ghc, libdir, ghc_info, cc)
     inputs = {item['module']: {**item, **identified(ROOT / item['path'])} for item in manifest['modules']}
-    configuration_paths = [ROOT / 'cabal.project', ROOT / 'mlf-shared.cabal', ROOT / 'shared-sources.json',
-        *sorted(ROOT.glob('libraries/*/mlf-package.json')), ROOT / 'mlf-package.json',
-        ROOT / 'tests/mlf-package.json', ROOT / 'tests/shared/mlf-package.json',
-        ROOT / 'testing/mlf-package.json', ROOT / 'testing/tools/mlf-package.json']
+    configuration_paths = builtin_verifier().configuration_paths(ROOT)
     host_paths = [*sorted((ROOT / 'host/ghc').rglob('*.hs')), *sorted((ROOT / 'host/ghc').rglob('*.c')),
                   ROOT / 'runtime/mlf_process_supervisor.c', *sorted((ROOT / 'runtime').glob('*.h'))]
     receipt = {'format': 1, 'complete': False, 'implementation_language': 'MLF/shared-haskell-v1',

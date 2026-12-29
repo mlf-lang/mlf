@@ -58,7 +58,7 @@
 
 实际入口包括普通源码/模块编译、`CrateSession.compileGraphLocked` 的 resolved 和 lowered 两条路径、独立 `CrateQuery.compileParsedSourceGroups`、预编译库的源码/原生 wrapper，以及无源码的 `CrateArtifact.linkOpenCrate`。每个入口用一次真实调用证明它走到了分配给该步的实现。对确实仍接收原始名字的调用方保留 named adapter。
 
-Agent 从 `origin/codex/issue-37-declid-migration` 建自己的工作分支，并把子 PR 的 base 设为集成分支。源码集中在 [frontend](../libraries/mlf-frontend/Bootstrap)、[inference](../libraries/mlf-inference/Bootstrap)、[crates](../libraries/mlf-crates/Bootstrap)、[xMLF](../libraries/mlf-xmlf/Bootstrap/X) 和 [LLVM](../libraries/mlf-llvm/Bootstrap/LLVM)。给集成 agent 的交付单列出编号、提交 SHA、改动的调用方、精确测试命令、结果和待处理项。
+Agent 从 `origin/codex/issue-37-declid-migration` 建自己的工作分支，并把子 PR 的 base 设为集成分支。源码集中在 [frontend](../libraries/mlf-frontend/Bootstrap)、[inference](../libraries/mlf-inference/Bootstrap)、[crates](../libraries/mlf-crates/Bootstrap)、[xMLF](../libraries/mlf-xmlf/Bootstrap/X) 和 [LLVM](../libraries/mlf-llvm-core/Bootstrap/LLVM)。给集成 agent 的交付单列出编号、提交 SHA、改动的调用方、精确测试命令、结果和待处理项。
 
 ```sh
 # WORK_BRANCH 例如 codex/declid-01-identity，WORKTREE 取独立的新路径

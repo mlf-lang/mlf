@@ -112,7 +112,7 @@ record_inputs() {
     "$root/libraries/mlf-language-core/Bootstrap/Data.hs" "$root/libraries/mlf-language-core/Bootstrap/Primitive.hs" \
     "$root/libraries/mlf-frontend/Bootstrap/Module.hs" \
     "$root/libraries/mlf-interpreter/Bootstrap/Runtime.hs" "$root/libraries/mlf-interpreter/Bootstrap/ProcessHost.hs" \
-    "$root/libraries/mlf-llvm/Bootstrap/LLVM.hs"; } | LC_ALL=C sort)
+    "$root/libraries/mlf-llvm-core/Bootstrap/LLVM.hs"; } | LC_ALL=C sort)
 }
 record_inputs "$work/inputs.json"
 compiler_hash=$(sha256 "$compiler")

@@ -198,7 +198,7 @@ opaque :: IO ()
 opaque = System.withScratch (\directory -> do
   let path = directory ++ "/Main.emlf"
   writeFile path "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport qualified Bootstrap.LLVM as Private\nmain = Private.PreparedEntry\n"
-  result <- Compiler.compileFile (O.words "libraries/mlf-foundation libraries/mlf-language-core libraries/mlf-frontend libraries/mlf-xmlf libraries/mlf-inference libraries/mlf-interpreter libraries/mlf-llvm libraries/mlf-crates libraries/mlf-sessions") path
+  result <- Compiler.compileFile (O.words "libraries/mlf-foundation libraries/mlf-language-core libraries/mlf-frontend libraries/mlf-xmlf libraries/mlf-inference libraries/mlf-interpreter libraries/mlf-llvm-core libraries/mlf-llvm libraries/mlf-crates libraries/mlf-sessions") path
   case result of
     Left (CompileError ModuleResolution message) -> H.assert (H.contains "not in scope" message || H.contains "not exported" message) message
     _ -> H.fail "private prepared entry constructor escaped module resolution"

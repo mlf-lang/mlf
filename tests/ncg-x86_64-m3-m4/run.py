@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-EXPECTED_CRATE_COUNT = 11
+EXPECTED_CRATE_COUNT = 13
 ROOT_CRATE_ID = "mlf-compiler/0.3.0/target-emlf"
 NATIVE_IDENTITY = "MLF/shared-haskell-v1 native-MLF"
 GHC_IDENTITY = "MLF/shared-haskell-v1 GHC"

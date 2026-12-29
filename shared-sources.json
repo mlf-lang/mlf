@@ -13,6 +13,7 @@
     "libraries/mlf-interpreter",
     "libraries/mlf-language-core",
     "libraries/mlf-llvm",
+    "libraries/mlf-llvm-core",
     "libraries/mlf-package-core",
     "libraries/mlf-sessions",
     "libraries/mlf-xmlf",
@@ -346,7 +347,7 @@
     },
     {
       "module": "Bootstrap.Native.Prepare",
-      "path": "libraries/mlf-llvm/Bootstrap/Native/Prepare.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/Native/Prepare.hs",
       "role": "implementation"
     },
     {
@@ -596,87 +597,87 @@
     },
     {
       "module": "Bootstrap.LLVM",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Analysis",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Analysis.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Analysis.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Build",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Build.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.FunctionPolicy",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/FunctionPolicy.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/FunctionPolicy.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Codegen",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Codegen.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.ConstructorFacts",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/ConstructorFacts.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/ConstructorFacts.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Core",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Core.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Core.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Demand",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Demand.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Demand.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Kernel",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Kernel.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Library",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Library.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Library.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Native",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Native.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Native.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.NewtypeErasure",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/NewtypeErasure.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/NewtypeErasure.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.Optimize",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/Optimize.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.ScalarHint",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/ScalarHint.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/ScalarHint.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.StrictFields",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/StrictFields.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/StrictFields.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.StrictWrappers",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/StrictWrappers.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/StrictWrappers.hs",
       "role": "implementation"
     },
     {
       "module": "Bootstrap.LLVM.WorkerWrapper",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/WorkerWrapper.hs",
+      "path": "libraries/mlf-llvm-core/Bootstrap/LLVM/WorkerWrapper.hs",
       "role": "implementation"
     },
     {
