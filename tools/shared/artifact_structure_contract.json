@@ -249,9 +249,10 @@
     },
     {
       "type": "SPredicate",
-      "constructors": 1,
+      "constructors": 2,
       "tags": [
-        170
+        170,
+        174
       ]
     },
     {
@@ -898,6 +899,10 @@
     [
       173,
       "InterfaceInstance"
+    ],
+    [
+      174,
+      "SQuantifiedPredicate"
     ],
     [
       180,
@@ -3543,6 +3548,33 @@
       "Modules.FieldSelector",
       [
         "String"
+      ]
+    ],
+    [
+      "SPredicate",
+      174,
+      "SQuantifiedPredicate",
+      [
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            [
+              "maybe",
+              "Kind"
+            ]
+          ]
+        ],
+        [
+          "list",
+          "SPredicate"
+        ],
+        "String",
+        [
+          "list",
+          "SType"
+        ]
       ]
     ]
   ],

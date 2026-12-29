@@ -612,6 +612,14 @@ fromSStatement value = S.bindEither (decodeValue ShapeSStatement value) expectSS
 toSPredicate :: SPredicate -> W.Value
 toSPredicate value = case value of
   SPredicate x0 x1 -> W.VNode 170 [toText x0, (toList toSType) x1]
+  SQuantifiedPredicate x0 x1 x2 x3 ->
+    W.VNode
+      174
+      [ (toList (toPair toText (toMaybe toKind))) x0,
+        (toList toSPredicate) x1,
+        toText x2,
+        (toList toSType) x3
+      ]
 
 fromSPredicate :: W.Value -> Either String SPredicate
 fromSPredicate value = S.bindEither (decodeValue ShapeSPredicate value) expectSPredicate
@@ -3811,7 +3819,23 @@ decodeShapeUsing decodeTasks remaining shape value rest values memo =
                 [x0, x1] ->
                   scheduleFields remaining 170 [(ShapeText, x0), (ShapeList ShapeSType, x1)] rest values memo
                 _ -> malformed "SPredicate arity"
-              else malformed "SPredicate tag"
+              else
+                if tag == 174
+                  then case fields of
+                    [x0, x1, x2, x3] ->
+                      scheduleFields
+                        remaining
+                        174
+                        [ (ShapeList (ShapePair ShapeText (ShapeMaybe ShapeKind)), x0),
+                          (ShapeList ShapeSPredicate, x1),
+                          (ShapeText, x2),
+                          (ShapeList ShapeSType, x3)
+                        ]
+                        rest
+                        values
+                        memo
+                    _ -> malformed "SQuantifiedPredicate arity"
+                  else malformed "SPredicate tag"
           _ -> malformed "SPredicate"
         ShapeSClassDecl -> case value of
           ViewNode tag fields ->
@@ -5141,7 +5165,17 @@ assembleDecoded tag fields =
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             Right (DecodedSPredicate (SPredicate y0 y1))
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           _ -> malformed "typed SPredicate assembly"
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         else
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          if tag == 171
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          if tag == 174
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            then case fields of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              [x0, x1, x2, x3] -> do
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                y0 <- (expectList (expectPair expectText (expectMaybe expectKind))) x0
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                y1 <- (expectList expectSPredicate) x1
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                y2 <- expectText x2
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                y3 <- (expectList expectSType) x3
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                Right (DecodedSPredicate (SQuantifiedPredicate y0 y1 y2 y3))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              _ -> malformed "typed SQuantifiedPredicate assembly"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            else
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              if tag == 171
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             then case fields of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               [x0, x1, x2, x3] -> do
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 y0 <- expectText x0

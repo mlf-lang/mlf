@@ -21,8 +21,11 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.QueryGraph as QueryGraph;
   import qualified Bootstrap.Bitstream as Wire;
   import qualified Bootstrap.ArtifactStructure as Structure;
+  import qualified Bootstrap.ArtifactDeclarations as ArtifactDecls;
   import qualified Bootstrap.ArtifactTypes as ArtifactTypes;
   import qualified Bootstrap.BinaryCodec as BinaryCodec;
+  import qualified Bootstrap.Evidence as Evidence;
+  import qualified Bootstrap.EvidenceBoundary as Boundary;
   import qualified Bootstrap.InferenceUnit as Inference;
   import qualified Bootstrap.SourceInference as Source;
   import qualified Bootstrap.IntSet as IntSet;
@@ -30,6 +33,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.IndexVec as Index;
   import qualified Bootstrap.Lexer as L;
   import qualified Bootstrap.Module as Modules;
+  import qualified Bootstrap.Standalone as Standalone;
   import qualified Bootstrap.NameEncoding as NameEncoding;
   import qualified Bootstrap.Surface as Surface;
   import qualified Bootstrap.Dependency as Dependency;
@@ -6510,12 +6514,29 @@ module MLF.Tests.SharedFrontend where {
         Left (CompileError ModuleResolution msg) -> recursiveEndsWith "name is not in scope: missingValue" msg;
         _ -> False
       });
-    checkMlfUnbound "B3 qualified local under outer explicit forall preserves closed baseline parity (implicit)"
-      "a"
+    -- M3-B unifies non-recursive local qualified signatures with outer explicit
+    -- forall / instance scopes (while recursive local interfaces remain closed).
+    -- Both implicit and explicit forms compile and evaluate to 42 on standalone
+    -- and module paths, while returning Int rejects because outer `a` stays rigid.
+    let {
+      checkMlfQualLocal42 label src = do {
+        r1 <- C.compileWithPrelude ImplicitPrelude "QualLocal.emlf" (mlfHeader ++ src);
+        case r1 of {
+          Right c -> groundLocalInt (label ++ " (standalone)") (C.compiledTerm c) 42;
+          Left err -> check (label ++ " (standalone) / " ++ C.prettyError err) False
+        };
+        r2 <- C.compileModulesWithPrelude ImplicitPrelude M.empty "QualLocal.emlf" (mlfHeader ++ ("import MLF.Primitive\n" ++ src));
+        case r2 of {
+          Right c -> groundLocalInt (label ++ " (module)") (C.compiledTerm c) 42;
+          Left err -> check (label ++ " (module) / " ++ C.prettyError err) False
+        }
+      }
+    };
+    checkMlfQualLocal42 "B3 qualified local under outer explicit forall preserves scoped outer a (implicit)"
       "outer :: forall a. a -> a\nouter x = let { k :: Eq b => b -> a; k z = if z == z then x else x } in k True\nouter 42";
-    checkMlfUnbound "B3 qualified local under outer explicit forall preserves closed baseline parity (explicit)"
-      "a"
+    checkMlfQualLocal42 "B3 qualified local under outer explicit forall preserves scoped outer a (explicit)"
       "outer :: forall a. a -> a\nouter x = let { k :: forall b. Eq b => b -> a; k z = if z == z then x else x } in k True\nouter 42";
+    mlfTypeError "outer :: forall a. a -> a\nouter x = let { k :: Eq b => b -> a; k z = if z == z then (1 :: Int) else (1 :: Int) } in k True\nouter 42";
     checkMlfUnbound "B3 recursive local under outer explicit forall preserves closed baseline parity (implicit)"
       "a"
       "outer :: forall a. a -> a\nouter x = let { go :: [b] -> a; go [] = x; go (_ : ys) = go ys } in go [True]\nouter 42";
@@ -11753,6 +11774,1936 @@ module MLF.Tests.SharedFrontend where {
         ]) "ModuleResolution" "type synonym is not allowed as outermost instance head"
   };
 
+  quantifiedTraversalChecks :: IO ();
+  quantifiedTraversalChecks = do {
+    (names, env, _) <- recursiveRight "quantified traversal scope" (Modules.standaloneBuiltinScope []);
+    let {
+      scope = Standalone.Scope MlfHaskellV1 NoImplicitPrelude names env Set.empty Set.empty M.empty M.empty;
+      count = 20000;
+      args = replicate count (STVar "x");
+      spine = foldlStrict STypeApp (STVar "f") args;
+      complete ty = case Data.collectSTypeSpine ty [] of {
+        (STVar "f", actual) -> length actual == count;
+        _ -> False
+      };
+      rejects needle result = case result of { Left msg -> eqString needle msg; _ -> False };
+      checkWidth needle pred =
+        rejects needle (Modules.resolvePredicate names env pred) &&
+        rejects needle (Modules.resolvePredicateDfs names M.empty env Set.empty Set.empty M.empty pred) &&
+        case Standalone.rewritePredicate scope pred of {
+          Standalone.Rewrite result -> rejects needle result
+        };
+      wideBinders = SQuantifiedPredicate (replicate count ("a", Nothing)) [] "Missing" [STVar "a"];
+      widePremises = SQuantifiedPredicate [("a", Nothing)] (replicate count (SPredicate "Missing" [])) "Missing" [STVar "a"]
+    };
+    check "quantified widths are rejected before class lookup and recursive rewriting"
+      (checkWidth "quantified constraint exceeds binder limit" wideBinders &&
+       checkWidth "quantified constraint exceeds premise limit" widePremises);
+    check "module resolution, synonym DFS and standalone rewriting preserve a long type application"
+      (null (P.freeTypeNames ["f", "x"] spine) &&
+       isRight (P.validateSharedMonotype spine) &&
+       isRight (Modules.validateSynonymRhs "Large" spine) &&
+       (case Modules.resolveType names env spine of { Right ty -> complete ty; _ -> False }) &&
+       (case Modules.resolveTypeDfs names M.empty env Set.empty Set.empty M.empty spine of {
+         Right (ty, _) -> complete ty; _ -> False
+       }) &&
+       (case Standalone.rewriteType scope spine of {
+         Standalone.Rewrite (Right (False, ty)) -> complete ty; _ -> False
+       }))
+  };
+
+  -- An implicit outer binder must stay distinct from the binders of
+  -- individual quantified predicates, even when the next predicate uses
+  -- their spelling as a free variable.
+  quantifiedImplicitChecks :: IO ();
+  quantifiedImplicitChecks = do {
+    ds <- recursiveRight "implicit quantified scheme data" (Data.validateDeclarations []);
+    let {
+      unary = KArrow Star Star;
+      trans = KArrow unary unary;
+      hidden = "$implicit$t";
+      classes = M.fromList compareString [("Monad", [unary]), ("C", [unary])];
+      rule v kind = SQuantifiedPredicate [("m", kind)] [SPredicate "Monad" [STVar "m"]]
+        "C" [STypeApp (STVar v) (STVar "m")];
+      scheme v kind = SQualified [rule v kind]
+        (SArrow (STypeApp (STypeApp (STVar v) (SCon "IO" [])) (SCon "Int" [])) (SCon "Int" []));
+      raw = scheme "t" Nothing;
+      mixed x y m = SQualified
+        [ SQuantifiedPredicate [("m", Nothing)]
+            [SPredicate "A" [STVar x, STVar "m"], SPredicate "B" [STVar y]]
+            "C" [STVar y, STVar "m", STVar x]
+        , SPredicate "D" [STVar m]
+        ] (STVar m);
+      sibling = mixed "x" "y" "m";
+      changed = M.fromList compareString [("x", "$implicit$x"), ("y", "$implicit$y"), ("m", "$implicit$m")];
+      outer = SClassDecl "D" [("t", Star)] [rule "t" Nothing] [];
+      premise = SClassDecl "Monad" [("m", unary)] [] [];
+      target = SClassDecl "C" [("f", unary)] [] []
+    };
+    check "B3 collects only the free transformer in a quantified predicate"
+      (eqList eqString (P.freeTypeVarsInOrder Set.empty raw) ["t"] &&
+       null (P.freeTypeVarsInOrder (Set.singleton "t") raw));
+    check "B3 renames the transformer in the predicate and body, M1-A infers both kinds"
+      (case P.quantifyMlfAnnotation Set.empty (SAnnotation [] raw) of {
+        (SAnnotation [] ty, visible) ->
+          Set.null visible && SourceEquality.eqSType ty (SForall Flexible hidden SBottom (scheme hidden Nothing)) &&
+          case Kinding.inferSchemeKinds ds classes M.empty True ty of {
+            Right inferred -> SourceEquality.eqSType inferred
+              (SForall Flexible hidden (SBottomKind trans) (scheme hidden (Just unary)));
+            _ -> False
+          };
+        _ -> False
+      });
+    check "quantified premises use source order and shadowing ends before the sibling and body"
+      (eqList eqString (P.freeTypeVarsInOrder Set.empty sibling) ["x", "y", "m"] &&
+       eqList eqString (Kinding.freeSTypeNamesInOrder sibling) ["x", "y", "m"] &&
+       eqList eqString (P.freeTypeNames [] sibling) ["x", "y", "y", "x", "m", "m"] &&
+       SourceEquality.eqSType (P.renameFreeTypeVars changed sibling) (mixed "$implicit$x" "$implicit$y" "$implicit$m"));
+    check "annotation pre-pass retains the outer-context diagnostic under an arrow"
+      (case Kinding.inferExpressionAnnotations ds classes M.empty
+        (SSignature (SIntLit 0) (SAnnotation [] (SArrow raw (SCon "Int" [])))) of {
+        Left msg -> eqString msg "class constraints must occur at the outside of a type scheme";
+        _ -> False
+      });
+    check "class inference follows forward references in both quantified premises and heads"
+      (case Kinding.inferHeaderKinds [] [] [] [outer, target, premise] of {
+        Right ([], [SClassDecl "D" [("t", k)] [p] [], _, _]) ->
+          eqKind k trans && SourceEquality.eqSPredicate p (rule "t" (Just unary));
+        _ -> False
+      })
+  };
+
+  quantifiedLexicalChecks :: DataEnv -> IO ();
+  quantifiedLexicalChecks ds = do {
+    let {
+      info = Classes.Info (SClassDecl "C" [("a", Star)] [] []) "DC" "MkDC" [] [];
+      infos = M.singleton "C" info;
+      kinds = M.singleton "a" Star;
+      pred = SQuantifiedPredicate [("b", Just Star)] [] "C" [SCon "PairF" [STVar "a", STVar "b"]];
+      local = SQualified [pred] (SCon "Int" []);
+      shadow = SForall Flexible "r" (STVar "a") (SForall Flexible "a" SBottom local);
+      scoped = Dependency.NamedScopes M.empty;
+      candidates = Classes.NamedEvidence [];
+      env = Classes.qualifiedEnvironment scoped M.empty;
+      signed = SSignature (SIntLit 1) (SAnnotation [] local);
+      plan expr = Classes.planAtCountWithKinds kinds False False [] Nothing scoped ds infos 0 env candidates expr 1 Set.empty;
+      function expr = Classes.planFunctionStepWithKinds kinds False False Nothing scoped ds infos 0 env candidates expr 1 Set.empty;
+      unbound result = case result of {
+        Left msg -> eqString msg "unbound annotation type variable: a";
+        _ -> False
+      };
+      fInt = STypeApp (STVar "f") (SCon "Int" []);
+      unaryKind = KArrow Star Star;
+      higherUnannotated = SForall Flexible "f" SBottom (SQualified [SPredicate "C" [fInt]] fInt);
+      higherAnnotated = SForall Flexible "f" (SBottomKind unaryKind) (SQualified [SPredicate "C" [fInt]] fInt);
+      higherExpected = SForall Flexible "f" (SBottomKind unaryKind) (SArrow (SCon "DC" [fInt]) fInt);
+      matchesHigher result = case result of {
+        Right translated -> SourceEquality.eqSType translated higherExpected;
+        _ -> False
+      }
+    };
+    check "a later forall cannot shadow the outer variable in an earlier lower bound"
+      (isRight (Classes.translateSchemeWithTypeScope True ds infos kinds shadow) &&
+       isLeft (Classes.translateSchemeWithTypeScope True ds infos M.empty shadow) &&
+       isLeft (Classes.translateLocalScheme ds infos shadow));
+    check "public translateSchemeIn preserves Bool inferKinds vs rigid mode"
+      (matchesHigher (Classes.translateSchemeIn True ds infos higherUnannotated) &&
+       isLeft (Classes.translateSchemeIn False ds infos higherUnannotated) &&
+       matchesHigher (Classes.translateSchemeIn False ds infos higherAnnotated));
+    check "copied source definitions reset captured kinds on both planner paths"
+      (isRight (plan signed) && isRight (function signed) &&
+       unbound (plan (SSourceDefinition signed)) && unbound (function (SSourceDefinition signed)))
+  };
+
+  quantifiedHeadCoverageChecks :: DataEnv -> IO ();
+  quantifiedHeadCoverageChecks ds = do {
+    let {
+      info = Classes.Info (SClassDecl "C" [("t", Star)] [] []) "DC" "MkDC" [] [];
+      infos = M.singleton "C" info;
+      int = SCon "Int" [];
+      steps = range 1 5000;
+      leftPair = foldlStrict (\t _ -> SCon "PairF" [t, int]) int steps;
+      leftArrow = foldlStrict (\t _ -> SArrow t int) int steps;
+      pairHead = SCon "PairF" [leftPair, STVar "a"];
+      arrowHead = SArrow leftArrow (STVar "a");
+      predicate names arg = SQuantifiedPredicate (map (\v -> (v, Just Star)) names) [] "C" [arg];
+      checkHead arg = Classes.checkAllowedPredicate ds infos M.empty (predicate ["a"] arg);
+      lateForall = SCon "PairF" [STVar "a", SForall Flexible "b" SBottom (STVar "b")];
+      missing = SQualified [predicate ["z", "a", "b", "m"] pairHead] int;
+      scoped = SQuantifiedPredicate [("a", Just Star)] [SPredicate "C" [SArrow (STVar "p") (STVar "a")]]
+        "C" [SArrow pairHead (STypeApp (STVar "x") (STVar "p"))];
+      raw = SForall Flexible "x" (STVar "x") (SQualified [scoped] (SArrow (STVar "body") (STVar "x")))
+    };
+    check "quantified head coverage reaches the final binder after 5000 left-nested pairs or arrows"
+      (isRight (checkHead pairHead) && isRight (checkHead arrowHead));
+    check "implicit binders and kind inference traverse deep quantified heads without a recursive type walk"
+      (let {
+        deep = SQualified [predicate ["a"] pairHead, predicate ["a"] arrowHead] (STVar "x");
+        rewritten = P.renameFreeTypeVars (M.singleton "x" "y") deep
+      } in eqList eqString (P.freeTypeVarsInOrder Set.empty rewritten) ["y"] &&
+           eqList eqString (P.freeTypeNames [] rewritten) ["y"] &&
+           isRight (Kinding.inferSchemeKinds ds (M.singleton "C" [Star]) (M.singleton "y" Star) True rewritten));
+    check "source head coverage still rejects a later forall after finding every binder"
+      (case checkHead lateForall of {
+        Left msg -> eqString msg "higher-rank type inside quantified constraint argument is not supported";
+        _ -> False
+      });
+    check "scheme translation reports every missing binder in declaration order"
+      (case Classes.translateScheme ds infos missing of {
+        Left msg -> eqString msg "quantified constraint variables must occur free in head: z, b, m";
+        _ -> False
+      });
+    check "deep free-variable traversal preserves scope, order and repetitions"
+      (eqList eqString (Classes.freePredicateRaw scoped) ["p", "x", "p"] &&
+       eqList eqString (Classes.freeTypeRaw raw) ["x", "body", "p", "p"])
+  };
+
+  quantifiedDictionaryWidthChecks :: IO ();
+  quantifiedDictionaryWidthChecks = do {
+    let {
+      dictionaries = M.fromList compareString [("DC", "C"), ("DD", "D")];
+      registry = M.fromList compareString [("C", "DC"), ("D", "DD")];
+      role = Boundary.GeneratedOrdinary Classes.quantifiedClassToken Classes.quantifiedClassToken;
+      int = XCon "Int" [];
+      r = XTyVar 100;
+      domain n p =
+        let {
+          vs = map XTyVar (range 1 n);
+          arg = foldlStrict (\t v -> XCon "PairF" [XVar v, t]) int vs;
+          head = XCon "DD" [arg];
+          body = foldr XArrow head (replicate p (XCon "DC" [int]))
+        } in foldr (\v ty -> XForall v XBot ty) body vs;
+      checked dom = Separate.checkedImportClasses dictionaries
+        (XForall r (XArrow dom int) (XArrow (XCon "DC" [int]) (XVar r)));
+      accepted = domain 64 64;
+      asSurface dom = Separate.sourceSchemeIn dictionaries False dom;
+      rejected dom needle =
+        (case checked dom of { Left msg -> eqString msg needle; _ -> False }) &&
+        isLeft (Separate.checkedImportConventions (\_ -> dictionaries) (M.singleton "f" (XArrow dom int))) &&
+        not (isJust (Separate.quantifiedDictionaryPredicate dictionaries dom)) &&
+        not (isJust (Classes.quantifiedDictClasses dictionaries (asSurface dom))) &&
+        (case Boundary.validateRole registry role dom of {
+          Left msg -> eqString msg "quantified slot is not a valid quantified dictionary type";
+          _ -> False
+        });
+      ordinary = foldr (\v ty -> XForall (XTyVar v) XBot ty) int (range 1 65)
+    };
+    check "checked dictionary imports and role validation accept exactly 64 binders and premises"
+      ((case checked accepted of { Right cs -> eqList eqString cs ["C", Classes.quantifiedClassToken]; _ -> False }) &&
+       isJust (Classes.quantifiedDictClasses dictionaries (asSurface accepted)) &&
+       isRight (Boundary.validateRole registry role accepted));
+    check "oversized quantified slots fail before ABI reconstruction, ordinary rank-n types stay ordinary"
+      (rejected (domain 65 1) "quantified constraint exceeds binder limit" &&
+       rejected (domain 1 65) "quantified constraint exceeds premise limit" &&
+       case checked ordinary of { Right cs -> eqList eqString cs ["C"]; _ -> False })
+  };
+
+  mlfQuantifiedConstraintsChecks :: IO ();
+  mlfQuantifiedConstraintsChecks = let {
+    intT = XCon "Int" [];
+    unaryKind = KArrow Star Star;
+    transKind = KArrow unaryKind unaryKind;
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    parseMlf name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    parseShared name text = P.parseModule (name ++ ".hs") (prologue ++ "module " ++ name ++ " where\nimport MLF.Primitive\n" ++ text ++ "\n");
+    compileMlf mode libs text =
+      C.compileModulesWithPrelude mode libs "QuantConst.emlf" (mlfHeader ++ text);
+    checkCompiledInt label mode libs text expected = do {
+      compiledRes <- compileMlf mode libs text;
+      compiled <- recursiveRight label (mapLeft C.prettyError compiledRes);
+      let { term = C.compiledTerm compiled };
+      checkedCur <- recursiveRight (label ++ " X.Check") (Check.checkClosed term);
+      checkedInd <- recursiveRight (label ++ " IndependentCheck") (Independent.checkClosed term);
+      check (label ++ " X.Check vs IndependentCheck alphaEq")
+        (XT.alphaEq checkedCur (C.inferredType compiled) &&
+         IndependentType.alphaEq checkedInd (C.inferredType compiled) &&
+         IndependentType.alphaEq checkedCur checkedInd);
+      parsed <- recursiveRight (label ++ " xMLF round-trip parse") (XP.parseTerm "<qc-xmlf>" (Pretty.prettyTerm term));
+      rtCur <- recursiveRight (label ++ " xMLF round-trip X.Check") (Check.checkClosed parsed);
+      rtInd <- recursiveRight (label ++ " xMLF round-trip IndependentCheck") (Independent.checkClosed parsed);
+      check (label ++ " xMLF round-trip type and erasure")
+        (XT.alphaEq rtCur checkedCur &&
+         IndependentType.alphaEq rtInd checkedInd &&
+         X.equalErased (X.erase term) (X.erase parsed));
+      groundLocalInt label term expected
+    };
+    expectReject label mode libs text expectedPhase needle = do {
+      res <- compileMlf mode libs text;
+      check label (case res of {
+        Left (CompileError actual msg) ->
+          eqString (C.prettyPhase actual) expectedPhase &&
+          (eqString needle "" || containsText needle msg);
+        Right _ -> False
+      })
+    };
+    expectParseReject label text needle =
+      check label (case parseMlf "BadQC" text of {
+        Left msg -> eqString needle "" || containsText needle msg;
+        Right _ -> False
+      });
+    commonDefs = unlines
+      [ "data Identity a = Identity a"
+      , "runIdentity (Identity x) = x"
+      , "instance Functor Identity where { fmap f (Identity x) = Identity (f x) }"
+      , "instance Applicative Identity where { pure x = Identity x; (<*>) (Identity f) (Identity x) = Identity (f x) }"
+      , "instance Monad Identity where { (>>=) (Identity x) f = f x }"
+      , "data ReaderT r (m :: * -> *) a = ReaderT (r -> m a)"
+      , "runReaderT (ReaderT f) r = f r"
+      , "instance forall r (m :: * -> *). Functor m => Functor (ReaderT r m) where { fmap f (ReaderT g) = ReaderT (\\r -> fmap f (g r)) }"
+      , "instance forall r (m :: * -> *). Applicative m => Applicative (ReaderT r m) where { pure x = ReaderT (\\_ -> pure x); (<*>) (ReaderT ff) (ReaderT fa) = ReaderT (\\r -> ff r <*> fa r) }"
+      , "instance forall r (m :: * -> *). Monad m => Monad (ReaderT r m) where { (>>=) (ReaderT ma) f = ReaderT (\\r -> ma r >>= (\\a -> runReaderT (f a) r)) }"
+      , "data IdentityT (m :: * -> *) a = IdentityT (m a)"
+      , "runIdentityT (IdentityT ma) = ma"
+      , "instance forall (m :: * -> *). Functor m => Functor (IdentityT m) where { fmap f (IdentityT ma) = IdentityT (fmap f ma) }"
+      , "instance forall (m :: * -> *). Applicative m => Applicative (IdentityT m) where { pure x = IdentityT (pure x); (<*>) (IdentityT ff) (IdentityT fa) = IdentityT (ff <*> fa) }"
+      , "instance forall (m :: * -> *). Monad m => Monad (IdentityT m) where { (>>=) (IdentityT ma) f = IdentityT (ma >>= (\\a -> runIdentityT (f a))) }"
+      ]
+  } in do {
+    -- 1. Parser & AST: bare Nothing vs explicit Just Star, multi-var, 0/1/multi-premise, double-paren, Rank-2 non-regression, committed rejections
+    check "Parser distinguishes bare forall m. (Nothing) vs explicit forall (m :: *). (Just Star)"
+      (case (parseMlf "Bare" "module Bare where\nclass (forall m. Monad m => Monad (t m)) => MT (t :: (* -> *) -> * -> *) where { mt :: t Identity Int -> Int }\nmain = 1\n",
+             parseMlf "Explicit" "module Explicit where\nclass (forall (m :: *). Monad m => Monad (t m)) => MT (t :: (* -> *) -> * -> *) where { mt :: t Identity Int -> Int }\nmain = 1\n") of {
+        (Right (SourceModule _ _ _ _ _ [SClassDecl "MT" _ [SQuantifiedPredicate [("m", Nothing)] [SPredicate "Monad" [STVar "m"]] "Monad" [STypeApp (STVar "t") (STVar "m")]] _] _ _ _ _ _),
+         Right (SourceModule _ _ _ _ _ [SClassDecl "MT" _ [SQuantifiedPredicate [("m", Just Star)] [SPredicate "Monad" [STVar "m"]] "Monad" [STypeApp (STVar "t") (STVar "m")]] _] _ _ _ _ _)) -> True;
+        _ -> False
+      });
+    check "Parser accepts multi-var, multi-premise, 0-premise, mixed superclasses, and double-paren round-trip"
+      (case parseMlf "Multi" (unlines
+        [ "module Multi where"
+        , "class (Eq t, forall (m :: * -> *) a. (Eq a, Monad m) => Show (t m a), forall m. Functor (t m)) => Mix (t :: (* -> *) -> * -> *) where { mix :: t Identity Int -> Int }"
+        , "class ((forall (m :: * -> *). (Monad m) => Monad (t m))) => DoubleParen (t :: (* -> *) -> * -> *) where { dp :: t Identity Int -> Int }"
+        , "f :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (forall m'. Monad m' => Monad (t m'), Monad m) => t m Int -> t m Int"
+        , "f x = x"
+        , "main = 1"
+        ]) of {
+        Right (SourceModule _ _ _ _ _ [SClassDecl "Mix" _ [SPredicate "Eq" _, SQuantifiedPredicate [("m", Just (KArrow Star Star)), ("a", Nothing)] [SPredicate "Eq" _, SPredicate "Monad" _] "Show" _, SQuantifiedPredicate [("m", Nothing)] [] "Functor" _] _, SClassDecl "DoubleParen" _ [SQuantifiedPredicate [("m", Just (KArrow Star Star))] [SPredicate "Monad" _] "Monad" _] _] _ _ _ _ _) -> True;
+        _ -> False
+      });
+    check "Parser preserves Rank-2 function types without mistaking them for quantified contexts"
+      (isRight (parseMlf "Rank2" "module Rank2 where\nf :: (forall a. a -> a) -> Int\nf g = g 1\ng :: forall (m :: * -> *). Monad m => (forall a. a -> a) -> m Int\ng h = pure (h 2)\nmain = 1\n"));
+    expectParseReject "Parser rejects empty forall . quantified constraint"
+      "module Bad where\nclass (forall . Monad Int) => Bad a where { bad :: a }\nmain = 1\n"
+      "quantified constraint requires at least one type variable";
+    expectParseReject "Parser rejects 0-var implication (Eq a => Show a) => in class superclass"
+      "module Bad where\nclass (Eq a => Show a) => Bad a where { bad :: a }\nmain = 1\n"
+      "implication predicate without forall variables is not supported";
+    expectParseReject "Parser rejects 0-var implication in mixed context (Eq a, (Show a => Ord a)) =>"
+      "module Bad where\nclass (Eq a, (Show a => Ord a)) => Bad a where { bad :: a }\nmain = 1\n"
+      "implication predicate without forall variables is not supported";
+    expectParseReject "Parser rejects 0-var grouped implication ((Eq a, Show a) => Ord a) =>"
+      "module Bad where\nclass ((Eq a, Show a) => Ord a) => Bad a where { bad :: a }\nmain = 1\n"
+      "implication predicate without forall variables is not supported";
+    expectParseReject "Parser rejects 0-var implication in function signature"
+      "module Bad where\nf :: forall a. (Eq a => Show a) => a -> a\nf x = x\nmain = 1\n"
+      "implication predicate without forall variables is not supported";
+    expectParseReject "Parser rejects nested implication inside quantified constraint"
+      "module Bad where\nclass (forall m. Functor m => Monad m => Monad (t m)) => Bad (t :: (* -> *) -> * -> *) where { bad :: t Identity Int }\nmain = 1\n"
+      "nested implication in quantified constraint is not supported";
+    expectParseReject "Parser rejects nested quantified constraint in head"
+      "module Bad where\nclass (forall m. Monad m => (forall n. Monad n => Monad (t m))) => Bad (t :: (* -> *) -> * -> *) where { bad :: t Identity Int }\nmain = 1\n"
+      "nested quantified constraint in head is not supported";
+    let {
+      nestedHeadFrom base = foldlStrict (\inner _ -> "(forall a. C a (" ++ inner ++ ")) => Int") base (range 1 25);
+      nestedHead = nestedHeadFrom "Int";
+      mixedBadHead = foldlStrict (\inner _ -> "(Eq a, ((forall b. C b (" ++ inner ++ ")))) => Int") "Int ->" (range 1 25);
+      missingResult input = case P.parseAnnotation input of {
+        Left msg -> containsText "unexpected )" msg;
+        Right _ -> False
+      };
+      wrappedPredicate n =
+        "(Eq t, " ++ concatStrings (replicate n "(") ++ "C t" ++ concatStrings (replicate n ")") ++ ") => t -> Int";
+      deepClass context = "module Bad where\nclass " ++ context ++ " => Bad t where { bad :: t }\nmain = 1\n"
+    };
+    check "twenty-five nested no-premise heads parse once then fail quantified argument admission"
+      (case P.parseAnnotation nestedHead of {
+        Right (SAnnotation [] (SQualified [p] _)) ->
+          case Classes.resolveQuantifiedPredicate (DataEnv M.empty M.empty M.empty)
+            (M.singleton "C" [Star, Star]) M.empty p of {
+              Left msg -> containsText "class constraints must be translated before kind checking" msg;
+              _ -> False
+          };
+        _ -> False
+      });
+    check "malformed quantified heads keep the innermost arrow error across 25 contexts"
+      (missingResult (nestedHeadFrom "Int ->") && missingResult mixedBadHead &&
+       missingResult "(Eq a, forall b. C b (Int ->)) => a -> Int");
+    check "rank-N arguments without a context arrow remain ordinary types"
+      (isRight (P.parseAnnotation "(forall a. a -> a) -> Int") &&
+       isRight (P.parseAnnotation "((forall a. Eq a => a -> a)) -> Int"));
+    check "predicate parentheses allow 64 redundant pairs and reject 65"
+      (isRight (P.parseAnnotation (wrappedPredicate 64)) &&
+       case P.parseAnnotation (wrappedPredicate 65) of {
+         Left msg -> containsText "predicate parentheses exceed nesting limit" msg;
+         Right _ -> False
+       });
+    expectParseReject "nested forall is rejected at the first nested binder"
+      (deepClass ("(" ++ concatStrings (replicate 2000 "forall a. ") ++ "C a)"))
+      "nested quantified constraint in head is not supported";
+    expectParseReject "redundant predicate parentheses have bounded nesting"
+      (deepClass (concatStrings (replicate 2000 "(") ++ "C t" ++ concatStrings (replicate 2000 ")")))
+      "predicate parentheses exceed nesting limit";
+    check "shared-haskell-v1 rejects quantified constraint in instance context"
+      (case parseShared "BadInst" "class C (t :: (* -> *) -> * -> *) where { c :: t Maybe Int }\ninstance (forall m. Monad m => Monad (t m)) => C t where { c = c }\nmain = 1" of {
+        Left msg -> containsText "quantified constraints are not supported in instance contexts" msg;
+        Right _ -> False
+      });
+
+    -- 2. Kind inference & semantic validation (positive & negative)
+    expectReject "Explicit forall (m :: *). is rigid and rejected when * -> * is needed" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class (forall (m :: *). Monad m => Monad (t m)) => BadTrans (t :: (* -> *) -> * -> *) where { bt :: t IO Int }"
+        , "main = 1"
+        ]) "Inference" "kind mismatch in quantified constraint";
+    expectReject "Explicit forall (m :: *). in function signature is rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "f :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (forall (m' :: *). Monad m' => Monad (t m')) => t m Int -> t m Int"
+        , "f x = x"
+        , "main = 1"
+        ]) "Inference" "kind mismatch in quantified constraint";
+    expectReject "Head coverage checked after type synonym expansion rejects dead quantified variable" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type ConstK (a :: * -> *) (b :: * -> *) = a"
+        , "class (forall m. Monad m => Monad (ConstK (t IO) m)) => BadCov (t :: (* -> *) -> * -> *) where { bc :: t IO Int }"
+        , "main = 1"
+        ]) "Inference" "quantified constraint variables must occur free in head";
+    expectReject "Duplicate quantified variable rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class (forall m m. Monad m => Monad (t m)) => BadDup (t :: (* -> *) -> * -> *) where { bd :: t IO Int }"
+        , "main = 1"
+        ]) "Inference" "duplicate quantified constraint variable";
+    expectParseReject "Parser rejects a nested quantified premise before reading it"
+      (unlines
+        [ "module Bad where"
+        , "class (forall m. (forall n. Monad n => Monad (t n)) => Monad (t m)) => BadNest (t :: (* -> *) -> * -> *) where { bn :: t IO Int }"
+        , "main = 1"
+        ]) "nested quantified constraints are not supported";
+    expectReject "HasCallStack in quantified constraint head rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class (forall m. Monad m => HasCallStack) => BadCS (t :: (* -> *) -> * -> *) where { bcs :: t IO Int }"
+        , "main = 1"
+        ]) "ModuleResolution" "HasCallStack is not allowed in quantified constraints";
+    expectReject "HasCallStack in quantified constraint premise rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class (forall m. HasCallStack => Monad (t m)) => BadCS2 (t :: (* -> *) -> * -> *) where { bcs2 :: t IO Int }"
+        , "main = 1"
+        ]) "Inference" "HasCallStack is not permitted in a quantified constraint";
+    expectReject "Superclass cycle through quantified head (A -> B -> A) rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class (forall a. B a) => A a where { ma :: a -> Int }"
+        , "class (forall a. A a) => B a where { mb :: a -> Int }"
+        , "main = 1"
+        ]) "Inference" "cyclic superclass hierarchy";
+    expectReject "Self superclass cycle through quantified head (A -> A) rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class (forall a. A a) => A a where { ma :: a -> Int }"
+        , "main = 1"
+        ]) "Inference" "cyclic superclass hierarchy";
+    expectReject "Quantified constraint in instance context rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class C (t :: (* -> *) -> * -> *) where { mc :: t IO Int }"
+        , "data Box (m :: * -> *) a = Box (m a)"
+        , "instance (forall m. Monad m => Monad (Box m)) => C Box where { mc = Box (ioReturn 1) }"
+        , "main = 1"
+        ]) "Inference" "quantified constraints are not permitted in an instance context";
+    expectReject "UndecidableInstances cannot relax coverage of a quantified superclass" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE UndecidableInstances #-}"
+        , "module Bad where"
+        , "class QGet a b | a -> b where { qget :: a -> b }"
+        , "class (forall a. QGet a t => QGet t Int) => QCap t where { qcap :: t -> Int }"
+        , "main = 1"
+        ]) "Inference" "quantified constraint variables must occur free in head";
+    expectReject "UndecidableInstances cannot introduce a quantified instance premise" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE UndecidableInstances #-}"
+        , "module Bad where"
+        , "class C a where { c :: a -> Int }"
+        , "class D a where { d :: a -> Int }"
+        , "instance (forall a. C a) => D Int where { d n = n }"
+        , "main = 1"
+        ]) "Inference" "quantified constraints are not permitted in an instance context";
+    -- An unused result still has to agree with the evidence in scope.
+    let {
+      convertClass = "class Convert a b | a -> b where { convert :: a -> b }; ";
+      throughSub = convertClass ++ "class Convert a b => Sub a b where { sub :: a -> b }; ";
+      discarded = "(\\x y -> x) 42 (convert x) } in 42";
+      fdInt label text = checkCompiledInt label ImplicitPrelude M.empty text 42
+    };
+    fdInt "FD given improves a discarded result"
+      (convertClass ++ "let { f :: forall a b. Convert a b => a -> Int; f = \\x -> " ++ discarded);
+    fdInt "FD given-projection improves a discarded result"
+      (throughSub ++ "let { f :: forall a b. Sub a b => a -> b -> Int; f = \\x y -> " ++ discarded);
+    pairResult <- compileMlf ImplicitPrelude M.empty
+      (convertClass ++ "let f = \\x -> (convert x, convert x) in f");
+    pairCompiled <- recursiveRight "FD wanted-pair" (mapLeft C.prettyError pairResult);
+    check ("FD wanted-pair shares one dictionary and one result variable / " ++ C.sourceType pairCompiled)
+      (case C.inferredType pairCompiled of {
+        XForall a XBot (XForall b XBot (XArrow (XCon _ [u,v]) (XArrow x (XCon "(,)" [y,z])))) ->
+          containsText "Convert " (C.sourceType pairCompiled) &&
+          all (\t -> XT.alphaEq t (XVar a)) [u,x] &&
+          all (\t -> XT.alphaEq t (XVar b)) [v,y,z];
+        _ -> False
+      });
+    -- The FD ignores t. Erasing a rule's forall would force Int ~ Bool
+    -- on the first column match, even though the rule cannot prove this use.
+    let {
+      pickClass = "class Pick a b t | a -> b where { pick :: a -> t -> b }; ";
+      pickInt = pickClass ++ "instance Pick Int Int Int where { pick x y = x }; ";
+      rule = "(forall t. Pick Int Bool t)";
+      cap = "class " ++ rule ++ " => Cap a where { cap :: a -> Int }; ";
+      usePick given = "let { f :: " ++ given ++ " => Int -> Int; f = \\x -> pick x 42 } in 42";
+      needRule = "let { need :: " ++ rule ++ " => Int -> Int; need = \\x -> x } in "
+    };
+    fdInt "FD ignores a premise-free quantified given" (pickInt ++ usePick rule);
+    fdInt "FD ignores a quantified given with a premise"
+      (pickInt ++ usePick "(forall t. Eq t => Pick Int Bool t)");
+    fdInt "FD ignores a selector returning a quantified rule" (pickInt ++ cap ++ usePick "Cap Int");
+    fdInt "FD ignores a forwarded quantified wanted"
+      (pickInt ++ needRule ++ "let { f :: " ++ rule ++ " => Int -> Int; f = \\x -> need x } in 42");
+    expectReject "FD leaves an unsatisfied quantified superclass to evidence resolution" ImplicitPrelude M.empty
+      (pickInt ++ cap ++ "instance Cap Int where { cap x = x }; cap 42")
+      "Resolution" "no instance or given constraint";
+    let {
+      pickDecl = DataDecl "Pick" ["a","b","t"] [ConstructorDecl "MkPick" []];
+      witnessType = SForall Flexible "t" SBottom (SCon "Pick" [SCon "Int" [],SCon "Bool" [],STVar "t"]);
+      requests name = [SWanted name [], SWantedRefs name [], SWantedScope name (CandidateEnvironment GlobalScope [])];
+      hasRole expected expr = case Constraint.generateProgram (SProgram [pickDecl] (SGivenScope [] expr)) of {
+        Left _ -> False;
+        Right cs -> case Constraint.skeleton cs of {
+          QuantifiedWanted _ _ -> expected;
+          Typed _ _ -> not expected
+        }
+      };
+      witnesses = requests "$MLF.Quantified"
+    };
+    check "FD request provenance survives explicit, referenced and shared candidate stores"
+      (all (hasRole False) (requests "Pick") && all (hasRole True) witnesses &&
+       all (hasRole True) (map (SChecked witnessType) witnesses));
+    -- Exercise both parameter representations before elaboration. The
+    -- graphs differ only in the owner of t: forall t. Pick Int Bool t -> Int
+    -- versus (forall t. Pick Int Bool t) -> Int. A flexible constructor
+    -- below Pick is present in both and cannot decide the outcome.
+    let {
+      pickInstance = XCon "Pick" [intT,intT,intT];
+      pickCandidates = [(InstanceEvidence, "pickInt", pickInstance)];
+      pickGraph owner = Graph.mkGraph (IM.fromList
+        [ (0, Node (GGen 1) Nothing Flexible)
+        , (1, Node (GArr 2 6) (Just 0) Flexible)
+        , (2, Node (GCon "Pick" [3,4,5]) (Just 1) Rigid)
+        , (3, Node (GCon "Int" []) (Just 2) Flexible)
+        , (4, Node (GCon "Bool" []) (Just 2) Rigid)
+        , (5, Node GBot (Just owner) Flexible)
+        , (6, Node (GCon "Int" []) (Just 1) Rigid)
+        , (7, Node (GGen 8) (Just 0) Flexible)
+        , (8, Node (GCon "Int" []) (Just 7) Flexible)
+        ]) IM.empty 9;
+      slot = XName 0 "slot";
+      slotBody = Typed 7 (FIntegerLiteral 42);
+      slotProof = Edge 7 6;
+      slotLambda = FLambda slot 2 slotBody slotProof;
+      solveSlot candidates form owner = Constraint.solveFileConstraintsWithDeps
+        (FunDepEnv Data.emptyDataEnv (M.singleton "Pick" [([0],[1])]) candidates)
+        True Constraint.NoFlushCache (Constraints (pickGraph owner) (Typed 0 form) [] []);
+      fdMismatch outcome = case outcome of {
+        Left msg -> containsText "type constructor mismatch" msg; _ -> False
+      };
+      checkSlot label form = do {
+        check (label ++ " ordinary parameter exposes incompatible output")
+          (fdMismatch (solveSlot pickCandidates form 1));
+        check (label ++ " keeps the inner forall local") (isRight (solveSlot pickCandidates form 2))
+      };
+      directRows ty = [(GivenEvidence, "given", ty)];
+      selectorRows ty = let { a = XTyVar 17; parent t = XCon "Cap" [t] } in
+        [(GivenEvidence, "parent", parent intT),
+         (SuperclassEvidence, "selector", XForall a XBot (XArrow (parent (XVar a)) ty))];
+      checkRows label rows = let {
+        t = XTyVar 18;
+        headTy = XCon "Pick" [intT,intT,XVar t];
+        skips ty = isRight (solveSlot (rows (XForall t XBot ty)) slotLambda 1)
+      } in do {
+        check (label ++ " preserves an ordinary fact") (fdMismatch (solveSlot (rows pickInstance) slotLambda 1));
+        check (label ++ " excludes both rule shapes") (skips headTy && skips (XArrow (XCon "Eq" [XVar t]) headTy))
+      }
+    };
+    checkSlot "FD lambda" slotLambda;
+    checkSlot "FD dictionary prefix" (FBindDictionaries [(slot,2)] slotBody slotProof);
+    checkRows "FD declared given" directRows;
+    checkRows "FD declared selector" selectorRows;
+    expectReject "UndecidableInstances expansion under a quantified witness keeps depth 64" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE UndecidableInstances #-}"
+        , "module Bad where"
+        , "data Box a = Box a"
+        , "class C a where { c :: a -> Int }"
+        , "instance forall a. C (Box a) => C a where { c _ = 0 }"
+        , "class (forall a. C a) => D t where { d :: t -> Int }"
+        , "instance D Int where { d x = x }"
+        , "main = d (42 :: Int)"
+        ]) "Resolution" "dictionary resolution depth limit exceeded";
+    expectReject "Quantified constraint in class method signature rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class C (t :: (* -> *) -> * -> *) where { mc :: forall (m :: * -> *). (forall m'. Monad m' => Monad (t m')) => t m Int -> t m Int }"
+        , "main = 1"
+        ]) "Inference" "quantified constraints are not permitted in class method contexts";
+    expectReject "An ordinary predicate and a default do not admit a quantified method context" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "class Bad (f :: * -> *) where"
+        , "  bad :: forall b. (Eq b, forall x. Eq x => Eq (f x)) => f b -> Bool"
+        , "  bad x = x == x"
+        , "main = 1"
+        ]) "Inference" "quantified constraints are not permitted in class method contexts";
+    expectReject "Quantified constraint inside arrow rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "f :: forall (t :: (* -> *) -> * -> *). ((forall m. Monad m => Monad (t m)) => Int) -> Int"
+        , "f _ = 1"
+        , "main = 1"
+        ]) "Inference" "class constraints must occur at the outside of a type scheme";
+    expectReject "Higher-rank forall inside quantified constraint argument rejected (R1 P1-6)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "data T a b = T a b"
+        , "class C a where { c :: a -> Int }"
+        , "f :: (forall a. C (T a (forall b. b -> b))) => Int -> Int"
+        , "f x = x"
+        , "main = 1"
+        ]) "Inference" "higher-rank type inside quantified constraint argument";
+    expectReject "Exponential doubling kind in quantified constraint rejected cleanly by bounded kind solver (R1 P0-2)" ImplicitPrelude M.empty
+      (let {
+        ks = range 0 23;
+        rowParams = intercalate " " (map (\i -> "a" ++ showInt i) ks);
+        qVars = intercalate " " (map (\i -> "f" ++ showInt i) ks);
+        rowArgs =
+          intercalate " "
+            ( "f23"
+              : map (\i -> "(f" ++ showInt i ++ " f" ++ showInt (i + 1) ++ " f" ++ showInt (i + 1) ++ ")") (reverse (range 0 22))
+            )
+      } in unlines
+        [ "module Bad where"
+        , "data Row " ++ rowParams ++ " = Row"
+        , "class C a where { c :: a -> Int }"
+        , "class (forall " ++ qVars ++ ". C (Row " ++ rowArgs ++ ")) => D z where { d :: z -> Int }"
+        , "main = 1"
+        ]) "Inference" "quantified constraint kind exceeds size limit";
+    quantifiedTraversalChecks;
+    quantifiedImplicitChecks;
+    quantifiedDictionaryWidthChecks;
+    expectReject "Wide quantified constraint exceeding binder limit rejected cleanly (R1 P0-3)" ImplicitPrelude M.empty
+      (let {
+        ks = range 0 64;
+        vars = intercalate " " (map (\i -> "a" ++ showInt i) ks)
+      } in unlines
+        [ "module Bad where"
+        , "class C a where { c :: a -> Int }"
+        , "class (forall " ++ vars ++ ". C a0) => D z where { d :: z -> Int }"
+        , "main = 1"
+        ]) "ModuleResolution" "quantified constraint exceeds binder limit";
+    expectReject "Wide quantified constraint exceeding premise limit rejected cleanly (R1 P0-3)" ImplicitPrelude M.empty
+      (let {
+        prems = intercalate ", " (replicate 65 "C a")
+      } in unlines
+        [ "module Bad where"
+        , "class C a where { c :: a -> Int }"
+        , "class (forall a. (" ++ prems ++ ") => C a) => D z where { d :: z -> Int }"
+        , "main = 1"
+        ]) "ModuleResolution" "quantified constraint exceeds premise limit";
+    expectReject "Local quantified signature kind mismatch against captured outer variable rejected (R1 P1-4)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "f :: forall (t :: *). t -> Int"
+        , "f x = let { go :: (forall n. Monad n => Monad (t n)) => Int -> Int; go y = y } in go 1"
+        , "main = 1"
+        ]) "Inference" "kind mismatch in quantified constraint";
+
+    -- 3. End-to-end compilation, X.Check, IndependentCheck, xMLF round-trip & execution
+    let {
+      boxEq = unlines
+        [ "data Box a = Box a"
+        , "instance forall a. Eq a => Eq (Box a) where { (==) (Box x) (Box y) = x == y }"
+        ]
+    };
+    checkCompiledInt "A constrained default uses its Eq argument to instantiate its owner's quantified superclass"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , boxEq
+        , "class (forall a. Eq a => Eq (f a)) => CompareF (f :: * -> *) where"
+        , "  sameF :: forall b. Eq b => f b -> f b -> Bool"
+        , "  sameF x y = x == y"
+        , "instance CompareF Box where {}"
+        , "givenF :: forall (f :: * -> *) b. (CompareF f, Eq b) => f b -> f b -> Bool"
+        , "givenF x y = sameF x y"
+        , "ruleF :: forall (g :: * -> *) b. (forall a. Eq a => Eq (g a), Eq b) => Box (g b) -> Box (g b) -> Bool"
+        , "ruleF x y = sameF x y"
+        , "main = if sameF (Box True) (Box True) then"
+        , "         if givenF (Box False) (Box True) then 0 else"
+        , "           if ruleF (Box (Box True)) (Box (Box True)) then 42 else 0"
+        , "       else 0"
+        ]) 42;
+    checkCompiledInt "A constrained instance method projects a rule and improves a discarded FD result"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , boxEq
+        , "class Convert a b | a -> b where { convert :: a -> b }"
+        , "instance Convert Int Bool where { convert n = n == 42 }"
+        , "class (forall a. Eq a => Eq (f a)) => HasEq (f :: * -> *) where { tag :: f Int -> Int }"
+        , "instance HasEq Box where { tag (Box n) = n }"
+        , "class (forall a. Eq a => Eq (f a)) => UseEq (f :: * -> *) t where"
+        , "  useEq :: forall a b. (Convert a b, Eq a) => f a -> f a -> a -> t -> Int"
+        , "instance forall (f :: * -> *). HasEq f => UseEq f Int where"
+        , "  useEq u v x n = if u == v then (\\keep unused -> keep) n (convert x) else 0"
+        , "main = useEq (Box 3) (Box 3) (42 :: Int) (42 :: Int)"
+        ]) 42;
+    -- Put the second binder first in the evidence at both levels. The
+    -- method itself keeps a single binder to isolate superclass layout.
+    checkCompiledInt "Reverse forall in a function and a two-binder superclass under an instance given"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , boxEq
+        , "outer :: forall a (m :: * -> *). (forall x. Eq x => Eq (m x)) => a -> m Int -> Bool"
+        , "outer _ mx = mx == mx"
+        , "data Tag t = Tag t"
+        , "class Row t a b where { row :: t -> a -> b -> b -> Bool }"
+        , "instance forall t a b. (Eq t, Eq b) => Row (Tag t) a b where"
+        , "  row (Tag z) _ x y = if z == z then x == y else False"
+        , "class (forall a b. Eq b => Row t a b) => Rows t where"
+        , "  matches :: forall b. Eq b => t -> b -> b -> Bool"
+        , "instance forall t. Eq t => Rows (Tag t) where { matches _ x y = x == y }"
+        , "project :: forall t. Rows t => t -> Bool"
+        , "project t = if matches t False True then False else row t (0 :: Int) True True"
+        , "main = if outer True (Box 7) then (if project (Tag (1 :: Int)) then 42 else 0) else 0"
+        ]) 42;
+    -- Both fields mention their second binder first. In the Wrapped method
+    -- only the Gather t projection and the local Combine m can supply Row t a m.
+    checkCompiledInt "GivenAM and ContextAM with a reversed quantified superclass and a quantified caller"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "class Combine m where { combine :: m -> m -> m }"
+        , "instance Combine Int where { combine x y = x + y }"
+        , "data Box a = Box a"
+        , "instance forall a. Combine a => Combine (Box a) where"
+        , "  combine (Box x) (Box y) = Box (combine x y)"
+        , "class Row (t :: * -> *) a b where { row :: (a -> b) -> t a -> b }"
+        , "class (forall a b. Combine b => Row t a b) => Gather (t :: * -> *) where"
+        , "  gather :: forall a m. Combine m => (a -> m) -> t a -> m"
+        , "data Duo p a = Duo p a a"
+        , "instance forall p a b. (Eq p, Combine b) => Row (Duo p) a b where"
+        , "  row f (Duo p x y) = if p == p then combine (f x) (f y) else f x"
+        , "instance forall p. Eq p => Gather (Duo p) where"
+        , "  gather f xs = row f xs"
+        , "newtype Wrapped t a = Wrapped (t a)"
+        , "instance forall (t :: * -> *) a b. (Gather t, Combine b) => Row (Wrapped t) a b where"
+        , "  row f (Wrapped xs) = gather f xs"
+        , "instance forall (t :: * -> *). Gather t => Gather (Wrapped t) where"
+        , "  gather f (Wrapped xs) = row f xs"
+        , "point :: Bool -> Int"
+        , "point x = if x then 20 else 22"
+        , "viaRow :: forall (t :: * -> *). Gather t => t Bool -> Int"
+        , "viaRow xs = row point xs"
+        , "viaRule :: forall (t :: * -> *) (g :: * -> *). (Gather t, forall x. Combine x => Combine (g x)) => (Bool -> g Int) -> t Bool -> g Int"
+        , "viaRule f xs = gather f xs"
+        , "main = if viaRow (Wrapped (Duo (1 :: Int) True True)) == 40 then"
+        , "         case viaRule (\\x -> Box (point x)) (Wrapped (Duo (2 :: Int) False True)) of { Box n -> n }"
+        , "       else 0"
+        ]) 42;
+    checkCompiledInt "implicit outer transformer and locally quantified Monad premise"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "class C (f :: * -> *) where { c :: f Int -> Int }"
+        , "data WrapQ (m :: * -> *) a = WrapQ a"
+        , "instance forall (m :: * -> *). C (WrapQ m) where { c (WrapQ n) = n }"
+        , "f :: (forall m. Monad m => C (t m)) => t IO Int -> Int"
+        , "f x = c x"
+        , "seed :: WrapQ IO Int"
+        , "seed = WrapQ 37"
+        , "main = f seed"
+        ]) 37;
+    checkCompiledInt "MonadTrans, transitive Monad/Applicative/Functor, 2-layer stack, 0-premise, liftCallCC signature, covariant forwarding, unsigned call, local call, type synonym, outer context & shadowing"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , commonDefs
+        , "type IdK (f :: * -> *) = f"
+        , "class (forall m. Monad m => Monad (t (IdK m))) => MonadTrans (t :: (* -> *) -> * -> *) where"
+        , "  lift :: forall (m :: * -> *) a. m a -> t m a"
+        , "instance forall r. MonadTrans (ReaderT r) where { lift ma = ReaderT (\\_ -> ma) }"
+        , "instance MonadTrans IdentityT where { lift ma = IdentityT ma }"
+        , "class MonadTrans t => SubTrans (t :: (* -> *) -> * -> *) where { subTag :: t Identity Int -> Int }"
+        , "instance forall r. SubTrans (ReaderT r) where { subTag _ = 1 }"
+        , "class (forall m. Functor (t m)) => AlwaysFunctor (t :: (* -> *) -> * -> *) where { afVal :: t Identity Int -> Int }"
+        , "data ConstT (m :: * -> *) a = ConstT a"
+        , "instance forall (m :: * -> *). Functor (ConstT m) where { fmap f (ConstT a) = ConstT (f a) }"
+        , "instance AlwaysFunctor ConstT where { afVal (ConstT n) = n }"
+        , "class (forall r. Eq r => Eq (w r)) => WrapEq (w :: * -> *) where { wsTag :: w Int -> Int }"
+        , "data BoxW r a = BoxW a"
+        , "instance forall r a. Eq a => Eq (BoxW r a) where { (==) (BoxW x) (BoxW y) = x == y }"
+        , "instance forall r. Eq r => WrapEq (BoxW r) where { wsTag _ = 2 }"
+        , "useTrans :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, Monad m) => m Int -> t m Int"
+        , "useTrans mx = fmap (\\x -> x + 1) (pure (\\y -> y + 2) <*> (lift mx >>= (\\z -> pure (z + 3))))"
+        , "useTwo :: forall (t :: (* -> *) -> * -> *) (u :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, MonadTrans u, Monad m) => m Int -> t (u m) Int"
+        , "useTwo mx = lift (lift mx >>= (\\a -> pure (a + 1))) >>= (\\b -> pure (b + 2))"
+        , "useAF :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). AlwaysFunctor t => t m Int -> t m Int"
+        , "useAF = fmap (\\x -> x + 3)"
+        , "useQuant :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (forall m'. Monad m' => Monad (t m'), Monad m) => t m Int -> t m Int"
+        , "useQuant tma = tma >>= (\\x -> pure (x + 4))"
+        , "forwardFromSub :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (SubTrans t, Monad m) => t m Int -> t m Int"
+        , "forwardFromSub = useQuant"
+        , "covariantFun :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (forall m'. Monad m' => Functor (t m'), Monad m) => t m Int -> t m Int"
+        , "covariantFun = fmap (\\x -> x + 5)"
+        , "forwardCov :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, Monad m) => t m Int -> t m Int"
+        , "forwardCov = covariantFun"
+        , "concreteQ :: ReaderT Int Identity Int -> ReaderT Int Identity Int"
+        , "concreteQ = useQuant"
+        , "unsignedQ = useQuant (ReaderT (\\r -> Identity (r + 1)))"
+        , "localQ :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, Monad m) => t m Int -> t m Int"
+        , "localQ x = let { go :: (forall n. Monad n => Monad (t n)) => t m Int -> t m Int; go y = useQuant y } in go x"
+        , "localShadow :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, Monad m) => t m Int -> Int"
+        , "localShadow x = let { go :: forall (m :: *). (forall n. Monad n => Monad (t n)) => m -> m; go z = z } in go 0"
+        , "loopQuant b x = case b of { True -> useQuant x; False -> loopQuant True x }"
+        , "useWS :: forall (w :: * -> *). WrapEq w => w Int -> Int"
+        , "useWS x = if x == x then wsTag x else 0"
+        , "main :: Int"
+        , "main ="
+        , "  runIdentity (runReaderT (useTrans (Identity 1)) 0)"           -- 1+3+2+1 = 7
+        , "  + runIdentity (runIdentityT (runReaderT (useTwo (Identity 2)) 0))" -- 2+1+2 = 5
+        , "  + (case useAF (ConstT 3 :: ConstT Identity Int) of { ConstT n -> n })" -- 3+3 = 6
+        , "  + runIdentity (runReaderT (forwardFromSub (ReaderT (\\r -> Identity r))) 1)" -- 1+4 = 5
+        , "  + runIdentity (runReaderT (forwardCov (ReaderT (\\r -> Identity r))) 1)"     -- 1+5 = 6
+        , "  + runIdentity (runReaderT (concreteQ (ReaderT (\\r -> Identity r))) 1)"      -- 1+4 = 5
+        , "  + runIdentity (runReaderT unsignedQ 1)"                                       -- 1+1+4 = 6
+        , "  + runIdentity (runReaderT (localQ (ReaderT (\\r -> Identity r))) 0)"         -- 0+4 = 4
+        , "  + localShadow (ReaderT (\\r -> Identity r))"                                   -- 0
+        , "  + (runIdentity (runReaderT (loopQuant False (ReaderT (\\r -> Identity r))) 0) - 4)" -- 4-4 = 0
+        , "  - useWS (BoxW 0 :: BoxW Int Int)"                                             -- -2 -> total 42
+        ]) 42;
+
+    checkCompiledInt "instance method local quantified signature captures its instance variable"
+      ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "data Box a = Box a"
+        , "data PairF a b = PairF a b"
+        , "class C a where { mc :: a -> Int }"
+        , "class F a where { mf :: a -> Int }"
+        , "instance forall a. F (Box a) where { mf x = let { go :: (forall b. C (PairF a b) => C (PairF a b)) => Int -> Int; go n = n } in go 42 }"
+        , "main :: Int"
+        , "main = mf (Box 0)"
+        ]) 42;
+
+    -- 3b. Ordinary deep Box^64 instance proof preserved without quantified depth cap (R1 P1-1)
+    checkCompiledInt "Ordinary non-quantified C (Box^64 Int) proof succeeds without 64-depth truncation (R1 P1-1)"
+      ImplicitPrelude M.empty
+      (let {
+        mkVal n = if n == 0 then "0" else "(Box " ++ mkVal (n - 1) ++ ")"
+      } in unlines
+        [ "module Main where"
+        , "data Box a = Box a"
+        , "class C a where { c :: a -> Int }"
+        , "instance C Int where { c x = x }"
+        , "instance forall a. C a => C (Box a) where { c (Box x) = c x + 1 }"
+        , "main :: Int"
+        , "main = c " ++ mkVal 64
+        ]) 64;
+
+    -- A generated superclass must request the entire implication. Chain0
+    -- consumes the first slot, so Chain255 is the final admissible row.
+    do {
+      let {
+        header = "module Main where\nimport MLF.Primitive (Int)\n";
+        chain i = "Chain" ++ showInt i;
+        declare top arg i =
+          let { parent = if i == top then "" else chain (i + 1) ++ " " ++ arg ++ " => " }
+          in "class " ++ parent ++ chain i ++ " a where { m" ++ showInt i ++ " :: a -> Int }";
+        hierarchy top arg = unlines (map (declare top arg) (reverse (range 0 top)));
+        wrap headText = unlines
+          [ "class (forall a. Chain0 a => " ++ headText ++ ") => Wrap t where { w :: t -> Int }"
+          , "instance Wrap Int where { w x = x }"
+          , "main = w (42 :: Int)"
+          ];
+        quantifiedChain n = header ++ hierarchy n "a" ++ wrap (chain n ++ " a");
+        doubling = header ++ unlines
+          [ "data PairF a b = PairF a b"
+          , "data BoxF a = BoxF a"
+          , "class D a where { md :: a -> Int }"
+          , "instance forall a. D (BoxF a) where { md _ = 0 }"
+          ] ++ hierarchy 40 "(PairF a a)" ++ wrap "D (BoxF a)";
+        ordinary = header ++ hierarchy 260 "a" ++ unlines
+          [ "class Chain260 a => Wrap a t where { w :: a -> t -> Int }"
+          , "instance forall a. Chain0 a => Wrap a Int where { w _ n = n }"
+          , "main = let { use :: forall a. Chain0 a => a -> Int; use x = w x (42 :: Int) } in 42"
+          ];
+        acceptsChain label src = do {
+          outcome <- compileMlf NoImplicitPrelude M.empty src;
+          compiled <- recursiveRight label (mapLeft C.prettyError outcome);
+          checked <- recursiveRight (label ++ " IndependentCheck") (Independent.checkClosed (C.compiledTerm compiled));
+          check label (IndependentType.alphaEq checked intT);
+          groundLocalInt label (C.compiledTerm compiled) 42
+        }
+      };
+      acceptsChain "generated quantified superclass accepts 255 projections" (quantifiedChain 255);
+      expectReject "generated quantified superclass rejects projection 256" NoImplicitPrelude M.empty
+        (quantifiedChain 256) "Resolution" "dictionary closure limit exceeded";
+      expectReject "generated quantified superclass rejects projection 260" NoImplicitPrelude M.empty
+        (quantifiedChain 260) "Resolution" "dictionary closure limit exceeded";
+      expectReject "generated quantified superclass rejects doubling before the BoxF instance" NoImplicitPrelude M.empty
+        doubling "Resolution" "type-size limit";
+      acceptsChain "ordinary instance superclass can project 260 times" ordinary
+    };
+
+    -- 3c. Outer lambda XName does not collide with quantified evidence lambdas across multi-premise gap (R1 P1-2)
+    checkCompiledInt "Quantified evidence lambdas avoid outer ordinary lambda XName identities (R1 P1-2)"
+      ImplicitPrelude M.empty
+      (let {
+        prems = intercalate ", " (replicate 12 "D a")
+      } in unlines
+        [ "module Main where"
+        , "class D a where { dd :: a -> Int }"
+        , "class E b where { ee :: b -> Int }"
+        , "instance D Int where { dd _ = 1 }"
+        , "instance E Int where { ee x = x + 40 }"
+        , "use :: (forall a. (" ++ prems ++ ") => D a) => Int -> Int"
+        , "use n = n + dd 0"
+        , "outer :: forall b. E b => b -> Int"
+        , "outer x = use (ee x)"
+        , "main :: Int"
+        , "main = outer 1"
+        ]) 42;
+
+    -- 3d. Quantified-only unsigned single-member self-recursive worker compiles & checks cleanly (终审二席 P1-1)
+    do {
+      resOnly <- compileMlf ImplicitPrelude M.empty
+        (unlines
+          [ "module Main where"
+          , "data Box a = Box a"
+          , "class C a where { mc :: a -> Int }"
+          , "class D a where { md :: a -> Int }"
+          , "need :: (forall a. C a => D (Box a)) => Bool -> Bool"
+          , "need b = b"
+          , "loopOnly x = loopOnly (need x)"
+          , "main :: Int"
+          , "main = 42"
+          ]);
+      compOnly <- recursiveRight "compile quantified-only unsigned self-recursive worker" (mapLeft C.prettyError resOnly);
+      _ <- recursiveRight "IndependentCheck quantified-only unsigned self-recursive worker"
+        (Independent.checkClosed (C.compiledTerm compOnly));
+      groundLocalInt "quantified-only unsigned self-recursive worker compiles cleanly" (C.compiledTerm compOnly) 42
+    };
+
+    check "recursive worker checks ordinary registry slots on both sides of a quantified slot"
+      (let {
+        token = Classes.quantifiedClassToken;
+        worker = SBindDictionaries ["g1", "g2"] (SLetRec [("loop", InferRecursive, SVar "loop")] (SVar "loop"));
+        member = ("owner", Nothing, worker);
+        labels cs = Source.workerPrefixLabels
+          (Source.PreparedGroup [member] [member] [] (M.singleton "C" "DC") [("owner", cs, False)] Nothing []);
+        missing cs = case labels cs of {
+          Left msg -> eqString msg "recursive evidence has no ordinary class"; _ -> False
+        }
+      } in missing [token, "Missing"] && missing ["Missing", token] &&
+        (case labels [token, "C"] of { Right Nothing -> True; _ -> False }) &&
+        (case labels ["C", "C"] of { Right (Just [("g1", "C", "DC"), ("g2", "C", "DC")]) -> True; _ -> False }));
+
+    check "forall substitution preserves the original bound and avoids capture in nested qualified types"
+      (let {
+        inner = SQuantifiedPredicate [("a", Just Star)] [] "C" [SCon "Pair" [STVar "b_1", STVar "a"]];
+        p = SPredicate "D" [SForall Flexible "b" (STVar "b_1")
+              (SQualified [inner] (SArrow (STVar "b") (STVar "b_2")))];
+        safe result = case result of {
+          SPredicate "D" [SForall Flexible n (STVar "b")
+            (SQualified [SQuantifiedPredicate [("a", Just Star)] [] "C" [SCon "Pair" [STVar "b", STVar "a"]]]
+              (SArrow (STVar v) (STVar "b_2")))] ->
+                eqString n v && not (elem eqString n ["b", "b_1", "b_2"]);
+          _ -> False
+        }
+      } in safe (Classes.substitutePredicate "b_1" (STVar "b") p) &&
+           safe (Surface.substSPredBasic (M.singleton "b_1" (STVar "b")) p));
+
+    check "Classes.substitutePredicate is capture-avoiding (forward and target-collision reverse, R1 P2-1)"
+      (let {
+        p = SQuantifiedPredicate [("m", Just unaryKind)] [SPredicate "Monad" [STVar "m"]] "Monad" [STypeApp (STVar "t") (STVar "m")];
+        res = Classes.substitutePredicate "t" (SCon "ReaderT" [STVar "m"]) p;
+        pClosed = SQuantifiedPredicate [("m", Just Star)] [] "C" [STVar "m"];
+        resRev = Classes.substitutePredicate "m_1" (STVar "m") pClosed
+      } in (case res of {
+        SQuantifiedPredicate [(v, Just (KArrow Star Star))] [SPredicate "Monad" [STVar v1]] "Monad" [STypeApp (SCon "ReaderT" [STVar "m"]) (STVar v2)] ->
+          not (eqString v "m") && eqString v v1 && eqString v v2;
+        _ -> False
+      }) && (case resRev of {
+        SQuantifiedPredicate [(v, Just Star)] [] "C" [STVar v1] ->
+          not (eqString v "m") && not (eqString v "m_1") && eqString v v1;
+        _ -> False
+      }));
+
+    check "Surface.substSPredBasic is capture-avoiding on quantified predicates (R1 P2-1)"
+      (let {
+        p = SQuantifiedPredicate [("m", Just Star)] [] "C" [SCon "Pair" [STVar "x", STVar "m"]];
+        res = Surface.substSPredBasic (M.singleton "x" (STVar "m")) p
+      } in case res of {
+        SQuantifiedPredicate [(v, Just Star)] [] "C" [SCon "Pair" [STVar "m", STVar v1]] ->
+          not (eqString v "m") && eqString v v1;
+        _ -> False
+      });
+
+    -- 4. Direct Evidence.hs unit tests: priority, diamond, selective backtrack, overlap (no fallback!), depth 64, budget 256, closure 256, InvalidEvidence, maxBound NameId
+    do {
+      let {
+        mkDict name = DataDeclK name [("a", Star)] [ConstructorDecl ("Mk" ++ name) []];
+        mkChainDict i = DataDeclK ("Chain" ++ showInt i) [("a", Star)] [ConstructorDecl ("MkChain" ++ showInt i) []];
+        mkFailDict i = DataDeclK ("Fail" ++ showInt i) [("a", Star)] [ConstructorDecl ("MkFail" ++ showInt i) []];
+        baseDecls =
+          append
+            [ mkDict "DC", mkDict "DD", mkDict "DE", mkDict "DBase", mkDict "DMid1", mkDict "DMid2", mkDict "DTop",
+              DataDeclK "BoxF" [("a", Star)] [ConstructorDecl "MkBoxF" []],
+              DataDeclK "PairF" [("a", Star), ("b", Star)] [ConstructorDecl "MkPairF" []] ]
+            (append (map mkChainDict (range 0 260)) (map mkFailDict (range 0 19)));
+        tv0 = XTyVar 0;
+        tv1 = XTyVar 1;
+        dCon name t = XCon name [t];
+        selTy fromD toD = XForall tv0 XBot (XArrow (dCon fromD (XVar tv0)) (dCon toD (XVar tv0)));
+        qRuleTy premD headD = XForall tv0 XBot (XArrow (dCon premD (XVar tv0)) (dCon headD (XVar tv0)));
+        instD name = (InstanceEvidence, XName 900 ("inst_" ++ name), dCon name intT);
+        isNoEntailment needle res = case res of {
+          Left (Evidence.NoEntailment msg) -> eqString needle "" || containsText needle msg;
+          _ -> False
+        };
+        isInvalidEv res = case res of {
+          Left (Evidence.InvalidEvidence _) -> True;
+          _ -> False
+        }
+      };
+      ds <- recursiveRight "Evidence test DataEnv" (Data.validateDeclarations baseDecls);
+      quantifiedLexicalChecks ds;
+      quantifiedHeadCoverageChecks ds;
+      -- An ordinary instance enters a quantified rule. Inside it a liberal
+      -- instance must recover its context-only argument, then prove the row.
+      let {
+        contextOnly = (InstanceEvidence, XName 940 "deFromOutput",
+          XForall tv1 XBot (XArrow (XCon "PairF" [intT, XVar tv1]) (dCon "DE" intT)));
+        fixedOutput = (InstanceEvidence, XName 941 "fixedOutput", XCon "PairF" [intT, intT]);
+        viaRule = (GivenEvidence, XName 942 "viaRule", qRuleTy "DE" "DD");
+        ordinaryParent = (InstanceEvidence, XName 943 "parent", XArrow (dCon "DD" intT) (dCon "DC" intT));
+        mixedRule rows = Evidence.resolveDictionaryDetailed ds M.empty
+          (ordinaryParent : viaRule : contextOnly : rows) (dCon "DC" intT)
+      };
+      check "quantified fallback recovers a context-only type without assuming its proof"
+        (case mixedRule [fixedOutput] of {
+          Right (XApp (XVarTerm (XName 943 _))
+            (XApp (XTypeApp (XVarTerm (XName 942 _)) _)
+              (XApp (XTypeApp (XVarTerm (XName 940 _)) _) (XVarTerm (XName 941 _))))) ->
+                isNoEntailment "" (mixedRule []);
+          _ -> False
+        });
+      -- 4a: Priority Direct > Ground > Quantified > Instance
+      let {
+        cDirect = [ (GivenEvidence, XName 1 "directD", dCon "DD" intT)
+                  , (GivenEvidence, XName 2 "givenTop", dCon "DTop" intT)
+                  , (SuperclassEvidence, XName 3 "scTopD", selTy "DTop" "DD")
+                  , (GivenEvidence, XName 4 "qCD", qRuleTy "DC" "DD")
+                  , (GivenEvidence, XName 5 "givenC", dCon "DC" intT)
+                  , instD "DD" ];
+        cGround = drop 1 cDirect;
+        cQuant  = drop 3 cDirect;
+        cInst   = [ (GivenEvidence, XName 4 "qCD", qRuleTy "DC" "DD"), instD "DD" ]
+      };
+      check "Evidence priority: Direct beats Ground, Quantified, and Instance"
+        (case Evidence.resolveDictionaryDetailed ds M.empty cDirect (dCon "DD" intT) of {
+          Right (XVarTerm (XName 1 _)) -> True; _ -> False
+        });
+      check "Evidence priority: Ground beats Quantified and Instance"
+        (case Evidence.resolveDictionaryDetailed ds M.empty cGround (dCon "DD" intT) of {
+          Right (XApp (XTypeApp (XVarTerm (XName 3 _)) _) (XVarTerm (XName 2 _))) -> True; _ -> False
+        });
+      check "Evidence priority: Quantified beats Instance"
+        (case Evidence.resolveDictionaryDetailed ds M.empty cQuant (dCon "DD" intT) of {
+          Right (XApp (XTypeApp (XVarTerm (XName 4 _)) _) (XVarTerm (XName 5 _))) -> True; _ -> False
+        });
+      check "Evidence priority: Instance used when Quantified premise cleanly misses"
+        (case Evidence.resolveDictionaryDetailed ds M.empty cInst (dCon "DD" intT) of {
+          Right (XVarTerm (XName 900 _)) -> True; _ -> False
+        });
+      let {
+        firstHit = append (take 2 cGround)
+          ((SuperclassEvidence, XName 80 "branch", selTy "DTop" "Chain0") : map growing (range 0 39));
+        growing i = (SuperclassEvidence, XName (81 + i) ("grow" ++ showInt i),
+          XForall tv0 XBot (XArrow (dCon ("Chain" ++ showInt i) (XVar tv0))
+            (dCon ("Chain" ++ showInt (i + 1)) (XCon "PairF" [XVar tv0, XVar tv0]))));
+        wideRoots = append
+          (map (\i -> (GivenEvidence, XName (1000 + i) ("root" ++ showInt i), dCon "DC" intT)) (range 1 2000))
+          [instD "DD"]
+      };
+      check "ordinary FIFO stops before the forty doubling selectors on the second branch"
+        (case Evidence.resolveDictionaryDetailed ds M.empty firstHit (dCon "DD" intT) of {
+          Right (XApp (XTypeApp (XVarTerm (XName 3 _)) _) (XVarTerm (XName 2 _))) -> True; _ -> False
+        });
+      check "two thousand distinct ordinary roots with no projections reach the instance"
+        (case Evidence.resolveDictionaryDetailed ds M.empty wideRoots (dCon "DD" intT) of {
+          Right (XVarTerm (XName 900 _)) -> True; _ -> False
+        });
+      -- 4b: Diamond superclass under ONE quantified given has NO false self-ambiguity
+      let {
+        cDiamond = [ (GivenEvidence, XName 10 "qCTop", qRuleTy "DC" "DTop")
+                   , (GivenEvidence, XName 11 "givenC", dCon "DC" intT)
+                   , (SuperclassEvidence, XName 12 "scTopM1", selTy "DTop" "DMid1")
+                   , (SuperclassEvidence, XName 13 "scTopM2", selTy "DTop" "DMid2")
+                   , (SuperclassEvidence, XName 14 "scM1Base", selTy "DMid1" "DBase")
+                   , (SuperclassEvidence, XName 15 "scM2Base", selTy "DMid2" "DBase") ]
+      };
+      check "Evidence diamond under single quantified given resolves uniquely without false ambiguity"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty cDiamond (dCon "DBase" intT)));
+      -- 4c: Two distinct overlapping quantified givens rejected and NEVER fall back to top-level instance
+      let {
+        cOverlap = [ (GivenEvidence, XName 20 "qCD", qRuleTy "DC" "DD")
+                   , (GivenEvidence, XName 21 "qED", qRuleTy "DE" "DD")
+                   , (GivenEvidence, XName 22 "givenC", dCon "DC" intT)
+                   , (GivenEvidence, XName 23 "givenE", dCon "DE" intT)
+                   , instD "DD" ]
+      };
+      check "Evidence overlapping quantified givens rejected without instance fallback"
+        (isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty cOverlap (dCon "DD" intT)));
+      -- 4c-2: Two distinct givens with IDENTICAL quantified type (both orders) must be ambiguous (R1 P1-3 / 终审二席 P1-2)
+      let {
+        cOverlapSame1 = [ (GivenEvidence, XName 20 "qCD1", qRuleTy "DC" "DD")
+                        , (GivenEvidence, XName 21 "qCD2", qRuleTy "DC" "DD")
+                        , (GivenEvidence, XName 22 "givenC", dCon "DC" intT)
+                        , instD "DD" ];
+        cOverlapSame2 = [ (GivenEvidence, XName 21 "qCD2", qRuleTy "DC" "DD")
+                        , (GivenEvidence, XName 20 "qCD1", qRuleTy "DC" "DD")
+                        , (GivenEvidence, XName 22 "givenC", dCon "DC" intT)
+                        , instD "DD" ];
+        projQTy parentD = XForall tv0 XBot (XArrow (dCon parentD (XVar tv0)) (qRuleTy "DC" "DD"));
+        cOverlapParents1 = [ (GivenEvidence, XName 24 "gTop", dCon "DTop" intT)
+                           , (GivenEvidence, XName 25 "gMid1", dCon "DMid1" intT)
+                           , (SuperclassEvidence, XName 26 "scTopQ", projQTy "DTop")
+                           , (SuperclassEvidence, XName 27 "scMid1Q", projQTy "DMid1")
+                           , (GivenEvidence, XName 28 "givenC", dCon "DC" intT)
+                           , instD "DD" ];
+        cOverlapParents2 = [ (GivenEvidence, XName 25 "gMid1", dCon "DMid1" intT)
+                           , (GivenEvidence, XName 24 "gTop", dCon "DTop" intT)
+                           , (SuperclassEvidence, XName 27 "scMid1Q", projQTy "DMid1")
+                           , (SuperclassEvidence, XName 26 "scTopQ", projQTy "DTop")
+                           , (GivenEvidence, XName 28 "givenC", dCon "DC" intT)
+                           , instD "DD" ]
+      };
+      check "Evidence identical-type distinct quantified givens rejected in both orders without instance fallback (R1 P1-3)"
+        (isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty cOverlapSame1 (dCon "DD" intT)) &&
+         isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty cOverlapSame2 (dCon "DD" intT)));
+      check "Evidence two independent parent dicts projecting identical quantified rule rejected in both orders (R1 P1-3)"
+        (isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty cOverlapParents1 (dCon "DD" intT)) &&
+         isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty cOverlapParents2 (dCon "DD" intT)));
+      let {
+        sameWanted = qRuleTy "DC" "DD";
+        ambiguous rows = isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty rows sameWanted);
+        sameRoot =
+          [ (GivenEvidence, XName 201 "gTop", dCon "DTop" intT)
+          , (SuperclassEvidence, XName 202 "scTopLeft", selTy "DTop" "DMid1")
+          , (SuperclassEvidence, XName 203 "scTopRight", selTy "DTop" "DMid2")
+          , (SuperclassEvidence, XName 204 "scLeftQ", projQTy "DMid1")
+          , (SuperclassEvidence, XName 205 "scRightQ", projQTy "DMid2") ];
+        directQ = (GivenEvidence, XName 206 "directQ", sameWanted);
+        legacyProofs rows = Evidence.closeGiven ds M.empty rows [] (Evidence.givenSeeds rows);
+        overlapProofs rows proofs =
+          length (filter (\pair -> XT.alphaEq (snd pair) sameWanted) proofs) == 2 &&
+          isNoEntailment "overlapping quantified constraints"
+            (Evidence.searchDetailed ds M.empty rows proofs [] sameWanted);
+        legacyOverlap rows = overlapProofs rows (legacyProofs rows);
+        twoParents = (GivenEvidence, XName 207 "otherTop", dCon "DTop" intT) : sameRoot;
+        wrapSeed (proof, ty, path) =
+          let { alias = XName 208 "alias" }
+          in (XLet alias proof (XVarTerm alias), ty, path);
+        anonymousProofs rows = Evidence.closeGiven ds M.empty rows [] (map wrapSeed (Evidence.givenSeeds rows))
+      };
+      check "public closure retains both projected roots and merges only a same-root diamond"
+        (legacyOverlap cOverlapParents1 && legacyOverlap cOverlapParents2 &&
+         length (filter (\pair -> XT.alphaEq (snd pair) sameWanted) (legacyProofs sameRoot)) == 1);
+      check "external XLet seeds keep distinct roots but each diamond projects only once"
+        (length (filter (\pair -> XT.alphaEq (snd pair) sameWanted) (anonymousProofs sameRoot)) == 1 &&
+         overlapProofs twoParents (anonymousProofs twoParents) &&
+         overlapProofs (reverse twoParents) (anonymousProofs (reverse twoParents)));
+      check "quantified wanted detects distinct direct and projected roots in both orders"
+        (all ambiguous [cOverlapSame1, cOverlapSame2, cOverlapParents1, cOverlapParents2] &&
+         isNoEntailment "overlapping quantified constraints"
+           (Evidence.searchDetailed ds M.empty cOverlapSame1 [] [] sameWanted));
+      check "ordinary wanted retains both roots through an intermediate superclass"
+        (isNoEntailment "overlapping quantified constraints"
+          (Evidence.resolveDictionaryDetailed ds M.empty (instD "DC" : twoParents) (dCon "DD" intT)));
+      -- Equal seeds have physical volumes 4096 and 4097. Only the first
+      -- fits after doubling. A disconnected quantified selector must not
+      -- force an otherwise redundant projection of the second.
+      let {
+        pairT a = XCon "PairF" [a, a];
+        growT n = if n == 0 then intT else pairT (growT (n - 1));
+        rowT = growT 10;
+        compactRoot = (GivenEvidence, XName 945 "compact", dCon "DE" (pairT rowT));
+        appliedRoot = (GivenEvidence, XName 946 "applied", dCon "DE" (XApply (XCon "PairF" [rowT]) rowT));
+        doubleT = (SuperclassEvidence, XName 947 "double",
+          XForall tv0 XBot (XArrow (dCon "DE" (XVar tv0)) (dCon "DD" (pairT (XVar tv0)))));
+        disconnected = (SuperclassEvidence, XName 948 "elsewhere", projQTy "DTop")
+      };
+      check "unrelated quantified selector preserves ordinary alpha-equivalent seed sharing"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty
+          [compactRoot, appliedRoot, doubleT, disconnected, instD "DBase"] (dCon "DBase" intT)));
+      check "quantified wanted deduplicates a diamond and gives direct evidence priority"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty sameRoot sameWanted) &&
+         case Evidence.resolveDictionaryDetailed ds M.empty (directQ : cOverlapParents1) sameWanted of {
+           Right (XVarTerm (XName 206 _)) -> True; _ -> False
+         });
+      -- 4d: Selective backtracking picks unique succeeding quantified rule
+      let {
+        cBacktrack = [ (GivenEvidence, XName 20 "qCD", qRuleTy "DC" "DD")
+                     , (GivenEvidence, XName 21 "qED", qRuleTy "DE" "DD")
+                     , (GivenEvidence, XName 23 "givenE", dCon "DE" intT)
+                     , instD "DD" ]
+      };
+      check "Evidence selective backtracking resolves unique succeeding quantified rule"
+        (case Evidence.resolveDictionaryDetailed ds M.empty cBacktrack (dCon "DD" intT) of {
+          Right (XApp (XTypeApp (XVarTerm (XName 21 _)) _) (XVarTerm (XName 23 _))) -> True; _ -> False
+        });
+      -- 4e: Expanding quantified rule hits depth cap 64 and NEVER falls back to top-level instance
+      let {
+        cDepth = [ (GivenEvidence, XName 30 "qExpand", XForall tv0 XBot (XArrow (dCon "DC" (XCon "BoxF" [XVar tv0])) (dCon "DC" (XVar tv0))))
+                 , instD "DC" ]
+      };
+      check "Evidence expanding quantified rule hits depth cap 64 without stack overflow or instance fallback"
+        (isNoEntailment "dictionary resolution depth limit exceeded"
+          (Evidence.resolveDictionaryDetailed ds M.empty cDepth (dCon "DC" intT)));
+      -- 4e-2: Binary doubling quantified rule PairF a a hits type-size limit with or without fallback instance (R1 P0-1)
+      let {
+        pairExpandRule = (GivenEvidence, XName 31 "qPairExpand", XForall tv0 XBot (XArrow (dCon "DC" (XCon "PairF" [XVar tv0, XVar tv0])) (dCon "DC" (XVar tv0))));
+        cPairNoFallback = [pairExpandRule];
+        cPairWithFallback = [pairExpandRule, instD "DC"]
+      };
+      check "Evidence binary doubling quantified rule hits type-size limit cleanly without instance fallback (R1 P0-1)"
+        (isInvalidEv (Evidence.resolveDictionaryDetailed ds M.empty cPairNoFallback (dCon "DC" intT)) &&
+         isInvalidEv (Evidence.resolveDictionaryDetailed ds M.empty cPairWithFallback (dCon "DC" intT)));
+      -- 4e-3: Ordinary non-quantified shrinking BoxF^64 succeeds (with and without unrelated quantified rule, R1 P1-1)
+      let {
+        mkBoxT n = if n == 0 then intT else XCon "BoxF" [mkBoxT (n - 1)];
+        cOrdDeep = [ (InstanceEvidence, XName 32 "instCInt", dCon "DC" intT)
+                   , (InstanceEvidence, XName 33 "instCBox", XForall tv0 XBot (XArrow (dCon "DC" (XVar tv0)) (dCon "DC" (XCon "BoxF" [XVar tv0])))) ];
+        cOrdDeepWithUnrelQ = (GivenEvidence, XName 34 "qUnrel", qRuleTy "DE" "DD") : cOrdDeep
+      };
+      check "Evidence ordinary BoxF^64 instance proof succeeds without quantified depth cap (R1 P1-1)"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty cOrdDeep (dCon "DC" (mkBoxT 64))) &&
+         isRight (Evidence.resolveDictionaryDetailed ds M.empty cOrdDeepWithUnrelQ (dCon "DC" (mkBoxT 64))));
+      let {
+        bigOrdinary = dCon "DC" (mkBoxT 511);
+        ordinaryInstance = (InstanceEvidence, XName 35 "big", bigOrdinary);
+        unrelated = (GivenEvidence, XName 36 "qUnrelated", qRuleTy "DE" "DD");
+        ordinaryGiven = (GivenEvidence, XName 37 "bigGiven", dCon "DE" (mkBoxT 511));
+        related = (GivenEvidence, XName 38 "qRelated", qRuleTy "DE" "DC")
+      };
+      check "disjoint quantified heads and large ordinary seeds do not truncate ordinary proofs"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty [unrelated, ordinaryInstance] bigOrdinary) &&
+         isRight (Evidence.resolveDictionaryDetailed ds M.empty [ordinaryGiven, unrelated, instD "DC"] (dCon "DC" intT)) &&
+         isInvalidEv (Evidence.resolveDictionaryDetailed ds M.empty [related, ordinaryInstance] bigOrdinary));
+      -- 4f: Shared search budget 256 exhausted across failed backtracks (depth <= 9, closure = 17 << 256) and NEVER falls back to top-level instance
+      let {
+        mkBin1 k =
+          (GivenEvidence, XName (100 + k * 2) ("qBin1_" ++ showInt k),
+            XForall tv0 XBot (XArrow (dCon ("Fail" ++ showInt (k + 1)) (XVar tv0)) (dCon ("Fail" ++ showInt k) (XVar tv0))));
+        mkBin2 k =
+          (GivenEvidence, XName (101 + k * 2) ("qBin2_" ++ showInt k),
+            XForall tv0 XBot (XArrow (dCon ("Fail" ++ showInt (k + 1)) (XVar tv0)) (XArrow (dCon ("Fail" ++ showInt (k + 1)) (XVar tv0)) (dCon ("Fail" ++ showInt k) (XVar tv0)))));
+        cBudget =
+          (GivenEvidence, XName 99 "qRoot", XForall tv0 XBot (XArrow (dCon "Fail0" (XVar tv0)) (dCon "DD" (XVar tv0))))
+            : append (concatMap (\k -> [mkBin1 k, mkBin2 k]) (range 0 7)) [instD "DD"]
+      };
+      check "Evidence shared search budget 256 exhaustion across failed backtracks never falls back to instance"
+        (isNoEntailment "dictionary resolution search budget exceeded"
+          (Evidence.resolveDictionaryDetailed ds M.empty cBudget (dCon "DD" intT)));
+      let {
+        miss i = (GivenEvidence, XName (100 + i) ("miss" ++ showInt i), qRuleTy ("Chain" ++ showInt i) "DD");
+        exactBudget n = Evidence.resolveDictionaryDetailed ds M.empty
+          (append (map miss (range 1 n)) [instD "DD"]) (dCon "DD" intT);
+        twoChildren = (InstanceEvidence, XName 944 "both",
+          XArrow (dCon "DD" intT) (XArrow (dCon "DD" intT) (dCon "DC" intT)));
+        siblingBudget n = Evidence.resolveDictionaryDetailed ds M.empty
+          (twoChildren : append (map miss (range 1 n)) [instD "DD"]) (dCon "DC" intT);
+        finalHit = Evidence.resolveDictionaryDetailed ds M.empty
+          (append (map miss (range 1 128)) [instD "Chain128"]) (dCon "DD" intT)
+      };
+      check "ordinary instance premises share the quantified search budget"
+        (isRight (siblingBudget 63) &&
+         isNoEntailment "dictionary resolution search budget exceeded" (siblingBudget 64));
+      check "127 two-step misses leave budget for the fallback instance"
+        (case exactBudget 127 of { Right (XVarTerm (XName 900 _)) -> True; _ -> False });
+      check "a completed last proof remains valid when the final premise consumed the budget"
+        (case finalHit of {
+          Right (XApp (XTypeApp (XVarTerm (XName 228 _)) _) (XVarTerm (XName 900 _))) -> True;
+          _ -> False
+        });
+      check "128 and 129 two-step misses cannot start a fallback instance at zero"
+        (all (\n -> isNoEntailment "dictionary resolution search budget exceeded" (exactBudget n)) [128, 129]);
+      -- 4g: Quantified rule closure cap 256 truncation fails closed without falling back to instance; ordinary 260-deep ground chain still succeeds (R1 P1-1)
+      let {
+        chainSels = map (\i -> (SuperclassEvidence, XName (601 + i) ("scC" ++ showInt i), selTy ("Chain" ++ showInt i) ("Chain" ++ showInt (i + 1)))) (range 0 259);
+        cQuantClosure =
+          (GivenEvidence, XName 600 "qChain0", qRuleTy "DC" "Chain0")
+            : append chainSels [instD "DD"];
+        cOrdClosure =
+          (GivenEvidence, XName 600 "givenChain0", dCon "Chain0" intT)
+            : append chainSels [instD "DD"]
+      };
+      let {
+        directChain n = Evidence.resolveDictionaryDetailed ds M.empty (take n chainSels)
+          (qRuleTy "Chain0" ("Chain" ++ showInt n))
+      };
+      check "direct quantified closure has exactly 256 entries including the seed"
+        (isRight (directChain 255) && isNoEntailment "dictionary closure limit exceeded" (directChain 256));
+      check "Evidence quantified closure cap 256 truncation fails closed without falling back to instance"
+        (isNoEntailment "dictionary closure limit exceeded"
+          (Evidence.resolveDictionaryDetailed ds M.empty cQuantClosure (dCon "DD" intT)));
+      check "Evidence ordinary 260-deep ground superclass chain succeeds uncapped (R1 P1-1)"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty cOrdClosure (dCon "Chain260" intT)));
+      let {
+        hugeArg = foldlStrict (\t _ -> XCon "PairF" [t, t]) (XVar tv0) (range 1 10);
+        hugeWanted = XForall tv0 XBot (dCon "DC" hugeArg);
+        hugeGiven = (GivenEvidence, XName 861 "huge", hugeWanted);
+        largeArg = foldlStrict (\t _ -> XCon "BoxF" [t]) (XVar tv0) (range 1 260);
+        doubled t = XCon "PairF" [t, t];
+        proj = (SuperclassEvidence, XName 862 "double",
+          XForall tv1 XBot (XArrow (dCon "DC" (XVar tv1)) (dCon "DE" (doubled (XVar tv1)))));
+        instanceStep = (InstanceEvidence, XName 863 "step",
+          XForall tv1 XBot (XArrow (dCon "DE" (doubled (XVar tv1))) (dCon "DD" (XVar tv1))));
+        fallback = (InstanceEvidence, XName 864 "universal", XForall tv1 XBot (dCon "DD" (XVar tv1)));
+        largeIntro = XForall tv0 XBot (XArrow (dCon "DC" largeArg) (dCon "DD" (XVar tv0)));
+        largeInstGoal = XForall tv0 XBot (dCon "DD" largeArg);
+        limitFailure res = case res of {
+          Left (Evidence.InvalidEvidence msg) -> containsText "type-size limit" msg; _ -> False
+        }
+      };
+      let {
+        lateOverflow =
+          [ (GivenEvidence, XName 870 "late", dCon "DC" (mkBoxT 260))
+          , proj ];
+        beforeOverflow rows = ambiguous (append rows lateOverflow)
+      };
+      check "second projected root reports overlap before a later oversized projection"
+        (all beforeOverflow [cOverlapParents1, cOverlapParents2]);
+      check "oversized quantified root fails before alpha equality with an identical given"
+        (limitFailure (Evidence.resolveDictionaryDetailed ds M.empty [hugeGiven] hugeWanted) &&
+         limitFailure (Evidence.searchDetailed ds M.empty [hugeGiven] [] [hugeWanted] hugeWanted));
+      check "quantified introduction bounds superclass expansion and specialized instance premises"
+        (isNoEntailment "dictionary closure limit exceeded"
+           (Evidence.resolveDictionaryDetailed ds M.empty chainSels (qRuleTy "Chain0" "Chain260")) &&
+         limitFailure (Evidence.resolveDictionaryDetailed ds M.empty [proj, fallback] largeIntro) &&
+         limitFailure (Evidence.resolveDictionaryDetailed ds M.empty [instanceStep] largeInstGoal));
+      let {
+        qCD = (GivenEvidence, XName 4 "qCD", sameWanted);
+        resolverResults gamma rows wanted =
+          [ Evidence.resolveDictionaryDetailed ds gamma (qCD : rows) wanted
+          , Evidence.indexedResolver ds gamma (qCD : rows) wanted
+          , Evidence.scopedResolver ds (qCD : rows) gamma [] wanted
+          , Evidence.scopedResolver ds [qCD] gamma rows wanted
+          ];
+        expectedProof result = case result of {
+          Right (XApp (XTypeApp (XVarTerm (XName 4 _)) (XThen (XInner (XBottom (XCon "Int" []))) XElim)) (XVarTerm (XName 900 _))) -> True;
+          _ -> False
+        };
+        checkOrders gamma depth =
+          let { rows = [(InstanceEvidence, XName 35 "otherBox", dCon "DC" (mkBoxT depth)), instD "DC"] }
+          in all (\order -> all expectedProof (resolverResults gamma order (dCon "DD" intT))) [rows, reverse rows];
+        checkRelated gamma =
+          let { rows = [ordinaryInstance, (InstanceEvidence, XName 39 "allC", XForall tv0 XBot (dCon "DC" (XVar tv0)))] }
+          in all (\order ->
+            all limitFailure (resolverResults gamma order (dCon "DD" (mkBoxT 1))) &&
+            all limitFailure (resolverResults gamma order (XForall tv1 XBot (dCon "DC" (XVar tv1)))))
+              [rows, reverse rows];
+        gammas = [M.empty, M.singleton (XTyVar 999) XBot]
+      };
+      check "disjoint 512/513-node instances agree across direct, indexed and scoped global/local lookup"
+        (all (\gamma -> checkOrders gamma 510 && checkOrders gamma 511) gammas);
+      check "same rigid head or a variable argument keeps an oversized instance fatal across all lookups"
+        (all checkRelated gammas);
+      let {
+        boxD v = dCon "DD" (XCon "BoxF" [XVar v]);
+        customGoal = XForall tv1 XBot (XArrow (dCon "DC" (XVar tv1)) (boxD tv1));
+        pair = (XName 11 "customD", XForall tv0 XBot (boxD tv0));
+        prior = (XName 10 "prior", dCon "DE" intT);
+        headOnly ty = case ty of { XCon "DD" _ -> [pair]; _ -> [] };
+        checked = Check.checkerIn ds (XEnv M.empty (M.fromList X.compareName [prior, pair]))
+      };
+      check "proveDictionary reserves the instance returned only for the stripped goal head"
+        (case Evidence.proveDictionary ds M.empty [prior] [] headOnly checked customGoal of {
+          Right (XTypeAbs _ _ (XAbs (XName 12 _) _ (XTypeApp (XVarTerm (XName 11 _)) _))) -> True;
+          _ -> False
+        });
+      -- 4h: InvalidEvidence (ill-formed candidate type causing checker failure) NEVER falls back to top-level instance
+      let {
+        cBadCheck =
+          [ (GivenEvidence, XName 700 "qCD", qRuleTy "DC" "DD")
+          , (GivenEvidence, XName 701 "givenC", dCon "DC" intT)
+          , (GivenEvidence, XName 702 "badEnv", XVar (XTyVar 999))
+          , instD "DD" ]
+      };
+      check "Evidence InvalidEvidence fails closed without falling back to instance"
+        (isInvalidEv (Evidence.resolveDictionaryDetailed ds M.empty cBadCheck (dCon "DD" intT)));
+      -- 4i: introQuantifiedGoal handles XName maxBound safely (0-premise succeeds, 1-premise fails cleanly without Int64 overflow)
+      let {
+        maxName = XName 9223372036854775807 "instMax";
+        cMax0 = [(InstanceEvidence, maxName, XForall tv0 XBot (dCon "DC" (XVar tv0)))];
+        cMax1 = [(InstanceEvidence, maxName, XForall tv0 XBot (XArrow (dCon "DC" (XVar tv0)) (dCon "DD" (XVar tv0))))]
+      };
+      check "Evidence introQuantifiedGoal 0-premise succeeds at XName maxBound"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty cMax0 (XForall tv1 XBot (dCon "DC" (XVar tv1)))));
+      check "Evidence introQuantifiedGoal 1-premise at XName maxBound rejects cleanly without Int64 wrap"
+        (isInvalidEv (Evidence.resolveDictionaryDetailed ds M.empty cMax1 (XForall tv1 XBot (XArrow (dCon "DC" (XVar tv1)) (dCon "DD" (XVar tv1))))));
+      -- 4j: Shadowed XForall binder in quantified goal is opened cleanly without outer-binder capture
+      let {
+        cShadow = [(InstanceEvidence, XName 710 "instDAll", XForall tv0 XBot (dCon "DD" (XVar tv0)))];
+        shadowGoal = XForall tv0 (XBotKind unaryKind) (XForall tv0 XBot (dCon "DD" (XVar tv0)))
+      };
+      check "Evidence introQuantifiedGoal handles shadowed XForall binders soundly"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty cShadow shadowGoal));
+      -- 4k: Mutually cyclic quantified rules still allow acyclic proof via instance for premise
+      let {
+        cMutual =
+          [ (GivenEvidence, XName 720 "qED", qRuleTy "DE" "DD")
+          , (GivenEvidence, XName 721 "qDE", qRuleTy "DD" "DE")
+          , (InstanceEvidence, XName 722 "instE", dCon "DE" intT) ]
+      };
+      check "Evidence mutually cyclic quantified rules do not poison valid acyclic premise instance"
+        (isRight (Evidence.resolveDictionaryDetailed ds M.empty cMutual (dCon "DD" intT)));
+      -- 4l: Pure cyclic top-level instance still reports cyclic dictionary resolution
+      let {
+        cPureCycle = [(InstanceEvidence, XName 730 "instLoop", qRuleTy "DD" "DD")]
+      };
+      check "Evidence pure cyclic instance still reports cyclic dictionary resolution"
+        (isNoEntailment "cyclic dictionary resolution"
+          (Evidence.resolveDictionaryDetailed ds M.empty cPureCycle (dCon "DD" intT)));
+      -- 4m: Legacy searchDetailed retains matching polymorphic premise-free givens (R1 P2-2)
+      let {
+        cPolyGiven = [(GivenEvidence, XName 740 "gAllD", XForall tv0 XBot (dCon "DD" (XVar tv0)))]
+      };
+      check "Evidence.searchDetailed matches polymorphic premise-free given (R1 P2-2)"
+        (isRight (Evidence.searchDetailed ds M.empty cPolyGiven [] [] (dCon "DD" intT)));
+      -- 4n: EvidenceBoundary.validateRole rejects non-dictionary XForall for $MLF.Quantified (R1 P2-3 / 终审二席 P2-1)
+      let {
+        bReg = M.fromList compareString [("C", "DC"), ("D", "DD")];
+        qSlotRole = Boundary.GeneratedOrdinary "$MLF.Quantified" "$MLF.Quantified"
+      };
+      check "EvidenceBoundary.validateRole rejects arbitrary forall a. a -> a and accepts registered quantified dict (R1 P2-3)"
+        (isLeft (Boundary.validateRole bReg qSlotRole (XForall tv0 XBot (XArrow (XVar tv0) (XVar tv0)))) &&
+         isRight (Boundary.validateRole bReg qSlotRole (qRuleTy "DC" "DD")));
+      let {
+        selected = XName 11 "p";
+        projection = XProjection [(selected, tv0, Nothing)] selected
+      };
+      check "projection freshening keeps the selected parameter and detects exhausted identities"
+        (Evidence.termHasBinder projection &&
+         isLeft (Evidence.freshenEvidenceTerm Evidence.maxNameIdentity projection) &&
+         case Evidence.freshenEvidenceTerm 11 projection of {
+           Right (term@(XProjection [(XName 12 _, _, Nothing)] (XName 12 _)), 12) ->
+             let { wrapped = XAbs selected intT term }
+             in isRight (Check.checkClosed wrapped) && isRight (Independent.checkClosed wrapped);
+           _ -> False
+         });
+      -- 4o: Evidence.freshenEvidenceMap avoids colliding with outer ordinary XAbs binder (R1 P1-2 deterministic check)
+      let {
+        cColl = [(GivenEvidence, XName 10 "d", dCon "DE" intT)];
+        qSelfGoal = XForall tv0 XBot (XArrow (dCon "DD" (XVar tv0)) (dCon "DD" (XVar tv0)))
+      };
+      collProof <- recursiveRight "Evidence resolve self-entailed quantified goal"
+        (mapLeft (\_ -> "failed") (Evidence.resolveDictionaryDetailed ds M.empty cColl qSelfGoal));
+      freshMap <- recursiveRight "Evidence.freshenEvidenceMap shifts past outer XAbs 11"
+        (Evidence.freshenEvidenceMap 11 (IM.singleton 0 collProof));
+      check "Freshened quantified evidence checks cleanly inside outer XAbs (XName 11) while unfreshened collides (R1 P1-2)"
+        (isLeft (Check.checkClosed (XWithData baseDecls (XAbs (XName 11 "x") intT collProof))) &&
+         case IM.lookup 0 freshMap of {
+          Just freshProof ->
+            let { wrapped = XWithData baseDecls (XAbs (XName 11 "x") intT freshProof) }
+            in isRight (Check.checkClosed wrapped) && isRight (Independent.checkClosed wrapped);
+          Nothing -> False
+        })
+    };
+
+    -- 5. DC v2 Tag 174, ArtifactStructure Tag 174, ArtifactStorage admission, CrateQuery, Separate vs V2Predicate
+    do {
+      let {
+        atomicPred = SPredicate "Eq" [STVar "a"];
+        qPred1 = SQuantifiedPredicate [("m", Just unaryKind)] [SPredicate "Monad" [STVar "m"]] "Monad" [STypeApp (STVar "t") (STVar "m")];
+        qPredMulti = SQuantifiedPredicate [("m", Just unaryKind), ("a", Just Star)] [SPredicate "Monad" [STVar "m"], SPredicate "Eq" [STVar "a"]] "Show" [STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a")];
+        qPredZeroPrem = SQuantifiedPredicate [("m", Just unaryKind)] [] "Functor" [STypeApp (STVar "t") (STVar "m")];
+        qPredUnresolved = SQuantifiedPredicate [("m", Nothing)] [SPredicate "Monad" [STVar "m"]] "Monad" [STypeApp (STVar "t") (STVar "m")];
+        qPredEmptyVars = SQuantifiedPredicate [] [SPredicate "Eq" [STVar "a"]] "Show" [STVar "a"];
+        mkDecls supers =
+          ArtifactDecls.Declarations
+            []
+            [SClassDecl "TestC" [("t", transKind)] supers [("m", SCon "Int" [])]]
+            []
+            []
+            Modules.emptyFrontendMetadata;
+        sameDecls (ArtifactDecls.Declarations [] cs1 [] [] meta1) (ArtifactDecls.Declarations [] cs2 [] [] meta2) =
+          eqList SourceEquality.eqSClassDecl cs1 cs2 && Artifact.eqFrontendMetadata meta1 meta2;
+        sameDecls _ _ = False;
+        checkDcRoundTrip label supers = checkDcPayload label (mkDecls supers);
+        checkDcPayload label payload = do {
+          budget <- recursiveRight (label ++ " budget") (ArtifactTypes.start BinaryCodec.defaultLimits 1048576);
+          mBud <- ArtifactDecls.measure budget payload;
+          eRes <- ArtifactDecls.encode budget payload;
+          (bytes, eBud) <- recursiveRight (label ++ " encode") eRes;
+          dRes <- ArtifactDecls.decode budget bytes;
+          (decoded, dBud) <- recursiveRight (label ++ " decode") dRes;
+          check (label ++ " payload and exact budget match")
+            (sameDecls payload decoded && ArtifactTypes.sameBudget mBud eBud && ArtifactTypes.sameBudget eBud dBud)
+        };
+        putWords ws out = case ws of {
+          [] -> ioReturn out;
+          w : more -> do { next <- ArtifactTypes.putWord w out; putWords more next }
+        };
+        putSyms ss out = case ss of {
+          [] -> ioReturn out;
+          s : more -> do { next <- ArtifactTypes.putSymbol s out; putSyms more next }
+        }
+      };
+      checkDcRoundTrip "DC v2 Tag 170 atomic golden unchanged" [atomicPred];
+      -- Independent DC v2 bytes for TestC with Eq a and method m :: Int.
+      do {
+        bGold <- recursiveRight "DC v2 golden budget" (ArtifactTypes.start BinaryCodec.defaultLimits 1048576);
+        encGold <- ArtifactDecls.encode bGold (mkDecls [atomicPred]);
+        (actualGold, _) <- recursiveRight "DC v2 encode golden" encGold;
+        rawGold <- ArtifactTypes.writeLinear bGold (\o -> do {
+          o1 <- putWords [68, 67, 2, 0, 1] o;
+          o2 <- ArtifactTypes.putSymbol "TestC" o1;
+          o3 <- putWords [1] o2;
+          o4 <- ArtifactTypes.putSymbol "t" o3;
+          o5 <- putWords [10, 10, 11, 10, 10, 11, 11, 0, 1, 100] o4;
+          o6 <- ArtifactTypes.putSymbol "a" o5;
+          o7 <- putWords [170, 1] o6;
+          o8 <- ArtifactTypes.putSymbol "Eq" o7;
+          o9 <- putWords [0, 1] o8;
+          o10 <- ArtifactTypes.putSymbol "m" o9;
+          o11 <- putWords [104, 0] o10;
+          o12 <- ArtifactTypes.putSymbol "Int" o11;
+          -- End the method type, then two declaration lists and seven metadata lists.
+          putWords [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] o12
+        });
+        (expectedGold, _) <- recursiveRight "DC v2 build expected golden" rawGold;
+        goldSame <- byteArrayEqual actualGold expectedGold;
+        check "DC v2 Tag 170 matches the independent eleven-list wire" goldSame
+      };
+      checkDcRoundTrip "DC v2 Tag 174 single-var quantified" [qPred1];
+      checkDcRoundTrip "DC v2 Tag 174 multi-var multi-premise quantified" [qPredMulti];
+      checkDcRoundTrip "DC v2 Tag 174 zero-premise quantified" [qPredZeroPrem];
+      checkDcRoundTrip "DC v2 mixed Tag 170 + Tag 174 superclasses" [atomicPred, qPred1, qPredZeroPrem];
+      checkDcPayload "DC v2 retains both a quantified superclass and a nonempty dependency table"
+        (ArtifactDecls.Declarations []
+          [ SClassDecl "QGet" [("x", Star), ("y", Star)] [] []
+          , SClassDecl "QCap" [("t", Star)]
+              [SQuantifiedPredicate [("a", Just Star)] [] "QGet" [SCon "QBox" [STVar "t", STVar "a"], STVar "a"]] []
+          ] [] [] (Modules.FrontendMetadata [] [] [] [] [] [] [("QGet", [([0], [1])])]));
+      budget0 <- recursiveRight "DC v2 negative budget" (ArtifactTypes.start BinaryCodec.defaultLimits 1048576);
+      badNothingEnc <- ArtifactDecls.encode budget0 (mkDecls [qPredUnresolved]);
+      check "DC v2 encode rejects Nothing kind" (isLeft badNothingEnc);
+      badEmptyEnc <- ArtifactDecls.encode budget0 (mkDecls [qPredEmptyVars]);
+      check "DC v2 encode rejects empty quantified vars" (isLeft badEmptyEnc);
+      -- Hand-crafted malformed DC v2 Tag 174 streams
+      let {
+        checkBadDcWire label needle writeTerm = do {
+          rawRes <- ArtifactTypes.writeLinear budget0 (\out -> do {
+            o1 <- putWords [68, 67, 2, 0, 1] out; -- magic DC v2, 0 data, 1 class
+            o2 <- ArtifactTypes.putSymbol "Bad" o1;
+            o3 <- putWords [1] o2;
+            o4 <- ArtifactTypes.putSymbol "t" o3;
+            o5 <- putWords [10, 0, 1] o4; -- Star, end term, 1 superclass predicate
+            o6 <- writeTerm o5;
+            putWords [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] o6
+          });
+          (rawBytes, _) <- recursiveRight (label ++ " raw build") rawRes;
+          dec <- ArtifactDecls.decode budget0 rawBytes;
+          check label (case dec of { Left msg -> containsText needle msg; Right _ -> False })
+        }
+      };
+      checkBadDcWire "DC v2 Tag 174 rejects varCount = 0" "declaration quantified variables"
+        (\o -> do { o1 <- putWords [174, 0, 0, 0] o; o2 <- ArtifactTypes.putSymbol "Monad" o1; ArtifactTypes.putWord 0 o2 });
+      checkBadDcWire "DC v2 Tag 174 rejects arity underflow" "declaration arity"
+        (\o -> do { o1 <- putWords [174, 1, 0, 1] o; o2 <- putSyms ["Monad", "m"] o1; ArtifactTypes.putWord 0 o2 });
+      checkBadDcWire "DC v2 Tag 174 rejects swapped operand types (S instead of K)" "declaration kind"
+        (\o -> do { o1 <- ArtifactTypes.putWord 100 o; o2 <- ArtifactTypes.putSymbol "m" o1; o3 <- ArtifactTypes.putWord 100 o2; o4 <- ArtifactTypes.putSymbol "m" o3; o5 <- putWords [174, 1, 0, 1] o4; o6 <- putSyms ["Monad", "m"] o5; ArtifactTypes.putWord 0 o6 });
+      checkBadDcWire "DC v2 Tag 174 rejects multi-root stack" "declaration root"
+        (\o -> do { o1 <- putWords [10, 10, 100] o; o2 <- ArtifactTypes.putSymbol "m" o1; o3 <- putWords [174, 1, 0, 1] o2; o4 <- putSyms ["Monad", "m"] o3; ArtifactTypes.putWord 0 o4 });
+      -- Depth limit exceeded on Tag 174
+      tinyDepthBud <- recursiveRight "tiny depth budget" (ArtifactTypes.start (BinaryCodec.Limits 65536 1024 1024 65536 4096 8192 2 65536) 65536);
+      depthEnc <- ArtifactDecls.encode budget0 (mkDecls [qPred1]);
+      (depthBytes, _) <- recursiveRight "encode for depth test" depthEnc;
+      depthDec <- ArtifactDecls.decode tinyDepthBud depthBytes;
+      check "DC v2 Tag 174 rejects exceeded depth limit"
+        (case depthDec of { Left msg -> containsText "declaration depth" msg; Right _ -> False });
+
+      -- ArtifactStructure Tag 174 & Tag 170 round-trip + malformed rejections
+      check "ArtifactStructure encodes SPredicate with Tag 170 and SQuantifiedPredicate with Tag 174"
+        (case (Structure.toSPredicate atomicPred, Structure.toSPredicate qPred1) of {
+          (Wire.VNode 170 _, Wire.VNode 174 _) -> True; _ -> False
+        });
+      check "ArtifactStructure fromSPredicate round-trips atomic and quantified predicates"
+        (case (Structure.fromSPredicate (Structure.toSPredicate atomicPred), Structure.fromSPredicate (Structure.toSPredicate qPredMulti)) of {
+          (Right p1, Right p2) -> SourceEquality.eqSPredicate p1 atomicPred && SourceEquality.eqSPredicate p2 qPredMulti;
+          _ -> False
+        });
+      structWireRes <- Wire.encode Wire.defaultLimits 3 [Structure.toSPredicate qPredMulti];
+      structWireBytes <- recursiveRight "ArtifactStructure wire encode Tag 174" structWireRes;
+      structGraphRes <- Wire.decodeGraph Wire.defaultLimits 3 structWireBytes;
+      structGraph <- recursiveRight "ArtifactStructure wire decode Tag 174" structGraphRes;
+      check "ArtifactStructure fromGraphSPredicate round-trips Tag 174"
+        (case Wire.graphRoots structGraph of {
+          [r] -> case Structure.fromGraphSPredicate structGraph r of {
+            Right p -> SourceEquality.eqSPredicate p qPredMulti;
+            Left _ -> False
+          };
+          _ -> False
+        });
+      check "ArtifactStructure rejects unknown tag 175 and bad arity for Tag 174"
+        (isLeft (Structure.fromSPredicate (Wire.VNode 175 [])) &&
+         isLeft (Structure.fromSPredicate (Wire.VNode 174 [])));
+
+      -- ArtifactStorage admission boundaries
+      check "ArtifactStorage admits solved quantified predicates in class superclasses"
+        (isRight (Storage.admit [Storage.AdmitClasses [SClassDecl "MT" [("t", transKind)] [qPred1] [("m", SForall Flexible "a" SBottom (STVar "a"))]]]));
+      check "ArtifactStorage rejects quantified predicates in AdmitPredicates, AdmitInstances, AdmitMethods, and AdmitSurface"
+        (isLeft (Storage.admit [Storage.AdmitPredicates [qPred1]]) &&
+         isLeft (Storage.admit [Storage.AdmitInstances [("inst", SInstanceDecl [] [qPred1] "MT" [SCon "Maybe" []] [])]]) &&
+         isLeft (Storage.admit [Storage.AdmitMethods [("m", SForall Flexible "a" SBottom (SQualified [qPred1] (STVar "a")))]]) &&
+         isLeft (Storage.admit [Storage.AdmitSurface (SArrow (SQualified [qPred1] (SCon "Int" [])) (SCon "Int" []))]) &&
+         isLeft (Storage.admit [Storage.AdmitSurface (SCon "Box" [SQualified [qPred1] (SCon "Int" [])])]));
+      check "ArtifactStorage AdmitSuperclassPredicates rejects empty vars, Nothing kind, duplicate/invalid binder, nested quantified, HasCallStack, MLFHasCallStack, and noncanonical arrow"
+        (isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [qPredEmptyVars]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [qPredUnresolved]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("m", Just Star), ("m", Just Star)] [] "Eq" [STVar "m"]]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("Bad", Just Star)] [] "Eq" [STVar "Bad"]]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("m", Just unaryKind)] [qPred1] "Monad" [STVar "m"]]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("m", Just Star)] [SPredicate "HasCallStack" []] "Eq" [STVar "m"]]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("m", Just Star)] [] "MLFHasCallStack" [STVar "m"]]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("a", Just Star)] [] "Eq" [SCon "->" [STVar "a", STVar "a"]]]]) &&
+         isLeft (Storage.admit [Storage.AdmitSuperclassPredicates [SQuantifiedPredicate [("a", Just Star)] [] "Eq" [SCon "Box" [SForall Flexible "b" SBottom (SArrow (STVar "b") (STVar "b"))]]]]));
+      check "ArtifactStorage.admitSynonymSurface rejects SQuantifiedPredicate (resolved, Nothing, nested) while keeping atomic SPredicate (终审二席 P1-4 勘正)"
+        (isLeft (Storage.admitSynonymSurface (SQualified [qPred1] (SCon "Int" []))) &&
+         isLeft (Storage.admitSynonymSurface (SQualified [qPredUnresolved] (SCon "Int" []))) &&
+         isLeft (Storage.admitSynonymSurface (SArrow (SQualified [qPred1] (SCon "Int" [])) (SCon "Int" []))) &&
+         isRight (Storage.admitSynonymSurface (SQualified [atomicPred] (SCon "Int" []))));
+
+      -- CrateQuery alpha-equivalence & encoding
+      let {
+        qPredAlpha = SQuantifiedPredicate [("n", Just unaryKind)] [SPredicate "Monad" [STVar "n"]] "Monad" [STypeApp (STVar "t") (STVar "n")]
+      };
+      check "CrateQuery.canonicalPredicate equates alpha-equivalent quantified predicates"
+        (SourceEquality.eqSPredicate
+          (Query.canonicalPredicate M.empty 0 qPred1)
+          (Query.canonicalPredicate M.empty 0 qPredAlpha));
+      check "CrateQuery.predicateEncoding distinguishes atomic vs quantified predicates"
+        (let { renderField (Query.FieldEncoding _ chunks) = concatStringList (chunks []) }
+         in not (eqString (renderField (Query.predicateEncoding atomicPred)) (renderField (Query.predicateEncoding qPred1))))
+    };
+
+    -- 6. Cross-crate .mlfci round-trip (wire + text + V2 envelope fingerprint == legacy semanticFingerprint + activeInstanceMask hidden-class preservation)
+    do {
+      pBuiltin <- recursiveRight "prepare builtin prelude for M3-B crates" Artifact.builtinPrelude;
+      let {
+        pBase = [("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
+        libSrc = unlines
+          [ "module QLib"
+          , "  ( Identity(..), runIdentity, ReaderT(..), runReaderT"
+          , "  , MonadTrans(..), HiddenC(..), HiddenD(..)"
+          , "  , QBox(..), QGet(..), QCap(..), fromRule"
+          , "  , useQuantSig, loopRecQuant, useHiddenQuant"
+          , "  ) where"
+          , commonDefs
+          , "class (forall m. Monad m => Monad (t m)) => MonadTrans (t :: (* -> *) -> * -> *) where"
+          , "  lift :: forall (m :: * -> *) a. Monad m => m a -> t m a"
+          , "instance forall r. MonadTrans (ReaderT r) where { lift ma = ReaderT (\\_ -> ma >>= pure) }"
+          , "data QBox t a = QBox t a"
+          , "class QGet x y | x -> y where { qget :: x -> y }"
+          , "instance forall t a. QGet (QBox t a) a where { qget (QBox _ x) = x }"
+          , "class (forall a. QGet (QBox t a) a) => QCap t where { qcap :: t -> Int }"
+          , "instance QCap Int where { qcap x = x }"
+          , "fromRule :: forall t. (forall a. QGet (QBox t a) a) => t -> Int"
+          , "fromRule t = qget (QBox t 42)"
+          , "class HiddenC (m :: * -> *) where { hc :: m Int -> Int }"
+          , "class HiddenD (m :: * -> *) where { hd :: m Int -> Int }"
+          , "instance HiddenC Identity where { hc (Identity n) = n + 1 }"
+          , "instance forall (m :: * -> *). HiddenC m => HiddenD (ReaderT Int m) where { hd (ReaderT f) = hc (f 3) + 4 }"
+          , "useQuantSig :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (forall m'. Monad m' => Monad (t m'), Monad m) => t m Int -> t m Int"
+          , "useQuantSig tma = tma >>= (\\x -> pure (x + 5))"
+          , "loopRecQuant b x = case b of { True -> useQuantSig x; False -> loopRecQuant True x }"
+          , "useHiddenQuant :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (forall m'. HiddenC m' => HiddenD (t m'), HiddenC m) => t m Int -> Int"
+          , "useHiddenQuant x = hd x"
+          ];
+        appSrc = unlines
+          [ "module Main where"
+          , "import QLib (Identity(..), runIdentity, ReaderT(..), runReaderT, MonadTrans(..), useQuantSig, loopRecQuant, useHiddenQuant, QCap(..), fromRule)"
+          , "fromSuper :: forall t. QCap t => t -> Int"
+          , "fromSuper t = fromRule t"
+          , "useT :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, Monad m) => m Int -> t m Int"
+          , "useT mx = fmap (\\x -> x + 1) (lift mx >>= (\\y -> pure (y + 2)))"
+          , "fwd :: forall (t :: (* -> *) -> * -> *) (m :: * -> *). (MonadTrans t, Monad m) => t m Int -> t m Int"
+          , "fwd = useQuantSig"
+          , "conc :: ReaderT Int Identity Int -> ReaderT Int Identity Int"
+          , "conc = useQuantSig"
+          , "uns = useQuantSig (ReaderT (\\r -> Identity (r + 1)))"
+          , "main :: Int"
+          , "main ="
+          , "  fromSuper (0 :: Int) - 42"
+          , "  + runIdentity (runReaderT (useT (Identity 4)) 0)"                            -- 4+2+1 = 7
+          , "  + runIdentity (runReaderT (fwd (ReaderT (\\r -> Identity (r + 1)))) 2)"     -- 3+5 = 8
+          , "  + runIdentity (runReaderT (conc (ReaderT (\\r -> Identity (r + 2)))) 2)"    -- 4+5 = 9
+          , "  + runIdentity (runReaderT uns 2)"                                           -- 3+5 = 8
+          , "  + (runIdentity (runReaderT (loopRecQuant False (ReaderT (\\r -> Identity (r + 1)))) 2) - 8)" -- 8-8 = 0
+          , "  + useHiddenQuant (ReaderT (\\r -> Identity (r + 2)))"                       -- ((3+2)+1)+4 = 10 -> total 42
+          ]
+      };
+      modLib <- recursiveRight "parse M3-B QLib crate" (parseMlf "QLib" libSrc);
+      builtLib <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "m3bQLib" "" [modLib] pBase;
+      rootLib <- recursiveRight "compile M3-B QLib crate" (mapLeft C.prettyError builtLib);
+      let { objLib = Session.rootObject rootLib; ifaceLib = Artifact.objectInterface objLib };
+      wireEnc <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceLib)];
+      wireBytes <- recursiveRight "wire encode M3-B QLib interface" wireEnc;
+      wireDec <- Artifact.decodeInterfaceBytes wireBytes;
+      admittedLib <- recursiveRight "wire decode M3-B QLib interface" wireDec;
+      check "M3-B QLib MLFCI wire round-trip matches" (Artifact.sameInterface ifaceLib admittedLib);
+      textAdmitted <- recursiveRight "text decode M3-B QLib interface" (Artifact.decodeInterface (Artifact.encodeInterface ifaceLib));
+      let {
+        hasRule (SClassDecl _ _ supers _) =
+          any (\p -> case p of { SQuantifiedPredicate _ _ _ _ -> True; _ -> False }) supers;
+        keepsBoth iface =
+          any hasRule (Artifact.crateClasses iface) &&
+          any (\row -> case snd row of { [([0], [1])] -> True; _ -> False })
+            (Modules.frontendClassFunDeps (Artifact.crateFrontend iface))
+      };
+      check "MLFCI-7 text and binary interfaces retain both fundeps and quantified superclasses"
+        (case Artifact.interfaceFields ifaceLib of {
+          "MLFCI-7" : _ -> Artifact.sameInterface ifaceLib textAdmitted && all keepsBoth [ifaceLib, textAdmitted, admittedLib];
+          _ -> False
+        });
+      -- Text & binary admission parity: Nothing-kind superclass & quantified TypeSynonymDecl RHS rejected in BOTH MLFCI text, MLFCI binary, and MLFI standalone text (R1 P1-5 / 终审二席 P1-4)
+      let {
+        unresolvePred p = case p of {
+          SQuantifiedPredicate vs ctx c args -> SQuantifiedPredicate (map (\(v, _) -> (v, Nothing)) vs) ctx c args;
+          _ -> p
+        };
+        unresolveClass (SClassDecl n ps supers ms) = SClassDecl n ps (map unresolvePred supers) ms;
+        badNothingIface = case ifaceLib of {
+          Artifact.CrateInterface a b c d e f cs h i j k l m n ->
+            Artifact.CrateInterface a b c d e f (map unresolveClass cs) h i j k l m n
+        };
+        withSyn syn = case ifaceLib of {
+          Artifact.CrateInterface a b c d e f cs h i j k l m (Modules.FrontendMetadata fx syns nt rc df st fds) ->
+            Artifact.CrateInterface a b c d e f cs h i j k l m (Modules.FrontendMetadata fx (syn : syns) nt rc df st fds)
+        };
+        badSynUnres = withSyn (TypeSynonymDecl "BadSynQ" [] (SQualified [SQuantifiedPredicate [("a", Nothing)] [] "C" [STVar "a"]] (SCon "Int" [])));
+        badSynRes = withSyn (TypeSynonymDecl "BadSynQR" [] (SQualified [SQuantifiedPredicate [("a", Just Star)] [] "C" [STVar "a"]] (SCon "Int" [])));
+        badSynNest = withSyn (TypeSynonymDecl "BadSynQN" [] (SArrow (SQualified [SQuantifiedPredicate [("a", Just Star)] [] "C" [STVar "a"]] (SCon "Int" [])) (SCon "Int" [])));
+        badUnitNothing =
+          Separate.UnitInterface "BadUnit" [] [] []
+            [SClassDecl "MT" [("t", transKind)] [SQuantifiedPredicate [("m", Nothing)] [SPredicate "Monad" [STVar "m"]] "Monad" [STypeApp (STVar "t") (STVar "m")]] []]
+            [] [] "0000"
+      };
+      badNothingWire <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields badNothingIface)];
+      badNothingWireBytes <- recursiveRight "wire encode Nothing-kind QLib" badNothingWire;
+      badNothingWireDec <- Artifact.decodeInterfaceBytes badNothingWireBytes;
+      check "MLFCI text, MLFCI binary, and MLFI text all reject Nothing-kind quantified superclass (R1 P1-5)"
+        (isLeft (Artifact.decodeInterface (Artifact.encodeInterface badNothingIface)) &&
+         isLeft badNothingWireDec &&
+         isLeft (Separate.decodeInterface (Separate.encodeInterface badUnitNothing)));
+      badSynUnresWire <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields badSynUnres)];
+      badSynUnresWireBytes <- recursiveRight "wire encode badSynUnres" badSynUnresWire;
+      badSynUnresWireDec <- Artifact.decodeInterfaceBytes badSynUnresWireBytes;
+      badSynResWire <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields badSynRes)];
+      badSynResWireBytes <- recursiveRight "wire encode badSynRes" badSynResWire;
+      badSynResWireDec <- Artifact.decodeInterfaceBytes badSynResWireBytes;
+      badSynNestWire <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields badSynNest)];
+      badSynNestWireBytes <- recursiveRight "wire encode badSynNest" badSynNestWire;
+      badSynNestWireDec <- Artifact.decodeInterfaceBytes badSynNestWireBytes;
+      check "MLFCI text and binary reject quantified predicates in TypeSynonymDecl RHS (resolved, Nothing, nested) (终审二席 P1-4)"
+        (isLeft (Artifact.decodeInterface (Artifact.encodeInterface badSynUnres)) &&
+         isLeft badSynUnresWireDec &&
+         isLeft (Artifact.decodeInterface (Artifact.encodeInterface badSynRes)) &&
+         isLeft badSynResWireDec &&
+         isLeft (Artifact.decodeInterface (Artifact.encodeInterface badSynNest)) &&
+         isLeft badSynNestWireDec);
+      -- Replace only the selected wire field and re-sign the framing.
+      -- Construct the nested qp headers inside out without asking the
+      -- recursive encoder to visit the malformed tree.
+      let {
+        wireAt slot payload =
+          let {
+            fields = zipWith (\i s -> if i == slot then payload else s)
+              (range 0 13) (Artifact.interfaceFields ifaceLib)
+          } in Separate.pack (snoc fields (Separate.fingerprint (Separate.pack fields)));
+        failsAt slot payload needle = case Artifact.decodeInterface (wireAt slot payload) of {
+          Left msg -> containsText needle msg; _ -> False
+        };
+        v = Artifact.encodeFrontendQuantifiedVar ("a", Just Star);
+        prefix = Separate.pack ["qp", Separate.pack [v]];
+        suffix = Separate.pack ["C", Separate.pack [Artifact.encodeFrontendSType (STVar "a")]];
+        seed = Artifact.encodeFrontendPredicate (SPredicate "C" [STVar "a"]);
+        addFrame (n, headers) _ =
+          let {
+            entry = showInt n ++ ":";
+            header = prefix ++ showInt (stringLength entry + n) ++ ":" ++ entry;
+            size = stringLength header + n + stringLength suffix
+          } in seq size (size, header : headers);
+        frames = foldlStrict addFrame (stringLength seed, []) (range 1 2000);
+        qp = concatStrings (append (snd frames) (seed : replicate 2000 suffix));
+        rhs = Separate.pack ["q", Separate.pack [qp], Artifact.encodeFrontendSType (SCon "Int" [])];
+        deepFrontend = Separate.pack ["", Separate.pack [Separate.pack ["DeepQ", "", rhs]], "", "", "", "", ""];
+        nestedSuper = "class (" ++ concatStrings (replicate 2000 "(forall (a : *). (") ++
+          "C a" ++ concatStrings (replicate 2000 ") => C a)") ++ ") => Bad (t : *) where { bad : t }"
+      };
+      check "MLFCI text rejects the first forbidden qp of 2000 in a synonym RHS"
+        (failsAt 13 deepFrontend "quantified constraints are not supported in type synonyms");
+      check "MLFCI class metadata rejects the first nested quantified superclass premise"
+        (failsAt 6 nestedSuper "nested quantified constraints are not supported");
+      -- Bounded-result activeInstanceMask check (终审二席 P1-3)
+      let {
+        mkClassInfo cName dName =
+          (cName, Classes.Info (SClassDecl cName [("a", Star)] [] []) dName ("Mk" ++ dName) [] []);
+        bEntries = [mkClassInfo "C" "Dict_C", mkClassInfo "D" "Dict_D", mkClassInfo "E" "Dict_E"];
+        bInsts =
+          [ SInstanceDecl [("a", Star)] [SPredicate "C" [STVar "a"]] "D" [SCon "Box" [STVar "a"]] []
+          , SInstanceDecl [] [] "E" [SCon "Int" []] [] ];
+        bNames = ["instD", "instE"];
+        bDicts = M.fromList compareString [("Dict_C", "C"), ("Dict_D", "D"), ("Dict_E", "E")];
+        intX = XCon "Int" [];
+        tvQ = XTyVar 11; tvR = XTyVar 12;
+        qDom = XForall tvQ XBot (XArrow (XCon "Dict_C" [XVar tvQ]) (XCon "Dict_D" [XCon "Box" [XVar tvQ]]));
+        bXBounded = XForall tvR (XArrow qDom intX) (XArrow (XCon "Dict_E" [intX]) (XVar tvR));
+        stackBound name = XForall tvR (XArrow (XCon name []) (XArrow qDom intX)) (XArrow (XCon "Dict_E" [intX]) (XVar tvR));
+        stackX = stackBound "MLFStackEvidence";
+        rawX = stackBound "MLFCallStack";
+        bXUnused = XForall tvR (XArrow qDom intX) (XArrow intX intX);
+        bXShadow = XForall tvR (XArrow qDom intX) (XForall tvR intX (XVar tvR));
+        bXTrunc = XForall tvR (XArrow qDom intX) (XArrow intX (XVar tvR));
+        deepArg = foldlStrict (\t _ -> XCon "PairF" [t, intX]) intX (range 1 5000);
+        deepPair = XCon "PairF" [deepArg, XVar tvQ];
+        deepDomain arg = XForall tvQ XBot (XCon "Dict_D" [arg]);
+        deepQ = deepDomain deepPair;
+        deepQMissing = deepDomain deepArg;
+        premiseOnly = XForall tvQ XBot (XArrow (XCon "Dict_D" [XVar tvQ]) (XCon "Dict_D" [intX]));
+        deepDictBound arg = XForall tvR (XArrow (deepDomain arg) intX) (XVar tvR);
+        deepImports ty expected = case Separate.checkedImportClasses bDicts ty of {
+          Right slots -> eqList eqString slots expected;
+          _ -> False
+        };
+        deepRole = Boundary.GeneratedOrdinary Classes.quantifiedClassToken Classes.quantifiedClassToken;
+        validateDeep dom = Boundary.validateRole (M.singleton "D" "Dict_D") deepRole dom;
+        innerForall = XForall tvR XBot (XVar tvR);
+        lateNested = deepDomain (XCon "PairF" [XVar tvQ, XArrow intX innerForall]);
+        longPrefix = foldlStrict (\t _ -> XArrow qDom t) intX (range 1 5000);
+        mixedPrefix = XArrow (XCon "Dict_E" [intX])
+          (XArrow qDom (XArrow (XCon "Dict_C" [intX]) (XArrow intX (XArrow qDom intX))));
+        deepLocal = foldlStrict (\t _ -> SCon "PairF" [t, SCon "Int" []])
+          (SQualified [SPredicate "D" [SCon "Int" []]] (SCon "Int" [])) (range 1 5000);
+        maskFor xty =
+          let {
+            extMap = M.fromList compareString
+              [ ("impFn", Separate.sourceScheme bDicts xty)
+              , ("instD", SCon "Int" [])
+              , ("instE", SCon "Int" [])
+              ]
+          }
+          in Classes.activeInstanceMaskWith extMap bEntries bInsts bNames extMap M.empty Nothing Nothing (SVar "impFn")
+      };
+      check "external prefix stops at a 5000-deep ordinary parameter, local annotations use a worklist"
+        (let { mask = maskFor (XArrow deepArg intX) }
+         in not (IntSet.member 0 mask || IntSet.member 1 mask) &&
+            eqList eqString (Classes.typePredicates deepLocal) ["D"] &&
+            eqList eqString (Classes.predicateClasses (SPredicate "C" [deepLocal])) ["C", "D"]);
+      check "5000-deep rank-N arguments skip non-dictionary heads and check coverage in result bounds"
+        (not (IntSet.member 0 (maskFor (XArrow (XForall tvQ XBot deepPair) intX))) &&
+         IntSet.member 0 (maskFor (deepDictBound deepPair)) &&
+         not (IntSet.member 0 (maskFor (deepDictBound deepArg))));
+      check "checked imports recognize covered 5000-deep dictionary heads directly and through a result bound"
+        (deepImports (XArrow deepQ intX) ["$MLF.Quantified"] &&
+         deepImports (XArrow deepQMissing intX) [] &&
+         deepImports (deepDictBound deepPair) ["$MLF.Quantified"] &&
+         deepImports (deepDictBound deepArg) []);
+      check "sourceScheme reconstructs the covered binder and leaves a missing binder as an ordinary argument"
+        ((case Separate.sourceScheme bDicts (XArrow deepQ intX) of {
+           SQualified [SQuantifiedPredicate [(v, Just Star)] [] "D" [SCon "PairF" [_, STVar a]]] (SCon "Int" []) ->
+             eqString v a;
+           _ -> False
+         }) &&
+         case Separate.sourceScheme bDicts (XArrow deepQMissing intX) of {
+           SArrow (SForall _ _ _ _) (SCon "Int" []) -> True;
+           _ -> False
+         });
+      check "quantified slot validation checks deep coverage and scans beyond the last covered binder"
+        (isRight (validateDeep deepQ) && isLeft (validateDeep deepQMissing) &&
+         isLeft (validateDeep premiseOnly) && deepImports (XArrow premiseOnly intX) [] &&
+         not (Boundary.hasForall deepPair) &&
+         Boundary.hasForall (XApply (XCon "Box" []) (XArrow deepPair innerForall)) &&
+         isLeft (validateDeep lateNested) && deepImports (XArrow lateNested intX) []);
+      check "sourceScheme collects 5000 consecutive quantified dictionary domains"
+        (case Separate.sourceScheme bDicts longPrefix of {
+          SQualified ps (SCon "Int" []) -> length ps == 5000;
+          _ -> False
+        });
+      check "sourceScheme keeps mixed dictionary order and stops qualification at the first ordinary domain"
+        (case Separate.sourceScheme bDicts mixedPrefix of {
+          SQualified ps (SArrow (SCon "Int" []) (SArrow (SForall _ _ _ _) (SCon "Int" []))) ->
+            eqList eqString (map Classes.predicateClassTag ps) ["E", Classes.quantifiedClassToken, "C"] &&
+            eqList eqString (map Classes.predicateHeadClass ps) ["E", "D", "C"];
+          _ -> False
+        });
+      check "bounded managed stack evidence continues to the quantified dictionary, raw CallStack stops"
+        (eqList eqString (Separate.importClasses bDicts stackX) ["E", Classes.callStackPredicate, Classes.quantifiedClassToken] &&
+         eqList eqString (Separate.importDependencyClasses bDicts stackX) ["E", Classes.callStackPredicate, "D", "C"] &&
+         eqList eqString (Separate.importClasses bDicts rawX) ["E"] &&
+         IntSet.member 0 (maskFor stackX) && not (IntSet.member 0 (maskFor rawX)));
+      check "Separate.importDependencyClasses & activeInstanceMaskWith activate D for bounded quantified result and skip unused/shadowed/truncated bounds (终审二席 P1-3)"
+        (eqList eqString (Separate.importClasses bDicts bXBounded) ["E", Classes.quantifiedClassToken] &&
+         eqList eqString (Separate.importDependencyClasses bDicts bXBounded) ["E", "D", "C"] &&
+         null (Separate.importDependencyClasses bDicts bXUnused) &&
+         null (Separate.importDependencyClasses bDicts bXShadow) &&
+         null (Separate.importDependencyClasses bDicts bXTrunc) &&
+         IntSet.member 0 (maskFor bXBounded) &&
+         IntSet.member 1 (maskFor bXBounded) &&
+         not (IntSet.member 0 (maskFor bXUnused)) &&
+         not (IntSet.member 0 (maskFor bXShadow)) &&
+         not (IntSet.member 0 (maskFor bXTrunc)));
+      envDigest <- recursiveRight "V2 envelope semantic fingerprint for M3-B QLib"
+        (Artifact.envelopeSemanticFingerprint Artifact.crateEnvelopeLimits Artifact.envelopeEmptyRenderBudget ifaceLib);
+      check "M3-B QLib V2 envelope semantic fingerprint matches legacy semanticFingerprint (Separate vs V2Predicate exact)"
+        (eqString (snd envDigest) (Artifact.semanticFingerprint ifaceLib));
+      modApp <- recursiveRight "parse M3-B App crate" (parseMlf "Main" appSrc);
+      builtApp <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "m3bApp" "Main" [modApp]
+        (("/m3bQLib.mlfci", admittedLib) : pBase);
+      rootApp <- recursiveRight "compile M3-B App crate" (mapLeft C.prettyError builtApp);
+      linked <- recursiveRight "link M3-B cross-crate app"
+        (Artifact.linkObjects [Session.rootObject rootApp, objLib, pBuiltin] "m3bApp");
+      _ <- recursiveRight "M3-B cross-crate IndependentCheck" (Independent.checkClosed linked);
+      groundLocalInt "M3-B cross-crate constrained MonadTrans.lift + quantified superclass + unsigned + hidden activeInstanceMask" linked 42
+    }
+  };
+
   frontendChecks :: IO ();
   frontendChecks = do { frontendGrammarChecks; recursiveInferenceChecks; frontendPassed };
   frontendPassed :: IO ();
@@ -11772,6 +13723,7 @@ module MLF.Tests.SharedFrontend where {
       mlfOperatorInterfaceChecks;
       mlfWaveF1aChecks;
       mlfArrowAndTypeSynonymChecks;
+      mlfQuantifiedConstraintsChecks;
       mlfWaveF1bGuardChecks;
       mlfWaveF4aPatternGuardChecks;
       mlfWaveF2Pr1Checks;
@@ -12135,7 +14087,9 @@ module MLF.Tests.SharedFrontend where {
     frontendCase "formatter" "formatter grammar"
       (do { formatterChecks; putStrLn "shared frontend: formatter checks passed" }),
     frontendCase "arrow-type-synonym" "partial (->) constructor and oversaturated higher-order type synonyms"
-      (do { mlfArrowAndTypeSynonymChecks; putStrLn "shared frontend: arrow constructor and oversaturated type synonym checks passed" })
+      (do { mlfArrowAndTypeSynonymChecks; putStrLn "shared frontend: arrow constructor and oversaturated type synonym checks passed" }),
+    frontendCase "quantified-constraints" "quantified superclass dictionaries and outer qualified constraints"
+      (do { mlfQuantifiedConstraintsChecks; putStrLn "shared frontend: quantified constraints checks passed" })
   ];
   argumentsFrom index count =
     if index >= count then ioReturn []

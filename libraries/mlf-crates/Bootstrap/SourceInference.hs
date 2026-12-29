@@ -3558,6 +3558,7 @@ finishSourceUnit prepared input = do
             (M.fromList compareString [(name, finalContract root)])
         )
     Nothing -> do
+      _ <- workerPrefixLabels prepared
       contracts <-
         traverseEither
           ( \(name, ty) -> case find (\(n, _, _) -> eqString n name) (groupContracts prepared) of
@@ -4078,24 +4079,45 @@ canonicalOpenPlannedWith limits object = do
   result <- finalSyntaxTerm normalized
   if finalSyntaxUnchanged identity normalized then Right object else Open.normalize object result
 
-compactWorkerPrefix prepared object = case (groupMembers prepared, groupContracts prepared) of
+-- A quantified slot prevents compaction, but cannot vouch for any
+-- ordinary slot in the same recursive worker.
+validateWorkerLabels ::
+  Map String String ->
+  [String] ->
+  [String] ->
+  Either String (Maybe [(String, String, String)])
+validateWorkerLabels registry names classes = do
+  ensure (length names == length classes) "recursive evidence labels changed calling convention"
+  let loop quantified acc pending = case pending of
+        [] -> if quantified then Right Nothing else Right (Just (reverse acc))
+        (spelling, className) : more ->
+          if eqString className Classes.quantifiedClassToken
+            then loop True acc more
+            else case M.lookup compareString className registry of
+              Nothing -> Left "recursive evidence has no ordinary class"
+              Just dict ->
+                let acc' = (spelling, className, dict) : acc
+                 in seq acc' (loop quantified acc' more)
+  loop False [] (zip names classes)
+
+workerPrefixLabels :: PreparedGroup -> Either String (Maybe [(String, String, String)])
+workerPrefixLabels prepared = case (groupMembers prepared, groupContracts prepared) of
   ([(owner, Nothing, lowered)], [(name, classes, False)]) ->
     if not (eqString owner name)
       then Right Nothing
       else case Classes.recursiveWorkerEvidenceLabels lowered of
         Nothing -> Right Nothing
-        Just names -> do
-          ensure (length names == length classes) "recursive evidence labels changed calling convention"
-          labels <-
-            traverseEither
-              ( \(spelling, className) -> case M.lookup compareString className (groupRegistry prepared) of
-                  Nothing -> Left "recursive evidence has no ordinary class"
-                  Just dict -> Right (spelling, className, dict)
-              )
-              (zip names classes)
-          (binder, ty, rhs) <- openRootParts object
-          compactOpenPrefix (groupRegistry prepared) object labels binder ty rhs
+        Just names -> validateWorkerLabels (groupRegistry prepared) names classes
   _ -> Right Nothing
+
+compactWorkerPrefix :: PreparedGroup -> Open.Fragment -> Either String (Maybe (Open.Fragment, XType, [String]))
+compactWorkerPrefix prepared object = do
+  labels <- workerPrefixLabels prepared
+  case labels of
+    Nothing -> Right Nothing
+    Just ordinary -> do
+      (binder, ty, rhs) <- openRootParts object
+      compactOpenPrefix (groupRegistry prepared) object ordinary binder ty rhs
 
 compactOpenPrefix registry object labels binder ty rhs = do
   direct <- Boundary.compactInferredPrefix registry labels ty rhs
@@ -4118,6 +4140,7 @@ compactOpenPrefix registry object labels binder ty rhs = do
             else Right Nothing
         _ -> Right Nothing
 
+prepareOpenFinish :: GroupSlots -> CheckedContracts -> PreparedGroup -> Open.Fragment -> Either String OpenFinish
 prepareOpenFinish group checked prepared object = do
   owners <- ownedFragmentBindings group object
   let parameters = Open.parameters object; ids = parameterIds group; scope = slotScope group
@@ -4176,7 +4199,9 @@ prepareOpenFinish group checked prepared object = do
       case owners of
         [(owner, _)] ->
           if usedProtected
-            then Right (ReadyOpenFinish (OpenFinalGroup KeepRawBody contracts))
+            then do
+              _ <- workerPrefixLabels prepared
+              Right (ReadyOpenFinish (OpenFinalGroup KeepRawBody contracts))
             else do
               compact <- compactWorkerPrefix prepared object
               case compact of

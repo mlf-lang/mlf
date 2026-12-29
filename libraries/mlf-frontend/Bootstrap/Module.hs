@@ -1039,10 +1039,10 @@ validateSynonymRhs name ty =
         validateSynonymRhs name a
         validateSynonymRhs name b
     SCon _ args -> mapM_ (validateSynonymRhs name) args
-    STypeApp f a ->
-      do
-        validateSynonymRhs name f
-        validateSynonymRhs name a
+    STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+      (hd, args) -> do
+        validateSynonymRhs name hd
+        mapM_ (validateSynonymRhs name) args
     SQualified _ _ -> Left ("qualified types (=>) are not allowed in type synonym " ++ name)
     SForall flag _ bound body ->
       do
@@ -1737,7 +1737,7 @@ substSType avoid subst ty =
           (hd, spine) -> D.applySTypeArgs (substSType avoid subst hd) (map (substSType avoid subst) spine)
       SQualified ps body ->
         SQualified
-          (map (\(SPredicate c args) -> SPredicate c (map (substSType avoid subst) args)) ps)
+          (map (substSPredicate avoid subst) ps)
           (substSType avoid subst body)
       SForall flag v bound body ->
         let bound' = substSType avoid subst bound
@@ -1765,6 +1765,67 @@ substSType avoid subst ty =
                  in SForall flag v' bound' body'
               else SForall flag v bound' (substSType (Set.insert compareString v avoid) substBody body)
 
+substSPredicate :: Set String -> Map String SType -> SPredicate -> SPredicate
+substSPredicate avoid subst pred =
+  case pred of
+    SPredicate c args -> SPredicate c (map (substSType avoid subst) args)
+    SQuantifiedPredicate vars ctx c args ->
+      let freeInPred =
+            Set.union
+              compareString
+              (Set.fromList compareString (Parser.freePredicateNames [] pred))
+              (Set.fromList compareString (map fst vars))
+          go curAvoid curSubst revVars remaining =
+            case remaining of
+              [] ->
+                SQuantifiedPredicate
+                  (reverse revVars)
+                  (map (substSPredicate curAvoid curSubst) ctx)
+                  c
+                  (map (substSType curAvoid curSubst) args)
+              (v, mk) : more ->
+                let substBody = M.delete compareString v curSubst
+                    substFree = Set.unions compareString (map stypeFreeVars (M.elems substBody))
+                    needsRename = Set.member compareString v substFree || Set.member compareString v curAvoid
+                 in if needsRename
+                      then
+                        let allAvoid =
+                              Set.union
+                                compareString
+                                curAvoid
+                                ( Set.union
+                                    compareString
+                                    substFree
+                                    ( Set.union
+                                        compareString
+                                        freeInPred
+                                        (Set.fromList compareString (M.keys curSubst))
+                                    )
+                                )
+                            v' = freshTypeVar allAvoid v
+                            avoid' = Set.insert compareString v' allAvoid
+                            subst' = M.insert compareString v (STVar v') substBody
+                         in go avoid' subst' ((v', mk) : revVars) more
+                      else go (Set.insert compareString v curAvoid) substBody ((v, mk) : revVars) more
+       in go avoid subst [] vars
+
+-- Resolution threads the synonym cache left-to-right. Do not retain a
+-- continuation for every argument in a type application or premise list.
+resolveDfsList ::
+  forall a.
+  (Map String TypeSynonymDecl -> a -> Either String (a, Map String TypeSynonymDecl)) ->
+  Map String TypeSynonymDecl ->
+  [a] ->
+  Either String ([a], Map String TypeSynonymDecl)
+resolveDfsList resolve initial items =
+  let loop cache acc pending = case pending of
+        [] -> Right (reverse acc, cache)
+        x : rest -> do
+          (value, next) <- resolve cache x
+          let acc' = value : acc
+          seq next (seq acc' (loop next acc' rest))
+   in loop initial [] items
+
 resolveTypeDfsList ::
   Bindings ->
   Map String (String, Interface, TypeSynonymDecl) ->
@@ -1774,14 +1835,20 @@ resolveTypeDfsList ::
   Map String TypeSynonymDecl ->
   [SType] ->
   Either String ([SType], Map String TypeSynonymDecl)
-resolveTypeDfsList bindings rawLocals env avoid visiting expanded types =
-  case types of
-    [] -> Right ([], expanded)
-    t : rest ->
-      do
-        (t', exp1) <- resolveTypeDfs bindings rawLocals env avoid visiting expanded t
-        (rest', exp2) <- resolveTypeDfsList bindings rawLocals env avoid visiting exp1 rest
-        Right (t' : rest', exp2)
+resolveTypeDfsList bindings rawLocals env avoid visiting =
+  resolveDfsList (resolveTypeDfs bindings rawLocals env avoid visiting)
+
+resolvePredicateDfsList ::
+  Bindings ->
+  Map String (String, Interface, TypeSynonymDecl) ->
+  Interface ->
+  Set String ->
+  Set String ->
+  Map String TypeSynonymDecl ->
+  [SPredicate] ->
+  Either String ([SPredicate], Map String TypeSynonymDecl)
+resolvePredicateDfsList bindings rawLocals env avoid visiting =
+  resolveDfsList (resolvePredicateDfs bindings rawLocals env avoid visiting)
 
 resolvePredicateDfs ::
   Bindings ->
@@ -1792,16 +1859,29 @@ resolvePredicateDfs ::
   Map String TypeSynonymDecl ->
   SPredicate ->
   Either String (SPredicate, Map String TypeSynonymDecl)
-resolvePredicateDfs bindings rawLocals env avoid visiting expanded (SPredicate name arguments) =
-  do
-    entity <- lookupClassEntity name env
-    unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name))
-    when
-      (isRole ManagedConstraint entity && not (null arguments))
-      (Left "HasCallStack does not take type arguments")
-    name' <- bindingSpelling bindings entity
-    (arguments', exp1) <- resolveTypeDfsList bindings rawLocals env avoid visiting expanded arguments
-    Right (SPredicate name' arguments', exp1)
+resolvePredicateDfs bindings rawLocals env avoid visiting expanded pred =
+  case pred of
+    SPredicate name arguments ->
+      do
+        entity <- lookupClassEntity name env
+        unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name))
+        when
+          (isRole ManagedConstraint entity && not (null arguments))
+          (Left "HasCallStack does not take type arguments")
+        name' <- bindingSpelling bindings entity
+        (arguments', exp1) <- resolveTypeDfsList bindings rawLocals env avoid visiting expanded arguments
+        Right (SPredicate name' arguments', exp1)
+    SQuantifiedPredicate vars ctx name arguments ->
+      do
+        checkQuantifiedWidth vars ctx
+        entity <- lookupClassEntity name env
+        when (isRole ManagedConstraint entity) (Left "HasCallStack is not allowed in quantified constraints")
+        unless (isRole Class entity) (Left ("not a class: " ++ name))
+        name' <- bindingSpelling bindings entity
+        let avoid' = Set.union compareString avoid (Set.fromList compareString (map fst vars))
+        (ctx', exp1) <- resolvePredicateDfsList bindings rawLocals env avoid' visiting expanded ctx
+        (arguments', exp2) <- resolveTypeDfsList bindings rawLocals env avoid' visiting exp1 arguments
+        Right (SQuantifiedPredicate vars ctx' name' arguments', exp2)
 
 resolveTypeDfs ::
   Bindings ->
@@ -1834,13 +1914,9 @@ resolveTypeDfs bindings rawLocals env avoid visiting expanded ty =
         Right (SForall flag variable bound' body', exp2)
     SQualified predicates body ->
       do
-        let step (acc, exp0) pred =
-              do
-                (pred', exp1) <- resolvePredicateDfs bindings rawLocals env avoid visiting exp0 pred
-                Right (pred' : acc, exp1)
-        (revPreds, exp1) <- foldM step ([], expanded) predicates
+        (resolved, exp1) <- resolvePredicateDfsList bindings rawLocals env avoid visiting expanded predicates
         (body', exp2) <- resolveTypeDfs bindings rawLocals env avoid visiting exp1 body
-        Right (SQualified (reverse revPreds) body', exp2)
+        Right (SQualified resolved body', exp2)
     SCon _ _ -> resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty
     STypeApp _ _ -> resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty
     _ -> Right (ty, expanded)
@@ -1951,14 +2027,14 @@ resolveType names env ty =
                 if (isRole Class entity || isRole ManagedConstraint entity)
                   then Left ("class used as a type constructor: " ++ constructor)
                   else bindingSpelling names entity
-        arguments' <- mapM (resolveType names env) arguments
+        arguments' <- traverseEither (resolveType names env) arguments
         Right (D.applySTypeCon name arguments')
     STypeApp _ _ ->
       case D.collectSTypeSpine ty [] of
         (hd, spine) ->
           do
             hd' <- resolveType names env hd
-            spine' <- mapM (resolveType names env) spine
+            spine' <- traverseEither (resolveType names env) spine
             Right (D.applyArrowSTypeArgs hd' spine')
     SForall flag variable bound body ->
       do
@@ -1967,7 +2043,7 @@ resolveType names env ty =
         Right (SForall flag variable bound' body')
     SQualified predicates body ->
       do
-        predicates' <- mapM (resolvePredicate names env) predicates
+        predicates' <- traverseEither (resolvePredicate names env) predicates
         body' <- resolveType names env body
         Right (SQualified predicates' body')
     _ -> Right ty
@@ -2059,8 +2135,18 @@ resolvePredicate names env predicate =
             (isRole ManagedConstraint entity && not (null arguments))
             (Left "HasCallStack does not take type arguments")
           name' <- bindingSpelling names entity
-          arguments' <- mapM (resolveType names env) arguments
+          arguments' <- traverseEither (resolveType names env) arguments
           Right (SPredicate name' arguments')
+    SQuantifiedPredicate vars ctx name arguments ->
+      do
+        checkQuantifiedWidth vars ctx
+        entity <- lookupClassEntity name env
+        when (isRole ManagedConstraint entity) (Left "HasCallStack is not allowed in quantified constraints")
+        unless (isRole Class entity) (Left ("not a class: " ++ name))
+        name' <- bindingSpelling names entity
+        ctx' <- traverseEither (resolvePredicate names env) ctx
+        arguments' <- traverseEither (resolveType names env) arguments
+        Right (SQuantifiedPredicate vars ctx' name' arguments')
 
 resolvePredicateIn :: FrontendContext -> Set String -> Bindings -> Interface -> SPredicate -> Either String SPredicate
 resolvePredicateIn ctx avoid names env predicate =
@@ -2077,8 +2163,19 @@ resolvePredicateIn ctx avoid names env predicate =
               (isRole ManagedConstraint entity && not (null arguments))
               (Left "HasCallStack does not take type arguments")
             name' <- bindingSpelling names entity
-            arguments' <- mapM (resolveTypeIn ctx avoid names env) arguments
+            arguments' <- traverseEither (resolveTypeIn ctx avoid names env) arguments
             Right (SPredicate name' arguments')
+      SQuantifiedPredicate vars premises name arguments ->
+        do
+          checkQuantifiedWidth vars premises
+          entity <- lookupClassEntity name env
+          when (isRole ManagedConstraint entity) (Left "HasCallStack is not allowed in quantified constraints")
+          unless (isRole Class entity) (Left ("not a class: " ++ name))
+          name' <- bindingSpelling names entity
+          let avoid' = Set.union compareString avoid (Set.fromList compareString (map fst vars))
+          premises' <- traverseEither (resolvePredicateIn ctx avoid' names env) premises
+          arguments' <- traverseEither (resolveTypeIn ctx avoid' names env) arguments
+          Right (SQuantifiedPredicate vars premises' name' arguments')
 
 freshSynonymHiddenVar :: Set String -> Map String Int -> String -> (String, Set String, Map String Int)
 freshSynonymHiddenVar used counters base =
@@ -2170,6 +2267,7 @@ data MethodPrefixStep
 
 isZeroArgManagedStack :: SPredicate -> Bool
 isZeroArgManagedStack (SPredicate c args) = eqString c stackPredicateName && null args
+isZeroArgManagedStack (SQuantifiedPredicate _ _ _ _) = False
 
 -- Hide leading quantifiers introduced after the type-synonym expansion
 -- boundary in a class method signature, stepping across any pure zero-arg
@@ -3136,7 +3234,7 @@ managedResolved expression = case expression of
 
 managedAnnotationType ty = case ty of
   SForall _ _ _ body -> managedAnnotationType body
-  SQualified predicates body -> any (\(SPredicate name _) -> eqString name "MLFHasCallStack") predicates || managedAnnotationType body
+  SQualified predicates body -> any isStackPredicate predicates || managedAnnotationType body
   _ -> False
 
 -- All operands in an application share a lexical environment. The
@@ -3648,7 +3746,7 @@ renameClassIn ctx names local env klass =
   do
     name <- ownName names local Types (className klass)
     let avoid = Set.fromList compareString (map fst (classParameters klass))
-    supers <- mapM (resolvePredicateIn ctx avoid names env) (superclasses klass)
+    supers <- traverseEither (resolvePredicateIn ctx avoid names env) (superclasses klass)
     methods <-
       mapM
         ( \method ->
@@ -3708,10 +3806,10 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
           (instanceMethods inst)
     let avoid = Set.fromList compareString (map fst (instanceVariables inst))
         resolveInstanceContext =
-          mapM (resolvePredicateIn ctx avoid names env) (instanceContext inst)
+          traverseEither (resolvePredicateIn ctx avoid names env) (instanceContext inst)
         resolveInstanceHead = do
           mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst)
-          mapM (resolveTypeIn ctx avoid names env) (instanceHead inst)
+          traverseEither (resolveTypeIn ctx avoid names env) (instanceHead inst)
     -- Share the expanded context and head, but report their errors only after
     -- methods. A failed head supplies no scope to the diagnostic traversal.
     let methodTypeScope =
@@ -3722,9 +3820,7 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
                 let contextVars = case resolveInstanceContext of
                       Left _ -> []
                       Right resolvedContext ->
-                        concatMap
-                          (\(SPredicate _ args) -> concatMap (Parser.freeTypeVarsInOrder Set.empty) args)
-                          resolvedContext
+                        Parser.freeTypeVarsInOrder Set.empty (SQualified resolvedContext SBottom)
                     headVars = concatMap (Parser.freeTypeVarsInOrder Set.empty) resolvedHead
                  in foldlStrict
                       (\acc v -> Set.insert compareString v acc)
@@ -3978,7 +4074,12 @@ peelMethodScheme ty =
 -- may already contain names that the source lexer cannot spell.
 methodBinderNames :: Set String -> SType -> Set String
 methodBinderNames initial root =
-  let go used work =
+  let push ts pred = case pred of
+        SPredicate _ args -> append args ts
+        -- Method contexts reject rules during kind checking. Keep the
+        -- default-method renamer total until that diagnostic is issued.
+        SQuantifiedPredicate _ _ _ _ -> ts
+      go used work =
         case work of
           [] -> used
           ty : rest ->
@@ -3989,7 +4090,7 @@ methodBinderNames initial root =
               SArrow a b -> go used (a : b : rest)
               STypeApp f a -> go used (f : a : rest)
               SCon _ args -> go used (append args rest)
-              SQualified ps body -> go used (foldlStrict (\ts (SPredicate _ args) -> append args ts) (body : rest) ps)
+              SQualified ps body -> go used (foldlStrict push (body : rest) ps)
               _ -> go used rest
    in go initial [root]
 

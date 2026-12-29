@@ -312,7 +312,9 @@ module Bootstrap.Types where {
     SDoThen SExpr |
     SDoLet String (Maybe SAnnotation) SExpr |
     SDoLetRec [(String, RecursiveMode, SExpr)];
-  data SPredicate = SPredicate String [SType];
+  data SPredicate =
+    SPredicate String [SType] |
+    SQuantifiedPredicate [(String, Maybe Kind)] [SPredicate] String [SType];
   data SClassDecl =
     SClassDecl String [(String, Kind)] [SPredicate] [(String, SType)];
   data SInstanceDecl =
@@ -411,7 +413,9 @@ module Bootstrap.Types where {
   data Edge = Edge Int Int;
   -- Case projection barriers precede every use of their sealed field schemes.
   data SolveStep = Instantiate Edge | ProjectCase [(Int, Int)];
-  data Typed = Typed Int Form;
+  -- A quantified dictionary request keeps its source role across solving.
+  -- Its evidence form and Gen are consumed normally by elaboration.
+  data Typed = Typed Int Form | QuantifiedWanted Int Form;
   data PrimitiveOperand = PrimitiveUse Typed Edge | ClosedPrimitiveForm Form;
   data SpineHead = SpineVariable XName Edge | SpineConstructor String [Int];
   data Form =

@@ -539,8 +539,10 @@ evaluatePreparedSteps initial steps =
    in mapEither fst (foldM advance (initial, Solver.emptyUnificationCache) steps)
 
 generalization (Typed gen _) = gen
+generalization (QuantifiedWanted gen _) = gen
 
 rawForm (Typed _ f) = f
+rawForm (QuantifiedWanted _ f) = f
 
 form typed = stripGivenScope (rawForm typed)
 
@@ -589,10 +591,20 @@ sameTypes [] [] = True
 sameTypes (a : rest) (b : remaining) = (sameType a b && sameTypes rest remaining)
 sameTypes _ _ = False
 
+samePredicate :: SPredicate -> SPredicate -> Bool
+samePredicate (SPredicate n xs) (SPredicate m ys) =
+  eqString n m && sameTypes xs ys
+samePredicate (SQuantifiedPredicate vs1 ctx1 n xs) (SQuantifiedPredicate vs2 ctx2 m ys) =
+  eqList (eqPair eqString (eqMaybe eqKind)) vs1 vs2
+    && samePredicates ctx1 ctx2
+    && eqString n m
+    && sameTypes xs ys
+samePredicate _ _ = False
+
 samePredicates :: [SPredicate] -> [SPredicate] -> Bool
 samePredicates [] [] = True
-samePredicates (SPredicate n xs : ps) (SPredicate m ys : qs) =
-  (eqString n m && (sameTypes xs ys && samePredicates ps qs))
+samePredicates (p : ps) (q : qs) =
+  (samePredicate p q && samePredicates ps qs)
 samePredicates _ _ = False
 
 recursiveRHS :: RecursiveMode -> SExpr -> Core
@@ -901,7 +913,7 @@ withHiddenFrozens refs root@(WantedRoot outer local checked m f) = case f of
   _ -> WantedRoot outer local checked m (foldlStrict deleteFrozenSource f refs)
 
 buildInWithEvidence imported datatypes typeScope parent env core =
-  generalize
+  generalizeCore core
     parent
     ( \gen root ->
         withBindingRoot
@@ -1000,7 +1012,7 @@ startImportedGenerationWithCacheUsing pretty memo datatypes ids tryEvidence defi
                           solveGraph
                           activeMemo
                           cache
-                          ( generalize
+                          ( generalizeCore inner
                               (Just gen)
                               ( \cGen cRoot ->
                                   withBindingRoot
@@ -1026,12 +1038,35 @@ startImportedGenerationWithCacheUsing pretty memo datatypes ids tryEvidence defi
     )
 
 generalize :: Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed
-generalize parent makeForm = do
+generalize = generalizeWith Typed
+
+-- Only inspect the request after its candidates have resolved. A checked
+-- body normally has a separate Gen. The only exception is quantifiedWitness,
+-- which returns the evidence form itself, possibly under a lexical frame.
+generalizeCore :: Core -> Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed
+generalizeCore core =
+  let wrap current gen f =
+        let request dictionary =
+              if quantifiedDictionary dictionary then QuantifiedWanted gen f else Typed gen f
+         in case current of
+              CGivenScope _ body -> wrap body gen f
+              CWanted dictionary _ -> request dictionary
+              CWantedRefs dictionary _ -> request dictionary
+              CWantedScope dictionary _ -> request dictionary
+              CChecked _ _ -> case stripGivenScope f of
+                FEvidence _ -> QuantifiedWanted gen f
+                FScopedEvidence _ -> QuantifiedWanted gen f
+                _ -> Typed gen f
+              _ -> Typed gen f
+   in generalizeWith (wrap core)
+
+generalizeWith :: (Int -> Form -> Typed) -> Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed
+generalizeWith wrap parent makeForm = do
   gen <- newNode (GGen (-1)) parent Flexible
   root <- newNode GBot (Just gen) Flexible
   setNode gen (Node (GGen root) parent Flexible)
   f <- makeForm gen root
-  return (Typed gen f)
+  return (wrap gen f)
 
 -- Descendants are generated under the same binding root. An entry may
 -- start inside an existing graph, including the crate import wrappers.
@@ -1045,7 +1080,7 @@ buildUnder :: Int -> DataEnv -> Map String Int -> Int -> BindingEnv -> Core -> G
 buildUnder root = buildUnderIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildUnderIn scopeRoot datatypes typeScope parent env core =
-  generalize (Just parent) (\gen root -> buildCoreUnderIn True scopeRoot datatypes typeScope env gen root core)
+  generalizeCore core (Just parent) (\gen root -> buildCoreUnderIn True scopeRoot datatypes typeScope env gen root core)
 
 buildCore ::
   DataEnv ->
@@ -1749,6 +1784,40 @@ buildDictionaryPrefixIn common scopeRoot datatypes typeScope env gen root names 
         proof <- edge (generalization value) result
         return (FBindDictionaries (map (\(_, name, domain) -> (name, domain)) parameters) value proof)
 
+quantifiedDictionary :: String -> Bool
+quantifiedDictionary dictionary = eqString dictionary "$MLF.Quantified"
+
+-- A generated quantified superclass is itself an evidence request. Its
+-- type binders belong to the dictionary, not to a checked source body.
+-- Preserve the whole scheme at this Gen root for all candidate stores.
+quantifiedWitness ::
+  ([(EvidenceRole, TermRef)] -> Generate Form) ->
+  (CandidateEnvironment -> Generate Form) ->
+  SType ->
+  SExpr ->
+  Generate (Maybe Form)
+quantifiedWitness explicit scoped signature expression =
+  -- Resolve candidates before inspecting the dictionary name, just as
+  -- for an ordinary wanted. Only a quantified witness owns this Gen.
+  -- Leave the memo untouched when the checked body needs its own Gen.
+  let hole dictionary request =
+        WithCandidates
+          ( \incremental solveGraph memo cache state ->
+              case runWithSolver incremental solveGraph memo cache request state of
+                Left message -> Left message
+                Right (resolved, after, nextMemo, nextCache) ->
+                  if quantifiedDictionary dictionary
+                    then Right (Just resolved, after, nextMemo, nextCache)
+                    else Right (Nothing, state, memo, cache)
+          )
+   in case signature of
+        SForall Flexible _ _ _ -> case expression of
+          SWanted dictionary choices -> hole dictionary (explicit (map (\(role, n) -> (role, LexicalRef n)) choices))
+          SWantedRefs dictionary refs -> hole dictionary (explicit refs)
+          SWantedScope dictionary environment -> hole dictionary (scoped environment)
+          _ -> return Nothing
+        _ -> return Nothing
+
 buildCoreUnder :: Int -> DataEnv -> Map String Int -> BindingEnv -> Int -> Int -> Core -> Generate Form
 buildCoreUnder root = buildCoreUnderIn False (WantedRoot root root False M.empty emptyFrozenSources)
 
@@ -1803,7 +1872,7 @@ buildCoreUnderIn freshRoot scopeRoot datatypes typeScope env gen root core =
                       a' <-
                         if isLocal
                           then
-                            generalize
+                            generalizeCore a
                               (Just gen)
                               ( \aGen aRoot ->
                                   buildCoreUnderIn True (withLocalRoot aGen scopeRoot) datatypes typeScope env aGen aRoot a
@@ -2111,20 +2180,27 @@ buildCoreUnderIn freshRoot scopeRoot datatypes typeScope env gen root core =
                     rest <- edge (generalization remaining) root
                     return (FIntStringCalls operator worker' value valueProof root arms remaining rest)
                   explicit refs = liftResult (mapEither FEvidence (traverseEither (evidenceBindingIn (wantedRootImported scopeRoot) env) refs))
-                  wanted owner dictionary evidence =
-                    do
-                      resolved <- evidence
-                      declaration <- liftResult (D.lookupDatatype datatypes dictionary)
-                      parameters <-
-                        mapM
-                          (\parameter -> newNode (G.bottomTag (snd parameter)) (Just owner) Flexible)
-                          (D.datatypeBinders declaration)
-                      let ps = M.fromList compareString (zip (D.datatypeParameters declaration) parameters)
-                      embedded <-
-                        embed datatypes ps (SCon dictionary (map STVar (D.datatypeParameters declaration)))
-                      attach gen Flexible embedded
-                      equality root embedded
-                      return resolved
+                  scoped environment =
+                    fmap FScopedEvidence (resolveCandidateEnvironmentIn (wantedRootImported scopeRoot) env gen environment)
+                  wanted owner dictionary evidence = do
+                    resolved <- evidence
+                    if quantifiedDictionary dictionary
+                      then do
+                        hole <- newNode GBot (Just owner) Flexible
+                        equality root hole
+                        return resolved
+                      else do
+                        declaration <- liftResult (D.lookupDatatype datatypes dictionary)
+                        parameters <-
+                          mapM
+                            (\parameter -> newNode (G.bottomTag (snd parameter)) (Just owner) Flexible)
+                            (D.datatypeBinders declaration)
+                        let ps = M.fromList compareString (zip (D.datatypeParameters declaration) parameters)
+                        embedded <-
+                          embed datatypes ps (SCon dictionary (map STVar (D.datatypeParameters declaration)))
+                        attach gen Flexible embedded
+                        equality root embedded
+                        return resolved
                in case core of
                     CLocalLambda binder body -> lambdaWith (binderSpelling binder) (\value -> bindLocal binder value env) (withHiddenFrozen (LocalRef binder) scopeRoot) (\work -> work) body
                     CLocalLet binder a b -> bindingWith True (binderSpelling binder) (\value -> bindLocal binder value env) (withHiddenFrozen (LocalRef binder) scopeRoot) (\work -> work) a b
@@ -2354,63 +2430,69 @@ buildCoreUnderIn freshRoot scopeRoot datatypes typeScope env gen root core =
                       wanted
                         (wantedRootGen scopeRoot)
                         dictionary
-                        (fmap FScopedEvidence (resolveCandidateEnvironmentIn (wantedRootImported scopeRoot) env gen environment))
-                    CChecked signature expression ->
-                      do
-                        embedded <- embed datatypes typeScope signature
-                        attach gen Flexible embedded
-                        equality root embedded
-                        let leading = leadingVariables signature
-                        let variables = fst leading
-                        let expected = snd leading
-                        skolems <-
-                          mapM
-                            ( \variable ->
-                                case variable of
-                                  (a, k) ->
-                                    do
-                                      identity <- newNode (G.bottomTag k) (Just gen) Rigid
-                                      setNode identity (Node (GSkolem identity k) (Just gen) Rigid)
-                                      return (a, identity, k)
-                            )
-                            variables
-                        let local =
-                              M.union
-                                compareString
-                                ( M.fromList
-                                    compareString
-                                    ( map
-                                        ( \skolem ->
-                                            case skolem of
-                                              (a, identity, _) -> (a, identity)
-                                        )
-                                        skolems
-                                    )
-                                )
-                                typeScope
-                        target <- embed datatypes local expected
-                        attach gen Rigid target
-                        checked <-
-                          buildUnderIn
-                            (withCheckedRoot scopeRoot)
-                            datatypes
-                            local
-                            gen
-                            env
-                            (desugar (SAnn (directed expected expression) (SAnnotation [] expected)))
-                        e <- edge (generalization checked) target
-                        return
-                          ( FChecked
-                              ( map
-                                  ( \skolem ->
-                                      case skolem of
-                                        (_, identity, k) -> (XTyVar identity, k)
-                                  )
-                                  skolems
+                        (scoped environment)
+                    CChecked signature expression -> do
+                      embedded <- embed datatypes typeScope signature
+                      witness <- quantifiedWitness explicit scoped signature expression
+                      case witness of
+                        Just resolved -> do
+                          attach gen Rigid embedded
+                          equality root embedded
+                          return resolved
+                        Nothing -> do
+                          attach gen Flexible embedded
+                          equality root embedded
+                          let leading = leadingVariables signature
+                          let variables = fst leading
+                          let expected = snd leading
+                          skolems <-
+                            mapM
+                              ( \variable ->
+                                  case variable of
+                                    (a, k) ->
+                                      do
+                                        identity <- newNode (G.bottomTag k) (Just gen) Rigid
+                                        setNode identity (Node (GSkolem identity k) (Just gen) Rigid)
+                                        return (a, identity, k)
                               )
-                              checked
-                              e
-                          )
+                              variables
+                          let local =
+                                M.union
+                                  compareString
+                                  ( M.fromList
+                                      compareString
+                                      ( map
+                                          ( \skolem ->
+                                              case skolem of
+                                                (a, identity, _) -> (a, identity)
+                                          )
+                                          skolems
+                                      )
+                                  )
+                                  typeScope
+                          target <- embed datatypes local expected
+                          attach gen Rigid target
+                          checked <-
+                            buildUnderIn
+                              (withCheckedRoot scopeRoot)
+                              datatypes
+                              local
+                              gen
+                              env
+                              (desugar (SAnn (directed expected expression) (SAnnotation [] expected)))
+                          e <- edge (generalization checked) target
+                          return
+                            ( FChecked
+                                ( map
+                                    ( \skolem ->
+                                        case skolem of
+                                          (_, identity, k) -> (XTyVar identity, k)
+                                    )
+                                    skolems
+                                )
+                                checked
+                                e
+                            )
                     CCoerce (SAnnotation existentials ty) ->
                       do
                         existentialBindings <-
@@ -3532,9 +3614,9 @@ data DepTerm
 
 data DepScope = DepScope Int Int [EvidenceBinding] [EvidenceBinding]
 
--- Only unannotated lambdas require classification after solving.
--- Evidence nodes and a batched dictionary prefix already carry a role.
-data DepOrigin = DepParameter | DepDictionary
+-- A prefix is a batch of inferred parameters. Unlike an arbitrary lambda
+-- it always needs the dictionary volume check, even without a local FD.
+data DepOrigin = DepParameter | DepPrefix | DepDictionary | DepQuantified
 
 data DepGoal = DepGoal Int DepScope String [DepTerm]
 
@@ -3848,11 +3930,62 @@ depChildren ds gen scope relevant args instances initial =
             Right (next, mapMaybe goal ids)
           _ -> Right (checked, [])
 
+-- Classes.dictionary puts a covered forall's bottom binders on the
+-- dictionary domain itself. Ordinary parameters belong to an enclosing
+-- arrow or scope. Instantiation copies local binders with the domain.
+-- Do not apply this test to holes: an ordinary wanted may own its output.
+depQuantifiedDomain :: Graph -> IntMap IntSet -> Int -> Bool
+depQuantifiedDomain graph children identity =
+  let variable i = case G.nodeAt graph i of
+        Node tag _ Flexible -> G.isBottom tag
+        _ -> False
+      owned i = IS.toList (IM.findWithDefault IS.empty (G.resolve graph i) children)
+   in case G.tag (G.nodeAt graph identity) of
+        -- A Poly given denotes the whole scheme, including reachable
+        -- Gen-bound variables. Before finishNormalized, unrelated children
+        -- and the structure of the predicate itself can still be flexible.
+        GGen root ->
+          let reachable = G.reachable graph root
+           in any variable (owned root) || any (\i -> variable i && IS.member i reachable) (owned identity)
+        _ -> any variable (owned identity)
+
+-- A selector's outer variables are templates. A forall in its result is
+-- instead a local rule. Never erase it to a first-order improvement fact.
+depOrdinaryBinding :: Graph -> IntMap IntSet -> EvidenceBinding -> Bool
+depOrdinaryBinding graph children binding =
+  let atom ty = case ty of XForall _ _ _ -> False; _ -> True
+      selector ty = case ty of
+        XForall _ _ rest -> selector rest
+        XArrow _ result -> atom result
+        XApply _ result -> atom result
+        XCon "->" [_, result] -> atom result
+        _ -> False
+      projection i = case G.tag (G.nodeAt graph i) of
+        GGen root -> projection root
+        GArr _ result -> not (depQuantifiedDomain graph children result)
+        GTyApp _ result -> not (depQuantifiedDomain graph children result)
+        GCon "->" [_, result] -> not (depQuantifiedDomain graph children result)
+        _ -> False
+   in case binding of
+        DeclaredEvidenceBinding GivenEvidence _ ty -> atom ty
+        DeclaredEvidenceBinding SuperclassEvidence _ ty -> selector ty
+        EvidenceBinding GivenEvidence _ i _ -> not (depQuantifiedDomain graph children i)
+        EvidenceBinding SuperclassEvidence _ i _ -> projection i
+        _ -> True
+
 -- Retain a unique expansion's context-only variables across solver rounds.
 -- There is no truncation: either drain the queue or report the exhausted
 -- allowance, even when the last batch did not emit any equations.
-depRound ds deps initial holes previous =
-  let makeGoal (_, gen, target, scope) = mapOptional (\(cls, args) -> DepGoal gen scope cls args) (depPredicate ds (depGraph initial) (DepRef target))
+depRound ds deps children initial holes previous =
+  let graph = depGraph initial
+      makeGoal (origin, gen, target, scope) =
+        let goal = mapOptional (\(cls, args) -> DepGoal gen scope cls args) (depPredicate ds graph (DepRef target))
+            parameter = if depQuantifiedDomain graph children target then Nothing else goal
+         in case origin of
+              DepDictionary -> goal
+              DepQuantified -> Nothing
+              DepParameter -> parameter
+              DepPrefix -> parameter
       visit seen expansions work queue = case queue of
         [] -> Right (work, expansions)
         goal@(DepGoal gen scope@(DepScope _ _ locals candidates) cls args) : rest -> do
@@ -3862,7 +3995,8 @@ depRound ds deps initial holes previous =
               current = depGraph work
               rules = M.findWithDefault compareString [] cls deps
               allBindings = append locals candidates
-              select role = map (depBindingType ds) (filter (\b -> role (depRole b)) allBindings)
+              select role =
+                map (depBindingType ds) (filter (\b -> role (depRole b) && depOrdinaryBinding graph children b) allBindings)
               given = select (\r -> case r of GivenEvidence -> True; _ -> False)
               supers = mapIndexed (\i s -> (i, s)) (select (\r -> case r of SuperclassEvidence -> True; _ -> False))
               available = select (\r -> case r of InstanceEvidence -> True; _ -> False)
@@ -3902,15 +4036,19 @@ depRound ds deps initial holes previous =
    in visit [] [] initial (mapMaybe makeGoal holes)
 
 -- Explicit frames replace, rather than extend, the current lexical givens.
-depHoles abstracted frame locals (Typed gen form) rest =
-  let visit givens current tail =
+depHoles abstracted frame locals typed rest =
+  let gen = generalization typed
+      request = case typed of
+        QuantifiedWanted _ _ -> DepQuantified
+        Typed _ _ -> DepDictionary
+      visit givens current tail =
         let child = depHoles abstracted frame givens
             parameter domain more =
               (DepParameter, gen, domain, DepScope frame (-2) givens abstracted) : more
          in case current of
               FWithGivens rows inner -> visit rows inner tail
-              FEvidence rows -> (DepDictionary, gen, gen, DepScope frame (-1) givens rows) : tail
-              FScopedEvidence (ResolvedCandidateEnvironment owner rows) -> (DepDictionary, gen, gen, DepScope frame owner givens rows) : tail
+              FEvidence rows -> (request, gen, gen, DepScope frame (-1) givens rows) : tail
+              FScopedEvidence (ResolvedCandidateEnvironment owner rows) -> (request, gen, gen, DepScope frame owner givens rows) : tail
               -- The directed signature rebinds an explicit parameter
               -- through its annotation. Its occurrences are Givens, not
               -- additional abstracted wanteds in the module environment.
@@ -3921,7 +4059,7 @@ depHoles abstracted frame locals (Typed gen form) rest =
                         if X.equalName x name then more else parameter domain more
                       _ -> parameter domain more
               FBindDictionaries args body _ ->
-                let binding (_, domain) more = (DepDictionary, gen, domain, DepScope gen (-2) givens abstracted) : more
+                let binding (_, domain) more = (DepPrefix, gen, domain, DepScope gen (-2) givens abstracted) : more
                  in foldr binding (depHoles abstracted gen givens body tail) args
               FApply f x _ _ -> child f (child x tail)
               FApplySpine _ xs -> foldr (\(x, _) -> child x) tail xs
@@ -3941,7 +4079,7 @@ depHoles abstracted frame locals (Typed gen form) rest =
               FRecursive defs body _ -> foldr (\(RecursiveDefinition _ _ rhs _ _) -> child rhs) (child body tail) defs
               FChecked _ body _ -> depHoles abstracted gen givens body tail
               _ -> tail
-   in visit locals form rest
+   in visit locals (rawForm typed) rest
 
 -- Elaboration exposes the graph as XType. Charge each occurrence of a
 -- child, but compute its size only once per representative. Constructor
@@ -3956,10 +4094,17 @@ checkDepVolumes ::
   [(DepOrigin, Int, Int, DepScope)] ->
   Either String ()
 checkDepVolumes ds deps declared graph holes =
-  let instances = mapMaybe (compose (depInstance ds graph) (depBindingType ds)) declared
+  let instanceRow binding = case depRole binding of
+        InstanceEvidence -> depInstance ds graph (depBindingType ds binding)
+        _ -> Nothing
+      instances = mapMaybe instanceRow declared
       relevant = depReach ds graph deps instances
+      -- Even a rule can share outer variables improved by an ordinary
+      -- dictionary. Charge its DAG without interpreting it as a predicate.
       root (origin, _, target, _) = case origin of
         DepDictionary -> Just (DepSize target)
+        DepQuantified -> Just (DepSize target)
+        DepPrefix -> Just (DepSize target)
         DepParameter -> case depPredicate ds graph (DepRef target) of
           Just (cls, _) -> if relevant cls then Just (DepSize target) else Nothing
           Nothing -> Nothing
@@ -3997,7 +4142,7 @@ improveGraph continueGraph env roots steps solved = case env of
         holes = foldr (depHoles declared (-1) []) [] roots
         loop rounds fuel nodes expansions previous = do
           let initial = DepWork (Solver.solverGraph previous) [] fuel nodes
-          (DepWork graph equations remaining capacity, remembered) <- depRound ds deps initial holes expansions
+          (DepWork graph equations remaining capacity, remembered) <- depRound ds deps (Solver.bindingChildren previous) initial holes expansions
           case equations of
             [] -> do
               when (rounds > 0) (checkDepVolumes ds deps declared (Solver.solverGraph previous) holes)

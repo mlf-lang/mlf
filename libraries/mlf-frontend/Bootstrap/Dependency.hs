@@ -121,8 +121,13 @@ observeType ty =
     _ -> emptyObservation
 
 observePredicate :: SPredicate -> Observation
-observePredicate (SPredicate n args) =
-  merge (Observation [] [] [] [n]) (mergeMany (map observeType args))
+observePredicate pred = case pred of
+  SPredicate n args ->
+    merge (Observation [] [] [] [n]) (mergeMany (map observeType args))
+  SQuantifiedPredicate _ ctx n args ->
+    merge
+      (Observation [] [] [] [n])
+      (merge (mergeMany (map observePredicate ctx)) (mergeMany (map observeType args)))
 
 observeAnnotation (SAnnotation _ ty) = observeType ty
 

@@ -142,7 +142,11 @@ data AdmitTask
   | AdmitMethodNames [(String, SExpr)]
   | AdmitSurface SType
   | AdmitSurfaces [SType]
+  | AdmitMonotype SType
+  | AdmitMonotypes [SType]
   | AdmitPredicates [SPredicate]
+  | AdmitSuperclassPredicates [SPredicate]
+  | AdmitQuantifiedPremises [SPredicate]
   | AdmitBindings [(String, XType)]
 
 syntaxFailure :: String -> Either String ()
@@ -207,32 +211,72 @@ canonicalArrowArgs name arguments =
       [_] -> True
       _ -> False
 
+data ArrowSurfaceTask = ArrowSurfaceType SType | ArrowSurfacePredicate SPredicate
+
 admitCanonicalArrowSurface :: SType -> Either String ()
-admitCanonicalArrowSurface root = admitCanonicalArrowSurfaceWork [root]
+admitCanonicalArrowSurface root = admitCanonicalArrowSurfaceTasks False [ArrowSurfaceType root]
+
+admitSynonymSurface :: SType -> Either String ()
+admitSynonymSurface root = admitCanonicalArrowSurfaceTasks True [ArrowSurfaceType root]
 
 admitCanonicalArrowSurfaceWork :: [SType] -> Either String ()
-admitCanonicalArrowSurfaceWork tasks =
+admitCanonicalArrowSurfaceWork roots = admitCanonicalArrowSurfaceTasks False (map ArrowSurfaceType roots)
+
+admitCanonicalArrowSurfaceTasks :: Bool -> [ArrowSurfaceTask] -> Either String ()
+admitCanonicalArrowSurfaceTasks rejectQuantified tasks =
   case tasks of
     [] -> Right ()
-    ty : rest ->
-      case ty of
-        SArrow a b -> admitCanonicalArrowSurfaceWork (a : b : rest)
-        STypeApp a b ->
-          case a of
-            SCon name _ ->
-              if isArrowTypeName name
-                then syntaxFailure "noncanonical arrow surface type application"
-                else admitCanonicalArrowSurfaceWork (a : b : rest)
-            _ -> admitCanonicalArrowSurfaceWork (a : b : rest)
-        SCon name arguments ->
-          if canonicalArrowArgs name arguments
-            then admitCanonicalArrowSurfaceWork (append arguments rest)
-            else syntaxFailure "noncanonical saturated arrow surface type constructor"
-        SForall _ _ bound body -> admitCanonicalArrowSurfaceWork (bound : body : rest)
-        SQualified predicates body ->
-          admitCanonicalArrowSurfaceWork
-            (foldr (\(SPredicate _ args) acc -> append args acc) (body : rest) predicates)
-        _ -> admitCanonicalArrowSurfaceWork rest
+    task : rest ->
+      case task of
+        ArrowSurfacePredicate pred ->
+          case pred of
+            SPredicate _ args ->
+              admitCanonicalArrowSurfaceTasks rejectQuantified (append (map ArrowSurfaceType args) rest)
+            SQuantifiedPredicate _ ctx _ args ->
+              if rejectQuantified
+                then syntaxFailure "quantified predicate in type synonym"
+                else
+                  admitCanonicalArrowSurfaceTasks
+                    rejectQuantified
+                    (append (map ArrowSurfacePredicate ctx) (append (map ArrowSurfaceType args) rest))
+        ArrowSurfaceType ty ->
+          case ty of
+            SArrow a b -> admitCanonicalArrowSurfaceTasks rejectQuantified (ArrowSurfaceType a : ArrowSurfaceType b : rest)
+            STypeApp a b ->
+              case a of
+                SCon name _ ->
+                  if isArrowTypeName name
+                    then syntaxFailure "noncanonical arrow surface type application"
+                    else admitCanonicalArrowSurfaceTasks rejectQuantified (ArrowSurfaceType a : ArrowSurfaceType b : rest)
+                _ -> admitCanonicalArrowSurfaceTasks rejectQuantified (ArrowSurfaceType a : ArrowSurfaceType b : rest)
+            SCon name arguments ->
+              if canonicalArrowArgs name arguments
+                then admitCanonicalArrowSurfaceTasks rejectQuantified (append (map ArrowSurfaceType arguments) rest)
+                else syntaxFailure "noncanonical saturated arrow surface type constructor"
+            SForall _ _ bound body ->
+              admitCanonicalArrowSurfaceTasks rejectQuantified (ArrowSurfaceType bound : ArrowSurfaceType body : rest)
+            SQualified predicates body ->
+              admitCanonicalArrowSurfaceTasks
+                rejectQuantified
+                (append (map ArrowSurfacePredicate predicates) (ArrowSurfaceType body : rest))
+            _ -> admitCanonicalArrowSurfaceTasks rejectQuantified rest
+
+isCallStackClassName :: String -> Bool
+isCallStackClassName name =
+  eqString (Parser.referenceLeaf name) "HasCallStack" || eqString name "MLFHasCallStack"
+
+admitQuantifiedVars :: Set String -> [(String, Maybe Kind)] -> Either String ()
+admitQuantifiedVars seen vars = case vars of
+  [] -> Right ()
+  (name, mk) : more ->
+    if not (lowerSyntax name)
+      then syntaxFailure "invalid quantified predicate binder"
+      else case mk of
+        Nothing -> syntaxFailure "unresolved quantified predicate kind"
+        Just _ ->
+          if Set.member compareString name seen
+            then syntaxFailure "duplicate quantified predicate binder"
+            else admitQuantifiedVars (Set.insert compareString name seen) more
 
 metadataBuiltinSyntax :: String -> Bool
 metadataBuiltinSyntax name =
@@ -424,7 +468,7 @@ admit tasks = case tasks of
       [] -> admit rest
       SClassDecl name parameters supers methods : xs ->
         if upperSyntax name && not (null parameters)
-          then admit (AdmitParameters True parameters : AdmitPredicates supers : AdmitMethods methods : AdmitClasses xs : rest)
+          then admit (AdmitParameters True parameters : AdmitSuperclassPredicates supers : AdmitMethods methods : AdmitClasses xs : rest)
           else syntaxFailure "invalid class name or empty parameters"
     AdmitInstances values -> case values of
       [] -> admit rest
@@ -450,6 +494,31 @@ admit tasks = case tasks of
       [] -> admit rest
       x : xs ->
         admit (AdmitSurface x : AdmitSurfaces xs : rest)
+    AdmitMonotypes values -> case values of
+      [] -> admit rest
+      x : xs ->
+        admit (AdmitMonotype x : AdmitMonotypes xs : rest)
+    AdmitMonotype ty -> case ty of
+      STVar name -> if lowerSyntax name then admit rest else syntaxFailure "invalid surface type variable"
+      SBottom -> admit rest
+      SBottomKind _ -> admit rest
+      SArrow a b -> admit (AdmitMonotype a : AdmitMonotype b : rest)
+      STypeApp a b ->
+        case a of
+          SCon name _ ->
+            if isArrowTypeName name
+              then syntaxFailure "noncanonical arrow surface type application"
+              else admit (AdmitMonotype a : AdmitMonotype b : rest)
+          _ -> admit (AdmitMonotype a : AdmitMonotype b : rest)
+      SCon name arguments ->
+        if metadataBuiltinSyntax name || upperReferenceSyntax name
+          then
+            if canonicalArrowArgs name arguments
+              then admit (AdmitMonotypes arguments : rest)
+              else syntaxFailure "noncanonical saturated arrow surface type constructor"
+          else syntaxFailure "invalid surface type constructor"
+      SForall _ _ _ _ -> syntaxFailure "higher-rank type inside quantified constraint argument"
+      SQualified _ _ -> syntaxFailure "class constraint inside quantified constraint argument"
     AdmitSurface ty -> case ty of
       STVar name -> if lowerSyntax name then admit rest else syntaxFailure "invalid surface type variable"
       SBottom -> admit rest
@@ -478,12 +547,46 @@ admit tasks = case tasks of
       [] -> admit rest
       SPredicate name arguments : xs ->
         if upperReferenceSyntax name
-          && ( not (null arguments)
-                 || eqString (Parser.referenceLeaf name) "HasCallStack"
-                 || eqString name "MLFHasCallStack"
-             )
+          && (not (null arguments) || isCallStackClassName name)
           then admit (AdmitSurfaces arguments : AdmitPredicates xs : rest)
           else syntaxFailure "invalid predicate class or empty arguments"
+      SQuantifiedPredicate _ _ _ _ : _ ->
+        syntaxFailure "quantified predicate outside class superclass"
+    AdmitSuperclassPredicates values -> case values of
+      [] -> admit rest
+      SPredicate name arguments : xs ->
+        if upperReferenceSyntax name
+          && (not (null arguments) || isCallStackClassName name)
+          then admit (AdmitSurfaces arguments : AdmitSuperclassPredicates xs : rest)
+          else syntaxFailure "invalid predicate class or empty arguments"
+      SQuantifiedPredicate vars ctx name arguments : xs ->
+        if null vars
+          then syntaxFailure "empty quantified predicate variables"
+          else
+            if not (null (drop quantifiedBinderLimit vars))
+              then syntaxFailure "quantified constraint exceeds binder limit"
+              else
+                if not (null (drop quantifiedPremiseLimit ctx))
+                  then syntaxFailure "quantified constraint exceeds premise limit"
+                  else do
+                    admitQuantifiedVars Set.empty vars
+                    if isCallStackClassName name
+                      then syntaxFailure "managed call-stack predicate in quantified constraint"
+                      else
+                        if upperReferenceSyntax name && not (null arguments)
+                          then admit (AdmitQuantifiedPremises ctx : AdmitMonotypes arguments : AdmitSuperclassPredicates xs : rest)
+                          else syntaxFailure "invalid predicate class or empty arguments"
+    AdmitQuantifiedPremises values -> case values of
+      [] -> admit rest
+      SPredicate name arguments : xs ->
+        if isCallStackClassName name
+          then syntaxFailure "managed call-stack predicate in quantified constraint"
+          else
+            if upperReferenceSyntax name && not (null arguments)
+              then admit (AdmitMonotypes arguments : AdmitQuantifiedPremises xs : rest)
+              else syntaxFailure "invalid predicate class or empty arguments"
+      SQuantifiedPredicate _ _ _ _ : _ ->
+        syntaxFailure "nested quantified predicate"
 
 -- The old decoder's interface admission, now over typed structural fields.
 -- No CheckedTerm/evidence is deserialized or accepted from the wire.
@@ -768,6 +871,7 @@ data V2RenderTask
   | V2Constructor ConstructorDecl
   | V2Field Int Field
   | V2Surface SType
+  | V2QuantifiedVar (String, Maybe Kind)
   | V2Predicate SPredicate
   | V2Context [SPredicate]
   | V2Parameter (String, Kind)
@@ -1244,7 +1348,23 @@ v2Parts task = case task of
   V2Constructor (ConstructorDecl name fields) -> Right [V2Text name, V2Separated " " False (map (V2Field 2) fields)]
   V2Field precedence field -> Right (v2FieldParts precedence field)
   V2Surface ty -> Right (v2SurfaceParts ty)
+  V2QuantifiedVar (name, mk) ->
+    Right
+      ( case mk of
+          Nothing -> [V2Text name]
+          Just kind -> [V2Text "(", V2Text name, V2Text " : ", V2Kind False kind, V2Text ")"]
+      )
   V2Predicate (SPredicate name arguments) -> Right [V2Text name, V2Separated " " False (map V2Surface arguments)]
+  V2Predicate (SQuantifiedPredicate vars ctx name arguments) ->
+    Right
+      [ V2Text "(forall ",
+        V2Separated " " True (map V2QuantifiedVar vars),
+        V2Text ". ",
+        V2Context ctx,
+        V2Text name,
+        V2Separated " " False (map V2Surface arguments),
+        V2Text ")"
+      ]
   V2Context predicates ->
     Right
       ( if null predicates

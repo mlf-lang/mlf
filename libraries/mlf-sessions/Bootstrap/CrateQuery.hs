@@ -831,10 +831,30 @@ sourceTypeEncoding ty =
             "qualified"
             [frameFields (map predicateEncoding predicates), encoded body]
 
-predicateEncoding (SPredicate n args) =
-  frameNode
-    "predicate"
-    [fieldText n, frameFields (map sourceTypeEncoding args)]
+predicateEncoding pred = case pred of
+  SPredicate n args ->
+    frameNode
+      "predicate"
+      [fieldText n, frameFields (map sourceTypeEncoding args)]
+  SQuantifiedPredicate vars ctx n args ->
+    frameNode
+      "quantified-predicate"
+      [ frameFields
+          ( map
+              ( \(v, mk) ->
+                  frameNode
+                    "binder"
+                    ( case mk of
+                        Nothing -> [fieldText v]
+                        Just k -> [fieldText v, kindEncoding k]
+                    )
+              )
+              vars
+          ),
+        frameFields (map predicateEncoding ctx),
+        fieldText n,
+        frameFields (map sourceTypeEncoding args)
+      ]
 
 typeEncoding ty =
   let text = fieldText
@@ -905,8 +925,35 @@ canonicalTypeIn env depth ty =
     _ -> ty
 
 canonicalPredicate :: Map String String -> Int -> SPredicate -> SPredicate
-canonicalPredicate env depth (SPredicate n args) =
-  SPredicate n (map (canonicalTypeIn env depth) args)
+canonicalPredicate env depth pred = case pred of
+  SPredicate n args ->
+    SPredicate n (map (canonicalTypeIn env depth) args)
+  SQuantifiedPredicate vars ctx n args ->
+    let indexed =
+          if null vars
+            then []
+            else zip (range depth ((depth + length vars) - 1)) vars
+        scope =
+          foldlStrict
+            ( \s entry ->
+                case entry of
+                  (pos, (v, _)) -> M.insert compareString v ("type:" ++ showInt pos) s
+            )
+            env
+            indexed
+        nextDepth = depth + length vars
+        vars' =
+          map
+            ( \entry ->
+                case entry of
+                  (pos, (_, mk)) -> ("type:" ++ showInt pos, mk)
+            )
+            indexed
+     in SQuantifiedPredicate
+          vars'
+          (map (canonicalPredicate scope nextDepth) ctx)
+          n
+          (map (canonicalTypeIn scope nextDepth) args)
 
 canonicalAnnotation env depth (SAnnotation names ty) =
   let scope = canonicalScope "type:" env depth names

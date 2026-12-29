@@ -51,6 +51,22 @@ source ty = case ty of
 
 predicate :: T.SPredicate -> String
 predicate (T.SPredicate name args) = node "predicate" [H.unpack name, pack (map source args)]
+predicate (T.SQuantifiedPredicate vars ctx name args) =
+  node
+    "quantified-predicate"
+    [ pack
+        ( map
+            ( \(v, mk) ->
+                node
+                  "binder"
+                  (case mk of T.Nothing -> [H.unpack v]; T.Just k -> [H.unpack v, kind k])
+            )
+            vars
+        ),
+      pack (map predicate ctx),
+      H.unpack name,
+      pack (map source args)
+    ]
 
 encodingChecks :: IO ()
 encodingChecks = do
@@ -73,7 +89,14 @@ encodingChecks = do
   forM_ samples $ \ty -> do
     need "source type framing changed" (source ty == H.unpack (Q.encodeType ty))
     let p = T.SPredicate "Constraint😀" [ty, T.STVar "λ"]
+        qp =
+          T.SQuantifiedPredicate
+            [("m", T.Just (T.KArrow T.Star T.Star)), ("a", T.Nothing)]
+            [T.SPredicate "Monad" [T.STVar "m"]]
+            "Monad"
+            [T.STypeApp ty (T.STVar "m")]
     need "predicate framing changed" (predicate p == H.unpack (Q.encodePredicate p))
+    need "quantified predicate framing changed" (predicate qp == H.unpack (Q.encodePredicate qp))
     need "annotation framing changed"
       (node "annotation" [pack ["λ", "😀"], source ty] ==
        H.unpack (Q.encodeAnnotation (T.SAnnotation ["λ", "😀"] ty)))

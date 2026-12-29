@@ -410,8 +410,10 @@ implicitly quantify only their remaining free type variables left-to-right
 (respecting enclosing explicit leading unconstrained `forall` scopes after
 type-synonym expansion, `instance` header scopes, and `class` default scopes,
 matching an equivalent explicit `forall` over those variables within the
-existing local-signature rules where qualified and recursive local signatures
-remain closed—see the closed-interface rule under
+existing local-signature rules where non-recursive local signatures (both
+ordinary and qualified) may reference enclosing explicit `forall` and
+`instance` scopes while recursive local signatures remain closed—see the
+closed-interface rule under
 [Recursive bindings](#recursive-bindings)). Implicit quantification introduces
 unbounded flexible binders without synthesizing kind annotations, so the usual
 kind checking and inference rules for unannotated `forall` binders apply.
@@ -709,8 +711,8 @@ Local groups also infer unsigned ordinary recursion, including qualified
 signature such as `forall (m :: * -> *) a. Monad m => Int -> m a -> m a` supplies
 a fixed interface: its body is checked against that scheme, and recursive
 uses can instantiate it independently. Free annotation variables (including
-outer explicit `forall` variables in recursive or qualified local signatures)
-and existential signatures are not closed recursive interfaces.
+outer explicit `forall` variables in recursive local signatures) and
+existential signatures are not closed recursive interfaces.
 
 Recursive polymorphic instantiation still needs an appropriate declared
 interface; this is not unrestricted polymorphic-recursion inference. A local
@@ -1148,16 +1150,25 @@ instance Convert Int Bool where {
 main = convert 42 :: Bool
 ```
 
-Instance selection checks the whole argument list. `Convert Int Bool` and
-`Convert Int Int` are distinct instances. There are no functional dependencies
-or defaulting: `convert 42` alone leaves its output type undetermined and is
-rejected. Supply a result annotation or a qualified signature. Every class
-parameter must appear in each method's type; ambiguous methods are rejected.
+Instance selection checks the whole argument list. In the declaration above,
+`Convert Int Bool` and `Convert Int Int` are distinct instances. With no
+dependency on the input, `convert 42` leaves its output type undetermined.
+Supply a result annotation or a qualified signature.
+
+Declaring `class Convert a b | a -> b` makes the input determine the output.
+The two instances would then conflict. Each method must mention or determine
+all class parameters. A quantified superclass supplies a rule for dictionary
+search. Its bound variables do not introduce dependency equations in the
+enclosing scope.
+
 [`multiparameter.emlf`](../examples/multiparameter.emlf) also demonstrates a
 recursive instance with a multiparameter constraint.
 
-Functional dependencies, associated types, bounded method
-quantifiers, and constraints nested inside method signatures are not implemented.
+In `mlf-haskell-v1`, an ordinary method context such as
+`forall b. Eq b => f b -> f b -> Bool` can supply a premise for a quantified
+superclass such as `forall a. Eq a => Eq (f a)`. Quantified constraints in the
+method context itself, constraints nested inside the method body type,
+associated types and bounded method quantifiers are unsupported.
 
 ## Do notation
 

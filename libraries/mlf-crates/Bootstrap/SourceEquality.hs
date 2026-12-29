@@ -484,6 +484,13 @@ eqSPredicate a b =
     SPredicate x0 x1 ->
       case b of
         SPredicate y0 y1 -> (eqString x0 y0 && L.eqList eqSType x1 y1)
+        _ -> False
+    SQuantifiedPredicate x0 x1 x2 x3 ->
+      case b of
+        SQuantifiedPredicate y0 y1 y2 y3 ->
+          L.eqList (L.eqPair eqString (L.eqMaybe L.eqKind)) x0 y0
+            && (L.eqList eqSPredicate x1 y1 && (eqString x2 y2 && L.eqList eqSType x3 y3))
+        _ -> False
 
 eqSClassDecl :: SClassDecl -> SClassDecl -> Bool
 eqSClassDecl a b =

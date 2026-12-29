@@ -407,7 +407,7 @@ sourceContracts iface sourceValues =
                 flag <- case M.lookup compareString name protection of
                   Nothing -> Left "prepared source dependency lacks protection authority"
                   Just value -> Right value
-                let classes = if S.member compareString name sourceValues then Separate.importClasses dictionaries ty else []
+                classes <- if S.member compareString name sourceValues then Separate.checkedImportClasses dictionaries ty else Right []
                 Right
                   ( name,
                     Source.SourceContract
