@@ -728,6 +728,8 @@ packageName p = J.getText "name" "" (packageData p)
 
 isRelease p = J.has "release-sha256" (packageData p)
 
+isModuleRelease p = isRelease p && J.getBool "module-release" False (packageData p)
+
 crateIdentity p kind =
   (packageName p ++ ("/" ++ (J.getText "version" "" (packageData p) ++ ("/" ++ kind))))
 
@@ -1852,7 +1854,7 @@ validDigest text =
 
 readRelease path digest =
   do
-    value <- R.readPinnedManifest (O.parent path) digest
+    value <- R.readDependencyManifest (O.parent path) digest
     let name = J.getText "name" "" value
     O.require
       (validName name && validVersion (J.getText "version" "" value))
@@ -1870,7 +1872,10 @@ readRelease path digest =
             "release-sha256"
             (J.str digest)
             (J.set "version" (J.get "version" value) (J.set "name" (J.str name) J.empty))
-    let releaseData = if J.getBool "allow_prelude_module" False value then J.set "allow-prelude-module" (J.Boolean True) standard else standard
+    let selected = if J.equal (J.get "format" value) (J.num 2)
+          then J.set "module-release" (J.Boolean True) standard
+          else standard
+        releaseData = if J.getBool "allow_prelude_module" False value then J.set "allow-prelude-module" (J.Boolean True) selected else selected
     ioReturn
       (Package path releaseData (S.map (\moduleName -> Module moduleName name "" []) names))
 

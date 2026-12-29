@@ -23,7 +23,7 @@ import qualified Package.Scheduler as Scheduler
 
 usage :: String
 usage =
-  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | check [--no-incremental] [--target NAME ...]\n              build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native|installed] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
+  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | check [--no-incremental] [--target NAME ...]\n              build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native|installed] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY [--link-mode installed] | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
     ++ Scheduler.buildSchedule J.empty
     ++ ".\nWith --link-mode installed, --timeout limits each entire executable target, even with --jobs 1 --schedule split.\nFor other multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
 
@@ -575,16 +575,20 @@ runPackageAction config action rest =
             writeDependencyLock lockPath snapshot
           else
             if eqString action "release"
-              then case rest of
-                [destination] ->
-                  do
-                    settings <- configureCompiler p dir config
-                    b <- B.create graph settings dir
-                    B.releasePackage b destination
-                    B.finish b
-                    releaseFileLock lock
-                    putStrLn ("release passed: " ++ destination)
-                _ -> O.fatal usage
+              then do
+                (destination,publish) <- case rest of
+                  [path] -> ioReturn (path,B.releasePackage)
+                  [path,"--link-mode","installed"] -> do
+                    -- Never pass a private checked store to a release producer.
+                    unsetEnv "MLF_CHECKED_STORE"
+                    ioReturn (path,Scheduler.releaseModules)
+                  _ -> O.fatal usage
+                settings <- configureCompiler p dir config
+                b <- B.create graph settings dir
+                publish b destination
+                B.finish b
+                releaseFileLock lock
+                putStrLn ("release passed: " ++ destination)
               else do
                 let targets =
                       J.getObject

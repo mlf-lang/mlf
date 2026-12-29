@@ -196,7 +196,7 @@ class ManifestParity(unittest.TestCase):
         self.mutate_json('mlf-package.json', lambda x: x['executables']['emlf'].update(dependencies=[]))
         with self.assertRaisesRegex(RuntimeError,
                 r'^native direct dependency visibility omits imports for MLF\.PreparedCompiler: '
-                r'Bootstrap\.ArtifactStorage, .*MLF\.BuiltinPreludeData, .*Package\.OS$'):
+                r'Bootstrap\.ArtifactStorage, .*MLF\.BuiltinPreludeData, .*Package\.OS, Package\.Release$'):
             self.check()
 
     def test_target_duplicate_dependency_rejected(self):

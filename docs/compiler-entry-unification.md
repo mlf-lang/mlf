@@ -60,7 +60,8 @@ a fresh directory for compilation.
 
 ### Linking a source plan through module artifacts
 
-For a source-only graph, select `--link-mode installed` with multi-crate layout.
+For source packages and [format-2 releases](checked-package-releases.md#module-releases),
+select `--link-mode installed` with multi-crate layout.
 The same option works on `mlfpkg build` and on an executable plan.
 
 ```sh
@@ -69,7 +70,8 @@ mlfpkg plan > plan.json
 emlf build --plan plan.json --target app --link-mode installed --schedule fused -o app
 ```
 
-The scheduler checks each package with the module checker. It supplies
+The scheduler checks source packages with the module checker. It installs
+released dependencies from their pinned, ordered closure. It supplies
 the compiler with the exact ordered dependencies and the pins of both
 files for each package, including the builtin. Each native command uses
 `MLF-CRATE-LINK-2`. Library objects use `mlf-crate-boxed/3`. The contract
@@ -265,8 +267,10 @@ emlf build --check-modules --plan plan.json --target demo --schedule fused \
 ```
 
 Without a target, both commands check all executables and their source
-libraries, or the root library if there are no executables. This path
-requires source dependencies. Regenerate the plan after changing a source.
+libraries, or the root library if there are no executables. Every library
+selected for checking must come from source. A target can exclude a declared
+release through its `dependencies` list if its own library does not need it.
+Regenerate the plan after changing a source.
 Use the default build modes for the existing crate formats.
 
 The package manager keeps the crate spec, any preprocessed sources and
@@ -586,6 +590,21 @@ The interpreter and standalone xMLF or LLVM output require a closed program.
 These commands select checked IR and source implementations. They print their
 result on stdout, so a command such as `emlf Main.emlf >main.xmlf` can be used
 without filtering compiler diagnostics.
+
+The compiler also has a reserved checked-IR entry in its generated library
+registry. The bootstrap and the current library generator leave it empty.
+A populated entry fixes the format 2 release digest, producer digest, provider
+order and the module names, lexical paths and source digests. It applies only
+with the implicit Prelude and a complete match of the parser inputs. Other
+source programs keep the ordinary selection rules.
+
+For a matching program, the compiler reads the pinned `prepared-modules`
+directory beside its executable. The executable and that directory can move
+together. The user cannot register a release through an option or environment
+variable. Admission failures stop the selected build. Only the public
+interfaces reach source compilation. The checked implementations from that
+same read close the program in memory. This entry has no native provider or
+private checked-store dependency.
 
 The installed compiler obtains its providers from an authenticated
 `MLF-NATIVE-INSTALLATION-1` inventory instead of a package plan on disk. The

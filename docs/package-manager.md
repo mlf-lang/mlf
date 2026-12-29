@@ -197,7 +197,7 @@ has no whole-program PGO profile. Otherwise it uses IR linking. Specifying
 pins the link mode on compilation jobs. Omitting all three options lets the
 manager select the link mode without adding that override to the jobs.
 
-For an executable and source dependencies, `--link-mode installed`
+For an executable with source or format-2 dependencies, `--link-mode installed`
 opts into the [module artifact path](compiler-entry-unification.md#linking-a-source-plan-through-module-artifacts).
 It requires multi-crate layout, one backend and a target without
 whole-program PGO. Each executable is one build plan.
@@ -433,7 +433,8 @@ module with the top-level boolean `"allow-prelude-module"`. The opt-in
 defaults to `false` and never applies to private modules, executables or
 tests. The module must use `mlf-haskell-v1` and only re-export imported
 names. The checked release of an authorized library records the opt-in
-as `"allow_prelude_module": true`. Other releases omit this field.
+as `"allow_prelude_module": true`. Without this permission, the format-1
+exporter omits the field and the format-2 exporter writes `false`.
 
 Direct consumers using `mlf-haskell-v1` get that `Prelude` implicitly
 unless they explicitly import `Prelude` or `MLF.Primitive`, or select
@@ -542,6 +543,9 @@ require the producing compiler's exact digest. Their objects are independently
 checked on import and reused through the selected cache. See the
 [design, compatibility policy, and examples](checked-package-releases.md).
 `mlfpkg pack DIRECTORY FILE.mlfr` prepares a deterministic GitHub release asset.
+To export [module releases](checked-package-releases.md#module-releases), use
+`release DIRECTORY --link-mode installed` and select that link mode on the
+consumer executable. Both release formats use the same packing command.
 A `github` dependency pins both its `asset_sha256` and release-manifest `sha256`.
 Verified downloads are shared under `CACHE/.downloads/`; `--offline` requires
 them to be present and intact. Cache locations do not enter GitHub lock rows.

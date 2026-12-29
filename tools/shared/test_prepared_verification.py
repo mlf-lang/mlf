@@ -263,6 +263,14 @@ class VerificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             V.verify(self.root)
 
+    def test_empty_marker_cannot_authorize_module_release(self):
+        canonical = (HERE.parents[1] / V.DATA).read_text()
+        self.assertIn('moduleLibrary = Nothing;', canonical)
+        self.data.write_text(canonical.replace('moduleLibrary = Nothing;',
+                                               'moduleLibrary = Just ("a", "b", [], []);'))
+        with self.assertRaises(ValueError):
+            V.verify(self.root)
+
     def test_unowned_populated_registry(self):
         (self.job / 'owned-source.json').unlink()
         with self.assertRaises(FileNotFoundError):

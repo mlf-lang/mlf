@@ -292,7 +292,7 @@ libraryJobs graph p target =
 -- The compiler never chooses dependencies by inspecting a candidate header.
 checkModules :: B.Builder -> [J.Json] -> IO ()
 checkModules b requests = do
-  _ <- checkModulesWith b (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
+  _ <- checkModuleGraph b False (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
   ioReturn ()
 
 buildModuleTarget = buildModuleTargetUsing False
@@ -309,6 +309,24 @@ buildModuleTargetUsing managed b builtin name target = do
 checkModulesWith :: forall a r. B.Builder -> IO B.ModuleBuiltin -> [J.Json] ->
   ([(String,a)] -> B.ModuleResult -> IO a) -> (J.Json -> [(String,a)] -> B.ModuleResult -> IO r) -> IO [r]
 checkModulesWith b install requests library targetDone = do
+  (_,results) <- checkModuleGraph b True install requests library targetDone
+  ioReturn results
+
+-- Use exactly the producers selected for a source library check, including
+-- the implicit builtin. Do not reconstruct their edges from the product.
+releaseModules b destination = do
+  let pkg = M.rootPackage (B.graph b)
+  O.require (S.not (S.null (M.packageModules pkg))) "release requires a package library"
+  builtin <- B.moduleBuiltin b
+  (done,_) <- checkModuleGraph b True (ioReturn builtin) [] (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
+  case S.lookup eqString (B.libraryJobId pkg False) done of
+    Nothing -> O.fatal "missing checked release library"
+    Just result -> B.releaseCheckedModules b builtin destination result
+
+checkModuleGraph :: forall a r. B.Builder -> Bool -> IO B.ModuleBuiltin -> [J.Json] ->
+  ([(String,a)] -> B.ModuleResult -> IO a) -> (J.Json -> [(String,a)] -> B.ModuleResult -> IO r) ->
+  IO ([(String,B.ModuleResult)],[r])
+checkModuleGraph b allowReleases install requests library targetDone = do
   let graph = B.graph b
       p = M.rootPackage graph
       libraries = case requests of
@@ -318,18 +336,29 @@ checkModulesWith b install requests library targetDone = do
       lookupResult done key = case S.lookup eqString key done of
         Nothing -> O.fatal ("missing module prerequisite: " ++ key)
         Just result -> ioReturn result
-  O.require (S.not (S.any (\row -> M.isRelease (jobPackage graph row)) jobs))
+  -- A source-only check constrains just the selected dependency closure.
+  O.require (allowReleases || S.not (S.any (\row -> M.isRelease (jobPackage graph row)) jobs))
     "module checks require source dependencies"
   builtin <- install
-  let runLibraries done providers remaining = case remaining of
+  let provide providers result@(B.ModuleResult dir _ _) =
+        case S.lookup eqString dir providers of
+          Just _ -> ioReturn providers
+          Nothing -> do
+            provider <- library providers result
+            ioReturn ((dir,provider) : providers)
+      runLibraries done providers remaining = case remaining of
         [] -> ioReturn (done,providers)
         row : rest -> do
           let q = jobPackage graph row
           deps <- S.mapM (lookupResult done) (J.getStrings "dependencies" row)
-          result <- B.checkModuleCrate b builtin q Nothing "library" "" (M.packageModules q) deps (J.getBool "no-prelude" False row)
-          provider <- library providers result
-          let B.ModuleResult dir _ _ = result
-          runLibraries ((jobId row,result) : done) ((dir,provider) : providers) rest
+          let noPrelude = J.getBool "no-prelude" False row
+          (result,units) <- if M.isRelease q
+            then B.releasedModules b builtin q noPrelude
+            else do
+              source <- B.checkModuleCrate b builtin q Nothing "library" "" (M.packageModules q) deps noPrelude
+              ioReturn (source,[source])
+          next <- S.foldM provide providers units
+          runLibraries ((jobId row,result) : done) next rest
       runTarget (done,providers) selected = do
         let target = J.get "target" selected
             noPrelude = J.getBool "no-prelude" False target
@@ -338,7 +367,8 @@ checkModulesWith b install requests library targetDone = do
         result <- B.checkModuleCrate b builtin p (Just target) ("target-" ++ requestKey selected) entry modules deps noPrelude
         targetDone selected providers result
   checked <- runLibraries [] [] jobs
-  S.mapM (runTarget checked) requests
+  results <- S.mapM (runTarget checked) requests
+  ioReturn (S.fst checked,results)
 
 targetLibraryIds graph p target noPrelude =
   let direct = S.append (M.targetDependencies graph p target) [p]

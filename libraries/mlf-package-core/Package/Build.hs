@@ -1083,6 +1083,7 @@ backendIdentity options identity =
 create :: M.PackageGraph -> J.Json -> String -> IO Builder
 create g options buildDirectory =
   do
+    if S.any M.isModuleRelease (M.packages g) then unsetEnv "MLF_CHECKED_STORE" else ioReturn ()
     validateBackend options
     let direct = directBackend options
     profile <- pgoConfiguration g options
@@ -3268,7 +3269,9 @@ moduleBuiltinWith install witness b = do
   meta <- fileDigest ci
   body <- fileDigest (Artifact.objectPath ci)
   let row = Graph.Installed Artifact.builtinCrateIdentity ci meta [] Nothing
-  admission <- if installedMode (config b)
+  -- Relocated inputs do not carry per-invocation admissions. Keep
+  -- the complete resolver for any graph containing a released provider.
+  admission <- if installedMode (config b) && S.not (S.any M.isRelease (M.packages (graph b)))
     then do
       budget <- S.either O.fatal ioReturn (AT.start Bytes.defaultLimits 268435456)
       proof <- Graph.admitModulePrelude budget witness row body
@@ -4245,6 +4248,58 @@ libraryLoop b noPrelude done pending =
             noPrelude
             (S.snoc done (M.packageName p, importPath result))
             rest
+
+-- A single release may supply several library factories. For each one
+-- project the explicitly admitted predecessors in the same order as the
+-- source scheduler. A sibling is never a direct or implicit provider.
+releasedModules b (ModuleBuiltin builtin@(ModuleSupply installed body _) witness) pkg noPrelude = do
+  let compilerPin = J.getText "sha256" "" (J.get "compiler" (tools b))
+      digest = J.getText "release-sha256" "" (M.packageData pkg)
+      identity = M.crateIdentity pkg "library"
+      reference = R.ModulePair "" installed (modulePath builtin) body
+      resolve earlier path = case S.lookup eqString path earlier of
+        Just (closure,_) -> ioReturn closure
+        Nothing -> O.fatal "absent relocated provider"
+      same (x,_) (y,_) = eqString (modulePath x) (modulePath y)
+      visit earlier (R.ModulePair _ item@(Graph.Installed owner path _ direct implicit) _ pin,view) = do
+        let isBuiltin = eqString owner Artifact.builtinCrateIdentity
+            source = ModuleSupply item pin Nothing
+        O.require (if isBuiltin then S.null direct else S.maybe False (eqString (modulePath builtin)) implicit)
+          "wrong module release builtin"
+        imports <- S.mapM (resolve earlier) direct
+        prelude <- case implicit of
+          Nothing -> ioReturn []
+          Just ci -> resolve earlier ci
+        logical <- Graph.logicalDigest view
+        let closure = S.snoc (S.nubBy same (S.append prelude (S.concat imports))) (source,logical)
+            hasValues = S.not (S.null (Artifact.crateBindings view))
+            result = ModuleResult (O.parent path) (S.map S.fst closure)
+              (ModuleSurface (S.map S.snd closure) hasValues)
+        ioReturn ((path,(closure,if isBuiltin then Nothing else Just result)) : earlier)
+  O.require (M.isModuleRelease pkg) "installed linking requires a module release"
+  inputs <- R.installModuleRelease witness (M.packageRoot pkg) digest compilerPin noPrelude (cacheDirectory b) reference
+  done <- S.foldM visit [] inputs
+  let results = S.mapMaybe (\(_,(_,result)) -> result) (S.reverse done)
+  case S.reverse results of
+    [] -> O.fatal "missing released module library"
+    root : _ -> do
+      (owner,_) <- moduleRoot root
+      O.require (eqString identity (moduleCrate owner)) "wrong installed release package"
+      record b "releases" (info [("crate",J.str identity),("release",J.str digest),("format",J.num 2),
+        ("artifact",J.str (O.parent (modulePath owner)))])
+      ioReturn (root,results)
+
+releaseCheckedModules b (ModuleBuiltin _ witness) destination result@(ModuleResult _ supplies _) = do
+  let pkg = M.rootPackage (graph b)
+      identity = M.crateIdentity pkg "library"
+      compilerPin = J.getText "sha256" "" (J.get "compiler" (tools b))
+      entry item@(ModuleSupply row body _) = R.ModulePair "" row (modulePath item) body
+  (owner,_) <- moduleRoot result
+  O.require (eqString identity (moduleCrate owner)) "wrong module release package"
+  digest <- R.publishModuleRelease witness compilerPin (M.packageName pkg)
+    (J.getText "version" "" (M.packageData pkg)) (M.allowPreludeModule pkg "library")
+    destination (S.map entry supplies) (verifyInputs b)
+  record b "releases" (info [("crate",J.str identity),("release",J.str digest),("format",J.num 2)])
 
 releasePackage b destination =
   do

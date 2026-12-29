@@ -13,7 +13,7 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Installed (..), installed, loadInterfaces, loadObjects, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
+    Installed (..), installed, loadInterfaces, loadObjects, loadLocatedOriginals, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
     Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
@@ -814,30 +814,41 @@ loadModuleRows budget witness seen done inputs =
 
 -- Preserve the full body inventory only for a native consumer. Do not
 -- expose private names to downstream source or admit them as offers.
-loadOriginals budget witness =
-  let retain _ (path,bytes,iface,_,_) originals = case originals of
+loadOriginals budget witness inputs =
+  let same (row@(Installed _ path _ _ _),body) = (row,path,body)
+   in loadLocatedOriginals budget witness (map same inputs)
+
+-- The caller separately pins a release's logical addresses and resolves
+-- them to local staging files. Only the physical table drives file reads.
+-- Retain no reusable module proof for these alternate locations.
+loadLocatedOriginals budget witness inputs =
+  let retain _ _ (path,bytes,iface,_,_) originals = case originals of
         Nothing -> Right (path,bytes,iface,Nothing)
         Just (result,_) -> do
           ready <- result
           Right (path,bytes,iface,Just ready)
-   in loadInstalled budget witness retain True
+   in loadResolvedAt M.empty M.empty budget witness retain True (map (\(row,file,body) -> (row,file,body,Nothing)) inputs)
 
 loadInstalled budget witness retain objects inputs =
   loadResolved budget witness (\_ -> retain) objects (map (\(row,file) -> (row,file,Nothing)) inputs)
 
 loadResolved = loadResolvedFrom M.empty M.empty
 
-loadResolvedFrom initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
+loadResolvedFrom initialSeen initialDone budget witness retain objects inputs =
+  let same (row@(Installed _ path _ _ _),file,prior) = (row,path,file,prior)
+   in loadResolvedAt initialSeen initialDone budget witness retain objects (map same inputs)
+
+loadResolvedAt initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
         Nothing -> Left ("missing earlier artifact interface " ++ path)
         Just provider -> Right (Ref (identity provider) path)
       walk _ _ acc [] = ioReturn (reverse acc)
-      walk seen done acc ((request@(Installed name path pin requests implicit),co,prior) : rest) = do
+      walk seen done acc ((request@(Installed name path pin requests implicit),physical,co,prior) : rest) = do
         AP.need (ensure (M.notMember compareString name done) "duplicate installed package")
         AP.need (ensure (Host.absolutePath path && not (Host.hasNul path 0) &&
                          M.notMember compareString path seen) "artifact graph path")
-        real <- canonicalPath path
-        AP.need (ensure (eqString path real) "artifact graph noncanonical path")
+        real <- canonicalPath physical
+        AP.need (ensure (eqString physical real) "artifact graph noncanonical path")
         refs <- AP.need (traverseEither (resolve seen) requests)
         case implicit of
           Nothing -> ioReturn ()
@@ -847,7 +858,7 @@ loadResolvedFrom initialSeen initialDone budget witness retain objects inputs = 
         let children = Imports refs implicit
         direct <- AP.need (traverseEither (lookupProvider done) (expanded children))
         first <- AP.need (traverseEither (lookupProvider done) (roots children))
-        bytes <- Storage.readRaw path >>= AP.need
+        bytes <- Storage.readRaw physical >>= AP.need
         (iface,dependencies,summary,access,result) <- if eqString name Artifact.builtinCrateIdentity
           then do
             digest <- byteArrayDigest bytes
@@ -898,7 +909,7 @@ loadResolvedFrom initialSeen initialDone budget witness retain objects inputs = 
           AP.need (ensure (eqString file real) "artifact graph noncanonical path")
           let more = Set.insert compareString file seen
           seq more (paths more rest)
-  if objects then paths Set.empty (concatMap (\(Installed _ path _ _ _,file,_) -> path : maybe [] (\f -> [f]) file) inputs)
+  if objects then paths Set.empty (concatMap (\(_,physical,file,_) -> physical : maybe [] (\f -> [f]) file) inputs)
     else ioReturn ()
   walk initialSeen initialDone [] inputs)
 

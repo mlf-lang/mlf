@@ -10,6 +10,7 @@
 
 module Package.Distribution where
 
+import qualified Bootstrap.ArtifactReader as Reader
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Std as S
@@ -78,7 +79,17 @@ validateDependency dependency =
 -- Keep exactly the bytes read for packing or decoded for staging.
 -- A transport marker only rules out retired scalar files. It does not
 -- replace the pinned manifest, object admission or checked linking.
-readPayload directory row =
+binaryPayload manifest key bytes =
+  if J.equal (J.get "format" manifest) (J.num 2)
+    then case S.find (\entry -> eqString (R.rowKey entry) key) (R.rows manifest) of
+      Nothing -> O.fatal "missing module release payload"
+      Just entry ->
+        if eqString (R.rowIdentity entry) Artifact.builtinCrateIdentity
+          then Artifact.hasBinaryObjectMagic bytes
+          else Reader.matches Reader.ObjectFile bytes
+    else Artifact.hasBinaryObjectMagic bytes
+
+readPayload directory manifest row =
   do
     let key = R.rowKey row
     let prefix = R.bundlePrefix directory key
@@ -86,7 +97,7 @@ readPayload directory row =
     metadata <- R.checked encodedMetadata
     raw <- Storage.readRaw (prefix ++ ".mlfco")
     bytes <- R.checked raw
-    binary <- Artifact.hasBinaryObjectMagic bytes
+    binary <- binaryPayload manifest key bytes
     encodedObject <- Storage.encodeBase64 bytes
     object <- R.checked encodedObject
     let payload =
@@ -104,8 +115,8 @@ pack :: String -> String -> IO J.Json
 pack directory output =
   do
     source <- canonicalPath directory
-    manifest <- R.readManifest source
     digest <- fileDigest (source ++ "/release.json")
+    manifest <- R.readDependencyManifest source digest
     O.require
       ( (stringLength output > 0)
           && ( S.not (S.elem eqString (O.base output) (O.words ". .."))
@@ -113,8 +124,28 @@ pack directory output =
              )
       )
       "invalid release asset output"
-    O.mkdir (O.parent output)
-    parent <- canonicalPath (O.parent output)
+    -- A module bundle has an exact inventory. Check each existing parent
+    -- before creating a child, including through a directory alias. The
+    -- asset, lock and staging directory all use the final parent.
+    let moduleParent path = do
+          exists <- directoryExists path
+          if exists
+            then ioReturn ()
+            else do
+              let upper = O.parent path
+              O.require (S.not (eqString upper path)) "invalid release asset parent"
+              _ <- moduleParent upper
+              O.mkdir path
+          resolved <- canonicalPath path
+          O.require
+            (S.not (O.starts (O.normalize source ++ "/") (O.normalize resolved ++ "/")))
+            "release asset must be outside the module bundle"
+          ioReturn resolved
+    parent <- if J.equal (J.get "format" manifest) (J.num 2)
+      then moduleParent (O.parent output)
+      else do
+        O.mkdir (O.parent output)
+        canonicalPath (O.parent output)
     let destination = O.join parent (O.base output)
     let work = (destination ++ ".work")
     lock <- acquireFileLock (destination ++ ".lock")
@@ -126,10 +157,10 @@ pack directory output =
       (S.not (occupied || (directoryOccupied || (stagingFile || stagingDirectory))))
       "release asset output or staging path already exists"
     R.stageBundle source work manifest
-    saved <- R.readPinnedManifest work digest
+    saved <- R.readDependencyManifest work digest
     manifestText <- readFile (work ++ "/release.json")
-    payloads <- S.mapM (readPayload work) (R.rows saved)
-    R.readPinnedManifest work digest
+    payloads <- S.mapM (readPayload work saved) (R.rows saved)
+    R.readDependencyManifest work digest
     case retiredPayload source payloads of
       Nothing -> ioReturn ()
       Just message -> do
@@ -159,7 +190,11 @@ unpack asset destination expected =
       "unsupported checked release asset format"
     manifestText <- R.fieldText "manifest" envelope
     manifest <- R.checked (J.parse manifestText)
-    R.validateShape manifest
+    case manifest of
+      J.Object _ -> if J.equal (J.get "format" manifest) (J.num 2)
+        then R.validateShapeFor 2 ["direct","builtin"] manifest
+        else R.validateShape manifest
+      _ -> O.fatal "invalid release asset manifest"
     crates <-
       case J.get "crates" envelope of
         J.Array entries -> ioReturn entries
@@ -207,12 +242,12 @@ unpack asset destination expected =
               bytes <- R.checked decoded
               object <- Storage.writeRaw (prefix ++ ".mlfco") bytes
               R.checked object
-              binary <- Artifact.hasBinaryObjectMagic bytes
+              binary <- binaryPayload manifest (R.rowKey entry) bytes
               ioReturn (entry, binary)
         )
         crates
     -- Never let the new transport check mask digest or metadata errors.
-    verified <- R.readPinnedManifest destination expected
+    verified <- R.readDependencyManifest destination expected
     case retiredPayload destination payloads of
       Just message -> O.fatal message
       Nothing -> ioReturn verified
@@ -349,7 +384,7 @@ fetch options dependency =
     complete <- if retained then validBundle destination digest expected else ioReturn False
     if complete
       then do
-        R.readPinnedManifest (destination ++ "/bundle") expected
+        R.readDependencyManifest (destination ++ "/bundle") expected
         ioReturn ()
       else do
         O.require
