@@ -3,17 +3,22 @@
 python3 -B tools/shared/test_arrow_type_synonym.py --build-receipt .mlf-build/shared-ghc/receipt.json
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import resource
 import subprocess
+import sys
 import tempfile
 
 from test_direct import authenticate_build
 
-
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/testing"))
+from receipt_selection import identity, select
+
+STAGES = ("interpreter", "xmlf-roundtrip", "backend-llvm", "backend-mlf-ncg")
 
 LIB_SOURCE = r"""-- mlf:syntax mlf-haskell-v1
 module Trans
@@ -169,7 +174,7 @@ def check_run(cmd, cwd, expected, label, env=None):
     print(f"PASS {label} on 2 MiB")
 
 
-def check(work, tools):
+def check(work, tools, *, selected=None, on_stage=None):
     lib_dir = work / "trans"
     app_dir = work / "app"
     lib_dir.mkdir()
@@ -206,43 +211,62 @@ def check(work, tools):
         + "\n"
     )
 
-    # 1. Interpreter + xMLF round-trip (--check and --run-xmlf) under 2 MiB stack
-    check_run(
-        [tools / "emlf", "-i", str(lib_dir), "--run", str(app_dir / "Main.emlf")],
-        work,
-        EXPECTED_OUTPUT,
-        "interpreter",
-    )
-    xmlf_emit = subprocess.run(
-        [tools / "emlf", "-i", str(lib_dir), str(app_dir / "Main.emlf")],
-        cwd=work,
-        timeout=180,
-        capture_output=True,
-        preexec_fn=limit_stack,
-    )
-    if xmlf_emit.returncode != 0:
-        raise RuntimeError(("xmlf-emit", xmlf_emit.returncode, xmlf_emit.stderr))
-    lines = xmlf_emit.stdout.splitlines(keepends=True)
-    if len(lines) < 2:
-        raise RuntimeError(("xmlf-emit-short", xmlf_emit.stdout))
-    xmlf_term = work / "probe.xmlf"
-    xmlf_term.write_bytes(b"".join(lines[1:]))
-    check_run(
-        [tools / "emlf", "--check", str(xmlf_term)],
-        work,
-        b"IO ()\n",
-        "xmlf-check-roundtrip",
-    )
-    check_run(
-        [tools / "emlf", "--run-xmlf", str(xmlf_term)],
-        work,
-        EXPECTED_OUTPUT,
-        "xmlf-run-roundtrip",
-    )
+    def want(stage):
+        return selected is None or selected == stage
 
-    # 2. LLVM and mlf-ncg multi-crate builds (2 MiB stack) & execution (2 MiB stack + MLF_GC_VERIFY=2)
+    def emit(stage, complete):
+        if on_stage is not None:
+            on_stage(stage, complete)
+
+    # 1. Interpreter under 2 MiB stack
+    if want("interpreter"):
+        emit("interpreter", False)
+        check_run(
+            [tools / "emlf", "-i", str(lib_dir), "--run", str(app_dir / "Main.emlf")],
+            work,
+            EXPECTED_OUTPUT,
+            "interpreter",
+        )
+        emit("interpreter", True)
+
+    # 2. xMLF round-trip (--check and --run-xmlf) under 2 MiB stack
+    if want("xmlf-roundtrip"):
+        emit("xmlf-roundtrip", False)
+        xmlf_emit = subprocess.run(
+            [tools / "emlf", "-i", str(lib_dir), str(app_dir / "Main.emlf")],
+            cwd=work,
+            timeout=180,
+            capture_output=True,
+            preexec_fn=limit_stack,
+        )
+        if xmlf_emit.returncode != 0:
+            raise RuntimeError(("xmlf-emit", xmlf_emit.returncode, xmlf_emit.stderr))
+        lines = xmlf_emit.stdout.splitlines(keepends=True)
+        if len(lines) < 2:
+            raise RuntimeError(("xmlf-emit-short", xmlf_emit.stdout))
+        xmlf_term = work / "probe.xmlf"
+        xmlf_term.write_bytes(b"".join(lines[1:]))
+        check_run(
+            [tools / "emlf", "--check", str(xmlf_term)],
+            work,
+            b"IO ()\n",
+            "xmlf-check-roundtrip",
+        )
+        check_run(
+            [tools / "emlf", "--run-xmlf", str(xmlf_term)],
+            work,
+            EXPECTED_OUTPUT,
+            "xmlf-run-roundtrip",
+        )
+        emit("xmlf-roundtrip", True)
+
+    # 3. LLVM and mlf-ncg multi-crate builds (2 MiB stack) & execution (2 MiB stack + MLF_GC_VERIFY=2)
     run_env = dict(os.environ, MLF_GC_VERIFY="2", MLF_NURSERY_MB="1")
     for backend in ("llvm", "mlf-ncg"):
+        stage = f"backend-{backend}"
+        if not want(stage):
+            continue
+        emit(stage, False)
         build_dir = work / f"build-{backend}"
         cache_dir = work / f"cache-{backend}"
         subprocess.run(
@@ -284,13 +308,69 @@ def check(work, tools):
             f"backend-{backend} (MLF_GC_VERIFY=2)",
             env=run_env,
         )
+        emit(stage, True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-receipt", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    selected = select("arrow-type-synonym/", STAGES)
+    output = None
+    record = None
+    if args.output is not None:
+        output = args.output.resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        record = {
+            "complete": False,
+            "kind": "arrow-type-synonym-three-backend",
+            "commands": [],
+        }
+        if selected:
+            record.update(scope="focused", selected_ids=[identity("arrow-type-synonym/", selected)])
+
+    def save():
+        if output is None:
+            return
+        tmp = output / "receipt.json.tmp"
+        tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(output / "receipt.json")
+
+    def on_stage(stage, complete):
+        if record is None:
+            return
+        for row in record["commands"]:
+            if row["label"] == stage:
+                row["complete"] = complete
+                save()
+                return
+        record["commands"].append({"label": stage, "complete": complete})
+        save()
+
+    save()
+    try:
+        receipt = args.build_receipt.resolve(strict=True)
+        tools = receipt.parent / "bin"
+        producer = authenticate_build(receipt, tools, ROOT)
+        if record is not None:
+            record.update(
+                producer_receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                compiler=producer["outputs"]["emlf"],
+                manager=producer["outputs"]["mlfpkg"],
+            )
+            save()
+        with tempfile.TemporaryDirectory() as tmp:
+            check(Path(tmp).resolve(), tools, selected=selected, on_stage=on_stage)
+        if record is not None:
+            record["complete"] = True
+            save()
+    except BaseException as error:
+        if record is not None:
+            record["error"] = f"{type(error).__name__}: {error}"
+            save()
+        raise
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-receipt", type=Path, required=True)
-    receipt = parser.parse_args().build_receipt.resolve(strict=True)
-    tools = receipt.parent / "bin"
-    authenticate_build(receipt, tools, ROOT)
-    with tempfile.TemporaryDirectory() as tmp:
-        check(Path(tmp).resolve(), tools)
+    main()

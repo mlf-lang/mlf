@@ -62,8 +62,9 @@ The full gate requires an exact match for each of these output maps.
 
 - `routine-checks`, `parity-checks`, `llvm-control`, `ncg-x86_64-m3-m4` and
   `win64-ncg-qualify` each return `{"verified":"passed"}` (`parity-checks`
-  covers the hosted parity corpus, native lifecycle contracts and native
-  core-solver suite).
+  covers the hosted parity corpus, native lifecycle contracts, native
+  core-solver suite, native base-library suite and the three-backend
+  `arrow-type-synonym` check).
 - `native` returns `{"shard_1":"1","shard_2":"2","shard_3":"3"}`.
 - `optimizer` returns four `optimizer_<shard>` outputs, each equal to its
   shard name (`stdlib`, `patricia`, `graphs`, `shapes`).
@@ -242,7 +243,8 @@ On a fast PR, `ghc-o2` runs the CLI, package and language smoke tests itself.
 In the full suite, `routine-checks` runs the five-case `source-smoke` harness
 using the authenticated GHC `-O2` build. After the shared `ghc-o2` producer
 finishes, two preparation jobs run the routine checks (`routine-checks`) and
-the combined parity, native lifecycle and core-solver checks (`parity-checks`)
+the combined parity, native lifecycle, core-solver, base-library and
+`arrow-type-synonym` checks (`parity-checks`)
 alongside the shared backend suite build and four `optimizer` shards
 (`optimizer-stdlib`, `optimizer-patricia`, `optimizer-graphs`,
 `optimizer-shapes`). The routine, parity and optimizer jobs install the GHC SDK
@@ -285,8 +287,9 @@ single `native` matrix and require only `ghc-o2` and `backends-suite` to
 succeed, starting immediately without waiting on `routine-checks` or
 `parity-checks`. Each preparation job records its `verified=passed` receipt
 before uploading evidence; `parity-checks` requires hosted parity, native
-lifecycle contracts and the native core-solver suite to all succeed before
-emitting `verified=passed`. Each backend and optimizer shard publishes its
+lifecycle contracts, the native core-solver suite, the native base-library
+suite and `arrow-type-synonym` to all succeed before emitting
+`verified=passed`. Each backend and optimizer shard publishes its
 output only after verifying its selection.
 
 The backend suite producer receives the current run's GHC O2 tools and builds

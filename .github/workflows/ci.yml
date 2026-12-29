@@ -668,6 +668,33 @@ jobs:
             --timeout 600 --jobs 2 build --target core-solver
           "$PWD/.mlf-build/compiler-tests/core-solver/build/bin/core-solver" \
             --timeout 300 --report "$PWD/.mlf-build/compiler-tests/core-solver/core-solver.cases.jsonl"
+      - name: Run native base-library suite with hosted tools
+        id: native_base_library
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'parity' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
+          export MLF_BOOTSTRAP_COMPILER="$toolset/emlf"
+          export MLF_PACKAGE_MANAGER="$toolset/mlfpkg"
+          export MLF_TEST_SOURCE_ROOT="$PWD"
+          export MLF_TEST_WORK="$PWD/.mlf-build/compiler-tests/base-library/work"
+          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
+            --build-dir "$PWD/.mlf-build/compiler-tests/base-library/build" --cache-dir "$PWD/.mlf-build/cache" \
+            --timeout 600 --jobs 2 build --target base-library
+          "$PWD/.mlf-build/compiler-tests/base-library/build/bin/base-library" \
+            --report "$PWD/.mlf-build/compiler-tests/base-library/base-library.cases.jsonl"
+      - name: Check partial arrow and oversaturated type synonyms across backends
+        id: arrow_type_synonym
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'parity' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          export MLF_BUILD_RUNNER="$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
+          python3 -B tools/testing/run.py arrow-type-synonym -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/arrow-type-synonym
       # backends-suite warms the content-addressed driver cache before any shard
       # starts; each shard still verifies or builds drivers from its O2 tools.
       - name: Prepare and cache verified hosted backend drivers
@@ -798,7 +825,7 @@ jobs:
         env:
           VERIFIED: >-
             ${{ (matrix.preparation == 'routine' && steps.routine_fixtures.outcome == 'success') ||
-            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success') }}
+            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success' && steps.native_base_library.outcome == 'success' && steps.arrow_type_synonym.outcome == 'success') }}
         run: |
           test "$VERIFIED" = true
           echo 'verified=passed' >> "$GITHUB_OUTPUT"
@@ -1021,6 +1048,7 @@ jobs:
             .mlf-build/guest-state-laws/**/*.log
             .mlf-build/guest-state-laws/**/*.stdout
             .mlf-build/guest-state-laws/**/*.stderr
+            .mlf-build/arrow-type-synonym/**/*.json
   routine-checks:
     name: *smoke_name
     needs: ghc-o2
