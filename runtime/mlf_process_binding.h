@@ -189,24 +189,283 @@ static int mlf_ps_mkdir_p_one(const char *path) {
     return 0;
 #endif
 }
+#if defined(_WIN32)
+#ifdef MLF_WIN32_RETRY_OBSERVE
+static unsigned long mlf_ps_obs_retries = 0;
+static unsigned long mlf_ps_obs_ro_cleared = 0;
+static unsigned long mlf_ps_obs_ro_restored = 0;
+static unsigned long mlf_ps_obs_ro_skipped_replaced = 0;
+#define MLF_PS_OBS_INC(counter) (++(counter))
+#else
+#define MLF_PS_OBS_INC(counter) ((void)0)
+#endif
+static int mlf_ps_transient_win32_error(DWORD err) {
+    return err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION;
+}
+static int mlf_ps_is_existing_directory_wide(const wchar_t *path) {
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+typedef struct {
+    int active;
+    DWORD volume_serial;
+    DWORD index_high;
+    DWORD index_low;
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
+    int has_file_id_128;
+    ULONGLONG volume_serial_64;
+    BYTE file_id_128[16];
+#endif
+} MlfPsReadonlyGuard;
+static int mlf_ps_is_existing_hidden_regular_wide(const wchar_t *path) {
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES &&
+           !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+           (attr & FILE_ATTRIBUTE_HIDDEN) != 0;
+}
+/* Open once without following reparse points and perform inspection, identity
+ * capture, and FILE_ATTRIBUTE_READONLY clearing on the same verified handle. */
+static int mlf_ps_clear_readonly_regular_wide(const wchar_t *path, MlfPsReadonlyGuard *guard) {
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) { CloseHandle(h); return 0; }
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY)) {
+        CloseHandle(h);
+        return 0;
+    }
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
+    FILE_ID_INFO id128;
+    int has_id128 = GetFileInformationByHandleEx(h, FileIdInfo, &id128, (DWORD)sizeof(id128)) != 0;
+#endif
+    FILE_BASIC_INFO basic;
+    memset(&basic, 0, sizeof(basic));
+    DWORD next_attr = info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+    if (next_attr == 0) next_attr = FILE_ATTRIBUTE_NORMAL;
+    basic.FileAttributes = next_attr;
+    BOOL set_ok = SetFileInformationByHandle(h, FileBasicInfo, &basic, (DWORD)sizeof(basic));
+    CloseHandle(h);
+    if (!set_ok) return 0;
+    guard->active = 1;
+    guard->volume_serial = info.dwVolumeSerialNumber;
+    guard->index_high = info.nFileIndexHigh;
+    guard->index_low = info.nFileIndexLow;
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
+    guard->has_file_id_128 = has_id128;
+    if (has_id128) {
+        guard->volume_serial_64 = id128.VolumeSerialNumber;
+        memcpy(guard->file_id_128, id128.FileId.Identifier, sizeof(guard->file_id_128));
+    }
+#endif
+    MLF_PS_OBS_INC(mlf_ps_obs_ro_cleared);
+    return 1;
+}
+/* Reopen without following reparse points and restore FILE_ATTRIBUTE_READONLY
+ * on the same verified handle when identity still matches. Explicitly missing
+ * or replaced entries are skipped; query or write failures emit diagnostics. */
+static void mlf_ps_restore_readonly_regular_wide(const wchar_t *path, MlfPsReadonlyGuard *guard, DWORD op_err) {
+    if (guard->active) {
+        guard->active = 0;
+        HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                MLF_PS_OBS_INC(mlf_ps_obs_ro_skipped_replaced);
+            } else {
+                fprintf(stderr, "mlf-process: failed to reopen file for readonly restore (Win32 %lu)\n", (unsigned long)err);
+            }
+            SetLastError(op_err);
+            return;
+        }
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(h, &info)) {
+            DWORD err = GetLastError();
+            CloseHandle(h);
+            fprintf(stderr, "mlf-process: failed to inspect file for readonly restore (Win32 %lu)\n", (unsigned long)err);
+            SetLastError(op_err);
+            return;
+        }
+        int same_file = !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                        info.dwVolumeSerialNumber == guard->volume_serial &&
+                        info.nFileIndexHigh == guard->index_high &&
+                        info.nFileIndexLow == guard->index_low;
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
+        if (same_file && guard->has_file_id_128) {
+            FILE_ID_INFO id128;
+            if (!GetFileInformationByHandleEx(h, FileIdInfo, &id128, (DWORD)sizeof(id128))) {
+                DWORD err = GetLastError();
+                CloseHandle(h);
+                fprintf(stderr, "mlf-process: failed to verify file identity for readonly restore (Win32 %lu)\n", (unsigned long)err);
+                SetLastError(op_err);
+                return;
+            }
+            same_file = id128.VolumeSerialNumber == guard->volume_serial_64 &&
+                        memcmp(id128.FileId.Identifier, guard->file_id_128, sizeof(guard->file_id_128)) == 0;
+        }
+#endif
+        if (!same_file) {
+            MLF_PS_OBS_INC(mlf_ps_obs_ro_skipped_replaced);
+        } else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY)) {
+            FILE_BASIC_INFO basic;
+            memset(&basic, 0, sizeof(basic));
+            basic.FileAttributes = (info.dwFileAttributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
+            if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, (DWORD)sizeof(basic))) {
+                DWORD err = GetLastError();
+                fprintf(stderr, "mlf-process: failed to restore readonly attribute (Win32 %lu)\n", (unsigned long)err);
+            } else {
+                MLF_PS_OBS_INC(mlf_ps_obs_ro_restored);
+            }
+        }
+        CloseHandle(h);
+    }
+    SetLastError(op_err);
+}
+static const DWORD mlf_ps_win_retry_delays_ms[] = {
+    10, 20, 40, 80, 100, 150, 200, 200, 250, 250, 250, 250
+};
+static BOOL mlf_ps_move_file_retry_wide(const wchar_t *wsrc, const wchar_t *wdst, DWORD flags, DWORD *out_err) {
+    const size_t retry_count = sizeof(mlf_ps_win_retry_delays_ms) / sizeof(mlf_ps_win_retry_delays_ms[0]);
+    MlfPsReadonlyGuard ro;
+    memset(&ro, 0, sizeof(ro));
+    int attempted_clear = 0;
+    size_t attempt = 0;
+    for (;;) {
+        if (MoveFileExW(wsrc, wdst, flags)) {
+            if (out_err) *out_err = 0;
+            return TRUE;
+        }
+        DWORD err = GetLastError();
+        if (!mlf_ps_transient_win32_error(err) || mlf_ps_is_existing_directory_wide(wdst)) {
+            if (out_err) *out_err = err;
+            mlf_ps_restore_readonly_regular_wide(wdst, &ro, err);
+            return FALSE;
+        }
+        if (!(flags & MOVEFILE_REPLACE_EXISTING) && GetFileAttributesW(wdst) != INVALID_FILE_ATTRIBUTES) {
+            if (out_err) *out_err = err;
+            mlf_ps_restore_readonly_regular_wide(wdst, &ro, err);
+            return FALSE;
+        }
+        if (err == ERROR_ACCESS_DENIED && (flags & MOVEFILE_REPLACE_EXISTING) && !attempted_clear) {
+            attempted_clear = 1;
+            if (mlf_ps_clear_readonly_regular_wide(wdst, &ro)) continue;
+        }
+        if (attempt >= retry_count) {
+            if (out_err) *out_err = err;
+            mlf_ps_restore_readonly_regular_wide(wdst, &ro, err);
+            return FALSE;
+        }
+        MLF_PS_OBS_INC(mlf_ps_obs_retries);
+        Sleep(mlf_ps_win_retry_delays_ms[attempt++]);
+    }
+}
+static BOOL mlf_ps_copy_file_retry_wide(const wchar_t *wsrc, const wchar_t *wdst) {
+    const size_t retry_count = sizeof(mlf_ps_win_retry_delays_ms) / sizeof(mlf_ps_win_retry_delays_ms[0]);
+    MlfPsReadonlyGuard ro;
+    memset(&ro, 0, sizeof(ro));
+    int attempted_clear = 0;
+    size_t attempt = 0;
+    for (;;) {
+        if (CopyFileW(wsrc, wdst, FALSE)) return TRUE;
+        DWORD err = GetLastError();
+        if (!mlf_ps_transient_win32_error(err) || mlf_ps_is_existing_directory_wide(wdst) ||
+            (err == ERROR_ACCESS_DENIED && mlf_ps_is_existing_hidden_regular_wide(wdst))) {
+            mlf_ps_restore_readonly_regular_wide(wdst, &ro, err);
+            return FALSE;
+        }
+        if (err == ERROR_ACCESS_DENIED && !attempted_clear) {
+            attempted_clear = 1;
+            if (mlf_ps_clear_readonly_regular_wide(wdst, &ro)) continue;
+        }
+        if (attempt >= retry_count) {
+            mlf_ps_restore_readonly_regular_wide(wdst, &ro, err);
+            return FALSE;
+        }
+        MLF_PS_OBS_INC(mlf_ps_obs_retries);
+        Sleep(mlf_ps_win_retry_delays_ms[attempt++]);
+    }
+}
+static int mlf_ps_delete_file_retry_wide(const wchar_t *path) {
+    const size_t retry_count = sizeof(mlf_ps_win_retry_delays_ms) / sizeof(mlf_ps_win_retry_delays_ms[0]);
+    MlfPsReadonlyGuard ro;
+    memset(&ro, 0, sizeof(ro));
+    int attempted_clear = 0;
+    size_t attempt = 0;
+    for (;;) {
+        if (DeleteFileW(path)) return 0;
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return 0;
+        if (!mlf_ps_transient_win32_error(err)) {
+            mlf_ps_restore_readonly_regular_wide(path, &ro, err);
+            return -1;
+        }
+        if (err == ERROR_ACCESS_DENIED && !attempted_clear) {
+            attempted_clear = 1;
+            if (mlf_ps_clear_readonly_regular_wide(path, &ro)) continue;
+        }
+        if (attempt >= retry_count) {
+            mlf_ps_restore_readonly_regular_wide(path, &ro, err);
+            return -1;
+        }
+        MLF_PS_OBS_INC(mlf_ps_obs_retries);
+        Sleep(mlf_ps_win_retry_delays_ms[attempt++]);
+    }
+}
+static int mlf_ps_remove_directory_retry_wide(const wchar_t *path) {
+    const size_t retry_count = sizeof(mlf_ps_win_retry_delays_ms) / sizeof(mlf_ps_win_retry_delays_ms[0]);
+    size_t attempt = 0;
+    for (;;) {
+        if (RemoveDirectoryW(path)) return 0;
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return 0;
+        if (!mlf_ps_transient_win32_error(err)) {
+            SetLastError(err);
+            return -1;
+        }
+        if (attempt >= retry_count) {
+            SetLastError(err);
+            return -1;
+        }
+        MLF_PS_OBS_INC(mlf_ps_obs_retries);
+        Sleep(mlf_ps_win_retry_delays_ms[attempt++]);
+    }
+}
+#endif
 static int mlf_ps_rename_one(const char *src, const char *dst, int *out_exdev) {
     if (out_exdev) *out_exdev = 0;
     if (!src || !*src || !dst || !*dst) return -1;
 #if defined(_WIN32)
     wchar_t *wsrc = mlf_wide(src), *wdst = wsrc ? mlf_wide(dst) : NULL;
-    if (!wsrc || !wdst) { free(wsrc); free(wdst); return -1; }
+    if (!wsrc || !wdst) {
+        DWORD err = GetLastError();
+        free(wsrc); free(wdst);
+        SetLastError(err ? err : ERROR_OUTOFMEMORY);
+        return -1;
+    }
     DWORD src_attr = GetFileAttributesW(wsrc);
-    if (src_attr == INVALID_FILE_ATTRIBUTES) { free(wsrc); free(wdst); return -1; }
+    if (src_attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        free(wsrc); free(wdst);
+        SetLastError(err);
+        return -1;
+    }
     DWORD dst_attr = GetFileAttributesW(wdst);
     if (dst_attr != INVALID_FILE_ATTRIBUTES && (dst_attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        free(wsrc); free(wdst); return -1;
+        free(wsrc); free(wdst);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return -1;
     }
     DWORD flags = (src_attr & FILE_ATTRIBUTE_DIRECTORY) ? 0 : MOVEFILE_REPLACE_EXISTING;
-    BOOL ok = MoveFileExW(wsrc, wdst, flags);
-    DWORD err = ok ? 0 : GetLastError();
+    DWORD err = 0;
+    BOOL ok = mlf_ps_move_file_retry_wide(wsrc, wdst, flags, &err);
     free(wsrc); free(wdst);
     if (ok) return 0;
     if (out_exdev && err == ERROR_NOT_SAME_DEVICE) *out_exdev = 1;
+    SetLastError(err);
     return -1;
 #else
     struct stat dst_st;
@@ -269,51 +528,50 @@ static int mlf_ps_safe_remove_wide(const wchar_t *path) {
     return n > root;
 }
 static int mlf_ps_remove_tree_wide(const wchar_t *path, int depth) {
-    if (depth > 256) return -1;
+    if (depth > 256) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return -1; }
     DWORD attr = GetFileAttributesW(path);
     if (attr == INVALID_FILE_ATTRIBUTES) {
         DWORD err = GetLastError();
-        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return 0;
+        SetLastError(err);
+        return -1;
     }
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY);
-        if (DeleteFileW(path)) return 0;
-        DWORD err = GetLastError();
-        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
-    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return mlf_ps_delete_file_retry_wide(path);
     if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
         size_t len = wcslen(path);
         wchar_t *pattern = malloc((len + 3) * sizeof(wchar_t));
-        if (!pattern) return -1;
+        if (!pattern) { SetLastError(ERROR_OUTOFMEMORY); return -1; }
         memcpy(pattern, path, len * sizeof(wchar_t));
         pattern[len] = L'\\'; pattern[len + 1] = L'*'; pattern[len + 2] = L'\0';
         WIN32_FIND_DATAW entry;
         HANDLE search = FindFirstFileW(pattern, &entry);
+        DWORD find_err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
         free(pattern);
         if (search == INVALID_HANDLE_VALUE) {
-            DWORD err = GetLastError();
-            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return -1;
+            if (find_err != ERROR_FILE_NOT_FOUND && find_err != ERROR_PATH_NOT_FOUND) {
+                SetLastError(find_err);
+                return -1;
+            }
         } else {
             do {
                 if (!wcscmp(entry.cFileName, L".") || !wcscmp(entry.cFileName, L"..")) continue;
                 size_t clen = wcslen(entry.cFileName);
                 wchar_t *child = malloc((len + clen + 2) * sizeof(wchar_t));
-                if (!child) { FindClose(search); return -1; }
+                if (!child) { FindClose(search); SetLastError(ERROR_OUTOFMEMORY); return -1; }
                 memcpy(child, path, len * sizeof(wchar_t));
                 child[len] = L'\\';
                 memcpy(child + len + 1, entry.cFileName, (clen + 1) * sizeof(wchar_t));
                 int rc = mlf_ps_remove_tree_wide(child, depth + 1);
+                DWORD child_err = rc == 0 ? 0 : GetLastError();
                 free(child);
-                if (rc != 0) { FindClose(search); return -1; }
+                if (rc != 0) { FindClose(search); SetLastError(child_err); return -1; }
             } while (FindNextFileW(search, &entry));
             DWORD err = GetLastError();
             FindClose(search);
-            if (err != ERROR_NO_MORE_FILES) return -1;
+            if (err != ERROR_NO_MORE_FILES) { SetLastError(err); return -1; }
         }
     }
-    if (RemoveDirectoryW(path)) return 0;
-    DWORD err = GetLastError();
-    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    return mlf_ps_remove_directory_retry_wide(path);
 }
 #else
 static int mlf_ps_remove_tree_posix(const char *path, int depth) {
@@ -355,16 +613,34 @@ static int mlf_ps_remove_tree_one(const char *path) {
     if (len == 4 && !strncmp(path, "/tmp", 4)) return -1;
 #if defined(_WIN32)
     wchar_t *w = mlf_wide(path);
-    if (!w) return -1;
+    if (!w) {
+        DWORD err = GetLastError();
+        SetLastError(err ? err : ERROR_OUTOFMEMORY);
+        return -1;
+    }
     for (wchar_t *c = w; *c; ++c) if (*c == L'/') *c = L'\\';
     DWORD n = GetFullPathNameW(w, 0, NULL, NULL);
+    DWORD err = n ? 0 : GetLastError();
     wchar_t *full = n ? malloc(((size_t)n + 1) * sizeof(wchar_t)) : NULL;
+    if (n && !full) err = ERROR_OUTOFMEMORY;
     int ok = full && GetFullPathNameW(w, n + 1, full, NULL) != 0;
+    if (full && !ok) err = GetLastError();
     free(w);
-    if (!ok) { free(full); return -1; }
+    if (!ok) {
+        free(full);
+        SetLastError(err ? err : ERROR_INVALID_NAME);
+        return -1;
+    }
     for (wchar_t *c = full; *c; ++c) if (*c == L'/') *c = L'\\';
-    int rc = mlf_ps_safe_remove_wide(full) ? mlf_ps_remove_tree_wide(full, 0) : -1;
+    int rc = -1;
+    if (!mlf_ps_safe_remove_wide(full)) {
+        err = ERROR_ACCESS_DENIED;
+    } else {
+        rc = mlf_ps_remove_tree_wide(full, 0);
+        err = rc == 0 ? 0 : GetLastError();
+    }
     free(full);
+    if (rc != 0) SetLastError(err);
     return rc;
 #else
     return mlf_ps_remove_tree_posix(path, 0);
@@ -374,13 +650,28 @@ static int mlf_ps_copy_file_one(const char *src, const char *dst) {
     if (!src || !*src || !dst || !*dst) return -1;
 #if defined(_WIN32)
     wchar_t *wsrc = mlf_wide(src), *wdst = wsrc ? mlf_wide(dst) : NULL;
-    if (!wsrc || !wdst) { free(wsrc); free(wdst); return -1; }
-    DWORD attr = GetFileAttributesW(wsrc);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        free(wsrc); free(wdst); return -1;
+    if (!wsrc || !wdst) {
+        DWORD err = GetLastError();
+        free(wsrc); free(wdst);
+        SetLastError(err ? err : ERROR_OUTOFMEMORY);
+        return -1;
     }
-    BOOL ok = CopyFileW(wsrc, wdst, FALSE);
+    DWORD attr = GetFileAttributesW(wsrc);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        free(wsrc); free(wdst);
+        SetLastError(err);
+        return -1;
+    }
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        free(wsrc); free(wdst);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return -1;
+    }
+    BOOL ok = mlf_ps_copy_file_retry_wide(wsrc, wdst);
+    DWORD err = ok ? 0 : GetLastError();
     free(wsrc); free(wdst);
+    if (!ok) SetLastError(err);
     return ok ? 0 : -1;
 #else
     int in_fd = open(src, O_RDONLY);
