@@ -1,0 +1,21 @@
+-- The Core and native tests each append a main that demands one observation.
+class Witness a where
+  build :: Int -> a
+  method :: a -> Int
+  partial :: a -> a -> Int
+  demand :: (a -> Int) -> Int
+  ignore :: (a -> Int) -> a -> Int
+instance Witness Int where
+  build x = panic "via-result"
+  method = panic "via-method"
+  partial x = panic "via-partial"
+  demand f = seq f 42
+  ignore f x = 42
+newtype N = N Int deriving Witness via Int
+
+forcedResult = seq (build 0 :: N) 42
+forcedMethod = seq (method :: N -> Int) 42
+forcedPartial = seq (partial (N 1)) 42
+forcedCallback = demand (panic "via-callback" :: N -> Int)
+lazyResult = (\x -> 42) (build 0 :: N)
+lazyArguments = ignore (panic "unused-function" :: N -> Int) (panic "unused-value" :: N)

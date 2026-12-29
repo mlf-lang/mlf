@@ -31,6 +31,41 @@ def unpack(text):
 
 
 class ModularControls(unittest.TestCase):
+    def test_interface_instance_origins(self):
+        import artifact_binary_reference as R
+        import artifact_binary_typed as T
+        def validate(value, family='InterfaceInstance'):
+            doc = R.read_document(R.tree_document([value], 7), 7)
+            T.validate_type(doc, doc.roots[0], family)
+        self.assertIn([175, 'ViaInterfaceInstance'], T.CONTRACT['tags'])
+        source = SOURCE / 'libraries/mlf-crates/Bootstrap/ArtifactStructure.hs'
+        import hashlib
+        self.assertEqual(T.CONTRACT['source_sha256'], hashlib.sha256(source.read_bytes()).hexdigest())
+        self.assertEqual(T.CONTRACT['bytes'], source.stat().st_size)
+        ty = T.n(100, T.s('a'))
+        def instance(ctx, via=None):
+            return T.interface_instance_sample(T.l(), ctx, T.s('C'), T.l(ty), T.l(), via)
+        plain, adapter = instance(T.l()), instance(T.l(), ty)
+        validate(plain)
+        validate(adapter)
+        for tag, value in [(173, adapter), (175, plain)]:
+            with self.assertRaises(R.Invalid):
+                validate(T.n(tag, *value[2]))
+        with self.assertRaises(R.Invalid):
+            validate(adapter, 'SPredicate')
+        for internal in ('$MLF.DerivingVia', '$MLF.Derived'):
+            bad = T.l(T.n(170, T.s(internal), T.l(ty)))
+            validate(T.n(172, T.l(), bad, T.s('C'), T.l(ty), T.l()), 'SInstanceDecl')
+            validate(bad[2][0], 'SPredicate')
+            nested = T.n(107, bad, ty)
+            for value in (instance(T.l(), nested),
+                          instance(T.l(T.n(170, T.s('C'), T.l(nested))))):
+                with self.assertRaises(R.Invalid):
+                    validate(value)
+            for via in (None, ty):
+                with self.assertRaises(R.Invalid):
+                    validate(instance(bad, via))
+
     def test_current_primitive_abi_is_append_only_and_closed(self):
         import artifact_binary_reference as R
         import artifact_binary_typed as T

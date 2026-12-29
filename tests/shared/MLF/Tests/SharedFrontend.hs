@@ -11873,6 +11873,271 @@ module MLF.Tests.SharedFrontend where {
       })
   };
 
+  -- These signatures describe external callers from before deriving via.
+  stockClause :: Parsing.Parser [String];
+  stockClause = P.derivingClause;
+
+  ordinaryDefinition :: Dependency.ValueScopes Classes.WantedScope -> DataEnv ->
+    Map String Classes.Info -> Map String (String, [String]) ->
+    String -> SInstanceDecl -> Classes.WantedScope -> Fresh.Fresh (String, SAnnotation, SExpr);
+  ordinaryDefinition = Classes.instanceDefinition;
+
+  publicDerivingChecks :: DataEnv -> IO ();
+  publicDerivingChecks ds = do {
+    let {
+      info = Classes.Info (SClassDecl "C" [("a", Star)] [] []) "DC" "MkDC" [] [];
+      int = SCon "Int" [];
+      inst = SInstanceDecl [] [] "C" [int] [];
+      definition = ordinaryDefinition (Dependency.NamedScopes M.empty) ds (M.singleton "C" info)
+        M.empty "dictCInt" inst (Classes.NamedEvidence []);
+      stock = P.parseLayout False stockClause "<stock>";
+      ctx = Modules.FrontendContext M.empty M.empty M.empty Set.empty M.empty M.empty M.empty M.empty M.empty
+    };
+    check "public instanceDefinition still builds an ordinary dictionary with seven arguments"
+      (case Fresh.runFresh [] definition of {
+        Right (name, SAnnotation [] ty, SConstructor ctor) ->
+          eqString name "dictCInt" && eqString ctor "MkDC" && SourceEquality.eqSType ty (SCon "DC" [int]);
+        _ -> False
+      });
+    check "public derivingClause remains optional and leaves via for its caller"
+      (case (stock "", stock "deriving (Eq, Show)", stock "deriving Eq via Int") of {
+        (Right [], Right names, Left _) -> eqList eqString names ["Eq", "Show"] &&
+          (case P.parseLayout False (Parsing.pBefore stockClause
+                    (Parsing.pThen (Parsing.pToken "via") (Parsing.pToken "Int"))) "<suffix>" "deriving Eq via Int" of {
+             Right [name] -> eqString name "Eq"; _ -> False
+          });
+        _ -> False
+      });
+    check "public FrontendContext keeps the fourth field as a set"
+      (case ctx of {
+        Modules.FrontendContext _ _ _ names _ _ _ _ _ ->
+          Set.null names && Set.null (Modules.contextNewtypes ctx) &&
+          Set.null (Modules.contextNewtypes Modules.emptyFrontendContext)
+      })
+  };
+
+  derivedBudgetChecks :: IO ();
+  derivedBudgetChecks = do {
+    let {
+      a = STVar "a";
+      x = STVar "x";
+      pair t = SCon "Pair" [t,t];
+      size t = SPredicate "Size" [t];
+      f i t = SCon ("F" ++ showInt i) [t];
+      origin = Surface.viaOrigin (f 0 a);
+      derived = SPredicate "$MLF.Derived" [];
+      adapter name wanted = SInstanceDecl [("a",Star)] (origin : derived : wanted)
+        "Size" [SCon name [a]] [];
+      step i = ("Ext",SInstanceDecl [("x",Star)] [size (f (i + 1) (pair x))] "Size" [f i x] []);
+      subst = M.singleton "x" (pair a);
+      lastStep = size (f 2 (pair x));
+      terminal = size (f 2 (pair (pair a)));
+      row name = ("Main",adapter name [size (f 0 a)]);
+      chain n fuel rows = Surface.simplifyDerivedInstancesWithBudget n fuel [] [step 0,step 1] M.empty rows;
+      one n fuel = chain n fuel [row "N"];
+      limited result = case result of {
+        Left message -> eqString message "derived instance context simplification exceeded size/work limit";
+        _ -> False
+      };
+      context (_,SInstanceDecl _ ctx _ _ _) = ctx;
+      exact result = case result of {
+        Right [r] -> eqList Surface.eqSPredBasic (context r) [origin,terminal];
+        _ -> False
+      };
+      decl name supers = SClassDecl name [("a",Star)] supers [];
+      deep i t = SPredicate ("D" ++ showInt i) [t];
+      branch i = decl ("D" ++ showInt i) [deep (i + 1) (pair a)];
+      marked = SPredicate "Marked" [a];
+      shallow supers = Surface.simplifyDerivedInstancesWithBudget 16 160
+        (decl "Marked" supers : decl "D13" [] : map branch (range 0 12))
+        [] M.empty [("Main",adapter "N" [size a,marked])];
+      pruned result = case result of {
+        Right [r] -> eqList Surface.eqSPredBasic (context r) [origin,marked];
+        _ -> False
+      };
+      -- D11 has 4096 nodes including the predicate. An unrelated class
+      -- must need no substitutions. When the last slot is reachable the
+      -- budget covers one traversal per round, not one per premise.
+      tower supers = decl "D11" supers : map branch (range 0 10);
+      wide via reachable =
+        let {
+          others = if via then ["b","c","d","e","f","g","h"] else ["b","c","d","e","f","g","h","i","j","k"];
+          vars = map (\v -> (v,Star)) ("a" : others);
+          args = map STVar ("a" : others);
+          goal t = SPredicate (if via then "P" else "Show") [t];
+          wanted = deep 0 a : map (\v -> goal (STVar v)) others;
+          rep = SCon "Rep" args;
+          source = SInstanceDecl vars wanted "Size" [rep] [];
+          roots = if via then [Surface.viaOrigin rep,derived,size rep] else derived : wanted;
+          inst = SInstanceDecl vars roots (if via then "Size" else "Show") [SCon "Duo" args] [];
+          limit = if reachable then 4096 else 16;
+          fuel = if via then 100000 else 130000;
+          result = Surface.simplifyDerivedInstancesWithBudget limit fuel
+            (tower (if reachable then [goal a] else []))
+            (if via then [("Ext",source)] else []) M.empty [("Main",inst)]
+        } in case result of {
+          Right [r] -> eqList Surface.eqSPredBasic (context r)
+            (if via then Surface.viaOrigin rep : wanted else wanted);
+          _ -> False
+        };
+      -- Size is queried first, with D0 ahead of Marked. Both roots can
+      -- reach Size but only the second one entails it in a single hop.
+      multi = Surface.simplifyDerivedInstancesWithBudget 16 360
+        (decl "Marked" [size a,deep 0 a] : tower [size a])
+        [] M.empty [("Main",adapter "N" [marked,deep 0 a,size a])];
+      -- The second sibling lies outside the stock DFS cutoff, even if
+      -- an attached via appears beside the two stock rows.
+      link i = SPredicate ("L" ++ showInt i) [SCon "Int" []];
+      late = SPredicate "Late" [a];
+      stock = SPredicate "Stock" [a];
+      classes = decl "Stock" [link 0,late] :
+        map (\i -> decl ("L" ++ showInt i) [link (i + 1)]) (range 0 254);
+      plain cls wanted = ("Main",SInstanceDecl [("a",Star)] (derived : wanted) cls [a] []);
+      mixed = Surface.simplifyDerivedInstances classes [] M.empty
+        [plain "Stock" [], row "N", plain "Plain" [stock,late]]
+    };
+    check "derived volume rejects eight and counts nine repeated nodes"
+      (case (Surface.expandedPredVolume 8 subst [lastStep],Surface.expandedPredVolume 9 subst [lastStep]) of {
+        (Left message,Right n) -> eqString message "derived instance context simplification exceeded size/work limit" && n == 9;
+        _ -> False
+      });
+    check "derived simplification bounds the substitution before constructing F2"
+      (limited (one 8 1000));
+    check "derived simplification retains exactly the open F2 premise"
+      (exact (one 9 1000));
+    -- 115 nodes per reduction pass, plus 12 for each nonempty context
+    -- inspected by the two comparisons (one on the first pass, two on the last).
+    check "derived simplification charges the last stable comparison"
+      (limited (one 16 265) && exact (one 16 266));
+    check "derived simplification shares work across rounds and rows"
+      (limited (one 16 127) && limited (chain 16 400 [row "N",row "M"]) && exact (one 16 400));
+    check "derived pruning only instantiates the required superclass slots"
+      (pruned (shallow [size a,deep 0 a]) && pruned (shallow [deep 0 a,size a]));
+    check "stock pruning skips unrelated class paths" (wide False False);
+    check "stock pruning shares one DFS across ten targets" (wide False True);
+    check "attached via pruning skips unrelated class paths" (wide True False);
+    check "attached via pruning shares one FIFO across seven targets" (wide True True);
+    check "attached via pruning serves shallow roots before deeper layers" (pruned multi);
+    check "stock closure and pruning retain the DFS cutoff beside attached via"
+      (case mixed of {
+        Right [r,_,s] -> null (context r) && eqList Surface.eqSPredBasic (context s) [late,stock];
+        _ -> False
+      })
+  };
+
+  viaBudgetChecks :: DataEnv -> IO ();
+  viaBudgetChecks ds = do {
+    derivedBudgetChecks;
+    let {
+      a = STVar "a";
+      int = SCon "Int" [];
+      bool = SCon "Bool" [];
+      pair t = SCon "Pair" [t,t];
+      n t = SCon "N" [t];
+      size t = SPredicate "Size" [t];
+      origin = Surface.viaOrigin;
+      root = SInstanceDecl [] [origin (n int)] "Size" [SCon "K" []] [];
+      grow = SInstanceDecl [("a",Star)] [origin (n (pair a)), size (n (pair a))] "Size" [n a] [];
+      ground = SInstanceDecl [("a",Star)] [] "Size" [n a] [];
+      back = SInstanceDecl [("a",Star)] [origin (SCon "K" [])] "Size" [n a] [];
+      rows inner = [(("root",root),[(InstanceEvidence,"inner")]), (("inner",inner),[(InstanceEvidence,"root")])];
+      run inner = Classes.checkViaCycles Set.empty ds [] (\_ -> False) (rows inner);
+      limited result = case result of {
+        Left message -> eqString message "deriving via dictionary check exceeded evidence size/work limit";
+        Right _ -> False
+      };
+      subst = M.singleton "a" (pair a);
+      both = SPredicate "Both" [int,bool];
+      bridge = SInstanceDecl [("x",Star),("y",Star)] [SPredicate "Pick" [STVar "x",STVar "y"]]
+        "Both" [STVar "x",STVar "y"] [];
+      pick = SInstanceDecl [] [] "Pick" [int,bool] [];
+      instances cls = if eqString cls "Both" then [bridge] else if eqString cls "Pick" then [pick] else [];
+      marked = SInstanceDecl [("a",Star),("b",Star)] [SPredicate "Both" [a,STVar "b"]] "Marked" [a] [];
+      complete givens instances = Classes.runViaCheck
+        (Classes.viaCompleteContext givens instances marked (M.singleton "a" int)) 1000;
+      -- A complete traversal of this finite hierarchy exceeds even the
+      -- production bound. Shallow answers need only a few projections.
+      decl name supers = SClassDecl name [("a",Star)] supers [];
+      deep i t = SPredicate ("D" ++ showInt i) [t];
+      branch i = decl ("D" ++ showInt i) [deep (i + 1) (pair a)];
+      chain = decl "D13" [] : map branch (range 0 12);
+      first = [size a, deep 0 a];
+      later = [deep 0 a, size a];
+      early classes context = let {
+        adapter = SInstanceDecl [("a",Star)] (origin a : context) "Size" [n a] []
+      } in case Classes.checkViaCyclesWithFuel 128 Set.empty ds (append classes chain)
+           (\_ -> False) [(("adapter",adapter),[])] of {
+        Right () -> True;
+        Left _ -> False
+      };
+      marker = SPredicate "Marked" [a];
+      premise t = SPredicate "P" [t];
+      rule = SQuantifiedPredicate [("x",Just Star)] [premise (STVar "x")] "Q" [STVar "x"];
+      determined result = case result of {
+        Right (s,_) -> case M.lookup compareString "b" s of {
+          Just t -> Surface.eqSTypeBasic t bool;
+          _ -> False
+        };
+        _ -> False
+      }
+    };
+    check "via counts repeated replacements once in the caller's scope"
+      (case Classes.viaTypeSize 7 subst [pair a] of { Right count -> count == 7; _ -> False });
+    check "via stops before constructing an oversized substitution"
+      (limited (Classes.viaTypeSize 6 subst [pair a]));
+    check "via doubling exhausts the size budget before the reentry limit" (limited (run grow));
+    check "via shares the work budget across requests"
+      (limited (Classes.checkViaCyclesWithFuel 5 Set.empty ds [] (\_ -> False) (rows ground)));
+    check "via accepts the same small grounded request with enough work"
+      (case run ground of { Right () -> True; _ -> False });
+    check "via reports a small direct cycle separately"
+      (case run back of { Left message -> eqString message "cyclic deriving via dictionary for Size"; _ -> False });
+    check "via completes a context argument using only an ordinary given"
+      (determined (complete [both] (\_ -> [])));
+    check "via improves a unique candidate through its own context"
+      (determined (complete [] instances));
+    check "via never chooses the first of disagreeing context arguments"
+      (case complete [both,SPredicate "Both" [int,int]] (\_ -> []) of {
+        Right (s,_) -> not (M.member compareString "b" s);
+        _ -> False
+      });
+    check "via stops after the first ordinary superclass"
+      (early [decl "Marked" first] [marker]);
+    check "via visits siblings and older roots before descendants"
+      (early [decl "Marked" later] [marker] && early [decl "Marked" first] [deep 0 a,marker]);
+    check "via tries every direct given before projecting"
+      (early [] first && early [] later);
+    check "via stops at the first provable quantified projection"
+      (early [decl "All" [rule],decl "Q" first] [SPredicate "All" [a],premise a])
+  };
+
+  -- M3-B forbids a quantified premise in an instance. It must survive
+  -- representation reduction so the instance checker can reject it.
+  viaPremiseChecks :: IO ();
+  viaPremiseChecks = do {
+    let {
+      var = STVar "x";
+      premise = SQuantifiedPredicate [("x", Just Star)] [] "D" [STVar "a", var];
+      marked = SPredicate "$MLF.Derived" [];
+      rep = SCon "Rep" [var];
+      source = SInstanceDecl [("a", Star)] [premise] "C" [SCon "Rep" [STVar "a"]] [];
+      target = SInstanceDecl [("x", Star)] [Surface.viaOrigin rep, marked, SPredicate "C" [rep]] "C" [SCon "Wrap" [var]] [];
+      reduced = Surface.simplifyInstanceContexts M.empty [("A", source)] M.empty [("B", target)];
+      ordinary = SPredicate "C" [var];
+      mixed = SClassDecl "Mixed" [("a", Star)] [premise, SPredicate "C" [STVar "a"]] []
+    };
+    check "via keeps a quantified premise without capturing an outer instance variable"
+      (case reduced of {
+        Right [(_, SInstanceDecl _ [_, SQuantifiedPredicate [(v, Just Star)] [] _ [STVar free, STVar bound]] _ _ _)] ->
+          eqString free "x" && eqString v bound && not (eqString v free);
+        _ -> False
+      });
+    check "ordinary projections retain their constructor slot after a quantified field"
+      (case Surface.directSuperSlots (M.singleton "Mixed" mixed) (SPredicate "Mixed" [var]) of {
+        [(i, p)] -> i == 1 && Surface.eqSPredBasic ordinary p; _ -> False
+      })
+  };
+
   quantifiedLexicalChecks :: DataEnv -> IO ();
   quantifiedLexicalChecks ds = do {
     let {
@@ -13711,6 +13976,10 @@ module MLF.Tests.SharedFrontend where {
   frontendGrammarChecks :: IO ();
   frontendGrammarChecks =
     do {
+      ds <- recursiveRight "ordinary dictionary data environment" (Data.validateDeclarations []);
+      publicDerivingChecks ds;
+      viaPremiseChecks;
+      viaBudgetChecks ds;
       mlfGrammarChecks;
       mlfMinusChecks;
       mlfWhereChecks;

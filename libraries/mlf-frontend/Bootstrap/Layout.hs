@@ -629,6 +629,7 @@ canStartModuleBody syntax tok =
                 || (first >= 97 && first <= 122 && not (elem eqString text ["where", "case", "of", "do", "let", "in", "if", "then", "else", "forall", "module", "import", "deriving"]))
             else
               isHeaderSharedBodyKeyword text
+                || (mlf && eqString text "deriving")
                 || elem eqString text ["(", "[", "\\", "-", "_", "~"]
                 || first
                 == 34

@@ -8,6 +8,8 @@ import Control.Exception (try, evaluate, bracket, SomeException, displayExceptio
 import System.Mem.StableName (makeStableName, eqStableName)
 import System.Environment (getArgs, getExecutablePath)
 import System.Directory (doesPathExist, createDirectory, renameFile)
+import qualified Bootstrap.ArtifactDeclarations as DC
+import qualified Bootstrap.ArtifactTypes as AT
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Module as M
 import qualified Bootstrap.Separate as U
@@ -850,7 +852,99 @@ scalarRoots = map W.VInt [-9223372036854775808,-65536,-129,-128,-1,0,1,63,64,127
 sharedLeaf = W.VNode 31 [W.VInt (-7),W.VText "same hint\NUL😀"]
 sharedRoots = [W.VNode 70 [sharedLeaf],W.VNode 72 [sharedLeaf,sharedLeaf],W.VNode 72 [sharedLeaf,sharedLeaf],W.VText "same hint\NUL😀"]
 
+-- A representation is metadata, never a class premise. Keep the ordinary
+-- tree and byte stream frozen, even when a via instance has the same head.
+originChecks = do
+  let a = T.STVar "a"
+      real = T.SPredicate "C" [a]
+      via n = T.SCon n [a]
+      origin n = T.SPredicate "$MLF.DerivingVia" [via n]
+      derived = T.SPredicate "$MLF.Derived" []
+      inst ps = T.SInstanceDecl [("a",T.Star)] ps "C" [via "N"] [("m",T.SStringLit "source")]
+      plain = inst [real]
+      adapter n = inst [origin n,real]
+      unit i = U.UnitInterface "Provider" [] [] [] [] [("method",i)] [] "object"
+      identity i = CrateArtifact.instanceName "Library" "Provider" i
+      iface i = CrateArtifact.CrateInterface "Library" [] ["Provider"] [] [] [] []
+                  [("same-key",U.stripInstance i)] [] [] "" "same-object" [] M.emptyFrontendMetadata
+      fields ps = [W.VNode 1 [W.VNode 2 [W.VText "a",W.VNode 10 []]],
+                   W.VNode 1 (map A.toSPredicate ps), W.VText "C",
+                   W.VNode 1 [A.toSType (via "N")],W.VNode 1 [W.VText "m"]]
+      extra = [A.toSType (via "B")]
+      actual i = A.toInterfaceInstance i
+      expected = W.VNode 175 (fields [real] ++ extra)
+  need "ordinary tag and fields" (same (actual plain) (W.VNode 173 (fields [real])))
+  need "via separate sixth field" (same (actual (inst [origin "B",derived,real])) expected)
+  forM_ [plain,adapter "B",adapter "D"] $ \i -> do
+    back <- expect "metadata binary" (A.fromInterfaceInstance (actual i))
+    need "metadata roundtrip" (same (A.toSInstanceDecl back) (A.toSInstanceDecl (U.stripInstance i)))
+    let encoded = U.encodeInterface (unit i)
+    roundtrip <- expect "metadata text" (U.decodeInterface encoded)
+    need "metadata text roundtrip" (encoded == U.encodeInterface roundtrip)
+    let task = Storage.V2Instance i
+    bounds <- expect "render reservation" (Storage.v2Measure 100000 100000 task)
+    (_, buffer) <- expect "render instance" (Storage.v2Evaluate False True bounds task)
+    need "render instance matches canonical text" (Storage.v2FinishBuffer buffer == U.prettyInstance i)
+  forM_ [(plain,adapter "B"),(adapter "B",adapter "D")] $ \(x,y) -> do
+    need "distinct dictionary names" (identity x /= identity y)
+    need "semantic cache split" (CrateArtifact.semanticFingerprint (iface x) /= CrateArtifact.semanticFingerprint (iface y))
+    need "typed interface equality" (not (CrateArtifact.sameAdmittedInterface (iface x) (iface y)))
+  forM_ [origin "B",derived,T.SPredicate "$MLF.DerivingVia" []] $ \p -> do
+    let source = inst [p,real]
+    restored <- expect "lossless source origin" (A.fromSInstanceDecl (A.toSInstanceDecl source))
+    need "source tag 172 preserves origins and method bodies" (same (A.toSInstanceDecl restored) (A.toSInstanceDecl source))
+    let nested = T.SQualified [p] a
+        quantified = T.SQuantifiedPredicate [("b",T.Just T.Star)] [p] "C" [a]
+        badClass = T.SClassDecl "D" [] [quantified] []
+        badUnit = U.UnitInterface "Provider" [] [] [] [badClass] [] [] "object"
+    reject "interface class premise" (A.fromUnitInterface (A.toUnitInterface badUnit))
+    reject "nested interface premise" (A.fromInterfaceInstance (W.VNode 173 (fields [T.SPredicate "C" [nested]])))
+    reject "qualified representation" (A.fromInterfaceInstance (W.VNode 175 (fields [real] ++ [A.toSType nested])))
+    reject "origin in tag 173" (A.fromInterfaceInstance (W.VNode 173 (fields [p])))
+    reject "origin in tag 175 context" (A.fromInterfaceInstance (W.VNode 175 (fields [p] ++ extra)))
+    reject "origin in superclass" (U.admitInterfaceQuantifiedPredicates [T.SClassDecl "C" [] [p] []] [])
+    reject "origin in qualified type" (U.admitQuantifiedInterfaceSurface (T.SQualified [p] a))
+  reject "tag 175 outside an instance" (A.fromSPredicate expected)
+  forM_ [[derived],[real,origin "B"],[origin "B",origin "D"],[T.SPredicate "$MLF.DerivingVia" []],
+         [T.SPredicate "$MLF.DerivingVia" [T.SQualified [real] a]]] $ \ps -> do
+    reject "instance prefix" (U.admitInterfaceQuantifiedPredicates [] [("i",inst ps)])
+    reject "binary instance prefix" (Storage.admitUnitSignatures (unit (inst ps)))
+  declarationOriginChecks
+
+-- Independent DC v2 frames use the same symbol table and depth accounting
+-- as production but choose the predicate tags and positions explicitly.
+declarationOriginChecks = do
+  budget <- expect "budget" (AT.start W.defaultLimits 268435456)
+  let word = AT.putWord
+      name = AT.putSymbol
+      put xs out = foldl (>>=) (pure out) xs
+      zero n = replicate n (word 0)
+      arg = [word 100,name "a"]
+      predTag n = arg ++ [word 170,word 1,name n,word 0]
+      viaTag = arg ++ [word 175,word 0]
+      frame steps = AT.writeLinear budget (put (map word [68,67,2,0] ++ steps ++ zero 8)) >>= expect "DC fixture"
+      instanceFrame ps = frame ([word 0,word 1,name "i",word 0,word (fromIntegral (length ps))] ++
+                                 concat ps ++ [name "C",word 1] ++ arg ++ [word 0,word 0])
+      ordinary = predTag "C"
+      ctx = T.SPredicate "C" [T.STVar "a"]
+      origin = T.SPredicate "$MLF.DerivingVia" [T.STVar "a"]
+      dc ps = DC.Declarations [] [] [DC.InstanceHead "i" [] ps "C" [T.STVar "a"] []] [] M.emptyFrontendMetadata
+  forM_ [([ordinary],[ctx]),([viaTag,ordinary],[origin,ctx])] $ \(raw,ps) -> do
+    (bytes,_) <- instanceFrame raw
+    (encoded,_) <- DC.encode budget (dc ps) >>= expect "DC encode"
+    expected <- byteList bytes
+    byteList encoded >>= need "DC exact bytes" . (==expected)
+    (decoded,_) <- DC.decode budget bytes >>= expect "DC decode"
+    (again,_) <- DC.encode budget decoded >>= expect "DC reencode"
+    byteList again >>= need "DC roundtrip" . (==expected)
+  forM_ [[viaTag,viaTag],[ordinary,viaTag],[predTag "$MLF.DerivingVia"],[predTag "$MLF.Derived"]] $ \ps -> do
+    (bad,_) <- instanceFrame ps
+    DC.decode budget bad >>= reject "DC forged or misplaced origin"
+  (bad,_) <- frame ([word 1,name "D",word 0,word 1] ++ viaTag ++ [word 0,word 0])
+  DC.decode budget bad >>= reject "DC origin in superclass"
+
 semanticEdges directory = do
+  originChecks
   forM_ [-9223372036854775808,-1,0,1,9223372036854775807] $ \x -> do
     restored <- expect "Int64 boundary" (A.fromInt (A.toInt x)); need "Int64 exact" (restored == x)
     let name = T.XName x "full hint\NULα😀"

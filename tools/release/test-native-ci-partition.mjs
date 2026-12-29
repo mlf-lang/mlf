@@ -494,13 +494,15 @@ function verifyPartition(value) {
   assert.ok(!baseLibrary['continue-on-error']);
   const arrowSynonym=command(value,'tools/shared/test_arrow_type_synonym.py');
   assert.ok(!arrowSynonym['continue-on-error']);
+  const derivingVia=command(value,'tools/shared/test_deriving_via.py');
+  assert.ok(!derivingVia['continue-on-error']);
   const backends=command(value,'tools/testing/backend_shard.py');
   assert.ok(!backends['continue-on-error']);
   const receiveSuite=actionStep(entry,'./.github/actions/receive-backend-suite');
   assert.ok(receiveSuite.id && !receiveSuite['continue-on-error']);
   assert.ok(entry.steps.indexOf(receiveSuite)<entry.steps.indexOf(backends));
   const indexvec=command(value,'tests/indexvec/run.py');
-  assert.ok(campaign.id && parity.id && lifecycle.id && coreSolver.id && baseLibrary.id && arrowSynonym.id && backends.id);
+  assert.ok(campaign.id && parity.id && lifecycle.id && coreSolver.id && baseLibrary.id && arrowSynonym.id && derivingVia.id && backends.id);
   const drivers=actionStep(entry,'./.github/actions/prepare-backend-drivers');
   assert.ok(drivers.id && entry.steps.indexOf(drivers)<entry.steps.indexOf(receiveSuite));
   for (const owner of Object.keys(shardJobs)) {
@@ -523,6 +525,7 @@ function verifyPartition(value) {
     assert.equal(selected(coreSolver,ctx),enabled && leg.preparation==='parity');
     assert.equal(selected(baseLibrary,ctx),enabled && leg.preparation==='parity');
     assert.equal(selected(arrowSynonym,ctx),enabled && leg.preparation==='parity');
+    assert.equal(selected(derivingVia,ctx),enabled && leg.preparation==='parity');
     assert.ok(!drivers['continue-on-error']);
     assert.equal(selected(drivers,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(receiveSuite,ctx),enabled && !!leg.backend_shard);
@@ -533,6 +536,7 @@ function verifyPartition(value) {
                                       [coreSolver,campaign],[coreSolver,producer],
                                       [baseLibrary,campaign],[baseLibrary,producer],
                                       [arrowSynonym,campaign],[arrowSynonym,producer],
+                                      [derivingVia,campaign],[derivingVia,producer],
                                       [receiveSuite,campaign],[backends,receiveSuite],[backends,campaign]]) {
       if (state==='success') continue;
       const outcomes=Object.fromEntries([producer,campaign,drivers,receiveSuite].map(s=>[s.id,'success']));
@@ -554,19 +558,25 @@ function verifyPartition(value) {
     assert.equal(selected(coreSolver,afterParity),true);
     assert.equal(selected(baseLibrary,afterParity),true);
     assert.equal(selected(arrowSynonym,afterParity),true);
+    assert.equal(selected(derivingVia,afterParity),true);
     const afterLifecycle={...context(leg,{[producer.id]:'success',[campaign.id]:'success',[parity.id]:'success',[lifecycle.id]:'failure'}),success:()=>false,failure:()=>true};
     assert.equal(selected(coreSolver,afterLifecycle),true);
     assert.equal(selected(baseLibrary,afterLifecycle),true);
     assert.equal(selected(arrowSynonym,afterLifecycle),true);
+    assert.equal(selected(derivingVia,afterLifecycle),true);
     const afterCoreSolver={...context(leg,{[producer.id]:'success',[campaign.id]:'success',[parity.id]:'success',[lifecycle.id]:'success',[coreSolver.id]:'failure'}),success:()=>false,failure:()=>true};
     assert.equal(selected(baseLibrary,afterCoreSolver),true);
     assert.equal(selected(arrowSynonym,afterCoreSolver),true);
+    assert.equal(selected(derivingVia,afterCoreSolver),true);
     const afterBaseLibrary={...context(leg,{[producer.id]:'success',[campaign.id]:'success',[parity.id]:'success',[lifecycle.id]:'success',[coreSolver.id]:'success',[baseLibrary.id]:'failure'}),success:()=>false,failure:()=>true};
     assert.equal(selected(arrowSynonym,afterBaseLibrary),true);
+    assert.equal(selected(derivingVia,afterBaseLibrary),true);
+    const afterArrow={...context(leg,{[producer.id]:'success',[campaign.id]:'success',[parity.id]:'success',[lifecycle.id]:'success',[coreSolver.id]:'success',[baseLibrary.id]:'success',[arrowSynonym.id]:'failure'}),success:()=>false,failure:()=>true};
+    assert.equal(selected(derivingVia,afterArrow),true);
   }
   const receipt=command(value,'verified=passed');
   const fixtures=command(value,'tools/shared/test_figure12_direct.py');
-  const roleSteps={routine:[fixtures],parity:[parity,lifecycle,coreSolver,baseLibrary,arrowSynonym]};
+  const roleSteps={routine:[fixtures],parity:[parity,lifecycle,coreSolver,baseLibrary,arrowSynonym,derivingVia]};
   const allRoleSteps=Object.values(roleSteps).flat();
   for (const leg of legs) {
     const matrix={preparation:'',...leg};
@@ -589,7 +599,7 @@ function verifyPartition(value) {
       });
     }
   }
-  assert.ok(entry.steps.indexOf(campaign)<entry.steps.indexOf(parity) && entry.steps.indexOf(parity)<entry.steps.indexOf(lifecycle) && entry.steps.indexOf(lifecycle)<entry.steps.indexOf(coreSolver) && entry.steps.indexOf(coreSolver)<entry.steps.indexOf(baseLibrary) && entry.steps.indexOf(baseLibrary)<entry.steps.indexOf(arrowSynonym) && entry.steps.indexOf(arrowSynonym)<entry.steps.indexOf(backends));
+  assert.ok(entry.steps.indexOf(campaign)<entry.steps.indexOf(parity) && entry.steps.indexOf(parity)<entry.steps.indexOf(lifecycle) && entry.steps.indexOf(lifecycle)<entry.steps.indexOf(coreSolver) && entry.steps.indexOf(coreSolver)<entry.steps.indexOf(baseLibrary) && entry.steps.indexOf(baseLibrary)<entry.steps.indexOf(arrowSynonym) && entry.steps.indexOf(arrowSynonym)<entry.steps.indexOf(derivingVia) && entry.steps.indexOf(derivingVia)<entry.steps.indexOf(backends));
   assert.ok(entry.steps.indexOf(command(value,'tools/shared/test_figure12_direct.py'))<entry.steps.indexOf(lifecycle));
   for (const name of optimized) assert.ok(entry.steps.indexOf(command(value,name))<entry.steps.indexOf(indexvec));
   assert.ok(entry.steps.indexOf(command(value,'tools/shared/test_io_action_sharing.py'))<entry.steps.indexOf(command(value,'tools/shared/test_artifact_binary.py')));
@@ -603,6 +613,7 @@ function verifyPartition(value) {
   for (const pattern of ['compiler-tests/**/*.json*','compiler-tests/**/*.stderr','shared-ghc/receipt.json',
     'source-smoke/*.log*','shared-host-contracts/receipt.json','direct-host-tests/build-receipts-report.*.events.jsonl','ghc-install-cleanup.json','tuple-list-runtime/','figure12-direct/*.stderr',
     'arrow-type-synonym/**/*.json',
+    'deriving-via/**/*.json',
     ...['interpreter.out','interpreter.err','llvm.out','llvm.err','mlf-ncg.out','mlf-ncg.err','emit.err'].map(extension=>'compiler-tests/parity/parity/*.'+extension)]) {
     assert.ok(paths(upload).includes('.mlf-build/'+pattern),'Retain failure diagnostics: '+pattern);
   }
@@ -724,6 +735,18 @@ function verifyHeader(value) {
   requireFailurePropagation(step.run,{},outerCalls);
 }
 function verifyUnprojectedGuards(value) {
+  // Projection consumes the separator, so inspect the original adapter argv.
+  inFixture(root=>{
+    fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
+    fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'');
+    for (const owner of smokeJobs) {
+      const step=findAdapter(value,'deriving-via',owner);
+      assert.deepEqual(argvCalls(step,{},{cwd:root}).map(call=>call.argv),[
+        ['python3','-B','tools/testing/run.py','deriving-via','--',
+          '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/deriving-via'],
+      ]);
+    }
+  });
   // Check raw (pre-projection) workflow commands across ALL independent smoke
   // jobs so --inherit-process-group or strict watchdog prefixes cannot be
   // weakened in native, optimizer, or any preparation job.
@@ -1248,8 +1271,8 @@ const verify=value=>{
   }
 };
 const mutate=(value,change,validate=verify)=>{const changed=clone(value);change(changed);assert.throws(()=>validate(changed));};
-const findAdapter=(value,adapter)=>{
-  const matches=steps(native(value)).filter(step=>new RegExp('tools/testing/run[.]py (?:--inherit-process-group )?'+adapter+'(?=\\s|$)').test(step.run || ''));
+const findAdapter=(value,adapter,owner='native')=>{
+  const matches=steps(job(value,owner)).filter(step=>new RegExp('tools/testing/run[.]py (?:--inherit-process-group )?'+adapter+'(?=\\s|$)').test(step.run || ''));
   assert.equal(matches.length,1,'Exactly one adapter step: '+adapter);return matches[0];
 };
 const suite='release-native-ci-partition', prefix='release/native-ci-partition/';
@@ -1383,6 +1406,14 @@ const cases=[
         '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/arrow-type-synonym']]);
       assert.ok(arrowCalls[0].MLF_BUILD_RUNNER.endsWith('/.mlf-build/shared-ghc/bin/mlf-build-runner'));
       requireFailurePropagation(arrowStep.run,arrowOpts,arrowCalls);
+      const viaStep=command(projected(workflow),'tools/shared/test_deriving_via.py');
+      assert.ok(!viaStep['continue-on-error']);
+      const viaOpts={cwd:root,variables:['MLF_BUILD_RUNNER'],shell:viaStep.shell};
+      const viaCalls=argvCalls(viaStep,{},viaOpts);
+      assert.deepEqual(viaCalls.map(c=>c.argv),[['python3','-B','tools/shared/test_deriving_via.py',
+        '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/deriving-via']]);
+      assert.ok(viaCalls[0].MLF_BUILD_RUNNER.endsWith('/.mlf-build/shared-ghc/bin/mlf-build-runner'));
+      requireFailurePropagation(viaStep.run,viaOpts,viaCalls);
     });
   }],
   ['qualification-evidence-transport',()=>verifyQualificationEvidence(qualificationAction())],
@@ -1398,7 +1429,7 @@ const cases=[
     const direct=findAdapter(changed,'direct-candidate');
     direct.run='# python3 -B tools/shared/test_direct.py is retired\n'+direct.run;
     for (const step of native(changed).steps) {
-      for (const [before,after] of [['shared_build','host_compiler'],['hosted_campaign_tools','host_runner'],['native_lifecycle','lifecycle_checks'],['native_core_solver','core_solver_checks'],['native_base_library','base_library_checks'],['arrow_type_synonym','arrow_synonym_checks']]) {
+      for (const [before,after] of [['shared_build','host_compiler'],['hosted_campaign_tools','host_runner'],['native_lifecycle','lifecycle_checks'],['native_core_solver','core_solver_checks'],['native_base_library','base_library_checks'],['arrow_type_synonym','arrow_synonym_checks'],['deriving_via','via_checks']]) {
         if(step.id===before)step.id=after;
         if(typeof step.if==='string')step.if=step.if.replaceAll(before,after);
         for (const [key,expression] of Object.entries(step.env || {})) {
@@ -1455,6 +1486,14 @@ const cases=[
   ['mutation/parity-drops-arrow-synonym-verification',()=>mutate(workflow,value=>{
     const receipt=command(value,'verified=passed');
     receipt.env.VERIFIED=receipt.env.VERIFIED.replace(" && steps.arrow_type_synonym.outcome == 'success'",'');
+  })],
+  ['mutation/deriving-via-drops-separator',()=>mutate(workflow,value=>{
+    const step=findAdapter(value,'deriving-via');
+    step.run=step.run.replace('deriving-via -- ','deriving-via ');
+  },verifyUnprojectedGuards)],
+  ['mutation/parity-drops-deriving-via-verification',()=>mutate(workflow,value=>{
+    const receipt=command(value,'verified=passed');
+    receipt.env.VERIFIED=receipt.env.VERIFIED.replace(" && steps.deriving_via.outcome == 'success'",'');
   })],
   ['mutation/suite-warms-drivers-before-pack',()=>mutate(workflow,value=>{
     const suite=job(value,'backends-suite');

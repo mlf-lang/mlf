@@ -2122,12 +2122,17 @@ lookupClassEntity name env =
           Right entity
         Nothing -> lookupEntity Types name env
 
+isDerivedMarker :: SPredicate -> Bool
+isDerivedMarker predicate@(SPredicate name args) =
+  (eqString name "$MLF.Derived" && null args) || isJust (Surface.viaType [predicate])
+isDerivedMarker (SQuantifiedPredicate _ _ _ _) = False
+
 resolvePredicate :: Bindings -> Interface -> SPredicate -> Either String SPredicate
 resolvePredicate names env predicate =
   case predicate of
     SPredicate name arguments ->
-      if eqString name "$MLF.Derived" && null arguments
-        then Right (SPredicate name [])
+      if isDerivedMarker predicate
+        then mapEither (SPredicate name) (mapM (resolveType names env) arguments)
         else do
           entity <- lookupClassEntity name env
           unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name))
@@ -2154,8 +2159,8 @@ resolvePredicateIn ctx avoid names env predicate =
     then resolvePredicate names env predicate
     else case predicate of
       SPredicate name arguments ->
-        if eqString name "$MLF.Derived" && null arguments
-          then Right (SPredicate name [])
+        if isDerivedMarker predicate
+          then mapEither (SPredicate name) (mapM (resolveTypeIn ctx avoid names env) arguments)
           else do
             entity <- lookupClassEntity name env
             unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name))
@@ -3651,14 +3656,7 @@ ownName names local namespace name =
     bindingSpelling names entity
 
 fieldToSType :: Field -> SType
-fieldToSType field =
-  case field of
-    Parameter n -> STVar n
-    Function a b -> SArrow (fieldToSType a) (fieldToSType b)
-    Applied c fs -> SCon c (map fieldToSType fs)
-    Application f a -> STypeApp (fieldToSType f) (fieldToSType a)
-    Quantified v k body ->
-      SForall Flexible v (case k of Star -> SBottom; _ -> SBottomKind k) (fieldToSType body)
+fieldToSType = Surface.fieldToSType
 
 stypeToField :: SType -> Either String Field
 stypeToField ty =
@@ -3804,7 +3802,8 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
                 (Left ("instance method is not visible: " ++ fst method))
           )
           (instanceMethods inst)
-    let avoid = Set.fromList compareString (map fst (instanceVariables inst))
+    let vars = instanceVariables inst
+        avoid = Set.fromList compareString (map fst vars)
         resolveInstanceContext =
           traverseEither (resolvePredicateIn ctx avoid names env) (instanceContext inst)
         resolveInstanceHead = do
@@ -3827,7 +3826,8 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
                       avoid
                       (append contextVars headVars)
             else Set.empty
-    originals <- if eqString (owner klass) "MLF.Primitive" then Prelude.standardDefaults (spelling klass) (instanceMethods inst) else Right (instanceMethods inst)
+    let via = isJust (Surface.viaType (instanceContext inst))
+    originals <- if not via && eqString (owner klass) "MLF.Primitive" then Prelude.standardDefaults (spelling klass) (instanceMethods inst) else Right (instanceMethods inst)
     methods <-
       mapM
         ( \method ->
@@ -3844,7 +3844,7 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
     head <- resolveInstanceHead
     let suppliedIds = Set.fromList compareInt (map (\(i, _) -> V.toInt i) methods)
         filledDefaults =
-          if eqString (owner klass) "MLF.Primitive"
+          if via || eqString (owner klass) "MLF.Primitive"
             then []
             else
               mapMaybe
@@ -3854,7 +3854,52 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
                       else Just (methodSlot, R.Global defaultSlot)
                 )
                 (M.findWithDefault compareString [] name (contextClassDefaults ctx))
-    Right (R.Instance (instanceVariables inst) context name head (append methods filledDefaults))
+    Right (R.Instance vars context name head (append methods filledDefaults))
+
+-- Resolve the extra binders while the crate's datatype table is available.
+-- Only via declarations need this step. The file and in-memory resolvers
+-- accept the same source form and the original nine-field FrontendContext.
+prepareViaSource types ctx names env (SourceModule path name exports imports ds cs instances vs body syntax frontend) = do
+  let prepare inst@(SInstanceDecl vars ps cls args methods) =
+        case Surface.viaType ps of
+          Nothing -> Right inst
+          Just raw -> do
+            let avoid = Set.fromList compareString (map fst vars)
+                resolve = resolveTypeIn ctx avoid names env
+                checkVars heads ty =
+                  let bound = append (map fst vars) (concatMap (Parser.freeTypeNames []) heads)
+                   in unless (null (Parser.freeTypeNames bound ty)) (Left "unbound type variable in deriving via")
+            -- Expansion can erase arguments, including unbound variables.
+            checkVars args raw
+            ty <- resolve raw
+            mapM_ (checkInstanceHeadNotSynonym env) args
+            heads <- traverseEither resolve args
+            checkVars heads ty
+            when (null heads) (Left "deriving via requires an instance argument")
+            (ctor, _) <- Surface.viaConstructor types (contextNewtypes ctx) (last heads) ty
+            let matches entity = case role entity of
+                  Constructor _ -> case bindingSpelling names entity of
+                    Right visibleName -> eqString ctor visibleName
+                    Left _ -> False
+                  _ -> False
+                implicit = nubBy eqString (concatMap (Parser.freeTypeNames (map fst vars)) heads)
+                hints = concatMap (viaBinderKinds types) (ty : heads)
+                parameters = append vars (map (\v -> (v, fromMaybe Star (lookup eqString v hints))) implicit)
+            unless (any matches (Set.toList (visible env))) (Left "deriving via requires the newtype constructor in scope")
+            Right (SInstanceDecl parameters ps cls args methods)
+  prepared <- traverseEither prepare instances
+  Right (SourceModule path name exports imports ds cs prepared vs body syntax frontend)
+
+viaBinderKinds :: Map String DataDecl -> SType -> [(String, Kind)]
+viaBinderKinds types ty = case Surface.substSTypeBasic M.empty ty of
+  SCon name args ->
+    let parameter (_, k) arg = case arg of
+          STVar a -> [(a, k)]
+          _ -> viaBinderKinds types arg
+     in case M.lookup compareString name types of
+          Just decl -> concat (zipWith parameter (D.datatypeBinders decl) args)
+          Nothing -> concatMap (viaBinderKinds types) args
+  _ -> []
 
 buildWrapperAnnotation :: DataDecl -> ConstructorDecl -> SAnnotation
 buildWrapperAnnotation decl (ConstructorDecl _ fields) =
@@ -4435,12 +4480,15 @@ prepareCrateFrontend ::
   [SourceModule] ->
   Either String (FrontendContext, OwnFrontendTables, FrontendMetadata)
 prepareCrateFrontend mode externalFrontend externalData slotByName bindings localMap exports modules =
+  mapEither fst (prepareCrateFrontendWithVia mode externalFrontend externalData slotByName bindings localMap exports modules)
+
+prepareCrateFrontendWithVia mode externalFrontend externalData slotByName bindings localMap exports modules =
   let hasLocalFrontend =
         any (\source -> not (isEmptySourceFrontendDecls (sourceFrontendDecls source))) modules
       hasMlfSyntax =
         any (\source -> Lexer.isMlfHaskellSyntax (sourceSyntax source)) modules
    in if (not hasLocalFrontend && (not hasMlfSyntax && isEmptyFrontendMetadata externalFrontend))
-        then Right (emptyFrontendContext, emptyOwnFrontendTables, emptyFrontendMetadata)
+        then Right ((emptyFrontendContext, emptyOwnFrontendTables, emptyFrontendMetadata), M.empty)
         else do
           let collectModuleFixities source =
                 let modName = moduleIdentity source
@@ -4856,20 +4904,22 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
                       exported <- exportsForWith customPrelude mode source local env
                       Right (moduleFrontendFor ownTables modName (visible exported))
           exportedFrontends <- mapM exportedByModule modules
-          Right
-            ( FrontendContext
-                allFixities
-                expandedSynonyms
-                allWrappers
-                allNewtypeCtors
-                allRecordCtors
-                allTypeRecords
-                allStrictMap
-                allCtorArities
-                allClassDefaults,
-              ownTables,
-              mergeFrontendMetadata exportedFrontends
-            )
+          let context = FrontendContext allFixities expandedSynonyms allWrappers allNewtypeCtors allRecordCtors allTypeRecords allStrictMap allCtorArities allClassDefaults
+              needsVia source = any (\i -> isJust (Surface.viaType (instanceContext i))) (sourceInstances source)
+              -- Resolve fields once, before instances. A via wrapper may be
+              -- declared later or in another module in this same crate.
+              resolveData source = do
+                let name = moduleIdentity source
+                    local = M.findWithDefault compareString emptyInterface name localMap
+                env <- if isBuiltinModule name then Right local else scopeWith (hasExternalPrelude localMap exports) mode exports source local
+                mapM (renameDatatypeIn context bindings local env) (sourceDatatypes source)
+          types <-
+            if any needsVia modules
+              then do
+                localData <- mapM resolveData modules
+                Right (M.fromList compareString (map (\d -> (D.datatypeName d, d)) (append externalData (concat localData))))
+              else Right M.empty
+          Right ((context, ownTables, mergeFrontendMetadata exportedFrontends), types)
 
 -- External-only modules are leaf vertices. Publish only owners from the
 -- input table, using the existing name sets required by crate interfaces.
@@ -5223,9 +5273,19 @@ resolveModuleRowsWithFrontendExtrasWithReach externalFrontend externalData resol
       ensure
         (M.size (Dependency.symbolKeyIndex symbols) == V.count (Dependency.symbolNodes symbols))
         "duplicate stable declaration identity"
-      (ctx, ownTables, crateFrontend) <-
-        prepareCrateFrontend mode externalFrontend externalData slotByName bindings localMap exports modules
-      resolved <- mapM (resolve ctx ownTables mode bindings localMap exports) modules
+      ((ctx, ownTables, crateFrontend), viaData) <-
+        prepareCrateFrontendWithVia mode externalFrontend externalData slotByName bindings localMap exports modules
+      let resolveSource source = do
+            prepared <-
+              if any (\i -> isJust (Surface.viaType (instanceContext i))) (sourceInstances source)
+                then do
+                  let name = moduleIdentity source
+                      local = M.findWithDefault compareString emptyInterface name localMap
+                  env <- if isBuiltinModule name then Right local else scopeWith customPrelude mode exports source local
+                  mapLeft (\message -> sourcePath source ++ (": " ++ message)) (prepareViaSource viaData ctx bindings env source)
+                else Right source
+            resolve ctx ownTables mode bindings localMap exports prepared
+      resolved <- mapM resolveSource modules
       let extras = inferenceExtras (contextNewtypes ctx) externalFrontend crateFrontend modules
       ensure (M.size (allClassFunDeps extras) == length (frontendClassFunDeps externalFrontend) + length (frontendClassFunDeps crateFrontend)) "duplicate functional dependency class"
       Right (complete customPrelude mode modules bindings resolved crateFrontend extras)

@@ -5,9 +5,9 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
-{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Standalone where
 
@@ -575,8 +575,8 @@ rewriteType scope ty = case ty of
 rewritePredicate :: Scope -> SPredicate -> Rewrite SPredicate
 rewritePredicate scope pred = case pred of
   SPredicate name arguments ->
-    if eqString name "$MLF.Derived" && null arguments
-      then changed (SPredicate name [])
+    if Modules.isDerivedMarker pred
+      then do args <- rewriteList (rewriteType scope) arguments; changed (SPredicate name args)
       else do
         name' <- predicateName scope name
         arguments' <- rewriteList (rewriteType scope) arguments
@@ -646,7 +646,7 @@ rewriteInstance scope (SInstanceDecl variables context name head methods) = do
                 && any (\m -> eqString (fst m) "showsPrec") methods
             )
             (reject "instance method is not visible: showsPrec")
-          defaults <- checked (Prelude.standardDefaults (Modules.spelling entity) methods)
+          defaults <- if isJust (Surface.viaType context) then unchanged [] else checked (Prelude.standardDefaults (Modules.spelling entity) methods)
           mapM
             ( \(method, body) -> do
                 method' <-

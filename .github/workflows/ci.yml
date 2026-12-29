@@ -698,6 +698,15 @@ jobs:
           . tools/release/native-environment.sh
           export MLF_BUILD_RUNNER="$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
           python3 -B tools/testing/run.py arrow-type-synonym -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/arrow-type-synonym
+      - name: Check deriving via demand and laziness in the interpreter and LLVM
+        id: deriving_via
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'parity' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          export MLF_BUILD_RUNNER="$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
+          python3 -B tools/testing/run.py deriving-via -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/deriving-via
       # backends-suite warms the content-addressed driver cache before any shard
       # starts; each shard still verifies or builds drivers from its O2 tools.
       - name: Prepare and cache verified hosted backend drivers
@@ -832,7 +841,7 @@ jobs:
         env:
           VERIFIED: >-
             ${{ (matrix.preparation == 'routine' && steps.routine_fixtures.outcome == 'success') ||
-            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success' && steps.native_base_library.outcome == 'success' && steps.arrow_type_synonym.outcome == 'success') }}
+            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success' && steps.native_base_library.outcome == 'success' && steps.arrow_type_synonym.outcome == 'success' && steps.deriving_via.outcome == 'success') }}
         run: |
           test "$VERIFIED" = true
           echo 'verified=passed' >> "$GITHUB_OUTPUT"
@@ -1060,6 +1069,7 @@ jobs:
             .mlf-build/guest-state-laws/**/*.stdout
             .mlf-build/guest-state-laws/**/*.stderr
             .mlf-build/arrow-type-synonym/**/*.json
+            .mlf-build/deriving-via/**/*.json
   routine-checks:
     name: *smoke_name
     needs: ghc-o2

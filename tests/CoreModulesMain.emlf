@@ -3,4 +3,4 @@ import Bootstrap.Types
 import qualified Tests.CoreModules as T
 import qualified Tests.CoreRunner as R
 main :: IO ()
-main = R.main "core-modules" False 301 T.families
+main = R.main "core-modules" False 342 T.families

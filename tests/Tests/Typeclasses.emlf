@@ -8,6 +8,7 @@ import qualified Tests.Helpers as H
 import Tests.Helpers (Quint(..), Sext(..))
 import qualified Tests.Map as Map
 import Bootstrap.Compiler
+import qualified Bootstrap.Runtime as Runtime
 import qualified Bootstrap.Data as D
 import Bootstrap.Evidence (resolveDictionary)
 import Bootstrap.Kind
@@ -57,13 +58,772 @@ maybeFunctor :: String
 maybeFunctor = "instance Functor Maybe where { fmap = \\f value -> case value of { Nothing -> Nothing; Just x -> Just (f x) } }; "
 
 typeclassCases :: [(String, A.Test ())]
-typeclassCases = overlapDiagnosticOrder : H.append singleParameterTests (H.append multiParameterTests (H.append classKindInferenceTests constrainedMethodTests))
+typeclassCases = overlapDiagnosticOrder : H.append derivingViaTests (H.append singleParameterTests (H.append multiParameterTests (H.append classKindInferenceTests constrainedMethodTests)))
 
 overlapDiagnosticOrder :: (String, A.Test ())
 overlapDiagnosticOrder = rejects "overlap diagnostics follow the first declaration"
   (H.append inspectClass (H.append "class Probe a where { probe :: a -> Bool }; "
     (H.append inspectBool (H.append "instance Probe Int where { probe = \\x -> True }; instance Probe Int where { probe = \\x -> False }; "
       (H.append inspectBool "True"))))) Inference "overlapping instances for Inspect"
+
+viaValue :: String -> String -> (String, A.Test ())
+viaValue label source = ("class: " ++ label, checkViaValue source Nothing)
+
+viaObservation :: String -> String -> Maybe String -> (String, A.Test ())
+viaObservation label name expected = ("class: deriving via " ++ label, do
+  source <- A.liftIO (readFile "tests/fixtures/deriving-via/Witness.emlf")
+  checkViaValue (source ++ "main = " ++ name ++ "\n") expected)
+
+checkViaValue :: String -> Maybe String -> A.Test ()
+checkViaValue source expected = do
+  result <- checked source
+  A.assert (T.alphaEq (inferredType result) int) ("expected Int, got " ++ sourceType result)
+  state <- A.right H.show (Runtime.prepare False (compiledTerm result))
+  case (expected, Runtime.evaluate (S.fst state) (Runtime.REnv Map.empty) (X.erase (compiledTerm result))) of
+    (Nothing, Right (Runtime.RInteger n)) -> A.assert (n == 42) ("expected 42, got " ++ H.show n)
+    (Just message, Left err) -> A.assert (eqString message err) ("unexpected failure: " ++ err)
+    (_, Left err) -> A.fail err
+    (Just message, _) -> A.fail ("expected failure: " ++ message)
+    _ -> A.fail "derived method did not return an integer"
+
+viaShared :: String -> String
+viaShared decl = S.unlines
+  [ "-- mlf:syntax shared-haskell-v1"
+  , "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}"
+  , "module Main where"
+  , "import MLF.Primitive"
+  , decl
+  , "main = 42"
+  ]
+
+viaMethod :: String -> String
+viaMethod method = S.unlines
+  [ "data T a = T a"
+  , "newtype N a = N (T a)"
+  , "class Bad (f :: * -> *) where"
+  , "  bad :: forall a. " ++ method
+  , "deriving via T instance Bad N"
+  , "main = 42"
+  ]
+
+viaSuperclassCycle :: String -> String
+viaSuperclassCycle outer = S.unlines
+  [ "class Size a where"
+  , "  size :: a -> Int"
+  , "newtype N a = N a"
+  , "newtype B a = B (N a)"
+  , "class Size (N a) => Marked a where"
+  , "  mark :: a -> Int"
+  , "instance Marked Int where"
+  , "  mark x = x"
+  , "deriving via (B a) instance Marked a => Size (N a)"
+  , "deriving via (N a) instance Marked a => Size (B a)"
+  , outer
+  , "main = 42"
+  ]
+
+viaTargetSuperclass :: String -> String
+viaTargetSuperclass sizeInstance = S.unlines
+  [ "class Size a where"
+  , "  size :: a -> Int"
+  , "newtype N a = N a"
+  , "newtype B a = B (N a)"
+  , "class Size (N a) => Marked a where"
+  , "  mark :: a -> Int"
+  , "instance Size (N Int) where"
+  , "  size (N x) = x"
+  , "instance Marked Int where"
+  , "  mark x = x"
+  , "deriving via Int instance Marked (N Int)"
+  , sizeInstance
+  , "deriving via (N (N a)) instance Marked (N a) => Size (B (N a))"
+  , "main = mark (N (2 :: Int)) + size (B (N (N (0 :: Int))))"
+  ]
+
+-- L and R both project Size (N (N (N (N a)))). Only the path
+-- through R can come back to Top via Q and the two Size adapters.
+viaDiamond :: String -> Bool -> String
+viaDiamond supers grounded = S.unlines
+  [ "class Size a where"
+  , "  size :: a -> Int"
+  , "newtype N a = N a"
+  , "newtype B a = B (N a)"
+  , "class Size (N (N (N (N a)))) => L a where {}"
+  , "class Size (N a) => R a where {}"
+  , "class Size (B (N a)) => Q a where {}"
+  , "class (" ++ supers ++ ") => Top tag a where {}"
+  , "instance L a => Top Bool a where {}"
+  , "instance Top Bool a => Q (N (N a)) where {}"
+  , "instance Q (N (N a)) => R (N (N (N a))) where {}"
+  , if grounded
+      then "instance Size (N (N (N (N a)))) where\n  size _ = 40\ninstance L Int where {}"
+      else "deriving via (B (N (N (N a)))) instance Q (N (N a)) => Size (N (N (N (N a))))"
+  , "deriving via (N (N (N (N a)))) instance R (N (N (N a))) => Size (B (N (N (N a))))"
+  , if grounded then "main = 2 + size (B (N (N (N (N (0 :: Int))))))" else "main = 42"
+  ]
+
+-- The adapter never needs evidence below D0. No instance is required
+-- to check its polymorphic definition.
+viaShallow :: String -> String -> String
+viaShallow supers context = S.unlines
+  [ "class Size a where { size :: a -> Int }"
+  , "newtype N a = N a"
+  , "class D13 a where {}"
+  , S.unlines (S.map (\i -> "class D" ++ showInt (i + 1) ++ " (a,a) => D" ++ showInt i ++ " a where {}")
+      (S.reverse (S.range 0 12)))
+  , if eqString supers "" then "" else "class (" ++ supers ++ ") => Marked a where {}"
+  , "deriving via a instance " ++ context ++ " => Size (N a)"
+  , "main = 42"
+  ]
+
+-- Each instance doubles the occurrences of its open argument. The
+-- final dictionary is supplied only at a concrete type in the small case.
+viaAttachedChain :: Int -> String
+viaAttachedChain depth =
+  let
+    name i = "F" ++ showInt i
+    datatype i = "data " ++ name i ++ " a = " ++ name i ++ " a"
+    step i = "instance Size (" ++ name (i + 1) ++ " (x,x)) => Size (" ++ name i ++
+      " x) where { size (" ++ name i ++ " x) = size (" ++ name (i + 1) ++ " (x,x)) }"
+  in S.unlines
+    [ "{-# LANGUAGE UndecidableInstances #-}"
+    , "class Size a where { size :: a -> Int }"
+    , S.unlines (S.map datatype (S.range 0 depth))
+    , S.unlines (S.map step (S.range 0 (depth - 1)))
+    , "newtype N a = N (F0 a) deriving Size via (F0 a)"
+    ]
+
+-- D0's argument grows on every projection. Even when D11 has the
+-- requested superclass its argument cannot match any of b through k.
+derivedPruning :: Bool -> Bool -> String
+derivedPruning via reachable =
+  let
+    goal = if via then "P" else "Show"
+    end = if reachable then goal ++ " a => " else ""
+  in S.unlines
+    [ if via then "class P a where {}" else ""
+    , "class " ++ end ++ "D11 a where {}"
+    , S.unlines (S.map (\i -> "class D" ++ showInt (i + 1) ++ " (a,a) => D" ++ showInt i ++ " a where {}")
+        (S.reverse (S.range 0 10)))
+    , if via then S.unlines
+        [ "class Size t where { size :: t -> Int }"
+        , "data Rep a b c d e f g h = Rep a b c d e f g h"
+        , "instance (D0 a, P b, P c, P d, P e, P f, P g, P h) => Size (Rep a b c d e f g h) where { size _ = 42 }"
+        , "newtype N a b c d e f g h = N (Rep a b c d e f g h) deriving Size via (Rep a b c d e f g h)"
+        ]
+      else S.unlines
+        [ "data W a = W a"
+        , "instance D0 a => Show (W a) where { show _ = \"W\" }"
+        , "data Duo a b c d e f g h i j k = Duo (W a) b c d e f g h i j k deriving Show"
+        ]
+    , "main = 42"
+    ]
+
+viaImplicit :: String -> String
+viaImplicit body = S.unlines
+  [ "class Pull m where"
+  , "  pull :: m a -> a"
+  , "data T a = T a"
+  , "newtype N a = N (T a)"
+  , "instance Pull T where"
+  , "  pull (T x) = let { copy :: a -> a; copy y = " ++ body ++ " } in copy x"
+  , "type Rep = T"
+  , "deriving via Rep instance Pull N"
+  , "unwrap :: N a -> a"
+  , "unwrap x = let { copy :: a -> a; copy y = y } in copy (pull x)"
+  , "main = if unwrap (N (T True)) then unwrap (N (T 42)) else 0"
+  ]
+
+-- Neither field mentions r. The deriving clause fixes it to Int and the
+-- method's m shadows the phantom instance variable of the same name.
+viaFold :: String -> String -> String
+viaFold carrier observation = S.unlines
+  [ "class Combine m where"
+  , "  combine :: m -> m -> m"
+  , "instance Combine Int where"
+  , "  combine x y = addInt x y"
+  , "data Duo a = Duo a a"
+  , "class Tagged r t | t -> r where"
+  , "  label :: forall z. t z -> Int"
+  , "  gather :: forall m a. Combine m => (a -> m) -> t a -> m"
+  , "instance Tagged " ++ carrier ++ " Duo where"
+  , "  label _ = 1"
+  , "  gather f (Duo x y) = combine (f x) (f y)"
+  , "newtype Wrapped m a = Wrapped (Duo a)"
+  , "deriving via Duo instance Tagged Int (Wrapped m)"
+  , "main = " ++ observation
+  ]
+
+foldAnswer :: String
+foldAnswer = "addInt (label (Wrapped (Duo 0 0) :: Wrapped Bool Int)) (gather (\\x -> x) (Wrapped (Duo 20 21) :: Wrapped Bool Int))"
+
+-- The target must supply the quantified witness. The representation
+-- deliberately returns a different value for the projected method.
+viaQuantified :: String -> String
+viaQuantified target = S.unlines
+  [ "class Observe a where { see :: a -> Int }"
+  , "data Rep a = Rep a"
+  , "newtype Box a = Box (Rep a)"
+  , "instance forall a. Observe (Rep a) where { see _ = 0 }"
+  , target
+  , "class (forall x. Observe (f x)) => Uses (f :: * -> *) where"
+  , "  tag :: forall x. f x -> Int"
+  , "instance Uses Rep where { tag _ = 0 }"
+  , "deriving via Rep instance Uses Box"
+  , "project :: forall (f :: * -> *). Uses f => f Int -> Int"
+  , "project t = see t + tag t"
+  , "main = project (Box (Rep (0 :: Int)))"
+  ]
+
+-- The via adapter consumes a rule from its context. Each pair changes
+-- only the supplier of the selected evidence.
+viaRule :: String -> String -> String -> String -> String
+viaRule before super after target = S.unlines
+  [ "{-# LANGUAGE UndecidableInstances #-}"
+  , "class Observe a where { see :: a -> Int }"
+  , "data Rep a = Rep a"
+  , "newtype Box a = Box (Rep a)"
+  , before
+  , "class (" ++ super ++ ") => Uses (f :: * -> *) where {}"
+  , "deriving via (Rep a) instance Uses Rep => Observe (Box a)"
+  , "instance Uses Rep where {}"
+  , after
+  , target
+  , "main = see (Box (Rep (0 :: Int)))"
+  ]
+
+viaBack :: String
+viaBack = "deriving via (Box a) instance Observe (Rep a)"
+
+viaGround :: String
+viaGround = "instance Observe (Rep a) where { see _ = 42 }"
+
+-- Even with a global Observe instance, the selected witness can use
+-- P x's field instead. Only the argument at Int is supplied here.
+viaRulePremise :: String -> String -> String
+viaRulePremise field supplier = S.unlines
+  [ "{-# LANGUAGE UndecidableInstances #-}"
+  , "class Observe a where { see :: a -> Int }"
+  , "data Rep a = Rep a"
+  , "newtype Box a = Box (Rep a)"
+  , "class Observe (" ++ field ++ " x) => P x where {}"
+  , "class (forall x. P x => Observe (f x)) => Uses (f :: * -> *) where {}"
+  , "deriving via (Rep Int) instance Uses Rep => Observe (Box Int)"
+  , "instance Uses Rep where {}"
+  , supplier
+  , viaGround
+  , "main = see (Box (Rep (0 :: Int)))"
+  ]
+
+-- Each projection opens an independent binder named x.
+viaNestedRule :: String -> String
+viaNestedRule target = S.unlines
+  [ "{-# LANGUAGE UndecidableInstances #-}"
+  , "class Observe a where { see :: a -> Int }"
+  , "data Rep a b = Rep a b"
+  , "newtype Box a b = Box (Rep a b)"
+  , "class (forall x. Observe (f x)) => Inner (f :: * -> *) where {}"
+  , "class (forall x. Inner (f x)) => Outer (f :: * -> * -> *) where {}"
+  , "instance Inner (Rep t) where {}"
+  , "instance Outer Rep where {}"
+  , "deriving via (Rep a b) instance Outer Rep => Observe (Box a b)"
+  , target
+  , "main = see (Box (Rep (0 :: Int) True))"
+  ]
+
+derivingViaTests :: [(String, A.Test ())]
+derivingViaTests =
+  [ viaValue "deriving via attached transformer hierarchy" (S.unlines
+    [ "data T m a = T a"
+    , "instance Functor (T m) where"
+    , "  fmap f (T x) = T (f x)"
+    , "instance Applicative (T m) where"
+    , "  pure = T"
+    , "  T f <*> T a = T (f a)"
+    , "instance Monad (T m) where"
+    , "  T x >>= k = k x"
+    , "newtype N t m a = C (t m a) deriving (Functor, Applicative, Monad) via (t m)"
+    , "main = case (fmap (\\x -> x + 1) (pure 40) >>= \\x -> pure (x + 1) :: N T Bool Int) of"
+    , "  C (T x) -> x"
+    ])
+  , viaValue "deriving via forward higher order methods and target superclasses" (S.unlines
+    [ "class Mark (m :: * -> *) where"
+    , "  mark :: forall a. m a -> Int"
+    , "class Mark m => Choose w (m :: * -> *) where"
+    , "  choose :: forall a. ((a -> w) -> m a) -> m a"
+    , "data T (m :: * -> *) a = T a"
+    , "instance forall (m :: * -> *). Mark (T m) where"
+    , "  mark x = 2"
+    , "deriving via"
+    , "  (Lifting T m)"
+    , "  instance"
+    , "    (Eq w) =>"
+    , "    Choose w (T m)"
+    , "newtype Lifting (t :: (* -> *) -> * -> *) (m :: * -> *) a = Lifting (t m a)"
+    , "instance forall (t :: (* -> *) -> * -> *) (m :: * -> *). Mark (Lifting t m) where"
+    , "  mark x = 70"
+    , "instance forall w (m :: * -> *). Eq w => Choose w (Lifting T m) where"
+    , "  choose f = f (\\a -> panic \"unused\")"
+    , "test :: forall (m :: * -> *). Choose Bool m => m Int -> Int"
+    , "test x = mark x"
+    , "action :: T [] Int"
+    , "action = choose (\\k -> (\\b -> T 40) (k 1 :: Bool))"
+    , "main = case action of"
+    , "  T a -> a + test action"
+    ])
+  , viaValue "deriving via synonyms and simultaneous substitution" (S.unlines
+    [ "type Pair a b = (a, b)"
+    , "newtype Swap a b = Swap (Pair b a)"
+    , "deriving via (Pair a b) instance forall b a. (Eq a, Eq b) => Eq (Swap b a)"
+    , "main = if Swap (42, True) == Swap (42, True) then 42 else 0"
+    ])
+  , viaValue "deriving via repeated clauses and closed types" (S.unlines
+    [ "type Rep = Int"
+    , "newtype N = C Rep"
+    , "  deriving Eq via Int"
+    , "  deriving (Ord) via (Rep)"
+    , "main = if compare (C 42) (C 41) == GT then 42 else 0"
+    ])
+  , viaValue "deriving via method binder shadows an instance variable" (S.unlines
+    [ "class View a where"
+    , "  view :: forall b. a -> b -> Int"
+    , "instance View Int where"
+    , "  view x y = x"
+    , "newtype N b = N Int"
+    , "deriving via Int instance View (N b)"
+    , "main = view (N 42 :: N Bool) (1 :: Int)"
+    ])
+  , rejects "shared rejects attached deriving via"
+    (viaShared "newtype N = N Int deriving Eq via Int")
+    Parsing "deriving via is outside shared-haskell-v1"
+  , rejects "shared rejects standalone deriving via"
+    (viaShared "newtype N = N Int\nderiving via Int instance Eq N")
+    Parsing "standalone deriving is outside shared-haskell-v1"
+  , rejects "standalone deriving requires via"
+    "newtype N = N Int\nderiving instance Eq N\nmain = 42\n"
+    Parsing "standalone deriving requires via"
+  , rejects "deriving via with a method body"
+    "newtype N = N Int\nderiving via Int instance Eq N where {}\nmain = 42\n"
+    Parsing "cannot have a where clause"
+  , rejects "attached deriving via on data"
+    "data N = N Int deriving Eq via Int\nmain = 42\n"
+    Parsing "requires a newtype declaration"
+  , rejects "deriving via under Maybe"
+    (maybeDecl ++ viaMethod "Maybe (f a)")
+    Inference "nested class parameters"
+  , rejects "deriving via under list"
+    (viaMethod "[f a]")
+    Inference "nested class parameters"
+  , rejects "deriving via under tuple"
+    (viaMethod "(f a, Int)")
+    Inference "nested class parameters"
+  , rejects "deriving via nested application of class parameter"
+    (viaMethod "f (f a)")
+    Inference "nested class parameters"
+  , rejects "deriving via qualified method"
+    (viaMethod "HasCallStack => f a -> f a")
+    Inference "does not support qualified methods"
+  , rejects "deriving via ordinary datatype"
+    "data N = N Int\nderiving via Int instance Eq N\nmain = 42\n"
+    Inference "newtype constructor in scope"
+  , rejects "deriving via mismatched field"
+    "newtype N = N Int\nderiving via Bool instance Eq N\nmain = 42\n"
+    ModuleResolution "newtype constructor in scope"
+  , rejects "deriving via does not capture swapped parameters"
+    "newtype N a b = N (a, b)\nderiving via (b, b) instance Eq (N b a)\nmain = 42\n"
+    ModuleResolution "newtype constructor in scope"
+  , rejects "deriving via cannot drop a reordered parameter"
+    "data Pair a b = Pair a b\nnewtype N a b = N (Pair b a)\nderiving via (Pair a) instance Functor (N a)\nmain = 42\n"
+    ModuleResolution "newtype constructor in scope"
+  , rejects "deriving via cannot chain wrappers"
+    "newtype A = A Int\nnewtype B = B A\nderiving via Int instance Eq B\nmain = 42\n"
+    ModuleResolution "newtype constructor in scope"
+  , rejects "deriving via unbound variable"
+    "newtype N = N Int\nnewtype Lift a = Lift N\nderiving via (Lift b) instance Eq N\nmain = 42\n"
+    ModuleResolution "unbound type variable in deriving via"
+  , rejects "deriving via cannot supply its own dictionary"
+    "newtype Loop = Loop Loop\nderiving via Loop instance Eq Loop\nmain = 42\n"
+    ModuleResolution "distinct representation"
+  , rejects "deriving via preserves decreasing context check"
+    "newtype N a = N a\nderiving via a instance Eq (N a) => Eq (N a)\nmain = 42\n"
+    Inference "structurally smaller"
+  , rejects "deriving via needs a representation instance"
+    "class Size a where\n  size :: a -> Int\nnewtype N = N Int\nderiving via Int instance Size N\nmain = size (N 42)\n"
+    Resolution "no instance or given constraint"
+  , viaObservation "forces a demanded newtype result" "forcedResult" (Just "via-result")
+  , viaObservation "forces a demanded function" "forcedMethod" (Just "via-method")
+  , viaObservation "forces a demanded partial application" "forcedPartial" (Just "via-partial")
+  , viaObservation "forces a demanded callback" "forcedCallback" (Just "via-callback")
+  , viaObservation "leaves an unused result lazy" "lazyResult" Nothing
+  , viaObservation "leaves unused arguments lazy" "lazyArguments" Nothing
+  , viaValue "deriving via reduces an inferred representation context" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "data F a = F Int"
+    , "instance Size (F a) where"
+    , "  size (F n) = n"
+    , "newtype N a = N (F a) deriving Size via (F a)"
+    , "main = size (N (F 42) :: N Bool)"
+    ])
+  , viaValue "deriving via reduces a conditional representation context" (S.unlines
+    [ "data F a = F a"
+    , "instance Eq a => Eq (F a) where"
+    , "  F x == F y = x == y"
+    , "newtype N a = N (F a) deriving Eq via (F a)"
+    , "main = if N (F 1) == N (F (1 :: Int)) then 42 else 0"
+    ])
+  , viaValue "deriving via coexists with stock deriving" (S.unlines
+    [ "newtype N a = N a deriving Eq via a deriving Ord"
+    , "main = if compare (N (1 :: Int)) (N 2) == LT then 42 else 0"
+    ])
+  , viaValue "deriving via allows a grounded chain" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "instance Size Int where"
+    , "  size n = n"
+    , "newtype A = A Int"
+    , "newtype B = B A"
+    , "deriving via A instance Size B"
+    , "deriving via Int instance Size A"
+    , "main = size (B (A 42))"
+    ])
+  , viaValue "deriving via uses given evidence before a matching instance" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "instance Size Int where"
+    , "  size n = n"
+    , "newtype A a = A a"
+    , "deriving via a instance Size a => Size (A a)"
+    , "newtype B a b = B (A a)"
+    , "deriving via (A a) instance Size (A a) => Size (B a b)"
+    , "main = size (B (A 42) :: B Int Bool)"
+    ])
+  , viaValue "deriving via accepts a superclass of a given" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "class Size a => Marked a where"
+    , "  mark :: a -> Int"
+    , "instance Size Int where"
+    , "  size n = n"
+    , "instance Marked Int where"
+    , "  mark n = n"
+    , "newtype N a = N a"
+    , "deriving via a instance Marked a => Size (N a)"
+    , "main = size (N (42 :: Int))"
+    ])
+  , hasType "deriving via stops at the first ordinary superclass"
+    (viaShallow "Size a, D0 a" "Marked a") int
+  , hasType "deriving via checks a sibling before a growing superclass"
+    (viaShallow "D0 a, Size a" "Marked a") int
+  , hasType "deriving via takes a direct given before a growing branch"
+    (viaShallow "" "(Size a, D0 a)") int
+  , hasType "deriving via takes a later direct given before projecting"
+    (viaShallow "" "(D0 a, Size a)") int
+  , hasType "deriving via checks older givens before deeper descendants"
+    (viaShallow "Size a, D0 a" "(D0 a, Marked a)") int
+  , viaValue "deriving via retains an open attached context" (viaAttachedChain 2 ++ S.unlines
+    [ "instance Size (F2 ((Int,Int),(Int,Int))) where { size (F2 ((x,_),_)) = x }"
+    , "main = size (N (F0 (42 :: Int)))"
+    ])
+  , ("class rejection: deriving via bounds attached context expansion", do
+      result <- A.liftIO (compile "<class rejection>" (mlfSource (viaAttachedChain 12 ++ "main = 42\n")))
+      case result of
+        Left err -> do
+          A.assert (H.eq (phase err) Inference) ("wrong rejection phase: " ++ H.show err)
+          A.assert (eqString (diagnostic err) "derived instance context simplification exceeded size/work limit")
+            ("wrong simplification error: " ++ H.show err)
+        Right _ -> A.fail "accepted an oversized attached context")
+  , viaValue "stock deriving skips unrelated projections" (derivedPruning False False)
+  , viaValue "stock deriving shares projections across ten Show premises" (derivedPruning False True)
+  , viaValue "attached deriving via skips unrelated projections" (derivedPruning True False)
+  , viaValue "attached deriving via shares projections across seven premises" (derivedPruning True True)
+  , viaValue "deriving via discharges nested representation arguments" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "instance Size Int where"
+    , "  size n = n"
+    , "newtype N a = N a"
+    , "deriving via a instance Size a => Size (N a)"
+    , "newtype B = B (N (N Int))"
+    , "deriving via (N (N Int)) instance Size B"
+    , "main = size (B (N (N 42)))"
+    ])
+  , rejects "deriving via rejects an outermost target synonym"
+    (S.unlines ["newtype N = N Int", "type Target = N", "deriving via Int instance Eq Target", "main = 42"])
+    ModuleResolution "type synonym is not allowed as outermost instance head"
+  , rejects "deriving via rejects a synonym in a non-final head argument"
+    (S.unlines ["class Probe w a where", "  probe :: w -> a -> Int", "instance Probe Int Int where", "  probe w n = n", "newtype N = N Int", "type Prefix = Int", "deriving via Int instance Probe Prefix N", "main = 42"])
+    ModuleResolution "type synonym is not allowed as outermost instance head"
+  , rejects "deriving via checks discarded synonym arguments"
+    (S.unlines ["newtype N = N Int", "type Rep p = Int", "deriving via (Rep b) instance Eq N", "main = 42"])
+    ModuleResolution "unbound type variable in deriving via"
+  , rejects "deriving via rejects mutually derived dictionaries"
+    (S.unlines ["class Size a where", "  size :: a -> Int", "newtype N = N Int", "deriving via Int instance Size N", "deriving via N instance Size Int", "main = 42"])
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a longer dictionary cycle"
+    (S.unlines ["class Size a where", "  size :: a -> Int", "newtype A = A B", "newtype B = B C", "newtype C = C A", "deriving via B instance Size A", "deriving via C instance Size B", "deriving via A instance Size C", "main = 42"])
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a growing dictionary cycle"
+    (S.unlines ["class Size a where", "  size :: a -> Int", "newtype N a = N (N [a])", "deriving via (N [a]) instance Size (N a)", "main = 42"])
+    Inference "cyclic deriving via"
+  , rejects "deriving via retains an explicit nondecreasing context"
+    (S.unlines ["class Size a where", "  size :: a -> Int", "data F a = F Int", "instance Size (F a) where", "  size (F n) = n", "newtype N a = N (F a)", "deriving via (F a) instance Size (F a) => Size (N a)", "main = 42"])
+    Inference "structurally smaller"
+  , rejects "deriving via rejects a cycle through a supplied dictionary"
+    (S.unlines ["class Size a where", "  size :: a -> Int", "newtype N a = N a", "deriving via a instance Size a => Size (N a)", "deriving via (N Int) instance Size Int", "main = 42"])
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a cycle through a projected superclass" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "class Size a => Marked a where"
+    , "  mark :: a -> Int"
+    , "instance Marked Int where"
+    , "  mark x = x"
+    , "newtype N a = N a"
+    , "deriving via a instance Marked a => Size (N a)"
+    , "deriving via (N Int) instance Size Int"
+    , "main = 42"
+    ])
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a cycle through successive superclass projections" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "class Size a => Marked a where"
+    , "  mark :: a -> Int"
+    , "instance Marked Int where"
+    , "  mark x = x"
+    , "class (Eq a, Marked a) => Top a where"
+    , "  tag :: a -> Int"
+    , "instance Top Int where"
+    , "  tag x = x"
+    , "newtype N a = N a"
+    , "deriving via a instance Top a => Size (N a)"
+    , "deriving via (N Int) instance Size Int"
+    , "main = 42"
+    ])
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a returned superclass demand through an outer adapter"
+    (viaSuperclassCycle "deriving via (N Int) instance Size Int")
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a returned superclass demand from an ordinary instance"
+    (viaSuperclassCycle "")
+    Inference "cyclic deriving via"
+  , rejects "deriving via rejects a cycle in the target superclass of a derived instance"
+    (viaTargetSuperclass "deriving via (B (N a)) instance Marked (N a) => Size (N (N a))")
+    Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via accepts a target superclass with an independent implementation"
+    (viaTargetSuperclass "instance Size (N (N a)) where\n  size _ = 40")
+  , rejects "deriving via rejects a cycle through the right arm of a diamond"
+    (viaDiamond "L a, R (N (N (N a)))" False)
+    Inference "cyclic deriving via dictionary"
+  , rejects "deriving via rejects a cycle through the left arm of a diamond"
+    (viaDiamond "R (N (N (N a))), L a" False)
+    Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via accepts a grounded diamond with L first"
+    (viaDiamond "L a, R (N (N (N a)))" True)
+  , viaValue "deriving via accepts a grounded diamond with R first"
+    (viaDiamond "R (N (N (N a))), L a" True)
+  , viaValue "deriving via ignores unselected superclass fields" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "newtype N a = N a"
+    , "newtype B a = B (N a)"
+    , "class (Size (B a), Size a) => Marked a where"
+    , "  mark :: a -> Int"
+    , "instance Size Int where"
+    , "  size x = x"
+    , "instance Marked Int where"
+    , "  mark x = x"
+    , "deriving via a instance Marked a => Size (N a)"
+    , "deriving via (N Int) instance Size (B Int)"
+    , "main = size (B (N (42 :: Int)))"
+    ])
+  , viaValue "deriving via matches an applied higher-kinded instance head" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "data F a = F Int"
+    , "data G a = G a"
+    , "instance forall (f :: * -> *) a. Size (F (f a)) where"
+    , "  size (F n) = n"
+    , "newtype N a = N (F (G a)) deriving Size via (F (G a))"
+    , "main = size (N (F 42) :: N Int)"
+    ])
+  , viaValue "deriving via restores a higher-kinded context after matching" (S.unlines
+    [ "class Size a where"
+    , "  size :: a -> Int"
+    , "data F a = F a"
+    , "data G a = G a"
+    , "instance Size Int where"
+    , "  size x = x"
+    , "instance Size a => Size (G a) where"
+    , "  size (G x) = size x"
+    , "instance forall (f :: * -> *) a. Size (f a) => Size (F (f a)) where"
+    , "  size (F x) = size x"
+    , "newtype N a = N (F (G a)) deriving Size via (F (G a))"
+    , "main = size (N (F (G 42)) :: N Int)"
+    ])
+  , viaValue "deriving via infers a transformer class from its method" (S.unlines
+    [ "class Choose w m where"
+    , "  choose :: ((a -> w) -> m a) -> m a"
+    , "data T m a = T (m a)"
+    , "data Id a = Id a"
+    , "newtype Lifting t (m :: * -> *) a = Lift (t m a)"
+    , "instance Choose Bool (Lifting T m) where"
+    , "  choose f = f (\\x -> True)"
+    , "deriving via (Lifting T m) instance Choose Bool (T m)"
+    , "action :: T Id Int"
+    , "action = choose (\\k -> if k 0 then T (Id 42) else T (Id 0))"
+    , "main = case action of"
+    , "  T (Id n) -> n"
+    ])
+  , rejects "deriving via checks phantom kinds after synonym expansion" (S.unlines
+    [ "class Pull m where"
+    , "  pull :: m a -> a"
+    , "data T a = T a"
+    , "newtype Wrap (f :: * -> *) a = Wrap (T a)"
+    , "instance Pull (Wrap []) where"
+    , "  pull (Wrap (T x)) = x"
+    , "type Rep f = Wrap f"
+    , "deriving via (Rep Int) instance Pull T"
+    , "main = pull (T (42 :: Int))"
+    ]) Inference "kind mismatch"
+  , viaValue "deriving via keeps implicit signatures polymorphic" (viaImplicit "y")
+  , rejects "deriving via prevents implicit method binder capture" (viaImplicit "x")
+      Inference "type constructor mismatch"
+  , ("class: deriving via improves a lifted reader result through a functional dependency", do
+      source <- A.liftIO (readFile "tests/fixtures/deriving-via/Reader.emlf")
+      checkViaValue (source ++ "main = readerAnswer\n") Nothing)
+  , rejects "deriving via rejects an ungrounded cycle with UndecidableInstances" (S.unlines
+    [ "{-# LANGUAGE UndecidableInstances #-}"
+    , "class HasEnv r m | m -> r where"
+    , "  ask :: m r"
+    , "data T a = T a"
+    , "newtype N a = N (T a)"
+    , "deriving via T instance HasEnv Int N"
+    , "deriving via N instance HasEnv Int T"
+    , "main = 42"
+    ]) Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via forwards a method dictionary through a fold"
+      (viaFold "Int" foldAnswer)
+  , rejects "deriving via requires the method dictionary at the call site"
+      (viaFold "Int" "gather (\\x -> True) (Wrapped (Duo 20 21) :: Wrapped Bool Int)") Verification "Resolution: no instance or given constraint"
+  , rejects "deriving via checks the omitted representation parameter"
+      (viaFold "Bool" foldAnswer) Inference "type constructor mismatch"
+  -- The method-local a is unrelated to the class parameter. Report the
+  -- real conflict between Int and N Int, never a nested use of that a.
+  , rejects "deriving via respects a method binder shadowing a determined parameter" (S.unlines
+    [ "{-# LANGUAGE UndecidableInstances #-}"
+    , "class Combine m where"
+    , "  combine :: m -> m -> m"
+    , "class Tagged x a | x -> a where"
+    , "  tagOf :: forall a. Combine a => x -> a -> a"
+    , "newtype N a = N a"
+    , "deriving via Int instance Tagged Bool Int => Tagged Bool (N Int)"
+    , "main = 42"
+    ]) Inference "type constructor mismatch"
+  , viaValue "deriving via accepts reordered method quantifiers under an instance context" (S.unlines
+    [ "class Combine m where"
+    , "  combine :: m -> m -> m"
+    , "instance Combine Int where"
+    , "  combine x y = addInt x y"
+    , "class Gather t where"
+    , "  gather :: forall a m. Combine m => (a -> m) -> t a -> m"
+    , "data Duo a = Duo a a"
+    , "instance Gather Duo where"
+    , "  gather f (Duo x y) = combine (f x) (f y)"
+    , "newtype Wrapped t a = Wrapped (t a)"
+    , "deriving via t instance Gather t => Gather (Wrapped t)"
+    , "main = gather (\\x -> addInt x 1) (Wrapped (Duo 19 21))"
+    ])
+  , viaValue "deriving via accepts implicitly quantified constrained methods" (S.unlines
+    [ "class Combine m where"
+    , "  combine :: m -> m -> m"
+    , "instance Combine Int where"
+    , "  combine x y = addInt x y"
+    , "class Gather t where"
+    , "  gather :: Combine m => (a -> m) -> t a -> m"
+    , "data Duo a = Duo a a"
+    , "instance Gather Duo where"
+    , "  gather f (Duo x y) = combine (f x) (f y)"
+    , "newtype Wrapped a = Wrapped (Duo a) deriving Gather via Duo"
+    , "main = gather (\\x -> addInt x 1) (Wrapped (Duo 19 21))"
+    ])
+  , viaValue "deriving via projects a quantified superclass from the target"
+    (viaQuantified "instance forall a. Observe (Box a) where { see _ = 42 }")
+  , rejects "deriving via cannot borrow a missing quantified target superclass"
+    (viaQuantified "") Resolution "no instance or given constraint"
+  -- The binder b in the instance collides with a superclass binder. The
+  -- premise uses the second binder first. Mark is the next physical slot.
+  , viaValue "deriving via orders quantified binders after substitution beside an ordinary superclass" (S.unlines
+    [ "class Row t a b where { row :: t -> a -> b -> b -> Bool }"
+    , "class Mark t where { mark :: t -> Int }"
+    , "data Tag a = Tag a"
+    , "newtype W a = W (Tag a)"
+    , "instance forall t a b. (Eq t, Eq b) => Row (Tag t) a b where"
+    , "  row (Tag z) _ x y = if z == z then x == y else False"
+    , "instance forall t a b. (Eq t, Eq b) => Row (W t) a b where"
+    , "  row (W (Tag z)) _ x y = if z == z then x == y else False"
+    , "instance forall t. Mark (Tag t) where { mark _ = 0 }"
+    , "instance forall t. Mark (W t) where { mark _ = 40 }"
+    , "class (forall a b. Eq b => Row t a b, Mark t) => Rows t where"
+    , "  matches :: forall b. Eq b => t -> b -> b -> Bool"
+    , "instance forall t. Eq t => Rows (Tag t) where { matches _ x y = x == y }"
+    , "deriving via (Tag b) instance forall b. Eq b => Rows (W b)"
+    , "project :: forall t. Rows t => t -> Int"
+    , "project t = if matches t False True then 0 else if row t (0 :: Int) True True then mark t + 2 else 0"
+    , "main = project (W (Tag (1 :: Int)))"
+    ])
+  , rejects "deriving via rejects a quantified instance premise" (S.unlines
+    [ "class C a where {}"
+    , "newtype W a = W a"
+    , "deriving via a instance (forall x. C x => C (W x)) => C (W a)"
+    , "main = 42"
+    ]) Inference "quantified constraints are not permitted in an instance context"
+  , rejects "deriving via rejects a quantified method premise independent of the target"
+    (viaMethod "(forall x. Eq x => Eq (T x)) => f a -> Int")
+    Inference "quantified constraints are not permitted in class method contexts"
+  , rejects "deriving via rejects a quantified method premise mentioning the target"
+    (viaMethod "(forall x. Eq x => Eq (f x)) => f a -> Int")
+    Inference "quantified constraints are not permitted in class method contexts"
+  , rejects "deriving via rejects a managed premise inside a quantified method"
+    (viaMethod "(forall x. (HasCallStack, Eq x) => Eq (f x)) => f a -> Int")
+    Inference "quantified constraints are not permitted in class method contexts"
+  , rejects "deriving via detects a quantified representation cycle"
+    (viaRule "" "forall x. Observe (f x)" "" viaBack) Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via accepts a grounded quantified representation"
+    (viaRule "" "forall x. Observe (f x)" "" viaGround)
+  , rejects "deriving via follows the supplied quantified premise field at Int"
+    (viaRulePremise "Rep" "instance Uses Rep => P Int where {}") Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via distinguishes premise applications at Int and Bool"
+    (viaRulePremise "Rep" "instance Uses Rep => P Bool where {}\ninstance P Int where {}")
+  , viaValue "deriving via leaves an unused quantified premise field lazy"
+    (viaRulePremise "Box" "instance P Int where {}")
+  , viaValue "deriving via falls back when the quantified premise is unavailable"
+    (viaRulePremise "Rep" "instance Uses Rep => P Bool where {}")
+  , rejects "deriving via follows an ordinary projection after a quantified field"
+    (viaRule "class Observe t => Supplies t where {}" "forall x. Supplies (f x)" "instance Supplies (Rep a) where {}" viaBack)
+    Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via accepts a grounded projection after a quantified field"
+    (viaRule "class Observe t => Supplies t where {}" "forall x. Supplies (f x)" "instance Supplies (Rep a) where {}" viaGround)
+  , viaValue "deriving via ignores an unselected quantified superclass"
+    (viaRule "" "forall x. Observe (f x), forall x. Observe (Box x)" "" viaGround)
+  , rejects "deriving via follows two independently bound quantified projections"
+    (viaNestedRule "deriving via (Box a b) instance Observe (Rep a b)") Inference "cyclic deriving via dictionary"
+  , viaValue "deriving via accepts two grounded quantified projections"
+    (viaNestedRule "instance Observe (Rep a b) where { see _ = 42 }")
+  , viaValue "deriving via keeps the outer instance parameter rigid in a rule" (S.unlines
+    [ "{-# LANGUAGE UndecidableInstances #-}"
+    , "class Observe a where { see :: a -> Int }"
+    , "data Rep a = Rep a"
+    , "newtype Box (f :: * -> *) a = Box (Rep a)"
+    , "class (forall x. Observe (f x)) => Uses (f :: * -> *) where {}"
+    , "instance Uses [] where {}"
+    , "instance Observe [a] where { see _ = 0 }"
+    , "deriving via (Rep a) instance Uses f => Observe (Box f a)"
+    , viaGround
+    , "main = see (Box (Rep (0 :: Int)) :: Box [] Int)"
+    ])
+  ]
 
 singleParameterTests :: [(String, A.Test ())]
 singleParameterTests = [hasType "concrete method" (H.append inspectClass (H.append inspectBool "inspect True")) bool, hasType "inferred constrained let at distinct instances" (H.append inspectClass (H.append inspectBool (H.append inspectInt "let f = \\x -> inspect x in let b = f True in f 42"))) bool, hasType "implicit method quantification" "class Keep a where { keep :: a -> b -> a }; instance Keep Int where { keep = \\x ignored -> x }; keep 42 True" int, hasType "explicit qualified function" (H.append inspectClass (H.append inspectBool "let { f :: forall a. Inspect a => a -> Bool; f = \\x -> inspect x } in f True")) bool, hasType "qualified expression in function position" (H.append inspectClass (H.append inspectBool "((\\x -> inspect x) :: forall a. Inspect a => a -> Bool) True")) bool, hasType "qualified function parameter" (H.append inspectClass (H.append inspectBool (H.append inspectInt "(\\(f :: forall a. Inspect a => a -> Bool) -> let n = f 42 in f True) ((\\x -> inspect x) :: forall a. Inspect a => a -> Bool)"))) bool, hasType "two givens of the same class" (H.append inspectClass (H.append inspectBool (H.append inspectInt "let { both :: forall a b. (Inspect a, Inspect b) => a -> b -> Bool; both = \\x y -> (\\first -> inspect y) (inspect x) } in both 42 True"))) bool, hasType "concrete call inside a generic constraint" (H.append inspectClass (H.append inspectBool (H.append inspectInt "let { both :: forall a. Inspect a => a -> Bool; both = \\x -> (\\fixed -> inspect x) (inspect True) } in both 42"))) bool, hasType "lambda shadows method" (H.append inspectClass "(\\inspect -> inspect 42) (\\x -> x)") int, hasType "let shadows method" (H.append inspectClass "let inspect = \\x -> x in inspect 42") int, hasType "pattern shadows method" (H.append inspectClass "data Box a = Box a; case Box 42 of { Box inspect -> inspect }") int, hasType "higher-kinded method" (H.append maybeDecl (H.append functorClass (H.append maybeFunctor "fmap (\\x -> True) (Just 42)"))) (XCon "Maybe" [bool]), hasType "partial type constructor instance" (H.append "data Either e a = Left e | Right a; " (H.append functorClass (H.append "instance Functor (Either e) where { fmap = \\f value -> case value of { Left err -> Left err; Right x -> Right (f x) } }; " "fmap (\\x -> True) (Right 42 :: Either Int Int)"))) (XCon "Either" [int, bool]), hasType "instance definitions are order independent" (H.append inspectClass (H.append "class Inspect a => Test a where { test :: a -> Bool }; " (H.append "instance Test Bool where { test = \\x -> inspect x }; " (H.append inspectBool "test True")))) bool, hasType "superclass given without concrete instances" (H.append inspectClass (H.append "class Inspect a => Test a where { test :: a -> Bool }; " "let { f :: forall a. Test a => a -> Bool; f = \\x -> inspect x } in 42")) int, hasType "mutually recursive methods" "class Loop a where { first :: a -> a; second :: a -> a }; instance Loop Int where { first = \\x -> second x; second = \\x -> first x }; first 42" int, hasType "higher-kinded datatype application" (H.append maybeDecl "data Wrap (f :: * -> *) a = Wrap (f a); case Wrap (Just 42) of { Wrap value -> value }") (XCon "Maybe" [int]), hasType "higher-kinded annotation" (H.append maybeDecl "let { id :: forall (f :: * -> *) a. f a -> f a; id = \\x -> x } in id (Just 42)") (XCon "Maybe" [int]), ("class: Monad hierarchy example", do { source <- (A.liftIO (readFile "examples/monad-maybe.emlf")); do { result <- (checked source); (A.assert (T.alphaEq (inferredType result) (XCon "Maybe" [int])) "wrong Monad example result") } }), ("class: contextual recursive instance example", do { source <- (A.liftIO (readFile "examples/contextual-instance.emlf")); do { result <- (checked source); (A.assert (T.alphaEq (inferredType result) bool) "wrong contextual example result") } }), ("class: qualified result is displayed using its class name", do { result <- (checked (H.append inspectClass "(\\x -> inspect x) :: forall a. Inspect a => a -> Bool")); do { (A.assert ((H.contains "Inspect " (sourceType result)) && (H.contains "=>" (sourceType result))) (H.append "missing source constraint: " (sourceType result))); (A.assert (S.not (H.contains "DictInspect" (sourceType result))) "internal dictionary name leaked") } }), rejects "missing concrete instance" (H.append inspectClass "inspect 42") Resolution "no instance or given constraint", rejects "does not pick the only instance for an unknown type" (H.append inspectClass (H.append inspectBool "inspect")) Resolution "ambiguous", rejects "wrong instance body" (H.append inspectClass "instance Inspect Bool where { inspect = \\x -> 42 }; True") Inference "type constructor mismatch", rejects "method body is checked polymorphically" "class Keep a where { keep :: forall b. a -> b -> b }; instance Keep Int where { keep = \\x ignored -> 42 }; True" Inference "Skolem", rejects "missing method" (H.append inspectClass "instance Inspect Bool where {}; True") Inference "missing [\"inspect\"]", rejects "extra method" (H.append inspectClass "instance Inspect Bool where { inspect = \\x -> x; extra = True }; True") Inference "unexpected [\"extra\"]", rejects "duplicate method implementation" (H.append inspectClass "instance Inspect Bool where { inspect = \\x -> x; inspect = \\x -> x }; True") Inference "duplicate instance method", rejects "duplicate class" (H.append inspectClass (H.append inspectClass "True")) Inference "duplicate class", rejects "methods share a global namespace" (H.append inspectClass "class Other a where { inspect :: a -> Int }; True") Inference "duplicate class method", rejects "method must mention its class parameter" "class Ambiguous a where { number :: Int }; True" Inference "ambiguous class method", rejects "unknown class" "instance Missing Bool where {}; True" ModuleResolution "name is not in scope: Missing", rejects "duplicate instance" (H.append inspectClass (H.append inspectBool (H.append inspectBool "True"))) Inference "overlapping instances", rejects "overlapping generic and concrete instances" (H.append maybeDecl (H.append inspectClass "instance Inspect (Maybe a) where { inspect = \\x -> True }; instance Inspect (Maybe Int) where { inspect = \\x -> False }; True")) Inference "overlapping instances", rejects "variable instance head" (H.append inspectClass "instance Inspect a where { inspect = \\x -> True }; True") Inference "named type constructor", rejects "nondecreasing instance context" (H.append inspectClass "instance Inspect Bool => Inspect Bool where { inspect = \\x -> x }; True") Inference "structurally smaller", rejects "instance context variable absent from head" (H.append inspectClass "instance Inspect a => Inspect Bool where { inspect = \\x -> x }; True") Inference "variable absent from the head", rejects "cyclic superclasses" "class B a => A a where {}; class A a => B a where {}; True" Inference "cyclic superclass hierarchy", rejects "missing superclass instance" (H.append inspectClass "class Inspect a => Test a where { test :: a -> Bool }; instance Test Bool where { test = \\x -> x }; True") Resolution "no instance or given constraint", rejects "class instance kind" (H.append functorClass "instance Functor Int where { fmap = \\f x -> x }; True") Inference "class parameter kind mismatch", rejects "class context kind" (H.append functorClass "let { f :: forall a. Functor a => a -> a; f = \\x -> x } in True") Inference "class parameter kind mismatch", rejects "higher-kinded argument must have the declared kind" "data Wrap (f :: * -> *) a = Wrap (f a); (\\x -> x) :: Wrap Int Bool -> Wrap Int Bool" Inference "kind mismatch", rejects "ordinary type variable cannot be applied" "(\\x -> x) :: forall f a. f a -> f a" Inference "kind * cannot be applied", rejects "method constraints require supported signatures" (H.append inspectClass "class Nested a where { nested :: (Inspect a => a) -> Bool }; True") Inference "constraints", targetRejects "recursive dictionary body has wrong declared type" (XLetRec [(XName 0 "d", bool, XIntTerm 1)] (XVarTerm (XName 0 "d"))) "declared type", targetRejects "recursive binders must be unique" (XLetRec [(XName 0 "d", bool, XBoolTerm True), (XName 0 "d", bool, XBoolTerm False)] (XBoolTerm True)) "duplicate recursive binder", targetRejects "recursive binding cannot reuse an outer binder" (XAbs (XName 0 "d") bool (XLetRec [(XName 0 "d", bool, XBoolTerm True)] (XBoolTerm True))) "already in scope", targetRejects "term annotation has kind star" (XTypeAbs (XTyVar 0) (XBotKind (KArrow Star Star)) (XAbs (XName 1 "x") (XVar (XTyVar 0)) (XVarTerm (XName 1 "x")))) "kind *", targetRejects "constructor checks the kind of a type argument" (XWithData [DataDeclK "Wrap" [("f", KArrow Star Star)] [ConstructorDecl "Wrap" []]] (XConstructor "Wrap" [int])) "type argument kind mismatch", ("class target: compact and general application spines agree", (let { applied = (XApply (XCon "Box" []) int) } in do { (A.assert (T.alphaEq applied (XCon "Box" [int])) "equivalent application representations differ"); do { (A.assert (S.not (T.alphaEq applied (XCon "Box" [bool]))) "different arguments were equated"); (A.assert (T.alphaEq XBot (XBotKind Star)) "explicit kind * changed bottom") } })), ("class target: Inst-Bot cannot change kinds", (case (C.checkComputation Map.empty (XBottom int) (XBotKind (KArrow Star Star))) of { (Left err) -> (A.assert (H.contains "kind mismatch" err) err); (Right _) -> (A.fail "ill-kinded type computation was accepted") })), ("class evidence: chooses the given by its type", do { ds <- (A.right H.show (D.validateDeclarations [DataDecl "Dict" ["a"] [ConstructorDecl "MkDict" []]])); (let { first = (XName 1 "first") } in (let { second = (XName 2 "second") } in (let { evidence = [(GivenEvidence, first, XCon "Dict" [int]), (GivenEvidence, second, XCon "Dict" [bool])] } in do { term <- (A.right H.show (resolveDictionary ds Map.empty evidence (XCon "Dict" [bool]))); (A.assert (H.eq term (XVarTerm second)) "selected the wrong same-class dictionary") }))) })]

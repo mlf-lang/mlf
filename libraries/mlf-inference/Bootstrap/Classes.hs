@@ -15,6 +15,7 @@ import qualified Bootstrap.ClassDemand as Q
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Dependency as Dependency
 import qualified Bootstrap.Desugar as Desugar
+import qualified Bootstrap.Evidence as Evidence
 import Bootstrap.Fresh
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
@@ -379,7 +380,10 @@ instanceVariables :: SInstanceDecl -> [(String, Kind)]
 instanceVariables (SInstanceDecl vs _ _ _ _) = vs
 
 instanceContext :: SInstanceDecl -> [SPredicate]
-instanceContext (SInstanceDecl _ ps _ _ _) = ps
+instanceContext (SInstanceDecl _ ps _ _ _) = Surface.realContext ps
+
+instanceVia :: SInstanceDecl -> Maybe SType
+instanceVia (SInstanceDecl _ ps _ _ _) = Surface.viaType ps
 
 instanceClass :: SInstanceDecl -> String
 instanceClass (SInstanceDecl _ _ c _ _) = c
@@ -453,12 +457,18 @@ dictionary infos pred = case pred of
 -- instead gets the graph's structural binder order. For covered bottom
 -- binders in monotypes this is first occurrence, premises before head.
 -- Order only the generated superclass ABI, never the source or import.
+superclassBinders :: [(String, Maybe Kind)] -> [SPredicate] -> String -> [SType] -> [(String, Maybe Kind)]
+superclassBinders vars ctx cls args = case vars of
+  _ : _ : _ ->
+    let byName = M.fromList compareString (map (\p -> (fst p, p)) vars)
+        names = K.freeSTypeNamesInOrder (SQualified ctx (SCon cls args))
+     in mapMaybe (\v -> M.lookup compareString v byName) names
+  _ -> vars
+
 superclassDictionary :: Map String Info -> SPredicate -> Either String SType
 superclassDictionary infos pred = case pred of
   SQuantifiedPredicate vars@(_ : _ : _) ctx cls args -> do
-    let byName = M.fromList compareString (map (\p -> (fst p, p)) vars)
-        names = K.freeSTypeNamesInOrder (SQualified ctx (SCon cls args))
-        ordered = mapMaybe (\v -> M.lookup compareString v byName) names
+    let ordered = superclassBinders vars ctx cls args
     ensure (length ordered == length vars) "invalid quantified superclass binder coverage"
     dictionary infos (SQuantifiedPredicate ordered ctx cls args)
   _ -> dictionary infos pred
@@ -2173,7 +2183,8 @@ prepareClassesInScopeWith scopeOf deps localFlags newtypes bodyOpt signature con
                 (wantedIn generation (Just (InstanceScope (V.fromInt offset))) available)
                 (case instanceIndices of Nothing -> Nothing; Just _ -> Dependency.lookupInstanceScope wantedScopes offset)
             definition (offset, ((name, inst), available)) inferred =
-              instanceDefinition
+              instanceDefinitionWithNewtypes
+                newtypes
                 (Dependency.withScopeContext (methodContext inferred) wantedScopes)
                 ds
                 infos
@@ -2195,6 +2206,7 @@ prepareClassesInScopeWith scopeOf deps localFlags newtypes bodyOpt signature con
             deferred = case generation of
               Nothing -> IM.empty
               Just table -> IM.fromList (mapMaybe (pending table) localInstancesWithScopes)
+        freshLift (checkViaCycles newtypes ds classes (\name -> M.member compareString name externalSchemes) (map snd instancesWithScopes))
         definitions <- mapM (\entry -> definition entry IM.empty) localInstancesWithScopes
         let bindings =
               map
@@ -3577,56 +3589,70 @@ instanceDefinition ::
   SInstanceDecl ->
   WantedScope ->
   Fresh (String, SAnnotation, SExpr)
-instanceDefinition valueScopes ds infos methodEnv name inst available =
+instanceDefinition = instanceDefinitionWithNewtypes S.empty
+
+instanceDefinitionWithNewtypes ::
+  Set String ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Map String (String, [String]) ->
+  String ->
+  SInstanceDecl ->
+  WantedScope ->
+  Fresh (String, SAnnotation, SExpr)
+instanceDefinitionWithNewtypes newtypes valueScopes ds infos methodEnv name inst available =
   do
     boundValueShared6 <- freshLift (lookupInfo infos (instanceClass inst))
     case boundValueShared6 of
-      Info declaration _ ctor _ _ ->
+      Info declaration dict ctor _ _ ->
         do
           givenNames <- mapFreshStrict (\_ -> freshName "givenDictionary") (instanceContext inst)
           let candidates = addGivens givenNames available
-          methodBodies <-
-            mapFreshStrict
-              ( \(method, methodType) ->
-                  do
-                    original <-
-                      freshLift
-                        ( case lookup eqString method (instanceMethods inst) of
-                            Nothing -> Left ("missing instance method: " ++ method)
-                            Just e -> Right e
-                        )
-                    expected <-
-                      instantiateMethod
-                        ( M.fromList
-                            compareString
-                            (zip (map fst (classParameters declaration)) (instanceHead inst))
-                        )
-                        methodType
-                    translatedType <- freshLift (methodEvidenceTypeIn infos expected)
-                    segments <- freshLift (methodEvidenceSegments expected translatedType)
-                    lowerSignedBodySegmentsWithTypeScope
-                      (M.fromList compareString (instanceVariables inst))
-                      (Dependency.nestedScopes valueScopes)
-                      ds
-                      infos
-                      candidates
-                      methodEnv
-                      original
-                      segments
-              )
-              (classMethods declaration)
           let classSubst =
                 M.fromList
                   compareString
                   (zip (map fst (classParameters declaration)) (instanceHead inst))
-          superBodies <-
+          methodBodies <- case instanceVia inst of
+            Just _ -> freshPure []
+            Nothing ->
+              mapFreshStrict
+                ( \(method, methodType) ->
+                    do
+                      original <-
+                        freshLift
+                          ( case lookup eqString method (instanceMethods inst) of
+                              Nothing -> Left ("missing instance method: " ++ method)
+                              Just e -> Right e
+                          )
+                      expected <-
+                        instantiateMethod
+                          classSubst
+                          methodType
+                      translatedType <- freshLift (methodEvidenceTypeIn infos expected)
+                      segments <- freshLift (methodEvidenceSegments expected translatedType)
+                      lowerSignedBodySegmentsWithTypeScope
+                        (M.fromList compareString (instanceVariables inst))
+                        (Dependency.nestedScopes valueScopes)
+                        ds
+                        infos
+                        candidates
+                        methodEnv
+                        original
+                        segments
+                )
+                (classMethods declaration)
+          supers <-
             mapFreshStrict
               ( \sup -> case sup of
                   SPredicate c _ -> do
                     boundValueShared5 <- freshLift (lookupInfo infos c)
                     case boundValueShared5 of
                       Info _ dict _ _ _ ->
-                        freshPure (withGivenScope candidates (wantedHole candidates dict))
+                        do
+                          let body = withGivenScope candidates (wantedHole candidates dict)
+                          ty <- freshLift (superclassDictionary infos (Surface.substSPredBasic classSubst sup))
+                          freshPure (body, ty)
                   SQuantifiedPredicate qVars qCtx headCls headArgs -> do
                     solved <- freshLift (quantifiedSolvedVars qVars)
                     let baseForbidden =
@@ -3671,9 +3697,10 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
                     -- Keep the entire implication on the hole. Evidence owns
                     -- both introduction and the budget of its premise closure.
                     let hole = wantedHole candidates quantifiedClassToken
-                    freshPure (withGivenScope candidates (SChecked witnessType hole))
+                    freshPure (withGivenScope candidates (SChecked witnessType hole), witnessType)
               )
               (superclasses declaration)
+          let superBodies = map fst supers
           contextTypes <- freshLift (traverseEither (dictionary infos) (instanceContext inst))
           resultType <-
             freshLift (dictionary infos (SPredicate (instanceClass inst) (instanceHead inst)))
@@ -3681,12 +3708,656 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
                 quantify
                   (instanceVariables inst)
                   (foldlStrict (\rest arg -> SArrow arg rest) resultType (reverse contextTypes))
-          let rhs =
-                foldlStrict
-                  (\b n -> SLam n Nothing b)
-                  (foldlStrict SApp (SConstructor ctor) (append superBodies methodBodies))
-                  (reverse givenNames)
+          body <- case instanceVia inst of
+            Nothing ->
+              freshPure (foldlStrict SApp (SConstructor ctor) (append superBodies methodBodies))
+            Just via -> do
+              -- Reuse the very same instantiated witnesses, including the
+              -- post-substitution order of quantified superclass binders.
+              helper <- viaHelper newtypes ds infos declaration dict ctor inst via resultType (map snd supers)
+              let evidence = withGivenScope candidates (wantedHole candidates dict)
+              freshPure (foldlStrict SApp helper (evidence : superBodies))
+          let rhs = foldlStrict (\b n -> SLam n Nothing b) body (reverse givenNames)
           freshPure (name, SAnnotation [] ty, rhs)
+
+-- A rule records its root given, the physical path to the head and the
+-- binders and premises introduced at each step. Ordinary steps introduce
+-- neither. Flattening the head alone would lose where to apply arguments.
+data ViaRule = ViaRule Int SPredicate [(Int, [String], [SPredicate])] [(String, Maybe Kind)] [SPredicate] SPredicate
+
+-- A quantified field is a function. Its arguments are proofs in the
+-- caller's scope. Only a selection from one of the witness's own givens
+-- forces that argument, with the requested suffix of projections.
+-- Keep the selected callee live while its requests pass back to the
+-- lexical caller. Its frame may already have left the expansion stack.
+data ViaRequest = ViaRequest String SPredicate [Int] (Maybe (String, Int))
+
+-- All branches spend from the same budget, including failed alternatives,
+-- returned arguments, quantified proofs and later roots in the worklist.
+data ViaCheck a = ViaCheck (Int -> Either String (a, Int))
+
+runViaCheck :: forall a. ViaCheck a -> Int -> Either String (a, Int)
+runViaCheck (ViaCheck action) = action
+
+viaPure :: forall a. a -> ViaCheck a
+viaPure x = ViaCheck (\fuel -> Right (x, fuel))
+
+viaBind :: forall a b. ViaCheck a -> (a -> ViaCheck b) -> ViaCheck b
+viaBind action next =
+  ViaCheck
+    ( \fuel -> do
+        (value, left) <- runViaCheck action fuel
+        runViaCheck (next value) left
+    )
+
+instance Functor ViaCheck where
+  fmap f m = viaBind m (\x -> viaPure (f x))
+
+instance Applicative ViaCheck where
+  pure = viaPure
+  (<*>) f x = viaBind f (\g -> fmap g x)
+
+instance Monad ViaCheck where
+  (>>=) = viaBind
+
+viaFailure :: forall a. String -> ViaCheck a
+viaFailure message = ViaCheck (\_ -> Left message)
+
+viaLimit :: String
+viaLimit = "deriving via dictionary check exceeded evidence size/work limit"
+
+viaVolume :: Int -> Map String SType -> ActiveTypeWork -> Either String Int
+viaVolume limit subst batch =
+  Surface.expandedVolume
+    viaLimit
+    limit
+    subst
+    ( case batch of
+        ActiveTypes ts -> Surface.ExpandedTypes ts
+        ActivePredicates ps -> Surface.ExpandedPredicates ps
+    )
+
+viaTypeSize :: Int -> Map String SType -> [SType] -> Either String Int
+viaTypeSize limit s ts = viaVolume limit s (ActiveTypes ts)
+
+viaCharge :: (Int -> Either String Int) -> ViaCheck Int
+viaCharge measure =
+  ViaCheck
+    ( \fuel -> do
+        size <- measure (if fuel < Evidence.maxEvidenceNodes then fuel else Evidence.maxEvidenceNodes)
+        let left = fuel - size
+        seq left (Right (size, left))
+    )
+
+viaTypes :: Map String SType -> [SType] -> ViaCheck Int
+viaTypes s ts = viaCharge (\limit -> viaTypeSize limit s ts)
+
+viaPredicate :: Map String SType -> SPredicate -> ViaCheck Int
+viaPredicate s p = viaCharge (\limit -> viaVolume limit s (ActivePredicates [p]))
+
+viaSubstitute :: Map String SType -> SPredicate -> ViaCheck SPredicate
+viaSubstitute s p = do
+  viaPredicate s p
+  pure (Surface.substSPredBasic s p)
+
+viaSame :: SPredicate -> SPredicate -> ViaCheck Bool
+viaSame a b = do
+  viaPredicate M.empty a
+  viaPredicate M.empty b
+  pure (Surface.eqSPredBasic a b)
+
+viaFind :: forall a. (a -> ViaCheck Bool) -> [a] -> ViaCheck (Maybe a)
+viaFind test xs = case xs of
+  [] -> pure Nothing
+  x : more -> do
+    ok <- test x
+    if ok then pure (Just x) else viaFind test more
+
+-- As in Evidence.contextArgumentsUsing, keep a private substitution on
+-- each side. A name in a replacement belongs to the caller. Matching a
+-- partially substituted predicate would accidentally bind it again.
+viaCompleteContext :: [SPredicate] -> (String -> [SInstanceDecl]) -> SInstanceDecl -> Map String SType -> ViaCheck (Map String SType)
+viaCompleteContext givens instances def initial =
+  let determined s t = all (\v -> M.member compareString v s) (freeTypeRaw t)
+      apply s ts = do
+        viaTypes s ts
+        pure (map (Surface.substSTypeBasic s) ts)
+      -- A variable head may absorb a prefix of the opposite spine.
+      compatible a b = case (a, b) of
+        (STVar _, _) -> True
+        (_, STVar _) -> True
+        (STypeApp f x, STypeApp g y) -> compatible f g && compatible x y
+        (SCon c _, SCon d _) -> eqString c d
+        _ -> False
+      possible xs ys = do
+        viaTypes M.empty xs
+        viaTypes M.empty ys
+        pure (eqList compatible (map Surface.viaSpine xs) (map Surface.viaSpine ys))
+      matchColumns known patterns actual = do
+        viaTypes M.empty patterns
+        viaTypes M.empty (M.elems known)
+        viaTypes M.empty actual
+        let spine = Surface.viaSpine
+        case Surface.matchHeadTypes (M.map spine known) (map spine patterns) (map spine actual) of
+          Nothing -> pure Nothing
+          Just result -> do
+            viaTypes M.empty (M.elems result)
+            pure (Just (M.map (Surface.substSTypeBasic M.empty) result))
+      columns known patterns s terms = do
+        let pairs = filter (\(_, t) -> determined s t) (zip patterns terms)
+        actual <- apply s (map snd pairs)
+        matchColumns known (map fst pairs) actual
+      candidate args known target rows inst =
+        let head = instanceHead inst
+            refine s result actual = do
+              left <- columns s head result args
+              case left of
+                Nothing -> pure rows
+                Just more -> do
+                  expanded <- apply more head
+                  ok <- possible expanded actual
+                  if not ok
+                    then pure rows
+                    else do
+                      right <- columns result args more head
+                      case right of
+                        Nothing -> pure rows
+                        Just proposal ->
+                          if M.size proposal > M.size result
+                            then do
+                              next <- apply proposal args
+                              refine more proposal next
+                            else pure ((inst, more, proposal) : rows)
+         in do
+              ok <- possible head target
+              if ok then refine M.empty known target else pure rows
+      -- Keep only equal bindings present in every proposal, including
+      -- partial proposals. An ambiguous column stays unknown.
+      common known kept option = do
+        let retain acc (v, t) =
+              if M.member compareString v known
+                then pure acc
+                else case M.lookup compareString v option of
+                  Nothing -> pure acc
+                  Just u -> do
+                    viaTypes M.empty [t]
+                    viaTypes M.empty [u]
+                    pure (if Surface.eqSTypeBasic t u then M.insert compareString v t acc else acc)
+        foldM retain known (M.toList kept)
+      improve depth parent known predicate = case predicate of
+        SQuantifiedPredicate _ _ _ _ -> pure known
+        SPredicate cls args -> do
+          size <- viaPredicate known predicate
+          if all (determined known) args
+            then pure known
+            else do
+              target <- apply known args
+              let propose options p = case p of
+                    SPredicate name terms ->
+                      if eqString cls name
+                        then do
+                          viaPredicate M.empty p
+                          result <- matchColumns known args terms
+                          pure (case result of Nothing -> options; Just more -> more : options)
+                        else pure options
+                    _ -> pure options
+              seeds <- foldM propose [] givens
+              rows <- foldM (candidate args known target) [] (instances cls)
+              let recover options (inst, s, result) =
+                    if all (determined s) (instanceHead inst)
+                      then do
+                        terms <- apply s (instanceHead inst)
+                        propose options (SPredicate cls terms)
+                      else
+                        if M.size result > M.size known
+                          then pure (result : options)
+                          else
+                            if null (instanceContext inst) || length rows /= 1
+                              then pure options
+                              else do
+                                let next = if size < parent then depth else addInt depth 1
+                                if next > Evidence.maxResolutionDepth
+                                  then viaFailure viaLimit
+                                  else do
+                                    solved <- close next size inst s
+                                    more <- columns known args solved (instanceHead inst)
+                                    case more of
+                                      Just proposal -> if M.size proposal > M.size known then pure (proposal : options) else pure options
+                                      Nothing -> pure options
+              options <- foldM recover seeds rows
+              case options of
+                [] -> pure known
+                x : xs -> foldM (common known) x xs
+      close depth parent inst known =
+        if viaComplete inst known
+          then pure known
+          else do
+            next <- foldM (improve depth parent) known (instanceContext inst)
+            if M.size next > M.size known then close depth parent inst next else pure known
+   in close 0 0 def initial
+
+viaComplete :: SInstanceDecl -> Map String SType -> Bool
+viaComplete def s = all (\(v, _) -> M.member compareString v s) (instanceVariables def)
+
+data ViaSlot = ViaSlot Int String [(SType, SType)] [([ViaRequest] -> [ViaSlot] -> ViaCheck [ViaInput])]
+
+data ViaInput = ViaInput SPredicate [ViaSlot]
+
+-- The tail runs with the fuel left by the consumer of this item.
+data ViaStream = ViaEnd | ViaItem ViaRule (ViaCheck ViaStream)
+
+-- A via adapter must inspect its representation dictionary. Follow the
+-- selected evidence in each definition's own scope after overlap checking.
+checkViaCycles :: Set String -> DataEnv -> [SClassDecl] -> (String -> Bool) -> [((String, SInstanceDecl), [(EvidenceRole, String)])] -> Either String ()
+checkViaCycles = checkViaCyclesWithFuel Evidence.evidenceFuel
+
+checkViaCyclesWithFuel :: Int -> Set String -> DataEnv -> [SClassDecl] -> (String -> Bool) -> [((String, SInstanceDecl), [(EvidenceRole, String)])] -> Either String ()
+checkViaCyclesWithFuel fuel _ _ classes imported scoped =
+  let classMap = M.fromList compareString (map (\d -> (className d, d)) classes)
+      normalize predicate = do
+        viaPredicate M.empty predicate
+        let spine p = case p of
+              SPredicate c args -> SPredicate c (map Surface.viaSpine args)
+              SQuantifiedPredicate vs ctx c args -> SQuantifiedPredicate vs (map spine ctx) c (map Surface.viaSpine args)
+        pure (spine predicate)
+      superSlots predicate = case predicate of
+        SQuantifiedPredicate _ _ _ _ -> (M.empty, [])
+        SPredicate cls args -> case M.lookup compareString cls classMap of
+          Nothing -> (M.empty, [])
+          Just declaration ->
+            let params = map fst (classParameters declaration)
+             in (M.fromList compareString (zip params args), superclasses declaration)
+      -- Reserved names distinguish rule variables, rigid witness skolems
+      -- and caller variables, even when two selectors bind the same name.
+      open prefix offset vars ctx cls args = do
+        let vs = superclassBinders vars ctx cls args
+            fresh = mapIndexed (\i (_, k) -> (prefix ++ showInt (offset + i), k)) vs
+            s = M.fromList compareString (zip (map fst vs) (map (\(v, _) -> STVar v) fresh))
+        ps <- mapM (viaSubstitute s) ctx
+        body <- viaSubstitute s (SPredicate cls args)
+        pure (fresh, ps, body)
+      project (ViaRule j source path vars prems _) (i, predicate) = case predicate of
+        SPredicate _ _ -> pure (ViaRule j source ((i, [], []) : path) vars prems predicate)
+        SQuantifiedPredicate vs ctx cls args -> do
+          (fresh, ps, body) <- open "$viaRule$" (length vars) vs ctx cls args
+          pure (ViaRule j source ((i, map fst fresh, ps) : path) (append vars fresh) (append prems ps) body)
+      ordinary (ViaRule _ _ _ vars _ _) = null vars
+      scheme (ViaRule _ _ _ vars prems p) = case p of
+        SPredicate cls args -> normalize (SQuantifiedPredicate vars prems cls args)
+        SQuantifiedPredicate _ _ _ _ -> pure p
+      -- Admit direct givens first. Keep raw siblings at the front and
+      -- enqueue the new proof's selectors at the back. No substitution
+      -- for the next slot takes place until the consumer asks for it.
+      -- As in expandRootRules, each quantified root starts a fresh FIFO
+      -- with the remaining rule budget and the same per-given history.
+      closure quantified roots =
+        let step budget seen seeds ready pending later =
+              if budget <= 0
+                then pure ViaEnd
+                else case seeds of
+                  rule : rest -> admit budget seen rule rest ready pending later
+                  [] -> case ready of
+                    [] -> case pending of
+                      [] -> case later of
+                        [] -> pure ViaEnd
+                        root : more -> step budget seen [root] [] [] more
+                      _ -> step budget seen [] (reverse pending) [] later
+                    (_, _, _, []) : rest -> step budget seen [] rest pending later
+                    (rule, subst, i, raw : siblings) : rest -> do
+                      p <- viaSubstitute subst raw
+                      child <- project rule (i, p)
+                      let queue = (rule, subst, i + 1, siblings) : rest
+                      admit budget seen child [] queue pending later
+            admit budget seen rule@(ViaRule j _ _ _ _ p) seeds ready pending later = do
+              key <- scheme rule
+              prior <- viaFind (\(k, q) -> if j == k then viaSame key q else pure False) seen
+              if isJust prior
+                then step budget seen seeds ready pending later
+                else do
+                  let next = if quantified then budget - 1 else budget
+                      queue =
+                        if quantified || ordinary rule
+                          then case superSlots p of
+                            (_, []) -> pending
+                            (s, ps) -> (rule, s, 0, ps) : pending
+                          else pending
+                      more = step next ((j, key) : seen) seeds ready queue later
+                  pure (ViaItem rule more)
+         in if quantified
+              then step Evidence.maxClosureSteps [] [] [] [] roots
+              else step Evidence.maxClosureSteps [] roots [] [] []
+      -- Only a complete miss may use the accumulated ordinary proofs for
+      -- instance selection or try the collected quantified roots.
+      findPath test givens roots stream = do
+        item <- stream
+        case item of
+          ViaEnd -> pure (Nothing, reverse givens, reverse roots)
+          ViaItem rule@(ViaRule _ _ _ _ _ p) more -> do
+            hit <- test rule
+            if hit
+              then pure (Just rule, [], [])
+              else
+                if ordinary rule
+                  then findPath test (p : givens) roots more
+                  else findPath test givens (rule : roots) more
+      -- One-way matching allows substitution only for the fresh binders.
+      -- The outer instance variables stay rigid.
+      matchRule goal rule@(ViaRule _ _ _ vars _ p) = case (p, goal) of
+        (SPredicate c ps, SPredicate d ts) ->
+          if eqString c d
+            then do
+              viaPredicate M.empty p
+              viaPredicate M.empty goal
+              case Surface.matchViaHead ps ts of
+                Just s ->
+                  let flexible v = elem eqString v (map fst vars)
+                      rigid (v, t) = flexible v || Surface.eqSTypeBasic (STVar v) t
+                      complete = all (\(v, _) -> M.member compareString v s) vars
+                   in pure (if complete && all rigid (M.toList s) then Just (rule, s) else Nothing)
+                Nothing -> pure Nothing
+            else pure Nothing
+        _ -> pure Nothing
+      cyclic inst = viaFailure ("cyclic deriving via dictionary for " ++ instanceClass inst)
+      goalSize predicate = case predicate of
+        SPredicate _ args -> 1 + sumCounts (map typeSize args)
+        SQuantifiedPredicate _ _ _ _ -> 1
+      indices fields = map (\(ViaSlot i _ _ _) -> i) fields
+      collect _ source fields = pure [ViaInput source fields]
+      visit stack path actual row@((name, inst), _) fields supply =
+        -- A generic expansion repeats even if its type arguments grow.
+        if any (\(n, slots) -> eqString n name && eqList eqInt slots (indices fields)) stack
+          then cyclic inst
+          else expand stack path actual row fields supply
+      expand stack path actual ((name, inst), available) fields supply = do
+        let visible n = any (\entry -> case entry of (InstanceEvidence, key) -> eqString n key; _ -> False) available
+            candidates cls = filter (\((n, def), _) -> eqString cls (instanceClass def) && visible n && (not (imported name) || imported n)) scoped
+            -- A witness's local assumptions precede the instance context.
+            -- They are indexed separately and cannot escape this body.
+            environment current locals =
+              let ctx = append (map fst locals) (instanceContext inst)
+                  seeds = mapIndexed (\j p -> ViaRule j p [] [] [] p) ctx
+                  findGiven quantified key =
+                    let matches rule@(ViaRule _ _ _ _ _ p) =
+                          if ordinary rule
+                            then if quantified then pure False else normalize p >>= viaSame key
+                            else if quantified then scheme rule >>= viaSame key else pure False
+                     in findPath matches [] [] (closure False seeds)
+                  -- Resolution and tentative premise search must agree on
+                  -- all arguments, including those absent from the head.
+                  select givens goal = case goal of
+                    SQuantifiedPredicate _ _ _ _ -> pure Nothing
+                    SPredicate cls args ->
+                      let try rows = case rows of
+                            [] -> pure Nothing
+                            row@((_, def), _) : rest -> do
+                              viaPredicate M.empty goal
+                              viaTypes M.empty (instanceHead def)
+                              case Surface.matchViaHead (instanceHead def) args of
+                                Nothing -> try rest
+                                Just known ->
+                                  if viaComplete def known
+                                    then pure (Just (row, known))
+                                    else do
+                                      let instances c = map (\((_, d), _) -> d) (candidates c)
+                                      viaTypes M.empty (M.elems known)
+                                      solved <- viaCompleteContext givens instances def known
+                                      if viaComplete def solved then pure (Just (row, solved)) else try rest
+                       in try (candidates cls)
+                  -- Match Evidence's fallback when a rule matches the head
+                  -- but a premise is unavailable. This only checks existence;
+                  -- it does not force any dictionary field.
+                  proveAll facts steps seen s ps = case ps of
+                    [] -> pure (steps, True)
+                    p : more -> do
+                      goal <- viaSubstitute s p
+                      (left, ok) <- prove facts steps seen goal
+                      if ok then proveAll facts left seen s more else pure (left, False)
+                  prove facts@(givens, rules) steps seen p =
+                    if steps <= 0 || length seen >= Evidence.maxResolutionDepth
+                      then pure (steps, False)
+                      else do
+                        key <- normalize p
+                        prior <- viaFind (viaSame key) seen
+                        if isJust prior
+                          then pure (steps, False)
+                          else do
+                            found <- viaFind (\q -> normalize q >>= viaSame key) givens
+                            if isJust found
+                              then pure (steps - 1, True)
+                              else do
+                                let next = key : seen
+                                (left, choice) <- choose facts (steps - 1) next p rules
+                                case choice of
+                                  Just _ -> pure (left, True)
+                                  Nothing -> do
+                                    selected <- select givens p
+                                    case selected of
+                                      Nothing -> pure (left, False)
+                                      Just (((_, def), _), s) -> proveAll facts left next s (instanceContext def)
+                  choose facts steps seen goal options =
+                    if steps <= 0
+                      then pure (0, Nothing)
+                      else do
+                        item <- options
+                        case item of
+                          ViaEnd -> pure (steps, Nothing)
+                          ViaItem rule@(ViaRule _ _ _ _ prems _) more -> do
+                            matched <- matchRule goal rule
+                            case matched of
+                              Nothing -> choose facts steps seen goal more
+                              Just (_, s) -> do
+                                (left, ok) <- proveAll facts steps seen s prems
+                                if ok then pure (left, matched) else choose facts left seen goal more
+                  -- Store the caller's lexical proof of each instantiated
+                  -- premise, not a skolemized goal in the supplier's scope.
+                  demand active slots (ViaRule j source steps _ _ _, s) = do
+                    let build (i, vars, ps) = do
+                          let formal = map STVar vars
+                              proof p pending rest = do
+                                goal <- viaSubstitute s p
+                                resolve pending goal rest
+                          viaTypes s formal
+                          let ts = map (Surface.substSTypeBasic s) formal
+                          viaTypes current ts
+                          pure (ViaSlot i (if null vars then "" else name) (zip ts (map (Surface.substSTypeBasic current) ts)) (map proof ps))
+                    pathSlots <- mapM build (reverse steps)
+                    let projections = append pathSlots slots
+                    case lookup eqInt j (mapIndexed (\k pair -> (k, snd pair)) locals) of
+                      Just argument -> argument active projections
+                      Nothing -> supply active source projections
+                  resolve active goal slots = case goal of
+                    SQuantifiedPredicate _ _ _ _ -> viaFailure "invalid deriving via superclass projection"
+                    SPredicate _ _ -> resolveOrdinary active goal slots
+                  resolveOrdinary active goal slots = do
+                    key <- viaSubstitute current goal >>= normalize
+                    let fieldsHere = indices slots
+                        repeats (ViaRequest n p rest _) = if eqString name n && eqList eqInt fieldsHere rest then viaSame key p else pure False
+                        requests callee = ViaRequest name key fieldsHere callee : active
+                        -- A returned given may reuse a polymorphic adapter
+                        -- at a different type. Charge non-decreasing reentries
+                        -- to the resolution depth budget for this supplier and
+                        -- path. Strict descent is bounded by the goal size.
+                        grows callee size (ViaRequest _ _ rest selected) = case selected of
+                          Just (previous, old) -> eqString previous callee && eqList eqInt fieldsHere rest && size >= old
+                          Nothing -> False
+                    prior <- viaFind repeats active
+                    if isJust prior
+                      then cyclic inst
+                      else do
+                        normalized <- normalize goal
+                        (found, givens, roots) <- findGiven False normalized
+                        case found of
+                          Just rule -> demand (requests Nothing) slots (rule, M.empty)
+                          Nothing -> do
+                            let rules = closure True roots
+                            (_, proof) <- choose (givens, rules) Evidence.maxSearchSteps [normalized] goal rules
+                            case proof of
+                              Just pair -> demand (requests Nothing) slots pair
+                              Nothing -> do
+                                selected <- select givens goal
+                                case selected of
+                                  Nothing -> pure []
+                                  Just (row@((callee, _), _), s) -> do
+                                    viaTypes current (M.elems s)
+                                    viaPredicate M.empty key
+                                    let arguments = M.map (Surface.substSTypeBasic current) s
+                                        pass pending source rest = do
+                                          premise <- viaSubstitute s source
+                                          resolve pending premise rest
+                                        size = goalSize key
+                                    if length (filter (grows callee size) active) >= Evidence.maxResolutionDepth
+                                      then cyclic inst
+                                      else visit ((name, indices fields) : stack) (requests (Just (callee, size))) arguments row slots pass
+               in (resolve, findGiven True)
+        let (resolveHere, witness) = environment actual []
+        -- Interfaces retain the exact via type, even for private wrappers.
+        -- Only adapters force another dictionary to reach WHNF.
+        required <- case instanceVia inst of
+          Just via ->
+            let args = append (init (instanceHead inst)) [via]
+             in resolveHere path (SPredicate (instanceClass inst) args) []
+          Nothing -> pure []
+        -- Introduce a quantified witness only for a selected physical
+        -- slot. Its skolems are rigid in resolution; only the request
+        -- identity and outgoing arguments see their actual instantiations.
+        case fields of
+          [] -> pure required
+          ViaSlot i owner arguments proofs : rest -> do
+            let headPred = SPredicate (instanceClass inst) (instanceHead inst)
+                (s, supers) = superSlots headPred
+            selected <- case drop i supers of
+              raw : _ -> viaSubstitute s raw
+              [] -> viaFailure "invalid deriving via superclass projection"
+            case selected of
+              p@(SPredicate _ _) -> fmap (append required) (resolveHere path p rest)
+              q@(SQuantifiedPredicate vs ctx cls args) -> do
+                target <- project (ViaRule 0 headPred [] [] [] headPred) (i, q) >>= scheme
+                (same, _, _) <- witness target
+                case same of
+                  -- An exact quantified projection supplies the whole
+                  -- function, before any skolem introduction.
+                  Just (ViaRule _ source ((index, _, _) : prefix) _ _ _) ->
+                    let field (k, _, _) = ViaSlot k "" [] []
+                        forwarded = ViaSlot index owner arguments proofs : rest
+                     in fmap (append required) (supply path source (append (map field (reverse prefix)) forwarded))
+                  _ -> do
+                    (fresh, ps, body) <- open "$viaSkolem$" 0 vs ctx cls args
+                    unless (length fresh == length arguments && length ps == length proofs) (viaFailure "invalid deriving via witness application")
+                    let bind m (v, t) = M.insert compareString v t m
+                        current = foldlStrict bind actual (zip (map fst fresh) (map snd arguments))
+                    let (resolveWitness, _) = environment current (zip ps proofs)
+                    fmap (append required) (resolveWitness path body rest)
+      -- A projected given can pass through several imported suppliers
+      -- before reaching a local instance. Follow all compatible heads.
+      -- The variables of the caller and callee are independent. The
+      -- existing overlap test conservatively retains undecided pairs.
+      local = filter (\((name, _), _) -> not (imported name)) scoped
+      callers (ViaInput source slots) = case source of
+        SQuantifiedPredicate _ _ _ _ -> []
+        SPredicate cls args ->
+          let left = traverseEither (headType "source:") args
+              -- Imported adapters already have their own empty seed.
+              supplies ((name, inst), _) =
+                eqString cls (instanceClass inst)
+                  && (not (null slots) || not (imported name))
+                  && case (left, traverseEither (headType "supplier:") (instanceHead inst)) of
+                    (Right xs, Right ys) -> overlap M.empty (zip xs ys)
+                    _ -> True
+           in map (\row -> (row, slots)) (filter supplies scoped)
+      seeds = map (\row -> (row, [])) (filter (\((_, inst), _) -> isJust (instanceVia inst)) scoped)
+      -- Keep the physical arm and the definition supplying a quantified
+      -- argument. Repeated expansion is bounded by the acyclic superclass
+      -- graph. The first component of each argument is in the fixed
+      -- formal scope of its owner. Actual arguments can grow across
+      -- calls but never enter this finite key.
+      slotKey (ViaSlot i owner args _) = (i, (owner, map fst args))
+      compareSlot = comparePair compareInt (comparePair compareString (compareList (Surface.compareSTypeBasic M.empty)))
+      compareRoot = comparePair compareString (compareList compareSlot)
+      check seen work = case work of
+        [] -> pure ()
+        (row@((name, inst), _), slots) : rest -> do
+          viaPredicate M.empty (SPredicate (instanceClass inst) (instanceHead inst))
+          mapM_ (\(ViaSlot _ _ args _) -> viaTypes M.empty (map fst args)) slots
+          let key = (name, map slotKey slots)
+          if S.member compareRoot key seen
+            then check seen rest
+            else do
+              inputs <- visit [] [] M.empty row slots collect
+              let more = concatMap callers inputs
+                  next = S.insert compareRoot key seen
+              seq next (check next (append more rest))
+   in if null local
+        then Right ()
+        else mapEither fst (runViaCheck (check S.empty seeds) fuel)
+
+-- Keep the adapter closed and polymorphic. Its result fixes every head
+-- variable at the call site, so the ordinary solver can fill the via hole
+-- and the *target's* superclass holes under the instance's actual givens.
+viaHelper :: Set String -> DataEnv -> Map String Info -> SClassDecl -> String -> String -> SInstanceDecl -> SType -> SType -> [SType] -> Fresh SExpr
+viaHelper newtypes (DataEnv types _ _) infos decl dict ctor inst via resultType superTypes = do
+  let args = instanceHead inst
+      viaArgs = append (init args) [via]
+      parameter = fst (last (classParameters decl))
+  (wrapper, forward) <- freshLift (Surface.viaConstructor types newtypes (last args) via)
+  dictionaryName <- freshName "viaDict"
+  superNames <- mapM (\_ -> freshName "viaSuper") superTypes
+  methods <- mapM (\_ -> freshName "viaMethod") (classMethods decl)
+  fields <- mapFreshStrict (\(name, (_, ty)) -> adaptVia infos wrapper forward parameter ty (SVar name)) (zip methods (classMethods decl))
+  -- One case forces exactly the requested representation dictionary and
+  -- shares its fields, even for a method that omits a class parameter.
+  let input = SCon dict viaArgs
+      ty = quantify (instanceVariables inst) (foldr SArrow resultType (input : superTypes))
+      pattern = SConstructorPattern ctor (append (map (\_ -> Nothing) superTypes) (map Just methods))
+      output = foldl SApp (SConstructor ctor) (append (map SVar superNames) fields)
+      body = SCase (SVar dictionaryName) [SAlternative pattern output]
+  freshPure (SChecked ty (foldr (\n b -> SLam n Nothing b) body (dictionaryName : superNames)))
+
+-- Work on the class method before substitution: only occurrences of its
+-- last parameter change. Arrow domains reverse the direction at each level.
+adaptVia :: Map String Info -> String -> Bool -> String -> SType -> SExpr -> Fresh SExpr
+adaptVia infos ctor forward parameter ty method = do
+  -- Use the same field layout as the selector. Ordinary method dictionaries
+  -- are unchanged arrow arguments. A dictionary mentioning the last class
+  -- parameter is a nested use, never evidence for the representation.
+  freshLift (ensure (not (any isCallStackPredicate (methodPredicates ty))) "deriving via does not support qualified methods with HasCallStack")
+  translated <- freshLift (methodEvidenceTypeIn infos ty)
+  let mentions t = elem eqString parameter (freeType t)
+      -- A constructor or eta-expanded function would otherwise turn bottom
+      -- into WHNF. Share the original thunk and force it only on demand.
+      strict value build = do
+        name <- freshName "viaValue"
+        body <- build (SVar name)
+        freshPure (SLet name value (SApp (SApp (SPrimitive PSeq) (SVar name)) body))
+      convert wrap t value =
+        if not (mentions t)
+          then freshPure value
+          else case t of
+            SArrow a b ->
+              strict
+                value
+                ( \fn -> do
+                    arg <- freshName "viaArg"
+                    input <- convert (not wrap) a (SVar arg)
+                    result <- convert wrap b (SApp fn input)
+                    freshPure (SLam arg Nothing result)
+                )
+            _ -> case D.collectSTypeSpine t [] of
+              (STVar n, args) ->
+                if eqString n parameter && not (any mentions args)
+                  then
+                    if wrap
+                      then strict value (\fieldValue -> freshPure (SApp (SConstructor ctor) fieldValue))
+                      else do
+                        fieldName <- freshName "viaField"
+                        freshPure (SCase value [SAlternative (SConstructorPattern ctor [Just fieldName]) (SVar fieldName)])
+                  else freshFail "deriving via does not support nested class parameters"
+              _ -> freshFail "deriving via does not support nested class parameters"
+  -- Inspect free variables before dropping the forall prefix. A method
+  -- binder may shadow a class parameter determined by a dependency.
+  if mentions ty
+    then case scheme translated of
+      (_, _, body) -> convert forward body method
+    else freshPure method
 
 data MethodPrefixStep
   = MethodPrefixForall !Flag String SType
@@ -3936,14 +4607,24 @@ validateOrigins ds infos deps config localFlags instances =
                 check origin inst
             )
             (zip origins (zip names instances))
-        (CheckedInstances, _) -> traverseEither (check InstanceOriginExternal) instances
+        -- Layout replay has only the interface method stubs. Check the
+        -- representation's kind, then lower the stubs without constructing
+        -- source adapters or requiring their owner's private constructors.
+        -- SourceInstances above retains the origin on all imported rows.
+        (CheckedInstances, _) ->
+          let stub (SInstanceDecl vs ps cls args methods) = SInstanceDecl vs (Surface.realContext ps) cls args methods
+              replay inst@(SInstanceDecl _ ps _ _ _) = do
+                let context = if isJust (Surface.viaType ps) then drop 1 ps else ps
+                ensure (not (any (compose Surface.reservedInstanceOrigin predicateClassTag) context)) "invalid interface instance origin"
+                mapEither stub (check InstanceOriginExternal inst)
+           in traverseEither replay instances
         (StrictInstances, _) -> traverseEither (check (InstanceOriginLocal False)) instances
         _ -> Left "missing source instance inventory"
 
 validateInstance :: DataEnv -> Map String Info -> SInstanceDecl -> Either String SInstanceDecl
 validateInstance ds infos = validateInstanceFrom ds infos M.empty (InstanceOriginLocal False)
 
-validateInstanceFrom ds infos deps origin inst =
+validateInstanceFrom ds infos deps origin inst@(SInstanceDecl _ rawContext _ _ _) =
   do
     ensure
       (not (any isCallStackPredicate (instanceContext inst)))
@@ -3954,7 +4635,10 @@ validateInstanceFrom ds infos deps origin inst =
         do
           unique "instance method" (map fst (instanceMethods inst))
           let required = map fst (classMethods declaration)
-          let supplied = map fst (instanceMethods inst)
+          let methods = case (origin, instanceVia inst) of
+                (InstanceOriginLocal _, Just _) -> Surface.viaMethods declaration
+                _ -> instanceMethods inst
+          let supplied = map fst methods
           ensure
             (null (Surface.without required supplied) && null (Surface.without supplied required))
             ( "instance methods do not match class "
@@ -4015,15 +4699,24 @@ validateInstanceFrom ds infos deps origin inst =
           -- Their admissibility still depends on the closure check below.
           let extra = if strict then [] else K.withoutNames contextVars (map fst headVars)
               (contextKinds, contextState) = K.allocFreshNames extra headState
+          -- Infer the representation in the head scope before defaulting. It
+          -- demands a dictionary, but is not a given or a termination premise.
+          viaPredicates <- case instanceVia inst of
+            Nothing -> Right []
+            Just via -> do
+              ensure (null (K.withoutNames (K.freeSTypeNamesInOrder via) free)) "unbound type variable in deriving via"
+              headType "" via
+              Right [SPredicate (instanceClass inst) (append (init arguments) [via])]
           vars <-
             K.finishInstanceKinds
               ds
               (infoClassKinds infos)
               (append headVars contextKinds)
               contextState
-              context
+              (append context viaPredicates)
           let scope = M.fromList compareString vars
           checkPredicate ds infos scope (SPredicate (instanceClass inst) arguments)
+          traverseEither (checkPredicate ds infos scope) viaPredicates
           traverseEither
             ( \predicate ->
                 case predicate of
@@ -4056,10 +4749,10 @@ validateInstanceFrom ds infos deps origin inst =
           Right
             ( SInstanceDecl
                 vars
-                (instanceContext inst)
+                rawContext
                 (instanceClass inst)
                 arguments
-                (instanceMethods inst)
+                methods
             )
 
 headType :: String -> SType -> Either String InstanceHead
@@ -5390,7 +6083,8 @@ planEvidenceBoundaryWithKinds outerTypeScope directLocal inLocal slots site valu
         SLet x (SSignature rhs (SAnnotation [] ty)) body ->
           planSignedLetWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) rhs ty body
         SLet x rhs body ->
-          planQualifiedLetWithKinds outerTypeScope
+          planQualifiedLetWithKinds
+            outerTypeScope
             directLocal
             (inLocal || null slots)
             inLocal
@@ -5467,7 +6161,8 @@ planEvidenceBoundaryWithKinds outerTypeScope directLocal inLocal slots site valu
                   else zipWith (\i -> member (DeclRef i)) slots definitions
            in planQualifiedRecursiveWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates refs body
         SLocalRec definitions body ->
-          planQualifiedRecursiveWithKinds outerTypeScope
+          planQualifiedRecursiveWithKinds
+            outerTypeScope
             directLocal
             inLocal
             []
@@ -5528,7 +6223,8 @@ planSignedLetUsing = planSignedLetWithKinds M.empty
 
 planSignedLetWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates ref rhs ty body = do
   left <-
-    planQualifiedWithKinds outerTypeScope
+    planQualifiedWithKinds
+      outerTypeScope
       directLocal
       inLocal
       site
@@ -5540,7 +6236,8 @@ planSignedLetWithKinds outerTypeScope directLocal inLocal site valueScopes ds in
       (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates)
       (SSignature rhs (SAnnotation [] ty))
   right <-
-    planQualifiedWithKinds outerTypeScope
+    planQualifiedWithKinds
+      outerTypeScope
       directLocal
       inLocal
       site
@@ -5573,7 +6270,8 @@ planQualifiedLetWithKinds outerTypeScope directLocal rhsLocal bodyLocal site val
   do
     frame <- qualifiedId
     left <-
-      planQualifiedWithKinds outerTypeScope
+      planQualifiedWithKinds
+        outerTypeScope
         directLocal
         rhsLocal
         site
@@ -5586,7 +6284,8 @@ planQualifiedLetWithKinds outerTypeScope directLocal rhsLocal bodyLocal site val
         rhs
     let explicit = sourceDeclaredClasses Nothing rhs
         continue binding =
-          planQualifiedWithKinds outerTypeScope
+          planQualifiedWithKinds
+            outerTypeScope
             directLocal
             bodyLocal
             site
@@ -5682,7 +6381,8 @@ planQualifiedSignedWithKinds outerTypeScope directLocal site valueScopes ds info
   case expression of
     -- Reset copied definition scope before installing its own explicit givens.
     SSourceDefinition body ->
-      planQualifiedSignedWithKinds M.empty
+      planQualifiedSignedWithKinds
+        M.empty
         directLocal
         site
         valueScopes
@@ -5694,7 +6394,8 @@ planQualifiedSignedWithKinds outerTypeScope directLocal site valueScopes ds info
         body
         ty
     SCallSite name location body ->
-      planQualifiedSignedWithKinds outerTypeScope
+      planQualifiedSignedWithKinds
+        outerTypeScope
         directLocal
         (Just (name, location))
         valueScopes
@@ -5798,7 +6499,8 @@ planQualifiedRecursiveWithKinds outerTypeScope directLocal inLocal slots site va
               mapFreshStrict
                 ( \(n, node, rhs) -> do
                     result <-
-                      planQualifiedWithKinds outerTypeScope
+                      planQualifiedWithKinds
+                        outerTypeScope
                         directLocal
                         rhsLocal
                         site
@@ -5835,7 +6537,8 @@ planQualifiedRecursiveWithKinds outerTypeScope directLocal inLocal slots site va
                 CheckRecursive (SAnnotation [] ty) -> do
                   translated <- freshLift (translateLocalSchemeIn ds infos outerTypeScope ty)
                   result <-
-                    planQualifiedSignedWithKinds outerTypeScope
+                    planQualifiedSignedWithKinds
+                      outerTypeScope
                       directLocal
                       site
                       (Dependency.nestedScopes valueScopes)
