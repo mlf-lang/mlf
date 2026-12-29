@@ -776,7 +776,8 @@ function verifyRoutineParallel(value) {
       'cmp() { :; }',
       'sha256sum() { :; }',
       'nm() { printf "mlf.parts.a t 0\\nmlf.parts.b t 0\\nmlf.parts.c t 0\\n"; }',
-      'awk() { return 0; }',
+      // Drain nm's output so pipefail cannot turn an early reader exit into SIGPIPE.
+      'awk() { while IFS= read -r _; do :; done; }',
       'test() { return 0; }',
     ].join('\n');
     const options={cwd:root,env:{MLF_CI_BACKEND:'mlf-ncg'},commands:['python3'],
