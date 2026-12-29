@@ -10299,8 +10299,167 @@ wave3OptimizeChecks = do
   check "W3 spineCanSpecialize False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecialize spSelf spSelfVal spSelfSpine)
   check "W3 spineCanSpecializeWith False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecializeWith IS.empty spSelf spSelfVal spSelfSpine)
 
+localSlotChecks :: IO ()
+localSlotChecks = do
+  let optimize = O.compactLocalCalls IS.empty
+      fun ns t = foldr (lamE . name) t ns
+      call = IR.mkApp (var 20)
+      pack = IR.mkApp (IR.CCon "Row")
+      wrap entry = fun [1, 2, 3, 4] entry
+      local f b = wrap (letE (name 20) f b)
+      recur f b = wrap (letRecE [(name 20, f)] b)
+      exact label expected input = do
+        let result = optimize input
+        check label True (O.sameStableInput expected result)
+        check (label ++ " free identifiers") (IS.toList (O.coreFreeIdsStrict input)) (IS.toList (O.coreFreeIdsStrict result))
+        check (label ++ " stable on a second visit") True (O.sameStableInput result (optimize result))
+      same label t = exact ("reject " ++ label) t t
+      pair = fun [21, 22] (pack [var 22, var 21])
+      first = call [var 1, var 1]
+      second = call [var 2, var 2]
+      latter = call [var 2, var 3]
+      worker args = fun [21, 22, 23] (pack [var 22, call args])
+      args = [var 21, var 22, prim T.PSubInt [var 23, intLit 1]]
+      entry = call [var 1, var 1, var 2]
+  exact
+    "intersect independent entries"
+    (local (fun [21] (pack [var 21, var 21])) (pack [call [var 1], call [var 2]]))
+    (local pair (pack [first, second]))
+  exact
+    "independent third column"
+    (local (fun [21, 23] (pack [var 21, var 21, var 23])) (pack [call [var 1, var 1], call [var 2, var 3]]))
+    (local (fun [21, 22, 23] (pack (map var [21, 22, 23]))) (pack [call (map var [1, 1, 1]), call (map var [2, 2, 3])]))
+  exact
+    "preserve changing suffix and recursion"
+    (recur (fun [21, 23] (pack [var 21, call [var 21, last args]])) (call [var 1, var 2]))
+    (recur (worker args) entry)
+  exact
+    "delete a pointer slot without combining actions"
+    (local (fun [21] (prim T.PIOBind [var 21, lamE (name 23) (var 21)])) (pack [call [var 1], call [var 2]]))
+    (local (fun [21, 22] (prim T.PIOBind [var 21, lamE (name 23) (var 22)])) (pack [first, second]))
+  same "same spelling distinct variables" (local pair latter)
+  same "one conflicting entry" (local pair (pack [first, latter]))
+  same "PAP" (local pair (pack [first, call [var 1]]))
+  same "escape" (local pair (pack [first, var 20]))
+  same "overapplication" (local pair entry)
+  same "unproven expressions" (local pair (call [intLit 1, intLit 1]))
+  same "non-pointer slot" (local (IR.CLam (name 21) IR.RepInt (fun [22] (var 22))) first)
+  same "public binding" (letE (name 20) pair first)
+  same "mutual recursion" (wrap (letRecE [(name 20, fun [21, 22] (appE (var 25) (var 22))), (name 25, fun [26] (call [var 26, var 26]))] first))
+  same "recursive permutation" (recur (worker (map var [22, 21, 23])) entry)
+  same "recursive alias" (recur (worker (map var [21, 21, 23])) entry)
+  same "dynamic representative" (recur (worker [intLit 1, var 22, var 23]) entry)
+  same "missing entry" (recur (worker args) (intLit 0))
+  same "join" (local pair (IR.CJoin IR.JoinPure (name 23) [] first (IR.CJump (name 23) [])))
+  same "edge budget" (local pair (pack (replicate 65 first)))
+  let ids = [100 .. 1496]
+      extra = [1500, 1501, 1502]
+      groups = take 1397 (cycle [1 .. 7])
+      wide vs xs refs = fun [1 .. 7] (letRecE [(name 20, fun (vs ++ extra) (pack [pack (map var refs), call (map var (vs ++ extra))]))] (call (map var xs ++ map intLit [10, 11, 12])))
+      wideInput = wide ids groups ids
+      compressed = wide [100 .. 106] [1 .. 7] (map (+ 99) groups)
+  exact "1397 repeated arguments plus three dynamic parameters" compressed wideInput
+  same "argument budget" (local (fun ids (var 100)) (pack (replicate 24 (call (map var groups)))))
+  let protected = local pair first
+  check "protect private worker" True (O.sameStableInput protected (O.compactLocalCalls (IS.singleton 20) protected))
+  let deep = foldr (\i -> letE (name i) (var 50)) protected [100 .. 20099]
+      strip i (IR.CLet n IR.RepPtr (IR.CVar x) body)
+        | i < 20100 && O.eqName n (name i) && O.eqName x (name 50) = strip (i + 1) body
+      strip 20100 body = body
+      strip _ _ = error "changed deep let prefix"
+      result = optimize deep
+      expected = local (fun [21] (pack [var 21, var 21])) (call [var 1])
+  check "compact below 20000 lets" True (O.sameStableInput expected (strip 100 result))
+  check "deep let free identifiers" (IS.toList (O.coreFreeIdsStrict deep)) (IS.toList (O.coreFreeIdsStrict result))
+  check "deep let second visit" True (O.sameStableInput expected (strip 100 (optimize result)))
+
+  -- Keep the row use at the very bottom of the RHS chain. Looking up f
+  -- there forces every intervening recursion scope, even for non-lambdas.
+  let rhsChain = foldr (\i rhs -> letRecE [(name i, rhs)] (var i)) first [100 .. 20099]
+      bottom i (IR.CLetRec [(n, IR.RepPtr, rhs)] (IR.CVar m))
+        | i < 20100 && O.eqName n (name i) && O.eqName m n = bottom (i + 1) rhs
+      bottom 20100 leaf = leaf
+      bottom _ _ = error "changed recursive RHS chain"
+      smaller = fun [21] (pack [var 21, var 21])
+  case snd (IR.lambdasWithRep (optimize (local pair rhsChain))) of
+    IR.CLet n IR.RepPtr rhs body -> do
+      check "compact outer worker across 20000 recursive RHSs" True (O.eqName n (name 20) && O.sameStableInput smaller rhs)
+      check "compact deepest RHS call" True (O.sameStableInput (call [var 1]) (bottom 100 body))
+    _ -> fail "missing outer binding for recursive RHS chain"
+
+  -- The opaque region both invalidates f through its free identifiers and
+  -- closes any candidate that encloses it. A disjoint sibling still shrinks.
+  let sibling reduced =
+        let params = if reduced then [31] else [31, 32]
+            use = if reduced then [var 2] else [var 2, var 2]
+         in letE (name 30) (fun params (var (last params))) (IR.mkApp (var 30) use)
+      join rhs = IR.CJoin IR.JoinPure (name 40) [] rhs (IR.CJump (name 40) [])
+      wideJoin = join (pack (latter : map var [100 .. 5099]))
+      conflict reduced = local pair (pack [first, wideJoin, sibling reduced])
+  exact "5000 free join names reject f and retain the sibling edit" (conflict True) (conflict False)
+
+  let -- Each inner declaration occurs in the previous worker's RHS.
+      -- The entry in its own continuation must not count as a self call.
+      nest reduced i inner =
+        let f = 100 + 3 * i
+            a = f + 1
+            b = f + 2
+            params = if reduced then [a] else [a, b]
+            loop = IR.mkApp (var f) (map var params)
+            branch tag = IR.CoreAlt (T.XConstructorPattern tag [])
+            rhs = fun params (caseE (var (last params)) [branch "True" loop, branch "False" inner])
+         in letRecE [(name f, rhs)] (IR.mkApp (var f) (map (const (var 1)) params))
+      deepWorkers reduced = wrap (foldr (nest reduced) (var 1) [1 .. 2000])
+      withJoin reduced =
+        -- Arguments are pushed in reverse order. Visit the join before
+        -- the inner chain so these workers start at a nonzero count.
+        let mid = pack [foldr (nest reduced) (var 1) [1001 .. 2000], join (var 1)]
+         in wrap (pack [sibling reduced, foldr (nest False) mid [1 .. 1000]])
+  exact "2000 nested workers all compact" (deepWorkers True) (deepWorkers False)
+  exact "only enclosing RHSs reject a middle join" (withJoin True) (withJoin False)
+
+  let budget edges width shouldCompact =
+        let params = take width [100 ..]
+            uses n = pack (replicate edges (call (replicate n (var 1))))
+            input = local (fun params (var (last params))) (uses width)
+            output = local (fun [100] (var 100)) (uses 1)
+         in exact ("slot budget " ++ show edges ++ " x " ++ show width) (if shouldCompact then output else input) input
+  budget 64 512 True
+  budget 8 4096 True
+  budget 1 4097 False
+  let mixed = IR.mkLam [(name 21, IR.RepPtr), (name 22, IR.RepInt), (name 23, IR.RepPtr)] (pack (map var [23, 22, 21]))
+      mixedCall = call [var 1, intLit 7, var 1]
+  case snd (IR.lambdasWithRep (optimize (local mixed mixedCall))) of
+    IR.CLet _ IR.RepPtr rhs body -> do
+      let expectedParams = [(name 21, IR.RepPtr), (name 22, IR.RepInt)]
+          equalParam (n, r) (m, s) = O.sameOwnedName n m && IR.eqRuntimeRep r s
+      check "mixed representation retains the exact formal list" True (IR.equalList equalParam expectedParams (fst (IR.lambdasWithRep rhs)))
+      check "mixed representation aliases only pointers" True (O.sameStableInput (IR.mkLam expectedParams (pack (map var [21, 22, 21]))) rhs)
+      check "mixed representation call" True (O.sameStableInput (call [var 1, intLit 7]) body)
+    _ -> fail "missing mixed representation worker"
+
+  let cons a b = IR.mkApp (IR.CCon ":") [a, b]
+      stream = fun [21, 22] (cons (var 21) (cons (var 22) (call [var 21, var 22])))
+      program = fun [1, 2] (letRecE [(name 20, stream)] (IR.mkApp (IR.CCon "(,)") [first, second]))
+      plain = O.optimizeChecked program
+      (allCore, allOrigins) = O.optimizeCheckedWithOrigins program
+      (trackedCore, trackedOrigins) = O.optimizeCheckedWithTrackedOrigins (IS.singleton 20) program
+      (keptCore, keptOrigins) = O.optimizeCheckedWithProtectedOrigins (IS.singleton 20) program
+      arity label expectedArity core origins = case snd (IR.lambdasWithRep core) of
+        IR.CLetRec [(n, IR.RepPtr, rhs)] _ -> do
+          check (label ++ " arity") expectedArity (length (fst (IR.lambdasWithRep rhs)))
+          check (label ++ " surviving origin") True (case IM.lookup (O.nameId n) origins of T.Just old -> old == 20; _ -> False)
+        _ -> fail (label ++ " missing recursive stream")
+  check "all origins preserve identical Core" True (O.sameStableInput plain allCore)
+  check "tracking f preserves identical Core" True (O.sameStableInput plain trackedCore)
+  arity "all origins" 1 allCore allOrigins
+  arity "track f" 1 trackedCore trackedOrigins
+  arity "protect f" 2 keptCore keptOrigins
+  check "track only f" [20] (IM.elems trackedOrigins)
+  check "protect only f" [20] (IM.elems keptOrigins)
+
 run :: IO ()
-run = useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
