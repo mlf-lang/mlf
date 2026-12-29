@@ -356,5 +356,27 @@
       "verdict": "complete"
     },
     "exact": true
+  },
+  "arrow-type-synonym": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_arrow_type_synonym.py"
+    ],
+    "kind": "receipt",
+    "prefix": "arrow-type-synonym/",
+    "receipt": {
+      "output": "--output",
+      "cases": "commands",
+      "inventory": [
+        "interpreter",
+        "xmlf-roundtrip",
+        "backend-llvm",
+        "backend-mlf-ncg"
+      ],
+      "id": "label",
+      "verdict": "complete"
+    },
+    "exact": true
   }
 }
