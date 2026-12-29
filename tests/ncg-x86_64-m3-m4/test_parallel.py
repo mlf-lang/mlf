@@ -35,6 +35,7 @@ CRATES = [
     "mlf-artifacts/0.3.0/library",
     "mlf-sessions/0.3.0/library",
     "mlf-interpreter/0.3.0/library",
+    "mlf-async/0.3.0/library",
     "mlf-package-core/0.3.0/library",
     "mlf-compiler-image/0.3.0/library",
     m3m4.ROOT_CRATE_ID,

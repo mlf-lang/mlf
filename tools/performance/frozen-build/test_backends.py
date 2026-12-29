@@ -1009,16 +1009,17 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(package['dependencies'][image]['path'], 'bootstrap/MLF')
         self.assertEqual([name for name, target in targets.items()
                           if image in target.get('dependencies', package['dependencies'])], ['emlf'])
-        # The artifact library is transitive through sessions and package-core.
+        # Both targets reach artifacts through sessions and package-core, and async through package-core.
         compiler = set(targets['emlf']['dependencies'])
         self.assertTrue({'mlf-llvm', 'mlf-llvm-core', 'mlf-sessions', image} <= compiler)
         expected = {repo / package['dependencies'][lib]['path'] / 'mlf-package.json' for lib in compiler}
         expected.add(repo / 'libraries/mlf-artifacts/mlf-package.json')
+        expected.add(repo / 'libraries/mlf-async/mlf-package.json')
         manager = expected - {repo / package['dependencies'][lib]['path'] / 'mlf-package.json'
                               for lib in (image, 'mlf-interpreter')}
-        self.assertEqual(count, 13)
+        self.assertEqual(count, 14)
         self.assertCountEqual(paths, [manifest, *expected])
-        for target, size, members in [('emlf', 13, expected), ('mlfpkg', 11, manager)]:
+        for target, size, members in [('emlf', 14, expected), ('mlfpkg', 12, manager)]:
             actual, selected = native_mod.seed_library_manifests(bench, repo, (target,))
             self.assertEqual(actual, size)
             self.assertCountEqual(selected, [manifest, *members])

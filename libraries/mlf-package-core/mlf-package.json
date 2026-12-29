@@ -6,6 +6,9 @@
     "mlf-artifacts": {
       "path": "../mlf-artifacts"
     },
+    "mlf-async": {
+      "path": "../mlf-async"
+    },
     "mlf-crates": {
       "path": "../mlf-crates"
     },
@@ -28,6 +31,11 @@
   "library": {
     "modules": {
       "Package.Build": "Package/Build.hs",
+      "Package.CguBridge": "Package/CguBridge.hs",
+      "Package.CguCache": "Package/CguCache.hs",
+      "Package.CguLink": "Package/CguLink.hs",
+      "Package.CguPolicy": "Package/CguPolicy.hs",
+      "Package.CguSchedule": "Package/CguSchedule.hs",
       "Package.Command": "Package/Command.hs",
       "Package.DependencyMode": "Package/DependencyMode.hs",
       "Package.Distribution": "Package/Distribution.hs",

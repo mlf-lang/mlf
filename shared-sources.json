@@ -1022,6 +1022,31 @@
       "role": "implementation"
     },
     {
+      "module": "Package.CguBridge",
+      "path": "libraries/mlf-package-core/Package/CguBridge.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Package.CguCache",
+      "path": "libraries/mlf-package-core/Package/CguCache.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Package.CguLink",
+      "path": "libraries/mlf-package-core/Package/CguLink.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Package.CguPolicy",
+      "path": "libraries/mlf-package-core/Package/CguPolicy.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Package.CguSchedule",
+      "path": "libraries/mlf-package-core/Package/CguSchedule.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Package.Command",
       "path": "libraries/mlf-package-core/Package/Command.hs",
       "role": "implementation"
