@@ -14,6 +14,7 @@ module Bootstrap.Parser where
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Desugar as Desugar
 import Bootstrap.Fresh
+import qualified Bootstrap.IndexVec as V
 import Bootstrap.Layout
 import Bootstrap.Lexer
 import qualified Bootstrap.Map as M
@@ -459,7 +460,7 @@ parseExprWithProfile syntax file source = do
   tokens <- layoutTokensWithProfile syntax False file source
   result <- runDirectWithProfileAndTupleSectionsInPackage "main" syntax True cExpr file tokens
   when (isSharedSyntax syntax) (validateSharedExpression result)
-  Right result
+  Right (if isMlfHaskellSyntax syntax then quantifyMlfExpr Set.empty result else result)
 
 parseAnnotationWithProfile syntax source = do
   tokens <- layoutTokensWithProfile syntax False "<type>" source
@@ -823,31 +824,32 @@ moduleIdentity (SourceModule _ name _ _ _ _ _ _ _ _ _) =
 standaloneProgram :: SourceModule -> Either String SProgram
 standaloneProgram = standaloneProgramWith (\expression -> expression)
 
-standaloneProgramWith wrapEntry (SourceModule _ _ _ _ datatypes classes instances values body _ frontendDecls) =
+standaloneProgramWith wrapEntry source@(SourceModule _ _ _ _ _ _ _ _ _ syntax frontendDecls) =
   if not (isEmptySourceFrontendDecls frontendDecls)
     then Left "use parseModule and module-aware compilation for frontend metadata declarations"
-    else
-      let entry =
-            case body of
-              Just e -> Right e
-              Nothing ->
-                if any (\(n, _, _) -> eqString n "main") values
-                  then Right (SVar "main")
-                  else Left "a declaration-only program needs a main binding"
-       in case entry of
-            Left e -> Left e
-            Right e ->
-              case Surface.bindValues values (wrapEntry e) of
-                Left error -> Left error
-                Right expression ->
-                  case Surface.closeSourceInstances values instances of
-                    Left error -> Left error
-                    Right closed ->
-                      Right
-                        ( if (null classes && null closed)
-                            then SProgram datatypes expression
-                            else SClassProgram datatypes classes closed expression
-                        )
+    else case if isMlfHaskellSyntax syntax then quantifyMlfModule source else source of
+      SourceModule _ _ _ _ datatypes classes instances values body _ _ ->
+        let entry =
+              case body of
+                Just e -> Right e
+                Nothing ->
+                  if any (\(n, _, _) -> eqString n "main") values
+                    then Right (SVar "main")
+                    else Left "a declaration-only program needs a main binding"
+         in case entry of
+              Left e -> Left e
+              Right e ->
+                case Surface.bindValues values (wrapEntry e) of
+                  Left error -> Left error
+                  Right expression ->
+                    case Surface.closeSourceInstances values instances of
+                      Left error -> Left error
+                      Right closed ->
+                        Right
+                          ( if (null classes && null closed)
+                              then SProgram datatypes expression
+                              else SClassProgram datatypes classes closed expression
+                          )
 
 cModuleHeaderDecl :: ParseEnv -> [Token] -> [Token] -> CResult (String, Maybe [Export])
 cModuleHeaderDecl env tokens previous =
@@ -2421,6 +2423,513 @@ freeTypeNames bound ty =
         (concatMap (\(SPredicate _ args) -> concatMap (freeTypeNames bound) args) predicates)
         (freeTypeNames bound body)
     _ -> []
+
+-- Matches Constraint.leadingVariables: only consecutive leading flexible
+-- unconstrained quantifiers (SBottom / SBottomKind) introduce RHS skolems.
+-- Hidden compiler-synthesized quantifiers ($implicit$...) never expose a
+-- source-visible scope.
+isExplicitRhsBinder :: Flag -> String -> SType -> Bool
+isExplicitRhsBinder flag name lower =
+  let visible = not (textStartsAt name 0 implicitTypeVarPrefix)
+   in case (flag, lower) of
+        (Flexible, SBottom) -> visible
+        (Flexible, SBottomKind _) -> visible
+        _ -> False
+
+explicitBoundVars :: Set String -> SType -> Set String
+explicitBoundVars bound ty =
+  case ty of
+    SForall flag name lower body ->
+      if isExplicitRhsBinder flag name lower
+        then
+          let next = Set.insert compareString name bound
+           in seq next (explicitBoundVars next body)
+        else bound
+    _ -> bound
+
+-- Only a qualified expression annotation is checked like a signed binding.
+-- Its explicit leading variables scope over the annotated expression.
+qualifiedAnnBoundVars :: Set String -> SAnnotation -> Set String
+qualifiedAnnBoundVars scope ann =
+  case ann of
+    SAnnotation [] ty ->
+      let peel cur =
+            case cur of
+              SForall _ _ _ body -> peel body
+              SQualified (_ : _) _ -> explicitBoundVars scope ty
+              _ -> scope
+       in peel ty
+    _ -> scope
+
+freeTypeVarsInOrder :: Set String -> SType -> [String]
+freeTypeVarsInOrder outerBound root =
+  let pushMany bound items rest =
+        foldlStrict (\acc item -> (bound, item) : acc) rest (reverse items)
+      pushPreds bound preds rest =
+        foldlStrict
+          (\acc (SPredicate _ args) -> pushMany bound args acc)
+          rest
+          (reverse preds)
+      go seen revOut work =
+        case work of
+          [] -> reverse revOut
+          (bound, ty) : rest ->
+            case ty of
+              STVar name ->
+                if Set.member compareString name bound || Set.member compareString name seen
+                  then go seen revOut rest
+                  else
+                    let seen1 = Set.insert compareString name seen
+                        revOut1 = name : revOut
+                     in seq seen1 (seq revOut1 (go seen1 revOut1 rest))
+              SArrow a b -> go seen revOut ((bound, a) : (bound, b) : rest)
+              STypeApp f a -> go seen revOut ((bound, f) : (bound, a) : rest)
+              SCon _ args -> go seen revOut (pushMany bound args rest)
+              SForall _ name lower body ->
+                let innerBound = Set.insert compareString name bound
+                 in seq innerBound (go seen revOut ((bound, lower) : (innerBound, body) : rest))
+              SQualified preds body ->
+                go seen revOut (pushPreds bound preds ((bound, body) : rest))
+              _ -> go seen revOut rest
+   in go Set.empty [] [(outerBound, root)]
+
+implicitTypeVarPrefix :: String
+implicitTypeVarPrefix = "$implicit$"
+
+implicitTypeVarName :: String -> String
+implicitTypeVarName name = implicitTypeVarPrefix ++ name
+
+data RenameTypeFrame
+  = RTArrowLeft SType (Map String String)
+  | RTArrowRight SType
+  | RTAppLeft SType (Map String String)
+  | RTAppRight SType
+  | RTConArg String [SType] [SType] (Map String String)
+  | RTForallBound Flag String SType (Map String String)
+  | RTForallBody Flag String SType
+  | RTPredArg [SPredicate] String [SType] [SType] [SPredicate] SType (Map String String)
+  | RTQualBody [SPredicate]
+
+renameFreeTypeVars :: Map String String -> SType -> SType
+renameFreeTypeVars initRenames root =
+  if M.null initRenames
+    then root
+    else
+      let stepCon frames renames con revArgs remaining =
+            case remaining of
+              [] -> up frames (SCon con (reverse revArgs))
+              arg : more -> down renames (RTConArg con revArgs more renames : frames) arg
+          stepPredArgs frames renames revPreds predName revArgs remainingArgs morePreds body =
+            case remainingArgs of
+              [] ->
+                stepPreds
+                  frames
+                  renames
+                  (SPredicate predName (reverse revArgs) : revPreds)
+                  morePreds
+                  body
+              arg : more ->
+                down
+                  renames
+                  (RTPredArg revPreds predName revArgs more morePreds body renames : frames)
+                  arg
+          stepPreds frames renames revPreds remainingPreds body =
+            case remainingPreds of
+              [] -> down renames (RTQualBody (reverse revPreds) : frames) body
+              SPredicate predName args : more ->
+                stepPredArgs frames renames revPreds predName [] args more body
+          down renames frames ty =
+            if M.null renames
+              then up frames ty
+              else case ty of
+                STVar name ->
+                  case M.lookup compareString name renames of
+                    Just renamed -> up frames (STVar renamed)
+                    Nothing -> up frames ty
+                SArrow a b -> down renames (RTArrowLeft b renames : frames) a
+                STypeApp f a -> down renames (RTAppLeft a renames : frames) f
+                SCon con args -> stepCon frames renames con [] args
+                SForall flag name lower body ->
+                  down renames (RTForallBound flag name body renames : frames) lower
+                SQualified preds body -> stepPreds frames renames [] preds body
+                _ -> up frames ty
+          up frames val =
+            case frames of
+              [] -> val
+              frame : rest ->
+                case frame of
+                  RTArrowLeft b renames -> down renames (RTArrowRight val : rest) b
+                  RTArrowRight a -> up rest (SArrow a val)
+                  RTAppLeft a renames -> down renames (RTAppRight val : rest) a
+                  RTAppRight f -> up rest (STypeApp f val)
+                  RTConArg con revArgs more renames ->
+                    stepCon rest renames con (val : revArgs) more
+                  RTForallBound flag name body renames ->
+                    let innerRenames = M.delete compareString name renames
+                     in seq innerRenames (down innerRenames (RTForallBody flag name val : rest) body)
+                  RTForallBody flag name lower -> up rest (SForall flag name lower val)
+                  RTPredArg revPreds predName revArgs more morePreds body renames ->
+                    stepPredArgs rest renames revPreds predName (val : revArgs) more morePreds body
+                  RTQualBody preds -> up rest (SQualified preds val)
+       in down initRenames [] root
+
+quantifyMlfAnnotation :: Set String -> SAnnotation -> (SAnnotation, Set String)
+quantifyMlfAnnotation outerBound ann =
+  case ann of
+    SAnnotation [] ty ->
+      case ty of
+        SForall _ _ _ _ ->
+          let inner = explicitBoundVars outerBound ty
+           in seq inner (ann, inner)
+        _ ->
+          case freeTypeVarsInOrder outerBound ty of
+            [] -> (ann, outerBound)
+            freeVars ->
+              let pairs = map (\name -> (name, implicitTypeVarName name)) freeVars
+                  renames = M.fromList compareString pairs
+                  renamedBody = renameFreeTypeVars renames ty
+                  wrapped =
+                    foldlStrict
+                      (\rest (_, hidden) -> SForall Flexible hidden SBottom rest)
+                      renamedBody
+                      (reverse pairs)
+               in seq wrapped (SAnnotation [] wrapped, outerBound)
+    _ -> (ann, outerBound)
+
+annotationNeedsImplicitQuantification :: SAnnotation -> Bool
+annotationNeedsImplicitQuantification ann =
+  case ann of
+    SAnnotation [] (SForall _ _ _ _) -> False
+    SAnnotation [] ty -> not (null (freeTypeVarsInOrder Set.empty ty))
+    _ -> False
+
+exprNeedsImplicitQuantification :: SExpr -> Bool
+exprNeedsImplicitQuantification root =
+  let pushExprs extract items rest =
+        foldlStrict (\acc item -> extract item : acc) rest items
+      modeNeeds mode =
+        case mode of
+          CheckRecursive ann -> annotationNeedsImplicitQuantification ann
+          InferRecursive -> False
+      stmtNeeds stmt =
+        case stmt of
+          SDoLet _ (Just ann) _ -> annotationNeedsImplicitQuantification ann
+          SDoLetRec defs -> any (\(_, mode, _) -> modeNeeds mode) defs
+          _ -> False
+      pushStmtExprs stmts rest =
+        foldlStrict
+          ( \acc stmt ->
+              case stmt of
+                SDoBind _ e -> e : acc
+                SDoThen e -> e : acc
+                SDoLet _ _ e -> e : acc
+                SDoLetRec defs -> pushExprs (\(_, _, e) -> e) defs acc
+          )
+          rest
+          stmts
+      go work =
+        case work of
+          [] -> False
+          expr : rest ->
+            case expr of
+              SSignature body ann ->
+                if annotationNeedsImplicitQuantification ann then True else go (body : rest)
+              SLetRec defs body ->
+                if any (\(_, mode, _) -> modeNeeds mode) defs
+                  then True
+                  else go (pushExprs (\(_, _, e) -> e) defs (body : rest))
+              SLocalRec defs body ->
+                if any (\(_, mode, _) -> modeNeeds mode) defs
+                  then True
+                  else go (pushExprs (\(_, _, e) -> e) defs (body : rest))
+              SDo stmts body ->
+                if any stmtNeeds stmts
+                  then True
+                  else go (pushStmtExprs stmts (body : rest))
+              SApp a b -> go (a : b : rest)
+              SLet _ a b -> go (a : b : rest)
+              SLocalLet _ a b -> go (a : b : rest)
+              SLam _ _ b -> go (b : rest)
+              SLocalLambda _ _ b -> go (b : rest)
+              SAnn b _ -> go (b : rest)
+              SChecked _ b -> go (b : rest)
+              SCase scrut alts ->
+                go (scrut : pushExprs (\(SAlternative _ b) -> b) alts rest)
+              SEquations rows ->
+                go (pushExprs snd rows rest)
+              SSharedBind _ a b c d -> go (a : b : c : d : rest)
+              SInfixChain a items -> go (a : pushExprs snd items rest)
+              SLeftSection a _ -> go (a : rest)
+              SRightSection _ a -> go (a : rest)
+              SUnaryNeg a -> go (a : rest)
+              SRecordConstruct _ fields -> go (pushExprs snd fields rest)
+              SRecordUpdate a fields -> go (a : pushExprs snd fields rest)
+              SGuard c b f -> go (c : b : f : rest)
+              SBindDictionaries _ b -> go (b : rest)
+              SGivenScope _ b -> go (b : rest)
+              SDeclScope _ b -> go (b : rest)
+              SSourceDefinition b -> go (b : rest)
+              SCallSite _ _ b -> go (b : rest)
+              SFixityScope _ b -> go (b : rest)
+              _ -> go rest
+   in go [root]
+
+data QuantifyDoKind
+  = QFDoBind SPattern
+  | QFDoThen
+  | QFDoLet String (Maybe SAnnotation)
+
+data QuantifyFrame
+  = QFLetRhs String SExpr (Set String)
+  | QFLetBody String SExpr
+  | QFLocalLetRhs Binder SExpr (Set String)
+  | QFLocalLetBody Binder SExpr
+  | QFDeclScope [V.Index Declaration]
+  | QFSourceDef
+  | QFCallSite String SourceSpan
+  | QFSig SAnnotation
+  | QFChecked SType
+  | QFAppLeft SExpr (Set String)
+  | QFAppRight SExpr
+  | QFLam String (Maybe SAnnotation)
+  | QFLocalLam Binder (Maybe SAnnotation)
+  | QFAnn SAnnotation
+  | QFLetRecRhs [(String, RecursiveMode, SExpr)] String RecursiveMode [(String, RecursiveMode, SExpr)] SExpr (Set String)
+  | QFLetRecBody [(String, RecursiveMode, SExpr)]
+  | QFLocalRecRhs [(Binder, RecursiveMode, SExpr)] Binder RecursiveMode [(Binder, RecursiveMode, SExpr)] SExpr (Set String)
+  | QFLocalRecBody [(Binder, RecursiveMode, SExpr)]
+  | QFCaseSubj [SAlternative] (Set String)
+  | QFCaseAlt SExpr [SAlternative] SPattern [SAlternative] (Set String)
+  | QFEqRow [([SPattern], SExpr)] [SPattern] [([SPattern], SExpr)] (Set String)
+  | QFDoStmt [SStatement] QuantifyDoKind [SStatement] SExpr (Set String)
+  | QFDoLetRec [SStatement] [(String, RecursiveMode, SExpr)] String RecursiveMode [(String, RecursiveMode, SExpr)] [SStatement] SExpr (Set String)
+  | QFDoBody [SStatement]
+  | QFSharedBind1 SPattern SExpr SExpr SExpr (Set String)
+  | QFSharedBind2 SPattern SExpr SExpr SExpr (Set String)
+  | QFSharedBind3 SPattern SExpr SExpr SExpr (Set String)
+  | QFSharedBind4 SPattern SExpr SExpr SExpr
+  | QFInfixFirst [(SInfixItem, SExpr)] (Set String)
+  | QFInfixItem SExpr [(SInfixItem, SExpr)] SInfixItem [(SInfixItem, SExpr)] (Set String)
+  | QFLeftSec SInfixItem
+  | QFRightSec SInfixItem
+  | QFUnaryNeg
+  | QFRecConField String [(String, SExpr)] String [(String, SExpr)] (Set String)
+  | QFRecUpdBase [(String, SExpr)] (Set String)
+  | QFRecUpdField SExpr [(String, SExpr)] String [(String, SExpr)] (Set String)
+  | QFGuardCond SExpr SExpr (Set String)
+  | QFGuardBody SExpr SExpr (Set String)
+  | QFGuardFall SExpr SExpr
+  | QFBindDicts [String]
+  | QFGivenScope [String]
+  | QFFixityScope [FixityDecl]
+
+quantifyMlfExpr :: Set String -> SExpr -> SExpr
+quantifyMlfExpr outerScope root =
+  if not (exprNeedsImplicitQuantification root)
+    then root
+    else
+      let stepLetRec frames scope revDefs remaining body =
+            case remaining of
+              [] -> down scope (QFLetRecBody (reverse revDefs) : frames) body
+              (n, mode, rhs) : more ->
+                case mode of
+                  InferRecursive ->
+                    down scope (QFLetRecRhs revDefs n InferRecursive more body scope : frames) rhs
+                  CheckRecursive ann ->
+                    case quantifyMlfAnnotation scope ann of
+                      (ann', innerScope) ->
+                        down innerScope (QFLetRecRhs revDefs n (CheckRecursive ann') more body scope : frames) rhs
+          stepLocalRec frames scope revDefs remaining body =
+            case remaining of
+              [] -> down scope (QFLocalRecBody (reverse revDefs) : frames) body
+              (b, mode, rhs) : more ->
+                case mode of
+                  InferRecursive ->
+                    down scope (QFLocalRecRhs revDefs b InferRecursive more body scope : frames) rhs
+                  CheckRecursive ann ->
+                    case quantifyMlfAnnotation scope ann of
+                      (ann', innerScope) ->
+                        down innerScope (QFLocalRecRhs revDefs b (CheckRecursive ann') more body scope : frames) rhs
+          stepDoLetRec frames scope revStmts revDefs remaining moreStmts body =
+            case remaining of
+              [] -> stepDo frames scope (SDoLetRec (reverse revDefs) : revStmts) moreStmts body
+              (n, mode, rhs) : moreDefs ->
+                case mode of
+                  InferRecursive ->
+                    down scope (QFDoLetRec revStmts revDefs n InferRecursive moreDefs moreStmts body scope : frames) rhs
+                  CheckRecursive ann ->
+                    case quantifyMlfAnnotation scope ann of
+                      (ann', innerScope) ->
+                        down innerScope (QFDoLetRec revStmts revDefs n (CheckRecursive ann') moreDefs moreStmts body scope : frames) rhs
+          stepDo frames scope revStmts remaining body =
+            case remaining of
+              [] -> down scope (QFDoBody (reverse revStmts) : frames) body
+              stmt : more ->
+                case stmt of
+                  SDoBind p e ->
+                    down scope (QFDoStmt revStmts (QFDoBind p) more body scope : frames) e
+                  SDoThen e ->
+                    down scope (QFDoStmt revStmts QFDoThen more body scope : frames) e
+                  SDoLet n Nothing e ->
+                    down scope (QFDoStmt revStmts (QFDoLet n Nothing) more body scope : frames) e
+                  SDoLet n (Just ann) e ->
+                    case quantifyMlfAnnotation scope ann of
+                      (ann', innerScope) ->
+                        down innerScope (QFDoStmt revStmts (QFDoLet n (Just ann')) more body scope : frames) e
+                  SDoLetRec defs -> stepDoLetRec frames scope revStmts [] defs more body
+          stepCase frames scope scrut revAlts remaining =
+            case remaining of
+              [] -> up frames (SCase scrut (reverse revAlts))
+              SAlternative p rhs : more ->
+                down scope (QFCaseAlt scrut revAlts p more scope : frames) rhs
+          stepEq frames scope revRows remaining =
+            case remaining of
+              [] -> up frames (SEquations (reverse revRows))
+              (ps, rhs) : more ->
+                down scope (QFEqRow revRows ps more scope : frames) rhs
+          stepInfix frames scope first revItems remaining =
+            case remaining of
+              [] -> up frames (SInfixChain first (reverse revItems))
+              (item, rhs) : more ->
+                down scope (QFInfixItem first revItems item more scope : frames) rhs
+          stepRecCon frames scope con revFields remaining =
+            case remaining of
+              [] -> up frames (SRecordConstruct con (reverse revFields))
+              (fn, rhs) : more ->
+                down scope (QFRecConField con revFields fn more scope : frames) rhs
+          stepRecUpd frames scope base revFields remaining =
+            case remaining of
+              [] -> up frames (SRecordUpdate base (reverse revFields))
+              (fn, rhs) : more ->
+                down scope (QFRecUpdField base revFields fn more scope : frames) rhs
+          down scope frames expr =
+            case expr of
+              SLet n a b -> down scope (QFLetRhs n b scope : frames) a
+              SLocalLet b a body -> down scope (QFLocalLetRhs b body scope : frames) a
+              SDeclScope ids b -> down scope (QFDeclScope ids : frames) b
+              SSourceDefinition b -> down scope (QFSourceDef : frames) b
+              SCallSite n sp b -> down scope (QFCallSite n sp : frames) b
+              SSignature body ann ->
+                case quantifyMlfAnnotation scope ann of
+                  (ann', innerScope) -> down innerScope (QFSig ann' : frames) body
+              SChecked ty body ->
+                let innerScope = explicitBoundVars scope ty
+                 in seq innerScope (down innerScope (QFChecked ty : frames) body)
+              SLetRec defs body -> stepLetRec frames scope [] defs body
+              SLocalRec defs body -> stepLocalRec frames scope [] defs body
+              SApp a b -> down scope (QFAppLeft b scope : frames) a
+              SLam n ann b -> down scope (QFLam n ann : frames) b
+              SLocalLambda b ann body -> down scope (QFLocalLam b ann : frames) body
+              SAnn b ann ->
+                let innerScope = qualifiedAnnBoundVars scope ann
+                 in seq innerScope (down innerScope (QFAnn ann : frames) b)
+              SCase scrut alts -> down scope (QFCaseSubj alts scope : frames) scrut
+              SEquations rows -> stepEq frames scope [] rows
+              SDo stmts body -> stepDo frames scope [] stmts body
+              SSharedBind p a b c d -> down scope (QFSharedBind1 p b c d scope : frames) a
+              SInfixChain first items -> down scope (QFInfixFirst items scope : frames) first
+              SLeftSection a item -> down scope (QFLeftSec item : frames) a
+              SRightSection item a -> down scope (QFRightSec item : frames) a
+              SUnaryNeg a -> down scope (QFUnaryNeg : frames) a
+              SRecordConstruct con fields -> stepRecCon frames scope con [] fields
+              SRecordUpdate base fields -> down scope (QFRecUpdBase fields scope : frames) base
+              SGuard c b f -> down scope (QFGuardCond b f scope : frames) c
+              SBindDictionaries ns b -> down scope (QFBindDicts ns : frames) b
+              SGivenScope ns b -> down scope (QFGivenScope ns : frames) b
+              SFixityScope fs b -> down scope (QFFixityScope fs : frames) b
+              _ -> up frames expr
+          up frames val =
+            case frames of
+              [] -> val
+              frame : rest ->
+                case frame of
+                  QFLetRhs n b scope -> down scope (QFLetBody n val : rest) b
+                  QFLetBody n a -> up rest (SLet n a val)
+                  QFLocalLetRhs b body scope -> down scope (QFLocalLetBody b val : rest) body
+                  QFLocalLetBody b a -> up rest (SLocalLet b a val)
+                  QFDeclScope ids -> up rest (SDeclScope ids val)
+                  QFSourceDef -> up rest (SSourceDefinition val)
+                  QFCallSite n sp -> up rest (SCallSite n sp val)
+                  QFSig ann -> up rest (SSignature val ann)
+                  QFChecked ty -> up rest (SChecked ty val)
+                  QFAppLeft b scope -> down scope (QFAppRight val : rest) b
+                  QFAppRight a -> up rest (SApp a val)
+                  QFLam n ann -> up rest (SLam n ann val)
+                  QFLocalLam b ann -> up rest (SLocalLambda b ann val)
+                  QFAnn ann -> up rest (SAnn val ann)
+                  QFLetRecRhs revDefs n mode more body scope ->
+                    stepLetRec rest scope ((n, mode, val) : revDefs) more body
+                  QFLetRecBody defs -> up rest (SLetRec defs val)
+                  QFLocalRecRhs revDefs b mode more body scope ->
+                    stepLocalRec rest scope ((b, mode, val) : revDefs) more body
+                  QFLocalRecBody defs -> up rest (SLocalRec defs val)
+                  QFCaseSubj alts scope -> stepCase rest scope val [] alts
+                  QFCaseAlt scrut revAlts p more scope ->
+                    stepCase rest scope scrut (SAlternative p val : revAlts) more
+                  QFEqRow revRows ps more scope ->
+                    stepEq rest scope ((ps, val) : revRows) more
+                  QFDoStmt revStmts kind more body scope ->
+                    let stmt =
+                          case kind of
+                            QFDoBind p -> SDoBind p val
+                            QFDoThen -> SDoThen val
+                            QFDoLet n ann -> SDoLet n ann val
+                     in stepDo rest scope (stmt : revStmts) more body
+                  QFDoLetRec revStmts revDefs n mode moreDefs moreStmts body scope ->
+                    stepDoLetRec rest scope revStmts ((n, mode, val) : revDefs) moreDefs moreStmts body
+                  QFDoBody stmts -> up rest (SDo stmts val)
+                  QFSharedBind1 p b c d scope -> down scope (QFSharedBind2 p val c d scope : rest) b
+                  QFSharedBind2 p a c d scope -> down scope (QFSharedBind3 p a val d scope : rest) c
+                  QFSharedBind3 p a b d scope -> down scope (QFSharedBind4 p a b val : rest) d
+                  QFSharedBind4 p a b c -> up rest (SSharedBind p a b c val)
+                  QFInfixFirst items scope -> stepInfix rest scope val [] items
+                  QFInfixItem first revItems item more scope ->
+                    stepInfix rest scope first ((item, val) : revItems) more
+                  QFLeftSec item -> up rest (SLeftSection val item)
+                  QFRightSec item -> up rest (SRightSection item val)
+                  QFUnaryNeg -> up rest (SUnaryNeg val)
+                  QFRecConField con revFields fn more scope ->
+                    stepRecCon rest scope con ((fn, val) : revFields) more
+                  QFRecUpdBase fields scope -> stepRecUpd rest scope val [] fields
+                  QFRecUpdField base revFields fn more scope ->
+                    stepRecUpd rest scope base ((fn, val) : revFields) more
+                  QFGuardCond b f scope -> down scope (QFGuardBody val f scope : rest) b
+                  QFGuardBody c f scope -> down scope (QFGuardFall c val : rest) f
+                  QFGuardFall c b -> up rest (SGuard c b val)
+                  QFBindDicts ns -> up rest (SBindDictionaries ns val)
+                  QFGivenScope ns -> up rest (SGivenScope ns val)
+                  QFFixityScope fs -> up rest (SFixityScope fs val)
+       in down outerScope [] root
+
+quantifyMlfModule :: SourceModule -> SourceModule
+quantifyMlfModule (SourceModule file name exports imports datatypes classes instances values body syntax frontendDecls) =
+  let quantifyValue (vName, ann, rhs) =
+        case ann of
+          Nothing -> (vName, Nothing, quantifyMlfExpr Set.empty rhs)
+          Just a ->
+            case quantifyMlfAnnotation Set.empty a of
+              (a', rhsScope) -> (vName, Just a', quantifyMlfExpr rhsScope rhs)
+      quantifyInstance (SInstanceDecl vars givens cls headTypes methods) =
+        let headFree = concatMap (freeTypeVarsInOrder Set.empty) headTypes
+            instBound =
+              foldlStrict
+                (\acc v -> Set.insert compareString v acc)
+                (Set.fromList compareString (map fst vars))
+                headFree
+            methods' = map (\(mName, mBody) -> (mName, quantifyMlfExpr instBound mBody)) methods
+         in SInstanceDecl vars givens cls headTypes methods'
+   in SourceModule
+        file
+        name
+        exports
+        imports
+        datatypes
+        classes
+        (map quantifyInstance instances)
+        (map quantifyValue values)
+        (case body of Nothing -> Nothing; Just exprVal -> Just (quantifyMlfExpr Set.empty exprVal))
+        syntax
+        frontendDecls
 
 cOperandChoices :: ParseEnv -> [Token] -> [Token] -> CResult SExpr
 cOperandChoices env tokens previous =

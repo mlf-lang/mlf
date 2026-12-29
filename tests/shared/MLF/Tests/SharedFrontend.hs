@@ -4824,6 +4824,241 @@ module MLF.Tests.SharedFrontend where {
     mlfInt "x, y :: Int\nx = 10\ny = 32\nx + y" 42;
     mlfInt "a, b :: Int\nb = 2\na = 40\na + b" 42;
     mlfInt "id1, id2 :: forall a. a -> a\nid1 x = x\nid2 x = x\nid1 (id2 42)" 42;
+    -- #584 B3: implicit outermost forall quantification for mlf-haskell-v1 value signatures
+    mlfInt "id1, id2 :: a -> a\nid1 x = x\nid2 x = x\nif id1 True then id2 42 else 0" 42;
+    mlfScriptInt "id1, id2 :: a -> a\nid1 x = x\nid2 x = x\nif id1 True then id2 42 else 0" 42;
+    mlfInt "newtype Reader r a = Reader { runReader :: r -> a }\nwithReader :: (r' -> r) -> Reader r a -> Reader r' a\nwithReader f m = Reader (\\r' -> runReader m (f r'))\nrunReader (withReader (\\n -> n + 2) (Reader (\\x -> x))) 40" 42;
+    mlfScriptInt "newtype Reader r a = Reader { runReader :: r -> a }\nwithReader :: (r' -> r) -> Reader r a -> Reader r' a\nwithReader f m = Reader (\\r' -> runReader m (f r'))\nrunReader (withReader (\\n -> n + 2) (Reader (\\x -> x))) 40" 42;
+    mlfInt "same :: Eq a => a -> a -> Bool\nsame x y = x == y\nclass Marker a where { mark :: a -> Int }\ninstance Marker Int where { mark x = x }\nuseBoth :: (Eq a, Marker a) => a -> a -> Int\nuseBoth x y = if same x y then mark x else 0\nuseBoth 42 42" 42;
+    mlfInt "applyId :: (forall a. a -> a) -> b -> b\napplyId f x = f x\napplyId (\\y -> y) 42" 42;
+    mlfInt "let { id' :: a -> a; id' x = x; go :: [a] -> Int; go [] = 0; go (_ : xs) = 1 + go xs } in if id' True then id' 40 + go [1, 2] else 0" 42;
+    mlfInt "f x = g x where { g :: a -> a; g y = y }\nif f True then f 42 else 0" 42;
+    mlfInt "case do { let { id' :: a -> a; id' x = x }; if id' True then [id' 42] else [] } of { [n] -> n; _ -> 0 }" 42;
+    mlfInt "let { idP :: a -> a; (idP, _) = (\\x -> x, True) } in if idP True then idP 42 else 0" 42;
+    mlfInt "outer :: forall a. a -> a\nouter x = let { y :: a; y = x; keep :: a -> b -> a; keep u _ = (u :: a) } in keep y True\nouter 42" 42;
+    mlfInt "let { f :: forall a. a -> a; f = \\(x :: a) -> x } in f 42" 42;
+    mlfInt "f :: forall a. a -> a\nf x = (x :: a)\nf 42" 42;
+    mlfInt "f :: forall a. a -> a\nf x = let { g :: forall b. b -> a; g _ = x } in g True\nf 42" 42;
+    -- The fragment parser must scope the local signature before compileExpr
+    -- receives the AST. Scripts and named modules enter through separate paths.
+    bareAnn <- recursiveRight "B3 parse qualified expression"
+      (P.parseExprWithProfile MlfHaskellV1 "QualifiedExpr.emlf"
+        "let f = ((\\x -> let { y :: a; y = x } in if y == x then 42 else 0) :: forall a. Eq a => a -> Int) in f (0 :: Int)");
+    bareResult <- C.compileExpr bareAnn;
+    bareCompiled <- recursiveRight "B3 compile qualified expression" (mapLeft C.prettyError bareResult);
+    groundLocalInt "B3 bare qualified expression scopes a over y" (C.compiledTerm bareCompiled) 42;
+    let {
+      annClass = "class C a where { method :: a -> Int }\ninstance C Int where { method x = x }\n";
+      annExpr binder =
+        "let f = ((\\x -> let { y :: a; y = x } in method y) :: forall " ++
+        (binder ++ ". C a => a -> Int) in f (42 :: Int)");
+      annMain = "module Main where\nimport MLF.Primitive\n" ++ annClass
+    };
+    mlfScriptInt (annClass ++ annExpr "a") 42;
+    mlfScriptInt (annMain ++ ("main = " ++ annExpr "a")) 42;
+    mlfScriptInt (annMain ++ ("type Id t = t\nmain = " ++ annExpr "(a >= Id bot)")) 42;
+    mlfInt "boundedOuter :: forall (a >= Int). a -> a\nboundedOuter x = let { g :: a -> b -> a; g u _ = u } in g x True\nboundedOuter 42" 42;
+    mlfInt "data Box a = Box a\ninstance Functor Box where { fmap :: forall a b. (a -> b) -> Box a -> Box b; fmap f (Box x) = Box (f (x :: a)) }\ncase fmap (\\n -> n + 1) (Box 41) of { Box n -> n }" 42;
+    mlfInt "outer :: a -> Int\nouter x = let { k :: a -> Int; k _ = 21 } in k True + k x\nouter 0" 42;
+    mlfInt "data Box a = Box a\ninstance Functor Box where { fmap :: (a -> b) -> Box a -> Box b; fmap f (Box x) = Box (f x) }\ninstance Eq a => Eq (Box a) where { (==) :: Box a -> Box a -> Bool; Box x == Box y = x == y }\ncase fmap (\\n -> n + 1) (Box 41) of { Box n -> if Box n == Box 42 then n else 0 }" 42;
+    mlfInt "class WithDef a where\n  valOf :: a -> Int\n  runDef :: a -> Int\n  runDef x = useLocal x\n    where\n      useLocal :: a -> Int\n      useLocal y = idLocal (valOf y)\n      idLocal :: b -> b\n      idLocal z = z\ninstance WithDef Int where { valOf n = n }\nrunDef (42 :: Int)" 42;
+    mlfInt "withStack :: HasCallStack => a -> a\nwithStack x = x\nwithStack 42" 42;
+    -- Polymorphic type synonyms: valid polymorphic use and explicit outer scope still work
+    -- across both standalone and imported-module paths.
+    mlfScriptInt "type Alias p = forall a. p -> a -> a\nf :: Alias a\nf x y = y\nf True 42" 42;
+    mlfInt "type Alias p = forall a. p -> a -> a\nf :: Alias a\nf x y = y\nf True 42" 42;
+    mlfScriptInt "type Alias p = forall t. p -> t -> t\nf :: Alias a\nf x y = y\nf True 42" 42;
+    mlfInt "type Alias p = forall t. p -> t -> t\nf :: Alias a\nf x y = y\nf True 42" 42;
+    mlfScriptInt "type Alias p = forall a. p -> a -> a\nf :: forall a. Alias a\nf x y = let { _ = (x :: a) } in y\nf True 42" 42;
+    mlfInt "type Alias p = forall a. p -> a -> a\nf :: forall a. Alias a\nf x y = let { _ = (x :: a) } in y\nf True 42" 42;
+    mlfInt "type Alias p = forall a. p -> a -> a\nlet { f :: Alias a; f x y = y } in f True 42" 42;
+    mlfInt "type Id t = t\nf :: Id (forall a. a -> a)\nf x = x\nif f True then f 42 else 0" 42;
+    mlfInt "type Id t = t\nf :: forall b. Id (forall a. b -> a -> a)\nf x y = let { _ = (x :: b) } in y\nf True 42" 42;
+    -- Class default method synonym isolation (both alias spellings and explicit positive control)
+    mlfScriptInt "type Alias p = forall a. p -> a -> a\nclass C p where\n  pick :: Alias p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfInt "type Alias p = forall a. p -> a -> a\nclass C p where\n  pick :: Alias p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfScriptInt "type Alias p = forall t. p -> t -> t\nclass C p where\n  pick :: Alias p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfInt "type Alias p = forall t. p -> t -> t\nclass C p where\n  pick :: Alias p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfInt "type Id t = t\nclass C p where\n  pick :: Id (forall a. p -> a -> a)\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfScriptInt "class C p where\n  pick :: forall a. p -> a -> a\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfInt "class C p where\n  pick :: forall a. p -> a -> a\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfInt "type Id t = t\nclass C p where\n  pick :: forall (a >= Id bot). p -> a -> a\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    -- The innermost visible binder must keep its spelling and kind in $dm.
+    let {
+      shadowPick outer =
+        "class C p where { pick :: forall (" ++
+        (outer ++ " :: * -> *). forall a. p -> a -> p; pick x y = let { k :: a -> b -> b; k _ v = v } in k y x }\ninstance C Int where {}\npick (42 :: Int) True")
+    };
+    mlfScriptInt (shadowPick "a") 42;
+    mlfInt (shadowPick "a") 42;
+    mlfInt (shadowPick "z") 42;
+    -- Class default method own implicit type parameter isolation (without type synonyms)
+    mlfScriptInt "class C p where\n  pick :: p -> a -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y x\ninstance C Int where {}\npick (42 :: Int) True" 42;
+    mlfInt "class C p where\n  pick :: p -> a -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y x\ninstance C Int where {}\npick (42 :: Int) True" 42;
+    mlfScriptInt "class C p where\n  pick :: p -> t -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) y } in k y x\ninstance C Int where {}\npick (42 :: Int) True" 42;
+    mlfInt "class C p where\n  pick :: p -> a -> a\n  pick _ y = y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)" 42;
+    mlfScriptInt "class C p where\n  pick :: forall a. p -> a -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y x\ninstance C Int where {}\npick (42 :: Int) True" 42;
+    mlfInt "class C p where\n  pick :: forall a. p -> a -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y x\ninstance C Int where {}\npick (42 :: Int) True" 42;
+    -- Instance head synonym dropping vs preserving a type variable
+    mlfScriptInt "type Drop t = Int\ndata Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box (Drop a)) where\n  getValue (Box n) = let { ident :: a -> a; ident z = z } in if ident True then ident n else 0\ngetValue (Box (42 :: Int))" 42;
+    mlfInt "type Drop t = Int\ndata Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box (Drop a)) where\n  getValue (Box n) = let { ident :: a -> a; ident z = z } in if ident True then ident n else 0\ngetValue (Box (42 :: Int))" 42;
+    mlfInt "type Drop t = Int\ndata Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box (Drop b)) where\n  getValue (Box n) = let { ident :: a -> a; ident z = z } in if ident True then ident n else 0\ngetValue (Box (42 :: Int))" 42;
+    mlfInt "data Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box Int) where\n  getValue (Box n) = let { ident :: a -> a; ident z = z } in if ident True then ident n else 0\ngetValue (Box (42 :: Int))" 42;
+    mlfInt "type Id t = t\ndata Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box (Id a)) where\n  getValue (Box n) = let { k :: a; k = n; keep :: a -> Int -> Int; keep _ r = r } in keep k 42\ngetValue (Box (1 :: Int))" 42;
+    -- Resolved lower-bound scoping: direct bot, local Id bot, nested let Id bot, and imported Id bot
+    mlfScriptInt "outer :: forall (a >= bot). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42" 42;
+    mlfInt "outer :: forall (a >= bot). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42" 42;
+    mlfScriptInt "type Id t = t\nouter :: forall (a >= Id bot). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42" 42;
+    mlfInt "type Id t = t\nouter :: forall (a >= Id bot). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42" 42;
+    mlfInt "type Id t = t\nf :: Int -> Int\nf n = let { outer :: forall (a >= Id bot). a -> a; outer x = let { y :: a; y = x } in y } in outer n\nf 42" 42;
+    mlfInt "type Id t = t\nboundedOuter :: forall (a >= Id Int). a -> a\nboundedOuter x = let { g :: a -> b -> a; g u _ = u } in g x True\nboundedOuter 42" 42;
+    mlfTypeError "type Id t = t\nouter :: forall (a >= Id Int). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42";
+    let {
+      synIdLib = M.singleton "SynId" ("SynId.emlf", mlfHeader ++ "module SynId (Id) where\ntype Id t = t\n");
+      compileWithSynId text = C.compileModulesWithPrelude ImplicitPrelude synIdLib "Main.emlf" (mlfHeader ++ text)
+    };
+    importedIdBot <- compileWithSynId "module Main where\nimport SynId\nouter :: forall (a >= Id bot). a -> a\nouter x = let { y :: a; y = x } in y\nmain = outer 42\n";
+    case importedIdBot of {
+      Right c -> groundLocalInt "B3 imported Id bot keeps outer a in local signature scope" (C.compiledTerm c) 42;
+      Left err -> check ("B3 imported Id bot failed: " ++ C.prettyError err) False
+    };
+    importedIdInt <- compileWithSynId "module Main where\nimport SynId\nouter :: forall (a >= Id Int). a -> a\nouter x = let { y :: a; y = x } in y\nmain = outer 42\n";
+    check "B3 imported Id Int keeps bounded stop rule for local signature"
+      (case importedIdInt of { Left (CompileError Inference _) -> True; _ -> False });
+    mlfTypeError "outer :: a -> a\nouter x = let { y :: a; y = x } in y\nouter 42";
+    mlfTypeError "bad :: forall a. a -> b\nbad x = x\nbad 42";
+    mlfTypeError "bad :: exists a. a -> b\nbad x = x\nbad 42";
+    mlfTypeError "(\\x -> x) :: a -> a";
+    mlfTypeError "(\\(x :: a) -> x) 42";
+    let {
+      checkMlfUnboundOne label expectedSuffix useImport src = do {
+        res <-
+          if useImport
+            then C.compileModulesWithPrelude ImplicitPrelude M.empty "UnboundCheck.emlf" (mlfHeader ++ ("import MLF.Primitive\n" ++ src))
+            else C.compileWithPrelude ImplicitPrelude "UnboundCheck.emlf" (mlfHeader ++ src);
+        case res of {
+          Left err -> do {
+            check (label ++ " inference phase") (case C.phase err of { Inference -> True; _ -> False });
+            let { msg = C.diagnostic err };
+            check (label ++ " diagnostic: " ++ msg)
+              (eqString msg expectedSuffix || recursiveEndsWith (": " ++ expectedSuffix) msg)
+          };
+          Right _ -> check (label ++ " unexpectedly accepted") False
+        }
+      };
+      checkMlfUnbound label varName src = do {
+        let { suffix = "unbound annotation type variable: " ++ varName };
+        checkMlfUnboundOne (label ++ " (standalone)") suffix False src;
+        checkMlfUnboundOne (label ++ " (module)") suffix True src
+      }
+    };
+    checkMlfUnbound "B3 explicit forall with unbound var keeps exact diagnostic"
+      "b"
+      "bad :: forall a. a -> b\nbad x = x\nbad 42";
+    checkMlfUnbound "B3 implicit forall does not scope into lambda parameter annotation"
+      "a"
+      "let { f :: a -> a; f = \\(x :: a) -> x } in f 42";
+    checkMlfUnbound "B3 implicit forall does not scope into RHS expression annotation"
+      "a"
+      "f :: a -> a\nf x = (x :: a)\nf 42";
+    -- A synonym RHS cannot contain (=>). Supply the qualified type through
+    -- an argument to test the expanded head without changing that rule.
+    checkMlfUnbound "B3 synonym-introduced qualified forall does not scope into the expression"
+      "a"
+      (annClass ++ "type MyQual t = t\nlet f = ((\\x -> method (x :: a)) :: MyQual (forall a. C a => a -> Int)) in f (42 :: Int)");
+    checkMlfUnbound "B3 implicit forall does not scope into inner explicit forall signature"
+      "a"
+      "f :: a -> a\nf x = let { g :: forall b. b -> a; g _ = x } in g True\nf 42";
+    checkMlfUnbound "B3 mixed outer explicit a and inner implicit b keeps b isolated from RHS"
+      "b"
+      "outer :: forall a. a -> a\nouter x = let { g :: a -> b -> a; g u v = let { _ = (v :: b) } in u } in g x True\nouter 42";
+    checkMlfUnbound "B3 implicit instance method signature does not leak into RHS"
+      "a"
+      "data Box a = Box a\ninstance Functor Box where { fmap :: (a -> b) -> Box a -> Box b; fmap f (Box x) = Box (f (x :: a)) }\ncase fmap (\\n -> n + 1) (Box 41) of { Box n -> n }";
+    checkMlfUnbound "B3 type-synonym internal forall (same name a) does not capture RHS annotation"
+      "a"
+      "type Alias p = forall a. p -> a -> a\nf :: Alias a\nf x y = (y :: a)\nf True 42";
+    checkMlfUnbound "B3 type-synonym internal forall (renamed t) rejects same RHS annotation"
+      "a"
+      "type Alias p = forall t. p -> t -> t\nf :: Alias a\nf x y = (y :: a)\nf True 42";
+    checkMlfUnbound "B3 local let type-synonym internal forall does not capture RHS annotation"
+      "a"
+      "type Alias p = forall a. p -> a -> a\nlet { f :: Alias a; f x y = (y :: a) } in f True 42";
+    checkMlfUnbound "B3 type-synonym argument forall brought to head does not capture RHS annotation"
+      "a"
+      "type Id t = t\nf :: Id (forall a. a -> a)\nf x = (x :: a)\nf 42";
+    checkMlfUnbound "B3 explicit outer b plus synonym-argument forall a keeps a isolated from RHS"
+      "a"
+      "type Id t = t\nf :: forall b. Id (forall a. b -> a -> a)\nf x y = (y :: a)\nf True 42";
+    checkMlfUnbound "B3 class default method synonym forall (same name a) does not capture RHS annotation"
+      "a"
+      "type Alias p = forall a. p -> a -> a\nclass C p where\n  pick :: Alias p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)";
+    checkMlfUnbound "B3 class default method synonym forall (renamed t) rejects same RHS annotation"
+      "a"
+      "type Alias p = forall t. p -> t -> t\nclass C p where\n  pick :: Alias p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)";
+    checkMlfUnbound "B3 class default method synonym-argument forall does not capture RHS annotation"
+      "a"
+      "type Id t = t\nclass C p where\n  pick :: Id (forall a. p -> a -> a)\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y y\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)";
+    checkMlfUnbound "B3 class default method own implicit var (same name a) does not capture RHS annotation"
+      "a"
+      "class C p where\n  pick :: p -> a -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y x\ninstance C Int where {}\npick (42 :: Int) True";
+    checkMlfUnbound "B3 class default method own implicit var (renamed t) rejects same RHS annotation"
+      "a"
+      "class C p where\n  pick :: p -> t -> p\n  pick x y = let { k :: a -> b -> b; k _ v = (\\u -> v) (y :: a) } in k y x\ninstance C Int where {}\npick (42 :: Int) True";
+    checkMlfUnbound "B3 class default method duplicate implicit var a does not capture RHS annotation"
+      "a"
+      "class C p where\n  pick :: p -> a -> a\n  pick _ y = (y :: a)\ninstance C Int where {}\npick (0 :: Int) (42 :: Int)";
+    checkMlfUnbound "B3 shadowed default forall cannot expose a generated a0 to the RHS"
+      "a0"
+      "class C p where { pick :: forall a. forall a. p -> a -> p; pick x y = let { k :: a0 -> b -> b; k _ v = (\\u -> v) (y :: a0) } in k y x }\ninstance C Int where {}\npick (42 :: Int) True";
+    let {
+      checkMlfFirstError label body = do {
+        result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "Main.emlf"
+          (mlfHeader ++ ("module Main where\nimport MLF.Primitive\n" ++ body));
+        check label (case result of {
+          Left (CompileError ModuleResolution msg) -> recursiveEndsWith "name is not in scope: missingValue" msg;
+          _ -> False
+        })
+      }
+    };
+    checkMlfFirstError "B3 MLF reports the local RHS error before the invalid signature"
+      "main = let { k :: MissingType; k = missingValue } in k\n";
+    checkMlfFirstError "B3 MLF reports the instance method error before the invalid head"
+      "class C p where { pick :: p -> p }\ninstance C MissingType where { pick x = missingValue }\nmain = 0\n";
+    -- Shared-haskell-v1 SSignature retains RHS-before-type first-error order
+    sharedOrderErr <- C.compileModulesWithPrelude ImplicitPrelude M.empty "SharedOrder.hs"
+      (source "f :: Int\nf = let { k :: MissingType; k = missingValue } in 0\nmain = printInt f");
+    check "B3 shared-haskell-v1 local signature preserves RHS-before-type first error"
+      (case sharedOrderErr of {
+        Left err ->
+          (case C.phase err of { ModuleResolution -> True; _ -> False })
+            && recursiveContains "missingValue" (C.diagnostic err);
+        Right _ -> False
+      });
+    sharedInstanceErr <- C.compileModulesWithPrelude ImplicitPrelude M.empty "SharedInstanceOrder.hs"
+      (source "class C a where { pick :: a -> a }\ninstance C MissingType where { pick x = missingValue }\nmain = printInt 0");
+    check "B3 shared-haskell-v1 reports the instance method error before the invalid head"
+      (case sharedInstanceErr of {
+        Left (CompileError ModuleResolution msg) -> recursiveEndsWith "name is not in scope: missingValue" msg;
+        _ -> False
+      });
+    checkMlfUnbound "B3 qualified local under outer explicit forall preserves closed baseline parity (implicit)"
+      "a"
+      "outer :: forall a. a -> a\nouter x = let { k :: Eq b => b -> a; k z = if z == z then x else x } in k True\nouter 42";
+    checkMlfUnbound "B3 qualified local under outer explicit forall preserves closed baseline parity (explicit)"
+      "a"
+      "outer :: forall a. a -> a\nouter x = let { k :: forall b. Eq b => b -> a; k z = if z == z then x else x } in k True\nouter 42";
+    checkMlfUnbound "B3 recursive local under outer explicit forall preserves closed baseline parity (implicit)"
+      "a"
+      "outer :: forall a. a -> a\nouter x = let { go :: [b] -> a; go [] = x; go (_ : ys) = go ys } in go [True]\nouter 42";
+    checkMlfUnbound "B3 recursive local under outer explicit forall preserves closed baseline parity (explicit)"
+      "a"
+      "outer :: forall a. a -> a\nouter x = let { go :: forall b. [b] -> a; go [] = x; go (_ : ys) = go ys } in go [True]\nouter 42";
+    check "B3 shared-haskell-v1 still rejects implicit forall on top-level and local signatures"
+      (all reject
+         ["f :: a -> a\nf x = x\nmain = f 42",
+          "main = let { f :: a -> a; f x = x } in f 42",
+          "main = f 42 where { f :: a -> a; f x = x }"]);
     mlfInt "f, g :: Int -> Int\nf 0 = 1\nf n = n\ng x = x + 1\nf 0 + f 40 + g 0" 42;
     mlfScriptInt "(%%), (##) :: Int -> Int -> Int\nx %% y = x + y\nx ## y = x - y\n(50 ## 10) %% 2" 42;
     mlfInt "let { x, y :: Int; x = 40; y = 2 } in x + y" 42;
@@ -7120,6 +7355,9 @@ module MLF.Tests.SharedFrontend where {
       "type Apply2 (f :: * -> * -> *) x y = f x y\ntype Pair a b = (a, b)\nf :: Apply2 Pair Int Int -> Int\nf (a, b) = a + b\nf (1, 2)" ModuleResolution "partially applied";
     expectPhase "qualified type (=>) in type synonym RHS rejected" ImplicitPrelude M.empty
       "type EqFun a = Eq a => a -> Bool\n42" ModuleResolution "qualified types";
+    expectPhase "qualified type under forall in type synonym RHS rejected" ImplicitPrelude M.empty
+      "class C a where { method :: a -> Int }\ntype MyQual = forall a. C a => a -> Int\n42"
+      ModuleResolution "qualified types (=>) are not allowed in type synonym MyQual";
     expectPhase "standalone bot in type synonym RHS rejected" ImplicitPrelude M.empty
       "type BotAlias = bot\n42" ModuleResolution "bottom type";
     expectPhase "rigid bot bound in type synonym RHS rejected" ImplicitPrelude M.empty
