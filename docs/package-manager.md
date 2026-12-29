@@ -478,19 +478,24 @@ header, may declare standard allowlisted GHC `LANGUAGE` extensions, and may
 include skippable GHC pragmas (`OPTIONS_GHC`, `MINIMAL`, `INLINE`,
 `INLINABLE`, `INLINEABLE`, `NOINLINE`).
 
+Package `"version"` fields accept three-component (`MAJOR.MINOR.PATCH`) or
+four-component Hackage PVP (`MAJOR.MINOR.PATCH.REVISION`) non-negative integer
+versions.
+
 For non-`shared-haskell-v1` modules that declare `{-# LANGUAGE CPP #-}` in
 their prologue, the package manager preprocesses the source with host
-`clang -E -P -traditional-cpp -x c -undef -nostdinc` before lexing and
-parsing. External header inclusion directives (`#include`, `#include_next`,
-`#import`, and digraph equivalents) are explicitly rejected fail-closed.
-Effective CPP macros are assembled in lowest-to-highest precedence order:
-built-in `MIN_VERSION_base(a,b,c)` (`4.17.0`), direct dependency
-`MIN_VERSION_<dep>(a,b,c)` macros (with `-` mapped to `_` and each numeric
-version component bounded to 9 digits), package-level `"cpp-defines"`, and
-target-level `"cpp-defines"`. The optional `"cpp-defines"` object maps valid
-macro names or function-like macro signatures to single-line string values,
-is forbidden under `"shared-haskell-v1"`, and is bound together with the
-`clang` tool identity and preprocessed source SHA-256 into crate cache keys.
+`clang -E -P -traditional-cpp -x c -undef -nostdinc -Wno-invalid-pp-token -Wno-unicode -Wno-trigraphs`
+before lexing and parsing. External header inclusion directives (`#include`,
+`#include_next`, `#import`, and digraph equivalents) are explicitly rejected
+fail-closed. Effective CPP macros are assembled in lowest-to-highest precedence
+order: built-in `MIN_VERSION_base(a,b,c)` (`4.17.0`), direct dependency
+`MIN_VERSION_<dep>(a,b,c)` macros (with `-` mapped to `_`, using the first three
+components of 3- or 4-component dependency versions, each bounded to 9 digits),
+package-level `"cpp-defines"`, and target-level `"cpp-defines"`. The optional
+`"cpp-defines"` object maps valid macro names or function-like macro signatures
+to single-line string values, is forbidden under `"shared-haskell-v1"`, and is
+bound together with the `clang` tool identity and preprocessed source SHA-256
+into crate cache keys.
 
 ## Caching and locks
 
