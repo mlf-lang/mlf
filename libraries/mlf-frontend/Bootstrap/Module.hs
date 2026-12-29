@@ -2027,6 +2027,188 @@ resolvePredicateIn ctx avoid names env predicate =
             arguments' <- mapM (resolveTypeIn ctx avoid names env) arguments
             Right (SPredicate name' arguments')
 
+freshSynonymHiddenVar :: Set String -> Map String Int -> String -> (String, Set String, Map String Int)
+freshSynonymHiddenVar used counters base =
+  let stem = Parser.implicitTypeVarPrefix ++ ("syn$" ++ base)
+      findFrom i =
+        let candidate = stem ++ showInt i
+         in if Set.member compareString candidate used
+              then findFrom (i + 1)
+              else
+                let used' = Set.insert compareString candidate used
+                    counters' = M.insert compareString base (i + 1) counters
+                 in seq used' (seq counters' (candidate, used', counters'))
+   in case M.lookup compareString base counters of
+        Nothing ->
+          if Set.member compareString stem used
+            then findFrom 0
+            else
+              let used' = Set.insert compareString stem used
+                  counters' = M.insert compareString base 0 counters
+               in seq used' (seq counters' (stem, used', counters'))
+        Just start -> findFrom start
+
+-- Leading quantifiers that only appear after type-synonym expansion (from the
+-- synonym RHS or brought to the head via a synonym argument) must not capture
+-- source-level annotations in the definition RHS.
+hideLeadingForalls :: Set String -> SType -> SType
+hideLeadingForalls avoid ty =
+  case ty of
+    SForall _ _ _ _ ->
+      let initialUsed =
+            foldlStrict
+              (\acc v -> Set.insert compareString v acc)
+              avoid
+              (Parser.freeTypeVarsInOrder Set.empty ty)
+          go used counters renames revBinders cur =
+            case cur of
+              SForall flag name bound body ->
+                let bound' = Parser.renameFreeTypeVars renames bound
+                 in case freshSynonymHiddenVar used counters name of
+                      (hidden, used', counters') ->
+                        let renames' = M.insert compareString name hidden renames
+                         in seq
+                              renames'
+                              (go used' counters' renames' ((flag, hidden, bound') : revBinders) body)
+              _ ->
+                let body' = Parser.renameFreeTypeVars renames cur
+                 in foldlStrict
+                      (\rest (flag, hidden, bound') -> SForall flag hidden bound' rest)
+                      body'
+                      revBinders
+       in go initialUsed M.empty M.empty [] ty
+    _ -> ty
+
+resolveAnnotationTypeWithSynonyms ::
+  FrontendContext ->
+  Set String ->
+  Bindings ->
+  Interface ->
+  SType ->
+  Either String SType
+resolveAnnotationTypeWithSynonyms ctx avoid names env rootTy =
+  let peel revPrefix curAvoid cur =
+        case cur of
+          SForall flag name bound body ->
+            do
+              bound' <- resolveTypeIn ctx curAvoid names env bound
+              let nextAvoid = Set.insert compareString name curAvoid
+              seq nextAvoid (peel ((flag, name, bound') : revPrefix) nextAvoid body)
+          _ ->
+            do
+              -- A bare synonym must be nullary and closed. Reuse its expanded
+              -- RHS without first renaming each binder against the outer scope.
+              -- The hiding pass below still avoids the entire visible prefix.
+              core <- case cur of
+                SCon _ [] -> resolveTypeIn ctx Set.empty names env cur
+                _ -> resolveTypeIn ctx curAvoid names env cur
+              let hiddenCore = hideLeadingForalls curAvoid core
+              Right
+                ( foldlStrict
+                    (\rest (flag, name, bound') -> SForall flag name bound' rest)
+                    hiddenCore
+                    revPrefix
+                )
+   in peel [] avoid rootTy
+
+startsWithExplicitForall :: SType -> Bool
+startsWithExplicitForall ty =
+  case ty of
+    SForall _ _ _ _ -> True
+    _ -> False
+
+-- Resolve a value signature and compute the source-visible RHS type-variable
+-- scope after type-synonym expansion. In mlf-haskell-v1, signatures without an
+-- explicit outermost forall or exists implicitly quantify remaining free type
+-- variables outside the enclosing resolved scope using unspellable $implicit$
+-- names so they cannot leak into the RHS.
+resolveValueAnnotationIn ::
+  Bool ->
+  FrontendContext ->
+  Set String ->
+  Bindings ->
+  Interface ->
+  SAnnotation ->
+  Either String (SAnnotation, Set String)
+resolveValueAnnotationIn isMlf ctx typeScope names env annotation =
+  let resolveWithSynonyms avoid ty =
+        if M.null (contextSynonyms ctx)
+          then resolveType names env ty
+          else resolveAnnotationTypeWithSynonyms ctx avoid names env ty
+   in case annotation of
+        SAnnotation variables ty ->
+          if not (null variables)
+            then do
+              let avoid = Set.union compareString typeScope (Set.fromList compareString variables)
+              ty' <- resolveWithSynonyms avoid ty
+              seq typeScope (Right (SAnnotation variables ty', typeScope))
+            else
+              if not isMlf || startsWithExplicitForall ty
+                then do
+                  ty' <- resolveWithSynonyms typeScope ty
+                  let rhsScope =
+                        if isMlf
+                          then Parser.explicitBoundVars typeScope ty'
+                          else typeScope
+                  seq rhsScope (Right (SAnnotation [] ty', rhsScope))
+                else
+                  let freeVars = Parser.freeTypeVarsInOrder typeScope ty
+                   in if null freeVars
+                        then do
+                          ty' <- resolveWithSynonyms typeScope ty
+                          seq typeScope (Right (SAnnotation [] ty', typeScope))
+                        else do
+                          let renames =
+                                foldlStrict
+                                  (\acc v -> M.insert compareString v (Parser.implicitTypeVarName v) acc)
+                                  M.empty
+                                  freeVars
+                              renamedTy = Parser.renameFreeTypeVars renames ty
+                              avoid =
+                                foldlStrict
+                                  (\acc v -> Set.insert compareString (Parser.implicitTypeVarName v) acc)
+                                  typeScope
+                                  freeVars
+                          core <- resolveWithSynonyms avoid renamedTy
+                          let wrapped =
+                                foldr
+                                  (\v rest -> SForall Flexible (Parser.implicitTypeVarName v) SBottom rest)
+                                  core
+                                  freeVars
+                          seq typeScope (Right (SAnnotation [] wrapped, typeScope))
+
+resolveOptionalValueAnnotationIn ::
+  Bool ->
+  FrontendContext ->
+  Set String ->
+  Bindings ->
+  Interface ->
+  Maybe SAnnotation ->
+  Either String (Maybe SAnnotation, Set String)
+resolveOptionalValueAnnotationIn isMlf ctx typeScope names env annotation =
+  case annotation of
+    Nothing -> seq typeScope (Right (Nothing, typeScope))
+    Just value ->
+      do
+        (value', rhsScope) <- resolveValueAnnotationIn isMlf ctx typeScope names env value
+        seq rhsScope (Right (Just value', rhsScope))
+
+resolveRecursiveModeScopedIn ::
+  Bool ->
+  FrontendContext ->
+  Set String ->
+  Bindings ->
+  Interface ->
+  RecursiveMode ->
+  Either String (RecursiveMode, Set String)
+resolveRecursiveModeScopedIn isMlf ctx typeScope names env mode =
+  case mode of
+    InferRecursive -> seq typeScope (Right (InferRecursive, typeScope))
+    CheckRecursive annotation ->
+      do
+        (annotation', rhsScope) <- resolveValueAnnotationIn isMlf ctx typeScope names env annotation
+        seq rhsScope (Right (CheckRecursive annotation', rhsScope))
+
 resolveAnnotation names env annotation =
   resolveAnnotationIn emptyFrontendContext Set.empty names env annotation
 
@@ -2039,7 +2221,10 @@ resolveAnnotationIn ctx avoid names env annotation =
               if null variables
                 then avoid
                 else Set.union compareString avoid (Set.fromList compareString variables)
-        ty' <- resolveTypeIn ctx avoid' names env ty
+        ty' <-
+          if M.null (contextSynonyms ctx)
+            then resolveType names env ty
+            else resolveAnnotationTypeWithSynonyms ctx avoid' names env ty
         Right (SAnnotation variables ty')
 
 resolveOptionalAnnotation names env annotation =
@@ -2280,10 +2465,10 @@ validateRecordFieldFor env ctorOwner tySpelling con declaredFields fieldRef =
           else Left ("field " ++ (fieldRef ++ (" does not belong to constructor " ++ con)))
       _ -> Left ("not a record field: " ++ fieldRef)
 
-resolvePattern = resolvePatternWith emptyFrontendContext
+resolvePattern = resolvePatternWith emptyFrontendContext Set.empty
 
-resolvePatternWith ctx bindings env bound pattern =
-  let child = resolvePatternWith ctx bindings env bound
+resolvePatternWith ctx avoid bindings env bound pattern =
+  let child = resolvePatternWith ctx avoid bindings env bound
       constructorName name =
         if D.sourceBuiltinConstructor name
           then Right name
@@ -2326,7 +2511,7 @@ resolvePatternWith ctx bindings env bound pattern =
           fmap (R.NestedPattern n) (mapM child patterns)
         SAnnotatedPattern n ty -> do
           binder <- newBinder n
-          fmap (R.AnnotatedPattern binder) (Fresh.freshLift (resolveAnnotationIn ctx Set.empty bindings env ty))
+          fmap (R.AnnotatedPattern binder) (Fresh.freshLift (resolveAnnotationIn ctx avoid bindings env ty))
         SDefaultPattern n -> fmap R.DefaultPattern (optionalBinder n)
         SIntPattern n -> return (R.IntPattern n)
         SStringPattern t -> return (R.StringPattern t)
@@ -2748,21 +2933,29 @@ resolveExpr = resolveExprIn emptyFrontendContext False
 
 resolveFileExpr = resolveFileExprIn emptyFrontendContext False
 
-resolveExprIn ctx mlfFixity = resolveExprUsingWith ctx mlfFixity (resolveApplicationIn (Just M.empty))
+resolveExprIn ctx mlfFixity = resolveExprInScoped ctx mlfFixity Set.empty
 
-resolveFileExprIn ctx mlfFixity =
-  resolveExprUsingWith
+resolveFileExprIn ctx mlfFixity = resolveFileExprInScoped ctx mlfFixity Set.empty
+
+resolveExprInScoped ctx isMlf typeScope =
+  resolveExprUsingWithScoped isMlf ctx typeScope (resolveApplicationIn (Just M.empty))
+
+resolveFileExprInScoped ctx isMlf typeScope =
+  resolveExprUsingWithScoped
+    isMlf
     ctx
-    mlfFixity
+    typeScope
     (resolveApplicationsWith R.fileLeaf R.fileApplication R.fileApplicationPair (resolvedSiteWith R.fileCallSite) (Just M.empty))
 
 resolveExprUsing application = resolveExprUsingWith emptyFrontendContext False application
 
-resolveExprUsingWith ctx mlfFixity application bindings env expression =
+resolveExprUsingWith ctx mlfFixity = resolveExprUsingWithScoped mlfFixity ctx Set.empty
+
+resolveExprUsingWithScoped isMlf ctx typeScope application bindings env expression =
   let normalized = if Surface.readyFor Surface.ParsedDo expression then expression else Desugar.desugarDo expression
    in do
-        fixed <- if mlfFixity then resolveFixityExpr env (contextFixities ctx) normalized else Right normalized
-        Fresh.runFreshFrom Set.empty (resolveBoundUsingWith ctx application bindings env M.empty fixed)
+        fixed <- if isMlf then resolveFixityExpr env (contextFixities ctx) normalized else Right normalized
+        Fresh.runFreshFrom Set.empty (resolveBoundUsingScopedWith isMlf ctx typeScope application bindings env M.empty fixed)
 
 entryExpr crate entry =
   let source = resolvedSource entry
@@ -2868,12 +3061,14 @@ resolveBound bindings env names expression =
 
 resolveBoundUsing = resolveBoundUsingWith emptyFrontendContext
 
+resolveBoundUsingWith ctx = resolveBoundUsingScopedWith False ctx Set.empty
+
 -- Allocate slots in source order. Pending parameters only carry the
 -- resolved annotation and binder. Materialize a lexical environment on
 -- demand, so an unused prefix never forces its keys or the outer scope.
 data ResolvedParameters = NoParameters | MoreParameters Binder (Maybe SAnnotation) ResolvedParameters
 
-resolveParameters ctx bindings env walk bound root =
+resolveParameters ctx avoid bindings env walk bound root =
   Fresh.Fresh
     ( \start used ->
         let scope index local term = case term of
@@ -2887,7 +3082,7 @@ resolveParameters ctx bindings env walk bound root =
               MoreParameters b a rest ->
                 let value = R.Lam b a body in seq value (restore rest value)
             loop frames index term = case term of
-              SLam n a body -> case resolveOptionalAnnotationIn ctx Set.empty bindings env a of
+              SLam n a body -> case resolveOptionalAnnotationIn ctx avoid bindings env a of
                 Left message -> Left message
                 Right ann ->
                   let next = advanceIdentity index 1
@@ -2899,10 +3094,11 @@ resolveParameters ctx bindings env walk bound root =
          in loop NoParameters start root
     )
 
-resolveBoundUsingWith ctx application bindings env bound expression =
-  let walk = resolveBoundUsingWith ctx application bindings env
+resolveBoundUsingScopedWith isMlf ctx typeScope application bindings env bound expression =
+  let walkWith nextTypeScope = resolveBoundUsingScopedWith isMlf ctx nextTypeScope application bindings env
+      walk = walkWith typeScope
       child = walk bound
-      pat = resolvePatternWith ctx bindings env bound
+      pat = resolvePatternWith ctx typeScope bindings env bound
       under ps = extendBinders bound (concatMap R.patternBinders ps)
    in case expression of
         SVar name ->
@@ -2940,21 +3136,45 @@ resolveBoundUsingWith ctx application bindings env bound expression =
         SStringLit s -> return (R.StringLit s)
         SBoolLit b -> return (R.BoolLit b)
         SPrimitive p -> return (R.Prim p)
-        SLam _ _ _ -> resolveParameters ctx bindings env walk bound expression
+        SLam _ _ _ -> resolveParameters ctx typeScope bindings env walk bound expression
         SApp a b -> application child a b
         SApplyDictionaries _ _ -> Fresh.freshFail "dictionary applications are reserved for class translation"
         SBindDictionaries _ _ -> Fresh.freshFail "dictionary binders are reserved for class translation"
         SLet n a b -> do v <- child a; binder <- newBinder n; fmap (R.Let binder v) (walk (extendBinders bound [binder]) b)
-        SAnn a t -> do v <- child a; fmap (R.Ann v) (Fresh.freshLift (resolveAnnotationIn ctx Set.empty bindings env t))
-        SSignature a t -> do v <- child a; fmap (R.Signature v) (Fresh.freshLift (resolveAnnotationIn ctx Set.empty bindings env t))
+        SAnn a t ->
+          if isMlf
+            then case resolveAnnotationIn ctx typeScope bindings env t of
+              Left err -> do
+                -- Keep expression errors ahead of annotation errors.
+                _ <- child a
+                Fresh.freshFail err
+              Right t' -> do
+                let innerScope = Parser.qualifiedAnnBoundVars typeScope t'
+                v <- seq innerScope (walkWith innerScope bound a)
+                return (R.Ann v t')
+            else do
+              v <- child a
+              fmap (R.Ann v) (Fresh.freshLift (resolveAnnotationIn ctx typeScope bindings env t))
+        SSignature a t ->
+          if isMlf
+            then case resolveValueAnnotationIn True ctx typeScope bindings env t of
+              Left err -> do
+                _ <- child a
+                Fresh.freshFail err
+              Right (t', rhsScope) -> do
+                v <- walkWith rhsScope bound a
+                return (R.Signature v t')
+            else do
+              v <- child a
+              fmap (R.Signature v) (Fresh.freshLift (resolveAnnotationIn ctx typeScope bindings env t))
         SLetRec defs b -> do
           binders <- mapM (\(n, _, _) -> newBinder n) defs
           let local = extendBinders bound binders
           ds <-
             mapM
               ( \(binder, (_, mode, value)) -> do
-                  m <- Fresh.freshLift (resolveRecursiveModeIn ctx Set.empty bindings env mode)
-                  fmap (binder,m,) (walk local value)
+                  (m, rhsScope) <- Fresh.freshLift (resolveRecursiveModeScopedIn isMlf ctx typeScope bindings env mode)
+                  fmap (binder,m,) (walkWith rhsScope local value)
               )
               (zip binders defs)
           fmap (R.LetRec ds) (walk local b)
@@ -3310,9 +3530,9 @@ renameInstance shared names env =
     env
 
 renameInstanceWithMethods visibleMethods names env inst =
-  renameInstanceWithMethodsIn emptyFrontendContext resolveExpr visibleMethods names env inst
+  renameInstanceWithMethodsIn False emptyFrontendContext (\_ -> resolveExpr) visibleMethods names env inst
 
-renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
+renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env inst =
   do
     let derivedPrimitive = isJust (trustedPrimitiveClass (instanceClass inst)) || isJust (derivingClassName (instanceClass inst))
     klass <- lookupClassEntity (instanceClass inst) env
@@ -3335,6 +3555,22 @@ renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
                 (Left ("instance method is not visible: " ++ fst method))
           )
           (instanceMethods inst)
+    let avoid = Set.fromList compareString (map fst (instanceVariables inst))
+        resolveInstanceHead = do
+          mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst)
+          mapM (resolveTypeIn ctx avoid names env) (instanceHead inst)
+    -- Share the expanded head, but report its error only after methods and
+    -- context. A failed head supplies no scope to the diagnostic traversal.
+    let methodTypeScope =
+          if isMlf
+            then case resolveInstanceHead of
+              Left _ -> Set.empty
+              Right resolved ->
+                foldlStrict
+                  (\acc v -> Set.insert compareString v acc)
+                  avoid
+                  (concatMap (Parser.freeTypeVarsInOrder Set.empty) resolved)
+            else Set.empty
     originals <- if eqString (owner klass) "MLF.Primitive" then Prelude.standardDefaults (spelling klass) (instanceMethods inst) else Right (instanceMethods inst)
     methods <-
       mapM
@@ -3343,13 +3579,13 @@ renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
               let methodEntity = Entity (owner klass) (fst method) (Method (spelling klass))
               name <- termId names methodEntity
               validateDefiningInfixHead ctx env methodEntity (fst method) (snd method)
-              body <- readExpr names env (snd method)
+              body <- seq methodTypeScope (readExprWithScope methodTypeScope names env (snd method))
               Right (name, body)
         )
         originals
-    let avoid = Set.fromList compareString (map fst (instanceVariables inst))
     context <- mapM (resolvePredicateIn ctx avoid names env) (instanceContext inst)
     name <- bindingSpelling names klass
+    head <- resolveInstanceHead
     let suppliedIds = Set.fromList compareInt (map (\(i, _) -> V.toInt i) methods)
         filledDefaults =
           if eqString (owner klass) "MLF.Primitive"
@@ -3362,8 +3598,6 @@ renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
                       else Just (methodSlot, R.Global defaultSlot)
                 )
                 (M.findWithDefault compareString [] name (contextClassDefaults ctx))
-    mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst)
-    head <- mapM (resolveTypeIn ctx avoid names env) (instanceHead inst)
     Right (R.Instance (instanceVariables inst) context name head (append methods filledDefaults))
 
 buildWrapperAnnotation :: DataDecl -> ConstructorDecl -> SAnnotation
@@ -3556,36 +3790,73 @@ buildModuleSelectors names source resolvedDatatypes =
                           uniqueFields
            in mapEither concat (mapM buildDatatypeSelectors (zip (sourceDatatypes source) resolvedDatatypes))
 
-peelMethodScheme :: SType -> ([(Flag, String, SType)], [SPredicate], SType)
-peelMethodScheme ty =
-  case ty of
-    SForall flag v bound body ->
-      case peelMethodScheme body of
-        (vars, preds, res) -> ((flag, v, bound) : vars, preds, res)
-    SQualified preds body -> ([], preds, body)
-    _ -> ([], [], ty)
-
-buildClassDefaultAnnotation :: String -> [(String, Kind)] -> SType -> SAnnotation
-buildClassDefaultAnnotation canonicalCls clsParams resolvedMethodTy =
-  let clsParamNames = map fst clsParams
-      clsParamSet = Set.fromList compareString clsParamNames
-      safeMethodTy = substSType clsParamSet M.empty resolvedMethodTy
-      clsPred = SPredicate canonicalCls (map (\(v, _) -> STVar v) clsParams)
-   in case peelMethodScheme safeMethodTy of
-        (methodVars, methodPreds, bodyTy) ->
-          let boundNames = append clsParamNames (map (\(_, v, _) -> v) methodVars)
-              freeExtra = Parser.freeTypeNames boundNames safeMethodTy
-              clsQuantifiers =
-                map (\(v, k) -> (Flexible, v, if Kind.eqKind k Star then SBottom else SBottomKind k)) clsParams
-              extraQuantifiers = map (\v -> (Flexible, v, SBottom)) freeExtra
-              allQuantifiers = append clsQuantifiers (append extraQuantifiers methodVars)
-              allPreds = clsPred : methodPreds
-              dmTy =
-                foldr
-                  (\(flag, v, bound) rest -> SForall flag v bound rest)
-                  (SQualified allPreds bodyTy)
-                  allQuantifiers
-           in SAnnotation [] dmTy
+-- Only the $dm copy is renamed. Position zero denotes a class parameter.
+-- The last *visible* method binder owns its spelling in the RHS. In
+-- particular, validateBinders sees even the quantifiers past the point
+-- where leadingVariables stops, so those must not overwrite this owner.
+-- Names found only past that boundary keep their last spelling in the
+-- signature without entering the scope of the method body.
+buildClassDefaultAnnotation :: String -> [(String, Kind)] -> Set String -> SType -> (SAnnotation, Set String)
+buildClassDefaultAnnotation canonicalCls clsParams clsParamSet methodTy =
+  let classPositions = M.fromList compareString (map (\(v, _) -> (v, 0)) clsParams)
+      collect i inPrefix scope positions ty =
+        case ty of
+          SForall flag v lower body ->
+            let next = i + 1
+                visible = inPrefix && Parser.isExplicitRhsBinder flag v lower
+                scope' = if visible then Set.insert compareString v scope else scope
+                positions' =
+                  if visible || Set.notMember compareString v scope
+                    then M.insert compareString v i positions
+                    else positions
+             in seq next (seq scope' (seq positions' (collect next visible scope' positions' body)))
+          _ -> (scope, positions)
+   in case collect 1 True clsParamSet classPositions methodTy of
+        (scope, owners) ->
+          let hideClassVar acc (v, _) =
+                if M.get compareString v owners == 0
+                  then acc
+                  else M.insert compareString v (Parser.implicitTypeVarName ("dm$class$" ++ v)) acc
+              classRenames = foldlStrict hideClassVar M.empty clsParams
+              classVar v = M.findWithDefault compareString v v classRenames
+              clsPred = SPredicate canonicalCls (map (\(v, _) -> STVar (classVar v)) clsParams)
+              revClass =
+                foldlStrict
+                  (\acc (v, k) -> (Flexible, classVar v, if Kind.eqKind k Star then SBottom else SBottomKind k) : acc)
+                  []
+                  clsParams
+              extras = Parser.freeTypeVarsInOrder clsParamSet methodTy
+              revPrefix = foldlStrict (\acc v -> (Flexible, Parser.implicitTypeVarName v, SBottom) : acc) revClass extras
+              initialRenames =
+                foldlStrict
+                  (\acc v -> M.insert compareString v (Parser.implicitTypeVarName v) acc)
+                  classRenames
+                  extras
+              -- A quantifier scopes over its body, never its own lower bound.
+              -- Walk the spine once, then rebuild from the inside out.
+              go i renames revBinders ty =
+                case ty of
+                  SForall flag v bound body ->
+                    let bound' = Parser.renameFreeTypeVars renames bound
+                        keep = M.get compareString v owners == i
+                        name = if keep then v else Parser.implicitTypeVarName ("dm$" ++ showInt i)
+                        renames' =
+                          if keep
+                            then M.delete compareString v renames
+                            else M.insert compareString v name renames
+                        next = i + 1
+                        more = (flag, name, bound') : revBinders
+                     in seq bound' (seq name (seq renames' (seq next (go next renames' more body))))
+                  _ ->
+                    let qualified = case Parser.renameFreeTypeVars renames ty of
+                          SQualified preds body -> SQualified (clsPred : preds) body
+                          body -> SQualified [clsPred] body
+                     in foldlStrict
+                          (\rest (flag, v, bound) -> SForall flag v bound rest)
+                          qualified
+                          revBinders
+              dmTy = go 1 initialRenames revPrefix methodTy
+           in seq scope (seq dmTy (SAnnotation [] dmTy, scope))
 
 buildModuleClassDefaults ::
   (Bindings -> Interface -> SExpr -> Either String (R.Expr Declaration)) ->
@@ -3594,17 +3865,18 @@ buildModuleClassDefaults ::
   SourceModule ->
   [R.Class Declaration] ->
   Either String [Dependency.Bound]
-buildModuleClassDefaults = buildModuleClassDefaultsIn emptyFrontendContext
+buildModuleClassDefaults readExpr = buildModuleClassDefaultsIn False emptyFrontendContext (\_ -> readExpr)
 
 buildModuleClassDefaultsIn ::
+  Bool ->
   FrontendContext ->
-  (Bindings -> Interface -> SExpr -> Either String (R.Expr Declaration)) ->
+  (Set String -> Bindings -> Interface -> SExpr -> Either String (R.Expr Declaration)) ->
   Bindings ->
   Interface ->
   SourceModule ->
   [R.Class Declaration] ->
   Either String [Dependency.Bound]
-buildModuleClassDefaultsIn ctx readExpr names env source resolvedClasses =
+buildModuleClassDefaultsIn isMlf ctx readExprWithScope names env source resolvedClasses =
   let defs = sourceClassDefaults (sourceFrontendDecls source)
    in if null defs
         then Right []
@@ -3616,8 +3888,8 @@ buildModuleClassDefaultsIn ctx readExpr names env source resolvedClasses =
                   ( concatMap
                       ( \(origCls, R.Class canonicalCls clsParams _ resMethods) ->
                           zipWith
-                            ( \(origMethodName, _) (_, resMethodTy) ->
-                                ((className origCls, origMethodName), (canonicalCls, clsParams, resMethodTy))
+                            ( \(origMethodName, origMethodTy) (_, resMethodTy) ->
+                                ((className origCls, origMethodName), (canonicalCls, clsParams, origMethodTy, resMethodTy))
                             )
                             (classMethods origCls)
                             resMethods
@@ -3628,44 +3900,52 @@ buildModuleClassDefaultsIn ctx readExpr names env source resolvedClasses =
                 ( \(origClsName, origMethodName, defaultExpr) ->
                     case M.lookup (comparePair compareString compareString) (origClsName, origMethodName) methodMap of
                       Nothing -> Left ("default method for undeclared class method: " ++ (origClsName ++ ("." ++ origMethodName)))
-                      Just (canonicalCls, clsParams, resolvedMethodTy) ->
+                      Just (canonicalCls, clsParams, origMethodTy, resolvedMethodTy) ->
                         do
                           let methodEntity = Entity modName origMethodName (Method origClsName)
+                              clsParamSet = Set.fromList compareString (map fst clsParams)
                           dmSlot <- termId names (Entity modName ("$dm$" ++ (origClsName ++ ("$" ++ origMethodName))) Value)
                           validateDefiningInfixHead ctx env methodEntity origMethodName defaultExpr
-                          dmBody <- readExpr names env defaultExpr
-                          let dmAnn = buildClassDefaultAnnotation canonicalCls clsParams resolvedMethodTy
-                          Right (Dependency.Bound dmSlot (Just dmAnn) dmBody)
+                          dmMethodTy <-
+                            if M.null (contextSynonyms ctx)
+                              then Right resolvedMethodTy
+                              else resolveAnnotationTypeWithSynonyms ctx clsParamSet names env origMethodTy
+                          case buildClassDefaultAnnotation canonicalCls clsParams clsParamSet dmMethodTy of
+                            (dmAnn, scope) -> do
+                              let dmTypeScope = if isMlf then scope else Set.empty
+                              dmBody <- seq dmTypeScope (readExprWithScope dmTypeScope names env defaultExpr)
+                              Right (Dependency.Bound dmSlot (Just dmAnn) dmBody)
                 )
                 defs
 
-renameModule = renameModuleWith resolveExpr
+renameModule = renameModuleIn emptyFrontendContext resolveExprInScoped
 
-renameModuleWith readExpr = renameModuleIn emptyFrontendContext (\_ _ -> readExpr)
+renameModuleWith readExpr = renameModuleIn emptyFrontendContext (\_ _ _ -> readExpr)
 
 renameModuleIn ctx readExprFor names local env source = do
-  let readExpr = readExprFor ctx (Lexer.isMlfHaskellSyntax (sourceSyntax source))
+  let isMlf = Lexer.isMlfHaskellSyntax (sourceSyntax source)
+      readExprWithScope = readExprFor ctx isMlf
   ds <- mapM (renameDatatypeIn ctx names local env) (sourceDatatypes source)
   cs <- mapM (renameClassIn ctx names local env) (sourceClasses source)
   -- Every instance in this module sees the same imports and local declarations.
   let methods = if Lexer.isHaskellSurfaceSyntax (sourceSyntax source) then Just (sourceMethodVisible env) else Nothing
-  instances <- mapM (renameInstanceWithMethodsIn ctx readExpr methods names env) (sourceInstances source)
+  instances <- mapM (renameInstanceWithMethodsIn isMlf ctx readExprWithScope methods names env) (sourceInstances source)
   values <-
     mapM
       ( \(original, annotation, expression) -> do
           entity <- lookupEntity Terms original local
           i <- termId names entity
-          a <- resolveOptionalAnnotationIn ctx Set.empty names env annotation
+          (a, rhsScope) <- resolveOptionalValueAnnotationIn isMlf ctx Set.empty names env annotation
           validateDefiningInfixHead ctx env entity original expression
-          mapEither (Dependency.Bound i a) (readExpr names env expression)
+          mapEither (Dependency.Bound i a) (readExprWithScope rhsScope names env expression)
       )
       (sourceValues source)
   wrappers <- buildModuleWrappers names source ds
   selectors <- buildModuleSelectors names source ds
-  defaults <- buildModuleClassDefaultsIn ctx readExpr names env source cs
+  defaults <- buildModuleClassDefaultsIn isMlf ctx readExprWithScope names env source cs
   body <- case sourceBody source of
     Nothing -> Right Nothing
-    Just expression -> mapEither Just (readExpr names env expression)
+    Just expression -> mapEither Just (readExprWithScope Set.empty names env expression)
   let allBindings =
         if (null wrappers && (null selectors && null defaults))
           then values
@@ -3720,7 +4000,7 @@ resolveModuleUsing complete =
     emptyFrontendContext
     emptyOwnFrontendTables
 
-resolveModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveExprIn)
+resolveModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveExprInScoped)
 
 resolveFileModuleUsing complete =
   resolveFileModuleUsingWithFrontend
@@ -3728,7 +4008,7 @@ resolveFileModuleUsing complete =
     emptyFrontendContext
     emptyOwnFrontendTables
 
-resolveFileModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveFileExprIn)
+resolveFileModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveFileExprInScoped)
 
 resolveModuleWith rename complete =
   resolveModuleWithIn

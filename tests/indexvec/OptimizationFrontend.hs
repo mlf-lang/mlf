@@ -3,7 +3,7 @@ module OptimizationFrontend (run) where
 
 import Control.Exception (ErrorCall, displayException, evaluate, try)
 import Control.Monad (forM_, unless)
-import Data.List (intercalate, mapAccumL)
+import Data.List (intercalate, isPrefixOf, mapAccumL)
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.Map as Map
@@ -1320,6 +1320,547 @@ directCursorEquivalenceChecks = do
   -- #584 M2-B R2 P2-5: canStartInfixItem backward-compatible 1-arg signature still works.
   check "canStartInfixItem preserves 1-arg SharedHaskellV1 signature"
     (Parser.canStartInfixItem [Lexer.Token "+" 1 1 1 2] && not (Parser.canStartInfixItem [Lexer.Token "`" 1 1 1 2]))
+  -- #584 B3: implicit outermost forall quantification for mlf-haskell-v1 value signatures.
+  let peelForalls ty = case ty of
+        T.SForall T.Flexible n T.SBottom rest ->
+          case peelForalls rest of
+            (ns, body) -> (H.unpack n : ns, body)
+        _ -> ([], ty)
+      -- Verify production module resolution (Modules.resolveSourceRoot) for implicit forall order,
+      -- shadowing, resolved synonym bounds, instance-head scoping (incl. Drop vs Id), and $dm isolation.
+      resolveMlfMod src =
+        case Parser.parseModuleWithProfile T.MlfHaskellV1 "ResolvedCheck.emlf" (H.literal ("-- mlf:syntax mlf-haskell-v1\nmodule ResolvedCheck where\n" ++ src)) of
+          T.Left err -> T.Left err
+          T.Right parsed ->
+            case Modules.resolveSourceRoot T.NoImplicitPrelude [parsed] of
+              T.Left err -> T.Left err
+              T.Right crate -> T.Right (crate, Modules.resolvedContents (last (Modules.resolvedCrateModules crate)))
+      findResolvedVal crate renamed target =
+        case Modules.bindingSpelling (Modules.resolvedCrateBindings crate) (Modules.Entity "ResolvedCheck" (H.literal target) Modules.Value) of
+          T.Left _ -> Nothing
+          T.Right canonical ->
+            let go [] = Nothing
+                go ((n, ann, body) : rest) =
+                  if H.unpack n == H.unpack canonical then Just (ann, body) else go rest
+             in go (Modules.renamedValues renamed)
+      expectResolvedBinders label target src wantVars =
+        case resolveMlfMod src of
+          T.Right (crate, renamed) ->
+            case findResolvedVal crate renamed target of
+              Just (T.Just (T.SAnnotation [] ty), _) ->
+                let (gotVars, _) = peelForalls ty
+                 in check (label ++ ": got " ++ show gotVars ++ ", expected " ++ show wantVars) (gotVars == wantVars)
+              _ -> fail (label ++ ": target value annotation not found: " ++ target)
+          T.Left err -> fail (label ++ ": resolve failed: " ++ H.unpack err)
+  expectResolvedBinders "B3 resolved module unconstrained withReader order" "withReader"
+    "data Reader r a = Reader r a\nwithReader :: (r' -> r) -> Reader r a -> Reader r' a\nwithReader f m = m\n"
+    ["$implicit$r'", "$implicit$r", "$implicit$a"]
+  expectResolvedBinders "B3 resolved module qualified unLift order" "unLift"
+    "class App (f :: * -> *) where { liftA :: a -> f a }\ndata Lift (f :: * -> *) a = Lift a\nunLift :: App f => Lift f a -> f a\nunLift x = x\n"
+    ["$implicit$f", "$implicit$a"]
+  expectResolvedBinders "B3 resolved module higher-kinded liftReaderT order" "liftReaderT"
+    "data ReaderT r (m :: * -> *) a = ReaderT a\nliftReaderT :: m a -> ReaderT r m a\nliftReaderT m = m\n"
+    ["$implicit$m", "$implicit$a", "$implicit$r"]
+  expectResolvedBinders "B3 resolved module higher-kinded mapReaderT order" "mapReaderT"
+    "data ReaderT r (m :: * -> *) a = ReaderT a\nmapReaderT :: (m a -> n b) -> ReaderT r m a -> ReaderT r n b\nmapReaderT f m = m\n"
+    ["$implicit$m", "$implicit$a", "$implicit$n", "$implicit$b", "$implicit$r"]
+  expectResolvedBinders "B3 resolved module rank-2 quantifies only outer free var" "applyRank2"
+    "applyRank2 :: (forall a. a -> a) -> b -> b\napplyRank2 f x = f x\n"
+    ["$implicit$b"]
+  case resolveMlfMod "applyShadow :: (forall a. a -> a) -> a -> a\napplyShadow f x = f x\n" of
+    T.Right (crate, renamed) ->
+      case findResolvedVal crate renamed "applyShadow" of
+        Just
+          ( T.Just
+              ( T.SAnnotation []
+                  ( T.SForall T.Flexible outerV T.SBottom
+                      ( T.SArrow
+                          (T.SForall T.Flexible innerV T.SBottom (T.SArrow (T.STVar innerA1) (T.STVar innerA2)))
+                          (T.SArrow (T.STVar outerA1) (T.STVar outerA2))
+                      )
+                  )
+              ),
+            _
+          ) ->
+            check "B3 resolved module rank-2 shadowing renames only outer implicit var without capturing inner forall"
+              ( H.unpack outerV == "$implicit$a"
+                  && H.unpack innerV == "a"
+                  && H.unpack innerA1 == "a"
+                  && H.unpack innerA2 == "a"
+                  && H.unpack outerA1 == "$implicit$a"
+                  && H.unpack outerA2 == "$implicit$a"
+              )
+        _ -> fail "B3 resolved module rank-2 shadowing produced unexpected AST shape"
+    T.Left err -> fail ("B3 resolved module rank-2 shadowing failed: " ++ H.unpack err)
+  case resolveMlfMod "f :: (forall (a >= a). a -> a) -> a\nf g = g\n" of
+    T.Right (crate, renamed) ->
+      case findResolvedVal crate renamed "f" of
+        Just
+          ( T.Just
+              ( T.SAnnotation []
+                  ( T.SForall T.Flexible outerV T.SBottom
+                      ( T.SArrow
+                          (T.SForall T.Flexible innerV (T.STVar lowerA) (T.SArrow (T.STVar bodyA1) (T.STVar bodyA2)))
+                          (T.STVar resA)
+                      )
+                  )
+              ),
+            _
+          ) ->
+            check "B3 resolved module inner bounded forall renames outer lower bound without capturing inner body"
+              ( H.unpack outerV == "$implicit$a"
+                  && H.unpack innerV == "a"
+                  && H.unpack lowerA == "$implicit$a"
+                  && H.unpack bodyA1 == "a"
+                  && H.unpack bodyA2 == "a"
+                  && H.unpack resA == "$implicit$a"
+              )
+        _ -> fail "B3 resolved module inner bounded forall produced unexpected AST shape"
+    T.Left err -> fail ("B3 resolved module inner bounded forall failed: " ++ H.unpack err)
+  -- Production module resolution: instance head Drop a drops a (quantifies local ident),
+  -- whereas Id a keeps a in scope; class default $dm hides implicit method vars & synonym foralls
+  -- while leaving R.Class method signature untouched.
+  let stripWrap e = case e of
+        T.SSourceDefinition b -> stripWrap b
+        T.SCallSite _ _ b -> stripWrap b
+        _ -> e
+      findLocalSigInExpr expr = case stripWrap expr of
+        T.SLam _ _ b -> findLocalSigInExpr b
+        T.SEquations [(_, b)] -> findLocalSigInExpr b
+        T.SCase _ [T.SAlternative _ b] -> findLocalSigInExpr b
+        T.SLet _ (T.SSignature _ (T.SAnnotation [] ty)) _ -> Just ty
+        T.SLet _ _ b -> findLocalSigInExpr b
+        _ -> Nothing
+  case resolveMlfMod
+    "data Tag = Tag\ntype Drop t = Tag\ntype Id t = t\ndata Box t = Box t\nclass C p where { getValue :: p -> Tag }\ninstance C (Box (Drop a)) where { getValue (Box n) = let { ident :: a -> a; ident z = z } in n }\nclass D p where { keepValue :: p -> Tag }\ninstance D (Box (Id a)) where { keepValue (Box n) = let { hold :: a; hold = n } in Tag }\n" of
+    T.Right (_, renamed) ->
+      case Modules.renamedInstances renamed of
+        [T.SInstanceDecl _ _ _ _ [(_, dropBody)], T.SInstanceDecl _ _ _ _ [(_, idBody)]] ->
+          case (findLocalSigInExpr dropBody, findLocalSigInExpr idBody) of
+            (Just dropLocalTy, Just idLocalTy) ->
+              check "B3 resolved instance head Drop a quantifies local a while Id a keeps a in scope"
+                (fst (peelForalls dropLocalTy) == ["$implicit$a"] && fst (peelForalls idLocalTy) == [])
+            _ -> fail "B3 resolved instance Drop/Id local signatures not found"
+        _ -> fail "B3 resolved instance Drop/Id produced unexpected instance list"
+    T.Left err -> fail ("B3 resolved instance Drop/Id failed: " ++ H.unpack err)
+  case resolveMlfMod
+    "type Alias p = forall a. p -> a -> a\nclass C p where\n  pickSyn :: Alias p\n  pickSyn x y = y\n  pickImp :: p -> a -> a\n  pickImp x y = y\n" of
+    T.Right (crate, renamed) ->
+      let clsMethods = case Modules.renamedClasses renamed of
+            [T.SClassDecl _ _ _ ms] -> ms
+            _ -> []
+       in case (findResolvedVal crate renamed "$dm$C$pickSyn", findResolvedVal crate renamed "$dm$C$pickImp", clsMethods) of
+            (Just (T.Just (T.SAnnotation [] dmSynTy), _), Just (T.Just (T.SAnnotation [] dmImpTy), _), [(_, clsSynTy), (_, clsImpTy)]) ->
+              check "B3 resolved $dm hides synonym & deduplicated implicit method vars while keeping R.Class untouched"
+                ( fst (peelForalls dmSynTy) == ["p", "$implicit$syn$a"]
+                    && fst (peelForalls dmImpTy) == ["p", "$implicit$a"]
+                    && fst (peelForalls clsSynTy) == ["a"]
+                    && fst (peelForalls clsImpTy) == []
+                )
+            _ -> fail "B3 resolved $dm vs R.Class annotations not found"
+    T.Left err -> fail ("B3 resolved $dm check failed: " ++ H.unpack err)
+  -- Inspect the actual class and its separately generated $dm, including
+  -- shapes rejected later by class ambiguity or dictionary field checks.
+  let resolvePick sig rhs use =
+        case resolveMlfMod
+          ("import MLF.Primitive\nclass C p where { pick :: " ++ sig ++ "; pick x y = " ++ rhs ++ " }\n" ++ use) of
+          T.Right (crate, renamed) ->
+            case (Modules.renamedClasses renamed, findResolvedVal crate renamed "$dm$C$pick") of
+              ([T.SClassDecl _ [(param, T.Star)] _ [(_, classTy)]], Just (T.Just (T.SAnnotation [] dmTy), body))
+                | H.unpack param == "p" -> pure (classTy, dmTy, body)
+              _ -> fail "B3 missing C.pick or $dm$C$pick"
+          T.Left err -> fail ("B3 class default resolution failed: " ++ H.unpack err)
+      higher = T.SBottomKind (T.KArrow T.Star T.Star)
+      pickType a = T.SArrow (T.STVar "p") (T.SArrow (T.STVar a) (T.STVar "p"))
+      pickRhs = "let { k :: a -> b -> b; k _ v = v } in k y x"
+      hidden v = "$implicit$" `isPrefixOf` H.unpack v
+      scopedK body = case findLocalSigInExpr body of
+        Just localTy -> fst (peelForalls localTy) == ["$implicit$b"]
+        Nothing -> False
+  forM_ ["a", "z"] $ \outer -> do
+    (classTy, dmTy, body) <- resolvePick
+      ("forall (" ++ outer ++ " :: * -> *). forall a. p -> a -> p") pickRhs
+      "instance C Int where {}\nresult = pick (42 :: Int) True\n"
+    check ("B3 R.Class retains both source binders for " ++ outer)
+      (Equality.eqSType classTy (T.SForall T.Flexible (H.literal outer) higher (T.SForall T.Flexible "a" T.SBottom (pickType "a"))))
+    case dmTy of
+      T.SForall T.Flexible p T.SBottom (T.SForall T.Flexible old kind (T.SForall T.Flexible a T.SBottom (T.SQualified [T.SPredicate _ [T.STVar arg]] result))) ->
+        check ("B3 $dm keeps the last visible a and quantifies only b in k for " ++ outer)
+          ( H.unpack p == "p" && H.unpack arg == "p" && H.unpack a == "a"
+              && (if outer == "a" then hidden old else H.unpack old == "z")
+              && Equality.eqSType kind higher && Equality.eqSType result (pickType "a") && scopedK body
+          )
+      _ -> fail "B3 unexpected shadowed $dm type"
+  (_, shadowClass, _) <- resolvePick "forall p. p -> p -> p" "x" ""
+  case peelForalls shadowClass of
+    ([old, "p"], T.SQualified [T.SPredicate _ [T.STVar arg]] result) ->
+      check "B3 $dm class predicate retains the hidden class parameter, not the method p"
+        ("$implicit$" `isPrefixOf` old && H.unpack arg == old && Equality.eqSType result (pickType "p"))
+    _ -> fail "B3 unexpected shadowed class parameter"
+  (_, boundedDm, boundedBody) <- resolvePick
+    "forall (a :: * -> *). forall (b >= Int). forall a. forall (a >= a). p -> a -> p"
+    "let { k :: a b -> b -> b; k _ v = v } in k y x" ""
+  case boundedDm of
+    T.SForall _ _ _ (T.SForall _ visible kind (T.SForall _ _ (T.SCon _ []) tailTy))
+      | T.SForall _ first T.SBottom (T.SForall _ second (T.STVar lower) (T.SQualified _ result)) <- tailTy ->
+          check "B3 $dm protects the visible higher-kinded a across a bound and renames each suffix interval"
+            ( H.unpack visible == "a" && Equality.eqSType kind higher && scopedK boundedBody
+                && hidden first && hidden second && H.unpack first /= H.unpack second
+                && H.unpack lower == H.unpack first && Equality.eqSType result (pickType second)
+            )
+    _ -> fail "B3 unexpected bounded $dm type"
+  (_, suffixDm, suffixBody) <- resolvePick
+    "forall (b >= Int). forall (b >= b). p -> b -> p"
+    "let { k :: b -> b; k v = v } in k x" ""
+  case suffixDm of
+    T.SForall _ _ _ (T.SForall _ old _ (T.SForall _ b (T.STVar lower) (T.SQualified _ result))) ->
+      check "B3 $dm separates duplicate bounded names without extending the RHS scope"
+        ( hidden old && H.unpack lower == H.unpack old && H.unpack b == "b"
+            && Equality.eqSType result (pickType "b") && scopedK suffixBody
+        )
+    _ -> fail "B3 unexpected duplicate bounded $dm type"
+  -- A qualified SAnn supplies only the visible prefix to nested signatures.
+  let annScope vars ty = map H.unpack (Set.toList (Parser.qualifiedAnnBoundVars (Set.singleton "t") (T.SAnnotation vars ty)))
+      annBody = T.SArrow (T.STVar "a") (T.STVar "a")
+      annPred = T.SPredicate "C" [T.STVar "a"]
+      qualifiedBody = T.SQualified [annPred] annBody
+      forallA = T.SForall T.Flexible "a" T.SBottom
+  check "B3 qualified expression keeps enclosing and directly bound variables"
+    ( annScope [] (forallA qualifiedBody) == ["a", "t"]
+        && annScope [] (T.SForall T.Flexible "a" (T.SBottomKind T.Star) qualifiedBody) == ["a", "t"]
+        && annScope [] (forallA (T.SForall T.Flexible "b" (T.STVar "a") qualifiedBody)) == ["a", "t"]
+        && annScope [] (forallA (T.SForall T.Flexible "$implicit$syn$b" T.SBottom qualifiedBody)) == ["a", "t"]
+    )
+  check "B3 plain, empty-context, nested-context and existential expressions preserve the incoming scope"
+    ( annScope [] (forallA annBody) == ["t"]
+        && annScope [] (forallA (T.SQualified [] annBody)) == ["t"]
+        && annScope [] (forallA (T.SArrow (T.STVar "t") qualifiedBody)) == ["t"]
+        && annScope ["e"] (forallA qualifiedBody) == ["t"]
+    )
+  let annValue name ty =
+        name ++ " = ((\\x -> let { y :: a; y = x } in method y) :: " ++ ty ++ ")\n"
+  case resolveMlfMod
+    ( "data Tag = Tag\nclass C a where { method :: a -> Tag }\ntype Id t = t\ntype MyQual t = t\n"
+        ++ annValue "direct" "forall a. C a => a -> Tag"
+        ++ annValue "viaBot" "forall (a >= Id bot). C a => a -> Tag"
+        ++ annValue "plain" "forall a. a -> Tag"
+        ++ annValue "viaAlias" "MyQual (forall a. C a => a -> Tag)"
+    ) of
+    T.Right (crate, renamed) ->
+      let expectAnn name expected =
+            case findResolvedVal crate renamed name of
+              Just (_, value)
+                | T.SAnn body (T.SAnnotation [] (T.SForall T.Flexible v T.SBottom core)) <- stripWrap value
+                , Just localTy <- findLocalSigInExpr body
+                , (ns, T.STVar leaf) <- peelForalls localTy ->
+                    let hasContext = case core of
+                          T.SQualified (_ : _) _ -> True
+                          _ -> False
+                        actual = (H.unpack v, hasContext, ns, H.unpack leaf)
+                     in check ("B3 resolved expression scope for " ++ name ++ ": " ++ show actual) (actual == expected)
+              _ -> fail ("B3 missing expression annotation or nested signature: " ++ name)
+       in do
+            expectAnn "direct" ("a", True, [], "a")
+            expectAnn "viaBot" ("a", True, [], "a")
+            expectAnn "plain" ("a", False, ["$implicit$a"], "$implicit$a")
+            expectAnn "viaAlias" ("$implicit$syn$a", True, ["$implicit$a"], "$implicit$a")
+    T.Left err -> fail ("B3 expression annotation resolution failed: " ++ H.unpack err)
+  case resolveMlfMod "bad = (missingValue :: MissingType)\n" of
+    T.Left err -> check "B3 MLF expression error precedes its annotation error" (hasSubstr "name is not in scope: missingValue" (H.unpack err))
+    T.Right _ -> fail "B3 unexpectedly resolved missing expression and type"
+  let badInstance clause rhs =
+        "class C p where { pick :: p -> p }\ninstance " ++ clause ++ " where { pick x = " ++ rhs ++ " }\n"
+  forM_
+    [ ("local RHS before signature", "bad = let { k :: MissingType; k = missingValue } in k\n", "missingValue"),
+      ("method before head", badInstance "C MissingType" "missingValue", "missingValue"),
+      ("context before head", badInstance "MissingContext a => C (MissingType a)" "x", "MissingContext"),
+      ("head after valid method", badInstance "C MissingType" "x", "MissingType")
+    ] $ \(label, src, missing) ->
+      case resolveMlfMod src of
+        T.Left err -> check ("B3 MLF " ++ label ++ " / " ++ H.unpack err)
+          (hasSubstr ("name is not in scope: " ++ missing) (H.unpack err))
+        T.Right _ -> fail ("B3 unexpectedly resolved " ++ label)
+  -- Standalone path (Parser.parseProgram / standaloneProgramWith) and parser boundary checks.
+  case Parser.parseProgram "StandaloneB3.emlf" "-- mlf:syntax mlf-haskell-v1\nf :: a -> a\nf x = x\nf 42\n" of
+    T.Right (T.SProgram _ progBody) ->
+      case findLocalSigInExpr progBody of
+        Just ty ->
+          check "B3 standaloneProgramWith quantifies synonym-free standalone script" (fst (peelForalls ty) == ["$implicit$a"])
+        Nothing -> fail "B3 standaloneProgramWith local signature not found"
+    _ -> fail "B3 standaloneProgramWith did not parse standalone script"
+  case resolveMlfMod "boundedOuter :: forall x (a >= x). x -> a -> x\nboundedOuter u v = let { g :: x -> a -> x; g p _ = p } in g u v\n" of
+    T.Right (crate, renamed) ->
+      case findResolvedVal crate renamed "boundedOuter" of
+        Just (_, bBody) ->
+          case findLocalSigInExpr bBody of
+            Just gTy ->
+              check "B3 resolved bounded outer forall stops explicitBoundVars after leading unconstrained x"
+                (fst (peelForalls gTy) == ["$implicit$a"])
+            Nothing -> fail "B3 resolved bounded outer forall local signature g not found"
+        Nothing -> fail "B3 resolved bounded outer value not found"
+    T.Left err -> fail ("B3 resolved bounded outer forall failed: " ++ H.unpack err)
+  expectResolvedBinders "B3 explicit outer forall keeps source binder name and does not quantify extra free var" "badExplicit"
+    "badExplicit :: forall a. a -> b\nbadExplicit x = x\n"
+    ["a"]
+  expectResolvedBinders "B3 monomorphic signature stays unquantified" "mono"
+    "data TagA = TagA\ndata TagB = TagB\nmono :: TagA -> TagB\nmono _ = TagB\n"
+    []
+  case resolveMlfMod "f :: exists a. a -> b\nf x = x\n" of
+    T.Right (crate, renamed) ->
+      case findResolvedVal crate renamed "f" of
+        Just (T.Just (T.SAnnotation [ex] (T.SArrow (T.STVar a) (T.STVar b))), _) ->
+          check "B3 explicit exists stays untouched" (H.unpack ex == "a" && H.unpack a == "a" && H.unpack b == "b")
+        _ -> fail "B3 explicit exists was altered"
+    T.Left err -> fail ("B3 explicit exists resolve failed: " ++ H.unpack err)
+  case Parser.parseExprWithProfile T.MlfHaskellV1 "AnnUntouched.emlf" "(\\x -> x) :: a -> a" of
+    T.Right (T.SAnn _ (T.SAnnotation [] (T.SArrow (T.STVar a) (T.STVar b)))) ->
+      check "B3 expression SAnn stays unquantified" (H.unpack a == "a" && H.unpack b == "a")
+    _ -> fail "B3 expression SAnn was altered"
+  case Parser.parseExprWithProfile T.MlfHaskellV1 "LamUntouched.emlf" "\\(x :: a) -> x" of
+    T.Right (T.SLam _ (T.Just (T.SAnnotation [] (T.STVar a))) _) ->
+      check "B3 lambda parameter annotation stays unquantified" (H.unpack a == "a")
+    _ -> fail "B3 lambda parameter annotation was altered"
+  case Parser.parseAnnotation "a -> b" of
+    T.Right (T.SAnnotation [] (T.SArrow (T.STVar a) (T.STVar b))) ->
+      check "B3 parseAnnotation stays raw unquantified" (H.unpack a == "a" && H.unpack b == "b")
+    _ -> fail "B3 parseAnnotation was altered"
+  case Parser.parseModuleWithProfile T.SharedHaskellV1 "SharedFree.hs" (H.literal (sharedModHeader ++ "f :: a -> a\nf x = x\n")) of
+    T.Left err -> check ("B3 SharedHaskellV1 still rejects implicit forall: " ++ H.unpack err)
+      (hasSubstr "shared signatures require explicit forall for every free type variable" (H.unpack err))
+    T.Right _ -> fail "B3 SharedHaskellV1 unexpectedly accepted implicit forall"
+  -- Outer explicit forall scopes into local let/where via production module resolution, whereas implicit forall does NOT.
+  case resolveMlfMod
+    "data MyBool = MyTrue | MyFalse\ndata MyInt = MyOne\ndata MyList t = MyNil | MyCons t (MyList t)\nclass EqC a where { eqC :: a -> a -> MyBool }\nexplicitOuter :: forall a. a -> a\nexplicitOuter x = let { y :: a; y = x; g :: a -> b -> a; g u _ = u; k :: EqC b => b -> a; k z = case eqC z z of { MyTrue -> x; MyFalse -> x }; go :: MyList b -> a; go MyNil = x; go (MyCons _ ys) = go ys } in g y (k MyTrue)\nimplicitOuter :: a -> MyInt\nimplicitOuter x = let { k :: a -> MyInt; k _ = MyOne } in k x\n" of
+    T.Right (crate, renamed) ->
+      let findSig name expr = case expr of
+            T.SLet n (T.SSignature _ (T.SAnnotation [] ty)) rest ->
+              if H.unpack n == name then Just ty else findSig name rest
+            T.SLetRec defs rest ->
+              let pick [] = findSig name rest
+                  pick ((n, T.CheckRecursive (T.SAnnotation [] ty), _) : more) =
+                    if H.unpack n == name then Just ty else pick more
+                  pick (_ : more) = pick more
+               in pick defs
+            T.SSourceDefinition b -> findSig name b
+            T.SCallSite _ _ b -> findSig name b
+            T.SLam _ _ b -> findSig name b
+            T.SEquations [(_, b)] -> findSig name b
+            T.SLet _ _ b -> findSig name b
+            _ -> Nothing
+       in case (findResolvedVal crate renamed "explicitOuter", findResolvedVal crate renamed "implicitOuter") of
+            (Just (_, expBody), Just (_, impBody)) ->
+              case (findSig "y" expBody, findSig "g" expBody, findSig "k" expBody, findSig "go" expBody, findSig "k" impBody) of
+                (Just yTy, Just gTy, Just qualTy, Just recTy, Just impTy) ->
+                  check "B3 resolved outer explicit vs implicit forall scoping (incl. qualified & recursive local parity)"
+                    ( fst (peelForalls yTy) == []
+                        && fst (peelForalls gTy) == ["$implicit$b"]
+                        && fst (peelForalls qualTy) == ["$implicit$b"]
+                        && fst (peelForalls recTy) == ["$implicit$b"]
+                        && fst (peelForalls impTy) == ["$implicit$a"]
+                    )
+                _ -> fail "B3 resolved scoping check did not find expected local signatures"
+            _ -> fail "B3 resolved scoping check did not find values"
+    T.Left err -> fail ("B3 resolved scoping check failed: " ++ H.unpack err)
+  -- Production module resolution: instance header variables scope into instance signatures and local helpers.
+  case resolveMlfMod
+    "class MyF (f :: * -> *) where { myMap :: (a -> b) -> f a -> f b }\ninstance MyF ((->) r) where\n  myMap :: (a -> b) -> (r -> a) -> (r -> b)\n  myMap f g = let { id' :: c -> c; id' x = x } in \\r -> id' (f (g r))\n" of
+    T.Right (_, renamed) ->
+      case Modules.renamedInstances renamed of
+        [T.SInstanceDecl _ _ _ _ [(_, rawMethod)]] ->
+          case stripWrap rawMethod of
+            T.SSignature rhs (T.SAnnotation [] mTy) ->
+              case findLocalSigInExpr rhs of
+                Just localTy ->
+                  check "B3 resolved instance head var r stays in scope while method a,b and local c quantify with hidden names"
+                    (fst (peelForalls mTy) == ["$implicit$a", "$implicit$b"] && fst (peelForalls localTy) == ["$implicit$c"])
+                Nothing -> fail "B3 resolved instance local signature not found"
+            _ -> fail "B3 resolved instance method signature not found"
+        _ -> fail "B3 resolved instance scope produced unexpected shape"
+    T.Left err -> fail ("B3 resolved instance scope failed: " ++ H.unpack err)
+  -- 2 MiB hard-stack iterative stress: 3000-arrow deep SType (incl. renameFreeTypeVars) and 2000-deep nested SLet SExpr.
+  let deepTy = foldl (\acc _ -> T.SArrow (T.SCon "Int" []) acc) (T.SArrow (T.STVar "a") (T.STVar "b")) ([1 .. (3000 :: Int)])
+      deepAnnRes = Parser.quantifyMlfAnnotation Set.empty (T.SAnnotation [] deepTy)
+      arrowLeaf ty = case ty of
+        T.SArrow _ rest -> arrowLeaf rest
+        _ -> ty
+  case deepAnnRes of
+    (T.SAnnotation [] wrappedTy, _) ->
+      let (vars, innerTy) = peelForalls wrappedTy
+       in check "B3 3000-deep SType quantifies and alpha-renames iteratively under 2 MiB stack"
+            ( vars == ["$implicit$a", "$implicit$b"]
+                && case arrowLeaf innerTy of
+                  T.STVar leaf -> H.unpack leaf == "$implicit$b"
+                  _ -> False
+            )
+    _ -> fail "B3 3000-deep SType produced unexpected annotation"
+  let leafLet = T.SLet "g" (T.SSignature (T.SLam "x" T.Nothing (T.SVar "x")) (T.SAnnotation [] (T.SArrow (T.STVar "a") (T.STVar "a")))) (T.SVar "g")
+      deepExpr = foldl (\acc i -> T.SLet (H.literal ("v" ++ show i)) (T.SIntLit 0) acc) leafLet ([1 .. (2000 :: Int)])
+      quantifiedDeep = Parser.quantifyMlfExpr Set.empty deepExpr
+      descendLet expr = case expr of
+        T.SLet n (T.SSignature _ (T.SAnnotation [] ty)) _ | H.unpack n == "g" -> Just ty
+        T.SLet _ _ rest -> descendLet rest
+        _ -> Nothing
+  case descendLet quantifiedDeep of
+    Just gTy ->
+      let (vars, bodyTy) = peelForalls gTy
+       in check "B3 2000-deep SExpr quantifies and alpha-renames iteratively under 2 MiB stack"
+            ( vars == ["$implicit$a"]
+                && case bodyTy of
+                  T.SArrow (T.STVar v1) (T.STVar v2) -> H.unpack v1 == "$implicit$a" && H.unpack v2 == "$implicit$a"
+                  _ -> False
+            )
+    Nothing -> fail "B3 2000-deep SExpr did not preserve inner signature"
+  -- 2 MiB stress with 2000 distinct free variables and 2000 nested explicit forall binders.
+  let distinctTy =
+        foldl
+          (\acc i -> T.SArrow (T.STVar (H.literal ("v" ++ show i))) acc)
+          (T.STVar "v0")
+          ([1 .. (2000 :: Int)])
+      distinctRes = Parser.quantifyMlfAnnotation Set.empty (T.SAnnotation [] distinctTy)
+  case distinctRes of
+    (T.SAnnotation [] wrappedDistinct, _) ->
+      let (vars, innerDistinct) = peelForalls wrappedDistinct
+       in check "B3 2001 distinct free vars (v0..v2000) quantify and alpha-rename in left-to-right order under 2 MiB stack"
+            ( length vars == 2001
+                && take 1 vars == ["$implicit$v2000"]
+                && drop 2000 vars == ["$implicit$v0"]
+                && case arrowLeaf innerDistinct of
+                  T.STVar leaf -> H.unpack leaf == "$implicit$v0"
+                  _ -> False
+            )
+    _ -> fail "B3 2001 distinct free vars produced unexpected annotation"
+  let deepExplicitTy =
+        foldl
+          (\acc i -> T.SForall T.Flexible (H.literal ("e" ++ show i)) T.SBottom acc)
+          (T.SArrow (T.STVar "e1") (T.STVar "e2000"))
+          ([1 .. (2000 :: Int)])
+      (deepExpAnn, deepExpScope) = Parser.quantifyMlfAnnotation Set.empty (T.SAnnotation [] deepExplicitTy)
+      nestedFree = Parser.quantifyMlfAnnotation deepExpScope (T.SAnnotation [] (T.SArrow (T.STVar "e1") (T.STVar "z")))
+  case (deepExpAnn, nestedFree) of
+    (T.SAnnotation [] _, (T.SAnnotation [] zTy, _)) ->
+      check "B3 2000 nested explicit foralls populate rhsScope and quantify only remaining free var under 2 MiB stack"
+        (length (Set.toList deepExpScope) == 2000 && fst (peelForalls zTy) == ["$implicit$z"])
+    _ -> fail "B3 2000 nested explicit foralls produced unexpected result"
+  -- Type-synonym expansion leading forall protection (hideLeadingForalls):
+  -- preserves outer bounds, handles duplicate/shadowed leading binders, and stays iterative under 2 MiB.
+  let synShadowTy =
+        T.SForall T.Flexible "a" T.SBottom
+          ( T.SForall T.Flexible "a" (T.STVar "a")
+              (T.SArrow (T.STVar "a") (T.SForall T.Flexible "a" T.SBottom (T.STVar "a")))
+          )
+      hiddenSynShadow = Modules.hideLeadingForalls Set.empty synShadowTy
+  case hiddenSynShadow of
+    T.SForall T.Flexible v1 T.SBottom
+      ( T.SForall T.Flexible v2 (T.STVar bnd)
+          (T.SArrow (T.STVar argA) (T.SForall T.Flexible innerV T.SBottom (T.STVar innerA)))
+      ) ->
+        check "B3 hideLeadingForalls isolates shadowed leading binders and preserves inner explicit forall"
+          ( H.unpack v1 == "$implicit$syn$a"
+              && H.unpack v2 == "$implicit$syn$a0"
+              && H.unpack bnd == "$implicit$syn$a"
+              && H.unpack argA == "$implicit$syn$a0"
+              && H.unpack innerV == "a"
+              && H.unpack innerA == "a"
+          )
+    _ -> fail "B3 hideLeadingForalls shadowed test produced unexpected shape"
+  let deepSynHidden = Modules.hideLeadingForalls Set.empty deepExplicitTy
+      (deepSynVars, _) = peelForalls deepSynHidden
+  check "B3 hideLeadingForalls handles 2000 distinct leading synonym binders iteratively under 2 MiB stack"
+    (length deepSynVars == 2000 && take 1 deepSynVars == ["$implicit$syn$e2000"] && drop 1999 deepSynVars == ["$implicit$syn$e1"])
+  -- Linear-time suffix allocation for 2000 consecutive identical-named leading foralls under 2 MiB stack.
+  let dupSynTy =
+        foldl
+          (\acc _ -> T.SForall T.Flexible "a" T.SBottom acc)
+          (T.SArrow (T.STVar "a") (T.STVar "a"))
+          ([1 .. (2000 :: Int)])
+      dupSynHidden = Modules.hideLeadingForalls Set.empty dupSynTy
+      (dupSynVars, dupSynBody) = peelForalls dupSynHidden
+  check "B3 hideLeadingForalls handles 2000 consecutive duplicate-named foralls linearly under 2 MiB stack"
+    ( length dupSynVars == 2000
+        && take 2 dupSynVars == ["$implicit$syn$a", "$implicit$syn$a0"]
+        && drop 1999 dupSynVars == ["$implicit$syn$a1998"]
+        && case dupSynBody of
+          T.SArrow (T.STVar v1) (T.STVar v2) -> H.unpack v1 == "$implicit$syn$a1998" && H.unpack v2 == "$implicit$syn$a1998"
+          _ -> False
+    )
+  -- Independent deep duplicate-name chain: demand ONLY the innermost body leaf first (without
+  -- evaluating any outer binder name) to verify freshSynonymHiddenVar state is strictly forced each step.
+  let dupSynLeafOnlyTy =
+        foldl
+          (\acc _ -> T.SForall T.Flexible "a" T.SBottom acc)
+          (T.SArrow (T.STVar "a") (T.STVar "a"))
+          ([1 .. (2000 :: Int)])
+      dupSynLeafOnlyHidden = Modules.hideLeadingForalls Set.empty dupSynLeafOnlyTy
+      stripForallsOnly ty = case ty of
+        T.SForall _ _ _ body -> stripForallsOnly body
+        _ -> ty
+  check "B3 hideLeadingForalls forces suffix allocator strictly when demanding innermost body first under 2 MiB stack"
+    ( case stripForallsOnly dupSynLeafOnlyHidden of
+        T.SArrow (T.STVar v1) (T.STVar v2) -> H.unpack v1 == "$implicit$syn$a1998" && H.unpack v2 == "$implicit$syn$a1998"
+        _ -> False
+    )
+  -- Nonempty outer scope used to trigger a substitution pass that repeatedly
+  -- scanned the closed synonym. Demand only the final leaf after resolution.
+  let polySource =
+        "type Poly = " ++ concat (replicate 2000 "forall t. ") ++ "t -> t\n"
+          ++ "outer :: forall t. t -> t\nouter x = let { f :: Poly; f y = y } in f x\n"
+  case resolveMlfMod polySource of
+    T.Right (crate, renamed) ->
+      case findResolvedVal crate renamed "outer" of
+        Just (_, body) -> case findLocalSigInExpr body of
+          Just ty -> case stripForallsOnly ty of
+            T.SArrow _ (T.STVar leaf) ->
+              check "B3 resolved closed Poly under forall t reaches the innermost leaf on a 2 MiB stack"
+                (H.unpack leaf == "$implicit$syn$t1998")
+            _ -> fail "B3 unexpected Poly body"
+          Nothing -> fail "B3 missing local Poly signature"
+        Nothing -> fail "B3 missing outer value for Poly"
+    T.Left err -> fail ("B3 deep Poly resolution failed: " ++ H.unpack err)
+  (_, deepDm, dmBody) <- resolvePick (concat (replicate 2000 "forall a. ") ++ "p -> a -> p") pickRhs ""
+  -- Demand the leaf before looking at any of the generated names.
+  case stripForallsOnly deepDm of
+    T.SQualified _ result -> check "B3 resolved 2000 shadowing default foralls keep the innermost a under 2 MiB"
+      (Equality.eqSType result (pickType "a") && scopedK dmBody)
+    _ -> fail "B3 missing qualified body of deep $dm"
+  case fst (peelForalls deepDm) of
+    "p" : names -> do
+      let hiddenNames = take 1999 names
+      check "B3 every shadowed $dm binder has a distinct unspellable name"
+        ( drop 1999 names == ["a"] && all (isPrefixOf "$implicit$") hiddenNames
+            && Set.size (Set.fromList Prim.compareString (map H.literal hiddenNames)) == 1999
+        )
+    _ -> fail "B3 missing class binder of deep $dm"
+  -- Construct the parsed tree directly to stress resolution independently
+  -- of the recursive expression grammar. Only the last RHS needs the scope.
+  let localId = T.SLam "x" T.Nothing (T.SVar "x")
+      localSig ty rhs = T.SLet "step" (T.SSignature rhs (T.SAnnotation [] ty)) localId
+      nestLocal i rhs =
+        let v = H.literal ("e" ++ show i)
+         in localSig (T.SForall T.Flexible v T.SBottom (T.SArrow (T.STVar v) (T.STVar v))) rhs
+      leafType v = T.SArrow (T.STVar "e1") (T.SArrow (T.STVar "e2000") (T.SArrow (T.STVar v) (T.STVar v)))
+      leafLocal = localSig (leafType "z") (T.SLam "x" T.Nothing (T.SLam "y" T.Nothing localId))
+      nested = foldr nestLocal leafLocal [1 .. (2000 :: Int)]
+      deepModule = T.SourceModule "ResolvedCheck.emlf" (T.Just "ResolvedCheck") T.Nothing [] [] [] []
+        [("nested", T.Nothing, nested)] T.Nothing T.MlfHaskellV1 T.emptySourceFrontendDecls
+      leafSig n expr = case stripWrap expr of
+        T.SLet _ (T.SSignature rhs (T.SAnnotation [] ty)) _ ->
+          if n == 0 then Just ty else leafSig (n - 1) rhs
+        _ -> Nothing
+  case Modules.resolveSourceRoot T.NoImplicitPrelude [deepModule] of
+    T.Right crate ->
+      case findResolvedVal crate (Modules.resolvedContents (last (Modules.resolvedCrateModules crate))) "nested" of
+        Just (_, body) | Just ty <- leafSig (2000 :: Int) body ->
+          check "B3 2000 nested local signatures resolve both ends of the scope and quantify only z under 2 MiB"
+            (Equality.eqSType ty (T.SForall T.Flexible "$implicit$z" T.SBottom (leafType "$implicit$z")))
+        _ -> fail "B3 missing nested local signature"
+    T.Left err -> fail ("B3 nested local resolution failed: " ++ H.unpack err)
+  -- explicitBoundVars stops at hidden $implicit$ / $implicit$syn$ binders.
+  let mixedHiddenTy =
+        T.SForall T.Flexible "a" T.SBottom
+          (T.SForall T.Flexible "$implicit$syn$b" T.SBottom (T.SForall T.Flexible "c" T.SBottom (T.STVar "a")))
+      mixedScope = Parser.explicitBoundVars Set.empty mixedHiddenTy
+  check "B3 explicitBoundVars collects only visible leading binders before hidden $implicit$ prefix"
+    (Set.member Prim.compareString "a" mixedScope && not (Set.member Prim.compareString "$implicit$syn$b" mixedScope) && not (Set.member Prim.compareString "c" mixedScope))
 
 run :: IO ()
 run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks >> moduleHeaderChecks >> directCursorEquivalenceChecks

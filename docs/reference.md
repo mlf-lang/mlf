@@ -404,7 +404,27 @@ Use parentheses to group expressions and types. `\x y -> e` and
 cons, while `::` introduces type and kind annotations). `forall a.` abbreviates
 `forall (a >= bot).`. Type constructor names start with an uppercase letter.
 Annotations must be closed except for their explicit existentials, whose values
-are inferred. Comments use `--` or nested `{- -}`.
+are inferred. In `mlf-haskell-v1`, top-level and local (`let`/`where`/`do let`)
+value type signatures without an explicit outermost `forall` or `exists`
+implicitly quantify only their remaining free type variables left-to-right
+(respecting enclosing explicit leading unconstrained `forall` scopes after
+type-synonym expansion, `instance` header scopes, and `class` default scopes,
+matching an equivalent explicit `forall` over those variables within the
+existing local-signature rules where qualified and recursive local signatures
+remain closed—see the closed-interface rule under
+[Recursive bindings](#recursive-bindings)). Implicit quantification introduces
+unbounded flexible binders without synthesizing kind annotations, so the usual
+kind checking and inference rules for unannotated `forall` binders apply.
+Unlike explicit outermost `forall` signatures written directly on a declaration
+or class method, implicitly quantified type variables (and leading quantifiers
+introduced only via type-synonym expansion, including in generated class
+default methods) do not scope into the definition's right-hand side.
+Expression annotations `(e :: T)`, parameter annotations `(x :: T)`, and all
+`shared-haskell-v1` signatures require explicit quantification.
+In `mlf-haskell-v1`, a qualified expression annotation such as
+`(e :: forall a. C a => a -> Int)` also brings its directly written leading
+unbounded flexible `forall` variables into scope in `e`.
+Comments use `--` or nested `{- -}`.
 
 The source includes lambda, application, recursive and nonrecursive local `let`
 groups (with `rec` available as an ordinary identifier), expression and
@@ -688,8 +708,9 @@ Local groups also infer unsigned ordinary recursion, including qualified
 (class-constrained) interfaces. Signed and unsigned members can coexist. A
 signature such as `forall (m :: * -> *) a. Monad m => Int -> m a -> m a` supplies
 a fixed interface: its body is checked against that scheme, and recursive
-uses can instantiate it independently. Free annotation variables and
-existential signatures are not closed recursive interfaces.
+uses can instantiate it independently. Free annotation variables (including
+outer explicit `forall` variables in recursive or qualified local signatures)
+and existential signatures are not closed recursive interfaces.
 
 Recursive polymorphic instantiation still needs an appropriate declared
 interface; this is not unrestricted polymorphic-recursion inference. A local
