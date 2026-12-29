@@ -62,6 +62,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.ArtifactDeps",
+      "path": "libraries/mlf-artifacts/Bootstrap/ArtifactDeps.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.ArtifactFinal",
       "path": "libraries/mlf-artifacts/Bootstrap/ArtifactFinal.hs",
       "role": "implementation"
