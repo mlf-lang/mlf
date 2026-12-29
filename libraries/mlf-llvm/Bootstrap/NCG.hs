@@ -14,10 +14,11 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Map as M
-import Bootstrap.NCG.Arm64.Fixup (Code (..), Fixups (..), Positioned)
+import Bootstrap.NCG.Arm64.Fixup (Code (..), Fixups (..), Positioned, Relocation (..))
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.Arm64.Profile as P
+import Bootstrap.NCG.Binary (Blob (..), DataFixups (..), Symbol (..))
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as MachO
@@ -205,11 +206,11 @@ reachable (Assembly (MachO.Object _ (Code _ _ refs) _ _ _)) =
 
 addStatics :: Assembly -> [Static] -> Either String MachO.Object
 addStatics (Assembly obj) definitions =
-  L.foldM (\o item -> MachO.addStatic item o) obj definitions
+  L.foldEither (\o item -> MachO.addStatic item o) obj definitions
 
 finishUnit :: Assembly -> [Static] -> Either String MachO.Object
 finishUnit assembly definitions = do
-  emitted <- L.foldM (\a fn -> emitFunctionInput M.empty a (helperInput fn)) assembly (reachable assembly definitions)
+  emitted <- L.foldEither (\a fn -> emitFunctionInput M.empty a (helperInput fn)) assembly (reachable assembly definitions)
   addStatics emitted definitions
 
 start :: Assembly
@@ -253,11 +254,11 @@ reachableElf (ElfAssembly (ELF.Object _ (Code _ _ refs) _ _ _)) =
 
 addElfStatics :: ElfAssembly -> [Static] -> Either String ELF.Object
 addElfStatics (ElfAssembly obj) definitions =
-  L.foldM (\o item -> ELF.addStatic item o) obj definitions
+  L.foldEither (\o item -> ELF.addStatic item o) obj definitions
 
 finishElfUnit :: ElfAssembly -> [Static] -> Either String ELF.Object
 finishElfUnit assembly definitions = do
-  emitted <- L.foldM (\a fn -> emitElfFunctionInput M.empty a (helperInput fn)) assembly (reachableElf assembly definitions)
+  emitted <- L.foldEither (\a fn -> emitElfFunctionInput M.empty a (helperInput fn)) assembly (reachableElf assembly definitions)
   addElfStatics emitted definitions
 
 startElf :: ElfAssembly
@@ -301,11 +302,11 @@ reachableX86Elf (X86ElfAssembly (ELF.X86_64Object _ (X64F.Code _ _ refs) _ _ _))
 
 addX86ElfStatics :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
 addX86ElfStatics (X86ElfAssembly obj) definitions =
-  L.foldM (\o item -> ELF.addX86_64Static item o) obj definitions
+  L.foldEither (\o item -> ELF.addX86_64Static item o) obj definitions
 
 finishX86ElfUnit :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
 finishX86ElfUnit assembly definitions = do
-  emitted <- L.foldM (\a fn -> emitX86ElfFunctionInput M.empty a (helperInput fn)) assembly (reachableX86Elf assembly definitions)
+  emitted <- L.foldEither (\a fn -> emitX86ElfFunctionInput M.empty a (helperInput fn)) assembly (reachableX86Elf assembly definitions)
   addX86ElfStatics emitted definitions
 
 startX86Elf :: X86ElfAssembly
@@ -349,11 +350,11 @@ reachableX86Coff (X86CoffAssembly (COFF.X86_64Object _ (X64F.Code _ _ refs) _ _ 
 
 addX86CoffStatics :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object
 addX86CoffStatics (X86CoffAssembly obj) definitions =
-  L.foldM (\o item -> COFF.addX86_64Static item o) obj definitions
+  L.foldEither (\o item -> COFF.addX86_64Static item o) obj definitions
 
 finishX86CoffUnit :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object
 finishX86CoffUnit assembly definitions = do
-  emitted <- L.foldM (\a fn -> emitX86CoffFunctionInput M.empty a (helperInput fn)) assembly (reachableX86Coff assembly definitions)
+  emitted <- L.foldEither (\a fn -> emitX86CoffFunctionInput M.empty a (helperInput fn)) assembly (reachableX86Coff assembly definitions)
   addX86CoffStatics emitted definitions
 
 startX86Coff :: X86CoffAssembly
@@ -496,3 +497,301 @@ profileObjectFor target unit = case target of
   Target.TargetLinuxArm64 -> profileElfObject unit
   Target.TargetLinuxX86_64 -> profileX86ElfObject unit
   Target.TargetWindowsX86_64 -> profileX86CoffObject unit
+
+-- The optional symbol is the unit's public initializer or glue entry. The
+-- caller supplies its identity, never a list of trusted external symbols.
+data CguEmitOptions = CguEmitOptions Target.Target (Maybe String)
+
+-- Code definitions with final linkage, actual external calls (including
+-- runtime calls), direct helper calls C, direct helper addresses D, MSM1
+-- function count and byte size, and the checked entry. All lists are sorted
+-- by the unprefixed symbol. No paths or process settings enter the result.
+data CguEmitResult
+  = CguEmitResult
+      ByteArray
+      [(String, Visibility, R.Signature)]
+      [(String, R.Signature)]
+      [String]
+      [String]
+      !Int
+      !Int
+      (Maybe String)
+
+helperCallRoots :: CguEmitResult -> [String]
+helperCallRoots (CguEmitResult _ _ _ calls _ _ _ _) = calls
+
+helperAddrRoots :: CguEmitResult -> [String]
+helperAddrRoots (CguEmitResult _ _ _ _ addresses _ _ _) = addresses
+
+-- Keep the assembler's distinction between a direct branch and a symbol
+-- address. Both eventually become REL32 on COFF. Looking at undefined
+-- symbols alone also loses a second, different use of the same name.
+data CguRefs = CguRefs !(Set String) !(Set String)
+
+cguRef :: CguRefs -> Bool -> String -> CguRefs
+cguRef (CguRefs calls addresses) direct name =
+  if direct
+    then CguRefs (S.insert compareString name calls) addresses
+    else CguRefs calls (S.insert compareString name addresses)
+
+armRefs :: Code -> CguRefs
+armRefs (Code _ _ refs) =
+  let loop acc xs = case xs of
+        NoFixups -> acc
+        Fixup _ name kind rest ->
+          let branch = case kind of
+                Call26 -> True
+                Jump26 -> True
+                PagePair _ -> False
+                Absolute64 -> False
+              next = cguRef acc branch name
+           in seq next (loop next rest)
+   in loop (CguRefs S.empty S.empty) refs
+
+x86Refs :: X64F.Code -> CguRefs
+x86Refs (X64F.Code _ _ refs) =
+  let loop acc xs = case xs of
+        X64F.NoFixups -> acc
+        X64F.Fixup _ name kind rest ->
+          let branch = case kind of
+                X64F.RelPC32 -> True
+                X64F.RipRel32 -> False
+                X64F.GotRel32 -> False
+                X64F.Absolute64 -> False
+              next = cguRef acc branch name
+           in seq next (loop next rest)
+   in loop (CguRefs S.empty S.empty) refs
+
+-- The view exposes the definitive relocation streams, before the writers
+-- allocate undefined symbol IDs or consult either resolver cache.
+data CguImage
+  = CguImage
+      (Map String Symbol)
+      CguRefs
+      Blob
+      Blob
+      (Map String Symbol -> IO (Either String (ByteArray, Int, Int)))
+
+data CguBackend asm
+  = CguBackend
+      asm
+      (Map String R.Signature -> asm -> SM.Input -> Either String asm)
+      (asm -> [Static] -> Either String asm)
+      (asm -> CguImage)
+
+isHelper :: String -> Bool
+isHelper name = M.member compareString name H.helperTable
+
+runtimeGlobal :: String -> Bool
+runtimeGlobal name = L.elem eqString name R.runtimeGlobals
+
+-- Win64 frame lowering synthesizes this call after LowIR verification.
+-- Keep it out of both user declarations and the runtime signature table.
+stackProbe :: String
+stackProbe = "___chkstk_ms"
+
+checkUnitName :: String -> Either String ()
+checkUnitName name =
+  Verify.check (M.notMember compareString name support && L.not (runtimeGlobal name || eqString name stackProbe)) ("CGU definition shadows reserved symbol " ++ name)
+
+-- These continuations are entered with state prepared by another helper.
+-- They may be in a helper closure, never in the shared export set.
+checkSharedRoot :: String -> Either String ()
+checkSharedRoot name = do
+  Verify.check (isHelper name) ("unknown shared helper " ++ name)
+  let private = ["mlf.force.enter", "mlf.force.spine", "mlf.apply.2.multi", "mlf.apply.2.closure"]
+  Verify.check (L.notElem eqString name private) ("private helper continuation " ++ name)
+
+-- A load/store displacement is folded into the instruction, not the
+-- relocation addend. Check it before instruction selection loses that fact.
+checkGlobalOffsets :: LowFunction -> Either String ()
+checkGlobalOffsets (LowFunction _ _ _ _ blocks) =
+  let valid name offset = Verify.check (offset == 0 || L.not (runtimeGlobal name)) ("nonzero CGU runtime offset " ++ name)
+      check inst = case inst of
+        LLoad _ _ (LSymbol name) offset -> valid name offset
+        LStore _ _ (LSymbol name) offset -> valid name offset
+        _ -> Right ()
+   in L.foldEither (\_ (LowBlock _ _ code _) -> L.foldEither (\_ -> check) () code) () blocks
+
+-- Do not deduplicate data references before checking their addends. In
+-- particular, a preceding valid reference cannot authorize the next one.
+staticRoots :: Map String Symbol -> Set String -> Blob -> Either String (Set String)
+staticRoots defs initial (Blob _ _ _ fields) =
+  let scan roots refs = case refs of
+        NoDataFixups -> Right roots
+        DataFixup _ name offset rest ->
+          if M.member compareString name defs || (eqString name "mlf_static_empty_env" && offset == 0)
+            then scan roots rest
+            else
+              if offset == 0 && isHelper name
+                then
+                  let next = S.insert compareString name roots
+                   in seq next (scan next rest)
+                else Left ("invalid CGU static reference " ++ name)
+   in scan initial fields
+
+addressRoots :: CguImage -> Either String (Set String)
+addressRoots (CguImage defs (CguRefs _ addresses) ro rw _) = do
+  let checkAddress roots name =
+        if M.member compareString name defs || runtimeGlobal name
+          then Right roots
+          else
+            if isHelper name
+              then let next = S.insert compareString name roots in seq next (Right next)
+              else Left ("external CGU address " ++ name)
+  codeRoots <- L.foldEither checkAddress S.empty (S.toAscList addresses)
+  roRoots <- staticRoots defs codeRoots ro
+  staticRoots defs roRoots rw
+
+-- Each call was verified against this exact environment before selection.
+-- An addressable data symbol is never a callable definition. Private
+-- multi-result conventions must stay inside the defining object.
+externalCalls :: Target.Target -> Map String R.Signature -> Map String Symbol -> Set String -> Either String [(String, R.Signature)]
+externalCalls target declarations defs refs =
+  let lookupCall name =
+        if eqString name stackProbe
+          then case target of
+            Target.TargetWindowsX86_64 -> Just (R.Signature [] [])
+            _ -> Nothing
+          else case M.lookup compareString name support of
+            Just sig -> Just sig
+            Nothing -> M.lookup compareString name declarations
+      collect acc names = case names of
+        [] -> Right (L.reverse acc)
+        name : rest -> case M.lookup compareString name defs of
+          Just (Defined _ 1 _) -> collect acc rest
+          Just _ -> Left ("CGU call to data " ++ name)
+          Nothing ->
+            case lookupCall name of
+              Just sig@(R.Signature _ results) ->
+                if runtimeGlobal name || L.length results > 1
+                  then Left ("invalid external CGU call " ++ name)
+                  else let next = (name, sig) : acc in seq next (collect next rest)
+              Nothing -> Left ("undeclared CGU call " ++ name)
+   in collect [] (S.toAscList refs)
+
+-- All registry bodies go through helperInput, including dependencies of
+-- address-taken helpers. Only the requested shared roots change binding,
+-- after validation, lowering, stack-map planning and code placement.
+data CguSource
+  = UnitStream (Maybe String) (String -> Bool) Lower.NativeStream
+  | SharedHelpers [String]
+
+data CguPlan
+  = CguPlan
+      (IO (Either String (ByteArray, Int, Int)))
+      [(String, Visibility, R.Signature)]
+      [(String, R.Signature)]
+      [String]
+      [String]
+      (Maybe String)
+
+planCgu :: forall asm. Target.Target -> CguBackend asm -> CguSource -> Either String CguPlan
+planCgu target (CguBackend startAsm emit place view) source =
+  let remember table (LowFunction name public args results _) =
+        let binding = if public then Exported else Local
+            signature = R.Signature (L.map L.snd args) results
+         in M.insert compareString name (binding, signature) table
+      user env@(declarations, factories) table assembly cursor = case cursor of
+        Left err -> Left err
+        Right (Lower.Complete statics _ _) -> do
+          let private (Static name visibility _ _ _) = case visibility of
+                Local -> checkUnitName name
+                Exported -> Left ("exported CGU data " ++ name)
+          L.foldEither (\_ -> private) () statics
+          ready <- place assembly statics
+          addresses <- addressRoots (view ready)
+          Right (table, ready, addresses)
+        Right (Lower.Emit raw rest) -> do
+          checkUnitName (H.helperName raw)
+          let input = specializedInputFor factories (Specialize.specialize raw)
+          checkGlobalOffsets (SM.inputFunction input)
+          next <- emit declarations assembly input
+          let names = remember table (SM.inputFunction input)
+          seq names (seq next (user env names next rest))
+      helper assembly fn = emit M.empty assembly (helperInput fn)
+      finish declarations entry publish initial =
+        case initial of
+          (table, assembly, addresses) -> do
+            let roots = S.toAscList (S.union compareString addresses publish)
+                bodies = H.helpersFor roots
+            complete <- L.foldEither helper assembly bodies
+            case view complete of
+              CguImage defs (CguRefs calls operands) _ _ write -> do
+                -- Check the actual post-helper code too. A new registry
+                -- dependency must never become a foreign address by accident.
+                let bound name = M.member compareString name defs || runtimeGlobal name
+                    expose name symbol = case symbol of
+                      Defined Local 1 pos -> if S.member compareString name publish then Defined Exported 1 pos else symbol
+                      _ -> symbol
+                    symbols = if S.null publish then defs else M.mapWithKey expose defs
+                    describe item = case item of
+                      (name, (visibility, signature)) ->
+                        (name, if S.member compareString name publish then Exported else visibility, signature)
+                Verify.check (L.all bound (S.toAscList operands) && L.all bound roots) "unresolved CGU code address"
+                case entry of
+                  Nothing -> Right ()
+                  Just name -> case M.lookup compareString name symbols of
+                    Just (Defined Exported 1 _) -> Right ()
+                    _ -> Left ("missing public CGU entry " ++ name)
+                imports <- externalCalls target declarations symbols calls
+                let exported = L.map describe (M.toAscList (L.foldlStrict remember table bodies))
+                    direct = L.filter isHelper (L.map L.fst imports)
+                Verify.check (S.null publish || L.null direct) "incomplete shared helper closure"
+                L.foldEither (\_ -> checkSharedRoot) () direct
+                Right (CguPlan (write symbols) exported imports direct (S.toAscList addresses) entry)
+   in case source of
+        UnitStream entry factories (Lower.NativeStream declarations cursor) -> do
+          Verify.check (M.notMember compareString stackProbe declarations) "reserved CGU stack probe declaration"
+          ready <- user (declarations, factories) M.empty startAsm cursor
+          finish declarations entry S.empty ready
+        SharedHelpers names -> do
+          L.foldEither (\_ -> checkSharedRoot) () names
+          finish M.empty Nothing (S.fromList compareString names) (M.empty, startAsm, S.empty)
+
+-- Keep the target-specific encoders identical to the whole-unit path.
+-- Rebuilding the object here changes only the (possibly promoted) table.
+cguPlanFor :: Target.Target -> CguSource -> Either String CguPlan
+cguPlanFor target = case target of
+  Target.TargetDarwinArm64 ->
+    let place a ds = L.mapEither Assembly (addStatics a ds)
+        view (Assembly (MachO.Object defs code ro rw sm)) =
+          CguImage defs (armRefs code) ro rw (\table -> MachO.objectBytesWithStats (MachO.Object table code ro rw sm))
+     in planCgu target (CguBackend start emitFunctionInput place view)
+  Target.TargetLinuxArm64 ->
+    let place a ds = L.mapEither ElfAssembly (addElfStatics a ds)
+        view (ElfAssembly (ELF.Object defs code ro rw sm)) =
+          CguImage defs (armRefs code) ro rw (\table -> ELF.objectBytesWithStats (ELF.Object table code ro rw sm))
+     in planCgu target (CguBackend startElf emitElfFunctionInput place view)
+  Target.TargetLinuxX86_64 ->
+    let place a ds = L.mapEither X86ElfAssembly (addX86ElfStatics a ds)
+        view (X86ElfAssembly (ELF.X86_64Object defs code ro rw sm)) =
+          CguImage defs (x86Refs code) ro rw (\table -> ELF.x86_64ObjectBytesWithStats (ELF.X86_64Object table code ro rw sm))
+     in planCgu target (CguBackend startX86Elf emitX86ElfFunctionInput place view)
+  Target.TargetWindowsX86_64 ->
+    let place a ds = L.mapEither X86CoffAssembly (addX86CoffStatics a ds)
+        view (X86CoffAssembly (COFF.X86_64Object defs code ro rw sm)) =
+          CguImage defs (x86Refs code) ro rw (\table -> COFF.x86_64ObjectBytesWithStats (COFF.X86_64Object table code ro rw sm))
+     in planCgu target (CguBackend startX86Coff emitX86CoffFunctionInput place view)
+
+writeCgu :: Either String CguPlan -> IO (Either String CguEmitResult)
+writeCgu plan = case plan of
+  Left err -> ioReturn (Left err)
+  Right (CguPlan write definitions imports calls addresses entry) -> do
+    result <- write
+    let finish payload = case payload of
+          (bytes, count, size) -> CguEmitResult bytes definitions imports calls addresses count size entry
+    ioReturn (L.mapEither finish result)
+
+emitUnitExternalHelpers :: CguEmitOptions -> PreparedNativeUnit -> IO (Either String CguEmitResult)
+emitUnitExternalHelpers (CguEmitOptions target entry) unit =
+  writeCgu
+    ( case Lower.streamNative unit of
+        Left err -> Left err
+        Right stream -> cguPlanFor target (UnitStream entry (factoryInitializers unit) stream)
+    )
+
+-- Pure planning. The only IO in emission is the existing byte-array writer.
+-- An empty union produces a valid empty object with no MSM1 section.
+emitSharedHelpersObject :: Target.Target -> [String] -> IO (Either String CguEmitResult)
+emitSharedHelpersObject target names = writeCgu (cguPlanFor target (SharedHelpers names))

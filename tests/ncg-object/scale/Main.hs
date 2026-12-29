@@ -116,7 +116,7 @@ build n obj =
 
 generate :: String -> O.Object -> IO ()
 generate mode obj = case obj of
-  O.Object table code constants globals -> case code of
+  O.Object table code constants globals _ -> case code of
     F.Code size _ branches ->
       if mode == "build"
         then printInt size

@@ -56,6 +56,7 @@ module Bootstrap.NCG.StackMap
     siteFlagHasPtr,
     EncodedStackMap (..),
     encodeStackMapSection,
+    objectWithStats,
     copyByteArraySlice,
   )
 where
@@ -2024,6 +2025,17 @@ writeFns buf (FnWriteAcc pos relocs) fns =
               writeFns buf (FnWriteAcc (pos + 24) (DataFixup pos name 0 relocs)) rest
         )
     )
+
+-- The CGU manifest describes the exact bytes supplied to the object writer.
+-- Keep packing, ABI checks and the empty-section convention in one place.
+objectWithStats :: Int -> StackMapSection -> (Either String EncodedStackMap -> IO (Either String ByteArray)) -> IO (Either String (ByteArray, Int, Int))
+objectWithStats abi section write = do
+  result <- encodeStackMapSection abi section
+  case result of
+    Left err -> ioReturn (Left err)
+    Right (EncodedStackMap _ size _ count) -> do
+      emitted <- write result
+      ioReturn (L.mapEither (\bytes -> (bytes, count, size)) emitted)
 
 -- Serialize an accumulated StackMapSection into one 8-byte aligned MSM1 unit.
 -- targetAbi: smAbiSysV64 (1), smAbiWin64 (2), smAbiDarwinArm64 (3), smAbiLinuxAapcs64 (4).
