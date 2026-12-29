@@ -9829,6 +9829,131 @@ optimizeClean owned packed checked clean =
           iterationsOwnedFor False arities 16 specialized
     if checked then scopeSharedCalls False IM.empty result else freshPure result
 
+-- On unique Core a maximal spine accounts for one use, including a bare
+-- name as a zero-argument call. Exceeding a budget discards the whole row.
+compactLocalCalls :: IntSet -> CoreExpr -> CoreExpr
+compactLocalCalls protected term =
+  let -- A Left frame closes exactly one RHS. Counting opaque regions here
+      -- avoids rescanning nested definitions for joins during refinement.
+      localCalls joinCount calls pending =
+        seq
+          calls
+          ( case pending of
+              [] -> calls
+              Left (i, startJoins) : rest ->
+                let kept = if joinCount == startJoins then calls else IM.delete i calls
+                 in localCalls joinCount kept rest
+              Right (inside, loopsInScope, expr) : rest ->
+                let push child = Right (inside, loopsInScope, child)
+                    next = localCalls joinCount calls
+                    descend args = L.foldlStrict (\work arg -> push arg : work) rest args
+                    define n loops rhs body =
+                      let i = nameId n
+                          visit = Right (inside, loops, rhs)
+                          more = push body : rest
+                       in case rhs of
+                            CLam _ _ (CLam _ _ _) ->
+                              if inside && IS.notMember i protected
+                                then localCalls joinCount (IM.insert i (rhs, (0, 0), ([], [])) calls) (visit : Left (i, joinCount) : more)
+                                else next (visit : more)
+                            _ -> next (visit : more)
+                    opaque =
+                      let nextJoins = joinCount + 1
+                          kept = if IM.null calls then calls else L.foldlStrict (\acc key -> IM.delete key acc) calls (IS.toList (coreFreeIdsStrict expr))
+                       in seq nextJoins (seq kept (localCalls nextJoins kept rest))
+                    call n args more =
+                      let i = nameId n
+                       in case IM.lookup i calls of
+                            Nothing -> next more
+                            Just (rhs, (edges, slots), (outside, loops)) ->
+                              let total = slots + L.length args
+                                  rows = if IS.member i loopsInScope then (outside, args : loops) else (args : outside, loops)
+                                  table = if edges >= 64 || total > 32768 then IM.delete i calls else IM.insert i (rhs, (edges + 1, total), rows) calls
+                               in localCalls joinCount table more
+                 in case expr of
+                      CLam _ _ body -> next (Right (True, loopsInScope, body) : rest)
+                      CLet n RepPtr rhs body -> define n loopsInScope rhs body
+                      CLetRec [(n, RepPtr, rhs)] body ->
+                        let nextLoops = IS.insert (nameId n) loopsInScope
+                         in seq nextLoops (define n nextLoops rhs body)
+                      CVar n -> call n [] rest
+                      CApp _ _ -> case applications expr of
+                        (CVar n, args) -> call n args (descend args)
+                        (head, args) -> next (push head : descend args)
+                      CJoin _ _ _ _ _ -> opaque
+                      CJoinRec _ _ _ -> opaque
+                      CJump _ _ -> opaque
+                      _ -> next (descend (IR.subterms expr))
+          )
+      -- Intersect actual variable identities across entries. The first
+      -- formal represents a class. Non-pointers never participate.
+      refineLocalSlots params classes args =
+        let step (groups, rev) item = case item of
+              ((n, RepPtr), (Just old, CVar x)) ->
+                let group = IM.findWithDefault IM.empty (nameId old) groups
+                 in case IM.lookup (nameId x) group of
+                      Just representative -> (groups, Just representative : rev)
+                      Nothing ->
+                        let inner = IM.insert (nameId x) n group
+                            next = IM.insert (nameId old) inner groups
+                         in seq inner (seq next (next, Just n : rev))
+              _ -> (groups, Nothing : rev)
+         in L.reverse (L.snd (L.foldlStrict step (IM.empty, []) (L.zip params (L.zip classes args))))
+      -- Every removed column and its representative must pass through
+      -- every self call positionally. Other columns may change.
+      compactLocalSlots calls =
+        let step state@(edits, aliases) (i, (rhs, _, (rows, loops))) =
+              case IR.lambdasWithRep rhs of
+                (params@((first, _) : _ : _), _) ->
+                  let width = L.length params
+                      exact row = L.length row == width
+                      classes = L.foldlStrict (refineLocalSlots params) (L.replicate width (Just first)) rows
+                      duplicate pair = case pair of
+                        ((n, _), Just target) -> if eqName n target then Nothing else Just (nameId n, target)
+                        _ -> Nothing
+                      copies = IM.fromList (L.mapMaybe duplicate (L.zip params classes))
+                      tied = blockCallNames (IM.elems copies) (IM.keysSet copies)
+                      same pair = case pair of
+                        ((n, _), arg) -> IS.notMember (nameId n) tied || (case arg of CVar actual -> eqName n actual; _ -> False)
+                      preserves row = L.all same (L.zip params row)
+                      mask = L.map (\(n, _) -> IM.member (nameId n) copies) params
+                      nextEdits = IM.insert i mask edits
+                      nextAliases = IM.union copies aliases
+                   in if L.not (L.null rows)
+                        && width
+                        <= 4096
+                        && L.all exact rows
+                        && L.all exact loops
+                        && L.not (IM.null copies)
+                        && L.all preserves loops
+                        then seq nextEdits (seq nextAliases (nextEdits, nextAliases))
+                        else state
+                _ -> state
+         in L.foldlStrict step (IM.empty, IM.empty) (IM.toList calls)
+      -- Rewrite binders and saturated spines together on unique Core.
+      editLocalCalls (edits, aliases) root =
+        let -- Each alias points straight to a retained formal in the same binding.
+            -- Globally unique binders keep other bindings from renaming it.
+            rename n = IM.findWithDefault n (nameId n) aliases
+            keep mask xs = L.mapMaybe (\(remove, x) -> if remove then Nothing else Just x) (L.zip mask xs)
+            binding n rhs = case IM.lookup (nameId n) edits of
+              Nothing -> rewrite rhs
+              Just mask -> case IR.lambdasWithRep rhs of
+                (params, body) -> IR.mkLam (keep mask params) (rewrite body)
+            rewrite term = case term of
+              CVar n -> CVar (rename n)
+              CLet n rep rhs body -> CLet n rep (binding n rhs) (rewrite body)
+              CLetRec ds body -> CLetRec (L.map (\(n, rep, rhs) -> (n, rep, binding n rhs)) ds) (rewrite body)
+              CApp _ _ -> case applications term of
+                (head, args) ->
+                  let retained = case head of
+                        CVar n -> case IM.lookup (nameId n) edits of Nothing -> args; Just mask -> keep mask args
+                        _ -> args
+                   in IR.mkApp (rewrite head) (L.map rewrite retained)
+              _ -> mapErasedChildren rewrite term
+         in if IM.null edits then root else rewrite root
+   in editLocalCalls (compactLocalSlots (localCalls 0 IM.empty [Right (False, IS.empty, term)])) term
+
 -- A complete call to a local worker has the same meaning on each invocation
 -- of a callback when its arguments all predate that callback. Keep the call
 -- lazy and share each occurrence independently, even for different evidence.
@@ -10587,14 +10712,35 @@ optimizeCheckedOriginsWith trackAll tracked expression =
        in case copyIntTracked trackAll tracked IM.empty seed0 IM.empty live of
             (unique, seed1, origins1) ->
               case runFresh (optimizeCheckedUnique unique) seed1 of
-                (normalized, _) ->
-                  if L.not trackAll && IM.null origins1
-                    then case runFresh (copyInt IM.empty normalized) 0 of
-                      (finalTerm, _) -> (finalTerm, IM.empty)
-                    else
-                      let tracked2 = if trackAll then IS.empty else IM.keysSet origins1
-                       in case copyIntTracked trackAll tracked2 IM.empty 0 IM.empty normalized of
-                            (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
+                (clean, _) ->
+                  let normalized = compactLocalCalls IS.empty clean
+                   in if L.not trackAll && IM.null origins1
+                        then case runFresh (copyInt IM.empty normalized) 0 of
+                          (finalTerm, _) -> (finalTerm, IM.empty)
+                        else
+                          let tracked2 = if trackAll then IS.empty else IM.keysSet origins1
+                           in case copyIntTracked trackAll tracked2 IM.empty 0 IM.empty normalized of
+                                (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
+
+-- Production side tables carry arities. Protect precisely their surviving
+-- binders after the first copy, before the final dense renumbering.
+optimizeCheckedWithProtectedOrigins :: IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
+optimizeCheckedWithProtectedOrigins tracked expression =
+  if IS.null tracked
+    then (optimizeChecked expression, IM.empty)
+    else
+      let pre =
+            unwrapSingleUseFactory
+              (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty (foldScopedFieldsInt IM.empty expression)))
+          live = L.fst (liveDeclarationSpineIds pre)
+          seed0 = L.advanceIdentity 1 (maxIdentity pre)
+       in case copyIntTracked False tracked IM.empty seed0 IM.empty live of
+            (unique, seed1, origins1) ->
+              case runFresh (optimizeCheckedUnique unique) seed1 of
+                (clean, _) ->
+                  let protected = IM.keysSet origins1
+                   in case copyIntTracked False protected IM.empty 0 IM.empty (compactLocalCalls protected clean) of
+                        (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
 
 optimizeCheckedWithTrackedOrigins :: IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
 optimizeCheckedWithTrackedOrigins tracked = optimizeCheckedOriginsWith False tracked
@@ -10608,7 +10754,11 @@ optimizeCheckedTerm term = optimizeAfterFields (eraseScopedFieldsInt IM.empty te
 optimizeAfterFields :: CoreExpr -> CoreExpr
 optimizeAfterFields expression =
   optimizeOwnedWith
-    (\term -> do unique <- copyInt IM.empty (L.fst (liveDeclarationSpineIds term)); optimizeCheckedUnique unique)
+    ( \term -> do
+        unique <- copyInt IM.empty (L.fst (liveDeclarationSpineIds term))
+        clean <- optimizeCheckedUnique unique
+        freshPure (compactLocalCalls IS.empty clean)
+    )
     (unwrapSingleUseFactory (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression)))
 
 -- A translation evaluates its one Int input once and adds a constant in

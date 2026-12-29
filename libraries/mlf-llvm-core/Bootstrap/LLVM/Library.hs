@@ -248,20 +248,28 @@ recordName seen name =
   if S.member compareString name seen then seen else S.insert compareString name seen
 
 typeNames :: Set String -> XType -> Set String
-typeNames seen ty = seq seen (case ty of
-  XCon name arguments -> foldlStrict typeNames (recordName seen name) arguments
-  XArrow a b -> typeNames (typeNames seen a) b
-  XApply a b -> typeNames (typeNames seen a) b
-  XForall _ bound body -> typeNames (typeNames seen bound) body
-  _ -> seen)
+typeNames seen ty =
+  seq
+    seen
+    ( case ty of
+        XCon name arguments -> foldlStrict typeNames (recordName seen name) arguments
+        XArrow a b -> typeNames (typeNames seen a) b
+        XApply a b -> typeNames (typeNames seen a) b
+        XForall _ bound body -> typeNames (typeNames seen bound) body
+        _ -> seen
+    )
 
 fieldNames :: Set String -> Field -> Set String
-fieldNames seen field = seq seen (case field of
-  Parameter _ -> seen
-  Function a b -> fieldNames (fieldNames seen a) b
-  Applied name arguments -> foldlStrict fieldNames (recordName seen name) arguments
-  Application a b -> fieldNames (fieldNames seen a) b
-  Quantified _ _ body -> fieldNames seen body)
+fieldNames seen field =
+  seq
+    seen
+    ( case field of
+        Parameter _ -> seen
+        Function a b -> fieldNames (fieldNames seen a) b
+        Applied name arguments -> foldlStrict fieldNames (recordName seen name) arguments
+        Application a b -> fieldNames (fieldNames seen a) b
+        Quantified _ _ body -> fieldNames seen body
+    )
 
 declarationNames :: Set String -> DataDecl -> Set String
 declarationNames seen declaration =
@@ -271,30 +279,38 @@ declarationNames seen declaration =
     (D.datatypeConstructors declaration)
 
 proofNames :: Set String -> XComputation -> Set String
-proofNames seen proof = seq seen (case proof of
-  XBottom ty -> typeNames seen ty
-  XInner body -> proofNames seen body
-  XOuter _ body -> proofNames seen body
-  XThen a b -> proofNames (proofNames seen a) b
-  _ -> seen)
+proofNames seen proof =
+  seq
+    seen
+    ( case proof of
+        XBottom ty -> typeNames seen ty
+        XInner body -> proofNames seen body
+        XOuter _ body -> proofNames seen body
+        XThen a b -> proofNames (proofNames seen a) b
+        _ -> seen
+    )
 
 termNames :: Set String -> XTerm -> Set String
-termNames seen source = seq seen (case source of
-  XAbs _ annotation body -> termNames (typeNames seen annotation) body
-  XApp a b -> termNames (termNames seen a) b
-  XTypeAbs _ bound body -> termNames (typeNames seen bound) body
-  XInstantiationSpine _ rows ->
-    foldlStrict (\current (constructor, _, value) -> termNames (recordName current constructor) value) seen rows
-  XTypeApp body proof -> proofNames (termNames seen body) proof
-  XLet _ rhs body -> termNames (termNames seen rhs) body
-  XLetRec definitions body ->
-    foldlStrict (\current (_, annotation, rhs) -> termNames (typeNames current annotation) rhs) (termNames seen body) definitions
-  XPrimitive _ arguments -> foldlStrict typeNames seen arguments
-  XConstructor _ arguments -> foldlStrict typeNames seen arguments
-  XCase subject result alternatives ->
-    foldlStrict (\current (XAlternative _ body) -> termNames current body) (typeNames (termNames seen subject) result) alternatives
-  XWithData ds body -> foldlStrict declarationNames (termNames seen body) ds
-  _ -> seen)
+termNames seen source =
+  seq
+    seen
+    ( case source of
+        XAbs _ annotation body -> termNames (typeNames seen annotation) body
+        XApp a b -> termNames (termNames seen a) b
+        XTypeAbs _ bound body -> termNames (typeNames seen bound) body
+        XInstantiationSpine _ rows ->
+          foldlStrict (\current (constructor, _, value) -> termNames (recordName current constructor) value) seen rows
+        XTypeApp body proof -> proofNames (termNames seen body) proof
+        XLet _ rhs body -> termNames (termNames seen rhs) body
+        XLetRec definitions body ->
+          foldlStrict (\current (_, annotation, rhs) -> termNames (typeNames current annotation) rhs) (termNames seen body) definitions
+        XPrimitive _ arguments -> foldlStrict typeNames seen arguments
+        XConstructor _ arguments -> foldlStrict typeNames seen arguments
+        XCase subject result alternatives ->
+          foldlStrict (\current (XAlternative _ body) -> termNames current body) (typeNames (termNames seen subject) result) alternatives
+        XWithData ds body -> foldlStrict declarationNames (termNames seen body) ds
+        _ -> seen
+    )
 
 checkedTypeNames :: ExportLayout -> Checked.CheckedTerm -> [String]
 checkedTypeNames layout checked =
@@ -762,7 +778,7 @@ prepareClosedCrateLibraryWithDirectAndFacts
                     rawLocalWrappers
                     ( seq
                         trackedIds
-                        (Optimize.optimizeCheckedWithTrackedOrigins trackedIds erased)
+                        (Optimize.optimizeCheckedWithProtectedOrigins trackedIds erased)
                     )
                 )
             optimized = fst optPair
@@ -1008,7 +1024,7 @@ prepareCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds r
               rawLocalWrappers
               ( seq
                   trackedIds
-                  (Optimize.optimizeCheckedWithTrackedOrigins trackedIds erased)
+                  (Optimize.optimizeCheckedWithProtectedOrigins trackedIds erased)
               )
           )
       optimized = fst optPair

@@ -269,10 +269,16 @@ demandNativeEntry plan = case plan of
 demandNativeUnit :: Native.PreparedNativeUnit -> ()
 demandNativeUnit (Native.PreparedNativeUnit (Native.NativeBody term constructors plans families facts bindings) entry) =
   let dispatch (tag, width, plan) =
-        seq tag (seq width (case plan of
-          Build.BinaryCase a b -> seq a (seq b ())
-          Build.NullaryAndHeap immediate -> seq immediate ()
-          _ -> ()))
+        seq
+          tag
+          ( seq
+              width
+              ( case plan of
+                  Build.BinaryCase a b -> seq a (seq b ())
+                  Build.NullaryAndHeap immediate -> seq immediate ()
+                  _ -> ()
+              )
+          )
    in demandFields
         [ demandStringEntries demandPair constructors,
           M.foldlWithKey (\acc k v -> seq acc (seq k (dispatch v))) () plans,
@@ -365,7 +371,7 @@ prepareCheckedWithFacts strictRows newtypeRows requireIO checked =
                                               then (Optimize.optimizeChecked erased, IM.empty)
                                               else
                                                 let (opt, origins) =
-                                                      Optimize.optimizeCheckedWithTrackedOrigins (IM.keysSet rawWrappers) erased
+                                                      Optimize.optimizeCheckedWithProtectedOrigins (IM.keysSet rawWrappers) erased
                                                     remapped = CF.remapWrapperIds origins rawWrappers
                                                  in seq remapped (opt, remapped)
                                           lowered = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
