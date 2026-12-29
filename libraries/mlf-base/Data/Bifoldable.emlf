@@ -1,7 +1,5 @@
 module Data.Bifoldable
   ( Bifoldable (..),
-    bifold,
-    bifoldMap,
     bifoldr',
     bifoldl',
     bitraverse_,
@@ -14,14 +12,20 @@ import qualified MLF.Primitive as Prim
 
 import Control.Applicative (Applicative (..))
 import Data.Either (Either (..))
-import Data.Function (id)
+import Data.Function ((.), id)
 import Data.Functor.Const (Const (..))
-import Data.Monoid (Monoid (..))
+import Data.Monoid (Endo (..), Monoid (..))
 import MLF.Base.Internal (seq)
 
+-- Instances must supply either bifoldMap or bifoldr.
 class Bifoldable (p :: * -> * -> *) where
+  bifold :: forall m. Monoid m => p m m -> m
+  bifoldMap :: forall m a b. Monoid m => (a -> m) -> (b -> m) -> p a b -> m
   bifoldr :: forall a c b. (a -> c -> c) -> (b -> c -> c) -> c -> p a b -> c
   bifoldl :: forall c a b. (c -> a -> c) -> (c -> b -> c) -> c -> p a b -> c
+  bifold = bifoldMap id id
+  bifoldMap f g = bifoldr (\a acc -> mappend (f a) acc) (\b acc -> mappend (g b) acc) mempty
+  bifoldr f g z t = appEndo (bifoldMap (Endo . f) (Endo . g) t) z
   bifoldl f g z t =
     bifoldr
       (\a k acc -> k (f acc a))
@@ -39,12 +43,6 @@ instance Bifoldable Either where
 
 instance Bifoldable Const where
   bifoldr f _ z (Const a) = f a z
-
-bifoldMap :: forall (p :: * -> * -> *) m a b. (Bifoldable p, Monoid m) => (a -> m) -> (b -> m) -> p a b -> m
-bifoldMap f g = bifoldr (\a acc -> mappend (f a) acc) (\b acc -> mappend (g b) acc) mempty
-
-bifold :: forall (p :: * -> * -> *) m. (Bifoldable p, Monoid m) => p m m -> m
-bifold = bifoldMap id id
 
 bifoldr' :: forall (p :: * -> * -> *) a b c. Bifoldable p => (a -> c -> c) -> (b -> c -> c) -> c -> p a b -> c
 bifoldr' f g z0 xs =

@@ -1,11 +1,7 @@
 module Data.Traversable
   ( Traversable (..),
-    traverse,
-    sequenceA,
     for,
-    mapM,
     forM,
-    sequence,
     mapAccumL,
     mapAccumR,
     fmapDefault,
@@ -16,10 +12,9 @@ where
 import Control.Applicative (Applicative (..), ZipList (..))
 import Data.Either (Either (..))
 import Data.Foldable (Foldable (..))
-import Data.Function (flip, id)
+import Data.Function ((.), flip, id)
 import Data.Functor (Functor (..))
 import Data.Functor.Const (Const (..))
-import Data.List (reverse)
 import Data.Maybe (Maybe (..))
 import Data.Monoid (Monoid (..))
 import Data.Proxy (Proxy (..))
@@ -32,80 +27,69 @@ import Data.Semigroup
   )
 import MLF.Primitive (Monad (..))
 
+-- Instances must supply either traverse or sequenceA.
 class (Functor t, Foldable t) => Traversable (t :: * -> *) where
-  traverseWith ::
-    forall (f :: * -> *) a b.
-    (forall x. x -> f x) ->
-    (forall x y. f (x -> y) -> f x -> f y) ->
-    (a -> f b) ->
-    t a ->
-    f (t b)
-
-traverse :: forall (t :: * -> *) (f :: * -> *) a b. (Traversable t, Applicative f) => (a -> f b) -> t a -> f (t b)
-traverse = traverseWith pure (<*>)
-
-sequenceA :: forall (t :: * -> *) (f :: * -> *) a. (Traversable t, Applicative f) => t (f a) -> f (t a)
-sequenceA = traverse id
+  traverse :: forall (f :: * -> *) a b. Applicative f => (a -> f b) -> t a -> f (t b)
+  sequenceA :: forall (f :: * -> *) a. Applicative f => t (f a) -> f (t a)
+  mapM :: forall (m :: * -> *) a b. Monad m => (a -> m b) -> t a -> m (t b)
+  sequence :: forall (m :: * -> *) a. Monad m => t (m a) -> m (t a)
+  traverse f = sequenceA . fmap f
+  sequenceA = traverse id
+  mapM = traverse
+  sequence = sequenceA
 
 for :: forall (t :: * -> *) (f :: * -> *) a b. (Traversable t, Applicative f) => t a -> (a -> f b) -> f (t b)
 for = flip traverse
 
-mapM :: forall (t :: * -> *) (m :: * -> *) a b. (Traversable t, Monad m) => (a -> m b) -> t a -> m (t b)
-mapM = traverse
-
 forM :: forall (t :: * -> *) (m :: * -> *) a b. (Traversable t, Monad m) => t a -> (a -> m b) -> m (t b)
 forM = flip mapM
 
-sequence :: forall (t :: * -> *) (m :: * -> *) a. (Traversable t, Monad m) => t (m a) -> m (t a)
-sequence = sequenceA
-
 instance Traversable [] where
-  traverseWith pureF apF f =
+  traverse f =
     let go xs =
           case xs of
-            [] -> pureF []
-            x : rest -> apF (apF (pureF (\y ys -> y : ys)) (f x)) (go rest)
+            [] -> pure []
+            x : rest -> pure (\y ys -> y : ys) <*> f x <*> go rest
      in go
 
 instance Traversable Maybe where
-  traverseWith pureF apF f m =
+  traverse f m =
     case m of
-      Nothing -> pureF Nothing
-      Just x -> apF (pureF Just) (f x)
+      Nothing -> pure Nothing
+      Just x -> pure Just <*> f x
 
 instance Traversable (Either a) where
-  traverseWith pureF apF f e =
+  traverse f e =
     case e of
-      Left l -> pureF (Left l)
-      Right r -> apF (pureF Right) (f r)
+      Left l -> pure (Left l)
+      Right r -> pure Right <*> f r
 
 instance Traversable ((,) a) where
-  traverseWith pureF apF f (x, y) = apF (pureF (\b -> (x, b))) (f y)
+  traverse f (x, y) = pure (\b -> (x, b)) <*> f y
 
 instance Traversable Proxy where
-  traverseWith pureF _ _ _ = pureF Proxy
+  traverse _ _ = pure Proxy
 
 instance Traversable (Const m) where
-  traverseWith pureF _ _ (Const m) = pureF (Const m)
+  traverse _ (Const m) = pure (Const m)
 
 instance Traversable ZipList where
-  traverseWith pureF apF f (ZipList xs) =
-    apF (pureF ZipList) (traverseWith pureF apF f xs)
+  traverse f (ZipList xs) = pure ZipList <*> traverse f xs
 
 instance Traversable Dual where
-  traverseWith pureF apF f (Dual x) = apF (pureF Dual) (f x)
+  traverse f (Dual x) = pure Dual <*> f x
 
 instance Traversable Sum where
-  traverseWith pureF apF f (Sum x) = apF (pureF Sum) (f x)
+  traverse f (Sum x) = pure Sum <*> f x
 
 instance Traversable Product where
-  traverseWith pureF apF f (Product x) = apF (pureF Product) (f x)
+  traverse f (Product x) = pure Product <*> f x
 
 instance Traversable First where
-  traverseWith pureF apF f (First x) = apF (pureF First) (f x)
+  traverse f (First x) = pure First <*> f x
 
 instance Traversable Last where
-  traverseWith pureF apF f (Last x) = apF (pureF Last) (f x)
+  traverse f (Last x) = pure Last <*> f x
 
 newtype StateL s a = StateL { runStateL :: s -> (s, a) }
 

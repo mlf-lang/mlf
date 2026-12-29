@@ -5,7 +5,7 @@ where
 
 import qualified MLF.Primitive as Prim
 
-import Control.Applicative (Alternative (..), Applicative (..), liftA2)
+import Control.Applicative (Alternative (..), Applicative (..))
 import Data.Eq (Eq (..))
 import Data.Foldable (Foldable (..))
 import Data.Function (($))
@@ -64,8 +64,7 @@ instance forall (f :: * -> *) (g :: * -> *). (Foldable f, Foldable g) => Foldabl
   foldr f z (Compose t) = foldr (\ga acc -> foldr f acc ga) z t
 
 instance forall (f :: * -> *) (g :: * -> *). (Traversable f, Traversable g) => Traversable (Compose f g) where
-  traverseWith pureF apF f (Compose t) =
-    apF (pureF Compose) (traverseWith pureF apF (traverseWith pureF apF f) t)
+  traverse f (Compose t) = pure Compose <*> traverse (traverse f) t
 
 instance forall (f :: * -> *) (g :: * -> *). (Applicative f, Applicative g) => Applicative (Compose f g) where
   pure x = Compose (pure (pure x))

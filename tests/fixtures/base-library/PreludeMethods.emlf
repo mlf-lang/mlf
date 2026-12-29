@@ -1,0 +1,39 @@
+module PreludeMethods (dispatchOk) where
+
+-- Keep this the only import so that instance methods must come through Prelude.
+import Prelude
+
+data Probe a = Probe a deriving (Eq)
+
+instance Functor Probe where
+  fmap f (Probe x) = Probe (f x)
+
+instance Foldable Probe where
+  foldMap f (Probe x) = f x
+  foldr _ _ _ = error "foldMap called foldr"
+
+instance Traversable Probe where
+  traverse _ _ = error "sequenceA called traverse"
+  sequenceA (Probe x) = fmap Probe x
+
+data MonadProbe a = MonadProbe a deriving (Eq)
+
+instance Functor MonadProbe where
+  fmap f (MonadProbe x) = MonadProbe (f x)
+
+instance Foldable MonadProbe where
+  foldMap f (MonadProbe x) = f x
+
+instance Traversable MonadProbe where
+  traverse _ _ = error "mapM called traverse"
+  sequenceA _ = error "sequence called sequenceA"
+  mapM f (MonadProbe x) = pure MonadProbe <*> f x
+  sequence (MonadProbe mx) = pure MonadProbe <*> mx
+
+dispatchOk :: Bool
+dispatchOk =
+  foldMap (\x -> [x, x + 1]) (Probe (3 :: Int)) == [3, 4]
+    && sequenceA (Probe (Just (5 :: Int))) == Just (Probe 5)
+    && sequence (Probe (Just (6 :: Int))) == Just (Probe 6)
+    && mapM (\x -> Just (x + 1)) (MonadProbe (7 :: Int)) == Just (MonadProbe 8)
+    && sequence (MonadProbe (Just (9 :: Int))) == Just (MonadProbe 9)

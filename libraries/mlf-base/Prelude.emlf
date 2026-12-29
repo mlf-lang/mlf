@@ -44,8 +44,7 @@ module Prelude
     mapM_,
     sequence_,
     (=<<),
-    Foldable (foldr, foldl, foldl', foldr1, foldl1, null, length),
-    foldMap,
+    Foldable (foldMap, foldr, foldl, foldl', foldr1, foldl1, null, length),
     elem,
     notElem,
     maximum,
@@ -58,11 +57,7 @@ module Prelude
     all,
     concat,
     concatMap,
-    Traversable,
-    traverse,
-    sequenceA,
-    mapM,
-    sequence,
+    Traversable (traverse, sequenceA, mapM, sequence),
     id,
     const,
     (.),
@@ -137,14 +132,13 @@ import Control.Monad ((=<<))
 import Data.Bool (Bool (..), (&&), (||), not, otherwise)
 import Data.Either (Either (..), either)
 import Data.Foldable
-  ( Foldable (foldl, foldl', foldl1, foldr, foldr1, length, null),
+  ( Foldable (foldMap, foldl, foldl', foldl1, foldr, foldr1, length, null),
     all,
     and,
     any,
     concat,
     concatMap,
     elem,
-    foldMap,
     mapM_,
     maximum,
     minimum,
@@ -188,7 +182,7 @@ import Data.Monoid (Monoid (..))
 import Data.Ord (Ord (..), (<), (<=), (>), (>=), max, min)
 import Data.Semigroup (Semigroup (..))
 import Data.String (lines, unlines, unwords, words)
-import Data.Traversable (Traversable, mapM, sequence, sequenceA, traverse)
+import Data.Traversable (Traversable (traverse, sequenceA, mapM, sequence))
 import Data.Tuple (curry, fst, snd, uncurry)
 import MLF.Base.Internal
   ( ($!),

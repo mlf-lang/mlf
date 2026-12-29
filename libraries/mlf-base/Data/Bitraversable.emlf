@@ -1,6 +1,5 @@
 module Data.Bitraversable
   ( Bitraversable (..),
-    bitraverse,
     bisequenceA,
     bisequence,
     bifor,
@@ -21,17 +20,13 @@ import Data.Functor.Const (Const (..))
 import Data.Monoid (Monoid (..))
 
 class (Bifunctor t, Bifoldable t) => Bitraversable (t :: * -> * -> *) where
-  bitraverseWith ::
+  bitraverse ::
     forall (f :: * -> *) a c b d.
-    (forall x. x -> f x) ->
-    (forall x y. f (x -> y) -> f x -> f y) ->
+    Applicative f =>
     (a -> f c) ->
     (b -> f d) ->
     t a b ->
     f (t c d)
-
-bitraverse :: forall (t :: * -> * -> *) (f :: * -> *) a b c d. (Bitraversable t, Applicative f) => (a -> f c) -> (b -> f d) -> t a b -> f (t c d)
-bitraverse = bitraverseWith pure (<*>)
 
 bisequenceA :: forall (t :: * -> * -> *) (f :: * -> *) a b. (Bitraversable t, Applicative f) => t (f a) (f b) -> f (t a b)
 bisequenceA = bitraverse id id
@@ -43,15 +38,14 @@ bifor :: forall (t :: * -> * -> *) (f :: * -> *) a b c d. (Bitraversable t, Appl
 bifor t f g = bitraverse f g t
 
 instance Bitraversable (,) where
-  bitraverseWith pureF apF f g (a, b) =
-    apF (apF (pureF (\c d -> (c, d))) (f a)) (g b)
+  bitraverse f g (a, b) = pure (\c d -> (c, d)) <*> f a <*> g b
 
 instance Bitraversable Either where
-  bitraverseWith pureF apF f _ (Left a) = apF (pureF Left) (f a)
-  bitraverseWith pureF apF _ g (Right b) = apF (pureF Right) (g b)
+  bitraverse f _ (Left a) = pure Left <*> f a
+  bitraverse _ g (Right b) = pure Right <*> g b
 
 instance Bitraversable Const where
-  bitraverseWith pureF apF f _ (Const a) = apF (pureF Const) (f a)
+  bitraverse f _ (Const a) = pure Const <*> f a
 
 newtype BiId a = BiId { runBiId :: a }
 
