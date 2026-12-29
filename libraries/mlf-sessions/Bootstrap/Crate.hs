@@ -717,8 +717,8 @@ prepareCrateInScopes scope partsFor buildPlan resolve spec interfaces sources = 
                 (concatMap (\p -> Artifact.crateBindings (snd p)) interfaces)
         let importDictionaries name =
               if eqString (stringSlice name 0 7) "module_" then dictionaries else M.empty
-            conventions = M.mapWithKey (\name ty -> Separate.importClasses (importDictionaries name) ty) importedTypes
-            imported =
+        conventions <- Separate.checkedImportConventions importDictionaries importedTypes
+        let imported =
               M.mapWithKey
                 ( \name ty ->
                     Separate.sourceScheme (importDictionaries name) ty

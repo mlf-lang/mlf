@@ -35,12 +35,15 @@ pat p=case p of
  T.SLazyPattern x->pat x
  _->[]
 allrefs m=H.concatMap (\(_, _, e)->refs e) (list (M.sourceValues m))
+predRefs p=case p of
+ T.SPredicate _ xs->H.concatMap typeRefs(list xs)
+ T.SQuantifiedPredicate _ ctx _ xs->H.concatMap predRefs(list ctx)++H.concatMap typeRefs(list xs)
 typeRefs ty=case ty of
  T.SCon n xs->text n:H.concatMap typeRefs (list xs)
  T.SArrow a b->typeRefs a++typeRefs b
  T.STypeApp a b->typeRefs a++typeRefs b
  T.SForall _ _ a b->typeRefs a++typeRefs b
- T.SQualified ps x->H.concatMap (\(T.SPredicate _ xs)->H.concatMap typeRefs(list xs)) (list ps)++typeRefs x
+ T.SQualified ps x->H.concatMap predRefs (list ps)++typeRefs x
  _->[]
 annotationRefs (T.SAnnotation _ ty)=typeRefs ty
 fieldRefs f=case f of

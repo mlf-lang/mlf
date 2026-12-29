@@ -455,6 +455,9 @@ jobs:
       - name: Check recursive managed evidence and source-group contracts
         if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py recursive-managed -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/recursive-managed
+      - name: Check quantified constraints across the interpreter, xMLF and native backends
+        if: matrix.optimizer_shard == 'shapes'
+        run: python3 -B tools/testing/run.py quantified-constraints -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/quantified-constraints
       - name: Check known parameter-field projection graph invariants
         if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py parameter-field-graph -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/parameter-field-graph
@@ -1005,6 +1008,9 @@ jobs:
             .mlf-build/parameter-field-graph/*.json
             .mlf-build/parameter-field-graph/*.stdout
             .mlf-build/parameter-field-graph/*.stderr
+            .mlf-build/quantified-constraints/*.json
+            .mlf-build/quantified-constraints/*.stdout
+            .mlf-build/quantified-constraints/*.stderr
             .mlf-build/batch-replacement-guard/
             .mlf-build/batch-replacement-20261101/ci-controls/**/*.json
             .mlf-build/batch-replacement-20261101/ci-controls/**/stdout

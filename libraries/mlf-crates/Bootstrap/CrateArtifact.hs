@@ -378,6 +378,50 @@ decodeFrontendKind text = do
     ["->", a, b] -> do k1 <- decodeFrontendKind a; k2 <- decodeFrontendKind b; Right (KArrow k1 k2)
     _ -> Left "malformed crate frontend kind"
 
+encodeFrontendQuantifiedVar :: (String, Maybe Kind) -> String
+encodeFrontendQuantifiedVar (v, mk) =
+  Separate.pack
+    ( case mk of
+        Nothing -> [v]
+        Just k -> [v, encodeFrontendKind k]
+    )
+
+decodeFrontendQuantifiedVar :: String -> Either String (String, Maybe Kind)
+decodeFrontendQuantifiedVar text = do
+  parts <- Separate.unpack text
+  case parts of
+    [v] -> Right (v, Nothing)
+    [v, k] -> do
+      kind <- decodeFrontendKind k
+      Right (v, Just kind)
+    _ -> Left "malformed crate frontend quantified binder"
+
+encodeFrontendPredicate :: SPredicate -> String
+encodeFrontendPredicate pred = case pred of
+  SPredicate c ts ->
+    Separate.pack [c, Separate.pack (map encodeFrontendSType ts)]
+  SQuantifiedPredicate vars ctx c ts ->
+    Separate.pack
+      [ "qp",
+        Separate.pack (map encodeFrontendQuantifiedVar vars),
+        Separate.pack (map encodeFrontendPredicate ctx),
+        c,
+        Separate.pack (map encodeFrontendSType ts)
+      ]
+
+decodeFrontendPredicate :: String -> Either String SPredicate
+decodeFrontendPredicate entry = do
+  parts <- Separate.unpack entry
+  case parts of
+    [c, argsText] -> do
+      rawArgs <- Separate.unpack argsText
+      args <- traverseEither decodeFrontendSType rawArgs
+      Right (SPredicate c args)
+    -- Only synonym RHS types use this codec. Superclasses use the
+    -- metadata parser. Never descend into a forbidden premise frame.
+    ["qp", _, _, _, _] -> Left "quantified constraints are not supported in type synonyms"
+    _ -> Left "malformed crate frontend predicate"
+
 encodeFrontendSType :: SType -> String
 encodeFrontendSType ty = case ty of
   STVar n -> Separate.pack ["v", n]
@@ -397,13 +441,7 @@ encodeFrontendSType ty = case ty of
   SQualified ps b ->
     Separate.pack
       [ "q",
-        Separate.pack
-          ( map
-              ( \(SPredicate c ts) ->
-                  Separate.pack [c, Separate.pack (map encodeFrontendSType ts)]
-              )
-              ps
-          ),
+        Separate.pack (map encodeFrontendPredicate ps),
         encodeFrontendSType b
       ]
 
@@ -433,18 +471,7 @@ decodeFrontendSType text = do
       Right (SForall flag n b1 b2)
     ["q", psText, body] -> do
       rawPs <- Separate.unpack psText
-      ps <-
-        traverseEither
-          ( \entry -> do
-              parts <- Separate.unpack entry
-              case parts of
-                [c, argsText] -> do
-                  rawArgs <- Separate.unpack argsText
-                  args <- traverseEither decodeFrontendSType rawArgs
-                  Right (SPredicate c args)
-                _ -> Left "malformed crate frontend predicate"
-          )
-          rawPs
+      ps <- traverseEither decodeFrontendPredicate rawPs
       b <- decodeFrontendSType body
       Right (SQualified ps b)
     _ -> Left "malformed crate frontend type"
@@ -1024,7 +1051,7 @@ validateFrontendFields iface bindingSet =
                   ensure (stringLength n > 0) "empty crate type synonym name"
                   traverseEither (\(p, _) -> ensure (stringLength p > 0) "empty crate type synonym parameter") params
                   uniqueNames ("type synonym parameter for " ++ n) (map fst params)
-                  Storage.admitCanonicalArrowSurface rhs
+                  Storage.admitSynonymSurface rhs
               )
               syns
             uniqueNames "newtype" (map (\(ty, _, _) -> ty) newtypes)
@@ -1330,6 +1357,10 @@ decodeInterface input = do
                 bodyHash
                 protection
                 frontend
+        Storage.admit
+          [ Storage.AdmitClasses (crateClasses iface),
+            Storage.AdmitInstances (crateInstances iface)
+          ]
         validateInterface iface
         -- The checksum above authenticates the decoded prefix. Full canonical
         -- byte equality below also requires that prefix to equal interfaceFields;
@@ -2587,8 +2618,8 @@ linkEntry serial interfaces root available entry =
       let signatures =
             M.fromList compareString (entrySignatures entry (concatMap crateBindings interfaces))
       let importDictionaries n = if eqString (stringSlice n 0 7) "module_" then dictionaries else M.empty
-          conventions = M.mapWithKey (\n ty -> Separate.importClasses (importDictionaries n) ty) signatures
-          externals =
+      conventions <- Separate.checkedImportConventions importDictionaries signatures
+      let externals =
             M.mapWithKey
               ( \n ty ->
                   Separate.sourceScheme (importDictionaries n) ty
@@ -4767,6 +4798,27 @@ v2EncodeFrontendKind k = case k of
   Star -> Storage.V2Pack [Storage.V2Text "*"]
   KArrow a b -> Storage.V2Pack [Storage.V2Text "->", v2EncodeFrontendKind a, v2EncodeFrontendKind b]
 
+v2EncodeFrontendQuantifiedVar :: (String, Maybe Kind) -> Storage.V2RenderTask
+v2EncodeFrontendQuantifiedVar (v, mk) =
+  Storage.V2Pack
+    ( case mk of
+        Nothing -> [Storage.V2Text v]
+        Just k -> [Storage.V2Text v, v2EncodeFrontendKind k]
+    )
+
+v2EncodeFrontendPredicate :: SPredicate -> Storage.V2RenderTask
+v2EncodeFrontendPredicate pred = case pred of
+  SPredicate c ts ->
+    Storage.V2Pack [Storage.V2Text c, Storage.V2Pack (map v2EncodeFrontendSType ts)]
+  SQuantifiedPredicate vars ctx c ts ->
+    Storage.V2Pack
+      [ Storage.V2Text "qp",
+        Storage.V2Pack (map v2EncodeFrontendQuantifiedVar vars),
+        Storage.V2Pack (map v2EncodeFrontendPredicate ctx),
+        Storage.V2Text c,
+        Storage.V2Pack (map v2EncodeFrontendSType ts)
+      ]
+
 v2EncodeFrontendSType :: SType -> Storage.V2RenderTask
 v2EncodeFrontendSType ty = case ty of
   STVar n -> Storage.V2Pack [Storage.V2Text "v", Storage.V2Text n]
@@ -4786,13 +4838,7 @@ v2EncodeFrontendSType ty = case ty of
   SQualified ps b ->
     Storage.V2Pack
       [ Storage.V2Text "q",
-        Storage.V2Pack
-          ( map
-              ( \(SPredicate c ts) ->
-                  Storage.V2Pack [Storage.V2Text c, Storage.V2Pack (map v2EncodeFrontendSType ts)]
-              )
-              ps
-          ),
+        Storage.V2Pack (map v2EncodeFrontendPredicate ps),
         v2EncodeFrontendSType b
       ]
 

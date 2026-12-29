@@ -503,6 +503,14 @@ statement value = case value of
 predicate :: SPredicate -> String
 predicate value = case value of
   SPredicate n arguments -> application "SPredicate" [string n, list sourceType arguments]
+  SQuantifiedPredicate vars ctx n arguments ->
+    application
+      "SQuantifiedPredicate"
+      [ list (pair string (maybe kind)) vars,
+        list predicate ctx,
+        string n,
+        list sourceType arguments
+      ]
 
 sourceClass :: SClassDecl -> String
 sourceClass value = case value of

@@ -4271,6 +4271,22 @@ importConventionChecks = do
   check "unbound result variable ends the metadata view" [] (observe (T.XVar a))
   check "managed call stack can follow an ordinary hidden slot" ["B","MLFHasCallStack"]
     (observe (T.XForall a (T.XArrow (T.XCon "MLFStackEvidence" []) int) (prefix "DB" (T.XVar a))))
+  let qNames = M.fromList H.v_compareString [("Dict_C","C"),("Dict_D","D"),("Dict_E","E")]
+      tvQ = T.XTyVar 11
+      tvR = T.XTyVar 12
+      qTy = T.XForall tvQ T.XBot (T.XArrow (T.XCon "Dict_C" [T.XVar tvQ]) (T.XCon "Dict_D" [T.XCon "Box" [T.XVar tvQ]]))
+      qBound = T.XArrow qTy int
+      boundedQ = T.XForall tvR qBound (T.XArrow (T.XCon "Dict_E" [int]) (T.XVar tvR))
+      unusedBoundQ = T.XForall tvR qBound (T.XArrow int int)
+      shadowedBoundQ = T.XForall tvR qBound (T.XForall tvR int (T.XVar tvR))
+      truncatedBoundQ = T.XForall tvR qBound (T.XArrow int (T.XVar tvR))
+      obsSlots = map H.unpack . Separate.importClasses qNames
+      obsDeps = map H.unpack . Separate.importDependencyClasses qNames
+  check "bounded quantified result keeps ABI slot marker unchanged" ["E","$MLF.Quantified"] (obsSlots boundedQ)
+  check "bounded quantified result exposes real head and premise dependency classes" ["E","D","C"] (obsDeps boundedQ)
+  check "unused quantified bound does not expose dependency classes" [] (obsDeps unusedBoundQ)
+  check "shadowed quantified bound does not expose dependency classes" [] (obsDeps shadowedBoundQ)
+  check "ordinary argument truncates quantified bound dependency classes" [] (obsDeps truncatedBoundQ)
 
 orderedSyntaxChecks = do
   let marker = "$MLF.Infix."
@@ -10113,6 +10129,11 @@ applySpineChecks = do
     (T.CApp (T.CApp (T.CApp (T.CConstructor "T3") (T.CLam "x" (T.CVar "x"))) (T.CVar "x")) (error "later"))
   expectGenErr "P1-2: CChecked does not force inner SExpr" "unbound variable: nope"
     (T.CApp (T.CApp (T.CConstructor "P2") (T.CVar "nope")) (T.CChecked (T.SCon "Int" []) (error "forced sexpr")))
+  expectGenErr "CChecked embeds a forall before inspecting the expression" "unbound annotation type variable: missing"
+    (T.CChecked (T.SForall T.Flexible "t" T.SBottom (T.STVar "missing")) (error "forced sexpr"))
+  let badEnv = T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) [(T.InstanceEvidence, T.LexicalRef "bad")]
+  expectGenErr "CChecked validates scoped candidates before the dictionary name" "lexical binding in module evidence environment"
+    (T.CChecked (T.SForall T.Flexible "t" T.SBottom (T.STVar "t")) (T.SWantedScope (error "dict") badEnv))
   -- P1-1: preserve original Left validation order before touching lazy pattern fields / dict name
   expectGenErr "P1-1: CCase missing ctor does not force lazy SConstructorPattern fields" "unknown data constructor: Missing"
     (T.CApp (T.CConstructor "K") (T.CCase (T.CInt 0) [(T.SConstructorPattern "Missing" (error "fields"), T.CInt 1)]))

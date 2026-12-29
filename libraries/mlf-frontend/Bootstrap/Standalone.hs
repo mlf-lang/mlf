@@ -547,23 +547,46 @@ predicateName scope name =
                   then do renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity); changed renamed
                   else reject ("not a class: " ++ name)
 
+rewriteList :: forall a b. (a -> Rewrite b) -> [a] -> Rewrite [b]
+rewriteList rewrite items =
+  let loop used acc remaining = case remaining of
+        [] -> Right (used, reverse acc)
+        x : more -> case rewrite x of
+          Rewrite result -> do
+            (usedHere, value) <- result
+            let used' = used || usedHere
+                acc' = value : acc
+            seq used' (seq acc' (loop used' acc' more))
+   in Rewrite (loop False [] items)
+
 rewriteType :: Scope -> SType -> Rewrite SType
 rewriteType scope ty = case ty of
-  SCon name arguments -> do name' <- typeName scope name; arguments' <- mapM (rewriteType scope) arguments; unchanged (SCon name' arguments')
+  SCon name arguments -> do name' <- typeName scope name; arguments' <- rewriteList (rewriteType scope) arguments; unchanged (SCon name' arguments')
   SArrow a b -> do a' <- rewriteType scope a; b' <- rewriteType scope b; unchanged (SArrow a' b')
-  STypeApp f a -> do f' <- rewriteType scope f; a' <- rewriteType scope a; unchanged (STypeApp f' a')
+  STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+    (hd, args) -> do
+      hd' <- rewriteType scope hd
+      args' <- rewriteList (rewriteType scope) args
+      unchanged (foldlStrict STypeApp hd' args')
   SForall flag name bound body -> do bound' <- rewriteType scope bound; body' <- rewriteType scope body; unchanged (SForall flag name bound' body')
-  SQualified predicates body -> do predicates' <- mapM (rewritePredicate scope) predicates; body' <- rewriteType scope body; unchanged (SQualified predicates' body')
+  SQualified predicates body -> do predicates' <- rewriteList (rewritePredicate scope) predicates; body' <- rewriteType scope body; unchanged (SQualified predicates' body')
   _ -> unchanged ty
 
 rewritePredicate :: Scope -> SPredicate -> Rewrite SPredicate
-rewritePredicate scope (SPredicate name arguments) =
-  if eqString name "$MLF.Derived" && null arguments
-    then changed (SPredicate name [])
-    else do
-      name' <- predicateName scope name
-      arguments' <- mapM (rewriteType scope) arguments
-      unchanged (SPredicate name' arguments')
+rewritePredicate scope pred = case pred of
+  SPredicate name arguments ->
+    if eqString name "$MLF.Derived" && null arguments
+      then changed (SPredicate name [])
+      else do
+        name' <- predicateName scope name
+        arguments' <- rewriteList (rewriteType scope) arguments
+        unchanged (SPredicate name' arguments')
+  SQuantifiedPredicate vars ctx name arguments -> do
+    checked (checkQuantifiedWidth vars ctx)
+    ctx' <- rewriteList (rewritePredicate scope) ctx
+    name' <- predicateName scope name
+    arguments' <- rewriteList (rewriteType scope) arguments
+    unchanged (SQuantifiedPredicate vars ctx' name' arguments')
 
 rewriteAnnotation :: Scope -> SAnnotation -> Rewrite SAnnotation
 rewriteAnnotation scope (SAnnotation variables ty) = do ty' <- rewriteType scope ty; unchanged (SAnnotation variables ty')
@@ -597,16 +620,16 @@ rewriteDatatype scope declaration = do
 
 rewriteClass :: Scope -> SClassDecl -> Rewrite SClassDecl
 rewriteClass scope (SClassDecl name variables supers methods) = do
-  supers' <- mapM (rewritePredicate scope) supers
+  supers' <- rewriteList (rewritePredicate scope) supers
   methods' <- mapM (\(method, ty) -> do ty' <- rewriteType scope ty; unchanged (method, ty')) methods
   name' <- localTypeName scope name
   unchanged (SClassDecl name' variables supers' methods')
 
 rewriteInstance :: Scope -> SInstanceDecl -> Rewrite SInstanceDecl
 rewriteInstance scope (SInstanceDecl variables context name head methods) = do
-  context' <- mapM (rewritePredicate scope) context
+  context' <- rewriteList (rewritePredicate scope) context
   name' <- predicateName scope name
-  head' <- mapM (rewriteType scope) head
+  head' <- rewriteList (rewriteType scope) head
   let derivedPrimitive = isJust (Modules.trustedPrimitiveClass name) || isJust (Modules.derivingClassName name)
   methods' <- case case Modules.trustedPrimitiveClass name of
     Just entity -> Just entity
@@ -857,13 +880,19 @@ typeNames ty = case ty of
   STVar name -> [name]
   SCon name arguments -> name : concatMap typeNames arguments
   SArrow a b -> append (typeNames a) (typeNames b)
-  STypeApp f a -> append (typeNames f) (typeNames a)
+  STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+    (hd, args) -> append (typeNames hd) (concatMap typeNames args)
   SForall _ name bound body -> name : append (typeNames bound) (typeNames body)
   SQualified predicates body -> append (concatMap predicateNames predicates) (typeNames body)
   _ -> []
 
 predicateNames :: SPredicate -> [String]
-predicateNames (SPredicate name arguments) = name : concatMap typeNames arguments
+predicateNames pred = case pred of
+  SPredicate name arguments -> name : concatMap typeNames arguments
+  SQuantifiedPredicate vars ctx name arguments ->
+    append
+      (map fst vars)
+      (name : append (concatMap predicateNames ctx) (concatMap typeNames arguments))
 
 annotationNames :: SAnnotation -> [String]
 annotationNames (SAnnotation variables ty) = append variables (typeNames ty)

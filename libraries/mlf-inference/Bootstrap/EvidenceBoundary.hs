@@ -15,6 +15,7 @@ import qualified Bootstrap.Evidence as E
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Set as Set
 import Bootstrap.Std
 import Bootstrap.Types
 import qualified Bootstrap.X.Check as Check
@@ -147,15 +148,27 @@ ground ty = case ty of
   XBotKind _ -> False
   XForall _ _ _ -> False
 
+-- Import reconstruction and slot validation agree on both coverage and
+-- rank. Even after the last binder is found, check the remaining siblings
+-- for a nested forall. Only the dictionary head can discharge binders.
+monotypeCovers :: Set XTyVar -> [XType] -> Bool
+monotypeCovers required arguments =
+  let walk missing pending = case pending of
+        [] -> Set.null missing
+        [] : rest -> walk missing rest
+        (ty : more) : rest -> case ty of
+          XForall _ _ _ -> False
+          XVar v ->
+            let next = Set.delete XT.compareTyVar v missing
+             in seq next (walk next (more : rest))
+          XCon _ args -> walk missing (args : more : rest)
+          XArrow a b -> walk missing ([a, b] : more : rest)
+          XApply f x -> walk missing ([f, x] : more : rest)
+          _ -> walk missing (more : rest)
+   in walk required [arguments]
+
 hasForall :: XType -> Bool
-hasForall ty = case ty of
-  XForall _ _ _ -> True
-  XCon _ xs -> any hasForall xs
-  XArrow a b -> hasForall a || hasForall b
-  XApply a b -> hasForall a || hasForall b
-  XVar _ -> False
-  XBot -> False
-  XBotKind _ -> False
+hasForall ty = not (monotypeCovers Set.empty [ty])
 
 mergeTypes :: [(XName, XType)] -> Either String [(XName, XType)]
 mergeTypes values =
@@ -219,18 +232,65 @@ directPrefix count term ty =
         _ -> Nothing
       _ -> Nothing
 
+quantifiedDictionaryDomain :: Map String String -> XType -> Bool
+quantifiedDictionaryDomain registry ty =
+  let dicts = Set.fromList compareString (M.elems registry)
+      peelBinders acc t = case t of
+        XForall v bound body -> case bound of
+          XBot ->
+            let acc' = v : acc
+             in seq acc' (peelBinders acc' body)
+          XBotKind _ ->
+            let acc' = v : acc
+             in seq acc' (peelBinders acc' body)
+          _ -> (reverse acc, t)
+        _ -> (reverse acc, t)
+      peelArrows acc t = case t of
+        XArrow a b ->
+          let acc' = a : acc
+           in seq acc' (peelArrows acc' b)
+        _ -> (reverse acc, t)
+      isOrdinaryDict required t = case t of
+        XCon d ts ->
+          not (null ts)
+            && not (eqString d "MLFCallStack" || eqString d "MLFStackEvidence")
+            && Set.member compareString d dicts
+            && monotypeCovers required ts
+        _ -> False
+      peeled = peelBinders [] ty
+      vars = fst peeled
+      body = snd peeled
+      varSet = Set.fromList XT.compareTyVar vars
+   in not (null vars)
+        && null (drop quantifiedBinderLimit vars)
+        && Set.size varSet == length vars
+        && case peelArrows [] body of
+          (premises, headTy) ->
+            null (drop quantifiedPremiseLimit premises)
+              && isOrdinaryDict varSet headTy
+              && all (isOrdinaryDict Set.empty) premises
+
+eligibleSlot :: Role -> XType -> Bool
+eligibleSlot role domain = ordinary role && ground domain
+
 validateRole :: Map String String -> Role -> XType -> Either String ()
 validateRole registry role domain = case role of
   GeneratedOrdinary klass expected ->
     if eqString klass "MLFHasCallStack" || eqString expected "MLFStackEvidence"
       then Left "managed evidence cannot be labelled ordinary"
-      else case M.lookup compareString klass registry of
-        Nothing -> Left "ordinary slot class is not in the authoritative registry"
-        Just dictionary -> do
-          ensure (eqString dictionary expected) "ordinary slot registry dictionary identity mismatch"
-          case domain of
-            XCon actual _ -> ensure (eqString actual expected) "ordinary slot dictionary identity mismatch"
-            _ -> Left "ordinary slot is not its recorded dictionary type"
+      else
+        if eqString klass "$MLF.Quantified" && eqString expected "$MLF.Quantified"
+          then
+            ensure
+              (quantifiedDictionaryDomain registry domain)
+              "quantified slot is not a valid quantified dictionary type"
+          else case M.lookup compareString klass registry of
+            Nothing -> Left "ordinary slot class is not in the authoritative registry"
+            Just dictionary -> do
+              ensure (eqString dictionary expected) "ordinary slot registry dictionary identity mismatch"
+              case domain of
+                XCon actual _ -> ensure (eqString actual expected) "ordinary slot dictionary identity mismatch"
+                _ -> Left "ordinary slot is not its recorded dictionary type"
   ExplicitSlot -> Right ()
   ManagedSlot -> Right ()
 
@@ -259,7 +319,7 @@ eligibleSlots domains slots = case domains of
   [] -> null slots
   ty : rest -> case slots of
     [] -> False
-    Slot _ _ _ role _ : remaining -> ordinary role && ground ty && eligibleSlots rest remaining
+    Slot _ _ _ role _ : remaining -> eligibleSlot role ty && eligibleSlots rest remaining
 
 sameBinders :: [(XName, XType)] -> [XName] -> Bool
 sameBinders binders expected = case binders of
@@ -276,7 +336,7 @@ reconstruct datatypes authorized base index domains slots = case domains of
     Slot _ _ _ role _ : remaining -> do
       let retained = Retain (XName (addInt base index) "retainedEvidence") domain
       item <-
-        if not (ordinary role) || not (ground domain)
+        if not (eligibleSlot role domain)
           then Right retained
           else case E.resolveDictionaryDetailed datatypes M.empty (map candidateTriple authorized) domain of
             Left (E.NoEntailment _) -> Right retained
@@ -470,7 +530,7 @@ checkedRequestBatch plan = case plan of
       ( map
           (\(ordinal, (domain, _)) -> (ordinal, domain))
           ( filter
-              (\(_, (domain, Slot _ _ _ role _)) -> ordinary role && ground domain)
+              (\(_, (domain, Slot _ _ _ role _)) -> eligibleSlot role domain)
               (zip (range 0 (length domains - 1)) (zip domains slots))
           )
       )
@@ -484,7 +544,7 @@ finishCheckedPlan plan answers = case plan of
       traverseEither
         ( \(ordinal, (domain, Slot _ _ _ role _)) ->
             let retained = Retain (XName (base + ordinal) "retainedEvidence") domain
-             in if not (ordinary role) || not (ground domain)
+             in if not (eligibleSlot role domain)
                   then Right retained
                   else case lookup eqInt ordinal answers of
                     Nothing -> Left "missing stable evidence query result"

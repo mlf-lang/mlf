@@ -456,6 +456,14 @@ countSStatement value depth = case value of
 countSPredicate :: SPredicate -> Int -> Pending
 countSPredicate value depth = case value of
   SPredicate x0 x1 -> branch [countText x0, (countList countSType) x1] depth
+  SQuantifiedPredicate x0 x1 x2 x3 ->
+    branch
+      [ (countList (countPair countText (countMaybe countKind))) x0,
+        (countList countSPredicate) x1,
+        countText x2,
+        (countList countSType) x3
+      ]
+      depth
 
 countSClassDecl :: SClassDecl -> Int -> Pending
 countSClassDecl value depth = case value of

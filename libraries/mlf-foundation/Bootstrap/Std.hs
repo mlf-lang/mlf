@@ -24,13 +24,19 @@ module Bootstrap.Std where {
   -- The declaration owns outer type names. Nested quantifiers extend that scope.
   localLambdaAnnotationIn :: (String -> Bool) -> Maybe SAnnotation -> Bool;
   localLambdaAnnotationIn variable annotation = let {
+    closedPredicate names predicate = case predicate of {
+      SPredicate _ args -> all (closed names) args;
+      SQuantifiedPredicate vars ctx _ args ->
+        let { inner = append (map fst vars) names }
+        in all (closedPredicate inner) ctx && all (closed inner) args
+    };
     closed names t = case t of {
       STVar n -> elem eqString n names || variable n;
       SForall _ n lower body -> closed names lower && closed (n : names) body;
       SArrow a b -> closed names a && closed names b;
       SCon _ args -> all (closed names) args;
       STypeApp a b -> closed names a && closed names b;
-      SQualified predicates body -> all (\(SPredicate _ args) -> all (closed names) args) predicates && closed names body;
+      SQualified predicates body -> all (closedPredicate names) predicates && closed names body;
       _ -> True
     }
   } in case annotation of {
@@ -703,14 +709,30 @@ module Bootstrap.Std where {
     } in
     doubleFromBits
       (xorInt bits (-9223372036854775808));
+  -- Shared by name resolution, class inference and dictionary reconstruction.
+  quantifiedBinderLimit :: Int;
+  quantifiedBinderLimit = 64;
+  quantifiedPremiseLimit :: Int;
+  quantifiedPremiseLimit = 64;
+  checkQuantifiedWidth :: forall a b. [a] -> [b] -> Either String ();
+  checkQuantifiedWidth vars premises = do {
+    ensure (null (drop quantifiedBinderLimit vars)) "quantified constraint exceeds binder limit";
+    ensure (null (drop quantifiedPremiseLimit premises)) "quantified constraint exceeds premise limit"
+  };
   -- These tests are shared by class planning, query identity and named projection.
   stackIntrinsic :: String;
   stackIntrinsic = "$MLF.Stack.callStack";
   stackPredicateName :: String;
   stackPredicateName = "MLFHasCallStack";
+  isStackPredicate :: SPredicate -> Bool;
+  isStackPredicate predicate = case predicate of {
+    SPredicate name _ -> eqString name stackPredicateName;
+    SQuantifiedPredicate _ ctx name _ ->
+      eqString name stackPredicateName || any isStackPredicate ctx
+  };
   isStackType :: SType -> Bool;
   isStackType ty = case ty of {
-    SQualified predicates body -> any (\(SPredicate name _) -> eqString name stackPredicateName) predicates || isStackType body;
+    SQualified predicates body -> any isStackPredicate predicates || isStackType body;
     SForall _ _ bound body -> isStackType bound || isStackType body;
     SArrow a b -> isStackType a || isStackType b;
     STypeApp a b -> isStackType a || isStackType b;

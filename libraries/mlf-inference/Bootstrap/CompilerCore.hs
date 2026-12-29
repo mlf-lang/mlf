@@ -13,6 +13,8 @@ module Bootstrap.CompilerCore where
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Constraint as C
 import qualified Bootstrap.Elaborate as E
+import qualified Bootstrap.Evidence as Evidence
+import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as Solver
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.RuntimeIR as IR
@@ -151,7 +153,21 @@ finishCheckedRootWith ::
 finishCheckedRootWith = finishCheckedRootHandling CompileError (CompileError Resolution E.nonGroundEvidenceMessage)
 
 finishCheckedRootHandling issue nonGround groundOnly types datatypes constraints solved declarations parameters check typeError erasureError = do
-  evidence <- E.resolveWithinHandling (issue Resolution) nonGround groundOnly types datatypes M.empty (C.skeleton constraints)
+  rawEvidence <- E.resolveWithinHandling (issue Resolution) nonGround groundOnly types datatypes M.empty (C.skeleton constraints)
+  evidence <-
+    if Evidence.evidenceMapHasBinders rawEvidence
+      then
+        let graphNext = G.nextId (E.contextGraph types)
+            paramMax =
+              L.foldlStrict
+                (\best (XName i _, _) -> if i > best then i else best)
+                0
+                parameters
+            evMax = Evidence.evidenceMapMaxNameId rawEvidence
+            base0 = if graphNext > paramMax then graphNext else paramMax
+            base1 = if evMax > base0 then evMax else base0
+         in L.mapLeft (issue Resolution) (Evidence.freshenEvidenceMap base1 rawEvidence)
+      else Right rawEvidence
   body <-
     L.mapLeft
       (issue Elaboration)

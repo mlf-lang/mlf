@@ -112,6 +112,29 @@
     },
     "exact": true
   },
+  "quantified-constraints": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_quantified_constraints.py"
+    ],
+    "kind": "receipt",
+    "prefix": "quantified-constraints/",
+    "receipt": {
+      "output": "--output",
+      "cases": "passing_inventory",
+      "inventory": [
+        "interpreter",
+        "xmlf-check-roundtrip",
+        "xmlf-run-roundtrip",
+        "build-llvm",
+        "backend-llvm",
+        "build-mlf-ncg",
+        "backend-mlf-ncg"
+      ]
+    },
+    "exact": true
+  },
   "parameter-field-graph": {
     "command": [
       "python3",

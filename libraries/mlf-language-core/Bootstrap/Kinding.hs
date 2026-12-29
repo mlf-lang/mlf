@@ -132,7 +132,11 @@ data InferField
   | IFApplication InferField InferField
   | IFQuantified String K.InferKind InferField
 
-data InferSPredicate = InferSPredicate String [InferSType]
+-- Quantified arguments are checked monotypes. Only their binder kinds need
+-- zonking after the enclosing declaration group has been constrained.
+data InferSPredicate
+  = InferSPredicate String [InferSType]
+  | InferSQuantifiedPredicate [(String, K.InferKind)] [SPredicate] String [SType]
 
 data InferSType
   = ISTVar String
@@ -286,61 +290,86 @@ collectFieldTypeNames root =
               Quantified _ _ b -> go acc (b : rest)
    in go [] [root]
 
+data STypeWork = VisitTypes [SType] | VisitPredicates [SPredicate]
+
 collectSTypeRefs :: SType -> ([String], [String])
-collectSTypeRefs root =
-  let go tyAcc clsAcc work =
-        case work of
-          [] -> (tyAcc, clsAcc)
-          t : rest ->
-            case t of
-              SArrow a b -> go tyAcc clsAcc (a : b : rest)
-              SCon c args -> go (c : tyAcc) clsAcc (append args rest)
-              STypeApp a b -> go tyAcc clsAcc (a : b : rest)
-              SForall _ _ bound body -> go tyAcc clsAcc (bound : body : rest)
-              SQualified preds body ->
-                let step (cs, ts) (SPredicate c args) = (c : cs, append args ts)
-                 in case foldlStrict step (clsAcc, body : rest) preds of
-                      (clsAcc1, work1) -> go tyAcc clsAcc1 work1
-              _ -> go tyAcc clsAcc rest
-   in go [] [] [root]
+collectSTypeRefs root = collectKindRefs [VisitTypes [root]]
 
 collectPredicateRefs :: [SPredicate] -> ([String], [String])
-collectPredicateRefs preds =
-  let step (tyAcc, clsAcc) (SPredicate c args) =
-        let addArg (ta, ca) arg =
-              case collectSTypeRefs arg of
-                (ta1, ca1) -> (append ta1 ta, append ca1 ca)
-         in foldlStrict addArg (tyAcc, c : clsAcc) args
-   in foldlStrict step ([], []) preds
+collectPredicateRefs preds = collectKindRefs [VisitPredicates preds]
+
+-- Both the head and the premises can add edges to the declaration SCC.
+collectKindRefs :: [STypeWork] -> ([String], [String])
+collectKindRefs =
+  let go tys classes work = case work of
+        [] -> (tys, classes)
+        VisitTypes [] : rest -> go tys classes rest
+        VisitPredicates [] : rest -> go tys classes rest
+        VisitTypes (ty : more) : rest ->
+          let next = VisitTypes more : rest
+           in case ty of
+                SArrow a b -> go tys classes (VisitTypes [a, b] : next)
+                SCon c args -> go (c : tys) classes (VisitTypes args : next)
+                STypeApp a b -> go tys classes (VisitTypes [a, b] : next)
+                SForall _ _ bound body -> go tys classes (VisitTypes [bound, body] : next)
+                SQualified preds body -> go tys classes (VisitPredicates preds : VisitTypes [body] : next)
+                _ -> go tys classes next
+        VisitPredicates (pred : more) : rest ->
+          let next = VisitPredicates more : rest
+           in case pred of
+                SPredicate c args -> go tys (c : classes) (VisitTypes args : next)
+                SQuantifiedPredicate _ ctx c args ->
+                  go tys (c : classes) (VisitPredicates ctx : VisitTypes args : next)
+   in go [] []
 
 data FreeSTypeWork
   = FreeVisit (Set String) SType
+  | FreePredicate (Set String) SPredicate
 
--- Iterative O(N log N) left-to-right first-occurrence free variable collection.
 freeSTypeNamesInOrder :: SType -> [String]
-freeSTypeNamesInOrder root =
-  let go seen revAcc work =
+freeSTypeNamesInOrder = freeSTypeNamesInOrderFrom Set.empty
+
+-- Shared with implicit outer quantification in the parser. Restore the
+-- surrounding bound set for the next predicate and the qualified body.
+freeSTypeNamesInOrderFrom :: Set String -> SType -> [String]
+freeSTypeNamesInOrderFrom = collectFreeSTypeNames True
+
+-- The parser's legacy freeTypeNames needs all occurrences in lexical order.
+-- Only implicit quantification and method inference deduplicate them.
+collectFreeSTypeNames :: Bool -> Set String -> SType -> [String]
+collectFreeSTypeNames distinct outerBound root =
+  let pushTypes bound args rest =
+        foldlStrict (\acc arg -> FreeVisit bound arg : acc) rest (reverse args)
+      pushPreds bound preds rest =
+        foldlStrict (\acc pred -> FreePredicate bound pred : acc) rest (reverse preds)
+      go seen revAcc work =
         case work of
           [] -> reverse revAcc
+          FreePredicate bound pred : rest ->
+            case pred of
+              SPredicate _ args -> go seen revAcc (pushTypes bound args rest)
+              SQuantifiedPredicate vars ctx _ args ->
+                let inner = foldlStrict (\env (v, _) -> Set.insert compareString v env) bound vars
+                    next = pushTypes inner args rest
+                 in seq inner (seq next (go seen revAcc (pushPreds inner ctx next)))
           FreeVisit bound ty : rest ->
             case ty of
               STVar a ->
-                if Set.member compareString a bound || Set.member compareString a seen
+                if Set.member compareString a bound || (distinct && Set.member compareString a seen)
                   then go seen revAcc rest
                   else
-                    let seen1 = Set.insert compareString a seen
-                     in seq seen1 (go seen1 (a : revAcc) rest)
+                    let seen1 = if distinct then Set.insert compareString a seen else seen
+                        revAcc1 = a : revAcc
+                     in seq seen1 (seq revAcc1 (go seen1 revAcc1 rest))
               SArrow a b -> go seen revAcc (FreeVisit bound a : FreeVisit bound b : rest)
               STypeApp a b -> go seen revAcc (FreeVisit bound a : FreeVisit bound b : rest)
-              SCon _ args -> go seen revAcc (append (map (FreeVisit bound) args) rest)
+              SCon _ args -> go seen revAcc (pushTypes bound args rest)
               SForall _ a bnd body ->
                 let bound1 = Set.insert compareString a bound
                  in seq bound1 (go seen revAcc (FreeVisit bound bnd : FreeVisit bound1 body : rest))
-              SQualified preds body ->
-                let predItems = concatMap (\(SPredicate _ args) -> map (FreeVisit bound) args) preds
-                 in go seen revAcc (append predItems (FreeVisit bound body : rest))
+              SQualified preds body -> go seen revAcc (pushPreds bound preds (FreeVisit bound body : rest))
               _ -> go seen revAcc rest
-   in go Set.empty [] [FreeVisit Set.empty root]
+   in go Set.empty [] [FreeVisit outerBound root]
 
 freeSTypeNames :: SType -> [String]
 freeSTypeNames ty = Set.toList (Set.fromList compareString (freeSTypeNamesInOrder ty))
@@ -353,6 +382,7 @@ freeUnconstrainedBodyNames root =
   let go seen revAcc work =
         case work of
           [] -> reverse revAcc
+          FreePredicate _ _ : rest -> go seen revAcc rest
           FreeVisit bound ty : rest ->
             case ty of
               STVar a ->
@@ -378,7 +408,13 @@ withoutNames names excluded =
 
 isManagedOnlyPreds :: [SPredicate] -> Bool
 isManagedOnlyPreds preds =
-  all (\(SPredicate name _) -> eqString name stackPredicateName) preds
+  let managed pred = case pred of
+        SPredicate name _ -> eqString name stackPredicateName
+        SQuantifiedPredicate _ _ _ _ -> False
+   in all managed preds
+
+quantifiedMethodError :: String
+quantifiedMethodError = "quantified constraints are not permitted in class method contexts"
 
 -- Iterative scan returning `Just True` if the first nested `SQualified` uses
 -- only managed `HasCallStack` predicates (including an empty predicate list,
@@ -446,6 +482,7 @@ validateMethodPredicateArgs args =
           MAPredList depth ps : rest ->
             case ps of
               [] -> go count rest
+              SQuantifiedPredicate _ _ _ _ : _ -> Left quantifiedMethodError
               -- A nested context can contain arbitrarily many nullary
               -- predicates. Charge each node even when it has no children.
               SPredicate _ ts : more ->
@@ -478,6 +515,7 @@ validateMethodPredicates :: [SPredicate] -> Either String ()
 validateMethodPredicates preds =
   case preds of
     [] -> Right ()
+    SQuantifiedPredicate _ _ _ _ : _ -> Left quantifiedMethodError
     SPredicate name args : more ->
       if eqString name stackPredicateName
         then
@@ -790,6 +828,10 @@ inferSType tyConEnv fallbackEnv classEnv inferForalls initQualMode allowAmbient 
   let drivePreds scope frames revPreds remainingPreds body' its =
         case remainingPreds of
           [] -> up initQualMode scope frames (ISQualified (reverse revPreds) body') K.IKStar its
+          pred@(SQuantifiedPredicate _ _ _ _) : morePreds ->
+            case inferSPredicate tyConEnv fallbackEnv classEnv inferForalls allowAmbient scope pred its of
+              Left err -> Left err
+              Right (checked, next) -> drivePreds scope frames (checked : revPreds) morePreds body' next
           SPredicate cls args : morePreds ->
             if eqString cls stackPredicateName
               then
@@ -917,11 +959,16 @@ inferSType tyConEnv fallbackEnv classEnv inferForalls initQualMode allowAmbient 
                   _ -> down QualDisallowed scope (ISTForallBound flag v body scope qualMode : frames) bound its
               SQualified preds body ->
                 case qualMode of
-                  QualDisallowed -> Left "class constraints must be translated before kind checking"
+                  QualDisallowed ->
+                    -- A local annotation can reach this pre-pass before
+                    -- Classes.translateScheme checks its outer context.
+                    if any isQuantifiedPredicate preds
+                      then Left "class constraints must occur at the outside of a type scheme"
+                      else Left "class constraints must be translated before kind checking"
                   QualMethodOnly ->
                     if isManagedOnlyPreds preds
                       then
-                        let preds' = map (\(SPredicate name _) -> InferSPredicate name []) preds
+                        let preds' = map (\_ -> InferSPredicate stackPredicateName []) preds
                          in down QualMethodOnly scope (ISTQualMethodBody preds' body : frames) body its
                       else down QualDisallowed scope (ISTQualAllowedBody preds body : frames) body its
                   QualAllowed ->
@@ -1029,6 +1076,87 @@ inferSType tyConEnv fallbackEnv classEnv inferForalls initQualMode allowAmbient 
             Right () -> down initQualMode initScope [] root initIts
         _ -> down initQualMode initScope [] root initIts
 
+-- A missing-binder set is meaningful only for monotypes. Continue
+-- scanning after the set empties so later higher-rank arguments fail.
+missingMonotypeBinders :: Set String -> [SType] -> Maybe (Set String)
+missingMonotypeBinders required arguments =
+  let walk missing pending = case pending of
+        [] -> Just missing
+        [] : rest -> walk missing rest
+        (ty : more) : rest -> case ty of
+          SForall _ _ _ _ -> Nothing
+          SQualified _ _ -> Nothing
+          STVar v ->
+            let next = Set.delete compareString v missing
+             in seq next (walk next (more : rest))
+          SCon _ args -> walk missing (args : more : rest)
+          STypeApp f x -> walk missing ([f, x] : more : rest)
+          SArrow a b -> walk missing ([a, b] : more : rest)
+          _ -> walk missing (more : rest)
+   in walk required [arguments]
+
+isQuantifiedPredicate :: SPredicate -> Bool
+isQuantifiedPredicate pred = case pred of
+  SPredicate _ _ -> False
+  SQuantifiedPredicate _ _ _ _ -> True
+
+maxQuantifiedKindNodes :: Int
+maxQuantifiedKindNodes = 512
+
+-- Check the monotype boundary before re-entering inferSType. In particular
+-- no argument can re-enter the qualified predicate driver.
+validateQuantifiedHead :: [(String, Maybe Kind)] -> [SPredicate] -> String -> [SType] -> Either String ()
+validateQuantifiedHead vars ctx name args = do
+  ensure (not (null vars)) "quantified constraint requires at least one type variable"
+  checkQuantifiedWidth vars ctx
+  let names = map fst vars
+      required = Set.fromList compareString names
+  ensure (Set.size required == length names) "duplicate quantified constraint variable"
+  checkQuantifiedClass name
+  case missingMonotypeBinders required args of
+    Nothing -> Left "higher-rank type inside quantified constraint argument is not supported"
+    Just missing ->
+      let absent = filter (\v -> Set.member compareString v missing) names
+       in ensure
+            (null absent)
+            ("quantified constraint variables must occur free in head: " ++ intercalate ", " absent)
+
+checkQuantifiedClass :: String -> Either String ()
+checkQuantifiedClass name =
+  ensure
+    (not (eqString name stackPredicateName || eqString name "HasCallStack"))
+    "HasCallStack is not permitted in a quantified constraint"
+
+bindQuantifiedKinds ::
+  [(String, Maybe Kind)] ->
+  Map String K.InferKind ->
+  K.KindState ->
+  ([(String, K.InferKind)], Map String K.InferKind, K.KindState)
+bindQuantifiedKinds vars scope st =
+  let go rev env current remaining = case remaining of
+        [] -> (reverse rev, env, current)
+        (name, annotation) : more ->
+          let allocated = case annotation of
+                Nothing -> K.freshKindVar current
+                Just kind -> (K.fromKind kind, current)
+           in case allocated of
+                (ik, next) ->
+                  let local = M.insert compareString name ik env
+                   in seq ik (seq local (seq next (go ((name, ik) : rev) local next more)))
+   in go [] scope st vars
+
+quantifiedKindError :: String -> String
+quantifiedKindError err =
+  let starts prefix =
+        let n = stringLength prefix
+         in n <= stringLength err && eqString (stringSlice err 0 n) prefix
+   in if starts "kind mismatch: infinite kind"
+        then "infinite kind in quantified constraint"
+        else
+          if starts "kind mismatch" || starts "class parameter kind mismatch" || starts "invalid type constructor arity"
+            then "kind mismatch in quantified constraint"
+            else err
+
 inferSPredicate ::
   Map String TyConKind ->
   DataEnv ->
@@ -1039,7 +1167,44 @@ inferSPredicate ::
   SPredicate ->
   InferTypeState ->
   Either String (InferSPredicate, InferTypeState)
-inferSPredicate tyConEnv fallbackEnv classEnv inferForalls allowAmbient scope (SPredicate cls args) its =
+inferSPredicate tyConEnv fallbackEnv classEnv inferForalls allowAmbient scope pred its =
+  case pred of
+    SPredicate cls args ->
+      inferAtomicPredicate tyConEnv fallbackEnv classEnv inferForalls allowAmbient scope cls args its
+    SQuantifiedPredicate vars ctx cls args -> do
+      validateQuantifiedHead vars ctx cls args
+      case its of
+        InferTypeState st ambient ->
+          case bindQuantifiedKinds vars scope st of
+            (bindings, local, next) -> do
+              let checkAtom current name arguments =
+                    case inferAtomicPredicate tyConEnv fallbackEnv classEnv False allowAmbient local name arguments current of
+                      Left err -> Left (quantifiedKindError err)
+                      Right (_, state) -> Right state
+                  premise current item = case item of
+                    SQuantifiedPredicate _ _ _ _ -> Left "nested quantified constraints are not supported"
+                    SPredicate name arguments -> do
+                      checkQuantifiedClass name
+                      ensure
+                        (isJust (missingMonotypeBinders Set.empty arguments))
+                        "higher-rank type inside quantified constraint argument is not supported"
+                      checkAtom current name arguments
+              afterCtx <- foldEither premise (InferTypeState next ambient) ctx
+              final <- checkAtom afterCtx cls args
+              Right (InferSQuantifiedPredicate bindings ctx cls args, final)
+
+inferAtomicPredicate ::
+  Map String TyConKind ->
+  DataEnv ->
+  Map String ClassKind ->
+  Bool ->
+  Bool ->
+  Map String K.InferKind ->
+  String ->
+  [SType] ->
+  InferTypeState ->
+  Either String (InferSPredicate, InferTypeState)
+inferAtomicPredicate tyConEnv fallbackEnv classEnv inferForalls allowAmbient scope cls args its =
   if eqString cls stackPredicateName
     then
       if null args
@@ -1071,7 +1236,7 @@ inferSPredicate tyConEnv fallbackEnv classEnv inferForalls allowAmbient scope (S
                             Left err ->
                               Left ("class parameter kind mismatch: " ++ (cls ++ (" (" ++ (err ++ ")"))))
                             Right st2 -> seq st2 (Right (arg' : revArgs, InferTypeState st2 amb1))
-                 in case foldM step ([], its) (zip args paramKinds) of
+                 in case foldEither step ([], its) (zip args paramKinds) of
                       Left err -> Left err
                       Right (revArgs, itsEnd) -> Right (InferSPredicate cls (reverse revArgs), itsEnd)
 
@@ -1092,6 +1257,10 @@ zonkInferSTypeChecked subst root =
   let driveQualPreds frames revPreds remainingPreds body =
         case remainingPreds of
           [] -> down (ZSTQualBody (reverse revPreds) : frames) body
+          pred@(InferSQuantifiedPredicate _ _ _ _) : morePreds ->
+            case zonkInferSPredicateChecked subst pred of
+              Left err -> Left err
+              Right checked -> driveQualPreds frames (checked : revPreds) morePreds body
           InferSPredicate cls args : morePreds ->
             case args of
               [] -> driveQualPreds frames (SPredicate cls [] : revPreds) morePreds body
@@ -1144,8 +1313,18 @@ zonkInferSTypeChecked subst root =
    in down [] root
 
 zonkInferSPredicateChecked :: IntMap K.InferKind -> InferSPredicate -> Either String SPredicate
-zonkInferSPredicateChecked subst (InferSPredicate cls args) =
-  mapEither (SPredicate cls) (traverseEither (zonkInferSTypeChecked subst) args)
+zonkInferSPredicateChecked subst pred = case pred of
+  InferSPredicate cls args ->
+    mapEither (SPredicate cls) (traverseEither (zonkInferSTypeChecked subst) args)
+  InferSQuantifiedPredicate vars ctx cls args -> do
+    let solve (name, ik) =
+          if K.inferredKindSizeWithin maxQuantifiedKindNodes subst ik
+            then
+              let kind = K.defaultKind subst ik
+               in seq kind (Right (name, Just kind))
+            else Left "quantified constraint kind exceeds size limit"
+    solved <- traverseEither solve vars
+    Right (SQuantifiedPredicate solved ctx cls args)
 
 data PendingData
   = PendingData
@@ -1574,10 +1753,12 @@ finishInstanceKinds ds classParamKinds allVarKinds stHead context =
   let tyConEnv = dataEnvTyConKinds ds
       classEnv = M.map FixedClassKind classParamKinds
       scope = M.fromList compareString allVarKinds
-      checkCtx curIts pred =
-        case inferSPredicate tyConEnv ds classEnv False False scope pred curIts of
-          Left err -> Left err
-          Right (_, nextIts) -> Right nextIts
+      checkCtx curIts pred = case pred of
+        SQuantifiedPredicate _ _ _ _ -> Left "quantified constraints are not permitted in an instance context"
+        SPredicate _ _ ->
+          case inferSPredicate tyConEnv ds classEnv False False scope pred curIts of
+            Left err -> Left err
+            Right (_, nextIts) -> Right nextIts
    in case foldM checkCtx (InferTypeState stHead M.empty) context of
         Left err -> Left err
         Right (InferTypeState stEnd _) ->
@@ -1666,20 +1847,29 @@ inferMethodImplicitKinds ds classParamKinds (SClassDecl name params supers metho
 
 hasFlexibleBottomQuantifier :: SType -> Bool
 hasFlexibleBottomQuantifier root =
-  let go work =
-        case work of
-          [] -> False
-          ty : rest ->
-            case ty of
-              SForall Flexible _ SBottom _ -> True
-              SForall _ _ bound body -> go (bound : body : rest)
-              SArrow a b -> go (a : b : rest)
-              SCon _ args -> go (append args rest)
-              STypeApp a b -> go (a : b : rest)
-              SQualified preds body ->
-                go (append (concatMap (\(SPredicate _ args) -> args) preds) (body : rest))
-              _ -> go rest
-   in go [root]
+  let go work = case work of
+        [] -> False
+        VisitTypes [] : rest -> go rest
+        VisitPredicates [] : rest -> go rest
+        VisitTypes (ty : more) : rest ->
+          let next = VisitTypes more : rest
+           in case ty of
+                SForall Flexible _ SBottom _ -> True
+                SForall _ _ bound body -> go (VisitTypes [bound, body] : next)
+                SArrow a b -> go (VisitTypes [a, b] : next)
+                SCon _ args -> go (VisitTypes args : next)
+                STypeApp a b -> go (VisitTypes [a, b] : next)
+                SQualified preds body -> go (VisitPredicates preds : VisitTypes [body] : next)
+                _ -> go next
+        VisitPredicates (pred : more) : rest ->
+          let next = VisitPredicates more : rest
+           in case pred of
+                SPredicate _ args -> go (VisitTypes args : next)
+                SQuantifiedPredicate vars ctx _ args ->
+                  if any (\(_, kind) -> not (isJust kind)) vars
+                    then True
+                    else go (VisitPredicates ctx : VisitTypes args : next)
+   in go [VisitTypes [root]]
 
 -- Infer kinds of unannotated flexible `SBottom` quantifiers in a type scheme
 -- (top-level/local declaration signature or closed qualified scheme).
@@ -1813,7 +2003,7 @@ data ExprWalkFrame
   | EWLocalLet Binder SExpr (Map String Kind)
   | EWLocalLetBody Binder SExpr
   | EWDeclScope [V.Index Declaration]
-  | EWSourceDef
+  | EWSourceDef (Map String Kind)
   | EWCallSite String SourceSpan
   | EWSig SAnnotation (Map String Kind)
   | EWChecked SType (Map String Kind)
@@ -1931,7 +2121,7 @@ inferExpressionAnnotations ds classParamKinds outerScope root =
               SLet n a b -> down scope (EWLet n b scope : frames) a
               SLocalLet binder a b -> down scope (EWLocalLet binder b scope : frames) a
               SDeclScope ids b -> down scope (EWDeclScope ids : frames) b
-              SSourceDefinition b -> down scope (EWSourceDef : frames) b
+              SSourceDefinition b -> down M.empty (EWSourceDef scope : frames) b
               SCallSite n sp b -> down scope (EWCallSite n sp : frames) b
               SSignature body ann ->
                 case inferSig scope ann of
@@ -1980,7 +2170,7 @@ inferExpressionAnnotations ds classParamKinds outerScope root =
                   EWLocalLet binder b outer -> down outer (EWLocalLetBody binder val : rest) b
                   EWLocalLetBody binder a' -> up scope rest (SLocalLet binder a' val)
                   EWDeclScope ids -> up scope rest (SDeclScope ids val)
-                  EWSourceDef -> up scope rest (SSourceDefinition val)
+                  EWSourceDef outer -> up outer rest (SSourceDefinition val)
                   EWCallSite n sp -> up scope rest (SCallSite n sp val)
                   EWSig ann' outer -> up outer rest (SSignature val ann')
                   EWChecked ty' outer -> up outer rest (SChecked ty' val)

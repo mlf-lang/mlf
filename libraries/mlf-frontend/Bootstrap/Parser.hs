@@ -15,6 +15,7 @@ import qualified Bootstrap.Data as D
 import qualified Bootstrap.Desugar as Desugar
 import Bootstrap.Fresh
 import qualified Bootstrap.IndexVec as V
+import qualified Bootstrap.Kinding as Kinding
 import Bootstrap.Layout
 import Bootstrap.Lexer
 import qualified Bootstrap.Map as M
@@ -2067,8 +2068,34 @@ cNamedKind env tokens previous =
 kindParser :: Parser Kind
 kindParser = directToParser cKindParser
 
-cPredicate :: ParseEnv -> [Token] -> [Token] -> CResult SPredicate
-cPredicate env tokens previous =
+cQuantifiedParam :: ParseEnv -> [Token] -> [Token] -> CResult (String, Maybe Kind)
+cQuantifiedParam env tokens previous =
+  case tokens of
+    t : _ ->
+      if eqString (tokenText t) "("
+        then
+          cParens
+            ( \e ts ps ->
+                case cTypeVariable e ts ps of
+                  CErr msg et ep u -> CErr msg et ep u
+                  COk n r1 p1 u1 ->
+                    case cAnnotationSymbol e r1 p1 of
+                      CErr msg et ep u2 -> CErr msg et ep (u1 || u2)
+                      COk _ r2 p2 u2 ->
+                        case cKindParser e r2 p2 of
+                          COk k r3 p3 u3 -> COk (n, Just k) r3 p3 (u1 || u2 || u3)
+                          CErr msg et ep u3 -> CErr msg et ep (u1 || u2 || u3)
+            )
+            env
+            tokens
+            previous
+        else case cTypeVariable env tokens previous of
+          COk n r p u -> COk (n, Nothing) r p u
+          CErr msg et ep u -> CErr msg et ep u
+    [] -> CErr "unexpected end of input; expected variable name" tokens previous False
+
+cAtomicPredicate :: ParseEnv -> [Token] -> [Token] -> CResult SPredicate
+cAtomicPredicate env tokens previous =
   case cUpperReference env tokens previous of
     CErr msg et ep u -> CErr msg et ep u
     COk n r1 p1 u1 ->
@@ -2080,25 +2107,133 @@ cPredicate env tokens previous =
             COk args r2 p2 u2 -> COk (SPredicate n args) r2 p2 (u1 || u2)
             CErr msg et ep u2 -> CErr msg et ep (u1 || u2)
 
+cQuantifiedPredicate :: ParseEnv -> [Token] -> [Token] -> CResult SPredicate
+cQuantifiedPredicate env tokens previous =
+  case tokens of
+    t : rest ->
+      if eqString (tokenText t) "forall"
+        then case cSome cQuantifiedParam env rest tokens of
+          CErr msg et ep _ ->
+            case rest of
+              tDot : _ ->
+                if eqString (tokenText tDot) "."
+                  then CErr "quantified constraint requires at least one type variable" rest tokens True
+                  else CErr msg et ep True
+              [] -> CErr msg et ep True
+          COk vars r1 p1 _ ->
+            case r1 of
+              tDot : r2 ->
+                if eqString (tokenText tDot) "."
+                  then
+                    let parseHead ctx cur curPrev =
+                          case cPredicateWith (Just "nested quantified constraint in head is not supported") 0 env cur curPrev of
+                            CErr msg et ep _ -> CErr msg et ep True
+                            COk (SPredicate cls args) r3 p3 _ ->
+                              case r3 of
+                                tArr : _ ->
+                                  if eqString (tokenText tArr) "=>"
+                                    then CErr "nested implication in quantified constraint is not supported" r3 p3 True
+                                    else COk (SQuantifiedPredicate vars ctx cls args) r3 p3 True
+                                [] -> COk (SQuantifiedPredicate vars ctx cls args) r3 p3 True
+                            COk (SQuantifiedPredicate _ _ _ _) r3 p3 _ ->
+                              CErr "nested quantified constraint in head is not supported" r3 p3 True
+                        -- A no-premise head is parsed only once. A leading
+                        -- forall is already an invalid nested head.
+                        hasPremises = case r2 of
+                          first : _ -> not (eqString (tokenText first) "forall") && hasContextArrow r2
+                          [] -> False
+                        premise = cPredicateWith (Just "nested quantified constraints are not supported") 0
+                     in if hasPremises
+                          then case cContextWith premise env r2 r1 of
+                            COk ctx r3 p3 _ -> parseHead ctx r3 p3
+                            CErr msg et ep _ -> CErr msg et ep True
+                          else parseHead [] r2 r1
+                  else CErr ("unexpected " ++ (tokenText tDot ++ "; expected .")) r1 p1 True
+              [] -> CErr "unexpected end of input; expected ." r1 p1 True
+        else CErr ("unexpected " ++ (tokenText t ++ "; expected forall")) tokens previous False
+    [] -> CErr "unexpected end of input; expected forall" tokens previous False
+
+cPredicate :: ParseEnv -> [Token] -> [Token] -> CResult SPredicate
+cPredicate = cPredicateWith Nothing 0
+
+-- A quantified premise or head has an atomic grammar, even under
+-- parentheses. Reject a nested forall before parsing its binders.
+cPredicateWith :: Maybe String -> Int -> ParseEnv -> [Token] -> [Token] -> CResult SPredicate
+cPredicateWith nestedError depth env tokens previous =
+  let inside e ts ps = case ts of
+        first : _ ->
+          if not (eqString (tokenText first) "forall") && hasContextArrow ts
+            then CErr "implication predicate without forall variables is not supported" ts ps True
+            else cPredicateWith nestedError (depth + 1) e ts ps
+        [] -> CErr "unexpected ); expected predicate" ts ps True
+   in case tokens of
+        t : _ ->
+          let s = tokenText t
+           in if eqString s "forall"
+                then case nestedError of
+                  Just message -> CErr message tokens previous True
+                  Nothing -> cQuantifiedPredicate env tokens previous
+                else
+                  if eqString s "("
+                    then
+                      if depth >= 64
+                        then CErr "predicate parentheses exceed nesting limit" tokens previous True
+                        else cParens inside env tokens previous
+                    else cAtomicPredicate env tokens previous
+        [] -> cAtomicPredicate env tokens previous
+
 predicate :: Parser SPredicate
 predicate = directToParser cPredicate
 
 cContext :: ParseEnv -> [Token] -> [Token] -> CResult [SPredicate]
-cContext env tokens previous =
-  let parenPreds e ts ps = cParens (cSepByToken1 cPredicate ",") e ts ps
+cContext = cContextWith cPredicate
+
+cContextWith ::
+  (ParseEnv -> [Token] -> [Token] -> CResult SPredicate) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult [SPredicate]
+cContextWith readPredicate env tokens previous =
+  let parenPreds e ts ps =
+        case ts of
+          tOpen : _ ->
+            if eqString (tokenText tOpen) "("
+              then
+                let checkInner e1 t1 p1 =
+                      case t1 of
+                        tFirst : _ ->
+                          if not (eqString (tokenText tFirst) "forall") && hasContextArrow t1
+                            then CErr "implication predicate without forall variables is not supported" t1 p1 True
+                            else case cSepByToken1 readPredicate "," e1 t1 p1 of
+                              CErr msg et ep u -> CErr msg et ep u
+                              COk items r1 p1' u1 ->
+                                case r1 of
+                                  tNext : _ ->
+                                    if eqString (tokenText tNext) "=>"
+                                      then CErr "implication predicate without forall variables is not supported" r1 p1' True
+                                      else COk items r1 p1' u1
+                                  [] -> COk items r1 p1' u1
+                        [] -> CErr "unexpected ); expected predicate" t1 p1 False
+                 in cParens checkInner e ts ps
+              else CErr ("unexpected " ++ (tokenText tOpen ++ "; expected (")) ts ps False
+          [] -> CErr "unexpected end of input; expected (" ts ps False
       singlePred e ts ps =
-        case cPredicate e ts ps of
+        case cAtomicPredicate e ts ps of
           COk p r p1 u -> COk [p] r p1 u
           CErr msg et ep u -> CErr msg et ep u
       predsRes =
         case tokens of
           t : _ ->
             if eqString (tokenText t) "("
-              then cChoice parenPreds singlePred env tokens previous
+              then parenPreds env tokens previous
               else singlePred env tokens previous
           [] -> singlePred env tokens previous
    in case predsRes of
-        CErr msg et ep _ -> CErr msg et ep False
+        -- A same-level => commits the context regardless of which inner
+        -- parser failed. Without it a parenthesized type can still be
+        -- an ordinary argument, including a rank-N one.
+        CErr msg et ep committed -> CErr msg et ep (committed && hasContextArrow tokens)
         COk ps r1 p1 _ ->
           case r1 of
             tArr : r2 ->
@@ -2425,30 +2560,29 @@ expr = directToParser cExpr
 annotationHasManagedStack :: SAnnotation -> Bool
 annotationHasManagedStack (SAnnotation _ ty) = typeHasManagedStack ty
 
+predicateHasManagedStack :: SPredicate -> Bool
+predicateHasManagedStack pred = case pred of
+  SPredicate name _ -> eqString (referenceLeaf name) "HasCallStack" || eqString name "MLFHasCallStack"
+  SQuantifiedPredicate _ ctx name _ ->
+    eqString (referenceLeaf name) "HasCallStack"
+      || eqString name "MLFHasCallStack"
+      || any predicateHasManagedStack ctx
+
 typeHasManagedStack :: SType -> Bool
 typeHasManagedStack ty = case ty of
   SForall _ _ _ body -> typeHasManagedStack body
   SQualified predicates body ->
-    any (\(SPredicate name _) -> eqString (referenceLeaf name) "HasCallStack" || eqString name "MLFHasCallStack") predicates || typeHasManagedStack body
+    any predicateHasManagedStack predicates || typeHasManagedStack body
   _ -> False
 
 annotationSymbol :: Parser String
 annotationSymbol = directToParser cAnnotationSymbol
 
+freePredicateNames :: [String] -> SPredicate -> [String]
+freePredicateNames bound pred = freeTypeNames bound (SQualified [pred] SBottom)
+
 freeTypeNames :: [String] -> SType -> [String]
-freeTypeNames bound ty =
-  case ty of
-    STVar n -> if elem eqString n bound then [] else [n]
-    SArrow a b -> append (freeTypeNames bound a) (freeTypeNames bound b)
-    STypeApp a b -> append (freeTypeNames bound a) (freeTypeNames bound b)
-    SCon _ args -> concatMap (freeTypeNames bound) args
-    SForall _ n lower body ->
-      append (freeTypeNames bound lower) (freeTypeNames (n : bound) body)
-    SQualified predicates body ->
-      append
-        (concatMap (\(SPredicate _ args) -> concatMap (freeTypeNames bound) args) predicates)
-        (freeTypeNames bound body)
-    _ -> []
+freeTypeNames bound = Kinding.collectFreeSTypeNames False (Set.fromList compareString bound)
 
 -- Matches Constraint.leadingVariables: only consecutive leading flexible
 -- unconstrained quantifiers (SBottom / SBottomKind) introduce RHS skolems.
@@ -2488,42 +2622,19 @@ qualifiedAnnBoundVars scope ann =
     _ -> scope
 
 freeTypeVarsInOrder :: Set String -> SType -> [String]
-freeTypeVarsInOrder outerBound root =
-  let pushMany bound items rest =
-        foldlStrict (\acc item -> (bound, item) : acc) rest (reverse items)
-      pushPreds bound preds rest =
-        foldlStrict
-          (\acc (SPredicate _ args) -> pushMany bound args acc)
-          rest
-          (reverse preds)
-      go seen revOut work =
-        case work of
-          [] -> reverse revOut
-          (bound, ty) : rest ->
-            case ty of
-              STVar name ->
-                if Set.member compareString name bound || Set.member compareString name seen
-                  then go seen revOut rest
-                  else
-                    let seen1 = Set.insert compareString name seen
-                        revOut1 = name : revOut
-                     in seq seen1 (seq revOut1 (go seen1 revOut1 rest))
-              SArrow a b -> go seen revOut ((bound, a) : (bound, b) : rest)
-              STypeApp f a -> go seen revOut ((bound, f) : (bound, a) : rest)
-              SCon _ args -> go seen revOut (pushMany bound args rest)
-              SForall _ name lower body ->
-                let innerBound = Set.insert compareString name bound
-                 in seq innerBound (go seen revOut ((bound, lower) : (innerBound, body) : rest))
-              SQualified preds body ->
-                go seen revOut (pushPreds bound preds ((bound, body) : rest))
-              _ -> go seen revOut rest
-   in go Set.empty [] [(outerBound, root)]
+freeTypeVarsInOrder = Kinding.freeSTypeNamesInOrderFrom
 
 implicitTypeVarPrefix :: String
 implicitTypeVarPrefix = "$implicit$"
 
 implicitTypeVarName :: String -> String
 implicitTypeVarName name = implicitTypeVarPrefix ++ name
+
+-- A quantified predicate has its own renaming while its premises and head
+-- are visited. Resume the surrounding list with the original renaming.
+data RenamePredTail
+  = RTBody SType
+  | RTContext [(String, Maybe Kind)] String [SType] [SPredicate] [SPredicate] (Map String String) RenamePredTail
 
 data RenameTypeFrame
   = RTArrowLeft SType (Map String String)
@@ -2533,7 +2644,7 @@ data RenameTypeFrame
   | RTConArg String [SType] [SType] (Map String String)
   | RTForallBound Flag String SType (Map String String)
   | RTForallBody Flag String SType
-  | RTPredArg [SPredicate] String [SType] [SType] [SPredicate] SType (Map String String)
+  | RTPredArg [SPredicate] ([SType] -> SPredicate) [SType] [SType] [SPredicate] RenamePredTail (Map String String) (Map String String)
   | RTQualBody [SPredicate]
 
 renameFreeTypeVars :: Map String String -> SType -> SType
@@ -2545,25 +2656,23 @@ renameFreeTypeVars initRenames root =
             case remaining of
               [] -> up frames (SCon con (reverse revArgs))
               arg : more -> down renames (RTConArg con revArgs more renames : frames) arg
-          stepPredArgs frames renames revPreds predName revArgs remainingArgs morePreds body =
+          stepPredArgs frames inner outer revPreds build revArgs remainingArgs morePreds target =
             case remainingArgs of
-              [] ->
-                stepPreds
-                  frames
-                  renames
-                  (SPredicate predName (reverse revArgs) : revPreds)
-                  morePreds
-                  body
+              [] -> stepPreds frames outer (build (reverse revArgs) : revPreds) morePreds target
               arg : more ->
-                down
-                  renames
-                  (RTPredArg revPreds predName revArgs more morePreds body renames : frames)
-                  arg
-          stepPreds frames renames revPreds remainingPreds body =
+                down inner (RTPredArg revPreds build revArgs more morePreds target inner outer : frames) arg
+          stepPreds frames renames revPreds remainingPreds target =
             case remainingPreds of
-              [] -> down renames (RTQualBody (reverse revPreds) : frames) body
+              [] -> case target of
+                RTBody body -> down renames (RTQualBody (reverse revPreds) : frames) body
+                RTContext vars cls args prev more outer next ->
+                  stepPredArgs frames renames outer prev (SQuantifiedPredicate vars (reverse revPreds) cls) [] args more next
               SPredicate predName args : more ->
-                stepPredArgs frames renames revPreds predName [] args more body
+                stepPredArgs frames renames renames revPreds (SPredicate predName) [] args more target
+              SQuantifiedPredicate vars ctx cls args : more ->
+                let inner = foldlStrict (\env (v, _) -> M.delete compareString v env) renames vars
+                    next = RTContext vars cls args revPreds more renames target
+                 in seq inner (stepPreds frames inner [] ctx next)
           down renames frames ty =
             if M.null renames
               then up frames ty
@@ -2577,7 +2686,7 @@ renameFreeTypeVars initRenames root =
                 SCon con args -> stepCon frames renames con [] args
                 SForall flag name lower body ->
                   down renames (RTForallBound flag name body renames : frames) lower
-                SQualified preds body -> stepPreds frames renames [] preds body
+                SQualified preds body -> stepPreds frames renames [] preds (RTBody body)
                 _ -> up frames ty
           up frames val =
             case frames of
@@ -2594,8 +2703,8 @@ renameFreeTypeVars initRenames root =
                     let innerRenames = M.delete compareString name renames
                      in seq innerRenames (down innerRenames (RTForallBody flag name val : rest) body)
                   RTForallBody flag name lower -> up rest (SForall flag name lower val)
-                  RTPredArg revPreds predName revArgs more morePreds body renames ->
-                    stepPredArgs rest renames revPreds predName (val : revArgs) more morePreds body
+                  RTPredArg revPreds build revArgs more morePreds target inner outer ->
+                    stepPredArgs rest inner outer revPreds build (val : revArgs) more morePreds target
                   RTQualBody preds -> up rest (SQualified preds val)
        in down initRenames [] root
 
@@ -2937,9 +3046,7 @@ quantifyMlfModule (SourceModule file name exports imports datatypes classes inst
               (a', rhsScope) -> (vName, Just a', quantifyMlfExpr rhsScope rhs)
       quantifyInstance (SInstanceDecl vars givens cls headTypes methods) =
         let contextFree =
-              concatMap
-                (\(SPredicate _ args) -> concatMap (freeTypeVarsInOrder Set.empty) args)
-                givens
+              freeTypeVarsInOrder Set.empty (SQualified givens SBottom)
             headFree = concatMap (freeTypeVarsInOrder Set.empty) headTypes
             instBound =
               foldlStrict
@@ -4700,7 +4807,8 @@ cType env tokens previous =
                   then case rest of
                     Token s2 _ _ _ _ : _ ->
                       let c2 = if stringLength s2 > 0 then stringCodeAt s2 0 else (-1)
-                       in ((c2 >= 65 && c2 <= 90) || c2 >= 128) && hasContextArrow tokens
+                       in (((c2 >= 65 && c2 <= 90) || c2 >= 128) || eqString s2 "forall" || eqString s2 "(")
+                            && hasContextArrow tokens
                     [] -> False
                   else ((c0 >= 65 && c0 <= 90) || c0 >= 128) && hasContextArrow tokens
            in if mightBeContext
@@ -4946,11 +5054,18 @@ cOrdinaryTypeAtomChoices env tokens previous =
 
 cMetadataTypeAtom :: ParseEnv -> [Token] -> [Token] -> CResult SType
 cMetadataTypeAtom env tokens previous =
-  let botCase _ ts ps =
+  let botCase e ts ps =
         case ts of
           t : r ->
             if eqString (tokenText t) "bot" || eqString (tokenText t) "⊥"
-              then COk SBottom r ts True
+              then case r of
+                tOpen : _ ->
+                  if eqString (tokenText tOpen) "["
+                    then case cDelimited "[" "]" cKindParser e r ts of
+                      COk k r1 p1 _ -> COk (SBottomKind k) r1 p1 True
+                      CErr msg et ep _ -> CErr msg et ep True
+                    else COk SBottom r ts True
+                [] -> COk SBottom r ts True
               else CErr ("unexpected " ++ (tokenText t ++ "; expected ⊥")) ts ps False
           [] -> CErr "unexpected end of input; expected ⊥" ts ps False
       varCase e ts ps =
@@ -5634,19 +5749,39 @@ validateSharedType outer ty =
     SQualified predicates body ->
       do
         unless outer (Left "nested qualified types are outside shared-haskell-v1")
-        mapM_ (\(SPredicate _ arguments) -> mapM_ validateSharedMonotype arguments) predicates
+        mapM_ validateSharedSuperclassPredicate predicates
         validateSharedType False body
     SArrow a b ->
       do
         validateSharedType False a
         validateSharedType False b
     SCon _ arguments -> mapM_ validateSharedMonotype arguments
-    STypeApp f a ->
-      do
-        validateSharedType False f
-        validateSharedMonotype a
+    STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+      (hd, args) -> do
+        validateSharedType False hd
+        mapM_ validateSharedMonotype args
     STVar _ -> Right ()
     _ -> Left "bottom types are outside shared-haskell-v1"
+
+validateSharedAtomicPredicate :: SPredicate -> Either String ()
+validateSharedAtomicPredicate pred =
+  case pred of
+    SPredicate _ arguments -> mapM_ validateSharedMonotype arguments
+    SQuantifiedPredicate _ _ _ _ -> Left "quantified constraints are not supported in instance contexts"
+
+validateSharedSuperclassPredicate :: SPredicate -> Either String ()
+validateSharedSuperclassPredicate pred =
+  case pred of
+    SPredicate _ arguments -> mapM_ validateSharedMonotype arguments
+    SQuantifiedPredicate vars ctx _ arguments -> do
+      checkQuantifiedWidth vars ctx
+      mapM_
+        ( \premise -> case premise of
+            SPredicate _ pArgs -> mapM_ validateSharedMonotype pArgs
+            SQuantifiedPredicate _ _ _ _ -> Left "nested quantified constraints are not supported"
+        )
+        ctx
+      mapM_ validateSharedMonotype arguments
 
 validateSharedMonotype :: SType -> Either String ()
 validateSharedMonotype ty =
@@ -5657,10 +5792,10 @@ validateSharedMonotype ty =
       do
         validateSharedMonotype a
         validateSharedMonotype b
-    STypeApp a b ->
-      do
-        validateSharedMonotype a
-        validateSharedMonotype b
+    STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+      (hd, args) -> do
+        validateSharedMonotype hd
+        mapM_ validateSharedMonotype args
     SCon _ arguments -> mapM_ validateSharedMonotype arguments
     STVar _ -> Right ()
     _ -> Left "bottom types are outside shared-haskell-v1"
@@ -5705,7 +5840,7 @@ validateSharedModuleSyntax (SourceModule file name exports imports datatypes cla
     mapM_
       ( \(SClassDecl _ parameters supers methods) ->
           do
-            mapM_ (\(SPredicate _ args) -> mapM_ validateSharedMonotype args) supers
+            mapM_ validateSharedSuperclassPredicate supers
             mapM_
               ( \(n, ty) ->
                   do
@@ -5721,7 +5856,7 @@ validateSharedModuleSyntax (SourceModule file name exports imports datatypes cla
     mapM_
       ( \(SInstanceDecl _ context _ head methods) ->
           do
-            mapM_ (\(SPredicate _ args) -> mapM_ validateSharedMonotype args) context
+            mapM_ validateSharedAtomicPredicate context
             mapM_ validateSharedMonotype head
             mapM_ (\(n, expression) -> do validateSharedBinding n; validateSharedExpression expression) methods
       )

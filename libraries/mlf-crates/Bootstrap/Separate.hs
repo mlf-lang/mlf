@@ -14,6 +14,7 @@ module Bootstrap.Separate where
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Desugar as Desugar
+import qualified Bootstrap.EvidenceBoundary as Boundary
 import Bootstrap.Fresh
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
@@ -30,6 +31,7 @@ import qualified Bootstrap.SourceEquality as SourceEquality
 import Bootstrap.Std
 import qualified Bootstrap.Surface as Surface
 import Bootstrap.Types
+import qualified Bootstrap.Unicode as Unicode
 import qualified Bootstrap.X.Check as Check
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Parser as XP
@@ -497,6 +499,92 @@ dictionaryClass dictionaries name args =
     else
       if eqString name "MLFCallStack" then Nothing else M.lookup compareString name dictionaries
 
+peelQuantifiedBinders :: XType -> ([(XTyVar, Kind)], XType)
+peelQuantifiedBinders root =
+  let loop acc ty = case ty of
+        XForall v bound body -> case bound of
+          XBot ->
+            let acc' = (v, Star) : acc
+             in seq acc' (loop acc' body)
+          XBotKind k ->
+            let acc' = (v, k) : acc
+             in seq acc' (loop acc' body)
+          _ -> (reverse acc, ty)
+        _ -> (reverse acc, ty)
+   in loop [] root
+
+peelArrowArguments :: XType -> ([XType], XType)
+peelArrowArguments root =
+  let loop acc ty = case ty of
+        XArrow a b ->
+          let acc' = a : acc
+           in seq acc' (loop acc' b)
+        _ -> (reverse acc, ty)
+   in loop [] root
+
+xTypeHasForall :: XType -> Bool
+xTypeHasForall = Boundary.hasForall
+
+ordinaryDictionary :: Map String String -> XType -> Maybe (String, [XType])
+ordinaryDictionary dictionaries = ordinaryDictionaryCovering dictionaries Set.empty
+
+ordinaryDictionaryCovering :: Map String String -> Set XTyVar -> XType -> Maybe (String, [XType])
+ordinaryDictionaryCovering dictionaries required ty = case ty of
+  XCon d ts -> case dictionaryClass dictionaries d ts of
+    Nothing -> Nothing
+    Just c ->
+      if null ts
+        || eqString c Classes.callStackPredicate
+        || eqString c "HasCallStack"
+        || not (Boundary.monotypeCovers required ts)
+        then Nothing
+        else Just (c, ts)
+  _ -> Nothing
+
+-- Only a complete dictionary shape is subject to the width limits.
+-- Recognize it before constructing any surface syntax or ABI slots.
+checkedQuantifiedDictionaryPredicate :: Map String String -> XType -> Either String (Maybe SPredicate)
+checkedQuantifiedDictionaryPredicate dictionaries ty =
+  let peeled = peelQuantifiedBinders ty
+      vars = fst peeled
+      split = peelArrowArguments (snd peeled)
+      premises = fst split
+      headTy = snd split
+      varSet = Set.fromList T.compareTyVar (map fst vars)
+      distinct = Set.size varSet == length vars
+      varName (XTyVar i) = "a" ++ showInt (if i < 0 then (0 - (2 * i)) + 1 else 2 * i)
+      sourceArgs = map (sourceSchemeIn dictionaries False)
+      collect acc pending = case pending of
+        [] -> Just (reverse acc)
+        x : more -> case ordinaryDictionary dictionaries x of
+          Nothing -> Nothing
+          Just (cls, args) ->
+            let acc' = (cls, args) : acc
+             in seq acc' (collect acc' more)
+   in case ordinaryDictionaryCovering dictionaries varSet headTy of
+        Nothing -> Right Nothing
+        Just (headCls, headArgs) ->
+          if null vars || not distinct
+            then Right Nothing
+            else case collect [] premises of
+                Nothing -> Right Nothing
+                Just rows -> do
+                  checkQuantifiedWidth vars rows
+                  Right
+                    ( Just
+                        ( SQuantifiedPredicate
+                            (map (\(v, k) -> (varName v, Just k)) vars)
+                            (map (\(c, args) -> SPredicate c (sourceArgs args)) rows)
+                            headCls
+                            (sourceArgs headArgs)
+                        )
+                    )
+
+quantifiedDictionaryPredicate :: Map String String -> XType -> Maybe SPredicate
+quantifiedDictionaryPredicate dictionaries ty = case checkedQuantifiedDictionaryPredicate dictionaries ty of
+  Left _ -> Nothing
+  Right predicate -> predicate
+
 sourceSchemeIn :: Map String String -> Bool -> XType -> SType
 sourceSchemeIn dictionaries qualified ty =
   case ty of
@@ -504,19 +592,9 @@ sourceSchemeIn dictionaries qualified ty =
     XBot -> SBottom
     XBotKind k -> SBottomKind k
     XArrow a b ->
-      case a of
-        XCon d ts ->
-          case if qualified
-            then dictionaryClass dictionaries d ts
-            else Nothing of
-            Just c ->
-              let predicate = SPredicate c (map (sourceSchemeIn dictionaries False) ts)
-               in case sourceSchemeIn dictionaries True b of
-                    SQualified ps body -> SQualified (predicate : ps) body
-                    body -> SQualified [predicate] body
-            Nothing ->
-              SArrow (sourceSchemeIn dictionaries False a) (sourceSchemeIn dictionaries False b)
-        _ -> SArrow (sourceSchemeIn dictionaries False a) (sourceSchemeIn dictionaries False b)
+      if qualified
+        then sourceQualifiedPrefix dictionaries [] ty
+        else SArrow (sourceSchemeIn dictionaries False a) (sourceSchemeIn dictionaries False b)
     XCon c ts -> SCon c (map (sourceSchemeIn dictionaries False) ts)
     XApply a b ->
       STypeApp (sourceSchemeIn dictionaries False a) (sourceSchemeIn dictionaries False b)
@@ -527,29 +605,94 @@ sourceSchemeIn dictionaries qualified ty =
         (sourceSchemeIn dictionaries False bound)
         (sourceSchemeIn dictionaries qualified body)
 
+-- Collect one contiguous dictionary prefix. An ordinary arrow ends
+-- qualification for both sides, while a result forall opens its own body.
+sourceQualifiedPrefix :: Map String String -> [SPredicate] -> XType -> SType
+sourceQualifiedPrefix dictionaries revPreds ty =
+  let finish body = case revPreds of
+        [] -> body
+        _ -> SQualified (reverse revPreds) body
+   in case ty of
+        XArrow domain result ->
+          let predicate = case domain of
+                XCon d ts -> case dictionaryClass dictionaries d ts of
+                  Just c -> Just (SPredicate c (map (sourceSchemeIn dictionaries False) ts))
+                  Nothing -> Nothing
+                XForall _ _ _ -> quantifiedDictionaryPredicate dictionaries domain
+                _ -> Nothing
+           in case predicate of
+                Nothing -> finish (sourceSchemeIn dictionaries False ty)
+                Just p ->
+                  let next = p : revPreds
+                   in seq next (sourceQualifiedPrefix dictionaries next result)
+        _ -> finish (sourceSchemeIn dictionaries True ty)
+
 -- Only call metadata follows a bounded result variable. Keep the exact
 -- imported XType for the checked wrapper. Capture the environment at the
 -- forall's definition so repeated variable names retain lexical scope.
 data PrefixBound = PrefixBound XType (Map XTyVar PrefixBound)
 
+-- ABI slots and dependency discovery follow exactly the same lexical path.
+-- Production importers use the checked entry point before sourceScheme.
+checkedPrefixClasses :: Bool -> Map String String -> Map XTyVar PrefixBound -> XType -> Either String [String]
+checkedPrefixClasses dependencies dictionaries initial root =
+  let loop bounds acc ty = case ty of
+        XForall variable bound body ->
+          let bounds' = M.insert T.compareTyVar variable (PrefixBound bound bounds) bounds
+           in seq bounds' (loop bounds' acc body)
+        XVar variable -> case M.lookup T.compareTyVar variable bounds of
+          Nothing -> Right (reverse acc)
+          Just (PrefixBound definition outer) -> loop outer acc definition
+        XArrow domain result -> case domain of
+          XCon name args -> case dictionaryClass dictionaries name args of
+            Nothing -> Right (reverse acc)
+            Just cls -> loop bounds (cls : acc) result
+          XForall _ _ _ -> do
+            predicate <- checkedQuantifiedDictionaryPredicate dictionaries domain
+            case predicate of
+              Nothing -> Right (reverse acc)
+              Just (SQuantifiedPredicate _ ctx headCls _) ->
+                let next =
+                      if dependencies
+                        then foldlStrict (\xs p -> Classes.predicateHeadClass p : xs) (headCls : acc) ctx
+                        else Classes.quantifiedClassToken : acc
+                 in seq next (loop bounds next result)
+              Just (SPredicate cls _) -> loop bounds (cls : acc) result
+          _ -> Right (reverse acc)
+        _ -> Right (reverse acc)
+   in loop initial [] root
+
+checkedImportClasses :: Map String String -> XType -> Either String [String]
+checkedImportClasses dictionaries = checkedPrefixClasses False dictionaries M.empty
+
+checkedImportConventions ::
+  (String -> Map String String) ->
+  Map String XType ->
+  Either String (Map String [String])
+checkedImportConventions dictionaries signatures = do
+  let readClasses (name, ty) = do
+        classes <- checkedImportClasses (dictionaries name) ty
+        Right (name, classes)
+  rows <- traverseEither readClasses (M.toList signatures)
+  Right (M.fromList compareString rows)
+
 importClasses :: Map String String -> XType -> [String]
 importClasses dictionaries ty = importClassesIn dictionaries M.empty ty
 
 importClassesIn :: Map String String -> Map XTyVar PrefixBound -> XType -> [String]
-importClassesIn dictionaries bounds ty = case ty of
-  XForall variable bound body ->
-    importClassesIn
-      dictionaries
-      (M.insert T.compareTyVar variable (PrefixBound bound bounds) bounds)
-      body
-  XVar variable -> case M.lookup T.compareTyVar variable bounds of
-    Nothing -> []
-    Just (PrefixBound definition outer) -> importClassesIn dictionaries outer definition
-  XArrow (XCon name args) result -> case dictionaryClass dictionaries name args of
-    Nothing -> []
-    Just cls -> cls : importClassesIn dictionaries bounds result
-  _ -> []
+importClassesIn dictionaries bounds ty = case checkedPrefixClasses False dictionaries bounds ty of
+  Left _ -> []
+  Right classes -> classes
 
+importDependencyClasses :: Map String String -> XType -> [String]
+importDependencyClasses dictionaries ty = importDependencyClassesIn dictionaries M.empty ty
+
+importDependencyClassesIn :: Map String String -> Map XTyVar PrefixBound -> XType -> [String]
+importDependencyClassesIn dictionaries bounds ty = case checkedPrefixClasses True dictionaries bounds ty of
+  Left _ -> []
+  Right classes -> classes
+
+sourceScheme :: Map String String -> XType -> SType
 sourceScheme dictionaries ty = sourceSchemeIn dictionaries True ty
 
 freshInteger :: Fresh Int
@@ -1633,8 +1776,21 @@ prettySourceType ty =
       )
     SQualified ps b -> ("(" ++ (prettyContext ps ++ (prettySourceType b ++ ")")))
 
+prettyQuantifiedVar :: (String, Maybe Kind) -> String
+prettyQuantifiedVar (n, mk) = case mk of
+  Nothing -> n
+  Just k -> prettyParameter (n, k)
+
 prettyPredicate :: SPredicate -> String
-prettyPredicate (SPredicate c ts) = intercalate " " (c : map prettySourceType ts)
+prettyPredicate predicate = case predicate of
+  SPredicate c ts -> intercalate " " (c : map prettySourceType ts)
+  SQuantifiedPredicate vars ctx c ts ->
+    "(forall "
+      ++ intercalate " " (map prettyQuantifiedVar vars)
+      ++ ". "
+      ++ prettyContext ctx
+      ++ intercalate " " (c : map prettySourceType ts)
+      ++ ")"
 
 prettyContext :: [SPredicate] -> String
 prettyContext ps =
@@ -1743,6 +1899,85 @@ decodePair text =
       [a, b] -> Right (a, b)
       _ -> Left "malformed interface pair"
 
+admitQuantifiedInterfaceSurface :: SType -> Either String ()
+admitQuantifiedInterfaceSurface root =
+  let loop stack = case stack of
+        [] -> Right ()
+        ty : rest -> case ty of
+          SArrow a b -> loop (a : b : rest)
+          STypeApp a b -> loop (a : b : rest)
+          SCon _ args -> loop (append args rest)
+          SForall _ _ b body -> loop (b : body : rest)
+          SQualified ps body -> do
+            traverseEither
+              ( \p -> case p of
+                  SPredicate _ args -> loop args
+                  SQuantifiedPredicate _ _ _ _ -> Left "quantified predicate outside class superclass"
+              )
+              ps
+            loop (body : rest)
+          _ -> loop rest
+   in loop [root]
+
+admitInterfaceQuantifiedPredicates :: [SClassDecl] -> [(String, SInstanceDecl)] -> Either String ()
+admitInterfaceQuantifiedPredicates classes instances =
+  let isCallStackName n =
+        eqString (Parser.referenceLeaf n) "HasCallStack" || eqString n "MLFHasCallStack"
+      admitVars seen vars = case vars of
+        [] -> Right ()
+        (v, mk) : more -> do
+          ensure
+            (D.identifier Unicode.isLower v && not (Set.member compareString v Parser.metadataReservedSet))
+            "invalid quantified predicate binder"
+          case mk of
+            Nothing -> Left "unresolved quantified predicate kind"
+            Just _ -> do
+              ensure (not (Set.member compareString v seen)) "duplicate quantified predicate binder"
+              let seen' = Set.insert compareString v seen
+              seq seen' (admitVars seen' more)
+      admitSuper pred = case pred of
+        SPredicate _ args -> do
+          traverseEither admitQuantifiedInterfaceSurface args
+          Right ()
+        SQuantifiedPredicate vars ctx name args -> do
+          ensure (not (null vars)) "empty quantified predicate variables"
+          checkQuantifiedWidth vars ctx
+          admitVars Set.empty vars
+          ensure (not (isCallStackName name)) "managed call-stack predicate in quantified constraint"
+          ensure (not (null args)) "invalid predicate class or empty arguments"
+          ensure (Classes.monotypeArguments args) "higher-rank type inside quantified constraint argument is not supported"
+          traverseEither
+            ( \p -> case p of
+                SPredicate pn pargs -> do
+                  ensure (not (isCallStackName pn)) "managed call-stack predicate in quantified constraint"
+                  ensure (not (null pargs)) "invalid predicate class or empty arguments"
+                  ensure (Classes.monotypeArguments pargs) "higher-rank type inside quantified constraint argument is not supported"
+                  Right ()
+                SQuantifiedPredicate _ _ _ _ -> Left "nested quantified predicate"
+            )
+            ctx
+          Right ()
+      admitClass (SClassDecl _ _ supers methods) = do
+        traverseEither admitSuper supers
+        traverseEither (\(_, ty) -> admitQuantifiedInterfaceSurface ty) methods
+        Right ()
+      admitInst (_, SInstanceDecl _ ctx _ args _) = do
+        traverseEither
+          ( \p -> case p of
+              SPredicate _ pargs -> do
+                traverseEither admitQuantifiedInterfaceSurface pargs
+                Right ()
+              SQuantifiedPredicate _ _ _ _ -> Left "quantified predicate outside class superclass"
+          )
+          ctx
+        traverseEither admitQuantifiedInterfaceSurface args
+        Right ()
+   in do
+        traverseEither admitClass classes
+        traverseEither admitInst instances
+        Right ()
+
+decodeInterface :: String -> Either String UnitInterface
 decodeInterface input =
   do
     fields <- unpack input
@@ -1830,6 +2065,15 @@ decodeInterface input =
                                                                             traverseEither
                                                                               validModuleName
                                                                               (name : append (map fst ds) (map Modules.owner es))
+                                                                            admitInterfaceQuantifiedPredicates
+                                                                              (Modules.sourceClasses source)
+                                                                              ( zip
+                                                                                  ns
+                                                                                  ( map
+                                                                                      stripInstance
+                                                                                      (Modules.sourceInstances source)
+                                                                                  )
+                                                                              )
                                                                             let i =
                                                                                   UnitInterface
                                                                                     name

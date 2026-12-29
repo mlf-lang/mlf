@@ -207,8 +207,14 @@ patternNames :: SPattern -> Set String
 patternNames pattern = Set.fromList compareString (Surface.lexicalPatternVariables pattern)
 
 predicateMentionsMonad :: SPredicate -> Bool
-predicateMentionsMonad (SPredicate name arguments) =
-  (eqString name "Monad" || L.any typeMentionsMonad arguments)
+predicateMentionsMonad pred = case pred of
+  SPredicate name arguments ->
+    (eqString name "Monad" || L.any typeMentionsMonad arguments)
+  SQuantifiedPredicate _ ctx name arguments ->
+    ( eqString name "Monad"
+        || L.any predicateMentionsMonad ctx
+        || L.any typeMentionsMonad arguments
+    )
 
 typeMentionsMonad :: SType -> Bool
 typeMentionsMonad ty =

@@ -99,9 +99,12 @@ list item = Codec write read
 -- Variadic tags carry arity followed by name except for SQualified,
 -- which puts its body below its predicates and has no name.
 data Term = K !Kind | F !Field | S !SType | P !SPredicate
-data Task = Visit !Int !Term | Tag !Int | Symbol String
+data Task = Visit !Int !Term | Tag !Int | Symbol String | Symbols [String]
           | Fields !Int String !Int [Field] | Args !Int !Int String !Int [SType]
           | Predicates !Int !Int [SPredicate]
+          | QuantifiedKinds !Int [(String, Maybe Kind)] [SPredicate] String [SType] !Int [String]
+          | QuantifiedPremises !Int !Int [String] [SPredicate] String [SType] !Int
+          | QuantifiedArgs !Int !Int !Int [String] String [SType] !Int
 
 emit :: [Task] -> T.Output -> IO T.Output
 emit tasks out = case tasks of
@@ -113,6 +116,11 @@ emit tasks out = case tasks of
     Symbol text -> do
       next <- T.putSymbol text out
       emit rest next
+    Symbols names -> case names of
+      [] -> emit rest out
+      n : ns -> do
+        next <- T.putSymbol n out
+        emit (Symbols ns : rest) next
     Fields d n count fields -> case fields of
       [] -> emit (Tag 22 : Tag count : Symbol n : rest) out
       x : xs -> emit (Visit d (F x) : Fields d n (count + 1) xs : rest) out
@@ -122,6 +130,24 @@ emit tasks out = case tasks of
     Predicates d count predicates -> case predicates of
       [] -> emit (Tag 107 : Tag count : rest) out
       x : xs -> emit (Visit d (P x) : Predicates d (count + 1) xs : rest) out
+    QuantifiedKinds d vars ctx cls args count revNames -> case vars of
+      [] -> emit (QuantifiedPremises d count (S.reverse revNames) ctx cls args 0 : rest) out
+      (v, mk) : more -> case mk of
+        Nothing -> bad "declaration unresolved quantified kind"
+        Just k ->
+          let n = count + 1
+              names = v : revNames
+           in seq n (seq names (emit (Visit d (K k) : QuantifiedKinds d more ctx cls args n names : rest) out))
+    QuantifiedPremises d varCount names ctx cls args count -> case ctx of
+      [] -> emit (QuantifiedArgs d varCount count names cls args 0 : rest) out
+      p : more ->
+        let n = count + 1
+         in seq n (emit (Visit d (P p) : QuantifiedPremises d varCount names more cls args n : rest) out)
+    QuantifiedArgs d varCount ctxCount names cls args count -> case args of
+      [] -> emit (Tag 174 : Tag varCount : Tag ctxCount : Tag count : Symbol cls : Symbols names : rest) out
+      t : more ->
+        let n = count + 1
+         in seq n (emit (Visit d (S t) : QuantifiedArgs d varCount ctxCount names cls more n : rest) out)
     Visit level value -> do
       T.outputDepth "declaration depth" level out
       let d = level + 1
@@ -149,6 +175,10 @@ emit tasks out = case tasks of
            in emit (child (S a) : child (S b) : Tag tag : Symbol n : rest) out
         S (SQualified ps body) -> emit (child (S body) : Predicates d 0 ps : rest) out
         P (SPredicate n xs) -> emit (Args d 170 n 0 xs : rest) out
+        P (SQuantifiedPredicate vars ctx cls args) ->
+          if S.null vars
+            then bad "declaration quantified variables"
+            else emit (QuantifiedKinds d vars ctx cls args 0 [] : rest) out
 
 data Operand = Operand !Int !Term
 
@@ -209,6 +239,20 @@ readTerm stack input = do
       case left of
         Operand d (S body) : rest -> push (S.max h d) (S (SQualified ps body)) rest cursor
         _ -> W.failRead "declaration qualified body"
+    174 -> do
+      (varCount, c1) <- T.getWord next
+      W.checkRead (varCount > 0) "declaration quantified variables"
+      bits <- W.remainingBits
+      W.checkRead (varCount <= quotInt bits 8) "declaration quantified variables"
+      (ctxCount, c2) <- T.getWord c1
+      (argCount, c3) <- T.getWord c2
+      (args, hArgs, stack1) <- W.liftEither (pop asType argCount stack [] 0)
+      (ctx, hCtx, stack2) <- W.liftEither (pop asPredicate ctxCount stack1 [] 0)
+      (kinds, hKinds, rest) <- W.liftEither (pop asKind varCount stack2 [] 0)
+      (cls, c4) <- T.getSymbol c3
+      (vars, c5) <- readQuantifiedVars kinds [] c4
+      let h = S.max hKinds (S.max hCtx hArgs)
+      push h (P (SQuantifiedPredicate vars ctx cls args)) rest c5
     _ -> if tag == 104 || tag == 170
       then do
         (count, cursor) <- T.getWord next
@@ -229,6 +273,15 @@ readTerm stack input = do
                 (108, S x, S y) -> named h (\n -> S (SForall Rigid n x y)) rest next
                 _ -> W.failRead "declaration operands"
         _ -> W.failRead "declaration operands"
+
+readQuantifiedVars :: [Kind] -> [(String, Maybe Kind)] -> T.Input -> W.Read ([(String, Maybe Kind)], T.Input)
+readQuantifiedVars ks acc cursor = case ks of
+  [] -> W.returnRead (S.reverse acc, cursor)
+  k : moreKs -> do
+    (v, after) <- T.getSymbol cursor
+    let entry = (v, Just k)
+        more = entry : acc
+    seq entry (seq more (readQuantifiedVars moreKs more after))
 
 term :: forall a. (a -> Term) -> (Term -> Either String a) -> Codec a
 term inject project = Codec (\value -> emit [Visit 1 (inject value)]) (\input -> do

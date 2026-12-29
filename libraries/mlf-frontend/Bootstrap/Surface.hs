@@ -3466,7 +3466,9 @@ choose condition yes no = SApp (SApp (SApp (SPrimitive PIfThenElse) condition) y
 -- (builtin, external, and co-derived local instances) to minimal
 -- Haskell 2010 variable contexts.
 isDerivedOrigin :: SPredicate -> Bool
-isDerivedOrigin (SPredicate cls args) = eqString cls "$MLF.Derived" && null args
+isDerivedOrigin pred = case pred of
+  SPredicate cls args -> eqString cls "$MLF.Derived" && null args
+  SQuantifiedPredicate _ _ _ _ -> False
 
 isDerivedInstance :: SInstanceDecl -> Bool
 isDerivedInstance (SInstanceDecl _ ctx _ _ _) = any isDerivedOrigin ctx
@@ -3482,8 +3484,16 @@ eqSTypeBasic a b =
     _ -> False
 
 eqSPredBasic :: SPredicate -> SPredicate -> Bool
-eqSPredBasic (SPredicate c1 as1) (SPredicate c2 as2) =
-  eqString c1 c2 && eqList eqSTypeBasic as1 as2
+eqSPredBasic a b =
+  case (a, b) of
+    (SPredicate c1 as1, SPredicate c2 as2) ->
+      eqString c1 c2 && eqList eqSTypeBasic as1 as2
+    (SQuantifiedPredicate v1 ctx1 c1 as1, SQuantifiedPredicate v2 ctx2 c2 as2) ->
+      eqList (eqPair eqString (eqMaybe eqKind)) v1 v2
+        && eqList eqSPredBasic ctx1 ctx2
+        && eqString c1 c2
+        && eqList eqSTypeBasic as1 as2
+    _ -> False
 
 compareListBy :: forall a. (a -> a -> Int) -> [a] -> [a] -> Int
 compareListBy cmp xs ys =
@@ -3526,9 +3536,24 @@ compareSTypeBasic varOrder a b =
           _ -> 0
 
 compareSPredBasic :: Map String Int -> SPredicate -> SPredicate -> Int
-compareSPredBasic varOrder (SPredicate c1 as1) (SPredicate c2 as2) =
-  let cc = compareString c1 c2
-   in if cc /= 0 then cc else compareListBy (compareSTypeBasic varOrder) as1 as2
+compareSPredBasic varOrder a b =
+  case (a, b) of
+    (SPredicate c1 as1, SPredicate c2 as2) ->
+      let cc = compareString c1 c2
+       in if cc /= 0 then cc else compareListBy (compareSTypeBasic varOrder) as1 as2
+    (SPredicate _ _, SQuantifiedPredicate _ _ _ _) -> 0 - 1
+    (SQuantifiedPredicate _ _ _ _, SPredicate _ _) -> 1
+    (SQuantifiedPredicate v1 ctx1 c1 as1, SQuantifiedPredicate v2 ctx2 c2 as2) ->
+      let cc = compareString c1 c2
+       in if cc /= 0
+            then cc
+            else
+              let cv = compareListBy (\x y -> compareString (fst x) (fst y)) v1 v2
+               in if cv /= 0
+                    then cv
+                    else
+                      let cctx = compareListBy (compareSPredBasic varOrder) ctx1 ctx2
+                       in if cctx /= 0 then cctx else compareListBy (compareSTypeBasic varOrder) as1 as2
 
 matchHeadType :: Map String SType -> SType -> SType -> Maybe (Map String SType)
 matchHeadType subst pat target =
@@ -3571,34 +3596,109 @@ matchHeadTypes subst ps ts =
         Just s1 -> matchHeadTypes s1 pr tr
     _ -> Nothing
 
+-- Both substitution paths share lexical scope and capture avoidance.
+-- Class instantiation preserves the representation of non-arrow applications.
+collectTypeVars :: Set String -> SType -> Set String
+collectTypeVars acc ty = case ty of
+  STVar v -> Set.insert compareString v acc
+  SArrow a b -> collectTypeVars (collectTypeVars acc a) b
+  SCon _ ts -> foldlStrict collectTypeVars acc ts
+  STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+    (hd, args) -> foldlStrict collectTypeVars (collectTypeVars acc hd) args
+  SForall _ v b body -> collectTypeVars (collectTypeVars (Set.insert compareString v acc) b) body
+  SQualified ps body -> foldlStrict collectPredVars (collectTypeVars acc body) ps
+  _ -> acc
+
+collectPredVars :: Set String -> SPredicate -> Set String
+collectPredVars acc p = case p of
+  SPredicate _ ts -> foldlStrict collectTypeVars acc ts
+  SQuantifiedPredicate pvs pctx _ pts ->
+    let acc1 = foldlStrict (\s (v, _) -> Set.insert compareString v s) acc pvs
+        acc2 = foldlStrict collectPredVars acc1 pctx
+     in foldlStrict collectTypeVars acc2 pts
+
+freshSubstName :: Set String -> String -> Int -> String
+freshSubstName avoid base idx =
+  let cand = base ++ ("_" ++ showInt idx)
+   in if Set.member compareString cand avoid
+        then freshSubstName avoid base (idx + 1)
+        else cand
+
+substSPredBasic :: Map String SType -> SPredicate -> SPredicate
+substSPredBasic = substSPredUsing D.applySTypeArgs
+
+substSPredUsing :: (SType -> [SType] -> SType) -> Map String SType -> SPredicate -> SPredicate
+substSPredUsing applyArgs subst pred =
+  case pred of
+    SPredicate c as -> SPredicate c (map (substSTypeUsing applyArgs subst) as)
+    SQuantifiedPredicate vars ctx c as ->
+      let s' = foldlStrict (\m (v, _) -> M.delete compareString v m) subst vars
+          codomainFree = foldlStrict collectTypeVars Set.empty (M.elems s')
+          avoid0 =
+            Set.union
+              compareString
+              codomainFree
+              (Set.union compareString (Set.fromList compareString (M.keys s')) (collectPredVars Set.empty pred))
+          renameVars avoid curSubst revVars remaining = case remaining of
+            [] -> (reverse revVars, curSubst)
+            (v, mk) : more ->
+              if Set.member compareString v codomainFree
+                then
+                  let v' = freshSubstName avoid v 1
+                      avoid' = Set.insert compareString v' avoid
+                      curSubst' = M.insert compareString v (STVar v') curSubst
+                      revVars' = (v', mk) : revVars
+                   in seq avoid' (seq curSubst' (seq revVars' (renameVars avoid' curSubst' revVars' more)))
+                else
+                  let revVars' = (v, mk) : revVars
+                   in seq revVars' (renameVars avoid curSubst revVars' more)
+       in case renameVars avoid0 s' [] vars of
+            (vars', fullSubst) ->
+              SQuantifiedPredicate vars' (map (substSPredUsing applyArgs fullSubst) ctx) c (map (substSTypeUsing applyArgs fullSubst) as)
+
 substSTypeBasic :: Map String SType -> SType -> SType
-substSTypeBasic subst ty =
-  case ty of
-    STVar v -> M.findWithDefault compareString ty v subst
-    SArrow a b -> SArrow (substSTypeBasic subst a) (substSTypeBasic subst b)
-    SCon n as -> D.applySTypeCon n (map (substSTypeBasic subst) as)
-    STypeApp _ _ ->
-      case D.collectSTypeSpine ty [] of
-        (hd, spine) -> D.applySTypeArgs (substSTypeBasic subst hd) (map (substSTypeBasic subst) spine)
-    SForall fl v b body ->
-      let s' = M.delete compareString v subst
-       in SForall fl v (substSTypeBasic subst b) (substSTypeBasic s' body)
-    SQualified ps body ->
-      SQualified
-        (map (\(SPredicate c as) -> SPredicate c (map (substSTypeBasic subst) as)) ps)
-        (substSTypeBasic subst body)
-    _ -> ty
+substSTypeBasic = substSTypeUsing D.applySTypeArgs
+
+substSTypeUsing :: (SType -> [SType] -> SType) -> Map String SType -> SType -> SType
+substSTypeUsing applyArgs subst ty =
+  let descend = substSTypeUsing applyArgs subst
+   in case ty of
+        STVar v -> M.findWithDefault compareString ty v subst
+        SArrow a b -> SArrow (descend a) (descend b)
+        SCon n as -> D.applySTypeCon n (map descend as)
+        STypeApp _ _ -> case D.collectSTypeSpine ty [] of
+          (hd, spine) -> applyArgs (descend hd) (map descend spine)
+        SForall fl v b body ->
+          let local = M.delete compareString v subst
+              codomain = foldlStrict collectTypeVars Set.empty (M.elems local)
+              rebuild name env = SForall fl name (descend b) (substSTypeUsing applyArgs env body)
+           in if Set.member compareString v codomain
+                then
+                  let avoid = collectTypeVars (Set.union compareString codomain (Set.fromList compareString (M.keys subst))) ty
+                      v' = freshSubstName avoid v 1
+                   in rebuild v' (M.insert compareString v (STVar v') local)
+                else rebuild v local
+        SQualified ps body -> SQualified (map (substSPredUsing applyArgs subst) ps) (descend body)
+        _ -> ty
 
 directSupers :: Map String SClassDecl -> SPredicate -> [SPredicate]
-directSupers classMap (SPredicate c args) =
-  case M.lookup compareString c classMap of
-    Just (SClassDecl _ params supers _) ->
-      if length params == length args
-        then
-          let s = M.fromList compareString (zip (map fst params) args)
-           in map (\(SPredicate sc sargs) -> SPredicate sc (map (substSTypeBasic s) sargs)) supers
-        else []
-    Nothing -> []
+directSupers classMap pred =
+  case pred of
+    SPredicate c args ->
+      case M.lookup compareString c classMap of
+        Just (SClassDecl _ params supers _) ->
+          if length params == length args
+            then
+              let s = M.fromList compareString (zip (map fst params) args)
+               in concatMap
+                    ( \sup -> case sup of
+                        SPredicate sc sargs -> [SPredicate sc (map (substSTypeBasic s) sargs)]
+                        SQuantifiedPredicate _ _ _ _ -> []
+                    )
+                    supers
+            else []
+        Nothing -> []
+    SQuantifiedPredicate _ _ _ _ -> []
 
 strictSuperClosure :: Map String SClassDecl -> SPredicate -> [SPredicate]
 strictSuperClosure classMap seed =
@@ -3679,24 +3779,33 @@ simplifyDerivedInstances classes externalInstances reach localInstances =
           reduceWork stepsLeft paramSet avail seen acc work =
             case work of
               [] -> Right acc
-              (depth, p@(SPredicate cls args)) : rest ->
-                if elem eqSPredBasic p seen
-                  then reduceWork stepsLeft paramSet avail seen acc rest
-                  else
-                    if stepsLeft <= 0 || depth > 64
-                      then Left ("derived instance context simplification exceeded reduction limit for " ++ cls)
+              (depth, p) : rest ->
+                case p of
+                  SQuantifiedPredicate _ _ _ _ ->
+                    reduceWork stepsLeft paramSet avail seen acc rest
+                  SPredicate cls args ->
+                    if elem eqSPredBasic p seen
+                      then reduceWork stepsLeft paramSet avail seen acc rest
                       else
-                        let seen' = p : seen
-                         in if not (null args) && all (isParamVar paramSet) args
-                              then
-                                let acc' = if elem eqSPredBasic p acc then acc else p : acc
-                                 in reduceWork stepsLeft paramSet avail seen' acc' rest
-                              else case findMatch avail cls args of
-                                Just (cctx, subst) ->
-                                  let expanded =
-                                        map (\(SPredicate pc pas) -> (depth + 1, SPredicate pc (map (substSTypeBasic subst) pas))) cctx
-                                   in reduceWork (stepsLeft - 1) paramSet avail seen' acc (append expanded rest)
-                                Nothing -> reduceWork stepsLeft paramSet avail seen' acc rest
+                        if stepsLeft <= 0 || depth > 64
+                          then Left ("derived instance context simplification exceeded reduction limit for " ++ cls)
+                          else
+                            let seen' = p : seen
+                             in if not (null args) && all (isParamVar paramSet) args
+                                  then
+                                    let acc' = if elem eqSPredBasic p acc then acc else p : acc
+                                     in reduceWork stepsLeft paramSet avail seen' acc' rest
+                                  else case findMatch avail cls args of
+                                    Just (cctx, subst) ->
+                                      let expanded =
+                                            concatMap
+                                              ( \pr -> case pr of
+                                                  SPredicate pc pas -> [(depth + 1, SPredicate pc (map (substSTypeBasic subst) pas))]
+                                                  SQuantifiedPredicate _ _ _ _ -> []
+                                              )
+                                              cctx
+                                       in reduceWork (stepsLeft - 1) paramSet avail seen' acc (append expanded rest)
+                                    Nothing -> reduceWork stepsLeft paramSet avail seen' acc rest
           orderPreds vars preds =
             let pruned = pruneEntailedPredicates classMap (nubBy eqSPredBasic preds)
                 varOrder =
@@ -3710,7 +3819,7 @@ simplifyDerivedInstances classes externalInstances reach localInstances =
                     _ -> False
                 forParam (v, _) =
                   sortBy
-                    (\(SPredicate c1 _) (SPredicate c2 _) -> compareString c1 c2)
+                    (compareSPredBasic varOrder)
                     (filter (\p -> case p of SPredicate _ [STVar w] -> eqString v w; _ -> False) pruned)
                 multi =
                   sortBy

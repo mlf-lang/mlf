@@ -44,8 +44,24 @@ callStackEvidenceType = SCon "MLFStackEvidence" []
 callStackScopeKey :: String
 callStackScopeKey = "$managedCallStack"
 
+quantifiedClassToken :: String
+quantifiedClassToken = "$MLF.Quantified"
+
+predicateClassTag :: SPredicate -> String
+predicateClassTag pred = case pred of
+  SPredicate c _ -> c
+  SQuantifiedPredicate _ _ _ _ -> quantifiedClassToken
+
+predicateHeadClass :: SPredicate -> String
+predicateHeadClass pred = case pred of
+  SPredicate c _ -> c
+  SQuantifiedPredicate _ _ c _ -> c
+
 isCallStackPredicate :: SPredicate -> Bool
-isCallStackPredicate (SPredicate name _) = eqString name callStackPredicate
+isCallStackPredicate pred = case pred of
+  SPredicate name _ -> eqString name callStackPredicate
+  SQuantifiedPredicate _ ctx name _ ->
+    eqString name callStackPredicate || any isCallStackPredicate ctx
 
 data MethodPrefixFrame
   = MPForall Flag String SType
@@ -380,28 +396,363 @@ lookupInfo infos name =
     Nothing -> Left ("unknown class: " ++ name)
     Just info -> Right info
 
+quantifiedSolvedVars :: [(String, Maybe Kind)] -> Either String [(String, Kind)]
+quantifiedSolvedVars vars =
+  traverseEither
+    ( \(v, mk) -> case mk of
+        Nothing -> Left ("unresolved kind for quantified constraint variable: " ++ v)
+        Just k -> Right (v, k)
+    )
+    vars
+
 dictionary :: Map String Info -> SPredicate -> Either String SType
-dictionary infos (SPredicate name arguments) =
-  if eqString name callStackPredicate
-    then do
-      ensure (null arguments) "HasCallStack takes no type arguments"
-      Right callStackEvidenceType
-    else do
-      boundValueShared1 <- lookupInfo infos name
-      case boundValueShared1 of
-        Info declaration ty _ _ _ ->
-          do
-            let parameters = classParameters declaration
-            ensure
-              (length arguments == length parameters)
-              ( "class argument arity mismatch: "
-                  ++ ( name
-                         ++ ( " expects "
-                                ++ (showInt (length parameters) ++ (", got " ++ showInt (length arguments)))
-                            )
-                     )
-              )
-            Right (SCon ty arguments)
+dictionary infos pred = case pred of
+  SPredicate name arguments ->
+    if eqString name callStackPredicate
+      then do
+        ensure (null arguments) "HasCallStack takes no type arguments"
+        Right callStackEvidenceType
+      else do
+        boundValueShared1 <- lookupInfo infos name
+        case boundValueShared1 of
+          Info declaration ty _ _ _ ->
+            do
+              let parameters = classParameters declaration
+              ensure
+                (length arguments == length parameters)
+                ( "class argument arity mismatch: "
+                    ++ ( name
+                           ++ ( " expects "
+                                  ++ (showInt (length parameters) ++ (", got " ++ showInt (length arguments)))
+                              )
+                       )
+                )
+              Right (SCon ty arguments)
+  SQuantifiedPredicate vars ctx name arguments -> do
+    ensure (not (null vars)) "quantified constraint requires at least one type variable"
+    solved <- quantifiedSolvedVars vars
+    premises <-
+      traverseEither
+        ( \p -> case p of
+            SPredicate pName _ -> do
+              ensure
+                (not (eqString pName callStackPredicate || eqString pName "HasCallStack"))
+                "HasCallStack is not permitted in a quantified constraint"
+              dictionary infos p
+            SQuantifiedPredicate _ _ _ _ ->
+              Left "nested quantified constraints are not supported"
+        )
+        ctx
+    ensure
+      (not (eqString name callStackPredicate || eqString name "HasCallStack"))
+      "HasCallStack is not permitted in a quantified constraint"
+    headTy <- dictionary infos (SPredicate name arguments)
+    Right (quantify solved (foldr SArrow headTy premises))
+
+-- A constructor consumes the nominal Field verbatim. Its checked witness
+-- instead gets the graph's structural binder order. For covered bottom
+-- binders in monotypes this is first occurrence, premises before head.
+-- Order only the generated superclass ABI, never the source or import.
+superclassDictionary :: Map String Info -> SPredicate -> Either String SType
+superclassDictionary infos pred = case pred of
+  SQuantifiedPredicate vars@(_ : _ : _) ctx cls args -> do
+    let byName = M.fromList compareString (map (\p -> (fst p, p)) vars)
+        names = K.freeSTypeNamesInOrder (SQualified ctx (SCon cls args))
+        ordered = mapMaybe (\v -> M.lookup compareString v byName) names
+    ensure (length ordered == length vars) "invalid quantified superclass binder coverage"
+    dictionary infos (SQuantifiedPredicate ordered ctx cls args)
+  _ -> dictionary infos pred
+
+maxQuantifiedBinders :: Int
+maxQuantifiedBinders = quantifiedBinderLimit
+
+maxQuantifiedPremises :: Int
+maxQuantifiedPremises = quantifiedPremiseLimit
+
+maxQuantifiedKindNodes :: Int
+maxQuantifiedKindNodes = K.maxQuantifiedKindNodes
+
+maxQuantifiedKindUnifySteps :: Int
+maxQuantifiedKindUnifySteps = 4096
+
+missingMonotypeBinders :: Set String -> [SType] -> Maybe (Set String)
+missingMonotypeBinders = K.missingMonotypeBinders
+
+monotypeArguments :: [SType] -> Bool
+monotypeArguments args = isJust (missingMonotypeBinders S.empty args)
+
+hasHigherRankType :: SType -> Bool
+hasHigherRankType ty = not (monotypeArguments [ty])
+
+data QKindTerm = QKStar | QKArr QKindTerm QKindTerm | QKVar !Int
+
+data QKindState = QKindState !Int (IntMap QKindTerm)
+
+qFromKind :: Kind -> QKindTerm
+qFromKind k = case k of
+  Star -> QKStar
+  KArrow a b -> QKArr (qFromKind a) (qFromKind b)
+
+qResolve :: IntMap QKindTerm -> QKindTerm -> QKindTerm
+qResolve subst term = case term of
+  QKVar i -> case IM.lookup i subst of
+    Just next -> qResolve subst next
+    Nothing -> QKVar i
+  _ -> term
+
+qOccurs :: IntMap QKindTerm -> Int -> QKindTerm -> Bool
+qOccurs subst target root =
+  let loop visited stack = case stack of
+        [] -> False
+        term : rest -> case term of
+          QKStar -> loop visited rest
+          QKVar j ->
+            if target == j
+              then True
+              else
+                if I.member j visited
+                  then loop visited rest
+                  else
+                    let visited' = I.insert j visited
+                     in seq
+                          visited'
+                          ( case IM.lookup j subst of
+                              Nothing -> loop visited' rest
+                              Just next -> loop visited' (next : rest)
+                          )
+          QKArr a b -> loop visited (a : b : rest)
+   in loop I.empty [root]
+
+qUnify :: QKindState -> QKindTerm -> QKindTerm -> Either String QKindState
+qUnify st0 rawA0 rawB0 =
+  let loop steps st@(QKindState next subst) work = case work of
+        [] -> Right st
+        (rawA, rawB) : rest ->
+          if steps <= 0
+            then Left "quantified constraint kind unification limit exceeded"
+            else
+              let steps1 = steps - 1
+               in seq
+                    steps1
+                    ( case (qResolve subst rawA, qResolve subst rawB) of
+                        (QKStar, QKStar) -> loop steps1 st rest
+                        (QKVar i, QKVar j) ->
+                          if i == j
+                            then loop steps1 st rest
+                            else
+                              let subst' = IM.insert i (QKVar j) subst
+                               in seq subst' (loop steps1 (QKindState next subst') rest)
+                        (QKVar i, t) ->
+                          if qOccurs subst i t
+                            then Left "infinite kind in quantified constraint"
+                            else
+                              let subst' = IM.insert i t subst
+                               in seq subst' (loop steps1 (QKindState next subst') rest)
+                        (t, QKVar i) ->
+                          if qOccurs subst i t
+                            then Left "infinite kind in quantified constraint"
+                            else
+                              let subst' = IM.insert i t subst
+                               in seq subst' (loop steps1 (QKindState next subst') rest)
+                        (QKArr a1 b1, QKArr a2 b2) ->
+                          loop steps1 st ((a1, a2) : (b1, b2) : rest)
+                        _ -> Left "kind mismatch in quantified constraint"
+                    )
+   in loop maxQuantifiedKindUnifySteps st0 [(rawA0, rawB0)]
+
+data QKindSizeTask = QSizeVisit QKindTerm | QSizeStore !Int | QSizeCombine
+
+qKindExpandedSize :: Int -> IntMap QKindTerm -> QKindTerm -> Int
+qKindExpandedSize limit subst root =
+  let cap = limit + 1
+      loop memo vals tasks = case tasks of
+        [] -> case vals of
+          sz : _ -> sz
+          [] -> 0
+        task : rest -> case task of
+          QSizeVisit term -> case term of
+            QKStar -> loop memo (1 : vals) rest
+            QKVar j -> case IM.lookup j memo of
+              Just sz -> loop memo (sz : vals) rest
+              Nothing -> case IM.lookup j subst of
+                Nothing ->
+                  let memo' = IM.insert j 1 memo
+                   in seq memo' (loop memo' (1 : vals) rest)
+                Just next -> loop memo vals (QSizeVisit next : QSizeStore j : rest)
+            QKArr a b -> loop memo vals (QSizeVisit a : QSizeVisit b : QSizeCombine : rest)
+          QSizeStore j -> case vals of
+            sz : moreVals ->
+              let memo' = IM.insert j sz memo
+               in seq memo' (loop memo' (sz : moreVals) rest)
+            [] -> cap
+          QSizeCombine -> case vals of
+            sb : sa : moreVals ->
+              let combined =
+                    if sa >= cap || sb >= cap || sa + sb + 1 >= cap
+                      then cap
+                      else sa + sb + 1
+               in seq combined (loop memo (combined : moreVals) rest)
+            _ -> cap
+   in loop IM.empty [] [QSizeVisit root]
+
+qZonk :: IntMap QKindTerm -> QKindTerm -> Either String Kind
+qZonk subst root =
+  if qKindExpandedSize maxQuantifiedKindNodes subst root > maxQuantifiedKindNodes
+    then Left "quantified constraint kind exceeds size limit"
+    else
+      let build term = case qResolve subst term of
+            QKStar -> Star
+            QKVar _ -> Star
+            QKArr a b -> KArrow (build a) (build b)
+       in Right (build root)
+
+data QInferFrame
+  = QInferArrR SType
+  | QInferArrDone
+  | QInferApply QKindTerm [SType]
+  | QInferApplyArg QKindTerm [SType]
+
+qInferType :: DataEnv -> Map String QKindTerm -> QKindState -> SType -> Either String (QKindTerm, QKindState)
+qInferType ds env st0 root =
+  let peelApp acc ty = case ty of
+        STypeApp f a -> peelApp (a : acc) f
+        _ -> (ty, acc)
+      descend st ty frames = case ty of
+        STVar name -> case M.lookup compareString name env of
+          Nothing -> Left ("unbound annotation type variable: " ++ name)
+          Just kt -> resume kt st frames
+        SBottom -> resume QKStar st frames
+        SBottomKind k -> resume (qFromKind k) st frames
+        SArrow a b -> descend st a (QInferArrR b : frames)
+        SCon c args ->
+          let k0 = qFromKind (D.constructorKind ds c (length args))
+           in applyNext k0 st args frames
+        STypeApp _ _ -> case peelApp [] ty of
+          (hd, args) -> descend st hd (QInferApply QKStar args : frames)
+        SForall _ _ _ _ -> Left "higher-rank type inside quantified constraint argument is not supported"
+        SQualified _ _ -> Left "class constraints must be translated before kind checking"
+      applyNext curK st remaining frames = case remaining of
+        [] -> resume curK st frames
+        arg : more -> descend st arg (QInferApplyArg curK more : frames)
+      resume kt st frames = case frames of
+        [] -> Right (kt, st)
+        frame : rest -> case frame of
+          QInferArrR b -> do
+            st1 <- qUnify st kt QKStar
+            descend st1 b (QInferArrDone : rest)
+          QInferArrDone -> do
+            st1 <- qUnify st kt QKStar
+            resume QKStar st1 rest
+          QInferApply _ args -> applyNext kt st args rest
+          QInferApplyArg fnK more -> case st of
+            QKindState next subst ->
+              let resVar = QKVar next
+                  nextIdx = next + 1
+               in seq
+                    nextIdx
+                    ( do
+                        st1 <- qUnify (QKindState nextIdx subst) fnK (QKArr kt resVar)
+                        applyNext resVar st1 more rest
+                    )
+   in descend st0 root []
+
+qCheckAtomicPred ::
+  DataEnv ->
+  Map String [Kind] ->
+  Map String QKindTerm ->
+  QKindState ->
+  SPredicate ->
+  Either String QKindState
+qCheckAtomicPred ds classKinds env st pred = case pred of
+  SQuantifiedPredicate _ _ _ _ -> Left "nested quantified constraints are not supported"
+  SPredicate pName pArgs ->
+    if eqString pName callStackPredicate || eqString pName "HasCallStack"
+      then Left "HasCallStack is not permitted in a quantified constraint"
+      else case M.lookup compareString pName classKinds of
+        Nothing -> Left ("unknown class: " ++ pName)
+        Just expectedKinds -> do
+          ensure
+            (length pArgs == length expectedKinds)
+            ( "class argument arity mismatch: "
+                ++ ( pName
+                       ++ ( " expects "
+                              ++ (showInt (length expectedKinds) ++ (", got " ++ showInt (length pArgs)))
+                          )
+                   )
+            )
+          foldEither
+            ( \curSt (arg, expK) -> do
+                r <- qInferType ds env curSt arg
+                case r of
+                  (kArg, st1) -> qUnify st1 kArg (qFromKind expK)
+            )
+            st
+            (zip pArgs expectedKinds)
+
+resolveQuantifiedPredicate ::
+  DataEnv ->
+  Map String [Kind] ->
+  Map String Kind ->
+  SPredicate ->
+  Either String SPredicate
+resolveQuantifiedPredicate ds classKinds outerScope pred = case pred of
+  SPredicate _ _ -> Right pred
+  SQuantifiedPredicate qVars qCtx qCls qArgs -> do
+    ensure (not (null qVars)) "quantified constraint requires at least one type variable"
+    checkQuantifiedWidth qVars qCtx
+    unique "quantified constraint variable" (map fst qVars)
+    let initScope = M.map qFromKind outerScope
+        bindVars next scope revBindings remaining = case remaining of
+          [] -> (next, scope, reverse revBindings)
+          (v, mk) : more -> case mk of
+            Nothing ->
+              let kt = QKVar next
+                  next1 = next + 1
+                  scope1 = M.insert compareString v kt scope
+                  rev1 = (v, kt) : revBindings
+               in seq next1 (seq scope1 (seq rev1 (bindVars next1 scope1 rev1 more)))
+            Just k ->
+              let kt = qFromKind k
+                  scope1 = M.insert compareString v kt scope
+                  rev1 = (v, kt) : revBindings
+               in seq scope1 (seq rev1 (bindVars next scope1 rev1 more))
+    case bindVars 0 initScope [] qVars of
+      (nextId, localScope, bindings) -> do
+        st1 <- foldEither (qCheckAtomicPred ds classKinds localScope) (QKindState nextId IM.empty) qCtx
+        st2 <- qCheckAtomicPred ds classKinds localScope st1 (SPredicate qCls qArgs)
+        case st2 of
+          QKindState _ subst -> do
+            solvedVars <-
+              traverseEither
+                ( \(v, kt) -> do
+                    k <- qZonk subst kt
+                    Right (v, Just k)
+                )
+                bindings
+            Right (SQuantifiedPredicate solvedVars qCtx qCls qArgs)
+
+resolveClassQuantifiedSuperclasses ::
+  DataEnv ->
+  [SClassDecl] ->
+  Either String [SClassDecl]
+resolveClassQuantifiedSuperclasses ds declarations =
+  let hasQuantified (SClassDecl _ _ supers _) =
+        any K.isQuantifiedPredicate supers
+   in if not (any hasQuantified declarations)
+        then Right declarations
+        else
+          let classKinds =
+                M.fromList compareString (map (\d -> (className d, map snd (classParameters d))) declarations)
+           in traverseEither
+                ( \decl@(SClassDecl cname cparams supers methods) ->
+                    if not (hasQuantified decl)
+                      then Right decl
+                      else do
+                        let scope = M.fromList compareString cparams
+                        supers' <- traverseEither (resolveQuantifiedPredicate ds classKinds scope) supers
+                        Right (SClassDecl cname cparams supers' methods)
+                )
+                declarations
 
 bottom :: Kind -> SType
 bottom k =
@@ -422,20 +773,41 @@ quantify variables ty =
 freeType :: SType -> [String]
 freeType = K.freeSTypeNames
 
+freePredicateRaw :: SPredicate -> [String]
+freePredicateRaw pred = freeTypeWork [([], ActivePredicates [pred])]
+
 freeTypeRaw :: SType -> [String]
-freeTypeRaw ty =
-  case ty of
-    STVar a -> [a]
-    SArrow a b -> append (freeTypeRaw a) (freeTypeRaw b)
-    STypeApp a b -> append (freeTypeRaw a) (freeTypeRaw b)
-    SCon _ ts -> concatMap freeTypeRaw ts
-    SForall _ a bound body ->
-      append (freeTypeRaw bound) (filter (\n -> not (eqString a n)) (freeTypeRaw body))
-    SQualified predicates body ->
-      append
-        (freeTypeRaw body)
-        (concatMap (\(SPredicate _ args) -> concatMap freeTypeRaw args) predicates)
-    _ -> []
+freeTypeRaw ty = freeTypeWork [([], ActiveTypes [ty])]
+
+-- Each pending batch carries its lexical scope. Yield names on demand
+-- in the original order, including duplicates. Visit the lower bound
+-- before the body, the qualified body before its context, and quantified
+-- premises before head arguments.
+freeTypeWork :: [([String], ActiveTypeWork)] -> [String]
+freeTypeWork pending = case pending of
+  [] -> []
+  (_, ActiveTypes []) : rest -> freeTypeWork rest
+  (_, ActivePredicates []) : rest -> freeTypeWork rest
+  (bound, ActiveTypes (ty : more)) : rest ->
+    let next = (bound, ActiveTypes more) : rest
+     in case ty of
+          STVar a ->
+            if elem eqString a bound then freeTypeWork next else a : freeTypeWork next
+          SArrow a b -> freeTypeWork ((bound, ActiveTypes [a, b]) : next)
+          STypeApp f x -> freeTypeWork ((bound, ActiveTypes [f, x]) : next)
+          SCon _ args -> freeTypeWork ((bound, ActiveTypes args) : next)
+          SForall _ a lower body ->
+            freeTypeWork ((bound, ActiveTypes [lower]) : (a : bound, ActiveTypes [body]) : next)
+          SQualified predicates body ->
+            freeTypeWork ((bound, ActiveTypes [body]) : (bound, ActivePredicates predicates) : next)
+          _ -> freeTypeWork next
+  (bound, ActivePredicates (pred : more)) : rest ->
+    let next = (bound, ActivePredicates more) : rest
+     in case pred of
+          SPredicate _ args -> freeTypeWork ((bound, ActiveTypes args) : next)
+          SQuantifiedPredicate vars ctx _ args ->
+            let inner = foldlStrict (\names v -> fst v : names) bound vars
+             in seq inner (freeTypeWork ((inner, ActivePredicates ctx) : (inner, ActiveTypes args) : next))
 
 -- Source-owned class headers share the same canonical Field view as source
 -- datatypes. This is not a type equality rule: checked imported headers and
@@ -463,8 +835,15 @@ canonicalSourceType ty =
     _ -> ty
 
 canonicalSourcePredicate :: SPredicate -> SPredicate
-canonicalSourcePredicate (SPredicate name arguments) =
-  SPredicate name (map canonicalSourceType arguments)
+canonicalSourcePredicate pred = case pred of
+  SPredicate name arguments ->
+    SPredicate name (map canonicalSourceType arguments)
+  SQuantifiedPredicate vars ctx name arguments ->
+    SQuantifiedPredicate
+      vars
+      (map canonicalSourcePredicate ctx)
+      name
+      (map canonicalSourceType arguments)
 
 canonicalSourceClass :: SClassDecl -> SClassDecl
 canonicalSourceClass (SClassDecl name parameters supers methods) =
@@ -513,7 +892,7 @@ checkSuperclassCycles declarations =
                     Nothing -> step done active ((name, more) : rest)
                     Just decl ->
                       let active1 = S.insert compareString next active
-                          supers = map (\(SPredicate c _) -> c) (superclasses decl)
+                          supers = map predicateHeadClass (superclasses decl)
                        in seq active1 (step done active1 ((next, supers) : (name, more) : rest))
       drive done remaining =
         case remaining of
@@ -525,7 +904,7 @@ checkSuperclassCycles declarations =
                 Nothing -> drive done rest
                 Just decl ->
                   let active0 = S.singleton name
-                      supers = map (\(SPredicate c _) -> c) (superclasses decl)
+                      supers = map predicateHeadClass (superclasses decl)
                    in case step done active0 [(name, supers)] of
                         Left err -> Left err
                         Right done1 -> drive done1 rest
@@ -563,7 +942,7 @@ validateClassHeaders imported declarations = do
         unique "class parameter" (map fst (classParameters d))
         ensure (not (null (classParameters d))) "class must have at least one parameter"
         ensure
-          (not (any isCallStackPredicate (superclasses d)))
+          (not (any (\p -> eqString (predicateClassTag p) callStackPredicate) (superclasses d)))
           "HasCallStack is not permitted as a superclass"
     )
     declarations
@@ -637,12 +1016,17 @@ canonicalSourceClassesInWithFunDeps deps inferred importedNames datatypes checke
           ( traverseEither
               ( \declaration ->
                   traverseEither
-                    (\predicate -> do ty <- dictionary infos predicate; fieldIn infos ty; Right ())
+                    (\predicate -> do ty <- superclassDictionary infos predicate; fieldIn infos ty; Right ())
                     (superclasses declaration)
               )
               declarations
           )
-        freshPure (map canonicalSourceClass inferredOwn)
+        let updatedOwn =
+              zipWith
+                (\(SClassDecl n ps _ ms) resolved -> SClassDecl n ps (superclasses resolved) ms)
+                inferredOwn
+                (drop (length checkedHeaders) declarations)
+        freshPure (map canonicalSourceClass updatedOwn)
     )
 
 -- Only declarations owned by this compilation unit are normalized. Checked
@@ -706,51 +1090,57 @@ translateScheme :: DataEnv -> Map String Info -> SType -> Either String SType
 translateScheme = translateSchemeIn True
 
 -- Rigid translation for imported/checked external schemes: never infers or
--- widens recorded flexible `SBottom` quantifiers.
+-- widens recorded flexible SBottom quantifiers.
 translateRigidScheme :: DataEnv -> Map String Info -> SType -> Either String SType
 translateRigidScheme = translateSchemeIn False
 
 translateSchemeIn :: Bool -> DataEnv -> Map String Info -> SType -> Either String SType
-translateSchemeIn inferKinds ds infos rawTy =
+translateSchemeIn inferKinds ds infos =
+  translateSchemeWithTypeScope inferKinds ds infos M.empty
+
+translateSchemeWithTypeScope :: Bool -> DataEnv -> Map String Info -> Map String Kind -> SType -> Either String SType
+translateSchemeWithTypeScope inferKinds ds infos outerTypeScope rawTy =
   case scheme rawTy of
-    (rawVars, _, rawBody) ->
-      do
-        ensure
-          (not (qualified rawBody || any (\(_, _, bound) -> qualified bound) rawVars))
-          "class constraints must occur at the outside of a type scheme"
-        ty <-
-          if inferKinds
-            then K.inferSchemeKinds ds (infoClassKinds infos) M.empty True rawTy
-            else Right rawTy
-        case scheme ty of
-          (variables, predicates, body) ->
-            do
-              scope <-
-                foldEither
-                  ( \env (_, a, bound) ->
-                      do
-                        kind <- K.kindOf ds env bound
-                        let env1 = M.insert compareString a kind env
-                         in seq kind (seq env1 (Right env1))
-                  )
-                  M.empty
-                  variables
-              traverseEither (checkPredicate ds infos scope) predicates
-              args <- traverseEither (dictionary infos) predicates
-              let result =
-                    foldlStrict
-                      (\rest (flag, a, bound) -> SForall flag a bound rest)
-                      (foldlStrict (\rest arg -> SArrow arg rest) body (reverse args))
-                      (reverse variables)
-              K.annotationType ds M.empty result
-              Right result
+    (rawVars, _, rawBody) -> do
+      ensure
+        (not (qualified rawBody || any (\(_, _, bound) -> qualified bound) rawVars))
+        "class constraints must occur at the outside of a type scheme"
+      let classKinds = infoClassKinds infos
+      ty <-
+        if inferKinds
+          then K.inferSchemeKinds ds classKinds outerTypeScope True rawTy
+          else Right rawTy
+      case scheme ty of
+        (variables, predicates, body) -> do
+          scope <-
+            foldEither
+              ( \env (_, a, bound) -> do
+                  kind <- K.kindOf ds env bound
+                  let next = M.insert compareString a kind env
+                  seq kind (seq next (Right next))
+              )
+              outerTypeScope
+              variables
+          resolved <- traverseEither (resolveQuantifiedPredicate ds classKinds scope) predicates
+          traverseEither (checkAllowedPredicate ds infos scope) resolved
+          args <- traverseEither (dictionary infos) resolved
+          let result =
+                foldlStrict
+                  (\rest (flag, a, bound) -> SForall flag a bound rest)
+                  (foldlStrict (\rest arg -> SArrow arg rest) body (reverse args))
+                  (reverse variables)
+          K.annotationType ds outerTypeScope result
+          Right result
 
 -- Unqualified local types need no dictionary translation. Their variables
 -- may be scoped by an enclosing checked declaration, so retain that scope
 -- for Constraint.validateIn rather than checking them here in an empty one.
 translateLocalScheme :: DataEnv -> Map String Info -> SType -> Either String SType
-translateLocalScheme ds infos ty =
-  if qualified ty then translateScheme ds infos ty else Right ty
+translateLocalScheme ds infos = translateLocalSchemeIn ds infos M.empty
+
+translateLocalSchemeIn :: DataEnv -> Map String Info -> Map String Kind -> SType -> Either String SType
+translateLocalSchemeIn ds infos outerTypeScope ty =
+  if qualified ty then translateSchemeWithTypeScope True ds infos outerTypeScope ty else Right ty
 
 checkPredicate ::
   DataEnv ->
@@ -758,28 +1148,60 @@ checkPredicate ::
   Map String Kind ->
   SPredicate ->
   Either String ()
-checkPredicate ds infos scope (SPredicate name arguments) =
-  if eqString name callStackPredicate
-    then ensure (null arguments) "HasCallStack takes no type arguments"
-    else do
-      boundValueShared2 <- lookupInfo infos name
-      case boundValueShared2 of
-        Info declaration _ _ _ _ ->
-          do
-            let parameters = classParameters declaration
+checkPredicate ds infos scope pred = case pred of
+  SPredicate name arguments ->
+    if eqString name callStackPredicate
+      then ensure (null arguments) "HasCallStack takes no type arguments"
+      else do
+        boundValueShared2 <- lookupInfo infos name
+        case boundValueShared2 of
+          Info declaration _ _ _ _ ->
+            do
+              let parameters = classParameters declaration
+              ensure
+                (length arguments == length parameters)
+                ( "class argument arity mismatch: "
+                    ++ ( name
+                           ++ ( " expects "
+                                  ++ (showInt (length parameters) ++ (", got " ++ showInt (length arguments)))
+                              )
+                       )
+                )
+              actual <- traverseEither (K.kindOf ds scope) arguments
+              ensure
+                (eqList eqKind actual (map snd parameters))
+                ("class parameter kind mismatch: " ++ name)
+  SQuantifiedPredicate _ _ _ _ ->
+    Left "quantified constraints are not permitted in this position"
+
+checkAllowedPredicate ::
+  DataEnv ->
+  Map String Info ->
+  Map String Kind ->
+  SPredicate ->
+  Either String ()
+checkAllowedPredicate ds infos scope pred = case pred of
+  SPredicate _ _ -> checkPredicate ds infos scope pred
+  SQuantifiedPredicate vars ctx name arguments -> do
+    K.validateQuantifiedHead vars ctx name arguments
+    solved <- quantifiedSolvedVars vars
+    let localScope =
+          foldlStrict (\m (v, k) -> M.insert compareString v k m) scope solved
+    traverseEither
+      ( \p -> case p of
+          SPredicate pName pArgs -> do
             ensure
-              (length arguments == length parameters)
-              ( "class argument arity mismatch: "
-                  ++ ( name
-                         ++ ( " expects "
-                                ++ (showInt (length parameters) ++ (", got " ++ showInt (length arguments)))
-                            )
-                     )
-              )
-            actual <- traverseEither (K.kindOf ds scope) arguments
+              (not (eqString pName callStackPredicate || eqString pName "HasCallStack"))
+              "HasCallStack is not permitted in a quantified constraint"
             ensure
-              (eqList eqKind actual (map snd parameters))
-              ("class parameter kind mismatch: " ++ name)
+              (monotypeArguments pArgs)
+              "higher-rank type inside quantified constraint argument is not supported"
+            checkPredicate ds infos localScope p
+          SQuantifiedPredicate _ _ _ _ ->
+            Left "nested quantified constraints are not supported"
+      )
+      ctx
+    checkPredicate ds infos localScope (SPredicate name arguments)
 
 fieldIn :: Map String Info -> SType -> Either String Field
 fieldIn infos ty = do translated <- methodEvidenceTypeIn infos ty; fieldType translated
@@ -1259,7 +1681,8 @@ withValidatedClassesIn inferred config imported valueIndices instanceIndices raw
       declarations
     let classParamKinds =
           M.fromList compareString (map (\d -> (className d, map snd (classParameters d))) declarations)
-    classes <- traverseEither (K.inferMethodImplicitKinds base classParamKinds) declarations
+    classes0 <- traverseEither (K.inferMethodImplicitKinds base classParamKinds) declarations
+    classes <- resolveClassQuantifiedSuperclasses base classes0
     let used =
           Desugar.reservedExpressionNames
             body
@@ -1280,9 +1703,12 @@ withValidatedClassesIn inferred config imported valueIndices instanceIndices raw
                             className d
                               : append
                                 (map fst (classParameters d))
-                                ( concatMap
-                                    (\(n, ty) -> n : typeNames ty)
-                                    (classMethods d)
+                                ( append
+                                    (concatMap predicateTypeNames (superclasses d))
+                                    ( concatMap
+                                        (\(n, ty) -> n : typeNames ty)
+                                        (classMethods d)
+                                    )
                                 )
                         )
                         declarations
@@ -1394,6 +1820,14 @@ implicitParameters (SClassDecl name parameters supers methods) =
         methods
     )
 
+predicateTypeNames :: SPredicate -> [String]
+predicateTypeNames pred = case pred of
+  SPredicate n ts -> n : concatMap typeNames ts
+  SQuantifiedPredicate vars ctx n ts ->
+    append
+      (map fst vars)
+      (n : append (concatMap predicateTypeNames ctx) (concatMap typeNames ts))
+
 typeNames :: SType -> [String]
 typeNames root =
   let go revAcc work =
@@ -1407,7 +1841,9 @@ typeNames root =
               SArrow a b -> go revAcc (a : b : rest)
               STypeApp a b -> go revAcc (a : b : rest)
               SQualified ps t ->
-                let pushPred (SPredicate n ts) stk = STVar n : append ts stk
+                let pushPred pred stk = case pred of
+                      SPredicate n ts -> STVar n : append ts stk
+                      SQuantifiedPredicate _ _ _ _ -> append (map STVar (predicateTypeNames pred)) stk
                  in go revAcc (foldr pushPred (t : rest) ps)
               _ -> go revAcc rest
    in go [] [root]
@@ -1681,7 +2117,7 @@ prepareClassesInScopeWith scopeOf deps localFlags newtypes bodyOpt signature con
                 if null checkedInstances
                   then \mask -> mask
                   else
-                    let activeMask = activeInstanceMask entries checkedInstances names externalSchemes methodEnv generation context rootBody
+                    let activeMask = activeInstanceMaskWith externalSchemes entries checkedInstances names externalSchemes methodEnv generation context rootBody
                      in \mask -> I.intersection activeMask mask
             -- Use the defining module for all three views. Keep reachable
             -- selectors in declaration order, including unused parameters.
@@ -1818,15 +2254,314 @@ prepareClassesInScopeWith scopeOf deps localFlags newtypes bodyOpt signature con
           )
     )
 
+-- Pending sibling lists keep constructor depth and predicate width off
+-- the host stack. Preserve head / premises / arguments source order.
+data ActiveTypeWork = ActiveTypes [SType] | ActivePredicates [SPredicate]
+
+activeTypeClasses :: [ActiveTypeWork] -> [String]
+activeTypeClasses work =
+  let walk acc pending = case pending of
+        [] -> reverse acc
+        ActiveTypes [] : rest -> walk acc rest
+        ActivePredicates [] : rest -> walk acc rest
+        ActiveTypes (ty : more) : rest ->
+          let next = ActiveTypes more : rest
+           in case ty of
+                SArrow a b -> walk acc (ActiveTypes [a, b] : next)
+                SCon _ ts -> walk acc (ActiveTypes ts : next)
+                STypeApp f x -> walk acc (ActiveTypes [f, x] : next)
+                SForall _ _ b t -> walk acc (ActiveTypes [b, t] : next)
+                SQualified ps t -> walk acc (ActivePredicates ps : ActiveTypes [t] : next)
+                _ -> walk acc next
+        ActivePredicates (p : more) : rest ->
+          let next = ActivePredicates more : rest
+           in case p of
+                SPredicate c ts -> walk (c : acc) (ActiveTypes ts : next)
+                SQuantifiedPredicate _ ctx c ts ->
+                  walk (c : acc) (ActivePredicates ctx : ActiveTypes ts : next)
+   in walk [] work
+
+predicateClasses :: SPredicate -> [String]
+predicateClasses pred = activeTypeClasses [ActivePredicates [pred]]
+
+typePredicates :: SType -> [String]
+typePredicates ty = activeTypeClasses [ActiveTypes [ty]]
+
+-- Imported schemes expose only their dictionary prefix. The arguments
+-- of admitted predicates are ordinary types, never further contexts.
+prefixPredicateClasses :: SPredicate -> [String]
+prefixPredicateClasses predicate = case predicate of
+  SPredicate c _ -> [c]
+  SQuantifiedPredicate _ ctx c _ -> c : map predicateClassTag ctx
+
+coversQuantifiedBinders :: Set String -> SType -> Bool
+coversQuantifiedBinders vars root = case missingMonotypeBinders vars [root] of
+  Nothing -> False
+  Just missing -> S.null missing
+
+quantifiedDictClasses :: Map String String -> SType -> Maybe [String]
+quantifiedDictClasses dictToClass ty =
+  let peelVars acc t = case t of
+        SForall _ v SBottom b ->
+          let acc' = v : acc
+           in seq acc' (peelVars acc' b)
+        SForall _ v (SBottomKind _) b ->
+          let acc' = v : acc
+           in seq acc' (peelVars acc' b)
+        _ -> (reverse acc, t)
+      peelArrows acc t = case t of
+        SArrow a b ->
+          let acc' = a : acc
+           in seq acc' (peelArrows acc' b)
+        _ -> (reverse acc, t)
+      dictClassOf required t = case t of
+        SCon d ts -> case M.lookup compareString d dictToClass of
+          Nothing -> Nothing
+          Just c ->
+            if eqString d "MLFCallStack"
+              || eqString d "MLFStackEvidence"
+              || eqString c callStackPredicate
+              || eqString c "HasCallStack"
+              || null ts
+              || not (coversQuantifiedBinders required t)
+              then Nothing
+              else Just c
+        _ -> Nothing
+      collectDicts revAcc xs = case xs of
+        [] -> Just (reverse revAcc)
+        x : more -> case dictClassOf S.empty x of
+          Nothing -> Nothing
+          Just c ->
+            let acc' = c : revAcc
+             in seq acc' (collectDicts acc' more)
+      peeled = peelVars [] ty
+      vars = fst peeled
+      body = snd peeled
+      varSet = S.fromList compareString vars
+   in if null vars || not (null (drop maxQuantifiedBinders vars)) || S.size varSet /= length vars
+        then Nothing
+        else case peelArrows [] body of
+          (premises, headTy) ->
+            if not (null (drop maxQuantifiedPremises premises))
+              then Nothing
+              else case dictClassOf varSet headTy of
+                Nothing -> Nothing
+                Just headCls -> case collectDicts [] premises of
+                  Nothing -> Nothing
+                  Just premClss -> Just (headCls : premClss)
+
+-- Follow a result variable in its defining scope, just as the import ABI does.
+boundedPrefixClasses :: Map String String -> SType -> [String]
+boundedPrefixClasses dictToClass root =
+  let go bounds ty = case ty of
+        SForall _ v bound body ->
+          let bounds' = M.insert compareString v (SPrefixBound bound bounds) bounds
+           in seq bounds' (go bounds' body)
+        STVar v -> case M.lookup compareString v bounds of
+          Nothing -> []
+          Just (SPrefixBound definition outer) -> go outer definition
+        SQualified ps body -> append (concatMap prefixPredicateClasses ps) (go bounds body)
+        SArrow domain result -> case domain of
+          SCon d [] -> if eqString d "MLFStackEvidence" then callStackPredicate : go bounds result else []
+          SCon d ts ->
+            if eqString d "MLFCallStack" || eqString d "MLFStackEvidence"
+              then []
+              else case M.lookup compareString d dictToClass of
+                Just c -> c : go bounds result
+                Nothing -> []
+          SForall _ _ _ _ -> case quantifiedDictClasses dictToClass domain of
+            Just clss -> append clss (go bounds result)
+            Nothing -> []
+          _ -> []
+        _ -> []
+   in go M.empty root
+
+addActiveClasses :: Set String -> [String] -> Set String
+addActiveClasses acc xs = seq acc (foldlStrict (\set item -> S.insert compareString item set) acc xs)
+
+annPredicates :: SAnnotation -> [String]
+annPredicates (SAnnotation _ ty) = typePredicates ty
+
+maybeAnnPredicates :: Maybe SAnnotation -> [String]
+maybeAnnPredicates ann = case ann of Nothing -> []; Just a -> annPredicates a
+
+modePredicates :: RecursiveMode -> [String]
+modePredicates mode = case mode of InferRecursive -> []; CheckRecursive a -> annPredicates a
+
+activePatternClasses :: (String -> [String]) -> (TermRef -> [String]) -> SPattern -> [String]
+activePatternClasses varClasses refClasses =
+  let patternClasses pat = case pat of
+        SOverloadedStringPattern _ eqName fromName -> append (varClasses eqName) (varClasses fromName)
+        SIndexedStringPattern _ eqRef fromRef -> append (refClasses eqRef) (refClasses fromRef)
+        SAnnotatedPattern _ a -> annPredicates a
+        SLocalAnnotatedPattern _ a -> annPredicates a
+        SAsPattern _ inner -> patternClasses inner
+        SLocalAsPattern _ inner -> patternClasses inner
+        SLazyPattern inner -> patternClasses inner
+        SNestedPattern _ ps -> concatMap patternClasses ps
+        SInfixPatternChain first items -> append (patternClasses first) (concatMap (\(_, p) -> patternClasses p) items)
+        SRecordPattern _ fields -> concatMap (\(_, p) -> patternClasses p) fields
+        _ -> []
+   in patternClasses
+
+closeActiveClasses :: [(String, Info)] -> [SInstanceDecl] -> Set String -> Set String
+closeActiveClasses entries checkedInstances =
+  let closeStep current =
+        let afterSupers =
+              foldlStrict
+                ( \acc (cls, Info decl _ _ _ _) ->
+                    if S.member compareString cls acc
+                      then
+                        let acc1 = foldlStrict (\s p -> addActiveClasses s (predicateClasses p)) acc (superclasses decl)
+                         in addActiveClasses acc1 (concatMap (\(_, ty) -> typePredicates ty) (classMethods decl))
+                      else acc
+                )
+                current
+                entries
+            afterInsts =
+              foldlStrict
+                ( \acc inst ->
+                    if S.member compareString (instanceClass inst) acc
+                      then foldlStrict (\s p -> addActiveClasses s (predicateClasses p)) acc (instanceContext inst)
+                      else acc
+                )
+                afterSupers
+                checkedInstances
+         in if S.size afterInsts == S.size current then current else closeStep afterInsts
+   in closeStep
+
+walkActiveClasses ::
+  Map String String ->
+  (String -> [String]) ->
+  (V.Index Declaration -> String -> [String]) ->
+  Set String ->
+  [SExpr] ->
+  Set String
+walkActiveClasses dictToClass varClasses slotClasses =
+  let refClasses ref = case ref of
+        LexicalRef n -> varClasses n
+        DeclRef i n -> slotClasses i n
+        LocalRef _ -> []
+      patternClasses = activePatternClasses varClasses refClasses
+      walk acc pending =
+        seq
+          acc
+          ( case pending of
+              [] -> acc
+              expr : rest -> case expr of
+                SVar n -> walk (addActiveClasses acc (varClasses n)) rest
+                SGlobal i n -> walk (addActiveClasses acc (slotClasses i n)) rest
+                SApp a b -> walk acc (a : b : rest)
+                SLet _ a b -> walk acc (a : b : rest)
+                SLocalLet _ a b -> walk acc (a : b : rest)
+                SLam _ ann b -> walk (addActiveClasses acc (maybeAnnPredicates ann)) (b : rest)
+                SLocalLambda _ ann b -> walk (addActiveClasses acc (maybeAnnPredicates ann)) (b : rest)
+                SAnn b ann -> walk (addActiveClasses acc (annPredicates ann)) (b : rest)
+                SSignature b ann -> walk (addActiveClasses acc (annPredicates ann)) (b : rest)
+                SChecked ty b -> walk (addActiveClasses acc (typePredicates ty)) (b : rest)
+                SLetRec defs b ->
+                  let acc1 = foldlStrict (\s (_, mode, _) -> addActiveClasses s (modePredicates mode)) acc defs
+                      next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
+                   in walk acc1 next
+                SLocalRec defs b ->
+                  let acc1 = foldlStrict (\s (_, mode, _) -> addActiveClasses s (modePredicates mode)) acc defs
+                      next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
+                   in walk acc1 next
+                SCase subj alts ->
+                  let acc1 = foldlStrict (\s (SAlternative p _) -> addActiveClasses s (patternClasses p)) acc alts
+                      next = foldr (\(SAlternative _ b) tl -> b : tl) rest alts
+                   in walk acc1 (subj : next)
+                SEquations rows ->
+                  let acc1 = foldlStrict (\s (ps, _) -> addActiveClasses s (concatMap patternClasses ps)) acc rows
+                      next = foldr (\(_, b) tl -> b : tl) rest rows
+                   in walk acc1 next
+                SWanted dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
+                SWantedRefs dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
+                SWantedScope dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
+                SApplyDictionaries fn dicts ->
+                  let acc1 = addActiveClasses acc (refClasses fn)
+                      acc2 = foldlStrict (\s d -> case M.lookup compareString d dictToClass of Just c -> S.insert compareString c s; Nothing -> s) acc1 dicts
+                   in walk acc2 rest
+                SSharedBind pat a c m f -> walk (addActiveClasses acc (patternClasses pat)) (a : c : m : f : rest)
+                SDo stmts b ->
+                  let acc0 = if null stmts then acc else addActiveClasses acc (append (varClasses ">>=") (append (varClasses ">>") (append (varClasses "return") (varClasses "fail"))))
+                      step (s, stk) stmt = case stmt of
+                        SDoBind pat e ->
+                          let s' = addActiveClasses s (patternClasses pat)
+                           in seq s' (s', e : stk)
+                        SDoThen e -> seq s (s, e : stk)
+                        SDoLet _ ann e ->
+                          let s' = addActiveClasses s (maybeAnnPredicates ann)
+                           in seq s' (s', e : stk)
+                        SDoLetRec defs ->
+                          let s' = foldlStrict (\t (_, mode, _) -> addActiveClasses t (modePredicates mode)) s defs
+                           in seq s' (s', foldr (\(_, _, rhs) tl -> rhs : tl) stk defs)
+                   in seq acc0 (case foldlStrict step (acc0, b : rest) stmts of (nextAcc, nextPending) -> walk nextAcc nextPending)
+                SInfixChain a items ->
+                  let acc1 = foldlStrict (\s (SInfixItem op _ _, _) -> addActiveClasses s (varClasses op)) acc items
+                   in walk acc1 (a : foldr (\(_, rhs) tl -> rhs : tl) rest items)
+                SLeftSection a (SInfixItem op _ _) -> walk (addActiveClasses acc (varClasses op)) (a : rest)
+                SRightSection (SInfixItem op _ _) a -> walk (addActiveClasses acc (varClasses op)) (a : rest)
+                SUnaryNeg a -> walk acc (a : rest)
+                SRecordConstruct _ fields -> walk acc (foldr (\(_, e) tl -> e : tl) rest fields)
+                SRecordUpdate a fields -> walk acc (a : foldr (\(_, e) tl -> e : tl) rest fields)
+                SGuard c b f -> walk acc (c : b : f : rest)
+                SBindDictionaries _ b -> walk acc (b : rest)
+                SGivenScope _ b -> walk acc (b : rest)
+                SDeclScope _ b -> walk acc (b : rest)
+                SSourceDefinition b -> walk acc (b : rest)
+                SCallSite _ _ b -> walk acc (b : rest)
+                SFixityScope _ b -> walk acc (b : rest)
+                _ -> walk acc rest
+          )
+   in walk
+
 -- Sound over-approximation of classes reachable from this crate's body and
 -- local instances. Dropping instances of unreferenced classes prevents
 -- stdlib growth from inflating every group's candidate environment.
+activeInstanceMask ::
+  forall a b.
+  [(String, Info)] ->
+  [SInstanceDecl] ->
+  [String] ->
+  Map String a ->
+  Map String (b, [String]) ->
+  Maybe Dependency.GeneratedTable ->
+  Maybe Dependency.ClassContext ->
+  SExpr ->
+  IntSet
 activeInstanceMask entries checkedInstances names externalSchemes methodEnv generation context rootBody =
+  activeInstanceMaskWith
+    M.empty
+    entries
+    checkedInstances
+    names
+    (M.map (\_ -> SBottom) externalSchemes)
+    (M.map (\pair -> ("", snd pair)) methodEnv)
+    generation
+    context
+    rootBody
+
+activeInstanceMaskWith ::
+  Map String SType ->
+  [(String, Info)] ->
+  [SInstanceDecl] ->
+  [String] ->
+  Map String SType ->
+  Map String (String, [String]) ->
+  Maybe Dependency.GeneratedTable ->
+  Maybe Dependency.ClassContext ->
+  SExpr ->
+  IntSet
+activeInstanceMaskWith externalTypeMap entries checkedInstances names externalSchemes methodEnv generation context rootBody =
   let dictToClass = M.fromList compareString (map (\(cls, Info _ dict _ _ _) -> (dict, cls)) entries)
-      addAll acc xs = seq acc (foldlStrict (\set item -> S.insert compareString item set) acc xs)
-      varClasses name = case M.lookup compareString name methodEnv of
-        Just (_, cs) -> cs
-        Nothing -> []
+      extClassMap = M.map (boundedPrefixClasses dictToClass) externalTypeMap
+      varClasses name =
+        let fromMethod = case M.lookup compareString name methodEnv of
+              Just (_, cs) -> cs
+              Nothing -> []
+            fromExt = M.findWithDefault compareString [] name extClassMap
+         in if null fromExt then fromMethod else append fromMethod fromExt
       slotClasses i name =
         let fromName = varClasses name
             fromSym = case generation of
@@ -1843,148 +2578,21 @@ activeInstanceMask entries checkedInstances names externalSchemes methodEnv gene
                 Nothing -> []
               Nothing -> []
          in append fromName (append fromSym fromCtx)
-      refClasses ref = case ref of
-        LexicalRef n -> varClasses n
-        DeclRef i n -> slotClasses i n
-        LocalRef _ -> []
-      typePredicates rootTy =
-        let go revAcc work =
-              case work of
-                [] -> reverse revAcc
-                ty : rest ->
-                  case ty of
-                    SArrow a b -> go revAcc (a : b : rest)
-                    SCon _ ts -> go revAcc (append ts rest)
-                    STypeApp a b -> go revAcc (a : b : rest)
-                    SForall _ _ b t -> go revAcc (b : t : rest)
-                    SQualified ps t ->
-                      let pushPred (acc, stk) (SPredicate c ts) = (c : acc, append ts stk)
-                       in case foldlStrict pushPred (revAcc, t : rest) ps of
-                            (revAcc1, work1) -> go revAcc1 work1
-                    _ -> go revAcc rest
-         in go [] [rootTy]
-      annPredicates (SAnnotation _ ty) = typePredicates ty
-      maybeAnnPredicates ann = case ann of Nothing -> []; Just a -> annPredicates a
-      modePredicates mode = case mode of InferRecursive -> []; CheckRecursive a -> annPredicates a
-      patternClasses pat = case pat of
-        SOverloadedStringPattern _ eqName fromName -> append (varClasses eqName) (varClasses fromName)
-        SIndexedStringPattern _ eqRef fromRef -> append (refClasses eqRef) (refClasses fromRef)
-        SAnnotatedPattern _ a -> annPredicates a
-        SLocalAnnotatedPattern _ a -> annPredicates a
-        SAsPattern _ inner -> patternClasses inner
-        SLocalAsPattern _ inner -> patternClasses inner
-        SLazyPattern inner -> patternClasses inner
-        SNestedPattern _ ps -> concatMap patternClasses ps
-        SInfixPatternChain first items -> append (patternClasses first) (concatMap (\(_, p) -> patternClasses p) items)
-        SRecordPattern _ fields -> concatMap (\(_, p) -> patternClasses p) fields
-        _ -> []
-      walk acc pending =
-        seq
-          acc
-          ( case pending of
-              [] -> acc
-              expr : rest -> case expr of
-                SVar n -> walk (addAll acc (varClasses n)) rest
-                SGlobal i n -> walk (addAll acc (slotClasses i n)) rest
-                SApp a b -> walk acc (a : b : rest)
-                SLet _ a b -> walk acc (a : b : rest)
-                SLocalLet _ a b -> walk acc (a : b : rest)
-                SLam _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) (b : rest)
-                SLocalLambda _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) (b : rest)
-                SAnn b ann -> walk (addAll acc (annPredicates ann)) (b : rest)
-                SSignature b ann -> walk (addAll acc (annPredicates ann)) (b : rest)
-                SChecked ty b -> walk (addAll acc (typePredicates ty)) (b : rest)
-                SLetRec defs b ->
-                  let acc1 = foldlStrict (\s (_, mode, _) -> addAll s (modePredicates mode)) acc defs
-                      next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
-                   in walk acc1 next
-                SLocalRec defs b ->
-                  let acc1 = foldlStrict (\s (_, mode, _) -> addAll s (modePredicates mode)) acc defs
-                      next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
-                   in walk acc1 next
-                SCase subj alts ->
-                  let acc1 = foldlStrict (\s (SAlternative p _) -> addAll s (patternClasses p)) acc alts
-                      next = foldr (\(SAlternative _ b) tl -> b : tl) rest alts
-                   in walk acc1 (subj : next)
-                SEquations rows ->
-                  let acc1 = foldlStrict (\s (ps, _) -> addAll s (concatMap patternClasses ps)) acc rows
-                      next = foldr (\(_, b) tl -> b : tl) rest rows
-                   in walk acc1 next
-                SWanted dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
-                SWantedRefs dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
-                SWantedScope dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
-                SApplyDictionaries fn dicts ->
-                  let acc1 = addAll acc (refClasses fn)
-                      acc2 = foldlStrict (\s d -> case M.lookup compareString d dictToClass of Just c -> S.insert compareString c s; Nothing -> s) acc1 dicts
-                   in walk acc2 rest
-                SSharedBind pat a c m f -> walk (addAll acc (patternClasses pat)) (a : c : m : f : rest)
-                SDo stmts b ->
-                  let acc0 = if null stmts then acc else addAll acc (append (varClasses ">>=") (append (varClasses ">>") (append (varClasses "return") (varClasses "fail"))))
-                      step (s, stk) stmt = case stmt of
-                        SDoBind pat e ->
-                          let s' = addAll s (patternClasses pat)
-                           in seq s' (s', e : stk)
-                        SDoThen e -> seq s (s, e : stk)
-                        SDoLet _ ann e ->
-                          let s' = addAll s (maybeAnnPredicates ann)
-                           in seq s' (s', e : stk)
-                        SDoLetRec defs ->
-                          let s' = foldlStrict (\t (_, mode, _) -> addAll t (modePredicates mode)) s defs
-                           in seq s' (s', foldr (\(_, _, rhs) tl -> rhs : tl) stk defs)
-                   in seq acc0 (case foldlStrict step (acc0, b : rest) stmts of (nextAcc, nextPending) -> walk nextAcc nextPending)
-                SInfixChain a items ->
-                  let acc1 = foldlStrict (\s (SInfixItem op _ _, _) -> addAll s (varClasses op)) acc items
-                   in walk acc1 (a : foldr (\(_, rhs) tl -> rhs : tl) rest items)
-                SLeftSection a (SInfixItem op _ _) -> walk (addAll acc (varClasses op)) (a : rest)
-                SRightSection (SInfixItem op _ _) a -> walk (addAll acc (varClasses op)) (a : rest)
-                SUnaryNeg a -> walk acc (a : rest)
-                SRecordConstruct _ fields -> walk acc (foldr (\(_, e) tl -> e : tl) rest fields)
-                SRecordUpdate a fields -> walk acc (a : foldr (\(_, e) tl -> e : tl) rest fields)
-                SGuard c b f -> walk acc (c : b : f : rest)
-                SBindDictionaries _ b -> walk acc (b : rest)
-                SGivenScope _ b -> walk acc (b : rest)
-                SDeclScope _ b -> walk acc (b : rest)
-                SSourceDefinition b -> walk acc (b : rest)
-                SCallSite _ _ b -> walk acc (b : rest)
-                SFixityScope _ b -> walk acc (b : rest)
-                _ -> walk acc rest
-          )
+      walk = walkActiveClasses dictToClass varClasses slotClasses
       localSeeds =
         foldlStrict
           ( \acc (name, inst) ->
               if M.member compareString name externalSchemes
                 then acc
                 else
-                  let acc1 = addAll (S.insert compareString (instanceClass inst) acc) (concatMap typePredicates (instanceHead inst))
-                      acc2 = foldlStrict (\s (SPredicate c ts) -> S.insert compareString c (addAll s (concatMap typePredicates ts))) acc1 (instanceContext inst)
+                  let acc1 = addActiveClasses (S.insert compareString (instanceClass inst) acc) (concatMap typePredicates (instanceHead inst))
+                      acc2 = foldlStrict (\s p -> addActiveClasses s (predicateClasses p)) acc1 (instanceContext inst)
                    in walk acc2 (map snd (instanceMethods inst))
           )
           S.empty
           (zip names checkedInstances)
       initialActive = walk localSeeds [rootBody]
-      closeStep current =
-        let afterSupers =
-              foldlStrict
-                ( \acc (cls, Info decl _ _ _ _) ->
-                    if S.member compareString cls acc
-                      then
-                        let acc1 = foldlStrict (\s (SPredicate sc ts) -> S.insert compareString sc (addAll s (concatMap typePredicates ts))) acc (superclasses decl)
-                         in addAll acc1 (concatMap (\(_, ty) -> typePredicates ty) (classMethods decl))
-                      else acc
-                )
-                current
-                entries
-            afterInsts =
-              foldlStrict
-                ( \acc inst ->
-                    if S.member compareString (instanceClass inst) acc
-                      then foldlStrict (\s (SPredicate pc ts) -> S.insert compareString pc (addAll s (concatMap typePredicates ts))) acc (instanceContext inst)
-                      else acc
-                )
-                afterSupers
-                checkedInstances
-         in if S.size afterInsts == S.size current then current else closeStep afterInsts
-      active = closeStep initialActive
+      active = closeActiveClasses entries checkedInstances initialActive
    in I.fromList
         ( mapMaybe
             ( \(idx, inst) ->
@@ -2317,11 +2925,14 @@ lowerPreparedRoot
         (rhs, wanted) -> do
           labels <-
             mapFreshStrict
-              ( \(binder, classIdentity) -> do
-                  info <- freshLift (lookupInfo infos classIdentity)
-                  case info of
-                    Info _ dictionaryIdentity _ _ _ ->
-                      freshPure (binder, classIdentity, dictionaryIdentity)
+              ( \(binder, classIdentity) ->
+                  if eqString classIdentity quantifiedClassToken
+                    then freshPure (binder, classIdentity, quantifiedClassToken)
+                    else do
+                      info <- freshLift (lookupInfo infos classIdentity)
+                      case info of
+                        Info _ dictionaryIdentity _ _ _ ->
+                          freshPure (binder, classIdentity, dictionaryIdentity)
               )
               wanted
           freshPure
@@ -2852,7 +3463,7 @@ withImportedOverloads conventions externals methods =
 
 importedClasses conventions name ty = case M.lookup compareString name conventions of
   Just classes -> classes
-  Nothing -> case scheme ty of (_, ps, _) -> map (\(SPredicate c _) -> c) ps
+  Nothing -> case scheme ty of (_, ps, _) -> map predicateClassTag ps
 
 inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _ _ _ _) _ _) =
   importedClasses conventions
@@ -2952,7 +3563,7 @@ methodEntries (name, Info declaration _ _ methods _) =
     ( \(method, selector) ->
         let local = case lookup eqString method (classMethods declaration) of
               Nothing -> []
-              Just ty -> map (\(SPredicate c _) -> c) (methodPredicates ty)
+              Just ty -> map predicateClassTag (methodPredicates ty)
          in (method, (selector, name : local))
     )
     methods
@@ -3004,15 +3615,63 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
                       segments
               )
               (classMethods declaration)
+          let classSubst =
+                M.fromList
+                  compareString
+                  (zip (map fst (classParameters declaration)) (instanceHead inst))
           superBodies <-
             mapFreshStrict
-              ( \(SPredicate c _) ->
-                  do
+              ( \sup -> case sup of
+                  SPredicate c _ -> do
                     boundValueShared5 <- freshLift (lookupInfo infos c)
                     case boundValueShared5 of
                       Info _ dict _ _ _ ->
-                        do
-                          freshPure (withGivenScope candidates (wantedHole candidates dict))
+                        freshPure (withGivenScope candidates (wantedHole candidates dict))
+                  SQuantifiedPredicate qVars qCtx headCls headArgs -> do
+                    solved <- freshLift (quantifiedSolvedVars qVars)
+                    let baseForbidden =
+                          append
+                            (concatMap typeNames (M.elems classSubst))
+                            ( append
+                                (map fst (instanceVariables inst))
+                                ( append
+                                    (map fst solved)
+                                    (append (concatMap predicateTypeNames qCtx) (concatMap typeNames headArgs))
+                                )
+                            )
+                        freshBinders forbidden acc remaining = case remaining of
+                          [] -> freshPure (reverse acc)
+                          (v, k) : more -> do
+                            v' <- freshAvoid v forbidden
+                            freshBinders (v' : forbidden) ((v, v', k) : acc) more
+                    renamed <- freshBinders baseForbidden [] solved
+                    let fullSubst =
+                          M.union
+                            compareString
+                            (M.fromList compareString (map (\(v, v', _) -> (v, STVar v')) renamed))
+                            classSubst
+                    qCtx' <-
+                      mapFreshStrict
+                        ( \p -> case p of
+                            SPredicate pc pargs -> do
+                              pargs' <- mapFreshStrict (instantiateMethod fullSubst) pargs
+                              freshPure (SPredicate pc pargs')
+                            SQuantifiedPredicate _ _ _ _ ->
+                              freshFail "nested quantified constraints are not supported"
+                        )
+                        qCtx
+                    headArgs' <- mapFreshStrict (instantiateMethod fullSubst) headArgs
+                    let instPred =
+                          SQuantifiedPredicate
+                            (map (\(_, v', k) -> (v', Just k)) renamed)
+                            qCtx'
+                            headCls
+                            headArgs'
+                    witnessType <- freshLift (superclassDictionary infos instPred)
+                    -- Keep the entire implication on the hole. Evidence owns
+                    -- both introduction and the budget of its premise closure.
+                    let hole = wantedHole candidates quantifiedClassToken
+                    freshPure (withGivenScope candidates (SChecked witnessType hole))
               )
               (superclasses declaration)
           contextTypes <- freshLift (traverseEither (dictionary infos) (instanceContext inst))
@@ -3063,6 +3722,7 @@ validateMethodSignatureWith determined ds infos scope methodName ty =
                  in seq visible1 (annotate rest visible1 (Left (flag, v, bound) : annotated))
               MethodPrefixQual preds ->
                 annotate rest visible (Right (preds, visible) : annotated)
+      checkPred _ _ (SQuantifiedPredicate _ _ _ _) = Left K.quantifiedMethodError
       checkPred env bodyVarSet pred@(SPredicate cls args) = do
         checkPredicate ds infos env pred
         let unreachable =
@@ -3134,8 +3794,9 @@ projectDeps params deps =
   let select positions = nubBy eqString (concatMap (index params) positions)
    in map (\(xs, ys) -> (select xs, select ys)) deps
 
-predicateDeps deps (SPredicate name args) =
-  projectDeps (map freeType args) (M.findWithDefault compareString [] name deps)
+predicateDeps deps predicate = case predicate of
+  SPredicate name args -> projectDeps (map freeType args) (M.findWithDefault compareString [] name deps)
+  SQuantifiedPredicate _ _ _ _ -> []
 
 -- Class and method predicates improve one another. Only the unconstrained
 -- type seeds the closure. A shadowing forall must not inherit the owner's
@@ -3164,6 +3825,7 @@ methodDetermination deps declaration ty =
               else
                 let local v = if S.member compareString v bound then "m" ++ v else owner v
                     -- The kind-error callback can see a partially applied class.
+                    rules (SQuantifiedPredicate _ _ _ _) = []
                     rules (SPredicate cls args) =
                       let positions = M.findWithDefault compareString [] cls deps
                           arity = length args
@@ -3198,7 +3860,7 @@ validateClassesWith deps ds infos =
             ensure
               (not (any isCallStackPredicate (superclasses declaration)))
               "HasCallStack is not permitted as a superclass"
-            traverseEither (checkPredicate ds infos scope) (superclasses declaration)
+            traverseEither (checkAllowedPredicate ds infos scope) (superclasses declaration)
             traverseEither
               ( \(name, ty) -> do
                   _ <- validateMethodSignatureWith (methodDetermination deps declaration ty) ds infos scope name ty
@@ -3213,14 +3875,14 @@ validateClassesWith deps ds infos =
 dictionaryDecl :: Map String Info -> Info -> Either String DataDecl
 dictionaryDecl infos (Info declaration name ctor _ _) =
   do
-    supers <- traverseEither (dictionary infos) (superclasses declaration)
+    supers <- traverseEither (superclassDictionary infos) (superclasses declaration)
     fields <- traverseEither (fieldIn infos) (append supers (map snd (classMethods declaration)))
     Right (DataDeclK name (classParameters declaration) [ConstructorDecl ctor fields])
 
 selectorDefinitions :: Map String Info -> Info -> Fresh [(String, SAnnotation, SExpr)]
 selectorDefinitions infos (Info declaration dict ctor methods supers) =
   do
-    superTypes <- freshLift (traverseEither (dictionary infos) (superclasses declaration))
+    superTypes <- freshLift (traverseEither (superclassDictionary infos) (superclasses declaration))
     let signatures =
           append
             (zip supers superTypes)
@@ -3309,7 +3971,7 @@ validateInstanceFrom ds infos deps origin inst =
           let free = S.toList (S.fromList compareString (concatMap K.freeSTypeNamesInOrder arguments))
               strict = case origin of InstanceOriginLocal False -> True; _ -> False
               context = instanceContext inst
-              contextVars = S.toList (S.fromList compareString (concatMap (\(SPredicate _ args) -> concatMap K.freeSTypeNamesInOrder args) context))
+              contextVars = S.toList (S.fromList compareString (K.freeSTypeNamesInOrder (SQualified context SBottom)))
               variables = if strict then free else append free contextVars
               explicit = instanceVariables inst
           ensure
@@ -3339,6 +4001,13 @@ validateInstanceFrom ds infos deps origin inst =
             [_] -> ensure (not strict) "instance head must start with a named type constructor"
             _ -> Right ()
           traverseEither (headType "") arguments
+          -- Liberal coverage permits context-only variables, never a quantified premise.
+          traverseEither
+            ( \predicate -> case predicate of
+                SPredicate _ _ -> Right ()
+                SQuantifiedPredicate _ _ _ _ -> Left "quantified constraints are not permitted in an instance context"
+            )
+            context
           ensure
             (not strict || null (K.withoutNames contextVars free))
             "instance context has a variable absent from the head"
@@ -3373,6 +4042,8 @@ validateInstanceFrom ds infos deps origin inst =
                               free
                         )
                         "instance context must be structurally smaller than its head"
+                  SQuantifiedPredicate _ _ _ _ ->
+                    Left "quantified constraints are not permitted in an instance context"
             )
             context
           let rules = if strict then [] else concatMap (predicateDeps deps) context
@@ -3733,10 +4404,15 @@ data QualifiedBinding
   | QualifiedTemplate TermRef Int Int
   | QualifiedRecursive TermRef Int
 
+data SPrefixBound = SPrefixBound SType (Map String SPrefixBound)
+
 -- Per-expression extensions are lexical or explicitly owned by a slot.
 -- An unextended predecessor consults its scheme lazily, so lowering a
 -- singleton does not traverse every declaration in its crate.
-data QualifiedEnv = QualifiedEnv (Map TermRef (Maybe QualifiedBinding)) (TermRef -> Maybe QualifiedBinding)
+data QualifiedEnv
+  = QualifiedEnv
+      (Map TermRef (Maybe QualifiedBinding))
+      (TermRef -> Maybe QualifiedBinding)
 
 lookupQualified ref (QualifiedEnv bound external) = case M.lookup compareRef ref bound of
   Nothing -> external ref
@@ -4035,7 +4711,7 @@ qualifiedJoin form results = case results of
 
 qualifiedClasses :: SType -> [String]
 qualifiedClasses ty =
-  case scheme ty of (_, ps, _) -> map (\(SPredicate c _) -> c) ps
+  case scheme ty of (_, ps, _) -> map predicateClassTag ps
 
 qualifiedSeeds :: Int -> [String] -> Fresh QualifiedBuild
 qualifiedSeeds owner classes =
@@ -4247,11 +4923,14 @@ qualifiedEvidenceIn direct grouped site owner env hint source classes = do
               evidence <- callSiteEvidence site hint (qualifiedManagedScope env)
               freshPure (ManagedArgument evidence, qualifiedEmpty)
             else case direct of
-              Just (infos, candidates) -> do
-                info <- freshLift (lookupInfo infos classId)
-                case info of
-                  Info _ dict _ _ _ ->
-                    freshPure (ManagedArgument (directWantedHole candidates dict), qualifiedEmpty)
+              Just (infos, candidates) ->
+                if eqString classId quantifiedClassToken
+                  then freshPure (ManagedArgument (directWantedHole candidates quantifiedClassToken), qualifiedEmpty)
+                  else do
+                    info <- freshLift (lookupInfo infos classId)
+                    case info of
+                      Info _ dict _ _ _ ->
+                        freshPure (ManagedArgument (directWantedHole candidates dict), qualifiedEmpty)
               Nothing -> do
                 seed <- qualifiedId
                 node <- qualifiedId
@@ -4416,8 +5095,10 @@ wrapPlanUnary result n reserved pending = case pending of
             QualifiedResult e build -> qualifiedAt n (QualifiedGivenScope names e) (Q.RefNode (qualifiedNode e)) build
      in seq wrapped (seq after (wrapPlanUnary wrapped after reserved more))
 
-planQualifiedFunctionUsing directLocal inLocal site valueScopes ds infos owner env candidates expression =
-  Fresh (planFunctionStep directLocal inLocal site valueScopes ds infos owner env candidates expression)
+planQualifiedFunctionUsing = planQualifiedFunctionWithKinds M.empty
+
+planQualifiedFunctionWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates expression =
+  Fresh (planFunctionStepWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates expression)
 
 planFunctionStep ::
   Bool ->
@@ -4433,30 +5114,47 @@ planFunctionStep ::
   Int ->
   Set String ->
   Either String (QualifiedResult, Int, Set String)
-planFunctionStep directLocal inLocal site valueScopes ds infos owner env candidates expression count used =
+planFunctionStep = planFunctionStepWithKinds M.empty
+
+planFunctionStepWithKinds ::
+  Map String Kind ->
+  Bool ->
+  Bool ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Int ->
+  QualifiedEnv ->
+  WantedScope ->
+  SExpr ->
+  Int ->
+  Set String ->
+  Either String (QualifiedResult, Int, Set String)
+planFunctionStepWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates expression count used =
   let finish outcome frames = case outcome of
         Left err -> Left err
         Right (result, n, reserved) -> wrapPlanUnary result n reserved frames
-      descend curSite curScopes curEnv curExpr frames = case curExpr of
+      descend curKinds curSite curScopes curEnv curExpr frames = case curExpr of
         SSourceDefinition body ->
           let nextEnv = forgetQualified (LexicalRef callStackScopeKey) curEnv
-           in seq nextEnv (descend curSite curScopes nextEnv body frames)
+           in seq nextEnv (descend M.empty curSite curScopes nextEnv body frames)
         SGivenScope names body ->
           let nextScopes = Dependency.nestedScopes curScopes
-           in seq nextScopes (descend curSite nextScopes curEnv body (WrapGivenScope names : frames))
+           in seq nextScopes (descend curKinds curSite nextScopes curEnv body (WrapGivenScope names : frames))
         SCallSite name location body ->
-          descend (Just (name, location)) curScopes curEnv body frames
+          descend curKinds (Just (name, location)) curScopes curEnv body frames
         SAnn rhs (SAnnotation [] ty) ->
           if null (qualifiedClasses ty)
-            then finish (planAtCount directLocal inLocal [] curSite curScopes ds infos owner curEnv candidates curExpr count used) frames
+            then finish (planAtCountWithKinds curKinds directLocal inLocal [] curSite curScopes ds infos owner curEnv candidates curExpr count used) frames
             else
               let action = do
-                    source <- planQualifiedSignedUsing directLocal curSite curScopes ds infos owner curEnv candidates rhs ty
+                    source <- planQualifiedSignedWithKinds curKinds directLocal curSite curScopes ds infos owner curEnv candidates rhs ty
                     let direct = if directLocal && inLocal then Just (infos, candidates) else Nothing
                     qualifiedEvidenceIn direct Nothing curSite owner curEnv "an expression type signature" source (qualifiedClasses ty)
                in finish (runFreshState action count used) frames
-        _ -> finish (planAtCount directLocal inLocal [] curSite curScopes ds infos owner curEnv candidates curExpr count used) frames
-   in descend site valueScopes env expression []
+        _ -> finish (planAtCountWithKinds curKinds directLocal inLocal [] curSite curScopes ds infos owner curEnv candidates curExpr count used) frames
+   in descend outerTypeScope site valueScopes env expression []
 
 copiedBinding rhs = case rhs of
   SSourceDefinition _ -> True
@@ -4507,12 +5205,16 @@ planQualified ::
   Fresh QualifiedResult
 planQualified = planQualifiedUsing False False
 
-planQualifiedUsing directLocal inLocal = planQualifiedAtUsing directLocal inLocal []
+planQualifiedUsing = planQualifiedWithKinds M.empty
+
+planQualifiedWithKinds outerTypeScope directLocal inLocal = planQualifiedAtWithKinds outerTypeScope directLocal inLocal []
 
 planQualifiedAt = planQualifiedAtUsing False False
 
-planQualifiedAtUsing directLocal inLocal slots site valueScopes ds infos owner env candidates expression =
-  Fresh (planAtCount directLocal inLocal slots site valueScopes ds infos owner env candidates expression)
+planQualifiedAtUsing = planQualifiedAtWithKinds M.empty
+
+planQualifiedAtWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates expression =
+  Fresh (planAtCountWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates expression)
 
 -- The name set is deliberately lazy. Only a name allocation (not a
 -- fresh node number) needs to inspect the reservations.
@@ -4531,18 +5233,36 @@ planAtCount ::
   Int ->
   Set String ->
   Either String (QualifiedResult, Int, Set String)
-planAtCount directLocal inLocal slots site valueScopes ds infos owner env candidates expression count used =
+planAtCount = planAtCountWithKinds M.empty
+
+planAtCountWithKinds ::
+  Map String Kind ->
+  Bool ->
+  Bool ->
+  [V.Index Declaration] ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Int ->
+  QualifiedEnv ->
+  WantedScope ->
+  SExpr ->
+  Int ->
+  Set String ->
+  Either String (QualifiedResult, Int, Set String)
+planAtCountWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates expression count used =
   let finish outcome frames = case outcome of
         Left err -> Left err
         Right (result, n, reserved) -> wrapPlanUnary result n reserved frames
-      descend curSlots curSite curScopes curEnv curExpr frames =
+      descend curKinds curSlots curSite curScopes curEnv curExpr frames =
         let emit cost term =
               let after = count + cost
                   result = PlainResult (after - 1) term
                in seq after (wrapPlanUnary result after used frames)
             general =
               finish
-                (runFreshState (planEvidenceBoundary directLocal inLocal curSlots curSite curScopes ds infos owner curEnv candidates curExpr) count used)
+                (runFreshState (planEvidenceBoundaryWithKinds curKinds directLocal inLocal curSlots curSite curScopes ds infos owner curEnv candidates curExpr) count used)
                 frames
             reference ref cost = case lookupQualified ref curEnv of
               Nothing -> emit cost curExpr
@@ -4557,33 +5277,33 @@ planAtCount directLocal inLocal slots site valueScopes ds infos owner env candid
                  in seq next (wrapPlanUnary result next used frames)
               _ -> general
          in case curExpr of
-              SDeclScope ids body -> descend ids curSite curScopes curEnv body frames
+              SDeclScope ids body -> descend curKinds ids curSite curScopes curEnv body frames
               SLocalLambda binder annotation body ->
                 if (case annotation of Just (SAnnotation _ ty) -> qualified ty; Nothing -> False)
                   then general
                   else
                     let nextEnv = if isJust (lookupQualified (LocalRef binder) curEnv) then forgetQualified (LocalRef binder) curEnv else curEnv
                         nextScopes = Dependency.nestedScopes curScopes
-                     in seq nextEnv (seq nextScopes (descend [] curSite nextScopes nextEnv body (WrapLocalLambda binder annotation : frames)))
+                     in seq nextEnv (seq nextScopes (descend curKinds [] curSite nextScopes nextEnv body (WrapLocalLambda binder annotation : frames)))
               SLocalUse binder -> reference (LocalRef binder) 2
               SGlobal i hint -> reference (DeclRef i hint) 1
               SVar name -> if eqString name stackIntrinsic then general else reference (LexicalRef name) 1
               SSourceDefinition body ->
                 let nextEnv = forgetQualified (LexicalRef callStackScopeKey) curEnv
-                 in seq nextEnv (descend [] curSite curScopes nextEnv body frames)
+                 in seq nextEnv (descend M.empty [] curSite curScopes nextEnv body frames)
               SCallSite name location value ->
                 if eqString name "an expression type signature" && managedAnnotation value
                   then general
-                  else descend [] (Just (name, location)) curScopes curEnv value frames
+                  else descend curKinds [] (Just (name, location)) curScopes curEnv value frames
               SGivenScope names body ->
                 let nextScopes = Dependency.nestedScopes curScopes
-                 in seq nextScopes (descend [] curSite nextScopes curEnv body (WrapGivenScope names : frames))
+                 in seq nextScopes (descend curKinds [] curSite nextScopes curEnv body (WrapGivenScope names : frames))
               SApp a b ->
                 let nested = Dependency.nestedScopes curScopes
                     other function at term i u =
                       if function
-                        then planFunctionStep directLocal inLocal at nested ds infos owner curEnv candidates term i u
-                        else planAtCount directLocal inLocal [] at nested ds infos owner curEnv candidates term i u
+                        then planFunctionStepWithKinds curKinds directLocal inLocal at nested ds infos owner curEnv candidates term i u
+                        else planAtCountWithKinds curKinds directLocal inLocal [] at nested ds infos owner curEnv candidates term i u
                  in seq nested (finish (applicationStep True curEnv other curSite a b count used) frames)
               SIntLit _ -> emit 1 curExpr
               SDoubleLit _ -> emit 1 curExpr
@@ -4592,7 +5312,7 @@ planAtCount directLocal inLocal slots site valueScopes ds infos owner env candid
               SPrimitive _ -> emit 1 curExpr
               SConstructor _ -> emit 1 curExpr
               _ -> general
-   in descend slots site valueScopes env expression []
+   in descend outerTypeScope slots site valueScopes env expression []
 
 planEvidenceBoundary ::
   Bool ->
@@ -4607,14 +5327,30 @@ planEvidenceBoundary ::
   WantedScope ->
   SExpr ->
   Fresh QualifiedResult
-planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner env candidates expression =
+planEvidenceBoundary = planEvidenceBoundaryWithKinds M.empty
+
+planEvidenceBoundaryWithKinds ::
+  Map String Kind ->
+  Bool ->
+  Bool ->
+  [V.Index Declaration] ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Int ->
+  QualifiedEnv ->
+  WantedScope ->
+  SExpr ->
+  Fresh QualifiedResult
+planEvidenceBoundaryWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates expression =
   let direct = if directLocal && inLocal then Just (infos, candidates) else Nothing
-      recur = planQualifiedUsing directLocal inLocal
+      recur = planQualifiedWithKinds outerTypeScope directLocal inLocal
    in case expression of
         SLocalLambda binder annotation body ->
-          planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates (LocalRef binder) annotation body
+          planQualifiedLambdaWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates (LocalRef binder) annotation body
         SLocalLet binder (SSignature rhs (SAnnotation [] ty)) body ->
-          planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candidates (LocalRef binder) rhs ty body
+          planSignedLetWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates (LocalRef binder) rhs ty body
         -- Pattern lowering can bind the scrutinee by a generated name. An
         -- indexed alias must use that binding's demand plan, including the
         -- identities consumed when its evidence context is empty.
@@ -4627,7 +5363,7 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
               )
               (Dependency.valueOccurrences True False rhs)
             || any (\ref -> isJust (lookupQualified ref env)) (Dependency.recursiveLocalReads rhs)
-            then planQualifiedLetUsing directLocal True inLocal site valueScopes ds infos owner env candidates (LocalRef binder) rhs body
+            then planQualifiedLetWithKinds outerTypeScope directLocal True inLocal site valueScopes ds infos owner env candidates (LocalRef binder) rhs body
             else do
               -- The RHS has no declaration or enclosing evidence binding to instantiate.
               _ <- reserveLocalNodes 2 rhs
@@ -4637,14 +5373,14 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
               qualifiedLocalLet binder value right
         SLocalUse binder -> planReferenceIn direct site owner env (LocalRef binder)
         SGlobal i hint -> planReferenceIn direct site owner env (DeclRef i hint)
-        SCallSite name location value -> planQualifiedFunctionUsing directLocal inLocal (Just (name, location)) valueScopes ds infos owner env candidates value
+        SCallSite name location value -> planQualifiedFunctionWithKinds outerTypeScope directLocal inLocal (Just (name, location)) valueScopes ds infos owner env candidates value
         SVar x ->
           if eqString x stackIntrinsic
             then do
               stack <- currentCallStack (qualifiedManagedScope env)
               qualifiedPlain stack
             else planReferenceIn direct site owner env (LexicalRef x)
-        SLam x annotation body -> planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) annotation body
+        SLam x annotation body -> planQualifiedLambdaWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) annotation body
         SBindDictionaries names body -> do
           let scope = putQualifiedKnownMany (map LexicalRef names) env
           result <- recur site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body
@@ -4652,9 +5388,9 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
             PlainResult _ value -> qualifiedPlain (SBindDictionaries names value)
             _ -> qualifiedJoin (QualifiedBindDictionaries names (qualifiedExpression result)) [result]
         SLet x (SSignature rhs (SAnnotation [] ty)) body ->
-          planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) rhs ty body
+          planSignedLetWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) rhs ty body
         SLet x rhs body ->
-          planQualifiedLetUsing
+          planQualifiedLetWithKinds outerTypeScope
             directLocal
             (inLocal || null slots)
             inLocal
@@ -4671,8 +5407,8 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
         SSignature rhs (SAnnotation existential ty) ->
           if null existential
             then do
-              translated <- freshLift (translateLocalScheme ds infos ty)
-              result <- planQualifiedSignedUsing directLocal site valueScopes ds infos owner env candidates rhs ty
+              translated <- freshLift (translateLocalSchemeIn ds infos outerTypeScope ty)
+              result <- planQualifiedSignedWithKinds outerTypeScope directLocal site valueScopes ds infos owner env candidates rhs ty
               qualifiedJoin
                 (QualifiedSignature (qualifiedExpression result) (SAnnotation [] translated))
                 [result]
@@ -4686,10 +5422,10 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
           if not (null (qualifiedClasses ty))
             then do
               freshLift (ensure (null existential) "qualified annotations cannot bind existentials")
-              planQualifiedSignedUsing directLocal site valueScopes ds infos owner env candidates rhs ty
+              planQualifiedSignedWithKinds outerTypeScope directLocal site valueScopes ds infos owner env candidates rhs ty
             else do
               result <- recur site valueScopes ds infos owner env candidates rhs
-              ty2 <- if null existential then freshLift (translateLocalScheme ds infos ty) else freshPure ty
+              ty2 <- if null existential then freshLift (translateLocalSchemeIn ds infos outerTypeScope ty) else freshPure ty
               qualifiedJoin
                 (QualifiedAnnotation (qualifiedExpression result) (SAnnotation existential ty2))
                 [result]
@@ -4729,9 +5465,9 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
                 if null slots
                   then map (member LexicalRef) definitions
                   else zipWith (\i -> member (DeclRef i)) slots definitions
-           in planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos owner env candidates refs body
+           in planQualifiedRecursiveWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates refs body
         SLocalRec definitions body ->
-          planQualifiedRecursiveUsing
+          planQualifiedRecursiveWithKinds outerTypeScope
             directLocal
             inLocal
             []
@@ -4761,7 +5497,9 @@ planEvidenceBoundary directLocal inLocal slots site valueScopes ds infos owner e
 
 planQualifiedLambda = planQualifiedLambdaUsing False False
 
-planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates ref annotation body =
+planQualifiedLambdaUsing = planQualifiedLambdaWithKinds M.empty
+
+planQualifiedLambdaWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates ref annotation body =
   do
     translated <- case annotation of
       Nothing -> freshPure Nothing
@@ -4769,14 +5507,14 @@ planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env
         do
           ty2 <-
             if null existential
-              then freshLift (translateLocalScheme ds infos ty)
+              then freshLift (translateLocalSchemeIn ds infos outerTypeScope ty)
               else freshPure ty
           freshPure (Just (SAnnotation existential ty2))
     let classes = case annotation of
           Nothing -> []
           Just (SAnnotation _ ty) -> qualifiedClasses ty
     let scope = putQualified ref (QualifiedKnown ref classes) env
-    result <- planQualifiedUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body
+    result <- planQualifiedWithKinds outerTypeScope directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body
     qualifiedJoin
       ( case ref of
           LocalRef binder -> QualifiedLocalLambda binder translated (qualifiedExpression result)
@@ -4786,9 +5524,11 @@ planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env
 
 planSignedLet = planSignedLetUsing False False
 
-planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candidates ref rhs ty body = do
+planSignedLetUsing = planSignedLetWithKinds M.empty
+
+planSignedLetWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner env candidates ref rhs ty body = do
   left <-
-    planQualifiedUsing
+    planQualifiedWithKinds outerTypeScope
       directLocal
       inLocal
       site
@@ -4800,7 +5540,7 @@ planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candi
       (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates)
       (SSignature rhs (SAnnotation [] ty))
   right <-
-    planQualifiedUsing
+    planQualifiedWithKinds outerTypeScope
       directLocal
       inLocal
       site
@@ -4827,11 +5567,13 @@ qualifiedLocalLet binder value right = case right of
 
 planQualifiedLet = planQualifiedLetUsing False False False
 
-planQualifiedLetUsing directLocal rhsLocal bodyLocal site valueScopes ds infos owner env candidates ref rhs body =
+planQualifiedLetUsing = planQualifiedLetWithKinds M.empty
+
+planQualifiedLetWithKinds outerTypeScope directLocal rhsLocal bodyLocal site valueScopes ds infos owner env candidates ref rhs body =
   do
     frame <- qualifiedId
     left <-
-      planQualifiedUsing
+      planQualifiedWithKinds outerTypeScope
         directLocal
         rhsLocal
         site
@@ -4844,7 +5586,7 @@ planQualifiedLetUsing directLocal rhsLocal bodyLocal site valueScopes ds infos o
         rhs
     let explicit = sourceDeclaredClasses Nothing rhs
         continue binding =
-          planQualifiedUsing
+          planQualifiedWithKinds outerTypeScope
             directLocal
             bodyLocal
             site
@@ -4909,11 +5651,38 @@ planQualifiedSigned ::
   Fresh QualifiedResult
 planQualifiedSigned = planQualifiedSignedUsing False
 
-planQualifiedSignedUsing directLocal site valueScopes ds infos owner env available expression ty =
+planQualifiedSignedUsing ::
+  Bool ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Int ->
+  QualifiedEnv ->
+  WantedScope ->
+  SExpr ->
+  SType ->
+  Fresh QualifiedResult
+planQualifiedSignedUsing = planQualifiedSignedWithKinds M.empty
+
+planQualifiedSignedWithKinds ::
+  Map String Kind ->
+  Bool ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Int ->
+  QualifiedEnv ->
+  WantedScope ->
+  SExpr ->
+  SType ->
+  Fresh QualifiedResult
+planQualifiedSignedWithKinds outerTypeScope directLocal site valueScopes ds infos owner env available expression ty =
   case expression of
     -- Reset copied definition scope before installing its own explicit givens.
     SSourceDefinition body ->
-      planQualifiedSignedUsing
+      planQualifiedSignedWithKinds M.empty
         directLocal
         site
         valueScopes
@@ -4925,7 +5694,7 @@ planQualifiedSignedUsing directLocal site valueScopes ds infos owner env availab
         body
         ty
     SCallSite name location body ->
-      planQualifiedSignedUsing
+      planQualifiedSignedWithKinds outerTypeScope
         directLocal
         (Just (name, location))
         valueScopes
@@ -4937,8 +5706,9 @@ planQualifiedSignedUsing directLocal site valueScopes ds infos owner env availab
         body
         ty
     _ -> do
-      translated <- freshLift (translateLocalScheme ds infos ty)
-      let classes = qualifiedClasses ty
+      translated <- freshLift (translateLocalSchemeIn ds infos outerTypeScope ty)
+      let extendedKinds = K.extendTypeScope ds outerTypeScope translated
+          classes = qualifiedClasses ty
       names <- mapFreshStrict (\_ -> freshName "givenDictionary") classes
       let ordinary =
             filter
@@ -4955,7 +5725,7 @@ planQualifiedSignedUsing directLocal site valueScopes ds infos owner env availab
               env
               (zip classes names)
       frame <- qualifiedId
-      result <- planQualifiedUsing directLocal False site valueScopes ds infos frame scope local expression
+      result <- planQualifiedWithKinds extendedKinds directLocal False site valueScopes ds infos frame scope local expression
       build <- qualifiedFinish frame (Just owner) (ValueRegion (qualifiedNode (qualifiedExpression result)) (pendingBuild result))
       qualifiedMake (QualifiedChecked translated names local (qualifiedExpression result)) Q.Empty build
 
@@ -4973,7 +5743,9 @@ planQualifiedRecursive ::
   Fresh QualifiedResult
 planQualifiedRecursive = planQualifiedRecursiveUsing False False
 
-planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos owner env candidates definitions body =
+planQualifiedRecursiveUsing = planQualifiedRecursiveWithKinds M.empty
+
+planQualifiedRecursiveWithKinds outerTypeScope directLocal inLocal slots site valueScopes ds infos owner env candidates definitions body =
   do
     freshLift
       ( traverseEither
@@ -5026,7 +5798,7 @@ planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos 
               mapFreshStrict
                 ( \(n, node, rhs) -> do
                     result <-
-                      planQualifiedUsing
+                      planQualifiedWithKinds outerTypeScope
                         directLocal
                         rhsLocal
                         site
@@ -5061,9 +5833,9 @@ planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos 
           mapFreshStrict
             ( \(n, mode, rhs) -> case mode of
                 CheckRecursive (SAnnotation [] ty) -> do
-                  translated <- freshLift (translateLocalScheme ds infos ty)
+                  translated <- freshLift (translateLocalSchemeIn ds infos outerTypeScope ty)
                   result <-
-                    planQualifiedSignedUsing
+                    planQualifiedSignedWithKinds outerTypeScope
                       directLocal
                       site
                       (Dependency.nestedScopes valueScopes)
@@ -5096,7 +5868,7 @@ planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos 
                 )
                 definitions
             )
-        continuation <- planQualifiedUsing directLocal inLocal site valueScopes ds infos owner scope candidates body
+        continuation <- planQualifiedWithKinds outerTypeScope directLocal inLocal site valueScopes ds infos owner scope candidates body
         qualifiedMake
           (QualifiedRec slots ordered (qualifiedExpression continuation))
           (Q.RefNode (qualifiedNode (qualifiedExpression continuation)))
@@ -5887,6 +6659,19 @@ lowerExprInAtWithOwner = lowerExprUsing False
 
 lowerExprUsing = lowerExprUsingWithTypeScope M.empty
 
+lowerExprUsingWithTypeScope ::
+  Map String Kind ->
+  Bool ->
+  Bool ->
+  (V.Index Declaration -> Maybe (Bool, [Int])) ->
+  Maybe (String, SourceSpan) ->
+  Dependency.ValueScopes WantedScope ->
+  DataEnv ->
+  Map String Info ->
+  Map String (String, [String]) ->
+  WantedScope ->
+  SExpr ->
+  Fresh (SExpr, [(String, String)])
 lowerExprUsingWithTypeScope typeScope directLocal ordinaryOwners duplicates site valueScopes ds infos env candidates expression = do
   result <- prepareForLoweringWithTypeScope typeScope True directLocal duplicates site valueScopes ds infos env candidates expression
   case result of
@@ -5967,7 +6752,7 @@ prepareForLoweringWithTypeScope typeScope compact directLocal duplicates site va
           Right expression ->
             let start = owner + 1
                 env' = qualifiedEnvironmentWith duplicates valueScopes env
-             in case seq start (planAtCount directLocal False [] site valueScopes ds infos owner env' candidates expression start used) of
+             in case seq start (planAtCountWithKinds typeScope directLocal False [] site valueScopes ds infos owner env' candidates expression start used) of
                   Left err -> Left err
                   Right (result, rank, reserved) ->
                     let planned = qualifiedExpression result
@@ -6061,7 +6846,7 @@ lowerFunctionAt site valueScopes ds infos env candidates expression =
                 "an expression type signature"
                 env
                 function
-                (map (\(SPredicate c _) -> c) predicates)
+                (map predicateClassTag predicates)
     _ -> lowerExprAt site valueScopes ds infos env candidates expression
 
 -- Call-stack evidence is synthesized at each use, never generalized as a wanted.
@@ -6215,7 +7000,7 @@ lowerSignedBodySegmentsWithTypeScope outerTypeScope valueScopes ds infos availab
     -- Peel provenance before installing this definition's own explicit givens.
     SSourceDefinition body ->
       lowerSignedBodySegmentsWithTypeScope
-        outerTypeScope
+        M.empty
         valueScopes
         ds
         infos
@@ -6296,9 +7081,11 @@ closeWantsIn infos candidates wants expression =
           compareString
           ( concatMap
               ( \(n, c) ->
-                  case M.lookup compareString c infos of
-                    Nothing -> []
-                    Just (Info _ dict _ _ _) -> [(n, dict)]
+                  if eqString c quantifiedClassToken
+                    then [(n, quantifiedClassToken)]
+                    else case M.lookup compareString c infos of
+                      Nothing -> []
+                      Just (Info _ dict _ _ _) -> [(n, dict)]
               )
               wants
           )
@@ -6394,6 +7181,10 @@ instantiateMethod arguments root =
             drivePreds env frames count used forb revPreds remaining body =
               case remaining of
                 [] -> down env (IMQualBody (reverse revPreds) : frames) count used forb body
+                pred@(SQuantifiedPredicate _ _ _ _) : morePreds ->
+                  case runFreshState (instantiatePredicate env pred) count used of
+                    Left err -> Left err
+                    Right (p, count1, used1) -> drivePreds env frames count1 used1 forb (p : revPreds) morePreds body
                 SPredicate c ts : morePreds ->
                   case ts of
                     [] -> drivePreds env frames count used forb (SPredicate c [] : revPreds) morePreds body
@@ -6453,6 +7244,32 @@ instantiateMethod arguments root =
          in down arguments [] startCount startUsed forbidden0 root
     )
 
+instantiatePredicate :: Map String SType -> SPredicate -> Fresh SPredicate
+instantiatePredicate arguments pred =
+  case pred of
+    SPredicate c ts -> do
+      args <- mapFreshStrict (instantiateMethod arguments) ts
+      freshPure (SPredicate c args)
+    SQuantifiedPredicate vars ctx c ts -> do
+      let baseForbidden =
+            append
+              (concatMap typeNames (M.elems arguments))
+              (predicateTypeNames pred)
+          renameVars forbidden acc remaining = case remaining of
+            [] -> freshPure (reverse acc)
+            (v, mk) : more -> do
+              v' <- freshAvoid v forbidden
+              renameVars (v' : forbidden) ((v, v', mk) : acc) more
+      renamed <- renameVars baseForbidden [] vars
+      let innerArgs =
+            M.union
+              compareString
+              (M.fromList compareString (map (\(v, v', _) -> (v, STVar v')) renamed))
+              arguments
+      ctx' <- mapFreshStrict (instantiatePredicate innerArgs) ctx
+      ts' <- mapFreshStrict (instantiateMethod innerArgs) ts
+      freshPure (SQuantifiedPredicate (map (\(_, v', mk) -> (v', mk)) renamed) ctx' c ts')
+
 freshAvoid :: String -> [String] -> Fresh String
 freshAvoid prefix forbidden =
   let forbiddenSet = S.fromList compareString forbidden
@@ -6468,6 +7285,10 @@ freshAvoid prefix forbidden =
              in loop startCount startUsed
         )
 
+substitutePredicate :: String -> SType -> SPredicate -> SPredicate
+substitutePredicate name replacement =
+  Surface.substSPredUsing D.applyArrowSTypeArgs (M.singleton name replacement)
+
 data SubSTypeFrame
   = SubArrowLeft SType
   | SubArrowRight SType
@@ -6482,9 +7303,12 @@ data SubSTypeFrame
 -- Iterative, 2 MiB stack-safe `SType` variable substitution.
 substitute :: String -> SType -> SType -> SType
 substitute name replacement root =
-  let drivePreds frames revPreds remaining body =
+  let freeReplacement = S.fromList compareString (K.freeSTypeNamesInOrder replacement)
+      drivePreds frames revPreds remaining body =
         case remaining of
           [] -> down (SubQualBody (reverse revPreds) : frames) body
+          p@(SQuantifiedPredicate _ _ _ _) : morePreds ->
+            drivePreds frames (substitutePredicate name replacement p : revPreds) morePreds body
           SPredicate c ts : morePreds ->
             case ts of
               [] -> drivePreds frames (SPredicate c [] : revPreds) morePreds body
@@ -6493,7 +7317,10 @@ substitute name replacement root =
       down frames ty =
         case ty of
           STVar a -> up frames (if eqString name a then replacement else ty)
-          SForall flag a bound body -> down (SubForallBound flag a body : frames) bound
+          SForall flag a bound body ->
+            if not (eqString a name) && S.member compareString a freeReplacement
+              then up frames (Surface.substSTypeUsing D.applyArrowSTypeArgs (M.singleton name replacement) ty)
+              else down (SubForallBound flag a body : frames) bound
           SArrow a b -> down (SubArrowLeft b : frames) a
           STypeApp f a -> down (SubAppLeft a : frames) f
           SCon c types ->
