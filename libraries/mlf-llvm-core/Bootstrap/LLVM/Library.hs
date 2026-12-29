@@ -31,7 +31,9 @@ module Bootstrap.LLVM.Library
     emitClosedCrateLibraryWithImports,
     emitClosedCrateLibraryWithDirect,
     emitClosedCrateLibraryWithDirectAndFacts,
+    emitClosedCrateLibraryWithDirectAndFactsExporting,
     prepareClosedCrateLibraryWithDirectAndFacts,
+    prepareClosedCrateLibraryWithDirectAndFactsExporting,
     emitPreparedLibrary,
     emitCrateLibrary,
     emitCrateProgram,
@@ -536,36 +538,48 @@ liftProductTree next slotStart count lifted slots tree =
                   Just (next2, lifted2, slots2, IR.CApp (IR.CApp (IR.CCon "(,)") left') right')
           Nothing -> Nothing
 
-liftLogicalProduct :: Int -> Int -> IR.CoreExpr -> (Int, [(XName, IR.CoreExpr)], IR.CoreExpr, [(Int, XName)])
-liftLogicalProduct startId logicalCount expr = case unwindSpine [] expr of
+isPtrFrame :: SpineFrame -> Bool
+isPtrFrame frame = case frame of
+  FrameLet _ rep _ -> IR.eqRuntimeRep rep IR.RepPtr
+  FrameLetRec defs -> all (\(_, rep, _) -> IR.eqRuntimeRep rep IR.RepPtr) defs
+
+frameBinderIds :: [SpineFrame] -> IntSet
+frameBinderIds =
+  foldlStrict
+    ( \acc frame -> case frame of
+        FrameLet n _ _ -> IS.insert (Optimize.nameId n) acc
+        FrameLetRec defs -> foldlStrict (\s (n, _, _) -> IS.insert (Optimize.nameId n) s) acc defs
+    )
+    IS.empty
+
+liftLogicalProductParts ::
+  Int ->
+  Int ->
+  IR.CoreExpr ->
+  Maybe ([SpineFrame], [(XName, IR.CoreExpr)], IR.CoreExpr, [(Int, XName)])
+liftLogicalProductParts startId logicalCount expr = case unwindSpine [] expr of
   (frames, core) -> case matchPair2 core of
     Just (IR.CCon "()", tree) ->
       case liftProductTree startId 0 logicalCount [] [] tree of
-        Nothing -> (startId, [], expr, [])
-        Just (nextOut, liftedRev, slotsRev, tree') ->
+        Nothing -> Nothing
+        Just (_, liftedRev, slotsRev, tree') ->
           let pairCore = IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) tree'
-           in if null frames
-                then (nextOut, liftedRev, pairCore, reverse slotsRev)
-                else
-                  let withLifted = foldlStrict (\rest (n, rhs) -> IR.CLet n IR.RepPtr rhs rest) pairCore liftedRev
-                   in (nextOut, [], rewrapSpine frames withLifted, reverse slotsRev)
-    _ -> (startId, [], expr, [])
+           in Just (frames, liftedRev, pairCore, reverse slotsRev)
+    _ -> Nothing
 
-replaceFrameLet ::
+findFrameLet ::
   XName ->
-  (IR.CoreExpr -> (IR.CoreExpr, [(Int, XName)])) ->
   [SpineFrame] ->
   [SpineFrame] ->
-  Maybe ([SpineFrame], [(Int, XName)])
-replaceFrameLet target transform seen pending = case pending of
+  Maybe ([SpineFrame], IR.RuntimeRep, IR.CoreExpr, [SpineFrame])
+findFrameLet target seen pending = case pending of
   [] -> Nothing
   frame : rest -> case frame of
     FrameLet n rep rhs ->
       if Optimize.eqName n target
-        then case transform rhs of
-          (rhs', slots) -> Just (append (reverse seen) (FrameLet n rep rhs' : rest), slots)
-        else replaceFrameLet target transform (frame : seen) rest
-    _ -> replaceFrameLet target transform (frame : seen) rest
+        then Just (seen, rep, rhs, rest)
+        else findFrameLet target (frame : seen) rest
+    _ -> findFrameLet target (frame : seen) rest
 
 liftExportLeaves :: Int -> Bool -> IR.CoreExpr -> (IR.CoreExpr, [(Int, XName)])
 liftExportLeaves logicalCount hasOuterFactory body =
@@ -573,22 +587,57 @@ liftExportLeaves logicalCount hasOuterFactory body =
     then (body, [])
     else
       let startId = NE.maxCoreNameId body + 1
-          applyLogical expr = case liftLogicalProduct startId logicalCount expr of
-            (_, liftedRev, expr', slots) ->
-              (foldlStrict (\rest (n, rhs) -> IR.CLet n IR.RepPtr rhs rest) expr' liftedRev, slots)
+          wrapLifted core liftedRev =
+            foldlStrict (\rest (n, rhs) -> IR.CLet n IR.RepPtr rhs rest) core liftedRev
+          applyTop expr = case liftLogicalProductParts startId logicalCount expr of
+            Nothing -> (expr, [])
+            Just (frames, liftedRev, pairCore, slots) ->
+              if null liftedRev
+                then (expr, slots)
+                else (rewrapSpine frames (wrapLifted pairCore liftedRev), slots)
        in if not hasOuterFactory
-            then applyLogical body
+            then applyTop body
             else case unwindSpine [] body of
               (outerFrames, outerCore) -> case matchPair2 outerCore of
                 Just (IR.CCon "()", inner) -> case inner of
-                  IR.CVar factoryName -> case replaceFrameLet factoryName applyLogical [] outerFrames of
+                  IR.CVar factoryName -> case findFrameLet factoryName [] outerFrames of
                     Nothing -> (body, [])
-                    Just (frames', slots) -> (rewrapSpine frames' outerCore, slots)
-                  _ -> case liftLogicalProduct startId logicalCount inner of
-                    (_, liftedRev, inner', slots) ->
-                      let wrappedOuter = IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) inner'
-                          withLifted = foldlStrict (\rest (n, rhs) -> IR.CLet n IR.RepPtr rhs rest) wrappedOuter liftedRev
-                       in (rewrapSpine outerFrames withLifted, slots)
+                    Just (seen, rep, rhs, rest) -> case liftLogicalProductParts startId logicalCount rhs of
+                      Nothing -> (body, [])
+                      Just (innerFrames, liftedRev, pairCore, slots) ->
+                        if null liftedRev
+                          then (body, slots)
+                          else
+                            let afterFac = rewrapSpine (reverse seen) outerCore
+                                canHoist =
+                                  IR.eqRuntimeRep rep IR.RepPtr
+                                    && ( null innerFrames
+                                           || ( all isPtrFrame innerFrames
+                                                  && let innerIds = frameBinderIds innerFrames
+                                                         afterFree = Optimize.free afterFac
+                                                      in all (\v -> not (IS.member (Optimize.nameId v) innerIds)) (S.toList afterFree)
+                                              )
+                                       )
+                             in if canHoist
+                                  then
+                                    let withFac = IR.CLet factoryName rep pairCore afterFac
+                                        withLifted = wrapLifted withFac liftedRev
+                                        withInner = rewrapSpine innerFrames withLifted
+                                     in (rewrapSpine rest withInner, slots)
+                                  else (body, [])
+                  _ -> case liftLogicalProductParts startId logicalCount inner of
+                    Nothing -> (body, [])
+                    Just (innerFrames, liftedRev, pairCore, slots) ->
+                      if null liftedRev
+                        then (body, slots)
+                        else
+                          if null innerFrames || all isPtrFrame innerFrames
+                            then
+                              let wrappedOuter = IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) pairCore
+                                  withLifted = wrapLifted wrappedOuter liftedRev
+                                  withInner = rewrapSpine innerFrames withLifted
+                               in (rewrapSpine outerFrames withInner, slots)
+                            else (body, [])
                 _ -> (body, [])
 
 -- The certificate keeps the checked body, its layout and its actual census together.
@@ -722,8 +771,23 @@ emitClosedCrateLibraryWithDirectAndFacts ::
   IntMap Build.DirectWorker ->
   ClosedCrate ->
   Either String ([String], [Codegen.DirectWorkerExport], Set String)
-emitClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer direct closed = do
-  prepared <- prepareClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer direct closed
+emitClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer direct closed =
+  emitClosedCrateLibraryWithDirectAndFactsExporting strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer True direct closed
+
+emitClosedCrateLibraryWithDirectAndFactsExporting ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  IntMap String ->
+  [(String, Int)] ->
+  Int ->
+  Int ->
+  Bool ->
+  Bool ->
+  IntMap Build.DirectWorker ->
+  ClosedCrate ->
+  Either String ([String], [Codegen.DirectWorkerExport], Set String)
+emitClosedCrateLibraryWithDirectAndFactsExporting strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer exportDirect direct closed = do
+  prepared <- prepareClosedCrateLibraryWithDirectAndFactsExporting strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer exportDirect direct closed
   emitPreparedLibrary prepared
 
 prepareClosedCrateLibraryWithDirectAndFacts ::
@@ -737,7 +801,22 @@ prepareClosedCrateLibraryWithDirectAndFacts ::
   IntMap Build.DirectWorker ->
   ClosedCrate ->
   Either String Native.PreparedNativeUnit
-prepareClosedCrateLibraryWithDirectAndFacts
+prepareClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer direct closed =
+  prepareClosedCrateLibraryWithDirectAndFactsExporting strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer True direct closed
+
+prepareClosedCrateLibraryWithDirectAndFactsExporting ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  IntMap String ->
+  [(String, Int)] ->
+  Int ->
+  Int ->
+  Bool ->
+  Bool ->
+  IntMap Build.DirectWorker ->
+  ClosedCrate ->
+  Either String Native.PreparedNativeUnit
+prepareClosedCrateLibraryWithDirectAndFactsExporting
   strictRows
   newtypeRows
   importKeys
@@ -745,6 +824,7 @@ prepareClosedCrateLibraryWithDirectAndFacts
   importCount
   logicalExportCount
   hasOuterFactory
+  exportDirectWorkers
   directByImport
   (ClosedCrate layout checked names) = do
     case layout of
@@ -787,7 +867,7 @@ prepareClosedCrateLibraryWithDirectAndFacts
         (importNames, rawBody) <- stripOuterAbs importCount unwrapped
         let lifted = liftExportLeaves logicalExportCount hasOuterFactory rawBody
             body = fst lifted
-            exportSlots = snd lifted
+            exportSlots = if exportDirectWorkers then snd lifted else []
             effectivePaths = if importCount <= 0 then paths else [(0, [])]
             live = if importCount <= 0 then S.empty else Optimize.free body
             indexed = zip (range 0 (importCount - 1)) importNames

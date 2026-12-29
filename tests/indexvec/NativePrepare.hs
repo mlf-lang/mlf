@@ -10,6 +10,7 @@ import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as C
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Demand as D
 import qualified Bootstrap.LLVM.Library as Lib
 import qualified Bootstrap.LLVM.ScalarHint as SH
@@ -52,6 +53,7 @@ import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as Std
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
+import Control.Exception (SomeException, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.List (isInfixOf)
 import qualified MLF.Host.Base as H
@@ -321,6 +323,7 @@ run = do
   checkWaveB1Invariants
   checkWaveB2aInvariants
   checkWaveB2bShrinkWrap
+  checkIsolatedLeafLift
 
 -- An executable direct import can have no local boxed closure at all.
 -- Lowering a delayed unary application must still call its static target
@@ -4670,3 +4673,488 @@ checkWaveB2bShrinkWrap = do
       "PR-B3b-1 P1-4: Outer12 lazy wrapper over declared-! Inner12 lowers safely to valid NCG object"
       (case indObj12 of N.NativeObject _ _ _ -> True)
     pure ()
+
+-- Under isolated boxed/3 emission, internal export-leaf lifting still runs so
+-- anonymous multi-argument exported lambdas become named local workers (with
+-- shared-root hoisting), while direct-worker ABI export slots remain empty on
+-- both the NCG and LLVM backends.
+checkIsolatedLeafLift :: IO ()
+checkIsolatedLeafLift = do
+  let int = T.XCon "Int" []
+      fn1 = T.XArrow int int
+      fn5 = T.XArrow int (T.XArrow int (T.XArrow int (T.XArrow int (T.XArrow int int))))
+      add left right = T.XApp (T.XApp (T.XPrimitive T.PAddInt []) left) right
+      sha ch = H.literal (replicate 64 ch)
+      prefix ch = "mlf_crate_" ++ replicate 64 ch
+      g = T.XName 1 "g"
+      bias = T.XName 2 "bias"
+      a = T.XName 3 "a"
+      b = T.XName 4 "b"
+      c = T.XName 5 "c"
+      d = T.XName 6 "d"
+      e = T.XName 7 "e"
+      f = T.XName 8 "combine5"
+      fac = T.XName 9 "factory"
+      sum5 base =
+        T.XAbs
+          a
+          int
+          ( T.XAbs
+              b
+              int
+              ( T.XAbs
+                  c
+                  int
+                  ( T.XAbs
+                      d
+                      int
+                      ( T.XAbs
+                          e
+                          int
+                          (add (add (add (add (add base (T.XVarTerm a)) (T.XVarTerm b)) (T.XVarTerm c)) (T.XVarTerm d)) (T.XVarTerm e))
+                      )
+                  )
+              )
+          )
+      verifyCase label importCount hasOuter importKeys closed expectedPrefix expectSharedRoot expectCompatDirect = do
+        -- Control: logicalExportCount = 0 reproduces the unlifted bug (0 local workers).
+        unliftedPlan <-
+          checked
+            (Lib.prepareClosedCrateLibraryWithDirectAndFactsExporting [] [] importKeys [] importCount 0 hasOuter False IM.empty closed)
+        W.WorkerPlan _ unliftedWorkers _ _ _ unliftedMeta unliftedWrappers <- checked (W.plan unliftedPlan)
+        unliftedLlvm <-
+          checked
+            (Lib.emitClosedCrateLibraryWithDirectAndFactsExporting [] [] importKeys [] importCount 0 hasOuter False IM.empty closed)
+        let (unliftedText, unliftedLlvmExports, _) = contract unliftedLlvm
+        assert
+          (label ++ ": logicalExportCount=0 leaves anonymous multi-arg export unlifted")
+          ( M.null unliftedWorkers
+              && null unliftedMeta
+              && null unliftedWrappers
+              && null unliftedLlvmExports
+              && not ("@mlf.worker." `isInfixOf` unliftedText)
+          )
+
+        -- Isolated fix: lift logical export leaves (count=1), suppress direct worker ABI (False).
+        isoPlan <-
+          checked
+            (Lib.prepareClosedCrateLibraryWithDirectAndFactsExporting [] [] importKeys [] importCount 1 hasOuter False IM.empty closed)
+        case isoPlan of
+          N.PreparedNativeUnit _ (N.LibraryEntry sym _ _ _ _ slots) ->
+            assert
+              (label ++ ": isolated plan keeps crate prefix and empty direct-export slots")
+              (H.unpack sym == expectedPrefix && null slots)
+          _ -> fail (label ++ ": expected LibraryEntry")
+        W.WorkerPlan _ isoWorkers _ _ isoRoots isoMeta isoWrappers <- checked (W.plan isoPlan)
+        let workerList = map snd (M.toList isoWorkers)
+        assert
+          (label ++ ": NCG lifts anonymous 5-arg export leaf into local worker with shared-root hoisting and zero direct exports")
+          ( null isoMeta
+              && null isoWrappers
+              && (not expectSharedRoot || IM.size isoRoots == 1)
+              && any (\wf -> length (A.parameters wf) == 5 && null (A.captures wf)) workerList
+          )
+        isoObj <- checked =<< NCG.emitObject isoPlan
+        case isoObj of
+          N.NativeObject _ exportedDirect usedDirect ->
+            assert
+              (label ++ ": NCG object reports zero direct exports and references")
+              (null exportedDirect && null usedDirect)
+        isoLlvm <-
+          checked
+            (Lib.emitClosedCrateLibraryWithDirectAndFactsExporting [] [] importKeys [] importCount 1 hasOuter False IM.empty closed)
+        isoLlvmReplay <- checked (Lib.emitPreparedLibrary isoPlan)
+        let (isoText, isoLlvmExports, isoLlvmRefs) = contract isoLlvm
+            privateWorkerLines =
+              filter (\ln -> "define private " `isInfixOf` ln && "@mlf.worker." `isInfixOf` ln) (lines isoText)
+        assert
+          (label ++ ": LLVM lifts local worker as define private @mlf.worker.* without direct ABI symbol and agrees with prepared unit")
+          ( null isoLlvmExports
+              && null isoLlvmRefs
+              && contract isoLlvmReplay == (isoText, isoLlvmExports, isoLlvmRefs)
+              && not (null privateWorkerLines)
+              && not ((expectedPrefix ++ "_w_") `isInfixOf` isoText)
+          )
+
+        -- Backward-compatible public API retains original direct-worker candidate slots and publication.
+        compatPlan <-
+          checked
+            (Lib.prepareClosedCrateLibraryWithDirectAndFacts [] [] importKeys [] importCount 1 hasOuter IM.empty closed)
+        case compatPlan of
+          N.PreparedNativeUnit _ (N.LibraryEntry _ _ _ _ _ compatSlots) ->
+            assert (label ++ ": legacy API retains direct-export candidate slot") (length compatSlots == 1)
+          _ -> fail (label ++ ": expected LibraryEntry from legacy API")
+        W.WorkerPlan _ _ _ _ _ compatMeta compatWrappers <- checked (W.plan compatPlan)
+        (_, compatLlvmExports, _) <-
+          checked
+            (Lib.emitClosedCrateLibraryWithDirectAndFacts [] [] importKeys [] importCount 1 hasOuter IM.empty closed)
+        let expectedDirectCount = if expectCompatDirect then 1 else 0
+        assert
+          (label ++ ": legacy API signature preserves direct-worker publication")
+          ( length compatMeta == expectedDirectCount
+              && length compatWrappers == expectedDirectCount
+              && length compatLlvmExports == expectedDirectCount
+          )
+
+  -- Case 1: zero-import library (hasOuterFactory = True).
+  zeroLayout <- checked (Lib.prepareLayout (sha 'e') [("E.combine5", "combine5", fn5)] [])
+  zeroInner <- checked (Lib.exportProduct zeroLayout (M.singleton "E.combine5" (f, fn5)))
+  let zeroBody = T.XLet f (sum5 (T.XIntTerm 10)) zeroInner
+      zeroFacTy = Lib.exportProductType zeroLayout
+  zeroOuterLayout <- checked (Lib.prepareLayout (sha 'e') [("E.factory", "factory", zeroFacTy)] [])
+  zeroOuter <- checked (Lib.exportProduct zeroOuterLayout (M.singleton "E.factory" (fac, zeroFacTy)))
+  zeroChecked <- checked (Checked.check (T.XLet fac zeroBody zeroOuter))
+  zeroClosed <- checked (Lib.closeCrateTypes zeroOuterLayout zeroChecked)
+  verifyCase "zero-import isolated leaf lift" 0 True IM.empty zeroClosed (prefix 'e') False True
+
+  -- Case 1b: zero-import wide 64-leaf named factory WITH pre-binding bias
+  -- (verifying P0-1: both pre-binding and all 64 lifted leaves hoist onto the
+  -- top-level CLet spine ahead of fac so fac's RHS is a pure static product
+  -- and Core.peel + Workers.sharedRoots handle all layers in O(1) stack).
+  let fn2 = T.XArrow int (T.XArrow int int)
+      fn3 = T.XArrow int (T.XArrow int (T.XArrow int int))
+      leafCount = 64 :: Int
+      zeroLoop = T.XName 40 "loop"
+      zeroLoopArg = T.XName 41 "n"
+      zeroBias = T.XName 42 "zero_bias"
+      zeroFac = T.XName 43 "zero_factory"
+      zeroLoopRhs =
+        T.XAbs
+          zeroLoopArg
+          int
+          ( T.XApp
+              ( T.XApp
+                  (T.XApp (T.XPrimitive T.PIfThenElse [int]) (T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm zeroLoopArg)) (T.XIntTerm 0)))
+                  (T.XIntTerm 10)
+              )
+              (add (T.XIntTerm 1) (T.XApp (T.XVarTerm zeroLoop) (T.XApp (T.XApp (T.XPrimitive T.PSubInt []) (T.XVarTerm zeroLoopArg)) (T.XIntTerm 1))))
+          )
+      mkZeroLeafSpec i =
+        (H.literal ("Z.f" ++ show i), H.literal ("zf" ++ show i), fn2)
+      mkZeroLeafBind i =
+        let baseId = fromIntegral (600 + i * 4)
+            fnName = T.XName baseId (H.literal ("zf" ++ show i))
+            x = T.XName (baseId + 1) "x"
+            y = T.XName (baseId + 2) "y"
+            rhs = T.XAbs x int (T.XAbs y int (add (add (T.XVarTerm x) (T.XVarTerm y)) (add (T.XIntTerm (fromIntegral i)) (T.XVarTerm zeroBias))))
+         in (H.literal ("Z.f" ++ show i), fnName, rhs)
+      zeroLeafSpecs = map mkZeroLeafSpec [0 .. leafCount - 1]
+      zeroLeafBinds = map mkZeroLeafBind [0 .. leafCount - 1]
+  zeroWideLayout <- checked (Lib.prepareLayout (sha 'd') zeroLeafSpecs [])
+  let zeroWideMap =
+        foldl
+          (\acc (k, n, _) -> M.insert H.v_compareString k (n, fn2) acc)
+          M.empty
+          zeroLeafBinds
+  zeroWideInner <- checked (Lib.exportProduct zeroWideLayout zeroWideMap)
+  let zeroWideWithLeaves = foldr (\(_, n, rhs) rest -> T.XLet n rhs rest) zeroWideInner zeroLeafBinds
+      zeroWideFacBody =
+        T.XLetRec
+          [(zeroLoop, fn1, zeroLoopRhs)]
+          (T.XLet zeroBias (T.XApp (T.XVarTerm zeroLoop) (T.XIntTerm 5)) zeroWideWithLeaves)
+      zeroWideFacTy = Lib.exportProductType zeroWideLayout
+  zeroWideOuterLayout <- checked (Lib.prepareLayout (sha 'd') [("Z.factory", "factory", zeroWideFacTy)] [])
+  zeroWideOuter <- checked (Lib.exportProduct zeroWideOuterLayout (M.singleton "Z.factory" (zeroFac, zeroWideFacTy)))
+  zeroWideChecked <- checked (Checked.check (T.XLet zeroFac zeroWideFacBody zeroWideOuter))
+  zeroWideClosed <- checked (Lib.closeCrateTypes zeroWideOuterLayout zeroWideChecked)
+  zeroWideIsoPlan <-
+    checked
+      (Lib.prepareClosedCrateLibraryWithDirectAndFactsExporting [] [] IM.empty [] 0 (fromIntegral leafCount) True False IM.empty zeroWideClosed)
+  let topSpineHasNoNestedLetRhs expr =
+        let go liftedCnt e = case e of
+              IR.CLet _ _ rhs rest ->
+                let isNestedLet = case rhs of
+                      IR.CLet {} -> True
+                      IR.CLetRec {} -> True
+                      _ -> False
+                    liftedCnt' = case rhs of
+                      IR.CLam {} -> liftedCnt + 1
+                      _ -> liftedCnt
+                 in not isNestedLet && go liftedCnt' rest
+              IR.CLetRec _ rest -> go liftedCnt rest
+              _ -> liftedCnt >= leafCount
+         in go (0 :: Int) expr
+  case zeroWideIsoPlan of
+    N.PreparedNativeUnit (N.NativeBody liftedTerm _ _ _ _ _) (N.LibraryEntry sym _ _ _ _ slots) ->
+      assert
+        "zero-import 64-leaf named factory hoists pre-bindings and lifted leaves to top-level spine with zero nested CLet inside fac RHS"
+        (H.unpack sym == prefix 'd' && null slots && topSpineHasNoNestedLetRhs liftedTerm)
+    _ -> fail "zero-import 64-leaf named factory: expected LibraryEntry"
+  W.WorkerPlan _ zeroWideWorkers _ _ zeroWideRoots zeroWideMeta zeroWideWrappers <- checked (W.plan zeroWideIsoPlan)
+  let zeroWideTwoArg = filter (\wf -> length (A.parameters wf) == 2 && null (A.captures wf)) (map snd (M.toList zeroWideWorkers))
+  assert
+    "zero-import 64-leaf named factory lifts all 64 2-arg capture-free workers with shared-root bias and zero direct exports"
+    ( length zeroWideTwoArg == leafCount
+        && IM.size zeroWideRoots == 1
+        && null zeroWideMeta
+        && null zeroWideWrappers
+    )
+  zeroWideObj <- checked =<< NCG.emitObject zeroWideIsoPlan
+  case zeroWideObj of
+    N.NativeObject _ exportedDirect usedDirect ->
+      assert
+        "zero-import 64-leaf NCG object reports zero direct exports and references"
+        (null exportedDirect && null usedDirect)
+  zeroWideLlvm <-
+    checked
+      (Lib.emitClosedCrateLibraryWithDirectAndFactsExporting [] [] IM.empty [] 0 (fromIntegral leafCount) True False IM.empty zeroWideClosed)
+  zeroWideLlvmReplay <- checked (Lib.emitPreparedLibrary zeroWideIsoPlan)
+  let (zeroWideText, zeroWideExports, zeroWideRefs) = contract zeroWideLlvm
+      zeroWidePrivLines =
+        filter (\ln -> "define private " `isInfixOf` ln && "@mlf.worker." `isInfixOf` ln) (lines zeroWideText)
+  assert
+    "zero-import 64-leaf LLVM emits private local workers without direct ABI symbols and matches prepared unit"
+    ( null zeroWideExports
+        && null zeroWideRefs
+        && contract zeroWideLlvmReplay == (zeroWideText, zeroWideExports, zeroWideRefs)
+        && length zeroWidePrivLines >= leafCount
+        && not ((prefix 'd' ++ "_w_") `isInfixOf` zeroWideText)
+    )
+
+  -- Case 2: imported-factory library (hasOuterFactory = False, importCount = 1) with outer-spine capture.
+  impLayout <- checked (Lib.prepareLayout (sha 'f') [("F.combine5", "combine5", fn5)] [])
+  impInner <- checked (Lib.exportProduct impLayout (M.singleton "F.combine5" (f, fn5)))
+  let impFacTy = T.XArrow fn1 (Lib.exportProductType impLayout)
+      impFacBody = T.XAbs g fn1 (T.XLet bias (T.XApp (T.XVarTerm g) (T.XIntTerm 100)) (T.XLet f (sum5 (T.XVarTerm bias)) impInner))
+  impOuterLayout <- checked (Lib.prepareLayout (sha 'f') [("F.factory", "factory", impFacTy)] [])
+  impOuter <- checked (Lib.exportProduct impOuterLayout (M.singleton "F.factory" (fac, impFacTy)))
+  impChecked <- checked (Checked.check (T.XLet fac impFacBody impOuter))
+  impClosed <- checked (Lib.closeCrateTypes impOuterLayout impChecked)
+  verifyCase "imported-factory isolated leaf lift" 1 False (IM.singleton 0 "A.g") impClosed (prefix 'f') True False
+
+  -- Case 3: wide multi-leaf imported-factory isolated library (64 single-use
+  -- anonymous exported lambdas sharing an outer-spine capture).
+  let g3 = T.XName 1 "g3"
+      wideBias = T.XName 2 "bias"
+      wideFac = T.XName 3 "factory"
+      mkLeafSpec i =
+        let key = H.literal ("W.f" ++ show i)
+            hint = H.literal ("f" ++ show i)
+         in (key, hint, fn2)
+      mkLeafBind i =
+        let baseId = fromIntegral (100 + i * 4)
+            fnName = T.XName baseId (H.literal ("f" ++ show i))
+            x = T.XName (baseId + 1) "x"
+            y = T.XName (baseId + 2) "y"
+            callG3 = T.XApp (T.XApp (T.XApp (T.XVarTerm g3) (T.XVarTerm y)) (T.XIntTerm (fromIntegral i))) (T.XVarTerm x)
+            rhs = T.XAbs x int (T.XAbs y int (add callG3 (T.XVarTerm wideBias)))
+         in (H.literal ("W.f" ++ show i), fnName, rhs)
+      leafSpecs = map mkLeafSpec [0 .. leafCount - 1]
+      leafBinds = map mkLeafBind [0 .. leafCount - 1]
+  wideLayout <- checked (Lib.prepareLayout (sha 'c') leafSpecs [])
+  let wideMap =
+        foldl
+          (\acc (k, n, _) -> M.insert H.v_compareString k (n, fn2) acc)
+          M.empty
+          leafBinds
+  wideInner <- checked (Lib.exportProduct wideLayout wideMap)
+  let wideWithLeaves = foldr (\(_, n, rhs) rest -> T.XLet n rhs rest) wideInner leafBinds
+      wideBiasRhs = T.XApp (T.XApp (T.XApp (T.XVarTerm g3) (T.XIntTerm 1)) (T.XIntTerm 2)) (T.XIntTerm 3)
+      wideFacTy = T.XArrow fn3 (Lib.exportProductType wideLayout)
+      wideFacBody = T.XAbs g3 fn3 (T.XLet wideBias wideBiasRhs wideWithLeaves)
+  wideOuterLayout <- checked (Lib.prepareLayout (sha 'c') [("W.factory", "factory", wideFacTy)] [])
+  wideOuter <- checked (Lib.exportProduct wideOuterLayout (M.singleton "W.factory" (wideFac, wideFacTy)))
+  wideChecked <- checked (Checked.check (T.XLet wideFac wideFacBody wideOuter))
+  wideClosed <- checked (Lib.closeCrateTypes wideOuterLayout wideChecked)
+  wideUnliftedPlan <-
+    checked
+      (Lib.prepareClosedCrateLibraryWithDirectAndFactsExporting [] [] (IM.singleton 0 "A.g3") [] 1 0 False False IM.empty wideClosed)
+  W.WorkerPlan _ wideUnliftedWorkers _ _ _ wideUnliftedMeta wideUnliftedWrappers <- checked (W.plan wideUnliftedPlan)
+  wideUnliftedLlvm <-
+    checked
+      (Lib.emitClosedCrateLibraryWithDirectAndFactsExporting [] [] (IM.singleton 0 "A.g3") [] 1 0 False False IM.empty wideClosed)
+  let (wideUnliftedText, wideUnliftedExports, _) = contract wideUnliftedLlvm
+  assert
+    "wide 64-leaf isolated control (logicalExportCount=0): leaves all anonymous exports unlifted"
+    ( M.null wideUnliftedWorkers
+        && null wideUnliftedMeta
+        && null wideUnliftedWrappers
+        && null wideUnliftedExports
+        && not ("@mlf.worker." `isInfixOf` wideUnliftedText)
+    )
+  wideIsoPlan <-
+    checked
+      (Lib.prepareClosedCrateLibraryWithDirectAndFactsExporting [] [] (IM.singleton 0 "A.g3") [] 1 (fromIntegral leafCount) False False IM.empty wideClosed)
+  case wideIsoPlan of
+    N.PreparedNativeUnit _ (N.LibraryEntry sym _ _ _ _ slots) ->
+      assert
+        "wide 64-leaf isolated plan keeps prefix and empty direct-export slots"
+        (H.unpack sym == prefix 'c' && null slots)
+    _ -> fail "wide 64-leaf isolated plan: expected LibraryEntry"
+  W.WorkerPlan _ wideIsoWorkers _ _ wideIsoRoots wideIsoMeta wideIsoWrappers <- checked (W.plan wideIsoPlan)
+  let wideWorkerList = map snd (M.toList wideIsoWorkers)
+  assert
+    "wide 64-leaf isolated NCG lifts all 64 leaves into 2-arg capture-free local workers with shared-root hoisting"
+    ( M.size wideIsoWorkers == fromIntegral leafCount
+        && null wideIsoMeta
+        && null wideIsoWrappers
+        && IM.size wideIsoRoots == 1
+        && all (\wf -> length (A.parameters wf) == 2 && null (A.captures wf)) wideWorkerList
+    )
+  wideIsoObj <- checked =<< NCG.emitObject wideIsoPlan
+  case wideIsoObj of
+    N.NativeObject _ exportedDirect usedDirect ->
+      assert
+        "wide 64-leaf isolated NCG object reports zero direct exports and references"
+        (null exportedDirect && null usedDirect)
+  wideIsoLlvm <-
+    checked
+      (Lib.emitClosedCrateLibraryWithDirectAndFactsExporting [] [] (IM.singleton 0 "A.g3") [] 1 (fromIntegral leafCount) False False IM.empty wideClosed)
+  wideIsoLlvmReplay <- checked (Lib.emitPreparedLibrary wideIsoPlan)
+  let (wideIsoText, wideIsoLlvmExports, wideIsoLlvmRefs) = contract wideIsoLlvm
+      widePrivateWorkerLines =
+        filter (\ln -> "define private " `isInfixOf` ln && "@mlf.worker." `isInfixOf` ln) (lines wideIsoText)
+  assert
+    "wide 64-leaf isolated LLVM emits 64 define private @mlf.worker.* definitions with zero direct ABI symbols"
+    ( null wideIsoLlvmExports
+        && null wideIsoLlvmRefs
+        && contract wideIsoLlvmReplay == (wideIsoText, wideIsoLlvmExports, wideIsoLlvmRefs)
+        && length widePrivateWorkerLines == leafCount
+        && not ((prefix 'c' ++ "_w_") `isInfixOf` wideIsoText)
+    )
+
+  -- Case 4: deep top-level CLet/CLetRec spine regression proving O(1)-stack
+  -- Core.optimizeCore (including innermost CCase(CVar) fusion) and
+  -- A.letBodyDemandsWith across 4,096 bindings.
+  let spineDepth = 4096 :: Int
+      lastName = T.XName (fromIntegral spineDepth) "last_val"
+      outerFree = T.XName 90000 "outer_arg"
+      wrapSpine tailExpr =
+        foldl
+          ( \acc i ->
+              let fnName = T.XName (fromIntegral i) (H.literal ("leaf_" ++ show i))
+                  argName = T.XName (fromIntegral (50000 + i)) "p"
+               in IR.CLet fnName IR.RepPtr (IR.CLam argName IR.RepPtr (IR.CVar argName)) acc
+          )
+          tailExpr
+          [spineDepth - 1, spineDepth - 2 .. 1]
+      deepCaseTail =
+        IR.CLet
+          lastName
+          IR.RepPtr
+          (IR.CCon "True")
+          ( IR.CCase
+              (IR.CVar lastName)
+              T.Nothing
+              IR.RepPtr
+              [ IR.CoreAlt (T.XConstructorPattern "True" []) (IR.CVar outerFree),
+                IR.CoreAlt (T.XConstructorPattern "False" []) (IR.CInt 0)
+              ]
+          )
+      recDefs =
+        map
+          ( \i ->
+              let fnName = T.XName (fromIntegral (20000 + i)) (H.literal ("rec_" ++ show i))
+                  argName = T.XName (fromIntegral (30000 + i)) "q"
+               in (fnName, IR.RepPtr, IR.CLam argName IR.RepPtr (IR.CVar argName))
+          )
+          [1 :: Int .. 512]
+      deepWithRec = IR.CLetRec recDefs (wrapSpine deepCaseTail)
+      optDeep = Core.optimizeCore IS.empty deepWithRec
+      countTopLets expr =
+        let go n e = case e of
+              IR.CLet _ _ _ b -> go (n + 1) b
+              IR.CLetRec ds b -> go (n + length ds) b
+              _ -> (n, e)
+         in go (0 :: Int) expr
+      (optCount, optTail) = countTopLets optDeep
+  assert
+    "deep 4096-CLet + 512-CLetRec spine optimizes in O(1) stack and fuses innermost known CCase(CVar)"
+    ( optCount == (spineDepth - 1) + 512
+        && case optTail of
+          IR.CVar v -> IR.xNameId v == IR.xNameId outerFree
+          _ -> False
+    )
+  let deepDemandTail =
+        IR.CLet
+          lastName
+          IR.RepPtr
+          (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar outerFree)) (IR.CInt 2))
+          (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar lastName)) (IR.CInt 1))
+      A.LetDemands deepDemand _ = A.letBodyDemands M.empty (wrapSpine deepDemandTail)
+  assert
+    "deep 4096-CLet spine computes letBodyDemandsWith in O(1) stack with exact free demand"
+    (map IR.xNameId (A.demandNames deepDemand) == [IR.xNameId outerFree])
+
+  -- Case 5: P0-2 W.plan / sharedRoots deep 4,096-CLet spine with shared capture.
+  let rootCap = T.XName 95000 "shared_bias"
+      deepSharedWorkers =
+        foldl
+          ( \acc i ->
+              let fnName = T.XName (fromIntegral i) (H.literal ("w_" ++ show i))
+                  argName = T.XName (fromIntegral (60000 + i)) "x"
+               in IR.CLet fnName IR.RepPtr (IR.CLam argName IR.RepPtr (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar argName)) (IR.CVar rootCap))) acc
+          )
+          (IR.CCon "()")
+          [spineDepth, spineDepth - 1 .. 1]
+      deepSharedTerm =
+        IR.CLet
+          rootCap
+          IR.RepPtr
+          (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar outerFree)) (IR.CInt 7))
+          deepSharedWorkers
+      deepSharedBindings = N.NativeBindings (IM.singleton (IR.xNameId outerFree) 0) IM.empty IM.empty IM.empty
+      deepSharedBody = N.prepareBody deepSharedTerm M.empty [] WW.emptyCodegenFacts deepSharedBindings
+      deepSharedUnit = N.PreparedNativeUnit deepSharedBody (N.LibraryEntry (H.literal (prefix '9')) 1 1 [0] [(0, [])] [])
+  W.WorkerPlan _ deepSharedFs _ _ deepSharedRoots deepSharedMeta deepSharedWrappers <- checked (W.plan deepSharedUnit)
+  assert
+    "deep 4096-CLet W.plan/sharedRoots strictly collects shared root without lazy IntSet chain"
+    ( M.size deepSharedFs == fromIntegral spineDepth
+        && IM.size deepSharedRoots == 1
+        && null deepSharedMeta
+        && null deepSharedWrappers
+    )
+
+  -- Case 6: P1 Core.optimizeCore maxBound static/non-static seed laziness controls.
+  let maxName = T.XName 9223372036854775807 "n"
+      staticMaxTerm = IR.CLet maxName IR.RepPtr (IR.CInt 1) (IR.CVar maxName)
+      optStaticMax = Core.optimizeCore IS.empty staticMaxTerm
+  assert
+    "Core.optimizeCore on all-static maxBound closed term never forces seed0"
+    ( case optStaticMax of
+        IR.CLet n _ (IR.CInt 1) (IR.CVar v) -> IR.xNameId n == IR.xNameId maxName && IR.xNameId v == IR.xNameId maxName
+        _ -> False
+    )
+  let nonStaticMaxTerm =
+        IR.CLet
+          maxName
+          IR.RepPtr
+          (IR.CCon "True")
+          ( IR.CCase
+              (IR.CVar maxName)
+              T.Nothing
+              IR.RepPtr
+              [ IR.CoreAlt (T.XConstructorPattern "True" []) (IR.CInt 1),
+                IR.CoreAlt (T.XConstructorPattern "False" []) (IR.CInt 0)
+              ]
+          )
+  nonStaticMaxRes <- try (evaluate (Core.optimizeCore IS.empty nonStaticMaxTerm)) :: IO (Either SomeException IR.CoreExpr)
+  assert
+    "Core.optimizeCore on non-static maxBound term preserves identity supply exhaustion guard"
+    ( case nonStaticMaxRes of
+        Left err -> "identity supply exhausted" `isInfixOf` show err
+        Right _ -> False
+    )
+
+  -- Case 7: P2 Analysis.letBodyDemands preserves outer-shell and suffix laziness.
+  let outerShellLazy =
+        case A.letBodyDemands
+          M.empty
+          (IR.CLet (error "unused outer binder") IR.RepPtr (error "unused outer rhs") (error "unused body")) of
+          A.LetDemands _ (T.Just _) -> True
+          _ -> False
+      suffixOnlyLazy =
+        case A.letBodyDemands
+          M.empty
+          ( IR.CLet
+              (error "unused outer binder")
+              IR.RepPtr
+              (error "unused outer rhs")
+              (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar outerFree)) (IR.CInt 1))
+          ) of
+          A.LetDemands _ (T.Just (A.LetDemands d2 _)) ->
+            map IR.xNameId (A.demandNames d2) == [IR.xNameId outerFree]
+          _ -> False
+  assert
+    "A.letBodyDemands preserves lazy outer shell and suffix without forcing unused outer binder/rhs"
+    (outerShellLazy && suffixOnlyLazy)

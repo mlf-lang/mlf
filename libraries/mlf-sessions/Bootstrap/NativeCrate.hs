@@ -1856,7 +1856,7 @@ emitLibraryWithUnfoldings templates = emitLibraryWithDirect templates M.empty
 emitLibraryWithDirect = emitLibraryFor Compatible
 
 emitLibraryFor scope templates directProviders identity headers object = do
-  result <- libraryWithDirect scope ABI.emitClosedCrateLibraryWithDirectAndFacts templates directProviders identity (map A.dependencyContract headers) object
+  result <- libraryWithDirect scope ABI.emitClosedCrateLibraryWithDirectAndFactsExporting templates directProviders identity (map A.dependencyContract headers) object
   case result of
     Left reason -> Right (Left reason)
     Right ((chunks, exported, declarations), contract, matched) ->
@@ -1880,7 +1880,7 @@ prepareCompiledLibraryWithDirect compiled templates directProviders identity =
   prepareLibraryWithContracts Compatible templates directProviders identity (Session.compiledContracts compiled) (Session.compiledObject compiled)
 
 prepareLibraryWithContracts scope templates directProviders identity contracts object = do
-  result <- libraryWithDirect scope ABI.prepareClosedCrateLibraryWithDirectAndFacts templates directProviders identity contracts object
+  result <- libraryWithDirect scope ABI.prepareClosedCrateLibraryWithDirectAndFactsExporting templates directProviders identity contracts object
   case result of
     Left reason -> Right (Left reason)
     Right (unit, contract, matched) ->
@@ -1960,10 +1960,12 @@ libraryWithDirect scope produce templates directProviders identity contracts obj
                   importKeys
                   localKeyIds
                   (length imports)
-                  -- Zero disables lifting logical leaves to direct worker
-                  -- symbols. The checked factory product is unchanged.
-                  (if isIsolated scope then 0 else length (contractExports c))
+                  -- Lift logical export leaves into local workers even under
+                  -- Isolated so anonymous multi-arg exports keep shared-root
+                  -- lifting; only suppress direct worker ABI export slots.
+                  (length (contractExports c))
                   (null imports)
+                  (not (isIsolated scope))
                   directByImport
                   closed
               Right (Right (output, c, matchedDirect))
