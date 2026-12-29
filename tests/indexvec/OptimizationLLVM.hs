@@ -2233,8 +2233,80 @@ cprResultChecks = do
   check "zero-call worker emits no dead @mlf.result.*" False
     ("@mlf.result.130(" `isInfixOf` irZeroCall)
 
+staticWhnfLookupChecks :: IO ()
+staticWhnfLookupChecks = do
+  let initial = B.Output 0 (B.emptyInstructions "") "entry" [] []
+        (B.ConstructorLayout M.empty M.empty) (B.FunctionScope M.empty M.empty T.Nothing)
+        S.empty M.empty S.empty S.empty S.empty M.empty True
+        M.empty M.empty M.empty M.empty M.empty S.empty WW.emptyPlan M.empty
+      imports = B.staticBindingsWithDirect (IM.singleton 2 "@global") (IM.singleton 3 ("@factory", 1))
+        (IM.singleton 4 (B.DirectWorker "@worker" 1 [0])) IM.empty
+      strings = IM.fromList [(1, "outer"), (-1, error "forced static string payload")]
+      mixed = B.withStaticBindings (B.addStaticStrings strings imports) initial
+      inner = B.withStaticBindings
+        (B.addStaticStrings (IM.singleton 2 "inner") (B.staticBindingsFrom (IM.singleton 1 "@shadow") IM.empty))
+        mixed
+      lazyValue = B.CGBinding "%lazy" False
+      scope = M.fromList O.compareName [(name 5, lazyValue), (name 6, B.CGBinding "%rhs" False)]
+      binder = name 7
+      ids = [-1, 1, 2, 3, 4, 5]
+  forM_ [("empty", initial, []), ("mixed", mixed, [-1, 1]), ("nested", inner, [2])] $ \(label, state, expected) -> do
+    let whnf = B.staticWhnf state
+        ready = Codegen.readyNameBy (Codegen.isStaticString state) scope M.empty
+        select f = filter (f . name) ids
+    check (label ++ " static string identities") expected (select (Codegen.isStaticString state))
+    check (label ++ " ready names") (select (Codegen.readyName whnf scope M.empty)) (select ready)
+    check (label ++ " erased WHNF") expected (filter (Codegen.isProvenWhnfErased state scope M.empty . var) ids)
+    check (label ++ " nursery exemptions") expected (filter (Codegen.isNurseryExemptErased state scope . var) ids)
+    forM_ ids $ \i -> do
+      let expr = prim T.PIfThenElse [boolLit True, var i, strLit ""]
+      check (label ++ " total expression " ++ show i)
+        (Codegen.readyTotal M.empty whnf scope M.empty expr) (Codegen.readyTotalBy M.empty ready expr)
+
+  -- Compare the emitted let, including force order, with the IntSet API.
+  let observeBuild :: B.Build (H.String, Bool) -> IO (String, Bool, [String])
+      observeBuild action = case B.runBuild action mixed of
+        T.Left err -> fail (H.unpack err)
+        T.Right ((value, ready), out) -> pure (H.unpack value, ready, reverse (map H.unpack (B.instructions out)))
+      emitLet pending body = Codegen.emitDemandedLet pending M.empty scope binder (var 6) body
+        (\_ local _ -> Codegen.thunkWithReady local (IR.CVar binder))
+      whnf = B.staticWhnf mixed
+      reference names = case Codegen.demandForcePrefix whnf scope M.empty binder names of
+        T.Nothing -> B.cgPure ("%rhs", Codegen.readyName whnf scope M.empty (name 6))
+        T.Just prefix -> B.cgBind (Codegen.forcePrefixInScope scope prefix) $ \local ->
+          B.cgBind (Codegen.evaluate local (var 6)) $ \value -> B.cgPure (value, True)
+  forM_ [(1, True), (2, False)] $ \(i, expected) -> do
+    (_, ready, _) <- observeBuild (Codegen.thunkWithReady scope (var i))
+    check ("static string vs global slot " ++ show i) expected ready
+  forM_ [-1, 1, 2, 3, 4] $ \i -> do
+    let names = [name i, name 5, binder]
+        pending = A.LetDemands (A.EntryDemand names True) T.Nothing
+    expected <- observeBuild (reference names)
+    emitted@(_, ready, instructions) <- observeBuild (emitLet (T.Just pending) (IR.CVar binder))
+    check ("static prefix IR " ++ show i) expected emitted
+    -- Only a string can be skipped here, allowing both %lazy and %rhs to be forced.
+    check ("static prefix forces " ++ show i)
+      (if i == 1 || i == (-1) then (True, 2) else (False, 0)) (ready, length instructions)
+
+  -- The join parameter shares the outer string's ID. Its demand belongs
+  -- to the jump argument, so the let must force its RHS.
+  let joinBody = IR.CJoin IR.JoinPure (name 8) [(IR.RepPtr, name 1)] (var 1)
+        (IR.CJump (name 8) [IR.CVar binder])
+  expectedJoin <- observeBuild (reference [binder])
+  emittedJoin <- observeBuild (emitLet T.Nothing joinBody)
+  check "join parameter shadows static string" expectedJoin emittedJoin
+
+  -- A force dominates the rest of its arm only.
+  let probe expected = B.cgBind (Codegen.thunkWithReady scope (var 5)) $ \(value, ready) ->
+        if ready == expected then B.cgPure value else B.failure "branch readiness escaped its scope"
+      yes = B.cgBind (B.forceBinding lazyValue) (\_ -> probe True)
+      branch = B.choose "ptr" "%cond" yes (probe False)
+  (operand, ready, _) <- observeBuild (B.cgBind branch (\_ -> Codegen.thunkWithReady scope (var 5)))
+  check "branch-local WHNF expires at join" ("%lazy", False) (operand, ready)
+
 staticStringExportChecks :: IO ()
 staticStringExportChecks = do
+  staticWhnfLookupChecks
   let sName = name 900
       fName = name 901
       xName = name 902
