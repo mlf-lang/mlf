@@ -480,7 +480,7 @@ def dependency_association(iface):
                 parent = '' if kind == 'value' else text(fields(role, arity=1)[0])
                 exported.add(prefix + compact_name(pack([owner, spelling, kind, parent])))
 
-    frontend = fields(fs[13], 220, 6)
+    frontend = fields(fs[13], 220, 7)
     for wrappers in (frontend[2], frontend[4], frontend[5]):  # newtypes, defaults, strict fields
         exported.update(text(fields(row, 3, 3)[2]) for row in items(wrappers))
     for index in (9, 12):
@@ -743,7 +743,7 @@ def legacy_fingerprint_values(legacy_pair):
             'actual complete legacy pair bytes')
     metadata, object_text = (raw.decode('utf-8') for raw in legacy_pair)
     mf = legacy_fields(metadata, 15)
-    require(mf[0] == 'MLFCI-6', 'genuine legacy metadata family')
+    require(mf[0] == 'MLFCI-7', 'genuine legacy metadata family')
     require(mf[14] == legacy_fingerprint(pack(mf[:14])), 'legacy metadata fingerprint mismatch')
     obj = legacy_fields(object_text, 4)
     require(obj[0] == 'MLFCO-2', 'genuine complete legacy pooled object family')
@@ -790,8 +790,8 @@ def resigned_scalar_metadata(legacy_pair):
     """Keep payload and all framing digests valid; change only frontend metadata."""
     mf = legacy_fields(legacy_pair[0].decode('utf-8'), 15)
     obj = legacy_fields(legacy_pair[1].decode('utf-8'), 4)
-    alternate = pack(['', '', pack([pack(['Box', 'Box', 'wrap'])]), '', '', ''])
-    mf[13] = alternate if mf[13] != alternate else pack([''] * 6)
+    alternate = pack(['', '', pack([pack(['Box', 'Box', 'wrap'])]), '', '', '', ''])
+    mf[13] = alternate if mf[13] != alternate else pack([''] * 7)
     mf[14] = legacy_fingerprint(pack(mf[:14]))
     obj[2] = legacy_fingerprint(pack(mf))
     return pack(mf).encode('utf-8'), pack(obj).encode('utf-8')

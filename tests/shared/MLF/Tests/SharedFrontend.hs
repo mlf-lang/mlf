@@ -4905,6 +4905,36 @@ module MLF.Tests.SharedFrontend where {
     mlfInt "type Drop t = Int\ndata Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box (Drop b)) where\n  getValue (Box n) = let { ident :: a -> a; ident z = z } in if ident True then ident n else 0\ngetValue (Box (42 :: Int))" 42;
     mlfInt "data Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box Int) where\n  getValue (Box n) = let { ident :: a -> a; ident z = z } in if ident True then ident n else 0\ngetValue (Box (42 :: Int))" 42;
     mlfInt "type Id t = t\ndata Box t = Box t\nclass C p where\n  getValue :: p -> Int\ninstance C (Box (Id a)) where\n  getValue (Box n) = let { k :: a; k = n; keep :: a -> Int -> Int; keep _ r = r } in keep k 42\ngetValue (Box (1 :: Int))" 42;
+    -- Instance context-only FD variables stay in method scope (Drop vs Id, implicit vs explicit, AST)
+    let {
+      ctxUi = "{-# LANGUAGE UndecidableInstances #-}\nimport MLF.Primitive\n";
+      ctxScopeBody = "where { d _ = let { ident :: b -> b; ident z = z } in if ident True then ident 42 else 0 }\nd [42]";
+      ctxTypeErr label src = do {
+        r <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ src);
+        check ("B3xM1-C context scope type error: " ++ label) (case r of { Left (CompileError Inference _) -> True; _ -> False })
+      }
+    };
+    ctxTypeErr "implicit context b not re-quantified" (ctxUi ++ "class C a b | a -> b\ninstance C Int Bool\nclass D p where { d :: p -> Int }\ninstance C a b => D [a] " ++ ctxScopeBody);
+    ctxTypeErr "explicit context b control" (ctxUi ++ "class C a b | a -> b\ninstance C Int Bool\nclass D p where { d :: p -> Int }\ninstance forall a b. C a b => D [a] " ++ ctxScopeBody);
+    mlfScriptInt (ctxUi ++ "class C a b | a -> b where { getB :: a -> b }\ninstance C Int Bool where { getB _ = True }\nclass D p where { d :: p -> Int }\ninstance C a b => D [a] where { d (x : _) = let { ident :: b -> b; ident z = z; keep :: b -> Int -> Int; keep _ r = r } in keep (ident (getB x)) 42; d [] = 0 }\nd [1]") 42;
+    mlfScriptInt (ctxUi ++ "type Drop t = Int\nclass C a b | a -> b\ninstance C Int Int\nclass D p where { d :: p -> Int }\ninstance C a (Drop b) => D [a] " ++ ctxScopeBody) 42;
+    ctxTypeErr "Id synonym in context keeps b in scope" (ctxUi ++ "type Id t = t\nclass C a b | a -> b\ninstance C Int Bool\nclass D p where { d :: p -> Int }\ninstance C a (Id b) => D [a] " ++ ctxScopeBody);
+    case (mlfParse "class C a b\nclass D p where { d :: p -> Int }\ninstance C a b => D [a]\n  where { d _ = let { ident :: b -> b; ident z = z } in 42 }\nd [42]",
+          mlfParse "class C a b\nclass D p where { d :: p -> Int }\ninstance forall a b. C a b => D [a]\n  where { d _ = let { ident :: b -> b; ident z = z } in 42 }\nd [42]") of {
+      (Right parsedImp, Right parsedExp) ->
+        case (parsedImp, parsedExp, P.quantifyMlfModule parsedImp, P.quantifyMlfModule parsedExp) of {
+          (SourceModule _ _ _ _ _ _ [SInstanceDecl _ _ _ _ [(_, rawImp)]] _ _ _ _,
+           SourceModule _ _ _ _ _ _ [SInstanceDecl _ _ _ _ [(_, rawExp)]] _ _ _ _,
+           SourceModule _ _ _ _ _ _ [SInstanceDecl _ _ _ _ [(_, impBody)]] _ _ _ _,
+           SourceModule _ _ _ _ _ _ [SInstanceDecl _ _ _ _ [(_, expBody)]] _ _ _ _) -> do {
+            check "B3xM1-C quantifyMlfModule keeps context-only b unquantified" (SourceEquality.eqSExpr rawImp impBody);
+            check "B3xM1-C quantifyMlfModule keeps explicit forall b unquantified" (SourceEquality.eqSExpr rawExp expBody);
+            check "B3xM1-C quantifyMlfModule implicit matches explicit forall a b" (SourceEquality.eqSExpr impBody expBody)
+          };
+          _ -> check "B3xM1-C unexpected quantified instance AST shape" False
+        };
+      _ -> check "B3xM1-C parse context scope AST failed" False
+    };
     -- Resolved lower-bound scoping: direct bot, local Id bot, nested let Id bot, and imported Id bot
     mlfScriptInt "outer :: forall (a >= bot). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42" 42;
     mlfInt "outer :: forall (a >= bot). a -> a\nouter x = let { y :: a; y = x } in y\nouter 42" 42;
@@ -5649,7 +5679,7 @@ module MLF.Tests.SharedFrontend where {
       [(boxTyName, boxCtorName, wrapperNewtype)]
       [(boxTyName, boxCtorName, ["unBox"])]
       [(className, methodName, wrapperDefault)]
-      [(boxCtorName, [True], wrapperStrict)];
+      [(boxCtorName, [True], wrapperStrict)] [];
     bindings =
       [(valName, intTy)
       ,(fieldName, intTy)
@@ -5681,7 +5711,7 @@ module MLF.Tests.SharedFrontend where {
       _ -> False
     };
     nonEmptySourceDecls = SourceFrontendDecls
-      [FixityDecl (InfixLeft 6) ["+"]] [] [] [] [] [];
+      [FixityDecl (InfixLeft 6) ["+"]] [] [] [] [] [] [] False;
     sharedWith expr pat decls = SourceModule "Check.hs" (Just "Check") Nothing [] [] [] []
       [("f", Nothing, SCase expr [SAlternative pat (SIntLit 1)])] Nothing SharedHaskellV1 decls;
     newExprs =
@@ -5709,12 +5739,12 @@ module MLF.Tests.SharedFrontend where {
        (case Modules.parent fieldEntity of { Just (o, dt) -> eqString o "M" && eqString dt "Box"; Nothing -> False }) &&
        (case Separate.decodeEntity (Separate.entityEncoding synEntity) of { Right e -> Modules.compareEntity e synEntity == 0; Left _ -> False }) &&
        (case Separate.decodeEntity (Separate.entityEncoding fieldEntity) of { Right e -> Modules.compareEntity e fieldEntity == 0; Left _ -> False }));
-    check "MLFCI-6 text round-trip preserves non-empty FrontendMetadata"
+    check "MLFCI-7 text round-trip preserves non-empty FrontendMetadata"
       (case Artifact.decodeInterface (Artifact.encodeInterface richIface) of {
         Right restored -> eqString (Artifact.encodeInterface restored) (Artifact.encodeInterface richIface);
         Left _ -> False
       });
-    check "MLFCI-6 binary VNode 242/220 tree and graph round-trip"
+    check "MLFCI-7 binary VNode 242/220 tree and graph round-trip"
       (graphFieldsRoundTrip emptyIface && graphFieldsRoundTrip richIface);
     check "semanticFingerprint matches envelopeSemanticFingerprint on empty and non-empty FrontendMetadata"
       (envelopeParity emptyIface && envelopeParity richIface &&
@@ -5724,23 +5754,23 @@ module MLF.Tests.SharedFrontend where {
     check "validateInterface rejects undeclared TypeSynonym export"
       (isLeft (Artifact.validateInterface (mkIface [boxEntity, synEntity] Modules.emptyFrontendMetadata)));
     check "validateInterface rejects out-of-range fixity precedence"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixLeft (0 - 1))] [] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixRight 10)] [] [] [] [] []))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixLeft (0 - 1))] [] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixRight 10)] [] [] [] [] [] []))));
     check "validateInterface rejects duplicate fixities and missing wrapper bindings"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixLeft 5), (valEntity, InfixRight 5)] [] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(boxTyName, boxCtorName, "missing")] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(className, methodName, "missing")] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(boxCtorName, [True], "missing")]))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixLeft 5), (valEntity, InfixRight 5)] [] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(boxTyName, boxCtorName, "missing")] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(className, methodName, "missing")] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(boxCtorName, [True], "missing")] []))));
     check "validateInterface rejects multi-constructor newtype, duplicate synonym params, and undeclared class defaults"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(maybeTyName, justCtorName, wrapperNewtype)] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [("a", Star), ("a", Star)] (STVar "a")] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [("", Star)] (SCon "Int" [])] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [("MissingClass", methodName, wrapperDefault)] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(className, "missingMethod", wrapperDefault)] []))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(maybeTyName, justCtorName, wrapperNewtype)] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [("a", Star), ("a", Star)] (STVar "a")] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [("", Star)] (SCon "Int" [])] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [("MissingClass", methodName, wrapperDefault)] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(className, "missingMethod", wrapperDefault)] [] []))));
     check "validateInterface rejects strictBits and record field arity mismatches"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(boxCtorName, [True, False], wrapperStrict)]))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(boxTyName, boxCtorName, ["a", "b"])] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(boxTyName, boxCtorName, ["a", "a"])] [] []))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(boxCtorName, [True, False], wrapperStrict)] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(boxTyName, boxCtorName, ["a", "b"])] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(boxTyName, boxCtorName, ["a", "a"])] [] [] []))));
     check "standaloneProgram rejects non-empty SourceFrontendDecls"
       (isLeft (P.standaloneProgram (SourceModule "Script.emlf" Nothing Nothing [] [] [] [] [] (Just (SIntLit 1)) MlfHaskellV1 nonEmptySourceDecls)));
     check "validateSharedModule rejects non-empty SourceFrontendDecls and new surface AST nodes"
@@ -7427,7 +7457,7 @@ module MLF.Tests.SharedFrontend where {
       (length (Modules.frontendFixities frontA) == 2 &&
        length (Modules.frontendTypeSynonyms frontA) == 2 &&
        not (any (\(e, _) -> eqString (Modules.spelling e) "<^>") (Modules.frontendFixities frontA)));
-    textA <- recursiveRight "textual MLFCI-6 round-trip for CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
+    textA <- recursiveRight "textual MLFCI-7 round-trip for CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
     check "CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
     wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
     wireA <- recursiveRight "wire encode CrateA" wireAEncoded;
@@ -7777,10 +7807,10 @@ module MLF.Tests.SharedFrontend where {
       ifaceA = Artifact.objectInterface objA;
       frontA = Artifact.crateFrontend ifaceA
     };
-    check "CrateA MLFCI-6 exports only exported-ctor newtypes and strict fields (no Hidden/Priv leakage)"
+    check "CrateA MLFCI-7 exports only exported-ctor newtypes and strict fields (no Hidden/Priv leakage)"
       (length (Modules.frontendNewtypes frontA) == 1 &&
        length (Modules.frontendStrictFields frontA) == 2);
-    textA <- recursiveRight "textual MLFCI-6 round-trip for PR 3 CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
+    textA <- recursiveRight "textual MLFCI-7 round-trip for PR 3 CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
     check "PR 3 CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
     wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
     wireA <- recursiveRight "wire encode PR 3 CrateA" wireAEncoded;
@@ -8215,12 +8245,12 @@ module MLF.Tests.SharedFrontend where {
       ifaceA = Artifact.objectInterface objA;
       frontA = Artifact.crateFrontend ifaceA
     };
-    check "CrateA MLFCI-6 exports exact visible records, stricts, newtypes, and class defaults (no PrivRec/PrivC leakage)"
+    check "CrateA MLFCI-7 exports exact visible records, stricts, newtypes, and class defaults (no PrivRec/PrivC leakage)"
       (length (Modules.frontendRecords frontA) == 5 &&
        length (Modules.frontendClassDefaults frontA) == 2 &&
        length (Modules.frontendNewtypes frontA) == 1 &&
        length (Modules.frontendStrictFields frontA) == 3);
-    textA <- recursiveRight "textual MLFCI-6 round-trip for PR 4 CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
+    textA <- recursiveRight "textual MLFCI-7 round-trip for PR 4 CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
     check "PR 4 CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
     wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
     wireA <- recursiveRight "wire encode PR 4 CrateA" wireAEncoded;
@@ -10107,7 +10137,7 @@ module MLF.Tests.SharedFrontend where {
           [] -> iface
         };
         withBadSynonym rhs iface = case Artifact.crateFrontend iface of {
-          Modules.FrontendMetadata fixities syns newtypes records defaults stricts ->
+          Modules.FrontendMetadata fixities syns newtypes records defaults stricts fds ->
             let { badSyn = TypeSynonymDecl "BadArrowSyn" [] rhs }
              in Artifact.CrateInterface
                   (Artifact.crateId iface) (Artifact.crateDependencies iface) (Artifact.crateModules iface)
@@ -10115,7 +10145,7 @@ module MLF.Tests.SharedFrontend where {
                   (Artifact.crateClasses iface) (Artifact.crateInstances iface) (Artifact.crateLoweredData iface)
                   (Artifact.crateBindings iface) (Artifact.crateEntry iface) (Artifact.crateObjectFingerprint iface)
                   (Artifact.crateProtection iface)
-                  (Modules.FrontendMetadata fixities (badSyn : syns) newtypes records defaults stricts)
+                  (Modules.FrontendMetadata fixities (badSyn : syns) newtypes records defaults stricts fds)
         }
       };
       rejectWire "XCon -> [Int, Bool]" "noncanonical saturated arrow type constructor" (replaceFirstBinding (XCon "->" [intT, boolT]) ifaceLib);

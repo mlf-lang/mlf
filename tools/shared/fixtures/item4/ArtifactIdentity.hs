@@ -193,14 +193,14 @@ checks compiledSource =
   , ("class signatures and superclass roundtrip", roundtrip (iface classes []))
   , ("canonical crate metadata roundtrip", case A.decodeInterface (A.encodeInterface (crate classes)) of
         T.Right rt -> same (A.encodeInterface rt) (A.encodeInterface (crate classes)); _ -> False)
-  , ("semantic fingerprint uses v6 namespace", let
+  , ("semantic fingerprint uses v7 namespace", let
       empty = A.CrateInterface "empty" [] [] [] [] [] [] [] [] [] "" "object" [] M.emptyFrontendMetadata
       fingerprint tag = U.fingerprint (U.pack (list [tag,"empty",A.encodeExports [],
         A.encodeImports [],A.sourceMetadata [] [] [],U.pack [],"",A.encodeBindings [],A.encodeProtection [],U.pack [],
         A.encodeFrontendMetadata M.emptyFrontendMetadata]))
-      in same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-6")
-         && not (same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-5")))
-  , ("MLFCI-6 non-empty FrontendMetadata roundtrip covers all SType forms", let
+      in same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-7")
+         && not (same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-6")))
+  , ("MLFCI-7 non-empty FrontendMetadata roundtrip covers all SType forms", let
       synonymTypes =
         [ T.STVar "a"
         , T.SBottom
@@ -225,6 +225,7 @@ checks compiledSource =
         (list [("Box", "Box", list ["unBox"])])
         (list [("Eq", "==", "value0")])
         (list [("Box", list [True], "value0")])
+        []
       c0 = A.CrateInterface "test:frontend-meta" [] [] [] [] (list [family []]) classes []
         (list [family []]) bindings "" "test-object" (S.map (\(n, _) -> (n, False)) bindings) meta
       in case A.decodeInterface (A.encodeInterface c0) of

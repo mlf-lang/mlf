@@ -481,9 +481,9 @@ consume path = do
 limit :: Int -> T.Budget
 limit i =
   let cap k n = if i == k then n - 1 else n
-      caps = W.Limits (cap 1 1959) (cap 2 59) (cap 3 64) (cap 4 785) (cap 5 305)
-                      (cap 6 381) (cap 7 3) (cap 8 1119)
-   in S.either panic S.id (T.start caps (cap 9 3103))
+      caps = W.Limits (cap 1 1965) (cap 2 59) (cap 3 64) (cap 4 785) (cap 5 311)
+                      (cap 6 387) (cap 7 3) (cap 8 1125)
+   in S.either panic S.id (T.start caps (cap 9 3115))
 
 limits :: String -> IO ()
 limits base = do
@@ -499,12 +499,12 @@ limits base = do
         short (i + 1)
   _ <- Pair.writePair (limit 0) context parts ci co >>= right
   _ <- Pair.readPair (limit 0) context ci co >>= right
-  (error,bytes) <- readByteFileOrError ci 910
+  (error,bytes) <- readByteFileOrError ci 913
   if error == "" then ioReturn () else panic error
-  let allowance n = S.either panic S.id (T.frame (1959 - n) (limit 0))
-  _ <- Pair.readInterfaceBytes (allowance 910) context bytes >>= right
-  Pair.readInterfaceBytes (allowance 909) context bytes >>= denied
-  Pair.readInterfaceBytes (S.either panic S.id (T.start W.defaultLimits 909)) context bytes >>= denied
+  let allowance n = S.either panic S.id (T.frame (1965 - n) (limit 0))
+  _ <- Pair.readInterfaceBytes (allowance 913) context bytes >>= right
+  Pair.readInterfaceBytes (allowance 912) context bytes >>= denied
+  Pair.readInterfaceBytes (S.either panic S.id (T.start W.defaultLimits 912)) context bytes >>= denied
   Pair.writePair budget context parts ci co >>= denied
   short 1
   -- A missing object directory must fail before the last byte of the

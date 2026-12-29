@@ -12,6 +12,11 @@ module Bootstrap.Constraint
   ( Generation (..),
     CandidateMemo (..),
     candidateTable,
+    withFunDeps,
+    memoFunDeps,
+    generateAndSolveFileProgramWithDeps,
+    generateAndSolveProgramWithDeps,
+    solveFileConstraintsWithDeps,
     replaceCandidateTable,
     FlushCache (..),
     GraphSolver (..),
@@ -209,13 +214,24 @@ data CandidateMemo
   = SeparateEnvironments
   | SharedEnvironments (ScopeOwnerTable ResolvedCandidateEnvironment)
   | BatchedEnvironments (ScopeOwnerTable ResolvedCandidateEnvironment)
+  | ImprovingEnvironments FunDepEnv (ScopeOwnerTable ResolvedCandidateEnvironment)
+
+withFunDeps deps memo = case deps of
+  NoFunDeps -> memo
+  FunDepEnv _ _ _ -> ImprovingEnvironments deps (candidateTable memo)
+
+memoFunDeps memo = case memo of
+  ImprovingEnvironments env _ -> env
+  _ -> NoFunDeps
 
 candidateTable memo = case memo of
+  ImprovingEnvironments _ table -> table
   SharedEnvironments table -> table
   BatchedEnvironments table -> table
   SeparateEnvironments -> emptyScopeOwnerTable
 
 replaceCandidateTable memo table = case memo of
+  ImprovingEnvironments deps _ -> ImprovingEnvironments deps table
   SharedEnvironments _ -> SharedEnvironments table
   BatchedEnvironments _ -> BatchedEnvironments table
   SeparateEnvironments -> SeparateEnvironments
@@ -271,6 +287,7 @@ startGenerationWithCacheUsing pretty memo action =
         SeparateEnvironments -> False
         SharedEnvironments _ -> True
         BatchedEnvironments _ -> True
+        ImprovingEnvironments _ _ -> True
       solveGraph =
         if incremental
           then (if pretty then prettyFileSolver else rawFileSolver)
@@ -447,27 +464,32 @@ reserveIdentity =
 -- or frozen exports. Recursive assumptions contribute equalities only.
 -- Keep the surrounding unfinished graph unnormalized across this boundary.
 flushGeneration :: Generate ()
-flushGeneration =
-  WithCandidates
-    ( \incremental (GraphSolver solveGraph continueGraph) memo cache state -> case state of
-        Generation graph eqs es ->
-          if incremental
-            then do
-              solved <- case cache of
-                NoFlushCache -> solveGraph graph (reverse eqs) (reverse es)
-                FlushedSolver previous _ exports ->
-                  continueGraph previous exports graph (reverse eqs) (reverse es)
-              let nextGraph = Solver.solverGraph solved
-                  nextCache =
-                    if IM.size (G.nodes nextGraph) >= 256
-                      then FlushedSolver solved (G.nextId nextGraph) []
-                      else NoFlushCache
-              Right ((), Generation nextGraph [] [], memo, nextCache)
-            else do
-              solved <- solveGraph graph (reverse eqs) (reverse es)
-              finished <- Solver.finish solved
-              Right ((), Generation finished [] [], memo, NoFlushCache)
-    )
+flushGeneration = flushGenerationFor []
+
+flushGenerationFor pending =
+  let roots = concatMap (\(PendingRecursive _ _ bodies) -> map fst bodies) pending
+   in WithCandidates
+        ( \incremental (GraphSolver solveGraph continueGraph) memo cache state -> case state of
+            Generation graph eqs es ->
+              if incremental
+                then do
+                  initial <- case cache of
+                    NoFlushCache -> solveGraph graph (reverse eqs) (reverse es)
+                    FlushedSolver previous _ exports ->
+                      continueGraph previous exports graph (reverse eqs) (reverse es)
+                  solved <- improveGraph continueGraph (memoFunDeps memo) roots (reverse es) initial
+                  let nextGraph = Solver.solverGraph solved
+                      nextCache =
+                        if IM.size (G.nodes nextGraph) >= 256
+                          then FlushedSolver solved (G.nextId nextGraph) []
+                          else NoFlushCache
+                  Right ((), Generation nextGraph [] [], memo, nextCache)
+                else do
+                  initial <- solveGraph graph (reverse eqs) (reverse es)
+                  solved <- improveGraph continueGraph (memoFunDeps memo) roots (reverse es) initial
+                  finished <- Solver.finish solved
+                  Right ((), Generation finished [] [], memo, NoFlushCache)
+        )
 
 equality a b =
   Generate
@@ -686,9 +708,16 @@ generateAndSolveFileProgram = generateAndSolveFileProgramUsing False
 generateAndSolveFileProgramPretty :: SProgram -> Either String (Constraints, Solver)
 generateAndSolveFileProgramPretty = generateAndSolveFileProgramUsing True
 
-generateAndSolveFileProgramUsing pretty program = do
-  (constraints, cache) <- generateUncheckedProgramWithCacheUsing pretty (SharedEnvironments emptyScopeOwnerTable) program
-  solved <- solveFileConstraintsWithCacheUsing pretty cache constraints
+generateAndSolveFileProgramUsing = generateAndSolveFileProgramWithDeps NoFunDeps
+
+generateAndSolveProgramWithDeps deps program = do
+  constraints <- generateProgramWithUsing True (withFunDeps deps SeparateEnvironments) program
+  solved <- solveConstraintsWithDeps deps Solver.continueFileGraphPretty Solver.solveGeneratedPretty constraints
+  Right (constraints, solved)
+
+generateAndSolveFileProgramWithDeps deps pretty program = do
+  (constraints, cache) <- generateUncheckedProgramWithCacheUsing pretty (withFunDeps deps (SharedEnvironments emptyScopeOwnerTable)) program
+  solved <- solveFileConstraintsWithDeps deps pretty cache constraints
   Right (constraints, solved)
 
 generateUncheckedProgramWith memo program = generateUncheckedProgramWithUsing False memo program
@@ -2627,7 +2656,7 @@ inferRecursiveGroupsTracking scopeRoot datatypes typeScope parent signedScope gr
         let sequential = foldM (step single) (curRoot, scope, []) batch
             together = do
               pending <- mapM (\group -> scoped group (plan curRoot scope group)) batch
-              flushGeneration
+              flushGenerationFor pending
               (nextScope, results, exportEntries) <- finishRecursiveGroupsWithExports G.materializeSolvedExportBatch scope parent pending
               return (withFrozenSources exportEntries curRoot, nextScope, results)
          in case batch of
@@ -2877,7 +2906,7 @@ buildRecursiveGroupUnderIn scopeRoot datatypes typeScope env parent definitions 
 
 buildRecursiveGroupTracking scopeRoot datatypes typeScope env parent definitions = do
   pending <- planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions
-  flushGeneration
+  flushGenerationFor [pending]
   (scope, results, exportEntries) <- finishRecursiveGroupsWithExports G.materializeSolvedExportBatch env parent [pending]
   return (withFrozenSources exportEntries scopeRoot, scope, results)
 
@@ -3491,6 +3520,497 @@ embedApplication scope f a =
     attachUnscoped root scope a
     return root
 
+-- Actuals and templates keep graph sharing. Only a template can bind a
+-- parameter. A bottom in the actual graph is never a wildcard.
+data DepTerm
+  = DepRef Int
+  | DepTemplate Int
+  | DepParam Int Kind
+  | DepCon String Kind
+  | DepApp DepTerm DepTerm
+  | DepShared Int DepTerm DepTerm
+
+data DepScope = DepScope Int Int [EvidenceBinding] [EvidenceBinding]
+
+-- Only unannotated lambdas require classification after solving.
+-- Evidence nodes and a batched dictionary prefix already carry a role.
+data DepOrigin = DepParameter | DepDictionary
+
+data DepGoal = DepGoal Int DepScope String [DepTerm]
+
+-- The same counters follow every branch and every solver continuation.
+data DepWork = DepWork Graph [(Int, Int)] Int Int
+
+depGraph (DepWork g _ _ _) = g
+
+depCharge :: Int -> DepWork -> Either String DepWork
+depCharge amount (DepWork g eqs fuel nodes) =
+  if amount > fuel
+    then Left "functional dependency improvement work limit exceeded"
+    else let next = fuel - amount in seq next (Right (DepWork g eqs next nodes))
+
+depAllocate :: Int -> GTag -> DepWork -> Either String (DepWork, Int)
+depAllocate gen tag (DepWork g eqs fuel nodes) =
+  if nodes <= 0
+    then Left "functional dependency materialization limit exceeded"
+    else case G.newNode tag (Just gen) Flexible g of
+      (i, next) -> let remaining = nodes - 1 in seq remaining (Right (DepWork next eqs fuel remaining, i))
+
+depArrow x y = DepApp (DepApp (DepCon "->" G.arrowKind) x) y
+
+depView ds g term =
+  let view ref template i = case G.tag (G.nodeAt g i) of
+        GGen root -> view ref template root
+        GCon c args -> foldlStrict DepApp (DepCon c (D.constructorKind ds c (length args))) (map ref args)
+        GTyCon c k -> DepCon c k
+        GTyApp f x -> DepApp (ref f) (ref x)
+        GArr x y -> depArrow (ref x) (ref y)
+        GBot -> if template then DepParam (G.resolve g i) Star else DepRef (G.resolve g i)
+        GBotK k -> if template then DepParam (G.resolve g i) k else DepRef (G.resolve g i)
+        _ -> DepRef (G.resolve g i)
+   in case term of
+        DepRef i -> view DepRef False i
+        DepTemplate i -> view DepTemplate True i
+        DepShared _ f x -> DepApp f x
+        _ -> term
+
+depKind ds g term =
+  let spine count t = case depView ds g t of
+        DepApp f _ -> let next = count + 1 in seq next (spine next f)
+        DepCon _ k -> G.dropKindArrows count k
+        DepParam _ k -> G.dropKindArrows count k
+        DepRef i -> G.nodeKindSpine g IS.empty count i
+        _ -> Nothing
+   in spine 0 term
+
+depPredicate ds g t =
+  let collect term args = case depView ds g term of
+        DepApp f x -> collect f (x : args)
+        DepCon c _ -> Just (c, args)
+        _ -> Nothing
+   in collect t []
+
+depBindingType ds binding =
+  let declared vars ty = case ty of
+        XForall (XTyVar i) bound body ->
+          let k = case bound of XBotKind kind -> kind; _ -> Star
+              next = IM.insert i k vars
+           in seq next (declared next body)
+        XVar (XTyVar i) -> case IM.lookup i vars of
+          Just k -> DepParam i k
+          Nothing -> DepRef i
+        XCon c args -> foldlStrict DepApp (DepCon c (D.constructorKind ds c (length args))) (map (declared vars) args)
+        XApply f x -> DepApp (declared vars f) (declared vars x)
+        XArrow x y -> depArrow (declared vars x) (declared vars y)
+        _ -> DepCon "" Star
+   in case binding of
+        EvidenceBinding role _ i _ -> case role of
+          GivenEvidence -> DepRef i
+          _ -> DepTemplate i
+        DeclaredEvidenceBinding _ _ ty -> declared IM.empty ty
+
+depRole binding = case binding of
+  EvidenceBinding role _ _ _ -> role
+  DeclaredEvidenceBinding role _ _ -> role
+
+depIdentity binding = case binding of
+  EvidenceBinding _ (XName i _) _ _ -> i
+  DeclaredEvidenceBinding _ (XName i _) _ -> i
+
+depScopeEq (DepScope frame i locals xs) (DepScope otherFrame j others ys) =
+  let same x y = depIdentity x == depIdentity y
+   in frame == otherFrame && i == j && eqList same locals others && eqList same xs ys
+
+-- Matching and equality share one explicit work list. A repeated variable
+-- schedules an equality of actuals. Distinguish template and actual pairs
+-- in the memo even when they refer to the same underlying graph nodes.
+depMatch ds initial known pairs =
+  let g = depGraph initial
+      visit work subst seen queue = case queue of
+        [] -> Right (work, Just subst)
+        (pattern, actual) : rest -> do
+          next <- depCharge 1 work
+          let mismatch = Right (next, Nothing)
+              skip = visit next subst seen rest
+              compareWith memo = case depView ds g pattern of
+                DepParam i k -> case IM.lookup i subst of
+                  Just value -> visit next subst memo ((value, actual) : rest)
+                  Nothing -> case depKind ds g actual of
+                    Just kind ->
+                      if Kind.eqKind k kind
+                        then let updated = IM.insert i actual subst in seq updated (visit next updated memo rest)
+                        else mismatch
+                    Nothing -> mismatch
+                left -> case (left, depView ds g actual) of
+                  (DepRef x, DepRef y) ->
+                    if x == y
+                      then skip
+                      else case (G.tag (G.nodeAt g x), G.tag (G.nodeAt g y)) of
+                        (GSkolem i k, GSkolem j l) -> if i == j && Kind.eqKind k l then skip else mismatch
+                        _ -> mismatch
+                  (DepCon c k, DepCon d l) -> if eqString c d && Kind.eqKind k l then skip else mismatch
+                  (DepApp f x, DepApp h y) -> visit next subst memo ((f, h) : (x, y) : rest)
+                  _ -> mismatch
+              memoized i j =
+                let others = IM.findWithDefault IS.empty i seen
+                    more = IM.insert i (IS.insert j others) seen
+                 in if IS.member j others then skip else seq more (compareWith more)
+              key term = case term of
+                DepRef x -> Just (3 * G.resolve g x)
+                DepTemplate x -> Just (3 * G.resolve g x + 1)
+                DepShared i _ _ -> Just (3 * i + 2)
+                _ -> Nothing
+          case (key pattern, key actual) of
+            (Just x, Just y) -> if x == y then skip else memoized x y
+            _ -> compareWith seen
+   in visit initial known IM.empty pairs
+
+depSame ds work pairs = do
+  (next, result) <- depMatch ds work IM.empty pairs
+  Right (next, isJust result)
+
+-- Temporary applications must stay outside the solved graph: an unused
+-- prerequisite has no dominator there. Number them from the shared node
+-- allowance. Only the endpoints of a real equation become graph nodes.
+data DepBuild = DepBuild DepTerm | DepJoin | DepRemember Int
+
+depBuild materialize ds gen initial known terms =
+  let visit work subst memo values tasks = case tasks of
+        [] -> Right (work, subst, reverse values)
+        task : rest -> do
+          next <- depCharge 1 work
+          let push value pending = visit next subst memo (value : values) pending
+              build tag tail pending = do
+                (updated, i) <- depAllocate gen tag next
+                visit updated subst memo (DepRef i : tail) pending
+              expand t pending = case depView ds (depGraph next) t of
+                DepApp f a -> visit next subst memo values (DepBuild f : DepBuild a : DepJoin : pending)
+                DepParam i k -> case IM.lookup i subst of
+                  Just actual -> visit next subst memo values (DepBuild actual : pending)
+                  Nothing -> do
+                    (updated, x) <- depAllocate gen (G.bottomTag k) next
+                    let bound = IM.insert i (DepRef x) subst
+                    seq bound (visit updated bound memo (DepRef x : values) pending)
+                con@(DepCon c k) ->
+                  if materialize
+                    then build (if Kind.eqKind k Star then GCon c [] else GTyCon c k) values pending
+                    else push con pending
+                DepRef i -> push (DepRef i) pending
+                _ -> Left "invalid functional dependency template"
+              shared i t = case IM.lookup i memo of
+                Just x -> push x rest
+                Nothing -> expand t (DepRemember i : rest)
+          case task of
+            DepBuild (DepRef i) -> push (DepRef (G.resolve (depGraph next) i)) rest
+            DepBuild t@(DepTemplate i) -> shared i t
+            DepBuild t@(DepShared i _ _) -> if materialize then shared i t else push t rest
+            DepBuild t -> expand t rest
+            DepRemember i -> case values of
+              x : _ -> let more = IM.insert i x memo in seq more (visit next subst more values rest)
+              _ -> Left "missing functional dependency node"
+            DepJoin -> case values of
+              x : f : tail ->
+                if materialize
+                  then case (f, x) of
+                    (DepRef a, DepRef b) -> build (GTyApp a b) tail rest
+                    _ -> Left "invalid functional dependency endpoint"
+                  else case next of
+                    DepWork g eqs fuel nodes ->
+                      if nodes <= 0
+                        then Left "functional dependency materialization limit exceeded"
+                        else
+                          let remaining = nodes - 1
+                           in seq remaining (visit (DepWork g eqs fuel remaining) subst memo (DepShared nodes f x : tail) rest)
+              _ -> Left "missing functional dependency application"
+   in visit initial known IM.empty [] (map DepBuild terms)
+
+depEqual ds gen work (a, b) = do
+  (checked, equal) <- depSame ds work [(a, b)]
+  if equal
+    then Right checked
+    else do
+      (updated, _, ids) <- depBuild True ds gen checked IM.empty [a, b]
+      case (updated, ids) of
+        (DepWork g equations fuel nodes, [DepRef x, DepRef y]) ->
+          Right (DepWork g ((x, y) : equations) fuel nodes)
+        _ -> Left "missing functional dependency endpoints"
+
+depArrowView ds g term = case depView ds g term of
+  DepApp f to -> case depView ds g f of
+    DepApp c from -> case depView ds g c of
+      DepCon name _ -> if eqString name "->" then Just (from, to) else Nothing
+      _ -> Nothing
+    _ -> Nothing
+  _ -> Nothing
+
+depInstance ds g term =
+  let peel args t = case depArrowView ds g t of
+        Just (arg, result) -> peel (arg : args) result
+        Nothing -> mapOptional (\(cls, head) -> (cls, head, reverse args)) (depPredicate ds g t)
+   in peel [] term
+
+depPair ds gen rules args work other =
+  let pair i = (index args i, index other i)
+      improve state (left, right) = do
+        (next, equal) <- depSame ds state (map pair left)
+        if equal then foldEither (depEqual ds gen) next (map pair right) else Right next
+   in foldEither improve work rules
+
+depFromInstance ds gen rules args work (_, heads, _) =
+  let pair i = (index heads i, index args i)
+      bind (state, subst) row = do
+        (next, result) <- depMatch ds state subst [row]
+        Right (next, fromMaybe subst result)
+      apply state (left, right) = do
+        (checked, initial) <- depMatch ds state IM.empty (map pair left)
+        case initial of
+          Nothing -> Right checked
+          Just found -> do
+            let endpoints = map pair right
+            (bound, known) <- foldEither bind (checked, found) endpoints
+            (next, _, ids) <- depBuild False ds gen bound known (map fst endpoints)
+            foldEither (depEqual ds gen) next (zip (map snd endpoints) ids)
+   in foldEither apply work rules
+
+-- Stop on the first equal row. Even unsuccessful comparisons consume
+-- the shared allowance, including searches of earlier expansion tables.
+depFind ds work pairs rows =
+  let visit state remaining = case remaining of
+        [] -> Right (state, Nothing)
+        row : rest -> do
+          next <- depCharge 1 state
+          case pairs row of
+            Nothing -> visit next rest
+            Just comparisons -> do
+              (checked, equal) <- depSame ds next comparisons
+              if equal then Right (checked, Just row) else visit checked rest
+   in visit work rows
+
+depGivenClosure ds gen initial selectors givens =
+  let visit state seen pending = case pending of
+        [] -> Right (state, mapMaybe (depPredicate ds (depGraph state)) seen)
+        (term, path) : rest -> do
+          (checked, found) <- depFind ds state (\t -> Just [(term, t)]) seen
+          case found of
+            Just _ -> visit checked seen rest
+            Nothing -> do
+              let project (work, queue) (i, selector) =
+                    if IS.member i path
+                      then Right (work, queue)
+                      else case depArrowView ds (depGraph work) selector of
+                        Nothing -> Right (work, queue)
+                        Just (from, to) -> do
+                          (next, matched) <- depMatch ds work IM.empty [(from, term)]
+                          case matched of
+                            Nothing -> Right (next, queue)
+                            Just subst -> do
+                              (updated, _, ids) <- depBuild False ds gen next subst [to]
+                              case ids of
+                                [x] -> Right (updated, (x, IS.insert i path) : queue)
+                                _ -> Left "missing superclass projection"
+              (after, more) <- foldEither project (checked, rest) (reverse selectors)
+              visit after (term : seen) more
+   in visit initial [] (map (\t -> (t, IS.empty)) givens)
+
+-- Reverse reachability includes an instance of a plain wrapper class
+-- whenever one of its premises can (transitively) reach a dependency.
+depReach ds g deps instances =
+  let name t = mapOptional fst (depPredicate ds g t)
+      add table (cls, _, context) =
+        foldlStrict (\m parent -> M.insertWith compareString append parent [cls] m) table (mapMaybe name context)
+      edges = foldlStrict add M.empty instances
+      visit seen queue = case queue of
+        [] -> seen
+        cls : rest ->
+          if M.member compareString cls seen
+            then visit seen rest
+            else
+              let next = M.insert compareString cls () seen
+               in seq next (visit next (append (M.findWithDefault compareString [] cls edges) rest))
+      reachable = visit M.empty (M.keys deps)
+   in \cls -> M.member compareString cls reachable
+
+depChildren ds gen scope relevant args instances initial =
+  let match (work, found) (_, heads, context) = do
+        (next, result) <- depMatch ds work IM.empty (zip heads args)
+        case result of
+          Nothing -> Right (next, found)
+          Just subst -> Right (next, (subst, context) : found)
+      wanted t = case depPredicate ds (depGraph initial) t of
+        Just (name, _) -> relevant name
+        Nothing -> False
+   in do
+        (checked, matches) <- foldEither match (initial, []) instances
+        case matches of
+          [(subst, context)] -> do
+            (next, _, ids) <- depBuild False ds gen checked subst (filter wanted context)
+            let goal i = mapOptional (\(cls, xs) -> DepGoal gen scope cls xs) (depPredicate ds (depGraph next) i)
+            Right (next, mapMaybe goal ids)
+          _ -> Right (checked, [])
+
+-- Retain a unique expansion's context-only variables across solver rounds.
+-- There is no truncation: either drain the queue or report the exhausted
+-- allowance, even when the last batch did not emit any equations.
+depRound ds deps initial holes previous =
+  let makeGoal (_, gen, target, scope) = mapOptional (\(cls, args) -> DepGoal gen scope cls args) (depPredicate ds (depGraph initial) (DepRef target))
+      visit seen expansions work queue = case queue of
+        [] -> Right (work, expansions)
+        goal@(DepGoal gen scope@(DepScope _ _ locals candidates) cls args) : rest -> do
+          let same (DepGoal _ other c _) = eqString cls c && depScopeEq scope other
+              compareGoal other@(DepGoal _ _ _ ys) =
+                if same other && length args == length ys then Just (zip args ys) else Nothing
+              current = depGraph work
+              rules = M.findWithDefault compareString [] cls deps
+              allBindings = append locals candidates
+              select role = map (depBindingType ds) (filter (\b -> role (depRole b)) allBindings)
+              given = select (\r -> case r of GivenEvidence -> True; _ -> False)
+              supers = mapIndexed (\i s -> (i, s)) (select (\r -> case r of SuperclassEvidence -> True; _ -> False))
+              available = select (\r -> case r of InstanceEvidence -> True; _ -> False)
+              instances = mapMaybe (depInstance ds current) available
+              relevant = depReach ds current deps instances
+              insts = filter (\(c, xs, _) -> eqString c cls && length xs == length args) instances
+              combine = depPair ds gen rules args
+          charged <- depCharge (1 + length allBindings) work
+          if not (relevant cls)
+            then visit seen expansions charged rest
+            else do
+              (checked, duplicate) <- depFind ds charged compareGoal seen
+              if isJust duplicate
+                then visit seen expansions checked rest
+                else do
+                  (projected, givens) <- depGivenClosure ds gen checked supers given
+                  let local = map snd (filter (\(c, ys) -> eqString c cls && length ys == length args) givens)
+                  (tested, supplied) <- depFind ds projected (\ys -> Just (zip args ys)) local
+                  improved <-
+                    if null rules
+                      then Right tested
+                      else do
+                        withGivens <- foldEither combine tested local
+                        withInstances <- foldEither (depFromInstance ds gen rules args) withGivens insts
+                        foldEither (\acc (DepGoal _ _ _ ys) -> combine acc ys) withInstances (filter same seen)
+                  -- A local proof wins over a global instance, even when
+                  -- only the latter's prerequisites have dependencies.
+                  (next, children) <- case supplied of
+                    Just _ -> Right (improved, [])
+                    Nothing -> do
+                      (searched, cached) <- depFind ds improved (compose compareGoal fst) previous
+                      case cached of
+                        Just (_, saved) -> Right (searched, saved)
+                        Nothing -> depChildren ds gen scope relevant args insts searched
+                  let remembered = if null children then expansions else (goal, children) : expansions
+                  visit (goal : seen) remembered next (append children rest)
+   in visit [] [] initial (mapMaybe makeGoal holes)
+
+-- Explicit frames replace, rather than extend, the current lexical givens.
+depHoles abstracted frame locals (Typed gen form) rest =
+  let visit givens current tail =
+        let child = depHoles abstracted frame givens
+            parameter domain more =
+              (DepParameter, gen, domain, DepScope frame (-2) givens abstracted) : more
+         in case current of
+              FWithGivens rows inner -> visit rows inner tail
+              FEvidence rows -> (DepDictionary, gen, gen, DepScope frame (-1) givens rows) : tail
+              FScopedEvidence (ResolvedCandidateEnvironment owner rows) -> (DepDictionary, gen, gen, DepScope frame owner givens rows) : tail
+              -- The directed signature rebinds an explicit parameter
+              -- through its annotation. Its occurrences are Givens, not
+              -- additional abstracted wanteds in the module environment.
+              FLambda name domain body _ ->
+                let more = child body tail
+                 in case rawForm body of
+                      FBinding _ (Typed _ (FApply (Typed _ (FCoercion _ _ _)) (Typed _ (FVariable x _)) _ _)) _ _ ->
+                        if X.equalName x name then more else parameter domain more
+                      _ -> parameter domain more
+              FBindDictionaries args body _ ->
+                let binding (_, domain) more = (DepDictionary, gen, domain, DepScope gen (-2) givens abstracted) : more
+                 in foldr binding (depHoles abstracted gen givens body tail) args
+              FApply f x _ _ -> child f (child x tail)
+              FApplySpine _ xs -> foldr (\(x, _) -> child x) tail xs
+              FApplyPrimitive _ _ operands ->
+                foldr
+                  ( \operand next -> case operand of
+                      PrimitiveUse x _ -> child x next
+                      ClosedPrimitiveForm inner -> visit givens inner next
+                  )
+                  tail
+                  operands
+              FPrimitiveStringConversion _ _ _ x _ _ -> child x tail
+              FIntStringCalls _ worker x _ _ arms fallback _ ->
+                child worker (child x (foldr (\(StringCallArm _ _ a _ _) -> child a) (child fallback tail) arms))
+              FBinding _ x y _ -> child x (child y tail)
+              FMatch x _ arms -> child x (foldr (\(Branch _ a _) -> child a) tail arms)
+              FRecursive defs body _ -> foldr (\(RecursiveDefinition _ _ rhs _ _) -> child rhs) (child body tail) defs
+              FChecked _ body _ -> depHoles abstracted gen givens body tail
+              _ -> tail
+   in visit locals form rest
+
+-- Elaboration exposes the graph as XType. Charge each occurrence of a
+-- child, but compute its size only once per representative. Constructor
+-- applications fold into XCon (or XArrow) as in X.Type.apply.
+data DepSizeTask = DepSize Int | DepTotal Int GTag
+
+checkDepVolumes ::
+  DataEnv ->
+  Map String [([Int], [Int])] ->
+  [EvidenceBinding] ->
+  Graph ->
+  [(DepOrigin, Int, Int, DepScope)] ->
+  Either String ()
+checkDepVolumes ds deps declared graph holes =
+  let instances = mapMaybe (compose (depInstance ds graph) (depBindingType ds)) declared
+      relevant = depReach ds graph deps instances
+      root (origin, _, target, _) = case origin of
+        DepDictionary -> Just (DepSize target)
+        DepParameter -> case depPredicate ds graph (DepRef target) of
+          Just (cls, _) -> if relevant cls then Just (DepSize target) else Nothing
+          Nothing -> Nothing
+      visit memo pending = case pending of
+        [] -> Right ()
+        DepSize n : rest ->
+          let rep = G.resolve graph n
+           in case IM.lookup rep memo of
+                Just _ -> visit memo rest
+                Nothing ->
+                  let tag = G.tag (G.nodeAtRepresentative graph n rep)
+                   in visit memo (append (map DepSize (G.children tag)) (DepTotal rep tag : rest))
+        DepTotal rep tag : rest ->
+          let row i = IM.get (G.resolve graph i) memo
+              con = case tag of
+                GCon _ _ -> True
+                GTyCon _ _ -> True
+                GTyApp f _ -> snd (row f)
+                _ -> False
+              own = case tag of
+                GGen _ -> 0
+                GTyApp _ _ -> if con then 0 else 1
+                _ -> 1
+              size = foldlStrict (\n i -> min 8193 (n + fst (row i))) own (G.children tag)
+              next = IM.insert rep (size, con) memo
+           in if size > 8192
+                then Left "functional dependency dictionary expansion limit exceeded"
+                else seq con (seq next (visit next rest))
+   in visit IM.empty (mapMaybe root holes)
+
+improveGraph continueGraph env roots steps solved = case env of
+  NoFunDeps -> Right solved
+  FunDepEnv ds deps candidates ->
+    let declared = mapIndexed (\i (role, name, ty) -> DeclaredEvidenceBinding role (XName i name) ty) candidates
+        holes = foldr (depHoles declared (-1) []) [] roots
+        loop rounds fuel nodes expansions previous = do
+          let initial = DepWork (Solver.solverGraph previous) [] fuel nodes
+          (DepWork graph equations remaining capacity, remembered) <- depRound ds deps initial holes expansions
+          case equations of
+            [] -> do
+              when (rounds > 0) (checkDepVolumes ds deps declared (Solver.solverGraph previous) holes)
+              Right previous
+            _ ->
+              if rounds >= 64
+                then Left "functional dependency improvement did not converge"
+                else do
+                  -- Instantiate edges may have copied the previous scheme.
+                  next <- continueGraph previous [] graph (reverse equations) steps
+                  loop (rounds + 1) remaining capacity remembered next
+     in loop 0 1000000 32768 [] solved
+
 solve :: Constraints -> Either String Graph
 solve constraints =
   do
@@ -3516,7 +4036,9 @@ solveFileConstraintsWithCachePretty :: FlushCache -> Constraints -> Either Strin
 solveFileConstraintsWithCachePretty = solveFileConstraintsWithCacheUsing True
 
 solveFileConstraintsWithCacheUsing :: Bool -> FlushCache -> Constraints -> Either String Solver
-solveFileConstraintsWithCacheUsing pretty cache constraints = do
+solveFileConstraintsWithCacheUsing = solveFileConstraintsWithDeps NoFunDeps
+
+solveFileConstraintsWithDeps deps pretty cache constraints = do
   solved <- case cache of
     NoFlushCache ->
       (if pretty then Solver.solveFileGraphPretty else Solver.solveFileGraph)
@@ -3530,12 +4052,18 @@ solveFileConstraintsWithCacheUsing pretty cache constraints = do
         (initialGraph constraints)
         (equalities constraints)
         (solveSteps constraints)
-  Solver.finishNormalized solved
+  finishImproved (if pretty then Solver.continueFileGraphPretty else Solver.continueFileGraph) deps constraints solved
 
-solveConstraintsUsing solveGraph constraints =
+finishImproved continueGraph deps constraints solved = do
+  improved <- improveGraph continueGraph deps [skeleton constraints] (solveSteps constraints) solved
+  Solver.finishNormalized improved
+
+solveConstraintsUsing = solveConstraintsWithDeps NoFunDeps Solver.continueFileGraph
+
+solveConstraintsWithDeps deps continueGraph solveGraph constraints =
   do
     solved <- solveGraph (initialGraph constraints) (equalities constraints) (solveSteps constraints)
-    Solver.finishNormalized solved
+    finishImproved continueGraph deps constraints solved
 
 eraseEvidence evidence typed = case IM.lookup (generalization typed) evidence of
   Nothing -> IR.CHole (generalization typed)

@@ -475,22 +475,62 @@ sortFrontendDefaults = sortBy compareStringTriple
 sortFrontendStricts :: [(String, [Bool], String)] -> [(String, [Bool], String)]
 sortFrontendStricts = sortBy (\(c1, _, _) (c2, _, _) -> compareString c1 c2)
 
+encodeClassFunDeps rows =
+  let side xs = Separate.pack (map showInt xs)
+      dep (xs, ys) = Separate.pack [side xs, side ys]
+   in Separate.pack (map (\(cls, deps) -> Separate.pack [cls, Separate.pack (map dep deps)]) rows)
+
+decodeFunDepIndex :: String -> Either String Int
+decodeFunDepIndex text =
+  let n = stringLength text
+      bad = Left "malformed functional dependency index"
+      digits i acc =
+        if i == n
+          then Right acc
+          else
+            let d = stringCodeAt text i - 48
+             in if d < 0 || d > 9 || acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)
+                  then bad
+                  else digits (i + 1) (acc * 10 + d)
+   in if n == 0 || n > 19 || (n > 1 && stringCodeAt text 0 == 48) then bad else digits 0 0
+
+decodeClassFunDeps :: String -> Either String [(String, [([Int], [Int])])]
+decodeClassFunDeps text = do
+  let side raw = bindEither (Separate.unpack raw) (traverseEither decodeFunDepIndex)
+      dependency raw = do
+        fields <- Separate.unpack raw
+        case fields of
+          [left, right] -> do
+            xs <- side left
+            ys <- side right
+            Right (xs, ys)
+          _ -> Left "malformed functional dependency"
+      row raw = do
+        fields <- Separate.unpack raw
+        case fields of
+          [name, deps] -> do
+            values <- bindEither (Separate.unpack deps) (traverseEither dependency)
+            Right (name, values)
+          _ -> Left "malformed class functional dependencies"
+  bindEither (Separate.unpack text) (traverseEither row)
+
 emptyEncodedFrontendMetadata :: String
-emptyEncodedFrontendMetadata = Separate.pack ["", "", "", "", "", ""]
+emptyEncodedFrontendMetadata = Separate.pack ["", "", "", "", "", "", ""]
 
 encodeFrontendMetadata :: Modules.FrontendMetadata -> String
 encodeFrontendMetadata meta =
   if Modules.isEmptyFrontendMetadata meta
     then emptyEncodedFrontendMetadata
     else case meta of
-      Modules.FrontendMetadata fixities syns newtypes records defaults stricts ->
+      Modules.FrontendMetadata fixities syns newtypes records defaults stricts fds ->
         Separate.pack
           [ Separate.pack (map (\(entity, f) -> Separate.pack [Separate.entityEncoding entity, fixityAssoc f, showInt (fixityPrec f)]) (sortFrontendFixities fixities)),
             Separate.pack (map (\(TypeSynonymDecl n ps rhs) -> Separate.pack [n, Separate.pack (map (\(p, k) -> Separate.pack [p, encodeFrontendKind k]) ps), encodeFrontendSType rhs]) (sortFrontendSynonyms syns)),
             Separate.pack (map (\(ty, ctor, w) -> Separate.pack [ty, ctor, w]) (sortFrontendNewtypes newtypes)),
             Separate.pack (map (\(ty, ctor, fs) -> Separate.pack [ty, ctor, Separate.pack fs]) (sortFrontendRecords records)),
             Separate.pack (map (\(cls, m, w) -> Separate.pack [cls, m, w]) (sortFrontendDefaults defaults)),
-            Separate.pack (map (\(ctor, bits, w) -> Separate.pack [ctor, Separate.pack (map (\b -> if b then "true" else "false") bits), w]) (sortFrontendStricts stricts))
+            Separate.pack (map (\(ctor, bits, w) -> Separate.pack [ctor, Separate.pack (map (\b -> if b then "true" else "false") bits), w]) (sortFrontendStricts stricts)),
+            encodeClassFunDeps fds
           ]
 
 decodeFrontendMetadata :: String -> Either String Modules.FrontendMetadata
@@ -500,7 +540,7 @@ decodeFrontendMetadata text =
     else do
       sections <- Separate.unpack text
       case sections of
-        [rawFixities, rawSyns, rawNewtypes, rawRecords, rawDefaults, rawStricts] -> do
+        [rawFixities, rawSyns, rawNewtypes, rawRecords, rawDefaults, rawStricts, rawFunDeps] -> do
           fixityEntries <- Separate.unpack rawFixities
           fixities <-
             traverseEither
@@ -601,7 +641,8 @@ decodeFrontendMetadata text =
                     _ -> Left "malformed crate strict field entry"
               )
               strictEntries
-          Right (Modules.FrontendMetadata fixities syns newtypes records defaults stricts)
+          fds <- decodeClassFunDeps rawFunDeps
+          Right (Modules.FrontendMetadata fixities syns newtypes records defaults stricts fds)
         _ -> Left "malformed crate frontend metadata"
 
 eqFrontendMetadata :: Modules.FrontendMetadata -> Modules.FrontendMetadata -> Bool
@@ -609,13 +650,14 @@ eqFrontendMetadata a b =
   if Modules.isEmptyFrontendMetadata a && Modules.isEmptyFrontendMetadata b
     then True
     else case (a, b) of
-      (Modules.FrontendMetadata a0 a1 a2 a3 a4 a5, Modules.FrontendMetadata b0 b1 b2 b3 b4 b5) ->
+      (Modules.FrontendMetadata a0 a1 a2 a3 a4 a5 a6, Modules.FrontendMetadata b0 b1 b2 b3 b4 b5 b6) ->
         eqList (eqPair (\x y -> Modules.compareEntity x y == 0) Equality.eqFixity) a0 b0
           && eqList Equality.eqTypeSynonymDecl a1 b1
           && eqList (Equality.eqTriple eqString eqString eqString) a2 b2
           && eqList (Equality.eqTriple eqString eqString (eqList eqString)) a3 b3
           && eqList (Equality.eqTriple eqString eqString eqString) a4 b4
           && eqList (Equality.eqTriple eqString (eqList Equality.eqBool) eqString) a5 b5
+          && eqList (eqPair eqString (eqList (eqPair (eqList eqInt) (eqList eqInt)))) a6 b6
 
 hashExports es =
   foldlStrict
@@ -720,7 +762,7 @@ semanticFingerprint iface =
       publicNames = exportedBindingNames iface
       public = filter (\p -> Set.member compareString (fst p) publicNames) (crateBindings iface)
       publicProtection = filter (\entry -> Set.member compareString (fst entry) publicNames) (crateProtection iface)
-      s0 = Separate.hashFramedText "MLF-CRATE-SEMANTICS-6" Separate.hashInitial
+      s0 = Separate.hashFramedText "MLF-CRATE-SEMANTICS-7" Separate.hashInitial
       s1 = Separate.hashFramedText (crateId iface) s0
       s2 = Separate.hashFramedState (hashExports (crateExports iface)) s1
       s3 = Separate.hashFramedState (hashImports (crateImports iface)) s2
@@ -762,7 +804,7 @@ interfaceFields iface =
   append (rawInterfaceFields iface) [encodeProtection (crateProtection iface), encodeFrontendMetadata (crateFrontend iface)]
 
 rawInterfaceFields iface =
-  [ "MLFCI-6",
+  [ "MLFCI-7",
     crateId iface,
     Separate.pack (map encodeDependency (sortDependencies (crateDependencies iface))),
     Separate.pack (sortStrings (crateModules iface)),
@@ -957,12 +999,16 @@ validateOwnExportNamed nameOf iface (ExportInventory terms datatypes classes con
       ensure declared ("crate exports an undeclared entity: " ++ Modules.label entity)
 
 validateFrontendMetadata :: CrateInterface -> Set String -> Either String ()
-validateFrontendMetadata iface bindingSet =
+validateFrontendMetadata iface bindingSet = do
+  Modules.validateClassFunDeps (crateClasses iface) (Modules.frontendClassFunDeps (crateFrontend iface))
+  validateFrontendFields iface bindingSet
+
+validateFrontendFields iface bindingSet =
   let frontend = crateFrontend iface
    in if Modules.isEmptyFrontendMetadata frontend
         then Right ()
         else case frontend of
-          Modules.FrontendMetadata fixities syns newtypes records defaults stricts -> do
+          Modules.FrontendMetadata fixities syns newtypes records defaults stricts _ -> do
             ensure
               (length fixities == Set.size (Set.fromList Modules.compareEntity (map fst fixities)))
               "duplicate crate fixity entry"
@@ -1236,7 +1282,7 @@ decodeInterface input = do
       frontendField,
       checksum
       ] -> do
-        ensure (eqString tag "MLFCI-6") "unsupported crate metadata epoch (expected MLFCI-6)"
+        ensure (eqString tag "MLFCI-7") "unsupported crate metadata epoch (expected MLFCI-7)"
         ensure
           (eqString checksum (Separate.fingerprint (Separate.pack (interfacePrefix fields))))
           "crate metadata checksum mismatch"
@@ -1294,7 +1340,7 @@ decodeInterface input = do
           (eqString input (Separate.pack (snoc (interfaceFields iface) checksum)))
           "noncanonical crate metadata"
         Right iface
-    _ -> Left "unsupported or malformed crate metadata (expected MLFCI-6)"
+    _ -> Left "unsupported or malformed crate metadata (expected MLFCI-7)"
 
 interfacePrefix :: [String] -> [String]
 interfacePrefix fields =
@@ -2071,10 +2117,15 @@ validateExportBoundaryWith findInterface iface =
 
 -- Recreate dictionary layouts from source headers, independently of object
 -- text. A forged source signature cannot authorize an unrelated nominal ABI.
+interfaceDependencies interfaces =
+  M.fromList compareString (concatMap (compose Modules.frontendClassFunDeps crateFrontend) interfaces)
+
 validateLayouts interfaces =
   do
     boundValueShared57 <-
-      Classes.lowerSeparateClasses
+      Classes.lowerCheckedClasses
+        (interfaceDependencies interfaces)
+        M.empty
         M.empty
         (concatMap (\i -> map fst (crateInstances i)) interfaces)
         ( SClassProgram
@@ -2553,7 +2604,8 @@ linkEntry serial interfaces root available entry =
 inferEntry serial interfaces available entry visibleInstances signatures conventions externals = do
   let classes = concatMap crateClasses interfaces
   lowered <-
-    Classes.lowerSeparateClassesWithImports
+    Classes.lowerCheckedClasses
+      (interfaceDependencies interfaces)
       conventions
       externals
       (map fst visibleInstances)
@@ -4749,7 +4801,7 @@ envelopeFrontendMetadataTask meta =
   if Modules.isEmptyFrontendMetadata meta
     then Storage.V2Text emptyEncodedFrontendMetadata
     else case meta of
-      Modules.FrontendMetadata fixities syns newtypes records defaults stricts ->
+      Modules.FrontendMetadata fixities syns newtypes records defaults stricts fds ->
         Storage.V2Pack
           [ Storage.V2Pack
               ( map
@@ -4770,8 +4822,14 @@ envelopeFrontendMetadataTask meta =
             Storage.V2Pack (map (\(ty, ctor, w) -> Storage.V2Pack [Storage.V2Text ty, Storage.V2Text ctor, Storage.V2Text w]) (sortFrontendNewtypes newtypes)),
             Storage.V2Pack (map (\(ty, ctor, fs) -> Storage.V2Pack [Storage.V2Text ty, Storage.V2Text ctor, Storage.V2Pack (map Storage.V2Text fs)]) (sortFrontendRecords records)),
             Storage.V2Pack (map (\(cls, m, w) -> Storage.V2Pack [Storage.V2Text cls, Storage.V2Text m, Storage.V2Text w]) (sortFrontendDefaults defaults)),
-            Storage.V2Pack (map (\(ctor, bits, w) -> Storage.V2Pack [Storage.V2Text ctor, Storage.V2Pack (map (\b -> Storage.V2Text (if b then "true" else "false")) bits), Storage.V2Text w]) (sortFrontendStricts stricts))
+            Storage.V2Pack (map (\(ctor, bits, w) -> Storage.V2Pack [Storage.V2Text ctor, Storage.V2Pack (map (\b -> Storage.V2Text (if b then "true" else "false")) bits), Storage.V2Text w]) (sortFrontendStricts stricts)),
+            Storage.V2Pack (map v2ClassFunDeps fds)
           ]
+
+v2ClassFunDeps (name, deps) =
+  let side xs = Storage.V2Pack (map Storage.V2Int xs)
+      dep (xs, ys) = Storage.V2Pack [side xs, side ys]
+   in Storage.V2Pack [Storage.V2Text name, Storage.V2Pack (map dep deps)]
 
 envelopeSemanticTask iface keyedExports publicNames =
   let exported = concatMap (map fst) (map snd keyedExports)
@@ -4820,7 +4878,7 @@ envelopeSemanticTask iface keyedExports publicNames =
               else []
           )
    in Storage.V2Pack
-        [ Storage.V2Text "MLF-CRATE-SEMANTICS-6",
+        [ Storage.V2Text "MLF-CRATE-SEMANTICS-7",
           Storage.V2Text (crateId iface),
           exports,
           imports,
@@ -5003,7 +5061,9 @@ envelopeValidateLayouts table interfaces = do
   -- from lowerer internals and later entry/Prelude dictionary-name passes.
   reserved <- envelopeReserveSourceNames 0 1 table
   lowered <-
-    Classes.lowerSeparateClasses
+    Classes.lowerCheckedClasses
+      (interfaceDependencies interfaces)
+      M.empty
       M.empty
       (concatMap (\iface -> map fst (crateInstances iface)) interfaces)
       ( SClassProgram

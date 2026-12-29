@@ -556,11 +556,16 @@ prepareFileCrate finish spec interfaces sources =
   mapLeft (\(CompileError _ message) -> message) (prepareFileCratePhased finish spec interfaces sources)
 
 prepareFileCratePhased finish =
-  prepareCrateInScopes (\mask visible -> (mask, visible)) Source.fileEdgePlanParts Source.moduleFilePlan (resolveFileCrateWith finish)
+  prepareCrateInScopes (\mask visible -> (mask, visible)) Source.fileEdgePlanParts Source.moduleFilePlanWithFrontend (resolveFileCrateWithExtras finish)
 
 resolveFileCrate finish = resolveFileCrateWith finish False
 
 resolveFileCrateWith finish allowed mode external externalFrontend externalData definition sources =
+  mapEither
+    (\(result, extras, done) -> (result, Modules.newtypeCtors extras, done))
+    (resolveFileCrateWithExtras finish allowed mode external externalFrontend externalData definition sources)
+
+resolveFileCrateWithExtras finish allowed mode external externalFrontend externalData definition sources =
   let customPrelude =
         M.member compareString "Prelude" external
           && not (any (\s -> eqString (Modules.moduleIdentity s) "Prelude") sources)
@@ -573,7 +578,7 @@ resolveFileCrateWith finish allowed mode external externalFrontend externalData 
         let reach = Modules.crateReachWith customPrelude selected original
             result = CompilationModules bindings units reach
          in seq (M.foldlWithKeyStrict (\_ name reachable -> seq name (seq (Set.size reachable) ())) () reach) (result, newtypes, finish result)
-      run = Modules.resolveModuleRowsWithFrontendData externalFrontend externalData (Modules.resolveFileModuleUsingWithFrontend capture) collect
+      run = Modules.resolveModuleRowsWithFrontendExtras externalFrontend externalData (Modules.resolveFileModuleUsingWithFrontend capture) collect
    in Modules.resolveWithTermKeyUsingWith allowed run mode external definition definition sources
 
 prepareCrateUsing partsFor buildPlan resolve =
@@ -625,7 +630,8 @@ prepareCrateInScopes scope partsFor buildPlan resolve spec interfaces sources = 
   (ownData, ownClasses) <-
     mapLeft
       (CompileError Inference)
-      ( Classes.canonicalSourceHeaders
+      ( Classes.canonicalSourceHeadersWithFunDeps
+          (M.fromList compareString (concatMap Modules.frontendClassFunDeps (append (map (compose Artifact.crateFrontend snd) interfaces) (map compilationFrontend resolved))))
           Set.empty
           (concatMap (compose Artifact.crateData snd) interfaces)
           (concatMap (compose Artifact.crateClasses snd) interfaces)

@@ -70,7 +70,7 @@ standalone (SourceModule _ name _ imports _ classes instances values body syntax
     -- identities. A script can own symbolic declarations just like a module.
     Nothing ->
       L.null imports
-        && isEmptySourceFrontendDecls frontendDecls
+        && Standalone.canLowerAsProgram frontendDecls
         && L.not
           ( Lexer.isMlfHaskellSyntax syntax
               && ( L.any (\v -> Lexer.mlfValueOperator (Modules.valueName v)) values

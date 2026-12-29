@@ -21,7 +21,7 @@ def iface(checksum):
              L([]), L([]), L([]), L([data]),
              L([N(2, S('main'), TY), N(2, S('unused'), TY)]),
              S('main'), S(checksum), L([]),
-             N(220, L([]), L([]), L([]), L([]), L([]), L([])))
+             N(220, L([]), L([]), L([]), L([]), L([]), L([]), L([])))
 
 def linked(one=101, two=102):
     return N(84, L([]), N(75, X(one, 'main'), N(77, I(7)),
@@ -159,7 +159,7 @@ class ComparatorControls(unittest.TestCase):
         package = fixture_package(data['open_files']['.mlfco'])
         altered_fields = list(C.fields(C.decoded(data['open_files']['.mlfci'], 3), 242, 14))
         altered_fields[13] = N(220, L([]), L([]), L([N(3, S('Box'), S('Box'), S('wrap'))]),
-                               L([]), L([]), L([]))
+                               L([]), L([]), L([]), L([]))
         altered_iface = N(242, *altered_fields)
         package_fields = list(package)
         package_fields[2] = S(C.pack([C.interface_association(altered_iface)]))
@@ -616,7 +616,7 @@ class FrozenSessionControls(unittest.TestCase):
             return C.current_reference_interface(json.loads(json.dumps(N(242, *fs))))
         key = S('mlf:builtin-shared-haskell-v1:16')
         old = N(3, key, S(''), S('2068103862-2055615327'))
-        new = N(3, key, S(''), S('827088222-887571957'))
+        new = N(3, key, S(''), S('1865185170-1779423665'))
         self.assertEqual(C.fields(project([old]))[1], L([new]))
         for deps in ([old, old], [N(3, key, S(''), S('561929200-1275822825'))],
                      [N(3, S('other'), S(''), C.fields(old)[2])]):
@@ -628,7 +628,7 @@ class FrozenSessionControls(unittest.TestCase):
         key = S('mlf:builtin-shared-haskell-v1:16')
         frozen = L([N(3, key, S(''), S('2068103862-2055615327'))])
         self.reference['interface'][2][1] = json.loads(json.dumps(frozen))
-        for stamp in ['2068103862-2055615327', '827088222-887571958']:
+        for stamp in ['2068103862-2055615327', '1865185170-1779423666']:
             fs[1] = L([N(3, key, S('path'), S(stamp))])
             with self.assertRaisesRegex(C.ComparisonError, 'complete interface content changed'):
                 self.compare({**self.opened, '.mlfci': C.tree_document([N(242, *fs)], 3)})

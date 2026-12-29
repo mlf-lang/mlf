@@ -54,13 +54,13 @@ sourceSyntax (SourceModule _ _ _ _ _ _ _ _ _ syntax _) = syntax
 sourceFrontendDecls (SourceModule _ _ _ _ _ _ _ _ _ _ decls) = decls
 
 sourceFixities :: SourceFrontendDecls -> [FixityDecl]
-sourceFixities (SourceFrontendDecls xs _ _ _ _ _) = xs
+sourceFixities (SourceFrontendDecls xs _ _ _ _ _ _ _) = xs
 
 sourceTypeSynonyms :: SourceFrontendDecls -> [TypeSynonymDecl]
-sourceTypeSynonyms (SourceFrontendDecls _ xs _ _ _ _) =
+sourceTypeSynonyms (SourceFrontendDecls _ xs _ _ _ _ _ _) =
   filter (\(TypeSynonymDecl n _ _) -> not (eqString n Parser.kindCheckMarker)) xs
 
-validateKindNames env (SourceFrontendDecls _ xs _ _ _ _) =
+validateKindNames env (SourceFrontendDecls _ xs _ _ _ _ _ _) =
   let check (TypeSynonymDecl name _ rhs) =
         if eqString name Parser.kindCheckMarker
           then case rhs of
@@ -74,16 +74,22 @@ validateKindNames env (SourceFrontendDecls _ xs _ _ _ _) =
    in mapM_ check xs
 
 sourceNewtypes :: SourceFrontendDecls -> [(String, String)]
-sourceNewtypes (SourceFrontendDecls _ _ xs _ _ _) = xs
+sourceNewtypes (SourceFrontendDecls _ _ xs _ _ _ _ _) = xs
 
 sourceStrictFields :: SourceFrontendDecls -> [(String, [Bool])]
-sourceStrictFields (SourceFrontendDecls _ _ _ xs _ _) = xs
+sourceStrictFields (SourceFrontendDecls _ _ _ xs _ _ _ _) = xs
 
 sourceRecordFields :: SourceFrontendDecls -> [RecordFieldDecl]
-sourceRecordFields (SourceFrontendDecls _ _ _ _ xs _) = xs
+sourceRecordFields (SourceFrontendDecls _ _ _ _ xs _ _ _) = xs
+
+sourceClassFunDeps :: SourceFrontendDecls -> [(String, [([Int], [Int])])]
+sourceClassFunDeps (SourceFrontendDecls _ _ _ _ _ _ fds _) = fds
+
+sourceAllowUndecidableInstances :: SourceFrontendDecls -> Bool
+sourceAllowUndecidableInstances (SourceFrontendDecls _ _ _ _ _ _ _ allow) = allow
 
 sourceClassDefaults :: SourceFrontendDecls -> [(String, String, SExpr)]
-sourceClassDefaults (SourceFrontendDecls _ _ _ _ _ xs) = xs
+sourceClassDefaults (SourceFrontendDecls _ _ _ _ _ xs _ _) = xs
 
 isBuiltinModule name = eqString name "MLF.Primitive"
 
@@ -500,32 +506,58 @@ data FrontendMetadata
       [(String, String, [String])]
       [(String, String, String)]
       [(String, [Bool], String)]
+      [(String, [([Int], [Int])])]
 
 emptyFrontendMetadata :: FrontendMetadata
-emptyFrontendMetadata = FrontendMetadata [] [] [] [] [] []
+emptyFrontendMetadata = FrontendMetadata [] [] [] [] [] [] []
 
 isEmptyFrontendMetadata :: FrontendMetadata -> Bool
 isEmptyFrontendMetadata meta = case meta of
-  FrontendMetadata [] [] [] [] [] [] -> True
+  FrontendMetadata [] [] [] [] [] [] [] -> True
   _ -> False
 
 frontendFixities :: FrontendMetadata -> [(Entity, Fixity)]
-frontendFixities (FrontendMetadata xs _ _ _ _ _) = xs
+frontendFixities (FrontendMetadata xs _ _ _ _ _ _) = xs
 
 frontendTypeSynonyms :: FrontendMetadata -> [TypeSynonymDecl]
-frontendTypeSynonyms (FrontendMetadata _ xs _ _ _ _) = xs
+frontendTypeSynonyms (FrontendMetadata _ xs _ _ _ _ _) = xs
 
 frontendNewtypes :: FrontendMetadata -> [(String, String, String)]
-frontendNewtypes (FrontendMetadata _ _ xs _ _ _) = xs
+frontendNewtypes (FrontendMetadata _ _ xs _ _ _ _) = xs
 
 frontendRecords :: FrontendMetadata -> [(String, String, [String])]
-frontendRecords (FrontendMetadata _ _ _ xs _ _) = xs
+frontendRecords (FrontendMetadata _ _ _ xs _ _ _) = xs
 
 frontendClassDefaults :: FrontendMetadata -> [(String, String, String)]
-frontendClassDefaults (FrontendMetadata _ _ _ _ xs _) = xs
+frontendClassDefaults (FrontendMetadata _ _ _ _ xs _ _) = xs
 
 frontendStrictFields :: FrontendMetadata -> [(String, [Bool], String)]
-frontendStrictFields (FrontendMetadata _ _ _ _ _ xs) = xs
+frontendStrictFields (FrontendMetadata _ _ _ _ _ xs _) = xs
+
+frontendClassFunDeps :: FrontendMetadata -> [(String, [([Int], [Int])])]
+frontendClassFunDeps (FrontendMetadata _ _ _ _ _ _ fds) = fds
+
+sortClassFunDeps = sortBy (\x y -> compareString (fst x) (fst y))
+
+-- Check the received order, including duplicates, before building any
+-- lookup table for inference. Each block must declare its own classes.
+validateClassFunDeps :: [SClassDecl] -> [(String, [([Int], [Int])])] -> Either String ()
+validateClassFunDeps classes rows = do
+  let arities = M.fromList compareString (map (\(SClassDecl cls params _ _) -> (cls, length params)) classes)
+      check (cls, deps) = case M.lookup compareString cls arities of
+        Nothing -> Left "functional dependency for undeclared class"
+        Just arity -> do
+          let indices xs = orderedBy compareInt xs && all (\i -> i >= 0 && i < arity) xs
+          ensure (not (null deps) && orderedBy (comparePair (compareList compareInt) (compareList compareInt)) deps) "invalid functional dependency order"
+          ensure (all (\(xs, ys) -> not (null ys) && indices xs && indices ys) deps) "invalid functional dependency indices"
+  ensure (M.size arities == length classes) "duplicate class declaration"
+  ensure (orderedBy compareString (map fst rows)) "invalid functional dependency class order"
+  traverseEither check rows
+  Right ()
+
+orderedBy cmp xs = case xs of
+  first : rest@(second : _) -> cmp first second < 0 && orderedBy cmp rest
+  _ -> True
 
 mergeFrontendMetadata :: [FrontendMetadata] -> FrontendMetadata
 mergeFrontendMetadata items =
@@ -541,6 +573,7 @@ mergeFrontendMetadata items =
             (concatMap frontendRecords nonEmpty)
             (concatMap frontendClassDefaults nonEmpty)
             (concatMap frontendStrictFields nonEmpty)
+            (sortClassFunDeps (concatMap frontendClassFunDeps nonEmpty))
 
 data FrontendContext
   = FrontendContext
@@ -562,9 +595,10 @@ data OwnFrontendTables
       (Map String [(Entity, [Entity], (String, String, [String]))])
       (Map String [(Entity, (String, String, String))])
       (Map String [(Entity, [Entity], (String, [Bool], String))])
+      (Map String [(String, [([Int], [Int])])])
 
 emptyOwnFrontendTables :: OwnFrontendTables
-emptyOwnFrontendTables = OwnFrontendTables M.empty M.empty M.empty M.empty M.empty M.empty
+emptyOwnFrontendTables = OwnFrontendTables M.empty M.empty M.empty M.empty M.empty M.empty M.empty
 
 builtinEntityFixities :: Map Entity Fixity
 builtinEntityFixities =
@@ -641,13 +675,32 @@ data Renamed
 
 data Resolved = Resolved SourceModule Interface Renamed
 
-data ResolvedCrate = ResolvedCrate Bindings [Resolved] (Map String IntSet) (Map String (Set String)) FrontendMetadata (Set String)
+-- Instance flags follow exactly the local suffix of the inference input.
+-- Imported declarations have already passed their own module's checks.
+data FrontendInferenceExtras = FrontendInferenceExtras (Set String) (Map String [([Int], [Int])]) [Bool]
+
+emptyFrontendInferenceExtras = FrontendInferenceExtras Set.empty M.empty []
+
+newtypeCtors (FrontendInferenceExtras ctors _ _) = ctors
+
+allClassFunDeps (FrontendInferenceExtras _ deps _) = deps
+
+localInstanceUndecidableFlags (FrontendInferenceExtras _ _ flags) = flags
+
+inferenceExtras ctors external local modules =
+  let flags source = replicate (length (sourceInstances source)) (sourceAllowUndecidableInstances (sourceFrontendDecls source))
+      rows = append (frontendClassFunDeps external) (frontendClassFunDeps local)
+   in FrontendInferenceExtras ctors (M.fromList compareString rows) (concatMap flags modules)
+
+data ResolvedCrate = ResolvedCrate Bindings [Resolved] (Map String IntSet) (Map String (Set String)) FrontendMetadata FrontendInferenceExtras
 
 resolvedCrateBindings (ResolvedCrate bindings _ _ _ _ _) = bindings
 
 resolvedCrateFrontend (ResolvedCrate _ _ _ _ frontend _) = frontend
 
-resolvedCrateNewtypes (ResolvedCrate _ _ _ _ _ newtypes) = newtypes
+resolvedCrateExtras (ResolvedCrate _ _ _ _ _ extras) = extras
+
+resolvedCrateNewtypes = compose newtypeCtors resolvedCrateExtras
 
 resolvedCrateNames crate = bindingNames (resolvedCrateBindings crate)
 
@@ -3556,20 +3609,29 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
           )
           (instanceMethods inst)
     let avoid = Set.fromList compareString (map fst (instanceVariables inst))
+        resolveInstanceContext =
+          mapM (resolvePredicateIn ctx avoid names env) (instanceContext inst)
         resolveInstanceHead = do
           mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst)
           mapM (resolveTypeIn ctx avoid names env) (instanceHead inst)
-    -- Share the expanded head, but report its error only after methods and
-    -- context. A failed head supplies no scope to the diagnostic traversal.
+    -- Share the expanded context and head, but report their errors only after
+    -- methods. A failed head supplies no scope to the diagnostic traversal.
     let methodTypeScope =
           if isMlf
             then case resolveInstanceHead of
               Left _ -> Set.empty
-              Right resolved ->
-                foldlStrict
-                  (\acc v -> Set.insert compareString v acc)
-                  avoid
-                  (concatMap (Parser.freeTypeVarsInOrder Set.empty) resolved)
+              Right resolvedHead ->
+                let contextVars = case resolveInstanceContext of
+                      Left _ -> []
+                      Right resolvedContext ->
+                        concatMap
+                          (\(SPredicate _ args) -> concatMap (Parser.freeTypeVarsInOrder Set.empty) args)
+                          resolvedContext
+                    headVars = concatMap (Parser.freeTypeVarsInOrder Set.empty) resolvedHead
+                 in foldlStrict
+                      (\acc v -> Set.insert compareString v acc)
+                      avoid
+                      (append contextVars headVars)
             else Set.empty
     originals <- if eqString (owner klass) "MLF.Primitive" then Prelude.standardDefaults (spelling klass) (instanceMethods inst) else Right (instanceMethods inst)
     methods <-
@@ -3583,7 +3645,7 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
               Right (name, body)
         )
         originals
-    context <- mapM (resolvePredicateIn ctx avoid names env) (instanceContext inst)
+    context <- resolveInstanceContext
     name <- bindingSpelling names klass
     head <- resolveInstanceHead
     let suppliedIds = Set.fromList compareInt (map (\(i, _) -> V.toInt i) methods)
@@ -4018,7 +4080,7 @@ resolveModuleWith rename complete =
     emptyOwnFrontendTables
 
 moduleFrontendFor :: OwnFrontendTables -> String -> Set Entity -> FrontendMetadata
-moduleFrontendFor (OwnFrontendTables ownFixities ownSynonyms ownNewtypes ownRecords ownClassDefaults ownStricts) modName exportedSet =
+moduleFrontendFor (OwnFrontendTables ownFixities ownSynonyms ownNewtypes ownRecords ownClassDefaults ownStricts ownFunDeps) modName exportedSet =
   let modFixities =
         filter
           (\(entity, _) -> Set.member compareEntity entity exportedSet)
@@ -4056,9 +4118,11 @@ moduleFrontendFor (OwnFrontendTables ownFixities ownSynonyms ownNewtypes ownReco
               if ctorVisible entity fieldEntities then Just entry else Nothing
           )
           (M.findWithDefault compareString [] modName ownStricts)
-   in if (null modFixities && (null modSynonyms && (null modNewtypes && (null modRecords && (null modClassDefaults && null modStricts)))))
+      -- A hidden class can occur in the context of an exported value.
+      modFunDeps = M.findWithDefault compareString [] modName ownFunDeps
+   in if null modFunDeps && (null modFixities && (null modSynonyms && (null modNewtypes && (null modRecords && (null modClassDefaults && null modStricts)))))
         then emptyFrontendMetadata
-        else FrontendMetadata modFixities modSynonyms modNewtypes modRecords modClassDefaults modStricts
+        else FrontendMetadata modFixities modSynonyms modNewtypes modRecords modClassDefaults modStricts modFunDeps
 
 resolveModuleWithIn renameIn complete ctx ownTables mode names localMap exports source =
   do
@@ -4317,6 +4381,20 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
                           Right (modName, entries)
               )
               modules
+          ownFunDeps <-
+            traverseEither
+              ( \source -> do
+                  let ownerName = moduleIdentity source
+                  rows <-
+                    traverseEither
+                      ( \(cls, deps) -> do
+                          key <- bindingSpelling bindings (Entity ownerName cls Class)
+                          Right (key, deps)
+                      )
+                      (sourceClassFunDeps (sourceFrontendDecls source))
+                  Right (ownerName, sortClassFunDeps rows)
+              )
+              modules
           localDataMetaRows <-
             mapM
               ( \source ->
@@ -4483,6 +4561,7 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
                   ownRecordsByModule
                   ownClassDefaultsByModule
                   ownStrictsByModule
+                  (M.fromList compareString (filter (\row -> not (null (snd row))) ownFunDeps))
               exportedByModule source =
                 let modName = moduleIdentity source
                     customPrelude = hasExternalPrelude localMap exports
@@ -4758,7 +4837,7 @@ resolvePlanWithKeyWithFrontend externalFrontend =
   resolvePlanWithKeyWithFrontendData externalFrontend []
 
 resolvePlanWithKeyWithFrontendData externalFrontend externalData =
-  resolveModuleRowsWithFrontendDataWithReach externalFrontend externalData resolveOneWith fullResolutionWithFrontendWith
+  resolveModuleRowsWithFrontendExtrasWithReach externalFrontend externalData resolveOneWith fullResolutionWithExtras
 
 fullResolution mode modules bindings resolved =
   fullResolutionWithFrontend mode modules bindings resolved emptyFrontendMetadata Set.empty
@@ -4767,6 +4846,9 @@ fullResolutionWithFrontend mode modules bindings resolved frontend newtypes =
   fullResolutionWithFrontendWith False mode modules bindings resolved frontend newtypes
 
 fullResolutionWithFrontendWith customPrelude mode modules bindings resolved frontend newtypes =
+  fullResolutionWithExtras customPrelude mode modules bindings resolved frontend (inferenceExtras newtypes emptyFrontendMetadata frontend modules)
+
+fullResolutionWithExtras customPrelude mode modules bindings resolved frontend extras =
   let instances =
         concatMap
           ( \entry ->
@@ -4786,7 +4868,7 @@ fullResolutionWithFrontendWith customPrelude mode modules bindings resolved fron
               )
               modules
           )
-   in ResolvedCrate bindings resolved scopes reach frontend newtypes
+   in ResolvedCrate bindings resolved scopes reach frontend extras
 
 resolveModuleRows resolve complete =
   resolveModuleRowsWithFrontend
@@ -4835,7 +4917,19 @@ resolveModuleRowsWithFrontendData externalFrontend externalData resolve complete
     resolve
     (\_ -> complete)
 
-resolveModuleRowsWithFrontendDataWithReach externalFrontend externalData resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do
+resolveModuleRowsWithFrontendDataWithReach externalFrontend externalData resolve complete =
+  resolveModuleRowsWithFrontendExtrasWithReach
+    externalFrontend
+    externalData
+    resolve
+    ( \selected mode modules bindings resolved frontend extras ->
+        complete selected mode modules bindings resolved frontend (newtypeCtors extras)
+    )
+
+resolveModuleRowsWithFrontendExtras externalFrontend externalData resolve complete =
+  resolveModuleRowsWithFrontendExtrasWithReach externalFrontend externalData resolve (\_ -> complete)
+
+resolveModuleRowsWithFrontendExtrasWithReach externalFrontend externalData resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do
   let customPrelude = hasExternalPrelude localMap exports
       extraLocal = localWrapperEntities modules
       entities =
@@ -4853,7 +4947,9 @@ resolveModuleRowsWithFrontendDataWithReach externalFrontend externalData resolve
       (ctx, ownTables, crateFrontend) <-
         prepareCrateFrontend mode externalFrontend externalData slotByName bindings localMap exports modules
       resolved <- mapM (resolve ctx ownTables mode bindings localMap exports) modules
-      Right (complete customPrelude mode modules bindings resolved crateFrontend (contextNewtypes ctx))
+      let extras = inferenceExtras (contextNewtypes ctx) externalFrontend crateFrontend modules
+      ensure (M.size (allClassFunDeps extras) == length (frontendClassFunDeps externalFrontend) + length (frontendClassFunDeps crateFrontend)) "duplicate functional dependency class"
+      Right (complete customPrelude mode modules bindings resolved crateFrontend extras)
 
 linkModules :: PreludeMode -> [SourceModule] -> Either String LinkedModule
 linkModules mode supplied = mapEither fst (linkModulesUsing Surface.bindResolvedExpr Surface.closeResolvedInstance mode supplied)

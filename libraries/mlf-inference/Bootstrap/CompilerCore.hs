@@ -60,6 +60,10 @@ atPhase p value =
 finishCompilation :: (SProgram, Map String String) -> Either CompileError Compilation
 finishCompilation = finishCompilationWith C.generateProgramPretty
 
+finishCompilationWithDeps deps = case deps of
+  NoFunDeps -> finishCompilation
+  FunDepEnv _ _ _ -> finishCompilationUsing (C.generateAndSolveProgramWithDeps deps)
+
 finishCompilationWith generate =
   finishCompilationUsing
     ( \program -> do
@@ -72,7 +76,9 @@ finishFileCompilation :: (SProgram, Map String String) -> Either CompileError Co
 finishFileCompilation = finishFileCompilationWith False
 
 finishFileCompilationWith :: Bool -> (SProgram, Map String String) -> Either CompileError Compilation
-finishFileCompilationWith groundOnly = finishCompilationUsingWith groundOnly C.generateAndSolveFileProgramPretty
+finishFileCompilationWith = finishFileCompilationWithDeps NoFunDeps
+
+finishFileCompilationWithDeps deps groundOnly = finishCompilationUsingWith groundOnly (C.generateAndSolveFileProgramWithDeps deps True)
 
 finishCompilationUsing = finishCompilationUsingWith False
 

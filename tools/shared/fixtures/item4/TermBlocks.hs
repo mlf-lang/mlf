@@ -98,7 +98,7 @@ module Main where {
   afterDeclarations = do {
     let { c = XCon longName [];
           dc = D.Declarations [DataDecl longName [] []] [] [] [] M.emptyFrontendMetadata };
-    initial <- right (T.start (W.Limits 95 2 32 64 18 21 1 114) 212);
+    initial <- right (T.start (W.Limits 96 2 32 64 19 22 1 115) 214);
     (first,w) <- T.encode initial [c,c] >>= right;
     (_,r) <- T.decode initial first >>= right;
     (second,w2) <- D.encode w dc >>= right;

@@ -357,13 +357,15 @@ eqRecordFieldDecl (RecordFieldDecl t1 c1 fs1) (RecordFieldDecl t2 c2 fs2) =
   eqString t1 t2 && eqString c1 c2 && L.eqList eqString fs1 fs2
 
 eqSourceFrontendDeclsWith :: (SExpr -> SExpr -> Bool) -> SourceFrontendDecls -> SourceFrontendDecls -> Bool
-eqSourceFrontendDeclsWith exprEqual (SourceFrontendDecls a1 b1 c1 d1 e1 f1) (SourceFrontendDecls a2 b2 c2 d2 e2 f2) =
+eqSourceFrontendDeclsWith exprEqual (SourceFrontendDecls a1 b1 c1 d1 e1 f1 g1 h1) (SourceFrontendDecls a2 b2 c2 d2 e2 f2 g2 h2) =
   L.eqList eqFixityDecl a1 a2
     && L.eqList eqTypeSynonymDecl b1 b2
     && L.eqList (L.eqPair eqString eqString) c1 c2
     && L.eqList (L.eqPair eqString (L.eqList eqBool)) d1 d2
     && L.eqList eqRecordFieldDecl e1 e2
     && L.eqList (eqTriple eqString eqString exprEqual) f1 f2
+    && L.eqList (L.eqPair eqString (L.eqList (L.eqPair (L.eqList eqInt) (L.eqList eqInt)))) g1 g2
+    && eqBool h1 h2
 
 eqSPattern :: SPattern -> SPattern -> Bool
 eqSPattern = eqSPatternBy eqTermRefExact

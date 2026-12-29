@@ -25,6 +25,7 @@ import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Resolved as R
 import qualified Bootstrap.RuntimeIR as IR
@@ -2020,11 +2021,18 @@ resolvedPlanParts
         body = do groups <- sourceGroups; Surface.bindResolvedGroups SDeclScope (V.at indexed) (SConstructor "()") groups
      in (body, graph)
 
-filePlanFromBody = filePlanFromBodyWithNewtypes Set.empty
+filePlanFromBody = buildPlanFromBody (\_ _ _ _ plan graph -> plan graph)
 
 filePlanFromBodyWithNewtypes newtypes = buildPlanFromBodyWithNewtypes newtypes (\_ _ _ _ plan graph -> plan graph)
 
 moduleFilePlan newtypes = buildPlanInScopes (\scope -> scope) newtypes (\_ _ _ _ plan graph -> plan graph)
+
+moduleFilePlanWithFrontend = buildPlanFromFrontend (\scope -> scope)
+
+filePlanFromBodyWithFrontend = buildPlanFromFrontend Classes.unrestrictedSupers
+
+buildPlanFromFrontend scopeOf extras =
+  buildPlanInScopesWithFrontend scopeOf (Modules.newtypeCtors extras) (Modules.allClassFunDeps extras) (Classes.SourceInstances (Modules.localInstanceUndecidableFlags extras)) (\_ _ _ _ plan graph -> plan graph)
 
 sourcePlanFromBody = sourcePlanFromBodyWithNewtypes Set.empty
 
@@ -2043,10 +2051,16 @@ buildPlanFromBody = buildPlanFromBodyWithNewtypes Set.empty
 
 buildPlanFromBodyWithNewtypes = buildPlanInScopes Classes.unrestrictedSupers
 
-buildPlanInScopes scopeOf newtypes finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do
+buildPlanInScopes scopeOf newtypes = buildPlanInScopesWithFrontend scopeOf newtypes M.empty Classes.StrictInstances
+
+buildPlanWithFrontend = buildPlanInScopesWithFrontend Classes.unrestrictedSupers
+
+buildPlanInScopesWithFrontend scopeOf newtypes deps flags finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do
   prepared <-
-    Classes.withClassScopesBy
+    Classes.withClassFrontendBy
       scopeOf
+      deps
+      flags
       newtypes
       conventions
       externals

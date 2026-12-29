@@ -89,9 +89,9 @@ normalizeModule (T.SourceModule _ name exports _ datatypes classes instances val
     (mapMaybe normalizeExpr body) syntax (normalizeFrontendDecls frontendDecls)
 
 normalizeFrontendDecls :: T.SourceFrontendDecls -> T.SourceFrontendDecls
-normalizeFrontendDecls (T.SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults) =
+normalizeFrontendDecls (T.SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults fds allow) =
   T.SourceFrontendDecls fixities synonyms newtypes strictFields recordFields
-    [(cls, method, normalizeExpr body) | (cls, method, body) <- classDefaults]
+    [(cls, method, normalizeExpr body) | (cls, method, body) <- classDefaults] fds allow
 
 normalizeInfixItem :: T.SInfixItem -> T.SInfixItem
 normalizeInfixItem (T.SInfixItem op isCon spanOpt) =

@@ -503,7 +503,7 @@ countFixityDecl value depth = case value of
 
 countFrontendMetadata :: Modules.FrontendMetadata -> Int -> Pending
 countFrontendMetadata value depth = case value of
-  Modules.FrontendMetadata x0 x1 x2 x3 x4 x5 -> branch [(countList (countPair countEntity countFixity)) x0, (countList countTypeSynonymDecl) x1, (countList (countTriple countText countText countText)) x2, (countList (countTriple countText countText (countList countText))) x3, (countList (countTriple countText countText countText)) x4, (countList (countTriple countText (countList scalar) countText)) x5] depth
+  Modules.FrontendMetadata x0 x1 x2 x3 x4 x5 x6 -> branch [(countList (countPair countEntity countFixity)) x0, (countList countTypeSynonymDecl) x1, (countList (countTriple countText countText countText)) x2, (countList (countTriple countText countText (countList countText))) x3, (countList (countTriple countText countText countText)) x4, (countList (countTriple countText (countList scalar) countText)) x5, (countList (countPair countText (countList (countPair (countList scalar) (countList scalar))))) x6] depth
 
 countUnit :: Separate.UnitInterface -> Int -> Pending
 countUnit value = case value of

@@ -19,6 +19,8 @@ module Bootstrap.ImportedRoot
     finishFileImports,
     finishFileImportsIn,
     finishFileImportsWith,
+    finishFileImportsWithDeps,
+    finishLocalFileImportsWithDeps,
     finishLocalFileImportsAttempt,
     FileImportFailure (..),
     fileImportDiagnostic,
@@ -441,9 +443,11 @@ fileImportDiagnostic reason = case reason of
   FileImportFailure diagnostic -> diagnostic
   NonGroundLocalEvidence -> Core.prettyError (CompileError Resolution E.nonGroundEvidenceMessage)
 
-finishFileImportsWith groundOnly known inputs lowered =
+finishFileImportsWith = finishFileImportsWithDeps NoFunDeps
+
+finishFileImportsWithDeps deps groundOnly known inputs lowered =
   let retry attempt next = case attempt of Right result -> Right result; Left _ -> next
-   in mapLeft fileImportDiagnostic (selectFileImports retry groundOnly known inputs lowered)
+   in mapLeft fileImportDiagnostic (selectFileImports deps retry groundOnly known inputs lowered)
 
 -- Only a ground-only local trial can decline after its authenticated
 -- imports have been checked. The caller replays the original source.
@@ -453,10 +457,12 @@ retryFileImport attempt next = case attempt of
   Left NonGroundLocalEvidence -> Left NonGroundLocalEvidence
   Left (FileImportFailure _) -> next
 
-finishLocalFileImportsAttempt = selectFileImports retryFileImport True
+finishLocalFileImportsAttempt = finishLocalFileImportsWithDeps NoFunDeps
 
-selectFileImports retry groundOnly known inputs lowered =
-  let run compact memo = finishFileImportsUsing groundOnly compact known memo inputs lowered
+finishLocalFileImportsWithDeps deps = selectFileImports deps retryFileImport True
+
+selectFileImports deps retry groundOnly known inputs lowered =
+  let run compact memo = finishFileImportsUsing groundOnly compact known (C.withFunDeps deps memo) inputs lowered
       batches = C.BatchedEnvironments emptyScopeOwnerTable
       original = retry (run False batches) (run False (C.SharedEnvironments emptyScopeOwnerTable))
    in case known of
@@ -471,7 +477,7 @@ finishFileImportsUsing groundOnly compact known memo (slots, signatures) lowered
       issue
       NonGroundLocalEvidence
       groundOnly
-      C.solveFileConstraintsWithCachePretty
+      (C.solveFileConstraintsWithDeps (C.memoFunDeps memo) True)
       check
       (generateUsingWithCache compact known memo False slots signatures)
       signatures

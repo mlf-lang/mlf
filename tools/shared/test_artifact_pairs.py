@@ -209,9 +209,9 @@ Q = fresh(1, b'Q') + fresh(2, b'0123456789abcdef' * 4)
 PATHS = op(1) + fresh(6, b'deps/Q.mlfci') + fresh(7, b'fedcba9876543210' * 4)
 SCHEME = op(1) + scheme(70) + op(1)
 DECL = op(26) + fresh(0, b'D') + op(0, 1) + fresh(1, b'Mk') + op(0)
-PRIVATE = frame(b'DC\x01' + op(2) + DECL + op(26) + fresh(2, b'Hidden') + bytes(11))
-PUBLIC = frame(b'DC\x01' + op(1) + DECL + bytes(9))
-EMPTY = frame(b'DC\x01' + bytes(10))
+PRIVATE = frame(b'DC\x02' + op(2) + DECL + op(26) + fresh(2, b'Hidden') + bytes(12))
+PUBLIC = frame(b'DC\x02' + op(1) + DECL + bytes(10))
+EMPTY = frame(b'DC\x02' + bytes(11))
 VA = (A + op(2, 0) + fresh(2, b'f') + op(0, 1, 2) + var(180) + SCHEME +
       op(1, 0, 0, 1) + fresh(3, b'D') + var(181) + op(0) + PUBLIC)
 VB = (B + op(2, 0) + fresh(2, b'g') + op(0, 1, 2) + var(180) + SCHEME +
@@ -225,7 +225,7 @@ MB = (B + op(2, 0, 0, 0, 1) + fresh(2, b'g') + var(180) + SCHEME +
       op(1, 0, 0) + fresh(3, b'helper') + scheme(16) + op(0))
 PARTS = [MA + PRIVATE + op(2) + A0 + A1, MB + EMPTY + op(2) + B0 + B1, C + op(0) + EMPTY + op(0)]
 GROUPS = op(3, 1, 1, 0, 1, 2, 1, 2, 1, 1, 3)
-COST = b'1959 59 785 305 381 1119 3103\n'
+COST = b'1965 59 785 311 387 1125 3115\n'
 
 
 def fixture(views=VIEWS, parts=PARTS, groups=GROUPS, paths=PATHS, index=0, pin=None,

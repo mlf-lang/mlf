@@ -14,6 +14,7 @@ import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as A
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.Classes as Classes
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateQuery as Q
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Dependency as Dependency
@@ -2070,7 +2071,9 @@ compileDirectGroups share memberFile owned occurrences declarationReads selectDa
     Right (plan, inventory, checked, steps) of
     Left e -> ioReturn (Left e)
     Right (plan, inventory, checked, steps) ->
-      startDirectGroups share
+      startDirectGroupsWithDeps
+        (Classes.inventoryFunDeps (Source.planInventory plan))
+        share
         memberFile
         (Source.planNewtypes plan)
         Nothing
@@ -2103,7 +2106,8 @@ compileGroupsReadingWithFiles memberFile begin owned occurrences declarationRead
     Right (plan, inventory, checked, steps) of
     Left e -> ioReturn (Left e)
     Right (plan, inventory, checked, steps) ->
-      startGroupWithRegistry
+      startGroupWithRegistryWithDeps
+        (Classes.inventoryFunDeps (Source.planInventory plan))
         (Just (Q.encodeRegistryMetadata (Classes.inventoryOrdinaryRegistry (Source.planInventory plan))))
         memberFile
         (Source.planNewtypes plan)
@@ -2341,21 +2345,35 @@ startGroupUsing owned occurrences declarationReads selectData verify crateId com
 
 startGroupWith = startGroupWithFiles noMemberFile
 
-startGroupWithFiles = startGroupWithRegistry Nothing
+startGroupWithFiles = startGroupWithRegistryWithDeps NoFunDeps Nothing
 
-startGroupWithRegistry registryMetadata memberFile newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do
+-- An unsigned definition abstracts its wants as dictionary arguments.
+-- Its lexical candidate list belongs to that group, not to the crate.
+groupFunDeps deps prepared = case deps of
+  NoFunDeps -> NoFunDeps
+  FunDepEnv ds table _ -> FunDepEnv ds table (fst (Source.groupEvidenceCandidates prepared))
+
+startGroupWithRegistry = startGroupWithRegistryWithDeps NoFunDeps
+
+startGroupWithRegistryWithDeps deps registryMetadata memberFile newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do
   statistics <- G.profile
   graphStarted <- G.clock statistics
   auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT"
+  -- Same dictionary layout, different inference. Include even hidden classes
+  -- and imported determinants in the warm session identity.
+  let scopeKey = case deps of
+        NoFunDeps -> flavor
+        FunDepEnv _ table _ -> Separate.pack [flavor, Artifact.encodeClassFunDeps (M.toList table)]
   started <-
     begin
-      (Separate.pack [crateId, compilerHash, Q.sourceQueryFormat, "open-fragment-checker-1/finish-receipt-1", flavor])
+      (Separate.pack [crateId, compilerHash, Q.sourceQueryFormat, "open-fragment-checker-1/finish-receipt-1", scopeKey])
   case started of
     Left e -> ioReturn (Left e)
     Right session -> do
       let initial = Source.checkedIndexed contracts
       G.elapsed statistics 0 graphStarted
-      runCheckedGroupsWithFiles
+      runCheckedGroupsWithFilesWithDeps
+        deps
         memberFile
         newtypes
         scriptEntry
@@ -2403,14 +2421,16 @@ attachDiagnosticLocation = Q.attachDiagnosticLocation
 -- session or its pending raw/evidence payloads to the caller.
 rejectedStep trial message = if trial then ioReturn (Right ReplayOrdinary) else ioReturn (Left message)
 
-runCheckedGroups = runCheckedGroupsWithFiles noMemberFile
+runCheckedGroups = runCheckedGroupsWithFilesWithDeps NoFunDeps noMemberFile
 
-runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes groups state = case groups of
+runCheckedGroupsWithFiles = runCheckedGroupsWithFilesWithDeps NoFunDeps
+
+runCheckedGroupsWithFilesWithDeps deps memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes groups state = case groups of
   [] -> ioReturn (Right state)
   (owners, prepare) : rest -> case state of
     State _ contracts _ _ _ _ _ _ ->
       let readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners)
-          step = runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state
+          step = runOneCheckedGroupWithFilesWithDeps deps memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state
           try route candidate fallback = do
             result <- step route candidate
             case result of { Right ReplayOrdinary -> fallback; _ -> ioReturn result }
@@ -2458,12 +2478,14 @@ runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences decl
             case result of
               Left e -> ioReturn (Left e)
               Right ReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay")
-              Right (RefinedSteps steps) -> runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state
-              Right (CheckedStep hashes next) -> runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
+              Right (RefinedSteps steps) -> runCheckedGroupsWithFilesWithDeps deps memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state
+              Right (CheckedStep hashes next) -> runCheckedGroupsWithFilesWithDeps deps memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
 
-runOneCheckedGroup = runOneCheckedGroupWithFiles noMemberFile
+runOneCheckedGroup = runOneCheckedGroupWithFilesWithDeps NoFunDeps noMemberFile
 
-runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route (slots, prepared) =
+runOneCheckedGroupWithFiles = runOneCheckedGroupWithFilesWithDeps NoFunDeps
+
+runOneCheckedGroupWithFilesWithDeps deps memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route (slots, prepared) =
   let trial = case route of OrdinaryCheck -> False; _ -> True
       grouped = case route of GroupedRootCheck -> True; _ -> False
       argumentTrial = case route of SharedArgumentCheck -> True; _ -> False
@@ -2577,12 +2599,12 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                         bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads)
                                         compileOwned =
                                           if unsignedLocalTrial
-                                            then Inference.compileLocalFileTrialWithNewtypes newtypes
-                                            else Inference.compileFileGroupWithNewtypes newtypes False
+                                            then Inference.compileLocalFileTrialWithDeps (groupFunDeps deps prepared) newtypes
+                                            else Inference.compileFileGroupWithDeps (groupFunDeps deps prepared) newtypes False
                                         compiler =
                                           if owned
                                             then compileOwned env (bind Dependency.fileLastDeclarationOccurrences)
-                                            else Inference.compileOpenGroupIndexedWithNewtypes newtypes (bind declarationReads)
+                                            else Inference.compileOpenGroupIndexedWithDeps (groupFunDeps deps prepared) newtypes (bind declarationReads)
                                         compile = compileIndexedMemoUsing compiler
                                         raw = case cached of
                                           Right fragment -> Right (fragment, templates)
@@ -2600,7 +2622,8 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                 else
                                                   mapEither
                                                     (\fragment -> (fragment, templates))
-                                                    ( Inference.compileNamedOpenGroupWithNewtypes
+                                                    ( Inference.compileNamedOpenGroupWithDeps
+                                                        (groupFunDeps deps prepared)
                                                         newtypes
                                                         scriptEntry
                                                         group
@@ -2722,13 +2745,17 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
 -- Non-incremental checking runs the exact same trial routing, inference,
 -- independent X.Check, evidence resolution, and contract publication without
 -- creating or touching any QueryGraph, SourceKey, or .mlfqr cache state.
-startDirectWithFiles = startDirectGroups Nothing
+startDirectWithFiles = startDirectGroupsWithDeps NoFunDeps Nothing
 
-startDirectGroups share memberFile newtypes scriptEntry owned occurrences declarationReads selectData crateId inventory datatypes contracts groups = do
+startDirectGroups = startDirectGroupsWithDeps NoFunDeps
+
+startDirectGroupsWithDeps deps share memberFile newtypes scriptEntry owned occurrences declarationReads selectData crateId inventory datatypes contracts groups = do
   statistics <- G.profile
   let initial = Source.checkedIndexed contracts
       caches = DirectCaches (Open.declarationInventory datatypes) Open.emptyParameterInventory IS.empty M.empty
-  runDirectGroups share
+  runDirectGroupsWithDeps
+    deps
+    share
     memberFile
     newtypes
     scriptEntry
@@ -2783,9 +2810,11 @@ resolveRequestsDirect trial env slots (Boundary.RequestBatch candidates requests
 
 rejectedDirectStep trial message = if trial then ioReturn (Right DirectReplayOrdinary) else ioReturn (Left message)
 
-runCheckedGroupsDirect = runDirectGroups Nothing
+runCheckedGroupsDirect = runDirectGroupsWithDeps NoFunDeps Nothing
 
-runDirectGroups share memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial tasks first =
+runDirectGroups = runDirectGroupsWithDeps NoFunDeps
+
+runDirectGroupsWithDeps deps share memberFile newtypes scriptEntry owned occurrences declarationReads selectData groupName inventory initial tasks first =
   let run = case share of { Nothing -> Nothing; Just (_,session) -> session }
       seed = case share of
         Nothing -> Nothing
@@ -2811,7 +2840,7 @@ runDirectGroups share memberFile newtypes scriptEntry owned occurrences declarat
                   let select = case cached of
                         Nothing -> selectData
                         Just (_,choose,table) -> choose table slots
-                   in runOneCheckedGroupDirect run memberFile newtypes scriptEntry owned declarationReads select groupName inventory initial owners state route candidate
+                   in runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned declarationReads select groupName inventory initial owners state route candidate
                 bypass name next = do
                   Cut.mark run name
                   next
@@ -2872,7 +2901,9 @@ runDirectGroups share memberFile newtypes scriptEntry owned occurrences declarat
                         _ : _ -> let updated = advance cached next in seq updated (go updated rest next)
    in go seed tasks first
 
-runOneCheckedGroupDirect run memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state route (slots, prepared) =
+runOneCheckedGroupDirect = runOneCheckedGroupDirectWithDeps NoFunDeps
+
+runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state route (slots, prepared) =
   let trial = case route of OrdinaryCheck -> False; _ -> True
       grouped = case route of GroupedRootCheck -> True; _ -> False
       argumentTrial = case route of SharedArgumentCheck -> True; _ -> False
@@ -2936,19 +2967,19 @@ runOneCheckedGroupDirect run memberFile newtypes scriptEntry owned declarationRe
                                 let bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads)
                                     compileOwned =
                                       if unsignedLocalTrial
-                                        then Inference.compileLocalFileTrialWithNewtypes newtypes
-                                        else Inference.compileFileGroupWithNewtypes newtypes False
+                                        then Inference.compileLocalFileTrialWithDeps (groupFunDeps deps prepared) newtypes
+                                        else Inference.compileFileGroupWithDeps (groupFunDeps deps prepared) newtypes False
                                     compiler =
                                       if owned
                                         then compileOwned env (bind Dependency.fileLastDeclarationOccurrences)
-                                        else Inference.compileOpenGroupIndexedWithNewtypes newtypes (bind declarationReads)
+                                        else Inference.compileOpenGroupIndexedWithDeps (groupFunDeps deps prepared) newtypes (bind declarationReads)
                                     lower = do
                                       if Source.usesIndexedTerms scope
                                           then do
                                             members <- Source.indexedMembers slots prepared
                                             Right (compiler group (Source.expectedParameters slots prepared) declarations members)
                                           else
-                                            Right (Inference.compileNamedOpenGroupWithNewtypes
+                                            Right (Inference.compileNamedOpenGroupWithDeps (groupFunDeps deps prepared)
                                               newtypes
                                               scriptEntry
                                               group

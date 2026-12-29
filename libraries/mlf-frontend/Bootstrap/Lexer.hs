@@ -2007,7 +2007,7 @@ validateSurfaceToken mlf file token rest = do
 
 -- Cache consumers must bind this semantic identity as well as raw source bytes.
 frontendSemanticVersion :: String
-frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/18"
+frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/19"
 
 builtinInterfaceVersion :: String
 builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/20"

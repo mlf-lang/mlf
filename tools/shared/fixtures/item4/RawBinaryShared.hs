@@ -284,7 +284,7 @@ module Main where {
             fix (M.FieldSelector "D") (InfixLeft 8)];
           meta = M.FrontendMetadata entries [TypeSynonymDecl "T" params (SCon "D" [a])]
             [("D","Mk","w")] [("D","Mk",["n","m"])] [("C","m","n")]
-            [("Mk",[True,False],"w")] } in
+            [("Mk",[True,False],"w")] [("C",[([],[0])])] } in
       D.Declarations [DataDecl "D" ["a"] [ConstructorDecl "Mk" [field]]]
         [SClassDecl "C" params [predicate] [("m",method)]]
         [D.InstanceHead "inst" params [predicate] "C" [SCon "D" [a]] ["m","n"]]
@@ -305,8 +305,8 @@ module Main where {
       badDecls
     }
   };
-  -- TY costs 45 bytes + 66 work + 2 roots. DC costs 50 bytes + 48 work
-  -- + 1 root. Its 16 words and one fresh name consume 17 more edges.
+  -- TY costs 45 bytes + 66 work + 2 roots. DC v2 costs 51 bytes + 49 work
+  -- + 1 root. Its 17 words and one fresh name consume 18 more edges.
   mixed :: W.Limits -> Int -> String -> IO ();
   mixed limits package reason = do {
     let { n = "0123456789abcdef0123456789abcdef"; c = XCon n [];
@@ -332,25 +332,40 @@ module Main where {
     input <- Storage.readRaw peer >>= right;
     (decoded, _) <- D.decode typeBudget input >>= right;
     require "declaration fields and order" (sameDecls declarations decoded);
+    (written, _) <- D.encode typeBudget declarations >>= right;
+    expected <- byteArrayDigest input; actual <- byteArrayDigest written;
+    require "exact DC v2 writer bytes" (actual == expected);
     badDecls;
-    let { exact = W.Limits 95 2 32 64 18 21 1 114;
+    let { exact = W.Limits 96 2 32 64 19 22 1 115;
           example k fs = D.Declarations [DataDeclK "T" [("a",k)] [ConstructorDecl "C" fs]]
             [] [] [] M.emptyFrontendMetadata;
           deep = Std.foldlStrict (\k _ -> KArrow k Star) Star (Std.replicate 16383 ()) };
-    mixed exact 212 "";
-    mixed exact 211 "type package work";
-    mixed (W.Limits 94 2 32 64 18 21 1 114) 212 "type bytes";
-    mixed (W.Limits 95 1 32 64 18 21 1 114) 212 "type symbols";
-    mixed (W.Limits 95 2 32 63 18 21 1 114) 212 "type total symbol bytes";
-    mixed (W.Limits 95 2 32 64 17 21 1 114) 212 "type nodes";
-    mixed (W.Limits 95 2 32 64 18 20 1 114) 212 "type edges";
-    mixed (W.Limits 95 2 32 64 18 21 1 113) 212 "type work";
-    roundDecls (D.Declarations [] [] [] [] M.emptyFrontendMetadata);
+    mixed exact 214 "";
+    mixed exact 213 "type package work";
+    mixed (W.Limits 95 2 32 64 19 22 1 115) 214 "type bytes";
+    mixed (W.Limits 96 1 32 64 19 22 1 115) 214 "type symbols";
+    mixed (W.Limits 96 2 32 63 19 22 1 115) 214 "type total symbol bytes";
+    mixed (W.Limits 96 2 32 64 18 22 1 115) 214 "type nodes";
+    mixed (W.Limits 96 2 32 64 19 21 1 115) 214 "type edges";
+    mixed (W.Limits 96 2 32 64 19 22 1 114) 214 "type work";
+    narrow <- right (Types.start (W.Limits 96 2 31 64 19 22 1 115) 214);
+    let { roots = Std.replicate 2 (XCon "0123456789abcdef0123456789abcdef" []) };
+    (one, _) <- Types.encode typeBudget roots >>= right;
+    Types.encode narrow roots >>= expectType "type symbol bytes";
+    Types.decode narrow one >>= expectType "type symbol bytes";
+    expectType "invalid type limits" (Types.start (W.Limits 96 2 32 64 19 22 0 115) 214);
+    let { empty = D.Declarations [] [] [] [] M.emptyFrontendMetadata };
+    roundDecls empty;
+    (encoded, _) <- D.encode typeBudget empty >>= right;
+    zeros <- newByteArray 14 0;
+    writeByteArray zeros 0 68; writeByteArray zeros 1 67; writeByteArray zeros 2 2;
+    wanted <- byteArrayDigest zeros; got <- byteArrayDigest encoded;
+    require "empty DC v2 has eleven lists" (wanted == got);
     roundDecls (example deep [Applied "T" (Std.replicate 8192 (Parameter "a"))]);
     roundDecls (example Star (Std.replicate 8192 (Parameter "a")));
     D.encode typeBudget (example (KArrow deep Star) []) >>= expectType "declaration depth";
     D.encode typeBudget (D.Declarations [] [] [] []
-      (M.FrontendMetadata [(M.Entity "M" "x" M.Value,InfixRight 10)] [] [] [] [] []))
+      (M.FrontendMetadata [(M.Entity "M" "x" M.Value,InfixRight 10)] [] [] [] [] [] []))
       >>= expectType "declaration fixity"
   };
   binaryGraph :: Int -> String -> IO W.Graph;

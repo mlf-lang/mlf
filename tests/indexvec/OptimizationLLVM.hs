@@ -8205,7 +8205,7 @@ prB3b1StrictDemandFusedChecks = do
           (H.literal "")
           (H.literal (replicate 64 'a'))
           []
-          (Modules.FrontendMetadata [] [] [] [] [] rows)
+          (Modules.FrontendMetadata [] [] [] [] [] rows [])
       defCrate cid ent = Artifact.definitionName (H.literal cid) ent
       ctorSPairA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "SPair") (Modules.Constructor (H.literal "SPair")))
       wrapSPairA = defCrate "crate-a" (Modules.Entity (H.literal "M") (H.literal "$strict$SPair") Modules.Value)

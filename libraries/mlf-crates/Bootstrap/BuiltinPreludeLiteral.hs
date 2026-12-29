@@ -426,8 +426,10 @@ recordFieldDeclLiteral :: RecordFieldDecl -> String
 recordFieldDeclLiteral (RecordFieldDecl ty con fields) =
   application "RecordFieldDecl" [string ty, string con, list string fields]
 
+classDependenciesLiteral = list (pair string (list (pair (list integer) (list integer))))
+
 sourceFrontendDeclsLiteral :: SourceFrontendDecls -> String
-sourceFrontendDeclsLiteral (SourceFrontendDecls fixities syns newtypes stricts records defaults) =
+sourceFrontendDeclsLiteral (SourceFrontendDecls fixities syns newtypes stricts records defaults fds allow) =
   application
     "SourceFrontendDecls"
     [ list fixityDeclLiteral fixities,
@@ -435,11 +437,13 @@ sourceFrontendDeclsLiteral (SourceFrontendDecls fixities syns newtypes stricts r
       list (pair string string) newtypes,
       list (pair string (list boolean)) stricts,
       list recordFieldDeclLiteral records,
-      list (triple string string sourceExpression) defaults
+      list (triple string string sourceExpression) defaults,
+      classDependenciesLiteral fds,
+      boolean allow
     ]
 
 frontendMetadataLiteral :: Modules.FrontendMetadata -> String
-frontendMetadataLiteral (Modules.FrontendMetadata fixities syns newtypes records defaults stricts) =
+frontendMetadataLiteral (Modules.FrontendMetadata fixities syns newtypes records defaults stricts fds) =
   application
     "FrontendMetadata"
     [ list (pair entity fixityLiteral) fixities,
@@ -447,7 +451,8 @@ frontendMetadataLiteral (Modules.FrontendMetadata fixities syns newtypes records
       list (triple string string string) newtypes,
       list (triple string string (list string)) records,
       list (triple string string string) defaults,
-      list (triple string (list boolean) string) stricts
+      list (triple string (list boolean) string) stricts,
+      classDependenciesLiteral fds
     ]
 
 sourceString :: SourceString -> String

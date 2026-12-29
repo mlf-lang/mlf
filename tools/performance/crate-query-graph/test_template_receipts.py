@@ -105,7 +105,7 @@ def write_fixture(root, f):
     nodes[pack(['Binding', f['owner']])] = dict(sha=contract, reads=[(finish_key, finish)], payload=None)
     interface = [s('fixture'), l(), l(), l(), l(), l(), l(), l(), l(),
         l(*(n(2, s(k), ty) for k, ty in f['types'].items())), s(''), s(''), l(),
-        n(220, l(), l(), l(), l(), l(), l())]
+        n(220, l(), l(), l(), l(), l(), l(), l())]
     opened = [s('MLF-OPEN-CRATE-2/checker-1'), s('compiler'), s('metadata'), l(), l(), l(final)]
     prefix.with_suffix('.mlfci').write_bytes(tree_document([n(242, *interface)], 3))
     prefix.with_suffix('.mlfco').write_bytes(open_bytes(8, opened))

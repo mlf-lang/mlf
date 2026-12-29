@@ -305,7 +305,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
                     'modules':[typed.text(x) for x in typed.list_values(fields[2])],'entry':typed.text(fields[10])}
         require(not body.startswith(ref.MAGIC),'legacy pair must have two text artifacts')
         fields=typed.unpack(metadata.decode('utf-8','strict'))
-        require(len(fields)==15 and fields[0]=='MLFCI-6','exact legacy interface framing')
+        require(len(fields)==15 and fields[0]=='MLFCI-7','exact legacy interface framing')
         object_fields=typed.unpack(body.decode('utf-8','strict'))
         require(len(object_fields)==4 and object_fields[0]=='MLFCO-2' and object_fields[1]==fields[1],
                 'exact complete projected legacy object framing/identity')
