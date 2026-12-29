@@ -6580,9 +6580,19 @@ readyTotalAt cs known depth expression =
                 Nothing -> False
               _ -> False
 
+-- Among static bindings only strings are known WHNF. Look up individual
+-- names in the current scope without evaluating the string payload.
+isStaticString :: Output -> XName -> Bool
+isStaticString state name = case lookupStaticString state name of
+  Just _ -> True
+  Nothing -> False
+
 readyName :: IntSet -> Map XName CGBinding -> Map String String -> XName -> Bool
-readyName whnf scope known name =
-  if IS.member (O.nameId name) whnf
+readyName whnf = readyNameBy (\name -> IS.member (O.nameId name) whnf)
+
+readyNameBy :: (XName -> Bool) -> Map XName CGBinding -> Map String String -> XName -> Bool
+readyNameBy isStatic scope known name =
+  if isStatic name
     then True
     else case M.lookup O.compareName name scope of
       Nothing -> False
@@ -6596,7 +6606,10 @@ readyName whnf scope known name =
 -- along the barrier-free demand prefix `entry`. Bounded to 8 names so a single
 -- let never duplicates long force chains; every name must be in lexical `scope`.
 demandForcePrefix :: IntSet -> Map XName CGBinding -> Map String String -> XName -> [XName] -> Maybe [XName]
-demandForcePrefix whnf scope known binder names =
+demandForcePrefix whnf scope known = demandForcePrefixBy scope (readyName whnf scope known)
+
+demandForcePrefixBy :: Map XName CGBinding -> (XName -> Bool) -> XName -> [XName] -> Maybe [XName]
+demandForcePrefixBy scope ready binder names =
   let go count revAcc remaining =
         case remaining of
           [] -> Nothing
@@ -6604,7 +6617,7 @@ demandForcePrefix whnf scope known binder names =
             if O.eqName binder first
               then Just (L.reverse revAcc)
               else
-                if readyName whnf scope known first
+                if ready first
                   then go count revAcc rest
                   else
                     if count >= 8
@@ -6638,11 +6651,10 @@ emitDemandedLet ::
   Build a
 emitDemandedLet pending fs scope binder rhs body continue = do
   state <- get
-  let whnf = staticWhnf state
-      families = constructorFamilies state
-      demands = case pending of
+  let demands = case pending of
         Just saved -> saved
-        Nothing -> A.letBodyDemandsWith whnf families (directWorkerDemands state) fs body
+        -- Join parameters can shadow static names during demand analysis.
+        Nothing -> A.letBodyDemandsWith (staticWhnf state) (constructorFamilies state) (directWorkerDemands state) fs body
       isFactory = case O.applications rhs of
         (IR.CVar n, args) -> case lookupCrateFactory state n of
           Just (_, arity) -> L.length args == arity
@@ -6658,7 +6670,7 @@ emitDemandedLet pending fs scope binder rhs body continue = do
       let prefixOpt =
             if isFactory
               then Just []
-              else demandForcePrefix whnf scope known binder (A.demandNames entry)
+              else demandForcePrefixBy scope (readyNameBy (isStaticString state) scope known) binder (A.demandNames entry)
       case prefixOpt of
         Just toForce -> do
           scope' <- forcePrefixInScope scope toForce
@@ -6688,7 +6700,7 @@ thunkWithReady scope expression =
         state <- get
         binding <- lookupName scope n
         val <- bindingOperand binding
-        cgPure (val, readyName (staticWhnf state) scope (forcedValues state) n)
+        cgPure (val, readyNameBy (isStaticString state) scope (forcedValues state) n)
     IR.CInt _ -> do val <- evaluate scope expression; cgPure (val, True)
     IR.CDouble _ -> do val <- evaluate scope expression; cgPure (val, True)
     IR.CBool _ -> do val <- evaluate scope expression; cgPure (val, True)
@@ -6710,10 +6722,10 @@ thunkWithReady scope expression =
                   else do val <- suspended scope expression; cgPure (val, False)
             _ -> do
               state <- get
-              let known = forcedValues state; whnf = staticWhnf state; cs = constructors state
+              let ready = readyNameBy (isStaticString state) scope (forcedValues state)
               -- Facts are scoped to dominated uses by Build's branch/definition
               -- boundaries. Reuse only those facts; never force another leaf.
-              if readyTotal cs whnf scope known expression && L.not (IR.hasJoin expression)
+              if readyTotalBy (constructors state) ready expression && L.not (IR.hasJoin expression)
                 then do val <- evaluate scope expression; cgPure (val, True)
                 else do val <- suspended scope expression; cgPure (val, False)
 
@@ -7003,10 +7015,9 @@ recursiveBindings :: Map XName CGBinding -> [(XName, IR.RuntimeRep, IR.CoreExpr)
 recursiveBindings scope bindings body = do
   state <- get
   let fs = functions state
-      whnf = staticWhnf state
       large = M.size scope + L.length bindings > 128 || O.remainingSize 16384 body < 0
       needsHole (name, _, _) =
-        if IS.member (O.nameId name) whnf
+        if isStaticString state name
           then False
           else case M.lookup O.compareName name fs of
             Nothing -> True
@@ -7428,7 +7439,7 @@ isProvenWhnfErased state scope known expr =
     IR.CDouble _ -> True
     IR.CBool _ -> True
     IR.CString _ -> True
-    IR.CVar n -> readyName (staticWhnf state) scope known n
+    IR.CVar n -> readyNameBy (isStaticString state) scope known n
     IR.CCon c ->
       case M.lookup compareString c (constructors state) of
         Just (_, 0) -> True
@@ -7447,7 +7458,7 @@ isNurseryExemptErased state scope expr =
         Just (_, 0) -> True
         _ -> False
     IR.CVar n ->
-      IS.member (O.nameId n) (staticWhnf state)
+      isStaticString state n
         || ( case M.lookup O.compareName n scope of
                Just (CGUnboxedDouble _) -> True
                _ -> False
