@@ -908,6 +908,138 @@ guestHsCppCases parent = do
  expect neg ["plan"] False "cpp-defines value must be a single-line string"
  writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "FOO" (text "1"), field "FOO(x)" (text "x")])]
  expect neg ["plan"] False "duplicate cpp-defines macro"
+ -- 8. Four-component Hackage PVP version unit & integration regression (B1).
+ let expectValidVer v = H.assert (M.validVersion v) ("expected valid version: " ++ v)
+ let expectInvalidVer v = do
+      H.assert (S.not (M.validVersion v)) ("expected invalid version: " ++ v)
+      case M.minVersionMacro v of
+       Left err -> H.assert (H.contains "invalid version for CPP MIN_VERSION macro" err) ("unexpected minVersionMacro error for " ++ v ++ ": " ++ err)
+       Right ok -> H.assert False ("minVersionMacro unexpectedly accepted invalid version " ++ v ++ ": " ++ ok)
+ let expectMacroEq v expected =
+      case M.minVersionMacro v of
+       Left err -> H.assert False ("minVersionMacro failed for " ++ v ++ ": " ++ err)
+       Right actual -> H.assert (eqString actual expected) ("minVersionMacro mismatch for " ++ v ++ ": expected " ++ expected ++ ", got " ++ actual)
+ S.mapM_ expectValidVer ["0.1.0", "1.2.3", "01.08.009", "0.6.3.0", "4.17.2.1", "00.06.003.00", "1.2.3.9999999999"]
+ S.mapM_ expectInvalidVer ["", "1", "1.2", "1.2.3.4.5", "1.2.3.", ".1.2.3", "1..2.3", "0.6.3.0-rc1", "0.6.3.a", "0.6.3.-1", "0.6.3. 0"]
+ let expected063 = "(((a)<0)||((a)==0&&(b)<6)||((a)==0&&(b)==6&&(c)<=3))"
+ expectMacroEq "0.6.3" expected063
+ expectMacroEq "0.6.3.0" expected063
+ expectMacroEq "0.6.3.7" expected063
+ expectMacroEq "00.06.003.00" expected063
+ expectMacroEq "0.6.3.9999999999" expected063
+ S.mapM_ (\v -> do
+  H.assert (M.validVersion v) ("expected valid 4-part version before 9-digit CPP check: " ++ v)
+  case M.minVersionMacro v of
+   Left err -> H.assert (H.contains "CPP MIN_VERSION component exceeds supported 9-digit range" err) ("unexpected 9-digit error for " ++ v ++ ": " ++ err)
+   Right ok -> H.assert False ("minVersionMacro unexpectedly accepted >9-digit component in " ++ v ++ ": " ++ ok)) ["1.2.1000000000.0", "1000000000.0.0.0"]
+ let pvpDir = directory ++ "/pvp4"
+ let pvpDepDir = pvpDir ++ "/transformers-pvp"
+ let pvpAppDir = pvpDir ++ "/app"
+ let pvpRelDir = pvpDir ++ "/rel"
+ let pvpConsDir = pvpDir ++ "/rel-consumer"
+ O.mkdir pvpDepDir
+ O.mkdir pvpAppDir
+ O.mkdir (pvpConsDir ++ "/app")
+ let writePvpDep ver =
+      J.write (pvpDepDir ++ "/mlf-package.json")
+        (obj
+          [ field "format" (J.num 1)
+          , field "name" (text "transformers-pvp")
+          , field "version" (text ver)
+          , field "source-syntax" (text "mlf-haskell-v1")
+          , field "library" (obj [field "modules" (obj [field "TransPvp" (text "TransPvp.hs")])])
+          ])
+ writePvpDep "0.6.3.0"
+ writeFile (pvpDepDir ++ "/TransPvp.hs")
+   ( "{-# LANGUAGE CPP #-}\n"
+   ++ "module TransPvp (liftCallCC') where\n"
+   ++ "-- Russell O'Connor's comment with apostrophe\n"
+   ++ "liftCallCC' :: Int -> Int\n"
+   ++ "#if MIN_VERSION_base(4,17,0)\n"
+   ++ "liftCallCC' w' = let w'' = w' + 3 in w''\n"
+   ++ "#else\n"
+   ++ "liftCallCC' w' = 0\n"
+   ++ "#endif\n"
+   )
+ J.write (pvpAppDir ++ "/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "mtl-pvp")
+     , field "version" (text "2.3.2.0")
+     , field "source-syntax" (text "haskell2010")
+     , field "dependencies" (obj [field "transformers-pvp" (obj [field "path" (text "../transformers-pvp")])])
+     , field "executables" (obj [field "hello" (obj [field "main" (text "Main.hs")])])
+     ])
+ let validPvpMain =
+      "{-# LANGUAGE CPP #-}\n"
+      ++ "module Main where\n"
+      ++ "import TransPvp\n"
+      ++ "main = printInt (\n"
+      ++ "#if MIN_VERSION_transformers_pvp(0,6,3) && !MIN_VERSION_transformers_pvp(0,6,4)\n"
+      ++ "  let w' = 60 in liftCallCC' w'\n"
+      ++ "#else\n"
+      ++ "  999\n"
+      ++ "#endif\n"
+      ++ "  )\n"
+ writeFile (pvpAppDir ++ "/Main.hs") validPvpMain
+ let pvpCtx = Context pvpDir (manager parent) (compiler parent) (pvpDir ++ "/build") (windows parent)
+ expect pvpCtx ["plan"] True ""
+ expect pvpCtx ["build"] True ""
+ pvpRep0 <- report pvpCtx
+ H.assert (J.getBool "complete" False pvpRep0) "4-component PVP build did not complete"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate transformers-pvp/0.6.3.0/library" pvpRep0))) "4-component PVP dep crate missing from initial build report"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate mtl-pvp/2.3.2.0/target-hello" pvpRep0))) "4-component PVP root executable missing from initial build report"
+ runBinary pvpCtx "63\n"
+ -- Bumping the 4th PVP component updates crate identity without losing MIN_VERSION_transformers_pvp(0,6,3).
+ writePvpDep "0.6.3.1"
+ expect pvpCtx ["build"] True ""
+ pvpRep1 <- report pvpCtx
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate transformers-pvp/0.6.3.1/library" pvpRep1))) "4th PVP component bump unexpectedly reused stale dep crate"
+ runBinary pvpCtx "63\n"
+ -- Checked release export + downstream release consumption preserves 4-component PVP version (readRelease).
+ let relStem = pvpDir ++ "/release-cmd"
+ relCode <- O.exec pvpDir [manager parent, "--manifest", pvpDepDir ++ "/mlf-package.json", "--compiler", compiler parent, "--build-dir", pvpDir ++ "/rel-build", "release", pvpRelDir] "" (relStem ++ ".out") (relStem ++ ".err") 1800
+ relErr <- readFile (relStem ++ ".err")
+ H.assert (relCode == 0) ("4-component PVP release export failed: " ++ relErr)
+ relJson <- J.read (pvpRelDir ++ "/release.json")
+ H.assert (eqString (J.getText "version" "" relJson) "0.6.3.1") ("release.json did not preserve 4-component PVP version: " ++ J.render relJson)
+ relDigest <- fileDigest (pvpRelDir ++ "/release.json")
+ J.write (pvpConsDir ++ "/app/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "pvp-rel-consumer")
+     , field "version" (text "1.0.0.0")
+     , field "source-syntax" (text "haskell2010")
+     , field "dependencies" (obj [field "transformers-pvp" (obj [field "release" (text "../../rel"), field "sha256" (text relDigest)])])
+     , field "executables" (obj [field "hello" (obj [field "main" (text "Main.hs")])])
+     ])
+ writeFile (pvpConsDir ++ "/app/Main.hs") validPvpMain
+ let pvpConsCtx = Context pvpConsDir (manager parent) (compiler parent) (pvpConsDir ++ "/build") (windows parent)
+ expect pvpConsCtx ["build"] True ""
+ pvpConsRep <- report pvpConsCtx
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate pvp-rel-consumer/1.0.0.0/target-hello" pvpConsRep))) "4-component PVP release consumer target missing from build report"
+ runBinary pvpConsCtx "63\n"
+ -- CPP failure after Haskell apostrophe identifiers does not emit -Winvalid-pp-token stderr noise.
+ writeFile (pvpAppDir ++ "/Main.hs") ("{-# LANGUAGE CPP #-}\n-- O'Connor's note\nmodule Main where\nw' :: Int\nw' = 1\n#if 1 +\nmain = printInt w'\n#endif\n")
+ (_, cppNoiseErr) <- expect pvpCtx ["build"] False "CPP preprocessing failed"
+ H.assert (S.not (H.contains "invalid-pp-token" cppNoiseErr)) ("CPP error leaked -Winvalid-pp-token warning: " ++ cppNoiseErr)
+ H.assert (S.not (H.contains "missing terminating" cppNoiseErr)) ("CPP error leaked apostrophe token warning: " ++ cppNoiseErr)
+ writeFile (pvpAppDir ++ "/Main.hs") validPvpMain
+ -- Negative 4-part PVP manifest validation checks via mlfpkg plan.
+ let checkBadVersion badVer = do
+      J.write (negDir ++ "/app/mlf-package.json")
+        (obj
+          [ field "format" (J.num 1)
+          , field "name" (text "neg-ver")
+          , field "version" (text badVer)
+          , field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])
+          ])
+      writeFile (negDir ++ "/app/Main.emlf") "module Main where\nmain = printInt 1\n"
+      expect neg ["plan"] False "version must be MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH.REVISION"
+ S.mapM_ checkBadVersion ["1.2", "1.2.3.4.5", "0.6.3.", "0.6.3.0-rc1", "0.6.3.a"]
+ -- Oversized >9-digit component inside a 4-part PVP dependency version still fails closed.
+ writePvpDep "1.2.1000000000.0"
+ expect pvpCtx ["plan"] False "CPP MIN_VERSION component exceeds supported 9-digit range"
  assertNoLeakedCppTmp "after negative validation checks"
  restoreTmp
 checkManifestDrift :: String -> String -> String -> IO ()

@@ -199,27 +199,31 @@ normalizeVersionComponent part =
 
 minVersionMacro :: String -> Either String String
 minVersionMacro version =
-  case O.split 46 version of
-    [majS, minS, patS] -> do
-      maj <- normalizeVersionComponent majS
-      minor <- normalizeVersionComponent minS
-      pat <- normalizeVersionComponent patS
-      Right
-        ( "(((a)<"
-            ++ maj
-            ++ ")||((a)=="
-            ++ maj
-            ++ "&&(b)<"
-            ++ minor
-            ++ ")||((a)=="
-            ++ maj
-            ++ "&&(b)=="
-            ++ minor
-            ++ "&&(c)<="
-            ++ pat
-            ++ "))"
-        )
-    _ -> Left ("invalid version for CPP MIN_VERSION macro: " ++ version)
+  let buildMacro majS minS patS = do
+        maj <- normalizeVersionComponent majS
+        minor <- normalizeVersionComponent minS
+        pat <- normalizeVersionComponent patS
+        Right
+          ( "(((a)<"
+              ++ maj
+              ++ ")||((a)=="
+              ++ maj
+              ++ "&&(b)<"
+              ++ minor
+              ++ ")||((a)=="
+              ++ maj
+              ++ "&&(b)=="
+              ++ minor
+              ++ "&&(c)<="
+              ++ pat
+              ++ "))"
+          )
+   in if S.not (validVersion version)
+        then Left ("invalid version for CPP MIN_VERSION macro: " ++ version)
+        else case O.split 46 version of
+          [majS, minS, patS] -> buildMacro majS minS patS
+          [majS, minS, patS, _] -> buildMacro majS minS patS
+          _ -> Left ("invalid version for CPP MIN_VERSION macro: " ++ version)
 
 sanitizeMacroName :: String -> String
 sanitizeMacroName name = O.replace "-" "_" name
@@ -817,7 +821,12 @@ validModuleFor allowPrelude text =
       && S.not (eqString text "MLF.Primitive" || (eqString text "Prelude" && S.not allowPrelude))
   )
 
-validVersion = P.validPackageVersion
+validVersion :: String -> Bool
+validVersion text =
+  let parts = O.split 46 text
+      count = S.length parts
+   in (count == 3 || count == 4)
+        && S.all (\part -> stringLength part > 0 && S.all digit (codes part)) parts
 
 allowPreludeModule package kind =
   eqString kind "library"
@@ -1747,7 +1756,9 @@ readPackageHeaderWith cache path =
     O.require (J.equal (J.get "format" value) (J.num 1)) (path ++ ": expected format 1")
     let name = J.getText "name" "" value
     O.require (validName name) (path ++ ": invalid package name")
-    O.require (validVersion (J.getText "version" "" value)) "version must be MAJOR.MINOR.PATCH"
+    O.require
+      (validVersion (J.getText "version" "" value))
+      "version must be MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH.REVISION"
     let allowPrelude =
           if J.has "allow-prelude-module" value
             then case J.get "allow-prelude-module" value of
