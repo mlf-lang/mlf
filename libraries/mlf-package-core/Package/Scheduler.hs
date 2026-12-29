@@ -114,11 +114,49 @@ effectiveStrategy b selected =
           ]
    in strategy
 
-planJob b selected =
-  J.set
-    "strategy"
-    (effectiveStrategy b selected)
-    (J.set "selection" selected (job "build-plan" ("assemble-" ++ requestKey selected) []))
+planJob b helper selected =
+  let strategy = effectiveStrategy b selected
+      action = J.set "strategy" strategy
+        (J.set "selection" selected (job "build-plan" ("assemble-" ++ requestKey selected) []))
+   in if B.installedMode strategy then J.set "helper" helper action else action
+
+-- The caller supplies a plan, never a receipt path. Both entry points
+-- derive a key from the current graph, actual tool identities and complete
+-- effective request. Only the compiler can originate the in-memory proof.
+moduleReceipt b plan strategy name target = do
+  let profile = B.pgoForTarget b (M.rootPackage (B.graph b)) name
+      eligible = B.installedMode strategy && J.equal (J.get "crate-layout" strategy) (J.str "multi")
+        && B.supportsNativeCrates b && S.null (J.items profile)
+  location <- if eligible then B.targetStore b else ioReturn Nothing
+  case location of
+    Nothing -> ioReturn Nothing
+    Just root -> do
+      let tools = B.tools b
+          compilerTools = J.set "manager" (J.get "compiler" tools) tools
+          inputs = B.info [("plan",plan),("strategy",strategy),("name",J.str name),("target",target),
+            ("cache",J.str (B.cacheDirectory b)),("tools",compilerTools)]
+      -- A direct compiler plan can publish the runner alongside mlfpkg.
+      -- Manager plans also bind the actual scheduler helper in the job.
+      request <- if eqString name "mlfpkg" && eqString (M.packageName (M.rootPackage (B.graph b))) "mlf-compiler"
+        then do
+          helper <- runner b
+          ioReturn (J.set "installed-helper" helper inputs)
+        else ioReturn inputs
+      receipt <- B.targetReceipt b root request
+      ioReturn (Just receipt)
+
+restoreModuleTarget b checkInputs offered = case offered of
+  Nothing -> ioReturn Nothing
+  Just receipt -> B.optionalCheck (do
+    doc <- B.readTargetReceipt receipt
+    let report = J.get "report" doc
+        result = J.get "result" doc
+    headers <- B.targetHeaders b
+    O.require (J.equal (J.get "runtime_header_bindings" report)
+        (J.Array [J.object [("bindings",headers)]])) "changed runtime headers"
+    checkInputs report
+    B.verifyTargetProducts b (J.get "inventory" doc) result
+    ioReturn (result,report))
 
 runPlanJob b selected = do
   let work = B.directory b
@@ -145,50 +183,68 @@ runPlanJob b selected = do
                   (J.set "runtime" (J.get "runtime-path" (B.tools b)) config)
               )
           )
-  J.write plan (resolvedPlan (B.graph b) (B.initial b) settings (J.str (B.cacheDirectory b)))
-  ignored <-
-    B.capture
-      b
-      work
-      ( S.append
-          [ B.compiler b,
-            "build",
-            "--plan",
-            plan,
-            "--target",
-            name,
-            "--build-dir",
-            work ++ "/compiler",
-            "--cache-dir",
-            B.cacheDirectory b,
-            "--build-report",
-            resultPath,
-            "-o",
-            output
-          ]
-          (strategyArguments strategy)
-      )
-      ""
-      ""
-  report <- J.read resultPath
-  let result = J.get "result" report
-  O.require
-    ( J.getBool "complete" False report
-        && J.equal (J.get "strategy" report) strategy
-        && eqString (J.getText "target" "" report) name
-        && eqString (J.getText "output" "" report) output
-    )
-    "compiler build report does not match the requested target and strategy"
-  artifact <- checkedArtifact name result
-  O.require
-    (eqString artifact (B.cacheDirectory b ++ "/" ++ J.getText "key" "" result))
-    "compiler plan returned an artifact outside the selected cache"
-  actual <- fileDigest output
-  O.require
-    (J.equal (J.get (O.base output) (J.get "files" result)) (J.str actual))
-    "compiler output differs from its target artifact"
-  mergeReport b (J.set "id" (J.str name) selected) report
-  ioReturn result
+      original = resolvedPlan (B.graph b) (B.initial b) settings (J.str (B.cacheDirectory b))
+  prepared <- if B.installedMode strategy
+    then do
+      -- The outer manager is not the executable running emlf build. Bind
+      -- its identity in addition to the tools the compiler verifies itself.
+      salt <- B.fingerprint b (B.info [("manager",J.get "manager" (B.tools b)),("job",selected),
+        ("jobs",J.get "jobs" config)])
+      ioReturn (J.set "installed-caller" (J.str salt) original)
+    else ioReturn original
+  J.write plan prepared
+  receipt <- moduleReceipt b prepared strategy name (J.get "target" (J.get "selection" selected))
+  -- The manager also verifies all scheduled jobs together at publication.
+  restored <- restoreModuleTarget b (\_ -> ioReturn ()) receipt
+  case restored of
+    Just (result,saved) -> do
+      report <- if B.directBackend config then B.codegenReport saved else ioReturn saved
+      mergeReport b (J.set "id" (J.str name) selected) report
+      ioReturn result
+    Nothing -> do
+      ignored <-
+        B.capture
+          b
+          work
+          ( S.append
+              [ B.compiler b,
+                "build",
+                "--plan",
+                plan,
+                "--target",
+                name,
+                "--build-dir",
+                work ++ "/compiler",
+                "--cache-dir",
+                B.cacheDirectory b,
+                "--build-report",
+                resultPath,
+                "-o",
+                output
+              ]
+              (strategyArguments strategy)
+          )
+          ""
+          ""
+      report <- J.read resultPath
+      let result = J.get "result" report
+      O.require
+        ( J.getBool "complete" False report
+            && J.equal (J.get "strategy" report) strategy
+            && eqString (J.getText "target" "" report) name
+            && eqString (J.getText "output" "" report) output
+        )
+        "compiler build report does not match the requested target and strategy"
+      artifact <- checkedArtifact name result
+      O.require
+        (eqString artifact (B.cacheDirectory b ++ "/" ++ J.getText "key" "" result))
+        "compiler plan returned an artifact outside the selected cache"
+      actual <- fileDigest output
+      O.require
+        (J.equal (J.get (O.base output) (J.get "files" result)) (J.str actual))
+        "compiler output differs from its target artifact"
+      mergeReport b (J.set "id" (J.str name) selected) report
+      ioReturn result
 
 request name target publish =
   B.info
@@ -239,10 +295,13 @@ checkModules b requests = do
   _ <- checkModulesWith b (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
   ioReturn ()
 
-buildModuleTarget b builtin name target = do
+buildModuleTarget = buildModuleTargetUsing False
+
+buildModuleTargetUsing managed b builtin name target = do
   let root = M.rootPackage (B.graph b)
-      finish _ providers = B.moduleProgram b root name target providers
-  results <- checkModulesWith b builtin [request name target True] (B.moduleLibrary b) finish
+      finish _ providers = B.moduleProgramUsing managed b root name target providers
+  results <- B.withBufferedReport b (B.withScheduleCache b
+    (checkModulesWith b builtin [request name target True] (B.moduleLibrary b) finish))
   case results of
     [result] -> ioReturn result
     _ -> O.fatal "expected one installed program"
@@ -3905,7 +3964,7 @@ execute b buildExecutables libraryOnly requests =
               else ioReturn ()
             planned <-
               if delegated
-                then ioReturn (S.map (planJob b) requests)
+                then ioReturn (S.map (planJob b helper) requests)
                 else do
                   detailed <- planTargets b [] requests
                   ioReturn (if J.has "link-mode" config then splitJobs (J.getText "link-mode" "" config) detailed else detailed)
@@ -3978,8 +4037,13 @@ execute b buildExecutables libraryOnly requests =
                         else case validateAndPlanGraph b jobsLimit candJobs of
                           Left _ -> Nothing
                           Right candPlan -> Just (candJobs, RouteConcurrent candPlan)
+            -- A private serial hit needs no worker or compiler build
+            -- process. Always retain whole-plan supervision for a deadline.
+            localReceipt <- if delegated && B.installedMode config && jobsLimit == 1 && S.not (J.has "timeout" config)
+              then B.targetStore b
+              else ioReturn Nothing
             (jobs, selectedRoute) <-
-              if (jobsLimit == 1) && (S.not delegated && S.not supervisedTimeout)
+              if (jobsLimit == 1) && ((S.not delegated || S.isJust localReceipt) && S.not supervisedTimeout)
                 then ioReturn (baseJobs, RouteSerial)
                 else
                   if S.not baseConcurrentEligible
@@ -4144,7 +4208,7 @@ execute b buildExecutables libraryOnly requests =
             case selectedRoute of
               RouteSerial -> do
                 useFusedSession <-
-                  if fusedSchedule && (S.not libraryOnly && B.supportsUnifiedDagSession b)
+                  if S.not delegated && (fusedSchedule && (S.not libraryOnly && B.supportsUnifiedDagSession b))
                     then B.compilerMatchesExecutable b directory
                     else ioReturn False
                 if useFusedSession

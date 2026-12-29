@@ -427,10 +427,12 @@ emitStage noIncremental kind arguments = case kind of
   "library-object" -> ioBind (PlanBuild.objectCommandWith noIncremental False kind arguments) requireResult
   _ -> fatal crateUsage
 
+buildCommand :: PreludeMode -> [String] -> [String] -> IO ()
 buildCommand mode paths arguments = case arguments of
   "--no-incremental" : rest -> buildCommandWith True mode paths rest
   _ -> buildCommandWith False mode paths arguments
 
+buildCommandWith :: Bool -> PreludeMode -> [String] -> [String] -> IO ()
 buildCommandWith noIncremental mode paths arguments = case arguments of
   ["--emit", "checked-modules", "--print-module-pins", "--steps", plan, spec, "-o", prefix] ->
     if L.any invalidCheckedPlanArg [plan,spec,prefix]

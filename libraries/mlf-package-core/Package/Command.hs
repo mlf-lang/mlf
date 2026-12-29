@@ -25,7 +25,7 @@ usage :: String
 usage =
   "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | check [--no-incremental] [--target NAME ...]\n              build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native|installed] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
     ++ Scheduler.buildSchedule J.empty
-    ++ ".\nFor multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
+    ++ ".\nWith --link-mode installed, --timeout limits each entire executable target, even with --jobs 1 --schedule split.\nFor other multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
 
 -- Plans and build caches keep the full snapshot. Only fetched packages
 -- have a resolution identity independent of the working tree.

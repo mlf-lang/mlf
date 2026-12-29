@@ -200,10 +200,30 @@ manager select the link mode without adding that override to the jobs.
 For an executable and source dependencies, `--link-mode installed`
 opts into the [module artifact path](compiler-entry-unification.md#linking-a-source-plan-through-module-artifacts).
 It requires multi-crate layout, one backend and a target without
-whole-program PGO. Each executable runs as one supervised compiler plan.
+whole-program PGO. Each executable is one build plan.
+With `--timeout N`, the runner gives each target N seconds in total,
+including when you specify `--jobs 1 --schedule split`.
 `split` invokes separate compiler processes for checking and emission.
 `fused` uses the configured compiler in the plan process. Both validate
 the installed files before using the selected libraries.
+
+For local source builds on POSIX, you can set `MLF_CHECKED_STORE` to
+an existing, canonical, absolute directory that only the compiler and
+package manager can write. Keep it private and separate from all build
+and cache directories. A successfully verified plan can commit a private
+target record there. Do not share it or include it in release packages.
+The record binds the resolved request, source snapshot, compiler and tools
+(including the manager's resolved build runner), builtin pair, runtime header
+bindings and all recorded product files.
+Reuse rechecks file contents, including action stamps and query reports.
+For a match, a serial manager without an explicit timeout can avoid
+starting a compiler build. Tool identity and header probes still run.
+
+Missing or damaged records, changed inputs, `MLF_INCREMENTAL=0` and
+`emlf build --no-incremental` take the full verification path. This
+optimization excludes checked releases, CPP inputs, profiling and runtime
+archive selection. Ordinary action cache hits still require verification
+when the private record cannot be used.
 
 For IR and native linking, both schedules use the same multi-crate dependency DAG and artifact cache.
 For multi-crate builds with `--jobs 1`:

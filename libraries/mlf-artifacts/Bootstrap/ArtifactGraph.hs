@@ -13,7 +13,7 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Installed (..), installed, loadInterfaces, loadObjects, ModuleAdmission, loadModuleObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
+    Installed (..), installed, loadInterfaces, loadObjects, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
     Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
@@ -740,12 +740,17 @@ loadObjects budget witness = loadInstalled budget witness (\provider _ _ -> Righ
 -- Evidence of object admission for these inputs and this budget only.
 -- The CI pin binds the ordered dependency table and each physical pin.
 -- Publication and the lifetime of a check are the caller's responsibility.
-data ModuleAdmission = ModuleAdmission !AT.Budget !Installed !String !String
+data ModuleAdmission = ModuleAdmission !AT.Budget !Installed !String !String !Provider
+
+-- Only immutable interface evidence crosses an action boundary. Drop the
+-- checked implementation and retain precisely the direct edges we verified.
+moduleAdmission budget request file stamp (Provider children pair row _ access) =
+  ModuleAdmission budget request file stamp (Provider children pair row Nothing access)
 
 sameAdmission budget (Installed name path pin paths implicit) file object prior =
   case prior of
     Nothing -> False
-    Just (ModuleAdmission start (Installed pkg ci actual direct builtin) co stamp,expected) ->
+    Just (ModuleAdmission start (Installed pkg ci actual direct builtin) co stamp _,expected) ->
       AT.sameBudget budget start && eqString name pkg && eqString path ci &&
       eqString pin actual && eqList eqString paths direct && eqMaybe eqString implicit builtin &&
       eqString file co && eqString stamp expected && eqString object expected
@@ -753,6 +758,47 @@ sameAdmission budget (Installed name path pin paths implicit) file object prior 
 -- Only the final root returns report data and an admission. Check private
 -- bindings for every expanded object, including intermediate providers.
 loadModuleObjects budget witness inputs =
+  loadModuleRows budget witness M.empty M.empty inputs
+
+-- The installed builder opens the implicit provider once per invocation.
+-- An admission authorizes this exact snapshot, never a subsequent file read.
+admitModulePrelude budget witness request@(Installed name path _ _ _) body = AP.attempt (do
+  AP.need (ensure (eqString name Artifact.builtinCrateIdentity) "expected the module builtin")
+  providers <- loadObjects budget witness [(request,Nothing)] >>= AP.need
+  provider <- case providers of
+    [single] -> ioReturn single
+    _ -> AP.need (Left "expected one module builtin")
+  let file = Artifact.objectPath path
+  actual <- canonicalPath file
+  AP.need (ensure (eqString file actual) "artifact graph noncanonical path")
+  _ <- Artifact.readPinnedObjectWithInterfaces [] file body (interface provider) >>= AP.need
+  ioReturn (moduleAdmission budget request file body provider))
+
+-- Rebuild the two resolver indexes from this invocation's qualified
+-- snapshots. Match every ordered request and physical dependency before
+-- carrying a surface forward. The last row always undergoes full admission.
+loadModuleRoot budget witness prior request file = AP.attempt (do
+  let pair (Installed _ path _ _ _) object =
+        let n = stringLength path
+         in n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci" && eqString object (Artifact.objectPath path)
+      add (seen,done,rows) (item@(Installed name path _ _ _),co,stamp,
+                             proof@(ModuleAdmission _ _ _ _ provider@(Provider children _ _ _ _))) = do
+        ensure (M.notMember compareString name done && M.notMember compareString path seen &&
+                pair item co && sameAdmission budget item co stamp (Just (proof,stamp))) "different checked module provider"
+        let current child = case M.lookup compareString (identity child) done of
+              Nothing -> Left "missing checked module dependency"
+              Just found -> Right (dependency found)
+        selected <- traverseEither current children
+        checkRows name (map dependency children) selected
+        let locations = M.insert compareString path provider seen
+            ready = M.insert compareString name provider done
+        seq locations (seq ready (Right (locations,ready,(provider,Nothing) : rows)))
+  AP.need (ensure (pair request file) "unexpected checked module object location")
+  (seen,done,rows) <- AP.need (foldEither add (M.empty,M.empty,[]) prior)
+  root <- loadModuleRows budget witness seen done [(request,Just file,Nothing)] >>= AP.need
+  ioReturn (append (reverse rows) root))
+
+loadModuleRows budget witness seen done inputs =
   let retain root provider _ original = case original of
         Nothing -> Right (provider,Nothing)
         Just (result,object) -> do
@@ -762,9 +808,9 @@ loadModuleObjects budget witness inputs =
             Just (request,path) -> case AP.indexParts object of
               (Index.Index imports _ _ _ groups,_) ->
                 let total = length groups
-                    admission = ModuleAdmission budget request path (Artifact.crateObjectFingerprint (interface provider))
+                    admission = moduleAdmission budget request path (Artifact.crateObjectFingerprint (interface provider)) provider
                  in seq total (seq admission (Right (provider,Just (imports,total,admission))))
-   in loadResolved budget witness retain True inputs
+   in loadResolvedFrom seen done budget witness retain True inputs
 
 -- Preserve the full body inventory only for a native consumer. Do not
 -- expose private names to downstream source or admit them as offers.
@@ -779,7 +825,9 @@ loadOriginals budget witness =
 loadInstalled budget witness retain objects inputs =
   loadResolved budget witness (\_ -> retain) objects (map (\(row,file) -> (row,file,Nothing)) inputs)
 
-loadResolved budget witness retain objects inputs = AP.attempt (do
+loadResolved = loadResolvedFrom M.empty M.empty
+
+loadResolvedFrom initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
         Nothing -> Left ("missing earlier artifact interface " ++ path)
         Just provider -> Right (Ref (identity provider) path)
@@ -852,7 +900,7 @@ loadResolved budget witness retain objects inputs = AP.attempt (do
           seq more (paths more rest)
   if objects then paths Set.empty (concatMap (\(Installed _ path _ _ _,file,_) -> path : maybe [] (\f -> [f]) file) inputs)
     else ioReturn ()
-  walk M.empty M.empty [] inputs)
+  walk initialSeen initialDone [] inputs)
 
 -- A trusted resolver pin identifies the declaration and public surface
 -- claimed by this package. It cannot testify to the deleted source or to
