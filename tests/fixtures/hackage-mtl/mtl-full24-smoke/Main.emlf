@@ -1,0 +1,38 @@
+module Main where
+
+import Control.Monad.Accum (MonadAccum (..))
+import Control.Monad.Select (MonadSelect (..))
+import Control.Monad.Trans.Accum (AccumT, runAccum)
+import Control.Monad.Trans.Reader (ReaderT, ask, runReaderT)
+import Control.Monad.Trans.Select (SelectT, runSelect)
+import Data.Functor.Identity (Identity)
+
+-- Both capabilities cross the ReaderT instance derived via the lifting wrapper.
+history :: ReaderT String (AccumT String Identity) String
+history = do
+  start <- look
+  extra <- ask
+  add extra
+  before <- accum (\seen -> (seen, "!"))
+  after <- look
+  pure (start ++ "/" ++ before ++ "/" ++ after)
+
+choose :: ReaderT Int (SelectT Int Identity) Int
+choose = select (\score -> if score 1 >= score 2 then 1 else 2)
+
+search :: ReaderT Int (SelectT Int Identity) Int
+search = do
+  tens <- choose
+  ones <- choose
+  radix <- ask
+  pure (radix * tens + ones)
+
+-- With the second digit fixed at 1, 11 beats 21. Exploring both gives 22.
+rank :: Int -> Int
+rank n = if n == 22 then 100 else 50 - n
+
+main :: IO ()
+main = do
+  print (runAccum (runReaderT history "b") "a")
+  print (runSelect (runReaderT search 10) rank)
+  print (runSelect (runReaderT search 10) (\n -> 50 - n))
