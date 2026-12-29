@@ -57,7 +57,21 @@ sourceFixities :: SourceFrontendDecls -> [FixityDecl]
 sourceFixities (SourceFrontendDecls xs _ _ _ _ _) = xs
 
 sourceTypeSynonyms :: SourceFrontendDecls -> [TypeSynonymDecl]
-sourceTypeSynonyms (SourceFrontendDecls _ xs _ _ _ _) = xs
+sourceTypeSynonyms (SourceFrontendDecls _ xs _ _ _ _) =
+  filter (\(TypeSynonymDecl n _ _) -> not (eqString n Parser.kindCheckMarker)) xs
+
+validateKindNames env (SourceFrontendDecls _ xs _ _ _ _) =
+  let check (TypeSynonymDecl name _ rhs) =
+        if eqString name Parser.kindCheckMarker
+          then case rhs of
+            SCon raw [] -> do
+              entity <- lookupEntity Types raw env
+              unless
+                (compareEntity entity (Entity "Data.Kind" "Type" Datatype) == 0)
+                (Left ("expected Data.Kind.Type in kind annotation: " ++ raw))
+            _ -> Left "invalid kind annotation"
+          else Right ()
+   in mapM_ check xs
 
 sourceNewtypes :: SourceFrontendDecls -> [(String, String)]
 sourceNewtypes (SourceFrontendDecls _ _ xs _ _ _) = xs
@@ -82,14 +96,31 @@ moduleIdentity m = case sourceModuleName m of
   Just name -> name
   Nothing -> if Lexer.isMlfHaskellSyntax (sourceSyntax m) then scriptOwner else "Main"
 
+isCanonicalBasePreludeSource :: SourceModule -> Bool
+isCanonicalBasePreludeSource source =
+  Lexer.isMlfHaskellSyntax (sourceSyntax source)
+    && eqString (moduleIdentity source) "Prelude"
+    && null (sourceDatatypes source)
+    && null (sourceClasses source)
+    && null (sourceInstances source)
+    && null (sourceValues source)
+    && isEmptySourceFrontendDecls (sourceFrontendDecls source)
+    && ( case sourceBody source of
+           Nothing -> True
+           Just _ -> False
+       )
+
 checkBuiltinDefinitions :: [SourceModule] -> Either String ()
-checkBuiltinDefinitions sources =
+checkBuiltinDefinitions = checkBuiltinDefinitionsWith False
+
+checkBuiltinDefinitionsWith :: Bool -> [SourceModule] -> Either String ()
+checkBuiltinDefinitionsWith allowed sources =
   when
     ( any
         ( \source ->
             let name = moduleIdentity source
-             in (isBuiltinModule name || eqString name "Prelude")
-                  && not (eqString (sourcePath source) ("<" ++ (name ++ ">")))
+             in (isBuiltinModule name && not (eqString (sourcePath source) "<MLF.Primitive>"))
+                  || (eqString name "Prelude" && not (allowed && isCanonicalBasePreludeSource source))
         )
         sources
     )
@@ -887,6 +918,17 @@ sharedPrimitiveEntities =
     [Entity "MLF.Primitive" "HasCallStack" ManagedConstraint, Entity "MLF.Primitive" "CallStack" BuiltinType, Entity "MLF.Primitive" "callStack" Value]
     (filter (\entity -> not (eqString (spelling entity) "pure" || eqString (spelling entity) "ioError")) primitiveEntities)
 
+-- Entity owners are stable wire names. A re-export must point back to
+-- the module which supplies the entity, even when a user facade is in scope.
+builtinPrimitiveEntities :: Set Entity
+builtinPrimitiveEntities = Set.fromList compareEntity (append primitiveEntities sharedPrimitiveEntities)
+
+isBuiltinPrimitiveEntity :: Entity -> Bool
+isBuiltinPrimitiveEntity entity = Set.member compareEntity entity builtinPrimitiveEntities
+
+supplyingModule :: Entity -> String
+supplyingModule entity = if isBuiltinPrimitiveEntity entity then "MLF.Primitive" else owner entity
+
 builtinEntities source = if eqString (moduleIdentity source) "MLF.Primitive" then sharedPrimitiveEntities else []
 
 primitiveSource =
@@ -958,14 +1000,26 @@ validateSynonymRhs name ty =
         validateSynonymRhs name body
 
 validateLocalTypeSynonyms :: String -> [TypeSynonymDecl] -> Either String ()
-validateLocalTypeSynonyms owner =
+validateLocalTypeSynonyms = validateLocalTypeSynonymsWith False
+
+validateLocalTypeSynonymsWith allowed owner =
   mapM_
     ( \(TypeSynonymDecl name params rhs) ->
         do
           let booleans = ["True", "False"]
               paramNames = map fst params
           when
-            (elem eqString name primitiveTypeNames)
+            ( elem eqString name primitiveTypeNames
+                && not
+                  ( allowed
+                      && eqString owner "MLF.Base.Internal"
+                      && eqString name "String"
+                      && null params
+                      && case rhs of
+                        SCon list [SCon ch []] -> eqString list "[]" && (eqString ch "Prim.Char" || eqString ch "Char")
+                        _ -> False
+                  )
+            )
             (Left (owner ++ ": cannot redefine a primitive type: " ++ name))
           when
             (elem eqString name booleans)
@@ -980,11 +1034,13 @@ validateLocalTypeSynonyms owner =
     )
 
 locals :: SourceModule -> Either String Interface
-locals source =
+locals = localsWith False
+
+localsWith allowed source =
   do
     validateLocalDatatypes (moduleIdentity source) (sourceDatatypes source)
     let synonyms = sourceTypeSynonyms (sourceFrontendDecls source)
-    when (not (null synonyms)) (validateLocalTypeSynonyms (moduleIdentity source) synonyms)
+    when (not (null synonyms)) (validateLocalTypeSynonymsWith (allowed && Lexer.isMlfHaskellSyntax (sourceSyntax source)) (moduleIdentity source) synonyms)
     let entity = Entity (moduleIdentity source)
     let values = map (\value -> entity (valueName value) Value) (sourceValues source)
     let datatypes =
@@ -1037,12 +1093,34 @@ implicitMode :: PreludeMode -> Bool
 implicitMode ImplicitPrelude = True
 implicitMode NoImplicitPrelude = False
 
+hasExternalPrelude :: Map String Interface -> Map String Interface -> Bool
+hasExternalPrelude localMap exports =
+  M.member compareString "Prelude" exports
+    && not (M.member compareString "Prelude" localMap)
+
 implicitMlfFacade mode source =
+  implicitMlfFacadeWith False mode source
+
+implicitMlfFacadeWith customPrelude mode source =
   Lexer.isMlfHaskellSyntax (sourceSyntax source)
     && implicitMode mode
+    && not customPrelude
     && not (any (\entry -> eqString (importedModule entry) "MLF.Primitive") (sourceImports source))
 
-importsFor mode source =
+implicitBasePrelude customPrelude mode source =
+  Lexer.isMlfHaskellSyntax (sourceSyntax source)
+    && implicitMode mode
+    && customPrelude
+    && not (eqString (moduleIdentity source) "Prelude")
+    && not (any (\entry -> eqString (importedModule entry) "Prelude" || eqString (importedModule entry) "MLF.Primitive") (sourceImports source))
+
+implicitFacadeFor customPrelude mode source =
+  implicitMlfFacadeWith customPrelude mode source
+    || implicitBasePrelude customPrelude mode source
+
+importsFor mode source = importsForWith False mode source
+
+importsForWith customPrelude mode source =
   if isBuiltinModule (moduleIdentity source)
     then sourceImports source
     else
@@ -1052,9 +1130,12 @@ importsFor mode source =
           -- NoImplicitPrelude, without exposing ordinary facade names.
           intrinsic = Import "MLF.Primitive" True (Just "$MLF.Intrinsics") Everything
           withIntrinsic = intrinsic : imports
-       in if implicitMlfFacade mode source
-            then Import "MLF.Primitive" False Nothing Everything : withIntrinsic
-            else withIntrinsic
+       in if implicitBasePrelude customPrelude mode source
+            then Import "Prelude" False Nothing Everything : withIntrinsic
+            else
+              if implicitMlfFacadeWith customPrelude mode source
+                then Import "MLF.Primitive" False Nothing Everything : withIntrinsic
+                else withIntrinsic
 
 qualify name (Interface entries) =
   Interface
@@ -1075,7 +1156,7 @@ qualify name (Interface entries) =
 importedScope implicit local entry selected =
   let qualified = qualify (fromMaybe (importedModule entry) (importAlias entry)) selected
       ordinary =
-        if implicit && eqString (importedModule entry) "MLF.Primitive"
+        if implicit && (eqString (importedModule entry) "MLF.Primitive" || eqString (importedModule entry) "Prelude")
           then
             Interface
               ( M.filterWithKey
@@ -1091,7 +1172,16 @@ scope ::
   SourceModule ->
   Interface ->
   Either String Interface
-scope mode exports source local =
+scope = scopeWith False
+
+scopeWith ::
+  Bool ->
+  PreludeMode ->
+  Map String Interface ->
+  SourceModule ->
+  Interface ->
+  Either String Interface
+scopeWith customPrelude mode exports source local =
   do
     imported <-
       mapM
@@ -1105,9 +1195,9 @@ scope mode exports source local =
                 if isBuiltinModule (moduleIdentity source)
                   then Right (partialImport available (importSelection entry))
                   else selectImport available (importSelection entry)
-              Right (importedScope (implicitMlfFacade mode source) local entry selected)
+              Right (importedScope (implicitFacadeFor customPrelude mode source) local entry selected)
         )
-        (importsFor mode source)
+        (importsForWith customPrelude mode source)
     Right (foldr union (union local (qualify (moduleIdentity source) local)) imported)
 
 sourceReference name = if Lexer.textStartsAt name 0 "$MLF.Source." then stringSlice name 12 (stringLength name - 12) else name
@@ -1234,7 +1324,9 @@ publicPrimitiveInterface (Interface entries) =
         entries
     )
 
-exportsFor mode source local env =
+exportsFor mode source local env = exportsForWith False mode source local env
+
+exportsForWith customPrelude mode source local env =
   case sourceExports source of
     Nothing -> Right (if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local)
     Just items ->
@@ -1243,7 +1335,7 @@ exportsFor mode source local env =
               moduleIdentity source
                 : map
                   (\entry -> fromMaybe (importedModule entry) (importAlias entry))
-                  (importsFor mode source)
+                  (importsForWith customPrelude mode source)
         exported <- foldM (exportItem aliases env) emptyInterface items
         uniqueInterface (moduleIdentity source) exported
 
@@ -1350,19 +1442,23 @@ partialImport env selection =
                 (interfaceMap env)
             )
 
-partialScope mode exports source local =
+partialScope mode exports source local = partialScopeWith False mode exports source local
+
+partialScopeWith customPrelude mode exports source local =
   let imported =
         map
           ( \entry ->
               let available =
                     M.findWithDefault compareString emptyInterface (importedModule entry) exports
                in let selected = partialImport available (importSelection entry)
-                   in importedScope (implicitMlfFacade mode source) local entry selected
+                   in importedScope (implicitFacadeFor customPrelude mode source) local entry selected
           )
-          (importsFor mode source)
+          (importsForWith customPrelude mode source)
    in foldr union (union local (qualify (moduleIdentity source) local)) imported
 
-partialExports mode source local env =
+partialExports mode source local env = partialExportsWith False mode source local env
+
+partialExportsWith customPrelude mode source local env =
   case sourceExports source of
     Nothing -> if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local
     Just items ->
@@ -1374,7 +1470,7 @@ partialExports mode source local env =
                       moduleIdentity source
                         : map
                           (\entry -> fromMaybe (importedModule entry) (importAlias entry))
-                          (importsFor mode source)
+                          (importsForWith customPrelude mode source)
                  in if elem eqString name aliases
                       then case exportItem aliases env acc item of
                         Left _ -> acc
@@ -1395,14 +1491,15 @@ settleExports ::
   Map String Interface ->
   Map String Interface
 settleExports mode typePhase external typeExports localMap modules current =
-  let entries =
+  let customPrelude = hasExternalPrelude localMap external
+      entries =
         map
           ( \source ->
               let name = moduleIdentity source
                in let local = M.findWithDefault compareString emptyInterface name localMap
                    in let env =
-                            partialScope mode current source local
-                       in let exported = partialExports mode source local env
+                            partialScopeWith customPrelude mode current source local
+                       in let exported = partialExportsWith customPrelude mode source local env
                            in ( name,
                                 if typePhase
                                   then namespacePart Types exported
@@ -3686,6 +3783,7 @@ moduleFrontendFor (OwnFrontendTables ownFixities ownSynonyms ownNewtypes ownReco
 resolveModuleWithIn renameIn complete ctx ownTables mode names localMap exports source =
   do
     let modName = moduleIdentity source
+        customPrelude = hasExternalPrelude localMap exports
     local <-
       case M.lookup compareString modName localMap of
         Nothing -> Left "missing module declarations"
@@ -3693,8 +3791,8 @@ resolveModuleWithIn renameIn complete ctx ownTables mode names localMap exports 
     env <-
       if eqString modName "MLF.Primitive"
         then Right local
-        else scope mode exports source local
-    exported <- exportsFor mode source local env
+        else scopeWith customPrelude mode exports source local
+    exported <- exportsForWith customPrelude mode source local env
     validateSharedIdentities source env exported
     renamed <-
       mapLeft
@@ -3764,31 +3862,32 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
                   compareString
                   (map (\d@(TypeSynonymDecl n _ _) -> (n, d)) (frontendTypeSynonyms externalFrontend))
           rawSynonymRows <-
-            mapM
-              ( \source ->
-                  let modName = moduleIdentity source
-                      syns = sourceTypeSynonyms (sourceFrontendDecls source)
-                   in if null syns
-                        then Right []
-                        else do
-                          local <-
-                            case M.lookup compareString modName localMap of
-                              Nothing -> Left "missing module declarations"
-                              Just env -> Right env
-                          env <-
-                            if eqString modName "MLF.Primitive"
-                              then Right local
-                              else scope mode exports source local
-                          mapM
-                            ( \decl@(TypeSynonymDecl name _ _) ->
-                                do
-                                  let entity = Entity modName name TypeSynonym
-                                  canonical <- bindingSpelling bindings entity
-                                  Right (canonical, (modName, entity, sourcePath source, (env, decl)))
-                            )
-                            syns
-              )
-              modules
+            let customPrelude = hasExternalPrelude localMap exports
+             in mapM
+                  ( \source ->
+                      let modName = moduleIdentity source
+                          syns = sourceTypeSynonyms (sourceFrontendDecls source)
+                       in if null syns
+                            then Right []
+                            else do
+                              local <-
+                                case M.lookup compareString modName localMap of
+                                  Nothing -> Left "missing module declarations"
+                                  Just env -> Right env
+                              env <-
+                                if eqString modName "MLF.Primitive"
+                                  then Right local
+                                  else scopeWith customPrelude mode exports source local
+                              mapM
+                                ( \decl@(TypeSynonymDecl name _ _) ->
+                                    do
+                                      let entity = Entity modName name TypeSynonym
+                                      canonical <- bindingSpelling bindings entity
+                                      Right (canonical, (modName, entity, sourcePath source, (env, decl)))
+                                )
+                                syns
+                  )
+                  modules
           let flatRaw = concat rawSynonymRows
               rawLocals =
                 M.fromList
@@ -4106,6 +4205,7 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
                   ownStrictsByModule
               exportedByModule source =
                 let modName = moduleIdentity source
+                    customPrelude = hasExternalPrelude localMap exports
                  in do
                       local <-
                         case M.lookup compareString modName localMap of
@@ -4114,8 +4214,8 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
                       env <-
                         if eqString modName "MLF.Primitive"
                           then Right local
-                          else scope mode exports source local
-                      exported <- exportsFor mode source local env
+                          else scopeWith customPrelude mode exports source local
+                      exported <- exportsForWith customPrelude mode source local env
                       Right (moduleFrontendFor ownTables modName (visible exported))
           exportedFrontends <- mapM exportedByModule modules
           Right
@@ -4149,13 +4249,22 @@ moduleReach direct =
             (map (\j -> fst (V.at nodes (V.fromInt j))) (IS.toAscList (V.at closed i)))
    in M.mapWithKey (\name _ -> reach name) direct
 
-crateReach mode modules =
+crateReach mode modules = crateReachWith False mode modules
+
+crateReachWith customPrelude mode modules =
   let direct =
         M.fromList
           compareString
           ( map
               ( \source ->
-                  (moduleIdentity source, Set.fromList compareString (append (if Lexer.isSharedSyntax (sourceSyntax source) then ["MLF.Primitive"] else []) (map importedModule (importsFor mode source))))
+                  ( moduleIdentity source,
+                    Set.fromList
+                      compareString
+                      ( append
+                          (if Lexer.isSharedSyntax (sourceSyntax source) then ["MLF.Primitive"] else [])
+                          (map importedModule (importsForWith customPrelude mode source))
+                      )
+                  )
               )
               modules
           )
@@ -4216,8 +4325,10 @@ resolveCrateDefinitionsWithFrontendData mode external externalFrontend externalD
 
 resolveWithTermKey = resolveWithTermKeyUsing resolvePlanWithKey
 
-resolveWithTermKeyUsing finish mode external mangle stable supplied = do
-  plan <- prepareCrateResolution mode external supplied
+resolveWithTermKeyUsing = resolveWithTermKeyUsingWith False
+
+resolveWithTermKeyUsingWith allowed finish mode external mangle stable supplied = do
+  plan <- prepareCrateResolutionWith allowed mode external supplied
   finish
     ( \_ entities ->
         Names
@@ -4249,11 +4360,13 @@ resolveCrateWithAllocator mode external allocate supplied = do
   plan <- prepareCrateResolution mode external supplied
   resolveCratePlan allocate plan
 
-prepareCrateResolution mode external supplied =
+prepareCrateResolution = prepareCrateResolutionWith False
+
+prepareCrateResolutionWith allowed mode external supplied =
   if null supplied
     then Left "no entry module"
     else do
-      checkBuiltinDefinitions supplied
+      checkBuiltinDefinitionsWith allowed supplied
       validateSharedModuleCycles supplied
       let identities = map moduleIdentity supplied
       unless
@@ -4288,7 +4401,7 @@ prepareCrateResolution mode external supplied =
         mapM
           ( \source ->
               do
-                local <- locals source
+                local <- localsWith allowed source
                 Right
                   ( moduleIdentity source,
                     if isBuiltinModule (moduleIdentity source)
@@ -4298,6 +4411,7 @@ prepareCrateResolution mode external supplied =
           )
           modules
       let localMap = M.fromList compareString localEntries
+          customPrelude = hasExternalPrelude localMap external
       let exports = crateExports mode external localMap modules
       methodEntities <-
         mapM
@@ -4312,7 +4426,8 @@ prepareCrateResolution mode external supplied =
                 env <-
                   if isBuiltinModule (moduleIdentity source)
                     then Right local
-                    else scope mode exports source local
+                    else scopeWith customPrelude mode exports source local
+                validateKindNames env (sourceFrontendDecls source)
                 methods <-
                   mapM
                     ( \inst ->
@@ -4363,12 +4478,15 @@ resolvePlanWithKeyWithFrontend externalFrontend =
   resolvePlanWithKeyWithFrontendData externalFrontend []
 
 resolvePlanWithKeyWithFrontendData externalFrontend externalData =
-  resolveModuleRowsWithFrontendData externalFrontend externalData resolveOneWith fullResolutionWithFrontend
+  resolveModuleRowsWithFrontendDataWithReach externalFrontend externalData resolveOneWith fullResolutionWithFrontendWith
 
 fullResolution mode modules bindings resolved =
   fullResolutionWithFrontend mode modules bindings resolved emptyFrontendMetadata Set.empty
 
 fullResolutionWithFrontend mode modules bindings resolved frontend newtypes =
+  fullResolutionWithFrontendWith False mode modules bindings resolved frontend newtypes
+
+fullResolutionWithFrontendWith customPrelude mode modules bindings resolved frontend newtypes =
   let instances =
         concatMap
           ( \entry ->
@@ -4377,7 +4495,7 @@ fullResolutionWithFrontend mode modules bindings resolved frontend newtypes =
                 (resolvedInstances (resolvedContents entry))
           )
           resolved
-      reach = crateReach mode modules
+      reach = crateReachWith customPrelude mode modules
       scopes =
         M.fromList
           compareString
@@ -4430,8 +4548,16 @@ externalDefaultMethods meta =
 resolveModuleRowsWithFrontend externalFrontend =
   resolveModuleRowsWithFrontendData externalFrontend []
 
-resolveModuleRowsWithFrontendData externalFrontend externalData resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do
-  let extraLocal = localWrapperEntities modules
+resolveModuleRowsWithFrontendData externalFrontend externalData resolve complete =
+  resolveModuleRowsWithFrontendDataWithReach
+    externalFrontend
+    externalData
+    resolve
+    (\_ -> complete)
+
+resolveModuleRowsWithFrontendDataWithReach externalFrontend externalData resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do
+  let customPrelude = hasExternalPrelude localMap exports
+      extraLocal = localWrapperEntities modules
       entities =
         if null extraLocal
           then allEntities
@@ -4447,7 +4573,7 @@ resolveModuleRowsWithFrontendData externalFrontend externalData resolve complete
       (ctx, ownTables, crateFrontend) <-
         prepareCrateFrontend mode externalFrontend externalData slotByName bindings localMap exports modules
       resolved <- mapM (resolve ctx ownTables mode bindings localMap exports) modules
-      Right (complete mode modules bindings resolved crateFrontend (contextNewtypes ctx))
+      Right (complete customPrelude mode modules bindings resolved crateFrontend (contextNewtypes ctx))
 
 linkModules :: PreludeMode -> [SourceModule] -> Either String LinkedModule
 linkModules mode supplied = mapEither fst (linkModulesUsing Surface.bindResolvedExpr Surface.closeResolvedInstance mode supplied)

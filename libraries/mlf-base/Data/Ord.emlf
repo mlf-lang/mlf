@@ -1,0 +1,56 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Ord
+  ( Ordering (..),
+    Ord (..),
+    (<),
+    (<=),
+    (>),
+    (>=),
+    max,
+    min,
+    comparing,
+    Down (..)
+  )
+where
+
+import MLF.Primitive (Bool (..), Eq (..), Ord (..), Ordering (..), Show (..))
+
+infix 4 <, <=, >, >=
+
+(<) :: forall a. Ord a => a -> a -> Bool
+x < y =
+  case compare x y of
+    LT -> True
+    _ -> False
+
+(<=) :: forall a. Ord a => a -> a -> Bool
+x <= y =
+  case compare x y of
+    GT -> False
+    _ -> True
+
+(>) :: forall a. Ord a => a -> a -> Bool
+x > y =
+  case compare x y of
+    GT -> True
+    _ -> False
+
+(>=) :: forall a. Ord a => a -> a -> Bool
+x >= y =
+  case compare x y of
+    LT -> False
+    _ -> True
+
+max :: forall a. Ord a => a -> a -> a
+max x y = if x <= y then y else x
+
+min :: forall a. Ord a => a -> a -> a
+min x y = if x <= y then x else y
+
+comparing :: forall a b. Ord a => (b -> a) -> b -> b -> Ordering
+comparing p x y = compare (p x) (p y)
+
+newtype Down a = Down { getDown :: a } deriving (Eq, Show)
+
+instance Ord a => Ord (Down a) where
+  compare (Down x) (Down y) = compare y x

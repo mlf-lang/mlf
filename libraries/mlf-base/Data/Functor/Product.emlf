@@ -1,0 +1,107 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Functor.Product
+  ( Product (..)
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+import Control.Applicative (Alternative (..), Applicative (..))
+import Control.Monad (Monad (..), MonadPlus (..))
+import Control.Monad.Fix (MonadFix (..))
+import Control.Monad.Zip (MonadZip (..))
+import Data.Bool ((&&))
+import Data.Eq (Eq (..))
+import Data.Foldable (Foldable (..))
+import Data.Function (($), (.))
+import Data.Functor (Functor (..))
+import Data.Functor.Classes
+  ( Eq1 (..),
+    Ord1 (..),
+    Read1 (..),
+    Show1 (..),
+    compare1,
+    eq1,
+    readsBinaryWith,
+    readsData,
+    readsPrec1,
+    showsBinaryWith,
+    showsPrec1
+  )
+import Data.Functor.Contravariant (Contravariant (..))
+import Data.Ord (Ord (..), Ordering (..))
+import Data.Traversable (Traversable (..))
+import MLF.Base.ReadShow (Read (..), Show (..))
+
+data Product (f :: * -> *) (g :: * -> *) a = Pair (f a) (g a)
+
+instance forall (f :: * -> *) (g :: * -> *). (Eq1 f, Eq1 g) => Eq1 (Product f g) where
+  liftEq eq (Pair x1 y1) (Pair x2 y2) = liftEq eq x1 x2 && liftEq eq y1 y2
+
+instance forall (f :: * -> *) (g :: * -> *). (Ord1 f, Ord1 g) => Ord1 (Product f g) where
+  liftCompare cmp (Pair x1 y1) (Pair x2 y2) =
+    case liftCompare cmp x1 x2 of
+      EQ -> liftCompare cmp y1 y2
+      other -> other
+
+instance forall (f :: * -> *) (g :: * -> *). (Read1 f, Read1 g) => Read1 (Product f g) where
+  liftReadsPrec rp rl =
+    readsData $
+      readsBinaryWith (liftReadsPrec rp rl) (liftReadsPrec rp rl) "Pair" Pair
+
+instance forall (f :: * -> *) (g :: * -> *). (Show1 f, Show1 g) => Show1 (Product f g) where
+  liftShowsPrec sp sl d (Pair x y) =
+    showsBinaryWith (liftShowsPrec sp sl) (liftShowsPrec sp sl) "Pair" d x y
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Eq1 f, Eq1 g, Eq a) => Eq (Product f g a) where
+  (==) = eq1
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Ord1 f, Ord1 g, Ord a) => Ord (Product f g a) where
+  compare = compare1
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Read1 f, Read1 g, Read a) => Read (Product f g a) where
+  readsPrec = readsPrec1
+
+instance forall (f :: * -> *) (g :: * -> *) a. (Show1 f, Show1 g, Show a) => Show (Product f g a) where
+  show x = showsPrec1 0 x ""
+
+instance forall (f :: * -> *) (g :: * -> *). (Functor f, Functor g) => Functor (Product f g) where
+  fmap f (Pair x y) = Pair (fmap f x) (fmap f y)
+
+instance forall (f :: * -> *) (g :: * -> *). (Foldable f, Foldable g) => Foldable (Product f g) where
+  foldr f z (Pair x y) = foldr f (foldr f z y) x
+
+instance forall (f :: * -> *) (g :: * -> *). (Traversable f, Traversable g) => Traversable (Product f g) where
+  traverseWith pureF apF f (Pair x y) =
+    apF (apF (pureF Pair) (traverseWith pureF apF f x)) (traverseWith pureF apF f y)
+
+instance forall (f :: * -> *) (g :: * -> *). (Applicative f, Applicative g) => Applicative (Product f g) where
+  pure x = Pair (pure x) (pure x)
+  Pair f g <*> Pair x y = Pair (f <*> x) (g <*> y)
+  liftA2 f (Pair a b) (Pair x y) = Pair (liftA2 f a x) (liftA2 f b y)
+
+instance forall (f :: * -> *) (g :: * -> *). (Alternative f, Alternative g) => Alternative (Product f g) where
+  empty = Pair empty empty
+  Pair x1 y1 <|> Pair x2 y2 = Pair (x1 <|> x2) (y1 <|> y2)
+
+instance forall (f :: * -> *) (g :: * -> *). (Monad f, Monad g) => Monad (Product f g) where
+  Pair m n >>= f = Pair (m >>= (fstP . f)) (n >>= (sndP . f))
+    where
+      fstP (Pair a _) = a
+      sndP (Pair _ b) = b
+
+instance forall (f :: * -> *) (g :: * -> *). (MonadPlus f, MonadPlus g) => MonadPlus (Product f g) where
+  mzero = Pair mzero mzero
+  mplus (Pair x1 y1) (Pair x2 y2) = Pair (mplus x1 x2) (mplus y1 y2)
+
+instance forall (f :: * -> *) (g :: * -> *). (MonadFix f, MonadFix g) => MonadFix (Product f g) where
+  mfix f = Pair (mfix (fstP . f)) (mfix (sndP . f))
+    where
+      fstP (Pair a _) = a
+      sndP (Pair _ b) = b
+
+instance forall (f :: * -> *) (g :: * -> *). (MonadZip f, MonadZip g) => MonadZip (Product f g) where
+  mzipWith f (Pair x1 y1) (Pair x2 y2) = Pair (mzipWith f x1 x2) (mzipWith f y1 y2)
+
+instance forall (f :: * -> *) (g :: * -> *). (Contravariant f, Contravariant g) => Contravariant (Product f g) where
+  contramap f (Pair a b) = Pair (contramap f a) (contramap f b)

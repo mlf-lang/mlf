@@ -1,0 +1,231 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.List
+  ( (++),
+    head,
+    last,
+    tail,
+    init,
+    uncons,
+    singleton,
+    null,
+    length,
+    map,
+    reverse,
+    intersperse,
+    intercalate,
+    foldl,
+    foldl',
+    foldl1,
+    foldr,
+    foldr1,
+    concat,
+    concatMap,
+    and,
+    or,
+    any,
+    all,
+    sum,
+    product,
+    maximum,
+    minimum,
+    elem,
+    notElem,
+    lookup,
+    find,
+    filter,
+    partition,
+    iterate,
+    repeat,
+    replicate,
+    cycle,
+    take,
+    drop,
+    splitAt,
+    takeWhile,
+    dropWhile,
+    span,
+    break,
+    zip,
+    zip3,
+    zipWith,
+    zipWith3,
+    unzip
+  )
+where
+
+import Data.Bool (Bool (..), not)
+import Data.Eq (Eq (..))
+import Data.Foldable
+  ( Foldable (foldl, foldl', foldr, length, null),
+    all,
+    and,
+    any,
+    concat,
+    concatMap,
+    elem,
+    find,
+    foldl1,
+    foldr1,
+    maximum,
+    minimum,
+    notElem,
+    or,
+    product,
+    sum
+  )
+import Data.Maybe (Maybe (..))
+import Data.Ord ((<=))
+import Data.Semigroup ((<>))
+import MLF.Base.Internal (Num (..), dropWhile, error, reverse, span, takeWhile)
+import MLF.Primitive (Functor (fmap), HasCallStack, Int)
+
+infixr 5 ++
+
+(++) :: forall a. [a] -> [a] -> [a]
+(++) = (<>)
+
+head :: forall a. HasCallStack => [a] -> a
+head xs =
+  case xs of
+    [] -> error "Data.List.head: empty list"
+    x : _ -> x
+
+last :: forall a. HasCallStack => [a] -> a
+last xs =
+  case xs of
+    [] -> error "Data.List.last: empty list"
+    x : rest ->
+      let go cur ys =
+            case ys of
+              [] -> cur
+              y : more -> go y more
+       in go x rest
+
+tail :: forall a. HasCallStack => [a] -> [a]
+tail xs =
+  case xs of
+    [] -> error "Data.List.tail: empty list"
+    _ : rest -> rest
+
+init :: forall a. HasCallStack => [a] -> [a]
+init xs =
+  case xs of
+    [] -> error "Data.List.init: empty list"
+    [x] -> []
+    x : rest -> x : init rest
+
+uncons :: forall a. [a] -> Maybe (a, [a])
+uncons xs =
+  case xs of
+    [] -> Nothing
+    x : rest -> Just (x, rest)
+
+singleton :: forall a. a -> [a]
+singleton x = [x]
+
+map :: forall a b. (a -> b) -> [a] -> [b]
+map = fmap
+
+intersperse :: forall a. a -> [a] -> [a]
+intersperse sep xs =
+  case xs of
+    [] -> []
+    x : rest ->
+      let go ys =
+            case ys of
+              [] -> []
+              y : more -> sep : (y : go more)
+       in x : go rest
+
+intercalate :: forall a. [a] -> [[a]] -> [a]
+intercalate sep xss = concat (intersperse sep xss)
+
+lookup :: forall a b. Eq a => a -> [(a, b)] -> Maybe b
+lookup key pairs =
+  case pairs of
+    [] -> Nothing
+    (k, v) : rest -> if key == k then Just v else lookup key rest
+
+filter :: forall a. (a -> Bool) -> [a] -> [a]
+filter p xs =
+  case xs of
+    [] -> []
+    x : rest -> if p x then x : filter p rest else filter p rest
+
+partition :: forall a. (a -> Bool) -> [a] -> ([a], [a])
+partition p =
+  foldr
+    (\x ~(ts, fs) -> if p x then (x : ts, fs) else (ts, x : fs))
+    ([], [])
+
+iterate :: forall a. (a -> a) -> a -> [a]
+iterate f x = x : iterate f (f x)
+
+repeat :: forall a. a -> [a]
+repeat x = let xs = x : xs in xs
+
+replicate :: forall a. Int -> a -> [a]
+replicate n x =
+  if n <= 0
+    then []
+    else x : replicate (n - 1) x
+
+cycle :: forall a. HasCallStack => [a] -> [a]
+cycle xs =
+  case xs of
+    [] -> error "Data.List.cycle: empty list"
+    _ -> let ys = xs ++ ys in ys
+
+take :: forall a. Int -> [a] -> [a]
+take n xs =
+  if n <= 0
+    then []
+    else
+      case xs of
+        [] -> []
+        x : rest -> x : take (n - 1) rest
+
+drop :: forall a. Int -> [a] -> [a]
+drop n xs =
+  if n <= 0
+    then xs
+    else
+      case xs of
+        [] -> []
+        _ : rest -> drop (n - 1) rest
+
+splitAt :: forall a. Int -> [a] -> ([a], [a])
+splitAt n xs = (take n xs, drop n xs)
+
+break :: forall a. (a -> Bool) -> [a] -> ([a], [a])
+break p = span (\x -> not (p x))
+
+zip :: forall a b. [a] -> [b] -> [(a, b)]
+zip = zipWith (\a b -> (a, b))
+
+zip3 :: forall a b c. [a] -> [b] -> [c] -> [(a, b, c)]
+zip3 = zipWith3 (\a b c -> (a, b, c))
+
+zipWith :: forall a b c. (a -> b -> c) -> [a] -> [b] -> [c]
+zipWith f xs ys =
+  case xs of
+    [] -> []
+    x : xt ->
+      case ys of
+        [] -> []
+        y : yt -> f x y : zipWith f xt yt
+
+zipWith3 :: forall a b c d. (a -> b -> c -> d) -> [a] -> [b] -> [c] -> [d]
+zipWith3 f xs ys zs =
+  case xs of
+    [] -> []
+    x : xt ->
+      case ys of
+        [] -> []
+        y : yt ->
+          case zs of
+            [] -> []
+            z : zt -> f x y z : zipWith3 f xt yt zt
+
+unzip :: forall a b. [(a, b)] -> ([a], [b])
+unzip = foldr (\(a, b) ~(as, bs) -> (a : as, b : bs)) ([], [])

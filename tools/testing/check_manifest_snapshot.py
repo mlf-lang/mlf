@@ -20,7 +20,7 @@ from pathlib import Path
 _source_rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'shared/build.py'))
 source_prologue_markers = _source_rules['source_prologue_markers']
 source_header = _source_rules['source_header']
-BUILTINS = frozenset(('Prelude', 'MLF.Primitive'))
+BUILTINS = frozenset(('MLF.Primitive',))
 
 
 def strict_object(pairs):
@@ -51,53 +51,7 @@ def local(root, name):
     return path
 
 
-def source_imports(text, profile='mlf-haskell-v1'):
-    """Scan import keywords outside comments/literals, including braced layout.
-
-    This is an inventory lexer, not a replacement for either compiler parser.
-    Unsupported/malformed import heads fail closed instead of disappearing.
-    """
-    code = list(text)
-    index = 0
-    def blank(start, end):
-        for at in range(start, end):
-            if code[at] != '\n':
-                code[at] = ' '
-    while index < len(text):
-        if text.startswith('--', index):
-            end = text.find('\n', index)
-            end = len(text) if end < 0 else end
-            blank(index, end)
-            index = end
-        elif text.startswith('{-', index):
-            end = _source_rules['block_end'](text, index)
-            blank(index, end)
-            index = end
-        elif text[index] == '"':
-            end = _source_rules['quoted_end'](text, index)
-            blank(index, end)
-            code[index] = '"'  # Keep package-string imports distinguishable.
-            index = end
-        else:
-            index += 1
-    cleaned = ''.join(code)
-    imports = []
-    for token in re.finditer(r"(?<![\w'])import(?![\w'])", cleaned):
-        # GHC host modules also contain FFI declarations. A foreign import
-        # names a linked symbol, not a Haskell module dependency.
-        if re.search(r"(?<![\w'])foreign\s+$", cleaned[:token.start()]):
-            continue
-        _, _, start = _source_rules['source_trivia'](cleaned, token.end())
-        if _source_rules['keyword_at'](cleaned, start, 'qualified'):
-            _, _, start = _source_rules['source_trivia'](cleaned, start + len('qualified'))
-        try:
-            name, end = _source_rules['qualified_module_name'](cleaned, start, profile)
-        except ValueError as exc:
-            raise ValueError('unsupported or malformed source import') from exc
-        if end < len(cleaned) and cleaned[end] not in _source_rules['SOURCE_SPACE'] + ';()}':
-            raise ValueError('unsupported or malformed source import')
-        imports.append(name)
-    return imports
+source_imports = _source_rules['source_imports']
 
 
 def source_builtins(source, text):
@@ -133,6 +87,15 @@ def snapshot(manifest):
             if child['name'] != key:
                 raise ValueError(f'dependency identity mismatch: {key}')
             imported.update(child.get('library', {}).get('modules', {}))
+        allow_prelude = False
+        if 'allow-prelude-module' in value:
+            flag = value['allow-prelude-module']
+            if type(flag) is not bool:
+                raise ValueError(f'allow-prelude-module must be boolean: {path}')
+            if flag and (name != 'mlf-base' or 'library' not in value or
+                         not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', str(value.get('version', '')))):
+                raise ValueError(f'allow-prelude-module is reserved for mlf-base: {path}')
+            allow_prelude = flag
         root = path.parent
         library = value.get('library', {}).get('modules', {})
         for module in library:
@@ -141,14 +104,14 @@ def snapshot(manifest):
             module_owners[module] = name
 
         @cache
-        def read_source(source, entry):
+        def read_source(source, entry, allow_prelude_decl=False):
             full = local(root, source)
             data = full.read_bytes()
             hashed = hashlib.sha256(data).hexdigest()
             if inputs.setdefault(full, hashed) != hashed:
                 raise ValueError('source changed during audit: ' + source)
             text = data.decode('utf-8')
-            declared, profile = source_header(full, text, entry=entry)
+            declared, profile = source_header(full, text, entry=entry, allow_prelude=allow_prelude_decl)
             return declared, profile, text
 
         groups = [(library, set(library) | imported, None)]
@@ -175,9 +138,11 @@ def snapshot(manifest):
                 sources.update(private.values())
                 sources.add(target['main'])
         for modules, visible, entry in groups:
+            is_library_group = entry is None
             for module, source in modules.items():
-                declared, profile, text = read_source(source, module == entry)
-                if module in BUILTINS:
+                permit_prelude = is_library_group and allow_prelude and module == 'Prelude'
+                declared, profile, text = read_source(source, module == entry, permit_prelude)
+                if module in BUILTINS or (module == 'Prelude' and not (permit_prelude and profile == 'mlf-haskell-v1')):
                     raise ValueError(f'reserved builtin module supplied by source: {source}')
                 if declared != module:
                     raise ValueError(f'module declaration mismatch: {source}')

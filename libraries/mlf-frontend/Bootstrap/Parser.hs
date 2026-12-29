@@ -471,7 +471,7 @@ parseLayout program parser file source = do
   runParserWithProfile MlfHaskellV1 parser file tokens
 
 parseModule :: String -> String -> Either String SourceModule
-parseModule = parseModuleInPackage "main"
+parseModule = parseSourceModuleWith BareSource Nothing
 
 parseModuleInPackage :: String -> String -> String -> Either String SourceModule
 parseModuleInPackage sourcePackage = parseSourceModule sourcePackage Nothing
@@ -556,23 +556,71 @@ metadataBuiltinName :: Parser String
 metadataBuiltinName = directToParser cMetadataBuiltinName
 
 parseModuleWithProfile :: SourceSyntax -> String -> String -> Either String SourceModule
-parseModuleWithProfile = parseModuleWithProfileInPackage "main"
+parseModuleWithProfile syntax = parseSourceModuleWith BareSource (Just syntax)
 
 parseModuleWithProfileInPackage :: String -> SourceSyntax -> String -> String -> Either String SourceModule
 parseModuleWithProfileInPackage sourcePackage syntax = parseSourceModule sourcePackage (Just syntax)
 
 parseModuleSelectedInPackage = parseModuleWithProfileInPackage
 
-parseSourceModule sourcePackage requested file source =
+-- The package printed in source locations is not an authority. In
+-- particular, "main" is both a valid package and the default display name.
+data SourceOrigin = BareSource | PackageSource String Bool
+
+originPackage BareSource = "main"
+originPackage (PackageSource pkg _) = pkg
+
+parseSourceModule sourcePackage = parseSourceModuleWith (PackageSource sourcePackage False)
+
+parseSourceModuleWith origin requested file source =
   let check syntax _ = case requested of
         Nothing -> Right ()
         Just expected -> checkSelectedProfile expected syntax file
-   in parseModuleChecking sourcePackage check file source
+   in parseModuleCheckingWith origin check file source
+
+validPackageVersion :: String -> Bool
+validPackageVersion version =
+  let size = stringLength version
+      scan i dots digits =
+        if i == size
+          then dots == 2 && digits
+          else
+            let code = stringCodeAt version i
+             in if isDigit code
+                  then scan (i + 1) dots True
+                  else code == 46 && digits && dots < 2 && scan (i + 1) (dots + 1) False
+   in scan 0 0 False
+
+isAuthorizedBaseLibraryIdentity :: String -> Bool
+isAuthorizedBaseLibraryIdentity identity =
+  let size = stringLength identity
+      prefix = "mlf-base/"
+      suffix = "/library"
+      start = stringLength prefix
+      end = size - stringLength suffix
+   in end
+        > start
+        && textStartsAt identity 0 prefix
+        && textStartsAt identity end suffix
+        && validPackageVersion (stringSlice identity start (end - start))
+
+allowsBasePreludeDefinition syntax origin =
+  case origin of
+    BareSource -> False
+    PackageSource identity allowed ->
+      allowed && isMlfHaskellSyntax syntax && isAuthorizedBaseLibraryIdentity identity
+
+allowsPackagePreludeImport syntax origin =
+  isMlfHaskellSyntax syntax && case origin of
+    BareSource -> False
+    PackageSource pkg _ -> not (eqString pkg "")
 
 -- Package assertions observe the selected syntax before layout. Keep the
 -- prologue and checked source together so every caller still runs selection.
 parseModuleChecking :: String -> (SourceSyntax -> Cursor -> Either String ()) -> String -> String -> Either String SourceModule
-parseModuleChecking sourcePackage check file source =
+parseModuleChecking sourcePackage = parseModuleCheckingWith (PackageSource sourcePackage False)
+
+parseModuleCheckingWith origin check file source =
   do
     (syntax, extensions, end) <- selectSourcePrologueDetails file source
     let allowTupleSections =
@@ -581,7 +629,7 @@ parseModuleChecking sourcePackage check file source =
     tokens <- layoutTokensWithProfile syntax True file source
     result <-
       runDirectWithProfileAndTupleSectionsInPackage
-        sourcePackage
+        (originPackage origin)
         syntax
         allowTupleSections
         (cSourceModuleWith (cEquationExpressionWith True) file)
@@ -591,12 +639,15 @@ parseModuleChecking sourcePackage check file source =
       (eqString (moduleIdentity result) "MLF.Primitive")
       (Left "MLF.Primitive is a reserved native builtin module")
     when
-      (isHaskellSurfaceSyntax syntax && eqString (moduleIdentity result) "Prelude")
+      ( isHaskellSurfaceSyntax syntax
+          && eqString (moduleIdentity result) "Prelude"
+          && not (allowsBasePreludeDefinition syntax origin)
+      )
       (Left "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive")
     when
       (isMlfHaskellSyntax syntax)
       ( case result of
-          SourceModule _ _ _ imports _ _ _ _ _ _ _ -> mapM_ (validateSurfaceImport syntax) imports
+          SourceModule _ _ _ imports _ _ _ _ _ _ _ -> mapM_ (validateSurfaceImportWith origin syntax) imports
       )
     if isSharedSyntax syntax
       then do
@@ -638,8 +689,18 @@ parseModuleHeaderChecking ::
   String ->
   String ->
   Either String ModuleHeader
-parseModuleHeaderChecking check file source =
-  case parseModuleHeaderPartialChecking False check file source of
+parseModuleHeaderChecking = parseModuleHeaderCheckingWith BareSource
+
+parseModuleHeaderCheckingInPackage ::
+  String ->
+  (SourceSyntax -> Cursor -> Either String ()) ->
+  String ->
+  String ->
+  Either String ModuleHeader
+parseModuleHeaderCheckingInPackage sourcePackage = parseModuleHeaderCheckingWith (PackageSource sourcePackage False)
+
+parseModuleHeaderCheckingWith origin check file source =
+  case parseModuleHeaderPartialCheckingWith origin False check file source of
     Left err -> Left err
     Right ModuleHeaderNeedMore -> Left (file ++ ": unexpected incomplete module header")
     Right (ModuleHeaderReady header) -> Right header
@@ -650,14 +711,25 @@ parseModuleHeaderPartialChecking ::
   String ->
   String ->
   Either String PartialModuleHeader
-parseModuleHeaderPartialChecking isPartial check file source =
+parseModuleHeaderPartialChecking = parseModuleHeaderPartialCheckingWith BareSource
+
+parseModuleHeaderPartialCheckingInPackage ::
+  String ->
+  Bool ->
+  (SourceSyntax -> Cursor -> Either String ()) ->
+  String ->
+  String ->
+  Either String PartialModuleHeader
+parseModuleHeaderPartialCheckingInPackage sourcePackage = parseModuleHeaderPartialCheckingWith (PackageSource sourcePackage False)
+
+parseModuleHeaderPartialCheckingWith origin isPartial check file source =
   let finishHeader syntax extensions end tokens =
         let allowTupleSections =
               not (isSharedSyntax syntax) || elem eqString "TupleSections" extensions
          in do
               parsed <-
                 runDirectWithProfileAndTupleSectionsInPackage
-                  "main"
+                  (originPackage origin)
                   syntax
                   allowTupleSections
                   cSourceModuleHeader
@@ -673,11 +745,14 @@ parseModuleHeaderPartialChecking isPartial check file source =
                           (eqString identity "MLF.Primitive")
                           (Left "MLF.Primitive is a reserved native builtin module")
                         when
-                          (isHaskellSurfaceSyntax syntax && eqString identity "Prelude")
+                          ( isHaskellSurfaceSyntax syntax
+                              && eqString identity "Prelude"
+                              && not (allowsBasePreludeDefinition syntax origin)
+                          )
                           (Left "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive")
                         when
                           (isMlfHaskellSyntax syntax)
-                          (checkListEither (validateSurfaceImport syntax) imports)
+                          (checkListEither (validateSurfaceImportWith origin syntax) imports)
                         when
                           (isSharedSyntax syntax)
                           ( do
@@ -871,7 +946,7 @@ cSourceModuleWith rhsDirect file env tokens previous =
                                                     _ -> []
                                                 )
                                                 declarations
-                                            synonyms = concatMap (\d -> case d of TypeTop s -> [s]; _ -> []) declarations
+                                            synonyms = append (namedKindChecks e r2) (concatMap (\d -> case d of TypeTop s -> [s]; _ -> []) declarations)
                                             newtypes = concatMap (\d -> case d of NewtypeTop _ _ pair _ -> [pair]; _ -> []) declarations
                                             strictFields = concatMap (\d -> case d of DataTop _ _ stricts _ -> stricts; _ -> []) declarations
                                             recordFields =
@@ -1882,39 +1957,107 @@ cParameter env tokens previous =
 parameter :: Parser (String, Kind)
 parameter = directToParser cParameter
 
+-- The shared and metadata grammars admit only star and arrows. Use
+-- the same adjacency-aware qualified identifier cursor as cModuleName.
 cKindAtom :: ParseEnv -> [Token] -> [Token] -> CResult Kind
-cKindAtom env tokens previous =
+cKindAtom = kindOnly cNamedKindAtom
+
+kindOnly parser env tokens previous =
+  case parser env tokens previous of
+    COk (kind, _) rest prev used -> COk kind rest prev used
+    CErr msg et ep used -> CErr msg et ep used
+
+cNamedKindAtom :: ParseEnv -> [Token] -> [Token] -> CResult (Kind, [String])
+cNamedKindAtom env tokens previous =
   case tokens of
+    [] -> CErr "unexpected end of input; expected (" tokens previous False
     t : rest ->
       let s = tokenText t
+          unexpected = CErr ("unexpected " ++ (s ++ "; expected (")) tokens previous False
        in if eqString s "*"
-            then COk Star rest tokens True
+            then COk (Star, []) rest tokens True
             else
               if eqString s "("
-                then cParens cKindParser env tokens previous
-                else CErr ("unexpected " ++ (s ++ "; expected (")) tokens previous False
-    [] -> CErr "unexpected end of input; expected (" tokens previous False
+                then cParens cNamedKind env tokens previous
+                else
+                  if isMlfHaskellSyntax (peSyntax env)
+                    then case cIdentQualifiers env [] tokens previous False of
+                      (prefixes, ts, prev, _) -> case cUpperIdent env ts prev of
+                        COk leaf more endPrev _ ->
+                          if eqString leaf "Type"
+                            then COk (Star, [qualifiedName prefixes leaf]) more endPrev True
+                            else unexpected
+                        CErr _ _ _ _ -> unexpected
+                    else unexpected
+
+-- Kind is already the closed, checked representation. Retain source names
+-- as private scope obligations in the existing frontend declaration stream.
+-- The marker cannot be written by source and is never a local type.
+kindCheckMarker :: String
+kindCheckMarker = "$MLF.Kind"
+
+-- Revisit binder heads only. A value annotation such as (x :: T) is not a
+-- kind. Use the same cursors as the grammar, including class contexts,
+-- bounded forall binders, qualified names and nested kind arrows.
+namedKindChecks :: ParseEnv -> [Token] -> [TypeSynonymDecl]
+namedKindChecks env input =
+  let kindNames acc ts =
+        case cNamedKind env ts ts of
+          COk (_, refs) _ _ _ ->
+            foldlStrict (\out raw -> TypeSynonymDecl kindCheckMarker [] (SCon raw []) : out) acc refs
+          CErr _ _ _ _ -> acc
+      binders acc ts =
+        case cTypeBinder env ts ts of
+          CErr _ _ _ _ -> acc
+          COk _ rest _ _ ->
+            let next = case ts of
+                  open : _ : colon : more ->
+                    if eqString (tokenText open) "(" && eqString (tokenText colon) "::"
+                      then kindNames acc more
+                      else acc
+                  _ -> acc
+             in seq next (binders next rest)
+      scan acc ts =
+        case ts of
+          [] -> reverse acc
+          t : rest ->
+            let word = tokenText t
+                afterName parser = case parserToDirect parser env rest ts of
+                  COk _ params _ _ -> binders acc params
+                  CErr _ _ _ _ -> acc
+                next =
+                  if eqString word "forall"
+                    then binders acc rest
+                    else
+                      if elem eqString word ["type", "data", "newtype"]
+                        then afterName declarationIdentifier
+                        else
+                          if eqString word "class"
+                            then afterName (pThen (pOption [] context) upperIdentifier)
+                            else acc
+             in seq next (scan next rest)
+   in if isMlfHaskellSyntax (peSyntax env) then scan [] input else []
 
 cKindParser :: ParseEnv -> [Token] -> [Token] -> CResult Kind
-cKindParser env tokens previous =
-  let loop frames current cur curPrev used =
-        case cur of
-          t : rest ->
-            if eqString (tokenText t) "->"
-              then case cKindAtom env rest cur of
-                CErr msg et ep _ -> CErr msg et ep True
-                COk nextVal r2 p2 _ ->
-                  let frames' = current : frames
-                   in seq frames' (loop frames' nextVal r2 p2 True)
-              else
-                let res = foldlStrict (\right left -> KArrow left right) current frames
-                 in seq res (COk res cur curPrev used)
-          [] ->
-            let res = foldlStrict (\right left -> KArrow left right) current frames
-             in seq res (COk res cur curPrev used)
-   in case cKindAtom env tokens previous of
+cKindParser = kindOnly cNamedKind
+
+cNamedKind :: ParseEnv -> [Token] -> [Token] -> CResult (Kind, [String])
+cNamedKind env tokens previous =
+  let loop frames refs current cur prev used =
+        let end =
+              let kind = foldlStrict (\right left -> KArrow left right) current frames
+               in seq kind (COk (kind, concat (reverse refs)) cur prev used)
+         in case cur of
+              [] -> end
+              t : rest ->
+                if eqString (tokenText t) "->"
+                  then case cNamedKindAtom env rest cur of
+                    CErr msg et ep _ -> CErr msg et ep True
+                    COk (next, names) r p _ -> loop (current : frames) (names : refs) next r p True
+                  else end
+   in case cNamedKindAtom env tokens previous of
         CErr msg et ep u -> CErr msg et ep u
-        COk first r1 p1 u1 -> loop [] first r1 p1 u1
+        COk (first, names) r p u -> loop [] [names] first r p u
 
 kindParser :: Parser Kind
 kindParser = directToParser cKindParser
@@ -5022,9 +5165,15 @@ validateSharedImport imp@(Import _ _ _ selection) = do
     Everything -> Right ()
 
 validateSurfaceImport :: SourceSyntax -> Import -> Either String ()
-validateSurfaceImport syntax (Import name _ _ _) = do
+validateSurfaceImport = validateSurfaceImportWith BareSource
+
+validateSurfaceImportInPackage :: String -> SourceSyntax -> Import -> Either String ()
+validateSurfaceImportInPackage sourcePackage = validateSurfaceImportWith (PackageSource sourcePackage False)
+
+validateSurfaceImportWith :: SourceOrigin -> SourceSyntax -> Import -> Either String ()
+validateSurfaceImportWith origin syntax (Import name _ _ _) = do
   when
-    (eqString name "Prelude")
+    (eqString name "Prelude" && not (allowsPackagePreludeImport syntax origin))
     ( Left
         ( if isMlfHaskellSyntax syntax
             then "legacy Prelude is outside mlf-haskell-v1; use MLF.Primitive"

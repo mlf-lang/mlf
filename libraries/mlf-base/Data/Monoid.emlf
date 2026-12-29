@@ -1,0 +1,141 @@
+-- mlf:syntax mlf-haskell-v1
+-- Pointwise function instances await arrow instance heads (M1-D/M3-B).
+module Data.Monoid
+  ( Semigroup (..),
+    Monoid (..),
+    Dual (..),
+    Endo (..),
+    All (..),
+    Any (..),
+    Sum (..),
+    Product (..),
+    First (..),
+    Last (..)
+  )
+where
+
+import Data.Bool (Bool (..))
+import Data.Eq (Eq (..))
+import Data.Function (id)
+import Data.Maybe (Maybe (..))
+import Data.Ord (Ord (..), Ordering (..))
+import Data.Proxy (Proxy (..))
+import Data.Semigroup
+  ( All (..),
+    Any (..),
+    Dual (..),
+    Endo (..),
+    Product (..),
+    Semigroup (..),
+    Sum (..)
+  )
+import MLF.Base.Internal (Num (..))
+import MLF.Primitive (Applicative (..), Functor (..), Monad (..), Show (..))
+
+class Semigroup a => Monoid a where
+  mempty :: a
+  mappend :: a -> a -> a
+  mconcat :: [a] -> a
+  mappend = (<>)
+  mconcat xs =
+    let go ys =
+          case ys of
+            [] -> mempty
+            y : rest -> mappend y (go rest)
+     in go xs
+
+instance Monoid [a] where
+  mempty = []
+
+instance Monoid () where
+  mempty = ()
+
+instance Monoid Ordering where
+  mempty = EQ
+
+instance Semigroup a => Monoid (Maybe a) where
+  mempty = Nothing
+
+instance (Monoid a, Monoid b) => Monoid (a, b) where
+  mempty = (mempty, mempty)
+
+instance (Monoid a, Monoid b, Monoid c) => Monoid (a, b, c) where
+  mempty = (mempty, mempty, mempty)
+
+instance Monoid (Proxy a) where
+  mempty = Proxy
+
+instance Monoid a => Monoid (Dual a) where
+  mempty = Dual mempty
+
+instance Monoid (Endo a) where
+  mempty = Endo id
+
+instance Monoid All where
+  mempty = All True
+
+instance Monoid Any where
+  mempty = Any False
+
+instance Num a => Monoid (Sum a) where
+  mempty = Sum (fromInt 0)
+
+instance Num a => Monoid (Product a) where
+  mempty = Product (fromInt 1)
+
+instance Monoid w => Applicative ((,) w) where
+  pure x = (mempty, x)
+  (u, f) <*> (v, x) = (u <> v, f x)
+
+instance Monoid w => Monad ((,) w) where
+  (u, a) >>= k =
+    case k a of
+      (v, b) -> (u <> v, b)
+
+newtype First a = First { getFirst :: Maybe a } deriving (Eq, Ord, Show)
+
+instance Semigroup (First a) where
+  First a <> b =
+    case a of
+      Nothing -> b
+      Just _ -> First a
+
+instance Monoid (First a) where
+  mempty = First Nothing
+
+instance Functor First where
+  fmap f (First a) = First (fmap f a)
+
+instance Applicative First where
+  pure x = First (Just x)
+  First f <*> First x = First (f <*> x)
+
+instance Monad First where
+  First a >>= k =
+    case a of
+      Nothing -> First Nothing
+      Just x -> k x
+
+newtype Last a = Last { getLast :: Maybe a } deriving (Eq, Ord, Show)
+
+instance Semigroup (Last a) where
+  a <> Last b =
+    case b of
+      Nothing -> a
+      Just _ -> Last b
+
+instance Monoid (Last a) where
+  mempty = Last Nothing
+
+instance Functor Last where
+  fmap f (Last a) = Last (fmap f a)
+
+instance Applicative Last where
+  pure x = Last (Just x)
+  Last f <*> Last x = Last (f <*> x)
+
+instance Monad Last where
+  Last a >>= k =
+    case a of
+      Nothing -> Last Nothing
+      Just x -> k x

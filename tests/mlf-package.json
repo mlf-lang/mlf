@@ -210,6 +210,13 @@
         "Tests.IntSetUnions": "Tests/IntSetUnions.emlf"
       }
     },
+    "base-library": {
+      "main": "BaseLibraryMain.emlf",
+      "profile": "compact-gc",
+      "modules": {
+        "Tests.BaseLibrary": "Tests/BaseLibrary.emlf"
+      }
+    },
     "test-framework": {
       "main": "TestFrameworkMain.emlf",
       "profile": "compact-gc",

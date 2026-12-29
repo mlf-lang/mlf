@@ -1,0 +1,38 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Function
+  ( id,
+    const,
+    (.),
+    flip,
+    ($),
+    (&),
+    fix,
+    on
+  )
+where
+
+import MLF.Primitive (($))
+
+infixr 9 .
+infixl 1 &
+
+id :: forall a. a -> a
+id x = x
+
+const :: forall a b. a -> b -> a
+const x _ = x
+
+(.) :: forall b c a. (b -> c) -> (a -> b) -> a -> c
+(.) f g x = f (g x)
+
+flip :: forall a b c. (a -> b -> c) -> b -> a -> c
+flip f x y = f y x
+
+(&) :: forall a b. a -> (a -> b) -> b
+x & f = f x
+
+fix :: forall a. (a -> a) -> a
+fix f = let x = f x in x
+
+on :: forall a b c. (b -> b -> c) -> (a -> b) -> a -> a -> c
+on op f x y = op (f x) (f y)

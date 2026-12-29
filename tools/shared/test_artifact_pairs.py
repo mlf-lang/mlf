@@ -1062,13 +1062,14 @@ def graph_artifacts(output, scratch, compiler, binaries):
         path.write_text(text, encoding='utf-8')
         return path
 
-    def spec(name, tag, declarations, deps=(), exports='', others=()):
+    def spec(name, tag, declarations, deps=(), exports='', others=(),
+             identity=None, no_prelude='false', extra=()):
         source = write(tag + '.emlf', f'module {name}{exports} where\n{declarations}\n')
         modules = [(name, source), *others]
-        return write(tag + '.spec', pack(['MLF-CRATE-1', f'fixture-{name}/0.1.0/library',
-                                          '', 'false', pack(map(pack, modules)),
+        return write(tag + '.spec', pack(['MLF-CRATE-1', identity or f'fixture-{name}/0.1.0/library',
+                                          '', no_prelude, pack(map(pack, modules)),
                                           pack(base / (dep + '.mlfci') for dep in deps),
-                                          base / (tag + '-queries'), base / 'builtin']))
+                                          base / (tag + '-queries'), base / 'builtin', *extra]))
 
     def build(prefix, root, steps=(), error=False, verify=True, installed=None):
         command = [compiler, 'build', '--emit', 'checked-artifacts', '--no-incremental']
@@ -1184,17 +1185,24 @@ instance K Bool where
     build('Kernel', kernel)
     for path in (provider, client, kernel, kernel.with_suffix('.emlf')):
         path.unlink()
+    base_id = 'mlf-base/0.1.0/library'
+    base_prelude = spec('Prelude', 'base-prelude', 'import MLF.Primitive (Int)', exports=' (Int)',
+                        identity=base_id, no_prelude='true', extra=('allow-prelude-module=true',))
+    base_private = spec('Scratch', 'base-private', 'import MLF.Primitive (Int)\nhidden :: Int\nhidden = 73',
+                        exports=' ()', identity=base_id, no_prelude='true')
+    build('BasePrelude', base_prelude)
+    build('BasePrivate', base_private)
     old = {name: images(name) for name in ('Top', 'Forward', 'Client')}
-    for source in ('api', 'relay', 'mid', 'upper', 'dormant', 'palette'):
+    for source in ('api', 'relay', 'mid', 'upper', 'dormant', 'palette', 'base-prelude', 'base-private'):
         for ext in ('.emlf', '.spec'):
             (base / (source + ext)).unlink()
     (base / 'builtin.mlfco').unlink()
 
-    def row(name, deps=(), implicit=True, pin=None):
+    def row(name, deps=(), implicit=True, pin=None, identity=None):
         path = (base / (name + '.mlfci')).resolve()
-        identity = ('mlf:builtin-shared-haskell-v1:16' if name == 'builtin'
-                    else f'fixture-{name}/0.1.0/library')
-        return pack([identity, path, pin or digest(path.read_bytes()).decode(),
+        pkg = identity or ('mlf:builtin-shared-haskell-v1:16' if name == 'builtin'
+                           else f'fixture-{name}/0.1.0/library')
+        return pack([pkg, path, pin or digest(path.read_bytes()).decode(),
                      pack((base / (d + '.mlfci')).resolve() for d in deps),
                      (base / 'builtin.mlfci').resolve() if implicit else ''])
 
@@ -1284,6 +1292,36 @@ instance K Bool where
     edited('Kernel', 'layers-forward', 1, layers, op(2, 4, 0, 0, 0, 0),
            b'unbound term variable module_c1_fixturez2dzKernelz2fz0z2ez1z2ez0z2fzlibrary_'
            b'8z3azProvider6z3azhelper5z3azvalue0z3az')
+
+    # An authorized empty Prelude facade passes source-free pair admission,
+    # an ordinary module with a private binding passes, and a Prelude CO
+    # carrying a private member must be rejected at shared object admission.
+    objects('prelude-empty', [('BasePrelude', row('BasePrelude', identity=base_id))], b'checked 0 0\n')
+    objects('ordinary-private', [('BasePrivate', row('BasePrivate', identity=base_id))], b'checked 0 1\n')
+    pci, pco = images('BasePrivate')
+    phead, pindex, pbody = blocks(pco, 1)
+    pcihead, psurface = blocks(pci, 2)
+    tools.require(b'Prelude' not in pci and b'Prelude' not in pco, 'BasePrivate block boundaries')
+    forged_co = envelope(1, [phead.replace(b'Scratch', b'Prelude'),
+                             pindex.replace(b'Scratch', b'Prelude'),
+                             pbody.replace(b'Scratch', b'Prelude')])
+    forged_surface = psurface.replace(b'Scratch', b'Prelude')
+    forged_head = (pcihead.replace(b'Scratch', b'Prelude')
+                   .replace(digest(psurface), digest(forged_surface))
+                   .replace(digest(pco), digest(forged_co)))
+    tools.require(digest(psurface) in pcihead and digest(pco) in pcihead and
+                  b'Scratch' not in forged_head and b'Scratch' not in forged_surface and
+                  b'Scratch' not in forged_co, 'BasePrivate Prelude rewrite')
+    install('BasePrivate', [envelope(2, [forged_head, forged_surface]), forged_co])
+    try:
+        objects('prelude-private', [('BasePrivate', row('BasePrivate', identity=base_id))],
+                b'rejected reserved artifact module\n')
+    finally:
+        install('BasePrivate', [pci, pco])
+    for name in ('BasePrelude', 'BasePrivate'):
+        for ext in extensions:
+            (base / (name + ext)).unlink()
+
     for name in ('Api', 'Relay', 'Mid', 'Upper'):
         (base / (name + '.mlfco')).unlink()
 

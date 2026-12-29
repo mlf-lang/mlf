@@ -1,0 +1,255 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Foldable
+  ( Foldable (..),
+    fold,
+    foldMap,
+    foldMap',
+    foldr',
+    foldr1,
+    foldl1,
+    elem,
+    notElem,
+    maximum,
+    minimum,
+    sum,
+    product,
+    and,
+    or,
+    any,
+    all,
+    concat,
+    concatMap,
+    find,
+    traverse_,
+    for_,
+    sequenceA_,
+    mapM_,
+    forM_,
+    sequence_,
+    asum,
+    msum
+  )
+where
+
+import Control.Applicative (Alternative (..), Applicative (..), ZipList (..))
+import Data.Bool (Bool (..), (&&), (||), not)
+import Data.Either (Either (..))
+import Data.Eq (Eq (..))
+import Data.Function ((.), flip, id)
+import Data.Functor.Const (Const (..))
+import Data.Maybe (Maybe (..))
+import Data.Monoid (Monoid (..))
+import Data.Ord (Ord (..), max, min)
+import Data.Proxy (Proxy (..))
+import Data.Semigroup
+  ( Dual (..),
+    First (..),
+    Last (..),
+    Product (..),
+    Semigroup (..),
+    Sum (..)
+  )
+import MLF.Base.Internal (Num (..), error, seq)
+import MLF.Primitive (HasCallStack, Int, Monad (..))
+import qualified MLF.Primitive as Prim
+
+class Foldable (t :: * -> *) where
+  foldr :: forall a b. (a -> b -> b) -> b -> t a -> b
+  foldl :: forall b a. (b -> a -> b) -> b -> t a -> b
+  foldl' :: forall b a. (b -> a -> b) -> b -> t a -> b
+  toList :: forall a. t a -> [a]
+  null :: forall a. t a -> Bool
+  length :: forall a. t a -> Int
+  foldl f z t = foldr (\x k acc -> k (f acc x)) id t z
+  foldl' f z t = foldr (\x k acc -> let next = f acc x in seq next (k next)) id t z
+  toList t = foldr (\x xs -> x : xs) [] t
+  null t = foldr (\_ _ -> False) True t
+  length t = foldl' (\c _ -> Prim.addInt c 1) 0 t
+
+instance Foldable [] where
+  foldr f z xs =
+    let go ys =
+          case ys of
+            [] -> z
+            y : rest -> f y (go rest)
+     in go xs
+  foldl f z xs =
+    let go acc ys =
+          case ys of
+            [] -> acc
+            y : rest -> go (f acc y) rest
+     in go z xs
+  foldl' f z xs =
+    let go acc ys =
+          case ys of
+            [] -> acc
+            y : rest ->
+              let next = f acc y
+               in seq next (go next rest)
+     in go z xs
+  toList xs = xs
+  null xs =
+    case xs of
+      [] -> True
+      _ : _ -> False
+  length xs =
+    let go acc ys =
+          case ys of
+            [] -> acc
+            _ : rest ->
+              let next = Prim.addInt acc 1
+               in seq next (go next rest)
+     in go 0 xs
+
+instance Foldable Maybe where
+  foldr f z m =
+    case m of
+      Nothing -> z
+      Just x -> f x z
+
+instance Foldable (Either a) where
+  foldr f z e =
+    case e of
+      Left _ -> z
+      Right x -> f x z
+
+instance Foldable ((,) a) where
+  foldr f z (_, y) = f y z
+
+instance Foldable Proxy where
+  foldr _ z _ = z
+  null _ = True
+  length _ = 0
+
+instance Foldable (Const m) where
+  foldr _ z _ = z
+  null _ = True
+  length _ = 0
+
+instance Foldable ZipList where
+  foldr f z (ZipList xs) = foldr f z xs
+
+instance Foldable Dual where
+  foldr f z (Dual x) = f x z
+
+instance Foldable Sum where
+  foldr f z (Sum x) = f x z
+
+instance Foldable Product where
+  foldr f z (Product x) = f x z
+
+instance Foldable First where
+  foldr f z (First x) = f x z
+
+instance Foldable Last where
+  foldr f z (Last x) = f x z
+
+foldMap :: forall (t :: * -> *) m a. (Foldable t, Monoid m) => (a -> m) -> t a -> m
+foldMap f xs = foldr (\x acc -> mappend (f x) acc) mempty xs
+
+foldMap' :: forall (t :: * -> *) m a. (Foldable t, Monoid m) => (a -> m) -> t a -> m
+foldMap' f xs = foldl' (\acc x -> mappend acc (f x)) mempty xs
+
+fold :: forall (t :: * -> *) m. (Foldable t, Monoid m) => t m -> m
+fold = foldMap id
+
+foldr' :: forall (t :: * -> *) a b. Foldable t => (a -> b -> b) -> b -> t a -> b
+foldr' f z0 xs = foldl (\k x z -> seq z (k (f x z))) id xs z0
+
+foldr1 :: forall (t :: * -> *) a. (HasCallStack, Foldable t) => (a -> a -> a) -> t a -> a
+foldr1 f xs =
+  let mf x m =
+        Just
+          ( case m of
+              Nothing -> x
+              Just y -> f x y
+          )
+   in case foldr mf Nothing xs of
+        Nothing -> error "Data.Foldable.foldr1: empty structure"
+        Just r -> r
+
+foldl1 :: forall (t :: * -> *) a. (HasCallStack, Foldable t) => (a -> a -> a) -> t a -> a
+foldl1 f xs =
+  let mf m y =
+        Just
+          ( case m of
+              Nothing -> y
+              Just x -> f x y
+          )
+   in case foldl mf Nothing xs of
+        Nothing -> error "Data.Foldable.foldl1: empty structure"
+        Just r -> r
+
+elem :: forall (t :: * -> *) a. (Foldable t, Eq a) => a -> t a -> Bool
+elem x = any (\y -> x == y)
+
+notElem :: forall (t :: * -> *) a. (Foldable t, Eq a) => a -> t a -> Bool
+notElem x xs = not (elem x xs)
+
+extremum :: forall (t :: * -> *) a. (HasCallStack, Foldable t) => (a -> a -> a) -> t a -> a
+extremum choose xs =
+  let step acc y =
+        let next = case acc of
+              Nothing -> y
+              Just x -> choose x y
+         in seq next (Just next)
+   in case foldl' step Nothing xs of
+        Nothing -> error "Data.Foldable.foldl1: empty structure"
+        Just r -> r
+
+maximum :: forall (t :: * -> *) a. (HasCallStack, Foldable t, Ord a) => t a -> a
+maximum = extremum max
+
+minimum :: forall (t :: * -> *) a. (HasCallStack, Foldable t, Ord a) => t a -> a
+minimum = extremum min
+
+sum :: forall (t :: * -> *) a. (Foldable t, Num a) => t a -> a
+sum = foldl' (+) (fromInt 0)
+
+product :: forall (t :: * -> *) a. (Foldable t, Num a) => t a -> a
+product = foldl' (*) (fromInt 1)
+
+and :: forall (t :: * -> *). Foldable t => t Bool -> Bool
+and = foldr (&&) True
+
+or :: forall (t :: * -> *). Foldable t => t Bool -> Bool
+or = foldr (||) False
+
+any :: forall (t :: * -> *) a. Foldable t => (a -> Bool) -> t a -> Bool
+any p = foldr (\x acc -> p x || acc) False
+
+all :: forall (t :: * -> *) a. Foldable t => (a -> Bool) -> t a -> Bool
+all p = foldr (\x acc -> p x && acc) True
+
+concat :: forall (t :: * -> *) a. Foldable t => t [a] -> [a]
+concat xs = foldr (<>) [] xs
+
+concatMap :: forall (t :: * -> *) a b. Foldable t => (a -> [b]) -> t a -> [b]
+concatMap f xs = foldr (\x acc -> f x <> acc) [] xs
+
+find :: forall (t :: * -> *) a. Foldable t => (a -> Bool) -> t a -> Maybe a
+find p = foldr (\x acc -> if p x then Just x else acc) Nothing
+
+traverse_ :: forall (t :: * -> *) (f :: * -> *) a b. (Foldable t, Applicative f) => (a -> f b) -> t a -> f ()
+traverse_ f = foldr (\x k -> f x *> k) (pure ())
+
+for_ :: forall (t :: * -> *) (f :: * -> *) a b. (Foldable t, Applicative f) => t a -> (a -> f b) -> f ()
+for_ = flip traverse_
+
+sequenceA_ :: forall (t :: * -> *) (f :: * -> *) a. (Foldable t, Applicative f) => t (f a) -> f ()
+sequenceA_ = foldr (*>) (pure ())
+
+mapM_ :: forall (t :: * -> *) (m :: * -> *) a b. (Foldable t, Monad m) => (a -> m b) -> t a -> m ()
+mapM_ f = foldr (\x k -> f x >> k) (return ())
+
+forM_ :: forall (t :: * -> *) (m :: * -> *) a b. (Foldable t, Monad m) => t a -> (a -> m b) -> m ()
+forM_ = flip mapM_
+
+sequence_ :: forall (t :: * -> *) (m :: * -> *) a. (Foldable t, Monad m) => t (m a) -> m ()
+sequence_ = foldr (>>) (return ())
+
+asum :: forall (t :: * -> *) (f :: * -> *) a. (Foldable t, Alternative f) => t (f a) -> f a
+asum = foldr (<|>) empty
+
+msum :: forall (t :: * -> *) (m :: * -> *) a. (Foldable t, Alternative m, Monad m) => t (m a) -> m a
+msum = asum

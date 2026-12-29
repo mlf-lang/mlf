@@ -1,0 +1,222 @@
+-- mlf:syntax mlf-haskell-v1
+-- Pointwise function instances await arrow instance heads (M1-D/M3-B).
+module Data.Semigroup
+  ( Semigroup (..),
+    Dual (..),
+    Endo (..),
+    All (..),
+    Any (..),
+    Sum (..),
+    Product (..),
+    Min (..),
+    Max (..),
+    First (..),
+    Last (..),
+    stimesInt
+  )
+where
+
+import Data.Bool (Bool (..), (&&), (||))
+import Data.Either (Either (..))
+import Data.Eq (Eq (..))
+import Data.Function ((.), id)
+import Data.Maybe (Maybe (..))
+import Data.Ord (Ord (..), Ordering (..), (<=), max, min)
+import Data.Proxy (Proxy (..))
+import MLF.Base.Internal (Num (..), error, even)
+import MLF.Primitive
+  ( Applicative (..),
+    Functor (..),
+    HasCallStack,
+    Int,
+    Monad (..),
+    Show (..)
+  )
+import qualified MLF.Primitive as Prim
+
+infixr 6 <>
+
+appendList :: forall a. [a] -> [a] -> [a]
+appendList xs ys =
+  case xs of
+    [] -> ys
+    x : rest -> x : appendList rest ys
+
+class Semigroup a where
+  (<>) :: a -> a -> a
+
+stimesInt :: forall a. (HasCallStack, Semigroup a) => Int -> a -> a
+stimesInt n x =
+  if n <= 0
+    then error "Data.Semigroup.stimesInt: positive multiplier expected"
+    else
+      let go k acc cur =
+            if k == 1
+              then acc <> cur
+              else
+                if even k
+                  then go (Prim.quotInt k 2) acc (cur <> cur)
+                  else go (Prim.quotInt (k - 1) 2) (acc <> cur) (cur <> cur)
+       in if n == 1
+            then x
+            else
+              if even n
+                then stimesInt (Prim.quotInt n 2) (x <> x)
+                else go (Prim.quotInt (n - 1) 2) x (x <> x)
+
+instance Semigroup [a] where
+  (<>) = appendList
+
+instance Semigroup () where
+  _ <> _ = ()
+
+instance Semigroup Ordering where
+  x <> y =
+    case x of
+      LT -> LT
+      EQ -> y
+      GT -> GT
+
+instance Semigroup a => Semigroup (Maybe a) where
+  mx <> my =
+    case mx of
+      Nothing -> my
+      Just x ->
+        case my of
+          Nothing -> Just x
+          Just y -> Just (x <> y)
+
+instance Semigroup (Either a b) where
+  e1 <> e2 =
+    case e1 of
+      Left _ -> e2
+      Right r -> Right r
+
+instance (Semigroup a, Semigroup b) => Semigroup (a, b) where
+  (a1, b1) <> (a2, b2) = (a1 <> a2, b1 <> b2)
+
+instance (Semigroup a, Semigroup b, Semigroup c) => Semigroup (a, b, c) where
+  (a1, b1, c1) <> (a2, b2, c2) = (a1 <> a2, b1 <> b2, c1 <> c2)
+
+instance Semigroup (Proxy a) where
+  _ <> _ = Proxy
+
+newtype Dual a = Dual { getDual :: a } deriving (Eq, Ord, Show)
+
+instance Semigroup a => Semigroup (Dual a) where
+  Dual a <> Dual b = Dual (b <> a)
+
+instance Functor Dual where
+  fmap f (Dual a) = Dual (f a)
+
+instance Applicative Dual where
+  pure = Dual
+  Dual f <*> Dual x = Dual (f x)
+
+instance Monad Dual where
+  Dual a >>= k = k a
+
+newtype Endo a = Endo { appEndo :: a -> a }
+
+instance Semigroup (Endo a) where
+  Endo f <> Endo g = Endo (f . g)
+
+newtype All = All { getAll :: Bool } deriving (Eq, Ord, Show)
+
+instance Semigroup All where
+  All a <> All b = All (a && b)
+
+newtype Any = Any { getAny :: Bool } deriving (Eq, Ord, Show)
+
+instance Semigroup Any where
+  Any a <> Any b = Any (a || b)
+
+newtype Sum a = Sum { getSum :: a } deriving (Eq, Ord, Show)
+
+instance Num a => Semigroup (Sum a) where
+  Sum a <> Sum b = Sum (a + b)
+
+instance Functor Sum where
+  fmap f (Sum a) = Sum (f a)
+
+instance Applicative Sum where
+  pure = Sum
+  Sum f <*> Sum x = Sum (f x)
+
+instance Monad Sum where
+  Sum a >>= k = k a
+
+newtype Product a = Product { getProduct :: a } deriving (Eq, Ord, Show)
+
+instance Num a => Semigroup (Product a) where
+  Product a <> Product b = Product (a * b)
+
+instance Functor Product where
+  fmap f (Product a) = Product (f a)
+
+instance Applicative Product where
+  pure = Product
+  Product f <*> Product x = Product (f x)
+
+instance Monad Product where
+  Product a >>= k = k a
+
+newtype First a = First { getFirst :: a } deriving (Eq, Ord, Show)
+
+instance Semigroup (First a) where
+  a <> _ = a
+
+instance Functor First where
+  fmap f (First a) = First (f a)
+
+instance Applicative First where
+  pure = First
+  First f <*> First x = First (f x)
+
+instance Monad First where
+  First a >>= k = k a
+
+newtype Last a = Last { getLast :: a } deriving (Eq, Ord, Show)
+
+instance Semigroup (Last a) where
+  _ <> b = b
+
+instance Functor Last where
+  fmap f (Last a) = Last (f a)
+
+instance Applicative Last where
+  pure = Last
+  Last f <*> Last x = Last (f x)
+
+instance Monad Last where
+  Last a >>= k = k a
+
+newtype Min a = Min { getMin :: a } deriving (Eq, Ord, Show)
+
+instance Ord a => Semigroup (Min a) where
+  Min a <> Min b = Min (min a b)
+
+instance Functor Min where
+  fmap f (Min a) = Min (f a)
+
+instance Applicative Min where
+  pure = Min
+  Min f <*> Min x = Min (f x)
+
+instance Monad Min where
+  Min a >>= k = k a
+
+newtype Max a = Max { getMax :: a } deriving (Eq, Ord, Show)
+
+instance Ord a => Semigroup (Max a) where
+  Max a <> Max b = Max (max a b)
+
+instance Functor Max where
+  fmap f (Max a) = Max (f a)
+
+instance Applicative Max where
+  pure = Max
+  Max f <*> Max x = Max (f x)
+
+instance Monad Max where
+  Max a >>= k = k a

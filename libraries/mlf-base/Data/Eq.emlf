@@ -1,0 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Eq
+  ( Eq (..)
+  )
+where
+
+import MLF.Primitive (Eq (..))

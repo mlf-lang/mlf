@@ -84,7 +84,7 @@ validateShape manifest =
   do
     J.fields
       manifest
-      (O.words "format name version compiler_sha256 no_prelude root modules crates")
+      (O.words "format name version compiler_sha256 no_prelude allow_prelude_module root modules crates")
       "release manifest"
     O.require
       (J.equal (J.get "format" manifest) (J.num 1))
@@ -97,12 +97,19 @@ validateShape manifest =
     O.require
       ((stringLength name > 0) && (stringLength version > 0))
       "release package identity is empty"
+    case J.get "allow_prelude_module" manifest of
+      J.Boolean allowed -> O.require (S.not allowed || Artifact.isAuthorizedBaseLibraryIdentity (libraryIdentity manifest)) "invalid release Prelude permission"
+      _ -> O.require (S.not (J.has "allow_prelude_module" manifest)) "release allow_prelude_module must be boolean"
     O.require (validDigest compiler && validKey root) "invalid release compiler or root digest"
     case J.get "no_prelude" manifest of
       J.Boolean _ -> ioReturn ()
       _ -> O.fatal "release no_prelude must be boolean"
     O.require
-      (S.not (S.null modules) && (unique modules && S.not (S.elem eqString "Prelude" modules)))
+      ( S.not (S.null modules)
+          && ( unique modules
+                 && (S.not (S.elem eqString "Prelude" modules) || J.getBool "allow_prelude_module" False manifest)
+             )
+      )
       "invalid release module inventory"
     entries <-
       case J.get "crates" manifest of
@@ -176,7 +183,7 @@ validateClosure manifest interfaces =
       ( S.all
           ( \(_, iface) ->
               ( S.not (S.elem eqString "Prelude" (Artifact.crateModules iface))
-                  || eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity
+                  || (Artifact.isAuthorizedBaseLibraryIdentity (Artifact.crateId iface) && eqString (Artifact.crateEntry iface) "")
               )
           )
           interfaces
@@ -342,7 +349,9 @@ publishRows work locations done objects =
           rest
 
 publish :: String -> String -> Bool -> String -> String -> String -> IO ()
-publish metadata compiler noPrelude name version output =
+publish = publishWithPermission False
+
+publishWithPermission allowed metadata compiler noPrelude name version output =
   do
     O.require (validDigest compiler) "invalid release compiler digest"
     loaded <- Artifact.loadInterfaces [metadata]
@@ -383,7 +392,7 @@ publish metadata compiler noPrelude name version output =
       "release output or staging path already exists"
     O.mkdir (work ++ "/crates")
     entries <- publishRows work [] [] objects
-    let manifest =
+    let standard =
           J.Object
             [ ("format", J.num 1),
               ("name", J.str name),
@@ -397,6 +406,7 @@ publish metadata compiler noPrelude name version output =
               ),
               ("crates", J.Array entries)
             ]
+    let manifest = if allowed then J.set "allow_prelude_module" (J.Boolean True) standard else standard
     J.write (work ++ "/release.json") manifest
     readManifest work
     O.move work destination

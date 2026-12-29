@@ -1,0 +1,30 @@
+-- mlf:syntax mlf-haskell-v1
+module IOCases (checkIO) where
+import Prelude
+import Control.Exception (IOException, try, bracket, evaluate, finally, ioError, userError, ioeGetErrorString)
+
+failure :: forall a. Either IOException a -> Bool
+failure = either (\e -> not (null (ioeGetErrorString e))) (const False)
+
+message :: forall a. String -> Either IOException a -> Bool
+message wanted = either (\e -> ioeGetErrorString e == wanted) (const False)
+
+checkIO :: IO ()
+checkIO = do
+  print (seq (evaluate (undefined :: Int)) ())
+  shallow <- evaluate (Just (undefined :: Int))
+  print (case shallow of { Just _ -> True; Nothing -> False })
+  missing <- try (finally (readFile "absent") (putStr "read-clean "))
+  badDir <- try (finally (writeFile "no-directory/file" "x") (putStr "write-clean "))
+  invalid <- mapM (\path -> try (readFile path)) ["overlong", "truncated", "surrogate", "too-large", "continuation"]
+  end <- try getLine
+  print (failure missing && failure badDir && all (message "IO error: invalid UTF-8") invalid &&
+    message "IO error: getLine reached EOF" end)
+  let sample = "aé水😀\r\n"
+  writeFile "round-trip" sample
+  contents <- readFile "round-trip"
+  print (sample == contents)
+  acquire <- try (bracket (ioError (userError "acquire") :: IO ()) (\_ -> putStr "wrong-release") (\_ -> putStr "wrong-body"))
+  release <- try (bracket (return ()) (\_ -> ioError (userError "release") :: IO ()) (\_ -> putStr "body "))
+  cleanup <- try (finally (ioError (userError "body") :: IO ()) (ioError (userError "cleanup") :: IO ()))
+  print (message "acquire" acquire && message "release" release && message "cleanup" cleanup)

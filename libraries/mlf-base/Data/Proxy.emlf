@@ -1,0 +1,32 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Proxy
+  ( Proxy (..),
+    asProxyTypeOf
+  )
+where
+
+import MLF.Primitive
+  ( Applicative (..),
+    Bool (..),
+    Eq (..),
+    Functor (..),
+    Monad (..),
+    Ord (..),
+    Ordering (..),
+    Show (..)
+  )
+
+data Proxy a = Proxy deriving (Eq, Ord, Show)
+
+asProxyTypeOf :: forall a. a -> Proxy a -> a
+asProxyTypeOf x _ = x
+
+instance Functor Proxy where
+  fmap _ _ = Proxy
+
+instance Applicative Proxy where
+  pure _ = Proxy
+  _ <*> _ = Proxy
+
+instance Monad Proxy where
+  _ >>= _ = Proxy

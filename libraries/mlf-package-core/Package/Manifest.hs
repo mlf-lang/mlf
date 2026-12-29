@@ -800,7 +800,9 @@ validName text =
          )
   )
 
-validModule text =
+validModule text = validModuleFor False text
+
+validModuleFor allowPrelude text =
   ( S.all
       ( \part ->
           ( (stringLength part > 0)
@@ -812,14 +814,15 @@ validModule text =
           )
       )
       (O.split 46 text)
-      && S.not (eqString text "Prelude" || eqString text "MLF.Primitive")
+      && S.not (eqString text "MLF.Primitive" || (eqString text "Prelude" && S.not allowPrelude))
   )
 
-validVersion text =
-  let parts = O.split 46 text
-   in ( (S.length parts == 3)
-          && S.all (\part -> ((stringLength part > 0) && S.all digit (codes part))) parts
-      )
+validVersion = P.validPackageVersion
+
+allowPreludeModule package kind =
+  eqString kind "library"
+    && J.getBool "allow-prelude-module" False (packageData package)
+    && P.isAuthorizedBaseLibraryIdentity (crateIdentity package kind)
 
 localFile root value =
   do
@@ -903,7 +906,7 @@ filterModuleImports imports =
         case xs of
           [] -> S.reverse acc
           Import name _ _ _ : rest ->
-            if eqString name "Prelude" || eqString name "MLF.Primitive" || Set.member compareString name seen
+            if eqString name "MLF.Primitive" || Set.member compareString name seen
               then go seen acc rest
               else
                 let nextSeen = Set.insert compareString name seen
@@ -912,7 +915,10 @@ filterModuleImports imports =
    in go Set.empty [] imports
 
 readModuleWithSyntaxDigest :: String -> String -> String -> IO (String, (String, Module))
-readModuleWithSyntaxDigest expected owner source =
+readModuleWithSyntaxDigest = readModuleWithSyntaxDigestFor False
+
+readModuleWithSyntaxDigestFor :: Bool -> String -> String -> String -> IO (String, (String, Module))
+readModuleWithSyntaxDigestFor allowPrelude expected owner source =
   do
     checkExpectedSourceSyntax expected
     let expectedCanonical = canonicalExpectedSyntax expected
@@ -924,7 +930,7 @@ readModuleWithSyntaxDigest expected owner source =
           S.unless
             (eqString expectedCanonical "" || eqString expectedCanonical (Lexer.sourceSyntaxName syntax))
             (Left (source ++ ": source-syntax does not match source marker"))
-    case P.parseModuleChecking "main" check source text of
+    case P.parseModuleCheckingWith (P.PackageSource owner allowPrelude) check source text of
       Left error -> O.fatal error
       Right parsed ->
         case parsed of
@@ -964,7 +970,10 @@ finishRestUtf8 bytes decodedEnd size revChunks currentText =
       ioReturn fullText
 
 readModuleHeaderWithSyntaxDigest :: String -> String -> String -> IO (String, (String, Module))
-readModuleHeaderWithSyntaxDigest expected owner source =
+readModuleHeaderWithSyntaxDigest = readModuleHeaderWithSyntaxDigestFor False
+
+readModuleHeaderWithSyntaxDigestFor :: Bool -> String -> String -> String -> IO (String, (String, Module))
+readModuleHeaderWithSyntaxDigestFor allowPrelude expected owner source =
   do
     checkExpectedSourceSyntax expected
     let expectedCanonical = canonicalExpectedSyntax expected
@@ -990,7 +999,7 @@ readModuleHeaderWithSyntaxDigest expected owner source =
                     step nextEnd nextChunks nextTarget
                   Right (Lexer.PrologueReady syntax _ _) ->
                     if Lexer.isSharedSyntax syntax
-                      then case P.parseModuleHeaderPartialChecking isPartial checkSyntax source text of
+                      then case P.parseModuleHeaderPartialCheckingWith (P.PackageSource owner allowPrelude) isPartial checkSyntax source text of
                         Left error -> O.fatal error
                         Right P.ModuleHeaderNeedMore ->
                           step nextEnd nextChunks nextTarget
@@ -1010,7 +1019,7 @@ readModuleHeaderWithSyntaxDigest expected owner source =
                         let checkFull s end = do
                               Lexer.checkSourceDirectives s source fullText end
                               checkSyntax s end
-                        case P.parseModuleHeaderChecking checkFull source fullText of
+                        case P.parseModuleHeaderCheckingWith (P.PackageSource owner allowPrelude) checkFull source fullText of
                           Left error -> O.fatal error
                           Right header ->
                             ioReturn
@@ -1032,12 +1041,22 @@ readModuleWithProfileModeDigest ::
   String ->
   String ->
   IO (String, (String, Module))
-readModuleWithProfileModeDigest mode clangCmd profile owner source =
+readModuleWithProfileModeDigest = readModuleWithProfileModeDigestFor False
+
+readModuleWithProfileModeDigestFor ::
+  Bool ->
+  ManifestMode ->
+  String ->
+  SourceProfileSpec ->
+  String ->
+  String ->
+  IO (String, (String, Module))
+readModuleWithProfileModeDigestFor allowPrelude mode clangCmd profile owner source =
   let expected = profileExpectedSyntax profile
       allowGuest = profileAllowGuestHs profile
       isHs = Lexer.sourceHasSuffix source ".hs"
    in if eqString expected "shared-haskell-v1" || (S.not allowGuest && isHs)
-        then readModuleWithModeDigest mode expected owner source
+        then readModuleWithModeDigestFor allowPrelude mode expected owner source
         else do
           PreparedDetails prepared _ _ effectiveText <- prepareSourceDetailed clangCmd profile source
           let rawDigest = preparedRawDigest prepared
@@ -1049,7 +1068,7 @@ readModuleWithProfileModeDigest mode clangCmd profile owner source =
                   (Left (source ++ ": source-syntax does not match source marker"))
           case mode of
             ManifestFullSyntax ->
-              case P.parseModuleChecking "main" checkParsed parseName effectiveText of
+              case P.parseModuleCheckingWith (P.PackageSource owner allowPrelude) checkParsed parseName effectiveText of
                 Left err -> O.fatal (remapParseError parseName source err)
                 Right parsed ->
                   case parsed of
@@ -1061,7 +1080,7 @@ readModuleWithProfileModeDigest mode clangCmd profile owner source =
                           )
                         )
             ManifestHeaderOnly ->
-              case P.parseModuleHeaderChecking checkParsed parseName effectiveText of
+              case P.parseModuleHeaderCheckingWith (P.PackageSource owner allowPrelude) checkParsed parseName effectiveText of
                 Left err -> O.fatal (remapParseError parseName source err)
                 Right header ->
                   ioReturn
@@ -1076,10 +1095,13 @@ readModuleWithProfileModeDigest mode clangCmd profile owner source =
                     )
 
 readModuleWithModeDigest :: ManifestMode -> String -> String -> String -> IO (String, (String, Module))
-readModuleWithModeDigest mode expected owner source =
+readModuleWithModeDigest = readModuleWithModeDigestFor False
+
+readModuleWithModeDigestFor :: Bool -> ManifestMode -> String -> String -> String -> IO (String, (String, Module))
+readModuleWithModeDigestFor allowPrelude mode expected owner source =
   case mode of
-    ManifestFullSyntax -> readModuleWithSyntaxDigest expected owner source
-    ManifestHeaderOnly -> readModuleHeaderWithSyntaxDigest expected owner source
+    ManifestFullSyntax -> readModuleWithSyntaxDigestFor allowPrelude expected owner source
+    ManifestHeaderOnly -> readModuleHeaderWithSyntaxDigestFor allowPrelude expected owner source
 
 checkExpectedSourceSyntax :: String -> IO ()
 checkExpectedSourceSyntax expected = do
@@ -1107,8 +1129,27 @@ recordRawModuleAnchor moduleSlot mode source digest syntaxName m = do
             (Map.insert compareString anchor (mode, (digest, (syntaxName, m))) saved)
         )
 
+-- An authorized library uses its full, validated identity as cache owner.
+-- Targets use the package name only. Restore the graph owner after reading.
+readLibraryModuleProfile ::
+  Maybe LoadCache ->
+  String ->
+  String ->
+  Bool ->
+  SourceProfileSpec ->
+  String ->
+  String ->
+  IO Module
+readLibraryModuleProfile cache clangCmd identity allowed profile owner source = do
+  m <- readModuleCachedProfileFor allowed cache clangCmd profile (if allowed then identity else owner) source
+  case m of
+    Module name _ src imps -> ioReturn (Module name owner src imps)
+
 readModuleCachedProfile :: Maybe LoadCache -> String -> SourceProfileSpec -> String -> String -> IO Module
-readModuleCachedProfile cache clangCmd profile owner source =
+readModuleCachedProfile = readModuleCachedProfileFor False
+
+readModuleCachedProfileFor :: Bool -> Maybe LoadCache -> String -> SourceProfileSpec -> String -> String -> IO Module
+readModuleCachedProfileFor allowPrelude cache clangCmd profile owner source =
   let requestedMode =
         case cache of
           Nothing -> ManifestFullSyntax
@@ -1117,7 +1158,7 @@ readModuleCachedProfile cache clangCmd profile owner source =
       declared = profileDeclared profile
    in case cache of
         Nothing -> do
-          parsed <- readModuleWithProfileModeDigest requestedMode clangCmd profile owner source
+          parsed <- readModuleWithProfileModeDigestFor allowPrelude requestedMode clangCmd profile owner source
           case parsed of
             (_, (_, m)) -> ioReturn m
         Just (LoadCache _ moduleSlot syntaxSlot _ _) -> do
@@ -1125,25 +1166,25 @@ readModuleCachedProfile cache clangCmd profile owner source =
           let key = moduleCacheKey source profile
           saved <- stToIO (readSTArray moduleSlot 0)
           case Map.lookup compareString key saved of
-            Just (cachedMode, (savedDigest, (savedSyntax, Module name _ src imps))) -> do
+            Just (cachedMode, (savedDigest, (savedSyntax, Module name savedOwner src imps))) -> do
               actual <- fileDigest source
               O.require
                 (eqString actual savedDigest)
                 "package sources or manifests changed during build/test"
-              if modeSatisfies cachedMode requestedMode
+              if eqString savedOwner owner && (S.not (eqString name "Prelude") || allowPrelude) && modeSatisfies cachedMode requestedMode
                 then do
                   O.require
                     (eqString expected "" || eqString expected savedSyntax)
                     (source ++ ": source-syntax does not match source marker")
                   ioReturn (Module name owner src imps)
                 else do
-                  entry <- readModuleWithProfileModeDigest requestedMode clangCmd profile owner source
+                  entry <- readModuleWithProfileModeDigestFor allowPrelude requestedMode clangCmd profile owner source
                   case entry of
                     (digest, (syntaxName, m)) -> do
                       O.require
                         (eqString digest savedDigest && eqString syntaxName savedSyntax)
                         "package sources or manifests changed during build/test"
-                      let upgradedMode = strongerMode cachedMode requestedMode
+                      let upgradedMode = requestedMode
                       savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
                       let nextSyntaxMode =
                             case Map.lookup compareString key savedSyntaxes of
@@ -1167,7 +1208,7 @@ readModuleCachedProfile cache clangCmd profile owner source =
                         else ioReturn ()
                       ioReturn m
             Nothing -> do
-              entry <- readModuleWithProfileModeDigest requestedMode clangCmd profile owner source
+              entry <- readModuleWithProfileModeDigestFor allowPrelude requestedMode clangCmd profile owner source
               case entry of
                 (digest, (syntaxName, m)) -> do
                   savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
@@ -1211,12 +1252,12 @@ readModuleFromGraphWithProfile graph clangCmd profile owner source = do
   checkExpectedSourceSyntax declared
   if packageValidated graph
     then case Map.lookup compareString key (packageValidatedModules graph) of
-      Just (cachedMode, (savedDigest, (savedSyntax, Module name _ src imps))) -> do
+      Just (cachedMode, (savedDigest, (savedSyntax, Module name savedOwner src imps))) -> do
         actual <- fileDigest source
         O.require
           (eqString actual savedDigest)
           "package sources or manifests changed during build/test"
-        if modeSatisfies cachedMode requestedMode
+        if eqString savedOwner owner && S.not (eqString name "Prelude") && modeSatisfies cachedMode requestedMode
           then do
             O.require
               (eqString expected "" || eqString expected savedSyntax)
@@ -1322,11 +1363,14 @@ readModuleCached cache expected owner source =
       readModuleCachedWithMode mode cache expected owner source
 
 readModuleCachedWithMode :: ManifestMode -> Maybe LoadCache -> String -> String -> String -> IO Module
-readModuleCachedWithMode requestedMode cache expected owner source =
+readModuleCachedWithMode = readModuleCachedWithModeFor False
+
+readModuleCachedWithModeFor :: Bool -> ManifestMode -> Maybe LoadCache -> String -> String -> String -> IO Module
+readModuleCachedWithModeFor allowPrelude requestedMode cache expected owner source =
   case cache of
     Nothing ->
       do
-        parsed <- readModuleWithModeDigest requestedMode expected owner source
+        parsed <- readModuleWithModeDigestFor allowPrelude requestedMode expected owner source
         case parsed of
           (_, (_, m)) -> ioReturn m
     Just (LoadCache _ moduleSlot syntaxSlot _ _) ->
@@ -1335,27 +1379,27 @@ readModuleCachedWithMode requestedMode cache expected owner source =
         let expectedCanonical = canonicalExpectedSyntax expected
         saved <- stToIO (readSTArray moduleSlot 0)
         case Map.lookup compareString source saved of
-          Just (cachedMode, (savedDigest, (savedSyntax, Module name _ src imps))) ->
+          Just (cachedMode, (savedDigest, (savedSyntax, Module name savedOwner src imps))) ->
             do
               actual <- fileDigest source
               O.require
                 (eqString actual savedDigest)
                 "package sources or manifests changed during build/test"
-              if modeSatisfies cachedMode requestedMode
+              if eqString savedOwner owner && (S.not (eqString name "Prelude") || allowPrelude) && modeSatisfies cachedMode requestedMode
                 then do
                   O.require
                     (eqString expectedCanonical "" || eqString expectedCanonical savedSyntax)
                     (source ++ ": source-syntax does not match source marker")
                   ioReturn (Module name owner src imps)
                 else do
-                  entry <- readModuleWithModeDigest requestedMode expected owner source
+                  entry <- readModuleWithModeDigestFor allowPrelude requestedMode expected owner source
                   case entry of
                     (digest, (syntaxName, m)) ->
                       do
                         O.require
                           (eqString digest savedDigest && eqString syntaxName savedSyntax)
                           "package sources or manifests changed during build/test"
-                        let upgradedMode = strongerMode cachedMode requestedMode
+                        let upgradedMode = requestedMode
                         savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
                         let nextSyntaxMode =
                               case Map.lookup compareString source savedSyntaxes of
@@ -1377,7 +1421,7 @@ readModuleCachedWithMode requestedMode cache expected owner source =
                         ioReturn m
           Nothing ->
             do
-              entry <- readModuleWithModeDigest requestedMode expected owner source
+              entry <- readModuleWithModeDigestFor allowPrelude requestedMode expected owner source
               case entry of
                 (digest, (syntaxName, m)) ->
                   do
@@ -1422,13 +1466,13 @@ readModuleFromGraphWithMode requestedMode graph expected owner source =
     let expectedCanonical = canonicalExpectedSyntax expected
     if packageValidated graph
       then case Map.lookup compareString source (packageValidatedModules graph) of
-        Just (cachedMode, (savedDigest, (savedSyntax, Module name _ src imps))) ->
+        Just (cachedMode, (savedDigest, (savedSyntax, Module name savedOwner src imps))) ->
           do
             actual <- fileDigest source
             O.require
               (eqString actual savedDigest)
               "package sources or manifests changed during build/test"
-            if modeSatisfies cachedMode requestedMode
+            if eqString savedOwner owner && S.not (eqString name "Prelude") && modeSatisfies cachedMode requestedMode
               then do
                 O.require
                   (eqString expectedCanonical "" || eqString expectedCanonical savedSyntax)
@@ -1660,12 +1704,14 @@ readModules root owner value = readModulesWithSyntax "" root owner value
 readModulesWithSyntax expected root owner value =
   readModulesUsing localFile readModuleWithSyntax expected root owner value
 
-readModulesUsing resolveFile reader expected root owner value =
+readModulesUsing = readModulesUsingWith False
+
+readModulesUsingWith allowPrelude resolveFile reader expected root owner value =
   S.mapM
     ( \entry ->
         do
           let name = S.fst entry
-          O.require (validModule name) ("invalid or reserved module name: " ++ name)
+          O.require (validModuleFor allowPrelude name) ("invalid or reserved module name: " ++ name)
           source <- resolveFile root (S.snd entry)
           m <- reader expected owner source
           O.require
@@ -1697,11 +1743,26 @@ readPackageHeaderWith cache path =
             case J.parse rawText of
               Left error -> O.fatal (path ++ (": " ++ error))
               Right parsed -> ioReturn parsed
-    fields value "format name version dependencies library executables tests source-syntax cpp-defines" path
+    fields value "format name version dependencies library executables tests source-syntax cpp-defines allow-prelude-module" path
     O.require (J.equal (J.get "format" value) (J.num 1)) (path ++ ": expected format 1")
     let name = J.getText "name" "" value
     O.require (validName name) (path ++ ": invalid package name")
     O.require (validVersion (J.getText "version" "" value)) "version must be MAJOR.MINOR.PATCH"
+    let allowPrelude =
+          if J.has "allow-prelude-module" value
+            then case J.get "allow-prelude-module" value of
+              J.Boolean flag -> flag
+              _ -> False
+            else False
+    O.require
+      ( S.not (J.has "allow-prelude-module" value)
+          || (case J.get "allow-prelude-module" value of J.Boolean _ -> True; _ -> False)
+      )
+      (path ++ ": allow-prelude-module must be boolean")
+    let identity = name ++ ("/" ++ (J.getText "version" "" value ++ "/library"))
+    O.require
+      (S.not allowPrelude || (P.isAuthorizedBaseLibraryIdentity identity && J.has "library" value))
+      (path ++ ": allow-prelude-module is reserved for mlf-base")
     let rootSyntax = sourceSyntaxExpectation value ""
     checkExpectedSourceSyntax rootSyntax
     validateCppDefines (canonicalExpectedSyntax rootSyntax) value
@@ -1744,11 +1805,14 @@ finishPackageWith cache clangCmd depVersions path name value =
   do
     let rootSyntax = sourceSyntaxExpectation value ""
         pkgProfile = makeSourceProfile rootSyntax depVersions value Nothing
+        allowPrelude = J.getBool "allow-prelude-module" False value
+        identity = name ++ ("/" ++ (J.getText "version" "" value ++ "/library"))
     fields (J.getObject "library" value) "modules" "library"
     ms <-
-      readModulesUsing
+      readModulesUsingWith
+        allowPrelude
         (localFileBound cache)
-        (readModuleCachedProfile cache clangCmd)
+        (readLibraryModuleProfile cache clangCmd identity allowPrelude)
         pkgProfile
         (O.parent path)
         name
@@ -1785,14 +1849,17 @@ readRelease path digest =
     let names = J.getStrings "modules" value
     O.require
       ( S.not (S.null names)
-          && (S.all validModule names && (S.length names == S.length (S.nubBy eqString names)))
+          && ( S.all (validModuleFor (J.getBool "allow_prelude_module" False value)) names
+                 && (S.length names == S.length (S.nubBy eqString names))
+             )
       )
       "invalid release module inventory"
-    let releaseData =
+    let standard =
           J.set
             "release-sha256"
             (J.str digest)
             (J.set "version" (J.get "version" value) (J.set "name" (J.str name) J.empty))
+    let releaseData = if J.getBool "allow_prelude_module" False value then J.set "allow-prelude-module" (J.Boolean True) standard else standard
     ioReturn
       (Package path releaseData (S.map (\moduleName -> Module moduleName name "" []) names))
 

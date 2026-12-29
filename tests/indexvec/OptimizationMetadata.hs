@@ -1372,8 +1372,12 @@ observationChecks file prefix raw source = do
   same "padded spec changed normalization" normalized canonicalHash
   different "raw framing digest" rawHash otherHash
   different "raw frame" original (fromLocal padded)
-  let Crate.CrateSpec ident entry mode table edges cache builtin = spec
-  P.writeFile file (Crate.canonicalSpec (Crate.CrateSpec ident entry mode table edges (cache P.++ " ") builtin))
+  let withCacheSpace s = case s of
+        Crate.CrateSpec ident entry mode table edges cache builtin ->
+          Crate.CrateSpec ident entry mode table edges (cache P.++ " ") builtin
+        Crate.AuthorizedBaseLibrary inner ->
+          Crate.AuthorizedBaseLibrary (withCacheSpace inner)
+  P.writeFile file (Crate.canonicalSpec (withCacheSpace spec))
   edited@(Session.LocalInputs _ _ _ _ _ _ changedHash _) <- local
   different "significant spec whitespace" canonicalHash changedHash
   different "spec field" original (fromLocal edited)

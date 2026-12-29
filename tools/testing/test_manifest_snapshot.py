@@ -247,6 +247,37 @@ class SnapshotControls(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     self.save()
 
+    def test_base_does_not_extend_shared_imports(self):
+        base = self.root / 'base'
+        base.mkdir()
+        (base / 'Prelude.emlf').write_text(
+            'module Prelude (Int) where\nimport MLF.Primitive (Int)\n')
+        child = {'format': 1, 'name': 'mlf-base', 'version': '1.2.3',
+                 'allow-prelude-module': True,
+                 'library': {'modules': {'Prelude': 'Prelude.emlf'}}}
+        (base / 'mlf-package.json').write_text(json.dumps(child))
+        self.value.update(name='main', dependencies={'mlf-base': {'path': 'base'}})
+        source = 'module Main where { import qualified Prelude as P; main = 1 }\n'
+        (self.root / 'Main.emlf').write_text(source)
+        self.assertEqual(len(self.save()['packages']), 2)
+        (self.root / 'Main.emlf').write_text(SHARED + source)
+        with self.assertRaisesRegex(ValueError, 'legacy Prelude is outside shared-haskell-v1'):
+            self.save()
+        (self.root / 'Main.emlf').write_text(source)
+        for version in ('', '1', '1.2', '1.2.3/library', '1..3', '1.2.3a'):
+            with self.subTest(version=version):
+                (base / 'mlf-package.json').write_text(json.dumps(dict(child, version=version)))
+                with self.assertRaisesRegex(ValueError, 'reserved for mlf-base'):
+                    self.save()
+
+    def test_base_permission_does_not_follow_target_entry(self):
+        (self.root / 'Main.emlf').write_text(
+            'module Prelude (Int) where\nimport MLF.Primitive (Int)\n')
+        self.value.update(name='mlf-base', library={'modules': {'Prelude': 'Main.emlf'}})
+        self.value['allow-prelude-module'] = True
+        with self.assertRaisesRegex(ValueError, 'reserved builtin module'):
+            self.save()
+
     def test_missing_source(self):
         self.value['executables']['probe']['main'] = 'Missing.emlf'
         with self.assertRaisesRegex(ValueError, 'missing source'):

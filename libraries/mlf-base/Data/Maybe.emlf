@@ -1,0 +1,113 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Maybe
+  ( Maybe (..),
+    maybe,
+    isJust,
+    isNothing,
+    fromJust,
+    fromMaybe,
+    listToMaybe,
+    maybeToList,
+    catMaybes,
+    mapMaybe
+  )
+where
+
+import MLF.Base.Internal (error)
+import MLF.Primitive
+  ( Applicative (..),
+    Bool (..),
+    Eq (..),
+    Functor (..),
+    HasCallStack,
+    Monad (..),
+    MonadFail (..),
+    Ord (..),
+    Ordering (..),
+    Show (..)
+  )
+
+data Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
+
+instance Functor Maybe where
+  fmap f m =
+    case m of
+      Nothing -> Nothing
+      Just x -> Just (f x)
+
+instance Applicative Maybe where
+  pure = Just
+  mf <*> mx =
+    case mf of
+      Nothing -> Nothing
+      Just f ->
+        case mx of
+          Nothing -> Nothing
+          Just x -> Just (f x)
+
+instance Monad Maybe where
+  m >>= k =
+    case m of
+      Nothing -> Nothing
+      Just x -> k x
+
+instance MonadFail Maybe where
+  fail _ = Nothing
+
+maybe :: forall a b. b -> (a -> b) -> Maybe a -> b
+maybe n f m =
+  case m of
+    Nothing -> n
+    Just x -> f x
+
+isJust :: forall a. Maybe a -> Bool
+isJust m =
+  case m of
+    Nothing -> False
+    Just _ -> True
+
+isNothing :: forall a. Maybe a -> Bool
+isNothing m =
+  case m of
+    Nothing -> True
+    Just _ -> False
+
+fromJust :: forall a. HasCallStack => Maybe a -> a
+fromJust m =
+  case m of
+    Nothing -> error "Maybe.fromJust: Nothing"
+    Just x -> x
+
+fromMaybe :: forall a. a -> Maybe a -> a
+fromMaybe d m =
+  case m of
+    Nothing -> d
+    Just x -> x
+
+listToMaybe :: forall a. [a] -> Maybe a
+listToMaybe xs =
+  case xs of
+    [] -> Nothing
+    x : _ -> Just x
+
+maybeToList :: forall a. Maybe a -> [a]
+maybeToList m =
+  case m of
+    Nothing -> []
+    Just x -> [x]
+
+catMaybes :: forall a. [Maybe a] -> [a]
+catMaybes ms =
+  case ms of
+    [] -> []
+    Nothing : rest -> catMaybes rest
+    Just x : rest -> x : catMaybes rest
+
+mapMaybe :: forall a b. (a -> Maybe b) -> [a] -> [b]
+mapMaybe f xs =
+  case xs of
+    [] -> []
+    x : rest ->
+      case f x of
+        Nothing -> mapMaybe f rest
+        Just y -> y : mapMaybe f rest

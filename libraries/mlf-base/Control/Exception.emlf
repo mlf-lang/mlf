@@ -1,0 +1,73 @@
+-- mlf:syntax mlf-haskell-v1
+module Control.Exception
+  ( IOException,
+    ioError,
+    throwIO,
+    userError,
+    ioeGetErrorString,
+    catch,
+    handle,
+    try,
+    onException,
+    bracket,
+    finally,
+    evaluate
+  )
+where
+
+import Data.Either (Either (..))
+import Data.Eq (Eq (..))
+import Data.Function (flip)
+import MLF.Base.Internal (String)
+import MLF.Primitive
+  ( Functor (fmap),
+    HasCallStack,
+    IO,
+    IOError,
+    Monad (..),
+    Show (..),
+    ioError,
+    ioeGetErrorString,
+    userError
+  )
+import qualified MLF.Primitive as Prim
+
+type IOException = IOError
+
+instance Eq IOError where
+  a == b = Prim.ioeGetErrorString a == Prim.ioeGetErrorString b
+
+instance Show IOError where
+  show = Prim.ioeGetErrorString
+
+throwIO :: forall a. HasCallStack => IOException -> IO a
+throwIO = Prim.ioError
+
+catch :: forall a. IO a -> (IOException -> IO a) -> IO a
+catch = Prim.catchIOError
+
+handle :: forall a. (IOException -> IO a) -> IO a -> IO a
+handle = flip catch
+
+try :: forall a. IO a -> IO (Either IOException a)
+try action = catch (fmap Right action) (\e -> return (Left e))
+
+onException :: forall a b. IO a -> IO b -> IO a
+onException io what =
+  catch io (\e -> do _ <- what; Prim.ioError e)
+
+bracket :: forall a b c. IO a -> (a -> IO b) -> (a -> IO c) -> IO c
+bracket before after thing = do
+  a <- before
+  r <- onException (thing a) (after a)
+  _ <- after a
+  return r
+
+finally :: forall a b. IO a -> IO b -> IO a
+finally a sequel = do
+  r <- onException a sequel
+  _ <- sequel
+  return r
+
+evaluate :: forall a. a -> IO a
+evaluate x = Prim.ioBind (Prim.ioReturn ()) (\_ -> Prim.seq x (Prim.ioReturn x))

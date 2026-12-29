@@ -1,0 +1,107 @@
+-- mlf:syntax mlf-haskell-v1
+module Control.Applicative
+  ( Applicative (..),
+    Alternative (..),
+    Const (..),
+    ZipList (..),
+    (<$>),
+    (<$),
+    (<**>),
+    liftA,
+    liftA3,
+    optional
+  )
+where
+
+import Data.Functor (Functor (..), (<$>))
+import Data.Functor.Const (Const (..))
+import Data.Maybe (Maybe (..))
+import Data.Proxy (Proxy (..))
+import Data.Semigroup ((<>))
+import MLF.Primitive
+  ( Applicative (..),
+    Bool (..),
+    Eq (..),
+    Ord (..),
+    Ordering (..),
+    Show (..)
+  )
+
+infixl 3 <|>
+infixl 4 <**>
+
+class Applicative f => Alternative (f :: * -> *) where
+  empty :: forall a. f a
+  (<|>) :: forall a. f a -> f a -> f a
+  some :: forall a. f a -> f [a]
+  many :: forall a. f a -> f [a]
+  some v = liftA2 (\x xs -> x : xs) v (many v)
+  many v = some v <|> pure []
+
+instance Alternative [] where
+  empty = []
+  (<|>) = (<>)
+
+instance Alternative Maybe where
+  empty = Nothing
+  mx <|> my =
+    case mx of
+      Nothing -> my
+      Just x -> Just x
+
+instance Alternative Proxy where
+  empty = Proxy
+  _ <|> _ = Proxy
+
+(<**>) :: forall (f :: * -> *) a b. Applicative f => f a -> f (a -> b) -> f b
+(<**>) = liftA2 (\a f -> f a)
+
+liftA :: forall (f :: * -> *) a b. Applicative f => (a -> b) -> f a -> f b
+liftA f a = pure f <*> a
+
+liftA3 :: forall (f :: * -> *) a b c d. Applicative f => (a -> b -> c -> d) -> f a -> f b -> f c -> f d
+liftA3 f a b c = liftA2 f a b <*> c
+
+optional :: forall (f :: * -> *) a. Alternative f => f a -> f (Maybe a)
+optional v = (Just <$> v) <|> pure Nothing
+
+newtype ZipList a = ZipList { getZipList :: [a] } deriving (Eq, Ord, Show)
+
+mapZipList :: forall a b. (a -> b) -> [a] -> [b]
+mapZipList f xs =
+  case xs of
+    [] -> []
+    x : rest -> f x : mapZipList f rest
+
+repeatZip :: forall a. a -> [a]
+repeatZip x = let xs = x : xs in xs
+
+zipWithList :: forall a b c. (a -> b -> c) -> [a] -> [b] -> [c]
+zipWithList f xs ys =
+  case xs of
+    [] -> []
+    x : xt ->
+      case ys of
+        [] -> []
+        y : yt -> f x y : zipWithList f xt yt
+
+dropZip :: forall a. [a] -> [a] -> [a]
+dropZip xs ys =
+  case xs of
+    [] -> ys
+    _ : xt ->
+      case ys of
+        [] -> []
+        _ : yt -> dropZip xt yt
+
+instance Functor ZipList where
+  fmap f (ZipList xs) = ZipList (mapZipList f xs)
+
+instance Applicative ZipList where
+  pure x = ZipList (repeatZip x)
+  liftA2 f (ZipList xs) (ZipList ys) = ZipList (zipWithList f xs ys)
+  ZipList fs <*> ZipList xs = ZipList (zipWithList (\f x -> f x) fs xs)
+
+instance Alternative ZipList where
+  empty = ZipList []
+  ZipList xs <|> ZipList ys = ZipList (xs <> dropZip xs ys)

@@ -1,0 +1,108 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Functor.Contravariant
+  ( Contravariant (..),
+    phantom,
+    (>$<),
+    (>&<),
+    ($<),
+    Predicate (..),
+    Comparison (..),
+    defaultComparison,
+    Equivalence (..),
+    defaultEquivalence,
+    comparisonEquivalence,
+    Op (..)
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+import Data.Bool (Bool (..), (&&))
+import Data.Eq (Eq (..))
+import Data.Function ((.), flip)
+import Data.Functor (Functor (..))
+import Data.Monoid (Monoid (..))
+import Data.Ord (Ord (..), Ordering (..))
+import Data.Proxy (Proxy (..))
+import Data.Semigroup (Semigroup (..))
+
+infixl 4 >$, $<, >$<, >&<
+
+class Contravariant (f :: * -> *) where
+  contramap :: forall b a. (b -> a) -> f a -> f b
+  (>$) :: forall b a. b -> f b -> f a
+  b >$ fb = contramap (\_ -> b) fb
+
+phantom :: forall (f :: * -> *) a b. (Functor f, Contravariant f) => f a -> f b
+phantom x = () >$ (() <$ x)
+
+(>$<) :: forall (f :: * -> *) a b. Contravariant f => (b -> a) -> f a -> f b
+(>$<) = contramap
+
+(>&<) :: forall (f :: * -> *) a b. Contravariant f => f a -> (b -> a) -> f b
+(>&<) = flip contramap
+
+($<) :: forall (f :: * -> *) a b. Contravariant f => f b -> b -> f a
+($<) = flip (>$)
+
+instance Contravariant Proxy where
+  contramap _ _ = Proxy
+
+newtype Predicate a = Predicate { getPredicate :: a -> Bool }
+
+instance Contravariant Predicate where
+  contramap f (Predicate p) = Predicate (p . f)
+
+instance Semigroup (Predicate a) where
+  Predicate p <> Predicate q = Predicate (\a -> p a && q a)
+
+instance Monoid (Predicate a) where
+  mempty = Predicate (\_ -> True)
+
+newtype Comparison a = Comparison { getComparison :: a -> a -> Ordering }
+
+instance Contravariant Comparison where
+  contramap f (Comparison g) = Comparison (\a b -> g (f a) (f b))
+
+instance Semigroup (Comparison a) where
+  Comparison p <> Comparison q = Comparison (\a b -> p a b <> q a b)
+
+instance Monoid (Comparison a) where
+  mempty = Comparison (\_ _ -> EQ)
+
+defaultComparison :: forall a. Ord a => Comparison a
+defaultComparison = Comparison compare
+
+newtype Equivalence a = Equivalence { getEquivalence :: a -> a -> Bool }
+
+instance Contravariant Equivalence where
+  contramap f (Equivalence g) = Equivalence (\a b -> g (f a) (f b))
+
+instance Semigroup (Equivalence a) where
+  Equivalence p <> Equivalence q = Equivalence (\a b -> p a b && q a b)
+
+instance Monoid (Equivalence a) where
+  mempty = Equivalence (\_ _ -> True)
+
+defaultEquivalence :: forall a. Eq a => Equivalence a
+defaultEquivalence = Equivalence (==)
+
+comparisonEquivalence :: forall a. Comparison a -> Equivalence a
+comparisonEquivalence (Comparison p) =
+  Equivalence
+    ( \a b ->
+        case p a b of
+          EQ -> True
+          _ -> False
+    )
+
+newtype Op a b = Op { getOp :: b -> a }
+
+instance Contravariant (Op a) where
+  contramap f (Op g) = Op (g . f)
+
+instance Semigroup a => Semigroup (Op a b) where
+  Op p <> Op q = Op (\a -> p a <> q a)
+
+instance Monoid a => Monoid (Op a b) where
+  mempty = Op (\_ -> mempty)

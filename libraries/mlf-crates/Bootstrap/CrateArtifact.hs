@@ -707,7 +707,7 @@ hashProtection values =
     (sortPairs values)
 
 hashSemanticDependencies exported modules deps =
-  if any (\entity -> not (elem eqString (Modules.owner entity) modules)) exported
+  if any (\entity -> not (elem eqString (Modules.supplyingModule entity) modules)) exported
     then
       foldlStrict
         (\s (name, _, semantic) -> Separate.hashStringPair name semantic s)
@@ -884,12 +884,15 @@ uniqueNames label names =
     ("duplicate crate " ++ label)
 
 primitiveEntitySet :: Set Modules.Entity
-primitiveEntitySet =
-  Set.fromList
-    Modules.compareEntity
-    (append Modules.primitiveEntities Modules.sharedPrimitiveEntities)
+primitiveEntitySet = Modules.builtinPrimitiveEntities
 
-isPrimitiveEntity entity = Set.member Modules.compareEntity entity primitiveEntitySet
+isPrimitiveEntity = Modules.isBuiltinPrimitiveEntity
+
+-- Resolve the primitive package before consulting source module names.
+entityPackage fallback owners entity =
+  if isPrimitiveEntity entity
+    then builtinCrateIdentity
+    else M.findWithDefault compareString fallback (Modules.owner entity) owners
 
 -- Independent interface readers have no resolver. Bind their stable keys
 -- once to interface-local slots and check the declaration role in that table.
@@ -1064,8 +1067,48 @@ validateFrontendMetadata iface bindingSet =
 builtinCrateIdentity :: String
 builtinCrateIdentity = "mlf:builtin-shared-haskell-v1:16"
 
+isAuthorizedBaseLibraryIdentity :: String -> Bool
+isAuthorizedBaseLibraryIdentity = Parser.isAuthorizedBaseLibraryIdentity
+
+-- Legacy interfaces have no per-module declaration blocks. Check both
+-- stable names and crate-local encodings, including private declarations.
+validateBaseFacade iface = do
+  let pkg = crateId iface
+      prelude = "Prelude"
+      prefix = Separate.encoded prelude ++ "z_"
+      localPrefix = Separate.compactName pkg ++ ("_" ++ Separate.compactName (Separate.pack [prelude]))
+      owned name =
+        any
+          (\p -> startsWith p name)
+          [ "Module_" ++ prefix,
+            "module_" ++ prefix,
+            "Module_c1_" ++ localPrefix,
+            "module_c1_" ++ localPrefix,
+            instancePrefix pkg prelude
+          ]
+      ownedEntity entity = eqString (Modules.supplyingModule entity) prelude
+      localData d = owned (D.datatypeName d) || any (compose owned D.constructorName) (D.datatypeConstructors d)
+      localClass c = owned (Classes.className c) || any (compose owned fst) (Classes.classMethods c)
+      localSyn (TypeSynonymDecl n _ _) = owned n
+      front = crateFrontend iface
+  ensure
+    ( isAuthorizedBaseLibraryIdentity pkg
+        && eqString (crateEntry iface) ""
+        && not
+          ( any (compose owned fst) (crateBindings iface)
+              || any (compose owned fst) (crateInstances iface)
+              || any localData (crateData iface)
+              || any localData (crateLoweredData iface)
+              || any localClass (crateClasses iface)
+              || any localSyn (Modules.frontendTypeSynonyms front)
+              || any (compose ownedEntity fst) (Modules.frontendFixities front)
+              || any ownedEntity (concatMap snd (crateExports iface))
+          )
+    )
+    "reserved Prelude requires a pure base library facade"
+
 validateBuiltinOwnership iface =
-  if ( any (\m -> Modules.isBuiltinModule m || eqString m "Prelude") (crateModules iface)
+  if ( any Modules.isBuiltinModule (crateModules iface)
          || ( (stringLength (crateId iface) >= stringLength "mlf:builtin-shared-haskell-v1:")
                 && eqString
                   (stringSlice (crateId iface) 0 (stringLength "mlf:builtin-shared-haskell-v1:"))
@@ -1079,7 +1122,8 @@ validateBuiltinOwnership iface =
       ensure
         (eqList eqString (sortStrings (crateModules iface)) ["MLF.Primitive"])
         "builtin crate must own exactly MLF.Primitive"
-    else Right ()
+    else
+      when (elem eqString "Prelude" (crateModules iface)) (validateBaseFacade iface)
 
 validateInterface iface =
   do
@@ -4768,7 +4812,7 @@ envelopeSemanticTask iface keyedExports publicNames =
           )
       dependencies =
         Storage.V2Pack
-          ( if any (\entity -> not (elem eqString (Modules.owner entity) (crateModules iface))) exported
+          ( if any (\entity -> not (elem eqString (Modules.supplyingModule entity) (crateModules iface))) exported
               then
                 map
                   (\(name, _, semantic) -> Storage.V2Pack [Storage.V2Text name, Storage.V2Text semantic])

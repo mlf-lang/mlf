@@ -4566,7 +4566,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   localSlots <- traverseEither (compose (ArtifactGraph.auxiliary package) Crate.compilationFrontend) units
   remoteSlots <- traverseEither
     (\(_,iface) -> ArtifactGraph.auxiliary (Artifact.crateId iface) (Artifact.crateFrontend iface)) interfaces
-  let pkg e = M.findWithDefault compareString package (Modules.owner e) packages
+  let pkg e = Artifact.entityPackage package packages e
       key entity = AO.Key (pkg entity) entity
       selectors (e,n) =
         case Modules.role e of
@@ -4659,7 +4659,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
   -- Qualification changes lookup keys. For authority only the original
   -- entity matters, including qualified imports and aliases. With no
   -- local bindings, the ordinary and qualified views have the same set.
-  let imports = Cut.sites spec sources
+  let imports = Cut.sites spec sources providers
   let namespaces = M.union compareString (M.fromList compareString publicRows) providers
   visible <- ArtifactGraph.selected namespaces imports
   let selections who (AO.Key origin e) =
@@ -4932,13 +4932,14 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
 compileModules (ModuleRun managed slot) guard files output raw stamps original sources resolved rows snapshot@(ArtifactSnapshot _ published memo pins) implicit =
   case do
     spec <- Crate.bindSourceEntry resolved sources
-    prepared <- Crate.prepareFileCrate preparedFileCrate spec (Artifact.contractInterfaces rows) sources
-    Right (spec,prepared) of
+    let interfaces = Artifact.contractInterfaces rows
+    prepared <- Crate.prepareFileCrate preparedFileCrate spec interfaces sources
+    external <- Crate.externalNamespaces (specDependencies spec) interfaces
+    Right (spec,prepared,Cut.sites spec sources external) of
     Left e -> ioReturn (Left e)
-    Right (spec,prepared) -> do
+    Right (spec,prepared,imports) -> do
       let directory = Query.cachePath (specCache spec)
           inputs = moduleInputs files spec rows
-          imports = Cut.sites spec sources
           render (Publication _ iface _ _) = Cut.report (specIdentity spec) imports (Artifact.crateModules iface)
           display = displayCrateError spec rows sources prepared
           build ::

@@ -1,0 +1,13 @@
+-- mlf:syntax mlf-haskell-v1
+module Control.Monad.IO.Class
+  ( MonadIO (..)
+  )
+where
+
+import MLF.Primitive (IO, Monad (..))
+
+class Monad m => MonadIO (m :: * -> *) where
+  liftIO :: forall a. IO a -> m a
+
+instance MonadIO IO where
+  liftIO x = x

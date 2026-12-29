@@ -1,0 +1,75 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Bifoldable
+  ( Bifoldable (..),
+    bifold,
+    bifoldMap,
+    bifoldr',
+    bifoldl',
+    bitraverse_,
+    bifor_,
+    bisequence_
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+import Control.Applicative (Applicative (..))
+import Data.Either (Either (..))
+import Data.Function (id)
+import Data.Functor.Const (Const (..))
+import Data.Monoid (Monoid (..))
+import MLF.Base.Internal (seq)
+
+class Bifoldable (p :: * -> * -> *) where
+  bifoldr :: forall a c b. (a -> c -> c) -> (b -> c -> c) -> c -> p a b -> c
+  bifoldl :: forall c a b. (c -> a -> c) -> (c -> b -> c) -> c -> p a b -> c
+  bifoldl f g z t =
+    bifoldr
+      (\a k acc -> k (f acc a))
+      (\b k acc -> k (g acc b))
+      id
+      t
+      z
+
+instance Bifoldable (,) where
+  bifoldr f g z (a, b) = f a (g b z)
+
+instance Bifoldable Either where
+  bifoldr f _ z (Left a) = f a z
+  bifoldr _ g z (Right b) = g b z
+
+instance Bifoldable Const where
+  bifoldr f _ z (Const a) = f a z
+
+bifoldMap :: forall (p :: * -> * -> *) m a b. (Bifoldable p, Monoid m) => (a -> m) -> (b -> m) -> p a b -> m
+bifoldMap f g = bifoldr (\a acc -> mappend (f a) acc) (\b acc -> mappend (g b) acc) mempty
+
+bifold :: forall (p :: * -> * -> *) m. (Bifoldable p, Monoid m) => p m m -> m
+bifold = bifoldMap id id
+
+bifoldr' :: forall (p :: * -> * -> *) a b c. Bifoldable p => (a -> c -> c) -> (b -> c -> c) -> c -> p a b -> c
+bifoldr' f g z0 xs =
+  bifoldl
+    (\k a z -> seq z (k (f a z)))
+    (\k b z -> seq z (k (g b z)))
+    id
+    xs
+    z0
+
+bifoldl' :: forall (p :: * -> * -> *) a b c. Bifoldable p => (c -> a -> c) -> (c -> b -> c) -> c -> p a b -> c
+bifoldl' f g z0 xs =
+  bifoldr
+    (\a k z -> seq z (k (f z a)))
+    (\b k z -> seq z (k (g z b)))
+    id
+    xs
+    z0
+
+bitraverse_ :: forall (t :: * -> * -> *) (f :: * -> *) a b c d. (Bifoldable t, Applicative f) => (a -> f c) -> (b -> f d) -> t a b -> f ()
+bitraverse_ f g = bifoldr (\a k -> f a *> k) (\b k -> g b *> k) (pure ())
+
+bifor_ :: forall (t :: * -> * -> *) (f :: * -> *) a b c d. (Bifoldable t, Applicative f) => t a b -> (a -> f c) -> (b -> f d) -> f ()
+bifor_ t f g = bitraverse_ f g t
+
+bisequence_ :: forall (t :: * -> * -> *) (f :: * -> *) a b. (Bifoldable t, Applicative f) => t (f a) (f b) -> f ()
+bisequence_ = bitraverse_ id id

@@ -1,0 +1,10 @@
+-- mlf:syntax mlf-haskell-v1
+module Main where
+import PrimitiveOnly (Int)
+import MLF.Primitive (IO, printInt)
+
+answer :: Int
+answer = 42
+
+main :: IO ()
+main = printInt answer

@@ -229,7 +229,8 @@ emlf build --emit llvm --interface PREFIX.mlfci > program.ll
 ## Driver protocol and caches
 
 The package manager generates `SPEC`; normal users should use `mlfpkg build`.
-It is a sequence of eight length-framed strings, each `length:value` with lengths
+It is a sequence of eight length-framed strings (with an optional ninth field
+for an authorized `mlf-base` library), each `length:value` with lengths
 measured in the language's String units:
 
 1. `MLF-CRATE-1`.
@@ -240,6 +241,9 @@ measured in the language's String units:
 6. A framed list of direct dependency `.mlfci` paths.
 7. Absolute persistent inference cache directory.
 8. Absolute prefix for the shared built-in Prelude artifact pair.
+9. Optional `allow-prelude-module=true`, valid only when field 2 matches
+   `mlf-base/<MAJOR.MINOR.PATCH>/library` and field 3 is empty. Eight-field
+   specs never grant `Prelude` definition permission.
 
 Query keys include compiler identity, canonical resolved syntax with lexical
 alpha normalization, exact polymorphic predecessor schemes, and needed nominal

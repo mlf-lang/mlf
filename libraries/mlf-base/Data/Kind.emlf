@@ -1,0 +1,9 @@
+-- mlf:syntax mlf-haskell-v1
+module Data.Kind
+  ( Type
+  )
+where
+
+import qualified MLF.Primitive as Prim
+
+data Type = MLFKindTypeWitness

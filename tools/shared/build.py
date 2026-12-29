@@ -353,7 +353,56 @@ def after_export_list(text, start):
     raise ValueError('unterminated source module export list')
 
 
-def source_header(path, text, *, entry=False):
+def source_imports(text, profile='mlf-haskell-v1'):
+    """Scan import keywords outside comments/literals, including braced layout.
+
+    This is an inventory lexer, not a replacement for either compiler parser.
+    Unsupported/malformed import heads fail closed instead of disappearing.
+    """
+    code = list(text)
+    index = 0
+    def blank(start, end):
+        for at in range(start, end):
+            if code[at] != '\n':
+                code[at] = ' '
+    while index < len(text):
+        if text.startswith('--', index):
+            end = text.find('\n', index)
+            end = len(text) if end < 0 else end
+            blank(index, end)
+            index = end
+        elif text.startswith('{-', index):
+            end = block_end(text, index)
+            blank(index, end)
+            index = end
+        elif text[index] == '"':
+            end = quoted_end(text, index)
+            blank(index, end)
+            code[index] = '"'  # Keep package-string imports distinguishable.
+            index = end
+        else:
+            index += 1
+    cleaned = ''.join(code)
+    imports = []
+    for token in re.finditer(r"(?<![\w'])import(?![\w'])", cleaned):
+        # GHC host modules also contain FFI declarations. A foreign import
+        # names a linked symbol, not a Haskell module dependency.
+        if re.search(r"(?<![\w'])foreign\s+$", cleaned[:token.start()]):
+            continue
+        _, _, start = source_trivia(cleaned, token.end())
+        if keyword_at(cleaned, start, 'qualified'):
+            _, _, start = source_trivia(cleaned, start + len('qualified'))
+        try:
+            name, end = qualified_module_name(cleaned, start, profile)
+        except ValueError as exc:
+            raise ValueError('unsupported or malformed source import') from exc
+        if end < len(cleaned) and cleaned[end] not in SOURCE_SPACE + ';()}':
+            raise ValueError('unsupported or malformed source import')
+        imports.append(name)
+    return imports
+
+
+def source_header(path, text, *, entry=False, allow_prelude=False):
     profile, start = inspect_source(path, text, module=True)
     if not keyword_at(text, start, 'module'):
         if entry and profile != 'shared-haskell-v1':
@@ -361,13 +410,15 @@ def source_header(path, text, *, entry=False):
         raise ValueError('missing source module name')
     _, _, start = source_trivia(text, start + len('module'))
     name, end = qualified_module_name(text, start, profile)
-    if name == 'Prelude':
+    if name == 'Prelude' and not (allow_prelude and not entry and profile == 'mlf-haskell-v1'):
         raise ValueError('reserved builtin module supplied by source: Prelude')
     _, _, tail = source_trivia(text, end)
     if text.startswith('(', tail):
         tail = after_export_list(text, tail)
     if not keyword_at(text, tail, 'where'):
         raise ValueError('expected where after source module name or export list')
+    if profile == 'shared-haskell-v1' and 'Prelude' in source_imports(text, profile):
+        raise ValueError('legacy Prelude is outside shared-haskell-v1')
     return name, profile
 
 
