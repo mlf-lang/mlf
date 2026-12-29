@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Tests.Graph
  (Build(..), runBuild, emptyGraph, freshId, newNode, setNode, nodeAt, resolve,
   children, reachable, underBinder, inert, permission, unify, expand,

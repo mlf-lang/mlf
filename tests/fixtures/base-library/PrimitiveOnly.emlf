@@ -1,3 +1,2 @@
--- mlf:syntax mlf-haskell-v1
 module PrimitiveOnly (Int) where
 import MLF.Primitive (Int)

@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Sequential unbounded spigot: both extract(3) and extract(4) are evaluated.
 -- Explicit Integer retains the unbounded arithmetic; loop counters use Int64.
 -- Arithmetic uses language primitives, not a foreign pi helper.

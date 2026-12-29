@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Standalone regex client without Bootstrap.Std: verifies that importing
 -- Bootstrap.Types and Bootstrap.Regex preserves the transitive Functor,
 -- Applicative, and Monad instances for Either and Maybe.

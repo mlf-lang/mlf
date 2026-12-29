@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Tests.BaseLibrary (cases, runAll) where
 
 import Bootstrap.Types
@@ -142,8 +141,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/ImplicitSuite.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module ImplicitSuite (runImplicitChecks) where",
+        [ "module ImplicitSuite (runImplicitChecks) where",
           "",
           "strictInc :: Int -> Int",
           "strictInc n = (\\x -> x + 1) $! n",
@@ -166,8 +164,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/ExplicitSuite.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module ExplicitSuite (runExplicitChecks) where",
+        [ "module ExplicitSuite (runExplicitChecks) where",
           "",
           "import Prelude",
           "import Control.Applicative (Alternative (..), ZipList (..))",
@@ -279,8 +276,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/Main.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module Main where",
+        [ "module Main where",
           "",
           "import ImplicitSuite (runImplicitChecks)",
           "import ExplicitSuite (runExplicitChecks)",
@@ -296,8 +292,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/LazyMain.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module Main where",
+        [ "module Main where",
           "",
           "main :: IO ()",
           "main = print ((\\_ -> (42 :: Int)) $ error \"unforced-lazy-rhs\")"
@@ -306,8 +301,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/StrictMain.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module Main where",
+        [ "module Main where",
           "",
           "main :: IO ()",
           "main = print ((\\_ -> (42 :: Int)) $! error \"forced-strict-rhs\")"
@@ -316,8 +310,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/Foldr1Empty.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module Main where",
+        [ "module Main where",
           "",
           "main :: IO ()",
           "main = print (foldr1 (+) ([] :: [Int]))"
@@ -326,8 +319,7 @@ writeConsumerProject scratch repoRoot = do
   writeFile
     (app ++ "/Foldl1Empty.emlf")
     ( S.unlines
-        [ "-- mlf:syntax mlf-haskell-v1",
-          "module Main where",
+        [ "module Main where",
           "",
           "main :: IO ()",
           "main = print (foldl1 (+) (Nothing :: Maybe Int))"
@@ -483,7 +475,7 @@ reservationAndNoPreludeCase =
                 ("library", J.Object [("modules", J.Object [("Prelude", J.str "Prelude.emlf")])])
               ]
           )
-        writeFile (rogue1 ++ "/Prelude.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Prelude where\nx = 1\n"
+        writeFile (rogue1 ++ "/Prelude.emlf") "module Prelude where\nx = 1\n"
         (c1, _, e1) <-
           execCapture
             scratch
@@ -505,7 +497,7 @@ reservationAndNoPreludeCase =
                 ("library", J.Object [("modules", J.Object [("Prelude", J.str "Prelude.emlf")])])
               ]
           )
-        writeFile (rogue2 ++ "/Prelude.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Prelude where\nx = 1\n"
+        writeFile (rogue2 ++ "/Prelude.emlf") "module Prelude where\nx = 1\n"
         (c2, _, e2) <-
           execCapture
             scratch
@@ -532,7 +524,7 @@ reservationAndNoPreludeCase =
                 )
               ]
           )
-        let prefix = "-- mlf:syntax mlf-haskell-v1\nmodule Main where\n"
+        let prefix = "module Main where\n"
             body = "main = putStrLn \"ok\"\n"
             target = optOut ++ "/Main.emlf"
             build = scratch ++ "/b3"
@@ -581,7 +573,7 @@ reservationAndNoPreludeCase =
               let dir = scratch ++ "/" ++ label
               O.mkdir dir
               J.write (dir ++ "/mlf-package.json") manifest
-              writeFile (dir ++ "/Subject.emlf") ("-- mlf:syntax mlf-haskell-v1\n" ++ source)
+              writeFile (dir ++ "/Subject.emlf") source
               (status, _, diagnostic) <- execCapture scratch
                 [manager, "--manifest", dir ++ "/mlf-package.json", "--compiler", compiler, "--runtime", runtimeC,
                  "--build-dir", dir ++ "/build", "build"] (dir ++ "/cmd")
@@ -624,7 +616,7 @@ specPermissionCase scratch compiler = do
     "legacy 8-field Prelude spec must remain unprivileged"
   H.assert (S.length (Crate.specFields fresh) == 9 && Crate.specAllowPrelude fresh && eqString (Crate.canonicalSpec fresh) permitted)
     "lost authorized MLF-CRATE-1 bit"
-  writeFile (scratch ++ "/P.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Prelude (Int) where\nimport MLF.Primitive (Int)\n"
+  writeFile (scratch ++ "/P.emlf") "module Prelude (Int) where\nimport MLF.Primitive (Int)\n"
   writeFile (scratch ++ "/unpriv-prelude.spec") unprivilegedPrelude
   (uCode, _, uErr) <- execCapture scratch [compiler, "build", "--emit", "checked", "--no-incremental", scratch ++ "/unpriv-prelude.spec", "-o", scratch ++ "/unpriv-out"] (scratch ++ "/unpriv-prelude")
   H.assert (uCode /= 0 && H.contains "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive" uErr)
@@ -699,7 +691,7 @@ primitiveReexportCase =
             facade = spec baseId "" "Prelude" (src ++ "/Prelude.emlf") [] builtin
             mainSpec = spec exeId "Main" "Main" (app ++ "/ReexportMain.emlf") [baseCI, apiCI] builtin
         writeFile (src ++ "/Prelude.emlf")
-          "-- mlf:syntax mlf-haskell-v1\nmodule Prelude (Int) where\nimport MLF.Primitive (Int)\n"
+          "module Prelude (Int) where\nimport MLF.Primitive (Int)\n"
         writeFile (src ++ "/base.spec") (Crate.canonicalSpec (Crate.AuthorizedBaseLibrary facade))
         writeFile (src ++ "/api.spec") (Crate.canonicalSpec (lib baseCI builtin))
         writeFile (src ++ "/main.spec") (Crate.canonicalSpec mainSpec)

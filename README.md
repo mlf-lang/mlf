@@ -26,7 +26,6 @@ In [`choose-id.emlf`](examples/choose-id.emlf), `choose` takes two arguments
 of the same type and returns the first. What type does `choose id` have?
 
 ```haskell
--- mlf:syntax mlf-haskell-v1
 let choose = (\x y -> x) :: forall a. a -> a -> a
     id = \x -> x
  in choose id
@@ -42,7 +41,6 @@ The compiler rejects `\f -> f f` without an annotation. In
 lets each occurrence use a different instance of its type:
 
 ```haskell
--- mlf:syntax mlf-haskell-v1
 let id = \x -> x
     use = \(f :: forall a. a -> a) -> f f
  in use id

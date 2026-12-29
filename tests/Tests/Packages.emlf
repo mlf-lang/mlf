@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Black-box local package tests: invoke the native MLF manager, never an installer.
 module Tests.Packages where
 import MLF.Primitive

@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- This local Monad shadows the implicit class so the example can demonstrate
 -- the full Functor / Applicative / Monad hierarchy.
 data Maybe a = Nothing | Just a

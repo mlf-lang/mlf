@@ -300,7 +300,7 @@ class CompletionKindRejection(unittest.TestCase):
     def test_wrong_kind_reaches_kind_checker_without_cons_ambiguity(self):
         root = HERE.parents[1]
         source = (root / 'tests/fixtures/async-completion/negative/wrong-kind.emlf').read_text()
-        self.assertEqual(source, '-- mlf:syntax mlf-haskell-v1\nmain = panic "unused" :: Completion IO\n')
+        self.assertEqual(source, 'main = panic "unused" :: Completion IO\n')
         gate = (root / 'tests/fixtures/async-completion/check.sh').read_text()
         self.assertIn("wrong-kind) expected='(kind|arity)' ;;", gate)
 

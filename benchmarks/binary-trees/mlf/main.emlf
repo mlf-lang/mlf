@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Benchmarks Game binary-trees, translated for this repository.
 -- Read the maximum depth from stdin. See ../PROVENANCE.md.
 -- Every leaf is a full Node with two Nil fields, like an interior node.

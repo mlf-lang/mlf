@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 import MLF.Primitive
 
 make :: Int -> Int -> Int -> Int -> Int -> Int

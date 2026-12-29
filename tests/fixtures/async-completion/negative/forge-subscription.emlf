@@ -1,3 +1,2 @@
--- mlf:syntax mlf-haskell-v1
 data AsyncSubscription = Forged
 main = Forged

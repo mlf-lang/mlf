@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Tests.Computations where
 import MLF.Primitive
 import qualified Test.Assert as A

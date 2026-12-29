@@ -42,7 +42,6 @@ IO_EXAMPLES = [
 ]
 
 RUNTIME_MATRIX_SOURCE = """\
--- mlf:syntax mlf-haskell-v1
 data List a = Nil | Cons a (List a) deriving (Eq)
 data Box a = Box a
 data Pair a b = Pair a b

@@ -20,8 +20,7 @@ from receipt_selection import identity, select
 
 STAGES = ("interpreter", "xmlf-roundtrip", "backend-llvm", "backend-mlf-ncg")
 
-LIB_SOURCE = r"""-- mlf:syntax mlf-haskell-v1
-module Trans
+LIB_SOURCE = r"""module Trans
   ( MonadReader(..)
   , Category(..)
   , Identity(..)
@@ -95,8 +94,7 @@ type Arr = (->)
 type App f a = f a
 """
 
-MAIN_SOURCE = r"""-- mlf:syntax mlf-haskell-v1
-module Main where
+MAIN_SOURCE = r"""module Main where
 
 import Trans
 

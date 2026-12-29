@@ -904,7 +904,6 @@ Only `mlf-haskell-v1` supports records for `data` and `newtype`. This script
 updates one field and uses the selectors `mx` and `my` to compute `42`.
 
 ```haskell
--- mlf:syntax mlf-haskell-v1
 data Mix = Rec { mx :: Int, my :: Int } | Plain Int
 r1 = Rec { mx = 1, my = 2 }
 r2 = r1 { mx = 40 }
@@ -1056,7 +1055,6 @@ methods. The `Bool` instance overrides `greet`, so its inherited `greet2`
 returns `12`.
 
 ```haskell
--- mlf:syntax mlf-haskell-v1
 class Greet a where
   greet :: a -> Int
   greet _ = 40

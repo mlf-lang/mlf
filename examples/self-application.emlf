@@ -1,2 +1,1 @@
--- mlf:syntax mlf-haskell-v1
 \(f :: forall a. a -> a) -> f f

@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Fresh deterministic inputs; expected types remain frozen independent oracle data.
 module Tests.Corpus where
 import MLF.Primitive

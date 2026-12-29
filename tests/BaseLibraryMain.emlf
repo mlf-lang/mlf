@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module BaseLibraryMain where
 import qualified Test.Runner as Runner
 import qualified Tests.BaseLibrary as BaseLibrary

@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 module Gate.CompletionInterface (ModelCompletion, newCompletion, resolve, observe) where
 
 -- Type-only model, deliberately not an implementation. Allocation is bottom.

@@ -1,4 +1,3 @@
--- mlf:syntax mlf-haskell-v1
 -- Matrix-free power iteration: the same 20 applications of A^T A as the
 -- upstream programs. Scalar accumulators are carried between loop iterations.
 
