@@ -14,6 +14,9 @@ import qualified Bootstrap.ArtifactGroups as G
 import qualified Bootstrap.ArtifactOwners as O
 import qualified Bootstrap.CguPlan as C
 import qualified Bootstrap.Module as F
+import qualified Bootstrap.NCG.Object as Obj
+import qualified Bootstrap.Native.LowIR as L
+import qualified Bootstrap.Native.Runtime as N
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import qualified Bootstrap.WorkProduct as W
@@ -826,6 +829,119 @@ helperFaults u chunks blob digest = do
   tooMany <- supply [force, worker] extraDefs >>= right
   reject "shared-extra" (link tooMany [digest, sharedHash])
 
+-- Keep the independent grant, observable trace and link order separate.
+-- Mutated semantic evidence gets a fresh pin, as in the unit tests above.
+glueChecks :: IO ()
+glueChecks = do
+  table <- inventory False
+  p <- unit [a]
+  u <- unit [c]
+  provider <- entity table a (O.Exposed bar)
+  client <- entity table c (O.Exposed bar)
+  root <- C.rootSymbol table c >>= right
+  let env = withPolicy "hybrid" W.ModeM2 "x86_64-unknown-linux-gnu" "elf" 4
+      force = "mlf.force"
+      worker = "mlf.force.worker"
+      trace = [C.initSymbol p, C.initSymbol u]
+      spec names = W.GlueSpec table c u d0 names
+      call name = (name, W.gcSignature 0)
+      helper name = (name, W.gcSignature 1)
+      mainDef = ("main", Obj.Exported, N.Signature [L.LI32, L.LPtr] [L.LI32])
+      abi = [mainDef, W.publicFunction "mlf_entry" 0]
+      entry = Just "mlf_entry"
+      source = [chunk a d0 [] [getter provider]]
+      sink = [chunk c d1 [getter client] []]
+  bytes <- byteArrayFromString "glue.o"
+  object <- byteArrayDigest bytes
+  digest <- W.envDigest env >>= right
+  key <- W.glueKey env (spec trace) >>= right
+  putStrLn key
+  W.glueKey env (W.GlueSpec table a p d0 trace) >>= reject "glue-false-root"
+  W.glueKey env (W.GlueSpec table c p d0 trace) >>= reject "glue-unrelated"
+  W.glueKey env (W.GlueSpec table c u "bad" trace) >>= reject "glue-body"
+  W.glueKey env (spec (root : trace)) >>= reject "glue-false-init"
+  W.glueKey env (spec (C.initSymbol u : trace)) >>= reject "glue-duplicate"
+  W.glueKey env (spec [C.initSymbol p]) >>= reject "glue-no-entry"
+  changed <- W.glueKey env (W.GlueSpec table c u d1 trace) >>= right
+  assert "glue body omitted" (key /= changed)
+  let link defs refs calls addresses edges tags start = W.LinkFacts defs refs calls addresses [] edges tags 1 64 start
+      plain = link abi (S.map call trace) [] [] [] [] entry
+      verify names k facts = do
+        let item = W.WorkProductManifest k d1 object digest facts
+        trusted <- seal item
+        W.admitGlue env (spec names) trusted (Just bytes) item
+      test = verify trace key
+      sign names facts = do
+        k <- W.glueKey env (spec names) >>= right
+        verify names k facts >>= right
+      altered defs refs edges tags start = test (link defs refs [] [] edges tags start)
+      imports = S.map call trace
+  empty <- test plain >>= right
+  verify trace d0 plain >>= reject "glue-key"
+  verify (S.reverse trace) key plain >>= reject "glue-stale-trace"
+  altered abi imports [] [] Nothing >>= reject "glue-entry"
+  altered abi imports [C.idHex p] [] entry >>= reject "glue-edge"
+  altered abi imports [] [("T", "X", 0)] entry >>= reject "glue-tag"
+  altered (W.publicFunction "main" 0 : S.drop 1 abi) imports [] [] entry >>= reject "glue-main"
+  altered (W.publicFunction root 0 : abi) imports [] [] entry >>= reject "glue-export"
+  altered abi [call (C.initSymbol u)] [] [] entry >>= reject "glue-missing-ref"
+  altered abi (helper (C.initSymbol p) : S.drop 1 imports) [] [] entry >>= reject "glue-ref-type"
+  altered abi (call (C.getter provider) : imports) [] [] entry >>= reject "glue-business"
+  let item = W.WorkProductManifest key d1 object digest plain
+  trusted <- seal item
+  W.admitGlue env (spec trace) (W.Evidence d1 d0) (Just bytes) item >>= reject "glue-pin"
+  W.admitGlue env (spec trace) trusted Nothing item >>= reject "glue-absent"
+  other <- byteArrayFromString "other"
+  W.admitGlue env (spec trace) trusted (Just other) item >>= reject "glue-object"
+  let make name ident chunks facts = do
+        blob <- byteArrayFromString name
+        h <- byteArrayDigest blob
+        manifest <- makeManifest env ident chunks h facts
+        admit env ident chunks blob manifest >>= right
+      offer = W.publicFunction (C.getter provider) 0
+      producer extra calls =
+        make "p.o" p source (link (initDef p : offer : extra) (S.map helper calls) calls [] [] [] (Just (C.initSymbol p)))
+      consumer = link [initDef u] [call (C.getter client)] [] [] [C.idHex p] [] (Just (C.initSymbol u))
+  first <- producer [] []
+  lastUnit <- make "u.o" u sink consumer
+  ph <- hash "p.o"
+  uh <- hash "u.o"
+  let pair = [first, lastUnit]
+      hashes = [ph, uh, object]
+  right (W.verifyWithGlue empty Nothing hashes pair)
+  reject "glue-no-units" (W.verifyWithGlue empty Nothing [object] [])
+  reject "glue-digest-order" (W.verifyWithGlue empty Nothing [object, ph, uh] pair)
+  collision <- producer [(root, Obj.Local, W.gcSignature 0)] []
+  reject "glue-collision" (W.verifyWithGlue empty Nothing hashes [collision, lastUnit])
+  reversed <- sign (S.reverse trace) plain
+  reject "glue-order" (W.verifyWithGlue reversed Nothing hashes pair)
+  address <- right (W.helperDefinitions [worker] [])
+  local <- test (link (S.append abi address) imports [] [worker] [] [] entry) >>= right
+  right (W.verifyWithGlue local Nothing hashes pair)
+  extra <- test (link abi (helper worker : imports) [worker] [] [] [] entry) >>= right
+  user <- producer [] [force]
+  sharedBytes <- byteArrayFromString "shared.o"
+  sh <- byteArrayDigest sharedBytes
+  let share names = do
+        defs <- right (W.helperDefinitions [] names)
+        k <- W.sharedHelperKey env names >>= right
+        let record = W.WorkProductManifest k d1 sh digest (link defs [] [] [] [] [] Nothing)
+        pin <- seal record
+        W.admitSharedHelpers env names pin (Just sharedBytes) record >>= right
+      combined h = W.verifyWithGlue extra h [ph, uh, sh, object] [user, lastUnit]
+  old <- share [force]
+  both <- share [worker, force]
+  more <- share [worker, force, "mlf.force.deferred"]
+  only <- share [worker]
+  right (W.verifyWithGlue extra (Just only) [ph, uh, sh, object] pair)
+  right (combined (Just both))
+  reject "glue-old-union" (combined (Just old))
+  reject "glue-extra-union" (combined (Just more))
+  reject "glue-no-shared" (combined Nothing)
+  reject "glue-address-root" (W.verifyWithGlue local (Just only) [ph, uh, sh, object] pair)
+  reject "glue-unit-only" (W.verifyWithHelpers (Just both) u [ph, uh, sh] [user, lastUnit])
+  putStrLn "glue-closure"
+
 -- Exercise all singleton IDs/keys, not just the first and last. Retain a
 -- rolling digest so every link of the chain is independently observable.
 chainKeys :: Int -> [[O.Owner]] -> String -> IO String
@@ -908,6 +1024,7 @@ main = do
   graphs
   matrix
   faults
+  glueChecks
   deep
   wide
   wideFamily

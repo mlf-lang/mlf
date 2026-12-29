@@ -113,10 +113,10 @@ def record(*fields):
     return frame('r', *map(value, fields))
 
 
-def env(mode):
+def env(mode, helpers='local'):
     return record('1', 'image', 'checker', 'backend', 'x86_64-unknown-linux-gnu',
                  'elf', 'layout', 'le', record('aes', 'v2'), 'pic', record('O2'),
-                 'v10', 'msm1', 'local', mode, 4)
+                 'v10', 'msm1', helpers, mode, 4)
 
 
 def port(n, mode, *, scheme=D0, facts=(), order=(0, 1), partial=False, dual=False, protected=True):
@@ -365,6 +365,39 @@ shared-type WP helper signature
 shared-dependency WP helper closure
 shared-extra WP shared imports
 closure""".splitlines()
+    provider, root = [unit(frame('P', name)) for name in ('A', 'C')]
+    entry = 'mlf_g_' + sha(symbol('<crate-entry>', 'entry', space='root', module='C'))
+    trace = record(*(f'mlf_u_{name}_init' for name in (provider, root)))
+    yield sha(record('mlf.wp.glue/v1', sha(env('M2', 'hybrid')), entry, root, 'mlf_entry', D0, trace))
+    yield from """glue-false-root wrong CGU entry owner
+glue-unrelated WP glue owner
+glue-body WP glue body
+glue-false-init WP glue trace
+glue-duplicate WP glue trace
+glue-no-entry WP glue trace
+glue-key WP stale key
+glue-stale-trace WP stale key
+glue-entry WP glue entry
+glue-edge WP glue entry
+glue-tag WP glue entry
+glue-main WP glue ABI
+glue-export WP glue ABI
+glue-missing-ref WP symbol coverage
+glue-ref-type WP symbol signature
+glue-business WP symbol coverage
+glue-pin WP manifest pin
+glue-absent missing WP object
+glue-object WP object digest
+glue-no-units empty WP closure
+glue-digest-order WP object order
+glue-collision WP glue collision
+glue-order WP glue init order
+glue-old-union WP shared imports
+glue-extra-union WP shared imports
+glue-no-shared WP missing shared helpers
+glue-address-root WP shared imports
+glue-unit-only WP shared imports
+glue-closure""".splitlines()
     yield from deep()
     key = wide_family('gc')
     yield ' '.join(['family-keys', key, key, wide_family('raw')])
@@ -411,7 +444,7 @@ def main():
     before, after = list(names()), list(checks())
     (output / 'expected.manifest').write_bytes(manifest())
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE, ('mlf-sessions',))
+        binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE, ('mlf-sessions', 'mlf-llvm'))
         images = {name: tools.sha(path) for name, path in binaries.items()}
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing CGU fixture')
         runs = [execute(output, binary, engine, stack, before, after)
