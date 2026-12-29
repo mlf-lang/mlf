@@ -1938,7 +1938,7 @@ track4b1Checks = do
             public = filter (\p -> Set.member P.compareString (fst p) publicNames) (Artifact.crateBindings iface)
             publicProt = filter (\entry -> Set.member P.compareString (fst entry) publicNames) (Artifact.crateProtection iface)
             fields =
-              [ "MLF-CRATE-SEMANTICS-6",
+              [ "MLF-CRATE-SEMANTICS-7",
                 Artifact.crateId iface,
                 Artifact.encodeExports (Artifact.crateExports iface),
                 Artifact.encodeImports (Artifact.crateImports iface),
@@ -1974,6 +1974,7 @@ track4b1Checks = do
           [("Rec", "MkRec", ["f1", "f2"])]
           [("Show\x03b1", "show\x03b1", "defShow")]
           [("MkBox", [True], "Box\x03b1")]
+          [("Show\x03b1", [([], [0])])]
       richIface =
         Artifact.CrateInterface
           "crate:\x03b1\x03b2-\x4e2d\x6587/1.0"

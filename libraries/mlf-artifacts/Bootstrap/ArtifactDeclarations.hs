@@ -28,8 +28,8 @@ import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import MLF.Primitive
 
--- DC v1 stores source data, classes, named instance heads, lowered data,
--- then the six frontend lists in field order. No method bodies or invented
+-- DC v2 stores source data, classes, named instance heads, lowered data,
+-- then the seven frontend lists in field order. No method bodies or invented
 -- placeholders. Source and layout may use the same name with different
 -- fields. Lists retain order, including the order of instance methods.
 data Declarations = Declarations [DataDecl] [SClassDecl] [InstanceHead] [DataDecl] M.FrontendMetadata
@@ -351,11 +351,13 @@ entity = via (\(M.Entity a b c) -> (a,b,c)) (\(a,b,c) -> M.Entity a b c) (triple
 
 metadata :: Codec M.FrontendMetadata
 metadata = via
-  (\(M.FrontendMetadata a b c d e f) -> ((a,b,c),(d,e,f)))
-  (\((a,b,c),(d,e,f)) -> M.FrontendMetadata a b c d e f)
+  (\(M.FrontendMetadata a b c d e f g) -> ((a,b,c),((d,e,f),g)))
+  (\((a,b,c),((d,e,f),g)) -> M.FrontendMetadata a b c d e f g)
   (pair (triple (list (pair entity fixity)) (list synonym) names)
-        (triple (list (triple name name (list name))) names (list (triple name (list boolean) name))))
+        (pair (triple (list (triple name name (list name))) names (list (triple name (list boolean) name)))
+              (list (pair name (list (pair indices indices))))))
   where
+    indices = list (Codec T.putWord T.getWord)
     names = list (triple name name name)
     synonym = via (\(TypeSynonymDecl n xs t) -> (n,xs,t)) (\(n,xs,t) -> TypeSynonymDecl n xs t)
                 (triple name params types)
@@ -371,7 +373,7 @@ encode budget value = T.writeLinear budget (writeDeclarations value)
 measure budget value = T.measurePayload budget (writeDeclarations value)
 
 writeDeclarations value out = do
-  next <- T.putWord 68 out >>= T.putWord 67 >>= T.putWord 1
+  next <- T.putWord 68 out >>= T.putWord 67 >>= T.putWord 2
   put payload value next
 
 decode :: T.Budget -> ByteArray -> IO (Either String (Declarations, T.Budget))
@@ -380,5 +382,8 @@ decode budget bytes = T.readPayload budget bytes (\input -> do
   (b, second) <- T.getWord first
   W.checkRead (a == 68 && b == 67) "declaration magic"
   (version, next) <- T.getWord second
-  W.checkRead (version == 1) "declaration version"
-  get payload next)
+  W.checkRead (version == 2) "declaration version"
+  result@(Declarations _ classes _ _ meta, _) <- get payload next
+  case M.validateClassFunDeps classes (M.frontendClassFunDeps meta) of
+    Left message -> W.failRead message
+    Right _ -> W.returnRead result)

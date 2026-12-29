@@ -643,7 +643,7 @@ sourceHasHygienePrefix =
          in scan last
    in contains
 
-cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax (SourceFrontendDecls fixities syns newtypes stricts records defaults)) =
+cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax (SourceFrontendDecls fixities syns newtypes stricts records defaults fds allow)) =
   do
     values <- traverseEither (\(n, a, e) -> mapEither (n,a,) (clean e)) vs
     instances <-
@@ -671,7 +671,7 @@ cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body s
           values
           body2
           syntax
-          (SourceFrontendDecls fixities syns newtypes stricts records defaults2)
+          (SourceFrontendDecls fixities syns newtypes stricts records defaults2 fds allow)
       )
 
 valueClosure ::

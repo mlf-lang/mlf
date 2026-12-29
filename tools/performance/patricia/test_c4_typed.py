@@ -33,7 +33,7 @@ class TypedControls(unittest.TestCase):
     def test_exact_and_every_one_short(self):
         fields = typed.Meter.fields
         expected = pairs.fixture()
-        limits = dict(zip(fields, (1959, 59, 64, 785, 305, 381, 3, 1119, 3103)))
+        limits = dict(zip(fields, (1965, 59, 64, 785, 311, 387, 3, 1125, 3115)))
         actual = tuple(bytes(bytearray(b)) for b in expected)
         (_, _, views, parts, groups), cost = pair.compare_pair(actual, expected=expected, limits=limits)
         self.assertEqual(cost, limits)
@@ -43,7 +43,7 @@ class TypedControls(unittest.TestCase):
         for key in fields:
             with self.subTest(key=key), self.assertRaises(typed.Invalid):
                 pair.compare_pair(actual, expected=expected, limits={**limits, key: limits[key]-1})
-        for overrides in ({'bytes': 79}, {'single': 786}, {'pool': 1960}, {'depth': 0},
+        for overrides in ({'bytes': 79}, {'single': 786}, {'pool': 1966}, {'depth': 0},
                           {'package': -1}, {'nodes': 4194305}):
             with self.assertRaises(typed.Invalid):
                 typed.Meter({**limits, **overrides})

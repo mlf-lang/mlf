@@ -336,8 +336,8 @@ def closed_type_cases():
 
 
 def declaration_cases():
-    """DC v1, fixed slots D a Mk z C P m inst n Ω T w. No production encoder."""
-    start = b'DC\1'
+    """DC v2, fixed slots D a Mk z C P m inst n Ω T w. No production encoder."""
+    start = b'DC\2'
     kind = bytes([10, 10, 11])
     field = kind + bytes([20, 1, 20, 3, 1]) + b'z' + bytes([20, 1, 22, 2, 0, 20, 3, 23, 21, 24, 3, 0])
     source = b'\1\x1a\0\1D\1\1\1a\1\2\2Mk\1' + field
@@ -355,13 +355,18 @@ def declaration_cases():
     fixities = b'\x0b\t\2\xce\xa9\6' + bytes(roles[0]) + b''.join(b'\t\6'+bytes(r) for r in roles[1:])
     synonyms = b'\1\n\1T' + params + con
     frontend = b'\1\0\2\x0b\1w\1\0\2\2\x08\6\1\4\6\x08\1\2\2\1\0\x0b'
-    golden = start + source + classes + instances + layout + fixities + synonyms + frontend
+    # C is symbol 4 with one parameter. Only the empty determinant is needed.
+    prefix = start + source + classes + instances + layout + fixities + synonyms + frontend
+    dependency = bytes([1, 4, 1, 0, 1, 0])
+    # Two zero-parameter declarations sharing symbol 0. Nine empty lists follow.
+    duplicate_class = start + b'\0\2\0\1C' + bytes(3 + 4 + 9)
+    golden = prefix + dependency
     field_start = start + b'\1\x1a\0\1D\0\1\1\1C\1'
     role_start = start + bytes(4) + b'\1\0\1A\1\1x'
     alias = start + bytes(5) + b'\1\0\1A\0'
     invalid = [
         (b'TY\1', 'declaration magic'),
-        (b'DC\2', 'declaration version'),
+        (b'DC\1' + bytes(10), 'declaration version'),
         (start + b'\x80\0', 'noncanonical binary varint'),
         (start + b'\x02\0', 'declaration count'),
         # A name list can exceed the node ceiling. Its physical minimum
@@ -386,7 +391,16 @@ def declaration_cases():
         (role_start + bytes([186, 1, 255, 127]), 'declaration primitive'),
         (role_start + bytes([187, 1, 2]), 'declaration boolean'),
         (role_start + bytes([180, 1, 30]), 'declaration fixity'),
-        (golden[:-2] + b'\2\x0b', 'declaration boolean'),
+        (prefix[:-2] + b'\2\x0b' + dependency, 'declaration boolean'),
+        (duplicate_class, 'duplicate class declaration'),
+        (prefix + bytes([1, 0, 1, 0, 1, 0]), 'functional dependency for undeclared class'),
+        (prefix + bytes([1, 4, 0]), 'invalid functional dependency order'),
+        (prefix + bytes([1, 4, 1, 0, 0]), 'invalid functional dependency indices'),
+        (prefix + bytes([1, 4, 1, 0, 1, 1]), 'invalid functional dependency indices'),
+        (prefix + bytes([1, 4, 1, 0, 2, 0, 0]), 'invalid functional dependency indices'),
+        (prefix + bytes([1, 4, 2, 0, 1, 0, 0, 1, 0]), 'invalid functional dependency order'),
+        (prefix + b'\2' + dependency[1:] * 2, 'invalid functional dependency class order'),
+        (prefix + dependency[:-1] + b'\x80\0', 'noncanonical binary varint'),
         (golden + b'\0', 'binary section length/count mismatch'),
     ]
     return golden, invalid

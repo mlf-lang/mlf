@@ -74,7 +74,7 @@ class Payload(Reader):
         return owner, name, role, extra
 
     def dc(self):
-        self.header(b'DC\x01')
+        self.header(b'DC\x02')
         names = lambda: self.many(self.symbol)
         triple = lambda: (self.symbol(), self.symbol(), self.symbol())
         params = lambda: self.many(lambda: (self.symbol(), self.program('K')))
@@ -89,7 +89,8 @@ class Payload(Reader):
         meta = (self.many(lambda: (self.entity(), self.word(29))),
                 self.many(lambda: (self.symbol(), params(), typ())),
                 self.many(triple), self.many(lambda: (self.symbol(), self.symbol(), names())),
-                self.many(triple), self.many(lambda: (self.symbol(), self.many(self.flag), self.symbol())))
+                self.many(triple), self.many(lambda: (self.symbol(), self.many(self.flag), self.symbol())),
+                self.many(lambda: (self.symbol(), self.many(lambda: (self.many(self.word), self.many(self.word))))))
         return ds, classes, instances, layouts, meta
 
     def owner(self):

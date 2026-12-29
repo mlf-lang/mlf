@@ -386,15 +386,19 @@ compileOpenGroupUsing payloadFingerprint name dependencies datatypes members =
 -- instance argument to bot before the expression is generalized.
 compileNamedOpenGroup = compileNamedOpenGroupWithNewtypes S.empty
 
-compileNamedOpenGroupWithNewtypes newtypes scriptEntry name dependencies datatypes members = case (scriptEntry, members) of
+compileNamedOpenGroupWithNewtypes = compileNamedOpenGroupWithDeps NoFunDeps
+
+compileNamedOpenGroupWithDeps deps newtypes scriptEntry name dependencies datatypes members = case (scriptEntry, members) of
   (Just entry, [(n, Nothing, rhs)]) ->
     if eqString n entry
       then do
         (externalTypes, lowered) <- prepareNamedBodyWithNewtypes newtypes dependencies datatypes members rhs
-        finishScriptBody (checkEntryBody entry members) externalTypes lowered
-      else compileScriptGroupWithNewtypes newtypes dependencies datatypes members
-  (Just _, _) -> compileScriptGroupWithNewtypes newtypes dependencies datatypes members
-  _ -> compileOpenGroupWithNewtypes newtypes name dependencies datatypes members
+        finishScriptBodyWithDeps deps (checkEntryBody entry members) externalTypes lowered
+      else compileScriptGroupWithDeps deps newtypes dependencies datatypes members
+  (Just _, _) -> compileScriptGroupWithDeps deps newtypes dependencies datatypes members
+  _ -> do
+    (externalTypes, lowered) <- prepareNamedGroupWithNewtypes newtypes dependencies datatypes members
+    finishOpenGroupWith (Compiler.finishCompilationWithDeps deps) externalTypes members lowered
 
 checkEntryBody entry members (declarations, parameters, body) =
   let fresh =
@@ -404,13 +408,19 @@ checkEntryBody entry members (declarations, parameters, body) =
             body
    in checkGroupBody members (declarations, parameters, XLet (XName fresh entry) body (XConstructor "()" []))
 
-compileScriptGroupWithNewtypes newtypes dependencies datatypes members = do
+compileScriptGroupWithNewtypes = compileScriptGroupWithDeps NoFunDeps
+
+compileScriptGroupWithDeps deps newtypes dependencies datatypes members = do
   (externalTypes, lowered) <- prepareNamedGroupWithNewtypes newtypes dependencies datatypes members
-  finishScriptBody (checkGroupBody members) externalTypes lowered
+  finishScriptBodyWithDeps deps (checkGroupBody members) externalTypes lowered
 
 -- Solve a named script's unindexed import prefix without adding a recursive
 -- group. Check the resulting fragment, including the final expression's
 -- wrapper, before accepting it. Replay the original route on any failure.
+finishScriptBodyWithDeps deps check externalTypes lowered = case deps of
+  NoFunDeps -> finishScriptBody check externalTypes lowered
+  FunDepEnv _ _ _ -> bindEither (compileGroupBodyWith (Compiler.finishCompilationWithDeps deps) externalTypes lowered) check
+
 finishScriptBody check externalTypes lowered =
   let finish compile = do
         compiled <- compile externalTypes lowered
@@ -462,7 +472,11 @@ compileOpenGroupIndexed = compileOpenGroupIndexedWith Surface.bindIndexedMembers
 
 compileOpenGroupIndexedWith = compileOpenGroupIndexedWithNewtypes S.empty
 
-compileOpenGroupIndexedWithNewtypes newtypes = compileIndexedUsingWithNewtypes newtypes (\_ -> finishOpenGroupWith Compiler.finishCompilation)
+compileOpenGroupIndexedWithNewtypes = compileOpenGroupIndexedWithDeps NoFunDeps
+
+compileOpenGroupIndexedWithDeps deps newtypes = case deps of
+  NoFunDeps -> compileIndexedUsingWithNewtypes newtypes (\_ -> finishOpenGroupWith Compiler.finishCompilation)
+  FunDepEnv _ _ _ -> compileIndexedWithDeps deps False newtypes (\_ value -> value) Nothing (\_ -> finishOpenGroupWith (Compiler.finishCompilationWithDeps deps))
 
 -- The file pass supplies members lowered against one resolver snapshot.
 compileFileGroupIndexedWith = compileIndexedUsing finishFileGroup
@@ -471,18 +485,23 @@ finishFileGroup = finishFileGroupIn Nothing
 
 finishFileGroupIn = finishFileGroupWith False
 
-finishFileGroupWith groundOnly =
-  finishFileGroupUsing
+finishFileGroupWith = finishFileGroupWithDeps NoFunDeps
+
+finishFileGroupWithDeps deps groundOnly =
+  finishFileGroupUsingDeps
+    deps
     ( \known authenticated lowered ->
         mapLeft
           Imported.FileImportFailure
-          (Imported.finishFileImportsWith groundOnly known authenticated lowered)
+          (Imported.finishFileImportsWithDeps deps groundOnly known authenticated lowered)
     )
     groundOnly
 
-finishFileGroupUsing finishImports groundOnly known parameters externalTypes members lowered =
+finishFileGroupUsing = finishFileGroupUsingDeps NoFunDeps
+
+finishFileGroupUsingDeps deps finishImports groundOnly known parameters externalTypes members lowered =
   let ordinary = do
-        compiled <- compileGroupBodyWith (Compiler.finishFileCompilationWith groundOnly) externalTypes lowered
+        compiled <- compileGroupBodyWith (Compiler.finishFileCompilationWithDeps deps groundOnly) externalTypes lowered
         checkGroupBodyIn known members compiled
       imported authenticated = do
         compiled <- finishImports known authenticated lowered
@@ -517,20 +536,37 @@ compileFileGroupWithNewtypes newtypes groundOnly = compileFileGroupRoutingWithNe
 
 -- Only the crate runner's speculative local-evidence transaction uses
 -- this callback. Public file checking retains its full diagnostic replay.
-compileLocalFileTrialWithNewtypes newtypes env =
-  compileIndexedRoutingWithLocalTrial
+compileLocalFileTrialWithNewtypes = compileLocalFileTrialWithDeps NoFunDeps
+
+compileLocalFileTrialWithDeps deps newtypes env =
+  compileIndexedWithDeps
+    deps
     True
     newtypes
     (\_ fragment -> fragment)
     (Just env)
-    (finishFileGroupUsing Imported.finishLocalFileImportsAttempt True (Just env))
+    (finishFileGroupUsingDeps deps (Imported.finishLocalFileImportsWithDeps deps) True (Just env))
 
 compileFileGroupRoutingIn = compileFileGroupRoutingWith False
 
 compileFileGroupRoutingWith groundOnly = compileFileGroupRoutingWithNewtypes S.empty groundOnly
 
-compileFileGroupRoutingWithNewtypes newtypes groundOnly report env =
-  compileIndexedRoutingInWithNewtypes newtypes report (Just env) (finishFileGroupWith groundOnly (Just env))
+compileFileGroupRoutingWithNewtypes = compileFileGroupRoutingWithDeps NoFunDeps
+
+compileFileGroupWithDeps deps newtypes groundOnly = compileFileGroupRoutingWithDeps deps newtypes groundOnly (\_ fragment -> fragment)
+
+compileFileGroupRoutingWithDeps deps newtypes groundOnly report env =
+  compileIndexedWithDeps deps False newtypes report (Just env) (finishFileGroupWithDeps deps groundOnly (Just env))
+
+-- Ground shortcuts can commit an unsolved dictionary domain before
+-- another wanted determines it. Only dependency-bearing environments
+-- need the graph route, including speculative local evidence trials.
+compileIndexedWithDeps deps trial newtypes report known finish bindMembers name parameters datatypes members =
+  case deps of
+    NoFunDeps -> compileIndexedRoutingWithLocalTrial trial newtypes report known finish bindMembers name parameters datatypes members
+    FunDepEnv _ _ _ -> do
+      (externalTypes, lowered) <- prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members
+      mapEither (report IndexedOrdinary) (finish parameters externalTypes (map snd members) lowered)
 
 compileIndexedIn = compileIndexedInWithNewtypes S.empty
 

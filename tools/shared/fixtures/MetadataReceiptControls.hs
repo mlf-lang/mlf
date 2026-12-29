@@ -57,6 +57,7 @@ frontendSample = M.FrontendMetadata
   [("Box","Box",["unBox"])]
   [("C","method","default_C_method")]
   [("Box",[B.True],"strict_Box")]
+  [("C",[([],[0])])]
 base = A.CrateInterfaceFields "crate" [("dep","wire-hash","semantic-hash")]
   ["One","Two"] [("Exports",[M.Entity "Owner" "name" role | role <- roles])]
   [("Reach",["First","Second"])] decls [klass] [("Owner",instanceWith (SIntLit 1))]

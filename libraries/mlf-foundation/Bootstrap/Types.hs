@@ -330,12 +330,14 @@ module Bootstrap.Types where {
       [(String, String)]
       [(String, [Bool])]
       [RecordFieldDecl]
-      [(String, String, SExpr)];
+      [(String, String, SExpr)]
+      [(String, [([Int], [Int])])]
+      Bool;
   emptySourceFrontendDecls :: SourceFrontendDecls;
-  emptySourceFrontendDecls = SourceFrontendDecls [] [] [] [] [] [];
+  emptySourceFrontendDecls = SourceFrontendDecls [] [] [] [] [] [] [] False;
   isEmptySourceFrontendDecls :: SourceFrontendDecls -> Bool;
   isEmptySourceFrontendDecls decls = case decls of {
-    SourceFrontendDecls [] [] [] [] [] [] -> True;
+    SourceFrontendDecls [] [] [] [] [] [] [] False -> True;
     _ -> False
   };
   data SourceModule =
@@ -443,6 +445,8 @@ module Bootstrap.Types where {
   data Branch = Branch XPattern Typed Edge;
   data ResolvedCandidateEnvironment = ResolvedCandidateEnvironment Int [EvidenceBinding];
   data EvidenceBinding = EvidenceBinding EvidenceRole XName Int Bool | DeclaredEvidenceBinding EvidenceRole XName XType;
+  -- Only used between class lowering and constraint generation.
+  data FunDepEnv = NoFunDeps | FunDepEnv DataEnv (Map String [([Int], [Int])]) [(EvidenceRole, String, XType)];
   data Constraints = Constraints Graph Typed [(Int, Int)] [SolveStep];
   data Core =
     CGlobal (V.Index Declaration) String |

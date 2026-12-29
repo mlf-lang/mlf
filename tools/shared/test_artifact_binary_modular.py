@@ -193,7 +193,7 @@ class ModularControls(unittest.TestCase):
         ty = n(44, text('Int'), seq([]))
         hidden = n(2, text('hidden'), ty)
         protected = n(2, text('hidden'), n(6))
-        empty = n(220, *(seq([]) for _ in range(6)))
+        empty = n(220, *(seq([]) for _ in range(7)))
 
         def dep(identity, bindings, protections):
             return n(242, text(identity), seq([]), seq([text('D')]),
@@ -254,7 +254,7 @@ class ModularControls(unittest.TestCase):
             ('F', 'v', n(180)))]
         frontend = n(220, seq([]), seq([]), seq([n(3, text('N'), text('N'), text('newtype'))]),
                      seq([]), seq([n(3, text('A'), text('m'), text('default'))]),
-                     seq([n(3, text('K'), seq([n(7)]), text('strict'))]))
+                     seq([n(3, text('K'), seq([n(7)]), text('strict'))]), seq([]))
 
         def iface(keys):
             bindings = seq(n(2, text(key), n(44, text('Int'), seq([]))) for key in keys)
@@ -273,7 +273,7 @@ class ModularControls(unittest.TestCase):
         import artifact_binary_open as O
         n, text, seq = O.node, O.string, O.sequence
         ty = n(44, text('Int'), seq([]))
-        frontend = n(220, seq([]), seq([]), seq([]), seq([]), seq([]), seq([]))
+        frontend = n(220, seq([]), seq([]), seq([]), seq([]), seq([]), seq([]), seq([]))
         names = {key: n(31, ('int', i), text(key)) for i, key in enumerate(('z', 'a'), 1)}
 
         def fragment(keys):
@@ -320,7 +320,7 @@ class ModularControls(unittest.TestCase):
         n, text, seq = O.node, O.string, O.sequence
         ty = n(44, text('Int'), seq([]))
         name = n(31, ('int', 1), text('value'))
-        empty_frontend = n(220, seq([]), seq([]), seq([]), seq([]), seq([]), seq([]))
+        empty_frontend = n(220, seq([]), seq([]), seq([]), seq([]), seq([]), seq([]), seq([]))
         interface = n(242, text('fixture'), seq([]), seq([text('Main')]),
                       seq([]), seq([]), seq([]), seq([]), seq([]), seq([]),
                       seq([n(2, text('value'), ty)]), text('value'), text(''), seq([]), empty_frontend)
@@ -387,7 +387,7 @@ class ModularControls(unittest.TestCase):
                 altered_fields = list(O.fields(interface, 242, 14))
                 altered_fields[13] = n(220, seq([]), seq([]),
                                        seq([n(3, text('Box'), text('Box'), text('wrap'))]),
-                                       seq([]), seq([]), seq([]))
+                                       seq([]), seq([]), seq([]), seq([]))
                 altered_iface = n(242, *altered_fields)
                 altered_opened = list(opened)
                 altered_opened[2] = text(O.pack([O.interface_association(altered_iface)]))
@@ -412,8 +412,8 @@ class ModularControls(unittest.TestCase):
                 unit_header = O.pack(['MLFI-4', unit_name, '', '', '', '', '', O.legacy_fingerprint(unit_body)])
                 unit_record = O.pack(['', '', O.pack(['MLFF-2', unit_header, unit_body])])
                 legacy_payload = O.pack(['', O.pack([unit_record])])
-                legacy_mf = ['MLFCI-6', 'fixture', '', '', '', '', '', '', '', '', 'value',
-                             O.legacy_fingerprint(legacy_payload), '', O.pack([''] * 6)]
+                legacy_mf = ['MLFCI-7', 'fixture', '', '', '', '', '', '', '', '', 'value',
+                             O.legacy_fingerprint(legacy_payload), '', O.pack([''] * 7)]
                 legacy_mf.append(O.legacy_fingerprint(O.pack(legacy_mf)))
                 legacy_meta = O.pack(legacy_mf)
                 legacy_obj = O.pack(['MLFCO-2', 'fixture', O.legacy_fingerprint(legacy_meta), legacy_payload])

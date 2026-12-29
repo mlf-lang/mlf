@@ -30,7 +30,7 @@ import MLF.Primitive
 data Top
   = DataTop DataDecl [SInstanceDecl] [(String, [Bool])] [RecordFieldDecl]
   | NewtypeTop DataDecl [SInstanceDecl] (String, String) [RecordFieldDecl]
-  | ClassTop SClassDecl [FixityDecl] [(String, String, SExpr)]
+  | ClassTop SClassDecl [FixityDecl] [(String, String, SExpr)] [([Int], [Int])]
   | InstanceTop SInstanceDecl
   | ValueTop Value
   | TypeTop TypeSynonymDecl
@@ -633,7 +633,7 @@ parseModuleCheckingWith origin check file source =
         (originPackage origin)
         syntax
         allowTupleSections
-        (cSourceModuleWith (cEquationExpressionWith True) file)
+        (cSourceModuleWithFlags (isMlfHaskellSyntax syntax && elem eqString "UndecidableInstances" extensions) (cEquationExpressionWith True) file)
         file
         tokens
     when
@@ -906,7 +906,9 @@ cSourceModuleWith ::
   [Token] ->
   [Token] ->
   CResult SourceModule
-cSourceModuleWith rhsDirect file env tokens previous =
+cSourceModuleWith = cSourceModuleWithFlags False
+
+cSourceModuleWithFlags allowUndecidable rhsDirect file env tokens previous =
   let syntax = peSyntax env
       declWithSep env1 t p =
         case cTopDeclarationWith rhsDirect env1 t p of
@@ -944,7 +946,7 @@ cSourceModuleWith rhsDirect file env tokens previous =
                                               concatMap
                                                 ( \d -> case d of
                                                     FixityTop f -> [f]
-                                                    ClassTop _ fs _ -> fs
+                                                    ClassTop _ fs _ _ -> fs
                                                     _ -> []
                                                 )
                                                 declarations
@@ -959,11 +961,12 @@ cSourceModuleWith rhsDirect file env tokens previous =
                                                     _ -> []
                                                 )
                                                 declarations
-                                            classDefaults = concatMap (\d -> case d of ClassTop _ _ defs -> defs; _ -> []) declarations
+                                            classDefaults = concatMap (\d -> case d of ClassTop _ _ defs _ -> defs; _ -> []) declarations
+                                            dependencies = concatMap (\d -> case d of ClassTop (SClassDecl cls _ _ _) _ _ fds -> if null fds then [] else [(cls, fds)]; _ -> []) declarations
                                             frontendDecls =
-                                              if (null fixities && (null synonyms && (null newtypes && (null strictFields && (null recordFields && null classDefaults)))))
+                                              if not allowUndecidable && null dependencies && (null fixities && (null synonyms && (null newtypes && (null strictFields && (null recordFields && null classDefaults)))))
                                                 then emptySourceFrontendDecls
-                                                else SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults
+                                                else SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults dependencies allowUndecidable
                                          in if hasHeader && hasBody
                                               then CErr "named modules contain declarations only; define main for the entry point" r4 p4 u4
                                               else
@@ -981,7 +984,7 @@ cSourceModuleWith rhsDirect file env tokens previous =
                                                           )
                                                           declarations
                                                       )
-                                                      (concatMap (\d -> case d of ClassTop a _ _ -> [a]; _ -> []) declarations)
+                                                      (concatMap (\d -> case d of ClassTop a _ _ _ -> [a]; _ -> []) declarations)
                                                       ( concatMap
                                                           ( \d -> case d of
                                                               DataTop _ derived _ _ -> derived
@@ -1143,7 +1146,7 @@ cTopDeclarationChoices rhsDirect =
     ( pChoices
         [ pMap (\(decl, derived, stricts, recs) -> DataTop decl derived stricts recs) dataDeclaration,
           pMap (\(decl, derived, pair, recs) -> NewtypeTop decl derived pair recs) newtypeDeclaration,
-          pMap (\(decl, fs, defs) -> ClassTop decl fs defs) classDeclaration,
+          pMap (\(decl, fs, defs, fds) -> ClassTop decl fs defs fds) classDeclarationWithDependencies,
           pMap InstanceTop instanceDeclaration,
           pMap TypeTop typeSynonymDeclaration,
           pMap FixityTop fixityDeclaration,
@@ -1169,8 +1172,8 @@ cTopDeclarationWith rhsDirect env tokens previous =
                     CErr msg et ep u -> CErr msg et ep u
                   else
                     if eqString s "class"
-                      then case parserToDirect classDeclaration env tokens previous of
-                        COk (decl, fs, defs) r p u -> COk (ClassTop decl fs defs) r p u
+                      then case parserToDirect classDeclarationWithDependencies env tokens previous of
+                        COk (decl, fs, defs, fds) r p u -> COk (ClassTop decl fs defs fds) r p u
                         CErr msg et ep u -> CErr msg et ep u
                       else
                         if eqString s "instance"
@@ -2134,14 +2137,37 @@ checkContiguousClassDefaults seen active list =
             else checkContiguousClassDefaults (Set.insert compareString m seen) (Just m) rest
     _ : rest -> checkContiguousClassDefaults seen Nothing rest
 
+classDependencies :: [(String, Kind)] -> Parser [([Int], [Int])]
+classDependencies params = do
+  let positions = mapIndexed (\i p -> (fst p, i)) params
+      variable = do
+        v <- typeVariable
+        case lookup eqString v positions of
+          Just i -> pPure i
+          Nothing -> pFail ("unknown class parameter in functional dependency: " ++ v)
+      side xs = Set.toList (Set.fromList compareInt xs)
+      dependency = do
+        left <- pMany variable
+        pToken "->"
+        right <- pMany variable
+        when (null right) (pFail "empty right-hand side of functional dependency")
+        pPure (side left, side right)
+  pToken "|"
+  deps <- pSepBy1 dependency (pToken ",")
+  pPure (Set.toList (Set.fromList (comparePair (compareList compareInt) (compareList compareInt)) deps))
+
 classDeclaration :: Parser (SClassDecl, [FixityDecl], [(String, String, SExpr)])
-classDeclaration =
+classDeclaration = pMap (\(decl, fs, defs, _) -> (decl, fs, defs)) classDeclarationWithDependencies
+
+classDeclarationWithDependencies :: Parser (SClassDecl, [FixityDecl], [(String, String, SExpr)], [([Int], [Int])])
+classDeclarationWithDependencies =
   do
     syntax <- pSourceSyntax
     pToken "class"
     supers <- pOption [] context
     name <- upperIdentifier
     params <- pSome parameter
+    fds <- if isMlfHaskellSyntax syntax then pOption [] (classDependencies params) else pPure []
     let classBody =
           pBraces
             ( pSepEndBy
@@ -2193,7 +2219,7 @@ classDeclaration =
                 )
                 grouped
             )
-    pPure (SClassDecl name params supers methods, fixities, defaults)
+    pPure (SClassDecl name params supers methods, fixities, defaults, fds)
 
 instanceDeclaration :: Parser SInstanceDecl
 instanceDeclaration =
@@ -2910,12 +2936,16 @@ quantifyMlfModule (SourceModule file name exports imports datatypes classes inst
             case quantifyMlfAnnotation Set.empty a of
               (a', rhsScope) -> (vName, Just a', quantifyMlfExpr rhsScope rhs)
       quantifyInstance (SInstanceDecl vars givens cls headTypes methods) =
-        let headFree = concatMap (freeTypeVarsInOrder Set.empty) headTypes
+        let contextFree =
+              concatMap
+                (\(SPredicate _ args) -> concatMap (freeTypeVarsInOrder Set.empty) args)
+                givens
+            headFree = concatMap (freeTypeVarsInOrder Set.empty) headTypes
             instBound =
               foldlStrict
                 (\acc v -> Set.insert compareString v acc)
                 (Set.fromList compareString (map fst vars))
-                headFree
+                (append contextFree headFree)
             methods' = map (\(mName, mBody) -> (mName, quantifyMlfExpr instBound mBody)) methods
          in SInstanceDecl vars givens cls headTypes methods'
    in SourceModule
@@ -5616,7 +5646,7 @@ sharedFrontendDeclsAllowed :: SourceFrontendDecls -> Bool
 sharedFrontendDeclsAllowed decls =
   case decls of
     -- Positional newtypes and strict data fields share the ordinary datatype checks.
-    SourceFrontendDecls [] [] _ _ [] [] -> True
+    SourceFrontendDecls [] [] _ _ [] [] [] False -> True
     _ -> False
 
 validateSharedModuleSyntax :: SourceModule -> Either String ()

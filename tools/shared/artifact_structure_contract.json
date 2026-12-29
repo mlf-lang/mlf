@@ -3290,7 +3290,29 @@
             "String",
             "SExpr"
           ]
-        ]
+        ],
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            [
+              "list",
+              [
+                "pair",
+                [
+                  "list",
+                  "Int"
+                ],
+                [
+                  "list",
+                  "Int"
+                ]
+              ]
+            ]
+          ]
+        ],
+        "Bool"
       ]
     ],
     [
@@ -3350,6 +3372,27 @@
               "Bool"
             ],
             "String"
+          ]
+        ],
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            [
+              "list",
+              [
+                "pair",
+                [
+                  "list",
+                  "Int"
+                ],
+                [
+                  "list",
+                  "Int"
+                ]
+              ]
+            ]
           ]
         ]
       ]

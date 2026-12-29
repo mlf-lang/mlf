@@ -78,6 +78,11 @@ addBound bound names = Set.union compareString bound (Set.fromList compareString
 
 hasName name names = Set.member compareString name names
 
+-- SProgram carries neither the class dependency table nor a module's
+-- instance permissions. Such scripts use the ordinary module resolver.
+canLowerAsProgram :: SourceFrontendDecls -> Bool
+canLowerAsProgram = isEmptySourceFrontendDecls
+
 normalize :: PreludeMode -> SProgram -> Either String (Maybe (Set String, SProgram, Map String String))
 normalize = normalizeWithProfile MlfHaskellV1
 

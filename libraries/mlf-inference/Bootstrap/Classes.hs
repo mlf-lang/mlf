@@ -19,6 +19,7 @@ import Bootstrap.Fresh
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as I
+import qualified Bootstrap.Kind as Kind
 import qualified Bootstrap.Kinding as K
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.ST as ST
@@ -377,7 +378,11 @@ canonicalSourceClassesIn ::
   [SClassDecl] ->
   [SClassDecl] ->
   Either String [SClassDecl]
-canonicalSourceClassesIn inferred importedNames datatypes checkedHeaders ownHeaders = do
+canonicalSourceClassesIn = canonicalSourceClassesInWithFunDeps M.empty
+
+canonicalSourceClassesWithFunDeps deps = canonicalSourceClassesInWithFunDeps deps False
+
+canonicalSourceClassesInWithFunDeps deps inferred importedNames datatypes checkedHeaders ownHeaders = do
   inferredOwn <-
     if inferred
       then Right ownHeaders
@@ -415,7 +420,7 @@ canonicalSourceClassesIn inferred importedNames datatypes checkedHeaders ownHead
                     )
                     declarations
                 )
-        freshLift (validateClasses base infos)
+        freshLift (validateClassesWith deps base infos)
         -- Superclass argument kinds are checked above, while this additional
         -- conversion retains the original generated-Field admissibility check.
         freshLift
@@ -439,15 +444,22 @@ canonicalSourceHeaders ::
   [DataDecl] ->
   [SClassDecl] ->
   Either String ([DataDecl], [SClassDecl])
-canonicalSourceHeaders importedNames checkedData checkedClasses datatypes classes = do
+canonicalSourceHeaders = canonicalSourceHeadersWithFunDeps M.empty
+
+canonicalSourceHeadersWithFunDeps deps importedNames checkedData checkedClasses datatypes classes = do
   _ <- D.validateDeclarations checkedData
   validateDatatypeHeaders (append checkedData datatypes)
   validateClassHeaders importedNames (append checkedClasses classes)
+  -- Within a failing method, a missing class parameter takes precedence over
+  -- an invalid method kind without masking data, superclass, or earlier errors.
+  let onMethodError decl method _ =
+        checkMethodParameters deps decl (M.fromList compareString (classParameters decl)) method
   (inferredData, inferredClasses) <-
-    K.inferHeaderKinds checkedData checkedClasses datatypes classes
+    K.inferHeaderKindsWith onMethodError checkedData checkedClasses datatypes classes
   ownData <- D.canonicalSourceDeclarations checkedData inferredData
   ownClasses <-
-    canonicalSourceClassesIn
+    canonicalSourceClassesInWithFunDeps
+      deps
       True
       importedNames
       (append checkedData ownData)
@@ -654,15 +666,19 @@ managedImports conventions externals =
 -- authenticity verification).
 lowerSeparateClasses = lowerSeparateClassesWithImports M.empty
 
-lowerSeparateClassesWithImports conventions externals instanceNames original = do
+lowerSeparateClassesWithImports = lowerSeparateImportsWithChecks M.empty StrictInstances
+
+lowerSeparateImportsWithChecks deps checks conventions externals instanceNames original = do
   dataEnv <-
     D.validateDeclarations
       ( case original of
           SProgram ds _ -> ds
           SClassProgram ds _ _ _ -> ds
       )
-  lowerSeparateClassesInEnv
-    dataEnv
+  lowerSeparateWithChecksIn
+    (Just dataEnv)
+    deps
+    checks
     (Surface.lowerSurfaceIn dataEnv)
     conventions
     externals
@@ -677,7 +693,14 @@ lowerSeparateClassesInEnv dataEnv lower conventions externals instanceNames orig
 lowerSeparateClassesUsing lower conventions externals instanceNames original =
   lowerSeparateClassesCore Nothing lower conventions externals instanceNames original
 
-lowerSeparateClassesCore knownEnv lower conventions externals instanceNames original =
+lowerSeparateClassesCore knownEnv = lowerSeparateWithChecksIn knownEnv M.empty StrictInstances
+
+-- Checked producers may relax termination, but still have to satisfy coverage.
+lowerCheckedClasses deps = lowerSeparateImportsWithChecks deps CheckedInstances
+
+lowerSeparateWithChecks = lowerSeparateWithChecksIn Nothing
+
+lowerSeparateWithChecksIn knownEnv deps checks lower conventions externals instanceNames original =
   do
     program <-
       lower
@@ -688,7 +711,7 @@ lowerSeparateClassesCore knownEnv lower conventions externals instanceNames orig
     case program of
       SClassProgram ds [] [] body ->
         if needsClassTranslation body || managedImports conventions externals
-          then lowerCoreClassesIn True conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
+          then lowerCoreClassesWithChecks deps checks conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
           else
             let erased = eraseCallSites body
              in do
@@ -722,7 +745,7 @@ lowerSeparateClassesCore knownEnv lower conventions externals instanceNames orig
                       M.empty
                     )
       _ ->
-        lowerCoreClassesIn True conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
+        lowerCoreClassesWithChecks deps checks conventions (Just (externals, instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
 
 -- Crate lowering has a complete declaration/instance inventory, but candidate
 -- visibility remains that of each declaration's defining module. Stable
@@ -843,21 +866,27 @@ lowerCoreClassesWith ::
   Either String (SProgram, Map String String)
 lowerCoreClassesWith = lowerCoreClassesWithImports M.empty
 
-lowerCoreClassesWithImports conventions config imported valueIndices instanceIndices program =
+lowerCoreClassesWithImports = lowerCoreClassesWithChecks M.empty StrictInstances
+
+lowerCoreClassesWithChecks deps checks conventions config imported valueIndices instanceIndices program =
   let rigidHeaders =
         case config of
           Just _ -> True
           Nothing -> False
-   in lowerCoreClassesIn rigidHeaders conventions config imported valueIndices instanceIndices program
+   in lowerCoreClassesInWithChecks deps checks rigidHeaders conventions config imported valueIndices instanceIndices program
 
-lowerCoreClassesIn rigidHeaders conventions config imported valueIndices instanceIndices program =
+lowerCoreClassesIn = lowerCoreClassesInWithChecks M.empty StrictInstances
+
+lowerCoreClassesInWithChecks deps checks rigidHeaders conventions config imported valueIndices instanceIndices program =
   case program of
     SProgram ds body ->
       case config of
         Nothing ->
           if needsClassTranslation body
             then
-              lowerCoreClassesIn
+              lowerCoreClassesInWithChecks
+                deps
+                checks
                 rigidHeaders
                 conventions
                 config
@@ -876,7 +905,9 @@ lowerCoreClassesIn rigidHeaders conventions config imported valueIndices instanc
               inferredBody <- K.inferExpressionAnnotations dsEnv M.empty M.empty (eraseCallSites body)
               Right (SProgram inferredDs inferredBody, M.empty)
         Just _ ->
-          lowerCoreClassesIn
+          lowerCoreClassesInWithChecks
+            deps
+            checks
             True
             conventions
             config
@@ -903,7 +934,9 @@ lowerCoreClassesIn rigidHeaders conventions config imported valueIndices instanc
         instances
         body
         ( \base classes ->
-            lowerClassesBodyWithImports
+            lowerClassesBodyWithChecks
+              deps
+              checks
               conventions
               config
               imported
@@ -1067,7 +1100,11 @@ withClassScopesAndImports conventions externals instanceNames valueScopes instan
 
 withClassScopesAndImportsWithNewtypes = withClassScopesBy unrestrictedSupers
 
-withClassScopesBy scopeOf newtypes conventions externals instanceNames valueScopes instanceScopes original action =
+withClassScopesBy scopeOf = withClassFrontendBy scopeOf M.empty StrictInstances
+
+withClassFrontend = withClassFrontendBy unrestrictedSupers
+
+withClassFrontendBy scopeOf deps localFlags newtypes conventions externals instanceNames valueScopes instanceScopes original action =
   do
     surface <-
       Surface.lowerSurfaceWithNewtypes
@@ -1090,8 +1127,10 @@ withClassScopesBy scopeOf newtypes conventions externals instanceNames valueScop
           body
           ( \base classes -> do
               inventory <-
-                prepareClassesInScope
+                prepareClassesInScopeWith
                   scopeOf
+                  deps
+                  localFlags
                   newtypes
                   (Just body)
                   (declaredHeaders body)
@@ -1164,6 +1203,7 @@ data ClassSupports
       (Dependency.ValueScopes WantedScope)
       (IntMap DeferredMethod)
       (Set String)
+      (Map String [([Int], [Int])])
 
 data DeferredMethod
   = DeferredMethod
@@ -1171,19 +1211,22 @@ data DeferredMethod
       [TermRef]
       (IntMap [String] -> Fresh (String, SAnnotation, SExpr))
 
-hasDeferredMethod (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods _) _ _) i = IM.member (V.toInt i) methods
+hasDeferredMethod (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods _ _) _ _) i = IM.member (V.toInt i) methods
 
-deferredEdges (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods _) _ _) i =
+deferredEdges (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods _ _) _ _) i =
   case IM.lookup (V.toInt i) methods of
     Just (DeferredMethod peers candidates _) -> (I.fromList (map V.toInt peers), candidates)
     Nothing -> (I.empty, [])
 
-supportDefinitions (ClassSupports defs _ _ _ _ _ _) = defs
+supportDefinitions (ClassSupports defs _ _ _ _ _ _ _) = defs
 
-inventoryDeclarations (ClassInventory _ _ _ _ _ _ (ClassSupports _ table _ _ _ _ _) _ _) = table
+inventoryDeclarations (ClassInventory _ _ _ _ _ _ (ClassSupports _ table _ _ _ _ _ _) _ _) = table
+
+inventoryFunDeps (ClassInventory _ ds _ _ _ _ (ClassSupports _ _ _ _ _ _ _ deps) _ _) =
+  if M.null deps then NoFunDeps else FunDepEnv ds deps []
 
 inventoryNewtypes :: ClassInventory -> Set String
-inventoryNewtypes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ _ newtypes) _ _) = newtypes
+inventoryNewtypes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ _ newtypes _) _ _) = newtypes
 
 withCheckedClassContracts read inventory = attachClassContracts True (\_ -> read) inventory
 
@@ -1197,7 +1240,7 @@ attachClassContracts checked reader inventory@(ClassInventory ds env infos scope
           let context = Just (Dependency.ClassContext table checked (reader table))
            in ClassInventory ds env infos (Dependency.withScopeContext context scopes) candidates methods supports names externals
 
-inventoryWantedScopes (ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ wanted _ _) _ _) =
+inventoryWantedScopes (ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ wanted _ _ _) _ _) =
   Dependency.withScopeContext (Dependency.scopeContext scopes) wanted
 
 -- Compatibility callers supply named schemes. Admit their finite map once.
@@ -1216,7 +1259,7 @@ withNamedClassContracts overloads protected =
          in \i -> IM.lookup (V.toInt i) facts
     )
 
-inventoryCandidateScopes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ scopes _ _ _ _) _ _) = scopes
+inventoryCandidateScopes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ scopes _ _ _ _ _) _ _) = scopes
 
 inventoryCandidateIds inventory i = fromMaybe [] (Dependency.scopeAt (inventoryCandidateScopes inventory) i)
 
@@ -1279,7 +1322,11 @@ unrestrictedSupers mask = (mask, \_ -> True)
 
 prepareClassesInBody = prepareClassesInScope unrestrictedSupers
 
-prepareClassesInScope scopeOf newtypes bodyOpt signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
+prepareClassesInScope scopeOf = prepareClassesInScopeWith scopeOf M.empty StrictInstances
+
+prepareClassesInBodyWith = prepareClassesInScopeWith unrestrictedSupers
+
+prepareClassesInScopeWith scopeOf deps localFlags newtypes bodyOpt signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
   seq
     signature
     ( do
@@ -1319,12 +1366,13 @@ prepareClassesInScope scopeOf newtypes bodyOpt signature conventions config impo
             )
             classes
         let infos = M.fromList compareString entries
-        freshLift (validateClasses base infos)
+        freshLift (validateClassesWith deps base infos)
         dictionaries <-
           freshLift (traverseEither (\entry -> dictionaryDecl infos (snd entry)) entries)
         ds <- freshLift (D.validateDeclarations (append datatypes dictionaries))
-        checkedInstances <- freshLift (traverseEither (validateInstance ds infos) instances)
-        freshLift (checkValidatedOverlap checkedInstances)
+        checkedInstances <- freshLift (validateOrigins ds infos deps config localFlags instances)
+        freshLift (checkFunDepConsistency ds deps checkedInstances)
+        freshLift (checkValidatedOverlapWith (Just ds) checkedInstances)
         names <-
           case config of
             Nothing -> mapM (\inst -> freshName "instanceDictionary") checkedInstances
@@ -1341,6 +1389,13 @@ prepareClassesInScope scopeOf newtypes bodyOpt signature conventions config impo
                 (\(cls, Info _ _ _ _ ns) -> map (\n -> (cls, (SuperclassEvidence, n))) ns)
                 entries
             supers = map snd selectors
+        let dictDeps =
+              if M.null deps
+                then M.empty
+                else
+                  M.fromList
+                    compareString
+                    (mapMaybe (\(cls, Info _ dict _ _ _) -> mapOptional (\fds -> (dict, fds)) (M.lookup compareString cls deps)) entries)
         let globalCandidates = append (map (\n -> (InstanceEvidence, n)) names) supers
         let externalSchemes =
               case config of
@@ -1521,7 +1576,7 @@ prepareClassesInScope scopeOf newtypes bodyOpt signature conventions config impo
               valueScopes
               globalCandidates
               baseMethodEnv
-              (ClassSupports localBindings generation candidateIds conventions wantedScopes deferred newtypes)
+              (ClassSupports localBindings generation candidateIds conventions wantedScopes deferred newtypes dictDeps)
               display
               externalSchemes
           )
@@ -1701,10 +1756,14 @@ lowerClassesBody ::
   Fresh (SProgram, Map String String)
 lowerClassesBody = lowerClassesBodyWithImports M.empty
 
-lowerClassesBodyWithImports conventions config imported valueIndices instanceIndices datatypes instances body base classes =
+lowerClassesBodyWithImports = lowerClassesBodyWithChecks M.empty StrictInstances
+
+lowerClassesBodyWithChecks deps checks conventions config imported valueIndices instanceIndices datatypes instances body base classes =
   do
     inventory <-
-      prepareClassesInBody
+      prepareClassesInBodyWith
+        deps
+        checks
         S.empty
         (Just body)
         (declaredHeaders body)
@@ -1731,7 +1790,7 @@ finishClassesBody
       valueScopes
       globalCandidates
       baseMethodEnv
-      (ClassSupports originalBindings generation _ conventions wantedScopes deferred _)
+      (ClassSupports originalBindings generation _ conventions wantedScopes deferred _ _)
       display
       externalSchemes
     )
@@ -1864,7 +1923,7 @@ finishMethod deferred read owner row@(spelling, _, _) = case IM.lookup (V.toInt 
   Nothing -> freshPure row
 
 prepareMethodRows inventory local rows = case inventory of
-  ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ _ deferred _) _ _ ->
+  ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ _ deferred _ _) _ _ ->
     let read i = case IM.lookup (V.toInt i) local of
           Just classes -> Right classes
           Nothing -> case Dependency.scopeContract scopes i of
@@ -2308,7 +2367,7 @@ inventoryProtectionFrom
       _
       _
       methods
-      (ClassSupports supports assigned _ _ _ _ newtypes)
+      (ClassSupports supports assigned _ _ _ _ newtypes _)
       _
       externals
     )
@@ -2545,7 +2604,7 @@ importedClasses conventions name ty = case M.lookup compareString name conventio
   Just classes -> classes
   Nothing -> case scheme ty of (_, ps, _) -> map (\(SPredicate c _) -> c) ps
 
-inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _ _ _) _ _) =
+inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _ _ _ _) _ _) =
   importedClasses conventions
 
 selectCandidates ::
@@ -2718,7 +2777,35 @@ instanceDefinition valueScopes ds infos methodEnv name inst available =
           freshPure (name, SAnnotation [] ty, rhs)
 
 validateClasses :: DataEnv -> Map String Info -> Either String ()
-validateClasses ds infos =
+validateClasses = validateClassesWith M.empty
+
+-- A dependency can fire only when *all* variables on its left are known.
+-- Each successful step adds a variable from a finite class or context.
+funDepClosure rules known =
+  let extend acc (left, right) =
+        if null (Surface.without left acc) then append (Surface.without right acc) acc else acc
+      next = foldlStrict extend known rules
+   in if length next == length known then known else funDepClosure rules next
+
+projectDeps params deps =
+  let select positions = nubBy eqString (concatMap (index params) positions)
+   in map (\(xs, ys) -> (select xs, select ys)) deps
+
+predicateDeps deps (SPredicate name args) =
+  projectDeps (map freeType args) (M.findWithDefault compareString [] name deps)
+
+checkMethodParameters deps declaration scope (name, ty) = do
+  let rules = predicateDeps deps (SPredicate (className declaration) (map (\p -> STVar (fst p)) (classParameters declaration)))
+      missing = K.withoutNames (M.keys scope) (funDepClosure rules (freeType ty))
+  ensure
+    (null missing)
+    ( "ambiguous class method: "
+        ++ ( name
+               ++ (" does not mention class parameters " ++ intercalate ", " missing)
+           )
+    )
+
+validateClassesWith deps ds infos =
   do
     traverseEither
       ( \(Info declaration _ _ _ _) ->
@@ -2734,14 +2821,7 @@ validateClasses ds infos =
             traverseEither
               ( \(name, ty) ->
                   do
-                    let missing = K.withoutNames (M.keys scope) (freeType ty)
-                    ensure
-                      (null missing)
-                      ( "ambiguous class method: "
-                          ++ ( name
-                                 ++ (" does not mention class parameters " ++ intercalate ", " missing)
-                             )
-                      )
+                    checkMethodParameters deps declaration scope (name, ty)
                     translated <- methodEvidenceType ty
                     K.annotationType ds scope translated
                     field translated
@@ -2799,8 +2879,32 @@ methodNames :: [String] -> String
 methodNames names =
   ("[" ++ (intercalate "," (map Pretty.prettyString (sortBy compareString names)) ++ "]"))
 
+data InstanceChecks = StrictInstances | SourceInstances [Bool] | CheckedInstances
+
+data InstanceOrigin = InstanceOriginExternal | InstanceOriginLocal Bool
+
+validateOrigins ds infos deps config localFlags instances =
+  let check origin inst = validateInstanceFrom ds infos deps origin inst
+   in case (localFlags, config) of
+        (SourceInstances flags, Just (external, names)) -> do
+          let inherited = length instances - length flags
+              origins = append (replicate inherited InstanceOriginExternal) (map InstanceOriginLocal flags)
+              supplied origin = case origin of InstanceOriginExternal -> True; _ -> False
+          ensure (inherited >= 0 && length names == length instances) "instance origin count mismatch"
+          traverseEither
+            ( \(origin, (name, inst)) -> do
+                ensure (if supplied origin then M.member compareString name external else not (M.member compareString name external)) "instance origin mismatch"
+                check origin inst
+            )
+            (zip origins (zip names instances))
+        (CheckedInstances, _) -> traverseEither (check InstanceOriginExternal) instances
+        (StrictInstances, _) -> traverseEither (check (InstanceOriginLocal False)) instances
+        _ -> Left "missing source instance inventory"
+
 validateInstance :: DataEnv -> Map String Info -> SInstanceDecl -> Either String SInstanceDecl
-validateInstance ds infos inst =
+validateInstance ds infos = validateInstanceFrom ds infos M.empty (InstanceOriginLocal False)
+
+validateInstanceFrom ds infos deps origin inst =
   do
     ensure
       (not (any isCallStackPredicate (instanceContext inst)))
@@ -2826,9 +2930,13 @@ validateInstance ds infos inst =
           unique "instance type variable" (map fst (instanceVariables inst))
           let arguments = instanceHead inst
           let free = S.toList (S.fromList compareString (concatMap K.freeSTypeNamesInOrder arguments))
-          let explicit = instanceVariables inst
+              strict = case origin of InstanceOriginLocal False -> True; _ -> False
+              context = instanceContext inst
+              contextVars = S.toList (S.fromList compareString (concatMap (\(SPredicate _ args) -> concatMap K.freeSTypeNamesInOrder args) context))
+              variables = if strict then free else append free contextVars
+              explicit = instanceVariables inst
           ensure
-            (null (K.withoutNames (map fst explicit) free))
+            (null (K.withoutNames (map fst explicit) variables))
             "instance variables must occur in the instance head"
           ensure
             (length arguments == length (classParameters declaration))
@@ -2851,23 +2959,23 @@ validateInstance ds infos inst =
           case arguments of
             [SCon _ _] -> Right ()
             [SArrow _ _] -> Right ()
-            [_] -> Left "instance head must start with a named type constructor"
+            [_] -> ensure (not strict) "instance head must start with a named type constructor"
             _ -> Right ()
           traverseEither (headType "") arguments
-          traverseEither
-            ( \(SPredicate _ args) ->
-                ensure
-                  (null (K.withoutNames (concatMap K.freeSTypeNamesInOrder args) free))
-                  "instance context has a variable absent from the head"
-            )
-            (instanceContext inst)
+          ensure
+            (not strict || null (K.withoutNames contextVars free))
+            "instance context has a variable absent from the head"
+          -- Infer context-only variables in the same kind state as the head.
+          -- Their admissibility still depends on the closure check below.
+          let extra = if strict then [] else K.withoutNames contextVars (map fst headVars)
+              (contextKinds, contextState) = K.allocFreshNames extra headState
           vars <-
             K.finishInstanceKinds
               ds
               (infoClassKinds infos)
-              headVars
-              headState
-              (instanceContext inst)
+              (append headVars contextKinds)
+              contextState
+              context
           let scope = M.fromList compareString vars
           checkPredicate ds infos scope (SPredicate (instanceClass inst) arguments)
           traverseEither
@@ -2877,7 +2985,8 @@ validateInstance ds infos inst =
                     do
                       checkPredicate ds infos scope predicate
                       ensure
-                        ( (sumCounts (map typeSize args) < sumCounts (map typeSize arguments))
+                        ( not strict
+                            || (sumCounts (map typeSize args) < sumCounts (map typeSize arguments))
                             && all
                               ( \a ->
                                   ( sumCounts (map (occurrences a) args)
@@ -2888,7 +2997,14 @@ validateInstance ds infos inst =
                         )
                         "instance context must be structurally smaller than its head"
             )
-            (instanceContext inst)
+            context
+          let rules = if strict then [] else concatMap (predicateDeps deps) context
+              close = funDepClosure rules
+          ensure (null (Surface.without contextVars (close free))) "instance context has a variable absent from the head"
+          traverseEither
+            (\(left, right) -> ensure (null (Surface.without right (close left))) "functional dependency coverage condition fails")
+            (predicateDeps deps (SPredicate (instanceClass inst) arguments))
+
           Right
             ( SInstanceDecl
                 vars
@@ -2926,7 +3042,8 @@ headType prefix ty =
 checkOverlapPair name left right = do
   xs <- left
   ys <- right
-  ensure (not (overlap M.empty (zip xs ys))) ("overlapping instances for " ++ name)
+  result <- compareHeads headBudget (zip (numberHeads Nothing M.empty True xs) (numberHeads Nothing M.empty False ys)) []
+  ensure (case result of HeadsApart _ -> True; _ -> False) ("overlapping instances for " ++ name)
 
 -- The raw entry point checks a prefix on demand. An overlap can precede
 -- an invalid or undefined remainder supplied by a caller.
@@ -2961,12 +3078,17 @@ overlapRoot ty = case ty of
 data OverlapClass a = OverlapClass [a] [a] (Map String [a])
 
 checkValidatedOverlap :: [SInstanceDecl] -> Either String ()
-checkValidatedOverlap instances =
+checkValidatedOverlap = checkValidatedOverlapWith Nothing
+
+checkValidatedOverlapWith env instances =
   let emptyClass = OverlapClass [] [] M.empty
       check name left alternatives = case alternatives of
         [] -> Right ()
         (_, right) : rest -> do
-          checkOverlapPair name left right
+          xs <- left
+          ys <- right
+          result <- compareHeads headBudget (zip xs ys) []
+          ensure (case result of HeadsApart _ -> True; _ -> False) ("overlapping instances for " ++ name)
           check name left rest
       -- Build the suffix index backwards, then execute checks in the original
       -- left-to-right order. Merge rigid and wildcard rows by declaration order
@@ -2975,10 +3097,10 @@ checkValidatedOverlap instances =
         [] -> foldEither (\_ result -> result) () checks
         inst : rest ->
           let name = instanceClass inst
-              left = traverseEither (headType "left:") (instanceHead inst)
-              right = traverseEither (headType "right:") (instanceHead inst)
+              left = numberedInstance env True inst
+              right = numberedInstance env False inst
               row = (order, right)
-              root = case right of
+              root = case traverseEither (headType "") (instanceHead inst) of
                 Right (first : _) -> overlapRoot first
                 _ -> Nothing
               next candidates updated =
@@ -3041,28 +3163,167 @@ occursHead a ty =
 
 overlap :: Map String InstanceHead -> [(InstanceHead, InstanceHead)] -> Bool
 overlap substitution equations =
-  case equations of
-    [] -> True
-    (x, y) : rest ->
-      let a = walkHead substitution x
-       in let b = walkHead substitution y
-           in if eqHead a b
-                then overlap substitution rest
-                else case a of
-                  HVar name ->
-                    if occursHead name b
-                      then False
-                      else overlap (M.insert compareString name b substitution) rest
-                  HCon c xs ->
-                    case b of
-                      HVar name ->
-                        if occursHead name a
-                          then False
-                          else overlap (M.insert compareString name a substitution) rest
-                      HCon d ys ->
-                        ( eqString c d
-                            && ((length xs == length ys) && overlap substitution (append (zip xs ys) rest))
-                        )
+  let rows = append (map (\(name, t) -> (HVar name, t)) (M.toList substitution)) equations
+      xs = numberHeads Nothing M.empty True (map fst rows)
+      ys = numberHeads Nothing M.empty False (map snd rows)
+   in case compareHeads headBudget (zip xs ys) [] of
+        Right (HeadsApart _) -> False
+        _ -> True
+
+-- Number the original occurrences once, using disjoint ranges on the two
+-- sides. Substitutions only point to existing nodes. In particular, binding
+-- x to Pair y y never copies the current or future binding of y.
+data HeadNode = HeadVariable Int Kind String | HeadConstructor Int Kind String [HeadNode]
+
+data HeadWork = NumberHead InstanceHead | FinishHead String Int
+
+headKind node = case node of
+  HeadVariable _ k _ -> k
+  HeadConstructor _ k _ _ -> k
+
+headKey node = case node of
+  HeadVariable i _ _ -> i
+  HeadConstructor i _ _ _ -> i
+
+numberedInstance env left inst = do
+  let prefix = if left then "left:" else "right:"
+      scope = M.fromList compareString (map (\(n, k) -> (prefix ++ n, k)) (instanceVariables inst))
+  heads <- traverseEither (headType prefix) (instanceHead inst)
+  Right (numberHeads env scope left heads)
+
+numberHeads env scope left heads =
+  let visit i work values = case work of
+        [] -> reverse values
+        task : rest ->
+          let push node =
+                let next = i + 2
+                 in seq next (seq node (visit next rest (node : values)))
+           in case task of
+                NumberHead (HVar x) -> push (HeadVariable i (M.findWithDefault compareString Star x scope) x)
+                NumberHead (HCon c xs) ->
+                  visit i (append (map NumberHead xs) (FinishHead c (length xs) : rest)) values
+                FinishHead c count ->
+                  let args = reverse (take count values)
+                      kind = case env of
+                        Nothing -> Star
+                        Just ds -> case args of
+                          f : _ -> case headKind f of KArrow _ result -> result; _ -> Star
+                          [] -> D.constructorKind ds c 0
+                      next = i + 2
+                      node = HeadConstructor i kind c args
+                   in seq kind (seq next (seq node (visit next rest (node : drop count values))))
+   in visit (if left then 0 else 1) (map NumberHead heads) []
+
+data HeadResult = HeadsApart Int | HeadsAgree Int | HeadsConflict
+
+headBudget :: Int
+headBudget = 1000000
+
+-- Unify only determinants, then compare dependents without making bindings.
+-- Check for cycles once, on the completed substitution DAG. This avoids
+-- walking an increasingly long chain on every variable binding.
+compareHeads :: Int -> [(HeadNode, HeadNode)] -> [(HeadNode, HeadNode)] -> Either String HeadResult
+compareHeads fuel determinants dependents =
+  let exhausted = Left "instance head comparison work limit exceeded"
+      -- Compress variable chains, without ever rewriting the children
+      -- of a constructor. Constructor identity remains a stable memo key.
+      root remaining subst path t =
+        let done = Right (remaining, foldlStrict (\m x -> M.insert compareString x t m) subst path, t)
+         in if remaining <= 0
+              then exhausted
+              else case t of
+                HeadVariable _ _ x -> case M.lookup compareString x subst of
+                  Nothing -> done
+                  Just next -> case next of
+                    HeadVariable _ _ _ -> root (remaining - 1) subst (x : path) next
+                    _ -> root (remaining - 1) subst path next
+                _ -> done
+      acyclic count subst active done pending =
+        if count <= 0
+          then exhausted
+          else case pending of
+            [] -> compareWork (count - 1) False subst S.empty dependents
+            (leaving, node) : rest ->
+              let i = headKey node
+                  next = count - 1
+                  children = case node of
+                    HeadVariable _ _ x -> case M.lookup compareString x subst of Just v -> [v]; Nothing -> []
+                    HeadConstructor _ _ _ args -> args
+               in if leaving
+                    then
+                      let complete = I.insert i done
+                          path = I.delete i active
+                       in seq complete (seq path (acyclic next subst path complete rest))
+                    else
+                      if I.member i done
+                        then acyclic next subst active done rest
+                        else
+                          if I.member i active
+                            then Right (HeadsApart next)
+                            else
+                              let path = I.insert i active
+                               in seq path (acyclic next subst path done (append (map (\x -> (False, x)) children) ((True, node) : rest)))
+      compareWork count binding bindings seen work =
+        if count <= 0
+          then exhausted
+          else case work of
+            [] ->
+              if binding
+                then acyclic (count - 1) bindings I.empty I.empty (map (\x -> (False, x)) (M.elems bindings))
+                else Right (HeadsAgree count)
+            (x, y) : rest -> do
+              (n, afterLeft, a) <- root (count - 1) bindings [] x
+              (next, subst, b) <- root n afterLeft [] y
+              let pair = (headKey a, headKey b)
+                  order = comparePair compareInt compareInt
+                  skip = compareWork next binding subst seen rest
+                  different = if binding then Right (HeadsApart next) else Right HeadsConflict
+                  bind name target =
+                    if binding
+                      then
+                        let updated = M.insert compareString name target subst
+                         in seq updated (compareWork next binding updated seen rest)
+                      else different
+              if headKey a == headKey b || S.member order pair seen
+                then skip
+                else
+                  if not (Kind.eqKind (headKind a) (headKind b))
+                    then different
+                    else case (a, b) of
+                      (HeadVariable _ _ u, HeadVariable _ _ v) -> if eqString u v then skip else bind u b
+                      (HeadVariable _ _ u, _) -> bind u b
+                      (_, HeadVariable _ _ v) -> bind v a
+                      (HeadConstructor _ _ c xs, HeadConstructor _ _ d ys) ->
+                        if eqString c d && length xs == length ys
+                          then
+                            let visited = S.insert order pair seen
+                             in seq visited (compareWork next binding subst visited (append (zip xs ys) rest))
+                          else different
+   in compareWork fuel True M.empty S.empty determinants
+
+checkFunDepConsistency ds deps instances =
+  if M.null deps
+    then Right ()
+    else do
+      let visit (seen, budget) inst =
+            let name = instanceClass inst
+             in case M.lookup compareString name deps of
+                  Nothing -> Right (seen, budget)
+                  Just rules -> do
+                    left <- numberedInstance (Just ds) True inst
+                    let prior = M.findWithDefault compareString [] name seen
+                        check right count (xs, ys) = do
+                          let pair i = (index left i, index right i)
+                          result <- compareHeads count (map pair xs) (map pair ys)
+                          case result of
+                            HeadsApart n -> Right n
+                            HeadsAgree n -> Right n
+                            HeadsConflict -> Left "functional dependencies conflict between instance declarations"
+                    remaining <- foldEither (\n right -> foldEither (check right) n rules) budget prior
+                    renamed <- numberedInstance (Just ds) False inst
+                    Right (M.insert compareString name (renamed : prior) seen, remaining)
+      foldEither visit (M.empty, headBudget) instances
+      Right ()
 
 -- Structural size and occurrence counts are total integer accumulations.
 -- Force each update so wide types do not leave a deferred arithmetic chain.

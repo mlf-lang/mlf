@@ -1099,7 +1099,18 @@ inferDeclarationGroup ::
   [TypeSynonymDecl] ->
   [SClassDecl] ->
   Either String ([DataDecl], [TypeSynonymDecl], [SClassDecl])
-inferDeclarationGroup checkedData checkedSyns checkedClasses ownData ownSyns ownClasses =
+inferDeclarationGroup = inferDeclarationGroupWith (\_ _ _ -> Right ())
+
+inferDeclarationGroupWith ::
+  (SClassDecl -> (String, SType) -> String -> Either String ()) ->
+  [DataDecl] ->
+  [TypeSynonymDecl] ->
+  [SClassDecl] ->
+  [DataDecl] ->
+  [TypeSynonymDecl] ->
+  [SClassDecl] ->
+  Either String ([DataDecl], [TypeSynonymDecl], [SClassDecl])
+inferDeclarationGroupWith onMethodError checkedData checkedSyns checkedClasses ownData ownSyns ownClasses =
   if null ownData && null ownSyns && null ownClasses
     then Right ([], [], [])
     else
@@ -1114,12 +1125,12 @@ inferDeclarationGroup checkedData checkedSyns checkedClasses ownData ownSyns own
           ownTyNodeByName =
             M.union
               compareString
-              (M.fromList compareString (map (\(nid, node) -> case node of { DeclData _ d -> (D.datatypeName d, nid); _ -> ("", nid) }) dataNodes))
-              (M.fromList compareString (map (\(nid, node) -> case node of { DeclSyn _ (TypeSynonymDecl name _ _) -> (name, nid); _ -> ("", nid) }) synNodes))
+              (M.fromList compareString (map (\(nid, node) -> case node of DeclData _ d -> (D.datatypeName d, nid); _ -> ("", nid)) dataNodes))
+              (M.fromList compareString (map (\(nid, node) -> case node of DeclSyn _ (TypeSynonymDecl name _ _) -> (name, nid); _ -> ("", nid)) synNodes))
           ownClassNodeByName =
             M.fromList
               compareString
-              (map (\(nid, node) -> case node of { DeclClass _ (SClassDecl name _ _ _) -> (name, nid); _ -> ("", nid) }) classNodes)
+              (map (\(nid, node) -> case node of DeclClass _ (SClassDecl name _ _ _) -> (name, nid); _ -> ("", nid)) classNodes)
           addTyEdges names =
             mapMaybe (\n -> M.lookup compareString n ownTyNodeByName) names
           addClsEdges names =
@@ -1230,23 +1241,27 @@ inferDeclarationGroup checkedData checkedSyns checkedClasses ownData ownSyns own
                                     Left err -> Left err
                                     Right st2 ->
                                       seq st2 (Right (st2, PendingSyn idx name pKinds resKind fullInferKind rhs' : pending))
-                        constrainClass (st, pending) (idx, SClassDecl name _ supers methods, pKinds, clsFullKind) =
+                        constrainClass (st, pending) (idx, c@(SClassDecl name _ supers methods), pKinds, clsFullKind) =
                           let classScope = M.fromList compareString pKinds
                               classParamNames = map fst pKinds
+                              failMethod method err =
+                                case onMethodError c method err of
+                                  Left override -> Left override
+                                  Right () -> Left err
                               checkSuper (curSt, revSupers) pred =
                                 case inferSPredicate sccTyEnv fallbackEnv sccClsEnv True False classScope pred (InferTypeState curSt M.empty) of
                                   Left err -> Left err
                                   Right (pred', InferTypeState nextSt _) -> Right (nextSt, pred' : revSupers)
-                              checkMethod (curSt, revMethods) (mname, mty) =
+                              checkMethod (curSt, revMethods) method@(mname, mty) =
                                 let freeExtra = withoutNames (freeSTypeNamesInOrder mty) classParamNames
                                  in case allocFreshNames freeExtra curSt of
                                       (extraKinds, curSt1) ->
                                         let mScope = M.union compareString (M.fromList compareString extraKinds) classScope
                                          in case inferSType sccTyEnv fallbackEnv sccClsEnv True QualMethodOnly False mScope mty (InferTypeState curSt1 M.empty) of
-                                              Left err -> Left err
+                                              Left err -> failMethod method err
                                               Right (mty', kMeth, its1) ->
                                                 case requireStarSType sccTyEnv fallbackEnv mty kMeth its1 of
-                                                  Left err -> Left err
+                                                  Left err -> failMethod method err
                                                   Right (InferTypeState curSt2 _) ->
                                                     Right (curSt2, (mname, mty') : revMethods)
                            in case foldM checkSuper (st, []) supers of
@@ -1343,8 +1358,17 @@ inferHeaderKinds ::
   [DataDecl] ->
   [SClassDecl] ->
   Either String ([DataDecl], [SClassDecl])
-inferHeaderKinds checkedData checkedClasses ownData ownClasses =
-  case inferDeclarationGroup checkedData [] checkedClasses ownData [] ownClasses of
+inferHeaderKinds = inferHeaderKindsWith (\_ _ _ -> Right ())
+
+inferHeaderKindsWith ::
+  (SClassDecl -> (String, SType) -> String -> Either String ()) ->
+  [DataDecl] ->
+  [SClassDecl] ->
+  [DataDecl] ->
+  [SClassDecl] ->
+  Either String ([DataDecl], [SClassDecl])
+inferHeaderKindsWith onMethodError checkedData checkedClasses ownData ownClasses =
+  case inferDeclarationGroupWith onMethodError checkedData [] checkedClasses ownData [] ownClasses of
     Left err -> Left err
     Right (ds, _, cs) -> Right (ds, cs)
 
@@ -1691,12 +1715,11 @@ inferExpressionAnnotations ds classParamKinds outerScope root =
     else
       let inferSig scope (SAnnotation existential ty) =
             if null existential
-              then
-                case inferSchemeKinds ds classParamKinds scope False ty of
-                  Left err -> Left err
-                  Right ty' ->
-                    let innerScope = extendTypeScope ds scope ty'
-                     in seq innerScope (Right (SAnnotation [] ty', innerScope))
+              then case inferSchemeKinds ds classParamKinds scope False ty of
+                Left err -> Left err
+                Right ty' ->
+                  let innerScope = extendTypeScope ds scope ty'
+                   in seq innerScope (Right (SAnnotation [] ty', innerScope))
               else Right (SAnnotation existential ty, scope)
           stepLetRec frames scope revDefs remaining body =
             case remaining of

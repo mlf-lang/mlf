@@ -273,7 +273,7 @@ separateCases = S.append
       (S.map crateRejection moduleRejections)
       (S.map checkSeparateTyping moduleTypings))
     [ pathCase
-    , ("crate metadata version rejection", expect "MLFCI-6" (Artifact.decodeInterface "7:MLFCI-9"))
+    , ("crate metadata version rejection", expect "MLFCI-7" (Artifact.decodeInterface "7:MLFCI-9"))
     , ("crate object binding schemes are independently checked", do
       checkedReceipts
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\nmain = printInt 42\n"))
