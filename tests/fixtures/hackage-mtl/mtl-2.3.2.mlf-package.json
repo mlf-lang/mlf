@@ -1,0 +1,45 @@
+{
+  "format": 1,
+  "name": "mtl",
+  "version": "2.3.2",
+  "source-syntax": "haskell2010",
+  "cpp-defines": {
+    "__MHS__": "1"
+  },
+  "dependencies": {
+    "mlf-base": {
+      "path": "../mlf-base"
+    },
+    "transformers": {
+      "path": "../transformers-0.6.3.0"
+    }
+  },
+  "library": {
+    "modules": {
+      "Control.Monad.Cont": "Control/Monad/Cont.hs",
+      "Control.Monad.Cont.Class": "Control/Monad/Cont/Class.hs",
+      "Control.Monad.Error.Class": "Control/Monad/Error/Class.hs",
+      "Control.Monad.Except": "Control/Monad/Except.hs",
+      "Control.Monad.Identity": "Control/Monad/Identity.hs",
+      "Control.Monad.RWS": "Control/Monad/RWS.hs",
+      "Control.Monad.RWS.Class": "Control/Monad/RWS/Class.hs",
+      "Control.Monad.RWS.CPS": "Control/Monad/RWS/CPS.hs",
+      "Control.Monad.RWS.Lazy": "Control/Monad/RWS/Lazy.hs",
+      "Control.Monad.RWS.Strict": "Control/Monad/RWS/Strict.hs",
+      "Control.Monad.Reader": "Control/Monad/Reader.hs",
+      "Control.Monad.Reader.Class": "Control/Monad/Reader/Class.hs",
+      "Control.Monad.State": "Control/Monad/State.hs",
+      "Control.Monad.State.Class": "Control/Monad/State/Class.hs",
+      "Control.Monad.State.Lazy": "Control/Monad/State/Lazy.hs",
+      "Control.Monad.State.Strict": "Control/Monad/State/Strict.hs",
+      "Control.Monad.Trans": "Control/Monad/Trans.hs",
+      "Control.Monad.Writer": "Control/Monad/Writer.hs",
+      "Control.Monad.Writer.Class": "Control/Monad/Writer/Class.hs",
+      "Control.Monad.Writer.CPS": "Control/Monad/Writer/CPS.hs",
+      "Control.Monad.Writer.Lazy": "Control/Monad/Writer/Lazy.hs",
+      "Control.Monad.Writer.Strict": "Control/Monad/Writer/Strict.hs",
+      "Control.Monad.Accum": "Control/Monad/Accum.hs",
+      "Control.Monad.Select": "Control/Monad/Select.hs"
+    }
+  }
+}

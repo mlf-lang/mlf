@@ -925,6 +925,7 @@
       "tools/shared/test_generated_string_pool.py",
       "tools/shared/test_guest_framework_controls.py",
       "tools/shared/test_guest_state_laws_controls.py",
+      "tools/shared/test_hackage_mtl_controls.py",
       "tools/shared/test_io_action_sharing_controls.py",
       "tools/shared/test_parameter_field_graph_controls.py",
       "tools/shared/test_perf_inference.py",

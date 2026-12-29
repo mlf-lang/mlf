@@ -1,0 +1,124 @@
+module Main where
+
+import Control.Applicative.Backwards (Backwards (..))
+import Control.Applicative.Lift (Lift (..), unLift)
+import qualified Control.Monad.Trans.Accum as A
+import qualified Control.Monad.Trans.Cont as C
+import qualified Control.Monad.Trans.Except as E
+import qualified Control.Monad.Trans.Identity as I
+import qualified Control.Monad.Trans.Maybe as M
+import qualified Control.Monad.Trans.RWS.CPS as RC
+import qualified Control.Monad.Trans.RWS.Lazy as RL
+import qualified Control.Monad.Trans.RWS.Strict as RS
+import qualified Control.Monad.Trans.Reader as R
+import qualified Control.Monad.Trans.Select as Q
+import qualified Control.Monad.Trans.State.Lazy as SL
+import qualified Control.Monad.Trans.State.Strict as SS
+import qualified Control.Monad.Trans.Writer.CPS as WC
+import qualified Control.Monad.Trans.Writer.Lazy as WL
+import qualified Control.Monad.Trans.Writer.Strict as WS
+import Data.Functor.Constant (Constant (..))
+import Data.Functor.Identity (Identity (..))
+import Data.Functor.Reverse (Reverse (..))
+
+identity :: I.IdentityT Identity Int
+identity = fmap (+ 2) (I.IdentityT (Identity 40))
+
+reader :: R.ReaderT Int Identity Int
+reader = do
+  here <- R.ask
+  inner <- R.local (+ 1) R.ask
+  pure (here + inner)
+
+lazyState :: SL.StateT Int Identity Int
+lazyState = do
+  n <- SL.get
+  SL.put (n + 4)
+  pure n
+
+strictState :: SS.StateT Int Identity Int
+strictState = SS.modify (* 3) >> SS.get
+
+lazyLog :: WL.WriterT String Identity Int
+lazyLog = WL.tell "l" >> WL.writer (1, "L")
+
+strictLog :: WS.WriterT String Identity Int
+strictLog = WS.tell "s" >> WS.writer (2, "S")
+
+cpsLog :: WC.WriterT String Identity Int
+cpsLog = WC.tell "c" >> WC.writer (3, "C")
+
+recover :: E.ExceptT String Identity Int
+recover = E.catchE (E.throwE "oops" >> pure 100) (\msg -> pure (length msg))
+
+absent :: M.MaybeT Identity Int
+absent = M.MaybeT (Identity Nothing) >> pure 100
+
+escape :: C.ContT Int Identity Int
+escape = C.callCC (\exit -> exit 20 >> pure 100)
+
+lazyRws :: RL.RWST Int String Int Identity Int
+lazyRws = do
+  n <- RL.ask
+  RL.modify (+ n)
+  RL.tell "L"
+  RL.get
+
+strictRws :: RS.RWST Int String Int Identity Int
+strictRws = do
+  n <- RS.ask
+  RS.modify (* n)
+  RS.tell "S"
+  RS.get
+
+cpsRws :: RC.RWST Int String Int Identity Int
+cpsRws = do
+  n <- RC.ask
+  RC.modify (+ n)
+  RC.tell "C"
+  RC.local (* 2) RC.ask
+
+history :: A.AccumT String Identity String
+history = A.add "b" >> A.look
+
+choose :: Q.SelectT Int Identity Int
+choose = Q.select (\score -> if score 3 > score 7 then 3 else 7)
+
+-- Reversing effects must not exchange the arguments to the function.
+backwards :: Backwards (WL.Writer String) Int
+backwards =
+  Backwards (WL.writer ((+ 1), "f")) <*> Backwards (WL.writer (8, "x"))
+
+lifted :: Lift Maybe Int
+lifted = Pure (* 2) <*> Other (Just 6)
+
+constant :: Constant String Int
+constant = fmap (+ 1) (Constant "fixed" :: Constant String Int)
+
+reversed :: Reverse [] Int
+reversed = Reverse [1, 2, 3]
+
+printRWS :: (Int, Int, String) -> IO ()
+printRWS (a, s, w) = putStrLn ("(" ++ show a ++ "," ++ show s ++ "," ++ show w ++ ")")
+
+main :: IO ()
+main = do
+  print (runIdentity (I.runIdentityT identity))
+  print (R.runReader reader 5)
+  print (SL.runState lazyState 2)
+  print (SS.runState strictState 2)
+  print (WL.runWriter lazyLog)
+  print (WS.runWriter strictLog)
+  print (WC.runWriter cpsLog)
+  print (E.runExcept recover)
+  print (runIdentity (M.runMaybeT absent))
+  print (C.runCont escape (+ 2))
+  printRWS (RL.runRWS lazyRws 3 4)
+  printRWS (RS.runRWS strictRws 3 4)
+  printRWS (RC.runRWS cpsRws 3 4)
+  print (A.runAccum history "a")
+  print (Q.runSelect choose (\x -> 10 - x))
+  print (WL.runWriter (forwards backwards))
+  print (unLift lifted)
+  putStrLn (getConstant constant)
+  print (foldr (:) [] reversed)

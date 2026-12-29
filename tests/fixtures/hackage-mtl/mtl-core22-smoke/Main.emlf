@@ -1,0 +1,108 @@
+module Main where
+
+import Control.Exception (IOException, ioeGetErrorString)
+import Control.Monad.Cont.Class (MonadCont (..), label, label_, liftCallCC)
+import Control.Monad.Error.Class (MonadError (..))
+import Control.Monad.IO.Class (MonadIO (..))
+import Control.Monad.Reader.Class (MonadReader (..))
+import Control.Monad.State.Class (MonadState (..), modify)
+import qualified Control.Monad.Trans.Cont as C
+import Control.Monad.Trans.Except (ExceptT, runExceptT)
+import Control.Monad.Trans.RWS.CPS (RWST, runRWST)
+import Control.Monad.Trans.Reader (ReaderT, runReaderT)
+import Control.Monad.Trans.State.Strict (StateT, runStateT)
+import Control.Monad.Trans.Writer.CPS (WriterT, runWriterT)
+import Control.Monad.Writer.Class (MonadWriter (..), censor)
+
+-- One program, two handlers. Only the outer StateT restores the initial state.
+attempt :: (MonadState Int m, MonadError String m) => m Int
+attempt = catchError (put 9 >> throwError "stop") (\_ -> get)
+
+keep :: ExceptT String (StateT Int IO) Int
+keep = attempt
+
+rollback :: StateT Int (ExceptT String IO) Int
+rollback = attempt
+
+-- listen sees only its subcomputation. pass and censor change separate suffixes.
+logActions :: (MonadWriter String m) => m String
+logActions = do
+  tell "a"
+  (_, heard) <- listen (tell "b")
+  pass (tell "c" >> pure ((), \w -> "[" ++ w ++ "]"))
+  censor (\w -> "<" ++ w ++ ">") (tell "d")
+  pure heard
+
+writerCase :: WriterT String IO String
+writerCase = logActions
+
+rwsCase :: RWST Int String Int IO String
+rwsCase = do
+  n <- ask
+  modify (+ n)
+  logActions
+
+type Escape a = ReaderT Int (C.ContT String IO) a
+
+escapes :: Escape String
+escapes = do
+  x <- callCC (\exit -> local (+ 1) (ask >>= exit) >> pure 0)
+  y <- liftCallCC C.callCC (\exit -> local (+ 2) (ask >>= exit) >> pure 0)
+  (again, n) <- label (0 :: Int)
+  if n == 0
+    then local (+ 100) (again 3)
+    else do
+      jump <- label_
+      line <- liftIO getLine
+      if line == "jump"
+        then local (+ 1000) jump
+        else do
+          restored <- ask
+          pure (show x ++ "/" ++ show y ++ "/" ++ show n ++ "/" ++ show restored ++ "/" ++ line)
+
+catchMessage :: IO String -> IO String
+catchMessage io = catchError io (\e -> pure (ioeGetErrorString (e :: IOException)))
+
+-- The list stores the constrained actions themselves. Each use instantiates
+-- the same elements in a different concrete stack.
+bump :: forall m. (MonadReader Int m, MonadState Int m) => m Int
+bump = do
+  n <- ask
+  modify (+ n)
+  get
+
+doubleBump :: forall m. (MonadReader Int m, MonadState Int m) => m Int
+doubleBump = local (* 2) bump
+
+effects :: [forall m. (MonadReader Int m, MonadState Int m) => m Int]
+effects = [bump, doubleBump]
+
+runEffects :: (MonadReader Int m, MonadState Int m) => m Int
+runEffects =
+  case effects of
+    [f, g] -> do
+      a <- f
+      b <- g
+      pure (a * 100 + b)
+    _ -> pure 0
+
+readerFirst :: ReaderT Int (StateT Int IO) Int
+readerFirst = runEffects
+
+stateFirst :: StateT Int (ReaderT Int IO) Int
+stateFirst = runEffects
+
+printRWS :: (String, Int, String) -> IO ()
+printRWS (a, s, w) = putStrLn ("(" ++ show a ++ "," ++ show s ++ "," ++ show w ++ ")")
+
+main :: IO ()
+main = do
+  runStateT (runExceptT keep) 4 >>= print
+  runExceptT (runStateT rollback 4) >>= print
+  runWriterT writerCase >>= print
+  runRWST rwsCase 3 4 >>= printRWS
+  C.runContT (runReaderT escapes 7) pure >>= putStrLn
+  catchMessage (throwError (userError "raised")) >>= putStrLn
+  catchMessage (ioError (userError "io")) >>= putStrLn
+  runStateT (runReaderT readerFirst 3) 1 >>= print
+  runReaderT (runStateT stateFirst 2) 5 >>= print
