@@ -1787,7 +1787,8 @@ cachedCheckedResultStep ::
   (String -> IO Bool) ->
   (String -> BuildStep ()) ->
   BuildStep J.Json
-cachedCheckedResultStep = cachedCheckedResultUsingStep False (ioReturn ())
+cachedCheckedResultStep b kind inputs validate =
+  cachedCheckedResultUsingStep False (ioReturn ()) (checkActionHit b inputs validate) b kind inputs validate
 
 cachedCheckedResultStrictStep ::
   Builder ->
@@ -1798,18 +1799,19 @@ cachedCheckedResultStrictStep ::
   (String -> BuildStep ()) ->
   BuildStep J.Json
 cachedCheckedResultStrictStep b kind inputs beforeLockCheck validate action =
-  cachedCheckedResultUsingStep True beforeLockCheck b kind inputs validate action
+  cachedCheckedResultUsingStep True beforeLockCheck (checkActionHit b inputs validate) b kind inputs validate action
 
 cachedCheckedResultUsingStep ::
   Bool ->
   IO () ->
+  (String -> String -> IO Bool) ->
   Builder ->
   String ->
   J.Json ->
   (String -> IO Bool) ->
   (String -> BuildStep ()) ->
   BuildStep J.Json
-cachedCheckedResultUsingStep reverifyAfterBuild beforeLockCheck b kind inputs validate action =
+cachedCheckedResultUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind inputs validate action =
   StepIO
     ( do
         key <- fingerprint b (obj2 "kind" (J.str kind) "inputs" inputs)
@@ -1819,7 +1821,7 @@ cachedCheckedResultUsingStep reverifyAfterBuild beforeLockCheck b kind inputs va
           ( StepLock
               lockPath
               destination
-              (ioReturn (cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs validate action key destination lockPath))
+              (ioReturn (cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind inputs validate action key destination lockPath))
           )
     )
 
@@ -1854,11 +1856,21 @@ cachedWhileLockedStep ::
   String ->
   String ->
   BuildStep J.Json
-cachedWhileLockedStep = cachedWhileLockedUsingStep False (ioReturn ())
+cachedWhileLockedStep b kind inputs validate =
+  cachedWhileLockedUsingStep False (ioReturn ()) (checkActionHit b inputs validate) b kind inputs validate
+
+checkActionHit b inputs validate key destination = do
+  ownValid <- cachedCacheValid b destination key
+  matched <-
+    if ownValid && directInputsFor b inputs
+      then validDirectStamp b inputs destination
+      else ioReturn ownValid
+  if matched then validate destination else ioReturn False
 
 cachedWhileLockedUsingStep ::
   Bool ->
   IO () ->
+  (String -> String -> IO Bool) ->
   Builder ->
   String ->
   J.Json ->
@@ -1868,17 +1880,12 @@ cachedWhileLockedUsingStep ::
   String ->
   String ->
   BuildStep J.Json
-cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs validate action key destination lockPath =
+cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind inputs validate action key destination lockPath =
   StepIO
     ( do
         if reverifyAfterBuild then evictCachePrefix b destination else ioReturn ()
         beforeLockCheck
-        ownValid <- cachedCacheValid b destination key
-        matched <-
-          if ownValid && directInputsFor b inputs
-            then validDirectStamp b inputs destination
-            else ioReturn ownValid
-        reusable <- if matched then validate destination else ioReturn False
+        reusable <- checkHit key destination
         if reusable
           then ioReturn (finishCachedStep b kind key destination lockPath True)
           else do
@@ -3150,8 +3157,11 @@ moduleCrate (ModuleSupply (Graph.Installed name _ _ _ _) _ _) = name
 
 installedMode options = eqString (J.getText "link-mode" "" options) "installed"
 
-requireModuleFiles proof = do
-  current <- validDependencyFiles proof
+-- In one plan the same checked pairs enter many library inventories.
+-- Reuse byte comparisons within the plan. Before handing the program to
+-- the caller we verify the complete inventory again with an empty cache.
+requireScheduledFiles b proof = do
+  current <- cachedValidDependencyFiles b proof
   O.require current "checked module inputs changed during native compilation"
 
 moduleRoot (ModuleResult dir supplies _) = case S.reverse supplies of
@@ -3177,7 +3187,7 @@ moduleLibrary b prior result@(ModuleResult _ supplies (ModuleSurface _ hasValues
   -- request an empty native factory or suppress a failed compilation.
   if S.not hasValues
     then do
-      requireModuleFiles proof
+      requireScheduledFiles b proof
       ioReturn (missingNative owner "native crate has no value exports")
     else do
       digest <- fingerprint b (J.str plan)
@@ -3188,7 +3198,7 @@ moduleLibrary b prior result@(ModuleResult _ supplies (ModuleSurface _ hasValues
       hint <- installedProductHint b codegen rows inputs
       library <- runBuildStepSerial b
         (buildLibraryStep (Just (plan,hint)) True Nothing b metadata inputs J.Null J.Null J.Null)
-      requireModuleFiles proof
+      requireScheduledFiles b proof
       rememberInstalledProduct hint library
       let row = J.get "installed" library
           address item = (modulePath item,moduleCrate item)
@@ -3226,7 +3236,9 @@ moduleBindings prior result@(ModuleResult _ supplies (ModuleSurface surfaces _))
                       ("factories",J.Array (S.map choice rows))]
   ioReturn (root,rows,context)
 
-moduleProgram b pkg name target prior result@(ModuleResult dir supplies _) = do
+moduleProgram = moduleProgramUsing False
+
+moduleProgramUsing managed b pkg name target prior result@(ModuleResult dir supplies _) = do
   (root,rows,context) <- moduleBindings prior result
   let owner = moduleCrate root
       proof = moduleCheckedFiles supplies
@@ -3235,11 +3247,11 @@ moduleProgram b pkg name target prior result@(ModuleResult dir supplies _) = do
   emission <- runBuildStepSerial b
     (emitProgramStep (Just (moduleLinkPlan supplies,proof,context)) b owner dir
       (digest metadata) (digest (Artifact.objectPath metadata)) (Just rows))
-  requireModuleFiles proof
+  requireScheduledFiles b proof
   let emitted = artifactPath emission
   object <- runBuildStepSerial b (nativeObjectStep (Just owner) b emitted J.empty)
-  runtime <- runtimeObjectWithPgo b J.empty
-  linked <- linkPackageResult b (artifactPath object) runtime emitted J.empty
+  runtime <- runtimeObjectUsing managed b J.empty
+  linked <- linkPackageResult b (artifactPath object) (artifactPath runtime) emitted J.empty
   runBuildStepSerial b (assembleStep (Just proof) b pkg name target dir emitted (artifactPath linked) J.empty)
 
 -- Keep the compiler's checked Prelude with the installation it supplied.
@@ -3255,8 +3267,14 @@ moduleBuiltinWith install witness b = do
   ci <- ioBind (install prefix) (S.either O.fatal ioReturn)
   meta <- fileDigest ci
   body <- fileDigest (Artifact.objectPath ci)
-  let files = ModuleSupply (Graph.Installed Artifact.builtinCrateIdentity ci meta [] Nothing) body Nothing
-  ioReturn (ModuleBuiltin files witness)
+  let row = Graph.Installed Artifact.builtinCrateIdentity ci meta [] Nothing
+  admission <- if installedMode (config b)
+    then do
+      budget <- S.either O.fatal ioReturn (AT.start Bytes.defaultLimits 268435456)
+      proof <- Graph.admitModulePrelude budget witness row body
+      S.either O.fatal (\value -> ioReturn (Just value)) proof
+    else ioReturn Nothing
+  ioReturn (ModuleBuiltin (ModuleSupply row body admission) witness)
 
 -- A PLAN-2 read checks only interfaces. Reopen the object inventory from
 -- the scheduler's locations, including the legacy builtin pair.
@@ -3264,16 +3282,28 @@ moduleObjects witness supplies names verifyReport remember = do
   let bind (ModuleSupply item@(Graph.Installed pkg path _ _ _) co prior) =
         let file = if eqString pkg Artifact.builtinCrateIdentity then Nothing else Just (Artifact.objectPath path)
          in (item,file,S.mapOptional (\proof -> (proof,co)) prior)
-      verify (ModuleSupply (Graph.Installed pkg path _ _ _) co _,(provider,_)) = do
+      earlier (ModuleSupply item@(Graph.Installed _ path _ _ _) digest prior) = case prior of
+        Just proof -> ioReturn (item,Artifact.objectPath path,digest,proof)
+        Nothing -> O.fatal "missing checked module snapshot"
+      verify (ModuleSupply (Graph.Installed pkg path _ _ _) co prior,(provider,_)) = do
         let iface = Graph.interface provider
             file = Artifact.objectPath path
         if eqString pkg Artifact.builtinCrateIdentity
-          then do
-            result <- Artifact.readPinnedObjectWithInterfaces [] file co iface
-            ioReturn (S.either (\_ -> False) (\_ -> True) result)
+          then case prior of
+            Just _ -> ioReturn True
+            Nothing -> do
+              result <- Artifact.readPinnedObjectWithInterfaces [] file co iface
+              ioReturn (S.either (\_ -> False) (\_ -> True) result)
           else ioReturn (eqString (Artifact.crateObjectFingerprint iface) co)
   budget <- S.either O.fatal ioReturn (AT.start Bytes.defaultLimits 268435456)
-  loaded <- Graph.loadModuleObjects budget witness (S.map bind supplies)
+  loaded <- case supplies of
+    ModuleSupply _ _ (Just _) : _ -> case S.reverse supplies of
+      ModuleSupply root _ Nothing : rest -> do
+        rows <- S.mapM earlier (S.reverse rest)
+        let Graph.Installed _ path _ _ _ = root
+        Graph.loadModuleRoot budget witness rows root (Artifact.objectPath path)
+      _ -> O.fatal "expected an unchecked module root"
+    _ -> Graph.loadModuleObjects budget witness (S.map bind supplies)
   case loaded of
     Left _ -> ioReturn False
     Right providers -> case S.reverse providers of
@@ -3368,13 +3398,12 @@ moduleSourceCheck items =
 -- mutable files nor the compiler output can supply that expectation.
 validateModuleCrate ::
   (() -> Maybe Builtin.PreparedPrelude) -> String -> [String] -> J.Json -> Bool -> String -> (String -> J.Json -> [ModuleSupply]) ->
-  String -> ((String,J.Json,J.Json,Graph.ModuleAdmission,ModuleSurface) -> IO ()) -> String -> IO Bool
-validateModuleCrate witness identity names inputs disabled request inventory cache remember dir = do
+  String -> ((String,J.Json,J.Json,Graph.ModuleAdmission,ModuleSurface) -> IO ()) -> String -> J.Json -> IO Bool
+validateModuleCrate witness identity names inputs disabled request inventory cache remember dir stamp = do
   let expected = O.words "unit.mlfci unit.mlfco unit.pin"
       required = if disabled then expected else "unit.queries" : expected
-  stamp <- readProofJson (dir ++ "/artifact.json")
   case stamp of
-    Just value@(J.Object _) -> case J.get "files" value of
+    value@(J.Object _) -> case J.get "files" value of
       files@(J.Object pairs) ->
         if J.equal inputs (J.get "inputs" value) && S.length pairs == S.length required &&
            S.all (\key -> validDigest (J.get key files)) required
@@ -3454,8 +3483,33 @@ checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules
         -- Retain the checked snapshot across the cache unlock. The path
         -- alone cannot identify the report of this invocation.
         saved <- stToIO (newSTArray 1 Nothing)
-        let validate = validateModuleCrate witness identity names inputs disabled request inventory (cacheDirectory b)
+        let qualify = validateModuleCrate witness identity names inputs disabled request inventory (cacheDirectory b)
               (\validated -> stToIO (writeSTArray saved 0 (Just validated)))
+            validate dir = do
+              stamp <- readProofJson (dir ++ "/artifact.json")
+              S.maybe (ioReturn False) (qualify dir) stamp
+            -- Check the raw bytes of the expected text files before decoding
+            -- either one. The graph reader checks both binary images during
+            -- admission. Only a fully qualified stamp seeds this schedule.
+            hit key dir = do
+              stamp <- readProofJson (dir ++ "/artifact.json")
+              case stamp of
+                Just value@(J.Object _) ->
+                  if J.equal (J.get "key" value) (J.str key)
+                    then case J.get "files" value of
+                      files@(J.Object _) -> do
+                        let texts = if disabled then ["unit.pin"] else ["unit.pin","unit.queries"]
+                            expected name = (dir ++ ("/" ++ name),J.get name files)
+                            exists name = fileExists (dir ++ ("/" ++ name))
+                        present <- S.mapM exists ["unit.mlfci","unit.mlfco"]
+                        matched <- validDependencyFiles (J.Object (S.map expected texts))
+                        if S.not (S.and present && matched) then ioReturn False else do
+                          ok <- qualify dir value
+                          if ok then seedArtifactCache b dir value else ioReturn ()
+                          ioReturn ok
+                      _ -> ioReturn False
+                    else ioReturn False
+                _ -> ioReturn False
             produce work = StepIO (do
               O.mkdir path
               _ <- stagePreparedSources path prepared
@@ -3471,7 +3525,7 @@ checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules
                     ioReturn (StepUnlock (prefix ++ ".lock") (ioReturn (StepDone ())))
               ioReturn (bindStep (runCompilerCommandStep b (M.packageRoot pkg) args (work ++ "/unit.pin"))
                 (\() -> ioReturn (StepLock (prefix ++ ".lock") "" takePair))))
-            action = cachedCheckedResultStrictStep b "checked-modules" inputs (moduleSourceCheck prepared) validate produce
+            action = cachedCheckedResultUsingStep True (moduleSourceCheck prepared) hit b "checked-modules" inputs validate produce
         ioReturn (bindStep action (\result -> do
           let dir = J.getText "artifact" "" result
               hit = J.getBool "cached" False result
@@ -3491,6 +3545,215 @@ checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules
   -- execution and receipt validation for edits sharing the same output.
   -- Only the child takes P then Q while it runs. Take P again for transfer.
   runBuildStepSerial b (StepLock keyLock path run)
+
+-- A target receipt is local to the explicitly selected private store. The
+-- ordinary action cache contains products, never the authority to skip an
+-- admission. A different path (even an alias) is a different request.
+data TargetReceipt = TargetReceipt String String
+
+optionalCheck :: forall a. IO a -> IO (Maybe a)
+optionalCheck action = do
+  result <- O.catchAnyFatal action
+  case result of
+    Right value -> ioReturn (Just value)
+    Left _ -> ioReturn Nothing
+
+targetStore b = do
+  root <- getEnv "MLF_CHECKED_STORE"
+  let local = S.not (eqString root "" || Host.hasNul root 0 || S.any M.isRelease (M.packages (graph b)))
+  if S.not local then ioReturn Nothing else optionalCheck (do
+    disabled <- nonIncrementalCrateMode b
+    profile <- getEnv "MLF_CRATE_PROFILE"
+    libs <- getEnv "MLF_RUNTIME_LIBS_DIR"
+    active <- hasRuntimeLibsActive b
+    O.require (S.not (disabled || active || J.has "windows" (tools b)) &&
+      eqString profile "" && eqString libs "" && S.null (J.items (J.getObject "native-pgo" (config b))))
+      "ineligible target receipt"
+    kind <- OutputTransaction.pathKind root
+    case kind of
+      Right "directory" -> ioReturn ()
+      _ -> O.fatal "no private target store"
+    actual <- canonicalPath root
+    let apart path = S.not (O.starts (path ++ "/") (root ++ "/") || O.starts (root ++ "/") (path ++ "/"))
+    O.require (eqString root actual && O.isPosixAbsolute root && S.not (eqString root "/") &&
+      S.all apart [cacheDirectory b,directory b,J.getText "build-directory" (directory b) (config b)])
+      "target store overlaps a build directory"
+    ioReturn root)
+
+targetReceiptLimit :: Int
+targetReceiptLimit = 8388608
+
+targetReceipt b root request = do
+  key <- fingerprint b (info [("request",request),("root",J.str root),("schema",J.str "installed-target-v1")])
+  ioReturn (TargetReceipt (root ++ ("/target-v1-" ++ key)) key)
+
+-- The only control record is a bounded ASCII digest under the private
+-- root. Install the independently named payload before committing its pin.
+-- A torn write or interleaved reader can only see the old complete receipt,
+-- the new complete receipt or a miss. Never use a path from a public stamp.
+readTargetBytes path cap = do
+  paths <- OutputTransaction.plainOrAbsent path >>= Pair.need
+  O.require (S.not (S.null paths)) "no target receipt"
+  (err,bytes) <- readByteFileOrError path cap
+  O.require (eqString err "") "cannot read target receipt"
+  ioReturn bytes
+
+-- The pin detects a torn update before parsing. Check the structure
+-- independently before using the ordinary report accessors, which assume
+-- well-typed, compiler-generated rows.
+validTargetPayload doc =
+  let object value = case value of J.Object _ -> True; _ -> False
+      text value = case value of J.String _ -> True; _ -> False
+      fields names row = S.all (\k -> text (J.get k row)) names
+      hashes value = object value && S.all (S.compose validDigest S.snd) (J.items value)
+      inventory = J.get "inventory" doc
+      result = J.get "result" doc
+      report = J.get "report" doc
+      products = J.get "products" inventory
+      directory = artifactPath result
+      key = J.get "key" result
+      build row = validDigest (J.get "key" row) && J.equal (J.get "cached" row) (J.Boolean True)
+        && fields ["kind"] row && J.has (J.getText "key" "" row) products
+      row name entry = case name of
+        "builds" -> build entry
+        "module_checks" -> fields ["artifact","crate"] entry &&
+          J.equal (J.get "objects_verified" entry) (J.Boolean True)
+        "dependency_modes" -> fields ["dependency","mode","reason","stage"] entry &&
+          S.elem eqString (J.getText "mode" "" entry) ["native","ir","source","unused"]
+        "codegen" -> S.all (\k -> S.not (J.has k entry) || text (J.get k entry))
+          ["native_report","emission_path","metadata"] &&
+          (S.not (J.has "queries" entry) || (object (J.get "queries" entry) && J.equal (J.get "outer_cached" (J.get "queries" entry)) (J.Boolean True)))
+        "object_producers" -> fields ["emission_path"] entry
+        "native_inputs" -> hashes (J.get "libraries" entry) && hashes (J.get "headers" entry)
+        "runtime_header_bindings" -> True
+        _ -> False
+      section (name,values) = case values of
+        J.Array rows -> S.all (\entry -> object entry && row name entry) rows
+        _ -> False
+   in object inventory && object products && object result && object report &&
+      S.all (S.compose hashes S.snd) (J.items products) &&
+      fields ["artifact","binary","receipt","kind"] result && validDigest key &&
+      J.equal (J.get "binary" result) (J.str (directory ++ "/program")) &&
+      J.equal (J.get "receipt" result) (J.str (directory ++ "/artifact.json")) &&
+      hashes (J.get "files" result) && build result &&
+      J.equal (J.get "commands" report) (J.Array []) && S.all section (J.items report) &&
+      S.all (\k -> S.not (S.null (J.values (J.getOr k (J.Array []) report)))) ["module_checks","builds"] &&
+      S.eqList eqString (S.sortBy compareString (M.keys products))
+        (S.sortBy compareString (S.map (J.getText "key" "") (J.values (J.get "builds" report))))
+
+readTargetReceipt (TargetReceipt path key) = do
+  raw <- readTargetBytes path 64
+  pin <- Bytes.strictUtf8 64 raw >>= Pair.need
+  O.require (validDigest (J.str pin)) "invalid private target pin"
+  bytes <- readTargetBytes (path ++ ("." ++ pin)) targetReceiptLimit
+  actual <- byteArrayDigest bytes
+  O.require (eqString pin actual) "changed private target record"
+  body <- Bytes.strictUtf8 targetReceiptLimit bytes >>= Pair.need
+  doc <- Pair.need (J.parse body)
+  case doc of
+    J.Object _ -> O.require (J.equal (J.get "request" doc) (J.str key)) "different target request"
+    _ -> O.fatal "invalid target receipt"
+  O.require (validTargetPayload doc) "invalid private target report"
+  ioReturn doc
+
+publishTargetReceipt (TargetReceipt path key) doc = do
+  let body = J.render (J.set "request" (J.str key) doc) ++ "\n"
+  O.require (stringUtf8Length body <= targetReceiptLimit) "target receipt too large"
+  bytes <- byteArrayFromString body
+  digest <- byteArrayDigest bytes
+  pin <- byteArrayFromString digest
+  let commit tmp file dataBytes = do
+        Storage.writeRaw tmp dataBytes >>= Pair.need
+        staged <- readTargetBytes tmp targetReceiptLimit
+        same <- Storage.sameBytes dataBytes staged
+        O.require same "changed private target staging file"
+        _ <- OutputTransaction.plainOrAbsent file >>= Pair.need
+        OutputTransaction.replace tmp file
+  OutputTransaction.scratch (path ++ ".new-") (\dir -> do
+    commit (dir ++ "/payload") (path ++ ("." ++ digest)) bytes
+    commit (dir ++ "/pin") path pin)
+
+-- Read only receipt rows already captured by finishCachedStep while the
+-- action lock was held. Never promote a stamp read back from the public cache.
+targetProducts b (ModuleBuiltin supplied _) report = do
+  cache <- case cacheSlot b of
+    Nothing -> ioReturn Nothing
+    Just slot -> stToIO (readSTArray slot 0)
+  let row entry = do
+        let key = J.getText "key" "" entry
+            path = cacheDirectory b ++ ("/" ++ (key ++ "/artifact.json"))
+            saved = case cache of
+              Just (ScheduleCache _ stamps _ _ _ _ _) -> Map.lookup compareString path stamps
+              Nothing -> Nothing
+        case saved of
+          Nothing -> O.fatal "missing checked action stamp"
+          Just stamp -> do
+            O.require (J.equal (J.get "key" stamp) (J.str key)) "different action stamp"
+            -- CPP can observe more than the raw source bytes. Always run
+            -- its normal preparation and verification on the next build.
+            if J.equal (J.get "kind" entry) (J.str "checked-modules")
+              then do
+                let sources = J.get "sources" (J.get "inputs" stamp)
+                O.require (S.all (\(_,src) -> S.not (J.has "cpp" src)) (J.items sources))
+                  "preprocessed target requires source preparation"
+              else ioReturn ()
+            hash <- ioBind (byteArrayFromString (J.render stamp ++ "\n")) byteArrayDigest
+            ioReturn (key,J.set "artifact.json" (J.str hash) (J.get "files" stamp))
+  products <- S.mapM row (J.values (J.get "builds" report))
+  ioReturn (obj2 "builtin" (moduleCheckedFiles [supplied]) "products" (J.Object products))
+
+-- A hit re-hashes every named product, including queries and reports. No
+-- path in a public stamp is used to discover this inventory. Reject added
+-- entries as well as missing files, nonregular leaves and directory aliases.
+verifyTargetProducts b inventory result = do
+  -- No digest from the producer's schedule can satisfy this pass.
+  -- Reuse reads within the pass for the final action's closure check.
+  fresh <- isolateBuffered b (directory b)
+  let verify path = do
+        paths <- OutputTransaction.plainOrAbsent path >>= Pair.need
+        if S.null paths then ioReturn Nothing else cachedFileDigestMaybe fresh path
+      check (key,files) = do
+        O.require (validDigest (J.str key)) "invalid target product"
+        let path = cacheDirectory b ++ ("/" ++ key)
+        actual <- canonicalPath path
+        O.require (eqString path actual) "different target product path"
+        names <- O.entries path
+        O.require (S.eqList eqString names (S.sortBy compareString (M.keys files))) "changed product inventory"
+        valid <- validFilesWith verify path files
+        O.require valid "changed target product"
+  valid <- validDependencyFilesWith verify (J.get "builtin" inventory)
+  O.require valid "changed target builtin"
+  let products = J.get "products" inventory
+      key = J.getText "key" "" result
+  O.require (validDigest (J.str key) && J.has key products &&
+    eqString (artifactPath result) (cacheDirectory b ++ ("/" ++ key))) "different target artifact"
+  S.mapM_ check (J.items products)
+  accepted <- cachedValidActionResult fresh result
+  O.require accepted "changed target artifact"
+
+-- A warm report records work performed by this invocation. Do not replay
+-- compiler commands, transient paths or query counts from the producer.
+targetHit report result =
+  let cached row = J.set "cached" (J.Boolean True) row
+      omit names row = J.Object (S.filter (\(k,_) -> S.not (S.elem eqString k names)) (J.items row))
+      rows key use doc = if J.has key doc
+        then J.set key (J.Array (S.map use (J.values (J.get key doc)))) doc
+        else doc
+      checked row = J.set "status" (J.str "outer-hit") (omit ["report"] row)
+      producer row = cached (omit ["emitted_path"] row)
+      generated row =
+        if J.has "queries" row
+          then
+            let queries = S.foldl (\doc key -> J.set key (J.Boolean True) doc)
+                  (J.get "queries" row) ["input_reused","optimized_reused","outer_cached"]
+             in J.set "queries" (J.set "cache_source" (J.str "emission-artifact") queries) row
+          else producer row
+      retained = J.Object (S.filter (\(key,_) -> S.elem eqString key
+        (O.words "builds module_checks codegen object_producers native_inputs runtime_header_bindings dependency_modes"))
+        (J.items report))
+      warm = rows "builds" cached (rows "module_checks" checked
+        (rows "codegen" generated (rows "object_producers" producer retained)))
+   in obj2 "report" (J.set "commands" (J.Array []) warm) "result" (rows "builds" cached (cached result))
 
 nonIncrementalCrateMode :: Builder -> IO Bool
 nonIncrementalCrateMode b =
@@ -4081,15 +4344,25 @@ runtimeObjectWithPgoResultStep b profile =
 runtimeObjectWithPgoResult :: Builder -> J.Json -> IO J.Json
 -- Relative basename makes internal C function profile names independent of
 -- the build directory. Ordinary builds retain their original invocation.
-runtimeObjectWithPgoResult b profile =
-  do
+runtimeObjectWithPgoResult = runtimeObjectUsing False
+
+sourceRuntimeFlags b =
     let system = J.getText "system" "" (tools b)
-    let machine = J.getText "machine" "" (tools b)
-    let allFlags = J.getStrings "flags" (J.get "gmp" (tools b))
-    let cflags =
-          S.append
+        machine = J.getText "machine" "" (tools b)
+        allFlags = J.getStrings "flags" (J.get "gmp" (tools b))
+     in S.append
             (S.filter (\f -> (O.starts "-I" f || O.starts "-D" f)) allFlags)
             (S.append (objectFlags b) (RuntimeLibs.linuxRuntimeFlags system machine))
+
+targetHeaders b = do
+  let flags = S.append (O.words "-O2 -std=c11") (sourceRuntimeFlags b)
+  OutputTransaction.scratch (directory b ++ "/target-headers-") (\dir ->
+    RuntimeLibs.probeSingleDepBindings dir (clang b) (J.getText "runtime-path" "" (tools b)) flags)
+
+runtimeObjectUsing managed b profile =
+  do
+    let cflags = sourceRuntimeFlags b
+    let allFlags = J.getStrings "flags" (J.get "gmp" (tools b))
     let inputs =
           info
             ( S.append
@@ -4142,7 +4415,9 @@ runtimeObjectWithPgoResult b profile =
               hasSibling <- fileExists (O.join siblingLibs RuntimeLibs.manifestName)
               ioReturn (if hasSibling then (siblingLibs, False) else ("", False))
     if profiled || eqString resolvedLibs ""
-      then compileFresh
+      then if managed
+        then runtimeWithHeaders b (directory b ++ "/runtime-libs-probe") runtime options nativeInputs
+        else compileFresh
       else do
         let system = J.getText "system" "" (tools b)
             machine = J.getText "machine" "" (tools b)
@@ -4251,64 +4526,69 @@ runtimeObjectWithPgoResult b profile =
                         ++ (reason ++ "); falling back to source compile\n")
                     )
                 else ioReturn ()
-              O.mkdir probeDir
-              resolvedProbe <- canonicalPath probeDir
-              preDeps <-
-                RuntimeLibs.withExclusiveDir
-                  (resolvedProbe ++ ".lock")
-                  (O.join resolvedProbe ".mlf-runtime-fallback-")
-                  ( \workDir ->
-                      RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options
-                  )
-              record b "runtime_header_bindings" (J.Object [("bindings", preDeps)])
-              let fallbackInputs = J.set "runtime-header-bindings" preDeps nativeInputs
-                  validateFallback dest =
-                    do
-                      objOk <- fileExists (dest ++ "/runtime.o")
-                      corePresent <- fileExists (dest ++ ("/" ++ RuntimeLibs.coreArchiveName))
-                      sysPresent <- fileExists (dest ++ ("/" ++ RuntimeLibs.sysArchiveName))
-                      stampParsed <- readProofJson (dest ++ "/artifact.json")
-                      let stampExact =
-                            case stampParsed of
-                              Just stamp ->
-                                case J.get "files" stamp of
-                                  J.Object rows -> S.eqList eqString (S.map S.fst rows) ["runtime.o"]
-                                  _ -> False
-                              Nothing -> False
-                      ioReturn (objOk && (S.not corePresent && (S.not sysPresent && stampExact)))
-              cachedCheckedResult
-                b
-                "runtime object"
-                fallbackInputs
-                validateFallback
-                ( \work ->
-                    do
-                      let depFile = work ++ "/runtime.d"
-                      ignored <-
-                        capture
-                          b
-                          work
-                          ( S.append
-                              (clang b : options)
-                              (S.append ["-MD", "-MT", "runtime.o", "-MF", depFile, "-c", runtime, "-o", work ++ "/runtime.o"] [])
-                          )
-                          ""
-                          ""
-                      present <- fileExists (work ++ "/runtime.o")
-                      O.require present "C compiler did not produce runtime object"
-                      actualDeps <- RuntimeLibs.depBindingsFromFile work depFile
-                      O.remove depFile
-                      postDeps <-
-                        RuntimeLibs.withExclusiveDir
-                          (resolvedProbe ++ ".lock")
-                          (O.join resolvedProbe ".mlf-runtime-fallback-post-")
-                          ( \workDir ->
-                              RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options
-                          )
-                      O.require
-                        (J.equal preDeps actualDeps && J.equal preDeps postDeps)
-                        "runtime headers changed during fallback compile"
-                )
+              runtimeWithHeaders b probeDir runtime options nativeInputs
+
+-- Managed targets and the source fallback of a runtime archive both
+-- require actual header discovery, including changes in search order.
+runtimeWithHeaders b probeDir runtime options nativeInputs = do
+  O.mkdir probeDir
+  resolvedProbe <- canonicalPath probeDir
+  preDeps <-
+    RuntimeLibs.withExclusiveDir
+      (resolvedProbe ++ ".lock")
+      (O.join resolvedProbe ".mlf-runtime-fallback-")
+      ( \workDir ->
+          RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options
+      )
+  record b "runtime_header_bindings" (J.Object [("bindings", preDeps)])
+  let fallbackInputs = J.set "runtime-header-bindings" preDeps nativeInputs
+      validateFallback dest =
+        do
+          objOk <- fileExists (dest ++ "/runtime.o")
+          corePresent <- fileExists (dest ++ ("/" ++ RuntimeLibs.coreArchiveName))
+          sysPresent <- fileExists (dest ++ ("/" ++ RuntimeLibs.sysArchiveName))
+          stampParsed <- readProofJson (dest ++ "/artifact.json")
+          let stampExact =
+                case stampParsed of
+                  Just stamp ->
+                    case J.get "files" stamp of
+                      J.Object rows -> S.eqList eqString (S.map S.fst rows) ["runtime.o"]
+                      _ -> False
+                  Nothing -> False
+          ioReturn (objOk && (S.not corePresent && (S.not sysPresent && stampExact)))
+  cachedCheckedResult
+    b
+    "runtime object"
+    fallbackInputs
+    validateFallback
+    ( \work ->
+        do
+          let depFile = work ++ "/runtime.d"
+          ignored <-
+            capture
+              b
+              work
+              ( S.append
+                  (clang b : options)
+                  (S.append ["-MD", "-MT", "runtime.o", "-MF", depFile, "-c", runtime, "-o", work ++ "/runtime.o"] [])
+              )
+              ""
+              ""
+          present <- fileExists (work ++ "/runtime.o")
+          O.require present "C compiler did not produce runtime object"
+          actualDeps <- RuntimeLibs.depBindingsFromFile work depFile
+          O.remove depFile
+          postDeps <-
+            RuntimeLibs.withExclusiveDir
+              (resolvedProbe ++ ".lock")
+              (O.join resolvedProbe ".mlf-runtime-fallback-post-")
+              ( \workDir ->
+                  RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options
+              )
+          O.require
+            (J.equal preDeps actualDeps && J.equal preDeps postDeps)
+            "runtime headers changed during fallback compile"
+    )
 
 codegenDirectory :: Builder -> String -> IO String
 codegenDirectory b targetIdentity = do
@@ -4688,7 +4968,7 @@ buildLibraryStep installed strict retained b metadata inputs providers providers
               Nothing -> strictValidNativeArtifact b key inputs identity
               Just _ -> strictNativeUsing capture b key inputs identity
             beforeLockCheck = case installed of
-              Just _ -> requireModuleFiles closure
+              Just _ -> requireScheduledFiles b closure
               Nothing -> if strict then verifyFreshNativeInputs b metadata inputs else ioReturn ()
             request scratch work = case installed of
               Nothing -> libraryRequestOptionsIn scratch work identity closure providers unfoldingTables
@@ -5465,7 +5745,7 @@ validInstalledProgram b direct inputs rows proof dir = do
           && J.equal saved inventory
           && J.equal (J.get "objects" report) (programObjects inventory)
           && (S.not direct || J.equal (J.get "object_sha256" report) (J.get "program.o" (J.get "files" stamp))))
-  requireModuleFiles proof
+  requireScheduledFiles b proof
   exact <- exactNativeDiskInventory dir expected
   if exact
     then ioBind (O.catchAnyFatal verify) (S.either (\_ -> ioReturn False) ioReturn)
@@ -5603,7 +5883,7 @@ emitProgramStep installed b targetIdentity crate metadataHash objectHash choices
         let action = case installed of
               Nothing -> cachedResultStep b kind emissionInputs buildAction
               Just (_,proof,_) ->
-                cachedCheckedResultStrictStep b kind emissionInputs (requireModuleFiles proof)
+                cachedCheckedResultStrictStep b kind emissionInputs (requireScheduledFiles b proof)
                   (validInstalledProgram b direct emissionInputs rows proof) buildAction
         ioReturn
           ( bindStep
@@ -6027,8 +6307,10 @@ assembleStep installed b p name target crate emitted linked profile =
             kind = "executable " ++ (M.packageName p ++ (":" ++ name))
             basis = pgoInputs profile (J.set "native-dependencies" (J.str nativeInventory) inputs)
             stamp dir proof = do
-              requireModuleFiles proof
-              saved <- readProofJson (dir ++ "/dependency-files.json")
+              requireScheduledFiles b proof
+              let file = dir ++ "/dependency-files.json"
+              saved <- readProofJson file
+              receipt <- cachedReadJsonMaybe b (dir ++ "/artifact.json")
               let same name digest = do
                     let path = dir ++ "/" ++ name
                     present <- fileExists path
@@ -6036,11 +6318,20 @@ assembleStep installed b p name target crate emitted linked profile =
               valid <- S.mapM (\(key,digest) -> same key digest)
                 [("unit.mlfci",metadataHash),("unit.mlfco",objectHash),(O.base product,llvmHash),
                  ("native-dependencies.json",nativeInventory),(O.base (executable b "program"),binaryHash)]
-              ioReturn (S.and valid && S.maybe False (J.equal proof) saved)
+              case receipt of
+                Just doc@(J.Object _) -> case J.get "files" doc of
+                  files@(J.Object _) -> do
+                    bytes <- ioBind (byteArrayFromString (J.render proof ++ "\n")) byteArrayDigest
+                    ioReturn (S.and valid && S.maybe False (J.equal proof) saved &&
+                      J.equal (J.get "dependency-files.json" files) (J.str bytes) &&
+                      J.equal (J.get "unit.mlfci" files) (J.str metadataHash) &&
+                      J.equal (J.get "unit.mlfco" files) (J.str objectHash))
+                  _ -> ioReturn False
+                _ -> ioReturn False
             cache = case installed of
               Nothing -> cachedCheckedResultStep b kind basis (cachedValidCrateClosure b)
               Just proof -> cachedCheckedResultStrictStep b kind (J.set "installed" proof basis)
-                (requireModuleFiles proof) (\dir -> stamp dir proof)
+                (requireScheduledFiles b proof) (\dir -> stamp dir proof)
         ioReturn
           ( bindStep
               ( cache
@@ -7287,9 +7578,15 @@ validate b =
     )
 
 validateInCurrentPass :: Builder -> IO J.Json
-validateInCurrentPass b =
+validateInCurrentPass b = do
+  flushReport b
+  validateBufferedInputs b
+
+-- A restored plan has only an in-memory report until the compiler has
+-- accepted it. Avoid flushing a candidate over the live build report.
+validateBufferedInputs :: Builder -> IO J.Json
+validateBufferedInputs b =
   do
-    flushReport b
     verifyPgo (J.getObject "native-pgo" (config b))
     snapshot <- M.snapshot (graph b)
     O.require

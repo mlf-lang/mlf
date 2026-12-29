@@ -200,6 +200,15 @@ def exercise_module_checks(run, emlf, manager, clang, work, env):
     repaired = check("repair")
     require(repaired[0]["status"] == "outer-hit" and repaired[1]["report"]["reason"] == "exact", repaired)
 
+    # Invalid UTF-8 with an unchanged stamp is a miss, even on a plain check.
+    for damaged in (path, pin):
+        damaged.write_bytes(damaged.read_bytes()[:-1] + b"\xff")
+        rows = check("repair-" + damaged.name)
+        require([r["status"] for r in rows] == ["outer-hit", "compiled"], rows)
+        require(sha(damaged) == json.loads(stamp.read_bytes())["files"][damaged.name], rows)
+        rows = check("reuse-" + damaged.name)
+        require(all(r["status"] == "outer-hit" for r in rows), rows)
+
     # The manager is part of the outer key. Changing it moves the library
     # interface, so the executable cannot reuse the old provider path.
     switched = check("switch", "split")
@@ -228,6 +237,8 @@ def exercise_module_checks(run, emlf, manager, clang, work, env):
 
 
 def exercise_installed_build(run, emlf, manager, clang, work, env):
+    require(b"--timeout limits each entire executable target" in run(manager, "--help", env_override=env),
+            "installed plan timeout missing from package help")
     root = work / "installed"
     path = manifest(root, "pairdemo", library={"modules": {"Api": "Api.emlf"}},
                     executables={"demo": {"main": "Main.emlf"}})
@@ -237,9 +248,10 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
     store = work / "installed-store"
     store.mkdir(mode=0o700)
     env = dict(env, MLF_CHECKED_STORE=store.resolve().as_posix(), MLF_INCREMENTAL="1")
+    env.pop("MLF_CRATE_PROFILE", None)
     owner = "pairdemo/0.1.0/library"
 
-    def build(backend, label, body, value, source, count, planned=False):
+    def build(backend, label, body, value, source, count, planned=False, delegate=None):
         api.write_text(header + "module Api (seed) where\nhidden :: Int -> Int\nhidden x = " + body +
                        "\nseed :: Int\nseed = hidden 42\n")
         cache = work / ("installed-cache-" + backend)
@@ -256,9 +268,20 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
                 "-o", binary, env_override=env)
         else:
             binary = directory / "bin" / exe
-            run(*prefix, *locations, "build", *flags, "--schedule", "split", env_override=env)
+            timeout = ["--timeout", "120"] if label == "cold" else []
+            run(*prefix, *locations, "--jobs", "1", *timeout, "build", *flags, "--schedule", "split", env_override=env)
         report = json.loads((directory / "build-report.json").read_bytes())
         require(report["complete"] and run(binary, env_override=env).splitlines() == [value], label)
+        if label == "cold":
+            scheduler, = report["scheduler"]
+            job, = scheduler["jobs"]
+            require(scheduler["execution"] == "external-runner" and job["kind"] == "build-plan"
+                    and scheduler["requested_schedule"] == "split", scheduler)
+        if delegate is not None:
+            plans = [r for r in report["commands"] if r["argv"][1:3] == ["build", "--plan"]]
+            require(len(plans) == int(delegate), (label, plans))
+            if not delegate:
+                require(all(r["cached"] for r in report["builds"]) and not report["commands"], label)
         checks = report["module_checks"]
         require(len(checks) == 2 and all(row["objects_verified"] for row in checks), checks)
         queries, = [r["queries"] for r in report["codegen"] if "queries" in r]
@@ -281,7 +304,45 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
     # Keep the same private signature and public exports throughout. Changing
     # the constant preserves the factory. Removing the addition drops an import.
     first = build(DIRECT, "cold", "x + 0", b"42", "installed", 2)
+    def private_pins():
+        return {p for p in store.glob("target-v1-*") if "." not in p.name}
+
+    supervised = private_pins()
     require(build(DIRECT, "warm", "x + 0", b"42", "emission-artifact", 0) == first, first)
+    if os.name == "posix" and not (emlf.parent.parent / "lib/mlf-runtime").exists():
+        # The supervised request and the serial request have different plan keys.
+        control, = private_pins() - supervised
+        payload = control.with_name(control.name + "." + control.read_text())
+        require(sha(payload) == control.read_text(), control)
+
+        def repeat(label, delegate):
+            require(build(DIRECT, label, "x + 0", b"42", "emission-artifact", 0, delegate=delegate) == first, label)
+
+        repeat("local", False)
+        previous = env["MLF_BUILD_RUNNER"]
+        helper = work / "alternate-runner"
+        shutil.copy2(previous, helper)
+        try:
+            env["MLF_BUILD_RUNNER"] = str(helper)
+            repeat("runner-path", True)
+            repeat("runner-warm", False)
+        finally:
+            env["MLF_BUILD_RUNNER"] = previous
+        repeat("original-runner", False)
+        control.write_bytes(control.read_bytes()[:24])
+        repeat("short-control", True)
+        # A payload that still parses, at the original path, must miss.
+        payload = control.with_name(control.name + "." + control.read_text())
+        payload.write_bytes(payload.read_bytes() + b" ")
+        repeat("changed-payload", True)
+        # Keep the ordinary stamp readable but change its actual bytes.
+        stamp = first[4] / "artifact.json"
+        before = stamp.read_bytes()
+        stamp.write_bytes(before + b" ")
+        repeat("changed-stamp", True)
+        stamp.write_bytes(before)
+        repeat("restored", False)
+
     edited = build(DIRECT, "private", "x + 1", b"43", "installed-contracts", 1)
     require(first[:3] == edited[:3] and first[3] != edited[3], (first, edited))
     changed = build(DIRECT, "imports", "x", b"42", "installed", 2)

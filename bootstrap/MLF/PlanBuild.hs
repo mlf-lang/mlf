@@ -732,7 +732,59 @@ runDag :: String -> String -> String -> String -> IO ()
 runDag contextPath invocation resultFile reportFile =
   Scheduler.executeDagWithHook (makeCompilerHook False) contextPath invocation resultFile reportFile
 
-compileTarget emit b pkg name target strategy =
+-- The resident hit has a fresh final pass too. Keep the candidate report
+-- isolated until its source, tools, headers and every product have passed
+-- the same final checks as a newly built target.
+data PlanResult
+  = RestoredTarget J.Json
+  | BuiltTarget J.Json (Maybe (B.TargetReceipt,J.Json))
+
+-- Collect only the report built by this invocation. Its action stamps are
+-- still held in the schedule cache here. The caller publishes the receipt
+-- only after finishBuild verifies the inputs and the executable.
+managedModuleTarget b builtin name target receipt = do
+  let verify saved = do
+        fresh <- B.isolateBuffered b (B.directory b)
+        initial <- B.readReport b
+        B.mergeReport fresh initial
+        B.mergeReport fresh saved
+        _ <- B.validateBufferedInputs fresh
+        ioReturn ()
+  restored <- Scheduler.restoreModuleTarget b verify (Just receipt)
+  case restored of
+    Just (result,report) -> do
+      B.mergeReport b report
+      ioReturn (RestoredTarget result)
+    Nothing -> do
+      worker <- B.isolateWithCache b (B.directory b)
+      prelude <- builtin worker
+      outcome <- O.catchAnyFatal (B.withScheduleCache worker (do
+        result <- Scheduler.buildModuleTargetUsing True worker (ioReturn prelude) name target
+        report <- B.readReport worker
+        pending <- B.optionalCheck (do
+          inventory <- B.targetProducts worker prelude report
+          let doc = J.set "inventory" inventory (B.targetHit report result)
+          ioReturn (receipt,doc))
+        ioReturn (BuiltTarget result pending)))
+      report <- B.readReport worker
+      B.mergeReport b report
+      case outcome of
+        Right value -> ioReturn value
+        Left (O.FatalError message) -> O.fatal message
+        Left (O.RawIOError err) -> ioError err
+
+saveModuleTarget b pending = case pending of
+  Nothing -> ioReturn ()
+  Just (receipt,doc) -> do
+    _ <- B.optionalCheck (do
+      B.verifyTargetProducts b (J.get "inventory" doc) (J.get "result" doc)
+      headers <- B.targetHeaders b
+      O.require (J.equal (J.get "runtime_header_bindings" (J.get "report" doc))
+        (J.Array [J.object [("bindings",headers)]])) "runtime headers changed during build"
+      B.publishTargetReceipt receipt doc)
+    ioReturn ()
+
+compileTarget emit b plan pkg name target strategy =
   if B.installedMode strategy
     then do
       O.require (eqString (J.getText "crate-layout" "" strategy) "multi") "installed linking requires multi-crate layout"
@@ -747,9 +799,21 @@ compileTarget emit b pkg name target strategy =
           ioBind (makeCompilerHook noInc False) (B.withCompilerHook b)
         else ioReturn b
       let builtin = B.moduleBuiltinWith Prepared.installCompilerPrelude
-            (\() -> S.mapOptional S.fst Prepared.cratePrelude) caller
-      timed b "installed-build" (Scheduler.buildModuleTarget caller builtin name target)
-    else compileOrdinaryTarget emit b pkg name target strategy
+            (\() -> S.mapOptional S.fst Prepared.cratePrelude)
+          tools = B.tools b
+          ordinary = do
+            value <- Scheduler.buildModuleTarget caller (builtin caller) name target
+            ioReturn (BuiltTarget value Nothing)
+      offered <- if J.equal (J.get "compiler" tools) (J.get "manager" tools)
+        then Scheduler.moduleReceipt b plan strategy name target
+        else ioReturn Nothing
+      let build = case offered of
+            Nothing -> ordinary
+            Just receipt -> managedModuleTarget caller builtin name target receipt
+      timed b "installed-build" build
+    else do
+      value <- compileOrdinaryTarget emit b pkg name target strategy
+      ioReturn (BuiltTarget value Nothing)
 
 compileOrdinaryTarget emit b pkg name target strategy =
   let noIncremental = J.has "incremental" (B.config b) && S.not (J.getBool "incremental" True (B.config b))
@@ -1174,16 +1238,21 @@ startBuild b name strategy claim inputs = do
   writeReports internal report started
   ioReturn protected
 
-finishBuild b name destination report protected result = do
-  B.verifyInputs b
-  valid <- B.validActionResult result
-  O.require valid "compiled target artifact failed validation"
+finishBuild b name destination report protected outcome = do
+  (result,pending) <- case outcome of
+    RestoredTarget checked -> ioReturn (checked,Nothing)
+    BuiltTarget built receipt -> do
+      B.verifyInputs b
+      valid <- B.validActionResult built
+      O.require valid "compiled target artifact failed validation"
+      ioReturn (built,receipt)
   publishResult b (M.rootPackage (B.graph b)) name destination result (report : protected)
   let internal = O.join (B.directory b) "build-report.json"
   saved <- J.read internal
   receipt <- if B.directBackend (B.config b) then B.codegenReport saved else ioReturn saved
   let complete = J.set "complete" (J.Boolean True) (J.set "artifact" (J.str (B.artifactPath result)) (J.set "result" result receipt))
   writeReports internal report complete
+  saveModuleTarget b pending
   putStrLn report
 
 -- Check a build plan without producing a native program. The same package
@@ -1243,5 +1312,5 @@ run emit arguments = do
   b <- B.create graph effective work
   protected <- startBuild b name strategy (reportClaim path destination report) inputs
   O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan"
-  result <- compileTarget emit b (M.rootPackage graph) name target strategy
-  finishBuild b name destination report protected result
+  outcome <- compileTarget emit b plan (M.rootPackage graph) name target strategy
+  finishBuild b name destination report protected outcome
