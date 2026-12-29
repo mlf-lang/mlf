@@ -130,7 +130,9 @@ writeConsumerProject scratch repoRoot = do
                 ("const-only", J.Object [("main", J.str "ConstOnly.emlf")]),
                 ("io-lines", J.Object [("main", J.str "LinesMain.emlf")]),
                 ("io-contents", J.Object [("main", J.str "ContentsMain.emlf")]),
-                ("laws", J.Object [("main", J.str "LawMain.emlf")])
+                ("laws", J.Object [("main", J.str "LawMain.emlf")]),
+                ("foldr1-empty", J.Object [("main", J.str "Foldr1Empty.emlf")]),
+                ("foldl1-empty", J.Object [("main", J.str "Foldl1Empty.emlf")])
               ]
           )
         ]
@@ -311,6 +313,26 @@ writeConsumerProject scratch repoRoot = do
           "main = print ((\\_ -> (42 :: Int)) $! error \"forced-strict-rhs\")"
         ]
     )
+  writeFile
+    (app ++ "/Foldr1Empty.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module Main where",
+          "",
+          "main :: IO ()",
+          "main = print (foldr1 (+) ([] :: [Int]))"
+        ]
+    )
+  writeFile
+    (app ++ "/Foldl1Empty.emlf")
+    ( S.unlines
+        [ "-- mlf:syntax mlf-haskell-v1",
+          "module Main where",
+          "",
+          "main :: IO ()",
+          "main = print (foldl1 (+) (Nothing :: Maybe Int))"
+        ]
+    )
   ioReturn app
 
 findBuildArtifact :: J.Json -> String -> String -> IO String
@@ -409,7 +431,7 @@ parityCase =
               S.unlines
                 [ "kinds", "()", "True", "read-clean write-clean True", "True", "body True",
                   "quoted", "controls", "numeric", "rejections", "records", "lifted", "precedence", "float",
-                  "productive", "long"
+                  "productive", "long", "arrows", "foldable1"
                 ]
         let run name input expected panicText = do
               artifact <- findBuildArtifact llvmReport llvmBuild ("executable mlf-base-consumer:" ++ name)
@@ -435,6 +457,8 @@ parityCase =
         run "io-contents" "lines" "\nab\r\né" ""
         run "io-contents" "overlong" "IO error: invalid UTF-8\n" ""
         run "laws" "empty" expectedLaws ""
+        run "foldr1-empty" "empty" "" "Data.Foldable.foldr1: empty structure"
+        run "foldl1-empty" "empty" "" "Data.Foldable.foldl1: empty structure"
     )
 
 reservationAndNoPreludeCase :: IO ()
@@ -526,6 +550,15 @@ reservationAndNoPreludeCase =
         (code, out, err) <- execCapture scratch [build ++ (if windows then "/bin/app.exe" else "/bin/app")] (scratch ++ "/run")
         H.assert (code == 0 && eqString err "" && eqString out "ok\n") ("main package failed: " ++ out ++ err)
         putStrLn "PASS main package, no-prelude and explicit Prelude"
+        writeFile target (prefix ++ "import Data.Functor (Functor (fmap))\nimport MLF.Primitive (Int, IO, (+), (*), printInt)\nmain :: IO ()\nmain = printInt (fmap (\\n -> n + 1) (\\n -> n * 2) 20)\n")
+        (c5, _, e5) <-
+          execCapture scratch
+            [manager, "--manifest", optOut ++ "/mlf-package.json", "--compiler", compiler,
+             "--runtime", runtimeC, "--build-dir", build, "build"] (scratch ++ "/noprelude-functor-arrow")
+        H.assert (c5 == 0) ("no-prelude Data.Functor arrow Functor build failed: " ++ e5)
+        (c5r, out5, err5) <- execCapture scratch [build ++ (if windows then "/bin/app.exe" else "/bin/app")] (scratch ++ "/run-functor-arrow")
+        H.assert (c5r == 0 && eqString err5 "" && eqString out5 "41\n") ("no-prelude Data.Functor arrow Functor run failed: " ++ out5 ++ err5)
+        putStrLn "PASS no-prelude Data.Functor arrow Functor reachability"
         let reject label extra wanted = do
               (status, _, diagnostic) <- compile label ("import Prelude\n" ++ extra ++ "\n")
               H.assert (status /= 0 && H.contains wanted diagnostic) (label ++ ": expected " ++ wanted ++ ", got " ++ diagnostic)

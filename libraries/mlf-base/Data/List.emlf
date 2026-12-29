@@ -56,7 +56,7 @@ where
 import Data.Bool (Bool (..), not)
 import Data.Eq (Eq (..))
 import Data.Foldable
-  ( Foldable (foldl, foldl', foldr, length, null),
+  ( Foldable (foldl, foldl', foldl1, foldr, foldr1, length, null),
     all,
     and,
     any,
@@ -64,8 +64,6 @@ import Data.Foldable
     concatMap,
     elem,
     find,
-    foldl1,
-    foldr1,
     maximum,
     minimum,
     notElem,

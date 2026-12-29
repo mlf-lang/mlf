@@ -11,7 +11,7 @@ module Data.Function
   )
 where
 
-import MLF.Primitive (($))
+import MLF.Primitive (($), Applicative (..), Functor (..), Monad (..))
 
 infixr 9 .
 infixl 1 &
@@ -36,3 +36,14 @@ fix f = let x = f x in x
 
 on :: forall a b c. (b -> b -> c) -> (a -> b) -> a -> a -> c
 on op f x y = op (f x) (f y)
+
+instance Functor ((->) r) where
+  fmap = (.)
+
+instance Applicative ((->) r) where
+  pure = const
+  f <*> g = \x -> f x (g x)
+  liftA2 q f g = \x -> q (f x) (g x)
+
+instance Monad ((->) r) where
+  f >>= k = \r -> k (f r) r

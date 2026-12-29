@@ -8,6 +8,7 @@ module Data.Functor
   )
 where
 
+import Data.Function ()
 import MLF.Primitive (Functor (..))
 
 infixl 4 <$>, $>

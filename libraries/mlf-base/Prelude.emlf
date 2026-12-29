@@ -45,10 +45,8 @@ module Prelude
     mapM_,
     sequence_,
     (=<<),
-    Foldable (foldr, foldl, foldl', null, length),
+    Foldable (foldr, foldl, foldl', foldr1, foldl1, null, length),
     foldMap,
-    foldr1,
-    foldl1,
     elem,
     notElem,
     maximum,
@@ -140,7 +138,7 @@ import Control.Monad ((=<<))
 import Data.Bool (Bool (..), (&&), (||), not, otherwise)
 import Data.Either (Either (..), either)
 import Data.Foldable
-  ( Foldable (foldl, foldl', foldr, length, null),
+  ( Foldable (foldl, foldl', foldl1, foldr, foldr1, length, null),
     all,
     and,
     any,
@@ -148,8 +146,6 @@ import Data.Foldable
     concatMap,
     elem,
     foldMap,
-    foldl1,
-    foldr1,
     mapM_,
     maximum,
     minimum,
