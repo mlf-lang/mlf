@@ -15,7 +15,7 @@ module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
-    writeIndexed, Indexed, openIndexed, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal,
+    writeIndexed, Indexed, openIndexed, checkIndexedImage, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal,
     Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
@@ -541,6 +541,12 @@ data Indexed = Indexed Pending Index.Index ByteArray T.Budget [M.Part] Saved T.B
 indexParts (Indexed _ index _ _ parts _ _) = (index,parts)
 
 openIndexed pending co = indexedInput pending (File co)
+
+-- For a previously admitted object, still read and pin a fresh bounded
+-- snapshot under the allowance left by this request's interface.
+checkIndexedImage (Pending _ (Metadata _ _ _ pin _) _ next _) file = do
+  _ <- readEnvelope R.ObjectFile (File file) (Just pin) next
+  ioReturn ()
 
 snapshotIndexed pending co = indexedInput pending (Snapshot co)
 

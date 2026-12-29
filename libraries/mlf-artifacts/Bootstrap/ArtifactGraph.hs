@@ -13,7 +13,7 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Installed (..), installed, loadInterfaces, loadObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
+    Installed (..), installed, loadInterfaces, loadObjects, ModuleAdmission, loadModuleObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
     Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
@@ -737,22 +737,54 @@ loadInterfaces budget witness inputs =
 -- object locations. No implicit read of a sibling of a candidate path.
 loadObjects budget witness = loadInstalled budget witness (\provider _ _ -> Right provider) True
 
+-- Evidence of object admission for these inputs and this budget only.
+-- The CI pin binds the ordered dependency table and each physical pin.
+-- Publication and the lifetime of a check are the caller's responsibility.
+data ModuleAdmission = ModuleAdmission !AT.Budget !Installed !String !String
+
+sameAdmission budget (Installed name path pin paths implicit) file object prior =
+  case prior of
+    Nothing -> False
+    Just (ModuleAdmission start (Installed pkg ci actual direct builtin) co stamp,expected) ->
+      AT.sameBudget budget start && eqString name pkg && eqString path ci &&
+      eqString pin actual && eqList eqString paths direct && eqMaybe eqString implicit builtin &&
+      eqString file co && eqString stamp expected && eqString object expected
+
+-- Only the final root returns report data and an admission. Check private
+-- bindings for every expanded object, including intermediate providers.
+loadModuleObjects budget inputs =
+  let retain root provider _ original = case original of
+        Nothing -> Right (provider,Nothing)
+        Just (result,object) -> do
+          _ <- result
+          case root of
+            Nothing -> Right (provider,Nothing)
+            Just (request,path) -> case AP.indexParts object of
+              (Index.Index imports _ _ _ groups,_) ->
+                let total = length groups
+                    admission = ModuleAdmission budget request path (Artifact.crateObjectFingerprint (interface provider))
+                 in seq total (seq admission (Right (provider,Just (imports,total,admission))))
+   in loadResolved budget (\() -> Nothing) retain True inputs
+
 -- Preserve the full body inventory only for a native consumer. Do not
 -- expose private names to downstream source or admit them as offers.
 loadOriginals budget witness =
   let retain _ (path,bytes,iface,_,_) originals = case originals of
         Nothing -> Right (path,bytes,iface,Nothing)
-        Just result -> do
+        Just (result,_) -> do
           ready <- result
           Right (path,bytes,iface,Just ready)
    in loadInstalled budget witness retain True
 
-loadInstalled budget witness retain objects inputs = AP.attempt (do
+loadInstalled budget witness retain objects inputs =
+  loadResolved budget witness (\_ -> retain) objects (map (\(row,file) -> (row,file,Nothing)) inputs)
+
+loadResolved budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
         Nothing -> Left ("missing earlier artifact interface " ++ path)
         Just provider -> Right (Ref (identity provider) path)
       walk _ _ acc [] = ioReturn (reverse acc)
-      walk seen done acc ((Installed name path pin requests implicit,co) : rest) = do
+      walk seen done acc ((request@(Installed name path pin requests implicit),co,prior) : rest) = do
         AP.need (ensure (M.notMember compareString name done) "duplicate installed package")
         AP.need (ensure (Host.absolutePath path && not (Host.hasNul path 0) &&
                          M.notMember compareString path seen) "artifact graph path")
@@ -779,7 +811,7 @@ loadInstalled budget witness retain objects inputs = AP.attempt (do
             ioReturn (builtin,[],Nothing,available,Nothing)
           else do
             pending <- AP.snapshot budget bytes pin name >>= AP.need
-            let metadata = AP.pendingMetadata pending
+            let metadata@(AP.Metadata _ _ _ objectPin _) = AP.pendingMetadata pending
                 providers = ordered first
                 directRows = map supply direct
             (dependencies,_) <- checkGraph name directRows (map supply providers) metadata
@@ -789,15 +821,25 @@ loadInstalled budget witness retain objects inputs = AP.attempt (do
               Nothing -> do
                 AP.need (ensure (not objects) "missing installed object")
                 ioReturn Nothing
-              Just file -> do
-                object <- AP.openIndexed pending file >>= AP.need
-                verified <- admitObject direct providers view metadata object
-                ioReturn (Just verified)
+              Just file ->
+                -- A fresh snapshot of the same CI under the same budget
+                -- leaves exactly the original index and admission limits.
+                -- Every root, including staged and published copies, takes
+                -- the full path even if the caller also supplied a proof.
+                if not (null rest) && sameAdmission budget request file objectPin prior
+                  then do
+                    AP.checkIndexedImage pending file
+                    ioReturn Nothing
+                  else do
+                    object <- AP.openIndexed pending file >>= AP.need
+                    (verified,originals) <- admitObject direct providers view metadata object
+                    ioReturn (Just (verified,(originals,object)))
             ioReturn (view,dependencies,Just summary,Admitted summary,result)
         provider <- complete direct path pin iface (mapOptional fst result) access
         let ready = M.insert compareString name provider done
             locations = M.insert compareString path provider seen
-        row <- AP.need (retain provider (path,bytes,iface,dependencies,summary) (mapOptional snd result))
+            root = if null rest then mapOptional (\file -> (request,file)) co else Nothing
+        row <- AP.need (retain root provider (path,bytes,iface,dependencies,summary) (mapOptional snd result))
         seq ready (seq locations (walk locations ready (row : acc) rest))
       paths seen files = case files of
         [] -> ioReturn ()
@@ -808,7 +850,7 @@ loadInstalled budget witness retain objects inputs = AP.attempt (do
           AP.need (ensure (eqString file real) "artifact graph noncanonical path")
           let more = Set.insert compareString file seen
           seq more (paths more rest)
-  if objects then paths Set.empty (concatMap (\(Installed _ path _ _ _,file) -> path : maybe [] (\f -> [f]) file) inputs)
+  if objects then paths Set.empty (concatMap (\(Installed _ path _ _ _,file,_) -> path : maybe [] (\f -> [f]) file) inputs)
     else ioReturn ()
   walk M.empty M.empty [] inputs)
 

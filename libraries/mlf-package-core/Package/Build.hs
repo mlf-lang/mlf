@@ -13,6 +13,7 @@ module Package.Build where
 import qualified Bootstrap.ArtifactGraph as Graph
 import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactStorage as Storage
+import qualified Bootstrap.ArtifactTypes as AT
 import qualified Bootstrap.BinaryCodec as Bytes
 import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateArtifact as Artifact
@@ -21,6 +22,7 @@ import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
+import qualified Bootstrap.ModuleCut as Cut
 import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.OutputTransaction as OutputTransaction
@@ -1897,6 +1899,14 @@ cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs vali
                               let stampDoc =
                                     info
                                       [("key", J.str key), ("inputs", inputs), ("files", J.Object hashes)]
+                                  -- Register exactly the stamp we computed, even when a
+                                  -- replacement would be internally consistent.
+                                  confirm dir = do
+                                    stamp <- readProofJson (dir ++ "/artifact.json")
+                                    case stamp of
+                                      Just value ->
+                                        if J.equal stampDoc value then validate dir else ioReturn False
+                                      Nothing -> ioReturn False
                               J.write (work ++ "/artifact.json") stampDoc
                               if directInputsFor b inputs
                                 then do
@@ -1908,7 +1918,7 @@ cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs vali
                               if reverifyAfterBuild
                                 then do
                                   evictCachePrefix b work
-                                  preConfirmed <- validate work
+                                  preConfirmed <- confirm work
                                   O.require preConfirmed (kind ++ " failed pre-publication verification")
                                 else ioReturn ()
                               let caughtMessage caught =
@@ -2016,7 +2026,7 @@ cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck b kind inputs vali
                                     O.catchAnyFatal
                                       ( do
                                           beforeLockCheck
-                                          validate destination
+                                          confirm destination
                                       )
                                   case postOutcome of
                                     Right True -> ioReturn ()
@@ -2938,6 +2948,12 @@ prepareCrateSource b profile path =
       ioReturn (M.PreparedSource hash syntax False "" False [] hash "")
     else M.prepareSourceForProfile (clang b) profile path
 
+preparedSourcePath :: String -> M.Module -> M.PreparedSource -> String
+preparedSourcePath work m prep =
+  if M.preparedNeedsStaging prep
+    then work ++ ("/.guest-sources/" ++ (M.moduleName m ++ ".emlf"))
+    else M.moduleSource m
+
 stagePreparedSources :: String -> [(M.Module, M.PreparedSource)] -> IO [(String, String)]
 stagePreparedSources work items =
   if S.any (\(_, prep) -> M.preparedNeedsStaging prep) items
@@ -2948,7 +2964,7 @@ stagePreparedSources work items =
         ( \(m, prep) ->
             if M.preparedNeedsStaging prep
               then do
-                let staged = guestDir ++ ("/" ++ (M.moduleName m ++ ".emlf"))
+                let staged = preparedSourcePath work m prep
                 writeFile staged (M.preparedStagedText prep)
                 ioReturn (M.moduleName m, staged)
               else ioReturn (M.moduleName m, M.moduleSource m)
@@ -3086,6 +3102,260 @@ stageCheckedTarget noInc receipt work = do
         O.require (J.equal (J.str actual) (J.get name files)) ("checked target changed: " ++ name)
     )
     names
+
+-- A resolution row belongs to the caller. The last member of each ordered
+-- closure is the requested crate, with both pins of its admitted publication.
+-- Only a successful check of the published directory can supply an
+-- admission. Scheduler.checkModules keeps these in its local done list
+-- for this invocation. The on-disk request contains only locations and pins.
+data ModuleSupply = ModuleSupply Graph.Installed String (Maybe Graph.ModuleAdmission)
+data ModuleResult = ModuleResult String [ModuleSupply]
+
+modulePath :: ModuleSupply -> String
+modulePath (ModuleSupply (Graph.Installed _ path _ _ _) _ _) = path
+
+moduleRecord :: ModuleSupply -> String
+moduleRecord (ModuleSupply (Graph.Installed name path pin direct implicit) _ _) =
+  pack [name,path,pin,pack direct,S.fromMaybe "" implicit]
+
+moduleBuiltin :: Builder -> IO ModuleSupply
+moduleBuiltin b = do
+  let digest = J.getText "sha256" "" (J.get "compiler" (tools b))
+      prefix = cacheDirectory b ++ ("/.module-state/builtin/" ++ (digest ++ "/unit"))
+  O.mkdir (O.parent prefix)
+  ci <- ioBind (Crate.ensureBuiltin prefix) (S.either O.fatal ioReturn)
+  meta <- fileDigest ci
+  body <- fileDigest (Artifact.objectPath ci)
+  ioReturn (ModuleSupply (Graph.Installed Artifact.builtinCrateIdentity ci meta [] Nothing) body Nothing)
+
+-- A PLAN-2 read checks only interfaces. Reopen the object inventory from
+-- the scheduler's locations, including the legacy builtin pair.
+moduleObjects supplies names verifyReport remember = do
+  let bind (ModuleSupply item@(Graph.Installed pkg path _ _ _) co prior) =
+        let file = if eqString pkg Artifact.builtinCrateIdentity then Nothing else Just (Artifact.objectPath path)
+         in (item,file,S.mapOptional (\proof -> (proof,co)) prior)
+      verify (ModuleSupply (Graph.Installed pkg path _ _ _) co _,(provider,_)) = do
+        let iface = Graph.interface provider
+            file = Artifact.objectPath path
+        if eqString pkg Artifact.builtinCrateIdentity
+          then do
+            result <- Artifact.readPinnedObjectWithInterfaces [] file co iface
+            ioReturn (S.either (\_ -> False) (\_ -> True) result)
+          else ioReturn (eqString (Artifact.crateObjectFingerprint iface) co)
+  budget <- S.either O.fatal ioReturn (AT.start Bytes.defaultLimits 268435456)
+  loaded <- Graph.loadModuleObjects budget (S.map bind supplies)
+  case loaded of
+    Left _ -> ioReturn False
+    Right providers -> case S.reverse providers of
+      [] -> ioReturn False
+      (_,Nothing) : _ -> ioReturn False
+      (root,Just (imports,total,proof)) : _ -> do
+        ok <- S.mapM verify (S.zip supplies providers)
+        let valid = S.length ok == S.length supplies && S.and ok && verifyReport imports total &&
+              S.eqList eqString names (S.sortBy compareString (Artifact.crateModules (Graph.interface root)))
+        if valid then remember proof else ioReturn ()
+        ioReturn valid
+
+-- A failed lowering can reject a trial before inference. A discarded run
+-- may also end in the middle of one call. Do not count either as a reuse.
+moduleWork :: Bool -> J.Json -> Maybe (Int,Int,Int)
+moduleWork discarded value = case value of
+  J.Object fields ->
+    let count key = case J.get key value of
+          J.Number text ->
+            let digit i = let c = stringCodeAt text i in c >= 48 && c <= 57
+             in if stringLength text > 0 && stringLength text <= 9 && S.all digit (S.range 0 (stringLength text - 1))
+                  then readInt text else 0 - 1
+          _ -> 0 - 1
+        calls = count "inference_calls"
+        accepted = count "accepted"
+        reused = count "reused"
+        rejected = count "rejected_trials"
+        bound = accepted + rejected
+     in if S.length fields == 4 && accepted >= 0 && reused >= 0 && rejected >= 0 &&
+           accepted <= calls && calls <= (if discarded then bound + 1 else bound)
+          then Just (accepted,reused,calls + rejected + reused) else Nothing
+  _ -> Nothing
+
+validModuleReport identity imports total value = case value of
+  J.Object fields -> case (J.get "modules" value,J.get "reason" value,Cut.topology imports) of
+    (J.Array rows,J.String reason,Right (edges,components)) ->
+      let same key x row = J.equal (J.get key row) (J.str x)
+          whole = S.elem eqString reason ["exact","resealed"]
+          part = eqString reason "partial"
+          full = S.elem eqString reason ["unmanaged","no-exact-generation","damaged-generation","invalid-interface","full-fallback"]
+          status key = if eqString reason "exact" then same key "retained" value || same key "restored" value
+                       else same key "written" value
+          member group = case group of
+            [] -> []
+            leader : _ -> S.map (\name -> (name,leader)) group
+          heads = Map.fromList compareString (S.concatMap member components)
+          decisions = Map.fromList compareString
+            (S.map (\(row,(name,_)) -> (name,same "action" "check" row)) (S.zip rows edges))
+          valid (row,(name,neighbors)) = case row of
+            J.Object pairs -> case Map.lookup compareString name heads of
+              Just leader ->
+                let check = same "action" "check" row
+                    relation = if check then "unknown" else "same"
+                 in S.length pairs == 6 && same "module" name row && same "component" leader row &&
+                    J.equal (J.get "self_import" row) (J.Boolean (S.elem eqString name neighbors)) &&
+                    (if check then S.not whole else S.not full && same "action" "reuse" row) &&
+                    S.maybe False (\action -> if action then check else S.not check) (Map.lookup compareString leader decisions) &&
+                    same "interface" relation row && same "implementation" relation row
+              Nothing -> False
+            _ -> False
+          object row = case row of J.Object _ -> True; _ -> False
+          checked = S.length (S.filter (same "action" "check") rows)
+          activity = if whole
+            then S.length fields == 8
+            else case (J.get "repinned" value,moduleWork False (J.get "work" value),moduleWork True (J.get "discarded" value)) of
+              (J.Boolean repinned,Just (accepted,reused,_),Just (_,_,spent)) ->
+                S.length fields == 11 && (part || (S.not repinned && reused == 0)) &&
+                accepted + reused == total && (eqString reason "full-fallback" || spent == 0)
+              _ -> False
+       in same "format" "MLF-MODULE-REPORT-1" value && same "crate" identity value &&
+          (whole || part || full) && status "interface_file" && status "object_file" &&
+          S.length rows == S.length edges && S.all object rows && S.all valid (S.zip rows edges) &&
+          (S.not part || (checked > 0 && checked < S.length rows)) &&
+          J.equal (J.get "checked_modules" value) (J.num checked) &&
+          J.equal (J.get "reused_modules" value) (J.num (S.length rows - checked)) && activity
+    _ -> False
+  _ -> False
+
+moduleSourceCheck :: [(M.Module,M.PreparedSource)] -> IO ()
+moduleSourceCheck items =
+  S.mapM_ (\(m,prep) -> do
+    digest <- fileDigest (M.moduleSource m)
+    O.require (eqString digest (M.preparedRawDigest prep)) ("changed module input: " ++ M.moduleSource m)) items
+
+-- Verify the handoff on both publication and cache reads. Compute the
+-- expected request only from the caller's prepared values. Neither the
+-- mutable files nor the compiler output can supply that expectation.
+validateModuleCrate ::
+  String -> [String] -> J.Json -> Bool -> String -> (String -> J.Json -> [ModuleSupply]) ->
+  String -> ((String,J.Json,J.Json,Graph.ModuleAdmission) -> IO ()) -> String -> IO Bool
+validateModuleCrate identity names inputs disabled request inventory cache remember dir = do
+  let expected = O.words "unit.mlfci unit.mlfco unit.pin"
+      required = if disabled then expected else "unit.queries" : expected
+  stamp <- readProofJson (dir ++ "/artifact.json")
+  case stamp of
+    Just value@(J.Object _) -> case J.get "files" value of
+      files@(J.Object pairs) ->
+        if J.equal inputs (J.get "inputs" value) && S.length pairs == S.length required &&
+           S.all (\key -> validDigest (J.get key files)) required
+          then do
+            let reportPath = dir ++ "/unit.queries"
+                -- Never transfer a proof from the temporary publication.
+                keep report proof =
+                  if eqString dir (cache ++ ("/" ++ J.getText "key" "" value))
+                    then remember (dir,files,report,proof)
+                    else ioReturn ()
+                admit extra report verify = do
+                  pin <- readFile (dir ++ "/unit.pin")
+                  actual <- ioBind (byteArrayFromString pin) byteArrayDigest
+                  let receipt = J.getText "unit.mlfci" "" files ++ ("\n" ++ (request ++ (extra ++ "\n")))
+                  if eqString pin receipt && J.equal (J.str actual) (J.get "unit.pin" files)
+                    then moduleObjects (inventory dir files) names verify (keep report)
+                    else ioReturn False
+            present <- fileExists reportPath
+            if disabled
+              then if present then ioReturn False else admit "" J.Null (\_ _ -> True)
+              else if S.not present then ioReturn False else do
+                text <- readFile reportPath
+                digest <- ioBind (byteArrayFromString text) byteArrayDigest
+                if S.not (J.equal (J.str digest) (J.get "unit.queries" files)) then ioReturn False else case J.parse text of
+                  Right report -> admit ("\n" ++ digest) report (\imports total -> validModuleReport identity imports total report)
+                  Left _ -> ioReturn False
+          else ioReturn False
+      _ -> ioReturn False
+    _ -> ioReturn False
+
+checkModuleCrate ::
+  Builder -> ModuleSupply -> M.Package -> Maybe J.Json -> String -> String ->
+  [M.Module] -> [ModuleResult] -> Bool -> IO ModuleResult
+checkModuleCrate b builtin pkg target kind entry modules dependencies noPrelude = do
+  let identity = M.crateIdentity pkg kind
+      allowed = M.allowPreludeModule pkg kind
+      inputsOf (ModuleResult _ rows) = rows
+      locations = S.map (\(ModuleResult dir _) -> dir) dependencies
+      direct = S.map (\dir -> dir ++ "/unit.mlfci") locations
+      supplies = S.nubBy (\x y -> eqString (modulePath x) (modulePath y)) (builtin : S.concatMap inputsOf dependencies)
+      builtinPath = modulePath builtin
+      configKey = info [("compiler",J.get "compiler" (tools b)),("workspace",J.str (M.packagePath (M.rootPackage (graph b)))),
+                        ("package",J.str (M.packagePath pkg)),("identity",J.str identity),("entry",J.str entry),
+                        ("profile",J.str (M.sourceProfileCacheKey (M.crateSourceProfile (graph b) pkg target))),
+                        ("clang",J.get "clang" (tools b)),
+                        ("no-prelude",J.Boolean noPrelude)]
+  stable <- fingerprint b (if allowed then J.set "allow-prelude-module" (J.Boolean True) configKey else configKey)
+  let path = cacheDirectory b ++ ("/.module-state/" ++ stable)
+      keyLock = cacheDirectory b ++ ("/.locks/modules-" ++ stable)
+      prefix = path ++ "/unit"
+      spec = path ++ "/crate.spec"
+      plan = path ++ "/steps"
+      row item@(ModuleSupply _ co _) = pack [moduleRecord item,co]
+      run = do
+        (ordered,base,prepared) <- checkedCrateInputsForWithPermission b pkg target identity entry modules locations noPrelude allowed
+        -- A dependency can run between the initial snapshot and this read.
+        -- Check the raw sources before accepting a cache hit or compiling.
+        O.require (scheduledSourcesMatch b pkg base) ("changed scheduled module source: " ++ identity)
+        disabled <- nonIncrementalCrateMode b
+        O.require (S.not (S.null ordered)) "empty module check"
+        let names = S.map M.moduleName ordered
+            implicit = Just builtinPath
+            root dir files proof = ModuleSupply
+              (Graph.Installed identity (dir ++ "/unit.mlfci") (J.getText "unit.mlfci" "" files) direct implicit)
+              (J.getText "unit.mlfco" "" files) proof
+            inventory dir files = S.snoc supplies (root dir files Nothing)
+            inputs = J.set "module_request" (obj2 "scope" (J.str stable) "providers" (J.stringArray (S.map row supplies))) base
+            source (m,prep) = (M.moduleName m,preparedSourcePath path m prep,M.preparedSyntax prep,M.preparedStagedDigest prep)
+            locationsOf (name,file,_,_) = pack [name,file]
+            rows = S.map source prepared
+            fields = ["MLF-CRATE-1",identity,entry,if noPrelude then "true" else "false",
+                         pack (S.map locationsOf rows),pack direct,path ++ "/queries",
+                         stringSlice builtinPath 0 (stringLength builtinPath - 6)]
+            unit = pack (if allowed then S.snoc fields Crate.basePermission else fields)
+            steps = pack ["MLF-CRATE-PLAN-2",pack (S.map moduleRecord supplies),""]
+        request <- Session.moduleRequestDigest steps unit rows
+        -- Retain the checked snapshot across the cache unlock. The path
+        -- alone cannot identify the report of this invocation.
+        saved <- stToIO (newSTArray 1 Nothing)
+        let validate = validateModuleCrate identity names inputs disabled request inventory (cacheDirectory b)
+              (\validated -> stToIO (writeSTArray saved 0 (Just validated)))
+            produce work = StepIO (do
+              O.mkdir path
+              _ <- stagePreparedSources path prepared
+              let switches = if disabled then ["--no-incremental"] else []
+                  args = "build" : S.append switches
+                    ["--emit","checked-modules","--print-module-pins","--steps",plan,spec,"-o",prefix]
+              O.writeAtomic spec unit
+              O.writeAtomic plan steps
+              let takePair = do
+                    let files = if disabled then [".mlfci",".mlfco"] else [".mlfci",".mlfco",".queries"]
+                    S.mapM_ (\suffix -> O.copy (prefix ++ suffix) (work ++ ("/unit" ++ suffix))) files
+                    moduleSourceCheck prepared
+                    ioReturn (StepUnlock (prefix ++ ".lock") (ioReturn (StepDone ())))
+              ioReturn (bindStep (runCompilerCommandStep b (M.packageRoot pkg) args (work ++ "/unit.pin"))
+                (\() -> ioReturn (StepLock (prefix ++ ".lock") "" takePair))))
+            action = cachedCheckedResultStrictStep b "checked-modules" inputs (moduleSourceCheck prepared) validate produce
+        ioReturn (bindStep action (\result -> do
+          let dir = J.getText "artifact" "" result
+              hit = J.getBool "cached" False result
+              current = if hit then "outer-hit" else if disabled then "disabled" else "compiled"
+              summary = info [("crate",J.str identity),("artifact",J.str dir),("status",J.str current),
+                              ("incremental",J.Boolean (S.not disabled)),("objects_verified",J.Boolean True)]
+          validated <- stToIO (readSTArray saved 0)
+          case validated of
+            Nothing -> O.fatal "missing checked module publication"
+            Just (location,files,report,proof) -> do
+              O.require (eqString dir location && J.equal files (J.get "files" result)) "changed checked module publication"
+              let detail = if hit || disabled then summary else J.set "report" report summary
+                  published = S.snoc supplies (root location files (Just proof))
+              record b "module_checks" detail
+              ioReturn (StepUnlock keyLock (ioReturn (StepDone (ModuleResult dir published))))))
+  -- The scope lock is independent of the input digest. It covers staging,
+  -- execution and receipt validation for edits sharing the same output.
+  -- Only the child takes P then Q while it runs. Take P again for transfer.
+  runBuildStepSerial b (StepLock keyLock path run)
 
 nonIncrementalCrateMode :: Builder -> IO Bool
 nonIncrementalCrateMode b =

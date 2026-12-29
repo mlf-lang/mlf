@@ -136,6 +136,137 @@ def manifest(directory, name, **fields):
     return path
 
 
+def exercise_module_checks(run, emlf, manager, clang, work, env):
+    root, store, cache = work / "modules", work / "store", work / "module-cache"
+    store.mkdir(mode=0o700)
+    env = dict(env, MLF_CHECKED_STORE=store.resolve().as_posix(), MLF_INCREMENTAL="1")
+    spec = manifest(root, "checks", **{
+        "source-syntax": "haskell2010", "cpp-defines": {"VALUE": "10"},
+        "library": {"modules": {m: m + ".hs" for m in ("One", "Two", "Free")}},
+        "executables": {"demo": {"main": "Main.hs"}},
+    })
+    (root / "One.hs").write_text("module One (x) where\nimport Two (y)\nx :: Int\nx = y + 1\n")
+    two = root / "Two.hs"
+    two.write_text("{-# LANGUAGE CPP #-}\nmodule Two (y) where\nimport One (x)\ny :: Int\ny = VALUE\n")
+    (root / "Free.hs").write_text("module Free (z) where\nz :: Int\nz = 99\n")
+    (root / "Main.hs").write_text("module Main where\nimport One\nimport Free\nmain = printInt (x + z)\n")
+    cli = [manager, "--compiler", emlf, "--manifest", spec, "--runtime", env["MLF_RUNTIME"], "--clang", clang]
+    plan = work / "module-plan.json"
+    planned = [emlf, "build", "--check-modules", "--plan", plan]
+
+    def check(label, schedule=None, *flags):
+        directory = work / ("check-" + label)
+        paths = ["--cache-dir", cache, "--build-dir", directory]
+        if schedule:
+            plan.write_bytes(run(*cli, "plan", env_override=env))
+            command = [*planned, "--schedule", schedule, *paths]
+        else:
+            command = [*cli, *paths, "check"]
+        stdout = run(*command, *flags, "--target", "demo", env_override=env)
+        report = directory / "build-report.json"
+        expected = report.resolve().as_posix().encode("utf-8")
+        require(stdout in (expected + b"\n", expected + b"\r\n"), (command, stdout))
+        result = json.loads(report.read_bytes())
+        rows = result["module_checks"]
+        require(result["complete"] and len(rows) == 2, rows)
+        for row in rows:
+            path = Path(row["artifact"])
+            require(row["objects_verified"], row)
+            require((path / "unit.queries").exists() == row["incremental"], row)
+            if row["status"] == "compiled":
+                require(row["report"]["format"] == "MLF-MODULE-REPORT-1", row)
+                require(json.loads((path / "unit.queries").read_bytes()) == row["report"], row)
+            else:
+                require("report" not in row, row)
+        return rows
+
+    cold = check("cold")
+    require(all(r["report"]["reason"] == "no-exact-generation" for r in cold), cold)
+    hot = check("hot")
+    require(all(r["status"] == "outer-hit" for r in hot), hot)
+
+    # A matching file inventory alone cannot prove the single-module report.
+    artifact = Path(cold[1]["artifact"])
+    path, pin, stamp = (artifact / f for f in ("unit.queries", "unit.pin", "artifact.json"))
+    ci, request, old_report = pin.read_bytes().splitlines()
+    require(old_report == sha(path).encode("ascii"), old_report)
+    report = json.loads(path.read_bytes())
+    report["reason"] = "partial"
+    path.write_bytes(json.dumps(report).encode("utf-8") + b"\n")
+    pin.write_bytes(b"\n".join([ci, request, sha(path).encode("ascii"), b""]))
+    meta = json.loads(stamp.read_bytes())
+    meta["files"].update({p.name: sha(p) for p in (pin, path)})
+    stamp.write_bytes(json.dumps(meta).encode("utf-8") + b"\n")
+    repaired = check("repair")
+    require(repaired[0]["status"] == "outer-hit" and repaired[1]["report"]["reason"] == "exact", repaired)
+
+    # The manager is part of the outer key. Changing it moves the library
+    # interface, so the executable cannot reuse the old provider path.
+    switched = check("switch", "split")
+    require(switched[0]["artifact"] != repaired[0]["artifact"], switched)
+    require([r["report"]["reason"] for r in switched] == ["exact", "no-exact-generation"], switched)
+    # Force the compiler to read its generations across fresh build dirs.
+    for row in switched:
+        shutil.rmtree(row["artifact"])
+    again = check("inner", "fused")
+    require(all(r["report"]["reason"] == "exact" for r in again), again)
+    two.write_text(two.read_text().replace("= VALUE", "= 1 + VALUE"))
+    run(*planned, "--build-dir", work / "check-stale", "--cache-dir", cache,
+        env_override=env, error=b"stale package snapshot")
+    lib, target = check("edit", "fused")
+    actions = {m["module"]: m["action"] for m in lib["report"]["modules"]}
+    require(lib["report"]["reason"] == "partial" and
+            actions == {"One": "check", "Two": "check", "Free": "reuse"}, lib)
+    require(target["report"]["reason"] == "no-exact-generation", target)
+
+    def generations():
+        return {p: sha(p) for p in store.rglob("*") if p.is_file()}
+
+    before = generations()
+    off = check("off", "split", "--no-incremental")
+    require(before and generations() == before and all(r["status"] == "disabled" for r in off), off)
+
+
+def check_scheduled_source(run, emlf, manager, clang, work, env):
+    # Change a later input while the first library checks, then restore it
+    # in the executable job. A final workspace check alone would miss this.
+    work.mkdir()
+    leaf, middle, app = work / "leaf", work / "middle", work / "caller"
+    manifest(leaf, "leaf", library={"modules": {"Leaf": "Leaf.emlf"}})
+    (leaf / "Leaf.emlf").write_text("module Leaf (n) where\nn :: Int\nn = 42\n")
+    manifest(middle, "middle", dependencies={"leaf": {"path": "../leaf"}},
+             library={"modules": {"Middle": "Middle.emlf"}})
+    source = middle / "Middle.emlf"
+    good = work / "good"
+    bad = work / "bad"
+    prefix = "module Middle (n) where\nimport qualified Leaf\nn :: Int\nn = "
+    good.write_text(prefix + "(Leaf.n )\n")
+    bad.write_text(prefix + "(\\x -> x)\n")
+    shutil.copyfile(bad, source)
+    spec = manifest(app, "caller", dependencies={"middle": {"path": "../middle"}},
+                    executables={"demo": {"main": "Main.emlf", "dependencies": ["middle"]}})
+    (app / "Main.emlf").write_text("module Main where\nimport qualified Middle\nmain = printInt Middle.n\n")
+    compiler = work / "swap-source"
+    compiler.write_text(
+        '#!/bin/sh\nset -e\n'
+        'case " $* " in *" --print-module-pins "*)\n'
+        '  case "$PWD" in\n'
+        '    */leaf) cp "$GOOD" "$SOURCE" ;;\n'
+        '    */caller) cp "$BAD" "$SOURCE" ;;\n'
+        '  esac ;;\n'
+        'esac\nexec "$REAL_COMPILER" "$@"\n')
+    compiler.chmod(0o755)
+    build = work / "scheduled"
+    run(manager, "--compiler", compiler, "--runtime", env["MLF_RUNTIME"], "--clang", clang,
+        "--manifest", spec, "--cache-dir", work / "scheduled-cache", "--build-dir", build,
+        "check", "--target", "demo", error=b"changed scheduled module source: middle/0.1.0/library",
+        env_override=dict(env, GOOD=good, BAD=bad, SOURCE=source, REAL_COMPILER=emlf, MLF_INCREMENTAL="1"))
+    result = json.loads((build / "build-report.json").read_bytes())
+    require(not result["complete"] and [r["crate"] for r in result["module_checks"]] ==
+            ["leaf/0.1.0/library"], result)
+    require(source.read_bytes() == good.read_bytes(), "caller ran after a scheduled source changed")
+
+
 def exercise(tools, work):
     emlf, manager = tools.emlf.resolve(strict=True), tools.mlfpkg.resolve(strict=True)
     clang = Path(shutil.which(tools.clang) or tools.clang).resolve(strict=True)
@@ -151,6 +282,10 @@ def exercise(tools, work):
         else:
             require(result.returncode == 0, (args, result.stderr))
         return result.stdout
+
+    exercise_module_checks(run, emlf, manager, clang, work, env)
+    if os.name == "posix":
+        check_scheduled_source(run, emlf, manager, clang, work / "scheduled-inputs", env)
 
     # Exercise direct emission for all supported targets and reject bad triples.
     source = work / "Tiny.emlf"

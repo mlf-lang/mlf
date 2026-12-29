@@ -23,7 +23,7 @@ import qualified Package.Scheduler as Scheduler
 
 usage :: String
 usage =
-  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
+  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | check [--no-incremental] [--target NAME ...]\n              build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
     ++ Scheduler.buildSchedule J.empty
     ++ ".\nFor multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
 
@@ -73,6 +73,7 @@ backendOptions next other config args = case args of
   [] -> other config args
 
 otherOptions config args = case args of
+  "check" : "--no-incremental" : rest -> ioReturn (J.set "incremental" (J.Boolean False) config, "check" : rest)
   "--locked" : rest -> options (J.set "locked" (J.Boolean True) config) rest
   "--offline" : rest -> options (J.set "offline" (J.Boolean True) config) rest
   "build" : rest -> buildOptions config [] rest
@@ -488,13 +489,13 @@ runPackageAction :: J.Json -> String -> [String] -> IO ()
 runPackageAction config action rest =
   do
     O.require
-      (S.elem eqString action (O.words "plan lock build test run release"))
+      (S.elem eqString action (O.words "plan lock check build test run release"))
       usage
     let manifest = J.getText "manifest" "mlf-package.json" config
     path <- canonicalPath manifest
     let packageDir = O.parent path
     let buildDir = J.getText "build-dir" (packageDir ++ "/.mlf-build") config
-    let building = S.elem eqString action (O.words "build test run release")
+    let building = S.elem eqString action (O.words "check build test run release")
     if building then O.mkdir buildDir else ioReturn ()
     dir <-
       if building
@@ -517,7 +518,7 @@ runPackageAction config action rest =
           )
       else ioReturn ()
     let manifestMode =
-          if S.elem eqString action (O.words "build test run")
+          if S.elem eqString action (O.words "check build test run")
             then M.ManifestHeaderOnly
             else M.ManifestFullSyntax
     graph <-
@@ -606,17 +607,17 @@ runPackageAction config action rest =
                   )
                 O.require
                   ( S.not (S.null names)
-                      || (eqString action "build" && S.not (S.null (M.packageModules p)))
+                      || ((eqString action "build" || eqString action "check") && S.not (S.null (M.packageModules p)))
                   )
                   "no targets selected"
                 settings <- configureCompiler p dir config
                 b <- B.create graph settings dir
-                built <-
-                  Scheduler.execute
-                    b
-                    (eqString action "build")
-                    (eqString action "build" && S.null names)
-                    (buildRequests p action names)
+                let requests = buildRequests p action names
+                built <- if eqString action "check"
+                  then do
+                    Scheduler.checkModules b requests
+                    ioReturn []
+                  else Scheduler.execute b (eqString action "build") (eqString action "build" && S.null names) requests
                 if eqString action "test"
                   then runTests b p built names
                   else ioReturn ()
@@ -651,8 +652,7 @@ runPackageAction config action rest =
                     [] -> O.fatal usage
                   else
                     putStrLn
-                      ( action
-                          ++ ( " passed; report: "
-                                 ++ (dir ++ "/build-report.json")
-                             )
+                      ( if eqString action "check"
+                          then B.reportPath b
+                          else action ++ (" passed; report: " ++ B.reportPath b)
                       )

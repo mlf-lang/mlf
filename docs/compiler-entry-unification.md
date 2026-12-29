@@ -208,6 +208,50 @@ object and reports the staging path if recovery fails. A failure during
 cleanup, reporting or unlock after commit can leave a new pair on disk.
 The plan stops on error. Earlier successful steps remain committed.
 
+### Checking a source package
+
+Use `mlfpkg check` to check a package without compiling a native program.
+An equivalent plan invocation can run the compiler in the same process
+(`fused`) or in a child process (`split`). Use a fresh plan build directory.
+
+```sh
+mlfpkg --cache-dir .cache --build-dir check-cli check --target demo
+mlfpkg plan > plan.json
+emlf build --check-modules --plan plan.json --target demo --schedule fused \
+  --cache-dir .cache --build-dir check-plan
+```
+
+Without a target, both commands check all executables and their source
+libraries, or the root library if there are no executables. This path
+requires source dependencies. Regenerate the plan after changing a source.
+The regular build, test and link commands keep their existing behavior.
+
+The package manager keeps the crate spec, any preprocessed sources and
+the output prefix under `.module-state` in the cache. Their paths stay
+stable across build directories for a given compiler, workspace, package
+instance and configuration. A scope lock covers preparation through
+verification, even for requests with different source digests. Inside
+the package cache lock the compiler acquires the prefix lock before the
+generation lock. After compilation the manager reacquires the prefix
+lock to copy the results. It checks the interface and report against the
+compiler's receipt and compares the actual plan, spec and ordered source
+digests with the prepared request. Each publication and cache hit checks
+the artifact graph against the scheduler's provider paths, pins and
+ordered requests, including the implicit builtin. A new provider path
+requires a fresh check even if the provider's public interface is unchanged.
+
+Both commands print the path to `build-report.json`. Its `module_checks`
+array records one result per checked crate. A `compiled` result includes
+the current `MLF-MODULE-REPORT-1` under `report`. The reasons below
+distinguish a generation hit, a reseal, a partial check and a full check.
+An `outer-hit` verifies the cached objects without running inference or
+reporting past work as current work. Pass `--no-incremental` immediately
+after `check` or with `--check-modules` to skip generation lookup and
+omit the module report. A fresh check then records `disabled`. A matching
+package cache entry can still produce an `outer-hit`. In both cases
+`incremental` is false. With incremental checking enabled but no eligible
+private store, a fresh check reports `unmanaged`.
+
 ### Reporting modules and checking changed import components
 
 Use `checked-modules` to produce the same typed artifacts with a module
