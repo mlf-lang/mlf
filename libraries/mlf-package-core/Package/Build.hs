@@ -11,10 +11,12 @@
 module Package.Build where
 
 import qualified Bootstrap.ArtifactGraph as Graph
+import qualified Bootstrap.ArtifactManifest as AM
 import qualified Bootstrap.ArtifactPair as Pair
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactTypes as AT
 import qualified Bootstrap.BinaryCodec as Bytes
+import qualified Bootstrap.BuiltinPreludeContext as Builtin
 import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as Codegen
@@ -1065,6 +1067,8 @@ validateBackend options = do
         _ -> False
   O.require (valid && supportedBackend (J.getText "backend" "llvm" options)) "invalid code generation backend"
   O.require (S.not (explicitBackend options && J.has "ncg" options)) "--backend and --backend-crate conflict with --ncg"
+  O.require (S.not (installedMode options) || S.null (J.items (J.getObject "backend-crates" options)))
+    "installed linking uses one backend"
   O.require
     (S.not (directBackend options && S.any (\key -> J.has key options) ["pgo-use", "pgo-target", "pgo-generate"]))
     "mlf-ncg does not support LLVM PGO"
@@ -1268,7 +1272,9 @@ create g options buildDirectory =
       else ioReturn ()
     let toolchain = case nativeTarget of
           Left reason -> J.set "native-crate-unavailable" (J.str reason) identity
-          Right target -> J.set "native-crate-target" target identity
+          Right target ->
+            let selected = if installedMode options then J.set "export_abi" (J.str NativeCrate.isolatedABI) target else target
+             in J.set "native-crate-target" selected identity
     rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
     cSlot <- stToIO (newSTArray 1 Nothing)
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
@@ -1343,7 +1349,7 @@ isolateWithCache b path =
 
 reportKeys :: [String]
 reportKeys =
-  O.words "commands builds crates releases codegen object_producers native_inputs runtime_header_bindings dependency_modes tests pending-publications"
+  O.words "commands builds crates module_checks library_reuse releases codegen object_producers native_inputs runtime_header_bindings dependency_modes tests pending-publications"
 
 mergeReport :: Builder -> J.Json -> IO ()
 mergeReport b saved =
@@ -2931,10 +2937,16 @@ installedClosure witness plan root = Pair.attempt (do
 installationFiles (Installation _ _ rows _ _ _) =
   S.concatMap (\(path,_) -> [path,Artifact.objectPath path]) rows
 
-linkInstallation (Installation scope _ rows _ objects root) = do
+-- The interpreter consumes a closed, checked term. No factory, template
+-- or native artifact crosses this boundary. Native emission still needs
+-- an explicit request for an isolated installation.
+installationTerm (Installation _ _ _ _ objects root) =
+  Artifact.linkCheckedObjects objects (Artifact.crateId (Artifact.objectInterface root))
+
+linkInstallation closure@(Installation scope _ rows _ _ _) = do
   S.ensure (S.not (NativeCrate.isIsolated scope)) "isolated link requires a native request"
   let ifaces = S.map S.snd rows
-  checked <- Artifact.linkCheckedObjects objects (Artifact.crateId (Artifact.objectInterface root))
+  checked <- installationTerm closure
   Right (checked,Codegen.closureStrictRows ifaces,Codegen.closureNewtypeRows ifaces)
 
 -- The producer and receipt verifier must agree on the exact ordering and
@@ -3109,7 +3121,9 @@ stageCheckedTarget noInc receipt work = do
 -- admission. Scheduler.checkModules keeps these in its local done list
 -- for this invocation. The on-disk request contains only locations and pins.
 data ModuleSupply = ModuleSupply Graph.Installed String (Maybe Graph.ModuleAdmission)
-data ModuleResult = ModuleResult String [ModuleSupply]
+data ModuleSurface = ModuleSurface [String] Bool
+
+data ModuleResult = ModuleResult String [ModuleSupply] ModuleSurface
 
 modulePath :: ModuleSupply -> String
 modulePath (ModuleSupply (Graph.Installed _ path _ _ _) _ _) = path
@@ -3118,19 +3132,135 @@ moduleRecord :: ModuleSupply -> String
 moduleRecord (ModuleSupply (Graph.Installed name path pin direct implicit) _ _) =
   pack [name,path,pin,pack direct,S.fromMaybe "" implicit]
 
-moduleBuiltin :: Builder -> IO ModuleSupply
-moduleBuiltin b = do
+-- Use the same dependency-first inventory as the check. In particular,
+-- do not recover edges, identities or digests from a candidate artifact.
+moduleLinkPlan :: [ModuleSupply] -> String
+moduleLinkPlan supplies =
+  let row item@(ModuleSupply _ co _) = pack [moduleRecord item,Artifact.objectPath (modulePath item),co]
+   in pack ["MLF-CRATE-LINK-2",pack (S.map row supplies)]
+
+moduleCheckedFiles :: [ModuleSupply] -> J.Json
+moduleCheckedFiles supplies =
+  let pair (ModuleSupply (Graph.Installed _ path ci _ _) co _) =
+        [(path,J.str ci),(Artifact.objectPath path,J.str co)]
+   in J.object (S.concatMap pair supplies)
+
+moduleCrate :: ModuleSupply -> String
+moduleCrate (ModuleSupply (Graph.Installed name _ _ _ _) _ _) = name
+
+installedMode options = eqString (J.getText "link-mode" "" options) "installed"
+
+requireModuleFiles proof = do
+  current <- validDependencyFiles proof
+  O.require current "checked module inputs changed during native compilation"
+
+moduleRoot (ModuleResult dir supplies _) = case S.reverse supplies of
+  [] -> O.fatal "empty module publication"
+  root : rest -> do
+    O.require (eqString (modulePath root) (dir ++ "/unit.mlfci")) "wrong module publication root"
+    ioReturn (root,S.reverse rest)
+
+installedArguments scratch plan options = do
+  let file = scratch ++ "/installed.plan"
+  O.writeAtomic file plan
+  ioReturn ("--installed" : file : options)
+
+moduleLibrary b prior result@(ModuleResult _ supplies (ModuleSurface _ hasValues)) = do
+  (root,rows,context) <- moduleBindings prior result
+  let target = J.get "native-crate-target" (tools b)
+      owner = moduleCrate root
+      metadata = modulePath root
+      proof = moduleCheckedFiles supplies
+      plan = moduleLinkPlan supplies
+      base = Native.producerInputsFromProof target owner proof
+  -- A checked library may provide only types or instances. Do not
+  -- request an empty native factory or suppress a failed compilation.
+  if S.not hasValues
+    then do
+      requireModuleFiles proof
+      ioReturn (missingNative owner "native crate has no value exports")
+    else do
+      digest <- fingerprint b (J.str plan)
+      let body = J.get (Artifact.objectPath metadata) proof
+          scoped = J.set "installation" context (J.set "object" body base)
+      inputs <- libraryInputs b (J.set "installed-plan" (J.str digest) scoped)
+      codegen <- codegenDirectory b owner
+      hint <- installedProductHint b codegen rows inputs
+      library <- runBuildStepSerial b
+        (buildLibraryStep (Just (plan,hint)) True Nothing b metadata inputs J.Null J.Null J.Null)
+      requireModuleFiles proof
+      rememberInstalledProduct hint library
+      let row = J.get "installed" library
+          address item = (modulePath item,moduleCrate item)
+          pinned = Native.pinnedRowBy S.id (S.map address supplies) metadata inputs row
+      ioReturn (if eligibleNative row then J.set "pinned" pinned row else row)
+
+-- Preserve the checked order, edges, implicit imports and actual factory
+-- contracts. A moved publication alone cannot change this code identity.
+moduleBindings prior result@(ModuleResult _ supplies (ModuleSurface surfaces _)) = do
+  (root,imports) <- moduleRoot result
+  let dependency item =
+        let key = moduleCrate item
+         in if eqString key Artifact.builtinCrateIdentity
+              then ioReturn (missingNative key "checked builtin")
+              else case S.lookup eqString (O.parent (modulePath item)) prior of
+                Nothing -> O.fatal ("missing checked provider: " ++ key)
+                Just row -> do
+                  O.require (J.equal (J.get "crate_id" row) (J.str key)) "different native provider"
+                  ioReturn row
+  rows <- S.mapM dependency imports
+  let locations = Map.fromList compareString (S.map (\item -> (modulePath item,moduleCrate item)) supplies)
+      resolve path = case Map.lookup compareString path locations of
+        Nothing -> O.fatal "unknown installed program dependency"
+        Just dependencyName -> ioReturn dependencyName
+      surface (ModuleSupply (Graph.Installed pkgId _ _ paths builtin) _ _,logical) = do
+        direct <- S.mapM resolve paths
+        implicit <- case builtin of Nothing -> ioReturn ""; Just path -> resolve path
+        ioReturn (J.str (pack [pkgId,logical,pack direct,implicit]))
+      choice row = info [("crate",J.get "crate_id" row),("identity",J.get "identity" row),
+                         ("contract",J.get "contract_sha256" row)]
+  O.require (S.length supplies == S.length surfaces) "missing installed module surface"
+  layout <- S.mapM surface (S.zip supplies surfaces)
+  let builtins = S.filter (\item -> eqString (moduleCrate item) Artifact.builtinCrateIdentity) supplies
+      context = info [("layout",J.Array layout),("builtin",moduleCheckedFiles builtins),
+                      ("factories",J.Array (S.map choice rows))]
+  ioReturn (root,rows,context)
+
+moduleProgram b pkg name target prior result@(ModuleResult dir supplies _) = do
+  (root,rows,context) <- moduleBindings prior result
+  let owner = moduleCrate root
+      proof = moduleCheckedFiles supplies
+      metadata = modulePath root
+      digest path = J.getText path "" proof
+  emission <- runBuildStepSerial b
+    (emitProgramStep (Just (moduleLinkPlan supplies,proof,context)) b owner dir
+      (digest metadata) (digest (Artifact.objectPath metadata)) (Just rows))
+  requireModuleFiles proof
+  let emitted = artifactPath emission
+  object <- runBuildStepSerial b (nativeObjectStep (Just owner) b emitted J.empty)
+  runtime <- runtimeObjectWithPgo b J.empty
+  linked <- linkPackageResult b (artifactPath object) runtime emitted J.empty
+  runBuildStepSerial b (assembleStep (Just proof) b pkg name target dir emitted (artifactPath linked) J.empty)
+
+-- Keep the compiler's checked Prelude with the installation it supplied.
+-- A standalone manager still prepares its own independent reference.
+data ModuleBuiltin = ModuleBuiltin ModuleSupply (() -> Maybe Builtin.PreparedPrelude)
+
+moduleBuiltin = moduleBuiltinWith Crate.ensureBuiltin (\() -> Nothing)
+
+moduleBuiltinWith install witness b = do
   let digest = J.getText "sha256" "" (J.get "compiler" (tools b))
       prefix = cacheDirectory b ++ ("/.module-state/builtin/" ++ (digest ++ "/unit"))
   O.mkdir (O.parent prefix)
-  ci <- ioBind (Crate.ensureBuiltin prefix) (S.either O.fatal ioReturn)
+  ci <- ioBind (install prefix) (S.either O.fatal ioReturn)
   meta <- fileDigest ci
   body <- fileDigest (Artifact.objectPath ci)
-  ioReturn (ModuleSupply (Graph.Installed Artifact.builtinCrateIdentity ci meta [] Nothing) body Nothing)
+  let files = ModuleSupply (Graph.Installed Artifact.builtinCrateIdentity ci meta [] Nothing) body Nothing
+  ioReturn (ModuleBuiltin files witness)
 
 -- A PLAN-2 read checks only interfaces. Reopen the object inventory from
 -- the scheduler's locations, including the legacy builtin pair.
-moduleObjects supplies names verifyReport remember = do
+moduleObjects witness supplies names verifyReport remember = do
   let bind (ModuleSupply item@(Graph.Installed pkg path _ _ _) co prior) =
         let file = if eqString pkg Artifact.builtinCrateIdentity then Nothing else Just (Artifact.objectPath path)
          in (item,file,S.mapOptional (\proof -> (proof,co)) prior)
@@ -3143,7 +3273,7 @@ moduleObjects supplies names verifyReport remember = do
             ioReturn (S.either (\_ -> False) (\_ -> True) result)
           else ioReturn (eqString (Artifact.crateObjectFingerprint iface) co)
   budget <- S.either O.fatal ioReturn (AT.start Bytes.defaultLimits 268435456)
-  loaded <- Graph.loadModuleObjects budget (S.map bind supplies)
+  loaded <- Graph.loadModuleObjects budget witness (S.map bind supplies)
   case loaded of
     Left _ -> ioReturn False
     Right providers -> case S.reverse providers of
@@ -3153,7 +3283,12 @@ moduleObjects supplies names verifyReport remember = do
         ok <- S.mapM verify (S.zip supplies providers)
         let valid = S.length ok == S.length supplies && S.and ok && verifyReport imports total &&
               S.eqList eqString names (S.sortBy compareString (Artifact.crateModules (Graph.interface root)))
-        if valid then remember proof else ioReturn ()
+        let surface (provider,_) = case Graph.dependency provider of
+              AM.Dependency _ logical _ _ -> logical
+            exports = Artifact.crateBindings (Graph.interface root)
+        if valid
+          then remember proof (ModuleSurface (S.map surface providers) (S.not (S.null exports)))
+          else ioReturn ()
         ioReturn valid
 
 -- A failed lowering can reject a trial before inference. A discarded run
@@ -3232,9 +3367,9 @@ moduleSourceCheck items =
 -- expected request only from the caller's prepared values. Neither the
 -- mutable files nor the compiler output can supply that expectation.
 validateModuleCrate ::
-  String -> [String] -> J.Json -> Bool -> String -> (String -> J.Json -> [ModuleSupply]) ->
-  String -> ((String,J.Json,J.Json,Graph.ModuleAdmission) -> IO ()) -> String -> IO Bool
-validateModuleCrate identity names inputs disabled request inventory cache remember dir = do
+  (() -> Maybe Builtin.PreparedPrelude) -> String -> [String] -> J.Json -> Bool -> String -> (String -> J.Json -> [ModuleSupply]) ->
+  String -> ((String,J.Json,J.Json,Graph.ModuleAdmission,ModuleSurface) -> IO ()) -> String -> IO Bool
+validateModuleCrate witness identity names inputs disabled request inventory cache remember dir = do
   let expected = O.words "unit.mlfci unit.mlfco unit.pin"
       required = if disabled then expected else "unit.queries" : expected
   stamp <- readProofJson (dir ++ "/artifact.json")
@@ -3246,16 +3381,16 @@ validateModuleCrate identity names inputs disabled request inventory cache remem
           then do
             let reportPath = dir ++ "/unit.queries"
                 -- Never transfer a proof from the temporary publication.
-                keep report proof =
+                keep report proof surfaces =
                   if eqString dir (cache ++ ("/" ++ J.getText "key" "" value))
-                    then remember (dir,files,report,proof)
+                    then remember (dir,files,report,proof,surfaces)
                     else ioReturn ()
                 admit extra report verify = do
                   pin <- readFile (dir ++ "/unit.pin")
                   actual <- ioBind (byteArrayFromString pin) byteArrayDigest
                   let receipt = J.getText "unit.mlfci" "" files ++ ("\n" ++ (request ++ (extra ++ "\n")))
                   if eqString pin receipt && J.equal (J.str actual) (J.get "unit.pin" files)
-                    then moduleObjects (inventory dir files) names verify (keep report)
+                    then moduleObjects witness (inventory dir files) names verify (keep report)
                     else ioReturn False
             present <- fileExists reportPath
             if disabled
@@ -3271,13 +3406,13 @@ validateModuleCrate identity names inputs disabled request inventory cache remem
     _ -> ioReturn False
 
 checkModuleCrate ::
-  Builder -> ModuleSupply -> M.Package -> Maybe J.Json -> String -> String ->
+  Builder -> ModuleBuiltin -> M.Package -> Maybe J.Json -> String -> String ->
   [M.Module] -> [ModuleResult] -> Bool -> IO ModuleResult
-checkModuleCrate b builtin pkg target kind entry modules dependencies noPrelude = do
+checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules dependencies noPrelude = do
   let identity = M.crateIdentity pkg kind
       allowed = M.allowPreludeModule pkg kind
-      inputsOf (ModuleResult _ rows) = rows
-      locations = S.map (\(ModuleResult dir _) -> dir) dependencies
+      inputsOf (ModuleResult _ rows _) = rows
+      locations = S.map (\(ModuleResult dir _ _) -> dir) dependencies
       direct = S.map (\dir -> dir ++ "/unit.mlfci") locations
       supplies = S.nubBy (\x y -> eqString (modulePath x) (modulePath y)) (builtin : S.concatMap inputsOf dependencies)
       builtinPath = modulePath builtin
@@ -3319,7 +3454,7 @@ checkModuleCrate b builtin pkg target kind entry modules dependencies noPrelude 
         -- Retain the checked snapshot across the cache unlock. The path
         -- alone cannot identify the report of this invocation.
         saved <- stToIO (newSTArray 1 Nothing)
-        let validate = validateModuleCrate identity names inputs disabled request inventory (cacheDirectory b)
+        let validate = validateModuleCrate witness identity names inputs disabled request inventory (cacheDirectory b)
               (\validated -> stToIO (writeSTArray saved 0 (Just validated)))
             produce work = StepIO (do
               O.mkdir path
@@ -3346,12 +3481,12 @@ checkModuleCrate b builtin pkg target kind entry modules dependencies noPrelude 
           validated <- stToIO (readSTArray saved 0)
           case validated of
             Nothing -> O.fatal "missing checked module publication"
-            Just (location,files,report,proof) -> do
+            Just (location,files,report,proof,surfaces) -> do
               O.require (eqString dir location && J.equal files (J.get "files" result)) "changed checked module publication"
               let detail = if hit || disabled then summary else J.set "report" report summary
                   published = S.snoc supplies (root location files (Just proof))
               record b "module_checks" detail
-              ioReturn (StepUnlock keyLock (ioReturn (StepDone (ModuleResult dir published))))))
+              ioReturn (StepUnlock keyLock (ioReturn (StepDone (ModuleResult dir published surfaces))))))
   -- The scope lock is independent of the input digest. It covers staging,
   -- execution and receipt validation for edits sharing the same output.
   -- Only the child takes P then Q while it runs. Take P again for transfer.
@@ -4196,7 +4331,9 @@ nativeLibraryKind = "native crate library"
 -- A fixed-point compiler must emit the same symbols when rebuilt with its
 -- own executable or a different cache directory. The artifact key and
 -- admission receipt independently bind the producer, layout and all bodies.
-nativeSymbol b crate = fingerprint b (obj2 "crate" (J.str crate) "export-abi" (J.str Native.exportAbi))
+nativeSymbol b = nativeSymbolFor b Native.exportAbi
+
+nativeSymbolFor b abi crate = fingerprint b (obj2 "crate" (J.str crate) "export-abi" (J.str abi))
 
 nativeLibraryInputs b metadata = do
   result <-
@@ -4467,35 +4604,25 @@ verifyFreshNativeInputs b metadata expectedInputs = do
     (J.equal freshInputs expectedInputs)
     "checked crate or native provider inputs changed while acquiring native library cache lock"
 
-expectedNativeStampFiles :: Bool -> Bool -> [String]
-expectedNativeStampFiles direct eligible =
-  if direct
-    then
-      if eligible
-        then ["contract.json", "native.json", "unfoldings.mlfu", "unit.o"]
-        else []
-    else
-      if eligible
-        then ["contract.json", "library.ll", "native.json", "unfoldings.mlfu", "unit.o"]
-        else ["contract.json", "library.ll", "native.json"]
+expectedNativeStampFiles :: String -> Bool -> Bool -> [String]
+expectedNativeStampFiles abi direct eligible =
+  let source = if direct then [] else ["library.ll"]
+      machine = if eligible then ["unit.o"] else []
+      tables = if eligible && eqString abi Native.exportAbi then ["unfoldings.mlfu"] else []
+   in if direct && S.not eligible
+        then []
+        else "contract.json" : S.append source ("native.json" : S.append tables machine)
 
-exactNativeDiskInventory :: String -> Bool -> Bool -> IO Bool
-exactNativeDiskInventory dir direct eligible =
-  let expectedStamp = expectedNativeStampFiles direct eligible
-   in if S.null expectedStamp
-        then ioReturn False
-        else do
-          dirPresent <- directoryExists dir
-          if S.not dirPresent
-            then ioReturn False
-            else do
-              let expectedDisk = "artifact.json" : expectedStamp
-              diskEntries <- O.entries dir
-              if S.not (S.eqList eqString diskEntries expectedDisk)
-                then ioReturn False
-                else do
-                  regular <- S.mapM (\name -> fileExists (dir ++ ("/" ++ name))) diskEntries
-                  ioReturn (S.and regular)
+exactNativeDiskInventory :: String -> [String] -> IO Bool
+exactNativeDiskInventory dir expectedStamp = do
+  dirPresent <- directoryExists dir
+  if S.null expectedStamp || S.not dirPresent
+    then ioReturn False
+    else do
+      diskEntries <- O.entries dir
+      if S.eqList eqString diskEntries ("artifact.json" : expectedStamp)
+        then ioBind (S.mapM (\name -> fileExists (dir ++ "/" ++ name)) diskEntries) (S.compose ioReturn S.and)
+        else ioReturn False
 
 -- Strict single admission predicate for native library artifacts (P0-D).
 -- Governs warm reuse, pre-publication verification, post-publication
@@ -4505,7 +4632,9 @@ exactNativeDiskInventory dir direct eligible =
 -- exact backend/status-specific directory inventory on disk (including LLVM
 -- library.ll and rejecting unlisted extra files or subdirectories).
 strictValidNativeArtifact :: Builder -> String -> J.Json -> String -> String -> IO Bool
-strictValidNativeArtifact b key inputs identity path = do
+strictValidNativeArtifact b = strictNativeUsing (cachedNativeRow b) b
+
+strictNativeUsing readRow b key inputs identity path = do
   own <- cachedCacheValid b path key
   if S.not own
     then ioReturn False
@@ -4520,7 +4649,7 @@ strictValidNativeArtifact b key inputs identity path = do
       if S.not directOk
         then ioReturn False
         else do
-          checked <- cachedNativeRow b path key inputs identity
+          checked <- readRow path key inputs identity
           case checked of
             Left _ -> ioReturn False
             Right _ -> ioReturn True
@@ -4533,21 +4662,52 @@ nativeLibraryJobStep b metadata =
         ioReturn (buildNativeLibraryCoreStep True Nothing b metadata inputs providers providersDigest unfoldingTables)
     )
 
-buildNativeLibraryCoreStep strict retained b metadata inputs providers providersDigest unfoldingTables =
+buildNativeLibraryCoreStep = buildLibraryStep Nothing
+
+buildLibraryStep installed strict retained b metadata inputs providers providersDigest unfoldingTables =
   StepIO
     ( do
         let owner = J.getText "crate_id" "" inputs
             direct = directInputsFor b inputs
             source = libraryFile direct
-        identity <- nativeSymbol b owner
+            abi = case installed of Nothing -> Native.exportAbi; Just _ -> NativeCrate.isolatedABI
+            closure = J.get "checked_closure" inputs
+        identity <- nativeSymbolFor b abi owner
         key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs)
         emitted <- stToIO (newSTArray 1 "")
-        let validate path = strictValidNativeArtifact b key inputs identity path
-            beforeLockCheck =
-              if strict
-                then verifyFreshNativeInputs b metadata inputs
-                else ioReturn ()
-            buildAction work =
+        admitted <- stToIO (newSTArray 1 Nothing)
+        let capture dir actual basis symbol = do
+              checked <- cachedNativeObjectFor abi dir actual basis symbol
+              case checked of
+                Right row -> if eqString dir (cacheDirectory b ++ ("/" ++ key))
+                  then stToIO (writeSTArray admitted 0 (Just row))
+                  else ioReturn ()
+                Left _ -> ioReturn ()
+              ioReturn checked
+            validate = case installed of
+              Nothing -> strictValidNativeArtifact b key inputs identity
+              Just _ -> strictNativeUsing capture b key inputs identity
+            beforeLockCheck = case installed of
+              Just _ -> requireModuleFiles closure
+              Nothing -> if strict then verifyFreshNativeInputs b metadata inputs else ioReturn ()
+            request scratch work = case installed of
+              Nothing -> libraryRequestOptionsIn scratch work identity closure providers unfoldingTables
+              Just (plan,_) -> do
+                args <- nativeRequest scratch
+                  (info [("kind",J.str "library"),("identity",J.str identity),
+                         ("contract",J.str (work ++ "/contract.json")),("checked_closure",closure)])
+                installedArguments scratch plan args
+            publish work = do
+              published <- Native.publishFor abi work inputs identity
+              case published of
+                Left message -> O.fatal message
+                Right _ -> ioReturn (StepDone ())
+            buildAction work = case installed of
+              Just (_,Just path) -> StepIO (do
+                reused <- reuseInstalledLibrary b inputs direct identity path work
+                if reused then publish work else ioReturn (emitLibrary work))
+              _ -> emitLibrary work
+            emitLibrary work =
               StepIO
                 ( do
                     let product = work ++ source
@@ -4564,7 +4724,7 @@ buildNativeLibraryCoreStep strict retained b metadata inputs providers providers
                                   ( StepPushCleanup
                                       reqDir
                                       ( do
-                                          options <- libraryRequestOptionsIn reqDir work identity (J.get "checked_closure" inputs) providers unfoldingTables
+                                          options <- request reqDir work
                                           ioReturn
                                             ( bindStep
                                                 (emitUnitStep b work direct True product (metadata : options))
@@ -4623,12 +4783,7 @@ buildNativeLibraryCoreStep strict retained b metadata inputs providers providers
                               ioReturn
                                 ( bindStep
                                     objectStep
-                                    ( \() -> do
-                                        published <- Native.publish work inputs identity
-                                        case published of
-                                          Left message -> O.fatal message
-                                          Right _ -> ioReturn (StepDone ())
-                                    )
+                                    (\() -> publish work)
                                 )
                           )
                       )
@@ -4641,7 +4796,23 @@ buildNativeLibraryCoreStep strict retained b metadata inputs providers providers
           ( bindStep
               cacheStep
               ( \result -> do
-                  contract <- cachedReadJson b (artifactPath result ++ "/contract.json")
+                  (contract,publication) <- case installed of
+                    Nothing -> do
+                      value <- cachedReadJson b (artifactPath result ++ "/contract.json")
+                      ioReturn (value,result)
+                    Just _ -> do
+                      chosen <- stToIO (readSTArray admitted 0)
+                      case chosen of
+                        Nothing -> O.fatal "missing installed library publication"
+                        Just row -> do
+                          let files = J.get "files" result
+                          O.require (J.equal (J.get "contract_sha256" row) (J.get "contract.json" files) &&
+                            J.equal (J.get "sha256" row) (J.get "unit.o" files)) "changed installed library publication"
+                          produced <- stToIO (readSTArray emitted 0)
+                          if eqString produced "" && S.not (J.getBool "cached" False result)
+                            then record b "library_reuse" (obj2 "crate" (J.str owner) "key" (J.str key))
+                            else ioReturn ()
+                          ioReturn (J.get "contract" row,J.set "installed" row result)
                   if directBackend (config b) && J.has "unit.o" (J.get "files" result)
                     then do
                       generated <- stToIO (readSTArray emitted 0)
@@ -4661,7 +4832,7 @@ buildNativeLibraryCoreStep strict retained b metadata inputs providers providers
                               ( J.set
                                   "status"
                                   (J.str (J.getText "status" "" contract))
-                                  (J.set "inputs" inputs result)
+                                  (J.set "inputs" inputs publication)
                               )
                           )
                   ioReturn (StepDone enriched)
@@ -4701,6 +4872,7 @@ nativeStampFiles key inputs value = case value of
   _ -> Left "invalid native producer receipt"
 
 cachedNativeObjectUsing ::
+  String ->
   (String -> IO (Either String J.Json)) ->
   (String -> IO (Either String String)) ->
   (String -> IO String) ->
@@ -4709,7 +4881,7 @@ cachedNativeObjectUsing ::
   J.Json ->
   String ->
   IO (Either String J.Json)
-cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs symbol =
+cachedNativeObjectUsing abi readJsonFile digestFileFn fileDigestFn dir key inputs symbol =
   do
     let stamp = dir ++ "/artifact.json"
     parsed <- readJsonFile stamp
@@ -4725,13 +4897,13 @@ cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs sy
           Left message -> ioReturn (Left message)
           Right files ->
             do
-              checked <- Native.admitWith digestFileFn readJsonFile dir inputs symbol
+              checked <- Native.admitFor abi digestFileFn readJsonFile dir inputs symbol
               case checked of
                 Left message -> ioReturn (Left message)
                 Right row ->
                   let direct = hasDirectCodegen inputs
                       eligible = eligibleNative row
-                      expectedStamp = expectedNativeStampFiles direct eligible
+                      expectedStamp = expectedNativeStampFiles abi direct eligible
                       actualKeys =
                         case files of
                           J.Object entries -> S.sortBy compareString (S.map S.fst entries)
@@ -4743,7 +4915,7 @@ cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs sy
                           if S.not (S.eqList eqString actualKeys expectedStamp)
                             then ioReturn (Left "native artifact file inventory does not match backend and status")
                             else do
-                              diskExact <- exactNativeDiskInventory dir direct eligible
+                              diskExact <- exactNativeDiskInventory dir expectedStamp
                               if S.not diskExact
                                 then ioReturn (Left "native artifact directory inventory does not match expected files")
                                 else do
@@ -4774,7 +4946,7 @@ cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs sy
                                                   && ( if eligible
                                                          then
                                                            J.equal (J.get "unit.o" files) (J.get "sha256" row)
-                                                             && J.equal (J.get "unfoldings.mlfu" files) (J.get "unfoldings_sha256" row)
+                                                             && (eqString abi NativeCrate.isolatedABI || J.equal (J.get "unfoldings.mlfu" files) (J.get "unfoldings_sha256" row))
                                                          else
                                                            eqString (J.getText "status" "" row) "unsupported"
                                                              && S.not (eqString (J.getText "reason" "" row) "")
@@ -4818,6 +4990,7 @@ cachedNativeSelectionWith b dir key inputs symbol =
       uncached = project (cachedNativeObject dir key inputs symbol)
       read =
         cachedNativeObjectUsing
+          Native.exportAbi
           (cachedReadJsonEither b)
           (cachedDigestFile b)
           (cachedFileDigest b)
@@ -4884,7 +5057,7 @@ cachedNativeRow b dir key inputs symbol = do
     Left message -> ioReturn (Left message)
     Right selection -> do
       let row = selectedNative selection
-      diskExact <- exactNativeDiskInventory dir (hasDirectCodegen inputs) (eligibleNative row)
+      diskExact <- exactNativeDiskInventory dir (expectedNativeStampFiles Native.exportAbi (hasDirectCodegen inputs) (eligibleNative row))
       if diskExact
         then ioReturn (Right row)
         else do
@@ -4892,7 +5065,9 @@ cachedNativeRow b dir key inputs symbol = do
           ioReturn (Left "native artifact directory inventory does not match expected files")
 
 cachedNativeObject :: String -> String -> J.Json -> String -> IO (Either String J.Json)
-cachedNativeObject = cachedNativeObjectUsing Native.readJson Native.digestFile fileDigest
+cachedNativeObject = cachedNativeObjectFor Native.exportAbi
+
+cachedNativeObjectFor abi = cachedNativeObjectUsing abi Native.readJson Native.digestFile fileDigest
 
 nativeSelectionWithInputs b profile graphRows inputs (metadata, iface) =
   let id = Artifact.crateId iface
@@ -4993,9 +5168,11 @@ nativeRequest work request = do
   J.write path (J.set "format" (J.str "mlf-native-request-v1") request)
   ioReturn ["--native-request", path]
 
-nativeArguments b work rows report = do
+nativeArguments b = nativeArgumentsFor (J.get "native-crate-target" (tools b))
+
+nativeArgumentsFor targetConfig work rows report = do
   let target = work ++ "/native-target.json"; plan = work ++ "/native-plan.json"
-  J.write target (J.get "native-crate-target" (tools b))
+  J.write target targetConfig
   targetHash <- fileDigest target
   J.write
     plan
@@ -5153,6 +5330,147 @@ nativeLinkInventory rows report = do
           (S.filter (\row -> S.elem eqString (id row) selected) eligible)
   ioReturn (info [("dependency_modes", J.Array decisions), ("objects", J.Array objects)])
 
+installedInventory rows report = do
+  inventory <- nativeLinkInventory rows report
+  let selected = S.map (J.get "dependency") (J.values (J.get "objects" inventory))
+  O.require (J.equal (J.get "selected" report) (J.Array selected) &&
+    S.length (J.values (J.get "dependency_modes" report)) == S.length rows &&
+    J.equal (J.getOr "direct_references" (J.Array []) report) (J.Array []))
+    "invalid installed program selection"
+  ioReturn inventory
+
+programProducts :: Bool -> [String]
+programProducts direct = ["codegen-query.json","native-dependencies.json","native-report.json",
+                          if direct then "program.o" else "program.ll"]
+
+programObjects inventory =
+  let object row = info [("dependency",J.get "dependency" row),("path",J.get "path" row),("sha256",J.get "sha256" row)]
+   in J.Array (S.map object (J.values (J.get "objects" inventory)))
+
+-- The hint names a candidate and pins its files. Check the stamp, file
+-- hashes, compiler, target, checked root, ordered surfaces and exact factory
+-- contracts. No path from a previous dependency list is opened. In particular,
+-- a program containing checked fallback code must never cross a private edit.
+installedProductHint b codegen rows inputs = do
+  let supported row = eqString (J.getText "crate_id" "" row) Artifact.builtinCrateIdentity || eligibleNative row
+  disabled <- nonIncrementalCrateMode b
+  if disabled || S.not (S.all supported rows && S.any eligibleNative rows)
+    then ioReturn Nothing
+    else do
+      target <- fingerprint b (J.get "target" inputs)
+      ioReturn (Just (codegen ++ ("/installed-" ++ target ++ ".json")))
+
+installedCodeInputs inputs =
+  let physical = if J.has "crate_id" inputs
+        then O.words "checked_closure installed-plan"
+        else O.words "crate-path metadata dependency-artifacts installed-plan"
+   in J.Object (S.filter (\(key,_) -> S.not (S.elem eqString key physical)) (J.items inputs))
+
+rememberInstalledProduct hint result = case hint of
+  Nothing -> ioReturn ()
+  Just path -> if J.getBool "cached" False result
+    then ioReturn ()
+    else do
+      _ <- O.catchAnyFatal (do
+        O.mkdir (O.parent path)
+        J.write path (obj2 "key" (J.get "key" result) "files" (J.get "files" result)))
+      ioReturn ()
+
+installedCandidate b kind inputs inventory path = do
+  old <- J.read path
+  let key = J.getText "key" "" old
+      dir = cacheDirectory b ++ ("/" ++ key)
+  O.require (validDigest (J.str key)) "invalid installed candidate key"
+  stamp <- J.read (dir ++ "/artifact.json")
+  let basis = J.get "inputs" stamp
+      files = J.get "files" stamp
+      keys = S.sortBy compareString (S.map S.fst (J.items files))
+  expected <- fingerprint b (obj2 "kind" (J.str kind) "inputs" basis)
+  O.require (eqString key expected && J.equal (J.str key) (J.get "key" stamp) &&
+    J.equal (installedCodeInputs inputs) (installedCodeInputs basis) &&
+    S.not (J.equal inputs basis) && S.eqList eqString keys inventory &&
+    J.equal files (J.get "files" old)) "different installed product"
+  exact <- exactNativeDiskInventory dir keys
+  O.require exact "changed installed product inventory"
+  ioReturn (key,dir,basis,files)
+
+copyInstalledFile dir files name dest = do
+  O.copy (dir ++ "/" ++ name) dest
+  actual <- fileDigest dest
+  O.require (J.equal (J.str actual) (J.get name files)) "changed installed code"
+  ioReturn actual
+
+-- Keep only the old code and contract. Publication always writes a fresh
+-- receipt and checks the actual closure before admitting the directory.
+reuseInstalledLibrary b inputs direct symbol path work = do
+  let abi = NativeCrate.isolatedABI
+      inventory = expectedNativeStampFiles abi direct True
+      products = S.filter (\name -> S.not (eqString name "native.json")) inventory
+      destination name = work ++ "/" ++ name
+      probe = do
+        (key,dir,basis,files) <- installedCandidate b nativeLibraryKind inputs inventory path
+        checked <- cachedNativeObjectFor abi dir key basis symbol
+        row <- S.either O.fatal ioReturn checked
+        O.require (eligibleNative row) "unsupported installed candidate"
+        S.mapM_ (\name -> do
+          _ <- copyInstalledFile dir files name (destination name)
+          ioReturn ()) products
+  tryInstalledProduct probe (S.map destination products)
+
+tryInstalledProduct probe outputs = do
+  found <- O.catchAnyFatal probe
+  case found of
+    Left _ -> do
+      S.mapM_ (\file -> do
+        present <- fileExists file
+        if present then O.remove file else ioReturn ()) outputs
+      ioReturn False
+    Right () -> ioReturn True
+
+reuseInstalledProgram b kind direct inputs rows hint product output = do
+  let probe path = do
+        (_,dir,basis,files) <- installedCandidate b kind inputs (programProducts direct) path
+        ok <- validFilesWith (\pathName -> ioBind (fileDigest pathName) (\digest -> ioReturn (Just digest))) dir files
+        O.require ok "changed installed program"
+        modes <- J.read (dir ++ "/native-report.json")
+        saved <- J.read (dir ++ "/native-dependencies.json")
+        previous <- installedInventory (J.values (J.get "dependency-artifacts" basis)) modes
+        current <- installedInventory rows modes
+        let factories inventory = S.map (\row -> info [("dependency",J.get "dependency" row),
+              ("identity",J.get "identity" row),("contract",J.get "contract_sha256" row)])
+              (J.values (J.get "objects" inventory))
+            selected = J.stringArray (S.map (J.getText "crate_id" "") (S.filter eligibleNative rows))
+        O.require (J.equal selected (J.get "selected" modes) && J.equal saved previous &&
+          J.equal (programObjects previous) (J.get "objects" modes) &&
+          S.eqList J.equal (factories previous) (factories current)) "different installed selection"
+        copied <- copyInstalledFile dir files (O.base (programFile direct)) product
+        O.require (S.not direct || J.equal (J.str copied) (J.get "object_sha256" modes)) "changed installed object"
+        J.write output (J.set "objects" (programObjects current) modes)
+  case hint of
+    Nothing -> ioReturn False
+    Just path -> tryInstalledProduct (probe path) [product,output]
+
+validInstalledProgram b direct inputs rows proof dir = do
+  let expected = programProducts direct
+      verify = do
+        stamp <- J.read (dir ++ "/artifact.json")
+        report <- J.read (dir ++ "/native-report.json")
+        saved <- J.read (dir ++ "/native-dependencies.json")
+        inventory <- installedInventory rows report
+        let selected = J.values (J.get "objects" inventory)
+            keys = S.sortBy compareString (S.map S.fst (J.items (J.get "files" stamp)))
+        verifyNativeLink b selected
+        ioReturn (J.equal inputs (J.get "inputs" stamp)
+          && S.eqList eqString expected keys
+          && J.equal saved inventory
+          && J.equal (J.get "objects" report) (programObjects inventory)
+          && (S.not direct || J.equal (J.get "object_sha256" report) (J.get "program.o" (J.get "files" stamp))))
+  requireModuleFiles proof
+  exact <- exactNativeDiskInventory dir expected
+  if exact
+    then ioBind (O.catchAnyFatal verify) (S.either (\_ -> ioReturn False) ioReturn)
+    else ioReturn False
+
 emptyNativeReport =
   info
     [ ("format", J.str Native.reportFormat),
@@ -5160,11 +5478,14 @@ emptyNativeReport =
       ("dependency_modes", J.Array [])
     ]
 
-emitCrateResultUsingStep b targetIdentity crate metadataHash objectHash choices =
+emitCrateResultUsingStep = emitProgramStep Nothing
+
+emitProgramStep installed b targetIdentity crate metadataHash objectHash choices =
   StepIO
     ( do
+        let isolated = case installed of Nothing -> False; Just _ -> True
         owner <-
-          if directBackend (config b)
+          if directBackend (config b) && S.not isolated
             then do
               loaded <- cachedReadInterface b (crate ++ "/unit.mlfci")
               case loaded of { Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface) }
@@ -5179,10 +5500,22 @@ emitCrateResultUsingStep b targetIdentity crate metadataHash objectHash choices 
               Nothing -> basis
               Just _ -> J.set "dependency-artifacts" (J.Array (S.map nativeChoiceKey rows)) basis
         codegen <- codegenDirectory b targetIdentity
-        O.mkdir codegen
-        retained <- validRetainedFor b direct crate metadataHash objectHash native
-        emissionInputs <- objectInputs b direct inputs
-        let buildAction work =
+        retained <- if isolated
+          then ioReturn False
+          else do
+            O.mkdir codegen
+            validRetainedFor b direct crate metadataHash objectHash native
+        configured <- case installed of
+          Nothing -> ioReturn inputs
+          Just (plan,_,context) -> do
+            digest <- fingerprint b (J.str plan)
+            let scoped = J.set "installation" context (J.set "target" (J.get "native-crate-target" (tools b)) inputs)
+            ioReturn (J.set "installed-plan" (J.str digest) scoped)
+        emissionInputs <- objectInputs b direct configured
+        hint <- if isolated then installedProductHint b codegen rows emissionInputs else ioReturn Nothing
+        rebound <- stToIO (newSTArray 1 False)
+        let kind = if direct then "MLF object emission" else "LLVM emission"
+            buildAction work =
               StepIO
                 ( do
                     let report = work ++ "/codegen-query.json"
@@ -5190,17 +5523,32 @@ emitCrateResultUsingStep b targetIdentity crate metadataHash objectHash choices 
                         emit arguments =
                           emitUnitStep b work direct False product ("--interface" : (crate ++ "/unit.mlfci") : arguments)
                         copy = O.copy (crate ++ "/" ++ retainedFile direct) product
-                    if S.not (S.null native)
+                    if isolated || S.not (S.null native)
                       then do
                         let output = work ++ "/native-report.json"
-                        nativeArgs <- nativeArguments b work native output
-                        emitStep <-
-                          if retained
-                            then do
-                              copy
-                              O.copy (crate ++ "/retained-native-report.json") output
-                              ioReturn (StepDone ())
-                            else ioReturn (emit nativeArgs)
+                        emitStep <- case installed of
+                          Just (plan,_,_) -> do
+                            reused <- reuseInstalledProgram b kind direct emissionInputs rows hint product output
+                            if reused
+                              then do
+                                stToIO (writeSTArray rebound 0 True)
+                                ioReturn (StepDone ())
+                              else do
+                                scratch <- temporaryDirectory (directory b) (directory b ++ "/native-req-")
+                                ioReturn (StepPushCleanup scratch (do
+                                  args <- nativeArguments b scratch native output
+                                  options <- installedArguments scratch plan args
+                                  ioReturn (bindStep (emit options) (\() -> do
+                                    O.remove scratch
+                                    ioReturn (StepPopCleanup scratch (ioReturn (StepDone ())))))))
+                          Nothing -> do
+                            nativeArgs <- nativeArguments b work native output
+                            if retained
+                              then do
+                                copy
+                                O.copy (crate ++ "/retained-native-report.json") output
+                                ioReturn (StepDone ())
+                              else ioReturn (emit nativeArgs)
                         ioReturn
                           ( bindStep
                               emitStep
@@ -5252,20 +5600,22 @@ emitCrateResultUsingStep b targetIdentity crate metadataHash objectHash choices 
                               )
                           )
                 )
+        let action = case installed of
+              Nothing -> cachedResultStep b kind emissionInputs buildAction
+              Just (_,proof,_) ->
+                cachedCheckedResultStrictStep b kind emissionInputs (requireModuleFiles proof)
+                  (validInstalledProgram b direct emissionInputs rows proof) buildAction
         ioReturn
           ( bindStep
-              ( cachedResultStep
-                  b
-                  (if direct then "MLF object emission" else "LLVM emission")
-                  emissionInputs
-                  buildAction
-              )
+              action
               ( \result -> do
                   let artifact = artifactPath result
                   saved <- cachedReadJson b (artifact ++ "/codegen-query.json")
                   let reused = J.getBool "cached" False result
+                  restored <- stToIO (readSTArray rebound 0)
+                  rememberInstalledProduct hint result
                   let current =
-                        if reused
+                        if reused || restored
                           then
                             J.set
                               "input_reused"
@@ -5284,7 +5634,8 @@ emitCrateResultUsingStep b targetIdentity crate metadataHash objectHash choices 
                                       else
                                         if retained
                                           then "retained-root"
-                                          else if S.null native then "codegen-queries" else "native-crates"
+                                          else if restored then "installed-contracts"
+                                          else if isolated then "installed" else if S.null native then "codegen-queries" else "native-crates"
                                   )
                               )
                               current
@@ -5335,7 +5686,9 @@ llvmObjectFlags b profile =
     (S.append (J.getStrings "ir-flags" (tools b)) (S.append (objectFlags b) (pgoFlags profile)))
 
 nativeLLVMObjectWithPgoResultStep :: Builder -> String -> J.Json -> BuildStep J.Json
-nativeLLVMObjectWithPgoResultStep b emitted profile =
+nativeLLVMObjectWithPgoResultStep = nativeObjectStep Nothing
+
+nativeObjectStep moduleOwner b emitted profile =
   if S.not (directBackend (config b))
     then compileLLVMObjectStep b emitted profile
     else
@@ -5345,8 +5698,11 @@ nativeLLVMObjectWithPgoResultStep b emitted profile =
             let inputs = J.get "inputs" stamp
                 files = J.get "files" stamp
                 metadata = J.getText "crate-path" "" inputs ++ "/unit.mlfci"
-            loaded <- cachedReadInterface b metadata
-            owner <- case loaded of Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface)
+            owner <- case moduleOwner of
+              Just name -> ioReturn name
+              Nothing -> do
+                loaded <- cachedReadInterface b metadata
+                case loaded of Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface)
             let objStep =
                   if directCrate b owner
                     then
@@ -5653,7 +6009,9 @@ assembleTargetResultStep ::
   String ->
   J.Json ->
   BuildStep J.Json
-assembleTargetResultStep b p name target crate emitted linked profile =
+assembleTargetResultStep = assembleStep Nothing
+
+assembleStep installed b p name target crate emitted linked profile =
   StepIO
     ( do
         metadataHash <- cachedFileDigest b (crate ++ "/unit.mlfci")
@@ -5666,19 +6024,34 @@ assembleTargetResultStep b p name target crate emitted linked profile =
         let inputs =
               info
                 [("toolchain", tools b), ("target", target), ("crate-path", J.str crate), ("metadata", J.str metadataHash), ("object", J.str objectHash), (if direct then "program-object" else "llvm", J.str llvmHash), ("binary", J.str binaryHash)]
+            kind = "executable " ++ (M.packageName p ++ (":" ++ name))
+            basis = pgoInputs profile (J.set "native-dependencies" (J.str nativeInventory) inputs)
+            stamp dir proof = do
+              requireModuleFiles proof
+              saved <- readProofJson (dir ++ "/dependency-files.json")
+              let same name digest = do
+                    let path = dir ++ "/" ++ name
+                    present <- fileExists path
+                    if present then ioBind (fileDigest path) (S.compose ioReturn (eqString digest)) else ioReturn False
+              valid <- S.mapM (\(key,digest) -> same key digest)
+                [("unit.mlfci",metadataHash),("unit.mlfco",objectHash),(O.base product,llvmHash),
+                 ("native-dependencies.json",nativeInventory),(O.base (executable b "program"),binaryHash)]
+              ioReturn (S.and valid && S.maybe False (J.equal proof) saved)
+            cache = case installed of
+              Nothing -> cachedCheckedResultStep b kind basis (cachedValidCrateClosure b)
+              Just proof -> cachedCheckedResultStrictStep b kind (J.set "installed" proof basis)
+                (requireModuleFiles proof) (\dir -> stamp dir proof)
         ioReturn
           ( bindStep
-              ( cachedCheckedResultStep
-                  b
-                  ("executable " ++ (M.packageName p ++ (":" ++ name)))
-                  (pgoInputs profile (J.set "native-dependencies" (J.str nativeInventory) inputs))
-                  (cachedValidCrateClosure b)
+              ( cache
                   ( \work ->
                       StepIO
                         ( do
                             O.copy (crate ++ "/unit.mlfci") (work ++ "/unit.mlfci")
                             O.copy (crate ++ "/unit.mlfco") (work ++ "/unit.mlfco")
-                            O.copy (crate ++ "/dependency-files.json") (work ++ "/dependency-files.json")
+                            case installed of
+                              Nothing -> O.copy (crate ++ "/dependency-files.json") (work ++ "/dependency-files.json")
+                              Just proof -> J.write (work ++ "/dependency-files.json") proof
                             O.copy (emitted ++ product) (work ++ product)
                             O.copy (emitted ++ "/native-dependencies.json") (work ++ "/native-dependencies.json")
                             O.copy (executable b (linked ++ "/program")) (executable b (work ++ "/program"))

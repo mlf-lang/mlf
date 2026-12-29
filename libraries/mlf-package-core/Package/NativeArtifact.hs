@@ -43,14 +43,17 @@ pinnedPlanFormat = "MLF-PINNED-NATIVE-DEPENDENCIES-1"
 -- Interfaces are keyed by logical crate ID in the handoff. Their digests
 -- and the optional checked body come from the same admitted producer proof.
 pinnedRow :: [(String, Artifact.CrateInterface)] -> String -> J.Json -> J.Json -> J.Json
-pinnedRow graphRows metadata inputs native =
+pinnedRow = pinnedRowBy Artifact.crateId
+
+pinnedRowBy :: forall a. (a -> String) -> [(String, a)] -> String -> J.Json -> J.Json -> J.Json
+pinnedRowBy identify graphRows metadata inputs native =
   let checked = J.get "checked_closure" inputs
       member (path, iface) =
         if J.has path checked
           then
             Just
               ( J.object
-                  [("crate_id", J.str (Artifact.crateId iface)), ("sha256", J.get path checked)]
+                  [("crate_id", J.str (identify iface)), ("sha256", J.get path checked)]
               )
           else Nothing
       file path digest = J.object [("path", J.str path), ("sha256", digest)]
@@ -321,11 +324,13 @@ validDirectImports importCount value =
 validateContract :: String -> String -> String -> J.Json -> Either String J.Json
 validateContract = validateContractFor NativeCrate.compatible
 
-validateContractFor scope runtime identity symbol contract = case contract of
+validateContractFor scope = validateContractABI (NativeCrate.exportABI scope)
+
+validateContractABI abi runtime identity symbol contract = case contract of
   J.Object _ -> do
     let expected =
           [ ("format", crateFormat),
-            ("export_abi", NativeCrate.exportABI scope),
+            ("export_abi", abi),
             ("runtime_abi", runtime),
             ("crate_id", identity),
             ("identity", symbol)
@@ -339,7 +344,7 @@ validateContractFor scope runtime identity symbol contract = case contract of
             expected
       )
       "native compiler contract identity or ABI mismatch"
-    S.ensure (S.not (NativeCrate.isIsolated scope && (J.has "direct_workers" contract || J.has "direct_imports" contract)))
+    S.ensure (S.not (eqString abi NativeCrate.isolatedABI && (J.has "direct_workers" contract || J.has "direct_imports" contract)))
       "isolated native contract cannot use direct workers"
     case J.get "status" contract of
       J.String "eligible" ->
@@ -375,21 +380,32 @@ artifactReceiptWith ::
   J.Json ->
   String ->
   IO (Either String (J.Json, J.Json))
-artifactReceiptWith digest readManifest directory inputs symbol = do
+artifactReceiptWith = artifactReceiptFor exportAbi
+
+-- The resolver supplies the logical key. Only the compiler contract uses
+-- the ABI-specific physical symbol. Never choose the ABI from a saved file.
+artifactReceiptFor abi digest readManifest directory inputs symbol = do
   let manifest = directory ++ "/contract.json"
       object = directory ++ "/unit.o"
       unfoldings = directory ++ "/unfoldings.mlfu"
       identity = J.getText "crate_id" "" inputs
-      runtime = J.getText "runtime_abi" "" (J.get "target" inputs)
+      target = J.get "target" inputs
+      runtime = J.getText "runtime_abi" "" target
+      isolated = eqString abi NativeCrate.isolatedABI
+      check physical value = do
+        S.ensure (S.not isolated || J.equal (J.get "export_abi" target) (J.str abi)) "invalid isolated producer target"
+        validateContractABI abi runtime identity physical value
+  physical <- factoryIdentityFor abi symbol
   parsed <- readManifest manifest
-  case S.bindEither parsed (validateContract runtime identity symbol) of
+  case S.bindEither parsed (check physical) of
     Left message -> ioReturn (Left message)
     Right contract -> do
       contractHash <- digest manifest
       let eligible = J.equal (J.get "status" contract) (J.str "eligible")
+          withTable = eligible && S.not isolated
       objectHash <- if eligible then digest object else ioReturn (Right "")
-      unfoldingsHash <- if eligible then digest unfoldings else ioReturn (Right "")
-      strayUnfoldings <- if eligible then ioReturn False else fileExists unfoldings
+      unfoldingsHash <- if withTable then digest unfoldings else ioReturn (Right "")
+      strayUnfoldings <- if withTable then ioReturn False else fileExists unfoldings
       ioReturn
         ( do
             digestValue <- contractHash
@@ -398,12 +414,12 @@ artifactReceiptWith digest readManifest directory inputs symbol = do
             let emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             S.ensure
               (S.not strayUnfoldings)
-              "unsupported native cache directory contains unexpected unfoldings.mlfu"
+              (if isolated then "isolated native artifact cannot contain unfoldings.mlfu" else "unsupported native cache directory contains unexpected unfoldings.mlfu")
             S.ensure
               (S.not eligible || S.not (eqString machine emptySha))
               "native library object is empty"
             S.ensure
-              (S.not eligible || S.not (eqString unfoldingsDigest emptySha))
+              (S.not withTable || S.not (eqString unfoldingsDigest emptySha))
               "native library unfolding table is empty"
             let common =
                   [ ("status", J.get "status" contract),
@@ -413,7 +429,7 @@ artifactReceiptWith digest readManifest directory inputs symbol = do
                   ]
                 evidence =
                   if eligible
-                    then [("sha256", J.str machine), ("unfoldings_sha256", J.str unfoldingsDigest)]
+                    then ("sha256", J.str machine) : (if withTable then [("unfoldings_sha256", J.str unfoldingsDigest)] else [])
                     else [("reason", J.get "reason" contract)]
                 fields = S.append common evidence
                 receipt = J.Object (S.append [("format", J.str "MLF-NATIVE-ARTIFACT-1"), ("inputs", inputs)] fields)
@@ -425,8 +441,10 @@ artifactReceipt :: String -> J.Json -> String -> IO (Either String (J.Json, J.Js
 artifactReceipt directory inputs symbol = artifactReceiptWith digestFile readJson directory inputs symbol
 
 publish :: String -> J.Json -> String -> IO (Either String J.Json)
-publish directory inputs symbol = do
-  result <- artifactReceipt directory inputs symbol
+publish = publishFor exportAbi
+
+publishFor abi directory inputs symbol = do
+  result <- artifactReceiptFor abi digestFile readJson directory inputs symbol
   case result of
     Left message -> ioReturn (Left message)
     Right (receipt, row) -> do
@@ -449,12 +467,14 @@ admitWith ::
   J.Json ->
   String ->
   IO (Either String J.Json)
-admitWith digest readManifest directory inputs symbol = do
+admitWith = admitFor exportAbi
+
+admitFor abi digest readManifest directory inputs symbol = do
   saved <- readManifest (directory ++ "/native.json")
   case saved of
     Left message -> ioReturn (Left message)
     Right receipt -> do
-      result <- artifactReceiptWith digest readManifest directory inputs symbol
+      result <- artifactReceiptFor abi digest readManifest directory inputs symbol
       ioReturn
         ( S.bindEither
             result
@@ -713,9 +733,11 @@ verifyObject expectedTarget (path, expected) = do
 -- Requests and dependency rows carry the resolver's logical identity.
 -- The physical factory symbol is in a separate domain for each layout.
 factoryIdentity :: NativeCrate.Scope -> String -> IO String
-factoryIdentity scope key =
-  if NativeCrate.isIsolated scope && Release.validDigest key
-    then ioBind (byteArrayFromString (NativeCrate.exportABI scope ++ "\n" ++ key)) byteArrayDigest
+factoryIdentity scope = factoryIdentityFor (NativeCrate.exportABI scope)
+
+factoryIdentityFor abi key =
+  if eqString abi NativeCrate.isolatedABI && Release.validDigest key
+    then ioBind (byteArrayFromString (abi ++ "\n" ++ key)) byteArrayDigest
     else ioReturn key
 
 readProvider ::

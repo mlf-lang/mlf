@@ -573,6 +573,8 @@ runOrdinaryArgs mode paths arguments =
         ["--link-crate", file] -> crateCommand (PrintSource False) [] file
         "--run-crate" : rest -> case splitArguments rest of
           ([file], args) -> crateCommand RunSource args file
+          ([file, "--installed", plan], args) ->
+            ioBind (PlanBuild.installedTerm plan file) (runExecutable args)
           _ -> fatal usage
         _ -> source (PrintSource False) [] arguments
 
@@ -977,7 +979,7 @@ crateUsage :: String
 crateUsage =
   "Crate compilation\n"
     ++ "  emlf build --check-modules --plan FILE --build-dir DIR [--cache-dir DIR] [--target NAME] [--schedule split|fused] [--no-incremental]\n"
-    ++ "  emlf build --plan FILE [--target NAME] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] -o OUTPUT\n"
+    ++ "  emlf build --plan FILE [--target NAME] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native|installed] -o OUTPUT\n"
     ++ "  emlf --emit-object --object PATH [--target TRIPLE] [FILE | --expr SOURCE]  Write a native NCG object.\n"
     ++ "  emlf build --emit object --object PATH [--steps PLAN] SPEC -o PREFIX [--codegen-cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
@@ -994,4 +996,4 @@ crateUsage =
     ++ "  emlf build --emit library-llvm SPEC -o PREFIX --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf --show-crate FILE.mlfci\n"
     ++ "  emlf --link-crate FILE.mlfci\n"
-    ++ "  emlf --run-crate FILE.mlfci [-- ARG ...]\n"
+    ++ "  emlf --run-crate FILE.mlfci [--installed PLAN] [-- ARG ...]\n"

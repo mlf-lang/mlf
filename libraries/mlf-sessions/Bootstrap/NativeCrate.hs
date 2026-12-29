@@ -12,6 +12,7 @@
 module Bootstrap.NativeCrate
   ( Contract,
     nativeABI,
+    isolatedABI,
     Scope,
     compatible,
     isolated,
@@ -21,6 +22,8 @@ module Bootstrap.NativeCrate
     prepareLibraryFor,
     emitProgramFor,
     prepareProgramFor,
+    emitPinnedProgram,
+    preparePinnedProgram,
     contractIdentity,
     contractCrate,
     contractImports,
@@ -155,7 +158,10 @@ isIsolated scope = case scope of
   Compatible -> False
   Isolated _ _ -> True
 
-exportABI scope = if isIsolated scope then "mlf-crate-boxed/3" else nativeABI
+isolatedABI :: String
+isolatedABI = "mlf-crate-boxed/3"
+
+exportABI scope = if isIsolated scope then isolatedABI else nativeABI
 
 factoryHeaders scope full = case scope of
   Compatible -> full
@@ -2406,7 +2412,12 @@ emitProgramFromInterfacesWithDirect ::
   Either String (Either [(String, String)] ([String], [(String, String, String)]))
 emitProgramFromInterfacesWithDirect = emitProgramFor Compatible
 
-emitProgramFor scope templates verify requests headers =
+knownImports (crate, identity, keys, direct) = (crate, identity, Right keys, direct)
+
+emitProgramFor scope templates verify requests =
+  emitPinnedProgram scope templates verify (map knownImports requests)
+
+emitPinnedProgram scope templates verify requests headers =
   programFromContractsWithDirect scope LLVM.emitCheckedChunksWithFacts ABI.emitCrateExecutableWithDirectWorkersAndFacts templates verify requests (map A.dependencyContract headers)
 
 -- Selection can retry a checked implementation when linking a candidate
@@ -2414,11 +2425,14 @@ emitProgramFor scope templates verify requests headers =
 -- provider retry or a change of code generator.
 prepareProgramFromInterfacesWithDirect = prepareProgramFor Compatible
 
-prepareProgramFor scope templates verify requests headers =
+prepareProgramFor scope templates verify requests =
+  preparePinnedProgram scope templates verify (map knownImports requests)
+
+preparePinnedProgram scope templates verify requests headers =
   prepareProgramWithContracts scope templates verify requests (map A.dependencyContract headers)
 
 prepareCompiledProgramWithDirect compiled templates verify requests =
-  prepareProgramWithContracts Compatible templates verify requests (Session.compiledContracts compiled)
+  prepareProgramWithContracts Compatible templates verify (map knownImports requests) (Session.compiledContracts compiled)
 
 prepareProgramWithContracts scope =
   let fused strictRows newtypeRows requireIO checked =
@@ -2435,11 +2449,14 @@ programFromContractsWithDirect scope fused executable templates verify requests 
           owners = map (\(crate, _, _, _) -> crate) requests
           ownerCounts = multiplicities owners
           identities = multiplicities (map (\(_, identity, _, _) -> identity) requests)
-          admit (crate, identity, keys, (directWorkers, directImports)) = do
+          admit (crate, identity, imports, (directWorkers, directImports)) = do
             ensure
               (not (eqString crate root) && S.member compareString crate closure)
               "candidate is outside the root's dependencies"
             uniqueRequest crate identity ownerCounts identities
+            -- A rejected provider has no authenticated import list. Preserve
+            -- that rejection before comparing the layout with the checked body.
+            keys <- imports
             checkFactory scope crate keys directWorkers directImports
             base <- describeInterface (factoryHeaders scope byName) crate identity keys
             let c = withContractDirect directWorkers directImports base

@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module MLF.PlanBuild (run, runDag, installedLLVM, installedNative, objectCommand, objectCommandWith, moduleCommand) where
+module MLF.PlanBuild (run, runDag, installedTerm, installedLLVM, installedNative, objectCommand, objectCommandWith, moduleCommand) where
 
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
@@ -377,6 +377,11 @@ runEmitLibrary hookNoInc seenInArgs retainObjects pendingSlot session fullArgs r
 installed plan metadata =
   ioBind (B.installedClosure (\() -> S.mapOptional S.fst Prepared.cratePrelude) plan metadata) requireResult
 
+installedTerm :: String -> String -> IO Checked.CheckedTerm
+installedTerm plan metadata = do
+  closure <- installed plan metadata
+  requireResult (B.installationTerm closure)
+
 installedLLVM plan metadata output = do
   closure <- installed plan metadata
   if eqString output "" then ioReturn () else Native.protectOutputs [output] (plan : B.installationFiles closure)
@@ -728,6 +733,25 @@ runDag contextPath invocation resultFile reportFile =
   Scheduler.executeDagWithHook (makeCompilerHook False) contextPath invocation resultFile reportFile
 
 compileTarget emit b pkg name target strategy =
+  if B.installedMode strategy
+    then do
+      O.require (eqString (J.getText "crate-layout" "" strategy) "multi") "installed linking requires multi-crate layout"
+      O.require (B.supportsNativeCrates b) "native crate target unavailable"
+      O.require (S.null (J.items (B.pgoForTarget b pkg name))) "installed linking is incompatible with whole-program PGO"
+      let fused = eqString (J.getText "schedule" "" strategy) "fused"
+          noInc = S.not (J.getBool "incremental" True (B.config b))
+      caller <- if fused
+        then do
+          self <- Session.compilerImageDigest
+          O.require (eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))) "installed fused build requires the configured compiler"
+          ioBind (makeCompilerHook noInc False) (B.withCompilerHook b)
+        else ioReturn b
+      let builtin = B.moduleBuiltinWith Prepared.installCompilerPrelude
+            (\() -> S.mapOptional S.fst Prepared.cratePrelude) caller
+      timed b "installed-build" (Scheduler.buildModuleTarget caller builtin name target)
+    else compileOrdinaryTarget emit b pkg name target strategy
+
+compileOrdinaryTarget emit b pkg name target strategy =
   let noIncremental = J.has "incremental" (B.config b) && S.not (J.getBool "incremental" True (B.config b))
    in if eqString (J.getText "crate-layout" "" strategy) "multi"
         then do
@@ -1064,7 +1088,7 @@ targetFor args graph = do
 strategyFor args settings = do
   layout <- choose "crate-layout" ["single", "multi"] (option args settings "crate-layout" "multi")
   schedule <- choose "schedule" ["split", "fused"] (option args settings "schedule" "fused")
-  linking <- choose "link-mode" ["ir", "native"] (option args settings "link-mode" "ir")
+  linking <- choose "link-mode" ["ir", "native", "installed"] (option args settings "link-mode" "ir")
   ioReturn (J.object [layout, schedule, linking])
 
 protectInputs (Request _ path destination compiler explicit) graph settings = do
@@ -1213,7 +1237,10 @@ run emit arguments = do
         if J.getBool "--no-incremental" False args
           then J.set "incremental" (J.Boolean False) baseConfig
           else baseConfig
-  b <- B.create graph config work
+  let effective = if B.installedMode strategy || B.installedMode config
+        then J.set "link-mode" (J.get "link-mode" strategy) config
+        else config
+  b <- B.create graph effective work
   protected <- startBuild b name strategy (reportClaim path destination report) inputs
   O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan"
   result <- compileTarget emit b (M.rootPackage graph) name target strategy
