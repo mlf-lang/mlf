@@ -495,30 +495,66 @@ knownFieldKind names kinds c args =
             then check (M.findWithDefault compareString Star c kinds)
             else Left ("unknown field type: " ++ c)
 
-fieldKindUsing applied ps field =
-  case field of
-    Parameter p ->
-      case M.lookup compareString p ps of
-        Nothing -> Left ("unbound data type parameter: " ++ p)
-        Just k -> Right k
-    Function a b ->
-      do
-        ka <- fieldKindUsing applied ps a
-        kb <- fieldKindUsing applied ps b
-        if (K.eqKind ka Star && K.eqKind kb Star)
-          then Right Star
-          else Left "function fields require kind * arguments"
-    Applied c args ->
-      do
-        kind <- applied c args
-        ks <- mapM (fieldKindUsing applied ps) args
-        foldM K.applyKind kind ks
-    Application a b ->
-      do
-        ka <- fieldKindUsing applied ps a
-        kb <- fieldKindUsing applied ps b
-        K.applyKind ka kb
-    Quantified a k b -> fieldKindUsing applied (M.insert compareString a k ps) b
+data FieldKindFrame
+  = FKFuncLeft Field
+  | FKFuncRight Kind
+  | FKAppliedArg Kind [Kind] [Field]
+  | FKAppLeft Field
+  | FKAppRight Kind
+  | FKRestore (Map String Kind)
+
+-- Iterative, 2 MiB stack-safe kind check for nominal constructor fields.
+fieldKindUsing applied initPs root =
+  let down ps frames field =
+        case field of
+          Parameter p ->
+            case M.lookup compareString p ps of
+              Nothing -> Left ("unbound data type parameter: " ++ p)
+              Just k -> up ps frames k
+          Function a b -> down ps (FKFuncLeft b : frames) a
+          Applied c args ->
+            case applied c args of
+              Left err -> Left err
+              Right kind ->
+                case args of
+                  [] -> up ps frames kind
+                  firstArg : moreArgs -> down ps (FKAppliedArg kind [] moreArgs : frames) firstArg
+          Application a b -> down ps (FKAppLeft b : frames) a
+          Quantified a k b ->
+            let ps1 = M.insert compareString a k ps
+             in seq
+                  ps1
+                  ( case frames of
+                      [] -> down ps1 [] b
+                      FKRestore _ : _ -> down ps1 frames b
+                      _ -> down ps1 (FKRestore ps : frames) b
+                  )
+      up ps frames k =
+        case frames of
+          [] -> Right k
+          frame : rest ->
+            case frame of
+              FKFuncLeft b -> down ps (FKFuncRight k : rest) b
+              FKFuncRight ka ->
+                if K.eqKind ka Star && K.eqKind k Star
+                  then up ps rest Star
+                  else Left "function fields require kind * arguments"
+              FKAppliedArg kind revKs remaining ->
+                let revKs1 = k : revKs
+                 in case remaining of
+                      [] ->
+                        case foldM K.applyKind kind (reverse revKs1) of
+                          Left err -> Left err
+                          Right resKind -> up ps rest resKind
+                      nextArg : moreArgs ->
+                        down ps (FKAppliedArg kind revKs1 moreArgs : rest) nextArg
+              FKAppLeft b -> down ps (FKAppRight k : rest) b
+              FKAppRight ka ->
+                case K.applyKind ka k of
+                  Left err -> Left err
+                  Right resKind -> up ps rest resKind
+              FKRestore oldPs -> up oldPs rest k
+   in down initPs [] root
 
 validateConstructor ::
   [DataDecl] ->

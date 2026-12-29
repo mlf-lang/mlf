@@ -345,19 +345,53 @@ freeSTypeNamesInOrder root =
 freeSTypeNames :: SType -> [String]
 freeSTypeNames ty = Set.toList (Set.fromList compareString (freeSTypeNamesInOrder ty))
 
+-- Iterative free type variables occurring in the unconstrained body of a type
+-- (ignoring `SQualified` predicate arguments while respecting `SForall`
+-- binders), used to verify class method ambiguity.
+freeUnconstrainedBodyNames :: SType -> [String]
+freeUnconstrainedBodyNames root =
+  let go seen revAcc work =
+        case work of
+          [] -> reverse revAcc
+          FreeVisit bound ty : rest ->
+            case ty of
+              STVar a ->
+                if Set.member compareString a bound || Set.member compareString a seen
+                  then go seen revAcc rest
+                  else
+                    let seen1 = Set.insert compareString a seen
+                     in seq seen1 (go seen1 (a : revAcc) rest)
+              SArrow a b -> go seen revAcc (FreeVisit bound a : FreeVisit bound b : rest)
+              STypeApp a b -> go seen revAcc (FreeVisit bound a : FreeVisit bound b : rest)
+              SCon _ args -> go seen revAcc (append (map (FreeVisit bound) args) rest)
+              SForall _ a bnd body ->
+                let bound1 = Set.insert compareString a bound
+                 in seq bound1 (go seen revAcc (FreeVisit bound bnd : FreeVisit bound1 body : rest))
+              SQualified _ body -> go seen revAcc (FreeVisit bound body : rest)
+              _ -> go seen revAcc rest
+   in go Set.empty [] [FreeVisit Set.empty root]
+
 withoutNames :: [String] -> [String] -> [String]
 withoutNames names excluded =
   let hidden = Set.fromList compareString excluded
    in filter (\n -> not (Set.member compareString n hidden)) names
 
-hasQualifiedIn :: SType -> Bool
-hasQualifiedIn root =
+isManagedOnlyPreds :: [SPredicate] -> Bool
+isManagedOnlyPreds preds =
+  all (\(SPredicate name _) -> eqString name stackPredicateName) preds
+
+-- Iterative scan returning `Just True` if the first nested `SQualified` uses
+-- only managed `HasCallStack` predicates (including an empty predicate list,
+-- preserving M1-A legacy parity), `Just False` if it includes any ordinary
+-- class constraint, or `Nothing` if no `SQualified` occurs.
+findQualifiedIn :: SType -> Maybe Bool
+findQualifiedIn root =
   let go work =
         case work of
-          [] -> False
+          [] -> Nothing
           t : rest ->
             case t of
-              SQualified _ _ -> True
+              SQualified preds _ -> Just (isManagedOnlyPreds preds)
               SForall _ _ a b -> go (a : b : rest)
               SArrow a b -> go (a : b : rest)
               STypeApp a b -> go (a : b : rest)
@@ -365,30 +399,137 @@ hasQualifiedIn root =
               _ -> go rest
    in go [root]
 
--- Iterative pre-pass matching `Classes.methodEvidenceType` exactly before
--- kinding a class method: peels outer `SForall` (skipping bounds) and
--- `SQualified` prefixes, validates managed predicates, and checks the
--- underlying method body once with `hasQualifiedIn`.
-validateMethodConstraints :: SType -> Either String ()
-validateMethodConstraints root =
-  let go ty =
+hasQualifiedIn :: SType -> Bool
+hasQualifiedIn root = isJust (findQualifiedIn root)
+
+maxMethodConstraints :: Int
+maxMethodConstraints = 32
+
+-- Bounded predicate counter stopping at `maxMethodConstraints + 1` so both
+-- `validateMethodConstraints` and `Classes.methodEvidenceTypeIn` reject
+-- oversized constraint lists in O(1) without scanning arbitrarily long tails.
+addMethodConstraintCount :: Int -> [SPredicate] -> Either String Int
+addMethodConstraintCount count0 preds0 =
+  let go n xs =
+        case xs of
+          [] -> Right n
+          _ : rest ->
+            let n1 = n + 1
+             in if n1 > maxMethodConstraints
+                  then Left ("class method constraint count exceeds limit of " ++ showInt maxMethodConstraints)
+                  else seq n1 (go n1 rest)
+   in go count0 preds0
+
+maxMethodConstraintArgDepth :: Int
+maxMethodConstraintArgDepth = 32
+
+maxMethodConstraintArgNodes :: Int
+maxMethodConstraintArgNodes = 256
+
+data MethodArgWork
+  = MAType !Int SType
+  | MATypeList !Int [SType]
+  | MAPredList !Int [SPredicate]
+
+-- One budget per dictionary, shared across all its type arguments. Keep
+-- list tails as cursors so rejecting a wide application never forces its tail.
+validateMethodPredicateArgs :: [SType] -> Either String ()
+validateMethodPredicateArgs args =
+  let tooLarge = Left ("class method constraint argument size exceeds limit of " ++ showInt maxMethodConstraintArgNodes)
+      go count work =
+        case work of
+          [] -> Right ()
+          MATypeList depth ts : rest ->
+            case ts of
+              [] -> go count rest
+              t : more -> go count (MAType depth t : MATypeList depth more : rest)
+          MAPredList depth ps : rest ->
+            case ps of
+              [] -> go count rest
+              -- A nested context can contain arbitrarily many nullary
+              -- predicates. Charge each node even when it has no children.
+              SPredicate _ ts : more ->
+                if count >= maxMethodConstraintArgNodes
+                  then tooLarge
+                  else
+                    let next = count + 1
+                     in seq next (go next (MATypeList depth ts : MAPredList depth more : rest))
+          MAType depth ty : rest ->
+            if depth > maxMethodConstraintArgDepth
+              then Left ("class method constraint argument depth exceeds limit of " ++ showInt maxMethodConstraintArgDepth)
+              else
+                if count >= maxMethodConstraintArgNodes
+                  then tooLarge
+                  else
+                    let next = count + 1
+                        child = depth + 1
+                        pair a b = MAType child a : MAType child b : rest
+                        more = case ty of
+                          SArrow a b -> pair a b
+                          STypeApp f a -> pair f a
+                          SCon _ ts -> MATypeList child ts : rest
+                          SForall _ _ lower body -> pair lower body
+                          SQualified ps body -> MAPredList child ps : MAType child body : rest
+                          _ -> rest
+                     in seq next (go next more)
+   in go 0 [MATypeList 0 args]
+
+validateMethodPredicates :: [SPredicate] -> Either String ()
+validateMethodPredicates preds =
+  case preds of
+    [] -> Right ()
+    SPredicate name args : more ->
+      if eqString name stackPredicateName
+        then
+          if null args
+            then validateMethodPredicates more
+            else Left "HasCallStack takes no type arguments"
+        else case validateMethodPredicateArgs args of
+          Left err -> Left err
+          Right () -> validateMethodPredicates more
+
+-- Preserve the shape diagnostic for a misplaced ordinary context, even
+-- when a predicate in that context also has the wrong arity.
+methodGroupAllowed :: Bool -> Bool -> SType -> Bool
+methodGroupAllowed managed seenQual body =
+  managed
+    || ( not seenQual
+           && case body of
+             SForall _ _ _ _ -> False
+             SQualified _ _ -> False
+             _ -> True
+       )
+
+-- Iterative pre-pass matching `Classes.methodEvidenceTypeIn` before kinding a
+-- class method: ordinary (or mixed) method constraints follow MLF's prenex
+-- scheme form `forall vars. (C1, ..., Cm) => Body` (matching `Module.hs`
+-- default methods, `Constraint.CChecked`, and canonical `Field` rendering),
+-- while pure managed `HasCallStack`-only prefixes preserve legacy M1-A parity.
+validatedMethodBody :: SType -> Either String SType
+validatedMethodBody root =
+  let go seenQual count ty =
         case ty of
-          SForall _ _ _ body -> go body
+          SForall _ _ _ body -> go seenQual count body
           SQualified preds body ->
-            case traverseEither
-              ( \(SPredicate name args) ->
-                  if eqString name stackPredicateName && null args
-                    then Right ()
-                    else Left "only managed HasCallStack constraints are supported in class methods"
-              )
-              preds of
+            case addMethodConstraintCount count preds of
               Left err -> Left err
-              Right _ -> go body
-          _ ->
-            if hasQualifiedIn ty
-              then Left "managed method constraints must occur outside the method body type"
-              else Right ()
-   in go root
+              Right count1 ->
+                let managed = isManagedOnlyPreds preds
+                 in if methodGroupAllowed managed seenQual body
+                      then case validateMethodPredicates preds of
+                        Left err -> Left err
+                        Right () -> if managed then go True count1 body else Right body
+                      else Left "class constraints must occur at the outside of a type scheme"
+          _ -> Right ty
+   in go False 0 root
+
+validateMethodConstraints :: SType -> Either String ()
+validateMethodConstraints root = do
+  body <- validatedMethodBody root
+  case findQualifiedIn body of
+    Nothing -> Right ()
+    Just True -> Left "managed method constraints must occur outside the method body type"
+    Just False -> Left "method constraints must occur outside the method body type"
 
 primitiveTyConKinds :: Map String TyConKind
 primitiveTyConKinds = M.map (\k -> FixedDataKind (K.kindArity k) k) D.primitiveKinds
@@ -643,9 +784,12 @@ inferSType ::
   InferTypeState ->
   Either String (InferSType, K.InferKind, InferTypeState)
 inferSType tyConEnv fallbackEnv classEnv inferForalls initQualMode allowAmbient initScope root initIts =
+  -- Ordinary predicates are legal only in the leading context. Leading
+  -- foralls preserve the initial mode, even when arguments require
+  -- QualDisallowed while descending into the predicate.
   let drivePreds scope frames revPreds remainingPreds body' its =
         case remainingPreds of
-          [] -> up QualAllowed scope frames (ISQualified (reverse revPreds) body') K.IKStar its
+          [] -> up initQualMode scope frames (ISQualified (reverse revPreds) body') K.IKStar its
           SPredicate cls args : morePreds ->
             if eqString cls stackPredicateName
               then
@@ -775,8 +919,11 @@ inferSType tyConEnv fallbackEnv classEnv inferForalls initQualMode allowAmbient 
                 case qualMode of
                   QualDisallowed -> Left "class constraints must be translated before kind checking"
                   QualMethodOnly ->
-                    let preds' = map (\(SPredicate name _) -> InferSPredicate name []) preds
-                     in down QualMethodOnly scope (ISTQualMethodBody preds' body : frames) body its
+                    if isManagedOnlyPreds preds
+                      then
+                        let preds' = map (\(SPredicate name _) -> InferSPredicate name []) preds
+                         in down QualMethodOnly scope (ISTQualMethodBody preds' body : frames) body its
+                      else down QualDisallowed scope (ISTQualAllowedBody preds body : frames) body its
                   QualAllowed ->
                     if hasQualifiedIn body
                       then Left "class constraints must occur at the outside of a type scheme"
@@ -1346,7 +1493,9 @@ inferDeclarationGroupWith onMethodError checkedData checkedSyns checkedClasses o
                                                     Right (tyEnv2, clsEnv1, outData1, outSyns1, outClasses1)
        in case resolveCheckedSynonyms baseTyConEnv0 fallbackEnv checkedSyns of
             Left err -> Left err
-            Right baseTyConEnv ->
+            Right baseTyConEnv -> do
+              -- Validate method constraint prefixes and bodies before SCC edges inspect their types.
+              mapM_ (\(SClassDecl _ _ _ methods) -> mapM_ (\(_, ty) -> validateMethodConstraints ty) methods) ownClasses
               case foldM solveComponent (baseTyConEnv, baseClassEnv, IM.empty, IM.empty, IM.empty) components of
                 Left err -> Left err
                 Right (_, _, outData, outSyns, outClasses) ->
@@ -1472,7 +1621,11 @@ inferMethodImplicitKinds ds classParamKinds (SClassDecl name params supers metho
       classEnv = M.map FixedClassKind classParamKinds
       classScope = M.fromList compareString (map (\(p, k) -> (p, K.fromKind k)) params)
       classParamNames = map fst params
-      inferMethod (mname, mty) =
+      inferMethod (mname, mty) = do
+        -- Rigid headers bypass the source SCC pass. Validate before free names.
+        validateMethodConstraints mty
+        inferCheckedMethod mname mty
+      inferCheckedMethod mname mty =
         let freeExtra = withoutNames (freeSTypeNamesInOrder mty) classParamNames
          in case allocFreshNames freeExtra K.emptyKindState of
               (extraKinds, st0) ->

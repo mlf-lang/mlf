@@ -509,18 +509,56 @@ parameter =
     )
     (pMap (\n -> (n, Star)) lowerDataName)
 
-fieldType :: Parser Field
-fieldType =
-  pChoice quantifiedField (pChainr fieldApplication (pMap (\_ -> Function) (pToken "->")))
+data XFieldParseStep
+  = XFPQuant [(String, Kind)]
+  | XFPArrow Field
+
+foldXFieldParseSteps :: Field -> [XFieldParseStep] -> Field
+foldXFieldParseSteps acc steps =
+  case steps of
+    [] -> acc
+    step : rest ->
+      let acc1 =
+            case step of
+              XFPQuant binders -> L.foldlStrict (\body p -> Quantified (L.fst p) (L.snd p) body) acc (L.reverse binders)
+              XFPArrow lhs -> Function lhs acc
+       in seq acc1 (foldXFieldParseSteps acc1 rest)
+
+quantifiedFieldHeader :: Parser [(String, Kind)]
+quantifiedFieldHeader = do
+  pToken "forall"
+  bs <- pSome parameter
+  pToken "."
+  pPure bs
 
 quantifiedField :: Parser Field
-quantifiedField =
-  do
-    pToken "forall"
-    bs <- pSome parameter
-    pToken "."
-    b <- fieldType
-    pPure (L.foldr (\p body -> Quantified (L.fst p) (L.snd p) body) b bs)
+quantifiedField = do
+  bs <- quantifiedFieldHeader
+  body <- fieldType
+  pPure (foldXFieldParseSteps body [XFPQuant bs])
+
+fieldType :: Parser Field
+fieldType =
+  let arrowToken = pToken "->"
+      loop steps state consumed =
+        case pRun quantifiedFieldHeader state of
+          PSuccess bs next _ ->
+            let steps1 = XFPQuant bs : steps
+             in seq steps1 (loop steps1 next True)
+          PFailure message end True -> PFailure message end True
+          PFailure _ _ False ->
+            case pRun fieldApplication state of
+              PFailure message end used -> PFailure message end (consumed || used)
+              PSuccess lhs afterLhs usedLhs ->
+                let consumed1 = consumed || usedLhs
+                 in case pRun arrowToken afterLhs of
+                      PFailure _ _ False ->
+                        PSuccess (foldXFieldParseSteps lhs steps) afterLhs consumed1
+                      PFailure message end True -> PFailure message end True
+                      PSuccess _ afterArrow _ ->
+                        let steps1 = XFPArrow lhs : steps
+                         in seq steps1 (loop steps1 afterArrow True)
+   in Parser (\state -> loop [] state False)
 
 fieldApplication :: Parser Field
 fieldApplication =

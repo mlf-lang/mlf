@@ -2164,6 +2164,104 @@ resolveAnnotationTypeWithSynonyms ctx avoid names env rootTy =
                 )
    in peel [] avoid rootTy
 
+data MethodPrefixStep
+  = MPSForall Flag String SType
+  | MPSManaged [SPredicate]
+
+isZeroArgManagedStack :: SPredicate -> Bool
+isZeroArgManagedStack (SPredicate c args) = eqString c stackPredicateName && null args
+
+-- Hide leading quantifiers introduced after the type-synonym expansion
+-- boundary in a class method signature, stepping across any pure zero-arg
+-- managed context segments that synonym expansion brought to the head (e.g.
+-- `Id (HasCallStack => forall a. ...)` or `Id (HasCallStack => Alias p)`).
+-- Stops before ordinary or non-zero-arg constraints (matching peelMethodScheme).
+hideMethodLeadingForalls :: Set String -> SType -> SType
+hideMethodLeadingForalls avoid ty =
+  let hasExposedForall cur =
+        case cur of
+          SForall _ _ _ _ -> True
+          SQualified ps body -> all isZeroArgManagedStack ps && hasExposedForall body
+          _ -> False
+   in if not (hasExposedForall ty)
+        then ty
+        else
+          let initialUsed =
+                methodBinderNames
+                  ( foldlStrict
+                      (\acc v -> Set.insert compareString v acc)
+                      avoid
+                      (Parser.freeTypeVarsInOrder Set.empty ty)
+                  )
+                  ty
+              rebuild revSteps body =
+                foldlStrict
+                  ( \rest step -> case step of
+                      MPSForall flag hidden bound' -> SForall flag hidden bound' rest
+                      MPSManaged ps' -> SQualified ps' rest
+                  )
+                  body
+                  revSteps
+              go used counters renames revSteps cur =
+                case cur of
+                  SForall flag name bound body ->
+                    let bound' = Parser.renameFreeTypeVars renames bound
+                     in case freshSynonymHiddenVar used counters name of
+                          (hidden, used', counters') ->
+                            let renames' = M.insert compareString name hidden renames
+                             in seq
+                                  renames'
+                                  (go used' counters' renames' (MPSForall flag hidden bound' : revSteps) body)
+                  SQualified ps body ->
+                    if all isZeroArgManagedStack ps
+                      then go used counters renames (MPSManaged ps : revSteps) body
+                      else rebuild revSteps (Parser.renameFreeTypeVars renames cur)
+                  _ -> rebuild revSteps (Parser.renameFreeTypeVars renames cur)
+           in go initialUsed M.empty M.empty [] ty
+
+-- Peel source-level leading foralls and pure zero-arg managed contexts before
+-- hiding any synonym-introduced leading foralls across pure zero-arg managed
+-- segments brought to the head by synonym expansion.
+resolveMethodDefaultTypeWithSynonyms ::
+  FrontendContext ->
+  Set String ->
+  Bindings ->
+  Interface ->
+  SType ->
+  Either String SType
+resolveMethodDefaultTypeWithSynonyms ctx avoid names env rootTy =
+  let rebuild revSteps core =
+        foldlStrict
+          ( \rest step -> case step of
+              MPSForall flag name bound' -> SForall flag name bound' rest
+              MPSManaged preds' -> SQualified preds' rest
+          )
+          core
+          revSteps
+      peel revSteps curAvoid cur =
+        case cur of
+          SForall flag name bound body ->
+            do
+              bound' <- resolveTypeIn ctx curAvoid names env bound
+              let nextAvoid = Set.insert compareString name curAvoid
+              seq nextAvoid (peel (MPSForall flag name bound' : revSteps) nextAvoid body)
+          SQualified preds body ->
+            do
+              preds' <- mapM (resolvePredicateIn ctx curAvoid names env) preds
+              if all isZeroArgManagedStack preds'
+                then peel (MPSManaged preds' : revSteps) curAvoid body
+                else do
+                  body' <- resolveTypeIn ctx curAvoid names env body
+                  Right (rebuild revSteps (SQualified preds' body'))
+          _ ->
+            do
+              core <- case cur of
+                SCon _ [] -> resolveTypeIn ctx Set.empty names env cur
+                _ -> resolveTypeIn ctx curAvoid names env cur
+              let hiddenCore = hideMethodLeadingForalls curAvoid core
+              Right (rebuild revSteps hiddenCore)
+   in peel [] avoid rootTy
+
 startsWithExplicitForall :: SType -> Bool
 startsWithExplicitForall ty =
   case ty of
@@ -3852,18 +3950,63 @@ buildModuleSelectors names source resolvedDatatypes =
                           uniqueFields
            in mapEither concat (mapM buildDatatypeSelectors (zip (sourceDatatypes source) resolvedDatatypes))
 
+-- Only a pure, interleaved managed context can move across a forall.
+-- Ordinary, mixed and ill-formed contexts retain the original first group.
+peelMethodScheme :: SType -> ([(Flag, String, SType)], [SPredicate], SType)
+peelMethodScheme ty =
+  let outer vs t = case t of
+        SForall f n b rest -> outer ((f, n, b) : vs) rest
+        SQualified ps body ->
+          let original = (reverse vs, ps, body)
+              flattenPureManaged vars preds cur = case cur of
+                SForall f n b rest -> flattenPureManaged ((f, n, b) : vars) preds rest
+                SQualified qs rest ->
+                  if all isZeroArgManagedStack qs
+                    then
+                      let preds1 = foldlStrict (\acc p -> p : acc) preds qs
+                       in seq preds1 (flattenPureManaged vars preds1 rest)
+                    else original
+                _ -> (reverse vars, reverse preds, cur)
+           in case body of
+                SForall _ _ _ _ -> flattenPureManaged vs [] t
+                SQualified _ _ -> flattenPureManaged vs [] t
+                _ -> original
+        _ -> (reverse vs, [], t)
+   in outer [] ty
+
+-- Reserve binders even in lower bounds and nested types. Synthetic input
+-- may already contain names that the source lexer cannot spell.
+methodBinderNames :: Set String -> SType -> Set String
+methodBinderNames initial root =
+  let go used work =
+        case work of
+          [] -> used
+          ty : rest ->
+            case ty of
+              SForall _ v lower body ->
+                let used1 = Set.insert compareString v used
+                 in seq used1 (go used1 (lower : body : rest))
+              SArrow a b -> go used (a : b : rest)
+              STypeApp f a -> go used (f : a : rest)
+              SCon _ args -> go used (append args rest)
+              SQualified ps body -> go used (foldlStrict (\ts (SPredicate _ args) -> append args ts) (body : rest) ps)
+              _ -> go used rest
+   in go initial [root]
+
 -- Only the $dm copy is renamed. Position zero denotes a class parameter.
--- The last *visible* method binder owns its spelling in the RHS. In
--- particular, validateBinders sees even the quantifiers past the point
--- where leadingVariables stops, so those must not overwrite this owner.
--- Names found only past that boundary keep their last spelling in the
--- signature without entering the scope of the method body.
+-- The last *visible* method binder owns its spelling in the RHS (across any
+-- peeled pure zero-arg managed prefix). In particular, validateBinders sees
+-- even the quantifiers past the point where leadingVariables stops, so those
+-- must not overwrite this owner. Names found only past that boundary keep
+-- their last spelling in the signature without entering the scope of the
+-- method body.
 buildClassDefaultAnnotation :: String -> [(String, Kind)] -> Set String -> SType -> (SAnnotation, Set String)
 buildClassDefaultAnnotation canonicalCls clsParams clsParamSet methodTy =
   let classPositions = M.fromList compareString (map (\(v, _) -> (v, 0)) clsParams)
-      collect i inPrefix scope positions ty =
-        case ty of
-          SForall flag v lower body ->
+      collect i inPrefix scope positions vars =
+        case vars of
+          [] -> (scope, positions)
+          (flag, v, lower) : rest ->
             let next = i + 1
                 visible = inPrefix && Parser.isExplicitRhsBinder flag v lower
                 scope' = if visible then Set.insert compareString v scope else scope
@@ -3871,54 +4014,89 @@ buildClassDefaultAnnotation canonicalCls clsParams clsParamSet methodTy =
                   if visible || Set.notMember compareString v scope
                     then M.insert compareString v i positions
                     else positions
-             in seq next (seq scope' (seq positions' (collect next visible scope' positions' body)))
-          _ -> (scope, positions)
-   in case collect 1 True clsParamSet classPositions methodTy of
-        (scope, owners) ->
-          let hideClassVar acc (v, _) =
-                if M.get compareString v owners == 0
-                  then acc
-                  else M.insert compareString v (Parser.implicitTypeVarName ("dm$class$" ++ v)) acc
-              classRenames = foldlStrict hideClassVar M.empty clsParams
-              classVar v = M.findWithDefault compareString v v classRenames
-              clsPred = SPredicate canonicalCls (map (\(v, _) -> STVar (classVar v)) clsParams)
-              revClass =
-                foldlStrict
-                  (\acc (v, k) -> (Flexible, classVar v, if Kind.eqKind k Star then SBottom else SBottomKind k) : acc)
-                  []
-                  clsParams
-              extras = Parser.freeTypeVarsInOrder clsParamSet methodTy
-              revPrefix = foldlStrict (\acc v -> (Flexible, Parser.implicitTypeVarName v, SBottom) : acc) revClass extras
-              initialRenames =
-                foldlStrict
-                  (\acc v -> M.insert compareString v (Parser.implicitTypeVarName v) acc)
-                  classRenames
-                  extras
-              -- A quantifier scopes over its body, never its own lower bound.
-              -- Walk the spine once, then rebuild from the inside out.
-              go i renames revBinders ty =
-                case ty of
-                  SForall flag v bound body ->
-                    let bound' = Parser.renameFreeTypeVars renames bound
-                        keep = M.get compareString v owners == i
-                        name = if keep then v else Parser.implicitTypeVarName ("dm$" ++ showInt i)
-                        renames' =
-                          if keep
-                            then M.delete compareString v renames
-                            else M.insert compareString v name renames
-                        next = i + 1
-                        more = (flag, name, bound') : revBinders
-                     in seq bound' (seq name (seq renames' (seq next (go next renames' more body))))
-                  _ ->
-                    let qualified = case Parser.renameFreeTypeVars renames ty of
-                          SQualified preds body -> SQualified (clsPred : preds) body
-                          body -> SQualified [clsPred] body
-                     in foldlStrict
-                          (\rest (flag, v, bound) -> SForall flag v bound rest)
-                          qualified
-                          revBinders
-              dmTy = go 1 initialRenames revPrefix methodTy
-           in seq scope (seq dmTy (SAnnotation [] dmTy, scope))
+             in seq next (seq scope' (seq positions' (collect next visible scope' positions' rest)))
+   in case peelMethodScheme methodTy of
+        (methodVars, methodPreds, bodyTy) ->
+          case collect 1 True clsParamSet classPositions methodVars of
+            (scope, owners) ->
+              let extras = Parser.freeTypeVarsInOrder clsParamSet methodTy
+                  initialUsed =
+                    methodBinderNames
+                      (foldlStrict (\acc v -> Set.insert compareString v acc) clsParamSet extras)
+                      methodTy
+                  allocHidden used preferred fallbackPrefix =
+                    let candidate =
+                          if Set.member compareString preferred used
+                            then fst (chooseName used fallbackPrefix 0)
+                            else preferred
+                        used' = Set.insert compareString candidate used
+                     in seq used' (candidate, used')
+                  hideClass (renames, used) (v, _) =
+                    if M.get compareString v owners == 0
+                      then (renames, used)
+                      else
+                        let (hidden, used') =
+                              allocHidden
+                                used
+                                (Parser.implicitTypeVarName ("dm$class$" ++ v))
+                                (Parser.implicitTypeVarName ("dm$fresh$class$" ++ (v ++ "$")))
+                            renames' = M.insert compareString v hidden renames
+                         in seq renames' (seq used' (renames', used'))
+                  (classRenames, used1) = foldlStrict hideClass (M.empty, initialUsed) clsParams
+                  classVar v = M.findWithDefault compareString v v classRenames
+                  clsPred = SPredicate canonicalCls (map (\(v, _) -> STVar (classVar v)) clsParams)
+                  revClass =
+                    foldlStrict
+                      (\acc (v, k) -> (Flexible, classVar v, if Kind.eqKind k Star then SBottom else SBottomKind k) : acc)
+                      []
+                      clsParams
+                  hideExtra (renames, revPref, used) v =
+                    let preferred =
+                          if Lexer.textStartsAt v 0 "dm$"
+                            then Parser.implicitTypeVarName ("dm$extra$" ++ v)
+                            else Parser.implicitTypeVarName v
+                        (hidden, used') =
+                          allocHidden
+                            used
+                            preferred
+                            (Parser.implicitTypeVarName ("dm$fresh$extra$" ++ (v ++ "$")))
+                        renames' = M.insert compareString v hidden renames
+                        revPref' = (Flexible, hidden, SBottom) : revPref
+                     in seq renames' (seq revPref' (seq used' (renames', revPref', used')))
+                  (initialRenames, revPrefix, used2) =
+                    foldlStrict hideExtra (classRenames, revClass, used1) extras
+                  -- A quantifier scopes over its body, never its own lower bound.
+                  -- Walk the peeled prefix once, then rebuild from the inside out.
+                  go i used renames revBinders vars =
+                    case vars of
+                      (flag, v, bound) : rest ->
+                        let bound' = Parser.renameFreeTypeVars renames bound
+                            keep = M.get compareString v owners == i
+                            (name, used') =
+                              if keep
+                                then (v, used)
+                                else
+                                  allocHidden
+                                    used
+                                    (Parser.implicitTypeVarName ("dm$" ++ showInt i))
+                                    (Parser.implicitTypeVarName ("dm$fresh$" ++ (showInt i ++ "$")))
+                            renames' =
+                              if keep
+                                then M.delete compareString v renames
+                                else M.insert compareString v name renames
+                            next = i + 1
+                            more = (flag, name, bound') : revBinders
+                         in seq bound' (seq name (seq used' (seq renames' (seq next (go next used' renames' more rest)))))
+                      [] ->
+                        let qualified = case Parser.renameFreeTypeVars renames (SQualified methodPreds bodyTy) of
+                              SQualified preds body -> SQualified (clsPred : preds) body
+                              body -> SQualified [clsPred] body
+                         in foldlStrict
+                              (\rest (flag, v, bound) -> SForall flag v bound rest)
+                              qualified
+                              revBinders
+                  dmTy = go 1 used2 initialRenames revPrefix methodVars
+               in seq scope (seq dmTy (SAnnotation [] dmTy, scope))
 
 buildModuleClassDefaults ::
   (Bindings -> Interface -> SExpr -> Either String (R.Expr Declaration)) ->
@@ -3971,7 +4149,7 @@ buildModuleClassDefaultsIn isMlf ctx readExprWithScope names env source resolved
                           dmMethodTy <-
                             if M.null (contextSynonyms ctx)
                               then Right resolvedMethodTy
-                              else resolveAnnotationTypeWithSynonyms ctx clsParamSet names env origMethodTy
+                              else resolveMethodDefaultTypeWithSynonyms ctx clsParamSet names env origMethodTy
                           case buildClassDefaultAnnotation canonicalCls clsParams clsParamSet dmMethodTy of
                             (dmAnn, scope) -> do
                               let dmTypeScope = if isMlf then scope else Set.empty

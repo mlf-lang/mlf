@@ -12,6 +12,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.CrateArtifact as Artifact;
+  import qualified Bootstrap.ArtifactDeclarations as DC;
   import qualified Bootstrap.Crate as Crate;
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.CrateSession as Session;
@@ -47,6 +48,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.Kind as Kind;
   import qualified Bootstrap.Kinding as Kinding;
   import qualified Bootstrap.Classes as Classes;
+  import qualified Bootstrap.Fresh as Fresh;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.X.Parser as XP;
   import qualified Bootstrap.X.Pretty as Pretty;
@@ -1385,11 +1387,9 @@ module MLF.Tests.SharedFrontend where {
       ("class Keep a where { keep :: forall b. a -> a }; " ++
        "instance Keep Int where { keep = \\x -> True }; keep 1")
       "type constructor mismatch";
-    -- Qualified predicate liveness above is a pure normalization contract,
-    -- not support for ordinary constrained methods in the source language.
-    recursiveRejected "source class ordinary constrained methods remain unsupported"
+    recursiveRejected "source class rejects ambiguous method-local constraint"
       (parent ++ "class Invalid a where { invalid :: forall b. Parent b => a -> Int }; True")
-      "only managed HasCallStack constraints are supported in class methods";
+      "ambiguous class method";
     frontendRepairSourceClassTypeChecks;
     frontendRepairSourceClassHeaderChecks
   };
@@ -2025,12 +2025,12 @@ module MLF.Tests.SharedFrontend where {
       (seq deepCycleCheck (length fibClasses == 31 && length chainClasses == 501));
     legacyInferred <- recursiveRight "legacy all-Star implicit method variables stay sorted b then z"
       (Kinding.inferMethodImplicitKinds emptyDataEnv (M.singleton "LegacyOrder" [Star]) legacyStarClass);
-    legacyLowered <- recursiveRight "lowerSeparateClasses preserves b then z dictionary layout for all-Star classes"
+    legacyLowered <- recursiveRight "lowerSeparateClasses canonicalizes Dict_LegacyOrder to first-occurrence z then b"
       (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [legacyStarClass] [] (SConstructor "()")));
-    check "all-Star implicit method variables keep alphabetical b, z order in both inference and Dict_ layout"
+    check "all-Star implicit method inference keeps alphabetical b, z while Dict_ layout canonicalizes to graph DFS order z, b"
       (case (legacyInferred, legacyLowered) of {
         (SClassDecl "LegacyOrder" _ [] [("legacyOp", SForall Flexible "b" SBottom (SForall Flexible "z" SBottom _))],
-         (SProgram [DataDeclK "Dict_LegacyOrder" _ [ConstructorDecl "Make_LegacyOrder" [Quantified "b" Star (Quantified "z" Star _)]]] _, _)) -> True;
+         (SProgram [DataDeclK "Dict_LegacyOrder" _ [ConstructorDecl "Make_LegacyOrder" [Quantified "z" Star (Quantified "b" Star _)]]] _, _)) -> True;
         _ -> False
       });
     check "managed method constraints preserve nested q (q (a -> a)), interleaved forall, and single [p, p] without merging while rejecting inner arrow/app/con/bound constraints"
@@ -2252,12 +2252,1450 @@ module MLF.Tests.SharedFrontend where {
       });
     seq evaluated (ioReturn ())
   };
+  frontendMethodInterfaceChecks :: IO ();
+  frontendMethodInterfaceChecks = do {
+    let {
+      stackTy = SCon "MLFCallStack" [];
+      ty = SQualified [SPredicate "EqC" [SCon "Int" []], SPredicate stackPredicateName []] stackTy;
+      translated = SArrow (SCon "Dict_EqC" [SCon "Int" []]) (SArrow Classes.callStackEvidenceType stackTy);
+      checkGivens lower =
+        case Fresh.runFresh []
+          (lower (Dependency.NamedScopes M.empty) Data.emptyDataEnv M.empty (Classes.NamedEvidence []) M.empty
+            (SSourceDefinition (SVar "$MLF.Stack.callStack")) ty translated) of {
+          Right (SChecked checked (SLam ordinary Nothing (SLam stack Nothing (SCase (SVar used)
+              [SAlternative (SConstructorPattern wrapper _) (SVar _)])))) ->
+            SourceEquality.eqSType checked translated && not (eqString ordinary stack) &&
+            eqString stack used && eqString wrapper "MLFStackEvidence";
+          _ -> False
+        };
+      parseQuantified = XP.parseAll XP.quantifiedField "<quantified field>";
+      result = Quantified "b" Star (Function (Parameter "b") (Parameter "b"));
+      field = Quantified "a" Star (Quantified "f" (KArrow Star Star)
+        (Function (Application (Parameter "f") (Parameter "a")) result))
+    };
+    check "both signed-body interfaces bind ordinary and managed dictionaries in signature order"
+      (checkGivens Classes.lowerSignedBodyIn &&
+       checkGivens (Classes.lowerSignedBodyInWithTypeScope (M.singleton "outer" Star)) &&
+       (case Classes.lowerSignedBodyIn (Dependency.NamedScopes M.empty) Data.emptyDataEnv M.empty
+          (Classes.NamedEvidence []) M.empty (SVar "x") (panic "lazy ty") (SCon "Int" []) of {
+          Fresh.Fresh _ -> True
+        }) &&
+       (case Classes.lowerSignedBodyInWithTypeScope M.empty (Dependency.NamedScopes M.empty) Data.emptyDataEnv M.empty
+          (Classes.NamedEvidence []) M.empty (SVar "x") (panic "lazy ty") (SCon "Int" []) of {
+          Fresh.Fresh _ -> True
+        }));
+    check "quantifiedField requires its own leading forall and scopes all following arrows"
+      ((case parseQuantified "forall a (f : * -> *). f a -> forall b. b -> b" of {
+          Right parsed -> SourceEquality.eqField parsed field;
+          Left _ -> False
+        }) &&
+       isLeft (parseQuantified "Int") && isLeft (parseQuantified "a -> b") &&
+       isLeft (parseQuantified "(forall a. a -> a)"))
+  };
+  frontendMethodDependencyChecks :: IO ();
+  frontendMethodDependencyChecks = do {
+    let {
+      k = STVar "k";
+      v = STVar "v";
+      z = STVar "z";
+      result = SArrow k (SCon "Int" []);
+      stack = SPredicate stackPredicateName [];
+      mark = SPredicate "MarkFD" [v];
+      markDecl = SClassDecl "MarkFD" [("v", Star)] [] [("markFD", SArrow v (SCon "Int" []))];
+      store ty = SClassDecl "StoreFD" [("k", Star), ("v", Star)] []
+        [("inspectFD", ty),
+         ("keepFD", SQualified [stack] (SForall Flexible "z" SBottom (SQualified [stack] (SArrow k (SArrow z z)))))];
+      rows = [("StoreFD", [([0], [1])])];
+      deps = M.fromList compareString rows;
+      classes = [markDecl, store (SQualified [mark, stack] result)];
+      sourceWith table cs = Classes.canonicalSourceHeadersWithFunDeps table Set.empty [] [] [] cs;
+      checkedWith table cs = Classes.lowerCheckedClasses table M.empty M.empty [] (SClassProgram [] cs [] (SConstructor "()"));
+      fails needle res = case res of { Left err -> Runner.contains needle err; Right _ -> False };
+      rejectBoth table cs =
+        fails "ambiguous class method" (sourceWith table cs) &&
+        fails "ambiguous class method" (checkedWith table cs);
+      localTy preds = SForall Flexible "v" SBottom (SQualified preds result);
+      useFD = SClassDecl "UseFD" [("k", Star)] []
+        [("useFD", localTy [mark, SPredicate "StoreFD" [k, v]])];
+      byContext = append classes [useFD];
+      -- The owner first determines v, then the method context determines z.
+      chained = store (SForall Flexible "z" SBottom
+        (SQualified [SPredicate "MarkFD" [z], SPredicate "StoreFD" [v, z]] result));
+      short = store (SQualified [SPredicate "StoreFD" [k]] result);
+      budget n = [markDecl, store (SQualified (replicate n mark) result)];
+      limit = "class method constraint count exceeds limit of 32";
+      callback _ _ _ = Left "method callback";
+      bad n = [markDecl, store (SQualified (replicate n mark) (SArrow k (SCon "Int" [k])))];
+      header n = Kinding.inferHeaderKindsWith callback [] [] [] (bad n)
+    };
+    check "method ambiguity closes over owners and method-local dependencies without capturing shadowed variables"
+      (isRight (sourceWith deps byContext) && isRight (checkedWith deps byContext) &&
+       isRight (sourceWith deps [markDecl, chained]) && isRight (checkedWith deps [markDecl, chained]) &&
+       rejectBoth M.empty classes &&
+       rejectBoth deps [markDecl, store (localTy [mark])] &&
+       rejectBoth deps [markDecl, store (SForall Flexible "k" SBottom (SQualified [mark] result))]);
+    check "method budgets precede the kind-error callback and retain the exact 32-predicate boundary"
+      (isRight (sourceWith deps (budget 32)) && isRight (checkedWith deps (budget 32)) &&
+       fails limit (sourceWith deps (budget 33)) && fails limit (checkedWith deps (budget 33)) &&
+       fails "method callback" (header 32) && fails limit (header 33));
+    check "only a determined owner lets the original method kind error take precedence"
+      (fails "ambiguous class method" (sourceWith M.empty (bad 1)) &&
+       fails "invalid type constructor arity" (sourceWith deps (bad 1)) &&
+       fails "class argument arity mismatch" (sourceWith deps [short]));
+    headers <- recursiveRight "source method with a dependency-determined parameter" (sourceWith deps classes);
+    lowered <- recursiveRight "checked method with a dependency-determined parameter" (checkedWith deps (snd headers));
+    case fst lowered of {
+      SProgram layouts _ -> do {
+        let {
+          meta = Modules.FrontendMetadata [] [] [] [] [] [] rows;
+          payload = DC.Declarations [] classes [] layouts meta;
+          ordered d = case d of {
+            DataDeclK "Dict_StoreFD" _ [ConstructorDecl _
+              [Function (Applied "Dict_MarkFD" [Parameter "v"])
+                (Function (Applied "MLFStackEvidence" []) (Function (Parameter "k") (Applied "Int" []))),
+               Function (Applied "MLFStackEvidence" []) (Quantified "z" Star
+                (Function (Applied "MLFStackEvidence" []) (Function (Parameter "k") (Function (Parameter "z") (Parameter "z")))))]] -> True;
+            _ -> False
+          }
+        };
+        budget0 <- recursiveRight "DC v2 method budget" (ArtifactTypes.start BinaryCodec.defaultLimits 1048576);
+        enc <- DC.encode budget0 payload;
+        encoded <- recursiveRight "DC v2 encode constrained methods" enc;
+        dec <- DC.decode budget0 (fst encoded);
+        decoded <- recursiveRight "DC v2 decode constrained methods" dec;
+        case fst decoded of {
+          DC.Declarations [] cs [] ds frontend -> do {
+            let {
+              iface = Artifact.CrateInterface "test:method-fd:1" [] ["M"] [("M", [])] [("M", [])]
+                [] cs [] ds [] "" (Artifact.fragmentFingerprint []) [] frontend
+            };
+            loaded <- recursiveRight "MLFCI-7 constrained methods" (Artifact.decodeInterface (Artifact.encodeInterface iface));
+            check "DC v2 and MLFCI-7 preserve dependencies, method predicates and ordered evidence fields"
+              (eqList frontendEqualClass classes cs && any ordered ds &&
+               eqList frontendEqualClass classes (Artifact.crateClasses loaded) &&
+               eqString (Artifact.encodeClassFunDeps rows)
+                 (Artifact.encodeClassFunDeps (Modules.frontendClassFunDeps (Artifact.crateFrontend loaded))) &&
+               isRight (Artifact.validateLayouts [loaded]) &&
+               isRight (Classes.canonicalSourceHeadersWithFunDeps (Artifact.interfaceDependencies [loaded])
+                 (Set.fromList compareString ["MarkFD", "StoreFD"]) [] (Artifact.crateClasses loaded) [] [useFD]))
+          };
+          _ -> check "unexpected DC method payload" False
+        }
+      };
+      _ -> check "unexpected method dictionary program" False
+    }
+  };
+  frontendConstrainedMethodChecks :: IO ();
+  frontendConstrainedMethodChecks = do {
+    frontendMethodInterfaceChecks;
+    frontendMethodDependencyChecks;
+    let {
+      starToStar = KArrow Star Star;
+      transKind = KArrow starToStar starToStar;
+      eqDecl = SClassDecl "EqC" [("a", Star)] [] [("eqOp", SArrow (STVar "a") (SArrow (STVar "a") (SCon "Bool" [])))];
+      showDecl = SClassDecl "ShowC" [("a", Star)] [] [("showOp", SArrow (STVar "a") (SCon "Int" []))];
+      monadDecl =
+        SClassDecl "MonadC" [("m", starToStar)] []
+          [ ("pureC", SForall Flexible "a" SBottom (SArrow (STVar "a") (STypeApp (STVar "m") (STVar "a"))))
+          , ("bindC", SForall Flexible "a" SBottom (SForall Flexible "b" SBottom (SArrow (STypeApp (STVar "m") (STVar "a")) (SArrow (SArrow (STVar "a") (STypeApp (STVar "m") (STVar "b"))) (STypeApp (STVar "m") (STVar "b"))))))
+          ];
+      monadTransRaw =
+        SClassDecl "MonadTransC" [("t", Star)] []
+          [("liftC", SQualified [SPredicate "MonadC" [STVar "m"]] (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a"))))];
+      monadTransChecked =
+        SClassDecl "MonadTransC" [("t", transKind)] []
+          [("liftC", SForall Flexible "m" (SBottomKind starToStar) (SForall Flexible "a" SBottom (SQualified [SPredicate "MonadC" [STVar "m"]] (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a"))))))];
+      monadTransTampered =
+        SClassDecl "MonadTransC" [("t", transKind)] []
+          [("liftC", SForall Flexible "m" SBottom (SForall Flexible "a" SBottom (SQualified [SPredicate "MonadC" [STVar "m"]] (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a"))))))];
+      rejectsWith needle res =
+        case res of {
+          Left msg -> Runner.contains needle msg;
+          Right _ -> False
+        };
+      eqPred x = SQualified [SPredicate "EqC" [x]];
+      showPred x = SQualified [SPredicate "ShowC" [x]];
+      buildDeepArrows n =
+        let {
+          go i acc = if i <= 0 then acc else go (i - 1) (SArrow acc (STVar "a"))
+        } in go n (STVar "a")
+    };
+    check "canonicalSourceHeaders infers higher-kinded constrained MonadTransC alongside MonadC"
+      (case Classes.canonicalSourceHeaders Set.empty [] [] [] [monadTransRaw, monadDecl] of {
+        Right ([], [SClassDecl "MonadTransC" [("t", kt)] [] [("liftC", SQualified [SPredicate "MonadC" [STVar "m"]] _)], SClassDecl "MonadC" [("m", km)] [] _]) ->
+          Kind.eqKind kt transKind && Kind.eqKind km starToStar;
+        _ -> False
+      });
+    check "Classes.fieldIn lowers ordinary constrained method to polymorphic Dict arrow while Classes.field rejects unknown class"
+      (let {
+        infos = M.singleton "MonadC" (Classes.Info monadDecl "Dict_MonadC" "Make_MonadC" [] []);
+        mty = SForall Flexible "m" (SBottomKind starToStar) (SForall Flexible "a" SBottom (SQualified [SPredicate "MonadC" [STVar "m"]] (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a")))))
+      } in case (Classes.fieldIn infos mty, Classes.field mty) of {
+        (Right (Quantified "m" km (Quantified "a" Star (Function (Applied "Dict_MonadC" [Parameter "m"]) (Function (Application (Parameter "m") (Parameter "a")) (Application (Application (Parameter "t") (Parameter "m")) (Parameter "a")))))), Left msg) ->
+          Kind.eqKind km starToStar && Runner.contains "unknown class" msg;
+        _ -> False
+      });
+    check "lowerSeparateClasses builds Dict_MonadTransC layout and keeps recorded method forall rigid against tampering"
+      (let {
+        okSep =
+          case Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [monadDecl, monadTransChecked] [] (SConstructor "()")) of {
+            Right (SProgram ds _, _) ->
+              any
+                (\d -> case d of {
+                  DataDeclK "Dict_MonadTransC" [("t", kt)] [ConstructorDecl "Make_MonadTransC" [Quantified "m" km (Quantified "a" Star (Function (Applied "Dict_MonadC" [Parameter "m"]) _))]] ->
+                    Kind.eqKind kt transKind && Kind.eqKind km starToStar;
+                  _ -> False
+                })
+                ds;
+            _ -> False
+          };
+        rejectsTampered =
+          rejectsWith "kind mismatch"
+            (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [monadDecl, monadTransTampered] [] (SConstructor "()")));
+        predRigidRaw =
+          SClassDecl "PredRigid" [("a", Star)] []
+            [("op", SForall Flexible "m" SBottom (SQualified [SPredicate "MonadC" [STVar "m"]] (SArrow (STVar "a") (SArrow (STypeApp (STVar "f") (STVar "m")) (STVar "a")))))];
+        predRigidFixed =
+          SClassDecl "PredRigid" [("a", Star)] []
+            [("op", SForall Flexible "m" (SBottomKind starToStar) (SQualified [SPredicate "MonadC" [STVar "m"]] (SArrow (STVar "a") (SArrow (STypeApp (STVar "f") (STVar "m")) (STVar "a")))))];
+        rejectsPredRigidSeparate =
+          rejectsWith "class parameter kind mismatch"
+            (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [monadDecl, predRigidRaw] [] (SConstructor "()")));
+        acceptsPredRigidFixed =
+          case Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [monadDecl, predRigidFixed] [] (SConstructor "()")) of {
+            Right (SProgram ds _, _) ->
+              any
+                (\d -> case d of {
+                  DataDeclK "Dict_PredRigid" [("a", Star)] [ConstructorDecl "Make_PredRigid" [Quantified "m" km (Quantified "f" kf (Function (Applied "Dict_MonadC" [Parameter "m"]) _))]] ->
+                    Kind.eqKind kf (KArrow starToStar Star) && Kind.eqKind km starToStar;
+                  _ -> False
+                })
+                ds;
+            _ -> False
+          };
+        acceptsPredRigidSource =
+          case Classes.canonicalSourceHeaders Set.empty [] [] [] [monadDecl, predRigidRaw] of {
+            Right ([], [_, SClassDecl "PredRigid" [("a", Star)] [] [("op", SForall Flexible "m" (SBottomKind km) _)]]) ->
+              Kind.eqKind km starToStar;
+            _ -> False
+          };
+        stackTransChecked =
+          SClassDecl "StackTransC" [("t", transKind)] []
+            [("stackLiftC", SForall Flexible "m" (SBottomKind starToStar) (SForall Flexible "a" SBottom (SQualified [SPredicate "MLFHasCallStack" [], SPredicate "MonadC" [STVar "m"]] (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a"))))))];
+        okV2AndMetadataParity =
+          case Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [monadDecl, monadTransChecked, stackTransChecked] [] (SConstructor "()")) of {
+            Right (SProgram ds _, _) ->
+              let {
+                checkDecl dictDecl =
+                  let { printed = Data.prettyDeclaration dictDecl }
+                   in (case Storage.v2MeasureDeclaration 100000 100000 dictDecl of {
+                        Right bounds ->
+                          case Storage.v2RenderDeclarationText bounds dictDecl of {
+                            Right (v2Text, _) -> eqString printed v2Text;
+                            Left _ -> False
+                          };
+                        Left _ -> False
+                      }) && (case P.parseMetadataModule "<m1b dict pool>" ("module CrateDataPool where {\n" ++ (printed ++ "\n}")) of {
+                        Right parsed ->
+                          case Modules.sourceDatatypes parsed of {
+                            [reloaded] -> eqString printed (Data.prettyDeclaration reloaded);
+                            _ -> False
+                          };
+                        Left _ -> False
+                      });
+                iface =
+                  Artifact.CrateInterface "test:m1b-v2:1" [] ["M"]
+                    [("M", [])] [("M", [])] [] [monadDecl, monadTransChecked, stackTransChecked] [] ds
+                    [] "" "checked" [] Modules.emptyFrontendMetadata;
+                okEnvelope =
+                  case Artifact.envelopeSemanticFingerprint Artifact.crateEnvelopeLimits Artifact.envelopeEmptyRenderBudget iface of {
+                    Right (_, digest) -> eqString digest (Artifact.semanticFingerprint iface);
+                    Left _ -> False
+                  }
+              } in length ds == 3 && all checkDecl ds && okEnvelope;
+            _ -> False
+          }
+      } in okSep && rejectsTampered && rejectsPredRigidSeparate && acceptsPredRigidFixed && acceptsPredRigidSource && okV2AndMetadataParity);
+    check "constrained method ambiguity, prenex boundaries, nested-body first-diagnostic, and bound diagnostics hold on both source and separate entrypoints"
+      (let {
+        ambigLocal = SClassDecl "CAmb1" [("a", Star)] [] [("bad", eqPred (STVar "b") (SArrow (STVar "a") (STVar "a")))];
+        ambigClassParam = SClassDecl "CAmb2" [("a", Star)] [] [("bad", eqPred (STVar "a") (SArrow (SCon "Int" []) (SCon "Int" [])))];
+        ambigShadowClassParam = SClassDecl "CAmb3" [("a", Star)] [] [("bad", SForall Flexible "a" SBottom (eqPred (STVar "a") (SArrow (STVar "a") (STVar "a"))))];
+        ambigMulti = SClassDecl "CAmb4" [("a", Star)] [] [("bad", SQualified [SPredicate "EqC" [STVar "b"], SPredicate "ShowC" [STVar "b"]] (SArrow (STVar "a") (STVar "a")))];
+        nonPrenexInterleaved = SClassDecl "CNp1" [("t", transKind)] [] [("bad", SForall Flexible "m" (SBottomKind starToStar) (SQualified [SPredicate "MonadC" [STVar "m"]] (SForall Flexible "a" SBottom (SQualified [SPredicate "EqC" [STVar "a"]] (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a")))))))];
+        nonPrenexForallAfterQual = SClassDecl "CNp2" [("t", transKind)] [] [("bad", SForall Flexible "m" (SBottomKind starToStar) (SQualified [SPredicate "MonadC" [STVar "m"]] (SForall Flexible "a" SBottom (SArrow (STypeApp (STVar "m") (STVar "a")) (STypeApp (STypeApp (STVar "t") (STVar "m")) (STVar "a"))))))];
+        nonPrenexChained = SClassDecl "CNp3" [("a", Star)] [] [("bad", eqPred (STVar "a") (showPred (STVar "a") (SArrow (STVar "a") (STVar "a"))))];
+        nonPrenexSplitManaged = SClassDecl "CNp4" [("a", Star)] [] [("bad", SQualified [SPredicate "MLFHasCallStack" []] (eqPred (STVar "a") (SArrow (STVar "a") (STVar "a"))))];
+        nonPrenexOrdThenManaged = SClassDecl "CNp5" [("a", Star)] [] [("bad", eqPred (STVar "a") (SQualified [SPredicate "MLFHasCallStack" []] (SArrow (STVar "a") (STVar "a"))))];
+        nestedOrd = SClassDecl "CNest1" [("a", Star)] [] [("bad", SArrow (STVar "a") (eqPred (STVar "a") (STVar "a")))];
+        dualOrdArity = SClassDecl "CNest2" [("a", Star)] [] [("bad", eqPred (STVar "a") (SArrow (SCon "Int" [STVar "a"]) (eqPred (STVar "a") (STVar "a"))))];
+        boundOnly = SClassDecl "CBndOrd" [("a", Star)] [] [("bad", SForall Flexible "b" (eqPred (STVar "a") (STVar "a")) (SArrow (STVar "b") (STVar "a")))];
+        badStackArgs = SClassDecl "CBadStk" [("a", Star)] [] [("bad", SQualified [SPredicate "MLFHasCallStack" [STVar "a"]] (SArrow (STVar "a") (STVar "a")))];
+        unknownCls = SClassDecl "CUnk" [("a", Star)] [] [("bad", SQualified [SPredicate "NoSuchClass" [STVar "a"]] (SArrow (STVar "a") (STVar "a")))];
+        badPredKind = SClassDecl "CBadK" [("a", Star)] [] [("bad", SQualified [SPredicate "MonadC" [SCon "Int" []]] (SArrow (STVar "a") (STVar "a")))];
+        bothReject needle extra cls =
+          rejectsWith needle (Classes.canonicalSourceHeaders Set.empty [] [] [] (append extra [cls])) &&
+          rejectsWith needle (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] (append extra [cls]) [] (SConstructor "()")))
+      } in
+        bothReject "ambiguous class method" [eqDecl] ambigLocal &&
+        bothReject "ambiguous class method" [eqDecl] ambigClassParam &&
+        bothReject "ambiguous class method" [eqDecl] ambigShadowClassParam &&
+        bothReject "ambiguous class method" [eqDecl, showDecl] ambigMulti &&
+        bothReject "class constraints must occur at the outside of a type scheme" [eqDecl, monadDecl] nonPrenexInterleaved &&
+        bothReject "class constraints must occur at the outside of a type scheme" [monadDecl] nonPrenexForallAfterQual &&
+        bothReject "class constraints must occur at the outside of a type scheme" [eqDecl, showDecl] nonPrenexChained &&
+        bothReject "class constraints must occur at the outside of a type scheme" [eqDecl] nonPrenexSplitManaged &&
+        bothReject "class constraints must occur at the outside of a type scheme" [eqDecl] nonPrenexOrdThenManaged &&
+        bothReject "method constraints must occur outside the method body type" [eqDecl] nestedOrd &&
+        bothReject "method constraints must occur outside the method body type" [eqDecl] dualOrdArity &&
+        bothReject "class constraints must be translated before kind checking" [eqDecl] boundOnly &&
+        bothReject "HasCallStack takes no type arguments" [] badStackArgs &&
+        bothReject "unknown class: NoSuchClass" [] unknownCls &&
+        bothReject "class parameter kind mismatch" [monadDecl] badPredKind);
+    let {
+      countFieldArrows fld =
+        let {
+          go n work =
+            case work of {
+              [] -> n;
+              cur : rest ->
+                case cur of {
+                  Function a b -> let { n1 = n + 1 } in seq n1 (go n1 (a : b : rest));
+                  Quantified _ _ b -> go n (b : rest);
+                  _ -> go n rest
+                }
+            }
+        } in go 0 [fld];
+      countLams expr =
+        let {
+          go n cur =
+            case cur of {
+              SLam _ _ b -> let { n1 = n + 1 } in seq n1 (go n1 b);
+              _ -> n
+            }
+        } in go 0 expr;
+      infosEq = M.singleton "EqC" (Classes.Info eqDecl "Dict_EqC" "Make_EqC" [] []);
+      deep20k = eqPred (STVar "a") (buildDeepArrows 20000);
+      collidingData = DataDecl "Dict_MonadC" [] [ConstructorDecl "Dict_MonadC" []];
+      wideCls =
+        SClassDecl "CWide" [("a", Star)] []
+          [("op", SQualified (replicate 32 (SPredicate "EqC" [STVar "a"])) (SArrow (STVar "a") (STVar "a")))];
+      wideCls33 =
+        SClassDecl "CWide33" [("a", Star)] []
+          [("op", SQualified (replicate 33 (SPredicate "EqC" [STVar "a"])) (SArrow (STVar "a") (STVar "a")))];
+      eqIntInst =
+        SInstanceDecl [] [] "EqC" [SCon "Int" []]
+          [("eqOp", SLam "x" Nothing (SLam "y" Nothing (SBoolLit True)))];
+      wideIntInst =
+        SInstanceDecl [] [] "CWide" [SCon "Int" []]
+          [("op", SLam "x" Nothing (SVar "x"))];
+      runMethod lowered expectedType checkTerm matches =
+        case Core.finishCompilationWith Constraint.generateProgram lowered of {
+          Left _ -> False;
+          Right comp ->
+            let { term = Core.compiledTerm comp } in
+              XT.alphaEq (Core.inferredType comp) expectedType &&
+              isRight (Check.checkClosed term) && checkTerm term &&
+              (case Runtime.prepare False term of {
+                Left _ -> False;
+                Right (env, _) ->
+                  case Runtime.evaluate env (Runtime.REnv M.empty) (X.erase term) of {
+                    Right value -> matches value;
+                    Left _ -> False
+                  }
+              })
+        };
+      returnsInt lowered want =
+        runMethod lowered recursiveInt (\_ -> True)
+          (\value -> case value of { Runtime.RInteger n -> n == want; _ -> False });
+      checkFullLowerAndConstraint clsName insts decls callExpr expectedInt =
+        case Classes.lowerSeparateClasses M.empty (map (\i -> "inst_" ++ showInt i) (range 0 (length insts - 1))) (SClassProgram [] decls insts callExpr) of {
+          Right lowered@(SProgram ds body, _) ->
+            let {
+              okDict =
+                any
+                  (\d -> case d of {
+                    DataDeclK dn _ [ConstructorDecl _ [fld]] ->
+                      eqString dn ("Dict_" ++ clsName) && countFieldArrows fld == 33;
+                    _ -> False
+                  })
+                  ds;
+              okInst =
+                if null insts
+                  then True
+                  else case body of {
+                    SLetRec defs _ ->
+                      any
+                        (\(_, _, rhs) -> case rhs of {
+                          SChecked _ (SApp (SConstructor ctor) (SChecked _ lamBody)) ->
+                            eqString ctor ("Make_" ++ clsName) && countLams lamBody == 33;
+                          _ -> False
+                        })
+                        defs;
+                    _ -> False
+                  };
+              okExec =
+                case expectedInt of {
+                  Nothing -> isRight (Constraint.generateProgram (SProgram ds body));
+                  Just want -> returnsInt lowered want
+                }
+            } in okDict && okInst && okExec;
+          _ -> False
+        };
+      okWideSource =
+        case Classes.canonicalSourceHeaders Set.empty [] [] [] [eqDecl, wideCls] of {
+          Right ([], [_, SClassDecl "CWide" [("a", Star)] [] [("op", SQualified ps _)]]) -> length ps == 32;
+          _ -> False
+        };
+      deepStackPrefix n =
+        let {
+          go i acc = if i <= 0 then acc else go (i - 1) (SQualified [SPredicate "MLFHasCallStack" []] acc)
+        } in go n (SArrow (STVar "a") (STVar "a"));
+      deepStackCls = SClassDecl "CDeepS" [("a", Star)] [] [("op", deepStackPrefix 32)];
+      deepStackCls33 = SClassDecl "CDeepS33" [("a", Star)] [] [("op", deepStackPrefix 33)];
+      deepStackInst = SInstanceDecl [] [] "CDeepS" [SCon "Int" []] [("op", SLam "x" Nothing (SVar "x"))];
+      buildQuantField n =
+        let {
+          go i acc = if i <= 0 then acc else go (i - 1) (Quantified "b" Star acc)
+        } in go n (Parameter "a");
+      q20k = buildQuantField 20000;
+      buildWideConstrainedClass n =
+        let {
+          go i acc = if i <= 0 then acc else go (i - 1) (SArrow (STVar ("v" ++ showInt i)) acc)
+        } in SClassDecl "WideImpC" [("a", Star)] [] [("op", SQualified [SPredicate "EqC" [STVar "a"]] (go n (STVar "a")))];
+      stackPred = SPredicate "MLFHasCallStack" [];
+      managed = SQualified [stackPred];
+      ciBody = SArrow (STVar "a") (SArrow (STVar "b") (STVar "b"));
+      ciType result = managed (SForall Flexible "b" SBottom result);
+      ciInst = SInstanceDecl [] [] "CI" [SCon "Int" []] [("op", SLam "x" Nothing (SLam "y" Nothing (SVar "y")))];
+      rank2PredCls =
+        SClassDecl "Rank2Pred" [("a", Star)] []
+          [("opPred", SQualified [SPredicate "EqC" [SArrow (STVar "a") (SForall Flexible "b" SBottom (SArrow (STVar "b") (STVar "b")))]]
+            (SArrow (STVar "a") (STVar "a")))];
+      rank2BodyCls =
+        SClassDecl "Rank2Body" [("a", Star)] []
+          [("opBody", SQualified [SPredicate "EqC" [STVar "a"]]
+            (SArrow (STVar "a") (SForall Flexible "b" SBottom (SArrow (STVar "b") (STVar "b")))))];
+      roundTripsDecl dictDecl =
+        let { printed = Data.prettyDeclaration dictDecl }
+         in (case Storage.v2MeasureDeclaration 100000 100000 dictDecl of {
+              Right bounds ->
+                case Storage.v2RenderDeclarationText bounds dictDecl of {
+                  Right (v2Text, _) -> eqString printed v2Text;
+                  Left _ -> False
+                };
+              Left _ -> False
+            }) &&
+            (case P.parseMetadataModule "<m1b dict pool>" ("module CrateDataPool where {\n" ++ (printed ++ "\n}")) of {
+              Right parsed ->
+                case Modules.sourceDatatypes parsed of {
+                  [reloaded] -> eqString printed (Data.prettyDeclaration reloaded);
+                  _ -> False
+                };
+              Left _ -> False
+            }) &&
+            (case XP.parseTerm "<m1b xmlf dict>" (printed ++ "\ntrue") of {
+              Right (XWithData [reloaded] _) -> eqString printed (Data.prettyDeclaration reloaded);
+              _ -> False
+            })
+    };
+    check "iterative methodEvidenceTypeIn, fieldType, and Data.fieldKindUsing stay stack-safe at 20000 depth"
+      (case Classes.fieldIn infosEq deep20k of {
+        Right fld ->
+          let {
+            dDict = DataDecl "Dict_EqC" ["a"] [ConstructorDecl "Make_EqC" []];
+            dDeep = DataDecl "Deep20k" ["a"] [ConstructorDecl "Make_Deep20k" [fld]]
+          } in case Data.validateDeclarations [dDict, dDeep] of {
+            Right _ -> countFieldArrows fld == 20001;
+            Left _ -> False
+          };
+        Left _ -> False
+      });
+    check "Data.fieldKindUsing stays 2 MiB stack-safe on 20000 nested Quantified fields and restores scope after Function left branch"
+      (isRight (Data.validateDeclarations [DataDecl "Quant20k" ["a"] [ConstructorDecl "MkQ" [q20k]]]) &&
+       isRight (Data.validateDeclarations [DataDecl "QuantLeftOk" ["a"] [ConstructorDecl "MkQL" [Function q20k (Parameter "a")]]]) &&
+       rejectsWith "unbound data type parameter: b"
+         (Data.validateDeclarations [DataDecl "QuantLeftLeak" ["a"] [ConstructorDecl "MkQBad" [Function q20k (Parameter "b")]]]) &&
+       isRight (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [eqDecl, buildWideConstrainedClass 1000] [] (SConstructor "()"))));
+    check "quantified fields restore a shadowed higher kind before Function and Applied siblings"
+      (let {
+        b = Parameter "b";
+        inner = Quantified "b" Star b;
+        applied = Application b (Applied "Int" []);
+        shadow = Quantified "b" starToStar (Function inner applied);
+        pair = DataDecl "FieldPair" ["x", "y"] [ConstructorDecl "MkFieldPair" []];
+        siblings = Applied "FieldPair" [Quantified "b" starToStar inner, applied];
+        scoped = DataDeclK "Scoped" [("b", starToStar)] [ConstructorDecl "MkScoped" [shadow, siblings]];
+        missing = DataDecl "Missing" [] [ConstructorDecl "MkMissing" [Applied "FieldPair" [inner, b]]]
+      } in isRight (Data.validateDeclarations [pair, scoped]) &&
+           rejectsWith "unbound data type parameter: b" (Data.validateDeclarations [pair, missing]));
+    check "canonicalSourceHeaders tolerates user datatype colliding with temporary Dict_ name"
+      (case Classes.canonicalSourceHeaders Set.empty [] [] [collidingData] [monadTransRaw, monadDecl] of {
+        Right ([DataDecl "Dict_MonadC" [] _], [SClassDecl "MonadTransC" [("t", kt)] [] _, _]) -> Kind.eqKind kt transKind;
+        _ -> False
+      });
+    let {
+      segmentsMatch ty sizes =
+        case Classes.methodEvidenceTypeIn infosEq ty of {
+          Left _ -> False;
+          Right translated ->
+            case Classes.methodEvidenceSegments ty translated of {
+              Right segments -> eqList eqInt (map (\(Classes.MethodEvidenceSegment ps _) -> length ps) segments) sizes;
+              Left _ -> False
+            }
+        };
+      checkCI ty =
+        let {
+          decl = SClassDecl "CI" [("a", Star)] [] [("op", ty)];
+          call = SApp (SApp (SVar "op") (SIntLit 1)) (SBoolLit True)
+        } in case Classes.lowerSeparateClasses M.empty ["inst_ci"] (SClassProgram [] [decl] [ciInst] call) of {
+          Right lowered@(SProgram ds _, _) ->
+            all roundTripsDecl ds &&
+            runMethod lowered recursiveBool (\term -> isRight (Independent.checkClosed term))
+              (\value -> case value of { Runtime.RBoolean True -> True; _ -> False });
+          _ -> False
+        };
+      interleaved = ciType (managed ciBody);
+      trailing = ciType ciBody
+    };
+    check "interleaved HasCallStack method (CI) checks both evidence segments and evaluates to True"
+      (segmentsMatch interleaved [1, 1] && checkCI interleaved);
+    check "trailing forall after HasCallStack checks a polymorphic body without another evidence lambda"
+      (segmentsMatch trailing [1, 0] && checkCI trailing);
+    let {
+      outside = "class constraints must occur at the outside of a type scheme";
+      limit = "class method constraint count exceeds limit of 32";
+      bothFail expected ty =
+        case (Kinding.validateMethodConstraints ty, Classes.methodEvidenceTypeIn infosEq ty) of {
+          (Left a, Left b) -> eqString a expected && eqString b expected;
+          _ -> False
+        };
+      bothAccept ty sizes = isRight (Kinding.validateMethodConstraints ty) && segmentsMatch ty sizes;
+      mixed n = SQualified (stackPred : replicate n (SPredicate "EqC" [STVar "a"])) ciBody;
+      split n = SQualified (replicate n stackPred) (SQualified [] (SForall Flexible "b" SBottom (managed ciBody)));
+      emptyGroups = foldlStrict (\rest _ -> SQualified [] (SForall Flexible "b" SBottom rest)) ciBody (range 1 20000);
+      -- Use every binder so graph pruning cannot turn this into one run of evidence arrows.
+      names = map (\i -> "b" ++ showInt i) (range 1 31);
+      args = foldr (\n rest -> SArrow (STVar n) rest) (STVar "a") names;
+      many = managed (foldr (\n rest -> SForall Flexible n SBottom (managed rest)) (SArrow (STVar "a") args) names);
+      manyDecl = SClassDecl "Many" [("a", Star)] [] [("op", many)];
+      manyBody = SLam "x" Nothing (foldr (\n rest -> SLam n Nothing rest) (SVar "x") names);
+      manyInst = SInstanceDecl [] [] "Many" [SCon "Int" []] [("op", manyBody)];
+      manyCall = foldlStrict (\f _ -> SApp f (SIntLit 0)) (SApp (SVar "op") (SIntLit 42)) names
+    };
+    check "direct method validators count mixed and split 31+1, reject 32+1 and huge lists with the same diagnostic"
+      (bothAccept (mixed 31) [32] && bothFail limit (mixed 32) &&
+       bothAccept (split 31) [31, 1] && bothFail limit (split 32) &&
+       bothFail limit (deepStackPrefix 33) &&
+       bothFail limit (SQualified (replicate 33 (SPredicate "EqC" [STVar "a"])) ciBody) &&
+       bothFail limit (SQualified (replicate 20000 (SPredicate "EqC" [STVar "a"])) ciBody) &&
+       bothFail outside (SQualified [SPredicate "EqC" [STVar "a"], SPredicate "MLFHasCallStack" [STVar "a"]] (SForall Flexible "b" SBottom ciBody)));
+    let {
+      a = STVar "a";
+      plain = SArrow a a;
+      eqArg arg = eqPred arg plain;
+      methodClasses ty = [eqDecl, SClassDecl "ArgC" [("a", Star)] [] [("op", ty)]];
+      sourceHeaders ty = Classes.canonicalSourceHeaders Set.empty [] [] [] (methodClasses ty);
+      separate ty = Classes.lowerSeparateClasses M.empty [] (SClassProgram [] (methodClasses ty) [] (SConstructor "()"));
+      exactly expected result =
+        case result of {
+          Left msg -> eqString expected msg;
+          Right _ -> False
+        };
+      allFail expected ty =
+        bothFail expected ty && exactly expected (sourceHeaders ty) && exactly expected (separate ty);
+      generates ty =
+        isRight (sourceHeaders ty) &&
+        (case separate ty of {
+          Right (program, _) -> isRight (Constraint.generateProgram program);
+          _ -> False
+        });
+      depthLimit = "class method constraint argument depth exceeds limit of 32";
+      sizeLimit = "class method constraint argument size exceeds limit of 256";
+      nest n wrap = foldlStrict (\t _ -> wrap t) a (range 1 n);
+      deep n =
+        all (\arg -> allFail depthLimit (eqArg arg))
+          [buildDeepArrows n,
+           nest n (\t -> SCon "Box" [t]),
+           nest n (\t -> STypeApp t a),
+           nest n (SForall Flexible "b" SBottom)];
+      binary levels = nest (levels - 1) (\t -> SArrow t t);
+      manyArgs n = SQualified [SPredicate "EqC" (replicate n a)] plain;
+      malformed = SQualified [SPredicate "EqC" [], SPredicate stackPredicateName [a]] plain;
+      wide n = SCon "Wide" (replicate n a);
+      nested = STypeApp (STVar "f") (STypeApp (STVar "g") a);
+      higher = SForall Flexible "f" (SBottomKind starToStar)
+        (SForall Flexible "g" (SBottomKind starToStar) (eqPred nested (SArrow nested a)));
+      rankTwo = SArrow a (SForall Flexible "b" SBottom (SArrow (STVar "b") (STVar "b")))
+    };
+    check "zero-instance method selectors reach constraint generation at depth 32 and at higher ranks"
+      (generates (eqArg (buildDeepArrows 32)) && generates (eqArg rankTwo) && generates higher);
+    check "method predicate budgets count depth from zero and share 256 nodes across argument roots"
+      (deep 33 && deep 20000 &&
+       isRight (Kinding.validateMethodPredicateArgs [wide 255]) &&
+       isRight (Kinding.validateMethodPredicateArgs [binary 8, a]) &&
+       isRight (Kinding.validateMethodPredicates [SPredicate "One" [wide 255], SPredicate "Two" [wide 255]]) &&
+       allFail sizeLimit (manyArgs 257) && allFail sizeLimit (eqArg (wide 256)) &&
+       allFail sizeLimit (eqArg (binary 9)) && allFail sizeLimit (eqArg (wide 20000)) &&
+       allFail sizeLimit (manyArgs 20000));
+    check "nested bounds and qualified arguments cannot bypass the method budget"
+      (allFail depthLimit (eqArg (SForall Flexible "b" (buildDeepArrows 32) a)) &&
+       allFail depthLimit (eqArg (nest 33 (SQualified []))) &&
+       allFail sizeLimit (eqArg (SQualified [SPredicate "Nested" (replicate 256 a)] a)) &&
+       allFail sizeLimit (eqArg (SQualified (replicate 20000 stackPred) a)) &&
+       isRight (Kinding.validateMethodPredicateArgs [SQualified [stackPred] a]));
+    check "both public and both direct method paths agree on mixed arity and count diagnostics"
+      (allFail "HasCallStack takes no type arguments" malformed &&
+       allFail limit (mixed 32) && allFail limit (split 32) &&
+       allFail limit (SQualified (replicate 20000 (SPredicate "EqC" [a])) plain) &&
+       allFail limit (managed many));
+    let {
+      twoMethods = [SClassDecl "TwoErrC" [("a", Star)] []
+        [("op", SArrow a (SQualified [stackPred] a)),
+         ("bad", SQualified [SPredicate stackPredicateName [a]] a)]];
+      nestedManagedMsg = "managed method constraints must occur outside the method body type";
+      deepAppKind n = foldlStrict (\k _ -> KArrow Star k) Star (range 1 n);
+      deepAppType n = foldlStrict (\t _ -> STypeApp t (SCon "Int" [])) (STVar "f") (range 1 n);
+      deepApp20k = deepAppType 20000;
+      deepAppK20k = deepAppKind 20000;
+      arrowApp = STypeApp (STypeApp (SCon "->" []) (SCon "Int" [])) (SCon "Bool" []);
+      deepAppPlain = SClassProgram [] [SClassDecl "DeepAppPlainC" [("f", deepAppK20k)] [] [("op", deepApp20k)]] [] (SConstructor "()");
+      deepAppConstrained = SClassProgram []
+        [eqDecl, SClassDecl "DeepAppConC" [("f", deepAppK20k)] [] [("op", SQualified [SPredicate "EqC" [SCon "Int" []]] deepApp20k)]]
+        [] (SConstructor "()")
+    };
+    check "source and rigid paths agree on first diagnostic across multiple invalid methods"
+      (exactly nestedManagedMsg (Classes.canonicalSourceHeaders Set.empty [] [] [] twoMethods) &&
+       exactly nestedManagedMsg (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] twoMethods [] (SConstructor "()"))));
+    check "20000-deep left-nested STypeApp forces head without thunk chain and keeps (->) normalization"
+      ((case Classes.fieldType deepApp20k of { Right (Application _ (Applied "Int" [])) -> True; _ -> False }) &&
+       (case Fresh.runFresh [] (Classes.instantiateMethod M.empty deepApp20k) of { Right (STypeApp _ (SCon "Int" [])) -> True; _ -> False }) &&
+       (case Classes.substitute "missing" (SCon "Int" []) deepApp20k of { STypeApp _ (SCon "Int" []) -> True; _ -> False }) &&
+       isRight (Classes.lowerSeparateClasses M.empty [] deepAppPlain) &&
+       isRight (Classes.lowerSeparateClasses M.empty [] deepAppConstrained) &&
+       (case Classes.fieldType arrowApp of { Right (Function (Applied "Int" []) (Applied "Bool" [])) -> True; _ -> False }) &&
+       (case Fresh.runFresh [] (Classes.instantiateMethod M.empty arrowApp) of { Right (SArrow (SCon "Int" []) (SCon "Bool" [])) -> True; _ -> False }) &&
+       SourceEquality.eqSType (Classes.substitute "missing" (SCon "Int" []) arrowApp) (SArrow (SCon "Int" []) (SCon "Bool" [])));
+    check "empty method groups preserve qualification order without introducing checks or evidence"
+      (bothAccept emptyGroups [0] &&
+       bothAccept (managed (SQualified [] (managed ciBody))) [2] &&
+       bothAccept (SQualified [] (deepStackPrefix 32)) [32] &&
+       bothFail outside (SQualified [] (mixed 1)));
+    let {
+      slot = Modules.buildClassDefaultAnnotation "CI" [("a", Star)] (Set.fromList compareString ["a"]);
+      owner = SPredicate "CI" [STVar "a"];
+      ciSlot = SForall Flexible "a" SBottom (SForall Flexible "b" SBottom
+        (SQualified [owner, stackPred, stackPred] ciBody));
+      -- The first c is free twice. Later c, a and b shadow an implicit
+      -- variable, a class parameter and an explicit binder respectively.
+      outerBound = SCon "F" [STVar "c", STVar "c"];
+      shadowResult = SCon "T" [STVar "c", STVar "a", STVar "b"];
+      shadowB = SForall Flexible "b" (STVar "b") shadowResult;
+      shadowA = SForall Flexible "a" (SArrow (STVar "a") (STVar "c")) shadowB;
+      shadowC = SForall Flexible "c" (STVar "b") shadowA;
+      shadowed = managed (SForall Flexible "b" outerBound (managed shadowC));
+      keepsFirst ps rest =
+        let { ty = SQualified ps rest }
+         in case Modules.peelMethodScheme ty of {
+              ([], actual, body) -> eqList SourceEquality.eqSPredicate actual ps && SourceEquality.eqSType body rest;
+              _ -> False
+            };
+      ordinary = SPredicate "EqC" [STVar "a"]
+    };
+    check "only the CI default slot moves both stack arguments beside the class dictionary"
+      (case slot interleaved of {
+        (ann, scope) ->
+          SourceEquality.eqSAnnotation ann (SAnnotation [] ciSlot) &&
+          eqList eqString (Set.toList scope) ["a", "b"] &&
+          eqList eqString (Classes.qualifiedClasses ciSlot) ["CI", stackPredicateName, stackPredicateName] &&
+          segmentsMatch interleaved [1, 1]
+      });
+    check "default slots collect free variables in lexical order and rename only inside binder scope"
+      (case slot shadowed of {
+        (SAnnotation [] ty, scope) ->
+          eqList eqString (Set.toList scope) ["a"] &&
+          case Classes.scheme ty of {
+            ([(Flexible, "a", SBottom), (Flexible, extra, SBottom), (Flexible, oldB, lower),
+              (Flexible, "c", STVar boundC), (Flexible, innerA, SArrow (STVar "a") (STVar "c")),
+              (Flexible, "b", STVar boundB)], ps, result) ->
+              eqString extra "$implicit$c" && eqString oldB "$implicit$dm$1" &&
+              eqString innerA "$implicit$dm$3" && eqString boundC oldB && eqString boundB oldB &&
+              SourceEquality.eqSType lower (SCon "F" [STVar extra, STVar extra]) &&
+              eqList SourceEquality.eqSPredicate ps [owner, stackPred, stackPred] &&
+              SourceEquality.eqSType result (SCon "T" [STVar "c", STVar innerA, STVar "b"]) &&
+              null (Kinding.freeSTypeNamesInOrder ty);
+            _ -> False
+          };
+        _ -> False
+      });
+    check "default slots retain the innermost explicit name across distinct kinds and managed groups"
+      (let {
+        outer = SBottomKind starToStar;
+        method = managed (SForall Flexible "b" outer (managed (SForall Flexible "b" SBottom ciBody)));
+        expected = SForall Flexible "a" SBottom (SForall Flexible "$implicit$dm$1" outer
+          (SForall Flexible "b" SBottom (SQualified [owner, stackPred, stackPred] ciBody)));
+        classShadow = managed (SForall Flexible "a" SBottom plain);
+        renamedClass = "$implicit$dm$class$a";
+        expectedClass = SForall Flexible renamedClass SBottom (SForall Flexible "a" SBottom
+          (SQualified [SPredicate "CI" [STVar renamedClass], stackPred] plain));
+        extra = SArrow (STVar "w") (SArrow a (STVar "v"));
+        expectedExtra = SForall Flexible "a" SBottom (SForall Flexible "$implicit$w" SBottom
+          (SForall Flexible "$implicit$v" SBottom
+            (SQualified [owner] (SArrow (STVar "$implicit$w") (SArrow a (STVar "$implicit$v"))))))
+      } in (case slot method of {
+             (ann, scope) -> SourceEquality.eqSAnnotation ann (SAnnotation [] expected) &&
+                             eqList eqString (Set.toList scope) ["a", "b"]
+           }) &&
+           (case slot classShadow of {
+             (ann, scope) -> SourceEquality.eqSAnnotation ann (SAnnotation [] expectedClass) &&
+                             eqList eqString (Set.toList scope) ["a"]
+           }) &&
+           (case slot extra of {
+             (ann, scope) -> SourceEquality.eqSAnnotation ann (SAnnotation [] expectedExtra) &&
+                             eqList eqString (Set.toList scope) ["a"]
+           }));
+    check "bounded quantifiers do not take over the visible RHS binder"
+      (let {
+        bound = SCon "Int" [];
+        method = SForall Flexible "a" SBottom (managed (SForall Flexible "a" bound (SArrow a (STVar "p"))));
+        hidden = "$implicit$dm$2";
+        expected = SForall Flexible "p" SBottom (SForall Flexible "a" SBottom (SForall Flexible hidden bound
+          (SQualified [SPredicate "C" [STVar "p"], stackPred] (SArrow (STVar hidden) (STVar "p")))))
+      } in case Modules.buildClassDefaultAnnotation "C" [("p", Star)] (Set.fromList compareString ["p"]) method of {
+             (ann, scope) ->
+               SourceEquality.eqSAnnotation ann (SAnnotation [] expected) &&
+               eqList eqString (Set.toList scope) ["a", "p"]
+           });
+    check "default slot renaming avoids pre-existing synthetic binders and free names"
+      (let {
+        nestedName = "$implicit$dm$class$a";
+        freeName = "$implicit$dm$1";
+        result = SArrow a (SForall Flexible nestedName SBottom (STVar freeName));
+        method = managed (SForall Flexible "a" SBottom (managed (SForall Flexible "a" SBottom result)))
+      } in case slot method of {
+        (SAnnotation [] ty, scope) ->
+          eqList eqString (Set.toList scope) ["a"] &&
+          case Classes.scheme ty of {
+            ([(Flexible, cls, _), (Flexible, free, _), (Flexible, old, _), (Flexible, "a", _)],
+             [SPredicate "CI" [STVar used], _, _], actual) ->
+              eqString cls used &&
+              Set.size (Set.fromList compareString [cls, free, old, "a", nestedName, freeName]) == 6 &&
+              SourceEquality.eqSType actual (SArrow a (SForall Flexible nestedName SBottom (STVar free))) &&
+              null (Kinding.freeSTypeNamesInOrder ty);
+            _ -> False
+          };
+        _ -> False
+      });
+    check "renaming a shadowed binder in a 20000-deep body uses an explicit stack"
+      (case slot (SForall Flexible "b" (SCon "Int" []) (managed (SForall Flexible "a" SBottom (buildDeepArrows 20000)))) of {
+        (SAnnotation [] ty, scope) ->
+          eqList eqString (Set.toList scope) ["a"] &&
+          case Classes.scheme ty of {
+            ([_, _, (_, hidden, _)], _, result) ->
+              eqString hidden "$implicit$dm$2" &&
+              eqList eqString (Kinding.freeSTypeNamesInOrder result) [hidden];
+            _ -> False
+          };
+        _ -> False
+      });
+    check "default slots keep ordinary, mixed and malformed contexts on the original path"
+      (keepsFirst [ordinary] ciBody && keepsFirst [stackPred, ordinary] ciBody &&
+       keepsFirst [stackPred] (SForall Flexible "b" SBottom (SQualified [ordinary] ciBody)) &&
+       keepsFirst [SPredicate stackPredicateName [STVar "a"]] interleaved);
+    check "default slots handle 20000 shadowing quantifiers separated by empty groups"
+      (case slot (managed emptyGroups) of {
+        (SAnnotation [] ty, scope) ->
+          eqList eqString (Set.toList scope) ["a", "b"] &&
+          case Classes.scheme ty of {
+            (vars, ps, SArrow (STVar "a") (SArrow (STVar n) (STVar m))) ->
+              length vars == 20001 && eqList SourceEquality.eqSPredicate ps [owner, stackPred] &&
+              (case reverse vars of { (_, inner, _) : _ -> eqString inner n && eqString inner m; _ -> False });
+            _ -> False
+          };
+        _ -> False
+      });
+    frontendManagedDefaultChecks;
+    check "32 interleaved managed evidence segments survive checking, elaboration and execution"
+      (bothAccept many (replicate 32 1) && bothFail limit (managed many) &&
+       (case Classes.lowerSeparateClasses M.empty ["inst_many"] (SClassProgram [] [manyDecl] [manyInst] manyCall) of {
+          Right lowered -> returnsInt lowered 42;
+          Left _ -> False
+        }));
+    let {
+      bothFields input acceptResult =
+        case Lexer.scanTokens "<method field>" input of {
+          Left _ -> False;
+          Right (Lexer.Scanned tokens eof) ->
+            let {
+              start = Parsing.initialParseState "<method field>" tokens eof MetadataSyntax "M" "test"
+            } in acceptResult (Parsing.pRun P.fieldType start) && acceptResult (Parsing.pRun XP.fieldType start)
+        };
+      parsesAs expected result =
+        case result of {
+          Parsing.PSuccess actual (Parsing.ParseState _ [] _ _ _ _ _ _) True -> SourceEquality.eqField actual expected;
+          _ -> False
+        };
+      failsAtEnd result =
+        case result of {
+          Parsing.PFailure _ (Parsing.ParseState _ [] _ _ _ _ _ _) True -> True;
+          _ -> False
+        };
+      poly = Quantified "b" Star (Function (Parameter "b") (Parameter "b"));
+      shortField = Function (Parameter "a") poly;
+      arrowParts = replicate 2048 "Int -> ";
+      longArrows = concatStrings arrowParts;
+      longField = foldlStrict (\rest _ -> Function (Applied "Int" []) rest) poly arrowParts
+    };
+    check "both field parsers keep right association and the scope of an optional parenthesized forall"
+      (bothFields "a -> forall b. b -> b" (parsesAs shortField) &&
+       bothFields "a -> (forall b. b -> b)" (parsesAs shortField) &&
+       bothFields (longArrows ++ "forall b. b -> b") (parsesAs longField));
+    check "both field parsers commit truncated right arrows and incomplete forall headers at EOF"
+      (bothFields longArrows failsAtEnd &&
+       bothFields "a -> forall b" failsAtEnd &&
+       bothFields "a -> forall b." failsAtEnd);
+    check "rank-2 right-branch forall dictionaries (predicate arg and method body) round-trip identically across prettyField, V2, Parser.parseMetadataModule, X.Parser, and envelope fingerprint"
+      (case Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [eqDecl, rank2PredCls, rank2BodyCls] [] (SConstructor "()")) of {
+        Right (SProgram ds _, _) ->
+          let {
+            makeInterface layouts =
+              Artifact.CrateInterface "test:m1b-r2-rank2:1" [] ["M"]
+                [("M", [])] [("M", [])] [] [eqDecl, rank2PredCls, rank2BodyCls] [] layouts
+                [] "" (Artifact.fragmentFingerprint []) [] Modules.emptyFrontendMetadata;
+            iface = makeInterface ds;
+            -- Keep a valid nominal layout, but change the rank-2 result from b to Int.
+            tamper decl =
+              if eqString (Data.datatypeName decl) "Dict_Rank2Body"
+                then DataDecl "Dict_Rank2Body" ["a"]
+                  [ConstructorDecl "Make_Rank2Body"
+                    [Function (Applied "Dict_EqC" [Parameter "a"])
+                      (Function (Parameter "a") (Quantified "b" Star (Function (Parameter "b") (Applied "Int" []))))]]
+                else decl;
+            checkLayouts altered =
+              let {
+                saved = if altered then makeInterface (map tamper ds) else iface
+              } in case Artifact.decodeInterface (Artifact.encodeInterface saved) of {
+                Left _ -> False;
+                Right loaded ->
+                  let {
+                    objects = M.singleton (Artifact.crateId loaded) (Artifact.EnvelopeCrateObject loaded [])
+                  } in case Artifact.envelopeCollectLinkAdmissions objects [loaded] M.empty of {
+                    Left _ -> False;
+                    Right table ->
+                      let {
+                        plain = Artifact.validateLayouts [loaded];
+                        marked = Artifact.envelopeValidateLayouts table [loaded]
+                      } in isRight (Data.validateDeclarations (Artifact.crateLoweredData loaded)) &&
+                           (if altered
+                              then rejectsWith "crate lowered datatype metadata mismatch" plain &&
+                                   rejectsWith "inconsistent crate datatype context: Dict_Rank2Body" marked
+                              else isRight plain && isRight marked)
+                  }
+              };
+            okEnv =
+              case Artifact.envelopeSemanticFingerprint Artifact.crateEnvelopeLimits Artifact.envelopeEmptyRenderBudget iface of {
+                Right (_, digest) -> eqString digest (Artifact.semanticFingerprint iface);
+                Left _ -> False
+              };
+            deepFieldDecl = DataDecl "DeepFieldParse" ["a"] [ConstructorDecl "MkDeepFP" [Function (buildQuantField 2000) (Parameter "a")]]
+          } in length ds == 3 && all roundTripsDecl ds && okEnv && roundTripsDecl deepFieldDecl &&
+               checkLayouts False && checkLayouts True;
+        _ -> False
+      });
+    check "32-wide ordinary and 32-deep managed methods pass end-to-end Constraint + X.Check + Runtime under 2 MiB while 33 is rejected on both entrypoints"
+      (okWideSource &&
+       checkFullLowerAndConstraint "CWide" [] [eqDecl, wideCls] (SConstructor "()") Nothing &&
+       checkFullLowerAndConstraint "CWide" [eqIntInst, wideIntInst] [eqDecl, wideCls] (SApp (SVar "op") (SIntLit 42)) (Just 42) &&
+       checkFullLowerAndConstraint "CDeepS" [] [deepStackCls] (SConstructor "()") Nothing &&
+       checkFullLowerAndConstraint "CDeepS" [deepStackInst] [deepStackCls] (SApp (SVar "op") (SIntLit 42)) (Just 42) &&
+       rejectsWith "class method constraint count exceeds limit of 32"
+         (Classes.canonicalSourceHeaders Set.empty [] [] [] [eqDecl, wideCls33]) &&
+       rejectsWith "class method constraint count exceeds limit of 32"
+         (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [eqDecl, wideCls33] [] (SConstructor "()"))) &&
+       rejectsWith "class method constraint count exceeds limit of 32"
+         (Classes.canonicalSourceHeaders Set.empty [] [] [] [deepStackCls33]) &&
+       rejectsWith "class method constraint count exceeds limit of 32"
+         (Classes.lowerSeparateClasses M.empty [] (SClassProgram [] [deepStackCls33] [] (SConstructor "()"))));
+    let {
+      baseTrans =
+        "-- mlf:syntax mlf-haskell-v1\n" ++
+        "module BaseTrans where\n" ++
+        "data Identity a = Identity a\n" ++
+        "runIdentity (Identity x) = x\n" ++
+        "newtype IdentityT m a = IdentityT { runIdentityT :: m a }\n" ++
+        "newtype ReaderT r m a = ReaderT { runReaderT :: r -> m a }\n" ++
+        "newtype StateT s m a = StateT { runStateT :: s -> m (a, s) }\n" ++
+        "class MonadTrans t where\n" ++
+        "  lift :: Monad m => m a -> t m a\n" ++
+        "  lift2 :: (HasCallStack, Monad m) => m a -> t m a\n" ++
+        "  lift2 = lift\n" ++
+        "  liftEq :: (Monad m, Eq a) => a -> m a -> t m Bool\n" ++
+        "  liftEq x ma = lift (ma >>= (\\y -> return (x == y)))\n" ++
+        "instance Functor Identity where\n" ++
+        "  fmap f (Identity x) = Identity (f x)\n" ++
+        "instance Applicative Identity where\n" ++
+        "  pure x = Identity x\n" ++
+        "  Identity f <*> Identity x = Identity (f x)\n" ++
+        "instance Monad Identity where\n" ++
+        "  Identity x >>= f = f x\n" ++
+        "instance Functor m => Functor (StateT s m) where\n" ++
+        "  fmap f (StateT g) = StateT (\\s -> fmap (\\(a, s') -> (f a, s')) (g s))\n" ++
+        "instance Monad m => Applicative (StateT s m) where\n" ++
+        "  pure a = StateT (\\s -> return (a, s))\n" ++
+        "  StateT ff <*> StateT fx = StateT (\\s -> ff s >>= (\\(f, s1) -> fx s1 >>= (\\(x, s2) -> return (f x, s2))))\n" ++
+        "instance Monad m => Monad (StateT s m) where\n" ++
+        "  StateT g >>= k = StateT (\\s -> g s >>= (\\(a, s1) -> runStateT (k a) s1))\n" ++
+        "instance MonadTrans IdentityT where\n" ++
+        "  lift = IdentityT\n" ++
+        "instance MonadTrans (ReaderT r) where\n" ++
+        "  lift ma = ReaderT (\\_ -> ma)\n" ++
+        "instance MonadTrans (StateT s) where\n" ++
+        "  lift ma = StateT (\\s -> ma >>= (\\a -> return (a, s)))\n";
+      mainTrans =
+        "-- mlf:syntax mlf-haskell-v1\n" ++
+        "module Main where\n" ++
+        "import BaseTrans\n" ++
+        "liftPoly :: forall t m a. (MonadTrans t, Monad m) => m a -> t m a\n" ++
+        "liftPoly ma = lift ma\n" ++
+        "main =\n" ++
+        "  let f ma = lift ma\n" ++
+        "      a = runIdentity (runIdentityT (f (Identity 10) :: IdentityT Identity Int))\n" ++
+        "      b = runIdentity (runReaderT (lift2 (Identity 12) :: ReaderT Int Identity Int) 0)\n" ++
+        "      c = case runIdentity (runStateT (runReaderT (f (liftPoly (Identity 20) :: StateT Int Identity Int) :: ReaderT Int (StateT Int Identity) Int) 0) 5) of\n" ++
+        "            (v, s) -> v + s\n" ++
+        "      d = if runIdentity (runIdentityT (liftEq 7 (Identity 7) :: IdentityT Identity Bool)) then 10 else 0\n" ++
+        "   in a + b + c + d\n"
+    };
+    crossTrans <- C.compileModulesWithPrelude ImplicitPrelude (M.singleton "BaseTrans" ("BaseTrans.emlf", baseTrans)) "Main.emlf" mainTrans;
+    compiledTrans <- recursiveRight "cross-module constrained MonadTrans compiles and passes X.Check"
+      (case crossTrans of {
+        Left err -> Left (C.diagnostic err);
+        Right res -> Right res
+      });
+    check "cross-module constrained MonadTrans program has Int type"
+      (XT.alphaEq (C.inferredType compiledTrans) recursiveInt);
+    evalTrans <- recursiveRight "cross-module constrained MonadTrans program evaluates to 57"
+      (case Runtime.prepare False (C.compiledTerm compiledTrans) of {
+        Left err -> Left err;
+        Right (env, _) ->
+          case Runtime.evaluate env (Runtime.REnv M.empty) (X.erase (C.compiledTerm compiledTrans)) of {
+            Left err -> Left err;
+            Right (Runtime.RInteger n) -> if n == 57 then Right () else Left ("expected 57, got " ++ showInt n);
+            Right _ -> Left "unexpected non-integer evaluation result"
+          }
+      });
+    seq evalTrans (ioReturn ())
+  };
+  frontendManagedDefaultChecks :: IO ();
+  frontendManagedDefaultChecks = do {
+    let {
+      header name = mlfHeader ++ ("module " ++ (name ++ " where\n"));
+      declaration prefix =
+        "class CI a where\n" ++
+        ("  op :: " ++ prefix ++ "a -> b -> (b, CallStack)\n") ++
+        "  op x y = (y, callStack)\n" ++
+        "  keep :: HasCallStack => forall b. HasCallStack => a -> b -> b\n" ++
+        "  keep x y = y\n";
+      prefix = "HasCallStack => forall b. HasCallStack => ";
+      emptyInstance = "instance CI Int where {}\n";
+      use = "main = op (1 :: Int) (keep (1 :: Int) True)\n";
+      local body = header "Main" ++ declaration body ++ emptyInstance ++ use;
+      modules = M.fromList compareString
+        [("Base", ("Base.emlf", header "Base" ++ declaration prefix)),
+         ("Inst", ("Inst.emlf", header "Inst" ++ "import Base\n" ++ emptyInstance))];
+      client = header "Main" ++ "import Base\nimport Inst\n" ++ use;
+      expected = XCon "(,)" [recursiveBool, XCon "MLFCallStack" []];
+      isOp line fields =
+        case fields of {
+          [Right (Runtime.RString name), _, Right (Runtime.RString owner), Right (Runtime.RString file),
+           Right (Runtime.RInteger row), Right (Runtime.RInteger col), _, _] ->
+            eqString name "op" && eqString owner "Main" && eqString file "Main.emlf" && row == line && col == 8;
+          _ -> False
+        };
+      run label sources program line = do {
+        compilation <- C.compileModules sources "Main.emlf" program;
+        compiled <- recursiveRight label (mapLeft C.prettyError compilation);
+        let { term = C.compiledTerm compiled };
+        recursiveCheckedType (label ++ " X.Check") expected (Check.checkClosed term);
+        recursiveCheckedType (label ++ " independent checker") expected (Independent.checkClosed term);
+        prepared <- recursiveRight label (Runtime.prepare False term);
+        value <- recursiveRight label (Runtime.evaluate (fst prepared) (Runtime.REnv M.empty) (X.erase term));
+        check (label ++ " returns True and the op call site")
+          (case value of {
+            Runtime.RConstructor "(,)" [Right (Runtime.RBoolean True), Right (Runtime.RCallStack frames)] ->
+              length (filter (isOp line) frames) == 1;
+            _ -> False
+          })
+      };
+      runInt label sources program _ = do {
+        compilation <- C.compileModules sources "Main.emlf" program;
+        compiled <- recursiveRight label (mapLeft C.prettyError compilation);
+        let { term = C.compiledTerm compiled };
+        recursiveCheckedType (label ++ " X.Check") recursiveInt (Check.checkClosed term);
+        recursiveCheckedType (label ++ " independent checker") recursiveInt (Independent.checkClosed term);
+        groundLocalInt label term 42
+      };
+      rejectName label missing sources program = do {
+        compilation <- C.compileModules sources "Main.emlf" program;
+        check (label ++ " rejects " ++ missing)
+          (case compilation of {
+            Left err -> Runner.contains ("unbound annotation type variable: " ++ missing) (C.prettyError err);
+            Right _ -> False
+          })
+      };
+      ci outer rhs =
+        "class CI a where\n" ++
+        "  op :: HasCallStack => forall (" ++ outer ++ " :: * -> *). HasCallStack => forall b. a -> b -> (b, CallStack)\n" ++
+        "  op x y = ((y :: " ++ rhs ++ "), callStack)\n";
+      c middle outer rhs =
+        "class C p where\n" ++
+        "  op :: HasCallStack => forall (" ++ outer ++ " :: * -> *). " ++ middle ++ "forall a. p -> a -> p\n" ++
+        "  op x y = (\\u -> x) (y :: " ++ rhs ++ ")\n";
+      exercise cls declare runner inner other label = do {
+        let {
+          instanceText = "instance " ++ cls ++ " Int where {}\n";
+          entry = "main = op (42 :: Int) True\n";
+          localText decl = header "Main" ++ decl ++ instanceText ++ entry;
+          libraries decl = M.fromList compareString
+            [("Base", ("Base.emlf", header "Base" ++ decl)),
+             ("Inst", ("Inst.emlf", header "Inst" ++ "import Base\n" ++ instanceText))];
+          imports = "import Base\nimport Inst\n" ++ entry;
+          mainMlf = header "Main" ++ imports;
+          mainShared = prologue ++ "module Main where\nimport MLF.Primitive\n" ++ imports;
+          success outer = do {
+            let { decl = declare outer inner; tag = label ++ " outer " ++ outer };
+            runner (tag ++ " local") M.empty (localText decl) 7;
+            runner (tag ++ " imported") (libraries decl) mainMlf 5;
+            runner (tag ++ " shared client") (libraries decl) mainShared 7
+          };
+          missing = inner ++ "0";
+          bad = declare inner missing
+        };
+        success inner;
+        success other;
+        rejectName (label ++ " local") missing M.empty (localText bad);
+        rejectName (label ++ " imported") missing (libraries bad) mainMlf;
+        rejectName (label ++ " shared client") missing (libraries bad) mainShared;
+        -- Shared modules may consume these defaults but cannot declare them.
+        check (label ++ " shared default declaration stays outside the syntax") (reject (declare inner inner))
+      }
+    };
+    run "local interleaved defaults" M.empty (local prefix) 9;
+    run "imported interleaved defaults" modules client 5;
+    run "shadowed interleaved default" M.empty (local (prefix ++ "forall b. ")) 9;
+    let {
+      store =
+        "class Flag v where { flag :: v -> Bool }\n" ++
+        "class Flag v => Permit v where { permit :: v -> Bool }\n" ++
+        "class Store k v | k -> v where\n" ++
+        "  loadValue :: k -> v\n" ++
+        "  testValue :: (Permit v, Eq v) => k -> k -> Bool\n" ++
+        "  testValue x y = if loadValue x == loadValue y then False else flag (loadValue x)\n" ++
+        "  op :: HasCallStack => forall b. HasCallStack => k -> b -> (b, CallStack)\n" ++
+        "  op x y = (y, callStack)\n";
+      instances =
+        "instance Flag Bool where { flag x = x }\n" ++
+        "instance Permit Bool where { permit x = x }\n" ++
+        "instance Store Int Bool where { loadValue n = n == (1 :: Int) }\n";
+      storeModules = M.fromList compareString
+        [("Base", ("Base.emlf", header "Base" ++ store)),
+         ("Inst", ("Inst.emlf", header "Inst" ++ "import Base\n" ++ instances))];
+      storeUse = "import Base\nimport Inst\nmain = op (1 :: Int) (testValue (1 :: Int) (2 :: Int))\n"
+    };
+    run "dependency improves imported method constraints and managed defaults" storeModules (header "Main" ++ storeUse) 5;
+    run "shared client uses imported dependency and managed defaults" storeModules
+      (prologue ++ "module Main where\nimport MLF.Primitive\n" ++ storeUse) 7;
+    exercise "CI" ci run "b" "u" "annotated stack result";
+    exercise "C" (c "") runInt "a" "z" "single managed context";
+    exercise "C" (c "HasCallStack => ") runInt "a" "z" "interleaved managed contexts";
+    -- B3 + M1-B synergy: synonym-introduced foralls stay isolated across
+    -- HasCallStack prefixes, while explicit foralls after HasCallStack supply
+    -- RHS scope to local implicit-forall value signatures.
+    let {
+      synAfterStackOk =
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS a where\n" ++
+        "  op :: HasCallStack => Alias a\n" ++
+        "  op x y = let { k :: a -> b -> b; k _ v = v } in k x x\n";
+      synAfterStackLeak =
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: HasCallStack => Alias p\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synBotAfterStackOk =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: HasCallStack => forall (a >= Id bot). p -> a -> p\n" ++
+        "  op x y = let { keep :: a -> b -> p; keep _ _ = x } in keep (y :: a) True\n";
+      explicitAfterStackLocalSig =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: HasCallStack => forall (a :: * -> *). HasCallStack => forall a. p -> Id a -> p\n" ++
+        "  op x y = let { keep :: a -> b -> p; keep _ _ = x } in keep (y :: a) True\n";
+      synArgManagedForallLeak =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => forall a. p -> a -> p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgManagedForallRenamedLeak =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => forall z. p -> z -> p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgManagedForallOk =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => forall a. p -> a -> p)\n" ++
+        "  op x y = let { k :: p -> b -> p; k r _ = r } in k x y\n";
+      synArgManagedAliasLeak =
+        "type Id t = t\n" ++
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => Alias p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgManagedAliasRenamedLeakA =
+        "type Id t = t\n" ++
+        "type AliasZ p = forall z. p -> z -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => AliasZ p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgManagedAliasRenamedLeakZ =
+        "type Id t = t\n" ++
+        "type AliasZ p = forall z. p -> z -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => AliasZ p)\n" ++
+        "  op x y = (\\u -> x) (y :: z)\n";
+      synArgManagedAliasOk =
+        "type Id t = t\n" ++
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS a where\n" ++
+        "  op :: Id (HasCallStack => Alias a)\n" ++
+        "  op x y = let { k :: a -> b -> b; k _ v = v } in k x x\n";
+      synArgOuterExplicitOk =
+        "type Id t = t\n" ++
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: forall a. Id (HasCallStack => Alias p)\n" ++
+        "  op x y = let { idA :: a -> a; idA v = v } in x\n";
+      synArgOuterExplicitShadowedMismatch =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: forall a. Id (HasCallStack => forall a. p -> a -> p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgOuterExplicitDistinctOk =
+        "type Id t = t\n" ++
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: forall z. HasCallStack => Id (HasCallStack => Alias p)\n" ++
+        "  op x y = let { idZ :: z -> z; idZ v = v } in x\n";
+      synArgOuterExplicitDistinctLeak =
+        "type Id t = t\n" ++
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: forall z. HasCallStack => Id (HasCallStack => Alias p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgRepeatedManagedLeak =
+        "type Id t = t\n" ++
+        "type Alias p = forall a. p -> a -> p\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => HasCallStack => Alias p)\n" ++
+        "  op x y = (\\u -> x) (y :: a)\n";
+      synArgInterleavedManagedLeak =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack => forall a. HasCallStack => forall b. p -> a -> b -> p)\n" ++
+        "  op x y z = (\\u -> x) (z :: b)\n";
+      synArgMixedGroupRejected =
+        "type Id t = t\n" ++
+        "class EqLike a where\n" ++
+        "  eqLike :: a -> a -> Bool\n" ++
+        "class CS p where\n" ++
+        "  op :: Id ((HasCallStack, EqLike p) => forall a. p -> a -> p)\n" ++
+        "  op x _ = x\n";
+      synArgBadArityManagedRejected =
+        "type Id t = t\n" ++
+        "class CS p where\n" ++
+        "  op :: Id (HasCallStack Int => forall a. p -> a -> p)\n" ++
+        "  op x _ = x\n";
+      csInst = "instance CS Int where {}\n";
+      csMain = "main = op (42 :: Int) True\n";
+      csMain3 = "main = op (42 :: Int) True False\n";
+      csLocal decl = header "Main" ++ decl ++ csInst ++ csMain;
+      csLibs decl = M.fromList compareString
+        [("Base", ("Base.emlf", header "Base" ++ decl)),
+         ("Inst", ("Inst.emlf", header "Inst" ++ "import Base\n" ++ csInst))];
+      csClientMlf = header "Main" ++ "import Base\nimport Inst\n" ++ csMain;
+      csClientMlf3 = header "Main" ++ "import Base\nimport Inst\n" ++ csMain3;
+      csClientShared = prologue ++ "module Main where\nimport MLF.Primitive\nimport Base\nimport Inst\n" ++ csMain
+    };
+    runInt "managed prefix before polymorphic synonym local" M.empty (csLocal synAfterStackOk) 0;
+    runInt "managed prefix before polymorphic synonym imported" (csLibs synAfterStackOk) csClientMlf 0;
+    runInt "managed prefix before polymorphic synonym shared client" (csLibs synAfterStackOk) csClientShared 0;
+    rejectName "managed prefix before polymorphic synonym rejects leaked a" "a" M.empty (csLocal synAfterStackLeak);
+    runInt "managed prefix before synonym-expanded bottom bound local" M.empty (csLocal synBotAfterStackOk) 0;
+    runInt "managed prefix before synonym-expanded bottom bound imported" (csLibs synBotAfterStackOk) csClientMlf 0;
+    runInt "managed prefix before synonym-expanded bottom bound shared client" (csLibs synBotAfterStackOk) csClientShared 0;
+    runInt "explicit forall after managed prefix scopes local implicit-forall signature local" M.empty (csLocal explicitAfterStackLocalSig) 0;
+    runInt "explicit forall after managed prefix scopes local implicit-forall signature imported" (csLibs explicitAfterStackLocalSig) csClientMlf 0;
+    runInt "explicit forall after managed prefix scopes local implicit-forall signature shared client" (csLibs explicitAfterStackLocalSig) csClientShared 0;
+    rejectName "synonym argument managed forall rejects leaked a local" "a" M.empty (csLocal synArgManagedForallLeak);
+    rejectName "synonym argument managed forall rejects leaked a imported" "a" (csLibs synArgManagedForallLeak) csClientMlf;
+    rejectName "synonym argument managed forall rejects leaked a shared client" "a" (csLibs synArgManagedForallLeak) csClientShared;
+    rejectName "synonym argument managed renamed forall still rejects a" "a" M.empty (csLocal synArgManagedForallRenamedLeak);
+    runInt "synonym argument managed forall positive local" M.empty (csLocal synArgManagedForallOk) 0;
+    runInt "synonym argument managed forall positive imported" (csLibs synArgManagedForallOk) csClientMlf 0;
+    runInt "synonym argument managed forall positive shared client" (csLibs synArgManagedForallOk) csClientShared 0;
+    rejectName "synonym argument managed alias rejects leaked a local" "a" M.empty (csLocal synArgManagedAliasLeak);
+    rejectName "synonym argument managed alias rejects leaked a imported" "a" (csLibs synArgManagedAliasLeak) csClientMlf;
+    rejectName "synonym argument managed alias rejects leaked a shared client" "a" (csLibs synArgManagedAliasLeak) csClientShared;
+    rejectName "synonym argument managed renamed alias rejects a local" "a" M.empty (csLocal synArgManagedAliasRenamedLeakA);
+    rejectName "synonym argument managed renamed alias rejects a imported" "a" (csLibs synArgManagedAliasRenamedLeakA) csClientMlf;
+    rejectName "synonym argument managed renamed alias rejects z local" "z" M.empty (csLocal synArgManagedAliasRenamedLeakZ);
+    rejectName "synonym argument managed renamed alias rejects z imported" "z" (csLibs synArgManagedAliasRenamedLeakZ) csClientMlf;
+    runInt "synonym argument managed alias positive local" M.empty (csLocal synArgManagedAliasOk) 0;
+    runInt "synonym argument managed alias positive imported" (csLibs synArgManagedAliasOk) csClientMlf 0;
+    runInt "synonym argument managed alias positive shared client" (csLibs synArgManagedAliasOk) csClientShared 0;
+    runInt "explicit outer forall preserved across synonym argument managed alias local" M.empty (csLocal synArgOuterExplicitOk) 0;
+    runInt "explicit outer forall preserved across synonym argument managed alias imported" (csLibs synArgOuterExplicitOk) csClientMlf 0;
+    runInt "explicit outer forall preserved across synonym argument managed alias shared client" (csLibs synArgOuterExplicitOk) csClientShared 0;
+    shadowedRes <- C.compileModules M.empty "Main.emlf" (csLocal synArgOuterExplicitShadowedMismatch);
+    check "explicit outer forall stays distinct from hidden inner synonym-arg forall local"
+      (case shadowedRes of {
+        Left err -> not (Runner.contains "unbound annotation type variable: a" (C.prettyError err));
+        Right _ -> False
+      });
+    shadowedImpRes <- C.compileModules (csLibs synArgOuterExplicitShadowedMismatch) "Main.emlf" csClientMlf;
+    check "explicit outer forall stays distinct from hidden inner synonym-arg forall imported"
+      (case shadowedImpRes of {
+        Left err -> not (Runner.contains "unbound annotation type variable: a" (C.prettyError err));
+        Right _ -> False
+      });
+    runInt "explicit outer distinct forall preserved across managed synonym alias local" M.empty (csLocal synArgOuterExplicitDistinctOk) 0;
+    runInt "explicit outer distinct forall preserved across managed synonym alias imported" (csLibs synArgOuterExplicitDistinctOk) csClientMlf 0;
+    runInt "explicit outer distinct forall preserved across managed synonym alias shared client" (csLibs synArgOuterExplicitDistinctOk) csClientShared 0;
+    rejectName "explicit outer distinct forall still hides inner alias a local" "a" M.empty (csLocal synArgOuterExplicitDistinctLeak);
+    rejectName "explicit outer distinct forall still hides inner alias a imported" "a" (csLibs synArgOuterExplicitDistinctLeak) csClientMlf;
+    rejectName "synonym argument repeated managed segments reject leaked a local" "a" M.empty (csLocal synArgRepeatedManagedLeak);
+    rejectName "synonym argument repeated managed segments reject leaked a imported" "a" (csLibs synArgRepeatedManagedLeak) csClientMlf;
+    rejectName "synonym argument interleaved managed foralls reject leaked b local" "b" M.empty (header "Main" ++ synArgInterleavedManagedLeak ++ csInst ++ csMain3);
+    rejectName "synonym argument interleaved managed foralls reject leaked b imported" "b" (csLibs synArgInterleavedManagedLeak) csClientMlf3;
+    mixedRes <- C.compileModules M.empty "Main.emlf" (csLocal synArgMixedGroupRejected);
+    check "synonym argument mixed managed and ordinary constraint before forall stays rejected"
+      (case mixedRes of {
+        Left err -> Runner.contains "class constraints must occur at the outside of a type scheme" (C.prettyError err);
+        Right _ -> False
+      });
+    badArityRes <- C.compileModules M.empty "Main.emlf" (csLocal synArgBadArityManagedRejected);
+    check "synonym argument non-zero-arg HasCallStack stays rejected"
+      (case badArityRes of {
+        Left err -> Runner.contains "HasCallStack does not take type arguments" (C.prettyError err);
+        Right _ -> False
+      });
+    -- Canonical quantifier ordering for class dictionary fields / checked
+    -- instance methods (R3): aligns Method/Field Quantified clusters with
+    -- Constraint.embedType + Elaborate.localBoundOrder left-to-right DFS order.
+    let {
+      qCombine =
+        "class Combine m where\n" ++
+        "  combine :: m -> m -> m\n" ++
+        "instance Combine Int where\n" ++
+        "  combine x y = addInt x y\n";
+      qGather sig =
+        "class Gather t where\n" ++
+        "  gather :: " ++ sig ++ "\n" ++
+        "data Duo a = Duo a a\n" ++
+        "instance Gather Duo where\n" ++
+        "  gather f (Duo x y) = combine (f x) (f y)\n";
+      qGiven sig =
+        header "Main" ++ qCombine ++ qGather sig ++
+        "newtype Wrapped t a = Wrapped (t a)\n" ++
+        "instance Gather t => Gather (Wrapped t) where\n" ++
+        "  gather f (Wrapped x) = gather f x\n" ++
+        "main = gather (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)))\n";
+      qContext sig =
+        header "Main" ++ qCombine ++ qGather sig ++
+        "newtype Wrapped b a = Wrapped (Duo a)\n" ++
+        "instance Eq b => Gather (Wrapped b) where\n" ++
+        "  gather f (Wrapped x) = gather f x\n" ++
+        "main = gather (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)) :: Wrapped Int Int)\n";
+      qPolyAM =
+        header "Main" ++ qCombine ++ qGather "forall a m. Combine m => (a -> m) -> t a -> m" ++
+        "newtype Wrapped b a = Wrapped (Duo a)\n" ++
+        "instance Gather (Wrapped b) where\n" ++
+        "  gather f (Wrapped x) = gather f x\n" ++
+        "main = gather (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)) :: Wrapped Int Int)\n";
+      qSupAM =
+        header "Main" ++ qCombine ++
+        "class Label t where\n  label :: forall a. t a -> Int\n" ++
+        "class Label t => Gather t where\n  gather :: forall a m. Combine m => (a -> m) -> t a -> m\n" ++
+        "data Duo a = Duo a a\n" ++
+        "instance Label Duo where\n  label _ = 1\n" ++
+        "instance Gather Duo where\n  gather f (Duo x y) = combine (f x) (f y)\n" ++
+        "newtype Wrapped a = Wrapped (Duo a)\n" ++
+        "instance Label Wrapped where\n  label _ = 42\n" ++
+        "instance Gather Wrapped where\n  gather f (Wrapped x) = gather f x\n" ++
+        "main = gather (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)))\n";
+      qNoConstraintBA =
+        header "Main" ++
+        "class Swap t where\n  swapOp :: forall a b. (b -> a) -> t b -> a\n" ++
+        "data Wrap c x = Wrap c x\n" ++
+        "instance Eq c => Swap (Wrap c) where\n  swapOp f (Wrap _ x) = f x\n" ++
+        "main = swapOp (\\flag -> if flag then (42 :: Int) else (0 :: Int)) (Wrap (1 :: Int) True)\n";
+      qMulti1 =
+        header "Main" ++
+        "class C1 m where\n  c1Val :: m -> Int\n" ++
+        "class C2 n where\n  c2Val :: n -> Int\n" ++
+        "instance C1 Int where\n  c1Val x = x\n" ++
+        "instance C2 Int where\n  c2Val x = addInt x 10\n" ++
+        "class Multi t where\n  multiOp :: forall a b m n. (C1 m, C2 n) => (a -> m) -> (b -> n) -> t a b -> Int\n" ++
+        "data PairBox c a b = PairBox c a b\n" ++
+        "instance Eq c => Multi (PairBox c) where\n  multiOp f g (PairBox _ x y) = addInt (c1Val (f x)) (c2Val (g y))\n" ++
+        "main = multiOp (\\x -> addInt x 1) (\\y -> addInt y 2) (PairBox (0 :: Int) (14 :: Int) (15 :: Int))\n";
+      qMulti2 =
+        header "Main" ++
+        "class C1 m where\n  c1Val :: m -> Int\n" ++
+        "class C2 n where\n  c2Val :: n -> Int\n" ++
+        "instance C1 Int where\n  c1Val x = x\n" ++
+        "instance C2 Int where\n  c2Val x = addInt x 10\n" ++
+        "class Multi t where\n  multiOp :: forall a m b n. (C1 m, C2 n) => (b -> n) -> (a -> m) -> t a b -> Int\n" ++
+        "data PairBox c a b = PairBox c a b\n" ++
+        "instance Eq c => Multi (PairBox c) where\n  multiOp g f (PairBox _ x y) = addInt (c1Val (f x)) (c2Val (g y))\n" ++
+        "main = multiOp (\\y -> addInt y 2) (\\x -> addInt x 1) (PairBox (0 :: Int) (14 :: Int) (15 :: Int))\n";
+      qInterleavedStack =
+        header "Main" ++
+        "class StackGather t where\n  stackGather :: forall a b. HasCallStack => forall c d. (d -> c) -> (b -> a) -> t a b c d -> c\n" ++
+        "data Quad p a b c d = Quad p a b c d\n" ++
+        "instance Eq p => StackGather (Quad p) where\n  stackGather f _ (Quad _ _ _ _ y) = f y\n" ++
+        "main = stackGather (\\x -> addInt x 1) (\\y -> y) (Quad (0 :: Int) True False (0 :: Int) (41 :: Int))\n";
+      qManagedAndOrdinary =
+        header "Main" ++ qCombine ++
+        "class StackCombine t where\n  scOp :: forall a m. (HasCallStack, Combine m) => (a -> m) -> t a -> m\n" ++
+        "data Duo a = Duo a a\n" ++
+        "instance StackCombine Duo where\n  scOp f (Duo x y) = combine (f x) (f y)\n" ++
+        "newtype Wrapped t a = Wrapped (t a)\n" ++
+        "instance StackCombine t => StackCombine (Wrapped t) where\n  scOp f (Wrapped x) = scOp f x\n" ++
+        "main = scOp (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)))\n";
+      qRank2Arg =
+        header "Main" ++ qCombine ++
+        "class Rank2C t where\n  runR2 :: forall a m. Combine m => (forall x y. y -> x -> x) -> (a -> m) -> t a -> m\n" ++
+        "data Wrap c a = Wrap c a a\n" ++
+        "instance Eq c => Rank2C (Wrap c) where\n  runR2 pick f (Wrap _ x y) = combine (f (pick True x)) (f (pick False y))\n" ++
+        "main = runR2 (\\_ x -> x) (\\n -> addInt n 1) (Wrap (0 :: Int) (19 :: Int) (21 :: Int))\n";
+      qHigherKinded =
+        header "Main" ++
+        "class WrapF f where\n  unwrapF :: f Int -> Int\n" ++
+        "data IdBox a = IdBox a\n" ++
+        "instance WrapF IdBox where\n  unwrapF (IdBox x) = x\n" ++
+        "class HK t where\n  hkOp :: forall a (f :: * -> *). WrapF f => (a -> f Int) -> t a -> Int\n" ++
+        "data Box c a = Box c a\n" ++
+        "instance Eq c => HK (Box c) where\n  hkOp f (Box _ x) = unwrapF (f x)\n" ++
+        "main = hkOp (\\n -> IdBox (addInt n 1)) (Box (0 :: Int) (41 :: Int))\n";
+      qDefaultAM =
+        header "Main" ++ qCombine ++
+        "class Gather t where\n" ++
+        "  step :: forall a. t a -> a\n" ++
+        "  gather :: forall a m. Combine m => (a -> m) -> t a -> m\n" ++
+        "  gather f x = let { v :: a; v = step x } in combine (f v) (f v)\n" ++
+        "data One c a = One c a\n" ++
+        "instance Eq c => Gather (One c) where\n  step (One _ x) = x\n" ++
+        "main = gather (\\x -> addInt x 1) (One (0 :: Int) (20 :: Int))\n";
+      qShadowInner =
+        header "Main" ++ qCombine ++
+        "class ShadowC t where\n  shadowOp :: forall a b. Combine b => (forall b. b -> a) -> (a -> b) -> t a -> b\n" ++
+        "data One c a = One c a\n" ++
+        "instance Eq c => ShadowC (One c) where\n  shadowOp pick f (One _ x) = combine (f (pick True)) (f x)\n" ++
+        "main = shadowOp (\\_ -> (20 :: Int)) (\\n -> addInt n 1) (One (0 :: Int) (20 :: Int))\n";
+      qCaptureCollision =
+        header "Main" ++ qCombine ++ qGather "forall a m. Combine m => (a -> m) -> t a -> m" ++
+        "data Wrap a m x = Wrap a m x x\n" ++
+        "instance (Eq a, Eq m) => Gather (Wrap a m) where\n  gather f (Wrap _ _ x y) = combine (f x) (f y)\n" ++
+        "main = gather (\\x -> addInt x 1) (Wrap (0 :: Int) True (19 :: Int) (21 :: Int))\n";
+      qCrossModules = M.fromList compareString
+        [("Base", ("Base.emlf", header "Base" ++ qCombine ++ qGather "forall a m. Combine m => (a -> m) -> t a -> m")),
+         ("Inst", ("Inst.emlf", header "Inst" ++ "import Base\nnewtype Wrapped t a = Wrapped (t a)\ninstance Gather t => Gather (Wrapped t) where\n  gather f (Wrapped x) = gather f x\n"))];
+      qCrossMain = header "Main" ++ "import Base\nimport Inst\nmain = gather (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)))\n";
+      qCrossShared = prologue ++ "module Main where\nimport MLF.Primitive\nimport Base\nimport Inst\nmain = gather (\\x -> addInt x 1) (Wrapped (Duo (19 :: Int) (21 :: Int)))\n";
+      qCrossRichModules = M.fromList compareString
+        [("Base", ("Base.emlf",
+          header "Base" ++
+          "class C1 m where\n  c1Val :: m -> Int\n" ++
+          "class C2 n where\n  c2Val :: n -> Int\n" ++
+          "instance C1 Int where\n  c1Val x = x\n" ++
+          "instance C2 Int where\n  c2Val x = addInt x 10\n" ++
+          "class Multi t where\n" ++
+          "  multiOp :: forall a b m n. (C1 m, C2 n) => (forall x y. y -> x -> x) -> (a -> m) -> (b -> n) -> t a b -> Int\n" ++
+          "  swapImplicit :: (b -> a) -> t b a -> a\n")),
+         ("Inst", ("Inst.emlf",
+          header "Inst" ++
+          "import Base\n" ++
+          "data PairBox c a b = PairBox c a b\n" ++
+          "instance Eq c => Multi (PairBox c) where\n" ++
+          "  multiOp pick f g (PairBox _ x y) = addInt (c1Val (f (pick True x))) (c2Val (g (pick False y)))\n" ++
+          "  swapImplicit f (PairBox _ x _) = f x\n"))];
+      qCrossRichMain =
+        header "Main" ++
+        "import Base\nimport Inst\n" ++
+        "main = let { a = multiOp (\\_ x -> x) (\\x -> addInt x 1) (\\y -> addInt y 2) (PairBox (0 :: Int) (14 :: Int) (15 :: Int)); b = swapImplicit (\\flag -> if flag then (42 :: Int) else (0 :: Int)) (PairBox (0 :: Int) True (0 :: Int)) } in if eqInt a b then a else 0\n";
+      combineInfo = M.singleton "Combine" (Classes.Info (SClassDecl "Combine" [("m", Star)] [] []) "Dict_Combine" "Make_Combine" [] [])
+    };
+    check "methodEvidenceTypeIn/fieldIn canonicalizes quantifier clusters while keeping dead/shadowed binders outside"
+      (let {
+        amTy = SForall Flexible "a" SBottom (SForall Flexible "m" SBottom (SQualified [SPredicate "Combine" [STVar "m"]] (SArrow (SArrow (STVar "a") (STVar "m")) (SArrow (STypeApp (STVar "t") (STVar "a")) (STVar "m")))));
+        deadAmTy = SForall Flexible "u" SBottom amTy;
+        shadowKindTy = SForall Flexible "a" SBottom (SForall Flexible "b" SBottom (SForall Flexible "a" (SBottomKind (KArrow Star Star)) (STypeApp (STVar "a") (STVar "b"))))
+      } in (case Classes.fieldIn combineInfo amTy of {
+              Right (Quantified "m" Star (Quantified "a" Star (Function (Applied "Dict_Combine" [Parameter "m"]) _))) -> True;
+              _ -> False
+            }) &&
+           (case Classes.fieldIn combineInfo deadAmTy of {
+              Right (Quantified "u" Star (Quantified "m" Star (Quantified "a" Star (Function (Applied "Dict_Combine" [Parameter "m"]) _)))) -> True;
+              _ -> False
+            }) &&
+           (case Classes.fieldIn M.empty shadowKindTy of {
+              Right (Quantified "a" Star (Quantified "a" k1 (Quantified "b" Star (Application (Parameter "a") (Parameter "b"))))) ->
+                Kind.eqKind k1 (KArrow Star Star);
+              _ -> False
+            }));
+    runInt "quantifier order GivenAM" M.empty (qGiven "forall a m. Combine m => (a -> m) -> t a -> m") 0;
+    runInt "quantifier order GivenMA" M.empty (qGiven "forall m a. Combine m => (a -> m) -> t a -> m") 0;
+    runInt "quantifier order ContextAM" M.empty (qContext "forall a m. Combine m => (a -> m) -> t a -> m") 0;
+    runInt "quantifier order ContextMA" M.empty (qContext "forall m a. Combine m => (a -> m) -> t a -> m") 0;
+    runInt "quantifier order PolyAM" M.empty qPolyAM 0;
+    runInt "quantifier order SupAM" M.empty qSupAM 0;
+    runInt "quantifier order zero-constraint swapped BA" M.empty qNoConstraintBA 0;
+    runInt "quantifier order implicit forall AM with given" M.empty (qGiven "Combine m => (a -> m) -> t a -> m") 0;
+    runInt "quantifier order unused binder + swapped AM with given" M.empty (qGiven "forall u a m. Combine m => (a -> m) -> t a -> m") 0;
+    runInt "quantifier order multi-constraint interleaved a b m n" M.empty qMulti1 0;
+    runInt "quantifier order multi-constraint interleaved a m b n" M.empty qMulti2 0;
+    runInt "quantifier order interleaved HasCallStack outer/inner swap" M.empty qInterleavedStack 0;
+    runInt "quantifier order mixed (HasCallStack, Combine m) swapped AM" M.empty qManagedAndOrdinary 0;
+    runInt "quantifier order nested rank-2 argument swapped x y" M.empty qRank2Arg 0;
+    runInt "quantifier order higher-kinded swapped a f" M.empty qHigherKinded 0;
+    runInt "quantifier order default method scoped var swapped AM" M.empty qDefaultAM 0;
+    runInt "quantifier order inner shadowed forall preserved" M.empty qShadowInner 0;
+    runInt "quantifier order instance head capture collision a m" M.empty qCaptureCollision 0;
+    runInt "quantifier order cross-module GivenAM" qCrossModules qCrossMain 0;
+    runInt "quantifier order cross-module GivenAM shared client" qCrossModules qCrossShared 0;
+    runInt "quantifier order cross-module rich multi-constraint + rank-2 + implicit swap" qCrossRichModules qCrossRichMain 0;
+    -- Paired unconstrained control proving shared-haskell-v1 specifically rejects default method bodies.
+    let {
+      sharedPlainNoDefault = prologue ++ "module SharedPlainOk where\nclass SharedPlain a where\n  plainOp :: a -> a\n";
+      sharedPlainWithDefault = sharedPlainNoDefault ++ "  plainOp x = x\n"
+    };
+    check "shared-haskell-v1 accepts unconstrained class signature and rejects its default body specifically"
+      (isRight (P.parseModule "SharedPlainOk.hs" sharedPlainNoDefault) &&
+       case P.parseModule "SharedPlainBad.hs" sharedPlainWithDefault of {
+         Left err -> Runner.contains "mlf-haskell-v1 frontend declarations are outside shared-haskell-v1" err;
+         Right _ -> False
+       })
+  };
   frontendRepairChecks :: IO ();
   frontendRepairChecks = do {
     frontendRepairSignatureChecks;
     frontendRepairFieldChecks;
     frontendRepairSourceClassChecks;
     frontendKindInferenceChecks;
+    frontendConstrainedMethodChecks;
     putStrLn "shared frontend: declaration provenance and declared forall field checks passed"
   };
   recursiveInferenceChecks :: IO ();

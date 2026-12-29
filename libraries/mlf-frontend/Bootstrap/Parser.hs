@@ -5482,17 +5482,49 @@ derivedShowMethod constructors recordMap =
       wrapped = if hasNonNullary then SLet "$showParen" showParenFn body else body
    in SLam "$showPrec" Nothing (SLam "$showVal" Nothing (SLam "$showRest" Nothing wrapped))
 
+data FieldParseStep
+  = FPQuant [(String, Kind)]
+  | FPArrow Field
+
+foldFieldParseSteps :: Field -> [FieldParseStep] -> Field
+foldFieldParseSteps acc steps =
+  case steps of
+    [] -> acc
+    step : rest ->
+      let acc1 =
+            case step of
+              FPQuant binders -> foldlStrict (\body (n, k) -> Quantified n k body) acc (reverse binders)
+              FPArrow lhs -> Function lhs acc
+       in seq acc1 (foldFieldParseSteps acc1 rest)
+
 fieldType :: Parser Field
 fieldType =
-  pChoice
-    ( do
-        pToken "forall"
-        binders <- pSome parameter
-        pToken "."
-        body <- fieldType
-        pPure (foldr (\(n, k) b -> Quantified n k b) body binders)
-    )
-    (pChainr fieldApplication (pMap (\_ -> Function) (pToken "->")))
+  let forallHeader =
+        do
+          pToken "forall"
+          binders <- pSome parameter
+          pToken "."
+          pPure binders
+      arrowToken = pToken "->"
+      loop steps state consumed =
+        case pRun forallHeader state of
+          PSuccess binders next _ ->
+            let steps1 = FPQuant binders : steps
+             in seq steps1 (loop steps1 next True)
+          PFailure message end True -> PFailure message end True
+          PFailure _ _ False ->
+            case pRun fieldApplication state of
+              PFailure message end used -> PFailure message end (consumed || used)
+              PSuccess lhs afterLhs usedLhs ->
+                let consumed1 = consumed || usedLhs
+                 in case pRun arrowToken afterLhs of
+                      PFailure _ _ False ->
+                        PSuccess (foldFieldParseSteps lhs steps) afterLhs consumed1
+                      PFailure message end True -> PFailure message end True
+                      PSuccess _ afterArrow _ ->
+                        let steps1 = FPArrow lhs : steps
+                         in seq steps1 (loop steps1 afterArrow True)
+   in Parser (\state -> loop [] state False)
 
 fieldApplication :: Parser Field
 fieldApplication =
