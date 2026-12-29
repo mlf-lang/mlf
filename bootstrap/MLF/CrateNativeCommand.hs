@@ -888,7 +888,7 @@ emitCompiledObjectFor target lower output plan report prefix retained compiled =
   let root = Session.compiledObject compiled
       rows = Session.compiledInterfacesWithRoot compiled metadata
       produce templates verify requests _ = NativeCrate.prepareCompiledProgramWithDirect compiled templates verify requests
-  emitObjectPinnedUsing (\_ -> ioReturn ()) (buildDependenciesUsing NativeCrate.compatible produce) target lower output plan report (Session.compiledHeaders compiled metadata) (Ordinary retained) rows root
+  emitObjectPinnedUsing (\_ -> ioReturn ()) (buildDependenciesUsing NativeCrate.compatible compatibleKeys produce) target lower output plan report (Session.compiledHeaders compiled metadata) (Ordinary retained) rows root
 
 emitObjectPinnedFor target lower output plan report snapshots retained =
   emitObjectPinnedUsing (\_ -> ioReturn ()) prepareDependenciesUsing target lower output plan report snapshots (Ordinary retained)
@@ -983,15 +983,18 @@ prepareDependenciesUsing = prepareDependenciesFor NativeCrate.compatible
 
 emitDependenciesUsing = emitDependenciesFor NativeCrate.compatible
 
-prepareDependenciesFor scope = buildDependenciesUsing scope (NativeCrate.prepareProgramFor scope)
+compatibleKeys = L.either (\_ -> []) L.id
 
-emitDependenciesFor scope = buildDependenciesUsing scope (NativeCrate.emitProgramFor scope)
+pinnedKeys scope keys = if NativeCrate.isIsolated scope then keys else Right (compatibleKeys keys)
 
-buildDependenciesUsing scope produce templates pins headers load initial =
+prepareDependenciesFor scope = buildDependenciesUsing scope (pinnedKeys scope) (NativeCrate.preparePinnedProgram scope)
+
+emitDependenciesFor scope = buildDependenciesUsing scope (pinnedKeys scope) (NativeCrate.emitPinnedProgram scope)
+
+buildDependenciesUsing scope importKeys produce templates pins headers load initial =
   let root = Artifact.crateId (Artifact.objectInterface initial)
-      -- A request can still be considered for checked fallback if its
-      -- direct metadata is invalid. Keep both parse results for verification
-      -- so an empty request never hides the original parser diagnostic.
+      -- A failed pin still participates in selection and checked fallback.
+      -- Keep direct metadata errors for verification against the layout.
       prepare pin =
         let contract = NativeArtifact.pinnedContract pin
          in (pin, L.bindEither contract parseDirectWorkers, L.bindEither contract parseDirectImports)
@@ -1002,18 +1005,10 @@ buildDependenciesUsing scope produce templates pins headers load initial =
         Just (pin, _, _) -> Just pin
       request (pin, workers, imports) =
         let contract = NativeArtifact.pinnedContract pin
-            keys =
-              L.either
-                (\_ -> [])
-                ( \saved ->
-                    L.map
-                      (J.getText "key" "")
-                      (J.values (J.get "imports" saved))
-                )
-                contract
+            keys = L.mapEither (\saved -> L.map (J.getText "key" "") (J.values (J.get "imports" saved))) contract
             directWorkers = L.either (\_ -> []) L.id workers
             directImports = L.either (\_ -> []) L.id imports
-         in (NativeArtifact.pinnedCrate pin, NativeArtifact.pinnedIdentity pin, keys, (directWorkers, directImports))
+         in (NativeArtifact.pinnedCrate pin, NativeArtifact.pinnedIdentity pin, importKeys keys, (directWorkers, directImports))
       requests = L.map request prepared
       stripDirect value = case value of
         J.Object rows ->

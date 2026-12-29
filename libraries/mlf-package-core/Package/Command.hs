@@ -23,7 +23,7 @@ import qualified Package.Scheduler as Scheduler
 
 usage :: String
 usage =
-  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | check [--no-incremental] [--target NAME ...]\n              build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
+  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | check [--no-incremental] [--target NAME ...]\n              build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native|installed] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
     ++ Scheduler.buildSchedule J.empty
     ++ ".\nFor multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
 
@@ -93,7 +93,7 @@ strategyOption config flag value = do
       choices = case flag of
         "--crate-layout" -> ["single", "multi"]
         "--schedule" -> ["split", "fused"]
-        _ -> ["ir", "native"]
+        _ -> ["ir", "native", "installed"]
   O.require (S.elem eqString value choices) ("invalid " ++ flag ++ ": " ++ value)
   O.require (S.not (J.has key config)) ("duplicate " ++ flag)
   ioReturn (J.set key (J.str value) config)

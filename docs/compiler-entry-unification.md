@@ -42,7 +42,7 @@ emlf build --plan plan.json --target app --crate-layout multi --schedule fused -
 |---|---|
 | `--crate-layout single\|multi` | Select a single compilation unit or preserve the separate library and target crates. Single layout requires compatible module ownership and package boundaries. |
 | `--schedule split\|fused` | Exchange checked artifacts between compiler processes, or retain them in one compiler session. Fused compilation also writes checked artifacts. |
-| `--link-mode ir\|native` | Compose checked implementations into whole-program LLVM, or select eligible native library objects and use checked IR for remaining dependencies. |
+| `--link-mode ir\|native\|installed` | Use whole-program LLVM, use native library objects with checked fallback, or build and link installed module artifacts. |
 
 For a saved plan without strategy options, `emlf build --plan` defaults to
 `multi/fused/ir`. Explicit CLI options override the saved options.
@@ -57,6 +57,49 @@ and build result. The default report is `build-report.json` in the work director
 The plan records the resolver cache used by `mlfpkg`. Builds verify pinned
 GitHub releases offline from that cache, including when `--cache-dir` selects
 a fresh directory for compilation.
+
+### Linking a source plan through module artifacts
+
+For a source-only graph, select `--link-mode installed` with multi-crate layout.
+The same option works on `mlfpkg build` and on an executable plan.
+
+```sh
+mlfpkg build --target app --link-mode installed
+mlfpkg plan > plan.json
+emlf build --plan plan.json --target app --link-mode installed --schedule fused -o app
+```
+
+The scheduler checks each package with the module checker. It supplies
+the compiler with the exact ordered dependencies and the pins of both
+files for each package, including the builtin. Each native command uses
+`MLF-CRATE-LINK-2`. Library objects use `mlf-crate-boxed/3`. The contract
+carries the physical factory symbol. The cache receipt and the pinned
+dependency request carry the resolver's logical identity. The library
+cache accepts no unfolding file in this mode.
+
+Use `module_checks` in the build report to see which checked pairs were
+reused. The `builds` array records separate decisions for machine code
+and linking. `dependency_modes` records the selected providers and reasons
+for checked fallback. A failed object pin is reported before comparing
+factory imports. A missing or damaged checked pair fails validation.
+Libraries with no exported value have no factory. Their checked pairs
+remain available to the program. The interpreter reads the checked
+closure independently of native library selection.
+
+With incremental builds, a private edit can leave the code of dependent
+libraries and the program unchanged. The compiler, target, checked root
+object, ordered interface digests, dependency edges, builtin files and
+factory contracts must still match. A dependent library can reuse its
+verified object and contract when its providers are eligible. The build
+publishes a fresh receipt for the current checked closure and records
+the crate and new cache key in `library_reuse`. A previous program is
+a candidate only if every user library was selected for native linking.
+The build verifies its files and binds the code to the current library
+objects. The query
+reports `installed-contracts` for this case and `emission-artifact`
+for an exact cache hit. A changed factory import requires new program
+code even when the checked root object is identical. Cold builds and
+unusable hints go through the compiler.
 
 ## Root and inference boundaries
 
@@ -224,7 +267,7 @@ emlf build --check-modules --plan plan.json --target demo --schedule fused \
 Without a target, both commands check all executables and their source
 libraries, or the root library if there are no executables. This path
 requires source dependencies. Regenerate the plan after changing a source.
-The regular build, test and link commands keep their existing behavior.
+Use the default build modes for the existing crate formats.
 
 The package manager keeps the crate spec, any preprocessed sources and
 the output prefix under `.module-state` in the cache. Their paths stay
@@ -345,6 +388,7 @@ program and its libraries can be compiled in separate processes after
 removing the sources, crate specs and query store.
 
 ```sh
+emlf --run-crate MAIN.mlfci --installed MAIN.plan -- ARG
 emlf build --emit llvm --interface MAIN.mlfci --installed MAIN.plan
 emlf build --emit object --object MAIN.o --interface MAIN.mlfci --installed MAIN.plan
 emlf build --emit library-llvm LIB.mlfci --installed LIB.plan --native-request LIB.json
@@ -359,6 +403,11 @@ Include the builtin object whenever the graph imports the builtin.
 Use a dependency-first order with exactly the requested closure and the
 requested interface last. Give the same canonical path on the command
 line. The resolver supplies trusted digests for both files on each call.
+
+The interpreter accepts either link plan version. It checks the installed
+closure and runs the linked term without reading native providers or
+unfolding tables. Place program arguments after `--`. Omitting
+`--installed` selects the existing crate reader.
 
 Each process rechecks the closure before simplifying projections. The
 in-memory link view includes private definitions needed to distinguish
@@ -383,8 +432,8 @@ module can reuse code after a private change.
 
 ### Isolated installed factories
 
-Use `MLF-CRATE-LINK-2` with the same rows and a `--native-request` for
-each library and program. Set the target's `export_abi` to
+For native emission use `MLF-CRATE-LINK-2` with the same rows and a
+`--native-request` for each library and program. Set the target's `export_abi` to
 `mlf-crate-boxed/3`. Keep the resolver's installation identity in the
 library request and the dependency row. Both sides derive the physical
 identity by hashing the UTF-8 bytes of the ABI string, one LF and the

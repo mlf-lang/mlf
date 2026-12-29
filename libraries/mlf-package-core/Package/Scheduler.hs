@@ -236,6 +236,20 @@ libraryJobs graph p target =
 -- The compiler never chooses dependencies by inspecting a candidate header.
 checkModules :: B.Builder -> [J.Json] -> IO ()
 checkModules b requests = do
+  _ <- checkModulesWith b (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
+  ioReturn ()
+
+buildModuleTarget b builtin name target = do
+  let root = M.rootPackage (B.graph b)
+      finish _ providers = B.moduleProgram b root name target providers
+  results <- checkModulesWith b builtin [request name target True] (B.moduleLibrary b) finish
+  case results of
+    [result] -> ioReturn result
+    _ -> O.fatal "expected one installed program"
+
+checkModulesWith :: forall a r. B.Builder -> IO B.ModuleBuiltin -> [J.Json] ->
+  ([(String,a)] -> B.ModuleResult -> IO a) -> (J.Json -> [(String,a)] -> B.ModuleResult -> IO r) -> IO [r]
+checkModulesWith b install requests library targetDone = do
   let graph = B.graph b
       p = M.rootPackage graph
       libraries = case requests of
@@ -247,23 +261,25 @@ checkModules b requests = do
         Just result -> ioReturn result
   O.require (S.not (S.any (\row -> M.isRelease (jobPackage graph row)) jobs))
     "module checks require source dependencies"
-  builtin <- B.moduleBuiltin b
-  let runLibraries done remaining = case remaining of
-        [] -> ioReturn done
+  builtin <- install
+  let runLibraries done providers remaining = case remaining of
+        [] -> ioReturn (done,providers)
         row : rest -> do
           let q = jobPackage graph row
           deps <- S.mapM (lookupResult done) (J.getStrings "dependencies" row)
           result <- B.checkModuleCrate b builtin q Nothing "library" "" (M.packageModules q) deps (J.getBool "no-prelude" False row)
-          runLibraries ((jobId row,result) : done) rest
-      runTarget done selected = do
+          provider <- library providers result
+          let B.ModuleResult dir _ _ = result
+          runLibraries ((jobId row,result) : done) ((dir,provider) : providers) rest
+      runTarget (done,providers) selected = do
         let target = J.get "target" selected
             noPrelude = J.getBool "no-prelude" False target
         deps <- S.mapM (lookupResult done) (targetLibraryIds graph p target noPrelude)
         (entry,modules) <- M.targetCrateModules graph p target
-        _ <- B.checkModuleCrate b builtin p (Just target) ("target-" ++ requestKey selected) entry modules deps noPrelude
-        ioReturn ()
-  checked <- runLibraries [] jobs
-  S.mapM_ (runTarget checked) requests
+        result <- B.checkModuleCrate b builtin p (Just target) ("target-" ++ requestKey selected) entry modules deps noPrelude
+        targetDone selected providers result
+  checked <- runLibraries [] [] jobs
+  S.mapM (runTarget checked) requests
 
 targetLibraryIds graph p target noPrelude =
   let direct = S.append (M.targetDependencies graph p target) [p]
@@ -962,7 +978,7 @@ mergeReportWith :: Bool -> B.Builder -> J.Json -> J.Json -> IO ()
 mergeReportWith emitModes b selected report =
   S.mapM_
     ( \(key, value) ->
-        if S.elem eqString key (O.words "commands builds crates releases codegen object_producers native_inputs runtime_header_bindings dependency_modes")
+        if S.elem eqString key (O.words "commands builds crates module_checks library_reuse releases codegen object_producers native_inputs runtime_header_bindings dependency_modes")
           then
             S.mapM_
               ( \row -> do
@@ -3856,7 +3872,7 @@ execute b buildExecutables libraryOnly requests =
             let config = B.config b
                 singleLayout = eqString (J.getText "crate-layout" "multi" config) "single"
                 fusedSchedule = eqString (buildSchedule config) "fused"
-                delegated = buildExecutables && S.not libraryOnly && singleLayout
+                delegated = buildExecutables && S.not libraryOnly && (singleLayout || B.installedMode config)
                 explicitNative = eqString (J.getText "link-mode" "" config) "native"
             O.require
               ( S.not explicitNative

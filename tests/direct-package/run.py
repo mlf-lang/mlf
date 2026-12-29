@@ -227,6 +227,124 @@ def exercise_module_checks(run, emlf, manager, clang, work, env):
     require(before and generations() == before and all(r["status"] == "disabled" for r in off), off)
 
 
+def exercise_installed_build(run, emlf, manager, clang, work, env):
+    root = work / "installed"
+    path = manifest(root, "pairdemo", library={"modules": {"Api": "Api.emlf"}},
+                    executables={"demo": {"main": "Main.emlf"}})
+    header = "-- mlf:syntax mlf-haskell-v1\n"
+    (root / "Main.emlf").write_text(header + "module Main where\nimport Api (seed)\nmain = printInt seed\n")
+    api = root / "Api.emlf"
+    store = work / "installed-store"
+    store.mkdir(mode=0o700)
+    env = dict(env, MLF_CHECKED_STORE=store.resolve().as_posix(), MLF_INCREMENTAL="1")
+    owner = "pairdemo/0.1.0/library"
+
+    def build(backend, label, body, value, source, count, planned=False):
+        api.write_text(header + "module Api (seed) where\nhidden :: Int -> Int\nhidden x = " + body +
+                       "\nseed :: Int\nseed = hidden 42\n")
+        cache = work / ("installed-cache-" + backend)
+        directory = work / ("installed-" + backend + "-" + label)
+        prefix = [manager, "--backend=" + backend, "--compiler", emlf, "--manifest", path,
+                  "--runtime", env["MLF_RUNTIME"], "--clang", clang]
+        locations = ["--cache-dir", cache, "--build-dir", directory]
+        flags = ["--target", "demo", "--link-mode", "installed", "--crate-layout", "multi"]
+        exe = "demo.exe" if os.name == "nt" else "demo"
+        if planned:
+            plan, binary = work / "installed-plan.json", work / ("installed-" + label + "-" + exe)
+            plan.write_bytes(run(*prefix, "plan", env_override=env))
+            run(emlf, "build", "--plan", plan, *locations, *flags, "--schedule", "fused",
+                "-o", binary, env_override=env)
+        else:
+            binary = directory / "bin" / exe
+            run(*prefix, *locations, "build", *flags, "--schedule", "split", env_override=env)
+        report = json.loads((directory / "build-report.json").read_bytes())
+        require(report["complete"] and run(binary, env_override=env).splitlines() == [value], label)
+        checks = report["module_checks"]
+        require(len(checks) == 2 and all(row["objects_verified"] for row in checks), checks)
+        queries, = [r["queries"] for r in report["codegen"] if "queries" in r]
+        calls = [r for r in report["commands"] if "--installed" in r["argv"]]
+        require(queries["cache_source"] == source and len(calls) == count, (queries, calls))
+        require(all(bool(c.get("in_session")) == planned for c in calls), calls)
+        stages = {r["kind"]: cache / r["key"] for r in report["builds"]}
+        provider = stages["native crate library"]
+        final = stages["executable pairdemo:demo"]
+        contract = provider / "contract.json"
+        require(json.loads(contract.read_bytes())["export_abi"] == "mlf-crate-boxed/3"
+                and not (provider / "unfoldings.mlfu").exists(), provider)
+        selected, = json.loads((final / "native-dependencies.json").read_bytes())["objects"]
+        require(selected["dependency"] == owner and same_path(selected["path"], provider / "unit.o")
+                and selected["sha256"] == sha(provider / "unit.o")
+                and selected["contract_sha256"] == sha(contract), selected)
+        return (sha(final / "unit.mlfco"), sha(final / ("program.o" if backend == DIRECT else "program.ll")),
+                sha(contract), sha(provider / "unit.o"), provider)
+
+    # Keep the same private signature and public exports throughout. Changing
+    # the constant preserves the factory. Removing the addition drops an import.
+    first = build(DIRECT, "cold", "x + 0", b"42", "installed", 2)
+    require(build(DIRECT, "warm", "x + 0", b"42", "emission-artifact", 0) == first, first)
+    edited = build(DIRECT, "private", "x + 1", b"43", "installed-contracts", 1)
+    require(first[:3] == edited[:3] and first[3] != edited[3], (first, edited))
+    changed = build(DIRECT, "imports", "x", b"42", "installed", 2)
+    require(edited[0] == changed[0] and edited[1] != changed[1] and edited[2] != changed[2], changed)
+    (changed[4] / "unfoldings.mlfu").write_bytes(b"unexpected")
+    require(build(DIRECT, "repair", "x", b"42", "emission-artifact", 1) == changed, changed)
+    build("llvm", "llvm", "x + 0", b"42", "installed", 2, planned=True)
+
+    # A private leaf edit changes both paths in the dependent library's
+    # checked closure. Validate its new receipt and keep its code.
+    app = work / "client"
+    client = manifest(app, "client", dependencies={"pairdemo": {"path": "../installed"}},
+                      library={"modules": {"Middle": "Middle.emlf"}},
+                      executables={"demo": {"main": "Main.emlf"}})
+    (app / "Middle.emlf").write_text(header + "module Middle (n) where\nimport Api (seed)\nn :: Int\nn = seed\n")
+    (app / "Main.emlf").write_text(header + "module Main where\nimport Middle (n)\nmain = printInt n\n")
+    cache = work / "client-cache"
+    for index in (0, 1):
+        api.write_text(header + "module Api (seed) where\nhidden :: Int -> Int\nhidden x = x + " +
+                       str(index) + "\nseed :: Int\nseed = hidden 42\n")
+        dest = work / ("client-" + str(index))
+        run(manager, "--backend=" + DIRECT, "--compiler", emlf, "--manifest", client,
+            "--runtime", env["MLF_RUNTIME"], "--clang", clang, "--cache-dir", cache,
+            "--build-dir", dest, "build", "--target", "demo", "--link-mode", "installed",
+            "--schedule", "split", env_override=env)
+        report = json.loads((dest / "build-report.json").read_bytes())
+        exe = dest / "bin" / ("demo.exe" if os.name == "nt" else "demo")
+        require(report["complete"] and run(exe, env_override=env).splitlines() == [str(42 + index).encode()], report)
+        leaf, middle, _ = report["module_checks"]
+        _, key = [row["key"] for row in report["builds"] if row["kind"] == "native crate library"]
+        product = cache / key
+        closure = json.loads((product / "native.json").read_bytes())["inputs"]["checked_closure"]
+        for item in (leaf, middle):
+            for file in ("unit.mlfci", "unit.mlfco"):
+                path_in_cache = (Path(item["artifact"]) / file).resolve()
+                pin, = [v for p, v in closure.items() if same_path(p, path_in_cache)]
+                require(pin == sha(path_in_cache), closure)
+        if index == 0:
+            first_key, first_code = key, sha(product / "unit.o")
+        else:
+            require(key != first_key and first_code == sha(product / "unit.o"), key)
+            reuse, = report["library_reuse"]
+            require(reuse == {"crate": middle["crate"], "key": key, "job_id": middle["job_id"]}, reuse)
+            calls = [r for r in report["commands"] if "--installed" in r["argv"]]
+            require(len(calls) == 1 and "library-object" in calls[0]["argv"], calls)
+
+    # A checked dependency with no value exports needs no native factory. In particular
+    # the direct compiler cannot emit a machine object for an empty export list.
+    api.write_text(header + "module Api () where\nhidden :: Int\nhidden = 7\n")
+    (root / "Main.emlf").write_text(header + "module Main where\nimport Api ()\nmain = printInt 42\n")
+    directory = work / "installed-no-values"
+    run(manager, "--backend=" + DIRECT, "--compiler", emlf, "--manifest", path,
+        "--runtime", env["MLF_RUNTIME"], "--clang", clang, "--cache-dir", work / "installed-cache-empty",
+        "--build-dir", directory, "build", "--target", "demo", "--link-mode", "installed",
+        "--schedule", "split", env_override=env)
+    result = json.loads((directory / "build-report.json").read_bytes())
+    exe = directory / "bin" / ("demo.exe" if os.name == "nt" else "demo")
+    require(result["complete"] and run(exe, env_override=env).splitlines() == [b"42"], result)
+    require([x["mode"] for x in result["dependency_modes"] if x["dependency"] == owner] == ["unused"],
+            result["dependency_modes"])
+    require(not any(item["kind"] == "native crate library" for item in result["builds"]), result["builds"])
+
+
 def check_scheduled_source(run, emlf, manager, clang, work, env):
     # Change a later input while the first library checks, then restore it
     # in the executable job. A final workspace check alone would miss this.
@@ -284,6 +402,7 @@ def exercise(tools, work):
         return result.stdout
 
     exercise_module_checks(run, emlf, manager, clang, work, env)
+    exercise_installed_build(run, emlf, manager, clang, work, env)
     if os.name == "posix":
         check_scheduled_source(run, emlf, manager, clang, work / "scheduled-inputs", env)
 

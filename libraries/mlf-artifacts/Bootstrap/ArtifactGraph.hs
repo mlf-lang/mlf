@@ -752,7 +752,7 @@ sameAdmission budget (Installed name path pin paths implicit) file object prior 
 
 -- Only the final root returns report data and an admission. Check private
 -- bindings for every expanded object, including intermediate providers.
-loadModuleObjects budget inputs =
+loadModuleObjects budget witness inputs =
   let retain root provider _ original = case original of
         Nothing -> Right (provider,Nothing)
         Just (result,object) -> do
@@ -764,7 +764,7 @@ loadModuleObjects budget inputs =
                 let total = length groups
                     admission = ModuleAdmission budget request path (Artifact.crateObjectFingerprint (interface provider))
                  in seq total (seq admission (Right (provider,Just (imports,total,admission))))
-   in loadResolved budget (\() -> Nothing) retain True inputs
+   in loadResolved budget witness retain True inputs
 
 -- Preserve the full body inventory only for a native consumer. Do not
 -- expose private names to downstream source or admit them as offers.

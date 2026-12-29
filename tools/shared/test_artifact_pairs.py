@@ -900,13 +900,16 @@ def installed_links(scratch, compiler, producer):
         file.write_text(text, encoding='utf-8')
         return file
 
-    def invoke(*args, error=None):
-        p = subprocess.run([compiler, 'build', '--emit', *args], cwd=work,
+    def command(*args, error=None):
+        p = subprocess.run([compiler, *args], cwd=work,
                            capture_output=True, timeout=120)
         ok = (p.returncode == 0 and not p.stderr if error is None else
               p.returncode == 1 and not p.stdout and error in p.stderr)
         tools.require(ok, f'installed {args}: {p.returncode} {p.stderr[:512]!r}')
         return p.stdout
+
+    def invoke(*args, error=None):
+        return command('build', '--emit', *args, error=error)
 
     def package(name, body, deps, entry=''):
         exports = 'main' if entry else 'seed'
@@ -931,7 +934,7 @@ def installed_links(scratch, compiler, producer):
         return digest(ir).decode(), tools.sha(path)
 
     api, main = work / 'Api.mlfci', work / 'Main.mlfci'
-    lib, a, first = package('Api', 'hidden x = x\nseed :: Int\nseed = hidden 42', [])
+    lib, a, first = package('Api', 'hidden :: Int -> Int\nhidden x = x + 0\nseed :: Int\nseed = hidden 42', [])
     # Keep the projection and its use in different original groups.
     app, b, last = package('Main', '''import MLF.Primitive
 import Api (seed)
@@ -983,6 +986,12 @@ main = printInt value''', [api], 'Main')
 
     isolated = write('isolated.plan', pack(['MLF-CRATE-LINK-2', pack(rows)]))
     provider = write('provider.plan', pack(['MLF-CRATE-LINK-2', pack(rows[:-1])]))
+    for link in (plan, isolated):
+        output = command('--run-crate', main, '--installed', link, '--', '--installed', 'ignored')
+        tools.require(output in (b'42\n', b'42\r\n'), 'installed interpreter result differs')
+        command('--run-crate', api, '--installed', link, error=b'installed artifact root')
+    command('--run-crate', main, '--installed', bad, error=b'installed object pin')
+    command('--run-crate', main, error=b'binary magic mismatch')
     invoke('llvm', '--interface', main, '--installed', isolated,
            error=b'isolated link requires a native request')
     args = ['library-llvm', api, '--installed', provider, '--native-request']
@@ -1017,10 +1026,12 @@ main = printInt value''', [api], 'Main')
     signatures = [dict(crate_id=key, sha256=tools.sha(path)) for key, path in
                   [('mlf:builtin-shared-haskell-v1:16', work / 'builtin.mlfci'), (lib, api)]]
 
-    def consume(record, expected, error=None, **extra):
+    def consume(record, expected, error=None, wrong_object=False, **extra):
         dep = dict(crate_id=lib, identity=request['identity'], interfaces=signatures,
                    contract=pin(save('provider.json', record)), object=pin(obj),
                    checked=pin(api.with_suffix('.mlfco')), **extra)
+        if wrong_object:
+            dep['object']['sha256'] = '0' * 64
         plan = save('deps.json', dict(format='MLF-PINNED-NATIVE-DEPENDENCIES-1',
                     target_sha256=tools.sha(machine), dependencies=[dep]))
         report = work / 'modes.json'
@@ -1037,10 +1048,16 @@ main = printInt value''', [api], 'Main')
         result = json.loads(report.read_bytes())
         tools.require(path.stat().st_size and not result['direct_references']
                       and result['selected'] == expected, 'wrong isolated provider selection')
+        if wrong_object:
+            rejected = [r for r in result['dependency_modes'] if r['dependency'] == lib]
+            tools.require(public['imports'] and rejected == [dict(dependency=lib, mode='ir',
+                          reason=f'native object SHA-256 mismatch: {obj}')],
+                          'pin failure hidden by an import layout mismatch')
         return tools.sha(path)
 
     linked = consume(public, [lib])
     fallback = consume(contract, [])
+    tools.require(consume(public, [], wrong_object=True) == fallback, 'wrong checked fallback')
     tools.require(consume(dict(public, direct_workers=[]), []) == fallback
                   and consume(dict(public, direct_imports=None), []) == fallback,
                   'direct metadata bypassed the isolated ABI')

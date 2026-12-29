@@ -197,7 +197,15 @@ has no whole-program PGO profile. Otherwise it uses IR linking. Specifying
 pins the link mode on compilation jobs. Omitting all three options lets the
 manager select the link mode without adding that override to the jobs.
 
-Both schedules use the same multi-crate dependency DAG and artifact cache.
+For an executable and source dependencies, `--link-mode installed`
+opts into the [module artifact path](compiler-entry-unification.md#linking-a-source-plan-through-module-artifacts).
+It requires multi-crate layout, one backend and a target without
+whole-program PGO. Each executable runs as one supervised compiler plan.
+`split` invokes separate compiler processes for checking and emission.
+`fused` uses the configured compiler in the plan process. Both validate
+the installed files before using the selected libraries.
+
+For IR and native linking, both schedules use the same multi-crate dependency DAG and artifact cache.
 For multi-crate builds with `--jobs 1`:
 
 | Schedule option | Without `--timeout` | With `--timeout N` |
