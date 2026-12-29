@@ -3,6 +3,9 @@
   "name": "mlf-tests",
   "version": "0.3.0",
   "dependencies": {
+    "mlf-artifacts": {
+      "path": "../libraries/mlf-artifacts"
+    },
     "mlf-crates": {
       "path": "../libraries/mlf-crates"
     },

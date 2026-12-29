@@ -183,7 +183,9 @@ TOOL
         printf '{"modules":[{"path":"fixture.hs"}]}\n' > "$project/shared-sources.json"
         printf 'module Fixture where\n' > "$project/fixture.hs"
         printf '{}\n' > "$project/mlf-package.json"
-        mkdir -p "$project/bootstrap/MLF"
+        mkdir -p "$project/bootstrap/MLF" "$project/libraries/mlf-artifacts" "$project/libraries/mlf-sessions"
+        printf '{}\n' > "$project/libraries/mlf-artifacts/mlf-package.json"
+        printf '{}\n' > "$project/libraries/mlf-sessions/mlf-package.json"
         printf '{}\n' > "$project/bootstrap/MLF/mlf-package.json"
         cp "$root/VERSION" "$project/VERSION"
         git -C "$project" init -q
@@ -194,7 +196,10 @@ TOOL
         run="$project/scripts/bootstrap-async.sh"
         "$run" > "$work/before.out"
         inputs=$(jq -er '.source_inputs.path' "$MLF_ASYNC_BOOTSTRAP_DIR/bootstrap.json")
+        test "$(wc -l < "$inputs")" -eq 9
         grep -Eq '^[0-9a-f]{64}  bootstrap/MLF/mlf-package\.json$' "$inputs"
+        grep -Eq '^[0-9a-f]{64}  libraries/mlf-artifacts/mlf-package\.json$' "$inputs"
+        grep -Eq '^[0-9a-f]{64}  libraries/mlf-sessions/mlf-package\.json$' "$inputs"
         original=$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/source-identity.txt")
         if TEST_MUTATE_SOURCE="$project/fixture.hs" "$run" > "$work/change.out" 2>&1; then
           exit 1

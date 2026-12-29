@@ -4,6 +4,9 @@
   "version": "0.3.0",
   "source-syntax": "shared-haskell-v1",
   "dependencies": {
+    "mlf-artifacts": {
+      "path": "../../libraries/mlf-artifacts"
+    },
     "mlf-foundation": {
       "path": "../../libraries/mlf-foundation"
     },
@@ -43,6 +46,7 @@
       "main": "MLF/Tests/SharedFrontend.hs",
       "profile": "compact-gc",
       "dependencies": [
+        "mlf-artifacts",
         "mlf-foundation",
         "mlf-frontend",
         "mlf-inference",

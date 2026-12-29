@@ -32,6 +32,7 @@ CRATES = [
     "mlf-crates/0.3.0/library",
     "mlf-llvm-core/0.3.0/library",
     "mlf-llvm/0.3.0/library",
+    "mlf-artifacts/0.3.0/library",
     "mlf-sessions/0.3.0/library",
     "mlf-interpreter/0.3.0/library",
     "mlf-package-core/0.3.0/library",

@@ -1557,7 +1557,7 @@ def main():
     inputs = {str(path): tools.sha(path) for path in files}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE, ('mlf-xmlf',))
+        binaries = tools.compile_fixtures(Path(directory), receipt, producer, FIXTURE, ('mlf-sessions', 'mlf-xmlf'))
         images = {name: tools.sha(path) for name, path in binaries.items()}
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)

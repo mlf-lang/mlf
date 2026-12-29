@@ -1009,11 +1009,19 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(package['dependencies'][image]['path'], 'bootstrap/MLF')
         self.assertEqual([name for name, target in targets.items()
                           if image in target.get('dependencies', package['dependencies'])], ['emlf'])
-        libraries = set(targets['emlf']['dependencies']) | set(targets['mlfpkg']['dependencies'])
-        self.assertTrue({'mlf-llvm', 'mlf-llvm-core', image} <= libraries)
-        self.assertEqual(count, len(libraries))
-        self.assertCountEqual(paths, [manifest] + [
-            repo / package['dependencies'][lib]['path'] / 'mlf-package.json' for lib in libraries])
+        # The artifact library is transitive through sessions and package-core.
+        compiler = set(targets['emlf']['dependencies'])
+        self.assertTrue({'mlf-llvm', 'mlf-llvm-core', 'mlf-sessions', image} <= compiler)
+        expected = {repo / package['dependencies'][lib]['path'] / 'mlf-package.json' for lib in compiler}
+        expected.add(repo / 'libraries/mlf-artifacts/mlf-package.json')
+        manager = expected - {repo / package['dependencies'][lib]['path'] / 'mlf-package.json'
+                              for lib in (image, 'mlf-interpreter')}
+        self.assertEqual(count, 13)
+        self.assertCountEqual(paths, [manifest, *expected])
+        for target, size, members in [('emlf', 13, expected), ('mlfpkg', 11, manager)]:
+            actual, selected = native_mod.seed_library_manifests(bench, repo, (target,))
+            self.assertEqual(actual, size)
+            self.assertCountEqual(selected, [manifest, *members])
         # Extract 0e29a2a7 (pre-#595) and 47a599a5 (#595) manifests to verify both closures when available.
         for commit, expected in (('0e29a2a7', 9), ('47a599a5', 10)):
             probe = subprocess.run(

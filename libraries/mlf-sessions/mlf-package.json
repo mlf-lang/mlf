@@ -3,6 +3,9 @@
   "name": "mlf-sessions",
   "version": "0.3.0",
   "dependencies": {
+    "mlf-artifacts": {
+      "path": "../mlf-artifacts"
+    },
     "mlf-crates": {
       "path": "../mlf-crates"
     },
@@ -30,18 +33,6 @@
   },
   "library": {
     "modules": {
-      "Bootstrap.ArtifactAdmission": "Bootstrap/ArtifactAdmission.hs",
-      "Bootstrap.ArtifactDeclarations": "Bootstrap/ArtifactDeclarations.hs",
-      "Bootstrap.ArtifactFinal": "Bootstrap/ArtifactFinal.hs",
-      "Bootstrap.ArtifactGraph": "Bootstrap/ArtifactGraph.hs",
-      "Bootstrap.ArtifactGroups": "Bootstrap/ArtifactGroups.hs",
-      "Bootstrap.ArtifactIndex": "Bootstrap/ArtifactIndex.hs",
-      "Bootstrap.ArtifactManifest": "Bootstrap/ArtifactManifest.hs",
-      "Bootstrap.ArtifactOwners": "Bootstrap/ArtifactOwners.hs",
-      "Bootstrap.ArtifactPair": "Bootstrap/ArtifactPair.hs",
-      "Bootstrap.ArtifactReader": "Bootstrap/ArtifactReader.hs",
-      "Bootstrap.ArtifactTerms": "Bootstrap/ArtifactTerms.hs",
-      "Bootstrap.ArtifactTypes": "Bootstrap/ArtifactTypes.hs",
       "Bootstrap.Compiler": "Bootstrap/Compiler.hs",
       "Bootstrap.Crate": "Bootstrap/Crate.hs",
       "Bootstrap.CrateCodegen": "Bootstrap/CrateCodegen.hs",
