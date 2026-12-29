@@ -33,6 +33,11 @@ module Bootstrap.WorkProduct
     sharedHelperKey,
     admitSharedHelpers,
     verifyWithHelpers,
+    GlueSpec (..),
+    glueKey,
+    AdmittedGlue,
+    admitGlue,
+    verifyWithGlue,
     helperDefinitions,
     gcSignature,
     publicFunction,
@@ -557,12 +562,9 @@ checkObject env (LinkFacts defs refs calls addrs external edges tags count bytes
   ensure (all (\(n, _) -> S.notMember compareString n defined) refs) "WP local reference"
   Right (filter (\ref -> not (runtime ref)) refs)
 
-checkFacts :: Env -> C.CguId -> [PortFact] -> [PortFact] -> LinkFacts -> Either String ()
-checkFacts env unit params outputs facts@(LinkFacts defs _ calls addrs _ _ _ _ _ entry) = do
-  let init = C.initSymbol unit
-      offers = (init, 0) : concatMap portTargets outputs
-      private = if hybrid env then addrs else append calls addrs
-  ensure (eqMaybe eqString entry (Just init)) "WP init symbol"
+checkReferences :: Env -> LinkFacts -> Either String [(String, N.Signature)]
+checkReferences env facts@(LinkFacts defs _ calls addrs _ _ _ _ _ _) = do
+  let private = if hybrid env then addrs else append calls addrs
   external <- checkObject env facts
   checkHelpers private [] defs
   let localNames = S.fromList compareString (map (\(n, _, _) -> n) defs)
@@ -574,13 +576,21 @@ checkFacts env unit params outputs facts@(LinkFacts defs _ calls addrs _ _ _ _ _
   ensure (all shareable needed) "WP private helper"
   ensure (eqList eqString (unique compareString needed) (unique compareString (map fst importedHelpers))) "WP helper references"
   ensure (all matches importedHelpers) "WP helper call signature"
+  Right (filter (\(n, _) -> not (isHelper n)) external)
+
+checkFacts :: Env -> C.CguId -> [PortFact] -> [PortFact] -> LinkFacts -> Either String ()
+checkFacts env unit params outputs facts@(LinkFacts defs _ _ _ _ _ _ _ _ entry) = do
+  let init = C.initSymbol unit
+      offers = (init, 0) : concatMap portTargets outputs
+  ensure (eqMaybe eqString entry (Just init)) "WP init symbol"
+  external <- checkReferences env facts
   ensure (distinct compareString (map fst offers)) "WP duplicate export"
   checkFunctions offers (mapMaybe visible defs)
   -- Intra-SCC bindings retain their contracts, but never generate an
   -- undefined external reference or an initialization edge to themselves.
   let local = S.fromList O.compareOwner (C.members unit)
       imported p = S.notMember O.compareOwner (O.origin (C.original (portEntity p))) local
-  checkFunctions (concatMap portTargets (filter imported params)) (filter (\(n, _) -> not (isHelper n)) external)
+  checkFunctions (concatMap portTargets (filter imported params)) external
 
 -- Both kinds of object must be independently pinned, including metadata.
 authenticate env expected (Evidence trusted pin) blob item@(WorkProductManifest key cert object environmentHash _) = do
@@ -642,6 +652,56 @@ admitSharedHelpers env roots evidence blob item@(WorkProductManifest _ _ object 
         R.require (null calls && null addrs && null edges && null tags && not (isJust entry) && null external && all (\(n, _, _) -> isHelper n) defs) "WP shared unit"
         _ <- need (checkHelpers [] roots defs)
         ioReturn (SharedHelpers current object (unique compareString roots))
+    )
+
+-- The checker supplies the entry's inventory, its owning CGU, a digest of
+-- the glue body, and the actual ordered calls. A program root has no port.
+data GlueSpec = GlueSpec O.Inventory O.Owner C.CguId String [String]
+
+-- Only the checked trace, root identity and unresolved calls survive.
+data AdmittedGlue = AdmittedGlue C.CguId String String String [String] [String]
+
+glueIdentity :: Env -> GlueSpec -> IO (Either String (String, String))
+glueIdentity env (GlueSpec table owner unit body trace) =
+  C.attempt
+    ( do
+        digest <- envDigest env >>= need
+        root <- C.rootSymbol table owner >>= need
+        R.require (any (\who -> O.compareOwner who owner == 0) (C.members unit)) "WP glue owner"
+        R.require (A.validDigest body) "WP glue body"
+        let valid n = stringLength n == 75 && stringSlice n 0 6 == "mlf_u_" && A.validDigest (stringSlice n 6 64) && stringSlice n 70 5 == "_init"
+        R.require (all valid trace && distinct compareString trace && elem eqString (C.initSymbol unit) trace) "WP glue trace"
+        key <- C.fieldsDigest (frame [utf8 "mlf.wp.glue/v1", utf8 digest, utf8 root, utf8 (C.idHex unit), utf8 "mlf_entry", utf8 body, texts trace]) >>= need
+        ioReturn (key, root)
+    )
+
+glueKey :: Env -> GlueSpec -> IO (Either String String)
+glueKey env spec = glueIdentity env spec >>= \result -> ioReturn (mapEither fst result)
+
+-- The thin entry may call runtime and helpers, but the only business
+-- references it can make are calls to the approved initializers.
+admitGlue :: Env -> GlueSpec -> Evidence -> Maybe ByteArray -> WorkProductManifest -> IO (Either String AdmittedGlue)
+admitGlue env spec@(GlueSpec _ _ unit _ trace) evidence blob item@(WorkProductManifest _ _ object _ facts@(LinkFacts defs refs _ _ _ edges tags _ _ entry)) =
+  C.attempt
+    ( do
+        (key, root) <- glueIdentity env spec >>= need
+        current <- authenticate env key evidence blob item
+        R.require (eqMaybe eqString entry (Just "mlf_entry") && null edges && null tags) "WP glue entry"
+        external <- need (checkReferences env facts)
+        let public = M.fromList compareString (mapMaybe visible defs)
+            matches n wanted = case M.lookup compareString n public of
+              Nothing -> False
+              Just actual -> sameSignature wanted actual
+        R.require
+          ( M.size public
+              == 2
+              && matches "main" (N.Signature [L.LI32, L.LPtr] [L.LI32])
+              && matches "mlf_entry" (gcSignature 0)
+              && all (\(n, _, _) -> n == "main" || n == "mlf_entry" || isHelper n) defs
+          )
+          "WP glue ABI"
+        _ <- need (checkFunctions (map (\n -> (n, 0)) trace) external)
+        ioReturn (AdmittedGlue unit current object root trace (filter isHelper (map fst refs)))
     )
 
 unitId (Admitted unit _ _ _ _ _) = C.idHex unit
@@ -771,9 +831,19 @@ verifyLinkClosure = verifyWithHelpers Nothing
 -- If needed, exactly one independently admitted helper object follows
 -- the CGUs in the ordered digest list. It is not a runtime init vertex.
 verifyWithHelpers :: Maybe SharedHelpers -> C.CguId -> [String] -> [Admitted] -> Either String ()
-verifyWithHelpers shared entry expected items = do
+verifyWithHelpers = verifyClosure Nothing
+
+-- The digest list is in link order: units, optional helpers, then glue.
+verifyWithGlue :: AdmittedGlue -> Maybe SharedHelpers -> [String] -> [Admitted] -> Either String ()
+verifyWithGlue glue@(AdmittedGlue entry _ _ _ _ _) shared = verifyClosure (Just glue) shared entry
+
+verifyClosure :: Maybe AdmittedGlue -> Maybe SharedHelpers -> C.CguId -> [String] -> [Admitted] -> Either String ()
+verifyClosure glue shared entry expected items = do
   let importsOf (Admitted _ _ _ _ _ (LinkFacts _ refs _ _ _ _ _ _ _ _)) = filter isHelper (map fst refs)
-      required = unique compareString (concatMap importsOf items)
+      extra = case glue of
+        Nothing -> []
+        Just (AdmittedGlue _ _ _ _ _ calls) -> calls
+      required = unique compareString (append extra (concatMap importsOf items))
       hashes = map objectHash items
   objects <- case shared of
     Nothing -> do
@@ -795,4 +865,13 @@ verifyWithHelpers shared entry expected items = do
   checkNominals items
   order <- C.runtimeInitOrder (C.idHex entry) (map initRow items)
   ensure (eqList eqString order (map unitId items)) "WP init order"
-  ensure (eqList eqString expected objects) "WP object order"
+  case glue of
+    Nothing -> ensure (eqList eqString expected objects) "WP object order"
+    Just (AdmittedGlue _ digest object root trace _) -> do
+      let initNameOf (Admitted unit _ _ _ _ _) = C.initSymbol unit
+          distinctRoot (Admitted _ _ _ _ _ (LinkFacts defs _ _ _ _ _ _ _ _ _)) =
+            all (\(n, _, _) -> n /= root && n /= "main" && n /= "mlf_entry") defs
+      ensure (all (\(Admitted _ _ env _ _ _) -> env == digest) items) "mixed WP environments"
+      ensure (all distinctRoot items && all (\(nameKey, _) -> nameKey /= root) (concatMap identities items)) "WP glue collision"
+      ensure (eqList eqString trace (map initNameOf items)) "WP glue init order"
+      ensure (eqList eqString expected (append objects [object])) "WP object order"
