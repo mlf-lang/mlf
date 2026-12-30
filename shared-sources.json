@@ -1027,6 +1027,11 @@
       "role": "implementation"
     },
     {
+      "module": "Package.CguAdmission",
+      "path": "libraries/mlf-package-core/Package/CguAdmission.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Package.CguBridge",
       "path": "libraries/mlf-package-core/Package/CguBridge.hs",
       "role": "implementation"

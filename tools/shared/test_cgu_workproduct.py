@@ -388,6 +388,8 @@ glue-business WP symbol coverage
 glue-pin WP manifest pin
 glue-absent missing WP object
 glue-object WP object digest
+glue-mixed mixed WP environments
+glue-local
 glue-no-units empty WP closure
 glue-digest-order WP object order
 glue-collision WP glue collision

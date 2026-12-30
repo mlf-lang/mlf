@@ -893,11 +893,12 @@ glueChecks = do
   W.admitGlue env (spec trace) trusted Nothing item >>= reject "glue-absent"
   other <- byteArrayFromString "other"
   W.admitGlue env (spec trace) trusted (Just other) item >>= reject "glue-object"
-  let make name ident chunks facts = do
+  let makeFor policy name ident chunks facts = do
         blob <- byteArrayFromString name
         h <- byteArrayDigest blob
-        manifest <- makeManifest env ident chunks h facts
-        admit env ident chunks blob manifest >>= right
+        manifest <- makeManifest policy ident chunks h facts
+        admit policy ident chunks blob manifest >>= right
+      make = makeFor env
       offer = W.publicFunction (C.getter provider) 0
       producer extra calls =
         make "p.o" p source (link (initDef p : offer : extra) (S.map helper calls) calls [] [] [] (Just (C.initSymbol p)))
@@ -909,6 +910,23 @@ glueChecks = do
   let pair = [first, lastUnit]
       hashes = [ph, uh, object]
   right (W.verifyWithGlue empty Nothing hashes pair)
+  -- Change only the authenticated environment. Both sets of objects
+  -- carry the same ordered trace, A/C identities and byte digests.
+  localKey <- W.glueKey twoMode (spec trace) >>= right
+  localDigest <- W.envDigest twoMode >>= right
+  let sealLocal facts = do
+        let record = W.WorkProductManifest localKey d1 object localDigest facts
+        proof <- seal record
+        W.admitGlue twoMode (spec trace) proof (Just bytes) record >>= right
+  localPlain <- sealLocal plain
+  reject "glue-mixed" (W.verifyWithGlue localPlain Nothing hashes pair)
+  lp <- makeFor twoMode "p.o" p source (link [initDef p, offer] [] [] [] [] [] (Just (C.initSymbol p)))
+  lu <- makeFor twoMode "u.o" u sink consumer
+  right (W.verifyWithGlue localPlain Nothing hashes [lp, lu])
+  localDefs <- right (W.helperDefinitions [force] [])
+  closed <- sealLocal (link (S.append abi localDefs) imports [force] [] [] [] entry)
+  right (W.verifyWithGlue closed Nothing hashes [lp, lu])
+  putStrLn "glue-local"
   reject "glue-no-units" (W.verifyWithGlue empty Nothing [object] [])
   reject "glue-digest-order" (W.verifyWithGlue empty Nothing [object, ph, uh] pair)
   collision <- producer [(root, Obj.Local, W.gcSignature 0)] []
