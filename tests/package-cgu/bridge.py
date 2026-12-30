@@ -18,7 +18,7 @@ require = NCG["require"]
 digest = NCG["digest"]
 CASES = {
     # Object order here is units, glue, helpers. The response puts helpers before glue.
-    "prepared": ("NN", ""),
+    "prepared": ("N", ""),
     "cold": ("NNN", "17\n"),
     "warm": ("HHH", "17\n"),
     "add": ("HNNH", "23\n"),
@@ -88,14 +88,15 @@ def verify(directory, nm, runtime, log):
         require(stackmap(image, 3, linked=True) == totals == (int(count), int(size)), label)
         paths = [row[1] for row in rows]
         rsp = shlex.split((directory / (label + ".rsp")).read_text())
-        require(rsp == paths[:-2] + [paths[-1], paths[-2], str(runtime)], (label, rsp))
+        operands = paths if label == "prepared" else paths[:-2] + [paths[-1], paths[-2]]
+        require(rsp == [*operands, str(runtime)], (label, rsp))
         require((directory / (label + ".out")).read_text() == expected, label)
-        helpers = rows[-1]
-        roots = sorted({name for row in rows[:-1] for name in row[5]})
-        require(helpers[7] == roots and not helpers[5] and not helpers[6], helpers)
         if label == "prepared":
-            require(not roots and helpers[3:5] == ["0", "0"] and not helpers[8], helpers)
+            require(len(rows) == 1 and not rows[0][5], rows)
         else:
+            helpers = rows[-1]
+            roots = sorted({name for row in rows[:-1] for name in row[5]})
+            require(helpers[7] == roots and not helpers[5] and not helpers[6], helpers)
             require(roots == ["mlf.force.deferred"], roots)
             require(all(r[6] == ["mlf.curry.step0.2"] for r in rows[:-2]), rows)
             stats = (directory / (label + ".err")).read_text()

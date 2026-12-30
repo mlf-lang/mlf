@@ -105,10 +105,10 @@ adapt target key role (Evidence exports uses fallback edges external tags) resul
     Unit init -> do
       unitEntry init
       L.ensure (L.eqList eqString inits [init]) "CGU initializer mismatch"
-      Right (Nothing, [])
+      Right (Just init, [])
     Glue start -> do
       unitEntry start
-      L.ensure (L.null inits) "initializer in CGU glue"
+      L.ensure (eqString start "mlf_entry" && L.null inits) "invalid CGU glue entry"
       Right (Just start, [])
     Shared -> case C.sharedRoots key of
       Nothing -> Left "expected shared helper key"

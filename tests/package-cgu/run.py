@@ -73,7 +73,7 @@ def keys():
         env = ['v1', stamp, 'checker1', 'ncg1', TARGETS[-1] if win else LINUX,
                'COFF' if win else 'ELF', 'layout', 'le', ['sse2'], 'pic', ['-g'],
                'v10', 'MSM1', helpers + 'Helpers', mode,
-               'M2-k1-3' if win else 'M2-positive']
+               'M2-k1-3' if win else 'M2-k1-4']
         local = ['demo', ['scc'], stamp, ['closed'],
                  [[0, port(a)], [1, port(b)]], [[0, port('x'), [0, 1]]]]
         return sha(frame('mlf.wp/v1', env, stamp, [local], [port('a'), port('b')]))
@@ -98,8 +98,11 @@ def prepare(root, clang):
         return f'mlf_u_{i:064d}_init'
 
     def emit(i, name=None, delta=0):
-        compile_one(name or object_name(i), f'void *{init_name(i)}(void) {{return 0;}}\n'
-                    f'int part{i}(void) {{return {i+delta};}}\n')
+        prior = f'extern int part{i-1}(void);\n' if i else ''
+        previous = f'part{i-1}()+' if i else ''
+        compile_one(name or object_name(i), prior +
+                    f'int part{i}(void) {{return {previous}{i+delta};}}\n'
+                    f'void *{init_name(i)}(void) {{return (void *)(long)part{i}();}}\n')
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(emit, range(COUNT)))
     emit(13, 'new.o', 1000)
@@ -113,15 +116,13 @@ def prepare(root, clang):
     compile_one('tail-v2.o', 'int tail(void) {return 6;}\n')
     for unit in ['tail', 'tail-v2', 'sys', 'sys-v2', 'core', 'core-v2']:
         subprocess.run(['ar', 'rcsD', root / (unit + '.a'), root / (unit + '.o')], check=True)
-    compile_one('empty.o', '/* no exported helpers */\n')
     compile_one('mlf_helpers.o', 'int helper(void) {return 1;}\n')
-    decls = ''.join(f'extern int part{i}(void);\n' for i in range(COUNT))
-    decls += ''.join(f'extern void *{init_name(i)}(void);\n' for i in range(COUNT))
-    inits = ''.join(f'{init_name(i)}();\n' for i in range(COUNT))
-    calls = ''.join(f'total += part{i}();\n' for i in range(COUNT))
+    decls = ''.join(f'extern void *{init_name(i)}(void);\n' for i in range(COUNT))
+    inits = ''.join(f'value = {init_name(i)}();\n' for i in range(COUNT))
     compile_one('glue.o', '#include <stdio.h>\n' + decls +
                 'extern int support(void), helper(void);\n'
-                'int main(void){\n' + inits + 'int total=helper()+support();\n' + calls +
+                'void *mlf_entry(void){void *value;\n' + inits + 'return value;}\n'
+                'int main(int argc, char **argv){int total=helper()+support()+(int)(long)mlf_entry();\n'
                 'printf("%d\\n",total);return 0;}\n')
 
 
@@ -215,8 +216,16 @@ class Test:
         for phase in ('simulate', 'serial', 'parallel'):
             require(f'{phase} CGU[25999]: last' in result, phase)
         for label in ('one-short', 'empty-header', 'site-short', 'helper-image', 'helper-flags', 'helper-gc',
-                      'runtime-init', 'init-repeat', 'init-reverse', 'init-absent', 'init-missing'):
+                      'init-dead', 'init-hidden', 'init-direct', 'init-pin', 'init-call',
+                      'glue-main-abi', 'glue-entry-abi', 'helper-init', 'helper-getter', 'helper-main',
+                      'helper-entry', 'helper-runtime-abi',
+                      'glue-business', 'arity-zero', 'arity-five', 'mixed-args', 'scalar', 'scalar-result',
+                      'multi-result', 'runtime-init', 'init-repeat', 'init-reverse', 'init-absent', 'init-missing'):
             require(result.splitlines().count('reject ' + label) == 5, label)
+        require(result.splitlines().count('reject helper-nonwin-probe') == 4, 'non-Win64 helper probe')
+        for label in ('helper-win64-origin', 'win64-cap', 'slot-as-body', 'missing-worker', 'negative-worker-arity',
+                      'caller-grant', 'empty-wp-helpers', 'empty-helpers', 'local-helpers'):
+            require(result.splitlines().count('reject ' + label) == 1, label)
         _, key, actual = next(line.split() for line in result.splitlines() if line.startswith('manifest '))
         receipt = frame('mlf.object/v1', 'mlf.wp/v1', key, 'a' * 64, 'a' * 64, 4096,
                         [['Public', ['test', 'test', [], ['i32']]], ['Local', ['local', 'local', [], ['i32']]]],
@@ -301,7 +310,7 @@ class Test:
         root = self.root / 'cache'
         # Each mode gets a private copy for hardlink tests.
         source = self.root / (pool + '.source')
-        shutil.copyfile(self.fixture / ('empty.o' if pool == 'helpers' else 'new.o'), source)
+        shutil.copyfile(self.fixture / ('mlf_helpers.o' if pool == 'helpers' else 'new.o'), source)
         original = digest(source)
 
         def use(action, **kwargs):
@@ -319,9 +328,10 @@ class Test:
         require(digest(path) == original and use('drift') == 'miss', 'record mismatch')
         hit()
         manifest = record.read_bytes()
-        domain = ['mlf.helpers/v1', []] if pool == 'helpers' else 'mlf.wp/v1'
+        defs = [['Public', ['helper', 'helper', [], ['i32']]]] if pool == 'helpers' else []
+        domain = ['mlf.helpers/v1', ['helper']] if pool == 'helpers' else 'mlf.wp/v1'
         expected = frame('mlf.object/v1', domain, slot.name, 'a' * 64, original,
-                         source.stat().st_size, [], [], [], [], 0, 0, [], [], [], [], [],
+                         source.stat().st_size, defs, [], [], [], 0, 0, [], [], [], [], [],
                          LINUX, 'MSM1', 'v10')
         require(expected == manifest, 'noncanonical or incomplete receipt')
         (self.root / f'{pool}.manifest').write_bytes(manifest)

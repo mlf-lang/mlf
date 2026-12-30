@@ -272,12 +272,16 @@ publicRoots roots =
 
 -- Only call roots enter this union. Address roots stay local to the emitter.
 helperKey :: Environment -> [[String]] -> IO (Either String Key)
-helperKey environment groups =
+helperKey environment@(Environment _ _ _ _ _ _ _ _ _ _ _ _ policy _) groups =
   case publicRoots (L.concat groups) of
     Left err -> ioReturn (Left err)
+    Right [] -> ioReturn (Left "empty shared helper roots")
     Right roots ->
       attempt
         ( do
+            case policy of
+              P.LocalHelpers -> requireIO False "local helper policy"
+              P.SharedHelpers -> ioReturn ()
             (triple, _, helperWitness) <- producer environment
             digest <- frameDigest [Text "mlf.helpers/v1", Text helperWitness, texts roots]
             ioReturn (HelperKey triple digest helperWitness roots)
@@ -292,7 +296,8 @@ data Linkage = LocalCode | PublicCode
 data Definition = Definition Linkage Symbol
 
 -- Definitions, external calls, helper call/address roots, MSM1 counts,
--- verified entry, fallback/getter uses, init edges, external data, tags.
+-- verified entry, fallback/getter uses, dependencies, external data, tags.
+-- Units record sorted provider IDs. Glue records actual ordered init calls.
 data Emission = Emission [Definition] [Symbol] [String] [String] Int Int (Maybe String) [String] [String] [String] [(String, String)]
 
 -- Obtain expected metadata and SHA from the current checked producer or a
