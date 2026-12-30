@@ -351,23 +351,16 @@ data Operand = K !Int !Kind | T !Int !IntSet !XType
 
 data Names = Names !(Map String ()) !(IntMap (String, Int))
 
--- Keep the small-name path in place. For larger names isolate exactly
--- the charged field for the chunked decoder. A final partial scalar must
--- never consume a byte from the next instruction.
+-- All artifact payload fields are byte-aligned. Give the existing
+-- strict reader the exact symbol boundary, including for its final scalar.
 readText :: Int -> W.Read String
-readText size = do
-  remaining <- W.remainingBits
-  W.checkRead (size <= quotInt remaining 8) "truncated type symbol"
-  if size <= 4096
-    then W.getUtf8 size
-    else W.Read (\(W.Cursor bytes position end) -> do
-      raw <- newByteArray size 0
-      message <- copyByteArraySliceOrError (raw, 0) (bytes, quotInt position 8) size
-      if eqString message ""
-        then do
-          text <- W.strictUtf8 size raw
-          ioReturn (mapEither (\value -> (value, W.Cursor bytes (position + size * 8) end)) text)
-        else ioReturn (Left message))
+readText size = W.Read (\(W.Cursor bytes pos end) ->
+  if size > quotInt (end - pos) 8
+    then ioReturn (Left "truncated type symbol")
+    else do
+      let start = quotInt pos 8
+      result <- W.readUtf8StrictIO bytes start (start + size)
+      ioReturn (mapEither (\text -> (text, W.Cursor bytes (pos + size * 8) end)) result))
 
 readName :: Budget -> Names -> W.Read (Budget, Names, String)
 readName budget names@(Names used slots) = do
