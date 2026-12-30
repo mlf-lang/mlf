@@ -207,6 +207,18 @@ including when you specify `--jobs 1 --schedule split`.
 `fused` uses the configured compiler in the plan process. Both validate
 the installed files before using the selected libraries.
 
+For a fresh local `fused` build, the compiler can pass checked bindings
+directly to emission. It verifies both files at staging, after publication
+and before emission. Only a successfully emitted library can supply
+bindings and decoded interfaces to another action in the same target.
+Each use checks the current file digests, limits and import visibility.
+This handoff excludes existing cache entries, prebuilt releases, private
+stores and non-incremental builds.
+
+Set `MLF_DISK_AUDIT=1` to check installed artifacts from disk, including
+upstream objects. This also bypasses whole-target restoration from the
+private store. A matching action can still keep its generated code.
+
 For local source builds on POSIX, you can set `MLF_CHECKED_STORE` to
 an existing, canonical, absolute directory that only the compiler and
 package manager can write. Keep it private and separate from all build

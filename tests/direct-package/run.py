@@ -336,6 +336,7 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
     store.mkdir(mode=0o700)
     env = dict(env, MLF_CHECKED_STORE=store.resolve().as_posix(), MLF_INCREMENTAL="1")
     env.pop("MLF_CRATE_PROFILE", None)
+    env.pop("MLF_DISK_AUDIT", None)
     owner = "pairdemo/0.1.0/library"
 
     def build(backend, label, body, value, source, count, planned=False, delegate=None):
@@ -406,6 +407,14 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
             require(build(DIRECT, label, "x + 0", b"42", "emission-artifact", 0, delegate=delegate) == first, label)
 
         repeat("local", False)
+        # An audit must reach the compiler even with a good private
+        # target receipt. Leave that receipt usable by the next build.
+        env["MLF_DISK_AUDIT"] = "1"
+        try:
+            repeat("audit", True)
+        finally:
+            del env["MLF_DISK_AUDIT"]
+        repeat("after-audit", False)
         previous = env["MLF_BUILD_RUNNER"]
         helper = work / "alternate-runner"
         shutil.copy2(previous, helper)
@@ -429,6 +438,82 @@ def exercise_installed_build(run, emlf, manager, clang, work, env):
         repeat("changed-stamp", True)
         stamp.write_bytes(before)
         repeat("restored", False)
+
+    # The default method and its instance span a module cycle. Lowering
+    # separates bounce from the recursive bindings in one source fragment.
+    # This library has seven source fragments and ten object groups.
+    split = work / "split-groups"
+    modules = {name: name + ".emlf" for name in ("Api", "Provider", "Client")}
+    spec = manifest(split, "pairdemo", library={"modules": modules}, executables={"demo": {"main": "Main.emlf"}})
+    (split / "Api.emlf").write_text(header + """module Api (seed, K(..)) where
+import Provider (helper)
+class K a where
+  minus :: a -> a
+instance K Bool where
+  minus x = x
+hidden :: Int -> Int
+hidden x = if helper True then x else 0
+seed :: Int
+seed = hidden 42
+""")
+    (split / "Provider.emlf").write_text(header + """module Provider (R(..), helper) where
+import Api (K(..))
+import Client (bounce)
+helper :: Bool -> Bool
+helper x = minus (bounce x)
+class R a where
+  readOne :: a -> Bool
+  readTwo :: a -> Bool
+  readTwo x = helper (readOne x)
+""")
+    (split / "Client.emlf").write_text(header + """module Client (bounce) where
+import Provider (R(..), helper)
+data Box = Box Bool
+instance R Box where
+  readOne (Box x) = helper x
+bounce :: Bool -> Bool
+bounce x = x
+""")
+    main = split / "Main.emlf"
+    source = (root / "Main.emlf").read_bytes()
+    main.write_bytes(source)
+    # Compare two clean builds at identical physical paths. The library
+    # needs its private binding to emit the factory, but consumers must
+    # still see only the published name.
+    local = env.copy()
+    del local["MLF_CHECKED_STORE"]
+    cache = work / "fused-pair-cache"
+    plan = work / "fused-pair.json"
+
+    def fused(directory, binary, error=None):
+        plan.write_bytes(run(manager, "--backend=" + DIRECT, "--compiler", emlf, "--manifest", spec,
+                             "--runtime", env["MLF_RUNTIME"], "--clang", clang, "plan", env_override=local))
+        run(emlf, "build", "--plan", plan, "--cache-dir", cache, "--build-dir", directory,
+            "--target", "demo", "--link-mode", "installed", "--crate-layout", "multi", "--schedule", "fused",
+            "-o", binary, error=error, env_override=local)
+
+    pairs = []
+    for label in ("local", "audit"):
+        if label == "audit":
+            local["MLF_DISK_AUDIT"] = "1"
+        directory = work / ("fused-pair-" + label)
+        binary = work / ("pair-" + label + (".exe" if os.name == "nt" else ""))
+        fused(directory, binary)
+        require(run(binary, env_override=local).splitlines() == [b"42"], label)
+        report = json.loads((directory / "build-report.json").read_bytes())
+        checks = report["module_checks"]
+        require(report["complete"] and len(checks) == 2 and all(c["objects_verified"] for c in checks), checks)
+        pairs.append([sha(Path(c["artifact"]) / f) for c in checks for f in ("unit.mlfci", "unit.mlfco")])
+        cache.rename(work / ("fused-good-" + label))
+        main.write_text(header + "module Main where\nimport qualified Api\nmain = printInt (Api.hidden 42)\n")
+        rejected = work / ("rejected-" + label + (".exe" if os.name == "nt" else ""))
+        try:
+            fused(work / ("invalid-pair-" + label), rejected, error=b"name is not in scope: Api.hidden")
+            require(not rejected.exists(), rejected)
+        finally:
+            main.write_bytes(source)
+        cache.rename(work / ("fused-bad-" + label))
+    require(pairs[0] == pairs[1], pairs)
 
     edited = build(DIRECT, "private", "x + 1", b"43", "installed-contracts", 1)
     require(first[:3] == edited[:3] and first[3] != edited[3], (first, edited))
