@@ -442,6 +442,21 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.Native.KernelIR",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/KernelIR.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Metal",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Metal.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.ShaderDSL",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/ShaderDSL.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.Native.Static",
       "path": "libraries/mlf-llvm/Bootstrap/Native/Static.hs",
       "role": "implementation"
