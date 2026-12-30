@@ -31,6 +31,7 @@
   "library": {
     "modules": {
       "Package.Build": "Package/Build.hs",
+      "Package.CguAdmission": "Package/CguAdmission.hs",
       "Package.CguBridge": "Package/CguBridge.hs",
       "Package.CguCache": "Package/CguCache.hs",
       "Package.CguLink": "Package/CguLink.hs",
