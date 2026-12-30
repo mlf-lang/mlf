@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/banner-light.svg">
-    <img alt="MLF — Graphical Second-Order Polymorphism, Self-Hosting Native Compiler (eMLF → xMLF → LLVM)" src="./docs/assets/banner-dark.svg" width="100%">
+    <img alt="MLF — Graphical Second-Order Polymorphism, Self-Hosting Native Compiler (eMLF → checked xMLF → NCG &amp; LLVM)" src="./docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -16,7 +16,7 @@
 
 Hindley–Milner type inference reaches a fundamental ceiling at first-class, impredicative polymorphism: once polymorphic functions are passed as arguments, stored inside data structures, or returned from higher-order combinators with the expressiveness of System F, principal type inference without pervasive annotations is traditionally lost. **MLF**—graphical second-order polymorphism, introduced by Didier Rémy and Boris Yakobowski—proved that principal inference survives beyond Hindley–Milner when polymorphic types and binding bounds are represented as **directed acyclic graphs** rather than syntax trees.
 
-**`mlf-lang/mlf`** brings that theory from paper into a practical, **self-hosting native programming language** built on a **Haskell 2010 surface baseline**. Its compiler (`emlf`) performs graph-based inference and type-class dictionary resolution, elaborates every program into explicit, **independently type-checked `xMLF`**, and compiles to native code through **LLVM IR** and a compact C11 runtime—paired with **`mlfpkg`**, a native crate package manager written in MLF itself.
+**`mlf-lang/mlf`** brings that theory from paper into a practical, **self-hosting native programming language** built on a **Haskell 2010 surface baseline**. Its compiler (`emlf`) performs graph-based type inference and type-class dictionary resolution, elaborates every program into explicit, **independently type-checked `xMLF`**, and can interpret checked `xMLF` directly or compile it to native code through **LLVM IR** (the CLI default) or its built-in four-platform machine-code backend (**`mlf-ncg`** for Linux `x86_64`/`arm64`, macOS `arm64`, and Windows `x86_64` SEH with default-on **`"MSM1"` precise GC stack maps**). Native executables link against a compact, BDWGC-free C11 runtime and pair with **`mlfpkg`**, a native crate package manager written in MLF itself.
 
 ---
 
@@ -50,13 +50,14 @@ See also [a box holding a polymorphic function](examples/polymorphic-data.emlf)
 and [an annotation with an inferred argument type](examples/partial-annotation.emlf).
 
 Ordinary `.emlf` files use [`mlf-haskell-v1`](docs/reference.md#source-language)
-by default. This profile follows Haskell syntax for declarations and
-expressions. MLF extends types and annotations with `forall (a >= T).`,
-`forall (a = T).`, `exists`, `bot`, impredicative and qualified type arguments,
-and `(x :: Annotation)` parameter signatures. The
-[formatter check](docs/shared-source/Formatter-Compatibility.md) covers named
-pure-Haskell `.emlf` modules with Ormolu 0.9.0.0.
-The `-- mlf:syntax mlf-haskell-v1` header is optional. The compiler rejects
+by default. This profile follows Haskell 2010 syntax for modules, declarations,
+and expressions (standalone expression files like the examples above work
+directly with `emlf --type`). MLF extensions are confined to types and
+annotations: `forall (a >= T).`, `forall (a = T).`, `exists`, `bot`,
+impredicative and qualified type arguments, and `(x :: Annotation)` parameter
+signatures. Named pure-Haskell `.emlf` modules pass the
+[Ormolu 0.9.0.0 formatter compatibility check](docs/shared-source/Formatter-Compatibility.md).
+The `-- mlf:syntax mlf-haskell-v1` header is optional, and the compiler rejects
 `legacy-emlf-v1`. The compiler's shared `.hs` files use
 [`shared-haskell-v1`](docs/shared-source/README.md#contract), a dual-host
 portability subset compiled by both GHC 9.14.1 and `emlf`.
@@ -100,9 +101,12 @@ emlf examples/modules/Main.emlf -o .mlf-build/points
 ```
 
 The `-o` command prints the path to `receipt.json`. It records the output
-hash and whether the compiler reused the runtime.
-See the [experimental Darwin arm64 backend](docs/native-build.md) for
-direct object generation, separate compilation and LLVM fallback.
+hash and whether the compiler reused the runtime. Default `emlf` builds lower
+through LLVM IR and Clang; pass `--backend=mlf-ncg` to `emlf build` or `mlfpkg`
+for direct native object generation on macOS `arm64`, Linux `x86_64`/`arm64`,
+or Windows `x86_64`. See the [native object backend guide](docs/native-build.md)
+for direct object generation, separate compilation, per-crate mixed linking,
+and LLVM fallback.
 
 To inspect xMLF, save it to a file. `--check` prints the checked target type
 without repeating source inference:
@@ -129,8 +133,10 @@ If you already have a matching native pair, set those two variables to its
 absolute paths. Keep `mlf-build-runner` beside the manager. Leave the seed
 separate from the new tools in `.mlf-build/bin`, even when rebuilding.
 
-On Linux, use the [native CI stack setting](tools/release/native-environment.sh)
-for self-compilation. The subshell leaves your shell's stack limit unchanged.
+On Linux, self-compilation follows the [native CI stack setting](tools/release/native-environment.sh)
+(`ulimit -s unlimited` inside a subshell so your interactive shell's stack
+limit stays unchanged; compiler and test suites separately verify bounded
+2–8 MiB stacks).
 
 ```sh
 (
@@ -153,24 +159,44 @@ for prerequisites and build reports.
 
 ## Architecture at a Glance
 
-- **Source and inference.** The [language](docs/reference.md) supports modules,
-  algebraic data types, `newtype`, type classes, `do` notation, local state
-  and `IO`. Files, expressions and package targets share a
-  [crate compiler](docs/compiler-entry-unification.md) that groups mutually
+- **Source, surface syntax, and inference.** The [language](docs/reference.md)
+  builds on a Haskell 2010 surface baseline (`mlf-haskell-v1`, with named
+  pure-Haskell `.emlf` modules passing
+  [Ormolu 0.9.0.0 compatibility](docs/shared-source/Formatter-Compatibility.md))
+  and adds MLF's graphical impredicative type extensions, modules, algebraic
+  data types, `newtype`, type classes (including functional dependencies,
+  constrained class methods, quantified constraints, and `DerivingVia`), `do`
+  notation, local mutable state, and `IO`. Guest `.hs` package profiles, GHC
+  pragmas, CPP preprocessing, and the `mlf-base` standard library facade
+  support compiling unmodified upstream Hackage packages—verified by the
+  [unmodified `transformers-0.6.3.0` and `mtl-2.3.2` compatibility harness](tests/fixtures/hackage-mtl/README.md)
+  (48 public modules, with `transformers` smoke verified across interpreter,
+  `xMLF`, LLVM, and `mlf-ncg`). Files, expressions, and package targets share
+  a [crate compiler](docs/compiler-entry-unification.md) that groups mutually
   dependent declarations for inference.
-- **Checked programs.** The [xMLF checker](libraries/mlf-xmlf/Bootstrap/X/Check.hs)
-  checks explicit type operations independently of inference. The interpreter
-  and LLVM backend consume checked programs. The [C runtime](runtime/)
-  implements lazy evaluation, GMP-backed `Integer` and a built-in generational
-  garbage collector with a nursery and a mark-and-sweep old generation.
-  Current source builds no longer depend on BDWGC.
-- **Packages.** [Crate interfaces](docs/crate-compilation.md) (`.mlfci`) expose
-  types to downstream crates. Checked objects (`.mlfco`) carry implementations.
-  Ordinary [`mlfpkg build`](docs/package-manager.md#build-strategies) defaults
-  to separate crates and a split schedule; it can link compatible native
-  objects or use checked IR. [`emlf build --plan`](docs/compiler-entry-unification.md#building-a-planned-target)
-  defaults to `multi/fused/ir` when neither the plan nor the command sets
-  a strategy.
+- **Checked `xMLF`, native backends, and runtime.** The
+  [xMLF checker](libraries/mlf-xmlf/Bootstrap/X/Check.hs) checks explicit type
+  operations independently of inference. Checked programs execute through the
+  built-in four-platform native machine-code backend
+  ([`mlf-ncg`](docs/native-build.md): Linux `x86_64`/`arm64`, macOS `arm64`,
+  and Windows `x86_64` with default-on Win64 SEH stack walking), **LLVM IR**
+  (the CLI default when `--backend` is omitted, and available for fallback or
+  per-crate mixed linking), or the `xMLF` interpreter. `mlf-ncg` emits
+  per-function `"MSM1"` precise GC stack maps enabled by default at runtime.
+  The compact [C11 runtime](runtime/) implements lazy evaluation, GMP-backed
+  `Integer`, and a built-in generational compact garbage collector (nursery
+  plus mark-and-sweep old generation) with no BDWGC dependency.
+- **Crates, binary artifacts, and incremental checks.**
+  [Crate interfaces](docs/crate-compilation.md) (`.mlfci`) expose checked types
+  to downstream crates and checked objects (`.mlfco`) carry implementations,
+  paired with content-addressed work products and incremental checking
+  (`mlfpkg check`, `--no-incremental`, and `MLF_CHECKED_STORE`). Ordinary
+  [`mlfpkg build`](docs/package-manager.md#build-strategies) defaults to
+  separate crates (`--crate-layout multi`) and a split schedule
+  (`--schedule split`); it links compatible native objects when supported or
+  falls back to checked IR. [`emlf build --plan`](docs/compiler-entry-unification.md#building-a-planned-target)
+  defaults to `multi/fused/ir` when neither the plan nor the command sets a
+  strategy, and `--link-mode installed` opts into the module-artifact path.
 
 ## Performance and further reading
 
@@ -179,11 +205,18 @@ for prerequisites and build reports.
   It separates GHC-hosted and native MLF, each using a direct fused plan or a
   split package build. Use the [same-runner comparison](docs/ci.md#frozen-build-trends-and-qualification)
   to evaluate a change; individual trend points are not paired measurements.
-- **Generated programs:** The [application benchmarks](tools/bench/README.md)
-  compare compilation time and execution time separately against C.
-  To investigate a compiler bottleneck, use the
+- **Generated programs & cross-platform qualification:** The
+  [application benchmarks](tools/bench/README.md) and
+  [Benchmarks Game suite](benchmarks/README.md) compare compilation time and
+  execution time separately against C across all 10 workloads. Release
+  qualification builds SDK candidates with `mlf-ncg` for macOS `arm64`, Linux
+  `x64`, and Windows `x64`; on `macos-26`, the candidate compiler passed all
+  20 compilation and runtime gates using LLVM to generate the ten benchmark
+  programs. To investigate a compiler bottleneck, use the
   [compiler shape benchmarks](tools/performance/compiler-shapes/README.md).
-- **Libraries:** [Scoped tasks](docs/async-task.md) and
+- **Ecosystem & libraries:**
+  [Unmodified Hackage `transformers`/`mtl` harness](tests/fixtures/hackage-mtl/README.md),
+  [scoped tasks](docs/async-task.md), and
   [subprocesses](docs/async-process.md).
 - **Theory:** [Boris Yakobowski's thesis](papers/these-finale-english.txt)
   and its [correspondence with the implementation](docs/reference.md#implementation-and-thesis-correspondence).
