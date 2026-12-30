@@ -489,8 +489,12 @@ marker before its module header or code remains accepted:
 (`-- mlf:syntax legacy-emlf-v1`) and as a manifest `"source-syntax"` value
 (at package root or target level).
 
-This profile is separate from `shared-haskell-v1`, the profile required
-for `.hs` files shared with GHC. See the
+The `mlf-haskell-v1` profile follows Haskell syntax and adds
+[MLF types and annotations](reference.md#source-language), including
+`forall (a >= Type).`, `forall (a = Type).`, `exists` and `bot`.
+The [formatter check](shared-source/Formatter-Compatibility.md) covers
+named pure-Haskell `.emlf` modules with Ormolu 0.9.0.0. Compiler sources
+shared with GHC 9.14.1 use `shared-haskell-v1`. See the
 [shared implementation source guide](shared-source/README.md#contract)
 for that profile's constraints.
 

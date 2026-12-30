@@ -68,13 +68,33 @@ writeLine :: forall (m :: * -> *). Monad m => Console m -> String -> m ()
 writeLine console text = (writeText console (H.append text "\n"))
 
 draw :: forall (m :: * -> *). Monad m => Console m -> Game -> m ()
-draw console game = (case game of { (Game _ heading _ score) -> do { (writeLine console (H.append "\nScore: " (H.append (H.show score) (H.append "  Direction: " (directionName heading))))); do { (writeLine console "+------------+"); do { (writeText console (rows game 0)); (writeLine console "+------------+") } } } })
+draw console game = (case game of { (Game _ heading _ score) -> do { (writeLine console (H.append "\nScore: " (H.append (H.show score) (H.append "  Direction: " (directionName heading))))); (writeLine console "+------------+"); (writeText console (rows game 0)); (writeLine console "+------------+") } })
 
 play :: forall (m :: * -> *). Monad m => Console m -> Game -> m ()
-play console game = (case game of { (Game _ heading _ score) -> (let { advance direction = (case (step direction game) of { (Continue next) -> (play console next); (Lost reason finalScore) -> (writeLine console (H.append "Game over: hit " (H.append reason (H.append ". Score: " (H.show finalScore))))); (Won finalScore) -> (writeLine console (H.append "You filled the board! Score: " (H.show finalScore))) }) } in do { (draw console game); do { (writeText console "Move [w/a/s/d, Enter, q]: "); do { input <- (readLine console); (case (parseCommand input) of { Quit -> (writeLine console (H.append "Goodbye. Score: " (H.show score))); Invalid -> do { (writeLine console "Use w, a, s, d, Enter, or q. No move made."); (play console game) }; Forward -> (advance heading); (Turn direction) -> (advance direction) }) } } }) })
+play console game =
+  case game of
+    Game _ heading _ score ->
+      let advance direction =
+            case step direction game of
+              Continue next -> play console next
+              Lost reason finalScore ->
+                writeLine console (H.append "Game over: hit " (H.append reason (H.append ". Score: " (H.show finalScore))))
+              Won finalScore ->
+                writeLine console (H.append "You filled the board! Score: " (H.show finalScore))
+       in do
+            draw console game
+            writeText console "Move [w/a/s/d, Enter, q]: "
+            input <- readLine console
+            case parseCommand input of
+              Quit -> writeLine console (H.append "Goodbye. Score: " (H.show score))
+              Invalid -> do
+                writeLine console "Use w, a, s, d, Enter, or q. No move made."
+                play console game
+              Forward -> advance heading
+              Turn direction -> advance direction
 
 initial :: Game
 initial = (Game (Snake (Position 4 3) [Position 3 3, Position 2 3]) East (Position 6 3) 0)
 
 runGame :: forall (m :: * -> *). Monad m => Console m -> m ()
-runGame console = do { (writeLine console "Snake: @ head, o body, * food. The board is 12 by 8."); do { (writeLine console "WASD + Enter moves; Enter continues; q quits. Reverse turns are ignored."); do { (writeLine console "Eat food to grow. Avoid walls and your body. Food uses the first free square."); (play console initial) } } }
+runGame console = do { (writeLine console "Snake: @ head, o body, * food. The board is 12 by 8."); (writeLine console "WASD + Enter moves; Enter continues; q quits. Reverse turns are ignored."); (writeLine console "Eat food to grow. Avoid walls and your body. Food uses the first free square."); (play console initial) }

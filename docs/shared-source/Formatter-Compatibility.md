@@ -5,7 +5,21 @@ The maintained library corpus is tested with **Ormolu 0.9.0.0** (commit
 `9.14.1.20251220`) and the actual MLF frontend built with **GHC 9.14.1**.
 The gate covers every `libraries/**/*.hs` file, including generated literal
 modules, plus the focused fixtures in `tools/shared/fixtures/formatter/`.
-It formats isolated copies, not the working library files.
+Passing `--include-pure-emlf` additionally checks every named `.emlf` module
+in the repository (detected via `tools/shared/build.py`'s module-header
+scanner, excluding only headerless scripts and the explicit auditable
+`MLF_TYPE_EXTENSION_EMLF_MODULES` list of modules that exercise MLF-only type
+extensions such as `forall (a >= Type).` or `exists`).
+It formats isolated copies and leaves the working sources untouched.
+
+Both parses use the original logical path and source origin. With
+`--include-pure-emlf`, the runner verifies `libraries/mlf-base/mlf-package.json`
+and its source hashes against the input snapshot. Only its declared
+`Prelude` module receives permission to define `Prelude`. In
+`tests/fixtures/base-library/`, `PrimitiveOnly.emlf` and `ReexportMain.emlf`
+use `--package primitive-export`. The other eight fixtures use
+`--package mlf-base-consumer`, matching `Tests.BaseLibrary`. All remaining
+sources retain `BareSource`.
 
 ## Run
 

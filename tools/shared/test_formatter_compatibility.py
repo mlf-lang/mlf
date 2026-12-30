@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+BASE_MANIFEST = Path('libraries/mlf-base/mlf-package.json')
+BASE_FIXTURES = Path('tests/fixtures/base-library')
+PACKAGE_CHECK = Path('tools/testing/check_manifest_snapshot.py')
 FORMAT_FLAGS = ['--no-cabal', '--no-dot-ormolu', '--check-idempotence', '--color', 'never']
 PACKAGES = ['base', 'array', 'bytestring', 'text', 'containers', 'directory']
 CONTROL_NAMES = ('identity', 'literal', 'binding', 'import-selection', 'parser-rejection')
@@ -53,21 +58,217 @@ def executable(value):
     return Path(found).absolute()
 
 
-def corpus_sources(root):
-    return (sorted((root / "libraries").rglob("*.hs"))
-            + sorted((root / "tools/shared/fixtures/formatter").rglob("*.hs")))
+def _load_shared_build():
+    path = Path(__file__).resolve().with_name('build.py')
+    spec = importlib.util.spec_from_file_location('_mlf_shared_build', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def source_inputs(root, roots):
-    paths = {root / 'shared-sources.json', root / 'tools/shared/FormatterCompatibility.hs',
-             root / 'tools/shared/test_formatter_compatibility.py',
-             root / 'host/ghc/cbits/host.c', root / 'runtime/mlf_process_supervisor.c'}
+SHARED_BUILD = _load_shared_build()
+
+# Auditable exclusion table for named .emlf modules that intentionally exercise
+# MLF-only type extensions outside standard Haskell 2010 / Ormolu 0.9.0.0.
+# Every other named .emlf module in the repository is included under
+# --include-pure-emlf; renaming or deleting an entry here fails loudly so the
+# classification cannot drift silently.
+MLF_TYPE_EXTENSION_EMLF_MODULES = {
+    'tests/indexvec/declaration-order/independent-left-first/Main.emlf':
+        'existential annotation (exists a. a -> a)',
+    'tests/indexvec/declaration-order/independent-right-first/Main.emlf':
+        'existential annotation (exists a. a -> a)',
+    'tools/experimental/prepared-libraries/fixtures/Fixed/Functions.emlf':
+        'bounded universal quantifier (forall (a >= ...))',
+}
+
+
+def has_named_module_header(text):
+    """Return True iff the source prologue is followed by the reserved `module` keyword.
+
+    Valid headers with operator exports (such as `module M ((<-->)) where`) and
+    malformed module headers stay in the named corpus for the real formatter
+    and parser instead of being silently skipped as headerless scripts.
+    """
+    _, _, start = SHARED_BUILD.source_trivia(text, 0)
+    return SHARED_BUILD.keyword_at(text, start, 'module')
+
+
+def _has_valid_full_module_header(path, text):
+    try:
+        SHARED_BUILD.source_header(path, text)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_relative_to(path, parent):
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _filtered_rglob(directory, pattern, exclude_resolved):
+    if not directory.is_dir():
+        return []
+    return [
+        path for path in sorted(directory.rglob(pattern))
+        if exclude_resolved is None or not _is_relative_to(path, exclude_resolved)
+    ]
+
+
+def _filtered_glob(directory, pattern, exclude_resolved):
+    if not directory.is_dir():
+        return []
+    return [
+        path for path in sorted(directory.glob(pattern))
+        if exclude_resolved is None or not _is_relative_to(path, exclude_resolved)
+    ]
+
+
+def _emlf_files(root, exclude_dir=None):
+    root_path = Path(root)
+    exclude_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
+    files = []
+    for path in sorted(root_path.rglob('*.emlf')):
+        if '.mlf-build' in path.relative_to(root_path).parts:
+            continue
+        if exclude_resolved is not None and _is_relative_to(path, exclude_resolved):
+            continue
+        files.append(path)
+    return files
+
+
+def pure_emlf_sources(root, exclude_dir=None, mlf_extension_modules=None):
+    root_path = Path(root)
+    if mlf_extension_modules is None:
+        mlf_extension_modules = (
+            MLF_TYPE_EXTENSION_EMLF_MODULES
+            if root_path.resolve() == ROOT.resolve()
+            else {}
+        )
+    excluded = set(mlf_extension_modules)
+    seen_excluded = set()
+    sources = []
+    for path in _emlf_files(root_path, exclude_dir=exclude_dir):
+        rel = path.relative_to(root_path).as_posix()
+        text = path.read_text(encoding='utf-8')
+        if rel in excluded:
+            if _has_valid_full_module_header(path, text):
+                seen_excluded.add(rel)
+            continue
+        if not has_named_module_header(text):
+            continue
+        sources.append(path)
+    stale = sorted(excluded - seen_excluded)
+    if stale:
+        raise RuntimeError('stale MLF extension .emlf exclusions: ' + ', '.join(stale))
+    return sources
+
+
+def corpus_sources(root, include_pure_emlf=False, exclude_dir=None, mlf_extension_modules=None):
+    root_path = Path(root)
+    exclude_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
+    sources = (
+        _filtered_rglob(root_path / 'libraries', '*.hs', exclude_resolved)
+        + _filtered_rglob(root_path / 'tools/shared/fixtures/formatter', '*.hs', exclude_resolved)
+    )
+    if include_pure_emlf:
+        sources.extend(
+            pure_emlf_sources(
+                root_path,
+                exclude_dir=exclude_dir,
+                mlf_extension_modules=mlf_extension_modules,
+            )
+        )
+    return sources
+
+
+def package_arguments(root, sources, inputs):
+    """Bind package context to original sources in the verified formatter plan."""
+    root = Path(root)
+    manifest = root / BASE_MANIFEST
+    data = manifest.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if inputs.get(str(BASE_MANIFEST)) != digest:
+        raise RuntimeError('mlf-base manifest changed after plan publication')
+
+    # Reuse the package audit for version, relative paths, module headers,
+    # direct imports and the restricted allow-prelude-module permission.
+    audit = runpy.run_path(str(ROOT / PACKAGE_CHECK))
+    spec = json.loads(data, object_pairs_hook=audit['strict_object'])
+    if (spec.get('name') != 'mlf-base' or spec.get('source-syntax') != 'mlf-haskell-v1'
+            or spec.get('allow-prelude-module') is not True):
+        raise ValueError('expected the mlf-base library with Prelude permission')
+    checked = audit['snapshot'](manifest)['packages'][-1]
+    modules = spec['library']['modules']
+    if checked['manifest'] != digest or 'Prelude' not in modules:
+        raise ValueError('missing or changed mlf-base Prelude declaration')
+    identity = f"mlf-base/{checked['version']}/library"
+    # Tests.BaseLibrary stages primitiveReexportCase in a separate package.
+    reexports = {'PrimitiveOnly.emlf', 'ReexportMain.emlf'}
+    args = {p: ('--package', 'primitive-export' if p.name in reexports else 'mlf-base-consumer')
+            for p in sources if p.parent == root / BASE_FIXTURES and p.suffix == '.emlf'}
+    planned = set(sources)
+    for module, filename in modules.items():
+        path = manifest.parent / filename
+        if (path not in planned or path.resolve() != path.absolute()
+                or inputs.get(str(path.relative_to(root))) != checked['sources'][str(Path(filename))]):
+            raise RuntimeError(f'missing or changed mlf-base source in formatter plan: {filename}')
+        args[path] = ('--base-prelude' if module == 'Prelude' else '--package', identity)
+    return args
+
+
+def comparison_command(binary, original, formatted, package_args):
+    return [binary, *package_args.get(original, ()), original, formatted]
+
+
+def source_inputs(root, roots, include_pure_emlf=False, exclude_dir=None):
+    root_path = Path(root)
+    exclude_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
+    paths = {root_path / 'shared-sources.json', root_path / 'tools/shared/FormatterCompatibility.hs',
+             root_path / 'tools/shared/test_formatter_compatibility.py',
+             root_path / 'host/ghc/cbits/host.c', root_path / 'runtime/mlf_process_supervisor.c'}
     for directory in roots:
-        paths.update((root / directory).rglob('*.hs'))
-    paths.update((root / 'runtime').glob('*.h'))
-    paths.update((root / 'host/ghc').rglob('*.h'))
-    paths.update((root / 'tools/shared/fixtures/formatter').rglob('*.hs'))
-    return {str(path.relative_to(root)): sha(path) for path in sorted(paths)}
+        paths.update(_filtered_rglob(root_path / directory, '*.hs', exclude_resolved))
+    paths.update(_filtered_glob(root_path / 'runtime', '*.h', exclude_resolved))
+    paths.update(_filtered_rglob(root_path / 'host/ghc', '*.h', exclude_resolved))
+    paths.update(_filtered_rglob(root_path / 'tools/shared/fixtures/formatter', '*.hs', exclude_resolved))
+    if include_pure_emlf:
+        for rel in ('tools/shared/build.py', PACKAGE_CHECK, BASE_MANIFEST):
+            if (root_path / rel).is_file():
+                paths.add(root_path / rel)
+        paths.update(_emlf_files(root_path, exclude_dir=exclude_dir))
+    return {str(path.relative_to(root_path)): sha(path) for path in sorted(paths)}
+
+
+def verify_plan_snapshot(
+    root,
+    roots,
+    planned_sources,
+    planned_hashes,
+    *,
+    include_pure_emlf=False,
+    exclude_dir=None,
+    mlf_extension_modules=None,
+):
+    """Capture source_inputs and verify corpus membership/hashes still match the published plan."""
+    snapshot = source_inputs(
+        root, roots, include_pure_emlf=include_pure_emlf, exclude_dir=exclude_dir
+    )
+    current_sources = corpus_sources(
+        root,
+        include_pure_emlf=include_pure_emlf,
+        exclude_dir=exclude_dir,
+        mlf_extension_modules=mlf_extension_modules,
+    )
+    if current_sources != planned_sources or any(
+        snapshot.get(rel) != digest for rel, digest in planned_hashes.items()
+    ):
+        raise RuntimeError('source inputs changed after plan publication')
+    return snapshot
 
 
 def run(command, output, label, timeout, receipt, stdout=None):
@@ -142,9 +343,11 @@ def main():
     parser.add_argument('--output', type=Path, help='must not already exist')
     parser.add_argument('--timeout', type=int, default=60, help='seconds per formatter/parser invocation')
     parser.add_argument('--compile-timeout', type=int, default=600)
+    parser.add_argument('--include-pure-emlf', action='store_true',
+                        help='also check named pure-Haskell .emlf modules without MLF-only type extensions')
     parser.add_argument('--framework-list', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    sources = corpus_sources(ROOT)
+    sources = corpus_sources(ROOT, include_pure_emlf=args.include_pure_emlf)
     if not sources:
         parser.error('empty corpus')
     all_ids = [HARNESS_ID, *('formatter/control/' + name for name in CONTROL_NAMES),
@@ -156,6 +359,10 @@ def main():
     if exact and exact not in all_ids:
         parser.error('unknown formatter case: ' + exact)
     planned = {exact} if exact else set(all_ids)
+    planned_hashes = {str(path.relative_to(ROOT)): sha(path) for path in sources}
+    if args.include_pure_emlf:
+        for rel in (BASE_MANIFEST, PACKAGE_CHECK):
+            planned_hashes[str(rel)] = sha(ROOT / rel)
     publish({'plan': [identity for identity in all_ids if identity in planned]})
     if args.timeout <= 0 or args.compile_timeout <= 0:
         parser.error('timeouts must be positive')
@@ -186,7 +393,16 @@ def main():
                 or any(Path(p).is_absolute() or '..' in Path(p).parts
                        or not (ROOT / p).is_dir() for p in roots)):
             raise RuntimeError('invalid source roots')
-        receipt['source_sha256'] = source_inputs(ROOT, roots)
+        receipt['source_sha256'] = verify_plan_snapshot(
+            ROOT,
+            roots,
+            sources,
+            planned_hashes,
+            include_pure_emlf=args.include_pure_emlf,
+            exclude_dir=output,
+        )
+        package_args = (package_arguments(ROOT, sources, receipt['source_sha256'])
+                        if args.include_pure_emlf else {})
         selected_sources = [path for path in sources if file_id(path) in planned]
         receipt['files'] = [{'path': str(p.relative_to(ROOT)), 'original_sha256': sha(p), 'passed': False}
                             for p in selected_sources]
@@ -222,7 +438,8 @@ def main():
                 active = None
                 continue
             receipt['formatted_count'] += 1
-            result = run([binary, source, formatted], output, f'compare-{index}', args.timeout, receipt)
+            command = comparison_command(binary, source, formatted, package_args)
+            result = run(command, output, f'compare-{index}', args.timeout, receipt)
             if result[0] != 0:
                 failures.append(entry['path'] + ': parser comparison failed')
                 observe(active, False, {**entry, 'stage': 'compare', 'returncode': result[0]})
@@ -233,7 +450,13 @@ def main():
             observe(active, True, entry)
             active = None
         active = INPUTS_ID
-        unchanged = source_inputs(ROOT, roots) == receipt['source_sha256']
+        final_inputs = source_inputs(
+            ROOT, roots, include_pure_emlf=args.include_pure_emlf, exclude_dir=output
+        )
+        final_sources = corpus_sources(
+            ROOT, include_pure_emlf=args.include_pure_emlf, exclude_dir=output
+        )
+        unchanged = final_inputs == receipt['source_sha256'] and final_sources == sources
         if INPUTS_ID in planned:
             observe(INPUTS_ID, unchanged, {'source_count': len(receipt['source_sha256'])})
         active = None

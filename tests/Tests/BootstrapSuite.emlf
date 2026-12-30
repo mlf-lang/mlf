@@ -60,9 +60,9 @@ parityChecks = do
  A.liftIO (putStrLn "PASS test_parity_sharing_requires_identical_source_configuration_and_oracle")
  let counts = [("figure12", 43), ("hm-exhaustive", 1712), ("hm-generated", 5000), ("annotations", 126), ("readability", 18), ("state", 97), ("modules", 60), ("examples", 18), ("benchmarks", 9)]
  let rows = S.concatMap (\(group, count) -> S.map (\i ->
-  let row = J.Object [("schema_version", J.num 1), ("id", J.str (group ++ "-" ++ showInt i)), ("category", J.str group), ("expected_accept", J.Boolean True), ("no_prelude", J.Boolean False)] in
-  if eqString group "modules" then if i >= 21 then J.set "expected_accept" (J.Boolean False) (J.set "expected_phase" (J.str "ModuleResolution") (J.set "expected_error_contains" (J.str "not in scope") row)) else if i == 0 then J.set "no_prelude" (J.Boolean True) row else row
-  else if eqString group "figure12" && i == 0 then J.set "id" (J.str "figure12-A8") (J.set "expected_accept" (J.Boolean False) (J.set "expected_phase" (J.str "Inference") row)) else row) (S.range 0 (count - 1))) counts
+       let row = J.Object [("schema_version", J.num 1), ("id", J.str (group ++ "-" ++ showInt i)), ("category", J.str group), ("expected_accept", J.Boolean True), ("no_prelude", J.Boolean False)] in
+       if eqString group "modules" then if i >= 21 then J.set "expected_accept" (J.Boolean False) (J.set "expected_phase" (J.str "ModuleResolution") (J.set "expected_error_contains" (J.str "not in scope") row)) else if i == 0 then J.set "no_prelude" (J.Boolean True) row else row
+       else if eqString group "figure12" && i == 0 then J.set "id" (J.str "figure12-A8") (J.set "expected_accept" (J.Boolean False) (J.set "expected_phase" (J.str "Inference") row)) else row) (S.range 0 (count - 1))) counts
  A.right (\message -> message) (V.validateManifest rows)
  rejected (V.validateManifest (S.filter (\row -> S.not (eqString (V.text "category" row) "modules")) rows))
  rejected (V.validateManifest (S.map (\row -> if eqString (V.text "id" row) "modules-21" then J.set "expected_accept" (J.Boolean True) row else row) rows))

@@ -1448,15 +1448,12 @@ cParenHead env tokens previous =
                         if allowVarAnn && eqString s "::"
                           then case pat of
                             SDefaultPattern (Just v) ->
-                              case cAnnotation e r1 ts of
+                              case cMlfAnnotatedPatternTail v e r1 ts of
                                 CErr msg et ep _ -> CErr msg et ep False
-                                COk ann r2 p2 _ ->
-                                  case r2 of
-                                    tClose : r3 ->
-                                      if eqString (tokenText tClose) ")"
-                                        then COk (ParenPattern (SAnnotatedPattern v ann)) r3 r2 True
-                                        else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r2 p2 False
-                                    [] -> CErr "unexpected end of input; expected )" r2 p2 False
+                                COk annPat rClose _ _ ->
+                                  case rClose of
+                                    _ : r3 -> COk (ParenPattern annPat) r3 rClose True
+                                    [] -> CErr "unexpected end of input; expected )" rClose ts False
                             _ -> CErr ("unexpected " ++ (s ++ "; expected )")) ts ps False
                           else case cInfixBindingOp e ts ps of
                             CErr msg et ep _ -> CErr msg et ep False
@@ -1480,15 +1477,12 @@ cParenHead env tokens previous =
           t : r1 ->
             let s = tokenText t
              in if eqString s "::"
-                  then case cAnnotation e r1 ts of
+                  then case cMlfAnnotatedPatternTail op e r1 ts of
                     CErr msg et ep _ -> CErr msg et ep False
-                    COk ann r2 p2 _ ->
-                      case r2 of
-                        tClose : r3 ->
-                          if eqString (tokenText tClose) ")"
-                            then COk (ParenPattern (SAnnotatedPattern op ann)) r3 r2 True
-                            else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r2 p2 False
-                        [] -> CErr "unexpected end of input; expected )" r2 p2 False
+                    COk annPat rClose _ _ ->
+                      case rClose of
+                        _ : r3 -> COk (ParenPattern annPat) r3 rClose True
+                        [] -> CErr "unexpected end of input; expected )" rClose ts False
                   else
                     if eqString s "@"
                       then case cPatternAtom e r1 ts of
@@ -3996,6 +3990,18 @@ cSharedBasicPatternAtom env tokens previous =
                                     else allChoices env tokens previous
         [] -> allChoices env tokens previous
 
+cMlfAnnotatedPatternTail :: String -> ParseEnv -> [Token] -> [Token] -> CResult SPattern
+cMlfAnnotatedPatternTail name env tokens previous =
+  case cAnnotation env tokens previous of
+    CErr msg et ep _ -> CErr msg et ep False
+    COk ann r1 p1 _ ->
+      case r1 of
+        tClose : _ ->
+          if eqString (tokenText tClose) ")"
+            then COk (SAnnotatedPattern name ann) r1 p1 True
+            else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r1 p1 False
+        [] -> CErr "unexpected end of input; expected )" r1 p1 False
+
 cAnnotatedVariable :: ParseEnv -> [Token] -> [Token] -> CResult SPattern
 cAnnotatedVariable env tokens previous =
   case cChoice cLowerIdent (cParens cOperatorName) env tokens previous of
@@ -4004,15 +4010,7 @@ cAnnotatedVariable env tokens previous =
       case r1 of
         tCol : r2 ->
           if eqString (tokenText tCol) "::"
-            then case cAnnotation env r2 r1 of
-              CErr msg et ep _ -> CErr msg et ep False
-              COk a r3 p3 _ ->
-                case r3 of
-                  tClose : _ ->
-                    if eqString (tokenText tClose) ")"
-                      then COk (SAnnotatedPattern n a) r3 p3 True
-                      else CErr ("unexpected " ++ (tokenText tClose ++ "; expected )")) r3 p3 False
-                  [] -> CErr "unexpected end of input; expected )" r3 p3 False
+            then cMlfAnnotatedPatternTail n env r2 r1
             else CErr ("unexpected " ++ (tokenText tCol ++ "; expected ::")) r1 p1 False
         [] -> CErr "unexpected end of input; expected ::" r1 p1 False
 
@@ -4693,52 +4691,102 @@ cSourceStringLiteral _ tokens previous =
             else CErr ("unexpected " ++ (s ++ "; expected string literal")) tokens previous False
     [] -> CErr "unexpected end of input; expected string literal" tokens previous False
 
+-- MLF-only type and annotation extensions over standard Haskell 2010
+-- (active in mlf-haskell-v1; shared-haskell-v1 restricts types and
+-- annotations to the dual-host subset enforced by validateShared*):
+--   1. Bounded and rigid quantifiers: forall (a >= Type). / forall (a = Type).
+--   2. Existential annotations (exists a ... . Type) and bottom type (bot).
+--   3. First-class impredicative and qualified type arguments (bypassing
+--      validateSharedMonotype / validateSharedField).
+--   4. Annotated variable/operator parameter patterns ((x :: Annotation)).
+allowsMlfTypeExtensions :: SourceSyntax -> Bool
+allowsMlfTypeExtensions = isMlfHaskellSyntax
+
+mlfTypeExtensionWords :: [String]
+mlfTypeExtensionWords = ["exists", "bot"]
+
+isMlfReservedTypeWord :: SourceSyntax -> String -> Bool
+isMlfReservedTypeWord syntax name =
+  allowsMlfTypeExtensions syntax && (eqString name "exists" || eqString name "bot")
+
+isMlfBottomTypeToken :: SourceSyntax -> String -> Bool
+isMlfBottomTypeToken syntax name =
+  allowsMlfTypeExtensions syntax && eqString name "bot"
+
+cMlfBottomTypeAtom :: ParseEnv -> [Token] -> [Token] -> CResult SType
+cMlfBottomTypeAtom env tokens previous =
+  case tokens of
+    t : rest ->
+      if isMlfBottomTypeToken (peSyntax env) (tokenText t)
+        then COk SBottom rest tokens True
+        else CErr "unexpected token" tokens previous False
+    [] -> CErr "unexpected token" tokens previous False
+
+cMlfBoundedTypeBinder :: String -> ParseEnv -> [Token] -> [Token] -> CResult (Flag, String, SType)
+cMlfBoundedTypeBinder name env tokens previous =
+  let bound flag sym e1 t1 p1 =
+        case t1 of
+          tSym : r2 ->
+            if eqString (tokenText tSym) sym
+              then case cType e1 r2 t1 of
+                COk ty r3 p3 _ -> COk (flag, name, ty) r3 p3 True
+                CErr msg et ep _ -> CErr msg et ep True
+              else CErr ("unexpected " ++ (tokenText tSym ++ ("; expected " ++ sym))) t1 p1 False
+          [] -> CErr ("unexpected end of input; expected " ++ sym) t1 p1 False
+   in cChoice (bound Flexible ">=") (bound Rigid "=") env tokens previous
+
+cExistentialAnnotation ::
+  (ParseEnv -> [Token] -> [Token] -> CResult String) ->
+  ParseEnv ->
+  [Token] ->
+  [Token] ->
+  CResult SAnnotation
+cExistentialAnnotation varParser env tokens previous =
+  let afterVars variables r1 p1 u1 =
+        if length variables /= length (nubBy eqString variables)
+          then CErr "duplicate existential variable" r1 p1 u1
+          else case cType env r1 p1 of
+            COk ty r2 p2 u2 -> COk (SAnnotation variables ty) r2 p2 (u1 || u2)
+            CErr msg et ep u2 -> CErr msg et ep (u1 || u2)
+   in case tokens of
+        t : rest ->
+          if eqString (tokenText t) "exists"
+            then case cSome varParser env rest tokens of
+              CErr msg et ep _ -> CErr msg et ep True
+              COk vars r1 p1 _ ->
+                case r1 of
+                  tDot : r2 ->
+                    if eqString (tokenText tDot) "."
+                      then afterVars vars r2 r1 True
+                      else CErr ("unexpected " ++ (tokenText tDot ++ "; expected .")) r1 p1 True
+                  [] -> CErr "unexpected end of input; expected ." r1 p1 True
+            else afterVars [] tokens previous False
+        [] -> afterVars [] tokens previous False
+
 cAnnotation :: ParseEnv -> [Token] -> [Token] -> CResult SAnnotation
 cAnnotation env tokens previous =
-  if isSharedSyntax (peSyntax env)
-    then case cType env tokens previous of
-      CErr msg et ep u -> CErr msg et ep u
-      COk ty r p u ->
-        case validateSharedScheme ty of
-          Left err -> CErr err r p u
-          Right () -> COk (SAnnotation [] ty) r p u
-    else
-      let afterVars variables r1 p1 u1 =
-            if length variables /= length (nubBy eqString variables)
-              then CErr "duplicate existential variable" r1 p1 u1
-              else case cType env r1 p1 of
-                COk ty r2 p2 u2 -> COk (SAnnotation variables ty) r2 p2 (u1 || u2)
-                CErr msg et ep u2 -> CErr msg et ep (u1 || u2)
-       in case tokens of
-            t : rest ->
-              if eqString (tokenText t) "exists"
-                then
-                  let varParser = if isMlfHaskellSyntax (peSyntax env) then cTypeVariable else cIdentifier
-                   in case cSome varParser env rest tokens of
-                        CErr msg et ep _ -> CErr msg et ep True
-                        COk vars r1 p1 _ ->
-                          case r1 of
-                            tDot : r2 ->
-                              if eqString (tokenText tDot) "."
-                                then afterVars vars r2 r1 True
-                                else CErr ("unexpected " ++ (tokenText tDot ++ "; expected .")) r1 p1 True
-                            [] -> CErr "unexpected end of input; expected ." r1 p1 True
-                else afterVars [] tokens previous False
-            [] -> afterVars [] tokens previous False
+  case peSyntax env of
+    SharedHaskellV1 ->
+      case cType env tokens previous of
+        CErr msg et ep u -> CErr msg et ep u
+        COk ty r p u ->
+          case validateSharedScheme ty of
+            Left err -> CErr err r p u
+            Right () -> COk (SAnnotation [] ty) r p u
+    MlfHaskellV1 -> cExistentialAnnotation cTypeVariable env tokens previous
+    MetadataSyntax -> cExistentialAnnotation cIdentifier env tokens previous
 
 annotation :: Parser SAnnotation
 annotation = directToParser cAnnotation
 
 cTypeVariable :: ParseEnv -> [Token] -> [Token] -> CResult String
 cTypeVariable env tokens previous =
-  if isMlfHaskellSyntax (peSyntax env)
-    then case tokens of
-      t : _ ->
-        if eqString (tokenText t) "exists" || eqString (tokenText t) "bot"
-          then CErr "unexpected token" tokens previous False
-          else cLowerIdent env tokens previous
-      [] -> cLowerIdent env tokens previous
-    else cLowerIdent env tokens previous
+  case tokens of
+    t : _ ->
+      if isMlfReservedTypeWord (peSyntax env) (tokenText t)
+        then CErr "unexpected token" tokens previous False
+        else cLowerIdent env tokens previous
+    [] -> cLowerIdent env tokens previous
 
 typeVariable :: Parser String
 typeVariable = directToParser cTypeVariable
@@ -4912,18 +4960,9 @@ cTypeBinder env tokens previous =
                                           CErr msg et ep _ -> CErr msg et ep True
                                         else CErr ("unexpected " ++ (tokenText tCol ++ "; expected ::")) t1 p1' False
                                     [] -> CErr "unexpected end of input; expected ::" t1 p1' False
-                                bound flag sym e1 t1 p1' =
-                                  case t1 of
-                                    tSym : r2 ->
-                                      if eqString (tokenText tSym) sym
-                                        then case cType e1 r2 t1 of
-                                          COk ty r3 p3 _ -> COk (flag, name, ty) r3 p3 True
-                                          CErr msg et ep _ -> CErr msg et ep True
-                                        else CErr ("unexpected " ++ (tokenText tSym ++ ("; expected " ++ sym))) t1 p1' False
-                                    [] -> CErr ("unexpected end of input; expected " ++ sym) t1 p1' False
                                 res =
-                                  if isMlfHaskellSyntax syntax
-                                    then cChoice kindBound (cChoice (bound Flexible ">=") (bound Rigid "=")) e r1 p1
+                                  if allowsMlfTypeExtensions syntax
+                                    then cChoice kindBound (cMlfBoundedTypeBinder name) e r1 p1
                                     else kindBound e r1 p1
                              in case res of
                                   COk val rEnd pEnd u2 -> COk val rEnd pEnd (u1 || u2)
@@ -5030,7 +5069,7 @@ cTypeAtom env tokens previous =
                   if eqString s "["
                     then cSourceListTypeAtom env tokens previous
                     else
-                      if isMlfHaskellSyntax syntax && eqString s "bot"
+                      if isMlfBottomTypeToken syntax s
                         then COk SBottom rest tokens True
                         else
                           if c0 >= 97 && c0 <= 122
@@ -5050,25 +5089,19 @@ cTypeAtom env tokens previous =
 cOrdinaryTypeAtomChoices :: ParseEnv -> [Token] -> [Token] -> CResult SType
 cOrdinaryTypeAtomChoices env tokens previous =
   let varCase e ts ps =
-        if isMlfHaskellSyntax (peSyntax e)
-          then case ts of
-            t : r ->
-              if eqString (tokenText t) "bot"
-                then COk SBottom r ts True
-                else case cTypeVariable e ts ps of
-                  COk v r1 p1 u1 -> COk (STVar v) r1 p1 u1
-                  CErr msg et ep u1 -> CErr msg et ep u1
-            [] -> case cTypeVariable e ts ps of
-              COk v r1 p1 u1 -> COk (STVar v) r1 p1 u1
-              CErr msg et ep u1 -> CErr msg et ep u1
-          else case cTypeVariable e ts ps of
-            COk v r p u -> COk (STVar v) r p u
-            CErr msg et ep u -> CErr msg et ep u
+        case cTypeVariable e ts ps of
+          COk v r p u -> COk (STVar v) r p u
+          CErr msg et ep u -> CErr msg et ep u
       conCase e ts ps =
         case cUpperReference e ts ps of
           COk n r p u -> COk (SCon (sharedSourceName n) []) r p u
           CErr msg et ep u -> CErr msg et ep u
-   in cChoice cSourceTupleTypeAtom (cChoice cSourceListTypeAtom (cChoice varCase conCase)) env tokens previous
+   in cChoice
+        cSourceTupleTypeAtom
+        (cChoice cSourceListTypeAtom (cChoice cMlfBottomTypeAtom (cChoice varCase conCase)))
+        env
+        tokens
+        previous
 
 cMetadataTypeAtom :: ParseEnv -> [Token] -> [Token] -> CResult SType
 cMetadataTypeAtom env tokens previous =
@@ -5745,7 +5778,7 @@ metadataFieldAtom =
     ]
 
 sharedOrdinaryLegacyWords :: [String]
-sharedOrdinaryLegacyWords = ["exists", "bot"]
+sharedOrdinaryLegacyWords = mlfTypeExtensionWords
 
 sharedReservedWords :: [String]
 sharedReservedWords =
@@ -5773,6 +5806,10 @@ validateSharedOperator name =
 validateSharedBinding :: String -> Either String ()
 validateSharedBinding = validateSharedOperator
 
+-- Dual-host portability validators for shared-haskell-v1: reject the four
+-- MLF-only type/annotation extensions (existential annotations, bounded/rigid
+-- quantifiers, bottom type, impredicative/qualified type arguments, and typed
+-- variable patterns) plus Haskell 2010 features excluded from compiler crates.
 validateSharedAnnotation :: SAnnotation -> Either String ()
 validateSharedAnnotation (SAnnotation variables ty) = do
   unless (null variables) (Left "existential annotations are outside shared-haskell-v1")

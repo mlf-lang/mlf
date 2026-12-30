@@ -50,9 +50,16 @@ See also [a box holding a polymorphic function](examples/polymorphic-data.emlf)
 and [an annotation with an inferred argument type](examples/partial-annotation.emlf).
 
 Ordinary `.emlf` files use [`mlf-haskell-v1`](docs/reference.md#source-language)
-by default. The `-- mlf:syntax mlf-haskell-v1` header is optional;
-`legacy-emlf-v1` is no longer accepted. The compiler's shared `.hs` files use
-[`shared-haskell-v1`](docs/shared-source/README.md#contract).
+by default. This profile follows Haskell syntax for declarations and
+expressions. MLF extends types and annotations with `forall (a >= T).`,
+`forall (a = T).`, `exists`, `bot`, impredicative and qualified type arguments,
+and `(x :: Annotation)` parameter signatures. The
+[formatter check](docs/shared-source/Formatter-Compatibility.md) covers named
+pure-Haskell `.emlf` modules with Ormolu 0.9.0.0.
+The `-- mlf:syntax mlf-haskell-v1` header is optional. The compiler rejects
+`legacy-emlf-v1`. The compiler's shared `.hs` files use
+[`shared-haskell-v1`](docs/shared-source/README.md#contract), a dual-host
+portability subset compiled by both GHC 9.14.1 and `emlf`.
 
 ## Install & Quickstart
 

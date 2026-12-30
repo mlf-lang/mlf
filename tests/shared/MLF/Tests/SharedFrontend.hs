@@ -6118,6 +6118,43 @@ module MLF.Tests.SharedFrontend where {
           (SForall Rigid "b" (STVar "x") (SForall Flexible "f" (SBottomKind (KArrow Star Star)) (STVar "a"))))) -> True;
         _ -> False
       });
+    check "Phase S3 MLF type/annotation extensions isolated from shared-haskell-v1"
+      (P.allowsMlfTypeExtensions MlfHaskellV1 &&
+       not (P.allowsMlfTypeExtensions SharedHaskellV1) &&
+       not (P.allowsMlfTypeExtensions MetadataSyntax) &&
+       P.isMlfReservedTypeWord MlfHaskellV1 "exists" &&
+       P.isMlfReservedTypeWord MlfHaskellV1 "bot" &&
+       not (P.isMlfReservedTypeWord SharedHaskellV1 "exists") &&
+       not (P.isMlfReservedTypeWord SharedHaskellV1 "bot") &&
+       all (\a -> isRight (P.parseAnnotationWithProfile MlfHaskellV1 a) &&
+                  isLeft (P.parseAnnotationWithProfile SharedHaskellV1 a))
+         ["forall (a >= Int). a -> a",
+          "forall (a = Int). a -> a",
+          "exists a. a -> (forall b. b -> b)",
+          "bot -> Int",
+          "[forall a. a -> a]",
+          "(forall a. a -> a, Int)",
+          "Box (forall a. a -> a)",
+          "forall a. Box (Eq a => a -> a)"] &&
+       (case P.parseAnnotationWithProfile SharedHaskellV1 "forall a. Box (Eq a => a -> a)" of {
+         Left msg -> recursiveContains "qualified type arguments are outside shared-haskell-v1" msg;
+         Right _ -> False
+       }) &&
+       (case P.parseAnnotationWithProfile SharedHaskellV1 "Box (forall a. a -> a)" of {
+         Left msg -> recursiveContains "impredicative type arguments are outside shared-haskell-v1" msg;
+         Right _ -> False
+       }) &&
+       all (\a -> isRight (P.parseAnnotationWithProfile MlfHaskellV1 a) &&
+                  isRight (P.parseAnnotationWithProfile SharedHaskellV1 a))
+         ["forall a. a -> a",
+          "forall (f :: * -> *) a. f a -> f a",
+          "forall a. Eq a => a -> a -> Bool"] &&
+       all (\e -> isRight (P.parseExprWithProfile MlfHaskellV1 "P.emlf" e) &&
+                  isLeft (P.parseExprWithProfile SharedHaskellV1 "P.hs" e))
+         ["\\(f :: forall a. a -> a) -> f f",
+          "\\((%%) :: Int -> Int -> Int) -> 1 %% 2",
+          "case 1 of { (x :: Int) -> x }"] &&
+       isRight (mlfParse "exists :: Int -> Int\nexists bot = bot\nmain = exists 42"));
     check "marked hs rejects MLF profile in both entry points"
       (isLeft (P.parseModule "M.hs" (mlfHeader ++ "module M where { main = 1 }")) &&
        isLeft (P.parseModuleWithProfile MlfHaskellV1 "M.hs" (mlfHeader ++ "1")) &&
