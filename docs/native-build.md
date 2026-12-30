@@ -1,9 +1,12 @@
-# Experimental Darwin arm64 object backend
+# Native object backend (mlf-ncg)
 
-LLVM remains the default. On Apple Silicon running macOS, a matching
-`emlf` and `mlfpkg` can select `mlf-ncg` to lower MLF code to Mach-O
-inside the compiler. This backend is experimental. Linux and Windows
-package and executable builds continue to use LLVM.
+LLVM remains the CLI default when `--backend` is omitted. A matching `emlf`
+and `mlfpkg` can select `--backend=mlf-ncg` to lower checked MLF code directly
+to native relocatable objects inside the compiler—Mach-O on macOS `arm64`,
+ELF on Linux `x86_64` and `arm64`, and PE/COFF on Windows `x86_64`—emitting
+per-function `"MSM1"` precise GC stack maps enabled by default at runtime
+(including Win64 SEH stack walking on Windows `x86_64`). LLVM remains
+available through `--backend=llvm` or per-crate mixed linking.
 
 ## Build a program
 
@@ -25,15 +28,17 @@ runtime compilation and the final link. Clang can still drive the system
 linker. Installed providers can be produced independently of the user
 program's backend. See [prepared installations](../tools/shared/prepared-build.md).
 
-To request the object alone, supply a program of type `IO ()`.
+To request the object alone, supply a program of type `IO ()` (and optionally
+`--target TRIPLE` for `arm64-apple-macos`, `aarch64-unknown-linux-gnu`,
+`x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-gnu`):
 
 ```sh
 emlf --emit-object --object "$work/main.o" examples/modules/Main.emlf
 ```
 
-This emits a Darwin arm64 relocatable object, including on a host without
-a Darwin linker. The executable build checks the host and target before
-publishing a program.
+This emits a relocatable object directly (defaulting to `arm64-apple-macos`
+when `--target` is omitted), including on a host without a target linker. The
+executable build checks the host and target before publishing a program.
 
 ## Compile and link separate crates
 
@@ -102,6 +107,7 @@ files. Use a fresh directory for each diagnostic run.
 
 Run [the package regression](../tests/direct-package/run.py) with
 `--emlf PATH --mlfpkg PATH --runner PATH` to check command provenance,
-mixed links, cache repair and source-free emission. On non-Darwin hosts
-it checks cross-emission, rejection of native package selection and the
-LLVM control.
+mixed links, cache repair and source-free emission. On supported hosts
+(macOS `arm64`, Linux `arm64`/`x86_64`, and Windows `x86_64`) it exercises
+direct and mixed builds; on unsupported hosts it checks cross-emission,
+rejection of native package selection and the LLVM control.
