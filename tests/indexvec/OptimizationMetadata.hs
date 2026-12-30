@@ -468,11 +468,7 @@ utf8Checks = do
           (case rGraphUpgradeBad of Left e -> hasSub "unexpected ;" e; Right _ -> False)
         _ <- Manifest.readModuleFromGraphWithMode Manifest.ManifestFullSyntax hdrGraph "" "modepkg" (H.literal goodPath)
         -- Shared LoadCache: HeaderOnly hit must upgrade on FullSyntax request for both readModule and validateSourceSyntax.
-        mSlot <- P.stToIO (P.newSTArray 1 M.empty)
-        sSlot <- P.stToIO (P.newSTArray 1 M.empty)
-        mfSlot <- P.stToIO (P.newSTArray 1 M.empty)
-        bSlot <- P.stToIO (P.newSTArray 1 M.empty)
-        let sharedCache = T.Just (Manifest.LoadCache Manifest.ManifestHeaderOnly mSlot sSlot mfSlot bSlot)
+        sharedCache <- T.Just <$> Manifest.newLoadCache Manifest.ManifestHeaderOnly
         _ <- Manifest.readModuleCachedWithMode Manifest.ManifestHeaderOnly sharedCache "" "modepkg" (H.literal brokenBodyPath)
         rCacheUpgradeMod <- tryFatal (Manifest.readModuleCachedWithMode Manifest.ManifestFullSyntax sharedCache "" "modepkg" (H.literal brokenBodyPath))
         need "readModuleCachedWithMode FullSyntax must reject HeaderOnly-cached BrokenBody"

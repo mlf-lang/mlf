@@ -122,24 +122,25 @@ data Builder
       (STArray IOWorld SessionAnchors)
       Bool
       Artifact.PlanPrelude
+      (STArray IOWorld (Map String M.PreparedSource))
 
 config :: Builder -> J.Json
 config b =
   case b of
     Builder _ c _ _ _ -> c
-    ActiveBuilder _ c _ _ _ _ _ _ _ _ _ -> c
+    ActiveBuilder _ c _ _ _ _ _ _ _ _ _ _ -> c
 
 graph :: Builder -> M.PackageGraph
 graph b =
   case b of
     Builder g _ _ _ _ -> g
-    ActiveBuilder g _ _ _ _ _ _ _ _ _ _ -> g
+    ActiveBuilder g _ _ _ _ _ _ _ _ _ _ _ -> g
 
 directory :: Builder -> String
 directory b =
   case b of
     Builder _ _ d _ _ -> d
-    ActiveBuilder _ _ d _ _ _ _ _ _ _ _ -> d
+    ActiveBuilder _ _ d _ _ _ _ _ _ _ _ _ -> d
 
 cacheDirectory :: Builder -> String
 cacheDirectory b = J.getText "cache-dir" (directory b ++ "/cache") (config b)
@@ -148,49 +149,55 @@ tools :: Builder -> J.Json
 tools b =
   case b of
     Builder _ _ _ t _ -> t
-    ActiveBuilder _ _ _ t _ _ _ _ _ _ _ -> t
+    ActiveBuilder _ _ _ t _ _ _ _ _ _ _ _ -> t
 
 initial :: Builder -> J.Json
 initial b =
   case b of
     Builder _ _ _ _ s -> s
-    ActiveBuilder _ _ _ _ s _ _ _ _ _ _ -> s
+    ActiveBuilder _ _ _ _ s _ _ _ _ _ _ _ -> s
 
 reportSlot :: Builder -> Maybe (STArray IOWorld ReportBuffer)
 reportSlot b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ slot _ _ _ _ _ -> Just slot
+    ActiveBuilder _ _ _ _ _ slot _ _ _ _ _ _ -> Just slot
 
 cacheSlot :: Builder -> Maybe (STArray IOWorld (Maybe ScheduleCache))
 cacheSlot b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ slot _ _ _ _ -> Just slot
+    ActiveBuilder _ _ _ _ _ _ slot _ _ _ _ _ -> Just slot
 
 compilerHook :: Builder -> Maybe CompilerHook
 compilerHook b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ hook _ _ _ -> hook
+    ActiveBuilder _ _ _ _ _ _ _ hook _ _ _ _ -> hook
 
 anchorSlot :: Builder -> Maybe (STArray IOWorld SessionAnchors)
 anchorSlot b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ _ slot _ _ -> Just slot
+    ActiveBuilder _ _ _ _ _ _ _ _ slot _ _ _ -> Just slot
 
 pinnedSiblingRuntimeLibs :: Builder -> Maybe Bool
 pinnedSiblingRuntimeLibs b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ _ _ pinned _ -> Just pinned
+    ActiveBuilder _ _ _ _ _ _ _ _ _ pinned _ _ -> Just pinned
 
 interfacePrelude :: Builder -> Maybe Artifact.PlanPrelude
 interfacePrelude b =
   case b of
     Builder _ _ _ _ _ -> Nothing
-    ActiveBuilder _ _ _ _ _ _ _ _ _ _ prelude -> Just prelude
+    ActiveBuilder _ _ _ _ _ _ _ _ _ _ prelude _ -> Just prelude
+
+preparedSlot :: Builder -> Maybe (STArray IOWorld (Map String M.PreparedSource))
+preparedSlot b =
+  case b of
+    Builder _ _ _ _ _ -> Nothing
+    ActiveBuilder _ _ _ _ _ _ _ _ _ _ _ slot -> Just slot
 
 ensureInterfacePrelude :: Builder -> IO Artifact.PlanPrelude
 ensureInterfacePrelude b =
@@ -219,12 +226,13 @@ recordPublicationAnchor b pub =
 withCompilerHook :: Builder -> CompilerHook -> IO Builder
 withCompilerHook b hook =
   case b of
-    ActiveBuilder g c d t s rSlot cSlot _ aSlot pinned prelude ->
-      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned prelude)
+    ActiveBuilder g c d t s rSlot cSlot _ aSlot pinned prelude pSlot ->
+      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned prelude pSlot)
     Builder g c d t s -> do
       rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
       cSlot <- stToIO (newSTArray 1 Nothing)
       aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+      pSlot <- stToIO (newSTArray 1 (M.packagePreparedSources g))
       prelude <- Artifact.newPlanPrelude
       let compPath =
             if J.has "compiler" t
@@ -234,7 +242,7 @@ withCompilerHook b hook =
         if eqString compPath ""
           then ioReturn False
           else fileExists (O.join (O.join (O.parent (O.parent compPath)) "lib/mlf-runtime") RuntimeLibs.manifestName)
-      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned prelude)
+      ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook) aSlot pinned prelude pSlot)
 
 supportsUnifiedDagSession :: Builder -> Bool
 supportsUnifiedDagSession b = J.getBool "compiler-unified-dag-session" False (tools b)
@@ -257,7 +265,7 @@ compiler :: Builder -> String
 compiler b = J.getText "path" "" (J.get "compiler" (tools b))
 
 clang :: Builder -> String
-clang b = J.getText "path" "" (J.get "clang" (tools b))
+clang b = J.getText "path" "" (J.getObject "clang" (tools b))
 
 reportPath :: Builder -> String
 reportPath b = (directory b ++ "/build-report.json")
@@ -1279,10 +1287,11 @@ create g options buildDirectory =
     rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
     cSlot <- stToIO (newSTArray 1 Nothing)
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+    pSlot <- stToIO (newSTArray 1 (M.packagePreparedSources g))
     prelude <- Artifact.newPlanPrelude
     let siblingLibs = O.join (O.parent (O.parent (J.getText "path" "" (J.get "compiler" toolchain)))) "lib/mlf-runtime"
     pinned <- fileExists (O.join siblingLibs RuntimeLibs.manifestName)
-    let b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot Nothing aSlot pinned prelude
+    let b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot Nothing aSlot pinned prelude pSlot
     J.write
       (reportPath b)
       ( J.set
@@ -1319,9 +1328,10 @@ isolate b path =
     rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
     cSlot <- stToIO (newSTArray 1 Nothing)
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+    pSlot <- stToIO (newSTArray 1 (M.packagePreparedSources (graph b)))
     pinned <- hasSiblingRuntimeLibs b
     prelude <- ensureInterfacePrelude b
-    let worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude
+    let worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude pSlot
     J.write (reportPath worker) initialWorkerReport
     ioReturn worker
 
@@ -1331,9 +1341,10 @@ isolateBuffered b path =
     rSlot <- stToIO (newSTArray 1 (ReportBuffer True (Just initialWorkerReport)))
     cSlot <- stToIO (newSTArray 1 (Just emptyScheduleCache))
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+    pSlot <- stToIO (newSTArray 1 (M.packagePreparedSources (graph b)))
     pinned <- hasSiblingRuntimeLibs b
     prelude <- ensureInterfacePrelude b
-    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude)
+    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude pSlot)
 
 isolateWithCache :: Builder -> String -> IO Builder
 isolateWithCache b path =
@@ -1344,9 +1355,13 @@ isolateWithCache b path =
         Just shared -> ioReturn shared
         Nothing -> stToIO (newSTArray 1 (Just emptyScheduleCache))
     aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+    pSlot <-
+      case preparedSlot b of
+        Just shared -> ioReturn shared
+        Nothing -> stToIO (newSTArray 1 (M.packagePreparedSources (graph b)))
     pinned <- hasSiblingRuntimeLibs b
     prelude <- ensureInterfacePrelude b
-    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot (compilerHook b) aSlot pinned prelude)
+    ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot (compilerHook b) aSlot pinned prelude pSlot)
 
 reportKeys :: [String]
 reportKeys =
@@ -3122,7 +3137,70 @@ prepareCrateSource b profile path =
     then do
       (hash, syntax) <- cachedSourceMeta b path
       ioReturn (M.PreparedSource hash syntax False "" False [] hash "")
-    else M.prepareSourceForProfile (clang b) profile path
+    else case preparedSlot b of
+      Nothing -> M.prepareSourceForProfile (clang b) profile path
+      Just slot -> do
+        let isHs = Lexer.sourceHasSuffix path ".hs"
+            clangJson = J.getObject "clang" (tools b)
+            clangPath = J.getText "path" "" clangJson
+            clangSha = J.getText "sha256" "" clangJson
+            hasClang = S.not (eqString clangPath "" || eqString clangSha "")
+            computeFresh canonPath envPairs = do
+              let expectedClang = if hasClang then Just (M.ClangIdentity clangPath clangSha) else Nothing
+              prep <- M.prepareSourceForProfileWithExpected expectedClang (clang b) profile path
+              let actualRaw = M.preparedRawDigest prep
+              after <- stToIO (readSTArray slot 0)
+              if M.preparedUsesCpp prep
+                then
+                  if hasClang
+                    then do
+                      let key =
+                            M.preparedSourceCacheKey
+                              canonPath
+                              isHs
+                              actualRaw
+                              profile
+                              (M.WithCppKey (M.ClangIdentity clangPath clangSha) envPairs)
+                      stToIO (writeSTArray slot 0 (Map.insert compareString key prep after))
+                    else ioReturn ()
+                else do
+                  let key = M.preparedSourceCacheKey canonPath isHs actualRaw profile M.NoCppKey
+                  stToIO (writeSTArray slot 0 (Map.insert compareString key prep after))
+              ioReturn prep
+        canonPath <- M.canonicalSourcePath path
+        rawDigest <- fileDigest canonPath
+        saved <- stToIO (readSTArray slot 0)
+        let noCppKey = M.preparedSourceCacheKey canonPath isHs rawDigest profile M.NoCppKey
+        case Map.lookup compareString noCppKey saved of
+          Just prep ->
+            if S.not (M.preparedUsesCpp prep) && eqString (M.preparedRawDigest prep) rawDigest
+              then ioReturn prep
+              else do
+                envPairs <- M.readCppEnv
+                computeFresh canonPath envPairs
+          Nothing -> do
+            envPairs <- M.readCppEnv
+            if hasClang
+              then
+                let cppKey =
+                      M.preparedSourceCacheKey
+                        canonPath
+                        isHs
+                        rawDigest
+                        profile
+                        (M.WithCppKey (M.ClangIdentity clangPath clangSha) envPairs)
+                 in case Map.lookup compareString cppKey saved of
+                      Just prep ->
+                        if M.preparedUsesCpp prep && eqString (M.preparedRawDigest prep) rawDigest
+                          then do
+                            M.ClangIdentity liveClangPath liveClangSha <- M.resolveClangIdentity clangPath
+                            O.require
+                              (eqString liveClangPath clangPath && eqString liveClangSha clangSha)
+                              ("clang changed during build/test: " ++ clangPath)
+                            ioReturn prep
+                          else computeFresh canonPath envPairs
+                      Nothing -> computeFresh canonPath envPairs
+              else computeFresh canonPath envPairs
 
 preparedSourcePath :: String -> M.Module -> M.PreparedSource -> String
 preparedSourcePath work m prep =
@@ -3606,11 +3684,35 @@ validateModuleCrate fresh witness identity names inputs disabled request invento
 checkModuleCrate ::
   Builder -> ModuleBuiltin -> M.Package -> Maybe J.Json -> String -> String ->
   [M.Module] -> [ModuleResult] -> Bool -> IO ModuleResult
-checkModuleCrate b builtin pkg target kind entry modules dependencies noPrelude = do
-  clearLocal b
-  protectLocal b False (checkLocalCrate b builtin pkg target kind entry modules dependencies noPrelude)
+checkModuleCrate = checkModuleCrateWithScope False
 
-checkLocalCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules dependencies noPrelude = do
+checkModuleCrateWithScope ::
+  Bool -> Builder -> ModuleBuiltin -> M.Package -> Maybe J.Json -> String -> String ->
+  [M.Module] -> [ModuleResult] -> Bool -> IO ModuleResult
+checkModuleCrateWithScope allowCanonicalLibraryScope b builtin pkg target kind entry modules dependencies noPrelude = do
+  clearLocal b
+  protectLocal b False (checkLocalCrate allowCanonicalLibraryScope b builtin pkg target kind entry modules dependencies noPrelude)
+
+localLibraryClosure :: M.PackageGraph -> M.Package -> Maybe [String]
+localLibraryClosure g start =
+  let startName = M.packageName start
+      go visited deps queue = case queue of
+        [] -> Just (S.sortBy compareString deps)
+        p : rest ->
+          let name = M.packageName p
+           in if Map.member compareString name visited
+                then go visited deps rest
+                else
+                  if M.isRelease p
+                    then Nothing
+                    else
+                      let nextVisited = Map.insert compareString name () visited
+                          nextDeps = if eqString name startName then deps else M.packagePath p : deps
+                          nextQueue = S.append (M.directPackages g p) rest
+                       in seq nextVisited (seq nextDeps (go nextVisited nextDeps nextQueue))
+   in go Map.empty [] [start]
+
+checkLocalCrate allowCanonicalLibraryScope b (ModuleBuiltin builtin witness) pkg target kind entry modules dependencies noPrelude = do
   let identity = M.crateIdentity pkg kind
       allowed = M.allowPreludeModule pkg kind
       inputsOf (ModuleResult _ rows _) = rows
@@ -3618,12 +3720,51 @@ checkLocalCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules 
       direct = S.map (\dir -> dir ++ "/unit.mlfci") locations
       supplies = S.nubBy (\x y -> eqString (modulePath x) (modulePath y)) (builtin : S.concatMap inputsOf dependencies)
       builtinPath = modulePath builtin
-      configKey = info [("compiler",J.get "compiler" (tools b)),("workspace",J.str (M.packagePath (M.rootPackage (graph b)))),
-                        ("package",J.str (M.packagePath pkg)),("identity",J.str identity),("entry",J.str entry),
-                        ("profile",J.str (M.sourceProfileCacheKey (M.crateSourceProfile (graph b) pkg target))),
-                        ("clang",J.get "clang" (tools b)),
-                        ("no-prelude",J.Boolean noPrelude)]
-  stable <- fingerprint b (if allowed then J.set "allow-prelude-module" (J.Boolean True) configKey else configKey)
+      eligibleLocalLibrary =
+        allowCanonicalLibraryScope
+          && S.not (M.isRelease pkg)
+          && S.not (installedMode (config b))
+          && S.isNothing target
+          && eqString kind "library"
+          && eqString entry ""
+      closureManifests =
+        if eligibleLocalLibrary
+          then localLibraryClosure (graph b) pkg
+          else Nothing
+  (useCanonicalLibraryScope, depManifests) <- case closureManifests of
+    Nothing -> ioReturn (False, [])
+    Just depPaths -> do
+      let allPaths = M.packagePath pkg : depPaths
+      canonPaths <- S.mapM canonicalPath allPaths
+      ioReturn (S.eqList eqString allPaths canonPaths, depPaths)
+  let scopeWorkspace =
+        if useCanonicalLibraryScope
+          then M.packagePath pkg
+          else M.packagePath (M.rootPackage (graph b))
+      baseConfigKey =
+        info
+          [ ("compiler", J.get "compiler" (tools b)),
+            ("workspace", J.str scopeWorkspace),
+            ("package", J.str (M.packagePath pkg)),
+            ("identity", J.str identity),
+            ("entry", J.str entry),
+            ("profile", J.str (M.sourceProfileCacheKey (M.crateSourceProfile (graph b) pkg target))),
+            ("clang", J.get "clang" (tools b)),
+            ("no-prelude", J.Boolean noPrelude)
+          ]
+      versionedConfigKey =
+        if useCanonicalLibraryScope
+          then
+            J.set
+              "scope-version"
+              (J.str "local-library-v2")
+              (J.set "dependency-manifests" (J.stringArray depManifests) baseConfigKey)
+          else baseConfigKey
+      configKey =
+        if allowed
+          then J.set "allow-prelude-module" (J.Boolean True) versionedConfigKey
+          else versionedConfigKey
+  stable <- fingerprint b configKey
   let path = cacheDirectory b ++ ("/.module-state/" ++ stable)
       keyLock = cacheDirectory b ++ ("/.locks/modules-" ++ stable)
       prefix = path ++ "/unit"
@@ -5089,9 +5230,10 @@ freshCheckBuilder b = do
   rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing))
   cSlot <- stToIO (newSTArray 1 (Just emptyScheduleCache))
   aSlot <- stToIO (newSTArray 1 emptySessionAnchors)
+  pSlot <- stToIO (newSTArray 1 Map.empty)
   pinned <- hasSiblingRuntimeLibs b
   prelude <- ensureInterfacePrelude b
-  ioReturn (ActiveBuilder (graph b) (config b) (directory b) (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude)
+  ioReturn (ActiveBuilder (graph b) (config b) (directory b) (tools b) (initial b) rSlot cSlot Nothing aSlot pinned prelude pSlot)
 
 deriveNativeLibraryInputs :: Builder -> String -> IO (J.Json, J.Json, J.Json, J.Json)
 deriveNativeLibraryInputs b metadata = do

@@ -4,6 +4,7 @@ import MLF.Primitive
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
+import qualified Bootstrap.Map as Map
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.OutputTransaction as OutputTransaction
@@ -1021,7 +1022,26 @@ guestHsCppCases parent = do
      ])
  writeFile (bigVerDir ++ "/app/Main.hs") "{-# LANGUAGE CPP #-}\nmodule Main where\nmain = printInt 1\n"
  let bigVerCtx = Context bigVerDir (manager parent) (compiler parent) (bigVerDir ++ "/build") (windows parent)
+ let missingClang = bigVerDir ++ "/no-such-mlf-clang"
  expect bigVerCtx ["plan"] False "CPP MIN_VERSION component exceeds supported 9-digit range"
+ -- First-error precedence (#653 Phase 1): invalid CPP MIN_VERSION must win before #include and before clang lookup.
+ writeFile (bigVerDir ++ "/app/Main.hs") "{-# LANGUAGE CPP #-}\n#include \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ expect bigVerCtx ["plan"] False "CPP MIN_VERSION component exceeds supported 9-digit range"
+ writeFile (bigVerDir ++ "/app/Main.hs") "{-# LANGUAGE CPP #-}\nmodule Main where\nmain = printInt 1\n"
+ expect bigVerCtx ["--clang", missingClang, "plan"] False "CPP MIN_VERSION component exceeds supported 9-digit range"
+ -- Laziness control: non-CPP source with oversized dep version and missing clang still succeeds.
+ writeFile (bigVerDir ++ "/app/Main.hs") "module Main where\nmain = printInt 1\n"
+ expect bigVerCtx ["--clang", missingClang, "plan"] True ""
+ -- Precedence control: valid defines + forbidden #include + missing clang must report #include before missing clang.
+ J.write (bigVerDir ++ "/huge-dep/mlf-package.json")
+   (obj
+     [ field "format" (J.num 1)
+     , field "name" (text "huge-dep")
+     , field "version" (text "1.2.3")
+     , field "library" (obj [field "modules" (obj [field "Huge" (text "Huge.emlf")])])
+     ])
+ writeFile (bigVerDir ++ "/app/Main.hs") "{-# LANGUAGE CPP #-}\n#include \"local.h\"\nmodule Main where\nmain = printInt 1\n"
+ expect bigVerCtx ["--clang", missingClang, "plan"] False "CPP include directives are not allowed"
  -- 7. Negative profile, pragma, and cpp-defines validation cases (shared-haskell-v1 stays 100% strict).
  let negDir = directory ++ "/neg"
  O.mkdir (negDir ++ "/app")
@@ -1202,6 +1222,116 @@ guestHsCppCases parent = do
  -- Oversized >9-digit component inside a 4-part PVP dependency version still fails closed.
  writePvpDep "1.2.1000000000.0"
  expect pvpCtx ["plan"] False "CPP MIN_VERSION component exceeds supported 9-digit range"
+ -- 9. Pure key-differentiation unit checks for single-Builder PreparedSource cache keys (#653 Phase 1).
+ let pH2010 = M.makeSourceProfile "haskell2010" [("dep", "1.0.0")] (obj [field "cpp-defines" (obj [field "A" (text "1")])]) Nothing
+ let pMlf = M.makeSourceProfile "mlf-haskell-v1" [("dep", "1.0.0")] (obj [field "cpp-defines" (obj [field "A" (text "1")])]) Nothing
+ let pDef2 = M.makeSourceProfile "haskell2010" [("dep", "1.0.0")] (obj [field "cpp-defines" (obj [field "A" (text "2")])]) Nothing
+ let pVer2 = M.makeSourceProfile "haskell2010" [("dep", "2.0.0")] (obj [field "cpp-defines" (obj [field "A" (text "1")])]) Nothing
+ let cc1 = M.ClangIdentity "/usr/bin/clang" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ let cc2 = M.ClangIdentity "/usr/bin/clang" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+ let env1 = [("SDKROOT", ""), ("CPATH", "")]
+ let env2 = [("SDKROOT", "/sdk"), ("CPATH", "")]
+ let raw1 = "1111111111111111111111111111111111111111111111111111111111111111"
+ let raw2 = "2222222222222222222222222222222222222222222222222222222222222222"
+ let kBase = M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pH2010 (M.WithCppKey cc1 env1)
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/B.hs" True raw1 pH2010 (M.WithCppKey cc1 env1)))) "PreparedSource key ignored canonical path"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" False raw1 pH2010 (M.WithCppKey cc1 env1)))) "PreparedSource key ignored .hs suffix flag"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw2 pH2010 (M.WithCppKey cc1 env1)))) "PreparedSource key ignored raw digest"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pMlf (M.WithCppKey cc1 env1)))) "PreparedSource key ignored source profile"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pDef2 (M.WithCppKey cc1 env1)))) "PreparedSource key ignored cpp-defines"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pVer2 (M.WithCppKey cc1 env1)))) "PreparedSource key ignored dependency version"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pH2010 M.NoCppKey))) "PreparedSource key conflated NoCppKey and WithCppKey"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pH2010 (M.WithCppKey cc2 env1)))) "PreparedSource key ignored clang digest"
+ H.assert (S.not (eqString kBase (M.preparedSourceCacheKey "/tmp/A.hs" True raw1 pH2010 (M.WithCppKey cc1 env2)))) "PreparedSource key ignored CPP environment"
+ -- 10. Deterministic single-process A->B->A clang identity replay & drift fail-closed checks (POSIX).
+ if S.not (windows parent)
+   then do
+     let abaDir = directory ++ "/clang-aba"
+     O.mkdir abaDir
+     let fileA = abaDir ++ "/A.hs"
+     let fileB = abaDir ++ "/B.hs"
+     let fileC = abaDir ++ "/C.hs"
+     let toolPath = abaDir ++ "/fake-clang.sh"
+     let toolA = "#!/bin/sh\n# tool-A\nfor a in \"$@\"; do :; done\nprintf 'module Val where\\nval = 10\\n'\n"
+     let toolB = "#!/bin/sh\n# tool-B\nfor a in \"$@\"; do :; done\nprintf 'module Val where\\nval = 999\\n'\n"
+     writeFile fileA "{-# LANGUAGE CPP #-}\nmodule Val where\nval = FOO_VAL\n"
+     writeFile fileB "{-# LANGUAGE CPP #-}\nmodule Val where\nval = FOO_VAL + 0\n"
+     writeFile fileC "{-# LANGUAGE CPP #-}\nmodule Val where\nval = FOO_VAL + 1\n"
+     writeFile toolPath toolA
+     O.run "" ["/bin/chmod", "755", toolPath]
+     cidA <- M.resolveClangIdentity toolPath
+     let toolPathCanon = case cidA of { M.ClangIdentity p _ -> p }
+     let shaA = case cidA of { M.ClangIdentity _ h -> h }
+     cache <- M.newLoadCache M.ManifestHeaderOnly
+     let abaProf = M.makeSourceProfile "haskell2010" [] (obj [field "cpp-defines" (obj [field "FOO_VAL" (text "10")])]) Nothing
+     dA1 <- M.prepareSourceDetailedCached (Just cache) toolPath abaProf fileA
+     let prepA1 = case dA1 of { M.PreparedDetails p _ _ _ -> p }
+     H.assert (H.contains "val = 10" (M.preparedStagedText prepA1)) "A->B->A step 1 expected tool A output"
+     writeFile toolPath toolB
+     O.run "" ["/bin/chmod", "755", toolPath]
+     dB1 <- M.prepareSourceDetailedCached (Just cache) toolPath abaProf fileB
+     let prepB1 = case dB1 of { M.PreparedDetails p _ _ _ -> p }
+     H.assert (H.contains "val = 999" (M.preparedStagedText prepB1)) "A->B->A step 2 expected tool B output"
+     writeFile toolPath toolA
+     O.run "" ["/bin/chmod", "755", toolPath]
+     cidRestored <- M.resolveClangIdentity toolPath
+     let restoredPath = case cidRestored of { M.ClangIdentity p _ -> p }
+     let shaRestored = case cidRestored of { M.ClangIdentity _ h -> h }
+     H.assert (eqString toolPathCanon restoredPath && eqString shaA shaRestored) "A->B->A step 3 failed to restore tool A identity"
+     savedPrep <- M.loadCachePreparedSources cache
+     let abaPkg = M.Package (abaDir ++ "/mlf-package.json") (obj [field "name" (text "aba"), field "version" (text "0.1.0")]) []
+     let abaGraph = M.buildPackageGraphWithCache M.ManifestHeaderOnly "aba" [abaPkg] [] Map.empty Map.empty Map.empty savedPrep
+     let abaTools = obj [field "clang" (obj [field "path" (text toolPathCanon), field "sha256" (text shaA)])]
+     abaBuilder <- B.isolate (B.Builder abaGraph J.empty (abaDir ++ "/build") abaTools J.empty) (abaDir ++ "/build")
+     prepA2 <- B.prepareCrateSource abaBuilder abaProf fileA
+     H.assert (H.contains "val = 10" (M.preparedStagedText prepA2)) "A->B->A Builder hit for file A lost tool A output"
+     prepB2 <- B.prepareCrateSource abaBuilder abaProf fileB
+     H.assert (H.contains "val = 10" (M.preparedStagedText prepB2) && S.not (H.contains "999" (M.preparedStagedText prepB2))) "A->B->A Builder reused tool B output under tool A key"
+     -- Stable symlink alias resolving to the same canonical path P and digest h succeeds.
+     let aliasPath = abaDir ++ "/alias-clang.sh"
+     O.run "" ["/bin/ln", "-sf", toolPathCanon, aliasPath]
+     prepAlias <- M.prepareSourceForProfileWithExpected (Just (M.ClangIdentity toolPathCanon shaA)) aliasPath abaProf fileC
+     H.assert (H.contains "val = 10" (M.preparedStagedText prepAlias)) "stable symlink alias to canonical P failed expected ClangIdentity check"
+     -- Same-bytes wrapper Q in another directory: replacing recorded P with a symlink to Q must fail closed on both hit (A.hs) and miss (C.hs).
+     let altDir = abaDir ++ "/alt-dir"
+     O.mkdir altDir
+     let toolQ = altDir ++ "/fake-clang.sh"
+     writeFile toolQ toolA
+     O.run "" ["/bin/chmod", "755", toolQ]
+     cidQ <- M.resolveClangIdentity toolQ
+     let toolQCanon = case cidQ of { M.ClangIdentity p _ -> p }
+     let shaQ = case cidQ of { M.ClangIdentity _ h -> h }
+     H.assert (eqString shaA shaQ && S.not (eqString toolPathCanon toolQCanon)) "same-bytes Q setup failed"
+     O.remove toolPath
+     O.run "" ["/bin/ln", "-s", toolQCanon, toolPath]
+     hitPathDrift <- O.catchAnyFatal (B.prepareCrateSource abaBuilder abaProf fileA)
+     case hitPathDrift of
+       Left (O.FatalError msg) -> H.assert (H.contains "clang changed during build/test" msg) ("unexpected same-bytes hit path drift diagnostic: " ++ msg)
+       _ -> H.fail "Builder hit path accepted same-bytes symlink P->Q"
+     missPathDrift <- O.catchAnyFatal (B.prepareCrateSource abaBuilder abaProf fileC)
+     case missPathDrift of
+       Left (O.FatalError msg) -> H.assert (H.contains "clang changed during build/test" msg) ("unexpected same-bytes miss path drift diagnostic: " ++ msg)
+       _ -> H.fail "Builder miss path accepted same-bytes symlink P->Q"
+     -- Different-bytes digest drift on regular file P also fails closed on both hit and miss.
+     O.remove toolPath
+     writeFile toolPath toolB
+     O.run "" ["/bin/chmod", "755", toolPath]
+     hitDrift <- O.catchAnyFatal (B.prepareCrateSource abaBuilder abaProf fileA)
+     case hitDrift of
+       Left (O.FatalError msg) -> H.assert (H.contains "clang changed during build/test" msg) ("unexpected hit drift diagnostic: " ++ msg)
+       _ -> H.fail "A->B->A Builder hit path accepted drifted clang"
+     missDrift <- O.catchAnyFatal (B.prepareCrateSource abaBuilder abaProf fileC)
+     case missDrift of
+       Left (O.FatalError msg) -> H.assert (H.contains "clang changed during build/test" msg) ("unexpected miss drift diagnostic: " ++ msg)
+       _ -> H.fail "A->B->A Builder miss path accepted drifted clang"
+     -- Empty-tools synthetic Builder cold-read on a non-CPP guest source succeeds without panicking.
+     let plainHs = abaDir ++ "/Plain.hs"
+     writeFile plainHs "module Plain where\nplainVal :: Int\nplainVal = 42\n"
+     let emptyGraph = M.buildPackageGraph "empty-tools" [abaPkg] []
+     emptyBuilder <- B.isolate (B.Builder emptyGraph J.empty (abaDir ++ "/build-empty") J.empty J.empty) (abaDir ++ "/build-empty")
+     prepPlain <- B.prepareCrateSource emptyBuilder abaProf plainHs
+     H.assert (S.not (M.preparedUsesCpp prepPlain)) "empty-tools non-CPP cold read unexpectedly marked CPP"
+   else return ()
  assertNoLeakedCppTmp "after negative validation checks"
  restoreTmp
 checkManifestDrift :: String -> String -> String -> IO ()

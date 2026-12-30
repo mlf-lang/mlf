@@ -323,6 +323,527 @@ def exercise_module_checks(run, emlf, manager, clang, work, env):
     require(before and generations() == before and all(r["status"] == "disabled" for r in off), off)
 
 
+def exercise_cross_manifest_module_checks(run, emlf, manager, clang, work, env):
+    root = work / "cross-manifest-checks"
+    root.mkdir(parents=True, exist_ok=True)
+    base_dir = root / "shared-base"
+    consumer_dir = root / "consumer"
+    cache = root / "shared-cache"
+    cache_rev = root / "shared-cache-rev"
+
+    def write_base_manifest(syntax="haskell2010", base_val="10"):
+        base_dir.mkdir(parents=True, exist_ok=True)
+        path = base_dir / "mlf-package.json"
+        doc = {
+            "format": 1,
+            "name": "shared-base",
+            "version": "0.1.0",
+            "source-syntax": syntax,
+            "cpp-defines": {"BASE_VAL": base_val},
+            "library": {"modules": {"BaseOne": "BaseOne.hs", "BaseTwo": "BaseTwo.emlf"}},
+        }
+        path.write_text(json.dumps(doc) + "\n")
+        return path
+
+    base_spec = write_base_manifest()
+    base_one = base_dir / "BaseOne.hs"
+    base_two = base_dir / "BaseTwo.emlf"
+    base_one.write_text("{-# LANGUAGE CPP #-}\nmodule BaseOne (baseVal) where\nbaseVal :: Int\nbaseVal = BASE_VAL\n")
+    orig_base_two = "module BaseTwo (baseTwo) where\nimport BaseOne (baseVal)\nbaseTwo :: Int\nbaseTwo = baseVal + 5\n"
+    base_two.write_text(orig_base_two)
+
+    consumer_spec = manifest(
+        consumer_dir,
+        "consumer",
+        dependencies={"shared-base": {"path": "../shared-base"}},
+        library={"modules": {"UseBase": "UseBase.emlf"}},
+        executables={"demo": {"main": "Main.emlf"}},
+    )
+    (consumer_dir / "UseBase.emlf").write_text("module UseBase (useIt) where\nimport BaseTwo (baseTwo)\nuseIt :: Int\nuseIt = baseTwo + 1\n")
+    (consumer_dir / "Main.emlf").write_text("module Main where\nimport UseBase (useIt)\nmain = printInt useIt\n")
+
+    store = root / "checked-store"
+    store.mkdir(mode=0o700)
+    managed_env = dict(env, MLF_CHECKED_STORE=store.resolve().as_posix(), MLF_INCREMENTAL="1")
+    plain_env = dict(env)
+    plain_env.pop("MLF_CHECKED_STORE", None)
+
+    def run_check(label, spec, cache_dir, target=None, comp=None, cc=None, managed=True):
+        bdir = root / ("check-" + label)
+        cmd = [
+            manager,
+            "--compiler",
+            comp or emlf,
+            "--manifest",
+            spec,
+            "--runtime",
+            env["MLF_RUNTIME"],
+            "--clang",
+            cc or clang,
+            "--cache-dir",
+            cache_dir,
+            "--build-dir",
+            bdir,
+            "check",
+        ]
+        if target:
+            cmd.extend(["--target", target])
+        run(*cmd, env_override=managed_env if managed else plain_env)
+        rep = json.loads((bdir / "build-report.json").read_bytes())
+        require(rep["complete"], (label, rep))
+        return rep
+
+    def crate_row(rep, crate_id):
+        matches = [r for r in rep["module_checks"] if r["crate"] == crate_id]
+        require(len(matches) == 1, (crate_id, rep["module_checks"]))
+        return matches[0]
+
+    def scope_of(row):
+        stamp = json.loads((Path(row["artifact"]) / "artifact.json").read_bytes())
+        return stamp["inputs"]["module_request"]["scope"]
+
+    base_id = "shared-base/0.1.0/library"
+
+    # 1. Forward reuse: check shared-base standalone, then check consumer depending on shared-base.
+    rep_base = run_check("fwd-base", base_spec, cache)
+    row_base = crate_row(rep_base, base_id)
+    require(row_base["status"] == "compiled" and row_base["report"]["reason"] == "no-exact-generation", row_base)
+    base_art = Path(row_base["artifact"])
+    base_scope = scope_of(row_base)
+    ci_sha = sha(base_art / "unit.mlfci")
+    co_sha = sha(base_art / "unit.mlfco")
+
+    rep_cons = run_check("fwd-consumer", consumer_spec, cache, target="demo")
+    row_cons_base = crate_row(rep_cons, base_id)
+    require(row_cons_base["status"] == "outer-hit" and "report" not in row_cons_base, row_cons_base)
+    require(same_path(row_cons_base["artifact"], base_art), (row_cons_base, base_art))
+    require(sha(Path(row_cons_base["artifact"]) / "unit.mlfci") == ci_sha, row_cons_base)
+    require(sha(Path(row_cons_base["artifact"]) / "unit.mlfco") == co_sha, row_cons_base)
+    # Only consumer library + consumer target should invoke checked-modules; shared-base must not re-run emlf.
+    emit_cmds = [c for c in rep_cons["commands"] if "checked-modules" in c.get("argv", [])]
+    require(len(emit_cmds) == 2, emit_cmds)
+    require(all(base_scope not in " ".join(c.get("argv", [])) for c in emit_cmds), (base_scope, emit_cmds))
+
+    # 2. Reverse reuse (plain default mode without MLF_CHECKED_STORE): check consumer first, then shared-base standalone.
+    rep_rev_cons = run_check("rev-consumer", consumer_spec, cache_rev, target="demo", managed=False)
+    row_rev_base = crate_row(rep_rev_cons, base_id)
+    require(row_rev_base["status"] == "compiled" and row_rev_base["report"]["reason"] == "unmanaged", row_rev_base)
+    rev_art = Path(row_rev_base["artifact"])
+    rev_ci, rev_co = sha(rev_art / "unit.mlfci"), sha(rev_art / "unit.mlfco")
+
+    rep_rev_only = run_check("rev-base", base_spec, cache_rev, managed=False)
+    row_rev_only = crate_row(rep_rev_only, base_id)
+    require(row_rev_only["status"] == "outer-hit" and "report" not in row_rev_only, row_rev_only)
+    require(same_path(row_rev_only["artifact"], rev_art), (row_rev_only, rev_art))
+    require(sha(Path(row_rev_only["artifact"]) / "unit.mlfci") == rev_ci, row_rev_only)
+    require(sha(Path(row_rev_only["artifact"]) / "unit.mlfco") == rev_co, row_rev_only)
+    require(not [c for c in rep_rev_only["commands"] if "checked-modules" in c.get("argv", [])], rep_rev_only)
+
+    # 3. Symlink path alias converges canonically; distinct directory copy isolates cleanly.
+    if os.name == "posix":
+        alias_link = root / "alias-base"
+        alias_link.symlink_to(base_dir)
+        alias_cons_dir = root / "alias-consumer"
+        alias_cons_spec = manifest(
+            alias_cons_dir,
+            "alias-consumer",
+            dependencies={"shared-base": {"path": "../alias-base"}},
+            library={"modules": {"UseAlias": "UseAlias.emlf"}},
+        )
+        (alias_cons_dir / "UseAlias.emlf").write_text("module UseAlias (u) where\nimport BaseTwo (baseTwo)\nu :: Int\nu = baseTwo\n")
+        rep_alias = run_check("alias-consumer", alias_cons_spec, cache)
+        row_alias = crate_row(rep_alias, base_id)
+        require(row_alias["status"] == "outer-hit" and same_path(row_alias["artifact"], base_art), row_alias)
+
+    copy_base_dir = root / "copy-base"
+    shutil.copytree(base_dir, copy_base_dir)
+    copy_cons_dir = root / "copy-consumer"
+    copy_cons_spec = manifest(
+        copy_cons_dir,
+        "copy-consumer",
+        dependencies={"shared-base": {"path": "../copy-base"}},
+        library={"modules": {"UseCopy": "UseCopy.emlf"}},
+    )
+    (copy_cons_dir / "UseCopy.emlf").write_text("module UseCopy (u) where\nimport BaseTwo (baseTwo)\nu :: Int\nu = baseTwo\n")
+    rep_copy = run_check("copy-consumer", copy_cons_spec, cache)
+    row_copy = crate_row(rep_copy, base_id)
+    require(row_copy["status"] == "compiled" and not same_path(row_copy["artifact"], base_art), row_copy)
+    require(scope_of(row_copy) != base_scope, (scope_of(row_copy), base_scope))
+
+    # 4. Negative invalidations: source edit, macro change, profile change, compiler change, clang change, tamper.
+    # 4a. Source edit -> incremental miss on shared-base.
+    base_two.write_text(orig_base_two.replace("+ 5", "+ 6"))
+    rep_src = run_check("neg-source", consumer_spec, cache, target="demo")
+    row_src = crate_row(rep_src, base_id)
+    require(row_src["status"] == "compiled" and row_src["report"]["reason"] == "partial", row_src)
+    actions = {m["module"]: m["action"] for m in row_src["report"]["modules"]}
+    require(actions == {"BaseOne": "reuse", "BaseTwo": "check"}, actions)
+    require(not same_path(row_src["artifact"], base_art), row_src)
+    base_two.write_text(orig_base_two)
+
+    # 4b. Macro change (cpp-defines) -> different scope & outer miss.
+    write_base_manifest(syntax="haskell2010", base_val="20")
+    rep_macro = run_check("neg-macro", consumer_spec, cache, target="demo")
+    row_macro = crate_row(rep_macro, base_id)
+    require(row_macro["status"] == "compiled" and scope_of(row_macro) != base_scope, row_macro)
+    require(not same_path(row_macro["artifact"], base_art), row_macro)
+
+    # 4c. Source profile change (haskell2010 -> mlf-haskell-v1) -> different scope & outer miss.
+    write_base_manifest(syntax="mlf-haskell-v1", base_val="10")
+    rep_prof = run_check("neg-profile", consumer_spec, cache, target="demo")
+    row_prof = crate_row(rep_prof, base_id)
+    require(row_prof["status"] == "compiled" and scope_of(row_prof) != base_scope, row_prof)
+    require(not same_path(row_prof["artifact"], base_art), row_prof)
+    write_base_manifest(syntax="haskell2010", base_val="10")
+
+    # 4d. Restoring original manifest hits original base_art again.
+    rep_restore = run_check("neg-restore", consumer_spec, cache, target="demo")
+    row_restore = crate_row(rep_restore, base_id)
+    require(row_restore["status"] == "outer-hit" and same_path(row_restore["artifact"], base_art), row_restore)
+
+    # 4e. Alternate compiler path -> different scope & outer miss.
+    alt_emlf = root / ("alt-emlf" + (".exe" if os.name == "nt" else ""))
+    shutil.copy2(emlf, alt_emlf)
+    rep_comp = run_check("neg-compiler", consumer_spec, cache, target="demo", comp=alt_emlf)
+    row_comp = crate_row(rep_comp, base_id)
+    require(row_comp["status"] == "compiled" and scope_of(row_comp) != base_scope, row_comp)
+    require(not same_path(row_comp["artifact"], base_art), row_comp)
+
+    # 4f. Alternate clang wrapper (POSIX) -> different scope & outer miss.
+    if os.name == "posix":
+        alt_clang = root / "alt-clang.sh"
+        alt_clang.write_text(f'#!/bin/sh\nexec "{clang}" "$@"\n')
+        alt_clang.chmod(0o755)
+        rep_cc = run_check("neg-clang", consumer_spec, cache, target="demo", cc=alt_clang)
+        row_cc = crate_row(rep_cc, base_id)
+        require(row_cc["status"] == "compiled" and scope_of(row_cc) != base_scope, row_cc)
+        require(not same_path(row_cc["artifact"], base_art), row_cc)
+
+    # 4g. Tampered unit.pin / missing unit.mlfco rejected and rebuilt.
+    (base_art / "unit.mlfco").unlink()
+    rep_missing_co = run_check("neg-missing-co", consumer_spec, cache, target="demo")
+    row_missing_co = crate_row(rep_missing_co, base_id)
+    require(row_missing_co["status"] == "compiled" and same_path(row_missing_co["artifact"], base_art), row_missing_co)
+    require((base_art / "unit.mlfco").is_file(), base_art)
+
+    # 5. Installed release isolation (P1-1): mlfpkg release DIR --link-mode installed must stay root-scoped
+    # and never reuse standalone mlfpkg check's local-library-v2 scope or share scope across release roots.
+    rel_cache = root / "release-isolation-cache"
+    rel_root = root / "release-isolation"
+    rel_root.mkdir(parents=True, exist_ok=True)
+    rel_hdr = "-- mlf:syntax mlf-haskell-v1\n"
+
+    def make_rel_lib(name, deps, expr):
+        d = rel_root / name
+        sp = manifest(
+            d,
+            name,
+            library={"modules": {name.capitalize(): name.capitalize() + ".emlf"}},
+            dependencies={dep: {"path": "../" + dep} for dep in deps},
+        )
+        imps = "".join(f"import qualified {dep.capitalize()}\n" for dep in deps)
+        (d / (name.capitalize() + ".emlf")).write_text(
+            rel_hdr + f"module {name.capitalize()} (v) where\n{imps}v :: Int\nv = {expr}\n"
+        )
+        return sp
+
+    rel_leaf = make_rel_lib("rleaf", [], "20")
+    make_rel_lib("rblue", ["rleaf"], "Rleaf.v + 1")
+    make_rel_lib("rgold", ["rleaf"], "Rleaf.v + 2")
+    rel_top1 = make_rel_lib("rtopa", ["rblue", "rgold"], "Rblue.v + Rgold.v")
+    rel_top2 = make_rel_lib("rtopb", ["rblue", "rgold"], "Rblue.v + Rgold.v + 1")
+
+    rep_leaf_check = run_check("rel-leaf-check", rel_leaf, rel_cache, managed=False)
+    row_leaf_check = crate_row(rep_leaf_check, "rleaf/0.1.0/library")
+    leaf_check_scope = scope_of(row_leaf_check)
+    leaf_check_art = Path(row_leaf_check["artifact"])
+
+    def run_installed_release(label, spec):
+        bdir = rel_root / ("build-" + label)
+        out = rel_root / ("out-" + label)
+        run(
+            manager,
+            "--compiler",
+            emlf,
+            "--manifest",
+            spec,
+            "--runtime",
+            env["MLF_RUNTIME"],
+            "--clang",
+            clang,
+            "--cache-dir",
+            rel_cache,
+            "--build-dir",
+            bdir,
+            "release",
+            out,
+            "--link-mode",
+            "installed",
+            env_override=plain_env,
+        )
+        rep = json.loads((bdir / "build-report.json").read_bytes())
+        require(rep["complete"], (label, rep))
+        return rep
+
+    rep_rel1 = run_installed_release("topa", rel_top1)
+    row_rel1_leaf = crate_row(rep_rel1, "rleaf/0.1.0/library")
+    scope_rel1_leaf = scope_of(row_rel1_leaf)
+    require(row_rel1_leaf["status"] == "compiled", row_rel1_leaf)
+    require(scope_rel1_leaf != leaf_check_scope and not same_path(row_rel1_leaf["artifact"], leaf_check_art),
+            (row_rel1_leaf, leaf_check_scope))
+
+    rep_rel2 = run_installed_release("topb", rel_top2)
+    row_rel2_leaf = crate_row(rep_rel2, "rleaf/0.1.0/library")
+    scope_rel2_leaf = scope_of(row_rel2_leaf)
+    require(row_rel2_leaf["status"] == "compiled", row_rel2_leaf)
+    require(scope_rel2_leaf not in (leaf_check_scope, scope_rel1_leaf),
+            (scope_rel2_leaf, scope_rel1_leaf, leaf_check_scope))
+
+    # 6. Transitive dependency canonical manifest path regression (M -> D -> L):
+    # Two roots sharing M -> D -> L reuse M via outer-hit; switching only L to an identical-content
+    # copy at another path must change scope_of(M) directly (not merely provider digests).
+    chain_root = root / "transitive-chain"
+    chain_root.mkdir(parents=True, exist_ok=True)
+    chain_cache = root / "transitive-cache"
+    chain_l = chain_root / "chain-l"
+    chain_d = chain_root / "chain-d"
+    chain_m = chain_root / "chain-m"
+    chain_r1 = chain_root / "chain-r1"
+    chain_r2 = chain_root / "chain-r2"
+
+    manifest(chain_l, "chain-l", library={"modules": {"ChainL": "ChainL.emlf"}})
+    (chain_l / "ChainL.emlf").write_text("module ChainL (lv) where\nlv :: Int\nlv = 5\n")
+    def write_chain_d(leaf_rel):
+        chain_d.mkdir(parents=True, exist_ok=True)
+        (chain_d / "mlf-package.json").write_text(json.dumps({
+            "format": 1, "name": "chain-d", "version": "0.1.0",
+            "dependencies": {"chain-l": {"path": leaf_rel}},
+            "library": {"modules": {"ChainD": "ChainD.emlf"}},
+        }) + "\n")
+    write_chain_d("../chain-l")
+    (chain_d / "ChainD.emlf").write_text("module ChainD (dv) where\nimport ChainL (lv)\ndv :: Int\ndv = lv + 2\n")
+    manifest(chain_m, "chain-m", dependencies={"chain-d": {"path": "../chain-d"}},
+             library={"modules": {"ChainM": "ChainM.emlf"}})
+    (chain_m / "ChainM.emlf").write_text("module ChainM (mv) where\nimport ChainD (dv)\nmv :: Int\nmv = dv + 3\n")
+    spec_r1 = manifest(chain_r1, "chain-r1", dependencies={"chain-m": {"path": "../chain-m"}},
+                       library={"modules": {"UseR1": "UseR1.emlf"}})
+    (chain_r1 / "UseR1.emlf").write_text("module UseR1 (r1) where\nimport ChainM (mv)\nr1 :: Int\nr1 = mv\n")
+    spec_r2 = manifest(chain_r2, "chain-r2", dependencies={"chain-m": {"path": "../chain-m"}},
+                       library={"modules": {"UseR2": "UseR2.emlf"}})
+    (chain_r2 / "UseR2.emlf").write_text("module UseR2 (r2) where\nimport ChainM (mv)\nr2 :: Int\nr2 = mv + 1\n")
+
+    rep_cr1 = run_check("chain-r1", spec_r1, chain_cache, managed=False)
+    row_m1 = crate_row(rep_cr1, "chain-m/0.1.0/library")
+    m_scope_before = scope_of(row_m1)
+    m_art_before = Path(row_m1["artifact"])
+
+    rep_cr2 = run_check("chain-r2", spec_r2, chain_cache, managed=False)
+    row_m2 = crate_row(rep_cr2, "chain-m/0.1.0/library")
+    require(row_m2["status"] == "outer-hit" and same_path(row_m2["artifact"], m_art_before), row_m2)
+    require(scope_of(row_m2) == m_scope_before, (scope_of(row_m2), m_scope_before))
+
+    chain_l_copy = chain_root / "chain-l-copy"
+    shutil.copytree(chain_l, chain_l_copy)
+    write_chain_d("../chain-l-copy")
+    rep_cr2_copy = run_check("chain-r2-lcopy", spec_r2, chain_cache, managed=False)
+    row_m_after = crate_row(rep_cr2_copy, "chain-m/0.1.0/library")
+    m_scope_after = scope_of(row_m_after)
+    require(row_m_after["status"] == "compiled" and m_scope_after != m_scope_before,
+            (row_m_after, m_scope_after, m_scope_before))
+    require(not same_path(row_m_after["artifact"], m_art_before), (row_m_after, m_art_before))
+
+
+def exercise_cpp_dedup(run, emlf, manager, clang, work, env):
+    if os.name != "posix":
+        return
+    root = work / "cpp-dedup"
+    pkg_dir = root / "pkg"
+    log_path = root / "cpp-invocations.log"
+    wrapper = root / "counting-clang.sh"
+    root.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "-E" ]; then\n'
+        f'    printf "%s\\n" "$*" >> "{log_path}"\n'
+        "    break\n"
+        "  fi\n"
+        "done\n"
+        f'exec "{clang}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+
+    spec = manifest(
+        pkg_dir,
+        "cpp-dedup-pkg",
+        **{
+            "source-syntax": "haskell2010",
+            "cpp-defines": {"LIB_VAL": "7"},
+            "library": {"modules": {"LibA": "LibA.hs", "LibB": "LibB.hs"}},
+            "executables": {
+                "demo": {"main": "Main.hs", "cpp-defines": {"TAG_VAL": "10"}},
+                "demo-a": {"main": "SharedMain.hs", "cpp-defines": {"TAG_VAL": "100"}},
+                "demo-b": {"main": "SharedMain.hs", "cpp-defines": {"TAG_VAL": "200"}},
+                "prof-a": {"main": "ProfMain.hs", "source-syntax": "haskell2010"},
+                "prof-b": {"main": "ProfMain.hs", "source-syntax": "mlf-haskell-v1"},
+            },
+        },
+    )
+    (pkg_dir / "LibA.hs").write_text("{-# LANGUAGE CPP #-}\nmodule LibA (valA) where\nvalA :: Int\nvalA = LIB_VAL\n")
+    (pkg_dir / "LibB.hs").write_text("{-# LANGUAGE CPP #-}\nmodule LibB (valB) where\nimport LibA (valA)\nvalB :: Int\nvalB = valA + 10\n")
+    (pkg_dir / "Main.hs").write_text("{-# LANGUAGE CPP #-}\nmodule Main where\nimport LibB (valB)\nmain = printInt (valB + TAG_VAL)\n")
+    (pkg_dir / "SharedMain.hs").write_text("{-# LANGUAGE CPP #-}\nmodule Main where\nimport LibB (valB)\nmain = printInt (valB + TAG_VAL)\n")
+    (pkg_dir / "ProfMain.hs").write_text("{-# LANGUAGE CPP #-}\nmodule Main where\nimport LibB (valB)\nmain = printInt (valB + LIB_VAL)\n")
+
+    # Note: manifest loadWithMode validates ALL declared targets (5 executables: demo, demo-a, demo-b, prof-a, prof-b)
+    # plus 2 library modules (LibA, LibB) = 7 unique (file, profile, defines) CPP entries!
+    # Without in-memory single-Builder deduplication, `loadWithMode` + `targetCrateModules` + `Builder`
+    # would invoke CPP >= 2x per file (14+ times). With single-Builder dedup, each unique
+    # (canonical path, raw digest, profile, defines, clang, env) invokes CPP EXACTLY ONCE per process!
+    def read_cpp_lines():
+        return [l for l in log_path.read_text().splitlines() if l.strip()] if log_path.exists() else []
+
+    def clear_log():
+        if log_path.exists():
+            log_path.unlink()
+
+    base_cli = [
+        manager,
+        "--compiler",
+        emlf,
+        "--manifest",
+        spec,
+        "--runtime",
+        env["MLF_RUNTIME"],
+        "--clang",
+        wrapper,
+    ]
+
+    # 1. Single-invocation mlfpkg check --target demo: exactly 7 unique CPP entries (2 lib + 5 distinct target specs),
+    # ZERO duplicate pass in targetCrateModulesWith or Builder.prepareCrateSource!
+    clear_log()
+    cache1 = root / "cache-check"
+    b1 = root / "build-check-1"
+    run(*base_cli, "--cache-dir", cache1, "--build-dir", b1, "check", "--target", "demo")
+    lines1 = read_cpp_lines()
+    require(len(lines1) == 7, ("expected 7 deduplicated CPP calls in check", len(lines1), lines1))
+
+    # 2. Cross-process non-persistence: warm check in a NEW process MUST still run CPP (count == 7, never 0),
+    # even though both checked-modules artifacts are outer-hit!
+    clear_log()
+    b2 = root / "build-check-2"
+    run(*base_cli, "--cache-dir", cache1, "--build-dir", b2, "check", "--target", "demo")
+    rep2 = json.loads((b2 / "build-report.json").read_bytes())
+    require(all(r["status"] == "outer-hit" for r in rep2["module_checks"]), rep2["module_checks"])
+    lines2 = read_cpp_lines()
+    require(len(lines2) == 7, ("expected fresh CPP calls in new process (no disk persistence)", len(lines2), lines2))
+
+    # 3. Single-invocation multi-crate native build with two targets sharing SharedMain.hs under distinct cpp-defines:
+    # must invoke CPP once per unique (file, defines) (total 7, NOT 11+) and preserve distinct outputs (117 vs 217)!
+    clear_log()
+    cache2 = root / "cache-build"
+    b3 = root / "build-multi-defines"
+    run(
+        *base_cli,
+        "--cache-dir",
+        cache2,
+        "--build-dir",
+        b3,
+        "--jobs",
+        "1",
+        "build",
+        "--target",
+        "demo-a",
+        "--target",
+        "demo-b",
+        "--crate-layout",
+        "multi",
+        "--schedule",
+        "split",
+        "--link-mode",
+        "native",
+    )
+    lines3 = read_cpp_lines()
+    require(len(lines3) == 7, ("expected 7 deduplicated CPP calls in multi-target build", len(lines3), lines3))
+    require(sum(1 for l in lines3 if "-DTAG_VAL=100" in l) == 1, lines3)
+    require(sum(1 for l in lines3 if "-DTAG_VAL=200" in l) == 1, lines3)
+    require(run(b3 / "bin/demo-a") == b"117\n", "demo-a macro output mismatch")
+    require(run(b3 / "bin/demo-b") == b"217\n", "demo-b macro output mismatch")
+
+    # 4. Distinct source-syntax profiles on ProfMain.hs (haskell2010 vs mlf-haskell-v1) stay separated in cache keys:
+    # single-package manifest with ONLY ProfMain.hs under two profiles must invoke CPP exactly 2 times (not 1, not 4!).
+    prof_dir = root / "prof-only"
+    prof_spec = manifest(
+        prof_dir,
+        "prof-only-pkg",
+        **{
+            "library": {"modules": {"Plain": "Plain.emlf"}},
+            "executables": {
+                "p-h2010": {"main": "ProfOnly.hs", "source-syntax": "haskell2010"},
+                "p-mlf": {"main": "ProfOnly.hs", "source-syntax": "mlf-haskell-v1"},
+            },
+        },
+    )
+    (prof_dir / "Plain.emlf").write_text("module Plain (baseNum) where\nbaseNum :: Int\nbaseNum = 33\n")
+    (prof_dir / "ProfOnly.hs").write_text("{-# LANGUAGE CPP #-}\nmodule Main where\nimport Plain (baseNum)\nmain = printInt baseNum\n")
+    clear_log()
+    run(
+        manager,
+        "--compiler",
+        emlf,
+        "--manifest",
+        prof_spec,
+        "--runtime",
+        env["MLF_RUNTIME"],
+        "--clang",
+        wrapper,
+        "--cache-dir",
+        root / "cache-prof",
+        "--build-dir",
+        root / "build-prof",
+        "check",
+        "--target",
+        "p-h2010",
+        "--target",
+        "p-mlf",
+    )
+    lines4 = read_cpp_lines()
+    require(len(lines4) == 2, ("expected 2 distinct profile CPP calls (not 1, not 4+)", len(lines4), lines4))
+
+    # 5. Mid-CPP clang binary drift fails closed (never caches or publishes an output produced by a mutated tool).
+    drift_wrapper = root / "drift-clang.sh"
+    drift_wrapper.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "-E" ]; then\n'
+        f'    printf "# mutated-during-cpp\\n" >> "{drift_wrapper}"\n'
+        "    break\n"
+        "  fi\n"
+        "done\n"
+        f'exec "{clang}" "$@"\n'
+    )
+    drift_wrapper.chmod(0o755)
+    run(
+        manager,
+        "--compiler",
+        emlf,
+        "--manifest",
+        prof_spec,
+        "--runtime",
+        env["MLF_RUNTIME"],
+        "--clang",
+        drift_wrapper,
+        "--cache-dir",
+        root / "cache-drift",
+        "--build-dir",
+        root / "build-drift",
+        "check",
+        "--target",
+        "p-h2010",
+        error=b"clang changed during CPP preprocessing",
+    )
+
+
 def exercise_installed_build(run, emlf, manager, clang, work, env):
     require(b"--timeout limits each entire executable target" in run(manager, "--help", env_override=env),
             "installed plan timeout missing from package help")
@@ -863,6 +1384,8 @@ def exercise(tools, work):
         return result.stdout
 
     exercise_module_checks(run, emlf, manager, clang, work, env)
+    exercise_cross_manifest_module_checks(run, emlf, manager, clang, work, env)
+    exercise_cpp_dedup(run, emlf, manager, clang, work, env)
     exercise_installed_build(run, emlf, manager, clang, work, env)
     exercise_module_release(run, emlf, manager, clang, work, env)
     if os.name == "posix":
