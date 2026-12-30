@@ -175,20 +175,30 @@ readEnvelope kind source expected budget = do
       ioReturn (bytes,blocks)
   case expected of
     Nothing -> ioReturn ()
-    Just pin -> do
-      actual <- byteArrayDigest image
-      R.require (M.validDigest pin && eqString actual pin) "artifact object pin"
+    Just pin -> byteArrayDigest image >>= checkPin pin
   size <- lengthByteArray image
+  (slices,final) <- envelopeRows (Just image) size rows budget
+  ioReturn (image,slices,final)
+
+checkPin :: String -> String -> IO ()
+checkPin pin actual = R.require (M.validDigest pin && eqString actual pin) "artifact object pin"
+
+-- Both paths charge the same envelope overhead and ordered directory keys.
+envelopeRows :: Maybe ByteArray -> Int -> [R.Block] -> T.Budget -> IO ([ByteArray],T.Budget)
+envelopeRows source size rows budget = do
   let payload = foldlStrict (\n (R.Block _ _ len _) -> n + len) 0 rows
       takeRows i left acc blocks = case blocks of
-        [] -> ioReturn (image,reverse acc,left)
+        [] -> ioReturn (reverse acc,left)
         R.Block key pos n _ : rest -> do
           R.require (eqString key (rowKey i)) "artifact block index"
           next <- need (T.directoryKey key left)
-          raw <- newByteArray n 0
-          message <- copyByteArraySliceOrError (raw,0) (image,pos) n
-          R.require (eqString message "") message
-          takeRows (i + 1) next (raw : acc) rest
+          case source of
+            Nothing -> takeRows (i + 1) next acc rest
+            Just image -> do
+              raw <- newByteArray n 0
+              message <- copyByteArraySliceOrError (raw,0) (image,pos) n
+              R.require (eqString message "") message
+              takeRows (i + 1) next (raw : acc) rest
   initial <- need (T.frame (size - payload) budget)
   takeRows 0 initial [] rows
 
@@ -569,10 +579,15 @@ indexParts (Indexed _ index _ _ parts _ _) = (index,parts)
 
 openIndexed pending co = indexedInput pending (File co)
 
--- For a previously admitted object, still read and pin a fresh bounded
--- snapshot under the allowance left by this request's interface.
+-- A previously admitted object needs a fresh pin under the remaining
+-- allowance, but no payload slices. Keep the same framing and row checks.
+checkIndexedImage :: Pending -> String -> IO ()
 checkIndexedImage (Pending _ (Metadata _ _ _ pin _) _ next _) file = do
-  _ <- readEnvelope R.ObjectFile (File file) (Just pin) next
+  let (limits,work) = T.allowance next
+  R.require (W.maxBytes limits >= 80 && work >= 80) "artifact envelope limit"
+  (size,rows,actual) <- R.readPinned R.ObjectFile limits work file
+  checkPin pin actual
+  _ <- envelopeRows Nothing size rows next
   ioReturn ()
 
 snapshotIndexed pending co = indexedInput pending (Snapshot co)

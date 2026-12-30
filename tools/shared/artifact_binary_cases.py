@@ -233,6 +233,18 @@ def envelope_cases(directory):
     wide, blocks = frame([(text, b'x'*127), (b'B'*128, b'y'*128), (b'C', b'z'*16384)])
     for width in (1, 2, 3, 7, 64, 65536):
         case('window-' + str(width), wide, blocks, width=width)
+    # Check both sides of a 64 KiB payload refill and a second directory
+    # window. Keep offsets unaligned and change the very last payload byte.
+    parts = [(b'A', b'a' * 65535), (b'B', b'b' * 65536), (b'C', b'c' * 65537)]
+    case('pinned-blocks', *frame(parts), width=65536)
+    tail, _ = frame([parts[-1]])
+    last = 16 + 65536
+    case('pinned-tail', tail[:last] + b'!' + tail[last + 1:], 'block digest', width=65536)
+    # The small interface pair suffices to test competing corruptions.
+    both = pair[:17] + b'!' + pair[18:-1] + bytes([pair[-1] ^ 1])
+    case('pinned-order', both, 'directory digest', role=2)
+    case('pinned-directory', *frame([(bytes([k]) * 4096, b'x') for k in range(65, 81)]),
+         width=65536)
     case('scalar-at-4095', *frame([(b'Q'*4095 + '😀'.encode(), b'x')]), width=4096)
     # Five directory bytes precede the key. Place the lead at refill offset
     # 4095, with the first continuation (or its replacement) in the next read.

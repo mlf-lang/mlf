@@ -75,6 +75,25 @@ module Main where {
   };
   number :: IO Int;
   number = do { line <- getLine; return (readInt line) };
+  tryReader :: forall a. IO a -> IO (Either String a);
+  tryReader action = catchIOError
+    (do { value <- action; return (Right value) })
+    (\err -> return (Left (textFromChars (ioeGetErrorString err))));
+  -- Use the full snapshot as the oracle for the streaming pin and first
+  -- diagnostic. Both use the tighter of the file and package byte limits.
+  checkPin kind limits budget path = do {
+    full <- tryReader (Reader.readImage kind limits budget path);
+    streamed <- tryReader (Reader.readPinned kind limits budget path);
+    case (full, streamed) of {
+      (Left expected, Left actual) -> require "pinned image error" (expected == actual);
+      (Right (image, _), Right (size, _, pin)) -> do {
+        count <- lengthByteArray image;
+        digest <- byteArrayDigest image;
+        require "pinned image bytes" (size == count && pin == digest)
+      };
+      _ -> panic "pinned image disagrees with snapshot"
+    }
+  };
   -- Only requests cross stdin. The independent oracle checks the transcript.
   envelopes :: String -> IO ();
   envelopes root = do {
@@ -85,7 +104,9 @@ module Main where {
       nodes <- number; edges <- number; depth <- number; work <- number;
       let { kind = if role == 1 then Reader.ObjectFile else Reader.InterfaceFile;
             limits = W.Limits bytes symbols single total nodes edges depth work };
-      parsed <- Reader.readDirectory kind limits budget width (root ++ "/" ++ name);
+      let { path = root ++ "/" ++ name };
+      checkPin kind limits budget path;
+      parsed <- Reader.readDirectory kind limits budget width path;
       case parsed of {
         Left message -> putStrLn (name ++ " error " ++ message);
         Right blocks -> do { putStrLn (name ++ " ok"); printBlocks blocks }
