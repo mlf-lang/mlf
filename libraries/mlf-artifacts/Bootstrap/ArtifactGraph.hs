@@ -13,7 +13,8 @@
 -- Results describe a single invocation's snapshots, not current paths.
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
-    Installed (..), installed, loadInterfaces, loadObjects, loadLocatedOriginals, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals, Provider, interface, dependency, edge, checked, readGraph,
+    Installed (..), installed, loadInterfaces, loadObjects, loadLocatedOriginals, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals,
+    Originals, emptyOriginals, loadPlanOriginals, Provider, interface, dependency, edge, checked, readGraph,
     Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
@@ -829,6 +830,57 @@ loadLocatedOriginals budget witness inputs =
           Right (path,bytes,iface,Just ready)
    in loadResolvedAt M.empty M.empty budget witness retain True (map (\(row,file,body) -> (row,file,body,Nothing)) inputs)
 
+-- Retain unprojected, fully admitted bodies only within one link plan.
+-- The original resolver rows bind direct order, implicit roles and both
+-- physical pins. Keep the ordered closure chosen by checkGraph as well.
+data Original = Original !AT.Budget ![(Installed,Maybe String,String)] !([(String,Bool)],[Open.Fragment])
+data Originals = Originals !(Map String Original)
+
+emptyOriginals :: Originals
+emptyOriginals = Originals M.empty
+
+sameInput (Installed p path pin refs implicit,file,digest)
+          (Installed q ci actual paths builtin,co,stamp) =
+  eqString p q && eqString path ci && eqString pin actual &&
+  eqList eqString refs paths && eqMaybe eqString implicit builtin &&
+  eqMaybe eqString file co && eqString digest stamp
+
+loadPlanOriginals ::
+  Originals -> AT.Budget -> (() -> Maybe Builtin.PreparedPrelude) ->
+  [(Installed,Maybe String,String)] ->
+  IO (Either String ([(String,ByteArray,Artifact.CrateInterface,Maybe ([(String,Bool)],[Open.Fragment]))],Originals))
+loadPlanOriginals (Originals previous) budget witness inputs = AP.attempt (do
+  let entry row@(Installed _ path _ _ _,_,_) = (path,row)
+      index = M.fromList compareString (map entry inputs)
+      input :: String -> Either String (Installed,Maybe String,String)
+      input path = case M.lookup compareString path index of
+        Nothing -> Left "missing installed plan input"
+        Just item -> Right item
+      key path dependencies =
+        traverseEither input (path : map (\(AM.Dependency _ _ ci _) -> ci) dependencies)
+      resume path dependencies file pin bytes view = case M.lookup compareString path previous of
+        Nothing -> Nothing
+        Just saved@(Original initial expected bodies) -> case key path dependencies of
+          Right current@((_,Just co,stamp) : _) ->
+            if AT.sameBudget initial budget && eqString co file && eqString stamp pin && eqList sameInput expected current
+              then Just ((path,bytes,view,Just bodies),Just (path,saved))
+              else Nothing
+          _ -> Nothing
+      retain _ _ (path,bytes,iface,dependencies,_) original = case original of
+        Nothing -> Right ((path,bytes,iface,Nothing),Nothing)
+        Just (result,_) -> do
+          bodies <- result
+          refs <- key path dependencies
+          let proof = Original budget refs bodies
+          seq proof (Right ((path,bytes,iface,Just bodies),Just (path,proof)))
+      stage (item@(Installed _ path _ _ _),file,_) = (item,path,file,Nothing)
+      add table (_,proof) = case proof of
+        Nothing -> table
+        Just (path,value) -> M.insert compareString path value table
+  rows <- loadResolvedUsing resume M.empty M.empty budget witness retain True (map stage inputs) >>= AP.need
+  let next = Originals (foldlStrict add previous rows)
+  seq next (ioReturn (map fst rows,next)))
+
 loadInstalled budget witness retain objects inputs =
   loadResolved budget witness (\_ -> retain) objects (map (\(row,file) -> (row,file,Nothing)) inputs)
 
@@ -838,7 +890,10 @@ loadResolvedFrom initialSeen initialDone budget witness retain objects inputs =
   let same (row@(Installed _ path _ _ _),file,prior) = (row,path,file,prior)
    in loadResolvedAt initialSeen initialDone budget witness retain objects (map same inputs)
 
-loadResolvedAt initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
+loadResolvedAt seen done =
+  loadResolvedUsing (\_ _ _ _ _ _ -> Nothing) seen done
+
+loadResolvedUsing resume initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
         Nothing -> Left ("missing earlier artifact interface " ++ path)
         Just provider -> Right (Ref (identity provider) path)
@@ -859,7 +914,7 @@ loadResolvedAt initialSeen initialDone budget witness retain objects inputs = AP
         direct <- AP.need (traverseEither (lookupProvider done) (expanded children))
         first <- AP.need (traverseEither (lookupProvider done) (roots children))
         bytes <- Storage.readRaw physical >>= AP.need
-        (iface,dependencies,summary,access,result) <- if eqString name Artifact.builtinCrateIdentity
+        (iface,dependencies,summary,access,result,reused) <- if eqString name Artifact.builtinCrateIdentity
           then do
             digest <- byteArrayDigest bytes
             AP.need (ensure (eqString pin digest) ("installed artifact pin " ++ name))
@@ -867,7 +922,7 @@ loadResolvedAt initialSeen initialDone budget witness retain objects inputs = AP
             builtin <- Artifact.decodeInterfaceBytes bytes >>= AP.need
             AP.need (verifyBuiltin (witness ()) builtin)
             available <- AP.need (legacyAccess (const (Right name)) builtin)
-            ioReturn (builtin,[],Nothing,available,Nothing)
+            ioReturn (builtin,[],Nothing,available,Nothing,Nothing)
           else do
             pending <- AP.snapshot budget bytes pin name >>= AP.need
             let metadata@(AP.Metadata _ _ _ objectPin _) = AP.pendingMetadata pending
@@ -876,29 +931,32 @@ loadResolvedAt initialSeen initialDone budget witness retain objects inputs = AP
             (dependencies,_) <- checkGraph name directRows (map supply providers) metadata
             view <- AP.need (interfaceOnly direct providers metadata)
             summary <- finishInterface pin directRows metadata view
-            result <- case co of
+            (result,reused) <- case co of
               Nothing -> do
                 AP.need (ensure (not objects) "missing installed object")
-                ioReturn Nothing
+                ioReturn (Nothing,Nothing)
               Just file ->
                 -- A fresh snapshot of the same CI under the same budget
                 -- leaves exactly the original index and admission limits.
                 -- Every root, including staged and published copies, takes
                 -- the full path even if the caller also supplied a proof.
-                if not (null rest) && sameAdmission budget request file objectPin prior
-                  then do
-                    AP.checkIndexedImage pending file
-                    ioReturn Nothing
-                  else do
-                    object <- AP.openIndexed pending file >>= AP.need
-                    (verified,originals) <- admitObject direct providers view metadata object
-                    ioReturn (Just (verified,(originals,object)))
-            ioReturn (view,dependencies,Just summary,Admitted summary,result)
+                let cached = if null rest then Nothing else resume path dependencies file objectPin bytes view
+                 in if isJust cached || (not (null rest) && sameAdmission budget request file objectPin prior)
+                      then do
+                        AP.checkIndexedImage pending file
+                        ioReturn (Nothing,cached)
+                      else do
+                        object <- AP.openIndexed pending file >>= AP.need
+                        (verified,originals) <- admitObject direct providers view metadata object
+                        ioReturn (Just (verified,(originals,object)),Nothing)
+            ioReturn (view,dependencies,Just summary,Admitted summary,result,reused)
         provider <- complete direct path pin iface (mapOptional fst result) access
         let ready = M.insert compareString name provider done
             locations = M.insert compareString path provider seen
             root = if null rest then mapOptional (\file -> (request,file)) co else Nothing
-        row <- AP.need (retain root provider (path,bytes,iface,dependencies,summary) (mapOptional snd result))
+        row <- case reused of
+          Nothing -> AP.need (retain root provider (path,bytes,iface,dependencies,summary) (mapOptional snd result))
+          Just value -> ioReturn value
         seq ready (seq locations (walk locations ready (row : acc) rest))
       paths seen files = case files of
         [] -> ioReturn ()

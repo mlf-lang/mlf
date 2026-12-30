@@ -479,10 +479,11 @@ objectCommand verify kind args = objectCommandWith False verify kind args
 
 objectCommandWith noIncremental verify kind args = do
   pending <- stToIO (newSTArray 1 Nothing)
-  runObjectCommand False noIncremental False pending Session.freshSession verify kind args
+  runObjectCommand Nothing False noIncremental False pending Session.freshSession verify kind args
 
 runObjectCommand ::
   forall e.
+  Maybe B.LinkPlan ->
   Bool ->
   Bool ->
   Bool ->
@@ -492,7 +493,7 @@ runObjectCommand ::
   String ->
   [String] ->
   IO (Either e ())
-runObjectCommand hookNoInc seenInArgs retain pending session verify kind args = do
+runObjectCommand links hookNoInc seenInArgs retain pending session verify kind args = do
   let invalid = O.fatal "expected build --emit object|library-object --object PATH followed by the crate arguments"
   (cliNoInc0, stripped) <- case stripPlanNoIncremental seenInArgs args of
     Left message -> O.fatal message
@@ -550,15 +551,15 @@ runObjectCommand hookNoInc seenInArgs retain pending session verify kind args = 
               then O.fatal "invalid direct object emission arguments"
               else do
                 Native.protectObject output [plan]
-                emitObjectStage cliNoInc mode target retain pending session (Just plan) verify False output context rest
-      _ -> emitObjectStage cliNoInc mode target retain pending session Nothing verify False output context arguments
+                emitObjectStage links cliNoInc mode target retain pending session (Just plan) verify False output context rest
+      _ -> emitObjectStage links cliNoInc mode target retain pending session Nothing verify False output context arguments
     else
       if eqString kind "library-object"
-        then emitObjectStage cliNoInc mode target retain pending session Nothing verify True output context arguments
+        then emitObjectStage links cliNoInc mode target retain pending session Nothing verify True output context arguments
         else O.fatal "unknown native object stage"
   ioReturn (Right ())
 
-emitObjectStage cliNoInc mode target retain pending session steps verify library output context args =
+emitObjectStage links cliNoInc mode target retain pending session steps verify library output context args =
   let invalid = O.fatal "invalid direct object emission arguments"
       publish checked strictRows newtypeRows compiler cache report = do
         _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
@@ -579,8 +580,9 @@ emitObjectStage cliNoInc mode target retain pending session steps verify library
         emit identity contract proof providers unfoldingsOut tables
       native emit metadata plan request = do
         O.require (S.not cliNoInc && S.not verify && S.isNothing steps) "invalid installed object arguments"
-        _ <- installedNative emit metadata plan request output (Just target)
-        ioReturn ()
+        (closure,commit) <- ioBind (B.prepareClosure links (\() -> S.mapOptional S.fst Prepared.cratePrelude) plan metadata) requireResult
+        _ <- emit closure plan request output (Just target)
+        commit
       protectClosure extra rows =
         Native.protectObject output (S.append extra (S.concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
       fromDisk metadata cache report = do
@@ -672,6 +674,7 @@ moduleCommand noInc deliver plan spec prefix = do
     (\() -> S.mapOptional S.fst Prepared.cratePrelude) Prepared.installCompilerPrelude (Just plan) spec prefix
 
 dispatchCompilerCommand ::
+  Maybe B.LinkPlan ->
   Bool ->
   Bool ->
   Bool ->
@@ -680,24 +683,26 @@ dispatchCompilerCommand ::
   [String] ->
   String ->
   IO (Either String ())
-dispatchCompilerCommand hookNoInc seenInArgs retainObjects pendingSlot session args output = case args of
+dispatchCompilerCommand links hookNoInc seenInArgs retainObjects pendingSlot session args output = case args of
   "build" : "--no-incremental" : more ->
     if seenInArgs
       then ioReturn (Left "duplicate --no-incremental")
-      else dispatchCompilerCommand hookNoInc True retainObjects pendingSlot session ("build" : more) output
+      else dispatchCompilerCommand links hookNoInc True retainObjects pendingSlot session ("build" : more) output
   ["build", "--emit", "checked-modules", "--print-module-pins", "--steps", plan, spec, "-o", prefix] ->
     moduleCommand (hookNoInc || seenInArgs) (\pin -> writeFile output (pin ++ "\n")) plan spec prefix
   "build" : "--emit" : kind : rest -> case kind of
     "checked" -> runEmitChecked hookNoInc seenInArgs retainObjects pendingSlot session args rest
-    "object" -> runObjectCommand hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
-    "library-object" -> runObjectCommand hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
+    "object" -> runObjectCommand links hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
+    "library-object" -> runObjectCommand links hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
     "library-llvm" -> runEmitLibrary hookNoInc seenInArgs retainObjects pendingSlot session args rest output
     "llvm" -> runEmitLLVM hookNoInc seenInArgs session args rest output
     _ -> unsupportedCommand args
   _ -> unsupportedCommand args
 
 makeCompilerHook :: Bool -> Bool -> IO B.CompilerHook
-makeCompilerHook noIncremental retainObjects = do
+makeCompilerHook = makeCompilerHookWith Nothing
+
+makeCompilerHookWith links noIncremental retainObjects = do
   initial <- Session.newRetainedSession
   sessionSlot <- stToIO (newSTArray 1 initial)
   pendingSlot <- stToIO (newSTArray 1 Nothing)
@@ -707,7 +712,7 @@ makeCompilerHook noIncremental retainObjects = do
             ( do
                 stToIO (writeSTArray pendingSlot 0 Nothing)
                 session <- stToIO (readSTArray sessionSlot 0)
-                dispatchCompilerCommand noIncremental False retainObjects pendingSlot session args output
+                dispatchCompilerCommand links noIncremental False retainObjects pendingSlot session args output
             )
         case caught of
           Right res -> ioReturn res
@@ -796,7 +801,8 @@ compileTarget emit b plan pkg name target strategy =
         then do
           self <- Session.compilerImageDigest
           O.require (eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))) "installed fused build requires the configured compiler"
-          ioBind (makeCompilerHook noInc False) (B.withCompilerHook b)
+          links <- B.newLinkPlan
+          ioBind (makeCompilerHookWith (Just links) noInc False) (B.withCompilerHook b)
         else ioReturn b
       let builtin = B.moduleBuiltinWith Prepared.installCompilerPrelude
             (\() -> S.mapOptional S.fst Prepared.cratePrelude)
