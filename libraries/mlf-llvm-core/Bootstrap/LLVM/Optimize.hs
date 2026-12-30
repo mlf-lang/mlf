@@ -9807,27 +9807,535 @@ optimizeCheckedUnique unique =
 
 optimizeClean :: Bool -> Bool -> Bool -> CoreExpr -> Fresh CoreExpr
 optimizeClean owned packed checked clean =
-  do
-    recursive <- fixedPointsWithFields (if checked then closedFields clean else IM.empty) clean
-    let arities = if owned then ownedConstructorArities recursive else constructorArities recursive
-    lifted <- liftConstructorFieldsFor checked arities recursive
-    result <-
-      if checked
-        then do
-          (simple, cached, converged, blk1) <- declarationRounds owned packed indexedSpineUseClass arities 16 2 IS.empty IM.empty lifted
-          beforeSpec <- freshSeed
-          (specialized, blk2) <- specializeHigherOrderWithBlocked blk1 simple
-          afterSpec <- freshSeed
-          if converged && beforeSpec == afterSpec
-            then freshPure specialized
+  let scopeSeedLimit = (4611686018427387903 :: Int)
+      workerFloatBudget = (32 :: Int)
+      passFloatBudget = (512 :: Int)
+      isScopeLeaf term = case term of
+        CVar _ -> True
+        CInt _ -> True
+        CDouble _ -> True
+        CBool _ -> True
+        CString _ -> True
+        CCon _ -> True
+        CPrim _ -> True
+        CHole _ -> True
+        _ -> False
+      allLeaves xs = case xs of
+        [] -> True
+        x : rest -> if isScopeLeaf x then allLeaves rest else False
+      mkLamStrict params body =
+        L.foldlStrict (\acc (n, rep) -> CLam n rep acc) body (L.reverse params)
+      wrapRevFloats revFloats body =
+        L.foldlStrict (\acc (n, v) -> CLet n RepPtr v acc) body revFloats
+      dropLamParams ps base =
+        if IM.null base
+          then IM.empty
+          else L.foldlStrict (\acc (n, _) -> IM.delete (nameId n) acc) base ps
+      dropJoinParams ps base =
+        if IM.null base
+          then IM.empty
+          else L.foldlStrict (\acc (_, n) -> IM.delete (nameId n) acc) base ps
+      dropLetRecNames ds base =
+        if IM.null base
+          then IM.empty
+          else L.foldlStrict (\acc (n, _, _) -> IM.delete (nameId n) acc) base ds
+      dropJoinRecNames ds base =
+        if IM.null base
+          then IM.empty
+          else L.foldlStrict (\acc (j, _, _) -> IM.delete (nameId j) acc) base ds
+      dropPatternNames pat base =
+        if IM.null base
+          then IM.empty
+          else case pat of
+            XConstructorPattern _ ns ->
+              L.foldlStrict (\acc mn -> case mn of Nothing -> acc; Just n -> IM.delete (nameId n) acc) base ns
+            XDefaultPattern Nothing -> base
+            XDefaultPattern (Just n) -> IM.delete (nameId n) base
+      blockLamParams ps base =
+        L.foldlStrict (\acc (n, _) -> IS.insert (nameId n) acc) base ps
+      blockLetRecNames ds base =
+        L.foldlStrict (\acc (n, _, _) -> IS.insert (nameId n) acc) base ds
+      blockPatternNames pat base = case pat of
+        XConstructorPattern _ ns ->
+          L.foldlStrict (\acc mn -> case mn of Nothing -> acc; Just n -> IS.insert (nameId n) acc) base ns
+        XDefaultPattern Nothing -> base
+        XDefaultPattern (Just n) -> IS.insert (nameId n) base
+      mapOuterTasks inside arities xs =
+        let go rev rest = case rest of
+              [] -> L.reverse rev
+              x : more -> go ((inside, arities, x) : rev) more
+         in go [] xs
+      mapCollectTasks blocked xs =
+        let go rev rest = case rest of
+              [] -> L.reverse rev
+              x : more -> go ((blocked, x) : rev) more
+         in go [] xs
+      buildOuterDefTasks inside innerAr ds body =
+        let go rev rest = case rest of
+              [] -> L.reverse ((inside, innerAr, body) : rev)
+              (_, _, rhs) : more -> go ((inside, innerAr, rhs) : rev) more
+         in go [] ds
+      buildOuterJoinTasks inside baseAr ds body =
+        let go rev rest = case rest of
+              [] -> L.reverse ((inside, baseAr, body) : rev)
+              (_, ps, rhs) : more ->
+                let rAr = dropJoinParams ps baseAr
+                 in seq rAr (go ((inside, rAr, rhs) : rev) more)
+         in go [] ds
+      buildOuterAltTasks inside altBase alts =
+        let go rev rest = case rest of
+              [] -> L.reverse rev
+              CoreAlt pat rhs : more ->
+                let aAr = dropPatternNames pat altBase
+                 in seq aAr (go ((inside, aAr, rhs) : rev) more)
+         in go [] alts
+      buildCollectDefTasks innerBlk ds body =
+        let go rev rest = case rest of
+              [] -> L.reverse ((innerBlk, body) : rev)
+              (_, _, rhs) : more -> go ((innerBlk, rhs) : rev) more
+         in go [] ds
+      buildCollectAltTasks altBase alts =
+        let go rev rest = case rest of
+              [] -> L.reverse rev
+              CoreAlt pat rhs : more ->
+                let pBlk = blockPatternNames pat altBase
+                 in seq pBlk (go ((pBlk, rhs) : rev) more)
+         in go [] alts
+      zipDefsTail ds rhss =
+        let go rev xs ys = case (xs, ys) of
+              ((n, rep, _) : xMore, r : yMore) -> go ((n, rep, r) : rev) xMore yMore
+              _ -> L.reverse rev
+         in go [] ds rhss
+      zipJoinDefsTail ds rhss =
+        let go rev xs ys = case (xs, ys) of
+              ((j, ps, _) : xMore, r : yMore) -> go ((j, ps, r) : rev) xMore yMore
+              _ -> L.reverse rev
+         in go [] ds rhss
+      zipAltsTail alts rhss =
+        let go rev xs ys = case (xs, ys) of
+              (CoreAlt pat _ : xMore, r : yMore) -> go (CoreAlt pat r : rev) xMore yMore
+              _ -> L.reverse rev
+         in go [] alts rhss
+      peelBeta revP restArgs core = case (core, restArgs) of
+        (CLam x rep inner, _ : more) -> peelBeta ((x, rep) : revP) more inner
+        _ -> (L.reverse revP, core)
+      takeCallStrict blocked count args =
+        let go rev remCount rest =
+              seq
+                remCount
+                ( if remCount <= 0
+                    then Just (L.reverse rev, rest)
+                    else case rest of
+                      [] -> Nothing
+                      a : more -> case a of
+                        CVar v ->
+                          if IS.member (nameId v) blocked
+                            then Nothing
+                            else go (a : rev) (remCount - 1) more
+                        _ -> Nothing
+                )
+         in go [] count args
+      collectResume arities revFloats val frames seed remWorker remPass =
+        seq
+          revFloats
+          ( seq
+              val
+              ( seq
+                  seed
+                  ( seq
+                      remWorker
+                      ( seq
+                          remPass
+                          ( case frames of
+                              [] -> Just (revFloats, val, seed, remPass)
+                              (revDone, remaining, finishRev) : restFrames ->
+                                let done1 = val : revDone
+                                 in case remaining of
+                                      [] ->
+                                        let built = finishRev done1
+                                         in seq built (collectResume arities revFloats built restFrames seed remWorker remPass)
+                                      (nextBlk, nextExpr) : more ->
+                                        collectDescend arities nextBlk revFloats nextExpr ((done1, more, finishRev) : restFrames) seed remWorker remPass
+                          )
+                      )
+                  )
+              )
+          )
+      collectDescend arities blocked revFloats term frames seed remWorker remPass =
+        seq
+          blocked
+          ( seq
+              revFloats
+              ( seq
+                  seed
+                  ( seq
+                      remWorker
+                      ( seq
+                          remPass
+                          ( case term of
+                              CApp _ _ -> case applications term of
+                                (h, args) ->
+                                  let visitOriginal =
+                                        if isScopeLeaf h
+                                          then
+                                            if allLeaves args
+                                              then collectResume arities revFloats term frames seed remWorker remPass
+                                              else case args of
+                                                [] -> collectResume arities revFloats h frames seed remWorker remPass
+                                                a0 : aMore ->
+                                                  let tasks = mapCollectTasks blocked aMore
+                                                      finishRev revDone = IR.mkApp h (L.reverse revDone)
+                                                   in collectDescend arities blocked revFloats a0 (([], tasks, finishRev) : frames) seed remWorker remPass
+                                          else
+                                            let tasks = mapCollectTasks blocked args
+                                                finishRev revDone = case L.reverse revDone of
+                                                  h' : args' -> IR.mkApp h' args'
+                                                  _ -> term
+                                             in collectDescend arities blocked revFloats h (([], tasks, finishRev) : frames) seed remWorker remPass
+                                   in case h of
+                                        CVar f ->
+                                          if L.not (IS.member (nameId f) blocked)
+                                            then case IM.lookup (nameId f) arities of
+                                              Just n -> case takeCallStrict blocked n args of
+                                                Just (stable, rest) ->
+                                                  if seed >= scopeSeedLimit || remWorker <= 0 || remPass <= 0
+                                                    then Nothing
+                                                    else
+                                                      let v = XName seed "native"
+                                                          seed1 = L.advanceIdentity seed 1
+                                                          remW1 = remWorker - 1
+                                                          remP1 = remPass - 1
+                                                          f1 = (v, IR.mkApp h stable) : revFloats
+                                                       in seq
+                                                            seed1
+                                                            ( seq
+                                                                remW1
+                                                                ( seq
+                                                                    remP1
+                                                                    ( case rest of
+                                                                        [] -> collectResume arities f1 (CVar v) frames seed1 remW1 remP1
+                                                                        r0 : rMore ->
+                                                                          let tasks = mapCollectTasks blocked rMore
+                                                                              finishRev revDone = IR.mkApp (CVar v) (L.reverse revDone)
+                                                                           in collectDescend arities blocked f1 r0 (([], tasks, finishRev) : frames) seed1 remW1 remP1
+                                                                    )
+                                                                )
+                                                            )
+                                                Nothing -> visitOriginal
+                                              Nothing -> visitOriginal
+                                            else visitOriginal
+                                        _ -> visitOriginal
+                              CLet n rep v b ->
+                                let nextBlk = IS.insert (nameId n) blocked
+                                 in seq
+                                      nextBlk
+                                      ( if isScopeLeaf v
+                                          then
+                                            let finishRev revDone = case revDone of
+                                                  b' : _ -> CLet n rep v b'
+                                                  _ -> term
+                                             in collectDescend arities nextBlk revFloats b (([], [], finishRev) : frames) seed remWorker remPass
+                                          else
+                                            let finishRev revDone = case revDone of
+                                                  b' : v' : _ -> CLet n rep v' b'
+                                                  _ -> term
+                                             in collectDescend arities blocked revFloats v (([], [(nextBlk, b)], finishRev) : frames) seed remWorker remPass
+                                      )
+                              CLetRec ds body ->
+                                let innerBlk = blockLetRecNames ds blocked
+                                 in seq
+                                      innerBlk
+                                      ( case buildCollectDefTasks innerBlk ds body of
+                                          (tBlk, tExpr) : tMore ->
+                                            let finishRev revDone = case revDone of
+                                                  b' : revRhss -> CLetRec (zipDefsTail ds (L.reverse revRhss)) b'
+                                                  _ -> term
+                                             in collectDescend arities tBlk revFloats tExpr (([], tMore, finishRev) : frames) seed remWorker remPass
+                                          [] -> collectResume arities revFloats term frames seed remWorker remPass
+                                      )
+                              CCase x mb rep alts ->
+                                let altBase = case mb of
+                                      Nothing -> blocked
+                                      Just n -> IS.insert (nameId n) blocked
+                                 in seq
+                                      altBase
+                                      ( let tasks = buildCollectAltTasks altBase alts
+                                            finishRev revDone = case L.reverse revDone of
+                                              x' : altRhss -> CCase x' mb rep (zipAltsTail alts altRhss)
+                                              _ -> term
+                                         in collectDescend arities blocked revFloats x (([], tasks, finishRev) : frames) seed remWorker remPass
+                                      )
+                              _ -> collectResume arities revFloats term frames seed remWorker remPass
+                          )
+                      )
+                  )
+              )
+          )
+      collectStrict arities initBlocked rootExpr initSeed remPass =
+        collectDescend arities initBlocked [] rootExpr [] initSeed workerFloatBudget remPass
+      resume val frames seed remPass =
+        seq
+          val
+          ( seq
+              seed
+              ( seq
+                  remPass
+                  ( case frames of
+                      [] -> Just (val, seed, remPass)
+                      (revDone, remaining, finishRev) : restFrames ->
+                        let done1 = val : revDone
+                         in case remaining of
+                              [] ->
+                                let built = finishRev done1
+                                 in seq built (resume built restFrames seed remPass)
+                              (nextIn, nextAr, nextExpr) : more ->
+                                descend nextIn nextAr nextExpr ((done1, more, finishRev) : restFrames) seed remPass
+                  )
+              )
+          )
+      descend inside arities term frames seed remPass =
+        seq
+          inside
+          ( seq
+              arities
+              ( seq
+                  seed
+                  ( seq
+                      remPass
+                      ( case term of
+                          CLet name rep value body ->
+                            if isScopeLeaf value
+                              then
+                                let nextAr = if IM.null arities then IM.empty else IM.delete (nameId name) arities
+                                    finishRev revDone = case revDone of
+                                      b' : _ -> CLet name rep value b'
+                                      _ -> term
+                                 in seq nextAr (descend inside nextAr body (([], [], finishRev) : frames) seed remPass)
+                              else case value of
+                                CLam _ _ _ -> case IR.lambdasWithRep value of
+                                  (params, core) ->
+                                    let available = dropLamParams params arities
+                                        nextAr =
+                                          if inside
+                                            then IM.insert (nameId name) (L.length params) arities
+                                            else if IM.null arities then IM.empty else IM.delete (nameId name) arities
+                                     in seq
+                                          available
+                                          ( seq
+                                              nextAr
+                                              ( if IM.null available
+                                                  then
+                                                    let finishRev revDone = case revDone of
+                                                          body' : rhs' : _ -> CLet name rep (mkLamStrict params rhs') body'
+                                                          _ -> term
+                                                     in descend True available core (([], [(inside, nextAr, body)], finishRev) : frames) seed remPass
+                                                  else case collectStrict available (blockLamParams params IS.empty) core seed remPass of
+                                                    Nothing -> Nothing
+                                                    Just (revFloats, raw, seed1, remPass1) ->
+                                                      let finishRev revDone = case revDone of
+                                                            body' : rhs' : _ -> wrapRevFloats revFloats (CLet name rep (mkLamStrict params rhs') body')
+                                                            _ -> term
+                                                       in descend True available raw (([], [(inside, nextAr, body)], finishRev) : frames) seed1 remPass1
+                                              )
+                                          )
+                                _ ->
+                                  let nextAr = if IM.null arities then IM.empty else IM.delete (nameId name) arities
+                                      finishRev revDone = case revDone of
+                                        body' : rhs' : _ -> CLet name rep rhs' body'
+                                        _ -> term
+                                   in seq nextAr (descend inside arities value (([], [(inside, nextAr, body)], finishRev) : frames) seed remPass)
+                          CLetRec definitions body ->
+                            let withinAr = dropLetRecNames definitions arities
+                             in seq
+                                  withinAr
+                                  ( case buildOuterDefTasks inside withinAr definitions body of
+                                      (tIn, tAr, tExpr) : tMore ->
+                                        let finishRev revDone = case revDone of
+                                              b' : revRhss -> CLetRec (zipDefsTail definitions (L.reverse revRhss)) b'
+                                              _ -> term
+                                         in descend tIn tAr tExpr (([], tMore, finishRev) : frames) seed remPass
+                                      [] -> resume term frames seed remPass
+                                  )
+                          CLam _ _ _ -> case IR.lambdasWithRep term of
+                            (params, core) ->
+                              let available = dropLamParams params arities
+                               in seq
+                                    available
+                                    ( if IM.null available
+                                        then
+                                          let finishRev revDone = case revDone of
+                                                rhs' : _ -> mkLamStrict params rhs'
+                                                _ -> term
+                                           in descend True available core (([], [], finishRev) : frames) seed remPass
+                                        else case collectStrict available (blockLamParams params IS.empty) core seed remPass of
+                                          Nothing -> Nothing
+                                          Just (revFloats, raw, seed1, remPass1) ->
+                                            let finishRev revDone = case revDone of
+                                                  rhs' : _ -> wrapRevFloats revFloats (mkLamStrict params rhs')
+                                                  _ -> term
+                                             in descend True available raw (([], [], finishRev) : frames) seed1 remPass1
+                                    )
+                          CApp _ _ -> case applications term of
+                            (headExpr@(CPrim p), act : CLam x rep body : rest) ->
+                              if (case p of PSTBind -> True; PIOBind -> True; _ -> False)
+                                then
+                                  let bodyAr = if IM.null arities then IM.empty else IM.delete (nameId x) arities
+                                      moreTasks = mapOuterTasks inside arities rest
+                                      finishRev revDone = case L.reverse revDone of
+                                        a' : b' : rest' -> IR.mkApp headExpr (a' : CLam x rep b' : rest')
+                                        _ -> term
+                                   in seq bodyAr (descend inside arities act (([], (True, bodyAr, body) : moreTasks, finishRev) : frames) seed remPass)
+                                else
+                                  let moreTasks = mapOuterTasks inside arities (CLam x rep body : rest)
+                                      finishRev revDone = IR.mkApp headExpr (L.reverse revDone)
+                                   in descend inside arities act (([], moreTasks, finishRev) : frames) seed remPass
+                            (lam@(CLam _ _ _), args@(_ : _)) ->
+                              case peelBeta [] args lam of
+                                (appliedParams, core) ->
+                                  let bodyAr = dropLamParams appliedParams arities
+                                      argTasks = mapOuterTasks inside arities args
+                                      finishRev revDone = case L.reverse revDone of
+                                        c' : args' -> IR.mkApp (mkLamStrict appliedParams c') args'
+                                        _ -> term
+                                   in seq bodyAr (descend True bodyAr core (([], argTasks, finishRev) : frames) seed remPass)
+                            (headExpr, args) ->
+                              if isScopeLeaf headExpr
+                                then
+                                  if allLeaves args
+                                    then resume term frames seed remPass
+                                    else case args of
+                                      [] -> resume headExpr frames seed remPass
+                                      a0 : aMore ->
+                                        let moreTasks = mapOuterTasks inside arities aMore
+                                            finishRev revDone = IR.mkApp headExpr (L.reverse revDone)
+                                         in descend inside arities a0 (([], moreTasks, finishRev) : frames) seed remPass
+                                else
+                                  let argTasks = mapOuterTasks inside arities args
+                                      finishRev revDone = case L.reverse revDone of
+                                        h' : args' -> IR.mkApp h' args'
+                                        _ -> term
+                                   in descend inside arities headExpr (([], argTasks, finishRev) : frames) seed remPass
+                          CJoin kind j ps rhs body ->
+                            let rhsAr = dropJoinParams ps arities
+                                bodyAr = if IM.null arities then IM.empty else IM.delete (nameId j) arities
+                                finishRev revDone = case revDone of
+                                  b' : r' : _ -> CJoin kind j ps r' b'
+                                  _ -> term
+                             in seq rhsAr (seq bodyAr (descend inside rhsAr rhs (([], [(inside, bodyAr, body)], finishRev) : frames) seed remPass))
+                          CJoinRec kind defs body ->
+                            let baseAr = dropJoinRecNames defs arities
+                             in seq
+                                  baseAr
+                                  ( case buildOuterJoinTasks inside baseAr defs body of
+                                      (tIn, tAr, tExpr) : tMore ->
+                                        let finishRev revDone = case revDone of
+                                              b' : revRhss -> CJoinRec kind (zipJoinDefsTail defs (L.reverse revRhss)) b'
+                                              _ -> term
+                                         in descend tIn tAr tExpr (([], tMore, finishRev) : frames) seed remPass
+                                      [] -> resume term frames seed remPass
+                                  )
+                          CJump j args ->
+                            if allLeaves args
+                              then resume term frames seed remPass
+                              else case args of
+                                [] -> resume term frames seed remPass
+                                a0 : aMore ->
+                                  let moreTasks = mapOuterTasks inside arities aMore
+                                      finishRev revDone = CJump j (L.reverse revDone)
+                                   in descend inside arities a0 (([], moreTasks, finishRev) : frames) seed remPass
+                          CCase subj mb rep branches ->
+                            let altBase =
+                                  if IM.null arities
+                                    then IM.empty
+                                    else case mb of
+                                      Nothing -> arities
+                                      Just n -> IM.delete (nameId n) arities
+                             in seq
+                                  altBase
+                                  ( let altTasks = buildOuterAltTasks inside altBase branches
+                                        finishRev revDone = case L.reverse revDone of
+                                          s' : altRhss -> CCase s' mb rep (zipAltsTail branches altRhss)
+                                          _ -> term
+                                     in descend inside arities subj (([], altTasks, finishRev) : frames) seed remPass
+                                  )
+                          _ -> resume term frames seed remPass
+                      )
+                  )
+              )
+          )
+      peelFactoryLam expr seed remPass = case expr of
+        CLam _ _ _ -> case IR.lambdasWithRep expr of
+          (params, body) -> case descend False IM.empty body [] seed remPass of
+            Nothing -> Nothing
+            Just (scoped, seed1, remPass1) -> Just (mkLamStrict params scoped, seed1, remPass1)
+        _ -> descend False IM.empty expr [] seed remPass
+      scopeTop expr seed = case expr of
+        CApp (CApp (CCon "(,)") (CCon "()")) rhs@(CLam _ _ _) ->
+          case peelFactoryLam rhs seed passFloatBudget of
+            Nothing -> Nothing
+            Just (rhs', seed1, _) -> Just (CApp (CApp (CCon "(,)") (CCon "()")) rhs', seed1)
+        CLet f rep rhs@(CLam _ _ _) body@(CApp (CApp (CCon "(,)") (CCon "()")) (CVar used)) ->
+          if eqName f used
+            then case peelFactoryLam rhs seed passFloatBudget of
+              Nothing -> Nothing
+              Just (rhs', seed1, _) -> Just (CLet f rep rhs' body, seed1)
+            else case descend False IM.empty expr [] seed passFloatBudget of
+              Nothing -> Nothing
+              Just (res, seed1, _) -> Just (res, seed1)
+        CLam _ _ _ ->
+          if longDeclarationFunction expr
+            then case peelFactoryLam expr seed passFloatBudget of
+              Nothing -> Nothing
+              Just (res, seed1, _) -> Just (res, seed1)
+            else case descend False IM.empty expr [] seed passFloatBudget of
+              Nothing -> Nothing
+              Just (res, seed1, _) -> Just (res, seed1)
+        CApp fn arg ->
+          if longDeclarationFunction arg
+            then case descend False IM.empty fn [] seed passFloatBudget of
+              Nothing -> Nothing
+              Just (fn', seed1, remPass1) -> case peelFactoryLam arg seed1 remPass1 of
+                Nothing -> Nothing
+                Just (arg', seed2, _) -> Just (CApp fn' arg', seed2)
+            else case descend False IM.empty expr [] seed passFloatBudget of
+              Nothing -> Nothing
+              Just (res, seed1, _) -> Just (res, seed1)
+        _ -> case descend False IM.empty expr [] seed passFloatBudget of
+          Nothing -> Nothing
+          Just (res, seed1, _) -> Just (res, seed1)
+   in do
+        recursive <- fixedPointsWithFields (if checked then closedFields clean else IM.empty) clean
+        let arities = if owned then ownedConstructorArities recursive else constructorArities recursive
+        lifted <- liftConstructorFieldsFor checked arities recursive
+        result <-
+          if checked
+            then do
+              scoped <-
+                if owned
+                  then
+                    Fresh
+                      ( \seed ->
+                          if seed >= scopeSeedLimit
+                            then (lifted, seed)
+                            else case scopeTop lifted seed of
+                              Nothing -> (lifted, seed)
+                              Just pair -> pair
+                      )
+                  else freshPure lifted
+              (simple, cached, converged, blk1) <- declarationRounds owned packed indexedSpineUseClass arities 16 2 IS.empty IM.empty scoped
+              beforeSpec <- freshSeed
+              (specialized, blk2) <- specializeHigherOrderWithBlocked blk1 simple
+              afterSpec <- freshSeed
+              if converged && beforeSpec == afterSpec
+                then freshPure specialized
+                else do
+                  (final, _, _, _) <- declarationRounds owned packed indexedSpineUseClass arities 16 0 blk2 cached specialized
+                  freshPure final
             else do
-              (final, _, _, _) <- declarationRounds owned packed indexedSpineUseClass arities 16 0 blk2 cached specialized
-              freshPure final
-        else do
-          simple <- iterationsOwnedFor False arities 16 lifted
-          specialized <- specializeHigherOrder simple
-          iterationsOwnedFor False arities 16 specialized
-    if checked then scopeSharedCalls False IM.empty result else freshPure result
+              simple <- iterationsOwnedFor False arities 16 lifted
+              specialized <- specializeHigherOrder simple
+              iterationsOwnedFor False arities 16 specialized
+        if checked then scopeSharedCalls False IM.empty result else freshPure result
 
 -- On unique Core a maximal spine accounts for one use, including a bare
 -- name as a zero-argument call. Exceeding a budget discards the whole row.

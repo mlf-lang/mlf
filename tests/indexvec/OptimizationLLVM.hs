@@ -10458,8 +10458,723 @@ localSlotChecks = do
   check "track only f" [20] (IM.elems trackedOrigins)
   check "protect only f" [20] (IM.elems keptOrigins)
 
+data ScopeEvalVal
+  = ScopeEvalInt H.Int
+  | ScopeEvalFn (ScopeEvalVal -> ScopeEvalVal)
+  | ScopeEvalCon String [ScopeEvalVal]
+
+earlyScopeSharedCallsChecks :: IO ()
+earlyScopeSharedCallsChecks = do
+  let countVar target expr = case expr of
+        IR.CVar n -> if O.nameId n == target then (1 :: H.Int) else 0
+        IR.CApp f a -> countVar target f + countVar target a
+        IR.CLam n _ b -> if O.nameId n == target then 0 else countVar target b
+        IR.CLet n _ r b -> countVar target r + (if O.nameId n == target then 0 else countVar target b)
+        IR.CLetRec ds b ->
+          if any (\(n, _, _) -> O.nameId n == target) ds
+            then 0
+            else sum [countVar target r | (_, _, r) <- ds] + countVar target b
+        IR.CJoin _ j ps r b ->
+          (if any (\(_, p) -> O.nameId p == target) ps then 0 else countVar target r)
+            + (if O.nameId j == target then 0 else countVar target b)
+        IR.CJoinRec _ ds b ->
+          if any (\(j, _, _) -> O.nameId j == target) ds
+            then 0
+            else
+              sum [if any (\(_, p) -> O.nameId p == target) ps then 0 else countVar target r | (_, ps, r) <- ds]
+                + countVar target b
+        IR.CJump j args -> (if O.nameId j == target then 1 else 0) + sum (map (countVar target) args)
+        IR.CCase s mb _ alts ->
+          let shadowed = case mb of T.Just n -> O.nameId n == target; T.Nothing -> False
+              altCount (IR.CoreAlt pat rhs) =
+                if shadowed || any (\n -> O.nameId n == target) (X.patternNames pat)
+                  then 0
+                  else countVar target rhs
+           in countVar target s + sum (map altCount alts)
+        _ -> 0
+      insideAnyLam target expr = case expr of
+        IR.CLam n _ b -> if O.nameId n == target then 0 else countVar target b
+        IR.CApp f a -> insideAnyLam target f + insideAnyLam target a
+        IR.CLet n _ r b -> insideAnyLam target r + (if O.nameId n == target then 0 else insideAnyLam target b)
+        IR.CLetRec ds b ->
+          if any (\(n, _, _) -> O.nameId n == target) ds
+            then 0
+            else sum [insideAnyLam target r | (_, _, r) <- ds] + insideAnyLam target b
+        IR.CJoin _ j ps r b ->
+          (if any (\(_, p) -> O.nameId p == target) ps then 0 else insideAnyLam target r)
+            + (if O.nameId j == target then 0 else insideAnyLam target b)
+        IR.CJoinRec _ ds b ->
+          if any (\(j, _, _) -> O.nameId j == target) ds
+            then 0
+            else
+              sum [if any (\(_, p) -> O.nameId p == target) ps then 0 else insideAnyLam target r | (_, ps, r) <- ds]
+                + insideAnyLam target b
+        IR.CJump _ args -> sum (map (insideAnyLam target) args)
+        IR.CCase s mb _ alts ->
+          let shadowed = case mb of T.Just n -> O.nameId n == target; T.Nothing -> False
+              altCount (IR.CoreAlt pat rhs) =
+                if shadowed || any (\n -> O.nameId n == target) (X.patternNames pat)
+                  then 0
+                  else insideAnyLam target rhs
+           in insideAnyLam target s + sum (map altCount alts)
+        _ -> 0
+      hasAnySeq expr =
+        case IR.isSeqCore expr of
+          T.Just _ -> True
+          T.Nothing -> case expr of
+            IR.CPrim T.PSeq -> True
+            IR.CApp f a -> hasAnySeq f || hasAnySeq a
+            IR.CLam _ _ b -> hasAnySeq b
+            IR.CLet _ _ r b -> hasAnySeq r || hasAnySeq b
+            IR.CLetRec ds b -> any (\(_, _, r) -> hasAnySeq r) ds || hasAnySeq b
+            IR.CJoin _ _ _ r b -> hasAnySeq r || hasAnySeq b
+            IR.CJoinRec _ ds b -> any (\(_, _, r) -> hasAnySeq r) ds || hasAnySeq b
+            IR.CJump _ args -> any hasAnySeq args
+            IR.CCase s _ _ alts -> hasAnySeq s || any (\(IR.CoreAlt _ rhs) -> hasAnySeq rhs) alts
+            _ -> False
+      -- Find a hoisted CLet binding `v = rhsTarget` outside any lambda and return (bound ID, let body).
+      findHoistedLets rhsTarget expr = case expr of
+        IR.CLet n IR.RepPtr r b ->
+          (if O.sameStableInput rhsTarget r then [(O.nameId n, b)] else []) ++ findHoistedLets rhsTarget r ++ findHoistedLets rhsTarget b
+        IR.CApp f a -> findHoistedLets rhsTarget f ++ findHoistedLets rhsTarget a
+        IR.CLetRec ds b -> concatMap (\(_, _, r) -> findHoistedLets rhsTarget r) ds ++ findHoistedLets rhsTarget b
+        IR.CJoin _ _ _ r b -> findHoistedLets rhsTarget r ++ findHoistedLets rhsTarget b
+        IR.CJoinRec _ ds b -> concatMap (\(_, _, r) -> findHoistedLets rhsTarget r) ds ++ findHoistedLets rhsTarget b
+        IR.CJump _ args -> concatMap (findHoistedLets rhsTarget) args
+        IR.CCase s _ _ alts -> findHoistedLets rhsTarget s ++ concatMap (\(IR.CoreAlt _ rhs) -> findHoistedLets rhsTarget rhs) alts
+        _ -> []
+      -- Independent lazy Core evaluator supporting CCase (including strict isSeqCore), CLet, CLetRec, CLam, CApp, PAddInt/PMulInt.
+      evalCore env term =
+        let applyV fnVal argVal = case fnVal of
+              ScopeEvalFn fn -> fn argVal
+              _ -> error "expected function value"
+            asI v = case v of
+              ScopeEvalInt i -> i
+              _ -> error "expected int value"
+            matchCon v = case v of
+              ScopeEvalCon tag fields -> (tag, fields)
+              _ -> error "expected constructor value"
+            eval e t = case t of
+              IR.CInt i -> ScopeEvalInt i
+              IR.CVar n -> e Map.! O.nameId n
+              IR.CLam n _ b -> ScopeEvalFn (\arg -> eval (Map.insert (O.nameId n) arg e) b)
+              IR.CApp f a -> applyV (eval e f) (eval e a)
+              IR.CLet n _ r b -> eval (Map.insert (O.nameId n) (eval e r) e) b
+              IR.CLetRec ds b ->
+                let inside = Map.union (Map.fromList [(O.nameId n, eval inside r) | (n, _, r) <- ds]) e
+                 in eval inside b
+              IR.CPrim T.PAddInt -> ScopeEvalFn (\a -> ScopeEvalFn (\b -> ScopeEvalInt (asI a + asI b)))
+              IR.CPrim T.PMulInt -> ScopeEvalFn (\a -> ScopeEvalFn (\b -> ScopeEvalInt (asI a * asI b)))
+              IR.CCase s mb _ alts ->
+                let sv = eval e s
+                    eBase = case mb of T.Nothing -> e; T.Just n -> Map.insert (O.nameId n) sv e
+                    step [] = error "non-exhaustive case in evaluator"
+                    step (IR.CoreAlt (T.XDefaultPattern mp) rhs : _) =
+                      let e' = case mp of T.Nothing -> eBase; T.Just n -> Map.insert (O.nameId n) sv eBase
+                       in seq sv (eval e' rhs)
+                    step (IR.CoreAlt (T.XConstructorPattern tag ps) rhs : rest) =
+                      let (actualTag, fs) = matchCon sv
+                       in if actualTag == H.unpack tag
+                            then
+                              let e' = foldl (\m (mp, fv) -> case mp of T.Just n -> Map.insert (O.nameId n) fv m; T.Nothing -> m) eBase (zip ps fs)
+                               in eval e' rhs
+                            else step rest
+                 in step alts
+              _ -> error "unsupported evaluator CoreExpr"
+         in eval env term
+      applyList fnVal vals = foldl (\f a -> case f of ScopeEvalFn g -> g a; _ -> error "apply non-fn") fnVal vals
+      asIntVal v = case v of ScopeEvalInt i -> i; _ -> error "not int"
+
+  -- 1a. Pre-inlining sharing through full optimizeChecked (higher-order callback shape):
+  --     locks exact hoisted call `expensive d1 d2`, callback use of hoisted var, absence of
+  --     both PSeq and CCase seq (isSeqCore), and lazy-panic semantics when callback is unused.
+  do
+    let expensive = name 99001
+        d1 = name 99002
+        d2 = name 99003
+        mapFn = name 99004
+        rows = name 99005
+        sel = name 99006
+        aP = name 99007
+        bP = name 99008
+        row = name 99009
+        selRhs = lamE aP (lamE bP (IR.mkApp (IR.CVar expensive) [IR.CVar aP, IR.CVar bP]))
+        prog =
+          lamE expensive
+            ( lamE d1
+                ( lamE d2
+                    ( lamE mapFn
+                        ( lamE rows
+                            ( letE sel selRhs
+                                ( IR.mkApp
+                                    (IR.CVar mapFn)
+                                    [ lamE row (prim T.PAddInt [IR.mkApp (IR.CVar sel) [IR.CVar d1, IR.CVar d2], IR.CVar row]),
+                                      IR.CVar rows
+                                    ]
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        opt = O.optimizeChecked prog
+        (outerParams, optBody) = IR.lambdasWithRep opt
+        (expN, d1N, d2N) = case outerParams of
+          (p0, _) : (p1, _) : (p2, _) : _ -> (p0, p1, p2)
+          _ -> error "Route B 1a missing outer params"
+        expectedCall = IR.mkApp (IR.CVar expN) [IR.CVar d1N, IR.CVar d2N]
+        hoistedIds = findHoistedLets expectedCall optBody
+        hoistedUsedInCallback = case hoistedIds of
+          [(hid, scopeBody)] -> insideAnyLam hid scopeBody == 1
+          _ -> False
+    check "Route B 1a optimizeChecked preserves outer params" 5 (length outerParams)
+    check "Route B 1a exact expensive d1 d2 call is hoisted once outside callback and used inside it"
+      (1, 0, True)
+      (countVar (O.nameId expN) optBody, insideAnyLam (O.nameId expN) optBody, hoistedUsedInCallback)
+    check "Route B 1a hoisted call stays lazy (no PSeq or CCase seq)" False (hasAnySeq optBody)
+    let optVal = evalCore Map.empty opt
+        panicExp = ScopeEvalFn (\_ -> ScopeEvalFn (\_ -> error "unused-callback-expensive"))
+        ignoreMap = ScopeEvalFn (\_ -> ScopeEvalFn (\_ -> ScopeEvalInt (0 :: H.Int)))
+        twiceMap = ScopeEvalFn (\cb -> ScopeEvalFn (\_ -> ScopeEvalInt (asIntVal (applyList cb [ScopeEvalInt 10]) + asIntVal (applyList cb [ScopeEvalInt 20]))))
+        realExp = ScopeEvalFn (\a -> ScopeEvalFn (\b -> ScopeEvalInt (asIntVal a * 100 + asIntVal b)))
+    unusedRes <- try (evaluate (asIntVal (applyList optVal [panicExp, ScopeEvalInt 3, ScopeEvalInt 5, ignoreMap, ScopeEvalInt 0]))) :: IO (Either ErrorCall H.Int)
+    usedRes <- evaluate (asIntVal (applyList optVal [realExp, ScopeEvalInt 3, ScopeEvalInt 5, twiceMap, ScopeEvalInt 0]))
+    check "Route B 1a unused callback keeps hoisted expensive call unforced" (Right (0 :: H.Int)) (either (Left . displayException) Right unusedRes)
+    check "Route B 1a active callback computes exact shared value" (640 :: H.Int) usedRes
+
+  -- 1b. Pre-inlining sharing through full optimizeChecked (recursive loop shape):
+  --     locks exact hoisted call `expensive d1 d2`, loop-body use, no PSeq/CCase seq,
+  --     and lazy-panic preservation on empty list Nil.
+  do
+    let expensive = name 99021
+        d1 = name 99022
+        d2 = name 99023
+        xs = name 99024
+        sel = name 99025
+        aP = name 99026
+        bP = name 99027
+        loop = name 99028
+        ys = name 99029
+        y = name 99030
+        ys' = name 99031
+        selRhs = lamE aP (lamE bP (IR.mkApp (IR.CVar expensive) [IR.CVar aP, IR.CVar bP]))
+        loopRhs =
+          lamE ys
+            ( caseE
+                (IR.CVar ys)
+                [ IR.CoreAlt (T.XConstructorPattern "Nil" []) (intLit 0),
+                  IR.CoreAlt
+                    (T.XConstructorPattern "Cons" [T.Just y, T.Just ys'])
+                    ( prim
+                        T.PAddInt
+                        [ IR.mkApp (IR.CVar sel) [IR.CVar d1, IR.CVar d2],
+                          appE (IR.CVar loop) (IR.CVar ys')
+                        ]
+                    )
+                ]
+            )
+        prog =
+          lamE expensive
+            ( lamE d1
+                ( lamE d2
+                    ( lamE xs
+                        ( letE sel selRhs
+                            ( letRecE [(loop, loopRhs)]
+                                (appE (IR.CVar loop) (IR.CVar xs))
+                            )
+                        )
+                    )
+                )
+            )
+        opt = O.optimizeChecked prog
+        (outerParams, optBody) = IR.lambdasWithRep opt
+        (expN, d1N, d2N) = case outerParams of
+          (p0, _) : (p1, _) : (p2, _) : _ -> (p0, p1, p2)
+          _ -> error "Route B 1b missing outer params"
+        expectedCall = IR.mkApp (IR.CVar expN) [IR.CVar d1N, IR.CVar d2N]
+        hoistedIds = findHoistedLets expectedCall optBody
+        hoistedUsedInLoop = case hoistedIds of
+          [(hid, scopeBody)] -> insideAnyLam hid scopeBody == 1
+          _ -> False
+    check "Route B 1b optimizeChecked preserves outer params" 4 (length outerParams)
+    check "Route B 1b exact expensive d1 d2 call is hoisted once outside loop and used inside it"
+      (1, 0, True)
+      (countVar (O.nameId expN) optBody, insideAnyLam (O.nameId expN) optBody, hoistedUsedInLoop)
+    check "Route B 1b hoisted call stays lazy (no PSeq or CCase seq)" False (hasAnySeq optBody)
+    let optVal = evalCore Map.empty opt
+        panicExp = ScopeEvalFn (\_ -> ScopeEvalFn (\_ -> error "unused-loop-expensive"))
+        realExp = ScopeEvalFn (\a -> ScopeEvalFn (\b -> ScopeEvalInt (asIntVal a * 100 + asIntVal b)))
+        nilV = ScopeEvalCon "Nil" []
+        consV h t = ScopeEvalCon "Cons" [h, t]
+    emptyRes <- try (evaluate (asIntVal (applyList optVal [panicExp, ScopeEvalInt 3, ScopeEvalInt 5, nilV]))) :: IO (Either ErrorCall H.Int)
+    nonEmptyRes <- evaluate (asIntVal (applyList optVal [realExp, ScopeEvalInt 3, ScopeEvalInt 5, consV (ScopeEvalInt 1) (consV (ScopeEvalInt 2) nilV)]))
+    check "Route B 1b empty list keeps hoisted expensive call unforced" (Right (0 :: H.Int)) (either (Left . displayException) Right emptyRes)
+    check "Route B 1b two-element list computes exact shared value" (610 :: H.Int) nonEmptyRes
+
+  -- 2. Factory isolation across BOTH real factory shells `((), \imp -> ...)` and
+  --    `let f = \imp -> ... in ((), f)` for short (1, 15) and long (16) spines,
+  --    plus standalone 15 vs 16 declaration / CLetRec-row boundary controls.
+  do
+    let expTop = name 99100
+        expLoc = name 99101
+        d1 = name 99102
+        d2 = name 99103
+        mapFn = name 99104
+        rows = name 99105
+        topW = name 99106
+        localW = name 99107
+        p1 = name 99108
+        p2 = name 99109
+        q1 = name 99110
+        q2 = name 99111
+        cbArg = name 99112
+        topWRhs = lamE p1 (lamE p2 (IR.mkApp (IR.CVar expTop) [IR.CVar p1, IR.CVar p2]))
+        localWRhs = lamE q1 (lamE q2 (IR.mkApp (IR.CVar expLoc) [IR.CVar q1, IR.CVar q2]))
+        callerBody useVar =
+          lamE d1
+            ( lamE d2
+                ( letE localW localWRhs
+                    ( IR.mkApp
+                        (IR.CVar mapFn)
+                        [ lamE cbArg (prim T.PAddInt [prim T.PAddInt [IR.mkApp (IR.CVar topW) [IR.CVar d1, IR.CVar d2], IR.mkApp (IR.CVar localW) [IR.CVar d1, IR.CVar d2]], useVar]),
+                          IR.CVar rows
+                        ]
+                    )
+                )
+            )
+        -- Live non-constant declarations so checkedIdentitiesUnique preserves exact count into scopeTop.
+        mkSpineLets extraCount =
+          let build 0 prev = callerBody prev
+              build k prev =
+                let n = name (99200 + k)
+                 in letE n (appE (IR.CVar mapFn) prev) (build (k - 1) (IR.CVar n))
+           in letE topW topWRhs (build extraCount (IR.CVar rows))
+        mkSpineRecRows recRows =
+          let rName i = name (99250 + i)
+              defs =
+                [ (rName i, appE (IR.CVar mapFn) (IR.CVar (rName (if i == 1 then recRows else i - 1))))
+                | i <- [1 .. recRows]
+                ]
+           in letE topW topWRhs (letRecE defs (callerBody (IR.CVar (rName recRows))))
+        mkLamWithSpine spine =
+          lamE expTop (lamE expLoc (lamE mapFn (lamE rows spine)))
+        -- Observe whether topW (expTop) was isolated (stays inside inner callback = 1) vs hoisted (0),
+        -- while localW (expLoc) is always hoisted outside inner callback (0).
+        stripSpine expr = case expr of
+          IR.CLet _ _ _ b -> stripSpine b
+          IR.CLetRec _ b -> stripSpine b
+          _ -> expr
+        observeLam lamBody =
+          let (ps, body) = IR.lambdasWithRep lamBody
+              (_, callerInner) = IR.lambdasWithRep (stripSpine body)
+           in case ps of
+                (tN, _) : (lN, _) : _ -> (insideAnyLam (O.nameId tN) callerInner, insideAnyLam (O.nameId lN) callerInner)
+                _ -> (-1, -1)
+        observeFactory optTerm = case optTerm of
+          IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) lamBody -> observeLam lamBody
+          IR.CLet _ _ lamBody (IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) _) -> observeLam lamBody
+          _ -> observeLam optTerm
+        pairWrap e = IR.mkApp (IR.CCon "(,)") [IR.CCon "()", e]
+        letPairWrap e = letE (name 99150) e (IR.mkApp (IR.CCon "(,)") [IR.CCon "()", var 99150])
+    check "Route B 2a short ((), lam) factory (1 decl) isolates topW and hoists localW"
+      (1, 0) (observeFactory (O.optimizeChecked (pairWrap (mkLamWithSpine (mkSpineLets 0)))))
+    check "Route B 2b short let-wrapped factory (1 decl) isolates topW and hoists localW"
+      (1, 0) (observeFactory (O.optimizeChecked (letPairWrap (mkLamWithSpine (mkSpineLets 0)))))
+    check "Route B 2c ((), lam) factory at 15 decls isolates topW and hoists localW"
+      (1, 0) (observeFactory (O.optimizeChecked (pairWrap (mkLamWithSpine (mkSpineLets 14)))))
+    check "Route B 2d ((), lam) factory at 16 decls isolates topW and hoists localW"
+      (1, 0) (observeFactory (O.optimizeChecked (pairWrap (mkLamWithSpine (mkSpineLets 15)))))
+    check "Route B 2e standalone short lambda (15 decls) stays local and hoists both"
+      (0, 0) (observeFactory (O.optimizeChecked (mkLamWithSpine (mkSpineLets 14))))
+    check "Route B 2f standalone long lambda (16 decls) isolates topW and hoists localW"
+      (1, 0) (observeFactory (O.optimizeChecked (mkLamWithSpine (mkSpineLets 15))))
+    check "Route B 2g standalone lambda with 1+14 CLetRec rows (15 total) stays local"
+      (0, 0) (observeFactory (O.optimizeChecked (mkLamWithSpine (mkSpineRecRows 14))))
+    check "Route B 2h standalone lambda with 1+15 CLetRec rows (16 total) isolates topW"
+      (1, 0) (observeFactory (O.optimizeChecked (mkLamWithSpine (mkSpineRecRows 15))))
+
+  -- 3. Partial immediate beta-redex sharing and shadowing through full optimizeChecked.
+  do
+    let expensive = name 99160
+        otherFn = name 99161
+        d1 = name 99162
+        d2 = name 99163
+        mapFn = name 99164
+        rows = name 99165
+        sel = name 99166
+        aP = name 99167
+        bP = name 99168
+        xP = name 99169
+        row = name 99170
+        selRhs = lamE aP (lamE bP (IR.mkApp (IR.CVar expensive) [IR.CVar aP, IR.CVar bP]))
+        -- Partial beta-redex `(\x row -> sel x d2 + row) d1` applied to mapFn:
+        partialProg =
+          lamE expensive
+            ( lamE d1
+                ( lamE d2
+                    ( lamE mapFn
+                        ( lamE rows
+                            ( letE sel selRhs
+                                ( IR.mkApp
+                                    (IR.CVar mapFn)
+                                    [ appE (lamE xP (lamE row (prim T.PAddInt [IR.mkApp (IR.CVar sel) [IR.CVar xP, IR.CVar d2], IR.CVar row]))) (IR.CVar d1),
+                                      IR.CVar rows
+                                    ]
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        partialOpt = O.optimizeChecked partialProg
+        (pParams, pBody) = IR.lambdasWithRep partialOpt
+        pExpId = case pParams of (p0, _) : _ -> O.nameId p0; [] -> -1
+        -- Shadowing beta-redex `(\sel row -> sel d1 d2 + row) otherFn`:
+        shadowProg =
+          lamE expensive
+            ( lamE otherFn
+                ( lamE d1
+                    ( lamE d2
+                        ( lamE row
+                            ( letE sel selRhs
+                                ( IR.mkApp
+                                    (lamE sel (lamE xP (prim T.PAddInt [IR.mkApp (IR.CVar sel) [IR.CVar d1, IR.CVar d2], IR.CVar xP])))
+                                    [IR.CVar otherFn, IR.CVar row]
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        shadowOpt = O.optimizeChecked shadowProg
+        realExp = ScopeEvalFn (\a -> ScopeEvalFn (\b -> ScopeEvalInt (asIntVal a * 100 + asIntVal b)))
+        realOther = ScopeEvalFn (\a -> ScopeEvalFn (\b -> ScopeEvalInt (asIntVal a + asIntVal b)))
+        shadowRes = asIntVal (applyList (evalCore Map.empty shadowOpt) [realExp, realOther, ScopeEvalInt 3, ScopeEvalInt 5, ScopeEvalInt 10])
+    check "Route B 3a partial beta-redex hoists call depending on applied param outside remaining lambda"
+      (1, 0, False)
+      (countVar pExpId pBody, insideAnyLam pExpId pBody, hasAnySeq pBody)
+    check "Route B 3b beta-redex shadowing local worker preserves shadowed semantics"
+      (18 :: H.Int)
+      shadowRes
+
+  -- 4. End-to-end optimizeChecked preserves Wave 6A direct @mlf.st.worker. lowering
+  --    with 2 direct calls and 0 @mlf_execute_st_lazy in caller.
+  do
+    let stBind a k = prim T.PSTBind [a, k]
+        stRet v = prim T.PSTReturn [v]
+        runSTApp a = prim T.PRunST [a]
+        envP = name 99301
+        helperF = name 99302
+        hArr = name 99303
+        hIdx = name 99304
+        hVal = name 99305
+        arrN = name 99306
+        ignN = name 99307
+        stepReadWrite k next =
+          stBind
+            (prim T.PReadSTArray [IR.CVar hArr, IR.CVar hIdx])
+            ( lamE (name (99310 + k))
+                ( stBind
+                    (prim T.PWriteSTArray [IR.CVar hArr, IR.CVar hIdx, prim T.PAddInt [var (99310 + k), intLit k]])
+                    (lamE (name (99320 + k)) next)
+                )
+            )
+        helperRhs =
+          lamE hArr
+            ( lamE hIdx
+                ( stepReadWrite 1
+                    ( stepReadWrite 2
+                        ( stepReadWrite 3
+                            ( stBind
+                                (prim T.PReadSTArray [IR.CVar hArr, IR.CVar hIdx])
+                                (lamE hVal (stRet (prim T.PAddInt [IR.CVar hVal, intLit 1])))
+                            )
+                        )
+                    )
+                )
+            )
+        crateBody =
+          lamE envP
+            ( letE helperF helperRhs
+                ( runSTApp
+                    ( stBind
+                        (prim T.PNewSTArray [intLit 2, intLit 10])
+                        ( lamE arrN
+                            ( stBind
+                                (prim T.PWriteSTArray [IR.CVar arrN, intLit 0, intLit 41])
+                                ( lamE ignN
+                                    ( stBind
+                                        (IR.mkApp (IR.CVar helperF) [IR.CVar arrN, IR.CVar envP])
+                                        (lamE (name 99308) (IR.mkApp (IR.CVar helperF) [IR.CVar arrN, IR.CVar envP]))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        optimized = O.optimizeChecked crateBody
+    case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty M.empty M.empty (IR.CApp optimized (intLit 0)) of
+      T.Left err -> fail ("Route B 4 end-to-end optimizeChecked ST codegen failed: " ++ H.unpack err)
+      T.Right (_, chunks) -> do
+        let ir = unlines (map H.unpack chunks)
+            splitDefs [] = []
+            splitDefs (l : ls)
+              | "define " `isPrefixOf` l =
+                  let (body, rest) = break (== "}") ls
+                   in (l : body) : splitDefs (drop 1 rest)
+              | otherwise = splitDefs ls
+            defs = splitDefs (lines ir)
+            hasWorkerDef = any (\d -> case d of { hdr : _ -> "define private ptr @mlf.st.worker." `isPrefixOf` hdr; [] -> False }) defs
+            callerDefs = [d | d <- defs, any ("@mlf_st_new_array" `isInfixOf`) d]
+            directWorkerCalls = length [l | d <- callerDefs, l <- d, "call ptr @mlf.st.worker." `isInfixOf` l]
+            callerHasLazyExec = any (\d -> any ("call ptr @mlf_execute_st_lazy(" `isInfixOf`) d) callerDefs
+        check "Route B 4 full optimizeChecked ST helper keeps 2 direct @mlf.st.worker. calls and 0 @mlf_execute_st_lazy in caller"
+          (True, 2, False)
+          (hasWorkerDef && not (null callerDefs), directWorkerCalls, callerHasLazyExec)
+
+  -- 5. Identity supply threshold & float budget rollback regressions (P0-1 & P2-1):
+  --    (a) maxBound-6 dead worker does not exhaust identity supply;
+  --    (b) exact threshold L = 2^62 - 1 boundary observability via optimizeCheckedUnique;
+  --    (c) balanced tree T_6 (64 leaves) and 32 vs 33 per-worker / 512 vs 513 per-pass budget rollback.
+  do
+    let hiA = name (maxBound - 6)
+        fN = name 10
+        xN = name 11
+        gN = name 12
+        yN = name 13
+        deadTight =
+          lamE hiA
+            ( letE fN (lamE xN (intLit 1))
+                ( letE gN (lamE yN (appE (IR.CVar fN) (IR.CVar hiA)))
+                    (intLit 0)
+                )
+            )
+        tightOut = O.optimizeChecked deadTight
+    check "Route B 5a maxBound-6 dead worker does not exhaust identity supply" True $
+      case tightOut of
+        IR.CLam n IR.RepPtr (IR.CInt 0) -> O.nameId n == 0
+        _ -> False
+
+    -- 5b: Direct supply threshold L = 4611686018427387903 observability on unique Core.
+    let limitL :: H.Int
+        limitL = 4611686018427387903
+        uA = name 1
+        uF = name 2
+        uX = name 3
+        uG = name 4
+        uY = name 5
+        deadOne = lamE uA (letE uF (lamE uX (intLit 1)) (letE uG (lamE uY (appE (IR.CVar uF) (IR.CVar uA))) (intLit 0)))
+        deadTwo = lamE uA (letE uF (lamE uX (intLit 1)) (letE uG (lamE uY (prim T.PAddInt [appE (IR.CVar uF) (IR.CVar uA), appE (IR.CVar uF) (IR.CVar uA)])) (intLit 0)))
+        (_, endAtLm1) = O.runFresh (O.optimizeCheckedUnique deadOne) (limitL - 1)
+        (_, endAtL) = O.runFresh (O.optimizeCheckedUnique deadOne) limitL
+        (_, endTwoAtLm1) = O.runFresh (O.optimizeCheckedUnique deadTwo) (limitL - 1)
+        (_, endTwoAtLm2) = O.runFresh (O.optimizeCheckedUnique deadTwo) (limitL - 2)
+    check "Route B 5b supply threshold L: L-1->L (1 float), L->L (skip), L-1 rollback on 2 floats, L-2->L (2 floats)"
+      (limitL, limitL, limitL - 1, limitL)
+      (endAtLm1, endAtL, endTwoAtLm1, endTwoAtLm2)
+
+    -- 5c: Balanced tree T_6 (64 leaves > 32 worker budget) rolls back cleanly on both live & dead shapes,
+    --     and distinct-arg 32 vs 33 per-worker + 512 vs 513 per-pass boundaries are exact.
+    let mkBalanced :: H.Int -> IR.CoreExpr -> IR.CoreExpr
+        mkBalanced 0 leaf = leaf
+        mkBalanced h leaf = prim T.PAddInt [mkBalanced (h - 1) leaf, mkBalanced (h - 1) leaf]
+        btE = name 101
+        btD = name 102
+        btK = name 103
+        btW = name 104
+        btP = name 105
+        btR = name 106
+        btLive =
+          lamE btE
+            ( lamE btD
+                ( lamE btK
+                    ( letE btW (lamE btP (appE (IR.CVar btE) (IR.CVar btP)))
+                        (appE (IR.CVar btK) (lamE btR (mkBalanced 6 (appE (IR.CVar btW) (IR.CVar btD)))))
+                    )
+                )
+            )
+        btDead =
+          lamE btE
+            ( lamE btD
+                ( letE btW (lamE btP (appE (IR.CVar btE) (IR.CVar btP)))
+                    (letE btK (lamE btR (mkBalanced 6 (appE (IR.CVar btW) (IR.CVar btD)))) (intLit 0))
+                )
+            )
+        (_, btDeadEnd) = O.runFresh (O.optimizeCheckedUnique btDead) 500
+        btLiveOpt = O.optimizeChecked btLive
+        btVal = evalCore Map.empty btLiveOpt
+        btFn = ScopeEvalFn (\x -> ScopeEvalInt (asIntVal x + 1))
+        btCall = ScopeEvalFn (\cb -> applyList cb [ScopeEvalInt 0])
+        btRes = asIntVal (applyList btVal [btFn, ScopeEvalInt 2, btCall])
+    check "Route B 5c balanced T_6 (64 leaves) aborts pre-pass cleanly (0 seed consumed on dead) and preserves live value 192"
+      (500 :: H.Int, 192 :: H.Int)
+      (btDeadEnd, btRes)
+
+    let mkDistinctSum :: H.Int -> IR.CoreExpr
+        mkDistinctSum k =
+          let calls = [appE (IR.CVar uF) (var (200 + i)) | i <- [1 .. k]]
+           in foldr1 (\a b -> prim T.PAddInt [a, b]) calls
+        wrapArgs nArgs body = foldr (\i acc -> lamE (name (200 + i)) acc) body [1 .. nArgs]
+        deadDistinct k =
+          wrapArgs k (letE uF (lamE uX (intLit 1)) (letE uG (lamE uY (mkDistinctSum k)) (intLit 0)))
+        (_, end32) = O.runFresh (O.optimizeCheckedUnique (deadDistinct 32)) 500
+        (_, end33) = O.runFresh (O.optimizeCheckedUnique (deadDistinct 33)) 500
+    check "Route B 5d per-worker float budget: 32 distinct floats -> 532, 33 -> rollback 500"
+      (532 :: H.Int, 500 :: H.Int)
+      (end32, end33)
+
+    let mkDeadCallbacks nCbs perCb extra =
+          let cbBody i c = lamE (name (700 + i)) (mkDistinctSum c)
+              cbs = [cbBody i perCb | i <- [1 .. nCbs]] ++ (if extra > 0 then [cbBody 99 extra] else [])
+              deadTree = foldr1 (\a b -> prim T.PAddInt [a, b]) cbs
+           in wrapArgs 32 (letE uF (lamE uX (intLit 1)) (letE (name 899) deadTree (intLit 0)))
+        (_, end512) = O.runFresh (O.optimizeCheckedUnique (mkDeadCallbacks 16 32 0)) 500
+        (_, end513) = O.runFresh (O.optimizeCheckedUnique (mkDeadCallbacks 16 32 1)) 500
+    check "Route B 5e per-pass float budget: 512 total floats -> 1012, 513 -> rollback 500"
+      (1012 :: H.Int, 500 :: H.Int)
+      (end512, end513)
+
+  -- 6. Legacy public entrypoint laziness & demand preservation (P1-1):
+  --    scopeSharedCalls, collectScopeCalls, and unowned optimizeLetSharing keep original behavior.
+  do
+    let bad = name (error "unused public scope binder identity")
+        worker = lamE (name 3) (intLit 1)
+    check "Route B 6a public scopeSharedCalls leaves bad worker lazy before PAddInt 1 2" 500 $
+      snd (O.runFresh (O.scopeSharedCalls True IM.empty (letE bad worker (prim T.PAddInt [intLit 1, intLit 2]))) 500)
+    check "Route B 6b public collectScopeCalls leaves bad let binder lazy before leaf" 500 $
+      snd (O.runFresh (O.collectScopeCalls (IM.singleton 60 1) IS.empty (letE bad (intLit 1) (intLit 0))) 500)
+    patErr <- try (evaluate (snd (O.runFresh (O.scopeSharedCalls True IM.empty (caseE (intLit 0) [IR.CoreAlt (error "pat") (lamE (name 5) (intLit 1))])) 500)))
+      :: IO (Either ErrorCall H.Int)
+    check "Route B 6c public scopeSharedCalls preserves empty-map case pattern demand" "pat"
+      (either (takeWhile (/= '\n') . displayException) show patErr)
+    let outer (O.Fresh _) = (1 :: H.Int)
+    termErr1 <- try (evaluate (outer (O.scopeSharedCalls True IM.empty (error "term")))) :: IO (Either ErrorCall H.Int)
+    termErr2 <- try (evaluate (outer (O.collectScopeCalls IM.empty IS.empty (error "term")))) :: IO (Either ErrorCall H.Int)
+    check "Route B 6d public scopeSharedCalls/collectScopeCalls preserve immediate term demand on Fresh match" ("term", "term")
+      (either (takeWhile (/= '\n') . displayException) show termErr1, either (takeWhile (/= '\n') . displayException) show termErr2)
+    let unownedTerm =
+          lamE (name 10)
+            ( letE (name 11) (lamE (name 12) (intLit 1))
+                (letE (name 13) (lamE bad (intLit 2)) (intLit 0))
+            )
+    check "Route B 6e unowned optimizeLetSharing leaves unused lambda param ID lazy" 500 $
+      snd (O.runFresh (O.optimizeLetSharing True (\_ -> O.freshPure unownedTerm) (intLit 0)) 500)
+
+  -- 7. Deep mixed CLet/CLetRec spines and wide structures (P0-2/P0-3/P0-4 & P1-2):
+  --    (a) 2000 live interleaved CLet/CLetRec inside callback;
+  --    (b) 300-arity worker with distinct endpoints + 1000-def live CLetRec & 1000-alt CCase INSIDE callback;
+  --    (c) direct optimizeCheckedUnique 300-arity vs 299-arity dead-callback seed observability.
+  do
+    let expensive = name 99600
+        d1 = name 99601
+        d2 = name 99602
+        mapFn = name 99603
+        rows = name 99604
+        sel = name 99605
+        aP = name 99606
+        bP = name 99607
+        row = name 99608
+        selRhs = lamE aP (lamE bP (IR.mkApp (IR.CVar expensive) [IR.CVar aP, IR.CVar bP]))
+        leafUse tailV = prim T.PAddInt [IR.mkApp (IR.CVar sel) [IR.CVar d1, IR.CVar d2], tailV]
+        -- 7a: 2000 live non-constant interleaved CLet + single-member CLetRec inside callback body
+        mkMixed k prev =
+          if k <= (0 :: H.Int)
+            then leafUse prev
+            else
+              let n = name (600000 + k)
+                  rhs = prim T.PAddInt [prev, intLit 1]
+                  k' = k - 1
+                  rest = seq k' (mkMixed k' (IR.CVar n))
+               in if k `mod` 2 == 0
+                    then letRecE [(n, rhs)] rest
+                    else letE n rhs rest
+        mixedProg =
+          lamE expensive
+            ( lamE d1
+                ( lamE d2
+                    ( lamE mapFn
+                        ( lamE rows
+                            ( letE sel selRhs
+                                (IR.mkApp (IR.CVar mapFn) [lamE row (mkMixed 2000 (IR.CVar row)), IR.CVar rows])
+                            )
+                        )
+                    )
+                )
+            )
+        mixedOpt = O.optimizeChecked mixedProg
+        (mPs, mBody) = IR.lambdasWithRep mixedOpt
+        mExpId = case mPs of (p0, _) : _ -> O.nameId p0; [] -> -1
+    check "Route B 7a 2000 live interleaved CLet/CLetRec inside callback hoists sel cleanly"
+      (5, 1, 0, False)
+      (length mPs, countVar mExpId mBody, insideAnyLam mExpId mBody, hasAnySeq mBody)
+
+    -- 7b: Outer spine has only `sel` (1 < 16 -> registered in arities!), while the 1000-def
+    --     live CLetRec and 1000-alt CCase sit INSIDE `\row -> ...`, with distinct endpoints d1/d2.
+    let wideParams = [name (610000 + i) | i <- [1 .. 300]]
+        wideWorkerRhs = foldr lamE (IR.mkApp (IR.CVar expensive) [IR.CVar (head wideParams), IR.CVar (last wideParams)]) wideParams
+        wideArgs300 = IR.CVar d1 : replicate 298 (IR.CVar d1) ++ [IR.CVar d2]
+        wideCall = IR.mkApp (IR.CVar sel) wideArgs300
+        wRecName i = name (620000 + i)
+        wideRecDefs =
+          [ (wRecName i, appE (IR.CVar mapFn) (IR.CVar (wRecName (if i == 1 then 1000 else i - 1))))
+          | i <- [1 .. 1000]
+          ]
+        wideAlts =
+          [ IR.CoreAlt
+              (T.XConstructorPattern (H.literal ("C" ++ show i)) [])
+              (if i == 1000 then prim T.PAddInt [wideCall, IR.CVar (wRecName 1000)] else IR.CVar (wRecName 1000))
+          | i <- [1 .. 1000]
+          ]
+        wideProg =
+          lamE expensive
+            ( lamE d1
+                ( lamE d2
+                    ( lamE mapFn
+                        ( lamE rows
+                            ( letE sel wideWorkerRhs
+                                (IR.mkApp (IR.CVar mapFn) [lamE row (letRecE wideRecDefs (caseE (IR.CVar row) wideAlts)), IR.CVar rows])
+                            )
+                        )
+                    )
+                )
+            )
+        wideOpt = O.optimizeChecked wideProg
+        (wPs, wBody) = IR.lambdasWithRep wideOpt
+        (wExpN, wD1N, wD2N) = case wPs of
+          (p0, _) : (p1, _) : (p2, _) : _ -> (p0, p1, p2)
+          _ -> error "Route B 7b missing outer params"
+        wExpectedCall = IR.mkApp (IR.CVar wExpN) [IR.CVar wD1N, IR.CVar wD2N]
+        wHoisted = findHoistedLets wExpectedCall wBody
+        wHoistedUsed = case wHoisted of
+          [(hid, scopeBody)] -> insideAnyLam hid scopeBody == 1
+          _ -> False
+    check "Route B 7b 300-arity worker (distinct d1/d2) + inner 1000-def CLetRec + 1000-alt CCase hoists exact call"
+      (5, 1, 0, True, False)
+      (length wPs, countVar (O.nameId wExpN) wBody, insideAnyLam (O.nameId wExpN) wBody, wHoistedUsed, hasAnySeq wBody)
+
+    -- 7c: Direct optimizeCheckedUnique 300-arity vs 299-arity dead-callback proof (no false green from commonCalls/DCE).
+    let wDeadParams = [name (1000 + i) | i <- [1 .. 300]]
+        wDeadWorker = foldr lamE (IR.mkApp (var 1) [IR.CVar (head wDeadParams), IR.CVar (last wDeadParams)]) wDeadParams
+        wDeadFullArgs = var 2 : replicate 298 (var 2) ++ [var 3]
+        wDeadUnderArgs = var 2 : replicate 297 (var 2) ++ [var 3]
+        mkDeadWide args =
+          lamE (name 1)
+            ( lamE (name 2)
+                ( lamE (name 3)
+                    ( letE (name 4) wDeadWorker
+                        (letE (name 5) (lamE (name 6) (IR.mkApp (var 4) args)) (intLit 0))
+                    )
+                )
+            )
+        (_, endWide300) = O.runFresh (O.optimizeCheckedUnique (mkDeadWide wDeadFullArgs)) 5000
+        (_, endWide299) = O.runFresh (O.optimizeCheckedUnique (mkDeadWide wDeadUnderArgs)) 5000
+    check "Route B 7c direct optimizeCheckedUnique 300-arity dead call consumes 1 seed, 299-arity consumes 0"
+      (5001 :: H.Int, 5000 :: H.Int)
+      (endWide300, endWide299)
+
 run :: IO ()
-run = localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = earlyScopeSharedCallsChecks >> localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
