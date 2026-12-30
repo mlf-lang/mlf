@@ -320,7 +320,7 @@ prepareMetadata iface = do
   traverseEither
     ( \entity -> do
         ensure
-          (intrinsic entity || Modules.isHiddenPrimitiveEntity entity || elem sameEntity entity exports)
+          (intrinsic entity || elem sameEntity entity exports)
           ("installed Prelude lacks exact visible Entity: " ++ Modules.label entity)
         case Modules.role entity of
           Modules.Value ->
@@ -349,7 +349,7 @@ prepareMetadata iface = do
     )
     entities
   contracts <- sourceContracts iface sourceValues
-  Right (Metadata names (Modules.publicPrimitiveInterface env) sourceValues protectedNames contracts)
+  Right (Metadata names env sourceValues protectedNames contracts)
 
 -- Preserve the canonical persistent-map shape as well as its entries. A
 -- stale size field must not affect later union/balance operations.

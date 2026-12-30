@@ -396,6 +396,15 @@ compilationEntry (CompilationModule _ _ entry _ _) = entry
 
 compilationExports (CompilationModule _ _ _ exports _) = exports
 
+-- Both initial publication and incremental admission project import
+-- selections against the same resolved local and external interfaces.
+compilationNamespaces (CompilationModules _ units _) external = do
+  let public unit = do
+        env <- compilationExports unit
+        Right (compilationName unit, env)
+  rows <- traverseEither public units
+  Right (M.union compareString (M.fromList compareString rows) external)
+
 compilationFrontend (CompilationModule _ _ _ _ frontend) = frontend
 
 compilationBindings = compose Modules.renamedBindings compilationContents

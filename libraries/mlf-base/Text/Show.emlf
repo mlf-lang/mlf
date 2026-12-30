@@ -1,7 +1,6 @@
 module Text.Show
   ( ShowS,
     Show (..),
-    showsPrec,
     shows,
     showChar,
     showString,
@@ -19,6 +18,5 @@ import MLF.Base.ReadShow
     showListWith,
     showParen,
     showString,
-    shows,
-    showsPrec
+    shows
   )

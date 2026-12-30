@@ -55,7 +55,7 @@ instance forall (f :: * -> *) (g :: * -> *) a. (Read1 f, Read1 g, Read a) => Rea
   readsPrec = readsPrec1
 
 instance forall (f :: * -> *) (g :: * -> *) a. (Show1 f, Show1 g, Show a) => Show (Compose f g a) where
-  show x = showsPrec1 0 x ""
+  showsPrec = showsPrec1
 
 instance forall (f :: * -> *) (g :: * -> *). (Functor f, Functor g) => Functor (Compose f g) where
   fmap f (Compose x) = Compose (fmap (fmap f) x)

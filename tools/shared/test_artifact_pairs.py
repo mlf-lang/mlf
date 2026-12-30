@@ -882,7 +882,9 @@ def checked_modules(scratch, compiler):
         invoke(*args)
         decision('shown', reason)
         tools.require(all(p.read_bytes() == b for p, b in expected.items()), 'derived Show output')
-    denied = spec('denied', dict(Denied='import MLF.Primitive\nbad = showsPrec'))
+    wide = spec('wide', dict(Wide='import MLF.Primitive\nrender = showsPrec 11 True []'))
+    invoke('--no-incremental', '--verify-artifacts', wide, '-o', work / 'wide', emit='checked-artifacts')
+    denied = spec('denied', dict(Denied='import MLF.Primitive hiding (showsPrec)\nbad = showsPrec'))
     invoke(denied, '-o', work / 'denied', error=b'name is not in scope: showsPrec\n')
     return {p.name: digest(raw).decode() for p, raw in pairs.items()}
 
@@ -1163,9 +1165,9 @@ readDefault = use (3 :: Int)""", ['Api'])
     build('Upper', upper, [*both, (mid, 'Mid')])
     dormant = spec('Dormant', 'dormant', 'hidden :: Int\nhidden = 73\nanswer = 1', exports=' (answer)')
     build('Dormant', dormant)
-    # Only Palette defines a Show instance. Client code using the public
-    # show method in the same package gets no access to the hidden selector.
-    plain = write('plain.emlf', 'module Plain where\nimport MLF.Primitive\nimport Palette (color)\n'
+    # Palette's derived instance may use showsPrec. Neither Plain's
+    # explicit selection nor its intrinsic import supplies that selector.
+    plain = write('plain.emlf', 'module Plain where\nimport MLF.Primitive (Show(show), Bool(..))\nimport Palette (color)\n'
                   'alpha = show True\nbeta = color\n')
     palette = spec('Palette', 'palette', 'import MLF.Primitive\ndata Color = Blue | White deriving Show\n'
                    'color = show Blue', others=[('Plain', plain)])

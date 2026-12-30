@@ -497,7 +497,7 @@ def main():
         producer = td.authenticate_build(receipt_path, producer_dir / 'bin', root=source)
         manifest = json.loads(source_manifest.read_text())
         require(manifest['primitive_abi'] == 'mlf-primitive-158-v14' and
-                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/20',
+                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/21',
                 'this finite suite requires the byte stream primitive ABI')
         lexer = (source / 'libraries/mlf-frontend/Bootstrap/Lexer.hs').read_text()
         require(re.findall(r'^primitiveAbi = "([^"]+)"', lexer, re.MULTILINE) == [manifest['primitive_abi']],

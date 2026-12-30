@@ -1108,7 +1108,7 @@ compileSourceResult report result mode paths source =
 rewritePreparedScript syntax mode program = do
   resolved <-
     if Lexer.isMlfHaskellSyntax syntax || Standalone.programHasDeferredFixity program
-      then Standalone.resolveStandaloneFixity mode rawEnvironment program
+      then Standalone.resolveStandaloneFixity mode (Modules.interfaceForSyntax syntax rawEnvironment) program
       else Right program
   Standalone.rewriteRootForProfile syntax mode (Modules.resolveNames rawNames) rawEnvironment resolved
 
