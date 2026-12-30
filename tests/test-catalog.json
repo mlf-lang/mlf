@@ -273,7 +273,8 @@
           "datatype closure invalidates relevant changes only",
           "instance candidate visibility participates in query keys",
           "query encodings preserve semantics and normalize lexical names",
-          "cache schemes are checked against stored implementations"
+          "cache schemes are checked against stored implementations",
+          "query graph index roundtrips 20000 rows in bounded stack"
         ],
         "aliases": {},
         "metrics": {}

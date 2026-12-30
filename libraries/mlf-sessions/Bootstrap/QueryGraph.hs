@@ -437,13 +437,13 @@ encodeIndex config nodes = do
   -- The same checked rows are stored as columns. Counts delimit read lists;
   -- payload rows carry presence only because validDigest proves that the
   -- payload address equals that row's result hash. Read order is unchanged.
-  mapM_
-    ( \row ->
-        ensure
-          (validDigest (nodeHash row) (nodePayload row))
-          "invalid query graph digest"
-    )
-    rows
+  let checkRowDigests pending = case pending of
+        [] -> Right ()
+        row : rest ->
+          if validDigest (nodeHash row) (nodePayload row)
+            then checkRowDigests rest
+            else Left "invalid query graph digest"
+  checkRowDigests rows
   let descriptors = V.fromList keys
       targets = concatMap (map (V.at descriptors)) references
       locations =
@@ -510,7 +510,12 @@ chargeIdentity remaining name =
         then Right (remaining - cost)
         else Left "query snapshot identity work limit exceeded"
 
-checkIdentityBudget limit names = mapEither (\_ -> ()) (foldM chargeIdentity limit names)
+checkIdentityBudget :: Int -> [String] -> Either String ()
+checkIdentityBudget limit names = case names of
+  [] -> Right ()
+  name : rest -> case chargeIdentity limit name of
+    Left message -> Left message
+    Right next -> seq next (checkIdentityBudget next rest)
 
 packLimited fields = do
   let fieldSize field = let n = stringLength field in n + stringLength (showInt n) + 1
@@ -525,15 +530,22 @@ decodeNameTable ::
   Int ->
   (Int -> Either String String) ->
   Either String (V.IndexVec d String)
-decodeNameTable graph list decode = do
-  entries <- listAt graph list
-  let collect (remaining, seen, names) entry = do
-        name <- decode entry
-        next <- chargeIdentity remaining name
-        ensure (not (S.member compareString name seen)) "duplicate query snapshot identity"
-        Right (next, S.insert compareString name seen, name : names)
-  built <- foldM collect (identityBudget, S.empty, []) entries
-  case built of { (_, _, names) -> Right (V.fromList (reverse names)) }
+decodeNameTable graph list decode = case listAt graph list of
+  Left message -> Left message
+  Right entries ->
+    let collect remaining seen names pending = case pending of
+          [] -> Right (V.fromList (reverse names))
+          entry : rest -> case decode entry of
+            Left message -> Left message
+            Right name -> case chargeIdentity remaining name of
+              Left message -> Left message
+              Right next ->
+                if S.member compareString name seen
+                  then Left "duplicate query snapshot identity"
+                  else
+                    let nextSeen = S.insert compareString name seen
+                     in seq next (seq nextSeen (collect next nextSeen (name : names) rest))
+     in collect identityBudget S.empty [] entries
 
 groupAt graph declarations index = do
   members <- listAt graph index
@@ -617,11 +629,13 @@ admitColumns configuration graph format config declarations groups evidence type
   rows <- columnRows graph (SnapshotTables ds gs es ts) ks hs cs edges (length edges) ps 0 identityBudget []
   restoreSnapshot rows
 
+validatePayloadRows :: Int -> Int -> [Int] -> Either String ()
 validatePayloadRows count previous rows = case rows of
   [] -> Right ()
-  index : rest -> do
-    ensure (index > previous && index < count) "query payload row order/range"
-    validatePayloadRows count index rest
+  index : rest ->
+    if index > previous && index < count
+      then validatePayloadRows count index rest
+      else Left "query payload row order/range"
 
 takeColumnTargets :: Int -> [Int] -> [Int] -> Either String ([Int], [Int])
 takeColumnTargets count targets reversed =
@@ -631,42 +645,89 @@ takeColumnTargets count targets reversed =
       [] -> Left "query read column length"
       target : rest -> takeColumnTargets (count - 1) rest (target : reversed)
 
-columnRows graph tables keys hashes counts targets remaining payloads ordinal budget reversed = case (keys, hashes, counts) of
-  ([], [], []) -> do
-    ensure (remaining == 0 && null targets && null payloads) "query read column trailing targets"
-    Right (reverse reversed)
-  (key : ks, hash : hs, count : cs) -> do
-    wanted <- descriptorAt graph tables key
-    nextBudget <- chargeIdentity budget wanted
-    digest <- A.fromGraphText graph hash
-    ensure (validHash digest) "invalid query graph digest"
-    size <- A.fromGraphInt graph count
-    ensure (size >= 0 && size <= remaining) "query read column length"
-    split <- takeColumnTargets size targets []
-    let location = case payloads of
-          index : rest -> if index == ordinal then (Just digest, rest) else (Nothing, payloads)
-          [] -> (Nothing, [])
-        nextRemaining = remaining - size
-        nextOrdinal = ordinal + 1
-    seq
-      nextRemaining
-      ( seq
-          nextOrdinal
-          ( columnRows
-              graph
-              tables
-              ks
-              hs
-              cs
-              (snd split)
-              nextRemaining
-              (snd location)
-              nextOrdinal
-              nextBudget
-              (StoredRow key wanted digest (fst split) (fst location) : reversed)
-          )
-      )
-  _ -> Left "query column lengths"
+columnRows graph tables keys hashes counts targets remaining payloads ordinal budget reversed = case keys of
+  [] -> case hashes of
+    [] -> case counts of
+      [] ->
+        if remaining == 0 && null targets && null payloads
+          then Right (reverse reversed)
+          else Left "query read column trailing targets"
+      _ -> Left "query column lengths"
+    _ -> Left "query column lengths"
+  key : ks -> case hashes of
+    hash : hs -> case counts of
+      count : cs -> case descriptorAt graph tables key of
+        Left message -> Left message
+        Right wanted -> case chargeIdentity budget wanted of
+          Left message -> Left message
+          Right nextBudget -> case A.fromGraphText graph hash of
+            Left message -> Left message
+            Right digest ->
+              if validHash digest
+                then case A.fromGraphInt graph count of
+                  Left message -> Left message
+                  Right size ->
+                    if size >= 0 && size <= remaining
+                      then case takeColumnTargets size targets [] of
+                        Left message -> Left message
+                        Right (rowTargets, restTargets) ->
+                          let nextRemaining = remaining - size
+                              nextOrdinal = ordinal + 1
+                           in seq
+                                nextRemaining
+                                ( seq
+                                    nextOrdinal
+                                    ( seq
+                                        nextBudget
+                                        ( case payloads of
+                                            index : restPayloads ->
+                                              if index == ordinal
+                                                then
+                                                  columnRows
+                                                    graph
+                                                    tables
+                                                    ks
+                                                    hs
+                                                    cs
+                                                    restTargets
+                                                    nextRemaining
+                                                    restPayloads
+                                                    nextOrdinal
+                                                    nextBudget
+                                                    (StoredRow key wanted digest rowTargets (Just digest) : reversed)
+                                                else
+                                                  columnRows
+                                                    graph
+                                                    tables
+                                                    ks
+                                                    hs
+                                                    cs
+                                                    restTargets
+                                                    nextRemaining
+                                                    payloads
+                                                    nextOrdinal
+                                                    nextBudget
+                                                    (StoredRow key wanted digest rowTargets Nothing : reversed)
+                                            [] ->
+                                              columnRows
+                                                graph
+                                                tables
+                                                ks
+                                                hs
+                                                cs
+                                                restTargets
+                                                nextRemaining
+                                                []
+                                                nextOrdinal
+                                                nextBudget
+                                                (StoredRow key wanted digest rowTargets Nothing : reversed)
+                                        )
+                                    )
+                                )
+                      else Left "query read column length"
+                else Left "invalid query graph digest"
+      [] -> Left "query column lengths"
+    [] -> Left "query column lengths"
 
 restoreSnapshot rows = do
   -- Each descriptor supplies its checked identity, digest and row number

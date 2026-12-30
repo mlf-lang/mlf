@@ -3,4 +3,4 @@ import Bootstrap.Types
 import qualified Tests.CoreCrates as T
 import qualified Tests.CoreRunner as R
 main :: IO ()
-main = R.main "core-crates" False 28 T.families
+main = R.main "core-crates" False 29 T.families

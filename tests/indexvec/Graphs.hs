@@ -1571,6 +1571,71 @@ queryChecks = do
   check "a deep back edge rejects publication" (Left "cyclic query graph")
     (result (Q.validateClosure (table cyclic)))
   check "a deep back edge rejects cache reuse" (False,0) (reused (validate cyclic []))
+  -- Direct-loop parity and 20,000-row index roundtrip controls for QueryGraph.
+  check "empty identity budget preserves laziness on budget" (Right ())
+    (result (Q.checkIdentityBudget (error "unused budget") []))
+  check "empty name rejected by identity budget" (Left "query snapshot identity work limit exceeded")
+    (result (Q.checkIdentityBudget 10 [""]))
+  check "encodeIndex rejects malformed row digest" (Left "invalid query graph digest")
+    (result (Q.encodeIndex "cfg" (table [Q.QueryNode (Q.key "Binding" "A.f") "bad" [] T.Nothing])))
+  check "encodeIndex rejects mismatched payload digest" (Left "invalid query graph digest")
+    (result (Q.encodeIndex "cfg" (table [Q.QueryNode (Q.key "Binding" "A.f") sha [] (T.Just other)])))
+  let rawSnapshot names ks hs cs ts ps = W.VNode 412
+        [W.VText "MLF-CRATE-QUERY-GRAPH-3",W.VText "cfg",l (map W.VText names),l [],
+         l [],l [],l ks,l hs,l cs,l ts,l ps]
+  check "admitIndex rejects non-increasing payload rows" (Left "query payload row order/range")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText sha] [W.VInt 0] [] [W.VInt 0,W.VInt 0])))
+  check "admitIndex rejects out-of-range payload row" (Left "query payload row order/range")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText sha] [W.VInt 0] [] [W.VInt 1])))
+  check "admitIndex rejects negative payload row" (Left "query payload row order/range")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText sha] [W.VInt 0] [] [W.VInt (-1)])))
+  check "admitIndex rejects trailing read targets" (Left "query read column trailing targets")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText sha] [W.VInt 0] [binding 0] [])))
+  check "admitIndex rejects invalid column row digest" (Left "invalid query graph digest")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText "bad"] [W.VInt 0] [] [])))
+  check "admitIndex rejects negative column read count" (Left "query read column length")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText sha] [W.VInt (-1)] [] [])))
+  check "admitIndex rejects column read count past remaining" (Left "query read column length")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [W.VText sha] [W.VInt 2] [binding 0] [])))
+  check "admitIndex rejects mismatched column lengths" (Left "query column lengths")
+    (result (admit (rawSnapshot ["A.f"] [binding 0] [] [W.VInt 0] [] [])))
+  let emptyTables = Q.SnapshotTables (V.fromList []) (V.fromList []) (V.fromList []) (V.fromList [])
+      tinyGraph = case W.planGraph W.defaultLimits [W.VInt 0] of
+        T.Left err -> error (H.unpack err)
+        T.Right g -> g
+  check "columnRows directly rejects mismatched column lengths" (Left "query column lengths")
+    (result (Q.columnRows tinyGraph emptyTables [0] [] [0] [] 0 [] 0 100 []))
+  check "columnRows directly rejects trailing payloads" (Left "query read column trailing targets")
+    (result (Q.columnRows tinyGraph emptyTables [] [] [] [] 0 [0] 0 100 []))
+  check "admitIndex rejects duplicate declaration table entry" (Left "duplicate query snapshot identity")
+    (result (admit (rawSnapshot ["A.f","A.f"] [binding 0] [W.VText sha] [W.VInt 0] [] [])))
+  let bigCount = 20000 :: Int
+      bigKey i = Q.key "Binding" (H.literal ("M.f" ++ show (10000 + i)))
+      bigRow i =
+        Q.QueryNode (bigKey i) sha
+          (if i == 0 || mod i 5 == 0 then [] else [(bigKey (i - 1), sha)])
+          (if mod i 4 == 0 then T.Just sha else T.Nothing)
+      bigNodes = table [bigRow i | i <- [0..bigCount - 1]]
+  case Q.encodeIndex "cfg" bigNodes of
+    T.Left err -> fail ("20000-row encodeIndex failed: " ++ H.unpack err)
+    T.Right value -> case admit value of
+      T.Left err -> fail ("20000-row admitIndex failed: " ++ H.unpack err)
+      T.Right (restored, canonical) -> do
+        check "20000-row query graph roundtrips canonically" (True, fromIntegral bigCount)
+          (canonical, M.size restored)
+        check "20000-row query graph preserves boundary payload and read"
+          (Just (H.unpack sha, [], Just (H.unpack sha)),
+           Just (H.unpack sha, [(H.unpack (bigKey (bigCount - 2)), H.unpack sha)], Nothing))
+          (case M.lookup H.v_compareString (bigKey 0) restored of
+             T.Nothing -> Nothing
+             T.Just n -> Just (H.unpack (Q.nodeHash n),
+                               [(H.unpack k, H.unpack h) | (k, h) <- Q.nodeReads n],
+                               case Q.nodePayload n of { T.Nothing -> Nothing; T.Just p -> Just (H.unpack p) }),
+           case M.lookup H.v_compareString (bigKey (bigCount - 1)) restored of
+             T.Nothing -> Nothing
+             T.Just n -> Just (H.unpack (Q.nodeHash n),
+                               [(H.unpack k, H.unpack h) | (k, h) <- Q.nodeReads n],
+                               case Q.nodePayload n of { T.Nothing -> Nothing; T.Just p -> Just (H.unpack p) }))
 
 datatypeChecks = do
   let decl name constructor children = T.DataDecl name []
