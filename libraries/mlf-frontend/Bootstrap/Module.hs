@@ -3758,17 +3758,31 @@ renameClassIn ctx names local env klass =
     Right (R.Class name (classParameters klass) supers methods)
 
 checkInstanceHeadNotSynonym :: Interface -> SType -> Either String ()
-checkInstanceHeadNotSynonym env headTy =
+checkInstanceHeadNotSynonym = checkInstanceHeadWith (\name _ -> Left ("type synonym is not allowed as outermost instance head: " ++ name))
+
+-- Check all outer names before visiting any arguments. In particular the
+-- empty-context resolver would otherwise treat an imported alias as nominal.
+checkInstanceHeadWith :: (String -> Entity -> Either String ()) -> Interface -> SType -> Either String ()
+checkInstanceHeadWith checkSynonym env headTy =
   case fst (collectTypeAppSpine headTy) of
     SCon headName _ ->
       if D.sourceBuiltinType headName
         then Right ()
         else do
           entity <- lookupEntity Types headName env
-          when
-            (isRole TypeSynonym entity)
-            (Left ("type synonym is not allowed as outermost instance head: " ++ headName))
+          when (isRole TypeSynonym entity) (checkSynonym headName entity)
     _ -> Right ()
+
+checkInstanceHeadOuter :: Bool -> FrontendContext -> Bindings -> Interface -> SType -> Either String ()
+checkInstanceHeadOuter isMlf ctx names env =
+  let requireSynonym _ entity = do
+        target <- bindingSpelling names entity
+        unless
+          (M.member compareString target (contextSynonyms ctx))
+          (Left ("missing type synonym definition: " ++ label entity))
+   in if isMlf
+        then checkInstanceHeadWith requireSynonym env
+        else checkInstanceHeadNotSynonym env
 
 renameInstance shared names env =
   renameInstanceWithMethods
@@ -3807,7 +3821,7 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
         resolveInstanceContext =
           traverseEither (resolvePredicateIn ctx avoid names env) (instanceContext inst)
         resolveInstanceHead = do
-          mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst)
+          mapM_ (checkInstanceHeadOuter isMlf ctx names env) (instanceHead inst)
           traverseEither (resolveTypeIn ctx avoid names env) (instanceHead inst)
     -- Share the expanded context and head, but report their errors only after
     -- methods. A failed head supplies no scope to the diagnostic traversal.
@@ -3860,7 +3874,8 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
 -- Only via declarations need this step. The file and in-memory resolvers
 -- accept the same source form and the original nine-field FrontendContext.
 prepareViaSource types ctx names env (SourceModule path name exports imports ds cs instances vs body syntax frontend) = do
-  let prepare inst@(SInstanceDecl vars ps cls args methods) =
+  let isMlf = Lexer.isMlfHaskellSyntax syntax
+      prepare inst@(SInstanceDecl vars ps cls args methods) =
         case Surface.viaType ps of
           Nothing -> Right inst
           Just raw -> do
@@ -3872,7 +3887,7 @@ prepareViaSource types ctx names env (SourceModule path name exports imports ds 
             -- Expansion can erase arguments, including unbound variables.
             checkVars args raw
             ty <- resolve raw
-            mapM_ (checkInstanceHeadNotSynonym env) args
+            mapM_ (checkInstanceHeadOuter isMlf ctx names env) args
             heads <- traverseEither resolve args
             checkVars heads ty
             when (null heads) (Left "deriving via requires an instance argument")
@@ -4315,7 +4330,21 @@ renameModuleIn ctx readExprFor names local env source = do
   cs <- mapM (renameClassIn ctx names local env) (sourceClasses source)
   -- Every instance in this module sees the same imports and local declarations.
   let methods = if Lexer.isHaskellSurfaceSyntax (sourceSyntax source) then Just (sourceMethodVisible env) else Nothing
-  instances <- mapM (renameInstanceWithMethodsIn isMlf ctx readExprWithScope methods names env) (sourceInstances source)
+  let rename inst = do
+        result <- renameInstanceWithMethodsIn isMlf ctx readExprWithScope methods names env inst
+        -- UndecidableInstances permits a directly written variable head. Only
+        -- here can we still distinguish it from an expanded single alias.
+        when
+          (isMlf && sourceAllowUndecidableInstances (sourceFrontendDecls source))
+          ( case (instanceHead inst, result) of
+              ([raw], R.Instance _ _ _ [ty] _) ->
+                case (fst (collectTypeAppSpine raw), fst (collectTypeAppSpine ty)) of
+                  (SCon _ _, STVar _) -> Left "instance head must start with a named type constructor"
+                  _ -> Right ()
+              _ -> Right ()
+          )
+        Right result
+  instances <- mapM rename (sourceInstances source)
   values <-
     mapM
       ( \(original, annotation, expression) -> do
@@ -4380,6 +4409,8 @@ resolvedExports mode entry =
 -- preserves private-name, missing-member and conflicting-export diagnostics.
 resolveOneWith = resolveModuleUsingWithFrontend (\_ source env _ renamed _ -> Right (Resolved source env renamed))
 
+-- These legacy wrappers have no synonym table. Use the WithFrontend entries
+-- to resolve instance heads that depend on frontend metadata.
 resolveModuleUsing complete =
   resolveModuleUsingWithFrontend
     (\names source env exported renamed _ -> complete names source env exported renamed)
@@ -4987,6 +5018,7 @@ resolveCrate mode external mangle supplied =
 
 -- The artifact producer supplies the defining crate/module/role encoding.
 -- Source-only clients can choose colliding display names independently.
+-- Imported aliases require resolveCrateDefinitionsWithFrontend.
 resolveCrateDefinitions mode external definition supplied =
   resolveCrateDefinitionsWithFrontend mode external emptyFrontendMetadata definition supplied
 

@@ -314,6 +314,8 @@ def expression_cases():
 
 
 def crates(compiler, root):
+    root = root.resolve()
+
     def pack(*values):
         return wire.pack([str(value) for value in values])
 
@@ -368,7 +370,15 @@ import A
 answer = via 42
 """
     # Independently exercise the DC block reader and the object verifier.
-    parent = inputs('parent', {'A': a})
+    parent_source = a.replace('Convert(..), via', 'Convert(..), via, Key').replace(
+        'instance Convert Int Bool', 'type Key = Int\ntype Result = Bool\ninstance Convert Key Result')
+    # Only the artifact provider has a default. Keep the checked-mode
+    # dependency-only cache mutation below independent of this method.
+    provider_source = parent_source.replace('where { convert :: a -> b }', """where
+  convert :: a -> b
+  choose :: forall v. Eq v => v -> v -> a -> a -> b
+  choose x y l r = convert (if x == y then l else r)""")
+    parent = inputs('parent', {'A': provider_source})
     spec, child = inputs('child', {'B': b}, ['parent'])
     plan = root / 'parent.plan'
     plan.write_text(pack('MLF-CRATE-PLAN-1', pack(pack(*parent))))
@@ -379,7 +389,43 @@ answer = via 42
             require(prefix.with_suffix(suffix).stat().st_size > 0, f'missing {prefix}{suffix}')
     print('PASS verified parent and child artifact pairs')
 
-    alpha = build('alpha', {'A': a})
+    # A fresh process must read the DC v2 declarations without the parent
+    # source, its object, or the in-memory interfaces retained by --steps.
+    builtin = root / 'builtin.mlfci'
+    provider = parent[1].with_suffix('.mlfci')
+    (root / 'A.emlf').unlink()
+    parent[1].with_suffix('.mlfco').unlink()
+    installed = root / 'installed.plan'
+    installed.write_text(pack('MLF-CRATE-PLAN-2', pack(
+        pack('mlf:builtin-shared-haskell-v1:16', builtin, sha(builtin), '', ''),
+        pack('parent/1.0.0/library', provider, sha(provider), '', builtin),
+    ), ''))
+    # Inherit the imported default in a disjoint instance. Both the new
+    # dictionary and the provider's dictionary must work without A.emlf.
+    accept = LIBERAL + b + """instance Convert Bool Key where { convert x = if x then 1 else 0 }
+picked :: Key
+picked = choose True False (choose True True (42 :: Key) 0) False
+"""
+    spec, accepted = inputs('agree', {'B': accept}, ['parent'])
+    run(compiler, 'DC v2 constrained default',
+        ['build', '--emit', 'checked-artifacts', '--no-incremental', '--verify-artifacts',
+         '--steps', installed, spec, '-o', accepted])
+    for suffix in ('.mlfci', '.mlfco'):
+        require(accepted.with_suffix(suffix).stat().st_size > 0, f'missing {accepted}{suffix}')
+    print('PASS inherited DC v2 constrained default on synonym instance')
+
+    # The heads are disjoint on the result, so ordinary overlap cannot reject this pair.
+    disagree = LIBERAL + b + 'type Input = Key\ninstance Convert Input Int where { convert x = x }\n'
+    spec, rejected = inputs('disagree', {'B': disagree}, ['parent'])
+    run(compiler, 'DC v2 synonym determinant conflict',
+        ['build', '--emit', 'checked-artifacts', '--no-incremental', '--verify-artifacts',
+         '--steps', installed, spec, '-o', rejected], error=CONFLICT)
+    require(not rejected.with_suffix('.mlfci').exists()
+            and not rejected.with_suffix('.mlfco').exists(),
+            'conflicting synonym instance was published')
+    print('PASS rejected DC v2 synonym determinant conflict')
+
+    alpha = build('alpha', {'A': parent_source})
     require(len(alpha[0]) == 1, 'missing defining class')
     norm = """module N where
 import MLF.Primitive
@@ -407,7 +453,7 @@ class Three a b c | b a a -> c c, a -> b, a b -> c
     build('conflict', {'B': conflict}, ['alpha'], error=CONFLICT)
     facade = 'module Facade (Convert(..)) where\nimport A\n'
     require(not build('reexport', {'Facade': facade}, ['alpha'])[0], 're-export copied the dependency')
-    build('alpha', {'A': a.replace(' | a -> b', '')})
+    build('alpha', {'A': parent_source.replace(' | a -> b', '')})
     changed = build('bravo', {'B': b}, ['alpha'], groups=(1, 0))
     require(changed[2]['alpha/1.0.0/library'] != warm[2]['alpha/1.0.0/library']
             and changed[1] != warm[1], 'dependency-only edit did not invalidate consumer')
@@ -443,6 +489,11 @@ instance State a b => State a (W b) where { load (W x) = load x }
     build('reject', {'Y': local}, ['lift'], error=COVERAGE)
     result(build('together', {'L': lift, 'Y': consume}), 'answer', 'Int')
     build('leak', {'L': lift, 'Y': local}, error=COVERAGE)
+    alias_local = local.replace('load (T True)', 'load (W True)').replace(
+        'instance State a b => State a (W b)', 'type Wrap t = W t\ninstance State a b => State a (Wrap b)')
+    build('aliasleak', {'Y': alias_local, 'L': lift}, error=COVERAGE)
+    build('aliasstrict', {'Y': alias_local}, ['lift'], error=COVERAGE)
+    result(build('aliasliberal', {'Y': LIBERAL + alias_local}, ['lift']), 'answer', 'Int')
 
     eleven = """module Eleven where
 import MLF.Primitive
