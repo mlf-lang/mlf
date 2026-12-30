@@ -4752,16 +4752,9 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
           Right (AG.Bound (AO.Link target))
   originals <- Final.project locate fragments
   let bodies = Final.bodies originals
-      public unit = do
-        interface <- Crate.compilationExports unit
-        Right (Crate.compilationName unit,interface)
-  publicRows <- traverseEither public units
   providers <- Crate.externalNamespaces (specDependencies spec) interfaces
-  -- Qualification changes lookup keys. For authority only the original
-  -- entity matters, including qualified imports and aliases. With no
-  -- local bindings, the ordinary and qualified views have the same set.
-  let imports = Cut.sites spec sources providers
-  let namespaces = M.union compareString (M.fromList compareString publicRows) providers
+  namespaces <- Crate.compilationNamespaces (fileModules file) providers
+  let imports = Cut.projectedSites spec sources namespaces
   visible <- ArtifactGraph.selected namespaces imports
   let selections who (AO.Key origin e) =
         eqString origin (pkg e) && Set.member Modules.compareEntity e (M.findWithDefault compareString Set.empty who visible)
@@ -4774,7 +4767,7 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
           let origin@(AO.Owner _ owner) = AO.origin symbol
            in if AO.compareOwner origin (AO.Owner package who) == 0 then Right () else case symbol of
                 AO.Exposed k@(AO.Key _ e) ->
-                  ensure (selections who k)
+                  ensure (ArtifactGraph.useVisible (selections who) (Set.member compareString who showOwners) k)
                          ("unauthorized artifact port " ++ who ++ (" -> " ++ Modules.label e))
                 AO.Restricted support -> do
                   ArtifactGraph.supportVisible (selections who) (Set.member compareString who showOwners) support
@@ -5036,7 +5029,8 @@ compileModules (ModuleRun managed slot remember) guard files output raw stamps o
     let interfaces = Artifact.contractInterfaces rows
     prepared <- Crate.prepareFileCrate preparedFileCrate spec interfaces sources
     external <- Crate.externalNamespaces (specDependencies spec) interfaces
-    Right (spec,prepared,Cut.sites spec sources external) of
+    namespaces <- Crate.compilationNamespaces (fileModules prepared) external
+    Right (spec,prepared,Cut.projectedSites spec sources namespaces) of
     Left e -> ioReturn (Left e)
     Right (spec,prepared,imports) -> do
       let directory = Query.cachePath (specCache spec)

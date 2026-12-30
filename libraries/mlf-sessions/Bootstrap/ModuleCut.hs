@@ -87,12 +87,50 @@ previous inputs receipt = do
       Right (walk [] [] inputs (reverse saved))
     _ -> Left invalid
 
+-- The index retains neither the source dialect nor the intrinsic alias.
+-- Encode the selection on the original provider, after source resolution
+-- checked the user's selection on the consumer's view of that provider.
+siteSelection source item provided =
+  let selection = Modules.importSelection item
+      view = Modules.importInterface source item provided
+      name = Modules.spelling Modules.showsPrecEntity
+      hasMethod env =
+        Set.member Modules.compareEntity Modules.showsPrecEntity (Modules.lookupEntities Modules.Terms name env)
+      hidden = ExportValue name
+      selectsMethod part = case part of
+        ExportType _ AllMembers -> hasMethod (Modules.partialSelectItem False provided part)
+        _ -> False
+      narrow part = case part of
+        ExportType cls AllMembers ->
+          if selectsMethod part then
+            let members = Modules.visibleMatching (compose isJust Modules.parent) (Modules.partialSelectItem False view part)
+                names = map Modules.spelling (Set.toList members)
+             in ExportType cls (if null names then Abstract else Members names)
+          else part
+        _ -> part
+   in if not (hasMethod provided) || hasMethod view then selection else
+        case selection of
+          Everything -> Hiding [hidden]
+          Hiding parts -> if any selectsMethod parts then selection else Hiding (hidden : parts)
+          Only parts -> Only (map narrow parts)
+
+-- The public source table needs only the presence of an external Prelude.
+-- Both artifact paths use the projected table against resolved interfaces.
 sites spec sources external =
+  sitesWith (\_ item -> Modules.importSelection item) spec sources external
+
+projectedSites spec sources namespaces =
+  let project source item =
+        siteSelection source item
+          (M.findWithDefault compareString Modules.emptyInterface (Modules.importedModule item) namespaces)
+   in sitesWith project spec sources namespaces
+
+sitesWith selection spec sources namespaces =
   let customPrelude =
-        M.member compareString "Prelude" external
+        M.member compareString "Prelude" namespaces
           && not (any (\s -> eqString (Modules.moduleIdentity s) "Prelude") sources)
       unit source =
-        let row item = (Modules.importedModule item,Modules.importSelection item)
+        let row item = (Modules.importedModule item,selection source item)
          in (Modules.moduleIdentity source,map row (Modules.importsForWith customPrelude (Crate.specMode spec) source))
    in map unit sources
 

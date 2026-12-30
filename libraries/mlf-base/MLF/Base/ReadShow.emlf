@@ -1,7 +1,6 @@
 module MLF.Base.ReadShow
   ( Show (..),
     ShowS,
-    showsPrec,
     shows,
     showChar,
     showString,
@@ -50,7 +49,7 @@ import MLF.Primitive
     HasCallStack,
     Int,
     Integer,
-    Show (show, showList)
+    Show (..)
   )
 import qualified MLF.Primitive as Prim
 
@@ -72,26 +71,6 @@ showParen b p =
   if b
     then showChar (chr 40) . p . showChar (chr 41)
     else p
-
--- The primitive method is private in M3-A. Until M3-B exposes the
--- class method, protect signed numbers and prefix constructor applications
--- in the public ShowS adapter. Quoted and delimited forms are atomic.
-showsPrec :: forall a. Show a => Int -> a -> ShowS
-showsPrec d x =
-  let text = show x
-      wrap = case text of
-        [] -> False
-        c : rest ->
-          if ord c == 45 then d > 6
-            else if d > 10 && isAlphaChar c
-              then case dropWhile isIdentTail rest of
-                sep : more -> isSpaceChar sep && hasArgument more
-                [] -> False
-              else False
-      hasArgument xs = case dropWhile isSpaceChar xs of
-        [] -> False
-        _ : _ -> True
-   in showParen wrap (showString text)
 
 shows :: forall a. Show a => a -> ShowS
 shows = showsPrec 0

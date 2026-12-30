@@ -616,7 +616,7 @@ class FrozenSessionControls(unittest.TestCase):
             return C.current_reference_interface(json.loads(json.dumps(N(242, *fs))))
         key = S('mlf:builtin-shared-haskell-v1:16')
         old = N(3, key, S(''), S('2068103862-2055615327'))
-        new = N(3, key, S(''), S('1865185170-1779423665'))
+        new = N(3, key, S(''), S('1641408591-261252981'))
         self.assertEqual(C.fields(project([old]))[1], L([new]))
         for deps in ([old, old], [N(3, key, S(''), S('561929200-1275822825'))],
                      [N(3, S('other'), S(''), C.fields(old)[2])]):
@@ -628,7 +628,7 @@ class FrozenSessionControls(unittest.TestCase):
         key = S('mlf:builtin-shared-haskell-v1:16')
         frozen = L([N(3, key, S(''), S('2068103862-2055615327'))])
         self.reference['interface'][2][1] = json.loads(json.dumps(frozen))
-        for stamp in ['2068103862-2055615327', '1865185170-1779423666']:
+        for stamp in ['2068103862-2055615327', '1865185170-1779423665', '1641408591-261252982']:
             fs[1] = L([N(3, key, S('path'), S(stamp))])
             with self.assertRaisesRegex(C.ComparisonError, 'complete interface content changed'):
                 self.compare({**self.opened, '.mlfci': C.tree_document([N(242, *fs)], 3)})

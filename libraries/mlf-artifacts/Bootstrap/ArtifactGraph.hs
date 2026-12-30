@@ -15,7 +15,7 @@ module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadLocatedOriginals, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals,
     Originals, emptyOriginals, loadPlanOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, methodSymbol, showClassName, authority, selected, widths )
+    Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, useVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -415,18 +415,19 @@ symbolOf port = case port of
   AO.Alias _ key -> AO.Exposed key
   AO.Grant support -> AO.Restricted support
 
--- The compiler lowers derived Show with a selector hidden from source.
--- Its intrinsic import supplies the class even without an ordinary Prelude.
 showClass = AO.Key Artifact.builtinCrateIdentity (Modules.Entity "MLF.Primitive" "Show" Modules.Class)
 showClassName = label showClass
-showsPrecKey = AO.Key Artifact.builtinCrateIdentity (Modules.Entity "MLF.Primitive" "showsPrec" (Modules.Method "Show"))
+showsPrecKey = AO.Key Artifact.builtinCrateIdentity Modules.showsPrecEntity
 
 sameKey a b = AO.compareSymbol (AO.Exposed a) (AO.Exposed b) == 0
 
-methodSymbol key =
-  if sameKey key showsPrecKey
-    then AO.Restricted (AO.MethodSelector key)
-    else AO.Exposed key
+methodSymbol key = AO.Exposed key
+
+-- Derived instances and compiler-supplied defaults can call the selector
+-- through the intrinsic class. This grants no forwarding or source rights.
+useVisible :: (AO.Key -> Bool) -> Bool -> AO.Key -> Bool
+useVisible selected definesShow key =
+  selected key || (sameKey key showsPrecKey && definesShow && selected showClass)
 
 -- The intrinsic edge alone does not establish that the importing module
 -- defines a Show instance. Check its own declarations on independent reads.
@@ -437,9 +438,8 @@ showOwners views =
    in Set.fromList compareString (mapMaybe owner views)
 
 supportVisible :: (AO.Key -> Bool) -> Bool -> AO.Support -> Either String ()
-supportVisible selected definesShow support = case support of
-  AO.MethodSelector key ->
-    ensure (sameKey key showsPrecKey && definesShow && selected showClass) "artifact hidden selector"
+supportVisible selected _ support = case support of
+  AO.MethodSelector _ -> Left "artifact hidden selector"
   AO.DefaultMethod (AO.Key p (Modules.Entity who _ (Modules.Method parent))) ->
     ensure (selected (AO.Key p (Modules.Entity who parent Modules.Class))) "artifact default selection"
   _ -> Right ()
@@ -458,7 +458,7 @@ importPermission name direct reach selections views =
          in if eqString pkg name && eqString who source then Right () else case symbol of
               AO.Exposed key -> do
                 ensure (eqString pkg name || any (offered symbol) direct) "artifact direct visibility"
-                ensure (selections who key) "artifact module selection"
+                ensure (useVisible (selections who) (Set.member compareString who instances) key) "artifact module selection"
               AO.Restricted support -> do
                 supportVisible (selections who) (Set.member compareString who instances) support
                 ensure (elem eqString source (M.findWithDefault compareString [] who moduleReach)) "artifact support visibility"
@@ -575,7 +575,7 @@ builtinSupport iface = do
         ensure (eqString n (Artifact.instanceName pkg who inst)) "artifact builtin instance"
         Right (AO.Restricted (AO.Dictionary (AO.Owner pkg who) n))
       layouts = Set.fromList compareString (map D.datatypeName (Artifact.crateLoweredData iface))
-      classes = M.fromList compareString (map (\(SClassDecl n _ supers methods) -> (n,(supers,methods))) (Artifact.crateClasses iface))
+      classes = M.fromList compareString (map (\(SClassDecl n _ supers _) -> (n,supers)) (Artifact.crateClasses iface))
       supports entity =
         let key = AO.Key pkg entity
          in case Modules.role entity of
@@ -583,11 +583,7 @@ builtinSupport iface = do
                 if Set.member compareString (label key) layouts then [AO.Restricted (AO.Layout key)] else []
               Modules.Class -> case M.lookup compareString (label key) classes of
                 Nothing -> []
-                Just (supers,methods) ->
-                  let selectors = if sameKey key showClass &&
-                                     isJust (lookup eqString (label showsPrecKey) methods)
-                        then [AO.Restricted (AO.MethodSelector showsPrecKey)] else []
-                   in append selectors (mapIndexed (\i _ -> AO.Restricted (AO.Superclass key i)) supers)
+                Just supers -> mapIndexed (\i _ -> AO.Restricted (AO.Superclass key i)) supers
               _ -> []
   instances <- traverseEither dictionary (Artifact.crateInstances iface)
   ensure (Set.size (Set.fromList AO.compareSymbol instances) == length instances) "duplicate artifact builtin instance"

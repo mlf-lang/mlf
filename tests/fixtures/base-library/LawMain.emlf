@@ -21,8 +21,15 @@ import qualified Data.List as L
 import qualified Data.Monoid as Mon
 import Data.Traversable (Traversable (traverse, sequenceA), fmapDefault, foldMapDefault, mapAccumL, mapAccumR)
 import Text.Read (readMaybe)
+import qualified Text.Show as T
 import IOCases (checkIO)
 import PreludeMethods (dispatchOk)
+
+data ByPrec = ByPrec
+data Nested = Nested ByPrec deriving Show
+
+instance Show ByPrec where
+  showsPrec d ByPrec = showString (if d == 0 then "zero" else if d == 11 then "eleven" else "other")
 
 data KindBox (a :: Data.Kind.Type) = KindBox a
 data Higher (f :: K.Type -> Type) = Higher (f Bool)
@@ -139,6 +146,13 @@ checkClasses = do
     (read (show c) :: Const (Maybe Bool) Int) == c)
   check "lifted" (cs == "Const (Just True)" && is == "Identity (Just True)" &&
     (readsPrec1 0 cs :: [(Const (Maybe Bool) Int, String)]) == [(c, "")] && (readsPrec1 0 is :: [(Identity (Maybe Bool), String)]) == [(i, "")] && binary == [((True, False), "")])
+  check "method" (show ByPrec == "zero" && shows ByPrec "!" == "zero!" &&
+    showsPrec 11 ByPrec "!" == "eleven!" && T.showsPrec 11 ByPrec "?" == "eleven?" &&
+    P.showsPrec 0 ByPrec "!" == "zero!" && showList [ByPrec] "!" == "[zero]!" &&
+    show (Nested ByPrec) == "Nested eleven" && showsPrec1 0 (Just ByPrec) "!" == "Just eleven!")
+  check "containers" (showsPrec 11 (Compose (Just (Just True))) "!" == "(Compose (Just (Just True)))!" &&
+    showsPrec 11 (Pair (Just True) [False]) "!" == "(Pair (Just True) [False])!" &&
+    showsPrec 11 (InL (Just True) :: Sum Maybe [] Bool) "!" == "(InL (Just True))!")
   check "precedence" (showsPrec1 0 (Just (Just True)) "" == "Just (Just True)" &&
     showsPrec 11 (-1 :: Int) "" == "(-1)" && showsPrec 11 ("a b" :: String) "" == "\"a b\"" &&
     showsPrec 11 [Just True] "" == "[Just True]" && showsPrec 11 (Just True, False) "" == "(Just True,False)")

@@ -647,7 +647,7 @@ def current_reference_interface(value):
     # dependency keys, multiplicities and the path check remain exact.
     key = string('mlf:builtin-shared-haskell-v1:16')
     if fs[1] == sequence([node(3, key, string(''), string('2068103862-2055615327'))]):
-        fs[1] = sequence([node(3, key, string(''), string('1865185170-1779423665'))])
+        fs[1] = sequence([node(3, key, string(''), string('1641408591-261252981'))])
     if fs[13] == node(220, *(sequence([]) for _ in range(6))):
         fs[13] = node(220, *(sequence([]) for _ in range(7)))
     return node(242, *fs)

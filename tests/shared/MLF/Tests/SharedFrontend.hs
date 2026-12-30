@@ -33,6 +33,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.IndexVec as Index;
   import qualified Bootstrap.Lexer as L;
   import qualified Bootstrap.Module as Modules;
+  import qualified Bootstrap.ModuleCut as Cut;
   import qualified Bootstrap.Standalone as Standalone;
   import qualified Bootstrap.NameEncoding as NameEncoding;
   import qualified Bootstrap.Surface as Surface;
@@ -6918,10 +6919,7 @@ module MLF.Tests.SharedFrontend where {
       (sharedPrologue ++ "module Main where {\n  import MLF.Primitive;\n  data T = T;\n  instance Show T where { showsPrec d x s = s };\n  main = show T\n}\n");
     check "shared rejects manual showsPrec instance method"
       (case showsPrecInstanceRejected of { Left (CompileError ModuleResolution _) -> True; _ -> False });
-    mlfShowsPrecInstRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "MlfShowsPrecInst.emlf"
-      (mlfHeader ++ "import MLF.Primitive\ndata T = T\ninstance Show T where { showsPrec d x s = s }\nshow T");
-    check "mlf-haskell-v1 rejects manual showsPrec instance method"
-      (case mlfShowsPrecInstRejected of { Left (CompileError ModuleResolution _) -> True; _ -> False });
+    showsPrecChecks builtin;
     needsNoInstShowRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "NeedsNoInstShow.emlf"
       (mlfHeader ++ "import MLF.Primitive\ndata NoInst = NoInst\ndata Needs a = Needs [a] deriving (Eq, Ord, Show)\nshow (Needs [NoInst])");
     check "derived Show on Needs [a] still requires element Show dictionary"
@@ -7178,6 +7176,158 @@ module MLF.Tests.SharedFrontend where {
     check "duplicate binder across annotated and pattern lambda parameter is rejected"
       (isLeft (mlfParse "\\(f :: Int) (f, y) -> f"))
   };
+  -- Keep the producer's real Show entity intact through export, installation
+  -- and cyclic discovery. Only the consumer determines source visibility.
+  showsPrecChecks :: Artifact.CrateObject -> IO ();
+  showsPrecChecks builtin = do {
+    let {
+      hidden result = case result of { Left (CompileError ModuleResolution _) -> True; _ -> False };
+      compile mode libs body = C.compileModulesWithPrelude mode libs "Main.emlf" (mlfHeader ++ body);
+      shared libs body = C.compileModulesWithPrelude NoImplicitPrelude libs "Main.hs"
+        (prologue ++ "module Main where {\n" ++ body ++ "\n}\n");
+      relay = M.fromList compareString [
+        ("Relay", ("Relay.emlf", "module Relay (Show(..)) where\nimport Text.Show (Show(..))\n")),
+        ("Text.Show", ("Text/Show.emlf", "module Text.Show (Show(..)) where\nimport MLF.Primitive (Show(..))\nimport Relay ()\n"))]
+    };
+    manual <- compile ImplicitPrelude M.empty
+      "import MLF.Primitive\ndata T = T\ninstance Show T where { showsPrec d x s = s }\nshow T";
+    check "mlf-haskell-v1 accepts showsPrec alone" (isRight manual);
+    wide <- compile NoImplicitPrelude relay
+      "import qualified Relay as R (Show(..))\nimport MLF.Primitive (Bool(..))\nR.showsPrec 11 True []";
+    check "qualified re-export retains Show members in mlf-haskell-v1" (isRight wide);
+    narrow <- compile ImplicitPrelude M.empty
+      "import MLF.Primitive (Show(show))\ndata T = T\ninstance Show T where { showsPrec d x s = s }\nshow T";
+    check "Show(show) grants no manual showsPrec" (hidden narrow);
+    denied <- compile NoImplicitPrelude relay
+      "import Relay hiding (showsPrec)\nshowsPrec";
+    check "hiding on a cyclic re-export excludes showsPrec" (hidden denied);
+    pickedMethod <- compile NoImplicitPrelude M.empty
+      "import MLF.Primitive (Show(showsPrec), Bool(..))\nshowsPrec 0 True []";
+    check "explicit method import without implicit Prelude" (isRight pickedMethod);
+    missing <- compile NoImplicitPrelude M.empty "showsPrec";
+    check "intrinsic import alone grants no showsPrec" (hidden missing);
+    byAlias <- shared M.empty "import qualified MLF.Primitive as P;\nmain = P.showsPrec 0 P.True []";
+    check "shared rejects qualified showsPrec" (hidden byAlias);
+    picked <- shared M.empty "import MLF.Primitive (Show(showsPrec));\nmain = 1";
+    check "shared rejects explicit Show(showsPrec)" (hidden picked);
+    forwarded <- shared relay "import qualified Relay as R;\nmain = R.showsPrec";
+    check "shared cannot acquire showsPrec through an mlf-haskell-v1 alias" (hidden forwarded);
+    local <- compile ImplicitPrelude M.empty "showsPrec x = x\nshowsPrec 42";
+    check "local showsPrec shadows only the implicit facade" (isRight local);
+    other <- shared M.empty "import MLF.Primitive;\nclass Other a where { showsPrec :: a -> Int };\ninstance Other Bool where { showsPrec x = 42 };\nmain = showsPrec True";
+    check "shared keeps another class's showsPrec" (isRight other);
+    standalone <- C.compileWithPrelude ImplicitPrelude "StandaloneShowsPrec.emlf"
+      (mlfHeader ++ "data T = T\ninstance Show T where { showsPrec d x s = if d == 11 then textToChars \"x\" else s }\n" ++
+       "if eqString (textFromChars (showsPrec 11 T [])) \"x\" then 42 else 0");
+    case standalone of {
+      Left err -> check ("standalone showsPrec: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "standalone showsPrec dispatch" (C.compiledTerm compiled) 42
+    };
+    raw <- recursiveRight "reread builtin Show method" (BuiltinContext.prepareObject "show-view" builtin);
+    installed <- recursiveRight "check reread Prelude" (BuiltinContext.checkCompilerPrelude raw);
+    let {
+      provided = BuiltinContext.environment installed;
+      names = Modules.resolveNames (BuiltinContext.names installed);
+      rewrite syntax mode = Standalone.rewriteRootForProfile syntax mode names provided (SProgram [] (SVar "MLF.Primitive.showsPrec"));
+      -- Keep the complete binding table even when a host narrows or qualifies its interface.
+      hostView label syntax env prefix exposedMethod = do {
+        let {
+          run = Standalone.rewriteRootForProfile syntax ImplicitPrelude names env;
+          direct name = run (SProgram [] (SVar name));
+          ctor = ConstructorDecl "T" [];
+          cls = prefix ++ "Show";
+          instanceRoot inst = run (SClassProgram [DataDecl "T" [] [ctor]] [] [inst] (SIntLit 0));
+          manual name body = instanceRoot (SInstanceDecl [] [] cls [SCon "T" []] [(name,body)]);
+          rhs = SLam "d" Nothing (SLam "x" Nothing (SLam "s" Nothing (SVar "s")));
+          completed result = case result of {
+            Left _ -> False;
+            Right root -> case Standalone.rewrittenProgram root of {
+              SClassProgram _ _ [SInstanceDecl _ _ _ _ methods] _ ->
+                length methods == 3 && all (\name -> case Modules.bindingSpelling names
+                  (Modules.Entity "MLF.Primitive" name (Modules.Method "Show")) of {
+                    Left _ -> False;
+                    Right actual -> elem eqString actual (map fst methods)
+                  }) ["showsPrec","show","showList"];
+              _ -> False
+            }
+          }
+        };
+        check (label ++ " direct reference")
+          (if exposedMethod then isRight (direct (prefix ++ "showsPrec")) else isLeft (direct (prefix ++ "showsPrec")));
+        check (label ++ " unqualified reference")
+          (if exposedMethod && eqString prefix "" then isRight (direct "showsPrec") else isLeft (direct "showsPrec"));
+        check (label ++ " manual method") (let { result = manual "showsPrec" rhs } in
+          if exposedMethod then completed result else case result of {
+            Left message -> eqString message "instance method is not visible: showsPrec";
+            Right _ -> False
+          });
+        derived <- recursiveRight label (P.buildDerivedInstances True "T" [] [ctor] [] [cls]);
+        check (label ++ " deriving Show") (case derived of { [inst] -> completed (instanceRoot inst); _ -> False });
+        check (label ++ " show alone supplies defaults") (completed (manual "show" (SLam "x" Nothing (SConstructor "[]"))))
+      };
+      method env = Set.member Modules.compareEntity Modules.showsPrecEntity (Modules.lookupEntities Modules.Terms "showsPrec" env);
+      src syntax items = SourceModule "Cycle.emlf" (Just "Cycle") Nothing items [] [] [] [] Nothing syntax emptySourceFrontendDecls;
+      ordinary selection = Import "Relay" False Nothing selection;
+      intrinsic = Import "MLF.Primitive" True (Just "$MLF.Intrinsics") Everything;
+      allShow = ExportType "Show" AllMembers;
+      exposed = [Everything, Hiding [ExportValue "show"], Only [allShow]];
+      restricted = [Only [ExportType "Show" (Members ["show"])], Hiding [allShow], Only []];
+      matches syntax entry env expected = let {
+        consumer = src syntax [entry];
+        selection = Modules.importSelection entry;
+        encoded = Cut.siteSelection consumer entry env;
+        projected = Modules.selectImport env encoded;
+        sourceView = Modules.selectImport (Modules.importInterface consumer entry env) selection
+      } in SourceEquality.eqSelection encoded expected && case (projected, sourceView) of {
+        (Right a, Right b) -> Modules.eqInterface a b;
+        _ -> False
+      };
+      unchanged syntax env selection = matches syntax (ordinary selection) env selection;
+      hide = Hiding [ExportValue "showsPrec"];
+      spec = Crate.CrateSpec "sites" "" ImplicitPrelude [] [] "" "";
+      srcs = [src MlfHaskellV1 [], SourceModule "Use.hs" (Just "Use") Nothing [ordinary (Only [allShow])]
+        [] [] [] [] Nothing SharedHaskellV1 emptySourceFrontendDecls];
+      providers = M.fromList compareString [("Prelude",provided),("MLF.Primitive",provided),("Relay",provided)];
+      sameSites = eqList (eqPair eqString (eqList (eqPair eqString SourceEquality.eqSelection)));
+      expectedSites internal members =
+        [("Cycle",[("Prelude",Everything),("MLF.Primitive",internal)]),
+         ("Use",[("MLF.Primitive",internal),("Relay",Only [ExportType "Show" members])])];
+      partial syntax = Modules.partialScope NoImplicitPrelude (M.singleton "Relay" provided)
+        (src syntax [ordinary (Only [allShow])]) Modules.emptyInterface
+    };
+    check "installed Prelude uses the standalone consumer profile"
+      (isRight (rewrite MlfHaskellV1 ImplicitPrelude) &&
+       isLeft (rewrite SharedHaskellV1 ImplicitPrelude) &&
+       isLeft (rewrite MlfHaskellV1 NoImplicitPrelude));
+    hostView "MLF full" MlfHaskellV1 provided "" True;
+    hostView "MLF restricted" MlfHaskellV1 (Modules.publicPrimitiveInterface provided) "" False;
+    hostView "MLF qualified" MlfHaskellV1 (Modules.qualify "P" provided) "P." True;
+    hostView "shared full" SharedHaskellV1 provided "" False;
+    hostView "shared restricted" SharedHaskellV1 (Modules.publicPrimitiveInterface provided) "" False;
+    hostView "shared qualified" SharedHaskellV1 (Modules.qualify "P" provided) "P." False;
+    check "a local showsPrec still shadows the hidden selector"
+      (isRight (Standalone.rewriteRootForProfile SharedHaskellV1 ImplicitPrelude names provided
+        (SProgram [] (SLam "showsPrec" Nothing (SVar "showsPrec")))));
+    check "source sites preserve raw selections with opaque namespace values"
+      (sameSites (Cut.sites spec srcs (M.singleton "Prelude" ())) (expectedSites Everything AllMembers));
+    check "artifact sites project intrinsic and shared imports in source order"
+      (sameSites (Cut.projectedSites spec srcs providers) (expectedSites hide (Members ["show","showList"])));
+    check "cyclic partial import filters before Show(..)" (method provided && method (partial MlfHaskellV1) && not (method (partial SharedHaskellV1)));
+    check "project dialect selection onto provider before discarding aliases"
+      (matches MlfHaskellV1 intrinsic provided hide &&
+       matches SharedHaskellV1 (ordinary Everything) provided hide &&
+       matches SharedHaskellV1 (Import "Prelude" True (Just "P") Everything) provided hide &&
+       matches SharedHaskellV1 (Import "Text.Show" True (Just "T") Everything) provided hide &&
+       matches MetadataSyntax (ordinary Everything) provided hide &&
+       matches SharedHaskellV1 (ordinary (Hiding [ExportValue "show"])) provided
+         (Hiding [ExportValue "showsPrec",ExportValue "show"]) &&
+       matches SharedHaskellV1 (ordinary (Only [allShow])) provided
+         (Only [ExportType "Show" (Members ["show","showList"])]) &&
+       all (unchanged MlfHaskellV1 provided) (append exposed restricted) &&
+       all (unchanged SharedHaskellV1 provided) restricted &&
+       unchanged SharedHaskellV1 (Modules.interface [Modules.Entity "Relay" "showsPrec" Modules.Value]) Everything)
+  };
+
   mlfWaveF2Pr1Checks :: IO ();
   mlfWaveF2Pr1Checks = let {
     crateName = "wave-f2-pr1";

@@ -52,8 +52,7 @@ import MLF.Base.ReadShow
     showChar,
     showListWith,
     showParen,
-    showString,
-    showsPrec
+    showString
   )
 import MLF.Primitive (Int)
 

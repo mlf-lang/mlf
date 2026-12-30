@@ -1240,10 +1240,11 @@ scopeWith customPrelude mode exports source local =
       mapM
         ( \entry ->
             do
-              available <-
+              provided <-
                 case M.lookup compareString (importedModule entry) exports of
                   Nothing -> Left ("unknown imported module " ++ importedModule entry)
                   Just env -> Right env
+              let available = importInterface source entry provided
               selected <-
                 if isBuiltinModule (moduleIdentity source)
                   then Right (partialImport available (importSelection entry))
@@ -1362,10 +1363,14 @@ hasDot :: String -> Int -> Bool
 hasDot name index =
   ((index < stringLength name) && ((stringCodeAt name index == 46) || hasDot name (index + 1)))
 
-isHiddenPrimitiveEntity :: Entity -> Bool
-isHiddenPrimitiveEntity e =
-  eqString (owner e) "MLF.Primitive" && eqString (spelling e) "showsPrec"
+showsPrecEntity :: Entity
+showsPrecEntity = Entity "MLF.Primitive" "showsPrec" (Method "Show")
 
+isHiddenPrimitiveEntity :: Entity -> Bool
+isHiddenPrimitiveEntity e = compareEntity e showsPrecEntity == 0
+
+-- A host may supply an already qualified environment. Filter by entity
+-- under every key so aliases cannot expose the hidden method.
 publicPrimitiveInterface :: Interface -> Interface
 publicPrimitiveInterface (Interface entries) =
   Interface
@@ -1377,11 +1382,25 @@ publicPrimitiveInterface (Interface entries) =
         entries
     )
 
+interfaceForSyntax :: SourceSyntax -> Interface -> Interface
+interfaceForSyntax syntax env =
+  if Lexer.isMlfHaskellSyntax syntax then env else publicPrimitiveInterface env
+
+intrinsicImport entry =
+  importQualified entry
+    && eqString (importedModule entry) "MLF.Primitive"
+    && eqMaybe eqString (importAlias entry) (Just "$MLF.Intrinsics")
+
+importInterface source entry env =
+  if intrinsicImport entry
+    then publicPrimitiveInterface env
+    else interfaceForSyntax (sourceSyntax source) env
+
 exportsFor mode source local env = exportsForWith False mode source local env
 
 exportsForWith customPrelude mode source local env =
   case sourceExports source of
-    Nothing -> Right (if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local)
+    Nothing -> Right local
     Just items ->
       do
         let aliases =
@@ -1501,10 +1520,9 @@ partialScopeWith customPrelude mode exports source local =
   let imported =
         map
           ( \entry ->
-              let available =
-                    M.findWithDefault compareString emptyInterface (importedModule entry) exports
-               in let selected = partialImport available (importSelection entry)
-                   in importedScope (implicitFacadeFor customPrelude mode source) local entry selected
+              let provided = M.findWithDefault compareString emptyInterface (importedModule entry) exports
+                  selected = partialImport (importInterface source entry provided) (importSelection entry)
+               in importedScope (implicitFacadeFor customPrelude mode source) local entry selected
           )
           (importsForWith customPrelude mode source)
    in foldr union (union local (qualify (moduleIdentity source) local)) imported
@@ -1513,7 +1531,7 @@ partialExports mode source local env = partialExportsWith False mode source loca
 
 partialExportsWith customPrelude mode source local env =
   case sourceExports source of
-    Nothing -> if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local
+    Nothing -> local
     Just items ->
       foldl
         ( \acc item ->
@@ -1686,13 +1704,16 @@ freshNames modules entities =
 -- Resolve the genuine facade alone, without subjecting standalone abstract
 -- nominal annotations to module lookup. The caller supplies every user name.
 standaloneBuiltinScope :: [String] -> Either String (Bindings, Interface, Renamed)
-standaloneBuiltinScope userNames = do
+standaloneBuiltinScope = standaloneBuiltinScopeFor SharedHaskellV1
+
+standaloneBuiltinScopeFor :: SourceSyntax -> [String] -> Either String (Bindings, Interface, Renamed)
+standaloneBuiltinScopeFor syntax userNames = do
   declared <- locals primitiveSource
   let env = union declared (interface sharedPrimitiveEntities)
   let used = Set.fromList compareString (append userNames (sourceUsed primitiveSource))
   let names = resolveNames (allocateEntities used (visible env))
   renamed <- renameModule names env env primitiveSource
-  Right (names, publicPrimitiveInterface env, renamed)
+  Right (names, interfaceForSyntax syntax env, renamed)
 
 resolvedName (Names names) entity =
   case M.lookup compareEntity entity names of
@@ -2102,7 +2123,7 @@ trustedPrimitiveTerm name =
     then Just (Entity "MLF.Primitive" name Value)
     else
       if eqString name "showsPrec"
-        then Just (Entity "MLF.Primitive" "showsPrec" (Method "Show"))
+        then Just showsPrecEntity
         else Nothing
 
 lookupClassEntity :: String -> Interface -> Either String Entity
@@ -3802,7 +3823,7 @@ renameInstanceWithMethodsIn isMlf ctx readExprWithScope visibleMethods names env
       ( not derivedPrimitive
           && eqString (owner klass) "MLF.Primitive"
           && eqString (spelling klass) "Show"
-          && not (Set.member compareEntity (Entity "MLF.Primitive" "showsPrec" (Method "Show")) (visible env))
+          && not (Set.member compareEntity showsPrecEntity (sourceMethodVisible env))
           && any (\m -> eqString (fst m) "showsPrec") (instanceMethods inst)
       )
       (Left "instance method is not visible: showsPrec")

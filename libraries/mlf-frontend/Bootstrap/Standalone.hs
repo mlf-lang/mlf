@@ -136,7 +136,7 @@ rewriteRootForProfile syntax mode names env original = do
       typeRenames = collisionNames used "StandaloneType" (filter (\name -> elem eqString name privateNames) (Set.toList types))
       constructorNames = concatMap (\declaration -> map D.constructorName (D.datatypeConstructors declaration)) datatypes
       constructorRenames = collisionNames used "StandaloneConstructor" (filter (\name -> elem eqString name ("True" : "False" : privateNames)) constructorNames)
-      scope = Scope syntax mode names env types terms typeRenames constructorRenames
+      scope = Scope syntax mode names (Modules.interfaceForSyntax syntax env) types terms typeRenames constructorRenames
   when (mlfScope scope) (Modules.validateLocalDatatypes Modules.scriptOwner datatypes)
   case rewriteProgram scope original of
     Rewrite result -> do
@@ -285,7 +285,7 @@ normalizeWithScope = normalizeRoot MlfHaskellV1
 
 normalizeRoot :: SourceSyntax -> Bool -> PreludeMode -> SProgram -> Either String (Maybe (Set String, SProgram, Map String String))
 normalizeRoot syntax wholeScope mode original = do
-  (names, env, builtin) <- Modules.standaloneBuiltinScope (programNames original)
+  (names, env, builtin) <- Modules.standaloneBuiltinScopeFor syntax (programNames original)
   let resolveFixity = Lexer.isMlfHaskellSyntax syntax || programHasDeferredFixity original
   prepared <-
     if resolveFixity
@@ -432,7 +432,14 @@ trustedMethod scope name =
   case Modules.trustedPrimitiveTerm name of
     Just entity -> do expression <- checked (Modules.resolveVariable (scopeNames scope) entity); changed expression
     Nothing -> do
-      entity <- checked (Modules.lookupEntity Modules.Terms name (scopeInterface scope))
+      -- A host can expose Show only through a qualifier. Its generated
+      -- showsPrec default still calls the exact Show.show method.
+      let env = scopeInterface scope
+          showMethod = Modules.Entity "MLF.Primitive" "show" (Modules.Method "Show")
+      entity <-
+        if eqString name "show" && Set.null (Modules.lookupEntities Modules.Terms name env) && Set.member Modules.compareEntity showMethod (Modules.sourceMethodVisible env)
+          then unchanged showMethod
+          else checked (Modules.lookupEntity Modules.Terms name env)
       case Modules.role entity of
         Modules.Method _ ->
           if eqString (Modules.owner entity) "MLF.Primitive"
@@ -455,7 +462,8 @@ variable scope bound name =
                 then unchanged (SVar name)
                 else case facadeEntity scope Modules.Terms name of
                   Nothing ->
-                    if mlfScope scope
+                    -- A hidden selector must not fall through as a raw primitive.
+                    if mlfScope scope || eqString name "showsPrec"
                       then reject ("name is not in scope: " ++ name)
                       else
                         -- Keep the intentional low-level primitive fallback of direct ASTs.
@@ -644,6 +652,7 @@ rewriteInstance scope (SInstanceDecl variables context name head methods) = do
                 && eqString (Modules.owner entity) "MLF.Primitive"
                 && eqString (Modules.spelling entity) "Show"
                 && any (\m -> eqString (fst m) "showsPrec") methods
+                && not (Set.member Modules.compareEntity Modules.showsPrecEntity (Modules.sourceMethodVisible (scopeInterface scope)))
             )
             (reject "instance method is not visible: showsPrec")
           defaults <- if isJust (Surface.viaType context) then unchanged [] else checked (Prelude.standardDefaults (Modules.spelling entity) methods)

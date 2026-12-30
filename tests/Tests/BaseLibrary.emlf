@@ -423,7 +423,7 @@ parityCase =
         let expectedLaws =
               S.unlines
                 [ "kinds", "()", "True", "read-clean write-clean True", "True", "body True",
-                  "quoted", "controls", "numeric", "rejections", "records", "lifted", "precedence", "float",
+                  "quoted", "controls", "numeric", "rejections", "records", "lifted", "method", "containers", "precedence", "float",
                   "productive", "long", "arrows", "foldable1",
                   "prelude-methods", "fold-defaults", "traverse-defaults", "bifold-defaults", "bitraverse"
                 ]
