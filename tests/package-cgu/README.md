@@ -1,6 +1,6 @@
 # Package CGU contracts
 
-The four Package.Cgu modules are independently testable building blocks.
+The six Package.Cgu modules are independently testable building blocks.
 They do not select an incremental route for the package manager. The
 [installed module path](../../docs/package-manager.md) still owns checking,
 factory selection, publication and assembly.
@@ -17,7 +17,12 @@ factory selection, publication and assembly.
   certificate. A scheduler hit and a module check are distinct events.
 * Keep ordinary calls, helper exports and local address roots separate.
   The helper key uses the union of unresolved helper calls. The linker
-  checks exactly one glue entry and the initializer trace in unit order.
+  checks the main and mlf_entry signatures and runs runtimeInitOrder on
+  actual business calls. Each unit retains its own initializer and the
+  sorted IDs of its providers. Only glue carries an ordered trace.
+* M2 uses checked saturation and caps of 3 on Win64 and 4 elsewhere.
+  Call policy names enter object keys. The 7C mlf.helpers/v1 digest
+  and the 7A mlf.wp.helpers/v1 digest belong to different protocols.
 
 ## Host smoke tests
 
@@ -53,7 +58,7 @@ business ports, origins, trace, tags and data references. The adapter keeps
 the emitted bytes, verifies helper linkage and separates per-unit entries
 from the program entry. The caller still owns the object and link checks.
 
-The first case emits a prepared fused program and an empty helper object.
+The first case emits a prepared fused program and omits the empty helper union.
 The remaining cases use small typed streams at the NCG planner boundary
 for the missing partition entry. They compare cold, warm, added, edited and
 removed units using one link slot. H denotes a checked lookup without

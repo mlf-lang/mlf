@@ -139,7 +139,7 @@ def key_check(row, role, image, mode):
         require(work == sha(record("mlf.wp.helpers/v1", env, record(*row[7]))), row)
     else:
         identity = sha(record("mlf.s7.identity/v1", role, work))
-        env = frame(*storage, "SharedHelpers", mode, "M2-positive")
+        env = frame(*storage, "SharedHelpers", mode, "M2-k1-4")
         expected = sha(frame("mlf.wp/v1", env, identity, frame(), frame()))
     require(slot == expected and slot != work, (slot, expected, work))
 
@@ -211,7 +211,8 @@ def verify(directory, nm, runtime, log, limit, env, image_hash):
         for i, row in enumerate(units):
             key_check(row, "unit", image_hash, mode)
             require(row[7] == (sorted([called, trace[0]]) if i == 0 else [trace[1]]), row)
-            require(not row[10] and not row[12] and row[13] == ([] if direct else [tag]), row)
+            expected_edges = [trace[0][6:70]] if i else []
+            require(row[10] == [trace[i]] and row[12] == expected_edges and row[13] == ([] if direct else [tag]), row)
             require(not any(n.startswith("mlf_u_") for n in row[8]), row)
             require(row[11] == ([getter] if i and not direct else []), row)
             require((called in row[8]) == bool(i), row)

@@ -11,10 +11,15 @@
 module Main where
 
 import qualified Async.Process as A
+import qualified Bootstrap.ArtifactGroups as Groups
+import qualified Bootstrap.ArtifactOwners as Owners
+import qualified Bootstrap.CguPlan as Plan
+import qualified Bootstrap.Module as F
 import qualified Bootstrap.Native.Prepare as Native
 import qualified Bootstrap.NativeCrate as Crate
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
+import qualified Bootstrap.WorkProduct as W
 import MLF.Primitive
 import qualified Package.CguCache as C
 import qualified Package.CguLink as Link
@@ -41,6 +46,13 @@ expect ok label = if ok then ioReturn () else reject label
 negative :: forall a. String -> Either String a -> IO ()
 negative label result = case result of
   Left _ -> putStrLn ("reject " ++ label)
+  Right _ -> reject ("unexpected acceptance: " ++ label)
+
+rejectAs :: forall a. String -> String -> Either String a -> IO ()
+rejectAs label reason result = case result of
+  Left err -> do
+    expect (eqString err reason) ("wrong rejection for " ++ label ++ ": " ++ err)
+    putStrLn ("reject " ++ label)
   Right _ -> reject ("unexpected acceptance: " ++ label)
 
 linux :: String
@@ -109,10 +121,61 @@ exported name = C.Definition C.PublicCode (symbol name)
 initializer :: String -> C.Symbol
 initializer name = C.Symbol name name [] ["LGc"]
 
--- Declare one initializer per unit and an independent, ordered glue trace.
+mainPort :: C.Symbol
+mainPort = C.Symbol "main" "main" ["LI32", "LPtr"] ["LI32"]
+
+gluePorts :: C.Symbol -> C.Symbol -> [C.Definition]
+gluePorts start entry = [C.Definition C.PublicCode start, C.Definition C.PublicCode entry]
+
+glueDefs :: [C.Definition]
+glueDefs = gluePorts mainPort (initializer "mlf_entry")
+
 withInit :: String -> C.Emission -> C.Emission
-withInit name (C.Emission defs calls roots addr f n entry fallback edges external tags) =
-  C.Emission (C.Definition C.PublicCode (initializer name) : defs) calls roots addr f n entry fallback edges external tags
+withInit name (C.Emission defs calls roots addr f n _ fallback edges external tags) =
+  C.Emission (C.Definition C.PublicCode (initializer name) : defs) calls roots addr f n (Just name) fallback edges external tags
+
+-- Keep export slots, original definitions, and caller grants independent.
+contracts :: IO ()
+contracts = do
+  let a = Owners.Owner "P" "A"
+      b = Owners.Owner "P" "B"
+      c = Owners.Owner "P" "C"
+      key = Owners.Key "P" (F.Entity "A" "value" F.Value)
+      source = Owners.Alias "value" key
+      slot = Owners.Alias "forward" key
+      original = Owners.Exposed key
+      ref = Groups.Bound (Owners.Link original)
+      ty = XCon "Int" []
+      scheme = XArrow ty (XArrow ty ty)
+      scopes = [Owners.Scope a [] [source], Owners.Scope b [(a, source)] [slot], Owners.Scope c [(b, slot)] []]
+      blocks = [Owners.Block a [Owners.Shared original (Owners.Scheme scheme False)], Owners.Block b [], Owners.Block c [Owners.Entry ty False]]
+      env mode = W.Env "v1" stamp "check" "ncg" linux "elf" "layout" "le" [] "pic" [] "v10" "MSM1" "hybrid" mode (Plan.AdapterCap (P.adapterCap linux))
+  inventory <- right (Owners.assemble scopes blocks)
+  own <- Plan.entitySymbol inventory a ref >>= right
+  via <- Plan.entitySymbol inventory c ref >>= right
+  expect (eqString (Plan.getter own) (Plan.getter via) && Owners.compareOwner a (Owners.origin (Plan.original via)) == 0) "forwarding slot changed original"
+  Plan.entitySymbol inventory c (Groups.Bound (Owners.Link (Owners.Exposed (Owners.Key "P" (F.Entity "B" "forward" F.Value))))) >>= negative "slot-as-body"
+  unit <- Plan.cguId [c] >>= right
+  let wp entity target contract =
+        let port = W.PortFact entity target stamp "value" "proof" "public" [b, a] [] [] contract
+         in W.computeWorkProductKey (env W.ModeM3) unit [W.LocalChunk c [] stamp [] [(0, port)] []]
+      missing = W.CallDirectWorker False 0 []
+  absent <- wp via W.Getter missing >>= right
+  present <- wp via W.Getter (W.CallDirectWorker True 2 [0]) >>= right
+  expect (L.not (eqString absent present)) "missing worker identity"
+  wp via W.DirectWorker missing >>= negative "missing-worker"
+  wp own W.Getter missing >>= negative "caller-grant"
+  wp via W.Getter (W.CallDirectWorker False 2 []) >>= negative "negative-worker-arity"
+  let roots = ["mlf.force.deferred"]
+  aKey <- W.sharedHelperKey (env W.ModeM2) roots >>= right
+  cKey <- C.helperKey (environment linux P.M2 P.SharedHelpers) [roots] >>= right
+  expect (L.not (eqString aKey (C.keyDigest cKey))) "helper domains"
+  W.sharedHelperKey (env W.ModeM2) [] >>= negative "empty-wp-helpers"
+  C.helperKey (environment linux P.M2 P.SharedHelpers) [[]] >>= negative "empty-helpers"
+  C.helperKey (environment linux P.M2 P.LocalHelpers) [roots] >>= negative "local-helpers"
+  expect (P.canonicalCall linux scheme 2 && L.not (L.any (P.canonicalCall linux scheme) [0, 1, 3])) "bare, under- or oversaturated use"
+  let calls n = P.canonicalCall linux (L.foldlStrict (\t _ -> XArrow ty t) ty (L.range 1 n)) n
+  expect (L.all calls [1, 3, 4] && L.not (calls 0 || calls 5)) "canonical scheme cap"
 
 preflight :: String -> Link.StackMaps -> IO ()
 preflight triple stack = do
@@ -122,7 +185,7 @@ preflight triple stack = do
   kb <- testKey triple "b"
   kg <- testKey triple "glue"
   km <- C.workProductKey (environment triple P.M1 P.LocalHelpers) stamp [] >>= right
-  helper <- C.helperKey (environment triple P.M2 P.SharedHelpers) [[]] >>= right
+  helper <- C.helperKey (environment triple P.M2 P.SharedHelpers) [["helper"]] >>= right
   let ia = "mlf_u_" ++ C.keyDigest k ++ "_init"
       ib = "mlf_u_" ++ C.keyDigest kb ++ "_init"
       keyed key path e = Link.ObjectFile path (C.Receipt key stamp stamp 2048 e)
@@ -130,22 +193,45 @@ preflight triple stack = do
       second e = keyed kb "/b" (withInit ib e)
       provider funcs bytes external = first (C.Emission [exported "a"] [] [] [] funcs bytes Nothing [] [] external [("7", "a")])
       a = provider 1 64 ["mlf_static_empty_env", "mlf_nursery_span", "mlf_nursery_base", "mlf_nursery_fast", "mlf_ascii_string_indices"]
-      consumer edge = second (C.Emission [exported "b"] [symbol edge] [] [] 0 0 Nothing [] [edge] [] [])
-      b = consumer "a"
-      root edges call = keyed kg "/glue" (C.Emission [exported "main"] (call : L.map initializer edges) [] [] 0 0 (Just "main") [] edges [] [])
+      deps = [C.keyDigest k]
+      consumer calls edges = second (C.Emission [exported "b"] calls [] [] 0 0 Nothing [] edges [] [])
+      b = consumer [symbol "a"] deps
+      glue defs edges calls = keyed kg "/glue" (C.Emission defs calls [] [] 0 0 (Just "mlf_entry") [] edges [] [])
+      root edges = glue glueDefs edges (L.map initializer edges)
       runtime = Link.RuntimeObject "/rt" stamp []
-      plan units glue maps = Link.validate (Link.Plan triple units Nothing glue runtime maps)
-      check units order call = plan units (root order call) stack
-      one call = check [a] [ia] call
-      two item = check [a, item] [ia, ib] (symbol "a")
-      initTest order = check [a, b] order (symbol "b")
-      helperPlan key emission = Link.validate (Link.Plan triple [a] (Just (keyed key "/h" emission)) (root [ia] (symbol "a")) runtime stack)
+      plan units entry maps = Link.validate (Link.Plan triple units Nothing entry runtime maps)
+      check units order = plan units (root order) stack
+      two item = check [a, item] [ia, ib]
+      one call = two (consumer [symbol "a", call] deps)
+      initTest order = check [a, b] order
+      getter = initializer ("mlf_g_" ++ stamp)
+      using = first (C.Emission [C.Definition C.PublicCode getter] [symbol "helper"] ["helper"] [] 1 64 Nothing [] [] [] [])
+      collect = C.Symbol "mlf_gc_collect" Native.runtimeAbi [] []
+      support = Link.RuntimeObject "/rt" stamp [collect]
+      helperPlan key emission = Link.validate (Link.Plan triple [using] (Just (keyed key "/h" emission)) (root [ia]) support stack)
+      shared calls = C.Emission [exported "helper"] calls [] [] 0 0 Nothing [] [] [] []
+      code = shared []
+      helperCall call = helperPlan helper (shared [call])
+      forbidden label call = rejectAs label "unexpected CGU helper reference" (helperCall call)
+      stackProbe = C.Symbol "___chkstk_ms" "win64" [] []
+      badAbi label entry = rejectAs label "invalid CGU glue ABI" (plan [a] (glue entry [ia] [initializer ia]) stack)
       wrongProducer label image options gc = do
-        key <- C.helperKey (producer triple P.M2 P.SharedHelpers image options gc) [[]] >>= right
+        key <- C.helperKey (producer triple P.M2 P.SharedHelpers image options gc) [["helper"]] >>= right
         expect (L.not (eqString (C.keyDigest helper) (C.keyDigest key))) label
-        negative label (helperPlan key noEmission)
+        negative label (helperPlan key code)
   _ <- right (initTest [ia, ib])
-  _ <- right (helperPlan helper noEmission)
+  _ <- right (helperPlan helper code)
+  _ <- right (helperCall collect)
+  forbidden "helper-init" (initializer ia)
+  forbidden "helper-getter" getter
+  forbidden "helper-main" mainPort
+  forbidden "helper-entry" (initializer "mlf_entry")
+  rejectAs "helper-runtime-abi" "CGU origin or signature mismatch: mlf_gc_collect" (helperCall (C.Symbol "mlf_gc_collect" Native.runtimeAbi [] ["LGc"]))
+  if P.windows triple
+    then do
+      _ <- right (helperCall stackProbe)
+      rejectAs "helper-win64-origin" "CGU origin or signature mismatch: ___chkstk_ms" (helperCall (C.Symbol "___chkstk_ms" "Win64" [] []))
+    else forbidden "helper-nonwin-probe" stackProbe
   wrongProducer "helper-image" (C.keyDigest k) ["-g"] "MSM1"
   wrongProducer "helper-flags" stamp ["-O2"] "MSM1"
   wrongProducer "helper-gc" stamp ["-g"] "other"
@@ -153,28 +239,47 @@ preflight triple stack = do
   negative "init-repeat" (initTest [ia, ia, ib])
   negative "init-reverse" (initTest [ib, ia])
   negative "init-absent" (two (keyed kb "/b" noEmission))
-  let external edge = Link.validate (Link.Plan triple [a, second (C.Emission [exported "b"] [symbol "rt"] [] [] 0 0 Nothing [] edge [] [])] Nothing (root [ia, ib] (symbol "b")) (Link.RuntimeObject "/rt" stamp [symbol "rt"]) stack)
-  _ <- right (external [])
+  negative "init-dead" (two (consumer [] []))
+  negative "init-hidden" (two (consumer [symbol "a"] []))
+  negative "init-direct" (two (consumer [initializer ia] deps))
+  negative "init-pin" (check [keyed k "/a" (C.Emission [C.Definition C.PublicCode (initializer ia)] [] [] [] 1 64 (Just ib) [] [] [] [])] [ia])
+  rejectAs "init-call" "incomplete or unordered CGU initializers" (plan [a, b] (glue glueDefs [ia, ib] [initializer ia, initializer ia]) stack)
+  badAbi "glue-main-abi" (gluePorts (C.Symbol "main" "main" ["LI32", "LPtr"] ["LGc"]) (initializer "mlf_entry"))
+  badAbi "glue-entry-abi" (gluePorts mainPort (C.Symbol "mlf_entry" "mlf_entry" [] ["LI32"]))
+  negative "glue-business" (plan [a] (glue glueDefs [ia] [initializer ia, symbol "a"]) stack)
+  let external edge = Link.validate (Link.Plan triple [a, consumer [symbol "a", symbol "rt"] edge] Nothing (root [ia, ib]) (Link.RuntimeObject "/rt" stamp [symbol "rt"]) stack)
+  _ <- right (external deps)
   negative "runtime-init" (external ["rt"])
   negative "environments" (two (keyed km "/m" (withInit ib noEmission)))
   negative "key" (two (keyed k "/b" (withInit ib noEmission)))
-  let extra name = two (second (C.Emission [exported name] [] [] [] 0 0 Nothing [] [] [] []))
-  negative "private" (extra "mlf.force.enter")
-  negative "reserved" (extra "___chkstk_ms")
-  negative "order" (check [b, a] [ib, ia] (symbol "b"))
-  negative "duplicate" (extra "a")
+  let extra def = two (second (C.Emission [def] [symbol "a"] [] [] 0 0 Nothing [] deps [] []))
+      port args results = extra (C.Definition C.PublicCode (C.Symbol ("mlf_c_" ++ stamp) "body" args results))
+      boxed n = port (L.replicate n "LGc") ["LGc"]
+  _ <- right (boxed 1)
+  _ <- right (boxed 3)
+  if P.windows triple then negative "win64-cap" (boxed 4) else right (boxed 4)
+  negative "arity-zero" (boxed 0)
+  negative "arity-five" (boxed 5)
+  negative "mixed-args" (port ["LGc", "LI64"] ["LGc"])
+  negative "scalar" (port ["LI32"] ["LGc"])
+  negative "scalar-result" (port ["LGc"] ["LPtr"])
+  negative "multi-result" (port ["LGc"] ["LGc", "LGc"])
+  negative "private" (extra (exported "mlf.force.enter"))
+  negative "reserved" (extra (exported "___chkstk_ms"))
+  negative "order" (check [b, a] [ib, ia])
+  negative "duplicate" (extra (exported "a"))
   negative "missing" (one (symbol "unknown"))
-  negative "owner" (one (C.Symbol "a" "elsewhere" [] ["i32"]))
-  negative "arity" (one (C.Symbol "a" "a" ["i32"] ["i32"]))
-  negative "signature" (one (C.Symbol "a" "a" [] ["LGc"]))
-  negative "data" (check [provider 1 64 ["foreign"]] [ia] (symbol "a"))
-  negative "tag" (two (second (C.Emission [] [] [] [] 0 0 Nothing [] [] [] [("7", "b")])))
+  negative "owner" (two (consumer [C.Symbol "a" "elsewhere" [] ["i32"]] deps))
+  negative "arity" (two (consumer [C.Symbol "a" "a" ["i32"] ["i32"]] deps))
+  negative "signature" (two (consumer [C.Symbol "a" "a" [] ["LGc"]] deps))
+  negative "data" (check [provider 1 64 ["foreign"]] [ia])
+  negative "tag" (two (second (C.Emission [] [symbol "a"] [] [] 0 0 Nothing [] deps [] [("7", "b")])))
   negative "entry" (plan [a] (keyed kg "/glue" noEmission) stack)
   negative "helper" (helperPlan helper (C.Emission [exported "surplus"] [] [] [] 0 0 Nothing [] [] [] []))
   case stack of
     Link.StackMaps sections n bytes -> do
-      let maps f len = plan [provider f len []] (root [ia] (symbol "a")) (Link.StackMaps sections f (bytes - 64 + len))
-          withMaps = plan [a] (root [ia] (symbol "a"))
+      let maps f len = plan [provider f len []] (root [ia]) (Link.StackMaps sections f (bytes - 64 + len))
+          withMaps = plan [a] (root [ia])
       _ <- right (maps 0 0)
       _ <- right (maps 2 96)
       negative "alignment" (maps 1 65)
@@ -184,9 +289,9 @@ preflight triple stack = do
       negative "functions" (withMaps (Link.StackMaps sections (n + 1) bytes))
       negative "section" (withMaps (Link.StackMaps ["wrong"] n bytes))
       negative "sentinels" (withMaps (Link.StackMaps sections n (bytes + 16)))
-  let probe = one (C.Symbol "___chkstk_ms" "win64" [] [])
-      obtained = second (C.Emission [C.Definition C.LocalCode (symbol "mlf.force.enter")] [] [] ["mlf.force.enter"] 0 0 Nothing [] [] [] [])
-      lost = second (C.Emission [] [] [] ["mlf.force.enter"] 0 0 Nothing [] [] [] [])
+  let probe = one stackProbe
+      obtained = second (C.Emission [C.Definition C.LocalCode (symbol "mlf.force.enter")] [symbol "a"] [] ["mlf.force.enter"] 0 0 Nothing [] deps [] [])
+      lost = second (C.Emission [] [symbol "a"] [] ["mlf.force.enter"] 0 0 Nothing [] deps [] [])
   _ <- right (two obtained)
   negative "nonlocal-address" (two lost)
   if P.windows triple
@@ -206,11 +311,11 @@ receiptTest = do
       receipt = C.Receipt k stamp stamp 4096 emission
   digest <- C.manifest receipt >>= byteArrayDigest
   putStrLn ("manifest " ++ C.keyDigest k ++ " " ++ digest)
-  invalid <- C.helperKey (environment linux P.M2 P.SharedHelpers) [[]] >>= right
+  invalid <- C.helperKey (environment linux P.M2 P.SharedHelpers) [["helper"]] >>= right
   C.attempt (C.manifest (C.Receipt invalid stamp stamp 4096 emission)) >>= negative "helper-receipt"
   let ext name = C.Symbol name name [] ["i32"]
       rows = L.map (\i -> ext ("external" ++ showInt i)) (L.range 0 25999)
-      e = C.Emission [exported "main"] rows [] [] 0 0 (Just "main") [] [] [] []
+      e = C.Emission glueDefs rows [] [] 0 0 (Just "mlf_entry") [] [] [] []
       root = Link.ObjectFile "/glue" (C.Receipt k stamp stamp 2048 e)
   right (Link.validate (Link.Plan linux [] Nothing root (Link.RuntimeObject "/rt" stamp rows) (Link.StackMaps ["mlf_stackmap"] 0 0)))
 
@@ -254,6 +359,7 @@ self :: Bool -> IO ()
 self stress = do
   let elf = Link.StackMaps ["mlf_stackmap"] 1 64
       windows = Link.StackMaps [".mlfsm$a", ".mlfsm$m", ".mlfsm$z"] 1 80
+  contracts
   receiptTest
   preflight linux elf
   preflight "aarch64-unknown-linux-gnu" elf
@@ -268,7 +374,7 @@ self stress = do
   decision <- right (P.choose P.Dev False "1" msvc True)
   P.dispatch decision (ioReturn ()) (reject "MSVC emission")
   C.workProductKey unavailable stamp [] >>= negative "msvc-wp"
-  C.helperKey unavailable [[]] >>= negative "msvc-helper"
+  C.helperKey unavailable [["helper"]] >>= negative "msvc-helper"
   negative "msvc-link" (Link.dialectFor msvc)
   co <- testKey win "win"
   let file = Link.ObjectFile "/root" (C.Receipt co stamp stamp 10 (C.Emission [exported "main"] [] [] [] 0 0 (Just "main") [] [] [] []))
@@ -338,11 +444,12 @@ self stress = do
 
 cache :: String -> String -> String -> String -> IO ()
 cache action root source pool = do
-  k <- if eqString pool "helpers" then C.helperKey (environment linux P.M2 P.SharedHelpers) [[]] >>= right else testKey linux pool
+  k <- if eqString pool "helpers" then C.helperKey (environment linux P.M2 P.SharedHelpers) [["helper"]] >>= right else testKey linux pool
   bytes <- C.readBytes source
   let inputs = [source]
       path = C.objectPath root k
-      emission = if eqString action "drift" then C.Emission [] [] [] [] 0 32 Nothing [] [] [] [] else noEmission
+      defs = if eqString pool "helpers" then [exported "helper"] else []
+      emission = C.Emission defs [] [] [] 0 (if eqString action "drift" then 32 else 0) Nothing [] [] [] []
   receipt <- C.describe k stamp emission bytes
   case action of
     "put" -> do
@@ -402,7 +509,9 @@ realLink root inputs clang linker identity placement operands = do
             [] -> ioReturn (L.reverse acc)
             path : more -> do
               k <- testKey linux (name i)
-              obj <- fixture k path (withInit (initName i) (C.Emission [exported (name i)] [] [] [] 0 0 Nothing [] [] [] []))
+              let calls = if i == 0 then [] else [symbol (name (i - 1))]
+                  deps = if i == 0 then [] else [stringSlice (initName (i - 1)) 6 64]
+              obj <- fixture k path (withInit (initName i) (C.Emission [exported (name i)] calls [] [] 0 0 Nothing [] deps [] []))
               step (obj : acc) (i + 1) more
       objects <- step [] 0 sources
       h <- C.helperKey (environment linux P.M2 P.SharedHelpers) [["helper"]] >>= right
@@ -410,8 +519,8 @@ realLink root inputs clang linker identity placement operands = do
       g <- testKey linux "glue"
       let indices = L.range 0 (L.length sources - 1)
           edges = L.map initName indices
-          calls = L.append (L.map initializer edges) (symbol "helper" : symbol "support" : L.map (\i -> symbol (name i)) indices)
-      entry <- fixture g glue (C.Emission [exported "main"] calls ["helper"] [] 0 0 (Just "main") [] edges [] [])
+          calls = L.append (L.map initializer edges) [symbol "helper", symbol "support"]
+      entry <- fixture g glue (C.Emission glueDefs calls ["helper"] [] 0 0 (Just "mlf_entry") [] edges [] [])
       rt <- C.readBytes runtime >>= byteArrayDigest
       let sys = O.join (O.parent runtime) "sys.a"
           archives = if L.null operands then [O.join (O.parent runtime) "libtail.a"] else operands

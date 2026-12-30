@@ -85,7 +85,7 @@ normalize env@(W.Env schema image checker backend _ format layout endian cpu rel
         W.ModeM3 -> P.M3
       nonempty s = stringLength s > 0
   ensure (policy == "hybrid") "admission requires hybrid helpers"
-  ensure (format == fst pair && abi == "v10" && cap == (if P.windows triple then 3 else 4)) "admission ABI"
+  ensure (format == fst pair && abi == "v10" && cap == P.adapterCap triple) "admission ABI"
   ensure (backend == T.targetCodegen target && layout == T.targetLayout target && endian == "le" && gc == "MSM1") "admission target"
   ensure (Manifest.validDigest image && all nonempty [schema, checker, relocation] && all nonempty features && all nonempty flags) "admission producer"
   Right
@@ -340,15 +340,18 @@ project (Verified env files) =
               owner <- digest [text "mlf.s7.ctor/v1", text family, text ctor]
               ioReturn (showInt n, owner)
             names values = A.Fields (map text values)
-            convert (Candidate input (W.Evidence trusted pin) (W.WorkProductManifest _ _ _ environment (W.LinkFacts defs refs calls addresses external _ tags count size entry)) bytes prior) = do
+            convert (Candidate input (W.Evidence trusted pin) (W.WorkProductManifest _ _ _ environment (W.LinkFacts defs refs calls addresses external edges tags count size entry)) bytes prior) = do
               (work, key) <- keys env input >>= need
               (kind, ports, trace) <- bridgePorts input
               rows <- collect tag tags
               let result = N.CguEmitResult bytes defs refs calls addresses count size entry
                   fallback = filter (OS.starts "mlf_g_") (map fst refs)
-                  evidence = B.Evidence (fst ports) (snd ports) fallback trace external rows
+                  deps = case input of
+                    UnitInput _ _ -> edges
+                    _ -> trace
+                  evidence = B.Evidence (fst ports) (snd ports) fallback deps external rows
               (_, emission) <- need (B.adapt target key kind evidence result)
-              seal <- digest [text "mlf.s7.receipt/v1", text (role input), text work, text environment, text trusted, text pin, text (K.keyDigest key), names trace, names fallback]
+              seal <- digest [text "mlf.s7.receipt/v1", text (role input), text work, text environment, text trusted, text pin, text (K.keyDigest key), names deps, names fallback]
               receipt <- K.describe key seal emission bytes
               current <- K.manifest receipt
               case prior of

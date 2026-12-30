@@ -626,7 +626,7 @@ linkProducts ctx@(Context dir _ env driver runtime) prior label units extra glue
             (label == "add")
             ( do
                 checkPair env units shared glue products
-                reject "link-order" "incomplete or unordered CGU initializers" (Link.validate (plan (reverse objects) current functions))
+                reject "link-order" "invalid CGU init order" (Link.validate (plan (reverse objects) current functions))
                 reject "link-no-helpers" "missing shared helpers" (Link.validate (plan objects Nothing functions))
                 reject "link-stack" "CGU stack-map total or section mismatch" (Link.validate (plan objects current (functions + 1)))
             )

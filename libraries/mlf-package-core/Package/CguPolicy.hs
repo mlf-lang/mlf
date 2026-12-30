@@ -10,6 +10,7 @@
 
 module Package.CguPolicy where
 
+import qualified Bootstrap.CguPlan as Plan
 import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
@@ -80,11 +81,21 @@ helperName policy = case policy of
   SharedHelpers -> "SharedHelpers"
 
 -- Call selection only. This is never a demand or strictness fact.
+adapterCap :: String -> Int
+adapterCap triple = if windows triple then 3 else 4
+
 canonicalArity :: String -> Int -> Bool
-canonicalArity triple k = supported triple && k > 0 && (L.not (windows triple) || k <= 3)
+canonicalArity triple k = supported triple && k > 0 && k <= adapterCap triple
+
+-- The checked scheme, use site and ABI must all agree. Zero arguments
+-- include a bare value occurrence. Neither a prefix nor an oversaturated
+-- use is a canonical call.
+canonicalCall :: String -> XType -> Int -> Bool
+canonicalCall triple ty supplied =
+  canonicalArity triple supplied && Plan.adapterArity (Plan.AdapterCap (adapterCap triple)) ty == supplied
 
 adapterPolicy :: String -> String
-adapterPolicy triple = if windows triple then "M2-k1-3" else "M2-positive"
+adapterPolicy triple = "M2-k1-" ++ showInt (adapterCap triple)
 
 -- Charge a conservative peak MiB estimate per chunk, independent of the
 -- estimated codegen work (bytes). Reserve the linker's memory upstream.

@@ -26,6 +26,7 @@ module Package.CguLink
   )
 where
 
+import qualified Bootstrap.CguPlan as Plan
 import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Map as M
@@ -222,10 +223,9 @@ recordTag tags (tag, owner) = case M.lookup compareString tag tags of
 
 data Scan = Scan (Map String Symbol) (Map String String) Int Int
 
--- Validate init edges against preceding definitions only. Ordinary forward
--- calls are checked in a second pass against the complete visible table.
+-- Check ordinary calls against the complete visible table in a second pass.
 scanObject :: String -> Scan -> ObjectFile -> Either String Scan
-scanObject triple (Scan owners tags count size) (ObjectFile path (Receipt key cert sha n (Emission defs calls roots addresses funcs bytes entry fallback edges external rows))) = do
+scanObject triple (Scan owners tags count size) (ObjectFile path (Receipt key cert sha n (Emission defs calls roots addresses funcs bytes entry fallback _ external rows))) = do
   let exported = public defs
       names = L.map nameOf exported
       locals = privateNames defs
@@ -235,7 +235,6 @@ scanObject triple (Scan owners tags count size) (ObjectFile path (Receipt key ce
   L.ensure (eqString triple (keyTarget key) && R.validDigest cert && R.validDigest sha && n > 0) ("invalid CGU receipt: " ++ path)
   L.ensure (L.length allNames == Set.size (Set.fromList compareString allNames)) "duplicate definition in CGU"
   L.ensure (L.not (L.elem eqString "___chkstk_ms" locals) && L.all (validPort triple) exported && L.all validData external) "illegal CGU export or external data"
-  L.ensure (L.all (\name -> M.member compareString name owners && used name) edges) "invalid CGU init order"
   L.ensure (L.all used fallback && L.all used roots && L.all (\name -> L.elem eqString name locals) addresses) "unaccounted CGU reference"
   L.ensure (L.all (\name -> L.elem eqString name names) (L.maybeToList entry)) "unverified CGU entry"
   L.ensure
@@ -268,24 +267,63 @@ stackChecks triple (StackMaps sections functions bytes) count size =
 ordered :: Plan -> [ObjectFile]
 ordered (Plan _ units helpers glue _ _) = L.append units (L.append (L.maybeToList helpers) [glue])
 
--- Every unit exports one canonical initializer. The glue's init edges
--- are the explicit ordered trace supplied by the producer, independent
--- of any sorting or deduplication of its general call table.
-initializers :: ObjectFile -> [String]
-initializers file = case contents file of
-  Emission defs _ _ _ _ _ _ _ _ _ _ -> L.filter (O.starts "mlf_u_") (L.map nameOf (public defs))
-
-checkInitializers :: [ObjectFile] -> Maybe ObjectFile -> ObjectFile -> Either String ()
-checkInitializers units helpers glue = do
-  let expected = L.concatMap initializers units
-      noInit file = L.null (initializers file)
-      noEdges file = case contents file of
-        Emission _ _ _ _ _ _ _ _ edges _ _ -> L.null edges
-  L.ensure (L.all (\file -> L.length (initializers file) == 1) units && L.all noInit (glue : L.maybeToList helpers) && L.all noEdges (L.maybeToList helpers)) "invalid CGU initializer owners"
+-- Resolve business calls by definition, never by an alias spelling or
+-- a slot number. These are provider IDs, not calls to the initializers.
+-- Only glue calls the initializers. Its actual trace is independently
+-- checked against the same canonical traversal used by WorkProduct.
+checkInitializers :: [ObjectFile] -> Maybe ObjectFile -> ObjectFile -> [Symbol] -> Either String ()
+checkInitializers units helpers glue runtime = do
+  let initName = O.starts "mlf_u_"
+      special n = initName n || eqString n "main" || eqString n "mlf_entry"
+      exports file = case contents file of
+        Emission defs _ _ _ _ _ _ _ _ _ _ -> public defs
+      describe file = case contents file of
+        Emission _ calls _ _ _ _ entry _ deps _ _ -> do
+          let names = L.map nameOf (exports file)
+          case L.filter special names of
+            [n] -> do
+              L.ensure (initName n && L.eqMaybe eqString entry (Just n)) "invalid CGU initializer"
+              L.ensure (L.all (\s -> L.not (special (nameOf s))) calls) "reserved CGU business call"
+              Right (stringSlice n 6 64, names, calls, deps)
+            _ -> Left "invalid CGU initializer owners"
+      -- validate adds the platform probe only on Win64. The final
+      -- checkCall pass verifies origin and signature for these names.
+      runtimeNames = Set.fromList compareString (L.map nameOf runtime)
+      runtimeCall s = Set.member compareString (nameOf s) runtimeNames
+      sorted xs = Set.toAscList (Set.fromList compareString xs)
+  case helpers of
+    Nothing -> Right ()
+    Just file -> case contents file of
+      Emission _ calls _ _ _ _ entry _ edges _ _ -> do
+        L.ensure (L.isNothing entry && L.null edges && L.all (\s -> L.not (special (nameOf s))) (exports file)) "invalid CGU helper entry"
+        L.ensure (L.all runtimeCall calls) "unexpected CGU helper reference"
+  rows <- L.traverseEither describe units
+  let offers (owner, names, _, _) = L.map (\n -> (n, owner)) names
+      owners = M.fromList compareString (L.concatMap offers rows)
+      row (owner, _, calls, deps) = do
+        let needed = sorted (L.mapMaybe (\s -> M.lookup compareString (nameOf s) owners) calls)
+        L.ensure (L.eqList eqString deps needed) "CGU provider mismatch"
+        Right (owner, needed)
+  graph <- L.traverseEither row rows
+  let ids = L.map L.fst graph
+  order <- case L.reverse ids of
+    [] -> Right []
+    root : _ -> Plan.runtimeInitOrder root graph
+  L.ensure (L.eqList eqString ids order) "invalid CGU init order"
   case contents glue of
-    Emission _ calls _ _ _ _ _ _ edges _ _ -> do
-      let initCalls = L.filter (O.starts "mlf_u_") (L.map nameOf calls)
-      L.ensure (L.eqList eqString expected edges && L.length initCalls == L.length edges) "incomplete or unordered CGU initializers"
+    Emission _ calls roots _ _ _ entry fallback trace _ tags -> do
+      let expected = L.map (\i -> "mlf_u_" ++ i ++ "_init") order
+          initCalls = L.filter initName (L.map nameOf calls)
+          allowed = Set.fromList compareString roots
+          legal s = initName (nameOf s) || runtimeCall s || Set.member compareString (nameOf s) allowed
+          abi (Symbol n _ args results) =
+            if eqString n "main"
+              then L.eqList eqString args ["LI32", "LPtr"] && L.eqList eqString results ["LI32"]
+              else eqString n "mlf_entry" && L.null args && L.eqList eqString results ["LGc"]
+          published = exports glue
+      L.ensure (L.eqMaybe eqString entry (Just "mlf_entry") && L.eqList eqString (sorted (L.map nameOf published)) ["main", "mlf_entry"] && L.all abi published) "invalid CGU glue ABI"
+      L.ensure (L.null fallback && L.null tags && L.all legal calls) "unexpected CGU glue reference"
+      L.ensure (L.eqList eqString expected trace && L.eqList eqString (L.sortBy compareString initCalls) (sorted trace)) "incomplete or unordered CGU initializers"
 
 validate :: Plan -> Either String ()
 validate plan@(Plan input units helpers glue runtime stack) = do
@@ -297,28 +335,25 @@ validate plan@(Plan input units helpers glue runtime stack) = do
         Emission _ _ roots _ _ _ _ _ _ _ _ -> roots
       compatibleUnit file = compatible (objectKey glue) (objectKey file)
       keys = L.map (\file -> keyDigest (objectKey file)) files
-      hasEntry file = case contents file of
-        Emission _ _ _ _ _ _ entry _ _ _ _ -> L.isJust entry
   L.ensure (L.all (\(_, digest) -> R.validDigest digest) (runtimeFiles runtime) && L.all O.absolute paths) "invalid CGU link inputs"
   case runtime of
     RuntimeObject _ _ _ -> Right ()
     RuntimeArchives core _ sys _ args _ ->
       L.ensure (L.eqList eqString args (R.archiveLinkArgs (if P.darwin triple then "Darwin" else "") core sys)) "invalid runtime archive order"
-  checkInitializers units helpers glue
   L.ensure (L.length paths == Set.size (Set.fromList compareString paths)) "duplicate CGU object path"
   L.ensure (L.length keys == Set.size (Set.fromList compareString keys)) "duplicate CGU key"
   L.ensure (L.all compatibleUnit (glue : units)) "incompatible CGU environments"
   L.ensure (L.all (validPort triple) symbols) "invalid runtime symbol"
-  L.ensure (hasEntry glue && L.not (L.any hasEntry (L.append units (L.maybeToList helpers)))) "invalid CGU root"
   roots <- publicRoots (L.concatMap callRoots (glue : units))
   case helpers of
     Nothing -> L.ensure (L.null roots) "missing shared helpers"
     Just file -> case (sharedRoots (objectKey file), contents file) of
       (Just expected, Emission defs _ extra _ _ _ _ _ _ _ _) ->
-        L.ensure (compatibleHelper (objectKey glue) (objectKey file) && L.null extra && L.eqList eqString roots expected && L.eqList eqString roots (L.sortBy compareString (L.map nameOf (public defs)))) "shared helper union mismatch"
+        L.ensure (L.not (L.null roots) && compatibleHelper (objectKey glue) (objectKey file) && L.null extra && L.eqList eqString roots expected && L.eqList eqString roots (L.sortBy compareString (L.map nameOf (public defs)))) "shared helper union mismatch"
       _ -> Left "invalid shared object key"
   -- Runtime symbols may resolve calls, never CGU initialization edges.
   let available = if P.windows triple then Symbol "___chkstk_ms" "win64" [] [] : symbols else symbols
+  checkInitializers units helpers glue available
   final <- L.foldEither (scanObject triple) (Scan M.empty M.empty 0 0) files
   case final of
     Scan definitions _ count size -> do

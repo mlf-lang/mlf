@@ -70,15 +70,23 @@ gluePorts = [B.PortBinding "main" "fixture.main" (Signature [LI32, LPtr] [LI32])
 
 -- A genuine local address root and an unresolved helper call. The
 -- worker receives an unknown value so force survives specialization.
-member :: (String, Int) -> IO (Either String N.CguEmitResult)
-member (owner, value) =
+getter :: String -> String
+getter owner = "mlf_g_" ++ owner
+
+port :: String -> B.PortBinding
+port owner = B.PortBinding (getter owner) owner boxed
+
+member :: [String] -> (String, Int) -> IO (Either String N.CguEmitResult)
+member providers (owner, value) =
   let init = unitName owner
       work = "mlf.worker.0"
       worker = LowFunction work False [(0, LGc)] [LGc] [H.block 0 [H.helperCall 1 "mlf.force" [LReg 0]] (LRet [LReg 1])]
       ops = [LCall [(0, LGc)] (LSymbol work) [(LGc, LImm (value * 2 + 1))], LCall [] (LSymbol "mlf_gc_collect") []]
-      start = LowFunction init True [] [LGc] [H.block 0 ops (LRet [LReg 0])]
+      readValue n = LCall [(1, LGc)] (LSymbol (getter n)) []
+      get = LowFunction (getter owner) True [] [LGc] [H.block 0 [] (LRet [LImm (value * 2 + 1)])]
+      start = LowFunction init True [] [LGc] [H.block 0 (L.append (L.map readValue providers) ops) (LRet [LReg 0])]
       descriptor = Static "mlf.desc.0" Local ReadOnly 8 [Pointer "mlf.curry.step0.2" 0, Pointer work 0, Pointer "mlf_static_empty_env" 0]
-   in stream init [start, worker] [descriptor] []
+   in stream init [start, get, worker] [descriptor] (L.map (\n -> (getter n, boxed)) providers)
 
 glue :: [String] -> IO (Either String N.CguEmitResult)
 glue trace = do
@@ -148,21 +156,33 @@ rootsOf (C.Receipt _ _ _ _ (C.Emission _ _ calls _ _ _ _ _ _ _ _)) = calls
 finish :: Context -> [C.Receipt] -> String -> [C.Receipt] -> C.Receipt -> IO [C.Receipt]
 finish ctx@(Context dir _ env driver runtime) prior label units root = do
   let union = L.map rootsOf (root : units)
-  key <- C.helperKey env union >>= right
-  helpers <- obtain ctx prior label key B.Shared [] [] [] (N.emitSharedHelpersObject target (L.concat union))
-  let current = L.append units [root, helpers]
+  roots <- right (C.publicRoots (L.concat union))
+  helpers <-
+    if L.null roots
+      then ioReturn Nothing
+      else do
+        key <- C.helperKey env union >>= right
+        receipt <- obtain ctx prior label key B.Shared [] [] [] (N.emitSharedHelpersObject target roots)
+        ioReturn (Just receipt)
+  let current = L.append units (root : L.maybeToList helpers)
       file r@(C.Receipt k _ _ _ _) = Link.ObjectFile (C.objectPath (dir ++ "/cache") k) r
       totals (a, b) (C.Receipt _ _ _ _ (C.Emission _ _ _ _ n bytes _ _ _ _ _)) = (a + n, b + bytes)
       (functions, size) = L.foldlStrict totals (0, 0) current
       plan rows helper n = Link.Plan (targetTriple target) (L.map file rows) helper (file root) runtime (Link.StackMaps ["__DATA,__mlf_stackmap"] n size)
-      shared = Just (file helpers)
+      shared = case helpers of
+        Nothing -> Nothing
+        Just receipt -> Just (file receipt)
       selected = plan units shared functions
       slot = dir ++ "/link"
   right (Link.validate selected)
   if eqString label "add"
     then do
       negative "init-order" (Link.validate (plan (L.reverse units) shared functions))
-      negative "missing-helpers" (Link.validate (plan units Nothing functions))
+      case Link.validate (plan units Nothing functions) of
+        Left err -> do
+          O.require (eqString err "missing shared helpers") ("wrong missing-helpers rejection: " ++ err)
+          putStrLn "reject|missing-helpers"
+        Right _ -> O.fatal "accepted missing shared helpers"
       negative "function-total" (Link.validate (plan units shared (functions + 1)))
     else ioReturn ()
   linked <- Link.link Link.GnuResponse slot driver selected >>= right
@@ -180,9 +200,10 @@ finish ctx@(Context dir _ env driver runtime) prior label units root = do
 exercise :: Context -> [C.Receipt] -> (String, [(String, Int)]) -> IO [C.Receipt]
 exercise ctx@(Context _ _ env _ _) prior (label, members) = do
   let unit item@(owner, value) = do
-        body <- C.frameDigest [C.Text "fixture.member", C.Word value]
+        let providers = L.takeWhile (\name -> L.not (eqString name owner)) owners
+        body <- C.frameDigest [C.Text "fixture.member", C.Word value, C.texts providers]
         key <- C.workProductKey env owner [C.Local owner ["value"] body [] [] []] >>= right
-        obtain ctx prior label key (B.Unit (unitName owner)) [unitBinding owner] [] [] (member item)
+        obtain ctx prior label key (B.Unit (unitName owner)) [unitBinding owner, port owner] (L.map port providers) providers (member providers item)
       owners = L.map L.fst members
       trace = L.map unitName owners
   units <- L.mapM unit members
