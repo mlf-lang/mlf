@@ -326,8 +326,34 @@ reports xMLF emission, LLVM IR emission, and complete native builds separately.
 
 Unmarked `.emlf` files use `mlf-haskell-v1`. Starting an `.emlf` file with
 `-- mlf:syntax mlf-haskell-v1` before any code remains accepted as an explicit
-compatibility marker; `legacy-emlf-v1` is retired and rejected. The grammar
-sketch below summarizes `mlf-haskell-v1` and shows the separators that
+compatibility marker. The compiler rejects `legacy-emlf-v1`.
+
+`mlf-haskell-v1` follows Haskell conventions for tokens, layout, expressions,
+patterns and declarations. It also supports Haskell extensions such as
+functional dependencies. MLF-specific syntax is confined to types and
+annotations.
+
+- **Quantification.** In addition to `forall a.` and `forall (a :: Kind).`,
+  a binder can carry a flexible bound `forall (a >= Type).` or a rigid bound
+  `forall (a = Type).`.
+- **Existentials and bottom.** An annotation can start with `exists a ... .`.
+  The type atom `bot` denotes bottom. Both `exists` and `bot` remain ordinary
+  value identifiers.
+- **Type arguments.** Applications, tuples and lists can contain polymorphic
+  or qualified types, as in `Box (forall a. a -> a)`, `[forall a. a -> a]`
+  and `forall a. Box (Eq a => a -> a)`. Constructor fields in `data` and
+  `newtype` declarations accept `forall` but reject `=>` qualifiers.
+- **Pattern annotations.** Variables and operators can carry annotations in
+  lambdas, function heads, `case` and `let` patterns. Examples include
+  `\(f :: forall a. a -> a) -> f f` and `((%%) :: Int -> Int -> Int)`.
+
+The [formatter check](shared-source/Formatter-Compatibility.md) with
+`--include-pure-emlf` compares the source trees of named pure-Haskell
+`.emlf` modules before and after Ormolu 0.9.0.0 formatting. Shared compiler
+modules use `shared-haskell-v1`, a portability subset accepted by GHC 9.14.1
+and `emlf`.
+
+The grammar sketch summarizes `mlf-haskell-v1` and shows the separators that
 indentation can supply. See
 [Select a source syntax](package-manager.md#select-a-source-syntax).
 
@@ -372,7 +398,9 @@ pattern-atom ::= x | _ | Constructor | integer | string | True | False | ()
                | (pattern, pattern, ...) | [pattern, ...]
 
 class-declaration ::= class [context =>] ClassName parameter ...
+                      ["|" dependency ("," dependency)*]
                       [where { method :: type; ... }]
+dependency ::= variable* "->" variable+
 instance-declaration ::= instance [forall parameter ... .] [context =>]
                          ClassName type-atom ... [where { value-declaration; ... }]
 context ::= ClassName type-atom ... | (ClassName type-atom ..., ...)
@@ -1123,8 +1151,8 @@ Constraints on ordinary let-bound functions are inferred from their method
 uses; each use of the function gets its own dictionary arguments. Explicit
 qualified signatures check their bodies polymorphically and make the given
 dictionaries available to method calls. Dictionary resolution uses the
-inferred types; it does not choose an instance to guess an unknown type.
-An unconstrained bare method therefore needs a type or qualified signature.
+inferred types and declared functional dependencies. If these leave a method
+ambiguous, supply a type annotation or a qualified signature.
 
 Instances can have contexts and can use partially applied type constructors,
 such as `instance Functor (Either e) where { ... }`. For example:

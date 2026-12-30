@@ -1861,6 +1861,45 @@ directCursorEquivalenceChecks = do
       mixedScope = Parser.explicitBoundVars Set.empty mixedHiddenTy
   check "B3 explicitBoundVars collects only visible leading binders before hidden $implicit$ prefix"
     (Set.member Prim.compareString "a" mixedScope && not (Set.member Prim.compareString "$implicit$syn$b" mixedScope) && not (Set.member Prim.compareString "c" mixedScope))
+  -- #589 Phase S3: per-profile mlfQualifier contracts, type-atom laziness, and MLF type extension predicates.
+  let sharedQualState = Parsec.initialParseState "Qual.hs" qualToks (Lexer.Token "<end>" 1 5 1 5) T.SharedHaskellV1 "Qual" "pkg"
+      dotOpToks = [Lexer.Token "M" 1 1 1 2, Lexer.Token ".+" 1 2 1 4]
+      nonAdjDotToks = [Lexer.Token "M" 1 1 1 2, Lexer.Token "." 1 3 1 4]
+      mlfDotOpState = Parsec.initialParseState "Qual.emlf" dotOpToks (Lexer.Token "<end>" 1 5 1 5) T.MlfHaskellV1 "Qual" "pkg"
+      sharedDotOpState = Parsec.initialParseState "Qual.hs" dotOpToks (Lexer.Token "<end>" 1 5 1 5) T.SharedHaskellV1 "Qual" "pkg"
+      sharedNonAdjDotState = Parsec.initialParseState "Qual.hs" nonAdjDotToks (Lexer.Token "<end>" 1 5 1 5) T.SharedHaskellV1 "Qual" "pkg"
+  case Parsec.pRun (Parsec.pChoice Parser.mlfQualifier (Parsec.pPure "fallback")) sharedQualState of
+    Parsec.PFailure msg (Parsec.ParseState _ (remTok : _) _ _ _ _ _ _) True ->
+      check ("shared mlfQualifier non-adjacent x diagnostic: " ++ H.unpack msg)
+        (H.unpack msg == "expected ." && H.unpack (Lexer.tokenText remTok) == "x" && Lexer.tokenColumn remTok == 3)
+    _ -> fail "shared mlfQualifier lost expected . diagnostic or cursor on M x"
+  case Parsec.pRun Parser.mlfQualifier mlfDotOpState of
+    Parsec.PSuccess q (Parsec.ParseState _ (remTok : _) _ _ _ _ _ _) True ->
+      check "MLF mlfQualifier splits adjacent .+" (H.unpack q == "M" && H.unpack (Lexer.tokenText remTok) == "+" && Lexer.tokenColumn remTok == 3)
+    _ -> fail "MLF mlfQualifier did not split adjacent .+"
+  case Parsec.pRun Parser.mlfQualifier sharedDotOpState of
+    Parsec.PFailure msg (Parsec.ParseState _ (remTok : _) _ _ _ _ _ _) True ->
+      check ("shared mlfQualifier rejects adjacent .+: " ++ H.unpack msg)
+        (H.unpack msg == "expected ." && H.unpack (Lexer.tokenText remTok) == ".+" && Lexer.tokenColumn remTok == 2)
+    _ -> fail "shared mlfQualifier did not reject adjacent .+ at column 2"
+  case Parsec.pRun Parser.mlfQualifier sharedNonAdjDotState of
+    Parsec.PFailure msg (Parsec.ParseState _ (remTok : _) _ _ _ _ _ _) True ->
+      check ("shared mlfQualifier rejects non-adjacent dot: " ++ H.unpack msg)
+        (H.unpack msg == "expected an adjacent qualifier dot" && H.unpack (Lexer.tokenText remTok) == "." && Lexer.tokenColumn remTok == 3)
+    _ -> fail "shared mlfQualifier did not preserve adjacent-dot diagnostic on M ."
+  let lazyIntToks = [Lexer.Token "Int" (error "forced Int line") (error "forced Int col") 1 4]
+      lazyIntState = Parsec.initialParseState "Atom.emlf" lazyIntToks (Lexer.Token "<end>" 1 5 1 5) T.MlfHaskellV1 "Atom" "pkg"
+  case Parsec.pRun (Parsec.directToParser Parser.cOrdinaryTypeAtomChoices) lazyIntState of
+    Parsec.PSuccess (T.SCon conName []) (Parsec.ParseState _ [] _ _ _ _ _ _) True ->
+      check "cOrdinaryTypeAtomChoices avoids forcing start coords on Int" (H.unpack conName == "Int")
+    _ -> fail "cOrdinaryTypeAtomChoices did not parse lazy Int token"
+  check "Phase S3 MLF type extension predicates"
+    (Parser.allowsMlfTypeExtensions T.MlfHaskellV1
+      && not (Parser.allowsMlfTypeExtensions T.SharedHaskellV1)
+      && Parser.isMlfReservedTypeWord T.MlfHaskellV1 "exists"
+      && Parser.isMlfReservedTypeWord T.MlfHaskellV1 "bot"
+      && not (Parser.isMlfReservedTypeWord T.SharedHaskellV1 "exists")
+      && not (Parser.isMlfReservedTypeWord T.SharedHaskellV1 "bot"))
 
 run :: IO ()
 run = spanChecks >> operatorChecks >> atomChecks >> patternArgumentChecks >> tokenChoiceChecks >> sourceQuotedCursorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks >> moduleHeaderChecks >> directCursorEquivalenceChecks
