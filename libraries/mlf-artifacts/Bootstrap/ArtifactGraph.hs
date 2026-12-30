@@ -14,8 +14,8 @@
 module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadLocatedOriginals, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals,
-    Originals, emptyOriginals, loadPlanOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, useVisible, methodSymbol, showClassName, authority, selected, widths )
+    Originals, emptyOriginals, freshOriginals, planReader, PlanReader, loadInputInterfaces, loadPlanOriginals, Provider, interface, dependency, edge, checked, readGraph,
+    Summary, Fresh, freshStep, loadFreshModuleRoot, loadFreshPlanOriginals, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, useVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -26,6 +26,7 @@ import qualified Bootstrap.ArtifactIndex as Index
 import qualified Bootstrap.ArtifactManifest as AM
 import qualified Bootstrap.ArtifactOwners as AO
 import qualified Bootstrap.ArtifactPair as AP
+import qualified Bootstrap.ArtifactReader as R
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactTypes as AT
 import qualified Bootstrap.BuiltinPreludeContext as Builtin
@@ -297,6 +298,28 @@ stepProviders paths rows = do
   providers <- AP.need (traverseEither supply rows)
   selected <- AP.need (traverseEither (direct providers) paths)
   ioReturn (selected,providers)
+
+-- In-process only. Constructed at the checked writer, never from a disk
+-- header. Keep no source inference table, index, or byte arrays here.
+data Fresh = Fresh !AT.Budget !String !String !String ![AM.Dependency]
+                   ![(String,[(String,Selection)])] !Int !([(String,Bool)],[Open.Fragment])
+
+freshStep limit ci co pin object name paths rows inputs index bindings fragments count = AP.attempt (do
+  (selected,providers) <- stepProviders paths rows
+  pending <- AP.discover limit ci >>= AP.need
+  let metadata@(AP.Metadata _ _ _ actual views) = AP.pendingMetadata pending
+      Inputs _ reach _ _ scopes blocks _ offers selections = inputs
+      Index.Source (Index.Index imports _ _ _ groups) _ _ _ = index
+  AP.need (ensure (eqString pin (AP.interfacePin pending) && eqString object actual) "artifact pair moved")
+  (dependencies,_) <- checkGraph name selected providers metadata
+  AP.need (checkImports name selected providers reach scopes blocks selections views)
+  AP.checkIndexedImage pending co
+  iface <- AP.need (frontendView offers metadata)
+  summary <- finishInterface pin selected metadata iface
+  AP.need (ensure (count == length bindings && length groups == length fragments) "artifact source extent")
+  originals <- AP.need (linkBindings name bindings fragments)
+  let saved = Fresh limit name pin object dependencies imports (length groups) originals
+  seq saved (ioReturn (iface,summary,saved)))
 
 verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
   (selected,providers) <- stepProviders paths rows
@@ -725,10 +748,14 @@ installed raw = do
 
 -- Each image is a bounded snapshot. Return only the interface, its
 -- provider pins and the contracts that a downstream source may request.
--- Nothing here has checked (or even read) a provider's object.
-loadInterfaces budget witness inputs =
-  let retain _ row _ = Right row
-   in loadInstalled budget witness retain False (map (\row -> (row,Nothing)) inputs)
+-- The ordinary path reads interfaces only. A reused decoder result also
+-- checks the corresponding physical object before returning a view.
+loadInterfaces = loadInputInterfaces OrdinaryRead
+
+loadInputInterfaces mode budget witness inputs =
+  let retain _ _ row _ = Right row
+      entry row@(Installed _ path _ _ _) = (row,path,Nothing,Nothing)
+   in loadResolvedUsing mode (\_ _ _ _ _ _ -> Nothing) Nothing M.empty M.empty budget witness retain False (map entry inputs)
 
 -- A separate, explicit object qualification. The resolver supplies all
 -- object locations. No implicit read of a sibling of a candidate path.
@@ -773,8 +800,11 @@ admitModulePrelude budget witness request@(Installed name path _ _ _) body = AP.
 
 -- Rebuild the two resolver indexes from this invocation's qualified
 -- snapshots. Match every ordered request and physical dependency before
--- carrying a surface forward. The last row always undergoes full admission.
-loadModuleRoot budget witness prior request file = AP.attempt (do
+-- carrying a surface forward. Only a checked producer for this exact
+-- root can substitute its originals for another disk admission.
+loadModuleRoot = loadFreshModuleRoot Nothing
+
+loadFreshModuleRoot fresh budget witness prior request file = AP.attempt (do
   let pair (Installed _ path _ _ _) object =
         let n = stringLength path
          in n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci" && eqString object (Artifact.objectPath path)
@@ -792,10 +822,15 @@ loadModuleRoot budget witness prior request file = AP.attempt (do
         seq locations (seq ready (Right (locations,ready,(provider,Nothing) : rows)))
   AP.need (ensure (pair request file) "unexpected checked module object location")
   (seen,done,rows) <- AP.need (foldEither add (M.empty,M.empty,[]) prior)
-  root <- loadModuleRows budget witness seen done [(request,Just file,Nothing)] >>= AP.need
+  let accept _ _ _ _ imports total _ _ provider =
+        let proof = moduleAdmission budget request file (Artifact.crateObjectFingerprint (interface provider)) provider
+         in Right (provider,Just (imports,total,proof))
+  root <- moduleRows (mapOptional (\item -> (item,accept)) fresh) budget witness seen done [(request,Just file,Nothing)] >>= AP.need
   ioReturn (append (reverse rows) root))
 
-loadModuleRows budget witness seen done inputs =
+loadModuleRows = moduleRows Nothing
+
+moduleRows shortcut budget witness seen done inputs =
   let retain root provider _ original = case original of
         Nothing -> Right (provider,Nothing)
         Just (result,object) -> do
@@ -807,7 +842,8 @@ loadModuleRows budget witness seen done inputs =
                 let total = length groups
                     admission = moduleAdmission budget request path (Artifact.crateObjectFingerprint (interface provider)) provider
                  in seq total (seq admission (Right (provider,Just (imports,total,admission))))
-   in loadResolvedFrom seen done budget witness retain True inputs
+      here (item@(Installed _ path _ _ _),file,prior) = (item,path,file,prior)
+   in loadResolvedUsing OrdinaryRead (\_ _ _ _ _ _ -> Nothing) shortcut seen done budget witness retain True (map here inputs)
 
 -- Preserve the full body inventory only for a native consumer. Do not
 -- expose private names to downstream source or admit them as offers.
@@ -830,10 +866,44 @@ loadLocatedOriginals budget witness inputs =
 -- The original resolver rows bind direct order, implicit roles and both
 -- physical pins. Keep the ordered closure chosen by checkGraph as well.
 data Original = Original !AT.Budget ![(Installed,Maybe String,String)] !([(String,Bool)],[Open.Fragment])
-data Originals = Originals !(Map String Original)
+-- A CI here is only a decoder result from the final physical file.
+-- No provider decision, import closure or implementation is cached here.
+data Decoded = Decoded !AT.Budget !Installed !ByteArray !AP.Pending
+data PlanReader = OrdinaryRead | ReuseRead !(Map String Decoded)
+data Originals = Originals !(Map String Original) !PlanReader
+data Addition = KeepOriginal String Original | KeepLibrary String Original Decoded
+
+planReader (Originals _ mode) = mode
+
+-- Disk admissions and compiler-produced rows use distinct tables, even
+-- when one installed target mixes both kinds of input.
+freshOriginals :: Originals
+freshOriginals = Originals M.empty (ReuseRead M.empty)
+
+-- Restore only the exact prior allowance and decoder result. Recompute
+-- graph checks, surface, access, and all object decisions in the caller.
+readCurrent mode budget (Installed name path pin deps implicit) physical = do
+  let prior = case mode of
+        ReuseRead table -> if eqString path physical then M.lookup compareString path table else Nothing
+        _ -> Nothing
+      ordinary = do
+        bytes <- Storage.readRaw physical >>= AP.need
+        ioReturn (bytes,Nothing)
+  case prior of
+    Nothing -> ordinary
+    Just (Decoded initial (Installed pkg file expected refs role) bytes pending) ->
+      if AT.sameBudget initial budget && eqString name pkg && eqString path file &&
+         eqString pin expected && eqString pin (AP.interfacePin pending) &&
+         eqList eqString deps refs && eqMaybe eqString implicit role &&
+         not (eqString name Artifact.builtinCrateIdentity)
+        then do
+          size <- lengthByteArray bytes
+          R.confirmPin Storage.maxBytes physical size pin ("installed artifact pin " ++ name)
+          ioReturn (bytes,Just pending)
+        else ordinary
 
 emptyOriginals :: Originals
-emptyOriginals = Originals M.empty
+emptyOriginals = Originals M.empty OrdinaryRead
 
 sameInput (Installed p path pin refs implicit,file,digest)
           (Installed q ci actual paths builtin,co,stamp) =
@@ -845,7 +915,9 @@ loadPlanOriginals ::
   Originals -> AT.Budget -> (() -> Maybe Builtin.PreparedPrelude) ->
   [(Installed,Maybe String,String)] ->
   IO (Either String ([(String,ByteArray,Artifact.CrateInterface,Maybe ([(String,Bool)],[Open.Fragment]))],Originals))
-loadPlanOriginals (Originals previous) budget witness inputs = AP.attempt (do
+loadPlanOriginals = loadFreshPlanOriginals Nothing
+
+loadFreshPlanOriginals fresh (Originals previous mode) budget witness inputs = AP.attempt (do
   let entry row@(Installed _ path _ _ _,_,_) = (path,row)
       index = M.fromList compareString (map entry inputs)
       input :: String -> Either String (Installed,Maybe String,String)
@@ -859,7 +931,7 @@ loadPlanOriginals (Originals previous) budget witness inputs = AP.attempt (do
         Just saved@(Original initial expected bodies) -> case key path dependencies of
           Right current@((_,Just co,stamp) : _) ->
             if AT.sameBudget initial budget && eqString co file && eqString stamp pin && eqList sameInput expected current
-              then Just ((path,bytes,view,Just bodies),Just (path,saved))
+              then Just ((path,bytes,view,Just bodies),Just (KeepOriginal path saved))
               else Nothing
           _ -> Nothing
       retain _ _ (path,bytes,iface,dependencies,_) original = case original of
@@ -867,14 +939,33 @@ loadPlanOriginals (Originals previous) budget witness inputs = AP.attempt (do
         Just (result,_) -> do
           bodies <- result
           refs <- key path dependencies
-          let proof = Original budget refs bodies
-          seq proof (Right ((path,bytes,iface,Just bodies),Just (path,proof)))
+          let remember = case mode of
+                ReuseRead _ -> Nothing
+                OrdinaryRead -> Just (KeepOriginal path (Original budget refs bodies))
+          Right ((path,bytes,iface,Just bodies),remember)
       stage (item@(Installed _ path _ _ _),file,_) = (item,path,file,Nothing)
-      add table (_,proof) = case proof of
-        Nothing -> table
-        Just (path,value) -> M.insert compareString path value table
-  rows <- loadResolvedUsing resume M.empty M.empty budget witness retain True (map stage inputs) >>= AP.need
-  let next = Originals (foldlStrict add previous rows)
+      add state@(Originals table reader) (_,proof) = case proof of
+        Nothing -> state
+        Just (KeepOriginal path value) -> Originals (M.insert compareString path value table) reader
+        Just (KeepLibrary path body decoded) -> case reader of
+          ReuseRead known ->
+            let bodies = M.insert compareString path body table
+                interfaces = M.insert compareString path decoded known
+             in seq bodies (seq interfaces (Originals bodies (ReuseRead interfaces)))
+          _ -> state
+      -- The final reader supplies the physical interface and inventory.
+      -- A program can consume the table but cannot seed a library row.
+      accept library path bytes view dependencies _ _ bodies decoded _ = do
+        update <- case (library,mode) of
+          (True,ReuseRead _) -> do
+            refs <- key path dependencies
+            let proof = Original budget refs bodies
+            seq proof (Right (Just (KeepLibrary path proof decoded)))
+          _ -> Right Nothing
+        Right ((path,bytes,view,Just bodies),update)
+      shortcut = mapOptional (\(library,item) -> (item,accept library)) fresh
+  rows <- loadResolvedUsing mode resume shortcut M.empty M.empty budget witness retain True (map stage inputs) >>= AP.need
+  let next = foldlStrict add (Originals previous mode) rows
   seq next (ioReturn (map fst rows,next)))
 
 loadInstalled budget witness retain objects inputs =
@@ -887,9 +978,22 @@ loadResolvedFrom initialSeen initialDone budget witness retain objects inputs =
    in loadResolvedAt initialSeen initialDone budget witness retain objects (map same inputs)
 
 loadResolvedAt seen done =
-  loadResolvedUsing (\_ _ _ _ _ _ -> Nothing) seen done
+  loadResolvedUsing OrdinaryRead (\_ _ _ _ _ _ -> Nothing) Nothing seen done
 
-loadResolvedUsing resume initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
+loadResolvedUsing ::
+  forall a.
+  PlanReader ->
+  (String -> [AM.Dependency] -> String -> String -> ByteArray -> Artifact.CrateInterface -> Maybe a) ->
+  Maybe (Fresh,String -> ByteArray -> Artifact.CrateInterface -> [AM.Dependency] ->
+         [(String,[(String,Selection)])] -> Int -> ([(String,Bool)],[Open.Fragment]) -> Decoded ->
+         Provider -> Either String a) ->
+  Map String Provider -> Map String Provider -> AT.Budget -> (() -> Maybe Builtin.PreparedPrelude) ->
+  (Maybe (Installed,String) -> Provider ->
+   (String,ByteArray,Artifact.CrateInterface,[AM.Dependency],Maybe Summary) ->
+   Maybe (Either String ([(String,Bool)],[Open.Fragment]),AP.Indexed) -> Either String a) ->
+  Bool -> [(Installed,String,Maybe String,Maybe (ModuleAdmission,String))] ->
+  IO (Either String [a])
+loadResolvedUsing mode resume shortcut initialSeen initialDone budget witness retain objects inputs = AP.attempt (do
   let resolve seen path = case M.lookup compareString path seen of
         Nothing -> Left ("missing earlier artifact interface " ++ path)
         Just provider -> Right (Ref (identity provider) path)
@@ -909,7 +1013,7 @@ loadResolvedUsing resume initialSeen initialDone budget witness retain objects i
         let children = Imports refs implicit
         direct <- AP.need (traverseEither (lookupProvider done) (expanded children))
         first <- AP.need (traverseEither (lookupProvider done) (roots children))
-        bytes <- Storage.readRaw physical >>= AP.need
+        (bytes,candidate) <- readCurrent mode budget request physical
         (iface,dependencies,summary,access,result,reused) <- if eqString name Artifact.builtinCrateIdentity
           then do
             digest <- byteArrayDigest bytes
@@ -920,7 +1024,9 @@ loadResolvedUsing resume initialSeen initialDone budget witness retain objects i
             available <- AP.need (legacyAccess (const (Right name)) builtin)
             ioReturn (builtin,[],Nothing,available,Nothing,Nothing)
           else do
-            pending <- AP.snapshot budget bytes pin name >>= AP.need
+            pending <- case candidate of
+              Nothing -> AP.snapshot budget bytes pin name >>= AP.need
+              Just decoded -> ioReturn decoded
             let metadata@(AP.Metadata _ _ _ objectPin _) = AP.pendingMetadata pending
                 providers = ordered first
                 directRows = map supply direct
@@ -930,21 +1036,32 @@ loadResolvedUsing resume initialSeen initialDone budget witness retain objects i
             (result,reused) <- case co of
               Nothing -> do
                 AP.need (ensure (not objects) "missing installed object")
+                case candidate of
+                  Nothing -> ioReturn ()
+                  Just _ -> do
+                    let body = Artifact.objectPath path
+                    actual <- canonicalPath body
+                    AP.need (ensure (eqString actual body) "artifact graph noncanonical path")
+                    AP.checkIndexedImage pending body
                 ioReturn (Nothing,Nothing)
               Just file ->
-                -- A fresh snapshot of the same CI under the same budget
-                -- leaves exactly the original index and admission limits.
-                -- Every root, including staged and published copies, takes
-                -- the full path even if the caller also supplied a proof.
-                let cached = if null rest then Nothing else resume path dependencies file objectPin bytes view
-                 in if isJust cached || (not (null rest) && sameAdmission budget request file objectPin prior)
-                      then do
-                        AP.checkIndexedImage pending file
-                        ioReturn (Nothing,cached)
-                      else do
-                        object <- AP.openIndexed pending file >>= AP.need
-                        (verified,originals) <- admitObject direct providers view metadata object
-                        ioReturn (Just (verified,(originals,object)),Nothing)
+                case (rest,shortcut) of
+                  ([],Just (Fresh initial pkg stamp body deps imports total originals,accept)) -> do
+                    AP.need (ensure (AT.sameBudget initial budget && eqString name pkg &&
+                             eqString pin stamp && eqString body objectPin) "different fresh artifact")
+                    AP.need (checkRows name deps dependencies)
+                    AP.checkIndexedImage pending file
+                    ioReturn (Nothing,Just (accept path bytes view dependencies imports total originals (Decoded budget request bytes pending)))
+                  _ ->
+                    let cached = if null rest then Nothing else resume path dependencies file objectPin bytes view
+                     in if isJust cached || (not (null rest) && sameAdmission budget request file objectPin prior)
+                          then do
+                            AP.checkIndexedImage pending file
+                            ioReturn (Nothing,mapOptional (\entry -> const (Right entry)) cached)
+                          else do
+                            object <- AP.openIndexed pending file >>= AP.need
+                            (verified,originals) <- admitObject direct providers view metadata object
+                            ioReturn (Just (verified,(originals,object)),Nothing)
             ioReturn (view,dependencies,Just summary,Admitted summary,result,reused)
         provider <- complete direct path pin iface (mapOptional fst result) access
         let ready = M.insert compareString name provider done
@@ -952,7 +1069,7 @@ loadResolvedUsing resume initialSeen initialDone budget witness retain objects i
             root = if null rest then mapOptional (\file -> (request,file)) co else Nothing
         row <- case reused of
           Nothing -> AP.need (retain root provider (path,bytes,iface,dependencies,summary) (mapOptional snd result))
-          Just value -> ioReturn value
+          Just value -> AP.need (value provider)
         seq ready (seq locations (walk locations ready (row : acc) rest))
       paths seen files = case files of
         [] -> ioReturn ()

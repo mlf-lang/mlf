@@ -580,7 +580,9 @@ emitObjectStage links cliNoInc mode target retain pending session steps verify l
         emit identity contract proof providers unfoldingsOut tables
       native emit metadata plan request = do
         O.require (S.not cliNoInc && S.not verify && S.isNothing steps) "invalid installed object arguments"
-        (closure,commit) <- ioBind (B.prepareClosure links (\() -> S.mapOptional S.fst Prepared.cratePrelude) plan metadata) requireResult
+        (closure,commit) <- ioBind (B.prepareEmission library links (\() -> S.mapOptional S.fst Prepared.cratePrelude) plan metadata) requireResult
+        -- No library becomes available to a consumer until its object
+        -- and output contract have both been written successfully.
         _ <- emit closure plan request output (Just target)
         commit
       protectClosure extra rows =
@@ -668,9 +670,12 @@ emitObjectStage links cliNoInc mode target retain pending session steps verify l
 
 -- The split command emits the interface, request and optional report pins
 -- on stdout. The resident compiler writes that same receipt directly.
-moduleCommand noInc deliver plan spec prefix = do
+moduleCommand = moduleCommandFor Nothing
+
+moduleCommandFor links noInc deliver plan spec prefix = do
   mode <- ioBind (Session.resolveIncrementalMode noInc False) requireResult
-  Session.runCheckedModulesWithPins deliver mode False
+  give <- B.captureSource links
+  Session.runCheckedWithFresh give deliver mode False
     (\() -> S.mapOptional S.fst Prepared.cratePrelude) Prepared.installCompilerPrelude (Just plan) spec prefix
 
 dispatchCompilerCommand ::
@@ -689,7 +694,7 @@ dispatchCompilerCommand links hookNoInc seenInArgs retainObjects pendingSlot ses
       then ioReturn (Left "duplicate --no-incremental")
       else dispatchCompilerCommand links hookNoInc True retainObjects pendingSlot session ("build" : more) output
   ["build", "--emit", "checked-modules", "--print-module-pins", "--steps", plan, spec, "-o", prefix] ->
-    moduleCommand (hookNoInc || seenInArgs) (\pin -> writeFile output (pin ++ "\n")) plan spec prefix
+    moduleCommandFor links (hookNoInc || seenInArgs) (\pin -> writeFile output (pin ++ "\n")) plan spec prefix
   "build" : "--emit" : kind : rest -> case kind of
     "checked" -> runEmitChecked hookNoInc seenInArgs retainObjects pendingSlot session args rest
     "object" -> runObjectCommand links hookNoInc seenInArgs retainObjects pendingSlot session False kind rest
@@ -731,7 +736,7 @@ makeCompilerHookWith links noIncremental retainObjects = do
             session <- stToIO (readSTArray sessionSlot 0)
             next <- Session.recordCompiled retainObjects session publishedMetadata compiled
             stToIO (writeSTArray sessionSlot 0 next)
-  ioReturn (B.CompilerHook runCommand registerPublished)
+  ioReturn (B.CompilerHook links runCommand registerPublished)
 
 runDag :: String -> String -> String -> String -> IO ()
 runDag contextPath invocation resultFile reportFile =
@@ -801,8 +806,8 @@ compileTarget emit b plan pkg name target strategy =
         then do
           self <- Session.compilerImageDigest
           O.require (eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))) "installed fused build requires the configured compiler"
-          links <- B.newLinkPlan
-          ioBind (makeCompilerHookWith (Just links) noInc False) (B.withCompilerHook b)
+          links <- B.newLinkPlan b
+          ioBind (makeCompilerHookWith links noInc False) (B.withCompilerHook b)
         else ioReturn b
       let builtin = B.moduleBuiltinWith Prepared.installCompilerPrelude
             (\() -> S.mapOptional S.fst Prepared.cratePrelude)
@@ -816,7 +821,7 @@ compileTarget emit b plan pkg name target strategy =
       let build = case offered of
             Nothing -> ordinary
             Just receipt -> managedModuleTarget caller builtin name target receipt
-      timed b "installed-build" build
+      timed b "installed-build" (B.protectTarget caller build)
     else do
       value <- compileOrdinaryTarget emit b pkg name target strategy
       ioReturn (BuiltTarget value Nothing)

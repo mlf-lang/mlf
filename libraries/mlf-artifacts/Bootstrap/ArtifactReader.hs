@@ -13,7 +13,7 @@
 module Bootstrap.ArtifactReader
   ( FileKind (..),
     Block (..),
-    readDirectory, readImage, readPinned, readSnapshot, matches, signature, withDigest, checked, require,
+    readDirectory, readImage, readPinned, confirmPin, readSnapshot, matches, signature, withDigest, checked, require,
     withinLimits,
   )
 where
@@ -289,6 +289,17 @@ readPinned kind limits budget path = do
       require (eqString actual expected) "directory digest"
       feed whole footer 64)
     ioReturn (size,blocks,pin))
+
+-- On interface reuse the bytes already decoded must still match the
+-- complete physical file, including bytes outside the selected blocks.
+confirmPin :: Int -> String -> Int -> String -> String -> IO ()
+confirmPin bound path count pin reason =
+  withWindows path bound (\source size -> do
+    require (size == count && size >= 16) reason
+    empty <- newByteArray 0 0
+    header <- fixed source empty 0 16
+    (_,actual) <- withDigest "" header (\whole -> drain 0 (Cursor source whole 16 size empty 0 0))
+    require (eqString actual pin) reason)
 
 withWindows :: forall a. String -> Int -> (Source -> Int -> IO a) -> IO a
 withWindows path limit action = do

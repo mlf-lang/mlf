@@ -22,9 +22,9 @@ module Bootstrap.CrateSession
     runCheckedPlan,
     runCheckedArtifacts,
     runCheckedModules,
-    runCheckedModulesWithPins,
+    runCheckedModulesWithPins, runCheckedWithFresh,
     moduleRequestDigest,
-    loadInstalledObjects, loadLocatedObjects, prepareInstalledObjects,
+    loadInstalledObjects, loadLocatedObjects, prepareInstalledObjects, prepareFreshObjects,
     ReusePolicy (..),
     reusePolicy,
     ObservationRules (..),
@@ -245,9 +245,9 @@ data Publications = Publications Bool (Map String Publication) (Maybe String)
 -- when incremental checking is disabled. Preserve the legacy command.
 data ArtifactOutput = PairsOnly | ModulePairs String (Maybe ModuleRun) (Maybe (STArray IOWorld String))
 
--- A module run always audits the new pair. Only an explicit private store
--- can authorize reuse. Record the plan at the point where it is decoded.
-data ModuleRun = ModuleRun (Maybe (GenerationAuthority,ObservationRules)) (STArray IOWorld PlanSnapshot) (String -> IO ())
+-- Run-local delivery and persistent generation authority are separate.
+-- The latter requires the explicit private store and a plan snapshot.
+data ModuleRun = ModuleRun (Maybe (ArtifactGraph.PlanReader,ArtifactGraph.Fresh -> IO ())) (Maybe (GenerationAuthority,ObservationRules)) (STArray IOWorld PlanSnapshot) (String -> IO ())
 
 data Publication = Publication ByteArray Artifact.CrateInterface [AM.Dependency] !(Maybe ArtifactGraph.Summary)
 
@@ -1664,7 +1664,7 @@ runCheckedPlan mode verifyAll install plan file prefix = do
 runCheckedArtifacts :: Bool -> (() -> Maybe Builtin.PreparedPrelude) -> (String -> IO (Either String String)) -> Maybe String -> String -> String -> IO (Either String ())
 runCheckedArtifacts = runArtifactSteps (\_ -> ioReturn ()) PairsOnly
 
-runCheckedModules = runModuleSteps Nothing (\_ -> ioReturn ()) (\_ -> ioReturn ())
+runCheckedModules = runModuleSteps Nothing Nothing (\_ -> ioReturn ()) (\_ -> ioReturn ())
 
 -- Bind the caller's complete PLAN-2 and the root parser inputs, in order.
 -- The paths in the raw spec include the selected staging locations.
@@ -1676,7 +1676,9 @@ moduleRequestDigest plan spec rows =
 -- A later exact restore can leave both artifacts unchanged but replace
 -- the report. Capture its text inside the transaction. Return the pins
 -- only once the final step and both lock releases have succeeded.
-runCheckedModulesWithPins deliver mode verify witness install plan file prefix = do
+runCheckedModulesWithPins = runCheckedWithFresh Nothing
+
+runCheckedWithFresh handoff deliver mode verify witness install plan file prefix = do
   saved <- stToIO (newSTArray 1 "")
   request <- stToIO (newSTArray 1 "")
   let remember text = stToIO (writeSTArray saved 0 text)
@@ -1688,9 +1690,14 @@ runCheckedModulesWithPins deliver mode verify witness install plan file prefix =
           text <- stToIO (readSTArray saved 0)
           report <- ioBind (byteArrayFromString text) byteArrayDigest
           deliver (pin ++ ("\n" ++ report))
-  runModuleSteps (Just request) remember complete mode verify witness install plan file prefix
+  let capture (reader,give) =
+        let save item = do
+              digest <- stToIO (readSTArray request 0)
+              give digest item
+         in (reader,save)
+  runModuleSteps (mapOptional capture handoff) (Just request) remember complete mode verify witness install plan file prefix
 
-runModuleSteps request remember complete mode verify witness install plan file prefix =
+runModuleSteps handoff request remember complete mode verify witness install plan file prefix =
   if isNonIncremental mode then runArtifactSteps complete (ModulePairs file Nothing request) True witness install plan file prefix
   else do
     policy <- reusePolicy mode verify
@@ -1706,7 +1713,7 @@ runModuleSteps request remember complete mode verify witness install plan file p
         rules <- observationRules FreshSession builtin "checked-modules/1"
         ioReturn (either (const Nothing) (\r -> Just (authority,r)) rules)
     snapshot <- stToIO (newSTArray 1 NoPlan)
-    runArtifactSteps complete (ModulePairs file (Just (ModuleRun managed snapshot remember)) request) True witness install plan file prefix
+    runArtifactSteps complete (ModulePairs file (Just (ModuleRun handoff managed snapshot remember)) request) True witness install plan file prefix
 
 runArtifactSteps complete output audit witness install plan file prefix = do
   published <- stToIO (newSTArray 1 (Publications False M.empty Nothing))
@@ -1752,7 +1759,7 @@ loadPlanWithMode mode retainObjects verifyAll install path = do
   ioReturn (mapEither fst loaded)
 
 artifactGuard policy mode = case policy of
-  CheckedArtifacts (ModulePairs _ (Just (ModuleRun (Just _) _ _)) _) _ _ _ _ -> Incremental
+  CheckedArtifacts (ModulePairs _ (Just (ModuleRun _ (Just _) _ _)) _) _ _ _ _ -> Incremental
   _ -> mode
 
 loadPlanWithPolicy ::
@@ -1799,7 +1806,7 @@ readPlanEntries policy path = do
         Just receipt -> stToIO (writeSTArray receipt 0 text)
         Nothing -> ioReturn ()
       case run of
-        Just (ModuleRun (Just _) slot _) -> do
+        Just (ModuleRun _ (Just _) slot _) -> do
           actual <- canonicalPath path
           digest <- Query.sourceInputHash text
           stToIO (writeSTArray slot 0 (PlanSnapshot path actual digest []))
@@ -1819,10 +1826,13 @@ readPlanEntries policy path = do
     Left e -> ioReturn (Left e)
     Right (Nothing,entries) -> ioReturn (Right ([],entries))
     Right (Just inputs,entries) -> case policy of
-      CheckedArtifacts _ _ witness slot _ -> do
+      CheckedArtifacts output _ witness slot _ -> do
+        let readInputs = case output of
+              ModulePairs _ (Just (ModuleRun (Just (reader,_)) _ _ _)) _ -> ArtifactGraph.loadInputInterfaces reader
+              _ -> ArtifactGraph.loadInterfaces
         discovery <- case AT.start W.defaultLimits 268435456 of
           Left e -> ioReturn (Left e)
-          Right budget -> ArtifactGraph.loadInterfaces budget witness inputs
+          Right budget -> readInputs budget witness inputs
         let item (file,bytes,iface,dependencies,summary) = (file,Publication bytes iface dependencies summary)
             resolved = case discovery of
               Left e -> Publications True M.empty (Just e)
@@ -2658,7 +2668,7 @@ checkCrateGroupsDirect readPins prefix sources makeObject spec rows prepared com
           emitted <- withStagedPair prefix (\private -> do
             pins <- read
             plan <- AP.need (projectFinals spec interfaces sources prepared observations contracts)
-            writeDirect pins private spec rows plan >>= AP.need)
+            writeDirect Nothing pins private spec rows plan >>= AP.need)
           case emitted of
             Left message -> ioReturn (Left message)
             Right header -> complete (HeaderOnly header) stats started
@@ -2824,25 +2834,27 @@ prepareInstalledObjects ::
   (() -> Maybe Builtin.PreparedPrelude) -> String ->
   [(ArtifactGraph.Installed,String,String)] ->
   IO (Either String (([Artifact.CrateInterface],[(String,ByteArray,Artifact.CrateObject)]),IO ()))
-prepareInstalledObjects slot witness root inputs =
+prepareInstalledObjects = prepareFreshObjects Nothing
+
+prepareFreshObjects fresh slot witness root inputs =
   let same (row@(ArtifactGraph.Installed _ path _ _ _),file,pin) = (row,path,file,pin)
-   in prepareLocatedObjects slot witness root (map same inputs)
+   in prepareLocatedObjects fresh slot witness root (map same inputs)
 
 loadLocatedObjects ::
   (() -> Maybe Builtin.PreparedPrelude) -> String ->
   [(ArtifactGraph.Installed, String, String, String)] ->
   IO (Either String ([Artifact.CrateInterface], [(String, ByteArray, Artifact.CrateObject)]))
 loadLocatedObjects witness root inputs = do
-  result <- prepareLocatedObjects Nothing witness root inputs
+  result <- prepareLocatedObjects Nothing Nothing witness root inputs
   ioReturn (mapEither fst result)
 
 -- Relocated releases always read their physical copies without a plan slot.
 prepareLocatedObjects ::
-  Maybe (STArray IOWorld ArtifactGraph.Originals) ->
+  Maybe (Bool,ArtifactGraph.Fresh) -> Maybe (STArray IOWorld ArtifactGraph.Originals) ->
   (() -> Maybe Builtin.PreparedPrelude) -> String ->
   [(ArtifactGraph.Installed, String, String, String)] ->
   IO (Either String (([Artifact.CrateInterface],[(String,ByteArray,Artifact.CrateObject)]),IO ()))
-prepareLocatedObjects slot witness root inputs = AP.attempt (do
+prepareLocatedObjects fresh slot witness root inputs = AP.attempt (do
   let resolve (item@(ArtifactGraph.Installed name logical _ _ _),path,file,pin) = do
         let n = stringLength path
         ensure (n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci" &&
@@ -2866,7 +2878,7 @@ prepareLocatedObjects slot witness root inputs = AP.attempt (do
     Just cell -> do
       previous <- stToIO (readSTArray cell 0)
       let bind (item,_,file) (_,_,_,pin) = (item,file,pin)
-      (current,next) <- ArtifactGraph.loadPlanOriginals previous budget witness (zipWith bind locations inputs) >>= AP.need
+      (current,next) <- ArtifactGraph.loadFreshPlanOriginals fresh previous budget witness (zipWith bind locations inputs) >>= AP.need
       ioReturn (current,stToIO (writeSTArray cell 0 next))
   rootName <- AP.need (case reverse rows of
     (path,_,iface,Just _) : _ -> do
@@ -3153,7 +3165,7 @@ compileSpecFileRetainedForWithMode guard policy mode plans makeObject planInputs
             CheckedArtifacts (ModulePairs root _ slot) _ _ _ _ -> if eqString root file then slot else Nothing
             _ -> Nothing
           stamp = case modules of
-            Just (ModuleRun (Just _) _ _) -> True
+            Just (ModuleRun _ (Just _) _ _) -> True
             _ -> maybe False (const True) receipt
       loaded <- case decoded of
         Left e -> ioReturn (Left e)
@@ -4960,7 +4972,8 @@ projectFinals spec interfaces sources file@(FileCrate (Crate.CompilationModules 
         e : _ -> Just e
   index <- Index.capture (ArtifactGraph.widths namespaces) imports allLayouts (Source.declName scope) locate observations
   Right (ArtifactGraph.Inputs allLayouts (map reaches units) root originals
-    (append (map emptyScope absent) scopes) (append absent external) environments offeredRows selections,index)
+    (append (map emptyScope absent) scopes) (append absent external) environments offeredRows selections,index,
+    prepared,map (\((_,fragment,_),_) -> fragment) observations)
 
 -- The implicit installer can replace either member before the output
 -- lock. Check its three names only when it is actually needed. An
@@ -5023,7 +5036,7 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
 
 -- The hot branch cannot publish a provider until both lock brackets
 -- have succeeded. Only cache content failures can select a full rebuild.
-compileModules (ModuleRun managed slot remember) guard files output raw stamps original sources resolved rows snapshot@(ArtifactSnapshot _ published memo pins) implicit =
+compileModules (ModuleRun handoff managed slot remember) guard files output raw stamps original sources resolved rows snapshot@(ArtifactSnapshot _ published memo pins) implicit =
   case do
     spec <- Crate.bindSourceEntry resolved sources
     let interfaces = Artifact.contractInterfaces rows
@@ -5065,7 +5078,7 @@ compileModules (ModuleRun managed slot remember) guard files output raw stamps o
                 started <- QueryGraph.clock stats
                 case projectFinals spec (Artifact.contractInterfaces rows) sources prepared observations contracts of
                   Left e -> abandon e
-                  Right finals@(ArtifactGraph.Inputs _ _ _ projection _ _ _ _ _,_) -> do
+                  Right finals@(ArtifactGraph.Inputs _ _ _ projection _ _ _ _ _,_,_,_) -> do
                     completed <- Cut.finish run sourceInputs projection
                     case completed of
                       Left e -> abandon e
@@ -5076,7 +5089,11 @@ compileModules (ModuleRun managed slot remember) guard files output raw stamps o
                               writer = case plan of
                                 Cut.Fresh -> snapshot
                                 Cut.Edit _ _ _ _ -> ArtifactSnapshot True published memo pins
-                          value@(Publication ci iface _ _) <- writeDirect writer private spec rows finals >>= AP.need
+                              local = case (plan,counts,wasted) of
+                                (Cut.Fresh,Cut.Count calls checked 0 rejected,Cut.Count 0 0 0 0) ->
+                                  if eqString reason "unmanaged" && checked <= calls && calls <= checked + rejected then handoff else Nothing
+                                _ -> Nothing
+                          value@(Publication ci iface _ _) <- writeDirect local writer private spec rows finals >>= AP.need
                           co <- Storage.readRaw (private ++ ".mlfco") >>= AP.need
                           physical <- byteArrayDigest co
                           Transaction.check (eqString physical (Artifact.crateObjectFingerprint iface)) "checked object changed"
@@ -5290,7 +5307,7 @@ stepRows published rows dependencies = do
           Just _ -> Right (pair,row,prior)
   AP.need (traverseEither id (zipWith supply rows dependencies))
 
-writeDirect (ArtifactSnapshot audit published memo pins) private spec rows (inputs,index) = AP.attempt (do
+writeDirect local (ArtifactSnapshot audit published memo pins) private spec rows (inputs,index,bindings,fragments) = AP.attempt (do
   let ArtifactGraph.Inputs allLayouts reach entry originals _ _ environments offeredRows _ = inputs
       known = specIdentity spec
       paths = specDependencies spec
@@ -5308,10 +5325,18 @@ writeDirect (ArtifactSnapshot audit published memo pins) private spec rows (inpu
   result <- if audit
     then do
       providers <- stepRows published rows dependencies
-      (iface,summary,(checked,after)) <- ArtifactGraph.verifyStep limit ci co a known paths providers inputs index >>= AP.need
-      let total = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (AA.groups (AA.selection checked))
-      AP.need (ensure (total == count && length (AA.groups (AA.selection checked)) == groupCount && AT.sameBudget after remaining) "artifact verification mismatch")
-      ioReturn (Just (iface,summary))
+      case local of
+        Just (_,give) -> do
+          -- Compare fragments with the source index in freshStep. Lowering
+          -- can split one fragment across several object schedule groups.
+          (iface,summary,ready) <- ArtifactGraph.freshStep limit ci co a b known paths providers inputs index bindings fragments count >>= AP.need
+          give ready
+          ioReturn (Just (iface,summary))
+        Nothing -> do
+          (iface,summary,(checked,after)) <- ArtifactGraph.verifyStep limit ci co a known paths providers inputs index >>= AP.need
+          let total = foldlStrict (\n (_,proofs) -> n + length proofs) 0 (AA.groups (AA.selection checked))
+          AP.need (ensure (total == count && length (AA.groups (AA.selection checked)) == groupCount && AT.sameBudget after remaining) "artifact verification mismatch")
+          ioReturn (Just (iface,summary))
     else ioReturn Nothing
   (message,bytes) <- readByteFileOrError ci 268435456
   if message == "" then ioReturn () else AP.need (Left message)

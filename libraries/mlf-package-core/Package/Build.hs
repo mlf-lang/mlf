@@ -64,7 +64,7 @@ emptyScheduleCache =
 -- --schedule fused execution inside emlf. Every build still computes
 -- identical content-addressed cache keys and publishes identical artifacts.
 data CompilerHook
-  = CompilerHook
+  = CompilerHook (Maybe LinkPlan)
       (String -> [String] -> String -> IO (Either String ()))
       (String -> IO ())
 
@@ -1590,7 +1590,7 @@ runCompilerCommandStep b cwd args output =
   case compilerHook b of
     Nothing ->
       bindStep (captureStep b cwd (compiler b : args) "" output) (\_ -> ioReturn (StepDone ()))
-    Just (CompilerHook run _) ->
+    Just (CompilerHook _ run _) ->
       StepIO
         ( do
             let argv = compiler b : args
@@ -1641,7 +1641,7 @@ notifyPublishedCrate :: Builder -> String -> IO ()
 notifyPublishedCrate b metadataPath =
   case compilerHook b of
     Nothing -> ioReturn ()
-    Just (CompilerHook _ register) -> register metadataPath
+    Just (CompilerHook _ _ register) -> register metadataPath
 
 stackFlags :: Builder -> [String]
 stackFlags b =
@@ -1788,8 +1788,8 @@ cachedCheckedResultStep ::
   (String -> IO Bool) ->
   (String -> BuildStep ()) ->
   BuildStep J.Json
-cachedCheckedResultStep b kind inputs validate =
-  cachedCheckedResultUsingStep False (ioReturn ()) (checkActionHit b inputs validate) b kind inputs validate
+cachedCheckedResultStep b kind inputs validate action =
+  cachedCheckedResultUsingStep False (ioReturn ()) (checkActionHit b inputs validate) b kind inputs validate (\_ -> action)
 
 cachedCheckedResultStrictStep ::
   Builder ->
@@ -1800,7 +1800,7 @@ cachedCheckedResultStrictStep ::
   (String -> BuildStep ()) ->
   BuildStep J.Json
 cachedCheckedResultStrictStep b kind inputs beforeLockCheck validate action =
-  cachedCheckedResultUsingStep True beforeLockCheck (checkActionHit b inputs validate) b kind inputs validate action
+  cachedCheckedResultUsingStep True beforeLockCheck (checkActionHit b inputs validate) b kind inputs validate (\_ -> action)
 
 cachedCheckedResultUsingStep ::
   Bool ->
@@ -1810,7 +1810,7 @@ cachedCheckedResultUsingStep ::
   String ->
   J.Json ->
   (String -> IO Bool) ->
-  (String -> BuildStep ()) ->
+  (String -> String -> BuildStep ()) ->
   BuildStep J.Json
 cachedCheckedResultUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind inputs validate action =
   StepIO
@@ -1822,7 +1822,7 @@ cachedCheckedResultUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind 
           ( StepLock
               lockPath
               destination
-              (ioReturn (cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind inputs validate action key destination lockPath))
+              (ioReturn (cachedWhileLockedUsingStep reverifyAfterBuild beforeLockCheck checkHit b kind inputs validate (action destination) key destination lockPath))
           )
     )
 
@@ -2909,12 +2909,145 @@ data Installation = Installation
   [Artifact.CrateObject]
   Artifact.CrateObject
 
-data LinkPlan = LinkPlan (STArray IOWorld Graph.Originals)
+-- A single-use source handoff, separate from the table of disk admissions.
+-- Only the compiled producer can move it past AwaitSource. Both publication
+-- checkpoints must bind the same request before native emission may take it.
+data LocalRoot = NoRoot
+  | AwaitSource String String String
+  | WrittenRoot String String String Graph.Fresh
+  | StagedRoot String String Graph.Fresh
+  | PublishedRoot String Graph.Fresh
+  | EmitRoot String String Graph.Fresh
 
-newLinkPlan :: IO LinkPlan
-newLinkPlan = do
-  slot <- stToIO (newSTArray 1 Graph.emptyOriginals)
-  ioReturn (LinkPlan slot)
+-- Keep disk-admitted originals separate from newly emitted libraries.
+-- A cache hit can use the former, but never a decoded interface or the
+-- checked implementation supplied by a fresh writer.
+data LinkPlan = LinkPlan (STArray IOWorld Graph.Originals)
+                         (Maybe (STArray IOWorld Graph.Originals,STArray IOWorld LocalRoot))
+
+-- This hook belongs to one fused installed target. A private store keeps
+-- its existing target-receipt path. An explicit audit overrides that path.
+newLinkPlan :: Builder -> IO (Maybe LinkPlan)
+newLinkPlan b = do
+  audit <- getEnv "MLF_DISK_AUDIT"
+  store <- getEnv "MLF_CHECKED_STORE"
+  if eqString audit "1" || S.not (eqString store "") || S.any M.isRelease (M.packages (graph b))
+    then ioReturn Nothing
+    else do
+      disabled <- nonIncrementalCrateMode b
+      disk <- stToIO (newSTArray 1 Graph.emptyOriginals)
+      -- Non-incremental builds still qualify every root from disk. Keep
+      -- only their existing table of fully admitted link inputs.
+      local <- if disabled then ioReturn Nothing else do
+        slot <- stToIO (newSTArray 1 Graph.freshOriginals)
+        row <- stToIO (newSTArray 1 NoRoot)
+        ioReturn (Just (slot,row))
+      ioReturn (Just (LinkPlan disk local))
+
+rootCell links = case links of
+  Just (LinkPlan _ local) -> S.mapOptional S.snd local
+  Nothing -> Nothing
+
+localCell b = case compilerHook b of
+  Just (CompilerHook links _ _) -> rootCell links
+  Nothing -> Nothing
+
+clearLocal b = case localCell b of
+  Nothing -> ioReturn ()
+  Just cell -> stToIO (writeSTArray cell 0 NoRoot)
+
+protectLocal :: forall a. Builder -> Bool -> IO a -> IO a
+protectLocal b done action = case localCell b of
+  Nothing -> action
+  Just _ -> catchIOError
+    (do
+      value <- action
+      if done then clearLocal b else ioReturn ()
+      ioReturn value)
+    (\err -> do
+      clearLocal b
+      ioError err)
+
+protectTarget :: forall a. Builder -> IO a -> IO a
+protectTarget b action = case compilerHook b of
+  Just (CompilerHook (Just (LinkPlan disk local)) _ _) ->
+    let clear = do
+          clearLocal b
+          stToIO (writeSTArray disk 0 Graph.emptyOriginals)
+          case local of
+            Just (slot,_) -> stToIO (writeSTArray slot 0 Graph.emptyOriginals)
+            Nothing -> ioReturn ()
+     in catchIOError (do
+          value <- action
+          clear
+          ioReturn value)
+        (\err -> do
+          clear
+          ioError err)
+  _ -> action
+
+awaitSource b disabled destination request spec prefix work = case localCell b of
+  Nothing -> ioReturn ()
+  Just cell -> do
+    -- An edit, repair or alternate generation stays on the disk path.
+    prior <- fileExists spec
+    if disabled || prior then clearLocal b else do
+      exists <- directoryExists destination
+      old <- S.mapM fileExists [prefix ++ ".mlfci",prefix ++ ".mlfco"]
+      if exists || S.any S.id old then clearLocal b
+        else stToIO (writeSTArray cell 0 (AwaitSource request work destination))
+
+captureSource links = case links of
+  Just (LinkPlan _ (Just (slot,cell))) -> do
+    current <- stToIO (readSTArray cell 0)
+    case current of
+      AwaitSource request work destination -> do
+        let give digest fresh = do
+              O.require (eqString request digest) "different checked source request"
+              stToIO (writeSTArray cell 0 (WrittenRoot digest work destination fresh))
+        prior <- stToIO (readSTArray slot 0)
+        ioReturn (Just (Graph.planReader prior,give))
+      _ -> ioReturn Nothing
+  _ -> ioReturn Nothing
+
+qualifySource b request dir = case localCell b of
+  Nothing -> ioReturn (Nothing,ioReturn ())
+  Just cell -> do
+    current <- stToIO (readSTArray cell 0)
+    let qualify actual target fresh next = do
+          O.require (eqString actual request && eqString dir target) "different local publication"
+          ioReturn (Just fresh,stToIO (writeSTArray cell 0 next))
+    case current of
+      WrittenRoot digest work destination fresh -> qualify digest work fresh (StagedRoot digest destination fresh)
+      StagedRoot digest destination fresh -> qualify digest destination fresh (PublishedRoot destination fresh)
+      NoRoot -> ioReturn (Nothing,ioReturn ())
+      AwaitSource _ _ _ -> do
+        clearLocal b
+        ioReturn (Nothing,ioReturn ())
+      _ -> O.fatal "unexpected checked publication"
+
+offerSource b hit dir published = case localCell b of
+  Nothing -> ioReturn ()
+  Just cell -> do
+    current <- stToIO (readSTArray cell 0)
+    case current of
+      PublishedRoot expected fresh -> do
+        O.require (S.not hit && eqString dir expected) "different local installation"
+        let raw = moduleLinkPlan published
+        seq raw (stToIO (writeSTArray cell 0 (EmitRoot (dir ++ "/unit.mlfci") raw fresh)))
+      _ -> clearLocal b
+
+takeSource links root contents = case rootCell links of
+  Nothing -> ioReturn Nothing
+  Just cell -> do
+    current <- stToIO (readSTArray cell 0)
+    stToIO (writeSTArray cell 0 NoRoot)
+    case current of
+      EmitRoot path raw fresh -> do
+        Pair.need (if eqString root path && eqString contents raw then Right () else Left "different local link plan")
+        ioReturn (Just fresh)
+      NoRoot -> ioReturn Nothing
+      _ -> Pair.need (Left "incomplete local publication")
 
 installedClosure witness plan root = do
   result <- prepareClosure Nothing witness plan root
@@ -2923,7 +3056,9 @@ installedClosure witness plan root = do
 prepareClosure ::
   Maybe LinkPlan -> (() -> Maybe Builtin.PreparedPrelude) ->
   String -> String -> IO (Either String (Installation,IO ()))
-prepareClosure retained witness plan root = Pair.attempt (do
+prepareClosure = prepareEmission False
+
+prepareEmission library retained witness plan root = Pair.attempt (do
   let row text = do
         fields <- Separate.unpack text
         case fields of
@@ -2941,14 +3076,18 @@ prepareClosure retained witness plan root = Pair.attempt (do
               _ -> Left "invalid installed link plan"
             items <- Separate.unpack records
             inputs <- S.traverseEither row items
-            let cache = case retained of
-                  Just (LinkPlan slot) -> if eqString version "MLF-CRATE-LINK-2" then Just slot else Nothing
-                  Nothing -> Nothing
-            Right (scope,inputs,cache)
+            let links = if eqString version "MLF-CRATE-LINK-2" then retained else Nothing
+            Right (scope,inputs,links)
           _ -> Left "invalid installed link plan"
   contents <- readFile plan
-  (scope,inputs,cache) <- Pair.need (decode contents)
-  ((views,rows),commit) <- Session.prepareInstalledObjects cache witness root inputs >>= Pair.need
+  (scope,inputs,links) <- Pair.need (decode contents)
+  fresh <- takeSource links root contents
+  let slot = case (links,fresh) of
+        (Just (LinkPlan _ (Just (local,_))),Just _) -> Just local
+        (Just (LinkPlan disk _),_) -> Just disk
+        _ -> Nothing
+      transfer = S.mapOptional (\value -> (library,value)) fresh
+  ((views,rows),commit) <- Session.prepareFreshObjects transfer slot witness root inputs >>= Pair.need
   let metadata (path,bytes,object) = (path,Artifact.PublishedMetadata bytes (Right (Artifact.objectInterface object)))
       address (path,_,object) = (path,Artifact.objectInterface object)
       body ((_,_,object),(_,path,pin)) = (path,(pin,object))
@@ -3193,7 +3332,9 @@ installedArguments scratch plan options = do
   O.writeAtomic file plan
   ioReturn ("--installed" : file : options)
 
-moduleLibrary b prior result@(ModuleResult _ supplies (ModuleSurface _ hasValues)) = do
+moduleLibrary b prior result = protectLocal b True (emitLocalLibrary b prior result)
+
+emitLocalLibrary b prior result@(ModuleResult _ supplies (ModuleSurface _ hasValues)) = do
   (root,rows,context) <- moduleBindings prior result
   let target = J.get "native-crate-target" (tools b)
       owner = moduleCrate root
@@ -3256,7 +3397,10 @@ moduleBindings prior result@(ModuleResult _ supplies (ModuleSurface surfaces _))
 
 moduleProgram = moduleProgramUsing False
 
-moduleProgramUsing managed b pkg name target prior result@(ModuleResult dir supplies _) = do
+moduleProgramUsing managed b pkg name target prior result =
+  protectLocal b True (emitLocalProgram managed b pkg name target prior result)
+
+emitLocalProgram managed b pkg name target prior result@(ModuleResult dir supplies _) = do
   (root,rows,context) <- moduleBindings prior result
   let owner = moduleCrate root
       proof = moduleCheckedFiles supplies
@@ -3298,7 +3442,12 @@ moduleBuiltinWith install witness b = do
 
 -- A PLAN-2 read checks only interfaces. Reopen the object inventory from
 -- the scheduler's locations, including the legacy builtin pair.
-moduleObjects witness supplies names verifyReport remember = do
+moduleObjects fresh witness original names verifyReport remember = do
+  audit <- getEnv "MLF_DISK_AUDIT"
+  -- Keep the current invocation's qualified upstream proofs on hits and
+  -- edits. Only an explicit disk audit requires the entire closure again.
+  let forget (ModuleSupply row co _) = ModuleSupply row co Nothing
+      supplies = if eqString audit "1" then S.map forget original else original
   let bind (ModuleSupply item@(Graph.Installed pkg path _ _ _) co prior) =
         let file = if eqString pkg Artifact.builtinCrateIdentity then Nothing else Just (Artifact.objectPath path)
          in (item,file,S.mapOptional (\proof -> (proof,co)) prior)
@@ -3321,7 +3470,7 @@ moduleObjects witness supplies names verifyReport remember = do
       ModuleSupply root _ Nothing : rest -> do
         rows <- S.mapM earlier (S.reverse rest)
         let Graph.Installed _ path _ _ _ = root
-        Graph.loadModuleRoot budget witness rows root (Artifact.objectPath path)
+        Graph.loadFreshModuleRoot fresh budget witness rows root (Artifact.objectPath path)
       _ -> O.fatal "expected an unchecked module root"
     _ -> Graph.loadModuleObjects budget witness (S.map bind supplies)
   case loaded of
@@ -3417,9 +3566,9 @@ moduleSourceCheck items =
 -- expected request only from the caller's prepared values. Neither the
 -- mutable files nor the compiler output can supply that expectation.
 validateModuleCrate ::
-  (() -> Maybe Builtin.PreparedPrelude) -> String -> [String] -> J.Json -> Bool -> String -> (String -> J.Json -> [ModuleSupply]) ->
+  Maybe Graph.Fresh -> (() -> Maybe Builtin.PreparedPrelude) -> String -> [String] -> J.Json -> Bool -> String -> (String -> J.Json -> [ModuleSupply]) ->
   String -> ((String,J.Json,J.Json,Graph.ModuleAdmission,ModuleSurface) -> IO ()) -> String -> J.Json -> IO Bool
-validateModuleCrate witness identity names inputs disabled request inventory cache remember dir stamp = do
+validateModuleCrate fresh witness identity names inputs disabled request inventory cache remember dir stamp = do
   let expected = O.words "unit.mlfci unit.mlfco unit.pin"
       required = if disabled then expected else "unit.queries" : expected
   case stamp of
@@ -3439,7 +3588,7 @@ validateModuleCrate witness identity names inputs disabled request inventory cac
                   actual <- ioBind (byteArrayFromString pin) byteArrayDigest
                   let receipt = J.getText "unit.mlfci" "" files ++ ("\n" ++ (request ++ (extra ++ "\n")))
                   if eqString pin receipt && J.equal (J.str actual) (J.get "unit.pin" files)
-                    then moduleObjects witness (inventory dir files) names verify (keep report)
+                    then moduleObjects fresh witness (inventory dir files) names verify (keep report)
                     else ioReturn False
             present <- fileExists reportPath
             if disabled
@@ -3457,7 +3606,11 @@ validateModuleCrate witness identity names inputs disabled request inventory cac
 checkModuleCrate ::
   Builder -> ModuleBuiltin -> M.Package -> Maybe J.Json -> String -> String ->
   [M.Module] -> [ModuleResult] -> Bool -> IO ModuleResult
-checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules dependencies noPrelude = do
+checkModuleCrate b builtin pkg target kind entry modules dependencies noPrelude = do
+  clearLocal b
+  protectLocal b False (checkLocalCrate b builtin pkg target kind entry modules dependencies noPrelude)
+
+checkLocalCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules dependencies noPrelude = do
   let identity = M.crateIdentity pkg kind
       allowed = M.allowPreludeModule pkg kind
       inputsOf (ModuleResult _ rows _) = rows
@@ -3503,11 +3656,14 @@ checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules
         -- Retain the checked snapshot across the cache unlock. The path
         -- alone cannot identify the report of this invocation.
         saved <- stToIO (newSTArray 1 Nothing)
-        let qualify = validateModuleCrate witness identity names inputs disabled request inventory (cacheDirectory b)
+        let qualify fresh = validateModuleCrate fresh witness identity names inputs disabled request inventory (cacheDirectory b)
               (\validated -> stToIO (writeSTArray saved 0 (Just validated)))
             validate dir = do
               stamp <- readProofJson (dir ++ "/artifact.json")
-              S.maybe (ioReturn False) (qualify dir) stamp
+              (fresh,advance) <- qualifySource b request dir
+              ok <- S.maybe (ioReturn False) (qualify fresh dir) stamp
+              if ok then advance else clearLocal b
+              ioReturn ok
             -- Check the raw bytes of the expected text files before decoding
             -- either one. The graph reader checks both binary images during
             -- admission. Only a fully qualified stamp seeds this schedule.
@@ -3524,13 +3680,14 @@ checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules
                         present <- S.mapM exists ["unit.mlfci","unit.mlfco"]
                         matched <- validDependencyFiles (J.Object (S.map expected texts))
                         if S.not (S.and present && matched) then ioReturn False else do
-                          ok <- qualify dir value
+                          ok <- qualify Nothing dir value
                           if ok then seedArtifactCache b dir value else ioReturn ()
                           ioReturn ok
                       _ -> ioReturn False
                     else ioReturn False
                 _ -> ioReturn False
-            produce work = StepIO (do
+            produce destination work = StepIO (do
+              awaitSource b disabled destination request spec prefix work
               O.mkdir path
               _ <- stagePreparedSources path prepared
               let switches = if disabled then ["--no-incremental"] else []
@@ -3559,6 +3716,7 @@ checkModuleCrate b (ModuleBuiltin builtin witness) pkg target kind entry modules
               O.require (eqString dir location && J.equal files (J.get "files" result)) "changed checked module publication"
               let detail = if hit || disabled then summary else J.set "report" report summary
                   published = S.snoc supplies (root location files (Just proof))
+              offerSource b hit location published
               record b "module_checks" detail
               ioReturn (StepUnlock keyLock (ioReturn (StepDone (ModuleResult dir published surfaces))))))
   -- The scope lock is independent of the input digest. It covers staging,
@@ -3579,8 +3737,9 @@ optionalCheck action = do
     Left _ -> ioReturn Nothing
 
 targetStore b = do
+  audit <- getEnv "MLF_DISK_AUDIT"
   root <- getEnv "MLF_CHECKED_STORE"
-  let local = S.not (eqString root "" || Host.hasNul root 0 || S.any M.isRelease (M.packages (graph b)))
+  let local = S.not (eqString audit "1") && S.not (eqString root "" || Host.hasNul root 0 || S.any M.isRelease (M.packages (graph b)))
   if S.not local then ioReturn Nothing else optionalCheck (do
     disabled <- nonIncrementalCrateMode b
     profile <- getEnv "MLF_CRATE_PROFILE"
