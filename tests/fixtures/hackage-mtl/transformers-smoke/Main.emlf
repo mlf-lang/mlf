@@ -49,7 +49,7 @@ cpsLog :: WC.WriterT String Identity Int
 cpsLog = WC.tell "c" >> WC.writer (3, "C")
 
 recover :: E.ExceptT String Identity Int
-recover = E.catchE (E.throwE "oops" >> pure 100) (\msg -> pure (length msg))
+recover = E.catchE (E.throwE ("oops" :: String) >> pure 100) (\msg -> pure (length msg))
 
 absent :: M.MaybeT Identity Int
 absent = M.MaybeT (Identity Nothing) >> pure 100
