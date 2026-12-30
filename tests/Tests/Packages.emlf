@@ -654,7 +654,8 @@ guestHsCppCases parent = do
       let leaked = S.filter (\n -> O.starts "mlf-cpp-" n) names
       H.assert (S.null leaked) (label ++ ": leaked CPP temp directories: " ++ S.intercalate ", " leaked)
  -- Dependency crate: guest .hs with source-syntax "mlf-haskell-v1", zero -- mlf:syntax headers,
- -- exercising all guest LANGUAGE pragmas, skippable pragmas, and default MIN_VERSION_base(4,17,0).
+ -- exercising guest LANGUAGE pragmas (together with Helper.hs's Trustworthy, covering all 16),
+ -- TypeSynonymInstances at runtime, skippable pragmas, and default MIN_VERSION_base(4,17,0).
  let writeDepManifest ver =
       J.write (depDir ++ "/mlf-package.json")
         (obj
@@ -667,13 +668,20 @@ guestHsCppCases parent = do
  writeDepManifest "1.2.3"
  writeFile (depDir ++ "/Dep.hs")
    ( "{-# OPTIONS_GHC -Wall -Wno-unused-imports #-}\n"
-   ++ "{-# LANGUAGE Safe, FunctionalDependencies, UndecidableInstances, ScopedTypeVariables, PolyKinds, QuantifiedConstraints, DerivingVia, StandaloneDeriving, GeneralizedNewtypeDeriving, DeriveGeneric, AutoDeriveTypeable, DeriveDataTypeable, EmptyDataDecls, CPP #-}\n"
+   ++ "{-# LANGUAGE Safe, FunctionalDependencies, UndecidableInstances, TypeSynonymInstances, ScopedTypeVariables, PolyKinds, QuantifiedConstraints, DerivingVia, StandaloneDeriving, GeneralizedNewtypeDeriving, DeriveGeneric, AutoDeriveTypeable, DeriveDataTypeable, EmptyDataDecls, CPP #-}\n"
    ++ "module Dep (depBase) where\n"
    ++ "{-# MINIMAL depBase #-}\n"
    ++ "{-# INLINE[1] depBase #-}\n"
+   ++ "type DepNum = Int\n"
+   ++ "class DepTag a where\n"
+   ++ "  depTag :: a -> Int\n"
+   ++ "  depWhen :: Eq b => b -> b -> a -> Int\n"
+   ++ "  depWhen x y z = if x == y then depTag z else 0\n"
+   ++ "instance DepTag DepNum where\n"
+   ++ "  depTag x = x\n"
    ++ "depBase :: Int\n"
    ++ "#if MIN_VERSION_base(4,17,0) && !MIN_VERSION_base(4,18,0)\n"
-   ++ "depBase = 12\n"
+   ++ "depBase = depWhen True True (12 :: DepNum)\n"
    ++ "#else\n"
    ++ "depBase = 999\n"
    ++ "#endif\n"

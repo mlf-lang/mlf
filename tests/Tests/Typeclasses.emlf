@@ -548,12 +548,10 @@ derivingViaTests =
     , "deriving via (N (N Int)) instance Size B"
     , "main = size (B (N (N 42)))"
     ])
-  , rejects "deriving via rejects an outermost target synonym"
-    (S.unlines ["newtype N = N Int", "type Target = N", "deriving via Int instance Eq Target", "main = 42"])
-    ModuleResolution "type synonym is not allowed as outermost instance head"
-  , rejects "deriving via rejects a synonym in a non-final head argument"
-    (S.unlines ["class Probe w a where", "  probe :: w -> a -> Int", "instance Probe Int Int where", "  probe w n = n", "newtype N = N Int", "type Prefix = Int", "deriving via Int instance Probe Prefix N", "main = 42"])
-    ModuleResolution "type synonym is not allowed as outermost instance head"
+  , viaValue "deriving via accepts an outermost target synonym"
+    (S.unlines ["newtype N = N Int", "type Target = N", "deriving via Int instance Eq Target", "main = if N 42 == N 42 && (N 1 /= N 2) then 42 else 0"])
+  , viaValue "deriving via accepts a synonym in a non-final head argument"
+    (S.unlines ["class Probe w a where", "  probe :: w -> a -> Int", "instance Probe Int Int where", "  probe w n = w + n", "newtype N = N Int", "type Prefix = Int", "deriving via Int instance Probe Prefix N", "main = probe (20 :: Int) (N 22)"])
   , rejects "deriving via checks discarded synonym arguments"
     (S.unlines ["newtype N = N Int", "type Rep p = Int", "deriving via (Rep b) instance Eq N", "main = 42"])
     ModuleResolution "unbound type variable in deriving via"

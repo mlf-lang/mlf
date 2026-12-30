@@ -1427,13 +1427,13 @@
       "family": "core/typeclasses"
     },
     {
-      "id": "core/typeclasses/class-rejection-deriving-via-rejects-an-outermost-target-synonym",
-      "name": "class rejection: deriving via rejects an outermost target synonym",
+      "id": "core/typeclasses/class-deriving-via-accepts-an-outermost-target-synonym",
+      "name": "class: deriving via accepts an outermost target synonym",
       "family": "core/typeclasses"
     },
     {
-      "id": "core/typeclasses/class-rejection-deriving-via-rejects-a-synonym-in-a-non-final-head-argument",
-      "name": "class rejection: deriving via rejects a synonym in a non-final head argument",
+      "id": "core/typeclasses/class-deriving-via-accepts-a-synonym-in-a-non-final-head-argument",
+      "name": "class: deriving via accepts a synonym in a non-final head argument",
       "family": "core/typeclasses"
     },
     {

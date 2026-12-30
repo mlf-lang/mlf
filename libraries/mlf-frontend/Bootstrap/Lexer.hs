@@ -1147,6 +1147,7 @@ guestExtraExtensions =
     "Trustworthy",
     "FunctionalDependencies",
     "UndecidableInstances",
+    "TypeSynonymInstances",
     "ScopedTypeVariables",
     "PolyKinds",
     "QuantifiedConstraints",
@@ -1195,7 +1196,8 @@ isGuestSkippablePragmaBody body =
         else
           if elem eqString headWord guestPhasePragmas
             then
-              end == size
+              end
+                == size
                 || let next = stringCodeAt body end
                     in U.isSpace next || next == 91 || next == 126
             else False
@@ -1257,7 +1259,8 @@ validateSourcePrologueDetails syntax file extensions seenGuestSkip =
         else
           unless
             ( not seenGuestSkip
-                && length extensions <= length sharedAllowedExtensions
+                && length extensions
+                <= length sharedAllowedExtensions
                 && noDuplicateStrings extensions
                 && all (\extension -> elem eqString extension extensions) sharedExtensions
                 && all (\extension -> elem eqString extension sharedAllowedExtensions) extensions
@@ -1643,7 +1646,8 @@ scanOneHeaderToken isPartial syntax prologueEndIndex file source size initial =
                                             Right Nothing -> Right HeaderTokNeedMore
                                             Right (Just next) ->
                                               if isMlfHaskellSyntax syntax
-                                                && i >= prologueEndIndex
+                                                && i
+                                                >= prologueEndIndex
                                                 && starts source size (i + 2) 35
                                                 && not (isGuestSkippablePragma source i (cursorIndex next))
                                                 then Left (lexError file cursor "source pragma must occur in the prologue")
@@ -2007,7 +2011,7 @@ validateSurfaceToken mlf file token rest = do
 
 -- Cache consumers must bind this semantic identity as well as raw source bytes.
 frontendSemanticVersion :: String
-frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/20"
+frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/21"
 
 builtinInterfaceVersion :: String
 builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/20"

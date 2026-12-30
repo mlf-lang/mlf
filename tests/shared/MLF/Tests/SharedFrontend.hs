@@ -3188,7 +3188,27 @@ module MLF.Tests.SharedFrontend where {
             Right _ -> Left "unexpected non-integer evaluation result"
           }
       });
-    seq evalTrans (ioReturn ())
+    seq evalTrans (ioReturn ());
+    -- The client sees the higher-kinded alias and both constrained defaults
+    -- through an import. The ordinary direct-head control above stays intact.
+    let {
+      layerSrc = baseTrans ++
+        "newtype Layer m a = Layer { runLayer :: m a }\n" ++
+        "type Through = Layer\n";
+      useLayer = mlfHeader ++ unlines
+        [ "module Main where"
+        , "import BaseTrans"
+        , "instance MonadTrans Through where { lift = Layer }"
+        , "main = if runIdentity (runLayer (liftEq (7 :: Int) (Identity 7)))"
+        , "       then runIdentity (runLayer (lift2 (Identity 42))) else 0"
+        ]
+    };
+    layerRes <- C.compileModulesWithPrelude ImplicitPrelude (M.singleton "BaseTrans" ("BaseTrans.emlf", layerSrc)) "Main.emlf" useLayer;
+    layer <- recursiveRight "imported MonadTrans alias" (mapLeft C.prettyError layerRes);
+    let { layerTerm = C.compiledTerm layer };
+    recursiveCheckedType "MonadTrans alias X.Check" recursiveInt (Check.checkClosed layerTerm);
+    recursiveCheckedType "MonadTrans alias independent checker" recursiveInt (Independent.checkClosed layerTerm);
+    groundLocalInt "alias inherits mixed and ordinary MonadTrans defaults" layerTerm 42
   };
   frontendManagedDefaultChecks :: IO ();
   frontendManagedDefaultChecks = do {
@@ -3681,6 +3701,50 @@ module MLF.Tests.SharedFrontend where {
     runInt "quantifier order cross-module GivenAM" qCrossModules qCrossMain 0;
     runInt "quantifier order cross-module GivenAM shared client" qCrossModules qCrossShared 0;
     runInt "quantifier order cross-module rich multi-constraint + rank-2 + implicit swap" qCrossRichModules qCrossRichMain 0;
+    -- Reuse the method's a and m as *different* instance binders. A captured
+    -- binder or a mistaken default in the second dictionary changes the result.
+    let {
+      aliasBase = header "AliasBase" ++ qCombine ++ unlines
+        [ "type Id v = v"
+        , "data One c x = One c x"
+        , "data Two c x = Two c x"
+        , "type First c dropped = One c"
+        , "type Second c = Two c"
+        , "class Gather t where"
+        , "  step :: forall a. t a -> a"
+        , "  gather :: forall a m. Combine (Id m) => (a -> m) -> t a -> m"
+        , "  gather f x = let { v :: a; v = step x } in combine (f v) (f v)"
+        ];
+      aliasInst = header "AliasInst" ++ unlines
+        [ "import AliasBase"
+        , "instance forall a. Eq (Id a) => Gather (First a Bool) where"
+        , "  step (One _ x) = x"
+        , "instance Eq (Id m) => Gather (Second m) where"
+        , "  step (Two _ x) = x"
+        , "  gather f (Two _ x) = f x"
+        ];
+      aliasModules = M.fromList compareString
+        [("AliasBase", ("AliasBase.emlf", aliasBase)), ("AliasInst", ("AliasInst.emlf", aliasInst))];
+      aliasCall = header "Main" ++ unlines
+        [ "import AliasBase"
+        , "import AliasInst"
+        , "main = addInt (gather (\\x -> addInt x 1) (One True (10 :: Int))) (gather (\\x -> addInt x 2) (Two False (18 :: Int)))"
+        ]
+    };
+    runInt "reversed forall with imported alias, context, default and override" aliasModules aliasCall 0;
+    sharedAlias <- C.compileModules (M.singleton "AliasBase" ("AliasBase.emlf", aliasBase)) "Main.hs"
+      (prologue ++ unlines
+        [ "module Main where"
+        , "import MLF.Primitive"
+        , "import AliasBase"
+        , "instance Gather (Second Int) where { step (Two _ x) = x }"
+        , "main = 42"
+        ]);
+    check "shared-haskell-v1 rejects the imported alias even with a constrained default"
+      (case sharedAlias of {
+        Left (CompileError ModuleResolution msg) -> Runner.contains "outermost instance head: Second" msg;
+        _ -> False
+      });
     -- Paired unconstrained control proving shared-haskell-v1 specifically rejects default method bodies.
     let {
       sharedPlainNoDefault = prologue ++ "module SharedPlainOk where\nclass SharedPlain a where\n  plainOp :: a -> a\n";
@@ -6353,7 +6417,13 @@ module MLF.Tests.SharedFrontend where {
       ctxScopeBody = "where { d _ = let { ident :: b -> b; ident z = z } in if ident True then ident 42 else 0 }\nd [42]";
       ctxTypeErr label src = do {
         r <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ src);
-        check ("B3xM1-C context scope type error: " ++ label) (case r of { Left (CompileError Inference _) -> True; _ -> False })
+        case r of {
+          Left (CompileError Inference msg) ->
+            check (label ++ " expected a type constructor mismatch, got " ++ msg)
+              (Runner.contains "type constructor mismatch:" msg);
+          Left err -> check (label ++ " wrong phase: " ++ C.prettyError err) False;
+          Right _ -> check (label ++ " unexpectedly accepted") False
+        }
       }
     };
     ctxTypeErr "implicit context b not re-quantified" (ctxUi ++ "class C a b | a -> b\ninstance C Int Bool\nclass D p where { d :: p -> Int }\ninstance C a b => D [a] " ++ ctxScopeBody);
@@ -6361,6 +6431,29 @@ module MLF.Tests.SharedFrontend where {
     mlfScriptInt (ctxUi ++ "class C a b | a -> b where { getB :: a -> b }\ninstance C Int Bool where { getB _ = True }\nclass D p where { d :: p -> Int }\ninstance C a b => D [a] where { d (x : _) = let { ident :: b -> b; ident z = z; keep :: b -> Int -> Int; keep _ r = r } in keep (ident (getB x)) 42; d [] = 0 }\nd [1]") 42;
     mlfScriptInt (ctxUi ++ "type Drop t = Int\nclass C a b | a -> b\ninstance C Int Int\nclass D p where { d :: p -> Int }\ninstance C a (Drop b) => D [a] " ++ ctxScopeBody) 42;
     ctxTypeErr "Id synonym in context keeps b in scope" (ctxUi ++ "type Id t = t\nclass C a b | a -> b\ninstance C Int Bool\nclass D p where { d :: p -> Int }\ninstance C a (Id b) => D [a] " ++ ctxScopeBody);
+    -- Keep erases b from the head. Only the expanded context can scope it.
+    ctxTypeErr "b survives in the context alone after head expansion" (ctxUi ++ "type Keep a b = [a]\ntype Id t = t\nclass C a b | a -> b\ninstance C Int Bool\nclass D p where { d :: p -> Int }\ninstance C a (Id b) => D (Keep a b) " ++ ctxScopeBody);
+    mlfScriptInt (ctxUi ++ "type Keep a b = [a]\ntype Drop t = Int\nclass C a b | a -> b\ninstance C Int Int\nclass D p where { d :: p -> Int }\ninstance C a (Drop b) => D (Keep a b) " ++ ctxScopeBody) 42;
+    -- Add a method dictionary to the context-only FD test. The method's
+    -- m is independent of b, even when the instance has an explicit forall.
+    let {
+      constrainedCtx binders synonym = ctxUi ++ unlines
+        [ "type Keep a b = [a]"
+        , "type Id t = t"
+        , "type Drop t = Int"
+        , "class C a b | a -> b"
+        , "instance C Int Int"
+        , "class Cost m where { cost :: m -> Int }"
+        , "instance Cost Int where { cost x = x }"
+        , "class D p where { d :: Cost (Id m) => p -> m -> Int }"
+        , "instance " ++ binders ++ "C a (" ++ synonym ++ " b) => D (Keep a b) where"
+        , "  d _ x = let { ident :: b -> b; ident z = z } in if ident True then ident (cost x) else 0"
+        , "d [42] (42 :: Int)"
+        ]
+    };
+    ctxTypeErr "constrained method retains implicit context b" (constrainedCtx "" "Id");
+    ctxTypeErr "constrained method retains explicit context b" (constrainedCtx "forall a b. " "Id");
+    mlfScriptInt (constrainedCtx "" "Drop") 42;
     case (mlfParse "class C a b\nclass D p where { d :: p -> Int }\ninstance C a b => D [a]\n  where { d _ = let { ident :: b -> b; ident z = z } in 42 }\nd [42]",
           mlfParse "class C a b\nclass D p where { d :: p -> Int }\ninstance forall a b. C a b => D [a]\n  where { d _ = let { ident :: b -> b; ident z = z } in 42 }\nd [42]") of {
       (Right parsedImp, Right parsedExp) ->
@@ -8859,8 +8952,57 @@ module MLF.Tests.SharedFrontend where {
       "type Bnd = forall (a >= Int -> Int). a -> a\ndata Box = Box Bnd\n42" ModuleResolution "bounded quantifier";
     expectPhase "rigid forall from type synonym in DataDecl Field rejected" ImplicitPrelude M.empty
       "type Rig = forall (a = Int). a -> a\ndata Box = Box Rig\n42" ModuleResolution "rigid quantifier";
-    expectPhase "bare type synonym as outermost instance head rejected" ImplicitPrelude M.empty
-      "type PairInt = (Int, Int)\nclass Tag a where { tag :: a -> Int }\ninstance Tag PairInt where { tag _ = 1 }\n42" ModuleResolution "outermost instance head";
+    mlfScriptInt "type PairInt = (Int, Int)\nclass Tag a where { tag :: a -> Int }\ninstance Tag PairInt where { tag (a, b) = a + b }\ntag (20, 22)" 42;
+    expectPhase "synonym-equivalent duplicate instance head rejected (PairInt vs (Int, Int))" ImplicitPrelude M.empty
+      "type PairInt = (Int, Int)\nclass Tag a where { tag :: a -> Int }\ninstance Tag PairInt where { tag _ = 1 }\ninstance Tag (Int, Int) where { tag _ = 2 }\n42" Inference "overlapping instances for <script>.Tag";
+    expectPhase "type synonym expanding to bare type variable in single-parameter instance head rejected" ImplicitPrelude M.empty
+      "type Id a = a\nclass Tag a where { tag :: a -> Int }\ninstance Tag (Id a) where { tag _ = 1 }\n42" Inference "instance head must start with a named type constructor";
+    expectPhase "type synonym expanding to variable-headed type application in single-parameter instance head rejected" ImplicitPrelude M.empty
+      "type App f a = f a\nclass Tag a where { tag :: a -> Int }\ninstance Tag (App f a) where { tag _ = 1 }\n42" Inference "instance head must start with a named type constructor";
+    expectPhase "type synonym expanding to polymorphic type in single-parameter instance head rejected" ImplicitPrelude M.empty
+      "type Poly = forall a. a -> a\nclass Tag a where { tag :: a -> Int }\ninstance Tag Poly where { tag _ = 1 }\n42" Inference "instance head must start with a named type constructor";
+    expectPhase "type synonym expanding to polymorphic type in multiparameter instance head rejected" ImplicitPrelude M.empty
+      "type Poly = forall a. a -> a\nclass Multi a b where { mp :: a -> b -> Int }\ninstance Multi Poly Int where { mp _ _ = 1 }\n42" Inference "instance heads must be monotypes";
+    expectPhase "identity synonym wrapping polymorphic type in multiparameter instance head rejected" ImplicitPrelude M.empty
+      "type Id t = t\nclass Multi a b where { mp :: a -> b -> Int }\ninstance Multi (Id (forall a. a -> a)) Int where { mp _ _ = 1 }\n42" Inference "instance heads must be monotypes";
+    let {
+      liberal = "{-# LANGUAGE UndecidableInstances #-}\n";
+      namedHead = "instance head must start with a named type constructor";
+      tag = "class Tag a where { tag :: a -> Int }\n";
+      erased = "type Drop a = Int\nclass Pick x y | x -> y\n";
+      lifted = "type Key a = [a]\ntype Id b = b\nclass Pick x y | x -> y where { pick :: x -> y }\n" ++
+               "instance Pick Int Bool where { pick _ = True }\n" ++
+               "instance Pick (Id a) (Id b) => Pick (Key a) (Id b) where { pick (x : _) = pick x; pick [] = panic \"empty\" }\n";
+      paterson = "type Id a = a\nclass Small a\nclass Large a\ninstance Small Int\n" ++
+                 "instance Small (Id Int) => Large (Id Int)\n42"
+    };
+    -- The pragma permits a direct variable head. An alias in the sole
+    -- argument must still expand to a constructor or an arrow.
+    mlfScriptInt (liberal ++ tag ++ "instance Tag a where { tag _ = 42 }\ntag True") 42;
+    expectPhase "liberal single alias cannot hide a bare variable" ImplicitPrelude M.empty
+      (liberal ++ tag ++ "type Id a = a\ninstance Tag (Id a) where { tag _ = 1 }\n42") ModuleResolution namedHead;
+    expectPhase "liberal single alias cannot hide a variable application" ImplicitPrelude M.empty
+      (liberal ++ tag ++ "type App f a = f a\ninstance Tag (App f a) where { tag _ = 1 }\n42") ModuleResolution namedHead;
+    expectPhase "liberal alias cannot hide a polymorphic head" ImplicitPrelude M.empty
+      (liberal ++ tag ++ "type Poly = forall a. a -> a\ninstance Tag Poly where { tag _ = 1 }\n42") Inference "instance heads must be monotypes";
+    expectPhase "strict Paterson uses the expanded head and context" ImplicitPrelude M.empty
+      paterson Inference "instance context must be structurally smaller than its head";
+    mlfScriptInt (liberal ++ paterson) 42;
+    expectPhase "strict coverage cannot close over an instance context" ImplicitPrelude M.empty
+      (lifted ++ "42") Inference "functional dependency coverage condition fails";
+    mlfScriptInt (liberal ++ lifted ++ "if pick [1] then 42 else 0") 42;
+    expectPhase "expanded determinant drops its only variable under strict coverage" ImplicitPrelude M.empty
+      (erased ++ "instance Pick (Drop a) a\n42") Inference "functional dependency coverage condition fails";
+    expectPhase "liberal coverage still needs a determining context" ImplicitPrelude M.empty
+      (liberal ++ erased ++ "instance Pick (Drop a) a\n42") Inference "functional dependency coverage condition fails";
+    expectPhase "under-saturated type synonym in instance head rejected" ImplicitPrelude M.empty
+      "type Pair a = (a, a)\nclass Tag a where { tag :: a -> Int }\ninstance Tag Pair where { tag _ = 1 }\n42" ModuleResolution "partially applied type synonym";
+    expectPhase "unsaturated AppIO cannot stand for IO in a determinant" ImplicitPrelude M.empty
+      "type AppIO a = IO a\nclass Err e (m :: * -> *) | m -> e\ninstance Err IOError AppIO\n42" ModuleResolution "partially applied type synonym";
+    expectPhase "cyclic type synonym in instance head rejected" ImplicitPrelude M.empty
+      "type Cyc = Cyc\nclass Tag a where { tag :: a -> Int }\ninstance Tag Cyc where { tag _ = 1 }\n42" ModuleResolution "cyclic type synonym";
+    expectPhase "missing-body error precedes malformed synonym instance head error in mlf-haskell-v1" ImplicitPrelude M.empty
+      "type Pair a = (a, a)\nclass Tag a where { tag :: a -> Int }\ninstance Tag Pair where { tag _ = missingValue }\n42" ModuleResolution "missingValue";
     expectPhase "type synonym export with (..) member list rejected" ImplicitPrelude M.empty
       "module M (Alias(..)) where\ntype Alias = Int\nmain = 1" ModuleResolution "member list";
     expectPhase "type synonym import with (..) member list rejected" ImplicitPrelude
@@ -8870,10 +9012,10 @@ module MLF.Tests.SharedFrontend where {
       (M.singleton "CycB" ("CycB.emlf", mlfHeader ++ "module CycB where\nimport Main\ntype B = A\n"))
       "module Main where\nimport CycB\ntype A = B\nmain = 1" ModuleResolution "cyclic type synonym";
 
-    -- 7. Cross-crate sealed .mlfci/.mlfco round-trip: A -> B (re-export) -> C (client) + private hiding + cross-crate instance head rejection
+    -- 7. Sealed A -> B (re-export) -> C tests for hiding, overlap and dependencies.
     let {
       crateASrc =
-        "module CrateA (Alias, Pair, (<+>), Combine(..), usePriv) where\n" ++
+        "module CrateA (Alias, Pair, (<+>), Combine(..), SynTag(..), Assoc(..), usePriv) where\n" ++
         "import MLF.Primitive\n" ++
         "type Priv = Int\n" ++
         "type Alias = Priv\n" ++
@@ -8887,6 +9029,15 @@ module MLF.Tests.SharedFrontend where {
         "  (<**>) :: a -> a -> a\n" ++
         "instance Combine Int where\n" ++
         "  a <**> b = a - b\n" ++
+        "class SynTag a where\n" ++
+        "  synTag :: a -> Int\n" ++
+        "instance SynTag Alias where\n" ++
+        "  synTag x = x + 1\n" ++
+        "class Assoc a b | a -> b where\n" ++
+        "  assoc :: a -> b\n" ++
+        "  chooseAssoc :: forall v. Eq v => v -> v -> a -> a -> b\n" ++
+        "  chooseAssoc x y l r = assoc (if x == y then l else r)\n" ++
+        "instance Assoc Alias Alias where { assoc x = x }\n" ++
         "usePriv :: Alias -> Int\n" ++
         "usePriv x = 10 <^> 5 <^> x\n";
       crateBSrc =
@@ -8899,15 +9050,66 @@ module MLF.Tests.SharedFrontend where {
         "addPair :: Pair Alias -> Alias\n" ++
         "addPair (a, b) = a + b\n" ++
         "main = addPair (10 <+> 5 <+> 1, 10 <**> 5 <**> 1) + usePriv 1 + 24\n";
-      badInstSrc =
+      goodInstSrc =
+        "{-# LANGUAGE UndecidableInstances #-}\n" ++
         "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import CrateB (Alias, SynTag(..), Assoc(..))\n" ++
+        "instance Assoc Bool Alias where { assoc x = if x then 1 else 0 }\n" ++
+        "class Tag a where { tag :: a -> Int }\n" ++
+        "instance Tag Alias where { tag x = x + 1 }\n" ++
+        "main = if chooseAssoc True False False True == 1 && chooseAssoc True True (20 :: Alias) 0 == 20 then tag 20 + synTag 20 else 0\n";
+      conflictSrc =
+        "{-# LANGUAGE UndecidableInstances #-}\n" ++
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import CrateB (Assoc(..))\n" ++
+        "instance Assoc Int Bool where { assoc _ = True }\n" ++
+        "main = 1\n";
+      conflictMessage = "functional dependencies conflict between instance declarations";
+      overlapInstSrc =
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import CrateB (Alias, Combine(..))\n" ++
+        "instance Combine Alias where { a <**> b = a + b }\n" ++
+        "main = 1\n";
+      revOverlapInstSrc =
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import CrateB (SynTag(..))\n" ++
+        "instance SynTag Int where { synTag x = x }\n" ++
+        "main = 1\n";
+      sharedBadInstSrc =
+        prologue ++
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
         "import CrateB (Alias)\n" ++
+        "class Tag a where { tag :: a -> Int }\n" ++
+        "instance Tag Alias where { tag x = x }\n" ++
+        "main = 1\n";
+      legacyDepIface = Modules.interface [Modules.Entity "Dep" "Alias" Modules.TypeSynonym];
+      legacyMlfInstSrc =
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import Dep (Alias)\n" ++
+        "class Tag a where { tag :: a -> Int }\n" ++
+        "instance Tag Alias where { tag x = x }\n" ++
+        "main = 1\n";
+      legacySharedInstSrc =
+        prologue ++
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import Dep (Alias)\n" ++
         "class Tag a where { tag :: a -> Int }\n" ++
         "instance Tag Alias where { tag x = x }\n" ++
         "main = 1\n"
     };
     pBuiltin <- recursiveRight "builtin dependency for PR 2" Artifact.builtinPrelude;
     let { pBase = [("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)] };
+    expectPhase "expanded determinant conflicts through a module re-export despite UndecidableInstances"
+      ImplicitPrelude
+      (M.fromList compareString [("CrateA", ("CrateA.emlf", mlfHeader ++ crateASrc)), ("CrateB", ("CrateB.emlf", mlfHeader ++ crateBSrc))])
+      conflictSrc Inference conflictMessage;
     modA <- recursiveRight "parse CrateA" (parseMod "CrateA" crateASrc);
     builtA <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateA" "" [modA] pBase;
     rootA <- recursiveRight "compile CrateA" (mapLeft C.prettyError builtA);
@@ -8918,7 +9120,10 @@ module MLF.Tests.SharedFrontend where {
        not (any (\(e, _) -> eqString (Modules.spelling e) "<^>") (Modules.frontendFixities frontA)));
     textA <- recursiveRight "textual MLFCI-7 round-trip for CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
     check "CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
-    wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
+    check "MLFCI-7 preserves the defining dependency and constrained default"
+      (length (Modules.frontendClassFunDeps (Artifact.crateFrontend textA)) == 1 &&
+       length (Modules.frontendClassDefaults (Artifact.crateFrontend textA)) == 1);
+    wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields textA)];
     wireA <- recursiveRight "wire encode CrateA" wireAEncoded;
     readBackA <- Artifact.decodeInterfaceBytes wireA;
     admittedA <- recursiveRight "wire decode CrateA" readBackA;
@@ -8934,13 +9139,56 @@ module MLF.Tests.SharedFrontend where {
     linkedC <- recursiveRight "link CrateC -> CrateB -> CrateA"
       (Artifact.linkObjects [Session.rootObject rootC, objB, objA, pBuiltin] "crateC");
     groundLocalInt "transitive cross-crate fixities and type synonyms" linkedC 42;
-    modBadInst <- recursiveRight "parse cross-crate synonym instance" (parseMod "Main" badInstSrc);
-    badInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "badInst" "Main" [modBadInst]
+    modGoodInst <- recursiveRight "parse cross-crate synonym instance (mlf-haskell-v1)" (parseMod "Main" goodInstSrc);
+    goodInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "goodInst" "Main" [modGoodInst]
       [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
-    check "cross-crate bare synonym as outermost instance head rejected"
-      (case badInstBuilt of {
+    rootGoodInst <- recursiveRight "compile cross-crate synonym instance (mlf-haskell-v1)" (mapLeft C.prettyError goodInstBuilt);
+    linkedGoodInst <- recursiveRight "link cross-crate synonym instance (mlf-haskell-v1)"
+      (Artifact.linkObjects [Session.rootObject rootGoodInst, objB, objA, pBuiltin] "goodInst");
+    groundLocalInt "cross-crate alias instances inherit the re-exported constrained default" linkedGoodInst 42;
+    modConflict <- recursiveRight "parse imported functional dependency conflict" (parseMod "Main" conflictSrc);
+    conflictBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "conflict" "Main" [modConflict]
+      [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
+    check "expanded determinant conflicts across MLFCI-7 and the binary interface via a re-export"
+      (case conflictBuilt of {
+        Left (CompileError Inference msg) -> containsText conflictMessage msg;
+        _ -> False
+      });
+    modOverlapInst <- recursiveRight "parse cross-crate overlapping synonym instance" (parseMod "Main" overlapInstSrc);
+    overlapInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "overlapInst" "Main" [modOverlapInst]
+      [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
+    check "cross-crate synonym-equivalent overlapping instance rejected (Alias vs Int)"
+      (case overlapInstBuilt of {
+        Left (CompileError Inference msg) -> containsText "overlapping instances for" msg;
+        _ -> False
+      });
+    modRevOverlapInst <- recursiveRight "parse reverse cross-crate overlapping synonym instance" (parseMod "Main" revOverlapInstSrc);
+    revOverlapInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "revOverlapInst" "Main" [modRevOverlapInst]
+      [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
+    check "reverse cross-crate wire-round-tripped overlapping instance rejected (producer SynTag Alias vs consumer SynTag Int)"
+      (case revOverlapInstBuilt of {
+        Left (CompileError Inference msg) -> containsText "overlapping instances for" msg;
+        _ -> False
+      });
+    modSharedBadInst <- recursiveRight "parse cross-crate synonym instance (shared-haskell-v1)" (P.parseModule "Main.hs" sharedBadInstSrc);
+    sharedBadInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "sharedBadInst" "Main" [modSharedBadInst]
+      [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
+    check "shared-haskell-v1 rejects cross-crate synonym as outermost instance head"
+      (case sharedBadInstBuilt of {
         Left (CompileError ModuleResolution msg) -> containsText "outermost instance head" msg;
         _ -> False
+      });
+    modLegacyMlfInst <- recursiveRight "parse legacy empty-context mlf synonym instance" (parseMod "Main" legacyMlfInstSrc);
+    check "legacy resolveCrateDefinitions rejects mlf-haskell-v1 outermost synonym with missing definition"
+      (case Modules.resolveCrateDefinitions ImplicitPrelude (M.singleton "Dep" legacyDepIface) Modules.label [modLegacyMlfInst] of {
+        Left msg -> containsText "missing type synonym definition: Dep.Alias" msg;
+        Right _ -> False
+      });
+    modLegacySharedInst <- recursiveRight "parse legacy empty-context shared synonym instance" (P.parseModule "Main.hs" legacySharedInstSrc);
+    check "legacy resolveCrateDefinitions rejects shared-haskell-v1 outermost synonym"
+      (case Modules.resolveCrateDefinitions ImplicitPrelude (M.singleton "Dep" legacyDepIface) Modules.label [modLegacySharedInst] of {
+        Left msg -> containsText "outermost instance head" msg;
+        Right _ -> False
       });
 
     -- 8. Retired legacy marker and shared syntax isolation
@@ -10544,7 +10792,7 @@ module MLF.Tests.SharedFrontend where {
         openPragma = "{-# ";
         guestExts = [
           "Safe", "Trustworthy", "FunctionalDependencies", "UndecidableInstances",
-          "ScopedTypeVariables", "PolyKinds", "QuantifiedConstraints", "DerivingVia",
+          "TypeSynonymInstances", "ScopedTypeVariables", "PolyKinds", "QuantifiedConstraints", "DerivingVia",
           "StandaloneDeriving", "GeneralizedNewtypeDeriving", "DeriveGeneric",
           "AutoDeriveTypeable", "DeriveDataTypeable", "EmptyDataDecls", "CPP"];
         forbiddenExts = ["GADTs", "TypeFamilies", "TemplateHaskell", "MagicHash", "<guest pragma>", "invalidLower", "123Bad"];
@@ -11764,14 +12012,295 @@ module MLF.Tests.SharedFrontend where {
     expectReject "redefining primitive data (->) rejected" ImplicitPrelude M.empty
       "module Bad where\ndata (->) a b = MkArr a b\nmain = 1\n"
       "Parsing" "";
-    expectReject "type synonym as outermost instance head remains rejected" ImplicitPrelude M.empty
+    checkCompiledInt "mlf-haskell-v1 TypeSynonymInstances (ReaderFn, Arr, Endo, Wrap, Drop/Pair B3 scoping)" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE TypeSynonymInstances #-}"
+        , "module Main where"
+        , "data Box a = Box a"
+        , "type ReaderFn r = (->) r"
+        , "type Arr = (->)"
+        , "type Endo a = a -> a"
+        , "type Wrap f a = f a"
+        , "type Drop a = Int"
+        , "type Pair a = (a, a)"
+        , "class LocalMap (f :: * -> *) where { lmap :: forall a b. (a -> b) -> f a -> f b }"
+        , "instance LocalMap (ReaderFn r) where { lmap f g = \\r -> f (g r) }"
+        , "class Cat (c :: * -> * -> *) where { cid :: forall a. c a a }"
+        , "instance Cat Arr where { cid x = x }"
+        , "class EvalEndo a where { evalEndo :: a -> Int }"
+        , "instance EvalEndo (Endo Int) where { evalEndo f = f 10 }"
+        , "class UnwrapBox a where { unwrapBox :: a -> Int }"
+        , "instance UnwrapBox (Wrap Box Int) where { unwrapBox (Box n) = n }"
+        , "class DropTag a where { dropTag :: a -> Int }"
+        , "instance DropTag (Drop a) where { dropTag x = let { g :: a -> a; g z = z } in if g True then g x else 0 }"
+        , "class PairTag a where { pairTag :: a -> Int }"
+        , "instance PairTag (Pair a) where { pairTag (x, _) = let { g :: a -> a; g _ = x } in let { _ = g x } in 3 }"
+        , "main :: Int"
+        , "main ="
+        , "  (lmap (\\x -> x + 2) (\\r -> r * 3)) 4"
+        , "  + cid 5"
+        , "  + evalEndo (\\n -> n + 1)"
+        , "  + unwrapBox (Box 6)"
+        , "  + dropTag (3 :: Int)"
+        , "  + pairTag (True, False)"
+        ]) 42;
+    let {
+      defaultScope scheme = unlines
+        [ "module Main where"
+        , "type Drop t = Int"
+        , "type Id t = t"
+        , "class D a where { value :: a -> Int }"
+        , "instance D Int where { value x = x }"
+        , "class C p where"
+        , "  f :: " ++ scheme
+        , "  f _ x = value (x :: a)"
+        , "instance C (Drop a) where {}"
+        , "main = f (0 :: Int) (42 :: Int)"
+        ];
+      signature = "D (Id a) => p -> a -> Int"
+    };
+    checkCompiledInt "explicit method forall scopes a through a dropped alias instance" ImplicitPrelude M.empty
+      (defaultScope ("forall a. " ++ signature)) 42;
+    expectReject "implicit method variable stays out of the default RHS" ImplicitPrelude M.empty
+      (defaultScope signature) "Inference" "unbound annotation type variable: a";
+    expectReject "a forall exposed by an alias stays out of the default RHS" ImplicitPrelude M.empty
+      (defaultScope ("Id (forall a. " ++ signature ++ ")")) "Inference" "unbound annotation type variable: a";
+    expectReject "erased method argument cannot determine a dictionary through Id" ImplicitPrelude M.empty
+      (unlines
+        [ "module Main where"
+        , "type Drop t = Int"
+        , "type Id t = t"
+        , "class D a where { value :: a -> Int }"
+        , "class C p where { f :: forall a. D (Id a) => p -> Drop a -> Int }"
+        , "instance C (Drop b) where { f _ x = x }"
+        , "main = 42"
+        ]) "Inference" "mentions variables unreachable from method type:";
+    do {
+      ioCompiledRes <- compileMlf ImplicitPrelude
+        (M.singleton "Exc" ("Exc.emlf", unlines
+          [ "module Exc (IOException) where"
+          , "import MLF.Primitive (IOError)"
+          , "type IOException = IOError"
+          ]))
+        (unlines
+          [ "{-# LANGUAGE TypeSynonymInstances, FunctionalDependencies, UndecidableInstances #-}"
+          , "module Main where"
+          , "import Exc (IOException)"
+          , "type App = IO"
+          , "type AppIO a = IO a"
+          , "type Via f = f"
+          , "type Handler e m a = e -> m a"
+          , "class Monad (Via m) => MonadError e (m :: * -> *) | m -> e where"
+          , "  throwErr :: forall a. e -> m a"
+          , "  catchErr :: forall a. m a -> Handler e m a -> m a"
+          , "  errorCode :: m Int"
+          , "  codeIf :: forall a. Eq (Via a) => a -> a -> m Int"
+          , "  codeIf x y = if x == y then errorCode else pure 0"
+          , "instance MonadError IOException App where"
+          , "  throwErr = ioError"
+          , "  catchErr = catchIOError"
+          , "  errorCode = pure 2"
+          , "main :: AppIO ()"
+          , "main = do"
+          , "  n <- catchErr (throwErr (userError \"boom\")) (\\e -> if ioeGetErrorString (e :: IOException) == \"boom\" then pure 40 else ioError (userError \"wrong\"))"
+          -- Only the determinant m is visible at this use of errorCode.
+          , "  code <- errorCode"
+          , "  same <- codeIf n (40 :: Int)"
+          , "  different <- codeIf True False"
+          , "  if n + code == 42 && same == 2 && different == 0 then pure () else ioError (userError \"bad\")"
+          ]);
+      ioCompiled <- recursiveRight "compile MonadError IOException IO runtime check" (mapLeft C.prettyError ioCompiledRes);
+      let { ioTerm = C.compiledTerm ioCompiled };
+      ioCheckedCur <- recursiveRight "MonadError IOException IO X.Check" (Check.checkClosed ioTerm);
+      ioCheckedInd <- recursiveRight "MonadError IOException IO IndependentCheck" (Independent.checkClosed ioTerm);
+      check "MonadError IOException IO X.Check vs IndependentCheck alphaEq"
+        (XT.alphaEq ioCheckedCur (C.inferredType ioCompiled) &&
+         IndependentType.alphaEq ioCheckedInd (C.inferredType ioCompiled) &&
+         IndependentType.alphaEq ioCheckedCur ioCheckedInd);
+      ioRunRes <- Runtime.runTerm ioTerm;
+      check "MonadError improves IO to IOException and executes throwErr/catchErr/errorCode/codeIf" (isRight ioRunRes)
+    };
+    let {
+      deepChainDecls =
+        "type Id a = a"
+        : "type Chain0 a = a"
+        : map (\i -> "type Chain" ++ showInt i ++ " a = Chain" ++ showInt (i - 1) ++ " a") (range 1 40);
+      wrapIds n ty = if n <= 0 then ty else "Id (" ++ wrapIds (n - 1) ty ++ ")";
+      deepHeadSrc = unlines
+        ( "module Main where"
+        : append deepChainDecls
+            [ "class DeepTag a where { deepTag :: a -> Int }"
+            , "instance DeepTag (Chain40 (" ++ wrapIds 32 "Int" ++ ")) where { deepTag x = x }"
+            , "main :: Int"
+            , "main = deepTag 42"
+            ]
+        )
+    } in checkCompiledInt "deep real instance head synonym chain + nested Id (40 + 32) under 2 MiB stack" ImplicitPrelude M.empty deepHeadSrc 42;
+    expectReject "mlf-haskell-v1 instance head reports outermost unknown type before inner unknown type" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "data Box a = Box a"
+        , "class C a b where { m :: a -> b -> Int }"
+        , "instance C (Box MissingInner) MissingOuter where { m _ _ = 0 }"
+        , "main = 1"
+        ]) "ModuleResolution" "MissingOuter";
+    expectReject "Paterson equal-size context after outermost synonym expansion rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type Id a = a"
+        , "class Tag a where { tag :: a -> Int }"
+        , "instance Tag Int => Tag (Id Int) where { tag _ = 1 }"
+        , "main = 1"
+        ]) "Inference" "instance context must be structurally smaller than its head";
+    expectReject "Paterson repeated-variable count overflow after outermost synonym expansion rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "data Box a = Box a"
+        , "data Big a b = Big a b"
+        , "type Dup a = (a, a)"
+        , "type BigSyn a b = Big (Box a) (Box b)"
+        , "class Tag a where { tag :: a -> Int }"
+        , "instance Tag (Dup a) => Tag (BigSyn a b) where { tag _ = 1 }"
+        , "main = 1"
+        ]) "Inference" "instance context must be structurally smaller than its head";
+    expectReject "synonym-equivalent overlapping instance ReaderFn r vs (->) r rejected" ImplicitPrelude M.empty
       (unlines
         [ "module Bad where"
         , "type ReaderFn r = (->) r"
         , "class LocalMap (f :: * -> *) where { lmap :: forall a b. (a -> b) -> f a -> f b }"
         , "instance LocalMap (ReaderFn r) where { lmap f g = \\r -> f (g r) }"
+        , "instance LocalMap ((->) r) where { lmap f g = \\r -> f (g r) }"
         , "main = 1"
-        ]) "ModuleResolution" "type synonym is not allowed as outermost instance head"
+        ]) "Inference" "overlapping instances for Bad.LocalMap";
+    expectReject "synonym-equivalent overlapping instance MonadError IOException IO vs IOError IO rejected (intra-module)" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type IOException = IOError"
+        , "class Monad m => MonadError e (m :: * -> *) where"
+        , "  throwErr :: forall a. e -> m a"
+        , "  catchErr :: forall a. m a -> (e -> m a) -> m a"
+        , "instance MonadError IOException IO where { throwErr = ioError; catchErr = catchIOError }"
+        , "instance MonadError IOError IO where { throwErr = ioError; catchErr = catchIOError }"
+        , "main = 1"
+        ]) "Inference" "overlapping instances for Bad.MonadError";
+    expectReject "synonym-equivalent overlapping instance MonadError IOException IO vs IOError IO rejected (cross-module)" ImplicitPrelude
+      (M.fromList compareString
+        [ ("Exc", ("Exc.emlf", unlines
+            [ "module Exc (IOException) where"
+            , "import MLF.Primitive (IOError)"
+            , "type IOException = IOError"
+            ]))
+        , ("ErrClass", ("ErrClass.emlf", unlines
+            [ "module ErrClass (MonadError(..)) where"
+            , "import Exc (IOException)"
+            , "class Monad m => MonadError e (m :: * -> *) where"
+            , "  throwErr :: forall a. e -> m a"
+            , "  catchErr :: forall a. m a -> (e -> m a) -> m a"
+            , "instance MonadError IOException IO where"
+            , "  throwErr = ioError"
+            , "  catchErr = catchIOError"
+            ]))
+        ])
+      (unlines
+        [ "module Main where"
+        , "import ErrClass (MonadError(..))"
+        , "instance MonadError IOError IO where"
+        , "  throwErr = ioError"
+        , "  catchErr = catchIOError"
+        , "main = 1"
+        ]) "Inference" "overlapping instances for ErrClass.MonadError";
+    expectReject "explicit forall variable eliminated by outermost instance synonym rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type Drop a = Int"
+        , "class DropTag a where { dropTag :: a -> Int }"
+        , "instance forall a. DropTag (Drop a) where { dropTag x = x }"
+        , "main = 1"
+        ]) "Inference" "instance variables must occur in the instance head";
+    expectReject "context variable eliminated by outermost instance synonym rejected" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "type Drop a = Int"
+        , "class DropTag a where { dropTag :: a -> Int }"
+        , "instance DropTag a => DropTag (Drop a) where { dropTag x = x }"
+        , "main = 1"
+        ]) "Inference" "instance context has a variable absent from the head";
+    -- M4-B x B7-1 & M3-B x B7-1 integration checks: deriving via and quantified
+    -- superclasses see expanded outermost type synonyms in mlf-haskell-v1.
+    checkCompiledInt "deriving via supports single- and multi-param outermost type synonyms in mlf-haskell-v1" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE TypeSynonymInstances, DerivingVia, StandaloneDeriving, FunctionalDependencies, UndecidableInstances #-}"
+        , "module Main where"
+        , "newtype Age = Age Int"
+        , "type AliasAge = Age"
+        , "type RawInt = Int"
+        , "class Score a where { score :: a -> Int }"
+        , "instance Score Int where { score x = x + 1 }"
+        , "deriving via RawInt instance Score AliasAge"
+        , "class HasEnv r (m :: * -> *) | m -> r where { askEnv :: m r }"
+        , "data Id a = Id a"
+        , "data T (m :: * -> *) a = T (m a)"
+        , "newtype Lifting (t :: (* -> *) -> * -> *) (m :: * -> *) a = Lift (t m a)"
+        , "type EnvKey r = r"
+        , "type TAlias m = T m"
+        , "instance HasEnv Int Id where { askEnv = Id 20 }"
+        , "instance HasEnv r m => HasEnv r (Lifting T m) where { askEnv = Lift (T askEnv) }"
+        , "deriving via (Lifting T m) instance HasEnv (EnvKey r) (Lifting T m) => HasEnv (EnvKey r) (TAlias m)"
+        , "unwrap :: T Id a -> a"
+        , "unwrap (T (Id x)) = x"
+        , "main :: Int"
+        , "main = score (Age 21) + unwrap askEnv"
+        ]) 42;
+    checkCompiledInt "quantified superclass works with outermost type synonym instances and deriving via" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE TypeSynonymInstances, QuantifiedConstraints, DerivingVia, StandaloneDeriving #-}"
+        , "module Main where"
+        , "newtype Box a = Box a"
+        , "type BoxAlias = Box"
+        , "type Same a = a"
+        , "class (forall a. Eq (Same a) => Eq (f a)) => Eq1 (f :: * -> *) where"
+        , "  eq1 :: forall a. Eq a => f a -> f a -> Bool"
+        , "  eq1 x y = x == y"
+        , "instance Eq a => Eq (Box a) where { (==) (Box x) (Box y) = x == y }"
+        , "instance Eq1 BoxAlias where {}"
+        , "newtype Wrap (f :: * -> *) a = Wrap (f a)"
+        , "type WrapAlias f = Wrap f"
+        , "deriving via (f a) instance Eq (f a) => Eq (WrapAlias f a)"
+        , "deriving via f instance Eq1 f => Eq1 (WrapAlias f)"
+        , "main :: Int"
+        , "main = if eq1 (Box (42 :: Int)) (Box 42) && eq1 (Wrap (Box (7 :: Int))) (Wrap (Box 7)) then 42 else 0"
+        ]) 42;
+    expectReject "deriving via on outermost type synonym overlaps ordinary newtype instance" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "newtype Age = Age Int"
+        , "type AliasAge = Age"
+        , "class Score a where { score :: a -> Int }"
+        , "instance Score Int where { score x = x }"
+        , "instance Score Age where { score (Age x) = x }"
+        , "deriving via Int instance Score AliasAge"
+        , "main = 1"
+        ]) "Inference" "overlapping instances for Bad.Score";
+    expectReject "deriving via under UndecidableInstances cannot hide a bare variable via outermost synonym" ImplicitPrelude M.empty
+      (unlines
+        [ "{-# LANGUAGE UndecidableInstances #-}"
+        , "module Bad where"
+        , "newtype Wrap a = Wrap a"
+        , "type Id a = a"
+        , "class Tag a where { tag :: a -> Int }"
+        , "instance Tag (Wrap a) where { tag _ = 42 }"
+        , "deriving via (Wrap a) instance Tag (Id a)"
+        , "main = 1"
+        ]) "ModuleResolution" "instance head must start with a named type constructor";
+    expectReject "deriving via rejects via variable erased by outermost synonym head" ImplicitPrelude M.empty
+      (unlines
+        [ "module Bad where"
+        , "newtype Age = Age Int"
+        , "type Keep a b = Age"
+        , "class Tag a where { tag :: a -> Int }"
+        , "deriving via b instance Tag (Keep a b)"
+        , "main = 1"
+        ]) "ModuleResolution" "unbound type variable in deriving via"
   };
 
   quantifiedTraversalChecks :: IO ();

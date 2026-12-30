@@ -890,7 +890,16 @@ data Wrap (f :: * -> *) a = Wrap (f a)
 remain unsupported.
 
 In `mlf-haskell-v1`, `type Pair a = (a, a)` names an existing type. Supply
-all parameters when using a synonym. Cyclic synonyms are rejected.
+all parameters when using a synonym. Cyclic synonyms are rejected. A synonym
+may appear at the outermost position of an instance or `deriving via` argument.
+For example, `type App = IO` allows `instance MonadError IOException App`,
+whereas `type AppIO a = IO a` requires an argument even in an instance head.
+`TypeSynonymInstances` is accepted as an optional `LANGUAGE` pragma in this
+profile. `shared-haskell-v1` rejects outermost synonyms in instance heads.
+
+Expansion is syntactic in all type positions. The compiler checks kinds after
+expansion, so it does not separately check explicit synonym parameter kinds or
+the kinds of discarded arguments.
 A `newtype` defines a distinct type with exactly one constructor and one
 field, as in `newtype Age = Age { unAge :: Int } deriving Eq`. Only `data`
 fields can carry a strictness mark, as in `data P a b = P !a b`.
@@ -1097,8 +1106,15 @@ in roundTrip (Just 42)
 The result is `Maybe Int`. [`monad-maybe.emlf`](../examples/monad-maybe.emlf)
 contains the full `Functor` → `Applicative` → `Monad` superclass hierarchy,
 including a generic function that uses `pure` from an inherited constraint.
-Method type variables other than the class parameters are implicitly
-universally quantified at kind `*`; explicit `forall` is also accepted.
+The compiler infers kinds for implicitly quantified method variables,
+including the higher-kinded `m` in `lift :: Monad m => m a -> t m a`.
+A method can also use an explicit `forall`. Write ordinary method constraints
+after the quantifiers and before the body type. For example, in a class
+`C p`, a method `f :: forall a. D a => p -> a -> Int` gets its `D a`
+dictionary at each call. An instance can inherit or override a default for
+`f` even when the instance head is a type synonym. The explicit `a` scopes
+over the default equation. An implicit or synonym-introduced quantifier
+does not bring its spelling into that equation.
 
 Use `C a b => ...` or `(C a b, D b) => ...` after a signature's quantifiers.
 In constraints and instance heads, parenthesize each argument that contains
@@ -1118,12 +1134,26 @@ instance Inspect a => Inspect (List a) where { ... };
 ```
 
 See the complete recursive example in
-[`contextual-instance.emlf`](../examples/contextual-instance.emlf). Context
-predicates must be structurally smaller than the instance head and use only
-its variables, counting all arguments together. Single-parameter instance
-heads start with a named type constructor; multiparameter heads also allow
-variable arguments, including repeated variables such as `Convert a a`. Overlapping
-instances, cyclic superclass hierarchies, missing required methods, extra
+[`contextual-instance.emlf`](../examples/contextual-instance.emlf). By default,
+each context predicate must be smaller than the head and use each variable
+at most as often as the head does, counting all arguments together.
+A single-parameter instance head must start with a named type constructor
+or an arrow. Multiparameter heads also allow variable arguments, including
+repeated variables such as `Convert a a`. Instance heads must be monotypes.
+
+The resolver expands synonyms in heads, contexts, superclasses and method
+signatures before inference. Termination, coverage, consistency and overlap
+checks therefore see the expanded types. For example, `instance Tag (Pair Int)`
+and `instance Tag (Int, Int)` overlap even across modules or crates.
+In `mlf-haskell-v1`, local signatures in an instance method share the
+explicit instance binders and the free variables of the expanded head and
+context. For example, if `type Keep a b = [a]`, the head `D (Keep a b)`
+alone does not bind `b`. A context `C a (Id b)` with `type Id b = b`
+retains `b` when `C` has the dependency `a -> b` and
+`UndecidableInstances` permits the context. Replacing `Id` with
+`type Drop b = Int` removes `b` from that context too.
+
+Overlapping instances, cyclic superclass hierarchies, missing required methods, extra
 methods, ill-kinded applications, and unresolved dictionaries are rejected.
 Declaration order does not affect instance selection. Class methods share a
 global namespace. Ordinary local bindings may shadow them.
@@ -1155,11 +1185,22 @@ Instance selection checks the whole argument list. In the declaration above,
 dependency on the input, `convert 42` leaves its output type undetermined.
 Supply a result annotation or a qualified signature.
 
-Declaring `class Convert a b | a -> b` makes the input determine the output.
-The two instances would then conflict. Each method must mention or determine
-all class parameters. A quantified superclass supplies a rule for dictionary
-search. Its bound variables do not introduce dependency equations in the
-enclosing scope.
+In `mlf-haskell-v1`, declaring `class Convert a b | a -> b` makes the input
+determine the output. With the `Convert Int Bool` instance, `convert 42` then
+infers `Bool`, and adding `Convert Int Int` would violate this dependency.
+Each method must mention or determine all class parameters through the class
+dependencies. By default, every variable in a determined argument of an
+instance must occur in the determining arguments. A quantified superclass
+supplies a rule for dictionary search. Its bound variables do not introduce
+dependency equations in the enclosing scope.
+
+`{-# LANGUAGE UndecidableInstances #-}` applies only to instances declared
+in that module. It relaxes the size and occurrence tests and lets dependencies
+in the context establish coverage. Context-only variables must still be
+determined by the head. The pragma permits a directly written variable head
+such as `instance C a`. A synonym in the sole argument of a class must still
+expand to a constructor or arrow, so `type Id a = a` cannot hide that variable
+in `instance C (Id a)`. Consistency and overlap checks always apply.
 
 [`multiparameter.emlf`](../examples/multiparameter.emlf) also demonstrates a
 recursive instance with a multiparameter constraint.
