@@ -167,6 +167,7 @@ def main():
               regular(source / 'host/ghc/cbits/host.c'),
               regular(source / 'runtime/mlf_process_supervisor.c'),
               regular(source / 'runtime/mlf_byte_file.h'),
+              regular(source / 'runtime/mlf_gpu_metal.h'),
               python]
     if sibling_plan != scheduler and sibling_plan.exists():
         inputs.append(regular(sibling_plan))

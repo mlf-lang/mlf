@@ -80,14 +80,20 @@ static int valid_utf8(const unsigned char *bytes, size_t length) {
 static SRWLOCK byte_lock = SRWLOCK_INIT;
 #define MLF_BYTE_LOCK() AcquireSRWLockExclusive(&byte_lock)
 #define MLF_BYTE_UNLOCK() ReleaseSRWLockExclusive(&byte_lock)
+#define MLF_GPU_LOCK() AcquireSRWLockExclusive(&byte_lock)
+#define MLF_GPU_UNLOCK() ReleaseSRWLockExclusive(&byte_lock)
 #else
 #include <pthread.h>
 static pthread_mutex_t byte_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MLF_BYTE_LOCK() do { if (pthread_mutex_lock(&byte_lock)) abort(); } while (0)
 #define MLF_BYTE_UNLOCK() do { if (pthread_mutex_unlock(&byte_lock)) abort(); } while (0)
+#define MLF_GPU_LOCK() do { if (pthread_mutex_lock(&byte_lock)) abort(); } while (0)
+#define MLF_GPU_UNLOCK() do { if (pthread_mutex_unlock(&byte_lock)) abort(); } while (0)
 #endif
 #define MLF_BYTE_API /* External linkage only in the private GHC adapter. */
 #include "mlf_byte_file.h"
+#define MLF_GPU_API /* External linkage only in the private GHC adapter. */
+#include "mlf_gpu_metal.h"
 
 /* The Text owner checks the backing array size before the unsafe call.
  * Reuse append's bounds check and avoid pointer arithmetic on empty text. */
@@ -241,7 +247,7 @@ int mlf_ghc_host(int operation,const char *a,size_t na,const char *b,size_t nb,
   else *result=value->as.integer;
   free(value); return 0;
 }
-void mlf_ghc_shutdown(void) { mlf_bytes_cleanup(); mlf_process_shutdown();mlf_process_binding_clear(); }
+void mlf_ghc_shutdown(void) { mlf_gpu_cleanup(); mlf_bytes_cleanup(); mlf_process_shutdown();mlf_process_binding_clear(); }
 /* The native contract uses the initial C locale and snprintf binary64 rounding. */
 int mlf_ghc_format(int places,double n,char *buffer) {
   return snprintf(buffer,384,"%.*f",places,n);

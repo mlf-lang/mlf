@@ -28,8 +28,8 @@ SCHEMAS['Bool'] = {6: (), 7: ()}
 def frozen(value):
     return tuple(frozen(x) for x in value) if isinstance(value,(list,tuple)) else value
 
-def validate_type(document, root, family, *, primitive_max=157):
-    require(primitive_max in (131, 137, 157), 'supported primitive declaration domain')
+def validate_type(document, root, family, *, primitive_max=169):
+    require(primitive_max in (131, 137, 157, 169), 'supported primitive declaration domain')
     # The same predicate node may appear both in lossless source syntax
     # and in an interface. Admission depends on the path to the node.
     pending, seen = [(root,frozen(family),False)], set()

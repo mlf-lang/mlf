@@ -149,11 +149,11 @@ module Main where {
             _ -> False
           };
           bs = S.map entry P.allPrimitives };
-    (bytes,_) <- XT.encode budget (XLetRec bs (XVarTerm (XName 157 "last"))) >>= right;
+    (bytes,_) <- XT.encode budget (XLetRec bs (XVarTerm (XName 169 "last"))) >>= right;
     (term,_) <- XT.decode budget bytes >>= right;
     require "primitive and multibyte local slots" (case term of {
       XLetRec rs (XVarTerm (XName i s)) ->
-        i == 157 && s == "last" && S.length rs == 158 && S.eqList check bs rs;
+        i == 169 && s == "last" && S.length rs == 170 && S.eqList check bs rs;
       _ -> False
     })
   };

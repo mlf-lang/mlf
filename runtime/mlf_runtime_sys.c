@@ -43,6 +43,7 @@ static inline void push(Stack *stack, MlfValue *item) { mlf_rt_stack_push(stack,
 #endif
 
 #include "mlf_byte_file.h"
+#include "mlf_gpu_metal.h"
 static MlfValue *byte_array_crc32(MlfValue *bytes, MlfValue *zero_start, MlfValue *zero_count) {
     MlfObj *b = expect(bytes, BYTE_ARRAY);
     size_t length = b->as.byte_array.length;
@@ -258,6 +259,7 @@ static MlfCompletionStatus async_subscription_status(MlfValue *entry) {
 }
 
 void mlf_sys_cleanup(void) {
+    mlf_gpu_cleanup();
     mlf_bytes_cleanup();
     mlf_process_shutdown();
     mlf_process_binding_clear();
@@ -432,11 +434,12 @@ MlfValue *mlf_sys_run_crc32(MlfObj *operation) {
 /* Only the operands in r[] cross a force/allocation. Take raw borrows after
  * the last force and finish with them before allocating the IO result. */
 MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *c) {
-    MlfValue *r[6] = {a, b, c, NULL, NULL, NULL};
+    MlfValue *r[8] = {a, b, c, NULL, NULL, NULL, NULL, NULL};
     MlfRoots frame;
-    mlf_roots_enter(&frame, 6, r);
+    mlf_roots_enter(&frame, 8, r);
     const char *error = "";
-    int64_t h, x, y, out = 0, size = 0;
+    int64_t h, x, y, out = 0, size = 0, img_w = 0, img_h = 0;
+    double gpu_ms = 0.0;
     unsigned char *owned = NULL;
     size_t length = 0;
     char hex[65];
@@ -534,6 +537,75 @@ MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *
         r[4] = NULL;
         break;
     }
+    case GPU_DEVICE_NEW_OR_ERROR:
+        x = unbox_integer(r[0]);
+        error = mlf_gpu_device_new(x, &out);
+        r[4] = mlf_box_int64(out);
+        break;
+    case GPU_BUFFER_OR_ERROR: {
+        h = unbox_integer(mlf_field(r[0], 0));
+        x = unbox_integer(mlf_field(r[0], 1));
+        r[3] = expect_value(mlf_field(r[1], 0), BYTE_ARRAY);
+        y = unbox_integer(mlf_field(r[1], 1));
+        int64_t blen = unbox_integer(r[2]);
+        MlfObj *arr = mlf_untag(r[3]);
+        error = mlf_gpu_buffer(h, x, arr->as.byte_array.cells, arr->as.byte_array.length, y, blen, &out);
+        r[4] = mlf_box_int64(out);
+        break;
+    }
+    case GPU_TEXTURE_OR_ERROR: {
+        h = unbox_integer(mlf_field(r[0], 0));
+        int64_t slot = unbox_integer(mlf_field(r[0], 1));
+        r[6] = mlf_field(r[1], 0);
+        int64_t tw = unbox_integer(mlf_field(r[6], 0));
+        int64_t th = unbox_integer(mlf_field(r[6], 1));
+        r[6] = mlf_field(r[1], 1);
+        int64_t td = unbox_integer(mlf_field(r[6], 0));
+        int64_t tfmt = unbox_integer(mlf_field(r[6], 1));
+        r[3] = expect_value(mlf_field(r[2], 0), BYTE_ARRAY);
+        int64_t toff = unbox_integer(mlf_field(r[2], 1));
+        MlfObj *arr = mlf_untag(r[3]);
+        error = mlf_gpu_texture(h, slot, tw, th, td, tfmt,
+                                arr->as.byte_array.cells, arr->as.byte_array.length, toff, &out);
+        r[4] = mlf_box_int64(out);
+        break;
+    }
+    case GPU_PIPELINE_OR_ERROR: {
+        h = unbox_integer(r[0]);
+        r[1] = expect_value(r[1], STRING);
+        r[2] = expect_value(r[2], STRING);
+        MlfObj *msl = mlf_untag(r[1]), *ent = mlf_untag(r[2]);
+        error = mlf_gpu_pipeline(h, msl->as.string.bytes, msl->as.string.length,
+                                 ent->as.string.bytes, ent->as.string.length, &out);
+        r[4] = mlf_box_int64(out);
+        break;
+    }
+    case GPU_SUBMIT_GRAPH_OR_ERROR: {
+        h = unbox_integer(r[0]);
+        r[1] = expect_value(r[1], BYTE_ARRAY);
+        x = unbox_integer(r[2]);
+        MlfObj *arr = mlf_untag(r[1]);
+        error = mlf_gpu_submit_graph(h, arr->as.byte_array.cells, arr->as.byte_array.length, x, &gpu_ms);
+        r[4] = mlf_double(gpu_ms);
+        break;
+    }
+    case GPU_RELEASE_OR_ERROR:
+        h = unbox_integer(r[0]);
+        x = unbox_integer(r[1]);
+        error = mlf_gpu_release(h, x);
+        break;
+    case DECODE_IMAGE_RGBA_OR_ERROR: {
+        r[3] = expect_value(mlf_field(r[0], 0), BYTE_ARRAY);
+        r[6] = mlf_field(r[0], 1);
+        x = unbox_integer(mlf_field(r[6], 0));
+        y = unbox_integer(mlf_field(r[6], 1));
+        int64_t tfmt = unbox_integer(r[1]);
+        MlfObj *arr = mlf_untag(r[3]);
+        error = mlf_gpu_decode_image_rgba(
+            arr->as.byte_array.cells, arr->as.byte_array.length, x, y, tfmt,
+            &img_w, &img_h, &owned, &length);
+        break;
+    }
     default: fail("invalid byte IO operation");
     }
 
@@ -546,6 +618,19 @@ MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *
         obj = mlf_untag(r[4]);
         obj->as.byte_array.cells = cells;
         obj->as.byte_array.length = length;
+    } else if (p == DECODE_IMAGE_RGBA_OR_ERROR) {
+        r[3] = mlf_tag_whnf(value(BYTE_ARRAY));
+        unsigned char *cells = allocate_raw_uninit(length ? length : 1);
+        if (length && owned) memcpy(cells, owned, length);
+        else cells[0] = 0;
+        free(owned);
+        obj = mlf_untag(r[3]);
+        obj->as.byte_array.cells = cells;
+        obj->as.byte_array.length = length;
+        r[6] = mlf_box_int64(img_w);
+        r[7] = mlf_box_int64(img_h);
+        r[6] = mlf_constructor2(4, r[6], r[7]);
+        r[4] = mlf_constructor2(4, r[6], r[3]);
     }
     MlfValue *result;
     if (p == SHA256_ABORT || p == BYTE_BUF_ABORT ||
@@ -561,7 +646,8 @@ MlfValue *mlf_sys_exec_byte_op(Primitive p, MlfValue *a, MlfValue *b, MlfValue *
 
 int mlf_sys_run_action(MlfObj *operation, MlfValue **out_result) {
     Primitive p = operation->tag == IO_ACTION3 ? (Primitive)operation->aux : operation->as.action.operation;
-    if (p >= OPEN_BYTE_READER_OR_ERROR && p <= COPY_BYTE_ARRAY_SLICE_OR_ERROR) {
+    if ((p >= OPEN_BYTE_READER_OR_ERROR && p <= COPY_BYTE_ARRAY_SLICE_OR_ERROR) ||
+        (p >= GPU_DEVICE_NEW_OR_ERROR && p <= DECODE_IMAGE_RGBA_OR_ERROR)) {
         if (operation->tag == IO_ACTION3)
             *out_result = mlf_sys_exec_byte_op(p, operation->as.array_write.array,
                                                operation->as.array_write.index, operation->as.array_write.entry);

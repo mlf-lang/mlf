@@ -105,7 +105,7 @@ metadataCases =
    ("name lookup", case Metadata.lookupTargetPrimitive (B.literal "concatStringList") of
       T.Just T.PConcatStringList -> True
       _ -> False),
-   ("append-only opcode inventory", map Metadata.primitiveCode Metadata.allPrimitives == [0..157])]
+   ("append-only opcode inventory", map Metadata.primitiveCode Metadata.allPrimitives == [0..169])]
 
 -- The interpreter's RString constructor can be WHNF while its payload is
 -- bottom. Source panic alone exercises Either failure and misses this case.

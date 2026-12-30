@@ -40,6 +40,7 @@
       "Bootstrap.Native.KernelIR": "Bootstrap/Native/KernelIR.hs",
       "Bootstrap.NCG.Metal": "Bootstrap/NCG/Metal.hs",
       "Bootstrap.Native.ShaderDSL": "Bootstrap/Native/ShaderDSL.hs",
+      "MLF.GPU.RenderGraph": "MLF/GPU/RenderGraph.hs",
       "Bootstrap.Native.Static": "Bootstrap/Native/Static.hs",
       "Bootstrap.NCG.Arm64.Alloc": "Bootstrap/NCG/Arm64/Alloc.hs",
       "Bootstrap.NCG.Arm64.Frame": "Bootstrap/NCG/Arm64/Frame.hs",

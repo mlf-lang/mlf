@@ -17,7 +17,9 @@ import qualified Bootstrap.Types as T
 import Control.Monad (unless)
 import Data.List (isInfixOf)
 import Data.String (fromString)
+import qualified MLF.GPU.RenderGraph as RG
 import qualified MLF.Host.Base as H
+import qualified MLF.Primitive as Prim
 import System.Environment (getArgs)
 
 checked :: T.Either H.String a -> IO a
@@ -259,11 +261,11 @@ buildFra192ShaderDslWithBudget budget =
     fresnelRim <-
       DSL.fn2 "fresnel_rim" ("nrm", "view_dir") $ \nrm viewDir -> do
         ndotv <- DSL.letNamed "ndotv" (DSL.gclamp (DSL.gdot nrm viewDir) (DSL.f32 0.0) (DSL.f32 1.0))
-        oneMinus <- DSL.let_ (DSL.f32 1.0 DSL..- ndotv)
+        oneMinus <- DSL.let_ (DSL.gsub (DSL.f32 1.0) ndotv)
         -- Duplicate pure expression inside basic block: CSE collapses this automatically.
-        dupA <- DSL.let_ (oneMinus DSL..* oneMinus)
-        dupB <- DSL.let_ (oneMinus DSL..* oneMinus)
-        pure (dupA DSL..* dupB)
+        dupA <- DSL.let_ (DSL.gmul oneMinus oneMinus)
+        dupB <- DSL.let_ (DSL.gmul oneMinus oneMinus)
+        pure (DSL.gmul dupA dupB)
     DSL.kernel "fra192_dsl_pathtrace" $ do
       motionScene <- DSL.bindMotionAccel "motion_scene" 0
       staticShadow <- DSL.bindStaticAccel "static_shadow" 1
@@ -276,12 +278,12 @@ buildFra192ShaderDslWithBudget budget =
       DSL.onGrid $ \gid -> do
         px <- DSL.letNamed "px" (DSL.u32ToF32 (DSL.ux gid))
         py <- DSL.letNamed "py" (DSL.u32ToF32 (DSL.uy gid))
-        rayO <- DSL.varNamed "ray_o" (DSL.vec3 (px DSL..* DSL.f32 0.01) (py DSL..* DSL.f32 0.01) (DSL.f32 4.0))
+        rayO <- DSL.varNamed "ray_o" (DSL.vec3 (DSL.gmul px (DSL.f32 0.01)) (DSL.gmul py (DSL.f32 0.01)) (DSL.f32 4.0))
         rayD <- DSL.letNamed "ray_d" (DSL.gnorm (DSL.vec3 (DSL.f32 0.0) (DSL.f32 0.0) (DSL.f32 (-1.0))))
         thru <- DSL.varNamed "thru" (DSL.hvec3 (DSL.f32 1.0) (DSL.f32 1.0) (DSL.f32 1.0))
         accum <- DSL.varNamed "accum" (DSL.vec3Splat 0.0)
         DSL.for_ (DSL.i32 0) (DSL.i32 4) $ \bounce -> do
-          shutterT <- DSL.letNamed "shutter_t" (DSL.gclamp (DSL.i32ToF32 bounce DSL..* DSL.f32 0.25) (DSL.f32 0.0) (DSL.f32 1.0))
+          shutterT <- DSL.letNamed "shutter_t" (DSL.gclamp (DSL.gmul (DSL.i32ToF32 bounce) (DSL.f32 0.25)) (DSL.f32 0.0) (DSL.f32 1.0))
           hit <- DSL.traceMotion motionScene (DSL.readVar rayO) rayD (DSL.f32 0.002) (DSL.f32 1000.0) shutterT
           DSL.if_
             (DSL.gnot (DSL.hitOk hit))
@@ -290,11 +292,11 @@ buildFra192ShaderDslWithBudget budget =
                 -- Scoped shading block: temporary registers die before static shadow trace!
                 shOrigin <- DSL.scoped $ do
                   prim <- DSL.let_ (DSL.hitPrim hit)
-                  hitP <- DSL.let_ (DSL.readVar rayO DSL..+ (rayD DSL.*. DSL.hitT hit))
+                  hitP <- DSL.let_ (DSL.gadd (DSL.readVar rayO) (DSL.gscale rayD (DSL.hitT hit)))
                   rest <- DSL.let_ (DSL.vxyz (DSL.loadBuf triRest prim))
                   nrm <- DSL.let_ (DSL.vxyz (DSL.loadBuf triNrm prim))
                   texAlb <- DSL.let_ (DSL.vxyz (DSL.sample2D atlasDiff (DSL.hitBary hit)))
-                  along <- DSL.let_ (DSL.gclamp (DSL.vx rest DSL..* DSL.f32 0.05 DSL..+ DSL.f32 0.5) (DSL.f32 0.0) (DSL.f32 1.0))
+                  along <- DSL.let_ (DSL.gclamp (DSL.gadd (DSL.gmul (DSL.vx rest) (DSL.f32 0.05)) (DSL.f32 0.5)) (DSL.f32 0.0) (DSL.f32 1.0))
                   th <- DSL.let_ (DSL.sample1D thermal0 along)
                   bd <- DSL.let_ (DSL.sample1D bounds0 along)
                   lightDir <- DSL.let_ (DSL.vec3 (DSL.f32 0.577) (DSL.f32 0.577) (DSL.f32 0.577))
@@ -302,18 +304,18 @@ buildFra192ShaderDslWithBudget budget =
                   rim <- DSL.let_ (DSL.call2 fresnelRim nrm (DSL.gneg rayD))
                   surfRgb <-
                     DSL.ifVal
-                      (DSL.vw shaded DSL..< DSL.f32 0.5)
+                      (DSL.glt (DSL.vw shaded) (DSL.f32 0.5))
                       (pure (DSL.vec3Splat 0.0))
-                      (pure ((DSL.vxyz shaded DSL..+ (texAlb DSL.*. rim))))
+                      (pure (DSL.gadd (DSL.vxyz shaded) (DSL.gscale texAlb rim)))
                   DSL.if_
-                    (DSL.vw shaded DSL..< DSL.f32 0.5)
-                    (rayO DSL..= (hitP DSL..+ (rayD DSL.*. DSL.f32 0.005)))
+                    (DSL.glt (DSL.vw shaded) (DSL.f32 0.5))
+                    (DSL.setVar rayO (DSL.gadd hitP (DSL.gscale rayD (DSL.f32 0.005))))
                     ( do
-                        accum DSL..= (DSL.readVar accum DSL..+ (DSL.fromHalf3 (DSL.readVar thru) DSL..* surfRgb))
-                        thru DSL..= DSL.toHalf3 (DSL.fromHalf3 (DSL.readVar thru) DSL.*. DSL.f32 0.65)
-                        rayO DSL..= (hitP DSL..+ (nrm DSL.*. DSL.f32 0.003))
+                        DSL.setVar accum (DSL.gadd (DSL.readVar accum) (DSL.gmul (DSL.fromHalf3 (DSL.readVar thru)) surfRgb))
+                        DSL.setVar thru (DSL.toHalf3 (DSL.gscale (DSL.fromHalf3 (DSL.readVar thru)) (DSL.f32 0.65)))
+                        DSL.setVar rayO (DSL.gadd hitP (DSL.gscale nrm (DSL.f32 0.003)))
                     )
-                  pure (hitP DSL..+ (lightDir DSL.*. DSL.f32 0.01))
+                  pure (DSL.gadd hitP (DSL.gscale lightDir (DSL.f32 0.01)))
                 shHit <-
                   DSL.traceStatic
                     staticShadow
@@ -322,9 +324,9 @@ buildFra192ShaderDslWithBudget budget =
                     (DSL.f32 0.002)
                     (DSL.f32 500.0)
                 DSL.when_ (DSL.hitOk shHit) $ do
-                  accum DSL..= (DSL.readVar accum DSL.*. DSL.f32 0.85)
+                  DSL.setVar accum (DSL.gscale (DSL.readVar accum) (DSL.f32 0.85))
             )
-        idx <- DSL.let_ ((DSL.uy gid DSL..* DSL.u32 64) DSL..+ DSL.ux gid)
+        idx <- DSL.let_ (DSL.gadd (DSL.gmul (DSL.uy gid) (DSL.u32 64)) (DSL.ux gid))
         rgb <- DSL.let_ (DSL.readVar accum)
         DSL.storeBuf outRgba idx (DSL.vec4 (DSL.vx rgb) (DSL.vy rgb) (DSL.vz rgb) (DSL.f32 1.0))
 
@@ -476,7 +478,7 @@ run = do
             p <- DSL.let_ (DSL.vec3 (DSL.u32ToF32 (DSL.ux gid)) (DSL.u32ToF32 (DSL.uy gid)) (DSL.f32 0.5))
             g1 <- DSL.fbm3GradM p 5 0.66 0.42
             g2 <- DSL.fbm3GradM p 5 0.66 0.42
-            DSL.storeBuf outBuf (DSL.ux gid) (g1 DSL..+ g2)
+            DSL.storeBuf outBuf (DSL.ux gid) (DSL.gadd g1 g2)
   let cseFbmCount = fromIntegral (statsFbmGradCount (DSL.compiledStats cseWithinBlock)) :: Int
   check ("expected CSE to collapse duplicate fbm3GradM to 1 call, got " ++ show cseFbmCount) (cseFbmCount == 1)
 
@@ -494,6 +496,62 @@ run = do
             DSL.storeBuf outBuf (DSL.ux gid) gAfter
   let barrierFbmCount = fromIntegral (statsFbmGradCount (DSL.compiledStats cseAcrossBarrier)) :: Int
   check ("expected trace barrier to prevent hoisting/reusing FBM across KTraceRay (2), got " ++ show barrierFbmCount) (barrierFbmCount == 2)
+
+  -- 7. M1 extensions: 1D grid skinning, 3D LUT texture sampling, occluded shadow ray,
+  --    packed_float3 / uchar stores, scientific-notation float literals, math primitives & RenderGraph wire encoding
+  let sin1 = Prim.sinDouble 0.5
+      cos1 = Prim.cosDouble 0.5
+      unitCircle = sin1 * sin1 + cos1 * cos1
+      atan1 = Prim.atan2Double 1.0 1.0
+      exp0 = Prim.expDouble 0.0
+  check "sin^2 + cos^2 == 1" (abs (unitCircle - 1.0) < 1.0e-12)
+  check "atan2(1,1) == pi/4" (abs (atan1 - 0.7853981633974483) < 1.0e-12)
+  check "exp(0) == 1" (abs (exp0 - 1.0) < 1.0e-12)
+
+  m1Compiled <-
+    checked $
+      DSL.compileShader $ do
+        DSL.kernel "m1_skin_and_agx" $ do
+          shadowAccel <- DSL.bindStaticAccel "shadow_as" 0
+          inPos <- DSL.bindReadBuf "in_pos" 1
+          outPos3 <- DSL.bindWriteBuf "out_pos3" 2
+          outRgb24 <- DSL.bindWriteBuf "out_rgb24" 3
+          agxLut <- DSL.bindTex3D "agx_lut" 0
+          DSL.onGrid1D $ \cid -> do
+            p4 <- DSL.let_ (DSL.loadBuf inPos cid)
+            p <- DSL.let_ (DSL.vxyz p4)
+            occ <- DSL.traceOccluded shadowAccel p (DSL.vec3 (DSL.f32 0.0) (DSL.f32 1.0) (DSL.f32 0.0)) (DSL.f32 0.000244140625) (DSL.f32 100.0)
+            sh <- DSL.let_ (DSL.select occ (DSL.f32 0.25) (DSL.f32 1.0))
+            uvw <- DSL.let_ (DSL.gclamp (DSL.gscale (DSL.vec3 sh sh sh) (DSL.glog2 (DSL.f32 2.0))) (DSL.vec3Splat 0.0) (DSL.vec3Splat 1.0))
+            lutRgb <- DSL.let_ (DSL.vxyz (DSL.sample3D agxLut uvw))
+            q <- DSL.let_ (DSL.f32ToU32 (DSL.ground (DSL.gmul (DSL.vx lutRgb) (DSL.f32 255.0))))
+            DSL.storeBuf outPos3 cid (DSL.packVec3 p)
+            DSL.storeBuf outRgb24 (DSL.gbitAnd cid (DSL.u32 255)) (DSL.u32ToU8 q)
+  let m1Src = H.unpack (DSL.compiledSource m1Compiled)
+  check "M1 MSL emits texture3d binding" ("texture3d<float, access::sample> agx_lut" `isInfixOf` m1Src)
+  check "M1 MSL emits mlf_sample_3d helper" ("mlf_sample_3d(" `isInfixOf` m1Src)
+  check "M1 MSL emits mlf_trace_occluded helper" ("mlf_trace_occluded(" `isInfixOf` m1Src)
+  check "M1 MSL emits packed_float3 buffer" ("device packed_float3 *out_pos3" `isInfixOf` m1Src)
+  check "M1 MSL emits uchar buffer" ("device uchar *out_rgb24" `isInfixOf` m1Src)
+  check "M1 MSL preserves small float precision in scientific notation" ("2.44140625e-4f" `isInfixOf` m1Src)
+
+  let (_, rgCmds) =
+        RG.runGraphM
+          ( do
+              RG.cmdBuildStaticBlas (RG.GpuBlas 1) (RG.GpuBuf 2 96) 0 12 8
+              RG.cmdOidnDenoise 64 64 (RG.GpuBuf 3 65536) (RG.GpuBuf 4 65536) (RG.GpuBuf 5 65536) (RG.GpuBuf 6 65536)
+          )
+  rgEnc <- RG.encodeRenderGraph rgCmds
+  rgBytes <- checked rgEnc
+  rgLen <- Prim.lengthByteArray rgBytes
+  b0 <- Prim.readByteArray rgBytes 0
+  b1 <- Prim.readByteArray rgBytes 1
+  b2 <- Prim.readByteArray rgBytes 2
+  b3 <- Prim.readByteArray rgBytes 3
+  nCmd0 <- Prim.readByteArray rgBytes 4
+  check "RenderGraph magic 'MFGP'" ([b0, b1, b2, b3] == [0x4D, 0x46, 0x47, 0x50])
+  check ("RenderGraph command count == 2, got " ++ show nCmd0) (nCmd0 == 2)
+  check ("RenderGraph encoded byte length == 60, got " ++ show rgLen) (rgLen == 60)
 
 main :: IO ()
 main = do

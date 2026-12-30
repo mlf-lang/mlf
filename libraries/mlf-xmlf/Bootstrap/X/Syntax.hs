@@ -163,6 +163,10 @@ primitiveReturnRep p =
     PMulDouble -> IR.RepDouble
     PDivDouble -> IR.RepDouble
     PSqrtDouble -> IR.RepDouble
+    PSinDouble -> IR.RepDouble
+    PCosDouble -> IR.RepDouble
+    PAtan2Double -> IR.RepDouble
+    PExpDouble -> IR.RepDouble
     PIntToDouble -> IR.RepDouble
     PReadDouble -> IR.RepDouble
     PDoubleFromBits -> IR.RepDouble

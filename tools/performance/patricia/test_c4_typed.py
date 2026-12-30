@@ -98,7 +98,7 @@ class TypedControls(unittest.TestCase):
         prim = lambda i: terms.HEADER + bytes([81, 0]) + pairs.var(i) + bytes([0])
         self.assertEqual(typed.linked(prim(131))[1], 81)
         table = comparison.CURRENT_DEPENDENCY_PRIMITIVES
-        self.assertEqual(set(table), set(range(132, 158)))
+        self.assertEqual(set(table), set(range(132, 170)))
         for n, identity in table.items():
             raw = prerequisite(n, identity)
             pair.compare_dependency(raw, expected=bytes(bytearray(raw)))
@@ -111,7 +111,7 @@ class TypedControls(unittest.TestCase):
                           prerequisite(131, identity), prerequisite(n, identity, role=180)):
                 with self.assertRaises(typed.Invalid):
                     pair.compare_dependency(wrong, expected=wrong)
-        bad = prerequisite(158, ('Prelude', 'unreviewed'))
+        bad = prerequisite(170, ('Prelude', 'unreviewed'))
         with self.assertRaises(typed.Invalid):
             pair.compare_dependency(bad, expected=bad)
 

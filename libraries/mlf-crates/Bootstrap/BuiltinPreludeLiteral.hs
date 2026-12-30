@@ -282,6 +282,18 @@ primitive value = case value of
   PByteBufAbort -> "PByteBufAbort"
   PWriteByteBufOrError -> "PWriteByteBufOrError"
   PCopyByteArraySliceOrError -> "PCopyByteArraySliceOrError"
+  PSinDouble -> "PSinDouble"
+  PCosDouble -> "PCosDouble"
+  PAtan2Double -> "PAtan2Double"
+  PExpDouble -> "PExpDouble"
+  PGpuQuote -> "PGpuQuote"
+  PGpuDeviceNewOrError -> "PGpuDeviceNewOrError"
+  PGpuBufferOrError -> "PGpuBufferOrError"
+  PGpuTextureOrError -> "PGpuTextureOrError"
+  PGpuPipelineOrError -> "PGpuPipelineOrError"
+  PGpuSubmitGraphOrError -> "PGpuSubmitGraphOrError"
+  PGpuReleaseOrError -> "PGpuReleaseOrError"
+  PDecodeImageRgbaOrError -> "PDecodeImageRgbaOrError"
 
 sourceType :: SType -> String
 sourceType value = case value of

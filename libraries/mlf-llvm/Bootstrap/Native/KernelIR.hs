@@ -32,9 +32,11 @@ data KType
   | KH16
   | KI32
   | KU32
+  | KU8
   | KBool
   | KVec2
   | KVec3
+  | KPackedVec3
   | KVec4
   | KUVec2
   | KHVec3
@@ -44,6 +46,7 @@ data KType
   | KAccel
   | KMotionAccel
   | KTex2D
+  | KTex3D
 
 data KUnOp
   = KNeg
@@ -55,9 +58,18 @@ data KUnOp
   | KCos
   | KExp
   | KLog
+  | KLog2
+  | KRound
   | KNorm
   | KLen
   | KIntToF32
+  | KF32ToI32
+  | KF32ToU32
+  | KI32ToU32
+  | KU32ToI32
+  | KU32ToU8
+  | KPackVec3
+  | KUnpackVec3
   | KF32ToH16
   | KH16ToF32
   | KVec3ToHVec3
@@ -74,6 +86,13 @@ data KBinOp
   | KDot
   | KCross
   | KMod
+  | KAtan2
+  | KBitAnd
+  | KBitOr
+  | KBitXor
+  | KShl
+  | KShr
+  | KRem
   | KLt
   | KLe
   | KGt
@@ -107,9 +126,12 @@ data KExpr
   | KLoadBuf String KExpr
   | KSampleTex1D String KExpr
   | KSampleTex2D String KExpr
+  | KSampleTex3D String KExpr
   | KSampleEnv2D String KExpr
   | -- Hardware/compute ray-triangle intersection returning KHit.
     KTraceRay String KExpr KExpr KExpr KExpr
+  | -- Hardware/compute any-hit shadow occlusion query returning KBool.
+    KTraceRayOccluded String KExpr KExpr KExpr KExpr
   | -- Hardware motion-blur ray-triangle intersection at shutter time in [0, 1].
     KTraceRayMotion String KExpr KExpr KExpr KExpr KExpr
   | KCall String [KExpr]
@@ -132,6 +154,7 @@ data KBinding
   | KBindAccel String Int
   | KBindMotionAccel String Int
   | KBindTex2D String Int
+  | KBindTex3D String Int
 
 data KFunc = KFunc String [(Int, String, KType)] KType [KStmt]
 
@@ -192,9 +215,11 @@ typeCode t = case t of
   KH16 -> 2
   KI32 -> 3
   KU32 -> 4
+  KU8 -> 17
   KBool -> 5
   KVec2 -> 6
   KVec3 -> 7
+  KPackedVec3 -> 18
   KVec4 -> 8
   KUVec2 -> 15
   KHVec3 -> 9
@@ -204,6 +229,7 @@ typeCode t = case t of
   KAccel -> 13
   KMotionAccel -> 16
   KTex2D -> 14
+  KTex3D -> 19
 
 sameAddrSpace :: KAddrSpace -> KAddrSpace -> Bool
 sameAddrSpace a b = case a of
@@ -226,9 +252,11 @@ typeRegSlots t = case t of
   KH16 -> 1
   KI32 -> 1
   KU32 -> 1
+  KU8 -> 1
   KBool -> 1
   KVec2 -> 2
   KVec3 -> 3
+  KPackedVec3 -> 3
   KVec4 -> 4
   KUVec2 -> 2
   KHVec3 -> 2
@@ -238,6 +266,7 @@ typeRegSlots t = case t of
   KAccel -> 2
   KMotionAccel -> 2
   KTex2D -> 2
+  KTex3D -> 2
 
 isNumericType :: KType -> Bool
 isNumericType t = case t of
@@ -353,7 +382,7 @@ emitStmt :: KStmt -> Lower ()
 emitStmt stmt =
   Lower (\(LowerState n stmts) -> Right ((), LowerState n (stmt : stmts)))
 
-captureBlock :: Lower a -> Lower (a, [KStmt])
+captureBlock :: forall a. Lower a -> Lower (a, [KStmt])
 captureBlock action =
   Lower
     ( \(LowerState n outer) ->
@@ -602,9 +631,11 @@ defaultZeroExpr t = case t of
   KH16 -> KUnOp KF32ToH16 (KLitF32 0.0)
   KI32 -> KLitI32 0
   KU32 -> KLitU32 0
+  KU8 -> KUnOp KU32ToU8 (KLitU32 0)
   KBool -> KLitBool False
   KVec2 -> KVecCtor KVec2 [KLitF32 0.0, KLitF32 0.0]
   KVec3 -> KVecCtor KVec3 [KLitF32 0.0, KLitF32 0.0, KLitF32 0.0]
+  KPackedVec3 -> KUnOp KPackVec3 (KVecCtor KVec3 [KLitF32 0.0, KLitF32 0.0, KLitF32 0.0])
   KVec4 -> KVecCtor KVec4 [KLitF32 0.0, KLitF32 0.0, KLitF32 0.0, KLitF32 0.0]
   KHVec3 -> KUnOp KVec3ToHVec3 (KVecCtor KVec3 [KLitF32 0.0, KLitF32 0.0, KLitF32 0.0])
   KHVec4 -> KVecCtor KHVec4 [KUnOp KF32ToH16 (KLitF32 0.0)]
@@ -654,6 +685,15 @@ lowerPrimApp env p args = case args of
     PSqrtDouble -> do
       x <- lowerExpected "sqrtDouble" KF32 env a
       pureLower (KF32, KUnOp KSqrt x)
+    PSinDouble -> do
+      x <- lowerExpected "sinDouble" KF32 env a
+      pureLower (KF32, KUnOp KSin x)
+    PCosDouble -> do
+      x <- lowerExpected "cosDouble" KF32 env a
+      pureLower (KF32, KUnOp KCos x)
+    PExpDouble -> do
+      x <- lowerExpected "expDouble" KF32 env a
+      pureLower (KF32, KUnOp KExp x)
     PIntToDouble -> do
       x <- lowerExpected "intToDouble" KI32 env a
       pureLower (KF32, KUnOp KIntToF32 x)
@@ -666,6 +706,7 @@ lowerPrimApp env p args = case args of
     PSubDouble -> lowerBinPrim env KF32 KF32 KSub a b
     PMulDouble -> lowerBinPrim env KF32 KF32 KMul a b
     PDivDouble -> lowerBinPrim env KF32 KF32 KDiv a b
+    PAtan2Double -> lowerBinPrim env KF32 KF32 KAtan2 a b
     PEqDouble -> lowerBinPrim env KF32 KBool KEq a b
     PLtDouble -> lowerBinPrim env KF32 KBool KLt a b
     PAddInt -> lowerBinPrim env KI32 KI32 KAdd a b
@@ -1048,6 +1089,7 @@ verifyKernel funcSigs (KKernel _ bindings gidName stmts) =
         KBindAccel an _ -> (bufs, M.insert compareString an KAccel accels, texs)
         KBindMotionAccel an _ -> (bufs, M.insert compareString an KMotionAccel accels, texs)
         KBindTex2D tn _ -> (bufs, accels, M.insert compareString tn KTex2D texs)
+        KBindTex3D tn _ -> (bufs, accels, M.insert compareString tn KTex3D texs)
       (bufMap, accelMap, texMap) = L.foldlStrict addBind (M.empty, M.empty, M.empty) bindings
       gidParams = M.insert compareString gidName KUVec2 M.empty
       initScope = VerifyEnv IM.empty gidParams bufMap accelMap funcSigs KVoid
@@ -1225,6 +1267,13 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
       ( \ity -> case op of
           KNot -> if sameType ity KBool then Right KBool else Left "KNot expects KBool"
           KIntToF32 -> if sameType ity KI32 || sameType ity KU32 then Right KF32 else Left "KIntToF32 expects integer"
+          KF32ToI32 -> if sameType ity KF32 then Right KI32 else Left "KF32ToI32 expects KF32"
+          KF32ToU32 -> if sameType ity KF32 then Right KU32 else Left "KF32ToU32 expects KF32"
+          KI32ToU32 -> if sameType ity KI32 then Right KU32 else Left "KI32ToU32 expects KI32"
+          KU32ToI32 -> if sameType ity KU32 then Right KI32 else Left "KU32ToI32 expects KU32"
+          KU32ToU8 -> if sameType ity KU32 || sameType ity KI32 then Right KU8 else Left "KU32ToU8 expects integer"
+          KPackVec3 -> if sameType ity KVec3 then Right KPackedVec3 else Left "KPackVec3 expects KVec3"
+          KUnpackVec3 -> if sameType ity KPackedVec3 then Right KVec3 else Left "KUnpackVec3 expects KPackedVec3"
           KF32ToH16 -> if sameType ity KF32 then Right KH16 else Left "KF32ToH16 expects KF32"
           KH16ToF32 -> if sameType ity KH16 then Right KF32 else Left "KH16ToF32 expects KH16"
           KVec3ToHVec3 -> if sameType ity KVec3 then Right KHVec3 else Left "KVec3ToHVec3 expects KVec3"
@@ -1262,6 +1311,16 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
                 KGe -> checkCmp ta tb
                 KEq -> checkCmp ta tb
                 KNe -> checkCmp ta tb
+                KBitAnd -> checkIntOp ta tb
+                KBitOr -> checkIntOp ta tb
+                KBitXor -> checkIntOp ta tb
+                KShl -> checkIntOp ta tb
+                KShr -> checkIntOp ta tb
+                KRem -> checkIntOp ta tb
+                KAtan2 ->
+                  if sameType ta KF32 && sameType tb KF32
+                    then Right KF32
+                    else Left "KAtan2 requires KF32 operands"
                 KMul ->
                   if sameType ta tb && isNumericType ta
                     then Right ta
@@ -1391,6 +1450,17 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
                 then Right KVec4
                 else Left ("unknown 2D texture: " ++ tname)
       )
+  KSampleTex3D tname uvwExpr ->
+    L.bindEither
+      (verifyExpr env texMap uvwExpr)
+      ( \uvwty ->
+          if L.not (sameType uvwty KVec3)
+            then Left "KSampleTex3D requires KVec3 uvw"
+            else
+              if M.null texMap || M.member compareString tname texMap
+                then Right KVec4
+                else Left ("unknown 3D texture: " ++ tname)
+      )
   KSampleEnv2D tname dirExpr ->
     L.bindEither
       (verifyExpr env texMap dirExpr)
@@ -1404,8 +1474,9 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
       )
   KTraceRay aname o d tmin tmax ->
     case M.lookup compareString aname accels of
-      Just aty
-        | sameType aty KAccel ->
+      Just aty ->
+        if sameType aty KAccel
+          then
             L.bindEither
               (verifyExpr env texMap o)
               ( \to ->
@@ -1425,11 +1496,39 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
                           )
                     )
               )
-      _ -> Left ("unknown static acceleration structure: " ++ aname)
+          else Left ("unknown static acceleration structure: " ++ aname)
+      Nothing -> Left ("unknown static acceleration structure: " ++ aname)
+  KTraceRayOccluded aname o d tmin tmax ->
+    case M.lookup compareString aname accels of
+      Just aty ->
+        if sameType aty KAccel
+          then
+            L.bindEither
+              (verifyExpr env texMap o)
+              ( \to ->
+                  L.bindEither
+                    (verifyExpr env texMap d)
+                    ( \td ->
+                        L.bindEither
+                          (verifyExpr env texMap tmin)
+                          ( \tt0 ->
+                              L.bindEither
+                                (verifyExpr env texMap tmax)
+                                ( \tt1 ->
+                                    if sameType to KVec3 && sameType td KVec3 && sameType tt0 KF32 && sameType tt1 KF32
+                                      then Right KBool
+                                      else Left "KTraceRayOccluded requires (KVec3, KVec3, KF32, KF32)"
+                                )
+                          )
+                    )
+              )
+          else Left ("unknown static acceleration structure: " ++ aname)
+      Nothing -> Left ("unknown static acceleration structure: " ++ aname)
   KTraceRayMotion aname o d tmin tmax tm ->
     case M.lookup compareString aname accels of
-      Just aty
-        | sameType aty KMotionAccel ->
+      Just aty ->
+        if sameType aty KMotionAccel
+          then
             L.bindEither
               (verifyExpr env texMap o)
               ( \to ->
@@ -1453,7 +1552,8 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
                           )
                     )
               )
-      _ -> Left ("unknown motion acceleration structure: " ++ aname)
+          else Left ("unknown motion acceleration structure: " ++ aname)
+      Nothing -> Left ("unknown motion acceleration structure: " ++ aname)
   KCall fname args ->
     case M.lookup compareString fname funcs of
       Nothing -> Left ("call to unknown kernel helper: " ++ fname)
@@ -1466,6 +1566,10 @@ verifyExpr env@(VerifyEnv vars params bufs accels funcs _) texMap expr = case ex
                 else Left ("argument type mismatch calling " ++ fname)
           )
   where
+    checkIntOp ta tb =
+      if sameType ta tb && (sameType ta KI32 || sameType ta KU32)
+        then Right ta
+        else Left "integer bitwise/shift/rem requires matching KI32 or KU32"
     checkCmp ta tb =
       if sameType ta tb && (isNumericType ta || sameType ta KBool)
         then Right KBool
@@ -1539,14 +1643,17 @@ exprVars expr acc = case expr of
   KLoadBuf _ e -> exprVars e acc
   KSampleTex1D _ e -> exprVars e acc
   KSampleTex2D _ e -> exprVars e acc
+  KSampleTex3D _ e -> exprVars e acc
   KSampleEnv2D _ e -> exprVars e acc
   KTraceRay _ a b c d -> exprVars a (exprVars b (exprVars c (exprVars d acc)))
+  KTraceRayOccluded _ a b c d -> exprVars a (exprVars b (exprVars c (exprVars d acc)))
   KTraceRayMotion _ a b c d e -> exprVars a (exprVars b (exprVars c (exprVars d (exprVars e acc))))
   KCall _ es -> L.foldlStrict (\s e -> exprVars e s) acc es
 
 exprHasTrace :: KExpr -> Bool
 exprHasTrace expr = case expr of
   KTraceRay _ _ _ _ _ -> True
+  KTraceRayOccluded _ _ _ _ _ -> True
   KTraceRayMotion _ _ _ _ _ _ -> True
   KVecCtor _ es -> L.any exprHasTrace es
   KSwizzle e _ -> exprHasTrace e
@@ -1562,6 +1669,7 @@ exprHasTrace expr = case expr of
   KLoadBuf _ e -> exprHasTrace e
   KSampleTex1D _ e -> exprHasTrace e
   KSampleTex2D _ e -> exprHasTrace e
+  KSampleTex3D _ e -> exprHasTrace e
   KSampleEnv2D _ e -> exprHasTrace e
   KCall _ es -> L.any exprHasTrace es
   _ -> False
@@ -1582,8 +1690,10 @@ exprFbmCount expr = case expr of
   KLoadBuf _ e -> exprFbmCount e
   KSampleTex1D _ e -> exprFbmCount e
   KSampleTex2D _ e -> exprFbmCount e
+  KSampleTex3D _ e -> exprFbmCount e
   KSampleEnv2D _ e -> exprFbmCount e
   KTraceRay _ a b c d -> exprFbmCount a + exprFbmCount b + exprFbmCount c + exprFbmCount d
+  KTraceRayOccluded _ a b c d -> exprFbmCount a + exprFbmCount b + exprFbmCount c + exprFbmCount d
   KTraceRayMotion _ a b c d e -> exprFbmCount a + exprFbmCount b + exprFbmCount c + exprFbmCount d + exprFbmCount e
   KCall _ es -> L.foldlStrict (\n e -> n + exprFbmCount e) 0 es
   _ -> 0
@@ -1655,9 +1765,11 @@ typeBrief ty = case ty of
   KH16 -> "h16"
   KI32 -> "i32"
   KU32 -> "u32"
+  KU8 -> "u8"
   KBool -> "bool"
   KVec2 -> "vec2"
   KVec3 -> "vec3"
+  KPackedVec3 -> "pvec3"
   KVec4 -> "vec4"
   KUVec2 -> "uvec2"
   KHVec3 -> "hvec3"
@@ -1667,10 +1779,13 @@ typeBrief ty = case ty of
   KAccel -> "accel"
   KMotionAccel -> "motion_accel"
   KTex2D -> "tex2d"
+  KTex3D -> "tex3d"
 
 exprTraceAccels :: KExpr -> [String]
 exprTraceAccels expr = case expr of
   KTraceRay aname a b c d ->
+    aname : L.concatMap exprTraceAccels [a, b, c, d]
+  KTraceRayOccluded aname a b c d ->
     aname : L.concatMap exprTraceAccels [a, b, c, d]
   KTraceRayMotion aname a b c d e ->
     aname : L.concatMap exprTraceAccels [a, b, c, d, e]
@@ -1688,6 +1803,7 @@ exprTraceAccels expr = case expr of
   KLoadBuf _ e -> exprTraceAccels e
   KSampleTex1D _ e -> exprTraceAccels e
   KSampleTex2D _ e -> exprTraceAccels e
+  KSampleTex3D _ e -> exprTraceAccels e
   KSampleEnv2D _ e -> exprTraceAccels e
   KCall _ es -> L.concatMap exprTraceAccels es
   _ -> []
@@ -1891,6 +2007,10 @@ exprKey expr = case expr of
     case exprKey uv of
       Just kuv -> Just ("t2d:" ++ t ++ "(" ++ kuv ++ ")")
       Nothing -> Nothing
+  KSampleTex3D t uvw ->
+    case exprKey uvw of
+      Just kuvw -> Just ("t3d:" ++ t ++ "(" ++ kuvw ++ ")")
+      Nothing -> Nothing
   KSampleEnv2D t d ->
     case exprKey d of
       Just kd -> Just ("env:" ++ t ++ "(" ++ kd ++ ")")
@@ -1907,9 +2027,18 @@ exprKey expr = case expr of
       KCos -> 7
       KExp -> 8
       KLog -> 9
+      KLog2 -> 17
+      KRound -> 18
       KNorm -> 10
       KLen -> 11
       KIntToF32 -> 12
+      KF32ToI32 -> 19
+      KF32ToU32 -> 20
+      KI32ToU32 -> 21
+      KU32ToI32 -> 22
+      KU32ToU8 -> 23
+      KPackVec3 -> 24
+      KUnpackVec3 -> 25
       KF32ToH16 -> 13
       KH16ToF32 -> 14
       KVec3ToHVec3 -> 15
@@ -1925,6 +2054,13 @@ exprKey expr = case expr of
       KDot -> 8
       KCross -> 9
       KMod -> 10
+      KAtan2 -> 19
+      KBitAnd -> 20
+      KBitOr -> 21
+      KBitXor -> 22
+      KShl -> 23
+      KShr -> 24
+      KRem -> 25
       KLt -> 11
       KLe -> 12
       KGt -> 13
@@ -1964,9 +2100,12 @@ substExprVars subst expr = case expr of
   KLoadBuf n a -> KLoadBuf n (substExprVars subst a)
   KSampleTex1D n a -> KSampleTex1D n (substExprVars subst a)
   KSampleTex2D n a -> KSampleTex2D n (substExprVars subst a)
+  KSampleTex3D n a -> KSampleTex3D n (substExprVars subst a)
   KSampleEnv2D n a -> KSampleEnv2D n (substExprVars subst a)
   KTraceRay n a b c d ->
     KTraceRay n (substExprVars subst a) (substExprVars subst b) (substExprVars subst c) (substExprVars subst d)
+  KTraceRayOccluded n a b c d ->
+    KTraceRayOccluded n (substExprVars subst a) (substExprVars subst b) (substExprVars subst c) (substExprVars subst d)
   KTraceRayMotion n a b c d t ->
     KTraceRayMotion
       n

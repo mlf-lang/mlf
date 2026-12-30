@@ -983,6 +983,18 @@ primitiveCode primitive = case primitive of
   PByteBufAbort -> 155
   PWriteByteBufOrError -> 156
   PCopyByteArraySliceOrError -> 157
+  PSinDouble -> 158
+  PCosDouble -> 159
+  PAtan2Double -> 160
+  PExpDouble -> 161
+  PGpuQuote -> 162
+  PGpuDeviceNewOrError -> 163
+  PGpuBufferOrError -> 164
+  PGpuTextureOrError -> 165
+  PGpuPipelineOrError -> 166
+  PGpuSubmitGraphOrError -> 167
+  PGpuReleaseOrError -> 168
+  PDecodeImageRgbaOrError -> 169
 
 primitiveFromCode :: Int -> Either String Primitive
 primitiveFromCode code =
@@ -1423,6 +1435,18 @@ bytePrimitiveFromCode code = case code of
   155 -> Right PByteBufAbort
   156 -> Right PWriteByteBufOrError
   157 -> Right PCopyByteArraySliceOrError
+  158 -> Right PSinDouble
+  159 -> Right PCosDouble
+  160 -> Right PAtan2Double
+  161 -> Right PExpDouble
+  162 -> Right PGpuQuote
+  163 -> Right PGpuDeviceNewOrError
+  164 -> Right PGpuBufferOrError
+  165 -> Right PGpuTextureOrError
+  166 -> Right PGpuPipelineOrError
+  167 -> Right PGpuSubmitGraphOrError
+  168 -> Right PGpuReleaseOrError
+  169 -> Right PDecodeImageRgbaOrError
   _ -> malformed "primitive code"
 
 toPrimitive :: Primitive -> W.Value

@@ -35,11 +35,15 @@ data I32 = I32
 
 data U32 = U32
 
+data U8 = U8
+
 data GBool = GBool
 
 data Vec2 = Vec2
 
 data Vec3 = Vec3
+
+data PackedVec3 = PackedVec3
 
 data Vec4 = Vec4
 
@@ -92,6 +96,11 @@ data Tex2D = Tex2D String
 texName :: Tex2D -> String
 texName (Tex2D s) = s
 
+data Tex3D = Tex3D String
+
+tex3Name :: Tex3D -> String
+tex3Name (Tex3D s) = s
+
 data Accel mode = Accel String
 
 accelName :: forall mode. Accel mode -> String
@@ -121,6 +130,9 @@ instance GpuType I32 where
 instance GpuType U32 where
   gpuTypeOf _ = KU32
 
+instance GpuType U8 where
+  gpuTypeOf _ = KU8
+
 instance GpuType GBool where
   gpuTypeOf _ = KBool
 
@@ -129,6 +141,9 @@ instance GpuType Vec2 where
 
 instance GpuType Vec3 where
   gpuTypeOf _ = KVec3
+
+instance GpuType PackedVec3 where
+  gpuTypeOf _ = KPackedVec3
 
 instance GpuType Vec4 where
   gpuTypeOf _ = KVec4
@@ -241,10 +256,8 @@ varNamed label initVal = do
 var :: forall a. (GpuType a) => Exp a -> ShaderM (Var a)
 var = varNamed ""
 
-infixr 2 .=
-
-(.=) :: forall a. Var a -> Exp a -> ShaderM ()
-(.=) (Var vid) rhs = emitKStmt (KAssign vid (unExp rhs))
+setVar :: forall a. Var a -> Exp a -> ShaderM ()
+setVar (Var vid) rhs = emitKStmt (KAssign vid (unExp rhs))
 
 if_ :: Exp GBool -> ShaderM () -> ShaderM () -> ShaderM ()
 if_ cond thenBranch elseBranch = do
@@ -265,11 +278,11 @@ ifVal cond thenBranch elseBranch = do
     cond
     ( do
         tv <- thenBranch
-        outVar .= tv
+        setVar outVar tv
     )
     ( do
         ev <- elseBranch
-        outVar .= ev
+        setVar outVar ev
     )
   pure (readVar outVar)
 
@@ -337,6 +350,30 @@ i32ToF32 (Exp e) = Exp (KUnOp KIntToF32 e)
 u32ToF32 :: Exp U32 -> Exp F32
 u32ToF32 (Exp e) = Exp (KUnOp KIntToF32 e)
 
+f32ToI32 :: Exp F32 -> Exp I32
+f32ToI32 (Exp e) = Exp (KUnOp KF32ToI32 e)
+
+f32ToU32 :: Exp F32 -> Exp U32
+f32ToU32 (Exp e) = Exp (KUnOp KF32ToU32 e)
+
+i32ToU32 :: Exp I32 -> Exp U32
+i32ToU32 (Exp e) = Exp (KUnOp KI32ToU32 e)
+
+u32ToI32 :: Exp U32 -> Exp I32
+u32ToI32 (Exp e) = Exp (KUnOp KU32ToI32 e)
+
+u32ToU8 :: Exp U32 -> Exp U8
+u32ToU8 (Exp e) = Exp (KUnOp KU32ToU8 e)
+
+i32ToU8 :: Exp I32 -> Exp U8
+i32ToU8 (Exp e) = Exp (KUnOp KU32ToU8 e)
+
+packVec3 :: Exp Vec3 -> Exp PackedVec3
+packVec3 (Exp e) = Exp (KUnOp KPackVec3 e)
+
+unpackVec3 :: Exp PackedVec3 -> Exp Vec3
+unpackVec3 (Exp e) = Exp (KUnOp KUnpackVec3 e)
+
 toHalf :: Exp F32 -> Exp H16
 toHalf (Exp e) = Exp (KUnOp KF32ToH16 e)
 
@@ -351,80 +388,109 @@ fromHalf3 (Exp e) = Exp (KUnOp KHVec3ToVec3 e)
 
 -- Collision-free polymorphic GPU arithmetic (works alongside both MLF.Primitive and Prelude).
 class (GpuType a) => GpuNum a where
-  (.+) :: Exp a -> Exp a -> Exp a
-  (.+) (Exp x) (Exp y) = Exp (KBinOp KAdd x y)
-  (.-) :: Exp a -> Exp a -> Exp a
-  (.-) (Exp x) (Exp y) = Exp (KBinOp KSub x y)
-  (.*) :: Exp a -> Exp a -> Exp a
-  (.*) (Exp x) (Exp y) = Exp (KBinOp KMul x y)
-  (./) :: Exp a -> Exp a -> Exp a
-  (./) (Exp x) (Exp y) = Exp (KBinOp KDiv x y)
-  gneg :: Exp a -> Exp a
-  gneg (Exp x) = Exp (KUnOp KNeg x)
-  gabs :: Exp a -> Exp a
-  gabs (Exp x) = Exp (KUnOp KAbs x)
-  gmin :: Exp a -> Exp a -> Exp a
-  gmin (Exp x) (Exp y) = Exp (KBinOp KMin x y)
-  gmax :: Exp a -> Exp a -> Exp a
-  gmax (Exp x) (Exp y) = Exp (KBinOp KMax x y)
-  gclamp :: Exp a -> Exp a -> Exp a -> Exp a
-  gclamp (Exp x) (Exp lo) (Exp hi) = Exp (KClamp x lo hi)
-  gfma :: Exp a -> Exp a -> Exp a -> Exp a
-  gfma (Exp x) (Exp y) (Exp z) = Exp (KFma x y z)
+  gpuNumType :: ProxyG a -> KType
 
-infixl 6 .+, .-
+instance GpuNum F32 where
+  gpuNumType = gpuTypeOf
 
-infixl 7 .*, ./
+instance GpuNum H16 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum F32
+instance GpuNum I32 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum H16
+instance GpuNum U32 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum I32
+instance GpuNum Vec2 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum U32
+instance GpuNum Vec3 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum Vec2
+instance GpuNum Vec4 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum Vec3
+instance GpuNum HVec3 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum Vec4
+instance GpuNum HVec4 where
+  gpuNumType = gpuTypeOf
 
-instance GpuNum HVec3
+gadd :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a
+gadd (Exp x) (Exp y) = Exp (KBinOp KAdd x y)
 
-instance GpuNum HVec4
+gsub :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a
+gsub (Exp x) (Exp y) = Exp (KBinOp KSub x y)
+
+gmul :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a
+gmul (Exp x) (Exp y) = Exp (KBinOp KMul x y)
+
+gdiv :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a
+gdiv (Exp x) (Exp y) = Exp (KBinOp KDiv x y)
+
+gneg :: forall a. (GpuNum a) => Exp a -> Exp a
+gneg (Exp x) = Exp (KUnOp KNeg x)
+
+gabs :: forall a. (GpuNum a) => Exp a -> Exp a
+gabs (Exp x) = Exp (KUnOp KAbs x)
+
+gmin :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a
+gmin (Exp x) (Exp y) = Exp (KBinOp KMin x y)
+
+gmax :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a
+gmax (Exp x) (Exp y) = Exp (KBinOp KMax x y)
+
+gclamp :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a -> Exp a
+gclamp (Exp x) (Exp lo) (Exp hi) = Exp (KClamp x lo hi)
+
+gfma :: forall a. (GpuNum a) => Exp a -> Exp a -> Exp a -> Exp a
+gfma (Exp x) (Exp y) (Exp z) = Exp (KFma x y z)
 
 class (GpuNum v) => GpuMix v where
-  gmix :: Exp v -> Exp v -> Exp F32 -> Exp v
-  gmix (Exp a) (Exp b) (Exp t) = Exp (KMix a b t)
+  gpuMixType :: ProxyG v -> KType
 
-instance GpuMix F32
+instance GpuMix F32 where
+  gpuMixType = gpuTypeOf
 
-instance GpuMix Vec2
+instance GpuMix Vec2 where
+  gpuMixType = gpuTypeOf
 
-instance GpuMix Vec3
+instance GpuMix Vec3 where
+  gpuMixType = gpuTypeOf
 
-instance GpuMix Vec4
+instance GpuMix Vec4 where
+  gpuMixType = gpuTypeOf
+
+gmix :: forall v. (GpuMix v) => Exp v -> Exp v -> Exp F32 -> Exp v
+gmix (Exp a) (Exp b) (Exp t) = Exp (KMix a b t)
 
 class (GpuMix v) => GpuVec v where
-  (*.) :: Exp v -> Exp F32 -> Exp v
-  (*.) (Exp v) (Exp s) = Exp (KBinOp KMul v s)
-  (*^) :: Exp F32 -> Exp v -> Exp v
-  (*^) (Exp s) (Exp v) = Exp (KBinOp KMul s v)
-  gdot :: Exp v -> Exp v -> Exp F32
-  gdot (Exp a) (Exp b) = Exp (KBinOp KDot a b)
-  glen :: Exp v -> Exp F32
-  glen (Exp a) = Exp (KUnOp KLen a)
-  gnorm :: Exp v -> Exp v
-  gnorm (Exp a) = Exp (KUnOp KNorm a)
+  gpuVecType :: ProxyG v -> KType
 
-infixl 7 *., *^
+instance GpuVec Vec2 where
+  gpuVecType = gpuTypeOf
 
-instance GpuVec Vec2
+instance GpuVec Vec3 where
+  gpuVecType = gpuTypeOf
 
-instance GpuVec Vec3
+instance GpuVec Vec4 where
+  gpuVecType = gpuTypeOf
 
-instance GpuVec Vec4
+gscale :: forall v. (GpuVec v) => Exp v -> Exp F32 -> Exp v
+gscale (Exp v) (Exp s) = Exp (KBinOp KMul v s)
+
+gscaleL :: forall v. (GpuVec v) => Exp F32 -> Exp v -> Exp v
+gscaleL (Exp s) (Exp v) = Exp (KBinOp KMul s v)
+
+gdot :: forall v. (GpuVec v) => Exp v -> Exp v -> Exp F32
+gdot (Exp a) (Exp b) = Exp (KBinOp KDot a b)
+
+glen :: forall v. (GpuVec v) => Exp v -> Exp F32
+glen (Exp a) = Exp (KUnOp KLen a)
+
+gnorm :: forall v. (GpuVec v) => Exp v -> Exp v
+gnorm (Exp a) = Exp (KUnOp KNorm a)
 
 gcross :: Exp Vec3 -> Exp Vec3 -> Exp Vec3
 gcross (Exp a) (Exp b) = Exp (KBinOp KCross a b)
@@ -437,7 +503,7 @@ gfloor :: Exp F32 -> Exp F32
 gfloor (Exp x) = Exp (KUnOp KFloor x)
 
 gfract :: Exp F32 -> Exp F32
-gfract x = x .- gfloor x
+gfract x = gsub x (gfloor x)
 
 gsin :: Exp F32 -> Exp F32
 gsin (Exp x) = Exp (KUnOp KSin x)
@@ -451,6 +517,18 @@ gexp (Exp x) = Exp (KUnOp KExp x)
 glog :: Exp F32 -> Exp F32
 glog (Exp x) = Exp (KUnOp KLog x)
 
+glog2 :: Exp F32 -> Exp F32
+glog2 (Exp x) = Exp (KUnOp KLog2 x)
+
+ground :: Exp F32 -> Exp F32
+ground (Exp x) = Exp (KUnOp KRound x)
+
+gatan2 :: Exp F32 -> Exp F32 -> Exp F32
+gatan2 (Exp y) (Exp x) = Exp (KBinOp KAtan2 y x)
+
+gfmod :: Exp F32 -> Exp F32 -> Exp F32
+gfmod (Exp x) (Exp y) = Exp (KBinOp KMod x y)
+
 gpow :: Exp F32 -> Exp F32 -> Exp F32
 gpow (Exp x) (Exp y) = Exp (KBinOp KPow x y)
 
@@ -459,38 +537,43 @@ gsmoothstep (Exp e0) (Exp e1) (Exp x) = Exp (KSmoothstep e0 e1 x)
 
 -- Comparisons, boolean logic, and branchless select.
 class (GpuType a) => GpuOrd a where
-  (.<) :: Exp a -> Exp a -> Exp GBool
-  (.<) (Exp x) (Exp y) = Exp (KBinOp KLt x y)
-  (.<=) :: Exp a -> Exp a -> Exp GBool
-  (.<=) (Exp x) (Exp y) = Exp (KBinOp KLe x y)
-  (.>) :: Exp a -> Exp a -> Exp GBool
-  (.>) (Exp x) (Exp y) = Exp (KBinOp KGt x y)
-  (.>=) :: Exp a -> Exp a -> Exp GBool
-  (.>=) (Exp x) (Exp y) = Exp (KBinOp KGe x y)
-  (.==) :: Exp a -> Exp a -> Exp GBool
-  (.==) (Exp x) (Exp y) = Exp (KBinOp KEq x y)
-  (.!=) :: Exp a -> Exp a -> Exp GBool
-  (.!=) (Exp x) (Exp y) = Exp (KBinOp KNe x y)
+  gpuOrdType :: ProxyG a -> KType
 
-infix 4 .<, .<=, .>, .>=, .==, .!=
+instance GpuOrd F32 where
+  gpuOrdType = gpuTypeOf
 
-instance GpuOrd F32
+instance GpuOrd H16 where
+  gpuOrdType = gpuTypeOf
 
-instance GpuOrd H16
+instance GpuOrd I32 where
+  gpuOrdType = gpuTypeOf
 
-instance GpuOrd I32
+instance GpuOrd U32 where
+  gpuOrdType = gpuTypeOf
 
-instance GpuOrd U32
+glt :: forall a. (GpuOrd a) => Exp a -> Exp a -> Exp GBool
+glt (Exp x) (Exp y) = Exp (KBinOp KLt x y)
 
-infixr 3 .&&
+gle :: forall a. (GpuOrd a) => Exp a -> Exp a -> Exp GBool
+gle (Exp x) (Exp y) = Exp (KBinOp KLe x y)
 
-infixr 2 .||
+ggt :: forall a. (GpuOrd a) => Exp a -> Exp a -> Exp GBool
+ggt (Exp x) (Exp y) = Exp (KBinOp KGt x y)
 
-(.&&) :: Exp GBool -> Exp GBool -> Exp GBool
-(.&&) (Exp a) (Exp b) = Exp (KBinOp KAnd a b)
+gge :: forall a. (GpuOrd a) => Exp a -> Exp a -> Exp GBool
+gge (Exp x) (Exp y) = Exp (KBinOp KGe x y)
 
-(.||) :: Exp GBool -> Exp GBool -> Exp GBool
-(.||) (Exp a) (Exp b) = Exp (KBinOp KOr a b)
+geq :: forall a. (GpuOrd a) => Exp a -> Exp a -> Exp GBool
+geq (Exp x) (Exp y) = Exp (KBinOp KEq x y)
+
+gne :: forall a. (GpuOrd a) => Exp a -> Exp a -> Exp GBool
+gne (Exp x) (Exp y) = Exp (KBinOp KNe x y)
+
+gand :: Exp GBool -> Exp GBool -> Exp GBool
+gand (Exp a) (Exp b) = Exp (KBinOp KAnd a b)
+
+gor :: Exp GBool -> Exp GBool -> Exp GBool
+gor (Exp a) (Exp b) = Exp (KBinOp KOr a b)
 
 gnot :: Exp GBool -> Exp GBool
 gnot (Exp a) = Exp (KUnOp KNot a)
@@ -499,27 +582,38 @@ select :: forall a. Exp GBool -> Exp a -> Exp a -> Exp a
 select (Exp c) (Exp t) (Exp f) = Exp (KSelect c t f)
 
 -- Statically typed swizzles & intersection payload projections (zero string typos).
-class VecF2 v where
-  vx :: Exp v -> Exp F32
-  vx (Exp e) = Exp (KSwizzle e "x")
-  vy :: Exp v -> Exp F32
-  vy (Exp e) = Exp (KSwizzle e "y")
+class (GpuType v) => VecF2 v where
+  vecF2Type :: ProxyG v -> KType
 
-instance VecF2 Vec2
+instance VecF2 Vec2 where
+  vecF2Type = gpuTypeOf
 
-instance VecF2 Vec3
+instance VecF2 Vec3 where
+  vecF2Type = gpuTypeOf
 
-instance VecF2 Vec4
+instance VecF2 Vec4 where
+  vecF2Type = gpuTypeOf
+
+vx :: forall v. (VecF2 v) => Exp v -> Exp F32
+vx (Exp e) = Exp (KSwizzle e "x")
+
+vy :: forall v. (VecF2 v) => Exp v -> Exp F32
+vy (Exp e) = Exp (KSwizzle e "y")
 
 class (VecF2 v) => VecF3 v where
-  vz :: Exp v -> Exp F32
-  vz (Exp e) = Exp (KSwizzle e "z")
-  vxy :: Exp v -> Exp Vec2
-  vxy (Exp e) = Exp (KSwizzle e "xy")
+  vecF3Type :: ProxyG v -> KType
 
-instance VecF3 Vec3
+instance VecF3 Vec3 where
+  vecF3Type = gpuTypeOf
 
-instance VecF3 Vec4
+instance VecF3 Vec4 where
+  vecF3Type = gpuTypeOf
+
+vz :: forall v. (VecF3 v) => Exp v -> Exp F32
+vz (Exp e) = Exp (KSwizzle e "z")
+
+vxy :: forall v. (VecF3 v) => Exp v -> Exp Vec2
+vxy (Exp e) = Exp (KSwizzle e "xy")
 
 vw :: Exp Vec4 -> Exp F32
 vw (Exp e) = Exp (KSwizzle e "w")
@@ -552,11 +646,41 @@ hitBary :: Exp Hit -> Exp Vec2
 hitBary (Exp e) = Exp (KSwizzle e "bary")
 
 -- Buffer indexing, texture/noise intrinsics, and statement-level raytracing barriers.
-class (GpuType i) => IntIndex i
+class (GpuType i) => IntIndex i where
+  intIndexType :: ProxyG i -> KType
 
-instance IntIndex I32
+instance IntIndex I32 where
+  intIndexType = gpuTypeOf
 
-instance IntIndex U32
+instance IntIndex U32 where
+  intIndexType = gpuTypeOf
+
+class (IntIndex i) => GpuBits i where
+  gpuBitsType :: ProxyG i -> KType
+
+instance GpuBits I32 where
+  gpuBitsType = gpuTypeOf
+
+instance GpuBits U32 where
+  gpuBitsType = gpuTypeOf
+
+gbitAnd :: forall i. (GpuBits i) => Exp i -> Exp i -> Exp i
+gbitAnd (Exp a) (Exp b) = Exp (KBinOp KBitAnd a b)
+
+gbitOr :: forall i. (GpuBits i) => Exp i -> Exp i -> Exp i
+gbitOr (Exp a) (Exp b) = Exp (KBinOp KBitOr a b)
+
+gbitXor :: forall i. (GpuBits i) => Exp i -> Exp i -> Exp i
+gbitXor (Exp a) (Exp b) = Exp (KBinOp KBitXor a b)
+
+gshl :: forall i. (GpuBits i) => Exp i -> Exp i -> Exp i
+gshl (Exp a) (Exp b) = Exp (KBinOp KShl a b)
+
+gshr :: forall i. (GpuBits i) => Exp i -> Exp i -> Exp i
+gshr (Exp a) (Exp b) = Exp (KBinOp KShr a b)
+
+grem :: forall i. (GpuBits i) => Exp i -> Exp i -> Exp i
+grem (Exp a) (Exp b) = Exp (KBinOp KRem a b)
 
 loadBuf :: forall space access i a. (IntIndex i) => Buf space access a -> Exp i -> Exp a
 loadBuf (Buf bname) (Exp idx) = Exp (KLoadBuf bname idx)
@@ -571,6 +695,9 @@ sample1D (Buf bname) (Exp u) = Exp (KSampleTex1D bname u)
 
 sample2D :: Tex2D -> Exp Vec2 -> Exp Vec4
 sample2D (Tex2D tname) (Exp uv) = Exp (KSampleTex2D tname uv)
+
+sample3D :: Tex3D -> Exp Vec3 -> Exp Vec4
+sample3D (Tex3D tname) (Exp uvw) = Exp (KSampleTex3D tname uvw)
 
 sampleEnv2D :: Tex2D -> Exp Vec3 -> Exp Vec3
 sampleEnv2D (Tex2D tname) (Exp dir) = Exp (KSampleEnv2D tname dir)
@@ -589,6 +716,10 @@ bumpPerturb (Exp n) (Exp g) (Exp dist) (Exp strength) = Exp (KBumpPerturb n g di
 traceStatic :: Accel StaticAccel -> Exp Vec3 -> Exp Vec3 -> Exp F32 -> Exp F32 -> ShaderM (Exp Hit)
 traceStatic (Accel aname) (Exp o) (Exp d) (Exp tmin) (Exp tmax) =
   letNamed ("hit_" ++ aname) (Exp (KTraceRay aname o d tmin tmax))
+
+traceOccluded :: Accel StaticAccel -> Exp Vec3 -> Exp Vec3 -> Exp F32 -> Exp F32 -> ShaderM (Exp GBool)
+traceOccluded (Accel aname) (Exp o) (Exp d) (Exp tmin) (Exp tmax) =
+  letNamed ("occ_" ++ aname) (Exp (KTraceRayOccluded aname o d tmin tmax))
 
 traceMotion :: Accel MotionAccel -> Exp Vec3 -> Exp Vec3 -> Exp F32 -> Exp F32 -> Exp F32 -> ShaderM (Exp Hit)
 traceMotion (Accel aname) (Exp o) (Exp d) (Exp tmin) (Exp tmax) (Exp tm) =
@@ -682,6 +813,11 @@ bindTex2D name slot = do
   addKernelBinding (KBindTex2D name slot)
   pure (Tex2D name)
 
+bindTex3D :: String -> Int -> KernelM Tex3D
+bindTex3D name slot = do
+  addKernelBinding (KBindTex3D name slot)
+  pure (Tex3D name)
+
 onGrid :: (Exp UVec2 -> ShaderM ()) -> KernelM ()
 onGrid bodyFn =
   KernelM
@@ -690,6 +826,9 @@ onGrid bodyFn =
           ((), ShaderState n1 revNew ls1) ->
             ((), KernelBuildState bs n1 (L.append prevStmts (L.reverse revNew)) ls1)
     )
+
+onGrid1D :: (Exp U32 -> ShaderM ()) -> KernelM ()
+onGrid1D bodyFn = onGrid (\gid -> bodyFn (ux gid))
 
 -- ModuleM: composes CoreExpr-lowered pure functions, ShaderM helper functions,
 -- and KernelM compute/raytracing entry points into a verified MetalArtifact.

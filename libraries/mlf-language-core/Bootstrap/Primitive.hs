@@ -176,6 +176,18 @@ primitiveCode p =
     PByteBufAbort -> 155
     PWriteByteBufOrError -> 156
     PCopyByteArraySliceOrError -> 157
+    PSinDouble -> 158
+    PCosDouble -> 159
+    PAtan2Double -> 160
+    PExpDouble -> 161
+    PGpuQuote -> 162
+    PGpuDeviceNewOrError -> 163
+    PGpuBufferOrError -> 164
+    PGpuTextureOrError -> 165
+    PGpuPipelineOrError -> 166
+    PGpuSubmitGraphOrError -> 167
+    PGpuReleaseOrError -> 168
+    PDecodeImageRgbaOrError -> 169
 
 primitiveName :: Primitive -> String
 primitiveName p =
@@ -338,6 +350,18 @@ primitiveName p =
     PByteBufAbort -> "byteBufAbort"
     PWriteByteBufOrError -> "writeByteBufOrError"
     PCopyByteArraySliceOrError -> "copyByteArraySliceOrError"
+    PSinDouble -> "sinDouble"
+    PCosDouble -> "cosDouble"
+    PAtan2Double -> "atan2Double"
+    PExpDouble -> "expDouble"
+    PGpuQuote -> "gpuQuote"
+    PGpuDeviceNewOrError -> "gpuDeviceNewOrError"
+    PGpuBufferOrError -> "gpuBufferOrError"
+    PGpuTextureOrError -> "gpuTextureOrError"
+    PGpuPipelineOrError -> "gpuPipelineOrError"
+    PGpuSubmitGraphOrError -> "gpuSubmitGraphOrError"
+    PGpuReleaseOrError -> "gpuReleaseOrError"
+    PDecodeImageRgbaOrError -> "decodeImageRgbaOrError"
 
 legacyPrimitives :: [Primitive]
 legacyPrimitives =
@@ -347,7 +371,7 @@ allPrimitives :: [Primitive]
 allPrimitives =
   S.append
     legacyPrimitives
-    [PTextToChars, PTextFromChars, PCharCode, PCharFromCode, PUserError, PIOError, PCatchIOError, PIOErrorString, PEmptyCallStack, PPushCallStack, PPrettyCallStack, PIOErrorWithStack, PConcatStringList, POrInt, PXorInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt, PCountLeadingZerosInt, PCountTrailingZerosInt, PPopCountInt, PIntToInteger, PIntegerToInt, PAddInteger, PSubInteger, PMulInteger, PQuotInteger, PRemInteger, PEqInteger, PLtInteger, PShowInteger, PReadInteger, PIntegerToDouble, PUnsignedLtInt, PReadByteFileOrError, PWriteByteFileOrError, PByteArrayDigest, PFreezeSTArray, PSTToIO, PByteArrayCRC32, PPackStringFields, PStringUtf8Length, PByteArrayEqual, POpenByteReaderOrError, PReadByteRangeOrError, POpenByteWriterOrError, PWriteByteSliceOrError, PCloseByteHandleOrError, PSha256StartOrError, PSha256FeedOrError, PSha256FeedByteBufOrError, PSha256FinishOrError, PSha256Abort, PNewByteBufOrError, PByteBufPutU8, PByteBufPutVarInt, PByteBufPutUtf8, PByteBufPutSlice, PByteBufLengthOrError, PByteBufFinishOrError, PByteBufAbort, PWriteByteBufOrError, PCopyByteArraySliceOrError]
+    [PTextToChars, PTextFromChars, PCharCode, PCharFromCode, PUserError, PIOError, PCatchIOError, PIOErrorString, PEmptyCallStack, PPushCallStack, PPrettyCallStack, PIOErrorWithStack, PConcatStringList, POrInt, PXorInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt, PCountLeadingZerosInt, PCountTrailingZerosInt, PPopCountInt, PIntToInteger, PIntegerToInt, PAddInteger, PSubInteger, PMulInteger, PQuotInteger, PRemInteger, PEqInteger, PLtInteger, PShowInteger, PReadInteger, PIntegerToDouble, PUnsignedLtInt, PReadByteFileOrError, PWriteByteFileOrError, PByteArrayDigest, PFreezeSTArray, PSTToIO, PByteArrayCRC32, PPackStringFields, PStringUtf8Length, PByteArrayEqual, POpenByteReaderOrError, PReadByteRangeOrError, POpenByteWriterOrError, PWriteByteSliceOrError, PCloseByteHandleOrError, PSha256StartOrError, PSha256FeedOrError, PSha256FeedByteBufOrError, PSha256FinishOrError, PSha256Abort, PNewByteBufOrError, PByteBufPutU8, PByteBufPutVarInt, PByteBufPutUtf8, PByteBufPutSlice, PByteBufLengthOrError, PByteBufFinishOrError, PByteBufAbort, PWriteByteBufOrError, PCopyByteArraySliceOrError, PSinDouble, PCosDouble, PAtan2Double, PExpDouble, PGpuQuote, PGpuDeviceNewOrError, PGpuBufferOrError, PGpuTextureOrError, PGpuPipelineOrError, PGpuSubmitGraphOrError, PGpuReleaseOrError, PDecodeImageRgbaOrError]
 
 lookupTargetPrimitive :: String -> Maybe Primitive
 lookupTargetPrimitive name = S.find (\p -> eqString (primitiveName p) name) allPrimitives
@@ -610,6 +634,18 @@ primitiveSignature p =
     PByteBufAbort -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "()" []]))
     PWriteByteBufOrError -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "String" []])))
     PCopyByteArraySliceOrError -> ([], Function (Applied "(,)" [Applied "ByteArray" [], Applied "Int" []]) (Function (Applied "(,)" [Applied "ByteArray" [], Applied "Int" []]) (Function (Applied "Int" []) (Applied "IO" [Applied "String" []]))))
+    PSinDouble -> ([], Function (Applied "Double" []) (Applied "Double" []))
+    PCosDouble -> ([], Function (Applied "Double" []) (Applied "Double" []))
+    PAtan2Double -> ([], Function (Applied "Double" []) (Function (Applied "Double" []) (Applied "Double" [])))
+    PExpDouble -> ([], Function (Applied "Double" []) (Applied "Double" []))
+    PGpuQuote -> ([("a", Star)], Function (Applied "String" []) (Function (Applied "String" []) (Function (Parameter "a") (Applied "String" []))))
+    PGpuDeviceNewOrError -> ([], Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]]))
+    PGpuBufferOrError -> ([], Function (Applied "(,)" [Applied "Int" [], Applied "Int" []]) (Function (Applied "(,)" [Applied "ByteArray" [], Applied "Int" []]) (Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]]))))
+    PGpuTextureOrError -> ([], Function (Applied "(,)" [Applied "Int" [], Applied "Int" []]) (Function (Applied "(,)" [Applied "(,)" [Applied "Int" [], Applied "Int" []], Applied "(,)" [Applied "Int" [], Applied "Int" []]]) (Function (Applied "(,)" [Applied "ByteArray" [], Applied "Int" []]) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]]))))
+    PGpuPipelineOrError -> ([], Function (Applied "Int" []) (Function (Applied "String" []) (Function (Applied "String" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Int" []]]))))
+    PGpuSubmitGraphOrError -> ([], Function (Applied "Int" []) (Function (Applied "ByteArray" []) (Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "Double" []]]))))
+    PGpuReleaseOrError -> ([], Function (Applied "Int" []) (Function (Applied "Int" []) (Applied "IO" [Applied "String" []])))
+    PDecodeImageRgbaOrError -> ([], Function (Applied "(,)" [Applied "ByteArray" [], Applied "(,)" [Applied "Int" [], Applied "Int" []]]) (Function (Applied "Int" []) (Applied "IO" [Applied "(,)" [Applied "String" [], Applied "(,)" [Applied "(,)" [Applied "Int" [], Applied "Int" []], Applied "ByteArray" []]]])))
     PByteArrayCRC32 ->
       ( [],
         Function
@@ -1049,12 +1085,24 @@ primitiveArity p =
     PByteBufAbort -> 1
     PWriteByteBufOrError -> 2
     PCopyByteArraySliceOrError -> 3
+    PSinDouble -> 1
+    PCosDouble -> 1
+    PAtan2Double -> 2
+    PExpDouble -> 1
+    PGpuQuote -> 3
+    PGpuDeviceNewOrError -> 1
+    PGpuBufferOrError -> 3
+    PGpuTextureOrError -> 3
+    PGpuPipelineOrError -> 3
+    PGpuSubmitGraphOrError -> 3
+    PGpuReleaseOrError -> 2
+    PDecodeImageRgbaOrError -> 2
 
 -- Contiguous wire codes dispatched by the native mlf_io_exec family.
 isByteIOPrimitive :: Primitive -> Bool
 isByteIOPrimitive p =
   let n = primitiveCode p
-   in n >= 138 && n <= 157
+   in (n >= 138 && n <= 157) || (n >= 163 && n <= 169)
 
 fieldArity :: Field -> Int
 fieldArity field =
@@ -1065,6 +1113,7 @@ fieldArity field =
 primitiveStrict :: Primitive -> Bool
 primitiveStrict p =
   ( ((primitiveCode p >= 108) && (primitiveCode p <= 128))
+      || ((primitiveCode p >= 158) && (primitiveCode p <= 161))
       || ((primitiveCode p >= 95) && (primitiveCode p <= 98))
       || (primitiveCode p == 68)
       || (primitiveCode p == 107)

@@ -4964,6 +4964,10 @@ uint8_t mlf_byte(MlfValue *entry) {
 }
 
 double mlf_int_to_double(MlfValue *entry) { return (double)unbox_integer(entry); }
+double mlf_sin(double x) { return sin(x); }
+double mlf_cos(double x) { return cos(x); }
+double mlf_atan2(double y, double x) { return atan2(y, x); }
+double mlf_exp(double x) { return exp(x); }
 static double big_integer_to_double(MlfValue *entry) {
     /* Decimal conversion rounds to nearest, unlike mpz_get_d's truncation. */
     MlfObj *decimal = mlf_untag(show_big_integer(entry));
@@ -5936,6 +5940,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case SHA256_ABORT: case NEW_BYTE_BUF_OR_ERROR: case BYTE_BUF_PUT_U8:
     case BYTE_BUF_PUT_VAR_INT: case BYTE_BUF_PUT_UTF8: case BYTE_BUF_LENGTH_OR_ERROR:
     case BYTE_BUF_FINISH_OR_ERROR: case BYTE_BUF_ABORT: case WRITE_BYTE_BUF_OR_ERROR:
+    case GPU_DEVICE_NEW_OR_ERROR: case GPU_RELEASE_OR_ERROR: case DECODE_IMAGE_RGBA_OR_ERROR:
     case READ_FILE: case WRITE_FILE: case FILE_EXISTS: case CANONICAL_PATH:
     case GET_ARG_COUNT: case GET_ARG: case PUT_ERR: case EXIT_WITH:
     case GET_EXECUTABLE_PATH: case GET_CONTENTS:
@@ -5948,7 +5953,9 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case WRITE_INT_TABLE: return array_write_action(WRITE_TABLE_ACTION,a,b,c);
     case BYTE_ARRAY_CRC32: return array_write_action(CRC32_ACTION,a,b,c);
     case READ_BYTE_RANGE_OR_ERROR: case WRITE_BYTE_SLICE_OR_ERROR: case SHA256_FEED_OR_ERROR:
-    case BYTE_BUF_PUT_SLICE: case COPY_BYTE_ARRAY_SLICE_OR_ERROR: {
+    case BYTE_BUF_PUT_SLICE: case COPY_BYTE_ARRAY_SLICE_OR_ERROR:
+    case GPU_BUFFER_OR_ERROR: case GPU_TEXTURE_OR_ERROR: case GPU_PIPELINE_OR_ERROR:
+    case GPU_SUBMIT_GRAPH_OR_ERROR: {
         MlfValue *op = array_write_action(IO_ACTION3, a, b, c);
         mlf_untag(op)->aux = (uint16_t)p;
         return op;
@@ -6017,6 +6024,16 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
         }
     }
     case SQRT_DOUBLE: return mlf_double(sqrt(unbox_double(a)));
+    case SIN_DOUBLE: return mlf_double(sin(unbox_double(a)));
+    case COS_DOUBLE: return mlf_double(cos(unbox_double(a)));
+    case ATAN2_DOUBLE: {
+        double y = unbox_double(a);
+        double x = unbox_double(b);
+        return mlf_double(atan2(y, x));
+    }
+    case EXP_DOUBLE: return mlf_double(exp(unbox_double(a)));
+    case GPU_QUOTE:
+        fail("gpuQuote requires emlf compile-time kernel splice; use ShaderM for dual-host kernels");
     case INT_TO_DOUBLE: return mlf_double(mlf_int_to_double(a));
     case FORMAT_DOUBLE: return format_double(a,b);
     case EQ_INT: return mlf_eq_int(a,b);
@@ -6036,7 +6053,8 @@ static const size_t primitive_arities[] = {
     1,2,1,2,2,3,1,
     1,2,1,2,1,1,1,1,1,1, 2,1,3,2,3,2,1,1,1,2,3,2, 1,1,1,1,1,1,2,1, 0,2,1,2, 1,
     2,2,2,2,2,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,2,2,2,1,1,1,3,1,1,2,
-    2,3,1,3,1,0,3,2,1,1,2,2,2,2,3,1,1,1,2,3
+    2,3,1,3,1,0,3,2,1,1,2,2,2,2,3,1,1,1,2,3,
+    1,1,2,1,3,1,3,3,3,3,2,2
 };
 _Static_assert(sizeof(primitive_arities) / sizeof(primitive_arities[0]) == PRIMITIVE_COUNT,
                "primitive arity inventory mismatch");
@@ -6422,7 +6440,8 @@ MlfValue *mlf_prim1(int64_t p, MlfValue *a) {
     switch (p) {
     case OPEN_BYTE_WRITER_OR_ERROR: case CLOSE_BYTE_HANDLE_OR_ERROR: case SHA256_FINISH_OR_ERROR:
     case SHA256_ABORT: case BYTE_BUF_LENGTH_OR_ERROR: case BYTE_BUF_FINISH_OR_ERROR:
-    case BYTE_BUF_ABORT:
+    case BYTE_BUF_ABORT: case GPU_DEVICE_NEW_OR_ERROR:
+    case SIN_DOUBLE: case COS_DOUBLE: case EXP_DOUBLE:
     case COUNT_LEADING_ZEROS_INT: case COUNT_TRAILING_ZEROS_INT: case POP_COUNT_INT: case INT_TO_INTEGER: case INTEGER_TO_INT: case SHOW_INTEGER: case READ_INTEGER: case INTEGER_TO_DOUBLE:
     case TEXT_TO_CHARS: case TEXT_FROM_CHARS: case CHAR_CODE: case CHAR_FROM_CODE: case CONCAT_STRING_LIST: case PACK_STRING_FIELDS:
     case USER_ERROR: case IO_ERROR: case IO_ERROR_STRING: case PRETTY_CALL_STACK:
@@ -6444,6 +6463,7 @@ MlfValue *mlf_prim2(int64_t p, MlfValue *a, MlfValue *b) {
     case OPEN_BYTE_READER_OR_ERROR: case SHA256_FEED_BYTE_BUF_OR_ERROR: case NEW_BYTE_BUF_OR_ERROR:
     case BYTE_BUF_PUT_U8: case BYTE_BUF_PUT_VAR_INT: case BYTE_BUF_PUT_UTF8:
     case WRITE_BYTE_BUF_OR_ERROR:
+    case ATAN2_DOUBLE: case GPU_RELEASE_OR_ERROR: case DECODE_IMAGE_RGBA_OR_ERROR:
     case OR_INT: case XOR_INT: case SHIFT_LINT: case SHIFT_RINT: case UNSIGNED_SHIFT_RINT: case ADD_INTEGER: case SUB_INTEGER: case MUL_INTEGER: case QUOT_INTEGER: case REM_INTEGER: case EQ_INTEGER: case LT_INTEGER: case UNSIGNED_LT_INT:
     case CATCH_IO_ERROR: case PUSH_CALL_STACK: case IO_ERROR_WITH_STACK:
     case IO_BIND: case CONCAT_STRING: case ADD_INT: case SUB_INT: case EQ_INT: case LT_INT: case EQ_STRING:
@@ -6465,6 +6485,8 @@ MlfValue *mlf_prim3(int64_t p, MlfValue *a, MlfValue *b, MlfValue *c) {
     switch (p) {
     case READ_BYTE_RANGE_OR_ERROR: case WRITE_BYTE_SLICE_OR_ERROR: case SHA256_FEED_OR_ERROR:
     case BYTE_BUF_PUT_SLICE: case COPY_BYTE_ARRAY_SLICE_OR_ERROR:
+    case GPU_QUOTE: case GPU_BUFFER_OR_ERROR: case GPU_TEXTURE_OR_ERROR:
+    case GPU_PIPELINE_OR_ERROR: case GPU_SUBMIT_GRAPH_OR_ERROR:
     case IF_THEN_ELSE: case WRITE_INT_ARRAY: case WRITE_DOUBLE_ARRAY: case WRITE_BYTE_ARRAY: case PUT_BYTES: case WRITE_INT_TABLE: case STRING_SLICE:
     case ASYNC_NEW_COMPLETION: case ASYNC_READ_COMPLETION: case ASYNC_DELAY:
     case WRITE_ST_ARRAY: case BYTE_ARRAY_CRC32:
@@ -6474,8 +6496,9 @@ MlfValue *mlf_prim3(int64_t p, MlfValue *a, MlfValue *b, MlfValue *c) {
 }
 
 static MlfValue *exec_byte_io(int64_t p, size_t arity, MlfValue *a, MlfValue *b, MlfValue *c) {
-    if (p < OPEN_BYTE_READER_OR_ERROR || p > COPY_BYTE_ARRAY_SLICE_OR_ERROR ||
-        primitive_arities[p] != arity)
+    int valid_code = (p >= OPEN_BYTE_READER_OR_ERROR && p <= COPY_BYTE_ARRAY_SLICE_OR_ERROR) ||
+                     (p >= GPU_DEVICE_NEW_OR_ERROR && p <= DECODE_IMAGE_RGBA_OR_ERROR);
+    if (!valid_code || primitive_arities[p] != arity)
         fail("direct IO primitive arity mismatch");
     return mlf_sys_exec_byte_op((Primitive)p, a, b, c);
 }
