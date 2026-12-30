@@ -2720,6 +2720,7 @@ checkCrateGroups makeObject begin compiler verify spec rows prepared complete = 
 
 -- This rewrite runs after query validation. Published code can depend on a
 -- local projection's implementation while inference uses only its type.
+simplifyCheckedProjections :: forall a. [(String, Open.Fragment, [a])] -> [(String, Open.Fragment, [a])]
 simplifyCheckedProjections fragments =
   let projection (_, fragment, _) = case (Open.body fragment, Open.bindings fragment) of
         (XLet binder (XProjection rows selected) _, [(owner, _)]) ->
@@ -2754,7 +2755,7 @@ simplifyCheckedProjections fragments =
               XAbs n ty body -> mapOptional (XAbs n ty) (rewrite body)
               XInstantiationSpine name rows -> case M.lookup X.compareName name local of
                 Just (arity, index) ->
-                  if length rows == arity
+                  if eqInt (length rows) arity
                     then case drop index rows of
                       (_, _, value) : _ -> Just value
                       _ -> Nothing
@@ -2794,6 +2795,7 @@ pruneCheckedProjections
           else fragments
       _ -> fragments
 
+pruneProjections :: forall a. (a -> Bool) -> [(String, Open.Fragment, [a])] -> [(String, Open.Fragment, [a])]
 pruneProjections public fragments =
   let candidate (_, fragment, ids) = case (ids, Open.bindings fragment, Open.body fragment) of
         ([i], [(name, ty)], XLet binder (XProjection _ _) _) ->
@@ -2807,10 +2809,18 @@ pruneProjections public fragments =
 -- Installed native links own a fresh, complete inventory. These transient
 -- objects must never become downstream source interfaces or disk images.
 -- A resolver row binds both locations and both physical digests.
+loadInstalledObjects ::
+  (() -> Maybe Builtin.PreparedPrelude) -> String ->
+  [(ArtifactGraph.Installed, String, String)] ->
+  IO (Either String ([Artifact.CrateInterface], [(String, ByteArray, Artifact.CrateObject)]))
 loadInstalledObjects witness root inputs =
   let same (row@(ArtifactGraph.Installed _ path _ _ _),file,pin) = (row,path,file,pin)
    in loadLocatedObjects witness root (map same inputs)
 
+loadLocatedObjects ::
+  (() -> Maybe Builtin.PreparedPrelude) -> String ->
+  [(ArtifactGraph.Installed, String, String, String)] ->
+  IO (Either String ([Artifact.CrateInterface], [(String, ByteArray, Artifact.CrateObject)]))
 loadLocatedObjects witness root inputs = AP.attempt (do
   let resolve (item@(ArtifactGraph.Installed name logical _ _ _),path,file,pin) = do
         let n = stringLength path
@@ -2871,11 +2881,15 @@ loadLocatedObjects witness root inputs = AP.attempt (do
                   let owned = map (compose X.nameHint fst) (Open.bindings f)
                    in (Separate.compactOpenGroupName pkg owned,f,owned)
                 simple = simplifyCheckedProjections (map tag fs)
+                -- Keep the projection and interface as shared values. Inferred
+                -- dictionaries can otherwise rebuild selected for every flag.
+                kept :: [(String, Open.Fragment, [String])]
                 kept = if eqString entry "" || not (null instances) then simple
                        else pruneProjections (\key -> Set.member compareString key exposed) simple
                 definitions = concatMap (\(_,f,_) -> map binding (Open.bindings f)) kept
                 selected = Set.fromList compareString (map fst definitions)
                 protection = filter (\row -> Set.member compareString (fst row) selected) flags
+                full :: Artifact.CrateInterface
                 full = Artifact.CrateInterface pkg deps ms es reach ds cs instances ls definitions entry "pending" protection front
             AP.need (Artifact.validateInterface full)
             AP.need (ensure (eqString (Artifact.semanticFingerprint view) (Artifact.semanticFingerprint full))
