@@ -2909,7 +2909,21 @@ data Installation = Installation
   [Artifact.CrateObject]
   Artifact.CrateObject
 
-installedClosure witness plan root = Pair.attempt (do
+data LinkPlan = LinkPlan (STArray IOWorld Graph.Originals)
+
+newLinkPlan :: IO LinkPlan
+newLinkPlan = do
+  slot <- stToIO (newSTArray 1 Graph.emptyOriginals)
+  ioReturn (LinkPlan slot)
+
+installedClosure witness plan root = do
+  result <- prepareClosure Nothing witness plan root
+  ioReturn (S.mapEither S.fst result)
+
+prepareClosure ::
+  Maybe LinkPlan -> (() -> Maybe Builtin.PreparedPrelude) ->
+  String -> String -> IO (Either String (Installation,IO ()))
+prepareClosure retained witness plan root = Pair.attempt (do
   let row text = do
         fields <- Separate.unpack text
         case fields of
@@ -2927,11 +2941,14 @@ installedClosure witness plan root = Pair.attempt (do
               _ -> Left "invalid installed link plan"
             items <- Separate.unpack records
             inputs <- S.traverseEither row items
-            Right (scope,inputs)
+            let cache = case retained of
+                  Just (LinkPlan slot) -> if eqString version "MLF-CRATE-LINK-2" then Just slot else Nothing
+                  Nothing -> Nothing
+            Right (scope,inputs,cache)
           _ -> Left "invalid installed link plan"
   contents <- readFile plan
-  (scope,inputs) <- Pair.need (decode contents)
-  (views,rows) <- Session.loadInstalledObjects witness root inputs >>= Pair.need
+  (scope,inputs,cache) <- Pair.need (decode contents)
+  ((views,rows),commit) <- Session.prepareInstalledObjects cache witness root inputs >>= Pair.need
   let metadata (path,bytes,object) = (path,Artifact.PublishedMetadata bytes (Right (Artifact.objectInterface object)))
       address (path,_,object) = (path,Artifact.objectInterface object)
       body ((_,_,object),(_,path,pin)) = (path,(pin,object))
@@ -2940,7 +2957,7 @@ installedClosure witness plan root = Pair.attempt (do
     [] -> Left "empty installed closure"
     object : _ -> Right object)
   ioReturn (Installation (scope views objects) (Map.fromList compareString (S.map metadata rows)) (S.map address rows)
-    (Map.fromList compareString (S.map body (S.zip rows inputs))) objects result))
+    (Map.fromList compareString (S.map body (S.zip rows inputs))) objects result,commit))
 
 installationFiles (Installation _ _ rows _ _ _) =
   S.concatMap (\(path,_) -> [path,Artifact.objectPath path]) rows

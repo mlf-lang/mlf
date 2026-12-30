@@ -24,7 +24,7 @@ module Bootstrap.CrateSession
     runCheckedModules,
     runCheckedModulesWithPins,
     moduleRequestDigest,
-    loadInstalledObjects, loadLocatedObjects,
+    loadInstalledObjects, loadLocatedObjects, prepareInstalledObjects,
     ReusePolicy (..),
     reusePolicy,
     ObservationRules (..),
@@ -2813,15 +2813,36 @@ loadInstalledObjects ::
   (() -> Maybe Builtin.PreparedPrelude) -> String ->
   [(ArtifactGraph.Installed, String, String)] ->
   IO (Either String ([Artifact.CrateInterface], [(String, ByteArray, Artifact.CrateObject)]))
-loadInstalledObjects witness root inputs =
+loadInstalledObjects witness root inputs = do
+  result <- prepareInstalledObjects Nothing witness root inputs
+  ioReturn (mapEither fst result)
+
+-- The caller commits the new admissions only after successful emission.
+-- Recheck the current domain before any projection or simplification.
+prepareInstalledObjects ::
+  Maybe (STArray IOWorld ArtifactGraph.Originals) ->
+  (() -> Maybe Builtin.PreparedPrelude) -> String ->
+  [(ArtifactGraph.Installed,String,String)] ->
+  IO (Either String (([Artifact.CrateInterface],[(String,ByteArray,Artifact.CrateObject)]),IO ()))
+prepareInstalledObjects slot witness root inputs =
   let same (row@(ArtifactGraph.Installed _ path _ _ _),file,pin) = (row,path,file,pin)
-   in loadLocatedObjects witness root (map same inputs)
+   in prepareLocatedObjects slot witness root (map same inputs)
 
 loadLocatedObjects ::
   (() -> Maybe Builtin.PreparedPrelude) -> String ->
   [(ArtifactGraph.Installed, String, String, String)] ->
   IO (Either String ([Artifact.CrateInterface], [(String, ByteArray, Artifact.CrateObject)]))
-loadLocatedObjects witness root inputs = AP.attempt (do
+loadLocatedObjects witness root inputs = do
+  result <- prepareLocatedObjects Nothing witness root inputs
+  ioReturn (mapEither fst result)
+
+-- Relocated releases always read their physical copies without a plan slot.
+prepareLocatedObjects ::
+  Maybe (STArray IOWorld ArtifactGraph.Originals) ->
+  (() -> Maybe Builtin.PreparedPrelude) -> String ->
+  [(ArtifactGraph.Installed, String, String, String)] ->
+  IO (Either String (([Artifact.CrateInterface],[(String,ByteArray,Artifact.CrateObject)]),IO ()))
+prepareLocatedObjects slot witness root inputs = AP.attempt (do
   let resolve (item@(ArtifactGraph.Installed name logical _ _ _),path,file,pin) = do
         let n = stringLength path
         ensure (n > 6 && eqString (stringSlice path (n - 6) 6) ".mlfci" &&
@@ -2838,7 +2859,15 @@ loadLocatedObjects witness root inputs = AP.attempt (do
         Just (flags,_) -> map fst flags
   locations <- AP.need (traverseEither resolve inputs)
   budget <- AP.need (AT.start W.defaultLimits 268435456)
-  rows <- ArtifactGraph.loadLocatedOriginals budget witness locations >>= AP.need
+  (rows,commit) <- case slot of
+    Nothing -> do
+      current <- ArtifactGraph.loadLocatedOriginals budget witness locations >>= AP.need
+      ioReturn (current,ioReturn ())
+    Just cell -> do
+      previous <- stToIO (readSTArray cell 0)
+      let bind (item,_,file) (_,_,_,pin) = (item,file,pin)
+      (current,next) <- ArtifactGraph.loadPlanOriginals previous budget witness (zipWith bind locations inputs) >>= AP.need
+      ioReturn (current,stToIO (writeSTArray cell 0 next))
   rootName <- AP.need (case reverse rows of
     (path,_,iface,Just _) : _ -> do
       ensure (eqString path root) "installed artifact root"
@@ -2897,7 +2926,7 @@ loadLocatedObjects witness root inputs = AP.attempt (do
             Artifact.makeTransientOpenObject full [] (map (\(key,f,_) -> (key,f)) kept) >>= AP.need
         ioReturn (path,bytes,object)
   objects <- foldM (collect materialize) [] (zip rows (reverse verified))
-  ioReturn (views,reverse objects))
+  ioReturn ((views,reverse objects),commit))
 
 graphInterface spec rows prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances ownEntry reachByModule _) fragments contracts = do
   let modules = map Crate.compilationName resolved
