@@ -13,7 +13,7 @@
 module Bootstrap.ArtifactReader
   ( FileKind (..),
     Block (..),
-    readDirectory, readImage, readSnapshot, matches, signature, withDigest, checked, require,
+    readDirectory, readImage, readPinned, readSnapshot, matches, signature, withDigest, checked, require,
     withinLimits,
   )
 where
@@ -45,8 +45,11 @@ checked action = do
   ioReturn value
 
 feed :: Int -> ByteArray -> Int -> IO ()
-feed h bytes n = do
-  message <- sha256FeedOrError h bytes (0, n)
+feed h bytes n = feedRange h bytes 0 n
+
+feedRange :: Int -> ByteArray -> Int -> Int -> IO ()
+feedRange h bytes start n = do
+  message <- sha256FeedOrError h bytes (start, n)
   require (eqString message "") message
 
 withDigest :: forall a. String -> ByteArray -> (Int -> IO a) -> IO (a, String)
@@ -83,9 +86,7 @@ refill cursor@(Cursor source h pos end _ _ available) =
           window <- checked (readByteRangeOrError file pos count)
           ioReturn (window, 0, count)
         Image image -> ioReturn (image, pos, end - pos)
-      if h == 0 then ioReturn () else do
-        message <- sha256FeedOrError h bytes (start,n)
-        require (eqString message "") message
+      if h == 0 then ioReturn () else feedRange h bytes start n
       ioReturn (Cursor source h pos end bytes start n)
 
 advance :: Int -> Cursor -> Cursor
@@ -143,22 +144,23 @@ digestHex bytes start =
    in loop (start + 31) []
 
 -- Consume opaque bytes without retaining the body or the previous window.
-verifyBlocks :: Source -> ByteArray -> ByteArray -> [Block] -> IO ()
-verifyBlocks source header empty blocks =
+verifyBlocks :: Int -> Source -> ByteArray -> ByteArray -> [Block] -> IO ()
+verifyBlocks whole source header empty blocks =
   case blocks of
     [] -> ioReturn ()
     Block _ pos n expected : rest -> do
-      (_, actual) <- withDigest "MLF.BLOCK.1\n" header (\h -> drain (Cursor source h pos (pos + n) empty 0 0))
+      (_, actual) <- withDigest "MLF.BLOCK.1\n" header (\h -> drain whole (Cursor source h pos (pos + n) empty 0 0))
       require (eqString expected actual) "block digest"
-      verifyBlocks source header empty rest
+      verifyBlocks whole source header empty rest
 
-drain :: Cursor -> IO ()
-drain cursor =
+drain :: Int -> Cursor -> IO ()
+drain whole cursor =
   if remaining cursor == 0
     then ioReturn ()
     else do
-      full@(Cursor _ _ _ _ _ _ n) <- refill cursor
-      drain (advance n full)
+      full@(Cursor _ _ _ _ bytes i n) <- refill cursor
+      if whole == 0 then ioReturn () else feedRange whole bytes i n
+      drain whole (advance n full)
 
 -- Rows are flat. Each charges one symbol, node, edge and visit at depth
 -- one, plus the UTF-8 byte count in the symbol pool and expansion budget.
@@ -234,6 +236,14 @@ signature kind = case kind of
 -- in row order. A close error only supersedes success.
 parse :: FileKind -> W.Limits -> Int -> Source -> Int -> IO [Block]
 parse kind limits budget source size = do
+  Frame header _ _ _ empty blocks <- inspectFrame kind limits budget source size
+  verifyBlocks 0 source header empty blocks
+  ioReturn blocks
+
+data Frame = Frame ByteArray ByteArray !Int String ByteArray [Block]
+
+inspectFrame :: FileKind -> W.Limits -> Int -> Source -> Int -> IO Frame
+inspectFrame kind limits budget source size = do
   require (size >= 80) "short envelope"
   require (size <= budget) "package work"
   empty <- newByteArray 0 0
@@ -261,8 +271,34 @@ parse kind limits budget source size = do
       directory limits (budget - size) start (Cursor source h start trailer empty 0 0)
     )
   require (eqString expected actual) "directory digest"
-  verifyBlocks source header empty blocks
-  ioReturn blocks
+  ioReturn (Frame header footer start expected empty blocks)
+
+-- The complete pin is in physical order. Feed each payload window to
+-- both digests. Revisit only the directory on the same handle, matching
+-- it to the exact digest which authenticated the parsed rows above.
+readPinned :: FileKind -> W.Limits -> Int -> String -> IO (Int,[Block],String)
+readPinned kind limits budget path = do
+  require (withinLimits limits && budget >= 0 && budget <= 268435456) "invalid reader limits"
+  withWindows path (min budget (W.maxBytes limits)) (\source size -> do
+    Frame header footer start expected empty blocks <- inspectFrame kind limits budget source size
+    (_,pin) <- withDigest "" header (\whole -> do
+      verifyBlocks whole source header empty blocks
+      (_,actual) <- withDigest "MLF.DIR.1\n" header (\local -> do
+        feed local footer 32
+        drain whole (Cursor source local start (size - 64) empty 0 0))
+      require (eqString actual expected) "directory digest"
+      feed whole footer 64)
+    ioReturn (size,blocks,pin))
+
+withWindows :: forall a. String -> Int -> (Source -> Int -> IO a) -> IO a
+withWindows path limit action = do
+  (file,size) <- checked (openByteReaderOrError path limit)
+  result <- catchIOError (action (Source file 65536) size) (\err -> do
+    _ <- closeByteHandleOrError file
+    ioError err)
+  closed <- closeByteHandleOrError file
+  require (eqString closed "") closed
+  ioReturn result
 
 fields :: W.Read (Int, Int)
 fields = do
