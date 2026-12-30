@@ -46,6 +46,64 @@ data PreparedSource
 data PreparedDetails
   = PreparedDetails PreparedSource SourceSyntax Lexer.Cursor String
 
+data ClangIdentity
+  = ClangIdentity String String
+
+data PreparedCppKey
+  = NoCppKey
+  | WithCppKey ClangIdentity [(String, String)]
+
+cppEnvKeys :: [String]
+cppEnvKeys = O.words "SDKROOT MACOSX_DEPLOYMENT_TARGET CPATH C_INCLUDE_PATH LIBRARY_PATH"
+
+readCppEnv :: IO [(String, String)]
+readCppEnv =
+  S.mapM
+    ( \k -> do
+        v <- getEnv k
+        ioReturn (k, v)
+    )
+    cppEnvKeys
+
+canonicalSourcePath :: String -> IO String
+canonicalSourcePath source = do
+  actual <- canonicalPath source
+  ioReturn (O.normalize actual)
+
+resolveClangIdentity :: String -> IO ClangIdentity
+resolveClangIdentity clangCmd = do
+  let name = if eqString clangCmd "" then "clang" else clangCmd
+  resolved <- O.which name
+  digest <- fileDigest resolved
+  ioReturn (ClangIdentity resolved digest)
+
+preparedSourceCacheKey ::
+  String ->
+  Bool ->
+  String ->
+  SourceProfileSpec ->
+  PreparedCppKey ->
+  String
+preparedSourceCacheKey canonSource isHs rawDigest profile cppKey =
+  let cppTag =
+        case cppKey of
+          NoCppKey -> O.pack ["no-cpp"]
+          WithCppKey (ClangIdentity clangPath clangSha) envPairs ->
+            O.pack
+              [ "with-cpp",
+                clangPath,
+                clangSha,
+                O.pack (S.map (\(k, v) -> O.pack [k, v]) envPairs)
+              ]
+   in O.pack
+        [ "MLF-PREPARED-SOURCE-1",
+          canonSource,
+          if isHs then "1" else "0",
+          rawDigest,
+          sourceProfileCacheKey profile,
+          cppTag
+        ]
+
 profileExpectedSyntax :: SourceProfileSpec -> String
 profileExpectedSyntax (SourceProfileSpec expected _ _ _) = expected
 
@@ -519,7 +577,16 @@ runCppPreprocessor clangCmd defines sourcePath rawText = do
   case checkCppNoIncludes sourcePath rawText of
     Left err -> O.fatal err
     Right () -> ioReturn ()
-  clangPath <- O.which (if eqString clangCmd "" then "clang" else clangCmd)
+  ClangIdentity clangPath shaBefore <- resolveClangIdentity clangCmd
+  result <- runCppPreprocessorVerified clangPath defines sourcePath rawText
+  ClangIdentity pathAfter shaAfter <- resolveClangIdentity clangCmd
+  O.require
+    (eqString pathAfter clangPath && eqString shaAfter shaBefore)
+    ("clang changed during CPP preprocessing: " ++ clangPath)
+  ioReturn result
+
+runCppPreprocessorVerified :: String -> [(String, String)] -> String -> String -> IO (String, String)
+runCppPreprocessorVerified clangPath defines sourcePath rawText = do
   tmpRoot <- tempRootDir
   workDir <- O.temporaryDirectory tmpRoot (tmpRoot ++ "/mlf-cpp-")
   let defineArg (k, v) = if eqString v "" then "-D" ++ k else "-D" ++ (k ++ ("=" ++ v))
@@ -594,7 +661,19 @@ remapParseError parseName source err =
   if eqString parseName source then err else O.replace parseName source err
 
 prepareSourceDetailed :: String -> SourceProfileSpec -> String -> IO PreparedDetails
-prepareSourceDetailed clangCmd profile source = do
+prepareSourceDetailed = prepareSourceDetailedWithExpected Nothing Nothing
+
+prepareSourceDetailedCached :: Maybe LoadCache -> String -> SourceProfileSpec -> String -> IO PreparedDetails
+prepareSourceDetailedCached cache = prepareSourceDetailedWithExpected cache Nothing
+
+prepareSourceDetailedWithExpected ::
+  Maybe LoadCache ->
+  Maybe ClangIdentity ->
+  String ->
+  SourceProfileSpec ->
+  String ->
+  IO PreparedDetails
+prepareSourceDetailedWithExpected cache expectedClang clangCmd profile source = do
   let expected = profileExpectedSyntax profile
       allowGuest = profileAllowGuestHs profile
       declared = profileDeclared profile
@@ -602,47 +681,120 @@ prepareSourceDetailed clangCmd profile source = do
   checkExpectedSourceSyntax declared
   (rawDigest, rawText) <- readTextWithDigest source
   let canCpp = S.not (eqString expected "shared-haskell-v1") && (allowGuest || S.not isHs)
-  (usesCpp, defines, effectiveDigest, effectiveText) <-
+  usesCppFlag <-
     if canCpp
       then case Lexer.sourceDeclaresCpp source rawText of
         Left err -> O.fatal err
-        Right True -> do
-          defs <-
-            case profileCppDefinesResult profile of
-              Left err -> O.fatal err
-              Right ds -> ioReturn ds
-          (prepDigest, prepText) <- runCppPreprocessor clangCmd defs source rawText
-          ioReturn (True, defs, prepDigest, prepText)
-        Right False -> ioReturn (False, [], rawDigest, rawText)
-      else ioReturn (False, [], rawDigest, rawText)
-  (syntax, _, end) <-
-    case Lexer.selectSourcePrologueDetailsFor allowGuest source effectiveText of
-      Left err -> O.fatal err
-      Right details -> ioReturn details
-  case Lexer.checkSourceDirectives syntax source effectiveText end of
-    Left err -> O.fatal err
-    Right () -> ioReturn ()
-  let syntaxName = Lexer.sourceSyntaxName syntax
-  O.require
-    (eqString expected "" || eqString expected syntaxName)
-    (source ++ ": source-syntax does not match source marker")
-  let needsStaging = usesCpp || (allowGuest && isHs && S.not (Lexer.isSharedSyntax syntax))
-      guestProfile = if allowGuest && isHs then declared else ""
-      prepared =
-        PreparedSource
-          rawDigest
-          syntaxName
-          needsStaging
-          guestProfile
-          usesCpp
-          defines
-          effectiveDigest
-          (if needsStaging then effectiveText else "")
-  ioReturn (PreparedDetails prepared syntax end effectiveText)
+        Right flag -> ioReturn flag
+      else ioReturn False
+  let finishFromPrepared prep effectiveText = do
+        (syntax, _, end) <-
+          case Lexer.selectSourcePrologueDetailsFor allowGuest source effectiveText of
+            Left err -> O.fatal err
+            Right details -> ioReturn details
+        ioReturn (PreparedDetails prep syntax end effectiveText)
+      buildPrepared usesCpp defs effectiveDigest effectiveText = do
+        (syntax, _, end) <-
+          case Lexer.selectSourcePrologueDetailsFor allowGuest source effectiveText of
+            Left err -> O.fatal err
+            Right details -> ioReturn details
+        case Lexer.checkSourceDirectives syntax source effectiveText end of
+          Left err -> O.fatal err
+          Right () -> ioReturn ()
+        let syntaxName = Lexer.sourceSyntaxName syntax
+        O.require
+          (eqString expected "" || eqString expected syntaxName)
+          (source ++ ": source-syntax does not match source marker")
+        let needsStaging = usesCpp || (allowGuest && isHs && S.not (Lexer.isSharedSyntax syntax))
+            guestProfile = if allowGuest && isHs then declared else ""
+            prepared =
+              PreparedSource
+                rawDigest
+                syntaxName
+                needsStaging
+                guestProfile
+                usesCpp
+                defs
+                effectiveDigest
+                (if needsStaging then effectiveText else "")
+        ioReturn (PreparedDetails prepared syntax end effectiveText)
+  if usesCppFlag
+    then do
+      -- Preserve exact pre-check order: macro/PVP defines -> forbidden include directives -> clang lookup.
+      defs <-
+        case profileCppDefinesResult profile of
+          Left err -> O.fatal err
+          Right ds -> ioReturn ds
+      case checkCppNoIncludes source rawText of
+        Left err -> O.fatal err
+        Right () -> ioReturn ()
+      clangId@(ClangIdentity clangPath shaBefore) <- resolveClangIdentity clangCmd
+      case expectedClang of
+        Just (ClangIdentity expectedPath expectedSha) ->
+          O.require
+            (eqString clangPath expectedPath && eqString shaBefore expectedSha)
+            ("clang changed during build/test: " ++ clangPath)
+        Nothing -> ioReturn ()
+      let runChecked = do
+            (prepDigest, prepText) <- runCppPreprocessorVerified clangPath defs source rawText
+            ClangIdentity pathAfter shaAfter <- resolveClangIdentity clangCmd
+            O.require
+              (eqString pathAfter clangPath && eqString shaAfter shaBefore)
+              ("clang changed during CPP preprocessing: " ++ clangPath)
+            buildPrepared True defs prepDigest prepText
+      case cache of
+        Nothing -> runChecked
+        Just (LoadCache _ _ _ _ _ prepSlot) -> do
+          canonSource <- canonicalSourcePath source
+          cppEnv <- readCppEnv
+          let key = preparedSourceCacheKey canonSource isHs rawDigest profile (WithCppKey clangId cppEnv)
+          saved <- stToIO (readSTArray prepSlot 0)
+          case Map.lookup compareString key saved of
+            Just prep ->
+              if preparedUsesCpp prep && eqString (preparedRawDigest prep) rawDigest
+                then finishFromPrepared prep (preparedStagedText prep)
+                else do
+                  details@(PreparedDetails prepared _ _ _) <- runChecked
+                  after <- stToIO (readSTArray prepSlot 0)
+                  stToIO (writeSTArray prepSlot 0 (Map.insert compareString key prepared after))
+                  ioReturn details
+            Nothing -> do
+              details@(PreparedDetails prepared _ _ _) <- runChecked
+              after <- stToIO (readSTArray prepSlot 0)
+              stToIO (writeSTArray prepSlot 0 (Map.insert compareString key prepared after))
+              ioReturn details
+    else case cache of
+      Nothing -> buildPrepared False [] rawDigest rawText
+      Just (LoadCache _ _ _ _ _ prepSlot) -> do
+        canonSource <- canonicalSourcePath source
+        let key = preparedSourceCacheKey canonSource isHs rawDigest profile NoCppKey
+        saved <- stToIO (readSTArray prepSlot 0)
+        case Map.lookup compareString key saved of
+          Just prep ->
+            if S.not (preparedUsesCpp prep) && eqString (preparedRawDigest prep) rawDigest
+              then finishFromPrepared prep rawText
+              else do
+                details@(PreparedDetails prepared _ _ _) <- buildPrepared False [] rawDigest rawText
+                after <- stToIO (readSTArray prepSlot 0)
+                stToIO (writeSTArray prepSlot 0 (Map.insert compareString key prepared after))
+                ioReturn details
+          Nothing -> do
+            details@(PreparedDetails prepared _ _ _) <- buildPrepared False [] rawDigest rawText
+            after <- stToIO (readSTArray prepSlot 0)
+            stToIO (writeSTArray prepSlot 0 (Map.insert compareString key prepared after))
+            ioReturn details
 
 prepareSourceForProfile :: String -> SourceProfileSpec -> String -> IO PreparedSource
-prepareSourceForProfile clangCmd profile source = do
-  PreparedDetails prepared _ _ _ <- prepareSourceDetailed clangCmd profile source
+prepareSourceForProfile = prepareSourceForProfileCached Nothing
+
+prepareSourceForProfileWithExpected :: Maybe ClangIdentity -> String -> SourceProfileSpec -> String -> IO PreparedSource
+prepareSourceForProfileWithExpected expectedClang clangCmd profile source = do
+  PreparedDetails prepared _ _ _ <- prepareSourceDetailedWithExpected Nothing expectedClang clangCmd profile source
+  ioReturn prepared
+
+prepareSourceForProfileCached :: Maybe LoadCache -> String -> SourceProfileSpec -> String -> IO PreparedSource
+prepareSourceForProfileCached cache clangCmd profile source = do
+  PreparedDetails prepared _ _ _ <- prepareSourceDetailedCached cache clangCmd profile source
   ioReturn prepared
 
 packageTargetForCrate :: Package -> String -> String -> Maybe J.Json
@@ -709,6 +861,7 @@ data PackageGraph
       (Map String (ManifestMode, (String, (String, Module))))
       (Map String String)
       (Map String String)
+      (Map String PreparedSource)
 
 data LoadCache
   = LoadCache
@@ -717,6 +870,20 @@ data LoadCache
       (STArray IOWorld (Map String (ManifestMode, (String, String))))
       (STArray IOWorld (Map String String))
       (STArray IOWorld (Map String String))
+      (STArray IOWorld (Map String PreparedSource))
+
+newLoadCache :: ManifestMode -> IO LoadCache
+newLoadCache mode = do
+  moduleSlot <- stToIO (newSTArray 1 Map.empty)
+  syntaxSlot <- stToIO (newSTArray 1 Map.empty)
+  manifestSlot <- stToIO (newSTArray 1 Map.empty)
+  bindingSlot <- stToIO (newSTArray 1 Map.empty)
+  preparedSlot <- stToIO (newSTArray 1 Map.empty)
+  ioReturn (LoadCache mode moduleSlot syntaxSlot manifestSlot bindingSlot preparedSlot)
+
+loadCachePreparedSources :: LoadCache -> IO (Map String PreparedSource)
+loadCachePreparedSources (LoadCache _ _ _ _ _ preparedSlot) =
+  stToIO (readSTArray preparedSlot 0)
 
 packageRoot (Package path _ _) = O.parent path
 
@@ -749,12 +916,12 @@ requireId :: forall d a. String -> D.NamedGraph d a -> String -> V.Index d
 requireId label graph name = S.fromMaybe (panic (label ++ name)) (D.graphId graph name)
 
 buildPackageGraph root ps ms =
-  buildPackageGraphUsing root ps ms False ManifestFullSyntax Map.empty Map.empty Map.empty
+  buildPackageGraphUsing root ps ms False ManifestFullSyntax Map.empty Map.empty Map.empty Map.empty
 
-buildPackageGraphWithCache mode root ps ms parsed manifests bindings =
-  buildPackageGraphUsing root ps ms True mode parsed manifests bindings
+buildPackageGraphWithCache mode root ps ms parsed manifests bindings prepared =
+  buildPackageGraphUsing root ps ms True mode parsed manifests bindings prepared
 
-buildPackageGraphUsing root ps ms validated mode parsed manifests bindings =
+buildPackageGraphUsing root ps ms validated mode parsed manifests bindings prepared =
   let pkgs =
         D.buildGraph
           packageName
@@ -764,25 +931,27 @@ buildPackageGraphUsing root ps ms validated mode parsed manifests bindings =
       mods = D.buildGraph moduleName moduleImports (\name -> panic ("missing module " ++ name)) ms
       roots = S.map (requireId "missing module " mods) (S.sortBy compareString (S.map moduleName ms))
       order = S.reverse (D.finishOrder (D.graphRows mods) roots)
-   in PackageGraph (requireId "missing package " pkgs root) pkgs mods order validated mode parsed manifests bindings
+   in PackageGraph (requireId "missing package " pkgs root) pkgs mods order validated mode parsed manifests bindings prepared
 
-packageGraph (PackageGraph _ pkgs _ _ _ _ _ _ _) = pkgs
+packageGraph (PackageGraph _ pkgs _ _ _ _ _ _ _ _) = pkgs
 
-rootPackage (PackageGraph root pkgs _ _ _ _ _ _ _) = V.at (D.graphNodes pkgs) root
+rootPackage (PackageGraph root pkgs _ _ _ _ _ _ _ _) = V.at (D.graphNodes pkgs) root
 
 packages graph = V.toList (D.graphNodes (packageGraph graph))
 
-modules (PackageGraph _ _ mods order _ _ _ _ _) = S.map (V.at (D.graphNodes mods)) order
+modules (PackageGraph _ _ mods order _ _ _ _ _ _) = S.map (V.at (D.graphNodes mods)) order
 
-packageValidated (PackageGraph _ _ _ _ validated _ _ _ _) = validated
+packageValidated (PackageGraph _ _ _ _ validated _ _ _ _ _) = validated
 
-packageManifestMode (PackageGraph _ _ _ _ _ mode _ _ _) = mode
+packageManifestMode (PackageGraph _ _ _ _ _ mode _ _ _ _) = mode
 
-packageValidatedModules (PackageGraph _ _ _ _ _ _ parsed _ _) = parsed
+packageValidatedModules (PackageGraph _ _ _ _ _ _ parsed _ _ _) = parsed
 
-packageValidatedManifests (PackageGraph _ _ _ _ _ _ _ manifests _) = manifests
+packageValidatedManifests (PackageGraph _ _ _ _ _ _ _ manifests _ _) = manifests
 
-packageValidatedBindings (PackageGraph _ _ _ _ _ _ _ _ bindings) = bindings
+packageValidatedBindings (PackageGraph _ _ _ _ _ _ _ _ bindings _) = bindings
+
+packagePreparedSources (PackageGraph _ _ _ _ _ _ _ _ _ prepared) = prepared
 
 packageId graph = requireId "missing package " (packageGraph graph)
 
@@ -856,7 +1025,7 @@ localFileBound cache root value =
     path <- localFile root value
     case cache of
       Nothing -> ioReturn path
-      Just (LoadCache _ _ _ _ bindSlot) ->
+      Just (LoadCache _ _ _ _ bindSlot _) ->
         do
           let key = declaredBindingKey root (J.text value)
           saved <- stToIO (readSTArray bindSlot 0)
@@ -1062,14 +1231,25 @@ readModuleWithProfileModeDigestFor ::
   String ->
   String ->
   IO (String, (String, Module))
-readModuleWithProfileModeDigestFor allowPrelude mode clangCmd profile owner source =
+readModuleWithProfileModeDigestFor = readModuleWithProfileModeDigestCached Nothing
+
+readModuleWithProfileModeDigestCached ::
+  Maybe LoadCache ->
+  Bool ->
+  ManifestMode ->
+  String ->
+  SourceProfileSpec ->
+  String ->
+  String ->
+  IO (String, (String, Module))
+readModuleWithProfileModeDigestCached cache allowPrelude mode clangCmd profile owner source =
   let expected = profileExpectedSyntax profile
       allowGuest = profileAllowGuestHs profile
       isHs = Lexer.sourceHasSuffix source ".hs"
    in if eqString expected "shared-haskell-v1" || (S.not allowGuest && isHs)
         then readModuleWithModeDigestFor allowPrelude mode expected owner source
         else do
-          PreparedDetails prepared _ _ effectiveText <- prepareSourceDetailed clangCmd profile source
+          PreparedDetails prepared _ _ effectiveText <- prepareSourceDetailedCached cache clangCmd profile source
           let rawDigest = preparedRawDigest prepared
               parseName = guestParsePath allowGuest source
               checkParsed s e = do
@@ -1164,7 +1344,7 @@ readModuleCachedProfileFor allowPrelude cache clangCmd profile owner source =
   let requestedMode =
         case cache of
           Nothing -> ManifestFullSyntax
-          Just (LoadCache mode _ _ _ _) -> mode
+          Just (LoadCache mode _ _ _ _ _) -> mode
       expected = profileExpectedSyntax profile
       declared = profileDeclared profile
    in case cache of
@@ -1172,7 +1352,7 @@ readModuleCachedProfileFor allowPrelude cache clangCmd profile owner source =
           parsed <- readModuleWithProfileModeDigestFor allowPrelude requestedMode clangCmd profile owner source
           case parsed of
             (_, (_, m)) -> ioReturn m
-        Just (LoadCache _ moduleSlot syntaxSlot _ _) -> do
+        Just (LoadCache _ moduleSlot syntaxSlot _ _ _) -> do
           checkExpectedSourceSyntax declared
           let key = moduleCacheKey source profile
           saved <- stToIO (readSTArray moduleSlot 0)
@@ -1189,7 +1369,7 @@ readModuleCachedProfileFor allowPrelude cache clangCmd profile owner source =
                     (source ++ ": source-syntax does not match source marker")
                   ioReturn (Module name owner src imps)
                 else do
-                  entry <- readModuleWithProfileModeDigestFor allowPrelude requestedMode clangCmd profile owner source
+                  entry <- readModuleWithProfileModeDigestCached cache allowPrelude requestedMode clangCmd profile owner source
                   case entry of
                     (digest, (syntaxName, m)) -> do
                       O.require
@@ -1219,7 +1399,7 @@ readModuleCachedProfileFor allowPrelude cache clangCmd profile owner source =
                         else ioReturn ()
                       ioReturn m
             Nothing -> do
-              entry <- readModuleWithProfileModeDigestFor allowPrelude requestedMode clangCmd profile owner source
+              entry <- readModuleWithProfileModeDigestCached cache allowPrelude requestedMode clangCmd profile owner source
               case entry of
                 (digest, (syntaxName, m)) -> do
                   savedSyntaxes <- stToIO (readSTArray syntaxSlot 0)
@@ -1293,7 +1473,7 @@ validateSourceSyntaxCachedProfile cache clangCmd profile source =
   let requestedMode =
         case cache of
           Nothing -> ManifestFullSyntax
-          Just (LoadCache mode _ _ _ _) -> mode
+          Just (LoadCache mode _ _ _ _ _) -> mode
       expected = profileExpectedSyntax profile
       declared = profileDeclared profile
       allowGuest = profileAllowGuestHs profile
@@ -1304,7 +1484,7 @@ validateSourceSyntaxCachedProfile cache clangCmd profile source =
           Nothing -> do
             _ <- prepareSourceForProfile clangCmd profile source
             ioReturn ()
-          Just (LoadCache _ moduleSlot syntaxSlot _ _) -> do
+          Just (LoadCache _ moduleSlot syntaxSlot _ _ _) -> do
             checkExpectedSourceSyntax declared
             let key = moduleCacheKey source profile
             saved <- stToIO (readSTArray moduleSlot 0)
@@ -1320,7 +1500,7 @@ validateSourceSyntaxCachedProfile cache clangCmd profile source =
                       (eqString expected "" || eqString expected savedSyntax)
                       (source ++ ": source-syntax does not match source marker")
                   else do
-                    prep <- prepareSourceForProfile clangCmd profile source
+                    prep <- prepareSourceForProfileCached cache clangCmd profile source
                     O.require
                       (eqString (preparedRawDigest prep) savedDigest && eqString (preparedSyntax prep) savedSyntax)
                       "package sources or manifests changed during build/test"
@@ -1345,7 +1525,7 @@ validateSourceSyntaxCachedProfile cache clangCmd profile source =
                           (eqString expected "" || eqString expected savedSyntax)
                           (source ++ ": source-syntax does not match source marker")
                       else do
-                        prep <- prepareSourceForProfile clangCmd profile source
+                        prep <- prepareSourceForProfileCached cache clangCmd profile source
                         O.require
                           (eqString (preparedRawDigest prep) savedDigest && eqString (preparedSyntax prep) savedSyntax)
                           "package sources or manifests changed during build/test"
@@ -1357,7 +1537,7 @@ validateSourceSyntaxCachedProfile cache clangCmd profile source =
                               (Map.insert compareString key (ManifestFullSyntax, (preparedRawDigest prep, preparedSyntax prep)) next)
                           )
                   Nothing -> do
-                    prep <- prepareSourceForProfile clangCmd profile source
+                    prep <- prepareSourceForProfileCached cache clangCmd profile source
                     next <- stToIO (readSTArray syntaxSlot 0)
                     stToIO
                       ( writeSTArray
@@ -1370,7 +1550,7 @@ readModuleCached :: Maybe LoadCache -> String -> String -> String -> IO Module
 readModuleCached cache expected owner source =
   case cache of
     Nothing -> readModuleWithSyntax expected owner source
-    Just (LoadCache mode _ _ _ _) ->
+    Just (LoadCache mode _ _ _ _ _) ->
       readModuleCachedWithMode mode cache expected owner source
 
 readModuleCachedWithMode :: ManifestMode -> Maybe LoadCache -> String -> String -> String -> IO Module
@@ -1384,7 +1564,7 @@ readModuleCachedWithModeFor allowPrelude requestedMode cache expected owner sour
         parsed <- readModuleWithModeDigestFor allowPrelude requestedMode expected owner source
         case parsed of
           (_, (_, m)) -> ioReturn m
-    Just (LoadCache _ moduleSlot syntaxSlot _ _) ->
+    Just (LoadCache _ moduleSlot syntaxSlot _ _ _) ->
       do
         checkExpectedSourceSyntax expected
         let expectedCanonical = canonicalExpectedSyntax expected
@@ -1513,7 +1693,7 @@ validateSourceSyntaxCached :: Maybe LoadCache -> String -> String -> IO ()
 validateSourceSyntaxCached cache expected source =
   case cache of
     Nothing -> validateSourceSyntax expected source
-    Just (LoadCache mode _ _ _ _) ->
+    Just (LoadCache mode _ _ _ _ _) ->
       validateSourceSyntaxCachedWithMode mode cache expected source
 
 validateSourceSyntaxCachedWithMode :: ManifestMode -> Maybe LoadCache -> String -> String -> IO ()
@@ -1523,7 +1703,7 @@ validateSourceSyntaxCachedWithMode requestedMode cache expected source =
       case requestedMode of
         ManifestFullSyntax -> validateSourceSyntax expected source
         ManifestHeaderOnly -> withSourceSyntaxDigestHeader expected source (\_ _ _ -> ioReturn ())
-    Just (LoadCache _ moduleSlot syntaxSlot _ _) ->
+    Just (LoadCache _ moduleSlot syntaxSlot _ _ _) ->
       do
         checkExpectedSourceSyntax expected
         let expectedCanonical = canonicalExpectedSyntax expected
@@ -1747,7 +1927,7 @@ readPackageHeaderWith cache path =
           do
             case cache of
               Nothing -> ioReturn ()
-              Just (LoadCache _ _ _ manifests _) ->
+              Just (LoadCache _ _ _ manifests _ _) ->
                 do
                   saved <- stToIO (readSTArray manifests 0)
                   stToIO (writeSTArray manifests 0 (Map.insert compareString path manifestDigest saved))
@@ -2192,11 +2372,7 @@ loadWithMode mode path options =
             "cache-dir"
             (J.getOr "cache-dir" (J.str (O.parent path ++ "/.mlf-build/cache")) options)
             options
-    moduleSlot <- stToIO (newSTArray 1 Map.empty)
-    syntaxSlot <- stToIO (newSTArray 1 Map.empty)
-    manifestSlot <- stToIO (newSTArray 1 Map.empty)
-    bindingSlot <- stToIO (newSTArray 1 Map.empty)
-    let cache = LoadCache mode moduleSlot syntaxSlot manifestSlot bindingSlot
+    cache@(LoadCache _ moduleSlot _ manifestSlot bindingSlot preparedSlot) <- newLoadCache mode
     ps <- visitWithCached (Just cache) selected path [] []
     let p = S.last ps
     let ms = S.concatMap packageModules ps
@@ -2227,7 +2403,8 @@ loadWithMode mode path options =
     validatedModules <- stToIO (readSTArray moduleSlot 0)
     validatedManifests <- stToIO (readSTArray manifestSlot 0)
     validatedBindings <- stToIO (readSTArray bindingSlot 0)
-    ioReturn (buildPackageGraphWithCache mode (packageName p) ps ms validatedModules validatedManifests validatedBindings)
+    preparedSources <- stToIO (readSTArray preparedSlot 0)
+    ioReturn (buildPackageGraphWithCache mode (packageName p) ps ms validatedModules validatedManifests validatedBindings preparedSources)
 
 libraryDependencies graph p =
   S.map

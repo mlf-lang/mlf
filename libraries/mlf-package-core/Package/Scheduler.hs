@@ -292,7 +292,7 @@ libraryJobs graph p target =
 -- The compiler never chooses dependencies by inspecting a candidate header.
 checkModules :: B.Builder -> [J.Json] -> IO ()
 checkModules b requests = do
-  _ <- checkModuleGraph b False (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
+  _ <- checkModuleGraph b False True (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
   ioReturn ()
 
 buildModuleTarget = buildModuleTargetUsing False
@@ -309,7 +309,7 @@ buildModuleTargetUsing managed b builtin name target = do
 checkModulesWith :: forall a r. B.Builder -> IO B.ModuleBuiltin -> [J.Json] ->
   ([(String,a)] -> B.ModuleResult -> IO a) -> (J.Json -> [(String,a)] -> B.ModuleResult -> IO r) -> IO [r]
 checkModulesWith b install requests library targetDone = do
-  (_,results) <- checkModuleGraph b True install requests library targetDone
+  (_,results) <- checkModuleGraph b True False install requests library targetDone
   ioReturn results
 
 -- Use exactly the producers selected for a source library check, including
@@ -318,15 +318,15 @@ releaseModules b destination = do
   let pkg = M.rootPackage (B.graph b)
   O.require (S.not (S.null (M.packageModules pkg))) "release requires a package library"
   builtin <- B.moduleBuiltin b
-  (done,_) <- checkModuleGraph b True (ioReturn builtin) [] (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
+  (done,_) <- checkModuleGraph b True False (ioReturn builtin) [] (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
   case S.lookup eqString (B.libraryJobId pkg False) done of
     Nothing -> O.fatal "missing checked release library"
     Just result -> B.releaseCheckedModules b builtin destination result
 
-checkModuleGraph :: forall a r. B.Builder -> Bool -> IO B.ModuleBuiltin -> [J.Json] ->
+checkModuleGraph :: forall a r. B.Builder -> Bool -> Bool -> IO B.ModuleBuiltin -> [J.Json] ->
   ([(String,a)] -> B.ModuleResult -> IO a) -> (J.Json -> [(String,a)] -> B.ModuleResult -> IO r) ->
   IO ([(String,B.ModuleResult)],[r])
-checkModuleGraph b allowReleases install requests library targetDone = do
+checkModuleGraph b allowReleases allowCanonicalLibraryScope install requests library targetDone = do
   let graph = B.graph b
       p = M.rootPackage graph
       libraries = case requests of
@@ -355,7 +355,7 @@ checkModuleGraph b allowReleases install requests library targetDone = do
           (result,units) <- if M.isRelease q
             then B.releasedModules b builtin q noPrelude
             else do
-              source <- B.checkModuleCrate b builtin q Nothing "library" "" (M.packageModules q) deps noPrelude
+              source <- B.checkModuleCrateWithScope allowCanonicalLibraryScope b builtin q Nothing "library" "" (M.packageModules q) deps noPrelude
               ioReturn (source,[source])
           next <- S.foldM provide providers units
           runLibraries ((jobId row,result) : done) next rest
