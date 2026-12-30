@@ -263,6 +263,9 @@ module Main where {
     Types.encode typeBudget [XForall i XBot (XVar i), XVar i] >>= expectType "free type variable";
     Types.encode typeBudget [XArrow deep XBot] >>= expectType "type depth";
     roundTypes [];
+    -- End a four-byte scalar exactly at each symbol boundary, before the next tag.
+    let { symbol n = XCon (concatStringList (Std.replicate (n - 4) "Q") ++ "😀") [] };
+    roundTypes [symbol 4095, symbol 4096, symbol 4097, XBot];
     roundTypes [XCon (concatStringList (Std.replicate 4095 "Q") ++ "😀") [], XBot];
     roundTypes [deep, XCon "Wide" (Std.replicate 8192 XBot)]
   };
