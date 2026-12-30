@@ -177,6 +177,11 @@
       "family": "core/incremental-crate-cache"
     },
     {
+      "id": "core/incremental-crate-cache/query-graph-index-roundtrips-20000-rows-in-bounded-stack",
+      "name": "query graph index roundtrips 20000 rows in bounded stack",
+      "family": "core/incremental-crate-cache"
+    },
+    {
       "id": "core/component-projection/component-scopes-agree-with-independent-edge-enumeration",
       "name": "component scopes agree with independent edge enumeration",
       "family": "core/component-projection"

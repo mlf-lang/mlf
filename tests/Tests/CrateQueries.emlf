@@ -10,6 +10,7 @@ import qualified Bootstrap.Desugar as Desugar
 import qualified Bootstrap.Surface as Surface
 import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.CrateQuery as Query
+import qualified Bootstrap.QueryGraph as QueryGraph
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.X.Type as T
@@ -206,6 +207,44 @@ cacheBoundary = do
   decoded <- Query.readLoweredCache "key" "CacheBoundary" [] [] ["identity"] path
   H.assert (case decoded of {Left _ -> True; Right _ -> False}) "cache trusted interface schemes without independently checking the body"
 
+buildQueryGraphRows :: Int -> Int -> String -> [(String, QueryGraph.QueryNode)] -> [(String, QueryGraph.QueryNode)]
+buildQueryGraphRows i limit digest acc =
+  if i >= limit then acc
+  else
+    let name = QueryGraph.key "Binding" ("M.f" ++ showInt (10000 + i)) in
+    let reads = if i == 0 || remInt i 5 == 0 then [] else [(QueryGraph.key "Binding" ("M.f" ++ showInt (9999 + i)), digest)] in
+    let payload = if remInt i 4 == 0 then Just digest else Nothing in
+    let next = i + 1 in
+    seq next (buildQueryGraphRows next limit digest ((name, QueryGraph.QueryNode name digest reads payload) : acc))
+
+queryGraphBoundedStack :: IO ()
+queryGraphBoundedStack = do
+  let count = 20000
+  let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let nodes = M.fromDistinctAscList (reverse (buildQueryGraphRows 0 count digest []))
+  encoded <- H.right (QueryGraph.encodeIndex "bounded-stack" nodes)
+  hashed <- QueryGraph.encodeHashed encoded
+  (wireDigest, bytes) <- H.right hashed
+  rawGraph <- QueryGraph.decodeValue (Just wireDigest) (Right bytes)
+  graph <- H.right rawGraph
+  (admitted, canonical) <- H.right (QueryGraph.admitIndex "bounded-stack" graph)
+  H.assert (canonical && M.size admitted == count) "large query graph index did not roundtrip canonically"
+  let firstKey = QueryGraph.key "Binding" "M.f10000"
+  let lastKey = QueryGraph.key "Binding" "M.f29999"
+  let prevKey = QueryGraph.key "Binding" "M.f29998"
+  case M.lookup compareString firstKey admitted of
+    Just node ->
+      H.assert
+        (eqString (QueryGraph.nodeHash node) digest && null (QueryGraph.nodeReads node) && eqMaybe eqString (QueryGraph.nodePayload node) (Just digest))
+        "first query graph row changed across 20000-row roundtrip"
+    Nothing -> H.fail "missing first query graph row after 20000-row roundtrip"
+  case M.lookup compareString lastKey admitted of
+    Just node ->
+      H.assert
+        (eqString (QueryGraph.nodeHash node) digest && eqList (eqPair eqString eqString) (QueryGraph.nodeReads node) [(prevKey, digest)] && eqMaybe eqString (QueryGraph.nodePayload node) Nothing)
+        "last query graph row changed across 20000-row roundtrip"
+    Nothing -> H.fail "missing last query graph row after 20000-row roundtrip"
+
 crateQueryTests :: [(String, IO ())]
 crateQueryTests = [ ("declaration SCC order and inventory permutation", orderedSCC)
   , ("recursive SCC excludes unrelated declarations", mutualSCC)
@@ -221,4 +260,5 @@ crateQueryTests = [ ("declaration SCC order and inventory permutation", orderedS
   , ("instance candidate visibility participates in query keys", classCandidates)
   , (canonicalKeyLabel, canonicalKeys)
   , ("cache schemes are checked against stored implementations", cacheBoundary)
+  , ("query graph index roundtrips 20000 rows in bounded stack", queryGraphBoundedStack)
   ]
